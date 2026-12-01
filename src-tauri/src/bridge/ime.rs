@@ -560,7 +560,7 @@ mod platform {
     /// 한/영 키 합성(IMM이 거부하는 TSF 전용 IME용 폴백) — 한국어 배열 전용.
     fn press_hangul_key() {
         let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
-            r#types: INPUT_KEYBOARD,
+            r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VK_HANGUL,
@@ -572,7 +572,7 @@ mod platform {
             },
         };
         let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
-        let _ = unsafe { SendInput(&inputs, size_of::<INPUT>() as u32) };
+        let _ = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     }
 
     fn state_of(hwnd: HWND, thread: u32) -> ImeState {

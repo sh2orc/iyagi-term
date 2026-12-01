@@ -35,20 +35,44 @@ See [what's new](#whats-new-in-0114).
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
     <img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download IYAGI Terminal for macOS (Apple Silicon)">
   </a>
+  <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
+    <img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20x64-0078D4?style=for-the-badge" alt="Download IYAGI Terminal for Windows (x64)">
+  </a>
 </p>
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.14_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_aarch64.dmg) | 18 MB | `79a733f1432cc9b1b8d83f73dbe880f7f4e8830abd5cf53158745d3e940b41e2` |
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.14_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_x64-setup.exe) | 12 MB | `ec19be2f6ace0b987eafc0538e1f45a455db6ac30881ed68510c7fd21c10b66b` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.14_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_x64_en-US.msi) | 16 MB | `1867d71489277609ecee61ab84ae7e72e5fb3b2b7c22900467a2df1ff67ba1de` |
 
 Check the download before opening it:
 
 ```sh
+# macOS
 shasum -a 256 ~/Downloads/IYAGI.Term_0.1.14_aarch64.dmg
+```
+
+```powershell
+# Windows
+Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.14_x64-setup.exe" -Algorithm SHA256
 ```
 
 The result must match the hash above, the hash in [RELEASE.md](RELEASE.md) and the digest
 GitHub shows next to the asset on the release page.
+
+<details>
+<summary>Windows: unsigned installers and requirements</summary>
+
+The Windows installers and the programs inside them are **not code-signed**. SmartScreen may show
+"Windows protected your PC"; after checking the hash, choose **More info › Run anyway**. Use one of
+the two installers, not both. The daemon needs the Microsoft Visual C++ 2015–2022 Redistributable
+(x64), and the app uses the WebView2 runtime.
+
+They were built on a Windows machine from the `v0.1.14` source plus a compile fix in two
+Windows-only files, which is on `main` but not in the tag. The daemon passed the end-to-end smoke
+test as a debug build; the installers and the app window have not been tested.
+</details>
 
 <details>
 <summary>Signing & trust on macOS</summary>
@@ -57,7 +81,7 @@ The app and the DMG are signed with a Developer ID, built with hardened runtime 
 with the ticket stapled to the DMG, so it opens without Gatekeeper warnings — `spctl` reports
 `source=Notarized Developer ID`.
 
-Installers are still built and notarized on a release Mac rather than in CI. See
+macOS installers are still built and notarized on a release Mac rather than in CI. See
 [releases/README.md](releases/README.md) for how a release is produced and for the release
 integrity roadmap.
 </details>
@@ -65,7 +89,7 @@ integrity roadmap.
 <details>
 <summary>Other platforms & building from source</summary>
 
-Only macOS (Apple Silicon) installers are published so far. CI
+Installers are published for macOS (Apple Silicon) and Windows (x64). CI
 ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds a Linux `.deb` and Windows/macOS
 release binaries without installers.
 
@@ -197,7 +221,8 @@ installed — the gateway needs the 0.1.3 daemon. Full notes: [RELEASE.md](RELEA
 
 ## Quick start
 
-1. Open the DMG and drag **IYAGI Term** into Applications.
+1. macOS: open the DMG and drag **IYAGI Term** into Applications. Windows: run the installer.
+   The shortcuts below are the macOS ones; see [Features](#features) for Windows.
 2. Run `claude`, `codex` or `opencode` in any pane as you always do. IYAGI detects them by
    process and shows the agent, model and working/waiting state in the pane header.
 3. Split with `Cmd+D` / `Cmd+Shift+D`. Open the command palette with `Cmd+Shift+P`, settings with
@@ -459,7 +484,7 @@ Apple Silicon; omit it on x86_64 hosts. The image pins Rust 1.89, the workspace 
 ### Releasing
 
 Releases are tagged `v<version>` and published as GitHub Releases with the signed, notarized
-DMG attached; installers are no longer committed to the repository. The full checklist — version
+macOS DMG and the unsigned Windows installers attached; installers are no longer committed to the repository. The full checklist — version
 bump, build, notarization, `gh release create` — is in [releases/README.md](releases/README.md).
 
 ## Documentation

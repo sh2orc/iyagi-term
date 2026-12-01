@@ -36,6 +36,14 @@ What changed in each version is in [RELEASE.md](../RELEASE.md). Asset naming:
 README download buttons point to `releases/latest`, so they follow the newest release; the
 direct file links in the tables point to the exact tag.
 
+## Windows installers
+
+On a Windows x64 host with the MSVC toolchain, `npm ci && npm run tauri build` writes the NSIS
+setup to `target/release/bundle/nsis/` and the MSI to `target/release/bundle/msi/`. Upload both
+under their dotted names (`IYAGI.Term_<version>_x64-setup.exe`,
+`IYAGI.Term_<version>_x64_en-US.msi`) and record their SHA-256 (`Get-FileHash`). They are not
+code-signed yet.
+
 ## Local macOS signing and notarization
 
 `npm run tauri -- build` prefers the sole valid Developer ID Application certificate

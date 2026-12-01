@@ -34,20 +34,44 @@ Z.ai 주 모델로 GLM-5.4를 고를 수 있고, 다른 Z.ai 모델 id도 직접
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
     <img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="IYAGI Terminal macOS(Apple Silicon) 다운로드">
   </a>
+  <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
+    <img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20x64-0078D4?style=for-the-badge" alt="IYAGI Terminal Windows(x64) 다운로드">
+  </a>
 </p>
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.14_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_aarch64.dmg) | 18 MB | `79a733f1432cc9b1b8d83f73dbe880f7f4e8830abd5cf53158745d3e940b41e2` |
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.14_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_x64-setup.exe) | 12 MB | `ec19be2f6ace0b987eafc0538e1f45a455db6ac30881ed68510c7fd21c10b66b` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.14_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_x64_en-US.msi) | 16 MB | `1867d71489277609ecee61ab84ae7e72e5fb3b2b7c22900467a2df1ff67ba1de` |
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
+# macOS
 shasum -a 256 ~/Downloads/IYAGI.Term_0.1.14_aarch64.dmg
+```
+
+```powershell
+# Windows
+Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.14_x64-setup.exe" -Algorithm SHA256
 ```
 
 결과가 위 해시, [RELEASE.md](RELEASE.md)의 해시, 릴리스 페이지에서 GitHub가 첨부 파일 옆에 보여
 주는 digest와 모두 같아야 합니다.
+
+<details>
+<summary>Windows: 서명 없는 설치 파일과 요구 사항</summary>
+
+Windows 설치 파일과 그 안의 실행 파일은 **코드 서명이 없습니다**. SmartScreen이 "Windows의 PC
+보호" 창을 띄울 수 있으며, 해시를 확인한 뒤 **추가 정보 › 실행**을 선택하세요. 두 설치 파일 중
+하나만 사용하세요. 데몬에는 Microsoft Visual C++ 2015–2022 재배포 패키지(x64)가 필요하고, 앱은
+WebView2 런타임을 사용합니다.
+
+`v0.1.14` 소스에 Windows 전용 파일 두 개의 컴파일 수정을 더해 Windows PC에서 빌드했습니다. 이
+수정은 `main`에는 있지만 태그에는 없습니다. 데몬은 디버그 빌드로 종단 스모크 테스트를
+통과했으며, 설치 파일과 앱 화면은 테스트하지 않았습니다.
+</details>
 
 <details>
 <summary>macOS 서명과 신뢰</summary>
@@ -56,14 +80,14 @@ shasum -a 256 ~/Downloads/IYAGI.Term_0.1.14_aarch64.dmg
 스테이플했습니다. 그래서 Gatekeeper 경고 없이 열립니다 — `spctl`은 `source=Notarized Developer ID`로
 판정합니다.
 
-설치 파일은 아직 CI가 아니라 릴리스용 Mac에서 빌드·공증합니다. 릴리스를 만드는 절차와 릴리스
+macOS 설치 파일은 아직 CI가 아니라 릴리스용 Mac에서 빌드·공증합니다. 릴리스를 만드는 절차와 릴리스
 무결성 로드맵은 [releases/README.md](releases/README.md)를 참고하세요.
 </details>
 
 <details>
 <summary>다른 플랫폼과 소스 빌드</summary>
 
-지금은 macOS(Apple Silicon) 설치 파일만 배포합니다. CI([.github/workflows/ci.yml](.github/workflows/ci.yml))는
+macOS(Apple Silicon)와 Windows(x64) 설치 파일을 배포합니다. CI([.github/workflows/ci.yml](.github/workflows/ci.yml))는
 Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 만듭니다.
 
 소스에서 직접 빌드: `npm ci && npm run tauri build` ([개발](#개발) 참고).
@@ -186,7 +210,8 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 
 ## 빠른 시작
 
-1. DMG를 열고 **IYAGI Term**을 응용 프로그램(Applications) 폴더로 끌어 놓습니다.
+1. macOS는 DMG를 열고 **IYAGI Term**을 응용 프로그램(Applications) 폴더로 끌어 놓고, Windows는
+   설치 파일을 실행합니다. 아래 단축키는 macOS 기준이며 Windows는 [기능](#기능)을 참고하세요.
 2. 어느 pane에서든 평소처럼 `claude`·`codex`·`opencode`를 실행합니다. IYAGI가 프로세스로 감지해
    pane 헤더에 에이전트·모델·작업 중/응답 대기 상태를 보여 줍니다.
 3. `Cmd+D` / `Cmd+Shift+D`로 분할합니다. `Cmd+Shift+P`로 커맨드 팔레트, `Cmd+,`로 설정,

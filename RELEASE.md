@@ -42,7 +42,24 @@ new GLM model no longer has to wait for an app release.
 |---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.14_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_aarch64.dmg) | `79a733f1432cc9b1b8d83f73dbe880f7f4e8830abd5cf53158745d3e940b41e2` |
 
-Signed with Developer ID and notarized; the ticket is stapled to the DMG.
+The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+
+### Windows (added 2026-12-02)
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.14_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_x64-setup.exe) | `ec19be2f6ace0b987eafc0538e1f45a455db6ac30881ed68510c7fd21c10b66b` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.14_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_x64_en-US.msi) | `1867d71489277609ecee61ab84ae7e72e5fb3b2b7c22900467a2df1ff67ba1de` |
+
+- **Not code-signed.** SmartScreen may warn; check the hash first. Use one installer, not both.
+- **Requirements.** The daemon needs the Microsoft Visual C++ 2015–2022 Redistributable (x64);
+  the app uses the WebView2 runtime.
+- **Source.** Built from the `v0.1.14` source plus a compile fix for Windows-only code (a missing
+  `Duration` import in the named-pipe client; a field name and an argument type in the Hangul-key
+  fallback). The fix is on `main`, not in the tag.
+- **Testing.** The daemon end-to-end smoke test (debug build), the `iyagi-app` unit tests and the
+  frontend tests passed. One `term-client` test fails on Windows because it treats `/tmp/Iyagi`
+  as an absolute path. The installers and the app window have not been tested.
 
 ## 0.1.13 — 2026-11-15
 

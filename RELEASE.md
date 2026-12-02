@@ -44,7 +44,17 @@ new GLM model no longer has to wait for an app release.
 
 The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
 
-### Windows (added 2026-12-02)
+### 0.1.15 — Windows only (2026-12-02)
+
+| File | SHA-256 |
+|---|---|
+| [`IYAGI.Term_0.1.15_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64-setup.exe) | `de904eebc0148b8b295dbca386fd83c8cbadd70c4e3fca8230bb7364dbb9b17e` |
+| [`IYAGI.Term_0.1.15_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64_en-US.msi) | `e7b09f3fdd015582deccfe5485df71dd7cc9318915f451ebc804fa3cbbe8c475` |
+
+No feature changes and no macOS DMG. Unsigned, untested installers; the memory resource guard does
+not act on Windows. Details: the v0.1.15 release notes.
+
+### Windows installers for 0.1.14 (added 2026-12-02)
 
 | Platform | File | SHA-256 |
 |---|---|---|

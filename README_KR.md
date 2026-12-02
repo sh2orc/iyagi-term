@@ -26,9 +26,10 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.14](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.14)** (2026-11-24) —
-Z.ai 주 모델로 GLM-5.4를 고를 수 있고, 다른 Z.ai 모델 id도 직접 입력할 수 있습니다.
-[새로운 점](#0114의-새로운-점)을 참고하세요.
+**최신: [0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15)** (2026-12-02) —
+Windows 설치 파일만 갱신했고 기능 변경은 없습니다. macOS는
+[0.1.14](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.14)(GLM-5.4와 사용자 지정 Z.ai
+모델 id, [새로운 점](#0114의-새로운-점))에 머뭅니다. [0.1.15 안내](#0115의-새로운-점)도 참고하세요.
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -42,8 +43,8 @@ Z.ai 주 모델로 GLM-5.4를 고를 수 있고, 다른 Z.ai 모델 id도 직접
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.14_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_aarch64.dmg) | 18 MB | `79a733f1432cc9b1b8d83f73dbe880f7f4e8830abd5cf53158745d3e940b41e2` |
-| Windows · x64 (setup) | [`IYAGI.Term_0.1.14_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_x64-setup.exe) | 12 MB | `ec19be2f6ace0b987eafc0538e1f45a455db6ac30881ed68510c7fd21c10b66b` |
-| Windows · x64 (MSI) | [`IYAGI.Term_0.1.14_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_x64_en-US.msi) | 16 MB | `1867d71489277609ecee61ab84ae7e72e5fb3b2b7c22900467a2df1ff67ba1de` |
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.15_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64-setup.exe) | 12 MB | `de904eebc0148b8b295dbca386fd83c8cbadd70c4e3fca8230bb7364dbb9b17e` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.15_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64_en-US.msi) | 16 MB | `e7b09f3fdd015582deccfe5485df71dd7cc9318915f451ebc804fa3cbbe8c475` |
 
 열기 전에 받은 파일을 확인하세요.
 
@@ -54,7 +55,7 @@ shasum -a 256 ~/Downloads/IYAGI.Term_0.1.14_aarch64.dmg
 
 ```powershell
 # Windows
-Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.14_x64-setup.exe" -Algorithm SHA256
+Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.15_x64-setup.exe" -Algorithm SHA256
 ```
 
 결과가 위 해시, [RELEASE.md](RELEASE.md)의 해시, 릴리스 페이지에서 GitHub가 첨부 파일 옆에 보여
@@ -68,9 +69,10 @@ Windows 설치 파일과 그 안의 실행 파일은 **코드 서명이 없습�
 하나만 사용하세요. 데몬에는 Microsoft Visual C++ 2015–2022 재배포 패키지(x64)가 필요하고, 앱은
 WebView2 런타임을 사용합니다.
 
-`v0.1.14` 소스에 Windows 전용 파일 두 개의 컴파일 수정을 더해 Windows PC에서 빌드했습니다. 이
-수정은 `main`에는 있지만 태그에는 없습니다. 데몬은 디버그 빌드로 종단 스모크 테스트를
-통과했으며, 설치 파일과 앱 화면은 테스트하지 않았습니다.
+`v0.1.15` 소스로 Windows PC에서 빌드했습니다. 메모리 자원 가드는 Windows에서 아직 동작하지
+않습니다(프로세스 일시 정지와 커널 메모리 압력 신호 없음). clippy와 `iyagi-app` 단위 테스트는
+통과했지만 데몬 테스트 몇 묶음은 Windows에서 아직 실패하며, 설치 파일과 앱 화면은 테스트하지
+않았습니다.
 </details>
 
 <details>
@@ -100,6 +102,11 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 있습니다. 0.1.2까지는 DMG를 저장소의 `releases/`에 커밋했지만, 이제는 릴리스 첨부 파일로만
 배포합니다.
 </details>
+
+## 0.1.15의 새로운 점
+
+Windows 설치 파일만 갱신했고 macOS는 아직 0.1.14입니다. 기능 변경은 없습니다. 소스는 0.1.14에
+Windows 빌드 수정, lint 정리, CI의 GitHub 호스티드 러너 이전을 더한 것입니다.
 
 ## 0.1.14의 새로운 점
 

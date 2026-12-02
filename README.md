@@ -27,9 +27,10 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.14](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.14)** (2026-11-24) —
-GLM-5.4 can be picked as the Z.ai main model, and any other Z.ai model id can be typed in.
-See [what's new](#whats-new-in-0114).
+**Latest: [0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15)** (2026-12-02) —
+Windows installers only, with no feature changes. macOS stays on
+[0.1.14](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.14) (GLM-5.4 and custom Z.ai model
+ids; see [what's new](#whats-new-in-0114)). See [0.1.15 notes](#whats-new-in-0115).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -43,8 +44,8 @@ See [what's new](#whats-new-in-0114).
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.14_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_aarch64.dmg) | 18 MB | `79a733f1432cc9b1b8d83f73dbe880f7f4e8830abd5cf53158745d3e940b41e2` |
-| Windows · x64 (setup) | [`IYAGI.Term_0.1.14_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_x64-setup.exe) | 12 MB | `ec19be2f6ace0b987eafc0538e1f45a455db6ac30881ed68510c7fd21c10b66b` |
-| Windows · x64 (MSI) | [`IYAGI.Term_0.1.14_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_x64_en-US.msi) | 16 MB | `1867d71489277609ecee61ab84ae7e72e5fb3b2b7c22900467a2df1ff67ba1de` |
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.15_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64-setup.exe) | 12 MB | `de904eebc0148b8b295dbca386fd83c8cbadd70c4e3fca8230bb7364dbb9b17e` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.15_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64_en-US.msi) | 16 MB | `e7b09f3fdd015582deccfe5485df71dd7cc9318915f451ebc804fa3cbbe8c475` |
 
 Check the download before opening it:
 
@@ -55,7 +56,7 @@ shasum -a 256 ~/Downloads/IYAGI.Term_0.1.14_aarch64.dmg
 
 ```powershell
 # Windows
-Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.14_x64-setup.exe" -Algorithm SHA256
+Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.15_x64-setup.exe" -Algorithm SHA256
 ```
 
 The result must match the hash above, the hash in [RELEASE.md](RELEASE.md) and the digest
@@ -69,9 +70,10 @@ The Windows installers and the programs inside them are **not code-signed**. Sma
 the two installers, not both. The daemon needs the Microsoft Visual C++ 2015–2022 Redistributable
 (x64), and the app uses the WebView2 runtime.
 
-They were built on a Windows machine from the `v0.1.14` source plus a compile fix in two
-Windows-only files, which is on `main` but not in the tag. The daemon passed the end-to-end smoke
-test as a debug build; the installers and the app window have not been tested.
+They were built on a Windows machine from the `v0.1.15` source. The memory resource guard does not
+act on Windows yet (no per-process suspend or kernel memory-pressure signal). Clippy and the
+`iyagi-app` unit tests pass, several daemon suites still fail on Windows, and the installers and
+the app window have not been tested.
 </details>
 
 <details>
@@ -103,6 +105,11 @@ Every version is on the [releases page](https://github.com/sh2orc/iyagi-term/rel
 installer and notes. Until 0.1.2 the DMGs were committed under `releases/`; they now live only
 as release assets.
 </details>
+
+## What's new in 0.1.15
+
+Windows installers only; macOS is still on 0.1.14. No feature changes: the source is 0.1.14 plus
+Windows build fixes, lint cleanups, and CI moved to GitHub-hosted runners.
 
 ## What's new in 0.1.14
 

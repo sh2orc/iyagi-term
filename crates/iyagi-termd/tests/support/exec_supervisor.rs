@@ -6,6 +6,7 @@
 use super::*;
 use iyagi_termd_lib::exec::{gated::GateConfig, ExecSupervisor};
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) fn supervisor(rig: &Rig, service: &Arc<MissionService>) -> Arc<ExecSupervisor> {
     Arc::new(ExecSupervisor::persistent(
         term_core::AdmissionConfig {

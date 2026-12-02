@@ -654,13 +654,13 @@ pub fn diff_names(worktree: &Path, base: &str, commit: &str) -> GitResult<Vec<Di
         });
     }
     let mut entries = Vec::new();
-    for pair in fields.chunks_exact(2) {
-        let kind = match pair[0][0] {
+    for [status, name] in fields.as_chunks::<2>().0 {
+        let kind = match status[0] {
             b'A' => ChangeKind::Added,
             b'D' => ChangeKind::Deleted,
             _ => ChangeKind::Modified,
         };
-        let path = std::str::from_utf8(pair[1]).map_err(|_| GitError::Git {
+        let path = std::str::from_utf8(name).map_err(|_| GitError::Git {
             args: vec!["diff".into()],
             stderr: "non-UTF-8 paths are unsupported".into(),
         })?;

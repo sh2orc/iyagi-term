@@ -810,6 +810,7 @@ fn actor_finalize_joins_reader_while_a_descendant_holds_the_slave() {
 
 // -- stalled input: a program that stops reading must not wedge the session --
 
+#[cfg(unix)]
 fn journal_text(journal: &SharedJournal) -> String {
     let output: Vec<u8> = journal
         .0

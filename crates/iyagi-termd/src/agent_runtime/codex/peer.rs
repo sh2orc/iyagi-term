@@ -361,6 +361,7 @@ impl LivePeer {
     fn kill_and_reap(&self) -> Option<i32> {
         /// Grace window between the group SIGTERM and SIGKILL: a clean
         /// app-server shutdown flushes its teardown before the hammer.
+        #[cfg(unix)]
         const TERM_GRACE: Duration = Duration::from_millis(500);
         /// Bound on the final reap after SIGKILL.
         const REAP_BOUND: Duration = Duration::from_secs(5);

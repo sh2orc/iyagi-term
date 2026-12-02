@@ -258,7 +258,8 @@ level, where the work actually runs:
   tree stays over its memory limit is suspended. At critical pressure (under 1 GiB available, or
   when the kernel reports a crisis) the largest unfocused one goes first. They resume on their
   own, one at a time, once memory recovers. The session you are looking at and terminals you
-  protect are never frozen automatically.
+  protect are never frozen automatically. **Not available on Windows yet:** Windows has no
+  per-process suspend or kernel memory-pressure signal wired in, so this guard does not act there.
 - **Sessions outlive the app.** The daemon owns the PTYs. Closing the window or quitting the
   app leaves terminals running, and reopening reattaches with a screen snapshot plus the journal
   tail instead of re-rendering the whole session.

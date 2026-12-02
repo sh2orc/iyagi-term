@@ -2491,6 +2491,7 @@ mod env_identity_tests {
 mod launch_check_tests {
     use super::*;
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn argv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
     }

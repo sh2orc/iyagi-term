@@ -181,10 +181,8 @@ pub(crate) fn claude_resume_id<'a>(program: &str, argv: &'a [String]) -> Option<
         }
         let id = if arg == "--resume" || arg == "-r" {
             args.next()?.as_str()
-        } else if let Some(id) = arg.strip_prefix("--resume=") {
-            id
         } else {
-            return None;
+            arg.strip_prefix("--resume=")?
         };
         return uuid::Uuid::parse_str(id).ok().map(|_| id);
     }

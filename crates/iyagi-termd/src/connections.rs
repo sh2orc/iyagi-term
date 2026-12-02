@@ -275,7 +275,7 @@ impl ConnectionStore {
                 return Err(invalid("too many saved connections"));
             }
         }
-        result.sort_by(|a, b| a.endpoint_ref.to_string().cmp(&b.endpoint_ref.to_string()));
+        result.sort_by_key(|info| info.endpoint_ref.to_string());
         Ok(result)
     }
     pub fn revoke(&self, id: &Id) -> io::Result<()> {

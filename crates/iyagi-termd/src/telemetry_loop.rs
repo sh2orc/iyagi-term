@@ -470,6 +470,7 @@ pub(crate) struct ShellObserver {
     orphan_tags: HashMap<(u32, String), Option<WorkloadId>>,
     /// 이보다 먼저 시작한 고아는 태그를 읽지 않는다(지금 셸들은 모두 이 데몬
     /// 뒤에 떴다 — 그 전 고아의 태그는 옛 워크로드의 것이다).
+    #[cfg_attr(not(unix), allow(dead_code))]
     started_epoch_ms: u64,
 }
 

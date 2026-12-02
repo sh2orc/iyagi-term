@@ -1022,6 +1022,7 @@ mod tests {
         data.join("iyagi-termd")
     }
 
+    #[cfg(unix)]
     fn apply_as(home: &Path, data: &Path, model: &str, probe: &Probe) -> Applied {
         apply_with(home, data, Some(&bin_of(data)), model, false, probe)
     }
@@ -1037,6 +1038,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn remove_as(home: &Path, data: &Path, probe: &Probe) -> Applied {
         remove_with(home, data, Some(&bin_of(data)), DEFAULT_MAIN_MODEL, probe)
     }

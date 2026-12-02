@@ -122,8 +122,15 @@ mod tests {
     #[test]
     fn data_dir_override_must_be_absolute() {
         assert!(resolve_data_dir(Some("relative/dir")).is_err());
-        let dir = resolve_data_dir(Some("/tmp/Iyagi")).unwrap();
+        let abs = std::env::temp_dir().join("Iyagi");
+        let dir = resolve_data_dir(abs.to_str()).unwrap();
         assert!(dir.is_absolute());
-        assert_eq!(resolve_data_dir(Some("/")).unwrap(), Path::new("/"));
+        let root = std::env::current_dir()
+            .unwrap()
+            .ancestors()
+            .last()
+            .unwrap()
+            .to_path_buf();
+        assert_eq!(resolve_data_dir(root.to_str()).unwrap(), root);
     }
 }

@@ -137,6 +137,10 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
+      # Hosted images ship the newest stable, whose lints move faster than this
+      # tree; pin the toolchain the code is kept clean against.
+      - name: Pin Rust 1.98.0
+        run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt,clippy --no-self-update && rustup default 1.98.0
       - run: cargo fmt --all --check
       # Same sidecar requirement as linux-check (Tauri build script checks the
       # resource path during clippy/test of the workspace). Separate steps so
@@ -164,6 +168,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+      # Hosted images ship the newest stable, whose lints move faster than this
+      # tree; pin the toolchain the code is kept clean against.
+      - name: Pin Rust 1.98.0
+        run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt,clippy --no-self-update && rustup default 1.98.0
       # Test-binary flags go after `--`; cargo itself rejects `--ignored`.
       - run: cargo test -p term-pty --locked conpty -- --ignored
 
@@ -173,6 +181,10 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
+      # Hosted images ship the newest stable, whose lints move faster than this
+      # tree; pin the toolchain the code is kept clean against.
+      - name: Pin Rust 1.98.0
+        run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt,clippy --no-self-update && rustup default 1.98.0
       - run: cargo fmt --all --check
       # Same sidecar requirement as linux-check (Tauri build script checks the
       # resource path during clippy/test of the workspace).

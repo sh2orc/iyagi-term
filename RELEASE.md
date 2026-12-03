@@ -5,6 +5,70 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md).
 
+## 0.1.16 — 2026-12-03
+
+Auto input: rules that type a text and press Enter in chosen terminals when an AI CLI finishes
+its response, on an interval, after output goes quiet or when a phrase appears, and that hold
+instead of sending when the terminal is not ready for it. One-off timed sends moved onto the same
+page. This is the first macOS build since 0.1.14; 0.1.15 shipped only Windows installers.
+
+### Auto input
+
+- **A page for rules.** Open it from the top-bar button, the menu bar, a pane's right-click menu
+  or the command palette. A rule types a text, or a list of steps, into the chosen terminals (or
+  all of them) and presses Enter when a response finishes, every N minutes, after output has
+  been quiet for N minutes, or when a phrase appears. It can be limited to panes running an AI
+  CLI.
+- **“When a response finishes”** follows Claude Code's own session status, and a `Stop` signal
+  from the OpenCode plugin and the Codex hook. Turn-end signals from another program, such as a
+  Codex run started by Claude Code or a CLI inside a tmux server started from the pane, are not
+  credited to the pane.
+- **Holds instead of guessing.** It does not send, and tells you why, while the AI CLI waits for
+  your answer, a permission request is pending (hooks), or an approval or selection menu, a
+  password prompt or half-typed input is on screen. It waits while you type and while Claude Code
+  is still working. If a response ends right after a send (usage limit, error, nothing left to
+  do), it backs off from 30 seconds upward; when Claude Code reports its usage limit used up, it
+  sends after the reset.
+- **Steps in order.** A list such as plan → implement → test is sent one step per turn. A step
+  that could not be written is retried shortly instead of skipped.
+- **Ways to stop.** A stop phrase, a maximum number of runs, an unchanged-turn limit (that many
+  turns in a row without a new commit or changed file in the AI CLI's Git repository; only file
+  names, sizes and modification times are checked, never contents, and the repository's filter
+  commands are never run) and an end time such as 7 AM. A rule whose end time passed while the
+  computer slept ends as soon as it wakes.
+- **Send now** sends once from a running rule without waiting for its condition. The same safety
+  checks apply, and a blocked send shows the reason.
+- **Recent activity** lists what each rule sent, held or skipped, with the text or step it sent,
+  and can be filtered to one rule.
+- **Runs in the daemon.** Rules keep running with the window closed and are restored when the
+  daemon starts again.
+
+### One-off timed sends
+
+- **On the same page.** The schedule dialog is gone: a send at a set time is created and
+  cancelled on the Auto input page, which the pane menu and the command palette now open.
+- **Same safety checks.** A scheduled send is skipped, with the reason, when an approval menu, a
+  password prompt or half-typed input is on screen or the AI CLI waits for an answer. While you
+  type, or right after another send, it waits two seconds and tries again. Auto continue uses the
+  same check, so two senders never type into one prompt at once.
+
+### Upgrading from 0.1.14
+
+- Auto input runs in the daemon. When Settings › General offers a restart for the 0.1.16 daemon,
+  press **Restart**. Restarting ends open terminals; agent conversations can be resumed from each
+  pane. On first start the daemon adds a table for rules to its database; nothing else in it
+  changes.
+- **Codex:** Settings › Integrations shows the Codex hook as partly applied. Apply it again to add
+  `Stop`, which “When a response finishes” needs for Codex.
+- **OpenCode:** panes started after the restart load the updated plugin by themselves.
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.16_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.16/IYAGI.Term_0.1.16_aarch64.dmg) | `05737d77a1363424304bc8ea2e2848d54c104dac7a24ed7f8dfa1bd85e6ec014` |
+
+The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+Windows installers for 0.1.16 have not been built yet; the 0.1.15 ones remain on that release.
+
 ## 0.1.14 — 2026-11-24
 
 GLM-5.4 can be picked as the Z.ai main model, and any other Z.ai model id can be typed in, so a

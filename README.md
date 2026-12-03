@@ -27,31 +27,35 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15)** (2026-12-02) —
-Windows installers only, with no feature changes. macOS stays on
-[0.1.14](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.14) (GLM-5.4 and custom Z.ai model
-ids; see [what's new](#whats-new-in-0114)). See [0.1.15 notes](#whats-new-in-0115).
+**Latest: [0.1.16](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.16)** (2026-12-03) —
+Auto input types `continue` (or any text) into chosen terminals when an AI CLI finishes, on a
+timer or on a phrase, and holds when the terminal is not ready for it. macOS only; Windows stays
+on [0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15).
+See [what's new](#whats-new-in-0116).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
     <img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download IYAGI Terminal for macOS (Apple Silicon)">
   </a>
-  <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
+  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15">
     <img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20x64-0078D4?style=for-the-badge" alt="Download IYAGI Terminal for Windows (x64)">
   </a>
 </p>
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.14_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_aarch64.dmg) | 18 MB | `79a733f1432cc9b1b8d83f73dbe880f7f4e8830abd5cf53158745d3e940b41e2` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.16_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.16/IYAGI.Term_0.1.16_aarch64.dmg) | 18 MB | `05737d77a1363424304bc8ea2e2848d54c104dac7a24ed7f8dfa1bd85e6ec014` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.15_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64-setup.exe) | 12 MB | `de904eebc0148b8b295dbca386fd83c8cbadd70c4e3fca8230bb7364dbb9b17e` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.15_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64_en-US.msi) | 16 MB | `e7b09f3fdd015582deccfe5485df71dd7cc9318915f451ebc804fa3cbbe8c475` |
+
+Windows installers for 0.1.16 have not been built yet, so the Windows button and rows above point
+to 0.1.15.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.14_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.16_aarch64.dmg
 ```
 
 ```powershell
@@ -105,6 +109,18 @@ Every version is on the [releases page](https://github.com/sh2orc/iyagi-term/rel
 installer and notes. Until 0.1.2 the DMGs were committed under `releases/`; they now live only
 as release assets.
 </details>
+
+## What's new in 0.1.16
+
+- **Auto input.** A new page (top-bar button, menu bar, pane right-click menu, command palette)
+  for rules that type a text and press Enter in chosen terminals when an AI CLI finishes its
+  response, every N minutes, after output goes quiet or when a phrase appears. Rules can send
+  steps in order and stop on a phrase, after a number of runs, after unchanged turns or at an end
+  time; **Send now** sends once. It holds and tells you why instead of sending into an approval
+  menu, a password prompt, half-typed input or an AI CLI waiting for your answer.
+- **One-off timed sends** moved onto the same page and get the same safety checks.
+- **Upgrading.** Restart the daemon from Settings › General. For Codex, apply its hook again in
+  Settings › Integrations to add `Stop`. Full notes: [RELEASE.md](RELEASE.md).
 
 ## What's new in 0.1.15
 
@@ -532,7 +548,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.14** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.16** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

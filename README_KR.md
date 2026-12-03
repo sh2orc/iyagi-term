@@ -26,31 +26,34 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15)** (2026-12-02) —
-Windows 설치 파일만 갱신했고 기능 변경은 없습니다. macOS는
-[0.1.14](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.14)(GLM-5.4와 사용자 지정 Z.ai
-모델 id, [새로운 점](#0114의-새로운-점))에 머뭅니다. [0.1.15 안내](#0115의-새로운-점)도 참고하세요.
+**최신: [0.1.16](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.16)** (2026-12-03) —
+자동 입력이 AI CLI가 응답을 마칠 때, 정한 간격이나 문구에 맞춰 고른 터미널에 `continue`(또는
+다른 텍스트)를 보내고, 터미널이 받을 상태가 아니면 기다립니다. macOS용이며 Windows는
+[0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15)에 머뭅니다.
+[새로운 점](#0116의-새로운-점)을 참고하세요.
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
     <img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="IYAGI Terminal macOS(Apple Silicon) 다운로드">
   </a>
-  <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
+  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15">
     <img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20x64-0078D4?style=for-the-badge" alt="IYAGI Terminal Windows(x64) 다운로드">
   </a>
 </p>
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.14_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_aarch64.dmg) | 18 MB | `79a733f1432cc9b1b8d83f73dbe880f7f4e8830abd5cf53158745d3e940b41e2` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.16_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.16/IYAGI.Term_0.1.16_aarch64.dmg) | 18 MB | `05737d77a1363424304bc8ea2e2848d54c104dac7a24ed7f8dfa1bd85e6ec014` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.15_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64-setup.exe) | 12 MB | `de904eebc0148b8b295dbca386fd83c8cbadd70c4e3fca8230bb7364dbb9b17e` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.15_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64_en-US.msi) | 16 MB | `e7b09f3fdd015582deccfe5485df71dd7cc9318915f451ebc804fa3cbbe8c475` |
+
+0.1.16의 Windows 설치 파일은 아직 빌드하지 않아, 위 Windows 버튼과 표는 0.1.15를 가리킵니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.14_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.16_aarch64.dmg
 ```
 
 ```powershell
@@ -102,6 +105,17 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 있습니다. 0.1.2까지는 DMG를 저장소의 `releases/`에 커밋했지만, 이제는 릴리스 첨부 파일로만
 배포합니다.
 </details>
+
+## 0.1.16의 새로운 점
+
+- **자동 입력.** 새 화면(상단 바 버튼, 메뉴 막대, pane 우클릭 메뉴, 커맨드 팔레트)에서 규칙을
+  만들면 AI CLI가 응답을 마칠 때, N분마다, 출력이 멈출 때, 어떤 문구가 나올 때 고른 터미널에
+  텍스트를 입력하고 Enter를 누릅니다. 여러 단계를 차례대로 보내거나, 멈춤 문구·최대 횟수·변경 없는
+  차례·끝낼 시각에서 멈추게 할 수 있고, **지금 보내기**로 한 번 바로 보냅니다. 승인 메뉴, 비밀번호
+  입력 칸, 치다 만 입력이 보이거나 AI CLI가 답을 기다리면 보내지 않고 이유를 알려 줍니다.
+- **정한 시각에 한 번 보내기**도 같은 화면으로 옮겼고 같은 안전장치를 따릅니다.
+- **업그레이드.** 설정 › 일반에서 데몬을 재시작하세요. Codex는 설정 › 연동에서 hook을 다시
+  적용해 `Stop`을 더해야 합니다. 전체 노트: [RELEASE.md](RELEASE.md).
 
 ## 0.1.15의 새로운 점
 
@@ -498,7 +512,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.14**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.16**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 

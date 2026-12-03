@@ -4,7 +4,8 @@
 use rusqlite::types::Type;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use term_contracts::agent_session::{AgentSessionRecord, AgentSessionSource};
-use term_contracts::ids::{RequestId, ScheduleId, SessionId, U64String, WorkloadId};
+use term_contracts::automation::{AutomationRule, AutomationSpec};
+use term_contracts::ids::{AutomationId, RequestId, ScheduleId, SessionId, U64String, WorkloadId};
 use term_contracts::launch::Priority;
 use term_contracts::schedule::ScheduledCommand;
 use term_contracts::state::WorkloadState;
@@ -247,6 +248,51 @@ pub(crate) fn list_scheduled_commands(
         )?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// 저장된 규칙 전부(살아 있는 것 먼저, 그다음 만든 순서). 정의 JSON을
+/// 읽지 못하는 행(미래 버전이 쓴 새 조건 종류 등)은 건너뛴다 — 한 행 때문에
+/// 목록 전체가 죽지 않게. 그 행은 지우지 않고 남겨 둔다.
+pub(crate) fn list_automation_rules(conn: &Connection) -> StorageResult<Vec<AutomationRule>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, spec_json, status, created_at_ms, updated_at_ms, ended_reason
+         FROM automation_rules
+         ORDER BY CASE status WHEN 'ended' THEN 1 ELSE 0 END, created_at_ms, id",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut rules = Vec::with_capacity(rows.len());
+    for (id, spec_json, status, created, updated, ended_reason) in rows {
+        let (Ok(rule_id), Ok(spec), Some(status), Ok(created_at_ms), Ok(updated_at_ms)) = (
+            AutomationId::parse(&id),
+            serde_json::from_str::<AutomationSpec>(&spec_json),
+            automation_status_from_str(&status),
+            u64::try_from(created),
+            u64::try_from(updated),
+        ) else {
+            continue;
+        };
+        rules.push(AutomationRule {
+            rule_id,
+            spec,
+            status,
+            created_at_ms,
+            updated_at_ms,
+            ended_reason,
+            targets: Vec::new(),
+        });
+    }
+    Ok(rules)
 }
 
 /// Retention candidates (SOTA_GAP_REVIEW W1-2): journals whose workload is

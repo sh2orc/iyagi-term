@@ -4,6 +4,7 @@ import reporter from "./reporter.mjs";
 export default async function IyagiSession({ client, directory }) {
   const report = reporter();
   let current;
+  let currentDir = directory;
   let pending = Promise.resolve();
   const serial = task => {
     pending = pending.then(task).catch(() => {});
@@ -13,11 +14,17 @@ export default async function IyagiSession({ client, directory }) {
     if (!info || info.parentID || !info.id) return;
     const changed = current !== info.id;
     current = info.id;
-    await report(changed ? "SessionStart" : "UserPromptSubmit", current, info.directory || directory);
+    currentDir = info.directory || directory;
+    await report(changed ? "SessionStart" : "UserPromptSubmit", current, currentDir);
   };
   return {
     event: ({ event }) => serial(async () => {
       if (event.type === "session.created") await select(event.properties?.info);
+      // The terminal's conversation finished its turn: the "response finished"
+      // signal auto input waits for. Child and background sessions do not count.
+      else if (event.type === "session.idle" && current && event.properties?.sessionID === current) {
+        await report("Stop", current, currentDir);
+      }
     }),
     "chat.message": input => serial(async () => {
       // Metadata lookup distinguishes the main conversation from agent-created

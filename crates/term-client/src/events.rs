@@ -103,7 +103,7 @@ pub enum DaemonEvent {
     Exited(SessionExit),
     OwnerChanged(OwnerChanged),
     ReplayRequired(ReplayRequired),
-    InterventionReported(InterventionNotice),
+    InterventionReported(Box<InterventionNotice>),
     /// R1 범위 밝힘: remote.state_changed의 payload 스키마는 아직 형식화
     /// 대상이 아니다(SSH 후속 범위). 원문을 보존한다.
     RemoteStateChanged(Value),
@@ -112,6 +112,8 @@ pub enum DaemonEvent {
     ScheduleFired(Box<term_contracts::schedule::ScheduleFiredPayload>),
     /// 네트워크 끊김 자동 continue 상태 변이(armed→fired|disarmed).
     AutoContinueChanged(Box<term_contracts::auto_continue::AutoContinuePayload>),
+    /// 자동 입력 규칙 변화(만들기·실행·보류·멈춤·끝).
+    AutomationChanged(Box<term_contracts::automation::AutomationChangedPayload>),
     /// 알 수 없는 이벤트(미래 데몬). 종류 문자열과 원문 payload 보존.
     Unknown {
         kind: String,
@@ -154,9 +156,9 @@ pub fn parse(frame: &Frame) -> Option<DaemonEvent> {
             DaemonEvent::ReplayRequired(from_payload(payload, "session.replay_required")?)
         }
         RpcEventKind::RemoteStateChanged => DaemonEvent::RemoteStateChanged(payload.clone()),
-        RpcEventKind::InterventionReported => {
-            DaemonEvent::InterventionReported(from_payload(payload, "intervention.reported")?)
-        }
+        RpcEventKind::InterventionReported => DaemonEvent::InterventionReported(Box::new(
+            from_payload(payload, "intervention.reported")?,
+        )),
         RpcEventKind::MissionChanged => {
             DaemonEvent::MissionChanged(from_payload(payload, "mission.changed")?)
         }
@@ -166,6 +168,9 @@ pub fn parse(frame: &Frame) -> Option<DaemonEvent> {
         RpcEventKind::AutoContinueChanged => DaemonEvent::AutoContinueChanged(Box::new(
             from_payload(payload, "auto_continue.changed")?,
         )),
+        RpcEventKind::AutomationChanged => {
+            DaemonEvent::AutomationChanged(Box::new(from_payload(payload, "automation.changed")?))
+        }
     })
 }
 

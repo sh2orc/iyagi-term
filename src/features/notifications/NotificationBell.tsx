@@ -117,6 +117,8 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
                           ? "notifications.kind.schedule"
                           : item.kind === "auto-continue"
                             ? "notifications.kind.autoContinue"
+                            : item.kind === "automation"
+                              ? "notifications.kind.automation"
                             : item.kind === "resource"
                               ? "notifications.kind.autoSuspended"
                               : "notifications.kind.finished",

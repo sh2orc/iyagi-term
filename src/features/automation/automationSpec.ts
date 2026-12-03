@@ -1,0 +1,283 @@
+/**
+ * 자동 입력 규칙의 검증·표시 유틸(비-React — 호출 시점 t()).
+ *
+ * 검증의 진실 원본은 데몬(term-contracts `AutomationSpec::validate`)이다 — 여기는
+ * 같은 규칙을 폼에서 먼저 짚어 고칠 곳을 바로 알려 줄 뿐이다. 상한은 ts-rs가
+ * 상수를 내보내지 않으므로 `automation::limits`의 거울로 유지한다.
+ */
+import type { AutomationChange } from "../../generated/AutomationChange";
+import type { AutomationRule } from "../../generated/AutomationRule";
+import type { AutomationSpec } from "../../generated/AutomationSpec";
+import type { AutomationTargetState } from "../../generated/AutomationTargetState";
+import type { AutomationTrigger } from "../../generated/AutomationTrigger";
+import { formatDuration, utf8ByteLength, type TFunc } from "../schedule/scheduleText";
+
+/** term-contracts `automation::limits`의 거울. */
+export const AUTOMATION_LIMITS = {
+  TEXT_MAX_BYTES: 4_000,
+  MAX_STEPS: 50,
+  STEPS_TOTAL_MAX_BYTES: 24_000,
+  NAME_MAX_BYTES: 80,
+  PHRASE_MIN_CHARS: 3,
+  PHRASE_MAX_BYTES: 200,
+  MIN_INTERVAL_MS: 10_000,
+  MAX_INTERVAL_MS: 7 * 24 * 60 * 60 * 1_000,
+  MIN_QUIET_MS: 10_000,
+  MAX_QUIET_MS: 24 * 60 * 60 * 1_000,
+  MAX_FIRES: 10_000,
+  MAX_STALL_LIMIT: 20,
+  MAX_TARGETS: 64,
+  MAX_AGENTS: 8,
+} as const;
+
+/** 서명 테이블(iyagi-termd agent_watch)이 아는 AI CLI — 필터 선택지. */
+export const AUTOMATION_AGENTS = ["claude", "codex", "opencode", "kimi"] as const;
+
+/** Rust `char::is_control`(Cc: U+0000–U+001F, U+007F–U+009F). */
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+/** ASCII만 소문자로 접는다 — 데몬의 `eq_ignore_ascii_case`와 같은 규칙(한글은 그대로). */
+function foldAscii(text: string): string {
+  return text.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+/** ASCII 대소문자를 무시한 부분 문자열 검사(빈 needle은 찾지 않는다). */
+export function containsIgnoreAsciiCase(haystack: string, needle: string): boolean {
+  return needle !== "" && foldAscii(haystack).includes(foldAscii(needle));
+}
+
+function phraseError(phrase: string): string | null {
+  if ([...phrase.trim()].length < AUTOMATION_LIMITS.PHRASE_MIN_CHARS) return "automation.error.phrase";
+  if (utf8ByteLength(phrase) > AUTOMATION_LIMITS.PHRASE_MAX_BYTES) return "automation.error.phrase";
+  if (CONTROL.test(phrase)) return "automation.error.phrase";
+  return null;
+}
+
+/** 규칙 정의의 첫 문제(i18n 키). 문제가 없으면 null. 데몬 검증과 같은 순서다. */
+export function automationSpecError(spec: AutomationSpec): string | null {
+  if (utf8ByteLength(spec.name) > AUTOMATION_LIMITS.NAME_MAX_BYTES || CONTROL.test(spec.name)) {
+    return "automation.error.name";
+  }
+  if (spec.target.kind === "sessions") {
+    const ids = spec.target.session_ids;
+    if (ids.length === 0) return "automation.error.targets";
+    if (ids.length > AUTOMATION_LIMITS.MAX_TARGETS) return "automation.error.targetsMany";
+    if (new Set(ids).size !== ids.length) return "automation.error.targets";
+  }
+  if (spec.agents != null) {
+    if (spec.agents.length > AUTOMATION_LIMITS.MAX_AGENTS) return "automation.error.agents";
+    if (spec.agents.some((agent) => !/^[a-z0-9_-]{1,32}$/.test(agent))) return "automation.error.agents";
+  }
+  const steps = spec.steps ?? null;
+  if (steps !== null) {
+    if (steps.length === 0 || steps.length > AUTOMATION_LIMITS.MAX_STEPS) return "automation.error.steps";
+    if (spec.text !== "") return "automation.error.steps";
+    let total = 0;
+    for (const step of steps) {
+      if (step.trim() === "") return "automation.error.stepEmpty";
+      const bytes = utf8ByteLength(step);
+      if (bytes > AUTOMATION_LIMITS.TEXT_MAX_BYTES || step.includes("\0")) return "automation.error.text";
+      total += bytes;
+    }
+    if (total > AUTOMATION_LIMITS.STEPS_TOTAL_MAX_BYTES) return "automation.error.stepsTotal";
+  }
+  const outgoing = steps ?? [spec.text];
+  const trigger = spec.trigger;
+  if (trigger.kind === "every") {
+    if (
+      !Number.isFinite(trigger.interval_ms)
+      || trigger.interval_ms < AUTOMATION_LIMITS.MIN_INTERVAL_MS
+      || trigger.interval_ms > AUTOMATION_LIMITS.MAX_INTERVAL_MS
+    ) {
+      return "automation.error.interval";
+    }
+  } else if (trigger.kind === "idle") {
+    if (
+      !Number.isFinite(trigger.quiet_ms)
+      || trigger.quiet_ms < AUTOMATION_LIMITS.MIN_QUIET_MS
+      || trigger.quiet_ms > AUTOMATION_LIMITS.MAX_QUIET_MS
+    ) {
+      return "automation.error.quiet";
+    }
+  } else if (trigger.kind === "output") {
+    const error = phraseError(trigger.phrase);
+    if (error) return error;
+    if (outgoing.some((text) => containsIgnoreAsciiCase(text, trigger.phrase))) return "automation.error.selfTrigger";
+  }
+  if (utf8ByteLength(spec.text) > AUTOMATION_LIMITS.TEXT_MAX_BYTES || spec.text.includes("\0")) {
+    return "automation.error.text";
+  }
+  if (spec.text === "" && steps === null && !spec.submit) return "automation.error.nothing";
+  if (spec.stop_phrase != null) {
+    const error = phraseError(spec.stop_phrase);
+    if (error) return error;
+    const stop = spec.stop_phrase;
+    if (outgoing.some((text) => containsIgnoreAsciiCase(text, stop))) return "automation.error.selfStop";
+  }
+  if (spec.max_fires != null) {
+    if (
+      !Number.isInteger(spec.max_fires)
+      || spec.max_fires < 1
+      || spec.max_fires > AUTOMATION_LIMITS.MAX_FIRES
+    ) {
+      return "automation.error.maxFires";
+    }
+  }
+  if (spec.stall_limit != null) {
+    if (
+      !Number.isInteger(spec.stall_limit)
+      || spec.stall_limit < 1
+      || spec.stall_limit > AUTOMATION_LIMITS.MAX_STALL_LIMIT
+    ) {
+      return "automation.error.stallLimit";
+    }
+  }
+  if (spec.end_at_ms != null && (!Number.isInteger(spec.end_at_ms) || spec.end_at_ms <= 0)) {
+    return "automation.error.endAt";
+  }
+  return null;
+}
+
+/** 끝 시각 표시: 오늘이면 "07:00", 아니면 "12/4 07:00"(로컬 시각). */
+export function endTimeText(endMs: number, nowMs: number): string {
+  const end = new Date(endMs);
+  const now = new Date(nowMs);
+  const pad = (n: number): string => `${n}`.padStart(2, "0");
+  const time = `${pad(end.getHours())}:${pad(end.getMinutes())}`;
+  const sameDay =
+    end.getFullYear() === now.getFullYear() && end.getMonth() === now.getMonth() && end.getDate() === now.getDate();
+  return sameDay ? time : `${end.getMonth() + 1}/${end.getDate()} ${time}`;
+}
+
+/** "5분마다"·"출력이 10분 없으면"·"“Tests passed” 출력되면"·"응답이 끝나면". */
+export function triggerSummary(trigger: AutomationTrigger, t: TFunc): string {
+  switch (trigger.kind) {
+    case "every":
+      return t("automation.trigger.every", { time: formatDuration(trigger.interval_ms, t) });
+    case "idle":
+      return t("automation.trigger.idle", { time: formatDuration(trigger.quiet_ms, t) });
+    case "output":
+      return t("automation.trigger.output", { phrase: trigger.phrase });
+    case "agent_done":
+      return t("automation.trigger.agent_done");
+  }
+}
+
+/** 보낼 텍스트 한 줄 미리보기(첫 줄, 40자). 비어 있으면 "(Enter만)". */
+export function textPreview(text: string, t: TFunc): string {
+  const firstLine = text.split(/\r?\n/).find((line) => line.trim() !== "") ?? "";
+  if (firstLine === "") return t("automation.list.enterOnly");
+  const chars = [...firstLine.trim()];
+  const clipped = chars.length > 40 ? `${chars.slice(0, 40).join("")}…` : chars.join("");
+  return text.includes("\n") ? `${clipped} ⏎…` : clipped;
+}
+
+/** 보낼 것 미리보기 — 텍스트 하나, 또는 차례대로면 첫 단계와 남은 단계 수. */
+export function outgoingPreview(spec: AutomationSpec, t: TFunc): string {
+  const steps = spec.steps ?? null;
+  if (steps === null || steps.length === 0) return textPreview(spec.text, t);
+  if (steps.length === 1) return textPreview(steps[0], t);
+  return t("automation.list.steps", { first: textPreview(steps[0], t), n: steps.length - 1 });
+}
+
+/** 규칙 이름 — 사용자가 붙인 이름, 없으면 "조건 → 텍스트". */
+export function ruleTitle(spec: AutomationSpec, t: TFunc): string {
+  const name = spec.name.trim();
+  if (name !== "") return name;
+  return `${triggerSummary(spec.trigger, t)} → ${outgoingPreview(spec, t)}`;
+}
+
+/** 이유 문구. 모르는 코드는 원문 그대로(데몬이 새 코드를 보내도 거짓말하지 않는다). */
+export function automationReasonText(reason: string | null | undefined, t: TFunc): string | null {
+  if (reason == null || reason === "") return null;
+  switch (reason) {
+    case "approval-pending":
+    case "agent-waiting":
+    case "secret-prompt":
+    case "unsent-input":
+    case "agent-busy":
+    case "no-turn-signal":
+    case "usage-limit":
+    case "backoff":
+    case "retry-wait":
+    case "steps-done":
+    case "no-progress":
+    case "end-time":
+    case "user-typing":
+    case "agent-missing":
+    case "guard-suspended":
+    case "cooldown":
+    case "user-input":
+    case "stop-phrase":
+    case "max-fires":
+    case "session-exited":
+    case "session-gone":
+    case "completed":
+    case "sessions-exited":
+    case "daemon-restart":
+    case "write-failed":
+    case "input-blocked":
+      return t(`automation.reason.${reason}`);
+    default:
+      return reason;
+  }
+}
+
+/** 사람이 화면을 봐야 풀리는 보류인가(데몬 `hold_needs_attention`과 같은 목록). */
+export function holdNeedsAttention(reason: string | null | undefined): boolean {
+  return (
+    reason === "approval-pending"
+    || reason === "agent-waiting"
+    || reason === "secret-prompt"
+    || reason === "unsent-input"
+  );
+}
+
+export function changeKey(change: AutomationChange): string {
+  return `automation.change.${change}`;
+}
+
+/** 살아 있는 규칙(active·paused) — 끝난 규칙은 목록 아래에 기록으로만 남는다. */
+export function isLiveRule(rule: AutomationRule): boolean {
+  return rule.status !== "ended";
+}
+
+/** 한 터미널에 대한 규칙들의 요약 — pane 헤더 배지가 쓴다. */
+export interface PaneAutomationSummary {
+  /** 이 터미널을 겨누는 실행 중인 규칙 수(끝난 대상 제외). */
+  count: number;
+  /** 사람이 봐야 하는 보류 이유(있으면 첫 번째). */
+  heldReason: string | null;
+}
+
+export function paneAutomationSummary(
+  rules: readonly AutomationRule[],
+  sessionId: string | null,
+): PaneAutomationSummary {
+  if (sessionId == null) return { count: 0, heldReason: null };
+  let count = 0;
+  let heldReason: string | null = null;
+  for (const rule of rules) {
+    if (rule.status !== "active") continue;
+    const target: AutomationTargetState | undefined = rule.targets.find(
+      (candidate) => candidate.session_id === sessionId,
+    );
+    if (!target || target.phase === "done") continue;
+    count += 1;
+    if (heldReason === null && target.phase === "held" && holdNeedsAttention(target.reason_code)) {
+      heldReason = target.reason_code ?? null;
+    }
+  }
+  return { count, heldReason };
+}
+
+/** 간격 입력(값 + 단위)을 ms로. */
+export type DurationUnit = "s" | "m" | "h";
+export const UNIT_MS: Record<DurationUnit, number> = { s: 1_000, m: 60_000, h: 3_600_000 };
+
+/** ms를 사람이 고르기 쉬운 (값, 단위)로 — 편집 폼을 채울 때. */
+export function splitDuration(ms: number): { value: number; unit: DurationUnit } {
+  if (ms % UNIT_MS.h === 0) return { value: ms / UNIT_MS.h, unit: "h" };
+  if (ms % UNIT_MS.m === 0) return { value: ms / UNIT_MS.m, unit: "m" };
+  return { value: Math.round(ms / UNIT_MS.s), unit: "s" };
+}

@@ -70,6 +70,9 @@ import { AutonomyToggle } from "../features/workloads/AutonomyToggle";
 import { listenQuitRequested, tauriQuitPort } from "../features/app/quit";
 import { startMissionSync } from "../features/missions/store";
 import { startScheduleSync } from "../features/schedule/scheduleStore";
+import { startAutomationSync } from "../features/automation/automationStore";
+import { AutomationPage } from "../features/automation/AutomationPage";
+import { AutomationButton } from "../features/automation/AutomationButton";
 import { startAutoContinueSync } from "../features/terminal/autoContinueSync";
 import { setMissionClient } from "../features/missions/clientAccess";
 import { MissionCreateSidebar } from "../features/missions/MissionCreateSidebar";
@@ -276,6 +279,8 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   // schedule.fired 구독: 예약 목록 캐시 갱신 + 토스트·알림 센터. 구 데몬에서는
   // 이벤트가 오지 않아 아무 일도 하지 않는다.
   useEffect(() => startScheduleSync(props.client), [props.client]);
+  // 자동 입력 규칙: 보류·멈춤·실패·끝을 토스트·알림 센터로, pane 배지를 목록으로 맞춘다.
+  useEffect(() => startAutomationSync(props.client), [props.client]);
 
   // auto_continue.changed 구독: 네트워크 끊김 감지/회복 안내(토스트·알림 센터).
   useEffect(() => startAutoContinueSync(props.client), [props.client]);
@@ -423,7 +428,9 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     };
     const onKeyDown = (event: KeyboardEvent) => {
       const store = useWorkbenchStore.getState();
-      if (store.page === "settings") return;
+      // 설정·자동 입력 화면은 입력 칸이 키보드 주인이다 — 숨은 터미널을 겨냥하는 앱 단축키(붙여넣기 등)를
+      // 보내지 않는다. 그 화면의 Esc는 화면이 스스로 다룬다.
+      if (store.page === "settings" || store.page === "automation") return;
       // 배치 편집 화면: Esc는 터미널로 돌아가기. 대화상자를 닫는 Esc·조합 중인 Esc는 아니다(끄는 중의
       // Esc는 끌기 세션이, 이름 칸의 Esc는 그 칸이 먼저 가져간다).
       if (
@@ -663,6 +670,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
             <NotificationBell />
             <BroadcastToggle />
             <LayoutEditorButton platform={platform} />
+            <AutomationButton />
             <LanguageToggle />
             <NewMissionButton />
             <ShellPicker
@@ -704,6 +712,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
       </div>
       {settingsOpen ? <SettingsPage client={props.client} platform={platform} /> : null}
       {page === "layout" ? <LayoutEditorPage platform={platform} /> : null}
+      {page === "automation" ? <AutomationPage client={props.client} /> : null}
       {/* 토스트는 워크벤치 밖에 둔다 — 설정·배치 편집 화면이 떠 있어도(워크벤치 숨김) 막힌 이유·삭제 안내가 보여야 한다. */}
       {toast ? (
         <div className="toast" role="status" onClick={() => setToast(null)}>

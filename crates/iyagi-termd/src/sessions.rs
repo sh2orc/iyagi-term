@@ -556,11 +556,15 @@ impl OutputSink for NotifySink {
         session.last_seq.store(event.seq, Ordering::Release);
         if let ActorEventKind::Resize { cols, rows } = event.kind {
             session.record_resize(event.seq, cols, rows, self.state.now_ms());
+            // 크기 변경 뒤의 다시 그리기는 자동 입력의 "출력"이 아니다.
+            crate::automation::note_resize(&self.state, &session, cols, rows);
         } else {
-            // 살아 있는 출력 청크: 자동 continue의 오류 문구 감지가 여기서
-            // 본다(저널 재생 경로는 sink를 거치지 않아 재감지 오발이 없다).
+            // 살아 있는 출력 청크: 자동 continue의 오류 문구 감지와 자동 입력
+            // 규칙의 관찰이 여기서 본다(저널 재생 경로는 sink를 거치지 않아
+            // 재감지 오발이 없다).
             if let ActorEventKind::Output(bytes) = &event.kind {
                 crate::auto_continue::scan_output(&self.state, &session, bytes);
+                crate::automation::note_output(&self.state, &session, bytes);
             }
             // 펌프는 붙어 있는 view가 있을 때만 깨운다(브랜치 2차 시행).
             session.wake_if_viewed();

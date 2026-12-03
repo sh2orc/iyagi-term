@@ -50,6 +50,7 @@ export const NATIVE_MENU_COMMANDS = [
   "copy-resume",
   "palette",
   "layout-editor",
+  "automation",
   "queue",
   "graphs",
   "notifications",
@@ -481,6 +482,7 @@ export function buildNativeMenu(s: NativeMenuSnapshot): NativeMenuSubmenuSpec[] 
     submenu("iyagi-menu-view", text("view"), [
       command("palette", "palette", { shortcut: "palette" }),
       command("layout-editor", "layoutEditor", { shortcut: "layout-editor", checked: s.page === "layout" }),
+      command("automation", "automation", { checked: s.page === "automation" }),
       separator(),
       command("queue", "queue", { shortcut: "queue-toggle", checked: s.queueOpen }),
       command("graphs", "graphs", { checked: s.graphOpen }),

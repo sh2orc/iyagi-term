@@ -11,9 +11,12 @@
 //!   `hook`이며 `--agent`가 `codex`(`--agent=codex`도 같다)인 엔트리.
 //!   `remove`는 그 엔트리만 정확히 지운다 — 사용자의 다른 hook은 절대
 //!   건드리지 않는다.
-//! - 관리 대상 이벤트는 `SessionStart` + `SessionEnd` 둘뿐이다(Codex는
-//!   Claude의 `Notification` 같은 승인 알림 훅이 없다). 이미 있는 이벤트는
-//!   건드리지 않고 없는 이벤트만 채운다.
+//! - 관리 대상 이벤트는 `SessionStart`·`SessionEnd`·`Stop`이다(Codex는
+//!   Claude의 `Notification` 같은 승인 알림 훅이 없다). `Stop`은 응답이
+//!   끝났다는 신호로, 자동 입력의 "응답이 끝나면" 조건이 쓴다 — Codex는
+//!   Claude Code처럼 작업 상태를 파일로 알리지 않아 이것이 유일한 신호다.
+//!   이미 있는 이벤트는 건드리지 않고 없는 이벤트만 채운다(구버전 등록은
+//!   "부분 등록"으로 보이고 적용하면 `Stop`만 더한다).
 //! - Codex 0.154 기준 `<CODEX_HOME>/hooks.json`(`CODEX_HOME` 미설정이면
 //!   `~/.codex/hooks.json`)이 대상이며, Claude Code의
 //!   `~/.claude/settings.json`과 완전히 같은 JSON 셰이프
@@ -36,8 +39,8 @@ pub use hooks_json::{HooksError, HooksStatus};
 pub const HOOK_AGENT: &str = "codex";
 
 /// 관리 대상 이벤트. Codex에는 Claude의 `Notification`에 해당하는 승인
-/// 알림 훅이 없다 — 세션 생명주기 캡처만 등록한다.
-pub const MANAGED_EVENTS: [&str; 2] = ["SessionStart", "SessionEnd"];
+/// 알림 훅이 없다 — 세션 생명주기 캡처와 응답 끝(`Stop`)만 등록한다.
+pub const MANAGED_EVENTS: [&str; 3] = ["SessionStart", "SessionEnd", "Stop"];
 
 /// 완전히 등록됐을 때의 엔트리 수.
 pub const EXPECTED_ENTRIES: usize = MANAGED_EVENTS.len();
@@ -202,13 +205,13 @@ mod tests {
         });
         assert!(inject_hook(&mut settings, "/opt/iyagi-termd hook --agent codex").unwrap());
         assert_eq!(count_managed(&settings), EXPECTED_ENTRIES);
-        // 두 번째 주입은 거부(중복 금지) — 이미 두 이벤트 모두 등록됨.
+        // 두 번째 주입은 거부(중복 금지) — 이미 세 이벤트 모두 등록됨.
         assert!(!inject_hook(&mut settings, "/opt/iyagi-termd hook --agent codex").unwrap());
         assert_eq!(count_managed(&settings), EXPECTED_ENTRIES);
 
         assert_eq!(remove_managed(&mut settings), EXPECTED_ENTRIES);
         assert_eq!(count_managed(&settings), 0);
-        // 사용자의 SessionStart 엔트리·Stop 훅은 그대로.
+        // 사용자의 SessionStart 엔트리·Stop 훅은 그대로(우리 Stop group만 빠진다).
         assert_eq!(
             settings["hooks"]["SessionStart"][0]["hooks"][0]["command"],
             "echo user-own-hook"
@@ -221,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn inject_creates_missing_skeleton_for_both_events_no_notification() {
+    fn inject_creates_missing_skeleton_for_every_event_no_notification() {
         let mut settings = json!({ "profile": "default" });
         assert!(inject_hook(&mut settings, "iyagi-termd hook --agent codex").unwrap());
         for event in MANAGED_EVENTS {

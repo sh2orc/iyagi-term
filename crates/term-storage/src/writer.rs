@@ -7,7 +7,8 @@ use std::thread::JoinHandle;
 
 use rusqlite::Connection;
 use term_contracts::agent_session::AgentSessionRecord;
-use term_contracts::ids::{ScheduleId, SessionId, WorkloadId};
+use term_contracts::automation::AutomationRule;
+use term_contracts::ids::{AutomationId, ScheduleId, SessionId, WorkloadId};
 use term_contracts::schedule::{ScheduledCommand, ScheduledCommandStatus};
 use term_contracts::snapshot::QueueReason;
 use term_contracts::state::WorkloadState;
@@ -174,6 +175,22 @@ pub(crate) enum WriterCommand {
     SkipStaleScheduledCommands {
         created_before_ms: u64,
         now_ms: u64,
+        reply: ReplySender<usize>,
+    },
+    InsertAutomationRule {
+        rule: Box<AutomationRule>,
+        reply: ReplySender<()>,
+    },
+    UpdateAutomationRule {
+        rule: Box<AutomationRule>,
+        reply: ReplySender<bool>,
+    },
+    DeleteAutomationRule {
+        id: AutomationId,
+        reply: ReplySender<bool>,
+    },
+    PruneEndedAutomationRules {
+        keep: usize,
         reply: ReplySender<usize>,
     },
     Shutdown {
@@ -443,6 +460,18 @@ fn writer_loop(mut conn: Connection, commands: Receiver<WriterCommand>) {
                     created_before_ms,
                     now_ms,
                 ));
+            }
+            WriterCommand::InsertAutomationRule { rule, reply } => {
+                let _ = reply.send(ops::insert_automation_rule(&mut conn, &rule));
+            }
+            WriterCommand::UpdateAutomationRule { rule, reply } => {
+                let _ = reply.send(ops::update_automation_rule(&mut conn, &rule));
+            }
+            WriterCommand::DeleteAutomationRule { id, reply } => {
+                let _ = reply.send(ops::delete_automation_rule(&mut conn, &id));
+            }
+            WriterCommand::PruneEndedAutomationRules { keep, reply } => {
+                let _ = reply.send(ops::prune_ended_automation_rules(&mut conn, keep));
             }
             WriterCommand::Shutdown { reply } => {
                 let _ = reply.send(());

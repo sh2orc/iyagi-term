@@ -54,6 +54,10 @@ pub fn is_allowed_method(method: &str) -> bool {
             | methods::SCHEDULE_CREATE
             | methods::SCHEDULE_LIST
             | methods::SCHEDULE_CANCEL
+            | methods::AUTOMATION_CREATE
+            | methods::AUTOMATION_LIST
+            | methods::AUTOMATION_UPDATE
+            | methods::AUTOMATION_DELETE
             | methods::RETENTION_SET_LIMIT
             | methods::DAEMON_SHUTDOWN
             | mission_methods::MISSION_CREATE
@@ -604,6 +608,11 @@ mod tests {
         assert!(is_allowed_method("schedule.create"));
         assert!(is_allowed_method("schedule.list"));
         assert!(is_allowed_method("schedule.cancel"));
+        // Automation rules: the page creates, lists, edits, and deletes them.
+        assert!(is_allowed_method("automation.create"));
+        assert!(is_allowed_method("automation.list"));
+        assert!(is_allowed_method("automation.update"));
+        assert!(is_allowed_method("automation.delete"));
         // Reports come from the hook CLI's own connection, never the UI.
         assert!(!is_allowed_method(methods::AGENT_SESSION_REPORT));
         // O1 mission surface (O04): the UI drives missions through the same

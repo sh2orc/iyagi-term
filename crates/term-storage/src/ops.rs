@@ -6,7 +6,8 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 use term_contracts::agent_session::AgentSessionRecord;
-use term_contracts::ids::{ScheduleId, SessionId, WorkloadId};
+use term_contracts::automation::AutomationRule;
+use term_contracts::ids::{AutomationId, ScheduleId, SessionId, WorkloadId};
 use term_contracts::schedule::{ScheduledCommand, ScheduledCommandStatus};
 use term_contracts::state::WorkloadState;
 use term_contracts::workload::ProcessOwnership;
@@ -873,6 +874,87 @@ pub(crate) fn skip_stale_scheduled_commands(
          SET status = 'skipped', fired_at_ms = ?2, reason_code = 'daemon-restart'
          WHERE created_at_ms < ?1 AND status IN ('pending','firing')",
         params![created_before_ms as i64, now_ms as i64],
+    )?;
+    Ok(changed)
+}
+
+// -- automation rules --------------------------------------------------------
+
+fn automation_spec_json(rule: &AutomationRule) -> StorageResult<String> {
+    // 순수 데이터 구조체라 실패하지 않지만, 실패해도 패닉 대신 거절한다.
+    serde_json::to_string(&rule.spec).map_err(|_| {
+        crate::error::StorageError::InvalidArgument("automation spec is not serializable")
+    })
+}
+
+/// 새 규칙을 저장한다(대상별 진행 상황은 저장하지 않는다).
+pub(crate) fn insert_automation_rule(
+    conn: &mut Connection,
+    rule: &AutomationRule,
+) -> StorageResult<()> {
+    conn.execute(
+        "INSERT INTO automation_rules
+            (id, spec_json, status, created_at_ms, updated_at_ms, ended_reason)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            rule.rule_id.as_str(),
+            automation_spec_json(rule)?,
+            automation_status_to_str(rule.status),
+            rule.created_at_ms as i64,
+            rule.updated_at_ms as i64,
+            rule.ended_reason,
+        ],
+    )?;
+    Ok(())
+}
+
+/// 정의·상태를 통째로 덮어쓴다. 없는 규칙이면 false(에러가 아니다).
+pub(crate) fn update_automation_rule(
+    conn: &mut Connection,
+    rule: &AutomationRule,
+) -> StorageResult<bool> {
+    let changed = conn.execute(
+        "UPDATE automation_rules
+         SET spec_json = ?2, status = ?3, updated_at_ms = ?4, ended_reason = ?5
+         WHERE id = ?1",
+        params![
+            rule.rule_id.as_str(),
+            automation_spec_json(rule)?,
+            automation_status_to_str(rule.status),
+            rule.updated_at_ms as i64,
+            rule.ended_reason,
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+/// 규칙을 지운다. 이미 없으면 false.
+pub(crate) fn delete_automation_rule(
+    conn: &mut Connection,
+    id: &AutomationId,
+) -> StorageResult<bool> {
+    let changed = conn.execute(
+        "DELETE FROM automation_rules WHERE id = ?1",
+        params![id.as_str()],
+    )?;
+    Ok(changed > 0)
+}
+
+/// 끝난 규칙은 최근 `keep`개만 남기고 지운다. 지운 수를 돌려준다.
+pub(crate) fn prune_ended_automation_rules(
+    conn: &mut Connection,
+    keep: usize,
+) -> StorageResult<usize> {
+    let changed = conn.execute(
+        "DELETE FROM automation_rules
+         WHERE status = 'ended'
+           AND id NOT IN (
+             SELECT id FROM automation_rules
+             WHERE status = 'ended'
+             ORDER BY updated_at_ms DESC, id DESC
+             LIMIT ?1
+           )",
+        params![keep as i64],
     )?;
     Ok(changed)
 }

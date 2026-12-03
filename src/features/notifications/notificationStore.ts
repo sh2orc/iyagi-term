@@ -13,7 +13,8 @@ import { create } from "zustand";
 /**
  * 알림 종류. "resource"는 자원 가드가 스스로 작업을 일시정지했다는 알림이다(08 §5) —
  * 알림 패널이 그 자리에서 "재개"·"보호"를 고르게 한다. "schedule"/"auto-continue"는
- * 예약 명령·네트워크 회복 자동 continue의 결과 알림이다.
+ * 예약 명령·네트워크 회복 자동 continue의 결과 알림이고, "automation"은 자동 입력
+ * 규칙이 보류·멈춤·실패·끝난 알림이다.
  */
 export type NotificationKind =
   | "intervention"
@@ -21,6 +22,7 @@ export type NotificationKind =
   | "mission"
   | "schedule"
   | "auto-continue"
+  | "automation"
   | "resource";
 
 export interface NotificationItem {

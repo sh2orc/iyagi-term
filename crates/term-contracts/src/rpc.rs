@@ -229,6 +229,12 @@ pub enum RpcEventKind {
     /// Payload: [`crate::auto_continue::AutoContinuePayload`].
     #[serde(rename = "auto_continue.changed")]
     AutoContinueChanged,
+    /// An automation rule changed: created/updated/deleted, or one of its
+    /// terminals was typed into (`fired`), held back by a safety check
+    /// (`held`), paused by direct user input, or finished. Payload:
+    /// [`crate::automation::AutomationChangedPayload`].
+    #[serde(rename = "automation.changed")]
+    AutomationChanged,
 }
 
 /// First control-connection message (must arrive within 2s).
@@ -305,6 +311,10 @@ pub mod methods {
     pub const SCHEDULE_CREATE: &str = "schedule.create";
     pub const SCHEDULE_LIST: &str = "schedule.list";
     pub const SCHEDULE_CANCEL: &str = "schedule.cancel";
+    pub const AUTOMATION_CREATE: &str = "automation.create";
+    pub const AUTOMATION_LIST: &str = "automation.list";
+    pub const AUTOMATION_UPDATE: &str = "automation.update";
+    pub const AUTOMATION_DELETE: &str = "automation.delete";
     pub const GATEWAY_STATUS: &str = "gateway.status";
     pub const GATEWAY_SET_POLICY: &str = "gateway.set_policy";
     pub const DAEMON_SHUTDOWN: &str = "daemon.shutdown";

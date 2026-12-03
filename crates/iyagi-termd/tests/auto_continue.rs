@@ -114,23 +114,54 @@ fn api_error_phrase_arms_and_recovery_sends_continue() {
 
     // 에코가 `continue`를 돌려줬는지 저널에서 확인한다(첫 프로브 전에 이미
     // 온라인이면 무장→발사가 한 틱 안에 끝나 출력도 이미 저널에 있다).
+    wait_for_continues(&mut control, &session, 1);
+    // tty 에코와 프로그램 에코가 따로 들어온다 — 다 들어온 뒤의 개수를 기준으로 삼는다.
+    std::thread::sleep(Duration::from_secs(1));
+    let first = continue_count(&mut control, &session);
+
+    // 같은 세션의 두 번째 끊김도 실제로 `continue`를 친다 — actor의 멱등 dedup이
+    // 첫 전송의 input_id를 기억하고 있어도(사람 입력이 없는 무인 세션) 버려지지 않는다.
+    send_input(
+        &mut control,
+        &session,
+        &epoch,
+        &view,
+        "API Error: Can't reach the API server (ECONNREFUSED)\r",
+    );
+    let rearmed = control
+        .wait_event("auto_continue.changed", SETTLE)
+        .expect("second armed event");
+    assert_eq!(rearmed["state"], "armed", "payload: {rearmed}");
+    let refired = control
+        .wait_event("auto_continue.changed", SETTLE)
+        .expect("second fired event");
+    assert_eq!(refired["state"], "fired", "payload: {refired}");
+    wait_for_continues(&mut control, &session, first + 1);
+}
+
+/// 저널에서 `continue`가 보이는 줄 수.
+fn continue_count(control: &mut Client, session: &str) -> usize {
+    control
+        .request(
+            "session.search",
+            json!({ "query": "continue", "session_id": session }),
+        )
+        .expect("session.search")["matches"]
+        .as_array()
+        .map_or(0, Vec::len)
+}
+
+/// 저널에 에코된 `continue`가 `count`줄 이상 보일 때까지 기다린다.
+fn wait_for_continues(control: &mut Client, session: &str, count: usize) {
     let deadline = Instant::now() + SETTLE;
     loop {
-        let found = control
-            .request(
-                "session.search",
-                json!({ "query": "continue", "session_id": session }),
-            )
-            .expect("session.search")["matches"]
-            .as_array()
-            .map(|matches| !matches.is_empty())
-            .unwrap_or(false);
-        if found {
-            break;
+        let found = continue_count(control, session);
+        if found >= count {
+            return;
         }
         assert!(
             Instant::now() < deadline,
-            "echoed `continue` never reached the journal"
+            "only {found} echoed `continue` reached the journal (want {count})"
         );
         std::thread::sleep(Duration::from_millis(200));
     }

@@ -293,6 +293,27 @@ level, where the work actually runs:
   tabs; drag tabs to reorder or hold over one to merge. The layout editor (`Cmd+Shift+G`) shows
   every group as a card with a mini-map, and can regroup everything by Git repository after a
   preview — tabs are named after the project, with `-2`, `-3`… for duplicates
+- **Auto input.** Types text and presses Enter in chosen terminals (or all of them) when an AI
+  CLI finishes its response, on an interval, after output has been quiet for a while, or when a
+  phrase appears — to send `continue` to an AI CLI that has no loop of its own, or to repeat a
+  command. “When a response finishes” uses Claude Code's own session status and OpenCode's
+  injected plugin as they are; Codex needs its hook applied in Settings › Integrations. It
+  holds and tells you instead of sending while the AI CLI waits for your answer, a permission
+  request is pending (hooks) or an approval or selection menu, a password prompt or half-typed
+  input is on screen; it waits while you type or while Claude Code is still working. When a
+  response ends right after a send (usage limit, error, nothing left to do) it backs off from 30
+  seconds upward, and when Claude Code reports its usage limit used up it sends after the reset.
+  Instead of repeating one text, “Steps in order” sends a list (plan → implement → test …) one
+  step per turn, and a step that could not be written is retried shortly rather than skipped.
+  With an unchanged-turn limit, it stops and tells you when that many turns in a row leave the
+  AI CLI's Git repository without a new commit or a changed file (it looks only at file names,
+  sizes and modification times, never contents). An end time (say 7 AM) stops an overnight rule
+  on schedule, and if it passed while the computer slept the rule ends as soon as it wakes.
+  “Send now” on a running rule sends once without waiting for its condition; the same safety
+  checks apply, and if one blocks the send you see why.
+  Rules can stop on a phrase or after a number of runs and can be limited to panes running
+  an AI CLI; one-off timed sends live on the same page (top-bar button, pane right-click menu,
+  command palette). The daemon runs the rules, so they keep going with the window closed
 - Trackpad two-finger swipe between tabs (configurable)
 - **Safe clipboard and links.** Pastes over 1 MiB are refused and control sequences stripped,
   bracketed paste is used only when the program enables it, program clipboard writes (OSC 52)

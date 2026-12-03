@@ -48,6 +48,18 @@ pub struct InterventionReport {
     pub notification_type: Option<String>,
     /// 신호 출처(예: "claude-code-hook"). 상한 64자.
     pub source: String,
+    /// hook 프로세스가 PTY 환경에서 읽은 세션 id(`IYAGI_SESSION_ID`). 어느
+    /// 터미널의 신호인지 데몬이 가리는 근거다(자동 입력이 승인 대기 중인
+    /// 터미널에 보내지 않게). 형식이 어긋나면 hook이 싣지 않는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty_session_id: Option<String>,
+    /// hook 프로세스가 PTY 환경에서 읽은 workload id(`IYAGI_WORKLOAD_ID`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_id: Option<String>,
+    /// hook 프로세스의 조상 pid 사슬(가까운 것부터) — 환경 변수가 없을 때의
+    /// 귀속 근거.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestor_pids: Vec<u32>,
 }
 
 /// `intervention.list` 결과 항목 — 보고 시각(ISO-8601 UTC)이 붙은 사본.
@@ -67,6 +79,10 @@ pub mod limits {
     pub const SESSION_HINT_MAX: usize = 4_096;
     pub const SOURCE_MAX: usize = 64;
     pub const NOTIFICATION_TYPE_MAX: usize = 64;
+    /// 출처 id(세션·workload) 길이 상한 — UUID는 36자다.
+    pub const ORIGIN_ID_MAX: usize = 64;
+    /// 조상 pid 사슬 상한.
+    pub const ANCESTOR_PIDS_MAX: usize = 64;
     /// 데몬이 메모리에 유지하는 최근 개입 수(링).
     pub const RETAINED: usize = 100;
     /// 멱등 중복 판정에 쓰는 report_id 수.
@@ -106,6 +122,17 @@ impl InterventionReport {
         if self.source.trim().is_empty() || self.source.len() > SOURCE_MAX {
             return Err("source must be 1..=64 non-space chars");
         }
+        for id in [&self.pty_session_id, &self.workload_id]
+            .into_iter()
+            .flatten()
+        {
+            if id.is_empty() || id.len() > ORIGIN_ID_MAX {
+                return Err("origin ids must be 1..=64 chars");
+            }
+        }
+        if self.ancestor_pids.len() > ANCESTOR_PIDS_MAX {
+            return Err("ancestor_pids exceeds 64 entries");
+        }
         Ok(())
     }
 }
@@ -123,7 +150,30 @@ mod tests {
             session_hint: Some("/repo".into()),
             notification_type: None,
             source: "claude-code-hook".into(),
+            pty_session_id: None,
+            workload_id: None,
+            ancestor_pids: Vec::new(),
         }
+    }
+
+    #[test]
+    fn origin_fields_are_optional_on_the_wire_and_bounded() {
+        // 구 hook(출처 필드 없음)의 페이로드도 그대로 읽힌다.
+        let json = r#"{"report_id":"r","kind":"permission","title":"t","source":"s"}"#;
+        let old: InterventionReport = serde_json::from_str(json).unwrap();
+        assert!(old.pty_session_id.is_none() && old.ancestor_pids.is_empty());
+        assert!(old.validate().is_ok());
+        let mut r = report();
+        r.pty_session_id = Some("x".repeat(65));
+        assert!(r.validate().is_err());
+        r.pty_session_id = Some("a3f1".into());
+        r.ancestor_pids = vec![1; 65];
+        assert!(r.validate().is_err());
+        r.ancestor_pids = vec![42, 1];
+        assert!(r.validate().is_ok());
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains("\"ancestor_pids\":[42,1]"), "{json}");
+        assert!(!json.contains("workload_id"), "{json}");
     }
 
     #[test]

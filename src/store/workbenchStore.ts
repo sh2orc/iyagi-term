@@ -181,11 +181,6 @@ export type ModalState =
   /** 최근 에이전트 세션 목록(04-ui §5) — 이동·이어서 열기·기록 제거. */
   | { kind: "agent-sessions" }
   /**
-   * 예약 명령(지정 시각에 특정 터미널에 명령 전송). `leafId`는 트리거가
-   * 된 pane(패널 메뉴)의 기본 대상 — 없으면 활성 pane을 쓴다.
-   */
-  | { kind: "schedule-command"; leafId?: string }
-  /**
    * 끝난 에이전트 대화 여러 개를 한 번에 되살리기 전 확인(대기열 "모두 재개").
    * 한 번에 프로세스 여러 개를 띄우므로 개수를 보이고 확인을 받는다.
    */
@@ -206,8 +201,11 @@ export type ModalState =
   | { kind: "mission-list" }
   | { kind: "notice"; message: string; detail?: string };
 
-/** 워크벤치 위에 뜨는 전체 화면: 설정, 배치 편집(04-ui §2-6). 뜨는 동안 터미널 화면은 숨기만 한다. */
-export type WorkbenchPage = "terminal" | "settings" | "layout";
+/**
+ * 워크벤치 위에 뜨는 전체 화면: 설정, 배치 편집(04-ui §2-6), 자동 입력 규칙. 뜨는 동안 터미널
+ * 화면은 숨기만 한다.
+ */
+export type WorkbenchPage = "terminal" | "settings" | "layout" | "automation";
 
 export interface WorkbenchState {
   tabs: TabState[];
@@ -273,6 +271,11 @@ export interface WorkbenchState {
   page: WorkbenchPage;
   /** 설정 페이지가 열릴 때 먼저 보여줄 그룹(관리 실행 진입점 → "run"). 페이지를 떠나면 null. */
   settingsGroup: SettingsGroupId | null;
+  /**
+   * 자동 입력 화면을 연 자리의 pane(패널 메뉴·헤더 배지) — 새 규칙의 대상으로 미리 고른다.
+   * 화면을 열 때마다 새로 정한다(없으면 초점 pane).
+   */
+  automationLeafId: string | null;
   toast: string | null;
   /** 인라인 이름 편집 중인 탭(없으면 null) — chrome 상태다(04 §4). */
   renamingTabId: string | null;
@@ -428,6 +431,8 @@ export interface WorkbenchState {
   setPage(page: WorkbenchPage): void;
   /** 설정 페이지를 그 그룹으로 연다(메뉴 막대의 설정…·키보드 단축키). 모달·탭 이름 편집은 닫는다. */
   openSettings(group: SettingsGroupId): void;
+  /** 자동 입력 화면을 연다. leafId(없으면 초점 pane)를 새 규칙의 대상으로 미리 고른다. */
+  openAutomation(leafId?: string | null): void;
   setToast(message: string | null): void;
   toggleQueueDrawer(open?: boolean): void;
   setGraphDrawer(open: boolean): void;
@@ -463,6 +468,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   closeMissionCreate: () => set({ missionCreate: null }),
   page: "terminal",
   settingsGroup: null,
+  automationLeafId: null,
   toast: null,
   renamingTabId: null,
   broadcastInput: false,
@@ -1218,6 +1224,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   // (남으면 window 단축키가 전부 막힌다).
   setPage: (page) => set({ page, modal: null, settingsGroup: null, renamingTabId: null }),
   openSettings: (group) => set({ page: "settings", modal: null, settingsGroup: group, renamingTabId: null }),
+  openAutomation: (leafId) =>
+    set((s) => ({
+      page: "automation",
+      automationLeafId: leafId ?? s.focusedLeafId,
+      modal: null,
+      settingsGroup: null,
+      renamingTabId: null,
+    })),
   setToast: (message) => set({ toast: message }),
   toggleQueueDrawer: (open) => set((s) => ({ queueDrawerOpen: open ?? !s.queueDrawerOpen })),
   setGraphDrawer: (open) => set({ graphDrawerOpen: open }),

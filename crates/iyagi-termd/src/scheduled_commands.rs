@@ -25,6 +25,8 @@ use crate::state::DaemonState;
 const TICK: Duration = Duration::from_millis(500);
 /// PTY 쓰기 완료 대기 — `session.input`와 같은 상한(W2, ADR-5).
 const WRITE_TIMEOUT: Duration = Duration::from_millis(750);
+/// 사람이 입력 중일 때 미루는 간격.
+const TYPING_DEFER_MS: u64 = 2_000;
 
 /// 벽시계 unix epoch ms. 예약 시각은 사용자가 고른 "몇 시" 그 자체라
 /// 단조 시계(`DaemonState::now_ms`, 기동 후 경과)가 아니라 벽시계로 다룬다
@@ -99,6 +101,23 @@ fn fire_one(state: Arc<DaemonState>, record: ScheduledCommand) {
             Some("session-gone"),
         );
     };
+    // 자동 입력 안전장치(automation): 화면이 승인 메뉴·비밀 입력 칸이거나, AI
+    // CLI가 사람의 확인을 기다린다고 알리거나, 사람이 치다 만 줄이 있으면 보내지
+    // 않는다(Enter가 기본 선택지를 고르거나 명령이 비밀번호로 제출된다). 사람이
+    // 막 치는 중이거나 다른 쓰기가 방금 쳤으면 잠깐 미룬다. 살핌과 "치기 시작함"
+    // 표시는 한 번에 한다 — 다른 쓰기와 한 줄에 섞이지 않게.
+    let attempt = match crate::automation::claim_injection(&state, &record.session_id, true) {
+        Ok(attempt) => attempt,
+        Err("user-typing" | "cooldown") => return defer(&state, &record),
+        Err(reason) => {
+            return finish(
+                &state,
+                &record,
+                ScheduledCommandStatus::Skipped,
+                Some(reason),
+            );
+        }
+    };
     // 시도마다 새 input_id: actor의 멱등 dedup이 이전 시도를 재생하면
     // 안 되기 때문이다(실패한 시도는 dedup 자리를 돌려놓지만, 타임아웃된
     // 시도는 완료될 수 있어 재생 위험이 있다).
@@ -110,6 +129,12 @@ fn fire_one(state: Arc<DaemonState>, record: ScheduledCommand) {
         // 아니고, Replayed는 같은 시도가 이미 반영된 것이다 — 어느 쪽도
         // 재전송하지 않는다(session.input와 같은 계약).
         Ok(_) => {
+            crate::automation::note_delivered(
+                attempt,
+                &record.session_id,
+                true,
+                !record.command.is_empty(),
+            );
             crate::model_watch::note_input(state.now_ms(), &session.workload_id);
             finish(&state, &record, ScheduledCommandStatus::Fired, None);
         }
@@ -122,6 +147,18 @@ fn fire_one(state: Arc<DaemonState>, record: ScheduledCommand) {
                 Some("write-failed"),
             ),
         },
+    }
+}
+
+/// 사람이 막 입력하는 중이라 잠깐 미룬다(시도 횟수 상한과 무관하게 — 쓰기를
+/// 시도한 것이 아니다). 미루는 동안에도 pending이라 취소할 수 있다.
+fn defer(state: &DaemonState, record: &ScheduledCommand) {
+    let next = wall_now_ms() + TYPING_DEFER_MS;
+    if let Err(error) = state
+        .storage
+        .reschedule_scheduled_attempt(&record.schedule_id, next)
+    {
+        tracing::warn!(%error, "scheduled-command defer failed");
     }
 }
 

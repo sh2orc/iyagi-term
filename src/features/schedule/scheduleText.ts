@@ -26,6 +26,12 @@ export function scheduleReasonText(
     case "write-failed":
     case "daemon-restart":
       return t(`schedule.reason.${reason}`);
+    // 자동 입력과 같은 안전장치로 건너뛴 예약(승인 메뉴·AI CLI의 확인 대기·비밀번호 칸·치다 만 입력).
+    case "approval-pending":
+    case "agent-waiting":
+    case "secret-prompt":
+    case "unsent-input":
+      return t(`automation.reason.${reason}`);
     default:
       return reason;
   }

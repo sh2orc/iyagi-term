@@ -26,10 +26,10 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.18](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18)** (2026-12-04) —
-자동 입력의 "응답이 끝나면"이 이제 막 띄웠거나 `/clear` 한 Claude Code 세션에서도 동작합니다.
-macOS용이며 Windows는 [0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15)에
-머뭅니다. [새로운 점](#0118의-새로운-점)을 참고하세요.
+**최신: [0.1.19](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.19)** (2026-12-04) —
+자동 입력이 목표를 받아 OpenAI 호환 API로 다음 지시를 AI가 직접 쓰게 할 수 있습니다. macOS용이며
+Windows는 [0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15)에 머뭅니다.
+[새로운 점](#0119의-새로운-점)을 참고하세요.
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -42,17 +42,17 @@ macOS용이며 Windows는 [0.1.15](https://github.com/sh2orc/iyagi-term/releases
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.18_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_aarch64.dmg) | 18 MB | `eda0b4cfc02b98fc40bed9bba761b5ebe65627b9c235a2089fba14e7dbadb390` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.19_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.19/IYAGI.Term_0.1.19_aarch64.dmg) | 18 MB | `4576072d525beef5c7cc66a5429b7b40112bad15d44f9615ab790ea367fcabdd` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.15_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64-setup.exe) | 12 MB | `de904eebc0148b8b295dbca386fd83c8cbadd70c4e3fca8230bb7364dbb9b17e` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.15_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64_en-US.msi) | 16 MB | `e7b09f3fdd015582deccfe5485df71dd7cc9318915f451ebc804fa3cbbe8c475` |
 
-0.1.16~0.1.18의 Windows 설치 파일은 아직 빌드하지 않아, 위 Windows 버튼과 표는 0.1.15를 가리킵니다.
+0.1.16~0.1.19의 Windows 설치 파일은 아직 빌드하지 않아, 위 Windows 버튼과 표는 0.1.15를 가리킵니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.18_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.19_aarch64.dmg
 ```
 
 ```powershell
@@ -104,6 +104,14 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 있습니다. 0.1.2까지는 DMG를 저장소의 `releases/`에 커밋했지만, 이제는 릴리스 첨부 파일로만
 배포합니다.
 </details>
+
+## 0.1.19의 새로운 점
+
+- **자동 입력: 'AI가 작성'.** 규칙에 목표를 적고 OpenAI 호환 API(주소·모델·키 — OpenAI, OpenRouter,
+  Ollama, LM Studio 등)를 연결하면, 조건이 찰 때마다 AI가 그 터미널의 최근 출력을 보고 다음 지시를
+  씁니다. 목표를 이루면 그 터미널을 끝내고, 사람이 봐야 하면 멈추고 이유를 알립니다. 키는 OS
+  키체인에 두며, 터미널 출력이 그 API로 나간다는 점에 유의하세요.
+- **업그레이드.** 설정 › 일반에서 데몬을 재시작하세요. 전체 노트: [RELEASE.md](RELEASE.md).
 
 ## 0.1.18의 새로운 점
 
@@ -531,7 +539,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.18**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.19**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 

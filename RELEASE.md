@@ -5,6 +5,58 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md).
 
+## 0.1.19 — 2026-12-04
+
+Auto input can now let an AI write what it types: give a rule a goal and an OpenAI-compatible API,
+and each time the rule fires the AI reads the terminal and writes the next instruction.
+
+### New
+
+- **“AI writes it.”** A third way to choose what a rule sends, next to “Same text each time” and
+  “Steps in order”. Write a goal and connect an OpenAI-compatible chat completions API (address,
+  model and key — OpenAI, OpenRouter, Ollama, LM Studio and the like). Each time the rule's
+  condition is met, the daemon sends the goal, the terminal's recent output (up to about 12,000
+  characters) and the last five instructions it wrote to that API, then types the instruction it
+  returns. The AI can instead answer that the goal is met, which ends that terminal, or that you
+  should look — a question only you can answer, an approval menu, a risky or irreversible step,
+  the same failure again — which pauses that terminal, tells you why and raises a desktop
+  notification. Resume the rule to go on.
+- **The same safety checks.** Nothing is typed while an approval or selection menu, a password
+  prompt or half-typed input is on screen, while you type, or while the AI CLI works; max runs,
+  the stop phrase, the end time and the unchanged-turn limit apply as before. A reply is dropped
+  when the terminal moved while the AI was writing, and an instruction containing the rule's
+  stop or trigger phrase is not sent, since its echo would end or retrigger the rule. Switching a
+  rule to “AI writes it” limits it to terminals running an AI CLI and suggests at most 20 runs.
+- **One connection, key in the keychain.** The connection is set up once on the Auto Input page
+  and shared by every AI-written rule; “Save and test” calls it right away. The key is stored in
+  the OS keychain and never shown again, and a local server can be used without one. The key
+  goes only to the server it was entered for: changing the address to another server without
+  entering a key removes it, and redirects are reported instead of followed. When a call fails
+  (a wrong key, an unreachable server), the cause appears in the rule's list, its history and
+  the notification, and the rule tries again after a growing pause.
+- **Privacy.** The goal and the terminal's recent output — including anything shown in that
+  terminal — are sent to the API you configure.
+
+### Improvements
+
+- A running rule with a paused terminal (you typed in it, or the AI asked for you) now offers
+  **Resume** next to Pause.
+- Failure and pause notices carry their cause, such as the API's own error message.
+
+### Upgrading
+
+- The feature is in the daemon and the app. When Settings › General offers a restart for the
+  0.1.19 daemon, press **Restart**. Restarting ends open terminals; agent conversations can be
+  resumed from each pane.
+- From 0.1.14, also follow “Upgrading from 0.1.14” under 0.1.16 below.
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.19_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.19/IYAGI.Term_0.1.19_aarch64.dmg) | `4576072d525beef5c7cc66a5429b7b40112bad15d44f9615ab790ea367fcabdd` |
+
+The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+Windows installers for 0.1.19 have not been built yet; the 0.1.15 ones remain on that release.
+
 ## 0.1.18 — 2026-12-04
 
 A fix for auto input's “when the response ends” trigger in Claude Code: in a session that had

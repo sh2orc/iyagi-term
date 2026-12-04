@@ -148,7 +148,17 @@ impl AiStore {
         let base_url = normalize_base_url(&params.base_url).map_err(invalid)?;
         let model = params.model.trim().to_string();
         let mut has_key = self.config.as_ref().is_some_and(|config| config.has_key);
-        match params.api_key.as_deref().map(str::trim) {
+        // 저장된 키는 그 키를 넣을 때의 서버에만 보낸다 — 주소의 서버(scheme·host·port)를
+        // 바꾸면서 새 키를 주지 않으면 지운다(다른 서버로 키가 새지 않게).
+        let moved = self
+            .config
+            .as_ref()
+            .is_some_and(|config| origin_of(&config.base_url) != origin_of(&base_url));
+        let api_key = match params.api_key.as_deref().map(str::trim) {
+            None if moved && has_key => Some(""),
+            other => other,
+        };
+        match api_key {
             None => {}
             Some("") => {
                 if has_key {
@@ -325,6 +335,13 @@ fn normalize_base_url(raw: &str) -> Result<String, &'static str> {
         return Err("the API address must not have a query or fragment");
     }
     Ok(url.to_string())
+}
+
+/// 주소의 서버(scheme·host·port) — 키를 보낼 곳이 같은지 견줄 때.
+fn origin_of(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .map(|url| url.origin().ascii_serialization())
 }
 
 // ---------------------------------------------------------------------------
@@ -793,6 +810,9 @@ fn chat(endpoint: &Endpoint, messages: &Value, timeout: Duration) -> Result<Stri
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
         .user_agent(concat!("iyagi-termd/", env!("CARGO_PKG_VERSION")))
+        // 리다이렉트를 따르지 않는다 — POST가 GET으로 바뀌어 엉뚱한 답을 받거나 키가
+        // 다른 곳으로 가지 않게. 3xx는 오류로 알린다.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "could not prepare the HTTP client".to_string())?;
     let url = format!("{}/chat/completions", endpoint.base_url);
@@ -806,6 +826,19 @@ fn chat(endpoint: &Endpoint, messages: &Value, timeout: Duration) -> Result<Stri
         .send()
         .map_err(|error| scrub(send_error(&error, endpoint, timeout)))?;
     let status = response.status();
+    if status.is_redirection() {
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(one_line)
+            .unwrap_or_default();
+        return Err(scrub(if location.is_empty() {
+            format!("HTTP {status}: the API address redirects — check the address")
+        } else {
+            format!("HTTP {status}: the API address redirects to {location} — use that address")
+        }));
+    }
     let mut body = Vec::new();
     response
         .take(RESPONSE_MAX + 1)
@@ -995,17 +1028,37 @@ mod tests {
         reopened.endpoint().unwrap();
         assert_eq!(*credentials.reads.lock().unwrap(), 1);
 
-        // 키를 주지 않으면 그대로, 빈 키는 지운다.
+        // 같은 서버면 키를 주지 않아도 그대로, 빈 키는 지운다.
         let kept = reopened
-            .set(&set_params("http://127.0.0.1:11434/v1", "llama3", None))
+            .set(&set_params("https://api.example.com/v2", "gpt-other", None))
             .unwrap();
         assert!(kept.has_key);
         let cleared = reopened
-            .set(&set_params("http://127.0.0.1:11434/v1", "llama3", Some("")))
+            .set(&set_params(
+                "https://api.example.com/v2",
+                "gpt-other",
+                Some(""),
+            ))
             .unwrap();
         assert!(!cleared.has_key);
         assert!(credentials.items.lock().unwrap().is_empty());
         assert!(reopened.endpoint().unwrap().unwrap().key.is_none());
+
+        // 다른 서버로 옮기면서 새 키를 주지 않으면 저장된 키를 지운다 — 새 서버로 보내지 않는다.
+        reopened
+            .set(&set_params(
+                "https://api.example.com/v1",
+                "gpt-test",
+                Some("sk-again"),
+            ))
+            .unwrap();
+        let moved = reopened
+            .set(&set_params("http://127.0.0.1:11434/v1", "llama3", None))
+            .unwrap();
+        assert!(!moved.has_key);
+        assert!(credentials.items.lock().unwrap().is_empty());
+        assert!(reopened.endpoint().unwrap().unwrap().key.is_none());
+        let cleared = moved;
 
         // 잘못된 값은 저장하지 않는다.
         let error = reopened
@@ -1279,6 +1332,20 @@ Tests:  12 passed
         let error = compose(&endpoint_at(&base, None), &input("", &[])).unwrap_err();
         server.join().unwrap();
         assert_eq!(error, "the API answer has no choices[0].message.content");
+
+        // 리다이렉트는 따르지 않고(키가 다른 곳으로 가지 않게) 옮긴 곳을 알린다.
+        let (base, server) = serve_once(
+            "307 Temporary Redirect\r\nLocation: https://elsewhere.example/v1/chat/completions",
+            "",
+        );
+        let error =
+            compose(&endpoint_at(&base, Some("sk-stay-here")), &input("", &[])).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            error,
+            "HTTP 307 Temporary Redirect: the API address redirects to \
+             https://elsewhere.example/v1/chat/completions — use that address"
+        );
 
         // 아무도 듣지 않는 포트.
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();

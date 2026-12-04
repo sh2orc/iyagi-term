@@ -144,6 +144,7 @@ export const ko = {
   "automation.ai.key.placeholder": "sk-… (로컬 서버면 비워 두세요)",
   "automation.ai.key.keep": "저장된 키를 그대로 씁니다 — 바꾸려면 입력하세요",
   "automation.ai.key.drop": "저장된 키 지우기 (키 없이 부르는 로컬 서버)",
+  "automation.ai.key.moved": "다른 서버로 바꾸면 저장된 키는 지워집니다 — 새 서버에 키가 필요하면 입력하세요.",
   "automation.ai.privacy":
     "보낼 때마다 목표와 그 터미널의 최근 출력(최대 약 12,000자)이 이 주소로 전송됩니다. 키는 OS 키체인에 저장되고 다시 보이지 않습니다.",
   "automation.ai.save": "저장하고 확인",
@@ -402,6 +403,7 @@ export const en = {
   "automation.ai.key.placeholder": "sk-… (leave empty for a local server)",
   "automation.ai.key.keep": "The saved key stays — type to replace it",
   "automation.ai.key.drop": "Remove the saved key (local server without a key)",
+  "automation.ai.key.moved": "Changing to another server removes the saved key — enter one if the new server needs it.",
   "automation.ai.privacy":
     "Each send transmits the goal and the terminal's recent output (up to about 12,000 characters) to this address. The key is kept in the OS keychain and never shown again.",
   "automation.ai.save": "Save and test",

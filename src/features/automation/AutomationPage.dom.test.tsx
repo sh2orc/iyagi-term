@@ -473,6 +473,14 @@ describe("AutomationPage", () => {
     await click(buttonByText(el, t("automation.ai.edit")));
     expect(el.querySelector<HTMLInputElement>("#automation-ai-key")?.value).toBe("");
     expect(el.querySelector<HTMLInputElement>("#automation-ai-key")?.placeholder).toBe(t("automation.ai.key.keep"));
+    // 다른 서버로 바꾸면서 키를 비워 두면 저장된 키가 지워진다고 알린다(같은 서버면 알리지 않는다).
+    expect(el.textContent).not.toContain(t("automation.ai.key.moved"));
+    setValue(el.querySelector("#automation-ai-url"), "https://api.example.com/v2");
+    expect(el.textContent).not.toContain(t("automation.ai.key.moved"));
+    setValue(el.querySelector("#automation-ai-url"), "http://127.0.0.1:11434/v1");
+    expect(el.textContent).toContain(t("automation.ai.key.moved"));
+    setValue(el.querySelector("#automation-ai-key"), "sk-other");
+    expect(el.textContent).not.toContain(t("automation.ai.key.moved"));
     await click(buttonByText(el, t("automation.form.cancel")));
 
     await click(el.querySelector('button[type="submit"]'));

@@ -1276,8 +1276,10 @@ export class MockDaemonClient implements DaemonClient {
     const problem = aiConnectionError(params);
     if (problem) throw new RpcClientError("INVALID_ARGUMENT", problem);
     const key = params.api_key?.trim();
-    const hasKey = key == null ? (this.automationAi?.has_key ?? false) : key !== "";
     const baseUrl = params.base_url.trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
+    // 데몬처럼: 다른 서버로 옮기면서 새 키를 주지 않으면 저장된 키를 지운다.
+    const moved = this.automationAi != null && new URL(this.automationAi.base_url).origin !== new URL(baseUrl).origin;
+    const hasKey = key == null ? !moved && (this.automationAi?.has_key ?? false) : key !== "";
     this.automationAi = { base_url: baseUrl, model: params.model.trim(), has_key: hasKey };
     return { config: { ...this.automationAi } };
   }

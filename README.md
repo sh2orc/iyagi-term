@@ -27,11 +27,11 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.18](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18)** (2026-12-04) —
-Auto input's “when the response ends” now also fires in a Claude Code session that was just started
-or cleared. macOS only; Windows stays on
+**Latest: [0.1.19](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.19)** (2026-12-04) —
+Auto input can let an AI write each instruction from a goal, through an OpenAI-compatible API.
+macOS only; Windows stays on
 [0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15).
-See [what's new](#whats-new-in-0118).
+See [what's new](#whats-new-in-0119).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -44,18 +44,18 @@ See [what's new](#whats-new-in-0118).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.18_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_aarch64.dmg) | 18 MB | `eda0b4cfc02b98fc40bed9bba761b5ebe65627b9c235a2089fba14e7dbadb390` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.19_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.19/IYAGI.Term_0.1.19_aarch64.dmg) | 18 MB | `4576072d525beef5c7cc66a5429b7b40112bad15d44f9615ab790ea367fcabdd` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.15_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64-setup.exe) | 12 MB | `de904eebc0148b8b295dbca386fd83c8cbadd70c4e3fca8230bb7364dbb9b17e` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.15_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64_en-US.msi) | 16 MB | `e7b09f3fdd015582deccfe5485df71dd7cc9318915f451ebc804fa3cbbe8c475` |
 
-Windows installers for 0.1.16 to 0.1.18 have not been built yet, so the Windows button and rows
+Windows installers for 0.1.16 to 0.1.19 have not been built yet, so the Windows button and rows
 above point to 0.1.15.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.18_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.19_aarch64.dmg
 ```
 
 ```powershell
@@ -109,6 +109,15 @@ Every version is on the [releases page](https://github.com/sh2orc/iyagi-term/rel
 installer and notes. Until 0.1.2 the DMGs were committed under `releases/`; they now live only
 as release assets.
 </details>
+
+## What's new in 0.1.19
+
+- **Auto input: “AI writes it.”** Give a rule a goal and connect an OpenAI-compatible API
+  (address, model, key — OpenAI, OpenRouter, Ollama, LM Studio and the like). Each time the rule
+  fires, the AI reads the terminal's recent output and writes the next instruction; when the goal
+  is met it ends that terminal, and when you should look it pauses it and tells you why. The key
+  stays in the OS keychain; note that terminal output is sent to that API.
+- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
 
 ## What's new in 0.1.18
 
@@ -571,7 +580,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.18** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.19** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

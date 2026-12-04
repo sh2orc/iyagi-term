@@ -1069,6 +1069,9 @@ function AiConnectionPanel(props: {
             autoComplete="off"
             onChange={(event) => setApiKey(event.target.value)}
           />
+          {config?.has_key && !dropKey && apiKey.trim() === "" && originChanged(config.base_url, baseUrl) ? (
+            <small className="automation-hint">{t("automation.ai.key.moved")}</small>
+          ) : null}
           {config?.has_key ? (
             <label className="automation-check">
               <input type="checkbox" checked={dropKey} onChange={(event) => setDropKey(event.target.checked)} />
@@ -1497,4 +1500,17 @@ function HistoryRow(props: {
       ) : null}
     </li>
   );
+}
+
+/** 저장된 주소와 고친 주소의 서버(scheme·host·port)가 다른가 — 데몬은 그때 저장된 키를 지운다. */
+function originChanged(saved: string, edited: string): boolean {
+  const origin = (raw: string) => {
+    try {
+      return new URL(raw.trim()).origin;
+    } catch {
+      return null;
+    }
+  };
+  const next = origin(edited);
+  return next !== null && next !== origin(saved);
 }

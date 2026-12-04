@@ -27,11 +27,11 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.16](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.16)** (2026-12-03) —
-Auto input types `continue` (or any text) into chosen terminals when an AI CLI finishes, on a
-timer or on a phrase, and holds when the terminal is not ready for it. macOS only; Windows stays
-on [0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15).
-See [what's new](#whats-new-in-0116).
+**Latest: [0.1.17](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.17)** (2026-12-04) —
+Scheduled sends and auto input now submit in Claude Code and Codex instead of leaving the text in
+the prompt. macOS only; Windows stays on
+[0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15).
+See [what's new](#whats-new-in-0117).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -44,18 +44,18 @@ See [what's new](#whats-new-in-0116).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.16_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.16/IYAGI.Term_0.1.16_aarch64.dmg) | 18 MB | `05737d77a1363424304bc8ea2e2848d54c104dac7a24ed7f8dfa1bd85e6ec014` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.17_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.17/IYAGI.Term_0.1.17_aarch64.dmg) | 18 MB | `27ff6ac4bdd853e2c5af3cc77b37461ca7e1dcd8bea65f28ad0e0c7433cbbf7f` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.15_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64-setup.exe) | 12 MB | `de904eebc0148b8b295dbca386fd83c8cbadd70c4e3fca8230bb7364dbb9b17e` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.15_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64_en-US.msi) | 16 MB | `e7b09f3fdd015582deccfe5485df71dd7cc9318915f451ebc804fa3cbbe8c475` |
 
-Windows installers for 0.1.16 have not been built yet, so the Windows button and rows above point
-to 0.1.15.
+Windows installers for 0.1.16 and 0.1.17 have not been built yet, so the Windows button and rows
+above point to 0.1.15.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.16_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.17_aarch64.dmg
 ```
 
 ```powershell
@@ -109,6 +109,14 @@ Every version is on the [releases page](https://github.com/sh2orc/iyagi-term/rel
 installer and notes. Until 0.1.2 the DMGs were committed under `releases/`; they now live only
 as release assets.
 </details>
+
+## What's new in 0.1.17
+
+- **Scheduled sends submit in AI CLIs.** A command scheduled into Claude Code or Codex was typed
+  but not submitted, and the next automatic send typed below it. Automatic sends now type the
+  text, wait until the terminal has shown it, then press Enter on their own, and they hold
+  instead of typing below text that was not submitted.
+- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
 
 ## What's new in 0.1.16
 
@@ -548,7 +556,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.16** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.17** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

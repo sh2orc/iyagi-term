@@ -5,6 +5,38 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md).
 
+## 0.1.17 — 2026-12-04
+
+A fix for scheduled sends into AI CLIs: a command scheduled into Claude Code or Codex was typed
+but not submitted, and the next automatic send typed below it.
+
+### Fixes
+
+- **Scheduled sends submit in AI CLIs.** A scheduled command, and `continue` from the network auto
+  continue, was typed together with its Enter in one go. Claude Code and Codex take that as a
+  paste and put the Enter in as a new line, so the command sat in the prompt unsent. Every
+  automatic send (auto input, scheduled sends, auto continue) now types the text, waits until the
+  terminal has shown it and gone quiet (at most two seconds), then presses Enter on its own.
+- **No more text piling up in the prompt.** If you start typing in that terminal before the Enter
+  goes out, the Enter is not sent, so your own typing is never submitted with it; the send is
+  recorded as typed but not submitted. When a prompt sent to an idle Claude Code never starts a
+  response, auto input in that terminal holds with “a half-typed line is waiting” until you press
+  Enter, Ctrl-C or Ctrl-U there, instead of typing again below it. Commands that start with `/`,
+  such as `/clear`, are exempt.
+
+### Upgrading
+
+- The fix is in the daemon. When Settings › General offers a restart for the 0.1.17 daemon, press
+  **Restart**. Restarting ends open terminals; agent conversations can be resumed from each pane.
+- From 0.1.14, also follow “Upgrading from 0.1.14” under 0.1.16 below.
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.17_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.17/IYAGI.Term_0.1.17_aarch64.dmg) | `27ff6ac4bdd853e2c5af3cc77b37461ca7e1dcd8bea65f28ad0e0c7433cbbf7f` |
+
+The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+Windows installers for 0.1.17 have not been built yet; the 0.1.15 ones remain on that release.
+
 ## 0.1.16 — 2026-12-03
 
 Auto input: rules that type a text and press Enter in chosen terminals when an AI CLI finishes

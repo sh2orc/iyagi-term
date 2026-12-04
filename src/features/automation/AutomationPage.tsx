@@ -69,7 +69,7 @@ const POLL_MS = 2_000;
 const NOW_TICK_MS = 1_000;
 /** "삭제"를 한 번 더 누르기를 기다리는 시간. */
 const DELETE_CONFIRM_MS = 4_000;
-const HISTORY_LIMIT = 30;
+const HISTORY_LIMIT = 1000;
 const ONCE_HISTORY_LIMIT = 10;
 /** 끝낼 시각 바로 고르기(지금부터). "아침 7시"는 따로. */
 const END_QUICK: ReadonlyArray<readonly [string, number]> = [
@@ -150,6 +150,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   // 최근 기록을 한 규칙으로 거른다(규칙이 여럿 돌 때 한 규칙이 한 일을 따라가게).
@@ -244,6 +245,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
     const store = useWorkbenchStore.getState();
     const preselect = live.find((terminal) => terminal.leafId === store.automationLeafId) ?? null;
     setForm(defaultForm(preselect, Date.now()));
+    setAdvancedOpen(false);
     setError(null);
   }, [live]);
 
@@ -275,6 +277,9 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
     }
     const errorKey = ruleFormError(form);
     if (errorKey) {
+      if (["agents", "name", "phrase", "selfStop", "maxFires", "stallLimit", "endAt", "endPast"].some(
+        (key) => errorKey === `automation.error.${key}`,
+      )) setAdvancedOpen(true);
       setError(t(errorKey));
       return;
     }
@@ -338,6 +343,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   const onEdit = useCallback(
     (rule: AutomationRule) => {
       setForm(formFromRule(rule, live, Date.now()));
+      setAdvancedOpen(true);
       setError(null);
     },
     [live],
@@ -369,8 +375,14 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   };
 
   const rulesById = useMemo(() => new Map(rules.map((rule) => [rule.rule_id, rule])), [rules]);
-  // 고른 규칙을 지웠으면(또는 하나만 남았으면) 모두 보인다.
-  const shownHistoryRule = historyRuleId !== null && rules.length > 1 && rulesById.has(historyRuleId) ? historyRuleId : null;
+  const historyRules = useMemo(() => {
+    const options = new Map(rules.map((rule) => [rule.rule_id, ruleTitle(rule.spec, t)]));
+    for (const entry of history) {
+      if (!options.has(entry.rule_id)) options.set(entry.rule_id, entry.name || entry.rule_id);
+    }
+    return options;
+  }, [history, rules, t]);
+  const shownHistoryRule = historyRuleId !== null && historyRules.size > 1 && historyRules.has(historyRuleId) ? historyRuleId : null;
   const shownHistory = useMemo(
     () => (shownHistoryRule === null ? history : history.filter((entry) => entry.rule_id === shownHistoryRule)),
     [history, shownHistoryRule],
@@ -421,15 +433,36 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
         <form
           className="automation-form"
           aria-labelledby="automation-form-title"
+          noValidate
           onSubmit={(event) => {
             event.preventDefault();
             void submit();
           }}
         >
-          <h2 id="automation-form-title">{editing ? t("automation.form.edit") : t("automation.form.new")}</h2>
+          <div className="automation-form-heading">
+            <h2 id="automation-form-title">{editing ? t("automation.form.edit") : t("automation.form.new")}</h2>
+            <p>{t("automation.form.guide")}</p>
+          </div>
 
-          <fieldset className="automation-field">
-            <legend>{t("automation.form.target")}</legend>
+          {!editing ? (
+            <div className="automation-ai-intro">
+              <strong>{t("automation.form.aiIntro.title")}</strong>
+              <p>{t("automation.form.aiIntro.description")}</p>
+              <button
+                type="button"
+                onClick={() => {
+                  chooseTextMode("ai");
+                  if (form.trigger === "once") update({ trigger: "agent_done" });
+                  requestAnimationFrame(() => document.getElementById("automation-goal")?.focus());
+                }}
+              >
+                {t("automation.form.aiIntro.action")}
+              </button>
+            </div>
+          ) : null}
+
+          <fieldset className="automation-field automation-basic-field">
+            <legend><span className="automation-section-number" aria-hidden="true">1</span>{t("automation.form.target")}</legend>
             <div className="automation-segmented">
               {(["sessions", "all"] as const).map((kind) => (
                 <label key={kind} className={form.targetKind === kind ? "selected" : undefined}>
@@ -456,8 +489,8 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
             )}
           </fieldset>
 
-          <fieldset className="automation-field">
-            <legend>{t("automation.form.trigger")}</legend>
+          <fieldset className="automation-field automation-basic-field">
+            <legend><span className="automation-section-number" aria-hidden="true">2</span>{t("automation.form.trigger")}</legend>
             <div className="automation-segmented">
               {TRIGGER_CHOICES.map((kind) => (
                 <label
@@ -546,8 +579,8 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
             ) : null}
           </fieldset>
 
-          <fieldset className="automation-field">
-            <legend>{t("automation.form.textMode")}</legend>
+          <fieldset className="automation-field automation-basic-field">
+            <legend><span className="automation-section-number" aria-hidden="true">3</span>{t("automation.form.textMode")}</legend>
             {isOnce ? null : (
               <div className="automation-segmented" role="radiogroup" aria-label={t("automation.form.textMode")}>
                 {(["same", "steps", "ai"] as const satisfies readonly TextMode[]).map((mode) => (
@@ -564,6 +597,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                 ))}
               </div>
             )}
+            {isOnce ? <small className="automation-hint">{t("automation.form.aiIntro.once")}</small> : null}
             {wantsAi ? (
               <>
                 <label className="automation-label" htmlFor="automation-goal">
@@ -627,7 +661,22 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
             <small className="automation-hint">{t("automation.form.text.hint")}</small>
           </fieldset>
 
+          <p className="automation-safety-summary">{t("automation.form.safetySummary")}</p>
+          {wantsAi && form.maxFires.trim() ? (
+            <p className="automation-safety-summary">{t("automation.form.aiLimitSummary", { n: form.maxFires })}</p>
+          ) : null}
+          {error ? (
+            <p className="automation-error" role="alert">
+              {error}
+            </p>
+          ) : null}
           {isOnce ? null : (
+            <details className="automation-advanced" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
+              <summary>
+                <span>{t("automation.form.advanced")}</span>
+                <small>{t("automation.form.advancedHint")}</small>
+              </summary>
+              <div className="automation-advanced-content">
             <fieldset className="automation-field">
               <legend>{t("automation.form.agents")}</legend>
               <div className="automation-segmented">
@@ -668,9 +717,6 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                 <small className="automation-hint">{t("automation.form.agents.hint")}</small>
               ) : null}
             </fieldset>
-          )}
-
-          {isOnce ? null : (
             <fieldset className="automation-field">
               <legend>{t("automation.form.safety")}</legend>
               <label className="automation-label" htmlFor="automation-stop">
@@ -752,10 +798,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                 {t("automation.form.pauseOnInput")}
               </label>
             </fieldset>
-          )}
-          <p className="automation-always-on">{t("automation.form.alwaysOn")}</p>
-
-          {isOnce ? null : (
+            <p className="automation-always-on">{t("automation.form.alwaysOn")}</p>
             <div className="automation-field">
               <label className="automation-label" htmlFor="automation-name">
                 {t("automation.form.name")}
@@ -768,13 +811,12 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                 onChange={(event) => update({ name: event.target.value })}
               />
             </div>
+              </div>
+            </details>
           )}
 
-          {error ? (
-            <p className="automation-error" role="alert">
-              {error}
-            </p>
-          ) : null}
+          {isOnce ? <p className="automation-always-on">{t("automation.form.alwaysOn")}</p> : null}
+
           <div className="automation-form-actions">
             {editing ? (
               <button type="button" onClick={resetForm}>
@@ -793,7 +835,10 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
               {t("automation.loadError", { message: loadError })}
             </p>
           ) : null}
-          <h2>{t("automation.list.title")}</h2>
+          <div className="automation-side-heading">
+            <h2>{t("automation.list.title")}</h2>
+            <span>{t("automation.list.count", { n: rules.length })}</span>
+          </div>
           {rules.length === 0 ? (
             <p className="automation-empty">{t("automation.list.empty")}</p>
           ) : (
@@ -849,23 +894,26 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
             </ul>
           ) : null}
 
+          <details className="automation-history-disclosure">
+            <summary>{t("automation.history.title")} <span>{history.length}</span></summary>
           <div className="automation-history-head">
             <h2>{t("automation.history.title")}</h2>
-            {rules.length > 1 ? (
+            {historyRules.size > 1 ? (
               <select
                 aria-label={t("automation.history.filterLabel")}
                 value={shownHistoryRule ?? ""}
                 onChange={(event) => setHistoryRuleId(event.target.value === "" ? null : event.target.value)}
               >
                 <option value="">{t("automation.history.allRules")}</option>
-                {rules.map((rule) => (
-                  <option key={rule.rule_id} value={rule.rule_id}>
-                    {ruleTitle(rule.spec, t)}
+                {[...historyRules].map(([id, name]) => (
+                  <option key={id} value={id}>
+                    {name}
                   </option>
                 ))}
               </select>
             ) : null}
           </div>
+          <small className="automation-hint">{t("automation.history.retention")}</small>
           {shownHistory.length === 0 ? (
             <p className="automation-empty">
               {t(shownHistoryRule ? "automation.history.emptyFiltered" : "automation.history.empty")}
@@ -882,6 +930,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
               ))}
             </ul>
           )}
+          </details>
         </section>
       </div>
     </main>
@@ -1476,20 +1525,21 @@ function HistoryRow(props: {
   const { t } = useI18n();
   const { entry } = props;
   const reason = automationReasonText(entry.reason_code, t);
-  const name = entry.name ?? (props.rule ? ruleTitle(props.rule.spec, t) : (entry.text ?? ""));
+  const name = entry.name ?? (props.rule ? ruleTitle(props.rule.spec, t) : t("automation.title"));
   // 보낸(보내려던) 텍스트 — 차례대로 보내기에서는 어느 단계였는지가 여기 보인다.
-  const text = entry.text != null && entry.text !== "" && entry.text !== name ? entry.text : null;
+  const text = entry.text != null && entry.text !== "" ? entry.text : null;
   return (
     <li className={`automation-history-row change-${entry.change}`}>
-      <span className="automation-history-time">{new Date(entry.at_ms).toLocaleTimeString()}</span>
+      <span className="automation-history-time">{new Date(entry.at_ms).toLocaleString()}</span>
       <span className="automation-history-change">{t(changeKey(entry.change))}</span>
       <span className="automation-history-rule" title={name}>
         {name}
       </span>
       {text ? (
-        <code className="automation-history-text" title={text}>
-          {text}
-        </code>
+        <details className="automation-history-text">
+          <summary>{t("automation.history.showText")}</summary>
+          <code>{text}</code>
+        </details>
       ) : null}
       {entry.session_id ? <span className="automation-history-target">{props.labelFor(entry.session_id)}</span> : null}
       {reason ? <span className="automation-history-reason">{reason}</span> : null}

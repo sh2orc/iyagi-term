@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 
 use rusqlite::Connection;
 use term_contracts::agent_session::AgentSessionRecord;
-use term_contracts::automation::AutomationRule;
+use term_contracts::automation::{AutomationChangedPayload, AutomationRule};
 use term_contracts::ids::{AutomationId, ScheduleId, SessionId, WorkloadId};
 use term_contracts::schedule::{ScheduledCommand, ScheduledCommandStatus};
 use term_contracts::snapshot::QueueReason;
@@ -192,6 +192,11 @@ pub(crate) enum WriterCommand {
     PruneEndedAutomationRules {
         keep: usize,
         reply: ReplySender<usize>,
+    },
+    AppendAutomationHistory {
+        events: Vec<AutomationChangedPayload>,
+        keep: usize,
+        reply: ReplySender<()>,
     },
     Shutdown {
         reply: Sender<()>,
@@ -472,6 +477,13 @@ fn writer_loop(mut conn: Connection, commands: Receiver<WriterCommand>) {
             }
             WriterCommand::PruneEndedAutomationRules { keep, reply } => {
                 let _ = reply.send(ops::prune_ended_automation_rules(&mut conn, keep));
+            }
+            WriterCommand::AppendAutomationHistory {
+                events,
+                keep,
+                reply,
+            } => {
+                let _ = reply.send(ops::append_automation_history(&mut conn, &events, keep));
             }
             WriterCommand::Shutdown { reply } => {
                 let _ = reply.send(());

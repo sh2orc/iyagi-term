@@ -59,9 +59,8 @@ import { t, useI18n, useI18nStore } from "../i18n";
 import type { Language } from "../i18n";
 import { getManagedRunDeps } from "../features/workloads/managedRunDeps";
 import { getLastQuickstart, rememberQuickstart } from "../features/workloads/quickstartMemory";
-import { candidatesForKind, discoverClis } from "../features/profiles/probe";
-import { isWindowsShellShim } from "../features/profiles/validation";
-import type { CliCandidate, CliCandidateKind } from "../features/profiles/probeTypes";
+import { discoverAgentPrograms, discoverResumeProgram, type DetectedAgentProgram } from "../features/profiles/autoDiscovery";
+import type { CliKind } from "../features/profiles/types";
 import { terminalDisplayTitle } from "../features/terminal/shellEnvironment";
 import { agentTitleLabel, resolveAgentActivity } from "../features/terminal/agentNames";
 import { useTerminalActivity } from "../features/terminal/activity";
@@ -89,26 +88,6 @@ export interface WorkbenchProps {
   platform?: Platform;
   projectRoot?: string | null;
   home?: string;
-}
-
-/**
- * 재개용 CLI 탐지 결과 캐시(04-ui §5): 기록에 실행 경로가 없는 세션을
- * 이어서 열 때마다 PATH를 다시 훑지 않는다. 성공한 탐지는 앱 수명 동안
- * 그대로 쓰고, 실패·빈 결과는 기억하지 않아 다음 시도에서 다시 묻는다
- * (앱을 켠 뒤 CLI를 설치한 경우).
- */
-let agentCliDiscovery: ReturnType<typeof discoverClis> | null = null;
-
-function discoverAgentClisOnce(
-  probe: NonNullable<Parameters<typeof discoverClis>[0]>,
-): ReturnType<typeof discoverClis> {
-  if (!agentCliDiscovery) {
-    agentCliDiscovery = discoverClis(probe).then((state) => {
-      if (state.status !== "ready" || state.candidates.length === 0) agentCliDiscovery = null;
-      return state;
-    });
-  }
-  return agentCliDiscovery;
 }
 
 export function Workbench(props: WorkbenchProps): JSX.Element {
@@ -194,19 +173,11 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
           onOpen: (terminal, dom) => attachWebKitImeBridge(dom as HTMLElement, terminal),
         }),
         platform,
-        // 에이전트 세션 재개(04-ui §5): 기록에 절대 경로가 없을 때만 PATH
-        // 탐지 결과에서 같은 종류의 CLI를 고른다. 없으면 null — 컨트롤러가
-        // 문구만 띄우고 아무것도 실행하지 않는다. 탐지는 한 번만 한다
-        // (discoverAgentClisOnce — 재개마다 PATH를 다시 훑지 않는다).
-        resolveAgentProgram: async (kind) => {
-          const probe = getManagedRunDeps()?.probe ?? null;
-          if (!probe) return null;
-          const state = await discoverAgentClisOnce(probe);
-          if (state.status !== "ready") return null;
-          const candidate = candidatesForKind(state.candidates, kind).find(
-            (c) => !(platform === "windows" && isWindowsShellShim(c.program)),
-          );
-          return candidate?.program ?? null;
+        resolveAgentCommand: async (kind, savedProgram) => {
+          const probe = getManagedRunDeps()?.probe;
+          const agent = probe && await discoverResumeProgram(probe, kind, savedProgram);
+          if (!agent) return null;
+          return { program: agent.interpreter?.executable ?? agent.program, argv: agent.interpreter?.scriptArgvPrefix ?? [] };
         },
         config: { projectRoot: props.projectRoot ?? null, home: props.home },
         quit: isTauri() ? tauriQuitPort() : undefined,
@@ -707,7 +678,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
             ) : activeTab && activeTab.kind === "agent-view" ? (
               <MissionAgentView missionId={activeTab.missionId} taskId={activeTab.taskId} />
             ) : (
-              <EmptyProject platform={platform} />
+              <EmptyProject />
             )}
           </div>
           <QueueDrawer />
@@ -741,43 +712,37 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   );
 }
 
-function EmptyProject(props: { platform: Platform }): JSX.Element {
+function EmptyProject(): JSX.Element {
   const controller = useController();
   const openModal = useWorkbenchStore((s) => s.openModal);
   const { t } = useI18n();
-  const [candidates, setCandidates] = useState<CliCandidate[] | null>(null);
+  const [programs, setPrograms] = useState<Map<CliKind, DetectedAgentProgram> | null>(null);
 
-  // 퀵스타트 최소판(W1-10): 감지된 CLI 후보를 보여 주고 기본 관리 정책으로
-  // 1-클릭 실행한다 — 정체성 증명이 첫 30분 안에 나도록 하는 활성화 단계.
   useEffect(() => {
     let active = true;
-    const probe = getManagedRunDeps()?.probe ?? null;
+    const probe = getManagedRunDeps()?.probe;
     if (!probe) {
-      setCandidates([]);
+      setPrograms(new Map());
       return;
     }
-    void discoverClis(probe).then((state) => {
-      if (active) setCandidates(state.status === "ready" ? state.candidates : []);
-    });
+    void discoverAgentPrograms(probe).then(
+      (found) => { if (active) setPrograms(found); },
+      () => { if (active) setPrograms(new Map()); },
+    );
     return () => { active = false; };
   }, []);
 
   const quickstart = useMemo(() => {
-    if (!candidates) return null;
-    const kinds: CliCandidateKind[] = ["codex", "claude", "opencode"];
-    const list = kinds
-      .map((kind) => candidatesForKind(candidates, kind)[0])
-      .filter((c): c is CliCandidate => Boolean(c))
-      .filter((c) => !(props.platform === "windows" && isWindowsShellShim(c.program)));
+    if (!programs) return null;
+    const list = Array.from(programs, ([kind, chosen]) => ({ kind, ...chosen }));
     // 마지막으로 쓴 CLI를 맨 앞으로(W3-4) — 두 번째 방문부터 1-클릭이
     // 더 짧아진다.
     const last = getLastQuickstart();
     if (!last) return list;
     return [...list.filter((c) => c.program === last), ...list.filter((c) => c.program !== last)];
-  }, [candidates, props.platform]);
+  }, [programs]);
 
-  const runQuickstart = (candidate: CliCandidate) => {
-    const name = candidate.kind === "claude" ? "claude" : candidate.kind === "opencode" ? "opencode" : "codex";
+  const runQuickstart = (candidate: DetectedAgentProgram & { kind: CliKind }) => {
     // Claude 빠른 실행만 제공자 라우팅(Z.ai) 대상 — 구 데몬이면 실행하지 않고 알린다
     // (조용히 Anthropic으로 떨어지지 않는다).
     const routing = claudeProviderFor(
@@ -791,12 +756,15 @@ function EmptyProject(props: { platform: Platform }): JSX.Element {
     }
     rememberQuickstart(candidate.program);
     void controller.runManaged({
-      program: candidate.program,
-      argv: autonomyArgv(candidate.kind, [], autonomyEnabled(candidate.kind, usePreferences.getState())),
+      program: candidate.interpreter?.executable ?? candidate.program,
+      argv: [
+        ...(candidate.interpreter?.scriptArgvPrefix ?? []),
+        ...autonomyArgv(candidate.kind, [], autonomyEnabled(candidate.kind, usePreferences.getState())),
+      ],
       cwd: controller.defaultCwd(),
       priority: 1,
       reservationBytes: "2147483648",
-      title: name,
+      title: candidate.kind,
       claudeProvider: routing.provider,
     });
   };

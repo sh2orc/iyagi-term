@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 use rusqlite::{Connection, OpenFlags};
 use term_contracts::agent_session::AgentSessionRecord;
-use term_contracts::automation::AutomationRule;
+use term_contracts::automation::{AutomationChangedPayload, AutomationRule};
 use term_contracts::ids::{AutomationId, RequestId, ScheduleId, SessionId, WorkloadId};
 use term_contracts::mission::types::{Id as MissionId, Mission};
 use term_contracts::schedule::{ScheduledCommand, ScheduledCommandStatus};
@@ -444,6 +444,25 @@ impl Storage {
     /// 저장된 규칙 전부(살아 있는 것 먼저). 읽지 못하는 행은 건너뛴다.
     pub fn list_automation_rules(&self) -> StorageResult<Vec<AutomationRule>> {
         self.read(queries::list_automation_rules)
+    }
+
+    pub fn append_automation_history(
+        &self,
+        events: Vec<AutomationChangedPayload>,
+        keep: usize,
+    ) -> StorageResult<()> {
+        self.exec(|reply| WriterCommand::AppendAutomationHistory {
+            events,
+            keep,
+            reply,
+        })
+    }
+
+    pub fn list_automation_history(
+        &self,
+        limit: usize,
+    ) -> StorageResult<Vec<AutomationChangedPayload>> {
+        self.read(|conn| queries::list_automation_history(conn, limit))
     }
 
     /// 실행이 가까운 진행 중 예약 우선, 그다음 최근 완료 순(상한 `limit`건).

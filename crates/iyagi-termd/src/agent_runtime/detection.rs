@@ -80,9 +80,12 @@ impl DetectionEnv {
             } else {
                 None
             },
-            system_dirs: if cfg!(windows) {
-                Vec::new()
-            } else {
+            system_dirs: {
+                #[cfg(windows)]
+                {
+                    term_integrations::system::extra_install_dirs()
+                }
+                #[cfg(not(windows))]
                 vec![
                     PathBuf::from("/opt/homebrew/bin"),
                     PathBuf::from("/usr/local/bin"),
@@ -205,18 +208,13 @@ pub fn detect_one(
 
 // ---- executable lookup -----------------------------------------------------
 
-fn program_names(runtime: RuntimeKind) -> Vec<String> {
-    let stem = match runtime {
+fn program_name(runtime: RuntimeKind) -> Option<&'static str> {
+    Some(match runtime {
         RuntimeKind::Codex => "codex",
         RuntimeKind::Claude => "claude",
         RuntimeKind::Opencode => "opencode",
-        RuntimeKind::Fake => return Vec::new(),
-    };
-    if cfg!(windows) {
-        vec![format!("{stem}.exe"), format!("{stem}.cmd")]
-    } else {
-        vec![stem.to_owned()]
-    }
+        RuntimeKind::Fake => return None,
+    })
 }
 
 fn under(base: &Path, parts: &[&str]) -> PathBuf {
@@ -251,6 +249,7 @@ pub fn search_dirs(runtime: RuntimeKind, env: &DetectionEnv) -> Vec<PathBuf> {
 }
 
 /// Regular file (symlinks followed) that the platform would execute.
+#[cfg(not(windows))]
 fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -272,14 +271,20 @@ fn is_executable_file(path: &Path) -> bool {
 /// First executable candidate as an absolute UTF-8 path (not canonicalized,
 /// so a package-manager symlink keeps working across upgrades).
 pub fn find_program(runtime: RuntimeKind, env: &DetectionEnv) -> Option<String> {
-    let names = program_names(runtime);
-    search_dirs(runtime, env).iter().find_map(|dir| {
-        names
-            .iter()
-            .map(|name| dir.join(name))
+    let name = program_name(runtime)?;
+    let dirs = search_dirs(runtime, env);
+    #[cfg(windows)]
+    {
+        use term_integrations::system::{scan_clis_in_dirs, spawnable_program};
+        spawnable_program(&scan_clis_in_dirs(&dirs), name)
+    }
+    #[cfg(not(windows))]
+    {
+        dirs.iter()
+            .map(|dir| dir.join(name))
             .find(|candidate| is_executable_file(candidate))
             .and_then(|candidate| candidate.to_str().map(str::to_owned))
-    })
+    }
 }
 
 // ---- login markers and configured models ------------------------------------

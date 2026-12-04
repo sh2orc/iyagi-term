@@ -60,7 +60,7 @@
 /* 폼은 고정 폭 기둥, 목록은 나머지 — 각자 스크롤한다. 좁은 창에서는 위아래로 쌓는다. */
 .automation-body {
   display: grid;
-  grid-template-columns: minmax(340px, 440px) minmax(0, 1fr);
+  grid-template-columns: minmax(380px, 520px) minmax(0, 1fr);
   flex: 1;
   min-height: 0;
 }
@@ -75,9 +75,125 @@
 .automation-form {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 18px;
   border-right: 1px solid var(--border);
   background: var(--bg-panel);
+}
+
+.automation-form-heading p {
+  margin: 6px 0 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.automation-basic-field {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  gap: 10px;
+}
+
+.automation-basic-field legend {
+  padding: 0 5px;
+}
+
+.automation-section-number {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--accent-strong);
+  color: #fff;
+  font-size: 11px;
+}
+
+.automation-safety-summary {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.automation-advanced,
+.automation-history-disclosure {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.automation-advanced > summary,
+.automation-history-disclosure > summary {
+  padding: 12px 14px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.automation-advanced > summary small {
+  display: block;
+  margin: 5px 0 0 17px;
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.automation-advanced-content {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 4px 14px 14px;
+}
+
+.automation-side-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.automation-side-heading span,
+.automation-history-disclosure > summary span {
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.automation-history-disclosure {
+  margin-top: 18px;
+  padding: 0 14px 14px;
+}
+
+.automation-history-disclosure > summary {
+  margin: 0 -14px;
+}
+
+.automation-history-disclosure:not([open]) {
+  padding-bottom: 0;
+}
+
+.automation-history-disclosure .automation-history-head {
+  margin-top: 4px;
+}
+
+.automation-ai-intro {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.automation-ai-intro p {
+  margin: 6px 0 10px;
+  color: var(--fg-muted);
+  line-height: 1.5;
+}
+
+.automation-ai-intro button {
+  padding: 7px 10px;
 }
 
 @media (max-width: 900px) {
@@ -215,7 +331,7 @@
 .automation-segmented label {
   display: inline-flex;
   align-items: center;
-  padding: 4px 10px;
+  padding: 7px 11px;
   border: 1px solid var(--border);
   border-radius: 999px;
   font-size: 12px;
@@ -616,6 +732,7 @@
 }
 
 .automation-history-row {
+  flex-wrap: wrap;
   padding: 3px 8px;
   border-color: transparent;
   border-bottom-color: var(--border);
@@ -650,14 +767,21 @@
 }
 
 .automation-history-text {
-  flex: 0 1 auto;
+  flex: 1 0 100%;
   min-width: 0;
-  max-width: 40%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   color: var(--fg-muted);
   font-family: "Nanum Gothic Coding", "Segoe UI", monospace;
+}
+
+.automation-history-text summary {
+  cursor: pointer;
+}
+
+.automation-history-text code {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
 .automation-once-target,

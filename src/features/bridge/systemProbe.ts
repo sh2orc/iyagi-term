@@ -131,7 +131,7 @@ export function mockSystemProbe(): SystemProbe {
       return MOCK_SHELLS.map((shell) => ({ ...shell }));
     },
     async locateProgram(name: string): Promise<string | null> {
-      return name === "node" ? "C:\\Program Files\\nodejs\\node.exe" : null;
+      return name === "node" || name === "node.exe" ? "C:\\Program Files\\nodejs\\node.exe" : null;
     },
   };
 }

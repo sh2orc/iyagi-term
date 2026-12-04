@@ -55,7 +55,7 @@ and each time the rule fires the AI reads the terminal and writes the next instr
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.19_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.19/IYAGI.Term_0.1.19_aarch64.dmg) | `4576072d525beef5c7cc66a5429b7b40112bad15d44f9615ab790ea367fcabdd` |
 
 The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
-Windows installers for 0.1.19 have not been built yet; the 0.1.15 ones remain on that release.
+Windows installers for 0.1.19 have not been built yet; the latest Windows build is 0.1.18.
 
 ## 0.1.18 — 2026-12-04
 
@@ -87,9 +87,14 @@ first response.
 | Platform | File | SHA-256 |
 |---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.18_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_aarch64.dmg) | `eda0b4cfc02b98fc40bed9bba761b5ebe65627b9c235a2089fba14e7dbadb390` |
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.18_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64-setup.exe) | `cc18f81f5f4eaafd7214440453849bc772511bf0bfbad531d15b0e0fab4f554d` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.18_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64_en-US.msi) | `8928477bc6e2d9bfe6976f3e5075a74293ee14606f38686dd8e520d4223ad585` |
 
 The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
-Windows installers for 0.1.18 have not been built yet; the 0.1.15 ones remain on that release.
+The Windows installers (added 2026-12-04) were built from the unmodified `v0.1.18` tag. They are
+not code-signed, so SmartScreen may warn; check the hash first and use one installer, not both.
+The memory resource guard does not act on Windows yet, and the installers and the app window have
+not been tested.
 
 ## 0.1.17 — 2026-12-04
 

@@ -29,15 +29,15 @@ Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-
 
 **Latest: [0.1.19](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.19)** (2026-12-04) —
 Auto input can let an AI write each instruction from a goal, through an OpenAI-compatible API.
-macOS only; Windows stays on
-[0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15).
+macOS only; Windows is on
+[0.1.18](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18).
 See [what's new](#whats-new-in-0119).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
     <img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download IYAGI Terminal for macOS (Apple Silicon)">
   </a>
-  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15">
+  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18">
     <img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20x64-0078D4?style=for-the-badge" alt="Download IYAGI Terminal for Windows (x64)">
   </a>
 </p>
@@ -45,11 +45,11 @@ See [what's new](#whats-new-in-0119).
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.19_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.19/IYAGI.Term_0.1.19_aarch64.dmg) | 18 MB | `4576072d525beef5c7cc66a5429b7b40112bad15d44f9615ab790ea367fcabdd` |
-| Windows · x64 (setup) | [`IYAGI.Term_0.1.15_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64-setup.exe) | 12 MB | `de904eebc0148b8b295dbca386fd83c8cbadd70c4e3fca8230bb7364dbb9b17e` |
-| Windows · x64 (MSI) | [`IYAGI.Term_0.1.15_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64_en-US.msi) | 16 MB | `e7b09f3fdd015582deccfe5485df71dd7cc9318915f451ebc804fa3cbbe8c475` |
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.18_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64-setup.exe) | 12 MB | `cc18f81f5f4eaafd7214440453849bc772511bf0bfbad531d15b0e0fab4f554d` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.18_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64_en-US.msi) | 16 MB | `8928477bc6e2d9bfe6976f3e5075a74293ee14606f38686dd8e520d4223ad585` |
 
-Windows installers for 0.1.16 to 0.1.19 have not been built yet, so the Windows button and rows
-above point to 0.1.15.
+The Windows installers for 0.1.19 have not been built yet, so the Windows button and rows above
+point to 0.1.18.
 
 Check the download before opening it:
 
@@ -60,7 +60,7 @@ shasum -a 256 ~/Downloads/IYAGI.Term_0.1.19_aarch64.dmg
 
 ```powershell
 # Windows
-Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.15_x64-setup.exe" -Algorithm SHA256
+Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.18_x64-setup.exe" -Algorithm SHA256
 ```
 
 The result must match the hash above, the hash in [RELEASE.md](RELEASE.md) and the digest
@@ -74,10 +74,9 @@ The Windows installers and the programs inside them are **not code-signed**. Sma
 the two installers, not both. The daemon needs the Microsoft Visual C++ 2015–2022 Redistributable
 (x64), and the app uses the WebView2 runtime.
 
-They were built on a Windows machine from the `v0.1.15` source. The memory resource guard does not
-act on Windows yet (no per-process suspend or kernel memory-pressure signal). Clippy and the
-`iyagi-app` unit tests pass, several daemon suites still fail on Windows, and the installers and
-the app window have not been tested.
+They were built on a Windows machine from the unmodified `v0.1.18` tag. The memory resource guard
+does not act on Windows yet (no per-process suspend or kernel memory-pressure signal). The
+installers and the app window have not been tested.
 </details>
 
 <details>

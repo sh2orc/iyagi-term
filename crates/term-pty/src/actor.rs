@@ -34,8 +34,8 @@ use term_contracts::ids::SessionId;
 use term_contracts::session::limits::OUTPUT_HIGH_BYTES;
 
 use crate::input::{
-    Clock, DedupBegin, InputDedup, InputOutcome, InputQueue, InputQueueError, ResizeCoalescer,
-    SystemClock,
+    Clock, DedupBegin, InputChunk, InputDedup, InputOutcome, InputQueue, InputQueueError,
+    ResizeCoalescer, SystemClock,
 };
 use crate::pty::{validate_size, PtyHandle};
 
@@ -391,6 +391,26 @@ pub enum InputReply {
     Replayed { outcome: InputOutcome },
 }
 
+/// Runs a queued command as text, a pause, and Enter without allowing another
+/// queued write to run between those steps. Normal input stays a single write.
+fn write_queued_input<E>(
+    chunk: &InputChunk,
+    mut write: impl FnMut(&[u8]) -> Result<usize, E>,
+    pause: impl FnOnce(Duration),
+) -> Result<usize, E> {
+    if let Some(delay) = chunk.submit_delay {
+        if chunk.bytes.last() == Some(&b'\r') {
+            let (text, enter) = chunk.bytes.split_at(chunk.bytes.len() - 1);
+            let written = if text.is_empty() { 0 } else { write(text)? };
+            if !text.is_empty() {
+                pause(delay);
+            }
+            return write(enter).map(|n| written + n);
+        }
+    }
+    write(&chunk.bytes)
+}
+
 /// input_id별 쓰기 완료 대기자(W2: `session.input` 완료 응답).
 /// writer 스레드가 결과를 알리는 순간 fan-out한다. 대기자가 이미 떠난
 /// send 실패는 조용히 무시된다(수신기 drop).
@@ -554,6 +574,38 @@ impl SessionActorHandle {
         data: &[u8],
         timeout: std::time::Duration,
     ) -> Result<InputReply, ActorError> {
+        self.write_input_await_inner(input_id, data, None, timeout)
+    }
+
+    /// Queue the text and a separate Enter as one indivisible input operation.
+    /// The pause starts after the text actually reaches the PTY writer.
+    pub fn write_input_then_enter_await(
+        &self,
+        input_id: &str,
+        text: &[u8],
+        delay: Duration,
+        timeout: Duration,
+    ) -> Result<InputReply, ActorError> {
+        let len = text.len().saturating_add(1);
+        if len > crate::input::MAX_CHUNK_BYTES {
+            return Err(ActorError::Input(InputQueueError::ChunkTooLarge {
+                len,
+                max: crate::input::MAX_CHUNK_BYTES,
+            }));
+        }
+        let mut data = Vec::with_capacity(len);
+        data.extend_from_slice(text);
+        data.push(b'\r');
+        self.write_input_await_inner(input_id, &data, Some(delay), timeout)
+    }
+
+    fn write_input_await_inner(
+        &self,
+        input_id: &str,
+        data: &[u8],
+        submit_delay: Option<Duration>,
+        timeout: Duration,
+    ) -> Result<InputReply, ActorError> {
         let mut dedup = self.shared.dedup.lock().unwrap_or_else(|p| p.into_inner());
         // 재생이 막힘 거절보다 먼저다(`write_input`과 같은 이유). 거절로 끝나면
         // dedup 자리를 돌려놓는다.
@@ -567,7 +619,10 @@ impl SessionActorHandle {
         // 등록 → enqueue 순서가 경쟁을 없앤다: writer가 그새 끝내도
         // channel에 이미 쌓여 있어 recv로 받는다.
         let rx = self.shared.completions.register(input_id);
-        match self.input.try_enqueue(input_id, data) {
+        match self
+            .input
+            .try_enqueue_with_submit_delay(input_id, data, submit_delay)
+        {
             Ok(()) => {}
             Err(e) => {
                 // 아무것도 writer에 닿지 않았다: 완료 통지가 올 리 없으니
@@ -888,7 +943,11 @@ pub fn start(
                 };
                 // One outstanding write at a time: this thread is the only
                 // producer of pty writes, and it writes one whole chunk.
-                let outcome = match writer_pty.write_input(&chunk.bytes) {
+                let outcome = match write_queued_input(
+                    &chunk,
+                    |bytes| writer_pty.write_input(bytes),
+                    std::thread::sleep,
+                ) {
                     Ok(n) => InputOutcome::Accepted(n as u32),
                     // Write failed after (at most partial) bytes went out:
                     // outcome unknown, bridge never re-sends automatically.
@@ -1445,7 +1504,83 @@ fn event_output_len(event: &ActorEvent) -> usize {
 #[cfg(test)]
 mod completion_tests {
     use super::*;
+    use std::cell::RefCell;
     use std::time::Duration;
+
+    #[test]
+    fn automated_text_and_enter_are_distinct_ordered_writes() {
+        let delay = Duration::from_millis(500);
+        let chunk = InputChunk {
+            input_id: "automatic".into(),
+            bytes: b"prompt\r".to_vec(),
+            submit_delay: Some(delay),
+        };
+        let events = RefCell::new(Vec::new());
+        let count = write_queued_input(
+            &chunk,
+            |bytes| {
+                events
+                    .borrow_mut()
+                    .push(format!("write:{}", String::from_utf8_lossy(bytes)));
+                Ok::<_, ()>(bytes.len())
+            },
+            |duration| {
+                events
+                    .borrow_mut()
+                    .push(format!("wait:{}", duration.as_millis()))
+            },
+        )
+        .unwrap();
+        assert_eq!(count, 7);
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "write:prompt".to_owned(),
+                "wait:500".to_owned(),
+                "write:\r".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn automated_input_does_not_send_enter_if_text_write_fails() {
+        let chunk = InputChunk {
+            input_id: "automatic".into(),
+            bytes: b"prompt\r".to_vec(),
+            submit_delay: Some(Duration::from_millis(500)),
+        };
+        let writes = RefCell::new(0);
+        let result = write_queued_input(
+            &chunk,
+            |_| {
+                *writes.borrow_mut() += 1;
+                Err::<usize, _>("write failed")
+            },
+            |_| panic!("must not wait after a failed text write"),
+        );
+        assert_eq!(result, Err("write failed"));
+        assert_eq!(*writes.borrow(), 1);
+    }
+
+    #[test]
+    fn ordinary_input_remains_a_single_write() {
+        let chunk = InputChunk {
+            input_id: "manual".into(),
+            bytes: b"prompt\r".to_vec(),
+            submit_delay: None,
+        };
+        let writes = RefCell::new(Vec::new());
+        write_queued_input(
+            &chunk,
+            |bytes| {
+                writes.borrow_mut().push(bytes.to_vec());
+                Ok::<_, ()>(bytes.len())
+            },
+            |_| panic!("ordinary input must not be delayed"),
+        )
+        .unwrap();
+        assert_eq!(writes.into_inner(), [b"prompt\r".to_vec()]);
+    }
 
     #[test]
     fn completions_fan_out_to_registered_waiters() {

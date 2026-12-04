@@ -17,6 +17,7 @@ export function autoContinueReasonText(reason: string | null | undefined): strin
     case "guard-suspended":
     case "user-input":
     case "write-failed":
+    case "delivery-unconfirmed":
       return t(`autoContinue.reason.${reason}`);
     default:
       return reason;

@@ -15,16 +15,19 @@ use term_contracts::ids::{SessionId, WorkloadId};
 use term_contracts::rpc::RpcEventKind;
 use term_contracts::schedule::limits;
 use term_contracts::schedule::{ScheduleOutcome, ScheduledCommand, ScheduledCommandStatus};
-use term_pty::actor::{ActorError, SessionActorHandle};
-use term_pty::input::InputQueueError;
+use term_pty::actor::{ActorError, InputReply, SessionActorHandle};
+use term_pty::input::{InputOutcome, InputQueueError};
 
 use crate::state::DaemonState;
 
-/// 만료 확인 주기. 사람이 체감하는 예약 정확도(1초 미만 오차)에 충분하고
-/// 유휴 틱은 락 없는 스토리지 조회 한 번으로 끝난다.
+/// 만료 확인 주기. 자동 제출은 텍스트 기록 뒤 별도의 대기를 더하며,
+/// 여러 예약이 동시에 만료되거나 PTY가 막히면 더 늦어질 수 있다.
 const TICK: Duration = Duration::from_millis(500);
-/// PTY 쓰기 완료 대기 — `session.input`와 같은 상한(W2, ADR-5).
-const WRITE_TIMEOUT: Duration = Duration::from_millis(750);
+/// 텍스트와 Enter 사이 여유: 대화형 CLI의 빠른 붙여넣기 판정이 끝날 시간.
+/// Enter까지 하나의 큐 항목으로 묶어 그 사이 다른 입력이 섞이지 않게 한다.
+const SUBMIT_DELAY: Duration = Duration::from_millis(500);
+/// Enter 전 대기 시간을 포함한 PTY 쓰기 완료 대기.
+const WRITE_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// 벽시계 unix epoch ms. 예약 시각은 사용자가 고른 "몇 시" 그 자체라
 /// 단조 시계(`DaemonState::now_ms`, 기동 후 경과)가 아니라 벽시계로 다룬다
@@ -103,15 +106,21 @@ fn fire_one(state: Arc<DaemonState>, record: ScheduledCommand) {
     // 안 되기 때문이다(실패한 시도는 dedup 자리를 돌려놓지만, 타임아웃된
     // 시도는 완료될 수 있어 재생 위험이 있다).
     let input_id = format!("sched-{}-a{}", record.schedule_id, record.attempts);
-    let data = command_bytes(&record.command);
-    match actor.write_input_await(&input_id, &data, WRITE_TIMEOUT) {
-        // Written·Queued·Replayed 모두 "입력이 받아들여졌다"다. Queued는
-        // 상한 안에 쓰기가 끝나지 않은 것(나중에 완료됨)이지 실패가
-        // 아니고, Replayed는 같은 시도가 이미 반영된 것이다 — 어느 쪽도
-        // 재전송하지 않는다(session.input와 같은 계약).
-        Ok(_) => {
+    match write_automated_command(&actor, &input_id, &record.command) {
+        Ok(reply) => {
             crate::model_watch::note_input(state.now_ms(), &session.workload_id);
-            finish(&state, &record, ScheduledCommandStatus::Fired, None);
+            if write_confirmed(reply) {
+                finish(&state, &record, ScheduledCommandStatus::Fired, None);
+            } else {
+                // 큐의 입력이 나중에 반영될 수 있다. 다시 보내지 않고 결과를
+                // 확인할 수 없다고 알려 중복 전송을 피한다.
+                finish(
+                    &state,
+                    &record,
+                    ScheduledCommandStatus::Failed,
+                    Some("delivery-unconfirmed"),
+                );
+            }
         }
         Err(error) => match classify_write_error(&error) {
             FailureKind::Retryable => retry_or_fail(&state, &record),
@@ -139,6 +148,28 @@ pub(crate) fn actor_for(
             .actor
             .clone()
     })
+}
+
+/// 공유 자동 입력 경로. 마지막 CR은 text와 별도로 전송하되 큐에서는
+/// 같은 작업으로 보관해 다른 입력이 그 사이에 끼어들지 않는다.
+pub(crate) fn write_automated_command(
+    actor: &SessionActorHandle,
+    input_id: &str,
+    command: &str,
+) -> Result<InputReply, ActorError> {
+    let mut data = command_bytes(command);
+    data.pop(); // command_bytes always ends with the submit CR.
+    actor.write_input_then_enter_await(input_id, &data, SUBMIT_DELAY, WRITE_TIMEOUT)
+}
+
+pub(crate) fn write_confirmed(reply: InputReply) -> bool {
+    matches!(
+        reply,
+        InputReply::Written { .. }
+            | InputReply::Replayed {
+                outcome: InputOutcome::Accepted(_)
+            }
+    )
 }
 
 /// 쓰기 실패의 재시도 가능성 분류. 재시도 대상은 "아무것도 writer에 닿지
@@ -284,6 +315,21 @@ mod tests {
     fn command_bytes_stays_under_the_input_chunk_cap() {
         let longest = "x".repeat(limits::COMMAND_MAX_BYTES);
         assert!(command_bytes(&longest).len() <= 4_096);
+    }
+
+    #[test]
+    fn queued_or_unknown_writes_are_not_reported_as_confirmed() {
+        assert!(write_confirmed(InputReply::Written { bytes: 8 }));
+        assert!(write_confirmed(InputReply::Replayed {
+            outcome: InputOutcome::Accepted(8)
+        }));
+        assert!(!write_confirmed(InputReply::Queued { bytes: 8 }));
+        assert!(!write_confirmed(InputReply::Replayed {
+            outcome: InputOutcome::InFlight
+        }));
+        assert!(!write_confirmed(InputReply::Replayed {
+            outcome: InputOutcome::Unknown
+        }));
     }
 
     #[test]

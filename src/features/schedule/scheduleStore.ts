@@ -7,7 +7,8 @@
  * 저널/스크롤백에 있다).
  */
 import { create } from "zustand";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient, ScheduleListPage } from "../daemon/client";
+import { lastTransportStatus, subscribeTransportStatus } from "../daemon/transportFeed";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 import { flashToast } from "../../store/workbenchStore";
 import { useNotificationStore } from "../notifications/notificationStore";
@@ -16,29 +17,69 @@ import { t } from "../../i18n";
 import { scheduleReasonText } from "./scheduleText";
 
 /** 스토어가 쓰는 클라이언트 계약(시험 주입용 좁힘). */
-export interface ScheduleClient extends Pick<DaemonClient, "scheduleList"> {}
+export interface ScheduleClient extends Pick<DaemonClient, "scheduleList" | "scheduleListPage"> {}
 
 interface ScheduleState {
   items: ScheduledCommand[];
-  /** 첫 조회 성공 여부 — 구 데몬(메서드 없음)에서도 대화상자는 열린다. */
+  /** 조회가 끝난 적이 있는가. 실패 시에도 대화상자는 열린다. */
   loaded: boolean;
+  /** 마지막 조회 실패. 기존 목록은 남기되 오래되었을 수 있음을 알린다. */
+  loadError: boolean;
+  paginationSupported: boolean;
+  pageCursor: string;
+  nextCursor: string | null;
+  previousCursors: string[];
+  pageLoading: boolean;
   refresh(client: ScheduleClient): Promise<void>;
+  firstPage(client: ScheduleClient): Promise<void>;
+  nextPage(client: ScheduleClient): Promise<void>;
+  previousPage(client: ScheduleClient): Promise<void>;
 }
 
-export const useScheduleStore = create<ScheduleState>((set) => ({
-  items: [],
-  loaded: false,
-  refresh: async (client) => {
+// 시작, 대화상자 열기, 실행 이벤트가 동시에 조회할 수 있다. 늦게 도착한 예전
+// 응답이 최신 예약 목록이나 오류 상태를 덮어쓰지 않도록 요청 순서를 지킨다.
+let refreshSequence = 0;
+
+export const useScheduleStore = create<ScheduleState>((set, get) => {
+  const loadPage = async (client: ScheduleClient, cursor: string, previous: string[]): Promise<void> => {
+    const sequence = ++refreshSequence;
+    set({ pageLoading: true });
     try {
-      const items = await client.scheduleList();
-      set({ items, loaded: true });
+      let page: ScheduleListPage;
+      if (client.scheduleListPage) {
+        page = await client.scheduleListPage({ cursor });
+      } else {
+        if (cursor) throw new Error("Schedule pagination is unavailable");
+        page = { items: await client.scheduleList(), nextCursor: null, paginationSupported: false };
+      }
+      if (sequence === refreshSequence) set({
+        items: page.items, loaded: true, loadError: false, pageLoading: false,
+        paginationSupported: page.paginationSupported, pageCursor: cursor,
+        nextCursor: page.nextCursor, previousCursors: previous,
+      });
     } catch {
-      // 구 데몬에는 schedule.* 메서드가 없다(INVALID_ARGUMENT 계열) —
-      // 빈 목록으로 조용히 흡수한다(agentSessionList와 같은 예절).
-      set({ items: [], loaded: true });
+      // 연결 실패와 구 데몬(schedule.* 없음)을 빈 예약 목록으로 표시하면
+      // 실제로 남아 있는 예약을 놓칠 수 있다. 마지막 목록을 보존한다.
+      if (sequence === refreshSequence) set({ loaded: true, loadError: true, pageLoading: false });
     }
-  },
-}));
+  };
+  return {
+    items: [], loaded: false, loadError: false, paginationSupported: false,
+    pageCursor: "", nextCursor: null, previousCursors: [], pageLoading: false,
+    refresh: (client) => loadPage(client, get().pageCursor, get().previousCursors),
+    firstPage: (client) => loadPage(client, "", []),
+    nextPage: (client) => {
+      const state = get();
+      if (state.pageLoading || !state.paginationSupported || state.nextCursor === null) return Promise.resolve();
+      return loadPage(client, state.nextCursor, [...state.previousCursors, state.pageCursor]);
+    },
+    previousPage: (client) => {
+      const state = get();
+      if (state.pageLoading || state.previousCursors.length === 0) return Promise.resolve();
+      return loadPage(client, state.previousCursors[state.previousCursors.length - 1], state.previousCursors.slice(0, -1));
+    },
+  };
+});
 
 /**
  * `schedule.fired` 구독(Workbench 효과에서 호출). 토스트는 결과 요약만,
@@ -47,6 +88,23 @@ export const useScheduleStore = create<ScheduleState>((set) => ({
  */
 export function startScheduleSync(client: DaemonClient): () => void {
   void useScheduleStore.getState().refresh(client);
+  let previous = lastTransportStatus();
+  const stopTransport = subscribeTransportStatus((observation) => {
+    const wasConnected = previous?.connected ?? null;
+    const generationChanged = observation.connected && previous?.connected === true &&
+      previous.generation !== null && observation.generation !== null &&
+      previous.generation !== observation.generation;
+    previous = observation;
+    if (!observation.connected && wasConnected !== false) {
+      // 끊기기 전 시작된 조회가 나중에 성공해도 현재 목록인 것처럼 보이지 않게 한다.
+      refreshSequence += 1;
+      useScheduleStore.setState({ loaded: true, loadError: true, pageLoading: false });
+    } else if (observation.connected && (wasConnected === false || generationChanged)) {
+      // 끊김이 두 점검 사이에 끝나면 connected는 그대로지만 generation은 바뀐다.
+      // 재연결 뒤에는 예전 정렬 위치를 버리고 첫 페이지부터 다시 확인한다.
+      void useScheduleStore.getState().firstPage(client);
+    }
+  });
   const subscription = client.events.subscribe((event) => {
     if (event.kind !== "schedule.fired") return;
     const payload = event.payload;
@@ -57,10 +115,9 @@ export function startScheduleSync(client: DaemonClient): () => void {
       payload.outcome === "fired"
         ? t("schedule.toast.fired", { command })
         : payload.outcome === "failed"
-          ? t("schedule.toast.failed", { command })
+          ? t(payload.reason_code === "delivery-unconfirmed" ? "schedule.toast.unconfirmed" : "schedule.toast.failed", { command })
           : t("schedule.toast.skipped", { command, reason: reason ?? t("schedule.reason.unknown") });
-    flashToast(title);
-    useNotificationStore.getState().push({
+    const added = useNotificationStore.getState().push({
       // 멱등 키: 같은 예약의 같은 결과는 두 번 쌓이지 않는다.
       id: `schedule:${payload.schedule_id}:${payload.outcome}`,
       kind: "schedule",
@@ -70,7 +127,13 @@ export function startScheduleSync(client: DaemonClient): () => void {
       sessionId: payload.session_id,
       acknowledged: false,
     });
-    maybeDesktopNotify(t("schedule.title"), title);
+    if (added) {
+      flashToast(title);
+      maybeDesktopNotify(t("schedule.title"), title);
+    }
   });
-  return () => subscription.dispose();
+  return () => {
+    stopTransport();
+    subscription.dispose();
+  };
 }

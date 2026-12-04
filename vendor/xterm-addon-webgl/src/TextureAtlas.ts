@@ -42,7 +42,15 @@ const enum Constants {
    * is enforced to ensure uploading the texture still finishes in a reasonable amount of time. A
    * 4096 squared image takes up 16MB of GPU memory.
    */
-  FORCED_MAX_TEXTURE_SIZE = 4096
+  FORCED_MAX_TEXTURE_SIZE = 4096,
+  /**
+   * The maximum number of pixels held by all pages together (128MB as RGBA). Merging alone does not
+   * bound the atlas: 4 pages become one of twice the size up to the hardware limit, so a long
+   * session of truecolor output grew pages to 8192 squared (256MB each, copied into the GL textures
+   * of every terminal sharing the atlas). This is about three times the visible area of a 5K
+   * display, so glyphs on screen never compete for room.
+   */
+  MAX_ATLAS_PIXELS = 33554432
 }
 
 interface ICharAtlasActiveRow {
@@ -124,7 +132,7 @@ export class TextureAtlas implements ITextureAtlas {
     for (let i = 33; i < 126; i++) {
       queue.enqueue(() => {
         if (!this._cacheMap.get(i, DEFAULT_COLOR, DEFAULT_COLOR, DEFAULT_EXT)) {
-          const rasterizedGlyph = this._drawToCache(i, DEFAULT_COLOR, DEFAULT_COLOR, DEFAULT_EXT, false, undefined);
+          const rasterizedGlyph = this._rasterize(i, DEFAULT_COLOR, DEFAULT_COLOR, DEFAULT_EXT, false, undefined);
           this._cacheMap.set(i, DEFAULT_COLOR, DEFAULT_COLOR, DEFAULT_EXT, rasterizedGlyph);
         }
       });
@@ -157,7 +165,39 @@ export class TextureAtlas implements ITextureAtlas {
     this._pageLayoutVersion++;
   }
 
+  private _contentsLost = false;
+
+  public markContentsLost(): void {
+    this._contentsLost = true;
+  }
+
+  public recoverLostContents(): void {
+    if (this._contentsLost) {
+      this.resetContents();
+    }
+  }
+
+  public resetContents(): void {
+    this._contentsLost = false;
+    this._evictAllPages();
+    // Renderers read pages[0] when they (re)acquire the atlas, so never leave it without a page.
+    this._createNewPage();
+  }
+
   private _createNewPage(): AtlasPage {
+    if (this._pages.length > 0) {
+      let pixels = this._textureSize * this._textureSize;
+      for (const page of this._pages) {
+        // The overflow page is sized by the hardware limit and never grows.
+        if (page !== this._overflowSizePage) {
+          pixels += page.canvas.width * page.canvas.height;
+        }
+      }
+      if (pixels > Constants.MAX_ATLAS_PIXELS) {
+        this._evictAllPages();
+      }
+    }
+
     // Try merge the set of the 4 most used pages of the largest size. This is is deferred to a
     // microtask to ensure it does not interrupt textures that will be rendered in the current
     // animation frame which would result in blank rendered areas. This is actually not that
@@ -307,10 +347,24 @@ export class TextureAtlas implements ITextureAtlas {
   ): IRasterizedGlyph {
     $glyph = cacheMap.get(key, bg, fg, ext);
     if (!$glyph) {
-      $glyph = this._drawToCache(key, bg, fg, ext, restrictToCellHeight, domContainer);
+      $glyph = this._rasterize(key, bg, fg, ext, restrictToCellHeight, domContainer);
       cacheMap.set(key, bg, fg, ext, $glyph);
     }
     return $glyph;
+  }
+
+  /**
+   * Draws a glyph into the atlas. Reading the canvas back can throw (the process behind it may be
+   * gone), which would leave the save() and any clip of the interrupted glyph on the temporary
+   * context and clip every glyph drawn after it. Assigning the width resets the whole state.
+   */
+  private _rasterize(codeOrChars: number | string, bg: number, fg: number, ext: number, restrictToCellHeight: boolean, domContainer: HTMLElement | undefined): IRasterizedGlyph {
+    try {
+      return this._drawToCache(codeOrChars, bg, fg, ext, restrictToCellHeight, domContainer);
+    } catch (e) {
+      this._tmpCanvas.width = this._tmpCanvas.width;
+      throw e;
+    }
   }
 
   private _getColorFromAnsiIndex(idx: number): IColor {

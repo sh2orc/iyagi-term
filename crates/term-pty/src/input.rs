@@ -106,6 +106,9 @@ pub enum InputQueueError {
 pub struct InputChunk {
     pub input_id: String,
     pub bytes: Vec<u8>,
+    /// Automated command: write the final CR separately after this pause.
+    /// Keeping both writes in one queue entry prevents input interleaving.
+    pub submit_delay: Option<Duration>,
 }
 
 struct QueueState {
@@ -154,6 +157,15 @@ impl InputQueue {
     /// Enqueue one chunk (≤ 4 KiB). Non-blocking: `QueueFull` when the 64 KiB
     /// raw budget is exhausted, so callers can surface `BUSY`.
     pub fn try_enqueue(&self, input_id: &str, bytes: &[u8]) -> Result<(), InputQueueError> {
+        self.try_enqueue_with_submit_delay(input_id, bytes, None)
+    }
+
+    pub(crate) fn try_enqueue_with_submit_delay(
+        &self,
+        input_id: &str,
+        bytes: &[u8],
+        submit_delay: Option<Duration>,
+    ) -> Result<(), InputQueueError> {
         Self::validate_chunk(bytes)?;
         let mut state = self.lock();
         if self.shutdown.load(Ordering::Acquire) {
@@ -168,6 +180,7 @@ impl InputQueue {
         state.chunks.push_back(InputChunk {
             input_id: input_id.to_string(),
             bytes: bytes.to_vec(),
+            submit_delay,
         });
         state.total_bytes += bytes.len();
         drop(state);
@@ -188,6 +201,7 @@ impl InputQueue {
                 state.chunks.push_back(InputChunk {
                     input_id: input_id.to_string(),
                     bytes: bytes.to_vec(),
+                    submit_delay: None,
                 });
                 state.total_bytes += bytes.len();
                 drop(state);
@@ -603,6 +617,22 @@ mod tests {
         assert!(!blocked.is_finished(), "must still be waiting for space");
         q.pop(); // open 4 KiB
         assert!(blocked.join().expect("thread"));
+    }
+
+    #[test]
+    fn delayed_submit_stays_one_fifo_item_and_counts_its_enter() {
+        let q = InputQueue::new();
+        q.try_enqueue_with_submit_delay("auto", b"prompt\r", Some(Duration::from_millis(500)))
+            .unwrap();
+        q.try_enqueue("manual", b"x").unwrap();
+        assert_eq!(q.total_bytes(), 8);
+        let first = q.pop().unwrap();
+        assert_eq!(first.bytes.as_slice(), b"prompt\r");
+        assert_eq!(first.submit_delay, Some(Duration::from_millis(500)));
+        let second = q.pop().unwrap();
+        assert_eq!(second.bytes.as_slice(), b"x");
+        assert_eq!(second.submit_delay, None);
+        assert_eq!(q.total_bytes(), 0);
     }
 
     #[test]

@@ -24,6 +24,7 @@ export function scheduleReasonText(
     case "guard-suspended":
     case "session-exited":
     case "write-failed":
+    case "delivery-unconfirmed":
     case "daemon-restart":
       return t(`schedule.reason.${reason}`);
     default:
@@ -52,16 +53,27 @@ export function countdownText(fireAtMs: number, nowMs: number, t: TFunc): string
   return t("schedule.countdown", { time: formatDuration(remaining, t) });
 }
 
-/** `datetime-local` 입력값(로컬 시각 "YYYY-MM-DDTHH:mm")으로 변환. */
+/** `datetime-local` 입력값(로컬 시각, 초 단위)으로 변환. */
 export function toLocalInputValue(ms: number): string {
-  const date = new Date(ms);
+  // 퀵칩의 "+1분"이 분 단위 버림 때문에 실제로는 1초 뒤가 되지 않게 한다.
+  // 입력은 초까지 지원하므로 1초 미만만 올린다.
+  const date = new Date(Math.ceil(ms / 1000) * 1000);
   const pad = (n: number): string => `${n}`.padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const minute = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return date.getSeconds() === 0 ? minute : `${minute}:${pad(date.getSeconds())}`;
 }
 
 /** `datetime-local` 입력값(로컬 시각)을 epoch ms로. 못 쓴 값은 NaN. */
 export function fromLocalInputValue(value: string): number {
-  return new Date(value).getTime();
+  const parts = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value);
+  if (!parts) return NaN;
+  const date = new Date(value);
+  // Date는 서머타임 시작으로 사라진 시각과 잘못된 날짜를 조용히 보정한다.
+  // 입력한 시간과 달리 실행하지 않도록 로컬 필드를 다시 비교한다.
+  if (date.getFullYear() !== Number(parts[1]) || date.getMonth() + 1 !== Number(parts[2]) ||
+      date.getDate() !== Number(parts[3]) || date.getHours() !== Number(parts[4]) ||
+      date.getMinutes() !== Number(parts[5]) || date.getSeconds() !== Number(parts[6] ?? 0)) return NaN;
+  return date.getTime();
 }
 
 /** UTF-8 바이트 길이(명령 상한 검증용 — 데몬 규칙과 같은 단위). */
@@ -74,3 +86,6 @@ export function utf8ByteLength(text: string): number {
  * 거울 — ts-rs는 상수를 내보내지 않으므로 여기서 유지한다).
  */
 export const COMMAND_MAX_BYTES = 4_000;
+
+/** term-contracts의 예약 가능 기간(365일). */
+export const MAX_HORIZON_MS = 365 * 24 * 60 * 60 * 1_000;

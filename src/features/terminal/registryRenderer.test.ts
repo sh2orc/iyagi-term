@@ -280,6 +280,95 @@ describe("TerminalRegistry 렌더러 컨텍스트 상실(WebGL onDead)", () => {
   });
 });
 
+describe("TerminalRegistry 글리프 다시 올리기", () => {
+  function setup() {
+    const renderers: Array<{ dispose: ReturnType<typeof vi.fn>; refresh: ReturnType<typeof vi.fn>; lost: boolean }> = [];
+    const registry = new TerminalRegistry({
+      createTerminal: fakeTerminal,
+      createDom: makeDom,
+      createRenderer: () => {
+        const renderer = { dispose: vi.fn(), refresh: vi.fn(), lost: false };
+        renderers.push(renderer);
+        return { ...renderer, isLost: () => renderer.lost };
+      },
+    });
+    return { registry, renderers };
+  }
+
+  it("보이는 pane의 렌더러만 갱신한다(숨은 것은 다음 mount가 한다)", () => {
+    const { registry, renderers } = setup();
+    registry.acquire("v1").mount(makeParent());
+    const hidden = registry.acquire("v2");
+    hidden.mount(makeParent());
+    hidden.unmount();
+
+    registry.refreshRenderers();
+    expect(renderers[0].refresh).toHaveBeenCalledTimes(1);
+    expect(renderers[1].refresh).not.toHaveBeenCalled();
+    registry.disposeAll();
+  });
+
+  it("메모리 압력이 풀리면 한 번 갱신하고, 그대로인 샘플에는 하지 않는다", () => {
+    const { registry, renderers } = setup();
+    registry.acquire("v1").mount(makeParent());
+    registry.setMemoryPressure("NORMAL");
+    registry.setMemoryPressure("WARNING");
+    registry.setMemoryPressure("CRITICAL");
+    expect(renderers[0].refresh).not.toHaveBeenCalled();
+    registry.setMemoryPressure("NORMAL");
+    registry.setMemoryPressure("NORMAL");
+    expect(renderers[0].refresh).toHaveBeenCalledTimes(1);
+    registry.disposeAll();
+  });
+
+  it("숨은 동안 컨텍스트를 잃은 렌더러는 돌아올 때 새로 만든다", () => {
+    const { registry, renderers } = setup();
+    const entry = registry.acquire("v1");
+    entry.mount(makeParent());
+    entry.unmount();
+    renderers[0].lost = true;
+
+    entry.mount(makeParent());
+    expect(renderers).toHaveLength(2);
+    expect(renderers[0].dispose).toHaveBeenCalledTimes(1);
+    expect(registry.liveRendererCount).toBe(1);
+    registry.disposeAll();
+  });
+
+  it("보이는 동안 컨텍스트를 잃었다면 복구 시 기다리지 않고 교체한다", () => {
+    const { registry, renderers } = setup();
+    registry.acquire("v1").mount(makeParent());
+    renderers[0].lost = true;
+
+    registry.refreshRenderers();
+    expect(renderers).toHaveLength(2);
+    expect(renderers[0].dispose).toHaveBeenCalledTimes(1);
+    expect(registry.liveRendererCount).toBe(1);
+    registry.disposeAll();
+  });
+
+  it("한 pane의 갱신 실패가 다른 pane 복구를 막지 않고 재시도한다", () => {
+    vi.useFakeTimers();
+    const { registry, renderers } = setup();
+    try {
+      registry.acquire("v1").mount(makeParent());
+      registry.acquire("v2").mount(makeParent());
+      renderers[0].refresh.mockImplementationOnce(() => { throw new Error("lost GPU"); });
+
+      registry.refreshRenderers();
+      expect(renderers[0].dispose).toHaveBeenCalledTimes(1);
+      expect(renderers[1].refresh).toHaveBeenCalledTimes(1);
+      expect(registry.liveRendererCount).toBe(1);
+      vi.advanceTimersByTime(2000);
+      expect(renderers).toHaveLength(3);
+      expect(registry.liveRendererCount).toBe(2);
+    } finally {
+      registry.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("TerminalRegistry 렌더러 예산 — 메모리 압력", () => {
   function budgetRegistry() {
     const renderers = trackingRenderers();

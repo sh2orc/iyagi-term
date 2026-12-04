@@ -215,7 +215,12 @@ impl Client {
         format!("{label}-{seq}-{}", Uuid::new_v4())
     }
 
-    async fn call(&self, label: &str, method: &str, params: Value) -> Result<Value, BridgeError> {
+    pub(crate) async fn call(
+        &self,
+        label: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, BridgeError> {
         self.control
             .call(&self.next_request_id(label), method, params)
             .await
@@ -968,4 +973,76 @@ fn frame_revision(frame: &Frame) -> Option<u64> {
         return None;
     };
     event.payload.get("revision").and_then(|v| v.as_u64())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    async fn read_request(peer: &mut DuplexStream) -> Value {
+        let mut header = [0_u8; 4];
+        peer.read_exact(&mut header).await.unwrap();
+        let mut body = vec![0; u32::from_le_bytes(header) as usize];
+        peer.read_exact(&mut body).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn send(peer: &mut DuplexStream, value: Value) {
+        peer.write_all(&term_contracts::rpc::encode_frame(&value).unwrap())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_mission_requests_use_distinct_transport_ids() {
+        let (stream, mut peer) = duplex(8192);
+        let server = tokio::spawn(async move {
+            let hello = read_request(&mut peer).await;
+            send(&mut peer, json!({"v": 1, "id": hello["id"], "result": {
+                "daemon_id": "daemon-1", "protocol": 1,
+                "connection_id": Uuid::new_v4().to_string(), "data_token": "data-token",
+                "capabilities": {
+                    "memory_limit_kind": {"support": "unsupported"}, "cpu_quota": {"support": "supported"},
+                    "process_count_limit": {"support": "supported"}, "tree_accounting": {"support": "supported"},
+                    "reattach": {"support": "supported"}, "resume": {"support": "unsupported"}, "platform": "test"
+                }
+            }})).await;
+            let first = read_request(&mut peer).await;
+            let second = read_request(&mut peer).await;
+            assert_ne!(first["id"], second["id"]);
+            for request in [second, first] {
+                send(
+                    &mut peer,
+                    json!({"v": 1, "id": request["id"], "result": {
+                        "mission_id": request["params"]["mission_id"]
+                    }}),
+                )
+                .await;
+            }
+        });
+        let (connection, hello, _events) =
+            Connection::open(Box::new(stream), "token", HelloRole::Control)
+                .await
+                .unwrap();
+        let connection = Arc::new(connection);
+        let client = Client {
+            control: Arc::clone(&connection),
+            data: connection,
+            hello: hello.unwrap(),
+            daemon_outdated: false,
+            revision: Arc::new(AtomicU64::new(0)),
+            request_seq: AtomicU64::new(0),
+        };
+        let first_id = Uuid::new_v4().to_string();
+        let second_id = Uuid::new_v4().to_string();
+        let (first, second) = tokio::join!(
+            client.mission_snapshot(&first_id),
+            client.mission_snapshot(&second_id)
+        );
+        assert_eq!(first.unwrap()["mission_id"], json!(first_id));
+        assert_eq!(second.unwrap()["mission_id"], json!(second_id));
+        server.await.unwrap();
+    }
 }

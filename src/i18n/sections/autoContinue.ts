@@ -13,6 +13,7 @@ export const ko = {
   "autoContinue.reason.guard-suspended": "자원 가드로 일시정지 중",
   "autoContinue.reason.user-input": "직접 입력이 감지됨",
   "autoContinue.reason.write-failed": "전송 실패",
+  "autoContinue.reason.delivery-unconfirmed": "전송 결과를 확인할 수 없습니다. 나중에 전송될 수도 있으니 터미널을 확인하세요",
   "autoContinue.reason.unknown": "기타",
 };
 
@@ -25,6 +26,7 @@ export const en = {
   "autoContinue.reason.guard-suspended": "suspended by the resource guard",
   "autoContinue.reason.user-input": "manual input detected",
   "autoContinue.reason.write-failed": "write failed",
+  "autoContinue.reason.delivery-unconfirmed": "delivery could not be confirmed and may still complete; check the terminal",
   "autoContinue.reason.unknown": "other",
 };
 

@@ -47,9 +47,22 @@ describe("datetime-local 왕복", () => {
     expect(fromLocalInputValue(toLocalInputValue(ms))).toBe(ms);
   });
 
+  it("초를 보존하고 1초 미만은 올려 퀵 예약이 지정 시간보다 일찍 실행되지 않게 한다", () => {
+    const now = new Date(2026, 9, 20, 14, 5, 59, 980).getTime();
+    const requested = now + 60_000;
+    const input = toLocalInputValue(requested);
+    expect(input).toBe("2026-10-20T14:07");
+    expect(fromLocalInputValue(input) - requested).toBe(20);
+    const withSeconds = new Date(2026, 9, 20, 14, 5, 31).getTime();
+    expect(toLocalInputValue(withSeconds)).toBe("2026-10-20T14:05:31");
+    expect(fromLocalInputValue(toLocalInputValue(withSeconds))).toBe(withSeconds);
+  });
+
   it("못 쓴 값은 NaN", () => {
     expect(Number.isNaN(fromLocalInputValue(""))).toBe(true);
     expect(Number.isNaN(fromLocalInputValue("not-a-date"))).toBe(true);
+    expect(Number.isNaN(fromLocalInputValue("2026-02-30T12:00"))).toBe(true);
+    expect(Number.isNaN(fromLocalInputValue("2026-10-20T14:05Z"))).toBe(true);
   });
 });
 
@@ -62,6 +75,7 @@ describe("상태·이유 문구", () => {
   it("아는 이유는 문구로, 모르는 이유는 원문으로", () => {
     expect(scheduleReasonText("session-gone", t)).toBe(t("schedule.reason.session-gone"));
     expect(scheduleReasonText("guard-suspended", t)).toBe(t("schedule.reason.guard-suspended"));
+    expect(scheduleReasonText("delivery-unconfirmed", t)).toBe(t("schedule.reason.delivery-unconfirmed"));
     expect(scheduleReasonText("brand-new-code", t)).toBe("brand-new-code");
     expect(scheduleReasonText(null, t)).toBeNull();
     expect(scheduleReasonText("", t)).toBeNull();

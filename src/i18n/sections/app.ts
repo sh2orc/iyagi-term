@@ -6,6 +6,9 @@ import type { SectionMessages } from "../core";
 
 export const ko = {
   "app.name": "IYAGI Term",
+  "app.workspaceSave.tooLarge": "작업 공간이 저장 한도를 초과해 최근 배치를 저장하지 못했습니다. 기존 저장본이 있으면 유지됩니다.",
+  "app.workspaceSave.unavailable": "작업 공간을 저장하지 못했습니다. 디스크 공간과 저장소 접근 권한을 확인하세요.",
+  "app.workspaceSave.retry": "다시 저장",
   "menu.native.file": "파일",
   "menu.native.edit": "편집",
   "menu.native.view": "보기",
@@ -337,6 +340,9 @@ export const ko = {
 
 export const en: Record<keyof typeof ko, string> = {
   "app.name": "IYAGI Term",
+  "app.workspaceSave.tooLarge": "The workspace exceeds the save limit. Recent layout changes were not saved; any previous save remains available.",
+  "app.workspaceSave.unavailable": "Could not save the workspace. Check disk space and storage access.",
+  "app.workspaceSave.retry": "Retry save",
   "menu.native.file": "File",
   "menu.native.edit": "Edit",
   "menu.native.view": "View",

@@ -42,6 +42,19 @@ describe("vendored WebGL addon (vendor/xterm-addon-webgl)", () => {
     expect(bundle).toContain("Math.round(this._config.fontSize * this._config.devicePixelRatio)}px");
   });
 
+  it("carries the long-session fixes — failed frames, lost atlas contents, context reuse, bounded atlas", () => {
+    // README "오래 켜 두면 글자가 사라지거나 깨지던 것" 항목. 실제 WKWebView에서 재현해 확인한 수정들이다.
+    expect(bundle).toContain("_handleFailedFrame");
+    expect(bundle).toContain("invalidateFrame");
+    expect(bundle).toContain("recoverLostContents");
+    expect(bundle).toContain("this._charAtlas?.markContentsLost();");
+    expect(bundle).toContain("takeContext(");
+    expect(bundle).toContain("returnContext(");
+    expect(bundle).toContain("33554432 /* MAX_ATLAS_PIXELS */");
+    // cols × rows 곱이 같은 크기 변경에서도 행 수를 따로 본다.
+    expect(bundle).toContain("if (rows !== this.lineLengths.length)");
+  });
+
   it("is what the terminal setup loads (not the npm package)", () => {
     const setup = readFileSync(new URL("../src/features/terminal/xtermSetup.ts", import.meta.url), "utf8");
     expect(setup).toContain('from "../../vendor/xterm-addon-webgl/addon-webgl"');

@@ -16,6 +16,18 @@ function workspace(): SavedWorkspace {
   return { tabs: [{kind: "terminal", id: "tab", title: "My project", root: {kind: "split", id: "split", axis: "column", ratio: .37, first: {kind: "leaf", id: "a", view_id: "view-a", session_id: "session-a"}, second: {kind: "leaf", id: "b", view_id: "view-b", session_id: "session-b"}}}], panes: {a: pane("a"), b: pane("b")}, activeTabId: "tab", focusedLeafId: "b" };
 }
 
+function manyPaneWorkspace(count: number): SavedWorkspace {
+  const panes: SavedWorkspace["panes"] = {};
+  let root: SplitNode | null = null;
+  for (let i = 0; i < count; i += 1) {
+    const id = `pane-${i}`;
+    const leaf: SplitNode = { kind: "leaf", id, view_id: `view-${i}`, session_id: `session-${i}` };
+    panes[id] = { leafId: id, viewId: `view-${i}`, sessionId: `session-${i}`, workloadId: `workload-${i}`, title: "zsh", cwd: "/project", phase: "live", error: null, usage: null, flowBlocked: false };
+    root = root ? { kind: "split", id: `split-${i}`, axis: "row", ratio: 0.5, first: root, second: leaf } : leaf;
+  }
+  return { tabs: [{ kind: "terminal", id: "many", title: "Many panes", root }], panes, activeTabId: "many", focusedLeafId: `pane-${count - 1}` };
+}
+
 /** v1 저장 형식(kind 없음)을 손으로 만든다 — 마이그레이션 입력용. */
 function v1JsonFor(state: SavedWorkspace): string {
   const tabs = state.tabs.map(tab =>
@@ -40,6 +52,48 @@ afterEach(() => {
 });
 
 describe("saved workspace", () => {
+  it.each([9, 10])("restores a tab with %i panes in both workspace formats", (count) => {
+    const before = manyPaneWorkspace(count);
+    for (const restored of [decodeWorkspace(encodeWorkspace(before)), decodeWorkspaceV1(v1JsonFor(before))]) {
+      expect(restored?.tabs).toEqual(before.tabs);
+      expect(Object.keys(restored!.panes)).toHaveLength(count);
+      expect(restored?.focusedLeafId).toBe(`pane-${count - 1}`);
+    }
+  });
+
+  it("restores 32 live terminals together with resumable panes and mission tabs", () => {
+    const state: SavedWorkspace = { tabs: [], panes: {}, activeTabId: "mission-15", focusedLeafId: null };
+    for (let i = 0; i < 40; i += 1) {
+      const single = manyPaneWorkspace(1);
+      const id = `pane-${i}`;
+      const pane = single.panes["pane-0"];
+      state.panes[id] = {
+        ...pane, leafId: id, viewId: `view-${i}`,
+        sessionId: i < 32 ? `session-${i}` : null,
+        workloadId: i < 32 ? `workload-${i}` : null,
+        resume: i < 32 ? null : { recordId: null, agent: "codex", agentSessionId: `thread-${i}`, cwd: "/project", program: null, title: null },
+      };
+      state.tabs.push({ kind: "terminal", id: `tab-${i}`, title: "Terminal", root: { kind: "leaf", id, view_id: `view-${i}`, session_id: state.panes[id].sessionId } });
+    }
+    for (let i = 0; i < 16; i += 1) {
+      state.tabs.push({ kind: "mission", id: `mission-${i}`, title: "", missionId: `m-${i}` });
+    }
+    const restored = decodeWorkspace(encodeWorkspace(state))!;
+    expect(restored.tabs).toHaveLength(56);
+    expect(Object.keys(restored.panes)).toHaveLength(40);
+    expect(restored.panes["pane-39"].resume?.agentSessionId).toBe("thread-39");
+    expect(restored.activeTabId).toBe("mission-15");
+  });
+
+  it("quarantines a tab over the pane limit and rolls back its IDs for later tabs", () => {
+    const invalid = manyPaneWorkspace(11);
+    invalid.tabs.push({ kind: "terminal", id: "good", title: "Good", root: { kind: "leaf", id: "pane-0", view_id: "view-0", session_id: "session-0" } });
+    const restored = decodeWorkspace(encodeWorkspace(invalid))!;
+    expect(restored.tabs.map(tab => tab.id)).toEqual(["good"]);
+    expect(Object.keys(restored.panes)).toEqual(["pane-0"]);
+    expect(decodeWorkspaceV1(v1JsonFor(invalid))).toBeNull();
+  });
+
   it("preserves a marked conversation even before its replacement PTY exists", () => {
     const before = workspace();
     before.panes.a = { ...before.panes.a, sessionId: null, workloadId: null, resume: {
@@ -263,6 +317,59 @@ describe("scheduleWorkspaceSave — LocalStorage write throttle", () => {
     mod.scheduleWorkspaceSave(state);
     vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS * 3);
     expect(setItem).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the last restorable save when the new layout exceeds the read limit", async () => {
+    const storage = stubLocalStorage();
+    const mod = await freshModule();
+    const original = workspace();
+    mod.saveWorkspace(original);
+    const previous = storage.get(mod.WORKSPACE_STORAGE_KEY_V2);
+    const oversized = { ...original, panes: { ...original.panes, a: { ...original.panes.a, cwd: "x".repeat(512_001) } } };
+    mod.saveWorkspace(oversized);
+    expect(storage.get(mod.WORKSPACE_STORAGE_KEY_V2)).toBe(previous);
+    expect(mod.decodeWorkspace(previous ?? null)?.panes.a.cwd).toBe("/project");
+  });
+
+  it("reports a save failure once and clears it only after storage accepts a retry", async () => {
+    stubLocalStorage();
+    const mod = await freshModule();
+    const state = workspace();
+    const changes: Array<ReturnType<typeof mod.getWorkspaceSaveIssue>> = [];
+    const unsubscribe = mod.subscribeWorkspaceSaveIssue(() => changes.push(mod.getWorkspaceSaveIssue()));
+    mod.saveWorkspace(state);
+
+    const oversized = { ...state, panes: { ...state.panes, a: { ...state.panes.a, cwd: "x".repeat(512_001) } } };
+    mod.saveWorkspace(oversized);
+    mod.saveWorkspace(oversized);
+    expect(changes).toEqual(["too-large"]);
+
+    const setItem = vi.spyOn(globalThis.localStorage, "setItem").mockImplementation(() => { throw new Error("full"); });
+    mod.saveWorkspace(state); // Same as the last successful save, but storage must be retried.
+    expect(changes).toEqual(["too-large", "unavailable"]);
+    setItem.mockRestore();
+    mod.saveWorkspace(state);
+    expect(changes).toEqual(["too-large", "unavailable", null]);
+    unsubscribe();
+  });
+
+  it("retries the current workspace instead of a stale queued update", async () => {
+    vi.useFakeTimers();
+    const storage = stubLocalStorage();
+    const mod = await freshModule();
+    const state = workspace();
+    mod.scheduleWorkspaceSave(state);
+    const setItem = vi.spyOn(globalThis.localStorage, "setItem").mockImplementation(() => { throw new Error("full"); });
+    mod.scheduleWorkspaceSave(withTitle(state, "failed"));
+    vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS);
+    expect(mod.getWorkspaceSaveIssue()).toBe("unavailable");
+
+    mod.scheduleWorkspaceSave(withTitle(state, "stale"));
+    setItem.mockRestore();
+    mod.retryWorkspaceSave(withTitle(state, "current"));
+    vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS);
+    expect(mod.decodeWorkspace(storage.get(mod.WORKSPACE_STORAGE_KEY_V2) ?? null)?.panes.a.title).toBe("current");
+    expect(mod.getWorkspaceSaveIssue()).toBeNull();
   });
 });
 

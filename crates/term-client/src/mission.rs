@@ -51,10 +51,7 @@ impl crate::client::Client {
             archived,
         })
         .expect("mission list params serialize");
-        let value = self
-            .control
-            .call("mlist", methods::MISSION_LIST, params)
-            .await?;
+        let value = self.call("mlist", methods::MISSION_LIST, params).await?;
         from_result(value, "mission.list")
     }
 
@@ -69,9 +66,7 @@ impl crate::client::Client {
             BridgeError::invalid_argument("mission_id must be the mission Id string")
         })?;
         let params = serde_json::json!({ "mission_id": id, "snapshot_id": null });
-        self.control
-            .call("msnap", methods::MISSION_SNAPSHOT, params)
-            .await
+        self.call("msnap", methods::MISSION_SNAPSHOT, params).await
     }
 
     /// `mission.snapshot`에서 열린 결정만 뽑는다(상세 화면의 답변 경로).
@@ -138,10 +133,7 @@ impl crate::client::Client {
             limit,
         })
         .expect("mission events params serialize");
-        let value = self
-            .control
-            .call("mevt", methods::MISSION_EVENTS, params)
-            .await?;
+        let value = self.call("mevt", methods::MISSION_EVENTS, params).await?;
         from_result(value, "mission.events")
     }
 
@@ -163,9 +155,7 @@ impl crate::client::Client {
             action,
         })
         .expect("mission control params serialize");
-        self.control
-            .call("mctl", methods::MISSION_CONTROL, params)
-            .await
+        self.call("mctl", methods::MISSION_CONTROL, params).await
     }
 
     /// `mission.decision.answer`(결정 옵션 확정 — CAS).
@@ -191,8 +181,7 @@ impl crate::client::Client {
             answer_ref: None,
         })
         .expect("mission decision params serialize");
-        self.control
-            .call("mdec", methods::MISSION_DECISION_ANSWER, params)
+        self.call("mdec", methods::MISSION_DECISION_ANSWER, params)
             .await
     }
 
@@ -208,7 +197,6 @@ impl crate::client::Client {
         })
         .expect("repository inspect params serialize");
         let value = self
-            .control
             .call("rinsp", methods::REPOSITORY_INSPECT, params)
             .await?;
         from_result(value, "repository.inspect")
@@ -243,10 +231,7 @@ impl crate::client::Client {
             sha256,
         })
         .expect("artifact begin params serialize");
-        let value = self
-            .control
-            .call("abeg", methods::ARTIFACT_BEGIN, params)
-            .await?;
+        let value = self.call("abeg", methods::ARTIFACT_BEGIN, params).await?;
         let begin: ArtifactBeginResult = from_result(value, "artifact.begin")?;
 
         let chunk = begin.chunk_bytes.max(1) as usize;
@@ -261,10 +246,7 @@ impl crate::client::Client {
                 data_b64,
             })
             .expect("artifact write params serialize");
-            let value = self
-                .control
-                .call("awrt", methods::ARTIFACT_WRITE, params)
-                .await?;
+            let value = self.call("awrt", methods::ARTIFACT_WRITE, params).await?;
             let _written: ArtifactWriteResult = from_result(value, "artifact.write")?;
             offset = end;
         }
@@ -273,10 +255,7 @@ impl crate::client::Client {
             upload_id: begin.upload_id,
         })
         .expect("artifact commit params serialize");
-        let value = self
-            .control
-            .call("acmt", methods::ARTIFACT_COMMIT, params)
-            .await?;
+        let value = self.call("acmt", methods::ARTIFACT_COMMIT, params).await?;
         from_result(value, "artifact.commit")
     }
 
@@ -288,9 +267,7 @@ impl crate::client::Client {
         params: MissionCreateParams,
     ) -> Result<serde_json::Value, BridgeError> {
         let params = serde_json::to_value(params).expect("mission create params serialize");
-        self.control
-            .call("mnew", methods::MISSION_CREATE, params)
-            .await
+        self.call("mnew", methods::MISSION_CREATE, params).await
     }
 
     /// 미션 대화 메시지 전송(원본 messageSubmission 최소 경로 — 갭 2위):
@@ -325,9 +302,7 @@ impl crate::client::Client {
             supersedes_message_id: None,
         })
         .expect("mission message params serialize");
-        self.control
-            .call("mmsg", methods::MISSION_MESSAGE, params)
-            .await
+        self.call("mmsg", methods::MISSION_MESSAGE, params).await
     }
 
     /// `runtime.detect`(설치된 런타임 실측 — codex/claude/opencode 순.
@@ -336,7 +311,6 @@ impl crate::client::Client {
         &self,
     ) -> Result<term_contracts::mission::rpc::RuntimeDetectResult, BridgeError> {
         let value = self
-            .control
             .call("rdet", methods::RUNTIME_DETECT, serde_json::json!({}))
             .await?;
         from_result(value, "runtime.detect")
@@ -460,8 +434,7 @@ impl crate::client::Client {
                 attestation: PROCESS_ABSENT_ATTESTATION.to_string(),
             })
             .expect("run attest params serialize");
-        self.control
-            .call("mrae", methods::MISSION_RUN_ATTEST_EXITED, params)
+        self.call("mrae", methods::MISSION_RUN_ATTEST_EXITED, params)
             .await
     }
 
@@ -486,10 +459,7 @@ impl crate::client::Client {
             max_bytes,
         })
         .expect("mission activity params serialize");
-        let value = self
-            .control
-            .call("mact", methods::MISSION_ACTIVITY, params)
-            .await?;
+        let value = self.call("mact", methods::MISSION_ACTIVITY, params).await?;
         from_result(value, "mission.activity")
     }
 
@@ -514,8 +484,7 @@ impl crate::client::Client {
                 role_bindings,
             })
             .expect("mission policy params serialize");
-        self.control
-            .call("mpol", methods::MISSION_POLICY_UPDATE, params)
+        self.call("mpol", methods::MISSION_POLICY_UPDATE, params)
             .await
     }
 
@@ -552,8 +521,7 @@ impl crate::client::Client {
             binding_id: binding,
         })
         .expect("task control params serialize");
-        self.control
-            .call("mtsk", methods::MISSION_TASK_CONTROL, params)
+        self.call("mtsk", methods::MISSION_TASK_CONTROL, params)
             .await
     }
 
@@ -593,8 +561,7 @@ impl crate::client::Client {
                 reason_ref,
             })
             .expect("finding resolve params serialize");
-        self.control
-            .call("mfrs", methods::MISSION_FINDING_RESOLVE, params)
+        self.call("mfrs", methods::MISSION_FINDING_RESOLVE, params)
             .await
     }
 
@@ -632,16 +599,13 @@ impl crate::client::Client {
             acknowledged_reconciled_run_ids: None,
         })
         .expect("mission accept params serialize");
-        self.control
-            .call("macc", methods::MISSION_ACCEPT, params)
-            .await
+        self.call("macc", methods::MISSION_ACCEPT, params).await
     }
 
     /// 모델 바인딩 목록(갭 3위 — 미션 생성의 사전 조건 조회). params 없는
     /// RPC(계약이 BindingListResult만 정의).
     pub async fn binding_list(&self) -> Result<BindingListResult, BridgeError> {
         let value = self
-            .control
             .call("blst", methods::BINDING_LIST, serde_json::Value::Null)
             .await?;
         from_result(value, "binding.list")
@@ -655,10 +619,7 @@ impl crate::client::Client {
             })?,
         })
         .expect("binding probe params serialize");
-        let value = self
-            .control
-            .call("bprb", methods::BINDING_PROBE, params)
-            .await?;
+        let value = self.call("bprb", methods::BINDING_PROBE, params).await?;
         from_result(value, "binding.probe")
     }
 
@@ -668,10 +629,7 @@ impl crate::client::Client {
             repository_id: None,
         })
         .expect("template list params serialize");
-        let value = self
-            .control
-            .call("tlst", methods::TEMPLATE_LIST, params)
-            .await?;
+        let value = self.call("tlst", methods::TEMPLATE_LIST, params).await?;
         from_result(value, "template.list")
     }
 
@@ -687,7 +645,6 @@ impl crate::client::Client {
         })
         .expect("verification list params serialize");
         let value = self
-            .control
             .call("vlst", methods::VERIFICATION_LIST, params)
             .await?;
         from_result(value, "verification.list")
@@ -714,10 +671,7 @@ impl crate::client::Client {
                 max_bytes: 65_536,
             })
             .expect("artifact read params serialize");
-            let value = self
-                .control
-                .call("ardr", methods::ARTIFACT_READ, params)
-                .await?;
+            let value = self.call("ardr", methods::ARTIFACT_READ, params).await?;
             let page: ArtifactReadResult = from_result(value, "artifact.read")?;
             bytes.extend(
                 base64::engine::general_purpose::STANDARD
@@ -739,14 +693,54 @@ impl crate::client::Client {
     pub async fn schedule_list(
         &self,
     ) -> Result<term_contracts::schedule::ScheduleListResult, BridgeError> {
-        let params =
-            serde_json::to_value(term_contracts::schedule::ScheduleListParams { session_id: None })
-                .expect("schedule list params serialize");
+        let params = serde_json::to_value(term_contracts::schedule::ScheduleListParams {
+            session_id: None,
+            cursor: None,
+        })
+        .expect("schedule list params serialize");
         let value = self
-            .control
             .call("slst", term_contracts::rpc::methods::SCHEDULE_LIST, params)
             .await?;
         from_result(value, "schedule.list")
+    }
+
+    /// Page through schedules. `None` starts the first page; subsequent calls
+    /// pass the previous `next_cursor`. Older daemons report no paging support.
+    pub async fn schedule_list_page(
+        &self,
+        session_id: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<term_contracts::schedule::ScheduleListResult, BridgeError> {
+        let session_id = session_id
+            .map(str::parse::<term_contracts::ids::SessionId>)
+            .transpose()
+            .map_err(|_| BridgeError::invalid_argument("session_id must be a session Id string"))?;
+        let params = serde_json::to_value(term_contracts::schedule::ScheduleListParams {
+            session_id,
+            cursor: Some(cursor.unwrap_or("").to_owned()),
+        })
+        .expect("schedule list params serialize");
+        let value = self
+            .call("slst", term_contracts::rpc::methods::SCHEDULE_LIST, params)
+            .await?;
+        let page: term_contracts::schedule::ScheduleListResult =
+            from_result(value, "schedule.list")?;
+        if cursor.is_some_and(|value| !value.is_empty()) && !page.pagination_supported {
+            return Err(BridgeError::invalid_argument(
+                "schedule pagination is unavailable",
+            ));
+        }
+        if page.pagination_supported
+            && page
+                .next_cursor
+                .as_deref()
+                .is_some_and(|next| next.is_empty() || next.len() > 128 || Some(next) == cursor)
+        {
+            return Err(BridgeError::invalid_argument(
+                "invalid schedule pagination cursor",
+            ));
+        }
+        Ok(page)
     }
 
     /// 워크스페이스 사용량(갭 6위 — workspace.usage). None=전체 미션,
@@ -763,10 +757,7 @@ impl crate::client::Client {
         };
         let params = serde_json::to_value(WorkspaceUsageParams { mission_id })
             .expect("workspace usage params serialize");
-        let value = self
-            .control
-            .call("wuse", methods::WORKSPACE_USAGE, params)
-            .await?;
+        let value = self.call("wuse", methods::WORKSPACE_USAGE, params).await?;
         from_result(value, "workspace.usage")
     }
 
@@ -784,7 +775,6 @@ impl crate::client::Client {
         })
         .expect("schedule cancel params serialize");
         let value = self
-            .control
             .call(
                 "scxl",
                 term_contracts::rpc::methods::SCHEDULE_CANCEL,
@@ -808,7 +798,6 @@ impl crate::client::Client {
         })
         .expect("workspace cleanup params serialize");
         let value = self
-            .control
             .call("wcln", methods::WORKSPACE_CLEANUP, params)
             .await?;
         from_result(value, "workspace.cleanup")
@@ -830,13 +819,12 @@ impl crate::client::Client {
             fire_at_ms,
         })
         .expect("schedule create params serialize");
-        self.control
-            .call(
-                "snew",
-                term_contracts::rpc::methods::SCHEDULE_CREATE,
-                params,
-            )
-            .await
+        self.call(
+            "snew",
+            term_contracts::rpc::methods::SCHEDULE_CREATE,
+            params,
+        )
+        .await
     }
 
     /// 바인딩 저장(편집 폼 1/3 — binding.save). expected_revision 0은
@@ -855,9 +843,7 @@ impl crate::client::Client {
             binding,
         })
         .expect("binding save params serialize");
-        self.control
-            .call("bsav", methods::BINDING_SAVE, params)
-            .await
+        self.call("bsav", methods::BINDING_SAVE, params).await
     }
 
     /// 검증 명령 저장(편집 폼 2/3 — verification.save, CAS).
@@ -873,9 +859,7 @@ impl crate::client::Client {
             command,
         })
         .expect("verification save params serialize");
-        self.control
-            .call("vsav", methods::VERIFICATION_SAVE, params)
-            .await
+        self.call("vsav", methods::VERIFICATION_SAVE, params).await
     }
 
     /// 템플릿 저장(편집 폼 3/3 — template.save, CAS).
@@ -891,8 +875,6 @@ impl crate::client::Client {
             template,
         })
         .expect("template save params serialize");
-        self.control
-            .call("tsav", methods::TEMPLATE_SAVE, params)
-            .await
+        self.call("tsav", methods::TEMPLATE_SAVE, params).await
     }
 }

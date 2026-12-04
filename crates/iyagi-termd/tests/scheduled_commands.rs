@@ -12,6 +12,7 @@ mod common;
 
 use common::{launch_request, Client, DaemonProc};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SETTLE: Duration = Duration::from_secs(30);
@@ -205,4 +206,63 @@ fn create_validates_command_time_and_session() {
         )
         .expect_err("unknown session rejected");
     assert_eq!(err["code"], "INVALID_ARGUMENT", "{err}");
+}
+
+#[test]
+fn pages_cover_large_commands_and_validate_cursor_scope() {
+    let daemon = DaemonProc::spawn("schedule-pages", Some(common::relaxed_admission(json!({}))));
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let (_workload, session) = live_shell(&mut control);
+    let fire_at = now_ms() + 3_600_000;
+    let mut expected = HashSet::new();
+    // 길이가 긴 명령은 행 수보다 먼저 48 KiB 응답 예산을 채운다.
+    for index in 0..34 {
+        let command = format!("{index:02}{}", "x".repeat(3_000));
+        let created = schedule(&mut control, &session, &command, fire_at);
+        expected.insert(created["schedule_id"].as_str().unwrap().to_owned());
+    }
+
+    let mut cursor = String::new();
+    let mut seen = HashSet::new();
+    let mut pages = 0;
+    loop {
+        let page = control
+            .request("schedule.list", json!({ "cursor": cursor }))
+            .expect("page");
+        assert_eq!(page["pagination_supported"], true);
+        let rows = page["items"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows.len() <= 50);
+        assert!(serde_json::to_vec(&page).unwrap().len() < 64 * 1024);
+        for row in rows {
+            assert!(
+                seen.insert(row["schedule_id"].as_str().unwrap().to_owned()),
+                "duplicate row"
+            );
+        }
+        pages += 1;
+        let Some(next) = page["next_cursor"].as_str() else {
+            break;
+        };
+        if pages == 1 {
+            let error = control
+                .request(
+                    "schedule.list",
+                    json!({ "cursor": next, "session_id": session }),
+                )
+                .expect_err("a global cursor cannot be reused with a session filter");
+            assert_eq!(error["code"], "INVALID_ARGUMENT");
+        }
+        assert_ne!(next, cursor);
+        cursor = next.to_owned();
+        assert!(pages < 10, "cursor must advance");
+    }
+    assert!(pages > 1);
+    assert_eq!(seen, expected);
+
+    let legacy = control
+        .request("schedule.list", json!({}))
+        .expect("legacy params");
+    assert!(legacy["items"].as_array().unwrap().len() > 0);
+    assert_eq!(legacy["pagination_supported"], true);
 }

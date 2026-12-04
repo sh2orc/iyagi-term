@@ -41,11 +41,14 @@ libc = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 # 길게 누른 문자 키 반복(lib.rs disable_press_and_hold): NSUserDefaults 등록 기본값.
-# tauri(wry·tao)가 이미 끌어오는 버전이라 새 크레이트는 늘지 않는다.
+# tauri(wry·tao)가 이미 끌어오는 Objective-C 바인딩과 버전을 맞춘다.
 objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", features = ["NSView", "NSWorkspace"] }
+objc2-core-foundation = "0.3.2"
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "NSDictionary",
+    "NSNotification",
     "NSObject",
     "NSString",
     "NSUserDefaults",

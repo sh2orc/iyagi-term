@@ -198,6 +198,13 @@ export interface ScheduleFiredPayload {
   fired_at_ms: number;
 }
 
+/** One bounded schedule page; old daemons return their legacy single list. */
+export interface ScheduleListPage {
+  items: ScheduledCommand[];
+  nextCursor: string | null;
+  paginationSupported: boolean;
+}
+
 /**
  * `auto_continue.changed` 페이로드: 네트워크 끊김 자동 continue의 무장
  * 상태가 움직였다. armed는 감지, fired는 `continue` 전송, disarmed는
@@ -445,6 +452,8 @@ export interface DaemonClient {
   scheduleCreate(params: ScheduleCreateParams): Promise<ScheduleCreateResult>;
   /** 최근 예약 목록(`schedule.list`) — pending·종착 상태 포함. */
   scheduleList(params?: ScheduleListParams): Promise<ScheduledCommand[]>;
+  /** Optional for older client implementations; an empty cursor starts at the first page. */
+  scheduleListPage?(params?: ScheduleListParams): Promise<ScheduleListPage>;
   /** pending 예약 취소(`schedule.cancel`). 이미 발사했으면 cancelled: false. */
   scheduleCancel(params: ScheduleCancelParams): Promise<ScheduleCancelResult>;
   /** 저널 전체 substring 검색(W2 — 스크롤백 밖 과거 출력). */

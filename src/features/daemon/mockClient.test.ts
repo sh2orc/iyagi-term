@@ -19,6 +19,7 @@ import type { Task } from "../../generated/Task";
 import type { TeamTemplate } from "../../generated/TeamTemplate";
 import type { VerificationCommand } from "../../generated/VerificationCommand";
 import type { Workspace } from "../../generated/Workspace";
+import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 import { RpcClientError } from "./client";
 import { MockDaemonClient } from "./mockClient";
 import { base64ToBytes, bytesToBase64 } from "./base64";
@@ -47,6 +48,49 @@ function newMock() {
   };
   return { client, drain };
 }
+
+describe("mock schedule pages", () => {
+  it("uses 50 rows per explicit page while preserving the legacy limit", async () => {
+    const { client } = newMock();
+    const records: ScheduledCommand[] = Array.from({ length: 105 }, (_, index) => ({
+      schedule_id: `s-${String(index).padStart(3, "0")}`, session_id: "session-1", command: "true",
+      fire_at_ms: 1_900_000_000_000, status: "pending", attempts: 0,
+      created_at_ms: 1_800_000_000_000, fired_at_ms: null, reason_code: null,
+    }));
+    client.seedScheduledCommands(records);
+    const first = await client.scheduleListPage();
+    const second = await client.scheduleListPage({ cursor: first.nextCursor });
+    const third = await client.scheduleListPage({ cursor: second.nextCursor });
+    expect([first.items.length, second.items.length, third.items.length]).toEqual([50, 50, 5]);
+    expect(third.nextCursor).toBeNull();
+    expect(await client.scheduleList()).toHaveLength(105);
+  });
+
+  it("limits pages by bytes, advances through ties and validates the session scope", async () => {
+    const { client } = newMock();
+    const records: ScheduledCommand[] = Array.from({ length: 34 }, (_, index) => ({
+      schedule_id: `schedule-${String(index).padStart(2, "0")}`, session_id: "session-1",
+      command: "x".repeat(3_000), fire_at_ms: 1_900_000_000_000, status: "pending",
+      attempts: 0, created_at_ms: 1_800_000_000_000, fired_at_ms: null, reason_code: null,
+    }));
+    client.seedScheduledCommands(records);
+    let cursor = "";
+    const seen: string[] = [];
+    let pages = 0;
+    do {
+      const page = await client.scheduleListPage({ cursor });
+      seen.push(...page.items.map(item => item.schedule_id));
+      pages += 1;
+      if (pages === 1) {
+        expect(page.items.length).toBeLessThan(50);
+        await expect(client.scheduleListPage({ session_id: "other", cursor: page.nextCursor })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+      }
+      cursor = page.nextCursor ?? "";
+    } while (cursor && pages < 10);
+    expect(pages).toBeGreaterThan(1);
+    expect(seen).toEqual(records.map(item => item.schedule_id));
+  });
+});
 
 function fakePolicy(): Policy {
   return {

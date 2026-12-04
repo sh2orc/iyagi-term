@@ -7,6 +7,7 @@ import { ITerminal } from 'browser/Types';
 import { CellColorResolver } from './CellColorResolver';
 import { acquireTextureAtlas, removeTerminalFromCache } from './CharAtlasCache';
 import { CursorBlinkStateManager } from './CursorBlinkStateManager';
+import { returnContext, takeContext } from './ContextPool';
 import { observeDevicePixelDimensions } from './DevicePixelObserver';
 import { IRenderDimensions, IRenderer, IRequestRedrawEvent } from 'browser/renderer/shared/Types';
 import { ICharSizeService, ICharacterJoinerService, ICoreBrowserService, IThemeService } from 'browser/services/Services';
@@ -28,7 +29,9 @@ import { combinedDisposable, Disposable, MutableDisposable, toDisposable } from 
 import { createRenderDimensions } from 'browser/renderer/shared/RendererUtils';
 
 const enum Constants {
-  MERGE_RETRY_LIMIT = 32
+  MERGE_RETRY_LIMIT = 32,
+  /** Consecutive frames that may throw before the renderer is retired. */
+  FAILED_FRAME_LIMIT = 4
 }
 
 export class WebglRenderer extends Disposable implements IRenderer {
@@ -55,6 +58,8 @@ export class WebglRenderer extends Disposable implements IRenderer {
   private _core: ITerminal;
   private _isAttached: boolean;
   private _contextRestorationTimeout: number | undefined;
+  private _failedFrames: number = 0;
+  private _retired: boolean = false;
 
   private readonly _onChangeTextureAtlas = this._register(new Emitter<HTMLCanvasElement>());
   public readonly onChangeTextureAtlas = this._onChangeTextureAtlas.event;
@@ -83,13 +88,15 @@ export class WebglRenderer extends Disposable implements IRenderer {
     // IMPORTANT: Canvas initialization and fetching of the context must be first in order to
     // prevent possible listeners leaking and continuing to operate after the WebglRenderer has been
     // discarded.
-    this._canvas = this._coreBrowserService.mainDocument.createElement('canvas');
+    const document = this._coreBrowserService.mainDocument;
+    const pooled = takeContext(document, !!preserveDrawingBuffer);
+    this._canvas = pooled?.canvas ?? document.createElement('canvas');
     const contextAttributes = {
       antialias: false,
       depth: false,
       preserveDrawingBuffer
     };
-    this._gl = this._canvas.getContext('webgl2', contextAttributes) as IWebGL2RenderingContext;
+    this._gl = pooled?.gl ?? this._canvas.getContext('webgl2', contextAttributes) as IWebGL2RenderingContext;
     if (!this._gl) {
       throw new Error('WebGL2 not supported ' + this._gl);
     }
@@ -115,6 +122,11 @@ export class WebglRenderer extends Disposable implements IRenderer {
       console.log('webglcontextlost event received');
       // Prevent the default behavior in order to enable WebGL context restoration.
       e.preventDefault();
+      // The page canvases live in the same process as the context and are usually gone with it.
+      // The atlas is shared, so it outlives this renderer's context: without this, every terminal
+      // keeps drawing cached glyphs whose pixels are blank, which neither a restored context nor
+      // clearing the screen repairs.
+      this._charAtlas?.markContentsLost();
       // Wait a few seconds to see if the 'webglcontextrestored' event is fired.
       // If not, dispatch the onContextLoss notification to observers.
       this._contextRestorationTimeout = setTimeout(() => {
@@ -151,11 +163,20 @@ export class WebglRenderer extends Disposable implements IRenderer {
       }
       this._canvas.parentElement?.removeChild(this._canvas);
       removeTerminalFromCache(this._terminal);
+      // The GL resources are gone by now: their owners were registered first. A context whose frames
+      // kept failing is not worth handing to the next terminal.
+      if (!this._retired) {
+        returnContext({ canvas: this._canvas, gl: this._gl }, document, !!preserveDrawingBuffer);
+      }
     }));
   }
 
   public get textureAtlas(): HTMLCanvasElement | undefined {
     return this._charAtlas?.pages[0].canvas;
+  }
+
+  public get isContextLost(): boolean {
+    return this._gl.isContextLost();
   }
 
   private _handleColorChange(): void {
@@ -325,6 +346,50 @@ export class WebglRenderer extends Disposable implements IRenderer {
   }
 
   public renderRows(start: number, end: number): void {
+    // Nothing can be drawn or uploaded until the context is restored, which redraws the viewport.
+    if (this._gl.isContextLost()) {
+      return;
+    }
+    try {
+      this._renderFrame(start, end);
+      this._failedFrames = 0;
+    } catch (e) {
+      this._handleFailedFrame(e);
+    }
+  }
+
+  /**
+   * A frame that throws part way leaves cells recorded as drawn whose vertices were never written.
+   * They compare equal from then on, so the glyphs stay missing through any number of refreshes
+   * until the program happens to write something else there. Forget the model and draw the whole
+   * viewport again; if that keeps failing, rasterize the glyphs again and finally give up the
+   * renderer through the context loss path (DOM renderer, WebGL recreated later).
+   */
+  private _handleFailedFrame(error: unknown): void {
+    this._failedFrames++;
+    if (this._failedFrames === 1) {
+      console.warn('xterm webgl: frame failed, redrawing the viewport', error);
+    }
+    this._clearModel(true);
+    this._glyphRenderer.value?.invalidateFrame();
+    if (this._failedFrames >= Constants.FAILED_FRAME_LIMIT) {
+      this._failedFrames = 0;
+      this._retired = true;
+      this._retire();
+      return;
+    }
+    if (this._failedFrames > 1) {
+      this._charAtlas?.markContentsLost();
+    }
+    this._requestRedrawViewport();
+  }
+
+  /** Hands the terminal over to whoever handles context loss, outside of the current frame. */
+  private _retire(): void {
+    setTimeout(() => this._onContextLoss.fire(), 0);
+  }
+
+  private _renderFrame(start: number, end: number): void {
     if (!this._isAttached) {
       if (this._core.screenElement?.isConnected && this._charSizeService.width && this._charSizeService.height) {
         this._updateDimensions();
@@ -343,6 +408,8 @@ export class WebglRenderer extends Disposable implements IRenderer {
     if (!this._glyphRenderer.value || !this._rectangleRenderer.value) {
       return;
     }
+
+    this._charAtlas?.recoverLostContents();
 
     // Tell renderer the frame is beginning
     // upon a model clear also refresh the full viewport model
@@ -365,7 +432,7 @@ export class WebglRenderer extends Disposable implements IRenderer {
         // The viewport cannot be represented by a stable atlas. Do not paint stale
         // coordinates or spin on redraws; let the existing context-loss handler
         // replace this renderer with the DOM renderer.
-        setTimeout(() => this._onContextLoss.fire(), 0);
+        this._retire();
         return;
       }
       merged = true;

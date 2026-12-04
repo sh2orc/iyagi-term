@@ -12,7 +12,9 @@ use term_contracts::workload::WorkloadRecord;
 
 use crate::enums::*;
 use crate::error::{StorageError, StorageResult};
-use crate::types::{QueuedWorkload, RequestOutcome, RequestResolution, SessionRecord};
+use crate::types::{
+    QueuedWorkload, RequestOutcome, RequestResolution, ScheduledCommandCursor, SessionRecord,
+};
 
 /// Parse helper shared with write ops: outcome + workload id strings from the
 /// requests ledger plus the workload's current state.
@@ -226,23 +228,41 @@ pub(crate) fn scheduled_command_row(row: &Row) -> rusqlite::Result<ScheduledComm
     })
 }
 
-/// 최근 예약(종착 상태 포함)을 최신순으로 `limit`건. 프레임 바이트 예산
-/// 잘라내기는 데몬 디스패치 몫이다.
+/// 진행 중인 예약을 실행 시각이 가까운 순으로, 그다음 완료된 예약을 최근
+/// 순으로 최대 `limit`건. 프레임 바이트 예산 잘라내기는 데몬 디스패치 몫이다.
 pub(crate) fn list_scheduled_commands(
     conn: &Connection,
     session_id: Option<&SessionId>,
     limit: i64,
+    cursor: Option<&ScheduledCommandCursor>,
 ) -> StorageResult<Vec<ScheduledCommand>> {
     let mut stmt = conn.prepare(
         "SELECT id, session_id, command, fire_at_ms, status, attempts, created_at_ms, fired_at_ms, reason_code
          FROM scheduled_commands
          WHERE (?1 IS NULL OR session_id = ?1)
-         ORDER BY fire_at_ms DESC, id
+           AND (?3 IS NULL
+             OR (?3 = 1 AND (
+                  (status IN ('pending', 'firing') AND
+                    (fire_at_ms > ?4 OR (fire_at_ms = ?4 AND id > ?5)))
+                  OR status NOT IN ('pending', 'firing')))
+             OR (?3 = 0 AND status NOT IN ('pending', 'firing') AND
+                  (COALESCE(fired_at_ms, fire_at_ms) < ?4 OR
+                    (COALESCE(fired_at_ms, fire_at_ms) = ?4 AND id > ?5))))
+         ORDER BY CASE WHEN status IN ('pending', 'firing') THEN 0 ELSE 1 END,
+                  CASE WHEN status IN ('pending', 'firing') THEN fire_at_ms END ASC,
+                  CASE WHEN status NOT IN ('pending', 'firing') THEN COALESCE(fired_at_ms, fire_at_ms) END DESC,
+                  id
          LIMIT ?2",
     )?;
     let rows = stmt
         .query_map(
-            params![session_id.map(|s| s.as_str()), limit],
+            params![
+                session_id.map(|s| s.as_str()),
+                limit,
+                cursor.map(|c| c.active),
+                cursor.map(|c| c.time_ms),
+                cursor.map(|c| c.schedule_id.as_str()),
+            ],
             scheduled_command_row,
         )?
         .collect::<Result<Vec<_>, _>>()?;

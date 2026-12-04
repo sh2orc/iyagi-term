@@ -750,6 +750,49 @@ describe("RealDaemonClient agent session methods", () => {
   });
 });
 
+describe("RealDaemonClient schedule paging", () => {
+  it("전달받은 커서를 사용하고 구 데몬의 단일 목록도 구분한다", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async (args) => {
+      const params = args.params as { cursor?: string };
+      if (params.cursor === "old") return { items: [{ schedule_id: "legacy" }] };
+      return { items: [{ schedule_id: "first" }], next_cursor: "next", pagination_supported: true };
+    });
+    const client = new RealDaemonClient(ipc);
+    expect(await client.scheduleListPage()).toEqual({ items: [{ schedule_id: "first" }], nextCursor: "next", paginationSupported: true });
+    expect(ipc.bridgeRpcArgs()[0].params).toEqual({ cursor: "" });
+    // 지원하지 않는 서버가 커서를 무시해 동일 페이지를 반복하면 오류로 처리한다.
+    await expect(client.scheduleListPage({ cursor: "old" })).rejects.toThrow("unavailable");
+    ipc.handle("bridge_rpc", async () => ({ items: [{ schedule_id: "legacy" }] }));
+    expect(await client.scheduleListPage()).toEqual({ items: [{ schedule_id: "legacy" }], nextCursor: null, paginationSupported: false });
+  });
+
+  it("진전하지 않는 커서를 거절한다", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => ({ items: [], next_cursor: "same", pagination_supported: true }));
+    await expect(new RealDaemonClient(ipc).scheduleListPage({ cursor: "same" })).rejects.toThrow("cursor");
+  });
+});
+
+describe("RealDaemonClient schedule mutations", () => {
+  it.each(["schedule.create", "schedule.cancel"] as const)("%s 응답이 끊겨도 다시 보내지 않는다", async (method) => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => {
+      throw { code: "DAEMON_UNAVAILABLE", message: "reply lost", retryable: true };
+    });
+    const client = new RealDaemonClient(ipc);
+    const operation = method === "schedule.create"
+      ? client.scheduleCreate({ session_id: "s", command: "deploy", fire_at_ms: 1_900_000_000_000 })
+      : client.scheduleCancel({ schedule_id: "sch" });
+    await expect(operation).rejects.toBeInstanceOf(RpcClientError);
+    expect(ipc.bridgeRpcArgs()).toHaveLength(1);
+    expect(ipc.bridgeRpcArgs()[0].method).toBe(method);
+  });
+});
+
 describe("RealDaemonClient mission RPCs", () => {
   function fakePolicy(): Policy {
     return {

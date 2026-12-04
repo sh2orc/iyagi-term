@@ -883,18 +883,81 @@ fn schedule_create(
     })
 }
 
-/// `schedule.list`: 최근 예약(종착 상태 포함). 개수 상한만으로는 프레임
-/// 예산을 지킬 수 없다(명령 원문이 건당 최대 4 KiB) — 바이트로 한 번 더
-/// 깎는다(`bound_agent_session_list`와 같은 선형 계산).
+/// Decode an opaque keyset cursor. Binding it to the session filter prevents
+/// accidentally reusing a position from a different list.
+fn parse_schedule_cursor(
+    value: &str,
+    session_id: Option<&SessionId>,
+) -> Result<term_storage::ScheduledCommandCursor, RpcError> {
+    use term_contracts::ids::ScheduleId;
+    let invalid = || RpcError::new(ErrorCode::InvalidArgument, "invalid schedule cursor");
+    if value.len() > 128 {
+        return Err(invalid());
+    }
+    let mut parts = value.split(':');
+    let scope = parts.next().ok_or_else(invalid)?;
+    let active = match parts.next() {
+        Some("a") => true,
+        Some("h") => false,
+        _ => return Err(invalid()),
+    };
+    let time_ms = parts
+        .next()
+        .ok_or_else(invalid)?
+        .parse::<i64>()
+        .map_err(|_| invalid())?;
+    let schedule_id =
+        ScheduleId::parse(parts.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    if parts.next().is_some() || time_ms < 0 || scope != session_id.map_or("all", SessionId::as_str)
+    {
+        return Err(invalid());
+    }
+    Ok(term_storage::ScheduledCommandCursor {
+        active,
+        time_ms,
+        schedule_id,
+    })
+}
+
+fn schedule_cursor_for(
+    record: &term_contracts::schedule::ScheduledCommand,
+    session_id: Option<&SessionId>,
+) -> String {
+    use term_contracts::schedule::ScheduledCommandStatus;
+    let active = matches!(
+        record.status,
+        ScheduledCommandStatus::Pending | ScheduledCommandStatus::Firing
+    );
+    let time = if active {
+        record.fire_at_ms
+    } else {
+        record.fired_at_ms.unwrap_or(record.fire_at_ms)
+    };
+    format!(
+        "{}:{}:{}:{}",
+        session_id.map_or("all", SessionId::as_str),
+        if active { "a" } else { "h" },
+        time,
+        record.schedule_id
+    )
+}
+
+/// `schedule.list`: 진행 중인 예약을 먼저, 다음으로 최근 종착 기록을 반환한다.
+/// 개수와 바이트 예산을 지키면서 잘린 마지막 행 뒤의 커서를 돌려준다.
 fn schedule_list(
     state: &Arc<DaemonState>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
-    use term_contracts::schedule::limits::LIST_BUDGET_BYTES;
+    use term_contracts::schedule::limits::{
+        LIST_BUDGET_BYTES, LIST_PAGE_ROW_LIMIT, LIST_ROW_LIMIT,
+    };
     use term_contracts::schedule::{ScheduleListParams, ScheduleListResult};
 
     let params: ScheduleListParams = if params.is_null() {
-        ScheduleListParams { session_id: None }
+        ScheduleListParams {
+            session_id: None,
+            cursor: None,
+        }
     } else {
         serde_json::from_value(params.clone()).map_err(|e| {
             RpcError::new(
@@ -903,20 +966,27 @@ fn schedule_list(
             )
         })?
     };
+    let page_size = if params.cursor.is_some() {
+        LIST_PAGE_ROW_LIMIT
+    } else {
+        LIST_ROW_LIMIT
+    };
+    let cursor = match params.cursor.as_deref() {
+        None | Some("") => None,
+        Some(value) => Some(parse_schedule_cursor(value, params.session_id.as_ref())?),
+    };
+    // 한 건을 더 읽어 정확한 마지막 페이지 여부를 판단한다.
     let mut records = state
         .storage
-        .list_scheduled_commands(
-            params.session_id.as_ref(),
-            term_contracts::schedule::limits::LIST_ROW_LIMIT,
-        )
+        .list_scheduled_commands_after(params.session_id.as_ref(), page_size + 1, cursor.as_ref())
         .map_err(|e| RpcError::new(ErrorCode::DaemonUnavailable, e.to_string()))?;
     let requested = records.len();
     let mut total = "[]".len();
     let mut fits = 0usize;
-    for record in records.iter() {
-        let Ok(encoded) = serde_json::to_vec(record) else {
-            break;
-        };
+    for record in records.iter().take(page_size as usize) {
+        let encoded = serde_json::to_vec(record).map_err(|_| {
+            RpcError::new(ErrorCode::DaemonUnavailable, "could not encode schedule")
+        })?;
         let with_record = total + usize::from(fits > 0) + encoded.len();
         if with_record > LIST_BUDGET_BYTES {
             break;
@@ -924,16 +994,26 @@ fn schedule_list(
         total = with_record;
         fits += 1;
     }
-    records.truncate(fits);
-    if records.len() < requested {
-        tracing::warn!(
-            requested,
-            returned = records.len(),
-            bytes = total,
-            "scheduled command list trimmed to the frame budget"
-        );
+    if fits == 0 && requested > 0 {
+        return Err(RpcError::new(
+            ErrorCode::DaemonUnavailable,
+            "schedule exceeds list frame budget",
+        ));
     }
-    encode(&ScheduleListResult { items: records })
+    let next_cursor = if fits < requested {
+        Some(schedule_cursor_for(
+            &records[fits - 1],
+            params.session_id.as_ref(),
+        ))
+    } else {
+        None
+    };
+    records.truncate(fits);
+    encode(&ScheduleListResult {
+        items: records,
+        next_cursor,
+        pagination_supported: true,
+    })
 }
 
 /// `schedule.cancel`: pending일 때만 취소된다. 이미 발사했거나 클레임

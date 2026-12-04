@@ -31,6 +31,7 @@ import type { ScheduleCreateParams } from "../../generated/ScheduleCreateParams"
 import type { ScheduleCreateResult } from "../../generated/ScheduleCreateResult";
 import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
+import type { ScheduleListPage } from "./client";
 import type { ArtifactBeginParams } from "../../generated/ArtifactBeginParams";
 import type { ArtifactBeginResult } from "../../generated/ArtifactBeginResult";
 import type { ArtifactCommitParams } from "../../generated/ArtifactCommitParams";
@@ -1096,11 +1097,56 @@ export class MockDaemonClient implements DaemonClient {
   }
 
   async scheduleList(params: ScheduleListParams = {}): Promise<ScheduledCommand[]> {
-    return this.scheduledCommands
+    return this.schedulePage(params).items;
+  }
+
+  async scheduleListPage(params: ScheduleListParams = {}): Promise<ScheduleListPage> {
+    return this.schedulePage({ ...params, cursor: params.cursor ?? "" });
+  }
+
+  private schedulePage(params: ScheduleListParams): ScheduleListPage {
+    const key = (record: ScheduledCommand) => ({
+      active: record.status === "pending" || record.status === "firing",
+      time: record.status === "pending" || record.status === "firing"
+        ? record.fire_at_ms : (record.fired_at_ms ?? record.fire_at_ms),
+      id: record.schedule_id,
+    });
+    const compare = (a: ReturnType<typeof key>, b: ReturnType<typeof key>): number =>
+      Number(b.active) - Number(a.active)
+      || (a.active ? a.time - b.time : b.time - a.time)
+      || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    const scope = params.session_id ?? "all";
+    let after: ReturnType<typeof key> | null = null;
+    if (params.cursor) {
+      const parts = params.cursor.split(":");
+      const time = Number(parts[2]);
+      if (parts.length !== 4 || parts[0] !== scope || !["a", "h"].includes(parts[1]) ||
+          !/^\d+$/.test(parts[2]) || !Number.isSafeInteger(time) || !parts[3]) {
+        throw new RpcClientError("INVALID_ARGUMENT", "invalid schedule cursor");
+      }
+      after = { active: parts[1] === "a", time, id: parts[3] };
+    }
+    const records = this.scheduledCommands
       .filter((record) => params.session_id == null || record.session_id === params.session_id)
-      .sort((a, b) => b.fire_at_ms - a.fire_at_ms)
-      .slice(0, 200)
-      .map((record) => ({ ...record }));
+      .sort((a, b) => compare(key(a), key(b)))
+      .filter(record => after === null || compare(key(record), after) > 0);
+    const limit = params.cursor == null ? 200 : 50;
+    const items: ScheduledCommand[] = [];
+    let bytes = 2;
+    for (const record of records) {
+      if (items.length >= limit) break;
+      const size = new TextEncoder().encode(JSON.stringify(record)).length + (items.length > 0 ? 1 : 0);
+      if (bytes + size > 48 * 1024) break;
+      bytes += size;
+      items.push({ ...record });
+    }
+    if (items.length === 0 && records.length > 0) throw new Error("schedule exceeds list frame budget");
+    const last = items.length < records.length ? key(items[items.length - 1]) : null;
+    return {
+      items,
+      nextCursor: last ? `${scope}:${last.active ? "a" : "h"}:${last.time}:${last.id}` : null,
+      paginationSupported: true,
+    };
   }
 
   async scheduleCancel(params: ScheduleCancelParams): Promise<ScheduleCancelResult> {

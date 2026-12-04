@@ -4,7 +4,7 @@
  * 폼 제출 계약(scheduleCreate 파라미터)은 모의 클라이언트 주입으로 검증한다.
  */
 
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ScheduleDialog } from "./ScheduleDialog";
 import { t } from "../../i18n";
@@ -74,10 +74,13 @@ function command(overrides: Partial<ScheduledCommand> = {}): ScheduledCommand {
 
 /** DOM이 없는 환경이라 useEffect(refresh)는 돌지 않는다 — 목록은 시드로. */
 function render(props: Parameters<typeof ScheduleDialog>[0] = {}): string {
-  return renderToStaticMarkup(<ScheduleDialog {...props} />);
+  const client = { scheduleList: vi.fn(), scheduleCreate: vi.fn(), scheduleCancel: vi.fn() };
+  return renderToStaticMarkup(<ScheduleDialog client={client} {...props} />);
 }
 
 describe("ScheduleDialog 렌더", () => {
+  beforeEach(() => mockedSchedule.setState({ items: [], loaded: false, loadError: false, paginationSupported: false, pageCursor: "", nextCursor: null, previousCursors: [], pageLoading: false }));
+
   it("대상 목록은 sessionId가 있는 pane만, terminalTitle을 우선한다", () => {
     mockedWorkbench.setState({
       panes: {
@@ -139,6 +142,43 @@ describe("ScheduleDialog 렌더", () => {
     const html = render();
     expect(html).toContain(t("schedule.target.none"));
     expect(html).toContain("disabled");
+  });
+
+  it("조회에 실패하면 이전 예약과 오류를 보여 주고 빈 목록이라고 하지 않는다", () => {
+    mockedWorkbench.setState({ panes: { "leaf-1": pane() } } as never);
+    mockedSchedule.setState({ items: [command()], loaded: true, loadError: true });
+    const html = render();
+    expect(html).toContain("cargo test");
+    expect(html).toContain(t("schedule.error.list"));
+    expect(html).toContain(t("schedule.list.retry"));
+    expect(html).not.toContain(t("schedule.list.empty"));
+  });
+
+  it("전송 결과를 확인하지 못한 예약은 성공이나 확정 실패로 표시하지 않는다", () => {
+    mockedWorkbench.setState({ panes: { "leaf-1": pane() } } as never);
+    mockedSchedule.setState({ items: [command({ status: "failed", reason_code: "delivery-unconfirmed" })], loaded: true });
+    const html = render();
+    expect(html).toContain(t("schedule.status.unconfirmed"));
+    expect(html).toContain(t("schedule.reason.delivery-unconfirmed"));
+  });
+
+  it("클라이언트가 없으면 오류를 보여 주고 예약 버튼을 막는다", () => {
+    mockedWorkbench.setState({ panes: { "leaf-1": pane() } } as never);
+    mockedSchedule.setState({ items: [], loaded: true });
+    const html = render({ client: null });
+    expect(html).toContain(t("schedule.error.list"));
+    expect(html).not.toContain(t("schedule.list.empty"));
+    expect(html).toContain("disabled");
+  });
+
+  it("커서가 있으면 페이지 탐색을 표시하고 구 데몬 제한 안내를 숨긴다", () => {
+    mockedWorkbench.setState({ panes: {} } as never);
+    mockedSchedule.setState({ items: [command()], loaded: true, paginationSupported: true, pageCursor: "next", previousCursors: [""], nextCursor: "later" });
+    const html = render();
+    expect(html).toContain(t("schedule.list.previous"));
+    expect(html).toContain(t("schedule.list.next"));
+    expect(html).toContain(t("schedule.list.page", { n: 2 }));
+    expect(html).not.toContain(t("schedule.list.limit"));
   });
 });
 

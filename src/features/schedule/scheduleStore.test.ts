@@ -3,7 +3,8 @@
  * 목록 갱신 + 토스트 + 알림 센터 항목으로 이어지는지.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DaemonEvent } from "../daemon/client";
+import type { DaemonEvent, ScheduleListPage } from "../daemon/client";
+import { publishTransportStatus, resetTransportFeedForTests } from "../daemon/transportFeed";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 import { startScheduleSync, useScheduleStore } from "./scheduleStore";
 import { useNotificationStore } from "../notifications/notificationStore";
@@ -71,9 +72,10 @@ function firedEvent(outcome: "fired" | "failed" | "skipped", reason?: string): D
 }
 
 afterEach(() => {
-  useScheduleStore.setState({ items: [], loaded: false });
+  useScheduleStore.setState({ items: [], loaded: false, loadError: false, paginationSupported: false, pageCursor: "", nextCursor: null, previousCursors: [], pageLoading: false });
   useNotificationStore.setState({ items: [], panelOpen: false });
   useWorkbenchStore.setState({ toast: null });
+  resetTransportFeedForTests();
   vi.restoreAllMocks();
 });
 
@@ -86,19 +88,125 @@ describe("useScheduleStore.refresh", () => {
     }));
     expect(useScheduleStore.getState().items).toEqual(items);
     expect(useScheduleStore.getState().loaded).toBe(true);
+    expect(useScheduleStore.getState().loadError).toBe(false);
   });
 
-  it("구 데몬(schedule.* 없음) 실패는 빈 목록으로 조용히 흡수한다", async () => {
+  it("조회에 실패하면 기존 예약을 보존하고 오류 상태를 알린다", async () => {
+    const previous = [command()];
+    useScheduleStore.setState({ items: previous });
     await useScheduleStore.getState().refresh(stubClient({
       subscribe: () => ({ dispose: () => undefined }),
       scheduleList: () => Promise.reject(new Error("INVALID_ARGUMENT")),
     }));
-    expect(useScheduleStore.getState().items).toEqual([]);
+    expect(useScheduleStore.getState().items).toEqual(previous);
     expect(useScheduleStore.getState().loaded).toBe(true);
+    expect(useScheduleStore.getState().loadError).toBe(true);
+  });
+
+  it("나중 조회가 먼저 끝났다면 늦게 돌아온 예전 결과가 덮어쓰지 않는다", async () => {
+    let finishOld!: (items: ScheduledCommand[]) => void;
+    const oldClient = stubClient({
+      subscribe: () => ({ dispose: () => undefined }),
+      scheduleList: () => new Promise(resolve => { finishOld = resolve; }),
+    });
+    const newer = [command({ schedule_id: "new", status: "cancelled" })];
+    const newClient = stubClient({
+      subscribe: () => ({ dispose: () => undefined }),
+      scheduleList: () => Promise.resolve(newer),
+    });
+    const oldRequest = useScheduleStore.getState().refresh(oldClient);
+    await useScheduleStore.getState().refresh(newClient);
+    finishOld([command()]);
+    await oldRequest;
+    expect(useScheduleStore.getState().items).toEqual(newer);
+    expect(useScheduleStore.getState().loadError).toBe(false);
+  });
+});
+
+describe("예약 페이지 이동", () => {
+  it("다음·이전 페이지를 이동하고 실패한 요청은 현재 항목을 보존한다", async () => {
+    const first = command({ schedule_id: "first" });
+    const second = command({ schedule_id: "second" });
+    const scheduleListPage = vi.fn(async (params?: { cursor?: string | null }): Promise<ScheduleListPage> => {
+      if (params?.cursor === "bad") throw new Error("offline");
+      return params?.cursor === "next"
+        ? { items: [second], nextCursor: "bad", paginationSupported: true }
+        : { items: [first], nextCursor: "next", paginationSupported: true };
+    });
+    const client = { scheduleList: vi.fn(), scheduleListPage };
+    const store = useScheduleStore.getState();
+    await store.firstPage(client);
+    await store.nextPage(client);
+    expect(useScheduleStore.getState()).toMatchObject({ items: [second], previousCursors: [""], pageCursor: "next" });
+    await store.nextPage(client);
+    expect(useScheduleStore.getState()).toMatchObject({ items: [second], pageCursor: "next", loadError: true });
+    await store.previousPage(client);
+    expect(useScheduleStore.getState()).toMatchObject({ items: [first], previousCursors: [], loadError: false });
+  });
+
+  it("이전 페이지 요청의 늦은 응답이 새로 고친 첫 페이지를 덮지 않는다", async () => {
+    let finish!: (page: ScheduleListPage) => void;
+    const client = {
+      scheduleList: vi.fn(),
+      scheduleListPage: vi.fn((params?: { cursor?: string | null }) => params?.cursor === "next"
+        ? new Promise<ScheduleListPage>(resolve => { finish = resolve; })
+        : Promise.resolve({ items: [command({ schedule_id: "first" })], nextCursor: "next", paginationSupported: true })),
+    };
+    const store = useScheduleStore.getState();
+    await store.firstPage(client);
+    const pending = store.nextPage(client);
+    await store.firstPage(client);
+    finish({ items: [command({ schedule_id: "stale" })], nextCursor: null, paginationSupported: true });
+    await pending;
+    expect(useScheduleStore.getState()).toMatchObject({ items: [{ schedule_id: "first" }], pageCursor: "", previousCursors: [], pageLoading: false });
   });
 });
 
 describe("startScheduleSync", () => {
+  it("끊김이 관측 사이에 끝나도 세대가 바뀌면 첫 페이지를 다시 읽는다", async () => {
+    const list = vi.fn().mockResolvedValue([command({ status: "skipped" })]);
+    const client = stubClient({ subscribe: () => ({ dispose: () => undefined }), scheduleList: list });
+    publishTransportStatus({ connected: true, generation: 1 });
+    const stop = startScheduleSync(client);
+    try {
+      await Promise.resolve();
+      useScheduleStore.setState({ pageCursor: "old", previousCursors: [""], paginationSupported: true });
+      publishTransportStatus({ connected: true, generation: 2 });
+      await Promise.resolve();
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(useScheduleStore.getState()).toMatchObject({ pageCursor: "", previousCursors: [], loadError: false });
+      publishTransportStatus({ connected: true, generation: 2 });
+      expect(list).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+    }
+  });
+
+  it("연결이 끊기면 목록을 보존하며 오래되었음을 알리고 재연결 때 다시 읽는다", async () => {
+    let finishOld!: (items: ScheduledCommand[]) => void;
+    const list = vi.fn()
+      .mockImplementationOnce(() => new Promise<ScheduledCommand[]>(resolve => { finishOld = resolve; }))
+      .mockResolvedValue([command({ status: "fired" })]);
+    const client = stubClient({ subscribe: () => ({ dispose: () => undefined }), scheduleList: list });
+    useScheduleStore.setState({ items: [command()], loaded: true });
+    publishTransportStatus({ connected: true, generation: 1 });
+    const stop = startScheduleSync(client);
+    try {
+      publishTransportStatus({ connected: false, generation: 1 });
+      finishOld([]);
+      await Promise.resolve();
+      expect(useScheduleStore.getState().loadError).toBe(true);
+      expect(useScheduleStore.getState().items).toHaveLength(1);
+      publishTransportStatus({ connected: true, generation: 2 });
+      await Promise.resolve();
+      expect(useScheduleStore.getState().loadError).toBe(false);
+      expect(useScheduleStore.getState().items[0].status).toBe("fired");
+      expect(list).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+    }
+  });
+
   it("schedule.fired마다 목록을 다시 가져오고 토스트·알림을 흘린다", async () => {
     const harness = listenerCollector();
     const stop = startScheduleSync(harness.client);

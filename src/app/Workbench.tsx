@@ -6,10 +6,11 @@
  * IME composition 상태를 중앙 key handler에 전달한다(04 §3).
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { DaemonClient } from "../features/daemon/client";
 import { SessionController } from "../features/terminal/sessionController";
 import { TerminalRegistry } from "../features/terminal/registry";
+import { watchRendererRecovery } from "../features/terminal/rendererRecovery";
 import {
   browserResizeObserverFactory,
   attachWebKitImeBridge,
@@ -34,6 +35,7 @@ import { leafIdAtPoint, markDropTarget, toCssPoint } from "../features/terminal/
 import { tauriPasteImagePort } from "../features/terminal/pasteImage";
 import { listenFileDrop } from "../features/app/fileDrop";
 import { useWorkbenchStore } from "../store/workbenchStore";
+import { getWorkspaceSaveIssue, retryWorkspaceSave, subscribeWorkspaceSaveIssue } from "../store/workspaceStorage";
 import { ControllerContext, useController } from "./controllerContext";
 import { SplitContainer } from "../features/terminal/SplitContainer";
 import { ResourceStrip } from "../features/monitor/ResourceStrip";
@@ -310,6 +312,9 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [controller, platform]);
 
+  // 잠자기·오래 가려짐 뒤에는 GPU에 올려 둔 글리프가 사라졌을 수 있다 — 다시 올린다.
+  useEffect(() => watchRendererRecovery(() => controller.registry.refreshRenderers()), [controller]);
+
   // 테마(system→해석 포함)·기본 글자 크기 변경을 살아 있는 모든 터미널에
   // 반영한다(W1-6). startThemeSync가 <html data-theme> CSS 쪽을 맡고,
   // 같은 해석 값을 xterm 테마로도 흘린다.
@@ -545,6 +550,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   const renameTab = useWorkbenchStore((s) => s.renameTab);
   const toast = useWorkbenchStore((s) => s.toast);
   const setToast = useWorkbenchStore((s) => s.setToast);
+  const workspaceSaveIssue = useSyncExternalStore(subscribeWorkspaceSaveIssue, getWorkspaceSaveIssue, () => null);
   const page = useWorkbenchStore((s) => s.page);
   const settingsOpen = page === "settings";
   // 설정·배치 편집이 떠 있는 동안 워크벤치는 숨기만 한다(터미널·세션은 그대로 산다).
@@ -704,6 +710,14 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
       </div>
       {settingsOpen ? <SettingsPage client={props.client} platform={platform} /> : null}
       {page === "layout" ? <LayoutEditorPage platform={platform} /> : null}
+      {workspaceSaveIssue ? (
+        <div className="workspace-save-warning">
+          <span role="alert">{i18n.t(workspaceSaveIssue === "too-large" ? "app.workspaceSave.tooLarge" : "app.workspaceSave.unavailable")}</span>
+          <button type="button" onClick={() => retryWorkspaceSave(useWorkbenchStore.getState())}>
+            {i18n.t("app.workspaceSave.retry")}
+          </button>
+        </div>
+      ) : null}
       {/* 토스트는 워크벤치 밖에 둔다 — 설정·배치 편집 화면이 떠 있어도(워크벤치 숨김) 막힌 이유·삭제 안내가 보여야 한다. */}
       {toast ? (
         <div className="toast" role="status" onClick={() => setToast(null)}>

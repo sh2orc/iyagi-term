@@ -26,7 +26,7 @@ use crate::ops;
 use crate::queries;
 use crate::types::{
     AgentSessionUpsert, LaunchIntent, LaunchIntentOutcome, QueuedWorkload, ReconciledWorkload,
-    RequestResolution, SessionRecord,
+    RequestResolution, ScheduledCommandCursor, SessionRecord,
 };
 use crate::writer::{self, Flag, ReplySender, WriterCommand};
 
@@ -409,13 +409,23 @@ impl Storage {
         })
     }
 
-    /// 최근 예약 목록(최신순, 상한 `limit`건).
+    /// 실행이 가까운 진행 중 예약 우선, 그다음 최근 완료 순(상한 `limit`건).
     pub fn list_scheduled_commands(
         &self,
         session_id: Option<&SessionId>,
         limit: i64,
     ) -> StorageResult<Vec<ScheduledCommand>> {
-        self.read(|conn| queries::list_scheduled_commands(conn, session_id, limit))
+        self.list_scheduled_commands_after(session_id, limit, None)
+    }
+
+    /// The same ordering, strictly after a previously returned position.
+    pub fn list_scheduled_commands_after(
+        &self,
+        session_id: Option<&SessionId>,
+        limit: i64,
+        cursor: Option<&ScheduledCommandCursor>,
+    ) -> StorageResult<Vec<ScheduledCommand>> {
+        self.read(|conn| queries::list_scheduled_commands(conn, session_id, limit, cursor))
     }
 
     /// The reconciliation report from this open (first caller wins; None on

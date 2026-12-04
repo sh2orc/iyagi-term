@@ -149,6 +149,8 @@ export interface RendererLike {
   dispose(): void;
   /** Invalidate cached GPU drawing state when a retained renderer is reattached. */
   refresh?(): void;
+  /** 컨텍스트를 잃어 지금은 아무것도 그릴 수 없는가. */
+  isLost?(): boolean;
 }
 /**
  * 렌더러 팩토리가 받는 사고 갈고리. 렌더러가 저절로 죽으면(WebGL 컨텍스트
@@ -303,11 +305,19 @@ class RegistryEntryImpl implements RegistryEntry {
       this.resizeObserver = this.deps.createResizeObserver(() => this.refit());
       this.resizeObserver.observe(parent);
     }
+    // 숨은 동안 컨텍스트를 잃은 렌더러는 상실 판정(3초)까지 아무것도 그리지 못한다 —
+    // 빈 화면을 보이며 기다리지 않고 지금 새로 만든다.
+    try {
+      if (this.renderer?.isLost?.()) this.dropRenderer();
+    } catch {
+      // 컨텍스트 상태를 읽을 수 없는 렌더러도 폐기하고 DOM 복귀를 보장한다.
+      this.dropRenderer();
+    }
     const retainedRenderer = this.renderer;
     this.syncRenderer();
     // A retained canvas can have stale texture/model state after being detached.
     // Equal dimensions do not trigger resize, so fit alone cannot repair it.
-    if (retainedRenderer && this.renderer === retainedRenderer) this.renderer.refresh?.();
+    if (retainedRenderer && this.renderer === retainedRenderer) this.refreshRenderer();
     this.registry.onEntryShown(this);
     this.refit();
     this.watchCellMetrics();
@@ -409,6 +419,27 @@ class RegistryEntryImpl implements RegistryEntry {
       // 이미 잃은 컨텍스트의 정리 실패가 unmount를 막아선 안 된다.
     } finally {
       this.droppingRenderer = false;
+    }
+  }
+  /** 보이는 렌더러의 글리프를 다시 굽고 화면 전체를 다시 그린다(숨은 것은 다음 mount가 한다). */
+  refreshRenderer(): void {
+    if (!this.mounted || !this.renderer) return;
+    try {
+      // 창이 보이는 채 잠든 경우에도 컨텍스트가 이미 사라졌다면 3초 동안
+      // 빈 화면을 유지하지 않고 새 렌더러를 붙인다.
+      if (this.renderer.isLost?.()) {
+        this.dropRenderer();
+        this.syncRenderer();
+        if (this.renderer) this.registry.onEntryShown(this);
+        else this.scheduleRendererRetry();
+        return;
+      }
+      this.renderer.refresh?.();
+    } catch {
+      // 한 pane의 GPU 복구 실패가 다른 pane의 복구나 재부착을 막아선 안 된다.
+      // DOM 폴백을 유지하고 기존 지수 재시도 정책으로 WebGL을 다시 붙인다.
+      this.dropRenderer();
+      this.scheduleRendererRetry();
     }
   }
   /** registry LRU 예산 판정용 — 살아 있는 WebGL 렌더러가 있는가. */
@@ -761,11 +792,23 @@ export class TerminalRegistry {
     const tight = level === "WARNING" || level === "CRITICAL";
     if (tight === this.memoryTight) return;
     this.memoryTight = tight;
-    if (!tight) return;
+    if (!tight) {
+      // 빠듯한 동안 GPU 쪽이 회수한 글리프가 있을 수 있다 — 풀린 뒤 한 번 다시 올린다.
+      this.refreshRenderers();
+      return;
+    }
     for (const entry of this.entries.values()) {
       if (!entry.mounted && entry.hasLiveRenderer()) entry.releaseRendererForBudget();
     }
     this.scheduleHiddenSweep();
+  }
+
+  /**
+   * 보이는 pane 전부의 글리프를 다시 굽고 다시 그린다 — GPU에 올려 둔 것이 사라졌을 수
+   * 있는 순간(잠자기 해제, 오래 숨었다 복귀, 메모리 압력 해소)에 부른다.
+   */
+  refreshRenderers(): void {
+    for (const entry of this.entries.values()) entry.refreshRenderer();
   }
 
   /**

@@ -2,6 +2,8 @@
 //! daemon over the framed IPC contract; never owns PTYs directly.
 
 mod bridge;
+#[cfg(target_os = "macos")]
+mod display_recovery;
 mod quit;
 mod single_instance;
 
@@ -203,6 +205,8 @@ pub fn run() {
         ])
         .setup(move |app| {
             setup_tray(app);
+            #[cfg(target_os = "macos")]
+            display_recovery::install(app.handle());
             if let Some(primary) = instance {
                 use tauri::Manager as _;
                 let handle = app.handle().clone();
@@ -215,12 +219,19 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            use tauri::Manager as _;
             // macOS 빨간 닫기 버튼도 트레이 종료와 같은 확인 흐름을 거친다.
             // 웹뷰를 먼저 닫으면 확인창을 띄울 수 없으므로 결정까지 유지한다.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                use tauri::Manager as _;
                 api.prevent_close();
                 window.app_handle().exit(0);
+            }
+            #[cfg(target_os = "macos")]
+            if matches!(
+                event,
+                tauri::WindowEvent::Focused(true) | tauri::WindowEvent::ScaleFactorChanged { .. }
+            ) {
+                display_recovery::recover(window.app_handle(), window.label());
             }
         })
         .build(tauri::generate_context!())

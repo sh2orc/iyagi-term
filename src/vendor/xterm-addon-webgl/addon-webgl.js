@@ -3128,6 +3128,7 @@ var TextureAtlas = class _TextureAtlas {
      * reach the first renderer that draws (xterm.js #6042/#6055).
      */
     this._pageLayoutVersion = 0;
+    this._contentsLost = false;
     this._createNewPage();
     this._tmpCanvas = createCanvas(
       _document,
@@ -3161,7 +3162,7 @@ var TextureAtlas = class _TextureAtlas {
     for (let i = 33; i < 126; i++) {
       queue.enqueue(() => {
         if (!this._cacheMap.get(i, DEFAULT_COLOR, DEFAULT_COLOR, DEFAULT_EXT)) {
-          const rasterizedGlyph = this._drawToCache(i, DEFAULT_COLOR, DEFAULT_COLOR, DEFAULT_EXT, false, void 0);
+          const rasterizedGlyph = this._rasterize(i, DEFAULT_COLOR, DEFAULT_COLOR, DEFAULT_EXT, false, void 0);
           this._cacheMap.set(i, DEFAULT_COLOR, DEFAULT_COLOR, DEFAULT_EXT, rasterizedGlyph);
         }
       });
@@ -3182,7 +3183,31 @@ var TextureAtlas = class _TextureAtlas {
     this._didWarmUp = false;
     this._pageLayoutVersion++;
   }
+  markContentsLost() {
+    this._contentsLost = true;
+  }
+  recoverLostContents() {
+    if (this._contentsLost) {
+      this.resetContents();
+    }
+  }
+  resetContents() {
+    this._contentsLost = false;
+    this._evictAllPages();
+    this._createNewPage();
+  }
   _createNewPage() {
+    if (this._pages.length > 0) {
+      let pixels = this._textureSize * this._textureSize;
+      for (const page of this._pages) {
+        if (page !== this._overflowSizePage) {
+          pixels += page.canvas.width * page.canvas.height;
+        }
+      }
+      if (pixels > 33554432 /* MAX_ATLAS_PIXELS */) {
+        this._evictAllPages();
+      }
+    }
     if (_TextureAtlas.maxAtlasPages && this._pages.length >= Math.max(4, _TextureAtlas.maxAtlasPages)) {
       const pagesBySize = this._pages.filter((e) => {
         return e.canvas.width * 2 <= (_TextureAtlas.maxTextureSize || 4096 /* FORCED_MAX_TEXTURE_SIZE */);
@@ -3292,10 +3317,23 @@ var TextureAtlas = class _TextureAtlas {
   _getFromCacheMap(cacheMap, key, bg, fg, ext, restrictToCellHeight, domContainer) {
     $glyph = cacheMap.get(key, bg, fg, ext);
     if (!$glyph) {
-      $glyph = this._drawToCache(key, bg, fg, ext, restrictToCellHeight, domContainer);
+      $glyph = this._rasterize(key, bg, fg, ext, restrictToCellHeight, domContainer);
       cacheMap.set(key, bg, fg, ext, $glyph);
     }
     return $glyph;
+  }
+  /**
+   * Draws a glyph into the atlas. Reading the canvas back can throw (the process behind it may be
+   * gone), which would leave the save() and any clip of the interrupted glyph on the temporary
+   * context and clip every glyph drawn after it. Assigning the width resets the whole state.
+   */
+  _rasterize(codeOrChars, bg, fg, ext, restrictToCellHeight, domContainer) {
+    try {
+      return this._drawToCache(codeOrChars, bg, fg, ext, restrictToCellHeight, domContainer);
+    } catch (e) {
+      this._tmpCanvas.width = this._tmpCanvas.width;
+      throw e;
+    }
   }
   _getColorFromAnsiIndex(idx) {
     if (idx >= this._config.colors.ansi.length) {
@@ -4190,6 +4228,35 @@ var CursorBlinkStateManager = class {
   }
 };
 
+// vendor/xterm-addon-webgl/src/ContextPool.ts
+var pool = [];
+function takeContext(document2, preserveDrawingBuffer) {
+  for (let i = pool.length - 1; i >= 0; i--) {
+    const entry = pool[i];
+    if (entry.gl.isContextLost()) {
+      pool.splice(i, 1);
+    } else if (entry.document === document2 && entry.preserveDrawingBuffer === preserveDrawingBuffer) {
+      pool.splice(i, 1);
+      return { canvas: entry.canvas, gl: entry.gl };
+    }
+  }
+  return void 0;
+}
+function returnContext(context, document2, preserveDrawingBuffer) {
+  const { canvas, gl } = context;
+  if (gl.isContextLost() || pool.length >= 12 /* MAX_POOLED */) {
+    return;
+  }
+  gl.bindVertexArray(null);
+  gl.useProgram(null);
+  canvas.width = 1;
+  canvas.height = 1;
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  canvas.removeAttribute("style");
+  pool.push({ canvas, gl, document: document2, preserveDrawingBuffer });
+}
+
 // vendor/xterm-addon-webgl/src/DevicePixelObserver.ts
 function observeDevicePixelDimensions(element, parentWindow, callback) {
   let observer = new parentWindow.ResizeObserver((entries) => {
@@ -4439,6 +4506,7 @@ var GlyphRenderer = class extends Disposable {
     this._resolutionLocation = throwIfFalsy(gl.getUniformLocation(this._program, "u_resolution"));
     this._textureLocation = throwIfFalsy(gl.getUniformLocation(this._program, "u_texture"));
     this._vertexArrayObject = gl.createVertexArray();
+    this._register(toDisposable(() => gl.deleteVertexArray(this._vertexArrayObject)));
     gl.bindVertexArray(this._vertexArrayObject);
     const unitQuadVertices = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]);
     const unitQuadVerticesBuffer = gl.createBuffer();
@@ -4624,6 +4692,10 @@ var GlyphRenderer = class extends Disposable {
     this._lastSeenPageLayoutVersion = -1;
     this.invalidateAtlasTextures();
   }
+  /** Forces the next frame to rebuild the whole model, see {@link beginFrame}. */
+  invalidateFrame() {
+    this._lastSeenPageLayoutVersion = -1;
+  }
   /** Forces every atlas page texture to be re-uploaded on the next render. */
   invalidateAtlasTextures() {
     for (const glTexture of this._atlasTextures) {
@@ -4721,6 +4793,8 @@ var RenderModel = class {
     const indexCount = cols * rows * RENDER_MODEL_INDICIES_PER_CELL;
     if (indexCount !== this.cells.length) {
       this.cells = new Uint32Array(indexCount);
+    }
+    if (rows !== this.lineLengths.length) {
       this.lineLengths = new Uint32Array(rows);
     }
   }
@@ -4786,6 +4860,7 @@ var RectangleRenderer = class extends Disposable {
     this._register(toDisposable(() => gl.deleteProgram(this._program)));
     this._projectionLocation = throwIfFalsy(gl.getUniformLocation(this._program, "u_projection"));
     this._vertexArrayObject = gl.createVertexArray();
+    this._register(toDisposable(() => gl.deleteVertexArray(this._vertexArrayObject)));
     gl.bindVertexArray(this._vertexArrayObject);
     const unitQuadVertices = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]);
     const unitQuadVerticesBuffer = gl.createBuffer();
@@ -6467,6 +6542,8 @@ var WebglRenderer = class extends Disposable {
     this._workCell2 = new CellData();
     this._rectangleRenderer = this._register(new MutableDisposable());
     this._glyphRenderer = this._register(new MutableDisposable());
+    this._failedFrames = 0;
+    this._retired = false;
     this._onChangeTextureAtlas = this._register(new Emitter());
     this.onChangeTextureAtlas = this._onChangeTextureAtlas.event;
     this._onAddTextureAtlasCanvas = this._register(new Emitter());
@@ -6477,13 +6554,15 @@ var WebglRenderer = class extends Disposable {
     this.onRequestRedraw = this._onRequestRedraw.event;
     this._onContextLoss = this._register(new Emitter());
     this.onContextLoss = this._onContextLoss.event;
-    this._canvas = this._coreBrowserService.mainDocument.createElement("canvas");
+    const document2 = this._coreBrowserService.mainDocument;
+    const pooled = takeContext(document2, !!preserveDrawingBuffer);
+    this._canvas = pooled?.canvas ?? document2.createElement("canvas");
     const contextAttributes = {
       antialias: false,
       depth: false,
       preserveDrawingBuffer
     };
-    this._gl = this._canvas.getContext("webgl2", contextAttributes);
+    this._gl = pooled?.gl ?? this._canvas.getContext("webgl2", contextAttributes);
     if (!this._gl) {
       throw new Error("WebGL2 not supported " + this._gl);
     }
@@ -6502,6 +6581,7 @@ var WebglRenderer = class extends Disposable {
     this._register(addDisposableListener(this._canvas, "webglcontextlost", (e) => {
       console.log("webglcontextlost event received");
       e.preventDefault();
+      this._charAtlas?.markContentsLost();
       this._contextRestorationTimeout = setTimeout(
         () => {
           this._contextRestorationTimeout = void 0;
@@ -6533,10 +6613,16 @@ var WebglRenderer = class extends Disposable {
       }
       this._canvas.parentElement?.removeChild(this._canvas);
       removeTerminalFromCache(this._terminal);
+      if (!this._retired) {
+        returnContext({ canvas: this._canvas, gl: this._gl }, document2, !!preserveDrawingBuffer);
+      }
     }));
   }
   get textureAtlas() {
     return this._charAtlas?.pages[0].canvas;
+  }
+  get isContextLost() {
+    return this._gl.isContextLost();
   }
   _handleColorChange() {
     this._refreshCharAtlas();
@@ -6666,6 +6752,46 @@ var WebglRenderer = class extends Disposable {
     this._updateCursorBlink();
   }
   renderRows(start, end) {
+    if (this._gl.isContextLost()) {
+      return;
+    }
+    try {
+      this._renderFrame(start, end);
+      this._failedFrames = 0;
+    } catch (e) {
+      this._handleFailedFrame(e);
+    }
+  }
+  /**
+   * A frame that throws part way leaves cells recorded as drawn whose vertices were never written.
+   * They compare equal from then on, so the glyphs stay missing through any number of refreshes
+   * until the program happens to write something else there. Forget the model and draw the whole
+   * viewport again; if that keeps failing, rasterize the glyphs again and finally give up the
+   * renderer through the context loss path (DOM renderer, WebGL recreated later).
+   */
+  _handleFailedFrame(error) {
+    this._failedFrames++;
+    if (this._failedFrames === 1) {
+      console.warn("xterm webgl: frame failed, redrawing the viewport", error);
+    }
+    this._clearModel(true);
+    this._glyphRenderer.value?.invalidateFrame();
+    if (this._failedFrames >= 4 /* FAILED_FRAME_LIMIT */) {
+      this._failedFrames = 0;
+      this._retired = true;
+      this._retire();
+      return;
+    }
+    if (this._failedFrames > 1) {
+      this._charAtlas?.markContentsLost();
+    }
+    this._requestRedrawViewport();
+  }
+  /** Hands the terminal over to whoever handles context loss, outside of the current frame. */
+  _retire() {
+    setTimeout(() => this._onContextLoss.fire(), 0);
+  }
+  _renderFrame(start, end) {
     if (!this._isAttached) {
       if (this._core.screenElement?.isConnected && this._charSizeService.width && this._charSizeService.height) {
         this._updateDimensions();
@@ -6681,6 +6807,7 @@ var WebglRenderer = class extends Disposable {
     if (!this._glyphRenderer.value || !this._rectangleRenderer.value) {
       return;
     }
+    this._charAtlas?.recoverLostContents();
     if (this._glyphRenderer.value.beginFrame()) {
       this._clearModel(true);
       this._updateModel(0, this._terminal.rows - 1);
@@ -6691,7 +6818,7 @@ var WebglRenderer = class extends Disposable {
     let mergeRetries = 0;
     while (this._charAtlas && this._glyphRenderer.value.beginFrame()) {
       if (mergeRetries++ >= 32 /* MERGE_RETRY_LIMIT */) {
-        setTimeout(() => this._onContextLoss.fire(), 0);
+        this._retire();
         return;
       }
       merged = true;
@@ -7091,6 +7218,10 @@ var WebglAddon = class extends Disposable {
   }
   clearTextureAtlas() {
     this._renderer?.clearTextureAtlas();
+  }
+  /** Whether the WebGL context is currently lost, ie. nothing can be drawn. */
+  get isContextLost() {
+    return this._renderer?.isContextLost ?? false;
   }
 };
 export {

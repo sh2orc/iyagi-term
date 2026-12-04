@@ -43,6 +43,7 @@ afterEach(() => {
 describe("autoContinueReasonText", () => {
   it("아는 사유는 문구로, 모르는 사유는 원문으로", () => {
     expect(autoContinueReasonText("user-input")).toBe(t("autoContinue.reason.user-input"));
+    expect(autoContinueReasonText("delivery-unconfirmed")).toBe(t("autoContinue.reason.delivery-unconfirmed"));
     expect(autoContinueReasonText("brand-new")).toBe("brand-new");
     expect(autoContinueReasonText(null)).toBe(t("autoContinue.reason.unknown"));
   });

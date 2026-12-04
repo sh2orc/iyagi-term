@@ -5,7 +5,7 @@
 //! per spec `01-contracts.md` §6 (원문 argv/env는 DB에 쓰지 않는다).
 
 use term_contracts::agent_session::AgentSessionSource;
-use term_contracts::ids::{ProcessIdentity, RequestId, SessionId, WorkloadId};
+use term_contracts::ids::{ProcessIdentity, RequestId, ScheduleId, SessionId, WorkloadId};
 use term_contracts::launch::{LaunchMode, LaunchPolicy, Priority};
 use term_contracts::metrics::UsageCoverage;
 use term_contracts::snapshot::QueueReason;
@@ -14,6 +14,15 @@ use term_contracts::workload::GroupKind;
 
 use crate::error::{StorageError, StorageResult};
 use crate::ids::{AttemptId, TaskId};
+
+/// Stable position in the schedule ordering, independent of whether the row
+/// that produced it is still present. Active times ascend; completed times descend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledCommandCursor {
+    pub active: bool,
+    pub time_ms: i64,
+    pub schedule_id: ScheduleId,
+}
 
 /// `requests.method` — the CHECK-constrained method strings from schema.sql.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

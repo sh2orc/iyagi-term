@@ -24,7 +24,7 @@ use term_contracts::ids::{SessionId, WorkloadId};
 use term_contracts::rpc::RpcEventKind;
 
 use crate::model_watch;
-use crate::scheduled_commands::{actor_for, command_bytes, wall_now_ms};
+use crate::scheduled_commands::{actor_for, wall_now_ms, write_automated_command, write_confirmed};
 use crate::sessions::SessionEntry;
 use crate::state::DaemonState;
 
@@ -43,8 +43,6 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 회복 루프 틱 — 무장·해제가 이 안에 반영된다.
 const TICK: Duration = Duration::from_secs(1);
-/// PTY 쓰기 완료 대기 — `session.input`와 같은 상한.
-const WRITE_TIMEOUT: Duration = Duration::from_millis(750);
 /// 회복 시 보내는 입력(한 단어로 고정).
 const CONTINUE_COMMAND: &str = "continue";
 
@@ -228,10 +226,21 @@ fn fire(
     };
     // 회복 전송마다 새 input_id: actor의 멱등 dedup이 이전 시도를 재생하면
     // 안 되기 때문이다(타임아웃된 시도는 나중에 완료될 수 있다).
-    let input_id = format!("auto-continue-{}", session_id);
-    match actor.write_input_await(&input_id, &command_bytes(CONTINUE_COMMAND), WRITE_TIMEOUT) {
-        Ok(_) => {
+    let input_id = format!("auto-continue-{}-{}", session_id, uuid::Uuid::new_v4());
+    match write_automated_command(&actor, &input_id, CONTINUE_COMMAND) {
+        Ok(reply) => {
             model_watch::note_input(state.now_ms(), workload_id);
+            if !write_confirmed(reply) {
+                // 나중에 전달될 수 있으므로 자동 재전송하지 않는다.
+                disarm(
+                    state,
+                    session_id,
+                    workload_id,
+                    "delivery-unconfirmed",
+                    detected_at_ms,
+                );
+                return;
+            }
             finish(
                 state,
                 session_id,

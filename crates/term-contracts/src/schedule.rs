@@ -87,6 +87,10 @@ pub struct ScheduleCreateResult {
 pub struct ScheduleListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
+    /// 페이지 조회 시작은 빈 문자열, 다음 페이지는 이전 응답의 커서다.
+    /// 생략하면 기존 클라이언트와 같은 단일 응답을 반환한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 /// 저장된 예약 한 건. 목록 응답의 항목이기도 하다(명령 텍스트는 응답
@@ -113,6 +117,12 @@ pub struct ScheduledCommand {
 #[ts(export)]
 pub struct ScheduleListResult {
     pub items: Vec<ScheduledCommand>,
+    /// 마지막 페이지면 null. 구 데몬은 이 필드를 보내지 않는다.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    /// 커서 지원 여부. 구 데몬 응답은 false로 읽는다.
+    #[serde(default)]
+    pub pagination_supported: bool,
 }
 
 /// `schedule.cancel` params — pending만 취소된다.
@@ -144,6 +154,8 @@ pub mod limits {
     pub const LIST_BUDGET_BYTES: usize = 48 * 1024;
     /// `schedule.list`가 저장소에서 가져오는 최대 건수.
     pub const LIST_ROW_LIMIT: i64 = 200;
+    /// 명시적 페이지 조회의 화면당 최대 건수.
+    pub const LIST_PAGE_ROW_LIMIT: i64 = 50;
 }
 
 impl ScheduleCreateParams {
@@ -189,6 +201,29 @@ mod tests {
         let back: ScheduleCreateParams = serde_json::from_str(&json).unwrap();
         assert_eq!(back, p);
         assert!(json.contains("\"fire_at_ms\":1800000000000"));
+    }
+
+    #[test]
+    fn list_paging_is_backward_compatible() {
+        let old_params: ScheduleListParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(old_params.cursor, None);
+        let old_result: ScheduleListResult = serde_json::from_str(r#"{"items":[]}"#).unwrap();
+        assert!(!old_result.pagination_supported);
+        assert_eq!(old_result.next_cursor, None);
+
+        let first = ScheduleListParams {
+            session_id: None,
+            cursor: Some(String::new()),
+        };
+        assert_eq!(serde_json::to_value(first).unwrap()["cursor"], "");
+        let last = ScheduleListResult {
+            items: Vec::new(),
+            next_cursor: None,
+            pagination_supported: true,
+        };
+        let json = serde_json::to_value(last).unwrap();
+        assert!(json["next_cursor"].is_null());
+        assert_eq!(json["pagination_supported"], true);
     }
 
     #[test]

@@ -18,9 +18,9 @@ import type { RepositoryInspectResult } from "../../generated/RepositoryInspectR
  *                   drops it, so long uptimes never accumulate channels.
  * - ACKs          → invoke('bridge_ack') on the data connection
  *
- * DAEMON_UNAVAILABLE triggers exactly one transparent retry: disconnect →
- * reconnect → same id (request ids are idempotency keys, 01 §7 — a launch
- * replayed with the same request_id never runs the CLI twice).
+ * Retryable errors normally trigger one retry; DAEMON_UNAVAILABLE reconnects
+ * first. Operations without a durable idempotency key (schedule.create and
+ * schedule.cancel) are sent only once when delivery is ambiguous.
  */
 
 import type { ErrorCode } from "../../generated/ErrorCode";
@@ -41,6 +41,7 @@ import type { ScheduleCreateResult } from "../../generated/ScheduleCreateResult"
 import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduleListResult } from "../../generated/ScheduleListResult";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
+import type { ScheduleListPage } from "../daemon/client";
 import type { SessionFocusParams } from "../../generated/SessionFocusParams";
 import type { SessionFocusResult } from "../../generated/SessionFocusResult";
 import type { SessionReliefParams } from "../../generated/SessionReliefParams";
@@ -509,7 +510,9 @@ export class RealDaemonClient implements DaemonClient {
   }
 
   async scheduleCreate(params: ScheduleCreateParams): Promise<ScheduleCreateResult> {
-    return this.rpc<ScheduleCreateResult>("schedule.create", params);
+    // 이 API에는 request_id가 없다. 응답만 끊겼을 때 재전송하면 같은 명령이
+    // 두 번 예약된다 — 불명확한 결과를 UI에 돌려주고 사용자가 목록을 확인한다.
+    return this.rpc<ScheduleCreateResult>("schedule.create", params, {}, false);
   }
 
   async scheduleList(params: ScheduleListParams = {}): Promise<ScheduledCommand[]> {
@@ -519,8 +522,21 @@ export class RealDaemonClient implements DaemonClient {
     return result.items;
   }
 
+  async scheduleListPage(params: ScheduleListParams = {}): Promise<ScheduleListPage> {
+    const result = await this.rpc<ScheduleListResult>("schedule.list", { ...params, cursor: params.cursor ?? "" });
+    const supported = result.pagination_supported === true;
+    if (!supported && params.cursor) throw new Error("Schedule pagination is unavailable");
+    const next = result.next_cursor;
+    if (supported && next !== null && (typeof next !== "string" || next.length === 0 || next.length > 128 || next === params.cursor)) {
+      throw new Error("Invalid schedule pagination cursor");
+    }
+    return { items: result.items, nextCursor: supported ? next : null, paginationSupported: supported };
+  }
+
   async scheduleCancel(params: ScheduleCancelParams): Promise<ScheduleCancelResult> {
-    return this.rpc<ScheduleCancelResult>("schedule.cancel", params);
+    // 첫 취소가 성공해도 재시도 결과는 false다. 원래 결과를 알 수 없으므로
+    // 자동으로 다시 보내지 않고 목록을 다시 읽어 사용자에게 알린다.
+    return this.rpc<ScheduleCancelResult>("schedule.cancel", params, {}, false);
   }
 
   // ------------------------------------------------- O1 mission RPCs (O04)

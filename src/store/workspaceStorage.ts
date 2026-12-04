@@ -12,11 +12,13 @@
 
 import type { PaneMeta, TabState } from "./workbenchStore";
 import { persistedTitle } from "../features/terminal/osc";
-import type { SplitNode } from "../features/terminal/splitTree";
+import { MAX_PANES_PER_TAB, type SplitNode } from "../features/terminal/splitTree";
 import { decodeResumeInfo } from "../features/agentSessions/types";
 
 export const WORKSPACE_STORAGE_KEY = "iyagi.workspace.v1";
 export const WORKSPACE_STORAGE_KEY_V2 = "iyagi.workspace.v2";
+/** 저장과 복원에 같은 한도를 써서 읽을 수 없는 데이터로 이전 저장을 덮지 않는다. */
+const MAX_WORKSPACE_LENGTH = 512_000;
 export interface SavedWorkspace {
   tabs: TabState[];
   panes: Record<string, PaneMeta>;
@@ -38,7 +40,7 @@ export type PersistedTab =
 
 /** Only layout and session references are stored: never terminal output or env. */
 export function encodeWorkspace(state: SavedWorkspace): string {
-  const panes: Record<string, PaneMeta> = {};
+  const panes: Record<string, PaneMeta> = Object.create(null);
   const prune = (node: SplitNode): SplitNode | null => {
     if (node.kind === "leaf") {
       const pane = state.panes[node.id];
@@ -74,51 +76,68 @@ export function encodeWorkspace(state: SavedWorkspace): string {
 
 /**
  * Shared leaf/split walker for both versions: fills `panes` from the stored
- * pane map, enforces id/session uniqueness, and depth/width limits.
+ * pane map, enforces id/session uniqueness, and depth/width limits. The raw
+ * payload size bounds the total work; live and resumable panes can together
+ * exceed the daemon's concurrent-session limit.
  */
 function makeDecoder(value: {
   panes: Record<string, { sessionId: unknown; workloadId: unknown; viewId: unknown; title: unknown; cwd: unknown; resume?: unknown; backgroundColor?: unknown }>;
 }) {
-  const panes: Record<string, PaneMeta> = {};
+  const panes: Record<string, PaneMeta> = Object.create(null);
   const ids = new Set<string>(), sessions = new Set<string>();
-  const node = (n: any, depth = 0): SplitNode => {
-    if (!n || depth > 16 || !text(n.id) || ids.has(n.id)) throw new Error("invalid layout");
-    ids.add(n.id);
-    if (n.kind === "leaf") {
-      const p = value.panes[n.id];
-      const resume = decodeResumeInfo(p?.resume);
-      const hasSession = p && text(p.sessionId) && text(p.workloadId);
-      if (!p || (!hasSession && !(p.sessionId == null && p.workloadId == null && resume)) ||
-        !text(p.viewId) || !text(p.title) || (hasSession && sessions.has(p.sessionId as string)) || Object.keys(panes).length >= 32) throw new Error("invalid pane");
-      const sessionId = hasSession ? p.sessionId as string : null;
-      const workloadId = hasSession ? p.workloadId as string : null;
-      if (sessionId) sessions.add(sessionId);
-      // 완화 상태(08 §2)는 저장하지 않는다 — 데몬 상태라 첫 snapshot이 정한다.
-      panes[n.id] = { leafId: n.id, viewId: p.viewId, sessionId, workloadId, title: p.title, cwd: typeof p.cwd === "string" ? p.cwd : null, resume, phase: sessionId ? "replaying" : "exited", error: null, usage: null, flowBlocked: false, relief: { kind: "NONE" }, protected: false, backgroundColor: /^#[0-9a-fA-F]{6}$/.test(String(p.backgroundColor)) ? String(p.backgroundColor).toLowerCase() : null };
-      return { kind: "leaf", id: n.id, view_id: p.viewId, session_id: sessionId };
-    }
-    if (n.kind !== "split" || !["row", "column"].includes(n.axis) || !Number.isFinite(n.ratio) || n.ratio <= 0 || n.ratio >= 1) throw new Error("invalid split");
-    return { kind: "split", id: n.id, axis: n.axis, ratio: n.ratio, first: node(n.first, depth + 1), second: node(n.second, depth + 1) };
+  const nodeIds: string[] = [], sessionIds: string[] = [], paneIds: string[] = [];
+  const checkpoint = () => ({ nodes: nodeIds.length, sessions: sessionIds.length, panes: paneIds.length });
+  const rollback = (mark: ReturnType<typeof checkpoint>) => {
+    while (nodeIds.length > mark.nodes) ids.delete(nodeIds.pop()!);
+    while (sessionIds.length > mark.sessions) sessions.delete(sessionIds.pop()!);
+    while (paneIds.length > mark.panes) delete panes[paneIds.pop()!];
   };
-  return { panes, node, sessions, ids };
+  const node = (root: unknown): SplitNode => {
+    let leafCount = 0;
+    const visit = (n: any, depth: number): SplitNode => {
+      if (!n || depth > 16 || !text(n.id) || ids.has(n.id)) throw new Error("invalid layout");
+      ids.add(n.id);
+      nodeIds.push(n.id);
+      if (n.kind === "leaf") {
+        if (++leafCount > MAX_PANES_PER_TAB) throw new Error("too many panes");
+        const p = Object.prototype.hasOwnProperty.call(value.panes, n.id) ? value.panes[n.id] : undefined;
+        const resume = decodeResumeInfo(p?.resume);
+        const hasSession = p && text(p.sessionId) && text(p.workloadId);
+        if (!p || (!hasSession && !(p.sessionId == null && p.workloadId == null && resume)) ||
+          !text(p.viewId) || !text(p.title) || (hasSession && sessions.has(p.sessionId as string))) throw new Error("invalid pane");
+        const sessionId = hasSession ? p.sessionId as string : null;
+        const workloadId = hasSession ? p.workloadId as string : null;
+        if (sessionId) {
+          sessions.add(sessionId);
+          sessionIds.push(sessionId);
+        }
+        // 완화 상태(08 §2)는 저장하지 않는다 — 데몬 상태라 첫 snapshot이 정한다.
+        panes[n.id] = { leafId: n.id, viewId: p.viewId, sessionId, workloadId, title: p.title, cwd: typeof p.cwd === "string" ? p.cwd : null, resume, phase: sessionId ? "replaying" : "exited", error: null, usage: null, flowBlocked: false, relief: { kind: "NONE" }, protected: false, backgroundColor: /^#[0-9a-fA-F]{6}$/.test(String(p.backgroundColor)) ? String(p.backgroundColor).toLowerCase() : null };
+        paneIds.push(n.id);
+        return { kind: "leaf", id: n.id, view_id: p.viewId, session_id: sessionId };
+      }
+      if (n.kind !== "split" || !["row", "column"].includes(n.axis) || !Number.isFinite(n.ratio) || n.ratio <= 0 || n.ratio >= 1) throw new Error("invalid split");
+      return { kind: "split", id: n.id, axis: n.axis, ratio: n.ratio, first: visit(n.first, depth + 1), second: visit(n.second, depth + 1) };
+    };
+    return visit(root, 0);
+  };
+  return { panes, node, checkpoint, rollback };
 }
 
 const leaves = (root: SplitNode): string[] => root.kind === "leaf" ? [root.id] : [...leaves(root.first), ...leaves(root.second)];
 
 /** Decode the v1 payload (kind absent) — every tab migrates to terminal (U01). */
 export function decodeWorkspaceV1(raw: string | null): SavedWorkspace | null {
-  if (!raw || raw.length > 512_000) return null;
+  if (!raw || raw.length > MAX_WORKSPACE_LENGTH) return null;
   try {
     const value = JSON.parse(raw);
-    if (value?.version !== 1 || !Array.isArray(value.tabs) || value.tabs.length > 32 || !value.panes) return null;
+    if (value?.version !== 1 || !Array.isArray(value.tabs) || !value.panes || typeof value.panes !== "object") return null;
     const { panes, node } = makeDecoder(value);
     const tabIds = new Set<string>();
     const tabs = value.tabs.map((tab: any): TabState => {
       if (!text(tab.id) || tabIds.has(tab.id) || !text(tab.title)) throw new Error("invalid tab");
       tabIds.add(tab.id);
-      const before = Object.keys(panes).length;
       const root = node(tab.root);
-      if (Object.keys(panes).length - before > 8) throw new Error("too many panes");
       // v1에는 kind가 없다 — 전부 terminal로 migration한다(id/title/root/pane 보존).
       return { kind: "terminal", id: tab.id, title: tab.title, root };
     });
@@ -134,18 +153,17 @@ export function decodeWorkspaceV1(raw: string | null): SavedWorkspace | null {
  * quarantines only itself and the remaining tabs (and their panes) restore.
  */
 export function decodeWorkspace(raw: string | null): SavedWorkspace | null {
-  if (!raw || raw.length > 512_000) return null;
+  if (!raw || raw.length > MAX_WORKSPACE_LENGTH) return null;
   try {
     const value = JSON.parse(raw);
-    if (value?.version !== 2 || !Array.isArray(value.tabs) || value.tabs.length > 32 || !value.panes) return null;
-    const { panes, node, sessions, ids } = makeDecoder(value);
+    if (value?.version !== 2 || !Array.isArray(value.tabs) || !value.panes || typeof value.panes !== "object") return null;
+    const { panes, node, checkpoint, rollback } = makeDecoder(value);
     const tabIds = new Set<string>(), missionIds = new Set<string>(), taskIds = new Set<string>();
     const tabs: TabState[] = [];
     for (const entry of value.tabs) {
       // 탭별 checkpoint: 이 탭이 실패하면 여기까지의 부분 부작용(pane·id·session)을
       // 되돌린다 — 격리된 탭의 orphan pane이 살아남아 attach를 시도하지 않게.
-      const nodeIds = [...ids], sessionList = [...sessions], paneKeys = Object.keys(panes);
-      const registeredTabs = [...tabIds], registeredMissions = [...missionIds], registeredTasks = [...taskIds];
+      const mark = checkpoint();
       try {
         if (entry?.kind === "mission") {
           if (!text(entry.id) || tabIds.has(entry.id) || !text(entry.missionId) || missionIds.has(entry.missionId)) throw new Error("invalid mission tab");
@@ -162,19 +180,12 @@ export function decodeWorkspace(raw: string | null): SavedWorkspace | null {
           continue;
         }
         if (entry?.kind !== "terminal" || !text(entry.id) || tabIds.has(entry.id) || !text(entry.title)) throw new Error("invalid tab");
-        tabIds.add(entry.id);
-        const before = Object.keys(panes).length;
         const root = node(entry.root);
-        if (Object.keys(panes).length - before > 8) throw new Error("too many panes");
+        tabIds.add(entry.id);
         tabs.push({ kind: "terminal", id: entry.id, title: entry.title, root, ...(entry.titleEdited === true ? { titleEdited: true } : {}) });
       } catch {
         // 격리(05 §2): 잘못된 탭 하나만 버리고 나머지는 복원한다.
-        for (const key of Object.keys(panes)) if (!paneKeys.includes(key)) delete panes[key];
-        ids.clear(); for (const v of nodeIds) ids.add(v);
-        sessions.clear(); for (const v of sessionList) sessions.add(v);
-        tabIds.clear(); for (const v of registeredTabs) tabIds.add(v);
-        missionIds.clear(); for (const v of registeredMissions) missionIds.add(v);
-        taskIds.clear(); for (const v of registeredTasks) taskIds.add(v);
+        rollback(mark);
       }
     }
     const activeTab = tabs.find((tab) => tab.id === value.activeTabId) ?? tabs[0];
@@ -191,14 +202,48 @@ export function readWorkspace(): SavedWorkspace | null {
   } catch { return null; }
 }
 
+export type WorkspaceSaveIssue = "too-large" | "unavailable";
+
 let lastSaved: string | null = null;
+let saveIssue: WorkspaceSaveIssue | null = null;
+const saveIssueListeners = new Set<() => void>();
+
+export function getWorkspaceSaveIssue(): WorkspaceSaveIssue | null {
+  return saveIssue;
+}
+
+export function subscribeWorkspaceSaveIssue(listener: () => void): () => void {
+  saveIssueListeners.add(listener);
+  return () => { saveIssueListeners.delete(listener); };
+}
+
+function reportSaveIssue(issue: WorkspaceSaveIssue | null): void {
+  if (issue === saveIssue) return;
+  saveIssue = issue;
+  for (const listener of saveIssueListeners) {
+    // 표시 실패가 저장 자체의 성공 여부를 바꾸지 않게 한다.
+    try { listener(); } catch { /* Other subscribers should still be notified. */ }
+  }
+}
+
 export function saveWorkspace(state: SavedWorkspace): void {
   try {
     const encoded = encodeWorkspace(state);
-    if (encoded === lastSaved) return;
+    // 지나치게 큰 현재 상태를 쓰면 다음 실행 때 복원기가 통째로 거절한다.
+    // 마지막으로 복원 가능한 저장본을 보존한다(저장소 용량 오류와 같은 처리).
+    if (encoded.length > MAX_WORKSPACE_LENGTH) {
+      reportSaveIssue("too-large");
+      return;
+    }
+    // 실패 후에는 같은 상태라도 실제로 다시 써 저장소 복구를 확인한다.
+    if (encoded === lastSaved && saveIssue === null) return;
     localStorage.setItem(WORKSPACE_STORAGE_KEY_V2, encoded);
     lastSaved = encoded;
-  } catch { /* Storage may be disabled or full; live terminals stay usable. */ }
+    reportSaveIssue(null);
+  } catch {
+    // Storage may be disabled or full; live terminals stay usable.
+    reportSaveIssue("unavailable");
+  }
 }
 
 /** 워크스페이스 저장 최소 간격. 같은 키를 초당 여러 번 덮어쓰면 WebKit LocalStorage WAL이 GB 단위로 불어난다. */
@@ -236,4 +281,10 @@ export function flushWorkspaceSave(): void {
   lastScheduled = state;
   lastWriteAt = Date.now();
   saveWorkspace(state);
+}
+
+/** 사용자 재시도는 대기 중인 이전 상태 대신 현재 상태를 즉시 저장한다. */
+export function retryWorkspaceSave(state: SavedWorkspace): void {
+  pendingWorkspace = state;
+  flushWorkspaceSave();
 }

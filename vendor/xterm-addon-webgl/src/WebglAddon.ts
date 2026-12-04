@@ -104,4 +104,9 @@ export class WebglAddon extends Disposable implements ITerminalAddon , IWebglApi
   public clearTextureAtlas(): void {
     this._renderer?.clearTextureAtlas();
   }
+
+  /** Whether the WebGL context is currently lost, ie. nothing can be drawn. */
+  public get isContextLost(): boolean {
+    return this._renderer?.isContextLost ?? false;
+  }
 }

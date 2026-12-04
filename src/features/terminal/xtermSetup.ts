@@ -811,6 +811,7 @@ export const createWebglRenderer: NonNullable<RegistryDeps["createRenderer"]> = 
     // Rebuild glyph coordinates and atlas pixels together; refreshing rows alone
     // reuses cached GPU cells. The addon also requests a full viewport redraw.
     refresh: () => addon?.clearTextureAtlas(),
+    isLost: () => addon?.isContextLost ?? false,
   };
 };
 

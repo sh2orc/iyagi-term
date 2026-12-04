@@ -28,7 +28,8 @@ export interface ICursorRenderModel {
 export interface IWebGL2RenderingContext extends WebGLRenderingContext {
   vertexAttribDivisor(index: number, divisor: number): void;
   createVertexArray(): IWebGLVertexArrayObject;
-  bindVertexArray(vao: IWebGLVertexArrayObject): void;
+  bindVertexArray(vao: IWebGLVertexArrayObject | null): void;
+  deleteVertexArray(vao: IWebGLVertexArrayObject | null): void;
   drawElementsInstanced(mode: number, count: number, type: number, offset: number, instanceCount: number): void;
 }
 
@@ -78,6 +79,22 @@ export interface ITextureAtlas extends IDisposable {
    * Clear all glyphs from the texture atlas.
    */
   clearTexture(): void;
+
+  /**
+   * Flags that the page canvases may have lost their pixels (the GPU process backing them went
+   * away, usually together with a WebGL context). Cached glyphs then point at blank pixels.
+   */
+  markContentsLost(): void;
+
+  /**
+   * Drops every page and cached glyph if {@link markContentsLost} was called since the last time.
+   */
+  recoverLostContents(): void;
+
+  /**
+   * Drops every page and cached glyph; glyphs are rasterized again on demand.
+   */
+  resetContents(): void;
   getRasterizedGlyph(code: number, bg: number, fg: number, ext: number, restrictToCellHeight: boolean, domContainer: HTMLElement | undefined): IRasterizedGlyph;
   getRasterizedGlyphCombinedChar(chars: string, bg: number, fg: number, ext: number, restrictToCellHeight: boolean, domContainer: HTMLElement | undefined): IRasterizedGlyph;
 }

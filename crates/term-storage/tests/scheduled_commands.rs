@@ -7,6 +7,7 @@ mod common;
 use common::open;
 use term_contracts::ids::{ScheduleId, SessionId};
 use term_contracts::schedule::{ScheduledCommand, ScheduledCommandStatus};
+use term_storage::ScheduledCommandCursor;
 
 fn pending(session_id: &SessionId, command: &str, fire_at_ms: u64) -> ScheduledCommand {
     ScheduledCommand {
@@ -153,7 +154,7 @@ fn session_exit_and_boot_sweeps_skip_pending_rows_with_reasons() {
 }
 
 #[test]
-fn list_filters_by_session_and_orders_newest_first() {
+fn list_prioritizes_nearest_active_commands_then_recent_history() {
     let dir = tempfile::TempDir::new().unwrap();
     let storage = open(&dir.path().join("schedules.db3")).unwrap();
     let a = SessionId::generate();
@@ -167,13 +168,83 @@ fn list_filters_by_session_and_orders_newest_first() {
     storage
         .insert_scheduled_command(pending(&a, "echo 3", 7_000))
         .unwrap();
+    let finished_new = pending(&b, "echo cancelled new", 12_000);
+    let finished_old = pending(&b, "echo cancelled old", 1_000);
+    storage
+        .insert_scheduled_command(finished_new.clone())
+        .unwrap();
+    storage
+        .insert_scheduled_command(finished_old.clone())
+        .unwrap();
+    storage
+        .cancel_scheduled_command(&finished_new.schedule_id, 1_800)
+        .unwrap();
+    storage
+        .cancel_scheduled_command(&finished_old.schedule_id, 1_200)
+        .unwrap();
+    storage.claim_due_scheduled_commands(5_000).unwrap(); // firing도 진행 중 목록에 남는다.
 
     let all = storage.list_scheduled_commands(None, 10).unwrap();
     assert_eq!(
         all.iter().map(|r| r.fire_at_ms).collect::<Vec<_>>(),
-        vec![9_000, 7_000, 5_000]
+        vec![5_000, 7_000, 9_000, 12_000, 1_000]
+    );
+    let limited = storage.list_scheduled_commands(None, 2).unwrap();
+    assert_eq!(
+        limited.iter().map(|r| r.fire_at_ms).collect::<Vec<_>>(),
+        vec![5_000, 7_000]
     );
     let only_a = storage.list_scheduled_commands(Some(&a), 10).unwrap();
     assert_eq!(only_a.len(), 2);
     assert!(only_a.iter().all(|r| r.session_id == a));
+}
+
+#[test]
+fn cursor_crosses_active_and_history_with_equal_times() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let storage = open(&dir.path().join("schedules.db3")).unwrap();
+    let session = SessionId::generate();
+    let other = SessionId::generate();
+    let mut completed = Vec::new();
+    for index in 0..7 {
+        let row = pending(&session, &format!("echo {index}"), 5_000);
+        storage.insert_scheduled_command(row.clone()).unwrap();
+        if index >= 3 {
+            completed.push(row.schedule_id);
+        }
+    }
+    storage
+        .insert_scheduled_command(pending(&other, "other", 5_000))
+        .unwrap();
+    for id in &completed {
+        storage.cancel_scheduled_command(id, 2_000).unwrap();
+    }
+    let all = storage.list_scheduled_commands(Some(&session), 20).unwrap();
+    let mut cursor: Option<ScheduledCommandCursor> = None;
+    let mut paged = Vec::new();
+    loop {
+        let page = storage
+            .list_scheduled_commands_after(Some(&session), 2, cursor.as_ref())
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        let last = page.last().unwrap();
+        let active = matches!(
+            last.status,
+            ScheduledCommandStatus::Pending | ScheduledCommandStatus::Firing
+        );
+        cursor = Some(ScheduledCommandCursor {
+            active,
+            time_ms: (if active {
+                last.fire_at_ms
+            } else {
+                last.fired_at_ms.unwrap_or(last.fire_at_ms)
+            }) as i64,
+            schedule_id: last.schedule_id.clone(),
+        });
+        paged.extend(page);
+    }
+    assert_eq!(paged, all);
+    assert_eq!(paged.len(), 7);
 }

@@ -137,6 +137,7 @@ export class GlyphRenderer extends Disposable {
 
     // Create and set the vertex array object
     this._vertexArrayObject = gl.createVertexArray();
+    this._register(toDisposable(() => gl.deleteVertexArray(this._vertexArrayObject)));
     gl.bindVertexArray(this._vertexArrayObject);
 
     // Setup a_unitquad, this defines the 4 vertices of a rectangle
@@ -393,6 +394,11 @@ export class GlyphRenderer extends Disposable {
     this._atlas = atlas;
     this._lastSeenPageLayoutVersion = -1;
     this.invalidateAtlasTextures();
+  }
+
+  /** Forces the next frame to rebuild the whole model, see {@link beginFrame}. */
+  public invalidateFrame(): void {
+    this._lastSeenPageLayoutVersion = -1;
   }
 
   /** Forces every atlas page texture to be re-uploaded on the next render. */

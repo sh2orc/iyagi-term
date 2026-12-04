@@ -30,6 +30,10 @@ export class RenderModel implements IRenderModel {
     const indexCount = cols * rows * RENDER_MODEL_INDICIES_PER_CELL;
     if (indexCount !== this.cells.length) {
       this.cells = new Uint32Array(indexCount);
+    }
+    // Track rows on its own: a resize can keep cols * rows equal (96x20 -> 60x32), and writes past
+    // the end of a typed array are ignored, so the extra rows would never be drawn.
+    if (rows !== this.lineLengths.length) {
       this.lineLengths = new Uint32Array(rows);
     }
   }

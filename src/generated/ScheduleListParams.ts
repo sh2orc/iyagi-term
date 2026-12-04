@@ -4,4 +4,9 @@ import type { SessionId } from "./SessionId";
 /**
  * `schedule.list` params — 세션 좁힘 없이 최근 전체 목록.
  */
-export type ScheduleListParams = { session_id?: SessionId | null, };
+export type ScheduleListParams = { session_id?: SessionId | null, 
+/**
+ * 페이지 조회 시작은 빈 문자열, 다음 페이지는 이전 응답의 커서다.
+ * 생략하면 기존 클라이언트와 같은 단일 응답을 반환한다.
+ */
+cursor?: string | null, };

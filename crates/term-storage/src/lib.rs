@@ -34,5 +34,6 @@ pub use ids::{AttemptId, TaskId};
 pub use storage::Storage;
 pub use types::{
     AgentSessionUpsert, LaunchIntent, LaunchIntentOutcome, ProcessOwnershipRow, QueuedWorkload,
-    ReconciledWorkload, RequestMethod, RequestOutcome, RequestResolution, SessionRecord,
+    ReconciledWorkload, RequestMethod, RequestOutcome, RequestResolution, ScheduledCommandCursor,
+    SessionRecord,
 };

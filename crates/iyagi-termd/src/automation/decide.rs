@@ -57,7 +57,8 @@ pub(crate) struct SessionClock {
     /// 에이전트 차례가 시작된·끝난 마지막 시각(상태 보고·hook).
     pub turn_started: Option<u64>,
     pub turn_ended: Option<u64>,
-    /// 에이전트가 지금 프롬프트 대기 중이라고 스스로 알린다(Claude `idle`).
+    /// 대화가 있는 에이전트가 지금 프롬프트 대기 중이라고 스스로 알린다(Claude `idle`) —
+    /// 이어 갈 응답이 있다. 새로 띄운 세션의 대기는 넣지 않는다.
     pub agent_idle: bool,
 }
 

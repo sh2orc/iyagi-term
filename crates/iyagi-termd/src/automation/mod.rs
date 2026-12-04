@@ -418,6 +418,9 @@ struct Live {
     agent_pid: Option<u32>,
     /// 에이전트가 스스로 알린 상태(Claude 레지스트리 `busy`·`shell`·`idle`·`waiting`).
     agent_status: Option<String>,
+    /// 에이전트의 대화를 안다(저장된 세션 id가 있다). 새로 띄웠거나 `/clear` 한 뒤
+    /// 아직 아무 차례도 없는 에이전트는 모른다 — 이어 갈 응답이 없다.
+    conversation_known: bool,
     /// 에이전트가 사용량 한도를 다 썼다고 알리면 그 한도가 풀리는 시각(데몬 단조 ms —
     /// 이미 지났을 수 있다). Claude 상태줄 연동이 알린다.
     limit_reset: Option<u64>,
@@ -467,6 +470,10 @@ fn live_terminals(state: &DaemonState) -> Vec<Live> {
                         .agent
                         .as_ref()
                         .and_then(|agent| agent.session_status.clone()),
+                    conversation_known: guard
+                        .agent
+                        .as_ref()
+                        .is_some_and(|agent| agent.session_id.is_some()),
                     limit_reset: limit_reset(
                         guard
                             .agent
@@ -931,7 +938,9 @@ fn step_target(
         last_user_cancel: f.last_user_cancel_ms,
         turn_started: f.turn_started_ms,
         turn_ended: f.turn_ended_ms,
-        agent_idle: status == Some("idle"),
+        // 대화가 없는(새로 띄운) 에이전트의 대기는 "끝난 응답"이 아니다 — 첫 차례가
+        // 끝나기를 기다린다. 아니면 규칙을 만들자마자 이어 갈 것이 없는 세션에 친다.
+        agent_idle: status == Some("idle") && terminal.conversation_known,
     };
     if decide::user_took_over(spec.pause_on_user_input, t.fires, &t.clock, &s) {
         t.phase = AutomationTargetPhase::Paused;
@@ -1668,6 +1677,7 @@ mod tests {
             agent: agent.map(str::to_string),
             agent_pid: agent.map(|_| 4_242),
             agent_status: None,
+            conversation_known: agent.is_some(),
             limit_reset: None,
             suspended: false,
         }
@@ -1900,6 +1910,67 @@ mod tests {
         );
         deliver(&mut rt, &mut out);
         assert_eq!(rt.targets[0].clock.last_fired, Some(5_500));
+    }
+
+    /// 새로 띄운 Claude(저장된 대화가 아직 없다)도 스스로 알린 상태로 차례를 잰다:
+    /// 프롬프트에서 기다리기만 하는 동안에는 이어 갈 응답이 없으니 치지 않고, 첫
+    /// 차례가 끝나면 보낸다. 대화가 있는 에이전트의 대기는 곧바로 그 차례다.
+    #[test]
+    fn a_fresh_agent_waits_for_its_first_turn_while_one_with_a_conversation_goes_now() {
+        let id = SessionId::generate();
+        let mut live = vec![terminal(&id, Some("claude"))];
+        live[0].agent_status = Some("idle".into());
+        live[0].conversation_known = false;
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![id.clone()],
+        });
+        rt.rule.spec.trigger = AutomationTrigger::AgentDone;
+        let mut out = Outbox::default();
+        let mut facts = HashMap::new();
+        facts.insert(
+            id.clone(),
+            WatchFacts {
+                turn_signal_seen: true,
+                ..WatchFacts::default()
+            },
+        );
+
+        step_rule(&mut rt, &live, &facts, 1_000, &mut out);
+        step_rule(&mut rt, &live, &facts, 30_000, &mut out);
+        assert!(
+            out.fires.is_empty(),
+            "이어 갈 응답이 없는 새 세션에는 치지 않는다"
+        );
+        assert_eq!(rt.targets[0].reason, None, "신호는 받고 있다");
+
+        // 첫 프롬프트로 차례가 돌고 끝났다 — 이제 대화가 있다.
+        facts.get_mut(&id).unwrap().last_user_submit_ms = Some(31_000);
+        facts.get_mut(&id).unwrap().turn_started_ms = Some(31_200);
+        facts.get_mut(&id).unwrap().turn_ended_ms = Some(40_000);
+        live[0].conversation_known = true;
+        step_rule(&mut rt, &live, &facts, 42_000, &mut out);
+        assert_eq!(out.fires.len(), 1);
+
+        // 대화가 있는 채로 이미 기다리던 에이전트에 새로 만든 규칙은 곧바로 보낸다.
+        let other = SessionId::generate();
+        let mut waiting = vec![terminal(&other, Some("claude"))];
+        waiting[0].agent_status = Some("idle".into());
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![other.clone()],
+        });
+        rt.rule.spec.trigger = AutomationTrigger::AgentDone;
+        let mut out = Outbox::default();
+        let mut facts = HashMap::new();
+        facts.insert(
+            other,
+            WatchFacts {
+                turn_signal_seen: true,
+                ..WatchFacts::default()
+            },
+        );
+        step_rule(&mut rt, &waiting, &facts, 1_000, &mut out);
+        step_rule(&mut rt, &waiting, &facts, 3_000, &mut out);
+        assert_eq!(out.fires.len(), 1);
     }
 
     /// 사용량 한도에 걸린 Claude: 보낸 "continue"가 곧바로 끝나면 몇 초마다 다시

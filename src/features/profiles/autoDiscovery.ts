@@ -2,7 +2,7 @@ import type { CliCandidate, SystemProbe } from "./probeTypes";
 import { interpreterSuggestionFor } from "./probe";
 import { useProfilesStore, type ProfilesStore } from "./profileStore";
 import type { CliKind, ProfileInterpreter } from "./types";
-import { isWindowsShellShim } from "./validation";
+import { fileExtension, isAbsolutePath, isWindowsShellShim, normalizeProgramPath } from "./validation";
 
 const BUILTIN_KINDS = new Set<CliKind>(["codex", "claude", "opencode", "kimi"]);
 
@@ -14,14 +14,12 @@ function isShim(candidate: CliCandidate): boolean {
   return (
     candidate.installForm === "cmd-shim" ||
     candidate.installForm === "script" ||
-    isWindowsShellShim(candidate.program)
+    isWindowsShellShim(candidate.program) ||
+    (isAbsolutePath(candidate.program, "windows") && fileExtension(candidate.program) !== ".exe")
   );
 }
 
-/** 브리지가 `node`를 찾아 줄 수 있으면 쓰는 선택적 확장(없으면 shim은 건너뛴다). */
-type ProgramLocator = { locateProgram?: (name: string) => Promise<string | null> };
-
-interface Chosen {
+export interface DetectedAgentProgram {
   program: string;
   interpreter: ProfileInterpreter | null;
 }
@@ -34,9 +32,14 @@ interface Chosen {
 async function chooseCandidate(
   candidates: readonly CliCandidate[],
   locateNode: () => Promise<string | null>,
-): Promise<Chosen | null> {
+): Promise<DetectedAgentProgram | null> {
   const native = candidates.find((candidate) => !isShim(candidate));
   if (native) return { program: native.program, interpreter: null };
+  const exeTarget = candidates.find((c) =>
+    isWindowsShellShim(c.program) && c.resolvedTarget && fileExtension(c.resolvedTarget) === ".exe",
+  )?.resolvedTarget;
+  if (exeTarget) return { program: exeTarget, interpreter: null };
+
   for (const shim of candidates) {
     const suggestion = interpreterSuggestionFor(shim, "windows");
     if (!suggestion) continue;
@@ -49,29 +52,56 @@ async function chooseCandidate(
   return null;
 }
 
+function nodeLocator(probe: SystemProbe): () => Promise<string | null> {
+  let nodePromise: Promise<string | null> | undefined;
+  return () => nodePromise ??= probe.locateProgram?.("node.exe").catch(() => null) ?? Promise.resolve(null);
+}
+
+export async function discoverResumeProgram(
+  probe: SystemProbe,
+  kind: CliKind,
+  savedProgram?: string | null,
+): Promise<DetectedAgentProgram | null> {
+  const candidates = (await probe.listClis()).filter(candidate => candidate.kind === kind);
+  const locateNode = nodeLocator(probe);
+  if (kind !== "codex") return chooseCandidate(candidates, locateNode);
+
+  // The terminal's Codex may use a shared server that a different installation
+  // cannot attach to. The probe lists PATH candidates before extra install dirs.
+  if (savedProgram && isAbsolutePath(savedProgram, "windows")) {
+    // npm's codex, codex.ps1 and codex.cmd beside each other are one installation.
+    // PATH may have changed since this pane was saved.
+    const launcherStem = (path: string) =>
+      normalizeProgramPath(path, "windows").toLowerCase().replace(/\.(?:cmd|bat|ps1|exe)$/, "");
+    const savedStem = launcherStem(savedProgram);
+    candidates.sort((a, b) =>
+      Number(launcherStem(b.program) === savedStem) - Number(launcherStem(a.program) === savedStem));
+  }
+  for (const candidate of candidates) {
+    const command = await chooseCandidate([candidate], locateNode);
+    if (command) return command;
+  }
+  return null;
+}
+
+/** Resolve the program and any interpreter prefix once per scan. */
+export async function discoverAgentPrograms(probe: SystemProbe): Promise<Map<CliKind, DetectedAgentProgram>> {
+  const candidates = await probe.listClis();
+  const locateNode = nodeLocator(probe);
+  const programs = new Map<CliKind, DetectedAgentProgram>();
+  for (const kind of BUILTIN_KINDS) {
+    const chosen = await chooseCandidate(candidates.filter(c => c.kind === kind), locateNode);
+    if (chosen) programs.set(kind, chosen);
+  }
+  return programs;
+}
+
 /** Fill only untouched built-in profiles; user-selected paths always win. */
 export async function autoConfigureDetectedProfiles(
   probe: SystemProbe,
   store: ProfilesStore = useProfilesStore,
 ): Promise<number> {
-  const candidates = await probe.listClis();
-  const locator = (probe as SystemProbe & ProgramLocator).locateProgram;
-  let nodePromise: Promise<string | null> | null = null;
-  const locateNode = (): Promise<string | null> => {
-    if (!locator) return Promise.resolve(null);
-    nodePromise ??= locator("node").catch(() => null);
-    return nodePromise;
-  };
-  const byKind = new Map<string, CliCandidate[]>();
-  for (const candidate of candidates) {
-    byKind.set(candidate.kind, [...(byKind.get(candidate.kind) ?? []), candidate]);
-  }
-  const chosenByKind = new Map<string, Chosen>();
-  for (const [kind, list] of byKind) {
-    const chosen = await chooseCandidate(list, locateNode);
-    if (chosen) chosenByKind.set(kind, chosen);
-  }
-
+  const chosenByKind = await discoverAgentPrograms(probe);
   const targets = store.getState().profiles.filter((profile) =>
     BUILTIN_KINDS.has(profile.descriptor.kind) &&
     profile.label === profile.descriptor.kind &&
@@ -80,7 +110,7 @@ export async function autoConfigureDetectedProfiles(
   );
 
   const detected = await Promise.all(targets.map(async (profile) => {
-    const chosen = chosenByKind.get(profile.descriptor.kind) as Chosen;
+    const chosen = chosenByKind.get(profile.descriptor.kind) as DetectedAgentProgram;
     const version = await probe.queryVersion(chosen.program).catch(() => null);
     return { id: profile.id, ...chosen, version };
   }));

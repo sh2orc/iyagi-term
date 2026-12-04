@@ -65,7 +65,7 @@ function record(overrides: Partial<AgentSessionRecord> = {}): AgentSessionRecord
     agent_session_id: "agent-session-0001",
     cwd: "/work/iyagi",
     title: "iyagi",
-    program: "/opt/bin/claude",
+    program: "C:/tools/claude.exe",
     source: "registry",
     first_seen_at: "2026-09-12T00:00:00Z",
     last_seen_at: "2026-09-12T01:00:00Z",
@@ -207,7 +207,7 @@ describe("복원: 기록이 있으면 그 자리에서 이어서 열고, 없으�
       expect(Object.keys(useWorkbenchStore.getState().panes)).toEqual(["leaf-1"]);
 
       expect(launches[0].cwd).toBe("/work/iyagi");
-      expect(commandLine(launches[0])).toContain("/opt/bin/claude");
+      expect(commandLine(launches[0])).toContain("C:/tools/claude.exe");
       expect(commandLine(launches[0])).toContain("agent-session-0001");
       const pane = useWorkbenchStore.getState().panes["leaf-1"];
       expect(pane.phase).toBe("starting");
@@ -218,7 +218,7 @@ describe("복원: 기록이 있으면 그 자리에서 이어서 열고, 없으�
         agentSessionId: "agent-session-0001",
         cwd: "/work/iyagi",
         title: "iyagi",
-        program: "/opt/bin/claude",
+        program: "C:/tools/claude.exe",
       } satisfies AgentResumeInfo);
     } finally { controller.dispose(); }
   });
@@ -370,7 +370,7 @@ describe("복원: 기록이 있으면 그 자리에서 이어서 열고, 없으�
       client,
       registry: registry(),
       platform: "darwin",
-      resolveAgentProgram: () => new Promise<string>((done) => { release = () => done("/opt/bin/claude"); }),
+      resolveAgentCommand: () => new Promise<{ program: string; argv: string[] }>((done) => { release = () => done({ program: "C:/tools/claude.exe", argv: [] }); }),
     });
     try {
       await controller.restoreWorkspace();
@@ -456,7 +456,7 @@ function info(overrides: Partial<AgentResumeInfo> = {}): AgentResumeInfo {
     agentSessionId: "agent-session-0001",
     cwd: "/work/iyagi",
     title: "iyagi",
-    program: "/opt/bin/claude",
+    program: "C:/tools/claude.exe",
     ...overrides,
   };
 }
@@ -590,16 +590,16 @@ describe("resumeAgentSession: 프로그램·인자·cwd", () => {
       ["--dangerously-skip-permissions", "--resume", "agent-session-0001"],
     ],
     ["claude · 자율 실행 끔", info(), false, ["--resume", "agent-session-0001"]],
-    ["opencode · 같은 세션 재개", info({ agent: "opencode", program: "/opt/bin/opencode" }), true, ["--session", "agent-session-0001"]],
+    ["opencode · 같은 세션 재개", info({ agent: "opencode", program: "C:/tools/opencode.exe" }), true, ["--session", "agent-session-0001"]],
     [
       "codex · 자율 실행 켬(하위 명령이 먼저)",
-      info({ agent: "codex", program: "/opt/bin/codex" }),
+      info({ agent: "codex", program: "C:/tools/codex.exe" }),
       true,
       ["resume", "agent-session-0001", "--dangerously-bypass-approvals-and-sandbox"],
     ],
     [
       "codex · 자율 실행 끔",
-      info({ agent: "codex", program: "/opt/bin/codex" }),
+      info({ agent: "codex", program: "C:/tools/codex.exe" }),
       false,
       ["resume", "agent-session-0001"],
     ],
@@ -668,7 +668,7 @@ describe("resumeAgentSession: 프로그램·인자·cwd", () => {
       const probe = launchProbe();
       const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
 
-      await controller.resumeAgentSession(info({ agent: "codex", program: "/opt/bin/codex" }), { newPane: true });
+      await controller.resumeAgentSession(info({ agent: "codex", program: "C:/tools/codex.exe" }), { newPane: true });
       await new Promise((done) => setTimeout(done, 0));
 
       expect(probe.launches).toHaveLength(1);
@@ -695,13 +695,47 @@ describe("resumeAgentSession: 프로그램·인자·cwd", () => {
     });
   });
 
+  it("저장했던 exe가 이동했으면 현재 설치 경로에서 같은 대화를 한 번 연다", async () => {
+    const probe = launchProbe();
+    const launch = vi.spyOn(probe.client, "workloadLaunch")
+      .mockRejectedValueOnce(new RpcClientError("PROGRAM_NOT_FOUND", "program file not found"));
+    const controller = new SessionController({
+      client: probe.client, registry: registry(), platform: "windows",
+      resolveAgentCommand: async () => ({ program: "D:/new/claude.exe", argv: [] }),
+    });
+    try {
+      await controller.resumeAgentSession(info(), { newPane: true });
+      await vi.waitFor(() => expect(launch).toHaveBeenCalledTimes(2));
+      const [first, second] = launch.mock.calls.map(([request]) => request);
+      expect(second).toMatchObject({ program: "D:/new/claude.exe", argv: first.argv, cwd: first.cwd });
+      expect(second.request_id).not.toBe(first.request_id);
+    } finally { controller.dispose(); }
+  });
+
+  it.each(["C:/npm/codex", "C:/npm/codex.cmd", "C:/Program Files/nodejs/node.exe"])(
+    "Windows 재개 시 %s 기록에서 인터프리터와 스크립트 인자를 다시 찾는다",
+    async (program) => {
+      const probe = launchProbe();
+      const controller = new SessionController({
+        client: probe.client, registry: registry(), platform: "windows",
+        resolveAgentCommand: async () => ({ program: "C:/node/node.exe", argv: ["C:/npm/codex.js"] }),
+      });
+      try {
+        await controller.resumeAgentSession(info({ agent: "codex", program }), { newPane: true });
+        await vi.waitFor(() => expect(probe.launches).toHaveLength(1));
+        expect(probe.launches[0].program).toBe("C:/node/node.exe");
+        expect(probe.launches[0].argv.slice(0, 3)).toEqual(["C:/npm/codex.js", "resume", "agent-session-0001"]);
+      } finally { controller.dispose(); }
+    },
+  );
+
   it("기록에 실행 경로가 없으면 시스템 탐지 결과를 쓴다", async () => {
     const probe = launchProbe();
     const controller = new SessionController({
       client: probe.client,
       registry: registry(),
       platform: "windows",
-      resolveAgentProgram: async (kind) => `C:\\tools\\${kind}.exe`,
+      resolveAgentCommand: async (kind) => ({ program: `C:\\tools\\${kind}.exe`, argv: [] }),
     });
 
     await controller.resumeAgentSession(info({ program: null }), { newPane: true });
@@ -717,7 +751,7 @@ describe("resumeAgentSession: 프로그램·인자·cwd", () => {
       client: probe.client,
       registry: registry(),
       platform: "windows",
-      resolveAgentProgram: async () => null,
+      resolveAgentCommand: async () => null,
     });
 
     await controller.resumeAgentSession(info({ program: null }), { newPane: true });
@@ -890,9 +924,9 @@ describe("resumeAgentSession: 프로그램·인자·cwd", () => {
       client: probe.client,
       registry: registry(),
       platform: "windows",
-      resolveAgentProgram: async () => {
+      resolveAgentCommand: async () => {
         probed = true;
-        return "C:\\tools\\claude.exe";
+        return { program: "C:\\tools\\claude.exe", argv: [] };
       },
     });
 
@@ -1120,13 +1154,13 @@ describe("대기열 터미널 연결에서 종료된 에이전트 복구", () =>
     const probe = launchProbe();
     probe.client.agentSessionList = vi.fn().mockResolvedValue([
       record({ id: "unrelated", workload_id: "other", pty_session_id: "other", agent_session_id: "wrong" }),
-      record({ agent, program: `/opt/bin/${agent}` }),
+      record({ agent, program: `C:/tools/${agent}.exe` }),
     ]);
     useWorkbenchStore.setState({ workloads: [workload()] });
     const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
     await Promise.all([controller.attachWorkloadTerminal("w-old"), controller.attachWorkloadTerminal("w-old")]);
     expect(probe.launches).toHaveLength(1);
-    expect(probe.launches[0]).toMatchObject({ program: `/opt/bin/${agent}`, cwd: "/work/iyagi" });
+    expect(probe.launches[0]).toMatchObject({ program: `C:/tools/${agent}.exe`, cwd: "/work/iyagi" });
     expect(probe.launches[0].argv).toContain("agent-session-0001");
     expect(probe.launches[0].argv).not.toContain("wrong");
     // 재개한 새 작업이 끝난 작업을 이어받아 최근 종료에서 빠진다.
@@ -1327,13 +1361,13 @@ describe("비정상 종료 복구 회귀", () => {
     probe.client.interventionList = async () => [];
     const controller = new SessionController({
       client: probe.client, registry: registry(), platform: "windows",
-      resolveAgentProgram: async kind => `/opt/bin/${kind}`,
+      resolveAgentCommand: async kind => ({ program: `C:/tools/${kind}.exe`, argv: [] }),
     });
     try {
       await controller.restoreWorkspace();
       // 재시작 복원이 저장된 마킹 ID로 그 자리에서 바로 이어서 연다.
       await vi.waitFor(() => expect(probe.launches).toHaveLength(1));
-      expect(probe.launches[0]).toMatchObject({ program: `/opt/bin/${agent}`, cwd: "/work/iyagi" });
+      expect(probe.launches[0]).toMatchObject({ program: `C:/tools/${agent}.exe`, cwd: "/work/iyagi" });
       expect(probe.launches[0].argv).toContain("marked-conversation");
       expect(useWorkbenchStore.getState().panes["leaf-1"].resume?.agentSessionId).toBe("marked-conversation");
       // 그사이 '연결'을 두 번 눌러도 같은 대화를 또 띄우지 않는다.
@@ -1347,7 +1381,7 @@ describe("비정상 종료 복구 회귀", () => {
   it.each(["claude", "codex", "opencode"] as const)("%s: 종료 pane의 재실행도 새 셸 대신 대화를 한 번 재개한다", async agent => {
     const probe = launchProbe();
     probe.client.agentSessionList = vi.fn().mockResolvedValue([]);
-    seedWorkspace(savedPane({ phase: "exited", resume: info({ agent, program: `/opt/bin/${agent}` }) }));
+    seedWorkspace(savedPane({ phase: "exited", resume: info({ agent, program: `C:/tools/${agent}.exe` }) }));
     const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
     controller.retryPane("leaf-1");
     controller.retryPane("leaf-1");
@@ -1463,7 +1497,7 @@ describe("비정상 종료 복구 회귀", () => {
   it.each(["claude", "codex", "opencode"] as const)("%s: 재시작으로 cwd와 PTY가 사라져도 작업 ID로 재개한다", async (agent) => {
     const probe = launchProbe();
     const history = new MockDaemonClient({ resourceIntervalMs: 0 });
-    history.seedAgentSessions([record({ agent, program: `/opt/bin/${agent}` })]);
+    history.seedAgentSessions([record({ agent, program: `C:/tools/${agent}.exe` })]);
     probe.client.agentSessionList = vi.fn(params => history.agentSessionList(params));
     useWorkbenchStore.setState({ workloads: [{
       workload_id: "w-old", session_id: null, state: "INTERRUPTED", cwd: "", last_error_code: "DAEMON_RESTART",
@@ -1472,7 +1506,7 @@ describe("비정상 종료 복구 회귀", () => {
     try {
       await controller.attachWorkloadTerminal("w-old");
       expect(probe.launches).toHaveLength(1);
-      expect(probe.launches[0]).toMatchObject({ cwd: "/work/iyagi", program: `/opt/bin/${agent}` });
+      expect(probe.launches[0]).toMatchObject({ cwd: "/work/iyagi", program: `C:/tools/${agent}.exe` });
       expect(probe.launches[0].argv).toContain("agent-session-0001");
       expect(probe.client.agentSessionList).toHaveBeenCalledWith({ workload_id: "w-old", pty_session_id: null, limit: 1 });
     } finally { controller.dispose(); }

@@ -26,6 +26,7 @@ export interface CliCandidate {
 }
 
 export interface SystemProbe {
+  locateProgram?(name: string): Promise<string | null>;
   listClis(): Promise<CliCandidate[]>;
   queryVersion(program: string): Promise<string | null>;
 }

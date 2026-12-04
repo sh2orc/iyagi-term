@@ -579,7 +579,17 @@ fn shell_quote(value: &str) -> String {
     }
     #[cfg(windows)]
     {
-        format!("\"{}\"", value.replace('"', ""))
+        // PowerShell interprets a quoted executable as a string, not a command.
+        // A path without shell metacharacters works unquoted in both PowerShell
+        // and cmd.exe, including Codex's hook runner.
+        if value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '\\' | '/' | '.' | '_' | '-'))
+        {
+            value.to_string()
+        } else {
+            format!("\"{}\"", value.replace('"', ""))
+        }
     }
 }
 
@@ -735,6 +745,18 @@ mod tests {
             crate::bridge::daemon_manager::daemon_binary_name()
         );
         assert_eq!(hook_command_from("iyagi-termd", None), "iyagi-termd hook");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hook_command_uses_unquoted_safe_windows_path() {
+        let path = r"C:\Users\seen\AppData\Local\Iyagi\bin\iyagi-termd.exe";
+        let token = hook_binary_token(Some(std::path::PathBuf::from(path)));
+        assert_eq!(token, path);
+        assert!(crate::bridge::hooks_json::is_managed_command(
+            &hook_command_from(&token, Some("codex")),
+            Some("codex")
+        ));
     }
 
     /// 절대경로는 심볼릭 링크를 따라가지 않고 그대로(인용만) 쓴다 —

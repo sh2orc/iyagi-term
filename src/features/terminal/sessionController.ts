@@ -8,6 +8,7 @@
 import { usePreferences } from "../../store/preferences";
 import { rememberedWorkload } from "../../store/workloadMemory";
 import { isFinishedWorkload } from "../../store/workloadState";
+import { isAbsolutePath } from "../profiles/validation";
 import { cleanShellCommand, terminalDisplayTitle } from "./shellEnvironment";
 import { clearTerminalActivity, markTerminalActivity, recordSessionOutput } from "./activity";
 import { classifyInputRejection, inputIssueOf, setInputIssue } from "./inputHealth";
@@ -142,12 +143,8 @@ export interface ControllerDeps {
   platform: Platform;
   /** 새 터미널에 쓸 셸(프로필 선택 UI가 주입). 없으면 플랫폼 기본값. */
   resolveShell?: () => { program: string; argv: string[]; label: string };
-  /**
-   * 에이전트 세션을 이어서 열 때 쓸 실행 파일(04-ui §5). 기록에 절대
-   * 경로가 없을 때만 부르며, 시스템 probe(listClis)가 찾은 후보를 준다.
-   * 못 찾으면 null — 컨트롤러는 추측해서 실행하지 않는다.
-   */
-  resolveAgentProgram?: (kind: ResumableAgent) => Promise<string | null>;
+  /** Runnable CLI and interpreter arguments for sessions without a reusable executable. */
+  resolveAgentCommand?: (kind: ResumableAgent, savedProgram: string | null) => Promise<Pick<ShellSpec, "program" | "argv"> | null>;
   config?: Partial<ControllerConfig>;
   uuid?: () => string;
   /** scrollback 검색 위임(실제 구현은 xtermSetup의 SearchAddon). */
@@ -2611,7 +2608,18 @@ export class SessionController {
       if (routing.provider) request.claude_provider = routing.provider;
     }
     try {
-      const launched = await this.launchWithFallbacks(request, shells, fallbackCwds);
+      const launched = await this.launchWithFallbacks(request, shells, fallbackCwds).catch(async (error) => {
+        // A Windows installer can move a previously recorded native executable during an upgrade.
+        const resume = pane.resume;
+        if (this.deps.platform !== "windows" || !resuming || !resume || resume.program !== shell.program ||
+          !(error instanceof RpcClientError && error.code === "PROGRAM_NOT_FOUND")) throw error;
+        const replacement = await this.agentResumeShell({ ...resume, program: null });
+        if (!replacement || replacement.program === shell.program || this.disposed ||
+          useWorkbenchStore.getState().panes[leafId]?.viewId !== pane.viewId) throw error;
+        return this.launchWithFallbacks({
+          ...request, request_id: this.uuid(), ...cleanShellCommand(this.deps.platform, replacement),
+        }, [replacement], []);
+      });
       const { outcome } = launched;
       if (!outcome.session_id) throw new Error(t("terminal.session.notCreated"));
       if (!useWorkbenchStore.getState().panes[leafId]) {
@@ -3806,20 +3814,17 @@ export class SessionController {
       this.toast(t("terminal.resume.launchFailed"));
       return null;
     }
-    let program = info.program;
-    if (!program) {
-      try {
-        program = (await this.deps.resolveAgentProgram?.(info.agent)) ?? null;
-      } catch {
-        program = null;
-      }
-    }
+    const saved = info.program;
+    const reusable = saved && (this.deps.platform !== "windows" ||
+      (isAbsolutePath(saved, "windows") && /\.exe$/i.test(saved) && !/[\\/]node\.exe$/i.test(saved)));
+    const command = reusable ? { program: saved, argv: [] } :
+      await this.deps.resolveAgentCommand?.(info.agent, saved).catch(() => null);
     if (this.disposed) return null;
-    if (!program) {
+    if (!command) {
       this.toast(t("terminal.resume.noProgram", { name: agentDisplayName(info.agent) }));
       return null;
     }
-    return { program, argv, label: agentDisplayName(info.agent), agent: info.agent };
+    return { program: command.program, argv: [...command.argv, ...argv], label: agentDisplayName(info.agent), agent: info.agent };
   }
 
   /**
@@ -4804,7 +4809,9 @@ function launchFailureMessage(
       hint = t("terminal.session.programMissing", { program: context.program });
       break;
     case "SPAWN_FAILED":
-      hint = t("terminal.session.spawnFailedHint");
+      hint = error.details?.reason_code === "spawn_host_exhausted"
+        ? t("terminal.session.spawnResourceHint")
+        : t("terminal.session.spawnFailedHint", { program: context.program });
       break;
     case "SESSION_LIMIT":
       hint = t("terminal.session.limitHint", { count: SESSIONS_LIMIT });

@@ -7,6 +7,6 @@ import type { AutomationRule } from "./AutomationRule";
  */
 export type AutomationListResult = { rules: Array<AutomationRule>, 
 /**
- * 최근 변화(최신 먼저, 상한 [`limits::HISTORY_RETAINED`]). 데몬 메모리.
+ * 최근 변화(최신 먼저, 상한 [`limits::HISTORY_RETAINED`]). 로컬 저장소에 보관한다.
  */
 history: Array<AutomationChangedPayload>, };

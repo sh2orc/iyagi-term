@@ -219,7 +219,7 @@ describe("최근 종료의 터미널 연결: 끝난 일반 터미널을 그 자�
       expect(launches.map(request => request.cwd)).toEqual([LAST_CWD, LAST_CWD]);
       expect(launches[0].argv).toContain("/bin/zsh");
       expect(launches[1].argv).toContain("/bin/sh");
-      expect(pane().error).toContain(t("terminal.session.spawnFailedHint"));
+      expect(pane().error).toContain(t("terminal.session.spawnFailedHint", { program: "/bin/zsh" }));
     } finally { controller.dispose(); }
   });
 });

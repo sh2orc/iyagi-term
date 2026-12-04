@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SystemProbe } from "./probeTypes";
-import { autoConfigureDetectedProfiles } from "./autoDiscovery";
+import { autoConfigureDetectedProfiles, discoverResumeProgram } from "./autoDiscovery";
 import { createProfilesStore, type ProfilesStorage } from "./profileStore";
 
 class MemoryStorage implements ProfilesStorage {
@@ -88,6 +88,39 @@ describe("Windows npm shim 처리(W3 #4)", () => {
     installForm: "native",
   };
 
+  it("resumes with the first runnable Codex on PATH when a second installation also has a native exe", async () => {
+    const script = "C:/npm/node_modules/@openai/codex/bin/codex.js";
+    const npm = { ...codexShim, program: "C:/npm/codex.cmd", installForm: "cmd-shim", resolvedTarget: script };
+    const winProbe: SystemProbe = {
+      ...probe,
+      listClis: async () => [codexShim, npm, codexExe],
+      locateProgram: async () => "C:/node/node.exe",
+    };
+    expect(await discoverResumeProgram(winProbe, "codex")).toEqual({
+      program: npm.program,
+      interpreter: { executable: "C:/node/node.exe", scriptArgvPrefix: [script] },
+    });
+    expect(await discoverResumeProgram({ ...winProbe, locateProgram: async () => null }, "codex"))
+      .toEqual({ program: codexExe.program, interpreter: null });
+  });
+
+  it("uses the recorded npm installation after PATH order changes", async () => {
+    const script = "D:/My Tools/npm/node_modules/@openai/codex/bin/codex.js";
+    const npm = { ...codexShim, program: "D:/My Tools/npm/codex.cmd", installForm: "cmd-shim", resolvedTarget: script };
+    const winProbe: SystemProbe = {
+      ...probe,
+      listClis: async () => [codexExe, npm],
+      locateProgram: async () => "C:/node/node.exe",
+    };
+    const saved = "d:\\MY TOOLS\\npm\\codex";
+    expect(await discoverResumeProgram(winProbe, "codex", saved)).toEqual({
+      program: npm.program,
+      interpreter: { executable: "C:/node/node.exe", scriptArgvPrefix: [script] },
+    });
+    expect(await discoverResumeProgram(winProbe, "codex", "Z:/removed/codex"))
+      .toEqual({ program: codexExe.program, interpreter: null });
+  });
+
   it("같은 종류에 native 후보가 있으면 shim이 먼저 나열돼도 native를 고른다", async () => {
     const store = testStore();
     const winProbe: SystemProbe = {
@@ -102,6 +135,16 @@ describe("Windows npm shim 처리(W3 #4)", () => {
     const codex = store.getState().profileByLabel("codex")!;
     expect(codex.descriptor.program).toBe(codexExe.program);
     expect(codex.interpreter).toBeNull();
+  });
+
+  it("npm 실행 파일이 가리키는 패키지 내부 exe를 직접 등록한다", async () => {
+    const target = "C:/npm/node_modules/claude-code/bin/claude.exe";
+    const winProbe = { ...probe, listClis: async () => [{ ...claudeShim, resolvedTarget: target }] };
+    const store = testStore();
+    await autoConfigureDetectedProfiles(winProbe, store);
+    const profile = store.getState().profileByLabel("claude");
+    expect(profile?.descriptor.program).toBe(target);
+    expect(profile?.interpreter).toBeNull();
   });
 
   it("shim뿐이고 node 경로를 모르면 건너뛴다 — 띄울 수 없는 프로필을 만들지 않는다", async () => {
@@ -129,7 +172,7 @@ describe("Windows npm shim 처리(W3 #4)", () => {
         return "2.0.0";
       },
       async locateProgram(name: string) {
-        return name === "node" ? NODE : null;
+        return name === "node.exe" ? NODE : null;
       },
     } satisfies SystemProbe & { locateProgram(name: string): Promise<string | null> };
     expect(await autoConfigureDetectedProfiles(winProbe, store)).toBe(1);

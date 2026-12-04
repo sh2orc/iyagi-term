@@ -239,6 +239,7 @@ struct Engine {
 
 /// 저장할 규칙 상태 — 엔진 잠금 안에서, 바뀐 순서 그대로 넣는다.
 static PERSIST_QUEUE: Mutex<Vec<AutomationRule>> = Mutex::new(Vec::new());
+static HISTORY_QUEUE: Mutex<Vec<AutomationChangedPayload>> = Mutex::new(Vec::new());
 /// 저장은 한 흐름씩 넣은 순서대로 한다 — 틱·RPC·쓰기 스레드가 같은 규칙을 거의
 /// 함께 바꿔도 늦은 상태(재개)를 이른 상태(끝남)가 저장소에서 덮지 않게.
 static PERSIST_WRITER: Mutex<()> = Mutex::new(());
@@ -247,6 +248,10 @@ impl Engine {
     /// 엔진 잠금 안에서: 변화를 기록하고 저장할 상태를 바뀐 순서대로 줄 세운다.
     fn commit(&mut self, out: &mut Outbox) {
         self.record(&out.events);
+        HISTORY_QUEUE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(out.events.iter().cloned());
         if !out.persist.is_empty() {
             PERSIST_QUEUE
                 .lock()
@@ -578,6 +583,16 @@ impl Outbox {
                 queue.append(&mut self.persist);
                 std::mem::take(&mut *queue)
             };
+            let events =
+                std::mem::take(&mut *HISTORY_QUEUE.lock().unwrap_or_else(|p| p.into_inner()));
+            if !events.is_empty() {
+                if let Err(error) = state
+                    .storage
+                    .append_automation_history(events, limits::HISTORY_RETAINED)
+                {
+                    tracing::warn!(%error, "automation history persist failed");
+                }
+            }
             for rule in batch {
                 if let Err(error) = state.storage.update_automation_rule(rule) {
                     tracing::warn!(%error, "automation rule persist failed");
@@ -707,6 +722,13 @@ fn ensure_loaded(state: &Arc<DaemonState>) {
             tracing::warn!(%error, "automation rules load failed");
             Vec::new()
         });
+    let history = state
+        .storage
+        .list_automation_history(limits::HISTORY_RETAINED)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "automation history load failed");
+            Vec::new()
+        });
     let wall = wall_now_ms();
     let mut swept = Vec::new();
     let rules: Vec<RuleRt> = stored
@@ -734,6 +756,7 @@ fn ensure_loaded(state: &Arc<DaemonState>) {
             return;
         }
         engine.rules = rules;
+        engine.history = history.into();
         engine.loaded = true;
     }
     for rule in swept {

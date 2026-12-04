@@ -253,7 +253,7 @@ pub struct AutomationRuleResult {
 #[ts(export)]
 pub struct AutomationListResult {
     pub rules: Vec<AutomationRule>,
-    /// 최근 변화(최신 먼저, 상한 [`limits::HISTORY_RETAINED`]). 데몬 메모리.
+    /// 최근 변화(최신 먼저, 상한 [`limits::HISTORY_RETAINED`]). 로컬 저장소에 보관한다.
     pub history: Vec<AutomationChangedPayload>,
 }
 
@@ -418,9 +418,9 @@ pub mod limits {
     /// 끝난 규칙을 남겨 두는 수(넘으면 오래된 것부터 지운다).
     pub const KEEP_ENDED_RULES: usize = 30;
     /// 최근 변화 기록 수.
-    pub const HISTORY_RETAINED: usize = 100;
+    pub const HISTORY_RETAINED: usize = 1_000;
     /// 이벤트·기록에 싣는 텍스트 상한(바이트, 문자 경계에서 자른다).
-    pub const EVENT_TEXT_MAX: usize = 200;
+    pub const EVENT_TEXT_MAX: usize = TEXT_MAX_BYTES;
     /// 이유를 풀어 쓴 한 줄의 상한(바이트, 문자 경계에서 자른다).
     pub const DETAIL_MAX: usize = 300;
     /// AI에게 맡기는 목표 상한.
@@ -1031,7 +1031,7 @@ mod tests {
 
     #[test]
     fn clip_for_event_respects_char_boundaries() {
-        let long = "가".repeat(100); // 300 bytes
+        let long = "가".repeat(2_000);
         let clipped = clip_for_event(&long);
         assert!(clipped.len() <= limits::EVENT_TEXT_MAX);
         assert!(clipped.ends_with('…'));

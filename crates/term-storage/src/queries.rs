@@ -4,7 +4,7 @@
 use rusqlite::types::Type;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use term_contracts::agent_session::{AgentSessionRecord, AgentSessionSource};
-use term_contracts::automation::{AutomationRule, AutomationSpec};
+use term_contracts::automation::{AutomationChangedPayload, AutomationRule, AutomationSpec};
 use term_contracts::ids::{AutomationId, RequestId, ScheduleId, SessionId, U64String, WorkloadId};
 use term_contracts::launch::Priority;
 use term_contracts::schedule::ScheduledCommand;
@@ -488,4 +488,20 @@ fn non_negative_u64(v: i64, column: &'static str) -> rusqlite::Result<u64> {
 /// PRAGMA journal_mode on the given connection (test/diagnostic accessor).
 pub(crate) fn journal_mode(conn: &Connection) -> StorageResult<String> {
     Ok(conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?)
+}
+
+pub(crate) fn list_automation_history(
+    conn: &Connection,
+    limit: usize,
+) -> StorageResult<Vec<AutomationChangedPayload>> {
+    let mut stmt =
+        conn.prepare("SELECT event_json FROM automation_history ORDER BY id DESC LIMIT ?1")?;
+    let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0))?;
+    let mut events = Vec::new();
+    for row in rows {
+        if let Ok(event) = serde_json::from_str(&row?) {
+            events.push(event);
+        }
+    }
+    Ok(events)
 }

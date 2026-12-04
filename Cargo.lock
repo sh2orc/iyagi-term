@@ -2250,6 +2250,7 @@ dependencies = [
  "tempfile",
  "term-contracts",
  "term-core",
+ "term-integrations",
  "term-platform",
  "term-pty",
  "term-secrets",

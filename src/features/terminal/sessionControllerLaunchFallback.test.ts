@@ -182,7 +182,7 @@ describe("바꿔서도 안 되는 실패는 다시 시도하지 않고 할 일�
       controller.newTerminal();
       await vi.waitFor(() => expect(panes()[0]?.phase).toBe("failed"));
       expect(launches).toHaveLength(1);
-      expect(panes()[0].error).toContain(t("terminal.session.spawnFailedHint"));
+      expect(panes()[0].error).toContain(t("terminal.session.spawnResourceHint"));
     } finally { controller.dispose(); }
   });
 

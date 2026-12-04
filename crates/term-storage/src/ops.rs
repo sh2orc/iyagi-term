@@ -6,7 +6,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 use term_contracts::agent_session::AgentSessionRecord;
-use term_contracts::automation::AutomationRule;
+use term_contracts::automation::{AutomationChangedPayload, AutomationRule};
 use term_contracts::ids::{AutomationId, ScheduleId, SessionId, WorkloadId};
 use term_contracts::schedule::{ScheduledCommand, ScheduledCommandStatus};
 use term_contracts::state::WorkloadState;
@@ -957,4 +957,24 @@ pub(crate) fn prune_ended_automation_rules(
         params![keep as i64],
     )?;
     Ok(changed)
+}
+
+/// ?? ??? ?? ?? ??? ? ?????? ????.
+pub(crate) fn append_automation_history(
+    conn: &mut Connection,
+    events: &[AutomationChangedPayload],
+    keep: usize,
+) -> StorageResult<()> {
+    let tx = conn.transaction()?;
+    for event in events {
+        let json = serde_json::to_string(event)
+            .map_err(|_| StorageError::InvalidArgument("automation event is not serializable"))?;
+        tx.execute(
+            "INSERT INTO automation_history (event_json) VALUES (?1)",
+            params![json],
+        )?;
+    }
+    tx.execute("DELETE FROM automation_history WHERE id NOT IN (SELECT id FROM automation_history ORDER BY id DESC LIMIT ?1)", params![keep as i64])?;
+    tx.commit()?;
+    Ok(())
 }

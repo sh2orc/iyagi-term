@@ -336,7 +336,7 @@ describe("AutomationPage", () => {
     const el = await render(client);
     const rows = () => [...el.querySelectorAll(".automation-history-row")];
     expect(rows()).toHaveLength(3);
-    expect(rows()[0].querySelector(".automation-history-text")?.textContent).toBe("build");
+    expect(rows()[0].querySelector(".automation-history-text code")?.textContent).toBe("build");
 
     const filter = el.querySelector<HTMLSelectElement>(".automation-history-head select");
     expect(filter?.getAttribute("aria-label")).toBe(t("automation.history.filterLabel"));
@@ -345,15 +345,15 @@ describe("AutomationPage", () => {
       filter!.dispatchEvent(new Event("change", { bubbles: true }));
     });
     await flush();
-    expect(rows().map((row) => row.querySelector(".automation-history-text")?.textContent)).toEqual(["build", "plan"]);
+    expect(rows().map((row) => row.querySelector(".automation-history-text code")?.textContent)).toEqual(["build", "plan"]);
 
-    // 그 규칙을 지우면 다시 모두 보인다.
+    // 삭제된 규칙도 남은 기록으로 거를 수 있다.
     act(() => {
       useAutomationStore.setState({ rules: [rule()] });
     });
     await flush();
-    expect(el.querySelector(".automation-history-head select"), "규칙이 하나면 거를 것이 없다").toBeNull();
-    expect(rows()).toHaveLength(3);
+    expect(el.querySelector(".automation-history-head select")).not.toBeNull();
+    expect(rows()).toHaveLength(2);
   });
 
   it("끝낼 시각이 지나 끝난 규칙은 재개 대신 편집으로 시각을 고치게 한다", async () => {
@@ -434,8 +434,9 @@ describe("AutomationPage", () => {
   it("AI가 작성: 연결이 없으면 먼저 연결을 저장·확인하게 하고, 목표로 규칙을 만든다", async () => {
     const client = fakeClient();
     const el = await render(client);
-    await click(el.querySelector('input[name="automation-text-mode"][value="ai"]'));
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
     expect(client.automationAiGet).toHaveBeenCalledTimes(1);
+    expect(el.querySelector<HTMLInputElement>('input[name="automation-text-mode"][value="ai"]')?.checked).toBe(true);
     expect(el.querySelector("#automation-text")).toBeNull();
     // 맨 셸에 글이 들어가지 않게 AI CLI가 돌 때만, 횟수 상한은 안전한 기본값으로.
     expect(el.querySelector<HTMLInputElement>('input[name="automation-agents"][value="anyAi"]')?.checked).toBe(true);
@@ -549,6 +550,17 @@ describe("AutomationPage", () => {
     setValue(el.querySelector("#automation-goal"), "anything");
     await click(el.querySelector('button[type="submit"]'));
     expect(client.automationCreate).not.toHaveBeenCalled();
+  });
+
+  it("세부 설정은 처음에 접혀 있고 설정 오류가 있으면 펼쳐진다", async () => {
+    const el = await render(fakeClient());
+    const advanced = el.querySelector<HTMLDetailsElement>(".automation-advanced")!;
+    expect(advanced.open).toBe(false);
+    setValue(el.querySelector("#automation-text"), "continue");
+    setValue(el.querySelector("#automation-max"), "0");
+    await click(el.querySelector('button[type="submit"]'));
+    expect(advanced.open).toBe(true);
+    expect(el.querySelector('[role="alert"]')?.textContent).toBe(t("automation.error.maxFires"));
   });
 
   it("구 데몬이면 재시작을 안내하고 만들기를 잠근다", async () => {

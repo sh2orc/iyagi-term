@@ -281,11 +281,11 @@ const CLI_NAMES: [(&str, &str); 4] = [
 ];
 
 /// Windows lookup order: a real `.exe`, then the `cmd.exe`-runnable shims,
-/// and only last the extensionless file — npm writes `codex` (POSIX shell
+/// excluding the extensionless file — npm writes `codex` (POSIX shell
 /// script for Git Bash), `codex.cmd` and `codex.ps1` side by side, and the
 /// bare name must never shadow the runnable forms.
 #[cfg(windows)]
-const EXE_SUFFIXES: [&str; 4] = [".exe", ".cmd", ".bat", ""];
+const EXE_SUFFIXES: [&str; 3] = [".exe", ".cmd", ".bat"];
 #[cfg(not(windows))]
 const EXE_SUFFIXES: [&str; 1] = [""];
 
@@ -294,9 +294,14 @@ const EXE_SUFFIXES: [&str; 1] = [""];
 pub fn scan_clis() -> Vec<CliCandidate> {
     let mut dirs = path_dirs();
     dirs.extend(extra_install_dirs());
+    scan_clis_in_dirs(&dirs)
+}
+
+/// Scan the supplied installation directories, in order, without running any CLI.
+pub fn scan_clis_in_dirs(dirs: &[PathBuf]) -> Vec<CliCandidate> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for dir in dirs {
+    for dir in dirs.iter().filter(|p| p.is_absolute()) {
         for (name, kind) in CLI_NAMES {
             for suffix in EXE_SUFFIXES {
                 let file = dir.join(format!("{name}{suffix}"));
@@ -319,11 +324,9 @@ pub fn scan_clis() -> Vec<CliCandidate> {
 
 fn describe(path: &Path, kind: &'static str) -> CliCandidate {
     let install_form = install_form(path);
-    // npm's `claude.cmd`/`codex.cmd` is a launcher for `node <cli.js>`; the
-    // script is the target the UI can turn into an interpreter profile
-    // (02 §3), so it — not the shim's own path — is the resolved target.
+    // npm launchers forward to either a native binary or a Node entry point.
     let resolved_target = match install_form.as_deref() {
-        Some("cmd-shim") => cmd_shim_script_target(path).or_else(|| resolve_target(path)),
+        Some("cmd-shim") => cmd_shim_launch_target(path).or_else(|| resolve_target(path)),
         _ => resolve_target(path),
     };
     CliCandidate {
@@ -337,9 +340,9 @@ fn describe(path: &Path, kind: &'static str) -> CliCandidate {
 /// Bytes of a `.cmd` shim worth scanning; real npm shims are < 1 KiB.
 const CMD_SHIM_SCAN_BYTES: u64 = 16 * 1024;
 
-/// Script an npm cmd-shim launches, when it exists on disk (canonical,
+/// File an npm cmd-shim launches, when it exists on disk (canonical,
 /// verbatim prefix stripped like every other resolved target).
-fn cmd_shim_script_target(shim: &Path) -> Option<String> {
+fn cmd_shim_launch_target(shim: &Path) -> Option<String> {
     use std::io::Read as _;
     let mut body = Vec::new();
     std::fs::File::open(shim)
@@ -347,11 +350,11 @@ fn cmd_shim_script_target(shim: &Path) -> Option<String> {
         .take(CMD_SHIM_SCAN_BYTES)
         .read_to_end(&mut body)
         .ok()?;
-    let script = npm_cmd_shim_target(shim, &String::from_utf8_lossy(&body))?;
-    if !script.is_file() {
+    let target = npm_cmd_shim_target(shim, &String::from_utf8_lossy(&body))?;
+    if !target.is_file() {
         return None;
     }
-    resolve_target(&script)
+    resolve_target(&target)
 }
 
 /// Parse an npm `cmd-shim` body. The shim ends its launch line with the
@@ -359,11 +362,11 @@ fn cmd_shim_script_target(shim: &Path) -> Option<String> {
 /// `"%_prog%"  "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*`
 /// (older shims spell the anchor `%~dp0`). Returns that script path with
 /// the anchor replaced by the shim's parent directory, always in Windows
-/// form; `None` for a hand-written `.cmd` or a shim that does not run a
-/// `.js`/`.mjs`/`.cjs` script.
+/// form; `None` for a hand-written `.cmd` or a shim that does not forward arguments to an
+/// `.exe`/`.js`/`.mjs`/`.cjs` script.
 fn npm_cmd_shim_target(shim_path: &Path, body: &str) -> Option<PathBuf> {
     const ANCHORS: [&str; 4] = ["%dp0%\\", "%~dp0\\", "%dp0%/", "%~dp0/"];
-    const SCRIPT_EXTENSIONS: [&str; 3] = [".js", ".mjs", ".cjs"];
+    const TARGET_EXTENSIONS: [&str; 4] = [".exe", ".js", ".mjs", ".cjs"];
     // Split on either separator from the string form: the shim path is
     // Windows-form even when this runs (tests) on a Unix host, where
     // `Path::parent` would not see `\\` as a separator.
@@ -376,6 +379,8 @@ fn npm_cmd_shim_target(shim_path: &Path, body: &str) -> Option<PathBuf> {
     for line in body.lines() {
         let mut rest = line;
         while let Some(start) = rest.find('"') {
+            let command_start =
+                rest[..start].trim().trim_start_matches('@').is_empty() && rest.len() == line.len();
             let after = &rest[start + 1..];
             let Some(end) = after.find('"') else {
                 break;
@@ -390,7 +395,9 @@ fn npm_cmd_shim_target(shim_path: &Path, body: &str) -> Option<PathBuf> {
             };
             let lower = relative.to_ascii_lowercase();
             if relative.is_empty()
-                || !SCRIPT_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+                || rest.trim() != "%*"
+                || (lower.ends_with(".exe") && !command_start)
+                || !TARGET_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
                 || relative.contains('%')
             {
                 continue;
@@ -429,6 +436,9 @@ fn resolve_target(path: &Path) -> Option<String> {
 #[cfg(windows)]
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
     match text.strip_prefix(r"\\?\") {
         Some(stripped) => PathBuf::from(stripped),
         None => PathBuf::from(text.as_ref()),
@@ -441,20 +451,15 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 }
 
 fn install_form(path: &Path) -> Option<String> {
-    let is_link = std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false);
-    if is_link {
-        return Some("symlink".into());
-    }
     #[cfg(windows)]
     {
-        Some(install_form_for_extension(path.extension().and_then(|e| e.to_str())).into())
+        let form = install_form_for_extension(path.extension().and_then(|e| e.to_str()));
+        if form != "native" {
+            return Some(form.into());
+        }
     }
-    #[cfg(not(windows))]
-    {
-        Some("native".into())
-    }
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    Some(if is_link { "symlink" } else { "native" }.into())
 }
 
 /// Windows install form by extension. Only a real `.exe` is `native`; an
@@ -470,30 +475,24 @@ fn install_form_for_extension(ext: Option<&str>) -> &'static str {
     }
 }
 
-/// Rank for spawning a candidate directly from the bridge: native
+/// Choose the launch path for standard process callers: native
 /// executables and symlinks (scan order decides between them, as before),
 /// then a `.cmd`/`.bat` shim (std runs those through `cmd.exe`), never a
 /// POSIX `script` shim.
-fn spawn_rank(candidate: &CliCandidate) -> Option<u8> {
-    match candidate.install_form.as_deref() {
-        Some("native") | Some("symlink") | None => Some(0),
-        Some("cmd-shim") => Some(1),
-        _ => None,
-    }
-}
-
-/// First candidate of `kind` (scan order) among the best spawnable rank.
 pub fn spawnable_program(candidates: &[CliCandidate], kind: &str) -> Option<String> {
-    let mut best: Option<(u8, &CliCandidate)> = None;
-    for candidate in candidates.iter().filter(|c| c.kind == kind) {
-        let Some(rank) = spawn_rank(candidate) else {
-            continue;
-        };
-        if best.is_none_or(|(current, _)| rank < current) {
-            best = Some((rank, candidate));
-        }
-    }
-    best.map(|(_, candidate)| candidate.program.clone())
+    candidates
+        .iter()
+        .filter(|c| c.kind == kind)
+        .filter_map(|candidate| match candidate.install_form.as_deref() {
+            Some("native") | Some("symlink") | None => Some((0, &candidate.program)),
+            Some("cmd-shim") => match candidate.resolved_target.as_ref() {
+                Some(target) if target.to_ascii_lowercase().ends_with(".exe") => Some((1, target)),
+                _ => Some((2, &candidate.program)),
+            },
+            _ => None,
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, program)| program.clone())
 }
 
 /// Locate a bare program name (e.g. `node`) on PATH plus the platform's
@@ -523,7 +522,11 @@ pub fn locate_program(name: &str) -> Option<String> {
 
 fn locate_in_dirs(name: &str, dirs: &[PathBuf], is_file: impl Fn(&Path) -> bool) -> Option<String> {
     for dir in dirs {
-        for suffix in EXE_SUFFIXES {
+        for suffix in if cfg!(windows) && Path::new(name).extension().is_some() {
+            &[""][..]
+        } else {
+            &EXE_SUFFIXES[..]
+        } {
             let file = dir.join(format!("{name}{suffix}"));
             if is_file(&file) {
                 return Some(file.to_string_lossy().into_owned());
@@ -546,11 +549,11 @@ pub fn is_bare_program_name(name: &str) -> bool {
 fn path_dirs() -> Vec<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
-        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|p| p.is_absolute())
         .collect()
 }
 
-fn extra_install_dirs() -> Vec<PathBuf> {
+pub fn extra_install_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(windows)]
     {
@@ -559,7 +562,35 @@ fn extra_install_dirs() -> Vec<PathBuf> {
             dirs.push(PathBuf::from(&appdata).join("npm"));
         }
         if let Some(home) = std::env::var_os("USERPROFILE") {
-            dirs.push(PathBuf::from(&home).join(".local").join("bin"));
+            let home = PathBuf::from(home);
+            for suffix in [
+                r".local\bin",
+                r".kimi-code\bin",
+                r".opencode\bin",
+                r".bun\bin",
+                r"scoop\shims",
+            ] {
+                dirs.push(home.join(suffix));
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local = PathBuf::from(local);
+            for suffix in [
+                r"Programs\OpenAI\Codex\bin",
+                r"Microsoft\WinGet\Links",
+                "pnpm",
+                r"Volta\bin",
+            ] {
+                dirs.push(local.join(suffix));
+            }
+        }
+        for var in ["NPM_CONFIG_PREFIX", "PNPM_HOME", "NVM_SYMLINK"] {
+            if let Some(dir) = std::env::var_os(var)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+            {
+                dirs.push(dir);
+            }
         }
     }
     #[cfg(not(windows))]
@@ -572,6 +603,7 @@ fn extra_install_dirs() -> Vec<PathBuf> {
         // Ubuntu: snap-installed CLIs live outside a dock-launched app's PATH.
         dirs.push(PathBuf::from("/snap/bin"));
     }
+    dirs.retain(|dir| dir.is_absolute());
     dirs
 }
 
@@ -997,7 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn npm_cmd_shim_target_ignores_hand_written_and_non_script_shims() {
+    fn npm_cmd_shim_target_accepts_forwarded_exe_but_ignores_unrelated_paths() {
         let shim = Path::new(r"C:\npm\claude.cmd");
         // Hand-written launcher: absolute path, no `%dp0%` anchor.
         assert_eq!(
@@ -1007,7 +1039,7 @@ mod tests {
         // Shim that launches a native exe: the UI registers the exe instead.
         assert_eq!(
             npm_cmd_shim_target(shim, "@\"%dp0%\\bin\\claude.exe\" %*\r\n"),
-            None
+            Some(PathBuf::from(r"C:\npm\bin\claude.exe"))
         );
         // Unexpanded variable inside the anchored path, empty body, no parent.
         assert_eq!(
@@ -1022,13 +1054,13 @@ mod tests {
     }
 
     #[test]
-    fn cmd_shim_script_target_requires_the_script_on_disk() {
+    fn cmd_shim_launch_target_requires_the_script_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         let shim = dir.path().join("claude.cmd");
         std::fs::write(&shim, NPM_CLAUDE_SHIM).unwrap();
         // The parsed path is Windows-form; on this host it only resolves
         // when the file exists — it does not, so no target is reported.
-        assert_eq!(cmd_shim_script_target(&shim), None);
+        assert_eq!(cmd_shim_launch_target(&shim), None);
     }
 
     fn candidate(program: &str, kind: &'static str, form: Option<&str>) -> CliCandidate {
@@ -1078,8 +1110,24 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_scan_prefers_exe_and_cmd_before_the_bare_name() {
-        assert_eq!(EXE_SUFFIXES, [".exe", ".cmd", ".bat", ""]);
+    fn windows_scan_resolves_the_installed_npm_binary_and_excludes_the_bare_shim() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let target = dir.join("node_modules").join("claude.exe");
+        std::fs::create_dir(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, []).unwrap();
+        std::fs::write(dir.join("claude"), "#!/bin/sh").unwrap();
+        std::fs::write(
+            dir.join("claude.cmd"),
+            r#""%dp0%\node_modules\claude.exe" %*"#,
+        )
+        .unwrap();
+        let candidates = scan_clis_in_dirs(&[dir.to_owned()]);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            spawnable_program(&candidates, "claude"),
+            resolve_target(&target)
+        );
     }
 
     #[tokio::test]

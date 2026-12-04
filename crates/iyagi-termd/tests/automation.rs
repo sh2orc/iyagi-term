@@ -460,3 +460,171 @@ fn rules_persist_and_restart_ends_the_ones_bound_to_terminals() {
         .expect("delete twice");
     assert_eq!(again["deleted"], false);
 }
+
+/// 가짜 OpenAI 호환 서버: 받은 요청 본문을 모으고, 연결 확인에는 OK, 그 밖에는
+/// 정해 둔 답을 차례로 준다(다 쓰면 HOLD).
+struct FakeAi {
+    base_url: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+}
+
+fn fake_ai(replies: &[&str]) -> FakeAi {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake AI");
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&requests);
+    let mut script: std::collections::VecDeque<String> =
+        replies.iter().map(|reply| reply.to_string()).collect();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let mut reader = BufReader::new(stream);
+            let mut head = String::new();
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+                head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            if reader.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let system = body["messages"][0]["content"].as_str().unwrap_or_default();
+            let reply = if system.contains("connection test") {
+                "OK".to_string()
+            } else {
+                script
+                    .pop_front()
+                    .unwrap_or_else(|| "HOLD: the script ran out".into())
+            };
+            seen.lock().unwrap().push((head, body));
+            let answer = json!({
+                "choices": [{ "message": { "role": "assistant", "content": reply } }]
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+            let _ = reader.get_mut().write_all(response.as_bytes());
+        }
+    });
+    FakeAi { base_url, requests }
+}
+
+/// AI 작성기: 연결이 없으면 규칙을 만들지 않는다. 연결하면 정한 때마다 목표와 그
+/// 터미널의 최근 출력을 API에 보내 받은 지시를 입력하고, 다음 부름에는 보낸 지시를
+/// 함께 준다. `DONE`이면 그 터미널을 끝내고 규칙을 마친다. 키 없이(로컬 서버) 쓰므로
+/// OS 자격 증명 저장소는 건드리지 않는다.
+#[test]
+fn an_ai_writer_rule_types_what_the_api_answers_until_it_says_done() {
+    let ai = fake_ai(&["ai-step-one", "DONE: all set"]);
+    let daemon = spawn("automation-ai-writer");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let session = live_echo_shell(&mut control);
+    let (view, epoch) = attach_writer(&mut control, &session);
+    let spec = json!({
+        "name": "ai driver",
+        "target": { "kind": "sessions", "session_ids": [session] },
+        "trigger": { "kind": "every", "interval_ms": 10_000 },
+        "text": "",
+        "writer": { "goal": "Finish the CSV importer" },
+        "submit": true,
+        "max_fires": 5,
+        "pause_on_user_input": false,
+    });
+
+    let empty = control
+        .request("automation.ai.get", json!({}))
+        .expect("automation.ai.get");
+    assert_eq!(empty["config"], Value::Null);
+    let refused = create(&mut control, spec.clone()).expect_err("no AI connection yet");
+    assert_eq!(refused["code"], "INVALID_STATE", "{refused}");
+
+    let saved = control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": format!("{}/chat/completions", ai.base_url), "model": "fake-model" }),
+        )
+        .expect("automation.ai.set");
+    assert_eq!(saved["config"]["base_url"], json!(ai.base_url), "{saved}");
+    assert_eq!(saved["config"]["model"], "fake-model");
+    assert_eq!(saved["config"]["has_key"], false);
+    let tested = control
+        .request("automation.ai.test", json!({}))
+        .expect("automation.ai.test");
+    assert_eq!(tested["ok"], true, "{tested}");
+    assert_eq!(tested["message"], "OK", "{tested}");
+
+    // 화면에 문맥이 될 글을 하나 남기고 규칙을 만든다.
+    send_input(&mut control, &session, &epoch, &view, "context-marker-42\r");
+    wait_journal(&mut control, &session, "context-marker-42");
+    let rule = create(&mut control, spec).expect("automation.create");
+    assert_eq!(rule["spec"]["writer"]["goal"], "Finish the CSV importer");
+
+    let fired = wait_change(&mut control, "fired", &["failed", "held", "paused"]);
+    assert_eq!(fired["text"], "ai-step-one", "{fired}");
+    wait_journal(&mut control, &session, "ai-step-one");
+    let done = wait_change(&mut control, "target_done", &["fired", "failed"]);
+    assert_eq!(done["reason_code"], "ai-done", "{done}");
+    assert_eq!(done["detail"], "all set", "{done}");
+    let ended = wait_change(&mut control, "ended", &["fired"]);
+    assert_eq!(ended["reason_code"], "completed", "{ended}");
+
+    let requests = ai.requests.lock().unwrap().clone();
+    let calls: Vec<&(String, Value)> = requests
+        .iter()
+        .filter(|(_, body)| {
+            !body["messages"][0]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("connection test")
+        })
+        .collect();
+    assert_eq!(calls.len(), 2, "{requests:?}");
+    for (head, body) in &calls {
+        assert!(head.starts_with("POST /v1/chat/completions "), "{head}");
+        assert!(
+            !head.to_ascii_lowercase().contains("authorization"),
+            "{head}"
+        );
+        assert_eq!(body["model"], "fake-model");
+    }
+    let first = calls[0].1["messages"][1]["content"].as_str().unwrap();
+    assert!(first.contains("Finish the CSV importer"), "{first}");
+    assert!(
+        first.contains("context-marker-42"),
+        "the screen goes along: {first}"
+    );
+    assert!(first.contains("(none yet)"), "{first}");
+    let second = calls[1].1["messages"][1]["content"].as_str().unwrap();
+    assert!(second.contains("1. ai-step-one"), "{second}");
+
+    let list = control
+        .request("automation.list", json!({}))
+        .expect("automation.list");
+    let target = &list["rules"][0]["targets"][0];
+    assert_eq!(target["fires"], 1, "{list}");
+    assert_eq!(target["reason_code"], "ai-done", "{list}");
+    assert_eq!(target["detail"], "all set", "{list}");
+
+    let cleared = control
+        .request("automation.ai.clear", json!({}))
+        .expect("automation.ai.clear");
+    assert_eq!(cleared["config"], Value::Null);
+    let after = control
+        .request("automation.ai.get", json!({}))
+        .expect("automation.ai.get");
+    assert_eq!(after["config"], Value::Null);
+}

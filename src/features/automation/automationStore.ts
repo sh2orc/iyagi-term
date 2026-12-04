@@ -35,7 +35,7 @@ interface AutomationState {
 }
 
 /** 구 데몬의 "모르는 메서드" 응답인가(dispatch의 `unknown method "automation.list"`). */
-function isUnknownMethod(error: unknown): boolean {
+export function isUnknownMethod(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /unknown method/i.test(message) || /not allowed/i.test(message);
 }
@@ -129,7 +129,10 @@ export function startAutomationSync(client: DaemonClient): () => void {
     refresh();
     const key = noticeKey(payload);
     if (key === null) return;
-    const reason = automationReasonText(payload.reason_code, t) ?? "";
+    // AI가 멈춘 이유·부르지 못한 원인처럼 풀어 쓴 한 줄이 있으면 함께 보인다.
+    const reasonText = automationReasonText(payload.reason_code, t) ?? "";
+    const detail = payload.detail ?? "";
+    const reason = detail === "" ? reasonText : reasonText === "" ? detail : `${reasonText}: ${detail}`;
     const title = t(key, { rule: ruleLabel(payload), reason });
     flashToast(title);
     useNotificationStore.getState().push({
@@ -142,7 +145,12 @@ export function startAutomationSync(client: DaemonClient): () => void {
       sessionId: payload.session_id ?? null,
       acknowledged: false,
     });
-    if (payload.change === "held" || payload.change === "failed") {
+    // 사람이 봐야 하는 변화는 창 밖에서도 알린다 — AI가 사람을 불러 멈춘 것도.
+    if (
+      payload.change === "held"
+      || payload.change === "failed"
+      || (payload.change === "paused" && payload.reason_code === "ai-hold")
+    ) {
       maybeDesktopNotify(t("automation.title"), title);
     }
   });

@@ -41,6 +41,9 @@ import type { ScheduleCreateResult } from "../../generated/ScheduleCreateResult"
 import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduleListResult } from "../../generated/ScheduleListResult";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
+import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
+import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
+import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
 import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
 import type { AutomationDeleteParams } from "../../generated/AutomationDeleteParams";
 import type { AutomationDeleteResult } from "../../generated/AutomationDeleteResult";
@@ -547,6 +550,23 @@ export class RealDaemonClient implements DaemonClient {
 
   async automationDelete(params: AutomationDeleteParams): Promise<AutomationDeleteResult> {
     return this.rpc<AutomationDeleteResult>("automation.delete", params);
+  }
+
+  async automationAiGet(): Promise<AutomationAiConfigResult> {
+    return this.rpc<AutomationAiConfigResult>("automation.ai.get", {});
+  }
+
+  async automationAiSet(params: AutomationAiSetParams): Promise<AutomationAiConfigResult> {
+    return this.rpc<AutomationAiConfigResult>("automation.ai.set", params);
+  }
+
+  async automationAiClear(): Promise<AutomationAiConfigResult> {
+    return this.rpc<AutomationAiConfigResult>("automation.ai.clear", {});
+  }
+
+  async automationAiTest(): Promise<AutomationAiTestResult> {
+    // 외부 API를 부른다 — 다시 시도하면 같은 호출을 한 번 더 하는 것이다.
+    return this.rpc<AutomationAiTestResult>("automation.ai.test", {}, {}, false);
   }
 
   // ------------------------------------------------- O1 mission RPCs (O04)

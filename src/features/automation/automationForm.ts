@@ -31,8 +31,11 @@ const TURN_SIGNALING_AGENTS: ReadonlySet<string> = new Set(["claude", "opencode"
 /** AI CLI 필터 방식: 가리지 않음(None) · AI CLI가 돌 때만(Some([])) · 고른 CLI만(Some([..])). */
 export type AgentMode = "any" | "anyAi" | "only";
 
-/** 보낼 텍스트 방식: 같은 텍스트 되풀이 · 차례대로(보낼 때마다 다음 단계, 다 보내면 끝). */
-export type TextMode = "same" | "steps";
+/**
+ * 보낼 텍스트 방식: 같은 텍스트 되풀이 · 차례대로(보낼 때마다 다음 단계, 다 보내면 끝) · AI가
+ * 작성(보낼 때마다 목표와 화면을 AI 연결에 보내 받은 다음 지시).
+ */
+export type TextMode = "same" | "steps" | "ai";
 
 export interface AutomationFormState {
   /** 고치는 중인 규칙(없으면 새 규칙). */
@@ -54,6 +57,8 @@ export interface AutomationFormState {
   textMode: TextMode;
   /** 차례대로 보낼 단계(빈 칸은 보낼 때 뺀다). */
   steps: string[];
+  /** AI가 작성할 때 맡기는 목표·지침. */
+  goal: string;
   submit: boolean;
   stopPhrase: string;
   maxFires: string;
@@ -122,6 +127,7 @@ export function defaultForm(preselect: LiveTerminal | null, nowMs: number): Auto
     text: "",
     textMode: "same",
     steps: ["", ""],
+    goal: "",
     submit: true,
     stopPhrase: "",
     maxFires: "",
@@ -146,8 +152,9 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
     agents: spec.agents ?? [],
     trigger: spec.trigger.kind,
     text: spec.text,
-    textMode: spec.steps != null ? "steps" : "same",
+    textMode: spec.writer != null ? "ai" : spec.steps != null ? "steps" : "same",
     steps: spec.steps != null && spec.steps.length > 0 ? [...spec.steps] : base.steps,
+    goal: spec.writer?.goal ?? "",
     submit: spec.submit,
     stopPhrase: spec.stop_phrase ?? "",
     maxFires: spec.max_fires != null ? String(spec.max_fires) : "",
@@ -194,13 +201,15 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
   const endAt = form.endAt.trim();
   const stopPhrase = form.stopPhrase.trim();
   const steps = form.textMode === "steps" ? form.steps.filter((step) => step.trim() !== "") : null;
+  const writer = form.textMode === "ai" ? { goal: form.goal } : null;
   return {
     name: form.name.trim(),
     target: form.targetKind === "all" ? { kind: "all" } : { kind: "sessions", session_ids: [...form.sessionIds] },
     agents: form.agentMode === "any" ? null : form.agentMode === "anyAi" ? [] : [...form.agents],
     trigger,
-    text: steps === null ? form.text : "",
+    text: steps === null && writer === null ? form.text : "",
     steps,
+    writer,
     submit: form.submit,
     stop_phrase: stopPhrase === "" ? null : stopPhrase,
     max_fires: maxFires === "" ? null : Number(maxFires),

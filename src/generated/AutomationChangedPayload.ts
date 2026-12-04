@@ -15,4 +15,8 @@ name?: string | null,
 /**
  * 보낸(또는 보내려던) 텍스트 — 알림 표시용(상한 [`limits::EVENT_TEXT_MAX`]).
  */
-text?: string | null, at_ms: number, };
+text?: string | null, 
+/**
+ * 이유를 풀어 쓴 한 줄(AI 호출이 실패한 원인 등 — 상한 [`limits::DETAIL_MAX`]).
+ */
+detail?: string | null, at_ms: number, };

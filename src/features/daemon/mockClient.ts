@@ -31,6 +31,10 @@ import type { ScheduleCreateParams } from "../../generated/ScheduleCreateParams"
 import type { ScheduleCreateResult } from "../../generated/ScheduleCreateResult";
 import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
+import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
+import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
+import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
+import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
 import type { AutomationChange } from "../../generated/AutomationChange";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
 import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
@@ -39,7 +43,7 @@ import type { AutomationDeleteResult } from "../../generated/AutomationDeleteRes
 import type { AutomationListResult } from "../../generated/AutomationListResult";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
-import { automationSpecError } from "../automation/automationSpec";
+import { aiConnectionError, automationSpecError } from "../automation/automationSpec";
 import type { ArtifactBeginParams } from "../../generated/ArtifactBeginParams";
 import type { ArtifactBeginResult } from "../../generated/ArtifactBeginResult";
 import type { ArtifactCommitParams } from "../../generated/ArtifactCommitParams";
@@ -1125,6 +1129,8 @@ export class MockDaemonClient implements DaemonClient {
   // 목록·기록만 데몬과 같은 모양으로 돌려준다(화면 개발·시험용).
   private automationRules: AutomationRule[] = [];
   private automationHistory: AutomationChangedPayload[] = [];
+  /** AI 작성기 연결(모의는 부르지 않는다 — 연결 확인은 늘 성공한다). */
+  private automationAi: AutomationAiConfig | null = null;
 
   /** 시험용: 규칙을 심는다(대상 진행 상황 포함 — 데몬 메모리를 흉내 낸다). */
   seedAutomationRules(rules: readonly AutomationRule[]): void {
@@ -1160,6 +1166,15 @@ export class MockDaemonClient implements DaemonClient {
     this.emit({ kind: "automation.changed", payload });
   }
 
+  private checkAutomationWriter(spec: AutomationCreateParams["spec"]): void {
+    if (spec.writer != null && this.automationAi === null) {
+      throw new RpcClientError(
+        "INVALID_STATE",
+        "set up the AI connection (API address and model) before using an AI writer",
+      );
+    }
+  }
+
   private checkAutomationTargets(params: AutomationCreateParams["spec"]): void {
     const problem = automationSpecError(params);
     if (problem) throw new RpcClientError("INVALID_ARGUMENT", problem);
@@ -1172,6 +1187,7 @@ export class MockDaemonClient implements DaemonClient {
 
   async automationCreate(params: AutomationCreateParams): Promise<AutomationRule> {
     this.checkAutomationTargets(params.spec);
+    this.checkAutomationWriter(params.spec);
     if (this.automationRules.filter((rule) => rule.status !== "ended").length >= 32) {
       throw new RpcClientError("INVALID_STATE", "too many automation rules (max 32 active or paused)");
     }
@@ -1203,7 +1219,10 @@ export class MockDaemonClient implements DaemonClient {
     const rule = this.automationRules.find((candidate) => candidate.rule_id === params.rule_id);
     if (!rule) throw new RpcClientError("INVALID_ARGUMENT", "automation rule not found");
     if (params.action === "fire_now") return this.automationFireNow(rule, params);
-    if (params.spec) this.checkAutomationTargets(params.spec);
+    if (params.spec) {
+      this.checkAutomationTargets(params.spec);
+      this.checkAutomationWriter(params.spec);
+    }
     const reviving = rule.status === "ended" && (params.spec != null || params.action === "resume");
     if (reviving && this.automationRules.filter((candidate) => candidate.status !== "ended").length >= 32) {
       throw new RpcClientError("INVALID_STATE", "too many automation rules (max 32 active or paused) — delete some first");
@@ -1247,6 +1266,30 @@ export class MockDaemonClient implements DaemonClient {
     }
     this.automationChanged(rule, "fired");
     return structuredClone(rule);
+  }
+
+  async automationAiGet(): Promise<AutomationAiConfigResult> {
+    return { config: this.automationAi ? { ...this.automationAi } : null };
+  }
+
+  async automationAiSet(params: AutomationAiSetParams): Promise<AutomationAiConfigResult> {
+    const problem = aiConnectionError(params);
+    if (problem) throw new RpcClientError("INVALID_ARGUMENT", problem);
+    const key = params.api_key?.trim();
+    const hasKey = key == null ? (this.automationAi?.has_key ?? false) : key !== "";
+    const baseUrl = params.base_url.trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
+    this.automationAi = { base_url: baseUrl, model: params.model.trim(), has_key: hasKey };
+    return { config: { ...this.automationAi } };
+  }
+
+  async automationAiClear(): Promise<AutomationAiConfigResult> {
+    this.automationAi = null;
+    return { config: null };
+  }
+
+  async automationAiTest(): Promise<AutomationAiTestResult> {
+    if (!this.automationAi) return { ok: false, message: "no AI connection is saved", elapsed_ms: 0 };
+    return { ok: true, message: "OK", elapsed_ms: 42 };
   }
 
   async automationDelete(params: AutomationDeleteParams): Promise<AutomationDeleteResult> {

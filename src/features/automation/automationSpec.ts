@@ -5,6 +5,7 @@
  * 같은 규칙을 폼에서 먼저 짚어 고칠 곳을 바로 알려 줄 뿐이다. 상한은 ts-rs가
  * 상수를 내보내지 않으므로 `automation::limits`의 거울로 유지한다.
  */
+import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
 import type { AutomationChange } from "../../generated/AutomationChange";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationSpec } from "../../generated/AutomationSpec";
@@ -28,6 +29,10 @@ export const AUTOMATION_LIMITS = {
   MAX_STALL_LIMIT: 20,
   MAX_TARGETS: 64,
   MAX_AGENTS: 8,
+  GOAL_MAX_BYTES: 4_000,
+  AI_URL_MAX_BYTES: 512,
+  AI_MODEL_MAX_BYTES: 200,
+  AI_KEY_MAX_BYTES: 4_096,
 } as const;
 
 /** 서명 테이블(iyagi-termd agent_watch)이 아는 AI CLI — 필터 선택지. */
@@ -81,6 +86,14 @@ export function automationSpecError(spec: AutomationSpec): string | null {
     }
     if (total > AUTOMATION_LIMITS.STEPS_TOTAL_MAX_BYTES) return "automation.error.stepsTotal";
   }
+  const writer = spec.writer ?? null;
+  if (writer !== null) {
+    if (spec.text !== "" || steps !== null) return "automation.error.writerMixed";
+    if (writer.goal.trim() === "") return "automation.error.goal";
+    if (utf8ByteLength(writer.goal) > AUTOMATION_LIMITS.GOAL_MAX_BYTES || writer.goal.includes("\0")) {
+      return "automation.error.goal";
+    }
+  }
   const outgoing = steps ?? [spec.text];
   const trigger = spec.trigger;
   if (trigger.kind === "every") {
@@ -107,7 +120,7 @@ export function automationSpecError(spec: AutomationSpec): string | null {
   if (utf8ByteLength(spec.text) > AUTOMATION_LIMITS.TEXT_MAX_BYTES || spec.text.includes("\0")) {
     return "automation.error.text";
   }
-  if (spec.text === "" && steps === null && !spec.submit) return "automation.error.nothing";
+  if (spec.text === "" && steps === null && writer === null && !spec.submit) return "automation.error.nothing";
   if (spec.stop_phrase != null) {
     const error = phraseError(spec.stop_phrase);
     if (error) return error;
@@ -136,6 +149,36 @@ export function automationSpecError(spec: AutomationSpec): string | null {
     return "automation.error.endAt";
   }
   return null;
+}
+
+/** Rust `char::is_whitespace`에 가까운 공백(주소에 섞이면 안 된다). */
+const WHITESPACE = /\s/;
+
+/** AI 연결 값의 첫 문제(i18n 키) — 데몬 `AutomationAiSetParams::validate`와 같은 순서다. */
+export function aiConnectionError(params: AutomationAiSetParams): string | null {
+  const url = params.base_url.trim();
+  if (utf8ByteLength(url) > AUTOMATION_LIMITS.AI_URL_MAX_BYTES) return "automation.ai.error.url";
+  const rest = /^https?:\/\//i.test(url) ? url.replace(/^https?:\/\//i, "") : null;
+  if (rest === null || rest === "") return "automation.ai.error.url";
+  if (CONTROL.test(url) || WHITESPACE.test(url)) return "automation.ai.error.url";
+  const model = params.model.trim();
+  if (model === "" || utf8ByteLength(model) > AUTOMATION_LIMITS.AI_MODEL_MAX_BYTES || CONTROL.test(model)) {
+    return "automation.ai.error.model";
+  }
+  const key = params.api_key ?? null;
+  if (key !== null && (utf8ByteLength(key) > AUTOMATION_LIMITS.AI_KEY_MAX_BYTES || CONTROL.test(key))) {
+    return "automation.ai.error.key";
+  }
+  return null;
+}
+
+/** 주소에서 사람이 알아볼 부분(호스트) — 목록에 "gpt-4o-mini · api.openai.com"으로 보인다. */
+export function aiHost(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).host || baseUrl;
+  } catch {
+    return baseUrl;
+  }
 }
 
 /** 끝 시각 표시: 오늘이면 "07:00", 아니면 "12/4 07:00"(로컬 시각). */
@@ -172,8 +215,12 @@ export function textPreview(text: string, t: TFunc): string {
   return text.includes("\n") ? `${clipped} ⏎…` : clipped;
 }
 
-/** 보낼 것 미리보기 — 텍스트 하나, 또는 차례대로면 첫 단계와 남은 단계 수. */
+/** 보낼 것 미리보기 — 텍스트 하나, 차례대로면 첫 단계와 남은 단계 수, AI가 쓰면 그 목표. */
 export function outgoingPreview(spec: AutomationSpec, t: TFunc): string {
+  if (spec.writer != null) {
+    const goal = [...(spec.writer.goal.split(/\r?\n/).find((line) => line.trim() !== "") ?? "").trim()];
+    return t("automation.list.aiGoal", { goal: goal.length > 40 ? `${goal.slice(0, 40).join("")}…` : goal.join("") });
+  }
   const steps = spec.steps ?? null;
   if (steps === null || steps.length === 0) return textPreview(spec.text, t);
   if (steps.length === 1) return textPreview(steps[0], t);
@@ -218,6 +265,11 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "write-failed":
     case "input-blocked":
     case "left-unsent":
+    case "ai-writing":
+    case "ai-error":
+    case "ai-hold":
+    case "ai-done":
+    case "ai-not-configured":
       return t(`automation.reason.${reason}`);
     default:
       return reason;

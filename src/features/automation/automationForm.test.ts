@@ -142,6 +142,7 @@ describe("specFromForm", () => {
       trigger: { kind: "idle", quiet_ms: 150_000 },
       text: "continue",
       steps: null,
+      writer: null,
       submit: true,
       stop_phrase: "ALL DONE",
       max_fires: 20,
@@ -243,10 +244,47 @@ describe("formFromRule", () => {
     expect(specFromForm(form)).toEqual({
       ...rule.spec,
       steps: null,
+      writer: null,
       stall_limit: null,
       end_at_ms: null,
       target: { kind: "sessions", session_ids: ["sess-a"] },
     });
+  });
+
+  it("AI가 작성: 목표만 실어 보내고(텍스트·단계는 비운다), 규칙에서 다시 열면 그 방식·목표로 돌아온다", () => {
+    const live = liveTerminals(tabs, panes);
+    const form: AutomationFormState = {
+      ...defaultForm(null, NOW),
+      sessionIds: ["sess-a"],
+      text: "leftover",
+      steps: ["old step"],
+      textMode: "ai",
+      goal: "Ship the importer\nwith tests",
+    };
+    const spec = specFromForm(form);
+    expect(spec.writer).toEqual({ goal: "Ship the importer\nwith tests" });
+    expect(spec.text).toBe("");
+    expect(spec.steps).toBeNull();
+    expect(ruleFormError(form, NOW)).toBeNull();
+    expect(ruleFormError({ ...form, goal: "   " }, NOW)).toBe("automation.error.goal");
+    // AI가 쓰면 텍스트가 비어 있어도 Enter를 끌 수 있다(보낼 글은 AI가 정한다).
+    expect(ruleFormError({ ...form, submit: false }, NOW)).toBeNull();
+
+    const rule: AutomationRule = {
+      rule_id: "r-ai",
+      spec,
+      status: "active",
+      created_at_ms: 1,
+      updated_at_ms: 1,
+      ended_reason: null,
+      targets: [],
+    };
+    const reopened = formFromRule(rule, live, NOW);
+    expect(reopened.textMode).toBe("ai");
+    expect(reopened.goal).toBe("Ship the importer\nwith tests");
+    expect(specFromForm(reopened)).toEqual(spec);
+    // 다른 방식으로 바꾸면 목표는 싣지 않는다.
+    expect(specFromForm({ ...reopened, textMode: "same", text: "continue" }).writer).toBeNull();
   });
 
   it("차례대로 보내기: 빈 칸은 빼고 단계 목록으로 오가며, 텍스트 칸은 비운다", () => {

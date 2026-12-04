@@ -11,6 +11,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
+import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
+import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
 import type { AutomationListResult } from "../../generated/AutomationListResult";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
@@ -76,8 +78,23 @@ function rule(overrides: Partial<AutomationRule> = {}): AutomationRule {
   };
 }
 
-function fakeClient(list: AutomationListResult = { rules: [], history: [] }) {
+function fakeClient(list: AutomationListResult = { rules: [], history: [] }, ai: AutomationAiConfig | null = null) {
+  let config = ai;
   return {
+    automationAiGet: vi.fn(async () => ({ config })),
+    automationAiSet: vi.fn(async (params: AutomationAiSetParams) => {
+      config = {
+        base_url: params.base_url.replace(/\/chat\/completions$/, ""),
+        model: params.model,
+        has_key: params.api_key != null ? params.api_key !== "" : (config?.has_key ?? false),
+      };
+      return { config };
+    }),
+    automationAiClear: vi.fn(async () => {
+      config = null;
+      return { config };
+    }),
+    automationAiTest: vi.fn(async () => ({ ok: true, message: "OK", elapsed_ms: 800 })),
     automationCreate: vi.fn(async ({ spec }: AutomationCreateParams) => ({ ...rule(), spec, targets: [] })),
     automationList: vi.fn(async () => list),
     automationUpdate: vi.fn(async (_params: AutomationUpdateParams) => rule()),
@@ -192,6 +209,7 @@ describe("AutomationPage", () => {
         trigger: { kind: "idle", quiet_ms: 180_000 },
         text: "continue",
         steps: null,
+        writer: null,
         submit: true,
         stop_phrase: "ALL DONE",
         max_fires: null,
@@ -411,6 +429,118 @@ describe("AutomationPage", () => {
       heading.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
     expect(useWorkbenchStore.getState().page).toBe("terminal");
+  });
+
+  it("AI가 작성: 연결이 없으면 먼저 연결을 저장·확인하게 하고, 목표로 규칙을 만든다", async () => {
+    const client = fakeClient();
+    const el = await render(client);
+    await click(el.querySelector('input[name="automation-text-mode"][value="ai"]'));
+    expect(client.automationAiGet).toHaveBeenCalledTimes(1);
+    expect(el.querySelector("#automation-text")).toBeNull();
+    // 맨 셸에 글이 들어가지 않게 AI CLI가 돌 때만, 횟수 상한은 안전한 기본값으로.
+    expect(el.querySelector<HTMLInputElement>('input[name="automation-agents"][value="anyAi"]')?.checked).toBe(true);
+    expect(el.querySelector<HTMLInputElement>("#automation-max")?.value).toBe("20");
+    expect(el.textContent).toContain(t("automation.ai.privacy"));
+
+    setValue(el.querySelector("#automation-goal"), "Finish the CSV importer");
+    await click(el.querySelector('button[type="submit"]'));
+    expect(el.querySelector(".automation-error")?.textContent).toBe(t("automation.error.aiConnection"));
+    expect(client.automationCreate).not.toHaveBeenCalled();
+
+    // 연결: 잘못된 주소는 보내기 전에 막고, 저장하면 곧바로 불러 본다.
+    setValue(el.querySelector("#automation-ai-url"), "api.example.com/v1");
+    setValue(el.querySelector("#automation-ai-model"), "gpt-test");
+    await click(buttonByText(el, t("automation.ai.save")));
+    expect(el.querySelector(".automation-ai-note")?.textContent).toBe(t("automation.ai.error.url"));
+    expect(client.automationAiSet).not.toHaveBeenCalled();
+    setValue(el.querySelector("#automation-ai-url"), "https://api.example.com/v1/chat/completions");
+    setValue(el.querySelector("#automation-ai-key"), "  sk-test  ");
+    await click(buttonByText(el, t("automation.ai.save")));
+    expect(client.automationAiSet.mock.calls[0][0]).toEqual({
+      base_url: "https://api.example.com/v1/chat/completions",
+      model: "gpt-test",
+      api_key: "sk-test",
+    });
+    await flush();
+    expect(client.automationAiTest).toHaveBeenCalledTimes(1);
+    expect(el.querySelector(".automation-ai-note")?.textContent).toBe(
+      t("automation.ai.test.ok", { reply: "OK", seconds: "0.8" }),
+    );
+    expect(el.querySelector(".automation-ai-summary")?.textContent).toBe(
+      t("automation.ai.summary", { model: "gpt-test", host: "api.example.com", key: t("automation.ai.keySaved") }),
+    );
+    // 키 칸은 다시 열어도 비어 있다(저장된 키는 화면에 돌아오지 않는다).
+    await click(buttonByText(el, t("automation.ai.edit")));
+    expect(el.querySelector<HTMLInputElement>("#automation-ai-key")?.value).toBe("");
+    expect(el.querySelector<HTMLInputElement>("#automation-ai-key")?.placeholder).toBe(t("automation.ai.key.keep"));
+    await click(buttonByText(el, t("automation.form.cancel")));
+
+    await click(el.querySelector('button[type="submit"]'));
+    expect(client.automationCreate).toHaveBeenCalledTimes(1);
+    const spec = client.automationCreate.mock.calls[0][0].spec;
+    expect(spec.writer).toEqual({ goal: "Finish the CSV importer" });
+    expect(spec.text).toBe("");
+    expect(spec.steps).toBeNull();
+    expect(spec.max_fires).toBe(20);
+    expect(spec.agents).toEqual([]);
+  });
+
+  it("AI 규칙: 목록에 목표와 AI가 멈춘 이유를 보이고, 멈춘 터미널을 재개한다", async () => {
+    const client = fakeClient(
+      {
+        rules: [
+          rule({
+            spec: { ...rule().spec, text: "", writer: { goal: "Ship the importer" } },
+            targets: [
+              {
+                session_id: "sess-a",
+                phase: "paused",
+                fires: 3,
+                reason_code: "ai-hold",
+                detail: "the agent asks which database to use",
+              },
+            ],
+          }),
+        ],
+        history: [
+          {
+            rule_id: "r-1",
+            change: "failed",
+            session_id: "sess-a",
+            reason_code: "ai-error",
+            detail: "HTTP 401 Unauthorized: bad key",
+            at_ms: 5,
+          },
+        ],
+      },
+      { base_url: "https://api.example.com/v1", model: "gpt-test", has_key: true },
+    );
+    const el = await render(client);
+    expect(el.querySelector(".automation-rule-text")?.textContent).toContain(
+      t("automation.list.aiGoal", { goal: "Ship the importer" }),
+    );
+    expect(el.querySelector(".automation-phase")?.textContent).toContain(t("automation.reason.ai-hold"));
+    expect(el.querySelector(".automation-target-detail")?.textContent).toBe("the agent asks which database to use");
+    expect(el.querySelector(".automation-history-detail")?.textContent).toBe("HTTP 401 Unauthorized: bad key");
+    await click(buttonByText(el, t("automation.list.resume")));
+    expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-1", action: "resume" });
+
+    // 편집하면 AI가 작성으로 열리고, 이미 있는 연결을 보인다.
+    await click(buttonByText(el, t("automation.list.edit")));
+    expect(el.querySelector<HTMLInputElement>('input[name="automation-text-mode"][value="ai"]')?.checked).toBe(true);
+    expect(el.querySelector<HTMLTextAreaElement>("#automation-goal")?.value).toBe("Ship the importer");
+    expect(el.querySelector(".automation-ai-summary")?.textContent).toContain("gpt-test");
+  });
+
+  it("구 데몬이 AI 연결을 모르면 재시작을 안내한다", async () => {
+    const client = fakeClient();
+    client.automationAiGet.mockRejectedValue(new Error('unknown method "automation.ai.get"'));
+    const el = await render(client);
+    await click(el.querySelector('input[name="automation-text-mode"][value="ai"]'));
+    expect(el.textContent).toContain(t("automation.ai.unsupported"));
+    setValue(el.querySelector("#automation-goal"), "anything");
+    await click(el.querySelector('button[type="submit"]'));
+    expect(client.automationCreate).not.toHaveBeenCalled();
   });
 
   it("구 데몬이면 재시작을 안내하고 만들기를 잠근다", async () => {

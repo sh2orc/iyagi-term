@@ -13,6 +13,9 @@
 //!   Enter를 줄바꿈으로 삼키지 않게).
 //! * **진행 없음**(`progress`): 규칙이 원하면 쓰기 스레드가 보내기 직전 AI CLI의
 //!   작업 트리 지문을 지난번과 견주고, 연속으로 그대로면 보내지 않고 끝낸다.
+//! * **AI 작성**(`writer`): 보낼 글을 AI가 쓰는 규칙이면 쓰기 스레드가 쓰기 전에
+//!   사용자가 정한 OpenAI 호환 API에 목표와 그 터미널의 최근 출력을 보내 다음 지시를
+//!   받는다. 부르는 사이 터미널이 움직였으면 그 답은 버린다.
 //!
 //! 잠금 순서: `ENGINE` → (놓고) → `WATCHES`. 두 잠금을 겹쳐 쥐지 않는다.
 //! 저장·방송·스레드 생성은 잠금 밖에서 한다(`Outbox`).
@@ -23,6 +26,7 @@ mod inject;
 mod keys;
 mod progress;
 mod screen;
+mod writer;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,9 +34,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use term_contracts::automation::{
-    clip_for_event, limits, AutomationAction, AutomationChange, AutomationChangedPayload,
-    AutomationListResult, AutomationRule, AutomationSpec, AutomationStatus, AutomationTarget,
-    AutomationTargetPhase, AutomationTargetState, AutomationTrigger, AutomationUpdateParams,
+    clip_detail, clip_for_event, contains_ignore_ascii_case, limits, AutomationAction,
+    AutomationChange, AutomationChangedPayload, AutomationListResult, AutomationRule,
+    AutomationSpec, AutomationStatus, AutomationTarget, AutomationTargetPhase,
+    AutomationTargetState, AutomationTrigger, AutomationUpdateParams,
 };
 use term_contracts::error::{ErrorCode, RpcError};
 use term_contracts::ids::{AutomationId, SessionId, WorkloadId};
@@ -49,6 +54,7 @@ use decide::{Due, GuardFacts, SessionClock, TargetClock};
 use screen::{SessionWatch, Typed, WatchFacts};
 
 pub use inject::{type_text, TypeError};
+pub use writer::{clear as ai_clear, get as ai_get, set as ai_set, test as ai_test};
 
 /// 엔진 틱.
 const TICK: Duration = Duration::from_millis(500);
@@ -297,6 +303,12 @@ struct TargetRt {
     agent_pid: Option<u32>,
     /// 맡아 둔 시각(`parked`에 있을 때).
     parked_at: u64,
+    /// 이 터미널에 AI가 써 보낸 최근 지시(다음 부름에 준다 — 오래된 것이 앞).
+    ai_sent: Vec<String>,
+    /// 마지막 보냄이 실패한 이유(성공하면 지운다) — 쉬는 동안 AI 실패를 그대로 보인다.
+    last_failure: Option<&'static str>,
+    /// 이유를 풀어 쓴 한 줄(AI 호출이 실패한 원인·멈춘 이유·끝낸 요약).
+    detail: Option<String>,
 }
 
 /// 대상 차례 번호(프로세스 안에서 유일).
@@ -332,6 +344,9 @@ impl TargetRt {
             generation: next_generation(),
             agent_pid: None,
             parked_at: 0,
+            ai_sent: Vec::new(),
+            last_failure: None,
+            detail: None,
         }
     }
 
@@ -352,6 +367,9 @@ impl TargetRt {
             generation: next_generation(),
             agent_pid: None,
             parked_at: 0,
+            ai_sent: Vec::new(),
+            last_failure: None,
+            detail: None,
         }
     }
 
@@ -385,6 +403,8 @@ impl TargetRt {
         self.tree_fingerprint = None;
         self.stalls = 0;
         self.fire_now = false;
+        self.last_failure = None;
+        self.detail = None;
     }
 
     fn state(&self, now_mono: u64, now_wall: u64) -> AutomationTargetState {
@@ -397,6 +417,11 @@ impl TargetRt {
                 .next_fire_mono
                 .map(|at| now_wall.saturating_add(at.saturating_sub(now_mono))),
             reason_code: self.reason.map(str::to_string),
+            // 풀어 쓴 한 줄은 AI 이유에만 붙는다(다른 이유로 바뀐 뒤 남은 것은 싣지 않는다).
+            detail: self
+                .reason
+                .filter(|reason| reason.starts_with("ai-") && *reason != AI_WRITING)
+                .and(self.detail.clone()),
         }
     }
 }
@@ -520,6 +545,18 @@ impl Outbox {
         reason: Option<&str>,
         text: Option<&str>,
     ) {
+        self.event_with_detail(rule, change, session_id, reason, text, None);
+    }
+
+    fn event_with_detail(
+        &mut self,
+        rule: &AutomationRule,
+        change: AutomationChange,
+        session_id: Option<&SessionId>,
+        reason: Option<&str>,
+        text: Option<&str>,
+        detail: Option<&str>,
+    ) {
         self.events.push(AutomationChangedPayload {
             rule_id: rule.rule_id.clone(),
             change,
@@ -527,6 +564,7 @@ impl Outbox {
             reason_code: reason.map(str::to_string),
             name: (!rule.spec.name.is_empty()).then(|| rule.spec.name.clone()),
             text: text.map(clip_for_event),
+            detail: detail.map(clip_detail),
             at_ms: wall_now_ms(),
         });
     }
@@ -560,24 +598,15 @@ impl Outbox {
                 .name("automation-fire".into())
                 .spawn(move || {
                     // 쓰기가 패닉해도 대상이 "쓰는 중"에 갇히지 않게 결과는 꼭 돌려놓는다.
-                    let (result, checked) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            // 진행 없음: 보내기 직전의 작업 트리를 지난번과 견준다.
-                            let checked = thread_job.probe.map(progress::Probe::check);
-                            if checked.is_some_and(|c| c.agent_gone) {
-                                return (Err(DEFERRED), None);
-                            }
-                            if checked.is_some_and(|c| c.stalled_out) {
-                                return (Err(NO_PROGRESS), checked);
-                            }
-                            (write_job(&thread_state, &thread_job), checked)
-                        }))
-                        .unwrap_or((Err("write-failed"), None));
-                    complete_fire(&thread_state, &thread_job, result, checked);
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_job(&thread_state, &thread_job)
+                    }))
+                    .unwrap_or_else(|_| FireOutcome::of(Err("write-failed")));
+                    complete_fire(&thread_state, &thread_job, outcome);
                 });
             if let Err(error) = spawned {
                 tracing::warn!(%error, "automation fire thread spawn failed");
-                complete_fire(state, &job, Err("write-failed"), None);
+                complete_fire(state, &job, FireOutcome::of(Err("write-failed")));
             }
         }
     }
@@ -595,7 +624,55 @@ struct FireJob {
     submit: bool,
     /// 진행 없음 검사(규칙이 원하고 AI CLI가 보일 때만).
     probe: Option<progress::Probe>,
+    /// 보낼 글을 AI가 쓴다(그러면 `text`는 비어 있다).
+    writer: Option<WriterJob>,
 }
+
+/// AI가 보낼 글을 쓰는 보냄의 재료(정할 때의 것).
+struct WriterJob {
+    goal: String,
+    agent: Option<String>,
+    /// 이 터미널에 AI가 써 보낸 최근 지시.
+    sent: Vec<String>,
+    fires: u32,
+    max_fires: Option<u32>,
+    /// 지시에 넣으면 안 되는 문구(멈춤 문구·출력 조건 문구 — 에코가 규칙을 스스로 끝내거나
+    /// 다시 부른다).
+    avoid: Vec<String>,
+}
+
+/// 쓰기 스레드가 돌려주는 것.
+struct FireOutcome {
+    result: Result<(), &'static str>,
+    /// 진행 없음 검사 결과.
+    checked: Option<progress::Checked>,
+    /// AI가 쓴 글(보냈거나 보내려던 것).
+    written: Option<String>,
+    /// 이유를 풀어 쓴 한 줄(AI 호출이 실패한 원인·멈춘 이유·끝낸 요약).
+    detail: Option<String>,
+}
+
+impl FireOutcome {
+    fn of(result: Result<(), &'static str>) -> Self {
+        FireOutcome {
+            result,
+            checked: None,
+            written: None,
+            detail: None,
+        }
+    }
+}
+
+/// AI가 목표를 이뤘다고 답했다(대상의 끝난 이유).
+const AI_DONE: &str = "ai-done";
+/// AI가 사람이 봐야 한다고 답했다(대상이 멈춘 이유 — 규칙을 재개하면 풀린다).
+const AI_HOLD: &str = "ai-hold";
+/// AI를 부르지 못했다(쉬는 시간 뒤 다시 한다).
+const AI_ERROR: &str = "ai-error";
+/// AI 연결이 없다(쉬는 시간 뒤 다시 본다).
+const AI_NOT_CONFIGURED: &str = "ai-not-configured";
+/// AI가 다음 지시를 쓰는 중(쓰기 스레드가 도는 동안).
+const AI_WRITING: &str = "ai-writing";
 
 /// 진행 없음 한도를 채워 보내지 않았다(대상의 끝난 이유이기도 하다).
 const NO_PROGRESS: &str = "no-progress";
@@ -980,7 +1057,13 @@ fn step_target(
             };
             if let Some((until, reason)) = throttled {
                 // 보낸 뒤의 차례가 빨리 끝났다 — 한도가 풀리거나 쉬는 시간이 지날 때까지
-                // 기다린다(사람이 할 일은 없다).
+                // 기다린다(사람이 할 일은 없다). AI를 부르지 못해 쉬는 중이면 그 이유를 둔다.
+                let reason = match t.last_failure {
+                    Some(failure) if reason == "retry-wait" && failure.starts_with("ai-") => {
+                        failure
+                    }
+                    _ => reason,
+                };
                 t.phase = AutomationTargetPhase::Watching;
                 t.reason = Some(reason);
                 t.held_notified = None;
@@ -1024,7 +1107,7 @@ fn step_target(
                             AutomationChange::Held,
                             Some(&t.session_id),
                             Some(reason),
-                            spec.text_for(t.fires),
+                            preview(spec, t.fires),
                         );
                     }
                     // 곧 풀리는 보류(입력 중·쿨다운)가 끼어도 같은 보류를 다시 알리지 않는다.
@@ -1033,20 +1116,42 @@ fn step_target(
                     }
                 }
                 None => {
-                    let Some(text) = spec.text_for(t.fires) else {
-                        // 차례가 다 끝났다(보통은 마지막 단계를 보낸 순간 끝낸다).
-                        t.finish("steps-done");
-                        out.event(
-                            rule,
-                            AutomationChange::TargetDone,
-                            Some(&t.session_id),
-                            Some("steps-done"),
-                            None,
-                        );
-                        return;
+                    let text = if spec.writer.is_some() {
+                        // AI가 쓴다 — 쓰기 스레드가 받아 온다.
+                        String::new()
+                    } else {
+                        let Some(text) = spec.text_for(t.fires) else {
+                            // 차례가 다 끝났다(보통은 마지막 단계를 보낸 순간 끝낸다).
+                            t.finish("steps-done");
+                            out.event(
+                                rule,
+                                AutomationChange::TargetDone,
+                                Some(&t.session_id),
+                                Some("steps-done"),
+                                None,
+                            );
+                            return;
+                        };
+                        text.to_string()
                     };
+                    let writer = spec.writer.as_ref().map(|writer| WriterJob {
+                        goal: writer.goal.clone(),
+                        agent: terminal.agent.clone(),
+                        sent: t.ai_sent.clone(),
+                        fires: t.fires,
+                        max_fires: spec.max_fires,
+                        avoid: spec
+                            .stop_phrase
+                            .iter()
+                            .chain(match &spec.trigger {
+                                AutomationTrigger::Output { phrase } => Some(phrase),
+                                _ => None,
+                            })
+                            .cloned()
+                            .collect(),
+                    });
                     t.phase = AutomationTargetPhase::Watching;
-                    t.reason = None;
+                    t.reason = writer.is_some().then_some(AI_WRITING);
                     t.held_notified = None;
                     t.next_fire_mono = None;
                     // 조건(문구·다음 차례·조용한 시간)은 터미널에 닿았을 때 쓴 것으로 친다 —
@@ -1058,7 +1163,7 @@ fn step_target(
                         decided_at: now,
                         session_id: t.session_id.clone(),
                         workload_id: terminal.workload_id.clone(),
-                        text: text.to_string(),
+                        text,
                         submit: spec.submit,
                         probe: spec
                             .stall_limit
@@ -1069,6 +1174,7 @@ fn step_target(
                                 last: t.tree_fingerprint,
                                 stalls: t.stalls,
                             }),
+                        writer,
                     });
                 }
             }
@@ -1088,10 +1194,12 @@ fn maybe_end(rt: &mut RuleRt, out: &mut Outbox) {
     {
         return;
     }
-    let completed = rt
-        .targets
-        .iter()
-        .any(|t| matches!(t.reason, Some("stop-phrase" | "max-fires" | "steps-done")));
+    let completed = rt.targets.iter().any(|t| {
+        matches!(
+            t.reason,
+            Some("stop-phrase" | "max-fires" | "steps-done" | AI_DONE)
+        )
+    });
     let stalled = rt.targets.iter().any(|t| t.reason == Some(NO_PROGRESS));
     let reason = if completed {
         "completed"
@@ -1110,7 +1218,7 @@ fn maybe_end(rt: &mut RuleRt, out: &mut Outbox) {
 // ---------------------------------------------------------------------------
 // 쓰기
 
-fn write_job(state: &Arc<DaemonState>, job: &FireJob) -> Result<(), &'static str> {
+fn write_job(state: &Arc<DaemonState>, job: &FireJob, text: &str) -> Result<(), &'static str> {
     // 정한 뒤 멈추거나 지웠거나 멈춤 문구가 나왔으면(또는 규칙을 고쳐 대상이 새로 섰으면)
     // 쓰지 않는다.
     if !still_wanted(job) {
@@ -1127,17 +1235,140 @@ fn write_job(state: &Arc<DaemonState>, job: &FireJob) -> Result<(), &'static str
         tracing::debug!(reason, "automation fire deferred");
         DEFERRED
     })?;
-    type_text(
-        state,
-        &actor,
-        &job.session_id,
-        attempt,
-        &job.text,
-        job.submit,
-    )
-    .map_err(TypeError::reason)?;
+    type_text(state, &actor, &job.session_id, attempt, text, job.submit)
+        .map_err(TypeError::reason)?;
     crate::model_watch::note_input(state.now_ms(), &job.workload_id);
     Ok(())
+}
+
+/// 쓰기 스레드의 일: 진행 없음 검사 → (AI가 쓰는 규칙이면) 다음 지시 받기 → 쓰기.
+fn run_job(state: &Arc<DaemonState>, job: &FireJob) -> FireOutcome {
+    // 진행 없음: 보내기 직전의 작업 트리를 지난번과 견준다.
+    let checked = job.probe.map(progress::Probe::check);
+    if checked.is_some_and(|c| c.agent_gone) {
+        return FireOutcome::of(Err(DEFERRED));
+    }
+    if checked.is_some_and(|c| c.stalled_out) {
+        return FireOutcome {
+            checked,
+            ..FireOutcome::of(Err(NO_PROGRESS))
+        };
+    }
+    let written = match &job.writer {
+        None => None,
+        Some(ai) => match compose_for(state, job, ai) {
+            Ok(text) => Some(text),
+            Err((reason, detail)) => {
+                return FireOutcome {
+                    detail,
+                    ..FireOutcome::of(Err(reason))
+                }
+            }
+        },
+    };
+    let text = written.as_deref().unwrap_or(&job.text);
+    FireOutcome {
+        result: write_job(state, job, text),
+        checked,
+        written,
+        detail: None,
+    }
+}
+
+/// AI에게 다음 지시를 받는다. 받지 못했거나 칠 글이 아닌 답이면 (이유, 풀어 쓴 한 줄).
+fn compose_for(
+    state: &Arc<DaemonState>,
+    job: &FireJob,
+    ai: &WriterJob,
+) -> Result<String, (&'static str, Option<String>)> {
+    // 정한 뒤 멈추거나 지웠으면 부르지 않는다.
+    if !still_wanted(job) {
+        return Err((DEFERRED, None));
+    }
+    let endpoint = match writer::endpoint(state) {
+        Ok(Some(endpoint)) => endpoint,
+        Ok(None) => return Err((AI_NOT_CONFIGURED, None)),
+        Err(detail) => return Err((AI_ERROR, Some(detail))),
+    };
+    let screen = session_context(&job.session_id);
+    let reply = writer::compose(
+        &endpoint,
+        &writer::ComposeInput {
+            goal: &ai.goal,
+            agent: ai.agent.as_deref(),
+            screen: &screen,
+            sent: &ai.sent,
+            fires: ai.fires,
+            max_fires: ai.max_fires,
+            avoid: &ai.avoid,
+        },
+    );
+    // 부르는 사이 터미널이 움직였으면(새 차례·사람의 제출·다른 쓰기) 그 전 화면을 보고 쓴
+    // 답은 버린다 — 다음 틱이 다시 가린다.
+    if session_moved_since(&job.session_id, job.decided_at) || !still_wanted(job) {
+        return Err((DEFERRED, None));
+    }
+    match reply {
+        // 터미널은 친 글을 되돌려 보인다 — 그 안의 멈춤·조건 문구가 규칙을 스스로 끝내거나
+        // 다시 부르지 않게 보내지 않는다(실패로 세고 쉬었다 다시 묻는다).
+        Ok(writer::Reply::Instruction(text)) => match ai
+            .avoid
+            .iter()
+            .find(|phrase| contains_ignore_ascii_case(&text, phrase))
+        {
+            Some(phrase) => Err((
+                AI_ERROR,
+                Some(format!(
+                    "the AI's instruction contains \"{phrase}\", which would trigger this rule itself — not sent"
+                )),
+            )),
+            None => Ok(text),
+        },
+        Ok(writer::Reply::Done(summary)) => Err((AI_DONE, summary)),
+        Ok(writer::Reply::Hold(reason)) => Err((AI_HOLD, reason)),
+        Err(detail) => Err((AI_ERROR, Some(detail))),
+    }
+}
+
+/// 그 세션의 최근 출력(AI에게 줄 문맥).
+fn session_context(session_id: &SessionId) -> String {
+    watches()
+        .as_ref()
+        .and_then(|map| map.get(session_id))
+        .map(|watch| watch.context().to_string())
+        .unwrap_or_default()
+}
+
+/// `at` 뒤로 터미널이 움직였는가 — 새 차례가 시작됐거나 사람이 제출했거나 다른 쓰기가
+/// 쳤거나, 에이전트가 지금 일하거나 확인을 기다린다.
+fn session_moved_since(session_id: &SessionId, at: u64) -> bool {
+    watches()
+        .as_ref()
+        .and_then(|map| map.get(session_id))
+        .is_some_and(|watch| {
+            [
+                watch.turn_started_ms,
+                watch.last_user_submit_ms,
+                watch.last_injected_ms,
+                watch.last_delivered_ms,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|time| time > at)
+                || watch
+                    .agent_status
+                    .as_deref()
+                    .is_some_and(screen::agent_working)
+        })
+}
+
+/// 알림에 싣는 보낼 글(AI가 쓰는 규칙은 보낼 때 정해지므로 없다).
+fn preview(spec: &AutomationSpec, fires: u32) -> Option<&str> {
+    if spec.writer.is_some() {
+        None
+    } else {
+        spec.text_for(fires)
+    }
 }
 
 /// 그 보냄을 정한 대상이 아직 보낼 차례인가(엔진 잠금을 잠깐 잡는다 — 감시 잠금과
@@ -1156,12 +1387,7 @@ fn still_wanted(job: &FireJob) -> bool {
     })
 }
 
-fn complete_fire(
-    state: &Arc<DaemonState>,
-    job: &FireJob,
-    result: Result<(), &'static str>,
-    checked: Option<progress::Checked>,
-) {
+fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, outcome: FireOutcome) {
     let mut out = Outbox::default();
     {
         let mut guard = engine();
@@ -1176,26 +1402,30 @@ fn complete_fire(
                 .iter_mut()
                 .find(|t| t.session_id == job.session_id && t.generation == job.generation)
             {
-                Some(t) => apply_fire_result(rule, t, job, result, checked, &mut out),
+                Some(t) => apply_outcome(rule, t, job, outcome, &mut out),
                 // 그사이 규칙을 고쳐 대상을 새로 세웠다 — 지난 보냄을 새 대상의 횟수·단계로
                 // 세지 않는다. 기록만 남긴다.
-                None => match result {
-                    Ok(()) => out.event(
-                        rule,
-                        AutomationChange::Fired,
-                        Some(&job.session_id),
-                        None,
-                        Some(&job.text),
-                    ),
-                    Err(DEFERRED | NO_PROGRESS) => {}
-                    Err(reason) => out.event(
-                        rule,
-                        AutomationChange::Failed,
-                        Some(&job.session_id),
-                        Some(reason),
-                        Some(&job.text),
-                    ),
-                },
+                None => {
+                    let shown = shown_text(job, &outcome);
+                    match outcome.result {
+                        Ok(()) => out.event(
+                            rule,
+                            AutomationChange::Fired,
+                            Some(&job.session_id),
+                            None,
+                            shown,
+                        ),
+                        Err(DEFERRED | NO_PROGRESS | AI_DONE | AI_HOLD) => {}
+                        Err(reason) => out.event_with_detail(
+                            rule,
+                            AutomationChange::Failed,
+                            Some(&job.session_id),
+                            Some(reason),
+                            shown,
+                            outcome.detail.as_deref(),
+                        ),
+                    }
+                }
             }
             maybe_end(rt, &mut out);
         }
@@ -1204,7 +1434,17 @@ fn complete_fire(
     out.flush(state);
 }
 
-/// 쓰기 결과를 대상에 반영한다(엔진 잠금 안에서).
+/// 보낸(또는 보내려던) 글 — AI가 쓰는 규칙은 AI가 쓴 글(못 받았으면 없다).
+fn shown_text<'a>(job: &'a FireJob, outcome: &'a FireOutcome) -> Option<&'a str> {
+    if job.writer.is_some() {
+        outcome.written.as_deref()
+    } else {
+        Some(job.text.as_str())
+    }
+}
+
+/// 쓰기 결과를 대상에 반영한다(엔진 잠금 안에서) — AI가 쓰지 않은 보냄(시험용 줄임).
+#[cfg(test)]
 fn apply_fire_result(
     rule: &AutomationRule,
     t: &mut TargetRt,
@@ -1213,7 +1453,37 @@ fn apply_fire_result(
     checked: Option<progress::Checked>,
     out: &mut Outbox,
 ) {
+    apply_outcome(
+        rule,
+        t,
+        job,
+        FireOutcome {
+            checked,
+            ..FireOutcome::of(result)
+        },
+        out,
+    );
+}
+
+/// 쓰기 스레드의 결과를 대상에 반영한다(엔진 잠금 안에서).
+fn apply_outcome(
+    rule: &AutomationRule,
+    t: &mut TargetRt,
+    job: &FireJob,
+    outcome: FireOutcome,
+    out: &mut Outbox,
+) {
+    let shown = shown_text(job, &outcome).map(str::to_string);
+    let FireOutcome {
+        result,
+        checked,
+        written,
+        detail,
+    } = outcome;
     t.in_flight = false;
+    if t.reason == Some(AI_WRITING) {
+        t.reason = None;
+    }
     // 쓰는 동안 멈춤 문구가 나왔으면 이미 끝났다 — 보낸 것은 세되 끝난 이유는 그대로.
     let already_done = t.phase == AutomationTargetPhase::Done;
     // 쓰는 동안 재개(시계를 지금부터 다시 셈)했으면 그 전에 정한 보냄으로 시계를 되돌리지
@@ -1222,6 +1492,39 @@ fn apply_fire_result(
     match result {
         // 보내지 않았다 — 조건·횟수·실패 수 모두 그대로, 다음 틱이 다시 가린다.
         Err(DEFERRED) => {}
+        // AI가 목표를 이뤘다고 했다 — 이 터미널에서는 끝낸다.
+        Err(AI_DONE) => {
+            if !already_done {
+                t.finish(AI_DONE);
+                t.detail = detail.clone();
+                out.event_with_detail(
+                    rule,
+                    AutomationChange::TargetDone,
+                    Some(&t.session_id),
+                    Some(AI_DONE),
+                    None,
+                    detail.as_deref(),
+                );
+            }
+        }
+        // AI가 사람이 봐야 한다고 했다 — 이 터미널에서 멈추고 알린다(재개하면 풀린다).
+        Err(AI_HOLD) => {
+            if !already_done && t.phase != AutomationTargetPhase::Paused {
+                t.phase = AutomationTargetPhase::Paused;
+                t.reason = Some(AI_HOLD);
+                t.detail = detail.clone();
+                t.next_fire_mono = None;
+                t.held_notified = None;
+                out.event_with_detail(
+                    rule,
+                    AutomationChange::Paused,
+                    Some(&t.session_id),
+                    Some(AI_HOLD),
+                    None,
+                    detail.as_deref(),
+                );
+            }
+        }
         Err(NO_PROGRESS) => {
             if let Some(checked) = checked {
                 t.stalls = checked.stalls;
@@ -1247,6 +1550,11 @@ fn apply_fire_result(
             }
             t.fires = t.fires.saturating_add(1);
             t.clock.fail_streak = 0;
+            t.last_failure = None;
+            t.detail = None;
+            if let Some(text) = &written {
+                writer::remember_sent(&mut t.ai_sent, text);
+            }
             if current {
                 // 조건을 이 보냄으로 쓴다: 그 전에 본 문구, 이번 차례, 조용한 시간.
                 t.clock.last_fired = Some(job.decided_at);
@@ -1261,7 +1569,7 @@ fn apply_fire_result(
                 AutomationChange::Fired,
                 Some(&t.session_id),
                 None,
-                Some(&job.text),
+                shown.as_deref(),
             );
             if already_done {
                 return;
@@ -1291,13 +1599,16 @@ fn apply_fire_result(
                 t.clock.fail_streak = t.clock.fail_streak.saturating_add(1);
                 t.clock.last_failed = Some(job.decided_at);
             }
+            t.last_failure = Some(reason);
+            t.detail = detail.clone();
             tracing::debug!(reason, session = %job.session_id, "automation write failed");
-            out.event(
+            out.event_with_detail(
                 rule,
                 AutomationChange::Failed,
                 Some(&t.session_id),
                 Some(reason),
-                Some(&job.text),
+                shown.as_deref(),
+                detail.as_deref(),
             );
         }
     }
@@ -1315,6 +1626,17 @@ fn unavailable(error: impl std::fmt::Display) -> RpcError {
         ErrorCode::DaemonUnavailable,
         format!("automation storage: {error}"),
     )
+}
+
+/// AI가 쓰는 규칙은 AI 연결이 있어야 만든다(돌다가 연결을 지우면 보내지 않고 기다린다).
+fn check_writer(state: &DaemonState, spec: &AutomationSpec) -> Result<(), RpcError> {
+    if spec.writer.is_some() && !writer::configured(state) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidState,
+            "set up the AI connection (API address and model) before using an AI writer",
+        ));
+    }
+    Ok(())
 }
 
 /// 고른 터미널이 모두 지금 살아 있는가.
@@ -1346,6 +1668,7 @@ fn snapshot(rt: &RuleRt, now_mono: u64, now_wall: u64) -> AutomationRule {
 pub fn create(state: &Arc<DaemonState>, spec: AutomationSpec) -> Result<AutomationRule, RpcError> {
     spec.validate().map_err(invalid)?;
     check_end_time(&spec, wall_now_ms())?;
+    check_writer(state, &spec)?;
     ensure_loaded(state);
     let live = live_terminals(state);
     check_targets(&spec, &live)?;
@@ -1460,6 +1783,7 @@ pub fn update(
     let live = if let Some(spec) = &params.spec {
         spec.validate().map_err(invalid)?;
         check_end_time(spec, wall_now_ms())?;
+        check_writer(state, spec)?;
         let live = live_terminals(state);
         check_targets(spec, &live)?;
         live
@@ -1637,6 +1961,7 @@ mod tests {
                     trigger: AutomationTrigger::Idle { quiet_ms: 10_000 },
                     text: "continue".into(),
                     steps: None,
+                    writer: None,
                     submit: true,
                     stop_phrase: Some("ALL DONE".into()),
                     max_fires: Some(2),
@@ -2221,6 +2546,7 @@ mod tests {
             text: "continue".into(),
             submit: true,
             probe: None,
+            writer: None,
         };
         let RuleRt {
             rule: spec_rule,
@@ -2385,6 +2711,7 @@ mod tests {
             text: "continue".into(),
             submit: true,
             probe: None,
+            writer: None,
         };
         let RuleRt {
             rule: ended_rule,
@@ -2810,6 +3137,207 @@ mod tests {
         // 틱 사이에 바뀌어 빠진 것을 못 봤어도 새 대상이다.
         step_rule(&mut rt, &claude(300), &done, 1_208_000, &mut out);
         step_rule(&mut rt, &claude(400), &HashMap::new(), 1_208_500, &mut out);
+        assert_ne!(rt.targets[0].phase, AutomationTargetPhase::Done);
+    }
+
+    /// AI가 쓰는 규칙: 정할 때는 글 없이 재료(목표·CLI·지난 지시)만 싣고, 쓰기 스레드가
+    /// 받아 온 글을 보낸 것으로 세고 기억한다. 부르지 못하면 그 이유를 보이며 쉬었다
+    /// 다시 하고, HOLD는 재개할 때까지 멈추고, DONE은 그 터미널을 끝낸다.
+    #[test]
+    fn an_ai_writer_rule_sends_what_the_ai_wrote_and_obeys_done_and_hold() {
+        use term_contracts::automation::AutomationWriter;
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, Some("codex"))];
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![id.clone()],
+        });
+        rt.rule.spec.trigger = AutomationTrigger::Every {
+            interval_ms: 60_000,
+        };
+        rt.rule.spec.text = String::new();
+        rt.rule.spec.writer = Some(AutomationWriter {
+            goal: "Ship the importer".into(),
+        });
+        rt.rule.spec.max_fires = Some(5);
+        rt.rule.spec.stop_phrase = None;
+        assert!(rt.rule.spec.validate().is_ok());
+        let no_facts = HashMap::new();
+        step_rule(&mut rt, &live, &no_facts, 0, &mut Outbox::default());
+        let decide = |rt: &mut RuleRt, now: u64| {
+            let mut out = Outbox::default();
+            step_rule(rt, &live, &no_facts, now, &mut out);
+            out.fires.pop()
+        };
+        let finish = |rt: &mut RuleRt, job: &FireJob, outcome: FireOutcome| {
+            let mut out = Outbox::default();
+            {
+                let RuleRt { rule, targets, .. } = &mut *rt;
+                apply_outcome(rule, &mut targets[0], job, outcome, &mut out);
+            }
+            maybe_end(rt, &mut out);
+            out.events
+        };
+
+        let job = decide(&mut rt, 60_000).expect("due");
+        assert_eq!(job.text, "", "AI가 쓴다");
+        let ai = job.writer.as_ref().unwrap();
+        assert_eq!(
+            (
+                ai.goal.as_str(),
+                ai.agent.as_deref(),
+                ai.fires,
+                ai.max_fires
+            ),
+            ("Ship the importer", Some("codex"), 0, Some(5))
+        );
+        assert!(ai.sent.is_empty());
+        assert_eq!(
+            rt.targets[0].state(60_000, 0).reason_code.as_deref(),
+            Some(AI_WRITING)
+        );
+
+        // 받아 온 글을 보냈다 — 세고, 기록에 그 글을 남기고, 다음 부름에 주려고 기억한다.
+        let events = finish(
+            &mut rt,
+            &job,
+            FireOutcome {
+                written: Some("Write the parser".into()),
+                ..FireOutcome::of(Ok(()))
+            },
+        );
+        assert_eq!((rt.targets[0].fires, rt.targets[0].reason), (1, None));
+        assert_eq!(rt.targets[0].ai_sent, ["Write the parser"]);
+        assert!(events.iter().any(|e| e.change == AutomationChange::Fired
+            && e.text.as_deref() == Some("Write the parser")));
+
+        // 부르지 못했다 — 이유를 실패로 남기고, 쉬는 동안에도 그 이유를 보인다.
+        let job = decide(&mut rt, 120_000).expect("due");
+        assert_eq!(job.writer.as_ref().unwrap().sent, ["Write the parser"]);
+        let events = finish(
+            &mut rt,
+            &job,
+            FireOutcome {
+                detail: Some("HTTP 401 Unauthorized: bad key".into()),
+                ..FireOutcome::of(Err(AI_ERROR))
+            },
+        );
+        let failed = events
+            .iter()
+            .find(|e| e.change == AutomationChange::Failed)
+            .unwrap();
+        assert_eq!(failed.reason_code.as_deref(), Some(AI_ERROR));
+        assert_eq!(
+            failed.detail.as_deref(),
+            Some("HTTP 401 Unauthorized: bad key")
+        );
+        assert_eq!(failed.text, None, "보낼 글을 받지 못했다");
+        assert!(
+            decide(&mut rt, 121_000).is_none(),
+            "곧바로 다시 부르지 않는다"
+        );
+        let waiting = rt.targets[0].state(121_000, 0);
+        assert_eq!(waiting.reason_code.as_deref(), Some(AI_ERROR));
+        assert_eq!(
+            waiting.detail.as_deref(),
+            Some("HTTP 401 Unauthorized: bad key")
+        );
+        let retry_at = rt.targets[0].next_fire_mono.expect("retry time");
+
+        // 다시 부르는 동안에는 지난 실패를 싣지 않는다. HOLD면 멈추고 알린다.
+        let job = decide(&mut rt, retry_at).expect("retried");
+        assert_eq!(rt.targets[0].state(retry_at, 0).detail, None);
+        let events = finish(
+            &mut rt,
+            &job,
+            FireOutcome {
+                detail: Some("the agent asks which database to use".into()),
+                ..FireOutcome::of(Err(AI_HOLD))
+            },
+        );
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Paused);
+        let paused = events
+            .iter()
+            .find(|e| e.change == AutomationChange::Paused)
+            .unwrap();
+        assert_eq!(
+            (paused.reason_code.as_deref(), paused.detail.as_deref()),
+            (Some(AI_HOLD), Some("the agent asks which database to use"))
+        );
+        assert_eq!(
+            rt.targets[0].state(retry_at, 0).detail.as_deref(),
+            Some("the agent asks which database to use")
+        );
+        assert!(
+            decide(&mut rt, retry_at + 600_000).is_none(),
+            "재개 전에는 보내지 않는다"
+        );
+
+        // 재개하면 풀린다(지난 지시는 기억한 채). DONE이면 그 터미널을 끝내고 규칙을 마친다.
+        let resumed_at = retry_at + 600_000;
+        resume(&mut rt, resumed_at);
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Watching);
+        assert_eq!(rt.targets[0].state(resumed_at, 0).detail, None);
+        let job = decide(&mut rt, resumed_at + 60_000).expect("due after resume");
+        assert_eq!(job.writer.as_ref().unwrap().fires, 1);
+        let events = finish(
+            &mut rt,
+            &job,
+            FireOutcome {
+                detail: Some("all tests pass".into()),
+                ..FireOutcome::of(Err(AI_DONE))
+            },
+        );
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Done);
+        assert_eq!(rt.targets[0].fires, 1, "끝낸 것은 보낸 것이 아니다");
+        assert!(events
+            .iter()
+            .any(|e| e.change == AutomationChange::TargetDone
+                && e.reason_code.as_deref() == Some(AI_DONE)
+                && e.detail.as_deref() == Some("all tests pass")));
+        assert_eq!(rt.rule.status, AutomationStatus::Ended);
+        assert_eq!(rt.rule.ended_reason.as_deref(), Some("completed"));
+    }
+
+    /// 연결을 지운 뒤 도는 AI 규칙은 실패로 세고 쉬었다 다시 본다(끝내지 않는다).
+    #[test]
+    fn an_ai_writer_without_a_connection_waits_and_says_why() {
+        use term_contracts::automation::AutomationWriter;
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, None)];
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![id.clone()],
+        });
+        rt.rule.spec.trigger = AutomationTrigger::Every {
+            interval_ms: 60_000,
+        };
+        rt.rule.spec.text = String::new();
+        rt.rule.spec.writer = Some(AutomationWriter {
+            goal: "keep the build green".into(),
+        });
+        rt.rule.spec.stop_phrase = None;
+        let mut out = Outbox::default();
+        step_rule(&mut rt, &live, &HashMap::new(), 0, &mut out);
+        step_rule(&mut rt, &live, &HashMap::new(), 60_000, &mut out);
+        let job = out.fires.pop().expect("due");
+        assert_eq!(job.writer.as_ref().unwrap().agent, None);
+        let mut out = Outbox::default();
+        {
+            let RuleRt { rule, targets, .. } = &mut rt;
+            apply_outcome(
+                rule,
+                &mut targets[0],
+                &job,
+                FireOutcome::of(Err(AI_NOT_CONFIGURED)),
+                &mut out,
+            );
+        }
+        assert!(out
+            .events
+            .iter()
+            .any(|e| e.change == AutomationChange::Failed
+                && e.reason_code.as_deref() == Some(AI_NOT_CONFIGURED)));
+        step_rule(&mut rt, &live, &HashMap::new(), 61_000, &mut out);
+        assert_eq!(rt.targets[0].reason, Some(AI_NOT_CONFIGURED));
         assert_ne!(rt.targets[0].phase, AutomationTargetPhase::Done);
     }
 }

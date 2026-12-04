@@ -728,3 +728,71 @@
   background: var(--warn);
   color: #000;
 }
+
+/* AI 연결: 폼 안의 작은 상자(데몬에 하나 — 모든 "AI가 작성" 규칙이 쓴다). */
+.automation-ai {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.automation-ai-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  font-size: 12px;
+}
+
+.automation-ai-summary {
+  min-width: 0;
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+}
+
+.automation-ai-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.automation-ai-actions button {
+  font-size: 12px;
+}
+
+.automation-ai-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.automation-ai-note.ok {
+  color: var(--ok);
+}
+
+.automation-ai-note.fail {
+  color: var(--danger);
+}
+
+/* AI가 멈춘 이유·부르지 못한 원인 같은 풀어 쓴 한 줄(길면 줄이고 전체는 툴팁). */
+.automation-target-detail,
+.automation-history-detail {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-muted);
+  font-style: italic;
+}
+
+.automation-ai-actions button.danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}

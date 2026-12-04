@@ -126,11 +126,18 @@ pub struct OsCredentialStore {
 }
 impl OsCredentialStore {
     pub fn for_directory(root: &Path) -> io::Result<Self> {
+        Self::named("com.iyagi.connections", root)
+    }
+    /// 자동 입력 AI 연결의 키 — 데이터 폴더마다, 미션 연결과 다른 서비스 이름으로 둔다.
+    pub fn for_automation(root: &Path) -> io::Result<Self> {
+        Self::named("com.iyagi.automation", root)
+    }
+    fn named(prefix: &str, root: &Path) -> io::Result<Self> {
         let canonical = std::fs::canonicalize(root)
             .map_err(|_| invalid("connection directory is unavailable"))?;
         Ok(Self {
             service: format!(
-                "com.iyagi.connections.{:x}",
+                "{prefix}.{:x}",
                 Sha256::digest(canonical.to_string_lossy().as_bytes())
             ),
         })

@@ -315,6 +315,10 @@ pub mod methods {
     pub const AUTOMATION_LIST: &str = "automation.list";
     pub const AUTOMATION_UPDATE: &str = "automation.update";
     pub const AUTOMATION_DELETE: &str = "automation.delete";
+    pub const AUTOMATION_AI_GET: &str = "automation.ai.get";
+    pub const AUTOMATION_AI_SET: &str = "automation.ai.set";
+    pub const AUTOMATION_AI_CLEAR: &str = "automation.ai.clear";
+    pub const AUTOMATION_AI_TEST: &str = "automation.ai.test";
     pub const GATEWAY_STATUS: &str = "gateway.status";
     pub const GATEWAY_SET_POLICY: &str = "gateway.set_policy";
     pub const DAEMON_SHUTDOWN: &str = "daemon.shutdown";

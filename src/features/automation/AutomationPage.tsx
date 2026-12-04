@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent a
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import type { DaemonClient } from "../daemon/client";
+import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
@@ -32,6 +33,8 @@ import {
 import {
   AUTOMATION_AGENTS,
   AUTOMATION_LIMITS,
+  aiConnectionError,
+  aiHost,
   automationReasonText,
   changeKey,
   endTimeText,
@@ -57,7 +60,7 @@ import {
   type LiveTerminal,
   type TextMode,
 } from "./automationForm";
-import { useAutomationStore } from "./automationStore";
+import { isUnknownMethod, useAutomationStore } from "./automationStore";
 import "./automation.css";
 
 /** 화면이 떠 있는 동안 목록을 다시 읽는 주기. */
@@ -89,10 +92,31 @@ export type AutomationPageClient = Pick<
   | "automationList"
   | "automationUpdate"
   | "automationDelete"
+  | "automationAiGet"
+  | "automationAiSet"
+  | "automationAiClear"
+  | "automationAiTest"
   | "scheduleCreate"
   | "scheduleList"
   | "scheduleCancel"
 >;
+
+/** AI가 작성으로 바꿀 때 채우는 안전한 기본 최대 횟수(비어 있을 때만). */
+const AI_DEFAULT_MAX_FIRES = "20";
+
+/** 연결 주소 바로 고르기(OpenAI 호환 API). 로컬 서버는 키 없이 부른다. */
+const AI_URL_PRESETS: ReadonlyArray<readonly [string, string]> = [
+  ["OpenAI", "https://api.openai.com/v1"],
+  ["OpenRouter", "https://openrouter.ai/api/v1"],
+  ["Ollama", "http://localhost:11434/v1"],
+  ["LM Studio", "http://localhost:1234/v1"],
+];
+
+/** AI 연결을 읽은 상태(화면에서 "AI가 작성"을 처음 고를 때 읽는다). */
+type AiConnectionState =
+  | { status: "idle" | "loading" | "unsupported"; config: null }
+  | { status: "ready"; config: AutomationAiConfig | null }
+  | { status: "error"; config: null; error: string };
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -140,6 +164,42 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
     setForm((current) => ({ ...current, ...patch }));
     setError(null);
   }, []);
+  const [ai, setAi] = useState<AiConnectionState>({ status: "idle", config: null });
+  const wantsAi = form.textMode === "ai" && form.trigger !== "once";
+
+  // AI 연결은 "AI가 작성"을 고를 때 처음 읽는다(구 데몬은 모르는 메서드라고 답한다).
+  useEffect(() => {
+    if (!client || !wantsAi || ai.status !== "idle") return;
+    setAi({ status: "loading", config: null });
+    client.automationAiGet().then(
+      (result) => setAi({ status: "ready", config: result.config ?? null }),
+      (err: unknown) =>
+        setAi(
+          isUnknownMethod(err)
+            ? { status: "unsupported", config: null }
+            : { status: "error", config: null, error: messageOf(err) },
+        ),
+    );
+  }, [ai.status, client, wantsAi]);
+
+  // "AI가 작성"으로 바꾸면 맨 셸에 글이 들어가지 않게 AI CLI가 돌 때만, 횟수 상한이 없으면
+  // 안전한 기본값을 둔다(둘 다 폼에 보이고 고칠 수 있다).
+  const chooseTextMode = useCallback(
+    (mode: TextMode) => {
+      setForm((current) => ({
+        ...current,
+        textMode: mode,
+        ...(mode === "ai" && current.textMode !== "ai"
+          ? {
+              agentMode: current.agentMode === "any" ? "anyAi" : current.agentMode,
+              maxFires: current.maxFires.trim() === "" ? AI_DEFAULT_MAX_FIRES : current.maxFires,
+            }
+          : {}),
+      }));
+      setError(null);
+    },
+    [],
+  );
 
   // 화면을 열면 제목에 초점을 둔다 — 어느 화면인지 읽히고, 숨은 터미널에 입력이 가지 않는다.
   useEffect(() => headingRef.current?.focus(), []);
@@ -218,6 +278,16 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
       setError(t(errorKey));
       return;
     }
+    if (form.textMode === "ai") {
+      if (ai.status === "unsupported") {
+        setError(t("automation.ai.unsupported"));
+        return;
+      }
+      if (ai.status === "ready" && ai.config === null) {
+        setError(t("automation.error.aiConnection"));
+        return;
+      }
+    }
     setBusy(true);
     setError(null);
     try {
@@ -237,7 +307,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
     } finally {
       setBusy(false);
     }
-  }, [busy, client, form, live, resetForm, t]);
+  }, [ai, busy, client, form, live, resetForm, t]);
 
   const run = useCallback(
     async (work: (c: AutomationPageClient) => Promise<unknown>) => {
@@ -480,21 +550,40 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
             <legend>{t("automation.form.textMode")}</legend>
             {isOnce ? null : (
               <div className="automation-segmented" role="radiogroup" aria-label={t("automation.form.textMode")}>
-                {(["same", "steps"] as const satisfies readonly TextMode[]).map((mode) => (
+                {(["same", "steps", "ai"] as const satisfies readonly TextMode[]).map((mode) => (
                   <label key={mode} className={form.textMode === mode ? "selected" : undefined}>
                     <input
                       type="radio"
                       name="automation-text-mode"
                       value={mode}
                       checked={form.textMode === mode}
-                      onChange={() => update({ textMode: mode })}
+                      onChange={() => chooseTextMode(mode)}
                     />
                     {t(`automation.form.textMode.${mode}`)}
                   </label>
                 ))}
               </div>
             )}
-            {!isOnce && form.textMode === "steps" ? (
+            {wantsAi ? (
+              <>
+                <label className="automation-label" htmlFor="automation-goal">
+                  {t("automation.form.goal")}
+                </label>
+                <textarea
+                  id="automation-goal"
+                  rows={4}
+                  value={form.goal}
+                  placeholder={t("automation.form.goal.placeholder")}
+                  onChange={(event) => update({ goal: event.target.value })}
+                />
+                <small className="automation-hint">{t("automation.form.goal.hint")}</small>
+                <AiConnectionPanel
+                  client={client}
+                  state={ai}
+                  onConfig={(config) => setAi({ status: "ready", config })}
+                />
+              </>
+            ) : !isOnce && form.textMode === "steps" ? (
               <>
                 <StepsEditor steps={form.steps} onChange={(steps) => update({ steps })} />
                 <small className="automation-hint">{t("automation.form.steps.hint")}</small>
@@ -720,6 +809,8 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                     // 끝낼 시각이 지났으면 데몬이 다시 돌리지 않는다 — 편집으로 시각을 고친다.
                     (rule.spec.end_at_ms == null || rule.spec.end_at_ms > now)
                     && (rule.status === "paused"
+                      // 도는 규칙도 멈춘 터미널(직접 입력·AI가 사람을 부름)이 있으면 다시 돌린다.
+                      || (rule.status === "active" && rule.targets.some((target) => target.phase === "paused"))
                       || (rule.status === "ended"
                         && (rule.spec.target.kind === "all"
                           || rule.spec.target.session_ids.some((id) => live.some((l) => l.sessionId === id)))))
@@ -794,6 +885,234 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
         </section>
       </div>
     </main>
+  );
+}
+
+/**
+ * AI 작성기 연결(데몬에 하나 — 모든 "AI가 작성" 규칙이 쓴다): 주소·모델·키를 저장하고 짧게
+ * 불러 확인한다. 키는 OS 키체인에 들어가고 화면에 다시 보이지 않는다.
+ */
+function AiConnectionPanel(props: {
+  client: AutomationPageClient | null;
+  state: AiConnectionState;
+  onConfig: (config: AutomationAiConfig | null) => void;
+}): JSX.Element {
+  const { t } = useI18n();
+  const { client, state } = props;
+  const config = state.status === "ready" ? state.config : null;
+  const [editing, setEditing] = useState(false);
+  const [baseUrl, setBaseUrl] = useState("");
+  const [model, setModel] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [dropKey, setDropKey] = useState(false);
+  const [busy, setBusy] = useState<"save" | "test" | "clear" | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const showForm = state.status === "ready" && (editing || config === null);
+
+  useEffect(() => {
+    if (!confirmClear) return;
+    const timer = setTimeout(() => setConfirmClear(false), DELETE_CONFIRM_MS);
+    return () => clearTimeout(timer);
+  }, [confirmClear]);
+
+  const startEdit = () => {
+    setBaseUrl(config?.base_url ?? "");
+    setModel(config?.model ?? "");
+    setApiKey("");
+    setDropKey(false);
+    setNote(null);
+    setEditing(true);
+  };
+
+  const runTest = async () => {
+    if (!client) return;
+    setBusy("test");
+    setNote(null);
+    try {
+      const result = await client.automationAiTest();
+      const seconds = (result.elapsed_ms / 1_000).toFixed(1);
+      setNote(
+        result.ok
+          ? { ok: true, text: t("automation.ai.test.ok", { reply: result.message ?? "", seconds }) }
+          : { ok: false, text: t("automation.ai.test.failed", { message: result.message ?? "" }) },
+      );
+    } catch (err) {
+      setNote({ ok: false, text: t("automation.ai.test.failed", { message: messageOf(err) }) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const save = async () => {
+    if (!client || busy) return;
+    const key = apiKey.trim();
+    const params = {
+      base_url: baseUrl.trim(),
+      model: model.trim(),
+      // 비우면 저장된 키를 그대로 둔다. 지우기를 고르면 키 없이(로컬 서버).
+      api_key: dropKey ? "" : key !== "" ? key : null,
+    };
+    const problem = aiConnectionError(params);
+    if (problem) {
+      setNote({ ok: false, text: t(problem) });
+      return;
+    }
+    setBusy("save");
+    setNote(null);
+    try {
+      const result = await client.automationAiSet(params);
+      props.onConfig(result.config ?? null);
+      setEditing(false);
+      setApiKey("");
+    } catch (err) {
+      setNote({ ok: false, text: t("automation.error.request", { message: messageOf(err) }) });
+      setBusy(null);
+      return;
+    }
+    // 저장한 값으로 바로 불러 본다 — 주소·키·모델이 맞는지 그 자리에서 보인다.
+    await runTest();
+  };
+
+  const clear = async () => {
+    if (!client || busy) return;
+    if (!confirmClear) {
+      setConfirmClear(true);
+      return;
+    }
+    setConfirmClear(false);
+    setBusy("clear");
+    setNote(null);
+    try {
+      await client.automationAiClear();
+      props.onConfig(null);
+      setEditing(false);
+    } catch (err) {
+      setNote({ ok: false, text: t("automation.error.request", { message: messageOf(err) }) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="automation-ai" role="group" aria-label={t("automation.ai.title")}>
+      <div className="automation-ai-head">
+        <strong>{t("automation.ai.title")}</strong>
+        {state.status === "ready" && config !== null && !showForm ? (
+          <span className="automation-ai-summary">
+            {t("automation.ai.summary", {
+              model: config.model,
+              host: aiHost(config.base_url),
+              key: t(config.has_key ? "automation.ai.keySaved" : "automation.ai.keyNone"),
+            })}
+          </span>
+        ) : null}
+      </div>
+      {state.status === "loading" || state.status === "idle" ? (
+        <small className="automation-hint">{t("automation.ai.loading")}</small>
+      ) : null}
+      {state.status === "unsupported" ? (
+        <p className="automation-error" role="alert">
+          {t("automation.ai.unsupported")}
+        </p>
+      ) : null}
+      {state.status === "error" ? (
+        <p className="automation-error" role="alert">
+          {t("automation.error.request", { message: state.error })}
+        </p>
+      ) : null}
+      {showForm ? (
+        <>
+          {config === null ? <small className="automation-hint">{t("automation.ai.needed")}</small> : null}
+          <label className="automation-label" htmlFor="automation-ai-url">
+            {t("automation.ai.url")}
+          </label>
+          <input
+            id="automation-ai-url"
+            value={baseUrl}
+            maxLength={AUTOMATION_LIMITS.AI_URL_MAX_BYTES}
+            placeholder={t("automation.ai.url.placeholder")}
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(event) => setBaseUrl(event.target.value)}
+          />
+          <div className="automation-presets" role="group" aria-label={t("automation.ai.url")}>
+            {AI_URL_PRESETS.map(([label, url]) => (
+              <button key={label} type="button" onClick={() => setBaseUrl(url)}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <label className="automation-label" htmlFor="automation-ai-model">
+            {t("automation.ai.model")}
+          </label>
+          <input
+            id="automation-ai-model"
+            value={model}
+            maxLength={AUTOMATION_LIMITS.AI_MODEL_MAX_BYTES}
+            placeholder={t("automation.ai.model.placeholder")}
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(event) => setModel(event.target.value)}
+          />
+          <label className="automation-label" htmlFor="automation-ai-key">
+            {t("automation.ai.key")}
+          </label>
+          <input
+            id="automation-ai-key"
+            type="password"
+            value={apiKey}
+            maxLength={AUTOMATION_LIMITS.AI_KEY_MAX_BYTES}
+            placeholder={t(config?.has_key ? "automation.ai.key.keep" : "automation.ai.key.placeholder")}
+            disabled={dropKey}
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(event) => setApiKey(event.target.value)}
+          />
+          {config?.has_key ? (
+            <label className="automation-check">
+              <input type="checkbox" checked={dropKey} onChange={(event) => setDropKey(event.target.checked)} />
+              {t("automation.ai.key.drop")}
+            </label>
+          ) : null}
+          <small className="automation-hint">{t("automation.ai.privacy")}</small>
+          <div className="automation-ai-actions">
+            {config !== null ? (
+              <button type="button" disabled={busy !== null} onClick={() => setEditing(false)}>
+                {t("automation.form.cancel")}
+              </button>
+            ) : null}
+            <button type="button" className="primary" disabled={busy !== null || !client} onClick={() => void save()}>
+              {busy === "save" ? t("automation.ai.saving") : t("automation.ai.save")}
+            </button>
+          </div>
+        </>
+      ) : null}
+      {state.status === "ready" && config !== null && !showForm ? (
+        <div className="automation-ai-actions">
+          <button type="button" disabled={busy !== null || !client} onClick={() => void runTest()}>
+            {busy === "test" ? t("automation.ai.testing") : t("automation.ai.test")}
+          </button>
+          <button type="button" disabled={busy !== null} onClick={startEdit}>
+            {t("automation.ai.edit")}
+          </button>
+          <button
+            type="button"
+            className={confirmClear ? "danger" : undefined}
+            disabled={busy !== null || !client}
+            onClick={() => void clear()}
+          >
+            {confirmClear ? t("automation.ai.clearConfirm") : t("automation.ai.clear")}
+          </button>
+        </div>
+      ) : null}
+      {busy === "test" && showForm ? <small className="automation-hint">{t("automation.ai.testing")}</small> : null}
+      {note ? (
+        <p className={note.ok ? "automation-ai-note ok" : "automation-ai-note fail"} role={note.ok ? "status" : "alert"}>
+          {note.text}
+        </p>
+      ) : null}
+    </div>
   );
 }
 
@@ -941,6 +1260,11 @@ function RuleCard(props: {
               {t("automation.list.fireNow")}
             </button>
           ) : null}
+          {rule.status === "active" && props.canResume ? (
+            <button type="button" title={t("automation.list.resumePausedHint")} onClick={props.onResume}>
+              {t("automation.list.resume")}
+            </button>
+          ) : null}
           {rule.status === "active" ? (
             <button type="button" onClick={props.onPause}>
               {t("automation.list.pause")}
@@ -966,7 +1290,7 @@ function RuleCard(props: {
         {meta.join(" · ")}
         <span className="automation-rule-text">
           <code>{outgoingPreview(spec, t)}</code>
-          {spec.submit && (spec.text !== "" || spec.steps != null) ? " ⏎" : null}
+          {spec.submit && (spec.text !== "" || spec.steps != null || spec.writer != null) ? " ⏎" : null}
         </span>
       </div>
       {rule.status === "ended" ? (
@@ -1093,6 +1417,11 @@ function TargetRow(props: {
         {t(`automation.phase.${state.phase}`)}
         {reason ? ` · ${reason}` : ""}
       </span>
+      {state.detail ? (
+        <span className="automation-target-detail" title={state.detail}>
+          {state.detail}
+        </span>
+      ) : null}
       <span className="automation-target-fires">
         {props.steps != null
           ? t("automation.list.stepProgress", { done: Math.min(state.fires, props.steps), total: props.steps })
@@ -1161,6 +1490,11 @@ function HistoryRow(props: {
       ) : null}
       {entry.session_id ? <span className="automation-history-target">{props.labelFor(entry.session_id)}</span> : null}
       {reason ? <span className="automation-history-reason">{reason}</span> : null}
+      {entry.detail ? (
+        <span className="automation-history-detail" title={entry.detail}>
+          {entry.detail}
+        </span>
+      ) : null}
     </li>
   );
 }

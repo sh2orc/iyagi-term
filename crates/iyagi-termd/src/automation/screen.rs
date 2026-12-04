@@ -21,6 +21,9 @@ use super::keys::{KeyState, LineEffect};
 pub(crate) const SCREEN_TAIL_MAX: usize = 4 * 1024;
 /// 엔진이 아직 훑지 않은 새 글자의 상한 — 넘치면 오래된 쪽을 버린다.
 pub(crate) const FRESH_MAX: usize = 64 * 1024;
+/// AI가 다음 지시를 쓸 때 주는 최근 출력의 상한(입력해도 비우지 않는다) — 넘치면
+/// 오래된 쪽을 버린다.
+pub(crate) const CONTEXT_MAX: usize = 48 * 1024;
 /// 경계에 걸친 문구를 잡기 위해 지난 훑기에서 남겨 두는 끝부분.
 pub(crate) const CARRY_MAX: usize = 256;
 /// 한 청크에서 해석하는 최대 바이트(뒤쪽만) — 대량 출력에서도 비용이 유계다.
@@ -276,6 +279,8 @@ pub(crate) struct SessionWatch {
     screen: String,
     /// 엔진이 아직 훑지 않은 새 글자.
     fresh: String,
+    /// 최근에 보인 글자(AI가 다음 지시를 쓸 때의 문맥 — 입력해도 비우지 않는다).
+    context: String,
     /// 지난 훑기의 끝부분.
     carry: String,
     /// 화면을 바꾼 마지막 출력.
@@ -369,6 +374,7 @@ impl SessionWatch {
             stripper: Stripper::default(),
             screen: String::new(),
             fresh: String::new(),
+            context: String::new(),
             carry: String::new(),
             last_output_ms: None,
             size: None,
@@ -441,7 +447,14 @@ impl SessionWatch {
             self.last_output_ms = Some(now_ms);
             self.fresh.push_str(&text);
             trim_front(&mut self.fresh, FRESH_MAX);
+            self.context.push_str(&text);
+            trim_front(&mut self.context, CONTEXT_MAX);
         }
+    }
+
+    /// 최근에 보인 글자(제어 시퀀스를 걷어 낸 근사 — 오래된 것이 앞).
+    pub(crate) fn context(&self) -> &str {
+        &self.context
     }
 
     /// 크기 기록. 세션의 첫 기록(처음 크기)과 같은 크기로의 기록은 앱의

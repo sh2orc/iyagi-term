@@ -15,7 +15,9 @@
 //!   고른다)나 비밀번호 입력처럼 보이면 보내지 않고 `held`로 알린다. 사용자가
 //!   방금 입력 중이었거나 입력하다 만 줄이 남아 있어도 보내지 않는다.
 //! * 텍스트·문구는 사용자가 직접 입력한 값이다 — 상한을 넘으면 잘라 쓰지 않고
-//!   통째로 거절한다.
+//!   통째로 거절한다. 보낼 글을 AI가 쓰는 규칙(`writer`)은 사용자가 맡긴 목표와
+//!   터미널의 최근 출력을 사용자가 정한 AI 연결(OpenAI 호환 API)에 보내 그때그때
+//!   받은 지시를 입력한다.
 //! * 시각은 unix epoch ms(`u64`)로만 다닌다. 로컬 시각 해석은 UI 몫이다.
 
 use serde::{Deserialize, Serialize};
@@ -59,6 +61,18 @@ pub enum AutomationTrigger {
     AgentDone,
 }
 
+/// 보낼 글을 AI가 그때그때 쓴다: 조건이 찰 때마다 AI 연결([`AutomationAiConfig`] —
+/// OpenAI 호환 chat completions API)에 목표와 그 터미널의 최근 출력을 보내 받은 다음
+/// 지시를 입력한다. AI는 지시 대신 `DONE`(목표를 이뤘다 — 그 터미널에서는 끝난다,
+/// `ai-done`)이나 `HOLD`(사람이 봐야 한다 — 그 터미널에서 멈춘다, `ai-hold`)로 답할
+/// 수 있다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationWriter {
+    /// AI에게 맡기는 목표·지침(사용자가 쓴 글).
+    pub goal: String,
+}
+
 /// 사용자가 맡기는 규칙 정의(저장되는 부분).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -80,6 +94,10 @@ pub struct AutomationSpec {
     /// 되풀이한다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<String>>,
+    /// 보낼 글을 AI가 쓴다([`AutomationWriter`]). 쓰면 `text`는 비우고 `steps`는 두지
+    /// 않는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<AutomationWriter>,
     /// 텍스트 뒤에 Enter를 누른다.
     pub submit: bool,
     /// 출력에 이 문구가 나타나면 그 터미널에서는 끝낸다(ASCII 대소문자 무시).
@@ -145,9 +163,13 @@ pub struct AutomationTargetState {
     pub next_fire_at_ms: Option<u64>,
     /// held·paused·done의 이유(`approval-pending`·`secret-prompt`·
     /// `unsent-input`·`user-typing`·`agent-missing`·`guard-suspended`·
-    /// `user-input`·`stop-phrase`·`max-fires`·`session-exited`).
+    /// `user-input`·`stop-phrase`·`max-fires`·`session-exited`·`ai-done`·`ai-hold`·
+    /// `ai-error` …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
+    /// 이유를 풀어 쓴 한 줄(AI 호출이 실패한 원인 등 — 상한 [`limits::DETAIL_MAX`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// 규칙 한 건(정의 + 상태 + 대상별 진행 상황).
@@ -206,6 +228,9 @@ pub struct AutomationChangedPayload {
     /// 보낸(또는 보내려던) 텍스트 — 알림 표시용(상한 [`limits::EVENT_TEXT_MAX`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// 이유를 풀어 쓴 한 줄(AI 호출이 실패한 원인 등 — 상한 [`limits::DETAIL_MAX`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub at_ms: u64,
 }
 
@@ -274,6 +299,92 @@ pub struct AutomationDeleteResult {
     pub deleted: bool,
 }
 
+/// 자동 입력이 다음 지시를 쓸 때 부르는 AI 연결 — OpenAI 호환 chat completions API
+/// 하나(데몬에 하나만 둔다). 키는 데몬이 OS 자격 증명 저장소에 두고 다시 내주지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationAiConfig {
+    /// API 기본 주소(예: `https://api.openai.com/v1`) — 여기에 `/chat/completions`를
+    /// 붙여 부른다.
+    pub base_url: String,
+    /// 모델 id(예: `gpt-4o-mini`).
+    pub model: String,
+    /// 키가 저장되어 있다(키 없이 부르는 로컬 서버면 false).
+    pub has_key: bool,
+}
+
+/// `automation.ai.get`·`automation.ai.set`·`automation.ai.clear` result. 설정이 없으면
+/// `config`가 없다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationAiConfigResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<AutomationAiConfig>,
+}
+
+/// `automation.ai.set` params. `api_key`를 주면 바꾸고(빈 문자열이면 지운다 — 키 없이
+/// 부르는 로컬 서버), 주지 않으면 저장된 키를 그대로 둔다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationAiSetParams {
+    pub base_url: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+}
+
+/// `automation.ai.test` result: 저장된 설정으로 짧게 불러 본 결과.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationAiTestResult {
+    pub ok: bool,
+    /// 실패한 원인, 또는 성공했을 때 AI가 돌려준 짧은 답(사람이 읽는 한 줄).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// 걸린 시간(ms).
+    pub elapsed_ms: u64,
+}
+
+impl AutomationAiSetParams {
+    /// 검증: 주소는 http(s)로 시작하고 공백·제어 문자가 없다. 모델은 비어 있지 않다.
+    pub fn validate(&self) -> Result<(), SpecError> {
+        use limits::*;
+        let url = self.base_url.trim();
+        if url.len() > AI_URL_MAX_BYTES {
+            return Err("the API address exceeds 512 bytes");
+        }
+        let lower = url.to_ascii_lowercase();
+        let rest = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"));
+        if rest.is_none_or(str::is_empty) {
+            return Err("the API address must start with http:// or https://");
+        }
+        if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("the API address must not contain spaces or control characters");
+        }
+        let model = self.model.trim();
+        if model.is_empty() {
+            return Err("the model is empty");
+        }
+        if model.len() > AI_MODEL_MAX_BYTES {
+            return Err("the model exceeds 200 bytes");
+        }
+        if model.chars().any(char::is_control) {
+            return Err("the model must not contain control characters");
+        }
+        if let Some(key) = &self.api_key {
+            if key.len() > AI_KEY_MAX_BYTES {
+                return Err("the API key exceeds 4096 bytes");
+            }
+            if key.chars().any(char::is_control) {
+                return Err("the API key must not contain control characters");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 필드 상한·정책. 데몬과 UI가 같은 값을 쓴다.
 pub mod limits {
     /// 보낼 텍스트 상한(PTY 입력 청크 4 KiB에서 붙여넣기 괄호·변환 여유를 뺐다).
@@ -310,6 +421,14 @@ pub mod limits {
     pub const HISTORY_RETAINED: usize = 100;
     /// 이벤트·기록에 싣는 텍스트 상한(바이트, 문자 경계에서 자른다).
     pub const EVENT_TEXT_MAX: usize = 200;
+    /// 이유를 풀어 쓴 한 줄의 상한(바이트, 문자 경계에서 자른다).
+    pub const DETAIL_MAX: usize = 300;
+    /// AI에게 맡기는 목표 상한.
+    pub const GOAL_MAX_BYTES: usize = 4_000;
+    /// AI 연결의 주소·모델·키 상한.
+    pub const AI_URL_MAX_BYTES: usize = 512;
+    pub const AI_MODEL_MAX_BYTES: usize = 200;
+    pub const AI_KEY_MAX_BYTES: usize = 4_096;
 }
 
 /// 계약 검증 실패(사람이 읽는 영어 한 줄 — RPC 오류 메시지로 간다).
@@ -380,6 +499,20 @@ impl AutomationSpec {
                 return Err("steps exceed 24000 bytes in total");
             }
         }
+        if let Some(writer) = &self.writer {
+            if !self.text.is_empty() || self.steps.is_some() {
+                return Err("use either a text, steps or an AI writer");
+            }
+            if writer.goal.trim().is_empty() {
+                return Err("the AI goal is empty");
+            }
+            if writer.goal.len() > GOAL_MAX_BYTES {
+                return Err("the AI goal exceeds 4000 bytes");
+            }
+            if writer.goal.contains('\0') {
+                return Err("the AI goal must not contain NUL");
+            }
+        }
         match &self.trigger {
             AutomationTrigger::Every { interval_ms } => {
                 if !(MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(interval_ms) {
@@ -410,7 +543,7 @@ impl AutomationSpec {
         if self.text.contains('\0') {
             return Err("text must not contain NUL");
         }
-        if self.text.is_empty() && self.steps.is_none() && !self.submit {
+        if self.text.is_empty() && self.steps.is_none() && self.writer.is_none() && !self.submit {
             return Err("text is empty and Enter is off — nothing to send");
         }
         if let Some(stop) = &self.stop_phrase {
@@ -493,7 +626,15 @@ pub fn find_ignore_ascii_case(haystack: &[u8], needle: &[u8], from: usize) -> Op
 
 /// 이벤트·기록용으로 텍스트를 문자 경계에서 자른다(상한 바이트, 자르면 "…").
 pub fn clip_for_event(text: &str) -> String {
-    let max = limits::EVENT_TEXT_MAX;
+    clip_to(text, limits::EVENT_TEXT_MAX)
+}
+
+/// 이유를 풀어 쓴 한 줄을 문자 경계에서 자른다(상한 [`limits::DETAIL_MAX`], 자르면 "…").
+pub fn clip_detail(text: &str) -> String {
+    clip_to(text, limits::DETAIL_MAX)
+}
+
+fn clip_to(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }
@@ -518,6 +659,7 @@ mod tests {
             trigger,
             text: text.into(),
             steps: None,
+            writer: None,
             submit: true,
             stop_phrase: None,
             max_fires: None,
@@ -601,6 +743,121 @@ mod tests {
         stop.steps = Some(vec!["print ALL DONE".into()]);
         stop.stop_phrase = Some("all done".into());
         assert!(stop.validate().unwrap_err().contains("stop phrase"));
+    }
+
+    #[test]
+    fn an_ai_writer_replaces_the_text_and_needs_a_goal() {
+        let mut s = spec(AutomationTrigger::AgentDone, "");
+        s.writer = Some(AutomationWriter {
+            goal: "Finish the parser and make the tests pass".into(),
+        });
+        assert!(s.validate().is_ok());
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(
+            json.contains(r#""writer":{"goal":"Finish the parser"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<AutomationSpec>(&json).unwrap(), s);
+        // 보낼 글이 없어도(AI가 쓴다) Enter를 끈 규칙이 된다.
+        s.submit = false;
+        assert!(s.validate().is_ok());
+
+        let invalid = |edit: &dyn Fn(&mut AutomationSpec)| {
+            let mut s = spec(AutomationTrigger::AgentDone, "");
+            s.writer = Some(AutomationWriter {
+                goal: "Keep going".into(),
+            });
+            edit(&mut s);
+            s.validate().unwrap_err()
+        };
+        assert_eq!(
+            invalid(&|s| s.text = "continue".into()),
+            "use either a text, steps or an AI writer"
+        );
+        assert_eq!(
+            invalid(&|s| s.steps = Some(vec!["one".into()])),
+            "use either a text, steps or an AI writer"
+        );
+        assert_eq!(
+            invalid(&|s| s.writer.as_mut().unwrap().goal = "  \n ".into()),
+            "the AI goal is empty"
+        );
+        assert_eq!(
+            invalid(&|s| s.writer.as_mut().unwrap().goal = "x".repeat(4_001)),
+            "the AI goal exceeds 4000 bytes"
+        );
+        assert_eq!(
+            invalid(&|s| s.writer.as_mut().unwrap().goal = "a\0b".into()),
+            "the AI goal must not contain NUL"
+        );
+    }
+
+    #[test]
+    fn ai_connection_settings_are_checked_before_they_are_saved() {
+        let params = |base_url: &str, model: &str, api_key: Option<&str>| AutomationAiSetParams {
+            base_url: base_url.into(),
+            model: model.into(),
+            api_key: api_key.map(str::to_string),
+        };
+        assert!(
+            params("https://api.openai.com/v1", "gpt-4o-mini", Some("sk-x"))
+                .validate()
+                .is_ok()
+        );
+        assert!(params("http://127.0.0.1:11434/v1", "llama3", None)
+            .validate()
+            .is_ok());
+        assert!(params(" HTTPS://example.com/v1 ", " m ", Some(""))
+            .validate()
+            .is_ok());
+        let error = |p: AutomationAiSetParams| p.validate().unwrap_err();
+        assert_eq!(
+            error(params("ftp://example.com", "m", None)),
+            "the API address must start with http:// or https://"
+        );
+        assert_eq!(
+            error(params("https://", "m", None)),
+            "the API address must start with http:// or https://"
+        );
+        assert_eq!(
+            error(params("https://exa mple.com", "m", None)),
+            "the API address must not contain spaces or control characters"
+        );
+        assert_eq!(
+            error(params(&format!("https://{}", "a".repeat(512)), "m", None)),
+            "the API address exceeds 512 bytes"
+        );
+        assert_eq!(
+            error(params("https://example.com", "  ", None)),
+            "the model is empty"
+        );
+        assert_eq!(
+            error(params("https://example.com", "m\nx", None)),
+            "the model must not contain control characters"
+        );
+        assert_eq!(
+            error(params("https://example.com", "m", Some("sk-\n"))),
+            "the API key must not contain control characters"
+        );
+        assert_eq!(
+            error(params("https://example.com", "m", Some(&"k".repeat(4_097)))),
+            "the API key exceeds 4096 bytes"
+        );
+        // 키는 응답에 실리지 않는다 — 결과 타입에는 키 필드가 없다.
+        let result = AutomationAiConfigResult {
+            config: Some(AutomationAiConfig {
+                base_url: "https://api.openai.com/v1".into(),
+                model: "gpt-4o-mini".into(),
+                has_key: true,
+            }),
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(!json.contains("api_key"), "{json}");
+        assert!(
+            serde_json::to_string(&AutomationAiConfigResult { config: None })
+                .unwrap()
+                .eq("{}")
+        );
     }
 
     #[test]

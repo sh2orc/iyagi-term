@@ -6,6 +6,7 @@ mod common;
 use common::open;
 use term_contracts::automation::{
     AutomationRule, AutomationSpec, AutomationStatus, AutomationTarget, AutomationTrigger,
+    AutomationWriter,
 };
 use term_contracts::ids::{AutomationId, SessionId};
 
@@ -21,6 +22,7 @@ fn rule(created_at_ms: u64, status: AutomationStatus) -> AutomationRule {
             trigger: AutomationTrigger::Idle { quiet_ms: 600_000 },
             text: "continue".into(),
             steps: None,
+            writer: None,
             submit: true,
             stop_phrase: Some("ALL DONE".into()),
             max_fires: Some(20),
@@ -75,6 +77,14 @@ fn update_overwrites_and_delete_reports_presence() {
         interval_ms: 60_000,
     };
     r.spec.text = "git pull".into();
+    assert!(storage.update_automation_rule(r.clone()).unwrap());
+    assert_eq!(storage.list_automation_rules().unwrap(), vec![r.clone()]);
+
+    // AI가 쓰는 규칙도 그 목표째 돌아온다.
+    r.spec.text = String::new();
+    r.spec.writer = Some(AutomationWriter {
+        goal: "CSV 가져오기를 끝까지 만든다".into(),
+    });
     assert!(storage.update_automation_rule(r.clone()).unwrap());
     assert_eq!(storage.list_automation_rules().unwrap(), vec![r.clone()]);
 

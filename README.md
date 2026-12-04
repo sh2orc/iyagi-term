@@ -337,6 +337,13 @@ level, where the work actually runs:
   seconds upward, and when Claude Code reports its usage limit used up it sends after the reset.
   Instead of repeating one text, “Steps in order” sends a list (plan → implement → test …) one
   step per turn, and a step that could not be written is retried shortly rather than skipped.
+  With “AI writes it” the text comes from an AI: write a goal and connect an OpenAI-compatible
+  API (address, model and key — OpenAI, OpenRouter, Ollama, LM Studio and the like), and each
+  send passes the goal and the terminal's recent output (up to about 12,000 characters) to that
+  API and types the instruction it returns. When the AI answers that the goal is met, that
+  terminal is done; when it answers that you should look (a question, an approval menu, a risky
+  step), the terminal pauses and you are told. The key stays in the OS keychain and is never
+  shown again; note that terminal output is sent to that API.
   With an unchanged-turn limit, it stops and tells you when that many turns in a row leave the
   AI CLI's Git repository without a new commit or a changed file (it looks only at file names,
   sizes and modification times, never contents). An end time (say 7 AM) stops an overnight rule

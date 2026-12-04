@@ -42,10 +42,12 @@ pub use agent_session::{
 };
 pub use auto_continue::{AutoContinuePayload, AutoContinueState};
 pub use automation::{
-    AutomationAction, AutomationChange, AutomationChangedPayload, AutomationCreateParams,
+    AutomationAction, AutomationAiConfig, AutomationAiConfigResult, AutomationAiSetParams,
+    AutomationAiTestResult, AutomationChange, AutomationChangedPayload, AutomationCreateParams,
     AutomationDeleteParams, AutomationDeleteResult, AutomationListResult, AutomationRule,
     AutomationRuleResult, AutomationSpec, AutomationStatus, AutomationTarget,
     AutomationTargetPhase, AutomationTargetState, AutomationTrigger, AutomationUpdateParams,
+    AutomationWriter,
 };
 pub use error::{ErrorCode, RpcError};
 pub use ids::{

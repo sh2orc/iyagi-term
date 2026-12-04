@@ -5,6 +5,8 @@
 //! method must be in the allowlist (transport-owned `hello` and data-only
 //! `session.ack` excluded), and tokens are never logged or echoed.
 
+use std::time::Duration;
+
 use serde_json::Value;
 use tauri::ipc::Channel;
 use tauri::State;
@@ -16,7 +18,7 @@ use term_contracts::mission::rpc::methods as mission_methods;
 use term_contracts::rpc::{methods, HelloResult, RpcRequest};
 use term_contracts::session::SessionAck;
 
-use super::connection::BridgeError;
+use super::connection::{BridgeError, RPC_TIMEOUT};
 use super::shell_profiles::{self, ShellProfilesError};
 use super::state::BridgeState;
 use super::system::{self, CliCandidate};
@@ -58,6 +60,10 @@ pub fn is_allowed_method(method: &str) -> bool {
             | methods::AUTOMATION_LIST
             | methods::AUTOMATION_UPDATE
             | methods::AUTOMATION_DELETE
+            | methods::AUTOMATION_AI_GET
+            | methods::AUTOMATION_AI_SET
+            | methods::AUTOMATION_AI_CLEAR
+            | methods::AUTOMATION_AI_TEST
             | methods::RETENTION_SET_LIMIT
             | methods::DAEMON_SHUTDOWN
             | mission_methods::MISSION_CREATE
@@ -146,8 +152,21 @@ pub async fn bridge_open_data(state: State<'_, BridgeState>) -> Result<(), RpcEr
     inner.open_data().await.map_err(BridgeError::into_rpc)
 }
 
-/// One RPC over the control connection: id-matched response, 5 s timeout →
-/// `DAEMON_UNAVAILABLE` (retryable). Holds no lock while awaiting.
+/// How long one RPC may take. Most answer at once; the AI writer's connection
+/// calls wait on the OS credential store (which can ask the user) or on the
+/// external API itself (`automation.ai.test` gives up after 30 s daemon-side),
+/// so a 5 s limit would report a healthy daemon as gone and reconnect.
+fn rpc_timeout(method: &str) -> Duration {
+    match method {
+        methods::AUTOMATION_AI_TEST => Duration::from_secs(50),
+        methods::AUTOMATION_AI_SET | methods::AUTOMATION_AI_CLEAR => Duration::from_secs(60),
+        _ => RPC_TIMEOUT,
+    }
+}
+
+/// One RPC over the control connection: id-matched response, 5 s timeout
+/// (longer for the few calls `rpc_timeout` names) → `DAEMON_UNAVAILABLE`
+/// (retryable). Holds no lock while awaiting.
 #[tauri::command]
 pub async fn bridge_rpc(
     state: State<'_, BridgeState>,
@@ -165,7 +184,10 @@ pub async fn bridge_rpc(
             .control()
             .ok_or_else(|| RpcError::new(ErrorCode::DaemonUnavailable, "bridge is not connected"))?
     };
-    let result = match conn.call(&id, &method, params).await {
+    let result = match conn
+        .call_with_timeout(&id, &method, params, rpc_timeout(&method))
+        .await
+    {
         Ok(result) => result,
         // O1/future error codes travel verbatim to the webview (the mission
         // client parses `details` off them — 01 §7).
@@ -613,6 +635,11 @@ mod tests {
         assert!(is_allowed_method("automation.list"));
         assert!(is_allowed_method("automation.update"));
         assert!(is_allowed_method("automation.delete"));
+        // ... and the AI writer's connection (address, model, key, test call).
+        assert!(is_allowed_method("automation.ai.get"));
+        assert!(is_allowed_method("automation.ai.set"));
+        assert!(is_allowed_method("automation.ai.clear"));
+        assert!(is_allowed_method("automation.ai.test"));
         // Reports come from the hook CLI's own connection, never the UI.
         assert!(!is_allowed_method(methods::AGENT_SESSION_REPORT));
         // O1 mission surface (O04): the UI drives missions through the same

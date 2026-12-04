@@ -154,6 +154,36 @@ describe("startAutomationSync", () => {
     }
   });
 
+  it("AI가 사람을 불러 멈추거나 부르지 못하면 그 이유를 이유 문구 뒤에 붙여 알린다", async () => {
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      h.emit({
+        change: "paused",
+        reason_code: "ai-hold",
+        detail: "the agent asks which database to use",
+        session_id: "sess-1",
+        name: "driver",
+      });
+      await settle();
+      const reason = `${t("automation.reason.ai-hold")}: the agent asks which database to use`;
+      expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.paused", { rule: "driver", reason }));
+      expect(useNotificationStore.getState().items[0]).toMatchObject({ title: "driver", detail: reason });
+
+      h.emit({ change: "failed", reason_code: "ai-error", detail: "HTTP 401 Unauthorized", name: "driver" });
+      await settle();
+      expect(useWorkbenchStore.getState().toast).toBe(
+        t("automation.toast.failed", {
+          rule: "driver",
+          reason: `${t("automation.reason.ai-error")}: HTTP 401 Unauthorized`,
+        }),
+      );
+    } finally {
+      stop();
+    }
+  });
+
   it("곧 풀리는 보류(직접 입력 중)는 알리지 않는다", async () => {
     const h = harness();
     const stop = startAutomationSync(h.client);

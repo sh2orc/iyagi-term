@@ -7,6 +7,8 @@ import { t } from "../../i18n";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationSpec } from "../../generated/AutomationSpec";
 import {
+  aiConnectionError,
+  aiHost,
   automationReasonText,
   automationSpecError,
   containsIgnoreAsciiCase,
@@ -159,6 +161,38 @@ describe("표시 문구", () => {
     expect(endTimeText(new Date(2026, 11, 4, 7, 0).getTime(), now)).toBe("12/4 07:00");
   });
 
+  it("AI 작성기: 텍스트·단계와 함께 쓰지 않고, 목표가 있어야 하며, Enter를 꺼도 보낼 것이 있다", () => {
+    const writer = { goal: "Ship the importer" };
+    expect(automationSpecError(spec({ text: "", writer }))).toBeNull();
+    expect(automationSpecError(spec({ text: "", writer, submit: false }))).toBeNull();
+    expect(automationSpecError(spec({ text: "continue", writer }))).toBe("automation.error.writerMixed");
+    expect(automationSpecError(spec({ text: "", steps: ["a"], writer }))).toBe("automation.error.writerMixed");
+    expect(automationSpecError(spec({ text: "", writer: { goal: " \n " } }))).toBe("automation.error.goal");
+    expect(automationSpecError(spec({ text: "", writer: { goal: "가".repeat(1_334) } }))).toBe("automation.error.goal");
+    expect(automationSpecError(spec({ text: "", writer: { goal: "a\0b" } }))).toBe("automation.error.goal");
+    // 목록에는 목표 첫 줄(40자)을 보인다.
+    expect(outgoingPreview(spec({ text: "", writer: { goal: "\nShip the importer\nthen docs" } }), t)).toBe(
+      t("automation.list.aiGoal", { goal: "Ship the importer" }),
+    );
+  });
+
+  it("AI 연결 값: 데몬과 같은 규칙으로 먼저 짚는다", () => {
+    const ok = { base_url: " https://api.openai.com/v1 ", model: " gpt-4o-mini ", api_key: null };
+    expect(aiConnectionError(ok)).toBeNull();
+    expect(aiConnectionError({ ...ok, base_url: "http://localhost:11434/v1" })).toBeNull();
+    expect(aiConnectionError({ ...ok, base_url: "api.openai.com/v1" })).toBe("automation.ai.error.url");
+    expect(aiConnectionError({ ...ok, base_url: "https://" })).toBe("automation.ai.error.url");
+    expect(aiConnectionError({ ...ok, base_url: "https://api.openai.com /v1" })).toBe("automation.ai.error.url");
+    expect(aiConnectionError({ ...ok, base_url: `https://${"a".repeat(512)}` })).toBe("automation.ai.error.url");
+    expect(aiConnectionError({ ...ok, model: "  " })).toBe("automation.ai.error.model");
+    expect(aiConnectionError({ ...ok, model: "m\u0007" })).toBe("automation.ai.error.model");
+    expect(aiConnectionError({ ...ok, api_key: "sk-\nleak" })).toBe("automation.ai.error.key");
+    expect(aiConnectionError({ ...ok, api_key: "" })).toBeNull();
+    expect(aiHost("https://api.openai.com/v1")).toBe("api.openai.com");
+    expect(aiHost("http://localhost:11434/v1")).toBe("localhost:11434");
+    expect(aiHost("not a url")).toBe("not a url");
+  });
+
   it("이름이 없으면 조건 → 텍스트로 부른다", () => {
     expect(ruleTitle(spec({ name: "  nudge  " }), t)).toBe("nudge");
     expect(ruleTitle(spec(), t)).toContain("continue");
@@ -182,6 +216,11 @@ describe("표시 문구", () => {
       "steps-done",
       "no-progress",
       "end-time",
+      "ai-writing",
+      "ai-error",
+      "ai-hold",
+      "ai-done",
+      "ai-not-configured",
     ]) {
       expect(automationReasonText(code, t)).toBe(t(`automation.reason.${code}`));
       expect(t(`automation.reason.${code}`)).not.toBe(`automation.reason.${code}`);

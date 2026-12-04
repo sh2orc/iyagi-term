@@ -5,6 +5,40 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md).
 
+## 0.1.18 — 2026-12-04
+
+A fix for auto input's “when the response ends” trigger in Claude Code: in a session that had
+not saved a conversation yet — just started, or right after `/clear` — it did not fire after the
+first response.
+
+### Fixes
+
+- **“When the response ends” works from a new Claude Code session.** IYAGI read Claude Code's
+  working/idle status only once the session had saved a conversation, so a session that was just
+  started or cleared with `/clear` showed no turn signal and missed the end of its first
+  response. The status is now read from the start; only the conversation ID used for resuming
+  still waits until the conversation is saved.
+- **No text typed into an empty session.** A rule created while a brand-new session sits at its
+  prompt waits for the first response to end instead of typing right away: there is nothing to
+  continue yet. A session that already has a conversation and is waiting at the prompt still gets
+  the text right away.
+- A new Claude Code session's working/idle indicator in the pane now follows Claude Code's own
+  status instead of guessing from output, and under memory pressure the resource guard counts its
+  first response as work in progress, freezing idle terminals before it.
+
+### Upgrading
+
+- The fix is in the daemon. When Settings › General offers a restart for the 0.1.18 daemon, press
+  **Restart**. Restarting ends open terminals; agent conversations can be resumed from each pane.
+- From 0.1.14, also follow “Upgrading from 0.1.14” under 0.1.16 below.
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.18_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_aarch64.dmg) | `eda0b4cfc02b98fc40bed9bba761b5ebe65627b9c235a2089fba14e7dbadb390` |
+
+The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+Windows installers for 0.1.18 have not been built yet; the 0.1.15 ones remain on that release.
+
 ## 0.1.17 — 2026-12-04
 
 A fix for scheduled sends into AI CLIs: a command scheduled into Claude Code or Codex was typed

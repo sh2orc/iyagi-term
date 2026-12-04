@@ -26,10 +26,10 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.17](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.17)** (2026-12-04) —
-예약 명령과 자동 입력이 이제 Claude Code·Codex에서 입력 칸에 남지 않고 제출됩니다. macOS용이며
-Windows는 [0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15)에 머뭅니다.
-[새로운 점](#0117의-새로운-점)을 참고하세요.
+**최신: [0.1.18](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18)** (2026-12-04) —
+자동 입력의 "응답이 끝나면"이 이제 막 띄웠거나 `/clear` 한 Claude Code 세션에서도 동작합니다.
+macOS용이며 Windows는 [0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15)에
+머뭅니다. [새로운 점](#0118의-새로운-점)을 참고하세요.
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -42,17 +42,17 @@ Windows는 [0.1.15](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.15)�
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.17_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.17/IYAGI.Term_0.1.17_aarch64.dmg) | 18 MB | `27ff6ac4bdd853e2c5af3cc77b37461ca7e1dcd8bea65f28ad0e0c7433cbbf7f` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.18_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_aarch64.dmg) | 18 MB | `eda0b4cfc02b98fc40bed9bba761b5ebe65627b9c235a2089fba14e7dbadb390` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.15_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64-setup.exe) | 12 MB | `de904eebc0148b8b295dbca386fd83c8cbadd70c4e3fca8230bb7364dbb9b17e` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.15_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64_en-US.msi) | 16 MB | `e7b09f3fdd015582deccfe5485df71dd7cc9318915f451ebc804fa3cbbe8c475` |
 
-0.1.16·0.1.17의 Windows 설치 파일은 아직 빌드하지 않아, 위 Windows 버튼과 표는 0.1.15를 가리킵니다.
+0.1.16~0.1.18의 Windows 설치 파일은 아직 빌드하지 않아, 위 Windows 버튼과 표는 0.1.15를 가리킵니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.17_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.18_aarch64.dmg
 ```
 
 ```powershell
@@ -104,6 +104,13 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 있습니다. 0.1.2까지는 DMG를 저장소의 `releases/`에 커밋했지만, 이제는 릴리스 첨부 파일로만
 배포합니다.
 </details>
+
+## 0.1.18의 새로운 점
+
+- **"응답이 끝나면"이 새 Claude Code 세션에서도 동작합니다.** 아직 대화가 저장되지 않은 세션(막
+  띄웠거나 `/clear` 직후)에서 첫 응답의 끝을 놓쳐 아무것도 입력하지 않던 문제를 고쳤습니다.
+  이제 처음부터 알아채며, 막 띄운 세션에는 바로 입력하지 않고 첫 응답이 끝나기를 기다립니다.
+- **업그레이드.** 설정 › 일반에서 데몬을 재시작하세요. 전체 노트: [RELEASE.md](RELEASE.md).
 
 ## 0.1.17의 새로운 점
 
@@ -519,7 +526,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.17**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.18**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 

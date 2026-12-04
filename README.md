@@ -29,15 +29,14 @@ Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-
 
 **Latest: [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20)** (2026-12-05) —
 Terminal glyphs no longer go blank after sleep, scheduled commands list in pages, and auto input
-history is kept in the app database. macOS only; Windows is on
-[0.1.18](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18).
+history is kept in the app database. For macOS and Windows.
 See [what's new](#whats-new-in-0120).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
     <img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download IYAGI Terminal for macOS (Apple Silicon)">
   </a>
-  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18">
+  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20">
     <img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20x64-0078D4?style=for-the-badge" alt="Download IYAGI Terminal for Windows (x64)">
   </a>
 </p>
@@ -45,11 +44,8 @@ See [what's new](#whats-new-in-0120).
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.20_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_aarch64.dmg) | 18 MB | `9d5cc7545291563760578733e970a5a89eb7a397847ac07c6338ba0428378c2a` |
-| Windows · x64 (setup) | [`IYAGI.Term_0.1.18_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64-setup.exe) | 12 MB | `cc18f81f5f4eaafd7214440453849bc772511bf0bfbad531d15b0e0fab4f554d` |
-| Windows · x64 (MSI) | [`IYAGI.Term_0.1.18_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64_en-US.msi) | 16 MB | `8928477bc6e2d9bfe6976f3e5075a74293ee14606f38686dd8e520d4223ad585` |
-
-The Windows installers for 0.1.20 have not been built yet, so the Windows button and rows above
-point to 0.1.18.
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.20_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64-setup.exe) | 12 MB | `d6649858489d60737e84c8c1d1548b5a3c1a2c1f8f5a38a4bfee544984235f53` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.20_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64_en-US.msi) | 16 MB | `6addc32eae800ae8eed553fb52dac2b49d7bae39d59273cbfbec49ca74cf99f0` |
 
 Check the download before opening it:
 
@@ -60,7 +56,7 @@ shasum -a 256 ~/Downloads/IYAGI.Term_0.1.20_aarch64.dmg
 
 ```powershell
 # Windows
-Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.18_x64-setup.exe" -Algorithm SHA256
+Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.20_x64-setup.exe" -Algorithm SHA256
 ```
 
 The result must match the hash above, the hash in [RELEASE.md](RELEASE.md) and the digest
@@ -74,7 +70,7 @@ The Windows installers and the programs inside them are **not code-signed**. Sma
 the two installers, not both. The daemon needs the Microsoft Visual C++ 2015–2022 Redistributable
 (x64), and the app uses the WebView2 runtime.
 
-They were built on a Windows machine from the unmodified `v0.1.18` tag. The memory resource guard
+They were built on a Windows machine from the unmodified `v0.1.20` tag. The memory resource guard
 does not act on Windows yet (no per-process suspend or kernel memory-pressure signal). The
 installers and the app window have not been tested.
 </details>

@@ -43,12 +43,16 @@ moves into the app's database and the rule form gets clearer.
   press **Restart**. Restarting ends open terminals; agent conversations can be resumed from each
   pane.
 - The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
-- The Windows installers for 0.1.20 have not been built yet. The latest Windows installers are
-  still 0.1.18.
+- The Windows installers were built on a Windows machine from the unmodified `v0.1.20` tag. They
+  are not code-signed, so SmartScreen may warn; check the hash first and use one installer, not
+  both. The memory resource guard does not act on Windows yet, and the installers and the app
+  window have not been tested.
 
 | Platform | File | SHA-256 |
 |---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.20_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_aarch64.dmg) | `9d5cc7545291563760578733e970a5a89eb7a397847ac07c6338ba0428378c2a` |
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.20_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64-setup.exe) | `d6649858489d60737e84c8c1d1548b5a3c1a2c1f8f5a38a4bfee544984235f53` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.20_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64_en-US.msi) | `6addc32eae800ae8eed553fb52dac2b49d7bae39d59273cbfbec49ca74cf99f0` |
 
 ## 0.1.19 — 2026-12-04
 

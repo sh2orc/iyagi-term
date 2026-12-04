@@ -1589,6 +1589,7 @@ pub fn finalize_session(state: Arc<DaemonState>, workload_id: WorkloadId, info: 
     crate::scheduled_commands::skip_pending_for_session(&state, &info.session_id);
     // 자동 continue 감시도 같이 걷는다 — 세션이 없으면 무장의 의미가 없다.
     crate::auto_continue::forget_session(&info.session_id);
+    crate::automation::forget_session(&info.session_id);
     let Some(entry_arc) = state.workload_entry(&workload_id) else {
         // 워크로드가 이미 보관 링에서 밀려났어도(런치 실패 뒤 다른 64개가
         // 먼저 종료한 경우) 세션 쪽 마무리는 해야 한다 — 그러지 않으면
@@ -2491,6 +2492,7 @@ mod env_identity_tests {
 mod launch_check_tests {
     use super::*;
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn argv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
     }

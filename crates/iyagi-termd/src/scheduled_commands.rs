@@ -15,19 +15,16 @@ use term_contracts::ids::{SessionId, WorkloadId};
 use term_contracts::rpc::RpcEventKind;
 use term_contracts::schedule::limits;
 use term_contracts::schedule::{ScheduleOutcome, ScheduledCommand, ScheduledCommandStatus};
-use term_pty::actor::{ActorError, InputReply, SessionActorHandle};
-use term_pty::input::{InputOutcome, InputQueueError};
+use term_pty::actor::SessionActorHandle;
 
+use crate::automation::TypeError;
 use crate::state::DaemonState;
 
 /// 만료 확인 주기. 자동 제출은 텍스트 기록 뒤 별도의 대기를 더하며,
 /// 여러 예약이 동시에 만료되거나 PTY가 막히면 더 늦어질 수 있다.
 const TICK: Duration = Duration::from_millis(500);
-/// 텍스트와 Enter 사이 여유: 대화형 CLI의 빠른 붙여넣기 판정이 끝날 시간.
-/// Enter까지 하나의 큐 항목으로 묶어 그 사이 다른 입력이 섞이지 않게 한다.
-const SUBMIT_DELAY: Duration = Duration::from_millis(500);
-/// Enter 전 대기 시간을 포함한 PTY 쓰기 완료 대기.
-const WRITE_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// 사람이 입력 중일 때 미루는 간격.
+const TYPING_DEFER_MS: u64 = 2_000;
 
 /// 벽시계 unix epoch ms. 예약 시각은 사용자가 고른 "몇 시" 그 자체라
 /// 단조 시계(`DaemonState::now_ms`, 기동 후 경과)가 아니라 벽시계로 다룬다
@@ -102,35 +99,54 @@ fn fire_one(state: Arc<DaemonState>, record: ScheduledCommand) {
             Some("session-gone"),
         );
     };
-    // 시도마다 새 input_id: actor의 멱등 dedup이 이전 시도를 재생하면
-    // 안 되기 때문이다(실패한 시도는 dedup 자리를 돌려놓지만, 타임아웃된
-    // 시도는 완료될 수 있어 재생 위험이 있다).
-    let input_id = format!("sched-{}-a{}", record.schedule_id, record.attempts);
-    match write_automated_command(&actor, &input_id, &record.command) {
-        Ok(reply) => {
-            crate::model_watch::note_input(state.now_ms(), &session.workload_id);
-            if write_confirmed(reply) {
-                finish(&state, &record, ScheduledCommandStatus::Fired, None);
-            } else {
-                // 큐의 입력이 나중에 반영될 수 있다. 다시 보내지 않고 결과를
-                // 확인할 수 없다고 알려 중복 전송을 피한다.
-                finish(
-                    &state,
-                    &record,
-                    ScheduledCommandStatus::Failed,
-                    Some("delivery-unconfirmed"),
-                );
-            }
-        }
-        Err(error) => match classify_write_error(&error) {
-            FailureKind::Retryable => retry_or_fail(&state, &record),
-            FailureKind::Fatal => finish(
+    // 자동 입력 안전장치(automation): 화면이 승인 메뉴·비밀 입력 칸이거나, AI
+    // CLI가 사람의 확인을 기다린다고 알리거나, 사람이 치다 만 줄이 있으면 보내지
+    // 않는다(Enter가 기본 선택지를 고르거나 명령이 비밀번호로 제출된다). 사람이
+    // 막 치는 중이거나 다른 쓰기가 방금 쳤으면 잠깐 미룬다. 살핌과 "치기 시작함"
+    // 표시는 한 번에 한다 — 다른 쓰기와 한 줄에 섞이지 않게.
+    let attempt = match crate::automation::claim_injection(&state, &record.session_id, true) {
+        Ok(attempt) => attempt,
+        Err("user-typing" | "cooldown") => return defer(&state, &record),
+        Err(reason) => {
+            return finish(
                 &state,
                 &record,
-                ScheduledCommandStatus::Failed,
-                Some("write-failed"),
-            ),
-        },
+                ScheduledCommandStatus::Skipped,
+                Some(reason),
+            );
+        }
+    };
+    // 자동 입력 규칙과 같은 쓰기다: 명령을 먼저 쓰고, 앱이 받아 다시 그린 뒤 Enter를
+    // 따로 친다. 한 덩이로 쓰면 AI CLI(Claude Code·Codex …)가 붙여넣기로 받아 Enter를
+    // 줄바꿈으로 삼키고 명령은 입력 칸에 남는다. 명령 끝의 줄바꿈은 그 Enter다.
+    let command = record.command.trim_end_matches(['\r', '\n']);
+    match crate::automation::type_text(&state, &actor, &record.session_id, attempt, command, true) {
+        Ok(()) => {
+            crate::model_watch::note_input(state.now_ms(), &session.workload_id);
+            finish(&state, &record, ScheduledCommandStatus::Fired, None);
+        }
+        // 아무것도 닿지 않았다 — 잠시 뒤 다시 한다.
+        Err(TypeError::Blocked) => retry_or_fail(&state, &record),
+        // 쓰지 못했거나 명령만 입력 줄에 남겼다. 다시 치면 그 아래에 쌓이므로 다시
+        // 하지 않는다.
+        Err(error) => finish(
+            &state,
+            &record,
+            ScheduledCommandStatus::Failed,
+            Some(error.reason()),
+        ),
+    }
+}
+
+/// 사람이 막 입력하는 중이라 잠깐 미룬다(시도 횟수 상한과 무관하게 — 쓰기를
+/// 시도한 것이 아니다). 미루는 동안에도 pending이라 취소할 수 있다.
+fn defer(state: &DaemonState, record: &ScheduledCommand) {
+    let next = wall_now_ms() + TYPING_DEFER_MS;
+    if let Err(error) = state
+        .storage
+        .reschedule_scheduled_attempt(&record.schedule_id, next)
+    {
+        tracing::warn!(%error, "scheduled-command defer failed");
     }
 }
 
@@ -148,44 +164,6 @@ pub(crate) fn actor_for(
             .actor
             .clone()
     })
-}
-
-/// 공유 자동 입력 경로. 마지막 CR은 text와 별도로 전송하되 큐에서는
-/// 같은 작업으로 보관해 다른 입력이 그 사이에 끼어들지 않는다.
-pub(crate) fn write_automated_command(
-    actor: &SessionActorHandle,
-    input_id: &str,
-    command: &str,
-) -> Result<InputReply, ActorError> {
-    let mut data = command_bytes(command);
-    data.pop(); // command_bytes always ends with the submit CR.
-    actor.write_input_then_enter_await(input_id, &data, SUBMIT_DELAY, WRITE_TIMEOUT)
-}
-
-pub(crate) fn write_confirmed(reply: InputReply) -> bool {
-    matches!(
-        reply,
-        InputReply::Written { .. }
-            | InputReply::Replayed {
-                outcome: InputOutcome::Accepted(_)
-            }
-    )
-}
-
-/// 쓰기 실패의 재시도 가능성 분류. 재시도 대상은 "아무것도 writer에 닿지
-/// 않은" 실패뿐이다 — 큐가 꽉 찼거나(try_enqueue 거부) PTY가 너무 오래
-/// 멈춰 있어 새 입력을 거부당한 경우.
-fn classify_write_error(error: &ActorError) -> FailureKind {
-    match error {
-        ActorError::Input(InputQueueError::QueueFull { .. }) => FailureKind::Retryable,
-        ActorError::InputStalled { .. } => FailureKind::Retryable,
-        _ => FailureKind::Fatal,
-    }
-}
-
-enum FailureKind {
-    Retryable,
-    Fatal,
 }
 
 /// 재시도: 시도 상한 안이면 2초 뒤에 다시 만료시키고, 못 하면 실패 확정.
@@ -280,75 +258,5 @@ pub fn skip_pending_for_session(state: &DaemonState, session_id: &SessionId) {
             Some("session-exited"),
             now,
         );
-    }
-}
-
-/// PTY에 보낼 최종 바이트: 줄바꿈은 `\r`로 바꾸고 실행 Enter를 보장한다
-/// (터미널의 Enter == CR). `preparePaste`의 `\n`→`\r` 변환과 같은 규칙.
-/// auto_continue 모듈도 같은 변환을 쓴다.
-pub(crate) fn command_bytes(command: &str) -> Vec<u8> {
-    let mut data: Vec<u8> = command
-        .replace("\r\n", "\r")
-        .replace('\n', "\r")
-        .into_bytes();
-    if data.last() != Some(&b'\r') {
-        data.push(b'\r');
-    }
-    data
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn command_bytes_normalizes_newlines_and_guarantees_enter() {
-        assert_eq!(command_bytes("ls -la"), b"ls -la\r".to_vec());
-        assert_eq!(command_bytes("echo hi\n"), b"echo hi\r".to_vec());
-        // 이미 Enter로 끝나면 하나만 둔다.
-        assert_eq!(command_bytes("echo hi\r"), b"echo hi\r".to_vec());
-        // CRLF·LF 혼합은 모두 CR로.
-        assert_eq!(command_bytes("a\r\nb\nc"), b"a\rb\rc\r".to_vec());
-    }
-
-    #[test]
-    fn command_bytes_stays_under_the_input_chunk_cap() {
-        let longest = "x".repeat(limits::COMMAND_MAX_BYTES);
-        assert!(command_bytes(&longest).len() <= 4_096);
-    }
-
-    #[test]
-    fn queued_or_unknown_writes_are_not_reported_as_confirmed() {
-        assert!(write_confirmed(InputReply::Written { bytes: 8 }));
-        assert!(write_confirmed(InputReply::Replayed {
-            outcome: InputOutcome::Accepted(8)
-        }));
-        assert!(!write_confirmed(InputReply::Queued { bytes: 8 }));
-        assert!(!write_confirmed(InputReply::Replayed {
-            outcome: InputOutcome::InFlight
-        }));
-        assert!(!write_confirmed(InputReply::Replayed {
-            outcome: InputOutcome::Unknown
-        }));
-    }
-
-    #[test]
-    fn queue_full_and_stalled_are_retryable_everything_else_is_fatal() {
-        assert!(matches!(
-            classify_write_error(&ActorError::Input(InputQueueError::QueueFull {
-                used: 1,
-                max: 2
-            })),
-            FailureKind::Retryable
-        ));
-        assert!(matches!(
-            classify_write_error(&ActorError::InputStalled { blocked_ms: 1 }),
-            FailureKind::Retryable
-        ));
-        // 종료 중인 큐 등 다른 입력 오류는 재전송하지 않는다.
-        assert!(matches!(
-            classify_write_error(&ActorError::Input(InputQueueError::ShuttingDown)),
-            FailureKind::Fatal
-        ));
     }
 }

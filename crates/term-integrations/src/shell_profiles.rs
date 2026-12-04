@@ -89,6 +89,14 @@ const PROBE_OUTPUT_CAP: u64 = 8 * 1024;
 /// 받아들이지 않을 값을 스크립트에 박지 않는다.
 pub const DEFAULT_MAIN_MODEL: &str = ZAI_CLAUDE_MAIN_MODELS[0];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShellProfileTarget {
+    Zsh,
+    PowerShell,
+    Pwsh,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ShellProfilesError {
     #[error("home directory not found")]
@@ -129,7 +137,7 @@ impl ShellProfilesError {
 pub struct Conflict {
     /// `ccd` 또는 `ccg`.
     pub name: String,
-    /// 발견된 파일 경로. 동적 탐지 결과는 `DYNAMIC_SOURCE`(`(zsh)`).
+    /// 발견된 파일 경로. 동적 탐지 결과는 `(zsh)`·`(powershell)`·`(pwsh)`.
     pub file: String,
     /// 1부터 세는 줄 번호. 동적 탐지 결과는 0(줄을 모른다).
     pub line: usize,
@@ -143,9 +151,14 @@ pub struct Conflict {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellProfilesStatus {
+    /// 현재 보여 주는 설치 대상.
+    pub target: ShellProfileTarget,
+    /// 이 기기에서 선택할 수 있는 대상.
+    pub available_targets: Vec<ShellProfileTarget>,
     /// 이 환경에서 설치할 수 있는가(아래 `reason`이 비어 있는가).
     pub supported: bool,
     /// 설치 불가 사유: `windows` | `no_home` | `shell_not_zsh` |
+    /// `shell_not_powershell` | `profile_path_unavailable` |
     /// `daemon_binary_missing`. 가능하면 `None`.
     pub reason: Option<&'static str>,
     /// 로그인 셸(`$SHELL`). 값이 없으면 `None`.
@@ -180,6 +193,7 @@ pub struct ShellProfilesStatus {
 struct Probe {
     shell: Option<String>,
     allow_dynamic: bool,
+    windows: bool,
 }
 
 impl Probe {
@@ -187,6 +201,7 @@ impl Probe {
         Self {
             shell: login_shell(),
             allow_dynamic: true,
+            windows: cfg!(windows),
         }
     }
 
@@ -195,6 +210,7 @@ impl Probe {
         Self {
             shell: Some("/bin/zsh".to_string()),
             allow_dynamic: false,
+            windows: false,
         }
     }
 }
@@ -729,7 +745,7 @@ fn status_with(
     let up_to_date = current_block.as_deref() == Some(block.as_str())
         && script_on_disk.as_deref() == Some(script_text.as_str());
 
-    let reason = if cfg!(windows) {
+    let reason = if probe.windows {
         // zsh 프로필은 unix 전용이다(WSL 안쪽은 이 앱이 건드리는 홈이 아니다).
         Some("windows")
     } else if home.is_none() {
@@ -773,6 +789,8 @@ fn status_with(
     };
 
     ShellProfilesStatus {
+        target: ShellProfileTarget::Zsh,
+        available_targets: vec![ShellProfileTarget::Zsh],
         supported: reason.is_none(),
         reason,
         shell: probe.shell.clone(),
@@ -1022,6 +1040,7 @@ mod tests {
         data.join("iyagi-termd")
     }
 
+    #[cfg(unix)]
     fn apply_as(home: &Path, data: &Path, model: &str, probe: &Probe) -> Applied {
         apply_with(home, data, Some(&bin_of(data)), model, false, probe)
     }
@@ -1037,6 +1056,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn remove_as(home: &Path, data: &Path, probe: &Probe) -> Applied {
         remove_with(home, data, Some(&bin_of(data)), DEFAULT_MAIN_MODEL, probe)
     }
@@ -1301,6 +1321,7 @@ mod tests {
         let bash = Probe {
             shell: Some("/bin/bash".to_string()),
             allow_dynamic: false,
+            windows: false,
         };
         let st = status_with(
             Some(home.path()),
@@ -1430,6 +1451,7 @@ mod tests {
         let bash = Probe {
             shell: Some("/bin/bash".to_string()),
             allow_dynamic: false,
+            windows: false,
         };
         let error = apply_as(home.path(), data.path(), DEFAULT_MAIN_MODEL, &bash)
             .expect_err("non-zsh logins cannot install");
@@ -1447,6 +1469,7 @@ mod tests {
         let bash = Probe {
             shell: Some("/bin/bash".to_string()),
             allow_dynamic: false,
+            windows: false,
         };
         let removed = remove_as(home.path(), data.path(), &bash).unwrap();
         assert!(!removed.supported);

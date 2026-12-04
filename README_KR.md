@@ -26,28 +26,55 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.14](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.14)** (2026-11-24) —
-Z.ai 주 모델로 GLM-5.4를 고를 수 있고, 다른 Z.ai 모델 id도 직접 입력할 수 있습니다.
-[새로운 점](#0114의-새로운-점)을 참고하세요.
+**최신: [0.1.19](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.19)** (2026-12-04) —
+자동 입력이 목표를 받아 OpenAI 호환 API로 다음 지시를 AI가 직접 쓰게 할 수 있습니다. macOS용이며
+Windows는 [0.1.18](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18)입니다.
+[새로운 점](#0119의-새로운-점)을 참고하세요.
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
     <img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="IYAGI Terminal macOS(Apple Silicon) 다운로드">
   </a>
+  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18">
+    <img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20x64-0078D4?style=for-the-badge" alt="IYAGI Terminal Windows(x64) 다운로드">
+  </a>
 </p>
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.14_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_aarch64.dmg) | 18 MB | `79a733f1432cc9b1b8d83f73dbe880f7f4e8830abd5cf53158745d3e940b41e2` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.19_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.19/IYAGI.Term_0.1.19_aarch64.dmg) | 18 MB | `4576072d525beef5c7cc66a5429b7b40112bad15d44f9615ab790ea367fcabdd` |
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.18_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64-setup.exe) | 12 MB | `cc18f81f5f4eaafd7214440453849bc772511bf0bfbad531d15b0e0fab4f554d` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.18_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64_en-US.msi) | 16 MB | `8928477bc6e2d9bfe6976f3e5075a74293ee14606f38686dd8e520d4223ad585` |
+
+0.1.19의 Windows 설치 파일은 아직 빌드하지 않아, 위 Windows 버튼과 표는 0.1.18을 가리킵니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.14_aarch64.dmg
+# macOS
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.19_aarch64.dmg
+```
+
+```powershell
+# Windows
+Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.18_x64-setup.exe" -Algorithm SHA256
 ```
 
 결과가 위 해시, [RELEASE.md](RELEASE.md)의 해시, 릴리스 페이지에서 GitHub가 첨부 파일 옆에 보여
 주는 digest와 모두 같아야 합니다.
+
+<details>
+<summary>Windows: 서명 없는 설치 파일과 요구 사항</summary>
+
+Windows 설치 파일과 그 안의 실행 파일은 **코드 서명이 없습니다**. SmartScreen이 "Windows의 PC
+보호" 창을 띄울 수 있으며, 해시를 확인한 뒤 **추가 정보 › 실행**을 선택하세요. 두 설치 파일 중
+하나만 사용하세요. 데몬에는 Microsoft Visual C++ 2015–2022 재배포 패키지(x64)가 필요하고, 앱은
+WebView2 런타임을 사용합니다.
+
+수정하지 않은 `v0.1.18` 태그로 Windows PC에서 빌드했습니다. 메모리 자원 가드는 Windows에서 아직
+동작하지 않습니다(프로세스 일시 정지와 커널 메모리 압력 신호 없음). 설치 파일과 앱 화면은
+테스트하지 않았습니다.
+</details>
 
 <details>
 <summary>macOS 서명과 신뢰</summary>
@@ -56,14 +83,14 @@ shasum -a 256 ~/Downloads/IYAGI.Term_0.1.14_aarch64.dmg
 스테이플했습니다. 그래서 Gatekeeper 경고 없이 열립니다 — `spctl`은 `source=Notarized Developer ID`로
 판정합니다.
 
-설치 파일은 아직 CI가 아니라 릴리스용 Mac에서 빌드·공증합니다. 릴리스를 만드는 절차와 릴리스
+macOS 설치 파일은 아직 CI가 아니라 릴리스용 Mac에서 빌드·공증합니다. 릴리스를 만드는 절차와 릴리스
 무결성 로드맵은 [releases/README.md](releases/README.md)를 참고하세요.
 </details>
 
 <details>
 <summary>다른 플랫폼과 소스 빌드</summary>
 
-지금은 macOS(Apple Silicon) 설치 파일만 배포합니다. CI([.github/workflows/ci.yml](.github/workflows/ci.yml))는
+macOS(Apple Silicon)와 Windows(x64) 설치 파일을 배포합니다. CI([.github/workflows/ci.yml](.github/workflows/ci.yml))는
 Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 만듭니다.
 
 소스에서 직접 빌드: `npm ci && npm run tauri build` ([개발](#개발) 참고).
@@ -76,6 +103,45 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 있습니다. 0.1.2까지는 DMG를 저장소의 `releases/`에 커밋했지만, 이제는 릴리스 첨부 파일로만
 배포합니다.
 </details>
+
+## 0.1.19의 새로운 점
+
+- **자동 입력: 'AI가 작성'.** 규칙에 목표를 적고 OpenAI 호환 API(주소·모델·키 — OpenAI, OpenRouter,
+  Ollama, LM Studio 등)를 연결하면, 조건이 찰 때마다 AI가 그 터미널의 최근 출력을 보고 다음 지시를
+  씁니다. 목표를 이루면 그 터미널을 끝내고, 사람이 봐야 하면 멈추고 이유를 알립니다. 키는 OS
+  키체인에 두며, 터미널 출력이 그 API로 나간다는 점에 유의하세요.
+- **업그레이드.** 설정 › 일반에서 데몬을 재시작하세요. 전체 노트: [RELEASE.md](RELEASE.md).
+
+## 0.1.18의 새로운 점
+
+- **"응답이 끝나면"이 새 Claude Code 세션에서도 동작합니다.** 아직 대화가 저장되지 않은 세션(막
+  띄웠거나 `/clear` 직후)에서 첫 응답의 끝을 놓쳐 아무것도 입력하지 않던 문제를 고쳤습니다.
+  이제 처음부터 알아채며, 막 띄운 세션에는 바로 입력하지 않고 첫 응답이 끝나기를 기다립니다.
+- **업그레이드.** 설정 › 일반에서 데몬을 재시작하세요. 전체 노트: [RELEASE.md](RELEASE.md).
+
+## 0.1.17의 새로운 점
+
+- **예약 명령이 AI CLI에서 제출됩니다.** Claude Code·Codex에 예약한 명령이 입력만 되고 제출되지
+  않은 채, 다음 자동 입력이 그 아래에 또 입력되던 문제를 고쳤습니다. 이제 자동으로 보내는 입력은
+  글자를 먼저 치고 터미널에 그 글자가 보인 뒤 Enter를 따로 누르며, 제출되지 않은 글자 아래에는 더
+  치지 않고 기다립니다.
+- **업그레이드.** 설정 › 일반에서 데몬을 재시작하세요. 전체 노트: [RELEASE.md](RELEASE.md).
+
+## 0.1.16의 새로운 점
+
+- **자동 입력.** 새 화면(상단 바 버튼, 메뉴 막대, pane 우클릭 메뉴, 커맨드 팔레트)에서 규칙을
+  만들면 AI CLI가 응답을 마칠 때, N분마다, 출력이 멈출 때, 어떤 문구가 나올 때 고른 터미널에
+  텍스트를 입력하고 Enter를 누릅니다. 여러 단계를 차례대로 보내거나, 멈춤 문구·최대 횟수·변경 없는
+  차례·끝낼 시각에서 멈추게 할 수 있고, **지금 보내기**로 한 번 바로 보냅니다. 승인 메뉴, 비밀번호
+  입력 칸, 치다 만 입력이 보이거나 AI CLI가 답을 기다리면 보내지 않고 이유를 알려 줍니다.
+- **정한 시각에 한 번 보내기**도 같은 화면으로 옮겼고 같은 안전장치를 따릅니다.
+- **업그레이드.** 설정 › 일반에서 데몬을 재시작하세요. Codex는 설정 › 연동에서 hook을 다시
+  적용해 `Stop`을 더해야 합니다. 전체 노트: [RELEASE.md](RELEASE.md).
+
+## 0.1.15의 새로운 점
+
+Windows 설치 파일만 갱신했고 macOS는 아직 0.1.14입니다. 기능 변경은 없습니다. 소스는 0.1.14에
+Windows 빌드 수정, lint 정리, CI의 GitHub 호스티드 러너 이전을 더한 것입니다.
 
 ## 0.1.14의 새로운 점
 
@@ -186,7 +252,8 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 
 ## 빠른 시작
 
-1. DMG를 열고 **IYAGI Term**을 응용 프로그램(Applications) 폴더로 끌어 놓습니다.
+1. macOS는 DMG를 열고 **IYAGI Term**을 응용 프로그램(Applications) 폴더로 끌어 놓고, Windows는
+   설치 파일을 실행합니다. 아래 단축키는 macOS 기준이며 Windows는 [기능](#기능)을 참고하세요.
 2. 어느 pane에서든 평소처럼 `claude`·`codex`·`opencode`를 실행합니다. IYAGI가 프로세스로 감지해
    pane 헤더에 에이전트·모델·작업 중/응답 대기 상태를 보여 줍니다.
 3. `Cmd+D` / `Cmd+Shift+D`로 분할합니다. `Cmd+Shift+P`로 커맨드 팔레트, `Cmd+,`로 설정,
@@ -216,7 +283,8 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 - **메모리는 자원 가드가 다룹니다.** 호스트 메모리에 압력이 있을 때 프로세스 트리의 메모리가
   한도를 계속 넘는 터미널을 일시 정지합니다. 치명적 압력(가용 1 GiB 미만, 또는 커널이 위기를
   알릴 때)에서는 포커스 없는 최대 소비자부터 정지하고, 메모리가 회복되면 하나씩 스스로
-  재개합니다. 보고 있는 세션과 사용자가 보호한 터미널은 자동으로 정지하지 않습니다.
+  재개합니다. 보고 있는 세션과 사용자가 보호한 터미널은 자동으로 정지하지 않습니다. **Windows에서는
+  아직 동작하지 않습니다.** 프로세스 일시 정지와 커널 메모리 압력 신호가 연결되지 않았기 때문입니다.
 - **세션이 앱보다 오래 삽니다.** PTY는 데몬이 소유합니다. 창을 닫거나 앱을 종료해도 터미널은
   계속 돌고, 다시 열면 전체를 다시 그리는 대신 화면 스냅숏과 저널 꼬리로 다시 붙습니다.
 - **정직한 숫자.** 사용량은 프로세스 트리 단위로 집계하고, 측정할 수 없는 값은 사유와 함께
@@ -240,6 +308,29 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
   끌어 순서를 바꾸거나 탭 위에 머물러 합칩니다. 배치 편집 화면(`Cmd+Shift+G`)은 그룹마다 미니맵
   카드를 보여 주고, 미리보기 후 Git 저장소별로 한 번에 다시 묶습니다 — 탭 이름은 프로젝트 이름이며
   겹치면 `-2`, `-3`…을 붙입니다
+- **자동 입력.** AI CLI가 응답을 마치면, 정한 간격마다, 출력이 일정 시간 멈추면, 또는 어떤
+  문구가 출력되면 고른 터미널(또는 모든 터미널)에 텍스트를 입력하고 Enter를 누릅니다 — 루프가
+  없는 AI CLI에 `continue`를 보내거나 같은 명령을 되풀이할 때 씁니다. ‘응답이 끝나면’은 Claude
+  Code의 세션 상태와 OpenCode에 넣는 플러그인으로 바로 동작하고, Codex는 설정 › 연동에서 hook을
+  적용해야 합니다. AI CLI가 확인을 기다리거나 권한 요청(hooks)이 걸려 있거나 승인·선택 메뉴,
+  비밀번호 입력 칸, 치다 만 입력이 보이면 보내지 않고 알려 주며, 직접 입력하는 동안이나 Claude
+  Code가 아직 작업 중일 때는 기다립니다. 보낸 뒤 응답이 곧바로 끝나면(사용량 한도·오류·할 일 없음)
+  30초부터 점점 길게 쉬고, Claude Code가 사용량 한도를 다 썼다고 알리면 한도가 풀린 뒤에 보냅니다.
+  같은 텍스트를 되풀이하는 대신 ‘차례대로 보내기’로 여러 단계(계획 → 구현 → 테스트 …)를 한
+  차례에 하나씩 보낼 수 있고, 쓰지 못한 단계는 건너뛰지 않고 잠시 뒤 다시 보냅니다.
+  ‘AI가 작성’을 고르면 보낼 글을 AI가 그때그때 씁니다: 목표를 적고 OpenAI 호환 API(주소·모델·키 —
+  OpenAI, OpenRouter, Ollama, LM Studio 등)를 연결해 두면, 보낼 때마다 목표와 그 터미널의 최근
+  출력(약 12,000자까지)을 그 API에 보내 받은 다음 지시를 입력합니다. AI가 목표를 이뤘다고 답하면
+  그 터미널을 끝내고, 사람이 봐야 한다고 답하면(질문·승인 메뉴·위험한 단계 등) 멈추고 알립니다.
+  키는 OS 키체인에 두고 화면에 다시 보이지 않으며, 터미널 출력이 그 API로 나간다는 점에 유의하세요.
+  ‘변경 없는 차례 한도’를 두면 AI CLI가 도는 Git 저장소에서 커밋도 바뀐 파일도 없는 차례가 그만큼
+  이어질 때 더 보내지 않고 알려 줍니다(파일 이름·크기·수정 시각만 보고 내용은 읽지 않습니다).
+  ‘끝낼 시각’(예: 아침 7시)을 두면 밤새 돌린 규칙이 그 시각에 끝나고, 컴퓨터가 잠든 사이 지났으면
+  깨어나자마자 끝납니다. 실행 중인 규칙의 ‘지금 보내기’는 조건을 기다리지 않고 한 번 보내며, 같은
+  안전장치를 지키고 막히면 그 이유를 보여 줍니다.
+  멈춤 문구·최대 횟수·AI CLI 필터를 둘 수 있고, 정한 시각에 한 번 보내는 예약도 같은
+  화면(상단 바 버튼, pane 우클릭 메뉴, 커맨드 팔레트)에서 합니다. 규칙은 데몬이 돌리므로 창을
+  닫아도 계속됩니다
 - 트랙패드 두 손가락 스와이프로 탭 전환(설정 가능)
 - **안전한 클립보드·링크.** 1 MiB 넘는 붙여넣기는 거절하고 제어 시퀀스를 걸러 내며, 괄호
   붙여넣기는 프로그램이 켰을 때만 쓰고, 프로그램의 클립보드 쓰기(OSC 52)는 기본으로 막고,
@@ -447,7 +538,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.14**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.19**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 

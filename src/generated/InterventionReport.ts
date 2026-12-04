@@ -30,4 +30,19 @@ notification_type?: string | null,
 /**
  * 신호 출처(예: "claude-code-hook"). 상한 64자.
  */
-source: string, };
+source: string, 
+/**
+ * hook 프로세스가 PTY 환경에서 읽은 세션 id(`IYAGI_SESSION_ID`). 어느
+ * 터미널의 신호인지 데몬이 가리는 근거다(자동 입력이 승인 대기 중인
+ * 터미널에 보내지 않게). 형식이 어긋나면 hook이 싣지 않는다.
+ */
+pty_session_id?: string | null, 
+/**
+ * hook 프로세스가 PTY 환경에서 읽은 workload id(`IYAGI_WORKLOAD_ID`).
+ */
+workload_id?: string | null, 
+/**
+ * hook 프로세스의 조상 pid 사슬(가까운 것부터) — 환경 변수가 없을 때의
+ * 귀속 근거.
+ */
+ancestor_pids?: Array<number>, };

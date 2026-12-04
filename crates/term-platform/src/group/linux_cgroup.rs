@@ -2025,7 +2025,7 @@ mod tests {
         );
         let group = platform.create_group(&wl).expect("fallback group");
         let mut sh = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 30 & exit 0"])
+            .args(["-c", "sleep 30 & sleep 1; exit 0"])
             .env("IYAGI_TEST_WORKLOAD_ID", wl.workload_id.as_str())
             .spawn()
             .expect("spawn sh");

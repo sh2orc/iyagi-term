@@ -26,6 +26,8 @@ const BLOCK = [
 ].join("\n");
 
 const status = (overrides: Partial<ShellProfilesStatus> = {}): ShellProfilesStatus => ({
+  target: "zsh",
+  availableTargets: ["zsh"],
   supported: true,
   reason: null,
   shell: "/bin/zsh",
@@ -83,6 +85,23 @@ describe("classifyShellProfiles", () => {
       unsupported: "windows",
       status: st,
     });
+  });
+
+  it("PowerShell 대상과 지원 불가 사유도 그대로 유지한다", () => {
+    const st = status({
+      target: "powershell",
+      availableTargets: ["powershell"],
+      supported: false,
+      reason: "profile_path_unavailable",
+      shell: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    });
+    const view = classifyShellProfiles(st, { kind: "ready" });
+    expect(view).toMatchObject({
+      kind: "unavailable",
+      reason: "unsupported",
+      unsupported: "profile_path_unavailable",
+    });
+    expect(view.kind === "unavailable" ? view.status?.target : null).toBe("powershell");
   });
 
   it("zsh가 아닌 로그인 셸도 사유를 유지한다(문구가 셸 경로를 보여 준다)", () => {

@@ -24,6 +24,16 @@ import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduleOutcome } from "../../generated/ScheduleOutcome";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 import type { AutoContinueState } from "../../generated/AutoContinueState";
+import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
+import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
+import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
+import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
+import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
+import type { AutomationDeleteParams } from "../../generated/AutomationDeleteParams";
+import type { AutomationDeleteResult } from "../../generated/AutomationDeleteResult";
+import type { AutomationListResult } from "../../generated/AutomationListResult";
+import type { AutomationRule } from "../../generated/AutomationRule";
+import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
 import type { ArtifactBeginParams } from "../../generated/ArtifactBeginParams";
 import type { ArtifactBeginResult } from "../../generated/ArtifactBeginResult";
 import type { ArtifactCommitParams } from "../../generated/ArtifactCommitParams";
@@ -252,6 +262,8 @@ export type DaemonEvent = {
   | { kind: "mission.changed"; payload: MissionChangedPayload }
   | { kind: "schedule.fired"; payload: ScheduleFiredPayload }
   | { kind: "auto_continue.changed"; payload: AutoContinueEventPayload }
+  /** 자동 입력 규칙의 변화(만들기·실행·보류·멈춤·끝). 목록은 다시 읽는다. */
+  | { kind: "automation.changed"; payload: AutomationChangedPayload }
 );
 
 export type DaemonEventListener = (event: DaemonEvent) => void;
@@ -456,6 +468,29 @@ export interface DaemonClient {
   scheduleListPage?(params?: ScheduleListParams): Promise<ScheduleListPage>;
   /** pending 예약 취소(`schedule.cancel`). 이미 발사했으면 cancelled: false. */
   scheduleCancel(params: ScheduleCancelParams): Promise<ScheduleCancelResult>;
+  /**
+   * 자동 입력 규칙 만들기(`automation.create`). 조건(반복·무출력·출력 문구)이
+   * 차면 데몬이 대상 터미널에 텍스트를 입력한다 — 창을 닫아도 돈다. 구 데몬에는
+   * 메서드가 없으므로 호출부가 실패를 안내한다.
+   */
+  automationCreate(params: AutomationCreateParams): Promise<AutomationRule>;
+  /** 규칙 전부(대상별 진행 상황 포함) + 최근 변화(`automation.list`). */
+  automationList(): Promise<AutomationListResult>;
+  /** 멈춤·재개 또는 정의 교체(`automation.update`). */
+  automationUpdate(params: AutomationUpdateParams): Promise<AutomationRule>;
+  /** 규칙 삭제(`automation.delete`). 없던 규칙이면 deleted: false. */
+  automationDelete(params: AutomationDeleteParams): Promise<AutomationDeleteResult>;
+  /**
+   * AI 작성기 연결(`automation.ai.get`) — OpenAI 호환 API 주소·모델·키 저장 여부. 키 값은
+   * 돌려주지 않는다. 구 데몬에는 메서드가 없다.
+   */
+  automationAiGet(): Promise<AutomationAiConfigResult>;
+  /** 연결 저장(`automation.ai.set`). `api_key`가 없으면 저장된 키를 두고, ""면 지운다. */
+  automationAiSet(params: AutomationAiSetParams): Promise<AutomationAiConfigResult>;
+  /** 연결과 키를 지운다(`automation.ai.clear`). */
+  automationAiClear(): Promise<AutomationAiConfigResult>;
+  /** 저장된 연결로 짧게 불러 본다(`automation.ai.test` — 최대 30초쯤 걸린다). */
+  automationAiTest(): Promise<AutomationAiTestResult>;
   /** 저널 전체 substring 검색(W2 — 스크롤백 밖 과거 출력). */
   sessionSearch(params: SessionSearchParams): Promise<SessionSearchResult>;
   /**

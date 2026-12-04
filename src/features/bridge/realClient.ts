@@ -42,6 +42,16 @@ import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduleListResult } from "../../generated/ScheduleListResult";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 import type { ScheduleListPage } from "../daemon/client";
+import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
+import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
+import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
+import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
+import type { AutomationDeleteParams } from "../../generated/AutomationDeleteParams";
+import type { AutomationDeleteResult } from "../../generated/AutomationDeleteResult";
+import type { AutomationListResult } from "../../generated/AutomationListResult";
+import type { AutomationRule } from "../../generated/AutomationRule";
+import type { AutomationRuleResult } from "../../generated/AutomationRuleResult";
+import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
 import type { SessionFocusParams } from "../../generated/SessionFocusParams";
 import type { SessionFocusResult } from "../../generated/SessionFocusResult";
 import type { SessionReliefParams } from "../../generated/SessionReliefParams";
@@ -539,6 +549,42 @@ export class RealDaemonClient implements DaemonClient {
     return this.rpc<ScheduleCancelResult>("schedule.cancel", params, {}, false);
   }
 
+  async automationCreate(params: AutomationCreateParams): Promise<AutomationRule> {
+    const result = await this.rpc<AutomationRuleResult>("automation.create", params);
+    return result.rule;
+  }
+
+  async automationList(): Promise<AutomationListResult> {
+    const result = await this.rpc<AutomationListResult>("automation.list", {});
+    return { rules: result.rules ?? [], history: result.history ?? [] };
+  }
+
+  async automationUpdate(params: AutomationUpdateParams): Promise<AutomationRule> {
+    const result = await this.rpc<AutomationRuleResult>("automation.update", params);
+    return result.rule;
+  }
+
+  async automationDelete(params: AutomationDeleteParams): Promise<AutomationDeleteResult> {
+    return this.rpc<AutomationDeleteResult>("automation.delete", params);
+  }
+
+  async automationAiGet(): Promise<AutomationAiConfigResult> {
+    return this.rpc<AutomationAiConfigResult>("automation.ai.get", {});
+  }
+
+  async automationAiSet(params: AutomationAiSetParams): Promise<AutomationAiConfigResult> {
+    return this.rpc<AutomationAiConfigResult>("automation.ai.set", params);
+  }
+
+  async automationAiClear(): Promise<AutomationAiConfigResult> {
+    return this.rpc<AutomationAiConfigResult>("automation.ai.clear", {});
+  }
+
+  async automationAiTest(): Promise<AutomationAiTestResult> {
+    // 외부 API를 부른다 — 다시 시도하면 같은 호출을 한 번 더 하는 것이다.
+    return this.rpc<AutomationAiTestResult>("automation.ai.test", {}, {}, false);
+  }
+
   // ------------------------------------------------- O1 mission RPCs (O04)
   //
   // Transport only: CAS retries, snapshot paging policy and the
@@ -707,6 +753,11 @@ function toDaemonEvent(envelope: BridgeEventEnvelope): DaemonEvent | null {
       return {
         kind: "auto_continue.changed",
         payload: payload as EventPayload<"auto_continue.changed">,
+      };
+    case "automation.changed":
+      return {
+        kind: "automation.changed",
+        payload: payload as EventPayload<"automation.changed">,
       };
     default:
       return null;

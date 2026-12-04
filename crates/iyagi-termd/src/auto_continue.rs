@@ -23,8 +23,9 @@ use term_contracts::auto_continue::{AutoContinuePayload, AutoContinueState};
 use term_contracts::ids::{SessionId, WorkloadId};
 use term_contracts::rpc::RpcEventKind;
 
+use crate::automation::TypeError;
 use crate::model_watch;
-use crate::scheduled_commands::{actor_for, wall_now_ms, write_automated_command, write_confirmed};
+use crate::scheduled_commands::{actor_for, wall_now_ms};
 use crate::sessions::SessionEntry;
 use crate::state::DaemonState;
 
@@ -43,6 +44,9 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 회복 루프 틱 — 무장·해제가 이 안에 반영된다.
 const TICK: Duration = Duration::from_secs(1);
+/// 프로브가 통한 뒤 이 시간 동안은 매 틱 다시 본다 — 사람이 막 치던 중이거나 다른
+/// 자동 입력의 쉬는 시간이라 미룬 세션이 다음 프로브(30초)까지 기다리지 않게.
+const RECOVERY_WINDOW: Duration = Duration::from_secs(10);
 /// 회복 시 보내는 입력(한 단어로 고정).
 const CONTINUE_COMMAND: &str = "continue";
 
@@ -124,19 +128,28 @@ pub fn run(state: Arc<DaemonState>) {
     // 종료 신호 수신기는 루프 밖에서 한 번만 만든다(재시작마다 새로 만든다).
     let shutdown = state.shutdown.subscribe();
     let mut next_probe_at: Option<Instant> = None;
+    // 마지막으로 통한 프로브(시작 시각 — 데몬 단조 ms, 끝난 시각 — 창 계산용).
+    let mut online: Option<(u64, Instant)> = None;
     while !*shutdown.borrow() {
         if state.config.auto_continue {
             let armed = armed_snapshot();
             if armed.is_empty() {
                 // 무장 0으로 돌아오면 예약을 지운다 — 다음 무장은 즉시 프로브.
                 next_probe_at = None;
+                online = None;
             } else {
                 let now = Instant::now();
                 if next_probe_at.is_none_or(|at| now >= at) {
+                    let started_mono = state.now_ms();
                     let ok = probe_network();
                     next_probe_at = Some(now + PROBE_INTERVAL);
                     if ok {
-                        recover_all(&state, &armed);
+                        online = Some((started_mono, Instant::now()));
+                    }
+                }
+                if let Some((verified_mono, at)) = online {
+                    if at.elapsed() < RECOVERY_WINDOW {
+                        recover_all(&state, &armed, verified_mono);
                     }
                 }
             }
@@ -189,9 +202,17 @@ fn decide(
     RecoveryAction::Fire
 }
 
-/// 프로브 성공 뒤 무장 항목 전부를 판정·실행한다.
-fn recover_all(state: &Arc<DaemonState>, armed: &[(SessionId, WorkloadId, u64, u64)]) {
+/// 프로브 성공 뒤 무장 항목을 판정·실행한다. 프로브를 시작한 뒤에 본 오류는
+/// 그 프로브가 회복을 증명하지 못한다 — 다음 프로브를 기다린다.
+fn recover_all(
+    state: &Arc<DaemonState>,
+    armed: &[(SessionId, WorkloadId, u64, u64)],
+    verified_mono: u64,
+) {
     for (session_id, workload_id, detected_at_mono, detected_at_ms) in armed {
+        if *detected_at_mono > verified_mono {
+            continue;
+        }
         let session_alive = state.session(session_id).is_some();
         let guard_suspended = state.guard_view(workload_id).0.is_suspended();
         let user_input_since =
@@ -224,23 +245,22 @@ fn fire(
         );
         return;
     };
-    // 회복 전송마다 새 input_id: actor의 멱등 dedup이 이전 시도를 재생하면
-    // 안 되기 때문이다(타임아웃된 시도는 나중에 완료될 수 있다).
-    let input_id = format!("auto-continue-{}-{}", session_id, uuid::Uuid::new_v4());
-    match write_automated_command(&actor, &input_id, CONTINUE_COMMAND) {
-        Ok(reply) => {
+    // 자동 입력 안전장치(automation)를 함께 따른다: 승인 메뉴·비밀 입력 칸·치다 만
+    // 줄·사람의 확인을 기다리는 CLI에는 치지 않는다. 막혀 있으면 무장을 유지해
+    // 다음 프로브에 다시 본다(사람이 입력하면 그때 "user-input"으로 풀린다). 살핌과
+    // "치기 시작함" 표시는 한 번에 한다 — 다른 쓰기와 한 줄에 섞이지 않게.
+    let attempt = match crate::automation::claim_injection(state, session_id, true) {
+        Ok(attempt) => attempt,
+        Err(reason) => {
+            tracing::debug!(reason, session = %session_id, "auto-continue held by the injection guard");
+            return;
+        }
+    };
+    // 자동 입력 규칙·예약 명령과 같은 쓰기다: `continue`를 먼저 쓰고, 앱이 받아 다시
+    // 그린 뒤 Enter를 따로 친다(한 덩이면 AI CLI가 Enter를 붙여넣은 줄바꿈으로 삼킨다).
+    match crate::automation::type_text(state, &actor, session_id, attempt, CONTINUE_COMMAND, true) {
+        Ok(()) => {
             model_watch::note_input(state.now_ms(), workload_id);
-            if !write_confirmed(reply) {
-                // 나중에 전달될 수 있으므로 자동 재전송하지 않는다.
-                disarm(
-                    state,
-                    session_id,
-                    workload_id,
-                    "delivery-unconfirmed",
-                    detected_at_ms,
-                );
-                return;
-            }
             finish(
                 state,
                 session_id,
@@ -250,29 +270,22 @@ fn fire(
                 wall_now_ms(),
             );
         }
-        Err(error) if retryable_write_error(&error) => {
-            tracing::debug!(%error, session = %session_id, "auto-continue write blocked; stays armed");
+        // 아무것도 닿지 않았다 — 무장을 유지해 다음 프로브에 다시 한다.
+        Err(TypeError::Blocked) => {
+            tracing::debug!(session = %session_id, "auto-continue write blocked; stays armed");
         }
+        // 쓰지 못했거나 `continue`만 입력 줄에 남겼다(다시 치면 그 아래에 쌓인다).
         Err(error) => {
-            tracing::warn!(%error, session = %session_id, "auto-continue write failed");
+            tracing::warn!(reason = error.reason(), session = %session_id, "auto-continue write failed");
             disarm(
                 state,
                 session_id,
                 workload_id,
-                "write-failed",
+                error.reason(),
                 detected_at_ms,
             );
         }
     }
-}
-
-/// 쓰기 실패 중 재시도 대상은 "아무것도 writer에 닿지 않은" 것뿐이다.
-fn retryable_write_error(error: &term_pty::actor::ActorError) -> bool {
-    matches!(
-        error,
-        term_pty::actor::ActorError::Input(term_pty::input::InputQueueError::QueueFull { .. })
-            | term_pty::actor::ActorError::InputStalled { .. }
-    )
 }
 
 /// 무장을 걷고 disarmed를 방송한다.

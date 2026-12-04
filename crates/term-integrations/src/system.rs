@@ -1203,6 +1203,19 @@ pub struct DetectedShell {
     pub is_default: bool,
 }
 
+/// PowerShell 7과 Windows PowerShell만 고정 설치 경로와 PATH에서 찾는다.
+/// 셸 프로필 상태 조회가 WSL 목록 프로세스까지 띄우지 않도록 분리한다.
+pub fn detect_power_shells() -> Vec<DetectedShell> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    windows_shell_candidates(&env, &path_dirs(), &|p| p.is_file())
+        .into_iter()
+        .filter(|shell| matches!(shell.kind, "powershell" | "pwsh"))
+        .collect()
+}
+
 /// Detect available shells. Windows: well-known paths + `wsl -l -q`
 /// (UTF-16LE output decoded explicitly). Unix: zsh/bash existence.
 pub fn detect_shells() -> Vec<DetectedShell> {

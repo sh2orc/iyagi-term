@@ -123,7 +123,7 @@ fn classify(payload: &serde_json::Value, agent: &str, origin: &HookOrigin) -> Ac
     match event {
         "Notification" | "PermissionRequest" => {
             match map_hook_payload(payload, &hook_source(agent)) {
-                Ok(report) => Action::Intervention(Box::new(report)),
+                Ok(report) => Action::Intervention(Box::new(with_origin(report, origin))),
                 Err(_) => Action::Ignore,
             }
         }
@@ -135,6 +135,28 @@ fn classify(payload: &serde_json::Value, agent: &str, origin: &HookOrigin) -> Ac
             None => Action::Ignore,
         },
     }
+}
+
+/// 개입 보고에 출처(PTY 환경 변수·조상 pid)를 싣는다 — 데몬이 어느 터미널의
+/// 승인 요청인지 가려 자동 입력을 멈추게 한다. 형식이 어긋난 값은 싣지 않는다.
+fn with_origin(mut report: InterventionReport, origin: &HookOrigin) -> InterventionReport {
+    report.pty_session_id = origin
+        .pty_session_id
+        .as_deref()
+        .filter(|id| SessionId::parse(id).is_ok())
+        .map(str::to_string);
+    report.workload_id = origin
+        .workload_id
+        .as_deref()
+        .filter(|id| WorkloadId::parse(id).is_ok())
+        .map(str::to_string);
+    report.ancestor_pids = origin
+        .ancestor_pids
+        .iter()
+        .copied()
+        .take(term_contracts::intervention::limits::ANCESTOR_PIDS_MAX)
+        .collect();
+    report
 }
 
 /// 이 에이전트의 신호 출처 라벨(계약 `AgentSessionReport.source`).
@@ -367,6 +389,9 @@ fn map_hook_payload(
             .or_else(|| (!cwd.is_empty()).then(|| bound(cwd, 4096))),
         notification_type,
         source: source.to_string(),
+        pty_session_id: None,
+        workload_id: None,
+        ancestor_pids: Vec::new(),
     })
 }
 
@@ -437,6 +462,35 @@ mod tests {
 
     fn session_report(payload: &serde_json::Value, origin: &HookOrigin) -> AgentSessionReport {
         session_report_of("claude", payload, origin)
+    }
+
+    /// 승인 알림은 출처를 싣는다 — 데몬이 그 터미널의 자동 입력을 멈춘다.
+    /// 형식이 어긋난 id는 싣지 않는다.
+    #[test]
+    fn permission_notifications_carry_their_pty_origin() {
+        let payload = serde_json::json!({
+            "hook_event_name": "Notification",
+            "message": "Claude needs your permission to use Bash",
+            "cwd": "/repo",
+        });
+        let pty = SessionId::generate();
+        let good = HookOrigin {
+            pty_session_id: Some(pty.as_str().to_string()),
+            workload_id: Some("not-a-uuid".into()),
+            ancestor_pids: vec![300, 20, 1],
+        };
+        let Action::Intervention(report) = classify(&payload, "claude", &good) else {
+            panic!("permission notification must be an intervention");
+        };
+        assert_eq!(report.kind, InterventionKind::Permission);
+        assert_eq!(report.pty_session_id.as_deref(), Some(pty.as_str()));
+        assert_eq!(report.workload_id, None);
+        assert_eq!(report.ancestor_pids, vec![300, 20, 1]);
+        assert!(report.validate().is_ok());
+        let Action::Intervention(bare) = classify(&payload, "claude", &origin()) else {
+            panic!("permission notification must be an intervention");
+        };
+        assert!(bare.pty_session_id.is_none() && bare.ancestor_pids.is_empty());
     }
 
     fn session_report_of(

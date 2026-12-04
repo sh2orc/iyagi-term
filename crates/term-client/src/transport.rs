@@ -32,6 +32,7 @@ impl Transport for OsTransport {
         endpoint: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<BoxedStream, BridgeError>> + Send + 'a>> {
         Box::pin(async move {
+            use std::time::Duration;
             use tokio::net::windows::named_pipe::ClientOptions;
             // Retry while another client holds the pipe instance (ERROR_PIPE_BUSY).
             const ERROR_PIPE_BUSY: i32 = 231;

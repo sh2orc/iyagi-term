@@ -143,10 +143,10 @@ Launch errors and what to do: `zai_key_missing` — register the key under Setti
 
 Two shell functions start Claude Code straight from a terminal, without an app pane: `ccd` uses Anthropic (your regular claude.ai login), `ccg` routes through Z.ai (GLM) with the key registered above. Both follow whichever main model is currently selected in this section.
 
-Install them from **Settings → Launch profiles → Shell commands ccd / ccg**. Installation writes a 3-line marker block to `~/.zshrc` plus an app-owned script; run `source ~/.zshrc` or open a new terminal to pick them up. If a `ccd` or `ccg` alias or function you defined yourself already exists anywhere in your shell startup files, installation is refused rather than overwriting it.
+Install them from **Settings → Launch profiles → Shell commands ccd / ccg**. On macOS/Linux, installation writes a 3-line marker block to `~/.zshrc` plus an app-owned script; run `source ~/.zshrc` or open a new terminal to pick them up. On Windows, choose PowerShell 7 (`pwsh`) or Windows PowerShell. The block goes to the `$PROFILE.CurrentUserAllHosts` reported by that executable, including OneDrive-redirected Documents folders; run `. $PROFILE.CurrentUserAllHosts` or open a new PowerShell. If a `ccd` or `ccg` alias or function you defined yourself already exists in the selected shell's startup files, installation is refused rather than overwriting it.
 
 Version 0.1.8 also installed a `cck` (Claude Code on Kimi), which has been retired. If you applied the shell commands in 0.1.8, apply them once more to drop it; until then `cck` only prints how to remove it. Run Kimi with the `kimi` CLI instead (it is a built-in launch profile).
 
 `ccd` cannot override a Z.ai `env` block already present in `~/.claude/settings.json` — if you previously ran Z.ai's own installer, remove that block by hand, or `ccd` will still talk to Z.ai instead of Anthropic. If you delete the stored Z.ai key, `ccg` prints a message asking you to register one instead of starting.
 
-zsh only (macOS/Linux); Windows is not supported.
+Supported shells are zsh on macOS/Linux and PowerShell 7 or Windows PowerShell on Windows. The installer does not directly manage CMD, Git Bash or WSL profiles.

@@ -83,10 +83,10 @@ describe("manualSnippet", () => {
     }
   });
 
-  it("codex는 SessionStart·SessionEnd만 담고 Notification은 없다", () => {
+  it("codex는 SessionStart·SessionEnd·Stop을 담고 Notification은 없다", () => {
     const snippet = manualSnippet("codex", "iyagi-termd hook --agent codex");
     const parsed = JSON.parse(snippet);
-    expect(Object.keys(parsed.hooks).sort()).toEqual(["SessionEnd", "SessionStart"]);
+    expect(Object.keys(parsed.hooks).sort()).toEqual(["SessionEnd", "SessionStart", "Stop"]);
     expect(parsed.hooks.Notification).toBeUndefined();
     expect(parsed.hooks.SessionStart[0].hooks[0].command).toBe(
       "iyagi-termd hook --agent codex",
@@ -184,13 +184,14 @@ describe("addedLines", () => {
     expect(addedLines("codex", proposed).some((l) => l.includes("iyagi-termd.exe"))).toBe(true);
   });
 
-  it("codex: SessionStart/SessionEnd만 추출하고 다른 이벤트 키는 무시한다", () => {
+  it("codex: 관리 이벤트(SessionStart/SessionEnd/Stop)만 추출하고 다른 이벤트 키는 무시한다", () => {
     const proposed = JSON.stringify(
       {
         hooks: {
           SessionStart: [{ hooks: [{ type: "command", command: "iyagi-termd hook --agent codex", timeout: 10 }] }],
           SessionEnd: [{ hooks: [{ type: "command", command: "iyagi-termd hook --agent codex", timeout: 10 }] }],
-          Stop: [{ hooks: [{ type: "command", command: "notify-send done" }] }],
+          Stop: [{ hooks: [{ type: "command", command: "iyagi-termd hook --agent codex", timeout: 10 }] }],
+          PreToolUse: [{ hooks: [{ type: "command", command: "notify-send done" }] }],
         },
       },
       null,
@@ -199,6 +200,8 @@ describe("addedLines", () => {
     const lines = addedLines("codex", proposed);
     expect(lines.some((l) => l.includes("SessionStart"))).toBe(true);
     expect(lines.some((l) => l.includes("SessionEnd"))).toBe(true);
+    expect(lines.some((l) => l.includes("\"Stop\""))).toBe(true);
+    expect(lines.some((l) => l.includes("PreToolUse"))).toBe(false);
     expect(lines.some((l) => l.includes("notify-send"))).toBe(false);
   });
 });

@@ -128,6 +128,8 @@ fn launch_inner(
     cleanup_group: &mut Option<GroupHandle>,
 ) -> Result<GatedChild, ExecError> {
     std::fs::create_dir_all(&config.directory)?;
+    // Only the Unix endpoint lives inside it; the directory is still owned everywhere.
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let private = tempfile::Builder::new()
         .prefix("e")
         .tempdir_in(&config.directory)?;

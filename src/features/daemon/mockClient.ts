@@ -32,6 +32,19 @@ import type { ScheduleCreateResult } from "../../generated/ScheduleCreateResult"
 import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 import type { ScheduleListPage } from "./client";
+import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
+import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
+import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
+import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
+import type { AutomationChange } from "../../generated/AutomationChange";
+import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
+import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
+import type { AutomationDeleteParams } from "../../generated/AutomationDeleteParams";
+import type { AutomationDeleteResult } from "../../generated/AutomationDeleteResult";
+import type { AutomationListResult } from "../../generated/AutomationListResult";
+import type { AutomationRule } from "../../generated/AutomationRule";
+import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
+import { aiConnectionError, automationSpecError } from "../automation/automationSpec";
 import type { ArtifactBeginParams } from "../../generated/ArtifactBeginParams";
 import type { ArtifactBeginResult } from "../../generated/ArtifactBeginResult";
 import type { ArtifactCommitParams } from "../../generated/ArtifactCommitParams";
@@ -1156,6 +1169,183 @@ export class MockDaemonClient implements DaemonClient {
     record.fired_at_ms = this.opts.monotonicNow();
     record.reason_code = null;
     return { cancelled: true };
+  }
+
+  // ---- 자동 입력 규칙(automation.*): 메모리 표. 모의는 조건을 돌리지 않는다 — 정의·상태·대상
+  // 목록·기록만 데몬과 같은 모양으로 돌려준다(화면 개발·시험용).
+  private automationRules: AutomationRule[] = [];
+  private automationHistory: AutomationChangedPayload[] = [];
+  /** AI 작성기 연결(모의는 부르지 않는다 — 연결 확인은 늘 성공한다). */
+  private automationAi: AutomationAiConfig | null = null;
+
+  /** 시험용: 규칙을 심는다(대상 진행 상황 포함 — 데몬 메모리를 흉내 낸다). */
+  seedAutomationRules(rules: readonly AutomationRule[]): void {
+    this.automationRules = rules.map((rule) => structuredClone(rule));
+  }
+
+  private liveSessionIds(): string[] {
+    return [...this.sessions.values()].filter((session) => !session.exited).map((session) => session.id);
+  }
+
+  private automationTargets(rule: AutomationRule): AutomationRule["targets"] {
+    if (rule.status === "ended") return rule.targets;
+    const live = this.liveSessionIds();
+    const ids = rule.spec.target.kind === "all" ? live : rule.spec.target.session_ids;
+    return ids.map((sessionId) => {
+      const previous = rule.targets.find((target) => target.session_id === sessionId);
+      if (previous) return previous;
+      return live.includes(sessionId)
+        ? { session_id: sessionId, phase: "watching" as const, fires: 0 }
+        : { session_id: sessionId, phase: "done" as const, fires: 0, reason_code: "session-exited" };
+    });
+  }
+
+  private automationChanged(rule: AutomationRule, change: AutomationChange): void {
+    const payload: AutomationChangedPayload = {
+      rule_id: rule.rule_id,
+      change,
+      name: rule.spec.name === "" ? null : rule.spec.name,
+      at_ms: this.opts.monotonicNow(),
+    };
+    this.automationHistory.unshift(payload);
+    this.automationHistory.length = Math.min(this.automationHistory.length, 100);
+    this.emit({ kind: "automation.changed", payload });
+  }
+
+  private checkAutomationWriter(spec: AutomationCreateParams["spec"]): void {
+    if (spec.writer != null && this.automationAi === null) {
+      throw new RpcClientError(
+        "INVALID_STATE",
+        "set up the AI connection (API address and model) before using an AI writer",
+      );
+    }
+  }
+
+  private checkAutomationTargets(params: AutomationCreateParams["spec"]): void {
+    const problem = automationSpecError(params);
+    if (problem) throw new RpcClientError("INVALID_ARGUMENT", problem);
+    if (params.target.kind === "sessions") {
+      const live = this.liveSessionIds();
+      const missing = params.target.session_ids.find((id) => !live.includes(id));
+      if (missing) throw new RpcClientError("INVALID_ARGUMENT", `terminal ${missing} is not running`);
+    }
+  }
+
+  async automationCreate(params: AutomationCreateParams): Promise<AutomationRule> {
+    this.checkAutomationTargets(params.spec);
+    this.checkAutomationWriter(params.spec);
+    if (this.automationRules.filter((rule) => rule.status !== "ended").length >= 32) {
+      throw new RpcClientError("INVALID_STATE", "too many automation rules (max 32 active or paused)");
+    }
+    const now = this.opts.monotonicNow();
+    const rule: AutomationRule = {
+      rule_id: this.opts.uuid(),
+      spec: structuredClone(params.spec),
+      status: "active",
+      created_at_ms: now,
+      updated_at_ms: now,
+      ended_reason: null,
+      targets: [],
+    };
+    rule.targets = this.automationTargets(rule);
+    this.automationRules.push(rule);
+    this.automationChanged(rule, "created");
+    return structuredClone(rule);
+  }
+
+  async automationList(): Promise<AutomationListResult> {
+    for (const rule of this.automationRules) rule.targets = this.automationTargets(rule);
+    const rules = [...this.automationRules].sort(
+      (a, b) => Number(a.status === "ended") - Number(b.status === "ended") || a.created_at_ms - b.created_at_ms,
+    );
+    return { rules: structuredClone(rules), history: structuredClone(this.automationHistory) };
+  }
+
+  async automationUpdate(params: AutomationUpdateParams): Promise<AutomationRule> {
+    const rule = this.automationRules.find((candidate) => candidate.rule_id === params.rule_id);
+    if (!rule) throw new RpcClientError("INVALID_ARGUMENT", "automation rule not found");
+    if (params.action === "fire_now") return this.automationFireNow(rule, params);
+    if (params.spec) {
+      this.checkAutomationTargets(params.spec);
+      this.checkAutomationWriter(params.spec);
+    }
+    const reviving = rule.status === "ended" && (params.spec != null || params.action === "resume");
+    if (reviving && this.automationRules.filter((candidate) => candidate.status !== "ended").length >= 32) {
+      throw new RpcClientError("INVALID_STATE", "too many automation rules (max 32 active or paused) — delete some first");
+    }
+    if (params.spec) {
+      rule.spec = structuredClone(params.spec);
+      // 데몬과 같이: 멈춰 둔 규칙은 고쳐도 멈춘 채로, 끝난 규칙은 고치면 다시 돈다.
+      if (rule.status === "ended") rule.status = "active";
+      rule.ended_reason = null;
+      rule.targets = [];
+    }
+    if (params.action === "pause") {
+      if (rule.status === "ended") throw new RpcClientError("INVALID_STATE", "the rule has ended");
+      rule.status = "paused";
+    } else if (params.action === "resume") {
+      if (rule.status === "ended") rule.targets = [];
+      rule.status = "active";
+      rule.ended_reason = null;
+    }
+    rule.updated_at_ms = this.opts.monotonicNow();
+    rule.targets = this.automationTargets(rule);
+    this.automationChanged(rule, "updated");
+    return structuredClone(rule);
+  }
+
+  /** 데몬과 같은 거절을 하고, 목업에는 안전장치가 없으니 곧바로 보낸 것으로 친다. */
+  private automationFireNow(rule: AutomationRule, params: AutomationUpdateParams): AutomationRule {
+    if (params.spec) throw new RpcClientError("INVALID_ARGUMENT", "fire_now cannot be combined with an edit");
+    if (rule.status !== "active") {
+      throw new RpcClientError("INVALID_STATE", "only a running rule can send now — resume it first");
+    }
+    rule.targets = this.automationTargets(rule);
+    const ready = rule.targets.filter((target) => target.phase !== "done" && target.phase !== "paused");
+    if (ready.length === 0) {
+      throw new RpcClientError("INVALID_STATE", "none of this rule's terminals can take input now");
+    }
+    const at = this.opts.monotonicNow();
+    for (const target of ready) {
+      target.fires += 1;
+      target.last_fired_at_ms = at;
+    }
+    this.automationChanged(rule, "fired");
+    return structuredClone(rule);
+  }
+
+  async automationAiGet(): Promise<AutomationAiConfigResult> {
+    return { config: this.automationAi ? { ...this.automationAi } : null };
+  }
+
+  async automationAiSet(params: AutomationAiSetParams): Promise<AutomationAiConfigResult> {
+    const problem = aiConnectionError(params);
+    if (problem) throw new RpcClientError("INVALID_ARGUMENT", problem);
+    const key = params.api_key?.trim();
+    const baseUrl = params.base_url.trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
+    // 데몬처럼: 다른 서버로 옮기면서 새 키를 주지 않으면 저장된 키를 지운다.
+    const moved = this.automationAi != null && new URL(this.automationAi.base_url).origin !== new URL(baseUrl).origin;
+    const hasKey = key == null ? !moved && (this.automationAi?.has_key ?? false) : key !== "";
+    this.automationAi = { base_url: baseUrl, model: params.model.trim(), has_key: hasKey };
+    return { config: { ...this.automationAi } };
+  }
+
+  async automationAiClear(): Promise<AutomationAiConfigResult> {
+    this.automationAi = null;
+    return { config: null };
+  }
+
+  async automationAiTest(): Promise<AutomationAiTestResult> {
+    if (!this.automationAi) return { ok: false, message: "no AI connection is saved", elapsed_ms: 0 };
+    return { ok: true, message: "OK", elapsed_ms: 42 };
+  }
+
+  async automationDelete(params: AutomationDeleteParams): Promise<AutomationDeleteResult> {
+    const index = this.automationRules.findIndex((rule) => rule.rule_id === params.rule_id);
+    if (index < 0) return { deleted: false };
+    const [rule] = this.automationRules.splice(index, 1);
+    this.automationChanged(rule, "deleted");
+    return { deleted: true };
   }
 
   async sessionSearch(params: SessionSearchParams): Promise<SessionSearchResult> {

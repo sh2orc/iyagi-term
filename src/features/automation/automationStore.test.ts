@@ -1,0 +1,215 @@
+/**
+ * 자동 입력 스토어·동기화: 구 데몬 감지, 겹친 조회, automation.changed → 목록 갱신 +
+ * 사람이 볼 변화만 토스트·알림 센터로.
+ */
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { DaemonEvent } from "../daemon/client";
+import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
+import type { AutomationListResult } from "../../generated/AutomationListResult";
+import { useNotificationStore } from "../notifications/notificationStore";
+import { useWorkbenchStore } from "../../store/workbenchStore";
+import { t } from "../../i18n";
+import { BACKGROUND_REFRESH_MS, startAutomationSync, useAutomationStore } from "./automationStore";
+
+const EMPTY: AutomationListResult = { rules: [], history: [] };
+
+function harness(list: () => Promise<AutomationListResult> = () => Promise.resolve(EMPTY)) {
+  let listener: ((event: DaemonEvent) => void) | null = null;
+  let disposed = false;
+  const automationList = vi.fn(list);
+  const client = {
+    events: {
+      subscribe(l: (event: DaemonEvent) => void) {
+        listener = l;
+        return { dispose: () => (disposed = true) };
+      },
+    },
+    automationList,
+  } as unknown as Parameters<typeof startAutomationSync>[0];
+  return {
+    client,
+    automationList,
+    emit: (payload: Partial<AutomationChangedPayload>) =>
+      listener?.({
+        kind: "automation.changed",
+        payload: { rule_id: "r-1", change: "fired", at_ms: 1_800_000_000_000, ...payload },
+      } as DaemonEvent),
+    disposed: () => disposed,
+  };
+}
+
+/** 조회 약속과 그 뒤처리(finally)까지 다 돌게 한다. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 10; i += 1) await Promise.resolve();
+}
+
+afterEach(() => {
+  useAutomationStore.setState({ rules: [], history: [], loaded: false, unsupported: false, error: null });
+  useNotificationStore.setState({ items: [], panelOpen: false });
+  useWorkbenchStore.setState({ toast: null });
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("useAutomationStore.refresh", () => {
+  it("구 데몬의 '모르는 메서드'는 unsupported로 표시한다", async () => {
+    const { client } = harness(() => Promise.reject(new Error('unknown method "automation.list"')));
+    await useAutomationStore.getState().refresh(client);
+    expect(useAutomationStore.getState()).toMatchObject({ loaded: true, unsupported: true, error: null });
+  });
+
+  it("다른 실패는 직전 목록을 남기고 오류만 적는다", async () => {
+    useAutomationStore.setState({ rules: [{ rule_id: "kept" } as never] });
+    const { client } = harness(() => Promise.reject(new Error("socket closed")));
+    await useAutomationStore.getState().refresh(client);
+    expect(useAutomationStore.getState().rules).toHaveLength(1);
+    expect(useAutomationStore.getState().error).toBe("socket closed");
+  });
+
+  it("겹친 조회의 늦은 응답은 새 응답을 덮지 않는다", async () => {
+    let resolveSlow: (value: AutomationListResult) => void = () => undefined;
+    const slow = new Promise<AutomationListResult>((resolve) => (resolveSlow = resolve));
+    const fresh: AutomationListResult = { rules: [], history: [{ rule_id: "new", change: "created", at_ms: 2 }] };
+    const calls = [() => slow, () => Promise.resolve(fresh)];
+    const { client } = harness(() => calls.shift()!());
+    const first = useAutomationStore.getState().refresh(client);
+    await useAutomationStore.getState().refresh(client);
+    resolveSlow({ rules: [], history: [{ rule_id: "old", change: "created", at_ms: 1 }] });
+    await first;
+    expect(useAutomationStore.getState().history[0].rule_id).toBe("new");
+  });
+});
+
+describe("startAutomationSync", () => {
+  it("승인 메뉴 보류는 토스트·알림으로, 보낸 것(fired)은 조용히 목록만", async () => {
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      h.emit({ change: "fired", text: "continue" });
+      await settle();
+      expect(useWorkbenchStore.getState().toast).toBeNull();
+      expect(useNotificationStore.getState().items).toHaveLength(0);
+
+      h.emit({ change: "held", reason_code: "approval-pending", session_id: "sess-1", name: "nudge" });
+      await settle();
+      expect(useWorkbenchStore.getState().toast).toBe(
+        t("automation.toast.held", { rule: "nudge", reason: t("automation.reason.approval-pending") }),
+      );
+      expect(useNotificationStore.getState().items[0]).toMatchObject({
+        kind: "automation",
+        title: "nudge",
+        sessionId: "sess-1",
+        detail: t("automation.reason.approval-pending"),
+      });
+      // 첫 조회 + 이벤트 두 번.
+      expect(h.automationList).toHaveBeenCalledTimes(3);
+    } finally {
+      stop();
+    }
+    expect(h.disposed()).toBe(true);
+  });
+
+  it("몰려온 변화는 겹친 조회 없이 끝난 뒤 한 번 더 읽는 것으로 모은다", async () => {
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      expect(h.automationList).toHaveBeenCalledTimes(1);
+      // 모든 터미널 규칙이 한 틱에 열 터미널로 보냈다.
+      for (let i = 0; i < 10; i += 1) h.emit({ change: "fired", session_id: `sess-${i}` });
+      await settle();
+      expect(h.automationList).toHaveBeenCalledTimes(3);
+      // 멈춘 뒤에는 읽지 않는다.
+      stop();
+      h.emit({ change: "fired" });
+      await settle();
+      expect(h.automationList).toHaveBeenCalledTimes(3);
+    } finally {
+      stop();
+    }
+  });
+
+  it("파일 변경이 없어 멈춘 터미널은 알리고, 같은 이유의 규칙 끝은 되풀이하지 않는다", async () => {
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      // 다른 이유로 끝난 터미널(멈춤 문구 등)은 규칙이 끝날 때 한 번 알린다.
+      h.emit({ change: "target_done", reason_code: "stop-phrase", session_id: "sess-1", name: "loop" });
+      await settle();
+      expect(useNotificationStore.getState().items).toHaveLength(0);
+
+      h.emit({ change: "target_done", reason_code: "no-progress", session_id: "sess-1", name: "loop" });
+      await settle();
+      expect(useWorkbenchStore.getState().toast).toBe(
+        t("automation.toast.stalled", { rule: "loop", reason: t("automation.reason.no-progress") }),
+      );
+      expect(useNotificationStore.getState().items).toHaveLength(1);
+      h.emit({ change: "ended", reason_code: "no-progress", name: "loop" });
+      await settle();
+      expect(useNotificationStore.getState().items).toHaveLength(1);
+    } finally {
+      stop();
+    }
+  });
+
+  it("AI가 사람을 불러 멈추거나 부르지 못하면 그 이유를 이유 문구 뒤에 붙여 알린다", async () => {
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      h.emit({
+        change: "paused",
+        reason_code: "ai-hold",
+        detail: "the agent asks which database to use",
+        session_id: "sess-1",
+        name: "driver",
+      });
+      await settle();
+      const reason = `${t("automation.reason.ai-hold")}: the agent asks which database to use`;
+      expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.paused", { rule: "driver", reason }));
+      expect(useNotificationStore.getState().items[0]).toMatchObject({ title: "driver", detail: reason });
+
+      h.emit({ change: "failed", reason_code: "ai-error", detail: "HTTP 401 Unauthorized", name: "driver" });
+      await settle();
+      expect(useWorkbenchStore.getState().toast).toBe(
+        t("automation.toast.failed", {
+          rule: "driver",
+          reason: `${t("automation.reason.ai-error")}: HTTP 401 Unauthorized`,
+        }),
+      );
+    } finally {
+      stop();
+    }
+  });
+
+  it("곧 풀리는 보류(직접 입력 중)는 알리지 않는다", async () => {
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      h.emit({ change: "held", reason_code: "user-typing" });
+      await Promise.resolve();
+      expect(useNotificationStore.getState().items).toHaveLength(0);
+    } finally {
+      stop();
+    }
+  });
+
+  it("살아 있는 규칙이 있을 때만 가끔 다시 읽는다", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      expect(h.automationList).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(BACKGROUND_REFRESH_MS);
+      expect(h.automationList).toHaveBeenCalledTimes(1);
+      useAutomationStore.setState({ rules: [{ rule_id: "r", status: "active" } as never] });
+      vi.advanceTimersByTime(BACKGROUND_REFRESH_MS);
+      expect(h.automationList).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+    }
+  });
+});

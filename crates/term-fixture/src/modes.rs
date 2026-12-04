@@ -40,6 +40,70 @@ pub fn echo() -> i32 {
     }
 }
 
+/// An AI CLI prompt with paste detection, the way Ink (Claude Code) and Codex
+/// treat a chunk read in one go: a chunk that is exactly Enter submits the
+/// prompt, while an Enter that arrives together with text is part of a paste
+/// and becomes a newline. The prompt is redrawn as `INPUT[...]` on every chunk
+/// and printed as `SUBMIT[...]` when submitted; newlines inside it show as `⏎`.
+/// `poll_ms` pauses between reads like a busy event loop, so input written
+/// meanwhile is read as one chunk.
+pub fn paste_prompt(poll_ms: u64) -> i32 {
+    #[cfg(unix)]
+    {
+        // Raw mode: no kernel echo or line buffering; the prompt draws itself.
+        // SAFETY: plain termios calls on fd 0 with a zeroed struct that
+        // tcgetattr fills before it is changed.
+        unsafe {
+            let mut mode: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut mode) == 0 {
+                libc::cfmakeraw(&mut mode);
+                libc::tcsetattr(0, libc::TCSANOW, &mode);
+            }
+        }
+        let mut stdin = std::io::stdin().lock();
+        let mut stdout = std::io::stdout();
+        let mut prompt = String::new();
+        let mut buf = [0u8; 4096];
+        let _ = write!(stdout, "PROMPT-READY\r\n");
+        let _ = stdout.flush();
+        loop {
+            if poll_ms > 0 {
+                std::thread::sleep(Duration::from_millis(poll_ms));
+            }
+            let chunk = match stdin.read(&mut buf) {
+                Ok(0) => return 0,
+                Ok(n) => &buf[..n],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return 1,
+            };
+            if chunk == b"\x03" {
+                return 0;
+            }
+            if chunk == b"\r" {
+                let _ = write!(stdout, "\r\nSUBMIT[{}]\r\n", prompt.replace('\n', "⏎"));
+                prompt.clear();
+            } else {
+                let text = String::from_utf8_lossy(chunk)
+                    .replace("\x1b[200~", "")
+                    .replace("\x1b[201~", "")
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n");
+                prompt.push_str(&text);
+                let _ = write!(stdout, "\r\x1b[2KINPUT[{}]", prompt.replace('\n', "⏎"));
+            }
+            if stdout.flush().is_err() {
+                return 1;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = poll_ms;
+        println!("term-fixture paste-prompt: raw terminal input is Unix-only here");
+        2
+    }
+}
+
 pub fn flood(bytes: u64, chunk: usize, seed: u64, hold_ms: u64) -> i32 {
     let chunk = chunk.max(1);
     let mut rng = XorShift64::new(seed);

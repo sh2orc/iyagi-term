@@ -27,28 +27,57 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.14](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.14)** (2026-11-24) —
-GLM-5.4 can be picked as the Z.ai main model, and any other Z.ai model id can be typed in.
-See [what's new](#whats-new-in-0114).
+**Latest: [0.1.19](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.19)** (2026-12-04) —
+Auto input can let an AI write each instruction from a goal, through an OpenAI-compatible API.
+macOS only; Windows is on
+[0.1.18](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18).
+See [what's new](#whats-new-in-0119).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
     <img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download IYAGI Terminal for macOS (Apple Silicon)">
   </a>
+  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18">
+    <img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20x64-0078D4?style=for-the-badge" alt="Download IYAGI Terminal for Windows (x64)">
+  </a>
 </p>
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.14_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_aarch64.dmg) | 18 MB | `79a733f1432cc9b1b8d83f73dbe880f7f4e8830abd5cf53158745d3e940b41e2` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.19_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.19/IYAGI.Term_0.1.19_aarch64.dmg) | 18 MB | `4576072d525beef5c7cc66a5429b7b40112bad15d44f9615ab790ea367fcabdd` |
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.18_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64-setup.exe) | 12 MB | `cc18f81f5f4eaafd7214440453849bc772511bf0bfbad531d15b0e0fab4f554d` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.18_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64_en-US.msi) | 16 MB | `8928477bc6e2d9bfe6976f3e5075a74293ee14606f38686dd8e520d4223ad585` |
+
+The Windows installers for 0.1.19 have not been built yet, so the Windows button and rows above
+point to 0.1.18.
 
 Check the download before opening it:
 
 ```sh
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.14_aarch64.dmg
+# macOS
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.19_aarch64.dmg
+```
+
+```powershell
+# Windows
+Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.18_x64-setup.exe" -Algorithm SHA256
 ```
 
 The result must match the hash above, the hash in [RELEASE.md](RELEASE.md) and the digest
 GitHub shows next to the asset on the release page.
+
+<details>
+<summary>Windows: unsigned installers and requirements</summary>
+
+The Windows installers and the programs inside them are **not code-signed**. SmartScreen may show
+"Windows protected your PC"; after checking the hash, choose **More info › Run anyway**. Use one of
+the two installers, not both. The daemon needs the Microsoft Visual C++ 2015–2022 Redistributable
+(x64), and the app uses the WebView2 runtime.
+
+They were built on a Windows machine from the unmodified `v0.1.18` tag. The memory resource guard
+does not act on Windows yet (no per-process suspend or kernel memory-pressure signal). The
+installers and the app window have not been tested.
+</details>
 
 <details>
 <summary>Signing & trust on macOS</summary>
@@ -57,7 +86,7 @@ The app and the DMG are signed with a Developer ID, built with hardened runtime 
 with the ticket stapled to the DMG, so it opens without Gatekeeper warnings — `spctl` reports
 `source=Notarized Developer ID`.
 
-Installers are still built and notarized on a release Mac rather than in CI. See
+macOS installers are still built and notarized on a release Mac rather than in CI. See
 [releases/README.md](releases/README.md) for how a release is produced and for the release
 integrity roadmap.
 </details>
@@ -65,7 +94,7 @@ integrity roadmap.
 <details>
 <summary>Other platforms & building from source</summary>
 
-Only macOS (Apple Silicon) installers are published so far. CI
+Installers are published for macOS (Apple Silicon) and Windows (x64). CI
 ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds a Linux `.deb` and Windows/macOS
 release binaries without installers.
 
@@ -79,6 +108,48 @@ Every version is on the [releases page](https://github.com/sh2orc/iyagi-term/rel
 installer and notes. Until 0.1.2 the DMGs were committed under `releases/`; they now live only
 as release assets.
 </details>
+
+## What's new in 0.1.19
+
+- **Auto input: “AI writes it.”** Give a rule a goal and connect an OpenAI-compatible API
+  (address, model, key — OpenAI, OpenRouter, Ollama, LM Studio and the like). Each time the rule
+  fires, the AI reads the terminal's recent output and writes the next instruction; when the goal
+  is met it ends that terminal, and when you should look it pauses it and tells you why. The key
+  stays in the OS keychain; note that terminal output is sent to that API.
+- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
+
+## What's new in 0.1.18
+
+- **“When the response ends” works in new Claude Code sessions.** In a session that had not saved
+  a conversation yet (just started, or right after `/clear`), auto input missed the end of the
+  first response and typed nothing. It sees it now, and a brand-new session waits for its first
+  response to end instead of getting the text right away.
+- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
+
+## What's new in 0.1.17
+
+- **Scheduled sends submit in AI CLIs.** A command scheduled into Claude Code or Codex was typed
+  but not submitted, and the next automatic send typed below it. Automatic sends now type the
+  text, wait until the terminal has shown it, then press Enter on their own, and they hold
+  instead of typing below text that was not submitted.
+- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
+
+## What's new in 0.1.16
+
+- **Auto input.** A new page (top-bar button, menu bar, pane right-click menu, command palette)
+  for rules that type a text and press Enter in chosen terminals when an AI CLI finishes its
+  response, every N minutes, after output goes quiet or when a phrase appears. Rules can send
+  steps in order and stop on a phrase, after a number of runs, after unchanged turns or at an end
+  time; **Send now** sends once. It holds and tells you why instead of sending into an approval
+  menu, a password prompt, half-typed input or an AI CLI waiting for your answer.
+- **One-off timed sends** moved onto the same page and get the same safety checks.
+- **Upgrading.** Restart the daemon from Settings › General. For Codex, apply its hook again in
+  Settings › Integrations to add `Stop`. Full notes: [RELEASE.md](RELEASE.md).
+
+## What's new in 0.1.15
+
+Windows installers only; macOS is still on 0.1.14. No feature changes: the source is 0.1.14 plus
+Windows build fixes, lint cleanups, and CI moved to GitHub-hosted runners.
 
 ## What's new in 0.1.14
 
@@ -197,7 +268,8 @@ installed — the gateway needs the 0.1.3 daemon. Full notes: [RELEASE.md](RELEA
 
 ## Quick start
 
-1. Open the DMG and drag **IYAGI Term** into Applications.
+1. macOS: open the DMG and drag **IYAGI Term** into Applications. Windows: run the installer.
+   The shortcuts below are the macOS ones; see [Features](#features) for Windows.
 2. Run `claude`, `codex` or `opencode` in any pane as you always do. IYAGI detects them by
    process and shows the agent, model and working/waiting state in the pane header.
 3. Split with `Cmd+D` / `Cmd+Shift+D`. Open the command palette with `Cmd+Shift+P`, settings with
@@ -233,7 +305,8 @@ level, where the work actually runs:
   tree stays over its memory limit is suspended. At critical pressure (under 1 GiB available, or
   when the kernel reports a crisis) the largest unfocused one goes first. They resume on their
   own, one at a time, once memory recovers. The session you are looking at and terminals you
-  protect are never frozen automatically.
+  protect are never frozen automatically. **Not available on Windows yet:** Windows has no
+  per-process suspend or kernel memory-pressure signal wired in, so this guard does not act there.
 - **Sessions outlive the app.** The daemon owns the PTYs. Closing the window or quitting the
   app leaves terminals running, and reopening reattaches with a screen snapshot plus the journal
   tail instead of re-rendering the whole session.
@@ -260,6 +333,34 @@ level, where the work actually runs:
   tabs; drag tabs to reorder or hold over one to merge. The layout editor (`Cmd+Shift+G`) shows
   every group as a card with a mini-map, and can regroup everything by Git repository after a
   preview — tabs are named after the project, with `-2`, `-3`… for duplicates
+- **Auto input.** Types text and presses Enter in chosen terminals (or all of them) when an AI
+  CLI finishes its response, on an interval, after output has been quiet for a while, or when a
+  phrase appears — to send `continue` to an AI CLI that has no loop of its own, or to repeat a
+  command. “When a response finishes” uses Claude Code's own session status and OpenCode's
+  injected plugin as they are; Codex needs its hook applied in Settings › Integrations. It
+  holds and tells you instead of sending while the AI CLI waits for your answer, a permission
+  request is pending (hooks) or an approval or selection menu, a password prompt or half-typed
+  input is on screen; it waits while you type or while Claude Code is still working. When a
+  response ends right after a send (usage limit, error, nothing left to do) it backs off from 30
+  seconds upward, and when Claude Code reports its usage limit used up it sends after the reset.
+  Instead of repeating one text, “Steps in order” sends a list (plan → implement → test …) one
+  step per turn, and a step that could not be written is retried shortly rather than skipped.
+  With “AI writes it” the text comes from an AI: write a goal and connect an OpenAI-compatible
+  API (address, model and key — OpenAI, OpenRouter, Ollama, LM Studio and the like), and each
+  send passes the goal and the terminal's recent output (up to about 12,000 characters) to that
+  API and types the instruction it returns. When the AI answers that the goal is met, that
+  terminal is done; when it answers that you should look (a question, an approval menu, a risky
+  step), the terminal pauses and you are told. The key stays in the OS keychain and is never
+  shown again; note that terminal output is sent to that API.
+  With an unchanged-turn limit, it stops and tells you when that many turns in a row leave the
+  AI CLI's Git repository without a new commit or a changed file (it looks only at file names,
+  sizes and modification times, never contents). An end time (say 7 AM) stops an overnight rule
+  on schedule, and if it passed while the computer slept the rule ends as soon as it wakes.
+  “Send now” on a running rule sends once without waiting for its condition; the same safety
+  checks apply, and if one blocks the send you see why.
+  Rules can stop on a phrase or after a number of runs and can be limited to panes running
+  an AI CLI; one-off timed sends live on the same page (top-bar button, pane right-click menu,
+  command palette). The daemon runs the rules, so they keep going with the window closed
 - Trackpad two-finger swipe between tabs (configurable)
 - **Safe clipboard and links.** Pastes over 1 MiB are refused and control sequences stripped,
   bracketed paste is used only when the program enables it, program clipboard writes (OSC 52)
@@ -459,7 +560,7 @@ Apple Silicon; omit it on x86_64 hosts. The image pins Rust 1.89, the workspace 
 ### Releasing
 
 Releases are tagged `v<version>` and published as GitHub Releases with the signed, notarized
-DMG attached; installers are no longer committed to the repository. The full checklist — version
+macOS DMG and the unsigned Windows installers attached; installers are no longer committed to the repository. The full checklist — version
 bump, build, notarization, `gh release create` — is in [releases/README.md](releases/README.md).
 
 ## Documentation
@@ -478,7 +579,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.14** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.19** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

@@ -169,6 +169,10 @@ uuid_newtype!(
     /// Scheduled command id (one-shot PTY input at a future time).
     ScheduleId
 );
+uuid_newtype!(
+    /// Automation rule id (standing "type this into these terminals when …").
+    AutomationId
+);
 
 /// PID + start token + boot id triple. PID reuse protection: all three must
 /// match before any signal or ownership claim (spec `01-contracts.md` §1).

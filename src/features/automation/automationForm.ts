@@ -1,0 +1,310 @@
+/**
+ * 자동 입력 화면의 폼 모델(순수 — 컴포넌트 밖에서 시험한다).
+ *
+ * 폼은 사람이 고치기 쉬운 모양(값 + 단위 문자열, 대상 종류, CLI 필터 방식)을 들고, 보낼 때만
+ * 계약의 `AutomationSpec`으로 바꾼다. "한 번(시각)"은 규칙이 아니라 예약 명령(`schedule.create`)
+ * 이므로 따로 다룬다.
+ */
+import type { AutomationRule } from "../../generated/AutomationRule";
+import type { AutomationSpec } from "../../generated/AutomationSpec";
+import type { AutomationTrigger } from "../../generated/AutomationTrigger";
+import type { PaneMeta, TabState } from "../../store/workbenchStore";
+import { listLeaves } from "../terminal/splitTree";
+import { terminalDisplayTitle } from "../terminal/shellEnvironment";
+import { layoutTabName } from "../terminal/layoutDrag";
+import { COMMAND_MAX_BYTES, fromLocalInputValue, toLocalInputValue, utf8ByteLength } from "../schedule/scheduleText";
+import { automationSpecError, splitDuration, UNIT_MS, type DurationUnit } from "./automationSpec";
+
+/** 처음 열 때 "한 번(시각)"의 기본값: 5분 뒤. */
+export const DEFAULT_ONCE_LEAD_MS = 5 * 60 * 1_000;
+
+export type TriggerChoice = "agent_done" | "every" | "idle" | "output" | "once";
+export const TRIGGER_CHOICES: readonly TriggerChoice[] = ["agent_done", "idle", "every", "output", "once"];
+
+/**
+ * 응답 끝을 스스로 알리는 AI CLI — 화면을 연 자리에서 이것이 돌면 "응답이 끝나면"을 기본으로
+ * 한다. Claude Code는 세션 레지스트리로, OpenCode는 데몬이 넣는 플러그인으로 알린다(Codex는
+ * 사용자가 hook을 적용해야 알 수 있어 기본으로 고르지 않는다).
+ */
+const TURN_SIGNALING_AGENTS: ReadonlySet<string> = new Set(["claude", "opencode"]);
+
+/** AI CLI 필터 방식: 가리지 않음(None) · AI CLI가 돌 때만(Some([])) · 고른 CLI만(Some([..])). */
+export type AgentMode = "any" | "anyAi" | "only";
+
+/**
+ * 보낼 텍스트 방식: 같은 텍스트 되풀이 · 차례대로(보낼 때마다 다음 단계, 다 보내면 끝) · AI가
+ * 작성(보낼 때마다 목표와 화면을 AI 연결에 보내 받은 다음 지시).
+ */
+export type TextMode = "same" | "steps" | "ai";
+
+export interface AutomationFormState {
+  /** 고치는 중인 규칙(없으면 새 규칙). */
+  editingRuleId: string | null;
+  name: string;
+  targetKind: "sessions" | "all";
+  sessionIds: string[];
+  agentMode: AgentMode;
+  agents: string[];
+  trigger: TriggerChoice;
+  everyValue: string;
+  everyUnit: DurationUnit;
+  idleValue: string;
+  idleUnit: DurationUnit;
+  phrase: string;
+  /** `datetime-local` 값(로컬 시각). */
+  onceAt: string;
+  text: string;
+  textMode: TextMode;
+  /** 차례대로 보낼 단계(빈 칸은 보낼 때 뺀다). */
+  steps: string[];
+  /** AI가 작성할 때 맡기는 목표·지침. */
+  goal: string;
+  submit: boolean;
+  stopPhrase: string;
+  maxFires: string;
+  /** 변경 없는 차례 한도(""면 보지 않음). */
+  stallLimit: string;
+  /** 끝낼 시각(`datetime-local` 값, ""면 없음). */
+  endAt: string;
+  pauseOnUserInput: boolean;
+}
+
+/** 대상으로 고를 수 있는 살아 있는 터미널 하나(탭 순서·분할 순서). */
+export interface LiveTerminal {
+  leafId: string;
+  sessionId: string;
+  tabId: string;
+  tabName: string;
+  title: string;
+  /** 감지된 AI CLI id(claude·codex·opencode·kimi). */
+  agent: string | null;
+  cwd: string | null;
+}
+
+/** 탭에 놓인 pane 가운데 세션이 살아 있는 것 — 데몬이 받아 주는 대상만 고르게 한다. */
+export function liveTerminals(tabs: readonly TabState[], panes: Readonly<Record<string, PaneMeta>>): LiveTerminal[] {
+  const out: LiveTerminal[] = [];
+  for (const tab of tabs) {
+    if (tab.kind !== "terminal" || !tab.root) continue;
+    const tabName = layoutTabName(tabs, tab.id);
+    for (const leaf of listLeaves(tab.root)) {
+      const pane = panes[leaf.id];
+      if (!pane || pane.sessionId == null || pane.phase === "exited" || pane.phase === "failed") continue;
+      out.push({
+        leafId: pane.leafId,
+        sessionId: pane.sessionId,
+        tabId: tab.id,
+        tabName,
+        title: terminalDisplayTitle(pane.terminalTitle ?? pane.title),
+        agent: pane.agent?.agent ?? null,
+        cwd: pane.cwd ?? null,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * 새 규칙의 기본값. 화면을 연 자리의 터미널을 고르고, 거기서 AI CLI가 돌면 "AI CLI가 돌 때만"을
+ * 기본으로 한다 — CLI가 끝난 뒤 맨 셸에 continue 같은 텍스트가 들어가지 않게. 응답 끝을 알리는
+ * CLI면 조건도 "응답이 끝나면"으로 둔다.
+ */
+export function defaultForm(preselect: LiveTerminal | null, nowMs: number): AutomationFormState {
+  return {
+    editingRuleId: null,
+    name: "",
+    targetKind: "sessions",
+    sessionIds: preselect ? [preselect.sessionId] : [],
+    agentMode: preselect?.agent ? "anyAi" : "any",
+    agents: [],
+    trigger: preselect?.agent && TURN_SIGNALING_AGENTS.has(preselect.agent) ? "agent_done" : "idle",
+    everyValue: "10",
+    everyUnit: "m",
+    idleValue: "5",
+    idleUnit: "m",
+    phrase: "",
+    onceAt: toLocalInputValue(nowMs + DEFAULT_ONCE_LEAD_MS),
+    text: "",
+    textMode: "same",
+    steps: ["", ""],
+    goal: "",
+    submit: true,
+    stopPhrase: "",
+    maxFires: "",
+    stallLimit: "",
+    endAt: "",
+    pauseOnUserInput: true,
+  };
+}
+
+/** 규칙을 고치는 폼. 이미 끝난 터미널은 대상에서 뺀다(데몬이 거절한다). */
+export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[], nowMs: number): AutomationFormState {
+  const spec = rule.spec;
+  const base = defaultForm(null, nowMs);
+  const liveIds = new Set(live.map((terminal) => terminal.sessionId));
+  const form: AutomationFormState = {
+    ...base,
+    editingRuleId: rule.rule_id,
+    name: spec.name,
+    targetKind: spec.target.kind,
+    sessionIds: spec.target.kind === "sessions" ? spec.target.session_ids.filter((id) => liveIds.has(id)) : [],
+    agentMode: spec.agents == null ? "any" : spec.agents.length === 0 ? "anyAi" : "only",
+    agents: spec.agents ?? [],
+    trigger: spec.trigger.kind,
+    text: spec.text,
+    textMode: spec.writer != null ? "ai" : spec.steps != null ? "steps" : "same",
+    steps: spec.steps != null && spec.steps.length > 0 ? [...spec.steps] : base.steps,
+    goal: spec.writer?.goal ?? "",
+    submit: spec.submit,
+    stopPhrase: spec.stop_phrase ?? "",
+    maxFires: spec.max_fires != null ? String(spec.max_fires) : "",
+    stallLimit: spec.stall_limit != null ? String(spec.stall_limit) : "",
+    endAt: spec.end_at_ms != null ? toLocalInputValue(spec.end_at_ms) : "",
+    pauseOnUserInput: spec.pause_on_user_input,
+  };
+  if (spec.trigger.kind === "every") {
+    const { value, unit } = splitDuration(spec.trigger.interval_ms);
+    form.everyValue = String(value);
+    form.everyUnit = unit;
+  } else if (spec.trigger.kind === "idle") {
+    const { value, unit } = splitDuration(spec.trigger.quiet_ms);
+    form.idleValue = String(value);
+    form.idleUnit = unit;
+  } else if (spec.trigger.kind === "output") {
+    form.phrase = spec.trigger.phrase;
+  }
+  return form;
+}
+
+/** "값 + 단위"를 ms로. 숫자가 아니면 NaN(검증이 간격 오류로 잡는다). */
+function durationMs(value: string, unit: DurationUnit): number {
+  const trimmed = value.trim();
+  if (trimmed === "") return Number.NaN;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? Math.round(n * UNIT_MS[unit]) : Number.NaN;
+}
+
+/** 폼 → 계약의 규칙 정의("한 번" 말고). 문구·이름의 앞뒤 공백은 보이지 않으므로 걷는다. */
+export function specFromForm(form: AutomationFormState): AutomationSpec {
+  let trigger: AutomationTrigger;
+  if (form.trigger === "every") {
+    trigger = { kind: "every", interval_ms: durationMs(form.everyValue, form.everyUnit) };
+  } else if (form.trigger === "idle") {
+    trigger = { kind: "idle", quiet_ms: durationMs(form.idleValue, form.idleUnit) };
+  } else if (form.trigger === "agent_done") {
+    trigger = { kind: "agent_done" };
+  } else {
+    trigger = { kind: "output", phrase: form.phrase.trim() };
+  }
+  const maxFires = form.maxFires.trim();
+  const stallLimit = form.stallLimit.trim();
+  const endAt = form.endAt.trim();
+  const stopPhrase = form.stopPhrase.trim();
+  const steps = form.textMode === "steps" ? form.steps.filter((step) => step.trim() !== "") : null;
+  const writer = form.textMode === "ai" ? { goal: form.goal } : null;
+  return {
+    name: form.name.trim(),
+    target: form.targetKind === "all" ? { kind: "all" } : { kind: "sessions", session_ids: [...form.sessionIds] },
+    agents: form.agentMode === "any" ? null : form.agentMode === "anyAi" ? [] : [...form.agents],
+    trigger,
+    text: steps === null && writer === null ? form.text : "",
+    steps,
+    writer,
+    submit: form.submit,
+    stop_phrase: stopPhrase === "" ? null : stopPhrase,
+    max_fires: maxFires === "" ? null : Number(maxFires),
+    stall_limit: stallLimit === "" ? null : Number(stallLimit),
+    end_at_ms: endAt === "" ? null : fromLocalInputValue(endAt),
+    pause_on_user_input: form.pauseOnUserInput,
+  };
+}
+
+/** 규칙 폼의 첫 문제(i18n 키). */
+export function ruleFormError(form: AutomationFormState, nowMs: number = Date.now()): string | null {
+  if (form.agentMode === "only" && form.agents.length === 0) return "automation.error.agents";
+  const spec = specFromForm(form);
+  const error = automationSpecError(spec);
+  if (error) return error;
+  if (spec.end_at_ms != null && spec.end_at_ms <= nowMs) return "automation.error.endPast";
+  return null;
+}
+
+/** `nowMs` 뒤에 처음 오는 로컬 `hour`시 정각(끝낼 시각 바로 고르기 — "아침 7시"). */
+export function nextLocalHour(nowMs: number, hour: number): number {
+  const at = new Date(nowMs);
+  at.setHours(hour, 0, 0, 0);
+  if (at.getTime() <= nowMs) at.setDate(at.getDate() + 1);
+  return at.getTime();
+}
+
+/** "한 번(시각)" 예약 요청 — 고른 터미널마다 하나. */
+export interface OncePlan {
+  sessionIds: string[];
+  command: string;
+  fireAtMs: number;
+}
+
+/** 예약 폼 → 요청(또는 첫 문제의 i18n 키). "모든 터미널"은 지금 열린 터미널 전부다. */
+export function oncePlan(
+  form: AutomationFormState,
+  live: readonly LiveTerminal[],
+  nowMs: number,
+): OncePlan | { error: string } {
+  const liveIds = new Set(live.map((terminal) => terminal.sessionId));
+  const sessionIds =
+    form.targetKind === "all" ? [...liveIds] : form.sessionIds.filter((id) => liveIds.has(id));
+  if (sessionIds.length === 0) return { error: "automation.error.targets" };
+  if (form.text.trim() === "") return { error: "automation.error.onceText" };
+  if (utf8ByteLength(form.text) > COMMAND_MAX_BYTES || form.text.includes("\0")) {
+    return { error: "automation.error.text" };
+  }
+  const fireAtMs = fromLocalInputValue(form.onceAt);
+  if (!Number.isFinite(fireAtMs) || fireAtMs <= nowMs) return { error: "automation.error.past" };
+  return { sessionIds, command: form.text, fireAtMs };
+}
+
+/** 탭별로 묶은 대상 목록(고르기 화면). */
+export function groupByTab(live: readonly LiveTerminal[]): { tabId: string; tabName: string; items: LiveTerminal[] }[] {
+  const groups: { tabId: string; tabName: string; items: LiveTerminal[] }[] = [];
+  for (const terminal of live) {
+    const last = groups[groups.length - 1];
+    if (last && last.tabId === terminal.tabId) last.items.push(terminal);
+    else groups.push({ tabId: terminal.tabId, tabName: terminal.tabName, items: [terminal] });
+  }
+  return groups;
+}
+
+/**
+ * 목록(규칙 카드·예약·기록)에서 터미널을 부를 이름. 제목이 하나뿐이면 제목만, 다른 탭과 겹치면
+ * 탭 이름을 앞에 붙이고, 같은 탭 안에서도 겹치면 배치 순번(#1, #2…)을 붙인다 — 열 개 pane이
+ * 모두 "claude"여도 어느 터미널인지 읽힌다.
+ */
+export function terminalLabels(live: readonly LiveTerminal[]): Map<string, string> {
+  const byTitle = new Map<string, LiveTerminal[]>();
+  for (const terminal of live) {
+    const group = byTitle.get(terminal.title);
+    if (group) group.push(terminal);
+    else byTitle.set(terminal.title, [terminal]);
+  }
+  const labels = new Map<string, string>();
+  for (const [title, group] of byTitle) {
+    if (group.length === 1) {
+      labels.set(group[0].sessionId, title);
+      continue;
+    }
+    const perTab = new Map<string, number>();
+    for (const terminal of group) perTab.set(terminal.tabId, (perTab.get(terminal.tabId) ?? 0) + 1);
+    const seen = new Map<string, number>();
+    for (const terminal of group) {
+      const base = `${terminal.tabName} · ${title}`;
+      if ((perTab.get(terminal.tabId) ?? 0) < 2) {
+        labels.set(terminal.sessionId, base);
+        continue;
+      }
+      const n = (seen.get(terminal.tabId) ?? 0) + 1;
+      seen.set(terminal.tabId, n);
+      labels.set(terminal.sessionId, `${base} #${n}`);
+    }
+  }
+  return labels;
+}

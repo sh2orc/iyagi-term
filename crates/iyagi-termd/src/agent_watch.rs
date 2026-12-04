@@ -292,6 +292,10 @@ struct Watched {
     /// [`resolved`](Self::resolved)가 있는데 재확인이 연속으로 실패한 횟수.
     /// [`RESOLVE_FAILURE_LIMIT`]에 닿으면 알던 값을 버린다.
     resolve_failures: u32,
+    /// 세션을 알아내지 못한 틱에 에이전트가 스스로 알린 지금 상태
+    /// ([`agent_session::live_status`]) — 대화가 저장되기 전(새로 띄운 세션·`/clear`
+    /// 직후)에도 응답 끝 신호와 활동 표시가 돌게 한다. 알아내면 비운다.
+    live_status: Option<String>,
     /// 이 (agent, pid)를 처음 본 시각. (agent, pid)가 그대로인 한 유지해
     /// 표시용 경과 시간이 흔들리지 않게 한다.
     detected_at_ms: u64,
@@ -442,6 +446,7 @@ fn tick(state: &Arc<DaemonState>, watched: &mut HashMap<WorkloadId, Watched>) {
                     pid,
                     resolved: None,
                     resolve_failures: 0,
+                    live_status: None,
                     detected_at_ms: now,
                     ticks: 0,
                     persisted: None,
@@ -460,14 +465,17 @@ fn tick(state: &Arc<DaemonState>, watched: &mut HashMap<WorkloadId, Watched>) {
                     Some(resolved) => {
                         watch.resolved = Some(resolved);
                         watch.resolve_failures = 0;
+                        watch.live_status = None;
                     }
                     // 연속 실패가 쌓이면 알던 세션을 버린다 — 대화가 끝났는데도
                     // (레지스트리 파일이 사라졌는데도) 예전 id를 계속 브로드캐스트
-                    // ·저장하면 목록에 유령 대화가 `active`로 남는다.
+                    // ·저장하면 목록에 유령 대화가 `active`로 남는다. 상태는 따로
+                    // 읽는다: 저장된 대화가 아직 없어도 에이전트는 지금 상태를 알린다.
                     None => {
                         if note_resolve_failure(&mut watch.resolve_failures) {
                             watch.resolved = None;
                         }
+                        watch.live_status = agent_session::live_status(&agent, pid, brief);
                     }
                 }
             }
@@ -524,6 +532,12 @@ fn tick(state: &Arc<DaemonState>, watched: &mut HashMap<WorkloadId, Watched>) {
                         status.session_status = previous.session_status.clone();
                     }
                 }
+            }
+            // 대화가 아직 저장되지 않은 세션(복구 대상이 아니라 id는 싣지 않는다)도
+            // 지금 상태는 싣는다. `/clear` 직후처럼 알던 세션이 남아 있어도 이쪽이
+            // 지금 것이다.
+            if let Some(live) = &watch.live_status {
+                status.session_status = Some(live.clone());
             }
             match watch.model.current() {
                 Some((observation, source)) => {

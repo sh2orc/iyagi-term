@@ -72,6 +72,26 @@ pub fn resolve(agent: &str, pid: u32, brief: &ProcessBrief) -> Option<Resolved> 
     }
 }
 
+/// 에이전트가 스스로 알린 지금 상태(Claude 레지스트리 `status`). [`resolve`]는 대화가
+/// 저장되기 전(새로 띄운 세션·`/clear` 직후)의 세션을 복구 대상이 아니라서 내주지
+/// 않지만, 그동안에도 레지스트리는 `busy`·`idle`을 알린다 — 응답 끝 신호와 활동
+/// 표시에는 그 상태가 필요하다. 세션 id는 주지 않는다.
+pub fn live_status(agent: &str, pid: u32, brief: &ProcessBrief) -> Option<String> {
+    if brief.pid != pid {
+        return None;
+    }
+    match agent {
+        "claude" => claude_live_status(&claude_home()?, pid),
+        _ => None,
+    }
+}
+
+fn claude_live_status(claude_home: &Path, pid: u32) -> Option<String> {
+    let path = claude_home.join("sessions").join(format!("{pid}.json"));
+    let text = read_bounded(&path, REGISTRY_READ_MAX)?;
+    parse_claude_registry(&text, pid)?.status
+}
+
 /// 관찰된 실행 파일 경로 — 그 파일 이름이 에이전트 바이너리 이름과 같을
 /// 때만. node/python 래퍼 설치는 `None`이다(복구 실행의 후보로 쓸 수 없다:
 /// `node cli.js`를 그대로 되살리면 우리가 모르는 인수가 빠진다).
@@ -181,10 +201,8 @@ pub(crate) fn claude_resume_id<'a>(program: &str, argv: &'a [String]) -> Option<
         }
         let id = if arg == "--resume" || arg == "-r" {
             args.next()?.as_str()
-        } else if let Some(id) = arg.strip_prefix("--resume=") {
-            id
         } else {
-            return None;
+            arg.strip_prefix("--resume=")?
         };
         return uuid::Uuid::parse_str(id).ok().map(|_| id);
     }
@@ -550,6 +568,37 @@ mod tests {
         );
         fs::remove_file(&transcript).unwrap();
         assert!(resolve_claude(dir.path(), 13185).is_none());
+    }
+
+    /// 대화가 저장되기 전(새로 띄운 세션·`/clear` 직후)에도 지금 상태는 읽는다 —
+    /// 기다리는 것은 복구할 세션 id뿐이다. 그러지 않으면 새 Claude의 응답 끝을 영영
+    /// 알지 못한다(자동 입력 "응답이 끝나면"이 `no-turn-signal`에 머문다).
+    #[test]
+    fn claude_live_status_is_read_before_any_transcript_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("sessions")).unwrap();
+        fs::write(dir.path().join("sessions/13185.json"), registry_json(13185)).unwrap();
+        assert!(resolve_claude(dir.path(), 13185).is_none());
+        assert_eq!(
+            claude_live_status(dir.path(), 13185).as_deref(),
+            Some("idle")
+        );
+        let busy = registry_json(13185).replace(r#""status":"idle""#, r#""status":"busy""#);
+        fs::write(dir.path().join("sessions/13185.json"), busy).unwrap();
+        assert_eq!(
+            claude_live_status(dir.path(), 13185).as_deref(),
+            Some("busy")
+        );
+        // 없는 파일·다른 프로세스가 남긴 파일은 이 프로세스의 상태가 아니다.
+        assert_eq!(claude_live_status(dir.path(), 4242), None);
+        fs::write(dir.path().join("sessions/4242.json"), registry_json(13185)).unwrap();
+        assert_eq!(claude_live_status(dir.path(), 4242), None);
+        // 트리에서 고른 프로세스와 pid가 어긋나면 읽지 않는다.
+        assert_eq!(
+            live_status("claude", 13185, &brief(999, Some("/bin/claude"))),
+            None
+        );
+        assert_eq!(live_status("codex", 1, &brief(1, Some("/bin/codex"))), None);
     }
 
     #[test]

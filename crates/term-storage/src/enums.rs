@@ -6,6 +6,7 @@
 //! instead of serde: unknown stored text becomes `None` (mapped to
 //! [`crate::error::StorageError::Corrupt`]) instead of a serde parse error.
 
+use term_contracts::automation::AutomationStatus;
 use term_contracts::launch::{Enforcement, LaunchMode};
 use term_contracts::metrics::UsageCoverage;
 use term_contracts::schedule::ScheduledCommandStatus;
@@ -172,6 +173,25 @@ pub(crate) fn scheduled_status_from_str(s: &str) -> Option<ScheduledCommandStatu
     })
 }
 
+// --- AutomationStatus (automation_rules.status CHECK list) ---
+
+pub(crate) fn automation_status_to_str(status: AutomationStatus) -> &'static str {
+    match status {
+        AutomationStatus::Active => "active",
+        AutomationStatus::Paused => "paused",
+        AutomationStatus::Ended => "ended",
+    }
+}
+
+pub(crate) fn automation_status_from_str(s: &str) -> Option<AutomationStatus> {
+    Some(match s {
+        "active" => AutomationStatus::Active,
+        "paused" => AutomationStatus::Paused,
+        "ended" => AutomationStatus::Ended,
+        _ => return None,
+    })
+}
+
 // --- requests.outcome ---
 
 pub(crate) fn request_outcome_to_str(outcome: crate::types::RequestOutcome) -> &'static str {
@@ -313,5 +333,21 @@ mod tests {
         assert_eq!(queue_reason_from_str("WAIT_A_BIT"), None);
         assert_eq!(scheduled_status_from_str("PENDING"), None);
         assert_eq!(scheduled_status_from_str("running"), None);
+        for status in [
+            AutomationStatus::Active,
+            AutomationStatus::Paused,
+            AutomationStatus::Ended,
+        ] {
+            assert_eq!(
+                automation_status_from_str(automation_status_to_str(status)),
+                Some(status)
+            );
+            // 저장 문자열 == 계약 직렬화 문자열(스키마 CHECK 목록과 1:1).
+            assert_eq!(
+                serde_json::to_string(&status).unwrap(),
+                format!("\"{}\"", automation_status_to_str(status))
+            );
+        }
+        assert_eq!(automation_status_from_str("ACTIVE"), None);
     }
 }

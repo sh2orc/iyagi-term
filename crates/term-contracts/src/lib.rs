@@ -18,6 +18,7 @@
 
 pub mod agent_session;
 pub mod auto_continue;
+pub mod automation;
 pub mod defaults;
 pub mod error;
 pub mod gate;
@@ -40,10 +41,18 @@ pub use agent_session::{
     AgentSessionRecord, AgentSessionReport, AgentSessionReportResult, AgentSessionSource,
 };
 pub use auto_continue::{AutoContinuePayload, AutoContinueState};
+pub use automation::{
+    AutomationAction, AutomationAiConfig, AutomationAiConfigResult, AutomationAiSetParams,
+    AutomationAiTestResult, AutomationChange, AutomationChangedPayload, AutomationCreateParams,
+    AutomationDeleteParams, AutomationDeleteResult, AutomationListResult, AutomationRule,
+    AutomationRuleResult, AutomationSpec, AutomationStatus, AutomationTarget,
+    AutomationTargetPhase, AutomationTargetState, AutomationTrigger, AutomationUpdateParams,
+    AutomationWriter,
+};
 pub use error::{ErrorCode, RpcError};
 pub use ids::{
-    BootId, ConnectionId, ProcessIdentity, RequestId, ScheduleId, SessionId, U64String, ViewId,
-    WorkloadId,
+    AutomationId, BootId, ConnectionId, ProcessIdentity, RequestId, ScheduleId, SessionId,
+    U64String, ViewId, WorkloadId,
 };
 pub use intervention::{InterventionKind, InterventionNotice, InterventionReport};
 pub use launch::{

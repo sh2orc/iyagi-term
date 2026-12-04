@@ -9,6 +9,7 @@
 //! * `kimi` — Kimi Code 멤버십 할당량(CLI 로그인 또는 멤버십 키).
 //! * `claude_usage` — Claude Code 상태줄 사용량 캡처 스크립트 관리.
 //! * `shell_profiles` — zsh `ccd`/`ccg` 프로필 설치(동의 기반).
+//! * `powershell_profiles` — PowerShell 7·Windows PowerShell `ccd`/`ccg` 설치.
 //! * `hooks_json` — CLI hooks settings.json 편집(claude/codex 공용).
 //!
 //! 이 crate에 tauri/React/Ratatui 타입이 들어가지 않는다. bridge는 얇은
@@ -18,6 +19,7 @@ pub mod claude_usage;
 pub mod daemon_name;
 pub mod hooks_json;
 pub mod kimi;
+pub mod powershell_profiles;
 pub mod shell_profiles;
 pub mod subscriptions;
 pub mod system;

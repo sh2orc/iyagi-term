@@ -1,10 +1,10 @@
 /**
- * zsh 셸 명령(ccd/ccg) 설치 연동 — 프론트 측 순수 판정 + Tauri 명령 래퍼.
+ * zsh/PowerShell 셸 명령(ccd/ccg) 설치 연동 — 프론트 측 순수 판정 + Tauri 래퍼.
  *
  * `ccd`는 Claude Code를 Anthropic 인증 그대로, `ccg`는 설정에 저장한 Z.ai
- * 키로 GLM에 붙여 실행하는 zsh 함수다. 파일을 실제로 만들고 `~/.zshrc`를
- * 고치는 일은 전부 Rust(`shell_profiles_*` 명령)가 한다 — 이 모듈은 그
- * 상태를 UI 판정으로 정리하고, 명령을 부르는 얇은 래퍼만 갖는다.
+ * 키로 GLM에 붙여 실행하는 셸 함수다. 함수 파일과 셸 프로필을 실제로 고치는
+ * 일은 전부 Rust(`shell_profiles_*` 명령)가 한다 — 이 모듈은 그 상태를 UI
+ * 판정으로 정리하고, 명령을 부르는 얇은 래퍼만 갖는다.
  *
  * 동의 계약(§2.1): 상태 조회 → 추가될 줄 미리보기 → 사용자가 "적용"을
  * 눌러야 파일을 고친다. 브라우저 dev(비-Tauri)에서는 수동 안내(붙여넣기
@@ -15,10 +15,14 @@
 
 import { tauriIpcAdapter } from "../bridge/ipc";
 
+export type ShellProfileTarget = "zsh" | "powershell" | "pwsh";
+
 /** 설치할 수 없는 사유 — Rust `ShellProfilesStatus.reason`의 미러. */
 export type ShellProfilesReason =
   | "windows"
   | "shell_not_zsh"
+  | "shell_not_powershell"
+  | "profile_path_unavailable"
   | "daemon_binary_missing"
   | "no_home";
 
@@ -41,10 +45,12 @@ export interface ShellProfileConflict {
 
 /** `shell_profiles_*` 세 명령이 모두 돌려주는 상태(camelCase JSON). */
 export interface ShellProfilesStatus {
+  target: ShellProfileTarget;
+  availableTargets: ShellProfileTarget[];
   /** 이 기기에서 설치 가능한가(false면 reason이 사유). */
   supported: boolean;
   reason: ShellProfilesReason | null;
-  /** 로그인 셸 경로(알 수 없으면 null). */
+  /** 로그인 셸 또는 선택한 PowerShell 실행 파일 경로(알 수 없으면 null). */
   shell: string | null;
   rcPath: string;
   rcExists: boolean;
@@ -236,11 +242,14 @@ export function isConflictError(value: unknown): boolean {
 
 // ------------------------------------------------------------ Tauri 명령
 
-export function getShellProfilesStatus(mainModel?: string): Promise<ShellProfilesStatus> {
-  return tauriIpcAdapter.invoke<ShellProfilesStatus>(
-    "shell_profiles_status",
-    mainModel === undefined ? undefined : { mainModel },
-  );
+export function getShellProfilesStatus(
+  mainModel?: string,
+  target?: ShellProfileTarget,
+): Promise<ShellProfilesStatus> {
+  return tauriIpcAdapter.invoke<ShellProfilesStatus>("shell_profiles_status", {
+    ...(mainModel === undefined ? {} : { mainModel }),
+    ...(target === undefined ? {} : { target }),
+  });
 }
 
 /**
@@ -250,16 +259,21 @@ export function getShellProfilesStatus(mainModel?: string): Promise<ShellProfile
 export function applyShellProfiles(
   mainModel: string,
   replaceExisting = false,
+  target?: ShellProfileTarget,
 ): Promise<ShellProfilesStatus> {
   return tauriIpcAdapter.invoke<ShellProfilesStatus>("shell_profiles_apply", {
     mainModel,
     replaceExisting,
+    ...(target === undefined ? {} : { target }),
   });
 }
 
-export function removeShellProfiles(mainModel?: string): Promise<ShellProfilesStatus> {
-  return tauriIpcAdapter.invoke<ShellProfilesStatus>(
-    "shell_profiles_remove",
-    mainModel === undefined ? undefined : { mainModel },
-  );
+export function removeShellProfiles(
+  mainModel?: string,
+  target?: ShellProfileTarget,
+): Promise<ShellProfilesStatus> {
+  return tauriIpcAdapter.invoke<ShellProfilesStatus>("shell_profiles_remove", {
+    ...(mainModel === undefined ? {} : { mainModel }),
+    ...(target === undefined ? {} : { target }),
+  });
 }

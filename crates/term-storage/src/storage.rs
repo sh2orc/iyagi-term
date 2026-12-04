@@ -9,7 +9,8 @@ use std::thread::JoinHandle;
 
 use rusqlite::{Connection, OpenFlags};
 use term_contracts::agent_session::AgentSessionRecord;
-use term_contracts::ids::{RequestId, ScheduleId, SessionId, WorkloadId};
+use term_contracts::automation::AutomationRule;
+use term_contracts::ids::{AutomationId, RequestId, ScheduleId, SessionId, WorkloadId};
 use term_contracts::mission::types::{Id as MissionId, Mission};
 use term_contracts::schedule::{ScheduledCommand, ScheduledCommandStatus};
 use term_contracts::snapshot::QueueReason;
@@ -407,6 +408,42 @@ impl Storage {
             now_ms,
             reply,
         })
+    }
+
+    // -- automation rules -----------------------------------------------------
+
+    /// 새 자동 입력 규칙을 저장한다(대상별 진행 상황은 저장하지 않는다).
+    pub fn insert_automation_rule(&self, rule: AutomationRule) -> StorageResult<()> {
+        self.exec(|reply| WriterCommand::InsertAutomationRule {
+            rule: Box::new(rule),
+            reply,
+        })
+    }
+
+    /// 규칙의 정의·상태를 덮어쓴다. 없는 규칙이면 false.
+    pub fn update_automation_rule(&self, rule: AutomationRule) -> StorageResult<bool> {
+        self.exec(|reply| WriterCommand::UpdateAutomationRule {
+            rule: Box::new(rule),
+            reply,
+        })
+    }
+
+    /// 규칙을 지운다. 이미 없으면 false.
+    pub fn delete_automation_rule(&self, id: &AutomationId) -> StorageResult<bool> {
+        self.exec(|reply| WriterCommand::DeleteAutomationRule {
+            id: id.clone(),
+            reply,
+        })
+    }
+
+    /// 끝난 규칙을 최근 `keep`개만 남기고 지운다.
+    pub fn prune_ended_automation_rules(&self, keep: usize) -> StorageResult<usize> {
+        self.exec(|reply| WriterCommand::PruneEndedAutomationRules { keep, reply })
+    }
+
+    /// 저장된 규칙 전부(살아 있는 것 먼저). 읽지 못하는 행은 건너뛴다.
+    pub fn list_automation_rules(&self) -> StorageResult<Vec<AutomationRule>> {
+        self.read(queries::list_automation_rules)
     }
 
     /// 실행이 가까운 진행 중 예약 우선, 그다음 최근 완료 순(상한 `limit`건).

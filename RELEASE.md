@@ -5,6 +5,193 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md).
 
+## 0.1.19 — 2026-12-04
+
+Auto input can now let an AI write what it types: give a rule a goal and an OpenAI-compatible API,
+and each time the rule fires the AI reads the terminal and writes the next instruction.
+
+### New
+
+- **“AI writes it.”** A third way to choose what a rule sends, next to “Same text each time” and
+  “Steps in order”. Write a goal and connect an OpenAI-compatible chat completions API (address,
+  model and key — OpenAI, OpenRouter, Ollama, LM Studio and the like). Each time the rule's
+  condition is met, the daemon sends the goal, the terminal's recent output (up to about 12,000
+  characters) and the last five instructions it wrote to that API, then types the instruction it
+  returns. The AI can instead answer that the goal is met, which ends that terminal, or that you
+  should look — a question only you can answer, an approval menu, a risky or irreversible step,
+  the same failure again — which pauses that terminal, tells you why and raises a desktop
+  notification. Resume the rule to go on.
+- **The same safety checks.** Nothing is typed while an approval or selection menu, a password
+  prompt or half-typed input is on screen, while you type, or while the AI CLI works; max runs,
+  the stop phrase, the end time and the unchanged-turn limit apply as before. A reply is dropped
+  when the terminal moved while the AI was writing, and an instruction containing the rule's
+  stop or trigger phrase is not sent, since its echo would end or retrigger the rule. Switching a
+  rule to “AI writes it” limits it to terminals running an AI CLI and suggests at most 20 runs.
+- **One connection, key in the keychain.** The connection is set up once on the Auto Input page
+  and shared by every AI-written rule; “Save and test” calls it right away. The key is stored in
+  the OS keychain and never shown again, and a local server can be used without one. The key
+  goes only to the server it was entered for: changing the address to another server without
+  entering a key removes it, and redirects are reported instead of followed. When a call fails
+  (a wrong key, an unreachable server), the cause appears in the rule's list, its history and
+  the notification, and the rule tries again after a growing pause.
+- **Privacy.** The goal and the terminal's recent output — including anything shown in that
+  terminal — are sent to the API you configure.
+
+### Improvements
+
+- A running rule with a paused terminal (you typed in it, or the AI asked for you) now offers
+  **Resume** next to Pause.
+- Failure and pause notices carry their cause, such as the API's own error message.
+
+### Upgrading
+
+- The feature is in the daemon and the app. When Settings › General offers a restart for the
+  0.1.19 daemon, press **Restart**. Restarting ends open terminals; agent conversations can be
+  resumed from each pane.
+- From 0.1.14, also follow “Upgrading from 0.1.14” under 0.1.16 below.
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.19_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.19/IYAGI.Term_0.1.19_aarch64.dmg) | `4576072d525beef5c7cc66a5429b7b40112bad15d44f9615ab790ea367fcabdd` |
+
+The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+Windows installers for 0.1.19 have not been built yet; the latest Windows build is 0.1.18.
+
+## 0.1.18 — 2026-12-04
+
+A fix for auto input's “when the response ends” trigger in Claude Code: in a session that had
+not saved a conversation yet — just started, or right after `/clear` — it did not fire after the
+first response.
+
+### Fixes
+
+- **“When the response ends” works from a new Claude Code session.** IYAGI read Claude Code's
+  working/idle status only once the session had saved a conversation, so a session that was just
+  started or cleared with `/clear` showed no turn signal and missed the end of its first
+  response. The status is now read from the start; only the conversation ID used for resuming
+  still waits until the conversation is saved.
+- **No text typed into an empty session.** A rule created while a brand-new session sits at its
+  prompt waits for the first response to end instead of typing right away: there is nothing to
+  continue yet. A session that already has a conversation and is waiting at the prompt still gets
+  the text right away.
+- A new Claude Code session's working/idle indicator in the pane now follows Claude Code's own
+  status instead of guessing from output, and under memory pressure the resource guard counts its
+  first response as work in progress, freezing idle terminals before it.
+
+### Upgrading
+
+- The fix is in the daemon. When Settings › General offers a restart for the 0.1.18 daemon, press
+  **Restart**. Restarting ends open terminals; agent conversations can be resumed from each pane.
+- From 0.1.14, also follow “Upgrading from 0.1.14” under 0.1.16 below.
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.18_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_aarch64.dmg) | `eda0b4cfc02b98fc40bed9bba761b5ebe65627b9c235a2089fba14e7dbadb390` |
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.18_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64-setup.exe) | `cc18f81f5f4eaafd7214440453849bc772511bf0bfbad531d15b0e0fab4f554d` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.18_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64_en-US.msi) | `8928477bc6e2d9bfe6976f3e5075a74293ee14606f38686dd8e520d4223ad585` |
+
+The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+The Windows installers (added 2026-12-04) were built from the unmodified `v0.1.18` tag. They are
+not code-signed, so SmartScreen may warn; check the hash first and use one installer, not both.
+The memory resource guard does not act on Windows yet, and the installers and the app window have
+not been tested.
+
+## 0.1.17 — 2026-12-04
+
+A fix for scheduled sends into AI CLIs: a command scheduled into Claude Code or Codex was typed
+but not submitted, and the next automatic send typed below it.
+
+### Fixes
+
+- **Scheduled sends submit in AI CLIs.** A scheduled command, and `continue` from the network auto
+  continue, was typed together with its Enter in one go. Claude Code and Codex take that as a
+  paste and put the Enter in as a new line, so the command sat in the prompt unsent. Every
+  automatic send (auto input, scheduled sends, auto continue) now types the text, waits until the
+  terminal has shown it and gone quiet (at most two seconds), then presses Enter on its own.
+- **No more text piling up in the prompt.** If you start typing in that terminal before the Enter
+  goes out, the Enter is not sent, so your own typing is never submitted with it; the send is
+  recorded as typed but not submitted. When a prompt sent to an idle Claude Code never starts a
+  response, auto input in that terminal holds with “a half-typed line is waiting” until you press
+  Enter, Ctrl-C or Ctrl-U there, instead of typing again below it. Commands that start with `/`,
+  such as `/clear`, are exempt.
+
+### Upgrading
+
+- The fix is in the daemon. When Settings › General offers a restart for the 0.1.17 daemon, press
+  **Restart**. Restarting ends open terminals; agent conversations can be resumed from each pane.
+- From 0.1.14, also follow “Upgrading from 0.1.14” under 0.1.16 below.
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.17_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.17/IYAGI.Term_0.1.17_aarch64.dmg) | `27ff6ac4bdd853e2c5af3cc77b37461ca7e1dcd8bea65f28ad0e0c7433cbbf7f` |
+
+The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+Windows installers for 0.1.17 have not been built yet; the 0.1.15 ones remain on that release.
+
+## 0.1.16 — 2026-12-03
+
+Auto input: rules that type a text and press Enter in chosen terminals when an AI CLI finishes
+its response, on an interval, after output goes quiet or when a phrase appears, and that hold
+instead of sending when the terminal is not ready for it. One-off timed sends moved onto the same
+page. This is the first macOS build since 0.1.14; 0.1.15 shipped only Windows installers.
+
+### Auto input
+
+- **A page for rules.** Open it from the top-bar button, the menu bar, a pane's right-click menu
+  or the command palette. A rule types a text, or a list of steps, into the chosen terminals (or
+  all of them) and presses Enter when a response finishes, every N minutes, after output has
+  been quiet for N minutes, or when a phrase appears. It can be limited to panes running an AI
+  CLI.
+- **“When a response finishes”** follows Claude Code's own session status, and a `Stop` signal
+  from the OpenCode plugin and the Codex hook. Turn-end signals from another program, such as a
+  Codex run started by Claude Code or a CLI inside a tmux server started from the pane, are not
+  credited to the pane.
+- **Holds instead of guessing.** It does not send, and tells you why, while the AI CLI waits for
+  your answer, a permission request is pending (hooks), or an approval or selection menu, a
+  password prompt or half-typed input is on screen. It waits while you type and while Claude Code
+  is still working. If a response ends right after a send (usage limit, error, nothing left to
+  do), it backs off from 30 seconds upward; when Claude Code reports its usage limit used up, it
+  sends after the reset.
+- **Steps in order.** A list such as plan → implement → test is sent one step per turn. A step
+  that could not be written is retried shortly instead of skipped.
+- **Ways to stop.** A stop phrase, a maximum number of runs, an unchanged-turn limit (that many
+  turns in a row without a new commit or changed file in the AI CLI's Git repository; only file
+  names, sizes and modification times are checked, never contents, and the repository's filter
+  commands are never run) and an end time such as 7 AM. A rule whose end time passed while the
+  computer slept ends as soon as it wakes.
+- **Send now** sends once from a running rule without waiting for its condition. The same safety
+  checks apply, and a blocked send shows the reason.
+- **Recent activity** lists what each rule sent, held or skipped, with the text or step it sent,
+  and can be filtered to one rule.
+- **Runs in the daemon.** Rules keep running with the window closed and are restored when the
+  daemon starts again.
+
+### One-off timed sends
+
+- **On the same page.** The schedule dialog is gone: a send at a set time is created and
+  cancelled on the Auto input page, which the pane menu and the command palette now open.
+- **Same safety checks.** A scheduled send is skipped, with the reason, when an approval menu, a
+  password prompt or half-typed input is on screen or the AI CLI waits for an answer. While you
+  type, or right after another send, it waits two seconds and tries again. Auto continue uses the
+  same check, so two senders never type into one prompt at once.
+
+### Upgrading from 0.1.14
+
+- Auto input runs in the daemon. When Settings › General offers a restart for the 0.1.16 daemon,
+  press **Restart**. Restarting ends open terminals; agent conversations can be resumed from each
+  pane. On first start the daemon adds a table for rules to its database; nothing else in it
+  changes.
+- **Codex:** Settings › Integrations shows the Codex hook as partly applied. Apply it again to add
+  `Stop`, which “When a response finishes” needs for Codex.
+- **OpenCode:** panes started after the restart load the updated plugin by themselves.
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.16_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.16/IYAGI.Term_0.1.16_aarch64.dmg) | `05737d77a1363424304bc8ea2e2848d54c104dac7a24ed7f8dfa1bd85e6ec014` |
+
+The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+Windows installers for 0.1.16 have not been built yet; the 0.1.15 ones remain on that release.
+
 ## 0.1.14 — 2026-11-24
 
 GLM-5.4 can be picked as the Z.ai main model, and any other Z.ai model id can be typed in, so a
@@ -42,7 +229,34 @@ new GLM model no longer has to wait for an app release.
 |---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.14_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_aarch64.dmg) | `79a733f1432cc9b1b8d83f73dbe880f7f4e8830abd5cf53158745d3e940b41e2` |
 
-Signed with Developer ID and notarized; the ticket is stapled to the DMG.
+The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+
+### 0.1.15 — Windows only (2026-12-02)
+
+| File | SHA-256 |
+|---|---|
+| [`IYAGI.Term_0.1.15_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64-setup.exe) | `de904eebc0148b8b295dbca386fd83c8cbadd70c4e3fca8230bb7364dbb9b17e` |
+| [`IYAGI.Term_0.1.15_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.15/IYAGI.Term_0.1.15_x64_en-US.msi) | `e7b09f3fdd015582deccfe5485df71dd7cc9318915f451ebc804fa3cbbe8c475` |
+
+No feature changes and no macOS DMG. Unsigned, untested installers; the memory resource guard does
+not act on Windows. Details: the v0.1.15 release notes.
+
+### Windows installers for 0.1.14 (added 2026-12-02)
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.14_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_x64-setup.exe) | `ec19be2f6ace0b987eafc0538e1f45a455db6ac30881ed68510c7fd21c10b66b` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.14_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.14/IYAGI.Term_0.1.14_x64_en-US.msi) | `1867d71489277609ecee61ab84ae7e72e5fb3b2b7c22900467a2df1ff67ba1de` |
+
+- **Not code-signed.** SmartScreen may warn; check the hash first. Use one installer, not both.
+- **Requirements.** The daemon needs the Microsoft Visual C++ 2015–2022 Redistributable (x64);
+  the app uses the WebView2 runtime.
+- **Source.** Built from the `v0.1.14` source plus a compile fix for Windows-only code (a missing
+  `Duration` import in the named-pipe client; a field name and an argument type in the Hangul-key
+  fallback). The fix is on `main`, not in the tag.
+- **Testing.** The daemon end-to-end smoke test (debug build), the `iyagi-app` unit tests and the
+  frontend tests passed. One `term-client` test fails on Windows because it treats `/tmp/Iyagi`
+  as an absolute path. The installers and the app window have not been tested.
 
 ## 0.1.13 — 2026-11-15
 

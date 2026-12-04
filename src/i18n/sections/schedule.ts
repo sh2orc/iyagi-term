@@ -1,30 +1,18 @@
 /**
- * schedule 섹션 — 예약 명령 다이얼로그·상태 배지·토스트/알림 문구.
+ * schedule 섹션 — 한 번 예약(자동 입력 화면의 "한 번(시각)")의 상태·카운트다운·토스트/알림 문구.
  * 상태(`schedule.status.*`)와 이유(`schedule.reason.*`)는 데몬의
  * ScheduledCommandStatus/reason_code 문자열과 1:1이다.
  */
 import type { SectionMessages } from "../core";
 
 export const ko = {
-  "schedule.title": "명령 예약",
-  "schedule.hint": "지정한 시각에 선택한 터미널로 명령이 전송됩니다. 창을 닫아도 데몬이 실행합니다.",
-  "schedule.target": "대상 터미널",
-  "schedule.target.none": "열린 터미널이 없습니다",
-  "schedule.command": "명령",
-  "schedule.command.placeholder": "예: cargo test",
+  "schedule.title": "예약 명령",
   "schedule.command.hint": "명령 끝에 Enter가 함께 전송됩니다.",
-  "schedule.time": "실행 시각",
   "schedule.quick.1m": "+1분",
   "schedule.quick.5m": "+5분",
   "schedule.quick.30m": "+30분",
   "schedule.quick.1h": "+1시간",
-  "schedule.submit": "예약",
-  "schedule.close": "닫기",
 
-  "schedule.list.title": "예약 목록",
-  "schedule.list.pending": "대기 중",
-  "schedule.list.history": "최근 기록",
-  "schedule.list.empty": "예약이 없습니다.",
   "schedule.list.cancel": "취소",
   "schedule.list.canceling": "취소 중…",
   "schedule.list.retry": "다시 불러오기",
@@ -66,32 +54,20 @@ export const ko = {
   "schedule.error.cancel": "예약 취소 결과를 확인하지 못했습니다: {message}. 목록을 확인하세요.",
   "schedule.error.cancelTooLate": "예약을 취소하지 못했습니다. 이미 전송 중이거나 끝났을 수 있으니 목록을 확인하세요.",
 
-  "schedule.toast.fired": "예약 명령 전송됨: {command}",
+  "schedule.toast.fired": "예약 명령 실행됨: {command}",
   "schedule.toast.failed": "예약 명령 실패: {command}",
   "schedule.toast.unconfirmed": "예약 명령 전송 확인 불가: {command}",
   "schedule.toast.skipped": "예약 명령 건너뜀: {command} — {reason}",
 };
 
 export const en = {
-  "schedule.title": "Schedule a command",
-  "schedule.hint": "The command is sent to the selected terminal at the chosen time. The daemon fires it even with the window closed.",
-  "schedule.target": "Target terminal",
-  "schedule.target.none": "No open terminals",
-  "schedule.command": "Command",
-  "schedule.command.placeholder": "e.g. cargo test",
+  "schedule.title": "Scheduled command",
   "schedule.command.hint": "An Enter is sent after the command.",
-  "schedule.time": "Run at",
   "schedule.quick.1m": "+1m",
   "schedule.quick.5m": "+5m",
   "schedule.quick.30m": "+30m",
   "schedule.quick.1h": "+1h",
-  "schedule.submit": "Schedule",
-  "schedule.close": "Close",
 
-  "schedule.list.title": "Scheduled commands",
-  "schedule.list.pending": "Pending",
-  "schedule.list.history": "Recent",
-  "schedule.list.empty": "No scheduled commands.",
   "schedule.list.cancel": "Cancel",
   "schedule.list.canceling": "Canceling…",
   "schedule.list.retry": "Reload",
@@ -133,7 +109,7 @@ export const en = {
   "schedule.error.cancel": "Could not confirm cancellation: {message}. Check the list.",
   "schedule.error.cancelTooLate": "Could not cancel. The command may already be sending or finished; check the list.",
 
-  "schedule.toast.fired": "Scheduled command sent: {command}",
+  "schedule.toast.fired": "Scheduled command ran: {command}",
   "schedule.toast.failed": "Scheduled command failed: {command}",
   "schedule.toast.unconfirmed": "Scheduled command delivery unconfirmed: {command}",
   "schedule.toast.skipped": "Scheduled command skipped: {command} — {reason}",

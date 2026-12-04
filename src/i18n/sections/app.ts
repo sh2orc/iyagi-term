@@ -60,6 +60,7 @@ export const ko = {
   "menu.native.copyResume": "에이전트 재개 명령 복사",
   "menu.native.palette": "명령 팔레트…",
   "menu.native.layoutEditor": "배치 편집",
+  "menu.native.automation": "자동 입력",
   "menu.native.queue": "작업 대기열",
   "menu.native.graphs": "자원 그래프",
   "menu.native.zoomIn": "글꼴 크게",
@@ -190,6 +191,7 @@ export const ko = {
   "notifications.kind.finished": "작업 종료",
   "notifications.kind.schedule": "예약 명령",
   "notifications.kind.autoContinue": "자동 계속",
+  "notifications.kind.automation": "자동 입력",
   "notifications.kind.autoSuspended": "자동 일시정지",
   "notifications.resource.suspended": "{title} 일시정지됨",
   "notifications.resource.resume": "재개",
@@ -212,7 +214,7 @@ export const ko = {
 
   // 최근 에이전트 세션(04-ui §5): 기록을 보여 주기만 하고, 실행은 사용자가 누를 때만.
   "palette.agentSessions": "최근 에이전트 세션…",
-  "palette.scheduleCommand": "명령 예약…",
+  "palette.automation": "자동 입력…",
   "palette.resumeAll": "일시정지 모두 재개",
   "palette.missionNew": "AI 작업: 새로 만들기…",
   "palette.missionList": "AI 작업: 목록…",
@@ -394,6 +396,7 @@ export const en: Record<keyof typeof ko, string> = {
   "menu.native.copyResume": "Copy Agent Resume Command",
   "menu.native.palette": "Command Palette…",
   "menu.native.layoutEditor": "Layout Editor",
+  "menu.native.automation": "Auto Input",
   "menu.native.queue": "Workload Queue",
   "menu.native.graphs": "Resource Graphs",
   "menu.native.zoomIn": "Larger Font",
@@ -523,6 +526,7 @@ export const en: Record<keyof typeof ko, string> = {
   "notifications.kind.finished": "Workload finished",
   "notifications.kind.schedule": "Scheduled command",
   "notifications.kind.autoContinue": "Auto-continue",
+  "notifications.kind.automation": "Auto input",
   "notifications.kind.autoSuspended": "Auto-paused",
   "notifications.resource.suspended": "{title} paused",
   "notifications.resource.resume": "Resume",
@@ -545,7 +549,7 @@ export const en: Record<keyof typeof ko, string> = {
 
   // Recent agent sessions (04-ui §5): the list only records; launching stays a user action.
   "palette.agentSessions": "Recent agent sessions…",
-  "palette.scheduleCommand": "Schedule a command…",
+  "palette.automation": "Auto input…",
   "palette.resumeAll": "Resume all suspended",
   "palette.missionNew": "AI mission: New…",
   "palette.missionList": "AI mission: List…",

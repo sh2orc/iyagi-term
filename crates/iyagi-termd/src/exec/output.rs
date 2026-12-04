@@ -37,6 +37,9 @@ pub enum InboxError {
     Timeout,
 }
 
+// `fetch_update`는 새 툴체인에서 `try_update`로 이름이 바뀌었지만(사용 중단 경고),
+// 선언한 최소 Rust 버전(1.89)에는 새 이름이 없다 — 최소 버전을 올릴 때 바꾼다.
+#[allow(deprecated)]
 pub fn bounded_stdout_inbox() -> (OutputSink, LineInbox) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let (sender, receiver) = std::sync::mpsc::sync_channel(256);

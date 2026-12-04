@@ -11,6 +11,7 @@ pub mod agent_usage;
 pub mod agent_watch;
 pub mod auth;
 pub mod auto_continue;
+pub mod automation;
 pub mod claude_provider;
 pub mod claude_usage;
 pub mod config;
@@ -331,6 +332,7 @@ impl Daemon {
         supervisor::spawn_supervised(&state, "journal-retention", retention::run);
         supervisor::spawn_supervised(&state, "scheduled-commands", scheduled_commands::run);
         supervisor::spawn_supervised(&state, "auto-continue", auto_continue::run);
+        supervisor::spawn_supervised(&state, "automation", automation::run);
         supervisor::spawn_supervised(&state, "idle-watcher", lifecycle::run_idle_watcher);
         let mission_actor = mission::actor::spawn(Arc::clone(&state));
         // 관측 게이트웨이 수신 루프. `Connection: close` 단발 요청만 다루므로

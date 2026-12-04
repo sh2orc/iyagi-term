@@ -266,3 +266,67 @@ fn pages_cover_large_commands_and_validate_cursor_scope() {
     assert!(legacy["items"].as_array().unwrap().len() > 0);
     assert_eq!(legacy["pagination_supported"], true);
 }
+
+/// AI CLI 입력 칸 흉내(`term-fixture paste-prompt`, Unix 전용)에 보내는 예약 명령.
+#[cfg(unix)]
+mod paste_prompt {
+    use super::*;
+    use std::time::Instant;
+
+    fn journal_has(control: &mut Client, session: &str, needle: &str) -> bool {
+        control
+            .request(
+                "session.search",
+                json!({ "query": needle, "session_id": session }),
+            )
+            .expect("session.search")["matches"]
+            .as_array()
+            .is_some_and(|matches| !matches.is_empty())
+    }
+
+    fn wait_journal(control: &mut Client, session: &str, needle: &str) {
+        let deadline = Instant::now() + SETTLE;
+        while !journal_has(control, session, needle) {
+            assert!(
+                Instant::now() < deadline,
+                "`{needle}` never reached the journal"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// AI CLI(Claude Code·Codex)는 한 번에 읽은 글자 뒤의 Enter를 붙여넣은 줄바꿈으로
+    /// 받는다 — 예약 명령은 명령을 먼저 쓰고 앱이 받아 그린 뒤 Enter를 따로 쳐야
+    /// 제출된다. 앱이 바빠 읽기가 늦어도(읽기 사이 300ms) 둘이 한 덩이로 읽히지 않는다.
+    #[test]
+    fn due_command_is_submitted_into_a_prompt_that_detects_pastes() {
+        let daemon =
+            DaemonProc::spawn("schedule-paste", Some(common::relaxed_admission(json!({}))));
+        let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+        let launch = control
+            .request(
+                "workload.launch",
+                launch_request("shell", &["paste-prompt", "--poll-ms", "300"], "1048576"),
+            )
+            .expect("prompt launch");
+        assert_eq!(launch["state"], "RUNNING", "shell launches never queue");
+        let session = launch["session_id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        // 입력 칸이 raw 모드로 선 뒤에 예약이 닿게 한다.
+        wait_journal(&mut control, &session, "PROMPT-READY");
+
+        schedule(&mut control, &session, "cargo test", now_ms() + 1_000);
+        let event = control
+            .wait_event("schedule.fired", SETTLE)
+            .expect("fired event");
+        assert_eq!(event["outcome"], "fired", "payload: {event}");
+
+        wait_journal(&mut control, &session, "SUBMIT[cargo test]");
+        assert!(
+            !journal_has(&mut control, &session, "⏎"),
+            "Enter가 붙여넣은 줄바꿈으로 삼켜졌다"
+        );
+    }
+}

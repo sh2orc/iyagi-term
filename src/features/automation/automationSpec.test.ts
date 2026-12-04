@@ -1,0 +1,278 @@
+/**
+ * 자동 입력 규칙 유틸: 데몬 검증의 거울(automationSpecError)·표시 문구·pane 배지 요약.
+ * 검증 표는 term-contracts `AutomationSpec::validate`의 시험과 같은 경계를 고정한다.
+ */
+import { describe, expect, it } from "vitest";
+import { t } from "../../i18n";
+import type { AutomationRule } from "../../generated/AutomationRule";
+import type { AutomationSpec } from "../../generated/AutomationSpec";
+import {
+  aiConnectionError,
+  aiHost,
+  automationReasonText,
+  automationSpecError,
+  containsIgnoreAsciiCase,
+  endTimeText,
+  outgoingPreview,
+  paneAutomationSummary,
+  ruleTitle,
+  splitDuration,
+  textPreview,
+  triggerSummary,
+} from "./automationSpec";
+
+function spec(overrides: Partial<AutomationSpec> = {}): AutomationSpec {
+  return {
+    name: "",
+    target: { kind: "sessions", session_ids: ["s-1"] },
+    agents: null,
+    trigger: { kind: "idle", quiet_ms: 300_000 },
+    text: "continue",
+    submit: true,
+    stop_phrase: null,
+    max_fires: null,
+    pause_on_user_input: true,
+    ...overrides,
+  };
+}
+
+function rule(overrides: Partial<AutomationRule> = {}): AutomationRule {
+  return {
+    rule_id: "r-1",
+    spec: spec(),
+    status: "active",
+    created_at_ms: 1,
+    updated_at_ms: 1,
+    ended_reason: null,
+    targets: [{ session_id: "s-1", phase: "watching", fires: 0 }],
+    ...overrides,
+  };
+}
+
+describe("automationSpecError", () => {
+  it("정상 정의는 통과한다", () => {
+    expect(automationSpecError(spec())).toBeNull();
+    expect(automationSpecError(spec({ target: { kind: "all" }, agents: [] }))).toBeNull();
+    // Enter만 누르기.
+    expect(automationSpecError(spec({ text: "" }))).toBeNull();
+  });
+
+  it("보낸 텍스트의 에코가 조건·멈춤 문구를 채우는 규칙은 거절한다(ASCII 대소문자 무시)", () => {
+    expect(
+      automationSpecError(spec({ trigger: { kind: "output", phrase: "Continue" }, text: "please CONTINUE" })),
+    ).toBe("automation.error.selfTrigger");
+    expect(automationSpecError(spec({ stop_phrase: "done", text: "run until DONE" }))).toBe(
+      "automation.error.selfStop",
+    );
+    expect(automationSpecError(spec({ stop_phrase: "ALL DONE", text: "continue" }))).toBeNull();
+  });
+
+  it("간격·무출력 시간의 경계(10초 ~ 7일 / 24시간)", () => {
+    expect(automationSpecError(spec({ trigger: { kind: "every", interval_ms: 9_999 } }))).toBe(
+      "automation.error.interval",
+    );
+    expect(automationSpecError(spec({ trigger: { kind: "every", interval_ms: 10_000 } }))).toBeNull();
+    expect(
+      automationSpecError(spec({ trigger: { kind: "every", interval_ms: 7 * 24 * 3_600_000 + 1 } })),
+    ).toBe("automation.error.interval");
+    expect(automationSpecError(spec({ trigger: { kind: "idle", quiet_ms: 24 * 3_600_000 + 1 } }))).toBe(
+      "automation.error.quiet",
+    );
+    expect(automationSpecError(spec({ trigger: { kind: "every", interval_ms: Number.NaN } }))).toBe(
+      "automation.error.interval",
+    );
+  });
+
+  it("문구는 보이는 글자 3자 이상(한글도 글자 수로 센다)", () => {
+    expect(automationSpecError(spec({ trigger: { kind: "output", phrase: " ok " } }))).toBe(
+      "automation.error.phrase",
+    );
+    expect(automationSpecError(spec({ trigger: { kind: "output", phrase: "완료됨" } }))).toBeNull();
+    expect(automationSpecError(spec({ stop_phrase: "a\u0007b c" }))).toBe("automation.error.phrase");
+  });
+
+  it("보낼 것이 없거나 대상·횟수·CLI 이름이 틀리면 거절한다", () => {
+    expect(automationSpecError(spec({ text: "", submit: false }))).toBe("automation.error.nothing");
+    expect(automationSpecError(spec({ target: { kind: "sessions", session_ids: [] } }))).toBe(
+      "automation.error.targets",
+    );
+    expect(automationSpecError(spec({ target: { kind: "sessions", session_ids: ["a", "a"] } }))).toBe(
+      "automation.error.targets",
+    );
+    expect(automationSpecError(spec({ max_fires: 0 }))).toBe("automation.error.maxFires");
+    expect(automationSpecError(spec({ max_fires: 10_001 }))).toBe("automation.error.maxFires");
+    expect(automationSpecError(spec({ max_fires: 1.5 }))).toBe("automation.error.maxFires");
+    expect(automationSpecError(spec({ agents: ["Claude"] }))).toBe("automation.error.agents");
+    expect(automationSpecError(spec({ name: "x".repeat(81) }))).toBe("automation.error.name");
+    expect(automationSpecError(spec({ text: "a\0b" }))).toBe("automation.error.text");
+    expect(automationSpecError(spec({ stall_limit: 3 }))).toBeNull();
+    expect(automationSpecError(spec({ stall_limit: 0 }))).toBe("automation.error.stallLimit");
+    expect(automationSpecError(spec({ stall_limit: 21 }))).toBe("automation.error.stallLimit");
+    expect(automationSpecError(spec({ stall_limit: 1.5 }))).toBe("automation.error.stallLimit");
+    expect(automationSpecError(spec({ end_at_ms: 1_900_000_000_000 }))).toBeNull();
+    expect(automationSpecError(spec({ end_at_ms: 0 }))).toBe("automation.error.endAt");
+    expect(automationSpecError(spec({ end_at_ms: Number.NaN }))).toBe("automation.error.endAt");
+  });
+
+  it("차례대로 보낼 단계: 개수·빈 단계·합계 크기, 그리고 모든 단계에 자기 발동 검사", () => {
+    const steps = (list: string[], overrides: Partial<AutomationSpec> = {}) =>
+      spec({ text: "", steps: list, ...overrides });
+    expect(automationSpecError(steps(["plan", "build"]))).toBeNull();
+    // Enter 없이 단계만 쳐 두는 것도 된다(보낼 것이 있다).
+    expect(automationSpecError(steps(["plan"], { submit: false }))).toBeNull();
+    expect(automationSpecError(steps([]))).toBe("automation.error.steps");
+    expect(automationSpecError(steps(Array.from({ length: 51 }, (_, i) => `step ${i}`)))).toBe(
+      "automation.error.steps",
+    );
+    expect(automationSpecError(steps(["plan"], { text: "continue" }))).toBe("automation.error.steps");
+    expect(automationSpecError(steps(["plan", "  "]))).toBe("automation.error.stepEmpty");
+    expect(automationSpecError(steps(["x".repeat(4_001)]))).toBe("automation.error.text");
+    expect(automationSpecError(steps(Array.from({ length: 7 }, () => "x".repeat(4_000))))).toBe(
+      "automation.error.stepsTotal",
+    );
+    expect(
+      automationSpecError(steps(["plan", "say ALL DONE when finished"], { stop_phrase: "all done" })),
+    ).toBe("automation.error.selfStop");
+    expect(
+      automationSpecError(
+        steps(["plan", "print tests passed"], { trigger: { kind: "output", phrase: "Tests passed" } }),
+      ),
+    ).toBe("automation.error.selfTrigger");
+  });
+});
+
+describe("표시 문구", () => {
+  it("조건 요약", () => {
+    expect(triggerSummary({ kind: "every", interval_ms: 300_000 }, t)).toContain("5");
+    expect(triggerSummary({ kind: "output", phrase: "Tests passed" }, t)).toContain("Tests passed");
+    expect(triggerSummary({ kind: "agent_done" }, t)).toBe(t("automation.trigger.agent_done"));
+  });
+
+  it("텍스트 미리보기: 첫 줄 40자, 빈 텍스트는 Enter만", () => {
+    expect(textPreview("continue", t)).toBe("continue");
+    expect(textPreview("", t)).toBe(t("automation.list.enterOnly"));
+    expect(textPreview("first\nsecond", t)).toBe("first ⏎…");
+    expect(textPreview("x".repeat(50), t)).toBe(`${"x".repeat(40)}…`);
+  });
+
+  it("끝 시각: 오늘이면 시:분, 다른 날이면 월/일까지", () => {
+    const now = new Date(2026, 11, 3, 1, 0).getTime();
+    expect(endTimeText(new Date(2026, 11, 3, 7, 5).getTime(), now)).toBe("07:05");
+    expect(endTimeText(new Date(2026, 11, 4, 7, 0).getTime(), now)).toBe("12/4 07:00");
+  });
+
+  it("AI 작성기: 텍스트·단계와 함께 쓰지 않고, 목표가 있어야 하며, Enter를 꺼도 보낼 것이 있다", () => {
+    const writer = { goal: "Ship the importer" };
+    expect(automationSpecError(spec({ text: "", writer }))).toBeNull();
+    expect(automationSpecError(spec({ text: "", writer, submit: false }))).toBeNull();
+    expect(automationSpecError(spec({ text: "continue", writer }))).toBe("automation.error.writerMixed");
+    expect(automationSpecError(spec({ text: "", steps: ["a"], writer }))).toBe("automation.error.writerMixed");
+    expect(automationSpecError(spec({ text: "", writer: { goal: " \n " } }))).toBe("automation.error.goal");
+    expect(automationSpecError(spec({ text: "", writer: { goal: "가".repeat(1_334) } }))).toBe("automation.error.goal");
+    expect(automationSpecError(spec({ text: "", writer: { goal: "a\0b" } }))).toBe("automation.error.goal");
+    // 목록에는 목표 첫 줄(40자)을 보인다.
+    expect(outgoingPreview(spec({ text: "", writer: { goal: "\nShip the importer\nthen docs" } }), t)).toBe(
+      t("automation.list.aiGoal", { goal: "Ship the importer" }),
+    );
+  });
+
+  it("AI 연결 값: 데몬과 같은 규칙으로 먼저 짚는다", () => {
+    const ok = { base_url: " https://api.openai.com/v1 ", model: " gpt-4o-mini ", api_key: null };
+    expect(aiConnectionError(ok)).toBeNull();
+    expect(aiConnectionError({ ...ok, base_url: "http://localhost:11434/v1" })).toBeNull();
+    expect(aiConnectionError({ ...ok, base_url: "api.openai.com/v1" })).toBe("automation.ai.error.url");
+    expect(aiConnectionError({ ...ok, base_url: "https://" })).toBe("automation.ai.error.url");
+    expect(aiConnectionError({ ...ok, base_url: "https://api.openai.com /v1" })).toBe("automation.ai.error.url");
+    expect(aiConnectionError({ ...ok, base_url: `https://${"a".repeat(512)}` })).toBe("automation.ai.error.url");
+    expect(aiConnectionError({ ...ok, model: "  " })).toBe("automation.ai.error.model");
+    expect(aiConnectionError({ ...ok, model: "m\u0007" })).toBe("automation.ai.error.model");
+    expect(aiConnectionError({ ...ok, api_key: "sk-\nleak" })).toBe("automation.ai.error.key");
+    expect(aiConnectionError({ ...ok, api_key: "" })).toBeNull();
+    expect(aiHost("https://api.openai.com/v1")).toBe("api.openai.com");
+    expect(aiHost("http://localhost:11434/v1")).toBe("localhost:11434");
+    expect(aiHost("not a url")).toBe("not a url");
+  });
+
+  it("이름이 없으면 조건 → 텍스트로 부른다", () => {
+    expect(ruleTitle(spec({ name: "  nudge  " }), t)).toBe("nudge");
+    expect(ruleTitle(spec(), t)).toContain("continue");
+    // 차례대로면 첫 단계와 남은 단계 수.
+    expect(outgoingPreview(spec({ text: "", steps: ["plan", "build", "review"] }), t)).toBe(
+      t("automation.list.steps", { first: "plan", n: 2 }),
+    );
+    expect(outgoingPreview(spec({ text: "", steps: ["only"] }), t)).toBe("only");
+    expect(ruleTitle(spec({ text: "", steps: ["plan", "build"] }), t)).toContain("plan");
+  });
+
+  it("이유 문구: 아는 코드는 번역, 모르는 코드는 원문", () => {
+    expect(automationReasonText("approval-pending", t)).toBe(t("automation.reason.approval-pending"));
+    for (const code of [
+      "agent-waiting",
+      "agent-busy",
+      "no-turn-signal",
+      "usage-limit",
+      "backoff",
+      "retry-wait",
+      "steps-done",
+      "no-progress",
+      "end-time",
+      "ai-writing",
+      "ai-error",
+      "ai-hold",
+      "ai-done",
+      "ai-not-configured",
+    ]) {
+      expect(automationReasonText(code, t)).toBe(t(`automation.reason.${code}`));
+      expect(t(`automation.reason.${code}`)).not.toBe(`automation.reason.${code}`);
+    }
+    expect(automationReasonText("brand-new-reason", t)).toBe("brand-new-reason");
+    expect(automationReasonText(null, t)).toBeNull();
+  });
+
+  it("ASCII만 접어 비교한다", () => {
+    expect(containsIgnoreAsciiCase("Run CONTINUE now", "continue")).toBe(true);
+    expect(containsIgnoreAsciiCase("anything", "")).toBe(false);
+  });
+
+  it("ms → 값·단위", () => {
+    expect(splitDuration(7_200_000)).toEqual({ value: 2, unit: "h" });
+    expect(splitDuration(300_000)).toEqual({ value: 5, unit: "m" });
+    expect(splitDuration(45_000)).toEqual({ value: 45, unit: "s" });
+  });
+});
+
+describe("paneAutomationSummary", () => {
+  it("실행 중인 규칙 가운데 끝나지 않은 대상만 센다", () => {
+    const rules = [
+      rule(),
+      rule({ rule_id: "r-2", status: "paused" }),
+      rule({ rule_id: "r-3", targets: [{ session_id: "s-1", phase: "done", fires: 3, reason_code: "max-fires" }] }),
+      rule({ rule_id: "r-4", targets: [{ session_id: "s-2", phase: "watching", fires: 0 }] }),
+    ];
+    expect(paneAutomationSummary(rules, "s-1")).toEqual({ count: 1, heldReason: null });
+    expect(paneAutomationSummary(rules, null)).toEqual({ count: 0, heldReason: null });
+  });
+
+  it("사람이 봐야 하는 보류만 경고로 올린다", () => {
+    const held = rule({
+      targets: [{ session_id: "s-1", phase: "held", fires: 1, reason_code: "approval-pending" }],
+    });
+    const typing = rule({
+      rule_id: "r-2",
+      targets: [{ session_id: "s-1", phase: "held", fires: 1, reason_code: "user-typing" }],
+    });
+    expect(paneAutomationSummary([typing], "s-1")).toEqual({ count: 1, heldReason: null });
+    expect(paneAutomationSummary([typing, held], "s-1")).toEqual({ count: 2, heldReason: "approval-pending" });
+    // AI CLI가 확인을 기다리면 사람이 봐야 하고, 작업 중이면 기다리면 된다.
+    const waiting = rule({
+      rule_id: "r-3",
+      targets: [{ session_id: "s-2", phase: "held", fires: 0, reason_code: "agent-waiting" }],
+    });
+    const busy = rule({
+      rule_id: "r-4",
+      targets: [{ session_id: "s-3", phase: "held", fires: 0, reason_code: "agent-busy" }],
+    });
+    expect(paneAutomationSummary([waiting], "s-2").heldReason).toBe("agent-waiting");
+    expect(paneAutomationSummary([busy], "s-3").heldReason).toBeNull();
+  });
+});

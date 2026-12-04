@@ -30,7 +30,7 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllEnvs(); vi.useRealTimers(); });
 
 describe("OpenCode terminal session reporters", () => {
-  it("records roots and resumed prompts, ignores child sessions and background completion", async () => {
+  it("records roots, resumed prompts and turn ends; ignores child sessions and background completion", async () => {
     const get = vi.fn(async ({ path }: { path: { id: string } }) => ({ data: {
       id: path.id, directory: "/repo", parentID: path.id === "ses_child" ? "ses_first" : undefined,
     } }));
@@ -43,9 +43,13 @@ describe("OpenCode terminal session reporters", () => {
     await hooks["chat.message"]({ sessionID: "ses_child", prompt: "must not be persisted" });
     await hooks["chat.message"]({ sessionID: "ses_resumed", prompt: "must not be persisted" });
     await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses_first" } } });
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses_child" } } });
+    // The terminal's own conversation finishing a turn is the auto-input signal.
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses_resumed" } } });
     expect(reports).toEqual([
       { hook_event_name: "SessionStart", session_id: "ses_first", cwd: "/repo" },
       { hook_event_name: "SessionStart", session_id: "ses_resumed", cwd: "/repo" },
+      { hook_event_name: "Stop", session_id: "ses_resumed", cwd: "/repo" },
     ]);
     expect(spawn).toHaveBeenCalledWith("/app path/iyagi-termd",
       ["--data-dir", "/app data", "hook", "--agent", "opencode"], expect.objectContaining({ stdio: ["pipe", "ignore", "ignore"] }));

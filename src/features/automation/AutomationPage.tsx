@@ -1,0 +1,1516 @@
+/**
+ * 자동 입력 화면(전체 화면 — 배치 편집과 같은 머리): 왼쪽은 새 규칙·편집 폼, 오른쪽은 규칙
+ * 목록(대상 터미널별 진행 상황)·한 번 예약·최근 기록.
+ *
+ * 진실 원본은 데몬이다. 목록은 automationStore·scheduleStore 캐시를 읽고, 화면이 떠 있는
+ * 동안 2초마다 다시 읽는다 — 보류·감시 전환·다음 차례는 이벤트 없이 바뀐다. 폼은 화면
+ * 상태뿐이다(화면을 떠나면 버린다).
+ *
+ * 안전장치(승인·선택 메뉴, 비밀번호 칸, 치다 만 입력, 직접 입력 직후)는 데몬이 늘 지킨다 —
+ * 여기서는 켜고 끄는 것이 아니라 무엇이 지켜지는지 알린다.
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useI18n } from "../../i18n";
+import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
+import type { DaemonClient } from "../daemon/client";
+import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
+import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
+import type { AutomationRule } from "../../generated/AutomationRule";
+import type { AutomationTargetState } from "../../generated/AutomationTargetState";
+import type { ScheduledCommand } from "../../generated/ScheduledCommand";
+import { listLeaves } from "../terminal/splitTree";
+import { agentDisplayName } from "../terminal/agentNames";
+import { abbreviateHome } from "../terminal/displayPath";
+import { useScheduleStore } from "../schedule/scheduleStore";
+import {
+  countdownText,
+  formatDuration,
+  scheduleReasonText,
+  scheduleStatusKey,
+  toLocalInputValue,
+} from "../schedule/scheduleText";
+import {
+  AUTOMATION_AGENTS,
+  AUTOMATION_LIMITS,
+  aiConnectionError,
+  aiHost,
+  automationReasonText,
+  changeKey,
+  endTimeText,
+  holdNeedsAttention,
+  outgoingPreview,
+  ruleTitle,
+  triggerSummary,
+  type DurationUnit,
+} from "./automationSpec";
+import {
+  defaultForm,
+  formFromRule,
+  groupByTab,
+  liveTerminals,
+  nextLocalHour,
+  oncePlan,
+  ruleFormError,
+  specFromForm,
+  terminalLabels,
+  TRIGGER_CHOICES,
+  type AgentMode,
+  type AutomationFormState,
+  type LiveTerminal,
+  type TextMode,
+} from "./automationForm";
+import { isUnknownMethod, useAutomationStore } from "./automationStore";
+import "./automation.css";
+
+/** 화면이 떠 있는 동안 목록을 다시 읽는 주기. */
+const POLL_MS = 2_000;
+/** 카운트다운 갱신 주기. */
+const NOW_TICK_MS = 1_000;
+/** "삭제"를 한 번 더 누르기를 기다리는 시간. */
+const DELETE_CONFIRM_MS = 4_000;
+const HISTORY_LIMIT = 30;
+const ONCE_HISTORY_LIMIT = 10;
+/** 끝낼 시각 바로 고르기(지금부터). "아침 7시"는 따로. */
+const END_QUICK: ReadonlyArray<readonly [string, number]> = [
+  ["schedule.quick.1h", 60 * 60 * 1_000],
+  ["automation.form.endAt.3h", 3 * 60 * 60 * 1_000],
+  ["automation.form.endAt.8h", 8 * 60 * 60 * 1_000],
+];
+
+const ONCE_QUICK: ReadonlyArray<readonly [string, number]> = [
+  ["schedule.quick.1m", 60 * 1_000],
+  ["schedule.quick.5m", 5 * 60 * 1_000],
+  ["schedule.quick.30m", 30 * 60 * 1_000],
+  ["schedule.quick.1h", 60 * 60 * 1_000],
+];
+
+/** 화면이 쓰는 클라이언트(시험 주입 seam). */
+export type AutomationPageClient = Pick<
+  DaemonClient,
+  | "automationCreate"
+  | "automationList"
+  | "automationUpdate"
+  | "automationDelete"
+  | "automationAiGet"
+  | "automationAiSet"
+  | "automationAiClear"
+  | "automationAiTest"
+  | "scheduleCreate"
+  | "scheduleList"
+  | "scheduleCancel"
+>;
+
+/** AI가 작성으로 바꿀 때 채우는 안전한 기본 최대 횟수(비어 있을 때만). */
+const AI_DEFAULT_MAX_FIRES = "20";
+
+/** 연결 주소 바로 고르기(OpenAI 호환 API). 로컬 서버는 키 없이 부른다. */
+const AI_URL_PRESETS: ReadonlyArray<readonly [string, string]> = [
+  ["OpenAI", "https://api.openai.com/v1"],
+  ["OpenRouter", "https://openrouter.ai/api/v1"],
+  ["Ollama", "http://localhost:11434/v1"],
+  ["LM Studio", "http://localhost:1234/v1"],
+];
+
+/** AI 연결을 읽은 상태(화면에서 "AI가 작성"을 처음 고를 때 읽는다). */
+type AiConnectionState =
+  | { status: "idle" | "loading" | "unsupported"; config: null }
+  | { status: "ready"; config: AutomationAiConfig | null }
+  | { status: "error"; config: null; error: string };
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** 화면을 떠나 그 터미널로 간다(목록의 터미널 이름을 누르면). */
+function revealSession(sessionId: string): void {
+  const state = useWorkbenchStore.getState();
+  const pane = Object.values(state.panes).find((candidate) => candidate.sessionId === sessionId);
+  if (!pane) return;
+  const tab = state.tabs.find(
+    (candidate) =>
+      candidate.kind === "terminal" && candidate.root && listLeaves(candidate.root).some((leaf) => leaf.id === pane.leafId),
+  );
+  if (tab) state.setActiveTab(tab.id);
+  state.setPage("terminal");
+  state.focusPane(pane.leafId);
+}
+
+export function AutomationPage({ client }: { client: AutomationPageClient | null }): JSX.Element {
+  const { t } = useI18n();
+  const tabs = useWorkbenchStore((s) => s.tabs);
+  const panes = useWorkbenchStore((s) => s.panes);
+  const homeDir = useWorkbenchStore((s) => s.homeDir);
+  const rules = useAutomationStore((s) => s.rules);
+  const history = useAutomationStore((s) => s.history);
+  const unsupported = useAutomationStore((s) => s.unsupported);
+  const loadError = useAutomationStore((s) => s.error);
+  const scheduleItems = useScheduleStore((s) => s.items);
+  const live = useMemo(() => liveTerminals(tabs, panes), [tabs, panes]);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  // 최근 기록을 한 규칙으로 거른다(규칙이 여럿 돌 때 한 규칙이 한 일을 따라가게).
+  const [historyRuleId, setHistoryRuleId] = useState<string | null>(null);
+  const [form, setForm] = useState<AutomationFormState>(() => {
+    const store = useWorkbenchStore.getState();
+    const preselect =
+      liveTerminals(store.tabs, store.panes).find((terminal) => terminal.leafId === store.automationLeafId) ?? null;
+    return defaultForm(preselect, Date.now());
+  });
+  const update = useCallback((patch: Partial<AutomationFormState>) => {
+    setForm((current) => ({ ...current, ...patch }));
+    setError(null);
+  }, []);
+  const [ai, setAi] = useState<AiConnectionState>({ status: "idle", config: null });
+  const wantsAi = form.textMode === "ai" && form.trigger !== "once";
+
+  // AI 연결은 "AI가 작성"을 고를 때 처음 읽는다(구 데몬은 모르는 메서드라고 답한다).
+  useEffect(() => {
+    if (!client || !wantsAi || ai.status !== "idle") return;
+    setAi({ status: "loading", config: null });
+    client.automationAiGet().then(
+      (result) => setAi({ status: "ready", config: result.config ?? null }),
+      (err: unknown) =>
+        setAi(
+          isUnknownMethod(err)
+            ? { status: "unsupported", config: null }
+            : { status: "error", config: null, error: messageOf(err) },
+        ),
+    );
+  }, [ai.status, client, wantsAi]);
+
+  // "AI가 작성"으로 바꾸면 맨 셸에 글이 들어가지 않게 AI CLI가 돌 때만, 횟수 상한이 없으면
+  // 안전한 기본값을 둔다(둘 다 폼에 보이고 고칠 수 있다).
+  const chooseTextMode = useCallback(
+    (mode: TextMode) => {
+      setForm((current) => ({
+        ...current,
+        textMode: mode,
+        ...(mode === "ai" && current.textMode !== "ai"
+          ? {
+              agentMode: current.agentMode === "any" ? "anyAi" : current.agentMode,
+              maxFires: current.maxFires.trim() === "" ? AI_DEFAULT_MAX_FIRES : current.maxFires,
+            }
+          : {}),
+      }));
+      setError(null);
+    },
+    [],
+  );
+
+  // 화면을 열면 제목에 초점을 둔다 — 어느 화면인지 읽히고, 숨은 터미널에 입력이 가지 않는다.
+  useEffect(() => headingRef.current?.focus(), []);
+
+  useEffect(() => {
+    if (!client) return;
+    const load = () => {
+      void useAutomationStore.getState().refresh(client);
+      void useScheduleStore.getState().refresh(client);
+    };
+    load();
+    const timer = setInterval(load, POLL_MS);
+    return () => clearInterval(timer);
+  }, [client]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), NOW_TICK_MS);
+    return () => clearInterval(timer);
+  }, []);
+
+  // 고른 터미널이 닫히면 선택에서 뺀다(데몬은 끝난 터미널을 대상으로 받지 않는다).
+  useEffect(() => {
+    setForm((current) => {
+      const ids = current.sessionIds.filter((id) => live.some((terminal) => terminal.sessionId === id));
+      return ids.length === current.sessionIds.length ? current : { ...current, sessionIds: ids };
+    });
+  }, [live]);
+
+  useEffect(() => {
+    if (confirmDelete === null) return;
+    const timer = setTimeout(() => setConfirmDelete(null), DELETE_CONFIRM_MS);
+    return () => clearTimeout(timer);
+  }, [confirmDelete]);
+
+  const labels = useMemo(() => terminalLabels(live), [live]);
+  const labelFor = useCallback(
+    (sessionId: string): string => labels.get(sessionId) ?? t("automation.list.closedPane"),
+    [labels, t],
+  );
+
+  const resetForm = useCallback(() => {
+    const store = useWorkbenchStore.getState();
+    const preselect = live.find((terminal) => terminal.leafId === store.automationLeafId) ?? null;
+    setForm(defaultForm(preselect, Date.now()));
+    setError(null);
+  }, [live]);
+
+  const submit = useCallback(async () => {
+    if (busy || !client) return;
+    if (form.trigger === "once") {
+      const plan = oncePlan(form, live, Date.now());
+      if ("error" in plan) {
+        setError(t(plan.error));
+        return;
+      }
+      setBusy(true);
+      setError(null);
+      const results = await Promise.allSettled(
+        plan.sessionIds.map((sessionId) =>
+          client.scheduleCreate({ session_id: sessionId, command: plan.command, fire_at_ms: plan.fireAtMs }),
+        ),
+      );
+      const ok = results.filter((result) => result.status === "fulfilled").length;
+      const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+      if (failed) setError(t("automation.error.request", { message: messageOf(failed.reason) }));
+      if (ok > 0) {
+        flashToast(t("automation.form.scheduled", { n: ok }));
+        if (!failed) setForm((current) => ({ ...current, text: "" }));
+      }
+      await useScheduleStore.getState().refresh(client);
+      setBusy(false);
+      return;
+    }
+    const errorKey = ruleFormError(form);
+    if (errorKey) {
+      setError(t(errorKey));
+      return;
+    }
+    if (form.textMode === "ai") {
+      if (ai.status === "unsupported") {
+        setError(t("automation.ai.unsupported"));
+        return;
+      }
+      if (ai.status === "ready" && ai.config === null) {
+        setError(t("automation.error.aiConnection"));
+        return;
+      }
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const spec = specFromForm(form);
+      if (form.editingRuleId) {
+        const saved = await client.automationUpdate({ rule_id: form.editingRuleId, spec });
+        // 멈춰 둔 규칙은 고쳐도 멈춘 채로 남는다 — 저장만으로는 다시 입력하지 않는다고 알린다.
+        flashToast(t(saved.status === "paused" ? "automation.form.savedPaused" : "automation.form.saved"));
+      } else {
+        await client.automationCreate({ spec });
+        flashToast(t("automation.form.created"));
+      }
+      resetForm();
+      await useAutomationStore.getState().refresh(client);
+    } catch (err) {
+      setError(t("automation.error.request", { message: messageOf(err) }));
+    } finally {
+      setBusy(false);
+    }
+  }, [ai, busy, client, form, live, resetForm, t]);
+
+  const run = useCallback(
+    async (work: (c: AutomationPageClient) => Promise<unknown>) => {
+      if (!client) return;
+      try {
+        await work(client);
+      } catch (err) {
+        flashToast(t("automation.error.request", { message: messageOf(err) }));
+      }
+      await useAutomationStore.getState().refresh(client);
+    },
+    [client, t],
+  );
+
+  const onDelete = useCallback(
+    (rule: AutomationRule) => {
+      if (confirmDelete !== rule.rule_id) {
+        setConfirmDelete(rule.rule_id);
+        return;
+      }
+      setConfirmDelete(null);
+      if (form.editingRuleId === rule.rule_id) resetForm();
+      void run((c) => c.automationDelete({ rule_id: rule.rule_id }));
+    },
+    [confirmDelete, form.editingRuleId, resetForm, run],
+  );
+
+  const onEdit = useCallback(
+    (rule: AutomationRule) => {
+      setForm(formFromRule(rule, live, Date.now()));
+      setError(null);
+    },
+    [live],
+  );
+
+  const cancelOnce = useCallback(
+    (scheduleId: string) => {
+      if (!client) return;
+      void client
+        .scheduleCancel({ schedule_id: scheduleId })
+        .catch((err: unknown) => flashToast(t("automation.error.request", { message: messageOf(err) })))
+        .finally(() => void useScheduleStore.getState().refresh(client));
+    },
+    [client, t],
+  );
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+    if (useWorkbenchStore.getState().modal !== null) return;
+    const target = event.target as HTMLElement;
+    event.preventDefault();
+    // 입력 칸의 Esc는 칸에서 빠져나오기만 한다 — 고치던 폼을 한 번에 잃지 않게. 한 번 더 누르면 나간다.
+    if (target.matches("input, textarea, select")) {
+      target.blur();
+      headingRef.current?.focus();
+      return;
+    }
+    useWorkbenchStore.getState().setPage("terminal");
+  };
+
+  const rulesById = useMemo(() => new Map(rules.map((rule) => [rule.rule_id, rule])), [rules]);
+  // 고른 규칙을 지웠으면(또는 하나만 남았으면) 모두 보인다.
+  const shownHistoryRule = historyRuleId !== null && rules.length > 1 && rulesById.has(historyRuleId) ? historyRuleId : null;
+  const shownHistory = useMemo(
+    () => (shownHistoryRule === null ? history : history.filter((entry) => entry.rule_id === shownHistoryRule)),
+    [history, shownHistoryRule],
+  );
+  const oncePending = useMemo(
+    () =>
+      scheduleItems
+        .filter((item) => item.status === "pending" || item.status === "firing")
+        .sort((a, b) => a.fire_at_ms - b.fire_at_ms),
+    [scheduleItems],
+  );
+  const onceDone = useMemo(
+    () =>
+      scheduleItems
+        .filter((item) => item.status !== "pending" && item.status !== "firing")
+        .slice(0, ONCE_HISTORY_LIMIT),
+    [scheduleItems],
+  );
+  const editing = form.editingRuleId !== null;
+  const isOnce = form.trigger === "once";
+
+  return (
+    <main className="automation-page" aria-labelledby="automation-title" onKeyDown={onKeyDown}>
+      <header className="automation-header">
+        <div>
+          <h1 id="automation-title" ref={headingRef} tabIndex={-1}>
+            {t("automation.title")}
+          </h1>
+          <p>{t("automation.description")}</p>
+        </div>
+        <div className="automation-header-actions">
+          <button
+            type="button"
+            className="automation-return"
+            onClick={() => useWorkbenchStore.getState().setPage("terminal")}
+          >
+            {t("automation.return")}
+            <kbd>Esc</kbd>
+          </button>
+        </div>
+      </header>
+      {unsupported ? (
+        <p className="automation-notice" role="status">
+          {t("automation.unsupported")}
+        </p>
+      ) : null}
+      <div className="automation-body">
+        <form
+          className="automation-form"
+          aria-labelledby="automation-form-title"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit();
+          }}
+        >
+          <h2 id="automation-form-title">{editing ? t("automation.form.edit") : t("automation.form.new")}</h2>
+
+          <fieldset className="automation-field">
+            <legend>{t("automation.form.target")}</legend>
+            <div className="automation-segmented">
+              {(["sessions", "all"] as const).map((kind) => (
+                <label key={kind} className={form.targetKind === kind ? "selected" : undefined}>
+                  <input
+                    type="radio"
+                    name="automation-target"
+                    value={kind}
+                    checked={form.targetKind === kind}
+                    onChange={() => update({ targetKind: kind })}
+                  />
+                  {t(`automation.form.target.${kind}`)}
+                </label>
+              ))}
+            </div>
+            {form.targetKind === "all" ? (
+              <small className="automation-hint">{t("automation.form.target.allHint")}</small>
+            ) : (
+              <TerminalPicker
+                live={live}
+                selected={form.sessionIds}
+                homeDir={homeDir}
+                onChange={(sessionIds) => update({ sessionIds })}
+              />
+            )}
+          </fieldset>
+
+          <fieldset className="automation-field">
+            <legend>{t("automation.form.trigger")}</legend>
+            <div className="automation-segmented">
+              {TRIGGER_CHOICES.map((kind) => (
+                <label
+                  key={kind}
+                  className={form.trigger === kind ? "selected" : undefined}
+                  aria-disabled={kind === "once" && editing ? true : undefined}
+                >
+                  <input
+                    type="radio"
+                    name="automation-trigger"
+                    value={kind}
+                    checked={form.trigger === kind}
+                    // 규칙을 예약으로 바꿀 수는 없다 — 예약은 새로 만든다.
+                    disabled={kind === "once" && editing}
+                    onChange={() => update({ trigger: kind })}
+                  />
+                  {t(`automation.form.trigger.${kind}`)}
+                </label>
+              ))}
+            </div>
+            {form.trigger === "agent_done" ? (
+              <small className="automation-hint">{t("automation.form.agentDone.hint")}</small>
+            ) : null}
+            {form.trigger === "every" ? (
+              <DurationInput
+                id="automation-every"
+                label={t("automation.form.every.label")}
+                value={form.everyValue}
+                unit={form.everyUnit}
+                onValue={(everyValue) => update({ everyValue })}
+                onUnit={(everyUnit) => update({ everyUnit })}
+              />
+            ) : null}
+            {form.trigger === "idle" ? (
+              <>
+                <DurationInput
+                  id="automation-idle"
+                  label={t("automation.form.idle.label")}
+                  value={form.idleValue}
+                  unit={form.idleUnit}
+                  onValue={(idleValue) => update({ idleValue })}
+                  onUnit={(idleUnit) => update({ idleUnit })}
+                />
+                <small className="automation-hint">{t("automation.form.idle.hint")}</small>
+              </>
+            ) : null}
+            {form.trigger === "output" ? (
+              <>
+                <label className="automation-inline" htmlFor="automation-phrase">
+                  {t("automation.form.output.label")}
+                </label>
+                <input
+                  id="automation-phrase"
+                  value={form.phrase}
+                  maxLength={AUTOMATION_LIMITS.PHRASE_MAX_BYTES}
+                  placeholder={t("automation.form.output.placeholder")}
+                  onChange={(event) => update({ phrase: event.target.value })}
+                />
+                <small className="automation-hint">{t("automation.form.output.hint")}</small>
+              </>
+            ) : null}
+            {isOnce ? (
+              <>
+                <label className="automation-inline" htmlFor="automation-once">
+                  {t("automation.form.once.label")}
+                </label>
+                <input
+                  id="automation-once"
+                  type="datetime-local"
+                  value={form.onceAt}
+                  onChange={(event) => update({ onceAt: event.target.value })}
+                />
+                <div className="automation-presets" role="group" aria-label={t("automation.form.once.label")}>
+                  {ONCE_QUICK.map(([key, offset]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => update({ onceAt: toLocalInputValue(Date.now() + offset) })}
+                    >
+                      {t(key)}
+                    </button>
+                  ))}
+                </div>
+                <small className="automation-hint">{t("automation.form.once.hint")}</small>
+              </>
+            ) : null}
+          </fieldset>
+
+          <fieldset className="automation-field">
+            <legend>{t("automation.form.textMode")}</legend>
+            {isOnce ? null : (
+              <div className="automation-segmented" role="radiogroup" aria-label={t("automation.form.textMode")}>
+                {(["same", "steps", "ai"] as const satisfies readonly TextMode[]).map((mode) => (
+                  <label key={mode} className={form.textMode === mode ? "selected" : undefined}>
+                    <input
+                      type="radio"
+                      name="automation-text-mode"
+                      value={mode}
+                      checked={form.textMode === mode}
+                      onChange={() => chooseTextMode(mode)}
+                    />
+                    {t(`automation.form.textMode.${mode}`)}
+                  </label>
+                ))}
+              </div>
+            )}
+            {wantsAi ? (
+              <>
+                <label className="automation-label" htmlFor="automation-goal">
+                  {t("automation.form.goal")}
+                </label>
+                <textarea
+                  id="automation-goal"
+                  rows={4}
+                  value={form.goal}
+                  placeholder={t("automation.form.goal.placeholder")}
+                  onChange={(event) => update({ goal: event.target.value })}
+                />
+                <small className="automation-hint">{t("automation.form.goal.hint")}</small>
+                <AiConnectionPanel
+                  client={client}
+                  state={ai}
+                  onConfig={(config) => setAi({ status: "ready", config })}
+                />
+              </>
+            ) : !isOnce && form.textMode === "steps" ? (
+              <>
+                <StepsEditor steps={form.steps} onChange={(steps) => update({ steps })} />
+                <small className="automation-hint">{t("automation.form.steps.hint")}</small>
+              </>
+            ) : (
+              <>
+                <label className="automation-label" htmlFor="automation-text">
+                  {t("automation.form.text")}
+                </label>
+                <textarea
+                  id="automation-text"
+                  rows={3}
+                  value={form.text}
+                  placeholder={t("automation.form.text.placeholder")}
+                  onChange={(event) => update({ text: event.target.value })}
+                />
+                <div className="automation-presets">
+                  <button type="button" onClick={() => update({ text: "continue", submit: true })}>
+                    {t("automation.form.preset.continue")}
+                  </button>
+                  {isOnce ? null : (
+                    <button type="button" onClick={() => update({ text: "", submit: true })}>
+                      {t("automation.form.preset.enter")}
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+            {isOnce ? (
+              <small className="automation-hint">{t("schedule.command.hint")}</small>
+            ) : (
+              <label className="automation-check">
+                <input
+                  type="checkbox"
+                  checked={form.submit}
+                  onChange={(event) => update({ submit: event.target.checked })}
+                />
+                {t("automation.form.submit")}
+              </label>
+            )}
+            <small className="automation-hint">{t("automation.form.text.hint")}</small>
+          </fieldset>
+
+          {isOnce ? null : (
+            <fieldset className="automation-field">
+              <legend>{t("automation.form.agents")}</legend>
+              <div className="automation-segmented">
+                {(["any", "anyAi", "only"] as const satisfies readonly AgentMode[]).map((mode) => (
+                  <label key={mode} className={form.agentMode === mode ? "selected" : undefined}>
+                    <input
+                      type="radio"
+                      name="automation-agents"
+                      value={mode}
+                      checked={form.agentMode === mode}
+                      onChange={() => update({ agentMode: mode })}
+                    />
+                    {t(`automation.form.agents.${mode}`)}
+                  </label>
+                ))}
+              </div>
+              {form.agentMode === "only" ? (
+                <div className="automation-agent-list">
+                  {AUTOMATION_AGENTS.map((agent) => (
+                    <label key={agent} className="automation-check">
+                      <input
+                        type="checkbox"
+                        checked={form.agents.includes(agent)}
+                        onChange={(event) =>
+                          update({
+                            agents: event.target.checked
+                              ? [...form.agents, agent]
+                              : form.agents.filter((candidate) => candidate !== agent),
+                          })
+                        }
+                      />
+                      {agentDisplayName(agent)}
+                    </label>
+                  ))}
+                </div>
+              ) : null}
+              {form.agentMode !== "any" ? (
+                <small className="automation-hint">{t("automation.form.agents.hint")}</small>
+              ) : null}
+            </fieldset>
+          )}
+
+          {isOnce ? null : (
+            <fieldset className="automation-field">
+              <legend>{t("automation.form.safety")}</legend>
+              <label className="automation-label" htmlFor="automation-stop">
+                {t("automation.form.stopPhrase")}
+              </label>
+              <input
+                id="automation-stop"
+                value={form.stopPhrase}
+                maxLength={AUTOMATION_LIMITS.PHRASE_MAX_BYTES}
+                placeholder={t("automation.form.stopPhrase.placeholder")}
+                onChange={(event) => update({ stopPhrase: event.target.value })}
+              />
+              <small className="automation-hint">{t("automation.form.stopPhrase.hint")}</small>
+              <label className="automation-label" htmlFor="automation-max">
+                {t("automation.form.maxFires")}
+              </label>
+              <input
+                id="automation-max"
+                type="number"
+                min={1}
+                max={AUTOMATION_LIMITS.MAX_FIRES}
+                step={1}
+                value={form.maxFires}
+                placeholder={t("automation.form.maxFires.placeholder")}
+                onChange={(event) => update({ maxFires: event.target.value })}
+              />
+              <label className="automation-label" htmlFor="automation-stall">
+                {t("automation.form.stallLimit")}
+              </label>
+              <input
+                id="automation-stall"
+                type="number"
+                min={1}
+                max={AUTOMATION_LIMITS.MAX_STALL_LIMIT}
+                step={1}
+                value={form.stallLimit}
+                placeholder={t("automation.form.stallLimit.placeholder")}
+                onChange={(event) => update({ stallLimit: event.target.value })}
+              />
+              <small className="automation-hint">{t("automation.form.stallLimit.hint")}</small>
+              <label className="automation-label" htmlFor="automation-end">
+                {t("automation.form.endAt")}
+              </label>
+              <input
+                id="automation-end"
+                type="datetime-local"
+                value={form.endAt}
+                onChange={(event) => update({ endAt: event.target.value })}
+              />
+              <div className="automation-presets" role="group" aria-label={t("automation.form.endAt")}>
+                {END_QUICK.map(([key, offset]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => update({ endAt: toLocalInputValue(Date.now() + offset) })}
+                  >
+                    {t(key)}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => update({ endAt: toLocalInputValue(nextLocalHour(Date.now(), 7)) })}
+                >
+                  {t("automation.form.endAt.morning")}
+                </button>
+                {form.endAt !== "" ? (
+                  <button type="button" onClick={() => update({ endAt: "" })}>
+                    {t("automation.form.endAt.clear")}
+                  </button>
+                ) : null}
+              </div>
+              <small className="automation-hint">{t("automation.form.endAt.hint")}</small>
+              <label className="automation-check">
+                <input
+                  type="checkbox"
+                  checked={form.pauseOnUserInput}
+                  onChange={(event) => update({ pauseOnUserInput: event.target.checked })}
+                />
+                {t("automation.form.pauseOnInput")}
+              </label>
+            </fieldset>
+          )}
+          <p className="automation-always-on">{t("automation.form.alwaysOn")}</p>
+
+          {isOnce ? null : (
+            <div className="automation-field">
+              <label className="automation-label" htmlFor="automation-name">
+                {t("automation.form.name")}
+              </label>
+              <input
+                id="automation-name"
+                value={form.name}
+                maxLength={AUTOMATION_LIMITS.NAME_MAX_BYTES}
+                placeholder={t("automation.form.name.placeholder")}
+                onChange={(event) => update({ name: event.target.value })}
+              />
+            </div>
+          )}
+
+          {error ? (
+            <p className="automation-error" role="alert">
+              {error}
+            </p>
+          ) : null}
+          <div className="automation-form-actions">
+            {editing ? (
+              <button type="button" onClick={resetForm}>
+                {t("automation.form.cancel")}
+              </button>
+            ) : null}
+            <button type="submit" className="primary" disabled={busy || !client || unsupported}>
+              {editing ? t("automation.form.save") : t("automation.form.create")}
+            </button>
+          </div>
+        </form>
+
+        <section className="automation-side" aria-label={t("automation.list.title")}>
+          {loadError ? (
+            <p className="automation-error" role="alert">
+              {t("automation.loadError", { message: loadError })}
+            </p>
+          ) : null}
+          <h2>{t("automation.list.title")}</h2>
+          {rules.length === 0 ? (
+            <p className="automation-empty">{t("automation.list.empty")}</p>
+          ) : (
+            <ul className="automation-rules">
+              {rules.map((rule) => (
+                <RuleCard
+                  key={rule.rule_id}
+                  rule={rule}
+                  now={now}
+                  editing={form.editingRuleId === rule.rule_id}
+                  confirmingDelete={confirmDelete === rule.rule_id}
+                  canResume={
+                    // 끝낼 시각이 지났으면 데몬이 다시 돌리지 않는다 — 편집으로 시각을 고친다.
+                    (rule.spec.end_at_ms == null || rule.spec.end_at_ms > now)
+                    && (rule.status === "paused"
+                      // 도는 규칙도 멈춘 터미널(직접 입력·AI가 사람을 부름)이 있으면 다시 돌린다.
+                      || (rule.status === "active" && rule.targets.some((target) => target.phase === "paused"))
+                      || (rule.status === "ended"
+                        && (rule.spec.target.kind === "all"
+                          || rule.spec.target.session_ids.some((id) => live.some((l) => l.sessionId === id)))))
+                  }
+                  // 끝나지도, 사람이 넘겨받아 멈추지도 않은 터미널이 하나라도 있어야 보낼 곳이 있다.
+                  canFireNow={rule.targets.some((target) => target.phase !== "done" && target.phase !== "paused")}
+                  labelFor={labelFor}
+                  onPause={() => void run((c) => c.automationUpdate({ rule_id: rule.rule_id, action: "pause" }))}
+                  onResume={() => void run((c) => c.automationUpdate({ rule_id: rule.rule_id, action: "resume" }))}
+                  onFireNow={() =>
+                    void run(async (c) => {
+                      await c.automationUpdate({ rule_id: rule.rule_id, action: "fire_now" });
+                      flashToast(t("automation.toast.fireNow"));
+                    })
+                  }
+                  onEdit={() => onEdit(rule)}
+                  onDelete={() => onDelete(rule)}
+                />
+              ))}
+            </ul>
+          )}
+
+          <h2>{t("automation.once.title")}</h2>
+          {oncePending.length === 0 ? <p className="automation-empty">{t("automation.once.empty")}</p> : null}
+          {oncePending.length > 0 || onceDone.length > 0 ? (
+            <ul className="automation-once">
+              {[...oncePending, ...onceDone].map((item) => (
+                <OnceRow
+                  key={item.schedule_id}
+                  item={item}
+                  now={now}
+                  label={labelFor(item.session_id)}
+                  onCancel={item.status === "pending" ? () => cancelOnce(item.schedule_id) : null}
+                />
+              ))}
+            </ul>
+          ) : null}
+
+          <div className="automation-history-head">
+            <h2>{t("automation.history.title")}</h2>
+            {rules.length > 1 ? (
+              <select
+                aria-label={t("automation.history.filterLabel")}
+                value={shownHistoryRule ?? ""}
+                onChange={(event) => setHistoryRuleId(event.target.value === "" ? null : event.target.value)}
+              >
+                <option value="">{t("automation.history.allRules")}</option>
+                {rules.map((rule) => (
+                  <option key={rule.rule_id} value={rule.rule_id}>
+                    {ruleTitle(rule.spec, t)}
+                  </option>
+                ))}
+              </select>
+            ) : null}
+          </div>
+          {shownHistory.length === 0 ? (
+            <p className="automation-empty">
+              {t(shownHistoryRule ? "automation.history.emptyFiltered" : "automation.history.empty")}
+            </p>
+          ) : (
+            <ul className="automation-history">
+              {shownHistory.slice(0, HISTORY_LIMIT).map((entry, index) => (
+                <HistoryRow
+                  key={`${entry.rule_id}:${entry.change}:${entry.session_id ?? "-"}:${entry.at_ms}:${index}`}
+                  entry={entry}
+                  rule={rulesById.get(entry.rule_id) ?? null}
+                  labelFor={labelFor}
+                />
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
+    </main>
+  );
+}
+
+/**
+ * AI 작성기 연결(데몬에 하나 — 모든 "AI가 작성" 규칙이 쓴다): 주소·모델·키를 저장하고 짧게
+ * 불러 확인한다. 키는 OS 키체인에 들어가고 화면에 다시 보이지 않는다.
+ */
+function AiConnectionPanel(props: {
+  client: AutomationPageClient | null;
+  state: AiConnectionState;
+  onConfig: (config: AutomationAiConfig | null) => void;
+}): JSX.Element {
+  const { t } = useI18n();
+  const { client, state } = props;
+  const config = state.status === "ready" ? state.config : null;
+  const [editing, setEditing] = useState(false);
+  const [baseUrl, setBaseUrl] = useState("");
+  const [model, setModel] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [dropKey, setDropKey] = useState(false);
+  const [busy, setBusy] = useState<"save" | "test" | "clear" | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const showForm = state.status === "ready" && (editing || config === null);
+
+  useEffect(() => {
+    if (!confirmClear) return;
+    const timer = setTimeout(() => setConfirmClear(false), DELETE_CONFIRM_MS);
+    return () => clearTimeout(timer);
+  }, [confirmClear]);
+
+  const startEdit = () => {
+    setBaseUrl(config?.base_url ?? "");
+    setModel(config?.model ?? "");
+    setApiKey("");
+    setDropKey(false);
+    setNote(null);
+    setEditing(true);
+  };
+
+  const runTest = async () => {
+    if (!client) return;
+    setBusy("test");
+    setNote(null);
+    try {
+      const result = await client.automationAiTest();
+      const seconds = (result.elapsed_ms / 1_000).toFixed(1);
+      setNote(
+        result.ok
+          ? { ok: true, text: t("automation.ai.test.ok", { reply: result.message ?? "", seconds }) }
+          : { ok: false, text: t("automation.ai.test.failed", { message: result.message ?? "" }) },
+      );
+    } catch (err) {
+      setNote({ ok: false, text: t("automation.ai.test.failed", { message: messageOf(err) }) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const save = async () => {
+    if (!client || busy) return;
+    const key = apiKey.trim();
+    const params = {
+      base_url: baseUrl.trim(),
+      model: model.trim(),
+      // 비우면 저장된 키를 그대로 둔다. 지우기를 고르면 키 없이(로컬 서버).
+      api_key: dropKey ? "" : key !== "" ? key : null,
+    };
+    const problem = aiConnectionError(params);
+    if (problem) {
+      setNote({ ok: false, text: t(problem) });
+      return;
+    }
+    setBusy("save");
+    setNote(null);
+    try {
+      const result = await client.automationAiSet(params);
+      props.onConfig(result.config ?? null);
+      setEditing(false);
+      setApiKey("");
+    } catch (err) {
+      setNote({ ok: false, text: t("automation.error.request", { message: messageOf(err) }) });
+      setBusy(null);
+      return;
+    }
+    // 저장한 값으로 바로 불러 본다 — 주소·키·모델이 맞는지 그 자리에서 보인다.
+    await runTest();
+  };
+
+  const clear = async () => {
+    if (!client || busy) return;
+    if (!confirmClear) {
+      setConfirmClear(true);
+      return;
+    }
+    setConfirmClear(false);
+    setBusy("clear");
+    setNote(null);
+    try {
+      await client.automationAiClear();
+      props.onConfig(null);
+      setEditing(false);
+    } catch (err) {
+      setNote({ ok: false, text: t("automation.error.request", { message: messageOf(err) }) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="automation-ai" role="group" aria-label={t("automation.ai.title")}>
+      <div className="automation-ai-head">
+        <strong>{t("automation.ai.title")}</strong>
+        {state.status === "ready" && config !== null && !showForm ? (
+          <span className="automation-ai-summary">
+            {t("automation.ai.summary", {
+              model: config.model,
+              host: aiHost(config.base_url),
+              key: t(config.has_key ? "automation.ai.keySaved" : "automation.ai.keyNone"),
+            })}
+          </span>
+        ) : null}
+      </div>
+      {state.status === "loading" || state.status === "idle" ? (
+        <small className="automation-hint">{t("automation.ai.loading")}</small>
+      ) : null}
+      {state.status === "unsupported" ? (
+        <p className="automation-error" role="alert">
+          {t("automation.ai.unsupported")}
+        </p>
+      ) : null}
+      {state.status === "error" ? (
+        <p className="automation-error" role="alert">
+          {t("automation.error.request", { message: state.error })}
+        </p>
+      ) : null}
+      {showForm ? (
+        <>
+          {config === null ? <small className="automation-hint">{t("automation.ai.needed")}</small> : null}
+          <label className="automation-label" htmlFor="automation-ai-url">
+            {t("automation.ai.url")}
+          </label>
+          <input
+            id="automation-ai-url"
+            value={baseUrl}
+            maxLength={AUTOMATION_LIMITS.AI_URL_MAX_BYTES}
+            placeholder={t("automation.ai.url.placeholder")}
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(event) => setBaseUrl(event.target.value)}
+          />
+          <div className="automation-presets" role="group" aria-label={t("automation.ai.url")}>
+            {AI_URL_PRESETS.map(([label, url]) => (
+              <button key={label} type="button" onClick={() => setBaseUrl(url)}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <label className="automation-label" htmlFor="automation-ai-model">
+            {t("automation.ai.model")}
+          </label>
+          <input
+            id="automation-ai-model"
+            value={model}
+            maxLength={AUTOMATION_LIMITS.AI_MODEL_MAX_BYTES}
+            placeholder={t("automation.ai.model.placeholder")}
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(event) => setModel(event.target.value)}
+          />
+          <label className="automation-label" htmlFor="automation-ai-key">
+            {t("automation.ai.key")}
+          </label>
+          <input
+            id="automation-ai-key"
+            type="password"
+            value={apiKey}
+            maxLength={AUTOMATION_LIMITS.AI_KEY_MAX_BYTES}
+            placeholder={t(config?.has_key ? "automation.ai.key.keep" : "automation.ai.key.placeholder")}
+            disabled={dropKey}
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(event) => setApiKey(event.target.value)}
+          />
+          {config?.has_key && !dropKey && apiKey.trim() === "" && originChanged(config.base_url, baseUrl) ? (
+            <small className="automation-hint">{t("automation.ai.key.moved")}</small>
+          ) : null}
+          {config?.has_key ? (
+            <label className="automation-check">
+              <input type="checkbox" checked={dropKey} onChange={(event) => setDropKey(event.target.checked)} />
+              {t("automation.ai.key.drop")}
+            </label>
+          ) : null}
+          <small className="automation-hint">{t("automation.ai.privacy")}</small>
+          <div className="automation-ai-actions">
+            {config !== null ? (
+              <button type="button" disabled={busy !== null} onClick={() => setEditing(false)}>
+                {t("automation.form.cancel")}
+              </button>
+            ) : null}
+            <button type="button" className="primary" disabled={busy !== null || !client} onClick={() => void save()}>
+              {busy === "save" ? t("automation.ai.saving") : t("automation.ai.save")}
+            </button>
+          </div>
+        </>
+      ) : null}
+      {state.status === "ready" && config !== null && !showForm ? (
+        <div className="automation-ai-actions">
+          <button type="button" disabled={busy !== null || !client} onClick={() => void runTest()}>
+            {busy === "test" ? t("automation.ai.testing") : t("automation.ai.test")}
+          </button>
+          <button type="button" disabled={busy !== null} onClick={startEdit}>
+            {t("automation.ai.edit")}
+          </button>
+          <button
+            type="button"
+            className={confirmClear ? "danger" : undefined}
+            disabled={busy !== null || !client}
+            onClick={() => void clear()}
+          >
+            {confirmClear ? t("automation.ai.clearConfirm") : t("automation.ai.clear")}
+          </button>
+        </div>
+      ) : null}
+      {busy === "test" && showForm ? <small className="automation-hint">{t("automation.ai.testing")}</small> : null}
+      {note ? (
+        <p className={note.ok ? "automation-ai-note ok" : "automation-ai-note fail"} role={note.ok ? "status" : "alert"}>
+          {note.text}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function DurationInput(props: {
+  id: string;
+  label: string;
+  value: string;
+  unit: DurationUnit;
+  onValue: (value: string) => void;
+  onUnit: (unit: DurationUnit) => void;
+}): JSX.Element {
+  const { t } = useI18n();
+  return (
+    <div className="automation-duration">
+      <label htmlFor={props.id}>{props.label}</label>
+      <input
+        id={props.id}
+        type="number"
+        min={1}
+        step="any"
+        inputMode="decimal"
+        value={props.value}
+        onChange={(event) => props.onValue(event.target.value)}
+      />
+      <select
+        aria-label={t("automation.form.unit")}
+        value={props.unit}
+        onChange={(event) => props.onUnit(event.target.value as DurationUnit)}
+      >
+        <option value="s">{t("automation.form.unit.s")}</option>
+        <option value="m">{t("automation.form.unit.m")}</option>
+        <option value="h">{t("automation.form.unit.h")}</option>
+      </select>
+    </div>
+  );
+}
+
+function TerminalPicker(props: {
+  live: readonly LiveTerminal[];
+  selected: readonly string[];
+  homeDir: string | null;
+  onChange: (sessionIds: string[]) => void;
+}): JSX.Element {
+  const { t } = useI18n();
+  if (props.live.length === 0) {
+    return <p className="automation-empty">{t("automation.form.target.none")}</p>;
+  }
+  const toggle = (sessionId: string, on: boolean) => {
+    const rest = props.selected.filter((id) => id !== sessionId);
+    props.onChange(on ? [...rest, sessionId] : rest);
+  };
+  return (
+    <div className="automation-picker">
+      {groupByTab(props.live).map((group) => (
+        <div key={group.tabId} className="automation-picker-group">
+          <div className="automation-picker-head">
+            <span className="automation-picker-tab">{group.tabName}</span>
+            {group.items.length > 1 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const ids = group.items.map((item) => item.sessionId);
+                  props.onChange([...props.selected.filter((id) => !ids.includes(id)), ...ids]);
+                }}
+              >
+                {t("automation.form.target.selectTab")}
+              </button>
+            ) : null}
+          </div>
+          {group.items.map((item) => (
+            <label key={item.sessionId} className="automation-picker-item">
+              <input
+                type="checkbox"
+                checked={props.selected.includes(item.sessionId)}
+                onChange={(event) => toggle(item.sessionId, event.target.checked)}
+              />
+              <span className="automation-picker-title">{item.title}</span>
+              {item.agent ? <span className="automation-picker-agent">{agentDisplayName(item.agent)}</span> : null}
+              {item.cwd ? (
+                <span className="automation-picker-cwd" title={item.cwd}>
+                  {abbreviateHome(item.cwd, props.homeDir)}
+                </span>
+              ) : null}
+            </label>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function RuleCard(props: {
+  rule: AutomationRule;
+  now: number;
+  editing: boolean;
+  confirmingDelete: boolean;
+  canResume: boolean;
+  canFireNow: boolean;
+  labelFor: (sessionId: string) => string;
+  onPause: () => void;
+  onResume: () => void;
+  onFireNow: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
+}): JSX.Element {
+  const { t } = useI18n();
+  const { rule } = props;
+  const spec = rule.spec;
+  const target =
+    spec.target.kind === "all"
+      ? t("automation.list.targetsAll")
+      : spec.target.session_ids.length === 1
+        ? props.labelFor(spec.target.session_ids[0])
+        : t("automation.list.targetsCount", { n: spec.target.session_ids.length });
+  const agents =
+    spec.agents == null
+      ? null
+      : spec.agents.length === 0
+        ? t("automation.list.agentsAnyAi")
+        : t("automation.list.agentsOnly", { names: spec.agents.map((agent) => agentDisplayName(agent)).join(", ") });
+  const meta = [
+    triggerSummary(spec.trigger, t),
+    target,
+    agents,
+    spec.stop_phrase ? t("automation.list.stopPhrase", { phrase: spec.stop_phrase }) : null,
+    spec.max_fires != null ? t("automation.list.maxFires", { n: spec.max_fires }) : null,
+    spec.stall_limit != null ? t("automation.list.stallLimit", { n: spec.stall_limit }) : null,
+    spec.end_at_ms != null ? t("automation.list.endAt", { time: endTimeText(spec.end_at_ms, props.now) }) : null,
+  ].filter((part): part is string => part !== null);
+  return (
+    <li className={`automation-rule status-${rule.status}${props.editing ? " editing" : ""}`}>
+      <div className="automation-rule-head">
+        <span className={`automation-status status-${rule.status}`}>{t(`automation.status.${rule.status}`)}</span>
+        <strong className="automation-rule-title" title={ruleTitle(spec, t)}>
+          {ruleTitle(spec, t)}
+        </strong>
+        <div className="automation-rule-actions">
+          {rule.status === "active" ? (
+            <button
+              type="button"
+              disabled={!props.canFireNow}
+              title={t("automation.list.fireNowHint")}
+              onClick={props.onFireNow}
+            >
+              {t("automation.list.fireNow")}
+            </button>
+          ) : null}
+          {rule.status === "active" && props.canResume ? (
+            <button type="button" title={t("automation.list.resumePausedHint")} onClick={props.onResume}>
+              {t("automation.list.resume")}
+            </button>
+          ) : null}
+          {rule.status === "active" ? (
+            <button type="button" onClick={props.onPause}>
+              {t("automation.list.pause")}
+            </button>
+          ) : props.canResume ? (
+            <button type="button" onClick={props.onResume}>
+              {t("automation.list.resume")}
+            </button>
+          ) : null}
+          <button type="button" onClick={props.onEdit}>
+            {t("automation.list.edit")}
+          </button>
+          <button
+            type="button"
+            className={props.confirmingDelete ? "danger" : undefined}
+            onClick={props.onDelete}
+          >
+            {props.confirmingDelete ? t("automation.list.deleteConfirm") : t("automation.list.delete")}
+          </button>
+        </div>
+      </div>
+      <div className="automation-rule-meta">
+        {meta.join(" · ")}
+        <span className="automation-rule-text">
+          <code>{outgoingPreview(spec, t)}</code>
+          {spec.submit && (spec.text !== "" || spec.steps != null || spec.writer != null) ? " ⏎" : null}
+        </span>
+      </div>
+      {rule.status === "ended" ? (
+        <div className="automation-rule-ended">{automationReasonText(rule.ended_reason, t) ?? ""}</div>
+      ) : rule.targets.length === 0 ? (
+        <div className="automation-empty">{t("automation.list.noTargets")}</div>
+      ) : (
+        <ul className="automation-targets">
+          {rule.targets.map((state) => (
+            <TargetRow
+              key={state.session_id}
+              state={state}
+              now={props.now}
+              paused={rule.status === "paused"}
+              steps={spec.steps?.length ?? null}
+              label={props.labelFor(state.session_id)}
+            />
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+/** 차례대로 보낼 단계 목록: 번호·고치기·순서 바꾸기·빼기·더하기. */
+function StepsEditor(props: { steps: readonly string[]; onChange: (steps: string[]) => void }): JSX.Element {
+  const { t } = useI18n();
+  const { steps, onChange } = props;
+  const set = (index: number, value: string) => onChange(steps.map((step, i) => (i === index ? value : step)));
+  const move = (index: number, delta: number) => {
+    const target = index + delta;
+    if (target < 0 || target >= steps.length) return;
+    const next = [...steps];
+    [next[index], next[target]] = [next[target], next[index]];
+    onChange(next);
+  };
+  const remove = (index: number) => onChange(steps.length > 1 ? steps.filter((_, i) => i !== index) : [""]);
+  return (
+    <div className="automation-steps">
+      <ol aria-label={t("automation.form.steps")}>
+        {steps.map((step, index) => (
+          <li key={index} className="automation-step">
+            <span className="automation-step-number" aria-hidden="true">
+              {index + 1}
+            </span>
+            <textarea
+              rows={2}
+              value={step}
+              aria-label={t("automation.form.step", { n: index + 1 })}
+              placeholder={index === 0 ? t("automation.form.step.placeholder") : undefined}
+              onChange={(event) => set(index, event.target.value)}
+            />
+            <span className="automation-step-actions">
+              <button
+                type="button"
+                aria-label={t("automation.form.step.up", { n: index + 1 })}
+                title={t("automation.form.step.up", { n: index + 1 })}
+                disabled={index === 0}
+                onClick={() => move(index, -1)}
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                aria-label={t("automation.form.step.down", { n: index + 1 })}
+                title={t("automation.form.step.down", { n: index + 1 })}
+                disabled={index === steps.length - 1}
+                onClick={() => move(index, 1)}
+              >
+                ↓
+              </button>
+              <button
+                type="button"
+                aria-label={t("automation.form.step.remove", { n: index + 1 })}
+                title={t("automation.form.step.remove", { n: index + 1 })}
+                onClick={() => remove(index)}
+              >
+                ×
+              </button>
+            </span>
+          </li>
+        ))}
+      </ol>
+      <div className="automation-presets">
+        <button
+          type="button"
+          disabled={steps.length >= AUTOMATION_LIMITS.MAX_STEPS}
+          onClick={() => onChange([...steps, ""])}
+        >
+          {t("automation.form.step.add")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function TargetRow(props: {
+  state: AutomationTargetState;
+  now: number;
+  paused: boolean;
+  /** 차례대로 보내는 규칙이면 단계 수. */
+  steps: number | null;
+  label: string;
+}): JSX.Element {
+  const { t } = useI18n();
+  const { state } = props;
+  const reason = automationReasonText(state.reason_code, t);
+  const attention = state.phase === "held" && holdNeedsAttention(state.reason_code);
+  // 규칙을 멈춰 두면 대상 단계는 그대로지만 보내지 않는다 — 다음 차례를 보이지 않는다.
+  const next =
+    !props.paused && state.phase === "watching" && state.next_fire_at_ms != null
+      ? t("automation.list.next", { time: formatDuration(Math.max(0, state.next_fire_at_ms - props.now), t) })
+      : null;
+  const last =
+    state.last_fired_at_ms != null
+      ? t("automation.list.last", { time: new Date(state.last_fired_at_ms).toLocaleTimeString() })
+      : null;
+  return (
+    <li className={`automation-target phase-${state.phase}${attention ? " attention" : ""}`}>
+      <button type="button" className="automation-target-name" onClick={() => revealSession(state.session_id)}>
+        {props.label}
+      </button>
+      <span className={`automation-phase phase-${state.phase}${attention ? " attention" : ""}`}>
+        {t(`automation.phase.${state.phase}`)}
+        {reason ? ` · ${reason}` : ""}
+      </span>
+      {state.detail ? (
+        <span className="automation-target-detail" title={state.detail}>
+          {state.detail}
+        </span>
+      ) : null}
+      <span className="automation-target-fires">
+        {props.steps != null
+          ? t("automation.list.stepProgress", { done: Math.min(state.fires, props.steps), total: props.steps })
+          : t("automation.list.fires", { n: state.fires })}
+      </span>
+      {next ? <span className="automation-target-when">{next}</span> : null}
+      {last ? <span className="automation-target-when">{last}</span> : null}
+    </li>
+  );
+}
+
+function OnceRow(props: {
+  item: ScheduledCommand;
+  now: number;
+  label: string;
+  onCancel: (() => void) | null;
+}): JSX.Element {
+  const { t } = useI18n();
+  const { item } = props;
+  const pending = item.status === "pending" || item.status === "firing";
+  return (
+    <li className={`automation-once-row status-${item.status}`}>
+      <span className="automation-once-status">{t(scheduleStatusKey(item.status))}</span>
+      <code className="automation-once-command" title={item.command}>
+        {item.command}
+      </code>
+      <span className="automation-once-target">{props.label}</span>
+      <span className="automation-once-when">
+        {pending
+          ? countdownText(item.fire_at_ms, props.now, t)
+          : item.status === "fired" && item.fired_at_ms != null
+            ? new Date(item.fired_at_ms).toLocaleTimeString()
+            : (scheduleReasonText(item.reason_code, t) ?? "")}
+      </span>
+      {props.onCancel ? (
+        <button type="button" onClick={props.onCancel}>
+          {t("schedule.list.cancel")}
+        </button>
+      ) : null}
+    </li>
+  );
+}
+
+function HistoryRow(props: {
+  entry: AutomationChangedPayload;
+  rule: AutomationRule | null;
+  labelFor: (sessionId: string) => string;
+}): JSX.Element {
+  const { t } = useI18n();
+  const { entry } = props;
+  const reason = automationReasonText(entry.reason_code, t);
+  const name = entry.name ?? (props.rule ? ruleTitle(props.rule.spec, t) : (entry.text ?? ""));
+  // 보낸(보내려던) 텍스트 — 차례대로 보내기에서는 어느 단계였는지가 여기 보인다.
+  const text = entry.text != null && entry.text !== "" && entry.text !== name ? entry.text : null;
+  return (
+    <li className={`automation-history-row change-${entry.change}`}>
+      <span className="automation-history-time">{new Date(entry.at_ms).toLocaleTimeString()}</span>
+      <span className="automation-history-change">{t(changeKey(entry.change))}</span>
+      <span className="automation-history-rule" title={name}>
+        {name}
+      </span>
+      {text ? (
+        <code className="automation-history-text" title={text}>
+          {text}
+        </code>
+      ) : null}
+      {entry.session_id ? <span className="automation-history-target">{props.labelFor(entry.session_id)}</span> : null}
+      {reason ? <span className="automation-history-reason">{reason}</span> : null}
+      {entry.detail ? (
+        <span className="automation-history-detail" title={entry.detail}>
+          {entry.detail}
+        </span>
+      ) : null}
+    </li>
+  );
+}
+
+/** 저장된 주소와 고친 주소의 서버(scheme·host·port)가 다른가 — 데몬은 그때 저장된 키를 지운다. */
+function originChanged(saved: string, edited: string): boolean {
+  const origin = (raw: string) => {
+    try {
+      return new URL(raw.trim()).origin;
+    } catch {
+      return null;
+    }
+  };
+  const next = origin(edited);
+  return next !== null && next !== origin(saved);
+}

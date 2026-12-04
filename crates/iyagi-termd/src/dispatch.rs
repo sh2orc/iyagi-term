@@ -258,6 +258,47 @@ pub async fn route(
             let params = request.params.clone();
             run_blocking(move || schedule_cancel(&state, &params).map(Some)).await
         }
+        // 자동 입력 규칙: 스토리지를 건드린다 — blocking worker 패턴.
+        methods::AUTOMATION_CREATE => {
+            let state = Arc::clone(&state);
+            let params = request.params.clone();
+            run_blocking(move || automation_create(&state, &params).map(Some)).await
+        }
+        methods::AUTOMATION_LIST => {
+            let state = Arc::clone(&state);
+            run_blocking(move || encode(&crate::automation::list(&state)).map(Some)).await
+        }
+        methods::AUTOMATION_UPDATE => {
+            let state = Arc::clone(&state);
+            let params = request.params.clone();
+            run_blocking(move || automation_update(&state, &params).map(Some)).await
+        }
+        methods::AUTOMATION_DELETE => {
+            let state = Arc::clone(&state);
+            let params = request.params.clone();
+            run_blocking(move || automation_delete(&state, &params).map(Some)).await
+        }
+        // AI 작성기 연결: 설정 파일·OS 자격 증명 저장소·외부 API를 건드린다 — blocking.
+        methods::AUTOMATION_AI_GET => {
+            let state = Arc::clone(&state);
+            run_blocking(move || encode(&crate::automation::ai_get(&state)).map(Some)).await
+        }
+        methods::AUTOMATION_AI_SET => {
+            let state = Arc::clone(&state);
+            let params = request.params.clone();
+            run_blocking(move || automation_ai_set(&state, &params).map(Some)).await
+        }
+        methods::AUTOMATION_AI_CLEAR => {
+            let state = Arc::clone(&state);
+            run_blocking(move || {
+                crate::automation::ai_clear(&state).and_then(|result| encode(&result).map(Some))
+            })
+            .await
+        }
+        methods::AUTOMATION_AI_TEST => {
+            let state = Arc::clone(&state);
+            run_blocking(move || encode(&crate::automation::ai_test(&state)).map(Some)).await
+        }
         methods::RETENTION_SET_LIMIT => retention_set_limit(&state, &request.params).map(Some),
         methods::DAEMON_SHUTDOWN => daemon_shutdown(&state, &request.params).map(Some),
         other => Err(RpcError::new(
@@ -455,6 +496,18 @@ fn intervention_report(
                 format!("intervention payload: {e}"),
             )
         })?;
+    // 승인 요청이 어느 터미널의 것인지 가려지면 자동 입력이 그 터미널에
+    // 보내지 않게 알린다(중복 보고여도 — 같은 요청이 아직 떠 있다는 뜻이다).
+    if report.kind == term_contracts::InterventionKind::Permission && report.validate().is_ok() {
+        if let Some(workload_id) = match_origin_workload(
+            state,
+            report.workload_id.as_deref(),
+            report.pty_session_id.as_deref(),
+            &report.ancestor_pids,
+        ) {
+            crate::automation::note_approval_request(state, &workload_id);
+        }
+    }
     match state.report_intervention(report)? {
         Some(notice) => serde_json::to_value(notice).map_err(|e| {
             RpcError::new(
@@ -504,6 +557,25 @@ fn agent_session_report(
             recorded: false,
         });
     };
+    // 그 pane의 AI CLI가 아닌 프로세스의 보고는 배지·목록·차례 신호 어디에도 쓰지 않는다
+    // — 자동 입력이 다른 CLI의 차례 끝에 이 pane으로 보내지 않게.
+    let badge = entry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent
+        .as_ref()
+        .map(|status| (status.agent.clone(), status.pid));
+    if foreign_report(
+        badge.as_ref().map(|(agent, pid)| (agent.as_str(), *pid)),
+        &report,
+        term_platform::proc_scan::process_exists,
+    ) {
+        tracing::debug!(workload = %workload_id, agent = %report.agent, "hook report from another process tree ignored");
+        return encode(&AgentSessionReportResult {
+            workload_id: None,
+            recorded: false,
+        });
+    }
 
     // `clear`/`startup`은 새 id가 발급된 것이므로 관찰로 알아낸 값도
     // 갈아엎는다. 그 밖의 이벤트는 관찰(registry/lock_file)이 이미 다른
@@ -623,6 +695,13 @@ fn agent_session_report(
             }
         }
     }
+    // 차례 신호는 자동 입력의 "응답이 끝나면"이 쓴다(상태를 스스로 알리지 않는
+    // CLI는 이것이 유일한 신호다).
+    match report.event {
+        AgentSessionEvent::Stop => crate::automation::note_agent_stop(state, &workload_id),
+        AgentSessionEvent::Prompt => crate::automation::note_agent_prompt(state, &workload_id),
+        _ => {}
+    }
 
     state.workload_state_changed(&workload_id);
     encode(&AgentSessionReportResult {
@@ -679,6 +758,74 @@ fn match_hook_workload(
             let agent_pid = guard.agent.as_ref().map(|a| a.pid);
             if agent_pid == Some(*pid) || guard.shell_pid == Some(*pid) {
                 return Some((guard.workload_id.clone(), *pid));
+            }
+        }
+    }
+    None
+}
+
+/// 이 hook 보고가 그 pane의 AI CLI(`badge`: 감지된 이름·루트 pid)가 아닌 다른 프로세스에서
+/// 왔다고 확신할 수 있는가. 환경 변수(`IYAGI_*`)는 자손에게 그대로 물려지므로 그것만으로는
+/// 모자라다:
+/// * pane 에이전트 아래에서 돈 다른 CLI(Claude가 띄운 `codex exec`) — pane 에이전트가 조상에
+///   있는데 CLI가 다르다.
+/// * 다른 프로세스 나무(이 pane에서 띄운 tmux 서버 안의 에이전트 등) — pane 에이전트가 살아
+///   있는데 조상에 없다. 죽었으면 그 자리에서 새로 띄운 CLI다(감시가 아직 못 봤다).
+///
+/// 견줄 것이 없으면(감지된 에이전트·조상 사슬이 없으면) 받아들인다.
+fn foreign_report(
+    badge: Option<(&str, u32)>,
+    report: &term_contracts::agent_session::AgentSessionReport,
+    alive: impl Fn(u32) -> bool,
+) -> bool {
+    let Some((agent, pid)) = badge.filter(|&(_, pid)| pid != 0) else {
+        return false;
+    };
+    if report.ancestor_pids.is_empty() {
+        return false;
+    }
+    if report.ancestor_pids.contains(&pid) {
+        return agent != report.agent;
+    }
+    alive(pid)
+}
+
+/// hook 보고의 출처(PTY 환경 변수·조상 pid)로 workload를 가린다 —
+/// [`match_hook_workload`]와 같은 근거·순서지만 에이전트 pid는 고치지 않는다.
+fn match_origin_workload(
+    state: &Arc<DaemonState>,
+    workload_id: Option<&str>,
+    pty_session_id: Option<&str>,
+    ancestor_pids: &[u32],
+) -> Option<WorkloadId> {
+    if let Some(parsed) = workload_id.and_then(|id| WorkloadId::parse(id).ok()) {
+        if state.workload_entry(&parsed).is_some() {
+            return Some(parsed);
+        }
+    }
+    let registry: Vec<_> = state
+        .workloads
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    if let Some(session_id) = pty_session_id {
+        for entry in &registry {
+            let guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.session_id.as_str() == session_id {
+                return Some(guard.workload_id.clone());
+            }
+        }
+    }
+    for pid in ancestor_pids {
+        for entry in &registry {
+            let guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.state != WorkloadState::Running {
+                continue;
+            }
+            if guard.agent.as_ref().map(|a| a.pid) == Some(*pid) || guard.shell_pid == Some(*pid) {
+                return Some(guard.workload_id.clone());
             }
         }
     }
@@ -1014,6 +1161,70 @@ fn schedule_list(
         next_cursor,
         pagination_supported: true,
     })
+}
+
+/// `automation.create`: 검증(길이·범위·자기 발동)은 계약이, 대상 터미널이
+/// 살아 있는지는 엔진이 본다.
+fn automation_ai_set(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let params: term_contracts::automation::AutomationAiSetParams =
+        serde_json::from_value(params.clone()).map_err(|_| {
+            // 받은 값(키가 들어 있다)을 오류 문구에 싣지 않는다.
+            RpcError::new(
+                ErrorCode::InvalidArgument,
+                "automation.ai.set payload: expected base_url, model and an optional api_key",
+            )
+        })?;
+    encode(&crate::automation::ai_set(state, &params)?)
+}
+
+fn automation_create(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    use term_contracts::automation::{AutomationCreateParams, AutomationRuleResult};
+    let params: AutomationCreateParams = serde_json::from_value(params.clone()).map_err(|e| {
+        RpcError::new(
+            ErrorCode::InvalidArgument,
+            format!("automation create payload: {e}"),
+        )
+    })?;
+    let rule = crate::automation::create(state, params.spec)?;
+    encode(&AutomationRuleResult { rule })
+}
+
+/// `automation.update`: 멈춤·재개 또는 정의 교체.
+fn automation_update(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    use term_contracts::automation::{AutomationRuleResult, AutomationUpdateParams};
+    let params: AutomationUpdateParams = serde_json::from_value(params.clone()).map_err(|e| {
+        RpcError::new(
+            ErrorCode::InvalidArgument,
+            format!("automation update payload: {e}"),
+        )
+    })?;
+    let rule = crate::automation::update(state, params)?;
+    encode(&AutomationRuleResult { rule })
+}
+
+/// `automation.delete`: 없던 규칙이면 `deleted: false`(에러가 아니다).
+fn automation_delete(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    use term_contracts::automation::{AutomationDeleteParams, AutomationDeleteResult};
+    let params: AutomationDeleteParams = serde_json::from_value(params.clone()).map_err(|e| {
+        RpcError::new(
+            ErrorCode::InvalidArgument,
+            format!("automation delete payload: {e}"),
+        )
+    })?;
+    let deleted = crate::automation::delete(state, &params.rule_id)?;
+    encode(&AutomationDeleteResult { deleted })
 }
 
 /// `schedule.cancel`: pending일 때만 취소된다. 이미 발사했거나 클레임
@@ -1790,6 +2001,8 @@ fn session_input_finish(
     clear_in_flight(&session, &view_id);
     // Codex `/model`의 전역 설정 저장을 이 pane에 귀속할 근거(model_watch).
     crate::model_watch::note_input(state.now_ms(), &workload_id);
+    // 자동 입력의 "사람이 직접 입력했다"·"치다 만 줄" 판정(터미널 응답 제외).
+    crate::automation::note_client_input(state, &session, &data);
 
     let accepted = match reply {
         InputReply::Queued { bytes } => bytes,
@@ -2517,6 +2730,60 @@ fn daemon_shutdown(
 mod tests {
     use super::*;
 
+    #[test]
+    fn hook_reports_from_another_process_tree_are_foreign() {
+        use term_contracts::agent_session::{AgentSessionEvent, AgentSessionReport};
+        let report = |agent: &str, ancestors: &[u32]| AgentSessionReport {
+            agent: agent.into(),
+            session_id: "s".into(),
+            event: AgentSessionEvent::Stop,
+            cwd: None,
+            transcript_path: None,
+            pty_session_id: None,
+            workload_id: None,
+            ancestor_pids: ancestors.to_vec(),
+            source: "test".into(),
+        };
+        let alive = |_: u32| true;
+        let dead = |_: u32| false;
+        // 견줄 것이 없으면 받아들인다(감지 전·pid 모름·조상 사슬 없음).
+        assert!(!foreign_report(None, &report("codex", &[10, 20]), alive));
+        assert!(!foreign_report(
+            Some(("claude", 0)),
+            &report("codex", &[10]),
+            alive
+        ));
+        assert!(!foreign_report(
+            Some(("claude", 20)),
+            &report("claude", &[]),
+            alive
+        ));
+        // pane 에이전트가 낸 보고(hook은 CLI의 자손이다).
+        assert!(!foreign_report(
+            Some(("claude", 20)),
+            &report("claude", &[10, 20, 30]),
+            alive
+        ));
+        // Claude가 띄운 codex exec의 보고 — 차례 끝은 Claude의 것이 아니다.
+        assert!(foreign_report(
+            Some(("claude", 20)),
+            &report("codex", &[5, 10, 20, 30]),
+            alive
+        ));
+        // 다른 프로세스 나무(이 pane에서 띄운 tmux 서버 안의 에이전트).
+        assert!(foreign_report(
+            Some(("claude", 20)),
+            &report("claude", &[7, 8, 1]),
+            alive
+        ));
+        // pane 에이전트가 끝나고 새로 띄운 CLI — 감시가 아직 못 봤다.
+        assert!(!foreign_report(
+            Some(("claude", 20)),
+            &report("opencode", &[7, 8]),
+            dead
+        ));
+    }
+
     /// 모든 문자열 필드를 계약 상한까지 채운 기록 한 건(최악의 크기).
     fn fat_agent_session_record(index: usize) -> term_contracts::agent_session::AgentSessionRecord {
         use term_contracts::agent_session::{limits, AgentSessionRecord, AgentSessionSource};
@@ -2602,9 +2869,17 @@ mod tests {
             methods::SCHEDULE_CREATE,
             methods::SCHEDULE_LIST,
             methods::SCHEDULE_CANCEL,
+            methods::AUTOMATION_CREATE,
+            methods::AUTOMATION_LIST,
+            methods::AUTOMATION_UPDATE,
+            methods::AUTOMATION_DELETE,
+            methods::AUTOMATION_AI_GET,
+            methods::AUTOMATION_AI_SET,
+            methods::AUTOMATION_AI_CLEAR,
+            methods::AUTOMATION_AI_TEST,
             methods::DAEMON_SHUTDOWN,
         ];
-        assert_eq!(all.len(), 24, "every spec method is routed");
+        assert_eq!(all.len(), 32, "every spec method is routed");
     }
 }
 

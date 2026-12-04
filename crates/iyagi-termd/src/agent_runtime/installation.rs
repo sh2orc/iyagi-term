@@ -226,11 +226,11 @@ impl OwnedChild {
                 }
                 return Err(io::Error::other(error));
             }
-            return Ok(Self {
+            Ok(Self {
                 child,
                 reaped: false,
                 job,
-            });
+            })
         }
         #[cfg(not(windows))]
         Ok(Self {

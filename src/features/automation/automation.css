@@ -1,0 +1,798 @@
+/* 자동 입력 화면(AutomationPage) — 배치 편집과 같은 머리, 왼쪽 폼 · 오른쪽 규칙 목록·예약·기록.
+   pane 헤더 배지(.pane-automation)와 상단 바 버튼(.automation-button)도 여기서 그린다. */
+
+.automation-page {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.automation-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 20px 28px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+  flex: 0 0 auto;
+}
+
+.automation-header h1 {
+  margin: 0;
+  font-size: 20px;
+  outline: none;
+}
+
+.automation-header p {
+  max-width: 820px;
+  margin: 8px 0 0;
+  color: var(--fg-muted);
+}
+
+.automation-header-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 8px;
+}
+
+.automation-header-actions button {
+  padding: 8px 12px;
+  white-space: nowrap;
+}
+
+.automation-return kbd {
+  margin-left: 8px;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: 11px;
+}
+
+.automation-notice {
+  margin: 12px 28px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  color: var(--warn);
+}
+
+/* 폼은 고정 폭 기둥, 목록은 나머지 — 각자 스크롤한다. 좁은 창에서는 위아래로 쌓는다. */
+.automation-body {
+  display: grid;
+  grid-template-columns: minmax(340px, 440px) minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+
+.automation-form,
+.automation-side {
+  min-height: 0;
+  overflow: auto;
+  padding: 20px 26px 28px;
+}
+
+.automation-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  border-right: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+@media (max-width: 900px) {
+  .automation-body {
+    grid-template-columns: minmax(0, 1fr);
+    overflow: auto;
+  }
+
+  .automation-form,
+  .automation-side {
+    overflow: visible;
+  }
+
+  .automation-form {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+}
+
+.automation-form h2,
+.automation-side h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.automation-side h2 {
+  margin-top: 18px;
+}
+
+.automation-side h2:first-of-type {
+  margin-top: 0;
+}
+
+/* 최근 기록 머리: 제목과 규칙 거르기. */
+.automation-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.automation-side .automation-history-head h2 {
+  margin-top: 0;
+}
+
+.automation-history-head select {
+  min-width: 0;
+  max-width: 60%;
+  font-size: 12px;
+}
+
+.automation-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+/* 묶음 제목(대상·언제·AI CLI·안전장치)은 그 안의 칸 이름보다 한 단계 진하게. */
+.automation-field legend {
+  padding: 0;
+  margin-bottom: 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.automation-label,
+.automation-inline {
+  padding: 0;
+  margin-bottom: 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+
+/* 입력 칸: 다른 폼(managed-form·mission-create)과 같은 토큰 — 테마를 따라간다. */
+.automation-page input:not([type="checkbox"]):not([type="radio"]),
+.automation-page textarea,
+.automation-page select {
+  font: inherit;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  color: var(--fg);
+}
+
+.automation-page input:not([type="checkbox"]):not([type="radio"]):focus,
+.automation-page textarea:focus,
+.automation-page select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.automation-page input::placeholder,
+.automation-page textarea::placeholder {
+  color: var(--fg-muted);
+}
+
+.automation-page input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+.automation-field input:not([type="checkbox"]):not([type="radio"]),
+.automation-field textarea,
+.automation-field select {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.automation-field textarea {
+  resize: vertical;
+  min-height: 56px;
+  font-family: "Nanum Gothic Coding", "Segoe UI", monospace;
+}
+
+.automation-hint {
+  color: var(--fg-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+/* 라디오 묶음을 칩 줄로: 고른 칩만 강조. 라디오 자체는 접근성을 위해 남기고 숨긴다. */
+.automation-segmented {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.automation-segmented label {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.automation-segmented label.selected {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+  color: #fff;
+}
+
+.automation-segmented label[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.automation-segmented input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+
+.automation-segmented label:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.automation-duration {
+  display: grid;
+  grid-template-columns: auto minmax(60px, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.automation-field .automation-duration input,
+.automation-field .automation-duration select {
+  width: auto;
+}
+
+/* 차례대로 보낼 단계: 번호 · 칸 · 순서 버튼. */
+.automation-steps ol {
+  margin: 4px 0 6px;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.automation-step {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 6px;
+}
+
+.automation-step-number {
+  padding-top: 6px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.automation-step-actions {
+  display: flex;
+  gap: 2px;
+}
+
+.automation-step-actions button {
+  min-width: 24px;
+  padding: 2px 4px;
+  font-size: 12px;
+}
+
+.automation-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.automation-presets button {
+  font-size: 12px;
+}
+
+.automation-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.automation-check input {
+  margin: 2px 0 0;
+  flex: 0 0 auto;
+}
+
+.automation-agent-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+
+.automation-always-on {
+  margin: 0;
+  padding: 8px 10px;
+  border-left: 3px solid var(--ok);
+  background: var(--bg-elevated);
+  color: var(--fg-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.automation-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.automation-empty {
+  margin: 6px 0 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.automation-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.automation-form-actions button {
+  padding: 6px 14px;
+}
+
+/* 대상 터미널 고르기: 탭별 묶음. */
+.automation-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 260px;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.automation-picker-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.automation-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.automation-picker-head button {
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+.automation-picker-tab {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.automation-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.automation-picker-item:hover {
+  background: var(--bg-elevated);
+}
+
+.automation-picker-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.automation-picker-agent {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font-size: 10px;
+  color: var(--fg-muted);
+}
+
+.automation-picker-cwd {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-muted);
+  font-size: 11px;
+  text-align: right;
+}
+
+/* 규칙 목록. */
+.automation-rules,
+.automation-targets,
+.automation-once,
+.automation-history {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.automation-rule {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.automation-rule.editing {
+  border-color: var(--accent-strong);
+}
+
+.automation-rule.status-ended {
+  opacity: 0.75;
+}
+
+.automation-rule-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.automation-rule-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.automation-rule-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 4px;
+}
+
+.automation-rule-actions button {
+  font-size: 12px;
+}
+
+.automation-rule-actions button.danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.automation-status {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+}
+
+.automation-status.status-active {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.automation-status.status-paused {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.automation-status.status-ended {
+  color: var(--fg-muted);
+}
+
+.automation-rule-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.automation-rule-text code {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--bg-elevated);
+  color: var(--fg);
+  font-family: "Nanum Gothic Coding", "Segoe UI", monospace;
+}
+
+.automation-rule-ended {
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.automation-targets {
+  margin-top: 0;
+  gap: 2px;
+}
+
+.automation-target {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.automation-target-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  text-align: left;
+}
+
+.automation-target-name:hover {
+  text-decoration: underline;
+}
+
+.automation-phase {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-muted);
+}
+
+.automation-phase.phase-watching {
+  color: var(--ok);
+}
+
+.automation-phase.phase-paused,
+.automation-phase.attention {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.automation-target-fires,
+.automation-target-when {
+  flex: 0 0 auto;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 한 번 예약·기록 행. */
+.automation-once-row,
+.automation-history-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.automation-history-row {
+  padding: 3px 8px;
+  border-color: transparent;
+  border-bottom-color: var(--border);
+  border-radius: 0;
+}
+
+.automation-once-status,
+.automation-history-change {
+  flex: 0 0 auto;
+  font-weight: 600;
+}
+
+.automation-once-row.status-failed .automation-once-status,
+.automation-once-row.status-skipped .automation-once-status,
+.automation-history-row.change-failed .automation-history-change,
+.automation-history-row.change-held .automation-history-change,
+.automation-history-row.change-paused .automation-history-change {
+  color: var(--warn);
+}
+
+.automation-once-command,
+.automation-history-rule {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.automation-once-command {
+  font-family: "Nanum Gothic Coding", "Segoe UI", monospace;
+}
+
+.automation-history-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-muted);
+  font-family: "Nanum Gothic Coding", "Segoe UI", monospace;
+}
+
+.automation-once-target,
+.automation-once-when,
+.automation-history-time,
+.automation-history-target,
+.automation-history-reason {
+  flex: 0 0 auto;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.automation-history-reason {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.automation-page button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* pane 헤더 배지: 이 터미널을 보고 있는 실행 중인 규칙이 있다. */
+.pane-automation {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border: 1px solid var(--accent-strong);
+  border-radius: 3px;
+  background: none;
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.pane-automation.held {
+  border-color: var(--warn);
+  color: var(--warn);
+  font-weight: 600;
+}
+
+/* 상단 바 버튼: 실행 중인 규칙 수, 사람이 봐야 하는 보류가 있으면 경고색. */
+.automation-button {
+  position: relative;
+}
+
+.automation-button-count {
+  position: absolute;
+  top: -3px;
+  right: -4px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  box-sizing: border-box;
+  border-radius: 7px;
+  background: var(--accent-strong);
+  color: #fff;
+  font-size: 9px;
+  line-height: 14px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.automation-button.attention .automation-button-count {
+  background: var(--warn);
+  color: #000;
+}
+
+/* AI 연결: 폼 안의 작은 상자(데몬에 하나 — 모든 "AI가 작성" 규칙이 쓴다). */
+.automation-ai {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.automation-ai-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  font-size: 12px;
+}
+
+.automation-ai-summary {
+  min-width: 0;
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+}
+
+.automation-ai-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.automation-ai-actions button {
+  font-size: 12px;
+}
+
+.automation-ai-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.automation-ai-note.ok {
+  color: var(--ok);
+}
+
+.automation-ai-note.fail {
+  color: var(--danger);
+}
+
+/* AI가 멈춘 이유·부르지 못한 원인 같은 풀어 쓴 한 줄(길면 줄이고 전체는 툴팁). */
+.automation-target-detail,
+.automation-history-detail {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-muted);
+  font-style: italic;
+}
+
+.automation-ai-actions button.danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}

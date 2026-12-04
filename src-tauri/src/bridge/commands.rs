@@ -5,6 +5,8 @@
 //! method must be in the allowlist (transport-owned `hello` and data-only
 //! `session.ack` excluded), and tokens are never logged or echoed.
 
+use std::time::Duration;
+
 use serde_json::Value;
 use tauri::ipc::Channel;
 use tauri::State;
@@ -15,9 +17,10 @@ use term_contracts::ids::{SessionId, U64String};
 use term_contracts::mission::rpc::methods as mission_methods;
 use term_contracts::rpc::{methods, HelloResult, RpcRequest};
 use term_contracts::session::SessionAck;
+use term_integrations::powershell_profiles;
 
-use super::connection::BridgeError;
-use super::shell_profiles::{self, ShellProfilesError};
+use super::connection::{BridgeError, RPC_TIMEOUT};
+use super::shell_profiles::{self, ShellProfileTarget, ShellProfilesError};
 use super::state::BridgeState;
 use super::system::{self, CliCandidate};
 
@@ -54,6 +57,14 @@ pub fn is_allowed_method(method: &str) -> bool {
             | methods::SCHEDULE_CREATE
             | methods::SCHEDULE_LIST
             | methods::SCHEDULE_CANCEL
+            | methods::AUTOMATION_CREATE
+            | methods::AUTOMATION_LIST
+            | methods::AUTOMATION_UPDATE
+            | methods::AUTOMATION_DELETE
+            | methods::AUTOMATION_AI_GET
+            | methods::AUTOMATION_AI_SET
+            | methods::AUTOMATION_AI_CLEAR
+            | methods::AUTOMATION_AI_TEST
             | methods::RETENTION_SET_LIMIT
             | methods::DAEMON_SHUTDOWN
             | mission_methods::MISSION_CREATE
@@ -142,8 +153,21 @@ pub async fn bridge_open_data(state: State<'_, BridgeState>) -> Result<(), RpcEr
     inner.open_data().await.map_err(BridgeError::into_rpc)
 }
 
-/// One RPC over the control connection: id-matched response, 5 s timeout →
-/// `DAEMON_UNAVAILABLE` (retryable). Holds no lock while awaiting.
+/// How long one RPC may take. Most answer at once; the AI writer's connection
+/// calls wait on the OS credential store (which can ask the user) or on the
+/// external API itself (`automation.ai.test` gives up after 30 s daemon-side),
+/// so a 5 s limit would report a healthy daemon as gone and reconnect.
+fn rpc_timeout(method: &str) -> Duration {
+    match method {
+        methods::AUTOMATION_AI_TEST => Duration::from_secs(50),
+        methods::AUTOMATION_AI_SET | methods::AUTOMATION_AI_CLEAR => Duration::from_secs(60),
+        _ => RPC_TIMEOUT,
+    }
+}
+
+/// One RPC over the control connection: id-matched response, 5 s timeout
+/// (longer for the few calls `rpc_timeout` names) → `DAEMON_UNAVAILABLE`
+/// (retryable). Holds no lock while awaiting.
 #[tauri::command]
 pub async fn bridge_rpc(
     state: State<'_, BridgeState>,
@@ -161,7 +185,10 @@ pub async fn bridge_rpc(
             .control()
             .ok_or_else(|| RpcError::new(ErrorCode::DaemonUnavailable, "bridge is not connected"))?
     };
-    let result = match conn.call(&id, &method, params).await {
+    let result = match conn
+        .call_with_timeout(&id, &method, params, rpc_timeout(&method))
+        .await
+    {
         Ok(result) => result,
         // O1/future error codes travel verbatim to the webview (the mission
         // client parses `details` off them — 01 §7).
@@ -604,6 +631,16 @@ mod tests {
         assert!(is_allowed_method("schedule.create"));
         assert!(is_allowed_method("schedule.list"));
         assert!(is_allowed_method("schedule.cancel"));
+        // Automation rules: the page creates, lists, edits, and deletes them.
+        assert!(is_allowed_method("automation.create"));
+        assert!(is_allowed_method("automation.list"));
+        assert!(is_allowed_method("automation.update"));
+        assert!(is_allowed_method("automation.delete"));
+        // ... and the AI writer's connection (address, model, key, test call).
+        assert!(is_allowed_method("automation.ai.get"));
+        assert!(is_allowed_method("automation.ai.set"));
+        assert!(is_allowed_method("automation.ai.clear"));
+        assert!(is_allowed_method("automation.ai.test"));
         // Reports come from the hook CLI's own connection, never the UI.
         assert!(!is_allowed_method(methods::AGENT_SESSION_REPORT));
         // O1 mission surface (O04): the UI drives missions through the same
@@ -870,9 +907,9 @@ fn hooks_rpc_error(e: &crate::bridge::hooks_json::HooksError) -> RpcError {
     RpcError::new(code, format!("{}: {e}", e.code()))
 }
 
-/// zsh 런치 프로필(`ccd`/`ccg`) 상태: 설치 여부 + 적용될 블록·스크립트
-/// 미리보기 + 이미 존재하는 정의(충돌). 파일은 건드리지 않는다 — 동의는
-/// 프론트에서 미리보기를 보고 이뤄진다(hooks 연동과 같은 계약).
+/// zsh/PowerShell 런치 프로필(`ccd`/`ccg`) 상태: 설치 여부 + 적용될
+/// 블록·스크립트 미리보기 + 이미 존재하는 정의(충돌). 파일은 건드리지 않는다 —
+/// 동의는 프론트에서 미리보기를 보고 이뤄진다(hooks 연동과 같은 계약).
 ///
 /// `main_model`은 미리보기용이라 모르는 값이면 조용히 기본 모델로 되돌린다
 /// (`apply`는 같은 값을 거절한다 — 데몬이 받지 않을 모델을 rc에 박지 않는다).
@@ -880,20 +917,31 @@ fn hooks_rpc_error(e: &crate::bridge::hooks_json::HooksError) -> RpcError {
 pub async fn shell_profiles_status(
     state: State<'_, BridgeState>,
     main_model: Option<String>,
+    target: Option<ShellProfileTarget>,
 ) -> Result<shell_profiles::ShellProfilesStatus, RpcError> {
     let data_dir = state.effective_data_dir().map_err(BridgeError::into_rpc)?;
     let binary = shell_profiles_binary();
     let model = shell_profiles::sanitize_main_model(main_model);
-    // rc 스캔과 (설치 전) `zsh -ic` 탐지는 최대 3초까지 막힌다 — 워커 스레드로.
+    // 프로필 스캔과 셸 탐지는 최대 수 초까지 막힐 수 있다 — 워커 스레드로.
     tokio::task::spawn_blocking(move || {
         let home = shell_profiles::home_dir();
-        shell_profiles::status(home.as_deref(), &data_dir, binary.as_deref(), &model)
+        if cfg!(windows) {
+            powershell_profiles::status(
+                home.as_deref(),
+                &data_dir,
+                binary.as_deref(),
+                &model,
+                target,
+            )
+        } else {
+            shell_profiles::status(home.as_deref(), &data_dir, binary.as_deref(), &model)
+        }
     })
     .await
     .map_err(|_| shell_profiles_task_error())
 }
 
-/// 동의 후 적용: 스크립트를 쓰고 `~/.zshrc`에 마커 블록을 넣는다(백업 +
+/// 동의 후 적용: 스크립트를 쓰고 선택한 셸 프로필에 마커 블록을 넣는다(백업 +
 /// atomic 쓰기). 이미 `ccd`/`ccg`가 있으면 거절한다 — 단 `replace_existing`
 /// (사용자가 "교체"를 고름)이면 그 줄은 남긴 채 블록을 rc 끝으로 옮겨 가린다.
 #[tauri::command]
@@ -901,19 +949,31 @@ pub async fn shell_profiles_apply(
     state: State<'_, BridgeState>,
     main_model: String,
     replace_existing: Option<bool>,
+    target: Option<ShellProfileTarget>,
 ) -> Result<shell_profiles::ShellProfilesStatus, RpcError> {
     let replace_existing = replace_existing.unwrap_or(false);
     let data_dir = state.effective_data_dir().map_err(BridgeError::into_rpc)?;
     let binary = shell_profiles_binary();
     tokio::task::spawn_blocking(move || {
         let home = shell_profiles::home_dir().ok_or(ShellProfilesError::NoHome)?;
-        shell_profiles::apply(
-            &home,
-            &data_dir,
-            binary.as_deref(),
-            &main_model,
-            replace_existing,
-        )
+        if cfg!(windows) {
+            powershell_profiles::apply(
+                &home,
+                &data_dir,
+                binary.as_deref(),
+                &main_model,
+                replace_existing,
+                target,
+            )
+        } else {
+            shell_profiles::apply(
+                &home,
+                &data_dir,
+                binary.as_deref(),
+                &main_model,
+                replace_existing,
+            )
+        }
     })
     .await
     .map_err(|_| shell_profiles_task_error())?
@@ -930,13 +990,18 @@ pub async fn shell_profiles_apply(
 pub async fn shell_profiles_remove(
     state: State<'_, BridgeState>,
     main_model: Option<String>,
+    target: Option<ShellProfileTarget>,
 ) -> Result<shell_profiles::ShellProfilesStatus, RpcError> {
     let data_dir = state.effective_data_dir().map_err(BridgeError::into_rpc)?;
     let binary = shell_profiles_binary();
     let model = shell_profiles::sanitize_main_model(main_model);
     tokio::task::spawn_blocking(move || {
         let home = shell_profiles::home_dir().ok_or(ShellProfilesError::NoHome)?;
-        shell_profiles::remove(&home, &data_dir, binary.as_deref(), &model)
+        if cfg!(windows) {
+            powershell_profiles::remove(&home, &data_dir, binary.as_deref(), &model, target)
+        } else {
+            shell_profiles::remove(&home, &data_dir, binary.as_deref(), &model)
+        }
     })
     .await
     .map_err(|_| shell_profiles_task_error())?
@@ -948,8 +1013,8 @@ pub async fn shell_profiles_remove(
 /// 개발 빌드의 repo 경로는 이사하는 순간 죽고, AppImage의 마운트는 실행마다
 /// 바뀐다. 앱 기동 때 사본이 갱신되므로 repo를 옮겨도 이 스크립트는 살아
 /// 있다. 상대경로는 절대화(`absolute_daemon_binary`)한다. 이 스크립트는
-/// `~/.zshrc`가 셸마다 source하므로, 실행마다 바뀌는 경로를 박으면 다음
-/// 로그인부터 `ccd`/`ccg`가 죽는다.
+/// 선택한 셸의 프로필이 새 세션마다 불러오므로, 실행마다 바뀌는 경로를 박으면
+/// 다음 세션부터 `ccd`/`ccg`가 죽는다.
 fn shell_profiles_binary() -> Option<std::path::PathBuf> {
     absolute_daemon_binary(crate::bridge::daemon_manager::hook_daemon_binary())
 }

@@ -480,6 +480,7 @@ impl Isolation {
         Self::require_supported()?;
         let output = Self::output_path(root)?;
         // A retry gets a new workspace. Never adopt a pre-existing path or link.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

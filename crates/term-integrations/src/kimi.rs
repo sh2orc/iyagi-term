@@ -159,10 +159,15 @@ enum CliLogin {
 }
 
 fn kimi_code_home() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("KIMI_CODE_HOME").filter(|dir| !dir.is_empty()) {
+    kimi_code_home_from(|name| std::env::var_os(name))
+}
+
+fn kimi_code_home_from(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(dir) = env("KIMI_CODE_HOME").filter(|dir| !dir.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    std::env::var_os("HOME")
+    env("HOME")
+        .or_else(|| env("USERPROFILE"))
         .filter(|home| !home.is_empty())
         .map(|home| PathBuf::from(home).join(".kimi-code"))
 }
@@ -1202,6 +1207,22 @@ base_url = "https://example.invalid"
             .unwrap();
         }
         home
+    }
+
+    #[test]
+    fn cli_home_falls_back_to_userprofile_without_home() {
+        let home =
+            kimi_code_home_from(|name| (name == "USERPROFILE").then(|| "user-profile".into()))
+                .unwrap();
+        assert_eq!(home, PathBuf::from("user-profile").join(".kimi-code"));
+
+        let overridden = kimi_code_home_from(|name| match name {
+            "KIMI_CODE_HOME" => Some("custom-kimi-home".into()),
+            "HOME" => Some("home".into()),
+            "USERPROFILE" => Some("user-profile".into()),
+            _ => None,
+        });
+        assert_eq!(overridden, Some(PathBuf::from("custom-kimi-home")));
     }
 
     #[test]

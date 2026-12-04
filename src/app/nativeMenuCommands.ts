@@ -214,6 +214,11 @@ function runCommand(command: NativeMenuCommand, deps: NativeMenuCommandDeps): vo
     case "layout-editor":
       controller.dispatchShortcut("layout-editor");
       return;
+    case "automation":
+      // 배치 편집 항목처럼 토글: 자동 입력 화면에서 다시 고르면 터미널로 돌아간다.
+      if (store.page === "automation") store.setPage("terminal");
+      else store.openAutomation(leafId);
+      return;
     case "queue":
       // 다른 화면에서 고르면 돌아가서 연다 — 숨은 채 열려 있던 패널을 닫아 버리지 않게.
       if (store.page !== "terminal") {

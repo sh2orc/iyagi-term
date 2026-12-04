@@ -70,11 +70,13 @@ export function classifyHooksStatus(
 /**
  * CLI별 관리 이벤트 목록 — Rust 쪽(`claude_hooks::MANAGED_EVENTS` /
  * `codex_hooks::MANAGED_EVENTS`)과 반드시 같아야 한다. Claude만
- * `Notification`(승인 알림)을 더 갖는다; Codex는 세션 생명주기뿐이다.
+ * `Notification`(승인 알림)을 갖는다. Codex는 세션 생명주기에 응답 끝(`Stop`)을
+ * 더한다 — 작업 상태를 스스로 알리지 않는 Codex에서 자동 입력의 "응답이 끝나면"이
+ * 쓰는 유일한 신호다(Claude는 세션 레지스트리가 알린다).
  */
 const MANAGED_EVENTS: Record<HookCli, readonly string[]> = {
   claude: ["Notification", "SessionStart", "SessionEnd"],
-  codex: ["SessionStart", "SessionEnd"],
+  codex: ["SessionStart", "SessionEnd", "Stop"],
 };
 
 /** 우리가 넣는 hook 엔트리의 `timeout`(초) — Rust 쪽과 동일. */

@@ -97,6 +97,13 @@ fn git_command() -> Command {
         .arg("core.fsmonitor=false")
         .arg("-c")
         .arg("submodule.recurse=false");
+    // The daemon runs detached from any console: without CREATE_NO_WINDOW every
+    // git child pops (flashes) a console window of its own.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
     command
 }
 
@@ -357,6 +364,100 @@ pub fn is_clean_within(worktree: &Path, timeout: Duration) -> Option<GitResult<b
         timeout,
     )
     .map(|result| result.map(|out| out.is_empty()))
+}
+
+/// 저장소 최상위 경로(읽기 전용, `timeout` 안에 답이 없으면 `None`).
+pub fn toplevel_within(cwd: &Path, timeout: Duration) -> Option<GitResult<PathBuf>> {
+    run_git_bytes_within(cwd, &["rev-parse", "--show-toplevel"], timeout)
+        .map(|result| result.map(|out| path_from_git(trim_line_end(&out))))
+}
+
+/// 작업 트리 관찰(자동 입력의 "진행 없음" 검사): `status --porcelain=v2 -z --branch
+/// -uall`. 읽기 전용이고 index 잠금을 잡지 않는다(`--no-optional-locks`) — 같은
+/// 저장소에서 일하는 AI CLI의 git 명령과 부딪히지 않게. 앞뒤 차이(ahead/behind)는
+/// 세지 않는다. `timeout` 안에 끝나지 않으면 `None`.
+///
+/// `status`는 stat이 바뀐 추적 파일을 견주려고 설정의 clean 필터(`filter.<이름>.clean`·
+/// `process`)를 돌린다 — 저장소 설정이 정한 명령이 데몬에서 돌지 않게, 설정에 있는
+/// 필터 드라이버는 이 호출에서만 모두 비운다(빈 명령은 필터 없음이다). 이름을 다
+/// 알 수 없으면 `None`(모름).
+pub fn progress_status_within(top: &Path, timeout: Duration) -> Option<GitResult<Vec<u8>>> {
+    let deadline = Instant::now() + timeout;
+    let drivers = filter_drivers_within(top, timeout)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    let mut args: Vec<String> = Vec::new();
+    for driver in &drivers {
+        for setting in ["clean=", "smudge=", "process=", "required=false"] {
+            args.push("-c".into());
+            args.push(format!("filter.{driver}.{setting}"));
+        }
+    }
+    args.extend(
+        [
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--no-ahead-behind",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+        ]
+        .map(String::from),
+    );
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_git_bytes_within(top, &args, remaining)
+}
+
+/// 설정(시스템·전역·저장소)에 정의된 필터 드라이버 이름. 설정을 읽기만 한다.
+fn filter_drivers_within(top: &Path, timeout: Duration) -> Option<Vec<String>> {
+    let out = match run_git_bytes_within(
+        top,
+        &["config", "-z", "--name-only", "--get-regexp", r"^filter\."],
+        timeout,
+    )? {
+        Ok(out) => out,
+        // 맞는 키가 없으면 1로 끝난다(설정을 못 읽으면 status도 실패한다).
+        Err(GitError::Git { .. }) => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut drivers: Vec<String> = Vec::new();
+    for key in out.split(|&b| b == 0).filter(|key| !key.is_empty()) {
+        let key = std::str::from_utf8(key).ok()?;
+        let (driver, _) = key.strip_prefix("filter.")?.rsplit_once('.')?;
+        // `-c 이름=값`으로 다시 넘길 수 없는 이름이면 이번 검사는 모름이다.
+        if driver.is_empty() || driver.contains('=') {
+            return None;
+        }
+        if !drivers.iter().any(|known| known == driver) {
+            drivers.push(driver.to_string());
+        }
+    }
+    Some(drivers)
+}
+
+fn trim_line_end(bytes: &[u8]) -> &[u8] {
+    let end = bytes
+        .iter()
+        .rposition(|&b| b != b'\n' && b != b'\r')
+        .map_or(0, |i| i + 1);
+    &bytes[..end]
+}
+
+/// Git이 내놓은 경로 바이트 → 경로(유닉스는 바이트 그대로, Windows는 UTF-8).
+pub fn path_from_git(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
 }
 
 /// W01: refuse to start on a dirty repository.
@@ -654,13 +755,13 @@ pub fn diff_names(worktree: &Path, base: &str, commit: &str) -> GitResult<Vec<Di
         });
     }
     let mut entries = Vec::new();
-    for pair in fields.chunks_exact(2) {
-        let kind = match pair[0][0] {
+    for [status, name] in fields.as_chunks::<2>().0 {
+        let kind = match status[0] {
             b'A' => ChangeKind::Added,
             b'D' => ChangeKind::Deleted,
             _ => ChangeKind::Modified,
         };
-        let path = std::str::from_utf8(pair[1]).map_err(|_| GitError::Git {
+        let path = std::str::from_utf8(name).map_err(|_| GitError::Git {
             args: vec!["diff".into()],
             stderr: "non-UTF-8 paths are unsupported".into(),
         })?;

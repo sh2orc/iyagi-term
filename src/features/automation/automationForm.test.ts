@@ -1,0 +1,373 @@
+/**
+ * 자동 입력 폼 모델: 대상 목록(살아 있는 터미널만)·기본값·폼 ↔ 규칙 정의 변환·예약 요청.
+ */
+import { describe, expect, it } from "vitest";
+import type { AutomationRule } from "../../generated/AutomationRule";
+import type { PaneMeta, TabState } from "../../store/workbenchStore";
+import { makeLeaf, type SplitNode } from "../terminal/splitTree";
+import { toLocalInputValue } from "../schedule/scheduleText";
+import {
+  defaultForm,
+  formFromRule,
+  groupByTab,
+  liveTerminals,
+  nextLocalHour,
+  oncePlan,
+  ruleFormError,
+  specFromForm,
+  terminalLabels,
+  type AutomationFormState,
+  type LiveTerminal,
+} from "./automationForm";
+
+const NOW = 1_800_000_000_000;
+
+function pane(leafId: string, overrides: Partial<PaneMeta> = {}): PaneMeta {
+  return {
+    leafId,
+    viewId: `view-${leafId}`,
+    sessionId: `sess-${leafId}`,
+    workloadId: `wl-${leafId}`,
+    title: `zsh ${leafId}`,
+    cwd: `/work/${leafId}`,
+    phase: "live",
+    error: null,
+    usage: null,
+    flowBlocked: false,
+    agent: null,
+    ...overrides,
+  } as PaneMeta;
+}
+
+function row(first: string, second: string): SplitNode {
+  return {
+    kind: "split",
+    id: `split-${first}`,
+    axis: "row",
+    ratio: 0.5,
+    first: makeLeaf(first, `view-${first}`),
+    second: makeLeaf(second, `view-${second}`),
+  };
+}
+
+const tabs: TabState[] = [
+  { kind: "terminal", id: "tab-1", title: "api", root: row("a", "b") },
+  { kind: "terminal", id: "tab-2", title: "", root: row("c", "d") },
+  { kind: "terminal", id: "tab-3", title: "empty", root: null },
+];
+
+const agentStatus = {
+  agent: "claude",
+  pid: 1,
+  detected_at_ms: 1,
+  session_id: null,
+  session_name: null,
+  session_source: null,
+  session_status: null,
+} as unknown as NonNullable<PaneMeta["agent"]>;
+
+const panes: Record<string, PaneMeta> = {
+  a: pane("a", { agent: agentStatus, terminalTitle: "claude" }),
+  b: pane("b", { phase: "exited" }),
+  c: pane("c", { sessionId: null }),
+  d: pane("d"),
+};
+
+describe("liveTerminals", () => {
+  it("세션이 살아 있는 pane만 탭·분할 순서로", () => {
+    const live = liveTerminals(tabs, panes);
+    expect(live.map((terminal) => terminal.leafId)).toEqual(["a", "d"]);
+    expect(live[0]).toMatchObject({ sessionId: "sess-a", tabName: "api", title: "claude", agent: "claude" });
+    // 이름 없는 탭은 순번 이름.
+    expect(live[1].tabName).not.toBe("");
+    expect(groupByTab(live).map((group) => group.items.length)).toEqual([1, 1]);
+  });
+});
+
+describe("defaultForm", () => {
+  it("연 자리의 터미널을 고르고, AI CLI가 돌면 'AI CLI가 돌 때만'으로 시작한다", () => {
+    const [claude, shell] = liveTerminals(tabs, panes);
+    const forClaude = defaultForm(claude, NOW);
+    expect(forClaude.sessionIds).toEqual(["sess-a"]);
+    expect(forClaude.agentMode).toBe("anyAi");
+    // 응답 끝을 스스로 알리는 CLI면 조건도 "응답이 끝나면".
+    expect(forClaude.trigger).toBe("agent_done");
+    expect(forClaude.submit).toBe(true);
+    expect(forClaude.pauseOnUserInput).toBe(true);
+    expect(defaultForm(shell, NOW).agentMode).toBe("any");
+    expect(defaultForm(shell, NOW).trigger).toBe("idle");
+    // Codex는 hook을 적용해야 신호가 오므로 기본은 그대로다.
+    expect(defaultForm({ ...claude, agent: "codex" }, NOW).trigger).toBe("idle");
+    expect(defaultForm({ ...claude, agent: "opencode" }, NOW).trigger).toBe("agent_done");
+    expect(defaultForm(null, NOW).sessionIds).toEqual([]);
+  });
+
+  it("'응답이 끝나면'은 값 없는 조건으로 오가고, 문구 검사가 없다", () => {
+    const [claude] = liveTerminals(tabs, panes);
+    const form = { ...defaultForm(claude, NOW), text: "continue" };
+    const spec = specFromForm(form);
+    expect(spec.trigger).toEqual({ kind: "agent_done" });
+    expect(ruleFormError(form)).toBeNull();
+    const rule = {
+      rule_id: "r-1",
+      spec,
+      status: "active",
+      created_at_ms: 0,
+      updated_at_ms: 0,
+      ended_reason: null,
+      targets: [],
+    } as AutomationRule;
+    const back = formFromRule(rule, liveTerminals(tabs, panes), NOW);
+    expect(back.trigger).toBe("agent_done");
+    expect(specFromForm(back)).toEqual(spec);
+  });
+});
+
+describe("specFromForm", () => {
+  const base = (patch: Partial<AutomationFormState>): AutomationFormState => ({
+    ...defaultForm(null, NOW),
+    sessionIds: ["sess-a"],
+    text: "continue",
+    ...patch,
+  });
+
+  it("값·단위를 ms로, 문구·이름의 앞뒤 공백을 걷어 계약 모양으로 바꾼다", () => {
+    const spec = specFromForm(
+      base({ name: "  nudge ", idleValue: "2.5", idleUnit: "m", stopPhrase: "  ALL DONE ", maxFires: "20" }),
+    );
+    expect(spec).toEqual({
+      name: "nudge",
+      target: { kind: "sessions", session_ids: ["sess-a"] },
+      agents: null,
+      trigger: { kind: "idle", quiet_ms: 150_000 },
+      text: "continue",
+      steps: null,
+      writer: null,
+      submit: true,
+      stop_phrase: "ALL DONE",
+      max_fires: 20,
+      stall_limit: null,
+      end_at_ms: null,
+      pause_on_user_input: true,
+    });
+    expect(specFromForm(base({ trigger: "every", everyValue: "1", everyUnit: "h" })).trigger).toEqual({
+      kind: "every",
+      interval_ms: 3_600_000,
+    });
+    expect(specFromForm(base({ trigger: "output", phrase: " Tests passed " })).trigger).toEqual({
+      kind: "output",
+      phrase: "Tests passed",
+    });
+  });
+
+  it("CLI 필터 세 방식 → None / [] / 목록", () => {
+    expect(specFromForm(base({ agentMode: "any" })).agents).toBeNull();
+    expect(specFromForm(base({ agentMode: "anyAi" })).agents).toEqual([]);
+    expect(specFromForm(base({ agentMode: "only", agents: ["codex"] })).agents).toEqual(["codex"]);
+    expect(specFromForm(base({ targetKind: "all" })).target).toEqual({ kind: "all" });
+  });
+
+  it("변경 없는 차례 한도: 빈 칸은 보지 않음, 숫자는 그대로, 범위 밖은 막는다", () => {
+    expect(specFromForm(base({})).stall_limit).toBeNull();
+    expect(specFromForm(base({ stallLimit: " 3 " })).stall_limit).toBe(3);
+    expect(ruleFormError(base({ stallLimit: "3" }))).toBeNull();
+    expect(ruleFormError(base({ stallLimit: "0" }))).toBe("automation.error.stallLimit");
+    expect(ruleFormError(base({ stallLimit: "21" }))).toBe("automation.error.stallLimit");
+    expect(ruleFormError(base({ stallLimit: "2.5" }))).toBe("automation.error.stallLimit");
+  });
+
+  it("끝낼 시각: 로컬 시각으로 오가고, 지난 시각·못 읽는 값은 막는다", () => {
+    const later = new Date(2026, 11, 4, 7, 0).getTime();
+    const form = base({ endAt: toLocalInputValue(later) });
+    expect(specFromForm(form).end_at_ms).toBe(later);
+    expect(ruleFormError(form, later - 60_000)).toBeNull();
+    expect(ruleFormError(form, later)).toBe("automation.error.endPast");
+    expect(ruleFormError(base({ endAt: "not a time" }), NOW)).toBe("automation.error.endAt");
+    expect(specFromForm(base({ endAt: "" })).end_at_ms).toBeNull();
+    const rule: AutomationRule = {
+      rule_id: "r-3",
+      spec: specFromForm(form),
+      status: "active",
+      created_at_ms: 1,
+      updated_at_ms: 2,
+      ended_reason: null,
+      targets: [],
+    };
+    expect(formFromRule(rule, liveTerminals(tabs, panes), NOW).endAt).toBe(toLocalInputValue(later));
+  });
+
+  it("'아침 7시'는 지금 뒤에 처음 오는 7시 정각이다", () => {
+    expect(nextLocalHour(new Date(2026, 11, 3, 23, 30).getTime(), 7)).toBe(new Date(2026, 11, 4, 7, 0).getTime());
+    expect(nextLocalHour(new Date(2026, 11, 3, 6, 15).getTime(), 7)).toBe(new Date(2026, 11, 3, 7, 0).getTime());
+    expect(nextLocalHour(new Date(2026, 11, 3, 7, 0).getTime(), 7)).toBe(new Date(2026, 11, 4, 7, 0).getTime());
+  });
+
+  it("폼 검증: CLI를 고르지 않은 '이 CLI만'·숫자가 아닌 간격·자기 발동", () => {
+    expect(ruleFormError(base({}))).toBeNull();
+    expect(ruleFormError(base({ agentMode: "only", agents: [] }))).toBe("automation.error.agents");
+    expect(ruleFormError(base({ idleValue: "abc" }))).toBe("automation.error.quiet");
+    expect(ruleFormError(base({ idleValue: "" }))).toBe("automation.error.quiet");
+    expect(ruleFormError(base({ trigger: "output", phrase: "continue" }))).toBe("automation.error.selfTrigger");
+    expect(ruleFormError(base({ sessionIds: [] }))).toBe("automation.error.targets");
+    expect(ruleFormError(base({ maxFires: "0" }))).toBe("automation.error.maxFires");
+  });
+});
+
+describe("formFromRule", () => {
+  it("규칙 → 폼 → 규칙이 같은 정의로 돌아오고, 끝난 터미널은 대상에서 빠진다", () => {
+    const live = liveTerminals(tabs, panes);
+    const rule: AutomationRule = {
+      rule_id: "r-1",
+      spec: {
+        name: "loop",
+        target: { kind: "sessions", session_ids: ["sess-a", "sess-gone"] },
+        agents: ["claude"],
+        trigger: { kind: "every", interval_ms: 1_800_000 },
+        text: "continue",
+        submit: true,
+        stop_phrase: "ALL DONE",
+        max_fires: 5,
+        pause_on_user_input: false,
+      },
+      status: "ended",
+      created_at_ms: 1,
+      updated_at_ms: 2,
+      ended_reason: "sessions-exited",
+      targets: [],
+    };
+    const form = formFromRule(rule, live, NOW);
+    expect(form.editingRuleId).toBe("r-1");
+    expect(form.sessionIds).toEqual(["sess-a"]);
+    expect(form.everyValue).toBe("30");
+    expect(form.everyUnit).toBe("m");
+    expect(form.agentMode).toBe("only");
+    expect(specFromForm(form)).toEqual({
+      ...rule.spec,
+      steps: null,
+      writer: null,
+      stall_limit: null,
+      end_at_ms: null,
+      target: { kind: "sessions", session_ids: ["sess-a"] },
+    });
+  });
+
+  it("AI가 작성: 목표만 실어 보내고(텍스트·단계는 비운다), 규칙에서 다시 열면 그 방식·목표로 돌아온다", () => {
+    const live = liveTerminals(tabs, panes);
+    const form: AutomationFormState = {
+      ...defaultForm(null, NOW),
+      sessionIds: ["sess-a"],
+      text: "leftover",
+      steps: ["old step"],
+      textMode: "ai",
+      goal: "Ship the importer\nwith tests",
+    };
+    const spec = specFromForm(form);
+    expect(spec.writer).toEqual({ goal: "Ship the importer\nwith tests" });
+    expect(spec.text).toBe("");
+    expect(spec.steps).toBeNull();
+    expect(ruleFormError(form, NOW)).toBeNull();
+    expect(ruleFormError({ ...form, goal: "   " }, NOW)).toBe("automation.error.goal");
+    // AI가 쓰면 텍스트가 비어 있어도 Enter를 끌 수 있다(보낼 글은 AI가 정한다).
+    expect(ruleFormError({ ...form, submit: false }, NOW)).toBeNull();
+
+    const rule: AutomationRule = {
+      rule_id: "r-ai",
+      spec,
+      status: "active",
+      created_at_ms: 1,
+      updated_at_ms: 1,
+      ended_reason: null,
+      targets: [],
+    };
+    const reopened = formFromRule(rule, live, NOW);
+    expect(reopened.textMode).toBe("ai");
+    expect(reopened.goal).toBe("Ship the importer\nwith tests");
+    expect(specFromForm(reopened)).toEqual(spec);
+    // 다른 방식으로 바꾸면 목표는 싣지 않는다.
+    expect(specFromForm({ ...reopened, textMode: "same", text: "continue" }).writer).toBeNull();
+  });
+
+  it("차례대로 보내기: 빈 칸은 빼고 단계 목록으로 오가며, 텍스트 칸은 비운다", () => {
+    const live = liveTerminals(tabs, panes);
+    const base = (patch: Partial<AutomationFormState>): AutomationFormState => ({
+      ...defaultForm(null, NOW),
+      sessionIds: ["sess-a"],
+      text: "continue",
+      ...patch,
+    });
+    const form = base({ textMode: "steps", steps: ["Implement the parser", "  ", "Write tests"], text: "leftover" });
+    const spec = specFromForm(form);
+    expect(spec.steps).toEqual(["Implement the parser", "Write tests"]);
+    expect(spec.text).toBe("");
+    expect(ruleFormError(form)).toBeNull();
+    const rule: AutomationRule = {
+      rule_id: "r-2",
+      spec,
+      status: "active",
+      created_at_ms: 1,
+      updated_at_ms: 2,
+      ended_reason: null,
+      targets: [],
+    };
+    const back = formFromRule(rule, live, NOW);
+    expect(back.textMode).toBe("steps");
+    expect(back.steps).toEqual(["Implement the parser", "Write tests"]);
+    expect(specFromForm(back)).toEqual(spec);
+    // 단계가 하나도 없으면, 또는 어느 단계에 멈춤 문구가 들어 있으면 만들지 않는다.
+    expect(ruleFormError(base({ textMode: "steps", steps: ["", " "] }))).toBe("automation.error.steps");
+    expect(ruleFormError(base({ textMode: "steps", steps: ["go", "print ALL DONE"], stopPhrase: "all done" }))).toBe(
+      "automation.error.selfStop",
+    );
+    // 같은 텍스트로 돌아가면 단계는 보내지 않는다.
+    expect(specFromForm(base({ textMode: "same", steps: ["a"] })).steps).toBeNull();
+  });
+});
+
+describe("oncePlan", () => {
+  const live = liveTerminals(tabs, panes);
+  const later = toLocalInputValue(NOW + 10 * 60_000);
+
+  it("고른 터미널(또는 지금 열린 모든 터미널)마다 한 번", () => {
+    const form = { ...defaultForm(live[0], NOW), trigger: "once" as const, text: "cargo test", onceAt: later };
+    const plan = oncePlan(form, live, NOW);
+    expect(plan).toMatchObject({ sessionIds: ["sess-a"], command: "cargo test" });
+    const all = oncePlan({ ...form, targetKind: "all" }, live, NOW);
+    expect("error" in all ? all.error : all.sessionIds).toEqual(["sess-a", "sess-d"]);
+  });
+
+  it("지난 시각·빈 텍스트·대상 없음은 요청하지 않는다", () => {
+    const form = { ...defaultForm(live[0], NOW), trigger: "once" as const, text: "ls", onceAt: later };
+    expect(oncePlan({ ...form, onceAt: toLocalInputValue(NOW - 60_000) }, live, NOW)).toEqual({
+      error: "automation.error.past",
+    });
+    expect(oncePlan({ ...form, text: "  " }, live, NOW)).toEqual({ error: "automation.error.onceText" });
+    expect(oncePlan({ ...form, sessionIds: ["sess-b"] }, live, NOW)).toEqual({ error: "automation.error.targets" });
+  });
+});
+
+describe("terminalLabels", () => {
+  const terminal = (sessionId: string, tabId: string, title: string): LiveTerminal => ({
+    leafId: `leaf-${sessionId}`,
+    sessionId,
+    tabId,
+    tabName: tabId === "t1" ? "api" : "web",
+    title,
+    agent: null,
+    cwd: null,
+  });
+
+  it("겹치지 않으면 제목만, 다른 탭과 겹치면 탭 이름, 같은 탭 안에서도 겹치면 순번", () => {
+    const labels = terminalLabels([
+      terminal("s1", "t1", "zsh"),
+      terminal("s2", "t1", "claude"),
+      terminal("s3", "t1", "claude"),
+      terminal("s4", "t2", "claude"),
+    ]);
+    expect(Object.fromEntries(labels)).toEqual({
+      s1: "zsh",
+      s2: "api · claude #1",
+      s3: "api · claude #2",
+      s4: "web · claude",
+    });
+  });
+});

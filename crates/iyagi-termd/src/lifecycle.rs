@@ -277,7 +277,7 @@ pub fn recheck_reconciliation(state: &DaemonState) {
     );
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

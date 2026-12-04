@@ -40,6 +40,7 @@ import { missionEntryState } from "../missions/capability";
 import { openMissionCreate, paneRepositoryHint } from "../missions/entry";
 import { isFinishedWorkload } from "../../store/workloadState";
 import type { GuardReason } from "../../generated/GuardReason";
+import { AutomationBadge } from "../automation/AutomationBadge";
 
 interface PaneProps {
   leafId: string;
@@ -193,6 +194,10 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
         ) : null}
         {pane.agent && pane.phase === "live" && typeof pane.sessionId === "string" ? (
           <LastOutputBadge sessionId={pane.sessionId} />
+        ) : null}
+        {/* 자동 입력 규칙이 이 터미널을 보고 있다(대신 입력할 수 있는 것은 늘 보이게). */}
+        {pane.phase === "live" && typeof pane.sessionId === "string" ? (
+          <AutomationBadge leafId={leafId} sessionId={pane.sessionId} />
         ) : null}
         {broadcasting ? <span className="pane-broadcast">{t("app.broadcast.pane")}</span> : null}
         {/* 정상 상태(live)의 "실행 중"은 정보가 없어 적지 않는다 — 시작·재생·종료·실패·연결 해제만 적는다. */}

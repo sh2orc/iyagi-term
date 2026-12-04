@@ -254,6 +254,11 @@ pub fn process_start_time_secs(pid: u32) -> Option<u64> {
     )
 }
 
+/// 그 pid의 프로세스가 아직 있는가.
+pub fn process_exists(pid: u32) -> bool {
+    with_refreshed(pid, ProcessRefreshKind::nothing(), |_| Some(())).is_some()
+}
+
 /// 한 pid의 현재 작업 디렉터리. 권한이 없거나 프로세스가 사라졌으면 `None`.
 pub fn process_cwd(pid: u32) -> Option<String> {
     with_refreshed(

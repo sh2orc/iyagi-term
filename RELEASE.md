@@ -5,6 +5,51 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md).
 
+## 0.1.20 — 2026-12-05
+
+Fixes for the terminal display after sleep and for scheduled commands, plus auto input's history
+moves into the app's database and the rule form gets clearer.
+
+### Fixes
+
+- **Glyphs no longer blank or garble after sleep or a hidden window.** The WebGL renderer now
+  re-uploads the glyphs on screen when the Mac wakes, when the displays wake, and when a window
+  that was hidden for more than 30 seconds comes back. macOS and WebKit can reclaim GPU memory
+  without a context-loss event, and the terminal kept showing the glyphs it had lost.
+- **Fewer WebGL contexts per page.** Renderers that are closed are kept for the next pane, so
+  switching between tabs with several panes no longer makes WebKit drop the context of a live
+  terminal.
+- **Scheduled commands list in pages.** `schedule.list` returns up to 50 rows per page with a
+  cursor, so a long list no longer exceeds the response budget. A cursor from the unfiltered list
+  cannot be reused with a session filter.
+- **Scheduled and auto-continue writes use the automation safety checks.** They are not typed into
+  an approval menu, a password prompt or half-typed input, and they wait while you type.
+- **`ccd` and `ccg` on Windows** can be installed into both PowerShell 7 and Windows PowerShell
+  profiles, using the same consent as the zsh setup. The profile path comes from each shell's
+  own `$PROFILE`, so OneDrive-redirected profiles work.
+
+### Auto input
+
+- **History is stored locally.** The last 1,000 auto input events are kept in the app database
+  instead of daemon memory, so they survive a daemon restart.
+- **Clearer rule form.** The form is split into guided steps, with an AI introduction and
+  advanced settings kept out of the way.
+- **Clearer spawn errors.** A missing CLI program is reported separately from a spawn failure
+  caused by a resource limit.
+
+### Upgrading
+
+- The fixes are in the daemon. When Settings › General offers a restart for the 0.1.19 daemon,
+  press **Restart**. Restarting ends open terminals; agent conversations can be resumed from each
+  pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- The Windows installers for 0.1.20 have not been built yet. The latest Windows installers are
+  still 0.1.18.
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.20_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_aarch64.dmg) | `9d5cc7545291563760578733e970a5a89eb7a397847ac07c6338ba0428378c2a` |
+
 ## 0.1.19 — 2026-12-04
 
 Auto input can now let an AI write what it types: give a rule a goal and an OpenAI-compatible API,

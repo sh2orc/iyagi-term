@@ -26,10 +26,10 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.19](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.19)** (2026-12-04) —
-자동 입력이 목표를 받아 OpenAI 호환 API로 다음 지시를 AI가 직접 쓰게 할 수 있습니다. macOS용이며
-Windows는 [0.1.18](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18)입니다.
-[새로운 점](#0119의-새로운-점)을 참고하세요.
+**최신: [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20)** (2026-12-05) —
+sleep 후 터미널 글자가 비지 않고, 예약 명령 목록이 페이지로 나뉘며, 자동 입력 기록이 앱 데이터베이스에
+남습니다. macOS용이며 Windows는 [0.1.18](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18)입니다.
+[새로운 점](#0120의-새로운-점)을 참고하세요.
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -42,17 +42,17 @@ Windows는 [0.1.18](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18)�
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.19_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.19/IYAGI.Term_0.1.19_aarch64.dmg) | 18 MB | `4576072d525beef5c7cc66a5429b7b40112bad15d44f9615ab790ea367fcabdd` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.20_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_aarch64.dmg) | 18 MB | `9d5cc7545291563760578733e970a5a89eb7a397847ac07c6338ba0428378c2a` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.18_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64-setup.exe) | 12 MB | `cc18f81f5f4eaafd7214440453849bc772511bf0bfbad531d15b0e0fab4f554d` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.18_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64_en-US.msi) | 16 MB | `8928477bc6e2d9bfe6976f3e5075a74293ee14606f38686dd8e520d4223ad585` |
 
-0.1.19의 Windows 설치 파일은 아직 빌드하지 않아, 위 Windows 버튼과 표는 0.1.18을 가리킵니다.
+0.1.20의 Windows 설치 파일은 아직 빌드하지 않아, 위 Windows 버튼과 표는 0.1.18을 가리킵니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.19_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.20_aarch64.dmg
 ```
 
 ```powershell
@@ -103,6 +103,18 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 있습니다. 0.1.2까지는 DMG를 저장소의 `releases/`에 커밋했지만, 이제는 릴리스 첨부 파일로만
 배포합니다.
 </details>
+
+## 0.1.20의 새로운 점
+
+- **sleep 후 터미널 화면.** Mac이 잠들었거나 창이 가려져 있던 동안 GPU가 회수한 글자를 다시
+  올려, 글자가 비거나 깨지지 않습니다. 닫힌 렌더러를 재사용해서 탭을 오가도 살아 있는 창의 WebGL
+  컨텍스트를 유지합니다.
+- **예약 명령 페이지 목록.** 예약 목록은 한 번에 50개씩 불러오고, 예약·자동 계속 입력은 승인 메뉴,
+  비밀번호 입력 칸, 사용자가 치는 중에는 기다립니다.
+- **자동 입력 기록을 데이터베이스에.** 최근 1,000개 이벤트가 데몬을 재시작해도 남고, 규칙 입력 폼은
+  단계별 안내로 나뉘며, CLI가 없는 경우와 실행 실패를 구분해서 알려 줍니다.
+- **Windows.** `ccd`와 `ccg`를 PowerShell 7과 Windows PowerShell 프로필에 설치할 수 있습니다.
+- **업그레이드.** 설정 › 일반에서 데몬을 재시작하세요. 전체 노트: [RELEASE.md](RELEASE.md).
 
 ## 0.1.19의 새로운 점
 
@@ -538,7 +550,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.19**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.20**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 

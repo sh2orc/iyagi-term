@@ -27,11 +27,11 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.19](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.19)** (2026-12-04) —
-Auto input can let an AI write each instruction from a goal, through an OpenAI-compatible API.
-macOS only; Windows is on
+**Latest: [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20)** (2026-12-05) —
+Terminal glyphs no longer go blank after sleep, scheduled commands list in pages, and auto input
+history is kept in the app database. macOS only; Windows is on
 [0.1.18](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.18).
-See [what's new](#whats-new-in-0119).
+See [what's new](#whats-new-in-0120).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -44,18 +44,18 @@ See [what's new](#whats-new-in-0119).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.19_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.19/IYAGI.Term_0.1.19_aarch64.dmg) | 18 MB | `4576072d525beef5c7cc66a5429b7b40112bad15d44f9615ab790ea367fcabdd` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.20_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_aarch64.dmg) | 18 MB | `9d5cc7545291563760578733e970a5a89eb7a397847ac07c6338ba0428378c2a` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.18_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64-setup.exe) | 12 MB | `cc18f81f5f4eaafd7214440453849bc772511bf0bfbad531d15b0e0fab4f554d` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.18_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.18/IYAGI.Term_0.1.18_x64_en-US.msi) | 16 MB | `8928477bc6e2d9bfe6976f3e5075a74293ee14606f38686dd8e520d4223ad585` |
 
-The Windows installers for 0.1.19 have not been built yet, so the Windows button and rows above
+The Windows installers for 0.1.20 have not been built yet, so the Windows button and rows above
 point to 0.1.18.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.19_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.20_aarch64.dmg
 ```
 
 ```powershell
@@ -108,6 +108,18 @@ Every version is on the [releases page](https://github.com/sh2orc/iyagi-term/rel
 installer and notes. Until 0.1.2 the DMGs were committed under `releases/`; they now live only
 as release assets.
 </details>
+
+## What's new in 0.1.20
+
+- **Terminal display after sleep.** Glyphs that the GPU reclaimed while the Mac slept or the
+  window was hidden are uploaded again, so text no longer goes blank or garbled. Closed renderers
+  are reused, so a live pane keeps its WebGL context while you switch tabs.
+- **Scheduled commands in pages.** The schedule list loads 50 rows at a time, and scheduled and
+  auto-continue input waits out approval menus, password prompts and your own typing.
+- **Auto input history in the database.** The last 1,000 events survive a daemon restart, the rule
+  form is split into guided steps, and a missing CLI is reported separately from a spawn failure.
+- **Windows.** `ccd` and `ccg` can be installed into PowerShell 7 and Windows PowerShell profiles.
+- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
 
 ## What's new in 0.1.19
 
@@ -579,7 +591,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.19** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.20** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

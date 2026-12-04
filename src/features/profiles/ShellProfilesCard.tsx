@@ -22,6 +22,7 @@ import {
   rcBlock,
   removeShellProfiles,
   type ShellProfileConflict,
+  type ShellProfileTarget,
   type ShellProfilesReason,
   type ShellProfilesStatus,
 } from "./shellProfiles";
@@ -30,9 +31,19 @@ import {
 const UNSUPPORTED_REASONS: readonly ShellProfilesReason[] = [
   "windows",
   "shell_not_zsh",
+  "shell_not_powershell",
+  "profile_path_unavailable",
   "daemon_binary_missing",
   "no_home",
 ];
+
+function targetLabel(target: ShellProfileTarget): string {
+  switch (target) {
+    case "pwsh": return "PowerShell 7 (pwsh)";
+    case "powershell": return "Windows PowerShell";
+    case "zsh": return "zsh";
+  }
+}
 
 function unsupportedKey(reason: ShellProfilesReason | null | undefined): string {
   return reason && UNSUPPORTED_REASONS.includes(reason)
@@ -61,6 +72,7 @@ export function ShellProfilesCard(): JSX.Element {
   // ccg가 쓸 주 모델 = Z.ai 라우팅 설정과 같은 값. 바뀌면 다시 조회해
   // "다시 적용" 여부(upToDate)를 데몬이 판정하게 한다.
   const mainModel = usePreferences((s) => s.zaiMainModel);
+  const [target, setTarget] = useState<ShellProfileTarget | null>(null);
   const [status, setStatus] = useState<ShellProfilesStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -71,10 +83,10 @@ export function ShellProfilesCard(): JSX.Element {
     if (!available) return;
     setBusy(true);
     setError(null);
-    try { setStatus(await getShellProfilesStatus(mainModel)); }
+    try { setStatus(await getShellProfilesStatus(mainModel, target ?? undefined)); }
     catch (value) { setError(errorText(value)); }
     finally { setBusy(false); setLoaded(true); }
-  }, [available, mainModel]);
+  }, [available, mainModel, target]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
@@ -83,17 +95,18 @@ export function ShellProfilesCard(): JSX.Element {
   const run = async (action: "apply" | "replace" | "remove"): Promise<void> => {
     setBusy(true);
     setError(null);
+    const selectedTarget = target ?? status?.target ?? undefined;
     try {
       setStatus(
         action === "remove"
-          ? await removeShellProfiles(mainModel)
-          : await applyShellProfiles(mainModel, action === "replace"),
+          ? await removeShellProfiles(mainModel, selectedTarget)
+          : await applyShellProfiles(mainModel, action === "replace", selectedTarget),
       );
     } catch (value) {
       setError(errorText(value));
       // 충돌로 거절됐다면 어떤 줄이 걸렸는지 보여 주려고 상태를 다시 읽는다.
       if (isConflictError(value)) {
-        try { setStatus(await getShellProfilesStatus(mainModel)); }
+        try { setStatus(await getShellProfilesStatus(mainModel, selectedTarget)); }
         catch { /* 위에서 담은 오류 문구를 그대로 둔다. */ }
       }
     } finally { setBusy(false); }
@@ -105,6 +118,22 @@ export function ShellProfilesCard(): JSX.Element {
     <section className="integration-block" data-setting-id="shellProfiles">
       <h3>{t("settings.item.shellProfiles.label")}</h3>
       <p className="muted">{t("settings.item.shellProfiles.description")}</p>
+      {status && status.target !== "zsh" && status.availableTargets.length > 0 ? (
+        <p>
+          <label htmlFor="shell-profile-target">{t("settings.shellProfiles.target")}</label>{" "}
+          <select
+            id="shell-profile-target"
+            className="setting-select"
+            value={status.target}
+            disabled={busy}
+            onChange={(event) => setTarget(event.target.value as ShellProfileTarget)}
+          >
+            {status.availableTargets.map((item) => (
+              <option key={item} value={item}>{targetLabel(item)}</option>
+            ))}
+          </select>
+        </p>
+      ) : null}
       {!available ? (
         <div className="hooks-fallback">
           <p>{t("settings.shellProfiles.notTauri")}</p>
@@ -143,7 +172,11 @@ export function ShellProfilesCard(): JSX.Element {
           {view.kind === "installed" ? (
             <>
               <p role="status">{t("settings.shellProfiles.installed")}</p>
-              <p className="muted">{t("settings.shellProfiles.applied", { rcPath: view.status.rcPath })}</p>
+              <p className="muted">{t("settings.shellProfiles.applied", {
+                command: view.status.target === "zsh"
+                  ? `source ${view.status.rcPath}`
+                  : `. '${view.status.rcPath.replace(/'/g, "''")}'`,
+              })}</p>
               <button type="button" disabled={busy} onClick={() => void run("remove")}>
                 {t("settings.shellProfiles.remove")}
               </button>

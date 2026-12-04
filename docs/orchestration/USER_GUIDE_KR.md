@@ -143,10 +143,10 @@ Windows: Claude Code를 네이티브 설치 프로그램으로 설치하고 그 
 
 pane 없이 터미널에서 바로 Claude Code를 시작하는 셸 함수 두 개다. `ccd`는 Anthropic(사용자의 claude.ai 로그인)으로, `ccg`는 위에서 등록한 키로 Z.ai(GLM)로 라우팅해 시작한다. 둘 다 이 절에서 현재 고른 주 모델을 그대로 따른다.
 
-**설정 → 실행 프로필 → 셸 명령 ccd / ccg**에서 설치한다. 설치하면 `~/.zshrc`에 3줄짜리 마커 블록과 앱 전용 스크립트가 함께 쓰이며, `source ~/.zshrc`를 실행하거나 새 터미널을 열어야 반영된다. 셸 시작 파일 어디에든 사용자가 직접 만든 `ccd`나 `ccg` alias·함수가 이미 있으면 덮어쓰지 않고 설치를 거부한다.
+**설정 → 실행 프로필 → 셸 명령 ccd / ccg**에서 설치한다. macOS/Linux에서는 `~/.zshrc`에 3줄짜리 마커 블록과 앱 전용 스크립트를 쓰고, `source ~/.zshrc`를 실행하거나 새 터미널을 열어 반영한다. Windows에서는 PowerShell 7(`pwsh`)과 Windows PowerShell 중 대상을 고를 수 있으며, 각 실행 파일이 보고하는 `$PROFILE.CurrentUserAllHosts`에 블록을 쓴다. OneDrive로 리다이렉션한 Documents 경로도 그대로 따라간다. 현재 셸에서는 `. $PROFILE.CurrentUserAllHosts`를 실행하거나 새 PowerShell을 연다. 셸 시작 파일에 사용자가 직접 만든 `ccd`나 `ccg` alias·함수가 이미 있으면 덮어쓰지 않고 설치를 거부한다.
 
 0.1.8은 `cck`(Kimi로 실행하는 Claude Code)도 설치했지만 이 명령은 없어졌다. 0.1.8에서 셸 명령을 적용했다면 한 번 다시 적용해 `cck`를 지운다. 그 전까지 `cck`는 지우는 방법만 출력한다. Kimi는 `kimi` CLI(기본 실행 프로필)로 실행한다.
 
 `ccd`는 `~/.claude/settings.json`에 이미 있는 Z.ai `env` 블록을 덮어쓰지 못한다 — Z.ai 자체 설치 스크립트를 이전에 실행했다면 그 블록을 직접 지워야 `ccd`가 Anthropic이 아닌 Z.ai로 계속 연결되는 일을 막을 수 있다. 저장한 Z.ai 키를 삭제하면 `ccg`는 시작하는 대신 키를 등록하라는 안내 메시지를 출력한다.
 
-zsh 전용(macOS/Linux)이며 Windows는 지원하지 않는다.
+macOS/Linux의 zsh와 Windows의 PowerShell 7·Windows PowerShell을 지원한다. CMD·Git Bash·WSL 프로필은 이 설치기가 직접 관리하지 않는다.

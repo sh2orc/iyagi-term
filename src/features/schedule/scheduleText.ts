@@ -31,6 +31,8 @@ export function scheduleReasonText(
     case "agent-waiting":
     case "secret-prompt":
     case "unsent-input":
+    // 명령은 입력했지만 Enter를 보내지 못했다(그새 직접 입력했거나 쓰기가 막혔다).
+    case "left-unsent":
       return t(`automation.reason.${reason}`);
     default:
       return reason;

@@ -18,6 +18,9 @@ export function autoContinueReasonText(reason: string | null | undefined): strin
     case "user-input":
     case "write-failed":
       return t(`autoContinue.reason.${reason}`);
+    // `continue`는 입력했지만 Enter를 보내지 못했다(자동 입력과 같은 이유 문구).
+    case "left-unsent":
+      return t(`automation.reason.${reason}`);
     default:
       return reason;
   }

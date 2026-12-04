@@ -184,6 +184,7 @@ export const ko = {
   "automation.reason.daemon-restart": "실행 관리자가 재시작되었습니다",
   "automation.reason.write-failed": "터미널에 쓰지 못했습니다",
   "automation.reason.input-blocked": "터미널 입력이 막혀 있습니다",
+  "automation.reason.left-unsent": "글자는 입력했지만 Enter를 보내지 못해 입력 줄에 남아 있습니다",
 
   "automation.once.title": "예약(한 번)",
   "automation.once.empty": "대기 중인 예약이 없습니다.",
@@ -394,6 +395,7 @@ export const en = {
   "automation.reason.daemon-restart": "the daemon restarted",
   "automation.reason.write-failed": "could not write to the terminal",
   "automation.reason.input-blocked": "the terminal input is blocked",
+  "automation.reason.left-unsent": "the text was typed but Enter was not sent, so it is still on the input line",
 
   "automation.once.title": "Scheduled (once)",
   "automation.once.empty": "Nothing scheduled.",

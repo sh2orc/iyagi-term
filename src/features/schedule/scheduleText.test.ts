@@ -67,6 +67,9 @@ describe("상태·이유 문구", () => {
     expect(scheduleReasonText("agent-waiting", t)).toBe(t("automation.reason.agent-waiting"));
     expect(scheduleReasonText("secret-prompt", t)).toBe(t("automation.reason.secret-prompt"));
     expect(scheduleReasonText("unsent-input", t)).toBe(t("automation.reason.unsent-input"));
+    // 명령은 입력했지만 Enter를 보내지 못했다 — 자동 입력과 같은 문구.
+    expect(scheduleReasonText("left-unsent", t)).toBe(t("automation.reason.left-unsent"));
+    expect(t("automation.reason.left-unsent")).not.toBe("automation.reason.left-unsent");
     expect(scheduleReasonText("brand-new-code", t)).toBe("brand-new-code");
     expect(scheduleReasonText(null, t)).toBeNull();
     expect(scheduleReasonText("", t)).toBeNull();

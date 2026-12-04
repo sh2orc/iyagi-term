@@ -43,6 +43,16 @@ enum Mode {
     },
     /// Echo raw stdin bytes back on stdout (UTF-8 split / paste comparison).
     Echo,
+    /// An AI CLI prompt with paste detection (Claude Code, Codex): an Enter read
+    /// on its own submits, an Enter read in the same chunk as text becomes a
+    /// newline in the prompt. Checks that injected input sends text and Enter
+    /// separately. Unix only.
+    PastePrompt {
+        /// Pause between reads (ms) to mimic a busy event loop; input that
+        /// arrives meanwhile is read as one chunk.
+        #[arg(long, default_value_t = 0)]
+        poll_ms: u64,
+    },
     /// Emit a deterministic byte pattern; report SHA-256 + total on stderr.
     Flood {
         #[arg(long)]
@@ -140,6 +150,7 @@ fn main() {
             Err(_) => 1,
         },
         Mode::Echo => modes::echo(),
+        Mode::PastePrompt { poll_ms } => modes::paste_prompt(poll_ms),
         Mode::Flood {
             bytes,
             chunk,

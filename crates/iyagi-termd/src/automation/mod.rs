@@ -7,9 +7,10 @@
 //!   매칭)를 모은다. 출력은 `NotifySink::emit`(actor 스레드)이, 입력은
 //!   `session.input` 완료 경로가, 승인 요청은 CLI hook 보고가 넣는다.
 //! * **판정**(`decide`): 대상마다 조건이 찼는지, 안전장치가 막는지 가린다.
-//! * **실행**: 보낼 대상은 틱에서 정하고 쓰기는 짧은 스레드가 한다 — 텍스트를
-//!   쓰고 잠깐 뒤 Enter를 따로 쓴다(TUI가 한 덩어리를 붙여넣기로 받아 Enter를
-//!   줄바꿈으로 삼키지 않게). 쓰기는 예약 명령과 같은 actor 직접 경로다.
+//! * **실행**: 보낼 대상은 틱에서 정하고 쓰기는 짧은 스레드가 한다. 쓰기(`inject`)는
+//!   예약 명령·자동 continue와 같은 actor 직접 경로다 — 텍스트를 쓰고, 앱이 그
+//!   텍스트를 받아 다시 그린 뒤 Enter를 따로 쓴다(TUI가 한 덩어리를 붙여넣기로 받아
+//!   Enter를 줄바꿈으로 삼키지 않게).
 //! * **진행 없음**(`progress`): 규칙이 원하면 쓰기 스레드가 보내기 직전 AI CLI의
 //!   작업 트리 지문을 지난번과 견주고, 연속으로 그대로면 보내지 않고 끝낸다.
 //!
@@ -18,6 +19,7 @@
 
 mod decide;
 mod guard;
+mod inject;
 mod keys;
 mod progress;
 mod screen;
@@ -38,27 +40,21 @@ use term_contracts::launch::LaunchMode;
 use term_contracts::rpc::RpcEventKind;
 use term_contracts::snapshot::AgentUsageLimits;
 use term_contracts::state::WorkloadState;
-use term_pty::actor::ActorError;
-use term_pty::input::InputQueueError;
 
 use crate::scheduled_commands::{actor_for, wall_now_ms};
 use crate::sessions::SessionEntry;
 use crate::state::DaemonState;
 
 use decide::{Due, GuardFacts, SessionClock, TargetClock};
-use screen::{SessionWatch, WatchFacts};
+use screen::{SessionWatch, Typed, WatchFacts};
+
+pub use inject::{type_text, TypeError};
 
 /// 엔진 틱.
 const TICK: Duration = Duration::from_millis(500);
-/// PTY 쓰기 완료 대기 — `session.input`와 같은 상한.
-const WRITE_TIMEOUT: Duration = Duration::from_millis(750);
-/// 텍스트와 Enter 사이의 틈.
-const SUBMIT_DELAY: Duration = Duration::from_millis(150);
 
 static WATCHES: Mutex<Option<HashMap<SessionId, SessionWatch>>> = Mutex::new(None);
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
-/// 쓰기마다 새 input_id(actor의 멱등 dedup이 지난 쓰기를 재생하지 않게).
-static INPUT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn watches() -> MutexGuard<'static, Option<HashMap<SessionId, SessionWatch>>> {
     WATCHES.lock().unwrap_or_else(|p| p.into_inner())
@@ -189,9 +185,8 @@ fn note_left_unsent(session_id: &SessionId) {
 }
 
 /// 대신 입력한 것이 터미널에 닿았다(`attempt_ms`는 `claim_injection`이 준 시각).
-/// `typed`: 글자를 쳤다(Enter만이 아니다). 쓰지 못한 시도는 부르지 않는다 — 끝난
-/// 차례에 대한 답이 아니다.
-pub fn note_delivered(attempt_ms: u64, session_id: &SessionId, submitted: bool, typed: bool) {
+/// 쓰지 못한 시도는 부르지 않는다 — 끝난 차례에 대한 답이 아니다.
+fn note_delivered(attempt_ms: u64, session_id: &SessionId, submitted: bool, typed: Typed) {
     if let Some(watch) = watches()
         .get_or_insert_with(HashMap::new)
         .get_mut(session_id)
@@ -212,6 +207,17 @@ fn bracketed_paste(session_id: &SessionId) -> bool {
         .as_ref()
         .and_then(|map| map.get(session_id))
         .is_some_and(|watch| watch.bracketed_paste)
+}
+
+/// 화면을 바꾼 마지막 출력과 사람이 직접 친 마지막 입력의 시각 — 대신 친 글자 뒤에
+/// Enter를 칠 때를 가린다(`inject`).
+fn output_and_input_times(session_id: &SessionId) -> (Option<u64>, Option<u64>) {
+    watches()
+        .as_ref()
+        .and_then(|map| map.get(session_id))
+        .map_or((None, None), |watch| {
+            (watch.last_output_ms, watch.last_user_input_ms)
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -1095,20 +1101,6 @@ fn maybe_end(rt: &mut RuleRt, out: &mut Outbox) {
 // ---------------------------------------------------------------------------
 // 쓰기
 
-/// 텍스트 바이트: 줄바꿈은 CR로(터미널의 Enter). 여러 줄이고 앱이 괄호
-/// 붙여넣기를 켜 두었으면 붙여넣기로 감싼다 — 줄마다 제출되지 않게.
-fn text_bytes(text: &str, bracketed: bool) -> Vec<u8> {
-    let body = text.replace("\r\n", "\r").replace('\n', "\r");
-    if bracketed && body.contains('\r') {
-        let mut data = b"\x1b[200~".to_vec();
-        data.extend_from_slice(body.as_bytes());
-        data.extend_from_slice(b"\x1b[201~");
-        data
-    } else {
-        body.into_bytes()
-    }
-}
-
 fn write_job(state: &Arc<DaemonState>, job: &FireJob) -> Result<(), &'static str> {
     // 정한 뒤 멈추거나 지웠거나 멈춤 문구가 나왔으면(또는 규칙을 고쳐 대상이 새로 섰으면)
     // 쓰지 않는다.
@@ -1126,25 +1118,15 @@ fn write_job(state: &Arc<DaemonState>, job: &FireJob) -> Result<(), &'static str
         tracing::debug!(reason, "automation fire deferred");
         DEFERRED
     })?;
-    let typed = !job.text.is_empty();
-    if typed {
-        write(
-            &actor,
-            &text_bytes(&job.text, bracketed_paste(&job.session_id)),
-        )?;
-    }
-    if job.submit {
-        if typed {
-            std::thread::sleep(SUBMIT_DELAY);
-        }
-        if let Err(reason) = write(&actor, b"\r") {
-            if typed {
-                note_left_unsent(&job.session_id);
-            }
-            return Err(reason);
-        }
-    }
-    note_delivered(attempt, &job.session_id, job.submit, typed);
+    type_text(
+        state,
+        &actor,
+        &job.session_id,
+        attempt,
+        &job.text,
+        job.submit,
+    )
+    .map_err(TypeError::reason)?;
     crate::model_watch::note_input(state.now_ms(), &job.workload_id);
     Ok(())
 }
@@ -1163,20 +1145,6 @@ fn still_wanted(job: &FireJob) -> bool {
                 })
         })
     })
-}
-
-fn write(actor: &term_pty::actor::SessionActorHandle, data: &[u8]) -> Result<(), &'static str> {
-    let input_id = format!(
-        "automation-{}-{}",
-        std::process::id(),
-        INPUT_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    match actor.write_input_await(&input_id, data, WRITE_TIMEOUT) {
-        Ok(_) => Ok(()),
-        Err(ActorError::Input(InputQueueError::QueueFull { .. }))
-        | Err(ActorError::InputStalled { .. }) => Err("input-blocked"),
-        Err(_) => Err("write-failed"),
-    }
 }
 
 fn complete_fire(
@@ -1636,21 +1604,6 @@ pub fn delete(state: &Arc<DaemonState>, rule_id: &AutomationId) -> Result<bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn text_bytes_wraps_multiline_text_only_in_bracketed_mode() {
-        assert_eq!(text_bytes("continue", true), b"continue".to_vec());
-        assert_eq!(text_bytes("a\nb", false), b"a\rb".to_vec());
-        assert_eq!(
-            text_bytes("a\r\nb", true),
-            b"\x1b[200~a\rb\x1b[201~".to_vec()
-        );
-        // 상한 텍스트도 PTY 입력 청크(4 KiB) 안에 들어간다.
-        let longest = "x".repeat(limits::TEXT_MAX_BYTES);
-        assert!(
-            text_bytes(&longest, true).len() <= term_contracts::session::limits::INPUT_CHUNK_BYTES
-        );
-    }
 
     #[test]
     fn agent_filter_semantics() {
@@ -2726,7 +2679,7 @@ mod tests {
         // write_job: 차례를 잡고 글자를 썼는데 Enter가 막혔다(note_left_unsent).
         w.on_injected(3_000, true);
         w.line_dirty = true;
-        complete(&mut rt, &job, Err("input-blocked"));
+        complete(&mut rt, &job, Err(TypeError::LeftUnsent.reason()));
         let mut surfaced = None;
         for now in (3_500..120_000).step_by(500) {
             let mut tick = Outbox::default();

@@ -244,6 +244,29 @@ pub(crate) fn trim_front(text: &mut String, max: usize) {
     text.drain(..cut);
 }
 
+/// 대신 입력해 터미널에 닿은 것(`SessionWatch::on_delivered`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Typed {
+    /// 글자 없이 Enter만 쳤다.
+    Nothing,
+    /// 글자를 쳤다(프롬프트·셸 명령).
+    Text,
+    /// AI CLI 명령(`/clear`·`/compact` …)을 쳤다 — 제출돼도 차례를 열지 않을 수 있다.
+    Command,
+}
+
+impl Typed {
+    pub(crate) fn of(text: &str) -> Typed {
+        if text.is_empty() {
+            Typed::Nothing
+        } else if text.trim_start().starts_with('/') {
+            Typed::Command
+        } else {
+            Typed::Text
+        }
+    }
+}
+
 /// 세션 하나의 관찰 상태. 시각은 모두 데몬 단조 ms다.
 #[derive(Debug, Clone)]
 pub(crate) struct SessionWatch {
@@ -288,6 +311,8 @@ pub(crate) struct SessionWatch {
     /// 대기(`idle`) 중이었는가 — 놓친 차례를 짐작하는 데 쓴다.
     injected_submit_ms: Option<u64>,
     injected_into_idle_agent: bool,
+    /// 그 제출이 제출되면 차례가 열리는 글자다(Enter만·CLI 명령이 아니다).
+    injected_submit_opens_turn: bool,
     /// 쓰기 시작할 때 에이전트가 프롬프트 대기였는가(닿았을 때 위로 옮긴다).
     submit_into_idle_pending: bool,
     /// 사람의 입력 해석 상태(괄호 붙여넣기 등 — 여러 번에 나뉘어 온다).
@@ -360,6 +385,7 @@ impl SessionWatch {
             turn_signal_seen: false,
             injected_submit_ms: None,
             injected_into_idle_agent: false,
+            injected_submit_opens_turn: false,
             submit_into_idle_pending: false,
             keys: KeyState::default(),
             line_dirty: false,
@@ -478,7 +504,7 @@ impl SessionWatch {
 
     /// 대신 입력한 것이 터미널에 닿았다(`attempt_ms`는 그 시도를 시작한 시각).
     /// Enter 없이 글자만 남겼으면 입력 줄에 보내지 않은 글자가 있다.
-    pub(crate) fn on_delivered(&mut self, attempt_ms: u64, submitted: bool, typed: bool) {
+    pub(crate) fn on_delivered(&mut self, attempt_ms: u64, submitted: bool, typed: Typed) {
         self.last_delivered_ms = Some(
             self.last_delivered_ms
                 .map_or(attempt_ms, |at| at.max(attempt_ms)),
@@ -487,7 +513,8 @@ impl SessionWatch {
             self.line_dirty = false;
             self.injected_submit_ms = Some(attempt_ms);
             self.injected_into_idle_agent = self.submit_into_idle_pending;
-        } else if typed {
+            self.injected_submit_opens_turn = typed == Typed::Text;
+        } else if typed != Typed::Nothing {
             self.line_dirty = true;
         }
     }
@@ -569,6 +596,14 @@ impl SessionWatch {
                 .any(|at| at >= submit);
                 if !seen && now_ms.saturating_sub(submit) >= MISSED_TURN_MS {
                     self.turn_ended_ms = Some(now_ms);
+                    // 프롬프트는 제출되면 차례를 연다 — 그것을 못 봤으니 제출되지 않았을
+                    // 수 있다(앱이 Enter를 붙여넣은 줄바꿈으로 삼켜 대신 친 글자가 아직
+                    // 입력 칸에 남았다). 그 아래에 또 쌓지 않게, 사람이 그 줄을 다룰
+                    // 때까지(Enter·Ctrl-C·Ctrl-U …) 대신 입력하지 않는다("치다 만 입력").
+                    // `/clear` 같은 CLI 명령은 차례를 열지 않으니 짐작하지 않는다.
+                    if self.injected_submit_opens_turn {
+                        self.line_dirty = true;
+                    }
                 }
             }
         }
@@ -710,13 +745,52 @@ mod tests {
         assert_eq!(facts.turn_ended_ms, Some(12_000));
     }
 
+    /// 대기 중인 에이전트에 대신 제출했는데 차례가 열리는 것을 못 봤다 — Enter가
+    /// 줄바꿈으로 삼켜져 글자가 입력 칸에 남았을 수 있으니 그 아래에 또 치지 않는다.
+    #[test]
+    fn an_unconfirmed_injected_submit_holds_further_typing() {
+        let unconfirmed = |typed: Typed| {
+            let mut w = watch();
+            w.on_agent_status(1_000, Some("idle"));
+            w.on_injected(2_000, true);
+            w.on_delivered(2_000, true, typed);
+            assert!(!w.line_dirty);
+            w.on_agent_status(2_000 + MISSED_TURN_MS - 1, Some("idle"));
+            assert!(!w.line_dirty, "폴링이 볼 시간은 준다");
+            w.on_agent_status(2_000 + MISSED_TURN_MS, Some("idle"));
+            w
+        };
+        let mut w = unconfirmed(Typed::of("continue"));
+        assert!(
+            w.line_dirty,
+            "제출을 확인하지 못한 글자 아래에 또 치지 않는다"
+        );
+        // 사람이 그 줄을 다루면(Enter) 풀린다.
+        w.on_client_input(9_000, b"\r");
+        assert!(!w.line_dirty);
+        // Enter만 대신 쳤으면 남았을 글자가 없다.
+        assert!(!unconfirmed(Typed::of("")).line_dirty);
+        // `/clear` 같은 CLI 명령은 차례를 열지 않아도 제출된 것이다 — 다음 예약(새 프롬프트)을
+        // 막지 않는다.
+        assert!(!unconfirmed(Typed::of("/clear")).line_dirty);
+
+        // 차례가 열리는 것을 봤으면 제출된 것이다.
+        let mut seen = watch();
+        seen.on_agent_status(1_000, Some("idle"));
+        seen.on_injected(2_000, true);
+        seen.on_delivered(2_000, true, Typed::Text);
+        seen.on_agent_status(3_000, Some("busy"));
+        seen.on_agent_status(9_000, Some("idle"));
+        assert!(!seen.line_dirty);
+    }
+
     #[test]
     fn an_injected_submit_whose_turn_was_never_seen_ends_right_away() {
         let mut w = watch();
         w.on_agent_status(1_000, Some("idle"));
         // 대기 중인 에이전트에 대신 제출했는데 폴링이 차례를 못 봤다(즉시 실패).
         w.on_injected(2_000, true);
-        w.on_delivered(2_000, true, true);
+        w.on_delivered(2_000, true, Typed::Text);
         w.on_agent_status(2_500, Some("idle"));
         w.on_agent_status(2_000 + MISSED_TURN_MS - 1, Some("idle"));
         assert_eq!(w.turn_ended_ms, None, "폴링이 볼 시간은 준다");
@@ -728,7 +802,7 @@ mod tests {
 
         // 차례가 열리는 것을 봤으면 짐작하지 않는다 — 끝도 상태가 알린다.
         w.on_injected(10_000, true);
-        w.on_delivered(10_000, true, true);
+        w.on_delivered(10_000, true, Typed::Text);
         w.on_agent_status(10_500, Some("busy"));
         w.on_agent_status(20_000, Some("idle"));
         assert_eq!(w.turn_ended_ms, Some(20_000));
@@ -737,7 +811,7 @@ mod tests {
         let mut busy = watch();
         busy.on_agent_status(1_000, Some("busy"));
         busy.on_injected(2_000, true);
-        busy.on_delivered(2_000, true, true);
+        busy.on_delivered(2_000, true, Typed::Text);
         busy.on_agent_status(30_000, Some("busy"));
         assert_eq!(busy.turn_ended_ms, None);
 
@@ -745,7 +819,7 @@ mod tests {
         let mut typed = watch();
         typed.on_agent_status(1_000, Some("idle"));
         typed.on_injected(2_000, false);
-        typed.on_delivered(2_000, false, true);
+        typed.on_delivered(2_000, false, Typed::Text);
         typed.on_agent_status(10_000, Some("idle"));
         assert_eq!(typed.turn_ended_ms, None);
         assert!(typed.line_dirty, "Enter 없이 친 글자는 줄에 남아 있다");
@@ -759,13 +833,13 @@ mod tests {
         let mut human = watch();
         human.on_agent_status(1_000, Some("idle"));
         human.on_injected(2_000, true);
-        human.on_delivered(2_000, true, true);
+        human.on_delivered(2_000, true, Typed::Text);
         human.on_client_input(3_000, b"/cost\r");
         human.on_agent_status(10_000, Some("idle"));
         assert_eq!(human.turn_ended_ms, None);
         let mut unknown = watch();
         unknown.on_injected(2_000, true);
-        unknown.on_delivered(2_000, true, true);
+        unknown.on_delivered(2_000, true, Typed::Text);
         unknown.on_agent_status(10_000, None);
         assert_eq!(unknown.turn_ended_ms, None);
     }

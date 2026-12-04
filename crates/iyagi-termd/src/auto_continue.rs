@@ -23,8 +23,9 @@ use term_contracts::auto_continue::{AutoContinuePayload, AutoContinueState};
 use term_contracts::ids::{SessionId, WorkloadId};
 use term_contracts::rpc::RpcEventKind;
 
+use crate::automation::TypeError;
 use crate::model_watch;
-use crate::scheduled_commands::{actor_for, command_bytes, wall_now_ms};
+use crate::scheduled_commands::{actor_for, wall_now_ms};
 use crate::sessions::SessionEntry;
 use crate::state::DaemonState;
 
@@ -46,8 +47,6 @@ const TICK: Duration = Duration::from_secs(1);
 /// 프로브가 통한 뒤 이 시간 동안은 매 틱 다시 본다 — 사람이 막 치던 중이거나 다른
 /// 자동 입력의 쉬는 시간이라 미룬 세션이 다음 프로브(30초)까지 기다리지 않게.
 const RECOVERY_WINDOW: Duration = Duration::from_secs(10);
-/// PTY 쓰기 완료 대기 — `session.input`와 같은 상한.
-const WRITE_TIMEOUT: Duration = Duration::from_millis(750);
 /// 회복 시 보내는 입력(한 단어로 고정).
 const CONTINUE_COMMAND: &str = "continue";
 
@@ -257,14 +256,10 @@ fn fire(
             return;
         }
     };
-    // 감지마다 새 input_id: actor의 멱등 dedup(최근 256개)은 같은 id를 다시 쓰지
-    // 않고 지난 결과를 돌려준다 — 세션 id만 쓰면 두 번째 끊김의 `continue`가
-    // 조용히 버려진 채 "보냈다"로 끝난다. 같은 감지의 재시도는 같은 id다(재시도는
-    // writer에 아무것도 닿지 않은 경우뿐이라 dedup 자리가 이미 비어 있다).
-    let input_id = format!("auto-continue-{session_id}-{detected_at_ms}");
-    match actor.write_input_await(&input_id, &command_bytes(CONTINUE_COMMAND), WRITE_TIMEOUT) {
-        Ok(_) => {
-            crate::automation::note_delivered(attempt, session_id, true, true);
+    // 자동 입력 규칙·예약 명령과 같은 쓰기다: `continue`를 먼저 쓰고, 앱이 받아 다시
+    // 그린 뒤 Enter를 따로 친다(한 덩이면 AI CLI가 Enter를 붙여넣은 줄바꿈으로 삼킨다).
+    match crate::automation::type_text(state, &actor, session_id, attempt, CONTINUE_COMMAND, true) {
+        Ok(()) => {
             model_watch::note_input(state.now_ms(), workload_id);
             finish(
                 state,
@@ -275,29 +270,22 @@ fn fire(
                 wall_now_ms(),
             );
         }
-        Err(error) if retryable_write_error(&error) => {
-            tracing::debug!(%error, session = %session_id, "auto-continue write blocked; stays armed");
+        // 아무것도 닿지 않았다 — 무장을 유지해 다음 프로브에 다시 한다.
+        Err(TypeError::Blocked) => {
+            tracing::debug!(session = %session_id, "auto-continue write blocked; stays armed");
         }
+        // 쓰지 못했거나 `continue`만 입력 줄에 남겼다(다시 치면 그 아래에 쌓인다).
         Err(error) => {
-            tracing::warn!(%error, session = %session_id, "auto-continue write failed");
+            tracing::warn!(reason = error.reason(), session = %session_id, "auto-continue write failed");
             disarm(
                 state,
                 session_id,
                 workload_id,
-                "write-failed",
+                error.reason(),
                 detected_at_ms,
             );
         }
     }
-}
-
-/// 쓰기 실패 중 재시도 대상은 "아무것도 writer에 닿지 않은" 것뿐이다.
-fn retryable_write_error(error: &term_pty::actor::ActorError) -> bool {
-    matches!(
-        error,
-        term_pty::actor::ActorError::Input(term_pty::input::InputQueueError::QueueFull { .. })
-            | term_pty::actor::ActorError::InputStalled { .. }
-    )
 }
 
 /// 무장을 걷고 disarmed를 방송한다.

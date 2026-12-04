@@ -217,6 +217,7 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "daemon-restart":
     case "write-failed":
     case "input-blocked":
+    case "left-unsent":
       return t(`automation.reason.${reason}`);
     default:
       return reason;

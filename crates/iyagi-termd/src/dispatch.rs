@@ -299,6 +299,11 @@ pub async fn route(
             let state = Arc::clone(&state);
             run_blocking(move || encode(&crate::automation::ai_test(&state)).map(Some)).await
         }
+        methods::AUTOMATION_AI_MODELS => {
+            let state = Arc::clone(&state);
+            let params = request.params.clone();
+            run_blocking(move || automation_ai_models(&state, &params).map(Some)).await
+        }
         methods::RETENTION_SET_LIMIT => retention_set_limit(&state, &request.params).map(Some),
         methods::DAEMON_SHUTDOWN => daemon_shutdown(&state, &request.params).map(Some),
         other => Err(RpcError::new(
@@ -1178,6 +1183,21 @@ fn automation_ai_set(
             )
         })?;
     encode(&crate::automation::ai_set(state, &params)?)
+}
+
+fn automation_ai_models(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let params: term_contracts::automation::AutomationAiModelsParams =
+        serde_json::from_value(params.clone()).map_err(|_| {
+            // 받은 값(키가 들어 있을 수 있다)을 오류 문구에 싣지 않는다.
+            RpcError::new(
+                ErrorCode::InvalidArgument,
+                "automation.ai.models payload: expected base_url and an optional api_key",
+            )
+        })?;
+    encode(&crate::automation::ai_models(state, &params))
 }
 
 fn automation_create(
@@ -2877,9 +2897,10 @@ mod tests {
             methods::AUTOMATION_AI_SET,
             methods::AUTOMATION_AI_CLEAR,
             methods::AUTOMATION_AI_TEST,
+            methods::AUTOMATION_AI_MODELS,
             methods::DAEMON_SHUTDOWN,
         ];
-        assert_eq!(all.len(), 32, "every spec method is routed");
+        assert_eq!(all.len(), 33, "every spec method is routed");
     }
 }
 

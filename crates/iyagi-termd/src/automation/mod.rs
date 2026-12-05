@@ -54,7 +54,9 @@ use decide::{Due, GuardFacts, SessionClock, TargetClock};
 use screen::{SessionWatch, Typed, WatchFacts};
 
 pub use inject::{type_text, TypeError};
-pub use writer::{clear as ai_clear, get as ai_get, set as ai_set, test as ai_test};
+pub use writer::{
+    clear as ai_clear, get as ai_get, models as ai_models, set as ai_set, test as ai_test,
+};
 
 /// 엔진 틱.
 const TICK: Duration = Duration::from_millis(500);

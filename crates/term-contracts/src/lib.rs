@@ -42,7 +42,8 @@ pub use agent_session::{
 };
 pub use auto_continue::{AutoContinuePayload, AutoContinueState};
 pub use automation::{
-    AutomationAction, AutomationAiConfig, AutomationAiConfigResult, AutomationAiSetParams,
+    AutomationAction, AutomationAiConfig, AutomationAiConfigResult, AutomationAiModelsParams,
+    AutomationAiModelsResult, AutomationAiSetParams,
     AutomationAiTestResult, AutomationChange, AutomationChangedPayload, AutomationCreateParams,
     AutomationDeleteParams, AutomationDeleteResult, AutomationListResult, AutomationRule,
     AutomationRuleResult, AutomationSpec, AutomationStatus, AutomationTarget,

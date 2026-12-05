@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use term_contracts::automation::{
-    clip_detail, limits, AutomationAiConfig, AutomationAiConfigResult, AutomationAiSetParams,
-    AutomationAiTestResult,
+    clip_detail, limits, AutomationAiConfig, AutomationAiConfigResult, AutomationAiModelsParams,
+    AutomationAiModelsResult, AutomationAiSetParams, AutomationAiTestResult,
 };
 use term_contracts::error::{ErrorCode, RpcError};
 
@@ -40,8 +40,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPOSE_TIMEOUT: Duration = Duration::from_secs(120);
 /// 연결 확인을 기다리는 상한.
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// 모델 목록을 기다리는 상한.
+const MODELS_TIMEOUT: Duration = Duration::from_secs(20);
 /// 응답 본문 상한.
 const RESPONSE_MAX: u64 = 1024 * 1024;
+/// 모델 목록 응답 본문 상한(OpenRouter는 설명까지 실어 수 MiB가 된다).
+const MODELS_RESPONSE_MAX: u64 = 16 * 1024 * 1024;
+/// 돌려주는 모델 수 상한.
+const MODELS_MAX: usize = 2_000;
 /// AI에게 주는 최근 출력의 상한(글자).
 const SCREEN_CHARS: usize = 12_000;
 /// 최근 출력 한 줄의 상한(글자, 뒤쪽을 둔다).
@@ -438,6 +444,55 @@ pub fn test(state: &DaemonState) -> AutomationAiTestResult {
     }
 }
 
+/// `automation.ai.models`: 이 주소에서 고를 수 있는 모델을 불러온다(blocking — 별도
+/// 스레드에서 부른다). 저장하지 않는다.
+pub fn models(state: &DaemonState, params: &AutomationAiModelsParams) -> AutomationAiModelsResult {
+    let failed = |message: String| AutomationAiModelsResult {
+        ok: false,
+        models: Vec::new(),
+        message: Some(message),
+    };
+    if let Err(problem) = params.validate() {
+        return failed(problem.to_string());
+    }
+    let base_url = match normalize_base_url(&params.base_url) {
+        Ok(url) => url,
+        Err(problem) => return failed(problem.to_string()),
+    };
+    let key = match params.api_key.as_deref().map(str::trim) {
+        Some("") => None,
+        Some(key) => Some(Zeroizing::new(key.to_string())),
+        // 키를 주지 않으면 저장된 키 — 저장된 연결과 같은 서버일 때만 보낸다.
+        None => match endpoint(state) {
+            Ok(Some(saved)) if origin_of(&saved.base_url) == origin_of(&base_url) => saved.key,
+            Ok(_) => None,
+            Err(detail) => return failed(detail),
+        },
+    };
+    let endpoint = Endpoint {
+        base_url,
+        model: String::new(),
+        key,
+    };
+    let outcome = std::thread::Builder::new()
+        .name("automation-ai-models".into())
+        .spawn(move || list_models(&endpoint))
+        .map_err(|_| "could not start the model list call".to_string())
+        .and_then(|handle| {
+            handle
+                .join()
+                .unwrap_or_else(|_| Err("the model list call failed".into()))
+        });
+    match outcome {
+        Ok(models) => AutomationAiModelsResult {
+            ok: true,
+            models,
+            message: None,
+        },
+        Err(detail) => failed(detail),
+    }
+}
+
 fn probe(endpoint: &Endpoint) -> Result<String, String> {
     let messages = json!([
         { "role": "system", "content": "This is a connection test. Reply with the single word OK." },
@@ -805,16 +860,7 @@ fn one_line(text: &str) -> String {
 /// chat completions를 한 번 부르고 답 글을 돌려준다. 오류 문구는 사람이 읽는 한 줄이다
 /// (키는 가린다).
 fn chat(endpoint: &Endpoint, messages: &Value, timeout: Duration) -> Result<String, String> {
-    let scrub = |message: String| scrub_key(&message, endpoint);
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .user_agent(concat!("iyagi-termd/", env!("CARGO_PKG_VERSION")))
-        // 리다이렉트를 따르지 않는다 — POST가 GET으로 바뀌어 엉뚱한 답을 받거나 키가
-        // 다른 곳으로 가지 않게. 3xx는 오류로 알린다.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "could not prepare the HTTP client".to_string())?;
+    let client = http_client(timeout)?;
     let url = format!("{}/chat/completions", endpoint.base_url);
     let mut request = client
         .post(&url)
@@ -824,7 +870,33 @@ fn chat(endpoint: &Endpoint, messages: &Value, timeout: Duration) -> Result<Stri
     }
     let response = request
         .send()
-        .map_err(|error| scrub(send_error(&error, endpoint, timeout)))?;
+        .map_err(|error| scrub_key(&send_error(&error, endpoint, timeout), endpoint))?;
+    let body = read_body(response, endpoint, RESPONSE_MAX)?;
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|_| "the API answered with something other than JSON".to_string())?;
+    reply_content(&value)
+        .ok_or_else(|| "the API answer has no choices[0].message.content".to_string())
+}
+
+fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .user_agent(concat!("iyagi-termd/", env!("CARGO_PKG_VERSION")))
+        // 리다이렉트를 따르지 않는다 — POST가 GET으로 바뀌어 엉뚱한 답을 받거나 키가
+        // 다른 곳으로 가지 않게. 3xx는 오류로 알린다.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "could not prepare the HTTP client".to_string())
+}
+
+/// 응답을 읽는다: 3xx·상한 초과·오류 상태는 사람이 읽는 한 줄로 알린다(키는 가린다).
+fn read_body(
+    response: reqwest::blocking::Response,
+    endpoint: &Endpoint,
+    max: u64,
+) -> Result<Vec<u8>, String> {
+    let scrub = |message: String| scrub_key(&message, endpoint);
     let status = response.status();
     if status.is_redirection() {
         let location = response
@@ -841,19 +913,69 @@ fn chat(endpoint: &Endpoint, messages: &Value, timeout: Duration) -> Result<Stri
     }
     let mut body = Vec::new();
     response
-        .take(RESPONSE_MAX + 1)
+        .take(max + 1)
         .read_to_end(&mut body)
         .map_err(|error| scrub(format!("reading the answer failed: {}", root_cause(&error))))?;
-    if body.len() as u64 > RESPONSE_MAX {
-        return Err("the API answer exceeds 1 MiB".into());
+    if body.len() as u64 > max {
+        return Err(format!("the API answer exceeds {} MiB", max / (1024 * 1024)));
     }
     if !status.is_success() {
         return Err(scrub(format!("HTTP {status}: {}", api_error(&body))));
     }
+    Ok(body)
+}
+
+/// `GET {base}/models`에서 모델 id를 모은다.
+fn list_models(endpoint: &Endpoint) -> Result<Vec<String>, String> {
+    let client = http_client(MODELS_TIMEOUT)?;
+    let mut request = client.get(format!("{}/models", endpoint.base_url));
+    if let Some(key) = endpoint.key.as_ref().filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key.as_str());
+    }
+    let response = request
+        .send()
+        .map_err(|error| scrub_key(&send_error(&error, endpoint, MODELS_TIMEOUT), endpoint))?;
+    let body = read_body(response, endpoint, MODELS_RESPONSE_MAX)?;
     let value: Value = serde_json::from_slice(&body)
         .map_err(|_| "the API answered with something other than JSON".to_string())?;
-    reply_content(&value)
-        .ok_or_else(|| "the API answer has no choices[0].message.content".to_string())
+    let models = model_ids(&value);
+    if models.is_empty() {
+        return Err("the API listed no models — type the model id instead".into());
+    }
+    Ok(models)
+}
+
+/// 모델 목록 응답에서 id를 꺼낸다: OpenAI 꼴 `{"data":[{"id":…}]}`, 그리고
+/// `{"models":[{"id"|"name"|"model":…}]}`·맨 배열도 받는다. 가나다순, 겹친 것 없이.
+fn model_ids(value: &Value) -> Vec<String> {
+    let items = value
+        .get("data")
+        .or_else(|| value.get("models"))
+        .unwrap_or(value)
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut ids: Vec<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            Value::String(id) => Some(id.as_str()),
+            Value::Object(fields) => ["id", "name", "model"]
+                .iter()
+                .find_map(|field| fields.get(*field).and_then(Value::as_str)),
+            _ => None,
+        })
+        .map(str::trim)
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= limits::AI_MODEL_MAX_BYTES
+                && !id.chars().any(char::is_control)
+        })
+        .map(str::to_string)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.truncate(MODELS_MAX);
+    ids
 }
 
 fn send_error(error: &reqwest::Error, endpoint: &Endpoint, timeout: Duration) -> String {
@@ -1356,5 +1478,40 @@ Tests:  12 passed
             error.starts_with("could not connect to 127.0.0.1:"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn list_models_reads_openai_shape_with_bearer_key() {
+        let (base, server) = serve_once(
+            "200 OK",
+            r#"{"object":"list","data":[{"id":"gpt-b"},{"id":"gpt-a"},{"id":"gpt-b"},{"id":""}]}"#,
+        );
+        let models = list_models(&endpoint_at(&base, Some("sk-secret"))).expect("models");
+        assert_eq!(models, vec!["gpt-a".to_string(), "gpt-b".to_string()]);
+        let request = server.join().unwrap();
+        assert!(request.starts_with("GET /v1/models "), "{request}");
+        assert!(request.contains("authorization: Bearer sk-secret") || request.contains("Authorization: Bearer sk-secret"));
+    }
+
+    #[test]
+    fn list_models_reports_http_errors_without_the_key() {
+        let (base, server) = serve_once(
+            "401 Unauthorized",
+            r#"{"error":{"message":"Incorrect API key provided: sk-secret"}}"#,
+        );
+        let error = list_models(&endpoint_at(&base, Some("sk-secret"))).unwrap_err();
+        server.join().unwrap();
+        assert!(error.contains("401"), "{error}");
+        assert!(!error.contains("sk-secret"), "{error}");
+    }
+
+    #[test]
+    fn model_ids_accepts_other_list_shapes() {
+        assert_eq!(
+            model_ids(&json!({"models":[{"name":"llama3"},{"model":"qwen"}]})),
+            vec!["llama3".to_string(), "qwen".to_string()]
+        );
+        assert_eq!(model_ids(&json!(["b", "a"])), vec!["a".to_string(), "b".to_string()]);
+        assert!(model_ids(&json!({"data":"nope"})).is_empty());
     }
 }

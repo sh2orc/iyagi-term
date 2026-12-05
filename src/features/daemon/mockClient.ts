@@ -36,6 +36,8 @@ import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
 import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
+import type { AutomationAiModelsParams } from "../../generated/AutomationAiModelsParams";
+import type { AutomationAiModelsResult } from "../../generated/AutomationAiModelsResult";
 import type { AutomationChange } from "../../generated/AutomationChange";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
 import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
@@ -1338,6 +1340,13 @@ export class MockDaemonClient implements DaemonClient {
   async automationAiTest(): Promise<AutomationAiTestResult> {
     if (!this.automationAi) return { ok: false, message: "no AI connection is saved", elapsed_ms: 0 };
     return { ok: true, message: "OK", elapsed_ms: 42 };
+  }
+
+  async automationAiModels(params: AutomationAiModelsParams): Promise<AutomationAiModelsResult> {
+    if (!/^https?:\/\/\S+$/i.test(params.base_url.trim())) {
+      return { ok: false, models: [], message: "the API address must start with http:// or https://" };
+    }
+    return { ok: true, models: ["gpt-4o", "gpt-4o-mini", "o4-mini"], message: null };
   }
 
   async automationDelete(params: AutomationDeleteParams): Promise<AutomationDeleteResult> {

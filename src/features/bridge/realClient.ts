@@ -45,6 +45,8 @@ import type { ScheduleListPage } from "../daemon/client";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
 import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
+import type { AutomationAiModelsParams } from "../../generated/AutomationAiModelsParams";
+import type { AutomationAiModelsResult } from "../../generated/AutomationAiModelsResult";
 import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
 import type { AutomationDeleteParams } from "../../generated/AutomationDeleteParams";
 import type { AutomationDeleteResult } from "../../generated/AutomationDeleteResult";
@@ -583,6 +585,10 @@ export class RealDaemonClient implements DaemonClient {
   async automationAiTest(): Promise<AutomationAiTestResult> {
     // 외부 API를 부른다 — 다시 시도하면 같은 호출을 한 번 더 하는 것이다.
     return this.rpc<AutomationAiTestResult>("automation.ai.test", {}, {}, false);
+  }
+
+  async automationAiModels(params: AutomationAiModelsParams): Promise<AutomationAiModelsResult> {
+    return this.rpc<AutomationAiModelsResult>("automation.ai.models", params, {}, false);
   }
 
   // ------------------------------------------------- O1 mission RPCs (O04)

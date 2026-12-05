@@ -345,24 +345,74 @@ pub struct AutomationAiTestResult {
     pub elapsed_ms: u64,
 }
 
+/// `automation.ai.models` params: 이 주소의 OpenAI 호환 `/models`에서 고를 수 있는 모델을
+/// 불러온다(저장하지 않는다). `api_key`가 없으면 저장된 키를 쓴다 — 단 저장된 연결과 같은
+/// 서버(scheme·host·port)일 때만. 빈 문자열이면 키 없이 부른다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationAiModelsParams {
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+}
+
+/// `automation.ai.models` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationAiModelsResult {
+    pub ok: bool,
+    /// 모델 id(가나다순, 겹친 것 없이). 실패하면 비어 있다.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// 실패한 원인(사람이 읽는 한 줄).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl AutomationAiModelsParams {
+    /// 검증: 주소·키는 `automation.ai.set`과 같은 규칙.
+    pub fn validate(&self) -> Result<(), SpecError> {
+        validate_ai_url(&self.base_url)?;
+        validate_ai_key(self.api_key.as_deref())
+    }
+}
+
+fn validate_ai_url(url: &str) -> Result<(), SpecError> {
+    use limits::*;
+    let url = url.trim();
+    if url.len() > AI_URL_MAX_BYTES {
+        return Err("the API address exceeds 512 bytes");
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"));
+    if rest.is_none_or(str::is_empty) {
+        return Err("the API address must start with http:// or https://");
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("the API address must not contain spaces or control characters");
+    }
+    Ok(())
+}
+
+fn validate_ai_key(key: Option<&str>) -> Result<(), SpecError> {
+    if let Some(key) = key {
+        if key.len() > limits::AI_KEY_MAX_BYTES {
+            return Err("the API key exceeds 4096 bytes");
+        }
+        if key.chars().any(char::is_control) {
+            return Err("the API key must not contain control characters");
+        }
+    }
+    Ok(())
+}
+
 impl AutomationAiSetParams {
     /// 검증: 주소는 http(s)로 시작하고 공백·제어 문자가 없다. 모델은 비어 있지 않다.
     pub fn validate(&self) -> Result<(), SpecError> {
         use limits::*;
-        let url = self.base_url.trim();
-        if url.len() > AI_URL_MAX_BYTES {
-            return Err("the API address exceeds 512 bytes");
-        }
-        let lower = url.to_ascii_lowercase();
-        let rest = lower
-            .strip_prefix("https://")
-            .or_else(|| lower.strip_prefix("http://"));
-        if rest.is_none_or(str::is_empty) {
-            return Err("the API address must start with http:// or https://");
-        }
-        if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err("the API address must not contain spaces or control characters");
-        }
+        validate_ai_url(&self.base_url)?;
         let model = self.model.trim();
         if model.is_empty() {
             return Err("the model is empty");
@@ -373,15 +423,7 @@ impl AutomationAiSetParams {
         if model.chars().any(char::is_control) {
             return Err("the model must not contain control characters");
         }
-        if let Some(key) = &self.api_key {
-            if key.len() > AI_KEY_MAX_BYTES {
-                return Err("the API key exceeds 4096 bytes");
-            }
-            if key.chars().any(char::is_control) {
-                return Err("the API key must not contain control characters");
-            }
-        }
-        Ok(())
+        validate_ai_key(self.api_key.as_deref())
     }
 }
 

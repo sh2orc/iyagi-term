@@ -872,6 +872,34 @@
   font-size: 12px;
 }
 
+.automation-ai-model-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.automation-ai-model-head .automation-label {
+  margin-right: auto;
+}
+
+.automation-ai-model-head button {
+  font-size: 12px;
+}
+
+.automation-ai .automation-link {
+  align-self: flex-start;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.automation-ai-models-fail {
+  color: var(--danger);
+}
+
 .automation-ai-summary {
   min-width: 0;
   color: var(--fg-muted);

@@ -65,6 +65,7 @@ pub fn is_allowed_method(method: &str) -> bool {
             | methods::AUTOMATION_AI_SET
             | methods::AUTOMATION_AI_CLEAR
             | methods::AUTOMATION_AI_TEST
+            | methods::AUTOMATION_AI_MODELS
             | methods::RETENTION_SET_LIMIT
             | methods::DAEMON_SHUTDOWN
             | mission_methods::MISSION_CREATE
@@ -159,7 +160,7 @@ pub async fn bridge_open_data(state: State<'_, BridgeState>) -> Result<(), RpcEr
 /// so a 5 s limit would report a healthy daemon as gone and reconnect.
 fn rpc_timeout(method: &str) -> Duration {
     match method {
-        methods::AUTOMATION_AI_TEST => Duration::from_secs(50),
+        methods::AUTOMATION_AI_TEST | methods::AUTOMATION_AI_MODELS => Duration::from_secs(50),
         methods::AUTOMATION_AI_SET | methods::AUTOMATION_AI_CLEAR => Duration::from_secs(60),
         _ => RPC_TIMEOUT,
     }
@@ -651,6 +652,7 @@ mod tests {
         assert!(is_allowed_method("automation.ai.set"));
         assert!(is_allowed_method("automation.ai.clear"));
         assert!(is_allowed_method("automation.ai.test"));
+        assert!(is_allowed_method("automation.ai.models"));
         // Reports come from the hook CLI's own connection, never the UI.
         assert!(!is_allowed_method(methods::AGENT_SESSION_REPORT));
         // O1 mission surface (O04): the UI drives missions through the same

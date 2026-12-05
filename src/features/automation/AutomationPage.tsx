@@ -96,6 +96,7 @@ export type AutomationPageClient = Pick<
   | "automationAiSet"
   | "automationAiClear"
   | "automationAiTest"
+  | "automationAiModels"
   | "scheduleCreate"
   | "scheduleList"
   | "scheduleCancel"
@@ -111,6 +112,25 @@ const AI_URL_PRESETS: ReadonlyArray<readonly [string, string]> = [
   ["Ollama", "http://localhost:11434/v1"],
   ["LM Studio", "http://localhost:1234/v1"],
 ];
+
+/** 모델 목록을 불러온 상태(AI 연결 폼). */
+type ModelListState =
+  | { status: "idle" | "loading" }
+  | { status: "ok"; list: string[] }
+  | { status: "fail"; message: string };
+
+/** 모델 드롭다운에서 "직접 입력…"을 뜻하는 값(모델 id와 겹치지 않게 제어 문자로 시작). */
+const MANUAL_MODEL = "\u0000manual";
+
+/** 키 없이 부르는 로컬 서버(Ollama·LM Studio …)인가. */
+function isLoopbackUrl(url: string): boolean {
+  try {
+    const host = new URL(url.trim()).hostname;
+    return host === "localhost" || host === "[::1]" || host.startsWith("127.");
+  } catch {
+    return false;
+  }
+}
 
 /** AI 연결을 읽은 상태(화면에서 "AI가 작성"을 처음 고를 때 읽는다). */
 type AiConnectionState =
@@ -957,7 +977,47 @@ function AiConnectionPanel(props: {
   const [busy, setBusy] = useState<"save" | "test" | "clear" | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [models, setModels] = useState<ModelListState>({ status: "idle" });
+  const [manualModel, setManualModel] = useState(false);
+  /** 마지막으로 부른 (주소·키) — 같은 값으로 다시 부르지 않고, 늦게 온 옛 답은 버린다. */
+  const modelsAsked = useRef<string | null>(null);
   const showForm = state.status === "ready" && (editing || config === null);
+
+  /**
+   * 입력을 마칠 때 저절로 불러 본다 — 키가 아직 없으면(로컬 서버도, 저장된 키도 아니면)
+   * 401만 보일 테니 키를 넣을 때까지 기다린다.
+   */
+  const autoLoadModels = (url: string, key: string, drop: boolean) => {
+    const keyless = drop || isLoopbackUrl(url);
+    if (key.trim() === "" && !keyless && !config?.has_key) return;
+    void loadModels(url, key, drop);
+  };
+
+  /** 이 주소(와 키)에서 고를 수 있는 모델을 불러온다. 저장하지 않는다. */
+  const loadModels = async (url: string, key: string, drop: boolean, force = false) => {
+    const baseUrl = url.trim();
+    if (!client || !/^https?:\/\/\S+$/i.test(baseUrl)) return;
+    // 키를 비우면 같은 서버에 저장된 키를 쓴다(데몬이 정한다). 지우기를 고르면 키 없이.
+    const apiKey = drop ? "" : key.trim() !== "" ? key.trim() : null;
+    const asked = JSON.stringify([baseUrl, apiKey]);
+    if (!force && modelsAsked.current === asked) return;
+    modelsAsked.current = asked;
+    setModels({ status: "loading" });
+    try {
+      const result = await client.automationAiModels({ base_url: baseUrl, api_key: apiKey });
+      if (modelsAsked.current !== asked) return;
+      if (result.ok && result.models.length > 0) {
+        setModels({ status: "ok", list: result.models });
+        setManualModel(false);
+        setModel((current) => (current.trim() === "" && result.models.length === 1 ? result.models[0] : current));
+      } else {
+        setModels({ status: "fail", message: result.message ?? "" });
+      }
+    } catch (err) {
+      if (modelsAsked.current !== asked) return;
+      setModels({ status: "fail", message: messageOf(err) });
+    }
+  };
 
   useEffect(() => {
     if (!confirmClear) return;
@@ -972,6 +1032,11 @@ function AiConnectionPanel(props: {
     setDropKey(false);
     setNote(null);
     setEditing(true);
+    setModels({ status: "idle" });
+    setManualModel(false);
+    modelsAsked.current = null;
+    // 저장된 주소(와 키)로 바로 목록을 불러 둔다.
+    if (config) void loadModels(config.base_url, "", false);
   };
 
   const runTest = async () => {
@@ -1084,26 +1149,22 @@ function AiConnectionPanel(props: {
             spellCheck={false}
             autoComplete="off"
             onChange={(event) => setBaseUrl(event.target.value)}
+            onBlur={() => autoLoadModels(baseUrl, apiKey, dropKey)}
           />
           <div className="automation-presets" role="group" aria-label={t("automation.ai.url")}>
             {AI_URL_PRESETS.map(([label, url]) => (
-              <button key={label} type="button" onClick={() => setBaseUrl(url)}>
+              <button
+                key={label}
+                type="button"
+                onClick={() => {
+                  setBaseUrl(url);
+                  autoLoadModels(url, apiKey, dropKey);
+                }}
+              >
                 {label}
               </button>
             ))}
           </div>
-          <label className="automation-label" htmlFor="automation-ai-model">
-            {t("automation.ai.model")}
-          </label>
-          <input
-            id="automation-ai-model"
-            value={model}
-            maxLength={AUTOMATION_LIMITS.AI_MODEL_MAX_BYTES}
-            placeholder={t("automation.ai.model.placeholder")}
-            spellCheck={false}
-            autoComplete="off"
-            onChange={(event) => setModel(event.target.value)}
-          />
           <label className="automation-label" htmlFor="automation-ai-key">
             {t("automation.ai.key")}
           </label>
@@ -1117,15 +1178,85 @@ function AiConnectionPanel(props: {
             spellCheck={false}
             autoComplete="off"
             onChange={(event) => setApiKey(event.target.value)}
+            onBlur={() => autoLoadModels(baseUrl, apiKey, dropKey)}
           />
           {config?.has_key && !dropKey && apiKey.trim() === "" && originChanged(config.base_url, baseUrl) ? (
             <small className="automation-hint">{t("automation.ai.key.moved")}</small>
           ) : null}
           {config?.has_key ? (
             <label className="automation-check">
-              <input type="checkbox" checked={dropKey} onChange={(event) => setDropKey(event.target.checked)} />
+              <input
+                type="checkbox"
+                checked={dropKey}
+                onChange={(event) => {
+                  setDropKey(event.target.checked);
+                  autoLoadModels(baseUrl, apiKey, event.target.checked);
+                }}
+              />
               {t("automation.ai.key.drop")}
             </label>
+          ) : null}
+          <div className="automation-ai-model-head">
+            <label className="automation-label" htmlFor="automation-ai-model">
+              {t("automation.ai.model")}
+            </label>
+            {models.status === "ok" ? (
+              <small className="automation-hint">{t("automation.ai.models.count", { count: models.list.length })}</small>
+            ) : null}
+            <button
+              type="button"
+              disabled={!client || models.status === "loading" || !/^https?:\/\/\S+$/i.test(baseUrl.trim())}
+              onClick={() => void loadModels(baseUrl, apiKey, dropKey, true)}
+            >
+              {models.status === "loading" ? t("automation.ai.models.loading") : t("automation.ai.models.load")}
+            </button>
+          </div>
+          {models.status === "ok" && !manualModel ? (
+            <select
+              id="automation-ai-model"
+              value={model.trim() === "" ? "" : model}
+              onChange={(event) => {
+                if (event.target.value === MANUAL_MODEL) {
+                  setManualModel(true);
+                  return;
+                }
+                setModel(event.target.value);
+              }}
+            >
+              <option value="" disabled>
+                {t("automation.ai.models.choose")}
+              </option>
+              {model.trim() !== "" && !models.list.includes(model) ? (
+                <option value={model}>{t("automation.ai.models.notListed", { model })}</option>
+              ) : null}
+              {models.list.map((id) => (
+                <option key={id} value={id}>
+                  {id}
+                </option>
+              ))}
+              <option value={MANUAL_MODEL}>{t("automation.ai.models.manual")}</option>
+            </select>
+          ) : (
+            <input
+              id="automation-ai-model"
+              value={model}
+              maxLength={AUTOMATION_LIMITS.AI_MODEL_MAX_BYTES}
+              placeholder={t("automation.ai.model.placeholder")}
+              spellCheck={false}
+              autoComplete="off"
+              onChange={(event) => setModel(event.target.value)}
+            />
+          )}
+          {models.status === "ok" && manualModel ? (
+            <button type="button" className="automation-link" onClick={() => setManualModel(false)}>
+              {t("automation.ai.models.fromList")}
+            </button>
+          ) : null}
+          {models.status === "idle" ? <small className="automation-hint">{t("automation.ai.models.hint")}</small> : null}
+          {models.status === "fail" ? (
+            <small className="automation-hint automation-ai-models-fail" role="alert">
+              {t("automation.ai.models.failed", { message: models.message })}
+            </small>
           ) : null}
           <small className="automation-hint">{t("automation.ai.privacy")}</small>
           <div className="automation-ai-actions">

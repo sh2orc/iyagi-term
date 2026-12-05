@@ -13,6 +13,8 @@ import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
 import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
+import type { AutomationAiModelsParams } from "../../generated/AutomationAiModelsParams";
+import type { AutomationAiModelsResult } from "../../generated/AutomationAiModelsResult";
 import type { AutomationListResult } from "../../generated/AutomationListResult";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
@@ -95,6 +97,12 @@ function fakeClient(list: AutomationListResult = { rules: [], history: [] }, ai:
       return { config };
     }),
     automationAiTest: vi.fn(async () => ({ ok: true, message: "OK", elapsed_ms: 800 })),
+    automationAiModels: vi.fn(
+      async (_params: AutomationAiModelsParams): Promise<AutomationAiModelsResult> => ({
+        ok: true,
+        models: ["gpt-4o-mini", "gpt-test"],
+      }),
+    ),
     automationCreate: vi.fn(async ({ spec }: AutomationCreateParams) => ({ ...rule(), spec, targets: [] })),
     automationList: vi.fn(async () => list),
     automationUpdate: vi.fn(async (_params: AutomationUpdateParams) => rule()),
@@ -138,6 +146,13 @@ function setValue(el: Element | null, value: string): void {
   act(() => {
     setter?.call(el, value);
     el!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+function blur(el: Element | null): void {
+  expect(el, "field").toBeTruthy();
+  act(() => {
+    el!.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
   });
 }
 
@@ -492,6 +507,61 @@ describe("AutomationPage", () => {
     expect(spec.steps).toBeNull();
     expect(spec.max_fires).toBe(20);
     expect(spec.agents).toEqual([]);
+  });
+
+  it("AI 연결: 주소와 키를 넣으면 모델 목록을 불러와 드롭다운으로 고르게 한다", async () => {
+    const client = fakeClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+    expect(el.textContent).toContain(t("automation.ai.models.hint"));
+
+    // 키가 아직 없으면 주소만으로는 부르지 않는다(401만 보일 테니).
+    setValue(el.querySelector("#automation-ai-url"), "https://api.example.com/v1");
+    blur(el.querySelector("#automation-ai-url"));
+    await flush();
+    expect(client.automationAiModels).not.toHaveBeenCalled();
+
+    setValue(el.querySelector("#automation-ai-key"), " sk-test ");
+    blur(el.querySelector("#automation-ai-key"));
+    await flush();
+    expect(client.automationAiModels).toHaveBeenCalledWith({ base_url: "https://api.example.com/v1", api_key: "sk-test" });
+    const select = el.querySelector<HTMLSelectElement>("select#automation-ai-model");
+    expect(select).toBeTruthy();
+    expect([...select!.options].map((option) => option.value)).toEqual(["", "gpt-4o-mini", "gpt-test", "\u0000manual"]);
+    expect(el.textContent).toContain(t("automation.ai.models.count", { count: 2 }));
+
+    // 같은 주소·키로 다시 벗어나도 또 부르지 않는다.
+    blur(el.querySelector("#automation-ai-key"));
+    await flush();
+    expect(client.automationAiModels).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      select!.value = "gpt-test";
+      select!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await click(buttonByText(el, t("automation.ai.save")));
+    expect(client.automationAiSet.mock.calls[0][0]).toEqual({
+      base_url: "https://api.example.com/v1",
+      model: "gpt-test",
+      api_key: "sk-test",
+    });
+  });
+
+  it("AI 연결: 모델 목록을 못 불러오면 원인을 보이고 직접 입력하게 한다", async () => {
+    const client = fakeClient();
+    client.automationAiModels.mockResolvedValueOnce({ ok: false, models: [], message: "HTTP 404 Not Found" });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+    // 로컬 서버는 키 없이 부르므로 고르자마자 불러 본다.
+    await click(buttonByText(el, "Ollama"));
+    expect(client.automationAiModels).toHaveBeenCalledWith({ base_url: "http://localhost:11434/v1", api_key: null });
+    expect(el.textContent).toContain(t("automation.ai.models.failed", { message: "HTTP 404 Not Found" }));
+    expect(el.querySelector("input#automation-ai-model")).toBeTruthy();
+
+    // 다시 불러오기 버튼은 같은 값이어도 부른다.
+    await click(buttonByText(el, t("automation.ai.models.load")));
+    expect(client.automationAiModels).toHaveBeenCalledTimes(2);
+    expect(el.querySelector("select#automation-ai-model")).toBeTruthy();
   });
 
   it("AI 규칙: 목록에 목표와 AI가 멈춘 이유를 보이고, 멈춘 터미널을 재개한다", async () => {

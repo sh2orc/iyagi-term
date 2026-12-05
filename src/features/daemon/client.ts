@@ -27,6 +27,8 @@ import type { AutoContinueState } from "../../generated/AutoContinueState";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
 import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
+import type { AutomationAiModelsParams } from "../../generated/AutomationAiModelsParams";
+import type { AutomationAiModelsResult } from "../../generated/AutomationAiModelsResult";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
 import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
 import type { AutomationDeleteParams } from "../../generated/AutomationDeleteParams";
@@ -491,6 +493,11 @@ export interface DaemonClient {
   automationAiClear(): Promise<AutomationAiConfigResult>;
   /** 저장된 연결로 짧게 불러 본다(`automation.ai.test` — 최대 30초쯤 걸린다). */
   automationAiTest(): Promise<AutomationAiTestResult>;
+  /**
+   * 이 주소에서 고를 수 있는 모델(`automation.ai.models` — OpenAI 호환 `/models`). 저장하지
+   * 않는다. `api_key`가 없으면 같은 서버에 저장된 키를 쓰고, ""면 키 없이 부른다.
+   */
+  automationAiModels(params: AutomationAiModelsParams): Promise<AutomationAiModelsResult>;
   /** 저널 전체 substring 검색(W2 — 스크롤백 밖 과거 출력). */
   sessionSearch(params: SessionSearchParams): Promise<SessionSearchResult>;
   /**

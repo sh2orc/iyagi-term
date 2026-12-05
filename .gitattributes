@@ -7,5 +7,10 @@
 # CRLF checkout would make every trailing flag read "1\r" and break the
 # replay harness on Windows.
 *.tsv text eol=lf
+# ts-rs regenerates these with LF during `cargo test`. A CRLF checkout would
+# leave every file a different size afterwards, and `git status` reports a
+# size change as modified without comparing contents, failing CI's
+# "src/generated must be committed in sync" check on Windows.
+src/generated/** text eol=lf
 *.webp binary
 *.mp4 binary

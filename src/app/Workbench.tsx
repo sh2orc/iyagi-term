@@ -6,7 +6,7 @@
  * IME composition 상태를 중앙 key handler에 전달한다(04 §3).
  */
 
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { DaemonClient } from "../features/daemon/client";
 import { SessionController } from "../features/terminal/sessionController";
 import { TerminalRegistry } from "../features/terminal/registry";
@@ -47,10 +47,8 @@ import { installNativeMenu } from "./nativeMenu";
 import { requestCloseTab } from "./tabCommands";
 import { LiveTabItem } from "./TabItem";
 import { LayoutDragLayer } from "./LayoutDragLayer";
-import { LayoutEditorPage } from "./LayoutEditorPage";
 import { layoutPageAllowsAction, leavesLayoutPage } from "./layoutPage";
 import { startLayoutDrag } from "./layoutDragSession";
-import { SettingsPage } from "./SettingsPage";
 import { ShellPicker } from "../features/terminal/ShellPicker";
 import { useShellProfileStore } from "../stores/shellProfileStore";
 import { CMD_PATH, profileDisplayLabel, resolveProfile } from "../features/terminal/shellProfiles";
@@ -72,16 +70,19 @@ import { listenQuitRequested, tauriQuitPort } from "../features/app/quit";
 import { startMissionSync } from "../features/missions/store";
 import { startScheduleSync } from "../features/schedule/scheduleStore";
 import { startAutomationSync } from "../features/automation/automationStore";
-import { AutomationPage } from "../features/automation/AutomationPage";
 import { AutomationButton } from "../features/automation/AutomationButton";
 import { startAutoContinueSync } from "../features/terminal/autoContinueSync";
 import { setMissionClient } from "../features/missions/clientAccess";
-import { MissionCreateSidebar } from "../features/missions/MissionCreateSidebar";
-import { MissionPage } from "../features/missions/MissionPage";
-import { MissionAgentView } from "../features/missions/MissionAgentView";
 import { openMissionList, useMissionEntryState } from "../features/missions/entryPoints";
 import { focusedRepositoryHint, openMissionCreate } from "../features/missions/entry";
 import "./workbench.css";
+
+const SettingsPage = lazy(() => import("./SettingsPage").then((m) => ({ default: m.SettingsPage })));
+const LayoutEditorPage = lazy(() => import("./LayoutEditorPage").then((m) => ({ default: m.LayoutEditorPage })));
+const AutomationPage = lazy(() => import("../features/automation/AutomationPage").then((m) => ({ default: m.AutomationPage })));
+const MissionCreateSidebar = lazy(() => import("../features/missions/MissionCreateSidebar").then((m) => ({ default: m.MissionCreateSidebar })));
+const MissionPage = lazy(() => import("../features/missions/MissionPage").then((m) => ({ default: m.MissionPage })));
+const MissionAgentView = lazy(() => import("../features/missions/MissionAgentView").then((m) => ({ default: m.MissionAgentView })));
 
 export interface WorkbenchProps {
   client: DaemonClient;
@@ -530,6 +531,8 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   const setToast = useWorkbenchStore((s) => s.setToast);
   const workspaceSaveIssue = useSyncExternalStore(subscribeWorkspaceSaveIssue, getWorkspaceSaveIssue, () => null);
   const page = useWorkbenchStore((s) => s.page);
+  const missionCreate = useWorkbenchStore((s) => s.missionCreate);
+  const loading = <div role="status">{i18n.t("agentSessions.loading")}</div>;
   const settingsOpen = page === "settings";
   // 설정·배치 편집이 떠 있는 동안 워크벤치는 숨기만 한다(터미널·세션은 그대로 산다).
   const pageOpen = page !== "terminal";
@@ -669,17 +672,19 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
           </div>
         </header>
         <div className="workbench-main">
-          <MissionCreateSidebar />
+          {missionCreate ? <Suspense fallback={loading}><MissionCreateSidebar /></Suspense> : null}
           <div className="split-scroll" ref={splitScrollRef}>
-            {activeTab?.kind === "terminal" && activeTab.root ? (
-              <SplitContainer tabId={activeTab.id} />
-            ) : activeTab && activeTab.kind === "mission" ? (
-              <MissionPage missionId={activeTab.missionId} />
-            ) : activeTab && activeTab.kind === "agent-view" ? (
-              <MissionAgentView missionId={activeTab.missionId} taskId={activeTab.taskId} />
-            ) : (
-              <EmptyProject />
-            )}
+            <Suspense fallback={loading}>
+              {activeTab?.kind === "terminal" && activeTab.root ? (
+                <SplitContainer tabId={activeTab.id} />
+              ) : activeTab && activeTab.kind === "mission" ? (
+                <MissionPage missionId={activeTab.missionId} />
+              ) : activeTab && activeTab.kind === "agent-view" ? (
+                <MissionAgentView missionId={activeTab.missionId} taskId={activeTab.taskId} />
+              ) : (
+                <EmptyProject />
+              )}
+            </Suspense>
           </div>
           <QueueDrawer />
         </div>
@@ -687,8 +692,8 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         {/* 데몬이 오래됐을 때의 재시작 안내는 배너 대신 스트립의 작은 항목으로 — 배치를 흔들지 않는다. */}
         <ResourceStrip />
       </div>
-      {settingsOpen ? <SettingsPage client={props.client} platform={platform} /> : null}
-      {page === "layout" ? <LayoutEditorPage platform={platform} /> : null}
+      {settingsOpen ? <Suspense fallback={loading}><SettingsPage client={props.client} platform={platform} /></Suspense> : null}
+      {page === "layout" ? <Suspense fallback={loading}><LayoutEditorPage platform={platform} /></Suspense> : null}
       {workspaceSaveIssue ? (
         <div className="workspace-save-warning">
           <span role="alert">{i18n.t(workspaceSaveIssue === "too-large" ? "app.workspaceSave.tooLarge" : "app.workspaceSave.unavailable")}</span>
@@ -697,7 +702,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
           </button>
         </div>
       ) : null}
-      {page === "automation" ? <AutomationPage client={props.client} /> : null}
+      {page === "automation" ? <Suspense fallback={loading}><AutomationPage client={props.client} /></Suspense> : null}
       {/* 토스트는 워크벤치 밖에 둔다 — 설정·배치 편집 화면이 떠 있어도(워크벤치 숨김) 막힌 이유·삭제 안내가 보여야 한다. */}
       {toast ? (
         <div className="toast" role="status" onClick={() => setToast(null)}>

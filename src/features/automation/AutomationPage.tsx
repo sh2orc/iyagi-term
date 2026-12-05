@@ -1030,6 +1030,7 @@ function AiConnectionPanel(props: {
   const [manualModel, setManualModel] = useState(false);
   /** 마지막으로 부른 (주소·키) — 같은 값으로 다시 부르지 않고, 늦게 온 옛 답은 버린다. */
   const modelsAsked = useRef<string | null>(null);
+  const modelsRequest = useRef(0);
   /** 지금 목록을 불러온(부르는 중인) 주소 — 다른 서버로 바꾸면 그 목록은 버린다. */
   const modelsBase = useRef<string | null>(null);
   /**
@@ -1045,16 +1046,17 @@ function AiConnectionPanel(props: {
 
   /** 모델 목록을 처음 상태로 — 늦게 오는 답도 버린다. */
   const resetModels = () => {
+    modelsRequest.current += 1;
     modelsAsked.current = null;
     modelsBase.current = null;
     setModels({ status: "idle" });
     setManualModel(false);
   };
 
-  /** 주소를 바꿨다: 다른 서버면 옛 서버의 목록은 고를 거리가 아니다. */
+  /** 주소 전체가 목록의 범위다: 같은 서버의 다른 경로도 별도 API일 수 있다. */
   const changeBaseUrl = (url: string) => {
     setBaseUrl(url);
-    if (modelsBase.current !== null && originChanged(modelsBase.current, url)) resetModels();
+    if (modelsBase.current !== null && modelsBase.current !== url.trim()) resetModels();
   };
 
   /**
@@ -1079,6 +1081,7 @@ function AiConnectionPanel(props: {
     const apiKey = drop ? "" : key.trim() !== "" ? key.trim() : null;
     const asked = JSON.stringify([baseUrl, apiKey]);
     if (!force && modelsAsked.current === asked) return;
+    const request = ++modelsRequest.current;
     modelsAsked.current = asked;
     modelsBase.current = baseUrl;
     // 입력한 키를 이 서버로 보냈다 — 이제 이 서버의 키다.
@@ -1087,7 +1090,7 @@ function AiConnectionPanel(props: {
     setModels({ status: "loading" });
     try {
       const result = await client.automationAiModels({ base_url: baseUrl, api_key: apiKey });
-      if (modelsAsked.current !== asked) return;
+      if (modelsRequest.current !== request) return;
       if (result.ok && result.models.length > 0) {
         setModels({ status: "ok", list: result.models });
         setManualModel(false);
@@ -1096,7 +1099,7 @@ function AiConnectionPanel(props: {
         setModels({ status: "fail", message: result.message ?? "" });
       }
     } catch (err) {
-      if (modelsAsked.current !== asked) return;
+      if (modelsRequest.current !== request) return;
       setModels({ status: "fail", message: messageOf(err) });
     }
   };
@@ -1266,6 +1269,7 @@ function AiConnectionPanel(props: {
                 autoComplete="off"
                 onChange={(event) => {
                   setApiKey(event.target.value);
+                  if (modelsAsked.current !== null) resetModels();
                   // 키를 적는 지금 주소 칸의 서버 몫이다(주소가 아직 없으면 처음 보내는 서버 몫).
                   keyOrigin.current = urlOrigin(baseUrl);
                   setKeyHeld(false);

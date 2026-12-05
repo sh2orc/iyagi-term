@@ -34,7 +34,7 @@ if (import.meta.hot) {
 
 // 관리 실행 폼(I11)은 DaemonClient와 SystemProbe를 seam으로 주입받는다.
 // Tauri 안에서는 Rust 브리지 명령 실행, 브라우저 미리보기는 결정적 mock.
-const probe = isTauri() ? tauriSystemProbe(tauriIpcAdapter) : mockSystemProbe();
+const probe = import.meta.env.DEV && !isTauri() ? mockSystemProbe() : tauriSystemProbe(tauriIpcAdapter);
 setManagedRunDeps({ client, probe });
 setShellProbe(probe);
 if (isTauri()) {

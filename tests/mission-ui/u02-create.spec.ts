@@ -23,7 +23,7 @@ test.beforeEach(async ({ page }) => {
   await codex.getByRole("button",{name:"이 모델로 팀 만들기",exact:true}).click();
   await expect(codex.locator(".mission-quick-setup-status")).toContainText(`팀 ‘${QUICK_TEAM}’ 준비 완료`);
   await expect(settings.locator("[data-setting-id=missionTeams] li").first()).toContainText(QUICK_TEAM);
-  await settings.getByTestId("mission-guide").locator("summary").click();
+  await settings.getByTestId("mission-guide").locator(":scope > summary").click();
   await expect(settings.getByTestId("mission-guide")).toContainText("Lead가 할 일을 나누고");
   await page.screenshot({path:"tests/mission-ui/__results/mission-settings.png",fullPage:true});
   await page.getByRole("button",{name:"터미널로 이동",exact:true}).click();
@@ -44,10 +44,11 @@ async function fillRepositoryAndRequirement(dialog: Locator): Promise<void> {
   const location = dialog.getByTestId("create-location");
   if (!(await location.evaluate((element) => (element as HTMLDetailsElement).open))) await location.locator("summary").click();
   await dialog.getByTestId("create-repo").fill("/repo");
-  // 완료 조건은 선택 사항이라 접혀 있다 — 펼친 뒤 적는다.
-  await dialog.getByTestId("create-requirements").locator("summary").click();
-  await dialog.getByTestId("create-req-0").fill("The requested behavior works.");
+  await dialog.getByTestId("create-repo").blur();
   await expect(dialog.getByTestId("create-repo-status")).toContainText("/repo");
+  const requirements = dialog.getByTestId("create-requirements");
+  if (!(await requirements.evaluate((element) => (element as HTMLDetailsElement).open))) await requirements.locator("summary").click();
+  await dialog.getByTestId("create-req-0").fill("The requested behavior works.");
   await expect(dialog.getByTestId("create-submit")).toBeEnabled();
   await expect(dialog.getByTestId("create-submit-reason")).toHaveCount(0);
 }
@@ -101,7 +102,7 @@ for (const [label, width, zoom] of [["700", 700, 1], ["zoom200", 1440, 2]] as co
     await page.evaluate((value) => { document.documentElement.style.zoom = String(value); }, zoom);
     const settings = page.locator(".mission-settings");
     await expect(settings.getByTestId("mission-guide")).toBeVisible();
-    await settings.getByTestId("mission-guide").locator("summary").click();
+    await settings.getByTestId("mission-guide").locator(":scope > summary").click();
     const overflow = await settings.evaluate((node) => ({ width: node.clientWidth, scroll: node.scrollWidth }));
     expect(overflow.scroll).toBeLessThanOrEqual(overflow.width + 1);
     await page.screenshot({ path: `tests/mission-ui/__results/mission-settings-${label}.png`, fullPage: false });

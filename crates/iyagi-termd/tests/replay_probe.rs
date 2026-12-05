@@ -1,25 +1,16 @@
 //! 재생 프로브(W1-11): 살아 있는 세션에서 detach → 재attach 시 저널 재생이
 //! data 연결로 흐르는지 확인한다.
 //!
-//! **현재 미해결 결함(2026-09-08 발견)**: 256 KiB(약 260레코드)까지는
-//! 재생이 완료되나, 그 이상(2 MiB ≈ 2050레코드)에서는 재attach 직후
-//! 몇 프레임(5~43, 실행마다 다름)만 전달되고 펌프·연결 writer가 모두
-//! 정지한다. 데몬 로그에 오류 없음, 연결도 살아 있음. 첫 attach에서는
-//! 동일 저널이 정상 전달되므로 경로 자체는 동작 — 두 번째 뷰의 재생에서만
-//! 발생. 원인 미특정(전달 펌프 정지 지점이 attach 핸들러 반환 직후).
-//!
-//! 재현: `--bytes 2097152`로 이 시험을 돌린다(아래 `#[ignore]` 해제).
-//! 256 KiB로 낮추면 통과한다. replay-matrix 벤치 시나리오도 이 결함으로
-//! INCOMPLETE 상태로 끝난다(180초 상한 후).
+//! 과거 2 MiB 재attach 재생이 중간에 정지한 사례의 회귀 시험이다.
+//! 첫 수신과 재생의 레코드 순서·내용을 비교하고 흐름 제어를 넘어 끝까지 ACK한다.
 
 mod common;
 
 use common::{Client, DaemonProc};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 #[test]
-#[ignore = "미해결: 대형 저널(>256 KiB) 재attach 재생 정지 — 위 모듈 문서 참조"]
 fn detach_reattach_replays_whole_journal_while_alive() {
     let daemon = DaemonProc::spawn("replay-probe", None);
     let (mut control, hello) = Client::control(&daemon.endpoint, &daemon.token);
@@ -35,7 +26,7 @@ fn detach_reattach_replays_whole_journal_while_alive() {
                 "profile_id": "p",
                 "cwd": cwd.to_string_lossy(),
                 "program": common::fixture_bin(),
-                "argv": ["flood", "--bytes", "262144", "--chunk", "16384", "--seed", "3", "--hold-ms", "60000"],
+                "argv": ["flood", "--bytes", "2097152", "--chunk", "16384", "--seed", "3", "--hold-ms", "60000"],
                 "env_overrides": {},
                 "mode": "shell",
                 "executor": {"kind": "local"},
@@ -61,6 +52,8 @@ fn detach_reattach_replays_whole_journal_while_alive() {
     // 1단계: flood가 끝날 때까지(3초 무출력) ACK.
     let mut last_output = Instant::now();
     let mut max_seq = 0u64;
+    let mut original = Vec::new();
+    let mut output_bytes = 0u64;
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(frame) = data.recv_any(Duration::from_millis(50)) {
@@ -69,7 +62,10 @@ fn detach_reattach_replays_whole_journal_while_alive() {
                 if let Some(seq) = p["seq"].as_str().and_then(|v: &str| v.parse::<u64>().ok()) {
                     last_output = Instant::now();
                     if seq > max_seq {
+                        assert_eq!(seq, max_seq + 1, "live delivery must be contiguous");
                         max_seq = seq;
+                        output_bytes += p["raw_len"].as_u64().unwrap_or(0);
+                        original.push(record_content(p));
                         data.send_ack(&session, &epoch1, seq);
                     }
                 }
@@ -83,6 +79,11 @@ fn detach_reattach_replays_whole_journal_while_alive() {
     assert!(
         max_seq > 0,
         "no output frames arrived on data conn in phase 1"
+    );
+    // fixture의 완료 메시지(stderr)도 PTY 출력에 합쳐진다.
+    assert!(
+        output_bytes >= 2_097_152,
+        "the complete flood must be journaled"
     );
 
     // 2단계: detach → 재attach(전체 재생).
@@ -106,6 +107,7 @@ fn detach_reattach_replays_whole_journal_while_alive() {
     let started = Instant::now();
     let mut replayed = 0u64;
     let mut acked2 = 0u64;
+    let mut replay = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(frame) = data.recv_any(Duration::from_millis(50)) {
@@ -120,7 +122,9 @@ fn detach_reattach_replays_whole_journal_while_alive() {
                         );
                     }
                     if seq > acked2 {
+                        assert_eq!(seq, acked2 + 1, "replay must be contiguous");
                         acked2 = seq;
+                        replay.push(record_content(p));
                         data.send_ack(&session, &epoch2, seq);
                         if seq >= last_seq2 {
                             break;
@@ -142,9 +146,25 @@ fn detach_reattach_replays_whole_journal_while_alive() {
         started.elapsed(),
         replayed
     );
+    assert_eq!(last_seq2, max_seq, "journal must not change between reads");
+    assert_eq!(
+        replay, original,
+        "replay must preserve each record's content"
+    );
 
     let _ = control.request(
         "workload.cancel",
         json!({"request_id": common::uuid_v4(), "workload_id": workload}),
     );
+}
+
+fn record_content(payload: &Value) -> Value {
+    json!({
+        "seq": payload["seq"],
+        "kind": payload["kind"],
+        "data_b64": payload["data_b64"],
+        "raw_len": payload["raw_len"],
+        "cols": payload["cols"],
+        "rows": payload["rows"],
+    })
 }

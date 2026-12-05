@@ -849,12 +849,13 @@ function toErrorDetails(value: unknown): RpcErrorDetails | undefined {
 }
 
 /**
- * Pick the transport: real client inside the Tauri webview, mock in a plain
- * browser (dev preview) — existing tests never touch the real path.
+ * Development previews outside Tauri use the mock. Production builds only
+ * ship the real transport and run inside the Tauri webview.
  */
 export function createDaemonClient(
   adapter: IpcAdapter = tauriIpcAdapter,
   detect: () => boolean = isTauri,
 ): DaemonClient {
-  return detect() ? new RealDaemonClient(adapter) : new MockDaemonClient();
+  if (import.meta.env.DEV && !detect()) return new MockDaemonClient();
+  return new RealDaemonClient(adapter);
 }

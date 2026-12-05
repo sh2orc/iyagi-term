@@ -172,6 +172,7 @@ function buttonByText(el: HTMLElement, text: string): HTMLButtonElement | undefi
 }
 
 beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   useI18nStore.setState({ language: "ko" });
   useWorkbenchStore.setState({
     tabs: [
@@ -205,6 +206,7 @@ afterEach(() => {
   useAutomationStore.setState({ rules: [], history: [], loaded: false, unsupported: false, error: null });
   useScheduleStore.setState({ items: [], loaded: false });
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("AutomationPage", () => {
@@ -606,6 +608,41 @@ describe("AutomationPage", () => {
     await click(buttonByText(el, "OpenAI"));
     expect(client.automationAiModels).toHaveBeenCalledWith({ base_url: "https://api.openai.com/v1", api_key: "sk-openai" });
     expect(el.textContent).not.toContain(t("automation.ai.models.keyElsewhere"));
+  });
+
+  it("AI 연결: 같은 서버로 돌아온 뒤에는 이전 요청의 늦은 응답을 무시한다", async () => {
+    const client = fakeClient();
+    let finishOld!: (result: AutomationAiModelsResult) => void;
+    client.automationAiModels.mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }));
+    client.automationAiModels.mockResolvedValueOnce({ ok: true, models: ["current-model"] });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+    await click(buttonByText(el, "Ollama"));
+    await click(buttonByText(el, "OpenAI"));
+    await click(buttonByText(el, "Ollama"));
+    expect(client.automationAiModels).toHaveBeenCalledTimes(2);
+    await act(async () => finishOld({ ok: true, models: ["stale-model"] }));
+    const options = [...el.querySelectorAll<HTMLOptionElement>("select#automation-ai-model option")].map((option) => option.value);
+    expect(options).toContain("current-model");
+    expect(options).not.toContain("stale-model");
+  });
+
+  it("AI 연결: 같은 서버의 경로나 키를 편집하면 이전 목록과 진행 중인 응답을 버린다", async () => {
+    const client = fakeClient();
+    let finishOld!: (result: AutomationAiModelsResult) => void;
+    client.automationAiModels.mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }));
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+    await click(buttonByText(el, "Ollama"));
+    setValue(el.querySelector("#automation-ai-url"), "http://localhost:11434/other");
+    await act(async () => finishOld({ ok: true, models: ["stale-model"] }));
+    expect(el.querySelector("select#automation-ai-model")).toBeNull();
+
+    blur(el.querySelector("#automation-ai-url"));
+    await flush();
+    expect(el.querySelector("select#automation-ai-model")).toBeTruthy();
+    setValue(el.querySelector("#automation-ai-key"), "new-key");
+    expect(el.querySelector("select#automation-ai-model")).toBeNull();
   });
 
   it("AI 연결: 모델 목록을 못 불러오면 원인을 보이고 직접 입력하게 한다", async () => {

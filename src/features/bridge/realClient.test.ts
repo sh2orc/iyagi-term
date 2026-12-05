@@ -1038,6 +1038,15 @@ describe("transport fallback", () => {
     expect(createDaemonClient(new FakeIpc(), () => false)).toBeInstanceOf(MockDaemonClient);
     expect(createDaemonClient(new FakeIpc(), () => true)).toBeInstanceOf(RealDaemonClient);
   });
+
+  it("does not select the preview mock in a production build", () => {
+    vi.stubEnv("DEV", false);
+    try {
+      expect(createDaemonClient(new FakeIpc(), () => false)).toBeInstanceOf(RealDaemonClient);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });
 
 describe("system probe", () => {

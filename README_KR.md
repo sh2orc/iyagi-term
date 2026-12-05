@@ -26,10 +26,11 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20)** (2026-12-05) —
-sleep 후 터미널 글자가 비지 않고, 예약 명령 목록이 페이지로 나뉘며, 자동 입력 기록이 앱 데이터베이스에
-남습니다. macOS와 Windows용입니다.
-[새로운 점](#0120의-새로운-점)을 참고하세요.
+**최신: [0.1.21](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.21)** (2026-12-05) —
+자동 입력의 AI 연결이 모델 목록을 드롭다운으로 보여 주고, 직접 입력해서 멈춘 터미널이 입력을
+멈추면 다시 시작합니다. macOS 전용이며 Windows는
+[0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20)을 사용하세요.
+[새로운 점](#0121의-새로운-점)을 참고하세요.
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -42,15 +43,17 @@ sleep 후 터미널 글자가 비지 않고, 예약 명령 목록이 페이지�
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.20_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_aarch64.dmg) | 18 MB | `9d5cc7545291563760578733e970a5a89eb7a397847ac07c6338ba0428378c2a` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.21_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.21/IYAGI.Term_0.1.21_aarch64.dmg) | 18 MB | `e855742dd6482d3323c493ca270f6c7b80f4afc790648b3e98146d43128b60dd` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.20_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64-setup.exe) | 12 MB | `d6649858489d60737e84c8c1d1548b5a3c1a2c1f8f5a38a4bfee544984235f53` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.20_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64_en-US.msi) | 16 MB | `6addc32eae800ae8eed553fb52dac2b49d7bae39d59273cbfbec49ca74cf99f0` |
+
+0.1.21의 Windows 설치 파일은 아직 빌드하지 않아 위 Windows 버튼과 행은 0.1.20을 가리킵니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.20_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.21_aarch64.dmg
 ```
 
 ```powershell
@@ -101,6 +104,15 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 있습니다. 0.1.2까지는 DMG를 저장소의 `releases/`에 커밋했지만, 이제는 릴리스 첨부 파일로만
 배포합니다.
 </details>
+
+## 0.1.21의 새로운 점
+
+- **자동 입력: 모델을 목록에서 고르기.** API 주소와 키를 넣으면 AI 연결이 그 주소가 제공하는
+  모델을 불러와 드롭다운으로 보여 줍니다. 모델 id를 직접 입력할 수도 있습니다.
+- **자동 입력: 멈춘 터미널이 다시 시작.** 직접 입력해서 멈춘 터미널은 한동안 입력이 없으면 다시
+  돕니다(기본 2분, 규칙마다 바꾸거나 끌 수 있음). AI가 사람을 불러 멈춘 경우는 지금처럼 재개를
+  눌러야 합니다.
+- **업그레이드.** 설정 › 일반에서 데몬을 재시작하세요. 전체 노트: [RELEASE.md](RELEASE.md).
 
 ## 0.1.20의 새로운 점
 
@@ -548,7 +560,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.20**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.21**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 

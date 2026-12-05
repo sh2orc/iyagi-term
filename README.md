@@ -27,10 +27,11 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20)** (2026-12-05) —
-Terminal glyphs no longer go blank after sleep, scheduled commands list in pages, and auto input
-history is kept in the app database. For macOS and Windows.
-See [what's new](#whats-new-in-0120).
+**Latest: [0.1.21](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.21)** (2026-12-05) —
+Auto input lists the models of your AI connection in a dropdown, and a terminal paused by your
+typing resumes once you stop. macOS only; Windows stays on
+[0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20).
+See [what's new](#whats-new-in-0121).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -43,15 +44,18 @@ See [what's new](#whats-new-in-0120).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.20_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_aarch64.dmg) | 18 MB | `9d5cc7545291563760578733e970a5a89eb7a397847ac07c6338ba0428378c2a` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.21_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.21/IYAGI.Term_0.1.21_aarch64.dmg) | 18 MB | `e855742dd6482d3323c493ca270f6c7b80f4afc790648b3e98146d43128b60dd` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.20_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64-setup.exe) | 12 MB | `d6649858489d60737e84c8c1d1548b5a3c1a2c1f8f5a38a4bfee544984235f53` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.20_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64_en-US.msi) | 16 MB | `6addc32eae800ae8eed553fb52dac2b49d7bae39d59273cbfbec49ca74cf99f0` |
+
+Windows installers for 0.1.21 have not been built yet, so the Windows button and rows
+above point to 0.1.20.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.20_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.21_aarch64.dmg
 ```
 
 ```powershell
@@ -104,6 +108,15 @@ Every version is on the [releases page](https://github.com/sh2orc/iyagi-term/rel
 installer and notes. Until 0.1.2 the DMGs were committed under `releases/`; they now live only
 as release assets.
 </details>
+
+## What's new in 0.1.21
+
+- **Auto input: pick the model from a list.** Enter the API address and key and the AI connection
+  loads the models that address offers into a dropdown; you can still type a model id.
+- **Auto input: paused terminals resume.** A terminal paused because you typed in it resumes once
+  you have not typed there for a while (2 minutes by default, set per rule, or never). A pause where
+  the AI asked for you still waits for Resume.
+- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
 
 ## What's new in 0.1.20
 
@@ -587,7 +600,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.20** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.21** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

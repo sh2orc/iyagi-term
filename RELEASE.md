@@ -5,6 +5,38 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md).
 
+## 0.1.21 — 2026-12-05
+
+Auto input gets two conveniences: the AI connection lists the models you can pick, and a terminal
+paused because you typed in it picks up again once you stop typing.
+
+### Auto input
+
+- **Pick the model from a list.** On the Auto Input page, enter the API address and key and the
+  connection loads the models that address offers (its OpenAI-compatible `/models`) into a
+  dropdown. Local servers such as Ollama and LM Studio load as soon as you choose them. The list is
+  fetched by the daemon; a saved key is only sent to the server it was saved for. When the list
+  cannot be loaded, the reason is shown and you can type the model id as before.
+- **Paused terminals resume on their own.** A terminal that paused because you typed in it after a
+  send now resumes once you have not typed there for a while — 2 minutes by default, set per rule
+  (30 seconds to 30 minutes, or never). Each new keystroke restarts the wait, and the rule list
+  shows when the terminal will resume. The usual safety checks still apply after it resumes, and a
+  pause where the AI asked for you still waits for **Resume**. Existing rules get the 2-minute
+  default; choose “Don't resume” in the rule to keep the old behavior.
+
+### Upgrading
+
+- Both changes are in the daemon. When Settings › General offers a restart for the 0.1.20 daemon,
+  press **Restart**. Restarting ends open terminals; agent conversations can be resumed from each
+  pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- macOS only. Windows installers for 0.1.21 have not been built yet; Windows stays on
+  [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20).
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.21_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.21/IYAGI.Term_0.1.21_aarch64.dmg) | `e855742dd6482d3323c493ca270f6c7b80f4afc790648b3e98146d43128b60dd` |
+
 ## 0.1.20 — 2026-12-05
 
 Fixes for the terminal display after sleep and for scheduled commands, plus auto input's history

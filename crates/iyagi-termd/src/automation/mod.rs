@@ -1074,7 +1074,7 @@ fn step_target(
         turn_ended: f.turn_ended_ms,
         // 대화가 없는(새로 띄운) 에이전트의 대기는 "끝난 응답"이 아니다 — 첫 차례가
         // 끝나기를 기다린다. 아니면 규칙을 만들자마자 이어 갈 것이 없는 세션에 친다.
-        agent_idle: status == Some("idle") && terminal.conversation_known,
+        agent_idle: status.is_some_and(screen::agent_at_prompt) && terminal.conversation_known,
     };
     if decide::user_took_over(spec.pause_on_user_input, t.fires, &t.clock, &s) {
         t.phase = AutomationTargetPhase::Paused;
@@ -1104,9 +1104,18 @@ fn step_target(
         Due::NotYet(next) => {
             t.phase = AutomationTargetPhase::Watching;
             // 응답 끝을 기다리는데 이 터미널에서 차례 신호를 한 번도 못 받았으면
-            // 그렇다고 보인다 — 신호 없는 CLI에서는 영영 보내지 않는다.
-            t.reason = (spec.trigger == AutomationTrigger::AgentDone && !f.turn_signal_seen)
-                .then_some("no-turn-signal");
+            // 그렇다고 보인다 — 신호 없는 CLI에서는 영영 보내지 않는다. 에이전트가 아직
+            // 작업 중이라고 알리면 그것을 보인다 — 화면에 응답이 끝난 것처럼 보여도
+            // (Claude가 백그라운드 에이전트를 기다리며 중간 보고를 남겼다) 기다리는 까닭이다.
+            t.reason = if spec.trigger != AutomationTrigger::AgentDone {
+                None
+            } else if !f.turn_signal_seen {
+                Some("no-turn-signal")
+            } else if status == Some("busy") {
+                Some("agent-busy")
+            } else {
+                None
+            };
             t.held_notified = None;
             t.next_fire_mono = next;
         }
@@ -1140,7 +1149,7 @@ fn step_target(
                     approval_requested: f.approval_requested,
                     agent_waiting: status == Some("waiting"),
                     screen_block: f.screen_block,
-                    agent_busy: matches!(status, Some("busy" | "shell")),
+                    agent_busy: status == Some("busy"),
                     // 쉬는 시간은 터미널 단위다 — 다른 규칙·예약이 방금 쳤거나 이번
                     // 틱에 칠 터미널이면 잇달아 치지 않는다(같은 응답 끝을 기다리던
                     // 규칙 둘이 한꺼번에 치지 않게).
@@ -2271,13 +2280,14 @@ mod tests {
         // 차례 신호를 아직 못 받았으면 그렇다고 보인다.
         step_rule(&mut rt, &live, &facts, 1_000, &mut out);
         assert_eq!(rt.targets[0].reason, Some("no-turn-signal"));
-        // 작업 중이면(신호는 받았다) 그냥 기다린다.
+        // 작업 중이면(신호는 받았다) 기다리며 그 까닭을 보인다 — 알릴 일은 아니다.
         facts.get_mut(&id).unwrap().turn_signal_seen = true;
         facts.get_mut(&id).unwrap().turn_started_ms = Some(500);
         step_rule(&mut rt, &live, &facts, 2_000, &mut out);
         assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Watching);
-        assert_eq!(rt.targets[0].reason, None);
+        assert_eq!(rt.targets[0].reason, Some("agent-busy"));
         assert!(out.fires.is_empty());
+        assert!(out.events.is_empty());
 
         // 차례가 끝나면 가라앉은 뒤 보낸다 — 그 전에 확인 대기면 알리고 보류한다.
         live[0].agent_status = Some("waiting".into());
@@ -2484,11 +2494,74 @@ mod tests {
         assert_eq!(second.targets[0].phase, AutomationTargetPhase::Watching);
     }
 
+    /// Claude가 차례를 끝냈는데 백그라운드 셸(개발 서버 등)이 남아 `shell`을 알린다 —
+    /// 프롬프트 대기다. 작업 중으로 보면 그 셸이 끝날 때까지(영영) 보내지 않는다.
+    #[test]
+    fn an_agent_at_the_prompt_with_a_background_shell_is_done_not_busy() {
+        let id = SessionId::generate();
+        let mut live = vec![terminal(&id, Some("claude"))];
+        live[0].agent_status = Some("busy".into());
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![id.clone()],
+        });
+        rt.rule.spec.trigger = AutomationTrigger::AgentDone;
+        let mut out = Outbox::default();
+        let mut facts = HashMap::new();
+        facts.insert(
+            id.clone(),
+            WatchFacts {
+                turn_signal_seen: true,
+                turn_started_ms: Some(500),
+                ..WatchFacts::default()
+            },
+        );
+        step_rule(&mut rt, &live, &facts, 1_000, &mut out);
+        assert_eq!(rt.targets[0].reason, Some("agent-busy"));
+        // 차례가 끝났다(감시가 busy → shell을 끝으로 셌다). 셸은 아직 돈다.
+        live[0].agent_status = Some("shell".into());
+        facts.get_mut(&id).unwrap().turn_ended_ms = Some(2_000);
+        step_rule(&mut rt, &live, &facts, 4_000, &mut out);
+        assert_eq!(out.fires.len(), 1, "{:?}", rt.targets[0].reason);
+
+        // 다른 조건도 셸 때문에 보류하지 않는다.
+        let other = SessionId::generate();
+        let mut live = vec![terminal(&other, Some("claude"))];
+        live[0].agent_status = Some("shell".into());
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![other],
+        });
+        let mut out = Outbox::default();
+        step_rule(&mut rt, &live, &HashMap::new(), 1_000, &mut out);
+        step_rule(&mut rt, &live, &HashMap::new(), 11_000, &mut out);
+        assert_eq!(out.fires.len(), 1, "{:?}", rt.targets[0].reason);
+
+        // 이미 셸을 띄워 둔 채 기다리던(대화가 있는) 에이전트에 새로 만든 규칙은 곧바로 보낸다.
+        let waiting = SessionId::generate();
+        let mut live = vec![terminal(&waiting, Some("claude"))];
+        live[0].agent_status = Some("shell".into());
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![waiting.clone()],
+        });
+        rt.rule.spec.trigger = AutomationTrigger::AgentDone;
+        let mut out = Outbox::default();
+        let mut facts = HashMap::new();
+        facts.insert(
+            waiting,
+            WatchFacts {
+                turn_signal_seen: true,
+                ..WatchFacts::default()
+            },
+        );
+        step_rule(&mut rt, &live, &facts, 1_000, &mut out);
+        step_rule(&mut rt, &live, &facts, 3_000, &mut out);
+        assert_eq!(out.fires.len(), 1, "{:?}", rt.targets[0].reason);
+    }
+
     #[test]
     fn a_busy_agent_holds_other_triggers_without_calling_for_attention() {
         let id = SessionId::generate();
         let mut live = vec![terminal(&id, Some("claude"))];
-        live[0].agent_status = Some("shell".into());
+        live[0].agent_status = Some("busy".into());
         let mut rt = rule(AutomationTarget::Sessions {
             session_ids: vec![id.clone()],
         });

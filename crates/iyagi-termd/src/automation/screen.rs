@@ -511,7 +511,8 @@ impl SessionWatch {
         self.screen.clear();
         self.block_cache = None;
         if submitted {
-            self.submit_into_idle_pending = self.agent_status.as_deref() == Some("idle");
+            self.submit_into_idle_pending =
+                self.agent_status.as_deref().is_some_and(agent_at_prompt);
         }
     }
 
@@ -575,15 +576,16 @@ impl SessionWatch {
         self.apply_agent_status(now_ms, status);
     }
 
-    /// 상태 바뀜을 반영한다. 작업 중(`busy`·`shell`·`waiting`)이던 에이전트가 프롬프트
-    /// 대기(`idle`)로 돌아오면 차례가 끝난 것이다.
+    /// 상태 바뀜을 반영한다. 작업 중(`busy`·`waiting`)이던 에이전트가 프롬프트
+    /// 대기(`idle`·`shell`)로 돌아오면 차례가 끝난 것이다.
     fn apply_agent_status(&mut self, now_ms: u64, status: Option<&str>) {
         let working = status.is_some_and(agent_working);
         let was_working = self.agent_status.as_deref().is_some_and(agent_working);
+        let at_prompt = status.is_some_and(agent_at_prompt);
         if working && !was_working {
             self.turn_started_ms = Some(now_ms);
         }
-        if was_working && status == Some("idle") {
+        if was_working && at_prompt {
             self.turn_ended_ms = Some(now_ms);
             // 차례가 끝났으면 그 안의 승인 요청은 지난 일이다.
             self.approval_requested_ms = None;
@@ -597,7 +599,7 @@ impl SessionWatch {
         // (`/clear` 같은 명령)이다. 그대로 두면 "응답이 끝나면" 규칙이 오지 않을 차례
         // 끝을 영영 기다리고, 실패한 차례를 빠른 차례로 세지도 못한다. 사람이 직접
         // 제출한 것은 짐작하지 않는다(사람이 다루는 중이다).
-        if status == Some("idle") && self.injected_into_idle_agent {
+        if at_prompt && self.injected_into_idle_agent {
             if let Some(submit) = self.injected_submit_ms {
                 let seen = [
                     self.turn_started_ms,
@@ -693,9 +695,17 @@ impl SessionWatch {
 }
 
 /// 에이전트가 스스로 알린 상태 가운데 "차례가 도는 중"인 것(응답 생성·도구 실행·
-/// 사용자 확인 대기). `idle`은 프롬프트 대기다.
+/// 백그라운드 에이전트 대기·사용자 확인 대기).
 pub(crate) fn agent_working(status: &str) -> bool {
-    matches!(status, "busy" | "shell" | "waiting")
+    matches!(status, "busy" | "waiting")
+}
+
+/// 프롬프트 대기 — 차례가 끝나 다음 입력을 받는다. Claude Code는 차례를 끝냈어도
+/// 백그라운드 셸(`run_in_background`로 띄운 개발 서버·감시 같은)이 돌고 있으면
+/// `idle` 대신 `shell`을 알린다(2.1.337 바이너리: `status==="idle"&&셸 작업?"shell"`).
+/// 그 셸은 끝나지 않을 수 있다 — 작업 중으로 보면 "응답이 끝나면"이 영영 오지 않는다.
+pub(crate) fn agent_at_prompt(status: &str) -> bool {
+    matches!(status, "idle" | "shell")
 }
 
 /// `facts.scan_text`에서 `phrase`가 새로(지난 끝부분 뒤에서 끝나게) 나타났는가.
@@ -756,6 +766,29 @@ mod tests {
         let facts = hooked.take_facts(false);
         assert!(facts.turn_signal_seen);
         assert_eq!(facts.turn_ended_ms, Some(12_000));
+    }
+
+    /// Claude가 차례를 끝냈는데 백그라운드 셸(개발 서버 등)이 남아 있으면 `idle` 대신
+    /// `shell`을 알린다 — 그것도 프롬프트 대기다(셸은 끝나지 않을 수 있다).
+    #[test]
+    fn a_turn_ends_at_the_prompt_even_with_a_background_shell() {
+        let mut w = watch();
+        w.on_agent_status(1_000, Some("busy"));
+        assert_eq!(w.turn_started_ms, Some(1_000));
+        w.on_agent_status(2_000, Some("shell"));
+        assert_eq!(w.turn_ended_ms, Some(2_000));
+        // 셸이 끝나 idle로 바뀌는 것은 새 차례도, 또 끝난 차례도 아니다.
+        w.on_agent_status(3_000, Some("idle"));
+        assert_eq!(
+            (w.turn_started_ms, w.turn_ended_ms),
+            (Some(1_000), Some(2_000))
+        );
+        // 셸이 도는 채로 다음 차례가 열리고 끝난다.
+        w.on_agent_status(4_000, Some("shell"));
+        w.on_agent_status(5_000, Some("busy"));
+        assert_eq!(w.turn_started_ms, Some(5_000));
+        w.on_agent_status(6_000, Some("shell"));
+        assert_eq!(w.turn_ended_ms, Some(6_000));
     }
 
     /// 대기 중인 에이전트에 대신 제출했는데 차례가 열리는 것을 못 봤다 — Enter가

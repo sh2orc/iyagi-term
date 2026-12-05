@@ -185,6 +185,11 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   // 최근 기록을 한 규칙으로 거른다(규칙이 여럿 돌 때 한 규칙이 한 일을 따라가게).
   const [historyRuleId, setHistoryRuleId] = useState<string | null>(null);
+  /**
+   * 최근 기록을 펼쳤는가. 접혀 있으면 행을 그리지 않는다 — 기록은 1,000개까지 남고,
+   * 화면은 카운트다운으로 1초마다 다시 그려진다.
+   */
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [form, setForm] = useState<AutomationFormState>(() => {
     const store = useWorkbenchStore.getState();
     const preselect =
@@ -940,42 +945,50 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
             </ul>
           ) : null}
 
-          <details className="automation-history-disclosure">
+          <details
+            className="automation-history-disclosure"
+            open={historyOpen}
+            onToggle={(event) => setHistoryOpen(event.currentTarget.open)}
+          >
             <summary>{t("automation.history.title")} <span>{history.length}</span></summary>
-          <div className="automation-history-head">
-            <h2>{t("automation.history.title")}</h2>
-            {historyRules.size > 1 ? (
-              <select
-                aria-label={t("automation.history.filterLabel")}
-                value={shownHistoryRule ?? ""}
-                onChange={(event) => setHistoryRuleId(event.target.value === "" ? null : event.target.value)}
-              >
-                <option value="">{t("automation.history.allRules")}</option>
-                {[...historyRules].map(([id, name]) => (
-                  <option key={id} value={id}>
-                    {name}
-                  </option>
-                ))}
-              </select>
+            {historyOpen ? (
+              <>
+                <div className="automation-history-head">
+                  <h2>{t("automation.history.title")}</h2>
+                  {historyRules.size > 1 ? (
+                    <select
+                      aria-label={t("automation.history.filterLabel")}
+                      value={shownHistoryRule ?? ""}
+                      onChange={(event) => setHistoryRuleId(event.target.value === "" ? null : event.target.value)}
+                    >
+                      <option value="">{t("automation.history.allRules")}</option>
+                      {[...historyRules].map(([id, name]) => (
+                        <option key={id} value={id}>
+                          {name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
+                </div>
+                <small className="automation-hint">{t("automation.history.retention")}</small>
+                {shownHistory.length === 0 ? (
+                  <p className="automation-empty">
+                    {t(shownHistoryRule ? "automation.history.emptyFiltered" : "automation.history.empty")}
+                  </p>
+                ) : (
+                  <ul className="automation-history">
+                    {shownHistory.slice(0, HISTORY_LIMIT).map((entry, index) => (
+                      <HistoryRow
+                        key={`${entry.rule_id}:${entry.change}:${entry.session_id ?? "-"}:${entry.at_ms}:${index}`}
+                        entry={entry}
+                        rule={rulesById.get(entry.rule_id) ?? null}
+                        labelFor={labelFor}
+                      />
+                    ))}
+                  </ul>
+                )}
+              </>
             ) : null}
-          </div>
-          <small className="automation-hint">{t("automation.history.retention")}</small>
-          {shownHistory.length === 0 ? (
-            <p className="automation-empty">
-              {t(shownHistoryRule ? "automation.history.emptyFiltered" : "automation.history.empty")}
-            </p>
-          ) : (
-            <ul className="automation-history">
-              {shownHistory.slice(0, HISTORY_LIMIT).map((entry, index) => (
-                <HistoryRow
-                  key={`${entry.rule_id}:${entry.change}:${entry.session_id ?? "-"}:${entry.at_ms}:${index}`}
-                  entry={entry}
-                  rule={rulesById.get(entry.rule_id) ?? null}
-                  labelFor={labelFor}
-                />
-              ))}
-            </ul>
-          )}
           </details>
         </section>
       </div>
@@ -1007,7 +1020,32 @@ function AiConnectionPanel(props: {
   const [manualModel, setManualModel] = useState(false);
   /** 마지막으로 부른 (주소·키) — 같은 값으로 다시 부르지 않고, 늦게 온 옛 답은 버린다. */
   const modelsAsked = useRef<string | null>(null);
+  /** 지금 목록을 불러온(부르는 중인) 주소 — 다른 서버로 바꾸면 그 목록은 버린다. */
+  const modelsBase = useRef<string | null>(null);
+  /**
+   * 입력해 둔 키의 서버(origin): 키를 적을 때 주소 칸의 서버, 비어 있었으면 그 키를 처음
+   * 보낸 서버. 저절로 불러올 때는 이 서버에만 키를 보낸다 — OpenAI 키를 적고 다른 서버
+   * 프리셋을 눌렀다고 그 키가 그쪽으로 가지 않게. "모델 불러오기"를 직접 누르면 보낸다.
+   * (저장된 키는 데몬이 저장한 서버에만 보낸다.)
+   */
+  const keyOrigin = useRef<string | null>(null);
+  /** 키가 다른 서버 것이라 저절로 불러오지 않았다(안내를 보인다). */
+  const [keyHeld, setKeyHeld] = useState(false);
   const showForm = state.status === "ready" && (editing || config === null);
+
+  /** 모델 목록을 처음 상태로 — 늦게 오는 답도 버린다. */
+  const resetModels = () => {
+    modelsAsked.current = null;
+    modelsBase.current = null;
+    setModels({ status: "idle" });
+    setManualModel(false);
+  };
+
+  /** 주소를 바꿨다: 다른 서버면 옛 서버의 목록은 고를 거리가 아니다. */
+  const changeBaseUrl = (url: string) => {
+    setBaseUrl(url);
+    if (modelsBase.current !== null && originChanged(modelsBase.current, url)) resetModels();
+  };
 
   /**
    * 입력을 마칠 때 저절로 불러 본다 — 키가 아직 없으면(로컬 서버도, 저장된 키도 아니면)
@@ -1015,7 +1053,11 @@ function AiConnectionPanel(props: {
    */
   const autoLoadModels = (url: string, key: string, drop: boolean) => {
     const keyless = drop || isLoopbackUrl(url);
-    if (key.trim() === "" && !keyless && !config?.has_key) return;
+    const typed = !drop && key.trim() !== "";
+    if (!typed && !keyless && !config?.has_key) return;
+    const held = typed && keyOrigin.current !== null && urlOrigin(url) !== keyOrigin.current;
+    setKeyHeld(held);
+    if (held) return;
     void loadModels(url, key, drop);
   };
 
@@ -1028,6 +1070,10 @@ function AiConnectionPanel(props: {
     const asked = JSON.stringify([baseUrl, apiKey]);
     if (!force && modelsAsked.current === asked) return;
     modelsAsked.current = asked;
+    modelsBase.current = baseUrl;
+    // 입력한 키를 이 서버로 보냈다 — 이제 이 서버의 키다.
+    if (apiKey) keyOrigin.current = urlOrigin(baseUrl);
+    setKeyHeld(false);
     setModels({ status: "loading" });
     try {
       const result = await client.automationAiModels({ base_url: baseUrl, api_key: apiKey });
@@ -1058,9 +1104,9 @@ function AiConnectionPanel(props: {
     setDropKey(false);
     setNote(null);
     setEditing(true);
-    setModels({ status: "idle" });
-    setManualModel(false);
-    modelsAsked.current = null;
+    resetModels();
+    keyOrigin.current = null;
+    setKeyHeld(false);
     // 저장된 주소(와 키)로 바로 목록을 불러 둔다.
     if (config) void loadModels(config.base_url, "", false);
   };
@@ -1174,7 +1220,7 @@ function AiConnectionPanel(props: {
             placeholder={t("automation.ai.url.placeholder")}
             spellCheck={false}
             autoComplete="off"
-            onChange={(event) => setBaseUrl(event.target.value)}
+            onChange={(event) => changeBaseUrl(event.target.value)}
             onBlur={() => autoLoadModels(baseUrl, apiKey, dropKey)}
           />
           <div className="automation-presets" role="group" aria-label={t("automation.ai.url")}>
@@ -1183,7 +1229,7 @@ function AiConnectionPanel(props: {
                 key={label}
                 type="button"
                 onClick={() => {
-                  setBaseUrl(url);
+                  changeBaseUrl(url);
                   autoLoadModels(url, apiKey, dropKey);
                 }}
               >
@@ -1203,7 +1249,12 @@ function AiConnectionPanel(props: {
             disabled={dropKey}
             spellCheck={false}
             autoComplete="off"
-            onChange={(event) => setApiKey(event.target.value)}
+            onChange={(event) => {
+              setApiKey(event.target.value);
+              // 키를 적는 지금 주소 칸의 서버 몫이다(주소가 아직 없으면 처음 보내는 서버 몫).
+              keyOrigin.current = urlOrigin(baseUrl);
+              setKeyHeld(false);
+            }}
             onBlur={() => autoLoadModels(baseUrl, apiKey, dropKey)}
           />
           {config?.has_key && !dropKey && apiKey.trim() === "" && originChanged(config.base_url, baseUrl) ? (
@@ -1278,7 +1329,11 @@ function AiConnectionPanel(props: {
               {t("automation.ai.models.fromList")}
             </button>
           ) : null}
-          {models.status === "idle" ? <small className="automation-hint">{t("automation.ai.models.hint")}</small> : null}
+          {models.status === "idle" ? (
+            <small className="automation-hint" role={keyHeld ? "status" : undefined}>
+              {t(keyHeld ? "automation.ai.models.keyElsewhere" : "automation.ai.models.hint")}
+            </small>
+          ) : null}
           {models.status === "fail" ? (
             <small className="automation-hint automation-ai-models-fail" role="alert">
               {t("automation.ai.models.failed", { message: models.message })}
@@ -1713,15 +1768,17 @@ function HistoryRow(props: {
   );
 }
 
+/** 주소의 서버(scheme·host·port). 주소가 아니면 null. */
+function urlOrigin(raw: string): string | null {
+  try {
+    return new URL(raw.trim()).origin;
+  } catch {
+    return null;
+  }
+}
+
 /** 저장된 주소와 고친 주소의 서버(scheme·host·port)가 다른가 — 데몬은 그때 저장된 키를 지운다. */
 function originChanged(saved: string, edited: string): boolean {
-  const origin = (raw: string) => {
-    try {
-      return new URL(raw.trim()).origin;
-    } catch {
-      return null;
-    }
-  };
-  const next = origin(edited);
-  return next !== null && next !== origin(saved);
+  const next = urlOrigin(edited);
+  return next !== null && next !== urlOrigin(saved);
 }

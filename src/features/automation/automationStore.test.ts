@@ -212,4 +212,37 @@ describe("startAutomationSync", () => {
       stop();
     }
   });
+
+  it("창이 숨어 있으면 배경 조회를 쉬고, 다시 보이면 바로 맞춘다", async () => {
+    vi.useFakeTimers();
+    const listeners = new Map<string, () => void>();
+    const doc = {
+      hidden: true,
+      addEventListener: (type: string, listener: () => void) => listeners.set(type, listener),
+      removeEventListener: (type: string) => listeners.delete(type),
+    };
+    vi.stubGlobal("document", doc);
+    const h = harness(() => Promise.resolve({ rules: [{ rule_id: "r", status: "active" } as never], history: [] }));
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      vi.advanceTimersByTime(BACKGROUND_REFRESH_MS * 3);
+      expect(h.automationList).toHaveBeenCalledTimes(1);
+      // 숨어 있어도 이벤트로 온 변화는 읽는다.
+      h.emit({ change: "fired" });
+      await settle();
+      expect(h.automationList).toHaveBeenCalledTimes(2);
+
+      doc.hidden = false;
+      listeners.get("visibilitychange")?.();
+      await settle();
+      expect(h.automationList).toHaveBeenCalledTimes(3);
+      vi.advanceTimersByTime(BACKGROUND_REFRESH_MS);
+      expect(h.automationList).toHaveBeenCalledTimes(4);
+    } finally {
+      stop();
+      vi.unstubAllGlobals();
+    }
+    expect(listeners.has("visibilitychange")).toBe(false);
+  });
 });

@@ -155,15 +155,25 @@ export function startAutomationSync(client: DaemonClient): () => void {
     }
   });
   // 모든 터미널 규칙은 새 터미널을 틱에서 붙이고, 보류·감시 전환은 이벤트가 없다 —
-  // 살아 있는 규칙이 있을 때만 가끔 다시 읽어 배지를 맞춘다.
-  const timer = setInterval(() => {
+  // 살아 있는 규칙이 있을 때만 가끔 다시 읽어 배지를 맞춘다. 창이 숨어 있으면 배지를 볼
+  // 사람이 없으니 쉬고(이벤트로 오는 변화는 그대로 읽는다), 다시 보이면 바로 맞춘다.
+  const hidden = () => typeof document !== "undefined" && document.hidden;
+  const refreshLive = (): void => {
     const state = useAutomationStore.getState();
     if (state.unsupported || !state.rules.some(isLiveRule)) return;
     refresh();
+  };
+  const timer = setInterval(() => {
+    if (!hidden()) refreshLive();
   }, BACKGROUND_REFRESH_MS);
+  const onVisibility = (): void => {
+    if (!hidden()) refreshLive();
+  };
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
   return () => {
     stopped = true;
     subscription.dispose();
     clearInterval(timer);
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
   };
 }

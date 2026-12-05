@@ -156,6 +156,17 @@ function blur(el: Element | null): void {
   });
 }
 
+/** 최근 기록 펼치기(접혀 있으면 행을 그리지 않는다). */
+async function openHistory(el: HTMLElement): Promise<void> {
+  const details = el.querySelector<HTMLDetailsElement>(".automation-history-disclosure");
+  expect(details, "history disclosure").toBeTruthy();
+  act(() => {
+    details!.open = true;
+    details!.dispatchEvent(new Event("toggle"));
+  });
+  await flush();
+}
+
 function buttonByText(el: HTMLElement, text: string): HTMLButtonElement | undefined {
   return [...el.querySelectorAll("button")].find((button) => button.textContent?.trim() === text);
 }
@@ -351,6 +362,10 @@ describe("AutomationPage", () => {
     });
     const el = await render(client);
     const rows = () => [...el.querySelectorAll(".automation-history-row")];
+    // 접혀 있으면 기록 행을 그리지 않는다(개수만 보인다).
+    expect(rows()).toHaveLength(0);
+    expect(el.querySelector(".automation-history-disclosure > summary")?.textContent).toContain("3");
+    await openHistory(el);
     expect(rows()).toHaveLength(3);
     expect(rows()[0].querySelector(".automation-history-text code")?.textContent).toBe("build");
 
@@ -548,6 +563,45 @@ describe("AutomationPage", () => {
     });
   });
 
+  it("AI 연결: 한 서버에 넣은 키는 다른 서버 프리셋으로 저절로 보내지 않고, 옛 서버의 모델 목록도 버린다", async () => {
+    const client = fakeClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+
+    setValue(el.querySelector("#automation-ai-url"), "https://api.example.com/v1");
+    setValue(el.querySelector("#automation-ai-key"), "sk-example");
+    blur(el.querySelector("#automation-ai-key"));
+    await flush();
+    expect(client.automationAiModels).toHaveBeenCalledTimes(1);
+    expect(el.querySelector("select#automation-ai-model")).toBeTruthy();
+
+    // 다른 서버 프리셋: 그 키를 보내지 않고, 옛 서버의 목록 대신 안내를 보인다.
+    await click(buttonByText(el, "OpenRouter"));
+    expect(client.automationAiModels).toHaveBeenCalledTimes(1);
+    expect(el.querySelector("select#automation-ai-model")).toBeNull();
+    expect(el.textContent).toContain(t("automation.ai.models.keyElsewhere"));
+
+    // "모델 불러오기"를 직접 누르면 보낸다.
+    await click(buttonByText(el, t("automation.ai.models.load")));
+    expect(client.automationAiModels).toHaveBeenLastCalledWith({ base_url: "https://openrouter.ai/api/v1", api_key: "sk-example" });
+
+    // 주소를 손으로 다른 서버로 바꿔도 옛 목록은 사라진다.
+    expect(el.querySelector("select#automation-ai-model")).toBeTruthy();
+    setValue(el.querySelector("#automation-ai-url"), "https://api.other.example/v1");
+    expect(el.querySelector("select#automation-ai-model")).toBeNull();
+  });
+
+  it("AI 연결: 키를 먼저 넣고 프리셋을 고르면 그 서버에서 바로 불러온다", async () => {
+    const client = fakeClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+    setValue(el.querySelector("#automation-ai-key"), "sk-openai");
+    blur(el.querySelector("#automation-ai-key"));
+    await click(buttonByText(el, "OpenAI"));
+    expect(client.automationAiModels).toHaveBeenCalledWith({ base_url: "https://api.openai.com/v1", api_key: "sk-openai" });
+    expect(el.textContent).not.toContain(t("automation.ai.models.keyElsewhere"));
+  });
+
   it("AI 연결: 모델 목록을 못 불러오면 원인을 보이고 직접 입력하게 한다", async () => {
     const client = fakeClient();
     client.automationAiModels.mockResolvedValueOnce({ ok: false, models: [], message: "HTTP 404 Not Found" });
@@ -632,6 +686,7 @@ describe("AutomationPage", () => {
     );
     expect(el.querySelector(".automation-phase")?.textContent).toContain(t("automation.reason.ai-hold"));
     expect(el.querySelector(".automation-target-detail")?.textContent).toBe("the agent asks which database to use");
+    await openHistory(el);
     expect(el.querySelector(".automation-history-detail")?.textContent).toBe("HTTP 401 Unauthorized: bad key");
     await click(buttonByText(el, t("automation.list.resume")));
     expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-1", action: "resume" });

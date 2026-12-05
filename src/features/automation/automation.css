@@ -87,7 +87,9 @@
   line-height: 1.5;
 }
 
-.automation-basic-field {
+/* 두 클래스로 묶는다: 아래 .automation-field(padding:0·border:none)가 같은 명시도로
+   나중에 와서, 한 클래스만 쓰면 카드의 여백·테두리가 지워지고 배경만 남는다. */
+.automation-field.automation-basic-field {
   padding: 14px;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -95,7 +97,7 @@
   gap: 10px;
 }
 
-.automation-basic-field legend {
+.automation-field.automation-basic-field legend {
   padding: 0 5px;
 }
 
@@ -223,7 +225,9 @@
   margin-top: 18px;
 }
 
-.automation-side h2:first-of-type {
+/* 맨 위 "규칙" 제목만 붙인다. h2:first-of-type은 부모마다 따져서 섹션 바로 아래 첫 h2인
+   "예약(한 번)"까지 붙여 버린다. */
+.automation-side-heading h2 {
   margin-top: 0;
 }
 
@@ -319,6 +323,18 @@
   color: var(--fg-muted);
   font-size: 11px;
   line-height: 1.45;
+}
+
+/* 설명 문장은 한국어 어절 단위로 줄을 바꾼다("돌립니/다." 같은 음절 끊김 방지) —
+   종료·정보 대화상자(workbench.css)와 같은 규칙. 긴 경로·URL은 anywhere로 넘친다. */
+.automation-header p,
+.automation-form-heading p,
+.automation-ai-intro p,
+.automation-safety-summary,
+.automation-hint,
+.automation-empty {
+  word-break: keep-all;
+  overflow-wrap: anywhere;
 }
 
 /* 라디오 묶음을 칩 줄로: 고른 칩만 강조. 라디오 자체는 접근성을 위해 남기고 숨긴다. */

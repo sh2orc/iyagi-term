@@ -469,6 +469,8 @@ describe("AutomationPage", () => {
     expect(client.automationAiGet).toHaveBeenCalledTimes(1);
     expect(el.querySelector<HTMLInputElement>('input[name="automation-text-mode"][value="ai"]')?.checked).toBe(true);
     expect(el.querySelector("#automation-text")).toBeNull();
+    // 이미 고른 길(AI가 작성)을 맨 위에 다시 권하지 않는다.
+    expect(el.querySelector(".automation-ai-intro")).toBeNull();
     // 맨 셸에 글이 들어가지 않게 AI CLI가 돌 때만, 횟수 상한은 안전한 기본값으로.
     expect(el.querySelector<HTMLInputElement>('input[name="automation-agents"][value="anyAi"]')?.checked).toBe(true);
     expect(el.querySelector<HTMLInputElement>("#automation-max")?.value).toBe("20");
@@ -477,6 +479,10 @@ describe("AutomationPage", () => {
     setValue(el.querySelector("#automation-goal"), "Finish the CSV importer");
     await click(el.querySelector('button[type="submit"]'));
     expect(el.querySelector(".automation-error")?.textContent).toBe(t("automation.error.aiConnection"));
+    // 막힌 이유는 늘 보이는 만들기 버튼 옆에 뜬다(폼 위쪽에 묻히지 않게).
+    expect(el.querySelector(".automation-form-actions .automation-error")?.textContent).toBe(
+      t("automation.error.aiConnection"),
+    );
     expect(client.automationCreate).not.toHaveBeenCalled();
 
     // 연결: 잘못된 주소는 보내기 전에 막고, 저장하면 곧바로 불러 본다.

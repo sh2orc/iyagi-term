@@ -57,10 +57,12 @@
   color: var(--warn);
 }
 
-/* 폼은 고정 폭 기둥, 목록은 나머지 — 각자 스크롤한다. 좁은 창에서는 위아래로 쌓는다. */
+/* 폼과 목록이 창을 나눠 쓴다(폼이 조금 더 넓게) — 각자 스크롤한다. 폼을 좁은 기둥에 묶어
+   두면 넓은 창에서도 오른쪽은 비고 폼만 길어져 만들기까지 스크롤해야 했다. 좁은 창에서는
+   위아래로 쌓는다. */
 .automation-body {
   display: grid;
-  grid-template-columns: minmax(380px, 520px) minmax(0, 1fr);
+  grid-template-columns: minmax(440px, 1.35fr) minmax(340px, 1fr);
   flex: 1;
   min-height: 0;
 }
@@ -72,12 +74,28 @@
   padding: 20px 26px 28px;
 }
 
+/* 아래 여백은 붙어 있는 만들기 줄(.automation-form-actions)이 맡는다. */
 .automation-form {
+  container: automation-form / inline-size;
   display: flex;
   flex-direction: column;
   gap: 18px;
+  padding-bottom: 0;
   border-right: 1px solid var(--border);
   background: var(--bg-panel);
+}
+
+/* 대상·언제: 폼이 넓으면 나란히(높이를 맞춘 카드 둘), 좁으면 위아래로. */
+.automation-form-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+}
+
+@container automation-form (min-width: 640px) {
+  .automation-form-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .automation-form-heading p {
@@ -181,20 +199,31 @@
   margin-top: 4px;
 }
 
+/* 글과 버튼을 한 줄에(좁으면 버튼이 아래로). */
 .automation-ai-intro {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
   padding: 12px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
 }
 
+.automation-ai-intro > div {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
 .automation-ai-intro p {
-  margin: 6px 0 10px;
+  margin: 6px 0 0;
   color: var(--fg-muted);
   line-height: 1.5;
 }
 
 .automation-ai-intro button {
+  flex: none;
   padding: 7px 10px;
 }
 
@@ -204,8 +233,11 @@
     overflow: auto;
   }
 
+  /* 쌓으면 바깥(.automation-body)이 스크롤한다 — 기둥은 내용 높이대로. min-height: 0을
+     그대로 두면 두 줄이 창 높이에 맞춰 눌려 폼이 아래 목록 위로 넘쳐 겹친다. */
   .automation-form,
   .automation-side {
+    min-height: auto;
     overflow: visible;
   }
 
@@ -488,10 +520,33 @@
   font-size: 12px;
 }
 
+/* 만들기·저장 줄은 폼 아래에 붙어 늘 보인다(폼이 짧으면 맨 아래로 내려간다). 그 위로
+   폼이 스크롤되어 지나간다는 것을 옅은 그림자로 보인다. */
 .automation-form-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
   display: flex;
-  justify-content: flex-end;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: auto -26px 0;
+  padding: 12px 26px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-panel);
+  box-shadow: 0 -8px 12px -12px rgba(0, 0, 0, 0.35);
+}
+
+.automation-form-actions .automation-error {
+  flex: 1 1 220px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.automation-form-buttons {
+  display: flex;
   gap: 8px;
+  margin-left: auto;
 }
 
 .automation-form-actions button {
@@ -879,6 +934,7 @@
 
 /* AI 연결: 폼 안의 작은 상자(데몬에 하나 — 모든 "AI가 작성" 규칙이 쓴다). */
 .automation-ai {
+  container: automation-ai / inline-size;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -886,6 +942,26 @@
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 6px;
+}
+
+/* 주소(와 빠른 선택)·키: 상자가 넓으면 나란히. */
+.automation-ai-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px 14px;
+}
+
+.automation-ai-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+@container automation-ai (min-width: 560px) {
+  .automation-ai-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .automation-ai-head {

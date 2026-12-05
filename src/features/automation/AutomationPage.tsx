@@ -479,10 +479,13 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
             <p>{t("automation.form.guide")}</p>
           </div>
 
-          {!editing ? (
+          {/* AI가 쓰기를 이미 골랐으면 같은 길을 한 번 더 보이지 않는다. */}
+          {!editing && !wantsAi ? (
             <div className="automation-ai-intro">
-              <strong>{t("automation.form.aiIntro.title")}</strong>
-              <p>{t("automation.form.aiIntro.description")}</p>
+              <div>
+                <strong>{t("automation.form.aiIntro.title")}</strong>
+                <p>{t("automation.form.aiIntro.description")}</p>
+              </div>
               <button
                 type="button"
                 onClick={() => {
@@ -496,123 +499,126 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
             </div>
           ) : null}
 
-          <fieldset className="automation-field automation-basic-field">
-            <legend><span className="automation-section-number" aria-hidden="true">1</span>{t("automation.form.target")}</legend>
-            <div className="automation-segmented">
-              {(["sessions", "all"] as const).map((kind) => (
-                <label key={kind} className={form.targetKind === kind ? "selected" : undefined}>
-                  <input
-                    type="radio"
-                    name="automation-target"
-                    value={kind}
-                    checked={form.targetKind === kind}
-                    onChange={() => update({ targetKind: kind })}
-                  />
-                  {t(`automation.form.target.${kind}`)}
-                </label>
-              ))}
-            </div>
-            {form.targetKind === "all" ? (
-              <small className="automation-hint">{t("automation.form.target.allHint")}</small>
-            ) : (
-              <TerminalPicker
-                live={live}
-                selected={form.sessionIds}
-                homeDir={homeDir}
-                onChange={(sessionIds) => update({ sessionIds })}
-              />
-            )}
-          </fieldset>
+          {/* 대상·언제는 폼이 넓으면 나란히 둔다(.automation-form-row). */}
+          <div className="automation-form-row">
+            <fieldset className="automation-field automation-basic-field">
+              <legend><span className="automation-section-number" aria-hidden="true">1</span>{t("automation.form.target")}</legend>
+              <div className="automation-segmented">
+                {(["sessions", "all"] as const).map((kind) => (
+                  <label key={kind} className={form.targetKind === kind ? "selected" : undefined}>
+                    <input
+                      type="radio"
+                      name="automation-target"
+                      value={kind}
+                      checked={form.targetKind === kind}
+                      onChange={() => update({ targetKind: kind })}
+                    />
+                    {t(`automation.form.target.${kind}`)}
+                  </label>
+                ))}
+              </div>
+              {form.targetKind === "all" ? (
+                <small className="automation-hint">{t("automation.form.target.allHint")}</small>
+              ) : (
+                <TerminalPicker
+                  live={live}
+                  selected={form.sessionIds}
+                  homeDir={homeDir}
+                  onChange={(sessionIds) => update({ sessionIds })}
+                />
+              )}
+            </fieldset>
 
-          <fieldset className="automation-field automation-basic-field">
-            <legend><span className="automation-section-number" aria-hidden="true">2</span>{t("automation.form.trigger")}</legend>
-            <div className="automation-segmented">
-              {TRIGGER_CHOICES.map((kind) => (
-                <label
-                  key={kind}
-                  className={form.trigger === kind ? "selected" : undefined}
-                  aria-disabled={kind === "once" && editing ? true : undefined}
-                >
-                  <input
-                    type="radio"
-                    name="automation-trigger"
-                    value={kind}
-                    checked={form.trigger === kind}
-                    // 규칙을 예약으로 바꿀 수는 없다 — 예약은 새로 만든다.
-                    disabled={kind === "once" && editing}
-                    onChange={() => update({ trigger: kind })}
-                  />
-                  {t(`automation.form.trigger.${kind}`)}
-                </label>
-              ))}
-            </div>
-            {form.trigger === "agent_done" ? (
-              <small className="automation-hint">{t("automation.form.agentDone.hint")}</small>
-            ) : null}
-            {form.trigger === "every" ? (
-              <DurationInput
-                id="automation-every"
-                label={t("automation.form.every.label")}
-                value={form.everyValue}
-                unit={form.everyUnit}
-                onValue={(everyValue) => update({ everyValue })}
-                onUnit={(everyUnit) => update({ everyUnit })}
-              />
-            ) : null}
-            {form.trigger === "idle" ? (
-              <>
+            <fieldset className="automation-field automation-basic-field">
+              <legend><span className="automation-section-number" aria-hidden="true">2</span>{t("automation.form.trigger")}</legend>
+              <div className="automation-segmented">
+                {TRIGGER_CHOICES.map((kind) => (
+                  <label
+                    key={kind}
+                    className={form.trigger === kind ? "selected" : undefined}
+                    aria-disabled={kind === "once" && editing ? true : undefined}
+                  >
+                    <input
+                      type="radio"
+                      name="automation-trigger"
+                      value={kind}
+                      checked={form.trigger === kind}
+                      // 규칙을 예약으로 바꿀 수는 없다 — 예약은 새로 만든다.
+                      disabled={kind === "once" && editing}
+                      onChange={() => update({ trigger: kind })}
+                    />
+                    {t(`automation.form.trigger.${kind}`)}
+                  </label>
+                ))}
+              </div>
+              {form.trigger === "agent_done" ? (
+                <small className="automation-hint">{t("automation.form.agentDone.hint")}</small>
+              ) : null}
+              {form.trigger === "every" ? (
                 <DurationInput
-                  id="automation-idle"
-                  label={t("automation.form.idle.label")}
-                  value={form.idleValue}
-                  unit={form.idleUnit}
-                  onValue={(idleValue) => update({ idleValue })}
-                  onUnit={(idleUnit) => update({ idleUnit })}
+                  id="automation-every"
+                  label={t("automation.form.every.label")}
+                  value={form.everyValue}
+                  unit={form.everyUnit}
+                  onValue={(everyValue) => update({ everyValue })}
+                  onUnit={(everyUnit) => update({ everyUnit })}
                 />
-                <small className="automation-hint">{t("automation.form.idle.hint")}</small>
-              </>
-            ) : null}
-            {form.trigger === "output" ? (
-              <>
-                <label className="automation-inline" htmlFor="automation-phrase">
-                  {t("automation.form.output.label")}
-                </label>
-                <input
-                  id="automation-phrase"
-                  value={form.phrase}
-                  maxLength={AUTOMATION_LIMITS.PHRASE_MAX_BYTES}
-                  placeholder={t("automation.form.output.placeholder")}
-                  onChange={(event) => update({ phrase: event.target.value })}
-                />
-                <small className="automation-hint">{t("automation.form.output.hint")}</small>
-              </>
-            ) : null}
-            {isOnce ? (
-              <>
-                <label className="automation-inline" htmlFor="automation-once">
-                  {t("automation.form.once.label")}
-                </label>
-                <input
-                  id="automation-once"
-                  type="datetime-local"
-                  value={form.onceAt}
-                  onChange={(event) => update({ onceAt: event.target.value })}
-                />
-                <div className="automation-presets" role="group" aria-label={t("automation.form.once.label")}>
-                  {ONCE_QUICK.map(([key, offset]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => update({ onceAt: toLocalInputValue(Date.now() + offset) })}
-                    >
-                      {t(key)}
-                    </button>
-                  ))}
-                </div>
-                <small className="automation-hint">{t("automation.form.once.hint")}</small>
-              </>
-            ) : null}
-          </fieldset>
+              ) : null}
+              {form.trigger === "idle" ? (
+                <>
+                  <DurationInput
+                    id="automation-idle"
+                    label={t("automation.form.idle.label")}
+                    value={form.idleValue}
+                    unit={form.idleUnit}
+                    onValue={(idleValue) => update({ idleValue })}
+                    onUnit={(idleUnit) => update({ idleUnit })}
+                  />
+                  <small className="automation-hint">{t("automation.form.idle.hint")}</small>
+                </>
+              ) : null}
+              {form.trigger === "output" ? (
+                <>
+                  <label className="automation-inline" htmlFor="automation-phrase">
+                    {t("automation.form.output.label")}
+                  </label>
+                  <input
+                    id="automation-phrase"
+                    value={form.phrase}
+                    maxLength={AUTOMATION_LIMITS.PHRASE_MAX_BYTES}
+                    placeholder={t("automation.form.output.placeholder")}
+                    onChange={(event) => update({ phrase: event.target.value })}
+                  />
+                  <small className="automation-hint">{t("automation.form.output.hint")}</small>
+                </>
+              ) : null}
+              {isOnce ? (
+                <>
+                  <label className="automation-inline" htmlFor="automation-once">
+                    {t("automation.form.once.label")}
+                  </label>
+                  <input
+                    id="automation-once"
+                    type="datetime-local"
+                    value={form.onceAt}
+                    onChange={(event) => update({ onceAt: event.target.value })}
+                  />
+                  <div className="automation-presets" role="group" aria-label={t("automation.form.once.label")}>
+                    {ONCE_QUICK.map(([key, offset]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => update({ onceAt: toLocalInputValue(Date.now() + offset) })}
+                      >
+                        {t(key)}
+                      </button>
+                    ))}
+                  </div>
+                  <small className="automation-hint">{t("automation.form.once.hint")}</small>
+                </>
+              ) : null}
+            </fieldset>
+          </div>
 
           <fieldset className="automation-field automation-basic-field">
             <legend><span className="automation-section-number" aria-hidden="true">3</span>{t("automation.form.textMode")}</legend>
@@ -699,11 +705,6 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
           <p className="automation-safety-summary">{t("automation.form.safetySummary")}</p>
           {wantsAi && form.maxFires.trim() ? (
             <p className="automation-safety-summary">{t("automation.form.aiLimitSummary", { n: form.maxFires })}</p>
-          ) : null}
-          {error ? (
-            <p className="automation-error" role="alert">
-              {error}
-            </p>
           ) : null}
           {isOnce ? null : (
             <details className="automation-advanced" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
@@ -868,15 +869,24 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
 
           {isOnce ? <p className="automation-always-on">{t("automation.form.alwaysOn")}</p> : null}
 
+          {/* 폼 아래에 붙어 늘 보이는 만들기·저장 — 폼이 길어도 스크롤하지 않고 누르고, 막힌
+              이유도 버튼 옆에서 본다. */}
           <div className="automation-form-actions">
-            {editing ? (
-              <button type="button" onClick={resetForm}>
-                {t("automation.form.cancel")}
-              </button>
+            {error ? (
+              <p className="automation-error" role="alert">
+                {error}
+              </p>
             ) : null}
-            <button type="submit" className="primary" disabled={busy || !client || unsupported}>
-              {editing ? t("automation.form.save") : t("automation.form.create")}
-            </button>
+            <div className="automation-form-buttons">
+              {editing ? (
+                <button type="button" onClick={resetForm}>
+                  {t("automation.form.cancel")}
+                </button>
+              ) : null}
+              <button type="submit" className="primary" disabled={busy || !client || unsupported}>
+                {editing ? t("automation.form.save") : t("automation.form.create")}
+              </button>
+            </div>
           </div>
         </form>
 
@@ -1210,69 +1220,76 @@ function AiConnectionPanel(props: {
       {showForm ? (
         <>
           {config === null ? <small className="automation-hint">{t("automation.ai.needed")}</small> : null}
-          <label className="automation-label" htmlFor="automation-ai-url">
-            {t("automation.ai.url")}
-          </label>
-          <input
-            id="automation-ai-url"
-            value={baseUrl}
-            maxLength={AUTOMATION_LIMITS.AI_URL_MAX_BYTES}
-            placeholder={t("automation.ai.url.placeholder")}
-            spellCheck={false}
-            autoComplete="off"
-            onChange={(event) => changeBaseUrl(event.target.value)}
-            onBlur={() => autoLoadModels(baseUrl, apiKey, dropKey)}
-          />
-          <div className="automation-presets" role="group" aria-label={t("automation.ai.url")}>
-            {AI_URL_PRESETS.map(([label, url]) => (
-              <button
-                key={label}
-                type="button"
-                onClick={() => {
-                  changeBaseUrl(url);
-                  autoLoadModels(url, apiKey, dropKey);
-                }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          <label className="automation-label" htmlFor="automation-ai-key">
-            {t("automation.ai.key")}
-          </label>
-          <input
-            id="automation-ai-key"
-            type="password"
-            value={apiKey}
-            maxLength={AUTOMATION_LIMITS.AI_KEY_MAX_BYTES}
-            placeholder={t(config?.has_key ? "automation.ai.key.keep" : "automation.ai.key.placeholder")}
-            disabled={dropKey}
-            spellCheck={false}
-            autoComplete="off"
-            onChange={(event) => {
-              setApiKey(event.target.value);
-              // 키를 적는 지금 주소 칸의 서버 몫이다(주소가 아직 없으면 처음 보내는 서버 몫).
-              keyOrigin.current = urlOrigin(baseUrl);
-              setKeyHeld(false);
-            }}
-            onBlur={() => autoLoadModels(baseUrl, apiKey, dropKey)}
-          />
-          {config?.has_key && !dropKey && apiKey.trim() === "" && originChanged(config.base_url, baseUrl) ? (
-            <small className="automation-hint">{t("automation.ai.key.moved")}</small>
-          ) : null}
-          {config?.has_key ? (
-            <label className="automation-check">
+          {/* 주소·키는 상자가 넓으면 나란히 둔다. */}
+          <div className="automation-ai-fields">
+            <div className="automation-ai-field">
+              <label className="automation-label" htmlFor="automation-ai-url">
+                {t("automation.ai.url")}
+              </label>
               <input
-                type="checkbox"
-                checked={dropKey}
-                onChange={(event) => {
-                  setDropKey(event.target.checked);
-                  autoLoadModels(baseUrl, apiKey, event.target.checked);
-                }}
+                id="automation-ai-url"
+                value={baseUrl}
+                maxLength={AUTOMATION_LIMITS.AI_URL_MAX_BYTES}
+                placeholder={t("automation.ai.url.placeholder")}
+                spellCheck={false}
+                autoComplete="off"
+                onChange={(event) => changeBaseUrl(event.target.value)}
+                onBlur={() => autoLoadModels(baseUrl, apiKey, dropKey)}
               />
-              {t("automation.ai.key.drop")}
-            </label>
-          ) : null}
+              <div className="automation-presets" role="group" aria-label={t("automation.ai.url")}>
+                {AI_URL_PRESETS.map(([label, url]) => (
+                  <button
+                    key={label}
+                    type="button"
+                    onClick={() => {
+                      changeBaseUrl(url);
+                      autoLoadModels(url, apiKey, dropKey);
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="automation-ai-field">
+              <label className="automation-label" htmlFor="automation-ai-key">
+                {t("automation.ai.key")}
+              </label>
+              <input
+                id="automation-ai-key"
+                type="password"
+                value={apiKey}
+                maxLength={AUTOMATION_LIMITS.AI_KEY_MAX_BYTES}
+                placeholder={t(config?.has_key ? "automation.ai.key.keep" : "automation.ai.key.placeholder")}
+                disabled={dropKey}
+                spellCheck={false}
+                autoComplete="off"
+                onChange={(event) => {
+                  setApiKey(event.target.value);
+                  // 키를 적는 지금 주소 칸의 서버 몫이다(주소가 아직 없으면 처음 보내는 서버 몫).
+                  keyOrigin.current = urlOrigin(baseUrl);
+                  setKeyHeld(false);
+                }}
+                onBlur={() => autoLoadModels(baseUrl, apiKey, dropKey)}
+              />
+              {config?.has_key && !dropKey && apiKey.trim() === "" && originChanged(config.base_url, baseUrl) ? (
+                <small className="automation-hint">{t("automation.ai.key.moved")}</small>
+              ) : null}
+              {config?.has_key ? (
+                <label className="automation-check">
+                  <input
+                    type="checkbox"
+                    checked={dropKey}
+                    onChange={(event) => {
+                      setDropKey(event.target.checked);
+                      autoLoadModels(baseUrl, apiKey, event.target.checked);
+                    }}
+                  />
+                  {t("automation.ai.key.drop")}
+                </label>
+              ) : null}
+            </div>
+          </div>
           <div className="automation-ai-model-head">
             <label className="automation-label" htmlFor="automation-ai-model">
               {t("automation.ai.model")}

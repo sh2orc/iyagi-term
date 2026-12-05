@@ -39,6 +39,9 @@ pub(crate) struct TargetClock {
     /// 터미널에 쓰지 못한 보냄이 이어진 수(닿으면 0으로)와 그 마지막 시도.
     pub fail_streak: u32,
     pub last_failed: Option<u64>,
+    /// 직접 입력이 한동안 없어 저절로 다시 돌린 시각. 재개는 `last_fired`를 잊으므로,
+    /// 그 뒤의 직접 입력은 이 시각과 견줘 다시 멈춘다 — 사람이 누른 재개는 비운다.
+    pub resumed_at: Option<u64>,
 }
 
 /// 세션의 시계.
@@ -281,9 +284,14 @@ pub(crate) fn user_took_over(
     t: &TargetClock,
     s: &SessionClock,
 ) -> bool {
+    // 마지막 보냄, 또는 그 뒤 저절로 재개했으면 재개한 때부터의 입력만 넘겨받은 것이다.
+    let since = match (t.last_fired, t.resumed_at) {
+        (Some(fired), Some(resumed)) => Some(fired.max(resumed)),
+        (fired, resumed) => fired.or(resumed),
+    };
     pause_on_user_input
         && fires > 0
-        && matches!((s.last_takeover_input, t.last_fired), (Some(input), Some(fired)) if input > fired)
+        && matches!((s.last_takeover_input, since), (Some(input), Some(since)) if input > since)
 }
 
 #[cfg(test)]

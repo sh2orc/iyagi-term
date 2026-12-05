@@ -410,6 +410,9 @@ impl TargetRt {
         self.clock.measured_fire = None;
         self.clock.fail_streak = 0;
         self.clock.last_failed = None;
+        // 사람이 누른 재개는 다음 보냄 뒤의 입력만 다시 멈춘다(저절로 재개한 경우는
+        // `resume_after_quiet_input`이 다시 적는다).
+        self.clock.resumed_at = None;
         // 진행 없음도 처음부터 — 사람이 손본 뒤 다시 돌린 것이다.
         self.tree_fingerprint = None;
         self.stalls = 0;
@@ -1022,6 +1025,9 @@ fn resume_after_quiet_input(spec: &AutomationSpec, t: &mut TargetRt, f: &WatchFa
         return;
     }
     t.rearm(now, &spec.trigger);
+    // 사람이 재개를 누른 것이 아니다 — 돌아와 다시 치면 다음 보냄을 기다리지 않고 다시
+    // 멈춘다(멈추게 한 지난 입력은 이 시각보다 앞이라 세지 않는다).
+    t.clock.resumed_at = Some(now);
 }
 
 fn step_target(
@@ -2597,6 +2603,21 @@ mod tests {
         assert_ne!(rt.targets[0].phase, AutomationTargetPhase::Paused);
         assert_eq!(rt.targets[0].reason.filter(|r| *r == "user-input"), None);
         step_rule(&mut rt, &live, &facts, 110_500, &mut out);
+        assert_ne!(rt.targets[0].phase, AutomationTargetPhase::Paused);
+        // 저절로 재개한 뒤 사람이 돌아와 다시 치면, 규칙이 아직 다시 보내지 않았어도 멈춘다.
+        let mut out = Outbox::default();
+        facts.insert(id.clone(), typed(120_000));
+        step_rule(&mut rt, &live, &facts, 120_500, &mut out);
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Paused);
+        assert_eq!(rt.targets[0].reason, Some("user-input"));
+        assert!(out
+            .events
+            .iter()
+            .any(|e| e.change == AutomationChange::Paused));
+        // 사람이 누른 재개는 예전처럼 다음 보냄 뒤의 입력만 다시 멈춘다.
+        rt.targets[0].rearm(130_000, &rt.rule.spec.trigger);
+        facts.insert(id.clone(), typed(131_000));
+        step_rule(&mut rt, &live, &facts, 131_500, &mut out);
         assert_ne!(rt.targets[0].phase, AutomationTargetPhase::Paused);
     }
 

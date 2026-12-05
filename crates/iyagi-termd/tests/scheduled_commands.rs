@@ -263,7 +263,7 @@ fn pages_cover_large_commands_and_validate_cursor_scope() {
     let legacy = control
         .request("schedule.list", json!({}))
         .expect("legacy params");
-    assert!(legacy["items"].as_array().unwrap().len() > 0);
+    assert!(!legacy["items"].as_array().unwrap().is_empty());
     assert_eq!(legacy["pagination_supported"], true);
 }
 

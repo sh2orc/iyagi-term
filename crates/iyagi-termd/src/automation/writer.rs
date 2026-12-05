@@ -917,7 +917,10 @@ fn read_body(
         .read_to_end(&mut body)
         .map_err(|error| scrub(format!("reading the answer failed: {}", root_cause(&error))))?;
     if body.len() as u64 > max {
-        return Err(format!("the API answer exceeds {} MiB", max / (1024 * 1024)));
+        return Err(format!(
+            "the API answer exceeds {} MiB",
+            max / (1024 * 1024)
+        ));
     }
     if !status.is_success() {
         return Err(scrub(format!("HTTP {status}: {}", api_error(&body))));
@@ -1490,7 +1493,10 @@ Tests:  12 passed
         assert_eq!(models, vec!["gpt-a".to_string(), "gpt-b".to_string()]);
         let request = server.join().unwrap();
         assert!(request.starts_with("GET /v1/models "), "{request}");
-        assert!(request.contains("authorization: Bearer sk-secret") || request.contains("Authorization: Bearer sk-secret"));
+        assert!(
+            request.contains("authorization: Bearer sk-secret")
+                || request.contains("Authorization: Bearer sk-secret")
+        );
     }
 
     #[test]
@@ -1511,7 +1517,10 @@ Tests:  12 passed
             model_ids(&json!({"models":[{"name":"llama3"},{"model":"qwen"}]})),
             vec!["llama3".to_string(), "qwen".to_string()]
         );
-        assert_eq!(model_ids(&json!(["b", "a"])), vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(
+            model_ids(&json!(["b", "a"])),
+            vec!["a".to_string(), "b".to_string()]
+        );
         assert!(model_ids(&json!({"data":"nope"})).is_empty());
     }
 }

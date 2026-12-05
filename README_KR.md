@@ -26,11 +26,11 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.21](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.21)** (2026-12-05) —
-자동 입력의 AI 연결이 모델 목록을 드롭다운으로 보여 주고, 직접 입력해서 멈춘 터미널이 입력을
-멈추면 다시 시작합니다. macOS 전용이며 Windows는
+**최신: [0.1.22](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.22)** (2026-12-05) —
+Claude가 백그라운드 셸을 띄워 둔 채 응답을 끝내도 자동 입력의 "응답이 끝나면"이 멈추지 않고, 규칙이
+왜 기다리는지 목록에 보입니다. macOS 전용이며 Windows는
 [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20)을 사용하세요.
-[새로운 점](#0121의-새로운-점)을 참고하세요.
+[새로운 점](#0122의-새로운-점)을 참고하세요.
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -43,17 +43,17 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.21_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.21/IYAGI.Term_0.1.21_aarch64.dmg) | 18 MB | `e855742dd6482d3323c493ca270f6c7b80f4afc790648b3e98146d43128b60dd` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.22_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.22/IYAGI.Term_0.1.22_aarch64.dmg) | 18 MB | `569e9c40fbf751db5309fce682e91d55f762978cfc3a805ce511f8d01c0a3867` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.20_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64-setup.exe) | 12 MB | `d6649858489d60737e84c8c1d1548b5a3c1a2c1f8f5a38a4bfee544984235f53` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.20_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64_en-US.msi) | 16 MB | `6addc32eae800ae8eed553fb52dac2b49d7bae39d59273cbfbec49ca74cf99f0` |
 
-0.1.21의 Windows 설치 파일은 아직 빌드하지 않아 위 Windows 버튼과 행은 0.1.20을 가리킵니다.
+0.1.22의 Windows 설치 파일은 아직 빌드하지 않아 위 Windows 버튼과 행은 0.1.20을 가리킵니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.21_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.22_aarch64.dmg
 ```
 
 ```powershell
@@ -104,6 +104,16 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 있습니다. 0.1.2까지는 DMG를 저장소의 `releases/`에 커밋했지만, 이제는 릴리스 첨부 파일로만
 배포합니다.
 </details>
+
+## 0.1.22의 새로운 점
+
+- **자동 입력: 백그라운드 셸에 멈추지 않음.** Claude가 백그라운드 셸(개발 서버·감시 등)을 띄워 둔 채
+  응답을 끝내도 "응답이 끝나면" 규칙이 그 셸이 끝나기를 기다리지 않고 보냅니다.
+- **자동 입력: 기다리는 까닭 표시.** 에이전트가 아직 작업 중이라고 알리는 동안(중간 보고 뒤
+  백그라운드 에이전트가 도는 경우 등) 규칙 목록에 "AI CLI가 작업 중입니다"가 보입니다.
+- **자동 입력 수정.** 저절로 재개한 뒤 직접 입력하면 다시 멈추고, 입력한 API 키는 그 서버에만
+  보내며, 화면 배치 몇 가지를 고쳤습니다.
+- **업그레이드.** 설정 › 일반에서 데몬을 재시작하세요. 전체 노트: [RELEASE.md](RELEASE.md).
 
 ## 0.1.21의 새로운 점
 
@@ -560,7 +570,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.21**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.22**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 

@@ -5,6 +5,51 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md).
 
+## 0.1.22 — 2026-12-05
+
+Auto input no longer stalls when Claude leaves a shell running in the background, the rule list
+says why a rule is still waiting, and a few fixes to 0.1.21's auto input.
+
+### Auto input
+
+- **"When the response finishes" no longer waits on a background shell.** When Claude Code ends
+  its turn while a shell it started in the background (a dev server, a watcher) is still running,
+  it reports `shell` instead of `idle`. The daemon took that as "still working", so the rule never
+  sent, and other triggers stayed on hold, for as long as that shell lived. It now counts as
+  waiting at the prompt.
+- **The rule list says why it is waiting.** While a "when the response finishes" rule waits and
+  the AI CLI still reports that it is working, the list shows "the AI CLI is working" instead of
+  only "watching". This is the case when Claude prints an interim report while its background
+  agents are still running: it picks up again by itself when they finish, so the rule waits.
+- **Typing after an automatic resume pauses again.** A terminal that resumed on its own after your
+  input went quiet now pauses again as soon as you type there, instead of only after the rule's
+  next send. A Resume pressed by hand keeps the old behavior.
+- **A typed API key stays with its server.** A key you typed is sent automatically only to the
+  server you typed it for: picking another preset no longer sends it there (Load models still
+  does), and the previous server's model list is cleared when the server changes.
+- **Page fixes.** Step cards keep their padding and border, the one-time schedule heading gets its
+  spacing back, Korean help text wraps by word, recent history rows are drawn only while that
+  section is open, and the list stops refreshing in the background while the window is hidden.
+
+### Terminal
+
+- **Lighter title updates on replay.** Spinner titles (OSC 0/2) are stored once per parse slice
+  for each pane, so replaying a journal full of spinner frames no longer wakes every subscriber
+  for each frame. The live spinner animates as before.
+
+### Upgrading
+
+- The auto input changes are in the daemon. When Settings › General offers a restart for the
+  0.1.21 daemon, press **Restart**. Restarting ends open terminals; agent conversations can be
+  resumed from each pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- macOS only. Windows installers for 0.1.22 have not been built yet; Windows stays on
+  [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20).
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.22_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.22/IYAGI.Term_0.1.22_aarch64.dmg) | `569e9c40fbf751db5309fce682e91d55f762978cfc3a805ce511f8d01c0a3867` |
+
 ## 0.1.21 — 2026-12-05
 
 Auto input gets two conveniences: the AI connection lists the models you can pick, and a terminal

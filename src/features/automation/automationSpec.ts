@@ -283,6 +283,10 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "ai-hold":
     case "ai-done":
     case "ai-not-configured":
+    case "ai-rate-limited":
+    case "ai-auth":
+    case "ai-rejected":
+    case "ai-reconnected":
       return t(`automation.reason.${reason}`);
     default:
       return reason;

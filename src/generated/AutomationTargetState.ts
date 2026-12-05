@@ -18,7 +18,7 @@ next_fire_at_ms?: number | null,
  * held·paused·done의 이유(`approval-pending`·`secret-prompt`·
  * `unsent-input`·`user-typing`·`agent-missing`·`guard-suspended`·
  * `user-input`·`stop-phrase`·`max-fires`·`session-exited`·`ai-done`·`ai-hold`·
- * `ai-error` …).
+ * `ai-error`·`ai-rate-limited`·`ai-auth`·`ai-rejected` …).
  */
 reason_code?: string | null, 
 /**

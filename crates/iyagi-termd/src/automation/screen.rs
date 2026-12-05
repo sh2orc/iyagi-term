@@ -356,7 +356,6 @@ pub(crate) struct WatchFacts {
     pub turn_started_ms: Option<u64>,
     pub turn_ended_ms: Option<u64>,
     pub turn_signal_seen: bool,
-    pub line_dirty: bool,
     pub approval_requested: bool,
     /// 에이전트가 스스로 알린 상태 — 잠깐 못 읽은 틈에는 마지막으로 안 상태다.
     pub agent_status: Option<String>,
@@ -680,7 +679,6 @@ impl SessionWatch {
             turn_started_ms: self.turn_started_ms,
             turn_ended_ms: self.turn_ended_ms,
             turn_signal_seen: self.turn_signal_seen,
-            line_dirty: self.line_dirty,
             approval_requested: self.approval_requested_ms.is_some(),
             agent_status: self.agent_status.clone(),
             screen_block: if with_screen {

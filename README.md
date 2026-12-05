@@ -371,8 +371,9 @@ level, where the work actually runs:
   command. “When a response finishes” uses Claude Code's own session status and OpenCode's
   injected plugin as they are; Codex needs its hook applied in Settings › Integrations. It
   holds and tells you instead of sending while the AI CLI waits for your answer, a permission
-  request is pending (hooks) or an approval or selection menu, a password prompt or half-typed
-  input is on screen; it waits while you type or while Claude Code is still working. When a
+  request is pending (hooks) or an approval or selection menu or a password prompt is on
+  screen; a half-typed line left in the input is cleared before sending; it waits while you type
+  or while Claude Code is still working. When a
   response ends right after a send (usage limit, error, nothing left to do) it backs off from 30
   seconds upward, and when Claude Code reports its usage limit used up it sends after the reset.
   Instead of repeating one text, “Steps in order” sends a list (plan → implement → test …) one
@@ -380,10 +381,15 @@ level, where the work actually runs:
   With “AI writes it” the text comes from an AI: write a goal and connect an OpenAI-compatible
   API (address, model and key — OpenAI, OpenRouter, Ollama, LM Studio and the like), and each
   send passes the goal and the terminal's recent output (up to about 12,000 characters) to that
-  API and types the instruction it returns. When the AI answers that the goal is met, that
-  terminal is done; when it answers that you should look (a question, an approval menu, a risky
-  step), the terminal pauses and you are told. The key stays in the OS keychain and is never
-  shown again; note that terminal output is sent to that API.
+  API and types the instruction it returns; values in that output that look like keys, tokens or
+  passwords are masked before it is sent. When the AI answers that the goal is met, that
+  terminal is done. It never pauses to wait for you: when the agent asks something, lacks a key
+  or faces a risky step, the AI decides (the safest way that still moves toward the goal) and
+  keeps it going. Brief API failures (a dropped connection, a 5xx, a
+  rate limit) are retried, waiting as long as the API asks; when the API rejects the key or the
+  request (model, address, credit), the terminal pauses with the reason and resumes by itself once
+  you save a fixed connection. The key stays in the OS keychain and is never shown again; note
+  that terminal output is sent to that API.
   With an unchanged-turn limit, it stops and tells you when that many turns in a row leave the
   AI CLI's Git repository without a new commit or a changed file (it looks only at file names,
   sizes and modification times, never contents). An end time (say 7 AM) stops an overnight rule

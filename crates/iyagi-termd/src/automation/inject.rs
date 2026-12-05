@@ -8,6 +8,14 @@
 //! 출력이 잠깐 잠잠해질 때, 길어도 `SUBMIT_MAX_WAIT`) Enter를 따로 쓴다. 기다리는
 //! 사이 사람이 치기 시작하면 Enter를 치지 않는다 — 사람의 글자까지 제출하지 않게.
 //!
+//! 그래도 앱이 그리지 않고 멈춰 있으면(상한이 지나 Enter를 쳤거나, 쓴 뒤의 출력이
+//! 이 글자와 무관했으면) 두 쓰기가 함께 읽힐 수 있다. Codex는 그러면 Enter를 줄바꿈으로
+//! 넣으므로 Codex에는 글자를 늘 괄호 붙여넣기로 감싸 끝을 분명히 한다
+//! ([`pastes_every_text`]).
+//!
+//! 자동 입력 규칙은 입력 줄에 치다 만 글(사람의 초안, Enter가 먹히지 않아 남은 지난
+//! 보냄)이 있어도 멈추지 않는다 — 그 글을 먼저 지우고 친다([`type_over_draft`]).
+//!
 //! 부르는 쪽이 `claim_injection`으로 차례를 먼저 잡는다. 닿은 결과(`note_delivered`)와
 //! 남긴 글자(`note_left_unsent`)는 여기서 적는다.
 
@@ -31,6 +39,8 @@ const ECHO_QUIET_MS: u64 = 150;
 const SUBMIT_MAX_WAIT: Duration = Duration::from_millis(2_000);
 /// 기다리는 동안 살피는 간격.
 const POLL: Duration = Duration::from_millis(20);
+/// 치다 만 글을 지울 때 비우는 줄 수의 상한.
+const CLEAR_LINES: usize = 40;
 
 /// 쓰기마다 새 input_id(actor의 멱등 dedup이 지난 쓰기를 재생하지 않게).
 static INPUT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -46,6 +56,8 @@ pub enum TypeError {
     /// 못했다) — 보내지 않은 글자가 입력 줄에 남았다. 다시 치면 그 아래에 쌓이므로
     /// 다시 하지 않는다.
     LeftUnsent,
+    /// 치다 만 글을 지우는 사이 사람이 치기 시작했다 — 보낼 글은 아직 치지 않았다.
+    Interrupted,
 }
 
 impl TypeError {
@@ -55,6 +67,7 @@ impl TypeError {
             TypeError::Blocked => "input-blocked",
             TypeError::Failed => "write-failed",
             TypeError::LeftUnsent => "left-unsent",
+            TypeError::Interrupted => "user-typing",
         }
     }
 }
@@ -69,10 +82,47 @@ pub fn type_text(
     text: &str,
     submit: bool,
 ) -> Result<(), TypeError> {
+    type_into(state, actor, session_id, attempt_ms, text, submit, false)
+}
+
+/// 자동 입력 규칙의 쓰기: `draft`(입력 줄에 치다 만 글이 있다)면 그 글을 먼저 지우고,
+/// 앱이 지운 줄을 다시 그린 뒤 `text`를 친다. 규칙을 정했으면 남은 글 때문에 멈추지
+/// 않는다(Claude Code는 지운 글을 Ctrl-Y로 되살릴 수 있다고 알린다).
+pub(crate) fn type_over_draft(
+    state: &DaemonState,
+    actor: &SessionActorHandle,
+    session_id: &SessionId,
+    attempt_ms: u64,
+    text: &str,
+    submit: bool,
+    draft: bool,
+) -> Result<(), TypeError> {
+    type_into(state, actor, session_id, attempt_ms, text, submit, draft)
+}
+
+fn type_into(
+    state: &DaemonState,
+    actor: &SessionActorHandle,
+    session_id: &SessionId,
+    attempt_ms: u64,
+    text: &str,
+    submit: bool,
+    clear_draft: bool,
+) -> Result<(), TypeError> {
+    let agent = pane_agent(state, session_id);
+    if clear_draft {
+        let cleared_at = state.now_ms();
+        write(actor, &clear_bytes(agent.is_some()))?;
+        if !wait_for_echo(state, session_id, cleared_at) {
+            return Err(TypeError::Interrupted);
+        }
+    }
     let typed = !text.is_empty();
     if typed {
         let typed_at = state.now_ms();
-        write(actor, &text_bytes(text, super::bracketed_paste(session_id)))?;
+        let wrap = super::bracketed_paste(session_id)
+            && (has_line_break(text) || pastes_every_text(agent.as_deref()));
+        write(actor, &text_bytes(text, wrap))?;
         if submit && !wait_for_echo(state, session_id, typed_at) {
             super::note_left_unsent(session_id);
             return Err(TypeError::LeftUnsent);
@@ -91,11 +141,12 @@ pub fn type_text(
     Ok(())
 }
 
-/// 텍스트 바이트: 줄바꿈은 CR로(터미널의 Enter). 여러 줄이고 앱이 괄호
-/// 붙여넣기를 켜 두었으면 붙여넣기로 감싼다 — 줄마다 제출되지 않게.
-fn text_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+/// 텍스트 바이트: 줄바꿈은 CR로(터미널의 Enter). `wrap`이면 괄호 붙여넣기로
+/// 감싼다 — 앱이 괄호 붙여넣기를 켜 두었고, 여러 줄이거나(줄마다 제출되지 않게)
+/// 늘 감싸야 하는 앱일 때다.
+fn text_bytes(text: &str, wrap: bool) -> Vec<u8> {
     let body = text.replace("\r\n", "\r").replace('\n', "\r");
-    if bracketed && body.contains('\r') {
+    if wrap {
         let mut data = b"\x1b[200~".to_vec();
         data.extend_from_slice(body.as_bytes());
         data.extend_from_slice(b"\x1b[201~");
@@ -103,6 +154,59 @@ fn text_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     } else {
         body.into_bytes()
     }
+}
+
+/// 입력 줄을 비우는 키. 줄 끝으로 가서(Ctrl-E) 그 줄을 지우고(Ctrl-U) 앞 줄과
+/// 잇기(Backspace)를 되풀이한다 — 여러 줄 초안(Enter가 줄바꿈으로 들어가 남은 지난
+/// 보냄 포함)도 비운다. 빈 줄에서는 아무 일도 하지 않는다(Claude Code 2.1.337·Codex
+/// 0.149에서 한 줄·끝 줄바꿈·세 줄·빈 줄 모두 확인). Ctrl-C·Esc는 쓰지 않는다 — 빈
+/// 입력에서는 나가기·되감기 메뉴를 부른다. AI CLI가 없는 터미널(셸)은 한 줄이다:
+/// Ctrl-E Ctrl-U면 줄이 빈다(빈 줄의 Backspace는 벨을 울린다).
+fn clear_bytes(agent: bool) -> Vec<u8> {
+    let mut keys = b"\x05\x15".to_vec();
+    if agent {
+        for _ in 1..CLEAR_LINES {
+            keys.extend_from_slice(b"\x7f\x15");
+        }
+        keys.push(0x7f);
+    }
+    keys
+}
+
+fn has_line_break(text: &str) -> bool {
+    text.contains(['\r', '\n'])
+}
+
+/// 한 줄 글도 괄호 붙여넣기로 감싸야 하는 AI CLI인가.
+///
+/// Codex(0.149에서 확인)는 글자와 그 뒤의 Enter를 한 번에 읽으면 — 앱이 잠깐 멈춘
+/// 사이 두 쓰기가 PTY에 함께 쌓이면 — 빠르게 들어온 글자 뒤의 Enter를 붙여넣은
+/// 줄바꿈으로 넣는다. 글은 입력 칸에 남고 제출되지 않는다. 감싸면 글의 끝이 분명해
+/// 뒤의 Enter가 제출이다(한 번에 써도, 앱을 멈춘 채 둘 다 써도 제출된다). Codex는 긴
+/// 붙여넣기도 그대로 모델에 넘긴다.
+///
+/// Claude Code(2.1.337에서 확인)는 감싸지 않는다: 한 번에 읽어도 제출하고, 800자쯤·
+/// 5줄쯤을 넘는 붙여넣기는 `<pasted_content>`로 감싸 모델에 넘긴다 — 사람이 쓴
+/// 지시가 아니라 붙여넣은 자료로 읽힌다. 다른 앱은 확인하지 않았으므로 그대로 둔다.
+fn pastes_every_text(agent: Option<&str>) -> bool {
+    agent == Some("codex")
+}
+
+/// 이 터미널에서 지금 보이는 AI CLI(에이전트 감시가 채운다).
+fn pane_agent(state: &DaemonState, session_id: &SessionId) -> Option<String> {
+    let entries: Vec<_> = state
+        .workloads
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    entries.iter().find_map(|entry| {
+        let guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+        (&guard.session_id == session_id)
+            .then(|| guard.agent.as_ref().map(|agent| agent.agent.clone()))
+            .flatten()
+    })
 }
 
 fn write(actor: &SessionActorHandle, data: &[u8]) -> Result<(), TypeError> {
@@ -253,13 +357,18 @@ mod tests {
     }
 
     #[test]
-    fn text_bytes_wraps_multiline_text_only_in_bracketed_mode() {
-        assert_eq!(text_bytes("continue", true), b"continue".to_vec());
+    fn text_bytes_wraps_only_when_asked() {
+        assert_eq!(text_bytes("continue", false), b"continue".to_vec());
+        assert_eq!(
+            text_bytes("continue", true),
+            b"\x1b[200~continue\x1b[201~".to_vec()
+        );
         assert_eq!(text_bytes("a\nb", false), b"a\rb".to_vec());
         assert_eq!(
             text_bytes("a\r\nb", true),
             b"\x1b[200~a\rb\x1b[201~".to_vec()
         );
+        assert!(has_line_break("a\nb") && has_line_break("a\rb") && !has_line_break("ab"));
         // 상한 텍스트도 PTY 입력 청크(4 KiB) 안에 들어간다 — 자동 입력 규칙과 예약 명령 모두.
         let longest = "x".repeat(term_contracts::automation::limits::TEXT_MAX_BYTES);
         assert!(text_bytes(&longest, true).len() <= INPUT_CHUNK_BYTES);
@@ -288,5 +397,23 @@ mod tests {
         assert_eq!(TypeError::Blocked.reason(), "input-blocked");
         assert_eq!(TypeError::Failed.reason(), "write-failed");
         assert_eq!(TypeError::LeftUnsent.reason(), "left-unsent");
+        assert_eq!(TypeError::Interrupted.reason(), "user-typing");
+    }
+
+    /// 줄 끝으로 가서 40줄까지 지운다. 셸에는 Backspace를 치지 않는다.
+    #[test]
+    fn clearing_a_draft_goes_to_the_end_and_erases_line_by_line() {
+        let mut agent = b"\x05".to_vec();
+        agent.extend(b"\x15\x7f".repeat(CLEAR_LINES));
+        assert_eq!(clear_bytes(true), agent);
+        assert_eq!(clear_bytes(false), b"\x05\x15".to_vec());
+    }
+
+    #[test]
+    fn only_codex_gets_every_text_as_a_paste() {
+        assert!(pastes_every_text(Some("codex")));
+        // Claude Code는 긴 붙여넣기를 `<pasted_content>`로 넘긴다 — 한 줄 글은 그대로 친다.
+        assert!(!pastes_every_text(Some("claude")));
+        assert!(!pastes_every_text(None));
     }
 }

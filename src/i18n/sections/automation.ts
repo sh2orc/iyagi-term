@@ -69,7 +69,7 @@ export const ko = {
   "automation.form.goal.placeholder":
     "예: CSV 가져오기 기능을 끝까지 구현하고 테스트를 모두 통과시켜 줘. 막히면 멈추고 알려 줘.",
   "automation.form.goal.hint":
-    "조건이 찰 때마다 목표와 그 터미널의 최근 화면을 AI 연결로 보내고, 돌아온 다음 지시를 입력합니다. AI는 목표를 이뤘으면 그 터미널을 끝내고(DONE), 사람이 봐야 하면 멈춥니다(HOLD). 최대 횟수나 멈춤 문구도 함께 두세요.",
+    "조건이 찰 때마다 목표와 그 터미널의 최근 화면을 AI 연결로 보내고, 돌아온 다음 지시를 입력합니다. AI는 목표를 이뤘으면 그 터미널을 끝냅니다(DONE). 사람을 기다리며 멈추지 않습니다 — 에이전트가 묻거나 막히면 AI가 대신 정해 이어 가게 합니다. 최대 횟수나 멈춤 문구도 함께 두세요.",
   "automation.form.steps": "차례대로 보낼 텍스트",
   "automation.form.step": "{n}단계",
   "automation.form.step.placeholder": "예: 계획한 첫 기능을 구현해 줘",
@@ -106,7 +106,7 @@ export const ko = {
   "automation.form.resumeAfterInput.never": "다시 시작 안 함 (재개를 눌러야 풀림)",
   "automation.error.resumeAfterInput": "다시 시작까지의 시간은 10초 ~ 24시간이어야 합니다.",
   "automation.form.alwaysOn":
-    "항상 켜짐: AI CLI가 확인을 기다리거나 승인·선택 메뉴, 비밀번호 입력 칸, 치다 만 입력이 보이면 보내지 않고 알려 줍니다. 직접 입력한 뒤 5초 동안, 그리고 Claude Code가 작업 중인 동안은 기다립니다. 보낸 뒤 응답이 곧바로 끝나면 잠시 쉬고(30초부터 점점 길게), Claude Code가 사용량 한도를 다 썼다고 알리면 풀린 뒤에 보냅니다.",
+    "항상 켜짐: AI CLI가 확인을 기다리거나 승인·선택 메뉴, 비밀번호 입력 칸이 보이면 보내지 않고 알려 줍니다. 입력 줄에 치다 만 글이 남아 있으면 지우고 보냅니다. 직접 입력한 뒤 5초 동안, 그리고 Claude Code가 작업 중인 동안은 기다립니다. 보낸 뒤 응답이 곧바로 끝나면 잠시 쉬고(30초부터 점점 길게), Claude Code가 사용량 한도를 다 썼다고 알리면 풀린 뒤에 보냅니다.",
   "automation.form.create": "만들기",
   "automation.form.save": "저장",
   "automation.form.cancel": "취소",
@@ -159,7 +159,7 @@ export const ko = {
   "automation.ai.key.drop": "저장된 키 지우기 (키 없이 부르는 로컬 서버)",
   "automation.ai.key.moved": "다른 서버로 바꾸면 저장된 키는 지워집니다 — 새 서버에 키가 필요하면 입력하세요.",
   "automation.ai.privacy":
-    "보낼 때마다 목표와 그 터미널의 최근 출력(최대 약 12,000자)이 이 주소로 전송됩니다. 키는 OS 키체인에 저장되고 다시 보이지 않습니다.",
+    "보낼 때마다 목표와 그 터미널의 최근 출력(최대 약 12,000자)이 이 주소로 전송됩니다. 키·토큰·비밀번호처럼 보이는 값은 가려서 보냅니다. 키는 OS 키체인에 저장되고 다시 보이지 않습니다.",
   "automation.ai.save": "저장하고 확인",
   "automation.ai.saving": "저장하는 중…",
   "automation.ai.test": "연결 확인",
@@ -257,6 +257,10 @@ export const ko = {
   "automation.reason.ai-hold": "AI가 사람이 봐야 한다며 멈췄습니다",
   "automation.reason.ai-done": "AI가 목표를 이뤘다고 판단했습니다",
   "automation.reason.ai-not-configured": "AI 연결이 없습니다 — 자동 입력 화면에서 연결하세요",
+  "automation.reason.ai-rate-limited": "AI API가 요청이 너무 잦다고 해 알려 준 시각 뒤에 다시 합니다",
+  "automation.reason.ai-auth": "AI API가 키를 받지 않습니다 — 연결의 API 키를 고치면 다시 시작합니다",
+  "automation.reason.ai-rejected": "AI API가 요청을 받지 않습니다(주소·모델·크레딧) — 연결을 고치면 다시 시작합니다",
+  "automation.reason.ai-reconnected": "AI 연결을 바꿔 다시 시도합니다",
 
   "automation.once.title": "예약(한 번)",
   "automation.once.empty": "대기 중인 예약이 없습니다.",
@@ -354,7 +358,7 @@ export const en = {
   "automation.form.goal.placeholder":
     "e.g. Finish the CSV importer and make every test pass. Stop and tell me if you get stuck.",
   "automation.form.goal.hint":
-    "Each time the trigger fires, the goal and the terminal's recent output go to the AI connection, and the instruction it returns is typed in. The AI ends the terminal when the goal is met (DONE) and pauses it when you should look (HOLD). Keep a max count or a stop phrase as well.",
+    "Each time the trigger fires, the goal and the terminal's recent output go to the AI connection, and the instruction it returns is typed in. The AI ends the terminal when the goal is met (DONE). It never pauses to wait for you — when the agent asks something or gets stuck, the AI decides and keeps it going. Keep a max count or a stop phrase as well.",
   "automation.form.steps": "Steps to send in order",
   "automation.form.step": "Step {n}",
   "automation.form.step.placeholder": "e.g. Implement the first planned feature",
@@ -391,7 +395,7 @@ export const en = {
   "automation.form.resumeAfterInput.never": "Don't resume (press Resume)",
   "automation.error.resumeAfterInput": "The wait before resuming must be 10 seconds to 24 hours.",
   "automation.form.alwaysOn":
-    "Always on: nothing is sent while the AI CLI waits for your answer or an approval or selection menu, a password prompt, or a half-typed line is on screen — you get a notice instead. Sending waits 5 seconds after you type, and while Claude Code is still working. If a response ends right after a send, it backs off (from 30 seconds, growing), and if Claude Code reports its usage limit used up, it sends after the reset.",
+    "Always on: nothing is sent while the AI CLI waits for your answer or an approval or selection menu, or a password prompt is on screen — you get a notice instead. A half-typed line left in the input is cleared before sending. Sending waits 5 seconds after you type, and while Claude Code is still working. If a response ends right after a send, it backs off (from 30 seconds, growing), and if Claude Code reports its usage limit used up, it sends after the reset.",
   "automation.form.create": "Create",
   "automation.form.save": "Save",
   "automation.form.cancel": "Cancel",
@@ -444,7 +448,7 @@ export const en = {
   "automation.ai.key.drop": "Remove the saved key (local server without a key)",
   "automation.ai.key.moved": "Changing to another server removes the saved key — enter one if the new server needs it.",
   "automation.ai.privacy":
-    "Each send transmits the goal and the terminal's recent output (up to about 12,000 characters) to this address. The key is kept in the OS keychain and never shown again.",
+    "Each send transmits the goal and the terminal's recent output (up to about 12,000 characters) to this address, with values that look like keys, tokens or passwords masked. The key is kept in the OS keychain and never shown again.",
   "automation.ai.save": "Save and test",
   "automation.ai.saving": "Saving…",
   "automation.ai.test": "Test",
@@ -542,6 +546,10 @@ export const en = {
   "automation.reason.ai-hold": "the AI paused it for you to look",
   "automation.reason.ai-done": "the AI judged the goal achieved",
   "automation.reason.ai-not-configured": "no AI connection — set one up on the Auto Input page",
+  "automation.reason.ai-rate-limited": "the AI API asked to slow down — trying again when it said",
+  "automation.reason.ai-auth": "the AI API rejected the key — fix the API key in the connection and it resumes",
+  "automation.reason.ai-rejected": "the AI API rejected the request (address, model or credit) — fix the connection and it resumes",
+  "automation.reason.ai-reconnected": "the AI connection changed — trying again",
 
   "automation.once.title": "Scheduled (once)",
   "automation.once.empty": "Nothing scheduled.",

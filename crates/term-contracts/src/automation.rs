@@ -170,7 +170,7 @@ pub struct AutomationTargetState {
     /// held·paused·done의 이유(`approval-pending`·`secret-prompt`·
     /// `unsent-input`·`user-typing`·`agent-missing`·`guard-suspended`·
     /// `user-input`·`stop-phrase`·`max-fires`·`session-exited`·`ai-done`·`ai-hold`·
-    /// `ai-error` …).
+    /// `ai-error`·`ai-rate-limited`·`ai-auth`·`ai-rejected` …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
     /// 이유를 풀어 쓴 한 줄(AI 호출이 실패한 원인 등 — 상한 [`limits::DETAIL_MAX`]).

@@ -39,6 +39,8 @@ pub(crate) struct TargetClock {
     /// 터미널에 쓰지 못한 보냄이 이어진 수(닿으면 0으로)와 그 마지막 시도.
     pub fail_streak: u32,
     pub last_failed: Option<u64>,
+    /// 마지막 실패에 상대가 알린, 그 전에는 다시 하지 않을 시각(AI API의 Retry-After).
+    pub retry_not_before: Option<u64>,
     /// 직접 입력이 한동안 없어 저절로 다시 돌린 시각. 재개는 `last_fired`를 잊으므로,
     /// 그 뒤의 직접 입력은 이 시각과 견줘 다시 멈춘다 — 사람이 누른 재개는 비운다.
     pub resumed_at: Option<u64>,
@@ -193,8 +195,11 @@ pub(crate) fn throttle(
     now: u64,
 ) -> Option<(u64, &'static str)> {
     // 쓰지 못한 보냄은 30초, 1분, 2분 … 뒤에 다시 한다(막힌 터미널을 두드리지 않게).
+    // 상대가 더 오래 기다리라고 했으면(AI API의 Retry-After) 그때까지.
     if let Some(failed) = t.last_failed.filter(|_| t.fail_streak > 0) {
-        let until = failed.saturating_add(backoff_ms(t.fail_streak.saturating_add(1)));
+        let until = failed
+            .saturating_add(backoff_ms(t.fail_streak.saturating_add(1)))
+            .max(t.retry_not_before.unwrap_or(0));
         if now < until {
             return Some((until, "retry-wait"));
         }

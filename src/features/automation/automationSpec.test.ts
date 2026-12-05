@@ -227,6 +227,10 @@ describe("표시 문구", () => {
       "ai-hold",
       "ai-done",
       "ai-not-configured",
+      "ai-rate-limited",
+      "ai-auth",
+      "ai-rejected",
+      "ai-reconnected",
     ]) {
       expect(automationReasonText(code, t)).toBe(t(`automation.reason.${code}`));
       expect(t(`automation.reason.${code}`)).not.toBe(`automation.reason.${code}`);

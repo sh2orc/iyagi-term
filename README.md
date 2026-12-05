@@ -27,11 +27,11 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.22](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.22)** (2026-12-05) —
-Auto input's "when the response finishes" no longer stalls while Claude has a shell running in the
-background, and the rule list says why a rule is waiting. macOS only; Windows stays on
+**Latest: [0.1.23](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.23)** (2026-12-05) —
+Auto input keeps going on its own: Codex turns are seen without hooks, text sent to Codex submits,
+and a rule no longer stops for a half-typed line or an AI hold. macOS only; Windows stays on
 [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20).
-See [what's new](#whats-new-in-0122).
+See [what's new](#whats-new-in-0123).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -44,18 +44,18 @@ See [what's new](#whats-new-in-0122).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.22_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.22/IYAGI.Term_0.1.22_aarch64.dmg) | 18 MB | `569e9c40fbf751db5309fce682e91d55f762978cfc3a805ce511f8d01c0a3867` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.23_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.23/IYAGI.Term_0.1.23_aarch64.dmg) | 18 MB | `3bd645ae60756ec3c5e0660ad79dc4466509d690be8f05e964649cbb0b8f5bcd` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.20_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64-setup.exe) | 12 MB | `d6649858489d60737e84c8c1d1548b5a3c1a2c1f8f5a38a4bfee544984235f53` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.20_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64_en-US.msi) | 16 MB | `6addc32eae800ae8eed553fb52dac2b49d7bae39d59273cbfbec49ca74cf99f0` |
 
-Windows installers for 0.1.22 have not been built yet, so the Windows button and rows
+Windows installers for 0.1.23 have not been built yet, so the Windows button and rows
 above point to 0.1.20.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.22_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.23_aarch64.dmg
 ```
 
 ```powershell
@@ -108,6 +108,19 @@ Every version is on the [releases page](https://github.com/sh2orc/iyagi-term/rel
 installer and notes. Until 0.1.2 the DMGs were committed under `releases/`; they now live only
 as release assets.
 </details>
+
+## What's new in 0.1.23
+
+- **Auto input: Codex turns without hooks.** "When the response finishes" sees a Codex turn end
+  from Codex's own session log, so it works without registering and trusting the Codex hook.
+- **Auto input: sends to Codex submit.** Text no longer stays in Codex's input with an empty line
+  under it when Codex was busy as it arrived.
+- **Auto input: no stopping for you.** A half-typed line is cleared and the rule sends, and the AI
+  writer decides where you would step in instead of pausing (HOLD). It still ends a terminal when
+  the goal is met.
+- **AI writer and page.** Failures are sorted by what fixes them, secrets in the output are masked
+  before they go to the API, and Create stays in view on the Auto Input page.
+- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
 
 ## What's new in 0.1.22
 
@@ -617,7 +630,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.22** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.23** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

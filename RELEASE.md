@@ -5,6 +5,60 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md).
 
+## 0.1.23 — 2026-12-05
+
+Auto input keeps going on its own: Codex turns are seen without hooks, text sent to Codex really
+submits, and a rule no longer stops for a half-typed line or because the AI writer wanted you to
+look.
+
+### Auto input
+
+- **Codex turns end without hooks.** Codex keeps no status file, so "when the response finishes"
+  only saw a Codex turn end through its Stop hook, which has to be registered and then trusted
+  inside Codex; without it the rule waited forever. The daemon now reads the turn records Codex
+  writes to its session log (`task_started`, `task_complete`), so a Codex pane reports working and
+  idle like Claude: the rule sends when the turn ends, other triggers hold while Codex works, and
+  the title marker follows it.
+- **Text sent to Codex submits.** When Codex was busy as a text and its Enter arrived, it read both
+  at once and took the Enter for a pasted newline: the text stayed in the input with an empty line
+  under it, and the rule then held on "half-typed input". Text for Codex is now sent as a bracketed
+  paste, so the Enter after it always submits. Claude Code submits either way and is unchanged.
+- **A half-typed line no longer holds a rule.** When text is left on the input line (your draft, or
+  a send whose Enter did not go through), the rule clears the line and sends. It still waits while
+  you are typing, and Claude Code offers Ctrl-Y to bring the cleared text back.
+- **The AI writer does not pause for you.** It no longer answers HOLD. Where you would step in, it
+  decides: it answers the agent's question with the option that best serves the goal, works around
+  a missing key, takes the safest way past a risky step (no force-push or deploy the goal does not
+  ask for) and changes approach after repeated failures. A model that still answers HOLD is asked
+  once more and otherwise tried again later; a refusal or a content-filter stop is retried later
+  too. It still ends the terminal when the goal is met (DONE).
+- **AI writer failures are sorted by what fixes them.** A rejected key (401/403) or request (model,
+  address, credit) pauses the terminal with the reason and resumes by itself once you save a fixed
+  connection; a rate limit waits as long as the API asks, and the list shows until when; dropped
+  connections and server errors are retried twice within the call.
+- **Secrets are masked before they leave.** Values in the terminal output that look like keys,
+  tokens or passwords (private key blocks, `sk-…`, `ghp_…`, `AKIA…`, JWTs, `Bearer` values,
+  `PASSWORD=…`, passwords in URLs, the saved API key) are masked before the output goes to the AI
+  API. An instruction cut off at the model's output limit is not typed, and a reply with only
+  reasoning says so.
+- **Page layout.** The form shares the window with the rule list instead of a fixed 520 px column
+  and the Create/Save row stays at the bottom of the form, so Create is reachable without
+  scrolling, also in AI mode. A reason that blocks Create shows next to the button, and in narrow
+  windows the form no longer overlaps the rule list.
+
+### Upgrading
+
+- The auto input changes are in the daemon. When Settings › General offers a restart for the
+  0.1.22 daemon, press **Restart**. Restarting ends open terminals; agent conversations can be
+  resumed from each pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- macOS only. Windows installers for 0.1.23 have not been built yet; Windows stays on
+  [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20).
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.23_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.23/IYAGI.Term_0.1.23_aarch64.dmg) | `3bd645ae60756ec3c5e0660ad79dc4466509d690be8f05e964649cbb0b8f5bcd` |
+
 ## 0.1.22 — 2026-12-05
 
 Auto input no longer stalls when Claude leaves a shell running in the background, the rule list

@@ -26,11 +26,11 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.22](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.22)** (2026-12-05) —
-Claude가 백그라운드 셸을 띄워 둔 채 응답을 끝내도 자동 입력의 "응답이 끝나면"이 멈추지 않고, 규칙이
-왜 기다리는지 목록에 보입니다. macOS 전용이며 Windows는
+**최신: [0.1.23](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.23)** (2026-12-05) —
+자동 입력이 사람 없이 이어집니다: hook 없이 Codex 차례 끝을 알고, Codex에 보낸 글이 제출되며, 치다 만
+글이나 AI의 멈춤 요청으로 규칙이 멈추지 않습니다. macOS 전용이며 Windows는
 [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20)을 사용하세요.
-[새로운 점](#0122의-새로운-점)을 참고하세요.
+[새로운 점](#0123의-새로운-점)을 참고하세요.
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -43,17 +43,17 @@ Claude가 백그라운드 셸을 띄워 둔 채 응답을 끝내도 자동 입�
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.22_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.22/IYAGI.Term_0.1.22_aarch64.dmg) | 18 MB | `569e9c40fbf751db5309fce682e91d55f762978cfc3a805ce511f8d01c0a3867` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.23_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.23/IYAGI.Term_0.1.23_aarch64.dmg) | 18 MB | `3bd645ae60756ec3c5e0660ad79dc4466509d690be8f05e964649cbb0b8f5bcd` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.20_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64-setup.exe) | 12 MB | `d6649858489d60737e84c8c1d1548b5a3c1a2c1f8f5a38a4bfee544984235f53` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.20_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64_en-US.msi) | 16 MB | `6addc32eae800ae8eed553fb52dac2b49d7bae39d59273cbfbec49ca74cf99f0` |
 
-0.1.22의 Windows 설치 파일은 아직 빌드하지 않아 위 Windows 버튼과 행은 0.1.20을 가리킵니다.
+0.1.23의 Windows 설치 파일은 아직 빌드하지 않아 위 Windows 버튼과 행은 0.1.20을 가리킵니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.22_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.23_aarch64.dmg
 ```
 
 ```powershell
@@ -104,6 +104,19 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 있습니다. 0.1.2까지는 DMG를 저장소의 `releases/`에 커밋했지만, 이제는 릴리스 첨부 파일로만
 배포합니다.
 </details>
+
+## 0.1.23의 새로운 점
+
+- **자동 입력: hook 없이 Codex 차례 인식.** "응답이 끝나면"이 Codex가 남기는 세션 기록으로 차례 끝을
+  알아서, Codex hook을 등록하고 신뢰하지 않아도 동작합니다.
+- **자동 입력: Codex에 보낸 글이 제출됨.** Codex가 바쁠 때 보낸 글이 빈 줄과 함께 입력 칸에 남고
+  제출되지 않던 문제를 고쳤습니다.
+- **자동 입력: 사람을 기다리며 멈추지 않음.** 입력 줄에 치다 만 글이 있으면 지우고 보내고, AI 작성기는
+  멈추는(HOLD) 대신 사람이 끼어들 자리를 스스로 정해 이어 가게 합니다. 목표를 이루면 그 터미널을
+  끝내는 것은 같습니다.
+- **AI 작성기·화면.** 실패를 원인별로 처리하고, 출력 속 비밀 값은 가려서 보내며, 자동 입력 화면에서
+  만들기 버튼이 스크롤 없이 보입니다.
+- **업그레이드.** 설정 › 일반에서 데몬을 재시작하세요. 전체 노트: [RELEASE.md](RELEASE.md).
 
 ## 0.1.22의 새로운 점
 
@@ -574,7 +587,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.22**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.23**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 

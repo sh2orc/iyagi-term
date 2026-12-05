@@ -37,6 +37,11 @@ const injected = [];
 
 const identity = command === "dev" || command === "build" ? localSigningIdentity() : null;
 const devApp = command === "dev" && process.platform === "darwin" ? devAppIdentity() : null;
+// dev 앱 이름은 이 스크립트가 `dev`에서만 runner에 넘긴다. dev로 띄운 IYAGI 터미널 안의
+// 셸은 그 값을 물려받으므로, 거기서 `build`를 돌리면 runner가 dev처럼 iyagi-app을 래퍼
+// 스크립트로 바꾸고 번들러가 그 스크립트를 .app에 담는다(실행되지 않는 DMG) — 지운다.
+delete env.IYAGI_DEV_APP_NAME;
+delete env.IYAGI_DEV_APP_ID;
 if (devApp) {
   env.IYAGI_DEV_APP_NAME = devApp.name;
   env.IYAGI_DEV_APP_ID = devApp.id;

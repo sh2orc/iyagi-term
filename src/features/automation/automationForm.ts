@@ -13,7 +13,7 @@ import { listLeaves } from "../terminal/splitTree";
 import { terminalDisplayTitle } from "../terminal/shellEnvironment";
 import { layoutTabName } from "../terminal/layoutDrag";
 import { COMMAND_MAX_BYTES, fromLocalInputValue, toLocalInputValue, utf8ByteLength } from "../schedule/scheduleText";
-import { automationSpecError, splitDuration, UNIT_MS, type DurationUnit } from "./automationSpec";
+import { AUTOMATION_LIMITS, automationSpecError, splitDuration, UNIT_MS, type DurationUnit } from "./automationSpec";
 
 /** 처음 열 때 "한 번(시각)"의 기본값: 5분 뒤. */
 export const DEFAULT_ONCE_LEAD_MS = 5 * 60 * 1_000;
@@ -67,6 +67,8 @@ export interface AutomationFormState {
   /** 끝낼 시각(`datetime-local` 값, ""면 없음). */
   endAt: string;
   pauseOnUserInput: boolean;
+  /** 직접 입력으로 멈춘 뒤 입력이 없으면 다시 돌기까지(ms 문자열, "0"이면 다시 돌지 않음). */
+  resumeAfterInput: string;
 }
 
 /** 대상으로 고를 수 있는 살아 있는 터미널 하나(탭 순서·분할 순서). */
@@ -134,6 +136,7 @@ export function defaultForm(preselect: LiveTerminal | null, nowMs: number): Auto
     stallLimit: "",
     endAt: "",
     pauseOnUserInput: true,
+    resumeAfterInput: String(AUTOMATION_LIMITS.DEFAULT_RESUME_AFTER_INPUT_MS),
   };
 }
 
@@ -161,6 +164,7 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
     stallLimit: spec.stall_limit != null ? String(spec.stall_limit) : "",
     endAt: spec.end_at_ms != null ? toLocalInputValue(spec.end_at_ms) : "",
     pauseOnUserInput: spec.pause_on_user_input,
+    resumeAfterInput: String(spec.resume_after_input_ms ?? AUTOMATION_LIMITS.DEFAULT_RESUME_AFTER_INPUT_MS),
   };
   if (spec.trigger.kind === "every") {
     const { value, unit } = splitDuration(spec.trigger.interval_ms);
@@ -216,6 +220,7 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
     stall_limit: stallLimit === "" ? null : Number(stallLimit),
     end_at_ms: endAt === "" ? null : fromLocalInputValue(endAt),
     pause_on_user_input: form.pauseOnUserInput,
+    resume_after_input_ms: Number(form.resumeAfterInput),
   };
 }
 

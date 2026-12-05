@@ -231,6 +231,7 @@ describe("AutomationPage", () => {
         stall_limit: null,
         end_at_ms: null,
         pause_on_user_input: true,
+        resume_after_input_ms: 120_000,
       },
     });
     expect(useWorkbenchStore.getState().toast).toBe(t("automation.form.created"));
@@ -562,6 +563,37 @@ describe("AutomationPage", () => {
     await click(buttonByText(el, t("automation.ai.models.load")));
     expect(client.automationAiModels).toHaveBeenCalledTimes(2);
     expect(el.querySelector("select#automation-ai-model")).toBeTruthy();
+  });
+
+  it("직접 입력으로 멈춘 터미널은 입력이 없으면 언제 다시 시작하는지 보이고, 그 시간을 고를 수 있다", async () => {
+    const client = fakeClient({
+      rules: [
+        rule({
+          targets: [
+            {
+              session_id: "sess-a",
+              phase: "paused",
+              fires: 2,
+              next_fire_at_ms: Date.now() + 90_000,
+              reason_code: "user-input",
+            },
+          ],
+        }),
+      ],
+      history: [],
+    });
+    const el = await render(client);
+    expect(el.textContent).toContain(t("automation.reason.user-input"));
+    expect(el.textContent).toMatch(new RegExp(t("automation.list.resumeIn", { time: "(.+)" })));
+
+    await click(buttonByText(el, t("automation.list.edit")));
+    const select = el.querySelector<HTMLSelectElement>("#automation-resume-after");
+    expect(select?.value).toBe("120000");
+    act(() => {
+      select!.value = "0";
+      select!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(select?.value).toBe("0");
   });
 
   it("AI 규칙: 목록에 목표와 AI가 멈춘 이유를 보이고, 멈춘 터미널을 재개한다", async () => {

@@ -109,6 +109,12 @@ describe("automationSpecError", () => {
     expect(automationSpecError(spec({ stall_limit: 0 }))).toBe("automation.error.stallLimit");
     expect(automationSpecError(spec({ stall_limit: 21 }))).toBe("automation.error.stallLimit");
     expect(automationSpecError(spec({ stall_limit: 1.5 }))).toBe("automation.error.stallLimit");
+    expect(automationSpecError(spec({ resume_after_input_ms: 0 }))).toBeNull();
+    expect(automationSpecError(spec({ resume_after_input_ms: 60_000 }))).toBeNull();
+    expect(automationSpecError(spec({ resume_after_input_ms: 9_999 }))).toBe("automation.error.resumeAfterInput");
+    expect(automationSpecError(spec({ resume_after_input_ms: 24 * 3_600_000 + 1 }))).toBe(
+      "automation.error.resumeAfterInput",
+    );
     expect(automationSpecError(spec({ end_at_ms: 1_900_000_000_000 }))).toBeNull();
     expect(automationSpecError(spec({ end_at_ms: 0 }))).toBe("automation.error.endAt");
     expect(automationSpecError(spec({ end_at_ms: Number.NaN }))).toBe("automation.error.endAt");

@@ -116,9 +116,14 @@ pub struct AutomationSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_at_ms: Option<u64>,
     /// 자동 입력을 한 번이라도 보낸 뒤 사용자가 그 터미널에 직접 입력하면 그
-    /// 터미널에서는 멈춘다(규칙을 다시 재개하면 풀린다).
+    /// 터미널에서는 멈춘다(규칙을 재개하거나 `resume_after_input_ms`가 지나면 풀린다).
     #[serde(default)]
     pub pause_on_user_input: bool,
+    /// 직접 입력으로 멈춘 터미널은 그 뒤 이 시간(ms) 동안 직접 입력이 없으면 다시 돈다.
+    /// 없으면 [`limits::DEFAULT_RESUME_AFTER_INPUT_MS`], 0이면 다시 돌지 않는다(재개를
+    /// 눌러야 풀린다).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_after_input_ms: Option<u64>,
 }
 
 /// 규칙 상태. 저장 스키마의 CHECK 목록과 문자열이 정확히 일치해야 한다.
@@ -142,7 +147,8 @@ pub enum AutomationTargetPhase {
     Watching,
     /// 조건은 찼지만 안전장치가 막았다(`reason_code`).
     Held,
-    /// 자동 입력 뒤 사용자가 직접 입력해 멈췄다. 규칙을 재개하면 풀린다.
+    /// 자동 입력 뒤 사용자가 직접 입력해 멈췄다. 규칙을 재개하거나, 직접 입력이
+    /// `resume_after_input_ms` 동안 없으면 풀린다.
     Paused,
     /// 이 터미널에서는 끝났다(`reason_code`).
     Done,
@@ -450,6 +456,10 @@ pub mod limits {
     pub const MAX_FIRES: u32 = 10_000;
     /// 진행 없음 한도(연속 횟수) 상한.
     pub const MAX_STALL_LIMIT: u32 = 20;
+    /// 직접 입력으로 멈춘 뒤 다시 돌기까지 입력이 없어야 하는 시간(기본·하한·상한).
+    pub const DEFAULT_RESUME_AFTER_INPUT_MS: u64 = 2 * 60 * 1_000;
+    pub const MIN_RESUME_AFTER_INPUT_MS: u64 = 10_000;
+    pub const MAX_RESUME_AFTER_INPUT_MS: u64 = 24 * 60 * 60 * 1_000;
     /// 고른 터미널 수 상한.
     pub const MAX_TARGETS: usize = 64;
     /// AI CLI 필터 항목 수·이름 길이 상한.
@@ -477,6 +487,15 @@ pub mod limits {
 pub type SpecError = &'static str;
 
 impl AutomationSpec {
+    /// 직접 입력으로 멈춘 뒤 다시 돌기까지 기다리는 시간(다시 돌지 않으면 None).
+    pub fn resume_after_input(&self) -> Option<u64> {
+        match self.resume_after_input_ms {
+            None => Some(limits::DEFAULT_RESUME_AFTER_INPUT_MS),
+            Some(0) => None,
+            Some(ms) => Some(ms),
+        }
+    }
+
     /// 검증: 길이·범위·문자 집합. 잘라내지 않고 통째로 거절한다.
     pub fn validate(&self) -> Result<(), SpecError> {
         use limits::*;
@@ -612,6 +631,11 @@ impl AutomationSpec {
         if self.end_at_ms == Some(0) {
             return Err("the end time is invalid");
         }
+        if let Some(ms) = self.resume_after_input_ms {
+            if ms != 0 && !(MIN_RESUME_AFTER_INPUT_MS..=MAX_RESUME_AFTER_INPUT_MS).contains(&ms) {
+                return Err("the resume-after-input wait must be 0 or 10 s..=24 h");
+            }
+        }
         Ok(())
     }
 
@@ -708,6 +732,7 @@ mod tests {
             stall_limit: None,
             end_at_ms: None,
             pause_on_user_input: true,
+            resume_after_input_ms: None,
         }
     }
 
@@ -1014,6 +1039,20 @@ mod tests {
         s.max_fires = Some(limits::MAX_FIRES + 1);
         assert!(s.validate().is_err());
         s.max_fires = Some(3);
+        assert!(s.validate().is_ok());
+        s.resume_after_input_ms = Some(9_999);
+        assert!(s.validate().is_err());
+        s.resume_after_input_ms = Some(limits::MAX_RESUME_AFTER_INPUT_MS + 1);
+        assert!(s.validate().is_err());
+        s.resume_after_input_ms = Some(0);
+        assert!(s.validate().is_ok());
+        assert_eq!(s.resume_after_input(), None);
+        s.resume_after_input_ms = None;
+        assert_eq!(
+            s.resume_after_input(),
+            Some(limits::DEFAULT_RESUME_AFTER_INPUT_MS)
+        );
+        s.resume_after_input_ms = Some(60_000);
         assert!(s.validate().is_ok());
         s.stall_limit = Some(0);
         assert_eq!(

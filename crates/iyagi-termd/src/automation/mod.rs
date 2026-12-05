@@ -310,6 +310,8 @@ struct TargetRt {
     agent_pid: Option<u32>,
     /// 맡아 둔 시각(`parked`에 있을 때).
     parked_at: u64,
+    /// 직접 입력으로 멈춘 시각(그 뒤 입력이 한동안 없으면 다시 돈다).
+    paused_at: u64,
     /// 이 터미널에 AI가 써 보낸 최근 지시(다음 부름에 준다 — 오래된 것이 앞).
     ai_sent: Vec<String>,
     /// 마지막 보냄이 실패한 이유(성공하면 지운다) — 쉬는 동안 AI 실패를 그대로 보인다.
@@ -351,6 +353,7 @@ impl TargetRt {
             generation: next_generation(),
             agent_pid: None,
             parked_at: 0,
+            paused_at: 0,
             ai_sent: Vec::new(),
             last_failure: None,
             detail: None,
@@ -374,6 +377,7 @@ impl TargetRt {
             generation: next_generation(),
             agent_pid: None,
             parked_at: 0,
+            paused_at: 0,
             ai_sent: Vec::new(),
             last_failure: None,
             detail: None,
@@ -1001,6 +1005,25 @@ fn stop_phrase_hit(
     true
 }
 
+/// 직접 입력으로 멈춘 터미널: 멈춘 뒤(또는 마지막 직접 입력 뒤) 정한 시간 동안 직접
+/// 입력이 없으면 다시 돌린다. 사람이 아직 손대는 중이면 그만큼 미룬다. AI가 사람을
+/// 부른 멈춤(`ai-hold`)은 사람이 재개해야 풀린다.
+fn resume_after_quiet_input(spec: &AutomationSpec, t: &mut TargetRt, f: &WatchFacts, now: u64) {
+    if t.reason != Some("user-input") {
+        return;
+    }
+    let Some(wait) = spec.resume_after_input() else {
+        return;
+    };
+    let quiet_since = t.paused_at.max(f.last_user_input_ms.unwrap_or(0));
+    let resume_at = quiet_since.saturating_add(wait);
+    if now < resume_at {
+        t.next_fire_mono = Some(resume_at);
+        return;
+    }
+    t.rearm(now, &spec.trigger);
+}
+
 fn step_target(
     rule: &AutomationRule,
     t: &mut TargetRt,
@@ -1017,6 +1040,9 @@ fn step_target(
         if screen::fresh_hit(f, phrase) {
             t.clock.phrase_hit_at = Some(now);
         }
+    }
+    if t.phase == AutomationTargetPhase::Paused && !t.in_flight {
+        resume_after_quiet_input(spec, t, f, now);
     }
     if t.in_flight || t.phase == AutomationTargetPhase::Paused {
         return;
@@ -1047,7 +1073,11 @@ fn step_target(
     if decide::user_took_over(spec.pause_on_user_input, t.fires, &t.clock, &s) {
         t.phase = AutomationTargetPhase::Paused;
         t.reason = Some("user-input");
-        t.next_fire_mono = None;
+        t.paused_at = now;
+        // 입력이 한동안 없으면 다시 돈다 — 그때를 "다음"으로 보인다.
+        t.next_fire_mono = spec
+            .resume_after_input()
+            .map(|wait| now.max(s.last_user_input.unwrap_or(0)).saturating_add(wait));
         t.held_notified = None;
         out.event(
             rule,
@@ -1993,6 +2023,7 @@ mod tests {
                     stall_limit: None,
                     end_at_ms: None,
                     pause_on_user_input: true,
+                    resume_after_input_ms: None,
                 },
                 status: AutomationStatus::Active,
                 created_at_ms: 0,
@@ -2532,6 +2563,74 @@ mod tests {
         );
         step_rule(&mut rt, &live, &facts, 31_500, &mut out);
         assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Paused);
+    }
+
+    #[test]
+    fn a_terminal_paused_by_direct_input_resumes_after_input_stays_quiet() {
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, None)];
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![id.clone()],
+        });
+        rt.rule.spec.resume_after_input_ms = Some(60_000);
+        let mut out = Outbox::default();
+        step_rule(&mut rt, &live, &HashMap::new(), 1_000, &mut out);
+        rt.targets[0].fires = 1;
+        rt.targets[0].clock.last_fired = Some(11_000);
+        let typed = |at: u64| WatchFacts {
+            last_user_input_ms: Some(at),
+            last_takeover_input_ms: Some(at),
+            ..WatchFacts::default()
+        };
+        let mut facts = HashMap::new();
+        facts.insert(id.clone(), typed(12_000));
+        step_rule(&mut rt, &live, &facts, 12_500, &mut out);
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Paused);
+        assert_eq!(rt.targets[0].next_fire_mono, Some(72_500));
+        // 사람이 계속 치는 동안은 마지막 입력부터 다시 센다.
+        facts.insert(id.clone(), typed(50_000));
+        step_rule(&mut rt, &live, &facts, 72_600, &mut out);
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Paused);
+        assert_eq!(rt.targets[0].next_fire_mono, Some(110_000));
+        // 입력이 1분 없으면 다시 돈다 — 멈추게 한 입력으로 곧바로 다시 멈추지 않는다.
+        step_rule(&mut rt, &live, &facts, 110_000, &mut out);
+        assert_ne!(rt.targets[0].phase, AutomationTargetPhase::Paused);
+        assert_eq!(rt.targets[0].reason.filter(|r| *r == "user-input"), None);
+        step_rule(&mut rt, &live, &facts, 110_500, &mut out);
+        assert_ne!(rt.targets[0].phase, AutomationTargetPhase::Paused);
+    }
+
+    #[test]
+    fn auto_resume_can_be_turned_off_and_never_lifts_an_ai_hold() {
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, None)];
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![id.clone()],
+        });
+        rt.rule.spec.resume_after_input_ms = Some(0);
+        let mut out = Outbox::default();
+        step_rule(&mut rt, &live, &HashMap::new(), 1_000, &mut out);
+        rt.targets[0].fires = 1;
+        rt.targets[0].clock.last_fired = Some(11_000);
+        let mut facts = HashMap::new();
+        facts.insert(
+            id.clone(),
+            WatchFacts {
+                last_user_input_ms: Some(12_000),
+                last_takeover_input_ms: Some(12_000),
+                ..WatchFacts::default()
+            },
+        );
+        step_rule(&mut rt, &live, &facts, 12_500, &mut out);
+        assert_eq!(rt.targets[0].next_fire_mono, None);
+        step_rule(&mut rt, &live, &facts, 10_000_000, &mut out);
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Paused);
+
+        rt.rule.spec.resume_after_input_ms = None;
+        rt.targets[0].reason = Some("ai-hold");
+        step_rule(&mut rt, &live, &facts, 20_000_000, &mut out);
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Paused);
+        assert_eq!(rt.targets[0].reason, Some("ai-hold"));
     }
 
     /// 멈춤 문구는 틱마다 한 번만 오는 새 글자에서 찾는다 — 쓰는 중이거나 규칙을

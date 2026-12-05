@@ -149,6 +149,7 @@ describe("specFromForm", () => {
       stall_limit: null,
       end_at_ms: null,
       pause_on_user_input: true,
+      resume_after_input_ms: 120_000,
     });
     expect(specFromForm(base({ trigger: "every", everyValue: "1", everyUnit: "h" })).trigger).toEqual({
       kind: "every",
@@ -228,6 +229,7 @@ describe("formFromRule", () => {
         stop_phrase: "ALL DONE",
         max_fires: 5,
         pause_on_user_input: false,
+        resume_after_input_ms: 300_000,
       },
       status: "ended",
       created_at_ms: 1,

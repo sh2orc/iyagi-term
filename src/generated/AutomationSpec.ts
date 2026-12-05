@@ -57,6 +57,12 @@ stall_limit?: number | null,
 end_at_ms?: number | null, 
 /**
  * 자동 입력을 한 번이라도 보낸 뒤 사용자가 그 터미널에 직접 입력하면 그
- * 터미널에서는 멈춘다(규칙을 다시 재개하면 풀린다).
+ * 터미널에서는 멈춘다(규칙을 재개하거나 `resume_after_input_ms`가 지나면 풀린다).
  */
-pause_on_user_input: boolean, };
+pause_on_user_input: boolean, 
+/**
+ * 직접 입력으로 멈춘 터미널은 그 뒤 이 시간(ms) 동안 직접 입력이 없으면 다시 돈다.
+ * 없으면 [`limits::DEFAULT_RESUME_AFTER_INPUT_MS`], 0이면 다시 돌지 않는다(재개를
+ * 눌러야 풀린다).
+ */
+resume_after_input_ms?: number | null, };

@@ -102,6 +102,9 @@ export const ko = {
   "automation.form.stallLimit.hint":
     "AI CLI가 Git 저장소에서 돌 때, 보낸 뒤 커밋도 바뀐 파일·새 파일도 없는 차례가 이 횟수만큼 이어지면 더 보내지 않고 그 터미널을 끝냅니다. 파일 이름·크기·수정 시각만 보고 내용은 읽지 않습니다.",
   "automation.form.pauseOnInput": "보낸 뒤 내가 그 터미널에 직접 입력하면 그 터미널에서는 멈춤(AI CLI의 승인·질문에 답한 것은 빼고)",
+  "automation.form.resumeAfterInput": "직접 입력이 없으면 다시 시작:",
+  "automation.form.resumeAfterInput.never": "다시 시작 안 함 (재개를 눌러야 풀림)",
+  "automation.error.resumeAfterInput": "다시 시작까지의 시간은 10초 ~ 24시간이어야 합니다.",
   "automation.form.alwaysOn":
     "항상 켜짐: AI CLI가 확인을 기다리거나 승인·선택 메뉴, 비밀번호 입력 칸, 치다 만 입력이 보이면 보내지 않고 알려 줍니다. 직접 입력한 뒤 5초 동안, 그리고 Claude Code가 작업 중인 동안은 기다립니다. 보낸 뒤 응답이 곧바로 끝나면 잠시 쉬고(30초부터 점점 길게), Claude Code가 사용량 한도를 다 썼다고 알리면 풀린 뒤에 보냅니다.",
   "automation.form.create": "만들기",
@@ -190,6 +193,7 @@ export const ko = {
   "automation.list.deleteConfirm": "한 번 더 누르면 삭제",
   "automation.list.fires": "{n}회",
   "automation.list.next": "다음 {time} 후",
+  "automation.list.resumeIn": "입력이 없으면 {time} 후 다시 시작",
   "automation.list.last": "마지막 {time}",
   "automation.list.targetsAll": "모든 터미널",
   "automation.list.targetsCount": "터미널 {n}개",
@@ -382,6 +386,9 @@ export const en = {
   "automation.form.stallLimit.hint":
     "When the AI CLI runs in a Git repository: if this many turns in a row end with no new commit and no changed or new file, it stops sending to that terminal. Only file names, sizes and modification times are checked — never contents.",
   "automation.form.pauseOnInput": "Pause in a terminal once I type there myself after a send (answering the AI CLI's approvals and questions doesn't count)",
+  "automation.form.resumeAfterInput": "Resume when I haven't typed for:",
+  "automation.form.resumeAfterInput.never": "Don't resume (press Resume)",
+  "automation.error.resumeAfterInput": "The wait before resuming must be 10 seconds to 24 hours.",
   "automation.form.alwaysOn":
     "Always on: nothing is sent while the AI CLI waits for your answer or an approval or selection menu, a password prompt, or a half-typed line is on screen — you get a notice instead. Sending waits 5 seconds after you type, and while Claude Code is still working. If a response ends right after a send, it backs off (from 30 seconds, growing), and if Claude Code reports its usage limit used up, it sends after the reset.",
   "automation.form.create": "Create",
@@ -470,6 +477,7 @@ export const en = {
   "automation.list.deleteConfirm": "Click again to delete",
   "automation.list.fires": "{n}×",
   "automation.list.next": "next in {time}",
+  "automation.list.resumeIn": "resumes in {time} if you stay out",
   "automation.list.last": "last {time}",
   "automation.list.targetsAll": "All terminals",
   "automation.list.targetsCount": "{n} terminals",

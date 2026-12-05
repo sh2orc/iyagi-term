@@ -122,6 +122,16 @@ type ModelListState =
 /** 모델 드롭다운에서 "직접 입력…"을 뜻하는 값(모델 id와 겹치지 않게 제어 문자로 시작). */
 const MANUAL_MODEL = "\u0000manual";
 
+/** 직접 입력으로 멈춘 뒤 다시 돌기까지 고를 수 있는 시간(0 = 다시 돌지 않음). */
+const RESUME_AFTER_INPUT_CHOICES = [30_000, 60_000, 2 * 60_000, 5 * 60_000, 10 * 60_000, 30 * 60_000, 0];
+
+/** 고를 수 있는 시간 — 저장된 값이 목록에 없으면 그것도 넣는다. */
+function resumeChoices(current: string): number[] {
+  const value = Number(current);
+  if (!Number.isFinite(value) || RESUME_AFTER_INPUT_CHOICES.includes(value)) return RESUME_AFTER_INPUT_CHOICES;
+  return [...RESUME_AFTER_INPUT_CHOICES.slice(0, -1), value].sort((a, b) => a - b).concat(0);
+}
+
 /** 키 없이 부르는 로컬 서버(Ollama·LM Studio …)인가. */
 function isLoopbackUrl(url: string): boolean {
   try {
@@ -817,6 +827,22 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                 />
                 {t("automation.form.pauseOnInput")}
               </label>
+              {form.pauseOnUserInput ? (
+                <div className="automation-resume-after">
+                  <label htmlFor="automation-resume-after">{t("automation.form.resumeAfterInput")}</label>
+                  <select
+                    id="automation-resume-after"
+                    value={form.resumeAfterInput}
+                    onChange={(event) => update({ resumeAfterInput: event.target.value })}
+                  >
+                    {resumeChoices(form.resumeAfterInput).map((ms) => (
+                      <option key={ms} value={String(ms)}>
+                        {ms === 0 ? t("automation.form.resumeAfterInput.never") : formatDuration(ms, t)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : null}
             </fieldset>
             <p className="automation-always-on">{t("automation.form.alwaysOn")}</p>
             <div className="automation-field">
@@ -1584,9 +1610,13 @@ function TargetRow(props: {
   const attention = state.phase === "held" && holdNeedsAttention(state.reason_code);
   // 규칙을 멈춰 두면 대상 단계는 그대로지만 보내지 않는다 — 다음 차례를 보이지 않는다.
   const next =
-    !props.paused && state.phase === "watching" && state.next_fire_at_ms != null
-      ? t("automation.list.next", { time: formatDuration(Math.max(0, state.next_fire_at_ms - props.now), t) })
-      : null;
+    props.paused || state.next_fire_at_ms == null
+      ? null
+      : state.phase === "watching"
+        ? t("automation.list.next", { time: formatDuration(Math.max(0, state.next_fire_at_ms - props.now), t) })
+        : state.phase === "paused" && state.reason_code === "user-input"
+          ? t("automation.list.resumeIn", { time: formatDuration(Math.max(0, state.next_fire_at_ms - props.now), t) })
+          : null;
   const last =
     state.last_fired_at_ms != null
       ? t("automation.list.last", { time: new Date(state.last_fired_at_ms).toLocaleTimeString() })

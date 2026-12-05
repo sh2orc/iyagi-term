@@ -422,6 +422,14 @@
   font-size: 12px;
 }
 
+.automation-resume-after {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 22px;
+  font-size: 12px;
+}
+
 .automation-check {
   display: flex;
   align-items: flex-start;

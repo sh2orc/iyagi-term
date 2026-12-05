@@ -27,6 +27,9 @@ export const AUTOMATION_LIMITS = {
   MAX_QUIET_MS: 24 * 60 * 60 * 1_000,
   MAX_FIRES: 10_000,
   MAX_STALL_LIMIT: 20,
+  DEFAULT_RESUME_AFTER_INPUT_MS: 2 * 60 * 1_000,
+  MIN_RESUME_AFTER_INPUT_MS: 10_000,
+  MAX_RESUME_AFTER_INPUT_MS: 24 * 60 * 60 * 1_000,
   MAX_TARGETS: 64,
   MAX_AGENTS: 8,
   GOAL_MAX_BYTES: 4_000,
@@ -147,6 +150,16 @@ export function automationSpecError(spec: AutomationSpec): string | null {
   }
   if (spec.end_at_ms != null && (!Number.isInteger(spec.end_at_ms) || spec.end_at_ms <= 0)) {
     return "automation.error.endAt";
+  }
+  const resume = spec.resume_after_input_ms;
+  if (
+    resume != null
+    && resume !== 0
+    && (!Number.isInteger(resume)
+      || resume < AUTOMATION_LIMITS.MIN_RESUME_AFTER_INPUT_MS
+      || resume > AUTOMATION_LIMITS.MAX_RESUME_AFTER_INPUT_MS)
+  ) {
+    return "automation.error.resumeAfterInput";
   }
   return null;
 }

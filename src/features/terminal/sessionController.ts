@@ -518,6 +518,16 @@ export class SessionController {
   private readonly patternCooldown = new PatternCooldown();
   /** 세션별 출력 꼬리(청크 경계를 가로지르는 문구 매칭용). */
   private readonly patternTails = new Map<string, string>();
+  /**
+   * 아직 store에 넣지 않은 동적 제목(leafId → 마지막 제목). 에이전트는 작업 중 스피너
+   * 프레임마다 제목을 바꾸고(초당 약 10번), 저널 재생은 그 수천 프레임을 한 번에
+   * 다시 보낸다. 제목마다 `set()`하면 모든 탭·pane 구독자가 그만큼 깨므로, 한 번의
+   * 파싱 구간(xterm은 쓰기를 작업 단위로 나눠 해석한다)에 온 제목은 마이크로태스크
+   * 하나에서 마지막 것만 넣는다. 살아 있는 스피너는 프레임마다 다른 청크로 오므로
+   * 애니메이션은 그대로다.
+   */
+  private readonly pendingTitles = new Map<string, string>();
+  private titleFlushQueued = false;
 
   constructor(private readonly deps: ControllerDeps) {
     this.uuid = deps.uuid ?? (() => crypto.randomUUID());
@@ -1285,6 +1295,25 @@ export class SessionController {
       this.deferredDisposeTimer = null;
       this.dispose();
     }, 0);
+  }
+
+  /** 동적 제목을 모아 둔다 — 같은 파싱 구간의 제목은 마지막 것 하나만 store에 넣는다. */
+  private queueTerminalTitle(leafId: string, title: string): void {
+    this.pendingTitles.set(leafId, title);
+    if (this.titleFlushQueued) return;
+    this.titleFlushQueued = true;
+    queueMicrotask(() => {
+      this.titleFlushQueued = false;
+      if (this.disposed) {
+        this.pendingTitles.clear();
+        return;
+      }
+      const pending = [...this.pendingTitles];
+      this.pendingTitles.clear();
+      const store = useWorkbenchStore.getState();
+      // 그 사이 닫힌 pane은 store가 무시한다(pane이 없으면 그대로).
+      for (const [leaf, latest] of pending) store.paneTerminalTitle(leaf, latest);
+    });
   }
 
   /** Frontend-only teardown; daemon workloads and PTYs intentionally survive. */
@@ -3249,7 +3278,7 @@ export class SessionController {
     // 시퀀스가 다시 와도 값 설정이라 멱등이다 — 재접속 후 제목·cwd가
     // 저널 그대로 복원된다.
     registerTerminalReporting(entry.terminal, {
-      onTitle: (title) => useWorkbenchStore.getState().paneTerminalTitle(leafId, title),
+      onTitle: (title) => this.queueTerminalTitle(leafId, title),
       onCwd: (cwd) => {
         // OSC 7은 셸이 주는 대로 믿지 않는다 — 이 플랫폼의 절대 경로만
         // 다음 pane의 시작 cwd 후보로 기록한다(WSL의 /home/u는 버림).

@@ -539,6 +539,11 @@ fn tick(state: &Arc<DaemonState>, watched: &mut HashMap<WorkloadId, Watched>) {
             if let Some(live) = &watch.live_status {
                 status.session_status = Some(live.clone());
             }
+            // Codex는 상태를 알리지 않는다 — rollout의 차례 기록으로 정한 상태를 쓴다.
+            // 자동 입력이 busy → idle을 응답 끝으로 세고, 작업 중에는 끼어들지 않는다.
+            if status.session_status.is_none() {
+                status.session_status = watch.model.codex_turn_status().map(str::to_string);
+            }
             match watch.model.current() {
                 Some((observation, source)) => {
                     status.model = observation.model.clone();

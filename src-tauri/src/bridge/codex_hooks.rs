@@ -13,8 +13,10 @@
 //!   건드리지 않는다.
 //! - 관리 대상 이벤트는 `SessionStart`·`SessionEnd`·`Stop`이다(Codex는
 //!   Claude의 `Notification` 같은 승인 알림 훅이 없다). `Stop`은 응답이
-//!   끝났다는 신호로, 자동 입력의 "응답이 끝나면" 조건이 쓴다 — Codex는
-//!   Claude Code처럼 작업 상태를 파일로 알리지 않아 이것이 유일한 신호다.
+//!   끝났다는 신호로, 자동 입력의 "응답이 끝나면" 조건이 쓴다. 데몬은 hook이
+//!   없어도 rollout의 차례 기록(`task_started`·`task_complete`)으로 Codex의
+//!   작업 상태를 알지만(`model_watch`), Codex가 hook을 신뢰해야 도는 것과
+//!   달리 그 기록은 세션을 알아낸 뒤에만 읽을 수 있어 둘 다 둔다.
 //!   이미 있는 이벤트는 건드리지 않고 없는 이벤트만 채운다(구버전 등록은
 //!   "부분 등록"으로 보이고 적용하면 `Stop`만 더한다).
 //! - Codex 0.154 기준 `<CODEX_HOME>/hooks.json`(`CODEX_HOME` 미설정이면

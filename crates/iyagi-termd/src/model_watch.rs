@@ -7,7 +7,9 @@
 //! * Codex: 세션 기록(rollout)은 다음 턴에야 남는다. `/model` 선택은
 //!   `config.toml`에 즉시 저장되므로, 그 파일 내용이 바뀌면 **마지막으로
 //!   입력받은 Codex pane**(Codex pane이 하나뿐이면 그 pane)에 귀속한다. 다음 턴의
-//!   rollout 기록이 더 새로우면 그 기록이 이긴다.
+//!   rollout 기록이 더 새로우면 그 기록이 이긴다. 같은 꼬리에서 차례 기록
+//!   (`task_started`·`task_complete`)도 읽어 Codex의 작업 상태로 쓴다
+//!   ([`ModelWatch::codex_turn_status`]).
 //! * 세션 기록이 아직 없으면 실행 인수·(pane 시작 시점의) 설정 기본값을
 //!   잠정값(`Defaults`)으로 쓴다.
 
@@ -20,7 +22,7 @@ use term_contracts::ids::WorkloadId;
 use term_contracts::snapshot::{AgentModelSource, AgentUsageLimits};
 use term_platform::proc_scan::ProcessBrief;
 
-use crate::agent_model::{self, ClaudeModelEvent, LaunchModel, ModelObservation};
+use crate::agent_model::{self, ClaudeModelEvent, CodexTurn, LaunchModel, ModelObservation};
 use crate::agent_session::{self, Resolved};
 use crate::state::DaemonState;
 
@@ -272,6 +274,13 @@ fn refresh_cached<T>(slot: &mut Option<Cached<T>>, path: &Path, load: impl FnOnc
     }
 }
 
+/// Codex rollout 꼬리에서 읽은 것 — 세션 설정(모델·effort)과 차례 상태.
+#[derive(Debug, Clone, Default)]
+struct CodexRollout {
+    model: Option<(u64, ModelObservation)>,
+    turn: Option<CodexTurn>,
+}
+
 /// 로그 파일 위치 — 못 찾으면 [`SEARCH_RETRY_TICKS`]마다 다시 찾는다.
 #[derive(Debug, Default)]
 struct LogLocator {
@@ -311,7 +320,10 @@ pub struct ModelWatch {
     transcript_locator: LogLocator,
     transcript: Option<Cached<Vec<ClaudeModelEvent>>>,
     rollout_locator: LogLocator,
-    rollout: Option<Cached<Option<(u64, ModelObservation)>>>,
+    rollout: Option<Cached<CodexRollout>>,
+    /// Codex 차례의 마지막으로 안 상태(rollout 꼬리에 차례 기록이 있을 때만 바뀐다 —
+    /// 긴 차례로 기록이 꼬리 밖으로 밀려나도 알던 상태를 둔다).
+    codex_turn: Option<CodexTurn>,
     /// Codex `/model`의 즉시 저장값을 이 pane에 귀속한 것(벽시계 ms, 값).
     config_change: Option<(u64, ModelObservation)>,
     kimi_config: Option<Cached<Option<agent_model::KimiConfigObservation>>>,
@@ -343,6 +355,7 @@ impl ModelWatch {
             transcript: None,
             rollout_locator: LogLocator::default(),
             rollout: None,
+            codex_turn: None,
             config_change: None,
             kimi_config: None,
             provider: None,
@@ -357,6 +370,16 @@ impl ModelWatch {
 
     pub fn provider(&self) -> Option<&str> {
         self.provider.as_deref()
+    }
+
+    /// Codex가 rollout에 남긴 차례 기록으로 정한 지금 상태 — Claude 레지스트리의
+    /// `status`와 같은 말(`busy`·`idle`)로 준다. 자동 입력의 "응답이 끝나면"이
+    /// hook 없이도 차례 끝(busy → idle)을 안다. 기록을 아직 못 봤으면 `None`.
+    pub fn codex_turn_status(&self) -> Option<&'static str> {
+        self.codex_turn.map(|turn| match turn {
+            CodexTurn::Running => "busy",
+            CodexTurn::Done => "idle",
+        })
     }
 
     /// 상태줄 브리지가 마지막으로 기록한 사용량 한도 스냅숏(세션별).
@@ -404,6 +427,7 @@ pub fn refresh(
         watch.transcript = None;
         watch.transcript_locator = LogLocator::default();
         watch.rollout = None;
+        watch.codex_turn = None;
         watch.rollout_locator = LogLocator::default();
     }
     let next = match agent {
@@ -635,14 +659,20 @@ fn codex_current(
         });
         if let Some(path) = rollout {
             refresh_cached(&mut watch.rollout, &path, |path| {
-                agent_model::read_tail(path, agent_model::TAIL_READ_MAX)
-                    .and_then(|tail| agent_model::codex_rollout_model(&tail))
+                let tail = agent_model::read_tail(path, agent_model::TAIL_READ_MAX);
+                CodexRollout {
+                    model: tail.as_deref().and_then(agent_model::codex_rollout_model),
+                    turn: tail.as_deref().and_then(agent_model::codex_rollout_turn),
+                }
             });
+        }
+        if let Some(turn) = watch.rollout.as_ref().and_then(|cached| cached.value.turn) {
+            watch.codex_turn = Some(turn);
         }
         if let Some((at, observation)) = watch
             .rollout
             .as_ref()
-            .and_then(|cached| cached.value.clone())
+            .and_then(|cached| cached.value.model.clone())
         {
             candidates.push((at, 2, observation, AgentModelSource::Rollout));
         }
@@ -1050,6 +1080,53 @@ mod tests {
                 Some(AgentModelSource::Rollout)
             )
         );
+    }
+
+    /// Codex의 작업 상태는 rollout의 차례 기록에서 온다 — hook 없이도 차례 끝을 안다.
+    #[test]
+    fn codex_turn_status_follows_the_rollout_turn_records() {
+        let env = Env::new("codex-turn");
+        let ctx = env.ctx();
+        let process = brief(9, &["codex"]);
+        let session = resolved(SESSION, "/w");
+        let path = format!("codex/sessions/2026/12/05/rollout-2026-12-05T09-23-39-{SESSION}.jsonl");
+        let started = r#"{"timestamp":"2026-12-05T09:23:39.508Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"#;
+        let done = r#"{"timestamp":"2026-12-05T09:23:42.321Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":"OK"}}"#;
+        let mut watch = ModelWatch::started_at(1_000);
+
+        refresh(&ctx, "codex", Some(&process), Some(&session), &mut watch);
+        assert_eq!(watch.codex_turn_status(), None, "기록이 없으면 모른다");
+
+        // 못 찾은 rollout은 몇 틱마다 다시 찾는다.
+        env.write(&path, &format!("{started}\n"));
+        for _ in 0..SEARCH_RETRY_TICKS {
+            refresh(&ctx, "codex", Some(&process), Some(&session), &mut watch);
+        }
+        assert_eq!(watch.codex_turn_status(), Some("busy"));
+
+        // 긴 차례 — 차례 기록이 꼬리 밖으로 밀려나도 알던 상태를 둔다.
+        let filler = format!(
+            "{}\n",
+            r#"{"type":"response_item","payload":{"type":"function_call_output","output":"x"}}"#
+        )
+        .repeat(4_000);
+        env.write(&path, &format!("{started}\n{filler}"));
+        refresh(&ctx, "codex", Some(&process), Some(&session), &mut watch);
+        assert_eq!(watch.codex_turn_status(), Some("busy"));
+
+        env.write(&path, &format!("{started}\n{filler}{done}\n"));
+        refresh(&ctx, "codex", Some(&process), Some(&session), &mut watch);
+        assert_eq!(watch.codex_turn_status(), Some("idle"));
+
+        // 다른 세션(재개·/new)이면 그 세션의 기록을 볼 때까지 모른다.
+        refresh(
+            &ctx,
+            "codex",
+            Some(&process),
+            Some(&resolved("8ac36a9f-d471-59af-b3e6-1351aa4adb8b", "/w")),
+            &mut watch,
+        );
+        assert_eq!(watch.codex_turn_status(), None);
     }
 
     #[test]

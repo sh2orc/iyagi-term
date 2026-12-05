@@ -527,6 +527,62 @@ pub fn codex_rollout_model(tail: &str) -> Option<(u64, ModelObservation)> {
     latest
 }
 
+/// Codex 차례의 지금 상태 — rollout의 마지막 차례 기록으로 정한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexTurn {
+    /// `task_started` 뒤 아직 끝나지 않았다(응답 생성·도구 실행·승인 대기).
+    Running,
+    /// `task_complete`(오류로 끝나도 남는다) 또는 `turn_aborted` — 프롬프트 대기.
+    Done,
+}
+
+/// rollout 꼬리 → 마지막 차례 기록(`event_msg`의 `task_started`·`task_complete`·
+/// `turn_aborted`)이 말하는 지금 상태. Codex는 Claude처럼 상태 파일을 두지 않고
+/// `Stop` hook은 사용자가 Codex에서 신뢰해야 돈다 — 이 기록은 hook 없이 차례마다
+/// 남는다(실측 0.149 CLI·0.171 Desktop: 차례 시작에 `task_started`, 끝에
+/// `task_complete`). 하위 차례(부모 차례가 있는 기록)는 세지 않는다. 꼬리에 차례
+/// 기록이 없으면 `None`(호출자가 알던 값을 둔다).
+pub fn codex_rollout_turn(tail: &str) -> Option<CodexTurn> {
+    for line in tail.lines().rev() {
+        if !line.contains("\"event_msg\"")
+            || !(line.contains("task_started")
+                || line.contains("task_complete")
+                || line.contains("turn_aborted"))
+        {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry.get("type").and_then(Value::as_str) != Some("event_msg") {
+            continue;
+        }
+        let payload = entry.get("payload");
+        match str_field(payload, "type") {
+            Some("task_started") => {
+                let nested = payload
+                    .and_then(|p| p.get("turn_attribution"))
+                    .and_then(|a| a.get("parent_turn_id"))
+                    .is_some_and(|parent| !parent.is_null());
+                if !nested {
+                    return Some(CodexTurn::Running);
+                }
+            }
+            Some("task_complete" | "turn_aborted") => {
+                let nested = matches!(
+                    (str_field(payload, "turn_id"), str_field(payload, "root_turn_id")),
+                    (Some(turn), Some(root)) if turn != root
+                );
+                if !nested {
+                    return Some(CodexTurn::Done);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// TOML 문자열 값(`"…"`·`'…'`)만 해석한다. 다른 형식은 `None`.
 fn toml_string(raw: &str) -> Option<String> {
     let raw = raw.trim();
@@ -1215,6 +1271,53 @@ mod tests {
         );
         assert_eq!(
             codex_rollout_model("{\"type\":\"session_meta\"}\nnot json"),
+            None
+        );
+    }
+
+    #[test]
+    fn codex_rollout_turn_follows_the_last_turn_record() {
+        // 실측 형식(0.149 CLI): 차례 시작 task_started, 끝 task_complete(오류로 끝나도).
+        let started = r#"{"timestamp":"2026-12-05T09:23:39.508Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1","started_at":1796462619,"model_context_window":258400}}"#;
+        let item = r#"{"timestamp":"2026-12-05T09:23:41.489Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"UserMessage","content":"mentions task_complete in text"}}}"#;
+        let done = r#"{"timestamp":"2026-12-05T09:23:42.321Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":null}}"#;
+        assert_eq!(codex_rollout_turn(started), Some(CodexTurn::Running));
+        assert_eq!(
+            codex_rollout_turn(&[started, item].join("\n")),
+            Some(CodexTurn::Running),
+            "본문에 낱말이 있어도 차례 기록이 아니다"
+        );
+        assert_eq!(
+            codex_rollout_turn(&[started, item, done].join("\n")),
+            Some(CodexTurn::Done)
+        );
+        let aborted =
+            r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#;
+        assert_eq!(
+            codex_rollout_turn(&[started, aborted].join("\n")),
+            Some(CodexTurn::Done)
+        );
+        // 다음 차례가 열렸다.
+        let next = r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"t2","turn_attribution":{"turn_id":"t2","parent_turn_id":null,"root_turn_id":"t2"}}}"#;
+        assert_eq!(
+            codex_rollout_turn(&[started, done, next].join("\n")),
+            Some(CodexTurn::Running)
+        );
+        // 하위 차례의 시작·끝은 바깥 차례의 상태가 아니다.
+        let child_start = r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"c1","turn_attribution":{"turn_id":"c1","parent_turn_id":"t2","root_turn_id":"t2"}}}"#;
+        let child_done = r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"c1","root_turn_id":"t2"}}"#;
+        assert_eq!(
+            codex_rollout_turn(&[done, next, child_start, child_done].join("\n")),
+            Some(CodexTurn::Running)
+        );
+        let root_done = r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t2","root_turn_id":"t2"}}"#;
+        assert_eq!(
+            codex_rollout_turn(&[next, child_done, root_done].join("\n")),
+            Some(CodexTurn::Done)
+        );
+        assert_eq!(codex_rollout_turn(item), None);
+        assert_eq!(
+            codex_rollout_turn("{\"type\":\"session_meta\"}\nnot json task_started event_msg"),
             None
         );
     }

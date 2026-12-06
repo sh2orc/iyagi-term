@@ -204,6 +204,11 @@ describe("runNativeMenuCommand", () => {
     run("split-row");
     expect(useWorkbenchStore.getState().page).toBe("terminal");
     expect(controller.dispatchShortcut).toHaveBeenCalledWith("split-row");
+    // "새 탭": 설정 화면에서 고르면 빈 탭이 숨은 워크벤치에서 열려 아무 일도 없어 보였다.
+    useWorkbenchStore.setState({ page: "settings" });
+    run("new-tab");
+    expect(useWorkbenchStore.getState().page).toBe("terminal");
+    expect(controller.newTab).toHaveBeenCalledTimes(1);
     // 배치 편집 화면에서도 보이는 구조 변경은 그 화면에서 그대로 한다.
     useWorkbenchStore.setState({ page: "layout" });
     run("close-pane");

@@ -1,12 +1,27 @@
 import { describe, expect, it } from "vitest";
 import {
   BASE_LINE_HEIGHT,
+  fontFamilyToApply,
   isFontRendered,
   lineHeightForCharHeight,
   KOREAN_MONO_CANDIDATES,
   LATIN_FALLBACK_STACK,
   pickDefaultFontFamily,
 } from "./defaultFont";
+
+describe("fontFamilyToApply", () => {
+  const fallback = () => "Default Stack";
+
+  it("지정 글꼴은 그대로 두고, 처음부터 자동이면 터미널마다 만들 때 고른 기본 스택을 건드리지 않는다", () => {
+    expect(fontFamilyToApply("Courier New", false, fallback)).toBe("Courier New");
+    expect(fontFamilyToApply("Courier New", true, fallback)).toBe("Courier New");
+    expect(fontFamilyToApply(null, false, fallback)).toBeNull();
+  });
+
+  it("지정 글꼴에서 자동으로 돌아오면(비우기·되돌리기) 기본 스택을 다시 준다 — 열린 터미널도 돌아오게", () => {
+    expect(fontFamilyToApply(null, true, fallback)).toBe("Default Stack");
+  });
+});
 
 describe("pickDefaultFontFamily", () => {
   it("설치된 첫 한국어 코딩 글꼴을 라틴 폴백 앞에 올린다", () => {

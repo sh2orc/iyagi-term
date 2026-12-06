@@ -1,6 +1,8 @@
 /**
- * 알림 패널의 자원 알림(happy-dom): 자원 가드가 스스로 일시정지한 작업은 그 자리에서
- * "재개"·"보호"를 고르고(고르면 읽음), 이미 풀린 작업에는 버튼을 보이지 않는다.
+ * 알림 패널(happy-dom): 자원 가드가 스스로 일시정지한 작업은 그 자리에서 "재개"·"보호"를
+ * 고르고(고르면 읽음), 이미 풀린 작업에는 버튼을 보이지 않는다. 자동 입력 알림은 갈
+ * 터미널이 있으면 그 터미널로, 없으면 자동 입력 화면으로 간다. 패널이 닫혀 초점이
+ * 사라지면 보고 있는 터미널로 돌려주고, 벨은 마우스로 눌러도 초점을 가져가지 않는다.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,7 +12,8 @@ import { t } from "../../i18n";
 import { ControllerContext } from "../../app/controllerContext";
 import type { SessionController } from "../terminal/sessionController";
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
-import { useWorkbenchStore } from "../../store/workbenchStore";
+import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
+import { makeLeaf } from "../terminal/splitTree";
 import { NotificationBell, notificationKindKey } from "./NotificationBell";
 import { useNotificationStore, type NotificationItem } from "./notificationStore";
 
@@ -28,8 +31,149 @@ afterEach(() => {
   container = null;
   useNotificationStore.getState().clear();
   useNotificationStore.setState({ panelOpen: false });
-  useWorkbenchStore.setState({ workloads: [], workloadById: new Map(), workloadBySession: new Map() });
+  useWorkbenchStore.setState({
+    workloads: [], workloadById: new Map(), workloadBySession: new Map(),
+    tabs: [], panes: {}, page: "terminal", focusedLeafId: null,
+  });
+  focusPaneTerminal.mockReset();
   vi.unstubAllGlobals();
+});
+
+describe("NotificationBell 패널 초점", () => {
+  const leaf: PaneMeta = {
+    leafId: "a", viewId: "view-a", sessionId: "sess-a", workloadId: "wl-a", title: "zsh", cwd: null,
+    phase: "live", error: null, usage: null, flowBlocked: false, agent: null,
+  } as PaneMeta;
+  const bell = (el: HTMLElement) => el.querySelector<HTMLButtonElement>(".notif-bell")!;
+
+  beforeEach(() => {
+    // 돌려주는 호출은 다음 프레임에 한다 — 기다리지 않고 바로 본다.
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab-1", title: "work", root: makeLeaf("a", "view-a") }],
+      panes: { a: leaf },
+      activeTabId: "tab-1",
+      focusedLeafId: "a",
+      page: "terminal",
+      modal: null,
+      renamingTabId: null,
+    });
+    useNotificationStore.getState().push({ ...notice, sessionId: "sess-a" });
+  });
+
+  it("벨은 마우스로 눌러도 초점을 가져가지 않는다 — 입력하던 곳이 패널을 열고 닫은 뒤에도 초점을 지킨다", () => {
+    const typing = document.createElement("textarea");
+    document.body.appendChild(typing);
+    typing.focus();
+    const el = render({});
+    const press = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    act(() => { bell(el).dispatchEvent(press); });
+    expect(press.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(typing);
+    // 열기 → 다시 눌러 닫기: 초점은 처음부터 끝까지 그 입력 칸에 있다.
+    act(() => bell(el).click());
+    expect(useNotificationStore.getState().panelOpen).toBe(true);
+    act(() => bell(el).click());
+    expect(useNotificationStore.getState().panelOpen).toBe(false);
+    expect(document.activeElement).toBe(typing);
+    expect(focusPaneTerminal).not.toHaveBeenCalled();
+    typing.remove();
+  });
+
+  it("패널을 열 때는 초점을 옮기지 않는다", () => {
+    const el = render({});
+    act(() => bell(el).click());
+    expect(useNotificationStore.getState().panelOpen).toBe(true);
+    expect(focusPaneTerminal).not.toHaveBeenCalled();
+  });
+
+  it("벨을 다시 눌러 닫았는데 초점이 어디에도 없으면 보고 있는 터미널로 돌려준다", () => {
+    const el = render({});
+    act(() => bell(el).click());
+    act(() => bell(el).click());
+    expect(focusPaneTerminal).toHaveBeenCalledTimes(1);
+    expect(focusPaneTerminal).toHaveBeenCalledWith("a");
+  });
+
+  it("항목을 골라 패널이 닫히면(눌렀던 단추가 사라지면) 그 터미널로 돌려준다", () => {
+    useNotificationStore.setState({ panelOpen: true });
+    const el = render({});
+    act(() => el.querySelector<HTMLButtonElement>(".notif-item > button")!.click());
+    expect(useNotificationStore.getState().panelOpen).toBe(false);
+    expect(focusPaneTerminal).toHaveBeenCalledWith("a");
+  });
+
+  it("다른 입력 칸이 초점을 갖고 있으면 건드리지 않는다", () => {
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+    useNotificationStore.setState({ panelOpen: true });
+    const el = render({});
+    input.focus();
+    act(() => bell(el).click());
+    expect(useNotificationStore.getState().panelOpen).toBe(false);
+    expect(document.activeElement).toBe(input);
+    expect(focusPaneTerminal).not.toHaveBeenCalled();
+    input.remove();
+  });
+
+  it("키보드로 연 패널: 항목을 고르면(눌렀던 단추가 사라지면) 벨로 돌아온다 — 터미널로 보내면 Tab으로 빠져나올 수 없다", () => {
+    const el = render({});
+    act(() => bell(el).focus());
+    act(() => bell(el).click());
+    expect(useNotificationStore.getState().panelOpen).toBe(true);
+    const item = el.querySelector<HTMLButtonElement>(".notif-item > button")!;
+    act(() => item.focus());
+    act(() => item.click());
+    expect(useNotificationStore.getState().panelOpen).toBe(false);
+    expect(document.activeElement).toBe(bell(el));
+    expect(focusPaneTerminal).not.toHaveBeenCalled();
+  });
+});
+
+describe("NotificationBell 자동 입력 알림", () => {
+  const auto = (overrides: Partial<NotificationItem>): NotificationItem => ({
+    id: "automation:r1:-:ended:1",
+    kind: "automation",
+    title: "CSV 가져오기 개선",
+    detail: "AI가 목표를 이뤘다고 판단했습니다",
+    at: "2026-12-06T23:00:00.000Z",
+    sessionId: null,
+    acknowledged: false,
+    ...overrides,
+  });
+  const pane = (leafId: string, sessionId: string): PaneMeta => ({
+    leafId, viewId: `view-${leafId}`, sessionId, workloadId: `wl-${leafId}`, title: "zsh", cwd: null,
+    phase: "live", error: null, usage: null, flowBlocked: false, agent: null,
+  } as PaneMeta);
+  const openFirst = (el: HTMLElement): void => {
+    act(() => el.querySelector<HTMLButtonElement>(".notif-item > button")!.click());
+  };
+
+  it("갈 터미널이 없는 알림(규칙 끝·닫힌 터미널)은 자동 입력 화면으로 간다", () => {
+    useWorkbenchStore.setState({ tabs: [], panes: {} });
+    useNotificationStore.getState().push(auto({}));
+    useNotificationStore.setState({ panelOpen: true });
+    const el = render({});
+    openFirst(el);
+    expect(useWorkbenchStore.getState().page).toBe("automation");
+    expect(useNotificationStore.getState().panelOpen).toBe(false);
+    // 다른 화면으로 가며 닫혔다 — 터미널로 초점을 돌려주지 않는다.
+    expect(focusPaneTerminal).not.toHaveBeenCalled();
+  });
+
+  it("대상 터미널이 살아 있는 보류 알림은 그 터미널로 간다", () => {
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab-1", title: "work", root: makeLeaf("a", "view-a") }],
+      panes: { a: pane("a", "sess-a") },
+    });
+    useNotificationStore.getState().push(auto({ sessionId: "sess-a", detail: "승인·선택 메뉴가 떠 있습니다" }));
+    useNotificationStore.setState({ panelOpen: true });
+    const el = render({});
+    openFirst(el);
+    expect(useWorkbenchStore.getState().page).toBe("terminal");
+    expect(useWorkbenchStore.getState().focusedLeafId).toBe("a");
+    expect(useNotificationStore.getState().panelOpen).toBe(false);
+  });
 });
 
 function workload(guard: WorkloadSummary["guard"]): WorkloadSummary {
@@ -51,13 +195,16 @@ const notice: NotificationItem = {
   acknowledged: false,
 };
 
+/** 패널이 닫힐 때 초점을 돌려주는 호출(보고 있는 pane). */
+const focusPaneTerminal = vi.fn();
+
 function render(controller: Partial<SessionController>): HTMLElement {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => {
     root?.render(
-      <ControllerContext.Provider value={controller as SessionController}>
+      <ControllerContext.Provider value={{ focusPaneTerminal, ...controller } as SessionController}>
         <NotificationBell />
       </ControllerContext.Provider>,
     );

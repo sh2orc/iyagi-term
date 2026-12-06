@@ -400,15 +400,17 @@ export function mapShortcut(event: KeyEventLike, ctx: ShortcutContext): Shortcut
   if (ctx.imeComposing) return null;
   if (event.altKey) return null;
 
-  // 사용자 재정의 테이블: 기본표보다 먼저 정확 일치를 찾는다.
+  // 사용자 재정의 테이블: 기본표보다 먼저 정확 일치를 찾는다. 반복 정책은 기본표와 같다 —
+  // 줌(누르고 있으면 연속 조정)만 누른 채 반복되는 입력을 받는다(분할·토글은 누르고 있어도 한 번).
   if (ctx.overrides) {
     const override = matchOverride(event, ctx.overrides);
-    if (override !== undefined) return override;
+    if (override !== undefined && (!event.repeat || override.startsWith("zoom"))) return override;
   }
 
   const result = defaultShortcut(event, ctx);
-  // "pass" 재정의: 기본표가 그 조합을 소비하고 있다면 터미널로 돌려보낸다.
-  if (result !== null && ctx.overrides?.[result] === "pass") return null;
+  // 그 액션을 다른 조합으로 옮겼거나 "pass"로 돌려줬으면 빠진 기본 조합도 터미널로 간다 —
+  // 표와 메뉴는 새 조합만 보여 주는데 옛 조합이 계속 동작하면 재정의가 아니다.
+  if (result !== null && ctx.overrides?.[result] !== undefined) return null;
   return result;
 }
 

@@ -34,8 +34,8 @@ use crate::state::{ConnRole, DaemonState};
 pub enum Outcome {
     /// Send this encoded response frame.
     Reply(serde_json::Value),
-    /// A resize was validated and submitted in wire order. Only its
-    /// completion waits independently, so other panes can resize together.
+    /// Validated in wire order; only the completion waits, off the request
+    /// loop (input/resize writes, and slow calls via `defer_blocking`).
     Deferred(std::pin::Pin<Box<dyn std::future::Future<Output = serde_json::Value> + Send>>),
     /// No response (`session.ack` on success — spec §4).
     None,
@@ -132,7 +132,9 @@ pub async fn route(
         methods::WORKLOAD_PROCESSES => {
             let state = Arc::clone(&state);
             let params = request.params.clone();
-            run_blocking(move || workload_processes(&state, &params).map(Some)).await
+            return defer_blocking(&request.id, move || {
+                workload_processes(&state, &params).map(Some)
+            });
         }
         methods::SESSION_ATTACH => {
             let state = Arc::clone(&state);
@@ -195,7 +197,9 @@ pub async fn route(
         methods::SESSION_SEARCH => {
             let state = Arc::clone(&state);
             let params = request.params.clone();
-            run_blocking(move || session_search(&state, &params).map(Some)).await
+            return defer_blocking(&request.id, move || {
+                session_search(&state, &params).map(Some)
+            });
         }
         methods::SESSION_HANDOFF_RULES => {
             let state = Arc::clone(&state);
@@ -291,28 +295,35 @@ pub async fn route(
         // AI 작성기 연결: 설정 파일·OS 자격 증명 저장소·외부 API를 건드린다 — blocking.
         methods::AUTOMATION_AI_GET => {
             let state = Arc::clone(&state);
-            run_blocking(move || encode(&crate::automation::ai_get(&state)).map(Some)).await
+            return defer_blocking(&request.id, move || {
+                encode(&crate::automation::ai_get(&state)).map(Some)
+            });
         }
         methods::AUTOMATION_AI_SET => {
             let state = Arc::clone(&state);
             let params = request.params.clone();
-            run_blocking(move || automation_ai_set(&state, &params).map(Some)).await
+            return defer_blocking(&request.id, move || {
+                automation_ai_set(&state, &params).map(Some)
+            });
         }
         methods::AUTOMATION_AI_CLEAR => {
             let state = Arc::clone(&state);
-            run_blocking(move || {
+            return defer_blocking(&request.id, move || {
                 crate::automation::ai_clear(&state).and_then(|result| encode(&result).map(Some))
-            })
-            .await
+            });
         }
         methods::AUTOMATION_AI_TEST => {
             let state = Arc::clone(&state);
-            run_blocking(move || encode(&crate::automation::ai_test(&state)).map(Some)).await
+            return defer_blocking(&request.id, move || {
+                encode(&crate::automation::ai_test(&state)).map(Some)
+            });
         }
         methods::AUTOMATION_AI_MODELS => {
             let state = Arc::clone(&state);
             let params = request.params.clone();
-            run_blocking(move || automation_ai_models(&state, &params).map(Some)).await
+            return defer_blocking(&request.id, move || {
+                automation_ai_models(&state, &params).map(Some)
+            });
         }
         methods::RETENTION_SET_LIMIT => retention_set_limit(&state, &request.params).map(Some),
         methods::DAEMON_SHUTDOWN => daemon_shutdown(&state, &request.params).map(Some),
@@ -334,6 +345,24 @@ pub async fn route(
             Outcome::Reply(serde_json::to_value(&response).unwrap_or_default())
         }
     }
+}
+
+/// Slow, order-independent work (AI endpoint calls, journal scans, process
+/// table walks) answered off the connection's request loop. Awaited inline,
+/// one such call held every later request on the connection — attach,
+/// input, resize — past the client's 5 s timeout ("rpc timed out").
+fn defer_blocking<F>(id: &str, work: F) -> Outcome
+where
+    F: FnOnce() -> Result<Option<serde_json::Value>, RpcError> + Send + 'static,
+{
+    let id = id.to_string();
+    Outcome::Deferred(Box::pin(async move {
+        let response = match run_blocking(work).await {
+            Ok(value) => RpcResponse::ok(id, value.unwrap_or_default()),
+            Err(error) => RpcResponse::err(id, error),
+        };
+        serde_json::to_value(response).unwrap_or_default()
+    }))
 }
 
 /// Run a blocking RPC body (launch/cancel do PTY + storage work).

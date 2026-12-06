@@ -5,6 +5,81 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md).
 
+## 0.1.25 — 2026-12-07
+
+Typing goes back to the terminal after you use a menu, dialog or panel. A slow call no longer makes
+sessions time out, and the login item, Auto Input and Settings get fixes.
+
+### Keyboard focus
+
+- **Focus returns to the terminal.** After a split, a tab switch, closing a pane or a dialog, or
+  finishing a tab rename, the pane you are looking at takes input again. Before, focus stayed on
+  the page body and keys reached no shell. The same applies after you pick a tab, create a terminal
+  from the shell picker or close the tab menu.
+- **Toolbar and status-bar buttons keep the terminal focused.** Broadcast, language, notification
+  bell, resource strip, agent queue, subscription usage and the shell picker toggle no longer take
+  focus on a mouse click. When their panel closes, focus goes back to the terminal, or to the
+  button if you opened the panel with the keyboard.
+- **Dialogs take focus and close with Esc.** A dialog moves focus inside when it opens, so Esc and
+  Enter no longer go to the shell behind it. Esc closes every dialog except the quit confirmation,
+  and Esc that cancels Hangul composition is left to the input method.
+- **The focused pane follows keyboard focus.** Moving into a pane with Tab makes it the focused
+  pane, so Cmd+W, paste and zoom act on that pane.
+- Native menu **New Tab** returns to the terminal page first. Mission tabs no longer open a rename
+  field, which had blocked window shortcuts while it was open.
+
+### Daemon
+
+- **One slow call no longer times out a session.** The AI writer's connection calls (get, save,
+  clear, test, model list), session search and the workload process list now run off the
+  connection's request loop. Before, one of them waiting on an unreachable AI address (up to 20 s)
+  held attach, input and resize on the same connection past the client's 5 s limit, which showed
+  "Could not connect to the session (BUSY): rpc timed out". A call that holds the loop for a second
+  or more is logged.
+
+### Login item (macOS)
+
+- Registration takes a lock on the LaunchAgents directory, so two app processes with different
+  data directories cannot write a torn login plist.
+- When macOS 13 or later still needs background activity approval in System Settings, the row says
+  so. The status refreshes when the window regains focus. A missing daemon binary shows
+  "needs repair" instead of an error.
+
+### Auto input
+
+- A half-written rule stays when you leave the page and is there when you return (in memory only).
+  Cancel discards it. Create and Save ignore a second click while a request is in flight.
+- In the AI connection box, Enter saves the connection instead of creating a rule. A key typed for
+  another server cannot be saved for this one until **Load models** sends it here.
+
+### Settings
+
+- **Reset to defaults** resets only what it says: language, theme, terminal and resource settings.
+  Integrations (CLI autonomy, gateway kill switch), shortcuts, trackpad gestures and AI work
+  settings are kept.
+- Clearing a custom terminal font gives open terminals the default font right away; before, they
+  kept the old font until restart.
+- Shortcuts: Alt combinations are refused when recording, because the terminal uses them as Meta.
+  A shortcut moved to a new combination no longer also fires on its old default, and custom
+  shortcuts other than zoom no longer repeat while the keys are held.
+
+### Notifications
+
+- An Auto Input notification whose terminal is gone opens the Auto Input page.
+
+### Upgrading
+
+- The request loop fix is in the daemon. When Settings › General offers a restart for the 0.1.24
+  daemon, press **Restart**. Restarting ends open terminals; agent conversations can be resumed
+  from each pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- macOS only. Windows installers for 0.1.25 have not been built yet; Windows stays on
+  [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20).
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.25_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_aarch64.dmg) | `e3db8011dd7276d4db9643f9e66de3f3702a2cf4f9fbdaf89b1db295574ccc39` |
+
 ## 0.1.24 — 2026-12-06
 
 Terminals can hand their work to another agent, the terminal header shows the git branch, and the

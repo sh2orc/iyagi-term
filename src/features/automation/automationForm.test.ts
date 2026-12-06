@@ -9,6 +9,7 @@ import { toLocalInputValue } from "../schedule/scheduleText";
 import {
   defaultForm,
   formFromRule,
+  formHasDraft,
   groupByTab,
   liveTerminals,
   nextLocalHour,
@@ -211,6 +212,36 @@ describe("specFromForm", () => {
     expect(ruleFormError(base({ trigger: "output", phrase: "continue" }))).toBe("automation.error.selfTrigger");
     expect(ruleFormError(base({ sessionIds: [] }))).toBe("automation.error.targets");
     expect(ruleFormError(base({ maxFires: "0" }))).toBe("automation.error.maxFires");
+  });
+});
+
+describe("formHasDraft", () => {
+  const blank = defaultForm(null, NOW);
+  const written = (patch: Partial<AutomationFormState>): boolean => formHasDraft({ ...blank, ...patch });
+
+  it("기본값만 있는 폼은 초안이 아니고, 쓴 글이 하나라도 있으면 초안이다", () => {
+    expect(formHasDraft(blank)).toBe(false);
+    expect(written({ trigger: "every", everyValue: "3", maxFires: "20", submit: false })).toBe(false);
+    expect(written({ text: " \n " })).toBe(false);
+    expect(written({ text: "continue" })).toBe(true);
+    expect(written({ goal: "Finish the tests" })).toBe(true);
+    expect(written({ steps: ["", "run tests"] })).toBe(true);
+    expect(written({ phrase: "Tests passed" })).toBe(true);
+    expect(written({ name: "nudge" })).toBe(true);
+    expect(written({ stopPhrase: "ALL DONE" })).toBe(true);
+  });
+
+  it("고치던 규칙은 바꾼 것이 없어도(Enter만 보내는 규칙) 초안이다", () => {
+    const enterOnly: AutomationRule = {
+      rule_id: "r-1",
+      spec: { name: "", target: { kind: "sessions", session_ids: ["sess-a"] }, trigger: { kind: "agent_done" }, text: "", submit: true, pause_on_user_input: true },
+      status: "active",
+      created_at_ms: 1,
+      updated_at_ms: 1,
+      ended_reason: null,
+      targets: [],
+    };
+    expect(formHasDraft(formFromRule(enterOnly, [], NOW))).toBe(true);
   });
 });
 

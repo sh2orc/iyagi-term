@@ -252,6 +252,47 @@ export const DEFAULT_PREFERENCES: PreferenceValues = {
   tabSwipe: DEFAULT_TAB_SWIPE,
 };
 
+/**
+ * 설정 화면의 "기본값으로 되돌리기"가 되돌리는 값 — 확인 문구가 약속한 언어·테마·터미널·
+ * 자원 관리뿐이다(언어와 기본 셸은 다른 스토어에 있다). 연동(CLI 자율 권한·제공자·게이트웨이
+ * 킬 스위치)·단축키·트랙패드·AI 작업 설정은 되돌리지 않는다: 꺼 둔 자율 권한과 켜 둔 킬
+ * 스위치가 "초기화" 한 번에 풀리면 안 된다(각 행의 되돌리기로만 바뀐다).
+ *
+ * 두 목록은 설정 전체를 빠짐없이 나눈다 — 설정을 추가하면 어느 쪽인지 정해야 한다
+ * (preferences.test가 지킨다). 새 항목의 기본값이 안전한지 확실하지 않으면 KEPT에 둔다.
+ */
+export const SETTINGS_RESET_KEYS = [
+  "theme",
+  "baseFontSize",
+  "fontFamily",
+  "cursorStyle",
+  "imeToggle",
+  "scrollbackLines",
+  "osc52Write",
+  "gpuRenderer",
+  "agentBackgrounds",
+  "agentBackgroundColors",
+  "interventionTextBadge",
+  "terminateOnClose",
+  "quitBehavior",
+  "resourceGuardOverrides",
+  "reliefAutoYield",
+] as const satisfies readonly (keyof PreferenceValues)[];
+export const SETTINGS_KEPT_KEYS = [
+  "claudeFullAutonomy",
+  "codexFullAutonomy",
+  "claudeProvider",
+  "zaiMainModel",
+  "handoffModels",
+  "gatewayObservability",
+  "gatewayBlocked",
+  "gatewayPoolStrategy",
+  "shortcutOverrides",
+  "tabSwipe",
+  "tabSwitchEffect",
+  "missionEnterSend",
+] as const satisfies readonly (keyof PreferenceValues)[];
+
 export function clampBaseFontSize(size: number): number {
   if (!Number.isFinite(size)) return DEFAULT_PREFERENCES.baseFontSize;
   return Math.min(MAX_BASE_FONT_SIZE, Math.max(MIN_BASE_FONT_SIZE, Math.round(size)));

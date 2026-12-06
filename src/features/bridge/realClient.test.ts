@@ -182,6 +182,18 @@ describe("RealDaemonClient lifecycle", () => {
     expect((await client.transportStatus()).daemonOutdated).toBe(true);
   });
 
+  it("manages the macOS login item even while the daemon is offline", async () => {
+    const ipc = new FakeIpc();
+    ipc.handle("macos_login_agent", async ({ enabled }) => enabled ? "registered" : "disabled");
+    const client = new RealDaemonClient(ipc);
+    expect(await client.loginAgent()).toBe("disabled");
+    expect(await client.loginAgent(true)).toBe("registered");
+    expect(await client.loginAgent(false)).toBe("disabled");
+    expect(ipc.calls).toEqual([null, true, false].map(enabled => ({
+      command: "macos_login_agent", args: { enabled },
+    })));
+  });
+
   it("restartDaemon retires the daemon without killing workloads, then reconnects", async () => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);

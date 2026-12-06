@@ -8,9 +8,11 @@ import { AgentIcon } from "../features/terminal/AgentIcon";
  * "편집 중인가"만 알면 된다.
  */
 
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useContext, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useI18n } from "../i18n";
 import { ActionMenu, actionMenuPosition, type ActionMenuItem } from "./ActionMenu";
+import { ControllerContext } from "./controllerContext";
+import { refocusActiveTerminal } from "./focusTerminal";
 import { flashToast, useWorkbenchStore, type TabState } from "../store/workbenchStore";
 import type { SplitNode } from "../features/terminal/splitTree";
 import { listLeaves } from "../features/terminal/splitTree";
@@ -336,6 +338,8 @@ export function TabItem({
   terminalTabCount = tabCount,
 }: TabItemProps): JSX.Element {
   const { t } = useI18n();
+  // 단독으로 시험할 때는 없다 — 메뉴를 닫은 뒤 터미널로 초점을 돌려줄 때만 쓴다.
+  const controller = useContext(ControllerContext);
   // mission 탭은 missionStore 제목(호출자가 titleText로 전달)을, terminal
   // 탭은 저장된 이름을 쓴다. 이름 편집은 terminal 전용(05 §2).
   const canRename = tab.kind === "terminal";
@@ -483,7 +487,13 @@ export function TabItem({
           y={contextMenu.y}
           label={t("app.tabMenu")}
           items={menuItems}
-          onClose={() => setContextMenu(null)}
+          onClose={() => {
+            setContextMenu(null);
+            // 메뉴가 초점을 가져갔으니 닫을 때 터미널에 돌려준다 — 초점이 사라진 항목 자리(body)에
+            // 남으면 다음 키 입력이 셸에 닿지 않는다. 항목이 이름 편집·대화상자를 열었으면
+            // 그쪽 입력 칸이 이미 초점을 갖고 있어 건드리지 않는다.
+            if (controller) refocusActiveTerminal(controller);
+          }}
         />
       ) : null}
     </>

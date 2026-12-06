@@ -743,6 +743,31 @@ mod tests {
         assert_eq!(names, vec!["daemon.lock".to_owned()]);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn singleton_lock_simultaneous_login_starters_reclaim_a_torn_marker_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::init(dir.path()).unwrap();
+        fs::write(paths.lock_file(), b"{").unwrap();
+        let start = std::sync::Barrier::new(4);
+        let winners = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        acquire_singleton_lock(&paths).unwrap()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .filter(|result| *result == SingletonOutcome::Acquired)
+                .count()
+        });
+        assert_eq!(winners, 1);
+    }
+
     #[test]
     fn singleton_lock_falls_back_to_exclusive_create_without_hard_links() {
         let dir = tempfile::tempdir().expect("tempdir");

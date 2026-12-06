@@ -9,10 +9,11 @@
  *   패널 하단에 붙여넣기용 등록 조각을 제공한다.
  */
 
-import { useContext, useState } from "react";
+import { useContext, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { ControllerContext } from "../../app/controllerContext";
+import { useSurfaceFocus } from "../../app/focusTerminal";
 import { interventionKindKey, selectUnreadCount, useNotificationStore, type NotificationItem } from "./notificationStore";
 import { listLeaves } from "../terminal/splitTree";
 import { openMissionTabAndSync } from "../missions/store";
@@ -25,18 +26,28 @@ export function NotificationBell(): JSX.Element | null {
   const open = useNotificationStore((s) => s.panelOpen);
   const setPanelOpen = useNotificationStore((s) => s.setPanelOpen);
   const items = useNotificationStore((s) => s.items);
+  const controller = useController();
+  const bellRef = useRef<HTMLButtonElement>(null);
   const unread = selectUnreadCount(items);
+  // 패널이 닫히면(항목을 고르거나 벨을 다시 눌러) 눌렀던 단추가 사라져 초점이 body로 떨어진다 —
+  // 표시줄의 패널과 같은 규칙으로 돌려준다(focusTerminal.ts). 패널이 다른 화면으로 가며
+  // 닫히거나(자동 입력·AI 작업) 다른 컨트롤이 초점을 갖고 있으면 그대로 둔다.
+  useSurfaceFocus(open, controller, bellRef);
   if (items.length === 0 && !open) return null;
 
   return (
     <div className="notif">
       <button
+        ref={bellRef}
         type="button"
         className="notif-bell icon-button"
         aria-label={t("notifications.bell")}
         aria-expanded={open}
         // 열면 전부 읽음 처리하고 데스크톱 알림 권한을 묻는다(setPanelOpen) — 벨 클릭은 명시적 상호작용이다.
         onClick={() => setPanelOpen(!open)}
+        // 마우스로 눌러도 초점을 가져가지 않는다(pane 배지와 같은 규칙) — 패널을 열고 닫은 뒤에도
+        // 터미널이 입력을 그대로 받는다. 키보드로 여는 길(Tab·Enter)은 그대로다.
+        onMouseDown={(event) => event.preventDefault()}
       >
         {/* 벨 아이콘 — 이름은 aria-label이 유지한다(Workbench 상단 바 아이콘 규격과 같다). */}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -66,13 +77,24 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
       props.onClose();
       return;
     }
+    // 자동 입력 알림 가운데 갈 터미널이 없는 것(규칙이 끝난·대상 터미널이 닫힌 알림)은
+    // 규칙과 기록이 있는 자동 입력 화면으로 간다 — 눌러도 아무 일이 없는 항목이 되지 않게.
+    if (item.kind === "automation" && !sessionPane(item.sessionId)) {
+      useWorkbenchStore.getState().openAutomation();
+      props.onClose();
+      return;
+    }
     focusSession(item.sessionId);
   };
 
+  const sessionPane = (sessionId: string | null) =>
+    sessionId === null
+      ? undefined
+      : Object.values(useWorkbenchStore.getState().panes).find((p) => p.sessionId === sessionId);
+
   const focusSession = (sessionId: string | null): void => {
-    if (!sessionId) return;
     const state = useWorkbenchStore.getState();
-    const pane = Object.values(state.panes).find((p) => p.sessionId === sessionId);
+    const pane = sessionPane(sessionId);
     if (!pane) return;
     const tab = state.tabs.find((t) => t.kind === "terminal" && t.root && listLeaves(t.root).some((leaf) => leaf.id === pane.leafId));
     if (tab) setActiveTab(tab.id);

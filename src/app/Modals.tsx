@@ -7,7 +7,7 @@
 import { runOnTerminalPage } from "./layoutPage";
 import { AboutDialog } from "./AboutDialog";
 import { usePreferences } from "../store/preferences";
-import { useMemo, useState, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { useController } from "./controllerContext";
 import { pasteTooLargeText } from "../features/monitor/statusStrings";
@@ -58,6 +58,15 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
   const modal = useWorkbenchStore((s) => s.modal);
   const closeModal = useWorkbenchStore((s) => s.closeModal);
   const controller = useController();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  // 대화상자가 열리면 초점을 안으로 옮긴다 — 터미널 입력 칸에 초점이 남은 채 열리면(붙여넣기
+  // 안내 등) Esc·Enter가 뒤의 셸로 간다. 이미 안에 초점이 있으면(autoFocus) 건드리지 않는다.
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.contains(document.activeElement)) {
+      dialog.querySelector<HTMLElement>("input:not(:disabled), button:not(:disabled), [tabindex]")?.focus();
+    }
+  }, [modal]);
   if (!modal) return null;
   // 종료 확인은 Rust 쪽 대기 상태와 짝이라, 바깥 클릭으로 닫아도 취소를 알린다.
   const dismiss =
@@ -67,12 +76,23 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
   return (
     <div className={`modal-backdrop${modal.kind === "quit" || modal.kind === "about" ? " quit-backdrop" : ""}`} role="presentation" onMouseDown={dismiss}>
       <div
+        ref={dialogRef}
         className={`modal${modal.kind === "quit" ? " quit-modal" : modal.kind === "about" ? " about-modal" : ""}`}
         role="dialog"
         aria-labelledby={modal.kind === "handoff" ? "handoff-title" : modal.kind === "quit" ? "quit-title" : modal.kind === "about" ? "about-title" : modal.kind === "mission-list" ? "mission-list-title" : undefined}
         aria-describedby={modal.kind === "quit" ? "quit-description" : undefined}
         aria-modal="true"
         onMouseDown={(e) => e.stopPropagation()}
+        // Esc는 어느 대화상자든 닫는다 — 닫기 단추가 없는 검색·시작 셸 선택도 키보드로
+        // 빠져나올 수 있게. 자기 Esc를 둔 대화상자(팔레트는 전파를 끊고, 나머지는 같은
+        // 닫기를 한 번 더 부를 뿐)와 종료 확인(진행 중에는 Esc를 무시한다)은 그대로 둔다.
+        onKeyDown={(event) => {
+          if (modal.kind === "quit" || event.key !== "Escape" || event.defaultPrevented) return;
+          // 한글 후보 창의 Esc(조합 취소)는 입력기의 것이다. WebKit은 조합 확정 때 keyCode 229만 보내기도 한다.
+          if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+          event.preventDefault();
+          dismiss();
+        }}
       >
         {modal.kind === "close-panes" ? <ClosePanesDialog {...modal} /> : null}
         {modal.kind === "about" ? <AboutDialog version={modal.version} onClose={closeModal} /> : null}

@@ -4,7 +4,7 @@
  *
  * 진실 원본은 데몬이다. 목록은 automationStore·scheduleStore 캐시를 읽고, 화면이 떠 있는
  * 동안 2초마다 다시 읽는다 — 보류·감시 전환·다음 차례는 이벤트 없이 바뀐다. 폼은 화면
- * 상태뿐이다(화면을 떠나면 버린다).
+ * 상태지만 쓰다 만 것은 automationStore 초안으로 남는다 — 화면을 떠나도 돌아오면 이어 쓴다.
  *
  * 안전장치(승인·선택 메뉴, 비밀번호 칸, 치다 만 입력, 직접 입력 직후)는 데몬이 늘 지킨다 —
  * 여기서는 켜고 끄는 것이 아니라 무엇이 지켜지는지 알린다.
@@ -48,6 +48,7 @@ import {
 import {
   defaultForm,
   formFromRule,
+  formHasDraft,
   groupByTab,
   liveTerminals,
   nextLocalHour,
@@ -199,9 +200,10 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   const formHeadingRef = useRef<HTMLHeadingElement>(null);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
-  const submittingOnce = useRef(false);
+  const submitting = useRef(false);
   const [onceOutcomes, setOnceOutcomes] = useState<Map<string, OnceOutcome> | null>(null);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  // 쓰다 만 폼으로 돌아오면 고치던 규칙은 세부 설정부터 펼쳐 둔다.
+  const [advancedOpen, setAdvancedOpen] = useState(() => useAutomationStore.getState().draft?.editingRuleId != null);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   // 최근 기록을 한 규칙으로 거른다(규칙이 여럿 돌 때 한 규칙이 한 일을 따라가게).
@@ -212,11 +214,17 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
    */
   const [historyOpen, setHistoryOpen] = useState(false);
   const [form, setForm] = useState<AutomationFormState>(() => {
+    const saved = useAutomationStore.getState().draft;
+    if (saved) return saved;
     const store = useWorkbenchStore.getState();
     const preselect =
       liveTerminals(store.tabs, store.panes).find((terminal) => terminal.leafId === store.automationLeafId) ?? null;
     return defaultForm(preselect, Date.now());
   });
+  // 폼을 스토어 초안으로 남긴다 — 화면은 나갈 때마다 사라지므로. 쓴 글이 없으면 두지 않는다.
+  useEffect(() => {
+    useAutomationStore.setState({ draft: formHasDraft(form) ? form : null });
+  }, [form]);
   const update = useCallback((patch: Partial<AutomationFormState>) => {
     setForm((current) => ({ ...current, ...patch }));
     setError(null);
@@ -308,14 +316,14 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   }, [live]);
 
   const submit = useCallback(async () => {
-    if (busy || submittingOnce.current || !client) return;
+    if (submitting.current || !client) return;
     if (form.trigger === "once") {
       const plan = oncePlan(form, live, Date.now());
       if ("error" in plan) {
         setError(t(plan.error));
         return;
       }
-      submittingOnce.current = true;
+      submitting.current = true;
       setBusy(true);
       setError(null);
       try {
@@ -338,12 +346,14 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
           setForm((current) => ({ ...current, targetKind: "sessions", sessionIds }));
         } else {
           setForm((current) => ({ ...current, text: "" }));
+          // 요청이 가는 동안 화면을 떠났으면 폼 효과가 초안을 지우지 못한다 — 여기서 지운다.
+          useAutomationStore.setState({ draft: null });
         }
         const ok = results.filter((result) => result.status === "fulfilled").length;
         if (ok > 0) flashToast(t("automation.form.scheduled", { n: ok }));
         await useScheduleStore.getState().refresh(client);
       } finally {
-        submittingOnce.current = false;
+        submitting.current = false;
         setBusy(false);
       }
       return;
@@ -367,6 +377,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
         return;
       }
     }
+    submitting.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -380,13 +391,16 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
         flashToast(t("automation.form.created"));
       }
       resetForm();
+      // 요청이 가는 동안 화면을 떠났으면 폼 효과가 초안을 지우지 못한다 — 여기서 지운다.
+      useAutomationStore.setState({ draft: null });
       await useAutomationStore.getState().refresh(client);
     } catch (err) {
       setError(t("automation.error.request", { message: messageOf(err) }));
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
-  }, [ai, busy, client, form, labelFor, live, onceOutcomes, resetForm, t]);
+  }, [ai, client, form, labelFor, live, onceOutcomes, resetForm, t]);
 
   const run = useCallback(
     async (work: (c: AutomationPageClient) => Promise<unknown>) => {
@@ -947,7 +961,8 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
               </p>
             ) : null}
             <div className="automation-form-buttons">
-              {editing ? (
+              {/* 고치던 규칙이나 쓰다 만 초안을 버리고 빈 폼으로 — 남아 있던 초안도 지운다. */}
+              {editing || formHasDraft(form) ? (
                 <button type="button" onClick={resetForm}>
                   {t("automation.form.cancel")}
                 </button>
@@ -1112,9 +1127,10 @@ function AiConnectionPanel(props: {
    * 프리셋을 눌렀다고 그 키가 그쪽으로 가지 않게. "모델 불러오기"를 직접 누르면 보낸다.
    * (저장된 키는 데몬이 저장한 서버에만 보낸다.)
    */
-  const keyOrigin = useRef<string | null>(null);
-  /** 키가 다른 서버 것이라 저절로 불러오지 않았다(안내를 보인다). */
-  const [keyHeld, setKeyHeld] = useState(false);
+  const [keyOrigin, setKeyOrigin] = useState<string | null>(null);
+  const keyBelongsElsewhere = (url: string, key: string, drop: boolean) =>
+    !drop && key.trim() !== "" && keyOrigin !== null && urlOrigin(url) !== keyOrigin;
+  const keyHeld = keyBelongsElsewhere(baseUrl, apiKey, dropKey);
   const showForm = state.status === "ready" && (editing || config === null);
 
   /** 모델 목록을 처음 상태로 — 늦게 오는 답도 버린다. */
@@ -1140,9 +1156,7 @@ function AiConnectionPanel(props: {
     const keyless = drop || isLoopbackUrl(url);
     const typed = !drop && key.trim() !== "";
     if (!typed && !keyless && !config?.has_key) return;
-    const held = typed && keyOrigin.current !== null && urlOrigin(url) !== keyOrigin.current;
-    setKeyHeld(held);
-    if (held) return;
+    if (keyBelongsElsewhere(url, key, drop)) return;
     void loadModels(url, key, drop);
   };
 
@@ -1158,8 +1172,7 @@ function AiConnectionPanel(props: {
     modelsAsked.current = asked;
     modelsBase.current = baseUrl;
     // 입력한 키를 이 서버로 보냈다 — 이제 이 서버의 키다.
-    if (apiKey) keyOrigin.current = urlOrigin(baseUrl);
-    setKeyHeld(false);
+    if (apiKey) setKeyOrigin(urlOrigin(baseUrl));
     setModels({ status: "loading" });
     try {
       const result = await client.automationAiModels({ base_url: baseUrl, api_key: apiKey });
@@ -1191,8 +1204,7 @@ function AiConnectionPanel(props: {
     setNote(null);
     setEditing(true);
     resetModels();
-    keyOrigin.current = null;
-    setKeyHeld(false);
+    setKeyOrigin(null);
     // 저장된 주소(와 키)로 바로 목록을 불러 둔다.
     if (config) void loadModels(config.base_url, "", false);
   };
@@ -1217,7 +1229,7 @@ function AiConnectionPanel(props: {
   };
 
   const save = async () => {
-    if (!client || busy) return;
+    if (!client || busy || keyHeld) return;
     const key = apiKey.trim();
     const params = {
       base_url: baseUrl.trim(),
@@ -1230,6 +1242,7 @@ function AiConnectionPanel(props: {
       setNote({ ok: false, text: t(problem) });
       return;
     }
+    if (params.api_key) setKeyOrigin(urlOrigin(params.base_url));
     setBusy("save");
     setNote(null);
     try {
@@ -1266,7 +1279,18 @@ function AiConnectionPanel(props: {
   };
 
   return (
-    <div className="automation-ai" role="group" aria-label={t("automation.ai.title")}>
+    <div
+      className="automation-ai"
+      role="group"
+      aria-label={t("automation.ai.title")}
+      // 연결 상자는 규칙 폼 안에 있다 — 입력 칸의 Enter가 규칙을 만들지 않고 연결을 저장하게.
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+        if (!(event.target as HTMLElement).matches("input")) return;
+        event.preventDefault();
+        void save();
+      }}
+    >
       <div className="automation-ai-head">
         <strong>{t("automation.ai.title")}</strong>
         {state.status === "ready" && config !== null && !showForm ? (
@@ -1344,8 +1368,7 @@ function AiConnectionPanel(props: {
                   setApiKey(event.target.value);
                   if (modelsAsked.current !== null) resetModels();
                   // 키를 적는 지금 주소 칸의 서버 몫이다(주소가 아직 없으면 처음 보내는 서버 몫).
-                  keyOrigin.current = urlOrigin(baseUrl);
-                  setKeyHeld(false);
+                  setKeyOrigin(urlOrigin(baseUrl));
                 }}
                 onBlur={() => autoLoadModels(baseUrl, apiKey, dropKey)}
               />
@@ -1423,7 +1446,7 @@ function AiConnectionPanel(props: {
               {t("automation.ai.models.fromList")}
             </button>
           ) : null}
-          {models.status === "idle" ? (
+          {keyHeld || models.status === "idle" ? (
             <small className="automation-hint" role={keyHeld ? "status" : undefined}>
               {t(keyHeld ? "automation.ai.models.keyElsewhere" : "automation.ai.models.hint")}
             </small>
@@ -1440,7 +1463,7 @@ function AiConnectionPanel(props: {
                 {t("automation.form.cancel")}
               </button>
             ) : null}
-            <button type="button" className="primary" disabled={busy !== null || !client} onClick={() => void save()}>
+            <button type="button" className="primary" disabled={busy !== null || !client || keyHeld} onClick={() => void save()}>
               {busy === "save" ? t("automation.ai.saving") : t("automation.ai.save")}
             </button>
           </div>

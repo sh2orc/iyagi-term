@@ -92,6 +92,13 @@ describe("settings schema", () => {
     ]);
   });
 
+  it("finds login startup only when the native setting is available", () => {
+    const include = (entry: { id: string }) => entry.id !== "loginAgent";
+    expect(searchItems("launchagent", t).map(i => i.id)).toEqual(["loginAgent"]);
+    expect(searchItems("launchagent", t, include)).toEqual([]);
+    expect(searchGroups("launchagent", t, include)).toEqual([]);
+  });
+
   it("AI 작업 빠른 설정·사용법·충돌 해결 담당을 한/영 낱말로 찾는다", () => {
     const ids = (query: string) => searchItems(query, t).map((i) => i.id);
     for (const query of ["빠른 설정", "quick setup", "로그인", "팀 만들기", "CLI"]) {

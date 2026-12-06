@@ -1,0 +1,96 @@
+/**
+ * 입력 초점을 보고 있는 탭의 터미널로 돌려준다 — 초점이 아무 데도 없을 때만.
+ *
+ * xterm은 자기 입력 칸(textarea)이 초점을 가져야 키를 받는다. 분할·탭 전환·pane 닫기·
+ * 대화상자나 메뉴 종료 뒤에는 있던 입력 칸이 DOM에서 빠져 초점이 body에 남고, 치는 글이
+ * 아무 터미널에도 닿지 않는다(pane을 다시 눌러야 한다).
+ *
+ * 다른 컨트롤(입력 칸·단추·메뉴 항목)이 초점을 갖고 있으면 건드리지 않는다. 옮기는 경우:
+ *   - 초점이 아무 데도 없을 때(body),
+ *   - 탭 막대의 항목(탭을 눌렀으면 그 탭에서 작업하려는 뜻이다),
+ *   - 다른 pane의 터미널 입력 칸(분할 뒤 다시 붙은 입력 칸이 초점을 지킨 엔진),
+ *   - 호출자가 자기 것이라 밝힌 단추(`anchor`) — 그 단추로 방금 터미널을 만들었을 때.
+ * 벨·토글 같은 상단 바 단추는 밝히지 않는다: 키보드로 닫은 사람은 그 단추에 머물러 다음
+ * 항목으로 가야 한다.
+ */
+import { useEffect, useRef, type RefObject } from "react";
+import type { SessionController } from "../features/terminal/sessionController";
+import { findLeaf } from "../features/terminal/splitTree";
+import { useWorkbenchStore } from "../store/workbenchStore";
+
+export function refocusActiveTerminal(
+  controller: Pick<SessionController, "focusPaneTerminal">,
+  anchor?: string,
+): void {
+  // DOM이 갖춰진 뒤(React가 바뀐 탭·pane을 그린 뒤) 본다.
+  requestAnimationFrame(() => {
+    const state = useWorkbenchStore.getState();
+    const leafId = state.focusedLeafId;
+    // 대화상자·이름 편집이 열려 있으면 그쪽 입력 칸의 것이다. 보고 있는 pane이 활성 탭
+    // 것일 때만(AI 작업 탭을 보는 동안은 건드리지 않는다).
+    if (state.page !== "terminal" || state.modal !== null || state.renamingTabId !== null || !leafId) return;
+    const tab = state.tabs.find((candidate) => candidate.id === state.activeTabId);
+    if (tab?.kind !== "terminal" || !tab.root || !findLeaf(tab.root, leafId)) return;
+    const active = document.activeElement;
+    // 이미 보고 있는 pane의 입력 칸이다.
+    if (active?.closest("[data-leaf-id]")?.getAttribute("data-leaf-id") === leafId) return;
+    const inTabBar = active?.closest(".tab-bar") != null;
+    const inTerminal = active?.classList.contains("xterm-helper-textarea") ?? false;
+    const onCallerButton = anchor !== undefined && active?.closest(anchor) != null;
+    if (active && active !== document.body && !inTabBar && !inTerminal && !onCallerButton) return;
+    controller.focusPaneTerminal(leafId);
+  });
+}
+
+/** 초점이 아무 데도 없는가 — 있던 요소가 DOM에서 빠졌거나(아직 body로 정리되기 전일 수도 있다) 처음부터 없다. */
+function focusIsLost(): boolean {
+  const active = document.activeElement;
+  return !active || active === document.body || !active.isConnected;
+}
+
+function firstFocusable(surface: HTMLElement): HTMLElement | null {
+  return surface.querySelector<HTMLElement>(
+    "button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex='-1'])",
+  );
+}
+
+/**
+ * 표면(패널·팝오버·메뉴)의 초점 규칙 — 트리거 단추는 마우스로 눌러도 초점을 가져가지
+ * 않는다(onMouseDown 기본 동작 막기). 그렇게 둔 채:
+ *  - 팝오버·메뉴(`surface`를 준 것)를 마우스로 열면 초점이 안의 첫 단추로 간다(pane ⋯
+ *    메뉴와 같은 규칙). 초점이 터미널에 남으면 xterm이 Esc를 자기 것으로 가져가 닫는
+ *    키가 닿지 않고, Tab도 셸로 가 버린다.
+ *  - 패널(`surface` 없음)은 초점을 건드리지 않는다 — 켜 둔 채 터미널에서 계속 일한다.
+ *  - 닫힐 때 초점이 사라졌으면(안의 "×"나 항목을 눌러 닫음) 키보드로 연 표면은 연 단추로,
+ *    마우스로 연 표면은 보고 있는 터미널로 돌려준다(refocusActiveTerminal). 터미널로
+ *    보내면 Tab·Shift+Tab이 모두 셸로 가서 키보드만 쓰는 사람이 빠져나올 수 없다.
+ * 초점이 다른 곳에 살아 있으면(바깥을 눌러 닫는 등) 건드리지 않는다.
+ * 키보드로 여는 길(Tab·Enter)은 그대로다: 단추가 초점을 지키고, Tab으로 안으로 들어간다.
+ */
+export function useSurfaceFocus(
+  open: boolean,
+  controller: Pick<SessionController, "focusPaneTerminal"> | null,
+  trigger: RefObject<HTMLElement>,
+  surface?: RefObject<HTMLElement>,
+): void {
+  const fromKeyboardRef = useRef(false);
+  const wasOpenRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (open) {
+      const button = trigger.current;
+      const fromKeyboard = button !== null && document.activeElement === button;
+      fromKeyboardRef.current = fromKeyboard;
+      const popup = surface?.current;
+      if (popup && !fromKeyboard) firstFocusable(popup)?.focus();
+      return;
+    }
+    if (!wasOpen || !focusIsLost()) return;
+    if (fromKeyboardRef.current && trigger.current?.isConnected) {
+      trigger.current.focus();
+      return;
+    }
+    if (controller) refocusActiveTerminal(controller);
+  }, [open, controller, trigger, surface]);
+}

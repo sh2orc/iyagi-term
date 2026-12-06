@@ -11,6 +11,8 @@ import {
   DEFAULT_PREFERENCES,
   MAX_BASE_FONT_SIZE,
   MIN_BASE_FONT_SIZE,
+  SETTINGS_KEPT_KEYS,
+  SETTINGS_RESET_KEYS,
   clampBaseFontSize,
   isPreferenceChanged,
   sanitizePreferences,
@@ -185,6 +187,16 @@ describe("preferences store", () => {
     usePreferences.getState().setBaseFontSize(20);
     usePreferences.getState().resetAll();
     expect({ ...usePreferences.getState() }).toMatchObject(DEFAULT_PREFERENCES);
+  });
+
+  it("되돌리기 범위 목록이 설정 전체를 빠짐없이 나눈다 — 안전 설정은 되돌리지 않는 쪽에 있다", () => {
+    const all = Object.keys(DEFAULT_PREFERENCES).sort();
+    expect([...SETTINGS_RESET_KEYS, ...SETTINGS_KEPT_KEYS].sort()).toEqual(all);
+    // 꺼 둔 자율 권한·켜 둔 킬 스위치가 "기본값으로 되돌리기" 한 번에 풀리면 안 된다.
+    for (const key of ["claudeFullAutonomy", "codexFullAutonomy", "gatewayBlocked", "gatewayObservability", "claudeProvider", "shortcutOverrides"]) {
+      expect(SETTINGS_RESET_KEYS).not.toContain(key);
+      expect(SETTINGS_KEPT_KEYS).toContain(key);
+    }
   });
 
   it("persists and rehydrates every value", async () => {

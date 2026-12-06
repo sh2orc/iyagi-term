@@ -31,18 +31,20 @@ import {
   searchItems,
   type SettingsGroupId,
 } from "../features/settings/schema";
-import { usePreferences } from "../store/preferences";
+import { SETTINGS_RESET_KEYS, usePreferences } from "../store/preferences";
 import { useShellProfileStore } from "../stores/shellProfileStore";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { useI18n, useI18nStore } from "../i18n";
 import "./settings.css";
 
 /**
- * 일반·터미널·자원 관리 그룹의 값만 되돌린다 — 실행 프로필과 사용자 셸은 그대로 둔다.
- * 자원 정책 변경분이 지워지면 컨트롤러가 데몬도 호스트 기본값으로 되돌린다.
+ * "기본값으로 되돌리기": 문구가 약속한 언어·테마·터미널·자원 관리 값만 되돌린다 — 실행
+ * 프로필·사용자 셸, 그리고 연동(CLI 자율 권한·게이트웨이 킬 스위치)·단축키·트랙패드는
+ * 그대로 둔다(preferences.SETTINGS_RESET_KEYS).
  */
 function resetDeclarativeSettings(): void {
-  usePreferences.getState().resetAll();
+  const { resetPreference } = usePreferences.getState();
+  for (const key of SETTINGS_RESET_KEYS) resetPreference(key);
   useI18nStore.getState().setLanguage(null);
   useShellProfileStore.getState().setDefault(null);
 }

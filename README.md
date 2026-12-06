@@ -27,11 +27,11 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.24](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.24)** (2026-12-06) —
-Terminals can hand their work to another agent, the header shows the git branch, and the mission,
-monitor and settings screens get fixes and additions. macOS only; Windows stays on
-[0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20).
-See [what's new](#whats-new-in-0124).
+**Latest: [0.1.25](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.25)** (2026-12-07) —
+Typing goes back to the terminal after menus, dialogs and panels, a slow call no longer makes
+sessions time out, and the login item, Auto Input and Settings get fixes. macOS only; Windows stays
+on [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20).
+See [what's new](#whats-new-in-0125).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -44,18 +44,18 @@ See [what's new](#whats-new-in-0124).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.24_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.24/IYAGI.Term_0.1.24_aarch64.dmg) | 18 MB | `96849bb3dd09544fbe2bf5acd15b259f1d40144ba6eb3898ba341d49dd3e66b5` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.25_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_aarch64.dmg) | 18 MB | `e3db8011dd7276d4db9643f9e66de3f3702a2cf4f9fbdaf89b1db295574ccc39` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.20_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64-setup.exe) | 12 MB | `d6649858489d60737e84c8c1d1548b5a3c1a2c1f8f5a38a4bfee544984235f53` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.20_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64_en-US.msi) | 16 MB | `6addc32eae800ae8eed553fb52dac2b49d7bae39d59273cbfbec49ca74cf99f0` |
 
-Windows installers for 0.1.24 have not been built yet, so the Windows button and rows
+Windows installers for 0.1.25 have not been built yet, so the Windows button and rows
 above point to 0.1.20.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.24_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.25_aarch64.dmg
 ```
 
 ```powershell
@@ -108,6 +108,21 @@ Every version is on the [releases page](https://github.com/sh2orc/iyagi-term/rel
 installer and notes. Until 0.1.2 the DMGs were committed under `releases/`; they now live only
 as release assets.
 </details>
+
+## What's new in 0.1.25
+
+- **Typing goes back to the terminal.** After a split, a tab switch, closing a pane or dialog, or
+  using the bell, status bar, shell picker or tab menu, the pane you see takes input again. Toolbar
+  buttons no longer take focus on a click, dialogs take focus and close with Esc, and Tab into a
+  pane makes it the focused pane.
+- **No more "rpc timed out" from a slow call.** AI writer connection calls, session search and the
+  process list run off the connection's request loop, so an unreachable AI address no longer
+  blocks attach and input.
+- **Login item.** Safe when two app processes register at once, and the row says when macOS needs
+  background activity approval.
+- **Auto Input and Settings.** A half-written rule survives leaving the page; Reset to defaults
+  keeps integrations, shortcuts and trackpad settings; clearing a custom font applies right away.
+- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
 
 ## What's new in 0.1.24
 
@@ -645,7 +660,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.24** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.25** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

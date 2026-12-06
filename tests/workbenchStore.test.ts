@@ -436,6 +436,15 @@ describe("tab rename", () => {
     store.closeTab("tab-1");
     expect(useWorkbenchStore.getState().renamingTabId).toBeNull();
   });
+
+  it("does not start editing a mission tab (its title belongs to the mission store)", () => {
+    resetStore();
+    const store = useWorkbenchStore.getState();
+    const missionTab = store.openMissionTab("m-1", "Mission");
+    expect(missionTab).not.toBeNull();
+    store.startTabRename(missionTab);
+    expect(useWorkbenchStore.getState().renamingTabId).toBeNull();
+  });
 });
 
 describe("broadcast input toggle", () => {

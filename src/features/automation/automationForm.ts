@@ -182,6 +182,18 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
   return form;
 }
 
+/**
+ * 쓰다 만 규칙이 있는가 — 화면을 떠나도 남길 가치가 있는 입력(보낼 글·목표·단계·이름·문구)이
+ * 하나라도 있거나, 고치던 규칙이다. 대상·시각 같은 기본값만 있는 폼은 초안이 아니다.
+ */
+export function formHasDraft(form: AutomationFormState): boolean {
+  return (
+    form.editingRuleId !== null
+    || [form.text, form.goal, form.name, form.phrase, form.stopPhrase, ...form.steps]
+      .some((value) => value.trim() !== "")
+  );
+}
+
 /** "값 + 단위"를 ms로. 숫자가 아니면 NaN(검증이 간격 오류로 잡는다). */
 function durationMs(value: string, unit: DurationUnit): number {
   const trimmed = value.trim();

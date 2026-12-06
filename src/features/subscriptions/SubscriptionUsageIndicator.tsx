@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
+import { ControllerContext } from "../../app/controllerContext";
+import { useSurfaceFocus } from "../../app/focusTerminal";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { isTauri } from "../bridge/ipc";
 import { refreshSubscriptionUsage, SUBSCRIPTION_REFRESH_EVENT } from "./client";
@@ -34,6 +36,13 @@ export function SubscriptionUsageIndicator(): JSX.Element {
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   const root = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  const popover = useRef<HTMLElement>(null);
+  // 마우스로 열면 초점이 팝오버 안으로(Esc로 바로 닫고 Tab으로 오가게 — pane ⋯ 메뉴와 같다),
+  // 닫혀 초점이 사라지면 키보드로 연 경우 이 단추로, 아니면 보고 있는 터미널로 돌려간다.
+  // 컨트롤러는 시험에서 없을 수 있다.
+  const controller = useContext(ControllerContext);
+  useSurfaceFocus(open, controller, button, popover);
   const refreshSequence = useRef(0);
   /** 마지막 갱신(수동·자동) 시작 시각 — 자동 갱신의 최소 간격 판단에 쓴다. */
   const lastRefreshAt = useRef<number | null>(null);
@@ -118,12 +127,15 @@ export function SubscriptionUsageIndicator(): JSX.Element {
   return (
     <div className="strip-subscriptions" ref={root}>
       <button
+        ref={button}
         type="button"
         className="strip-subscription-button"
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={summary || undefined}
         onClick={() => setOpen((value) => !value)}
+        // 마우스로 눌러도 초점을 가져가지 않는다(표시줄의 다른 단추·벨과 같은 규칙).
+        onMouseDown={(event) => event.preventDefault()}
       >
         {failed ? t("monitor.quota.queryFailed") : providers.length > 0 ? (
           <>
@@ -139,7 +151,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
         ) : t(loading ? "monitor.quota.loading" : "monitor.quota.empty")}
       </button>
       {open ? (
-        <section className="subscription-popover" role="dialog" aria-label={t("monitor.quota.title")}>
+        <section ref={popover} className="subscription-popover" role="dialog" aria-label={t("monitor.quota.title")}>
           <header>
             <strong>{t("monitor.quota.title")}</strong>
             <button type="button" disabled={loading} onClick={() => void refresh(true)}>

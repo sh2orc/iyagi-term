@@ -26,11 +26,11 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.24](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.24)** (2026-12-06) —
-터미널 작업을 다른 에이전트에게 넘길 수 있고, 헤더에 git 브랜치가 보이며, 미션·모니터·설정 화면이
-다듬어졌습니다. macOS 전용이며 Windows는
+**최신: [0.1.25](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.25)** (2026-12-07) —
+메뉴·대화상자·패널을 쓴 뒤 입력이 다시 터미널로 가고, 느린 호출 하나로 세션이 시간 초과되지 않으며,
+로그인 항목·자동 입력·설정이 다듬어졌습니다. macOS 전용이며 Windows는
 [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20)을 사용하세요.
-[새로운 점](#0124의-새로운-점)을 참고하세요.
+[새로운 점](#0125의-새로운-점)을 참고하세요.
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -43,17 +43,17 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.24_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.24/IYAGI.Term_0.1.24_aarch64.dmg) | 18 MB | `96849bb3dd09544fbe2bf5acd15b259f1d40144ba6eb3898ba341d49dd3e66b5` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.25_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_aarch64.dmg) | 18 MB | `e3db8011dd7276d4db9643f9e66de3f3702a2cf4f9fbdaf89b1db295574ccc39` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.20_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64-setup.exe) | 12 MB | `d6649858489d60737e84c8c1d1548b5a3c1a2c1f8f5a38a4bfee544984235f53` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.20_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64_en-US.msi) | 16 MB | `6addc32eae800ae8eed553fb52dac2b49d7bae39d59273cbfbec49ca74cf99f0` |
 
-0.1.24의 Windows 설치 파일은 아직 빌드하지 않아 위 Windows 버튼과 행은 0.1.20을 가리킵니다.
+0.1.25의 Windows 설치 파일은 아직 빌드하지 않아 위 Windows 버튼과 행은 0.1.20을 가리킵니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.24_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.25_aarch64.dmg
 ```
 
 ```powershell
@@ -104,6 +104,19 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 있습니다. 0.1.2까지는 DMG를 저장소의 `releases/`에 커밋했지만, 이제는 릴리스 첨부 파일로만
 배포합니다.
 </details>
+
+## 0.1.25의 새로운 점
+
+- **입력이 다시 터미널로.** 분할, 탭 전환, pane·대화상자 닫기, 벨·상태 표시줄·셸 선택·탭 메뉴를 쓴
+  뒤에 보고 있는 pane이 다시 입력을 받습니다. 상단 바 단추는 클릭해도 초점을 가져가지 않고, 대화상자는
+  열리면 초점을 받아 Esc로 닫히며, Tab으로 pane에 들어가면 그 pane이 선택됩니다.
+- **느린 호출로 인한 "rpc timed out" 해결.** AI 작성기 연결 호출, 세션 검색, 프로세스 목록을 연결의
+  요청 루프 밖에서 처리해, 응답 없는 AI 주소가 세션 연결과 입력을 막지 않습니다.
+- **로그인 항목.** 앱 두 개가 동시에 등록해도 안전하고, macOS의 백그라운드 실행 허용이 필요하면
+  알려 줍니다.
+- **자동 입력·설정.** 쓰다 만 규칙이 화면을 떠나도 남고, "기본값으로 되돌리기"는 연동·단축키·트랙패드
+  설정을 그대로 두며, 지정 글꼴을 지우면 바로 적용됩니다.
+- **업그레이드.** 설정 › 일반에서 데몬을 재시작하세요. 전체 노트: [RELEASE.md](RELEASE.md).
 
 ## 0.1.24의 새로운 점
 
@@ -603,7 +616,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.24**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.25**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 

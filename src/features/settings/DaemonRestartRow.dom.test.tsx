@@ -10,7 +10,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { t, useI18nStore } from "../../i18n";
-import type { DaemonClient } from "../daemon/client";
+import type { Platform } from "../terminal/shortcuts";
+import type { DaemonClient, LoginAgentStatus } from "../daemon/client";
 import { GeneralPanel } from "./GeneralPanel";
 
 let root: Root | null = null;
@@ -19,6 +20,7 @@ let container: HTMLElement | null = null;
 /** 행이 쓰는 seam만 갖춘 최소 DaemonClient. */
 function fakeClient(
   overrides: Partial<{
+    loginAgent: DaemonClient["loginAgent"];
     transportStatus: DaemonClient["transportStatus"];
     restartDaemon: DaemonClient["restartDaemon"];
   }> = {},
@@ -33,12 +35,12 @@ async function flush(): Promise<void> {
   });
 }
 
-async function render(client: DaemonClient): Promise<HTMLElement> {
+async function render(client: DaemonClient, platform?: Platform): Promise<HTMLElement> {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root?.render(<GeneralPanel client={client} />);
+    root?.render(<GeneralPanel client={client} platform={platform} />);
   });
   await flush();
   return container as HTMLElement;
@@ -123,5 +125,43 @@ describe("DaemonRestartRow", () => {
     const el = await render(fakeClient());
     expect(el.querySelector("[data-setting-id='daemonRestart']")).toBeNull();
     expect(el.querySelector("[data-setting-id='theme']")).not.toBeNull();
+  });
+});
+
+describe("macOS login startup settings", () => {
+  const row = "[data-setting-id='loginAgent']";
+  it("reads the native registration, repairs it, then removes it", async () => {
+    const loginAgent = vi.fn(async (enabled?: boolean): Promise<LoginAgentStatus> =>
+      enabled === undefined ? "needs_repair" : enabled ? "registered" : "disabled");
+    const el = await render(fakeClient({ loginAgent }), "darwin");
+    const controls = el.querySelector(row)!;
+    expect(controls.textContent).toContain(t("settings.item.loginAgent.needsRepair"));
+    await click(controls.querySelector("button"));
+    expect(loginAgent).toHaveBeenLastCalledWith(true);
+    expect(controls.textContent).toContain(t("settings.item.loginAgent.registered"));
+    await click(controls.querySelector("button"));
+    expect(loginAgent).toHaveBeenLastCalledWith(false);
+    expect(controls.textContent).toContain(t("settings.item.loginAgent.disabled"));
+  });
+
+  it("recovers after an OS error and shows pending background approval", async () => {
+    const loginAgent = vi.fn<NonNullable<DaemonClient["loginAgent"]>>()
+      .mockResolvedValueOnce("disabled").mockRejectedValueOnce("Permission denied")
+      .mockResolvedValueOnce("needs_approval").mockResolvedValueOnce("registered");
+    const el = await render(fakeClient({ loginAgent }), "darwin");
+    const controls = el.querySelector(row)!;
+    await click(controls.querySelector("button"));
+    expect(controls.querySelector("[role=alert]")?.textContent).toContain("Permission denied");
+    await click(controls.querySelector("button"));
+    expect(controls.textContent).toContain(t("settings.item.loginAgent.needsApproval"));
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(controls.textContent).toContain(t("settings.item.loginAgent.registered"));
+  });
+
+  it("does not query the OS on other platforms", async () => {
+    const loginAgent = vi.fn();
+    const el = await render(fakeClient({ loginAgent }), "linux");
+    expect(el.querySelector(row)).toBeNull();
+    expect(loginAgent).not.toHaveBeenCalled();
   });
 });

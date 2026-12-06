@@ -399,7 +399,7 @@ export interface RetentionSetLimitResult {
  * RPC methods from 01-contracts §4. `sessionAck` is fire-and-forget on the
  * data connection (정상 처리 시 별도 응답 없음).
  */
-export type LoginAgentStatus = "disabled" | "registered" | "needs_repair";
+export type LoginAgentStatus = "disabled" | "registered" | "needs_repair" | "needs_approval";
 
 export interface DaemonClient {
   /** The native macOS login registration. Omit enabled to inspect it. */

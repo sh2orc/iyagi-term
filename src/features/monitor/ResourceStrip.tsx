@@ -5,8 +5,10 @@
  * 않는다. 클릭하면 5분 그래프 drawer가 열린다.
  */
 
-import { memo, useMemo } from "react";
+import { memo, useContext, useMemo, useRef } from "react";
 import { useI18n } from "../../i18n";
+import { ControllerContext } from "../../app/controllerContext";
+import { useSurfaceFocus } from "../../app/focusTerminal";
 import type { HostSample } from "../../generated/HostSample";
 import type { Metric } from "../../generated/Metric";
 import { useWorkbenchStore } from "../../store/workbenchStore";
@@ -67,16 +69,29 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
   });
   const setGraphDrawer = useWorkbenchStore((s) => s.setGraphDrawer);
   const toggleQueueDrawer = useWorkbenchStore((s) => s.toggleQueueDrawer);
+  const graphDrawerOpen = useWorkbenchStore((s) => s.graphDrawerOpen);
+  const queueDrawerOpen = useWorkbenchStore((s) => s.queueDrawerOpen);
+  // 표시줄 단추도 벨·상단 바 토글과 같은 규칙이다 — 마우스로 눌러도 초점을 가져가지 않아,
+  // 패널을 켜 둔 채 터미널에서 계속 일한다. 패널이 닫혀 초점이 사라지면(안의 "×")
+  // 키보드로 연 경우 이 단추로, 아니면 터미널로 돌려준다.
+  // 컨트롤러는 시험(SSR·단독 렌더)에서 없을 수 있다 — 그때는 초점을 단추로만 돌려준다.
+  const controller = useContext(ControllerContext);
+  const graphButton = useRef<HTMLButtonElement>(null);
+  const queueButton = useRef<HTMLButtonElement>(null);
+  useSurfaceFocus(graphDrawerOpen, controller, graphButton);
+  useSurfaceFocus(queueDrawerOpen, controller, queueButton);
 
   const segments = host ? buildSegments(host, t, yielded) : emptySegments(t);
 
   return (
     <footer className="resource-strip" style={{ height: RESOURCE_STRIP_PX }} role="contentinfo">
       <button
+        ref={graphButton}
         type="button"
         className="strip-metrics"
         aria-label={t("monitor.strip.openGraph")}
         onClick={() => setGraphDrawer(true)}
+        onMouseDown={(event) => event.preventDefault()}
       >
         {segments.map((seg) => (
           <span
@@ -91,11 +106,13 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
       </button>
       <SubscriptionUsageIndicator />
       <button
+        ref={queueButton}
         type="button"
         className="strip-managed"
         aria-label={t("monitor.strip.openQueue")}
         title={t("monitor.strip.agentsTitle")}
         onClick={() => toggleQueueDrawer()}
+        onMouseDown={(event) => event.preventDefault()}
       >
         {agents.total === 0
           ? <span className="strip-agents-none">{t("monitor.strip.noAgents")}</span>

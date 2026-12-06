@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MockDaemonClient } from "../features/daemon/mockClient";
 import type { SettingsGroupId } from "../features/settings/schema";
 import { t } from "../i18n";
+import { DEFAULT_PREFERENCES, usePreferences } from "../store/preferences";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { SettingsPage } from "./SettingsPage";
 
@@ -25,6 +26,7 @@ afterEach(() => {
   container.remove();
   client.dispose();
   useWorkbenchStore.setState({ settingsGroup: initialGroup });
+  usePreferences.getState().resetAll();
   vi.unstubAllGlobals();
 });
 
@@ -72,4 +74,33 @@ it("관리 실행으로 바로 진입해도 그룹을 왕복하면 실행 인수
   await openGroup("run");
   expect(args().value).toBe("--verbose");
   expect(snapshot).toHaveBeenCalledTimes(1);
+});
+
+it("'기본값으로 되돌리기'는 문구가 약속한 값만 되돌리고 연동·단축키·트랙패드는 그대로 둔다", async () => {
+  const prefs = usePreferences.getState();
+  prefs.setTheme("dark");
+  prefs.setBaseFontSize(20);
+  // 꺼 둔 자율 권한·켜 둔 게이트웨이 킬 스위치·다른 제공자·바꾼 단축키.
+  prefs.setCliAutonomy("claude", false);
+  prefs.setCliAutonomy("codex", false);
+  prefs.setClaudeProvider("zai-coding-plan");
+  prefs.setGatewayBlocked(true);
+  prefs.setShortcutOverride("close-pane", { code: "KeyW", ctrl: false, meta: true, shift: true });
+  prefs.setTabSwipe({ enabled: false });
+  await mount("general");
+  const button = (text: string) =>
+    [...container.querySelectorAll<HTMLButtonElement>("button")].find((item) => item.textContent?.trim() === text);
+  await act(async () => button(t("settings.resetAll"))!.click());
+  expect(container.textContent).toContain(t("settings.resetAllConfirm"));
+  await act(async () => button(t("settings.resetAllConfirmButton"))!.click());
+  const after = usePreferences.getState();
+  expect(after.theme).toBe(DEFAULT_PREFERENCES.theme);
+  expect(after.baseFontSize).toBe(DEFAULT_PREFERENCES.baseFontSize);
+  expect(after.claudeFullAutonomy).toBe(false);
+  expect(after.codexFullAutonomy).toBe(false);
+  expect(after.claudeProvider).toBe("zai-coding-plan");
+  expect(after.gatewayBlocked).toBe(true);
+  expect(after.shortcutOverrides["close-pane"]).toEqual({ code: "KeyW", ctrl: false, meta: true, shift: true });
+  expect(after.tabSwipe.enabled).toBe(false);
+  usePreferences.getState().resetAll();
 });

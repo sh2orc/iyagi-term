@@ -9,10 +9,8 @@ use std::fs::{self, DirBuilder, File};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 const LABEL: &str = "ai.iyagi.term.daemon";
-static REGISTRATION: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
@@ -43,6 +41,7 @@ pub enum Registration {
     Disabled,
     Registered,
     NeedsRepair,
+    NeedsApproval,
 }
 
 fn denied(path: &Path) -> io::Error {
@@ -113,6 +112,22 @@ fn registration(
     source: Option<&Path>,
 ) -> io::Result<Registration> {
     let dir = agent_directory(home, enabled == Some(true))?;
+    // Two app processes with different data directories can manage the same
+    // per-user item. Hold the directory, which survives plist replacement.
+    let _write_guard = if enabled.is_some() {
+        match File::open(&dir) {
+            Ok(directory) => {
+                directory.lock()?;
+                Some(directory)
+            }
+            Err(e) if enabled == Some(false) && e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Registration::Disabled);
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
     let path = dir.join(format!("{LABEL}.plist"));
     let existing = read_job(&path)?;
     if enabled == Some(false) {
@@ -130,7 +145,11 @@ fn registration(
     metadata(data, true)?;
     metadata(&data.join("bin"), true)?;
     let bundled_size = source.and_then(|p| fs::metadata(p).ok()).map(|m| m.len());
-    let executable = metadata(binary, false)?.is_some_and(|m| {
+    let binary_metadata = match metadata(binary, false) {
+        Err(_) if enabled.is_none() => return Ok(Registration::NeedsRepair),
+        result => result?,
+    };
+    let executable = binary_metadata.is_some_and(|m| {
         m.mode() & 0o100 != 0 && m.len() > 0 && bundled_size.is_none_or(|size| m.len() == size)
     });
     if enabled.is_none() {
@@ -171,10 +190,33 @@ fn registration(
     Ok(Registration::Registered)
 }
 
+// The framework predates macOS 13. The class lookup is optional on older
+// runtimes, where installing a user plist remains supported.
+#[link(name = "ServiceManagement", kind = "framework")]
+extern "C" {}
+
+fn requires_system_approval(path: &Path) -> bool {
+    use objc2::runtime::AnyClass;
+    use objc2_foundation::NSURL;
+    if !objc2::available!(macos = 13.0) {
+        return false;
+    }
+    objc2::rc::autoreleasepool(|_| {
+        let Some(service) = AnyClass::get(c"SMAppService") else {
+            return false;
+        };
+        let Some(url) = NSURL::from_file_path(path) else {
+            return false;
+        };
+        // SAFETY: +statusForLegacyURL: accepts an NSURL and returns NSInteger.
+        let status: isize = unsafe { objc2::msg_send![service, statusForLegacyURL: &*url] };
+        status == 2 // SMAppServiceStatusRequiresApproval
+    })
+}
+
 #[tauri::command]
 pub async fn macos_login_agent(enabled: Option<bool>) -> Result<Registration, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = REGISTRATION.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::home_dir()
             .filter(|p| p.is_absolute())
             .ok_or("Cannot locate the user home directory")?;
@@ -184,7 +226,18 @@ pub async fn macos_login_agent(enabled: Option<bool>) -> Result<Registration, St
         } else {
             None
         };
-        registration(&home, &data, enabled, source.as_deref()).map_err(|e| e.to_string())
+        let state =
+            registration(&home, &data, enabled, source.as_deref()).map_err(|e| e.to_string())?;
+        let plist = home
+            .join("Library/LaunchAgents")
+            .join(format!("{LABEL}.plist"));
+        Ok::<_, String>(
+            if state == Registration::Registered && requires_system_approval(&plist) {
+                Registration::NeedsApproval
+            } else {
+                state
+            },
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -235,6 +288,116 @@ mod tests {
         assert_eq!(set(Some(false)), Registration::Disabled);
         assert!(!path.exists());
         assert_eq!(fs::read(binary).unwrap(), b"fixture daemon");
+    }
+
+    #[test]
+    fn concurrent_registration_publishes_one_complete_job() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let data = root.join("data");
+        let source = root.join("bundled-daemon");
+        fs::write(&source, b"fixture daemon").unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    assert_eq!(
+                        registration(root, &data, Some(true), Some(&source)).unwrap(),
+                        Registration::Registered
+                    );
+                });
+            }
+        });
+        let agents = agent_directory(root, false).unwrap();
+        assert_eq!(fs::read_dir(&agents).unwrap().count(), 1);
+        assert_eq!(
+            read_job(&agents.join(format!("{LABEL}.plist"))).unwrap(),
+            Some(Job::new(&data).unwrap())
+        );
+    }
+
+    // Explicit opt-in: exercises the OS login job manager with a unique label
+    // and an empty data directory, never touching the user's login plist.
+    #[test]
+    #[ignore = "requires a macOS GUI session and IYAGI_TERMD_TEST_BINARY"]
+    fn launchd_starts_the_daemon_and_a_second_starter_keeps_its_session() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        struct LoadedJob(String);
+        impl Drop for LoadedJob {
+            fn drop(&mut self) {
+                let _ = Command::new("/bin/launchctl")
+                    .args(["bootout", &self.0])
+                    .output();
+            }
+        }
+
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let home = root.path();
+        let data = home.join("test data");
+        let source =
+            PathBuf::from(std::env::var_os("IYAGI_TERMD_TEST_BINARY").expect("built daemon path"));
+        registration(home, &data, Some(true), Some(&source)).unwrap();
+        let path = agent_directory(home, false)
+            .unwrap()
+            .join(format!("{LABEL}.plist"));
+        let mut plist = plist::Value::from_file(&path).unwrap();
+        let label = format!("{LABEL}.test-{}", uuid::Uuid::new_v4());
+        let domain = format!("gui/{}", unsafe { libc::geteuid() });
+        let target = format!("{domain}/{label}");
+        let job = plist.as_dictionary_mut().unwrap();
+        job.insert("Label".into(), label.clone().into());
+        let environment: plist::Dictionary = [
+            ("HOME", home.to_str().unwrap()),
+            ("XDG_DATA_HOME", home.to_str().unwrap()),
+            ("PATH", "/usr/bin:/bin"),
+            ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), plist::Value::from(v)))
+        .collect();
+        job.insert("EnvironmentVariables".into(), environment.into());
+        let test_plist = home.join(format!("{label}.plist"));
+        plist.to_file_xml(&test_plist).unwrap();
+        fs::create_dir_all(data.join("runtime")).unwrap();
+        fs::write(data.join("runtime/daemon.lock"), "torn old marker").unwrap();
+        let boot = Command::new("/bin/launchctl")
+            .args(["bootstrap", &domain])
+            .arg(&test_plist)
+            .output()
+            .unwrap();
+        assert!(
+            boot.status.success(),
+            "bootstrap: {}",
+            String::from_utf8_lossy(&boot.stderr)
+        );
+        let _job = LoadedJob(target);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !data.join("runtime/endpoint").is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "daemon did not publish an endpoint"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let token = fs::read(data.join("runtime/token")).unwrap();
+        registration(home, &data, Some(false), None).unwrap();
+        let other = Command::new(&source)
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .arg("--data-dir")
+            .arg(&data)
+            .output()
+            .unwrap();
+        assert_eq!(
+            other.status.code(),
+            Some(3),
+            "expected the existing daemon to own the directory"
+        );
+        assert_eq!(fs::read(data.join("runtime/token")).unwrap(), token);
     }
 
     #[test]

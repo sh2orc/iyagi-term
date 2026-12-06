@@ -480,6 +480,7 @@ where
                             continue 'connection;
                         }
                     }
+                    let started = std::time::Instant::now();
                     let outcome = dispatch::route(
                         Arc::clone(&state_for_loop),
                         &conn_for_loop,
@@ -489,6 +490,12 @@ where
                         &mut violations,
                     )
                     .await;
+                    // 인라인 처리 동안 이 연결의 다음 요청은 모두 기다린다 — 범인을 남긴다.
+                    let held = started.elapsed();
+                    if held >= Duration::from_secs(1) {
+                        tracing::warn!(method = %req.method, held_ms = held.as_millis() as u64,
+                            "rpc held the connection's request loop");
+                    }
                     match outcome {
                         dispatch::Outcome::Reply(value) => {
                             let closed = closed_wait.as_mut();

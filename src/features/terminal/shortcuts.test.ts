@@ -179,6 +179,31 @@ describe("mapShortcut — 배치 편집 (layout-editor)", () => {
     ).toBe("layout-editor");
   });
 
+  it("옮긴 뒤에는 옛 기본 조합은 터미널로 간다 — 표와 메뉴는 새 조합만 보여 준다", () => {
+    const overrides = { "layout-editor": { code: "KeyL", ctrl: true, meta: false, shift: true } };
+    expect(
+      mapShortcut(keyEvent({ code: "KeyG", ctrlKey: true, shiftKey: true }), { ...winCtx, overrides }),
+    ).toBeNull();
+    // 다른 액션의 기본 조합은 그대로다.
+    expect(
+      mapShortcut(keyEvent({ code: "KeyP", ctrlKey: true, shiftKey: true }), { ...winCtx, overrides }),
+    ).toBe("palette");
+    // 자기 기본 조합을 그대로 다시 지정한 것은 아무것도 바꾸지 않는다.
+    const same = { "layout-editor": { code: "KeyG", ctrl: true, meta: false, shift: true } };
+    expect(
+      mapShortcut(keyEvent({ code: "KeyG", ctrlKey: true, shiftKey: true }), { ...winCtx, overrides: same }),
+    ).toBe("layout-editor");
+  });
+
+  it("재정의도 반복 정책을 우회하지 못한다 — 누르고 있어도 분할은 한 번, 줌만 연속", () => {
+    const split = { "split-row": { code: "KeyK", ctrl: true, meta: false, shift: true } };
+    const held = keyEvent({ code: "KeyK", ctrlKey: true, shiftKey: true, repeat: true });
+    expect(mapShortcut(keyEvent({ code: "KeyK", ctrlKey: true, shiftKey: true }), { ...winCtx, overrides: split })).toBe("split-row");
+    expect(mapShortcut(held, { ...winCtx, overrides: split })).toBeNull();
+    const zoom = { "zoom-in": { code: "Equal", ctrl: true, meta: false, shift: true } };
+    expect(mapShortcut(keyEvent({ code: "Equal", ctrlKey: true, shiftKey: true, repeat: true }), { ...winCtx, overrides: zoom })).toBe("zoom-in");
+  });
+
   it("validateShortcutOverrides: 다른 액션을 darwin 기본 Cmd+Shift+G에 배정하면 충돌", () => {
     const overrides = { copy: { code: "KeyG", ctrl: false, meta: true, shift: true } };
     expect(validateShortcutOverrides(overrides, "darwin")).toEqual([

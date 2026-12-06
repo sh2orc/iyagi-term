@@ -52,6 +52,11 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
     }
     // 수정키 단독 입력은 조합이 아니므로 계속 기다린다.
     if (["Control", "Shift", "Alt", "Meta"].includes(event.key)) return;
+    // Alt 조합은 터미널의 Meta로 남겨 둔다(앱이 받지 않는다). Alt를 빼고 저장하면 다른 조합이 된다.
+    if (event.altKey) {
+      setCaptureError(t("settings.shortcuts.error.reserved"));
+      return;
+    }
     const binding: KeyBinding = {
       code: event.code,
       ctrl: event.ctrlKey,

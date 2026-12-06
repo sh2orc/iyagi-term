@@ -14,6 +14,7 @@ import { flashToast } from "../../store/workbenchStore";
 import { maybeDesktopNotify, useNotificationStore } from "../notifications/notificationStore";
 import { t } from "../../i18n";
 import { automationReasonText, holdNeedsAttention, isLiveRule } from "./automationSpec";
+import type { AutomationFormState } from "./automationForm";
 
 /** 스토어가 쓰는 클라이언트 계약(시험 주입용 좁힘). */
 export type AutomationListClient = Pick<DaemonClient, "automationList">;
@@ -31,6 +32,11 @@ interface AutomationState {
   unsupported: boolean;
   /** 마지막 조회 실패(있으면). 목록은 직전 값을 유지한다. */
   error: string | null;
+  /**
+   * 자동 입력 화면의 규칙 폼 — 화면은 나갈 때마다 사라지므로 쓰다 만 것을 여기 두었다가
+   * 돌아오면 그대로 이어 쓴다(메모리뿐: 앱을 끄면 사라진다).
+   */
+  draft: AutomationFormState | null;
   refresh(client: AutomationListClient): Promise<void>;
 }
 
@@ -49,6 +55,7 @@ export const useAutomationStore = create<AutomationState>((set) => ({
   loaded: false,
   unsupported: false,
   error: null,
+  draft: null,
   refresh: async (client) => {
     const seq = ++refreshSeq;
     try {

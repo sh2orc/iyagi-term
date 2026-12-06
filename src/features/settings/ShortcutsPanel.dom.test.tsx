@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { usePreferences } from "../../store/preferences";
+import { t } from "../../i18n";
 import { OVERRIDABLE_ACTIONS } from "../terminal/shortcuts";
 import { ShortcutsPanel } from "./ShortcutsPanel";
 
@@ -50,4 +51,12 @@ it("기록 중 Tab으로 빠져나가고, 다시 변경을 선택한 뒤에만 �
   expect(usePreferences.getState().shortcutOverrides[OVERRIDABLE_ACTIONS[0]]).toEqual({
     code: "KeyY", meta: true, ctrl: false, shift: false,
   });
+});
+
+it("Alt 조합은 받지 않는다 — Alt를 빼고 다른 조합으로 저장하지 않고 사유를 보인 채 계속 기록한다", () => {
+  // ⌘⌥L: 예전에는 Alt를 빼고 ⌘L로 저장해, 누른 조합은 안 되고 ⌘L이 동작했다.
+  expect(press(document.activeElement!, "¬", "KeyL", { metaKey: true, altKey: true }).defaultPrevented).toBe(true);
+  expect(usePreferences.getState().shortcutOverrides).toEqual({});
+  expect(host.textContent).toContain(t("settings.shortcuts.error.reserved"));
+  expect(host.querySelector(".shortcut-capturing")).not.toBeNull();
 });

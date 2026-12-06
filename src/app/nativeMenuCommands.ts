@@ -64,6 +64,8 @@ export interface NativeMenuCommandDeps {
 /** 터미널 화면에서만 결과가 보이는 명령 — 다른 화면에서 고르면 먼저 돌아간다. */
 const TERMINAL_PAGE_COMMANDS: ReadonlySet<NativeMenuCommand> = new Set<NativeMenuCommand>([
   "new-terminal",
+  // 빈 탭이 숨은 워크벤치에서 열려 아무 일도 없어 보이지 않게 — 돌아가서 보여 준다.
+  "new-tab",
   "split-row",
   "split-column",
   "copy-selection",

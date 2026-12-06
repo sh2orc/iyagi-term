@@ -167,6 +167,9 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
       className={`terminal-pane${focused ? " focused" : ""}${broadcasting ? " broadcasting" : ""}`}
       data-leaf-id={leafId}
       onMouseDown={onFocus}
+      // 입력 칸이 키보드로 초점을 받으면(Tab 이동 등) 보고 있는 pane도 따라간다 — 초점과
+      // focusedLeafId가 어긋나면 Cmd+W·붙여넣기·확대가 다른 pane에 닿는다.
+      onFocus={() => useWorkbenchStore.getState().focusPane(leafId)}
       onMouseDownCapture={onRightButtonCapture}
       onMouseUpCapture={onRightButtonCapture}
       onContextMenu={onContextMenu}

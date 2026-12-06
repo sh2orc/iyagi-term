@@ -614,8 +614,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     return get().activeTabId === target.id;
   },
 
+  // 이름 편집은 terminal 탭 전용(05 §2) — mission 계열 탭은 편집 칸이 열려도 저장될 것이
+  // 없고(제목의 정본은 missionStore) 그동안 창 단축키가 전부 막힌다.
   startTabRename: (tabId) =>
-    set((s) => (tabId === null || s.tabs.some((t) => t.id === tabId) ? { renamingTabId: tabId } : s)),
+    set((s) => (tabId === null || s.tabs.some((t) => t.id === tabId && t.kind === "terminal") ? { renamingTabId: tabId } : s)),
 
   renameTab: (tabId, title) =>
     set((s) => {

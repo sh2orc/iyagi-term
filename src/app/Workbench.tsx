@@ -45,6 +45,8 @@ import { ModalHost } from "./Modals";
 import { isTauri } from "../features/bridge/ipc";
 import { installNativeMenu } from "./nativeMenu";
 import { requestCloseTab } from "./tabCommands";
+import { refocusActiveTerminal } from "./focusTerminal";
+import { fontFamilyToApply } from "../features/terminal/defaultFont";
 import { LiveTabItem } from "./TabItem";
 import { LayoutDragLayer } from "./LayoutDragLayer";
 import { layoutPageAllowsAction, leavesLayoutPage } from "./layoutPage";
@@ -302,18 +304,21 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   // 기본 글자 크기 "자체"가 바뀐 경우에만 fontSize를 전달한다 — 그 외
   // 설정(테마·커서·스크롤백) 변경이 pane 줌을 리셋하지 않게(W2 검토).
   const lastBaseFontRef = useRef<number | null>(null);
+  // 마지막으로 터미널에 적용한 글꼴 패밀리가 사용자 지정이었는가 — 자동으로 돌아온 때에만
+  // 기본 스택을 다시 준다(fontFamilyToApply).
+  const lastFontFamilyRef = useRef<string | null>(null);
   useEffect(() => {
     const applyToTerminals = (theme: ResolvedTheme): void => {
       const prefs = usePreferences.getState();
       const baseChanged =
         lastBaseFontRef.current !== null && lastBaseFontRef.current !== prefs.baseFontSize;
       lastBaseFontRef.current = prefs.baseFontSize;
+      const fontFamily = fontFamilyToApply(prefs.fontFamily, lastFontFamilyRef.current !== null);
+      lastFontFamilyRef.current = prefs.fontFamily;
       controller.registry.applyGlobalPreferences({
         theme: terminalTheme(theme),
         ...(baseChanged ? { fontSize: prefs.baseFontSize } : {}),
-        // null(자동)은 지정이 아니라 판단 보류 — 터미널 생성 시점의
-        // 리졸버 결과(내장/설치 폰트)를 그대로 쓰게 한다.
-        ...(prefs.fontFamily !== null ? { fontFamily: prefs.fontFamily } : {}),
+        ...(fontFamily !== null ? { fontFamily } : {}),
         cursorStyle: prefs.cursorStyle,
         scrollback: prefs.scrollbackLines,
       });
@@ -535,6 +540,8 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   const setToast = useWorkbenchStore((s) => s.setToast);
   const workspaceSaveIssue = useSyncExternalStore(subscribeWorkspaceSaveIssue, getWorkspaceSaveIssue, () => null);
   const page = useWorkbenchStore((s) => s.page);
+  const modal = useWorkbenchStore((s) => s.modal);
+  const focusedLeafId = useWorkbenchStore((s) => s.focusedLeafId);
   const missionCreate = useWorkbenchStore((s) => s.missionCreate);
   const loading = <div role="status">{i18n.t("agentSessions.loading")}</div>;
   const settingsOpen = page === "settings";
@@ -554,6 +561,14 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     });
     return () => cancelAnimationFrame(frame);
   }, [pageOpen, controller]);
+
+  // 분할·탭 전환·pane 닫기·대화상자 종료·이름 편집 끝 뒤에는 초점이 body로 떨어진다 — 있던
+  // 입력 칸이 DOM에서 빠졌거나 대화상자가 닫혔기 때문이다. 초점이 아무 데도 없을 때만
+  // 보고 있는 pane의 터미널로 돌려준다(focusTerminal.ts).
+  useEffect(() => {
+    if (pageOpen || modal !== null || renamingTabId !== null) return;
+    refocusActiveTerminal(controller);
+  }, [pageOpen, modal, renamingTabId, activeTabId, focusedLeafId, controller]);
 
   // 트랙패드 두 손가락 가로 스와이프로 탭 전환(features/terminal/tabSwipe.ts).
   // capture 단계의 non-passive wheel 하나로 처리하고, 설정·배치 편집 화면이
@@ -632,7 +647,12 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
                 terminalTabCount={terminalTabCount}
                 active={tab.id === activeTabId}
                 renaming={tab.id === renamingTabId}
-                onSelect={() => setActiveTab(tab.id)}
+                onSelect={() => {
+                  setActiveTab(tab.id);
+                  // 누른 탭에 초점이 남으면(tabIndex=0) 치는 글이 아무 터미널에도 닿지 않는다.
+                  // 우클릭 메뉴·이름 편집이 그 사이에 열리면 그쪽이 가진 초점을 그대로 둔다.
+                  refocusActiveTerminal(controller);
+                }}
                 onClose={() => closeTab(tab.id)}
                 onCloseAll={() => controller.requestCloseAllTabs()}
                 onMoveLeft={() => controller.moveTab(tab.id, -1)}
@@ -659,7 +679,11 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
             <NewMissionButton />
             <ShellPicker
               platform={platform}
-              onNewTerminal={(shell) => controller.newTerminal(shell)}
+              onNewTerminal={(shell) => {
+                // 이 단추가 초점을 가진 채(마우스·Enter) 새 pane을 만들었다 — 단추에 머물지 않고
+                // 그 pane이 바로 입력을 받게 한다(focusTerminal.ts).
+                if (controller.newTerminal(shell)) refocusActiveTerminal(controller, ".shell-picker");
+              }}
             />
             <button
               type="button"
@@ -925,7 +949,7 @@ function EmptyMissionCard(): JSX.Element | null {
  * 한다. 켤 때만 toast로 한 번 더 알린다 — 끄는 쪽은 위험하지 않다.
  * 라벨 텍스트 대신 방송(전파) 아이콘 — 이름은 aria-label·title이 유지한다.
  */
-function BroadcastToggle(): JSX.Element {
+export function BroadcastToggle(): JSX.Element {
   const { t: translate } = useI18n();
   const controller = useController();
   const on = useWorkbenchStore((s) => s.broadcastInput);
@@ -938,6 +962,9 @@ function BroadcastToggle(): JSX.Element {
       aria-label={translate("app.broadcast.label")}
       title={hint}
       onClick={() => controller.toggleBroadcast()}
+      // 마우스로 눌러도 초점을 가져가지 않는다(pane 배지·벨과 같은 규칙) — 켠 뒤에 그대로
+      // 입력할 수 있게. 키보드로 누르는 길(Tab·Enter)은 그대로다.
+      onMouseDown={(event) => event.preventDefault()}
     >
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="1.8" />
@@ -976,7 +1003,7 @@ function LayoutEditorButton({ platform }: { platform: Platform }): JSX.Element {
   );
 }
 
-function LanguageToggle(): JSX.Element {
+export function LanguageToggle(): JSX.Element {
   const { language, t } = useI18n();
   const setLanguage = useI18nStore((s) => s.setLanguage);
   const next: Language = language === "ko" ? "en" : "ko";
@@ -988,6 +1015,9 @@ function LanguageToggle(): JSX.Element {
       // 지구본 아이콘에는 현재 언어가 안 보이므로 title에 전환 방향을 함께 적는다.
       title={`${t("app.lang.toggle")} (${language.toUpperCase()} → ${next.toUpperCase()})`}
       onClick={() => setLanguage(next)}
+      // 마우스로 눌러도 초점을 가져가지 않는다(pane 배지·벨과 같은 규칙) — 바꾼 뒤에 그대로
+      // 입력할 수 있게. 키보드로 누르는 길(Tab·Enter)은 그대로다.
+      onMouseDown={(event) => event.preventDefault()}
     >
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="9" />

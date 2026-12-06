@@ -65,7 +65,7 @@ export function isFontRendered(family: string, measure: (font: string) => number
   return false;
 }
 
-/** 브라우저 전용 결정 경로(xtermSetup에서만 부른다). */
+/** 브라우저 전용 결정 경로(xtermSetup·fontFamilyToApply가 부른다). */
 export function resolveDefaultFontFamily(): string {
   if (typeof document === "undefined") return LATIN_FALLBACK_STACK;
   const ctx = document.createElement("canvas").getContext("2d");
@@ -75,6 +75,21 @@ export function resolveDefaultFontFamily(): string {
     return ctx.measureText(PROBE_TEXT).width;
   };
   return pickDefaultFontFamily((family) => isFontRendered(family, measure));
+}
+
+/**
+ * 살아 있는 터미널에 지금 적용할 글꼴 패밀리. 설정이 null(자동)은 지정이 아니라 판단 보류다 —
+ * 지정 글꼴을 쓴 적이 없으면 각 터미널이 만들어질 때 고른 기본 스택을 그대로 두고(null),
+ * 지정 글꼴에서 자동으로 돌아왔으면(칸을 비우거나 되돌리기) 기본 스택을 다시 준다 — 그대로
+ * 두면 열린 터미널은 앱을 다시 띄울 때까지 지정 글꼴에 머문다.
+ */
+export function fontFamilyToApply(
+  preference: string | null,
+  wasCustom: boolean,
+  defaultFamily: () => string = resolveDefaultFontFamily,
+): string | null {
+  if (preference !== null) return preference;
+  return wasCustom ? defaultFamily() : null;
 }
 
 /** 기본 lineHeight — Menlo 13px 기준 행 높이 21px. Nanum Gothic Coding은

@@ -5,6 +5,45 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md).
 
+## 0.1.26 — 2026-12-07
+
+Opening Auto Input no longer drops the app's connection to the daemon, and keys typed while a
+terminal is catching up are kept.
+
+### Auto input
+
+- **Opening Auto Input no longer disconnects the app.** The rule list sent up to 1,000 recent
+  changes in one answer. Past the 64 KiB message limit, the daemon closed the whole connection, so
+  the AI connection box showed "Could not do that: rpc timed out", and attach and input on the same
+  connection failed with it. The list now sends the newest changes that fit. All 1,000 are still
+  stored on this computer.
+- After the app reconnects to the daemon, it reads the rule list again, so an error from a request
+  that failed during the disconnect goes away.
+
+### Daemon
+
+- A response too large for one message now fails only that call (`INVALID_STATE`, logged) instead
+  of closing the connection.
+
+### Terminal
+
+- **Keys typed while a terminal catches up are kept.** Input typed during attach or replay used to
+  be dropped. It is now held (up to 65,536 characters) and sent in order once the terminal is live.
+  The terminal's automatic replies to replayed output and input from the mouse wheel or clicks are
+  not held. Held input is discarded if the session has ended.
+
+### Upgrading
+
+- The connection fix is in the daemon. When Settings › General offers a restart for the 0.1.25
+  daemon, press **Restart**. Restarting ends open terminals; agent conversations can be resumed
+  from each pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- Windows installers for 0.1.26 have not been built yet; Windows stays on 0.1.25.
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.26_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.26/IYAGI.Term_0.1.26_aarch64.dmg) | `d24334219cb8bb8588bce1dcf79cdd74860b3ea7eca565689d038894d8ec6887` |
+
 ## 0.1.25 — 2026-12-07
 
 Typing goes back to the terminal after you use a menu, dialog or panel. A slow call no longer makes

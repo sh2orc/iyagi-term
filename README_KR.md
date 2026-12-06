@@ -26,10 +26,11 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.25](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.25)** (2026-12-07) —
-메뉴·대화상자·패널을 쓴 뒤 입력이 다시 터미널로 가고, 느린 호출 하나로 세션이 시간 초과되지 않으며,
-로그인 항목·자동 입력·설정이 다듬어졌습니다. macOS와 Windows용입니다.
-[새로운 점](#0125의-새로운-점)을 참고하세요.
+**최신: [0.1.26](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.26)** (2026-12-07) —
+자동 입력 화면을 열어도 앱과 데몬의 연결이 끊기지 않고, 터미널이 화면을 따라잡는 동안 친 키가
+버려지지 않습니다. macOS 전용이며 Windows는
+[0.1.25](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.25)에 머뭅니다.
+[새로운 점](#0126의-새로운-점)을 참고하세요.
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -42,15 +43,17 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.25_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_aarch64.dmg) | 18 MB | `e3db8011dd7276d4db9643f9e66de3f3702a2cf4f9fbdaf89b1db295574ccc39` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.26_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.26/IYAGI.Term_0.1.26_aarch64.dmg) | 18 MB | `d24334219cb8bb8588bce1dcf79cdd74860b3ea7eca565689d038894d8ec6887` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.25_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_x64-setup.exe) | 12 MB | `acf2d6fd373a00407933ee726ec347a4c199f068bf19e82cee98fa2c0f22ae6a` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.25_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_x64_en-US.msi) | 17 MB | `0b860db9e6f33962b0c8d467a02e624f87148a1bca1175147e9ea6e80b009be5` |
+
+0.1.26의 Windows 설치 파일은 아직 빌드하지 않아 위 Windows 버튼과 행은 0.1.25를 가리킵니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.25_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.26_aarch64.dmg
 ```
 
 ```powershell
@@ -101,6 +104,16 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 있습니다. 0.1.2까지는 DMG를 저장소의 `releases/`에 커밋했지만, 이제는 릴리스 첨부 파일로만
 배포합니다.
 </details>
+
+## 0.1.26의 새로운 점
+
+- **자동 입력 화면을 열어도 연결이 끊기지 않습니다.** 규칙 목록에 실리는 최근 변경 기록이 메시지 상한
+  64 KiB를 넘으면 데몬이 연결 전체를 닫아, AI 연결 상자에 "rpc timed out"이 뜨고 같은 연결의 세션
+  연결과 입력도 함께 실패했습니다. 이제 목록은 들어가는 만큼 최신 기록만 보내고, 너무 큰 응답은 그
+  호출만 실패시킵니다.
+- **터미널이 화면을 따라잡는 동안 친 키를 버리지 않습니다.** 세션 연결·재생 중 입력을 모아 두었다가
+  live가 되면 친 순서대로 보냅니다.
+- **업그레이드.** 설정 › 일반에서 데몬을 다시 시작하세요. 전체 내용: [RELEASE.md](RELEASE.md).
 
 ## 0.1.25의 새로운 점
 
@@ -613,7 +626,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.25**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.26**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 

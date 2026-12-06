@@ -8,6 +8,7 @@
  */
 import { create } from "zustand";
 import type { DaemonClient } from "../daemon/client";
+import { lastTransportStatus, subscribeTransportStatus } from "../daemon/transportFeed";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import { flashToast } from "../../store/workbenchStore";
@@ -130,6 +131,15 @@ export function startAutomationSync(client: DaemonClient): () => void {
       });
   };
   refresh();
+  // 연결이 끊긴 사이 실패한 조회("daemon connection closed")는 이벤트가 없으면 그대로
+  // 남는다 — 다시 붙으면(세대가 바뀌어도) 한 번 더 읽는다(scheduleStore와 같은 판정).
+  let previous = lastTransportStatus();
+  const stopTransport = subscribeTransportStatus((observation) => {
+    const reconnected = observation.connected && (previous?.connected === false ||
+      (previous?.generation != null && observation.generation != null && previous.generation !== observation.generation));
+    previous = observation;
+    if (reconnected) refresh();
+  });
   const subscription = client.events.subscribe((event) => {
     if (event.kind !== "automation.changed") return;
     const payload = event.payload;
@@ -179,6 +189,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
   return () => {
     stopped = true;
+    stopTransport();
     subscription.dispose();
     clearInterval(timer);
     if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);

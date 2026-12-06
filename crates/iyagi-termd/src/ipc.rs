@@ -103,16 +103,43 @@ async fn write_raced<S: AsyncWrite + Unpin>(
 }
 
 /// Encode `value` and write it raced against the close wake
-/// ([`write_raced`]). A value that cannot be encoded fails like a write.
+/// ([`write_raced`]). A value that cannot be encoded fails like a write —
+/// except a response over the frame limit, which fails only its own call:
+/// closing would drop every view and input on the connection with it.
 async fn write_value_raced<S: AsyncWrite + Unpin>(
     stream: &mut S,
     value: &serde_json::Value,
     closed: Pin<&mut Notified<'_>>,
 ) -> bool {
-    match encode_frame(value) {
-        Ok(bytes) => write_raced(stream, &bytes, closed).await,
-        Err(_) => false,
+    let bytes = match encode_frame(value) {
+        Ok(bytes) => bytes,
+        Err(FrameError::TooLarge(size, _)) => {
+            let Some(error) = oversized_response_error(value) else {
+                return false;
+            };
+            tracing::warn!(
+                size,
+                "rpc response exceeds the frame limit; answering with an error"
+            );
+            match encode_frame(&error) {
+                Ok(bytes) => bytes,
+                Err(_) => return false,
+            }
+        }
+        Err(_) => return false,
+    };
+    write_raced(stream, &bytes, closed).await
+}
+
+/// The error answer for a response too large for one frame (None if `value`
+/// is not a response).
+fn oversized_response_error(value: &serde_json::Value) -> Option<serde_json::Value> {
+    if value.get("event").is_some() || value.get("method").is_some() {
+        return None;
     }
+    let id = value.get("id")?.as_str()?;
+    let error = RpcError::new(ErrorCode::InvalidState, "response too large for one frame");
+    serde_json::to_value(RpcResponse::err(id, error)).ok()
 }
 
 /// Bind the main IPC endpoint and serve connections until shutdown.
@@ -577,6 +604,29 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oversized_response_fails_its_call_not_the_connection() {
+        let huge =
+            serde_json::json!({"v":1,"id":"r1","result":{"blob":"x".repeat(MAX_FRAME_BYTES)}});
+        let mut out = Vec::new();
+        let closed = tokio::sync::Notify::new();
+        let wait = closed.notified();
+        tokio::pin!(wait);
+        assert!(write_value_raced(&mut out, &huge, wait.as_mut()).await);
+        let mut cursor = tokio::io::BufReader::new(std::io::Cursor::new(out));
+        let Frame::Response(resp) = read_frame(&mut cursor).await.expect("decode") else {
+            panic!("expected a response frame");
+        };
+        assert_eq!(resp.id, "r1");
+        assert_eq!(
+            resp.error.expect("error answer").code,
+            ErrorCode::InvalidState
+        );
+        // An oversized event has no call to fail: it still closes.
+        let event = serde_json::json!({"v":1,"event":"x","payload":"x".repeat(MAX_FRAME_BYTES)});
+        assert!(oversized_response_error(&event).is_none());
+    }
 
     #[tokio::test]
     async fn frame_roundtrip_over_async_cursor() {

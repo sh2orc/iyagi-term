@@ -1927,10 +1927,41 @@ pub fn list(state: &Arc<DaemonState>) -> AutomationListResult {
         .collect();
     // 살아 있는 것 먼저, 그다음 만든 순서.
     rules.sort_by_key(|rule| (rule.status == AutomationStatus::Ended, rule.created_at_ms));
+    // 답은 한 프레임(64 KiB)에 들어가야 한다 — 넘치면 데몬이 연결째 끊었다. 기록은 최신부터
+    // 남는 자리만큼만 싣는다(저장은 그대로 1,000건).
+    // shortcut: 규칙만으로 자리를 넘기면 기록 없이 보내고 ipc가 이 호출만 실패시킨다 — 규칙이 커지면 쪽 나눔으로.
+    let room = LIST_FRAME_BUDGET.saturating_sub(json_len(&rules));
     AutomationListResult {
         rules,
-        history: engine.history.iter().cloned().collect(),
+        history: history_that_fits(&engine.history, room),
     }
+}
+
+/// 최신부터, 직렬화해서 `room` 바이트(쉼표 포함) 안에 드는 만큼.
+fn history_that_fits(
+    history: &VecDeque<AutomationChangedPayload>,
+    mut room: usize,
+) -> Vec<AutomationChangedPayload> {
+    history
+        .iter()
+        .take_while(
+            |event| match room.checked_sub(json_len(event).saturating_add(1)) {
+                Some(left) => {
+                    room = left;
+                    true
+                }
+                None => false,
+            },
+        )
+        .cloned()
+        .collect()
+}
+
+/// `automation.list` 결과가 쓸 수 있는 바이트(프레임 상한에서 응답 봉투·id 자리를 뺀 것).
+const LIST_FRAME_BUDGET: usize = term_contracts::rpc::MAX_FRAME_BYTES - 4_096;
+
+fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
 }
 
 /// `automation.update`.
@@ -2151,6 +2182,37 @@ pub fn delete(state: &Arc<DaemonState>, rule_id: &AutomationId) -> Result<bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_history_fits_one_frame_newest_first() {
+        // 보관 상한까지, 입력 글이 가장 긴 기록 — 그대로 실으면 프레임의 수십 배다.
+        let history: VecDeque<_> = (0..limits::HISTORY_RETAINED as u64)
+            .map(|at_ms| AutomationChangedPayload {
+                rule_id: AutomationId::generate(),
+                change: AutomationChange::Fired,
+                session_id: None,
+                reason_code: None,
+                name: None,
+                text: Some("x".repeat(limits::EVENT_TEXT_MAX)),
+                detail: None,
+                at_ms,
+            })
+            .collect();
+        let kept = history_that_fits(&history, LIST_FRAME_BUDGET);
+        assert!(!kept.is_empty() && kept.len() < history.len());
+        assert_eq!(kept[0].at_ms, 0, "the newest entry comes first");
+        let result = AutomationListResult {
+            rules: Vec::new(),
+            history: kept,
+        };
+        let response = term_contracts::rpc::RpcResponse::ok(
+            "x".repeat(128),
+            serde_json::to_value(result).unwrap(),
+        );
+        term_contracts::rpc::encode_frame(&serde_json::to_value(response).unwrap())
+            .expect("the list answer fits one frame");
+        assert!(history_that_fits(&history, 0).is_empty());
+    }
 
     #[test]
     fn agent_filter_semantics() {

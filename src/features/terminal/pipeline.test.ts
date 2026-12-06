@@ -695,3 +695,81 @@ describe("SessionPipeline 겹쳐진 resize 기록 접기(창 끌기)", () => {
   });
 });
 
+
+describe("SessionPipeline 재생 중 typeahead", () => {
+  /** onData·onUserInput을 손으로 쏘는 xterm 흉내 — 사람 입력은 onUserInput이 먼저 온다. */
+  function typingTerminal() {
+    let data: ((text: string) => void) | null = null;
+    let userInput: (() => void) | null = null;
+    const terminal = {
+      ...fakeTerminal(),
+      onData: (cb: (text: string) => void) => {
+        data = cb;
+        return { dispose: () => undefined };
+      },
+      _core: {
+        coreService: {
+          onUserInput: (cb: () => void) => {
+            userInput = cb;
+            return { dispose: () => undefined };
+          },
+        },
+      },
+    };
+    return {
+      terminal,
+      type: (text: string) => {
+        userInput?.();
+        data?.(text);
+      },
+      reply: (text: string) => data?.(text),
+    };
+  }
+
+  function recordingClient(epoch: string, lastSeq: number, exited = false) {
+    const sent: string[] = [];
+    const client: PipelineClient = {
+      ...fakeClient(epoch, 1, lastSeq),
+      sessionAttach: async () => ({ ...attachResult(epoch, 1, lastSeq), ...(exited ? { exited: true } : {}) }),
+      sessionInput: async (params) => {
+        sent.push(new TextDecoder().decode(Uint8Array.from(atob(params.data_b64), (c) => c.charCodeAt(0))));
+        return { input_id: params.input_id, accepted_bytes: 0 };
+      },
+    };
+    return { client, sent };
+  }
+
+  async function flush(): Promise<void> {
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+  }
+
+  it("재생 중 친 키는 live가 되면 순서대로 보내고, 재생에 대한 자동 응답은 버린다", async () => {
+    const t = typingTerminal();
+    const { client, sent } = recordingClient("e1", 2);
+    const pipeline = new SessionPipeline({ client, sessionId: "s1", viewId: "v1", terminal: t.terminal, uuid: () => "u" });
+    t.type("l"); // attach 전(detached)
+    await pipeline.attach();
+    expect(pipeline.currentMode).toBe("replay");
+    t.reply("\x1b[?1;2c"); // 재생 레코드의 DA 질의에 xterm이 단 응답
+    t.type("s\r");
+    pipeline.handleOutput(outputEvent("e1", 1, "a"));
+    await flush();
+    expect(sent).toEqual([]);
+    pipeline.handleOutput(outputEvent("e1", 2, "b"));
+    await flush();
+    expect(pipeline.currentMode).toBe("live");
+    expect(sent.join("")).toBe("ls\r");
+  });
+
+  it("끝난 세션의 재생 뒤에는 모은 입력을 버린다", async () => {
+    const t = typingTerminal();
+    const { client, sent } = recordingClient("e1", 1, true);
+    const pipeline = new SessionPipeline({ client, sessionId: "s1", viewId: "v1", terminal: t.terminal, uuid: () => "u" });
+    await pipeline.attach();
+    t.type("x");
+    pipeline.handleOutput(outputEvent("e1", 1, "bye"));
+    await flush();
+    expect(pipeline.currentMode).toBe("exited");
+    expect(sent).toEqual([]);
+  });
+});

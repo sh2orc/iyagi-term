@@ -41,6 +41,8 @@ const RESIZE_NUDGE_MS = 120;
 const ACK_BATCH_BYTES = 65536;
 const INPUT_CHUNK_BYTES = 4096;
 const INPUT_QUEUE_BYTES = 65536;
+/** 재생·attach 동안 모아 두는 typeahead 상한(UTF-16 글자) — 넘친 입력은 버린다. */
+const TYPEAHEAD_MAX_CHARS = 65536;
 /**
  * 스냅샷을 xterm에 나눠 쓰는 조각 크기. xterm(6.0)은 WriteBuffer 항목 하나를
  * 한 번의 작업(task) 안에서 통째로 파싱한다 — 16 MiB 스냅샷을 한 번의 write로
@@ -309,6 +311,12 @@ export class SessionPipeline {
   private stallTimer: unknown = null;
   /** 재생이 마지막으로 앞으로 나아간 시각(레코드 소비·스냅샷 조각 완료). */
   private lastProgressAt = 0;
+  /** 재생·attach 중에 사람이 친 입력 — live가 되면 순서대로 보낸다(typeahead). */
+  private typeahead: string[] = [];
+  private typeaheadChars = 0;
+  /** 바로 다음 onData가 사람의 키보드·붙여넣기·IME 입력인가(xterm onUserInput이 직전에 켠다). */
+  private userInputNext = false;
+  private userInputSub: { dispose(): void } | null = null;
 
   constructor(
     deps: PipelineDeps,
@@ -349,6 +357,15 @@ export class SessionPipeline {
       timers,
     );
     this.dataSub = deps.terminal.onData((data) => this.handleTerminalData(data));
+    // xterm은 사람 입력일 때만 onData 직전에 onUserInput을 동기로 쏜다 — 재생 레코드에
+    // 대한 자동 응답(DA·CPR·OSC 색 질의)과 가르는 유일한 신호다. 내부 API가 없으면
+    // typeahead 없이 예전처럼 재생 중 입력을 버린다.
+    const core = (deps.terminal as { _core?: { coreService?: { onUserInput?(cb: () => void): { dispose(): void } } } })._core;
+    this.userInputSub = core?.coreService?.onUserInput?.(() => {
+      // 휠·마우스가 만든 입력(화살표·마우스 보고)은 낡은 화면 기준이라 모으지 않는다.
+      const type = (globalThis as { event?: Event }).event?.type ?? "";
+      this.userInputNext = !/^(wheel|mouse|pointer|click|dblclick)/.test(type);
+    }) ?? null;
   }
 
   private readonly timers: TimerHost;
@@ -1142,7 +1159,17 @@ export class SessionPipeline {
     if (this.mode === "replay" && this.throughSeq >= this.replayTargetSeq) {
       this.setMode(this.exited ? "exited" : "live");
       this.flushResize();
+      this.flushTypeahead();
     }
+  }
+
+  /** 재생 중 모아 둔 입력을 친 순서대로 보낸다(live에서만). 끝난 세션이면 버린다. */
+  private flushTypeahead(): void {
+    const chunks = this.typeahead;
+    this.typeahead = [];
+    this.typeaheadChars = 0;
+    if (this.mode !== "live") return;
+    for (const data of chunks) this.handleTerminalData(data);
   }
 
   private flushAck(): void {
@@ -1184,7 +1211,15 @@ export class SessionPipeline {
    */
   private handleTerminalData(data: string): void {
     if (this.disposed) return;
+    const user = this.userInputNext;
+    this.userInputNext = false;
     if (this.attaching || this.mode !== "live" || this.epoch === null) {
+      // 재생이 화면을 따라잡는 동안 친 키는 버리지 않고 live에서 보낸다 — PTY는 그동안에도
+      // 살아 있으므로 느린 ssh에 미리 치는 것과 같다. 끝난 세션의 입력은 갈 곳이 없다.
+      if (user && this.mode !== "exited" && this.typeaheadChars + data.length <= TYPEAHEAD_MAX_CHARS) {
+        this.typeahead.push(data);
+        this.typeaheadChars += data.length;
+      }
       this.callbacks.onInputBlocked?.();
       return;
     }
@@ -1342,6 +1377,10 @@ export class SessionPipeline {
     this.screen.dispose();
     this.dataSub?.dispose();
     this.dataSub = null;
+    this.userInputSub?.dispose();
+    this.userInputSub = null;
+    this.typeahead = [];
+    this.typeaheadChars = 0;
     this.input.dispose();
     this.earlyEvents = [];
     this.pending = [];

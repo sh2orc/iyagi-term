@@ -9,6 +9,7 @@ import type { AutomationListResult } from "../../generated/AutomationListResult"
 import { useNotificationStore } from "../notifications/notificationStore";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { t } from "../../i18n";
+import { publishTransportStatus, resetTransportFeedForTests } from "../daemon/transportFeed";
 import { BACKGROUND_REFRESH_MS, startAutomationSync, useAutomationStore } from "./automationStore";
 
 const EMPTY: AutomationListResult = { rules: [], history: [] };
@@ -49,6 +50,7 @@ afterEach(() => {
   useWorkbenchStore.setState({ toast: null });
   vi.useRealTimers();
   vi.restoreAllMocks();
+  resetTransportFeedForTests();
 });
 
 describe("useAutomationStore.refresh", () => {
@@ -81,6 +83,29 @@ describe("useAutomationStore.refresh", () => {
 });
 
 describe("startAutomationSync", () => {
+  it("연결이 끊겨 실패한 조회는 다시 붙으면 다시 읽어 오류를 지운다", async () => {
+    const calls = [
+      () => Promise.reject(new Error("daemon connection closed")),
+      () => Promise.resolve(EMPTY),
+    ];
+    const h = harness(() => calls.shift()!());
+    publishTransportStatus({ connected: true, generation: 1 });
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      expect(useAutomationStore.getState().error).toBe("daemon connection closed");
+      publishTransportStatus({ connected: true, generation: 1 });
+      await settle();
+      expect(h.automationList).toHaveBeenCalledTimes(1);
+      publishTransportStatus({ connected: true, generation: 2 });
+      await settle();
+      expect(h.automationList).toHaveBeenCalledTimes(2);
+      expect(useAutomationStore.getState().error).toBeNull();
+    } finally {
+      stop();
+    }
+  });
+
   it("승인 메뉴 보류는 토스트·알림으로, 보낸 것(fired)은 조용히 목록만", async () => {
     const h = harness();
     const stop = startAutomationSync(h.client);

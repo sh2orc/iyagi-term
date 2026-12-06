@@ -405,6 +405,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
       />
       {decisionPanelId !== null && panelDecision && !disconnected ? (
         <DecisionPanel
+          key={panelDecision.id}
           mission={mission}
           decision={panelDecision}
           currentDecisionId={nextOpenDecisionId}

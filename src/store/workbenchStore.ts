@@ -26,6 +26,8 @@ import type { Metric } from "../generated/Metric";
 import type { QueueEntry } from "../generated/QueueEntry";
 import type { LimitCapability } from "../generated/LimitCapability";
 import type { ReliefPolicy } from "../generated/ReliefPolicy";
+import type { ReliefState } from "../generated/ReliefState";
+import type { ResourceSnapshotEvent } from "../generated/ResourceSnapshotEvent";
 import type { Snapshot } from "../generated/Snapshot";
 import type { WorkloadSummary } from "../generated/WorkloadSummary";
 import type { WorkloadUsage } from "../generated/WorkloadUsage";
@@ -53,6 +55,7 @@ import { applyRegroupPlan, type RegroupPlan } from "../features/terminal/regroup
 import type { LayoutPlacement } from "../features/terminal/layoutDrag";
 import { missionProtocolVersion } from "../features/missions/capability";
 import type { PanePhase } from "../features/monitor/statusStrings";
+import { parseU64 } from "../features/monitor/format";
 import { decodeResumeInfo, type AgentResumeInfo } from "../features/agentSessions/types";
 import type { SettingsGroupId } from "../features/settings/schema";
 import { isFinishedWorkload } from "./workloadState";
@@ -176,6 +179,7 @@ export type ModalState =
   | { kind: "about"; version: string }
   | { kind: "palette" }
   | { kind: "search" }
+  | { kind: "handoff"; source: import("../features/terminal/handoff").HandoffSource }
   | { kind: "managed-run" }
   | { kind: "shell-select" }
   /** 최근 에이전트 세션 목록(04-ui §5) — 이동·이어서 열기·기록 제거. */
@@ -419,6 +423,7 @@ export interface WorkbenchState {
    * 하나도 없으면 상태도 바꾸지 않는다(구독자를 깨우지 않는다). 바뀌었으면 true.
    */
   applyUsage(usage: readonly WorkloadUsageBrief[]): boolean;
+  applyResourceSample(sample: ResourceSnapshotEvent): void;
   applySnapshot(snapshot: Snapshot): void;
   /** `relief.set_policy` 응답을 그대로 반영한다(08 §2 — 데몬이 적용한 값). */
   setReliefPolicy(policy: ReliefPolicy): void;
@@ -1152,42 +1157,39 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         workloads,
         retained,
       );
-      return { workloads: retained, workloadMemory, ...reindexWorkloads(retained) };
+      const indexes = reindexWorkloads(retained);
+      return {
+        workloads: retained,
+        workloadMemory,
+        ...indexes,
+        panes: syncPaneResources(s.panes, indexes.workloadById),
+      };
     }),
 
   setHostSample: (sample) => set({ host: sample }),
 
   applyUsage: (usage) => {
-    if (usage.length === 0) return false;
-    const s = get();
-    const patched = new Map<string, WorkloadSummary>();
-    for (const brief of usage) {
-      const current = s.workloadById.get(brief.workload_id);
-      if (!current || isFinishedWorkload(current.state)) continue;
-      const before = current.usage ?? null;
-      if (before && sameMetric(before.cpu_cores, brief.cpu_cores) && sameMetric(before.resident_bytes, brief.resident_bytes)) {
-        continue;
-      }
-      patched.set(brief.workload_id, {
-        ...current,
-        usage: before
-          ? { ...before, cpu_cores: brief.cpu_cores, resident_bytes: brief.resident_bytes }
-          : usageFromBrief(brief),
-      });
-    }
-    if (patched.size === 0) return false;
-    const workloads = s.workloads.map((workload) => patched.get(workload.workload_id) ?? workload);
-    set({ workloads, ...reindexWorkloads(workloads) });
+    const patch = workloadUsagePatch(get(), usage);
+    if (!patch) return false;
+    set(patch);
     return true;
   },
+
+  applyResourceSample: (sample) => set((s) => {
+    const patch = workloadUsagePatch(s, sample.usage);
+    const panes = syncPaneResources(s.panes, patch?.workloadById ?? s.workloadById);
+    return { ...patch, host: sample.host, panes };
+  }),
 
   applySnapshot: (snapshot) => {
     const s = get();
     // revision은 전역 증가 — 더 오래된 snapshot은 폐기(01 §4).
     if (snapshot.revision < s.revision) return;
+    const indexes = reindexWorkloads(snapshot.workloads);
     set({
       workloads: snapshot.workloads,
-      ...reindexWorkloads(snapshot.workloads),
+      ...indexes,
+      panes: syncPaneResources(s.panes, indexes.workloadById),
       // snapshot은 데몬이 기억하는 작업 전부다 — 거기도 없고 pane도 가리키지 않는 작업은 더 부를 곳이 없다.
       workloadMemory: pruneWorkloadMemory(
         rememberWorkloadAgents(s.workloadMemory, snapshot.workloads),
@@ -1343,6 +1345,77 @@ function focusWithinTab(tabs: TabState[], activeTabId: string | null, focusedLea
  * 작업(종료 오버레이의 사유 표시)은 개수와 무관하게 남긴다.
  */
 export const FINISHED_WORKLOADS_RETAINED = 50;
+
+/**
+ * 계약의 `ReliefState`를 pane 표현으로 옮긴다(08 §2). `since_ms`는 U64 wire
+ * string이라 여기서 한 번만 숫자로 바꾸고, 읽을 수 없으면 null이다 — 시간은
+ * 툴팁에만 쓰이므로 값이 없다고 배지를 숨기지는 않는다.
+ */
+export function paneReliefFrom(state: ReliefState | null | undefined): PaneRelief {
+  if (!state || state.kind !== "YIELDED") return PANE_RELIEF_NONE;
+  const since = Number(state.since_ms);
+  return {
+    kind: "YIELDED",
+    sinceMs: Number.isFinite(since) ? since : null,
+    manual: state.manual,
+    partial: state.partial,
+  };
+}
+
+/** 같은 표본의 작업 요약과 pane 배지를 한 번에 알린다. 바뀐 pane만 복사한다. */
+function syncPaneResources(
+  panes: WorkbenchState["panes"],
+  workloads: WorkbenchState["workloadById"],
+): WorkbenchState["panes"] {
+  let next = panes;
+  for (const pane of Object.values(panes)) {
+    if (!pane.workloadId) continue;
+    const workload = workloads.get(pane.workloadId);
+    const measured = workload?.usage;
+    let usage = pane.usage;
+    if (!measured) {
+      usage = null;
+    } else {
+      const cpuCores = measured.cpu_cores.value;
+      const residentBytes = parseU64(measured.resident_bytes.value);
+      if (!usage || usage.cpuCores !== cpuCores || usage.residentBytes !== residentBytes) {
+        usage = { cpuCores, residentBytes };
+      }
+    }
+    const relief = paneReliefFrom(workload?.relief);
+    const isProtected = workload?.protected ?? false;
+    if (
+      usage === pane.usage &&
+      sameRelief(pane.relief ?? PANE_RELIEF_NONE, relief) &&
+      (pane.protected ?? false) === isProtected
+    ) continue;
+    if (next === panes) next = { ...panes };
+    next[pane.leafId] = { ...pane, usage, relief, protected: isProtected };
+  }
+  return next;
+}
+
+function workloadUsagePatch(s: WorkbenchState, usage: readonly WorkloadUsageBrief[]) {
+  if (usage.length === 0) return null;
+  const patched = new Map<string, WorkloadSummary>();
+  for (const brief of usage) {
+    const current = s.workloadById.get(brief.workload_id);
+    if (!current || isFinishedWorkload(current.state)) continue;
+    const before = current.usage ?? null;
+    if (before && sameMetric(before.cpu_cores, brief.cpu_cores) && sameMetric(before.resident_bytes, brief.resident_bytes)) {
+      continue;
+    }
+    patched.set(brief.workload_id, {
+      ...current,
+      usage: before
+        ? { ...before, cpu_cores: brief.cpu_cores, resident_bytes: brief.resident_bytes }
+        : usageFromBrief(brief),
+    });
+  }
+  if (patched.size === 0) return null;
+  const workloads = s.workloads.map((workload) => patched.get(workload.workload_id) ?? workload);
+  return { workloads, ...reindexWorkloads(workloads) };
+}
 
 /** 두 지표가 같은 값인가(값·출처·품질·사유) — 초당 오는 사용량이 같은 값이면 쓰지 않는다. */
 function sameMetric<T>(a: Metric<T>, b: Metric<T>): boolean {

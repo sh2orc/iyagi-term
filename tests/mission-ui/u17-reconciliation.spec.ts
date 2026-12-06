@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
-import { prepare, seedAndOpen } from "./helpers";
+import { expectDecisionAnswered, prepare, seedAndOpen } from "./helpers";
 
 for (const layout of ["700", "zoom200"] as const) {
   for (const integration of [false, true]) {
@@ -12,29 +12,29 @@ for (const layout of ["700", "zoom200"] as const) {
       const api = window.__mockDaemon!;
       const client = api.client as MockDaemonClient;
       const snapshot = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
-      const task = snapshot.entities.flatMap(e => "Task" in e ? [e.Task] : [])[0];
+      const task = snapshot.entities.flatMap(e => e.kind === "task" ? [e.value] : [])[0];
       if (integration) {
         task.kind = "integrate"; task.role = "integrator";
         task.integration = { plan_ref: task.contract.objective_ref, step: { resolving: { conflict_run_id: "old-conflict" } } };
       }
-      const run = snapshot.entities.flatMap(e => "Run" in e ? [e.Run] : [])[0];
+      const run = snapshot.entities.flatMap(e => e.kind === "run" ? [e.value] : [])[0];
       const decisionId = await api.openDecision(missionId, { question: "Fixture local termination proof", blocking: false, options: [
         { id: "retry_reconciled_task", label: "Host retry" }, { id: "stop_reconciled_mission", label: "Host stop" },
       ] });
       const next = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
-      const decision = next.entities.flatMap(e => "Decision" in e && e.Decision.id === decisionId ? [e.Decision] : [])[0];
+      const decision = next.entities.flatMap(e => e.kind === "decision" && e.value.id === decisionId ? [e.value] : [])[0];
       const execId = `fixture-exec-${run.id}`;
       const unknown = { ...run, exec_id: execId, state: "unknown" as const, reconciliation_ref: run.context_ref, failure_code: "OUTCOME_UNKNOWN" as const };
       client.seedMissionEntities(missionId, [
-        { Exec: { id: execId, mission_id: missionId, run_id: run.id, state: "exited", identity: null,
+        { kind: "exec", value: { id: execId, mission_id: missionId, run_id: run.id, state: "exited", identity: null,
           group_kind: "observed_tree", group_reference: "fixture-observer", group_identity: null,
           resource_policy: { reservation_bytes: "1", cpu_slots: 1, enforcement: "observe", memory_max_bytes: null, cpu_max_cores: null, pids_max: null },
           launch_manifest_ref: run.context_ref, owner_daemon_id: "fixture-owner", started_at: run.started_at, ended_at: "2026-09-16T00:00:00Z", exit_code: null } },
-        { Task: { ...task, state: "blocked", active_run_id: null, workspace_id: null, blocked_code: "outcome_unknown_ended" } },
-        { Run: unknown },
-        { Decision: { ...decision, kind: "recovery", requesting_run_id: run.id, affected_task_ids: [task.id] } },
+        { kind: "task", value: { ...task, state: "blocked", active_run_id: null, workspace_id: null, blocked_code: "outcome_unknown_ended" } },
+        { kind: "run", value: unknown },
+        { kind: "decision", value: { ...decision, kind: "recovery", requesting_run_id: run.id, affected_task_ids: [task.id] } },
       ]);
-      return { taskId: task.id, unknown, workspaces: snapshot.entities.filter(e => "Workspace" in e) };
+      return { taskId: task.id, unknown, workspaces: snapshot.entities.filter(e => e.kind === "workspace") };
     }, { missionId: id, integration });
     if (layout === "zoom200") await page.evaluate(() => { document.body.style.zoom = "2"; });
     await expect(page.getByTestId("decision-banner-text")).toContainText("실행 종료 확인");
@@ -59,13 +59,12 @@ for (const layout of ["700", "zoom200"] as const) {
     expect(width.scroll).toBeLessThanOrEqual(width.width + 1);
     await page.screenshot({ path: testInfo.outputPath(`${integration ? "integration-rebuild" : "reconciliation"}-${layout}.png`) });
     await retry.click();
-    await expect(panel).toContainText("답변됨");
-    await expect(retry).toBeDisabled();
+    await expectDecisionAnswered(page, id, "retry_reconciled_task");
     if (integration) {
       const after = await page.evaluate(async missionId => (await window.__mockDaemon!.client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null })).entities, id);
-      expect(after.flatMap(e => "Task" in e && e.Task.id === before.taskId ? [e.Task] : [])[0]).toMatchObject({ state: "ready", workspace_id: null, integration: { step: "automatic" } });
-      expect(after.flatMap(e => "Run" in e && e.Run.id === before.unknown.id ? [e.Run] : [])[0]).toEqual(before.unknown);
-      expect(after.filter(e => "Workspace" in e)).toEqual(before.workspaces);
+      expect(after.flatMap(e => e.kind === "task" && e.value.id === before.taskId ? [e.value] : [])[0]).toMatchObject({ state: "ready", workspace_id: null, integration: { step: "automatic" } });
+      expect(after.flatMap(e => e.kind === "run" && e.value.id === before.unknown.id ? [e.value] : [])[0]).toEqual(before.unknown);
+      expect(after.filter(e => e.kind === "workspace")).toEqual(before.workspaces);
     }
   });
   }

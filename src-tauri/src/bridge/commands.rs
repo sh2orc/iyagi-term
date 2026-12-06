@@ -50,6 +50,8 @@ pub fn is_allowed_method(method: &str) -> bool {
             | methods::WORKLOAD_SUSPEND
             | methods::WORKLOAD_RESUME
             | methods::GUARD_SET_POLICY
+            | methods::SESSION_HANDOFF_RULES
+            | methods::SESSION_HANDOFF
             | methods::SESSION_SEARCH
             | methods::INTERVENTION_LIST
             | methods::AGENT_SESSION_LIST

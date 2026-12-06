@@ -83,7 +83,8 @@ export function ResourcePanel(): JSX.Element {
   const yieldReason = useWorkbenchStore((s) => s.schedulingYield?.reason ?? null);
   // 항목별 오류(검증 실패·데몬 거절) — 고치거나 다른 값이 적용되면 지운다.
   const [errors, setErrors] = useState<Partial<Record<GuardField | "auto_yield", string>>>({});
-  const [busy, setBusy] = useState(false);
+  const [pendingWrites, setPendingWrites] = useState(0);
+  const busy = pendingWrites > 0;
   const ready = policy !== null && controller !== null;
 
   const setError = (field: GuardField | "auto_yield", message: string | null): void =>
@@ -100,40 +101,40 @@ export function ResourcePanel(): JSX.Element {
 
   const apply = async (field: GuardField, patch: Partial<GuardPolicy>): Promise<void> => {
     if (!controller) return;
-    setBusy(true);
+    setPendingWrites((count) => count + 1);
     try {
       await controller.setGuardPolicy(patch);
       setError(field, null);
     } catch (value) {
       setError(field, failure(value));
     } finally {
-      setBusy(false);
+      setPendingWrites((count) => count - 1);
     }
   };
 
   const reset = async (fields: readonly GuardField[]): Promise<void> => {
     if (!controller) return;
-    setBusy(true);
+    setPendingWrites((count) => count + 1);
     try {
       await controller.resetGuardPolicy(fields);
       for (const field of fields) setError(field, null);
     } catch (value) {
       setError(fields[0], failure(value));
     } finally {
-      setBusy(false);
+      setPendingWrites((count) => count - 1);
     }
   };
 
   const applyAutoYield = async (value: boolean): Promise<void> => {
     if (!controller) return;
-    setBusy(true);
+    setPendingWrites((count) => count + 1);
     try {
       await controller.setReliefAutoYield(value);
       setError("auto_yield", null);
     } catch (error) {
       setError("auto_yield", failure(error));
     } finally {
-      setBusy(false);
+      setPendingWrites((count) => count - 1);
     }
   };
 

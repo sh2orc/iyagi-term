@@ -259,8 +259,8 @@ describe("paneAutomationSummary", () => {
       rule({ rule_id: "r-3", targets: [{ session_id: "s-1", phase: "done", fires: 3, reason_code: "max-fires" }] }),
       rule({ rule_id: "r-4", targets: [{ session_id: "s-2", phase: "watching", fires: 0 }] }),
     ];
-    expect(paneAutomationSummary(rules, "s-1")).toEqual({ count: 1, heldReason: null });
-    expect(paneAutomationSummary(rules, null)).toEqual({ count: 0, heldReason: null });
+    expect(paneAutomationSummary(rules, "s-1")).toEqual({ count: 1, heldReason: null, connectionReason: null });
+    expect(paneAutomationSummary(rules, null)).toEqual({ count: 0, heldReason: null, connectionReason: null });
   });
 
   it("사람이 봐야 하는 보류만 경고로 올린다", () => {
@@ -271,8 +271,8 @@ describe("paneAutomationSummary", () => {
       rule_id: "r-2",
       targets: [{ session_id: "s-1", phase: "held", fires: 1, reason_code: "user-typing" }],
     });
-    expect(paneAutomationSummary([typing], "s-1")).toEqual({ count: 1, heldReason: null });
-    expect(paneAutomationSummary([typing, held], "s-1")).toEqual({ count: 2, heldReason: "approval-pending" });
+    expect(paneAutomationSummary([typing], "s-1")).toEqual({ count: 1, heldReason: null, connectionReason: null });
+    expect(paneAutomationSummary([typing, held], "s-1")).toEqual({ count: 2, heldReason: "approval-pending", connectionReason: null });
     // AI CLI가 확인을 기다리면 사람이 봐야 하고, 작업 중이면 기다리면 된다.
     const waiting = rule({
       rule_id: "r-3",

@@ -41,7 +41,7 @@ import type { ScheduleCreateResult } from "../../generated/ScheduleCreateResult"
 import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduleListResult } from "../../generated/ScheduleListResult";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
-import type { ScheduleListPage } from "../daemon/client";
+import type { HandoffContext, HandoffRule, HandoffRuleAction, HandoffRoutes, LoginAgentStatus, ScheduleListPage } from "../daemon/client";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
 import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
@@ -245,6 +245,10 @@ export class RealDaemonClient implements DaemonClient {
       });
     }
     return this.reconnectPromise;
+  }
+
+  loginAgent(enabled?: boolean): Promise<LoginAgentStatus> {
+    return this.ipc.invoke("macos_login_agent", { enabled: enabled ?? null });
   }
 
   async transportStatus(): Promise<{
@@ -506,6 +510,16 @@ export class RealDaemonClient implements DaemonClient {
 
   async interventionList(): Promise<InterventionNotice[]> {
     return this.rpc<InterventionNotice[]>("intervention.list", {});
+  }
+
+  handoffRoutes(): Promise<HandoffRoutes> {
+    return this.rpc("session.handoff_rules", { action: "routes" });
+  }
+  handoffRules(action: HandoffRuleAction): Promise<HandoffRule[]> {
+    return this.rpc("session.handoff_rules", action);
+  }
+  async sessionHandoff(sessionId: string, afterSeq: string): Promise<HandoffContext> {
+    return this.rpc<HandoffContext>("session.handoff", { session_id: sessionId, after_seq: afterSeq });
   }
 
   async sessionSearch(params: SessionSearchParams): Promise<SessionSearchResult> {

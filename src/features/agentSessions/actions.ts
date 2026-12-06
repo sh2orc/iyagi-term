@@ -2,11 +2,12 @@ import type { AgentSessionRecord } from "../../generated/AgentSessionRecord";
 import type { DaemonClient } from "../daemon/client";
 import type { SessionController } from "../terminal/sessionController";
 import { t as translate } from "../../i18n";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import { resumeInfoFrom } from "./types";
 
 export interface AgentSessionActionDeps {
   client: Pick<DaemonClient, "agentSessionForget">;
-  controller: Pick<SessionController, "resumeAgentSession" | "focusSessionPane">;
+  controller: Pick<SessionController, "resumeAgentSession" | "focusSessionPane" | "attachSessionAt">;
   close: () => void;
   reload: () => void;
   onError: (message: string | null) => void;
@@ -18,10 +19,21 @@ export interface AgentSessionActionDeps {
  */
 export function agentSessionActions(deps: AgentSessionActionDeps) {
   return {
-    /** 살아 있는 세션: 그 세션을 보여 주는 pane으로 이동한다. */
+    /** 창만 닫은 세션은 같은 PTY를 새 탭에 연결해 기존 탭의 분할 배치를 보존한다. */
     focus(record: AgentSessionRecord): void {
-      if (!record.pty_session_id) return;
-      deps.controller.focusSessionPane(record.pty_session_id);
+      const sessionId = record.pty_session_id;
+      if (!record.active || !sessionId) return;
+      const store = useWorkbenchStore.getState();
+      if (!deps.controller.focusSessionPane(sessionId)) {
+        const placed = deps.controller.attachSessionAt(sessionId, record.workload_id, {
+          kind: "new-tab", atIndex: store.tabs.length,
+        });
+        if (!placed) {
+          deps.onError(translate("agentSessions.gotoFailed"));
+          return;
+        }
+      }
+      if (store.page !== "terminal") store.setPage("terminal");
       deps.close();
     },
     /**

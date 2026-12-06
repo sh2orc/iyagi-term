@@ -319,6 +319,29 @@ describe("scheduleWorkspaceSave — LocalStorage write throttle", () => {
     expect(setItem).toHaveBeenCalledTimes(1);
   });
 
+  it("skips layout serialization for telemetry updates and saves a subsequent cwd change", async () => {
+    vi.useFakeTimers();
+    stubLocalStorage();
+    const mod = await freshModule();
+    const state = workspace();
+    mod.scheduleWorkspaceSave(state);
+    const encode = vi.spyOn(JSON, "stringify");
+    try {
+      const sampled = { ...state, panes: { ...state.panes, a: {
+        ...state.panes.a, usage: { cpuCores: 2, residentBytes: 2048 }, protected: true,
+      } } };
+      mod.scheduleWorkspaceSave(sampled);
+      vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS);
+      expect(encode).not.toHaveBeenCalled();
+      mod.scheduleWorkspaceSave({ ...sampled, panes: { ...sampled.panes, a: { ...sampled.panes.a, cwd: "/new" } } });
+      mod.flushWorkspaceSave();
+      expect(encode).toHaveBeenCalledTimes(1);
+      expect(mod.readWorkspace()?.panes.a.cwd).toBe("/new");
+    } finally {
+      encode.mockRestore();
+    }
+  });
+
   it("keeps the last restorable save when the new layout exceeds the read limit", async () => {
     const storage = stubLocalStorage();
     const mod = await freshModule();

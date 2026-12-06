@@ -4,7 +4,7 @@
  * 보내고(저장 형식으로 바꿔), 기본값과 다른 항목만 "기본값으로"를 낸다.
  */
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { t } from "../../i18n";
@@ -28,6 +28,10 @@ const DEFAULTS: GuardPolicy = {
 let root: Root | null = null;
 let container: HTMLElement | null = null;
 
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+});
+
 afterEach(() => {
   act(() => root?.unmount());
   root = null;
@@ -39,6 +43,7 @@ afterEach(() => {
     reliefPolicy: { auto_yield: true },
     schedulingYield: null,
   });
+  vi.unstubAllGlobals();
 });
 
 function render(controller: Partial<SessionController> | null): HTMLElement {
@@ -68,7 +73,6 @@ function setValue(input: HTMLInputElement, value: string): void {
 async function commit(input: HTMLInputElement): Promise<void> {
   await act(async () => {
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    for (let i = 0; i < 4; i++) await Promise.resolve();
   });
 }
 
@@ -86,7 +90,7 @@ function controller(overrides: Partial<SessionController> = {}) {
 }
 
 describe("ResourcePanel", () => {
-  it("데몬 값을 화면 단위로 보이고, 기본값과 다른 항목만 되돌리기를 낸다", () => {
+  it("데몬 값을 화면 단위로 보이고, 기본값과 다른 항목만 되돌리기를 낸다", async () => {
     useWorkbenchStore.setState({
       guardPolicy: { ...DEFAULTS, cpu_cores_limit: 4, rss_limit_bytes: String(3 * GiB) },
       guardPolicyDefault: DEFAULTS,
@@ -103,8 +107,33 @@ describe("ResourcePanel", () => {
     const reset = [...row(el, "resourceCpuLimit").querySelectorAll("button")].find(
       (button) => button.textContent === t("settings.resetItem"),
     )!;
-    act(() => reset.click());
+    await act(async () => reset.click());
     expect(fake.resetGuardPolicy).toHaveBeenCalledWith(["cpu_cores_limit"]);
+  });
+
+  it("연속 저장 중 첫 요청이 실패해도 마지막 응답까지 전체 되돌리기를 잠근다", async () => {
+    const policy = { ...DEFAULTS, cpu_cores_limit: 4 };
+    useWorkbenchStore.setState({ guardPolicy: policy, guardPolicyDefault: DEFAULTS });
+    let rejectCpu!: (error: Error) => void;
+    let acceptMemory!: (value: GuardPolicy) => void;
+    const save = vi.fn<SessionController["setGuardPolicy"]>()
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectCpu = reject; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { acceptMemory = resolve; }));
+    const el = render(controller({ setGuardPolicy: save }));
+    const resetAll = el.querySelector<HTMLButtonElement>(".setting-resource-actions button")!;
+    const cpu = row(el, "resourceCpuLimit").querySelector("input")!;
+    const memory = row(el, "resourceRssLimit").querySelector("input")!;
+    expect(resetAll.disabled).toBe(false);
+    setValue(cpu, "3");
+    await commit(cpu);
+    setValue(memory, "2");
+    await commit(memory);
+    expect(save).toHaveBeenCalledTimes(2);
+    await act(async () => rejectCpu(new Error("rejected")));
+    expect(row(el, "resourceCpuLimit").querySelector('[role="alert"]')?.textContent).toContain("rejected");
+    expect(resetAll.disabled).toBe(true);
+    await act(async () => acceptMemory({ ...policy, rss_limit_bytes: String(2 * GiB) }));
+    expect(resetAll.disabled).toBe(false);
   });
 
   it("범위 밖 값은 보내지 않고 그 자리에 사유를 보인다", async () => {
@@ -162,16 +191,10 @@ describe("ResourcePanel", () => {
     const fake = controller();
     const el = render(fake);
     const autoResume = row(el, "resourceAutoResume").querySelector("input") as HTMLInputElement;
-    await act(async () => {
-      autoResume.click();
-      await Promise.resolve();
-    });
+    await act(async () => autoResume.click());
     expect(fake.setGuardPolicy).toHaveBeenCalledWith({ auto_resume: true });
     const autoYield = row(el, "resourceAutoYield").querySelector("input") as HTMLInputElement;
-    await act(async () => {
-      autoYield.click();
-      await Promise.resolve();
-    });
+    await act(async () => autoYield.click());
     expect(fake.setReliefAutoYield).toHaveBeenCalledWith(false);
 
     act(() => root?.unmount());

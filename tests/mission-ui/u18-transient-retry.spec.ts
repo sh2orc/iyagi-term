@@ -10,11 +10,11 @@ for (const layout of ["700", "zoom200"] as const) {
     await page.evaluate(async missionId => {
       const client = window.__mockDaemon!.client as MockDaemonClient;
       const snapshot = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
-      const task = snapshot.entities.flatMap(e => "Task" in e ? [e.Task] : [])[0];
-      const run = snapshot.entities.flatMap(e => "Run" in e ? [e.Run] : [])[0];
+      const task = snapshot.entities.flatMap(e => e.kind === "task" ? [e.value] : [])[0];
+      const run = snapshot.entities.flatMap(e => e.kind === "run" ? [e.value] : [])[0];
       client.seedMissionEntities(missionId, [
-        { Task: { ...task, state: "blocked", active_run_id: null, blocked_code: "transient_retry", dispatch_after_unix_ms: String(Date.UTC(2026, 8, 16, 10, 30)) } },
-        { Run: { ...run, state: "failed", dispatch_state: "may_have_sent", provider_session_id: null, provider_turn_id: null, failure_code: "PROVIDER_UNAVAILABLE", retry_evidence: { basis: "request_not_submitted", observed_at_unix_ms: String(Date.UTC(2026, 8, 16, 10, 30) - 3000), retry_after_unix_ms: String(Date.UTC(2026, 8, 16, 10, 30)) }, ended_at: new Date().toISOString() } },
+        { kind: "task", value: { ...task, state: "blocked", active_run_id: null, blocked_code: "transient_retry", dispatch_after_unix_ms: String(Date.UTC(2026, 8, 16, 10, 30)) } },
+        { kind: "run", value: { ...run, state: "failed", dispatch_state: "may_have_sent", provider_session_id: null, provider_turn_id: null, failure_code: "PROVIDER_UNAVAILABLE", retry_evidence: { basis: "request_not_submitted", observed_at_unix_ms: String(Date.UTC(2026, 8, 16, 10, 30) - 3000), retry_after_unix_ms: String(Date.UTC(2026, 8, 16, 10, 30)) }, ended_at: new Date().toISOString() } },
       ]);
     }, id);
     if (layout === "zoom200") await page.evaluate(() => { document.body.style.zoom = "2"; });

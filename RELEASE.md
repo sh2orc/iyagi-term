@@ -5,6 +5,40 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md).
 
+## 0.1.24 — 2026-12-06
+
+Terminals can hand their work to another agent, the terminal header shows the git branch, and the
+mission, monitor and settings screens get a round of fixes and additions.
+
+### Terminal
+
+- **Handoff to another agent.** A terminal session can be handed to Claude, Codex, OpenCode or Kimi
+  with a context excerpt from its journal. The daemon runs one-shot handoffs and reads the excerpt
+  at firing time; automatic handoff can continue a session when its usage limit is reached.
+- **Git branch in the header.** The terminal header shows the current branch, refreshed on a
+  slow poll so the header does not re-render on every tick.
+- **Command palette and search.** Palette and search dialogs, a layout roster and a move-target
+  dialog for moving tabs between layouts.
+- **Shell picker and split view.** Shell choice is in its own picker; split containers and the
+  terminal context menu were reworked.
+
+### Missions and workloads
+
+- Decision panel, result review and manifest file list reworked; model reassignment has its own
+  picker.
+- Managed runs get a run profile, and the queue drawer's relief actions are clearer.
+
+### Monitor and settings
+
+- Resource strip and graph drawer redrawn; headroom and graph ring calculations are shared.
+- Settings gain Shortcuts and Terminal panels; the schema and i18n strings are updated.
+- Subscription panels show quota gauges.
+
+### Startup
+
+- Startup loading state is shown while the daemon comes up, and model requests are handled more
+  carefully when the model list is not ready yet.
+
 ## 0.1.23 — 2026-12-05
 
 Auto input keeps going on its own: Codex turns are seen without hooks, text sent to Codex really

@@ -18,6 +18,8 @@ describe("isTerminalReport", () => {
     ["home", "\x1b[H"],
     ["delete", "\x1b[3~"],
     ["SS3 function key", "\x1bOR"],
+    ["Alt+Shift+I", "\x1bI"],
+    ["Alt+Shift+O", "\x1bO"],
     ["bracketed paste", "\x1b[200~echo hi\x1b[201~"],
   ])("passes %s through", (_label, data) => {
     expect(isTerminalReport(data)).toBe(false);
@@ -27,6 +29,8 @@ describe("isTerminalReport", () => {
     ["cursor position report", "\x1b[24;80R"],
     ["device attributes", "\x1b[?1;2c"],
     ["device status", "\x1b[0n"],
+    ["focus in", "\x1b[I"],
+    ["focus out", "\x1b[O"],
     ["window ops report", "\x1b[8;24;80t"],
     ["SGR mouse press", "\x1b[<0;12;34M"],
     ["SGR mouse release", "\x1b[<0;12;34m"],

@@ -10,11 +10,11 @@ for (const layout of ["700", "zoom200"] as const) {
     await page.evaluate(async missionId => {
       const client = window.__mockDaemon!.client as MockDaemonClient;
       const snapshot = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
-      const task = snapshot.entities.flatMap(e => "Task" in e ? [e.Task] : [])[0];
-      const run = snapshot.entities.flatMap(e => "Run" in e ? [e.Run] : [])[0];
+      const task = snapshot.entities.flatMap(e => e.kind === "task" ? [e.value] : [])[0];
+      const run = snapshot.entities.flatMap(e => e.kind === "run" ? [e.value] : [])[0];
       client.seedMissionEntities(missionId, [
-        { Task: { ...task, kind: "plan", role: "lead", state: "blocked", active_run_id: null, blocked_code: "plan_format_repair", dispatch_after_unix_ms: null } },
-        { Run: { ...run, state: "failed", failure_code: "RESULT_INVALID", retry_evidence: { basis: "plan_format_rejected", plan_revision: 0, rejected_result_ref: null }, ended_at: new Date().toISOString() } },
+        { kind: "task", value: { ...task, kind: "plan", role: "lead", state: "blocked", active_run_id: null, blocked_code: "plan_format_repair", dispatch_after_unix_ms: null } },
+        { kind: "run", value: { ...run, state: "failed", failure_code: "RESULT_INVALID", retry_evidence: { basis: "plan_format_rejected", plan_revision: 0, rejected_result_ref: null }, ended_at: new Date().toISOString() } },
       ]);
     }, id);
     if (layout === "zoom200") await page.evaluate(() => { document.body.style.zoom = "2"; });

@@ -11,26 +11,33 @@
 
 import { useI18n } from "../../i18n";
 import { formatDuration } from "../schedule/scheduleText";
-import { usageLimitVisible } from "./agentUsage";
+import { usageLimitVisible, type TabUsageLimitResetsAt } from "./agentUsage";
 import { useNow } from "./lastOutput";
 
 export function UsageLimitBadge(props: {
   /** 리셋 시각(unix ms). null이면 정적 변형, undefined면 아예 그리지 않는다. */
-  resetsAtMs: number | null | undefined;
+  resetsAtMs: TabUsageLimitResetsAt | ((nowMs: number) => TabUsageLimitResetsAt);
   variant: "tab" | "pane";
+  onHandoff?: () => void;
 }): JSX.Element | null {
   const { t } = useI18n();
   const now = useNow();
-  if (props.resetsAtMs === undefined) return null;
-  if (!usageLimitVisible(props.resetsAtMs, now)) return null;
+  const resetsAtMs = typeof props.resetsAtMs === "function" ? props.resetsAtMs(now) : props.resetsAtMs;
+  if (resetsAtMs === undefined) return null;
+  if (!usageLimitVisible(resetsAtMs, now)) return null;
   const label =
-    props.resetsAtMs === null
+    resetsAtMs === null
       ? t("app.usageLimitNoReset")
-      : formatDuration(Math.max(0, props.resetsAtMs - now), t);
+      : formatDuration(Math.max(0, resetsAtMs - now), t);
   const className =
     props.variant === "tab"
       ? "tab-badge tab-badge-usage-limit"
       : "pane-usage-limit";
+  if (props.onHandoff) return (
+    <button type="button" className={className} title={t("app.usageLimitBadge")} onClick={props.onHandoff}>
+      ⏳ {label} · {t("handoff.title")}
+    </button>
+  );
   return (
     <span className={className} title={t("app.usageLimitBadge")}>
       ⏳ {label}

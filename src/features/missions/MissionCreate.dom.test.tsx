@@ -7,6 +7,7 @@ import { compatibleBinding } from "./testSupport";
  * fake(Mock)DaemonClient 사용.
  */
 
+import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Binding } from "../../generated/Binding";
 import type { MissionControlParams } from "../../generated/MissionControlParams";
@@ -61,13 +62,17 @@ vi.mock("./QuickSetup", async () => {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   resetAllMissionState();
   useWorkbenchStore.setState({ tabs: [], activeTabId: null, toast: null, modal: null, page: "terminal" });
   quickSetupStub.compact.length = 0;
   quickSetupStub.template = null;
 });
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 function blur(element: Element): void {
   dispatch(element, new FocusEvent("focusout", { bubbles: true }));
@@ -386,6 +391,54 @@ describe("MissionCreate 저장소 확인", () => {
 });
 
 describe("MissionCreate 팀", () => {
+  it.each([true, false])("팀 조회 실패 후 입력을 유지하며 복구하고 사라진 팀을 대신 선택하지 않는다 (기존 팀 유지 %s)", async (teamStillExists) => {
+    const client = installMockClient();
+    const first = await saveTeam(client, "First team");
+    const chosen = await saveTeam(client, "Chosen team");
+    const list = vi.spyOn(client, "templateList");
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate initialRepositoryPath="/fixture" onClose={() => undefined} />);
+    try {
+      await flushAsync();
+      setValue(query<HTMLTextAreaElement>(ui, "create-goal"), "로그인 오류 고치기");
+      setValue(query<HTMLInputElement>(ui, "create-req-0"), "재로그인 성공");
+      setValue(query<HTMLSelectElement>(ui, "create-team"), chosen.id);
+
+      act(() => useWorkbenchStore.getState().openSettings("general"));
+      list.mockRejectedValueOnce(new Error("connection lost"));
+      act(() => useWorkbenchStore.getState().setPage("terminal"));
+      await flushAsync();
+      expect(query<HTMLElement>(ui, "create-team-error").textContent).toContain(t("missions.create.teamLoadError"));
+      expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(true);
+
+      let finish!: (result: { templates: TeamTemplate[] }) => void;
+      list.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+      click(query<HTMLButtonElement>(ui, "create-team-retry"));
+      expect(ui.container.textContent).toContain(t("missions.create.teamLoading"));
+      expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(true);
+      await act(async () => finish({ templates: teamStillExists ? [first, chosen] : [first] }));
+      const select = query<HTMLSelectElement>(ui, "create-team");
+      expect(select.value).toBe(teamStillExists ? chosen.id : "");
+      if (!teamStillExists) {
+        expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(true);
+        setValue(select, first.id);
+        await flushAsync();
+      }
+      expect(query<HTMLButtonElement>(ui, "create-submit").disabled).toBe(false);
+      expect(list).toHaveBeenCalledTimes(3);
+      expect(create).not.toHaveBeenCalled();
+      click(query<HTMLButtonElement>(ui, "create-submit"));
+      await flushAsync(20);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0][0]).toMatchObject({
+        title: "로그인 오류 고치기", requirements: [{ text: "재로그인 성공" }],
+        role_bindings: (teamStillExists ? chosen : first).role_bindings,
+      });
+    } finally {
+      ui.unmount();
+    }
+  });
+
   it("저장된 첫 팀을 골라 두어 바로 제출할 수 있다", async () => {
     const client = installMockClient();
     const first = await saveTeam(client, "First team");

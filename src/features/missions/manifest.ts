@@ -32,7 +32,7 @@ export interface CandidateManifest {
   entries: ManifestEntry[];
 }
 
-/** 결과 화면이 한 번에 나열하는 파일 수. 나머지는 "외 N개 파일". */
+/** 변경 파일 목록을 한 번에 펼치는 행 수. */
 export const MANIFEST_VISIBLE_LIMIT = 20;
 
 const EMPTY: CandidateManifest = { baseOid: null, commitOid: null, entries: [] };

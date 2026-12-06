@@ -987,6 +987,17 @@ pub fn launch_model(agent: &str, argv: &[String]) -> LaunchModel {
                     1
                 }
             }
+            "opencode" => {
+                if let Some((value, step)) = flag_value(argv, i, &["--model", "-m"]) {
+                    out.observation.model = clean_label(value);
+                    step
+                } else if let Some((value, step)) = flag_value(argv, i, &["--variant"]) {
+                    out.observation.effort = effort_word(value);
+                    step
+                } else {
+                    1
+                }
+            }
             "kimi" => {
                 if let Some((value, step)) = flag_value(argv, i, &["--model", "-m"]) {
                     out.kimi_model = clean_label(value);
@@ -1015,6 +1026,14 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn opencode_handoff_argv_reports_selected_model_and_variant() {
+        let argv = args(&["run", "--interactive", "--model", "openai/demo", "--variant", "high", "instructions"]);
+        let selected = launch_model("opencode", &argv).observation;
+        assert_eq!(selected.model.as_deref(), Some("openai/demo"));
+        assert_eq!(selected.effort.as_deref(), Some("high"));
     }
 
     #[test]
@@ -1412,7 +1431,12 @@ model = "not-a-codex-model"
         let plain = launch_model("codex", &args(&["codex", "--", "-m", "ignored"]));
         assert_eq!(plain, LaunchModel::default());
         assert_eq!(
-            launch_model("opencode", &args(&["opencode", "--model", "x"])),
+            launch_model("opencode", &args(&["opencode", "--model", "openai/example"]))
+                .observation.model.as_deref(),
+            Some("openai/example")
+        );
+        assert_eq!(
+            launch_model("other", &args(&["other", "--model", "x"])),
             LaunchModel::default()
         );
     }

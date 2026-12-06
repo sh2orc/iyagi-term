@@ -5,7 +5,7 @@
  */
 
 import { act } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExecRecord } from "../../generated/ExecRecord";
 import type { MissionActivityResult } from "../../generated/MissionActivityResult";
 import type { Mission } from "../../generated/Mission";
@@ -112,6 +112,9 @@ describe("RunDetail 헤더", () => {
 });
 
 describe("RunDetail 탭", () => {
+  beforeEach(() => { vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
   it("검증된 native attach가 없으면 실행 탭을 숨기고 방향키 탐색도 건너뛴다", () => {
     const mission = fakeMission();
     const task = fakeTask(mission.id, "running");
@@ -166,6 +169,38 @@ describe("RunDetail 탭", () => {
     ui.unmount();
   });
 
+  it("변경 파일은 할 일 범위와 그 밖의 목록을 독립적으로 펼치고 다른 할 일에서 처음부터 보여 준다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission({ phase: "validating" });
+    const first = fakeTask(mission.id, "succeeded");
+    const second = fakeTask(mission.id, "succeeded");
+    first.contract.allowed_paths = ["src"];
+    second.contract.allowed_paths = ["docs"];
+    const entries = ["src", "docs"].flatMap(dir =>
+      Array.from({ length: 21 }, (_, index) => ({ path: `${dir}/file-${index}`, change: "modified" })),
+    );
+    const ref = await uploadMockText(client, JSON.stringify({ entries }));
+    const candidate = fakeCandidate(mission.id, { manifest_ref: ref });
+    mission.candidate_id = candidate.id;
+    seedStore({ missions: [mission], tasks: [first, second], candidates: [candidate] });
+    const detail = (task: typeof first) => <RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={noop} />;
+    const ui = renderUi(detail(first));
+    try {
+      await flushAsync();
+      const scope = () => ui.container.querySelector('[data-testid="changes-task-scope"]')!;
+      click(scope().querySelector("button")!);
+      expect(scope().textContent).toContain("src/file-20");
+      expect(ui.container.querySelector('[data-testid="changes-other"]')?.textContent).not.toContain("docs/file-20");
+      ui.rerender(detail(second));
+      await flushAsync();
+      expect(scope().querySelectorAll("li")).toHaveLength(20);
+      expect(scope().textContent).toContain("docs/file-0");
+      expect(scope().querySelector("button")?.textContent).toBe(t("missions.result.changesMore", { count: 1 }));
+    } finally {
+      ui.unmount();
+    }
+  });
+
   it("검증 탭은 실패와 입력 무결성 문구를 섞지 않고 이 할 일 관련 검증을 먼저 보여 준다", () => {
     const mission = fakeMission({ phase: "validating" });
     const task = fakeTask(mission.id, "succeeded");
@@ -194,6 +229,76 @@ describe("RunDetail 탭", () => {
 });
 
 describe("RunDetail 활동", () => {
+  beforeEach(() => { vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it("다음 페이지 조회가 실패해도 읽던 로그를 유지하고 마지막 위치부터 이어 받는다", async () => {
+    const client = installMockClient();
+    const first = await uploadMockText(client, "first\n");
+    const second = await uploadMockText(client, "second\n");
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    const run = fakeRun(mission.id, task, "running");
+    seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
+      .mockRejectedValueOnce(new Error("disconnected"))
+      .mockResolvedValueOnce({ body_ref: second, next_offset: "13", complete: true });
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />);
+    try {
+      await flushAsync();
+      const log = ui.container.querySelector<HTMLPreElement>("[data-testid=activity-log]");
+      expect(log?.textContent).toBe("first\n");
+      expect(ui.container.textContent).toContain(t("missions.detail.activityError"));
+      Object.defineProperty(log, "scrollHeight", { configurable: true, value: 1000 });
+      log!.scrollTop = 100;
+      dispatch(log!, new Event("scroll"));
+      const retry = [...ui.container.querySelectorAll("button")]
+        .find(button => button.textContent === t("missions.detail.activityRefresh"))!;
+      click(retry);
+      await flushAsync();
+      expect(activity.mock.calls.map(([params]) => params.after_offset)).toEqual(["0", first.bytes, first.bytes]);
+      expect(ui.container.querySelector("[data-testid=activity-log]")).toBe(log);
+      expect(log?.textContent).toBe("first\nsecond\n");
+      expect(log?.scrollTop).toBe(100);
+      expect(ui.container.textContent).not.toContain(t("missions.detail.activityError"));
+    } finally {
+      ui.unmount();
+    }
+  });
+
+  it("다른 실행으로 전환하면 처음부터 읽고 이전 실행의 늦은 응답을 버린다", async () => {
+    const client = installMockClient();
+    const oldBody = await uploadMockText(client, "old log");
+    const newBody = await uploadMockText(client, "new log");
+    const mission = fakeMission();
+    const firstTask = fakeTask(mission.id, "running");
+    const nextTask = fakeTask(mission.id, "running");
+    const firstRun = fakeRun(mission.id, firstTask, "running");
+    const nextRun = fakeRun(mission.id, nextTask, "running");
+    seedStore({ missions: [mission], tasks: [firstTask, nextTask], runs: [firstRun, nextRun] });
+    let finishOld!: (value: MissionActivityResult) => void;
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ body_ref: oldBody, next_offset: oldBody.bytes, complete: false })
+      .mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }))
+      .mockResolvedValueOnce({ body_ref: newBody, next_offset: newBody.bytes, complete: true });
+    const view = (task: typeof firstTask) => <RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />;
+    const ui = renderUi(view(firstTask));
+    try {
+      await flushAsync();
+      expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent).toBe("old log");
+      ui.rerender(view(nextTask));
+      await act(async () => finishOld({ body_ref: oldBody, next_offset: "14", complete: true }));
+      await flushAsync();
+      expect(activity.mock.calls.map(([p]) => [p.run_id, p.after_offset])).toEqual([
+        [firstRun.id, "0"], [firstRun.id, oldBody.bytes], [nextRun.id, "0"],
+      ]);
+      expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent).toBe("new log");
+    } finally {
+      ui.unmount();
+    }
+  });
+
   it("불러오는 중과 활동 없음, 실행 전 상태를 구분한다", async () => {
     const client = installMockClient();
     const mission = fakeMission();

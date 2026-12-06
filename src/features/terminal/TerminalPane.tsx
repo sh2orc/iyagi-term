@@ -33,8 +33,9 @@ import { agentModelLabel, isAgentModelProvisional } from "./agentModel";
 import { resumeCommand, sessionDisplayLabel, type AgentResumeInfo } from "../agentSessions/types";
 import { abbreviateHome } from "./displayPath";
 import type { AgentStatus } from "../../generated/AgentStatus";
-import { queryGitBranch, type GitBranchInfo } from "./gitBranch";
-import { blockedWindow } from "./agentUsage";
+import { GitBranchBadge } from "./GitBranchBadge";
+import { paneUsageLimitResetsAt } from "./agentUsage";
+import { handoffSource } from "./handoff";
 import { UsageLimitBadge } from "./UsageLimitBadge";
 import { missionEntryState } from "../missions/capability";
 import { openMissionCreate, paneRepositoryHint } from "../missions/entry";
@@ -112,7 +113,11 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
    * 남긴다(혼자 있는 창은 이미 탭 하나를 쓰고 있고, 탭이 하나뿐이면 옮길
    * 곳이 없다).
    */
+  const showLimit = pane.phase === "live" && paneUsageLimitResetsAt(pane.agent) !== undefined;
+  const source = handoffSource(pane);
+  const openHandoff = () => { if (source) openModal({ kind: "handoff", source }); };
   const menuItems: ActionMenuItem[] = [
+    ...(source ? [{ label: t("handoff.title"), onSelect: openHandoff }] : []),
     ...reliefMenuItems(controller, leafId, pane, schedulingYield, t),
     ...agentMissionMenuItems(pane, missionProtocol, t),
     { label: t("app.paneMenu.detach"), onSelect: () => controller.detachPaneToNewTab(leafId), disabled: aloneInTab },
@@ -189,8 +194,8 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
         {pane.agent ? <AgentBadge agent={pane.agent} /> : null}
         {/* 사용량 한도 카운트다운(statusLine 관찰값 — 세션별). live에서만:
             끝난 세션의 한도는 더 의미가 없다. */}
-        {pane.agent && pane.phase === "live" ? (
-          <UsageLimitBadge resetsAtMs={blockedWindow(pane.agent)?.resets_at_unix_ms} variant="pane" />
+        {showLimit ? (
+          <UsageLimitBadge resetsAtMs={now => paneUsageLimitResetsAt(pane.agent, now)} variant="pane" onHandoff={source ? openHandoff : undefined} />
         ) : null}
         {pane.agent && pane.phase === "live" && typeof pane.sessionId === "string" ? (
           <LastOutputBadge sessionId={pane.sessionId} />
@@ -423,60 +428,6 @@ function guardWarningDetailKey(reason: GuardReason): string {
     default:
       return "terminal.pane.guardWarning.detail";
   }
-}
-
-/** 폴링 결과가 같으면 상태를 갈아 끼우지 않는다(4초마다 헤더 리렌더 방지). */
-function sameBranch(a: GitBranchInfo | null, b: GitBranchInfo | null): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return a.name === b.name && a.detached === b.detached;
-}
-
-/**
- * 브랜치 배지 겸 pane의 git 최상위 경로(project 메타)의 출처.
- *
- * 조회할 때마다 결과를 pane 메타(project)로 밀어 넣는다 — mission 생성
- * 대화상자의 저장소 경로 제안 등이 이 값을 쓴다. 재그룹핑(04-ui §2-5)은
- * 이 값이 아니라 cwd로 묶는다. 저장소 밖이거나 cwd를 모르면 null이다.
- */
-function GitBranchBadge({ leafId, cwd }: { leafId: string; cwd: string | null }): JSX.Element | null {
-  const { t } = useI18n();
-  const [branch, setBranch] = useState<GitBranchInfo | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    setBranch(null);
-    if (!cwd) {
-      useWorkbenchStore.getState().paneProject(leafId, null);
-      return () => { active = false; };
-    }
-    const refresh = () => {
-      // 트레이에 숨어 있는 동안은 폴링하지 않는다 — 보이지 않는 배지를 위해
-      // 4초마다 브리지를 깨울 이유가 없다. 다시 보이면 곧바로 갱신한다.
-      if (typeof document !== "undefined" && document.hidden) return;
-      void queryGitBranch(cwd).then((next) => {
-        if (!active) return;
-        // 같은 값이면 스토어가 스스로 무시한다(paneProject) — 매 폴링마다
-        // 밀어 넣어도 다시 그리지 않는다.
-        useWorkbenchStore.getState().paneProject(leafId, next?.top_level ?? null);
-        setBranch((previous) => (sameBranch(previous, next) ? previous : next));
-      });
-    };
-    refresh();
-    const timer = window.setInterval(refresh, 4_000);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", refresh);
-    };
-  }, [cwd, leafId]);
-
-  if (!branch) return null;
-  const label = t(branch.detached ? "terminal.git.detached" : "terminal.git.branch", {
-    branch: branch.name,
-  });
-  return <span className="pane-git-branch" title={label} aria-label={label}>git:{branch.name}</span>;
 }
 
 /**

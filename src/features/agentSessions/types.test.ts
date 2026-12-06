@@ -80,10 +80,13 @@ describe("resumeArgv", () => {
     expect(resumeArgv("codex", id, false)).toBeNull();
     expect(resumeArgv("claude", id, true)).toBeNull();
     expect(resumeArgv("opencode", id, true)).toBeNull();
+    expect(resumeArgv("kimi", id, true)).toBeNull();
   });
 
   it("안전한 id는 CLI가 문서화한 순서대로 만든다", () => {
     expect(resumeArgv("codex", "sess-1", false)).toEqual(["resume", "sess-1"]);
+    expect(resumeArgv("kimi", "sess-1", false)).toEqual(["--session", "sess-1"]);
+    expect(resumeCommand("kimi", "sess-1")).toBe("kimi --session sess-1");
     expect(resumeArgv("claude", "sess-1", false)).toEqual(["--resume", "sess-1"]);
   });
 

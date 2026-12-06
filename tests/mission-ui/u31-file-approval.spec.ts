@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
-import { prepare, seedAndOpen } from "./helpers";
+import { expectDecisionAnswered, prepare, seedAndOpen } from "./helpers";
 
 for (const layout of ["700", "zoom200"] as const) {
   test(`파일 승인에서 경로와 변경 내용을 ${layout} 화면으로 검토한다`, async ({ page }, testInfo) => {
@@ -18,8 +18,8 @@ for (const layout of ["700", "zoom200"] as const) {
         }) }), options: [{ id: "accept", label: "승인" }, { id: "decline", label: "거절" }],
       });
       const snapshot = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
-      const decision = snapshot.entities.flatMap(e => "Decision" in e && e.Decision.id === decisionId ? [e.Decision] : [])[0];
-      client.seedMissionEntities(missionId, [{ Decision: { ...decision, kind: "approval" } }]);
+      const decision = snapshot.entities.flatMap(e => e.kind === "decision" && e.value.id === decisionId ? [e.value] : [])[0];
+      client.seedMissionEntities(missionId, [{ kind: "decision", value: { ...decision, kind: "approval" } }]);
     }, id);
     if (layout === "zoom200") await page.evaluate(() => { document.body.style.zoom = "2"; });
     await expect(page.getByTestId("decision-banner-text")).toContainText("다음 파일 변경을 허용할까요?");
@@ -31,7 +31,7 @@ for (const layout of ["700", "zoom200"] as const) {
     await expect(changes).toContainText("<script>window.untrusted = true</script>");
     await expect(changes.locator("script")).toHaveCount(0);
     await expect(panel).not.toContainText("private-wire-id");
-    const accept = panel.getByRole("button", { name: "승인", exact: true });
+    const accept = panel.getByRole("button", { name: "허용", exact: true });
     await accept.scrollIntoViewIfNeeded();
     await expect(accept).toBeEnabled();
     await expect(accept).toBeInViewport({ ratio: 0.99 });
@@ -39,6 +39,6 @@ for (const layout of ["700", "zoom200"] as const) {
     expect(width.scroll).toBeLessThanOrEqual(width.width + 1);
     await page.screenshot({ path: testInfo.outputPath(`file-approval-${layout}.png`) });
     await accept.click();
-    await expect(accept).toBeDisabled();
+    await expectDecisionAnswered(page, id, "accept");
   });
 }

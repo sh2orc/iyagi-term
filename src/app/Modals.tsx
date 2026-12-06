@@ -7,13 +7,14 @@
 import { runOnTerminalPage } from "./layoutPage";
 import { AboutDialog } from "./AboutDialog";
 import { usePreferences } from "../store/preferences";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type KeyboardEvent } from "react";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { useController } from "./controllerContext";
 import { pasteTooLargeText } from "../features/monitor/statusStrings";
 import { PASTE_MAX_BYTES } from "../features/security/paste";
 import { ManagedRunDialog as ManagedRunDialogFeature } from "../features/workloads/ManagedRunDialog";
 import type { SessionSearchResult } from "../generated/SessionSearchResult";
+import { HandoffDialog } from "../features/terminal/HandoffDialog";
 import { ShellSelectDialog } from "../features/terminal/ShellSelectDialog";
 import { AgentSessionsDialog } from "../features/agentSessions/AgentSessionsDialog";
 import { AgentIcon } from "../features/terminal/AgentIcon";
@@ -68,7 +69,7 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
       <div
         className={`modal${modal.kind === "quit" ? " quit-modal" : modal.kind === "about" ? " about-modal" : ""}`}
         role="dialog"
-        aria-labelledby={modal.kind === "quit" ? "quit-title" : modal.kind === "about" ? "about-title" : modal.kind === "mission-list" ? "mission-list-title" : undefined}
+        aria-labelledby={modal.kind === "handoff" ? "handoff-title" : modal.kind === "quit" ? "quit-title" : modal.kind === "about" ? "about-title" : modal.kind === "mission-list" ? "mission-list-title" : undefined}
         aria-describedby={modal.kind === "quit" ? "quit-description" : undefined}
         aria-modal="true"
         onMouseDown={(e) => e.stopPropagation()}
@@ -78,6 +79,7 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
         {modal.kind === "quit" ? <QuitDialog sessions={modal.sessions} /> : null}
         {modal.kind === "palette" ? <Palette /> : null}
         {modal.kind === "search" ? <SearchDialog /> : null}
+        {modal.kind === "handoff" ? <HandoffDialog key={modal.source.sessionId} source={modal.source} /> : null}
         {modal.kind === "managed-run" ? <ManagedRunDialogFeature /> : null}
         {modal.kind === "shell-select" ? <ShellSelectModal platform={props.platform} /> : null}
         {modal.kind === "agent-sessions" ? <AgentSessionsDialog /> : null}
@@ -242,9 +244,36 @@ function Palette(): JSX.Element {
     closeModal();
     command.run();
   };
+  const handlePaletteKey = (event: KeyboardEvent<HTMLDivElement>) => {
+    // 한글 후보 창의 키는 입력기가 처리한다. WebKit은 조합 확정 때 keyCode 229만 보내기도 한다.
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeModal();
+      return;
+    }
+    // 결과 버튼에 초점이 있으면 브라우저의 기본 키보드 동작으로 실행한다.
+    if (!(event.target instanceof HTMLInputElement)) return;
+    switch (event.key) {
+      case "ArrowDown":
+        setSelected(Math.min(clamped + 1, Math.max(0, filtered.length - 1)));
+        break;
+      case "ArrowUp":
+        setSelected(Math.max(clamped - 1, 0));
+        break;
+      case "Enter":
+        runCommand(clamped);
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  };
 
   return (
-    <>
+    <div onKeyDown={handlePaletteKey}>
       <input
         className="palette-input"
         autoFocus
@@ -258,18 +287,6 @@ function Palette(): JSX.Element {
         onChange={(e) => {
           setQuery(e.target.value);
           setSelected(0);
-        }}
-        onKeyDown={(e) => {
-          // 키보드 탐색(W2): ↑/↓ 선택, Enter는 첫 항목이 아니라 선택 항목.
-          if (e.key === "ArrowDown") {
-            e.preventDefault();
-            setSelected(Math.min(clamped + 1, filtered.length - 1));
-          } else if (e.key === "ArrowUp") {
-            e.preventDefault();
-            setSelected(Math.max(clamped - 1, 0));
-          } else if (e.key === "Enter") {
-            runCommand(clamped);
-          }
         }}
       />
       <ul className="palette-list" id="palette-listbox" role="listbox">
@@ -293,44 +310,63 @@ function Palette(): JSX.Element {
           </li>
         ))}
       </ul>
-    </>
+    </div>
   );
 }
+
+type SearchFeedback =
+  | { kind: "pending" }
+  | { kind: "message"; key: "search.found" | "search.none" | "search.journal.failed" }
+  | { kind: "results"; result: SessionSearchResult };
 
 function SearchDialog(): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
   const [query, setQuery] = useState("");
-  const [status, setStatus] = useState<string | null>(null);
   const [scope, setScope] = useState<"scrollback" | "journal">("scrollback");
-  const [journalResults, setJournalResults] = useState<SessionSearchResult | null>(null);
+  const [feedback, setFeedback] = useState<SearchFeedback | null>(null);
+  const journalResults = feedback?.kind === "results" ? feedback.result : null;
+  const statusKey = feedback?.kind === "pending" ? "search.journal.searching"
+    : feedback?.kind === "message" ? feedback.key : null;
+  const changeScope = (next: typeof scope) => {
+    setScope(next);
+    setFeedback(null);
+  };
   const run = (direction: "next" | "previous") => {
     const found = controller.searchFocused(query, direction);
-    setStatus(found ? t("search.found") : t("search.none"));
+    setFeedback({ kind: "message", key: found ? "search.found" : "search.none" });
   };
-  const runJournal = () => {
-    void controller
-      .searchJournals(query)
-      .then((result) => {
-        setJournalResults(result);
-        setStatus(null);
-      })
-      .catch(() => setStatus(t("search.journal.failed")));
+  const runJournal = async () => {
+    const term = query.trim();
+    if (!term || feedback?.kind === "pending") return;
+    const request = { kind: "pending" } as const;
+    setFeedback(request);
+    let next: SearchFeedback;
+    try {
+      next = { kind: "results", result: await controller.searchJournals(term) };
+    } catch {
+      next = { kind: "message", key: "search.journal.failed" };
+    }
+    // 같은 검색어로 돌아왔더라도 지금 화면이 기다리는 요청에만 응답한다.
+    setFeedback((current) => current === request ? next : current);
   };
   return (
     <div className="search-dialog">
       <h2>{t("search.title")}</h2>
-      <p className="muted">{t("search.hint")}</p>
+      <p className="muted">{t(scope === "journal" ? "search.journal.hint" : "search.hint")}</p>
       <input
         autoFocus
         className="palette-input"
         value={query}
         placeholder={t("search.placeholder")}
         aria-label={t("search.aria")}
-        onChange={(e) => setQuery(e.target.value)}
+        onChange={(e) => {
+          setQuery(e.target.value);
+          setFeedback(null);
+        }}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
-            if (scope === "journal") runJournal();
+            if (scope === "journal") void runJournal();
             else run(e.shiftKey ? "previous" : "next");
           }
         }}
@@ -341,10 +377,7 @@ function SearchDialog(): JSX.Element {
             type="radio"
             name="search-scope"
             checked={scope === "scrollback"}
-            onChange={() => {
-              setScope("scrollback");
-              setJournalResults(null);
-            }}
+            onChange={() => changeScope("scrollback")}
           />
           {t("search.scope.scrollback")}
         </label>
@@ -353,7 +386,7 @@ function SearchDialog(): JSX.Element {
             type="radio"
             name="search-scope"
             checked={scope === "journal"}
-            onChange={() => setScope("journal")}
+            onChange={() => changeScope("journal")}
           />
           {t("search.scope.journal")}
         </label>
@@ -369,12 +402,12 @@ function SearchDialog(): JSX.Element {
             </button>
           </>
         ) : (
-          <button type="button" onClick={runJournal}>
+          <button type="button" onClick={() => void runJournal()} disabled={!query.trim() || feedback?.kind === "pending"}>
             {t("search.journal.run")}
           </button>
         )}
       </div>
-      {status ? <p className="muted" role="status">{status}</p> : null}
+      {statusKey ? <p className="muted" role="status">{t(statusKey)}</p> : null}
       {scope === "journal" && journalResults ? (
         <div className="search-journal-results">
           {journalResults.matches.length === 0 ? (

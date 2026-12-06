@@ -10,15 +10,15 @@ for (const layout of ["700", "zoom200"] as const) {
     await page.evaluate(async id=>{
       const api=window.__mockDaemon!,client=api.client as MockDaemonClient;
       const snapshot=await client.missionSnapshot({mission_id:id,snapshot_id:null,cursor:null});
-      const task=snapshot.entities.flatMap(e=>"Task" in e?[e.Task]:[])[0];
-      const run=snapshot.entities.flatMap(e=>"Run" in e?[e.Run]:[])[0];
+      const task=snapshot.entities.flatMap(e=>e.kind === "task"?[e.value]:[])[0];
+      const run=snapshot.entities.flatMap(e=>e.kind === "run"?[e.value]:[])[0];
       const decisionId=await api.openDecision(id,{question:"Cost admission fixture",options:[{id:"stop_cost_mission",label:"Stop mission"}]});
       const next=await client.missionSnapshot({mission_id:id,snapshot_id:null,cursor:null});
-      const decision=next.entities.flatMap(e=>"Decision" in e&&e.Decision.id===decisionId?[e.Decision]:[])[0];
+      const decision=next.entities.flatMap(e=>e.kind === "decision"&&e.value.id===decisionId?[e.value]:[])[0];
       client.seedMissionEntities(id,[
-        {Task:{...task,state:"blocked",active_run_id:null,blocked_code:"cost_limit"}},
-        {Run:{...run,state:"succeeded",ended_at:new Date().toISOString()}},
-        {Decision:{...decision,kind:"budget",blocking:false,affected_task_ids:[task.id],requesting_run_id:null}},
+        {kind: "task", value:{...task,state:"blocked",active_run_id:null,blocked_code:"cost_limit"}},
+        {kind: "run", value:{...run,state:"succeeded",ended_at:new Date().toISOString()}},
+        {kind: "decision", value:{...decision,kind:"budget",blocking:false,affected_task_ids:[task.id],requesting_run_id:null}},
       ]);
     },missionId);
     if(layout==="zoom200")await page.evaluate(()=>{document.body.style.zoom="2";});
@@ -43,7 +43,7 @@ for (const layout of ["700", "zoom200"] as const) {
     await expect(page.getByTestId("lead-composer")).toBeInViewport({ ratio: 0.99 });
     const value=await page.evaluate(async id=>{
       const snapshot=await window.__mockDaemon!.client.missionSnapshot({mission_id:id,snapshot_id:null,cursor:null});
-      return snapshot.entities.flatMap(e=>"Mission" in e?[e.Mission.policy]:[])[0];
+      return snapshot.entities.flatMap(e=>e.kind === "mission"?[e.value.policy]:[])[0];
     },missionId);
     expect(value.max_cost_usd_micros).toBe("4000001");
     expect(value.unknown_cost).toBe("allow_with_notice");

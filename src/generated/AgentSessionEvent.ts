@@ -3,4 +3,4 @@
 /**
  * hook이 보고하는 세션 수명 이벤트(CLI hook 이름을 정규화한 것).
  */
-export type AgentSessionEvent = "start" | "resume" | "clear" | "prompt" | "stop" | "end";
+export type AgentSessionEvent = "start" | "resume" | "clear" | "prompt" | "stop" | "quota" | "end";

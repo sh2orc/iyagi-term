@@ -118,35 +118,37 @@ export function WorkspaceCleanup(props: WorkspaceCleanupProps): JSX.Element | nu
     />
   ) : null;
 
-  if (result) {
-    return (
-      <div className="mission-workspace-cleanup" data-testid="workspace-cleanup-result">
-        <p className="mission-workspace-cleanup-done">
-          {t("missions.workspaceCleanup.done", { removed: result.removed, size: formatStorageSize(result.freed_bytes) })}
-        </p>
-        {result.kept.length > 0 ? (
-          <div className="mission-workspace-kept" data-testid="workspace-cleanup-kept">
-            <p className="muted">{t("missions.workspaceCleanup.keptTitle", { count: result.kept.length })}</p>
-            <ul>
-              {result.kept.map((kept) => (
-                <li key={kept.path} data-testid="workspace-kept-item">
-                  <code className="mission-workspace-kept-path">{kept.path}</code>
-                  <span className="muted"> · {t(workspaceKeptReasonKey(kept.reason))}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
-        {errorNotice}
-      </div>
-    );
-  }
+  const summary = result ? (
+    <div data-testid="workspace-cleanup-result">
+      <p className="mission-workspace-cleanup-done">
+        {t("missions.workspaceCleanup.done", { removed: result.removed, size: formatStorageSize(result.freed_bytes) })}
+      </p>
+      {result.kept.length > 0 ? (
+        <div className="mission-workspace-kept" data-testid="workspace-cleanup-kept">
+          <p className="muted">{t("missions.workspaceCleanup.keptTitle", { count: result.kept.length })}</p>
+          <ul>
+            {result.kept.map((kept) => (
+              <li key={kept.path} data-testid="workspace-kept-item">
+                <code className="mission-workspace-kept-path">{kept.path}</code>
+                <span className="muted"> · {t(workspaceKeptReasonKey(kept.reason))}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </div>
+  ) : null;
 
   const entry = props.entry;
-  if (entry !== null && workspaceCleanable(entry)) {
-    const size = formatStorageSize(entry.bytes);
+  if (entry !== null && workspaceCleanable(entry) && (!result || result.kept.length > 0)) {
+    const actionLabel = result
+      ? t("missions.workspaceCleanup.retryRemaining")
+      : t(props.variant === "suggest" ? "missions.workspaceCleanup.suggest" : "missions.workspaceCleanup.action", {
+          size: formatStorageSize(entry.bytes),
+        });
     return (
       <div className="mission-workspace-cleanup" data-testid="workspace-cleanup">
+        {summary}
         <button
           type="button"
           className="mission-workspace-cleanup-button"
@@ -157,9 +159,7 @@ export function WorkspaceCleanup(props: WorkspaceCleanupProps): JSX.Element | nu
           }}
           data-testid="workspace-cleanup-button"
         >
-          {busy
-            ? t("missions.workspaceCleanup.running")
-            : t(props.variant === "suggest" ? "missions.workspaceCleanup.suggest" : "missions.workspaceCleanup.action", { size })}
+          {busy ? t("missions.workspaceCleanup.running") : actionLabel}
         </button>
         {confirmOpen ? (
           <div
@@ -188,6 +188,7 @@ export function WorkspaceCleanup(props: WorkspaceCleanupProps): JSX.Element | nu
   if (props.variant === "row" && entry !== null && workspaceCleanupBlocked(entry)) {
     return (
       <div className="mission-workspace-cleanup" data-testid="workspace-cleanup">
+        {summary}
         <span className="muted mission-workspace-blocked" data-testid="workspace-cleanup-blocked">
           {t(workspaceBlockedReasonKey(entry.blocked_reason))} · {formatStorageSize(entry.bytes)}
         </span>
@@ -196,5 +197,5 @@ export function WorkspaceCleanup(props: WorkspaceCleanupProps): JSX.Element | nu
     );
   }
 
-  return errorNotice ? <div className="mission-workspace-cleanup">{errorNotice}</div> : null;
+  return summary || errorNotice ? <div className="mission-workspace-cleanup">{summary}{errorNotice}</div> : null;
 }

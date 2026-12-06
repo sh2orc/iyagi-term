@@ -21,14 +21,15 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
   const tabs = useWorkbenchStore((s) => s.tabs);
   const rows = useMemo(() => moveTargets({ tabs }, modal), [tabs, modal]);
   // 처음 선택은 고를 수 있는 첫 행 — Enter 한 번으로 끝나는 흔한 경우를 위해.
-  const [selected, setSelected] = useState(() => Math.max(rows.findIndex((row) => !row.disabled), 0));
+  // null은 '새 탭', undefined는 선택 없음이다.
+  const [selectedTabId, setSelectedTabId] = useState(() => rows.find((row) => !row.disabled)?.tabId);
+  const selectedIndex = rows.findIndex((row) => row.tabId === selectedTabId && !row.disabled);
   const listRef = useRef<HTMLUListElement>(null);
 
   // 목록 자체가 초점을 갖는다(팔레트는 입력이 그 역할) — ↑/↓·Enter·Escape가
   // 모두 이 컨테이너에서 처리된다.
   useEffect(() => listRef.current?.focus(), []);
 
-  const clamped = Math.min(selected, Math.max(rows.length - 1, 0));
   const pick = (index: number): void => {
     const row = rows[index];
     if (!row || row.disabled) return;
@@ -58,17 +59,17 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
           role="listbox"
           aria-label={t("moveTarget.aria")}
           tabIndex={0}
-          aria-activedescendant={rows[clamped] ? `move-target-option-${clamped}` : undefined}
+          aria-activedescendant={selectedIndex >= 0 ? `move-target-option-${selectedIndex}` : undefined}
           onKeyDown={(event) => {
-            if (event.key === "ArrowDown") {
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
-              setSelected(Math.min(clamped + 1, rows.length - 1));
-            } else if (event.key === "ArrowUp") {
-              event.preventDefault();
-              setSelected(Math.max(clamped - 1, 0));
+              const next = event.key === "ArrowDown"
+                ? rows.slice(selectedIndex + 1).find((row) => !row.disabled)
+                : rows.slice(0, selectedIndex < 0 ? rows.length : selectedIndex).reverse().find((row) => !row.disabled);
+              if (next) setSelectedTabId(next.tabId);
             } else if (event.key === "Enter") {
               event.preventDefault();
-              pick(clamped);
+              pick(selectedIndex);
             }
           }}
         >
@@ -76,15 +77,16 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
             <li
               key={row.tabId ?? "new-tab"}
               role="option"
-              aria-selected={index === clamped}
+              aria-selected={index === selectedIndex}
               aria-disabled={row.disabled ? true : undefined}
               id={`move-target-option-${index}`}
               className={`move-target-row${row.disabled ? " disabled" : ""}`}
-              onMouseEnter={() => setSelected(index)}
+              onMouseEnter={() => { if (!row.disabled) setSelectedTabId(row.tabId); }}
             >
               <button
                 type="button"
-                className={index === clamped ? "palette-selected" : undefined}
+                tabIndex={-1}
+                className={index === selectedIndex ? "palette-selected" : undefined}
                 disabled={row.disabled}
                 onClick={() => pick(index)}
               >

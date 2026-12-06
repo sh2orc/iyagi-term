@@ -62,47 +62,7 @@ export function validConnectionRefs(binding: Pick<Binding, "credential_ref" | "e
   return (binding.credential_ref===null || new RegExp(`^keyring:${uuid}$`).test(binding.credential_ref))
     && (binding.endpoint_ref===null || new RegExp(`^${uuid}$`).test(binding.endpoint_ref));
 }
-/**
- * Verification arguments as argv, never shell text: a JSON array of strings, or
- * whitespace-separated words where '…' and "…" group literal text (no escapes,
- * so Windows paths keep their backslashes). Unbalanced quotes are rejected.
- *
- * Input starting with `[` is JSON only when it parses (then it must be an array of
- * strings) or clearly tries to be a JSON array (`["…` or `[]`-like) — anything else,
- * such as `[slow] tests`, is split on whitespace like plain text.
- */
-export function parseCommandArgs(text: string): string[] {
-  const source=text.trim();
-  if (!source) return [];
-  if (source.startsWith("[")) {
-    let parsed: unknown;
-    let isJson=true;
-    try { parsed=JSON.parse(source); } catch { isJson=false; }
-    if (isJson) {
-      if (!Array.isArray(parsed) || parsed.some(arg=>typeof arg!=="string")) throw new Error("invalid_args");
-      return parsed as string[];
-    }
-    // A broken JSON array (e.g. `["test",`) is a typo, not literal words.
-    if (/^\[\s*["\[\]]/.test(source)) throw new Error("invalid_args");
-  }
-  const args: string[]=[];
-  let current="", started=false, quote: string | null=null;
-  for (const char of source) {
-    if (quote!==null) {
-      if (char===quote) quote=null; else current+=char;
-      continue;
-    }
-    if (char==="'" || char==='"') { quote=char; started=true; continue; }
-    if (/\s/.test(char)) {
-      if (started) { args.push(current); current=""; started=false; }
-      continue;
-    }
-    current+=char; started=true;
-  }
-  if (quote!==null) throw new Error("invalid_args");
-  if (started) args.push(current);
-  return args;
-}
+export { parseCommandArgs } from "../app/commandArgs";
 /** Parse dollars without floating-point rounding or accepting NaN/negative caps. */
 export function dollarsToMicros(text: string): string | null {
   if (!text.trim()) return null;

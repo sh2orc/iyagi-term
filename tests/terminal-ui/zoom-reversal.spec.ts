@@ -55,7 +55,9 @@ for (const gpu of [false, true]) {
       await frames();
       const afterObsoleteJournal = covered();
       pending.shift()!(); // Finally back to the requested size.
-      await frames();
+      // The preview covers SIGWINCH redraws after the resize journal arrives.
+      const deadline = performance.now() + 1000;
+      while (covered() && performance.now() < deadline) await frames();
       const afterFinalJournal = covered();
       const restored = { cols: term.cols, rows: term.rows, viewport: term.buffer.active.viewportY };
       listener.dispose();

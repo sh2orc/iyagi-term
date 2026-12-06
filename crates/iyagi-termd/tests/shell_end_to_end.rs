@@ -308,3 +308,61 @@ fn session_input_reports_write_completion() {
         json!({ "request_id": "cancel-input-complete", "workload_id": outcome["workload_id"] }),
     );
 }
+
+#[test]
+fn handoff_snapshot_and_reader_use_the_same_session_journal() {
+    let daemon = DaemonProc::spawn("shell-handoff", None);
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let launch = control
+        .request(
+            "workload.launch",
+            shell_launch(&common::fixture_bin(), &["gate-observer", "--help"]),
+        )
+        .unwrap();
+    common::wait_workload_state(
+        &mut control,
+        &launch["workload_id"],
+        &["SUCCEEDED"],
+        Duration::from_secs(10),
+    );
+    let snapshot = control
+        .request(
+            "session.handoff",
+            json!({"session_id":launch["session_id"],"after_seq":"0"}),
+        )
+        .expect("handoff snapshot");
+    assert!(
+        snapshot["recent"].as_str().unwrap().contains("--marker"),
+        "{snapshot}"
+    );
+    assert!(snapshot["source_pid"].is_null());
+    let args: Vec<_> = snapshot["reader_argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    let page = std::process::Command::new(args[0])
+        .args(&args[1..])
+        .args([
+            "--from",
+            snapshot["first_seq"].as_str().unwrap(),
+            "--through",
+            snapshot["last_seq"].as_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        page.status.success(),
+        "{}",
+        String::from_utf8_lossy(&page.stderr)
+    );
+    assert!(String::from_utf8_lossy(&page.stdout).contains("--marker"));
+    let error = control
+        .request(
+            "session.handoff",
+            json!({"session_id":launch["session_id"],"after_seq":snapshot["last_seq"]}),
+        )
+        .unwrap_err();
+    assert_eq!(error["code"], "REPLAY_UNAVAILABLE");
+}

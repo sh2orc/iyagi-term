@@ -32,6 +32,7 @@ pub fn statusline_usage_limits(payload: &Value, now_ms: u64) -> Option<AgentUsag
         return None;
     }
     Some(AgentUsageLimits {
+        provider_window: None,
         five_hour,
         seven_day,
         observed_at_unix_ms: now_ms,
@@ -48,7 +49,11 @@ fn window(value: Option<&Value>) -> Option<AgentUsageLimitWindow> {
         return None;
     }
     Some(AgentUsageLimitWindow {
-        used_percent: used.clamp(0.0, 100.0).round() as u8,
+        used_percent: if used >= 100.0 {
+            100
+        } else {
+            used.round().clamp(0.0, 99.0) as u8
+        },
         resets_at_unix_ms: resets_at_ms(value.get("resets_at")),
     })
 }
@@ -66,6 +71,48 @@ fn resets_at_ms(value: Option<&Value>) -> Option<u64> {
         Some(Value::String(text)) => crate::agent_model::iso8601_utc_ms(text),
         _ => None,
     }
+}
+
+/// The session's own Codex token_count event. Ignore separate model/credit
+/// buckets, conversation text mentioning limits, and incomplete JSONL lines.
+pub fn codex_rollout_limits(tail: &str) -> Option<AgentUsageLimits> {
+    tail.lines()
+        .rev()
+        .filter(|line| line.contains("\"token_count\"") && line.contains("\"rate_limits\""))
+        .find_map(|line| {
+            let event: Value = serde_json::from_str(line).ok()?;
+            let payload = event.get("payload")?;
+            if event["type"] != "event_msg" || payload["type"] != "token_count" {
+                return None;
+            }
+            let limits = payload.get("rate_limits")?;
+            if limits["limit_id"].as_str().is_some_and(|id| id != "codex") {
+                return None;
+            }
+            let window = |duration| {
+                ["primary", "secondary"].iter().find_map(|lane| {
+                    let w = limits.get(*lane)?;
+                    if w["window_minutes"].as_u64()? != duration {
+                        return None;
+                    }
+                    let used = w["used_percent"].as_f64()?;
+                    Some(AgentUsageLimitWindow {
+                        used_percent: used.clamp(0.0, 100.0).floor() as u8,
+                        resets_at_unix_ms: resets_at_ms(w.get("resets_at")),
+                    })
+                })
+            };
+            let five_hour = window(300);
+            let seven_day = window(10080);
+            (five_hour.is_some() || seven_day.is_some()).then_some(AgentUsageLimits {
+                provider_window: None,
+                five_hour,
+                seven_day,
+                observed_at_unix_ms: crate::agent_model::iso8601_utc_ms(
+                    event["timestamp"].as_str()?,
+                )?,
+            })
+        })
 }
 
 /// 세션별 한도 캐시 경로: `<data_dir>/data/claude-limits/<session>.json`.
@@ -157,6 +204,32 @@ mod tests {
         let limits = statusline_usage_limits(&only_good, NOW_MS).unwrap();
         assert!(limits.five_hour.is_none());
         assert_eq!(limits.seven_day.unwrap().used_percent, 50);
+    }
+
+    #[test]
+    fn partial_percent_and_model_specific_limits_do_not_trigger_handoff() {
+        let almost = json!({"rate_limits":{"five_hour":{"used_percentage":99.9}}});
+        assert_eq!(
+            statusline_usage_limits(&almost, NOW_MS)
+                .unwrap()
+                .five_hour
+                .unwrap()
+                .used_percent,
+            99
+        );
+        let event = |id: &str, used: f64| {
+            json!({
+                "timestamp":"2026-09-09T12:00:00Z", "type":"event_msg",
+                "payload":{"type":"token_count","rate_limits":{"limit_id":id,
+                    "secondary":{"window_minutes":300,"used_percent":used,"resets_at":1790000000}}}
+            })
+            .to_string()
+        };
+        let tail = [event("codex", 72.0), event("codex_other", 100.0)].join("\n");
+        let limits = codex_rollout_limits(&tail).unwrap();
+        assert_eq!(limits.five_hour.unwrap().used_percent, 72);
+        assert!(limits.seven_day.is_none());
+        assert!(codex_rollout_limits(&event("codex_other", 100.0)).is_none());
     }
 
     #[test]

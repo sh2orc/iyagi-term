@@ -71,6 +71,12 @@ export function parseU64(value: string | null | undefined): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+export function metricNumber(metric: Metric<string | number>): number | null {
+  if (metric.quality === "unavailable" || metric.value === null) return null;
+  const value = typeof metric.value === "string" ? parseU64(metric.value) : metric.value;
+  return value !== null && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 export interface MetricDisplay {
   text: string;
   /** "—"인 이유 (tooltip용, U15). */

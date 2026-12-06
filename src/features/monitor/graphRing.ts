@@ -7,7 +7,8 @@
 import type { HostSample } from "../../generated/HostSample";
 import type { Metric } from "../../generated/Metric";
 import { t } from "../../i18n";
-import { parseU64 } from "./format";
+import { metricNumber } from "./format";
+import { usedPhysicalMemory } from "./headroom";
 
 export const GRAPH_SAMPLES = 300;
 
@@ -26,6 +27,10 @@ export class SampleRing {
 
   toArray(): Array<number | null> {
     return [...this.values];
+  }
+
+  clear(): void {
+    this.values.length = 0;
   }
 
   get length(): number {
@@ -53,6 +58,8 @@ export class GraphCollector {
   readonly rings: Record<GraphMetricKey, SampleRing>;
   private readonly listeners = new Set<Listener>();
   private meta: Record<GraphMetricKey, GraphMetricMeta> | null = null;
+  private interfaceName: string | null = null;
+  private diskMount: string | null = null;
 
   constructor(capacity = GRAPH_SAMPLES) {
     const make = () => new SampleRing(capacity);
@@ -67,27 +74,32 @@ export class GraphCollector {
 
   push(sample: HostSample): void {
     const GiB = 1024 ** 3;
-    const total = parseU64(sample.physical_total_bytes.value);
-    const available = parseU64(sample.physical_available_bytes.value);
-    const ramUsed = total !== null && available !== null ? (total - available) / GiB : null;
+    const ramUsed = usedPhysicalMemory(sample);
 
     const net = sample.interfaces.find((i) => !i.is_loopback);
+    const disk = sample.disks[0];
+    if (net && net.name !== this.interfaceName) {
+      this.rings.netRxBytesPerSec.clear();
+      this.rings.netTxBytesPerSec.clear();
+      this.interfaceName = net.name;
+    }
+    if (disk && disk.mount !== this.diskMount) {
+      this.rings.diskFreeGiB.clear();
+      this.diskMount = disk.mount;
+    }
 
-    this.rings.cpuCores.push(sample.cpu_cores_used.value);
-    this.rings.ramUsedGiB.push(ramUsed);
-    this.rings.netRxBytesPerSec.push(net ? net.rx_bytes_per_sec.value : null);
-    this.rings.netTxBytesPerSec.push(net ? net.tx_bytes_per_sec.value : null);
-    const diskFreeBytes = sample.disks[0] ? parseU64(sample.disks[0].free_bytes.value) : null;
+    this.rings.cpuCores.push(metricNumber(sample.cpu_cores_used));
+    this.rings.ramUsedGiB.push(ramUsed.value !== null ? ramUsed.value / GiB : null);
+    this.rings.netRxBytesPerSec.push(net ? metricNumber(net.rx_bytes_per_sec) : null);
+    this.rings.netTxBytesPerSec.push(net ? metricNumber(net.tx_bytes_per_sec) : null);
+    const diskFreeBytes = disk ? metricNumber(disk.free_bytes) : null;
     this.rings.diskFreeGiB.push(diskFreeBytes !== null ? diskFreeBytes / GiB : null);
 
     this.meta = {
       cpuCores: metricMeta(t("monitor.graph.cpu"), sample.cpu_cores_used),
       ramUsedGiB: {
-        label: t("monitor.graph.ram"),
+        ...metricMeta(t("monitor.graph.ram"), ramUsed),
         unit: "GiB",
-        source: sample.physical_available_bytes.source,
-        quality: sample.physical_available_bytes.quality,
-        unavailableReason: available === null ? sample.physical_available_bytes.reason : null,
       },
       netRxBytesPerSec: net
         ? metricMeta(`NET ↓ ${net.name} (B/s)`, net.rx_bytes_per_sec)

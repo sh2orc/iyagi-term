@@ -305,10 +305,7 @@ pub fn scan_clis_in_dirs(dirs: &[PathBuf]) -> Vec<CliCandidate> {
         for (name, kind) in CLI_NAMES {
             for suffix in EXE_SUFFIXES {
                 let file = dir.join(format!("{name}{suffix}"));
-                let Ok(meta) = std::fs::metadata(&file) else {
-                    continue;
-                };
-                if !meta.is_file() {
+                if !is_program_file(&file) {
                     continue;
                 }
                 let program = file.to_string_lossy().to_string();
@@ -320,6 +317,28 @@ pub fn scan_clis_in_dirs(dirs: &[PathBuf]) -> Vec<CliCandidate> {
         }
     }
     out
+}
+
+fn is_program_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // Check the user's execute permission on the symlink target without starting it.
+        // SAFETY: path owns the NUL-terminated string for the duration of access().
+        unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn describe(path: &Path, kind: &'static str) -> CliCandidate {
@@ -515,9 +534,7 @@ pub fn locate_program(name: &str) -> Option<String> {
             }
         }
     }
-    locate_in_dirs(name, &dirs, |p| {
-        std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
-    })
+    locate_in_dirs(name, &dirs, is_program_file)
 }
 
 fn locate_in_dirs(name: &str, dirs: &[PathBuf], is_file: impl Fn(&Path) -> bool) -> Option<String> {
@@ -857,6 +874,37 @@ mod tests {
         // still loses to nothing — but never to a later dir's `.exe`).
         let found = locate_in_dirs("node", &dirs, |p| p == in_first || p == in_second);
         assert_eq!(found.as_deref(), Some(in_first.to_string_lossy().as_ref()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_discovery_skips_non_executable_files_before_a_runnable_installation() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let shadow = first.path().join("codex");
+        std::fs::write(&shadow, "installation notes").unwrap();
+        std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&shadow, first.path().join("claude")).unwrap();
+
+        let target = second.path().join("codex-cli");
+        std::fs::write(&target, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = second.path().join("codex");
+        symlink(&target, &launcher).unwrap();
+
+        let dirs = [first.path().to_owned(), second.path().to_owned()];
+        let candidates = scan_clis_in_dirs(&dirs);
+        assert_eq!(
+            spawnable_program(&candidates, "codex").as_deref(),
+            launcher.to_str()
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            locate_in_dirs("codex", &dirs, is_program_file).as_deref(),
+            launcher.to_str()
+        );
     }
 
     #[cfg(not(windows))]

@@ -168,6 +168,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const checkSeq = useRef(0);
   const [goal, setGoal] = useState(() => props.initialGoal ?? "");
   const [templates, setTemplates] = useState<TeamTemplate[] | null>(null);
+  const [templateRefresh, setTemplateRefresh] = useState(0);
   /** 팀 템플릿 조회 실패(연결 없음 포함). */
   const [templateError, setTemplateError] = useState<MissionUiError | null>(null);
   const [templateId, setTemplateId] = useState<string | null>(null);
@@ -267,6 +268,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   useEffect(() => {
     if (workbenchPage !== "terminal") return;
     let alive = true;
+    setTemplates(null);
+    setTemplateError(null);
     const client = getMissionClient();
     if (!client) {
       setTemplateError(inputError(t("missions.sync.noClient")));
@@ -278,7 +281,10 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         if (!alive) return;
         setTemplates(result.templates);
         setTemplateError(null);
-        setTemplateId((current) => current ?? result.templates[0]?.id ?? null);
+        setTemplateId((current) => {
+          if (current === null) return result.templates[0]?.id ?? null;
+          return result.templates.some((team) => team.id === current) ? current : null;
+        });
       })
       .catch((cause) => {
         if (alive) setTemplateError(missionError(t, cause));
@@ -287,7 +293,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workbenchPage]);
+  }, [workbenchPage, templateRefresh]);
 
   const selectedTemplate = useMemo(
     () => templates?.find((template) => template.id === templateId) ?? null,
@@ -815,6 +821,9 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
             <MissionErrorNotice
               error={{ ...withSupportedActions(templateError, []), message: `${t("missions.create.teamLoadError")} ${templateError.message}` }}
             />
+            <button type="button" onClick={() => setTemplateRefresh((count) => count + 1)} data-testid="create-team-retry">
+              {t("missions.common.retry")}
+            </button>
           </div>
         ) : templates !== null && templates.length === 0 ? (
           <p className="muted">{t("missions.create.teamEmpty")}</p>

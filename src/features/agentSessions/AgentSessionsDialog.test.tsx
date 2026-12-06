@@ -169,7 +169,8 @@ describe("AgentSessionsDialog 행 동작", () => {
       client: { agentSessionForget: vi.fn(async () => ({ forgotten: true })) },
       controller: {
         resumeAgentSession: vi.fn(async () => undefined),
-        focusSessionPane: vi.fn(() => undefined),
+        focusSessionPane: vi.fn(() => true),
+        attachSessionAt: vi.fn(() => true),
       },
       close: vi.fn(),
       reload: vi.fn(),
@@ -240,6 +241,30 @@ describe("AgentSessionsDialog 행 동작", () => {
     const d = deps();
     agentSessionActions(d).focus(record({ active: true, pty_session_id: "s-live" }));
     expect(d.controller.focusSessionPane).toHaveBeenCalledWith("s-live");
+    expect(d.controller.attachSessionAt).not.toHaveBeenCalled();
+    expect(d.close).toHaveBeenCalledOnce();
+  });
+
+  it("새 창을 배치하지 못하면 목록을 열어 두고 이유를 알린다", () => {
+    const d = deps();
+    d.controller.focusSessionPane.mockReturnValue(false);
+    d.controller.attachSessionAt.mockReturnValue(false);
+    agentSessionActions(d).focus(record({ active: true }));
+    expect(d.controller.attachSessionAt).toHaveBeenCalledWith("s-1", "w-1", {
+      kind: "new-tab", atIndex: useWorkbenchStore.getState().tabs.length,
+    });
+    expect(d.close).not.toHaveBeenCalled();
+    expect(d.onError).toHaveBeenCalledWith(t("agentSessions.gotoFailed"));
+  });
+
+  it("끝난 기록이나 PTY가 없는 기록으로는 터미널을 열지 않는다", () => {
+    const d = deps();
+    const actions = agentSessionActions(d);
+    actions.focus(record({ active: false }));
+    actions.focus(record({ active: true, pty_session_id: null }));
+    expect(d.controller.focusSessionPane).not.toHaveBeenCalled();
+    expect(d.controller.attachSessionAt).not.toHaveBeenCalled();
+    expect(d.close).not.toHaveBeenCalled();
   });
 
   it("제거는 forget 후 목록을 다시 읽는다", async () => {

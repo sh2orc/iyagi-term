@@ -245,12 +245,13 @@ impl Paths {
     pub fn journals_dir(&self) -> PathBuf {
         self.root.join("data/journals")
     }
-    pub fn journal(&self, session_id: &str) -> PathBuf {
+    pub fn journal_at(root: &Path, session_id: &str) -> PathBuf {
         // Session ids are UUID v4 (validated by contracts), so they are safe
         // path segments.
-        self.root
-            .join("data/journals")
-            .join(format!("{session_id}.mtj"))
+        root.join("data/journals").join(format!("{session_id}.mtj"))
+    }
+    pub fn journal(&self, session_id: &str) -> PathBuf {
+        Self::journal_at(&self.root, session_id)
     }
     pub fn runtime_dir(&self) -> PathBuf {
         self.root.join("runtime")
@@ -366,14 +367,27 @@ fn open_private_writer(path: &Path) -> std::io::Result<fs::File> {
     create_private_new(path)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
         let mut f = open_private_writer(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path)
+    #[cfg(not(windows))]
+    { fs::rename(&tmp, path) }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+        let from: Vec<_> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let to: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // Both UTF-16 buffers remain terminated and live for the syscall.
+        unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) }
+            .map_err(std::io::Error::other)
+    }
 }
 
 /// Result of the singleton-lock acquisition.
@@ -406,6 +420,15 @@ const LOCK_BODY_SETTLE: std::time::Duration = std::time::Duration::from_millis(5
 /// start at all, so there [`claim_lock`] falls back to exclusive create +
 /// write (see [`publish_by_create`] for the reduced atomicity).
 pub fn acquire_singleton_lock(paths: &Paths) -> std::io::Result<SingletonOutcome> {
+    // At login both the app and launchd can discover the same pre-reboot
+    // marker. Serialize its check/unlink/publish sequence on a stable inode.
+    // The kernel releases this short-lived lock if a starter crashes.
+    #[cfg(target_os = "macos")]
+    let _startup_guard = {
+        let directory = fs::File::open(paths.runtime_dir())?;
+        directory.lock()?;
+        directory
+    };
     let lock = paths.lock_file();
     let identity = identity::current_process_identity().ok_or_else(|| {
         std::io::Error::other("cannot determine own process identity for the lock file")

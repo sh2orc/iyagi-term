@@ -6,7 +6,7 @@ import type { AgentSessionEvent } from "./AgentSessionEvent";
  */
 export type AgentSessionReport = { 
 /**
- * 서명 테이블의 에이전트 id("claude" | "codex" | "opencode").
+ * 서명 테이블의 에이전트 id("claude" | "codex" | "opencode" | "kimi").
  */
 agent: string, 
 /**

@@ -11,10 +11,10 @@ import { autonomyArgv } from "../workloads/autonomy";
 import { t } from "../../i18n";
 
 /** 이어서 열기 인자가 계약으로 확정된 에이전트만 재개할 수 있다. */
-export type ResumableAgent = "claude" | "codex" | "opencode";
+export type ResumableAgent = "claude" | "codex" | "opencode" | "kimi";
 
 export function isResumableAgent(agent: string): agent is ResumableAgent {
-  return agent === "claude" || agent === "codex" || agent === "opencode";
+  return agent === "claude" || agent === "codex" || agent === "opencode" || agent === "kimi";
 }
 
 /** pane이 기억하는 "이 자리에서 이어서 열 수 있는 세션" 정보. */
@@ -93,7 +93,7 @@ export function sessionDisplayLabel(title: string | null | undefined, sessionId:
 export function resumeCommand(agent: string, sessionId: string): string | null {
   if (agent === "claude") return `claude --resume ${sessionId}`;
   if (agent === "codex") return `codex resume ${sessionId}`;
-  if (agent === "opencode") return `opencode --session ${sessionId}`;
+  if (agent === "opencode" || agent === "kimi") return `${agent} --session ${sessionId}`;
   return null;
 }
 
@@ -124,7 +124,7 @@ export function resumeArgv(
 ): string[] | null {
   if (!isSafeSessionId(sessionId)) return null;
   // OpenCode의 기존 권한 설정을 그대로 사용한다.
-  if (agent === "opencode") return ["--session", sessionId];
+  if (agent === "opencode" || agent === "kimi") return ["--session", sessionId];
   return agent === "codex"
     ? ["resume", sessionId, ...autonomyArgv("codex", [], autonomy)]
     : autonomyArgv("claude", ["--resume", sessionId], autonomy);

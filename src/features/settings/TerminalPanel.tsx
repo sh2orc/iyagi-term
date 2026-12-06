@@ -28,6 +28,7 @@ import {
 import { useState } from "react";
 import { useShellProfileStore } from "../../stores/shellProfileStore";
 import { detectShellProfiles } from "../terminal/shellDeps";
+import { parseCommandArgs } from "../app/commandArgs";
 import { AGENT_TINT_KEYS, tintedSurface, type AgentTintKey } from "../terminal/paneBackground";
 import { resolveTheme, systemPrefersLight } from "../../app/theme";
 import { terminalTheme } from "../terminal/terminalPalette";
@@ -386,11 +387,14 @@ function CustomShells(props: { inputId: string; custom: ShellProfile[] }): JSX.E
       setError(t("settings.customShell.invalid"));
       return;
     }
-    const profile = customProfile(
-      trimmedLabel,
-      trimmedProgram,
-      argv.trim() ? argv.trim().split(/\s+/) : [],
-    );
+    let args: string[];
+    try {
+      args = parseCommandArgs(argv);
+    } catch {
+      setError(t("settings.customShell.invalidArgs"));
+      return;
+    }
+    const profile = customProfile(trimmedLabel, trimmedProgram, args);
     if (!useShellProfileStore.getState().addCustom(profile)) {
       setError(t("settings.customShell.duplicate"));
       return;

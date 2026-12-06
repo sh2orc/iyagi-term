@@ -10,7 +10,7 @@ import { useRef, useState } from "react";
 import type { Capabilities } from "../../generated/Capabilities";
 import { useI18n } from "../../i18n";
 import type { SystemProbe } from "./probeTypes";
-import { useProfilesStore } from "./profileStore";
+import { parseProfileImport, useProfilesStore } from "./profileStore";
 import { CLI_KIND_LABELS, type LaunchProfile } from "./types";
 import { ProfileForm } from "./ProfileForm";
 import { CompatibilityMatrix } from "./CompatibilityMatrix";
@@ -35,6 +35,8 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<{ filename: string; count: number; text: string } | null>(null);
+  const latestFile = useRef(0);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const editing: LaunchProfile | null = useProfilesStore((s) =>
@@ -43,10 +45,27 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
 
   const onImportFile = async (file: File | null): Promise<void> => {
     if (!file) return;
+    const request = ++latestFile.current;
     setImportError(null);
-    const text = await file.text();
-    const result = importJson(text);
+    setPreview(null);
+    try {
+      const text = await file.text();
+      if (request !== latestFile.current) return;
+      setPreview({ filename: file.name, count: parseProfileImport(text).length, text });
+    } catch (error) {
+      if (request === latestFile.current) setImportError(error instanceof Error ? error.message : t("profile.error.importFailed"));
+    }
+  };
+
+  const applyImport = (): void => {
+    if (!preview) return;
+    const result = importJson(preview.text);
+    setPreview(null);
     if (!result.ok) setImportError(result.error);
+    else {
+      setEditingId(null);
+      setCreating(false);
+    }
   };
 
   const onExport = (): void => {
@@ -99,9 +118,22 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
           type="file"
           accept="application/json,.json"
           style={{ display: "none" }}
-          onChange={(e) => void onImportFile(e.target.files?.[0] ?? null)}
+          onChange={(event) => {
+            const file = event.currentTarget.files?.[0] ?? null;
+            event.currentTarget.value = "";
+            void onImportFile(file);
+          }}
         />
       </div>
+      {preview ? (
+        <div className="workload-notice notice-warn" role="group" aria-label={t("profile.importJson")}>
+          <p role="status">{t("profile.importPreview", { file: preview.filename, current: profiles.length, incoming: preview.count })}</p>
+          <div className="modal-actions">
+            <button type="button" onClick={() => setPreview(null)}>{t("profile.form.cancel")}</button>
+            <button type="button" onClick={applyImport}>{t("profile.importReplace")}</button>
+          </div>
+        </div>
+      ) : null}
       {importError ? <p className="workload-notice notice-warn" role="alert">{importError}</p> : null}
 
       {creating || editing ? (

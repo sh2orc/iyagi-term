@@ -412,6 +412,10 @@ impl JournalInner {
         }
     }
 
+    pub(crate) fn sync_handoff_checkpoint(&mut self) -> Result<(), term_pty::journal::JournalFlowError> {
+        self.writer.sync_checkpoint()
+    }
+
     /// Immediate flush for the interactive delivery path: the pump calls
     /// this when a live view needs records that are still buffered.
     pub fn flush_now(&mut self) {
@@ -1494,7 +1498,7 @@ const RANGE_WINDOW_RECORDS: usize = 64;
 /// `read_journal_range` 실패 분류: 헤드가 잘려 되살릴 수 없는 요청(뷰를
 /// 떼어 다시 붙인다)과 그 밖의 일시적 오류(다음 틱에 재시도)를 구분한다.
 #[derive(Debug)]
-enum RangeError {
+pub(crate) enum RangeError {
     HeadTrimmed { first_seq: u64 },
     Other(String),
 }
@@ -1513,7 +1517,7 @@ fn record_size(record: &term_pty::journal::JournalRecord) -> u64 {
     (4 + term_pty::journal::RECORD_FRAMING_LEN + record.payload.len()) as u64
 }
 
-fn read_journal_range(
+pub(crate) fn read_journal_range(
     path: &std::path::Path,
     head: &SegmentSnapshot,
     from: u64,

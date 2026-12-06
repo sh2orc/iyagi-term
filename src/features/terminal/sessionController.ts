@@ -12,6 +12,9 @@ import { isAbsolutePath } from "../profiles/validation";
 import { cleanShellCommand, terminalDisplayTitle } from "./shellEnvironment";
 import { clearTerminalActivity, markTerminalActivity, recordSessionOutput } from "./activity";
 import { classifyInputRejection, inputIssueOf, setInputIssue } from "./inputHealth";
+import { handoffModelArgv, handoffPrompt, sourceStillOpen, type HandoffSource, type HandoffCandidate } from "./handoff";
+import type { HandoffContext, HandoffRuleAction } from "../daemon/client";
+import { agentActivityFromStatus } from "./agentNames";
 import { screenSignature } from "./screenOutput";
 import { defaultShellArgv } from "./shellProfiles";
 import type { LaunchRequest } from "../../generated/LaunchRequest";
@@ -19,9 +22,9 @@ import type { GatewayPolicy } from "../../generated/GatewayPolicy";
 import type { GatewayPolicyParams } from "../../generated/GatewayPolicyParams";
 import type { GatewayStatus } from "../../generated/GatewayStatus";
 import type { GuardPolicy } from "../../generated/GuardPolicy";
+import type { InterventionNotice } from "../../generated/InterventionNotice";
 import type { ReliefAction } from "../../generated/ReliefAction";
 import type { ReliefPolicy } from "../../generated/ReliefPolicy";
-import type { ReliefState } from "../../generated/ReliefState";
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import type { DaemonClient, DaemonEvent } from "../daemon/client";
 import { RpcClientError } from "../daemon/client";
@@ -63,11 +66,10 @@ import { isCleanExit, pasteTooLargeText, type PanePhase } from "../monitor/statu
 import {
   PANE_RELIEF_NONE,
   clearOwnedToast,
-  sameRelief,
+  paneReliefFrom,
   showOwnedToast,
   useWorkbenchStore,
   type PaneMeta,
-  type PaneRelief,
 } from "../../store/workbenchStore";
 import {
   interventionKindKey,
@@ -76,7 +78,6 @@ import {
 } from "../notifications/notificationStore";
 import { workloadStateText } from "../monitor/statusStrings";
 import { resourceHistory } from "../monitor/graphRing";
-import { parseU64 } from "../monitor/format";
 import { clampFontSize, zoomFontSize, type ZoomStep } from "./zoom";
 import {
   collectMemoryDiagnostics,
@@ -92,7 +93,7 @@ import {
   type AgentResumeInfo,
   type ResumableAgent,
 } from "../agentSessions/types";
-import { autonomyEnabled } from "../workloads/autonomy";
+import { autonomyArgv, autonomyEnabled } from "../workloads/autonomy";
 import type { ClaudeProvider } from "../../generated/ClaudeProvider";
 import type { CliKind } from "../profiles/types";
 import {
@@ -285,7 +286,8 @@ function sameUsageLimits(a: unknown, b: unknown): boolean {
   return (
     (left.observed_at_unix_ms ?? null) === (right.observed_at_unix_ms ?? null) &&
     sameUsageLimitWindow(left.five_hour, right.five_hour) &&
-    sameUsageLimitWindow(left.seven_day, right.seven_day)
+    sameUsageLimitWindow(left.seven_day, right.seven_day) &&
+    sameUsageLimitWindow(left.provider_window, right.provider_window)
   );
 }
 
@@ -418,6 +420,7 @@ function recoverySeparator(): string {
 export class SessionController {
   private readonly pipelines = new Map<string, SessionPipeline>(); // viewId → pipeline
   private readonly sessionIndex = new Map<string, { viewId: string; leafId: string }>();
+  private readonly pendingViewDetaches = new Map<string, Promise<void>>();
   private readonly workloadSession = new Map<string, string>(); // workloadId → sessionId
   private readonly paneSizes = new Map<string, { width: number; height: number }>();
   private readonly uuid: () => string;
@@ -441,6 +444,7 @@ export class SessionController {
    * 정책과 같이 이것을 기다린 뒤 pane을 붙이고 재실행한다(데몬 정책은 데몬 수명).
    */
   private resourcePolicyReady: Promise<AppliedResourcePolicy | null> | null = null;
+  private lastGuardEdit: Promise<GuardPolicy> | null = null;
   /** 컨트롤러가 직접 자원 설정을 쓰는 중 — 그 변화로 다시 적용하지 않는다. */
   private syncingResourcePrefs = false;
   private resourcePrefsSub: (() => void) | null = null;
@@ -702,10 +706,17 @@ export class SessionController {
    * 항목은 지운다). `reset`의 항목은 호스트 기본값으로 되돌린다. 실패는 그대로 던진다
    * — 설정 화면이 그 자리에 사유를 보인다.
    */
-  async setGuardPolicy(patch: Partial<GuardPolicy>, options: { reset?: readonly GuardField[] } = {}): Promise<GuardPolicy> {
+  setGuardPolicy(patch: Partial<GuardPolicy>, options: { reset?: readonly GuardField[] } = {}): Promise<GuardPolicy> {
+    // 데몬은 전체 정책을 교체하므로 앞선 편집의 성공·실패가 확정된 뒤 다음 정책을 만든다.
+    const apply = () => this.applyGuardEdit(patch, options.reset ?? []);
+    this.lastGuardEdit = this.lastGuardEdit ? this.lastGuardEdit.then(apply, apply) : apply();
+    return this.lastGuardEdit;
+  }
+
+  private async applyGuardEdit(patch: Partial<GuardPolicy>, reset: readonly GuardField[]): Promise<GuardPolicy> {
+    if (this.disposed) throw new Error(t("settings.resources.unavailable"));
     const defaults = this.guardDefaults();
     const current = useWorkbenchStore.getState().guardPolicy ?? defaults;
-    const reset = options.reset ?? [];
     const resetValues: Partial<GuardPolicy> = {};
     for (const field of reset) (resetValues as Record<GuardField, unknown>)[field] = defaults[field];
     const policy = overlayGuardPolicy(current, { ...resetValues, ...patch });
@@ -832,7 +843,7 @@ export class SessionController {
           title: notice.title,
           detail: notice.detail ?? null,
           at: notice.reported_at,
-          sessionId: this.matchSessionByHint(notice.session_hint ?? null),
+          sessionId: this.interventionSession(notice),
           interventionKind: notice.kind,
           notificationType: notice.notification_type ?? null,
           acknowledged: true, // 이미 사용자가 봤을 수 있는 과거 항목 — 읽음으로 시작
@@ -1192,11 +1203,8 @@ export class SessionController {
    * 남을 수 있다. 그 탭의 마지막 창이었으면 빈 탭을 남기지 않고 탭까지
    * 닫는다(마지막 탭이면 빈 프로젝트 화면 — 새 셸을 대신 띄우지 않는다).
    */
-  private async autoCloseExitedPane(leafId: string): Promise<void> {
-    const tabId = this.terminalTabOf(leafId);
-    await this.closePane(leafId, false);
-    if (this.disposed || tabId === null) return;
-    this.closeTabsLeftEmpty([tabId]);
+  private autoCloseExitedPane(leafId: string): Promise<void> {
+    return this.confirmClosePanes([leafId], false);
   }
 
   /** 이 pane이 들어 있는 터미널 탭(그룹). */
@@ -1736,7 +1744,7 @@ export class SessionController {
         // 데스크톱 알림은 "창이 숨겨져 있을 때 + 승인/질문 또는 quota
         // 자동 재개 포기(stale — Enter 대기)"만.
         const notice = event.payload;
-        const sessionId = this.matchSessionByHint(notice.session_hint ?? null);
+        const sessionId = this.interventionSession(notice);
         const quotaStale = notice.notification_type === "quota_auto_resume_stale";
         const added = useNotificationStore.getState().push({
           id: notice.report_id,
@@ -1767,14 +1775,10 @@ export class SessionController {
         break;
       case "resource.snapshot": {
         const sample = event.payload;
-        store.setHostSample(sample.host);
+        store.applyResourceSample(sample);
         resourceHistory.push(sample.host);
         // 메모리 압력이 오르면 숨은 pane의 WebGL 렌더러부터 놓는다(같은 값이면 아무 일도 없다).
         this.deps.registry.setMemoryPressure?.(sample.host.pressure);
-        // 매초 오는 워크로드별 cpu·rss를 요약에 덧대 pane·탭 배지를 살려 둔다 — 바뀐 값만.
-        store.applyUsage(sample.usage);
-        this.refreshPaneUsages();
-        this.refreshPaneRelief();
         // 압력이 바뀌었을 수 있다 — 기다리던 에이전트 시작을 다시 본다.
         this.startPool.pump();
         this.maybeRefetchSnapshot(sample.revision);
@@ -1786,14 +1790,10 @@ export class SessionController {
   }
 
   /**
-   * 작업 요약이 바뀐 뒤(workload.changed·스냅샷) pane 거울(사용량·에이전트·완화)과
-   * 그에 딸린 판단(자동 정지 알림·시작 줄 정산)을 한 번에 맞춘다. 각 거울은 값이
-   * 같으면 쓰지 않는다.
+   * 작업 요약이 바뀐 뒤 에이전트 표시·자동 정지 알림·시작 줄을 갱신한다.
    */
   private afterWorkloadsChanged(changed: readonly WorkloadSummary[]): void {
-    this.refreshPaneUsages();
     this.refreshPaneAgents();
-    this.refreshPaneRelief();
     this.noticeGuardTransitions(changed);
     this.startPool.pump();
   }
@@ -1885,18 +1885,25 @@ export class SessionController {
     }
   }
 
-  /** session_hint(cwd 또는 세션 id)로 pane을 찾아 이동 대상을 만든다. */
-  private matchSessionByHint(hint: string | null): string | null {
+  /** 출처 ID가 있는 알림은 그 터미널에만 연결한다. 복원 중에는 pane보다 스냅샷이 먼저 온다. */
+  private interventionSession(notice: InterventionNotice): string | null {
+    const store = useWorkbenchStore.getState();
+    const panes = Object.values(store.panes);
+    const pty = notice.pty_session_id;
+    if (pty) {
+      return store.workloadBySession.has(pty) || panes.some((pane) => pane.sessionId === pty) ? pty : null;
+    }
+    if (notice.workload_id) {
+      return store.workloadById.get(notice.workload_id)?.session_id
+        ?? panes.find((pane) => pane.workloadId === notice.workload_id)?.sessionId ?? null;
+    }
+    const hint = notice.session_hint;
     if (!hint) return null;
-    const panes = Object.values(useWorkbenchStore.getState().panes);
     const exact = panes.find((pane) => pane.sessionId === hint);
     if (exact) return exact.sessionId;
-    // CLI 세션 id(claude --resume 인자) — 같은 cwd에 파인 여럿이 있을 때
-    // 올바른 pane으로 연결한다. pane.agent는 workload.changed로 실려 온다.
-    const byAgentSession = panes.find((pane) => pane.agent?.session_id === hint);
-    if (byAgentSession) return byAgentSession.sessionId;
-    const byCwd = panes.find((pane) => pane.cwd === hint);
-    return byCwd?.sessionId ?? null;
+    const byAgent = panes.filter((pane) => pane.agent?.session_id === hint);
+    const matches = byAgent.length ? byAgent : panes.filter((pane) => pane.cwd === hint);
+    return matches.length === 1 ? matches[0].sessionId : null;
   }
 
   /**
@@ -1954,50 +1961,6 @@ export class SessionController {
   /** 사용자가 pane을 보면 배지를 끈다(조용한 신호의 확인 동작). */
   clearInterventionBadge(leafId: string): void {
     useWorkbenchStore.getState().paneInterventionBadge(leafId, false);
-  }
-
-  private refreshPaneUsages(): void {
-    const store = useWorkbenchStore.getState();
-    const byWorkload = new Map(store.workloads.map((w) => [w.workload_id, w]));
-    for (const pane of Object.values(store.panes)) {
-      if (!pane.workloadId) continue;
-      const workload = byWorkload.get(pane.workloadId);
-      const usage = workload?.usage ?? null;
-      const next = usage
-        ? {
-            cpuCores: usage.cpu_cores.value,
-            residentBytes: parseU64(usage.resident_bytes.value),
-          }
-        : null;
-      const current = pane.usage;
-      if (
-        (next === null) !== (current === null) ||
-        (next && current && (next.cpuCores !== current.cpuCores || next.residentBytes !== current.residentBytes))
-      ) {
-        store.paneUsage(pane.leafId, next);
-      }
-    }
-  }
-
-  /**
-   * 완화 상태 거울(08-pressure-relief §2): 데몬 요약의 relief/protected를
-   * pane으로 내린다. usage와 같은 자리에서 돌고, 값이 그대로면 쓰지 않는다 —
-   * 완화가 바뀌는 순간에만 헤더가 다시 그려진다.
-   */
-  private refreshPaneRelief(): void {
-    const store = useWorkbenchStore.getState();
-    const byWorkload = new Map(store.workloads.map((w) => [w.workload_id, w]));
-    for (const pane of Object.values(store.panes)) {
-      if (!pane.workloadId) continue;
-      const workload = byWorkload.get(pane.workloadId);
-      // 요약에서 사라진 작업은 완화를 논할 대상이 아니다(프로세스가 없다).
-      const relief = paneReliefFrom(workload?.relief);
-      const isProtected = workload?.protected ?? false;
-      const current = pane.relief ?? PANE_RELIEF_NONE;
-      if (!sameRelief(current, relief) || (pane.protected ?? false) !== isProtected) {
-        store.paneRelief(pane.leafId, relief, isProtected);
-      }
-    }
   }
 
   /**
@@ -2393,7 +2356,7 @@ export class SessionController {
     this.pipelines.delete(route.viewId);
     this.releaseSessionRoute(sessionId, route.viewId);
     this.disposeView(route.viewId);
-    void this.deps.client.sessionDetach({ session_id: sessionId, view_id: route.viewId }).catch(() => undefined);
+    void this.detachView(sessionId, route.viewId);
   }
 
   /**
@@ -3218,6 +3181,8 @@ export class SessionController {
         onScreenOutput: () => recordSessionOutput(sessionId),
         onCleared: (afterSeq) => {
           saveClearMark(sessionId, afterSeq);
+          void this.deps.client.handoffRules({ action: "clear", source_id: sessionId, after_seq: String(afterSeq) })
+            .catch(() => {});
           // 화면이 레코드 없이 바뀌었다 — 같은 seq라도 스냅샷을 다시 뜨게 한다.
           this.snapshotMarks.delete(sessionId);
         },
@@ -3295,6 +3260,9 @@ export class SessionController {
       // 가도록(크기 기록이 저널 꼬리에 실려 재생이 끝나는 자리에서 바로 펴진다).
       entry.refit();
       const snapshot = await this.loadReplaySnapshot(leafId, sessionId, entry.terminal);
+      // 같은 PTY의 이전 view가 writer 자리를 반환한 뒤 새 view를 붙인다.
+      const detach = this.pendingViewDetaches.get(sessionId);
+      if (detach) await detach;
       if (this.disposed || this.pipelines.get(pane.viewId) !== pipeline) return;
       const result = await pipeline.attach(false, snapshot, {
         maxReplayBytes: this.replayBudget(sessionId, workloadId ?? pane.workloadId),
@@ -3549,7 +3517,7 @@ export class SessionController {
     // 먹어 세 번째부터 "session already has the maximum number of views"로 영영
     // 붙지 못한다. 같은 연결의 RPC는 순서대로 처리되므로 기다리지 않아도 아래
     // attach보다 먼저 빠진다.
-    this.detachView(pane.sessionId, pane.viewId);
+    void this.detachView(pane.sessionId, pane.viewId);
     // 수동 재시도는 깨끗한 상태에서 시작한다(막힘 strikes·재접속 backoff).
     this.replayStallStrikes.delete(leafId);
     this.clearReattachBackoff(leafId);
@@ -3674,7 +3642,7 @@ export class SessionController {
       if (ref && ref.leafId === leafId) this.sessionIndex.delete(pane.sessionId);
       // 데몬에서도 이 view를 뗀다. 브리지 채널만 놓으면 데몬은 끝난 세션을 여전히 "보는 중"으로
       // 여겨 출력 펌프를 20ms마다 돌리고, 저널 보존 정리에서도 빼 연결이 끊길 때까지 붙들어 둔다.
-      this.detachView(pane.sessionId, pane.viewId);
+      void this.detachView(pane.sessionId, pane.viewId);
     }
     // keepView: 화면(xterm)과 그 안의 출력은 두고 세션만 비운다 — 최근 종료 복구가
     // 재생한 출력 아래에서 새 셸을 잇는다. 이전 pipeline에 묶인 fit handler만 푼다.
@@ -3959,9 +3927,15 @@ export class SessionController {
     closeAllTabs = false,
   ): Promise<void> {
     const owners = leafIds.map((leafId) => this.terminalTabOf(leafId)).filter((id): id is string => id !== null);
-    for (const leafId of leafIds) await this.closePane(leafId, terminate);
-    if (closeAllTabs) {
-      for (const tab of [...useWorkbenchStore.getState().tabs]) {
+    const tabsToClose = closeAllTabs ? useWorkbenchStore.getState().tabs : null;
+    const detaches: Promise<void>[] = [];
+    for (const leafId of leafIds) {
+      const closing = this.closePane(leafId, terminate);
+      if (terminate) await closing;
+      else detaches.push(closing);
+    }
+    if (tabsToClose) {
+      for (const tab of tabsToClose) {
         useWorkbenchStore.getState().closeTab(tab.id);
       }
     } else if (tabId) {
@@ -3969,6 +3943,7 @@ export class SessionController {
     } else if (!this.disposed) {
       this.closeTabsLeftEmpty(owners);
     }
+    await Promise.all(detaches);
   }
 
   async closePane(leafId: string, terminate = true): Promise<void> {
@@ -3984,20 +3959,22 @@ export class SessionController {
     this.pipelines.delete(pane.viewId);
     this.releaseSessionRoute(pane.sessionId, pane.viewId);
     this.forgetSessionText(pane.sessionId);
+    let detach: Promise<void> | undefined;
     if (pane.sessionId) {
       const ref = this.sessionIndex.get(pane.sessionId);
       if (ref && ref.leafId === leafId) this.sessionIndex.delete(pane.sessionId);
       // 닫은 pane의 화면 스냅샷은 다시 쓸 일이 없다(다시 붙이면 저널을 재생한다).
       this.forgetReplaySnapshot(pane.sessionId);
-      try {
-        await this.deps.client.sessionDetach({ session_id: pane.sessionId, view_id: pane.viewId });
-      } catch {
-        // detach 실패는 종료와 화면 닫기를 막지 않는다.
-      }
+      detach = this.detachView(pane.sessionId, pane.viewId);
     }
-    if (terminate && pane.workloadId) await this.terminateWorkload(pane.workloadId, pane.sessionId);
+    if (terminate) {
+      if (detach) await detach;
+      if (pane.workloadId) await this.terminateWorkload(pane.workloadId, pane.sessionId);
+    }
+    // 창만 닫으면 응답을 기다리는 동안에도 최근 세션에서 이미 닫은 창을 고르지 않게 한다.
     this.disposeView(pane.viewId);
     useWorkbenchStore.getState().applyClose(leafId);
+    return detach;
   }
 
   /**
@@ -4014,14 +3991,20 @@ export class SessionController {
     }
   }
 
-  /** 데몬에서 이 view를 뗀다(기다리지 않는다). */
-  private detachView(sessionId: string, viewId: string): void {
-    try {
-      void Promise.resolve(this.deps.client.sessionDetach({ session_id: sessionId, view_id: viewId }))
-        .catch(() => undefined);
-    } catch {
-      // 떼지 못해도 새 PTY로 넘어가는 일은 막지 않는다 — 연결이 끊기면 데몬이 view를 치운다.
-    }
+  /** 같은 세션에서 연속으로 창을 바꾸면 마지막 detach까지 기다릴 수 있게 한다. */
+  private async detachView(sessionId: string, viewId: string): Promise<void> {
+    const detach = async () => {
+      try {
+        await this.deps.client.sessionDetach({ session_id: sessionId, view_id: viewId });
+      } catch {
+        // 연결이 끊겼으면 데몬이 view를 치운다. 화면 닫기와 다음 연결은 계속한다.
+      }
+    };
+    const previous = this.pendingViewDetaches.get(sessionId);
+    const pending = previous ? previous.then(detach) : detach();
+    this.pendingViewDetaches.set(sessionId, pending);
+    await pending;
+    if (this.pendingViewDetaches.get(sessionId) === pending) this.pendingViewDetaches.delete(sessionId);
   }
 
   /** 세션에 묶인 기록(패턴 감지용 꼬리·쿨다운, 데몬 재시작 표시)을 세션과 함께 버린다. */
@@ -4551,11 +4534,15 @@ export class SessionController {
     if (!leafId || !pipeline) return;
     // xterm의 paste()와 같은 규칙: 개행은 CR로, 괄호는 이 pane의 셸이
     // DECSET 2004를 켰을 때만(cmd·PowerShell 5는 마커를 문자 그대로 받는다).
-    const data = preparePaste(text, bracketedPasteEnabled(this.paneTerminal(leafId)));
+    const bracketed = bracketedPasteEnabled(this.paneTerminal(leafId));
+    const data = preparePaste(text, bracketed);
     // 붙여넣기는 1 MiB까지 허용되므로 큐 여유를 기다리는 대용량 경로로
     // 보낸다(W1-8: 64 KiB 큐 상한과의 정합성).
     void pipeline.sendLargeInput(data);
-    this.broadcastToSiblings(leafId, data);
+    if (useWorkbenchStore.getState().broadcastInput) {
+      // 형제에게는 붙여넣기 경계를 전달한다. 각 셸이 요청한 경우에만 마커를 유지한다.
+      this.broadcastToSiblings(leafId, bracketed ? data : preparePaste(text, true));
+    }
   }
 
   /**
@@ -4697,15 +4684,89 @@ export class SessionController {
     return this.deps.searchHandler(term, query, direction);
   }
 
+  async readHandoff(source: HandoffSource): Promise<HandoffContext> {
+    const pane = useWorkbenchStore.getState().panes[source.leafId];
+    if (!sourceStillOpen(source)) throw new Error(t("handoff.changed"));
+    const after = Math.max(this.pipelines.get(pane.viewId)?.clearMark ?? 0, loadClearMark(source.sessionId) ?? 0);
+    const context = await this.deps.client.sessionHandoff(source.sessionId, String(after));
+    if (context.source_pid !== source.pid || !sourceStillOpen(source)) throw new Error(t("handoff.changed"));
+    const clear = Math.max(this.pipelines.get(pane.viewId)?.clearMark ?? 0, loadClearMark(source.sessionId) ?? 0);
+    if (BigInt(clear) >= BigInt(context.first_seq)) throw new RpcClientError("INVALID_STATE", t("handoff.previewChanged"));
+    return context;
+  }
+
+  private readonly handoffsInFlight = new Set<string>();
+
+  handoffRules(action: HandoffRuleAction) { return this.deps.client.handoffRules(action); }
+
+  async reserveHandoff(source: HandoffSource, target: HandoffCandidate, requestId: string, resumeOnExit = false) {
+    const context = await this.readHandoff(source);
+    if (!source.pid || source.agent === target.kind) throw new Error(t("handoff.changed"));
+    const request = this.handoffRequest(target, context.cwd ?? source.cwd, requestId);
+    const prompt_header = handoffPrompt({ ...context, children: [], recent: "", first_seq: "{first_seq}", last_seq: "{last_seq}" }, "{reader_argv}");
+    return this.handoffRules({ action: "arm", source_id: source.sessionId, agent: source.agent, pid: source.pid,
+      conversation: source.conversation, resume_on_exit: resumeOnExit, after_seq: String(BigInt(context.first_seq) - 1n), provider: target.provider,
+      model: target.selection.model, request, prompt_header });
+  }
+
+  private handoffRequest(target: HandoffCandidate, cwd: string, requestId: string): LaunchRequest {
+    const prefs = usePreferences.getState();
+    const providerPrefs = target.provider === "zai" && target.selection.model
+      ? { ...prefs, zaiMainModel: target.selection.model } : prefs;
+    const routing = claudeProviderFor(target.kind, providerPrefs, useWorkbenchStore.getState().claudeProviderRouting);
+    if (!routing.ok) throw new Error(t(CLAUDE_PROVIDER_DAEMON_OUTDATED_KEY));
+    if ((routing.provider !== null) !== (target.provider === "zai")) throw new Error(t("handoff.changed"));
+    const args = target.kind === "codex" ? ["-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"'] : [];
+    args.push(...handoffModelArgv(target.provider, target.selection));
+    const argv = [...(target.interpreter?.scriptArgvPrefix ?? []),
+      ...autonomyArgv(target.kind, args, autonomyEnabled(target.kind, prefs))];
+    const env: Record<string, string> = {};
+    if (target.provider === "kimi" && target.selection.effort) env.KIMI_MODEL_THINKING_EFFORT = target.selection.effort;
+    return {
+      request_id: requestId, profile_id: `iyagi-handoff-${target.kind}`, mode: "shell",
+      program: target.interpreter?.executable ?? target.program, argv, cwd,
+      env_overrides: env, executor: { kind: "local" }, priority: 1,
+      policy: defaultShellPolicy(), cols: 80, rows: 24,
+      ...(routing.provider ? { claude_provider: routing.provider } : {}),
+    };
+  }
+
+  async launchHandoff(source: HandoffSource, target: HandoffCandidate, context: HandoffContext, requestId: string): Promise<void> {
+    const state = useWorkbenchStore.getState();
+    const pane = state.panes[source.leafId];
+    if (this.disposed || !sourceStillOpen(source) || context.source_pid !== source.pid
+      || target.kind === source.agent) throw new Error(t("handoff.changed"));
+    const clearMark = Math.max(this.pipelines.get(pane.viewId)?.clearMark ?? 0, loadClearMark(source.sessionId) ?? 0);
+    if (BigInt(clearMark) >= BigInt(context.first_seq)) throw new RpcClientError("INVALID_STATE", t("handoff.previewChanged"));
+    if (agentActivityFromStatus(pane.agent?.session_status) === "working") throw new Error(t("handoff.busy"));
+    if (target.quota === "blocked" || target.quota === "login") throw new Error(t("handoff.unavailable"));
+    if (this.handoffsInFlight.has(source.sessionId)) throw new Error(t("handoff.inFlight"));
+    const request = this.handoffRequest(target, context.cwd ?? source.cwd, requestId);
+    request.argv.push(handoffPrompt(context));
+    this.handoffsInFlight.add(source.sessionId);
+    try {
+      const outcome = await this.deps.client.workloadLaunch(request);
+      if (!outcome.session_id) throw new Error(t("terminal.session.notCreated"));
+      if (!this.focusSessionPane(outcome.session_id) && !this.attachSessionAt(outcome.session_id, outcome.workload_id,
+        { kind: "new-tab", atIndex: useWorkbenchStore.getState().tabs.length })) {
+        useWorkbenchStore.getState().toggleQueueDrawer(true);
+      }
+    } finally {
+      this.handoffsInFlight.delete(source.sessionId);
+    }
+  }
+
   /** 저널 전체 검색(W2): 스크롤백 밖 과거 출력까지 찾는다. */
   async searchJournals(query: string): Promise<SessionSearchResult> {
     return this.deps.client.sessionSearch({ query, case_sensitive: false });
   }
 
   /** 저널 검색 결과 클릭 → 해당 세션의 pane으로 이동(살아 있을 때만). */
-  focusSessionPane(sessionId: string): void {
+  focusSessionPane(sessionId: string): boolean {
     const pane = Object.values(useWorkbenchStore.getState().panes).find((p) => p.sessionId === sessionId);
-    if (pane) this.focusLeaf(pane.leafId);
+    if (!pane) return false;
+    this.focusLeaf(pane.leafId);
+    return true;
   }
 
   /**
@@ -4785,22 +4846,6 @@ export function groupOrphansByCwd(
 /** 같은 대화를 가리키는 열쇠(에이전트 + 대화 id). */
 function agentResumeKey(info: Pick<AgentResumeInfo, "agent" | "agentSessionId">): string {
   return `${info.agent}:${info.agentSessionId}`;
-}
-
-/**
- * 계약의 `ReliefState`를 pane 표현으로 옮긴다(08 §2). `since_ms`는 U64 wire
- * string이라 여기서 한 번만 숫자로 바꾸고, 읽을 수 없으면 null이다 — 시간은
- * 툴팁에만 쓰이므로 값이 없다고 배지를 숨기지는 않는다.
- */
-function paneReliefFrom(state: ReliefState | null | undefined): PaneRelief {
-  if (!state || state.kind !== "YIELDED") return PANE_RELIEF_NONE;
-  const since = Number(state.since_ms);
-  return {
-    kind: "YIELDED",
-    sinceMs: Number.isFinite(since) ? since : null,
-    manual: state.manual,
-    partial: state.partial,
-  };
 }
 
 function errorMessage(error: unknown, fallback: string): string {

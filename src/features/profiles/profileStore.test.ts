@@ -3,7 +3,7 @@
  * 기본 시드(03 §8 정확값), JSON 가져오기/내보내기(version 위조 거부).
  */
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   PROFILES_EXPORT_VERSION,
   PROFILES_SEEDED_KEY,
@@ -126,6 +126,17 @@ describe("CRUD + 라벨 중복 가드", () => {
   it("빈 라벨 거부", () => {
     const { store } = setup();
     expect(store.getState().addProfile(makeProfile("  ")).ok).toBe(false);
+  });
+
+  it("기존 프로필을 복제해 추가하면 새 항목의 ID를 돌려준다", () => {
+    const { store } = setup();
+    const original = store.getState().profiles[0];
+    const added = store.getState().addProfile({ ...original, label: "별도 환경" });
+    expect(added).toMatchObject({ ok: true, id: expect.any(String) });
+    if (!added.ok) throw new Error(added.error);
+    expect(added.id).not.toBe(original.id);
+    expect(store.getState().profileById(original.id)).toBe(original);
+    expect(store.getState().profileById(added.id ?? null)).toMatchObject({ label: "별도 환경" });
   });
 });
 
@@ -266,6 +277,40 @@ describe("JSON 내보내기/가져오기 (버전 필드 검증)", () => {
   it("serialize→parse 항등", () => {
     const profiles = seedProfiles(uuid);
     expect(parseEnvelope(serializeProfiles(profiles)).profiles).toEqual(profiles);
+  });
+
+  it.each(["가져오기", "기존 저장본 복원"])("%s 후 ID가 겹친 프로필을 독립적으로 편집·삭제한다", (source) => {
+    const { storage, store } = setup();
+    const original = makeProfile("운영");
+    const copy = { ...original, label: "개발", cwd: "/dev" };
+    const noId = makeProfile("실험", { id: "" });
+    // 다음에 생성될 ID가 뒤쪽의 정상 항목에 이미 쓰인 경우.
+    const other = { ...original, id: `id-${seq + 1}`, label: "별도 작업" };
+    const backup = serializeProfiles([original, copy, noId, other]);
+    if (source === "기존 저장본 복원") storage.setItem(PROFILES_STORAGE_KEY, backup);
+    const writes = vi.spyOn(storage, "setItem");
+    if (source === "가져오기") expect(store.getState().importJson(backup).ok).toBe(true);
+    const current = source === "가져오기" ? store : createProfilesStore(() => storage, uuid);
+    const profiles = current.getState().profiles;
+    expect(profiles.map((p) => p.label)).toEqual(["운영", "개발", "실험", "별도 작업"]);
+    expect(new Set(profiles.map((p) => p.id)).size).toBe(4);
+    expect(profiles[2].id).not.toBe("");
+    expect(profiles[0]).toEqual(original);
+    expect(profiles[3]).toEqual(other);
+    expect(writes.mock.calls).toEqual([[PROFILES_STORAGE_KEY, serializeProfiles(profiles)]]);
+
+    writes.mockClear();
+    const reloaded = createProfilesStore(() => storage, uuid).getState();
+    expect(reloaded.profiles).toEqual(profiles);
+    expect(writes).not.toHaveBeenCalled();
+    const copyId = profiles[1].id;
+    expect(reloaded.profileById(copyId)).toMatchObject({ label: "개발", cwd: "/dev" });
+    expect(reloaded.updateProfile(copyId, { cwd: "/new-dev" }).ok).toBe(true);
+    expect(reloaded.profileById(copyId)?.cwd).toBe("/new-dev");
+    expect(reloaded.profileById(original.id)).toEqual(original);
+    expect(reloaded.removeProfile(copyId)).toBe(true);
+    expect(reloaded.profileById(copyId)).toBeNull();
+    expect(reloaded.profileById(original.id)).toEqual(original);
   });
 });
 

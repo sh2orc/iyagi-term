@@ -22,11 +22,10 @@ export type TriggerChoice = "agent_done" | "every" | "idle" | "output" | "once";
 export const TRIGGER_CHOICES: readonly TriggerChoice[] = ["agent_done", "idle", "every", "output", "once"];
 
 /**
- * 응답 끝을 스스로 알리는 AI CLI — 화면을 연 자리에서 이것이 돌면 "응답이 끝나면"을 기본으로
- * 한다. Claude Code는 세션 레지스트리로, OpenCode는 데몬이 넣는 플러그인으로 알린다(Codex는
- * 사용자가 hook을 적용해야 알 수 있어 기본으로 고르지 않는다).
+ * 데몬이 응답 완료를 감지하는 CLI. Claude Code는 세션 상태, Codex는 세션 기록,
+ * OpenCode는 플러그인 이벤트를 사용한다.
  */
-const TURN_SIGNALING_AGENTS: ReadonlySet<string> = new Set(["claude", "opencode"]);
+const TURN_SIGNALING_AGENTS: ReadonlySet<string> = new Set(["claude", "codex", "opencode"]);
 
 /** AI CLI 필터 방식: 가리지 않음(None) · AI CLI가 돌 때만(Some([])) · 고른 CLI만(Some([..])). */
 export type AgentMode = "any" | "anyAi" | "only";
@@ -59,6 +58,7 @@ export interface AutomationFormState {
   steps: string[];
   /** AI가 작성할 때 맡기는 목표·지침. */
   goal: string;
+  continuous: boolean;
   submit: boolean;
   stopPhrase: string;
   maxFires: string;
@@ -130,6 +130,7 @@ export function defaultForm(preselect: LiveTerminal | null, nowMs: number): Auto
     textMode: "same",
     steps: ["", ""],
     goal: "",
+    continuous: false,
     submit: true,
     stopPhrase: "",
     maxFires: "",
@@ -158,6 +159,7 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
     textMode: spec.writer != null ? "ai" : spec.steps != null ? "steps" : "same",
     steps: spec.steps != null && spec.steps.length > 0 ? [...spec.steps] : base.steps,
     goal: spec.writer?.goal ?? "",
+    continuous: spec.writer?.continuous === true,
     submit: spec.submit,
     stopPhrase: spec.stop_phrase ?? "",
     maxFires: spec.max_fires != null ? String(spec.max_fires) : "",
@@ -205,7 +207,8 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
   const endAt = form.endAt.trim();
   const stopPhrase = form.stopPhrase.trim();
   const steps = form.textMode === "steps" ? form.steps.filter((step) => step.trim() !== "") : null;
-  const writer = form.textMode === "ai" ? { goal: form.goal } : null;
+  const continuous = form.textMode === "ai" && form.continuous;
+  const writer = form.textMode === "ai" ? { goal: form.goal, ...(continuous ? { continuous: true } : {}) } : null;
   return {
     name: form.name.trim(),
     target: form.targetKind === "all" ? { kind: "all" } : { kind: "sessions", session_ids: [...form.sessionIds] },
@@ -216,7 +219,7 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
     writer,
     submit: form.submit,
     stop_phrase: stopPhrase === "" ? null : stopPhrase,
-    max_fires: maxFires === "" ? null : Number(maxFires),
+    max_fires: continuous || maxFires === "" ? null : Number(maxFires),
     stall_limit: stallLimit === "" ? null : Number(stallLimit),
     end_at_ms: endAt === "" ? null : fromLocalInputValue(endAt),
     pause_on_user_input: form.pauseOnUserInput,
@@ -257,7 +260,7 @@ export function oncePlan(
 ): OncePlan | { error: string } {
   const liveIds = new Set(live.map((terminal) => terminal.sessionId));
   const sessionIds =
-    form.targetKind === "all" ? [...liveIds] : form.sessionIds.filter((id) => liveIds.has(id));
+    form.targetKind === "all" ? [...liveIds] : [...new Set(form.sessionIds)].filter((id) => liveIds.has(id));
   if (sessionIds.length === 0) return { error: "automation.error.targets" };
   if (form.text.trim() === "") return { error: "automation.error.onceText" };
   if (utf8ByteLength(form.text) > COMMAND_MAX_BYTES || form.text.includes("\0")) {

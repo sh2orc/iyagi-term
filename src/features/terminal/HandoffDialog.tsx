@@ -1,0 +1,179 @@
+import { useEffect, useRef, useState } from "react";
+import { useI18n } from "../../i18n";
+import { useWorkbenchStore } from "../../store/workbenchStore";
+import { useController } from "../../app/controllerContext";
+import { CLI_KIND_LABELS } from "../profiles/types";
+import { formatLaunchError } from "../workloads/managedRunErrors";
+import { RpcClientError, type HandoffContext } from "../daemon/client";
+import { agentActivityFromStatus } from "./agentNames";
+import { usePreferences, validHandoffModel } from "../../store/preferences";
+import { currentPlatform } from "./shortcuts";
+import { quoteDropPath } from "./dropPaste";
+import { HandoffModelFields } from "./HandoffModelFields";
+import { syncHandoffs, useHandoffRules } from "./autoHandoff";
+import { withHandoffModel, handoffCandidates, sourceAtLimit, sourceStillOpen, type HandoffCandidate, type HandoffSource } from "./handoff";
+
+export function HandoffDialog({ source }: { source: HandoffSource }): JSX.Element {
+  const { t } = useI18n();
+  const controller = useController();
+  const close = useWorkbenchStore(s => s.closeModal);
+  const pane = useWorkbenchStore(s => s.panes[source.leafId]);
+  const [drafts, setDrafts] = useState(() => usePreferences.getState().handoffModels);
+  const rememberModel = usePreferences(s => s.setHandoffModel);
+  const armed = useHandoffRules(s => s.rules[source.sessionId]);
+  const [data, setData] = useState<{ context: HandoffContext; choices: HandoffCandidate[] } | null>(null);
+  const [error, setError] = useState("");
+  const [reload, setReload] = useState(0);
+  const [resumeOnExit, setResumeOnExit] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const lock = useRef(false);
+  const attempts = useRef(new Map<string, { id: string; context: HandoffContext; target: HandoffCandidate }>());
+  const reservationAttempt = useRef<{ key: string; id: string } | null>(null);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    let active = true;
+    setError("");
+    setData(null);
+    Promise.all([controller.readHandoff(source), handoffCandidates(source, reload > 0)]).then(([context, choices]) => {
+      if (active) setData({ context, choices });
+    }).catch(err => { if (active) setError(formatLaunchError(err)); });
+    return () => { active = false; mounted.current = false; };
+  }, [controller, source, reload]);
+
+  const cancel = () => syncHandoffs(() => controller.handoffRules({
+    action: "cancel", source_id: source.sessionId, request_id: armed.request_id,
+  }));
+  const reserve = async (choice: HandoffCandidate, name: string) => {
+    if (lock.current) return;
+    lock.current = true;
+    setSubmitting(true);
+    try {
+      const key = JSON.stringify([choice.program, choice.provider, choice.selection, resumeOnExit]);
+      const attempt = reservationAttempt.current?.key === key ? reservationAttempt.current : { key, id: crypto.randomUUID() };
+      reservationAttempt.current = attempt;
+      await syncHandoffs(() => controller.reserveHandoff(source, choice, attempt.id, resumeOnExit));
+      reservationAttempt.current = null;
+      rememberModel(choice.provider, choice.selection);
+      if (mounted.current) close();
+      controller.toast(t("handoff.armed", { name }));
+    } catch (err) {
+      if (mounted.current) setError(formatLaunchError(err));
+      void syncHandoffs(() => controller.handoffRules({ action: "list" })).catch(() => {});
+    }
+    finally { lock.current = false; if (mounted.current) setSubmitting(false); }
+  };
+  const launch = async (choice: HandoffCandidate) => {
+    if (lock.current || !data) return;
+    lock.current = true;
+    setSubmitting(true);
+    setError("");
+    try {
+      if (armed) await cancel();
+      else {
+        // Resolve a pending offline transfer before issuing a separate manual launch.
+        const rows = await syncHandoffs(() => controller.handoffRules({ action: "list" })).catch(err => {
+          if (err instanceof RpcClientError && /unknown method|not allowed through the bridge/.test(err.message)) return [];
+          throw err;
+        });
+        if (rows.some(r => r.source_id === source.sessionId)) throw new Error(t("handoff.inFlight"));
+      }
+      // A transport retry of this choice must refer to the same launch.
+      const key = JSON.stringify([choice.provider, choice.program, choice.selection]);
+      let attempt = attempts.current.get(key);
+      if (!attempt) {
+        const choices = await handoffCandidates(source);
+        if (!mounted.current) return;
+        const latest = await controller.readHandoff(source);
+        if (!mounted.current) return;
+        const current = choices.find(c => c.program === choice.program && c.provider === choice.provider);
+        if (!current) throw new Error(t("handoff.changed"));
+        const target = withHandoffModel(current, choice.selection);
+        if (latest.cwd !== data.context.cwd || BigInt(latest.first_seq) > BigInt(data.context.first_seq)) {
+          setData({ context: latest, choices });
+          throw new Error(t("handoff.previewChanged"));
+        }
+        const context = { ...data.context, children: latest.children };
+        setData({ context, choices });
+        if (target.quota === "login" || target.quota === "blocked") throw new Error(t("handoff.unavailable"));
+        attempt = { id: crypto.randomUUID(), context, target };
+        attempts.current.set(key, attempt);
+      }
+      try {
+        await controller.launchHandoff(source, attempt.target, attempt.context, attempt.id);
+      } catch (err) {
+        // A known rejection can be corrected. A lost reply could represent
+        // a successful launch, so keep its arguments and id for replay.
+        if (err instanceof RpcClientError && ["INVALID_STATE", "INVALID_ARGUMENT", "CWD_UNAVAILABLE",
+          "PROGRAM_NOT_FOUND", "CAPABILITY_UNAVAILABLE", "SESSION_LIMIT"].includes(err.code)) attempts.current.delete(key);
+        throw err;
+      }
+      rememberModel(choice.provider, choice.selection);
+      if (mounted.current) close();
+    } catch (err) {
+      if (mounted.current) setError(formatLaunchError(err));
+      else controller.toast(formatLaunchError(err));
+    } finally {
+      lock.current = false;
+      if (mounted.current) setSubmitting(false);
+    }
+  };
+  const reader = data?.context.reader_argv ?? [];
+  const kimiHookCommand = [...reader.slice(0, reader.lastIndexOf("handoff-history")), "hook", "--agent", "kimi"]
+    .map(token => quoteDropPath(token, currentPlatform())).join(" ");
+  const stale = !sourceStillOpen(source);
+  const working = agentActivityFromStatus(pane?.agent?.session_status) === "working";
+  const canArm = source.pid !== null && (["claude", "codex"].includes(source.agent) || (["opencode", "kimi"].includes(source.agent) && pane?.agent?.session_source === "hook")) && !sourceAtLimit(pane);
+  return (
+    <div className="handoff-dialog">
+      <h2 id="handoff-title">{t("handoff.title")}</h2>
+      <p>{t("handoff.folder", { cwd: data?.context.cwd ?? source.cwd })}</p>
+      {!data && !error && <p role="status">{t("handoff.loading")}</p>}
+      {data && <>
+        <details>
+          <summary>{t("handoff.excerpt")}</summary>
+          <pre>{data.context.recent || t("handoff.emptyExcerpt")}</pre>
+        </details>
+        {data.context.children?.length ? <p>{t("handoff.processes", { list: data.context.children.join(", ") })}</p> : null}
+        {data.context.children === null && <p>{t("handoff.processUnknown")}</p>}
+        {working && <p role="status">{t("handoff.busy")}</p>}
+        {(source.agent === "kimi" ? pane?.agent?.session_source !== "hook" : data.choices.some(c => c.kind === "kimi")) && reader.includes("handoff-history") &&
+          <details><summary>{t("handoff.kimiHook")}</summary>
+            <p>{t("handoff.kimiHookHelp")}</p>
+            <pre>{["SessionStart", "TurnStarted", "StopFailure", "Stop", "SessionEnd"].map(event =>
+              `[[hooks]]\nevent = "${event}"\ncommand = ${JSON.stringify(kimiHookCommand)}`).join("\n\n")}</pre>
+          </details>}
+        {data.choices.length === 0 && <p>{t("handoff.noTargets")}</p>}
+        {canArm && !armed && data.choices.length > 0 && <label>
+          <input type="checkbox" checked={resumeOnExit} disabled={submitting} onChange={event => setResumeOnExit(event.target.checked)} />
+          {t("handoff.resumeOnExit")}
+        </label>}
+        {data.choices.map(candidate => {
+          const choice = withHandoffModel(candidate, drafts[candidate.provider] ?? candidate.selection);
+          const name = choice.provider === "zai" ? "Claude Code · Z.ai Coding Plan" : CLI_KIND_LABELS[choice.kind];
+          const disabled = !validHandoffModel(choice.provider, choice.selection) || stale || submitting || choice.quota === "blocked" || choice.quota === "login";
+          return <div className="handoff-choice" key={choice.kind}>
+            <HandoffModelFields provider={choice.provider} value={choice.selection} disabled={submitting}
+              onChange={value => setDrafts(prev => ({ ...prev, [choice.provider]: value }))} />
+            <span>{t(`handoff.quota.${choice.quota}`)}</span>
+            {choice.kind === "opencode" && choice.quota === "unknown" && <p>{t("handoff.opencodeQuota")}</p>}
+            {choice.kind === "kimi" && <p>{t("handoff.kimiPrompt")}</p>}
+            <div className="modal-actions">
+              {canArm && !armed && <button type="button" disabled={disabled || choice.quota !== "available"} onClick={() => void reserve(choice, name)}>{t("handoff.arm")}</button>}
+              <button type="button" className="primary" disabled={disabled || working} onClick={() => void launch(choice)}>
+                {t("handoff.launch", { name })}
+              </button>
+            </div>
+          </div>;
+        })}
+      </>}
+      {armed && <button type="button" disabled={submitting || armed.status !== "armed"} onClick={() => void cancel().catch(err => setError(formatLaunchError(err)))}>{t("handoff.disarm")}</button>}
+      {stale && <p role="alert">{t("handoff.changed")}</p>}
+      {error && <p role="alert">{error}</p>}
+      <div className="modal-actions">
+        <button type="button" disabled={submitting || stale} onClick={() => setReload(n => n + 1)}>{t("handoff.refresh")}</button>
+        <button type="button" onClick={close}>{t("handoff.close")}</button>
+      </div>
+    </div>
+  );
+}

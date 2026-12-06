@@ -159,6 +159,8 @@ pub fn run() {
         .manage(bridge::state::BridgeState::new())
         .manage(quit::QuitState::default())
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "macos")]
+            bridge::login_agent::macos_login_agent,
             bridge_connect,
             bridge_rpc,
             bridge_open_data,

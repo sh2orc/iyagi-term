@@ -330,7 +330,15 @@ export interface LayoutRosterViewProps {
  */
 export function LayoutRosterView({ roster, onHighlight, onPlacedPointerDown, onUnplacedPointerDown }: LayoutRosterViewProps): JSX.Element {
   const { t } = useI18n();
-  const { placed, unplaced } = roster;
+  const [filter, setFilter] = useState("");
+  const query = filter.trim().toLowerCase();
+  const matches = (text: string | null) => text?.toLowerCase().includes(query);
+  const placed = query
+    ? roster.placed.filter((item) => matches(item.title) || matches(item.cwd) || matches(item.tabTitle))
+    : roster.placed;
+  const unplaced = query
+    ? roster.unplaced.filter((item) => matches(item.title) || matches(item.cwd))
+    : roster.unplaced;
   return (
     <aside className="layout-roster" aria-label={t("layoutEditor.roster.title")}>
       <h2>
@@ -338,7 +346,18 @@ export function LayoutRosterView({ roster, onHighlight, onPlacedPointerDown, onU
         <span className="layout-roster-count">{placed.length + unplaced.length}</span>
       </h2>
       <p className="layout-roster-hint">{t("layoutEditor.roster.hint")}</p>
-      <section className="layout-roster-section" aria-label={t("layoutEditor.roster.unplaced")}>
+      <input
+        className="layout-roster-filter"
+        type="search"
+        aria-label={t("layoutEditor.roster.filter")}
+        placeholder={t("layoutEditor.roster.filter")}
+        value={filter}
+        onChange={(event) => setFilter(event.currentTarget.value)}
+      />
+      {query && placed.length + unplaced.length === 0 && (
+        <p className="layout-roster-empty" role="status">{t("layoutEditor.roster.noMatches")}</p>
+      )}
+      <section className="layout-roster-section" aria-label={t("layoutEditor.roster.unplaced")} hidden={!!query && unplaced.length === 0}>
         <h3>
           {t("layoutEditor.roster.unplaced")}
           <span className="layout-roster-count">{unplaced.length}</span>
@@ -368,7 +387,7 @@ export function LayoutRosterView({ roster, onHighlight, onPlacedPointerDown, onU
           </>
         )}
       </section>
-      <section className="layout-roster-section" aria-label={t("layoutEditor.roster.placed")}>
+      <section className="layout-roster-section" aria-label={t("layoutEditor.roster.placed")} hidden={!!query && placed.length === 0}>
         <h3>
           {t("layoutEditor.roster.placed")}
           <span className="layout-roster-count">{placed.length}</span>

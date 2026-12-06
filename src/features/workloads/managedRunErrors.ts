@@ -9,6 +9,7 @@ export function formatLaunchError(error: unknown): string {
   const routed = claudeProviderErrorMessage(error);
   if (routed) return routed;
   if (error instanceof RpcClientError) {
+    if (error.details?.reason_code === "handoff_subscription_required") return t("handoff.subscriptionRequired");
     if (error.code === "CAPABILITY_UNAVAILABLE") {
       return t("managed.errorCapabilityUnavailable", { message: error.message });
     }

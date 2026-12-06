@@ -63,14 +63,15 @@ pub enum AutomationTrigger {
 
 /// 보낼 글을 AI가 그때그때 쓴다: 조건이 찰 때마다 AI 연결([`AutomationAiConfig`] —
 /// OpenAI 호환 chat completions API)에 목표와 그 터미널의 최근 출력을 보내 받은 다음
-/// 지시를 입력한다. AI는 지시 대신 `DONE`(목표를 이뤘다 — 그 터미널에서는 끝난다,
-/// `ai-done`)이나 `HOLD`(사람이 봐야 한다 — 그 터미널에서 멈춘다, `ai-hold`)로 답할
-/// 수 있다.
+/// 지시를 입력한다. 기본적으로 AI가 목표 완료를 알리면 그 터미널에서 끝난다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AutomationWriter {
     /// AI에게 맡기는 목표·지침(사용자가 쓴 글).
     pub goal: String,
+    // true면 완료 판단 뒤에도 목표 범위에서 다음 지시를 보낸다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuous: Option<bool>,
 }
 
 /// 사용자가 맡기는 규칙 정의(저장되는 부분).
@@ -326,6 +327,8 @@ pub struct AutomationAiConfig {
 pub struct AutomationAiConfigResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<AutomationAiConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_continuous: Option<bool>,
 }
 
 /// `automation.ai.set` params. `api_key`를 주면 바꾸고(빈 문자열이면 지운다 — 키 없이
@@ -487,6 +490,19 @@ pub mod limits {
 pub type SpecError = &'static str;
 
 impl AutomationSpec {
+    /// 무제한 AI 규칙은 저장된 정의에 예전 횟수 상한이 남아 있어도 계속 실행한다.
+    pub fn effective_max_fires(&self) -> Option<u32> {
+        if self
+            .writer
+            .as_ref()
+            .is_some_and(|writer| writer.continuous == Some(true))
+        {
+            None
+        } else {
+            self.max_fires
+        }
+    }
+
     /// 직접 입력으로 멈춘 뒤 다시 돌기까지 기다리는 시간(다시 돌지 않으면 None).
     pub fn resume_after_input(&self) -> Option<u64> {
         match self.resume_after_input_ms {
@@ -817,6 +833,7 @@ mod tests {
         let mut s = spec(AutomationTrigger::AgentDone, "");
         s.writer = Some(AutomationWriter {
             goal: "Finish the parser and make the tests pass".into(),
+            continuous: None,
         });
         assert!(s.validate().is_ok());
         let json = serde_json::to_string(&s).unwrap();
@@ -833,6 +850,7 @@ mod tests {
             let mut s = spec(AutomationTrigger::AgentDone, "");
             s.writer = Some(AutomationWriter {
                 goal: "Keep going".into(),
+                continuous: None,
             });
             edit(&mut s);
             s.validate().unwrap_err()
@@ -912,6 +930,7 @@ mod tests {
         );
         // 키는 응답에 실리지 않는다 — 결과 타입에는 키 필드가 없다.
         let result = AutomationAiConfigResult {
+            supports_continuous: Some(true),
             config: Some(AutomationAiConfig {
                 base_url: "https://api.openai.com/v1".into(),
                 model: "gpt-4o-mini".into(),
@@ -920,11 +939,9 @@ mod tests {
         };
         let json = serde_json::to_string(&result).unwrap();
         assert!(!json.contains("api_key"), "{json}");
-        assert!(
-            serde_json::to_string(&AutomationAiConfigResult { config: None })
-                .unwrap()
-                .eq("{}")
-        );
+        let legacy: AutomationAiConfigResult = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.supports_continuous, None);
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), "{}");
     }
 
     #[test]

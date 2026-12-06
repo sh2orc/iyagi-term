@@ -580,6 +580,17 @@ impl JournalWriter {
         Ok(())
     }
 
+    /// Commit a recovery point before another file publishes a pointer to it.
+    pub fn sync_checkpoint(&mut self) -> Result<(), JournalFlowError> {
+        self.flush_now()?;
+        self.buf.get_ref().sync_all().map_err(|e| self.write_io_error(e))?;
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent() {
+            File::open(parent).and_then(|dir| dir.sync_all()).map_err(|e| self.write_io_error(e))?;
+        }
+        Ok(())
+    }
+
     pub fn last_seq(&self) -> u64 {
         self.last_seq
     }

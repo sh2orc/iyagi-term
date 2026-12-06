@@ -37,6 +37,8 @@ pub mod retention;
 pub mod scheduled_commands;
 pub mod scheduler;
 pub mod search_scan;
+pub mod handoff;
+mod handoff_rules;
 mod session_recovery;
 pub mod sessions;
 pub mod state;
@@ -214,6 +216,7 @@ impl Daemon {
         let state = Arc::new(DaemonState {
             daemon_id: daemon_id.clone(),
             config,
+            handoffs: Mutex::new(handoff_rules::Store::new(paths.root())),
             paths,
             storage,
             missions,
@@ -331,6 +334,7 @@ impl Daemon {
         supervisor::spawn_supervised(&state, "agent-watch", agent_watch::run);
         supervisor::spawn_supervised(&state, "journal-retention", retention::run);
         supervisor::spawn_supervised(&state, "scheduled-commands", scheduled_commands::run);
+        supervisor::spawn_supervised(&state, "handoffs", handoff_rules::run);
         supervisor::spawn_supervised(&state, "auto-continue", auto_continue::run);
         supervisor::spawn_supervised(&state, "automation", automation::run);
         supervisor::spawn_supervised(&state, "idle-watcher", lifecycle::run_idle_watcher);

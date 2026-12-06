@@ -283,6 +283,8 @@ pub struct WorkloadEntry {
     /// 재사용 방어는 이 맨 pid만으로 안 된다: 관측·완화의 닻은
     /// [`DaemonState::shell_identity`]가 돌려주는 스폰 시점 신원이다(F1).
     pub shell_pid: Option<u32>,
+    /// Non-secret effort forced for this Kimi handoff process.
+    pub kimi_handoff_effort: Option<String>,
     /// 세션 안에서 관찰 중인 AI 코딩 에이전트(에이전트 감시 루프 소유).
     pub agent: Option<term_contracts::snapshot::AgentStatus>,
     /// Set when the launch pipeline finished; guards a single terminal
@@ -396,6 +398,7 @@ fn forget_session_in_reports(
 }
 
 pub struct DaemonState {
+    pub(crate) handoffs: Mutex<crate::handoff_rules::Store>,
     pub daemon_id: String,
     pub config: DaemonConfig,
     pub paths: Paths,

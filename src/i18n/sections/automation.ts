@@ -49,7 +49,7 @@ export const ko = {
   "automation.form.trigger.once": "한 번(시각)",
   "automation.form.every.label": "간격",
   "automation.form.idle.label": "출력이 없는 시간",
-  "automation.form.agentDone.hint": "AI CLI가 응답을 마치고 프롬프트로 돌아오면 화면이 가라앉은 뒤 보냅니다. 작업 중이거나 확인을 기다리는 동안에는 보내지 않습니다. Claude Code·OpenCode는 바로 되고, Codex는 설정 › 연동에서 Codex hook을 적용해야 합니다. 그 밖의 CLI와 일반 셸에는 신호가 없어 보내지 않습니다.",
+  "automation.form.agentDone.hint": "Claude Code·Codex·OpenCode가 응답을 마치고 프롬프트로 돌아오면 화면이 안정된 뒤 보냅니다. 작업 중이거나 사용자 확인이 필요하면 기다립니다. Codex는 세션 기록으로 응답 완료를 감지합니다. 응답 완료 신호가 없는 CLI나 일반 셸에서는 ‘출력이 멈추면’을 사용할 수 있습니다.",
   "automation.form.idle.hint": "마지막 출력(또는 마지막 입력) 뒤로 이 시간 동안 화면이 그대로면 보냅니다. 보낸 뒤에는 다시 출력이 나왔다 멈춰야 다음 차례입니다.",
   "automation.form.output.label": "이 문구가 출력되면",
   "automation.form.output.placeholder": "예: Tests passed",
@@ -69,7 +69,10 @@ export const ko = {
   "automation.form.goal.placeholder":
     "예: CSV 가져오기 기능을 끝까지 구현하고 테스트를 모두 통과시켜 줘. 막히면 멈추고 알려 줘.",
   "automation.form.goal.hint":
-    "조건이 찰 때마다 목표와 그 터미널의 최근 화면을 AI 연결로 보내고, 돌아온 다음 지시를 입력합니다. AI는 목표를 이뤘으면 그 터미널을 끝냅니다(DONE). 사람을 기다리며 멈추지 않습니다 — 에이전트가 묻거나 막히면 AI가 대신 정해 이어 가게 합니다. 최대 횟수나 멈춤 문구도 함께 두세요.",
+    "조건이 찰 때마다 목표와 그 터미널의 최근 화면을 AI 연결로 보내고, 돌아온 다음 지시를 입력합니다. 기본 설정에서는 AI가 목표를 달성했다고 판단하면 규칙이 끝납니다.",
+  "automation.form.continuous": "횟수 제한 없이 계속",
+  "automation.form.continuous.hint": "AI가 완료를 알려도 다음 지시를 보냅니다. 직접 멈추거나 설정한 중단 조건에 도달하면 멈춥니다.",
+  "automation.form.continuous.unsupported": "계속 실행하려면 최신 실행 관리자로 재시작하세요.",
   "automation.form.steps": "차례대로 보낼 텍스트",
   "automation.form.step": "{n}단계",
   "automation.form.step.placeholder": "예: 계획한 첫 기능을 구현해 줘",
@@ -146,6 +149,7 @@ export const ko = {
   "automation.ai.keySaved": "키 저장됨",
   "automation.ai.keyNone": "키 없음",
   "automation.ai.loading": "연결 정보를 읽는 중…",
+  "automation.ai.retryLoad": "연결 정보 다시 읽기",
   "automation.ai.unsupported":
     "지금 실행 중인 실행 관리자는 AI 연결을 모릅니다(이전 버전). 설정 › 일반에서 실행 관리자를 재시작하세요.",
   "automation.ai.needed": "AI가 지시를 쓰려면 연결이 필요합니다. 'AI가 작성' 규칙은 모두 이 연결 하나를 씁니다.",
@@ -190,6 +194,7 @@ export const ko = {
   "automation.list.pause": "멈춤",
   "automation.list.resume": "재개",
   "automation.list.edit": "편집",
+  "automation.list.copy": "복사해서 만들기",
   "automation.list.delete": "삭제",
   "automation.list.deleteConfirm": "한 번 더 누르면 삭제",
   "automation.list.fires": "{n}회",
@@ -263,6 +268,10 @@ export const ko = {
   "automation.reason.ai-reconnected": "AI 연결을 바꿔 다시 시도합니다",
 
   "automation.once.title": "예약(한 번)",
+  "automation.once.scheduledFor": "{terminal}에 예약했습니다.",
+  "automation.once.failed": "{terminal} 예약에 실패했습니다. {message}",
+  "automation.once.unknown": "{terminal}의 예약 여부를 확인할 수 없습니다. 다시 선택하기 전에 예약 목록을 확인하세요. {message}",
+  "automation.once.retry": "실패한 터미널에 다시 예약",
   "automation.once.empty": "대기 중인 예약이 없습니다.",
 
   "automation.history.title": "최근 기록",
@@ -290,6 +299,8 @@ export const ko = {
   "automation.toast.stalled": "자동 입력 중단: {rule} — {reason}",
 
   "automation.badge": "자동",
+  "automation.badge.aiConnection": "AI 연결 확인",
+  "automation.openAttention": "자동 입력 열기 · 확인이 필요한 터미널이 있습니다",
   "automation.badge.title": "자동 입력 규칙 {n}개가 이 터미널을 보고 있습니다 — 눌러서 관리",
   "automation.badge.held": "자동 입력 보류 — {reason}",
 };
@@ -338,7 +349,7 @@ export const en = {
   "automation.form.trigger.once": "Once (at a time)",
   "automation.form.every.label": "Every",
   "automation.form.idle.label": "Quiet for",
-  "automation.form.agentDone.hint": "Sends once the AI CLI finishes its response, returns to the prompt and the screen settles — never while it is working or waiting for your answer. Works out of the box for Claude Code and OpenCode; Codex needs the Codex hook applied in Settings › Integrations. Other CLIs and plain shells give no signal, so nothing is sent there.",
+  "automation.form.agentDone.hint": "Sends after Claude Code, Codex or OpenCode finishes a response, returns to the prompt and the screen settles. The rule waits while the CLI is working or needs your answer. Codex reports completed turns in its session log. For a shell or CLI without a completion signal, you can choose “Output stops”.",
   "automation.form.idle.hint": "Sends once the screen has not changed for this long since the last output (or input). After sending, output has to appear and stop again before the next send.",
   "automation.form.output.label": "When this phrase is printed",
   "automation.form.output.placeholder": "e.g. Tests passed",
@@ -358,7 +369,10 @@ export const en = {
   "automation.form.goal.placeholder":
     "e.g. Finish the CSV importer and make every test pass. Stop and tell me if you get stuck.",
   "automation.form.goal.hint":
-    "Each time the trigger fires, the goal and the terminal's recent output go to the AI connection, and the instruction it returns is typed in. The AI ends the terminal when the goal is met (DONE). It never pauses to wait for you — when the agent asks something or gets stuck, the AI decides and keeps it going. Keep a max count or a stop phrase as well.",
+    "Each time the trigger fires, the goal and the terminal's recent output go to the AI connection, and the instruction it returns is typed in. By default, the rule ends when the AI considers the goal complete.",
+  "automation.form.continuous": "Continue without a send limit",
+  "automation.form.continuous.hint": "Keep sending instructions after the AI reports completion. You can stop the rule yourself or set other stop conditions.",
+  "automation.form.continuous.unsupported": "Restart with the updated daemon to use continuous input.",
   "automation.form.steps": "Steps to send in order",
   "automation.form.step": "Step {n}",
   "automation.form.step.placeholder": "e.g. Implement the first planned feature",
@@ -435,6 +449,7 @@ export const en = {
   "automation.ai.keySaved": "key saved",
   "automation.ai.keyNone": "no key",
   "automation.ai.loading": "Reading the connection…",
+  "automation.ai.retryLoad": "Reload connection settings",
   "automation.ai.unsupported":
     "The running daemon does not know the AI connection (older version). Restart it from Settings › General.",
   "automation.ai.needed": "The AI needs a connection to write instructions. Every AI-written rule uses this one connection.",
@@ -479,6 +494,7 @@ export const en = {
   "automation.list.pause": "Pause",
   "automation.list.resume": "Resume",
   "automation.list.edit": "Edit",
+  "automation.list.copy": "Use as template",
   "automation.list.delete": "Delete",
   "automation.list.deleteConfirm": "Click again to delete",
   "automation.list.fires": "{n}×",
@@ -552,6 +568,10 @@ export const en = {
   "automation.reason.ai-reconnected": "the AI connection changed — trying again",
 
   "automation.once.title": "Scheduled (once)",
+  "automation.once.scheduledFor": "Scheduled for {terminal}.",
+  "automation.once.failed": "Couldn’t schedule for {terminal}. {message}",
+  "automation.once.unknown": "The schedule for {terminal} could not be confirmed. Check the schedule list before selecting it again. {message}",
+  "automation.once.retry": "Retry failed terminals",
   "automation.once.empty": "Nothing scheduled.",
 
   "automation.history.title": "Recent activity",
@@ -579,6 +599,8 @@ export const en = {
   "automation.toast.stalled": "Auto input stopped: {rule} — {reason}",
 
   "automation.badge": "Auto",
+  "automation.badge.aiConnection": "Check AI connection",
+  "automation.openAttention": "Open auto input · a terminal needs attention",
   "automation.badge.title": "{n} auto input rule(s) watch this terminal — click to manage",
   "automation.badge.held": "Auto input held — {reason}",
 };

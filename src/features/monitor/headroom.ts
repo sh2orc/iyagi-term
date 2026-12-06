@@ -4,10 +4,27 @@
  */
 
 import type { HostSample } from "../../generated/HostSample";
-import { parseU64 } from "./format";
+import type { Metric } from "../../generated/Metric";
+import { metricNumber, parseU64 } from "./format";
 
 export const HOST_RESERVE_MIN_BYTES = 2147483648;
 export const HOST_RESERVE_PERCENT = 0.15;
+
+/** macOS의 회수 가능 캐시 때문에 전체 − 가용은 OS가 보고한 사용량과 다를 수 있다. */
+export function usedPhysicalMemory(host: HostSample): Metric<number> {
+  const reported = host.physical_used_bytes;
+  if (reported) {
+    const used = metricNumber(reported);
+    if (used !== null) return { ...reported, value: used };
+  }
+  const total = metricNumber(host.physical_total_bytes);
+  const available = metricNumber(host.physical_available_bytes);
+  if (total !== null && available !== null && available <= total) {
+    return { value: total - available, quality: "estimated", source: host.physical_available_bytes.source, reason: null };
+  }
+  const missing = total === null ? host.physical_total_bytes : host.physical_available_bytes;
+  return { ...missing, value: null, quality: "unavailable" };
+}
 
 /** host 예비 바이트 — 총량을 모르면 null. */
 export function hostReserveBytes(totalBytes: number | null): number | null {

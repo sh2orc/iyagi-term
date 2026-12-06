@@ -3,12 +3,10 @@
 /**
  * 보낼 글을 AI가 그때그때 쓴다: 조건이 찰 때마다 AI 연결([`AutomationAiConfig`] —
  * OpenAI 호환 chat completions API)에 목표와 그 터미널의 최근 출력을 보내 받은 다음
- * 지시를 입력한다. AI는 지시 대신 `DONE`(목표를 이뤘다 — 그 터미널에서는 끝난다,
- * `ai-done`)이나 `HOLD`(사람이 봐야 한다 — 그 터미널에서 멈춘다, `ai-hold`)로 답할
- * 수 있다.
+ * 지시를 입력한다. 기본적으로 AI가 목표 완료를 알리면 그 터미널에서 끝난다.
  */
 export type AutomationWriter = { 
 /**
  * AI에게 맡기는 목표·지침(사용자가 쓴 글).
  */
-goal: string, };
+goal: string, continuous?: boolean | null, };

@@ -87,6 +87,16 @@ impl Storage {
         self.read(|conn| queries::resolve_request(conn, request_id, fingerprint))
     }
 
+    /// Shell launches commit STARTING (and started_at) before spawning the PTY.
+    /// Only this reconciled state proves a committed intent never ran.
+    pub fn shell_interrupted_before_spawn(&self, workload_id: &WorkloadId) -> StorageResult<bool> {
+        self.read(|conn| Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workloads WHERE id=?1 AND mode='shell' AND state='INTERRUPTED'
+             AND last_error_code=?2 AND started_at IS NULL AND cancel_requested=0)",
+            rusqlite::params![workload_id.as_str(), ops::REASON_DAEMON_RESTART], |row| row.get(0),
+        )?))
+    }
+
     /// QUEUED -> STARTING. Stamps `started_at`.
     pub fn mark_starting(&self, workload_id: &WorkloadId) -> StorageResult<()> {
         self.transition(workload_id.clone(), WorkloadState::Starting)

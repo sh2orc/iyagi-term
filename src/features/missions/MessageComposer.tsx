@@ -95,7 +95,9 @@ export function MessageComposer(props: Props): JSX.Element {
         onCompositionStart={() => { composingRef.current = true; }}
         onCompositionEnd={() => { composingRef.current = false; }}
         onKeyDown={event => {
-          if (event.key !== "Enter" || event.shiftKey || composingRef.current || event.nativeEvent.isComposing) return;
+          if (event.key !== "Enter" || event.shiftKey) return;
+          // WebKit은 조합 종료 뒤에도 후보를 확정한 키를 229로 표시한다.
+          if (composingRef.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
           if (enterSend || event.ctrlKey || event.metaKey) {
             event.preventDefault();
             if (!disabled) void send();

@@ -13,7 +13,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
-import type { DaemonClient } from "../daemon/client";
+import { RpcClientError, type DaemonClient } from "../daemon/client";
+import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
 import type { AutomationRule } from "../../generated/AutomationRule";
@@ -145,11 +146,24 @@ function isLoopbackUrl(url: string): boolean {
 /** AI 연결을 읽은 상태(화면에서 "AI가 작성"을 처음 고를 때 읽는다). */
 type AiConnectionState =
   | { status: "idle" | "loading" | "unsupported"; config: null }
-  | { status: "ready"; config: AutomationAiConfig | null }
+  | { status: "ready"; config: AutomationAiConfig | null; supportsContinuous: boolean }
   | { status: "error"; config: null; error: string };
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+type OnceOutcome =
+  | { status: "scheduled"; label: string }
+  | { status: "failed" | "unknown"; label: string; message: string };
+
+function onceOutcome(label: string, result: PromiseSettledResult<unknown>): OnceOutcome {
+  if (result.status === "fulfilled") return { status: "scheduled", label };
+  const reason: unknown = result.reason;
+  // schedule.create에는 멱등 키가 없어 응답 유실 후에는 예약 여부를 단정할 수 없다.
+  const rejected = reason instanceof RpcClientError &&
+    !["DAEMON_UNAVAILABLE", "PROTOCOL_MISMATCH", "OUTCOME_UNKNOWN", "INPUT_OUTCOME_UNKNOWN"].includes(reason.code);
+  return { status: rejected ? "failed" : "unknown", label, message: messageOf(reason) };
 }
 
 /** 화면을 떠나 그 터미널로 간다(목록의 터미널 이름을 누르면). */
@@ -166,6 +180,10 @@ function revealSession(sessionId: string): void {
   state.focusPane(pane.leafId);
 }
 
+function readyAi(result: AutomationAiConfigResult): AiConnectionState {
+  return { status: "ready", config: result.config ?? null, supportsContinuous: result.supports_continuous === true };
+}
+
 export function AutomationPage({ client }: { client: AutomationPageClient | null }): JSX.Element {
   const { t } = useI18n();
   const tabs = useWorkbenchStore((s) => s.tabs);
@@ -178,8 +196,11 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   const scheduleItems = useScheduleStore((s) => s.items);
   const live = useMemo(() => liveTerminals(tabs, panes), [tabs, panes]);
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const formHeadingRef = useRef<HTMLHeadingElement>(null);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
+  const submittingOnce = useRef(false);
+  const [onceOutcomes, setOnceOutcomes] = useState<Map<string, OnceOutcome> | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
@@ -199,6 +220,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   const update = useCallback((patch: Partial<AutomationFormState>) => {
     setForm((current) => ({ ...current, ...patch }));
     setError(null);
+    setOnceOutcomes(null);
   }, []);
   const [ai, setAi] = useState<AiConnectionState>({ status: "idle", config: null });
   const wantsAi = form.textMode === "ai" && form.trigger !== "once";
@@ -208,7 +230,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
     if (!client || !wantsAi || ai.status !== "idle") return;
     setAi({ status: "loading", config: null });
     client.automationAiGet().then(
-      (result) => setAi({ status: "ready", config: result.config ?? null }),
+      (result) => setAi(readyAi(result)),
       (err: unknown) =>
         setAi(
           isUnknownMethod(err)
@@ -282,32 +304,48 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
     setForm(defaultForm(preselect, Date.now()));
     setAdvancedOpen(false);
     setError(null);
+    setOnceOutcomes(null);
   }, [live]);
 
   const submit = useCallback(async () => {
-    if (busy || !client) return;
+    if (busy || submittingOnce.current || !client) return;
     if (form.trigger === "once") {
       const plan = oncePlan(form, live, Date.now());
       if ("error" in plan) {
         setError(t(plan.error));
         return;
       }
+      submittingOnce.current = true;
       setBusy(true);
       setError(null);
-      const results = await Promise.allSettled(
-        plan.sessionIds.map((sessionId) =>
-          client.scheduleCreate({ session_id: sessionId, command: plan.command, fire_at_ms: plan.fireAtMs }),
-        ),
-      );
-      const ok = results.filter((result) => result.status === "fulfilled").length;
-      const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
-      if (failed) setError(t("automation.error.request", { message: messageOf(failed.reason) }));
-      if (ok > 0) {
-        flashToast(t("automation.form.scheduled", { n: ok }));
-        if (!failed) setForm((current) => ({ ...current, text: "" }));
+      try {
+        const results = await Promise.allSettled(
+          plan.sessionIds.map((sessionId) =>
+            client.scheduleCreate({ session_id: sessionId, command: plan.command, fire_at_ms: plan.fireAtMs }),
+          ),
+        );
+        const outcomes = new Map(onceOutcomes);
+        results.forEach((result, index) => {
+          const id = plan.sessionIds[index];
+          outcomes.set(id, onceOutcome(labelFor(id), result));
+        });
+        const incomplete = [...outcomes.values()].some((item) => item.status !== "scheduled");
+        setOnceOutcomes(incomplete ? outcomes : null);
+        if (incomplete) {
+          const { tabs, panes } = useWorkbenchStore.getState();
+          const liveIds = new Set(liveTerminals(tabs, panes).map((terminal) => terminal.sessionId));
+          const sessionIds = plan.sessionIds.filter((id) => outcomes.get(id)?.status === "failed" && liveIds.has(id));
+          setForm((current) => ({ ...current, targetKind: "sessions", sessionIds }));
+        } else {
+          setForm((current) => ({ ...current, text: "" }));
+        }
+        const ok = results.filter((result) => result.status === "fulfilled").length;
+        if (ok > 0) flashToast(t("automation.form.scheduled", { n: ok }));
+        await useScheduleStore.getState().refresh(client);
+      } finally {
+        submittingOnce.current = false;
+        setBusy(false);
       }
-      await useScheduleStore.getState().refresh(client);
-      setBusy(false);
       return;
     }
     const errorKey = ruleFormError(form);
@@ -319,11 +357,12 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
       return;
     }
     if (form.textMode === "ai") {
-      if (ai.status === "unsupported") {
-        setError(t("automation.ai.unsupported"));
+      if (ai.status !== "ready") return;
+      if (form.continuous && !ai.supportsContinuous) {
+        setError(t("automation.form.continuous.unsupported"));
         return;
       }
-      if (ai.status === "ready" && ai.config === null) {
+      if (ai.config === null) {
         setError(t("automation.error.aiConnection"));
         return;
       }
@@ -347,7 +386,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
     } finally {
       setBusy(false);
     }
-  }, [ai, busy, client, form, live, resetForm, t]);
+  }, [ai, busy, client, form, labelFor, live, onceOutcomes, resetForm, t]);
 
   const run = useCallback(
     async (work: (c: AutomationPageClient) => Promise<unknown>) => {
@@ -375,11 +414,14 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
     [confirmDelete, form.editingRuleId, resetForm, run],
   );
 
-  const onEdit = useCallback(
-    (rule: AutomationRule) => {
-      setForm(formFromRule(rule, live, Date.now()));
+  const openRuleForm = useCallback(
+    (rule: AutomationRule, mode: "edit" | "copy") => {
+      const draft = formFromRule(rule, live, Date.now());
+      setForm(mode === "copy" ? { ...draft, editingRuleId: null } : draft);
+      setOnceOutcomes(null);
       setAdvancedOpen(true);
       setError(null);
+      requestAnimationFrame(() => formHeadingRef.current?.focus());
     },
     [live],
   );
@@ -475,7 +517,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
           }}
         >
           <div className="automation-form-heading">
-            <h2 id="automation-form-title">{editing ? t("automation.form.edit") : t("automation.form.new")}</h2>
+            <h2 id="automation-form-title" ref={formHeadingRef} tabIndex={-1}>{editing ? t("automation.form.edit") : t("automation.form.new")}</h2>
             <p>{t("automation.form.guide")}</p>
           </div>
 
@@ -488,6 +530,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
               </div>
               <button
                 type="button"
+                disabled={busy && isOnce}
                 onClick={() => {
                   chooseTextMode("ai");
                   if (form.trigger === "once") update({ trigger: "agent_done" });
@@ -501,7 +544,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
 
           {/* 대상·언제는 폼이 넓으면 나란히 둔다(.automation-form-row). */}
           <div className="automation-form-row">
-            <fieldset className="automation-field automation-basic-field">
+            <fieldset className="automation-field automation-basic-field" disabled={busy && isOnce}>
               <legend><span className="automation-section-number" aria-hidden="true">1</span>{t("automation.form.target")}</legend>
               <div className="automation-segmented">
                 {(["sessions", "all"] as const).map((kind) => (
@@ -529,7 +572,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
               )}
             </fieldset>
 
-            <fieldset className="automation-field automation-basic-field">
+            <fieldset className="automation-field automation-basic-field" disabled={busy && isOnce}>
               <legend><span className="automation-section-number" aria-hidden="true">2</span>{t("automation.form.trigger")}</legend>
               <div className="automation-segmented">
                 {TRIGGER_CHOICES.map((kind) => (
@@ -620,7 +663,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
             </fieldset>
           </div>
 
-          <fieldset className="automation-field automation-basic-field">
+          <fieldset className="automation-field automation-basic-field" disabled={busy && isOnce}>
             <legend><span className="automation-section-number" aria-hidden="true">3</span>{t("automation.form.textMode")}</legend>
             {isOnce ? null : (
               <div className="automation-segmented" role="radiogroup" aria-label={t("automation.form.textMode")}>
@@ -652,10 +695,25 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                   onChange={(event) => update({ goal: event.target.value })}
                 />
                 <small className="automation-hint">{t("automation.form.goal.hint")}</small>
+                <label className="automation-check">
+                  <input
+                    id="automation-continuous"
+                    type="checkbox"
+                    checked={form.continuous}
+                    disabled={ai.status !== "ready" || (!ai.supportsContinuous && !form.continuous)}
+                    onChange={(event) => update({ continuous: event.target.checked })}
+                  />
+                  {t("automation.form.continuous")}
+                </label>
+                <small className="automation-hint">
+                  {t(ai.status === "ready" && !ai.supportsContinuous
+                    ? "automation.form.continuous.unsupported" : "automation.form.continuous.hint")}
+                </small>
                 <AiConnectionPanel
                   client={client}
                   state={ai}
-                  onConfig={(config) => setAi({ status: "ready", config })}
+                  onRetry={() => setAi({ status: "idle", config: null })}
+                  onConfig={(result) => setAi(readyAi(result))}
                 />
               </>
             ) : !isOnce && form.textMode === "steps" ? (
@@ -703,7 +761,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
           </fieldset>
 
           <p className="automation-safety-summary">{t("automation.form.safetySummary")}</p>
-          {wantsAi && form.maxFires.trim() ? (
+          {wantsAi && !form.continuous && form.maxFires.trim() ? (
             <p className="automation-safety-summary">{t("automation.form.aiLimitSummary", { n: form.maxFires })}</p>
           ) : null}
           {isOnce ? null : (
@@ -775,7 +833,8 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                 min={1}
                 max={AUTOMATION_LIMITS.MAX_FIRES}
                 step={1}
-                value={form.maxFires}
+                disabled={wantsAi && form.continuous}
+                value={wantsAi && form.continuous ? "" : form.maxFires}
                 placeholder={t("automation.form.maxFires.placeholder")}
                 onChange={(event) => update({ maxFires: event.target.value })}
               />
@@ -869,8 +928,18 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
 
           {isOnce ? <p className="automation-always-on">{t("automation.form.alwaysOn")}</p> : null}
 
-          {/* 폼 아래에 붙어 늘 보이는 만들기·저장 — 폼이 길어도 스크롤하지 않고 누르고, 막힌
-              이유도 버튼 옆에서 본다. */}
+          {onceOutcomes ? (
+            <ul className="automation-once-outcomes" role="alert">
+              {[...onceOutcomes].map(([id, outcome]) => (
+                <li key={id}>
+                  {outcome.status === "scheduled"
+                    ? t("automation.once.scheduledFor", { terminal: outcome.label })
+                    : t(`automation.once.${outcome.status}`, { terminal: outcome.label, message: outcome.message })}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {/* 폼 아래에 붙어 늘 보이는 만들기·저장 — 폼이 길어도 스크롤하지 않고 누른다. */}
           <div className="automation-form-actions">
             {error ? (
               <p className="automation-error" role="alert">
@@ -883,8 +952,11 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                   {t("automation.form.cancel")}
                 </button>
               ) : null}
-              <button type="submit" className="primary" disabled={busy || !client || unsupported}>
-                {editing ? t("automation.form.save") : t("automation.form.create")}
+              <button type="submit" className="primary"
+                disabled={busy || !client || unsupported || (wantsAi && ai.status !== "ready")
+                  || (onceOutcomes !== null && form.sessionIds.length === 0)}>
+                {onceOutcomes ? t("automation.once.retry")
+                  : editing ? t("automation.form.save") : t("automation.form.create")}
               </button>
             </div>
           </div>
@@ -932,7 +1004,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                       flashToast(t("automation.toast.fireNow"));
                     })
                   }
-                  onEdit={() => onEdit(rule)}
+                  onOpenForm={busy ? undefined : (mode) => openRuleForm(rule, mode)}
                   onDelete={() => onDelete(rule)}
                 />
               ))}
@@ -1013,7 +1085,8 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
 function AiConnectionPanel(props: {
   client: AutomationPageClient | null;
   state: AiConnectionState;
-  onConfig: (config: AutomationAiConfig | null) => void;
+  onRetry: () => void;
+  onConfig: (result: AutomationAiConfigResult) => void;
 }): JSX.Element {
   const { t } = useI18n();
   const { client, state } = props;
@@ -1161,7 +1234,7 @@ function AiConnectionPanel(props: {
     setNote(null);
     try {
       const result = await client.automationAiSet(params);
-      props.onConfig(result.config ?? null);
+      props.onConfig(result);
       setEditing(false);
       setApiKey("");
     } catch (err) {
@@ -1183,8 +1256,7 @@ function AiConnectionPanel(props: {
     setBusy("clear");
     setNote(null);
     try {
-      await client.automationAiClear();
-      props.onConfig(null);
+      props.onConfig(await client.automationAiClear());
       setEditing(false);
     } catch (err) {
       setNote({ ok: false, text: t("automation.error.request", { message: messageOf(err) }) });
@@ -1217,7 +1289,8 @@ function AiConnectionPanel(props: {
       ) : null}
       {state.status === "error" ? (
         <p className="automation-error" role="alert">
-          {t("automation.error.request", { message: state.error })}
+          {t("automation.error.request", { message: state.error })}{" "}
+          <button type="button" disabled={!client} onClick={props.onRetry}>{t("automation.ai.retryLoad")}</button>
         </p>
       ) : null}
       {showForm ? (
@@ -1500,7 +1573,7 @@ function RuleCard(props: {
   onPause: () => void;
   onResume: () => void;
   onFireNow: () => void;
-  onEdit: () => void;
+  onOpenForm?: (mode: "edit" | "copy") => void;
   onDelete: () => void;
 }): JSX.Element {
   const { t } = useI18n();
@@ -1523,7 +1596,8 @@ function RuleCard(props: {
     target,
     agents,
     spec.stop_phrase ? t("automation.list.stopPhrase", { phrase: spec.stop_phrase }) : null,
-    spec.max_fires != null ? t("automation.list.maxFires", { n: spec.max_fires }) : null,
+    spec.writer?.continuous ? t("automation.form.continuous") : null,
+    !spec.writer?.continuous && spec.max_fires != null ? t("automation.list.maxFires", { n: spec.max_fires }) : null,
     spec.stall_limit != null ? t("automation.list.stallLimit", { n: spec.stall_limit }) : null,
     spec.end_at_ms != null ? t("automation.list.endAt", { time: endTimeText(spec.end_at_ms, props.now) }) : null,
   ].filter((part): part is string => part !== null);
@@ -1559,8 +1633,11 @@ function RuleCard(props: {
               {t("automation.list.resume")}
             </button>
           ) : null}
-          <button type="button" onClick={props.onEdit}>
+          <button type="button" onClick={() => props.onOpenForm?.("edit")} disabled={!props.onOpenForm}>
             {t("automation.list.edit")}
+          </button>
+          <button type="button" onClick={() => props.onOpenForm?.("copy")} disabled={!props.onOpenForm}>
+            {t("automation.list.copy")}
           </button>
           <button
             type="button"

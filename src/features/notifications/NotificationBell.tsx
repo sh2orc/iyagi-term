@@ -9,7 +9,7 @@
  *   패널 하단에 붙여넣기용 등록 조각을 제공한다.
  */
 
-import { useContext } from "react";
+import { useContext, useState } from "react";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { ControllerContext } from "../../app/controllerContext";
@@ -52,6 +52,7 @@ export function NotificationBell(): JSX.Element | null {
 
 function NotificationPanel(props: { onClose: () => void }): JSX.Element {
   const { t } = useI18n();
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const items = useNotificationStore((s) => s.items);
   const setActiveTab = useWorkbenchStore((s) => s.setActiveTab);
   const focusPane = useWorkbenchStore((s) => s.focusPane);
@@ -144,6 +145,19 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
                 </button>
               ) : item.kind === "resource" && item.workloadId ? (
                 <ResourceActions notificationId={item.id} workloadId={item.workloadId} />
+              ) : null}
+              {item.detail?.trim() ? (
+                <div className="notif-detail">
+                  <button
+                    type="button"
+                    aria-expanded={expandedId === item.id}
+                    aria-label={t("notifications.detailsFor", { title: item.title })}
+                    onClick={() => setExpandedId((id) => id === item.id ? null : item.id)}
+                  >
+                    {t("notifications.details")}
+                  </button>
+                  {expandedId === item.id ? <p>{item.detail}</p> : null}
+                </div>
               ) : null}
             </li>
           ))}

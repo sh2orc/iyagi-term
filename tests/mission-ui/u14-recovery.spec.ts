@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
-import { prepare, seedAndOpen } from "./helpers";
+import { expectDecisionAnswered, prepare, seedAndOpen } from "./helpers";
 
 for (const layout of ["700", "zoom200"] as const) {
   test(`실패 복구 결정은 ${layout} 화면에서 읽고 답할 수 있다`, async ({ page }, testInfo) => {
@@ -11,17 +11,17 @@ for (const layout of ["700", "zoom200"] as const) {
       const api = window.__mockDaemon!;
       const client = api.client as MockDaemonClient;
       const snapshot = await client.missionSnapshot({ mission_id: id, snapshot_id: null, cursor: null });
-      const task = snapshot.entities.flatMap((e) => "Task" in e ? [e.Task] : [])[0];
-      const run = snapshot.entities.flatMap((e) => "Run" in e ? [e.Run] : [])[0];
+      const task = snapshot.entities.flatMap((e) => e.kind === "task" ? [e.value] : [])[0];
+      const run = snapshot.entities.flatMap((e) => e.kind === "run" ? [e.value] : [])[0];
       const decisionId = await api.openDecision(id, { question: "Fixture task failure", options: [
         { id: "retry_failed_task", label: "Host retry" }, { id: "stop_failed_mission", label: "Host stop" },
       ] });
       const next = await client.missionSnapshot({ mission_id: id, snapshot_id: null, cursor: null });
-      const decision = next.entities.flatMap((e) => "Decision" in e && e.Decision.id === decisionId ? [e.Decision] : [])[0];
+      const decision = next.entities.flatMap((e) => e.kind === "decision" && e.value.id === decisionId ? [e.value] : [])[0];
       client.seedMissionEntities(id, [
-        { Task: { ...task, state: "failed", active_run_id: null, blocked_code: "AuthRequired" } },
-        { Run: { ...run, state: "failed", failure_code: "AUTH_REQUIRED", ended_at: new Date().toISOString() } },
-        { Decision: { ...decision, kind: "recovery", affected_task_ids: [task.id], requesting_run_id: run.id } },
+        { kind: "task", value: { ...task, state: "failed", active_run_id: null, blocked_code: "AuthRequired" } },
+        { kind: "run", value: { ...run, state: "failed", failure_code: "AUTH_REQUIRED", ended_at: new Date().toISOString() } },
+        { kind: "decision", value: { ...decision, kind: "recovery", affected_task_ids: [task.id], requesting_run_id: run.id } },
       ]);
     }, missionId);
     if (layout === "zoom200") await page.evaluate(() => { document.body.style.zoom = "2"; });
@@ -39,7 +39,6 @@ for (const layout of ["700", "zoom200"] as const) {
     expect(size.scroll).toBeLessThanOrEqual(size.width + 1);
     await page.screenshot({ path: testInfo.outputPath(`recovery-${layout}.png`), fullPage: false });
     await retry.click();
-    await expect(panel).toContainText("답변됨");
-    await expect(retry).toBeDisabled();
+    await expectDecisionAnswered(page, missionId, "retry_failed_task");
   });
 }

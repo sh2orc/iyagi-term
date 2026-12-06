@@ -288,3 +288,29 @@ describe("키 풀 카드", () => {
     expect(keyPool.textContent).toContain(t("settings.keyPool.labelTooLong", { max: 64 }));
   });
 });
+
+describe("플랫폼별 AI 전환 설정", () => {
+  it("모델 목록을 올바른 입력에 연결하고 Codex와 Claude의 모델·effort를 따로 저장한다", async () => {
+    const el = await render({ gatewayStatus: vi.fn(async () => gatewayStatus()) });
+    const settings = card(el, "handoffModels");
+    const fields = settings.querySelectorAll("fieldset");
+    const edit = async (input: HTMLInputElement, value: string) => {
+      expect(input.list).toBe(settings.querySelector(`datalist#${input.getAttribute("list")}`));
+      expect(input.list).not.toBeNull();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    const [codexModel, codexEffort] = fields[0].querySelectorAll("input");
+    const [claudeModel, claudeEffort] = fields[1].querySelectorAll("input");
+    await edit(codexModel, "example-codex");
+    await edit(codexEffort, "high");
+    await edit(claudeModel, "sonnet");
+    await edit(claudeEffort, "medium");
+    await act(async () => buttonByText(settings, t("handoff.saveModels"))!.click());
+    expect(usePreferences.getState().handoffModels).toEqual({
+      codex: { model: "example-codex", effort: "high" }, claude: { model: "sonnet", effort: "medium" },
+    });
+  });
+});

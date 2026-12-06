@@ -9,6 +9,7 @@ for (const layout of ["700", "zoom200"] as const) {
     const missionId = await seedAndOpen(page, { agents: 1 });
     const sourceId = await harnessAddMessage(page, missionId, { role: "user", delivery: "unknown", text: "외부 요청 전에 입력값을 확인해 주세요." });
     if (layout === "zoom200") await page.evaluate(() => { document.body.style.zoom = "2"; });
+    await page.getByTestId("toggle-lead").click();
     const source = page.locator(`[id="mission-message-${sourceId}"]`);
     await source.getByTestId("message-replace-open").click();
     await expect(source).toContainText("이전 지시가 이미 반영되었을 수 있습니다");
@@ -27,7 +28,7 @@ for (const layout of ["700", "zoom200"] as const) {
     const result = await page.evaluate(async ({ missionId, sourceId }) => {
       const client = window.__mockDaemon!.client as MockDaemonClient;
       const page = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
-      const messages = page.entities.flatMap(e => "Message" in e ? [e.Message] : []);
+      const messages = page.entities.flatMap(e => e.kind === "message" ? [e.value] : []);
       const replacements = messages.filter(m => m.supersedes_message_id === sourceId);
       const body = await client.artifactRead({ artifact_id: replacements[0].body_ref.id, offset: "0", max_bytes: 4096 });
       const text = new TextDecoder().decode(Uint8Array.from(atob(body.data_b64), c => c.charCodeAt(0)));

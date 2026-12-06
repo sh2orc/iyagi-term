@@ -19,6 +19,7 @@ import { t } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { SessionController } from "./sessionController";
 import { makeLeaf } from "./splitTree";
+import { handoffSource } from "./handoff";
 import { TerminalRegistry, type TerminalLike } from "./registry";
 
 const ROOT = "/work/iyagi";
@@ -270,6 +271,64 @@ describe("창의 재실행과 대화 재개", () => {
       // 재개 1번(ROOT, 실패) 뒤 새 셸: ROOT(없음) → home. /work는 뿌리 바로 아래라 건너뛴다.
       expect(launches.map(request => request.cwd)).toEqual([ROOT, ROOT, HOME]);
       expect(launches[1].argv).toContain("/bin/zsh");
+    } finally { controller.dispose(); }
+  });
+});
+
+describe("handoff to a different coding CLI", () => {
+  it.each(["kimi", "opencode"] as const)("uses the same %s launch settings for manual and daemon reservations", async kind => {
+    const { client, launches } = probe();
+    const meta = exitedPane({ phase: "live", agent: { agent: "claude", pid: 42, detected_at_ms: 1, session_status: "idle" } });
+    seed(meta);
+    const controller = controllerFor(client);
+    try {
+      const context = { source_pid: 42, children: [], cwd: LAST_CWD, first_seq: "6", last_seq: "8",
+        recent: "private journal excerpt", reader_argv: ["/bin/iyagi-termd", "handoff-history"] };
+      const source = handoffSource(meta)!;
+      client.sessionHandoff = vi.fn().mockResolvedValue(context);
+      client.handoffRules = vi.fn().mockResolvedValue([]);
+      const target = { kind, program: "/tools/" + kind, interpreter: null, provider: kind, quota: "available",
+        selection: { model: "provider/example", effort: "high" } } as const;
+      await controller.reserveHandoff(source, target, "reserved-id", kind === "kimi");
+      await controller.launchHandoff(source, target, context, "manual-id");
+      const action = vi.mocked(client.handoffRules).mock.calls[0][0];
+      if (action.action !== "arm") throw Error("missing reservation");
+      const launch = launches[0];
+      expect(action.request).toEqual({ ...launch, request_id: "reserved-id", argv: launch.argv.slice(0, -1) });
+      expect(action.after_seq).toBe("5");
+      expect(action.resume_on_exit).toBe(kind === "kimi");
+      expect(action.prompt_header).toContain("{last_seq}");
+      expect(action.prompt_header).toContain("{reader_argv}");
+      expect(JSON.stringify(action)).not.toContain(context.recent);
+      expect(launch.argv.at(-1)).toContain(context.recent);
+      expect(launch.env_overrides).toEqual(kind === "kimi" ? { KIMI_MODEL_THINKING_EFFORT: "high" } : {});
+    } finally { controller.dispose(); }
+  });
+  it("opens a new tab with the selected model, effort, same folder and journal excerpt", async () => {
+    const { client, launches } = probe();
+    const meta = exitedPane({ phase: "live", agent: { agent: "claude", pid: 42, detected_at_ms: 1, session_status: "idle" } });
+    seed(meta);
+    const controller = controllerFor(client);
+    try {
+      const context = { source_pid: 42, children: [], cwd: LAST_CWD, first_seq: "1", last_seq: "8",
+        recent: "work in progress: finish README.md", reader_argv: ["/bin/iyagi-termd", "handoff-history"] };
+      const source = handoffSource(meta)!;
+      client.sessionHandoff = vi.fn().mockResolvedValue(context);
+      const target = { kind: "codex", program: "/tools/codex", interpreter: null, provider: "codex", quota: "available",
+        selection: { model: "example", effort: "high" } } as const;
+      expect(await controller.readHandoff(source)).toEqual(context);
+      await controller.launchHandoff(source, target, context, "handoff-id");
+      expect(launches).toHaveLength(1);
+      expect(launches[0]).toMatchObject({ program: target.program, cwd: LAST_CWD, profile_id: "iyagi-handoff-codex" });
+      expect(launches[0].argv).toEqual(expect.arrayContaining(["--model", "example", 'model_reasoning_effort="high"']));
+      expect(launches[0].argv.at(-1)).toContain(context.recent);
+      expect(useWorkbenchStore.getState().tabs).toHaveLength(2);
+      expect(pane().sessionId).toBe(source.sessionId);
+      seed({ ...meta, agent: { ...meta.agent!, session_status: "busy" } });
+      await expect(controller.launchHandoff(source, target, context, "busy")).rejects.toThrow();
+      seed({ ...meta, agent: { ...meta.agent!, pid: 43 } });
+      await expect(controller.readHandoff(source)).rejects.toThrow();
+      expect(launches).toHaveLength(1);
     } finally { controller.dispose(); }
   });
 });

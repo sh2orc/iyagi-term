@@ -205,6 +205,7 @@ export function readWorkspace(): SavedWorkspace | null {
 export type WorkspaceSaveIssue = "too-large" | "unavailable";
 
 let lastSaved: string | null = null;
+let lastSavedInputs: SavedWorkspace | null = null;
 let saveIssue: WorkspaceSaveIssue | null = null;
 const saveIssueListeners = new Set<() => void>();
 
@@ -236,9 +237,12 @@ export function saveWorkspace(state: SavedWorkspace): void {
       return;
     }
     // 실패 후에는 같은 상태라도 실제로 다시 써 저장소 복구를 확인한다.
-    if (encoded === lastSaved && saveIssue === null) return;
-    localStorage.setItem(WORKSPACE_STORAGE_KEY_V2, encoded);
-    lastSaved = encoded;
+    if (encoded !== lastSaved || saveIssue !== null) {
+      localStorage.setItem(WORKSPACE_STORAGE_KEY_V2, encoded);
+      lastSaved = encoded;
+    }
+    const { tabs, panes, activeTabId, focusedLeafId } = state;
+    lastSavedInputs = { tabs, panes, activeTabId, focusedLeafId };
     reportSaveIssue(null);
   } catch {
     // Storage may be disabled or full; live terminals stay usable.
@@ -250,9 +254,25 @@ export function saveWorkspace(state: SavedWorkspace): void {
 export const WORKSPACE_SAVE_INTERVAL_MS = 1000;
 
 let pendingWorkspace: SavedWorkspace | null = null;
-let lastScheduled: SavedWorkspace | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let lastWriteAt = 0;
+
+// encodeWorkspace가 pane에서 읽는 원본 필드. 자원 표본은 이 값들을 바꾸지 않는다.
+const savedPaneFields = [
+  "leafId", "viewId", "sessionId", "workloadId", "title", "cwd", "resume", "backgroundColor",
+] as const satisfies readonly (keyof PaneMeta)[];
+
+function sameWorkspaceInputs(a: SavedWorkspace, b: SavedWorkspace): boolean {
+  if (a.tabs !== b.tabs || a.activeTabId !== b.activeTabId || a.focusedLeafId !== b.focusedLeafId) return false;
+  if (a.panes === b.panes) return true;
+  const ids = Object.keys(a.panes);
+  if (ids.length !== Object.keys(b.panes).length) return false;
+  return ids.every((id) => {
+    const before = a.panes[id];
+    const after = b.panes[id];
+    return before === after || (!!after && savedPaneFields.every((key) => before[key] === after[key]));
+  });
+}
 
 /**
  * store 구독용 저장. 한동안 쓰지 않았으면 곧바로 쓰고, 간격 안의 변경은 마지막 것
@@ -260,7 +280,7 @@ let lastWriteAt = 0;
  * 쓰기가 되지 않게 한다(인코딩도 실제로 쓸 때 한 번만 한다).
  */
 export function scheduleWorkspaceSave(state: SavedWorkspace): void {
-  if (state === (pendingWorkspace ?? lastScheduled)) return;
+  if (state === pendingWorkspace) return;
   pendingWorkspace = state;
   if (saveTimer !== null) return;
   const wait = lastWriteAt + WORKSPACE_SAVE_INTERVAL_MS - Date.now();
@@ -278,8 +298,8 @@ export function flushWorkspaceSave(): void {
   const state = pendingWorkspace;
   pendingWorkspace = null;
   if (state === null) return;
-  lastScheduled = state;
   lastWriteAt = Date.now();
+  if (saveIssue === null && lastSavedInputs && sameWorkspaceInputs(lastSavedInputs, state)) return;
   saveWorkspace(state);
 }
 

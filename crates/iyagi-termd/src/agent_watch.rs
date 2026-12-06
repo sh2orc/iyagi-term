@@ -107,38 +107,28 @@ fn names_binary(path: &str, binary: &str) -> bool {
     name == binary || (exe && name.eq_ignore_ascii_case(binary))
 }
 
-/// 서명 하나가 이 프로세스와 일치하는가.
-fn signature_matches(sig: &AgentSignature, process: &ProcessBrief) -> bool {
-    if let Some(exe) = &process.exe {
-        if sig.binaries.iter().any(|b| names_binary(exe, b)) {
-            return true;
+/// Prefer the executable, then its package entry point. A handoff prompt
+/// can quote paths belonging to any of the other agents.
+fn process_agent(process: &ProcessBrief) -> Option<&'static str> {
+    for path in process.exe.as_ref().into_iter().chain(process.cmd.first()) {
+        if let Some(sig) = SIGNATURES.iter().find(|sig| sig.binaries.iter().any(|b| names_binary(path, b))) {
+            return Some(sig.id);
         }
     }
-    for (index, arg) in process.cmd.iter().enumerate() {
-        if index == 0 && sig.binaries.iter().any(|b| names_binary(arg, b)) {
-            return true;
-        }
-        // 경로 구분자를 정규화해 Windows npm 경로도 잡는다.
-        let normalized = arg.replace('\\', "/");
-        if sig.path_markers.iter().any(|m| normalized.contains(m)) {
-            return true;
+    for arg in process.cmd.iter().take_while(|arg| !arg.contains(['\r', '\n'])) {
+        let path = arg.replace('\\', "/");
+        if let Some(sig) = SIGNATURES.iter().find(|sig| sig.path_markers.iter().any(|m| path.contains(m))) {
+            return Some(sig.id);
         }
     }
-    false
+    None
 }
 
 /// 트리에서 첫 번째로 일치하는 에이전트를 찾는다. 트리는 루트에서 가까운
 /// 순(BFS)으로 들어 있으므로 "사용자가 실행한 것"이 먼저 잡힌다 —
 /// claude가 보조 도구로 다른 에이전트를 띄워도 주인은 claude다.
 pub fn detect_agent_in_tree(tree: &[ProcessBrief]) -> Option<(&'static str, u32)> {
-    for process in tree {
-        for sig in SIGNATURES {
-            if signature_matches(sig, process) {
-                return Some((sig.id, process.pid));
-            }
-        }
-    }
-    None
+    tree.iter().find_map(|process| Some((process_agent(process)?, process.pid)))
 }
 
 /// 명령행(관리 실행의 program/argv)에서 에이전트를 찾는다.
@@ -152,10 +142,7 @@ pub fn detect_agent_in_command(program: &str, argv: &[String]) -> Option<&'stati
         exe: Some(program.to_string()),
         cmd,
     };
-    SIGNATURES
-        .iter()
-        .find(|sig| signature_matches(sig, &brief))
-        .map(|sig| sig.id)
+    process_agent(&brief)
 }
 
 /// 실행 인수에 **선지정된** 에이전트 세션 id(`claude --resume <id>`,
@@ -176,7 +163,9 @@ pub fn session_id_from_argv(agent: &str, argv: &[String]) -> Option<String> {
     let takes_value = |flag: &str| -> bool {
         match flag {
             "--session-id" => agent == "claude" || agent == "codex",
-            "--session" | "-s" => agent == "opencode",
+            "--session" => matches!(agent, "opencode" | "kimi"),
+            "-s" => agent == "opencode",
+            "-S" => agent == "kimi",
             "--resume" | "-r" => agent == "claude",
             "resume" => agent == "codex",
             _ => false,
@@ -560,13 +549,18 @@ fn tick(state: &Arc<DaemonState>, watched: &mut HashMap<WorkloadId, Watched>) {
                 }
             }
             status.provider = watch.model.provider().map(str::to_string);
+            if agent == "kimi" && matches!(status.provider.as_deref(), Some("Kimi Code" | "Kimi Open Platform")) {
+                if let Some(effort) = &guard.kimi_handoff_effort {
+                    status.effort = Some(effort.clone());
+                }
+            }
             // 사용량 한도도 같은 규칙: 일시적 읽기 실패로 알던 배지를 지우지
             // 않는다. 진짜 해제는 캐시가 해제된 창으로 재기록되거나 프로세스가
             // 끝날 때 온다(clear_agent_status).
             status.usage_limits = match watch.model.usage_limits() {
                 Some(limits) => Some(limits),
                 None => previous
-                    .filter(|p| p.agent == agent && p.pid == pid)
+                    .filter(|p| p.agent == agent && p.pid == pid && p.session_id == status.session_id)
                     .and_then(|p| p.usage_limits),
             };
             let broadcast = !previous.is_some_and(|p| agent_status_eq(p, &status));
@@ -584,6 +578,11 @@ fn tick(state: &Arc<DaemonState>, watched: &mut HashMap<WorkloadId, Watched>) {
             (broadcast, persist)
         };
         if broadcast {
+            if let Some((_, _, session, _)) = &persist {
+                if let Err(e) = crate::handoff_rules::observe(state, session) {
+                    tracing::warn!(error = %e.message, "handoff checkpoint unavailable");
+                }
+            }
             state.workload_state_changed(&workload_id);
         }
 
@@ -767,6 +766,15 @@ mod tests {
             ],
         );
         assert_eq!(detect_agent_in_tree(&[windows_style]), Some(("codex", 2)));
+    }
+
+    #[test]
+    fn handoff_output_cannot_override_the_running_cli() {
+        let prompt = "Continue the task.\nPreviously edited @anthropic-ai/claude-code/cli.js";
+        assert_eq!(detect_agent_in_command("/bin/codex", &argv(&[prompt])), Some("codex"));
+        let npm = argv(&["/lib/@openai/codex/bin/codex.js", prompt]);
+        assert_eq!(detect_agent_in_command("/bin/node", &npm), Some("codex"));
+        assert_eq!(detect_agent_in_command("/bin/echo", &argv(&[prompt])), None);
     }
 
     #[test]

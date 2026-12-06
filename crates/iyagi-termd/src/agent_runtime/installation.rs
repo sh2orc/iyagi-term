@@ -82,6 +82,16 @@ pub fn capture_stdout(
     limit: usize,
     timeout: Duration,
 ) -> Result<String, ProbeFailure> {
+    capture_stdout_at(program, args, limit, timeout, None)
+}
+
+pub(crate) fn capture_stdout_at(
+    program: &str,
+    args: &[&str],
+    limit: usize,
+    timeout: Duration,
+    cwd: Option<&std::path::Path>,
+) -> Result<String, ProbeFailure> {
     // Same scoped-thread reasoning as `inspect`: RPC callers can already be
     // inside a Tokio runtime, and this short-lived IO runtime always joins.
     std::thread::scope(|scope| {
@@ -93,7 +103,7 @@ pub fn capture_stdout(
                     .build()
                     .map_err(|_| ProbeFailure::Failed)?;
                 runtime_io
-                    .block_on(capture(program, args, limit, timeout))
+                    .block_on(capture(program, args, limit, timeout, cwd))
                     .map(|(stdout, _)| stdout)
             })
             .map_err(|_| ProbeFailure::Failed)?
@@ -113,8 +123,13 @@ fn inspect(program: &str, runtime: RuntimeKind, timeout: Duration) -> Result<Str
                     .enable_all()
                     .build()
                     .map_err(|_| ProbeFailure::Failed)?;
-                let (stdout, stderr) =
-                    runtime_io.block_on(capture(program, &["--version"], OUTPUT_LIMIT, timeout))?;
+                let (stdout, stderr) = runtime_io.block_on(capture(
+                    program,
+                    &["--version"],
+                    OUTPUT_LIMIT,
+                    timeout,
+                    None,
+                ))?;
                 let text = if stdout.trim().is_empty() {
                     &stderr
                 } else {
@@ -178,8 +193,11 @@ struct OwnedChild {
 }
 
 impl OwnedChild {
-    fn spawn(program: &str, args: &[&str]) -> io::Result<Self> {
+    fn spawn(program: &str, args: &[&str], cwd: Option<&std::path::Path>) -> io::Result<Self> {
         let mut command = Command::new(program);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
         command
             .args(args)
             .stdin(Stdio::null())
@@ -305,8 +323,9 @@ async fn capture(
     args: &[&str],
     limit: usize,
     timeout: Duration,
+    cwd: Option<&std::path::Path>,
 ) -> Result<(String, String), ProbeFailure> {
-    let mut owned = OwnedChild::spawn(program, args).map_err(|e| {
+    let mut owned = OwnedChild::spawn(program, args, cwd).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             ProbeFailure::NotFound
         } else {

@@ -99,6 +99,35 @@ function acceptZaiMainModel(value: unknown): ZaiMainModel | null {
   return isValidZaiMainModel(model) ? model : null;
 }
 
+export const HANDOFF_PROVIDERS = ["codex", "claude", "zai", "opencode", "kimi"] as const;
+export type HandoffProvider = typeof HANDOFF_PROVIDERS[number];
+export interface HandoffModel {
+  model: string;
+  effort: string;
+}
+export type HandoffModels = Partial<Record<HandoffProvider, HandoffModel>>;
+export const CLI_MODEL_DEFAULT: HandoffModel = { model: "", effort: "" };
+
+export function validHandoffModel(provider: HandoffProvider, value: HandoffModel): boolean {
+  const modelOK = !value.model || (provider === "zai" ? isValidZaiMainModel(value.model)
+    : /^[a-zA-Z0-9][a-zA-Z0-9._:/[\]-]{0,127}$/.test(value.model));
+  if (provider === "opencode" && value.model && !/^[^/]+\/.+/.test(value.model)) return false;
+  if (provider === "kimi" && value.effort && !["low", "medium", "high", "xhigh", "max"].includes(value.effort)) return false;
+  return modelOK && (!value.effort || /^[a-z][a-z0-9_-]{0,31}$/.test(value.effort));
+}
+
+function sanitizeHandoffModels(value: unknown): HandoffModels {
+  const models: HandoffModels = {};
+  if (!value || typeof value !== "object") return models;
+  for (const provider of HANDOFF_PROVIDERS) {
+    const entry = (value as HandoffModels)[provider];
+    if (entry && typeof entry.model === "string" && typeof entry.effort === "string" && validHandoffModel(provider, entry)) {
+      models[provider] = { model: entry.model, effort: entry.effort };
+    }
+  }
+  return models;
+}
+
 /** 게이트웨이 키 풀 회전 전략 — 생성 타입 `GatewayPoolStrategy`의 값 목록(sanitize용). */
 export const GATEWAY_POOL_STRATEGIES: readonly GatewayPoolStrategy[] = ["round_robin", "fill_first"];
 
@@ -118,6 +147,7 @@ export interface PreferenceValues {
   claudeProvider: ClaudeProviderPreference;
   /** Z.ai 라우팅 시 주 모델(opus·sonnet 슬롯). claudeProvider가 zai-coding-plan일 때만 쓰인다. */
   zaiMainModel: ZaiMainModel;
+  handoffModels: HandoffModels;
   /** 관측 게이트웨이: Z.ai 라우팅 Claude pane의 토큰 사용량을 데몬이 계량하고
    *  킬 스위치를 제공한다. 데몬 정책은 세션 수명이라 앱이 붙을 때마다 다시
    *  적용한다(참 진실 원본은 이 설정). */
@@ -198,6 +228,7 @@ export const DEFAULT_PREFERENCES: PreferenceValues = {
   codexFullAutonomy: true,
   claudeProvider: "anthropic",
   zaiMainModel: ZAI_MAIN_MODELS[0],
+  handoffModels: {},
   gatewayObservability: false,
   gatewayBlocked: false,
   gatewayPoolStrategy: "round_robin",
@@ -276,6 +307,7 @@ export function sanitizePreferences(raw: unknown): PreferenceValues {
     claudeProvider: CLAUDE_PROVIDER_PREFERENCES.includes(value.claudeProvider as ClaudeProviderPreference)
       ? (value.claudeProvider as ClaudeProviderPreference)
       : DEFAULT_PREFERENCES.claudeProvider,
+    handoffModels: sanitizeHandoffModels(value.handoffModels),
     zaiMainModel: acceptZaiMainModel(value.zaiMainModel) ?? DEFAULT_PREFERENCES.zaiMainModel,
     gatewayObservability:
       typeof value.gatewayObservability === "boolean"
@@ -410,6 +442,7 @@ export interface PreferencesState extends PreferenceValues {
   setClaudeProvider(provider: ClaudeProviderPreference): void;
   /** Z.ai 라우팅 주 모델 — 목록 밖 값은 기본 모델로 되돌린다. */
   setZaiMainModel(model: ZaiMainModel): void;
+  setHandoffModel(provider: HandoffProvider, value: HandoffModel): void;
   setGatewayObservability(enabled: boolean): void;
   setGatewayBlocked(blocked: boolean): void;
   /** 키 풀 회전 전략 — 모르는 값은 round_robin으로 되돌린다. */
@@ -486,6 +519,9 @@ export const usePreferences = create<PreferencesState>()(
             ? provider
             : DEFAULT_PREFERENCES.claudeProvider,
         }),
+      setHandoffModel: (provider, value) => {
+        if (validHandoffModel(provider, value)) set(state => ({ handoffModels: { ...state.handoffModels, [provider]: { ...value } } }));
+      },
       setZaiMainModel: (model) =>
         set({ zaiMainModel: acceptZaiMainModel(model) ?? DEFAULT_PREFERENCES.zaiMainModel }),
       setGatewayObservability: (gatewayObservability) => set({ gatewayObservability }),
@@ -547,6 +583,7 @@ export const usePreferences = create<PreferencesState>()(
         resourceGuardOverrides: state.resourceGuardOverrides,
         reliefAutoYield: state.reliefAutoYield,
         zaiMainModel: state.zaiMainModel,
+        handoffModels: state.handoffModels,
         baseFontSize: state.baseFontSize,
         terminateOnClose: state.terminateOnClose,
         quitBehavior: state.quitBehavior,

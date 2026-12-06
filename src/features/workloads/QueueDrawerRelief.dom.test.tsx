@@ -9,8 +9,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import { ControllerContext } from "../../app/controllerContext";
 import { t, useI18nStore } from "../../i18n";
+import { useHandoffRules } from "../terminal/autoHandoff";
 import { MockDaemonClient } from "../daemon/mockClient";
 import type { SessionController } from "../terminal/sessionController";
 import { useWorkbenchStore } from "../../store/workbenchStore";
@@ -23,6 +25,7 @@ let client: MockDaemonClient | null = null;
 /** 컨트롤러의 정책 경로만 흉내 낸다(데몬 호출 → 응답값을 스토어로). */
 function controllerFor(daemon: MockDaemonClient): SessionController {
   return {
+    handoffRules: daemon.handoffRules.bind(daemon),
     setAutoYield: async (autoYield: boolean) => {
       const policy = await daemon.reliefSetPolicy({ auto_yield: autoYield });
       useWorkbenchStore.getState().setReliefPolicy(policy);
@@ -47,6 +50,7 @@ function render(): HTMLInputElement {
 }
 
 beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   useI18nStore.setState({ language: "ko" });
   client = new MockDaemonClient({ resourceIntervalMs: 0 });
   useWorkbenchStore.setState({
@@ -64,13 +68,50 @@ afterEach(() => {
   container?.remove();
   root = null;
   container = null;
+  useHandoffRules.setState({ rules: {} });
   client?.dispose();
   client = null;
   useWorkbenchStore.setState({
     queueDrawerOpen: false,
+    workloads: [],
     reliefPolicy: { auto_yield: true },
     schedulingYield: null,
   });
+  vi.unstubAllGlobals();
+});
+
+it("닫힌 동안 갱신된 작업 목록은 열 때 처음 분류하고 최신 제목을 표시한다", () => {
+  render();
+  act(() => useWorkbenchStore.getState().toggleQueueDrawer(false));
+  const readState = vi.fn(() => "RUNNING" as const);
+  const workload: WorkloadSummary = {
+    workload_id: "build", session_id: "session", title: "build project", cwd: "/work", program: "make",
+    mode: "managed", get state() { return readState(); }, priority: 1, cpu_slots: 1,
+    reservation_bytes: "0", enforcement: "observe", root_exited: false, cancel_requested: false,
+    connection: "attached", relief: { kind: "NONE" }, guard: { kind: "NONE" }, protected: false,
+  };
+  act(() => useWorkbenchStore.setState({ workloads: [workload] }));
+  expect(readState).not.toHaveBeenCalled();
+
+  act(() => useWorkbenchStore.getState().toggleQueueDrawer(true));
+  expect(readState).toHaveBeenCalled();
+  expect(container?.querySelector(".workload-title")?.textContent).toBe("build project");
+});
+
+it.each([
+  ["review", "handoff.resumeCheckpoint", "resume"],
+  ["review", "handoff.disarm", "cancel"],
+  ["interrupted", "handoff.dismiss", "ack"],
+] as const)("handles %s with %s for the recorded request", async (status, label, action) => {
+  const rpc = vi.spyOn(client!, "handoffRules").mockResolvedValue([]);
+  useHandoffRules.setState({ rules: { original: { source_id: "original", request_id: "saved", provider: "kimi", status } } });
+  render();
+  const button = [...container!.querySelectorAll("button")].find(el => el.textContent === t(label));
+  expect(button).toBeDefined();
+  await act(async () => { button!.click(); });
+  expect(rpc).toHaveBeenCalledTimes(1);
+  expect(rpc).toHaveBeenCalledWith({ action, source_id: "original", request_id: "saved" });
+  expect(useHandoffRules.getState().rules).toEqual({});
 });
 
 describe("QueueDrawer auto-yield toggle", () => {

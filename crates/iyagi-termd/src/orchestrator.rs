@@ -145,6 +145,11 @@ pub fn launch(state: Arc<DaemonState>, request: LaunchRequest) -> Result<LaunchO
         }
     }
 
+    if request.mode == LaunchMode::Shell && request.profile_id == "iyagi-handoff-claude"
+        && request.claude_provider.is_none() {
+        crate::handoff::check_claude_login(&request, &canonical_cwd)?;
+    }
+
     // Z.ai 라우팅 해석(`claude_provider`). 실패는 workload 행이 생기기 전에
     // reason code로 끝나고, 요청은 절대 바꾸지 않는다 — fingerprint·DB·
     // title에 토큰이 들어갈 길이 없다. 토큰은 아래 env 맵으로만 흐른다.
@@ -160,7 +165,7 @@ pub fn launch(state: Arc<DaemonState>, request: LaunchRequest) -> Result<LaunchO
 
 /// Idempotent replay answer: current state of the existing workload (spec
 /// §4: launch 중복 응답은 동일 workload의 현재 상태).
-fn existing_outcome(
+pub(crate) fn existing_outcome(
     state: &Arc<DaemonState>,
     workload_id: &WorkloadId,
     ws: WorkloadState,
@@ -248,9 +253,16 @@ fn launch_shell(
     }
     // 여기부터 실패하면 감싸면서 발급한 게이트웨이 세션도 거둔다(종료 훅
     // `note_workload_terminal`까지 가지 않는 경로다).
-    if let Err(error) = record_intent(state, request, &request.policy, &workload_id, &session_id) {
-        state.gateway.forget_workload(&workload_id);
-        return Err(error);
+    match record_intent(state, request, &request.policy, &workload_id, &session_id) {
+        Ok(RecordOutcome::Created) => {}
+        Ok(RecordOutcome::Existing { workload_id: existing, state: ws }) => {
+            state.gateway.forget_workload(&workload_id);
+            return existing_outcome(state, &existing, ws);
+        }
+        Err(error) => {
+            state.gateway.forget_workload(&workload_id);
+            return Err(error);
+        }
     }
     let entry = register_workload(
         state,
@@ -1071,6 +1083,15 @@ fn with_iyagi_identity(
 }
 
 fn title_of(request: &LaunchRequest) -> String {
+    if request.mode == LaunchMode::Shell {
+        match request.profile_id.as_str() {
+            "iyagi-handoff-opencode" => return "OpenCode".into(),
+            "iyagi-handoff-kimi" => return "Kimi Code".into(),
+            "iyagi-handoff-codex" => return "Codex".into(),
+            "iyagi-handoff-claude" => return "Claude Code".into(),
+            _ => {}
+        }
+    }
     // The env launcher is transport plumbing, not the user's terminal name.
     let cleanup_args = [
         "-u",
@@ -1195,6 +1216,9 @@ fn register_workload(
         gate_exit_code: Mutex::new(None),
         connection: TerminalConnection::Detached,
         shell_pid: None,
+        kimi_handoff_effort: request.env_overrides.get("KIMI_MODEL_THINKING_EFFORT")
+            .filter(|value| request.profile_id == "iyagi-handoff-kimi" &&
+                matches!(value.as_str(), "low" | "medium" | "high" | "xhigh" | "max")).cloned(),
         agent: None,
         finalized: false,
         // 선택자(비밀 아님)만 남긴다. redactor는 토큰 사본을 쥐므로 곧바로

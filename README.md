@@ -27,11 +27,11 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.23](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.23)** (2026-12-05) —
-Auto input keeps going on its own: Codex turns are seen without hooks, text sent to Codex submits,
-and a rule no longer stops for a half-typed line or an AI hold. macOS only; Windows stays on
+**Latest: [0.1.24](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.24)** (2026-12-06) —
+Terminals can hand their work to another agent, the header shows the git branch, and the mission,
+monitor and settings screens get fixes and additions. macOS only; Windows stays on
 [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20).
-See [what's new](#whats-new-in-0123).
+See [what's new](#whats-new-in-0124).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -44,18 +44,18 @@ See [what's new](#whats-new-in-0123).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.23_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.23/IYAGI.Term_0.1.23_aarch64.dmg) | 18 MB | `3bd645ae60756ec3c5e0660ad79dc4466509d690be8f05e964649cbb0b8f5bcd` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.24_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.24/IYAGI.Term_0.1.24_aarch64.dmg) | 18 MB | `96849bb3dd09544fbe2bf5acd15b259f1d40144ba6eb3898ba341d49dd3e66b5` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.20_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64-setup.exe) | 12 MB | `d6649858489d60737e84c8c1d1548b5a3c1a2c1f8f5a38a4bfee544984235f53` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.20_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64_en-US.msi) | 16 MB | `6addc32eae800ae8eed553fb52dac2b49d7bae39d59273cbfbec49ca74cf99f0` |
 
-Windows installers for 0.1.23 have not been built yet, so the Windows button and rows
+Windows installers for 0.1.24 have not been built yet, so the Windows button and rows
 above point to 0.1.20.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.23_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.24_aarch64.dmg
 ```
 
 ```powershell
@@ -108,6 +108,16 @@ Every version is on the [releases page](https://github.com/sh2orc/iyagi-term/rel
 installer and notes. Until 0.1.2 the DMGs were committed under `releases/`; they now live only
 as release assets.
 </details>
+
+## What's new in 0.1.24
+
+- **Terminal handoff.** A session can be handed to Claude, Codex, OpenCode or Kimi with an excerpt
+  from its journal; automatic handoff can continue a session when its usage limit is reached.
+- **Git branch in the header.** The terminal header shows the current branch.
+- **Palette, search and layouts.** Command palette and search dialogs, and a dialog to move tabs
+  between layouts.
+- **Missions, monitor and settings.** Mission screens, the resource monitor and settings (Shortcuts
+  and Terminal panels) were reworked, and startup shows a loading state while the daemon comes up.
 
 ## What's new in 0.1.23
 
@@ -369,6 +379,10 @@ level, where the work actually runs:
 - Per-pane zoom (`Cmd/Ctrl` `=` `-` `0`), input broadcast to every pane in the tab
   (`Cmd+Shift+B` / `Ctrl+Shift+B`), and search over the scrollback or the whole session journal
   (`Cmd+F` / `Ctrl+Shift+F`)
+- **Continue with another AI** in the pane menu or quota badge opens Codex, Claude Code (including Z.ai), OpenCode, or Kimi Code in the same directory with recent terminal output. The new agent can read earlier journal records on demand. Choose a model and reasoning effort for each provider under Settings → Integrations or when switching. Reserve a one-time switch and choose **Keep terminals and quit** on quit. The daemon checks the original conversation, idle state, child processes and destination quota before launching. Reopening the app shows the result. OpenCode can use the quota of a matching ChatGPT login with an explicit `openai/…` model. Kimi Code checks the managed CLI login. Other routes with unknown quota can be selected manually.
+- On macOS, **Settings → General → Start the daemon at macOS login** registers a per-user LaunchAgent for the next login. It starts the daemon without opening a window, so reserved handoffs can resume before you open the app. Disabling it keeps current terminals running. If macOS blocks the login item, allow background activity in System Settings → General → Login Items.
+- After the daemon and source CLI exit or the machine reboots, the next daemon startup recovers the reservation. A recorded limit authorizes delivery from the verified source journal. To continue automatically even if the source exits before a limit is observed, enable that option when scheduling. Otherwise, choose whether to continue or cancel in the queue. Delivery ends at the last verified source record. If the target CLI may already have started, its terminal remains available for inspection in the queue.
+- Kimi receives the task with `--prompt`. Its handoff dialog provides the `config.toml` hook entries for detecting limits and recording conversation IDs. A recorded conversation reopens interactively with `kimi --session <id>`.
 - Command palette (`Cmd/Ctrl+Shift+P`), rebindable shortcuts, and a macOS menu bar that exposes
   every feature with live check marks and your shortcut overrides
 - Right-click menu for links, clipboard, find, font size, split, broadcast, moving panes,
@@ -381,8 +395,8 @@ level, where the work actually runs:
 - **Auto input.** Types text and presses Enter in chosen terminals (or all of them) when an AI
   CLI finishes its response, on an interval, after output has been quiet for a while, or when a
   phrase appears — to send `continue` to an AI CLI that has no loop of its own, or to repeat a
-  command. “When a response finishes” uses Claude Code's own session status and OpenCode's
-  injected plugin as they are; Codex needs its hook applied in Settings › Integrations. It
+  command. “When a response finishes” uses Claude Code's session status, the Codex session log
+  (daemon 0.1.23 and later), or the OpenCode plugin's completion signal. It
   holds and tells you instead of sending while the AI CLI waits for your answer, a permission
   request is pending (hooks) or an approval or selection menu or a password prompt is on
   screen; a half-typed line left in the input is cleared before sending; it waits while you type
@@ -395,8 +409,9 @@ level, where the work actually runs:
   API (address, model and key — OpenAI, OpenRouter, Ollama, LM Studio and the like), and each
   send passes the goal and the terminal's recent output (up to about 12,000 characters) to that
   API and types the instruction it returns; values in that output that look like keys, tokens or
-  passwords are masked before it is sent. When the AI answers that the goal is met, that
-  terminal is done. It never pauses to wait for you: when the agent asks something, lacks a key
+  passwords are masked before it is sent. By default, the rule ends for that terminal when the AI reports completion.
+  Select **Continue without a send limit** to keep sending instructions after completion until
+  you pause the rule or a configured stop condition is reached. It never pauses to wait for you: when the agent asks something, lacks a key
   or faces a risky step, the AI decides (the safest way that still moves toward the goal) and
   keeps it going. Brief API failures (a dropped connection, a 5xx, a
   rate limit) are retried, waiting as long as the API asks; when the API rejects the key or the
@@ -630,7 +645,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.23** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.24** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

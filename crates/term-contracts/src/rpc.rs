@@ -307,6 +307,8 @@ pub mod methods {
     pub const AGENT_SESSION_REPORT: &str = "agent_session.report";
     pub const AGENT_SESSION_LIST: &str = "agent_session.list";
     pub const AGENT_SESSION_FORGET: &str = "agent_session.forget";
+    pub const SESSION_HANDOFF_RULES: &str = "session.handoff_rules";
+    pub const SESSION_HANDOFF: &str = "session.handoff";
     pub const SESSION_SEARCH: &str = "session.search";
     pub const SCHEDULE_CREATE: &str = "schedule.create";
     pub const SCHEDULE_LIST: &str = "schedule.list";

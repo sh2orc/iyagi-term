@@ -389,6 +389,11 @@ pub async fn refresh(data_dir: &Path) -> ProviderUsage {
     remember(usage)
 }
 
+pub(crate) async fn handoff_usage() -> ProviderUsage {
+    let login = kimi_code_home().map_or(CliLogin::Missing, |home| read_cli_login(&home, unix_now()));
+    read_usage(login, Ok(None), None).await
+}
+
 async fn read_usage(
     login: CliLogin,
     key: Result<Option<Zeroizing<String>>, &'static str>,
@@ -425,7 +430,8 @@ async fn read_usage(
         }
         for region in regions {
             match fetch(region.usage_url(), &key).await {
-                Ok(usage) => {
+                Ok(mut usage) => {
+                    usage.reason_code = Some("kimi_dashboard_key");
                     set_key_region(Some(region));
                     return usage;
                 }
@@ -1296,7 +1302,7 @@ base_url = "https://example.invalid"
         let missing = read_usage(CliLogin::Missing, Ok(None), None).await;
         assert_eq!(missing.status, "notConfigured");
         assert_eq!(missing.reason_code, Some("not_configured"));
-        let now = 1_800_000_000;
+        let now = unix_now();
         let home = cli_home(
             CLI_CONFIG,
             Some(json!({"access_token":"tok","refresh_token":"","expires_at":now - 10})),

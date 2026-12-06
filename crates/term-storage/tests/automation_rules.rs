@@ -85,6 +85,7 @@ fn update_overwrites_and_delete_reports_presence() {
     r.spec.text = String::new();
     r.spec.writer = Some(AutomationWriter {
         goal: "CSV 가져오기를 끝까지 만든다".into(),
+        continuous: Some(true),
     });
     assert!(storage.update_automation_rule(r.clone()).unwrap());
     assert_eq!(storage.list_automation_rules().unwrap(), vec![r.clone()]);

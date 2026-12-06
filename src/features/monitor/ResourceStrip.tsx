@@ -15,11 +15,12 @@ import {
   displayMetric,
   formatCoreNumber,
   formatGiB,
+  metricNumber,
   parseU64,
   pressureText,
   UNAVAILABLE,
 } from "./format";
-import { safeAvailableBytes } from "./headroom";
+import { safeAvailableBytes, usedPhysicalMemory } from "./headroom";
 import { RESOURCE_STRIP_PX } from "../terminal/splitTree";
 import { SubscriptionUsageIndicator } from "../subscriptions/SubscriptionUsageIndicator";
 import { useTerminalActivity } from "../terminal/activity";
@@ -126,12 +127,8 @@ interface StripSegment {
 function buildSegments(host: HostSample, t: TFunc, yielded = 0): StripSegment[] {
   const cpu = displayMetric(host.cpu_cores_used, (v) => formatCoreNumber(v));
   const total = metricNumber(host.physical_total_bytes);
-  const available = metricNumber(host.physical_available_bytes);
-  // Prefer the OS's own "used" (app + wired + compressed, ~Activity Monitor).
-  // Fall back to total - available for daemons that don't report it; the two
-  // differ on macOS, where total - available counts reclaimable cache as free.
-  const usedReported = host.physical_used_bytes ? metricNumber(host.physical_used_bytes) : null;
-  const ramUsed = usedReported ?? (total !== null && available !== null ? total - available : null);
+  const ramUsed = usedPhysicalMemory(host);
+  const ram = displayMetric(ramUsed, formatGiB);
 
   const net = host.interfaces.find((i) => !i.is_loopback) ?? null;
   const absent = absentMetric<number>(t("monitor.strip.noNetInterface"));
@@ -156,10 +153,10 @@ function buildSegments(host: HostSample, t: TFunc, yielded = 0): StripSegment[] 
     },
     {
       label: "RAM",
-      text: `${ramUsed !== null ? formatGiB(ramUsed) : UNAVAILABLE} / ${formatGiB(total)}`,
+      text: `${ram.text} / ${formatGiB(total)}`,
       extra: t("monitor.strip.pressure", { level: pressureText(host.pressure) }),
-      title: host.physical_available_bytes.reason ?? t("monitor.strip.ramBasis", { source: (host.physical_used_bytes ?? host.physical_available_bytes).source }),
-      utilization: usageRatio(ramUsed, total),
+      title: ram.unavailableReason ?? t("monitor.strip.ramBasis", { source: ram.source }),
+      utilization: usageRatio(ramUsed.value, total),
     },
     {
       // HostSample 계약에 호스트 단위 디스크 속도가 없다 — "—"와 이유 tooltip.
@@ -180,12 +177,6 @@ function buildSegments(host: HostSample, t: TFunc, yielded = 0): StripSegment[] 
       ? `${t(segment.label === "Disk" ? "monitor.strip.diskUtilization" : "monitor.strip.utilization", { percent: Math.round(segment.utilization * 1000) / 10 })} · ${segment.title}`
       : segment.title,
   }));
-}
-
-function metricNumber(metric: Metric<string> | Metric<number>): number | null {
-  if (metric.quality === "unavailable" || metric.value === null) return null;
-  const value = typeof metric.value === "string" ? parseU64(metric.value) : metric.value;
-  return value !== null && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 function usageRatio(used: number | null, total: number | null): number | null {

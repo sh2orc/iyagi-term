@@ -76,6 +76,8 @@ pub enum AgentSessionEvent {
     Prompt,
     /// 응답 종료(`Stop`) — 살아 있음 신호.
     Stop,
+    /// Provider explicitly reported a subscription allowance was exhausted.
+    Quota,
     /// 세션 종료(`SessionEnd`).
     End,
 }
@@ -84,7 +86,7 @@ pub enum AgentSessionEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AgentSessionReport {
-    /// 서명 테이블의 에이전트 id("claude" | "codex" | "opencode").
+    /// 서명 테이블의 에이전트 id("claude" | "codex" | "opencode" | "kimi").
     pub agent: String,
     /// 에이전트 자체 세션(스레드) id.
     pub session_id: String,

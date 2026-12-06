@@ -137,6 +137,18 @@ pub async fn refresh(
     vec![codex, claude, zai, kimi]
 }
 
+/// A background handoff checks only the selected CLI account. Never use a
+/// separately configured dashboard key as proof of the Kimi CLI's allowance.
+pub async fn handoff_usage(provider: &str, hook_dir: &Path, root: &Path) -> Option<ProviderUsage> {
+    Some(match provider {
+        "codex" | "opencode" => read_codex(true).await,
+        "claude" => read_claude(hook_dir, true).await,
+        "zai" => read_zai(root).await,
+        "kimi" => crate::kimi::handoff_usage().await,
+        _ => return None,
+    })
+}
+
 /// 공급자 탐침 결과 캐시 한 칸: (관측 시각, 결과). 탐침하는 동안 잠금을
 /// 쥐어 동시 호출(상태 바 폴링·팝오버·창 복귀)이 탐침 하나를 나눈다.
 type ProbeSlot<T> = tokio::sync::Mutex<Option<(Instant, T)>>;
@@ -356,12 +368,12 @@ fn parse_codex(response: &Value, account_plan: Option<&str>) -> Option<ProviderU
         .and_then(Value::as_object)
         .filter(|map| !map.is_empty())
     {
-        snapshots.extend(map.values());
+        snapshots.extend(map.iter().map(|(id, value)| (Some(id.as_str()), value)));
     } else if let Some(snapshot) = result.get("rateLimits") {
-        snapshots.push(snapshot);
+        snapshots.push((snapshot.get("limitId").and_then(Value::as_str), snapshot));
     }
     let mut windows = Vec::new();
-    for (snapshot_index, snapshot) in snapshots.into_iter().enumerate() {
+    for (snapshot_index, (id, snapshot)) in snapshots.into_iter().enumerate() {
         let limit_name = snapshot.get("limitName").and_then(Value::as_str);
         for (lane, key) in [("primary", "primary"), ("secondary", "secondary")] {
             let Some(window) = snapshot.get(key) else {
@@ -377,7 +389,10 @@ fn parse_codex(response: &Value, account_plan: Option<&str>) -> Option<ProviderU
                 _ => base,
             };
             windows.push(make_window(
-                format!("{snapshot_index}-{lane}"),
+                match id {
+                    Some(scope) if scope != "codex" => format!("model-scoped:{scope}-{lane}"),
+                    _ => format!("{snapshot_index}-{lane}"),
+                },
                 label,
                 used,
                 duration,
@@ -1030,6 +1045,16 @@ mod tests {
         let parsed = parse_codex(&value, None).unwrap();
         assert_eq!(parsed.windows[0].label, "5h");
         assert_eq!(parsed.windows[1].remaining_percent, 40.0);
+    }
+
+    #[test]
+    fn codex_model_quota_does_not_replace_the_account_window() {
+        let rate = |used: u8| json!({"primary":{"usedPercent":used,"windowDurationMins":300}});
+        let value = json!({"result":{"rateLimitsByLimitId":{"codex":rate(20),"codex-spark":rate(100)}}});
+        let usage = parse_codex(&value, None).unwrap();
+        assert_eq!(usage.windows.len(), 2);
+        assert!(usage.windows.iter().any(|w| !w.id.starts_with("model-scoped:") && w.remaining_percent == 80.0));
+        assert!(usage.windows.iter().any(|w| w.id == "model-scoped:codex-spark-primary" && w.remaining_percent == 0.0));
     }
 
     #[test]

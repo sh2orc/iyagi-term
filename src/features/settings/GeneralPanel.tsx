@@ -10,14 +10,16 @@ import type { DaemonClient } from "../daemon/client";
 import { useI18n, useI18nStore, type Language } from "../../i18n";
 import { usePreferences, type ThemePreference } from "../../store/preferences";
 import { SettingRow, SettingSelect } from "./controls";
+import { LoginAgentRow } from "./LoginAgentRow";
+import type { Platform } from "../terminal/shortcuts";
 import { DaemonRestartRow } from "./DaemonRestartRow";
 import { itemsInGroup } from "./schema";
 
-const [languageItem, themeItem, daemonRestartItem] = itemsInGroup("general");
+const [languageItem, themeItem, daemonRestartItem, loginAgentItem] = itemsInGroup("general");
 
 type LanguageChoice = "auto" | Language;
 
-export function GeneralPanel({ client }: { client?: DaemonClient }): JSX.Element {
+export function GeneralPanel({ client, platform }: { client?: DaemonClient; platform?: Platform }): JSX.Element {
   const { t, language } = useI18n();
   const stored = useI18nStore((s) => s.language);
   const setLanguage = useI18nStore((s) => s.setLanguage);
@@ -64,6 +66,7 @@ export function GeneralPanel({ client }: { client?: DaemonClient }): JSX.Element
       </SettingRow>
 
       {client?.restartDaemon ? <DaemonRestartRow item={daemonRestartItem} client={client} /> : null}
+      {platform === "darwin" && client?.loginAgent ? <LoginAgentRow item={loginAgentItem} client={client} /> : null}
     </>
   );
 }

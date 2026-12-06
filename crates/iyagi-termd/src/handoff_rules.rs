@@ -1,0 +1,1235 @@
+//! One-shot terminal handoffs belong to the daemon. Store only the launch settings
+//! and reader instructions. Read the excerpt from the source journal at firing time.
+use crate::{orchestrator, scheduled_commands::wall_now_ms, state::DaemonState};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
+use term_contracts::{
+    error::ErrorCode,
+    ids::{ProcessIdentity, RequestId, SessionId, WorkloadId},
+    launch::{launch_fingerprint, LaunchMode, LaunchRequest, LaunchValidation},
+    snapshot::AgentUsageLimits,
+    RpcError, U64String,
+};
+use term_storage::RequestResolution;
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Reservation {
+    source_id: SessionId,
+    pid: u32,
+    agent: String,
+    conversation: Option<String>,
+    after_seq: U64String,
+    #[serde(default)]
+    resume_on_exit: bool,
+    provider: String,
+    model: String,
+    request: LaunchRequest,
+    prompt_header: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "status", rename_all = "lowercase")]
+enum Status {
+    Armed,
+    Review,
+    Launching {
+        fingerprint: String,
+    },
+    Interrupted {
+        session_id: SessionId,
+        workload_id: WorkloadId,
+    },
+    Completed {
+        session_id: SessionId,
+        workload_id: WorkloadId,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+// Only journal coordinates and process identities cross a reboot. Never store
+// CLI output or reuse a PID to reopen a source process.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+struct Checkpoint {
+    through: u64,
+    #[serde(default)]
+    conversation: Option<String>,
+    workload: WorkloadId,
+    directory: String,
+    quota: bool,
+    children: Option<Vec<ProcessIdentity>>,
+    #[serde(default)]
+    shell: Option<ProcessIdentity>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Rule {
+    reservation: Reservation,
+    identity: ProcessIdentity,
+    #[serde(default)]
+    checkpoint: Option<Checkpoint>,
+    #[serde(default)]
+    attempt_id: Option<RequestId>,
+    state: Status,
+}
+
+type Rules = HashMap<SessionId, Rule>;
+pub(crate) struct Store {
+    path: PathBuf,
+    rules: Option<Rules>,
+}
+
+fn invalid(message: &str) -> RpcError {
+    RpcError::new(ErrorCode::InvalidState, message)
+}
+fn storage_error() -> RpcError {
+    invalid("handoff reservation storage unavailable")
+}
+
+impl Store {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            path: root.join("data/handoff-rules.json"),
+            rules: None,
+        }
+    }
+
+    pub fn has_pending(&mut self) -> bool {
+        self.load().is_ok_and(|rules| {
+            rules
+                .values()
+                .any(|r| matches!(r.state, Status::Armed | Status::Launching { .. }))
+        })
+    }
+
+    fn load(&mut self) -> Result<&Rules, RpcError> {
+        if self.rules.is_none() {
+            self.rules = Some(match fs::read(&self.path) {
+                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| storage_error())?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Rules::new(),
+                Err(_) => return Err(storage_error()),
+            });
+        }
+        Ok(self.rules.as_ref().unwrap())
+    }
+
+    fn save(&mut self, rules: Rules) -> Result<(), RpcError> {
+        let bytes = serde_json::to_vec(&rules).map_err(|_| storage_error())?;
+        crate::paths::atomic_write(&self.path, &bytes).map_err(|_| storage_error())?;
+        // A power failure must not roll back an acknowledged cancel or claim.
+        #[cfg(unix)]
+        if fs::File::open(self.path.parent().unwrap())
+            .and_then(|dir| dir.sync_all())
+            .is_err()
+        {
+            self.rules = None;
+            return Err(storage_error());
+        }
+        self.rules = Some(rules);
+        Ok(())
+    }
+}
+
+fn bounded_file(path: PathBuf) -> Option<String> {
+    use io::Read;
+    let mut bytes = String::new();
+    fs::File::open(path)
+        .ok()?
+        .take(512 * 1024 + 1)
+        .read_to_string(&mut bytes)
+        .ok()?;
+    (bytes.len() <= 512 * 1024).then_some(bytes)
+}
+
+#[derive(Default, Serialize)]
+struct Routes {
+    opencode_openai: bool,
+    kimi_models: Vec<String>,
+    kimi_catalog: Vec<String>,
+}
+
+fn matching_accounts(open: &Value, codex: &Value) -> bool {
+    open["openai"]["type"] == "oauth"
+        && open["openai"]["accountId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .is_some_and(|id| codex["tokens"]["account_id"].as_str() == Some(id))
+}
+
+fn routes() -> Routes {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|p| PathBuf::from(p).join(".local/share"))
+        });
+    let open = std::env::var("OPENCODE_AUTH_CONTENT")
+        .ok()
+        .or_else(|| bounded_file(data?.join("opencode/auth.json")));
+    let codex =
+        crate::agent_session::codex_home().and_then(|dir| bounded_file(dir.join("auth.json")));
+    let json = |s: Option<String>| {
+        s.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .unwrap_or_default()
+    };
+    let opencode_openai = matching_accounts(&json(open), &json(codex));
+    let config = crate::agent_session::kimi_code_home()
+        .and_then(|dir| bounded_file(dir.join("config.toml")))
+        .and_then(|s| toml::from_str::<toml::Table>(&s).ok());
+    let mut kimi_models = vec![];
+    let mut kimi_catalog = vec![];
+    if let Some(config) = config {
+        let default = config.get("default_model").and_then(|v| v.as_str());
+        if let Some(models) = config.get("models").and_then(|v| v.as_table()) {
+            for (alias, entry) in models {
+                if alias.len() > 128 || kimi_catalog.len() >= 128 {
+                    continue;
+                }
+                kimi_catalog.push(alias.clone());
+                if entry.get("provider").and_then(|v| v.as_str()) == Some("managed:kimi-code") {
+                    kimi_models.push(alias.clone());
+                    if Some(alias.as_str()) == default
+                        && std::env::var_os("KIMI_MODEL_NAME").is_none()
+                    {
+                        kimi_models.push(String::new());
+                    }
+                }
+            }
+        }
+    }
+    Routes {
+        opencode_openai,
+        kimi_models,
+        kimi_catalog,
+    }
+}
+
+fn verified_route(provider: &str, model: &str) -> bool {
+    match provider {
+        "opencode" => model.starts_with("openai/") && routes().opencode_openai,
+        "kimi" => routes().kimi_models.iter().any(|alias| alias == model),
+        "codex" | "claude" | "zai" => true,
+        _ => false,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+enum Action {
+    Routes,
+    List,
+    Arm(Reservation),
+    Resume {
+        source_id: SessionId,
+        request_id: RequestId,
+    },
+    Cancel {
+        source_id: SessionId,
+        request_id: RequestId,
+    },
+    Ack {
+        source_id: SessionId,
+        request_id: RequestId,
+    },
+    Clear {
+        source_id: SessionId,
+        after_seq: U64String,
+    },
+}
+
+fn report(rules: &Rules) -> Value {
+    Value::Array(rules.values().map(|rule| {
+        let r = &rule.reservation;
+        let mut row = json!({"source_id":r.source_id,"request_id":r.request.request_id,"provider":r.provider,"cwd":r.request.cwd});
+        match &rule.state {
+            Status::Review => row["status"] = json!("review"),
+            Status::Armed => row["status"] = json!("armed"),
+            Status::Launching { .. } => row["status"] = json!("launching"),
+            Status::Failed { error } => { row["status"] = json!("failed"); row["error"] = json!(error); }
+            Status::Interrupted { session_id, workload_id } => {
+                row["status"] = json!("interrupted");
+                row["session_id"] = json!(session_id); row["workload_id"] = json!(workload_id);
+            }
+            Status::Completed { session_id, workload_id } => {
+                row["status"] = json!("completed"); row["session_id"] = json!(session_id); row["workload_id"] = json!(workload_id);
+            }
+        }
+        row
+    }).collect())
+}
+
+pub(crate) fn rpc(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let action: Action = serde_json::from_value(params)
+        .map_err(|_| RpcError::new(ErrorCode::InvalidArgument, "invalid handoff action"))?;
+    if matches!(action, Action::Routes) {
+        return Ok(json!(routes()));
+    }
+    let mut store = state.handoffs.lock().unwrap_or_else(|p| p.into_inner());
+    let rules = store.load()?;
+    if matches!(action, Action::List) {
+        return Ok(report(rules));
+    }
+    let mut rules = rules.clone();
+    let cancel_action = matches!(action, Action::Cancel { .. });
+    match action {
+        Action::Arm(r) => {
+            if let Some(current) = rules.get(&r.source_id) {
+                if current.reservation.request.request_id == r.request.request_id {
+                    return Ok(report(&rules));
+                }
+                return Err(invalid("source already has a handoff"));
+            }
+            let kind = if r.provider == "zai" {
+                "claude"
+            } else {
+                &r.provider
+            };
+            if !matches!(r.agent.as_str(), "claude" | "codex" | "opencode" | "kimi")
+                || kind == r.agent
+                || r.request.mode != LaunchMode::Shell
+                || r.request.validate() != LaunchValidation::Valid
+                || r.request.profile_id != format!("iyagi-handoff-{kind}")
+                || r.request.claude_provider.is_some() != (r.provider == "zai")
+                || r.prompt_header.len() > 8192
+                || !r.request.env_overrides.iter().all(|(k, v)| {
+                    kind == "kimi" && k == "KIMI_MODEL_THINKING_EFFORT" && v.len() <= 32
+                })
+                || crate::agent_watch::detect_agent_in_command(&r.request.program, &r.request.argv)
+                    != Some(kind)
+                || !verified_route(&r.provider, &r.model)
+            {
+                return Err(invalid("unsupported handoff route"));
+            }
+            // A reservation checks quota for the model it will actually launch.
+            let mut models = r
+                .request
+                .argv
+                .windows(2)
+                .filter(|pair| pair[0] == "--model")
+                .map(|pair| pair[1].as_str());
+            let expected = if r.model.is_empty() {
+                None
+            } else if r.provider == "zai" {
+                Some("sonnet")
+            } else {
+                Some(r.model.as_str())
+            };
+            if models.next() != expected || models.next().is_some() {
+                return Err(invalid("handoff model does not match launch settings"));
+            }
+            let identity = term_platform::identity::process_identity(r.pid)
+                .ok_or_else(|| invalid("source process ended"))?;
+            let mut rule = Rule {
+                attempt_id: None,
+                checkpoint: None,
+                reservation: r,
+                identity,
+                state: Status::Armed,
+            };
+            let entry = state
+                .session(&rule.reservation.source_id)
+                .and_then(|s| state.workload_entry(&s.workload_id));
+            if !entry.is_some_and(|e| {
+                e.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .agent
+                    .as_ref()
+                    .is_some_and(|a| {
+                        a.pid == rule.identity.pid
+                            && a.agent == rule.reservation.agent
+                            && (rule.reservation.conversation.is_none()
+                                || a.session_id == rule.reservation.conversation)
+                    })
+            }) {
+                return Err(invalid("source agent changed"));
+            }
+            source_ready(state, &rule)?;
+            rule.checkpoint = Some(
+                observe_source(state, &rule)?
+                    .ok_or_else(|| invalid("cannot verify source for recovery"))?,
+            );
+            rules.insert(rule.reservation.source_id.clone(), rule);
+        }
+        Action::Resume {
+            source_id,
+            request_id,
+        } => {
+            let rule = rules
+                .get_mut(&source_id)
+                .ok_or_else(|| invalid("handoff changed"))?;
+            if rule.reservation.request.request_id != request_id {
+                return Err(invalid("handoff changed"));
+            }
+            if rule.state == Status::Review {
+                rule.reservation.resume_on_exit = true;
+                rule.state = Status::Armed;
+            } else if !rule.reservation.resume_on_exit {
+                return Err(invalid("handoff changed"));
+            }
+        }
+        Action::Cancel {
+            source_id,
+            request_id,
+        }
+        | Action::Ack {
+            source_id,
+            request_id,
+        } => {
+            if let Some(rule) = rules.get(&source_id) {
+                let allowed = match &rule.state {
+                    Status::Armed | Status::Review => cancel_action,
+                    Status::Failed { .. }
+                    | Status::Completed { .. }
+                    | Status::Interrupted { .. } => !cancel_action,
+                    Status::Launching { .. } => false,
+                };
+                if rule.reservation.request.request_id != request_id || !allowed {
+                    return Err(invalid("handoff changed"));
+                }
+                rules.remove(&source_id);
+            } else if cancel_action {
+                return Err(invalid("handoff already finished or cancelled"));
+            } else {
+                return Ok(report(&rules));
+            }
+        }
+        Action::Clear {
+            source_id,
+            after_seq,
+        } => {
+            let Some(rule) = rules.get_mut(&source_id) else {
+                return Ok(report(&rules));
+            };
+            if !matches!(rule.state, Status::Armed | Status::Review)
+                || rule.reservation.after_seq >= after_seq
+            {
+                return Ok(report(&rules));
+            }
+            rule.reservation.after_seq = after_seq;
+        }
+        _ => unreachable!(),
+    }
+    store.save(rules)?;
+    Ok(report(store.load()?))
+}
+
+fn exhausted(limits: AgentUsageLimits, now: u64) -> bool {
+    [limits.five_hour, limits.seven_day, limits.provider_window]
+        .into_iter()
+        .flatten()
+        .any(|w| {
+            w.used_percent >= 100
+                && w.resets_at_unix_ms.map_or(
+                    now.saturating_sub(limits.observed_at_unix_ms) < 300_000,
+                    |reset| reset > now,
+                )
+        })
+}
+
+fn source_ready(state: &DaemonState, rule: &Rule) -> Result<bool, RpcError> {
+    let r = &rule.reservation;
+    let Some(session) = state.session(&r.source_id) else {
+        return Ok(false);
+    };
+    if session.actor_finalized.load(Ordering::Acquire)
+        || term_platform::identity::process_identity(r.pid).as_ref() != Some(&rule.identity)
+    {
+        return Ok(false);
+    }
+    if state.guard_view(&session.workload_id).0.is_suspended() {
+        return Ok(false);
+    }
+    let entry = state
+        .workload_entry(&session.workload_id)
+        .ok_or_else(|| invalid("source workload ended"))?;
+    let entry = entry.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(agent) = &entry.agent else {
+        return Ok(false);
+    };
+    let conversation = r
+        .conversation
+        .as_ref()
+        .or_else(|| rule.checkpoint.as_ref()?.conversation.as_ref());
+    if agent.pid != r.pid
+        || agent.agent != r.agent
+        || conversation
+            .zip(agent.session_id.as_ref())
+            .is_some_and(|(a, b)| a != b)
+    {
+        return Err(invalid("source conversation changed"));
+    }
+    Ok(
+        (conversation.is_none() || agent.session_id.as_ref() == conversation)
+            && agent.session_status.as_deref() == Some("idle")
+            && agent
+                .usage_limits
+                .is_some_and(|limits| exhausted(limits, wall_now_ms())),
+    )
+}
+
+fn directory_id(path: &str) -> Option<String> {
+    let metadata = fs::metadata(path).ok().filter(|m| m.is_dir())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("{}:{}", metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let created = metadata
+            .created()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(format!(
+            "{}:{}",
+            created.as_nanos(),
+            fs::canonicalize(path).ok()?.display()
+        ))
+    }
+}
+
+fn observe_source(state: &DaemonState, rule: &Rule) -> Result<Option<Checkpoint>, RpcError> {
+    let r = &rule.reservation;
+    let Some(session) = state.session(&r.source_id) else {
+        return Ok(None);
+    };
+    if session.actor_finalized.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let Some(entry) = state.workload_entry(&session.workload_id) else {
+        return Ok(None);
+    };
+    let through = session.last_seq.load(Ordering::Acquire);
+    let (quota, conversation) = {
+        let guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(agent) = &guard.agent else {
+            return Ok(None);
+        };
+        if agent.pid != r.pid || agent.agent != r.agent {
+            return Ok(None);
+        }
+        if let Some(expected) = r
+            .conversation
+            .as_ref()
+            .or_else(|| rule.checkpoint.as_ref()?.conversation.as_ref())
+        {
+            let Some(current) = &agent.session_id else {
+                return Ok(None);
+            };
+            if current != expected {
+                return Err(invalid("source conversation changed"));
+            }
+        }
+        (
+            agent.session_status.as_deref() == Some("idle")
+                && agent
+                    .usage_limits
+                    .is_some_and(|l| exhausted(l, wall_now_ms())),
+            agent.session_id.clone(),
+        )
+    };
+    if term_platform::identity::process_identity(r.pid).as_ref() != Some(&rule.identity) {
+        return Ok(None);
+    }
+    let Some(cwd) = term_platform::proc_scan::process_cwd(r.pid) else {
+        return Ok(None);
+    };
+    if cwd != r.request.cwd {
+        return Err(invalid("source directory changed"));
+    }
+    let directory = directory_id(&cwd).ok_or_else(|| invalid("source directory unavailable"))?;
+    if rule
+        .checkpoint
+        .as_ref()
+        .is_some_and(|cp| cp.directory != directory)
+    {
+        return Err(invalid("source directory changed"));
+    }
+    let children = term_platform::proc_scan::scan_tree_identities(&[r.pid], Duration::ZERO)
+        .remove(&r.pid)
+        .filter(|tree| tree.len() <= 128 && tree.contains(&rule.identity))
+        .map(|mut tree| {
+            tree.retain(|id| id != &rule.identity);
+            tree.sort_by_key(|id| id.pid);
+            tree
+        });
+    if rule
+        .checkpoint
+        .as_ref()
+        .is_none_or(|old| old.through < through)
+    {
+        let writer = session
+            .journal_inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(writer) = writer {
+            writer
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .sync_handoff_checkpoint()
+                .map_err(|_| storage_error())?;
+        }
+    }
+    Ok(Some(Checkpoint {
+        through,
+        conversation,
+        workload: session.workload_id.clone(),
+        shell: state
+            .shell_identity(&session.workload_id)
+            .filter(|root| root != &rule.identity),
+        directory,
+        quota,
+        children,
+    }))
+}
+
+// Called after releasing the workload lock, including before a quota hook
+// is acknowledged. A later prompt supersedes its earlier limit observation.
+pub(crate) fn observe(state: &DaemonState, session: &SessionId) -> Result<(), RpcError> {
+    let mut store = state.handoffs.lock().unwrap_or_else(|p| p.into_inner());
+    let rules = store.load()?;
+    let Some(rule) = rules.get(session).filter(|r| r.state == Status::Armed) else {
+        return Ok(());
+    };
+    let update = observe_source(state, rule);
+    if update.as_ref().err() == Some(&storage_error()) {
+        return Err(storage_error());
+    }
+    let mut rules = match &update {
+        Ok(None) => return Ok(()),
+        Ok(point) if point == &rule.checkpoint => return Ok(()),
+        _ => rules.clone(),
+    };
+    let rule = rules.get_mut(session).unwrap();
+    match update {
+        Ok(point) => rule.checkpoint = point,
+        Err(e) => rule.state = Status::Failed { error: e.message },
+    }
+    store.save(rules)
+}
+
+fn still_present(identity: &ProcessIdentity) -> bool {
+    if term_platform::identity::boot_id_reliable()
+        && term_platform::identity::boot_id() != identity.boot_id
+    {
+        return false;
+    }
+    match term_platform::identity::process_identity(identity.pid) {
+        Some(current) => current == *identity,
+        None => term_platform::proc_scan::process_exists(identity.pid),
+    }
+}
+
+// Only the old source's journal range can be handed over, even if the
+// enclosing shell has since printed other commands or started another CLI.
+fn recovery_context(state: &Arc<DaemonState>, rule: &Rule) -> Result<Option<Value>, RpcError> {
+    let r = &rule.reservation;
+    let cp = rule
+        .checkpoint
+        .as_ref()
+        .ok_or_else(|| invalid("no verified source checkpoint"))?;
+    if directory_id(&r.request.cwd).as_ref() != Some(&cp.directory) {
+        return Err(invalid("source directory moved or replaced"));
+    }
+    if still_present(&rule.identity) || state.reconciliation_required.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let new_boot = term_platform::identity::boot_id_reliable()
+        && term_platform::identity::boot_id() != rule.identity.boot_id;
+    if !new_boot {
+        let children = cp
+            .children
+            .as_ref()
+            .ok_or_else(|| invalid("source children could not be verified"))?;
+        if children.iter().any(still_present) {
+            return Ok(None);
+        }
+        if let Some(root) = cp.shell.as_ref().filter(|id| still_present(id)) {
+            let tree = term_platform::proc_scan::scan_tree_identities(&[root.pid], Duration::ZERO);
+            if !tree
+                .get(&root.pid)
+                .is_some_and(|ids| ids.as_slice() == std::slice::from_ref(root))
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let session = crate::session_recovery::load(state, &r.source_id)?;
+    if session.workload_id != cp.workload {
+        return Err(invalid("source workload changed"));
+    }
+    // An operator may already have reopened this conversation elsewhere.
+    let entries: Vec<_> = state
+        .workloads
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for entry in entries {
+        let entry = entry.lock().unwrap_or_else(|p| p.into_inner());
+        if !entry.state.is_terminal()
+            && entry.agent.as_ref().is_some_and(|a| {
+                (a.pid != r.pid || entry.workload_id != cp.workload)
+                    && (entry.workload_id == cp.workload
+                        || (cp.conversation.is_some()
+                            && a.agent == r.agent
+                            && a.session_id == cp.conversation))
+            })
+        {
+            return Ok(None);
+        }
+    }
+    let first = session
+        .journal_segments
+        .snapshot()
+        .first_seq
+        .max(r.after_seq.get().saturating_add(1));
+    let through = session.last_seq.load(Ordering::Acquire).min(cp.through);
+    let from = first.max(through.saturating_sub(127));
+    if first > through {
+        return Err(invalid("no retained output in source checkpoint"));
+    }
+    let page = crate::handoff::read_page(&session.journal_path, from, through)?;
+    if page.trim().is_empty() {
+        return Err(invalid("source checkpoint has no output"));
+    }
+    Ok(Some(
+        json!({"first_seq": first.to_string(), "last_seq": through.to_string(), "recent": crate::automation::screen_digest(&page, 3500)}),
+    ))
+}
+
+fn available(
+    usage: &term_integrations::subscriptions::ProviderUsage,
+    model: &str,
+    now: u64,
+) -> bool {
+    if usage.status != "ready"
+        || !usage
+            .observed_at
+            .is_some_and(|at| now.saturating_sub(at) <= 300)
+    {
+        return false;
+    }
+    let model = model
+        .strip_prefix("openai/")
+        .unwrap_or(model)
+        .split('[')
+        .next()
+        .unwrap_or("")
+        .to_lowercase()
+        .replace('_', "-");
+    let mut account = false;
+    for w in &usage.windows {
+        if let Some(bucket) = w.id.strip_prefix("model-scoped:") {
+            let bucket = bucket
+                .trim_end_matches("-primary")
+                .trim_end_matches("-secondary")
+                .to_lowercase()
+                .replace('_', "-");
+            if bucket.is_empty() || !format!("-{model}-").contains(&format!("-{bucket}-")) {
+                continue;
+            }
+        } else if usage.provider == "zai" && !w.id.starts_with("tokens_limit") {
+            continue;
+        } else {
+            account = true;
+        }
+        if w.remaining_percent <= 0.0 || w.resets_at.is_some_and(|at| at <= now) {
+            return false;
+        }
+    }
+    account
+}
+
+// Compare-and-set protects against cancellation, a clear, and replacement
+// during a slow quota probe. The fingerprint is durable before starting the CLI.
+fn transition(state: &DaemonState, old: &Rule, next: Status) -> Result<bool, RpcError> {
+    commit_transition(state, old, next, old.attempt_id.clone())
+}
+
+fn commit_transition(
+    state: &DaemonState,
+    old: &Rule,
+    next: Status,
+    attempt: Option<RequestId>,
+) -> Result<bool, RpcError> {
+    let mut store = state.handoffs.lock().unwrap_or_else(|p| p.into_inner());
+    let mut rules = store.load()?.clone();
+    let Some(rule) = rules.get_mut(&old.reservation.source_id) else {
+        return Ok(false);
+    };
+    if rule.reservation.request.request_id != old.reservation.request.request_id
+        || rule.reservation.after_seq != old.reservation.after_seq
+        || rule.attempt_id != old.attempt_id
+        || rule.checkpoint != old.checkpoint
+        || rule.reservation.resume_on_exit != old.reservation.resume_on_exit
+        || rule.state != old.state
+    {
+        return Ok(false);
+    }
+    rule.attempt_id = attempt;
+    rule.state = next;
+    store.save(rules)?;
+    Ok(true)
+}
+
+fn completed(outcome: orchestrator::LaunchOutcome) -> Status {
+    use term_contracts::state::WorkloadState;
+    if outcome.state == WorkloadState::Interrupted {
+        return Status::Interrupted {
+            session_id: outcome.session_id,
+            workload_id: outcome.workload_id,
+        };
+    }
+    if matches!(
+        outcome.state,
+        WorkloadState::Failed | WorkloadState::Cancelled
+    ) {
+        return Status::Failed {
+            error: "target workload ended unsuccessfully".into(),
+        };
+    }
+    Status::Completed {
+        session_id: outcome.session_id,
+        workload_id: outcome.workload_id,
+    }
+}
+
+fn tick(
+    state: &Arc<DaemonState>,
+    rule: &mut Rule,
+    target_available: impl FnOnce(&Reservation) -> bool,
+) -> Result<(), RpcError> {
+    let r = &rule.reservation;
+    let attempt_id = rule.attempt_id.as_ref().unwrap_or(&r.request.request_id);
+    if let Status::Launching { fingerprint } = &rule.state {
+        // A restart or a failed receipt write may follow a successful launch.
+        let result = match state
+            .storage
+            .resolve_request(attempt_id, fingerprint)
+            .map_err(|_| storage_error())?
+        {
+            RequestResolution::Existing {
+                workload_id,
+                state: ws,
+                ..
+            } => {
+                if ws == term_contracts::state::WorkloadState::Interrupted
+                    && state
+                        .storage
+                        .shell_interrupted_before_spawn(&workload_id)
+                        .map_err(|_| storage_error())?
+                {
+                    commit_transition(state, rule, Status::Armed, Some(RequestId::generate()))?;
+                    return Ok(());
+                }
+                completed(orchestrator::existing_outcome(state, &workload_id, ws)?)
+            }
+            RequestResolution::New => Status::Armed,
+            RequestResolution::Conflict => Status::Failed {
+                error: "handoff request conflict".into(),
+            },
+        };
+        transition(state, rule, result)?;
+        return Ok(());
+    }
+    let recovering = !still_present(&rule.identity);
+    let context = if recovering {
+        let cp = rule
+            .checkpoint
+            .as_ref()
+            .ok_or_else(|| invalid("no verified source checkpoint"))?;
+        if !r.resume_on_exit && !cp.quota {
+            transition(state, rule, Status::Review)?;
+            return Ok(());
+        }
+        let Some(context) = recovery_context(state, rule)? else {
+            return Ok(());
+        };
+        context
+    } else {
+        // A surviving process owned by the previous daemon cannot be attached
+        // to the new daemon. Wait for it to end instead of running both CLIs.
+        if !state
+            .session(&r.source_id)
+            .is_some_and(|s| !s.actor_finalized.load(Ordering::Acquire))
+        {
+            return Ok(());
+        }
+        if !source_ready(state, rule)? {
+            return Ok(());
+        }
+        let context = crate::handoff::prepare(
+            state,
+            json!({"session_id":r.source_id,"after_seq":r.after_seq}),
+        )?;
+        if !still_present(&rule.identity) {
+            return Ok(());
+        }
+        if context["source_pid"] != r.pid
+            || context["cwd"].as_str() != Some(&r.request.cwd)
+            || !context["children"].is_array()
+        {
+            return Err(invalid("source directory or child processes changed"));
+        }
+        if !context["children"].as_array().unwrap().is_empty() {
+            return Ok(());
+        }
+        context
+    };
+    if !target_available(r) {
+        return Err(invalid("target subscription unavailable"));
+    }
+    if recovering {
+        if recovery_context(state, rule)?.is_none() {
+            return Ok(());
+        }
+    } else if !source_ready(state, rule)?
+        || crate::handoff::process_children(r.pid).is_none_or(|c| !c.is_empty())
+    {
+        return Ok(());
+    }
+    let mut request = r.request.clone();
+    request.request_id = attempt_id.clone();
+    let prompt = r
+        .prompt_header
+        .replace("{first_seq}", context["first_seq"].as_str().unwrap())
+        .replace("{last_seq}", context["last_seq"].as_str().unwrap())
+        .replace(
+            "{reader_argv}",
+            &crate::handoff::reader_argv(state, &r.source_id)?.to_string(),
+        )
+        + context["recent"].as_str().unwrap();
+    request.argv.push(prompt);
+    let claimed = Status::Launching {
+        fingerprint: launch_fingerprint(&request),
+    };
+    if *state.shutdown.borrow() || !transition(state, rule, claimed.clone())? {
+        return Ok(());
+    }
+    rule.state = claimed;
+    if *state.shutdown.borrow() {
+        // Leave the claim for the next daemon, before touching the launch ledger.
+        return Ok(());
+    }
+    let outcome = match orchestrator::launch(state.clone(), request) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // Recording the request and creating the PTY straddle a process
+            // boundary. An error after the SQLite commit must use its receipt.
+            if let Status::Launching { fingerprint } = &rule.state {
+                match state.storage.resolve_request(attempt_id, fingerprint) {
+                    Ok(RequestResolution::New) => return Err(error),
+                    Ok(_) => return Ok(()),
+                    Err(_) => return Err(storage_error()),
+                }
+            }
+            return Err(error);
+        }
+    };
+    transition(state, rule, completed(outcome))?;
+    Ok(())
+}
+
+pub(crate) fn run(state: Arc<DaemonState>) {
+    let shutdown = state.shutdown.subscribe();
+    let mut retry_after = HashMap::new();
+    while !*shutdown.borrow() {
+        let rules: Vec<_> = state
+            .handoffs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .load()
+            .into_iter()
+            .flat_map(|map| map.values())
+            .filter(|r| matches!(r.state, Status::Armed | Status::Launching { .. }))
+            .cloned()
+            .collect();
+        retry_after.retain(|id, _| {
+            rules
+                .iter()
+                .any(|r| &r.reservation.request.request_id == id)
+        });
+        for mut rule in rules {
+            if *shutdown.borrow() {
+                return;
+            }
+            if rule.state == Status::Armed {
+                if observe(&state, &rule.reservation.source_id).is_err() {
+                    continue;
+                }
+                let current = state
+                    .handoffs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .load()
+                    .ok()
+                    .and_then(|rules| rules.get(&rule.reservation.source_id).cloned());
+                let Some(current) = current.filter(|c| c.state == Status::Armed) else {
+                    continue;
+                };
+                rule = current;
+                if retry_after
+                    .get(&rule.reservation.request.request_id)
+                    .is_some_and(|time| std::time::Instant::now() < *time)
+                {
+                    continue;
+                }
+            }
+            if let Err(e) = tick(&state, &mut rule, |r| {
+                if !verified_route(&r.provider, &r.model) {
+                    return false;
+                }
+                state
+                    .runtime
+                    .block_on(term_integrations::subscriptions::handoff_usage(
+                        &r.provider,
+                        &crate::paths::default_data_dir(),
+                        state.paths.root(),
+                    ))
+                    .is_some_and(|u| available(&u, &r.model, wall_now_ms() / 1000))
+            }) {
+                if e == invalid("target subscription unavailable") {
+                    retry_after.insert(
+                        rule.reservation.request.request_id.clone(),
+                        std::time::Instant::now() + Duration::from_secs(60),
+                    );
+                } else if e != storage_error() {
+                    let _ = transition(&state, &rule, Status::Failed { error: e.message });
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use term_contracts::snapshot::AgentUsageLimitWindow;
+
+    fn limit(observed_at: u64, reset: Option<u64>) -> AgentUsageLimits {
+        AgentUsageLimits {
+            provider_window: None,
+            five_hour: Some(AgentUsageLimitWindow {
+                used_percent: 100,
+                resets_at_unix_ms: reset,
+            }),
+            seven_day: None,
+            observed_at_unix_ms: observed_at,
+        }
+    }
+
+    #[test]
+    fn expired_source_limits_and_unmatched_opencode_logins_do_not_qualify() {
+        assert!(exhausted(limit(100, Some(200)), 199));
+        assert!(!exhausted(limit(100, Some(200)), 200));
+        assert!(!exhausted(limit(100, None), 300_100));
+        let open = json!({"openai":{"type":"oauth","accountId":"one"}});
+        assert!(!matching_accounts(
+            &open,
+            &json!({"tokens":{"account_id":"two"}})
+        ));
+        assert!(!matching_accounts(&Value::Null, &Value::Null));
+        assert!(matching_accounts(
+            &open,
+            &json!({"tokens":{"account_id":"one"}})
+        ));
+    }
+
+    #[test]
+    fn target_quota_requires_a_fresh_account_window_and_checks_the_selected_model() {
+        use term_integrations::subscriptions::{ProviderUsage, UsageWindow};
+        let window = |id: &str, remaining| UsageWindow {
+            id: id.into(),
+            label: id.into(),
+            used_percent: 100.0 - remaining,
+            remaining_percent: remaining,
+            window_duration_minutes: None,
+            resets_at: None,
+            used: None,
+            limit: None,
+        };
+        let mut usage = ProviderUsage {
+            provider: "codex",
+            display_name: "Codex",
+            status: "ready",
+            reason_code: None,
+            detail: None,
+            plan: None,
+            observed_at: Some(1000),
+            windows: vec![
+                window("primary", 50.0),
+                window("model-scoped:demo-primary", 0.0),
+            ],
+        };
+        assert!(available(&usage, "openai/different", 1000));
+        assert!(!available(&usage, "openai/demo", 1000));
+        assert!(!available(&usage, "different", 1301));
+        usage.windows.remove(0);
+        assert!(!available(&usage, "different", 1000));
+    }
+
+    #[test]
+    fn corrupt_reservations_are_preserved() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("data")).unwrap();
+        let mut store = Store::new(root.path());
+        fs::write(&store.path, "{").unwrap();
+        assert!(store.load().is_err());
+        assert_eq!(fs::read_to_string(&store.path).unwrap(), "{");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_handoff_reads_current_journal_and_recovers_launch_receipt_once() {
+        use std::time::Instant;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let daemon = crate::Daemon::start(dir.clone(), runtime.handle().clone()).unwrap();
+        let state = &daemon.state;
+        let request = |program: &Path, argv: Vec<&str>| -> LaunchRequest {
+            serde_json::from_value(json!({
+                "request_id": RequestId::generate(), "profile_id":"iyagi-handoff-codex",
+                "program": program, "argv": argv, "cwd":dir, "mode":"shell", "env_overrides": {},
+                "cols":80,"rows":24,"priority":1,"policy":{"reservation_bytes":"1048576","cpu_slots":1,"enforcement":"observe"}
+            })).unwrap()
+        };
+        let source = orchestrator::launch(
+            state.clone(),
+            request(
+                Path::new("/bin/sh"),
+                vec!["-c", "echo JOURNAL-MARKER; read line"],
+            ),
+        )
+        .unwrap();
+        let entry = state.workload_entry(&source.workload_id).unwrap();
+        let pid = entry.lock().unwrap().shell_pid.unwrap();
+        crate::agent_watch::stamp_command_agent(state, &source.workload_id, "claude", &[], pid);
+        let set_status = |status: &str| {
+            let mut entry = entry.lock().unwrap();
+            let agent = entry.agent.as_mut().unwrap();
+            agent.session_status = Some(status.into());
+            agent.usage_limits = Some(limit(wall_now_ms(), None));
+        };
+        let fake = dir.join("codex");
+        std::os::unix::fs::symlink("/bin/echo", &fake).unwrap();
+        let mut target = request(&fake, vec![]);
+        target.argv = vec![
+            "-c".into(),
+            "forced_login_method=\"chatgpt\"".into(),
+            "-c".into(),
+            "model_provider=\"openai\"".into(),
+        ];
+        let arm = json!({"action":"arm","source_id":source.session_id,"pid":pid,"agent":"claude","after_seq":"0",
+            "provider":"codex","model":"","request":target,"prompt_header":"journal {first_seq}..{last_seq}\n"});
+        rpc(state, arm.clone()).unwrap();
+        rpc(state, arm.clone()).unwrap(); // lost arm response
+        let current = || state.handoffs.lock().unwrap().load().unwrap()[&source.session_id].clone();
+        let interrupted = current();
+        let cancel =
+            json!({"action":"cancel","source_id":source.session_id,"request_id":target.request_id});
+        let committed = dir.join("data/handoff-rules.json");
+        let old_image = fs::read(&committed).unwrap();
+        rpc(state, cancel.clone()).unwrap();
+        // Even a *complete* leftover staging file must not undo an acknowledged cancel.
+        fs::write(committed.with_extension("tmp"), old_image).unwrap();
+        *state.handoffs.lock().unwrap() = Store::new(&dir);
+        assert_eq!(rpc(state, json!({"action":"list"})).unwrap(), json!([]));
+        assert!(!transition(
+            state,
+            &interrupted,
+            Status::Failed {
+                error: "late check".into()
+            }
+        )
+        .unwrap());
+        rpc(state, arm.clone()).unwrap();
+        *state.handoffs.lock().unwrap() = Store::new(&dir);
+        set_status("busy");
+        tick(state, &mut current(), |_| {
+            panic!("busy source probed a target")
+        })
+        .unwrap();
+        set_status("idle");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !crate::handoff::prepare(
+            state,
+            json!({"session_id":source.session_id,"after_seq":"0"}),
+        )
+        .is_ok_and(|v| {
+            v["recent"]
+                .as_str()
+                .unwrap_or("")
+                .contains("JOURNAL-MARKER")
+        }) {
+            assert!(Instant::now() < deadline, "missing source output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(tick(state, &mut current(), |_| false).is_err());
+        tick(state, &mut current(), |_| {
+            rpc(state, cancel).unwrap();
+            true
+        })
+        .unwrap();
+        assert_eq!(state.storage.sessions().unwrap().len(), 1);
+        rpc(state, arm).unwrap();
+        let mut launched = current();
+        tick(state, &mut launched, |_| true).unwrap();
+        let result = rpc(state, json!({"action":"list"})).unwrap();
+        assert_eq!(result[0]["status"], "completed");
+        let target_id = &result[0]["session_id"];
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !crate::handoff::prepare(state, json!({"session_id":target_id,"after_seq":"0"}))
+            .is_ok_and(|v| {
+                v["recent"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("JOURNAL-MARKER")
+            })
+        {
+            assert!(
+                Instant::now() < deadline,
+                "receiving CLI did not get the excerpt"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Simulate losing the receipt after the launch was recorded in SQLite.
+        assert!(matches!(launched.state, Status::Launching { .. }));
+        assert!(transition(state, &current(), launched.state.clone()).unwrap());
+        *state.handoffs.lock().unwrap() = Store::new(&dir);
+        tick(state, &mut current(), |_| {
+            panic!("replayed a committed launch")
+        })
+        .unwrap();
+        assert_eq!(rpc(state, json!({"action":"list"})).unwrap(), result);
+        assert_eq!(state.storage.sessions().unwrap().len(), 2);
+        assert!(!fs::read_to_string(dir.join("data/handoff-rules.json"))
+            .unwrap()
+            .contains("JOURNAL-MARKER"));
+        rpc(
+            state,
+            json!({"action":"ack","source_id":source.session_id,"request_id":target.request_id}),
+        )
+        .unwrap();
+        assert!(Store::new(&dir).load().unwrap().is_empty());
+        entry.lock().unwrap().actor.as_ref().unwrap().cancel();
+    }
+}

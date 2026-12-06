@@ -229,6 +229,34 @@ afterEach(() => {
 });
 
 describe("resource.snapshot 표본", () => {
+  it("한 표본으로 바뀐 여러 pane과 작업 인덱스를 구독자에게 한 번에 알린다", () => {
+    const h = harness({ start: false });
+    active = h.controller;
+    const idle = pane({ leafId: "idle", workloadId: null, sessionId: null });
+    useWorkbenchStore.setState({ panes: {
+      "leaf-1": pane(),
+      "leaf-2": pane({ leafId: "leaf-2", workloadId: "w2", sessionId: "s2" }),
+      idle,
+    } });
+    const store = useWorkbenchStore.getState();
+    store.upsertWorkload(workload());
+    store.upsertWorkload(workload({ workload_id: "w2", session_id: "s2", protected: true }));
+    const listener = vi.fn();
+    const unsubscribe = useWorkbenchStore.subscribe(listener);
+    try {
+      h.controller.handleEvent(sample(0, [brief("w1", 1, "100"), brief("w2", 2, "200")]));
+      expect(listener).toHaveBeenCalledTimes(1);
+      const state = useWorkbenchStore.getState();
+      expect(state.panes["leaf-1"].usage?.cpuCores).toBe(1);
+      expect(state.panes["leaf-2"]).toMatchObject({ usage: { cpuCores: 2, residentBytes: 200 }, protected: true });
+      expect(state.workloadBySession.get("s2")).toBe(state.workloadById.get("w2"));
+      expect(state.workloadById.get("w2")?.usage?.resident_bytes.value).toBe("200");
+      expect(state.panes.idle).toBe(idle);
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it("host·압력은 스토어와 렌더러 예산으로, 워크로드별 사용량은 요약을 거쳐 pane 배지까지 내린다", () => {
     const h = harness({ snapshot: () => new Promise<never>(() => undefined) });
     active = h.controller;
@@ -435,6 +463,43 @@ describe("자원 정책 재적용", () => {
     await expect(rejecting.controller.setGuardPolicy({ auto_resume: true })).rejects.toBeInstanceOf(RpcClientError);
     expect(usePreferences.getState().resourceGuardOverrides).toEqual({ rss_sustain_ms: "8000" });
     rejecting.controller.dispose();
+  });
+
+  it("CPU와 메모리 제한을 응답 전에 연달아 저장해도 데몬과 설정에 두 값이 모두 남는다", async () => {
+    const h = harness({ start: false });
+    active = h.controller;
+    useWorkbenchStore.setState({ guardPolicy: DEFAULT_GUARD, guardPolicyDefault: DEFAULT_GUARD });
+    const cpu = { cpu_cores_limit: 3 };
+    const memory = { rss_limit_bytes: String(4 * 1024 ** 3) };
+
+    await Promise.all([h.controller.setGuardPolicy(cpu), h.controller.setGuardPolicy(memory)]);
+
+    const expected = { ...DEFAULT_GUARD, ...cpu, ...memory };
+    expect(h.calls.guard).toEqual([{ ...DEFAULT_GUARD, ...cpu }, expected]);
+    expect(useWorkbenchStore.getState().guardPolicy).toEqual(expected);
+    expect(usePreferences.getState().resourceGuardOverrides).toEqual({ ...cpu, ...memory });
+  });
+
+  it("앞선 편집을 데몬이 거절해도 대기 중인 항목 되돌리기는 마지막으로 승인된 정책에 적용한다", async () => {
+    const error = new RpcClientError("INVALID_ARGUMENT", "cpu_cores_limit out of range");
+    const h = harness({
+      start: false,
+      guardSetPolicy: vi.fn(async (policy: GuardPolicy) => policy).mockRejectedValueOnce(error),
+    });
+    active = h.controller;
+    const overrides = { cpu_cores_limit: 2, auto_resume: true };
+    useWorkbenchStore.setState({ guardPolicy: { ...DEFAULT_GUARD, ...overrides }, guardPolicyDefault: DEFAULT_GUARD });
+    usePreferences.setState({ resourceGuardOverrides: overrides });
+
+    const edit = h.controller.setGuardPolicy({ cpu_cores_limit: 4 });
+    const reset = h.controller.resetGuardPolicy(["auto_resume"]);
+
+    await expect(edit).rejects.toBe(error);
+    const expected = { ...DEFAULT_GUARD, cpu_cores_limit: 2 };
+    await expect(reset).resolves.toEqual(expected);
+    expect(h.calls.guard.at(-1)).toEqual(expected);
+    expect(useWorkbenchStore.getState().guardPolicy).toEqual(expected);
+    expect(usePreferences.getState().resourceGuardOverrides).toEqual({ cpu_cores_limit: 2 });
   });
 
   it("기본값으로: 호스트 기본값으로 보내고 변경분에서 지운다", async () => {

@@ -307,6 +307,12 @@ export function changeKey(change: AutomationChange): string {
   return `automation.change.${change}`;
 }
 
+/** 연결을 고쳐야 다시 실행되는 대상. 자동 재시도 대기와 직접 입력에 따른 멈춤은 제외한다. */
+export function aiConnectionPauseReason(target: AutomationTargetState): "ai-auth" | "ai-rejected" | null {
+  const reason = target.reason_code;
+  return target.phase === "paused" && (reason === "ai-auth" || reason === "ai-rejected") ? reason : null;
+}
+
 /** 살아 있는 규칙(active·paused) — 끝난 규칙은 목록 아래에 기록으로만 남는다. */
 export function isLiveRule(rule: AutomationRule): boolean {
   return rule.status !== "ended";
@@ -318,27 +324,28 @@ export interface PaneAutomationSummary {
   count: number;
   /** 사람이 봐야 하는 보류 이유(있으면 첫 번째). */
   heldReason: string | null;
+  connectionReason: ReturnType<typeof aiConnectionPauseReason>;
 }
 
 export function paneAutomationSummary(
   rules: readonly AutomationRule[],
   sessionId: string | null,
 ): PaneAutomationSummary {
-  if (sessionId == null) return { count: 0, heldReason: null };
-  let count = 0;
-  let heldReason: string | null = null;
+  const summary: PaneAutomationSummary = { count: 0, heldReason: null, connectionReason: null };
+  if (sessionId == null) return summary;
   for (const rule of rules) {
     if (rule.status !== "active") continue;
     const target: AutomationTargetState | undefined = rule.targets.find(
       (candidate) => candidate.session_id === sessionId,
     );
     if (!target || target.phase === "done") continue;
-    count += 1;
-    if (heldReason === null && target.phase === "held" && holdNeedsAttention(target.reason_code)) {
-      heldReason = target.reason_code ?? null;
+    summary.count += 1;
+    summary.connectionReason ??= aiConnectionPauseReason(target);
+    if (summary.heldReason === null && target.phase === "held" && holdNeedsAttention(target.reason_code)) {
+      summary.heldReason = target.reason_code ?? null;
     }
   }
-  return { count, heldReason };
+  return summary;
 }
 
 /** 간격 입력(값 + 단위)을 ms로. */

@@ -7,7 +7,7 @@ import { useEffect, useState } from "react";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { GRAPH_SAMPLES, resourceHistory, type GraphMetricKey } from "./graphRing";
-import { UNAVAILABLE } from "./format";
+import { formatBytesPerSec, formatCores, formatGiB, UNAVAILABLE } from "./format";
 
 const ORDER: GraphMetricKey[] = ["cpuCores", "ramUsedGiB", "netRxBytesPerSec", "netTxBytesPerSec", "diskFreeGiB"];
 
@@ -51,7 +51,7 @@ export function GraphDrawer(): JSX.Element | null {
                     : t("monitor.graph.awaitingSamples")}
                 </span>
               </figcaption>
-              <Sparkline values={values} />
+              <MetricChart metric={key} values={values} />
             </figure>
           );
         })}
@@ -60,30 +60,39 @@ export function GraphDrawer(): JSX.Element | null {
   );
 }
 
-function Sparkline(props: { values: Array<number | null> }): JSX.Element {
-  const { values } = props;
-  if (values.length === 0) {
-    return <div className="sparkline sparkline-empty">{UNAVAILABLE}</div>;
-  }
+function formatGraphValue(metric: GraphMetricKey, value: number | null): string {
+  if (metric === "cpuCores") return formatCores(value);
+  if (metric === "ramUsedGiB" || metric === "diskFreeGiB") return formatGiB(value === null ? null : value * 1024 ** 3);
+  return formatBytesPerSec(value);
+}
+
+function MetricChart({ metric, values }: { metric: GraphMetricKey; values: Array<number | null> }): JSX.Element {
+  const { t } = useI18n();
   const numeric = values.filter((v): v is number => v !== null);
   if (numeric.length === 0) {
     return <div className="sparkline sparkline-empty">{UNAVAILABLE}</div>;
   }
-  const max = Math.max(...numeric, 0.000001);
-  const min = Math.min(...numeric, 0);
-  const span = Math.max(max - min, 0.000001);
+  const peak = Math.max(...numeric);
+  const span = Math.max(peak, 0.000001);
   const width = 100;
   const height = 28;
   let d = "";
   values.forEach((v, i) => {
     const x = (i / Math.max(values.length - 1, 1)) * width;
-    const y = v === null ? null : height - ((v - min) / span) * height;
-    if (y === null) return;
-    d += `${d ? " L" : "M"}${x.toFixed(2)},${y.toFixed(2)}`;
+    if (v === null) return;
+    const y = height - (v / span) * height;
+    const point = `${x.toFixed(2)},${y.toFixed(2)}`;
+    d += i === 0 || values[i - 1] === null ? `M${point}h0` : `L${point}`;
   });
   return (
-    <svg className="sparkline" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden>
-      <path d={d} fill="none" stroke="currentColor" strokeWidth="1" vectorEffect="non-scaling-stroke" />
-    </svg>
+    <>
+      <svg className="sparkline" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden>
+        <path d={d} fill="none" stroke="currentColor" strokeWidth="1" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+      </svg>
+      <small>{t(metric === "diskFreeGiB" ? "monitor.graph.currentLow" : "monitor.graph.currentHigh", {
+        current: formatGraphValue(metric, values[values.length - 1]),
+        extreme: formatGraphValue(metric, metric === "diskFreeGiB" ? Math.min(...numeric) : peak),
+      })}</small>
+    </>
   );
 }

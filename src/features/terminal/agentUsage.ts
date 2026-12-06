@@ -7,6 +7,7 @@
  * 퇴화할 뿐 거짓 카운트다운을 만들지 않는다.
  */
 
+import { SUBSCRIPTION_POLL_MS } from "../subscriptions/autoRefresh";
 import type { SplitNode } from "./splitTree";
 import { listLeaves } from "./splitTree";
 import type { AgentStatus } from "../../generated/AgentStatus";
@@ -20,13 +21,15 @@ const NO_RESET_SENTINEL = Number.MAX_SAFE_INTEGER;
 /** 막힌(≥100%) 창 중 리셋이 가장 이른 것. 동률이면 5시간 창. 없으면 null. */
 export function blockedWindow(
   agent: AgentStatus | null | undefined,
+  nowMs = Date.now(),
 ): AgentUsageLimitWindow | null {
   const limits = agent?.usage_limits ?? null;
   if (!limits) return null;
   let best: AgentUsageLimitWindow | null = null;
   let bestAt = NO_RESET_SENTINEL;
-  for (const window of [limits.five_hour, limits.seven_day]) {
-    if (!window || window.used_percent < 100) continue;
+  const provider = nowMs - limits.observed_at_unix_ms < SUBSCRIPTION_POLL_MS ? limits.provider_window : null;
+  for (const window of [limits.five_hour, limits.seven_day, provider]) {
+    if (!window || window.used_percent < 100 || !usageLimitVisible(window.resets_at_unix_ms, nowMs)) continue;
     // 리셋을 모르는 창은 정적 배지 폴백 — 시각을 아는 창이 항상 이긴다.
     const at = window.resets_at_unix_ms ?? NO_RESET_SENTINEL;
     if (best === null || at < bestAt) {
@@ -35,6 +38,12 @@ export function blockedWindow(
     }
   }
   return best;
+}
+
+/** Normalize an omitted reset on a reported limit to the static badge. */
+export function paneUsageLimitResetsAt(agent: AgentStatus | null | undefined, nowMs = Date.now()): TabUsageLimitResetsAt {
+  const window = blockedWindow(agent, nowMs);
+  return window ? window.resets_at_unix_ms ?? null : undefined;
 }
 
 /** 배지를 계속 보일지 — 리셋이 이미 지났어도 유예 동안은 둔다. */
@@ -57,11 +66,12 @@ export type TabUsageLimitResetsAt = number | null | undefined;
 export function tabUsageLimitResetsAt(
   panes: Record<string, { agent?: AgentStatus | null } | undefined>,
   root: SplitNode | null,
+  nowMs = Date.now(),
 ): TabUsageLimitResetsAt {
   let best: number | undefined;
   let staticBlocked = false;
   for (const leaf of listLeaves(root)) {
-    const window = blockedWindow(panes[leaf.id]?.agent);
+    const window = blockedWindow(panes[leaf.id]?.agent, nowMs);
     if (!window) continue;
     if (window.resets_at_unix_ms == null) {
       staticBlocked = true;

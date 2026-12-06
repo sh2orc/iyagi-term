@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
-import { prepare, seedAndOpen } from "./helpers";
+import { expectDecisionAnswered, prepare, seedAndOpen } from "./helpers";
 
 for (const layout of ["700", "zoom200"] as const) {
   test(`충돌한 변경 제외 후 필수 재계획을 ${layout} 화면에서 확인한다`, async ({ page }, testInfo) => {
@@ -11,25 +11,25 @@ for (const layout of ["700", "zoom200"] as const) {
       const api = window.__mockDaemon!;
       const client = api.client as MockDaemonClient;
       const snapshot = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
-      const mission = snapshot.entities.flatMap(e => "Mission" in e ? [e.Mission] : [])[0];
-      const task = snapshot.entities.flatMap(e => "Task" in e ? [e.Task] : [])[0];
-      const run = snapshot.entities.flatMap(e => "Run" in e ? [e.Run] : [])[0];
+      const mission = snapshot.entities.flatMap(e => e.kind === "mission" ? [e.value] : [])[0];
+      const task = snapshot.entities.flatMap(e => e.kind === "task" ? [e.value] : [])[0];
+      const run = snapshot.entities.flatMap(e => e.kind === "run" ? [e.value] : [])[0];
       const decisionId = await api.openDecision(missionId, { question: JSON.stringify({ phase: "integration_conflict", conflict: { paths: ["src/shared.ts"] } }), blocking: true, options: [
         { id: "resolve_and_reintegrate", label: "Host resolution" }, { id: "exclude_candidate", label: "Host exclusion" }, { id: "stop_mission", label: "Host stop" },
       ] });
       const next = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
-      const decision = next.entities.flatMap(e => "Decision" in e && e.Decision.id === decisionId ? [e.Decision] : [])[0];
+      const decision = next.entities.flatMap(e => e.kind === "decision" && e.value.id === decisionId ? [e.value] : [])[0];
       const failed = { ...run, state: "failed" as const, binding_snapshot: null, requested_model: null,
         observed_model: null, ended_at: "2026-09-16T00:00:00Z" };
       const bindingId = crypto.randomUUID();
       client.seedMissionEntities(missionId, [
-        { Mission: { ...mission, phase: "integrating", open_decision_count: 1,
+        { kind: "mission", value: { ...mission, phase: "integrating", open_decision_count: 1,
           policy: { ...mission.policy, allowed_binding_ids: [bindingId] },
           role_bindings: [{ role: "lead", primary_binding_id: bindingId, fallback_binding_ids: [] }] } },
-        { Task: { ...task, title: "작업 결과 통합", kind: "integrate", role: "integrator", binding_id: bindingId,
+        { kind: "task", value: { ...task, title: "작업 결과 통합", kind: "integrate", role: "integrator", binding_id: bindingId,
           state: "failed", active_run_id: null, integration: { plan_ref: task.contract.objective_ref, step: "automatic" } } },
-        { Run: failed },
-        { Decision: { ...decision, kind: "conflict", requesting_run_id: run.id, affected_task_ids: [task.id] } },
+        { kind: "run", value: failed },
+        { kind: "decision", value: { ...decision, kind: "conflict", requesting_run_id: run.id, affected_task_ids: [task.id] } },
       ]);
       return { taskId: task.id, run: failed, requirements: mission.requirements, bindingId };
     }, id);
@@ -44,15 +44,15 @@ for (const layout of ["700", "zoom200"] as const) {
     expect(width.scroll).toBeLessThanOrEqual(width.width + 1);
     await page.screenshot({ path: testInfo.outputPath(`candidate-exclusion-${layout}.png`) });
     await exclude.click();
-    await expect(exclude).toBeDisabled();
+    await expectDecisionAnswered(page, id, "exclude_candidate");
     const after = await page.evaluate(async missionId => {
       const client = window.__mockDaemon!.client as MockDaemonClient;
       return (await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null })).entities;
     }, id);
-    expect(after.flatMap(e => "Run" in e ? [e.Run] : [])).toEqual([prior.run]);
-    const tasks = after.flatMap(e => "Task" in e ? [e.Task] : []);
+    expect(after.flatMap(e => e.kind === "run" ? [e.value] : [])).toEqual([prior.run]);
+    const tasks = after.flatMap(e => e.kind === "task" ? [e.value] : []);
     expect(tasks.find(t => t.id === prior.taskId)?.state).toBe("superseded");
     expect(tasks.find(t => t.kind === "plan")).toMatchObject({ required: true, state: "planned", role: "lead", binding_id: prior.bindingId });
-    expect(after.flatMap(e => "Mission" in e ? [e.Mission] : [])[0]).toMatchObject({ phase: "planning", candidate_id: null, requirements: prior.requirements });
+    expect(after.flatMap(e => e.kind === "mission" ? [e.value] : [])[0]).toMatchObject({ phase: "planning", candidate_id: null, requirements: prior.requirements });
   });
 }

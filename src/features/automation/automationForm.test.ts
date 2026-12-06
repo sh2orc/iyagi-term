@@ -96,9 +96,9 @@ describe("defaultForm", () => {
     expect(forClaude.pauseOnUserInput).toBe(true);
     expect(defaultForm(shell, NOW).agentMode).toBe("any");
     expect(defaultForm(shell, NOW).trigger).toBe("idle");
-    // Codex는 hook을 적용해야 신호가 오므로 기본은 그대로다.
-    expect(defaultForm({ ...claude, agent: "codex" }, NOW).trigger).toBe("idle");
+    expect(defaultForm({ ...claude, agent: "codex" }, NOW).trigger).toBe("agent_done");
     expect(defaultForm({ ...claude, agent: "opencode" }, NOW).trigger).toBe("agent_done");
+    expect(defaultForm({ ...claude, agent: "kimi" }, NOW).trigger).toBe("idle");
     expect(defaultForm(null, NOW).sessionIds).toEqual([]);
   });
 
@@ -285,6 +285,10 @@ describe("formFromRule", () => {
     expect(reopened.textMode).toBe("ai");
     expect(reopened.goal).toBe("Ship the importer\nwith tests");
     expect(specFromForm(reopened)).toEqual(spec);
+    const continuous = specFromForm({ ...reopened, continuous: true, maxFires: "20" });
+    expect(continuous.max_fires).toBeNull();
+    expect(continuous.writer).toEqual({ goal: form.goal, continuous: true });
+    expect(specFromForm(formFromRule({ ...rule, spec: continuous }, live, NOW))).toEqual(continuous);
     // 다른 방식으로 바꾸면 목표는 싣지 않는다.
     expect(specFromForm({ ...reopened, textMode: "same", text: "continue" }).writer).toBeNull();
   });
@@ -335,6 +339,7 @@ describe("oncePlan", () => {
     expect(plan).toMatchObject({ sessionIds: ["sess-a"], command: "cargo test" });
     const all = oncePlan({ ...form, targetKind: "all" }, live, NOW);
     expect("error" in all ? all.error : all.sessionIds).toEqual(["sess-a", "sess-d"]);
+    expect(oncePlan({ ...form, sessionIds: ["sess-a", "sess-a"] }, live, NOW)).toEqual(plan);
   });
 
   it("지난 시각·빈 텍스트·대상 없음은 요청하지 않는다", () => {

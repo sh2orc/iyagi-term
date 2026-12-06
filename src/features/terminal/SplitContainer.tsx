@@ -7,7 +7,7 @@
  *   keyboard focusable — arrow keys adjust 2%(Shift 10%).
  * - Pointer capture drag with release/cancel cleanup, resize cursor per
  *   axis, rAF-throttled visual updates.
- * - 더블클릭하면 그 divider가 속한 축 그룹 비율을 균등으로 되돌린다
+ * - 더블클릭하거나 Enter를 누르면 그 divider가 속한 축 그룹 비율을 균등으로 되돌린다
  *   (분할 직후와 같은 기준 — splitTree.balanceAxisGroup).
  * - Ratio clamp uses recursive leaf minimums only.
  */
@@ -20,7 +20,6 @@ import {
   DIVIDER_STEP,
   DIVIDER_STEP_LARGE,
   adjustRatio,
-  axisGroupMembers,
   clampRatio,
   minSize,
   type SplitNode,
@@ -67,12 +66,18 @@ function NodeView(props: { node: SplitNode }): JSX.Element {
     if (tabId && next !== node.ratio) setRatio(tabId, node.id, next);
   };
 
-  // 더블클릭: 드래그로 옮겨 둔 경계선을 축 그룹 균등 비율로 되돌린다.
+  // 같은 축 그룹 안에서만 경계선을 균등 비율로 되돌린다.
   const resetRatio = () => {
     if (tabId) balanceRatios(tabId, node.id);
   };
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Enter" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      event.stopPropagation();
+      resetRatio();
+      return;
+    }
     const horizontalKeys = node.axis === "row"; // 세로 분할선 → 좌우 조작
     const step = event.shiftKey ? DIVIDER_STEP_LARGE : DIVIDER_STEP;
     let delta = 0;
@@ -99,7 +104,6 @@ function NodeView(props: { node: SplitNode }): JSX.Element {
         onCommit={commitRatio}
         onReset={resetRatio}
         onKeyDown={onKeyDown}
-        groupSize={axisGroupMembers(node, node.axis).length}
       />
       <div className="pane-slot" style={{ flexGrow: secondGrow, flexShrink: 1, flexBasis: 0 }}>
         <NodeView node={node.second} />
@@ -114,15 +118,13 @@ interface DividerProps {
   minFirst: number;
   minSecond: number;
   onCommit: (proposed: number) => void;
-  /** 더블클릭 시 축 그룹 균등 재조정. */
+  /** 축 그룹 균등 재조정. */
   onReset: () => void;
   onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => void;
-  /** 이 divider가 속한 축 그룹의 pane(member) 수 — 되돌릴 기준 비율 안내. */
-  groupSize: number;
 }
 
 function Divider(props: DividerProps): JSX.Element {
-  const { axis, ratio, minFirst, minSecond, onCommit, onReset, onKeyDown, groupSize } = props;
+  const { axis, ratio, minFirst, minSecond, onCommit, onReset, onKeyDown } = props;
   const { t } = useI18n();
   const dragRef = useRef<{ pointerId: number; startX: number; startY: number; startRatio: number } | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -210,7 +212,8 @@ function Divider(props: DividerProps): JSX.Element {
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={Math.round(ratio * 100)}
-      title={t("terminal.divider.reset", { percent: Math.round(100 / groupSize) })}
+      aria-keyshortcuts="Enter"
+      title={t("terminal.divider.reset")}
       data-min-first={minFirst}
       data-min-second={minSecond}
       onKeyDown={onKeyDown}

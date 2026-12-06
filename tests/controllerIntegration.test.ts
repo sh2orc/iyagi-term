@@ -17,6 +17,7 @@ import { usePreferences } from "../src/store/preferences";
 import { useNotificationStore } from "../src/features/notifications/notificationStore";
 import { base64ToBytes } from "../src/features/daemon/base64";
 import { layoutRoster } from "../src/features/terminal/layoutRoster";
+import { agentSessionActions } from "../src/features/agentSessions/actions";
 import { t } from "../src/i18n";
 
 class StackTerminal implements TerminalLike {
@@ -95,6 +96,16 @@ function makeStack(fitDims = { cols: 80, rows: 24 }) {
   return { mock, registry, controller, terminals, launchSpy, detachSpy, fitCalls };
 }
 
+function holdNextDetach(mock: MockDaemonClient): () => void {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  vi.mocked(mock.sessionDetach).mockImplementationOnce(async (params) => {
+    await gate;
+    return MockDaemonClient.prototype.sessionDetach.call(mock, params);
+  });
+  return release;
+}
+
 function resetStore() {
   useWorkbenchStore.setState({
     tabs: [],
@@ -131,16 +142,24 @@ describe("controller end-to-end (mock daemon)", () => {
    * "새 세션으로 다시 시작" 오버레이를 띄우지 않고 그 창을 닫는다.
    */
   it("closes the pane (and the emptied tab) when a shell exits cleanly", async () => {
-    const { mock, controller, registry } = makeStack();
-    controller.start();
-    controller.newTerminal();
-    await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
-    const pane = Object.values(useWorkbenchStore.getState().panes)[0];
-    mock.killSession(pane.sessionId!, 0);
-    await vi.waitFor(() => expect(useWorkbenchStore.getState().panes[pane.leafId]).toBeUndefined());
-    // 빈 탭을 남기지 않고(마지막 창이었다), 새 셸을 대신 띄우지도 않는다.
-    expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
-    controller.stop(); registry.disposeAll(); mock.dispose();
+    const { mock, controller, registry, detachSpy, launchSpy } = makeStack();
+    const release = holdNextDetach(mock);
+    try {
+      controller.start();
+      controller.newTerminal();
+      await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
+      const pane = Object.values(useWorkbenchStore.getState().panes)[0];
+      mock.killSession(pane.sessionId!, 0);
+      // 종료 이벤트는 동기이고 detach 응답은 보류 중이다. 이때 이미 마지막 창과 탭이 사라져야 한다.
+      expect(detachSpy).toHaveBeenCalledWith({ session_id: pane.sessionId, view_id: pane.viewId });
+      expect(useWorkbenchStore.getState().panes[pane.leafId]).toBeUndefined();
+      expect(useWorkbenchStore.getState().tabs).toHaveLength(0);
+      expect(launchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      await detachSpy.mock.results[0]?.value;
+      controller.stop(); registry.disposeAll(); mock.dispose();
+    }
   });
 
   it("keeps the tab when a cleanly exited shell had siblings", async () => {
@@ -336,6 +355,66 @@ describe("controller end-to-end (mock daemon)", () => {
     await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
     expect(useWorkbenchStore.getState().modal).toBeNull();
     controller.stop(); registry.disposeAll(); mock.dispose();
+  });
+
+  it.each(["after detach", "during detach", "during close all"])("최근 세션에서 창만 닫은 대화로 이동하면 같은 PTY에 다시 연결한다 (%s)", async (when) => {
+    const { mock, controller, registry, launchSpy } = makeStack();
+    try {
+      controller.start();
+      controller.newTerminal();
+      await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
+      const state = useWorkbenchStore.getState();
+      const original = state.panes[state.focusedLeafId!];
+      const record = {
+        id: "record-1", agent: "claude", agent_session_id: "conversation-1", active: true,
+        workload_id: original.workloadId!, pty_session_id: original.sessionId!,
+        cwd: "/work", source: "registry" as const, first_seen_at: "", last_seen_at: "",
+      };
+      const finishDetach = when === "after detach" ? undefined : holdNextDetach(mock);
+      const closing = when === "during close all"
+        ? controller.confirmClosePanes([original.leafId], false, undefined, true)
+        : controller.confirmClosePanes([original.leafId], false, state.activeTabId!);
+      if (when === "after detach") await closing;
+      mock.emitProgramOutput(record.pty_session_id, new TextEncoder().encode("work continued while detached\r\n"));
+      const attach = vi.spyOn(mock, "sessionAttach");
+      const actions = agentSessionActions({
+        client: mock, controller, close: state.closeModal, reload: vi.fn(), onError: vi.fn(),
+      });
+      state.setPage("layout");
+      state.openModal({ kind: "agent-sessions" });
+      actions.focus(record);
+      if (when !== "after detach") {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(attach).not.toHaveBeenCalled();
+      }
+      finishDetach?.();
+      await closing;
+      await vi.waitFor(() => {
+        const { panes, focusedLeafId } = useWorkbenchStore.getState();
+        expect(panes[focusedLeafId!]).toMatchObject({ sessionId: record.pty_session_id, phase: "live" });
+      });
+      const reopened = useWorkbenchStore.getState();
+      const pane = reopened.panes[reopened.focusedLeafId!];
+      expect(reopened).toMatchObject({ page: "terminal", modal: null });
+      expect(pane).toMatchObject({ sessionId: original.sessionId, workloadId: original.workloadId });
+      const terminal = registry.get(pane.viewId)!.terminal as StackTerminal;
+      const screen = () => terminal.writes.map((bytes) => new TextDecoder().decode(bytes)).join("");
+      await vi.waitFor(() => expect(screen()).toContain("work continued while detached"));
+      terminal.dataCb?.("input after reconnect");
+      await vi.waitFor(() => expect(screen()).toContain("input after reconnect"));
+
+      controller.newTab();
+      state.setPage("settings");
+      state.openModal({ kind: "agent-sessions" });
+      actions.focus(record);
+      expect(useWorkbenchStore.getState()).toMatchObject({
+        page: "terminal", modal: null, activeTabId: reopened.activeTabId, focusedLeafId: pane.leafId,
+      });
+      expect(attach).toHaveBeenCalledTimes(1);
+      expect(launchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      controller.stop(); registry.disposeAll(); mock.dispose();
+    }
   });
 
   it("closing a tab's last pane closes the tab too; tabs with other panes and fresh empty tabs stay", async () => {
@@ -775,6 +854,28 @@ describe("broadcast input (동기 입력)", () => {
     }
   });
 
+  it("brackets a broadcast paste for a sibling even when the origin uses plain input", async () => {
+    const { mock, controller, origin, sibling, terminalOf } = await twoLivePanes();
+    try {
+      useWorkbenchStore.getState().toggleBroadcastInput(true);
+      terminalOf(origin.viewId).modes.bracketedPasteMode = false;
+      terminalOf(sibling.viewId).modes.bracketedPasteMode = true;
+      const inputSpy = vi.spyOn(mock, "sessionInput");
+      controller.pasteText("pwd\r\nls\n", origin.leafId);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(inputsFor(inputSpy, origin.sessionId as string)).toEqual(["pwd\rls\r"]);
+      expect(inputsFor(inputSpy, sibling.sessionId as string)).toEqual(["\x1b[200~pwd\rls\r\x1b[201~"]);
+
+      inputSpy.mockClear();
+      terminalOf(origin.viewId).dataCb?.("\r");
+      await vi.advanceTimersByTimeAsync(50);
+      expect(inputsFor(inputSpy, sibling.sessionId as string)).toEqual(["\r"]);
+    } finally {
+      controller.stop();
+      mock.dispose();
+    }
+  });
+
   it("never broadcasts terminal-generated reports", async () => {
     const { mock, controller, origin, sibling, terminalOf } = await twoLivePanes();
     useWorkbenchStore.getState().toggleBroadcastInput(true);
@@ -799,6 +900,24 @@ describe("broadcast input (동기 입력)", () => {
     expect(inputsFor(inputSpy, sibling.sessionId as string)).toEqual(["x"]);
     controller.stop();
     mock.dispose();
+  });
+
+  it("keeps each pane's focus reports local when typing moves between broadcast panes", async () => {
+    const { mock, controller, origin, sibling, terminalOf } = await twoLivePanes();
+    try {
+      controller.toggleBroadcast(true);
+      const inputSpy = vi.spyOn(mock, "sessionInput");
+      terminalOf(origin.viewId).dataCb?.("\x1b[O");
+      useWorkbenchStore.getState().focusPane(sibling.leafId);
+      terminalOf(sibling.viewId).dataCb?.("\x1b[I");
+      terminalOf(sibling.viewId).dataCb?.("\x1b[A");
+      await vi.advanceTimersByTimeAsync(50);
+      expect(inputsFor(inputSpy, origin.sessionId!).join("")).toBe("\x1b[O\x1b[A");
+      expect(inputsFor(inputSpy, sibling.sessionId!).join("")).toBe("\x1b[I\x1b[A");
+    } finally {
+      controller.stop();
+      mock.dispose();
+    }
   });
 });
 

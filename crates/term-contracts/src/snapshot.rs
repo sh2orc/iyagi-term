@@ -56,6 +56,9 @@ pub struct AgentUsageLimits {
     pub seven_day: Option<AgentUsageLimitWindow>,
     /// 관찰 시각(unix ms).
     pub observed_at_unix_ms: u64,
+    // The provider rejected a turn without identifying the duration of the exhausted window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_window: Option<AgentUsageLimitWindow>,
 }
 
 /// 셸 세션 안에서 감지된 AI 코딩 에이전트(claude/codex/opencode/kimi) —

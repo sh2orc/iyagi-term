@@ -55,6 +55,7 @@ import { CMD_PATH, profileDisplayLabel, resolveProfile } from "../features/termi
 import { cachedBuiltinProfiles, detectShellProfiles } from "../features/terminal/shellDeps";
 import { t, useI18n, useI18nStore } from "../i18n";
 import type { Language } from "../i18n";
+import { watchHandoffs } from "../features/terminal/autoHandoff";
 import { getManagedRunDeps } from "../features/workloads/managedRunDeps";
 import { getLastQuickstart, rememberQuickstart } from "../features/workloads/quickstartMemory";
 import { discoverAgentPrograms, discoverResumeProgram, type DetectedAgentProgram } from "../features/profiles/autoDiscovery";
@@ -250,6 +251,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     };
   }, [props.client]);
 
+
   // schedule.fired 구독: 예약 목록 캐시 갱신 + 토스트·알림 센터. 구 데몬에서는
   // 이벤트가 오지 않아 아무 일도 하지 않는다.
   useEffect(() => startScheduleSync(props.client), [props.client]);
@@ -279,12 +281,14 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   useEffect(() => {
     controller.start();
     let active = true;
+    let stopHandoffs: (() => void) | undefined;
     void controller.restoreWorkspace().then(async () => {
+      if (active) stopHandoffs = watchHandoffs(controller);
       if (!active || useWorkbenchStore.getState().tabs.length !== 0) return;
       await detectShellProfiles(platform);
       if (active) startFirstTerminal();
     }).catch(() => { /* Controller reports discovery errors; never launch on failure. */ });
-    return () => { active = false; controller.scheduleDispose(); };
+    return () => { active = false; stopHandoffs?.(); controller.scheduleDispose(); };
     // startFirstTerminal은 StrictMode 2회 스케줄에 멱등이다(tabs 가드).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [controller, platform]);

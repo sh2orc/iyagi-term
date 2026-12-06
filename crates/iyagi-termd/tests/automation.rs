@@ -628,3 +628,61 @@ fn an_ai_writer_rule_types_what_the_api_answers_until_it_says_done() {
         .expect("automation.ai.get");
     assert_eq!(after["config"], Value::Null);
 }
+
+#[test]
+fn continuous_ai_keeps_typing_after_done_and_a_stored_cap_until_paused_or_stopped() {
+    let ai = fake_ai(&["DONE", "DONE", "next-milestone"]);
+    let daemon = spawn("automation-continuous");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let session = live_echo_shell(&mut control);
+    let (view, epoch) = attach_writer(&mut control, &session);
+    control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "test" }),
+        )
+        .expect("save AI connection");
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [session] },
+            "trigger": { "kind": "every", "interval_ms": 10_000 },
+            "writer": { "goal": "Implement the milestones", "continuous": true },
+            "text": "",
+            "submit": true,
+            "max_fires": 1,
+            "stop_phrase": "END THIS RUN"
+        }),
+    )
+    .expect("create continuous rule");
+
+    let unexpected = ["paused", "failed", "target_done", "ended"];
+    let first = wait_change(&mut control, "fired", &unexpected);
+    let instruction = first["text"].as_str().expect("continuation instruction");
+    assert!(!instruction.is_empty() && !instruction.contains("DONE"));
+    wait_journal(&mut control, &session, instruction);
+    let second = wait_change(&mut control, "fired", &unexpected);
+    assert_eq!(second["text"], "next-milestone");
+    wait_journal(&mut control, &session, "next-milestone");
+
+    let id = &rule["rule_id"];
+    let paused = control
+        .request(
+            "automation.update",
+            json!({ "rule_id": id, "action": "pause" }),
+        )
+        .expect("pause continuous rule");
+    assert_eq!(paused["rule"]["status"], "paused");
+    assert_eq!(paused["rule"]["targets"][0]["fires"], 2);
+    let blocked = control
+        .request(
+            "automation.update",
+            json!({ "rule_id": id, "action": "fire_now" }),
+        )
+        .expect_err("a manual pause takes precedence");
+    assert_eq!(blocked["code"], "INVALID_STATE");
+    send_input(&mut control, &session, &epoch, &view, "END THIS RUN\r");
+    let stopped = wait_change(&mut control, "target_done", &["fired"]);
+    assert_eq!(stopped["reason_code"], "stop-phrase");
+    wait_change(&mut control, "ended", &["fired"]);
+}

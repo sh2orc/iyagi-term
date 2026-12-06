@@ -48,6 +48,8 @@ import {
   type PoolKeyView,
 } from "../subscriptions/client";
 
+import { HandoffModelSettings } from "../terminal/HandoffModelFields";
+
 export function IntegrationPanel(): JSX.Element {
   const { t } = useI18n();
   // 컨트롤러는 앱 안에서만 산다(테스트 렌더에는 없다) — 없으면 게이트웨이
@@ -63,6 +65,7 @@ export function IntegrationPanel(): JSX.Element {
         <p>{t("settings.item.codexUsage.description")}</p>
         <button type="button" onClick={refreshUsageSoon}>{t("settings.usage.refresh")}</button>
       </section>
+      <HandoffModelSettings />
       <ClaudeUsagePanel />
       <ZaiPanel />
       <KimiPanel />

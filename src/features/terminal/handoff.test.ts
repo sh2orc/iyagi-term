@@ -1,0 +1,56 @@
+import { describe, expect, it } from "vitest";
+import { sanitizePreferences } from "../../store/preferences";
+import { handoffModelArgv, handoffQuota, withHandoffModel, type HandoffCandidate } from "./handoff";
+import type { ProviderUsage, UsageWindow } from "../subscriptions/types";
+
+describe("handoff model settings", () => {
+  it("passes the selected model and effort as arguments for the target CLI", () => {
+    expect(handoffModelArgv("codex", { model: "gpt-example", effort: "high" }))
+      .toEqual(["--model", "gpt-example", "-c", 'model_reasoning_effort="high"']);
+    expect(handoffModelArgv("claude", { model: "opus[1m]", effort: "max" }))
+      .toEqual(["--model", "opus[1m]", "--effort", "max"]);
+    expect(handoffModelArgv("zai", { model: "glm-5.4", effort: "high" }))
+      .toEqual(["--model", "sonnet", "--effort", "high"]);
+    expect(handoffModelArgv("opencode", { model: "openai/example", effort: "high" }))
+      .toEqual(["run", "--interactive", "--model", "openai/example", "--variant", "high"]);
+    expect(handoffModelArgv("kimi", { model: "kimi-code/k3", effort: "high" })).toEqual(["--model", "kimi-code/k3", "--prompt"]);
+    expect(handoffModelArgv("codex", { model: "", effort: "" })).toEqual([]);
+  });
+
+  it("restores each provider independently and rejects option-shaped input", () => {
+    const claude = { model: "sonnet", effort: "high" };
+    const zai = { model: "glm-5.4", effort: "" };
+    expect(sanitizePreferences({ handoffModels: { codex: { model: "--help", effort: "" }, claude, zai } }).handoffModels)
+      .toEqual({ claude, zai });
+  });
+
+  it("only attributes allowance to the verified OpenCode account or the Kimi CLI login", () => {
+    const base: HandoffCandidate = {
+      kind: "opencode", provider: "opencode", program: "/bin/opencode", interpreter: null, quota: "unknown",
+      selection: { model: "", effort: "" }, routes: { opencode_openai: true, kimi_models: ["kimi-code/k3"], kimi_catalog: [] },
+      usage: { provider: "codex", displayName: "Codex", status: "ready", detail: null, reasonCode: null, plan: null,
+        observedAt: Math.floor(Date.now()/1000), windows: [{ id: "primary", label: "5h", remainingPercent: 40, usedPercent: 60,
+          used: null, limit: null, resetsAt: null, windowDurationMinutes: 300 }] },
+    };
+    const check = (candidate: HandoffCandidate, model: string) => withHandoffModel(candidate, { model, effort: "" }).quota;
+    expect(check(base, "openai/demo")).toBe("available");
+    expect(check(base, "opencode/demo")).toBe("unknown");
+    expect(check({ ...base, routes: undefined }, "openai/demo")).toBe("unknown");
+    const kimi = { ...base, kind: "kimi", provider: "kimi" } as const;
+    expect(check(kimi, "kimi-code/k3")).toBe("available");
+    expect(check(kimi, "custom")).toBe("unknown");
+    expect(check({ ...kimi, usage: { ...base.usage!, reasonCode: "kimi_dashboard_key" } }, "kimi-code/k3")).toBe("unknown");
+  });
+
+  it("honors the selected model's own limit and never treats stale quota as available", () => {
+    const window = (id: string, remaining: number): UsageWindow => ({
+      id, label: id, remainingPercent: remaining, usedPercent: 100 - remaining, windowDurationMinutes: 300,
+      resetsAt: null, used: null, limit: null,
+    });
+    const usage: ProviderUsage = { provider: "claude", displayName: "Claude", status: "ready", reasonCode: null,
+      detail: null, plan: null, observedAt: 1000, windows: [window("five_hour", 80), window("model-scoped:Fable", 0)] };
+    expect(handoffQuota(usage, 1000000, "claude-fable-5")).toBe("blocked");
+    expect(handoffQuota(usage, 1000000, "sonnet")).toBe("available");
+    expect(handoffQuota(usage, 9000000, "sonnet")).toBe("unknown");
+  });
+});

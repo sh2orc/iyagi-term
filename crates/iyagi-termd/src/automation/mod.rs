@@ -26,6 +26,8 @@ mod inject;
 mod keys;
 mod progress;
 mod screen;
+pub(crate) use screen::Stripper;
+pub(crate) use writer::{mask_secrets, screen_digest};
 mod writer;
 
 use std::collections::{HashMap, VecDeque};
@@ -510,7 +512,7 @@ struct Live {
 /// 다 쓴(100%) 사용량 한도 창이 풀리는 가장 늦은 시각을 데몬 단조 ms로.
 fn limit_reset(limits: Option<&AgentUsageLimits>, now_mono: u64, now_wall: u64) -> Option<u64> {
     let limits = limits?;
-    [limits.five_hour, limits.seven_day]
+    [limits.five_hour, limits.seven_day, limits.provider_window]
         .into_iter()
         .flatten()
         .filter(|window| window.used_percent >= 100)
@@ -696,6 +698,7 @@ struct FireJob {
 /// AI가 보낼 글을 쓰는 보냄의 재료(정할 때의 것).
 struct WriterJob {
     goal: String,
+    continuous: bool,
     agent: Option<String>,
     /// 이 터미널에 AI가 써 보낸 최근 지시.
     sent: Vec<String>,
@@ -1259,10 +1262,11 @@ fn step_target(
                     };
                     let writer = spec.writer.as_ref().map(|writer| WriterJob {
                         goal: writer.goal.clone(),
+                        continuous: writer.continuous.unwrap_or(false),
                         agent: terminal.agent.clone(),
                         sent: t.ai_sent.clone(),
                         fires: t.fires,
-                        max_fires: spec.max_fires,
+                        max_fires: spec.effective_max_fires(),
                         avoid: spec
                             .stop_phrase
                             .iter()
@@ -1433,6 +1437,7 @@ fn compose_for(
         &endpoint,
         &writer::ComposeInput {
             goal: &ai.goal,
+            continuous: ai.continuous,
             agent: ai.agent.as_deref(),
             screen: &screen,
             sent: &ai.sent,
@@ -1730,7 +1735,11 @@ fn apply_outcome(
             // 마지막 단계를 보냈으면(차례대로) 또는 최대 횟수를 채웠으면 끝.
             let done = if rule.spec.step_count().is_some_and(|steps| t.fires >= steps) {
                 Some("steps-done")
-            } else if rule.spec.max_fires.is_some_and(|max| t.fires >= max) {
+            } else if rule
+                .spec
+                .effective_max_fires()
+                .is_some_and(|max| t.fires >= max)
+            {
                 Some("max-fires")
             } else {
                 None
@@ -3498,6 +3507,7 @@ mod tests {
         rt.rule.spec.text = String::new();
         rt.rule.spec.writer = Some(AutomationWriter {
             goal: "Ship the importer".into(),
+            continuous: None,
         });
         rt.rule.spec.max_fires = Some(5);
         rt.rule.spec.stop_phrase = None;
@@ -3620,6 +3630,7 @@ mod tests {
         rt.rule.spec.text = String::new();
         rt.rule.spec.writer = Some(AutomationWriter {
             goal: "Ship the importer".into(),
+            continuous: None,
         });
         rt.rule.spec.stop_phrase = None;
         assert!(rt.rule.spec.validate().is_ok());
@@ -3780,6 +3791,7 @@ mod tests {
         rt.rule.spec.text = String::new();
         rt.rule.spec.writer = Some(AutomationWriter {
             goal: "keep the build green".into(),
+            continuous: None,
         });
         rt.rule.spec.stop_phrase = None;
         let mut out = Outbox::default();

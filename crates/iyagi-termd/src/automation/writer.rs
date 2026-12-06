@@ -72,12 +72,6 @@ behalf of its user. Each time the agent finishes a turn, you decide what to type
 prompt next, so that it keeps working toward the user's goal without the user stepping in. \
 The user is away and wants the work to keep moving, so never wait for the user.
 
-Reply with exactly one of these:
-1. The next instruction for the agent: plain text addressed to the agent, with no preamble, \
-quotes or code fences. Write it in the language of the user's goal. Keep it short and specific.
-2. DONE, only when the goal has been achieved. You may add a colon and a one-line summary, as \
-in \"DONE: all tests pass\".
-
 Where the user would normally step in, decide for them and keep the agent going:
 - The agent asks a question or offers choices: answer it with the option that best serves \
 the goal.
@@ -397,6 +391,7 @@ pub(crate) fn endpoint(state: &DaemonState) -> Result<Option<Endpoint>, String> 
 pub fn get(state: &DaemonState) -> AutomationAiConfigResult {
     AutomationAiConfigResult {
         config: with_store(state, |store| store.config()),
+        supports_continuous: Some(true),
     }
 }
 
@@ -408,13 +403,17 @@ pub fn set(
     let config = with_store(state, |store| store.set(params))?;
     Ok(AutomationAiConfigResult {
         config: Some(config),
+        supports_continuous: Some(true),
     })
 }
 
 /// `automation.ai.clear`.
 pub fn clear(state: &DaemonState) -> Result<AutomationAiConfigResult, RpcError> {
     with_store(state, AiStore::clear)?;
-    Ok(AutomationAiConfigResult { config: None })
+    Ok(AutomationAiConfigResult {
+        config: None,
+        supports_continuous: Some(true),
+    })
 }
 
 /// `automation.ai.test`: 저장된 연결로 짧게 불러 본다(blocking — 별도 스레드에서 부른다).
@@ -536,14 +535,24 @@ pub(crate) enum Next {
     Done(Option<String>),
 }
 
+const INSTRUCTION_FORMAT: &str = "Reply with one short, specific instruction addressed to the agent \
+in the language of the user's goal, without preamble or code fences.";
+const STOP_ON_DONE: &str = "If the entire goal has been achieved, reply DONE, optionally followed \
+by a colon and a one-line summary.";
+const CONTINUE_INSTRUCTION: &str = "Review progress on the current task and carry out the next \
+implementation or verification step within its scope.";
+const KEEP_WORKING: &str = "The user selected continuous work. When a milestone is complete, \
+give the next concrete instruction within the user's goal, including verification or follow-up \
+work as appropriate. Only the user or the configured stop conditions end this rule.";
+
 /// 모델이 `HOLD`로 답했을 때 다시 묻는 말.
 const NO_HOLD: &str = "Do not wait for the user: they are away and want the work to keep \
-moving. Decide for them where needed and reply with the next instruction for the agent, or \
-DONE if the goal has been achieved.";
+moving. Decide for them where needed and reply according to the configured completion policy.";
 
 /// 다음 지시를 쓰는 데 주는 것.
 pub(crate) struct ComposeInput<'a> {
     pub goal: &'a str,
+    pub continuous: bool,
     /// 그 터미널에서 도는 AI CLI(`claude`·`codex` …).
     pub agent: Option<&'a str>,
     /// 최근에 보인 글자(제어 시퀀스를 걷어 낸 근사).
@@ -570,12 +579,17 @@ pub(crate) fn compose(
     if let Some(key) = endpoint.key.as_ref().filter(|key| key.len() >= 8) {
         prompt = prompt.replace(key.as_str(), MASKED);
     }
+    let completion = if input.continuous {
+        KEEP_WORKING
+    } else {
+        STOP_ON_DONE
+    };
     let mut messages = vec![
-        json!({ "role": "system", "content": SYSTEM_PROMPT }),
+        json!({ "role": "system", "content": format!("{SYSTEM_PROMPT}\n\n{INSTRUCTION_FORMAT} {completion}") }),
         json!({ "role": "user", "content": prompt }),
     ];
     let mut held = None;
-    for _ in 0..2 {
+    for attempt in 0..2 {
         let answer = chat_with_retries(
             endpoint,
             &Value::Array(messages.clone()),
@@ -584,6 +598,18 @@ pub(crate) fn compose(
         )?;
         match read_reply(&answer)? {
             Reply::Instruction(text) => return Ok(Next::Instruction(text)),
+            Reply::Done(_) if input.continuous => {
+                if !keep_going() {
+                    return Err(Failure::transient("the automation target changed"));
+                }
+                if attempt == 0 {
+                    messages.push(json!({ "role": "assistant", "content": "DONE" }));
+                    messages.push(json!({ "role": "user", "content": KEEP_WORKING }));
+                } else {
+                    // 목표에는 작성기 전용 지침도 있다. 터미널에 그대로 복사하지 않는다.
+                    return Ok(Next::Instruction(CONTINUE_INSTRUCTION.to_string()));
+                }
+            }
             Reply::Done(summary) => return Ok(Next::Done(summary)),
             Reply::Hold(reason) => {
                 if !keep_going() {
@@ -721,14 +747,14 @@ fn user_prompt(input: &ComposeInput<'_>) -> String {
          the bottom):\n<terminal>\n",
     );
     prompt.push_str(&screen_digest(&mask_secrets(input.screen), SCREEN_CHARS));
-    prompt.push_str("\n</terminal>\n\nReply with the next instruction or DONE.");
+    prompt.push_str("\n</terminal>");
     prompt
 }
 
 /// 최근 출력을 AI에게 줄 만큼 추린다: 글자 없는 줄(테두리·스피너·빈 줄)을 빼고, 숫자만
 /// 바뀌며 이어진 줄(경과 시간이 도는 상태 줄)은 마지막 것만, 가까이에서 되풀이된 줄(다시
 /// 그린 입력 칸·바닥 줄)은 나중 것만 두고, 뒤에서부터 `max_chars` 글자까지 담는다.
-fn screen_digest(raw: &str, max_chars: usize) -> String {
+pub(crate) fn screen_digest(raw: &str, max_chars: usize) -> String {
     let mut lines: Vec<String> = Vec::new();
     for line in raw.lines() {
         let line = squeeze_spaces(trim_frame(line));
@@ -832,7 +858,7 @@ const SECRET_NAMES: &[&str] = &[
 /// 터미널 출력에서 비밀로 보이는 값을 가린다 — 외부 API로 보내기 전에. 개인 키 블록, 잘
 /// 알려진 키·토큰 꼴(`sk-…`·`ghp_…`·`AKIA…`·JWT …), `Bearer …`·`Basic …`, 이름이 비밀번호·
 /// 토큰·키인 값(`API_KEY=…`·`"password": "…"`), 주소 안의 비밀번호(`://user:pass@`).
-fn mask_secrets(text: &str) -> String {
+pub(crate) fn mask_secrets(text: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut in_private_key = false;
     for line in text.split('\n') {
@@ -1948,6 +1974,7 @@ Tests:  12 passed
         let sent = vec!["Write the parser".to_string()];
         let prompt = user_prompt(&ComposeInput {
             goal: "Ship the CSV importer",
+            continuous: false,
             agent: Some("claude"),
             screen: "⏺ Parser done. Next?",
             sent: &sent,
@@ -2150,6 +2177,29 @@ Tests:  12 passed
     }
 
     #[test]
+    fn continuous_work_sends_an_instruction_even_if_the_writer_repeatedly_reports_done() {
+        let done = r#"{"choices":[{"message":{"content":"DONE: milestone complete"}}]}"#;
+        let continuous = ComposeInput {
+            continuous: true,
+            fires: 21,
+            ..input("", &[])
+        };
+        for (second, expected) in [
+            (INSTRUCTION_ANSWER, "Run the tests."),
+            (done, CONTINUE_INSTRUCTION),
+        ] {
+            let (base, server) = serve_seq(&[("200 OK", done), ("200 OK", second)]);
+            let reply = ask(&endpoint_at(&base, None), &continuous).unwrap();
+            assert_eq!(reply, Next::Instruction(expected.to_string()));
+            assert_eq!(server.join().unwrap().len(), 2);
+        }
+        let (base, server) = serve_seq(&[("200 OK", done)]);
+        let reply = ask(&endpoint_at(&base, None), &input("", &[])).unwrap();
+        assert_eq!(reply, Next::Done(Some("milestone complete".into())));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
     fn retry_after_reads_seconds_or_milliseconds() {
         use reqwest::header::{HeaderMap, HeaderValue};
         let headers = |pairs: &[(&'static str, &'static str)]| {
@@ -2335,6 +2385,7 @@ Tests:  12 passed
     fn input<'a>(screen: &'a str, sent: &'a [String]) -> ComposeInput<'a> {
         ComposeInput {
             goal: "Finish the importer",
+            continuous: false,
             agent: Some("codex"),
             screen,
             sent,

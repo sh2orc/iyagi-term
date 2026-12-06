@@ -240,6 +240,32 @@ export function serializeProfiles(profiles: LaunchProfile[]): string {
   return JSON.stringify(envelope, null, 2);
 }
 
+export function parseProfileImport(text: string): LaunchProfile[] {
+  const { profiles } = parseEnvelope(text);
+  const labels = new Set<string>();
+  for (const profile of profiles) {
+    if (labels.has(profile.label)) throw new Error(t("profile.error.importDuplicate", { label: profile.label }));
+    labels.add(profile.label);
+  }
+  return profiles;
+}
+
+/** 중복 ID는 첫 프로필에 남긴다. 새 ID를 고를 때는 목록 뒤쪽의 ID까지 제외한다. */
+function withUniqueProfileIds(profiles: LaunchProfile[], uuid: () => string): LaunchProfile[] {
+  const reserved = new Set(profiles.map((profile) => profile.id));
+  const seen = new Set<string>();
+  return profiles.map((profile) => {
+    if (profile.id.trim() && !seen.has(profile.id)) {
+      seen.add(profile.id);
+      return profile;
+    }
+    let id = uuid();
+    while (reserved.has(id)) id = uuid();
+    reserved.add(id);
+    return { ...profile, id };
+  });
+}
+
 // ------------------------------------------------------------------ 스토어
 
 export type ProfileMutationResult = { ok: true; id?: string } | { ok: false; error: string };
@@ -293,11 +319,12 @@ export function createProfilesStore(
       if (raw === null) return freshSeed();
       const { profiles } = parseEnvelope(raw);
       const seeded = readSeededKinds(storage);
-      if (SEED_KINDS.every((kind) => seeded.includes(kind))) return profiles;
-      const migrated = addUnseededProfiles(profiles, seeded, uuid);
-      if (migrated.length !== profiles.length) persist(migrated);
-      markAllSeeded();
-      return migrated;
+      const needsSeeds = SEED_KINDS.some((kind) => !seeded.includes(kind));
+      const migrated = needsSeeds ? addUnseededProfiles(profiles, seeded, uuid) : profiles;
+      const restored = withUniqueProfileIds(migrated, uuid);
+      if (restored.some((profile, index) => profile !== profiles[index])) persist(restored);
+      if (needsSeeds) markAllSeeded();
+      return restored;
     } catch {
       return freshSeed();
     }
@@ -313,10 +340,10 @@ export function createProfilesStore(
         return { ok: false, error: t("profile.error.duplicate", { label }) };
       }
       const profile: LaunchProfile = { ...input, label, id: input.id ?? uuid() };
-      const profiles = [...get().profiles, profile];
+      const profiles = withUniqueProfileIds([...get().profiles, profile], uuid);
       set({ profiles });
       persist(profiles);
-      return { ok: true, id: profile.id };
+      return { ok: true, id: profiles[profiles.length - 1].id };
     },
 
     updateProfile: (id, patch) => {
@@ -351,19 +378,14 @@ export function createProfilesStore(
     exportJson: () => serializeProfiles(get().profiles),
 
     importJson: (text) => {
-      let envelope: ProfileEnvelope;
+      let profiles: LaunchProfile[];
       try {
-        envelope = parseEnvelope(text);
+        profiles = withUniqueProfileIds(parseProfileImport(text), uuid);
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : t("profile.error.importFailed") };
       }
-      const labels = new Set<string>();
-      for (const p of envelope.profiles) {
-        if (labels.has(p.label)) return { ok: false, error: t("profile.error.importDuplicate", { label: p.label }) };
-        labels.add(p.label);
-      }
-      set({ profiles: envelope.profiles });
-      persist(envelope.profiles);
+      set({ profiles });
+      persist(profiles);
       return { ok: true };
     },
 

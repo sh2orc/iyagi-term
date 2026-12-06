@@ -346,6 +346,47 @@ describe("MissionList 작업 공간 정리(계약 D)", () => {
     ui.unmount();
   });
 
+  it("부분 정리 후 남긴 경로를 보면서 다시 확인할 수 있고, 모두 정리되면 재시도를 끝낸다", async () => {
+    const finished = fakeMission({ state: "completed", phase: "done" });
+    const workspaceUsage = async (): Promise<WorkspaceUsageResult> => ({
+      missions: [{ mission_id: finished.id, workspaces: 1, bytes: String(MB), cleanable: true, blocked_reason: null }],
+      total_bytes: String(MB),
+    });
+    const workspaceCleanup = vi.fn<DaemonClient["workspaceCleanup"]>()
+      .mockResolvedValueOnce({ removed: 1, freed_bytes: "512", kept: [{ path: "/work/remaining", reason: "dirty" }] })
+      .mockRejectedValueOnce(new RpcClientError("WORKSPACE_BUSY", "worktree locked"))
+      .mockResolvedValueOnce({ removed: 1, freed_bytes: String(MB), kept: [] });
+    installListClient([finished], [], { workspaceUsage, workspaceCleanup });
+    const ui = renderUi(<MissionList onClose={() => undefined} />);
+    await flushAsync();
+    const target = row(ui.container, finished.id);
+    const button = (id: string) => target.querySelector<HTMLButtonElement>(`[data-testid="workspace-cleanup-${id}"]`)!;
+    click(button("button"));
+    click(button("ok"));
+    await flushAsync();
+
+    expect(button("button").textContent).toBe(t("missions.workspaceCleanup.retryRemaining"));
+    click(button("button"));
+    click(button("cancel"));
+    expect(workspaceCleanup).toHaveBeenCalledTimes(1);
+    expect(target.textContent).toContain("/work/remaining");
+    click(button("button"));
+    click(button("ok"));
+    await flushAsync();
+    expect(target.querySelector('[role="alert"]')).not.toBeNull();
+    expect(target.textContent).toContain("/work/remaining");
+    click(target.querySelector("[data-testid=mission-error-action]")!);
+    expect(workspaceCleanup).toHaveBeenCalledTimes(2);
+    click(button("ok"));
+    await flushAsync();
+    expect(workspaceCleanup).toHaveBeenCalledTimes(3);
+    expect(workspaceCleanup.mock.calls.map(([params]) => params.mission_id)).toEqual(Array(3).fill(finished.id));
+    expect(target.textContent).toContain(t("missions.workspaceCleanup.done", { removed: 1, size: "1 MB" }));
+    expect(target.textContent).not.toContain("/work/remaining");
+    expect(button("button")).toBeNull();
+    ui.unmount();
+  });
+
   it("사용량 조회 실패는 조용히 숨기고, 정리 실패는 원인 문장 알림으로 보인다", async () => {
     const finished = fakeMission({ title: "배포 스크립트", state: "failed", phase: "done" });
     const failingUsage = vi.fn(async (_params: WorkspaceUsageParams): Promise<WorkspaceUsageResult> => {

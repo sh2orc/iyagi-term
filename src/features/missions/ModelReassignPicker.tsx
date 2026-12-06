@@ -36,10 +36,12 @@ export interface ModelReassignPickerProps {
 
 export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Element {
   const { t } = useI18n();
-  const [bindings, setBindings] = useState<Binding[] | null>(null);
+  const [catalog, setCatalog] = useState<Binding[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<MissionUiError | null>(null);
-  const allowed = props.mission.policy.allowed_binding_ids;
+  const bindings = catalog?.filter((binding) =>
+    binding.enabled && props.mission.policy.allowed_binding_ids.includes(binding.id)
+  ) ?? null;
   // 선택기를 연 순간(할 일이 바뀌면 그 순간)의 전제 — 사용자는 이 상태를 보고 모델을 바꾸기로 했다.
   const guardRef = useRef<TaskActionGuard | null>(null);
   if (guardRef.current === null || guardRef.current.taskId !== props.task.id) {
@@ -48,25 +50,23 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
 
   useEffect(() => {
     let alive = true;
-    setBindings(null);
+    setCatalog(null);
     const client = getMissionClient();
     if (!client) {
-      setBindings([]);
+      setCatalog([]);
       return;
     }
     client.bindingList().then(
       (result) => {
-        if (alive) setBindings(result.bindings.filter((binding) => binding.enabled && allowed.includes(binding.id)));
+        if (alive) setCatalog(result.bindings);
       },
       () => {
-        if (alive) setBindings([]);
+        if (alive) setCatalog([]);
       },
     );
     return () => {
       alive = false;
     };
-    // allowed_binding_ids는 mission prop과 함께 바뀐다 — 목록 재조회는 mission/task 단위로 충분하다.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.mission.id, props.task.id]);
 
   const pick = async (binding: Binding) => {
@@ -81,6 +81,7 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
     try {
       await mutateWithResync(props.mission.id, (latest) => {
         // 할 일이 사라졌거나 연 순간과 상태·배정·실행·시도 수가 달라졌으면 요청하지 않는다.
+        if (!latest.policy.allowed_binding_ids.includes(binding.id)) return null;
         if (!taskActionGuardHolds(useMissionStore.getState(), guard)) return null;
         return client.missionTaskControl({
           request_id: newRequestId(),

@@ -546,3 +546,397 @@ fn report_without_any_pane_evidence_records_nothing() {
         .expect_err("hostile session id must be rejected");
     assert_eq!(error["code"], "INVALID_ARGUMENT", "got {error}");
 }
+
+/// Drop the workbench connection before the source CLI reports its limit.
+/// The destination's fake subscription probe implements Claude's control
+/// protocol, so the real supervisor, journal and launcher run without inference.
+#[test]
+fn handoff_runs_after_the_last_workbench_disconnects() {
+    run_handoff(Recovery::Live);
+}
+
+#[test]
+fn handoff_reopens_checkpoint_after_source_exit_daemon_kill_and_partial_write() {
+    run_handoff(Recovery::RecordedQuota);
+}
+
+#[test]
+fn handoff_before_quota_requires_confirmation_after_restart() {
+    run_handoff(Recovery::ConfirmExit);
+}
+
+#[test]
+fn handoff_resumes_after_simulated_new_boot_with_prior_consent() {
+    run_handoff(Recovery::NewBoot);
+}
+
+#[test]
+fn committed_but_unstarted_shell_intent_can_be_retried_once() {
+    run_handoff(Recovery::PreSpawn);
+}
+
+#[test]
+fn ambiguous_starting_shell_intent_requires_inspection() {
+    run_handoff(Recovery::Ambiguous);
+}
+
+#[derive(PartialEq)]
+enum Recovery {
+    Live,
+    RecordedQuota,
+    ConfirmExit,
+    PreSpawn,
+    Ambiguous,
+    NewBoot,
+}
+
+fn run_handoff(mode: Recovery) {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let quota = matches!(
+        mode,
+        Recovery::Live | Recovery::RecordedQuota | Recovery::PreSpawn | Recovery::Ambiguous
+    );
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    let bin = cwd.join("node_modules/opencode-ai");
+    fs::create_dir_all(&bin).unwrap();
+    let source = bin.join("opencode");
+    fs::write(
+        &source,
+        r#"#!/bin/sh
+report() {
+  printf '{"hook_event_name":"%s","session_id":"ses_source"}' "$1" |
+    "$IYAGI_DAEMON_BIN" --data-dir "$IYAGI_DATA_DIR" hook --agent opencode
+}
+echo verified-source-record
+report SessionStart
+while [ ! -f trigger ]; do /bin/sleep 0.1; done
+echo post-disconnect-journal-record
+if [ -f report-limit ]; then report SubscriptionLimit; fi
+touch reported
+if [ -f end-source ]; then exit 0; fi
+read -r hold
+"#,
+    )
+    .unwrap();
+    let target = cwd.join("claude");
+    fs::write(&target, r#"#!/bin/sh
+case "$1" in
+  auth) echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}' ;;
+  --print)
+    read -r query
+    [ -f "$HOME/allow-target" ] || exit 1
+    echo '{"type":"control_response","response":{"request_id":"iyagi-usage","subtype":"success","response":{"rate_limits":{"five_hour":{"utilization":10}}}}}' ;;
+  *) printf '%s\n' "$@" > delivered; echo launch >> launches ;;
+esac
+"#).unwrap();
+    for file in [&source, &target] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let data = tempfile::tempdir().unwrap();
+    let path = format!("{}:/usr/bin:/bin", cwd.display());
+    let start_daemon = || {
+        DaemonProc::spawn_with_env(
+            data.path().into(),
+            "detached-handoff",
+            None,
+            &[("PATH", &path), ("HOME", cwd.to_str().unwrap())],
+        )
+    };
+    let mut daemon = start_daemon();
+    if mode == Recovery::Live {
+        fs::write(cwd.join("allow-target"), "").unwrap();
+    }
+    if quota {
+        fs::write(cwd.join("report-limit"), "").unwrap();
+    }
+    if !matches!(mode, Recovery::Live | Recovery::NewBoot) {
+        fs::write(cwd.join("end-source"), "").unwrap();
+    }
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let launch = control
+        .request(
+            "workload.launch",
+            shell_launch(&source, &cwd, cwd.to_str().unwrap()),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let pid = loop {
+        if let Some(agent) = agent_of(&mut control, &launch["workload_id"]) {
+            if agent["agent"] == "opencode"
+                && agent["session_id"] == "ses_source"
+                && agent["pid"].as_u64().unwrap_or(0) > 0
+            {
+                break agent["pid"].clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "source hook not observed");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let mut request = shell_launch(&target, &cwd, "");
+    request["env_overrides"] = json!({});
+    request["profile_id"] = json!("iyagi-handoff-claude");
+    let armed = control.request("session.handoff_rules", json!({
+        "action":"arm", "source_id":launch["session_id"], "pid":pid, "agent":"opencode", "conversation":"ses_source",
+        "resume_on_exit":mode == Recovery::NewBoot, "provider":"claude", "model":"", "request":request, "after_seq":"0", "prompt_header":"continue from journal\n",
+    })).unwrap();
+    assert_eq!(armed[0]["status"], "armed");
+    control.kill();
+    drop(control);
+    fs::write(cwd.join("trigger"), "").unwrap();
+    if mode != Recovery::Live {
+        let (mut monitor, _) = Client::control(&daemon.endpoint, &daemon.token);
+        if mode == Recovery::NewBoot {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cwd.join("reported").exists() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        } else {
+            wait_workload_state(
+                &mut monitor,
+                &launch["workload_id"],
+                &["SUCCEEDED"],
+                Duration::from_secs(15),
+            );
+        }
+        daemon.kill();
+        assert!(!cwd.join("launches").exists());
+        let path = data.path().join("data/handoff-rules.json");
+        let mut rules: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let row = &mut rules[launch["session_id"].as_str().unwrap()];
+        assert_eq!(row["checkpoint"]["quota"], quota);
+        if mode == Recovery::NewBoot {
+            row["identity"]["boot_id"] = json!("previous-boot");
+            // The PID may have been recycled by the new boot.
+            row["identity"]["pid"] = json!(std::process::id());
+            row["reservation"]["pid"] = json!(std::process::id());
+            // A torn last record still has a validated preceding prefix.
+            use std::io::Write;
+            let journal = data.path().join(format!(
+                "data/journals/{}.mtj",
+                launch["session_id"].as_str().unwrap()
+            ));
+            fs::OpenOptions::new()
+                .append(true)
+                .open(journal)
+                .unwrap()
+                .write_all(&[1, 0])
+                .unwrap();
+        } else if matches!(mode, Recovery::PreSpawn | Recovery::Ambiguous) {
+            use term_contracts::ids::{SessionId, WorkloadId};
+            use term_contracts::launch::{launch_fingerprint, LaunchRequest};
+            let request: LaunchRequest = serde_json::from_value(request.clone()).unwrap();
+            let fingerprint = launch_fingerprint(&request);
+            row["state"] = json!({"status":"launching","fingerprint":fingerprint});
+            let storage = term_storage::Storage::open(data.path().join("data/iyagi.db")).unwrap();
+            let workload = WorkloadId::generate();
+            let session = SessionId::generate();
+            storage
+                .record_launch_intent(term_storage::LaunchIntent {
+                    request_id: request.request_id,
+                    method: term_storage::RequestMethod::Launch,
+                    fingerprint,
+                    title: "fixture".into(),
+                    task_id: None,
+                    attempt_id: None,
+                    attempt_ordinal: 1,
+                    workload_id: workload.clone(),
+                    session_id: session.clone(),
+                    mode: request.mode,
+                    priority: request.priority,
+                    policy: request.policy,
+                    journal_relative_path: format!("journals/{session}.mtj"),
+                    journal_limit_bytes: 1048576,
+                    cols: 80,
+                    rows: 24,
+                })
+                .unwrap();
+            if mode == Recovery::Ambiguous {
+                storage.mark_starting(&workload).unwrap();
+            }
+        } else if mode == Recovery::RecordedQuota {
+            // The daemon had committed a claim, but had not called launch yet.
+            row["state"] = json!({"status":"launching","fingerprint":"uncommitted-fingerprint"});
+        }
+        fs::write(&path, serde_json::to_vec(&rules).unwrap()).unwrap();
+        fs::write(path.with_extension("tmp"), b"{").unwrap();
+        fs::write(cwd.join("allow-target"), "").unwrap();
+        daemon = start_daemon();
+        if mode == Recovery::Ambiguous {
+            let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let rows = client
+                    .request("session.handoff_rules", json!({"action":"list"}))
+                    .unwrap();
+                if rows[0]["status"] == "interrupted" {
+                    assert!(rows[0]["session_id"].is_string());
+                    break;
+                }
+                assert!(Instant::now() < deadline, "unexpected receipt: {rows}");
+                std::thread::sleep(Duration::from_millis(75));
+            }
+            assert!(!cwd.join("launches").exists());
+            return;
+        }
+        if mode == Recovery::ConfirmExit {
+            let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let rows = client
+                    .request("session.handoff_rules", json!({"action":"list"}))
+                    .unwrap();
+                if rows[0]["status"] == "review" {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "expected review: {rows}");
+                std::thread::sleep(Duration::from_millis(75));
+            }
+            assert!(!cwd.join("launches").exists());
+            let resume = json!({"action":"resume","source_id":launch["session_id"],"request_id":request["request_id"]});
+            for _ in 0..2 {
+                client
+                    .request("session.handoff_rules", resume.clone())
+                    .unwrap();
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !cwd.join("launches").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not deliver the offline handoff: {:?}",
+            fs::read_to_string(data.path().join("data/handoff-rules.json")).ok()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(fs::read_to_string(cwd.join("delivered"))
+        .unwrap()
+        .contains(if quota {
+            "post-disconnect-journal-record"
+        } else {
+            "verified-source-record"
+        }));
+    let (mut reopened, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let result = loop {
+        let result = reopened
+            .request("session.handoff_rules", json!({"action":"list"}))
+            .unwrap();
+        if result[0]["status"] != "launching" {
+            break result;
+        }
+        assert!(Instant::now() < deadline, "handoff receipt was not saved");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(result[0]["status"], "completed");
+    assert_eq!(result[0]["request_id"], request["request_id"]);
+    assert_eq!(
+        fs::read_to_string(cwd.join("launches")).unwrap(),
+        "launch\n"
+    );
+    if mode != Recovery::Live {
+        wait_workload_state(
+            &mut reopened,
+            &result[0]["workload_id"],
+            &["SUCCEEDED"],
+            Duration::from_secs(10),
+        );
+        daemon.kill();
+        // Restore exactly the state that is durable if a crash follows PTY
+        // creation but precedes publishing the completed receipt.
+        let db = rusqlite::Connection::open(data.path().join("data/iyagi.db")).unwrap();
+        let fingerprint: String = db
+            .query_row(
+                "SELECT fingerprint FROM requests WHERE workload_id=?1",
+                [result[0]["workload_id"].as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(db);
+        let path = data.path().join("data/handoff-rules.json");
+        let mut rules: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        rules[launch["session_id"].as_str().unwrap()]["state"] =
+            json!({"status":"launching","fingerprint":fingerprint});
+        fs::write(path, serde_json::to_vec(&rules).unwrap()).unwrap();
+        daemon = start_daemon();
+        let (mut reopened, _) = Client::control(&daemon.endpoint, &daemon.token);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let rows = reopened
+                .request("session.handoff_rules", json!({"action":"list"}))
+                .unwrap();
+            if rows == result {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "receipt was not recovered: {rows}"
+            );
+            std::thread::sleep(Duration::from_millis(75));
+        }
+        assert_eq!(
+            fs::read_to_string(cwd.join("launches")).unwrap(),
+            "launch\n"
+        );
+        return;
+    }
+    reopened
+        .request(
+            "workload.cancel",
+            json!({"request_id":common::uuid_v4(),"workload_id":launch["workload_id"]}),
+        )
+        .unwrap();
+}
+
+/// Both launch RPCs pass the initial ledger lookup before either commits.
+#[test]
+fn concurrent_handoff_launches_return_the_same_workload_and_spawn_once() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    let target = cwd.join("claude");
+    fs::write(&target, r#"#!/bin/sh
+if [ "$1" = auth ]; then
+  touch "probe.$$"
+  while :; do set -- probe.*; [ "$#" -ge 2 ] && break; sleep 0.05; done
+  echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}'
+else
+  echo launch >> launches
+fi
+"#).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let daemon = DaemonProc::spawn_with_env(
+        data.path().into(),
+        "concurrent-handoff",
+        None,
+        &[("HOME", cwd.to_str().unwrap()), ("PATH", "/usr/bin:/bin")],
+    );
+    let mut request = shell_launch(&target, &cwd, "");
+    request["profile_id"] = json!("iyagi-handoff-claude");
+    request["env_overrides"] = json!({});
+    let launch = || {
+        let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+        client.request("workload.launch", request.clone()).unwrap()
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let first = scope.spawn(launch);
+        let second = launch();
+        (first.join().unwrap(), second)
+    });
+    assert_eq!(a["workload_id"], b["workload_id"]);
+    assert_eq!(a["session_id"], b["session_id"]);
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    wait_workload_state(
+        &mut client,
+        &a["workload_id"],
+        &["SUCCEEDED"],
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        fs::read_to_string(cwd.join("launches")).unwrap(),
+        "launch\n"
+    );
+}

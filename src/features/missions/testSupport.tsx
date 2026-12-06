@@ -92,7 +92,7 @@ export function setValue(element: HTMLInputElement | HTMLTextAreaElement | HTMLS
 export function pressKey(
   element: Element,
   key: string,
-  options: { isComposing?: boolean; shiftKey?: boolean; ctrlKey?: boolean } = {},
+  options: { isComposing?: boolean; shiftKey?: boolean; ctrlKey?: boolean; keyCode?: number } = {},
 ): void {
   const event = new KeyboardEvent("keydown", {
     key,
@@ -103,6 +103,9 @@ export function pressKey(
   });
   if (options.isComposing !== undefined) {
     Object.defineProperty(event, "isComposing", { value: options.isComposing });
+  }
+  if (options.keyCode !== undefined) {
+    Object.defineProperty(event, "keyCode", { value: options.keyCode });
   }
   act(() => {
     element.dispatchEvent(event);

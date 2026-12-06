@@ -5,6 +5,9 @@ import type { Metric } from "../../generated/Metric";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { t } from "../../i18n";
 import { ResourceStrip } from "./ResourceStrip";
+import { GraphCollector, resourceHistory } from "./graphRing";
+import { GraphDrawer } from "./GraphDrawer";
+import { formatCores } from "./format";
 
 // SSR normally reads Zustand's initial snapshot; select the test's current sample.
 vi.mock("../../store/workbenchStore", async (importOriginal) => {
@@ -34,6 +37,44 @@ function highLabels(host: HostSample | null): string[] {
   const html = renderToStaticMarkup(<ResourceStrip />);
   return [...html.matchAll(/class="strip-segment strip-segment-high"[^>]*><span class="strip-label">([^<]+)/g)].map(m => m[1]);
 }
+
+describe("최근 자원 그래프", () => {
+  afterEach(() => {
+    useWorkbenchStore.getState().setGraphDrawer(false);
+    Object.values(resourceHistory.rings).forEach((ring) => ring.clear());
+  });
+
+  it("실측값만으로 최고·최저를 표시하고 중간에 빠진 측정 구간은 선으로 잇지 않는다", () => {
+    useWorkbenchStore.getState().setGraphDrawer(true);
+    resourceHistory.push(sample(80));
+    const missing = sample(99);
+    missing.cpu_cores_used.quality = "unavailable";
+    resourceHistory.push(missing);
+    let html = renderToStaticMarkup(<GraphDrawer />);
+    expect(html).toContain(t("monitor.graph.currentHigh", { current: "—", extreme: formatCores(8) }));
+    resourceHistory.push(sample(0));
+    html = renderToStaticMarkup(<GraphDrawer />);
+    expect(html).toContain(t("monitor.graph.currentHigh", { current: formatCores(0), extreme: formatCores(8) }));
+    expect(html).toContain(t("monitor.graph.currentLow", { current: "1000 B", extreme: "10 B" }));
+    const cpuPath = html.match(/<path d="([^"]+)"/)?.[1];
+    expect(cpuPath?.match(/M/g)).toHaveLength(2);
+    expect(cpuPath).not.toContain("L");
+  });
+
+  it("인터페이스·디스크가 바뀌면 이전 장치의 극값을 새 장치에 포함하지 않는다", () => {
+    const graph = new GraphCollector();
+    graph.push(sample(80));
+    const next = sample(20);
+    next.interfaces[0].name = "en2";
+    next.interfaces[0].rx_bytes_per_sec = metric(4096);
+    next.disks[0].mount = "/work";
+    graph.push(next);
+    expect(graph.rings.netRxBytesPerSec.toArray()).toEqual([4096]);
+    expect(graph.rings.netTxBytesPerSec.length).toBe(1);
+    expect(graph.rings.diskFreeGiB.toArray()).toEqual([800 / 1024 ** 3]);
+    expect(graph.rings.cpuCores.toArray()).toEqual([8, 2]);
+  });
+});
 /** label → { title, extra } (SSR 마크업을 세그먼트 단위로 쪼갠다). */
 function segment(host: HostSample, label: string): { title: string; extra: string } {
   useWorkbenchStore.setState({ host });
@@ -104,6 +145,31 @@ describe("resource strip CPU pressure", () => {
 // RAM은 시스템 전체 물리 메모리(사용/전체)다. '사용'은 OS의 used_memory를
 // 우선 쓰고(활성 모니터와 같음), 없는 옛 데몬만 total-available로 되돌린다.
 describe("resource strip RAM basis", () => {
+  it("uses the same RAM sample in the five-minute graph and the strip, including measured zero", () => {
+    const graph = new GraphCollector();
+    const host = sample(20);
+    for (const used of [450, 0]) {
+      host.physical_used_bytes = { ...metric(String(used)), source: "os" };
+      graph.push(host);
+      expect(graph.rings.ramUsedGiB.last).toBe(used / 1024 ** 3);
+      expect(graph.metrics()?.ramUsedGiB).toMatchObject({ source: "os", quality: "measured" });
+      expect(segment(host, "RAM").title).toContain(`사용률 ${used / 10}%`);
+    }
+  });
+
+  it("estimates missing OS usage for older daemons and leaves a missing sample when available memory cannot be measured", () => {
+    const graph = new GraphCollector();
+    const host = sample(20);
+    graph.push(host);
+    expect(graph.rings.ramUsedGiB.last).toBe(200 / 1024 ** 3);
+    expect(graph.metrics()?.ramUsedGiB?.quality).toBe("estimated");
+    host.physical_available_bytes = { ...metric("800"), quality: "unavailable", reason: "no reading" };
+    graph.push(host);
+    expect(graph.rings.ramUsedGiB.last).toBeNull();
+    expect(graph.metrics()?.ramUsedGiB?.unavailableReason).toBe("no reading");
+    expect(segment(host, "RAM").title).toBe("no reading");
+  });
+
   it("shows the daemon-reported used figure over total - available", () => {
     const host = sample(20); // available=800 → total-available=200
     host.physical_used_bytes = metric("450"); // OS used differs from 200

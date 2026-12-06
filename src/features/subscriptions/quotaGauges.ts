@@ -14,9 +14,10 @@ export function quotaGauges(providers: ProviderUsage[]): QuotaGauge[] {
   return providers.flatMap((provider) => {
     if (provider.status !== "ready") return [];
     // 주간 데이터가 없을 때 단기 사용량을 7일 기준으로 대신 표시하지 않는다.
+    const accountWindows = provider.windows.filter(window => !window.id.startsWith("model-scoped:"));
     const window = provider.provider === "codex"
-      ? provider.windows.find((window) => window.windowDurationMinutes === WEEK_MINUTES)
-      : primaryWindow(provider.windows.filter((window) => !window.id.startsWith("model-scoped:")));
+      ? accountWindows.find((window) => window.windowDurationMinutes === WEEK_MINUTES)
+      : primaryWindow(accountWindows);
     const gauges: QuotaGauge[] = window
       ? [{ provider: provider.provider, name: provider.displayName, remaining: Math.min(100, Math.max(0, Math.round(window.remainingPercent))) }]
       : [];

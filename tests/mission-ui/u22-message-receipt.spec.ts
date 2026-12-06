@@ -22,7 +22,7 @@ for (const layout of ["700", "zoom200"] as const) {
           return result;
         };
         const snapshot = await client.missionSnapshot({ mission_id: id, snapshot_id: null, cursor: null });
-        return snapshot.entities.flatMap(e => "Message" in e && e.Message.role === "user" ? [e.Message] : []);
+        return snapshot.entities.flatMap(e => e.kind === "message" && e.value.role === "user" ? [e.value] : []);
       }, missionId);
       if (recipient === "task") {
         await page.getByTestId("toggle-detail").click();
@@ -66,7 +66,7 @@ for (const layout of ["700", "zoom200"] as const) {
       const messages = await page.evaluate(async id => {
         const client = window.__mockDaemon!.client as MockDaemonClient;
         const snapshot = await client.missionSnapshot({ mission_id: id, snapshot_id: null, cursor: null });
-        return snapshot.entities.flatMap(e => "Message" in e && e.Message.role === "user" ? [e.Message] : []);
+        return snapshot.entities.flatMap(e => e.kind === "message" && e.value.role === "user" ? [e.value] : []);
       }, missionId);
       const added = messages.filter(message => !before.some(old => old.id === message.id));
       expect(messages).toHaveLength(before.length + 1);

@@ -55,6 +55,20 @@ describe("OpenCode terminal session reporters", () => {
       ["--data-dir", "/app data", "hook", "--agent", "opencode"], expect.objectContaining({ stdio: ["pipe", "ignore", "ignore"] }));
   });
 
+  it("only forwards a subscription exhaustion for the active session and drops the provider body", async () => {
+    const hooks = await serverPlugin({ client: {}, directory: "/repo" });
+    await hooks.event({ event: { type: "session.created", properties: { info: { id: "main" } } } });
+    const fail = (sessionID: string, statusCode: number, code: string) => hooks.event({ event: {
+      type: "session.error", properties: { sessionID, error: { data: { statusCode,
+        responseBody: JSON.stringify({ error: { code, message: "private detail" } }) } } },
+    } });
+    await fail("child", 429, "usage_limit_reached");
+    await fail("main", 429, "rate_limit_exceeded");
+    await fail("main", 503, "usage_limit_reached");
+    await fail("main", 429, "usage_limit_reached");
+    expect(reports.slice(1)).toEqual([{ hook_event_name: "SubscriptionLimit", session_id: "main", cwd: "/repo" }]);
+  });
+
   it("tracks existing conversations selected in the TUI without sending a prompt", async () => {
     vi.useFakeTimers();
     const route = { current: { name: "session", params: { sessionID: "ses_first" } } };

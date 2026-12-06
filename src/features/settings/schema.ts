@@ -116,6 +116,7 @@ export const SETTINGS_ITEMS: readonly SettingsItemDef[] = [
     "업데이트",
     "실행 관리자",
   ]),
+  item("loginAgent", "general", ["LaunchAgent", "launchd", "macOS", "자동 시작", "로그인", "startup"]),
   item("fontSize", "terminal", ["font", "글꼴", "폰트", "크기", "zoom", "확대"]),
   item("fontFamily", "terminal", ["font", "글꼴", "폰트", "family", "서체"]),
   item("cursorStyle", "terminal", ["cursor", "커서", "block", "underline", "bar", "커서 모양"]),
@@ -209,6 +210,7 @@ export const SETTINGS_ITEMS: readonly SettingsItemDef[] = [
   item("tabSwitchEffect", "trackpad", ["animation", "애니메이션", "전환", "효과", "transition", "슬라이드", "slide", "motion", "모션"]),
   item("claudeFullAutonomy", "integrations", ["claude", "자율", "권한", "autonomy", "permissions"]),
   item("codexFullAutonomy", "integrations", ["codex", "자율", "권한", "autonomy", "permissions"]),
+  item("handoffModels", "integrations", ["model", "effort", "handoff", "모델", "추론", "전환"]),
   item("codexUsage", "integrations", ["codex", "subscription", "구독", "사용량", "quota"]),
   item("claudeUsage", "integrations", ["claude", "statusline", "구독", "사용량", "quota"]),
   item("apiKeyPool", "integrations", [
@@ -322,10 +324,10 @@ function haystack(values: readonly string[]): string {
 }
 
 /** 항목 검색: 라벨·설명·키워드·소속 그룹 이름까지 본다. */
-export function searchItems(query: string, t: Translate): SettingsItemDef[] {
+export function searchItems(query: string, t: Translate, include: (entry: SettingsItemDef) => boolean = () => true): SettingsItemDef[] {
   const needle = normalize(query);
   if (needle.length === 0) return [];
-  return SETTINGS_ITEMS.filter((entry) =>
+  return SETTINGS_ITEMS.filter((entry) => include(entry) &&
     haystack([
       entry.id,
       t(entry.labelKey),
@@ -341,10 +343,10 @@ export function searchItems(query: string, t: Translate): SettingsItemDef[] {
  * 목록에 남긴다. 폼이 통째로 들어간 그룹(관리 실행·프로필·호환성)은
  * 항목 정의가 없으므로 이름·설명으로만 걸린다.
  */
-export function searchGroups(query: string, t: Translate): SettingsGroupDef[] {
+export function searchGroups(query: string, t: Translate, include?: (entry: SettingsItemDef) => boolean): SettingsGroupDef[] {
   const needle = normalize(query);
   if (needle.length === 0) return [...SETTINGS_GROUPS];
-  const hit = new Set(searchItems(query, t).map((entry) => entry.group));
+  const hit = new Set(searchItems(query, t, include).map((entry) => entry.group));
   return SETTINGS_GROUPS.filter(
     (entry) =>
       hit.has(entry.id) ||

@@ -58,9 +58,9 @@ test.describe(browserName, () => {
   const browser = browserName === "webkit" ? webkit : chromium;
 for (const layout of ["700", "zoom200"] as const) {
   for (const recipient of ["lead", "task", "replacement"] as const) {
-    test(`브라우저 종료·재시작 뒤 ${recipient} 요청을 복원한다: ${layout}`, async ({}, testInfo) => {
+    test(`브라우저 종료·재시작 뒤 ${recipient} 요청을 복원한다: ${layout}`, async ({ baseURL }, testInfo) => {
       const profile = await mkdtemp(join(tmpdir(), "iyagi-message-restart-"));
-      const options = { headless: true, baseURL: "http://localhost:5183", viewport: { width: layout === "700" ? 700 : 1440, height: 900 } };
+      const options = { headless: true, baseURL, viewport: { width: layout === "700" ? 700 : 1440, height: 900 } };
       let context = await browser.launchPersistentContext(profile, options);
       try {
         let page = await context.newPage(); await prepare(page);
@@ -140,9 +140,9 @@ for (const layout of ["700", "zoom200"] as const) {
   }
 }
 
-test("서로 다른 창의 IndexedDB transaction은 같은 수신자의 요청 하나만 저장한다", async () => {
+test("서로 다른 창의 IndexedDB transaction은 같은 수신자의 요청 하나만 저장한다", async ({ baseURL }) => {
   const browserProcess = await browser.launch({ headless: true });
-  const context = await browserProcess.newContext({ baseURL: "http://localhost:5183" });
+  const context = await browserProcess.newContext({ baseURL });
   try {
   const page = await context.newPage();
   await prepare(page);

@@ -17,4 +17,4 @@ seven_day?: AgentUsageLimitWindow | null,
 /**
  * 관찰 시각(unix ms).
  */
-observed_at_unix_ms: number, };
+observed_at_unix_ms: number, provider_window?: AgentUsageLimitWindow | null, };

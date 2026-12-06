@@ -47,8 +47,8 @@ import { newRequestId, useArtifactText } from "./viewUtils";
 import { readArtifactText } from "./bodyCache";
 import { UsageSummary } from "./UsageSummary";
 import { FindingReview } from "./FindingReview";
+import { ManifestFileList } from "./ManifestFileList";
 import {
-  MANIFEST_VISIBLE_LIMIT,
   formatManifestBytes,
   manifestChangeLabelKey,
   parseCandidateManifest,
@@ -919,7 +919,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
 
         <section className="mission-result-section">
           <h4>{t("missions.result.changes")}</h4>
-          <CandidateChanges candidate={candidate} />
+          <CandidateChanges key={candidate?.manifest_ref.id} candidate={candidate} />
         </section>
 
         <section className="mission-result-section">
@@ -995,8 +995,6 @@ function CandidateChanges(props: { candidate: Candidate | null }): JSX.Element {
   if (!props.candidate) return <p className="muted">{t("missions.detail.noChanges")}</p>;
   const parsed = parseCandidateManifest(manifest.text);
   const loading = manifest.text === null && !manifest.error;
-  const visible = parsed.entries.slice(0, MANIFEST_VISIBLE_LIMIT);
-  const hidden = parsed.entries.length - visible.length;
   const commit = props.candidate.commit_oid.slice(0, 10);
   return (
     <div>
@@ -1007,25 +1005,18 @@ function CandidateChanges(props: { candidate: Candidate | null }): JSX.Element {
             ? t("missions.result.changesUnreadable", { commit })
             : t("missions.result.changesSummary", { count: parsed.entries.length, commit })}
       </p>
-      {visible.length > 0 ? (
-        <ul className="mission-changes-list result-review-files">
-          {visible.map((entry) => {
-            const labelKey = manifestChangeLabelKey(entry.change);
-            return (
-              <li key={entry.path} className={`change-${entry.change}`} data-testid="result-file">
-                <span className="result-review-change">{labelKey ? t(labelKey) : entry.change}</span>{" "}
-                <span className="result-review-path">{entry.path}</span>
-                {entry.bytes !== null ? <span className="muted"> · {formatManifestBytes(entry.bytes)}</span> : null}
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
-      {hidden > 0 ? (
-        <p className="muted" data-testid="result-files-more">
-          {t("missions.result.changesMore", { count: hidden })}
-        </p>
-      ) : null}
+      <ManifestFileList entries={parsed.entries} className="mission-changes-list result-review-files">
+        {(entry) => {
+          const labelKey = manifestChangeLabelKey(entry.change);
+          return (
+            <li key={entry.path} className={`change-${entry.change}`} data-testid="result-file">
+              <span className="result-review-change">{labelKey ? t(labelKey) : entry.change}</span>{" "}
+              <span className="result-review-path">{entry.path}</span>
+              {entry.bytes !== null ? <span className="muted"> · {formatManifestBytes(entry.bytes)}</span> : null}
+            </li>
+          );
+        }}
+      </ManifestFileList>
     </div>
   );
 }

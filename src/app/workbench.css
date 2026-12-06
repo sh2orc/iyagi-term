@@ -305,6 +305,9 @@ button.primary {
   display: flex;
   min-width: 220px;
   max-width: 360px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   flex-direction: column;
   padding: 4px;
   border: 1px solid var(--border);
@@ -316,6 +319,10 @@ button.primary {
   font-size: 12px;
   user-select: none;
   animation: context-menu-in 80ms ease-out;
+}
+
+.context-menu > * {
+  flex-shrink: 0;
 }
 
 @keyframes context-menu-in {
@@ -2016,14 +2023,44 @@ button.primary {
 
 /* quota 재개 포기(stale) 알림의 행: 본문 버튼 + "재개" 액션 버튼. */
 .notif-item.has-action {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: stretch;
   gap: 4px;
 }
 
 .notif-item.has-action > button:first-child {
-  flex: 1 1 auto;
   min-width: 0;
+}
+
+.notif-detail {
+  grid-column: 1 / -1;
+}
+
+.notif-detail button {
+  display: inline-flex;
+  width: auto;
+  align-items: center;
+  color: var(--fg-muted);
+}
+
+.notif-detail button::before {
+  content: "";
+  width: 0;
+  height: 0;
+  border-block: 4px solid transparent;
+  border-left: 6px solid currentColor;
+}
+
+.notif-detail button[aria-expanded="true"]::before {
+  transform: rotate(90deg);
+}
+
+.notif-detail p {
+  margin: 0 8px 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
 /* 액션 버튼은 명시적 사용자 제스처다 — 보조색으로 눈에 띄게. */
@@ -2858,3 +2895,31 @@ body.layout-dragging.layout-drop-blocked * {
   gap: 12px;
   margin-top: 8px;
 }
+
+.handoff-dialog p, .handoff-dialog pre {
+  overflow-wrap: anywhere;
+}
+.handoff-dialog pre {
+  max-height: 12rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.handoff-dialog summary { cursor: pointer; }
+.handoff-choice {
+  display: grid;
+  gap: 0.35rem;
+  margin-block: 1rem;
+}
+.handoff-choice .modal-actions { margin-top: 0.25rem; }
+
+.handoff-model-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: end;
+  min-width: 0;
+  margin: 8px 0;
+}
+.handoff-model-fields label { display: grid; gap: 4px; min-width: 0; }
+.handoff-model-fields input { width: 15ch; max-width: 100%; }

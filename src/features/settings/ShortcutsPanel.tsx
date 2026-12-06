@@ -11,7 +11,7 @@
  *   앱 조합을 셸에 돌려주고 싶은 사용자의 유일한 출구.
  */
 
-import { useEffect, useState } from "react";
+import { useState, type KeyboardEvent } from "react";
 import { useI18n } from "../../i18n";
 import {
   OVERRIDABLE_ACTIONS,
@@ -33,36 +33,39 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
   const [capturing, setCapturing] = useState<ShortcutAction | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
 
-  useEffect(() => {
+  function endCapture(): void {
+    setCapturing(null);
+    setCaptureError(null);
+  }
+
+  function recordKey(event: KeyboardEvent<HTMLButtonElement>): void {
     if (!capturing) return;
-    const onKeyDown = (event: KeyboardEvent): void => {
-      event.preventDefault();
-      event.stopPropagation();
-      if (event.key === "Escape") {
-        setCapturing(null);
-        setCaptureError(null);
-        return;
-      }
-      // 수정키 단독 입력은 조합이 아니므로 계속 기다린다.
-      if (["Control", "Shift", "Alt", "Meta"].includes(event.key)) return;
-      const binding: KeyBinding = {
-        code: event.code,
-        ctrl: event.ctrlKey,
-        meta: event.metaKey,
-        shift: event.shiftKey,
-      };
-      const errorKey = validateOverrideFor(capturing, binding, overrides, props.platform);
-      if (errorKey) {
-        setCaptureError(t(errorKey));
-        return;
-      }
-      usePreferences.getState().setShortcutOverride(capturing, binding);
-      setCapturing(null);
-      setCaptureError(null);
+    if (event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      endCapture();
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape") {
+      endCapture();
+      return;
+    }
+    // 수정키 단독 입력은 조합이 아니므로 계속 기다린다.
+    if (["Control", "Shift", "Alt", "Meta"].includes(event.key)) return;
+    const binding: KeyBinding = {
+      code: event.code,
+      ctrl: event.ctrlKey,
+      meta: event.metaKey,
+      shift: event.shiftKey,
     };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [capturing, overrides, props.platform, t]);
+    const errorKey = validateOverrideFor(capturing, binding, overrides, props.platform);
+    if (errorKey) {
+      setCaptureError(t(errorKey));
+      return;
+    }
+    usePreferences.getState().setShortcutOverride(capturing, binding);
+    endCapture();
+  }
 
   const persistedErrors = validateShortcutOverrides(overrides, props.platform);
   const labelFor = (action: ShortcutAction): string =>
@@ -110,21 +113,22 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
               <span className="shortcut-override-binding">
                 {overrideLabel(action, overrides) ?? t("settings.shortcuts.default")}
               </span>
-              {capturing === action ? (
-                <span className="shortcut-capturing" role="status">
-                  {t("settings.shortcuts.capturing")}
-                </span>
-              ) : (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.currentTarget.focus();
+                  setCapturing(action);
+                  setCaptureError(null);
+                }}
+                onKeyDown={capturing === action ? recordKey : undefined}
+                onBlur={capturing === action ? endCapture : undefined}
+              >
+                {capturing === action ? (
+                  <span className="shortcut-capturing" role="status">{t("settings.shortcuts.capturing")}</span>
+                ) : t("settings.shortcuts.change")}
+              </button>
+              {capturing !== action && (
                 <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCapturing(action);
-                      setCaptureError(null);
-                    }}
-                  >
-                    {t("settings.shortcuts.change")}
-                  </button>
                   <button
                     type="button"
                     onClick={() => usePreferences.getState().setShortcutOverride(action, "pass")}

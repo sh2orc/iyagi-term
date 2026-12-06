@@ -97,7 +97,7 @@
 /* ---- 결정 요청 패널(DecisionPanel) ------------------------------------------ */
 
 .mission-decision.mission-decision-bounded {
-  max-height: 50vh;
+  max-height: 50%;
   overflow-y: auto;
   flex-shrink: 0;
 }

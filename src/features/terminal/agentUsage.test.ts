@@ -32,21 +32,33 @@ function limits(
 }
 
 describe("blockedWindow", () => {
+  it("공급자가 기간을 밝히지 않은 한도 신호는 최근 관찰일 때만 표시한다", () => {
+    const reported = agent({ provider_window: { used_percent: 100 }, observed_at_unix_ms: 1000 });
+    expect(blockedWindow(reported, 1000)?.used_percent).toBe(100);
+    expect(blockedWindow(reported, 301000)).toBeNull();
+  });
+
   it("100% 이상인 창만 본다", () => {
-    expect(blockedWindow(agent(limits([99, 500])))).toBeNull();
-    expect(blockedWindow(agent(limits([100, 500])))).not.toBeNull();
+    expect(blockedWindow(agent(limits([99, 500])), 0)).toBeNull();
+    expect(blockedWindow(agent(limits([100, 500])), 0)).not.toBeNull();
     expect(blockedWindow(agent(null))).toBeNull();
     expect(blockedWindow(agent(undefined))).toBeNull();
   });
 
   it("여러 창이 막혔으면 리셋이 가장 이른 것이 이긴다", () => {
-    const best = blockedWindow(agent(limits([100, 900], [100, 300])));
+    const best = blockedWindow(agent(limits([100, 900], [100, 300])), 0);
     expect(best?.resets_at_unix_ms).toBe(300);
+  });
+
+  it("단기 한도가 풀린 뒤에도 주간 한도와 전환 배지를 유지한다", () => {
+    const quota = agent(limits([100, 1000], [100, 300000]));
+    expect(blockedWindow(quota, 200000)?.resets_at_unix_ms).toBe(300000);
+    expect(tabUsageLimitResetsAt({ a: { agent: quota } }, makeRoot(["a"]), 200000)).toBe(300000);
   });
 
   it("리셋을 모르는 창은 정적 폴백 — 시각을 아는 창이 있으면 진다", () => {
     expect(blockedWindow(agent(limits([100, null])))?.resets_at_unix_ms).toBeNull();
-    const timed = blockedWindow(agent(limits([100, null], [100, 700])));
+    const timed = blockedWindow(agent(limits([100, null], [100, 700])), 0);
     expect(timed?.resets_at_unix_ms).toBe(700);
   });
 });
@@ -66,15 +78,15 @@ describe("tabUsageLimitResetsAt", () => {
       a: { agent: agent(limits([100, 900])) },
       b: { agent: agent(limits([42, 100])) },
     };
-    expect(tabUsageLimitResetsAt(panes, makeRoot(["a", "b"]))).toBe(900);
+    expect(tabUsageLimitResetsAt(panes, makeRoot(["a", "b"]), 0)).toBe(900);
 
     panes.b = { agent: agent(limits([100, null])) };
-    expect(tabUsageLimitResetsAt(panes, makeRoot(["a", "b"]))).toBe(900);
+    expect(tabUsageLimitResetsAt(panes, makeRoot(["a", "b"]), 0)).toBe(900);
 
     panes.a = { agent: agent(limits([30, 100])) };
-    expect(tabUsageLimitResetsAt(panes, makeRoot(["a", "b"]))).toBeNull();
+    expect(tabUsageLimitResetsAt(panes, makeRoot(["a", "b"]), 0)).toBeNull();
 
     panes.b = { agent: null };
-    expect(tabUsageLimitResetsAt(panes, makeRoot(["a", "b"]))).toBeUndefined();
+    expect(tabUsageLimitResetsAt(panes, makeRoot(["a", "b"]), 0)).toBeUndefined();
   });
 });

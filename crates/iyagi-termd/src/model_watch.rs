@@ -277,6 +277,7 @@ fn refresh_cached<T>(slot: &mut Option<Cached<T>>, path: &Path, load: impl FnOnc
 /// Codex rollout 꼬리에서 읽은 것 — 세션 설정(모델·effort)과 차례 상태.
 #[derive(Debug, Clone, Default)]
 struct CodexRollout {
+    limits: Option<AgentUsageLimits>,
     model: Option<(u64, ModelObservation)>,
     turn: Option<CodexTurn>,
 }
@@ -386,6 +387,7 @@ impl ModelWatch {
     /// 캐시 파일이 없거나 아직 못 읽었으면 `None`.
     pub fn usage_limits(&self) -> Option<AgentUsageLimits> {
         self.limits.as_ref().and_then(|cached| cached.value)
+            .or_else(|| self.rollout.as_ref()?.value.limits)
     }
 
     /// [`codex_config_target`]이 이 pane을 골랐을 때 — 바뀐 설정을 즉시 반영한다.
@@ -439,6 +441,7 @@ pub fn refresh(
             watch.provider = None;
             codex_current(ctx, resolved, brief.map(|b| b.pid), watch)
         }
+        "opencode" => watch.defaults.clone().filter(|o| !o.is_empty()).map(|o| (o, AgentModelSource::Defaults)),
         "kimi" => match kimi_current(ctx, watch) {
             Some((observation, source, provider)) => {
                 watch.provider = provider;
@@ -661,6 +664,7 @@ fn codex_current(
             refresh_cached(&mut watch.rollout, &path, |path| {
                 let tail = agent_model::read_tail(path, agent_model::TAIL_READ_MAX);
                 CodexRollout {
+                    limits: tail.as_deref().and_then(crate::agent_usage::codex_rollout_limits),
                     model: tail.as_deref().and_then(agent_model::codex_rollout_model),
                     turn: tail.as_deref().and_then(agent_model::codex_rollout_turn),
                 }
@@ -936,6 +940,7 @@ mod tests {
 
         // 차단 스냅숏이 기록되면 다음 틱에 반영한다.
         let blocked = AgentUsageLimits {
+            provider_window: None,
             five_hour: Some(AgentUsageLimitWindow {
                 used_percent: 100,
                 resets_at_unix_ms: Some(1_790_000_000_000),
@@ -951,6 +956,7 @@ mod tests {
 
         // 해제된 창으로 재기록되면 즉시 따라간다(배지 소거 경로).
         let cleared = AgentUsageLimits {
+            provider_window: None,
             five_hour: Some(AgentUsageLimitWindow {
                 used_percent: 40,
                 resets_at_unix_ms: Some(1_790_003_600_000),

@@ -21,6 +21,8 @@ pub mod daemon_manager;
 mod hooks_json;
 pub mod ime;
 pub mod kimi;
+#[cfg(target_os = "macos")]
+pub mod login_agent;
 pub mod paste_image;
 /// zsh `ccd`/`ccg` 런치 프로필 설치(동의 기반 — hooks 연동과 같은 계약).
 pub mod shell_profiles;

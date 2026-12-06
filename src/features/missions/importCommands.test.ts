@@ -37,6 +37,7 @@ describe("importCommands", () => {
     expect(headRelation(COMMIT, candidate)).toBe("at_commit");
     expect(headRelation("f".repeat(40), candidate)).toBe("moved");
     expect(recommendedImport("at_base")).toBe("merge");
+    expect(recommendedImport("at_commit")).toBe("diff");
     expect(recommendedImport("moved")).toBe("branch");
     expect(recommendedImport("unknown")).toBe("branch");
     expect(isOid(COMMIT)).toBe(true);

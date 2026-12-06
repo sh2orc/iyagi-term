@@ -28,6 +28,8 @@ export function isTerminalReport(data: string): boolean {
   if (data.length < 2 || data[0] !== "\x1b") return false;
   if (REPORT_INTRODUCERS.has(data[1])) return true;
   if (data[1] !== "[") return false; // SS3(`ESC O …`) 기능키 등은 사용자 입력
+  // DECSET 1004: 초점 획득·해제는 이 pane의 상태만 보고한다.
+  if (data === "\x1b[I" || data === "\x1b[O") return true;
   // 마우스 추적: X10 `CSI M …`, SGR `CSI < … M|m`.
   if (data[2] === "M" || data[2] === "<") return true;
   return REPORT_FINALS.has(data[data.length - 1]);

@@ -77,7 +77,8 @@ export function headRelation(headOid: string | null, candidate: { base_oid: stri
   return "moved";
 }
 
-/** 추천 명령: HEAD가 base면 ff-only 병합, 그 밖에는 새 브랜치. */
+/** 이미 반영한 결과는 변경을 확인하고, 시작 커밋에서는 ff-only로 병합한다. */
 export function recommendedImport(relation: HeadRelation): ImportCommandKind {
+  if (relation === "at_commit") return "diff";
   return relation === "at_base" ? "merge" : "branch";
 }

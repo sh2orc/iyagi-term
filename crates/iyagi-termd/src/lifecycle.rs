@@ -90,6 +90,7 @@ pub fn assess_reconciliation(
             gate_exit_code: std::sync::Mutex::new(None),
             connection: term_contracts::state::TerminalConnection::Detached,
             shell_pid: None,
+            kimi_handoff_effort: None,
             agent: None,
             finalized: true,
             claude_provider: None,
@@ -166,7 +167,8 @@ pub fn run_idle_watcher(state: Arc<DaemonState>) {
                 .unwrap_or_else(|p| p.into_inner())
                 .len();
             let active = state.active_workload_count();
-            if clients == 0 && active == 0 && idle_for >= threshold {
+            if clients == 0 && active == 0 && idle_for >= threshold
+                && !state.handoffs.lock().unwrap_or_else(|p| p.into_inner()).has_pending() {
                 tracing::info!(
                     idle_ms = idle_for.as_millis() as u64,
                     "idle exit: no clients and no active workloads"

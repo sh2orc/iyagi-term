@@ -18,33 +18,26 @@ export interface ShellPickerProps {
 export function ShellPicker(props: ShellPickerProps): JSX.Element {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const [profiles, setProfiles] = useState<ShellProfile[]>([]);
-  const [selected, setSelected] = useState<ShellProfile | null>(null);
+  const [builtin, setBuiltin] = useState<ShellProfile[] | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
 
   const defaultId = useShellProfileStore((s) => s.defaultProfileId);
   const custom = useShellProfileStore((s) => s.custom);
   const setDefault = useShellProfileStore((s) => s.setDefault);
+  const profiles = [...(builtin ?? []), ...custom];
+  const selected = builtin === null
+    ? custom.find(profile => profile.id === defaultId)
+    : resolveProfile(profiles, defaultId);
 
   useEffect(() => {
     let alive = true;
-    void detectShellProfiles(props.platform).then((builtin) => {
-      if (!alive) return;
-      const all = [...builtin, ...custom];
-      setProfiles(all);
-      setSelected(resolveProfile(all, defaultId));
+    void detectShellProfiles(props.platform).then((detected) => {
+      if (alive) setBuiltin(detected);
     });
     return () => {
       alive = false;
     };
-    // 탐지는 플랫폼 변경 시에만 다시 한다(기본/커스텀 변경은 아래에서 반영).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.platform]);
-
-  useEffect(() => {
-    setSelected(resolveProfile([...profiles, ...custom], defaultId));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [defaultId, custom, profiles]);
 
   useEffect(() => {
     if (!open) return;
@@ -74,6 +67,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
       <button
         type="button"
         className="primary"
+        disabled={!selected}
         aria-label={selected ? t("terminal.newTerminalWith", { label: display(selected) }) : t("terminal.newTerminal")}
         onClick={() => selected && startWith(selected)}
       >

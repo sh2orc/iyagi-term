@@ -100,6 +100,26 @@ describe("LeadConversation IME 가드(05 §4)", () => {
     expect(sendSpy).not.toHaveBeenCalled();
     handle.unmount();
   });
+
+  it("WebKit의 한글 후보 확정 Enter 뒤에도 초안이 남고 다음 Enter로 한 번만 보낸다", async () => {
+    const { handle, composer, sendSpy } = await setup();
+    try {
+      dispatch(composer, new CompositionEvent("compositionstart", { bubbles: true }));
+      setValue(composer, "이 변경을 검토해 주세요");
+      dispatch(composer, new CompositionEvent("compositionend", { bubbles: true }));
+      pressKey(composer, "Enter", { isComposing: false, keyCode: 229 });
+      await flushAsync(10);
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(composer.value).toBe("이 변경을 검토해 주세요");
+
+      pressKey(composer, "Enter", { keyCode: 13 });
+      await flushAsync(10);
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(composer.value).toBe("");
+    } finally {
+      handle.unmount();
+    }
+  });
 });
 
 async function createClientMission() {

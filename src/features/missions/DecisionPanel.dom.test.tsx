@@ -359,6 +359,10 @@ describe("DecisionPanel 자유 입력", () => {
       await flushAsync();
       expect(answer).not.toHaveBeenCalled();
       dispatch(textarea, new CompositionEvent("compositionend", { bubbles: true }));
+      pressKey(textarea, "Enter", { ctrlKey: true, isComposing: false, keyCode: 229 });
+      await flushAsync();
+      expect(answer).not.toHaveBeenCalled();
+      expect(textarea.value).toBe("staging");
       pressKey(textarea, "Enter", { ctrlKey: true });
       await flushAsync();
       expect(answer).toHaveBeenCalledTimes(1);

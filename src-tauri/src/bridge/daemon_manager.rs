@@ -163,7 +163,16 @@ pub fn stable_daemon_copy(source: &Path, data_dir: &Path) -> io::Result<PathBuf>
     let stamp_path = target.with_extension("stamp");
     let meta = std::fs::metadata(source)?;
     let stamp = source_stamp(source, &meta);
-    if target.is_file()
+    if std::fs::symlink_metadata(&target).is_ok_and(|existing| {
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            existing.permissions().mode() & 0o100 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = true;
+        existing.is_file() && existing.len() == meta.len() && executable
+    })
         && std::fs::read_to_string(&stamp_path)
             .map(|recorded| recorded == stamp)
             .unwrap_or(false)
@@ -183,7 +192,7 @@ pub fn stable_daemon_copy(source: &Path, data_dir: &Path) -> io::Result<PathBuf>
     let tmp = dir.join(format!(
         ".{}.{}.tmp",
         daemon_binary_name(),
-        std::process::id()
+        uuid::Uuid::new_v4()
     ));
     std::fs::copy(source, &tmp)?;
     #[cfg(unix)]

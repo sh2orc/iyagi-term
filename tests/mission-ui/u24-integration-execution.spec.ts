@@ -10,15 +10,15 @@ for (const layout of ["700", "zoom200"] as const) {
     const prior = await page.evaluate(async missionId => {
       const client = window.__mockDaemon!.client as MockDaemonClient;
       const snapshot = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
-      const mission = snapshot.entities.flatMap(e => "Mission" in e ? [e.Mission] : [])[0];
-      const task = snapshot.entities.flatMap(e => "Task" in e ? [e.Task] : [])[0];
-      const source = snapshot.entities.flatMap(e => "Run" in e ? [e.Run] : [])[0];
+      const mission = snapshot.entities.flatMap(e => e.kind === "mission" ? [e.value] : [])[0];
+      const task = snapshot.entities.flatMap(e => e.kind === "task" ? [e.value] : [])[0];
+      const source = snapshot.entities.flatMap(e => e.kind === "run" ? [e.value] : [])[0];
       const run = { ...source, state: "cancelled" as const, binding_snapshot: null,
         requested_model: null, observed_model: null, ended_at: "2026-09-16T00:00:00Z" };
       client.seedMissionEntities(missionId, [
-        { Mission: { ...mission, phase: "integrating" } },
-        { Task: { ...task, title: "작업 결과 통합", kind: "integrate", role: null, binding_id: null, active_run_id: null, state: "cancelled" } },
-        { Run: run },
+        { kind: "mission", value: { ...mission, phase: "integrating" } },
+        { kind: "task", value: { ...task, title: "작업 결과 통합", kind: "integrate", role: null, binding_id: null, active_run_id: null, state: "cancelled" } },
+        { kind: "run", value: run },
       ]);
       return { taskId: task.id, run };
     }, id);
@@ -43,7 +43,7 @@ for (const layout of ["700", "zoom200"] as const) {
     const after = await page.evaluate(async missionId => {
       const client = window.__mockDaemon!.client as MockDaemonClient;
       const snapshot = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
-      return { tasks: snapshot.entities.flatMap(e => "Task" in e ? [e.Task] : []), runs: snapshot.entities.flatMap(e => "Run" in e ? [e.Run] : []) };
+      return { tasks: snapshot.entities.flatMap(e => e.kind === "task" ? [e.value] : []), runs: snapshot.entities.flatMap(e => e.kind === "run" ? [e.value] : []) };
     }, id);
     expect(after.tasks.find(t => t.id === prior.taskId)).toMatchObject({ state: "ready", binding_id: null });
     expect(after.runs).toEqual([prior.run]);

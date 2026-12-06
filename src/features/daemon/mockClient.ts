@@ -31,7 +31,7 @@ import type { ScheduleCreateParams } from "../../generated/ScheduleCreateParams"
 import type { ScheduleCreateResult } from "../../generated/ScheduleCreateResult";
 import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
-import type { ScheduleListPage } from "./client";
+import type { HandoffContext, HandoffRule, HandoffRuleAction, HandoffRoutes, ScheduleListPage } from "./client";
 import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
@@ -1317,7 +1317,7 @@ export class MockDaemonClient implements DaemonClient {
   }
 
   async automationAiGet(): Promise<AutomationAiConfigResult> {
-    return { config: this.automationAi ? { ...this.automationAi } : null };
+    return { supports_continuous: true, config: this.automationAi ? { ...this.automationAi } : null };
   }
 
   async automationAiSet(params: AutomationAiSetParams): Promise<AutomationAiConfigResult> {
@@ -1329,12 +1329,12 @@ export class MockDaemonClient implements DaemonClient {
     const moved = this.automationAi != null && new URL(this.automationAi.base_url).origin !== new URL(baseUrl).origin;
     const hasKey = key == null ? !moved && (this.automationAi?.has_key ?? false) : key !== "";
     this.automationAi = { base_url: baseUrl, model: params.model.trim(), has_key: hasKey };
-    return { config: { ...this.automationAi } };
+    return { supports_continuous: true, config: { ...this.automationAi } };
   }
 
   async automationAiClear(): Promise<AutomationAiConfigResult> {
     this.automationAi = null;
-    return { config: null };
+    return { supports_continuous: true, config: null };
   }
 
   async automationAiTest(): Promise<AutomationAiTestResult> {
@@ -1355,6 +1355,31 @@ export class MockDaemonClient implements DaemonClient {
     const [rule] = this.automationRules.splice(index, 1);
     this.automationChanged(rule, "deleted");
     return { deleted: true };
+  }
+
+  private handoffs = new Map<string, HandoffRule>();
+  async handoffRoutes(): Promise<HandoffRoutes> { return { opencode_openai: false, kimi_models: [], kimi_catalog: [] }; }
+  async handoffRules(action: HandoffRuleAction): Promise<HandoffRule[]> {
+    if (action.action === "arm") this.handoffs.set(action.source_id, {
+      source_id: action.source_id, request_id: action.request.request_id, provider: action.provider, status: "armed",
+    });
+    if (action.action === "resume") {
+      const rule = this.handoffs.get(action.source_id);
+      if (rule?.request_id === action.request_id && rule.status === "review") rule.status = "armed";
+    }
+    if ((action.action === "ack" || action.action === "cancel") &&
+      this.handoffs.get(action.source_id)?.request_id === action.request_id) this.handoffs.delete(action.source_id);
+    return [...this.handoffs.values()];
+  }
+  async sessionHandoff(sessionId: string, afterSeq: string): Promise<HandoffContext> {
+    const lines = this.journalLines.get(sessionId)?.filter(line => line.seq > Number(afterSeq));
+    if (!lines?.length) throw new RpcClientError("REPLAY_UNAVAILABLE", "No retained output");
+    const workload = (await this.systemSnapshot()).workloads.find(item => item.session_id === sessionId);
+    return {
+      recent: lines.slice(-128).map(line => line.text).join("\n").slice(-3500),
+      first_seq: String(lines[0].seq), last_seq: String(lines[lines.length - 1].seq),
+      reader_argv: [], source_pid: workload?.agent?.pid ?? null, cwd: workload?.cwd ?? null, children: null,
+    };
   }
 
   async sessionSearch(params: SessionSearchParams): Promise<SessionSearchResult> {

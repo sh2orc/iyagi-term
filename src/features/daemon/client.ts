@@ -334,6 +334,38 @@ export interface ProcessesResult {
   next_cursor: string | null;
 }
 
+export interface HandoffRoutes {
+  opencode_openai: boolean;
+  kimi_models: string[];
+  kimi_catalog: string[];
+}
+export interface HandoffRule {
+  source_id: string;
+  request_id: string;
+  provider: string;
+  cwd?: string;
+  status: "armed" | "review" | "interrupted" | "launching" | "completed" | "failed";
+  session_id?: string;
+  workload_id?: string;
+  error?: string;
+}
+export type HandoffRuleAction =
+  | { action: "list" }
+  | { action: "cancel" | "ack" | "resume"; source_id: string; request_id: string }
+  | { action: "clear"; source_id: string; after_seq: string }
+  | { action: "arm"; source_id: string; pid: number; agent: string; conversation: string | null; after_seq: string; resume_on_exit?: boolean;
+      provider: string; model: string; request: LaunchRequest; prompt_header: string };
+
+export interface HandoffContext {
+  recent: string;
+  first_seq: string;
+  last_seq: string;
+  reader_argv: string[];
+  source_pid: number | null;
+  cwd: string | null;
+  children: string[] | null;
+}
+
 export interface DetachParams {
   session_id: SessionId;
   view_id: ViewId;
@@ -367,7 +399,11 @@ export interface RetentionSetLimitResult {
  * RPC methods from 01-contracts §4. `sessionAck` is fire-and-forget on the
  * data connection (정상 처리 시 별도 응답 없음).
  */
+export type LoginAgentStatus = "disabled" | "registered" | "needs_repair";
+
 export interface DaemonClient {
+  /** The native macOS login registration. Omit enabled to inspect it. */
+  loginAgent?(enabled?: boolean): Promise<LoginAgentStatus>;
   readonly events: DaemonEventStream;
 
   /**
@@ -499,6 +535,9 @@ export interface DaemonClient {
    */
   automationAiModels(params: AutomationAiModelsParams): Promise<AutomationAiModelsResult>;
   /** 저널 전체 substring 검색(W2 — 스크롤백 밖 과거 출력). */
+  handoffRoutes(): Promise<HandoffRoutes>;
+  handoffRules(action: HandoffRuleAction): Promise<HandoffRule[]>;
+  sessionHandoff(sessionId: string, afterSeq: string): Promise<HandoffContext>;
   sessionSearch(params: SessionSearchParams): Promise<SessionSearchResult>;
   /**
    * 관측 게이트웨이 상태(정책·수신 포트·토큰 장부). Z.ai 라우팅 Claude pane의

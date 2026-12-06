@@ -3,13 +3,12 @@
  * 이동, 멈추는 중 제어 메뉴, 보관·되돌리기, 기록 없음 탭 닫기, 연결 끊김과 동기화
  * 지연 구분, 빈 선택 자동 채우기.
  *
- * 무거운 하위 화면(실행 상세·결과 검토·결정 패널·한도 편집기)은 자체 시험이 있어
+ * 무거운 하위 화면(실행 상세·결과 검토·한도 편집기)은 자체 시험이 있어
  * 자리와 전달된 값만 남기는 대역으로 바꾼다.
  */
 
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Decision } from "../../generated/Decision";
 import type { Mission } from "../../generated/Mission";
 import { RpcClientError } from "../daemon/client";
 import { t } from "../../i18n";
@@ -30,6 +29,7 @@ import {
   renderUi,
   resetAllMissionState,
   seedStore,
+  setValue,
 } from "./testSupport";
 
 /** 결과 화면 대역의 링크가 가리킬 대상(시험마다 채운다). */
@@ -66,28 +66,6 @@ vi.mock("./ResultReview", async () => {
   };
 });
 
-
-vi.mock("./DecisionPanel", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./DecisionPanel")>();
-  const { createElement } = await import("react");
-  return {
-    ...actual,
-    DecisionPanel: (props: { decision: Decision; onOpenTask?: (taskId: string) => void }) =>
-      createElement(
-        "section",
-        { "data-testid": "decision-panel", "data-decision-id": props.decision.id },
-        createElement(
-          "button",
-          {
-            type: "button",
-            "data-testid": "panel-open-task",
-            onClick: () => props.onOpenTask?.(props.decision.affected_task_ids[0] ?? ""),
-          },
-          "open",
-        ),
-      ),
-  };
-});
 
 vi.mock("./CostPolicyEditor", async () => {
   const { createElement } = await import("react");
@@ -207,7 +185,7 @@ describe("결과 화면 링크 연결", () => {
     const { mission, task, decision } = seedResult();
     const handle = renderUi(<MissionPage missionId={mission.id} />);
     click(query(handle.container, "result-open-decision")!);
-    expect(query(handle.container, "decision-panel")?.getAttribute("data-decision-id")).toBe(decision.id);
+    expect(query(handle.container, "decision-question")?.id).toBe(`decision-question-${decision.id}`);
     click(query(handle.container, "result-open-task")!);
     expect(ui(mission.id)).toMatchObject({ selectedTaskId: task.id, rightPane: "detail", sheetOpen: true });
     expect(query(handle.container, "run-detail")?.getAttribute("data-task-id")).toBe(task.id);
@@ -263,11 +241,38 @@ describe("결정 배너(05 §8)", () => {
     click(toggle);
     expect(toggle.textContent).toBe(t("missions.banner.close"));
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    expect(query(handle.container, "decision-panel")?.getAttribute("data-decision-id")).toBe(first.id);
+    expect(query(handle.container, "decision-question")?.id).toBe(`decision-question-${first.id}`);
     click(toggle);
     expect(query(handle.container, "decision-panel")).toBeNull();
     expect(toggle.textContent).toBe(t("missions.banner.open"));
     handle.unmount();
+  });
+
+  it("같은 질문이 갱신되면 초안을 유지하고 다음 질문으로 이동하면 빈 답변으로 시작한다", () => {
+    const mission = fakeMission();
+    const first = fakeDecision(mission.id, { options: [] });
+    const second = fakeDecision(mission.id, { options: [], created_at: "2026-09-13T01:05:00.000Z" });
+    seedStore({ missions: [mission], decisions: [first, second] });
+
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    const input = () => handle.container.querySelector<HTMLTextAreaElement>("[data-testid=decision-text]")!;
+    const send = () => handle.container.querySelector<HTMLButtonElement>("[data-testid=decision-text-send]")!;
+    try {
+      click(query(handle.container, "decision-banner-open")!);
+      setValue(input(), "staging에 배포");
+      act(() => seedStore({ decisions: [{ ...first, blocking: true }] }));
+      expect(input().value).toBe("staging에 배포");
+      expect(send().disabled).toBe(false);
+
+      act(() => seedStore({ decisions: [{ ...first, state: "answered" }] }));
+      expect(query(handle.container, "decision-question")?.id).toBe(`decision-question-${second.id}`);
+      expect(input().value).toBe("");
+      expect(send().disabled).toBe(true);
+      setValue(input(), "기존 API 유지");
+      expect(send().disabled).toBe(false);
+    } finally {
+      handle.unmount();
+    }
   });
 
   it("답하면 다음 열린 결정으로 넘어가고, 마지막 답 뒤에는 배너를 닫고 저장만 알린다", () => {
@@ -276,7 +281,7 @@ describe("결정 배너(05 §8)", () => {
     click(query(handle.container, "decision-banner-open")!);
 
     act(() => seedStore({ decisions: [{ ...first, state: "answered", selected_option_id: "keep" }] }));
-    expect(query(handle.container, "decision-panel")?.getAttribute("data-decision-id")).toBe(second.id);
+    expect(query(handle.container, "decision-question")?.id).toBe(`decision-question-${second.id}`);
     const text = query(handle.container, "decision-banner-text")?.textContent ?? "";
     expect(text).toContain(t("missions.banner.saved"));
     expect(text).toContain(t("missions.banner.decision", { count: 1, question: t("missions.banner.kind.product") }));
@@ -292,7 +297,7 @@ describe("결정 배너(05 §8)", () => {
     const { mission, task } = seedDecisions();
     const handle = renderUi(<MissionPage missionId={mission.id} />);
     click(query(handle.container, "decision-banner-open")!);
-    click(query(handle.container, "panel-open-task")!);
+    click(query(handle.container, "decision-affected-task")!);
     expect(ui(mission.id)).toMatchObject({ selectedTaskId: task.id, rightPane: "detail", sheetOpen: true, selectedByUser: true });
     expect(query(handle.container, "run-detail")?.getAttribute("data-task-id")).toBe(task.id);
     handle.unmount();

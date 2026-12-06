@@ -67,6 +67,18 @@ export async function seedAndOpen(
   return missionId;
 }
 
+/** An answered decision closes its panel and keeps the selected option in the daemon snapshot. */
+export async function expectDecisionAnswered(page: Page, missionId: string, optionId: string): Promise<void> {
+  await expect(page.getByTestId("decision-panel")).toBeHidden();
+  await expect.poll(() => page.evaluate(async ({ missionId, optionId }) => {
+    const { entities } = await window.__mockDaemon!.client.missionSnapshot({
+      mission_id: missionId, snapshot_id: null, cursor: null,
+    });
+    return entities.some(entity => entity.kind === "decision"
+      && entity.value.state === "answered" && entity.value.selected_option_id === optionId);
+  }, { missionId, optionId })).toBe(true);
+}
+
 export function harnessAddAgents(page: Page, missionId: string, count: number): Promise<string[]> {
   return page.evaluate(
     ([id, n]) => {

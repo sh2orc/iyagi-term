@@ -1,4 +1,4 @@
-//! `iyagi-termd hook [--agent claude|codex|opencode]` — CLI 공식 hooks가 부르는
+//! `iyagi-termd hook [--agent claude|codex|opencode|kimi]` — CLI 공식 hooks가 부르는
 //! 게이트웨이(개입 신호 SOTA_GAP_REVIEW W1-5 + 에이전트 세션 식별
 //! spec `02-runner.md` §8).
 //!
@@ -8,6 +8,7 @@
 //! | hook 이벤트 | RPC |
 //! |---|---|
 //! | `SessionStart`/`SessionEnd`/`UserPromptSubmit`/`Stop` | `agent_session.report` |
+//! | `TurnStarted`/`StopFailure` (Kimi), `SubscriptionLimit` (OpenCode) | `agent_session.report` |
 //! | `Notification`/`PermissionRequest` | `intervention.report` |
 //! | 그 밖 | 아무것도 하지 않는다 |
 //!
@@ -192,7 +193,16 @@ fn map_agent_session_payload(
 ) -> Option<AgentSessionReport> {
     let hook_event = payload.get("hook_event_name").and_then(|v| v.as_str())?;
     let start_source = payload.get("source").and_then(|v| v.as_str());
-    let event = map_event(hook_event, start_source)?;
+    let event = match (agent, hook_event) {
+        ("opencode", "SubscriptionLimit") => AgentSessionEvent::Quota,
+        ("kimi", "StopFailure") => {
+            let message = payload["error_message"].as_str().unwrap_or("").to_ascii_lowercase();
+            if ["5-hour usage limit", "7-day usage limit", "weekly (7-day) usage limit", "weekly usage limit", "monthly usage limit", "usage_limit_reached"]
+                .iter().any(|marker| message.contains(marker)) { AgentSessionEvent::Quota } else { AgentSessionEvent::Stop }
+        }
+        ("kimi", "TurnStarted") => AgentSessionEvent::Prompt,
+        _ => map_event(hook_event, start_source)?,
+    };
 
     // Claude는 `session_id`, Codex의 일부 이벤트는 `thread_id`를 쓴다.
     let session_id = ["session_id", "thread_id", "sessionId"]
@@ -462,6 +472,24 @@ mod tests {
 
     fn session_report(payload: &serde_json::Value, origin: &HookOrigin) -> AgentSessionReport {
         session_report_of("claude", payload, origin)
+    }
+
+    #[test]
+    fn handoff_quota_requires_an_explicit_provider_failure() {
+        let origin = origin();
+        for (message, event) in [
+            ("You’ve reached your 5-hour usage limit.", AgentSessionEvent::Quota),
+            ("weekly (7-day) usage limit", AgentSessionEvent::Quota),
+            ("monthly usage limit for this billing cycle", AgentSessionEvent::Quota),
+            ("concurrent request limit", AgentSessionEvent::Stop),
+            ("429 Too many requests", AgentSessionEvent::Stop),
+        ] {
+            let payload = serde_json::json!({"hook_event_name":"StopFailure","error_message":message,"session_id":"abc"});
+            assert_eq!(map_agent_session_payload(&payload, "kimi", &origin).unwrap().event, event);
+        }
+        let payload = serde_json::json!({"hook_event_name":"SubscriptionLimit","session_id":"abc"});
+        assert_eq!(map_agent_session_payload(&payload, "opencode", &origin).unwrap().event, AgentSessionEvent::Quota);
+        assert!(map_agent_session_payload(&payload, "claude", &origin).is_none());
     }
 
     /// 승인 알림은 출처를 싣는다 — 데몬이 그 터미널의 자동 입력을 멈춘다.

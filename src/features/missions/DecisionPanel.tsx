@@ -515,8 +515,8 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
             onCompositionEnd={() => { composingRef.current = false; }}
             onKeyDown={(event) => {
               // 조합 중 Enter는 IME 확정이다 — 전송하지 않는다. 일반 Enter는 줄바꿈.
-              if (event.key !== "Enter" || composingRef.current || event.nativeEvent.isComposing) return;
-              if (!(event.ctrlKey || event.metaKey)) return;
+              if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey)) return;
+              if (composingRef.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
               event.preventDefault();
               submitText();
             }}

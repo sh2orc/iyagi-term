@@ -26,11 +26,11 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.23](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.23)** (2026-12-05) —
-자동 입력이 사람 없이 이어집니다: hook 없이 Codex 차례 끝을 알고, Codex에 보낸 글이 제출되며, 치다 만
-글이나 AI의 멈춤 요청으로 규칙이 멈추지 않습니다. macOS 전용이며 Windows는
+**최신: [0.1.24](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.24)** (2026-12-06) —
+터미널 작업을 다른 에이전트에게 넘길 수 있고, 헤더에 git 브랜치가 보이며, 미션·모니터·설정 화면이
+다듬어졌습니다. macOS 전용이며 Windows는
 [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20)을 사용하세요.
-[새로운 점](#0123의-새로운-점)을 참고하세요.
+[새로운 점](#0124의-새로운-점)을 참고하세요.
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -43,17 +43,17 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.23_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.23/IYAGI.Term_0.1.23_aarch64.dmg) | 18 MB | `3bd645ae60756ec3c5e0660ad79dc4466509d690be8f05e964649cbb0b8f5bcd` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.24_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.24/IYAGI.Term_0.1.24_aarch64.dmg) | 18 MB | `96849bb3dd09544fbe2bf5acd15b259f1d40144ba6eb3898ba341d49dd3e66b5` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.20_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64-setup.exe) | 12 MB | `d6649858489d60737e84c8c1d1548b5a3c1a2c1f8f5a38a4bfee544984235f53` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.20_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64_en-US.msi) | 16 MB | `6addc32eae800ae8eed553fb52dac2b49d7bae39d59273cbfbec49ca74cf99f0` |
 
-0.1.23의 Windows 설치 파일은 아직 빌드하지 않아 위 Windows 버튼과 행은 0.1.20을 가리킵니다.
+0.1.24의 Windows 설치 파일은 아직 빌드하지 않아 위 Windows 버튼과 행은 0.1.20을 가리킵니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.23_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.24_aarch64.dmg
 ```
 
 ```powershell
@@ -104,6 +104,16 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 있습니다. 0.1.2까지는 DMG를 저장소의 `releases/`에 커밋했지만, 이제는 릴리스 첨부 파일로만
 배포합니다.
 </details>
+
+## 0.1.24의 새로운 점
+
+- **터미널 작업 넘기기.** 세션을 Claude, Codex, OpenCode, Kimi 중 하나에 저널 발췌와 함께 넘길 수 있고,
+  사용량 한도에 닿으면 자동으로 이어 갈 수 있습니다.
+- **헤더에 git 브랜치.** 터미널 헤더에 현재 브랜치가 표시됩니다.
+- **팔레트·검색·레이아웃.** 명령 팔레트와 검색 대화상자, 탭을 다른 레이아웃으로 옮기는 대화상자가
+  추가되었습니다.
+- **미션·모니터·설정.** 미션 화면, 리소스 모니터, 설정(단축키·터미널 패널)을 다듬었고, 데몬이 뜨는 동안
+  시작 로딩 상태를 보여 줍니다.
 
 ## 0.1.23의 새로운 점
 
@@ -344,6 +354,10 @@ Windows 빌드 수정, lint 정리, CI의 GitHub 호스티드 러너 이전을 �
 - 감지된 셸과 기본 셸을 고르는 셸 선택기
 - pane별 확대/축소(`Cmd/Ctrl` `=` `-` `0`), 탭의 모든 pane 동시 입력(`Cmd+Shift+B` /
   `Ctrl+Shift+B`), scrollback 또는 세션 저널 전체 검색(`Cmd+F` / `Ctrl+Shift+F`)
+- **다른 AI로 이어서**를 터미널 메뉴나 구독 한도 배지에서 선택하면, 같은 작업 폴더에 Codex, Claude Code(Z.ai 포함), OpenCode 또는 Kimi Code를 열고 최근 터미널 기록을 전달합니다. 새 AI는 필요한 이전 기록도 조회할 수 있습니다. 설정 → 연동에서 플랫폼별 모델과 추론 강도(effort)를 지정하거나 전환할 때 바꿀 수 있습니다. 한 번 자동 전환을 예약하고 앱 종료 시 **터미널 유지하고 종료**를 선택하면, 데몬이 원래 대화와 대기 상태, 하위 프로세스, 대상 구독 잔여량을 확인해 실행합니다. 앱을 다시 열면 전환 결과를 확인할 수 있습니다. OpenCode는 Codex와 같은 ChatGPT 계정으로 로그인하고 `openai/…` 모델을 지정한 경우, Kimi Code는 CLI가 로그인한 관리형 모델인 경우 잔여량을 확인합니다. 잔여량을 모르는 경로는 수동으로 선택할 수 있습니다.
+- macOS에서는 **설정 → 일반 → macOS 로그인 시 데몬 시작**을 켜면 다음 로그인부터 앱 창을 열기 전에 예약 전환을 복구합니다. 현재 사용자에게만 적용되며, 설정을 꺼도 실행 중인 터미널은 계속 작동합니다. macOS가 백그라운드 실행을 차단하면 시스템 설정 → 일반 → 로그인 항목에서 허용하세요.
+- 데몬과 원본 CLI가 종료되거나 재부팅되어도 다음 데몬 시작 때 예약을 복구합니다. 한도 도달이 기록되었다면 마지막으로 확인한 원본 로그에서 대상 AI를 시작합니다. 한도 확인 전 종료에도 자동으로 이어가려면 예약 시 해당 옵션을 켜세요. 기본값에서는 대기열에서 기록으로 전환하거나 예약을 취소할 수 있습니다. 전달 범위는 원본 대화로 확인한 마지막 기록까지입니다. 대상 CLI가 이미 시작됐을 수 있으면 대기열에서 대상 터미널을 확인할 수 있습니다.
+- Kimi는 `--prompt`로 전달받은 요청을 한 번 실행합니다. 전환 대화상자에서 `config.toml`에 추가할 한도 감지 훅을 확인할 수 있습니다. 대화 ID가 기록되면 세션 목록에서 `kimi --session <id>`로 다시 엽니다.
 - 커맨드 팔레트(`Cmd/Ctrl+Shift+P`), 다시 지정할 수 있는 단축키, 모든 기능을 체크 표시와 사용자
   단축키까지 반영해 보여 주는 macOS 메뉴 막대
 - 우클릭 메뉴: 링크, 클립보드, 찾기, 글꼴 크기, 분할, 동시 입력, pane 이동, 경로·에이전트 재개
@@ -356,8 +370,8 @@ Windows 빌드 수정, lint 정리, CI의 GitHub 호스티드 러너 이전을 �
 - **자동 입력.** AI CLI가 응답을 마치면, 정한 간격마다, 출력이 일정 시간 멈추면, 또는 어떤
   문구가 출력되면 고른 터미널(또는 모든 터미널)에 텍스트를 입력하고 Enter를 누릅니다 — 루프가
   없는 AI CLI에 `continue`를 보내거나 같은 명령을 되풀이할 때 씁니다. ‘응답이 끝나면’은 Claude
-  Code의 세션 상태와 OpenCode에 넣는 플러그인으로 바로 동작하고, Codex는 설정 › 연동에서 hook을
-  적용해야 합니다. AI CLI가 확인을 기다리거나 권한 요청(hooks)이 걸려 있거나 승인·선택 메뉴,
+  Code의 세션 상태, Codex의 세션 기록(데몬 0.1.23부터), OpenCode 플러그인의 신호를 사용합니다.
+  AI CLI가 확인을 기다리거나 권한 요청(hooks)이 걸려 있거나 승인·선택 메뉴,
   비밀번호 입력 칸이 보이면 보내지 않고 알려 주고, 입력 줄에 치다 만 글이 남아 있으면 지우고 보내며,
   직접 입력하는 동안이나 Claude Code가 아직 작업 중일 때는 기다립니다. 보낸 뒤 응답이 곧바로 끝나면(사용량 한도·오류·할 일 없음)
   30초부터 점점 길게 쉬고, Claude Code가 사용량 한도를 다 썼다고 알리면 한도가 풀린 뒤에 보냅니다.
@@ -366,7 +380,9 @@ Windows 빌드 수정, lint 정리, CI의 GitHub 호스티드 러너 이전을 �
   ‘AI가 작성’을 고르면 보낼 글을 AI가 그때그때 씁니다: 목표를 적고 OpenAI 호환 API(주소·모델·키 —
   OpenAI, OpenRouter, Ollama, LM Studio 등)를 연결해 두면, 보낼 때마다 목표와 그 터미널의 최근
   출력(약 12,000자까지)을 그 API에 보내 받은 다음 지시를 입력합니다. 그 출력에서 키·토큰·비밀번호처럼
-  보이는 값은 가려서 보냅니다. AI가 목표를 이뤘다고 답하면 그 터미널을 끝냅니다. 사람을 기다리며
+  보이는 값은 가려서 보냅니다. 기본 설정에서는 AI가 목표를 이뤘다고 답하면 해당 규칙이 끝납니다.
+  **횟수 제한 없이 계속**을 선택하면 AI가 완료를 알려도 다음 지시를 보냅니다. 직접 멈추거나
+  설정한 중단 조건에 도달할 때까지 이어집니다. 사람을 기다리며
   멈추지는 않습니다: 에이전트가 묻거나 키가 없거나 위험한 단계 앞에 서면 AI가 대신 정해(목표로 가는
   가장 안전한 길) 이어 가게 합니다. API의 잠깐의 실패(끊긴 연결·5xx·요청 한도)는
   API가 알려 준 만큼 기다려 다시 하고, API가 키나 요청(모델·주소·크레딧)을 받지 않으면 그 이유와 함께
@@ -587,7 +603,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.23**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.24**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 

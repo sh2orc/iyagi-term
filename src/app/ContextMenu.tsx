@@ -141,21 +141,28 @@ export function ContextMenuList(props: ContextMenuListProps): JSX.Element {
   };
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const navigate = (id: string | null) => {
+      onActiveChange?.(id);
+      if (id !== null && event.currentTarget.scrollHeight > event.currentTarget.clientHeight) {
+        event.currentTarget.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`)
+          ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    };
     let handled = true;
     switch (event.key) {
       case "ArrowDown":
       case "ArrowRight":
-        onActiveChange?.(nextNavigableId(entries, activeId, 1));
+        navigate(nextNavigableId(entries, activeId, 1));
         break;
       case "ArrowUp":
       case "ArrowLeft":
-        onActiveChange?.(nextNavigableId(entries, activeId, -1));
+        navigate(nextNavigableId(entries, activeId, -1));
         break;
       case "Home":
-        onActiveChange?.(nextNavigableId(entries, null, 1));
+        navigate(nextNavigableId(entries, null, 1));
         break;
       case "End":
-        onActiveChange?.(nextNavigableId(entries, null, -1));
+        navigate(nextNavigableId(entries, null, -1));
         break;
       case "Enter":
       case " ": {
@@ -171,7 +178,7 @@ export function ContextMenuList(props: ContextMenuListProps): JSX.Element {
         // 수정키 없는 글자 하나만 type-ahead다.
         if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
           const id = typeAheadId(entries, activeId, event.key);
-          if (id) onActiveChange?.(id);
+          if (id) navigate(id);
         } else {
           handled = false;
           // 앱 단축키(Cmd+D·Cmd+C 등)는 그대로 흘려보내되 메뉴는 닫는다 — 메뉴 뒤에서

@@ -99,9 +99,18 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
   const close = props.onClose ?? closeModal;
   const storeProfiles = useProfilesStore((s) => s.profiles);
   const profiles = props.profiles ?? storeProfiles;
-  const [profileId, setProfileId] = useState<string>(profiles[0]?.id ?? "");
-  const storeProfile = useProfilesStore((s) => s.profileById(profileId));
-  const profile = props.profiles ? (props.profiles.find((p) => p.id === profileId) ?? null) : storeProfile;
+  const [selection, setSelection] = useState<{ id: string; overrides: Partial<PolicyDraft> }>(
+    () => ({ id: profiles[0]?.id ?? "", overrides: {} }),
+  );
+  const profile = profiles.find((p) => p.id === selection.id) ?? profiles[0] ?? null;
+  const profileId = profile?.id ?? "";
+  const switchProfile = (id: string): void => setSelection({ id, overrides: {} });
+  // 설정 탭이 열린 채 프로필 목록이 바뀌면, 새 선택에 이전 실행의 자원 설정이 남지 않게 한다.
+  if (selection.id !== profileId) switchProfile(profileId);
+  const policyDraft = useMemo(
+    () => ({ ...fromProfilePolicy(profile?.policy ?? null), ...selection.overrides }),
+    [profile?.policy, selection.overrides],
+  );
   const defaultCwd = useWorkbenchStore((s) => {
     const pane = s.focusedLeafId ? s.panes[s.focusedLeafId] : null;
     return pane?.cwd ?? null;
@@ -110,9 +119,6 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
   const [cwd, setCwd] = useState("");
   const [argvText, setArgvText] = useState("");
   const [priority, setPriority] = useState(1);
-  const [policyDraft, setPolicyDraft] = useState<PolicyDraft>(() =>
-    fromProfilePolicy(profiles[0]?.policy ?? null),
-  );
   const [capabilities, setCapabilities] = useState<Capabilities | null>(props.capabilities ?? null);
   const [capabilitiesError, setCapabilitiesError] = useState<string | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
@@ -136,13 +142,6 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
       alive = false;
     };
   }, [client]);
-
-  const switchProfile = (id: string): void => {
-    const source = props.profiles ?? useProfilesStore.getState().profiles;
-    const next = source.find((p) => p.id === id) ?? null;
-    setProfileId(id);
-    if (next) setPolicyDraft(fromProfilePolicy(next.policy));
-  };
 
   const fullAutonomy = usePreferences((s) => profile ? autonomyEnabled(profile.descriptor.kind, s) : false);
   // Claude 프로필만 제공자 라우팅(Z.ai) 대상. 데몬 지원은 방금 조회한 capabilities가
@@ -303,6 +302,21 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
         />
       </label>
 
+      {defaultCwd || profile?.cwd ? (
+        <div className="modal-actions" role="group" aria-label={t("managed.cwdAria")}>
+          {defaultCwd ? (
+            <button type="button" disabled={cwdValue === defaultCwd} title={defaultCwd} onClick={() => setCwd(defaultCwd)}>
+              {t("managed.useTerminalCwd")}
+            </button>
+          ) : null}
+          {profile?.cwd && profile.cwd !== defaultCwd ? (
+            <button type="button" disabled={cwdValue === profile.cwd} title={profile.cwd} onClick={() => setCwd("")}>
+              {t("managed.useProfileCwd")}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
       {profile ? <AutonomyToggle kind={profile.descriptor.kind} description disabled={launching} /> : null}
 
       <fieldset className="argv-editor">
@@ -337,7 +351,7 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
 
       <PolicyEditor
         draft={policyDraft}
-        onChange={(p) => setPolicyDraft((d) => ({ ...d, ...p }))}
+        onChange={(patch) => setSelection((s) => ({ ...s, overrides: { ...s.overrides, ...patch } }))}
         capabilities={capabilities}
         idPrefix="managed-run"
       />

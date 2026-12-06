@@ -20,6 +20,19 @@ export default async function IyagiSession({ client, directory }) {
   return {
     event: ({ event }) => serial(async () => {
       if (event.type === "session.created") await select(event.properties?.info);
+      else if (event.type === "session.error" && current && event.properties?.sessionID === current) {
+        const data = event.properties.error?.data;
+        if (data?.statusCode === 429 && typeof data.responseBody === "string" && data.responseBody.length <= 65536) {
+          let codes;
+          try {
+            const error = JSON.parse(data.responseBody).error;
+            codes = [error?.code, error?.type];
+          } catch { return; }
+          if (codes.some(value => value === "usage_limit_reached" || value === "subscription_quota_exceeded")) {
+            await report("SubscriptionLimit", current, currentDir);
+          }
+        }
+      }
       // The terminal's conversation finished its turn: the "response finished"
       // signal auto input waits for. Child and background sessions do not count.
       else if (event.type === "session.idle" && current && event.properties?.sessionID === current) {

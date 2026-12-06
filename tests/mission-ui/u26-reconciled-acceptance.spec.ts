@@ -12,13 +12,13 @@ for (const layout of ["700", "zoom200"] as const) {
       await api.stageForAcceptance(id, { allPassed: true });
       const client = api.client as MockDaemonClient;
       const snapshot = await client.missionSnapshot({ mission_id: id, snapshot_id: null, cursor: null });
-      const run = snapshot.entities.flatMap(e => "Run" in e ? [e.Run] : [])[0];
+      const run = snapshot.entities.flatMap(e => e.kind === "run" ? [e.value] : [])[0];
       const unknown = { ...run, state: "unknown" as const, reconciliation_ref: run.context_ref };
-      client.seedMissionEntities(id, [{ Run: unknown }]);
+      client.seedMissionEntities(id, [{ kind: "run", value: unknown }]);
       return unknown;
     }, missionId);
     if (layout === "zoom200") await page.evaluate(() => { document.body.style.zoom = "2"; });
-    await page.getByRole("button", { name: "결과", exact: true }).click();
+    await expect(page.getByTestId("result-review")).toBeVisible();
     const review = page.getByTestId("reconciled-accept-review");
     await expect(review).toContainText("과거 실행의 제공자 결과와 외부 영향은 알 수 없습니다");
     const accept = page.getByTestId("accept-button");
@@ -45,7 +45,7 @@ for (const layout of ["700", "zoom200"] as const) {
     await ok.click();
     await expect(page.getByTestId("accept-button")).toHaveCount(0);
     const current = await page.evaluate(async id => (await window.__mockDaemon!.client.missionSnapshot({ mission_id: id, snapshot_id: null, cursor: null })).entities, missionId);
-    expect(current.flatMap(e => "Run" in e && e.Run.id === previous.id ? [e.Run] : [])[0]).toEqual(previous);
-    expect(current.flatMap(e => "Mission" in e ? [e.Mission] : [])[0]).toMatchObject({ state: "completed" });
+    expect(current.flatMap(e => e.kind === "run" && e.value.id === previous.id ? [e.value] : [])[0]).toEqual(previous);
+    expect(current.flatMap(e => e.kind === "mission" ? [e.value] : [])[0]).toMatchObject({ state: "completed" });
   });
 }

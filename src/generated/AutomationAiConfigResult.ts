@@ -5,4 +5,4 @@ import type { AutomationAiConfig } from "./AutomationAiConfig";
  * `automation.ai.get`·`automation.ai.set`·`automation.ai.clear` result. 설정이 없으면
  * `config`가 없다.
  */
-export type AutomationAiConfigResult = { config?: AutomationAiConfig | null, };
+export type AutomationAiConfigResult = { config?: AutomationAiConfig | null, supports_continuous?: boolean | null, };

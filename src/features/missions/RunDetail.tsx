@@ -37,7 +37,8 @@ import {
   taskStatusDisplay,
   verificationStatusLabelKey,
 } from "./labels";
-import { MANIFEST_VISIBLE_LIMIT, manifestChangeLabelKey, parseCandidateManifest, type ManifestEntry } from "./manifest";
+import { manifestChangeLabelKey, parseCandidateManifest, type ManifestEntry } from "./manifest";
+import { ManifestFileList } from "./ManifestFileList";
 import { MessageComposer } from "./MessageComposer";
 import { ModelReassignPicker, type ReassignAction } from "./ModelReassignPicker";
 import { mutateWithResync } from "./mutation";
@@ -231,7 +232,7 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
       <div className="mission-detail-body">
         {activeTab === "activity" ? (
           <div role="tabpanel" id="mission-detail-panel-activity" aria-labelledby="mission-detail-tab-activity">
-            <ActivityTab missionId={mission.id} runId={primaryRun?.id ?? null} />
+            <ActivityTab key={primaryRun?.id} missionId={mission.id} runId={primaryRun?.id ?? null} />
           </div>
         ) : null}
         {activeTab === "exec" ? (
@@ -245,7 +246,7 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
         ) : null}
         {activeTab === "changes" ? (
           <div role="tabpanel" id="mission-detail-panel-changes" aria-labelledby="mission-detail-tab-changes">
-            <ChangesTab mission={mission} task={task} />
+            <ChangesTab key={JSON.stringify([task.id, mission.candidate_id])} mission={mission} task={task} />
           </div>
         ) : null}
         {activeTab === "verification" ? (
@@ -326,16 +327,14 @@ function ActivityTab(props: { missionId: string; runId: string | null }): JSX.El
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
+  const nextOffset = useRef("0");
   const [following, setFollowing] = useState(true);
   const followingRef = useRef(true);
   const logRef = useRef<HTMLPreElement | null>(null);
 
   useEffect(() => {
-    setActivityText("");
     setLoaded(false);
     setError(false);
-    followingRef.current = true;
-    setFollowing(true);
     if (props.runId === null) return;
     let alive = true;
     const client = getMissionClient();
@@ -343,24 +342,21 @@ function ActivityTab(props: { missionId: string; runId: string | null }): JSX.El
       setError(true);
       return;
     }
-    let offset = "0";
-    let retained = "";
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async (): Promise<void> => {
       try {
         let complete = false;
         // Drain several immutable pages without waiting for another timer.
         for (let i = 0; i < 4 && alive; i++) {
-          const page = await client.missionActivity({ mission_id: props.missionId, run_id: props.runId!, after_offset: offset, max_bytes: 65536 });
+          const page = await client.missionActivity({ mission_id: props.missionId, run_id: props.runId!, after_offset: nextOffset.current, max_bytes: 65536 });
           if (!alive) return;
           if (page.body_ref) {
             const text = await readArtifactText(client, page.body_ref.id, Number(page.body_ref.bytes));
             if (!alive) return;
-            retained = (retained + text).split("\n").slice(-200).join("\n").slice(-262144);
-            setActivityText(retained);
+            setActivityText((previous) => (previous + text).split("\n").slice(-200).join("\n").slice(-262144));
           }
-          const advanced = page.next_offset !== offset;
-          offset = page.next_offset;
+          const advanced = page.next_offset !== nextOffset.current;
+          nextOffset.current = page.next_offset;
           complete = page.complete;
           if (complete || !advanced || !page.body_ref) break;
         }
@@ -403,16 +399,15 @@ function ActivityTab(props: { missionId: string; runId: string | null }): JSX.El
   if (props.runId === null) {
     return <p className="muted" data-testid="activity-empty">{t("missions.detail.activityNoRun")}</p>;
   }
-  if (error) {
-    return (
-      <div>
-        <p className="mission-area-error">{t("missions.detail.activityError")}</p>
-        <button type="button" onClick={() => setRefreshKey((k) => k + 1)}>
-          {t("missions.detail.activityRefresh")}
-        </button>
-      </div>
-    );
-  }
+  const retryNotice = error ? (
+    <div>
+      <p className="mission-area-error">{t("missions.detail.activityError")}</p>
+      <button type="button" onClick={() => setRefreshKey((k) => k + 1)}>
+        {t("missions.detail.activityRefresh")}
+      </button>
+    </div>
+  ) : null;
+  if (!activityText && retryNotice) return retryNotice;
   if (!loaded && !activityText) return <p className="muted" data-testid="activity-loading">{t("missions.detail.activityLoading")}</p>;
   if (!activityText) return <p className="muted" data-testid="activity-empty">{t("missions.detail.activityEmpty")}</p>;
   return (
@@ -425,6 +420,7 @@ function ActivityTab(props: { missionId: string; runId: string | null }): JSX.El
           {t("missions.detail.activityLatest")}
         </button>
       ) : null}
+      {retryNotice}
     </div>
   );
 }
@@ -440,27 +436,21 @@ function pathInScope(path: string, scope: string): boolean {
 
 function ManifestEntryList({ entries }: { entries: readonly ManifestEntry[] }): JSX.Element {
   const { t } = useI18n();
-  const visible = entries.slice(0, MANIFEST_VISIBLE_LIMIT);
   return (
-    <>
-      <ul className="mission-changes-list">
-        {visible.map((entry) => {
-          const kind = entry.change === "added" ? "add" : entry.change === "deleted" ? "delete" : "modify";
-          const labelKey = manifestChangeLabelKey(entry.change);
-          return (
-            <li key={entry.path} className={`change-${kind}`} data-testid="changes-entry">
-              <span aria-hidden="true" title={labelKey ? t(labelKey) : entry.change}>
-                {kind === "add" ? "+" : kind === "delete" ? "-" : "~"}
-              </span>{" "}
-              {entry.path}
-            </li>
-          );
-        })}
-      </ul>
-      {entries.length > visible.length ? (
-        <p className="muted">{t("missions.detail.changes.more", { count: entries.length - visible.length })}</p>
-      ) : null}
-    </>
+    <ManifestFileList entries={entries}>
+      {(entry) => {
+        const kind = entry.change === "added" ? "add" : entry.change === "deleted" ? "delete" : "modify";
+        const labelKey = manifestChangeLabelKey(entry.change);
+        return (
+          <li key={entry.path} className={`change-${kind}`} data-testid="changes-entry">
+            <span aria-hidden="true" title={labelKey ? t(labelKey) : entry.change}>
+              {kind === "add" ? "+" : kind === "delete" ? "-" : "~"}
+            </span>{" "}
+            {entry.path}
+          </li>
+        );
+      }}
+    </ManifestFileList>
   );
 }
 

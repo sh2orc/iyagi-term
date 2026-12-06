@@ -4,7 +4,7 @@
  */
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
-import { holdNeedsAttention } from "./automationSpec";
+import { aiConnectionPauseReason, holdNeedsAttention } from "./automationSpec";
 import { useAutomationStore } from "./automationStore";
 import "./automation.css";
 
@@ -15,15 +15,16 @@ export function AutomationButton(): JSX.Element {
     s.rules.some(
       (rule) =>
         rule.status === "active"
-        && rule.targets.some((target) => target.phase === "held" && holdNeedsAttention(target.reason_code)),
+        && rule.targets.some((target) => aiConnectionPauseReason(target) !== null
+          || (target.phase === "held" && holdNeedsAttention(target.reason_code))),
     ),
   );
   return (
     <button
       type="button"
       className={`automation-button icon-button${attention ? " attention" : ""}`}
-      aria-label={t("automation.open")}
-      title={t("automation.openHint")}
+      aria-label={t(attention ? "automation.openAttention" : "automation.open")}
+      title={t(attention ? "automation.openAttention" : "automation.openHint")}
       onClick={() => useWorkbenchStore.getState().openAutomation()}
     >
       {/* 되도는 화살표 — 반복해서 대신 입력한다. */}

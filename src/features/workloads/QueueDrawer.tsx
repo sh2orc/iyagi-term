@@ -8,6 +8,7 @@
 
 import { isFinishedWorkload } from "../../store/workloadState";
 import { workloadListAgent, workloadListTitle } from "./workloadTitle";
+import { syncHandoffs, useHandoffRules } from "../terminal/autoHandoff";
 import { AgentIcon } from "../terminal/AgentIcon";
 import { memo } from "react";
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
@@ -31,9 +32,15 @@ const HOST_RESERVE_MIN_BYTES = 2147483648;
 const HOST_RESERVE_PERCENT = 0.15;
 
 export const QueueDrawer = memo(function QueueDrawer(): JSX.Element | null {
-  const { t } = useI18n();
   const open = useWorkbenchStore((s) => s.queueDrawerOpen);
+  return open ? <QueueDrawerContent /> : null;
+});
+
+function QueueDrawerContent(): JSX.Element {
+  const { t } = useI18n();
   const toggle = useWorkbenchStore((s) => s.toggleQueueDrawer);
+  const reservations = useHandoffRules(s => s.rules);
+  const recoverable = Object.values(reservations).filter(r => r.status === "review" || r.status === "interrupted" || r.status === "armed");
   const queue = useWorkbenchStore((s) => s.queue);
   const allWorkloads = useWorkbenchStore((s) => s.workloads);
   const workloads = allWorkloads.filter(w => !isFinishedWorkload(w.state));
@@ -48,8 +55,6 @@ export const QueueDrawer = memo(function QueueDrawer(): JSX.Element | null {
   const panes = useWorkbenchStore((s) => s.panes);
   const host = useWorkbenchStore((s) => s.host);
   const controller = useController();
-
-  if (!open) return null;
 
   const byId = new Map(workloads.map((w) => [w.workload_id, w]));
   const runningManaged = workloads.filter(
@@ -84,6 +89,28 @@ export const QueueDrawer = memo(function QueueDrawer(): JSX.Element | null {
         </button>
       </header>
       <ReliefPolicyToggle />
+      {recoverable.length > 0 && <section aria-label={t("handoff.reservations")}>
+        <h3>{t("handoff.reservations")}</h3>
+        {recoverable.map(row => {
+          const change = (action: "resume" | "cancel" | "ack") => syncHandoffs(() =>
+            controller.handoffRules({ action, request_id: row.request_id, source_id: row.source_id }))
+            .catch(() => controller.toast(t("handoff.changed")));
+          return <div className="queue-entry" key={row.request_id}>
+            <span>{row.cwd ?? row.source_id} → {row.provider}</span>
+            {row.status === "review" && <p>{t("handoff.review")}</p>}
+            {row.status === "interrupted" && <p>{t("handoff.interrupted")}</p>}
+            <div className="queue-entry-actions">
+              {row.status === "interrupted" && row.session_id && row.workload_id && <button onClick={() => {
+                if (!controller.attachSessionAt(row.session_id!, row.workload_id!, { kind: "new-tab", atIndex: useWorkbenchStore.getState().tabs.length }))
+                  controller.toast(t("handoff.autoUnavailable"));
+              }}>{t("handoff.viewTarget")}</button>}
+              {row.status === "review" && <button onClick={() => void change("resume")}>{t("handoff.resumeCheckpoint")}</button>}
+              {row.status === "interrupted" ? <button onClick={() => void change("ack")}>{t("handoff.dismiss")}</button>
+                : <button onClick={() => void change("cancel")}>{t("handoff.disarm")}</button>}
+            </div>
+          </div>;
+        })}
+      </section>}
       <section className="queue-list" aria-label={t("queue.aria.list")}>
         <h3>{t("queue.count", { n: queue.length })}</h3>
         {queue.length === 0 ? <p className="muted">{t("queue.empty")}</p> : null}
@@ -194,7 +221,7 @@ export const QueueDrawer = memo(function QueueDrawer(): JSX.Element | null {
       ) : null}
     </aside>
   );
-});
+}
 
 /**
  * 자동 양보 정책 토글(08-pressure-relief §2). 끄면 새 양보만 멈춘다 — 이미

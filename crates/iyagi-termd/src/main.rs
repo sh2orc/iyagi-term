@@ -15,11 +15,20 @@ mod claude_exec;
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Read one inclusive range (up to 128 records) of retained terminal output.
+    HandoffHistory {
+        #[arg(long)]
+        session: term_contracts::ids::SessionId,
+        #[arg(long)]
+        from: u64,
+        #[arg(long)]
+        through: u64,
+    },
     /// CLI hook gateway (SOTA_GAP_REVIEW W1-5, spec 02-runner §8): reads a
     /// hook JSON payload from stdin and reports it to the running daemon as
     /// an intervention notice or an agent-session lifecycle event.
     Hook {
-        /// Which CLI registered this hook ("claude" | "codex" | "opencode"). Decides the
+        /// Which CLI registered this hook ("claude" | "codex" | "opencode" | "kimi"). Decides the
         /// reported agent id and source label.
         #[arg(long, default_value = "claude")]
         agent: String,
@@ -232,6 +241,13 @@ fn main() {
 
     if let Some(command) = cli.command {
         let code = match command {
+            Command::HandoffHistory { session, from, through } => {
+                let journal = iyagi_termd_lib::paths::Paths::journal_at(&data_dir, session.as_str());
+                match iyagi_termd_lib::handoff::read_page(&journal, from, through) {
+                    Ok(text) => { println!("{text}"); 0 }
+                    Err(error) => { eprintln!("{}", error.message); 1 }
+                }
+            }
             Command::Hook { agent } => iyagi_termd_lib::hook::run(&data_dir, &agent),
             Command::ClaudeUsage => iyagi_termd_lib::claude_usage::run(&data_dir),
             Command::Connection { command } => {

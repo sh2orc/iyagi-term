@@ -381,6 +381,9 @@ describe("accept binding(05 §9)", () => {
 });
 
 describe("결과 가져오기", () => {
+  beforeEach(() => vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true));
+  afterEach(() => vi.unstubAllGlobals());
+
   function clipboardStub() {
     const writeText = vi.fn(async (_text: string) => undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
@@ -429,6 +432,35 @@ describe("결과 가져오기", () => {
     expect(q(ui.container, "import-head-mismatch")).toBeNull();
     expect(q(ui.container, "import-summary-command")?.textContent).toBe(`git merge --ff-only ${candidate.commit_oid}`);
     ui.unmount();
+  });
+
+  it("이미 반영된 결과는 변경 보기를 추천하고 사용자가 원하면 새 브랜치를 선택할 수 있다", async () => {
+    const client = installMockClient();
+    const writeText = clipboardStub();
+    const { mission, candidate } = stage({ integrity: "enforced" });
+    vi.spyOn(client, "repositoryInspect").mockResolvedValue({
+      repository_id: mission.repository_id, canonical_path: mission.repository_path, head_oid: candidate.commit_oid,
+      clean: true, dirty_paths: [], verification_supported: true,
+    });
+    const ui = render(mission);
+    try {
+      await flushAsync();
+      const diff = `git diff ${candidate.base_oid} ${candidate.commit_oid}`;
+      expect(q(ui.container, "import-head-at-commit")?.textContent).toBe(t("missions.result.importHeadAtCommit"));
+      expect(q(ui.container, "import-summary-command")?.textContent).toBe(diff);
+      const diffRow = q(ui.container, "import-command-diff")!;
+      expect(diffRow.querySelector("input")?.checked).toBe(true);
+      expect(diffRow.textContent).toContain(t("missions.result.importRecommended"));
+      click(q(ui.container, "copy-summary-diff")!);
+      await flushAsync();
+      expect(writeText).toHaveBeenCalledWith(diff);
+      const branch = q(ui.container, "import-command-branch")!.querySelector("input")!;
+      click(branch);
+      expect(branch.checked).toBe(true);
+      expect(diffRow.querySelector("input")?.checked).toBe(false);
+    } finally {
+      ui.unmount();
+    }
   });
 
   it("터미널에서 열기: 저장소 경로로 새 터미널 탭을 열고 명령을 복사한다(자동 실행 없음)", async () => {
@@ -505,27 +537,37 @@ describe("받아들이지 않을 때", () => {
 });
 
 describe("변경·검증 내용", () => {
-  it("데몬 manifest entries로 파일 수·change 라벨·크기를 보이고 20개 넘으면 '외 N개 파일'", async () => {
+  it("변경 파일을 20개씩 더 펼쳐 마지막 파일까지 이름, 변경 유형과 크기를 확인한다", async ({ onTestFinished }) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    onTestFinished(() => { vi.unstubAllGlobals(); });
     const client = installMockClient();
     const { mission, candidate } = stage({ integrity: "enforced" });
     const entries = [
       { path: "src/login.ts", change: "added", bytes: 1834, sha256: "f".repeat(64) },
       { path: "src/legacy.ts", change: "deleted", bytes: 0, sha256: "" },
-      ...Array.from({ length: 21 }, (_, index) => ({ path: `src/file-${index}.ts`, change: "modified", bytes: 10, sha256: "e".repeat(64) })),
+      ...Array.from({ length: 41 }, (_, index) => ({ path: `src/file-${index}.ts`, change: "modified", bytes: 10, sha256: "e".repeat(64) })),
     ];
     const manifestRef = await uploadMockText(client, JSON.stringify({ base_oid: candidate.base_oid, entries }));
     seedStore({ candidates: [{ ...candidate, manifest_ref: manifestRef }] });
     const ui = render(mission);
     await flushAsync();
     expect(q(ui.container, "result-diff-summary")?.textContent).toBe(
-      t("missions.result.changesSummary", { count: 23, commit: candidate.commit_oid.slice(0, 10) }),
+      t("missions.result.changesSummary", { count: 43, commit: candidate.commit_oid.slice(0, 10) }),
     );
     const files = ui.container.querySelectorAll('[data-testid="result-file"]');
     expect(files).toHaveLength(20);
     expect(files[0].textContent).toBe("추가 src/login.ts · 1.8 KiB");
     expect(files[1].textContent).toBe("삭제 src/legacy.ts");
     expect(files[2].textContent).toBe("수정 src/file-0.ts · 10 B");
-    expect(q(ui.container, "result-files-more")?.textContent).toBe("외 3개 파일");
+    const more = () => ui.container.querySelector<HTMLButtonElement>(".result-review-files + button");
+    expect(more()?.textContent).toBe(t("missions.result.changesMore", { count: 20 }));
+    click(more()!);
+    expect(ui.container.querySelectorAll('[data-testid="result-file"]')).toHaveLength(40);
+    expect(more()?.textContent).toBe(t("missions.result.changesMore", { count: 3 }));
+    click(more()!);
+    const paths = [...ui.container.querySelectorAll(".result-review-path")].map(node => node.textContent);
+    expect(paths).toEqual(entries.map(entry => entry.path));
+    expect(more()).toBeNull();
     ui.unmount();
   });
 

@@ -10,12 +10,12 @@ for (const layout of ["700", "zoom200"] as const) {
     await page.evaluate(async missionId => {
       const client = window.__mockDaemon!.client as MockDaemonClient;
       const snapshot = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
-      const task = snapshot.entities.flatMap(e => "Task" in e ? [e.Task] : [])[0];
-      const run = snapshot.entities.flatMap(e => "Run" in e ? [e.Run] : [])[0];
+      const task = snapshot.entities.flatMap(e => e.kind === "task" ? [e.value] : [])[0];
+      const run = snapshot.entities.flatMap(e => e.kind === "run" ? [e.value] : [])[0];
       client.seedMissionEntities(missionId, [
-        { Task: { ...task, state: "failed", active_run_id: null, attempt_count: 3 } },
-        { Run: { ...run, state: "failed", attempt: 3, failure_code: "PROVIDER_UNAVAILABLE", ended_at: new Date().toISOString() } },
-        { Task: { ...task, id: crypto.randomUUID(), title: "필수 할 일 수정 계획", kind: "plan", role: "lead", state: "ready", active_run_id: null, attempt_count: 0, repair_cycle: 1, failure_repair_run_ids: [run.id], ordinal: 99, workspace_id: null } },
+        { kind: "task", value: { ...task, state: "failed", active_run_id: null, attempt_count: 3 } },
+        { kind: "run", value: { ...run, state: "failed", attempt: 3, failure_code: "PROVIDER_UNAVAILABLE", ended_at: new Date().toISOString() } },
+        { kind: "task", value: { ...task, id: crypto.randomUUID(), title: "필수 할 일 수정 계획", kind: "plan", role: "lead", state: "ready", active_run_id: null, attempt_count: 0, repair_cycle: 1, failure_repair_run_ids: [run.id], ordinal: 99, workspace_id: null } },
       ]);
     }, id);
     if (layout === "zoom200") await page.evaluate(() => { document.body.style.zoom = "2"; });
@@ -53,13 +53,13 @@ for (const layout of ["700", "zoom200"] as const) {
       await api.stageForAcceptance(id);
       const decisionId = await api.openDecision(id, { question: "Review repair budget fixture", options: [{ id: "stop_review_repair", label: "Host stop" }] });
       const snapshot = await client.missionSnapshot({ mission_id: id, snapshot_id: null, cursor: null });
-      const decision = snapshot.entities.flatMap(e => "Decision" in e && e.Decision.id === decisionId ? [e.Decision] : [])[0];
-      const mission = snapshot.entities.flatMap(e => "Mission" in e ? [e.Mission] : [])[0];
-      const candidate = snapshot.entities.flatMap(e => "Candidate" in e ? [e.Candidate] : [])[0];
+      const decision = snapshot.entities.flatMap(e => e.kind === "decision" && e.value.id === decisionId ? [e.value] : [])[0];
+      const mission = snapshot.entities.flatMap(e => e.kind === "mission" ? [e.value] : [])[0];
+      const candidate = snapshot.entities.flatMap(e => e.kind === "candidate" ? [e.value] : [])[0];
       client.seedMissionEntities(id, [
-        { Mission: { ...mission, phase: "reviewing" } },
-        { Finding: { id: crypto.randomUUID(), mission_id: id, candidate_id: candidate.id, reviewer_run_id: candidate.source_run_ids[0] ?? crypto.randomUUID(), severity: "major", path: "api.txt", line: 1, evidence_ref: mission.goal_ref, requirement_id: null, resolution: "open", resolution_ref: null } },
-        { Decision: { ...decision, kind: "budget", blocking: true, affected_task_ids: [], requesting_run_id: null } },
+        { kind: "mission", value: { ...mission, phase: "reviewing" } },
+        { kind: "finding", value: { id: crypto.randomUUID(), mission_id: id, candidate_id: candidate.id, reviewer_run_id: candidate.source_run_ids[0] ?? crypto.randomUUID(), severity: "major", path: "api.txt", line: 1, evidence_ref: mission.goal_ref, requirement_id: null, resolution: "open", resolution_ref: null } },
+        { kind: "decision", value: { ...decision, kind: "budget", blocking: true, affected_task_ids: [], requesting_run_id: null } },
       ]);
     }, missionId);
     if (layout === "zoom200") await page.evaluate(() => { document.body.style.zoom = "2"; });
@@ -96,7 +96,7 @@ for (const layout of ["700", "zoom200"] as const) {
     await expect(finding).toContainText("기존 공개 계약에 필요");
     const saved = await page.evaluate(async id => {
       const snapshot = await window.__mockDaemon!.client.missionSnapshot({ mission_id: id, snapshot_id: null, cursor: null });
-      return snapshot.entities.flatMap(e => "Finding" in e ? [e.Finding] : [])[0];
+      return snapshot.entities.flatMap(e => e.kind === "finding" ? [e.value] : [])[0];
     }, missionId);
     expect(saved.resolution).toBe("dismissed");
     expect(saved.resolution_ref).not.toBeNull();

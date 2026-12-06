@@ -197,6 +197,16 @@ pub async fn route(
             let params = request.params.clone();
             run_blocking(move || session_search(&state, &params).map(Some)).await
         }
+        methods::SESSION_HANDOFF_RULES => {
+            let state = Arc::clone(&state);
+            let params = request.params.clone();
+            run_blocking(move || crate::handoff_rules::rpc(&state, params).map(Some)).await
+        }
+        methods::SESSION_HANDOFF => {
+            let state = Arc::clone(&state);
+            let params = request.params.clone();
+            run_blocking(move || crate::handoff::prepare(&state, params).map(Some)).await
+        }
         methods::SESSION_TAKE_CONTROL => {
             session_take_control(&state, conn, &request.params).map(Some)
         }
@@ -657,9 +667,34 @@ fn agent_session_report(
                 });
             }
         }
+        if let Some(status) = guard.agent.as_mut().filter(|status| matches!(report.agent.as_str(), "kimi" | "opencode")
+            && status.agent == report.agent && status.session_id.as_deref() == Some(&report.session_id)) {
+            match report.event {
+                AgentSessionEvent::Quota => {
+                    use term_contracts::snapshot::{AgentUsageLimits, AgentUsageLimitWindow};
+                    status.usage_limits = Some(AgentUsageLimits {
+                        provider_window: Some(AgentUsageLimitWindow { used_percent: 100, resets_at_unix_ms: None }),
+                        five_hour: None,
+                        seven_day: None, observed_at_unix_ms: crate::scheduled_commands::wall_now_ms(),
+                    });
+                    status.session_status = Some("idle".into());
+                }
+                AgentSessionEvent::Prompt => { status.usage_limits = None; status.session_status = Some("busy".into()); }
+                AgentSessionEvent::Stop => status.session_status = Some("idle".into()),
+                AgentSessionEvent::Start | AgentSessionEvent::Clear | AgentSessionEvent::Resume => {
+                    if previous.as_ref() != Some(&report.session_id) {
+                        status.usage_limits = None; status.session_status = None;
+                    }
+                }
+                _ => {}
+            }
+        }
         (previous, guard.cwd.clone(), guard.session_id.clone())
     };
 
+    if !ends_session {
+        crate::handoff_rules::observe(state, &pty_session_id)?;
+    }
     match report.event {
         AgentSessionEvent::End => {
             if let Err(error) = state.storage.end_agent_session(

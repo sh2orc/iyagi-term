@@ -358,6 +358,18 @@
   font-variant-numeric: tabular-nums;
 }
 
+.layout-roster-filter {
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 10px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  color: var(--fg);
+  font: inherit;
+}
+
 .layout-roster-hint,
 .layout-roster-note,
 .layout-roster-empty {

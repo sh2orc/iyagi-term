@@ -17,6 +17,8 @@ export const ko = {
   "profile.new": "+ 새 프로필",
   "profile.exportJson": "JSON 내보내기",
   "profile.importJson": "JSON 가져오기",
+  "profile.importPreview": "{file}을 적용하면 현재 프로필 {current}개를 파일의 프로필 {incoming}개로 교체합니다.",
+  "profile.importReplace": "프로필 목록 교체",
   "profile.compatHeading": "호환성",
 
   // ------------------------------------------------ 폼 (ProfileForm)
@@ -194,6 +196,8 @@ export const en: Record<keyof typeof ko, string> = {
   "profile.new": "+ New profile",
   "profile.exportJson": "Export JSON",
   "profile.importJson": "Import JSON",
+  "profile.importPreview": "Applying {file} will replace your {current} current profiles with the {incoming} profiles in the file.",
+  "profile.importReplace": "Replace profile list",
   "profile.compatHeading": "Compatibility",
 
   // ------------------------------------------------ form (ProfileForm)

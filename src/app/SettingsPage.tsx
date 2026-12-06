@@ -6,11 +6,11 @@
  * 각 행의 라벨이 모두 같은 정의를 읽으므로 그룹/항목이 어긋날 수 없다.
  * 저장 버튼은 없다: 모든 값은 바꾸는 즉시 적용되고 로컬에 저장된다.
  *
- * 패널은 감추기만 하고 unmount하지 않는다(그룹을 오갈 때 관리 실행 폼의
- * 입력이 사라지지 않아야 한다 — 04 §1).
+ * 패널은 처음 방문할 때 마운트하고, 이후에는 감추기만 한다. 그룹을 오갈 때
+ * 관리 실행 폼에 입력한 값이 유지된다(04 §1).
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { Capabilities } from "../generated/Capabilities";
 import type { DaemonClient } from "../features/daemon/client";
 import type { Platform } from "../features/terminal/shortcuts";
@@ -52,7 +52,14 @@ export function SettingsPage({ client, platform }: { client: DaemonClient; platf
   // 관리 실행 진입점(팔레트·빈 프로젝트)은 "run" 그룹을 요청한다 — 페이지가
   // 이미 떠 있어도 요청이 바뀌면 그 그룹으로 옮긴다.
   const requestedGroup = useWorkbenchStore((s) => s.settingsGroup);
-  const [group, setGroup] = useState<SettingsGroupId>(() => requestedGroup ?? "general");
+  const [{ group, visited }, setGroup] = useReducer(
+    (state: { group: SettingsGroupId; visited: SettingsGroupId[] }, next: SettingsGroupId) => {
+      if (state.group === next) return state;
+      return { group: next, visited: state.visited.includes(next) ? state.visited : [...state.visited, next] };
+    },
+    requestedGroup ?? "general",
+    (first) => ({ group: first, visited: [first] }),
+  );
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -65,9 +72,10 @@ export function SettingsPage({ client, platform }: { client: DaemonClient; platf
 
   // t는 매 렌더 새 클로저다 — 실제 입력은 질의와 언어뿐이라 그 둘로 기억한다.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const visibleGroups = useMemo(() => searchGroups(query, t), [query, language]);
+  const hasLoginAgent = platform === "darwin" && !!client.loginAgent;
+  const visibleGroups = useMemo(() => searchGroups(query, t, item => item.id !== "loginAgent" || hasLoginAgent), [query, language, hasLoginAgent]);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const matchedItems = useMemo(() => searchItems(query, t), [query, language]);
+  const matchedItems = useMemo(() => searchItems(query, t, item => item.id !== "loginAgent" || hasLoginAgent), [query, language, hasLoginAgent]);
 
   // 검색으로 현재 그룹이 목록에서 빠지면 첫 결과로 옮겨 준다(빈 화면 방지).
   useEffect(() => {
@@ -96,17 +104,23 @@ export function SettingsPage({ client, platform }: { client: DaemonClient; platf
 
   useEffect(() => {
     headingRef.current?.focus();
+  }, []);
+
+  // 관리 실행은 자체 스냅샷을 읽는다. 공유 정보는 프로필이나 호환성 화면에서 처음 필요하다.
+  const needsCapabilities = visited.includes("profiles") || visited.includes("compatibility");
+  useEffect(() => {
+    if (!needsCapabilities) return;
     let active = true;
     void client.systemSnapshot().then(
       snapshot => { if (active) setCapabilities(snapshot.capabilities); },
       () => { if (active) setLoadError(true); },
     );
     return () => { active = false; };
-  }, [client]);
+  }, [client, needsCapabilities]);
 
   const panel = (id: SettingsGroupId, body: JSX.Element): JSX.Element => (
     <section className="settings-panel" hidden={group !== id} aria-label={t(groupById(id).titleKey)}>
-      {body}
+      {visited.includes(id) ? body : null}
     </section>
   );
 
@@ -181,7 +195,7 @@ export function SettingsPage({ client, platform }: { client: DaemonClient; platf
           </div>
         </nav>
         <div className="settings-content" ref={contentRef}>
-          {panel("general", <GeneralPanel client={client} />)}
+          {panel("general", <GeneralPanel client={client} platform={platform} />)}
           {panel("terminal", <TerminalPanel platform={platform} />)}
           {panel("resources", <ResourcePanel />)}
           {panel("trackpad", <TrackpadPanel />)}

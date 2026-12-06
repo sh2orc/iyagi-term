@@ -28,15 +28,14 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 **최신: [0.1.25](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.25)** (2026-12-07) —
 메뉴·대화상자·패널을 쓴 뒤 입력이 다시 터미널로 가고, 느린 호출 하나로 세션이 시간 초과되지 않으며,
-로그인 항목·자동 입력·설정이 다듬어졌습니다. macOS 전용이며 Windows는
-[0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20)을 사용하세요.
+로그인 항목·자동 입력·설정이 다듬어졌습니다. macOS와 Windows용입니다.
 [새로운 점](#0125의-새로운-점)을 참고하세요.
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
     <img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="IYAGI Terminal macOS(Apple Silicon) 다운로드">
   </a>
-  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20">
+  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.25">
     <img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20x64-0078D4?style=for-the-badge" alt="IYAGI Terminal Windows(x64) 다운로드">
   </a>
 </p>
@@ -44,10 +43,8 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.25_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_aarch64.dmg) | 18 MB | `e3db8011dd7276d4db9643f9e66de3f3702a2cf4f9fbdaf89b1db295574ccc39` |
-| Windows · x64 (setup) | [`IYAGI.Term_0.1.20_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64-setup.exe) | 12 MB | `d6649858489d60737e84c8c1d1548b5a3c1a2c1f8f5a38a4bfee544984235f53` |
-| Windows · x64 (MSI) | [`IYAGI.Term_0.1.20_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.20/IYAGI.Term_0.1.20_x64_en-US.msi) | 16 MB | `6addc32eae800ae8eed553fb52dac2b49d7bae39d59273cbfbec49ca74cf99f0` |
-
-0.1.25의 Windows 설치 파일은 아직 빌드하지 않아 위 Windows 버튼과 행은 0.1.20을 가리킵니다.
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.25_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_x64-setup.exe) | 12 MB | `acf2d6fd373a00407933ee726ec347a4c199f068bf19e82cee98fa2c0f22ae6a` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.25_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_x64_en-US.msi) | 17 MB | `0b860db9e6f33962b0c8d467a02e624f87148a1bca1175147e9ea6e80b009be5` |
 
 열기 전에 받은 파일을 확인하세요.
 
@@ -58,7 +55,7 @@ shasum -a 256 ~/Downloads/IYAGI.Term_0.1.25_aarch64.dmg
 
 ```powershell
 # Windows
-Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.20_x64-setup.exe" -Algorithm SHA256
+Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.25_x64-setup.exe" -Algorithm SHA256
 ```
 
 결과가 위 해시, [RELEASE.md](RELEASE.md)의 해시, 릴리스 페이지에서 GitHub가 첨부 파일 옆에 보여
@@ -72,7 +69,7 @@ Windows 설치 파일과 그 안의 실행 파일은 **코드 서명이 없습�
 하나만 사용하세요. 데몬에는 Microsoft Visual C++ 2015–2022 재배포 패키지(x64)가 필요하고, 앱은
 WebView2 런타임을 사용합니다.
 
-수정하지 않은 `v0.1.20` 태그로 Windows PC에서 빌드했습니다. 메모리 자원 가드는 Windows에서 아직
+수정하지 않은 `v0.1.25` 태그로 Windows PC에서 빌드했습니다. 메모리 자원 가드는 Windows에서 아직
 동작하지 않습니다(프로세스 일시 정지와 커널 메모리 압력 신호 없음). 설치 파일과 앱 화면은
 테스트하지 않았습니다.
 </details>

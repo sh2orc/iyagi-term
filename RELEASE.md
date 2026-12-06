@@ -73,12 +73,16 @@ sessions time out, and the login item, Auto Input and Settings get fixes.
   daemon, press **Restart**. Restarting ends open terminals; agent conversations can be resumed
   from each pane.
 - The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
-- macOS only. Windows installers for 0.1.25 have not been built yet; Windows stays on
-  [0.1.20](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.20).
+- The Windows installers were built on a Windows machine from the unmodified `v0.1.25` tag. They
+  are not code-signed, so SmartScreen may warn; check the hash first and use one installer, not
+  both. The memory resource guard does not act on Windows yet, and the installers and the app
+  window have not been tested.
 
 | Platform | File | SHA-256 |
 |---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.25_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_aarch64.dmg) | `e3db8011dd7276d4db9643f9e66de3f3702a2cf4f9fbdaf89b1db295574ccc39` |
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.25_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_x64-setup.exe) | `acf2d6fd373a00407933ee726ec347a4c199f068bf19e82cee98fa2c0f22ae6a` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.25_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_x64_en-US.msi) | `0b860db9e6f33962b0c8d467a02e624f87148a1bca1175147e9ea6e80b009be5` |
 
 ## 0.1.24 — 2026-12-06
 

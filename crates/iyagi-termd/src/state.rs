@@ -99,6 +99,11 @@ pub struct CoalescedOut {
     /// actor's first sweep announces every non-archived mission at once —
     /// FIFO frames would overflow the cap and close a fresh control link.
     missions: HashMap<String, Vec<u8>>,
+    /// Latest `session.flow_blocked` per view id. The frame is a badge state
+    /// (`blocked` on/off); a view whose reader lags crosses the credit line
+    /// over and over, and FIFO copies of that filled the control queue and
+    /// closed the connection — every pane then failed to attach.
+    flows: HashMap<String, Vec<u8>>,
     wake_pending: bool,
 }
 
@@ -122,6 +127,11 @@ impl ConnHandle {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 if self.role == ConnRole::Control {
+                    // 조용히 닫히면 앱에는 "세션에 연결하지 못했습니다"만 남는다 — 원인을 남긴다.
+                    tracing::warn!(
+                        conn = %self.conn_id,
+                        "control queue full (peer not draining); closing the connection"
+                    );
                     self.close();
                 }
                 false
@@ -179,6 +189,14 @@ impl ConnHandle {
         })
     }
 
+    /// Queue `session.flow_blocked`; at most one pending per view id — the
+    /// newest badge state is all the UI needs.
+    pub fn send_flow_blocked(&self, view_id: &str, frame: Vec<u8>) -> bool {
+        self.send_latest(|out| {
+            out.flows.insert(view_id.to_string(), frame);
+        })
+    }
+
     /// Insert one latest-only frame and make sure a WAKE sentinel covers it.
     fn send_latest(&self, insert: impl FnOnce(&mut CoalescedOut)) -> bool {
         if self.closed.load(Ordering::Acquire) {
@@ -221,11 +239,14 @@ impl ConnHandle {
         workloads.sort_by(|(a, _), (b, _)| a.cmp(b));
         let mut missions: Vec<(String, Vec<u8>)> = pending.missions.drain().collect();
         missions.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let mut flows: Vec<(String, Vec<u8>)> = pending.flows.drain().collect();
+        flows.sort_by(|(a, _), (b, _)| a.cmp(b));
         slots
             .into_iter()
             .map(|(_, frame)| frame)
             .chain(workloads.into_iter().map(|(_, frame)| frame))
             .chain(missions.into_iter().map(|(_, frame)| frame))
+            .chain(flows.into_iter().map(|(_, frame)| frame))
             .collect()
     }
 }
@@ -710,6 +731,9 @@ impl DaemonState {
                 (Some(id), _) if matches!(kind, RpcEventKind::MissionChanged) => {
                     handle.send_mission_changed(id, frame.clone());
                 }
+                (Some(id), _) if matches!(kind, RpcEventKind::SessionFlowBlocked) => {
+                    handle.send_flow_blocked(id, frame.clone());
+                }
                 (Some(id), _) => {
                     handle.send_workload_changed(id, frame.clone());
                 }
@@ -1184,6 +1208,7 @@ fn coalesce_entity_field(kind: RpcEventKind) -> Option<&'static str> {
     match kind {
         RpcEventKind::WorkloadChanged => Some("workload_id"),
         RpcEventKind::MissionChanged => Some("mission_id"),
+        RpcEventKind::SessionFlowBlocked => Some("view_id"),
         _ => None,
     }
 }
@@ -1299,6 +1324,30 @@ mod tests {
         assert_eq!(frames.len(), 201);
         assert_eq!(frames[0], b"w".to_vec());
         assert!(frames[1..].iter().all(|frame| frame.as_slice() == b"2"));
+    }
+
+    /// `session.flow_blocked` keeps the newest badge state per view: a view
+    /// crossing its credit line over and over cannot fill — and close — the
+    /// control queue.
+    #[test]
+    fn flow_blocked_coalesces_per_view_without_overflow() {
+        let (handle, mut rx) = test_handle(2);
+        for crossing in 0..500u32 {
+            let state = if crossing % 2 == 0 { b"on" } else { b"of" };
+            assert!(handle.send_flow_blocked("view-a", state.to_vec()));
+            assert!(handle.send_flow_blocked("view-b", state.to_vec()));
+        }
+        assert!(!handle.closed.load(Ordering::Acquire));
+        assert_eq!(rx.try_recv().unwrap(), ConnHandle::WAKE.to_vec());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            handle.take_coalesced(),
+            vec![b"of".to_vec(), b"of".to_vec()]
+        );
+        assert_eq!(
+            coalesce_entity_field(RpcEventKind::SessionFlowBlocked),
+            Some("view_id")
+        );
     }
 
     /// A WAKE sentinel that could not be enqueued (full queue) is retried

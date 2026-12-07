@@ -249,7 +249,9 @@ pub async fn route(
         methods::AGENT_SESSION_LIST => {
             let state = Arc::clone(&state);
             let params = request.params.clone();
-            run_blocking(move || agent_session_list(&state, &params).map(Some)).await
+            return defer_blocking(&request.id, move || {
+                agent_session_list(&state, &params).map(Some)
+            });
         }
         methods::AGENT_SESSION_FORGET => {
             let state = Arc::clone(&state);
@@ -265,7 +267,9 @@ pub async fn route(
         methods::SCHEDULE_LIST => {
             let state = Arc::clone(&state);
             let params = request.params.clone();
-            run_blocking(move || schedule_list(&state, &params).map(Some)).await
+            return defer_blocking(&request.id, move || {
+                schedule_list(&state, &params).map(Some)
+            });
         }
         methods::SCHEDULE_CANCEL => {
             let state = Arc::clone(&state);
@@ -280,7 +284,10 @@ pub async fn route(
         }
         methods::AUTOMATION_LIST => {
             let state = Arc::clone(&state);
-            run_blocking(move || encode(&crate::automation::list(&state)).map(Some)).await
+            // 읽기 전용 조회 — 엔진 잠금·저장소를 기다리는 동안 같은 연결의 attach·입력을 막지 않는다.
+            return defer_blocking(&request.id, move || {
+                encode(&crate::automation::list(&state)).map(Some)
+            });
         }
         methods::AUTOMATION_UPDATE => {
             let state = Arc::clone(&state);

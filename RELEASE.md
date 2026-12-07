@@ -5,6 +5,63 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md).
 
+## 0.1.27 — 2026-12-07
+
+Terminals no longer turn into a red "Could not attach to the session" overlay after a short
+connection problem. They reattach on their own. Paste during replay is kept, and Auto Input shows
+what a request is doing.
+
+### Terminal
+
+- **A short connection problem no longer leaves terminals failed.** When an attach or the recovery
+  after a reconnect timed out, every pane showed "Could not attach to the session" and stayed that
+  way until you pressed Retry. A pane now stays on "Replaying history…" and reattaches by itself
+  after 1, 2, 4 … seconds (15 seconds at most between tries). The overlay appears only when the
+  session is gone, or after about a minute of failures, and the pane keeps trying after that.
+- **Recovery that stops halfway is run again.** If the app reconnected but the snapshot or policy
+  call after it timed out, the next check repeats the recovery. Before, the connection looked
+  healthy and nothing retried.
+- A replay that stalls or loops reattaches with a new view after a pause instead of ending in the
+  failure overlay.
+- **Paste during attach or replay is kept** and sent once the terminal is live, in typing order,
+  like typed keys. Whether it is wrapped as a bracketed paste is decided when it is sent, from the
+  shell mode at that moment.
+- Input dropped because the hold (65,536 characters) is full is reported, and so is a paste into
+  a terminal whose session has ended. The replay badge shows "input held" while something is held.
+
+### Daemon
+
+- **A busy request no longer closes the connection.** While the daemon handled one request, events
+  for that connection waited in a queue of 128. Past that, the daemon closed the connection, and
+  every pane on it failed. The daemon now takes frames off the queue while a request runs and
+  writes them after that request's answer.
+- `session.flow_blocked` keeps only the newest state per view, so a view that crosses its credit
+  line repeatedly cannot fill the queue.
+- The Auto Input, schedule and agent-session lists are answered off the connection's request loop,
+  so a slow list does not hold attach and input behind it.
+- Closing a connection because its queue is full is now logged (`control queue full`).
+
+### Auto input
+
+- Rule buttons and the once-schedule cancel ignore a second click while a request is in flight,
+  so "Send now" cannot send twice.
+- A failed request stays on the rule card or in the once list until the next attempt succeeds.
+- A history row opens its terminal and its rule for editing, and a rule card's full text opens by
+  keyboard and touch.
+- The rule list says loading or failed, with a retry, instead of "no rules".
+
+### Upgrading
+
+- The terminal fixes are in the app and apply once 0.1.27 is installed. The daemon fixes apply
+  after a restart: when Settings › General offers a restart for the 0.1.26 daemon, press
+  **Restart**. Restarting ends open terminals; agent conversations can be resumed from each pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- Windows installers for 0.1.27 have not been built yet; Windows stays on 0.1.25.
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.27_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.27/IYAGI.Term_0.1.27_aarch64.dmg) | `45d3b74a2d1be197393a9b9a2955b1cf49a3c67f75366529107f6c5a017886d7` |
+
 ## 0.1.26 — 2026-12-07
 
 Opening Auto Input no longer drops the app's connection to the daemon, and keys typed while a

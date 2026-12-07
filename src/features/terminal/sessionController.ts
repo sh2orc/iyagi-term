@@ -191,6 +191,16 @@ const REATTACH_BACKOFF_MAX_MS = 15000;
 const REATTACH_STORM_WINDOW_MS = 60000;
 const REATTACH_STORM_LIMIT = 6;
 const REPLAY_HEALTHY_MS = 10000;
+/**
+ * 일시적 연결 실패(시간 초과·연결 끊김) 뒤 pane이 스스로 다시 붙는 간격. 1·2·4…초
+ * (상한 15초)로 계속 시도한다. ATTACH_RETRY_QUIET_ATTEMPTS번까지는 실패 오버레이 없이
+ * "기록 재생 중…"으로 두고, 그 뒤에도 안 되면 오버레이를 보이되 시도는 멈추지 않는다.
+ */
+const ATTACH_RETRY_BASE_MS = 1000;
+const ATTACH_RETRY_MAX_MS = 15000;
+const ATTACH_RETRY_QUIET_ATTEMPTS = 8;
+/** 전송 복구가 이 횟수만큼 잇달아 실패하기 전에는 pane을 실패로 바꾸지 않는다(약 1분). */
+const TRANSPORT_QUIET_FAILURES = 5;
 /** 주기 스냅샷 점검 간격 — 한 번에 가장 오래된 세션 하나만 뜬다(직렬화는 메인 스레드). */
 const SNAPSHOT_TICK_MS = 5000;
 /** 같은 세션을 주기적으로 다시 뜨는 최소 간격(출력이 계속 바뀌는 세션). */
@@ -506,6 +516,11 @@ export class SessionController {
   /** 마지막 전송 복구 시작 시각과 연속 횟수(backoff 계산). */
   private transportRecoverAt = 0;
   private transportRecoverStreak = 0;
+  /** 복구가 끝까지 가지 못했다 — 연결이 살아 보여도 다음 점검이 다시 복구한다. */
+  private transportRecoveryPending = false;
+  private transportFailureStreak = 0;
+  /** 일시적 실패 뒤 스스로 다시 붙는 pane(leafId → 시도 횟수·예약). */
+  private attachRetries = new Map<string, { attempts: number; timer: ReturnType<typeof setTimeout> | null }>();
   private snapshotTimer: ReturnType<typeof setInterval> | null = null;
   private visibilitySub: (() => void) | null = null;
   /** 앱 시작 때 활성 탭 재생이 끝나기를 기다리며 미룬 pane 연결(leaf id별). */
@@ -1044,7 +1059,10 @@ export class SessionController {
       // pane은 살아 있는데 다시 붙을 pipeline·경로를 잃었다 — 되돌릴 수 없는
       // 막힘이므로 실패 오버레이로 끝낸다. 조용히 돌아가면 "기록 재생 중…"
       // 오버레이에 영원히 남는다.
-      useWorkbenchStore.getState().panePhase(leafId, "failed", t("terminal.session.replayStalled"));
+      // 실패로 굳히지 않고 간격을 두고 새 view로 다시 붙는다(세션이 없으면 그때 실패로 끝난다).
+      if (!this.scheduleAttachRetry(leafId, t("terminal.session.replayStalled"))) {
+        useWorkbenchStore.getState().panePhase(leafId, "failed", t("terminal.session.replayStalled"));
+      }
       this.foregroundReplayDone(leafId);
       return;
     }
@@ -1063,7 +1081,10 @@ export class SessionController {
       // 나중에 수동 재시도가 깨끗한 상태에서 시작한다.
       this.replayStallStrikes.delete(leafId);
       this.clearReattachBackoff(leafId);
-      useWorkbenchStore.getState().panePhase(leafId, "failed", t("terminal.session.replayStalled"));
+      // 실패로 굳히지 않고 간격을 두고 새 view로 다시 붙는다(세션이 없으면 그때 실패로 끝난다).
+      if (!this.scheduleAttachRetry(leafId, t("terminal.session.replayStalled"))) {
+        useWorkbenchStore.getState().panePhase(leafId, "failed", t("terminal.session.replayStalled"));
+      }
       this.foregroundReplayDone(leafId);
       return;
     }
@@ -1076,11 +1097,7 @@ export class SessionController {
     } catch (error) {
       // 다시 붙는 사이 수동 재시도가 새 view를 붙였으면 이 실패로 덮지 않는다(attachPane과 같다).
       if (!this.disposed && useWorkbenchStore.getState().panes[leafId] && this.pipelines.get(viewId) === pipeline) {
-        useWorkbenchStore.getState().panePhase(
-          leafId,
-          "failed",
-          errorMessage(error, t("terminal.session.attachFailed")),
-        );
+        this.paneAttachFailed(leafId, error);
         this.foregroundReplayDone(leafId);
       }
     }
@@ -1339,6 +1356,8 @@ export class SessionController {
     if (this.deferredAttachTimer) clearTimeout(this.deferredAttachTimer);
     this.deferredAttachTimer = null;
     this.deferredAttaches.clear();
+    for (const state of this.attachRetries.values()) if (state.timer) clearTimeout(state.timer);
+    this.attachRetries.clear();
     this.foregroundReplays.clear();
     this.snapshotMarks.clear();
     this.snapshotBackoff.clear();
@@ -1379,10 +1398,13 @@ export class SessionController {
       // 모든 터미널이 한 번에 꺼지는 깜빡임을 없앤다. 각 pane의 단계는
       // recoverAttachedPanes의 attach가 시작될 때 그 pane의 onModeChange가 바꾼다.
       const unhealthy = !status.controlAlive || !status.dataAlive;
-      if (unhealthy || generationChanged) {
+      if (unhealthy || generationChanged || this.transportRecoveryPending) {
         // 복구 폭주 방지: 잇단 복구는 backoff로 띄운다. 미룰 때는 기준
         // generation·상태를 갱신하지 않아 다음 점검이 같은 판정을 다시 한다.
         if (!this.transportRecoveryDue()) return;
+        // 여기서부터 끝까지 가지 못하면(정책 적용·스냅샷이 시간 초과 등) 연결이 살아
+        // 보여도 다음 점검이 다시 복구한다 — 예전에는 창들이 실패로 굳었다.
+        this.transportRecoveryPending = true;
         if (unhealthy) {
           await reconnect.call(this.deps.client);
           const reconnected = await statusFn.call(this.deps.client);
@@ -1400,6 +1422,8 @@ export class SessionController {
         await this.applyResourcePolicy();
         if (this.disposed) return;
         await this.recoverAttachedPanes();
+        this.transportRecoveryPending = false;
+        this.transportFailureStreak = 0;
       } else {
         this.transportGeneration = status.generation;
       }
@@ -1439,12 +1463,84 @@ export class SessionController {
   private markAttachedPanesFailed(error: unknown): void {
     const message = errorMessage(error, t("terminal.session.attachFailed"));
     const store = useWorkbenchStore.getState();
+    // 전송 복구는 backoff로 계속 다시 시도한다 — 잠깐의 끊김으로 모든 창을 실패로 바꾸지
+    // 않는다. 한동안(약 1분) 잇달아 실패한 뒤에만 사유를 보인다(복구되면 스스로 걷힌다).
+    this.transportFailureStreak += 1;
+    const quiet = this.transportFailureStreak <= TRANSPORT_QUIET_FAILURES;
     for (const { leafId } of this.sessionIndex.values()) {
       // 끝난 창은 저널을 다시 읽으려고 sessionIndex에 남아 있을 뿐이다 — 연결이 끊겼다고
       // 종료 오버레이("이어서 열기"·"새 세션으로 다시 시작")를 실패로 덮지 않는다.
       const pane = store.panes[leafId];
-      if (pane && pane.phase !== "exited") store.panePhase(leafId, "failed", message);
+      if (!pane || pane.phase === "exited") continue;
+      if (!quiet) store.panePhase(leafId, "failed", message);
+      // 붙어 있던 창만 "다시 붙는 중"으로 보인다(시작 중·떼어 둔 창의 단계는 건드리지 않는다).
+      else if (pane.phase === "live") store.panePhase(leafId, "replaying");
     }
+  }
+
+  /**
+   * attach 실패를 pane에 반영한다. 일시적 실패(시간 초과·연결 끊김)는 실패 오버레이 대신
+   * "기록 재생 중…"으로 두고 스스로 다시 붙는다 — 사람이 재시도를 누를 일이 아니다.
+   * 다시 붙기를 예약했으면 true.
+   */
+  private paneAttachFailed(leafId: string, error: unknown): boolean {
+    const message = errorMessage(error, t("terminal.session.attachFailed"));
+    if (isTransientAttachError(error) && this.scheduleAttachRetry(leafId, message)) return true;
+    this.clearAttachRetry(leafId);
+    useWorkbenchStore.getState().panePhase(leafId, "failed", message);
+    return false;
+  }
+
+  /** 이 pane을 backoff 뒤 새 view로 다시 붙인다. `message`는 오래 실패할 때 보일 사유. */
+  private scheduleAttachRetry(leafId: string, message: string): boolean {
+    if (this.disposed) return false;
+    const pane = useWorkbenchStore.getState().panes[leafId];
+    if (!pane?.sessionId) return false;
+    let state = this.attachRetries.get(leafId);
+    if (!state) {
+      state = { attempts: 0, timer: null };
+      this.attachRetries.set(leafId, state);
+    }
+    if (state.attempts < ATTACH_RETRY_QUIET_ATTEMPTS) {
+      useWorkbenchStore.getState().panePhase(leafId, "replaying");
+    } else {
+      useWorkbenchStore.getState().panePhase(leafId, "failed", message);
+    }
+    if (state.timer !== null) return true;
+    const delay = Math.min(ATTACH_RETRY_MAX_MS, ATTACH_RETRY_BASE_MS * 2 ** Math.min(state.attempts, 10));
+    state.attempts += 1;
+    const current = state;
+    current.timer = setTimeout(() => {
+      current.timer = null;
+      this.runAttachRetry(leafId);
+    }, delay);
+    return true;
+  }
+
+  private runAttachRetry(leafId: string): void {
+    if (this.disposed || !this.attachRetries.has(leafId)) return;
+    const pane = useWorkbenchStore.getState().panes[leafId];
+    if (!pane?.sessionId || pane.phase === "live" || pane.phase === "exited") {
+      this.clearAttachRetry(leafId);
+      return;
+    }
+    // 다른 경로(전송 복구·수동 재시도)가 이미 붙는 중이면 그 결과가 다음을 정한다.
+    const pipeline = this.pipelines.get(pane.viewId);
+    if (pipeline?.isAttachPending) return;
+    // pipeline이 남아 있으면 그대로 다시 붙는다 — 기다리는 동안 친 키·붙여넣기(재생 중
+    // 모아 둔 입력)가 pipeline과 함께 버려지지 않는다. 치워진 뒤면 새 view로 붙는다.
+    const ref = this.sessionIndex.get(pane.sessionId);
+    if (pipeline && ref && ref.viewId === pane.viewId && this.deps.registry.get(pane.viewId)) {
+      void this.reattachPane(ref);
+      return;
+    }
+    this.reattachWithFreshView(pane, true);
+  }
+
+  private clearAttachRetry(leafId: string): void {
+    const state = this.attachRetries.get(leafId);
+    if (state?.timer) clearTimeout(state.timer);
+    this.attachRetries.delete(leafId);
   }
 
   /**
@@ -1533,7 +1629,9 @@ export class SessionController {
     this.clearReattachBackoff(ref.leafId);
     this.cancelHealthyTimer(ref.leafId);
     this.replayStallStrikes.delete(ref.leafId);
-    if (useWorkbenchStore.getState().panes[ref.leafId]) {
+    // 폭주는 끊되 창을 실패로 굳히지 않는다 — 간격을 두고 새 view로 다시 붙는다.
+    if (!this.scheduleAttachRetry(ref.leafId, t("terminal.session.replayLooping"))
+      && useWorkbenchStore.getState().panes[ref.leafId]) {
       useWorkbenchStore.getState().panePhase(ref.leafId, "failed", t("terminal.session.replayLooping"));
     }
     this.foregroundReplayDone(ref.leafId);
@@ -1554,6 +1652,7 @@ export class SessionController {
         this.healthyTimers.delete(leafId);
         this.replayStallStrikes.delete(leafId);
         this.clearReattachBackoff(leafId);
+        this.clearAttachRetry(leafId);
       }, REPLAY_HEALTHY_MS),
     );
   }
@@ -1584,9 +1683,7 @@ export class SessionController {
     } catch (error) {
       // 다시 붙는 사이 수동 재시도가 새 view를 붙였으면 이 실패로 덮지 않는다(attachPane과 같다).
       if (!this.disposed && useWorkbenchStore.getState().panes[ref.leafId] && this.pipelines.get(ref.viewId) === pipeline) {
-        useWorkbenchStore
-          .getState()
-          .panePhase(ref.leafId, "failed", errorMessage(error, t("terminal.session.attachFailed")));
+        this.paneAttachFailed(ref.leafId, error);
       }
     }
   }
@@ -1623,7 +1720,7 @@ export class SessionController {
               entry.refit();
             }
             catch (error) {
-              if (!this.disposed) useWorkbenchStore.getState().panePhase(ref.leafId, "failed", errorMessage(error, t("terminal.session.attachFailed")));
+              if (!this.disposed) this.paneAttachFailed(ref.leafId, error);
             }
             continue;
           }
@@ -1642,9 +1739,7 @@ export class SessionController {
           if (!this.disposed) entry.refit();
         } catch (error) {
           if (!this.disposed && this.sessionIndex.get(sessionId) === ref) {
-            useWorkbenchStore
-              .getState()
-              .panePhase(ref.leafId, "failed", errorMessage(error, t("terminal.session.attachFailed")));
+            this.paneAttachFailed(ref.leafId, error);
           }
         }
       }
@@ -3286,12 +3381,10 @@ export class SessionController {
       // 그 사이 이 pane이 새 view로 다시 붙었거나(재생 중 수동 재시도) 닫혔으면 지난 시도의
       // 실패다 — 늦게 온 거절(attach 시간 초과 등)이 지금 붙어 있는 view를 실패로 덮지 않게 한다.
       if (this.pipelines.get(pane.viewId) !== pipeline) return;
-      useWorkbenchStore
-        .getState()
-        .panePhase(leafId, "failed", errorMessage(error, t("terminal.session.attachFailed")));
+      const retrying = this.paneAttachFailed(leafId, error);
       this.foregroundReplayDone(leafId);
-      // 이전 출력을 못 열었어도 복구는 새 셸로 잇는다.
-      this.resumePendingShellRecovery(leafId, sessionId);
+      // 이전 출력을 못 열었어도 복구는 새 셸로 잇는다(다시 붙는 중이면 그 결과를 기다린다).
+      if (!retrying) this.resumePendingShellRecovery(leafId, sessionId);
     }
   }
 
@@ -3511,8 +3604,10 @@ export class SessionController {
   }
 
   /** 같은 세션에 새 view로 다시 붙는다(수동 재시도·연결 실패 뒤 살아 있는 세션). */
-  private reattachWithFreshView(pane: PaneMeta): void {
+  private reattachWithFreshView(pane: PaneMeta, automatic = false): void {
     if (!pane.sessionId) return;
+    // 수동 재시도는 자동 재시도의 횟수·예약도 새로 시작한다.
+    if (!automatic) this.clearAttachRetry(pane.leafId);
     const leafId = pane.leafId;
     this.pipelines.get(pane.viewId)?.dispose();
     this.pipelines.delete(pane.viewId);
@@ -4873,6 +4968,17 @@ export function groupOrphansByCwd(
 /** 같은 대화를 가리키는 열쇠(에이전트 + 대화 id). */
 function agentResumeKey(info: Pick<AgentResumeInfo, "agent" | "agentSessionId">): string {
   return `${info.agent}:${info.agentSessionId}`;
+}
+
+/**
+ * 다시 붙으면 풀리는 실패인가. 시간 초과(BUSY)·연결 끊김(DAEMON_UNAVAILABLE)·재접속
+ * 사이의 상태 어긋남(INVALID_STATE: 데이터 연결 준비 전, 이전 view 정리 전)과 RPC가
+ * 아닌 전송 오류. 세션이 없다는 답(INVALID_ARGUMENT) 같은 것은 다시 해도 같다.
+ */
+function isTransientAttachError(error: unknown): boolean {
+  if (!(error instanceof RpcClientError)) return true;
+  if (error.details?.reason_code === "claude_transcript_missing") return false;
+  return error.code === "BUSY" || error.code === "DAEMON_UNAVAILABLE" || error.code === "INVALID_STATE";
 }
 
 function errorMessage(error: unknown, fallback: string): string {

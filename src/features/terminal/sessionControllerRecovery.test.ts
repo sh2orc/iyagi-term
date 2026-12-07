@@ -7,7 +7,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonClient, DaemonEvent, DaemonEventListener } from "../daemon/client";
 import { MockDaemonClient } from "../daemon/mockClient";
-import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { SessionController } from "./sessionController";
 import { TerminalRegistry, type RegistryDom, type TerminalLike } from "./registry";
@@ -172,7 +171,7 @@ afterEach(() => {
 });
 
 describe("SessionController replay stall recovery", () => {
-  it("막힘이 거듭되면 세 번째 strike에서 실패로 끝내고 pipeline·세션 경로를 치운다", async () => {
+  it("막힘이 거듭되면 세 번째 strike에서 pipeline·세션 경로를 치우고 새 view로 다시 붙는다", async () => {
     const h = await stalledHarness();
     try {
       // 초기 attach — 레코드가 오지 않아 재생이 끝나지 않는다.
@@ -186,18 +185,18 @@ describe("SessionController replay stall recovery", () => {
       await vi.advanceTimersByTimeAsync(20000);
       expect(h.attachCount()).toBe(3);
 
-      // 3차 막힘(t≈45s) → 실패 오버레이. 붙어 있던 pipeline과 데몬 쪽 view
-      // 경로도 치운다(흐름 크레딧을 붙잡은 반쪽짜리 연결을 남기지 않는다).
+      // 3차 막힘(t≈45s): 붙어 있던 pipeline과 데몬 쪽 view 경로를 치운다(흐름 크레딧을
+      // 붙잡은 반쪽짜리 연결을 남기지 않는다). 실패 오버레이로 굳히지 않고 1초 뒤 새
+      // view로 다시 붙는다.
       await vi.advanceTimersByTimeAsync(20000);
       const pane = useWorkbenchStore.getState().panes["leaf-1"];
-      expect(pane.phase).toBe("failed");
-      expect(pane.error).toBe(t("terminal.session.replayStalled"));
+      expect(pane.phase).toBe("replaying");
+      expect(pane.viewId).not.toBe("view-1");
       const state = internals(h.controller);
       expect(state.pipelines.has("view-1")).toBe(false);
-      expect(state.sessionIndex.has("session-1")).toBe(false);
-      expect(state.replayStallStrikes.has("leaf-1")).toBe(false); // 수동 재시도는 깨끗하게 시작
+      expect(state.pipelines.has(pane.viewId)).toBe(true);
       expect(h.sessionUnsubscribe).toHaveBeenCalledWith({ session_id: "session-1", view_id: "view-1" });
-      expect(h.attachCount()).toBe(3); // 실패 뒤로는 더 재접속하지 않는다
+      expect(h.attachCount()).toBe(4);
     } finally {
       h.controller.dispose();
     }
@@ -234,7 +233,7 @@ describe("SessionController replay stall recovery", () => {
     }
   });
 
-  it("pane이 살아 있는데 pipeline·경로를 잃은 막힘은 실패 오버레이로 끝낸다", async () => {
+  it("pane이 살아 있는데 pipeline·경로를 잃은 막힘은 새 view로 다시 붙는다", async () => {
     const h = await stalledHarness();
     try {
       expect(h.attachCount()).toBe(1);
@@ -243,9 +242,9 @@ describe("SessionController replay stall recovery", () => {
       internals(h.controller).sessionIndex.delete("session-1");
       await vi.advanceTimersByTimeAsync(20000);
       const pane = useWorkbenchStore.getState().panes["leaf-1"];
-      expect(pane.phase).toBe("failed");
-      expect(pane.error).toBe(t("terminal.session.replayStalled"));
-      expect(h.attachCount()).toBe(1); // 재접속을 시도하지 않는다
+      expect(pane.phase).toBe("replaying");
+      expect(pane.viewId).not.toBe("view-1");
+      expect(h.attachCount()).toBe(2); // 같은 pipeline이 아니라 새 view로 붙는다
     } finally {
       h.controller.dispose();
     }
@@ -507,18 +506,20 @@ describe("SessionController forced re-attach backoff", () => {
       }
       expect(h.attachCount()).toBe(7);
 
-      // 한 창(60초) 안의 일곱 번째: 더 재생하지 않고 실패 오버레이로 끝낸다 —
-      // pipeline과 데몬 쪽 view 경로도 치운다(수동 재시도는 깨끗하게 시작).
+      // 한 창(60초) 안의 일곱 번째: 같은 view의 재생을 되풀이하지 않고 pipeline과 데몬 쪽
+      // view 경로를 치운 뒤, 실패 오버레이 없이 새 view로 다시 붙는다.
       shed(h);
-      await vi.advanceTimersByTimeAsync(20000);
       await flush();
       expect(h.attachCount()).toBe(7);
+      expect(phase()).toBe("replaying");
+      await vi.advanceTimersByTimeAsync(20000);
+      await flush();
+      expect(h.attachCount()).toBe(8);
       const pane = useWorkbenchStore.getState().panes["leaf-1"];
-      expect(pane.phase).toBe("failed");
-      expect(pane.error).toBe(t("terminal.session.replayLooping"));
+      expect(pane.phase).not.toBe("failed");
+      expect(pane.viewId).not.toBe("view-1");
       const state = internals(h.controller);
       expect(state.pipelines.has("view-1")).toBe(false);
-      expect(state.sessionIndex.has("session-1")).toBe(false);
       expect(h.sessionUnsubscribe).toHaveBeenCalledWith({ session_id: "session-1", view_id: "view-1" });
     } finally {
       h.controller.dispose();

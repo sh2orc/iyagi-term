@@ -27,11 +27,11 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.26](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.26)** (2026-12-07) —
-Opening Auto Input no longer drops the app's connection to the daemon, and keys typed while a
-terminal catches up are kept. macOS only; Windows stays on
-[0.1.25](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.25).
-See [what's new](#whats-new-in-0126).
+**Latest: [0.1.27](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.27)** (2026-12-07) —
+Terminals reattach on their own after a short connection problem instead of showing the red
+"Could not attach to the session" overlay, and paste during replay is kept. macOS only; Windows
+stays on [0.1.25](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.25).
+See [what's new](#whats-new-in-0127).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -44,18 +44,18 @@ See [what's new](#whats-new-in-0126).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.26_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.26/IYAGI.Term_0.1.26_aarch64.dmg) | 18 MB | `d24334219cb8bb8588bce1dcf79cdd74860b3ea7eca565689d038894d8ec6887` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.27_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.27/IYAGI.Term_0.1.27_aarch64.dmg) | 18 MB | `45d3b74a2d1be197393a9b9a2955b1cf49a3c67f75366529107f6c5a017886d7` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.25_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_x64-setup.exe) | 12 MB | `acf2d6fd373a00407933ee726ec347a4c199f068bf19e82cee98fa2c0f22ae6a` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.25_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_x64_en-US.msi) | 17 MB | `0b860db9e6f33962b0c8d467a02e624f87148a1bca1175147e9ea6e80b009be5` |
 
-Windows installers for 0.1.26 have not been built yet, so the Windows button and rows
+Windows installers for 0.1.27 have not been built yet, so the Windows button and rows
 above point to 0.1.25.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.26_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.27_aarch64.dmg
 ```
 
 ```powershell
@@ -108,6 +108,19 @@ Every version is on the [releases page](https://github.com/sh2orc/iyagi-term/rel
 installer and notes. Until 0.1.2 the DMGs were committed under `releases/`; they now live only
 as release assets.
 </details>
+
+## What's new in 0.1.27
+
+- **Terminals reattach on their own.** A timed-out attach or a reconnect that stopped halfway used
+  to leave every pane on a red "Could not attach to the session" overlay until you pressed Retry.
+  A pane now stays on "Replaying history…" and retries by itself; the overlay is left for a session
+  that is gone or a failure that lasts about a minute.
+- **A busy request no longer closes the daemon connection.** Events queued behind one request
+  could fill the connection's queue and close it. The daemon now drains the queue while a request
+  runs.
+- **Paste during replay is kept**, and Auto Input buttons show a request in flight and keep a
+  failed one visible.
+- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
 
 ## What's new in 0.1.26
 
@@ -670,7 +683,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.26** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.27** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

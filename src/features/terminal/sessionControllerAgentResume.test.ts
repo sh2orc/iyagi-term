@@ -873,8 +873,10 @@ describe("resumeAgentSession: 프로그램·인자·cwd", () => {
       await new Promise((done) => setTimeout(done, 0));
       expect(useWorkbenchStore.getState().activeTabId).toBe("tab-2");
       expect(probe.launches).toHaveLength(0);
-      // 이 pane의 기록을 다시 붙인다(이 시험의 attach는 실패한다) — "재생 중"에 남지 않는다.
-      expect(useWorkbenchStore.getState().panes["leaf-1"].phase).not.toBe("replaying");
+      // 이 pane의 기록을 다시 붙인다(이 시험의 attach는 실패한다) — "재생 중"에 갇히지
+      // 않고 다시 붙기가 예약돼 있다.
+      const retries = (controller as unknown as { attachRetries: Map<string, unknown> }).attachRetries;
+      expect(retries.has("leaf-1")).toBe(true);
     } finally {
       controller.dispose();
     }

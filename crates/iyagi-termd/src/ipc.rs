@@ -142,6 +142,33 @@ fn oversized_response_error(value: &serde_json::Value) -> Option<serde_json::Val
     serde_json::to_value(RpcResponse::err(id, error)).ok()
 }
 
+/// Outbound frames taken off a connection's queue while its request loop is
+/// inside an inline dispatch, written after that request's reply. Bounded:
+/// past [`HeldOutbound::CAP`] frames the queue is left to fill and the
+/// ordinary slow-reader close applies.
+#[derive(Default)]
+struct HeldOutbound {
+    frames: Vec<Vec<u8>>,
+    /// A wake sentinel was taken: flush the latest-only frames afterwards.
+    wake: bool,
+}
+
+impl HeldOutbound {
+    const CAP: usize = 4_096;
+
+    fn has_room(&self) -> bool {
+        self.frames.len() < Self::CAP
+    }
+
+    fn push(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            self.wake = true;
+        } else {
+            self.frames.push(bytes);
+        }
+    }
+}
+
 /// Bind the main IPC endpoint and serve connections until shutdown.
 pub async fn serve(state: Arc<DaemonState>) -> std::io::Result<()> {
     let endpoint = state.paths.main_endpoint();
@@ -508,15 +535,33 @@ where
                         }
                     }
                     let started = std::time::Instant::now();
-                    let outcome = dispatch::route(
-                        Arc::clone(&state_for_loop),
-                        &conn_for_loop,
-                        role_for_loop,
-                        linked_for_loop.clone(),
-                        &req,
-                        &mut violations,
-                    )
-                    .await;
+                    // 인라인 처리 동안에도 보낼 프레임은 큐에서 꺼내 둔다 — 그러지 않으면
+                    // 느린 요청 하나(잠금·디스크 대기) 사이에 쌓인 이벤트가 컨트롤 큐
+                    // 상한을 넘겨, 느린 독자가 아닌 연결이 닫히고 모든 pane이 떨어졌다.
+                    // 순서는 그대로다: 꺼낸 프레임은 이 요청의 응답 뒤에 쓴다.
+                    let mut held_out = HeldOutbound::default();
+                    let outcome = {
+                        let route = dispatch::route(
+                            Arc::clone(&state_for_loop),
+                            &conn_for_loop,
+                            role_for_loop,
+                            linked_for_loop.clone(),
+                            &req,
+                            &mut violations,
+                        );
+                        tokio::pin!(route);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                outcome = &mut route => break outcome,
+                                outbound = rx.recv(), if held_out.has_room() => match outbound {
+                                    Some(bytes) => held_out.push(bytes),
+                                    None => break 'connection,
+                                },
+                                _ = &mut closed_wait => break 'connection,
+                            }
+                        }
+                    };
                     // 인라인 처리 동안 이 연결의 다음 요청은 모두 기다린다 — 범인을 남긴다.
                     let held = started.elapsed();
                     if held >= Duration::from_secs(1) {
@@ -568,6 +613,20 @@ where
                         }
                         dispatch::Outcome::Close(None) => break 'connection,
                     }
+                    for bytes in held_out.frames {
+                        let closed = closed_wait.as_mut();
+                        if !write_raced(&mut write_half, &bytes, closed).await {
+                            break 'connection;
+                        }
+                    }
+                    if held_out.wake {
+                        for bytes in handle.take_coalesced() {
+                            let closed = closed_wait.as_mut();
+                            if !write_raced(&mut write_half, &bytes, closed).await {
+                                break 'connection;
+                            }
+                        }
+                    }
                     continue 'connection;
                 }
             }
@@ -604,6 +663,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_outbound_keeps_order_and_remembers_the_wake() {
+        let mut held = HeldOutbound::default();
+        held.push(b"one".to_vec());
+        held.push(Vec::new());
+        held.push(b"two".to_vec());
+        assert_eq!(held.frames, vec![b"one".to_vec(), b"two".to_vec()]);
+        assert!(held.wake && held.has_room());
+        held.frames.resize(HeldOutbound::CAP, Vec::new());
+        assert!(!held.has_room());
+    }
 
     #[tokio::test]
     async fn oversized_response_fails_its_call_not_the_connection() {

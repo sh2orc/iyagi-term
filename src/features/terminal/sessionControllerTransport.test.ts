@@ -303,7 +303,14 @@ describe("SessionController transport recovery", () => {
    * 일반 셸 창들(에이전트 기록 없음)이 붙은 채 연결이 끊기는 harness. `restarted`이면 재접속한
    * 데몬이 그 작업들을 DAEMON_RESTART로 끝났다고 알리고, attach는 끝난 세션의 저널을 재생한다.
    */
-  async function shellRestartHarness(options: { sessions: string[]; restarted: boolean; reconnectFails?: Error }) {
+  async function shellRestartHarness(options: {
+    sessions: string[];
+    restarted: boolean;
+    reconnectFails?: Error;
+    /** 재접속 뒤 처음 이만큼의 스냅샷·attach는 시간 초과로 실패한다. */
+    snapshotTimeouts?: number;
+    attachTimeouts?: number;
+  }) {
     vi.useFakeTimers();
     const baseSnapshot = await new MockDaemonClient({ resourceIntervalMs: 0 }).systemSnapshot();
     const listeners = new Set<DaemonEventListener>();
@@ -316,6 +323,9 @@ describe("SessionController transport recovery", () => {
     });
     const ended = () => options.restarted && generation > 0;
     let attachCount = 0;
+    let snapshotTimeouts = 0;
+    let attachTimeouts = 0;
+    const timedOut = () => new RpcClientError("BUSY", "rpc timed out", true);
     const client = {
       events: {
         subscribe(listener: DaemonEventListener) {
@@ -323,18 +333,29 @@ describe("SessionController transport recovery", () => {
           return { dispose: () => listeners.delete(listener) };
         },
       },
-      systemSnapshot: async () => ({
-        ...baseSnapshot,
-        revision: generation ? 1 : 100,
-        workloads: options.sessions.map((sessionId) => ({
-          workload_id: `w-${sessionId}`, session_id: sessionId,
-          state: ended() ? "INTERRUPTED" : "RUNNING", last_error_code: ended() ? "DAEMON_RESTART" : null,
-          title: "shell", cwd: "/tmp",
-        })),
-      }),
+      systemSnapshot: async () => {
+        if (generation > 0 && snapshotTimeouts < (options.snapshotTimeouts ?? 0)) {
+          snapshotTimeouts += 1;
+          throw timedOut();
+        }
+        return {
+          ...baseSnapshot,
+          revision: generation ? 1 : 100,
+          workloads: options.sessions.map((sessionId) => ({
+            workload_id: `w-${sessionId}`, session_id: sessionId,
+            state: ended() ? "INTERRUPTED" : "RUNNING", last_error_code: ended() ? "DAEMON_RESTART" : null,
+            title: "shell", cwd: "/tmp",
+          })),
+        };
+      },
       interventionList: async () => [],
       agentSessionList: async () => [],
+      sessionDetach: async () => ({}),
       sessionAttach: async (params: AttachParams) => {
+        if (generation > 0 && attachTimeouts < (options.attachTimeouts ?? 0)) {
+          attachTimeouts += 1;
+          throw timedOut();
+        }
         attachCount += 1;
         const epoch = `epoch-${attachCount}`;
         queueMicrotask(() => {
@@ -393,6 +414,45 @@ describe("SessionController transport recovery", () => {
     }
   });
 
+  it("재접속 뒤 스냅샷이 시간 초과해도 창은 실패로 굳지 않고 다음 점검에서 다시 복구한다", async () => {
+    const { controller, dropTransport } = await shellRestartHarness({
+      sessions: ["s-1", "s-2"], restarted: false, snapshotTimeouts: 1,
+    });
+    try {
+      await dropTransport();
+      // 연결은 돌아왔지만 복구가 끝까지 가지 못했다 — 빨간 오버레이가 아니라 재생 중이다.
+      expect(useWorkbenchStore.getState().panes["leaf-s-1"].phase).toBe("replaying");
+      expect(useWorkbenchStore.getState().panes["leaf-s-2"].phase).toBe("replaying");
+      // 연결이 살아 보여도(세대 그대로) 다음 점검이 복구를 다시 한다.
+      await vi.advanceTimersByTimeAsync(4000);
+      await flush(32);
+      expect(useWorkbenchStore.getState().panes["leaf-s-1"].phase).toBe("live");
+      expect(useWorkbenchStore.getState().panes["leaf-s-2"].phase).toBe("live");
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("복구 중 attach가 시간 초과하면 실패 오버레이 없이 스스로 다시 붙는다", async () => {
+    const { controller, dropTransport } = await shellRestartHarness({
+      sessions: ["s-1", "s-2"], restarted: false, attachTimeouts: 3,
+    });
+    try {
+      await dropTransport();
+      const phases = () => ["leaf-s-1", "leaf-s-2"].map((leaf) => useWorkbenchStore.getState().panes[leaf].phase);
+      expect(phases()).toEqual(["replaying", "replaying"]);
+      // 1초·2초 backoff로 다시 붙는 동안 한 번도 실패로 보이지 않는다.
+      for (let step = 0; step < 8; step += 1) {
+        await vi.advanceTimersByTimeAsync(500);
+        await flush(32);
+        expect(phases()).not.toContain("failed");
+      }
+      expect(phases()).toEqual(["live", "live"]);
+    } finally {
+      controller.dispose();
+    }
+  });
+
   it("재접속이 실패해도 이미 끝난 창의 종료 오버레이는 실패로 덮지 않는다", async () => {
     const { controller, dropTransport, reconnectTransport } = await shellRestartHarness({
       sessions: ["s-1", "s-2"],
@@ -407,6 +467,12 @@ describe("SessionController transport recovery", () => {
       expect(useWorkbenchStore.getState().panes["leaf-s-2"].phase).toBe("exited");
       await dropTransport();
       expect(reconnectTransport).toHaveBeenCalled();
+      // 잠깐의 재접속 실패는 실패 오버레이가 아니다 — 계속 다시 시도한다.
+      expect(useWorkbenchStore.getState().panes["leaf-s-1"].phase).toBe("replaying");
+      expect(useWorkbenchStore.getState().panes["leaf-s-2"].phase).toBe("exited");
+      // 한동안(잇단 backoff) 계속 실패하면 그때 사유를 보인다. 끝난 창은 그대로다.
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await flush(32);
       expect(useWorkbenchStore.getState().panes["leaf-s-1"].phase).toBe("failed");
       expect(useWorkbenchStore.getState().panes["leaf-s-2"].phase).toBe("exited");
     } finally {

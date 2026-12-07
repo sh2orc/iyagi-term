@@ -45,8 +45,9 @@ import type { AutomationDeleteParams } from "../../generated/AutomationDeletePar
 import type { AutomationDeleteResult } from "../../generated/AutomationDeleteResult";
 import type { AutomationListResult } from "../../generated/AutomationListResult";
 import type { AutomationRule } from "../../generated/AutomationRule";
+import type { AutomationSpec } from "../../generated/AutomationSpec";
 import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
-import { aiConnectionError, automationSpecError } from "../automation/automationSpec";
+import { aiConnectionError, AUTOMATION_LIMITS, automationSpecError } from "../automation/automationSpec";
 import type { ArtifactBeginParams } from "../../generated/ArtifactBeginParams";
 import type { ArtifactBeginResult } from "../../generated/ArtifactBeginResult";
 import type { ArtifactCommitParams } from "../../generated/ArtifactCommitParams";
@@ -552,13 +553,20 @@ export class MockDaemonClient implements DaemonClient {
 
   // ------------------------------------------------------- workload controls
 
+  private finishWorkload(workload: MockWorkload, state: "CANCELLED" | "SUCCEEDED" | "FAILED"): void {
+    workload.state = state;
+    // systemSnapshot iterates this map in order. Keep finished entries in completion order.
+    this.workloads.delete(workload.id);
+    this.workloads.set(workload.id, workload);
+  }
+
   async workloadCancel(params: CancelParams): Promise<CancelResult> {
     const w = this.requireWorkload(params.workload_id);
     w.cancelRequested = true;
     if (w.state === "QUEUED") {
       const i = this.queueOrder.indexOf(w.id);
       if (i >= 0) this.queueOrder.splice(i, 1);
-      w.state = "CANCELLED";
+      this.finishWorkload(w, "CANCELLED");
       this.revision++;
       this.emit({ kind: "queue.changed", payload: { queue: this.queueEntries(), revision: this.revision } });
       this.emit({ kind: "workload.changed", payload: this.workloadSummary(w) });
@@ -579,7 +587,7 @@ export class MockDaemonClient implements DaemonClient {
         w.state = "DRAINING";
         this.emit({ kind: "workload.changed", payload: this.workloadSummary(w) });
         this.schedule(() => {
-          w.state = "CANCELLED";
+          this.finishWorkload(w, "CANCELLED");
           w.exitCode = null;
           this.emit({ kind: "workload.changed", payload: this.workloadSummary(w) });
           this.scheduleFlush();
@@ -1276,11 +1284,13 @@ export class MockDaemonClient implements DaemonClient {
       throw new RpcClientError("INVALID_STATE", "too many automation rules (max 32 active or paused) — delete some first");
     }
     if (params.spec) {
+      if (reviving || automationTargetSettings(rule.spec) !== automationTargetSettings(params.spec)) {
+        rule.targets = [];
+      }
       rule.spec = structuredClone(params.spec);
       // 데몬과 같이: 멈춰 둔 규칙은 고쳐도 멈춘 채로, 끝난 규칙은 고치면 다시 돈다.
       if (rule.status === "ended") rule.status = "active";
       rule.ended_reason = null;
-      rule.targets = [];
     }
     if (params.action === "pause") {
       if (rule.status === "ended") throw new RpcClientError("INVALID_STATE", "the rule has ended");
@@ -2481,7 +2491,7 @@ export class MockDaemonClient implements DaemonClient {
       this.emit({ kind: "workload.changed", payload: this.workloadSummary(w) });
       this.schedule(() => {
         w.exitCode = exitCode;
-        w.state = exitCode === 0 ? "SUCCEEDED" : "FAILED";
+        this.finishWorkload(w, exitCode === 0 ? "SUCCEEDED" : "FAILED");
         this.emit({ kind: "workload.changed", payload: this.workloadSummary(w) });
         this.scheduleFlush();
       });
@@ -2774,6 +2784,21 @@ function compareAgentSessions(a: AgentSessionRecord, b: AgentSessionRecord): num
 /** Wire DTO는 JSON 안전 — 호출부가 fake store를 못 건드리도록 깊은 복사. */
 function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/** 데몬과 같은 기준으로 기존 터미널의 진행을 이어갈 수 있는지 비교한다. */
+function automationTargetSettings(spec: AutomationSpec): string {
+  const settings = {
+    ...spec,
+    name: "",
+    target: spec.target.kind,
+    agents: spec.agents == null ? null : [...new Set(spec.agents)].sort(),
+    writer: spec.writer == null ? null : { ...spec.writer, continuous: spec.writer.continuous ?? false },
+    max_fires: spec.writer?.continuous ? null : spec.max_fires,
+    resume_after_input_ms: spec.resume_after_input_ms ?? AUTOMATION_LIMITS.DEFAULT_RESUME_AFTER_INPUT_MS,
+  };
+  // Rust의 Option은 생략한 필드와 명시적인 null을 같은 값으로 읽는다.
+  return canonicalJson(Object.fromEntries(Object.entries(settings).filter(([, value]) => value != null)));
 }
 
 /** request_id 멱등 지문(§2): method + 정규화 payload. */

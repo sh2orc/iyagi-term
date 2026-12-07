@@ -1,9 +1,11 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { useI18n } from "../../i18n";
+import { useI18n, type Language } from "../../i18n";
 import { ControllerContext } from "../../app/controllerContext";
 import { useSurfaceFocus } from "../../app/focusTerminal";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { isTauri } from "../bridge/ipc";
+import { formatDuration } from "../schedule/scheduleText";
+import { useNow } from "../terminal/lastOutput";
 import { refreshSubscriptionUsage, SUBSCRIPTION_REFRESH_EVENT } from "./client";
 import type { ProviderUsage, UsageWindow } from "./types";
 import { quotaGauges, type QuotaGauge } from "./quotaGauges";
@@ -30,7 +32,7 @@ export function QuotaGauges({ gauges }: { gauges: QuotaGauge[] }): JSX.Element {
 }
 
 export function SubscriptionUsageIndicator(): JSX.Element {
-  const { t } = useI18n();
+  const { language, t } = useI18n();
   const [providers, setProviders] = useState<ProviderUsage[]>([]);
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -40,7 +42,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
   const popover = useRef<HTMLElement>(null);
   // 마우스로 열면 초점이 팝오버 안으로(Esc로 바로 닫고 Tab으로 오가게 — pane ⋯ 메뉴와 같다),
   // 닫혀 초점이 사라지면 키보드로 연 경우 이 단추로, 아니면 보고 있는 터미널로 돌려간다.
-  // 컨트롤러는 시험에서 없을 수 있다.
+  // macOS WebKit에서도 Tab으로 오가도록 트리거와 새로고침 버튼에 tabIndex를 명시한다.
   const controller = useContext(ControllerContext);
   useSurfaceFocus(open, controller, button, popover);
   const refreshSequence = useRef(0);
@@ -129,6 +131,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
       <button
         ref={button}
         type="button"
+        tabIndex={0}
         className="strip-subscription-button"
         aria-haspopup="dialog"
         aria-expanded={open}
@@ -154,7 +157,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
         <section ref={popover} className="subscription-popover" role="dialog" aria-label={t("monitor.quota.title")}>
           <header>
             <strong>{t("monitor.quota.title")}</strong>
-            <button type="button" disabled={loading} onClick={() => void refresh(true)}>
+            <button type="button" tabIndex={0} disabled={loading} onClick={() => void refresh(true)}>
               {loading ? t("monitor.quota.loading") : t("monitor.quota.refresh")}
             </button>
           </header>
@@ -174,7 +177,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
                 <p className="muted">{reasonText(provider.reasonCode, t)}</p>
               )}
               {provider.observedAt ? (
-                <small>{t("monitor.quota.updated", { time: formatTime(provider.observedAt) })}</small>
+                <small>{t("monitor.quota.updated", { time: formatTime(provider.observedAt, language) })}</small>
               ) : null}
             </article>
           ))}
@@ -185,7 +188,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
 }
 
 function QuotaWindow({ window }: { window: UsageWindow }): JSX.Element {
-  const { t } = useI18n();
+  const { language, t } = useI18n();
   return (
     <div className="subscription-window">
       <div>
@@ -199,9 +202,32 @@ function QuotaWindow({ window }: { window: UsageWindow }): JSX.Element {
       {window.used !== null && window.limit !== null ? (
         <small>{t("monitor.quota.count", { used: formatCount(window.used), limit: formatCount(window.limit) })}</small>
       ) : null}
-      {window.resetsAt ? <small>{t("monitor.quota.resets", { time: formatTime(window.resetsAt, true) })}</small> : null}
+      {window.resetsAt ? (
+        <small>
+          <time dateTime={new Date(window.resetsAt * 1000).toISOString()}>
+            {t("monitor.quota.resets", { time: formatTime(ceilMinute(window.resetsAt), language) })}
+          </time>
+          {" · "}<ResetCountdown resetsAt={window.resetsAt} />
+        </small>
+      ) : null}
     </div>
   );
+}
+
+function ResetCountdown({ resetsAt }: { resetsAt: number }): JSX.Element {
+  const { t } = useI18n();
+  const now = useNow();
+  const minutes = Math.ceil((resetsAt * 1000 - now) / 60_000);
+  if (minutes <= 0) return <>{t("monitor.quota.resetDue")}</>;
+
+  const minutesPerDay = 24 * 60;
+  const days = Math.floor(minutes / minutesPerDay);
+  const rest = minutes % minutesPerDay;
+  const duration = [
+    days > 0 ? t("monitor.quota.durationDays", { days }) : "",
+    rest > 0 ? formatDuration(rest * 60_000, t) : "",
+  ].filter(Boolean).join(" ");
+  return <>{t("monitor.quota.timeRemaining", { duration })}</>;
 }
 
 /** 마감 시각은 분 단위로 올린다 — 공급자의 resets_at은 16:59:59.99처럼 분
@@ -211,10 +237,9 @@ export function ceilMinute(epochSeconds: number): number {
   return Math.ceil(epochSeconds / 60) * 60;
 }
 
-function formatTime(epochSeconds: number, roundUpToMinute = false): string {
-  const seconds = roundUpToMinute ? ceilMinute(epochSeconds) : epochSeconds;
-  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
-    .format(new Date(seconds * 1000));
+function formatTime(epochSeconds: number, language: Language): string {
+  return new Intl.DateTimeFormat(language, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+    .format(new Date(epochSeconds * 1000));
 }
 
 function formatCount(value: number): string {

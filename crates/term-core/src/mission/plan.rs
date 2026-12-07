@@ -250,7 +250,10 @@ pub fn validate_proposal_with_exclusions(
                 Some(id) => id.to_string(),
                 None => parent.clone(),
             };
-            deps.push(resolved);
+            // An explicit dependency on the parent already orders the two tasks.
+            if !deps.contains(&resolved) {
+                deps.push(resolved);
+            }
         }
         nodes.push(PlanNode {
             id: candidate.id.to_string(),

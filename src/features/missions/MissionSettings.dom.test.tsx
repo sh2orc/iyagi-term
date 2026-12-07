@@ -331,6 +331,60 @@ it.each(["ko", "en"] as const)("%s 검증 명령 인수를 공백 구분이나 J
   } finally { handle.unmount(); }
 });
 
+it.each(["unchanged", "new arguments", "different repository"] as const)(
+  "recovers a lost verification save response with %s",
+  async change => {
+    const client = stubDetect(installMockClient());
+    const commit = client.verificationSave.bind(client);
+    const save = vi.spyOn(client, "verificationSave").mockImplementationOnce(async params => {
+      await commit(params);
+      throw new Error("save response lost");
+    });
+    const ui = renderUi(<MissionSettings client={client} />);
+    try {
+      await flushAsync();
+      const card = ui.container.querySelector("[data-setting-id=missionVerification]")!;
+      const repo = fieldIn(card, "missions.create.repo");
+      const title = fieldIn(card, "missions.settings.commandTitle");
+      setValue(repo, "/first");
+      click(buttonIn(card, "missions.create.inspect"));
+      await flushAsync();
+      setValue(title, "Unit tests");
+      setValue(fieldIn(card, "missions.settings.commandProgram"), "npm");
+      setValue(fieldIn(card, "missions.settings.commandArgs"), "test");
+      click(buttonIn(card, "missions.settings.saveCommand"));
+      await flushAsync();
+      expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain("save response lost");
+      expect(title.value).toBe("Unit tests");
+      const [first] = save.mock.calls[0];
+
+      if (change === "new arguments") setValue(fieldIn(card, "missions.settings.commandArgs"), "run lint");
+      if (change === "different repository") setValue(repo, "/second");
+      click(buttonIn(card, "missions.create.inspect"));
+      await flushAsync();
+      click(buttonIn(card, "missions.settings.saveCommand"));
+      await flushAsync();
+      expect(save).toHaveBeenCalledTimes(2);
+      const [second] = save.mock.calls[1];
+      const { commands } = await client.verificationList({ repository_id: second.command.repository_id });
+      const expectedCount = change === "new arguments" ? 2 : 1;
+      expect(commands).toHaveLength(expectedCount);
+      expect(card.querySelectorAll(".mission-settings-list li")).toHaveLength(expectedCount);
+      expect(title.value).toBe("");
+      if (change === "unchanged") {
+        expect(second).toEqual(first);
+      } else {
+        expect(second.request_id).not.toBe(first.request_id);
+        expect(second.command.id).not.toBe(first.command.id);
+        if (change === "different repository") expect(second.command.repository_id).not.toBe(first.command.repository_id);
+        else expect(second.command.argv).toEqual(["run", "lint"]);
+      }
+    } finally {
+      ui.unmount();
+    }
+  },
+);
+
 it("shows the connection and team created by quick setup in the sections below", async () => {
   // The mock probe verifies this Codex subscription + gpt-5.6-luna combination like the daemon registry.
   const client=stubDetect(installMockClient(),[{runtime:"codex",program:"/usr/local/bin/codex",version:"0.154.0",installation:"verified",login:"found",

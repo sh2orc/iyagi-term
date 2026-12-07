@@ -191,8 +191,9 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const { t, language } = useI18n();
   const decision = props.decision;
   const question = useArtifactText(decision.question_ref);
-  const approval = decision.kind === "approval" ? approvalText(question.text) : null;
+  const approval = decision.kind === "approval" ? approvalText(question.text)?.trim() : null;
   const fileChange = fileChangeRequest(approval);
+  const approvalUnavailable = decision.kind === "approval" && (!approval || fileChange?.details_available === false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<MissionUiError | null>(null);
   const [text, setText] = useState("");
@@ -277,7 +278,9 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   else if (unsent) situation = t("missions.decision.situation.unsent");
   else if (mayHaveSent) situation = t("missions.decision.situation.mayHaveSent");
   else if (question.error) situation = t("missions.decision.questionError");
-  else situation = (decision.kind === "approval" ? approval : question.text) ?? "…";
+  else if (decision.kind === "approval") {
+    situation = approval || t(question.text === null ? "missions.decision.approvalLoading" : "missions.decision.approvalEmpty");
+  } else situation = question.text ?? "…";
 
   // ---------------------------------------------------------------- 자세히(긴 설명 · 원문)
   const details: JSX.Element[] = [];
@@ -311,6 +314,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
 
   // ---------------------------------------------------------------- 전송
   const answer = async (optionId: string | null, withText: boolean) => {
+    if (optionId === "accept" && approvalUnavailable) return;
     lastAnswer.current = { optionId, withText };
     const client = getMissionClient();
     if (!client) {
@@ -359,7 +363,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
 
   const optionDisabled = (option: DecisionOption) =>
     busy || closed
-    || (option.id === "accept" && fileChange != null && !fileChange.details_available)
+    || (option.id === "accept" && approvalUnavailable)
     || (["revise", "retry_with_instruction", "replan", "change_model"].includes(option.id) && tooLarge)
     || (option.id === "change_model" && !task);
 

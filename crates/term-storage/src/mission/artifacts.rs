@@ -117,8 +117,17 @@ pub fn insert_upload(conn: &mut Connection, upload: &UploadRow) -> MissionStoreR
             upload.expires_at,
         ],
     )
-    .map_err(|e| match e {
-        rusqlite::Error::SqliteFailure(ffi, _)
+    .map_err(|e| match (&e, &upload.mission_id) {
+        // A new upload has no committed artifact. Its only foreign key is the mission.
+        (rusqlite::Error::SqliteFailure(ffi, _), Some(id))
+            if ffi.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
+        {
+            MissionStoreError::NotFound {
+                what: "mission",
+                id: id.to_string(),
+            }
+        }
+        (rusqlite::Error::SqliteFailure(ffi, _), _)
             if matches!(
                 ffi.extended_code,
                 rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
@@ -127,7 +136,7 @@ pub fn insert_upload(conn: &mut Connection, upload: &UploadRow) -> MissionStoreR
         {
             MissionStoreError::InvalidState(format!("upload {} already exists", upload.id))
         }
-        other => MissionStoreError::Sqlite(other),
+        _ => MissionStoreError::Sqlite(e),
     })?;
     tx.commit()?;
     Ok(())

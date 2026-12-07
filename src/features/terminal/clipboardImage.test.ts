@@ -3,7 +3,7 @@
  * 큰 그림도 넘치지 않는 base64.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   bytesToBase64,
   imageExtension,
@@ -97,9 +97,17 @@ describe("bytesToBase64", () => {
     expect(bytesToBase64(bytes)).toBe(Buffer.from(bytes).toString("base64"));
   });
 
-  it("encodes past the chunk size without blowing the call stack", () => {
-    // 32 KiB씩 끊어 넘긴다 — 경계를 여러 번 넘는 크기로 확인한다.
-    const bytes = new Uint8Array(200_000).map((_, index) => index % 256);
-    expect(bytesToBase64(bytes)).toBe(Buffer.from(bytes).toString("base64"));
+  it("keeps intermediate binary strings bounded and pads only the final chunk", () => {
+    const bytes = Uint8Array.from({ length: 200_000 }, (_, index) => index % 256);
+    const encode = vi.spyOn(globalThis, "btoa");
+    try {
+      for (const length of [199_998, 199_999, 200_000]) {
+        const input = bytes.subarray(0, length);
+        expect(bytesToBase64(input)).toBe(Buffer.from(input).toString("base64"));
+      }
+      expect(Math.max(...encode.mock.calls.map(([binary]) => binary.length))).toBeLessThanOrEqual(32 * 1024);
+    } finally {
+      encode.mockRestore();
+    }
   });
 });

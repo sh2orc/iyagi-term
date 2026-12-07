@@ -38,6 +38,66 @@ fn rpc(service: &MissionService, conn: &ConnectionId, method: &str, params: &Val
     service.handle(conn, method, params).expect(method).result
 }
 
+#[test]
+fn artifact_begin_reports_storage_failure_and_accepts_the_same_input_after_recovery() {
+    use base64::Engine;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(Storage::open(dir.path().join("test.db")).unwrap());
+    let root = dir.path().join("missions");
+    let service = MissionService::new(storage.clone(), ArtifactStore::new(storage, root.clone()));
+    let conn = ConnectionId::generate();
+    let body = b"goal";
+    let mut params = json!({
+        "request_id": Id::generate(), "mission_id": null, "media_type": "text/plain",
+        "bytes": body.len().to_string(), "sha256": format!("{:x}", Sha256::digest(body)),
+    });
+    // A regular file at the directory path simulates unwritable storage on every OS.
+    std::fs::write(&root, b"occupied").unwrap();
+    let begin_error = |params: &Value| {
+        service
+            .handle(&conn, "artifact.begin", params)
+            .err()
+            .expect("begin must fail")
+    };
+    let unavailable = begin_error(&params);
+    assert_eq!(unavailable.code, MissionErrorCode::StorageUnavailable);
+    assert!(unavailable.retryable);
+    std::fs::remove_file(&root).unwrap();
+    let begin = rpc(&service, &conn, "artifact.begin", &params);
+    rpc(
+        &service,
+        &conn,
+        "artifact.write",
+        &json!({
+            "upload_id": begin["upload_id"], "offset": "0",
+            "data_b64": base64::engine::general_purpose::STANDARD.encode(body),
+        }),
+    );
+    let reference = rpc(
+        &service,
+        &conn,
+        "artifact.commit",
+        &json!({ "upload_id": begin["upload_id"] }),
+    );
+    assert_eq!(reference["sha256"], params["sha256"]);
+
+    let mut missing_mission = params.clone();
+    missing_mission["request_id"] = json!(Id::generate());
+    missing_mission["mission_id"] = json!(Id::generate());
+    let missing = begin_error(&missing_mission);
+    assert_eq!(missing.code, MissionErrorCode::NotFound);
+    assert!(!missing.retryable);
+
+    params["request_id"] = json!(Id::generate());
+    params["bytes"] = json!((64 * 1024 * 1024 + 1).to_string());
+    assert_eq!(begin_error(&params).code, MissionErrorCode::ArtifactLimit);
+    params["request_id"] = json!(Id::generate());
+    params["bytes"] = json!(body.len().to_string());
+    params["sha256"] = json!("invalid");
+    assert_eq!(begin_error(&params).code, MissionErrorCode::InvalidArgument);
+}
+
 /// Stage one artifact through begin/write/commit as the test connection.
 fn upload_staged(service: &MissionService, conn: &ConnectionId, body: &[u8]) -> Value {
     use base64::Engine;

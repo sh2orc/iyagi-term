@@ -155,3 +155,7 @@
 .shell-profiles-conflicts pre {
   margin: 2px 0;
 }
+
+.managed-cwd-hint {
+  overflow-wrap: anywhere;
+}

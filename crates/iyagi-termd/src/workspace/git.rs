@@ -271,14 +271,15 @@ pub fn repository_identity(path: &Path) -> GitResult<RepositoryIdentity> {
     let canonical = path
         .canonicalize()
         .map_err(|_| GitError::NotARepository(path.display().to_string()))?;
-    let top =
-        run_git(&canonical, &["rev-parse", "--show-toplevel"]).map_err(|error| match error {
+    let top = run_git_bytes(&canonical, &["rev-parse", "--show-toplevel"])
+        .and_then(rev_parse_path)
+        .map_err(|error| match error {
             GitError::GitUnavailable(_) => error,
             _ => GitError::NotARepository(path.display().to_string()),
         })?;
-    let top = PathBuf::from(top);
     let canonical = top.canonicalize().unwrap_or(top);
-    let common = run_git(&canonical, &["rev-parse", "--git-common-dir"])?;
+    let common =
+        run_git_bytes(&canonical, &["rev-parse", "--git-common-dir"]).and_then(rev_parse_path)?;
     let common = canonical.join(common);
     // `rev-parse --verify` fails only when HEAD names no commit (unborn branch).
     let head_oid = run_git(&canonical, &["rev-parse", "--verify", "-q", "HEAD"]).map_err(
@@ -369,7 +370,7 @@ pub fn is_clean_within(worktree: &Path, timeout: Duration) -> Option<GitResult<b
 /// 저장소 최상위 경로(읽기 전용, `timeout` 안에 답이 없으면 `None`).
 pub fn toplevel_within(cwd: &Path, timeout: Duration) -> Option<GitResult<PathBuf>> {
     run_git_bytes_within(cwd, &["rev-parse", "--show-toplevel"], timeout)
-        .map(|result| result.map(|out| path_from_git(trim_line_end(&out))))
+        .map(|result| result.and_then(rev_parse_path))
 }
 
 /// 작업 트리 관찰(자동 입력의 "진행 없음" 검사): `status --porcelain=v2 -z --branch
@@ -439,12 +440,23 @@ fn filter_drivers_within(top: &Path, timeout: Duration) -> Option<Vec<String>> {
     Some(drivers)
 }
 
-fn trim_line_end(bytes: &[u8]) -> &[u8] {
-    let end = bytes
-        .iter()
-        .rposition(|&b| b != b'\n' && b != b'\r')
-        .map_or(0, |i| i + 1);
-    &bytes[..end]
+/// Git appends one line ending. On Unix every preceding byte belongs to the path.
+fn rev_parse_path(output: Vec<u8>) -> GitResult<PathBuf> {
+    let path = output.strip_suffix(b"\n").unwrap_or(&output);
+    #[cfg(unix)]
+    {
+        Ok(path_from_git(path))
+    }
+    #[cfg(not(unix))]
+    {
+        let path = path.strip_suffix(b"\r").unwrap_or(path);
+        std::str::from_utf8(path)
+            .map(PathBuf::from)
+            .map_err(|_| GitError::Git {
+                args: vec!["rev-parse".into()],
+                stderr: "Git path is not UTF-8".into(),
+            })
+    }
 }
 
 /// Git이 내놓은 경로 바이트 → 경로(유닉스는 바이트 그대로, Windows는 UTF-8).
@@ -800,7 +812,8 @@ pub fn apply_three_way(cwd: &Path, patch: &[u8]) -> GitResult<ApplyOutcome> {
         .arg("-c")
         .arg("core.autocrlf=false")
         .current_dir(cwd)
-        .args(["apply", "--3way", "--index", "-"])
+        // Apply captured bytes verbatim, including meaningful trailing spaces.
+        .args(["apply", "--3way", "--index", "--whitespace=nowarn", "-"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1168,7 +1181,7 @@ pub fn compose_task_input(
         }
         use std::io::Write;
         let mut child = command()
-            .args(["apply", "--cached", "--3way", "-"])
+            .args(["apply", "--cached", "--3way", "--whitespace=nowarn", "-"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())

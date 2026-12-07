@@ -571,11 +571,11 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   }, [pageOpen, modal, renamingTabId, activeTabId, focusedLeafId, controller]);
 
   // 트랙패드 두 손가락 가로 스와이프로 탭 전환(features/terminal/tabSwipe.ts).
-  // capture 단계의 non-passive wheel 하나로 처리하고, 설정·배치 편집 화면이
-  // 떠 있는 동안에는 붙이지 않는다(탭 막대가 보이지 않는다).
+  // 다른 탭으로 이동할 수 있을 때만 휠을 가로챈다. 탭 하나에서는 가로 스크롤도 터미널 몫이다.
+  const canSwipeTabs = !pageOpen && tabs.length > 1;
   useEffect(() => {
     const root = workbenchRef.current;
-    if (pageOpen || !root) return;
+    if (!canSwipeTabs || !root) return;
     // 터미널 위에서도 동작한다: capture 리스너가 xterm보다 먼저 보고, 가로
     // 우위 제스처만 가로챈다(세로 스크롤은 인식기가 소비하지 않아 터미널에
     // 그대로 간다). mouse tracking 중인 TUI라도 가로 휠은 앱이 거의 안 쓴다.
@@ -586,7 +586,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
           .getState()
           .cycleTab(direction === "next" ? 1 : -1, usePreferences.getState().tabSwipe.wrap),
     });
-  }, [pageOpen]);
+  }, [canSwipeTabs]);
 
   // 활성 탭이 바뀌면(스와이프 순환·이동·닫기 뒤 인접 선택 포함) 탭 막대를
   // 최소한으로 말아서 그 탭이 화면 안에 보이게 한다. 스와이프로 가려진 쪽

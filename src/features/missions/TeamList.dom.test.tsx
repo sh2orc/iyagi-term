@@ -4,7 +4,7 @@
  */
 
 import { act } from "react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TeamList, type TeamListProps } from "./TeamList";
 import {
   click,
@@ -44,8 +44,10 @@ function seedTeam() {
 }
 
 beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   resetAllMissionState();
 });
+afterEach(() => vi.unstubAllGlobals());
 
 describe("TeamList 상태 렌더링", () => {
   it("05 §5 표의 상태 문구를 아이콘+텍스트로 표시한다", () => {
@@ -97,6 +99,28 @@ describe("TeamList 상태 렌더링", () => {
 });
 
 describe("TeamList 필터와 검색", () => {
+  it("새 시도가 도착하거나 사라지면 모델 검색 결과와 시도 이력을 갱신한다", () => {
+    const mission = fakeMission({ id: MISSION_ID });
+    const task = fakeTask(MISSION_ID, "failed");
+    const first = fakeRun(MISSION_ID, task, "failed", { requested_model: "first-model" });
+    const retry = { ...first, id: "retry", attempt: 2, observed_model: "retry-model", state: "succeeded" as const };
+    seedStore({ missions: [mission], tasks: [{ ...task, active_run_id: null }], runs: [first] });
+    const handle = renderTeam({ search: "retry-model" });
+    const row = () => handle.container.querySelector("[data-testid='team-row']");
+    try {
+      expect(row()).toBeNull();
+      act(() => seedStore({ runs: [retry] }));
+      expect(row()?.textContent).toContain("retry-model");
+      click(handle.container.querySelector("[data-testid='attempt-toggle']")!);
+      const history = [...handle.container.querySelectorAll("[data-testid='attempt-list'] li")];
+      expect(history.map(entry => entry.className)).toEqual(["run-state-failed", "run-state-succeeded"]);
+      act(() => useMissionStore.setState({ runs: { [first.id]: first } }));
+      expect(row()).toBeNull();
+    } finally {
+      handle.unmount();
+    }
+  });
+
   it("실행 중 필터는 running task만 남긴다", () => {
     seedTeam();
     const handle = renderUi(
@@ -180,9 +204,9 @@ describe("TeamList 정렬 안정성(05 §5: 재정렬 금지)", () => {
       [...handle.container.querySelectorAll(".mission-task-title")].map((node) => node.textContent);
     expect(titles()).toEqual(["첫째", "둘째"]);
     // 상태만 바뀌면(성공) — 순서는 그대로.
-    useMissionStore.setState((state) => ({
+    act(() => useMissionStore.setState((state) => ({
       tasks: { ...state.tasks, [second.id]: { ...state.tasks[second.id], state: "succeeded" } },
-    }));
+    })));
     expect(titles()).toEqual(["첫째", "둘째"]);
     handle.unmount();
   });

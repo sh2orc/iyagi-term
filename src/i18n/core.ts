@@ -13,6 +13,7 @@
  *   섹션별 ko/en 키 동일성은 i18n.test.ts가 강제한다.
  */
 
+import { useMemo } from "react";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
@@ -126,5 +127,8 @@ export function t(key: string, params?: MessageParams): string {
 export function useI18n(): { language: Language; t: (key: string, params?: MessageParams) => string } {
   const stored = useI18nStore((s) => s.language);
   const language = resolveLanguage(stored);
-  return { language, t: (key, params) => translate(language, key, params) };
+  return useMemo(() => ({
+    language,
+    t: (key: string, params?: MessageParams) => translate(language, key, params),
+  }), [language]);
 }

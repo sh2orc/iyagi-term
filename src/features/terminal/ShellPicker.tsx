@@ -26,7 +26,8 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
   const menu = useRef<HTMLDivElement>(null);
   // 마우스로 열면 초점이 메뉴 안의 첫 항목으로(Esc로 바로 닫고 Tab으로 오가게 — pane ⋯ 메뉴와
   // 같다), 닫혀 초점이 사라지면(항목을 고르면 그 단추가 사라진다) 키보드로 연 경우 이
-  // 단추로, 아니면 보고 있는 터미널로 돌려간다. 컨트롤러는 단독 시험에서 없을 수 있다.
+  // 단추로, 아니면 보고 있는 터미널로 돌려간다. macOS WebKit의 Tab 탐색을 위해
+  // 트리거와 메뉴 안의 각 버튼에 tabIndex를 명시한다.
   const controller = useContext(ControllerContext);
   useSurfaceFocus(open, controller, toggle, menu);
 
@@ -85,6 +86,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
       <button
         ref={toggle}
         type="button"
+        tabIndex={0}
         className="primary shell-picker-toggle"
         aria-expanded={open}
         aria-haspopup="menu"
@@ -108,6 +110,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
               <div key={profile.id} className="shell-picker-item" role="menuitem">
                 <button
                   type="button"
+                  tabIndex={0}
                   className="shell-picker-start"
                   onClick={() => startWith(profile)}
                   title={`${profile.program} ${profile.argv.join(" ")}`.trim()}
@@ -122,6 +125,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
                 ) : (
                   <button
                     type="button"
+                    tabIndex={0}
                     className="shell-picker-setdefault"
                     onClick={() => {
                       setDefault(profile.id);

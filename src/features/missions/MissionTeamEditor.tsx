@@ -22,7 +22,7 @@ import type { RoleBinding } from "../../generated/RoleBinding";
 import { useI18n } from "../../i18n";
 import { bindingSupportsRole } from "./bindingSupport";
 import { getMissionClient } from "./clientAccess";
-import { MissionErrorNotice, missionError, type MissionUiError } from "./errors";
+import { MissionErrorNotice, missionError, StaleActionError, type MissionUiError } from "./errors";
 import { roleLabel } from "./labels";
 import { mutateWithResync } from "./mutation";
 import { newRequestId } from "./viewUtils";
@@ -49,12 +49,17 @@ export interface MissionTeamEditorProps {
 }
 
 /** 역할 → 현재 primary 연결 ID(없으면 null). */
-function currentPicks(mission: Mission): Record<string, string | null> {
-  const picks: Record<string, string | null> = {};
-  for (const role of ROLE_ORDER) {
-    picks[role] = mission.role_bindings.find((binding) => binding.role === role)?.primary_binding_id ?? null;
-  }
-  return picks;
+function primaryFor(bindings: RoleBinding[], role: Role): string | null {
+  return bindings.find((binding) => binding.role === role)?.primary_binding_id ?? null;
+}
+
+type TeamEdits = Partial<Record<Role, { previous: string | null; value: string | null }>>;
+
+function withoutRoles(edits: TeamEdits, roles: Role[]): TeamEdits {
+  if (!roles.length) return edits;
+  const remaining = { ...edits };
+  for (const role of roles) delete remaining[role];
+  return remaining;
 }
 
 /** lead·builder는 언제나, reviewer는 독립 리뷰가 켜져 있을 때 필수다(데몬 start 검사와 같다). */
@@ -68,7 +73,7 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   const { t } = useI18n();
   const titleId = useId();
   const [bindings, setBindings] = useState<Binding[] | null>(null);
-  const [picks, setPicks] = useState<Record<string, string | null>>(() => currentPicks(mission));
+  const [edits, setEdits] = useState<TeamEdits>({});
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<MissionUiError | null>(null);
@@ -99,13 +104,21 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
     return () => {
       alive = false;
     };
-    // 연결 목록은 편집기를 여는 동안 한 번만 읽는다(저장 뒤 재동기화는 mission이 맡는다).
+    // 선택지 목록은 편집기를 열 때 읽는다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mission.id]);
 
-  const initial = currentPicks(mission);
-  const dirty = roles.some((role) => picks[role] !== initial[role]);
-  const missingRequired = roles.filter((role) => requiredTeamRole(mission, role) && !picks[role]);
+  // 저장 결과가 스토어에 반영된 역할은 이후의 원격 변경도 그대로 따라간다.
+  useEffect(() => {
+    setEdits((current) => {
+      const applied = ROLE_ORDER.filter((role) => current[role]?.value === primaryFor(mission.role_bindings, role));
+      return withoutRoles(current, applied);
+    });
+  }, [mission.role_bindings]);
+
+  const pickFor = (role: Role) => edits[role] ? edits[role].value : primaryFor(mission.role_bindings, role);
+  const dirty = roles.some((role) => pickFor(role) !== primaryFor(mission.role_bindings, role));
+  const missingRequired = roles.filter((role) => requiredTeamRole(mission, role) && !pickFor(role));
   const disabled = busy || !editable || bindings === null;
 
   const save = async () => {
@@ -114,26 +127,37 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
       setError(missionError(t, new Error(t("missions.sync.noClient"))));
       return;
     }
-    const enabled = new Set((bindings ?? []).map((binding) => binding.id));
-    const chosen: RoleBinding[] = [];
-    for (const role of roles) {
-      const primary = picks[role];
-      if (!primary) continue;
-      const previous = mission.role_bindings.find((binding) => binding.role === role);
-      chosen.push({
-        role,
-        primary_binding_id: primary,
-        // 사라졌거나 꺼진 fallback은 떨군다 — 데몬은 연결마다 활성을 요구한다.
-        fallback_binding_ids: (previous?.fallback_binding_ids ?? []).filter(
-          (id) => id !== primary && enabled.has(id),
-        ),
-      });
-    }
     setBusy(true);
     setError(null);
     setSaved(false);
     try {
-      await mutateWithResync(mission.id, (latest) => {
+      await mutateWithResync(mission.id, async (latest) => {
+        const conflicts = ROLE_ORDER.filter((role) => {
+          const edit = edits[role];
+          if (!edit) return false;
+          const primary = primaryFor(latest.role_bindings, role);
+          if (edit.value !== null && !latest.policy.allowed_roles.includes(role)) return true;
+          return primary !== edit.previous && primary !== edit.value;
+        });
+        if (conflicts.length) {
+          setEdits((current) => withoutRoles(current, conflicts));
+          throw new StaleActionError();
+        }
+        // 다른 편집자가 방금 등록한 fallback도 현재 연결 목록으로 확인한다.
+        const hasFallbacks = latest.role_bindings.some((binding) => binding.fallback_binding_ids.length > 0);
+        const catalog = hasFallbacks ? (await client.bindingList()).bindings : [];
+        const enabled = new Set(catalog.filter((binding) => binding.enabled).map((binding) => binding.id));
+        const chosen: RoleBinding[] = [];
+        for (const role of ROLE_ORDER) {
+          const previous = latest.role_bindings.find((binding) => binding.role === role);
+          const primary = edits[role] ? edits[role].value : previous?.primary_binding_id;
+          if (!primary) continue;
+          chosen.push({
+            role,
+            primary_binding_id: primary,
+            fallback_binding_ids: (previous?.fallback_binding_ids ?? []).filter((id) => id !== primary && enabled.has(id)),
+          });
+        }
         // 허용 목록은 더하기만 한다: 실행 중인 Run이 쓰는 연결을 빼면 데몬이 거절한다.
         const allowed = new Set(latest.policy.allowed_binding_ids);
         for (const binding of chosen) {
@@ -158,7 +182,7 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   };
 
   const roleRow = (role: Role) => {
-    const picked = picks[role];
+    const picked = pickFor(role);
     const known = (bindings ?? []).some((binding) => binding.id === picked);
     return (
       <div className="mission-team-row" key={role} data-testid={`team-row-${role}`}>
@@ -169,9 +193,13 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
             disabled={disabled}
             data-testid={`team-pick-${role}`}
             onChange={(event) => {
-              const value = event.target.value;
+              const value = event.target.value || null;
+              const previous = primaryFor(mission.role_bindings, role);
               setSaved(false);
-              setPicks((previous) => ({ ...previous, [role]: value === NONE ? null : value }));
+              setEdits((current) => {
+                if (value === previous) return withoutRoles(current, [role]);
+                return { ...current, [role]: { previous, value } };
+              });
             }}
           >
             {requiredTeamRole(mission, role) ? (

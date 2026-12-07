@@ -167,8 +167,15 @@ pub fn run_idle_watcher(state: Arc<DaemonState>) {
                 .unwrap_or_else(|p| p.into_inner())
                 .len();
             let active = state.active_workload_count();
-            if clients == 0 && active == 0 && idle_for >= threshold
-                && !state.handoffs.lock().unwrap_or_else(|p| p.into_inner()).has_pending() {
+            if clients == 0
+                && active == 0
+                && idle_for >= threshold
+                && !state
+                    .handoffs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .has_pending()
+            {
                 tracing::info!(
                     idle_ms = idle_for.as_millis() as u64,
                     "idle exit: no clients and no active workloads"

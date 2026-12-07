@@ -335,42 +335,58 @@ function ActivityTab(props: { missionId: string; runId: string | null }): JSX.El
   useEffect(() => {
     setLoaded(false);
     setError(false);
-    if (props.runId === null) return;
-    let alive = true;
+    const runId = props.runId;
+    if (runId === null) return;
     const client = getMissionClient();
     if (!client) {
       setError(true);
       return;
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let reading = false;
+    let stopped = false;
+    const stopPolling = () => {
+      stopped = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
     const poll = async (): Promise<void> => {
+      clearTimeout(timer);
+      if (stopped || document.hidden || reading) return;
+      reading = true;
       try {
-        let complete = false;
-        // Drain several immutable pages without waiting for another timer.
-        for (let i = 0; i < 4 && alive; i++) {
-          const page = await client.missionActivity({ mission_id: props.missionId, run_id: props.runId!, after_offset: nextOffset.current, max_bytes: 65536 });
-          if (!alive) return;
+        // Commit the current page and its offset together, even if the window hides during the read.
+        for (let i = 0; i < 4 && !document.hidden; i++) {
+          const page = await client.missionActivity({ mission_id: props.missionId, run_id: runId, after_offset: nextOffset.current, max_bytes: 65536 });
+          if (stopped) return;
           if (page.body_ref) {
             const text = await readArtifactText(client, page.body_ref.id, Number(page.body_ref.bytes));
-            if (!alive) return;
+            if (stopped) return;
             setActivityText((previous) => (previous + text).split("\n").slice(-200).join("\n").slice(-262144));
           }
           const advanced = page.next_offset !== nextOffset.current;
           nextOffset.current = page.next_offset;
-          complete = page.complete;
-          if (complete || !advanced || !page.body_ref) break;
+          if (page.complete) {
+            stopPolling();
+            break;
+          }
+          if (!advanced || !page.body_ref) break;
         }
-        if (alive) {
-          setError(false);
-          setLoaded(true);
-          if (!complete) timer = setTimeout(() => { void poll(); }, 1000);
-        }
+        setError(false);
+        setLoaded(true);
+        if (!stopped && !document.hidden) timer = setTimeout(poll, 1000);
       } catch {
-        if (alive) setError(true);
+        if (!stopped) {
+          stopPolling();
+          setError(true);
+        }
+      } finally {
+        reading = false;
       }
     };
+    document.addEventListener("visibilitychange", poll);
     void poll();
-    return () => { alive = false; if (timer) clearTimeout(timer); };
+    return stopPolling;
   }, [props.missionId, props.runId, refreshKey]);
 
   // 새 출력은 사용자가 맨 아래를 보고 있을 때만 따라간다.

@@ -41,8 +41,10 @@ export function handoffSource(pane?: PaneMeta): HandoffSource | null {
   };
 }
 
-export function supportsHandoffReservation(agent: string, sessionSource?: string | null): boolean {
-  return agent === "claude" || agent === "codex" || ((agent === "opencode" || agent === "kimi") && sessionSource === "hook");
+/** An Auto Input rule's Kimi needs no hooks: the daemon reads its subscription and holds the rule until the screen is quiet. */
+export function supportsHandoffReservation(agent: string, sessionSource?: string | null, automation = false): boolean {
+  return agent === "claude" || agent === "codex" || (agent === "kimi" && automation)
+    || ((agent === "opencode" || agent === "kimi") && sessionSource === "hook");
 }
 
 export function sourceStillOpen(source: HandoffSource): boolean {

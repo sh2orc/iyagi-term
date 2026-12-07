@@ -350,7 +350,24 @@ impl Storage {
         &self,
         now_ms: u64,
     ) -> StorageResult<Vec<ScheduledCommand>> {
-        self.exec(|reply| WriterCommand::ClaimDueScheduledCommands { now_ms, reply })
+        self.exec(|reply| WriterCommand::ClaimDueScheduledCommands {
+            now_ms,
+            limit: None,
+            reply,
+        })
+    }
+
+    /// Claim only the command the worker can dispatch now. Other due commands remain cancellable.
+    pub fn claim_next_due_scheduled_command(
+        &self,
+        now_ms: u64,
+    ) -> StorageResult<Option<ScheduledCommand>> {
+        let mut rows = self.exec(|reply| WriterCommand::ClaimDueScheduledCommands {
+            now_ms,
+            limit: Some(1),
+            reply,
+        })?;
+        Ok(rows.pop())
     }
 
     /// 재시도: 클레임한 행을 미래 시각에 다시 만료시킨다.
@@ -595,6 +612,10 @@ impl Storage {
         self.read_mission(|conn| {
             crate::mission::queries::list_missions(conn, cursor.as_ref(), limit, archived)
         })
+    }
+
+    pub fn mission_ids_with_workspaces(&self) -> MissionStoreResult<Vec<MissionId>> {
+        self.read_mission(crate::mission::queries::mission_ids_with_workspaces)
     }
 
     /// CAS save for `orch_bindings` (request-deduped, mission-less scope).

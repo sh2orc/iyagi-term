@@ -52,21 +52,27 @@ pub fn run(state: Arc<DaemonState>) {
         tracing::warn!(%error, "scheduled-command boot sweep failed");
     }
     while !*shutdown.borrow() {
-        tick(&state);
-        std::thread::sleep(TICK);
+        if !dispatch_next(&state) {
+            std::thread::sleep(TICK);
+        }
     }
 }
 
-fn tick(state: &Arc<DaemonState>) {
-    let claimed = match state.storage.claim_due_scheduled_commands(wall_now_ms()) {
-        Ok(claimed) => claimed,
+/// 처리할 예약이 더 있으면 폴링 간격을 기다리지 않고 다음 한 건을 확인한다.
+fn dispatch_next(state: &Arc<DaemonState>) -> bool {
+    match state
+        .storage
+        .claim_next_due_scheduled_command(wall_now_ms())
+    {
+        Ok(Some(record)) => {
+            fire_one(Arc::clone(state), record);
+            true
+        }
+        Ok(None) => false,
         Err(error) => {
             tracing::warn!(%error, "scheduled-command claim failed");
-            return;
+            false
         }
-    };
-    for record in claimed {
-        fire_one(Arc::clone(state), record);
     }
 }
 
@@ -258,5 +264,62 @@ pub fn skip_pending_for_session(state: &DaemonState, session_id: &SessionId) {
             Some("session-exited"),
             now,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use term_contracts::ids::ScheduleId;
+
+    #[test]
+    fn due_commands_waiting_for_the_worker_can_still_be_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let schedule = |fire_at_ms| {
+            let id = ScheduleId::generate();
+            state
+                .storage
+                .insert_scheduled_command(ScheduledCommand {
+                    schedule_id: id.clone(),
+                    session_id: SessionId::generate(),
+                    command: "echo scheduled".into(),
+                    fire_at_ms,
+                    status: ScheduledCommandStatus::Pending,
+                    attempts: 0,
+                    created_at_ms: 1,
+                    fired_at_ms: None,
+                    reason_code: None,
+                })
+                .unwrap();
+            id
+        };
+        let first = schedule(2);
+        let next = schedule(3);
+
+        // Both are due. A missing target lets the first dispatch finish without a PTY or timer.
+        assert!(dispatch_next(&state));
+        assert!(
+            state
+                .storage
+                .cancel_scheduled_command(&next, wall_now_ms())
+                .unwrap(),
+            "the next command must remain cancellable until its own dispatch"
+        );
+        assert!(!dispatch_next(&state));
+
+        let rows = state.storage.list_scheduled_commands(None, 2).unwrap();
+        let first = rows.iter().find(|row| row.schedule_id == first).unwrap();
+        assert_eq!(first.reason_code.as_deref(), Some("session-gone"));
+        assert_eq!(first.attempts, 1);
+        let next = rows.iter().find(|row| row.schedule_id == next).unwrap();
+        assert_eq!(next.status, ScheduledCommandStatus::Cancelled);
+        assert_eq!(next.attempts, 0);
     }
 }

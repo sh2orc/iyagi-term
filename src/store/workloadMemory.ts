@@ -191,17 +191,21 @@ export function readWorkloadMemory(): Record<string, RememberedWorkload> {
 let lastMemory: WorkloadMemory | null = null;
 let lastSaved: string | null = null;
 
-/** 곧바로 쓴다. 기억 객체가 그대로이거나 직렬화 결과가 같으면 쓰지 않는다. */
-export function saveWorkloadMemory(memory: WorkloadMemory): void {
-  if (memory === lastMemory) return;
-  lastMemory = memory;
+/** 이미 저장된 값도 성공으로 본다. 쓰기 실패 시에는 마지막 성공 값만 기억한다. */
+export function saveWorkloadMemory(memory: WorkloadMemory): boolean {
+  if (memory === lastMemory) return true;
   try {
     const encoded = encodeWorkloadMemory(memory);
-    if (encoded === lastSaved) return;
-    globalThis.localStorage?.setItem(WORKLOAD_MEMORY_STORAGE_KEY, encoded);
-    lastSaved = encoded;
+    if (encoded !== lastSaved) {
+      const storage = globalThis.localStorage;
+      if (!storage) return false;
+      storage.setItem(WORKLOAD_MEMORY_STORAGE_KEY, encoded);
+      lastSaved = encoded;
+    }
+    lastMemory = memory;
+    return true;
   } catch {
-    // 저장소가 막히거나 가득 차도 이번 실행 동안은 store가 기억한다.
+    return false;
   }
 }
 
@@ -220,7 +224,7 @@ let lastWriteAt = Number.NEGATIVE_INFINITY;
  * 제목이 늦지 않게), 간격 안의 변경은 마지막 것 하나만 간격이 끝날 때 쓴다.
  */
 export function scheduleWorkloadMemorySave(memory: WorkloadMemory): void {
-  if (memory === (pendingMemory ?? lastMemory)) return;
+  if (pendingMemory === null && memory === lastMemory) return;
   pendingMemory = memory;
   if (saveTimer !== null) return;
   const wait = lastWriteAt + WORKLOAD_MEMORY_SAVE_INTERVAL_MS - Date.now();
@@ -236,8 +240,8 @@ export function flushWorkloadMemorySave(): void {
   if (saveTimer !== null) clearTimeout(saveTimer);
   saveTimer = null;
   const memory = pendingMemory;
-  pendingMemory = null;
   if (memory === null) return;
   lastWriteAt = Date.now();
-  saveWorkloadMemory(memory);
+  // 실패하면 다음 store 갱신이나 pagehide에서 최신 값을 다시 쓴다.
+  if (saveWorkloadMemory(memory)) pendingMemory = null;
 }

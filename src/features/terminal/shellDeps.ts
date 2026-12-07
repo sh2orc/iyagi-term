@@ -8,29 +8,31 @@ import type { Platform } from "./shortcuts";
 import { builtinProfiles, resolveProfile, type ShellProfile } from "./shellProfiles";
 
 let probe: SystemProbe | null = null;
-let cache: { platform: Platform; profiles: ShellProfile[] } | null = null;
+let cache = new Map<Platform, ShellProfile[] | Promise<ShellProfile[]>>();
 
 export function setShellProbe(next: SystemProbe | null): void {
-  if (probe !== next) cache = null;
+  if (probe !== next) cache = new Map();
   probe = next;
 }
 
-/**
- * 감지된 셸로 프로필 목록을 만든다(1회 캐시). 탐지 실패 시 플랫폼 기본값만.
- * 목록은 builtin(탐지) 프로필이다 — 사용자 추가는 스토어 custom에 있다.
- */
-export async function detectShellProfiles(
-  platform: Platform,
-): Promise<ShellProfile[]> {
-  if (cache && cache.platform === platform) return cache.profiles;
-  let profiles: ShellProfile[];
+async function loadBuiltinProfiles(platform: Platform, source: SystemProbe | null): Promise<ShellProfile[]> {
   try {
-    const detected = probe ? await probe.listShells() : [];
-    profiles = builtinProfiles(platform, detected);
+    return builtinProfiles(platform, source ? await source.listShells() : []);
   } catch {
-    profiles = builtinProfiles(platform, []);
+    return builtinProfiles(platform, []);
   }
-  cache = { platform, profiles };
+}
+
+/** 시작 화면과 메뉴가 동시에 열려도 같은 플랫폼의 셸은 한 번만 탐지한다. */
+export async function detectShellProfiles(platform: Platform): Promise<ShellProfile[]> {
+  // 탐지 도중 probe가 바뀌면 이전 결과는 요청이 시작된 캐시에만 기록한다.
+  const probeCache = cache;
+  const cached = probeCache.get(platform);
+  if (cached) return cached;
+  const pending = loadBuiltinProfiles(platform, probe);
+  probeCache.set(platform, pending);
+  const profiles = await pending;
+  probeCache.set(platform, profiles);
   return profiles;
 }
 
@@ -49,6 +51,6 @@ export async function resolveDefaultShell(
  * controller의 동기 resolveShell이 즉시 답해야 할 때 쓴다.
  */
 export function cachedBuiltinProfiles(platform: Platform): ShellProfile[] {
-  if (cache && cache.platform === platform) return cache.profiles;
-  return builtinProfiles(platform, []);
+  const cached = cache.get(platform);
+  return Array.isArray(cached) ? cached : builtinProfiles(platform, []);
 }

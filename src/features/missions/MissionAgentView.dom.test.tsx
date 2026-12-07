@@ -6,9 +6,10 @@
 import { act } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
+import { RpcClientError } from "../daemon/client";
 import { MissionAgentView } from "./MissionAgentView";
-import { useMissionStore } from "./store";
-import { fakeMission, fakeTask, flushAsync, renderUi, resetAllMissionState, seedStore } from "./testSupport";
+import { startMissionSync, useMissionStore } from "./store";
+import { click, fakeMission, fakeTask, flushAsync, installMockClient, renderUi, resetAllMissionState, seedStore } from "./testSupport";
 
 vi.mock("./RunDetail", async () => {
   const { createElement } = await import("react");
@@ -78,6 +79,50 @@ describe("MissionAgentView 기록 없음 판단", () => {
     } finally {
       ui.unmount();
       useMissionStore.setState({ syncMission: realSyncMission });
+    }
+  });
+});
+
+describe("MissionAgentView 조회 실패 복구", () => {
+  it.each([
+    { error: new RpcClientError("BUSY", "snapshot is busy"), message: "missions.error.code.busy" },
+    { error: new Error("snapshot read failed"), message: "missions.error.generic" },
+  ])("첫 조회 실패($message)를 알리고 같은 탭에서 다시 조회한다", async ({ error, message }) => {
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    const client = installMockClient();
+    const snapshot = vi.spyOn(client, "missionSnapshot").mockRejectedValueOnce(error).mockResolvedValueOnce({
+      snapshot_id: "snapshot-2",
+      mission_id: mission.id,
+      at_seq: "5",
+      revision: mission.revision,
+      entities: [{ kind: "mission", value: mission }, { kind: "task", value: task }],
+      next_cursor: null,
+      expires_at: mission.created_at,
+    });
+    const stop = startMissionSync(client);
+    const ui = renderUi(<MissionAgentView missionId={mission.id} taskId={task.id} />);
+    try {
+      await flushAsync(2);
+      expect(ui.container.textContent).not.toContain(t("missions.sync.loading"));
+      const alert = ui.container.querySelector('[role="alert"]');
+      expect(alert?.textContent).toContain(t(message));
+      expect(alert?.querySelector("details")?.textContent).toContain(error.message);
+      expect(snapshot).toHaveBeenCalledTimes(1);
+
+      const retry = alert?.querySelector("button");
+      expect(retry?.textContent).toBe(t("missions.error.action.retry"));
+      click(retry!);
+      expect(ui.container.textContent).toContain(t("missions.sync.loading"));
+      expect(ui.container.querySelector("button")).toBeNull();
+      await flushAsync(2);
+      expect(snapshot).toHaveBeenCalledTimes(2);
+      expect(snapshot).toHaveBeenLastCalledWith({ mission_id: mission.id, snapshot_id: null, cursor: null });
+      expect(ui.container.querySelector("[data-testid=run-detail]")?.textContent).toBe(task.title);
+      expect(ui.container.querySelector('[role="alert"]')).toBeNull();
+    } finally {
+      ui.unmount();
+      stop();
     }
   });
 });

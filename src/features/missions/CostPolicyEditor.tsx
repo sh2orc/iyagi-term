@@ -9,7 +9,7 @@
  * - CostPolicyEditor: 기존 비용 전용 접이식 편집기(호환 export).
  */
 
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { Mission } from "../../generated/Mission";
 import type { UnknownCostPolicy } from "../../generated/UnknownCostPolicy";
@@ -92,14 +92,21 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [clamped, setClamped] = useState(false);
-  const [validation, setValidation] = useState<string | null>(null);
+  const [validation, setValidation] = useState<{ field: LimitField; messageKey: string } | null>(null);
+  const invalidInput = useRef<HTMLInputElement>(null);
+  const validationId = useId();
   const [error, setError] = useState<MissionUiError | null>(null);
   const editable = EDITABLE_STATES.includes(mission.state);
   const dirty = Object.values(touched).some(Boolean);
 
+  useEffect(() => {
+    if (validation) invalidInput.current?.focus();
+  }, [validation]);
+
   const touch = (field: LimitField) => {
     setTouched((current) => (current[field] ? current : { ...current, [field]: true }));
     setSaved(false);
+    if (validation?.field === field) setValidation(null);
   };
 
   const changeUnit = (next: TimeUnit) => {
@@ -118,15 +125,16 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
     const repair = clampLimit(repairText, 0, CEILING.max_repair_cycles);
     const attempts = clampLimit(attemptsText, 1, CEILING.max_attempts_per_task);
     const parallel = clampLimit(parallelText, 1, CEILING.max_parallel_runs);
-    if (!active || !starts || !repair || !attempts || !parallel) {
-      setValidation(t("missions.limits.invalidNumber"));
-      return;
-    }
+    if (!active) return setValidation({ field: "active", messageKey: "missions.limits.invalidTime" });
+    if (!starts) return setValidation({ field: "starts", messageKey: "missions.limits.invalidNumber" });
+    if (!repair) return setValidation({ field: "repair", messageKey: "missions.limits.invalidNumber" });
+    if (!attempts) return setValidation({ field: "attempts", messageKey: "missions.limits.invalidNumber" });
+    if (!parallel) return setValidation({ field: "parallel", messageKey: "missions.limits.invalidNumber" });
     let cost: string | null;
     try {
       cost = dollarsToMicros(costText);
     } catch {
-      setValidation(t("missions.create.costInvalid"));
+      setValidation({ field: "cost", messageKey: "missions.create.costInvalid" });
       return;
     }
     if (active.clamped || starts.clamped || repair.clamped || attempts.clamped || parallel.clamped) {
@@ -174,6 +182,12 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
 
   const disabled = busy || !editable;
   const policy = mission.policy;
+  const validationProps = (field: LimitField) => validation?.field === field
+    ? { ref: invalidInput, "aria-invalid": true, "aria-describedby": validationId }
+    : {};
+  const fieldError = (field: LimitField) => validation?.field === field ? (
+    <p id={validationId} className="mission-area-error" role="alert">{t(validation.messageKey)}</p>
+  ) : null;
   const countRow = (
     field: LimitField,
     label: string,
@@ -195,6 +209,7 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
           value={text}
           disabled={disabled}
           data-testid={`limits-${field}`}
+          {...validationProps(field)}
           onChange={(event) => {
             setText(event.target.value);
             touch(field);
@@ -210,6 +225,7 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
       </label>
       <span className="muted">{t("missions.limits.max", { max })}</span>
       <span className="mission-limits-usage">{usageText}</span>
+      {fieldError(field)}
     </div>
   );
 
@@ -227,6 +243,7 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
             value={activeText}
             disabled={disabled}
             data-testid="limits-active"
+            {...validationProps("active")}
             onChange={(event) => {
               setActiveText(event.target.value);
               touch("active");
@@ -254,6 +271,7 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
         <span className="mission-limits-usage">
           {t("missions.limits.usage", { used: formatElapsedTime(mission.active_time_ms), limit: formatElapsedTime(policy.active_time_limit_ms) })}
         </span>
+        {fieldError("active")}
       </div>
       {countRow("starts", t("missions.limits.automaticStarts"), startsText, setStartsText, 1, CEILING.max_automatic_starts,
         t("missions.limits.usage", { used: mission.automatic_start_count, limit: policy.max_automatic_starts }))}
@@ -272,6 +290,7 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
             value={costText}
             disabled={disabled}
             data-testid="limits-cost"
+            {...validationProps("cost")}
             onChange={(event) => {
               setCostText(event.target.value);
               touch("cost");
@@ -300,6 +319,7 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
             ? t("missions.create.costCapNone")
             : t("missions.create.costCapSummary", { cap: microsToDollars(BigInt(policy.max_cost_usd_micros)) })}
         </span>
+        {fieldError("cost")}
       </div>
       <details className="mission-decision-details">
         <summary>{t("missions.common.details")}</summary>
@@ -320,7 +340,6 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
         ) : null}
       </div>
       {clamped ? <p className="muted" data-testid="limits-clamped">{t("missions.limits.clamped")}</p> : null}
-      {validation ? <p className="mission-area-error" role="alert">{validation}</p> : null}
       {saved ? <p role="status" data-testid="limits-saved">{t("missions.limits.saved")}</p> : null}
       {error ? <MissionErrorNotice error={error} onRetry={() => void save()} /> : null}
     </section>

@@ -560,6 +560,43 @@ fn attestation_refuses_an_older_group_native_recovery_can_still_observe() {
 // ---- D: workspace cleanup ------------------------------------------------------
 
 #[test]
+fn global_workspace_usage_skips_history_of_missions_without_workspaces() {
+    let rig = accepted_rig();
+    let empty = draft(&rig, &rig.base, false, &["lead", "builder"], None).unwrap();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.control",
+        json!({"request_id":Id::generate(),"mission_id":rig.id,
+            "expected_revision":rig.snapshot().mission.revision,"action":"archive"}),
+    );
+    let expected = rpc(
+        &rig.service,
+        &rig.conn,
+        "workspace.usage",
+        json!({"mission_id":rig.id}),
+    );
+    assert!(expected["missions"][0]["workspaces"].as_u64().unwrap() > 0);
+
+    // An unreadable message in a workspace-free draft must not hide disk
+    // usage for the archived mission that still has worktrees on disk.
+    let db = rusqlite::Connection::open(rig.dir.path().join("state.db")).unwrap();
+    db.execute(
+        "INSERT INTO orch_entities (mission_id, kind, id, document_json)
+         VALUES (?1, 'message', ?2, '{}')",
+        [empty.as_str(), Id::generate().as_str()],
+    )
+    .unwrap();
+    let usage = rpc(
+        &rig.service,
+        &rig.conn,
+        "workspace.usage",
+        json!({"mission_id":null}),
+    );
+    assert_eq!(usage, expected);
+}
+
+#[test]
 fn workspace_cleanup_removes_only_clean_daemon_worktrees_and_keeps_the_accepted_result() {
     let active = Rig::new(true, &["status", "--porcelain"]);
     let error = active

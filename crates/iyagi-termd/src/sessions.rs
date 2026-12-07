@@ -453,7 +453,9 @@ impl JournalInner {
         }
     }
 
-    pub(crate) fn sync_handoff_checkpoint(&mut self) -> Result<(), term_pty::journal::JournalFlowError> {
+    pub(crate) fn sync_handoff_checkpoint(
+        &mut self,
+    ) -> Result<(), term_pty::journal::JournalFlowError> {
         self.writer.sync_checkpoint()
     }
 

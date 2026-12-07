@@ -150,8 +150,9 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
   syncMission: (missionId) => {
     const running = inFlight.get(missionId);
     if (running) return running;
+    const client = syncClient;
+    const hintAtStart = get().sync[missionId]?.hintSeq ?? null;
     const task = (async (): Promise<void> => {
-      const client = syncClient;
       if (!client) {
         set((s) => ({ sync: { ...s.sync, [missionId]: syncErrorStatus(s.sync[missionId], t("missions.sync.noClient")) } }));
         return;
@@ -187,7 +188,14 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
         }));
       }
     })().finally(() => {
+      if (inFlight.get(missionId) !== task) return;
       inFlight.delete(missionId);
+      // 조회 중 도착했고 응답에 아직 없는 변경만 모아 다시 읽는다.
+      // 응답이 같은 힌트에 계속 못 미쳐도 새 이벤트 없이 반복하지 않는다.
+      const status = get().sync[missionId];
+      if (client && syncClient === client && status?.dirty && status.error === null && status.hintSeq !== hintAtStart) {
+        void get().syncMission(missionId);
+      }
     });
     inFlight.set(missionId, task);
     return task;

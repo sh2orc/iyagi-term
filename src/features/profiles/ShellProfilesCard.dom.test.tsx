@@ -1,0 +1,98 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
+import { usePreferences } from "../../store/preferences";
+import * as ipc from "../bridge/ipc";
+import { ShellProfilesCard } from "./ShellProfilesCard";
+import * as profiles from "./shellProfiles";
+
+function preview(target: "pwsh" | "powershell"): profiles.ShellProfilesStatus {
+  const folder = target === "pwsh" ? "PowerShell" : "WindowsPowerShell";
+  return {
+    target, availableTargets: ["pwsh", "powershell"], supported: true, reason: null,
+    shell: target, rcPath: `C:/Documents/${folder}/profile.ps1`, rcExists: true,
+    installed: true, upToDate: true, scriptPath: "C:/Iyagi/profile.ps1", scriptExists: true,
+    daemonBinary: "C:/Iyagi/iyagi-termd.exe", proposedBlock: null, scriptPreview: "",
+    conflicts: [], overriding: false, mainModel: "glm-5.3[1m]",
+  };
+}
+
+let root: Root;
+let host: HTMLElement;
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.spyOn(ipc, "isTauri").mockReturnValue(true);
+  host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+function button(key: string) {
+  return [...host.querySelectorAll("button")].find(item => item.textContent === t(key));
+}
+
+it("대상 조회 실패 후에는 이전 미리보기로 제거할 수 없고, 다시 조회한 대상만 제거한다", async () => {
+  const first = preview("pwsh");
+  const second = preview("powershell");
+  const read = vi.spyOn(profiles, "getShellProfilesStatus")
+    .mockResolvedValueOnce(first)
+    .mockRejectedValueOnce(new Error("profile unavailable"))
+    .mockResolvedValue(second);
+  const remove = vi.spyOn(profiles, "removeShellProfiles").mockResolvedValue({ ...second, installed: false });
+  await act(async () => root.render(<ShellProfilesCard />));
+  expect(host.textContent).toContain(first.rcPath);
+
+  const target = host.querySelector("select")!;
+  await act(async () => {
+    target.value = "powershell";
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(host.querySelector("[role=alert]")?.textContent).toContain("profile unavailable");
+  await act(async () => button("settings.shellProfiles.remove")?.click());
+  expect(remove).not.toHaveBeenCalled();
+  expect(target.value).toBe("powershell");
+  expect(host.textContent).not.toContain(first.rcPath);
+
+  await act(async () => button("settings.shellProfiles.refresh")!.click());
+  expect(read).toHaveBeenLastCalledWith(second.mainModel, second.target);
+  expect(host.textContent).toContain(second.rcPath);
+  await act(async () => button("settings.shellProfiles.remove")!.click());
+  expect(remove).toHaveBeenCalledTimes(1);
+  expect(remove).toHaveBeenCalledWith(second.mainModel, second.target);
+});
+
+it("첫 조회에 실패해도 다시 확인할 수 있고 늦게 도착한 이전 모델의 응답은 무시한다", async () => {
+  const first = preview("pwsh");
+  const next = { ...first, mainModel: "glm-5.4[1m]", rcPath: "C:/new/profile.ps1" };
+  let finishOldRead!: (status: profiles.ShellProfilesStatus) => void;
+  const oldRead = new Promise<profiles.ShellProfilesStatus>(resolve => { finishOldRead = resolve; });
+  const read = vi.spyOn(profiles, "getShellProfilesStatus")
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockReturnValueOnce(oldRead)
+    .mockResolvedValue(next);
+  const originalModel = usePreferences.getState().zaiMainModel;
+  try {
+    await act(async () => root.render(<ShellProfilesCard />));
+    expect(host.querySelector("[role=alert]")?.textContent).toContain("offline");
+    await act(async () => button("settings.shellProfiles.refresh")!.click());
+    expect(read).toHaveBeenCalledTimes(2);
+
+    await act(async () => usePreferences.getState().setZaiMainModel(next.mainModel));
+    expect(read).toHaveBeenLastCalledWith(next.mainModel, undefined);
+    expect(host.textContent).toContain(next.rcPath);
+    await act(async () => finishOldRead(first));
+    expect(host.textContent).toContain(next.rcPath);
+    expect(host.textContent).not.toContain(first.rcPath);
+  } finally {
+    await act(async () => usePreferences.getState().setZaiMainModel(originalModel));
+  }
+});

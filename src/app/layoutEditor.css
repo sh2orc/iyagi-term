@@ -405,8 +405,21 @@
 }
 
 .layout-roster-item.unplaced {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 8px;
   border: 1px dashed var(--fg-muted);
   background: transparent;
+}
+
+.layout-roster-item.unplaced .layout-roster-meta {
+  grid-column: 1;
+}
+
+.layout-roster-open {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: center;
 }
 
 .layout-roster-chip {

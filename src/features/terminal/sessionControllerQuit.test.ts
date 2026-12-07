@@ -14,7 +14,8 @@ import { TerminalRegistry, type FitAddonLike, type RegistryDom, type TerminalLik
 import { SessionController } from "./sessionController";
 import { useWorkbenchStore, type WorkbenchState } from "../../store/workbenchStore";
 import { DEFAULT_PREFERENCES, usePreferences } from "../../store/preferences";
-import type { QuitPort } from "../app/quit";
+import { tauriQuitPort, type QuitPort } from "../app/quit";
+import { t } from "../../i18n";
 
 function fakeTerminal(): TerminalLike {
   return {
@@ -224,6 +225,55 @@ describe("quit confirmation", () => {
     await controller.confirmQuit(true);
     expect(quit.calls).toContain("exit");
     controller.stop();
+  });
+
+  it("asks again after a failed remembered termination is cancelled, and saves the choice on a successful retry", async () => {
+    const { controller, quit, cancel } = makeStack();
+    controller.start();
+    try {
+      await liveTerminal(controller);
+      controller.requestQuit();
+      cancel.mockRejectedValueOnce(new Error("disconnected"));
+      await controller.confirmQuit(true, { remember: true });
+      expect(usePreferences.getState().quitBehavior).toBe("ask");
+      controller.cancelQuit();
+      controller.requestQuit();
+      expect(useWorkbenchStore.getState().modal).toEqual({ kind: "quit", sessions: 1 });
+      expect(cancel).toHaveBeenCalledTimes(1);
+
+      const atExit = vi.fn();
+      vi.spyOn(quit.port, "exit").mockImplementation(async () => {
+        atExit(usePreferences.getState().quitBehavior);
+      });
+      await controller.confirmQuit(true, { remember: true });
+      expect(atExit.mock.calls).toEqual([["terminate"]]);
+      expect(usePreferences.getState().quitBehavior).toBe("terminate");
+    } finally {
+      controller.stop();
+    }
+  });
+
+  it("restores the previous choice if native exit fails, and can retry without remembering", async () => {
+    const { controller, quit, cancel } = makeStack();
+    const invoke = vi.fn().mockRejectedValueOnce(new Error("IPC unavailable")).mockResolvedValueOnce(undefined);
+    quit.port.exit = tauriQuitPort({ invoke, channel: () => ({}) }).exit;
+    controller.start();
+    try {
+      await liveTerminal(controller);
+      controller.requestQuit();
+      await controller.confirmQuit(false, { remember: true });
+      expect(invoke).toHaveBeenCalledWith("app_quit");
+      expect(usePreferences.getState().quitBehavior).toBe("ask");
+      expect(useWorkbenchStore.getState().modal?.kind).toBe("quit");
+      expect(useWorkbenchStore.getState().toast).toBe(t("quit.exitFailed"));
+      await controller.confirmQuit(false);
+      expect(invoke).toHaveBeenCalledTimes(2);
+      expect(useWorkbenchStore.getState().modal).toBeNull();
+      expect(usePreferences.getState().quitBehavior).toBe("ask");
+      expect(cancel).not.toHaveBeenCalled();
+    } finally {
+      controller.stop();
+    }
   });
 
   it("confirmQuit is single-flight (double click exits once)", async () => {

@@ -343,8 +343,9 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
       const plan=shape;
       const {templates}=await client.templateList({repository_id:null});
       let template=templates.find(candidate=>candidate.repository_id===null
-        && plan.roles.every(role=>candidate.role_bindings.some(entry=>entry.role===role && entry.primary_binding_id===id))
-        && (plan.requireReview || (candidate.policy.require_independent_review===false && !candidate.role_bindings.some(entry=>entry.role==="reviewer"))));
+        && candidate.policy.require_independent_review===plan.requireReview
+        && candidate.role_bindings.length===plan.roles.length
+        && plan.roles.every(role=>candidate.role_bindings.some(entry=>entry.role===role && entry.primary_binding_id===id)));
       if (!template) {
         const policy=missionPolicy([id]);
         template=(await client.templateSave({request_id:newRequestId(),expected_revision:"0",template:{

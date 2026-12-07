@@ -150,15 +150,10 @@ describe("메시지 artifact 소유권과 업로드 중 revision 변경", () => 
       const ref = await commit(params);
       // 업로드가 끝나기 전에 daemon의 다른 변경을 수신한다.
       client.seedMissionEntities(mission.id, [{ kind: "mission", value: { ...mission } }]);
-      act(() => seedStore({ missions: [client.missions[0]] }));
+      seedStore({ missions: [client.missions[0]] });
       return ref;
     };
-    const originalSend = client.missionMessage.bind(client);
-    const send = vi.fn(async (params: MissionMessageParams) => {
-      const result = await originalSend(params);
-      return result;
-    });
-    client.missionMessage = send;
+    const send = vi.spyOn(client, "missionMessage");
     const handle = renderUi(recipient === "lead"
       ? <LeadConversation mission={mission} onOpenRun={() => undefined} onStartFollowUp={() => undefined} />
       : <RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={() => undefined} />);
@@ -167,9 +162,12 @@ describe("메시지 artifact 소유권과 업로드 중 revision 변경", () => 
     const composer = handle.container.querySelector(recipient === "lead"
       ? "[data-testid='lead-composer']" : "[data-testid='task-composer-input']") as HTMLTextAreaElement;
     setValue(composer, "변경된 계획을 확인해 주세요.");
-    click(handle.container.querySelector(recipient === "lead"
-      ? "[data-testid='lead-send']" : "[data-testid='task-composer-send']")!);
-    await flushAsync(15);
+    const sendButton = handle.container.querySelector<HTMLButtonElement>(recipient === "lead"
+      ? "[data-testid='lead-send']" : "[data-testid='task-composer-send']")!;
+    await act(async () => {
+      sendButton.click();
+      await vi.waitFor(() => expect(send.mock.settledResults[0]?.type).toBe("fulfilled"));
+    });
     expect(begin).toHaveBeenCalledTimes(1);
     expect(begin.mock.calls[0][0].mission_id).toBe(mission.id);
     expect(send).toHaveBeenCalledTimes(1);

@@ -16,4 +16,14 @@ describe("workbench shell", () => {
     // 측정 전 상태도 "—"로 표시된다(U15).
     expect(html).toContain("—");
   });
+
+  it("renders on the server without a layout effect warning", () => {
+    const errors = vi.spyOn(console, "error");
+    try {
+      renderToString(<App />);
+      expect(errors.mock.calls.flat().join("\n")).not.toContain("useLayoutEffect does nothing on the server");
+    } finally {
+      errors.mockRestore();
+    }
+  });
 });

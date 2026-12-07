@@ -11,7 +11,7 @@
  *   입력은 로컬 초안이고 blur/Enter에 확정한다(한 글자마다 보내지 않는다).
  */
 
-import { useContext, useEffect, useState } from "react";
+import { useContext, useEffect, useId, useState } from "react";
 import type { GuardPolicy } from "../../generated/GuardPolicy";
 import { ControllerContext } from "../../app/controllerContext";
 import { useI18n } from "../../i18n";
@@ -74,6 +74,7 @@ const NUMBER_FIELDS: Record<NumberField, {
 
 export function ResourcePanel(): JSX.Element {
   const { t } = useI18n();
+  const unavailableNoteId = useId();
   const controller = useContext(ControllerContext);
   const policy = useWorkbenchStore((s) => s.guardPolicy);
   const reportedDefaults = useWorkbenchStore((s) => s.guardPolicyDefault);
@@ -153,10 +154,10 @@ export function ResourcePanel(): JSX.Element {
           <SettingToggle
             id={id}
             checked={policy?.[field] ?? defaults[field]}
+            disabled={!ready || busy}
+            describedBy={policy === null ? unavailableNoteId : undefined}
             stateLabel={t((policy?.[field] ?? defaults[field]) ? "settings.on" : "settings.off")}
-            onChange={(checked) => {
-              if (ready && !busy) void apply(field, { [field]: checked });
-            }}
+            onChange={(checked) => void apply(field, { [field]: checked })}
           />
           {errors[field] ? <span className="setting-error" role="alert">{errors[field]}</span> : null}
         </span>
@@ -202,7 +203,7 @@ export function ResourcePanel(): JSX.Element {
     <>
       <p className="muted setting-resource-note">{t("settings.resources.note")}</p>
       {policy === null ? (
-        <p className="muted" role="status" data-testid="resource-policy-unavailable">
+        <p id={unavailableNoteId} className="muted" role="status" data-testid="resource-policy-unavailable">
           {t("settings.resources.unavailable")}
         </p>
       ) : null}
@@ -222,13 +223,13 @@ export function ResourcePanel(): JSX.Element {
             <SettingToggle
               id={id}
               checked={yieldSupported && autoYield}
+              disabled={!controller || !yieldSupported || busy}
+              describedBy={yieldSupported ? undefined : `${id}-reason`}
               stateLabel={t(yieldSupported && autoYield ? "settings.on" : "settings.off")}
-              onChange={(checked) => {
-                if (controller && yieldSupported && !busy) void applyAutoYield(checked);
-              }}
+              onChange={(checked) => void applyAutoYield(checked)}
             />
             {!yieldSupported ? (
-              <span className="muted">{yieldReason ?? t("settings.resources.yieldUnsupported")}</span>
+              <span id={`${id}-reason`} className="muted">{yieldReason ?? t("settings.resources.yieldUnsupported")}</span>
             ) : null}
             {errors.auto_yield ? <span className="setting-error" role="alert">{errors.auto_yield}</span> : null}
           </span>

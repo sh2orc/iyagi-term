@@ -35,6 +35,43 @@ fn journal_path(daemon: &DaemonProc, session: &str) -> std::path::PathBuf {
 /// `iyagi_termd_lib::state::FINISHED_WORKLOADS_RETAINED`와 같은 값.
 const FINISHED_RETAINED: usize = 64;
 
+#[test]
+fn snapshot_returns_finished_workloads_in_completion_order() {
+    let daemon = DaemonProc::spawn("finish-order", Some(common::relaxed_admission(json!({}))));
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let launch = client
+            .request(
+                "workload.launch",
+                launch_request("shell", &["echo"], "1048576"),
+            )
+            .expect("launch fixture");
+        ids.push(launch["workload_id"].as_str().unwrap().to_owned());
+    }
+    // Finish in reverse UUID order so sorting by id always reproduces the bug.
+    ids.sort_by(|a, b| b.cmp(a));
+    for id in &ids {
+        client
+            .request(
+                "workload.cancel",
+                json!({ "request_id": common::uuid_v4(), "workload_id": id }),
+            )
+            .expect("cancel fixture");
+        wait_workload_state(&mut client, &json!(id), &["CANCELLED"], SETTLE);
+    }
+    let snapshot = client
+        .request("system.snapshot", json!({}))
+        .expect("snapshot");
+    let finished: Vec<_> = snapshot["workloads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["workload_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(finished, ids);
+}
+
 /// 셸 하나를 띄우고 종료(SUCCEEDED)까지 기다린 뒤 `(workload_id, session_id)`.
 fn run_short_shell(control: &mut Client, argv: &[&str]) -> (String, String) {
     let launch = control

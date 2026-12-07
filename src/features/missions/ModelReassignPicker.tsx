@@ -11,7 +11,7 @@
  * - 전송은 mutateWithResync, 오류는 MissionErrorNotice.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { Binding } from "../../generated/Binding";
 import type { Mission } from "../../generated/Mission";
 import type { Task } from "../../generated/Task";
@@ -26,6 +26,11 @@ import { newRequestId } from "./viewUtils";
 
 export type ReassignAction = "retry" | "reassign";
 
+type CatalogState =
+  | { status: "loading" }
+  | { status: "failed"; cause: unknown }
+  | { status: "ready"; bindings: Binding[] };
+
 export interface ModelReassignPickerProps {
   mission: Mission;
   task: Task;
@@ -36,12 +41,18 @@ export interface ModelReassignPickerProps {
 
 export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Element {
   const { t } = useI18n();
-  const [catalog, setCatalog] = useState<Binding[] | null>(null);
+  const [catalog, setCatalog] = useState<CatalogState>({ status: "loading" });
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const pickerRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<MissionUiError | null>(null);
-  const bindings = catalog?.filter((binding) =>
+  const bindings = catalog.status === "ready" ? catalog.bindings.filter((binding) =>
     binding.enabled && props.mission.policy.allowed_binding_ids.includes(binding.id)
-  ) ?? null;
+  ) : [];
+  const loadError = catalog.status === "failed"
+    ? missionError(t, catalog.cause ?? new Error(t("missions.sync.noClient")))
+    : null;
   // 선택기를 연 순간(할 일이 바뀌면 그 순간)의 전제 — 사용자는 이 상태를 보고 모델을 바꾸기로 했다.
   const guardRef = useRef<TaskActionGuard | null>(null);
   if (guardRef.current === null || guardRef.current.taskId !== props.task.id) {
@@ -50,24 +61,24 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
 
   useEffect(() => {
     let alive = true;
-    setCatalog(null);
+    setCatalog({ status: "loading" });
     const client = getMissionClient();
     if (!client) {
-      setCatalog([]);
+      setCatalog({ status: "failed", cause: null });
       return;
     }
     client.bindingList().then(
       (result) => {
-        if (alive) setCatalog(result.bindings);
+        if (alive) setCatalog({ status: "ready", bindings: result.bindings });
       },
-      () => {
-        if (alive) setCatalog([]);
+      (cause: unknown) => {
+        if (alive) setCatalog({ status: "failed", cause });
       },
     );
     return () => {
       alive = false;
     };
-  }, [props.mission.id, props.task.id]);
+  }, [props.mission.id, props.task.id, loadAttempt]);
 
   const pick = async (binding: Binding) => {
     const client = getMissionClient();
@@ -102,12 +113,22 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   };
 
   return (
-    <div className="mission-inline-confirm mission-reassign-picker" data-testid="reassign-picker">
-      <p>{t("missions.detail.reassignPick")}</p>
-      {bindings === null ? (
-        <p className="muted">…</p>
+    <div className="mission-inline-confirm mission-reassign-picker" data-testid="reassign-picker"
+      ref={pickerRef} role="group" aria-labelledby={titleId} tabIndex={-1}>
+      <p id={titleId}>{t("missions.detail.reassignPick")}</p>
+      {catalog.status === "loading" ? (
+        <p className="muted" role="status">{t("missions.detail.reassignLoading")}</p>
+      ) : loadError ? (
+        <MissionErrorNotice
+          error={{ ...loadError, message: t("missions.detail.reassignLoadFailed"), action: "retry" }}
+          onRetry={() => {
+            // 목록이 갱신되면 재시도 버튼은 사라진다. 다음 Tab은 첫 선택지로 이어진다.
+            pickerRef.current?.focus();
+            setLoadAttempt(attempt => attempt + 1);
+          }}
+        />
       ) : bindings.length === 0 ? (
-        <p className="muted">{t("missions.detail.noModel")}</p>
+        <p className="muted" role="status">{t("missions.detail.reassignEmpty")}</p>
       ) : (
         bindings.map((binding) => {
           const supported = bindingSupportsTask(binding, props.task.kind);

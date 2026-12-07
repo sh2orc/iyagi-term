@@ -3,18 +3,20 @@
  * 원래 목표를 인용하고, 같은 목표로 새 작업은 원래 목표를 그대로 채운다.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ArtifactReadResult } from "../../generated/ArtifactReadResult";
 import type { Mission } from "../../generated/Mission";
 import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { openMissionCreate } from "./entry";
 import { newMissionGoalDraft, openNewMissionFrom } from "./followUp";
 import { resetMissionClientForTests } from "./clientAccess";
+import { fakeMission, installMockClient } from "./testSupport";
 
 beforeEach(() => {
   useI18nStore.setState({ language: "ko" });
   resetMissionClientForTests();
-  useWorkbenchStore.setState({ modal: null, missionCreate: null, tabs: [], activeTabId: null, focusedLeafId: null, panes: {} });
+  useWorkbenchStore.setState({ page: "terminal", modal: null, missionCreate: null, tabs: [], activeTabId: null, focusedLeafId: null, panes: {} });
 });
 
 afterEach(() => {
@@ -66,5 +68,59 @@ describe("newMissionGoalDraft", () => {
       goal: t("missions.followUp.goalDraftNoGoal", { title: "로그인 기능" }),
       followUpOf: "mission-1",
     });
+  });
+});
+
+describe("후속 작업 목표를 읽는 동안 다른 화면을 연 경우", () => {
+  function startSlowFollowUp() {
+    const client = installMockClient();
+    const source = fakeMission({ state: "completed", repository_path: "/first" });
+    let finish!: (page: ArtifactReadResult) => void;
+    const slow = new Promise<ArtifactReadResult>(resolve => { finish = resolve; });
+    const read = vi.spyOn(client, "artifactRead").mockReturnValueOnce(slow);
+    const pending = openNewMissionFrom(source, "follow-up");
+    return { pending, read, finish: () => finish({ data_b64: btoa("first"), next_offset: "5", complete: true }) };
+  }
+
+  it.each([false, true])("직접 연 새 초안을 덮어쓰거나 닫은 초안을 다시 열지 않는다 (닫음 %s)", async closed => {
+    const slow = startSlowFollowUp();
+    openMissionCreate("/new");
+    if (closed) useWorkbenchStore.getState().closeMissionCreate();
+    const draft = useWorkbenchStore.getState().missionCreate;
+    slow.finish();
+    await slow.pending;
+    expect(useWorkbenchStore.getState().missionCreate).toBe(draft);
+  });
+
+  it("두 작업을 연달아 선택하면 마지막으로 고른 작업의 저장소와 목표를 유지한다", async () => {
+    const slow = startSlowFollowUp();
+    slow.read.mockResolvedValueOnce({ data_b64: btoa("second"), next_offset: "6", complete: true });
+    const second = fakeMission({ state: "failed", repository_path: "/second" });
+    await openNewMissionFrom(second, "same-goal");
+    slow.finish();
+    await slow.pending;
+    expect(useWorkbenchStore.getState().missionCreate).toEqual({
+      kind: "mission-create", repositoryPath: "/second", goal: "second",
+    });
+  });
+
+  it("설정으로 이동한 뒤에는 늦은 응답이 작성 화면으로 되돌리지 않는다", async () => {
+    const slow = startSlowFollowUp();
+    useWorkbenchStore.getState().openSettings("general");
+    slow.finish();
+    await slow.pending;
+    expect(useWorkbenchStore.getState().page).toBe("settings");
+    expect(useWorkbenchStore.getState().missionCreate).toBeNull();
+  });
+
+  it("화면을 그대로 두면 백그라운드 알림이 와도 선택한 후속 작업을 연다", async () => {
+    const slow = startSlowFollowUp();
+    useWorkbenchStore.getState().setToast("background update");
+    slow.finish();
+    await slow.pending;
+    const draft = useWorkbenchStore.getState().missionCreate;
+    expect(draft?.repositoryPath).toBe("/first");
+    expect(draft?.goal).toContain("first");
+    expect(draft?.followUpOf).toBeDefined();
   });
 });

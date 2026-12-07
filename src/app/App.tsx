@@ -7,7 +7,7 @@
  * behind the same DaemonClient interface — no component changes required.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { homeDir } from "@tauri-apps/api/path";
 import { createDaemonClient } from "../features/bridge/realClient";
 import { isTauri, tauriIpcAdapter } from "../features/bridge/ipc";
@@ -16,7 +16,10 @@ import { setManagedRunDeps } from "../features/workloads/managedRunDeps";
 import { setShellProbe } from "../features/terminal/shellDeps";
 import { autoConfigureDetectedProfiles } from "../features/profiles/autoDiscovery";
 import { installMockDaemonTestHarness } from "../features/missions/devHarness";
+import { useI18n } from "../i18n";
 import { Workbench } from "./Workbench";
+
+const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
 
 /**
  * Module-level singleton: StrictMode double-render must not duplicate it.
@@ -46,8 +49,13 @@ if (isTauri()) {
 }
 
 export function App(): JSX.Element | null {
+  const { language } = useI18n();
   const [home, setHome] = useState<string | undefined>();
   const [error, setError] = useState<string | null>(null);
+  usePrePaintEffect(() => {
+    document.documentElement.lang = language;
+  }, [language]);
+
   useEffect(() => {
     if (!isTauri()) return;
     let active = true;

@@ -58,7 +58,7 @@ it.each(["lead", "task"] as const)("%s 저장 응답 손실 뒤 화면을 다시
   expect(s.input(ui).disabled).toBe(true);
   const completed = { ...s.client.missions[0], state: "completed" as const, revision: "20" };
   const stoppedTask = { ...s.task, state: "succeeded" as const };
-  seedStore({ missions: [completed], tasks: [stoppedTask] });
+  act(() => seedStore({ missions: [completed], tasks: [stoppedTask] }));
   ui.rerender(s.render(completed, stoppedTask));
   expect(s.button(ui).disabled).toBe(false);
   click(s.button(ui)); await flushAsync(15);
@@ -189,8 +189,13 @@ it.each(["ko", "en"] as const)("%s 빈 내용·UTF-8 상한·Enter 설정을 두
   expect(s.button(ui).disabled).toBe(true);
   setValue(s.input(ui), "한".repeat(Math.floor(MISSION_TEXT_MAX_BYTES / 3) + 1));
   expect(s.button(ui).disabled).toBe(true);
-  expect(ui.container.querySelector('[role="alert"]')?.textContent).toBe(t("missions.messageRecovery.tooLarge"));
+  const alert = ui.container.querySelector('[role="alert"]')!;
+  expect(alert.textContent).toBe(t("missions.messageRecovery.tooLarge", { excess: 2 }));
+  expect(s.input(ui).getAttribute("aria-describedby")).toBe(alert.id);
+  expect(s.input(ui).getAttribute("aria-invalid")).toBe("true");
   setValue(s.input(ui), "정확한 지시");
+  expect(s.input(ui).hasAttribute("aria-describedby")).toBe(false);
+  expect(s.input(ui).hasAttribute("aria-invalid")).toBe(false);
   act(() => usePreferences.setState({ missionEnterSend: false }));
   pressKey(s.input(ui), "Enter"); await flushAsync(5); expect(send).not.toHaveBeenCalled();
   pressKey(s.input(ui), "Enter", { ctrlKey: true }); await flushAsync(12);

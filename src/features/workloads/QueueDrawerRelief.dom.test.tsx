@@ -33,13 +33,13 @@ function controllerFor(daemon: MockDaemonClient): SessionController {
   } as unknown as SessionController;
 }
 
-function render(): HTMLInputElement {
+function render(controller = controllerFor(client as MockDaemonClient)): HTMLInputElement {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => {
     root?.render(
-      <ControllerContext.Provider value={controllerFor(client as MockDaemonClient)}>
+      <ControllerContext.Provider value={controller}>
         <QueueDrawer />
       </ControllerContext.Provider>,
     );
@@ -102,6 +102,7 @@ it.each([
   ["review", "handoff.resumeCheckpoint", "resume"],
   ["review", "handoff.disarm", "cancel"],
   ["interrupted", "handoff.dismiss", "ack"],
+  ["completed", "handoff.dismiss", "ack"],
 ] as const)("handles %s with %s for the recorded request", async (status, label, action) => {
   const rpc = vi.spyOn(client!, "handoffRules").mockResolvedValue([]);
   useHandoffRules.setState({ rules: { original: { source_id: "original", request_id: "saved", provider: "kimi", status } } });
@@ -112,6 +113,23 @@ it.each([
   expect(rpc).toHaveBeenCalledTimes(1);
   expect(rpc).toHaveBeenCalledWith({ action, source_id: "original", request_id: "saved" });
   expect(useHandoffRules.getState().rules).toEqual({});
+});
+
+it.each([true, false])("opens the completed handoff from the queue (existing tab: %s)", async existing => {
+  const controller = controllerFor(client!);
+  controller.focusSessionPane = vi.fn(() => existing);
+  controller.attachSessionAt = vi.fn(() => true);
+  useHandoffRules.setState({ rules: {
+    original: { source_id: "original", request_id: "saved", status: "completed", provider: "kimi",
+      session_id: "target", workload_id: "work" },
+  } });
+  render(controller);
+  expect(container?.textContent).toContain(t("handoff.targetReady"));
+  const button = [...container!.querySelectorAll("button")].find(el => el.textContent === t("handoff.viewTarget"));
+  await act(async () => { button!.click(); });
+  expect(controller.focusSessionPane).toHaveBeenCalledWith("target");
+  if (existing) expect(controller.attachSessionAt).not.toHaveBeenCalled();
+  else expect(controller.attachSessionAt).toHaveBeenCalledWith("target", "work", expect.objectContaining({ kind: "new-tab" }));
 });
 
 describe("QueueDrawer auto-yield toggle", () => {

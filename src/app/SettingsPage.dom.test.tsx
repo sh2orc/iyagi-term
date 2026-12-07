@@ -42,6 +42,64 @@ async function openGroup(group: SettingsGroupId) {
   await act(async () => button!.click());
 }
 
+async function searchSettings(query: string) {
+  const input = container.querySelector<HTMLInputElement>(".settings-search")!;
+  await act(async () => {
+    input.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, query);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  return input;
+}
+
+function enter(input: HTMLInputElement, init: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init });
+  act(() => { input.dispatchEvent(event); });
+  return event.defaultPrevented;
+}
+
+it("여러 검색 결과에서 고른 설정에 초점을 옮기고, 같은 항목을 다시 골라도 바로 편집할 수 있다", async () => {
+  await mount("general");
+  const input = await searchSettings("a");
+  expect(enter(input)).toBe(false);
+  expect(document.activeElement).toBe(input);
+  const result = [...container.querySelectorAll<HTMLButtonElement>(".settings-results button")]
+    .find(button => button.querySelector("span")?.textContent === t("settings.item.fontFamily.label"))!;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await act(async () => { result.focus(); result.click(); });
+    const field = container.querySelector<HTMLInputElement>('.settings-panel:not([hidden]) [data-setting-id="fontFamily"] input');
+    expect(field).not.toBeNull();
+    expect(document.activeElement).toBe(field);
+  }
+});
+
+it("검색 결과가 하나면 조합을 확정한 뒤 Enter로 이동하고, 비활성 설정은 값을 바꾸지 않고 라벨에 초점을 둔다", async () => {
+  usePreferences.getState().setTabSwipe({ enabled: false });
+  await mount("general");
+  const input = await searchSettings("tabSwipeSensitivity");
+  expect(input.getAttribute("aria-keyshortcuts")).toBe("Enter");
+  expect(enter(input, { isComposing: true })).toBe(false);
+  expect(enter(input, { keyCode: 229 })).toBe(false);
+  expect(document.activeElement).toBe(input);
+  expect(enter(input)).toBe(true);
+  const row = container.querySelector<HTMLElement>('[data-setting-id="tabSwipeSensitivity"]')!;
+  expect(row.querySelector("select")?.disabled).toBe(true);
+  expect(document.activeElement).toBe(row.querySelector("label"));
+});
+
+it("사용법 검색은 접힌 안내의 제목에 초점을 두고, 클라이언트가 지원하지 않는 재시작은 결과에서 제외한다", async () => {
+  await mount("general");
+  const input = await searchSettings("daemonRestart");
+  expect(container.querySelector(".settings-results button")).toBeNull();
+  expect(enter(input)).toBe(false);
+
+  await searchSettings("missionGuide");
+  expect(enter(input)).toBe(true);
+  const guide = container.querySelector<HTMLDetailsElement>('details[data-setting-id="missionGuide"]')!;
+  expect(document.activeElement).toBe(guide.querySelector("summary"));
+  expect(guide.open).toBe(false);
+});
+
 it("일반 설정에서는 다른 그룹의 조회를 시작하지 않고, AI 작업은 첫 방문에 한 번 조회한다", async () => {
   const snapshot = vi.spyOn(client, "systemSnapshot");
   const bindings = vi.spyOn(client, "bindingList");

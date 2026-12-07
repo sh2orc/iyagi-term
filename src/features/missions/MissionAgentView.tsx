@@ -11,7 +11,8 @@ import { useWorkbenchStore } from "../../store/workbenchStore";
 import { useMissionStore } from "./store";
 import { useMissionUiStore } from "./uiStore";
 import { RunDetail } from "./RunDetail";
-import { classifySyncError } from "./missionConnection";
+import { missionError, MissionErrorNotice } from "./errors";
+import { classifySyncError, syncErrorCause } from "./missionConnection";
 import { useArtifactText } from "./viewUtils";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 
@@ -41,12 +42,11 @@ export function MissionAgentView(props: { missionId: string; taskId: string }): 
 
   // mission 기록이 없거나, 이 보기의 snapshot을 다 받았는데(더 새 힌트도 없음) 이 할 일이 없으면
   // 더 기다릴 것이 없다. 동기화가 끝나기 전·진행 중에는 로딩으로 둔다.
-  const notFound =
-    synced &&
-    syncStatus !== null &&
-    !syncStatus.loading &&
-    (classifySyncError(syncStatus.error) === "not_found" ||
-      (mission !== null && task === null && syncStatus.error === null && !syncStatus.dirty && syncStatus.atSeq !== "0"));
+  const settledSync = synced && !syncStatus?.loading ? syncStatus : null;
+  const notFound = settledSync && (
+    classifySyncError(settledSync.error) === "not_found" ||
+    (mission !== null && task === null && settledSync.error === null && !settledSync.dirty && settledSync.atSeq !== "0")
+  );
 
   if (notFound) {
     const closeTab = () => {
@@ -70,7 +70,14 @@ export function MissionAgentView(props: { missionId: string; taskId: string }): 
   if (!mission || !task) {
     return (
       <div className="mission-page mission-page-loading">
-        <p className="muted">{t("missions.sync.loading")}</p>
+        {settledSync?.error ? (
+          <MissionErrorNotice
+            error={{ ...missionError(t, syncErrorCause(settledSync.error)), action: "retry" }}
+            onRetry={() => void syncMission(props.missionId)}
+          />
+        ) : (
+          <p className="muted" role="status">{t("missions.sync.loading")}</p>
+        )}
       </div>
     );
   }

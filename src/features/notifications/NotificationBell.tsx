@@ -104,8 +104,12 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
       return;
     }
     const tab = state.tabs.find((t) => t.kind === "terminal" && t.root && listLeaves(t.root).some((leaf) => leaf.id === pane.leafId));
-    if (tab) setActiveTab(tab.id);
+    if (tab) {
+      if (state.page !== "terminal") state.setPage("terminal");
+      setActiveTab(tab.id);
+    }
     focusPane(pane.leafId);
+    useNotificationStore.getState().acknowledge(item.id);
     props.onClose();
   };
 
@@ -136,23 +140,7 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
             >
               <button type="button" onClick={() => openItem(item)} title={item.detail ?? undefined}>
                 <span className="notif-kind">
-                  {t(
-                    item.kind === "intervention"
-                      ? item.notificationType === "quota_auto_resume_stale"
-                        ? "notifications.kind.quotaStale"
-                        : interventionKindKey(item.interventionKind ?? "notification")
-                      : item.kind === "mission"
-                        ? missionNotificationKindKey(item.missionEvent ?? "decision")
-                        : item.kind === "schedule"
-                          ? "notifications.kind.schedule"
-                          : item.kind === "auto-continue"
-                            ? "notifications.kind.autoContinue"
-                            : item.kind === "automation"
-                              ? "notifications.kind.automation"
-                            : item.kind === "resource"
-                              ? "notifications.kind.autoSuspended"
-                              : "notifications.kind.finished",
-                  )}
+                  {t(notificationKindKey(item))}
                 </span>
                 <span className="notif-title">{item.title}</span>
                 <span className="notif-at">{new Date(item.at).toLocaleTimeString()}</span>
@@ -201,11 +189,21 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
 export function notificationKindKey(item: NotificationItem): string {
   switch (item.kind) {
     case "intervention":
-      return interventionKindKey(item.interventionKind ?? "notification");
+      return item.notificationType === "quota_auto_resume_stale"
+        ? "notifications.kind.quotaStale"
+        : interventionKindKey(item.interventionKind ?? "notification");
     case "mission":
       return missionNotificationKindKey(item.missionEvent ?? "decision");
     case "resource":
       return "notifications.kind.autoSuspended";
+    case "schedule":
+      return "notifications.kind.schedule";
+    case "auto-continue":
+      return "notifications.kind.autoContinue";
+    case "automation":
+      return "notifications.kind.automation";
+    case "handoff":
+      return "notifications.kind.handoff";
     default:
       return "notifications.kind.finished";
   }

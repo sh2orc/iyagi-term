@@ -38,17 +38,54 @@ function press(target: Element, key: string, init: KeyboardEventInit = {}): Keyb
   return event;
 }
 
+function edit(input: HTMLInputElement, value: string): void {
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
 describe("명령 팔레트 키보드", () => {
+  it("비활성 명령을 건너뛰고 검색 결과의 첫 실행 가능한 항목을 선택한다", () => {
+    const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    const selected = () => document.getElementById(input.getAttribute("aria-activedescendant") ?? "")?.textContent;
+    const before = Array.from(host.querySelectorAll("button")).find(button => button.textContent === t("palette.resumeAll"))!;
+    act(() => { before.dispatchEvent(new MouseEvent("mousemove", { bubbles: true })); });
+    expect(selected()).toBe(t("palette.resumeAll"));
+    press(input, "ArrowDown");
+    expect(selected()).toBe(t("palette.missionSettings"));
+    press(input, "ArrowUp");
+    expect(selected()).toBe(t("palette.resumeAll"));
+
+    edit(input, "team");
+    expect(host.querySelectorAll('[role="option"][aria-disabled="true"]')).toHaveLength(2);
+    expect(selected()).toBe(t("palette.missionSettings"));
+    press(input, "ArrowUp");
+    expect(selected()).toBe(t("palette.missionSettings"));
+  });
+
+  it("실행 가능한 결과가 없으면 Enter로 닫히지 않고 다음 검색을 계속한다", () => {
+    const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    for (const query of [t("palette.missionNew"), "no-such-command-12345"]) {
+      edit(input, query);
+      press(input, "ArrowDown");
+      expect(input.hasAttribute("aria-activedescendant")).toBe(false);
+      expect(host.querySelector('[aria-selected="true"]')).toBeNull();
+      press(input, "Enter");
+      expect(useWorkbenchStore.getState().modal?.kind).toBe("palette");
+    }
+    edit(input, t("palette.paste"));
+    press(input, "Enter");
+    expect(dispatchShortcut.mock.calls).toEqual([["paste"]]);
+  });
+
   it.each([
     ["조합 중", { isComposing: true }],
     ["WebKit 후보 확정", { isComposing: false, keyCode: 229 }],
   ] as const)("%s Enter는 명령을 실행하지 않고 확정 후 Enter는 한 번 실행한다", (_, ime) => {
     const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
     const query = t("palette.paste");
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, query);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    });
+    edit(input, query);
     expect(host.querySelector('[aria-selected="true"]')?.textContent).toBe(query);
     expect(press(input, "Enter", ime).defaultPrevented).toBe(false);
     expect(dispatchShortcut).not.toHaveBeenCalled();

@@ -218,6 +218,40 @@ describe("workbench store — split/close/ratio", () => {
     useWorkbenchStore.getState().setRatio("tab-1", "outer", 1.5);
     expect(selectActiveRoot(useWorkbenchStore.getState()) && selectActiveRoot(useWorkbenchStore.getState())!.kind === "split" && (selectActiveRoot(useWorkbenchStore.getState()) as { ratio: number }).ratio).toBe(1);
   });
+
+  it("중첩 분할선을 움직이면 옆 분할을 재사용하고 같은 비율의 반복 입력은 구독자에게 전달하지 않는다", () => {
+    resetStore();
+    const left: SplitNode = {
+      kind: "split", id: "left", axis: "column", ratio: 0.5,
+      first: makeLeaf("a", "va"), second: makeLeaf("b", "vb"),
+    };
+    const right: SplitNode = {
+      kind: "split", id: "right", axis: "column", ratio: 0.5,
+      first: makeLeaf("c", "vc"), second: makeLeaf("d", "vd"),
+    };
+    const root: SplitNode = { kind: "split", id: "outer", axis: "row", ratio: 0.5, first: left, second: right };
+    useWorkbenchStore.setState({ tabs: [{ kind: "terminal", id: "tab", title: "work", root }], activeTabId: "tab" });
+    const changed = vi.fn();
+    const unsubscribe = useWorkbenchStore.subscribe(changed);
+    try {
+      const { setRatio } = useWorkbenchStore.getState();
+      setRatio("tab", "right", 0.7);
+      const after = selectActiveRoot(useWorkbenchStore.getState());
+      if (after?.kind !== "split" || after.second.kind !== "split") throw new Error("expected splits");
+      expect(after.first).toBe(left);
+      expect(after.second.ratio).toBe(0.7);
+      expect(after.second.first).toBe(right.first);
+      expect(after.second.second).toBe(right.second);
+      expect(right.ratio).toBe(0.5);
+      setRatio("tab", "right", 0.7);
+      setRatio("tab", "missing", 0.8);
+      setRatio("closed-tab", "right", 0.8);
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(selectActiveRoot(useWorkbenchStore.getState())).toBe(after);
+    } finally {
+      unsubscribe();
+    }
+  });
 });
 
 describe("selector separation — U12", () => {
@@ -464,6 +498,23 @@ describe("broadcast input toggle", () => {
 describe("workbench store — bounded workload mirror", () => {
   const summary = (id: string, state: WorkloadSummary["state"]): WorkloadSummary =>
     ({ workload_id: id, state, mode: "shell", title: id } as unknown as WorkloadSummary);
+
+  it("retains a long-running workload when it finishes after the history fills up", () => {
+    resetStore();
+    const store = useWorkbenchStore.getState();
+    store.upsertWorkload(summary("long-running", "RUNNING"));
+    for (let i = 0; i < FINISHED_WORKLOADS_RETAINED; i++) {
+      store.upsertWorkload(summary(`short-${i}`, "SUCCEEDED"));
+    }
+    store.upsertWorkload(summary("long-running", "FAILED"));
+    // An update to an already finished workload must not make it recent again.
+    store.upsertWorkload(summary("short-1", "SUCCEEDED"));
+    const { workloads, workloadById } = useWorkbenchStore.getState();
+    expect(workloads.at(-1)?.workload_id).toBe("long-running");
+    expect(workloadById.get("long-running")?.state).toBe("FAILED");
+    expect(workloadById.has("short-0")).toBe(false);
+    expect(workloads).toHaveLength(FINISHED_WORKLOADS_RETAINED);
+  });
 
   it("keeps every running workload and only the most recent finished ones", () => {
     const running = Array.from({ length: 5 }, (_, i) => summary(`run-${i}`, "RUNNING"));
@@ -875,6 +926,42 @@ describe("workbench store — 재배치(04-ui §2-5): moveTab / movePaneToTab / 
     const beforeStale = useWorkbenchStore.getState().tabs;
     expect(useWorkbenchStore.getState().applyRegroup(plan, () => `re-${++n}`)).toBe(false);
     expect(useWorkbenchStore.getState().tabs).toBe(beforeStale);
+  });
+
+  function previewMixedProjects() {
+    seed();
+    const store = useWorkbenchStore.getState();
+    store.paneCwd("a", "/projects/api");
+    store.paneCwd("b", "/projects/web");
+    store.paneCwd("c", "/projects/api");
+    return planRegroup(useWorkbenchStore.getState(), { noProjectTitle: "기타" });
+  }
+
+  it.each([
+    ["a new empty tab opens", () => useWorkbenchStore.getState().addTab("new", "새 작업")],
+    ["a pane moves into a previously empty tab", () => useWorkbenchStore.getState().movePaneToTab("b", "t3", "move")],
+    ["a shell changes project", () => useWorkbenchStore.getState().paneCwd("c", "/projects/docs")],
+  ] as const)("preserves the current workspace when %s after the regroup preview", (_, change) => {
+    const plan = previewMixedProjects();
+    change();
+    const current = useWorkbenchStore.getState();
+    const makeId = vi.fn(() => "unexpected-id");
+    expect(current.applyRegroup(plan, makeId)).toBe(false);
+    expect(useWorkbenchStore.getState()).toBe(current);
+    expect(makeId).not.toHaveBeenCalled();
+  });
+
+  it("applies the preview with the latest focus when only the pane title and focus change", () => {
+    const plan = previewMixedProjects();
+    const store = useWorkbenchStore.getState();
+    store.paneTitle("b", "running tests", null);
+    store.focusPane("b");
+    let n = 0;
+    expect(store.applyRegroup(plan, () => `re-${++n}`)).toBe(true);
+    const current = useWorkbenchStore.getState();
+    expect(current.focusedLeafId).toBe("b");
+    expect(current.tabs.find(tab => tab.id === current.activeTabId)?.title).toBe("web");
+    expect(current.panes.b.title).toBe("running tests");
   });
 
   function findLeafIn(root: import("../src/features/terminal/splitTree").SplitNode | null, id: string) {

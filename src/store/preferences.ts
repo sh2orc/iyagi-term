@@ -116,6 +116,10 @@ export function validHandoffModel(provider: HandoffProvider, value: HandoffModel
   return modelOK && (!value.effort || /^[a-z][a-z0-9_-]{0,31}$/.test(value.effort));
 }
 
+function acceptSwitchPercent(value: unknown): number | null {
+  return Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 100 ? (value as number) : null;
+}
+
 function sanitizeHandoffModels(value: unknown): HandoffModels {
   const models: HandoffModels = {};
   if (!value || typeof value !== "object") return models;
@@ -148,6 +152,8 @@ export interface PreferenceValues {
   /** Z.ai 라우팅 시 주 모델(opus·sonnet 슬롯). claudeProvider가 zai-coding-plan일 때만 쓰인다. */
   zaiMainModel: ZaiMainModel;
   handoffModels: HandoffModels;
+  /** 남은 한도가 이 비율(%) 이하가 되면 예약된 AI 전환을 한다(0이면 한도에 닿았을 때). */
+  handoffSwitchPercent: number;
   /** 관측 게이트웨이: Z.ai 라우팅 Claude pane의 토큰 사용량을 데몬이 계량하고
    *  킬 스위치를 제공한다. 데몬 정책은 세션 수명이라 앱이 붙을 때마다 다시
    *  적용한다(참 진실 원본은 이 설정). */
@@ -229,6 +235,7 @@ export const DEFAULT_PREFERENCES: PreferenceValues = {
   claudeProvider: "anthropic",
   zaiMainModel: ZAI_MAIN_MODELS[0],
   handoffModels: {},
+  handoffSwitchPercent: 5,
   gatewayObservability: false,
   gatewayBlocked: false,
   gatewayPoolStrategy: "round_robin",
@@ -284,6 +291,7 @@ export const SETTINGS_KEPT_KEYS = [
   "claudeProvider",
   "zaiMainModel",
   "handoffModels",
+  "handoffSwitchPercent",
   "gatewayObservability",
   "gatewayBlocked",
   "gatewayPoolStrategy",
@@ -349,6 +357,7 @@ export function sanitizePreferences(raw: unknown): PreferenceValues {
       ? (value.claudeProvider as ClaudeProviderPreference)
       : DEFAULT_PREFERENCES.claudeProvider,
     handoffModels: sanitizeHandoffModels(value.handoffModels),
+    handoffSwitchPercent: acceptSwitchPercent(value.handoffSwitchPercent) ?? DEFAULT_PREFERENCES.handoffSwitchPercent,
     zaiMainModel: acceptZaiMainModel(value.zaiMainModel) ?? DEFAULT_PREFERENCES.zaiMainModel,
     gatewayObservability:
       typeof value.gatewayObservability === "boolean"
@@ -484,6 +493,8 @@ export interface PreferencesState extends PreferenceValues {
   /** Z.ai 라우팅 주 모델 — 목록 밖 값은 기본 모델로 되돌린다. */
   setZaiMainModel(model: ZaiMainModel): void;
   setHandoffModel(provider: HandoffProvider, value: HandoffModel): void;
+  /** 0..100 정수만 받는다. */
+  setHandoffSwitchPercent(percent: number): void;
   setGatewayObservability(enabled: boolean): void;
   setGatewayBlocked(blocked: boolean): void;
   /** 키 풀 회전 전략 — 모르는 값은 round_robin으로 되돌린다. */
@@ -563,6 +574,10 @@ export const usePreferences = create<PreferencesState>()(
       setHandoffModel: (provider, value) => {
         if (validHandoffModel(provider, value)) set(state => ({ handoffModels: { ...state.handoffModels, [provider]: { ...value } } }));
       },
+      setHandoffSwitchPercent: (percent) => {
+        const value = acceptSwitchPercent(percent);
+        if (value !== null) set({ handoffSwitchPercent: value });
+      },
       setZaiMainModel: (model) =>
         set({ zaiMainModel: acceptZaiMainModel(model) ?? DEFAULT_PREFERENCES.zaiMainModel }),
       setGatewayObservability: (gatewayObservability) => set({ gatewayObservability }),
@@ -625,6 +640,7 @@ export const usePreferences = create<PreferencesState>()(
         reliefAutoYield: state.reliefAutoYield,
         zaiMainModel: state.zaiMainModel,
         handoffModels: state.handoffModels,
+        handoffSwitchPercent: state.handoffSwitchPercent,
         baseFontSize: state.baseFontSize,
         terminateOnClose: state.terminateOnClose,
         quitBehavior: state.quitBehavior,

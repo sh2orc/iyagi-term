@@ -172,10 +172,9 @@ pub fn stable_daemon_copy(source: &Path, data_dir: &Path) -> io::Result<PathBuf>
         #[cfg(not(unix))]
         let executable = true;
         existing.is_file() && existing.len() == meta.len() && executable
-    })
-        && std::fs::read_to_string(&stamp_path)
-            .map(|recorded| recorded == stamp)
-            .unwrap_or(false)
+    }) && std::fs::read_to_string(&stamp_path)
+        .map(|recorded| recorded == stamp)
+        .unwrap_or(false)
     {
         clear_quarantine(&target);
         return Ok(target);

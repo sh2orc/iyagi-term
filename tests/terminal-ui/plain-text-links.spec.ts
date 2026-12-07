@@ -1,0 +1,43 @@
+import { expect, test } from "@playwright/test";
+import type { Terminal } from "@xterm/xterm";
+
+test("clicking a printed URL opens the address under that terminal cell", async ({ page }) => {
+  const first = "https://example.test/한글";
+  const second = "https://example.test/b";
+  const third = "http://example.test/c";
+  await page.goto("/");
+  const grid = await page.evaluate(async ({ first, second, third }) => {
+    const load = (path: string) => import(path);
+    const { createDefaultTerminalFactory } = await load("/src/features/terminal/xtermSetup.ts");
+    const host = document.createElement("div");
+    document.body.replaceChildren(host);
+    const term: Terminal = createDefaultTerminalFactory()();
+    term.open(host);
+    const opened: string[] = [];
+    host.id = "link-test-terminal";
+    host.dataset.opened = "[]";
+    window.open = (url) => {
+      opened.push(String(url));
+      host.dataset.opened = JSON.stringify(opened);
+      return null;
+    };
+    await new Promise<void>(resolve => term.write(`문서 ${first}\r\ne\u0301 ${second}  ${third}`, resolve));
+    const bounds = host.querySelector(".xterm-screen")!.getBoundingClientRect();
+    return { left: bounds.left, top: bounds.top, width: bounds.width / term.cols, height: bounds.height / term.rows };
+  }, { first, second, third });
+
+  const clickCell = (x: number, y: number) =>
+    page.mouse.click(grid.left + (x - 0.5) * grid.width, grid.top + (y - 0.5) * grid.height);
+  const expectOpened = (...urls: string[]) => expect(page.locator("#link-test-terminal"))
+    .toHaveAttribute("data-opened", JSON.stringify(urls.map(url => new URL(url).href)));
+  const firstEnd = 5 + "https://example.test/".length + 4; // 문서 and 한글 each occupy four cells.
+  await clickCell(10, 1);
+  await expectOpened(first);
+  await clickCell(5, 1);
+  await clickCell(firstEnd + 1, 1);
+  await expectOpened(first);
+  await clickCell(firstEnd, 1);
+  await clickCell(3, 2); // e + combining accent occupy one cell, followed by a space.
+  await clickCell(2 + second.length + 2 + 1, 2);
+  await expectOpened(first, first, second, third);
+});

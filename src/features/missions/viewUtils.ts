@@ -21,28 +21,24 @@ export interface ArtifactTextState {
  */
 export function useArtifactText(ref: ArtifactRef | null): ArtifactTextState {
   const artifactId = ref?.id ?? null;
-  const [state, setState] = useState<ArtifactTextState>(() =>
-    artifactId === null ? { text: "", error: false } : { text: null, error: false },
-  );
+  const [result, setResult] = useState<{ id: string; value: ArtifactTextState } | null>(null);
 
   useEffect(() => {
-    if (artifactId === null) {
-      setState({ text: "", error: false });
-      return;
-    }
+    setResult(null);
+    if (artifactId === null) return;
     let alive = true;
     const client = getMissionClient();
     if (!client) {
-      setState({ text: null, error: true });
+      setResult({ id: artifactId, value: { text: null, error: true } });
       return;
     }
     const byteLength = Number(ref?.bytes ?? 0);
     readArtifactText(client, artifactId, byteLength)
       .then((text) => {
-        if (alive) setState({ text, error: false });
+        if (alive) setResult({ id: artifactId, value: { text, error: false } });
       })
       .catch(() => {
-        if (alive) setState({ text: null, error: true });
+        if (alive) setResult({ id: artifactId, value: { text: null, error: true } });
       });
     return () => {
       alive = false;
@@ -51,7 +47,8 @@ export function useArtifactText(ref: ArtifactRef | null): ArtifactTextState {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [artifactId]);
 
-  return state;
+  if (result && result.id === artifactId) return result.value;
+  return { text: artifactId === null ? "" : null, error: false };
 }
 
 /** ISO 시각 → 현지 HH:MM(보고 링크의 시간 표기). */

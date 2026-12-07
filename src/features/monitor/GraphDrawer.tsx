@@ -12,49 +12,57 @@ import { formatBytesPerSec, formatCores, formatGiB, UNAVAILABLE } from "./format
 const ORDER: GraphMetricKey[] = ["cpuCores", "ramUsedGiB", "netRxBytesPerSec", "netTxBytesPerSec", "diskFreeGiB"];
 
 export function GraphDrawer(): JSX.Element | null {
-  const { t } = useI18n();
   const open = useWorkbenchStore((s) => s.graphDrawerOpen);
+  return open ? <OpenGraphDrawer /> : null;
+}
+
+function readGraphs() {
+  const metrics = resourceHistory.metrics();
+  return ORDER.map((key) => ({ key, meta: metrics?.[key], values: resourceHistory.rings[key].toArray() }));
+}
+
+function OpenGraphDrawer(): JSX.Element {
+  const { t } = useI18n();
   const setOpen = useWorkbenchStore((s) => s.setGraphDrawer);
-  const [, force] = useState(0);
+  const [live, setLive] = useState(true);
+  const [graphs, setGraphs] = useState(readGraphs);
 
   useEffect(() => {
-    if (!open) return;
-    const sub = resourceHistory.subscribe(() => force((n) => n + 1));
+    if (!live) return;
+    const refresh = () => setGraphs(readGraphs());
+    const sub = resourceHistory.subscribe(refresh);
+    refresh();
     return () => sub.dispose();
-  }, [open]);
-
-  if (!open) return null;
-  const metrics = resourceHistory.metrics();
+  }, [live]);
 
   return (
     <aside className="graph-drawer" aria-label={t("monitor.graph.aria")}>
       <header className="drawer-header">
         <span>{t("monitor.graph.header", { samples: GRAPH_SAMPLES })}</span>
+        <label>
+          <input type="checkbox" checked={live} onChange={(event) => setLive(event.currentTarget.checked)} />
+          {t("monitor.graph.liveUpdates")}
+        </label>
         <button type="button" aria-label={t("monitor.graph.close")} onClick={() => setOpen(false)}>
           ×
         </button>
       </header>
       <div className="graph-grid">
-        {ORDER.map((key) => {
-          const ring = resourceHistory.rings[key];
-          const meta = metrics?.[key] ?? null;
-          const values = ring.toArray();
-          return (
-            <figure key={key} className="graph-cell">
-              <figcaption>
-                {meta?.label ?? key}
-                <span className="graph-source" title={meta?.unavailableReason ?? meta?.source ?? undefined}>
-                  {meta
-                    ? meta.unavailableReason
-                      ? `${UNAVAILABLE} — ${meta.unavailableReason}`
-                      : `${meta.source} · ${meta.quality}`
-                    : t("monitor.graph.awaitingSamples")}
-                </span>
-              </figcaption>
-              <MetricChart metric={key} values={values} />
-            </figure>
-          );
-        })}
+        {graphs.map(({ key, meta, values }) => (
+          <figure key={key} className="graph-cell">
+            <figcaption>
+              {meta?.label ?? key}
+              <span className="graph-source" title={meta?.unavailableReason ?? meta?.source ?? undefined}>
+                {meta
+                  ? meta.unavailableReason
+                    ? `${UNAVAILABLE} — ${meta.unavailableReason}`
+                    : `${meta.source} · ${meta.quality}`
+                  : t("monitor.graph.awaitingSamples")}
+              </span>
+            </figcaption>
+            <MetricChart metric={key} values={values} />
+          </figure>
+        ))}
       </div>
     </aside>
   );

@@ -8,13 +8,14 @@
  */
 
 import type { DaemonClient } from "../daemon/client";
+import { base64ToBytes } from "../daemon/base64";
 
 /** 캐시 상한(바이트). 본문 문자열 길이를 근사 바이트로 계산한다. */
 export const BODY_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 
 interface CacheEntry {
   text: string;
-  /** 근사 바이트(UTF-16 코드 단위 → 최악 3배 UTF-8 근사는 아니고 2배). */
+  /** 문자열의 코드 단위별로 계산한 캐시 점유량 추정치. */
   bytes: number;
 }
 
@@ -32,6 +33,20 @@ function approximateBytes(text: string): number {
 const cache = new Map<string, CacheEntry>();
 let totalBytes = 0;
 
+type ArtifactReader = Pick<DaemonClient, "artifactRead">;
+const clientIds = new WeakMap<ArtifactReader, number>();
+let nextClientId = 0;
+let pending = new Map<string, Promise<string>>();
+
+function cacheKey(client: ArtifactReader, artifactId: string): string {
+  let clientId = clientIds.get(client);
+  if (clientId === undefined) {
+    clientId = ++nextClientId;
+    clientIds.set(client, clientId);
+  }
+  return `${clientId}:${artifactId}`;
+}
+
 function evictIfNeeded(): void {
   // Map은 삽입 순서대로 순회되므로 첫 원소가 가장 오래된 것이다(LRU).
   while (totalBytes > BODY_CACHE_MAX_BYTES && cache.size > 1) {
@@ -43,12 +58,15 @@ function evictIfNeeded(): void {
 }
 
 function store(key: string, text: string): void {
+  // 한 항목만으로 예산을 넘기면 기존 대화 본문을 밀어내지 않고 읽은 값만 반환한다.
+  if (text.length > BODY_CACHE_MAX_BYTES) return;
+  const bytes = approximateBytes(text);
+  if (bytes > BODY_CACHE_MAX_BYTES) return;
   const existing = cache.get(key);
   if (existing) {
     cache.delete(key);
     totalBytes -= existing.bytes;
   }
-  const bytes = approximateBytes(text);
   cache.set(key, { text, bytes });
   totalBytes += bytes;
   evictIfNeeded();
@@ -59,6 +77,7 @@ export function resetBodyCacheForTests(): { entries: number; bytes: number } {
   const stats = { entries: cache.size, bytes: totalBytes };
   cache.clear();
   totalBytes = 0;
+  pending = new Map();
   return stats;
 }
 
@@ -73,11 +92,11 @@ export function bodyCacheStats(): { entries: number; bytes: number } {
  * 던진다 — 캐시에 오류를 저장하지 않는다(다음 시도에서 다시 읽는다).
  */
 export async function readArtifactText(
-  client: Pick<DaemonClient, "artifactRead">,
+  client: ArtifactReader,
   artifactId: string,
   byteLength: number,
 ): Promise<string> {
-  const key = artifactId;
+  const key = cacheKey(client, artifactId);
   const hit = cache.get(key);
   if (hit) {
     // 접근 순서 갱신(LRU).
@@ -85,6 +104,22 @@ export async function readArtifactText(
     cache.set(key, hit);
     return hit.text;
   }
+  // 결정 배너와 패널이 같은 본문을 열면 마지막 페이지까지 한 번만 읽는다.
+  const reads = pending;
+  const existing = reads.get(key);
+  if (existing) return existing;
+  const request = readPages(client, artifactId, byteLength);
+  reads.set(key, request);
+  try {
+    const text = await request;
+    if (reads === pending) store(key, text);
+    return text;
+  } finally {
+    reads.delete(key);
+  }
+}
+
+async function readPages(client: ArtifactReader, artifactId: string, byteLength: number): Promise<string> {
   let offset = 0;
   let text = "";
   const decoder = new TextDecoder();
@@ -94,19 +129,9 @@ export async function readArtifactText(
     if (!Number.isSafeInteger(nextOffset) || nextOffset < offset || (!page.complete && nextOffset === offset)) {
       throw new Error("Artifact cursor did not advance");
     }
-    text += decoder.decode(decodeBase64(page.data_b64), { stream: true });
+    text += decoder.decode(base64ToBytes(page.data_b64), { stream: true });
     offset = nextOffset;
     if (page.complete || (byteLength > 0 && offset >= byteLength)) break;
-    if (page.data_b64.length === 0 && page.complete === false && Number(page.next_offset) === 0) break;
   }
-  text += decoder.decode();
-  store(key, text);
-  return text;
-}
-
-function decodeBase64(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
+  return text + decoder.decode();
 }

@@ -24,7 +24,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 // 패치된 WebGL 애드온(vendor/xterm-addon-webgl — 아틀라스 병합·공유 시 글리프 깨짐 수정). 업스트림 0.19.0은
 // 페이지 병합이 그리기 도중 일어나면 그 프레임을 낡은 좌표로 그려 일부 글자가 다른 글리프 조각으로 보인다.
 import { WebglAddon } from "../../vendor/xterm-addon-webgl/addon-webgl";
-import type { IBufferLine, ILink, ILinkProvider, Terminal as ITerminal } from "@xterm/xterm";
+import type { ILink, ILinkProvider, Terminal as ITerminal } from "@xterm/xterm";
 import type { FitAddonFactory, FitAddonLike, RegistryDeps, TerminalFactory, TerminalLike } from "./registry";
 import { DEFAULT_FONT_SIZE } from "./zoom";
 import { lineHeightForFont, resolveDefaultFontFamily } from "./defaultFont";
@@ -825,16 +825,31 @@ function makeUrlLinkProvider(term: ITerminal): ILinkProvider {
   return {
     provideLinks(bufferLineNumber: number, callback: (links: ILink[] | undefined) => void) {
       try {
-        const line: IBufferLine | undefined = term.buffer.active.getLine(bufferLineNumber);
-        if (!line) {
+        const buffer = term.buffer.active;
+        // Link positions are 1-based. getLine takes a 0-based buffer row.
+        const line = buffer.getLine(bufferLineNumber - 1);
+        const matches = line ? findUrls(line.translateToString(true)) : [];
+        if (!line || matches.length === 0) {
           callback(undefined);
           return;
         }
-        const text = line.translateToString(true);
-        const links = findUrls(text).map(({ start, end, url }) => ({
+        // Matches arrive in text order. Walk the cells once to translate UTF-16
+        // offsets into terminal columns, including wide glyphs and combining marks.
+        const cell = buffer.getNullCell();
+        let column = 0;
+        let offset = 0;
+        const columnAt = (textOffset: number): number => {
+          while (offset < textOffset && column < line.length) {
+            line.getCell(column, cell);
+            offset += cell.getChars().length || 1; // empty cells translate to spaces
+            column += cell.getWidth() || 1;
+          }
+          return column;
+        };
+        const links = matches.map(({ start, end, url }) => ({
           range: {
-            start: { x: start + 1, y: bufferLineNumber },
-            end: { x: end, y: bufferLineNumber },
+            start: { x: columnAt(start) + 1, y: bufferLineNumber },
+            end: { x: columnAt(end), y: bufferLineNumber },
           },
           text: url,
           activate: (_event: unknown, text: string) => {
@@ -850,7 +865,7 @@ function makeUrlLinkProvider(term: ITerminal): ILinkProvider {
             setHoveredLink(term, null);
           },
         }));
-        callback(links.length > 0 ? links : undefined);
+        callback(links);
       } catch {
         callback(undefined);
       }

@@ -11,6 +11,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
+import { usePreferences } from "../../store/preferences";
 import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
@@ -24,8 +25,10 @@ import type { AutomationUpdateParams } from "../../generated/AutomationUpdatePar
 import type { ScheduleCancelParams } from "../../generated/ScheduleCancelParams";
 import type { ScheduleCreateParams } from "../../generated/ScheduleCreateParams";
 import * as handoff from "../terminal/handoff";
+import { useHandoffRules } from "../terminal/autoHandoff";
+import type { HandoffRule } from "../daemon/client";
 import type { HandoffController } from "./quickHandoff";
-import { makeLeaf } from "../terminal/splitTree";
+import { gridLayout, makeLeaf } from "../terminal/splitTree";
 import { RpcClientError } from "../daemon/client";
 import { useAutomationStore } from "./automationStore";
 import { useScheduleStore } from "../schedule/scheduleStore";
@@ -206,6 +209,7 @@ beforeEach(() => {
     ],
     panes: { a: pane("a", { agent: claudeAgent, terminalTitle: "claude" }), b: pane("b") },
     page: "automation",
+    homeDir: null,
     automationLeafId: "a",
     modal: null,
     toast: null,
@@ -319,6 +323,67 @@ describe("AutomationPage", () => {
     await click(el.querySelector('button[type="submit"]'));
     expect(client.automationCreate).toHaveBeenCalledTimes(1);
     expect(client.automationCreate.mock.calls[0][0].spec.trigger).toEqual({ kind: "agent_done" });
+  });
+
+  it("탭·AI·작업 경로로 대상을 검색하고 Enter와 Esc로 규칙을 제출하거나 화면을 떠나지 않는다", async () => {
+    const client = fakeClient();
+    useWorkbenchStore.setState(({ panes }) => ({
+      homeDir: "/home/user",
+      panes: { ...panes, a: { ...panes.a, cwd: "/home/user/Projects/parser" } },
+    }));
+    const el = await render(client);
+    const search = el.querySelector<HTMLInputElement>('input[type="search"]')!;
+    const titles = () => [...el.querySelectorAll(".automation-picker-title")].map(item => item.textContent);
+    setValue(search, "  WORK   code  ~/projects ");
+    expect(titles()).toEqual(["claude"]);
+    setValue(search, "/HOME/USER/projects");
+    expect(titles()).toEqual(["claude"]);
+    setValue(search, "no-such-project");
+    expect(titles()).toEqual([]);
+    const status = el.querySelector(".automation-form [role=status]")!;
+    expect(status.textContent).toContain(t("automation.form.target.searchCount", { matches: 0, selected: 1 }));
+    expect(status.textContent).toContain(t("automation.form.target.hiddenSelected", { n: 1 }));
+
+    search.focus();
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    act(() => { search.dispatchEvent(enter); });
+    expect(enter.defaultPrevented).toBe(true);
+    act(() => { search.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+    expect(search.value).toBe("");
+    expect(document.activeElement).toBe(search);
+    expect(titles()).toEqual(["claude", "zsh-b"]);
+    expect(useWorkbenchStore.getState().page).toBe("automation");
+    expect(client.automationCreate).not.toHaveBeenCalled();
+  });
+
+  it("검색 결과 일괄 선택은 해당 탭의 일치 항목만 추가하고 결과 밖의 기존 선택을 함께 저장한다", async () => {
+    let nextSplit = 0;
+    const root = gridLayout(["a", "b", "c"].map(id => makeLeaf(id, `view-${id}`)), () => `split-${++nextSplit}`);
+    useWorkbenchStore.setState({
+      tabs: [
+        { kind: "terminal", id: "work", title: "work", root },
+        { kind: "terminal", id: "other", title: "other", root: makeLeaf("d", "view-d") },
+      ],
+      panes: { a: pane("a", { title: "build-1" }), b: pane("b", { title: "build-2" }), c: pane("c"), d: pane("d") },
+      automationLeafId: "d",
+    });
+    const client = fakeClient();
+    const el = await render(client);
+    const search = el.querySelector<HTMLInputElement>('input[type="search"]')!;
+    setValue(search, "build");
+    await click(buttonByText(el, t("automation.form.target.selectMatches")));
+    expect(el.querySelector(".automation-form [role=status]")?.textContent)
+      .toContain(t("automation.form.target.searchCount", { matches: 2, selected: 3 }));
+    await click(buttonByText(el, t("automation.form.target.clearSearch")));
+    const boxes = [...el.querySelectorAll<HTMLInputElement>(".automation-picker-item input")];
+    expect(boxes.map(box => box.checked)).toEqual([true, true, false, true]);
+    setValue(search, "build");
+    await click(buttonByText(el, t("automation.form.preset.continue")));
+    await click(el.querySelector('button[type="submit"]'));
+    expect(client.automationCreate.mock.calls[0][0].spec.target).toEqual({
+      kind: "sessions", session_ids: ["sess-d", "sess-a", "sess-b"],
+    });
+    expect(search.value).toBe("");
   });
 
   it("반복 규칙을 연속 제출하면 한 번만 요청하고, 명시적으로 거절된 뒤에는 다시 제출할 수 있다", async () => {
@@ -471,10 +536,10 @@ describe("AutomationPage", () => {
 
     // 다른 탭을 보고 있던 상태에서 누르면 그 터미널이 있는 탭으로 가고, 창에 초점을 준다.
     const tabs = useWorkbenchStore.getState().tabs;
-    useWorkbenchStore.setState({
+    act(() => useWorkbenchStore.setState({
       tabs: [...tabs, { kind: "terminal", id: "tab-2", title: "other", root: { kind: "leaf", id: "c", session_id: null, view_id: "view-c" } }],
       activeTabId: "tab-2",
-    });
+    }));
     await click(jump);
     const state = useWorkbenchStore.getState();
     expect(state.page).toBe("terminal");
@@ -933,6 +998,11 @@ describe("AutomationPage", () => {
     expect([...el.querySelectorAll<HTMLInputElement>(".automation-picker-item input")].map((box) => box.checked))
       .toEqual([false, true]);
 
+    // 이미 예약된 터미널만 보이도록 검색해도 재시도는 실패한 대상에만 간다.
+    setValue(el.querySelector('input[type="search"]'), "claude");
+    expect(el.querySelector(".automation-form [role=status]")?.textContent)
+      .toContain(t("automation.form.target.hiddenSelected", { n: 1 }));
+    expect(submit?.textContent).toBe(t("automation.once.retry"));
     act(() => {
       const { tabs, panes } = useWorkbenchStore.getState();
       useWorkbenchStore.setState({
@@ -1178,6 +1248,106 @@ describe("AutomationPage", () => {
     expect(controller.reserveHandoff).toHaveBeenCalledWith(
       expect.objectContaining({ sessionId: "sess-a", agent: "claude" }), codex, expect.any(String), false, "r-1",
     );
+  });
+
+  it("한도 전환은 4번 묶음에 모여 있고, 모델 기본값은 펼쳐 고르면 바로 저장되며 Enter로 규칙을 만들지 않는다", async () => {
+    usePreferences.setState({ handoffModels: {} });
+    const client = fakeClient(undefined, { base_url: "http://localhost/v1", model: "local", has_key: false });
+    vi.spyOn(handoff, "handoffCandidates").mockResolvedValue([]);
+    const controller = { handoffRules: vi.fn().mockResolvedValue([]), reserveHandoff: vi.fn().mockResolvedValue([]) };
+    const el = await render(client, controller);
+    const select = el.querySelector<HTMLSelectElement>("#automation-handoff")!;
+    const section = select.closest("fieldset")!;
+    expect(section.querySelector("legend")?.textContent).toContain(t("automation.handoff.onLimit"));
+    // AI가 쓰지 않는 규칙은 고를 수 없고 까닭을 보인다.
+    expect(select.disabled).toBe(true);
+    expect(section.textContent).toContain(t("automation.handoff.needsAi"));
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+    expect(select.disabled).toBe(false);
+    expect(section.textContent).not.toContain(t("automation.handoff.needsAi"));
+
+    // 모델 칸은 펼칠 때 그린다(칸마다 설치된 CLI를 조회한다).
+    const models = section.querySelector<HTMLDetailsElement>(".handoff-model-settings")!;
+    expect(models.querySelector("summary")?.textContent).toBe(t("automation.handoff.models"));
+    expect(models.querySelector("fieldset")).toBeNull();
+    act(() => {
+      models.open = true;
+      models.dispatchEvent(new Event("toggle"));
+    });
+    await flush();
+    const [codex, claude] = models.querySelectorAll("fieldset");
+    const choose = (target: HTMLSelectElement, value: string) => act(() => {
+      target.value = value;
+      target.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    // Claude Code는 /model 목록 그대로(기본값 Opus 5.5가 맨 앞) 고르고, 목록에 없는 Codex 모델은 직접 입력한다.
+    const claudeOptions = [...claude.querySelectorAll("select")[0].options];
+    expect(claudeOptions.map(option => option.value)).toEqual(["", "claude-opus-5-5", "claude-fable-5-1", "claude-haiku-4-5-20251001",
+      "claude-sonnet-5", "claude-opus-5", "claude-fable-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6", "<typed>"]);
+    expect(claudeOptions.slice(1, -1).map(option => option.textContent)).toEqual(["Opus 5.5", "Fable 5.1", "Haiku 4.5", "Sonnet 5",
+      "Opus 5", "Fable 5", "Opus 4.8", "Opus 4.7", "Opus 4.6", "Sonnet 4.6"]);
+    choose(claude.querySelectorAll("select")[0], "claude-opus-5-5");
+    expect(usePreferences.getState().handoffModels.claude).toEqual({ model: "claude-opus-5-5", effort: "" });
+    const [codexModelPick, codexEffort] = codex.querySelectorAll("select");
+    // GPT는 고정 목록이고, 추론 강도는 모델마다 Codex가 받는 것만 보인다.
+    expect([...codexModelPick.options].map(option => option.value))
+      .toEqual(["", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-luna", "<typed>"]);
+    const efforts = () => [...codexEffort.options].map(option => option.value);
+    choose(codexModelPick, "gpt-6-luna");
+    expect(efforts()).toEqual(["", "low", "medium", "high", "xhigh", "max", "<typed>"]);
+    choose(codexModelPick, "gpt-6.2-sol");
+    expect(efforts()).toEqual(["", "low", "medium", "high", "xhigh", "max", "ultra", "<typed>"]);
+    expect(codex.querySelector("input")).toBeNull();
+    choose(codexModelPick, "<typed>");
+    const codexModel = codex.querySelector("input")!;
+    setValue(codexModel, "example-codex");
+    choose(codexEffort, "high");
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    act(() => { codexModel.dispatchEvent(enter); });
+    expect(enter.defaultPrevented).toBe(true);
+    expect(usePreferences.getState().handoffModels).toEqual({
+      claude: { model: "claude-opus-5-5", effort: "" }, codex: { model: "example-codex", effort: "high" },
+    });
+    expect(client.automationCreate).not.toHaveBeenCalled();
+    act(() => usePreferences.setState({ handoffModels: {} }));
+  });
+
+  it("규칙을 고칠 때 걸린 예약을 보이고, 저장하면 예약이 없는 터미널만 새로 예약한다", async () => {
+    const aiRule = rule({ spec: { ...rule().spec, writer: { goal: "Finish the parser" }, text: "" } });
+    const client = fakeClient({ rules: [aiRule], history: [] }, { base_url: "http://localhost/v1", model: "local", has_key: false });
+    useWorkbenchStore.setState(({ panes }) => ({ panes: { ...panes, a: { ...panes.a, cwd: "/work" } } }));
+    const armed: HandoffRule = { automation_rule_id: aiRule.rule_id, source_id: "sess-a", request_id: "q-1", provider: "codex", status: "armed" };
+    useHandoffRules.setState({ rules: { "sess-a": armed } });
+    vi.spyOn(handoff, "handoffCandidates").mockResolvedValue([]);
+    const controller = { handoffRules: vi.fn().mockResolvedValue([armed]), reserveHandoff: vi.fn().mockResolvedValue([]) };
+    const el = await render(client, controller);
+    await click(buttonByText(el, t("automation.list.edit")));
+    await flush();
+    const select = el.querySelector<HTMLSelectElement>("#automation-handoff")!;
+    const section = select.closest("fieldset")!;
+    expect(select.disabled).toBe(false);
+    expect(section.textContent).toContain(t("automation.handoff.current", { list: "claude → Codex" }));
+    act(() => {
+      select.value = "auto";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await click(el.querySelector('button[type="submit"]'));
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(controller.handoffRules).toHaveBeenCalledWith({ action: "list" });
+    expect(controller.reserveHandoff).not.toHaveBeenCalled();
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.form.saved"));
+    act(() => useHandoffRules.setState({ rules: {} }));
+  });
+
+  it("멈춘 규칙을 고칠 때는 한도 전환을 고를 수 없다고 알린다", async () => {
+    const paused = rule({ status: "paused", spec: { ...rule().spec, writer: { goal: "Finish the parser" }, text: "" } });
+    const client = fakeClient({ rules: [paused], history: [] }, { base_url: "http://localhost/v1", model: "local", has_key: false });
+    const controller = { handoffRules: vi.fn().mockResolvedValue([]), reserveHandoff: vi.fn().mockResolvedValue([]) };
+    const el = await render(client, controller);
+    await click(buttonByText(el, t("automation.list.edit")));
+    const select = el.querySelector<HTMLSelectElement>("#automation-handoff")!;
+    expect(select.disabled).toBe(true);
+    expect(select.closest("fieldset")!.textContent).toContain(t("automation.handoff.needsActive"));
   });
 
   it("무제한 AI 규칙은 기본 횟수를 빼고 사용자가 지정한 중단 조건을 저장한다", async () => {

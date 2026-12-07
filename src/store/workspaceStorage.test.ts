@@ -132,6 +132,37 @@ describe("saved workspace", () => {
     const edited: SavedWorkspace = { ...plain, tabs: plain.tabs.map((tab) => ({ ...tab, titleEdited: true })) };
     expect(decodeWorkspace(encodeWorkspace(edited))!.tabs[0]).toMatchObject({ title: "My project", titleEdited: true });
   });
+  it.each([1, 2])("restores a v%i workspace with long terminal titles, including its sessions and focus", (version) => {
+    const state = workspace();
+    const tabTitle = "프로젝트 작업 기록 ".repeat(500).trimEnd();
+    const paneTitle = "개발 환경 ".repeat(900).trimEnd();
+    const tab = state.tabs[0];
+    if (tab.kind !== "terminal") throw new Error("expected terminal fixture");
+    state.tabs[0] = { ...tab, title: tabTitle, titleEdited: true };
+    state.panes.a = { ...state.panes.a, title: paneTitle };
+    if (version === 1) {
+      stubLocalStorage({ [WORKSPACE_STORAGE_KEY]: v1JsonFor(state) });
+    } else {
+      stubLocalStorage();
+      saveWorkspace(state);
+    }
+
+    const restored = readWorkspace();
+    expect(restored?.activeTabId).toBe("tab");
+    expect(restored?.focusedLeafId).toBe("b");
+    expect(restored?.tabs[0]).toMatchObject({ kind: "terminal", title: tabTitle, root: tab.root });
+    if (version === 2) expect(restored?.tabs[0]).toHaveProperty("titleEdited", true);
+    expect(restored?.panes.a).toMatchObject({ title: paneTitle, sessionId: "session-a" });
+    expect(restored?.panes.b.sessionId).toBe("session-b");
+  });
+
+  it("retains the identifier length limit in both workspace formats", () => {
+    const state = workspace();
+    state.panes.a.viewId = "v".repeat(4097);
+    expect(decodeWorkspaceV1(v1JsonFor(state))).toBeNull();
+    expect(decodeWorkspace(encodeWorkspace(state))?.tabs).toEqual([]);
+  });
+
   it("prunes failed launches and collapses their split instead of restoring a new launch", () => {
     const before = workspace();
     before.panes.a.sessionId = null;

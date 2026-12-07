@@ -98,7 +98,7 @@ pub fn remove_managed(settings: &mut Value) -> usize {
     hooks_json::remove_managed(settings, &spec())
 }
 
-/// 우리가 넣은 엔트리 수 세기(관리 이벤트 전체 합산).
+/// Codex 관리 훅이 등록된 이벤트 수.
 pub fn count_managed(settings: &Value) -> usize {
     hooks_json::count_managed(settings, &spec())
 }
@@ -350,6 +350,37 @@ mod tests {
         }
         assert_eq!(remove_managed(&mut settings), EXPECTED_ENTRIES);
         assert!(settings.get("hooks").is_none());
+    }
+
+    #[test]
+    fn duplicate_start_hooks_do_not_hide_missing_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hooks.json");
+        let command = "iyagi-termd hook --agent codex";
+        let managed = json!({"hooks": [{"type": "command", "command": command, "timeout": 10}]});
+        let user_stop = json!({"hooks": [{"type": "command", "command": "echo finished"}]});
+        let settings = json!({"hooks": {
+            "SessionStart": vec![managed.clone(); EXPECTED_ENTRIES],
+            "Stop": [user_stop]
+        }});
+        let original = serde_json::to_string(&settings).unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        let partial = status(&path, command).unwrap();
+        assert_eq!(partial.managed_entries, 1);
+        let preview: Value = serde_json::from_str(&partial.proposed.unwrap()).unwrap();
+        assert_eq!(
+            preview["hooks"]["SessionStart"],
+            settings["hooks"]["SessionStart"]
+        );
+        assert_eq!(preview["hooks"]["Stop"], json!([user_stop, managed]));
+        assert_eq!(preview["hooks"]["SessionEnd"], json!([managed]));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let complete = apply(&path, command).unwrap();
+        assert_eq!(complete.managed_entries, EXPECTED_ENTRIES);
+        assert!(complete.proposed.is_none());
+        assert_eq!(hooks_json::read_settings(&path).unwrap(), Some(preview));
     }
 
     #[test]

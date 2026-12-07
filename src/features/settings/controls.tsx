@@ -87,6 +87,8 @@ export function SettingSelect<T extends string>(props: {
 export function SettingToggle(props: {
   id: string;
   checked: boolean;
+  disabled?: boolean;
+  describedBy?: string;
   onChange: (checked: boolean) => void;
   /** 켬/끔 옆에 붙는 짧은 상태 문구. */
   stateLabel: string;
@@ -97,6 +99,8 @@ export function SettingToggle(props: {
         id={props.id}
         type="checkbox"
         checked={props.checked}
+        disabled={props.disabled}
+        aria-describedby={props.describedBy}
         onChange={(event) => props.onChange(event.target.checked)}
       />
       <span className="setting-toggle-state">{props.stateLabel}</span>

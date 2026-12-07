@@ -1030,7 +1030,15 @@ mod tests {
 
     #[test]
     fn opencode_handoff_argv_reports_selected_model_and_variant() {
-        let argv = args(&["run", "--interactive", "--model", "openai/demo", "--variant", "high", "instructions"]);
+        let argv = args(&[
+            "run",
+            "--interactive",
+            "--model",
+            "openai/demo",
+            "--variant",
+            "high",
+            "instructions",
+        ]);
         let selected = launch_model("opencode", &argv).observation;
         assert_eq!(selected.model.as_deref(), Some("openai/demo"));
         assert_eq!(selected.effort.as_deref(), Some("high"));
@@ -1431,8 +1439,13 @@ model = "not-a-codex-model"
         let plain = launch_model("codex", &args(&["codex", "--", "-m", "ignored"]));
         assert_eq!(plain, LaunchModel::default());
         assert_eq!(
-            launch_model("opencode", &args(&["opencode", "--model", "openai/example"]))
-                .observation.model.as_deref(),
+            launch_model(
+                "opencode",
+                &args(&["opencode", "--model", "openai/example"])
+            )
+            .observation
+            .model
+            .as_deref(),
             Some("openai/example")
         );
         assert_eq!(

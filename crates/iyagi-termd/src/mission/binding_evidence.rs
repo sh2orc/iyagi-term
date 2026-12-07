@@ -707,7 +707,7 @@ cat > /dev/null
         std::fs::write(
             &program,
             "#!/bin/sh\ntouch \"$0.listed\"\n\
-             printf 'openai/gpt-6-astra\\nopencode/gpt-6-astra\\n'\n",
+             printf 'openai/gpt-6-astra\\nopenrouter/gpt-6-astra\\nopenrouter/anthropic/claude-sonnet-5.5\\n'\n",
         )
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -730,13 +730,13 @@ cat > /dev/null
         let listed: Vec<String> = list_models(&ModelListRequest {
             runtime: RuntimeKind::Opencode,
             program: program.to_str().unwrap(),
-            provider_id: Some("opencode"),
+            provider_id: Some("openrouter"),
             env: &env,
         })
         .into_iter()
         .map(|model| model.id)
         .collect();
-        assert_eq!(listed, ["gpt-6-astra"]);
+        assert_eq!(listed, ["gpt-6-astra", "anthropic/claude-sonnet-5.5"]);
         assert!(program.with_extension("listed").exists());
     }
 

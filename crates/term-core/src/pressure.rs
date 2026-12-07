@@ -188,8 +188,8 @@ impl<C: Clock> PressureTracker<C> {
     ///   warn) held for `recovery_sustain_ms` of monotonic time.
     /// * CRITICAL steps down to WARNING when the raw sample has stayed out of
     ///   CRITICAL for the same window (NORMAL wins when both complete).
-    /// * `None` (unknown/unavailable measurement) holds the current level but
-    ///   breaks the recovery stretches: sustained goodness must be observed.
+    /// * `None` (unknown/unavailable measurement) holds the current level and
+    ///   breaks both the worsening streak and the recovery stretches.
     pub fn update_with_kernel(
         &mut self,
         total_bytes: u64,
@@ -206,6 +206,8 @@ impl<C: Clock> PressureTracker<C> {
             return self.level;
         }
         let Some(available) = available_bytes else {
+            self.pending_worse = None;
+            self.worse_streak = 0;
             self.recovery_since_ms = None;
             self.critical_exit_since_ms = None;
             return self.level;
@@ -383,16 +385,14 @@ impl<C: Clock> CpuPressureTracker<C> {
     ///   (the pending level is the worst seen in the streak).
     /// * Any non-worse sample clears the worsening streak.
     /// * Recovery to NORMAL needs `used/cpus <= recovery_used_percent` held
-    ///   for `recovery_sustain_ms` of monotonic time. Like the memory
-    ///   tracker there is no intermediate CRITICAL→WARNING path.
-    /// * `None`/unmeasurable holds the current level and breaks the
-    ///   recovery stretch — relief must never be decided on a guess.
+    ///   for `recovery_sustain_ms` of monotonic time.
+    /// * Missing or unmeasurable CPU holds the current level and breaks
+    ///   both the worsening streak and the recovery stretch.
     pub fn update(&mut self, used_cores: Option<f64>, logical_cpus: u32) -> PressureLevel {
-        let Some(used) = used_cores else {
-            self.recovery_since_ms = None;
-            return self.level;
-        };
-        let Some(raw) = self.config.classify(used, logical_cpus) else {
+        let classification = used_cores.and_then(|used| self.config.classify(used, logical_cpus));
+        let (Some(used), Some(raw)) = (used_cores, classification) else {
+            self.pending_worse = None;
+            self.worse_streak = 0;
             self.recovery_since_ms = None;
             return self.level;
         };
@@ -754,6 +754,16 @@ mod tests {
     }
 
     #[test]
+    fn missing_measurement_breaks_the_worsening_streak() {
+        let (mut t, _) = tracker();
+        let warning = Some(7 * GIB / 4);
+        assert_eq!(t.update(T16, Some(GIB / 2)), PressureLevel::Normal);
+        assert_eq!(t.update(T16, None), PressureLevel::Normal);
+        assert_eq!(t.update(T16, warning), PressureLevel::Normal);
+        assert_eq!(t.update(T16, warning), PressureLevel::Warning);
+    }
+
+    #[test]
     fn force_critical_is_immediate_and_holds_until_recovery() {
         let (mut t, clock) = tracker();
         t.force_critical();
@@ -932,5 +942,16 @@ mod cpu_tests {
             assert_eq!(t.update(Some(99.0), 0), PressureLevel::Normal);
         }
         assert_eq!(t.level(), PressureLevel::Normal);
+    }
+
+    #[test]
+    fn missing_measurement_breaks_the_worsening_streak() {
+        for (used, cpus) in [(None, CPUS), (Some(f64::NAN), CPUS), (Some(7.9), 0)] {
+            let (mut t, _) = tracker();
+            assert_eq!(t.update(Some(7.9), CPUS), PressureLevel::Normal);
+            assert_eq!(t.update(used, cpus), PressureLevel::Normal);
+            assert_eq!(t.update(Some(7.0), CPUS), PressureLevel::Normal);
+            assert_eq!(t.update(Some(7.0), CPUS), PressureLevel::Warning);
+        }
     }
 }

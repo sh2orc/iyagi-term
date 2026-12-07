@@ -48,6 +48,7 @@ import {
   replaceLeaf,
   split,
   swapLeaves,
+  withRatio,
   type PaneEdge,
   type SplitNode,
 } from "../features/terminal/splitTree";
@@ -182,6 +183,7 @@ export type ModalState =
   /** 앱 종료 확인 — `sessions`는 살아 있는 터미널(작업) 수. */
   | { kind: "quit"; sessions: number }
   | { kind: "about"; version: string }
+  | { kind: "memory-diagnostics"; report: string }
   | { kind: "palette" }
   | { kind: "search" }
   | { kind: "handoff"; automationRuleId?: string; source: import("../features/terminal/handoff").HandoffSource }
@@ -701,11 +703,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   setRatio: (tabId, splitId, ratio) =>
-    set((s) => ({
-      tabs: s.tabs.map((t) =>
-        t.id === tabId && t.kind === "terminal" && t.root ? { ...t, root: withRatioMut(t.root, splitId, ratio) } : t,
-      ),
-    })),
+    set((s) => {
+      const tab = s.tabs.find((t) => t.id === tabId);
+      if (tab?.kind !== "terminal" || !tab.root) return s;
+      const root = withRatio(tab.root, splitId, Math.min(1, Math.max(0, ratio)));
+      if (root === tab.root) return s;
+      return { tabs: s.tabs.map((t) => t === tab ? { ...tab, root } : t) };
+    }),
 
   balanceRatios: (tabId, splitId) =>
     set((s) => {
@@ -1163,8 +1167,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set((s) => {
       const idx = s.workloads.findIndex((w) => w.workload_id === workload.workload_id);
       const workloads = [...s.workloads];
-      if (idx >= 0) workloads[idx] = workload;
-      else workloads.push(workload);
+      if (idx < 0) {
+        workloads.push(workload);
+      } else if (isFinishedWorkload(workload.state) && !isFinishedWorkload(workloads[idx].state)) {
+        workloads.splice(idx, 1);
+        workloads.push(workload);
+      } else {
+        workloads[idx] = workload;
+      }
       const retained = pruneFinishedWorkloads(workloads, s.panes);
       // 감지된 에이전트는 에이전트가 끝나 요약에서 사라지기 전에 기억해 둔다.
       const workloadMemory = forgetDroppedWorkloads(
@@ -1504,7 +1514,7 @@ export function pruneFinishedWorkloads(
   }
   let drop = finished - FINISHED_WORKLOADS_RETAINED;
   if (drop <= 0) return workloads;
-  // 배열 순서 = 삽입 순서 → 앞쪽이 오래된 것이다.
+  // 종료 항목은 완료 순서라 앞쪽부터 비운다.
   return workloads.filter((workload) => {
     if (drop > 0 && isFinishedWorkload(workload.state) && !referenced.has(workload.workload_id)) {
       drop -= 1;
@@ -1524,16 +1534,6 @@ function patchLeafIn(
     ...node,
     first: patchLeafIn(node.first, leafId, patch),
     second: patchLeafIn(node.second, leafId, patch),
-  };
-}
-
-function withRatioMut(node: SplitNode, splitId: string, ratio: number): SplitNode {
-  if (node.kind === "leaf") return node;
-  return {
-    ...node,
-    ratio: node.id === splitId ? Math.min(1, Math.max(0, ratio)) : node.ratio,
-    first: withRatioMut(node.first, splitId, ratio),
-    second: withRatioMut(node.second, splitId, ratio),
   };
 }
 

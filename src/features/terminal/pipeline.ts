@@ -1284,7 +1284,9 @@ export class SessionPipeline {
     if (!this.input.fitsNow(data)) {
       void this.input
         .enqueueLarge(data)
-        .then(() => this.callbacks.onLocalInput?.(data))
+        .then((accepted) => {
+          if (accepted) this.callbacks.onLocalInput?.(data);
+        })
         .catch((error) => this.callbacks.onInputError?.(error as Error));
       return;
     }
@@ -1327,8 +1329,7 @@ export class SessionPipeline {
     this.screen.inputSent();
     try {
       // 괄호 여부는 지금(보내는 순간)의 터미널 모드로 정한다 — 모아 뒀다면 live가 된 뒤다.
-      await this.input.enqueueLarge(options.bracketed?.() ? bracketedPaste(data) : data);
-      return true;
+      return await this.input.enqueueLarge(options.bracketed?.() ? bracketedPaste(data) : data);
     } catch (error) {
       this.callbacks.onInputError?.(error as Error);
       return false;
@@ -1493,6 +1494,8 @@ export class InputQueue {
   private disposed = false;
   private overflowed = false;
   private capacityWaiters: Array<() => void> = [];
+  /** 큐를 폐기하면 이전 용량 대기자도 남은 입력을 중단한다. */
+  private discardCount = 0;
   /** 예산 재시도 예약 — 해제(dispose)하거나 다음 drain이 대신 흘리면 끊는다. */
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1542,20 +1545,23 @@ export class InputQueue {
    * 대용량 입력(붙여넣기). 큐가 가득 차면 드레인이 진행될 때까지 기다렸다
    * 다음 청크를 넣는다 — 상한 위반 없이 1 MiB까지 순서대로 흘려보낸다.
    */
-  async enqueueLarge(text: string): Promise<void> {
-    if (this.disposed) return;
+  async enqueueLarge(text: string): Promise<boolean> {
+    if (this.disposed) return false;
+    const discardCount = this.discardCount;
     const bytes = new TextEncoder().encode(text);
     let offset = 0;
-    while (offset < bytes.length && !this.disposed) {
+    while (!this.disposed && this.discardCount === discardCount) {
+      if (offset === bytes.length) return true;
       const slice = bytes.subarray(offset, Math.min(offset + INPUT_CHUNK_BYTES, bytes.length));
-      while (!this.canFit(slice.length) && !this.disposed) {
+      if (!this.canFit(slice.length)) {
         await this.waitForCapacity();
+        continue;
       }
-      if (this.disposed) return;
       this.pushChunk(slice);
       offset += slice.length;
       void this.drain();
     }
+    return false;
   }
 
   private canFit(len: number): boolean {
@@ -1620,6 +1626,7 @@ export class InputQueue {
             return;
           }
           // 그 외 실패는 자동 재전송 금지: 남은 입력을 버리고 폐기한다.
+          this.discardCount++;
           this.chunks = [];
           this.queuedBytes = 0;
           this.reservedBytes = 0;

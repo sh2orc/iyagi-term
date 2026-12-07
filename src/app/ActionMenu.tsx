@@ -64,7 +64,7 @@ function enabledItems(root: HTMLElement | null): HTMLButtonElement[] {
 }
 
 /** 키보드로 옮겨 다닐 수 있는 항목 index(비활성은 이동·선택에서 빠진다) — 보이는 순서. */
-export function navigableMenuIndexes(items: readonly ActionMenuItem[]): number[] {
+export function navigableMenuIndexes<T extends Pick<ActionMenuItem, "label" | "disabled">>(items: readonly T[]): number[] {
   const indexes: number[] = [];
   for (let index = 0; index < items.length; index += 1) {
     if (!items[index].disabled) indexes.push(index);

@@ -30,6 +30,7 @@ import {
   searchGroups,
   searchItems,
   type SettingsGroupId,
+  type SettingsItemDef,
 } from "../features/settings/schema";
 import { SETTINGS_RESET_KEYS, usePreferences } from "../store/preferences";
 import { useShellProfileStore } from "../stores/shellProfileStore";
@@ -63,7 +64,7 @@ export function SettingsPage({ client, platform }: { client: DaemonClient; platf
     (first) => ({ group: first, visited: [first] }),
   );
   const [query, setQuery] = useState("");
-  const [highlight, setHighlight] = useState<string | null>(null);
+  const [highlight, setHighlight] = useState<{ id: string } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [loadError, setLoadError] = useState(false);
@@ -72,12 +73,20 @@ export function SettingsPage({ client, platform }: { client: DaemonClient; platf
   const probe = getManagedRunDeps()?.probe ?? null;
   const returnToTerminal = () => useWorkbenchStore.getState().setPage("terminal");
 
-  // t는 매 렌더 새 클로저다 — 실제 입력은 질의와 언어뿐이라 그 둘로 기억한다.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   const hasLoginAgent = platform === "darwin" && !!client.loginAgent;
-  const visibleGroups = useMemo(() => searchGroups(query, t, item => item.id !== "loginAgent" || hasLoginAgent), [query, language, hasLoginAgent]);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const matchedItems = useMemo(() => searchItems(query, t, item => item.id !== "loginAgent" || hasLoginAgent), [query, language, hasLoginAgent]);
+  const hasDaemonRestart = !!client.restartDaemon;
+  const { visibleGroups, matchedItems } = useMemo(() => {
+    const available = (item: SettingsItemDef) =>
+      (item.id !== "loginAgent" || hasLoginAgent) && (item.id !== "daemonRestart" || hasDaemonRestart);
+    return { visibleGroups: searchGroups(query, t, available), matchedItems: searchItems(query, t, available) };
+    // t는 렌더마다 만들어지지만 같은 언어에서는 같은 번역을 돌려준다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query, language, hasLoginAgent, hasDaemonRestart]);
+
+  const openResult = (item: SettingsItemDef) => {
+    setGroup(item.group);
+    setHighlight({ id: item.id });
+  };
 
   // 검색으로 현재 그룹이 목록에서 빠지면 첫 결과로 옮겨 준다(빈 화면 방지).
   useEffect(() => {
@@ -89,20 +98,26 @@ export function SettingsPage({ client, platform }: { client: DaemonClient; platf
 
   useEffect(() => { contentRef.current?.scrollTo(0, 0); }, [group]);
 
-  // 검색 결과를 고르면 그 행으로 스크롤하고 잠깐 강조한다. 강조 클래스는
-  // 직접 붙였다 뗀다 — 행의 className은 정적이라 React와 다투지 않는다.
+  // 선택한 결과가 마운트된 뒤 연결된 컨트롤에 초점을 준다. 읽기용 카드나
+  // 비활성 설정은 제목에서부터 읽고 Tab으로 다음 조작에 갈 수 있게 한다.
   useEffect(() => {
     if (highlight === null) return;
-    const row = contentRef.current?.querySelector(`[data-setting-id="${highlight}"]`);
+    const row = contentRef.current?.querySelector<HTMLElement>(`.settings-panel:not([hidden]) [data-setting-id="${highlight.id}"]`);
     if (!row) return;
-    row.scrollIntoView?.({ block: "center" });
+    const label = row.querySelector<HTMLLabelElement>(".setting-label");
+    const control = label?.control;
+    const target = control && !control.matches(":disabled") ? control
+      : label ?? row.querySelector<HTMLElement>("h2, h3, summary") ?? row;
+    if (target !== control && !target.matches("summary")) target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView?.({ block: "center" });
     row.classList.add("setting-row-highlight");
     const timer = setTimeout(() => setHighlight(null), 1600);
     return () => {
       clearTimeout(timer);
       row.classList.remove("setting-row-highlight");
     };
-  }, [highlight, group]);
+  }, [highlight]);
 
   useEffect(() => {
     headingRef.current?.focus();
@@ -144,6 +159,13 @@ export function SettingsPage({ client, platform }: { client: DaemonClient; platf
             placeholder={t("settings.searchPlaceholder")}
             aria-label={t("settings.search")}
             onChange={(event) => setQuery(event.target.value)}
+            aria-keyshortcuts={matchedItems.length === 1 ? "Enter" : undefined}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" || matchedItems.length !== 1 ||
+                  event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              event.preventDefault();
+              openResult(matchedItems[0]);
+            }}
           />
           {visibleGroups.map(entry => (
             <button
@@ -165,7 +187,7 @@ export function SettingsPage({ client, platform }: { client: DaemonClient; platf
                   <li key={entry.id}>
                     <button
                       type="button"
-                      onClick={() => { setGroup(entry.group); setHighlight(entry.id); }}
+                      onClick={() => openResult(entry)}
                     >
                       <span>{t(entry.labelKey)}</span>
                       <small>{t(groupById(entry.group).titleKey)}</small>

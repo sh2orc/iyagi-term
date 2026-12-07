@@ -3,6 +3,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act } from "react";
 import { ResultReview, type ResultReviewProps } from "./ResultReview";
 import {
   click,
@@ -299,7 +300,7 @@ describe("불확실 실행 확인", () => {
     );
     expect(button().disabled).toBe(true);
 
-    useMissionStore.setState((state) => ({ runs: { ...state.runs, [run.id]: { ...run, reconciliation_ref: run.context_ref } } }));
+    act(() => seedStore({ runs: [{ ...run, reconciliation_ref: run.context_ref }] }));
     await flushAsync();
     expect(q(ui.container, "reconciled-unended")).toBeNull();
     click(input());
@@ -307,9 +308,8 @@ describe("불확실 실행 확인", () => {
     expect(input().checked).toBe(true);
     expect(button().disabled).toBe(false);
 
-    useMissionStore.setState((state) => ({
-      runs: { ...state.runs, [run.id]: { ...run, reconciliation_ref: { ...run.context_ref, sha256: "b".repeat(64) } } },
-    }));
+    const changedEvidence = { ...run.context_ref, sha256: "b".repeat(64) };
+    act(() => seedStore({ runs: [{ ...run, reconciliation_ref: changedEvidence }] }));
     await flushAsync();
     expect(input().checked).toBe(false);
     expect(button().disabled).toBe(true);
@@ -317,7 +317,7 @@ describe("불확실 실행 확인", () => {
     click(input());
     await flushAsync();
     const next = fakeCandidate(mission.id);
-    useMissionStore.setState((state) => ({ candidates: { ...state.candidates, [next.id]: next } }));
+    act(() => seedStore({ candidates: [next] }));
     ui.rerender(<ResultReview mission={{ ...mission, candidate_id: next.id }} onRefresh={() => undefined} />);
     await flushAsync();
     expect(input().checked).toBe(false);
@@ -537,6 +537,42 @@ describe("받아들이지 않을 때", () => {
 });
 
 describe("변경·검증 내용", () => {
+  it.each(["ko", "en"] as const)("%s 전체 변경 파일에서 유형을 고르고 그 유형 안에서 더 펼칠 수 있다", async language => {
+    useI18nStore.setState({ language });
+    const client = installMockClient();
+    const { mission, candidate } = stage();
+    const modified = Array.from({ length: 23 }, (_, n) => ({ path: `src/file-${n}.ts`, change: "modified" }));
+    const deleted = Array.from({ length: 21 }, (_, n) => ({ path: `old/file-${n}.ts`, change: "deleted" }));
+    const entries = [...modified, ...deleted, { path: "docs/new-name.md", change: "renamed" }];
+    const manifestRef = await uploadMockText(client, JSON.stringify({ entries }));
+    seedStore({ candidates: [{ ...candidate, manifest_ref: manifestRef }] });
+    const ui = render(mission);
+    try {
+      await flushAsync();
+      const section = q(ui.container, "result-diff-summary")!.closest("section")!;
+      const filter = section.querySelector(`[role="group"][aria-label="${t("missions.result.changeType")}"]`)!;
+      const option = (text: string) => [...filter.querySelectorAll("button")].find(button => button.textContent === text)!;
+      const paths = () => [...section.querySelectorAll(".result-review-path")].map(el => el.textContent);
+      const more = () => section.querySelector<HTMLButtonElement>(".result-review-files + button");
+      expect(paths()).toEqual(modified.slice(0, 20).map(file => file.path));
+      const deletedOption = option(`${t("missions.result.changeDeleted")} (21)`);
+      click(deletedOption);
+      expect(deletedOption.getAttribute("aria-pressed")).toBe("true");
+      expect(paths()).toEqual(deleted.slice(0, 20).map(file => file.path));
+      expect(more()?.textContent).toBe(t("missions.result.changesMore", { count: 1 }));
+      click(more()!);
+      expect(paths()).toEqual(deleted.map(file => file.path));
+      expect(more()).toBeNull();
+      click(option("renamed (1)"));
+      expect(paths()).toEqual(["docs/new-name.md"]);
+      click(option(`${t("missions.result.allChanges")} (45)`));
+      expect(paths()).toEqual(modified.slice(0, 20).map(file => file.path));
+      expect(deletedOption.getAttribute("aria-pressed")).toBe("false");
+    } finally {
+      ui.unmount();
+    }
+  });
+
   it("변경 파일을 20개씩 더 펼쳐 마지막 파일까지 이름, 변경 유형과 크기를 확인한다", async ({ onTestFinished }) => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     onTestFinished(() => { vi.unstubAllGlobals(); });

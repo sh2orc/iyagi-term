@@ -65,6 +65,8 @@ export interface RegroupGroup {
 
 export interface RegroupPlan {
   groups: RegroupGroup[];
+  /** 적용 직전에 같은 이름 규칙·창 상한으로 미리보기를 다시 계산한다. */
+  options: RegroupOptions;
   /** 하나라도 새로 만들어지는 탭이 있는가(없으면 적용할 것이 없다). */
   changed: boolean;
   tabsBefore: number;
@@ -242,6 +244,7 @@ export function planRegroup(input: RegroupInput, options: RegroupOptions): Regro
 
   return {
     groups,
+    options: { ...options },
     changed: groups.some((g) => g.keepTabId === null || g.relayout || g.renamed),
     tabsBefore: input.tabs.length,
     tabsAfter: groups.length,
@@ -265,6 +268,12 @@ export interface RegroupResult {
  * 계산하거나 조용히 포기한다. 부분 적용은 없다.
  */
 export function applyRegroupPlan(input: RegroupInput, plan: RegroupPlan, makeId: () => string): RegroupResult | null {
+  // 두 groups 모두 planRegroup이 같은 순서로 만든 순수 데이터다. 미리보기에
+  // 표시된 결과가 달라졌으면 새 탭·분할 id를 만들기 전에 중단한다.
+  if (input.tabs.length !== plan.tabsBefore) return null;
+  const current = planRegroup(input, plan.options);
+  if (JSON.stringify(current.groups) !== JSON.stringify(plan.groups)) return null;
+
   const tabById = new Map(input.tabs.map((t) => [t.id, t]));
   const tabs: TabState[] = [];
   for (const group of plan.groups) {

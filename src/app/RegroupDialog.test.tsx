@@ -55,6 +55,7 @@ function pane(leafId: string, title: string, agent?: string): PaneMeta {
 }
 
 const plan: RegroupPlan = {
+  options: { noProjectTitle: "기타" },
   groups: [
     { key: "/work/iyagi", title: "iyagi", leafIds: ["leaf-1", "leaf-2"], fromTabIds: ["tab-1"], keepTabId: "tab-1", relayout: false, renamed: false },
     { key: "/work/api", title: "api", leafIds: ["leaf-3"], fromTabIds: ["tab-1", "tab-2"], keepTabId: null, relayout: false, renamed: false },
@@ -65,6 +66,7 @@ const plan: RegroupPlan = {
 };
 
 const relayoutPlan: RegroupPlan = {
+  options: plan.options,
   groups: [
     { key: "/work/iyagi", title: "iyagi", leafIds: ["leaf-1", "leaf-2"], fromTabIds: ["tab-1"], keepTabId: "tab-1", relayout: true, renamed: false },
   ],
@@ -145,7 +147,7 @@ describe("RegroupDialog preview", () => {
   });
 
   it("바뀔 것이 없으면 미리보기 대신 안내와 닫기만 낸다(방어적 경로)", () => {
-    const html = render({ groups: plan.groups, changed: false, tabsBefore: 2, tabsAfter: 2 });
+    const html = render({ ...plan, changed: false, tabsBefore: 2 });
     expect(html).toContain(t("regroup.noChange"));
     // 적용 버튼(primary)도 목록도 없다 — "다시 묶기"는 제목에만 남는다.
     expect(html).not.toContain('class="primary"');

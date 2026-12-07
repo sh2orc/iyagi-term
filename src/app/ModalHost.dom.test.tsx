@@ -7,6 +7,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionController } from "../features/terminal/sessionController";
+import { usePreferences } from "../store/preferences";
 import { useWorkbenchStore, type ModalState } from "../store/workbenchStore";
 import { ControllerContext } from "./controllerContext";
 import { ModalHost } from "./Modals";
@@ -30,9 +31,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function render(): void {
+function render(controller: Partial<SessionController> = { cancelQuit, quitPending: false }): void {
   act(() => root.render(
-    <ControllerContext.Provider value={{ cancelQuit, quitPending: false } as unknown as SessionController}>
+    <ControllerContext.Provider value={controller as SessionController}>
       <ModalHost platform="darwin" />
     </ControllerContext.Provider>,
   ));
@@ -85,5 +86,23 @@ describe("ModalHost", () => {
     render();
     key(document.activeElement!, { key: "Escape" });
     expect(cancelQuit).toHaveBeenCalledTimes(1);
+  });
+
+  it("다시 묻지 않기를 눌러도 터미널 종료를 처리하는 동안은 기존 설정을 유지한다", async () => {
+    const previous = usePreferences.getState().quitBehavior;
+    usePreferences.getState().setQuitBehavior("ask");
+    let finish!: () => void;
+    const confirmQuit = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    try {
+      useWorkbenchStore.getState().openModal({ kind: "quit", sessions: 1 });
+      render({ confirmQuit });
+      act(() => { host.querySelector<HTMLInputElement>(".quit-remember input")!.click(); });
+      act(() => { host.querySelector<HTMLButtonElement>(".quit-choice-danger")!.click(); });
+      expect(usePreferences.getState().quitBehavior).toBe("ask");
+      expect(confirmQuit).toHaveBeenCalledWith(true, { remember: true });
+    } finally {
+      await act(async () => { finish(); });
+      usePreferences.getState().setQuitBehavior(previous);
+    }
   });
 });

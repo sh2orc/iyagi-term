@@ -66,7 +66,9 @@ pub fn checked_extension(ext: &str) -> Result<&'static str, RpcError> {
 /// base64 → 바이트. 상한은 풀기 전(길이 추정)과 푼 뒤 두 번 본다 — 큰 입력을
 /// 메모리에 펼치고 나서야 거절하지 않게.
 pub fn decode_image(data: &str) -> Result<Vec<u8>, RpcError> {
-    if data.len() / 4 * 3 > MAX_IMAGE_BYTES {
+    // '=' 패딩은 디코딩할 바이트 수에 들어가지 않는다.
+    let padding = usize::from(data.ends_with('=')) + usize::from(data.ends_with("=="));
+    if (data.len() / 4 * 3).saturating_sub(padding) > MAX_IMAGE_BYTES {
         return Err(invalid("image exceeds the paste size limit"));
     }
     let bytes = STANDARD
@@ -257,6 +259,17 @@ mod tests {
     fn rejects_oversize_payload_before_decoding() {
         let oversize = "A".repeat(MAX_IMAGE_BYTES / 3 * 4 + 8);
         assert!(decode_image(&oversize).is_err());
+    }
+
+    #[test]
+    fn handles_padding_at_the_image_size_limit() {
+        let mut encoded = "A".repeat(MAX_IMAGE_BYTES.div_ceil(3) * 4);
+        assert!(decode_image(&encoded).is_err());
+        for padding in ["=", "=="] {
+            encoded.replace_range(encoded.len() - padding.len().., padding);
+            let decoded = decode_image(&encoded).unwrap();
+            assert_eq!(decoded.len(), MAX_IMAGE_BYTES + 1 - padding.len());
+        }
     }
 
     #[test]

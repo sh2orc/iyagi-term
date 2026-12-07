@@ -34,6 +34,7 @@ export const PASTE_IMAGE_MAX_BYTES = 32 * 1024 * 1024;
  */
 export interface PasteImageSource {
   readonly type: string;
+  readonly size?: number;
   arrayBuffer(): Promise<ArrayBuffer>;
 }
 
@@ -71,15 +72,13 @@ export function imageFileOf(data: DataTransfer | null | undefined): File | null 
   return null;
 }
 
-/**
- * 바이트 → base64. `btoa`는 인자 하나씩만 받으므로 32 KiB씩 끊어 넘긴다
- * (한 번에 펼치면 큰 그림에서 호출 스택이 넘친다).
- */
+/** 3바이트의 배수로 나눠 조각마다 인코딩하면 마지막 조각에만 패딩이 붙는다. */
 export function bytesToBase64(bytes: Uint8Array): string {
-  const CHUNK = 0x8000;
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += CHUNK) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + CHUNK));
+  const chunkSize = 24 * 1024;
+  let encoded = "";
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const chunk = bytes.subarray(offset, offset + chunkSize);
+    encoded += btoa(String.fromCharCode(...chunk));
   }
-  return btoa(binary);
+  return encoded;
 }

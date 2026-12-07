@@ -22,6 +22,7 @@ export type NotificationKind =
   | "mission"
   | "schedule"
   | "auto-continue"
+  | "handoff"
   | "automation"
   | "resource";
 

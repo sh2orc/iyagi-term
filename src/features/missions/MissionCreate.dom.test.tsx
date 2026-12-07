@@ -155,6 +155,26 @@ it("읽기 지원만 있는 팀은 쓰기 역할을 안내하고 작업을 생�
 });
 
 describe("MissionCreate 제출 흐름", () => {
+  it("목표 저장에 실패하면 저장소 오류를 알리고 입력한 목표 그대로 다시 제출할 수 있다", async () => {
+    const client = await configuredClient();
+    vi.spyOn(client, "artifactBegin").mockRejectedValueOnce(
+      new RpcClientError("STORAGE_UNAVAILABLE", "upload directory unavailable", true),
+    );
+    const create = vi.spyOn(client, "missionCreate");
+    const ui = renderUi(<MissionCreate onClose={vi.fn()} />);
+    const goal = "검색 결과에 문서 제목을 표시해 주세요.";
+    await fillAndSubmit(ui, goal);
+    expect(query(ui, "mission-error-message").textContent).toBe(t("missions.error.code.storageUnavailable"));
+    expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe(goal);
+    expect(create).not.toHaveBeenCalled();
+
+    click(query(ui, "create-submit"));
+    await flushAsync(60);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(client.missions).toHaveLength(1);
+    ui.unmount();
+  });
+
   it("목표를 올리고 mission을 만들어 시작한다(중복 생성 없음)", async () => {
     const client = await configuredClient();
     const createSpy = vi.fn(client.missionCreate.bind(client));
@@ -282,6 +302,21 @@ describe("MissionCreate 탭 상한에서 start 실패 → 재시도", () => {
 });
 
 describe("MissionCreate 저장소 확인", () => {
+  it("자동 확인과 직접 입력에서 폴더 이름 끝의 공백을 보존한다", async () => {
+    const client = await configuredClient();
+    const inspect = vi.spyOn(client, "repositoryInspect");
+    const ui = renderUi(<MissionCreate onClose={() => undefined} initialRepositoryPath={"/work/selected\n"} />);
+    await flushAsync(6);
+    expect(inspect).toHaveBeenLastCalledWith({ path: "/work/selected\n" });
+
+    const input = query<HTMLInputElement>(ui, "create-repo");
+    setValue(input, "/work/another ");
+    blur(input);
+    await flushAsync(6);
+    expect(inspect).toHaveBeenLastCalledWith({ path: "/work/another " });
+    ui.unmount();
+  });
+
   it("연 자리의 저장소 경로를 채우고 곧바로 확인한다", async () => {
     const client = await configuredClient();
     const inspect = vi.spyOn(client, "repositoryInspect");

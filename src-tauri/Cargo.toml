@@ -17,6 +17,7 @@ crate-type = ["rlib"]
 tauri-build = { version = "2.6.3", features = [] }
 
 [dependencies]
+dunce = "1"
 tauri = { version = "2.11.5", features = ["tray-icon"] }
 tauri-plugin-shell = "2"
 base64 = { workspace = true }

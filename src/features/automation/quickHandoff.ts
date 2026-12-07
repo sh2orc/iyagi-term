@@ -32,7 +32,8 @@ export async function planHandoffs(controller: HandoffController, sources: Hando
   if (conflict) throw new Error(t("automation.handoff.conflict", { terminal: labelFor(conflict.sessionId) }));
   const reserved = new Set(rows.map(row => row.source_id));
   const pending = sources.filter(source => !reserved.has(source.sessionId));
-  if (!pending.length) throw new Error(t("automation.handoff.alreadyReserved"));
+  // Every terminal already has this rule's reservation: nothing to add.
+  if (!pending.length) return [];
   const candidates = await handoffCandidates(null);
   return pending.map(source => {
     const target = chooseHandoff(candidates, source, choice);

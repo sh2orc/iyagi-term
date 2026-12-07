@@ -703,23 +703,34 @@ fn agent_session_report(
                 });
             }
         }
-        if let Some(status) = guard.agent.as_mut().filter(|status| matches!(report.agent.as_str(), "kimi" | "opencode")
-            && status.agent == report.agent && status.session_id.as_deref() == Some(&report.session_id)) {
+        if let Some(status) = guard.agent.as_mut().filter(|status| {
+            matches!(report.agent.as_str(), "kimi" | "opencode")
+                && status.agent == report.agent
+                && status.session_id.as_deref() == Some(&report.session_id)
+        }) {
             match report.event {
                 AgentSessionEvent::Quota => {
-                    use term_contracts::snapshot::{AgentUsageLimits, AgentUsageLimitWindow};
+                    use term_contracts::snapshot::{AgentUsageLimitWindow, AgentUsageLimits};
                     status.usage_limits = Some(AgentUsageLimits {
-                        provider_window: Some(AgentUsageLimitWindow { used_percent: 100, resets_at_unix_ms: None }),
+                        provider_window: Some(AgentUsageLimitWindow {
+                            used_percent: 100,
+                            resets_at_unix_ms: None,
+                        }),
                         five_hour: None,
-                        seven_day: None, observed_at_unix_ms: crate::scheduled_commands::wall_now_ms(),
+                        seven_day: None,
+                        observed_at_unix_ms: crate::scheduled_commands::wall_now_ms(),
                     });
                     status.session_status = Some("idle".into());
                 }
-                AgentSessionEvent::Prompt => { status.usage_limits = None; status.session_status = Some("busy".into()); }
+                AgentSessionEvent::Prompt => {
+                    status.usage_limits = None;
+                    status.session_status = Some("busy".into());
+                }
                 AgentSessionEvent::Stop => status.session_status = Some("idle".into()),
                 AgentSessionEvent::Start | AgentSessionEvent::Clear | AgentSessionEvent::Resume => {
                     if previous.as_ref() != Some(&report.session_id) {
-                        status.usage_limits = None; status.session_status = None;
+                        status.usage_limits = None;
+                        status.session_status = None;
                     }
                 }
                 _ => {}

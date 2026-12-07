@@ -37,6 +37,12 @@ pub struct PoolKeyState {
 }
 
 impl PoolKeyState {
+    fn extend_cooldown(&mut self, now_ms: u64, duration_ms: u64) {
+        // 먼저 나간 병렬 요청의 응답이 늦게 와도 기존 대기 기한을 앞당기지 않는다.
+        let until = now_ms.saturating_add(duration_ms);
+        self.cooldown_until_ms = self.cooldown_until_ms.max(Some(until));
+    }
+
     fn available(&self, now_ms: u64) -> bool {
         !self.quarantined_or_cooling(now_ms)
     }
@@ -190,7 +196,7 @@ impl KeyPool {
             .unwrap_or(DEFAULT_COOLDOWN_MS)
             .min(MAX_COOLDOWN_MS);
         if let Some(state) = self.states.get_mut(id) {
-            state.cooldown_until_ms = Some(now_ms + cooldown);
+            state.extend_cooldown(now_ms, cooldown);
             state.failures += 1;
             state.consecutive_failures += 1;
         }
@@ -212,7 +218,7 @@ impl KeyPool {
             state.failures += 1;
             state.consecutive_failures += 1;
             if state.consecutive_failures >= TRANSPORT_FAILURE_THRESHOLD {
-                state.cooldown_until_ms = Some(now_ms + TRANSPORT_COOLDOWN_MS);
+                state.extend_cooldown(now_ms, TRANSPORT_COOLDOWN_MS);
                 state.consecutive_failures = 0;
             }
         }
@@ -298,6 +304,31 @@ mod tests {
         // 다른 키가 없으면 페일오버할 곳도 없다.
         let single = pool(&["a"], GatewayPoolStrategy::RoundRobin);
         assert!(!single.has_available_except("a", 0));
+    }
+
+    #[test]
+    fn overlapping_rate_limits_keep_the_latest_retry_deadline() {
+        let mut engine = pool(&["a"], GatewayPoolStrategy::RoundRobin);
+        engine.record_rate_limited("a", Some(60_000), 0);
+        engine.record_rate_limited("a", Some(60_000), 5_000);
+        engine.record_rate_limited("a", Some(1_000), 10_000);
+
+        assert_eq!(engine.earliest_cooldown_remaining_ms(11_000), Some(54_000));
+        assert_eq!(engine.rebind(Some("a"), None, 64_999), None);
+        assert_eq!(engine.bind_new(65_000).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn late_transport_errors_preserve_the_providers_retry_deadline() {
+        let mut engine = pool(&["a"], GatewayPoolStrategy::RoundRobin);
+        engine.record_rate_limited("a", Some(120_000), 0);
+        for now_ms in 1..=TRANSPORT_FAILURE_THRESHOLD {
+            engine.record_transport_failure("a", u64::from(now_ms));
+        }
+
+        assert_eq!(engine.view(100_000)[0].cooldown_remaining_ms, Some(20_000));
+        assert_eq!(engine.bind_new(119_999), None);
+        assert_eq!(engine.bind_new(120_000).as_deref(), Some("a"));
     }
 
     #[test]

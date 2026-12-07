@@ -37,17 +37,17 @@ export function applyThemeAttribute(theme: ResolvedTheme): void {
 }
 
 /**
- * 네이티브 창(타이틀바와 창 버튼)도 해석된 테마를 따르게 한다. CSS의
+ * 네이티브 창(타이틀바와 창 버튼)에도 사용자의 테마 설정을 전달한다. CSS의
  * color-scheme은 웹 콘텐츠에만 적용되므로 이 호출이 없으면 OS가 다크
  * 모드일 때 라이트 앱 위에 어두운 창 버튼이 남는다. 브라우저 프리뷰처럼
  * Tauri 밖에서는 조용히 넘어간다(node 시험에서 모듈 로드도 피하려고
  * 동적 import를 쓴다).
  */
-async function syncNativeWindowTheme(theme: ResolvedTheme): Promise<void> {
+async function syncNativeWindowTheme(preference: ThemePreference): Promise<void> {
   if (typeof window === "undefined") return;
   try {
     const { getCurrentWindow } = await import("@tauri-apps/api/window");
-    await getCurrentWindow().setTheme(theme);
+    await getCurrentWindow().setTheme(preference === "system" ? null : preference);
   } catch {
     // 창이 없거나(브라우저) 권한이 없으면 웹 테마만으로 진행한다.
   }
@@ -58,30 +58,35 @@ async function syncNativeWindowTheme(theme: ResolvedTheme): Promise<void> {
  * 반환값은 해제 함수다(Workbench effect cleanup).
  */
 export function startThemeSync(onResolved: (theme: ResolvedTheme) => void): () => void {
-  const emit = (): void => {
-    const theme = resolveTheme(usePreferences.getState().theme, systemPrefersLight());
+  const applyResolved = (theme: ResolvedTheme): void => {
     applyThemeAttribute(theme);
-    void syncNativeWindowTheme(theme);
     onResolved(theme);
   };
-  emit();
+  const applyPreference = (preference: ThemePreference): void => {
+    void syncNativeWindowTheme(preference);
+    applyResolved(resolveTheme(preference, systemPrefersLight()));
+  };
+  const onSystemChange = (event: MediaQueryListEvent): void => {
+    if (usePreferences.getState().theme === "system") applyResolved(resolveTheme("system", event.matches));
+  };
+  applyPreference(usePreferences.getState().theme);
 
   // 테마와 무관한 설정 변경(글꼴 입력 한 글자 등)에 네이티브 창 테마 IPC를
   // 다시 부르지 않는다.
   const unsubscribe = usePreferences.subscribe((state, prev) => {
-    if (state.theme !== prev.theme) emit();
+    if (state.theme !== prev.theme) applyPreference(state.theme);
   });
   let media: MediaQueryList | null = null;
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     try {
       media = window.matchMedia(LIGHT_QUERY);
-      media.addEventListener("change", emit);
+      media.addEventListener("change", onSystemChange);
     } catch {
       media = null;
     }
   }
   return () => {
     unsubscribe();
-    media?.removeEventListener("change", emit);
+    media?.removeEventListener("change", onSystemChange);
   };
 }

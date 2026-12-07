@@ -92,10 +92,17 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
   const updateProfile = useProfilesStore((s) => s.updateProfile);
 
   const [draft, setDraft] = useState<ProfileFormDraft>(() => initialDraft(props.profile));
-  const [versionProbe, setVersionProbe] = useState<VersionProbeState>(VERSION_PROBE_IDLE);
+  const [lastProbe, setLastProbe] = useState<(VersionProbeState & { program: string }) | null>(null);
   const [discovery, setDiscovery] = useState<DiscoveryState>(DISCOVERY_IDLE);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+
+  const program = normalizeProgramPath(draft.program, platform);
+  const stored = props.profile?.descriptor;
+  const savedVersion = stored && program && normalizeProgramPath(stored.program, platform) === program
+    ? stored.detected_version : null;
+  const versionProbe: VersionProbeState = lastProbe?.program === program ? lastProbe
+    : savedVersion !== null ? { status: "value", value: savedVersion } : VERSION_PROBE_IDLE;
 
   // 폼을 열면 CLI 후보를 탐지한다(04 §5). 실패해도 폼은 직접 입력으로 동작.
   useEffect(() => {
@@ -128,7 +135,7 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
     {
       descriptor: {
         kind: draft.kind,
-        program: normalizeProgramPath(draft.program, platform),
+        program,
         argv_prefix: parseArgvText(draft.argvPrefixText),
         detected_version: null,
         transport: "pty",
@@ -140,15 +147,18 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
   );
 
   const runVersionQuery = async (): Promise<void> => {
-    if (!props.probe || !draft.program.trim() || versionProbe.status === "pending") return;
-    setVersionProbe({ status: "pending", value: null });
-    const value = await queryVersionWithTimeout(props.probe, draft.program.trim());
-    setVersionProbe(value === null ? { status: "unavailable", value: null } : { status: "value", value });
+    if (!props.probe || !program || versionProbe.status === "pending") return;
+    const request = { program, status: "pending", value: null } as const;
+    setLastProbe(request);
+    const value = await queryVersionWithTimeout(props.probe, program);
+    setLastProbe(current => current === request
+      ? { program, status: value === null ? "unavailable" : "value", value }
+      : current);
   };
 
   const save = (): void => {
+    if (versionProbe.status === "pending") return;
     setError(null);
-    const program = normalizeProgramPath(draft.program, platform);
     const programCheck = validateProgram({ program, platform, interpreter });
     if (!programCheck.ok) {
       setError(programCheck.message);
@@ -172,8 +182,7 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
         kind: draft.kind,
         program,
         argv_prefix: parseArgvText(draft.argvPrefixText),
-        detected_version:
-          versionProbe.status === "value" ? versionProbe.value : (props.profile?.descriptor.detected_version ?? null),
+        detected_version: versionProbe.value ?? savedVersion,
         transport: "pty" as const,
         capabilities: defaultCliCapabilities(),
       },
@@ -291,12 +300,12 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
         <button
           type="button"
           onClick={() => void runVersionQuery()}
-          disabled={!props.probe || !draft.program.trim() || versionProbe.status === "pending"}
+          disabled={!props.probe || !program || versionProbe.status === "pending"}
         >
           {t("profile.form.versionQuery")}
         </button>
         <span aria-live="polite">
-          {versionProbe.status === "pending" ? t("profile.version.pending") : versionProbeText(versionProbe)}
+          {versionProbeText(versionProbe)}
         </span>
         {!props.probe ? <span className="muted">{t("profile.form.noProbe")}</span> : null}
       </div>

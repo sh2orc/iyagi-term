@@ -4,6 +4,7 @@
  */
 
 import { expect, test, type Locator } from "@playwright/test";
+import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import {
   harnessReplaceCandidate,
   harnessStageForAcceptance,
@@ -20,6 +21,40 @@ async function checkAll(section: Locator): Promise<void> {
     if (!(await box.isDisabled()) && !(await box.isChecked())) await box.check();
   }
 }
+
+test("결과 검토에서 키보드로 첫 20개 밖의 삭제 파일을 찾고 새 후보의 전체 목록으로 돌아간다", async ({ page }) => {
+  const missionId = await seedAndOpen(page, { agents: 1 });
+  const { candidateId } = await harnessStageForAcceptance(page, missionId);
+  await page.evaluate(async ({ missionId, candidateId }) => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const snapshot = await client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
+    const candidate = snapshot.entities.find(entity => entity.kind === "candidate" && entity.value.id === candidateId);
+    if (candidate?.kind !== "candidate") throw new Error("Missing candidate fixture");
+    const entries = Array.from({ length: 20 }, (_, i) => ({ path: `src/file-${i}.ts`, change: "modified" }));
+    entries.push({ path: "docs/retired.md", change: "deleted" });
+    const modulePath = "/src/features/missions/artifactUpload.ts";
+    const { uploadTextArtifact }: typeof import("../../src/features/missions/artifactUpload") = await import(modulePath);
+    const manifest = await uploadTextArtifact(client, JSON.stringify({ entries }), { missionId });
+    client.seedMissionEntities(missionId, [{ kind: "candidate", value: { ...candidate.value, manifest_ref: manifest } }]);
+  }, { missionId, candidateId });
+
+  const filter = page.getByRole("group", { name: "변경 유형" });
+  const deleted = filter.getByRole("button", { name: "삭제 (1)" });
+  const files = page.getByTestId("result-file");
+  await expect(filter).toBeVisible();
+  await expect(files).toHaveCount(20);
+  await filter.getByRole("button", { name: "수정 (20)" }).press("Tab");
+  await expect(deleted).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(deleted).toHaveAttribute("aria-pressed", "true");
+  await expect(deleted).toBeFocused();
+  await expect(files).toHaveCount(1);
+  await expect(files).toContainText("docs/retired.md");
+
+  await harnessReplaceCandidate(page, missionId);
+  await expect(filter).toHaveCount(0);
+  await expect(files).toHaveText(/src\/login\.ts/);
+});
 
 test("U16: 직접 확인 후 확정 가능, 검토 중 후보가 교체되면 disable되고 갱신 후 다시 확인한다", async ({ page }) => {
   const missionId = await seedAndOpen(page, { agents: 2 });

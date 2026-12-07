@@ -149,7 +149,7 @@ export interface MissionCreateProps {
 export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const { t } = useI18n();
   const workbenchPage = useWorkbenchStore((state) => state.page);
-  const initialRepositoryPath = props.initialRepositoryPath?.trim() ?? "";
+  const initialRepositoryPath = props.initialRepositoryPath?.trim() ? props.initialRepositoryPath : "";
   const followUpOf = props.followUpOf?.trim() ? props.followUpOf.trim() : null;
   const [repositoryPath, setRepositoryPath] = useState(initialRepositoryPath);
   const [repository, setRepository] = useState<RepositoryInspectResult | null>(null);
@@ -167,6 +167,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   /** 확인(버튼·자동) 번호 — 진행 표시와 오류는 마지막 확인의 것만 남긴다. */
   const checkSeq = useRef(0);
   const [goal, setGoal] = useState(() => props.initialGoal ?? "");
+  const composing = useRef(false);
   const [templates, setTemplates] = useState<TeamTemplate[] | null>(null);
   const [templateRefresh, setTemplateRefresh] = useState(0);
   /** 팀 템플릿 조회 실패(연결 없음 포함). */
@@ -368,9 +369,8 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     const seq = ++inspectSeq.current;
     const client = getMissionClient();
     if (!client) throw new CreateInputError(t("missions.sync.noClient"));
-    const path = repositoryPath.trim();
-    if (!path) throw new CreateInputError(t("missions.create.repoRequired"));
-    const info = await client.repositoryInspect({ path });
+    if (!repositoryPath.trim()) throw new CreateInputError(t("missions.create.repoRequired"));
+    const info = await client.repositoryInspect({ path: repositoryPath });
     const list = await client.verificationList({ repository_id: info.repository_id });
     if (seq === inspectSeq.current) {
       setRepository(info);
@@ -678,14 +678,22 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     || (startPending ? recreateNeeded : !bindingReady || missingRoles.length > 0 || followUp.kind === "loading");
 
   return (
-    <div className="mission-create" data-testid="mission-create" onKeyDown={(event) => {
-      // Editing keys belong to the composer, not the focused terminal behind it.
-      event.stopPropagation();
-      if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+    <div
+      className="mission-create"
+      data-testid="mission-create"
+      onCompositionStart={() => { composing.current = true; }}
+      onCompositionEnd={() => { composing.current = false; }}
+      onBlur={() => { composing.current = false; }}
+      onKeyDown={(event) => {
+        // 편집 키가 뒤의 터미널에 전달되지 않게 한다.
+        event.stopPropagation();
+        if (event.key !== "Escape" || event.defaultPrevented || event.repeat) return;
+        // 후보 창을 닫는 Esc는 입력기가 처리한다. WebKit은 keyCode 229만 보내기도 한다.
+        if (composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
         event.preventDefault();
         if (!submitting) props.onClose();
-      }
-    }}>
+      }}
+    >
       <header className="mission-create-heading">
         <h2>{t("missions.create.title")}</h2>
         <button type="button" className="icon-button" disabled={submitting} onClick={props.onClose} aria-label={t("missions.common.close")}>×</button>

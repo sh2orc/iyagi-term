@@ -1325,6 +1325,16 @@ button.primary {
   padding: 0;
 }
 
+.modal[data-kind="palette"],
+.command-palette {
+  display: flex;
+  flex-direction: column;
+}
+
+.command-palette { min-height: 0; }
+.command-palette .palette-input { flex: none; }
+.command-palette .palette-list { overflow-y: auto; }
+
 .palette-list button {
   display: block;
   width: 100%;
@@ -1496,6 +1506,63 @@ button.primary {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 저널 검색 결과(W2) */
+.search-scope {
+  display: flex;
+  gap: 14px;
+  margin: 8px 0 4px;
+  font-size: 12px;
+}
+
+.search-journal-results ul {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.search-journal-results li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 4px;
+}
+
+.search-journal-excerpt {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font-size: 12px;
+}
+
+.search-journal-results button.search-journal-excerpt {
+  border-color: var(--border);
+}
+
+.search-journal-results button.search-journal-excerpt:hover {
+  border-color: var(--accent);
+}
+
+.search-journal-session {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.search-journal-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .managed-form,
@@ -2937,4 +3004,5 @@ body.layout-dragging.layout-drop-blocked * {
   margin: 8px 0;
 }
 .handoff-model-fields label { display: grid; gap: 4px; min-width: 0; }
-.handoff-model-fields input { width: 15ch; max-width: 100%; }
+.handoff-model-fields input,
+.handoff-model-fields select { width: 15ch; max-width: 100%; }

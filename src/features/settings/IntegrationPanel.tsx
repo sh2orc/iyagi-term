@@ -48,7 +48,6 @@ import {
   type PoolKeyView,
 } from "../subscriptions/client";
 
-import { HandoffModelSettings } from "../terminal/HandoffModelFields";
 
 export function IntegrationPanel(): JSX.Element {
   const { t } = useI18n();
@@ -65,7 +64,6 @@ export function IntegrationPanel(): JSX.Element {
         <p>{t("settings.item.codexUsage.description")}</p>
         <button type="button" onClick={refreshUsageSoon}>{t("settings.usage.refresh")}</button>
       </section>
-      <HandoffModelSettings />
       <ClaudeUsagePanel />
       <ZaiPanel />
       <KimiPanel />

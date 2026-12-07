@@ -29,9 +29,15 @@ for (const layout of ["700", "zoom200"] as const) {
     // 비용 결정은 "AI 작업 한도 조정"으로 한도 편집기를 연다.
     await panel.getByTestId("decision-adjust-limits").click();
     const editor=page.getByTestId("policy-limits-editor");
-    await editor.getByTestId("limits-cost").fill("4.000001");
-    await editor.getByTestId("limits-unknown-cost").selectOption("allow_with_notice");
+    const cost = editor.getByTestId("limits-cost");
     const save=editor.getByRole("button",{name:"한도 저장",exact:true});
+    await cost.fill("4.0000001");
+    await save.click();
+    await expect(cost).toBeFocused();
+    await expect(cost).toHaveAccessibleDescription(/소수점 이하 6자리/);
+    await expect(cost).toBeInViewport();
+    await cost.fill("4.000001");
+    await editor.getByTestId("limits-unknown-cost").selectOption("allow_with_notice");
     await expect(save).toBeVisible();
     await save.click();
     const status = editor.getByRole("status");

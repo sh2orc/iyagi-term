@@ -793,6 +793,18 @@ describe("MockDaemonClient binding/template/verification stores", () => {
   });
 });
 
+it("스냅샷의 종료 작업은 시작 순서가 달라도 완료한 순서로 표시한다", async () => {
+  const { client, drain } = newMock();
+  const first = await client.workloadLaunch(shellLaunch("start-first"));
+  const second = await client.workloadLaunch(shellLaunch("start-second"));
+  await client.workloadCancel({ request_id: "stop-second", workload_id: second.workload_id });
+  drain();
+  client.killSession(first.session_id!);
+  drain();
+  expect((await client.systemSnapshot()).workloads.map(w => w.workload_id))
+    .toEqual([second.workload_id, first.workload_id]);
+});
+
 /** 세션이 필요한 시험용 셸 실행(shell 모드는 즉시 세션을 만든다). */
 function shellLaunch(requestId: string): LaunchRequest {
   return {
@@ -817,6 +829,45 @@ function shellLaunch(requestId: string): LaunchRequest {
     },
   };
 }
+
+describe("MockDaemonClient automation.update", () => {
+  it("keeps a retained terminal's progress across a form edit and resets it for a new instruction", async () => {
+    const { client } = newMock();
+    const source = (await client.workloadLaunch(shellLaunch("source"))).session_id!;
+    const added = (await client.workloadLaunch(shellLaunch("added"))).session_id!;
+    const rule = await client.automationCreate({
+      spec: {
+        name: "점검",
+        target: { kind: "sessions", session_ids: [source] },
+        trigger: { kind: "idle", quiet_ms: 10_000 },
+        text: "continue",
+        submit: true,
+        pause_on_user_input: true,
+      },
+    });
+    await client.automationUpdate({ rule_id: rule.rule_id, action: "fire_now" });
+    const paused = await client.automationUpdate({ rule_id: rule.rule_id, action: "pause" });
+    const edited = await client.automationUpdate({
+      rule_id: rule.rule_id,
+      spec: {
+        ...rule.spec,
+        name: "점검 계속",
+        target: { kind: "sessions", session_ids: [source, added] },
+        steps: null,
+        resume_after_input_ms: 120_000,
+      },
+    });
+    expect(edited.status).toBe("paused");
+    expect(edited.targets).toEqual([paused.targets[0], { session_id: added, phase: "watching", fires: 0 }]);
+    expect(edited.targets[0].fires).toBe(1);
+
+    const restarted = await client.automationUpdate({
+      rule_id: rule.rule_id,
+      spec: { ...edited.spec, text: "review", target: { kind: "sessions", session_ids: [source] } },
+    });
+    expect(restarted.targets).toEqual([{ session_id: source, phase: "watching", fires: 0 }]);
+  });
+});
 
 // 08-pressure-relief §1: session.focus는 "이 창이 보는 세션"을 기록하고,
 // 모르는/끝난 세션은 INVALID_ARGUMENT로 거절한다.

@@ -81,6 +81,8 @@ export function cwdFromOsc7(data: string): string | null {
     // 앞 슬래시를 덜어 Windows 경로 형태를 맞춘다.
     path = path.replace(/^\/([A-Za-z]:\/.*)$/, "$1");
     path = path.replace(/\/+$/, "") || "/";
+    // 드라이브 루트의 구분자를 보존한다. Windows에서 C:만 있으면 상대 경로다.
+    if (/^[A-Za-z]:$/.test(path)) return path + "/";
     if (path.length === 0 || path.length > MAX_CWD_LEN) return null;
     return path;
   } catch {

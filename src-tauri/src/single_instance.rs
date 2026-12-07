@@ -48,7 +48,9 @@ pub fn claim(data_dir: &Path) -> io::Result<Startup> {
         .truncate(false)
         .write(true)
         .open(dir.join("instance.lock"))?;
-    let channel = Channel::for_data_dir(data_dir);
+    // 잠금은 링크를 따라간다. 신호 창구도 같은 실제 디렉터리를 기준으로 정한다.
+    let resolved = dunce::canonicalize(data_dir);
+    let channel = Channel::for_data_dir(resolved.as_deref().unwrap_or(data_dir));
     match lock.try_lock() {
         Ok(()) => Ok(Startup::Primary(Primary {
             _lock: lock,
@@ -268,6 +270,34 @@ mod tests {
         activations
             .recv_timeout(Duration::from_secs(2))
             .expect("the first app was asked to come forward");
+    }
+
+    #[test]
+    fn a_second_launch_through_an_alias_activates_the_same_data_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let deep = root.path().join("a".repeat(60)).join("b".repeat(60));
+        let first = primary(&deep);
+        let (activated, activations) = std::sync::mpsc::channel();
+        first
+            .listen(move || {
+                let _ = activated.send(());
+            })
+            .unwrap();
+
+        #[cfg(unix)]
+        let alias = {
+            let link = root.path().join("shortcut");
+            std::os::unix::fs::symlink(&deep, &link).unwrap();
+            link
+        };
+        #[cfg(windows)]
+        let alias = deep.join("app").join("..");
+
+        assert!(matches!(
+            claim(&alias).unwrap(),
+            Startup::Secondary { signaled: true }
+        ));
+        activations.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
     #[test]

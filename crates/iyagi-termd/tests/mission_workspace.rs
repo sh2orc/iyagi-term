@@ -280,6 +280,71 @@ fn integration_patch_ignores_external_diff_and_text_conversion_config() {
     assert!(!repo.path().join("external-diff-ran").exists());
 }
 
+// The two trailing spaces are a Markdown hard line break in the captured file.
+fn capture_markdown(
+    repo: &std::path::Path,
+    writer: &std::path::Path,
+    base: &str,
+    mission: &Id,
+) -> CapturedCandidate {
+    add_detached_worktree(repo, base, writer).unwrap();
+    std::fs::write(writer.join("guide.md"), "first line  \nnext line\n").unwrap();
+    capture(writer, mission, vec![], &["guide.md".into()], base).unwrap()
+}
+
+#[test]
+fn integration_preserves_captured_whitespace() {
+    let (repo, base) = base_repo();
+    let work = tempfile::tempdir().unwrap();
+    let mission = Id::generate();
+    let source = capture_markdown(repo.path(), &work.path().join("writer"), &base, &mission);
+    for policy in ["fix", "error"] {
+        git(repo.path(), &["config", "apply.whitespace", policy]);
+        let destination = work.path().join(policy);
+        add_detached_worktree(repo.path(), &base, &destination).unwrap();
+        let (outcome, candidate) = integrate(
+            repo.path(),
+            &destination,
+            &mission,
+            &[integration_source(&source)],
+            &base,
+        )
+        .unwrap();
+        assert_eq!(outcome.conflict, None, "apply.whitespace={policy}");
+        assert_eq!(
+            candidate.unwrap().tree_oid,
+            source.tree_oid,
+            "apply.whitespace={policy}"
+        );
+    }
+}
+
+#[test]
+fn dependency_input_preserves_captured_whitespace() {
+    let (repo, base) = base_repo();
+    let work = tempfile::tempdir().unwrap();
+    let mission = Id::generate();
+    let source = capture_markdown(repo.path(), &work.path().join("writer"), &base, &mission);
+    let sources = [(base.clone(), source.commit_oid)];
+    for policy in ["fix", "error"] {
+        git(repo.path(), &["config", "apply.whitespace", policy]);
+        let input = iyagi_termd_lib::workspace::git::compose_task_input(
+            repo.path(),
+            work.path(),
+            mission.as_str(),
+            Id::generate().as_str(),
+            &base,
+            &sources,
+        )
+        .unwrap();
+        assert_eq!(
+            git(repo.path(), &["rev-parse", &format!("{input}^{{tree}}")]),
+            source.tree_oid,
+            "apply.whitespace={policy}"
+        );
+    }
+}
+
 fn git(dir: &std::path::Path, args: &[&str]) -> String {
     iyagi_termd_lib::workspace::git::run_git_for_test(dir, args)
 }

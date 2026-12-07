@@ -90,6 +90,51 @@ function controller(overrides: Partial<SessionController> = {}) {
 }
 
 describe("ResourcePanel", () => {
+  it("정책이 도착하면 자동 일시정지·재개를 활성화하고 미지원 자동 양보는 비활성화한다", async () => {
+    useWorkbenchStore.setState({
+      guardPolicy: null,
+      schedulingYield: { support: "unsupported", reason: "Unavailable on this host" },
+    });
+    const fake = controller();
+    const el = render(fake);
+    const suspend = row(el, "resourceAutoSuspend").querySelector("input")!;
+    const resume = row(el, "resourceAutoResume").querySelector("input")!;
+    const autoYield = row(el, "resourceAutoYield").querySelector("input")!;
+    expect(suspend.disabled).toBe(true);
+    expect(resume.disabled).toBe(true);
+    expect(autoYield.disabled).toBe(true);
+    const policyNote = el.querySelector("[data-testid='resource-policy-unavailable']")!;
+    expect(resume.getAttribute("aria-describedby")).toBe(policyNote.id);
+    expect(document.getElementById(autoYield.getAttribute("aria-describedby")!)?.textContent).toBe("Unavailable on this host");
+
+    act(() => useWorkbenchStore.setState({ guardPolicy: DEFAULTS }));
+    expect(suspend.disabled).toBe(false);
+    expect(resume.disabled).toBe(false);
+    expect(resume.hasAttribute("aria-describedby")).toBe(false);
+    expect(autoYield.disabled).toBe(true);
+    await act(async () => autoYield.click());
+    expect(fake.setReliefAutoYield).not.toHaveBeenCalled();
+  });
+
+  it("저장 응답을 기다리는 동안 스위치를 잠그고 응답 후 다시 조작할 수 있다", async () => {
+    useWorkbenchStore.setState({ guardPolicy: DEFAULTS, schedulingYield: { support: "supported" } });
+    let finish!: (policy: GuardPolicy) => void;
+    const save = vi.fn<SessionController["setGuardPolicy"]>(() => new Promise(resolve => { finish = resolve; }));
+    const fake = controller({ setGuardPolicy: save });
+    const el = render(fake);
+    const resume = row(el, "resourceAutoResume").querySelector("input")!;
+    const autoYield = row(el, "resourceAutoYield").querySelector("input")!;
+    act(() => resume.click());
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(resume.disabled).toBe(true);
+    expect(autoYield.disabled).toBe(true);
+    await act(async () => finish({ ...DEFAULTS, auto_resume: true }));
+    expect(resume.disabled).toBe(false);
+    expect(autoYield.disabled).toBe(false);
+    await act(async () => autoYield.click());
+    expect(fake.setReliefAutoYield).toHaveBeenCalledWith(false);
+  });
+
   it("데몬 값을 화면 단위로 보이고, 기본값과 다른 항목만 되돌리기를 낸다", async () => {
     useWorkbenchStore.setState({
       guardPolicy: { ...DEFAULTS, cpu_cores_limit: 4, rss_limit_bytes: String(3 * GiB) },

@@ -4,7 +4,7 @@
  * 하지 않고 글 경로로 되돌아가고, 상한 초과·저장 실패는 toast로 알린다.
  */
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonClient } from "../daemon/client";
 import { SessionController } from "./sessionController";
 import { TerminalRegistry } from "./registry";
@@ -88,11 +88,24 @@ describe("SessionController.pasteImage", () => {
     expect(harness.pasted).toEqual([]);
   });
 
-  it("refuses an image past the paste limit and says so", async () => {
+  it("reports a known oversized image without reading its bytes", async () => {
+    const harness = setup({ save: async () => "/tmp/never.png" });
+    const arrayBuffer = vi.fn(async () => new ArrayBuffer(1));
+    const source = { type: "image/png", size: PASTE_IMAGE_MAX_BYTES + 1, arrayBuffer };
+    await expect(harness.controller.pasteImage(source)).resolves.toBe(true);
+    expect(arrayBuffer).not.toHaveBeenCalled();
+    expect(harness.saved).toEqual([]);
+    expect(harness.pasted).toEqual([]);
+    expect(useWorkbenchStore.getState().toast).toBe(
+      t("terminal.paste.imageTooLarge", { max: PASTE_IMAGE_MAX_BYTES / (1024 * 1024) }),
+    );
+  });
+
+  it("checks the bytes when the source does not report its size", async () => {
     const harness = setup({ save: async () => "/tmp/never.png" });
 
-    const oversize = new Uint8Array(PASTE_IMAGE_MAX_BYTES + 1);
-    await expect(harness.controller.pasteImage(image(oversize))).resolves.toBe(true);
+    const source = { type: "image/png", arrayBuffer: async () => new ArrayBuffer(PASTE_IMAGE_MAX_BYTES + 1) };
+    await expect(harness.controller.pasteImage(source)).resolves.toBe(true);
 
     expect(harness.saved).toEqual([]);
     expect(harness.pasted).toEqual([]);

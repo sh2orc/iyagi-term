@@ -196,9 +196,25 @@ fn map_agent_session_payload(
     let event = match (agent, hook_event) {
         ("opencode", "SubscriptionLimit") => AgentSessionEvent::Quota,
         ("kimi", "StopFailure") => {
-            let message = payload["error_message"].as_str().unwrap_or("").to_ascii_lowercase();
-            if ["5-hour usage limit", "7-day usage limit", "weekly (7-day) usage limit", "weekly usage limit", "monthly usage limit", "usage_limit_reached"]
-                .iter().any(|marker| message.contains(marker)) { AgentSessionEvent::Quota } else { AgentSessionEvent::Stop }
+            let message = payload["error_message"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if [
+                "5-hour usage limit",
+                "7-day usage limit",
+                "weekly (7-day) usage limit",
+                "weekly usage limit",
+                "monthly usage limit",
+                "usage_limit_reached",
+            ]
+            .iter()
+            .any(|marker| message.contains(marker))
+            {
+                AgentSessionEvent::Quota
+            } else {
+                AgentSessionEvent::Stop
+            }
         }
         ("kimi", "TurnStarted") => AgentSessionEvent::Prompt,
         _ => map_event(hook_event, start_source)?,
@@ -478,17 +494,33 @@ mod tests {
     fn handoff_quota_requires_an_explicit_provider_failure() {
         let origin = origin();
         for (message, event) in [
-            ("You’ve reached your 5-hour usage limit.", AgentSessionEvent::Quota),
+            (
+                "You’ve reached your 5-hour usage limit.",
+                AgentSessionEvent::Quota,
+            ),
             ("weekly (7-day) usage limit", AgentSessionEvent::Quota),
-            ("monthly usage limit for this billing cycle", AgentSessionEvent::Quota),
+            (
+                "monthly usage limit for this billing cycle",
+                AgentSessionEvent::Quota,
+            ),
             ("concurrent request limit", AgentSessionEvent::Stop),
             ("429 Too many requests", AgentSessionEvent::Stop),
         ] {
             let payload = serde_json::json!({"hook_event_name":"StopFailure","error_message":message,"session_id":"abc"});
-            assert_eq!(map_agent_session_payload(&payload, "kimi", &origin).unwrap().event, event);
+            assert_eq!(
+                map_agent_session_payload(&payload, "kimi", &origin)
+                    .unwrap()
+                    .event,
+                event
+            );
         }
         let payload = serde_json::json!({"hook_event_name":"SubscriptionLimit","session_id":"abc"});
-        assert_eq!(map_agent_session_payload(&payload, "opencode", &origin).unwrap().event, AgentSessionEvent::Quota);
+        assert_eq!(
+            map_agent_session_payload(&payload, "opencode", &origin)
+                .unwrap()
+                .event,
+            AgentSessionEvent::Quota
+        );
         assert!(map_agent_session_payload(&payload, "claude", &origin).is_none());
     }
 

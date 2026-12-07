@@ -197,6 +197,28 @@ describe("NotificationBell 자동 입력 알림", () => {
     expect(useWorkbenchStore.getState().focusedLeafId).toBe("a");
     expect(useNotificationStore.getState().panelOpen).toBe(false);
   });
+
+  it("자동 전환 실패 사유를 읽고 자동 입력 화면에서 원래 터미널로 돌아간다", () => {
+    useWorkbenchStore.setState({
+      page: "automation", activeTabId: "tab-b", focusedLeafId: "b",
+      tabs: [
+        { kind: "terminal", id: "tab-a", title: "parser", root: makeLeaf("a", "view-a") },
+        { kind: "terminal", id: "tab-b", title: "build", root: makeLeaf("b", "view-b") },
+      ],
+      panes: { a: pane("a", "sess-a"), b: pane("b", "sess-b") },
+    });
+    const item = auto({ kind: "handoff", id: "handoff:sess-a:req:failed", sessionId: "sess-a", detail: "target unavailable" });
+    useNotificationStore.setState({ items: [item], panelOpen: true });
+    const el = render({});
+    expect(el.querySelector(".notif-kind")?.textContent).toBe(t("notifications.kind.handoff"));
+    act(() => el.querySelector<HTMLButtonElement>(".notif-detail button")!.click());
+    expect(el.querySelector(".notif-detail p")?.textContent).toBe(item.detail);
+    expect(useWorkbenchStore.getState().page).toBe("automation");
+    openFirst(el);
+    expect(useWorkbenchStore.getState()).toMatchObject({ page: "terminal", activeTabId: "tab-a", focusedLeafId: "a" });
+    expect(useNotificationStore.getState().items[0].acknowledged).toBe(true);
+    expect(useNotificationStore.getState().panelOpen).toBe(false);
+  });
 });
 
 function workload(guard: WorkloadSummary["guard"]): WorkloadSummary {

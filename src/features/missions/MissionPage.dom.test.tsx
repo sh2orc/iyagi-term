@@ -30,6 +30,7 @@ import {
   resetAllMissionState,
   seedStore,
   setValue,
+  uploadMockText,
 } from "./testSupport";
 
 /** 결과 화면 대역의 링크가 가리킬 대상(시험마다 채운다). */
@@ -119,6 +120,7 @@ function setSyncError(missionId: string, error: string): void {
 }
 
 beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   resetAllMissionState();
   useMissionStore.setState({ syncMission: realSyncMission });
   resetMissionConnectionForTests();
@@ -130,6 +132,7 @@ afterEach(async () => {
   useMissionStore.setState({ syncMission: realSyncMission });
   dismissArchiveUndoToast();
   await flushAsync(1);
+  vi.unstubAllGlobals();
 });
 
 describe("결과 화면 자동 전환(05 §9)", () => {
@@ -246,6 +249,42 @@ describe("결정 배너(05 §8)", () => {
     expect(query(handle.container, "decision-panel")).toBeNull();
     expect(toggle.textContent).toBe(t("missions.banner.open"));
     handle.unmount();
+  });
+
+  it("승인 배너를 읽는 중 패널을 열면 요청 한 번으로 제목과 변경 내역을 표시한다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const question = {
+      type: "file_change",
+      reason: "파서 수정",
+      grant_root: "/workspace",
+      details_available: true,
+      changes: [{ path: "parser.ts", kind: { type: "add" }, diff: "+parse()" }],
+    };
+    const ref = await uploadMockText(client, JSON.stringify({ question: JSON.stringify(question) }));
+    const decision = fakeDecision(mission.id, { kind: "approval", question_ref: ref });
+    seedStore({ missions: [mission], decisions: [decision] });
+    fakeSync();
+
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const originalRead = client.artifactRead.bind(client);
+    const read = vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      await gate;
+      return originalRead(params);
+    });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    try {
+      click(query(handle.container, "decision-banner-open")!);
+      release();
+      await flushAsync();
+      expect(query(handle.container, "decision-banner-text")?.textContent).toContain(t("missions.decision.fileChange"));
+      expect(query(handle.container, "decision-panel")?.textContent).toContain("parser.ts");
+      expect(read.mock.calls.filter(([params]) => params.artifact_id === ref.id)).toHaveLength(1);
+    } finally {
+      release();
+      handle.unmount();
+    }
   });
 
   it("같은 질문이 갱신되면 초안을 유지하고 다음 질문으로 이동하면 빈 답변으로 시작한다", () => {

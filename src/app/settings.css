@@ -244,55 +244,6 @@
   outline: 1px solid #4f7ad0;
 }
 
-/* 저널 검색 결과(W2) */
-.search-scope {
-  display: flex;
-  gap: 14px;
-  margin: 8px 0 4px;
-  font-size: 12px;
-}
-
-.search-journal-results ul {
-  list-style: none;
-  margin: 8px 0 0;
-  padding: 0;
-  max-height: 220px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.search-journal-results button {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 8px;
-  width: 100%;
-  padding: 5px 8px;
-  border: 1px solid var(--border, #3a3d45);
-  border-radius: 4px;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-  font-size: 12px;
-}
-
-.search-journal-results button:hover {
-  border-color: #61afef;
-}
-
-.search-journal-session {
-  color: #8fb4f0;
-  font-variant-numeric: tabular-nums;
-}
-
-.search-journal-line {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* 단축키 재정의(고급) — W3-2 */
 .shortcut-advanced {
   margin-top: 14px;
@@ -331,7 +282,6 @@
 }
 
 /* 라이트 배경에서는 dark용 옅은 파랑(#8fb4f0)이 안 읽힌다. */
-:root[data-theme="light"] .search-journal-session,
 :root[data-theme="light"] .shortcut-capturing {
   color: #1f5cb0;
 }

@@ -71,11 +71,11 @@ fn select_host(
     hosts: &[PowerShellHost],
     requested: Option<ShellProfileTarget>,
 ) -> Option<PowerShellHost> {
-    requested
-        .filter(|target| *target != ShellProfileTarget::Zsh)
-        .and_then(|target| hosts.iter().find(|host| host.target == target))
-        .or_else(|| hosts.first())
-        .cloned()
+    match requested {
+        Some(target) => hosts.iter().find(|host| host.target == target),
+        None => hosts.first(),
+    }
+    .cloned()
 }
 
 fn query_profile_path(program: &str) -> Option<PathBuf> {
@@ -607,16 +607,16 @@ fn remove_with_host(
     main_model: &str,
     host: Option<PowerShellHost>,
 ) -> Result<ShellProfilesStatus, ShellProfilesError> {
-    let target = host
-        .as_ref()
-        .map(|host| host.target)
-        .unwrap_or(ShellProfileTarget::PowerShell);
-    if let Some(rc) = host.as_ref().and_then(|host| host.profile.as_deref()) {
-        if let Some(rc_text) = read_text(rc)? {
-            let (next, changed) = strip_block(&rc_text);
-            if changed {
-                write_profile(rc, &next)?;
-            }
+    let host = host.ok_or(ShellProfilesError::Unsupported("shell_not_powershell"))?;
+    let target = host.target;
+    let rc = host
+        .profile
+        .as_deref()
+        .ok_or(ShellProfilesError::Unsupported("profile_path_unavailable"))?;
+    if let Some(rc_text) = read_text(rc)? {
+        let (next, changed) = strip_block(&rc_text);
+        if changed {
+            write_profile(rc, &next)?;
         }
     }
     match std::fs::remove_file(script_path(data_dir, target)) {
@@ -624,12 +624,16 @@ fn remove_with_host(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(ShellProfilesError::Write(error.to_string())),
     }
-    let available = host
-        .as_ref()
-        .map(|host| vec![host.target])
-        .unwrap_or_default();
     Ok(status_with(
-        home, data_dir, daemon_bin, main_model, target, available, host, false, false,
+        home,
+        data_dir,
+        daemon_bin,
+        main_model,
+        target,
+        vec![target],
+        Some(host),
+        false,
+        false,
     ))
 }
 
@@ -643,6 +647,39 @@ mod tests {
             target: ShellProfileTarget::PowerShell,
             program: "powershell-test".to_string(),
             profile: Some(root.join("profile.ps1")),
+        }
+    }
+
+    #[test]
+    fn an_explicit_target_must_match_an_available_host() {
+        let hosts = [host(Path::new("profiles"))];
+        assert!(select_host(&hosts, Some(ShellProfileTarget::Pwsh)).is_none());
+        assert_eq!(
+            select_host(&hosts, None).unwrap().target,
+            ShellProfileTarget::PowerShell
+        );
+    }
+
+    #[test]
+    fn removal_without_a_resolved_profile_preserves_the_installed_script() {
+        let root = tempfile::tempdir().unwrap();
+        let script = script_path(root.path(), ShellProfileTarget::PowerShell);
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "installed").unwrap();
+        let unresolved = PowerShellHost {
+            profile: None,
+            ..host(root.path())
+        };
+        for candidate in [None, Some(unresolved)] {
+            let result = remove_with_host(
+                Some(root.path()),
+                root.path(),
+                None,
+                DEFAULT_MAIN_MODEL,
+                candidate,
+            );
+            assert!(matches!(result, Err(ShellProfilesError::Unsupported(_))));
+            assert_eq!(std::fs::read_to_string(&script).unwrap(), "installed");
         }
     }
 

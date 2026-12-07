@@ -3,16 +3,22 @@
  * 허용 목록 합집합 저장, 편집할 수 없는 상태 안내.
  */
 
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
+import { RpcClientError } from "../daemon/client";
 import { newBinding } from "./configuration";
 import { MissionTeamEditor } from "./MissionTeamEditor";
+import { useMissionStore } from "./store";
 import {
   click, compatibleBinding, fakeMission, flushAsync, installMockClient, renderUi,
   resetAllMissionState, seedStore, setValue,
 } from "./testSupport";
 
-beforeEach(resetAllMissionState);
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  resetAllMissionState();
+});
+afterEach(() => vi.unstubAllGlobals());
 
 const result = (missionId: string) => ({ mission_id: missionId, revision: "6", event_seq: "6", entity_ids: [] });
 
@@ -114,6 +120,100 @@ it("선택 역할을 비우면 역할 연결에서 빠진다", async () => {
   expect(update.mock.calls[0][0].role_bindings.map((binding) => binding.role)).toEqual(["lead", "builder"]);
   expect(update.mock.calls[0][0].policy.allowed_binding_ids).toContain(lead.id);
   ui.unmount();
+});
+
+it("저장 충돌 후 Builder 변경과 다른 곳에서 갱신한 Lead·Reviewer 배정을 함께 보존한다", async () => {
+  const { client, mission, lead, other } = teamRig();
+  const newFallback = compatibleBinding();
+  const refreshed = {
+    ...mission, revision: "8",
+    role_bindings: [
+      { role: "lead" as const, primary_binding_id: other.id, fallback_binding_ids: [newFallback.id] },
+      mission.role_bindings[1],
+      { role: "reviewer" as const, primary_binding_id: lead.id, fallback_binding_ids: [] },
+    ],
+  };
+  const update = vi.spyOn(client, "missionPolicyUpdate")
+    .mockRejectedValueOnce(new RpcClientError("REVISION_CONFLICT", "changed"))
+    .mockResolvedValue(result(mission.id));
+  const originalSync = useMissionStore.getState().syncMission;
+  const sync = vi.fn(async () => {
+    client.bindingList = vi.fn(async () => ({ bindings: [lead, other, newFallback] }));
+    seedStore({ missions: [refreshed] });
+  });
+  useMissionStore.setState({ syncMission: sync });
+  const ui = renderUi(<MissionTeamEditor mission={mission} />);
+  try {
+    await flushAsync();
+    setValue(ui.container.querySelector<HTMLSelectElement>("[data-testid=team-pick-builder]")!, other.id);
+    click(ui.container.querySelector("[data-testid=team-save]")!);
+    await flushAsync();
+    expect(sync).toHaveBeenCalledOnce();
+    expect(update.mock.calls[1][0]).toMatchObject({
+      expected_revision: refreshed.revision,
+      role_bindings: [
+        refreshed.role_bindings[0],
+        { role: "builder", primary_binding_id: other.id, fallback_binding_ids: [] },
+        refreshed.role_bindings[2],
+      ],
+    });
+  } finally {
+    useMissionStore.setState({ syncMission: originalSync });
+    ui.unmount();
+  }
+});
+
+it("같은 역할이 다른 모델로 먼저 저장됐으면 최신 배정을 보여 주고 다시 선택할 수 있다", async () => {
+  const { client, mission, lead, other } = teamRig();
+  const third = compatibleBinding();
+  client.bindingList = vi.fn(async () => ({ bindings: [lead, other, third] }));
+  const update = vi.spyOn(client, "missionPolicyUpdate").mockResolvedValue(result(mission.id));
+  const ui = renderUi(<MissionTeamEditor mission={mission} />);
+  try {
+    await flushAsync();
+    const builder = ui.container.querySelector<HTMLSelectElement>("[data-testid=team-pick-builder]")!;
+    const button = ui.container.querySelector<HTMLButtonElement>("[data-testid=team-save]")!;
+    setValue(builder, other.id);
+    const refreshed = { ...mission, revision: "7", role_bindings: [
+      mission.role_bindings[0], { ...mission.role_bindings[1], primary_binding_id: third.id },
+    ] };
+    seedStore({ missions: [refreshed] });
+    ui.rerender(<MissionTeamEditor mission={refreshed} />);
+    click(button);
+    await flushAsync();
+    expect(update).not.toHaveBeenCalled();
+    expect(ui.container.querySelector("[data-testid=mission-error-message]")?.textContent).toBe(t("missions.error.stale"));
+    expect(builder.value).toBe(third.id);
+    expect(button.disabled).toBe(true);
+    setValue(builder, other.id);
+    click(button);
+    await flushAsync();
+    expect(update).toHaveBeenCalledOnce();
+    expect(update.mock.calls[0][0].role_bindings[1].primary_binding_id).toBe(other.id);
+  } finally {
+    ui.unmount();
+  }
+});
+
+it("편집 중 최신 팀이 도착하면 직접 고른 역할만 초안으로 유지한다", async () => {
+  const { mission, lead, other } = teamRig();
+  const ui = renderUi(<MissionTeamEditor mission={mission} />);
+  try {
+    await flushAsync();
+    const pick = (role: string) => ui.container.querySelector<HTMLSelectElement>(`[data-testid=team-pick-${role}]`)!;
+    setValue(pick("lead"), other.id);
+    setValue(pick("lead"), lead.id);
+    setValue(pick("builder"), other.id);
+    ui.rerender(<MissionTeamEditor mission={{
+      ...mission, role_bindings: [
+        { role: "lead", primary_binding_id: other.id, fallback_binding_ids: [] }, mission.role_bindings[1],
+      ],
+    }} />);
+    expect(pick("lead").value).toBe(other.id);
+    expect(pick("builder").value).toBe(other.id);
+  } finally {
+    ui.unmount();
+  }
 });
 
 it("끝난 작업은 팀을 바꿀 수 없다고 알리고 선택을 막는다", async () => {

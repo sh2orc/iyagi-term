@@ -93,7 +93,9 @@ pub struct CoalescedOut {
     /// Latest `workload.changed` frame per workload id — every
     /// `agent_session.report` hook and telemetry tick re-broadcasts the
     /// full summary, so only the newest copy per workload needs to land.
-    workloads: HashMap<String, Vec<u8>>,
+    workloads: HashMap<String, (u64, Vec<u8>)>,
+    /// Publication order within this batch, including replacements.
+    workload_sequence: u64,
     /// Latest `mission.changed` hint per mission id. The hint carries only
     /// `latest_seq` (the UI re-syncs when it is newer), and the mission
     /// actor's first sweep announces every non-archived mission at once —
@@ -176,7 +178,9 @@ impl ConnHandle {
     /// while the newest copy survives.
     pub fn send_workload_changed(&self, workload_id: &str, frame: Vec<u8>) -> bool {
         self.send_latest(|out| {
-            out.workloads.insert(workload_id.to_string(), frame);
+            out.workload_sequence += 1;
+            out.workloads
+                .insert(workload_id.to_string(), (out.workload_sequence, frame));
         })
     }
 
@@ -228,15 +232,20 @@ impl ConnHandle {
     }
 
     /// Take all pending coalesced frames, ordered for determinism (snapshot
-    /// slots first, then workload ids, then mission ids), and re-arm the
+    /// slots first, then workloads in publication order, then mission ids), and re-arm the
     /// wake sentinel.
     pub fn take_coalesced(&self) -> Vec<Vec<u8>> {
         let mut pending = self.coalesced.lock().unwrap_or_else(|p| p.into_inner());
         pending.wake_pending = false;
         let mut slots: Vec<(u8, Vec<u8>)> = pending.slots.drain().collect();
         slots.sort_by_key(|(slot, _)| *slot);
-        let mut workloads: Vec<(String, Vec<u8>)> = pending.workloads.drain().collect();
-        workloads.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let mut workloads: Vec<_> = pending
+            .workloads
+            .drain()
+            .map(|(_, update)| update)
+            .collect();
+        workloads.sort_unstable_by_key(|(sequence, _)| *sequence);
+        pending.workload_sequence = 0;
         let mut missions: Vec<(String, Vec<u8>)> = pending.missions.drain().collect();
         missions.sort_by(|(a, _), (b, _)| a.cmp(b));
         let mut flows: Vec<(String, Vec<u8>)> = pending.flows.drain().collect();
@@ -1033,18 +1042,39 @@ impl DaemonState {
             .unwrap_or_else(empty_host_sample);
         let caps = self.caps.lock().unwrap_or_else(|p| p.into_inner()).clone();
 
-        let workloads: Vec<_> = {
+        let mut workloads: Vec<_> = {
             let registry = self.workloads.lock().unwrap_or_else(|p| p.into_inner());
-            let mut list: Vec<_> = registry
+            registry
                 .values()
                 .map(|e| {
                     let guard = e.lock().unwrap_or_else(|p| p.into_inner());
                     self.summarize_locked(&guard)
                 })
-                .collect();
-            list.sort_by(|a, b| a.workload_id.as_str().cmp(b.workload_id.as_str()));
-            list
+                .collect()
         };
+        let finished_order: HashMap<_, _> = self
+            .finished_workloads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, id)| (id, index))
+            .collect();
+        let completion = |workload: &term_contracts::snapshot::WorkloadSummary| {
+            // A newly finished workload may already be visible just before it enters the ring.
+            workload.state.is_terminal().then(|| {
+                finished_order
+                    .get(&workload.workload_id)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            })
+        };
+        workloads.sort_unstable_by(|a, b| {
+            completion(a)
+                .cmp(&completion(b))
+                .then_with(|| a.workload_id.as_str().cmp(b.workload_id.as_str()))
+        });
         let queue: Vec<QueueEntry> = self.queue.snapshot();
 
         term_contracts::snapshot::Snapshot {
@@ -1367,15 +1397,18 @@ mod tests {
         assert!(handle.take_coalesced().is_empty());
     }
 
-    /// `workload.changed` keeps one pending frame per workload id; take
-    /// order is slots first, then workload ids sorted.
+    /// When several jobs finish before the writer wakes, keep the last state
+    /// of each job in the order those states were published.
     #[test]
     fn workload_frames_coalesce_per_id() {
         let (handle, _rx) = test_handle(4);
-        assert!(handle.send_workload_changed("w1", b"a".to_vec()));
-        assert!(handle.send_workload_changed("w2", b"b".to_vec()));
-        assert!(handle.send_workload_changed("w1", b"c".to_vec()));
-        assert_eq!(handle.take_coalesced(), vec![b"c".to_vec(), b"b".to_vec()]);
+        assert!(handle.send_workload_changed("w1", b"running".to_vec()));
+        assert!(handle.send_workload_changed("w2", b"finished first".to_vec()));
+        assert!(handle.send_workload_changed("w1", b"finished last".to_vec()));
+        assert_eq!(
+            handle.take_coalesced(),
+            vec![b"finished first".to_vec(), b"finished last".to_vec()]
+        );
     }
 }
 

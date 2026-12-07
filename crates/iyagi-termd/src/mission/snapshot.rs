@@ -8,9 +8,12 @@ use std::sync::Mutex;
 use term_contracts::ids::{ConnectionId, U64String};
 use term_contracts::mission::rpc::MissionSnapshotParams;
 use term_contracts::mission::types::{Entity, Id, SnapshotPage};
+use term_contracts::mission::{MissionErrorCode, MissionRpcError};
 use term_contracts::rpc::MAX_FRAME_BYTES;
-use term_storage::mission::types::{MissionSnapshotData, MissionStoreError, MissionStoreResult};
+use term_storage::mission::types::MissionSnapshotData;
 use term_storage::Storage;
+
+use super::service::MissionService;
 
 /// defaults.json snapshot budget knobs.
 const MAX_PER_CONNECTION: usize = 2;
@@ -52,26 +55,26 @@ impl SnapshotCache {
         storage: &Storage,
         conn: &ConnectionId,
         params: &MissionSnapshotParams,
-    ) -> MissionStoreResult<SnapshotPage> {
+    ) -> Result<SnapshotPage, MissionRpcError> {
         let now = std::time::Instant::now();
         if let Some(snapshot_id) = &params.snapshot_id {
-            return match self.page_from_cache(conn, snapshot_id, params, now) {
-                Ok(page) => Ok(page),
-                Err(error) => Err(error),
-            };
+            return self.page_from_cache(conn, snapshot_id, params, now);
         }
         if params.cursor.is_some() {
-            return Err(MissionStoreError::InvalidArgument(
-                "a cursor requires its snapshot_id".into(),
+            return Err(MissionRpcError::new(
+                MissionErrorCode::InvalidArgument,
+                "a cursor requires its snapshot_id",
             ));
         }
-        let materialized =
-            storage
-                .mission_snapshot(&params.mission_id)?
-                .ok_or(MissionStoreError::NotFound {
-                    what: "mission",
-                    id: params.mission_id.to_string(),
-                })?;
+        let materialized = storage
+            .mission_snapshot(&params.mission_id)
+            .map_err(MissionService::store_error)?
+            .ok_or_else(|| {
+                MissionRpcError::new(
+                    MissionErrorCode::NotFound,
+                    format!("mission {} not found", params.mission_id),
+                )
+            })?;
         let MissionSnapshotData {
             mission_id,
             revision,
@@ -113,7 +116,7 @@ impl SnapshotCache {
         snapshot_id: &Id,
         params: &MissionSnapshotParams,
         now: std::time::Instant,
-    ) -> MissionStoreResult<SnapshotPage> {
+    ) -> Result<SnapshotPage, MissionRpcError> {
         let mut guard = self
             .per_connection
             .lock()
@@ -131,20 +134,24 @@ impl SnapshotCache {
         let entry = &entries[position];
         if entry.mission_id != params.mission_id {
             // A cursor/snapshot used against another mission (01 §4).
-            return Err(MissionStoreError::InvalidArgument(format!(
-                "snapshot {} belongs to another mission",
-                snapshot_id
-            )));
+            return Err(MissionRpcError::new(
+                MissionErrorCode::InvalidArgument,
+                format!("snapshot {snapshot_id} belongs to another mission"),
+            ));
         }
         let offset: usize = match params.cursor.as_deref() {
             None => 0,
             Some(raw) => raw.parse().map_err(|_| {
-                MissionStoreError::InvalidArgument("cursor is not a page index".into())
+                MissionRpcError::new(
+                    MissionErrorCode::InvalidArgument,
+                    "cursor is not a page index",
+                )
             })?,
         };
         if offset > entry.entities.len() {
-            return Err(MissionStoreError::InvalidArgument(
-                "cursor points past the snapshot".into(),
+            return Err(MissionRpcError::new(
+                MissionErrorCode::InvalidArgument,
+                "cursor points past the snapshot",
             ));
         }
         let expires_at = expiry_string(entry.created_at);
@@ -152,10 +159,11 @@ impl SnapshotCache {
     }
 }
 
-fn expired(snapshot_id: &Id) -> MissionStoreError {
-    MissionStoreError::InvalidState(format!(
-        "snapshot {snapshot_id} expired or unknown; request a fresh snapshot (snapshot_id: null)"
-    ))
+fn expired(snapshot_id: &Id) -> MissionRpcError {
+    MissionRpcError::new(
+        MissionErrorCode::SnapshotExpired,
+        format!("snapshot {snapshot_id} expired or unknown; request a fresh snapshot (snapshot_id: null)"),
+    )
 }
 
 fn expiry_string(at: std::time::Instant) -> String {

@@ -29,12 +29,16 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::exec::BoundedSpool;
+
 /// Re-exported cap so the codex protocol path stays in lockstep with the
 /// generic exec path (03 §2: 1 MiB raw line maximum).
 pub use crate::exec::MAX_LINE_BYTES;
 
 /// Bounded stderr diagnostics tail kept by [`LivePeer`] (03 §2).
 const DIAGNOSTICS_TAIL_BYTES: usize = 8 * 1024;
+// Keep enough lookbehind to decode a four-byte character at the display cutoff.
+const STDERR_SPOOL_BYTES: usize = DIAGNOSTICS_TAIL_BYTES + 3;
 
 /// Why a send failed (broken pipe / child gone).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,7 +288,7 @@ pub struct LivePeer {
     stdin: Mutex<Option<ChildStdin>>,
     reader: Mutex<LineReader<ChildStdout>>,
     /// Bounded stderr tail (03 §2 diagnostics).
-    diagnostics: Arc<Mutex<String>>,
+    diagnostics: Arc<Mutex<BoundedSpool>>,
     /// Exit code observed at close (confirmed reap).
     exit_code: Mutex<Option<i32>>,
     closed: AtomicBool,
@@ -319,7 +323,7 @@ impl LivePeer {
             .stderr
             .take()
             .ok_or_else(|| PeerError("app-server stderr was not piped".into()))?;
-        let diagnostics = Arc::new(Mutex::new(String::new()));
+        let diagnostics = Arc::new(Mutex::new(BoundedSpool::new(STDERR_SPOOL_BYTES)));
         // Bounded stderr spool: keep only the tail.
         let tail = Arc::clone(&diagnostics);
         std::thread::Builder::new()
@@ -342,10 +346,8 @@ impl LivePeer {
 
     /// Bounded stderr tail captured so far (diagnostics only, 03 §2).
     pub fn diagnostics_tail(&self) -> String {
-        self.diagnostics
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        let mut spool = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
+        diagnostics_text(&mut spool)
     }
 
     /// Exit code after [`ProtocolPeer::close`] reaped the child.
@@ -554,19 +556,25 @@ fn decode_line(raw: &[u8]) -> Option<Value> {
     serde_json::from_slice(trimmed).ok()
 }
 
-/// Append-only bounded tail for stderr.
-fn spool_stderr<R: Read>(mut stderr: R, tail: &Mutex<String>) {
+fn diagnostics_text(spool: &mut BoundedSpool) -> String {
+    let mut text = spool.take_tail();
+    let mut cut = text.len().saturating_sub(DIAGNOSTICS_TAIL_BYTES);
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    text.drain(..cut);
+    text
+}
+
+/// Pipe reads can split a UTF-8 character. Retain bytes until the tail is requested.
+fn spool_stderr<R: Read>(mut stderr: R, tail: &Mutex<BoundedSpool>) {
     let mut chunk = [0u8; 1024];
     loop {
         match stderr.read(&mut chunk) {
             Ok(0) | Err(_) => return,
             Ok(n) => {
                 let mut tail = tail.lock().unwrap_or_else(|p| p.into_inner());
-                tail.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                if tail.len() > DIAGNOSTICS_TAIL_BYTES {
-                    let cut = tail.len() - DIAGNOSTICS_TAIL_BYTES;
-                    tail.drain(..cut);
-                }
+                tail.push_line(&chunk[..n]);
             }
         }
     }
@@ -576,6 +584,37 @@ fn spool_stderr<R: Read>(mut stderr: R, tail: &Mutex<String>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn capture_stderr(input: &[u8]) -> String {
+        let tail = Mutex::new(BoundedSpool::new(STDERR_SPOOL_BYTES));
+        spool_stderr(input, &tail);
+        diagnostics_text(&mut tail.into_inner().unwrap())
+    }
+
+    #[test]
+    fn stderr_preserves_utf8_across_pipe_reads() {
+        let output = format!("{}한글 오류", "x".repeat(1023));
+        assert_eq!(capture_stderr(output.as_bytes()), output);
+    }
+
+    #[test]
+    fn stderr_eviction_inside_a_character_keeps_the_latest_complete_text() {
+        let suffix = "x".repeat(DIAGNOSTICS_TAIL_BYTES - 2);
+        assert_eq!(capture_stderr(format!("한{suffix}").as_bytes()), suffix);
+        let suffix = "x".repeat(DIAGNOSTICS_TAIL_BYTES - 3);
+        let output = format!("earlier🙂{suffix}");
+        assert_eq!(capture_stderr(output.as_bytes()), suffix);
+    }
+
+    #[test]
+    fn malformed_stderr_stays_within_the_display_limit() {
+        let mut output = vec![0xff; DIAGNOSTICS_TAIL_BYTES];
+        output.extend_from_slice(b"end");
+        let tail = capture_stderr(&output);
+        assert!(tail.len() <= DIAGNOSTICS_TAIL_BYTES);
+        assert!(tail.contains(char::REPLACEMENT_CHARACTER));
+        assert!(tail.ends_with("end"));
+    }
 
     #[test]
     fn transcript_parser_reads_every_direction() {

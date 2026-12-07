@@ -580,7 +580,8 @@ pub(crate) enum Next {
     Done(Option<String>),
 }
 
-const INSTRUCTION_FORMAT: &str = "Reply with one short, specific instruction addressed to the agent \
+const INSTRUCTION_FORMAT: &str =
+    "Reply with one short, specific instruction addressed to the agent \
 in the language of the user's goal, without preamble or code fences.";
 const STOP_ON_DONE: &str = "If the entire goal has been achieved, reply DONE, optionally followed \
 by a colon and a one-line summary.";
@@ -1590,7 +1591,12 @@ fn out_of_credit(body: &[u8]) -> bool {
         ["/error/code", "/error/type", "/code", "/type"]
             .iter()
             .filter_map(|pointer| value.pointer(pointer).and_then(Value::as_str))
-            .any(|code| matches!(code, "insufficient_quota" | "quota_exceeded" | "insufficient_credits"))
+            .any(|code| {
+                matches!(
+                    code,
+                    "insufficient_quota" | "quota_exceeded" | "insufficient_credits"
+                )
+            })
     })
 }
 

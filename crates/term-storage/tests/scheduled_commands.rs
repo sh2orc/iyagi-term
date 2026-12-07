@@ -64,6 +64,39 @@ fn claim_is_due_scoped_atomic_and_counts_attempts() {
 }
 
 #[test]
+fn another_due_command_can_be_cancelled_while_one_is_firing() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = open(&dir.path().join("schedules.db3")).unwrap();
+    let session = SessionId::generate();
+    let a = pending(&session, "echo a", 2_000);
+    let b = pending(&session, "echo b", 2_000);
+    storage.insert_scheduled_command(a.clone()).unwrap();
+    storage.insert_scheduled_command(b.clone()).unwrap();
+
+    let firing = storage
+        .claim_next_due_scheduled_command(2_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(firing.status, ScheduledCommandStatus::Firing);
+    assert_eq!(firing.attempts, 1);
+    let waiting = if firing.schedule_id == a.schedule_id {
+        b
+    } else {
+        a
+    };
+    assert!(storage
+        .cancel_scheduled_command(&waiting.schedule_id, 2_001)
+        .unwrap());
+    assert!(!storage
+        .cancel_scheduled_command(&firing.schedule_id, 2_001)
+        .unwrap());
+    assert!(storage
+        .claim_next_due_scheduled_command(2_002)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn cancel_only_touches_pending_rows() {
     let dir = tempfile::TempDir::new().unwrap();
     let storage = open(&dir.path().join("schedules.db3")).unwrap();

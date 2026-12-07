@@ -274,6 +274,18 @@ pub fn get_request(
     }))
 }
 
+/// Candidates for global disk usage, in the same order as the active and archived lists.
+pub fn mission_ids_with_workspaces(conn: &Connection) -> MissionStoreResult<Vec<Id>> {
+    let mut statement = conn.prepare(
+        "SELECT m.id FROM orch_missions m
+         WHERE EXISTS (SELECT 1 FROM orch_entities e WHERE e.mission_id = m.id AND e.kind = 'workspace')
+         ORDER BY (m.archived_at IS NOT NULL), m.updated_at DESC, m.id DESC",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    rows.map(|row| Id::parse(&row?).map_err(|e| corrupt("workspace mission id", e)))
+        .collect()
+}
+
 /// mission.list keyset pagination: `updated_at DESC, id DESC` (07 §7).
 pub fn list_missions(
     conn: &Connection,

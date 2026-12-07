@@ -123,7 +123,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
     .map(token => quoteDropPath(token, currentPlatform())).join(" ");
   const stale = !sourceStillOpen(source);
   const working = agentActivityFromStatus(pane?.agent?.session_status) === "working";
-  const canArm = source.pid !== null && supportsHandoffReservation(source.agent, pane?.agent?.session_source) && (automationRuleId != null || !sourceAtLimit(pane));
+  const canArm = source.pid !== null && supportsHandoffReservation(source.agent, pane?.agent?.session_source, automationRuleId != null) && (automationRuleId != null || !sourceAtLimit(pane));
   return (
     <div className="handoff-dialog">
       <h2 id="handoff-title">{t(automationRuleId ? "automation.handoff.choose" : "handoff.title")}</h2>

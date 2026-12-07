@@ -126,7 +126,7 @@ impl ArtifactStore {
         let bytes = params.bytes.get() as i64;
         if bytes > MAX_ARTIFACT_BYTES {
             return Err((
-                MissionErrorCode::InvalidArgument,
+                MissionErrorCode::ArtifactLimit,
                 "bytes exceed the artifact limit".into(),
             ));
         }

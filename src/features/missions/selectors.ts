@@ -80,11 +80,28 @@ export function selectMissionMessages(state: MissionStoreState, missionId: strin
     .sort((a, b) => (a.created_at !== b.created_at ? (a.created_at < b.created_at ? -1 : 1) : a.id < b.id ? -1 : 1));
 }
 
+// 스토어는 실행 목록을 갱신할 때 새 객체를 만든다. 같은 목록을 보는 행과 모델 검색이 이력을 공유한다.
+const historiesBySnapshot = new WeakMap<MissionStoreState["runs"], Map<string, Run[]>>();
+
+function historiesByTask(runs: MissionStoreState["runs"]): Map<string, Run[]> {
+  const cached = historiesBySnapshot.get(runs);
+  if (cached) return cached;
+  const histories = new Map<string, Run[]>();
+  for (const run of Object.values(runs)) {
+    const history = histories.get(run.task_id);
+    if (history) history.push(run);
+    else histories.set(run.task_id, [run]);
+  }
+  for (const history of histories.values()) {
+    history.sort((a, b) => a.attempt - b.attempt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }
+  historiesBySnapshot.set(runs, histories);
+  return histories;
+}
+
 /** task 하나의 실행들(attempt 정렬 — 이력 확장용). */
 export function selectTaskRuns(state: MissionStoreState, taskId: string): Run[] {
-  return Object.values(state.runs)
-    .filter((run) => run.task_id === taskId)
-    .sort((a, b) => (a.attempt !== b.attempt ? a.attempt - b.attempt : a.id < b.id ? -1 : 1));
+  return historiesByTask(state.runs).get(taskId)?.slice() ?? [];
 }
 
 /** task의 대표 실행: active_run_id 우선, 없으면 최근 attempt. */
@@ -93,8 +110,8 @@ export function selectPrimaryRun(state: MissionStoreState, task: Task): Run | nu
     const active = state.runs[task.active_run_id];
     if (active) return active;
   }
-  const runs = selectTaskRuns(state, task.id);
-  return runs.length > 0 ? runs[runs.length - 1] : null;
+  const history = historiesByTask(state.runs).get(task.id);
+  return history ? history[history.length - 1] : null;
 }
 
 /** open Decision 목록(생성 순) — 배너·패널이 현재 질문을 고를 때 쓴다. */

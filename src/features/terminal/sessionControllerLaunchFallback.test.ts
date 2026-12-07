@@ -12,6 +12,7 @@ import { RpcClientError } from "../daemon/client";
 import { t } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { SessionController, type ShellSpec } from "./sessionController";
+import { MAX_PANES_PER_TAB } from "./splitTree";
 import { TerminalRegistry, type TerminalLike } from "./registry";
 
 const HOME = "/Users/me";
@@ -126,6 +127,29 @@ describe("새 터미널: 시작 경로를 쓸 수 없을 때", () => {
 
 describe("새 터미널: 고른 셸을 쓸 수 없을 때", () => {
   const fish: ShellSpec = { program: "/opt/homebrew/bin/fish", argv: ["-l"], label: "fish" };
+
+  it("창 한도로 거절된 셸 선택이 다음 탭의 기본 셸을 바꾸지 않는다", async () => {
+    const { controller, launches } = setup({});
+    try {
+      for (let i = 0; i < MAX_PANES_PER_TAB; i++) expect(controller.newTerminal()).toBe(true);
+      expect(controller.newTerminal(fish)).toBe(false);
+      controller.newTab();
+      expect(controller.newTerminal()).toBe(true);
+      await vi.waitFor(() => expect(launches).toHaveLength(MAX_PANES_PER_TAB + 1));
+      expect(launches.map(shellOf)).toEqual(Array(MAX_PANES_PER_TAB + 1).fill("/bin/zsh"));
+    } finally { controller.dispose(); }
+  });
+
+  it("첫 창과 분할에서 명시한 셸은 각각 그 창에서만 실행한다", async () => {
+    const { controller, launches } = setup({});
+    try {
+      expect(controller.newTerminal(fish)).toBe(true);
+      expect(controller.newTerminal({ program: "/bin/bash", argv: ["-l"], label: "bash" })).toBe(true);
+      expect(controller.newTerminal()).toBe(true);
+      await vi.waitFor(() => expect(launches).toHaveLength(3));
+      expect(launches.map(shellOf)).toEqual([fish.program, "/bin/bash", "/bin/zsh"]);
+    } finally { controller.dispose(); }
+  });
 
   it("지워진 셸 프로필이면 기본 셸로 열고 알린다", async () => {
     const { controller, launches } = setup({ missingPrograms: [fish.program], resolveShell: () => fish });

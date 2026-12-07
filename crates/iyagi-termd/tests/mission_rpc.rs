@@ -242,6 +242,30 @@ fn mission_create_snapshot_events_and_control_roundtrip() {
     assert_eq!(snapshot["revision"], "1");
     assert_eq!(snapshot["at_seq"], "1");
 
+    // Two newer snapshots evict the first on this connection. The UI uses
+    // SNAPSHOT_EXPIRED to discard partial pages and restart from the beginning.
+    let fresh = json!({"mission_id": mission_id, "snapshot_id": null, "cursor": null});
+    for _ in 0..2 {
+        client.request("mission.snapshot", fresh.clone()).unwrap();
+    }
+    let expired = client
+        .request(
+            "mission.snapshot",
+            json!({"mission_id": mission_id, "snapshot_id": snapshot["snapshot_id"], "cursor": "1"}),
+        )
+        .unwrap_err();
+    assert_eq!(expired["code"], "SNAPSHOT_EXPIRED");
+    let restarted = client.request("mission.snapshot", fresh).unwrap();
+    assert_ne!(restarted["snapshot_id"], snapshot["snapshot_id"]);
+    assert_eq!(restarted["entities"], snapshot["entities"]);
+    let wrong_mission = client
+        .request(
+            "mission.snapshot",
+            json!({"mission_id": uuid(), "snapshot_id": restarted["snapshot_id"], "cursor": "0"}),
+        )
+        .unwrap_err();
+    assert_eq!(wrong_mission["code"], "INVALID_ARGUMENT");
+
     // 5. Event tail carries the created event.
     let events = client
         .request(

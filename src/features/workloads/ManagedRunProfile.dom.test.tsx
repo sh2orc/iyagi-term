@@ -40,21 +40,44 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function mount(profiles: LaunchProfile[]) {
+async function mount(profiles: LaunchProfile[], { inlineProfile = false } = {}) {
   useProfilesStore.setState({ profiles });
   const launch = vi.fn(async (_request: LaunchRequest) => ({ workload_id: "w1", state: "QUEUED" }));
   const client = { systemSnapshot: async () => ({ capabilities: null }), workloadLaunch: launch } as unknown as DaemonClient;
   await act(async () => root.render(
-    <ManagedRunDialog client={client} platform="darwin" onOpenProfiles={vi.fn()} onOpenCompatibility={vi.fn()}
+    <ManagedRunDialog client={client} platform="darwin" onOpenProfiles={inlineProfile ? undefined : vi.fn()} onOpenCompatibility={vi.fn()}
       onLaunched={vi.fn()} onClose={vi.fn()} />,
   ));
   return {
     launch,
     select: container.querySelector<HTMLSelectElement>(`select[aria-label="${t("managed.profileAria")}"]`)!,
-    run: container.querySelector<HTMLButtonElement>('button[type="submit"]')!,
+    run: [...container.querySelectorAll<HTMLButtonElement>('button[type="submit"]')].find(button => button.textContent === t("managed.submit"))!,
     increase: container.querySelector<HTMLButtonElement>(`button[aria-label="${t("policy.reservation.increase")}"]`)!,
   };
 }
+
+it("인라인 프로필 저장과 관리 실행을 독립적으로 제출한다", async () => {
+  const profile = makeProfile("agent", 1);
+  const { launch, run } = await mount([profile], { inlineProfile: true });
+  const editor = container.querySelector<HTMLDetailsElement>("details.profile-edit")!;
+  editor.open = true;
+  const cwd = editor.querySelector<HTMLInputElement>(`input[aria-label="${t("profile.form.cwdAria")}"]`)!;
+  const save = editor.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(cwd, "/edited");
+    cwd.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => save.click());
+  expect(useProfilesStore.getState().profileById(profile.id)?.cwd).toBe("/edited");
+  expect(launch).not.toHaveBeenCalled();
+  expect(container.querySelector("form form")).toBeNull();
+  expect(save.form).toBe(cwd.form);
+  expect(run.form).toBe(container.querySelector<HTMLInputElement>(`input[aria-label="${t("managed.cwdAria")}"]`)!.form);
+  expect(run.form).not.toBe(save.form);
+  await act(async () => run.click());
+  expect(launch).toHaveBeenCalledTimes(1);
+  expect(launch).toHaveBeenCalledWith(expect.objectContaining({ profile_id: profile.id, cwd: "/edited" }));
+});
 
 function focusTerminal(cwd: string) {
   const pane: PaneMeta = {
@@ -63,6 +86,32 @@ function focusTerminal(cwd: string) {
   };
   act(() => useWorkbenchStore.setState({ panes: { p: pane }, focusedLeafId: pane.leafId }));
 }
+
+it.each([
+  { source: "프로필", profileCwd: "/profile", draft: "", expected: "/profile" },
+  { source: "터미널", profileCwd: "", draft: "   ", expected: "/terminal" },
+  { source: "직접 입력", profileCwd: "/profile", draft: "/new project", expected: "/new project" },
+])("작업 경로를 편집한 뒤 $source 경로로 실행한다", async ({ profileCwd, draft, expected }) => {
+  focusTerminal("/terminal");
+  const profile = { ...makeProfile("agent", 1), cwd: profileCwd };
+  const { launch, run } = await mount([profile]);
+  const input = container.querySelector<HTMLInputElement>(`input[aria-label="${t("managed.cwdAria")}"]`)!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, draft);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(input.value).toBe(draft);
+  if (draft.trim() === "") {
+    const hint = document.getElementById(input.getAttribute("aria-describedby")!);
+    expect(hint?.textContent).toBe(t("managed.cwdDefaultHint", { path: expected }));
+  } else {
+    expect(input.hasAttribute("aria-describedby")).toBe(false);
+  }
+  expect(run.disabled).toBe(false);
+  await act(async () => run.click());
+  expect(launch).toHaveBeenCalledWith(expect.objectContaining({ cwd: expected }));
+  expect(useProfilesStore.getState().profileById(profile.id)?.cwd).toBe(profileCwd);
+});
 
 it("프로필 기본 경로와 터미널 경로를 오가고 마지막으로 선택한 경로에서 실행한다", async () => {
   const project = "/projects/My App";

@@ -194,6 +194,46 @@ describe("workload memory storage", () => {
     expect(JSON.parse(data.get(WORKLOAD_MEMORY_STORAGE_KEY) ?? "null")).toEqual([["w-1", "last", "codex"]]);
   });
 
+  it.each(["quota", "missing"] as const)("keeps the latest recovery link for the pagehide flush after a %s storage failure", (failure) => {
+    vi.useFakeTimers();
+    stubStorage();
+    const storage = globalThis.localStorage;
+    const original = rememberWorkloadTitle({}, "finished", `Project build (${failure})`);
+    scheduleWorkloadMemorySave(original);
+    flushWorkloadMemorySave();
+    const recovered = rememberWorkloadRecovery(original, "finished", "replacement");
+    const write = vi.spyOn(storage, "setItem");
+    if (failure === "quota") write.mockImplementationOnce(() => { throw new Error("quota exceeded"); });
+    else vi.stubGlobal("localStorage", undefined);
+
+    scheduleWorkloadMemorySave(recovered);
+    vi.advanceTimersByTime(WORKLOAD_MEMORY_SAVE_INTERVAL_MS);
+    vi.stubGlobal("localStorage", storage);
+    expect(readWorkloadMemory()).toEqual(original);
+    flushWorkloadMemorySave();
+    expect(readWorkloadMemory()).toEqual(recovered);
+  });
+
+  it("retries unchanged workload memory on the next store update without polling an idle store", () => {
+    vi.useFakeTimers();
+    stubStorage();
+    const original = rememberWorkloadTitle({}, "job", "Starting");
+    scheduleWorkloadMemorySave(original);
+    flushWorkloadMemorySave();
+    const write = vi.spyOn(localStorage, "setItem").mockImplementationOnce(() => { throw new Error("storage busy"); });
+    const latest = rememberWorkloadTitle(original, "job", "Ready");
+    scheduleWorkloadMemorySave(latest);
+    vi.advanceTimersByTime(WORKLOAD_MEMORY_SAVE_INTERVAL_MS * 2);
+    expect(write).toHaveBeenCalledTimes(1);
+
+    scheduleWorkloadMemorySave(latest);
+    scheduleWorkloadMemorySave(latest);
+    vi.advanceTimersByTime(WORKLOAD_MEMORY_SAVE_INTERVAL_MS);
+    expect(readWorkloadMemory()).toEqual(latest);
+    flushWorkloadMemorySave();
+    expect(write).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps working when storage is missing or throws", () => {
     vi.stubGlobal("localStorage", undefined);
     expect(readWorkloadMemory()).toEqual({});

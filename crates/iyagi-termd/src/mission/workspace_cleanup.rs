@@ -424,25 +424,15 @@ impl MissionService {
                 missions.push(entry);
             }
             None => {
-                for archived in [false, true] {
-                    let mut cursor = None;
-                    loop {
-                        let (page, next) = self
-                            .storage
-                            .mission_list(cursor, 50, archived)
-                            .map_err(Self::store_error)?;
-                        for mission in page {
-                            let snapshot = workflow::load_entities(&self.storage, &mission.id)?;
-                            let entry =
-                                self.usage_entry(&snapshot, &mut budget, deadline, &mut registries);
-                            if entry.workspaces > 0 {
-                                missions.push(entry);
-                            }
-                        }
-                        match next {
-                            Some(next) => cursor = Some(next),
-                            None => break,
-                        }
+                let ids = self
+                    .storage
+                    .mission_ids_with_workspaces()
+                    .map_err(Self::store_error)?;
+                for id in ids {
+                    let snapshot = workflow::load_entities(&self.storage, &id)?;
+                    let entry = self.usage_entry(&snapshot, &mut budget, deadline, &mut registries);
+                    if entry.workspaces > 0 {
+                        missions.push(entry);
                     }
                 }
             }

@@ -210,7 +210,6 @@ export const SETTINGS_ITEMS: readonly SettingsItemDef[] = [
   item("tabSwitchEffect", "trackpad", ["animation", "애니메이션", "전환", "효과", "transition", "슬라이드", "slide", "motion", "모션"]),
   item("claudeFullAutonomy", "integrations", ["claude", "자율", "권한", "autonomy", "permissions"]),
   item("codexFullAutonomy", "integrations", ["codex", "자율", "권한", "autonomy", "permissions"]),
-  item("handoffModels", "integrations", ["model", "effort", "handoff", "모델", "추론", "전환"]),
   item("codexUsage", "integrations", ["codex", "subscription", "구독", "사용량", "quota"]),
   item("claudeUsage", "integrations", ["claude", "statusline", "구독", "사용량", "quota"]),
   item("apiKeyPool", "integrations", [

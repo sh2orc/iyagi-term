@@ -375,18 +375,27 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         f.sync_all()?;
     }
     #[cfg(not(windows))]
-    { fs::rename(&tmp, path) }
+    {
+        fs::rename(&tmp, path)
+    }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
-        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
         let from: Vec<_> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
         let to: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         // Both UTF-16 buffers remain terminated and live for the syscall.
-        unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) }
-            .map_err(std::io::Error::other)
+        unsafe {
+            MoveFileExW(
+                PCWSTR(from.as_ptr()),
+                PCWSTR(to.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .map_err(std::io::Error::other)
     }
 }
 

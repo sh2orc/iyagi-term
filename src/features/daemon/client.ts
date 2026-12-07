@@ -358,7 +358,7 @@ export type HandoffRuleAction =
   | { action: "clear"; source_id: string; after_seq: string }
   | (({ action: "arm" } | { action: "arm_automation"; rule_id: string }) & {
       source_id: string; pid: number; agent: string; conversation: string | null; after_seq: string;
-      resume_on_exit?: boolean; provider: string; model: string; request: LaunchRequest; prompt_header: string;
+      resume_on_exit?: boolean; switch_at_percent?: number; provider: string; model: string; request: LaunchRequest; prompt_header: string;
     });
 
 export interface HandoffContext {

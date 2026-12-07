@@ -390,7 +390,8 @@ pub async fn refresh(data_dir: &Path) -> ProviderUsage {
 }
 
 pub(crate) async fn handoff_usage() -> ProviderUsage {
-    let login = kimi_code_home().map_or(CliLogin::Missing, |home| read_cli_login(&home, unix_now()));
+    let login =
+        kimi_code_home().map_or(CliLogin::Missing, |home| read_cli_login(&home, unix_now()));
     read_usage(login, Ok(None), None).await
 }
 

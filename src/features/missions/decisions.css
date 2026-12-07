@@ -302,6 +302,11 @@
   font-size: 11px;
 }
 
+.mission-limits-row > .mission-area-error {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
 .mission-limits-actions {
   display: flex;
   flex-wrap: wrap;

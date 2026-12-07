@@ -6,8 +6,10 @@
 
 import { runOnTerminalPage } from "./layoutPage";
 import { AboutDialog } from "./AboutDialog";
+import { navigableMenuIndexes } from "./ActionMenu";
 import { usePreferences } from "../store/preferences";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { useController } from "./controllerContext";
 import { pasteTooLargeText } from "../features/monitor/statusStrings";
@@ -77,9 +79,11 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
     <div className={`modal-backdrop${modal.kind === "quit" || modal.kind === "about" ? " quit-backdrop" : ""}`} role="presentation" onMouseDown={dismiss}>
       <div
         ref={dialogRef}
+        data-kind={modal.kind}
         className={`modal${modal.kind === "quit" ? " quit-modal" : modal.kind === "about" ? " about-modal" : ""}`}
         role="dialog"
-        aria-labelledby={modal.kind === "handoff" ? "handoff-title" : modal.kind === "quit" ? "quit-title" : modal.kind === "about" ? "about-title" : modal.kind === "mission-list" ? "mission-list-title" : undefined}
+        aria-labelledby={modal.kind === "memory-diagnostics" ? "memory-diagnostics-title" :
+          modal.kind === "handoff" ? "handoff-title" : modal.kind === "quit" ? "quit-title" : modal.kind === "about" ? "about-title" : modal.kind === "mission-list" ? "mission-list-title" : undefined}
         aria-describedby={modal.kind === "quit" ? "quit-description" : undefined}
         aria-modal="true"
         onMouseDown={(e) => e.stopPropagation()}
@@ -96,6 +100,7 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
       >
         {modal.kind === "close-panes" ? <ClosePanesDialog {...modal} /> : null}
         {modal.kind === "about" ? <AboutDialog version={modal.version} onClose={closeModal} /> : null}
+        {modal.kind === "memory-diagnostics" ? <MemoryDiagnosticsDialog report={modal.report} onClose={closeModal} /> : null}
         {modal.kind === "quit" ? <QuitDialog sessions={modal.sessions} /> : null}
         {modal.kind === "palette" ? <Palette /> : null}
         {modal.kind === "search" ? <SearchDialog /> : null}
@@ -150,6 +155,7 @@ function Palette(): JSX.Element {
   const missionProtocol = useWorkbenchStore((s) => s.missionProtocol);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
+  const listRef = useRef<HTMLUListElement>(null);
 
   // 데몬이 mission_protocol을 선언하지 않으면 AI 작업 명령은 비활성 + 사유(개발 빌드),
   // 프로덕션 빌드에서는 숨긴다. 데몬이 앱보다 새로우면 앱 업데이트를 안내한다.
@@ -257,7 +263,18 @@ function Palette(): JSX.Element {
   );
 
   const filtered = commands.filter((c) => paletteCommandMatches(c, query));
-  const clamped = Math.min(selected, Math.max(filtered.length - 1, 0));
+  const enabled = navigableMenuIndexes(filtered);
+  const position = Math.max(0, enabled.indexOf(selected));
+  const activeIndex = enabled[position] ?? -1;
+  const reveal = (index: number) => {
+    listRef.current?.children[index]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  };
+  const moveSelection = (step: 1 | -1) => {
+    const next = enabled[position + step] ?? activeIndex;
+    if (next < 0) return;
+    setSelected(next);
+    reveal(next);
+  };
   const runCommand = (index: number): void => {
     const command = filtered[index];
     if (!command || command.disabled) return;
@@ -277,13 +294,13 @@ function Palette(): JSX.Element {
     if (!(event.target instanceof HTMLInputElement)) return;
     switch (event.key) {
       case "ArrowDown":
-        setSelected(Math.min(clamped + 1, Math.max(0, filtered.length - 1)));
+        moveSelection(1);
         break;
       case "ArrowUp":
-        setSelected(Math.max(clamped - 1, 0));
+        moveSelection(-1);
         break;
       case "Enter":
-        runCommand(clamped);
+        runCommand(activeIndex);
         break;
       default:
         return;
@@ -293,7 +310,7 @@ function Palette(): JSX.Element {
   };
 
   return (
-    <div onKeyDown={handlePaletteKey}>
+    <div className="command-palette" onKeyDown={handlePaletteKey}>
       <input
         className="palette-input"
         autoFocus
@@ -303,26 +320,28 @@ function Palette(): JSX.Element {
         role="combobox"
         aria-expanded="true"
         aria-controls="palette-listbox"
-        aria-activedescendant={filtered[clamped] ? `palette-option-${clamped}` : undefined}
+        aria-activedescendant={activeIndex >= 0 ? `palette-option-${activeIndex}` : undefined}
         onChange={(e) => {
           setQuery(e.target.value);
           setSelected(0);
+          if (listRef.current) listRef.current.scrollTop = 0;
         }}
       />
-      <ul className="palette-list" id="palette-listbox" role="listbox">
+      <ul ref={listRef} className="palette-list" id="palette-listbox" role="listbox">
         {filtered.map((cmd, index) => (
           <li
             key={cmd.label}
             role="option"
-            aria-selected={index === clamped}
+            aria-selected={index === activeIndex}
+            aria-disabled={cmd.disabled || undefined}
             id={`palette-option-${index}`}
           >
             <button
               type="button"
-              className={index === clamped ? "palette-selected" : undefined}
+              className={index === activeIndex ? "palette-selected" : undefined}
               disabled={cmd.disabled}
               title={cmd.disabledReason}
-              onMouseEnter={() => setSelected(index)}
+              onMouseMove={() => { if (!cmd.disabled) setSelected(index); }}
               onClick={() => runCommand(index)}
             >
               {cmd.label}
@@ -428,31 +447,68 @@ function SearchDialog(): JSX.Element {
         )}
       </div>
       {statusKey ? <p className="muted" role="status">{t(statusKey)}</p> : null}
-      {scope === "journal" && journalResults ? (
-        <div className="search-journal-results">
-          {journalResults.matches.length === 0 ? (
-            <p className="muted">{t("search.none")}</p>
-          ) : (
-            <ul>
-              {journalResults.matches.map((match) => (
-                <li key={`${match.session_id}:${match.seq}`}>
-                  <button
-                    type="button"
-                    onClick={() => controller.focusSessionPane(match.session_id)}
-                    title={t("search.journal.goto")}
-                  >
-                    <span className="search-journal-session">{match.session_id.slice(0, 8)}</span>
-                    <span className="search-journal-line">{match.line}</span>
+      {scope === "journal" && journalResults ? <JournalSearchResults result={journalResults} /> : null}
+    </div>
+  );
+}
+
+function JournalSearchResults({ result }: { result: SessionSearchResult }): JSX.Element {
+  const { t } = useI18n();
+  const controller = useController();
+  const id = useId();
+  const openSessions = useWorkbenchStore(useShallow((s) => new Set(Object.values(s.panes).map((pane) => pane.sessionId))));
+  return (
+    <div className="search-journal-results">
+      {result.matches.length === 0 ? <p className="muted" role="status">{t("search.none")}</p> : (
+        <ul>
+          {result.matches.map((match, index) => {
+            const lineId = `${id}-line-${index}`;
+            const excerpt = (
+              <>
+                <span className="search-journal-session" title={match.session_id}>{match.session_id.slice(0, 8)}</span>
+                <span className="search-journal-line" id={lineId}>{match.line}</span>
+              </>
+            );
+            return (
+              <li key={`${match.session_id}:${match.seq}`}>
+                {openSessions.has(match.session_id) ? (
+                  <button type="button" className="search-journal-excerpt" title={t("search.journal.goto")}
+                    tabIndex={0} onClick={() => controller.focusSessionPane(match.session_id)}>
+                    {excerpt}
                   </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          {journalResults.truncated ? (
-            <p className="muted">{t("search.journal.truncated")}</p>
-          ) : null}
-        </div>
-      ) : null}
+                ) : <div className="search-journal-excerpt">{excerpt}</div>}
+                <button type="button" tabIndex={0} aria-describedby={lineId} onClick={() => void controller.copyText(match.line)}>
+                  {t("search.journal.copyExcerpt")}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {result.truncated ? <p className="muted">{t("search.journal.truncated")}</p> : null}
+    </div>
+  );
+}
+
+function MemoryDiagnosticsDialog({ report, onClose }: { report: string; onClose: () => void }): JSX.Element {
+  const { t } = useI18n();
+  return (
+    <div className="notice-dialog">
+      <h2 id="memory-diagnostics-title">{t("diagnostics.memory.title")}</h2>
+      <p id="memory-diagnostics-copy-hint">{t("diagnostics.memory.manualCopy")}</p>
+      <textarea
+        className="palette-input"
+        rows={8}
+        aria-labelledby="memory-diagnostics-title"
+        aria-describedby="memory-diagnostics-copy-hint"
+        value={report}
+        readOnly
+        autoFocus
+        onFocus={event => event.currentTarget.select()}
+      />
+      <div className="modal-actions">
+        <button type="button" tabIndex={0} onClick={onClose}>{t("notice.confirm")}</button>
+      </div>
     </div>
   );
 }
@@ -484,9 +540,8 @@ function QuitDialog({ sessions }: { sessions: number }): JSX.Element {
   const [busy, setBusy] = useState<"keep" | "terminate" | null>(null);
   const decide = (terminate: boolean) => {
     if (busy) return;
-    if (remember) usePreferences.getState().setQuitBehavior(terminate ? "terminate" : "keep");
     setBusy(terminate ? "terminate" : "keep");
-    void controller.confirmQuit(terminate).finally(() => setBusy(null));
+    void controller.confirmQuit(terminate, { remember }).finally(() => setBusy(null));
   };
   return (
     <div

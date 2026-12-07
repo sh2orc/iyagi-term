@@ -145,8 +145,10 @@ pub fn launch(state: Arc<DaemonState>, request: LaunchRequest) -> Result<LaunchO
         }
     }
 
-    if request.mode == LaunchMode::Shell && request.profile_id == "iyagi-handoff-claude"
-        && request.claude_provider.is_none() {
+    if request.mode == LaunchMode::Shell
+        && request.profile_id == "iyagi-handoff-claude"
+        && request.claude_provider.is_none()
+    {
         crate::handoff::check_claude_login(&request, &canonical_cwd)?;
     }
 
@@ -255,7 +257,10 @@ fn launch_shell(
     // `note_workload_terminal`까지 가지 않는 경로다).
     match record_intent(state, request, &request.policy, &workload_id, &session_id) {
         Ok(RecordOutcome::Created) => {}
-        Ok(RecordOutcome::Existing { workload_id: existing, state: ws }) => {
+        Ok(RecordOutcome::Existing {
+            workload_id: existing,
+            state: ws,
+        }) => {
             state.gateway.forget_workload(&workload_id);
             return existing_outcome(state, &existing, ws);
         }
@@ -1216,9 +1221,14 @@ fn register_workload(
         gate_exit_code: Mutex::new(None),
         connection: TerminalConnection::Detached,
         shell_pid: None,
-        kimi_handoff_effort: request.env_overrides.get("KIMI_MODEL_THINKING_EFFORT")
-            .filter(|value| request.profile_id == "iyagi-handoff-kimi" &&
-                matches!(value.as_str(), "low" | "medium" | "high" | "xhigh" | "max")).cloned(),
+        kimi_handoff_effort: request
+            .env_overrides
+            .get("KIMI_MODEL_THINKING_EFFORT")
+            .filter(|value| {
+                request.profile_id == "iyagi-handoff-kimi"
+                    && matches!(value.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
+            })
+            .cloned(),
         agent: None,
         finalized: false,
         // 선택자(비밀 아님)만 남긴다. redactor는 토큰 사본을 쥐므로 곧바로

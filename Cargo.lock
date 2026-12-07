@@ -2195,6 +2195,7 @@ version = "0.1.29"
 dependencies = [
  "base64 0.22.1",
  "core-foundation",
+ "dunce",
  "libc",
  "objc2",
  "objc2-app-kit",

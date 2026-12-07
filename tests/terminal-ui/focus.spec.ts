@@ -214,6 +214,57 @@ test("typing reaches the focused pane right after a tab switch, by shortcut and 
   await expectTyped(page, "clicked tab");
 });
 
+for (const key of ["Space", "Enter"]) {
+  test(`closing a background tab with ${key} keeps the current terminal selected`, async ({ page }) => {
+    await openSecondTab(page);
+    await expectPaneFocused(page);
+    const tabs = page.getByRole("tab");
+    const current = tabs.nth(1);
+    const currentId = await current.getAttribute("data-tab-id");
+    const close = tabs.first().getByRole("button");
+    await close.focus();
+    await page.keyboard.down(key);
+    expect(await current.getAttribute("aria-selected")).toBe("true");
+    await page.keyboard.up(key);
+
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toHaveAttribute("data-kind", "close-panes");
+    if (key === "Space") {
+      await page.keyboard.press("Escape");
+      await expect(tabs).toHaveCount(2);
+    } else {
+      await dialog.getByRole("button", { name: /^(창만 닫기|Close panes only)$/ }).press("Enter");
+      await expect(tabs).toHaveCount(1);
+    }
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole("tab", { selected: true })).toHaveAttribute("data-tab-id", currentId!);
+    await expectTyped(page, "still in second tab");
+  });
+}
+
+test("command palette keeps the selected command and search field visible in a short window", async ({ page }) => {
+  await page.setViewportSize({ width: 760, height: 400 });
+  const keys = await shortcuts(page);
+  await page.keyboard.press(keys.palette);
+  const input = page.getByRole("combobox");
+  const list = page.getByRole("listbox");
+  await expect(input).toBeFocused();
+  const originalTop = await input.evaluate(element => element.getBoundingClientRect().top);
+  const options = list.getByRole("option").filter({ has: page.locator("button:enabled") });
+  const count = await options.count();
+  for (let i = 1; i < count; i++) await page.keyboard.press("ArrowDown");
+
+  await expect(options.last()).toHaveAttribute("aria-selected", "true");
+  await expect(options.last()).toBeInViewport({ ratio: 1 });
+  expect(await list.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+  expect(await input.evaluate(element => element.getBoundingClientRect().top)).toBe(originalTop);
+  await expect(input).toBeFocused();
+
+  await input.fill("team");
+  expect(await list.evaluate(element => element.scrollTop)).toBe(0);
+  await expect(list.getByRole("option", { selected: true })).toBeInViewport({ ratio: 1 });
+});
+
 test("Esc closes a dialog without a close button and typing continues where it was", async ({ page }) => {
   const keys = await shortcuts(page);
   await page.keyboard.press(keys.palette);

@@ -11,7 +11,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use term_contracts::{
     error::ErrorCode,
@@ -20,6 +20,7 @@ use term_contracts::{
     snapshot::AgentUsageLimits,
     RpcError, U64String,
 };
+use term_integrations::subscriptions::ProviderUsage;
 use term_storage::RequestResolution;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -31,6 +32,9 @@ struct Reservation {
     after_seq: U64String,
     #[serde(default)]
     resume_on_exit: bool,
+    /// Switch once the source has this much quota left or less (0 = at the limit).
+    #[serde(default)]
+    switch_at_percent: u8,
     provider: String,
     model: String,
     request: LaunchRequest,
@@ -323,6 +327,7 @@ pub(crate) fn rpc(state: &DaemonState, params: Value) -> Result<Value, RpcError>
                 || r.request.profile_id != format!("iyagi-handoff-{kind}")
                 || r.request.claude_provider.is_some() != (r.provider == "zai")
                 || r.prompt_header.len() > 8192
+                || r.switch_at_percent > 100
                 || !r.request.env_overrides.iter().all(|(k, v)| {
                     kind == "kimi" && k == "KIMI_MODEL_THINKING_EFFORT" && v.len() <= 32
                 })
@@ -450,12 +455,37 @@ pub(crate) fn rpc(state: &DaemonState, params: Value) -> Result<Value, RpcError>
 
 pub(crate) const LIMIT_FRESH_MS: u64 = 300_000;
 
-fn exhausted(limits: AgentUsageLimits, now: u64) -> bool {
+/// A CLI without turn reports (Kimi without its hooks) counts as idle after this
+/// much silence with no child process running.
+const HOOKLESS_QUIET_MS: u64 = 10_000;
+/// The status bar polls subscriptions once a minute. Kimi's probe is an uncached request.
+const SOURCE_PROBE_EVERY: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct KimiUsageCache {
+    checked_at: Option<Instant>,
+    usage: Option<ProviderUsage>,
+}
+
+impl KimiUsageCache {
+    fn read(&mut self, probe: impl FnOnce() -> Option<ProviderUsage>) -> Option<&ProviderUsage> {
+        if self
+            .checked_at
+            .is_none_or(|at| at.elapsed() >= SOURCE_PROBE_EVERY)
+        {
+            self.usage = probe();
+            self.checked_at = Some(Instant::now());
+        }
+        self.usage.as_ref()
+    }
+}
+
+fn exhausted(limits: AgentUsageLimits, switch_at_percent: u8, now: u64) -> bool {
     [limits.five_hour, limits.seven_day, limits.provider_window]
         .into_iter()
         .flatten()
         .any(|w| {
-            w.used_percent >= 100
+            w.used_percent.saturating_add(switch_at_percent) >= 100
                 && w.resets_at_unix_ms.map_or(
                     now.saturating_sub(limits.observed_at_unix_ms) < LIMIT_FRESH_MS,
                     |reset| reset > now,
@@ -463,10 +493,41 @@ fn exhausted(limits: AgentUsageLimits, now: u64) -> bool {
         })
 }
 
+/// The source's account quota, read like the status bar does, is at or below the
+/// threshold. Only Kimi: Claude and Codex report their own limits to the daemon,
+/// and an OpenCode source does not say which account it uses.
+fn subscription_below(usage: &ProviderUsage, switch_at_percent: u8, now: u64) -> bool {
+    usage.status == "ready"
+        && usage
+            .observed_at
+            .is_some_and(|at| now.saturating_sub(at) <= 300)
+        && usage.windows.iter().any(|w| {
+            !w.id.starts_with("model-scoped:")
+                && w.remaining_percent <= f64::from(switch_at_percent)
+                && w.resets_at.is_none_or(|at| at > now)
+        })
+}
+
+/// The source reports its own limits (Claude's status line) at or past the threshold.
+fn reported_low(state: &DaemonState, rule: &Rule) -> bool {
+    let r = &rule.reservation;
+    state
+        .session(&r.source_id)
+        .and_then(|s| state.workload_entry(&s.workload_id))
+        .is_some_and(|entry| {
+            let entry = entry.lock().unwrap_or_else(|p| p.into_inner());
+            entry.agent.as_ref().is_some_and(|a| {
+                a.pid == r.pid
+                    && a.usage_limits
+                        .is_some_and(|l| exhausted(l, r.switch_at_percent, wall_now_ms()))
+            })
+        })
+}
+
 fn source_ready(
     state: &DaemonState,
     rule: &Rule,
-    writer_exhausted: bool,
+    external_quota_low: bool,
 ) -> Result<bool, RpcError> {
     let r = &rule.reservation;
     let Some(session) = state.session(&r.source_id) else {
@@ -480,6 +541,9 @@ fn source_ready(
     if state.guard_view(&session.workload_id).0.is_suspended() {
         return Ok(false);
     }
+    // Read before the workload lock: never hold both.
+    let quiet = rule.automation.is_some()
+        && automation_handoff::screen_quiet(state, &r.source_id, HOOKLESS_QUIET_MS);
     let entry = state
         .workload_entry(&session.workload_id)
         .ok_or_else(|| invalid("source workload ended"))?;
@@ -499,13 +563,17 @@ fn source_ready(
     {
         return Err(invalid("source conversation changed"));
     }
+    // A rule target without turn reports is held from writing while the quota is
+    // low, so silence there means the CLI finished its turn.
+    let idle = agent.session_status.as_deref() == Some("idle")
+        || (agent.session_status.is_none() && quiet);
     Ok(
         (conversation.is_none() || agent.session_id.as_ref() == conversation)
-            && agent.session_status.as_deref() == Some("idle")
-            && (writer_exhausted
+            && idle
+            && (external_quota_low
                 || agent
                     .usage_limits
-                    .is_some_and(|limits| exhausted(limits, wall_now_ms()))),
+                    .is_some_and(|limits| exhausted(limits, r.switch_at_percent, wall_now_ms()))),
     )
 }
 
@@ -567,7 +635,7 @@ fn observe_source(state: &DaemonState, rule: &Rule) -> Result<Option<Checkpoint>
             agent.session_status.as_deref() == Some("idle")
                 && agent
                     .usage_limits
-                    .is_some_and(|l| exhausted(l, wall_now_ms())),
+                    .is_some_and(|l| exhausted(l, r.switch_at_percent, wall_now_ms())),
             agent.session_id.clone(),
         )
     };
@@ -749,9 +817,9 @@ fn available(
     now: u64,
 ) -> bool {
     if usage.status != "ready"
-        || !usage
+        || usage
             .observed_at
-            .is_some_and(|at| now.saturating_sub(at) <= 300)
+            .is_none_or(|at| now.saturating_sub(at) > 300)
     {
         return false;
     }
@@ -861,6 +929,7 @@ fn resolve_launch(state: &Arc<DaemonState>, rule: &Rule, result: Status) -> Resu
 fn tick(
     state: &Arc<DaemonState>,
     rule: &mut Rule,
+    source_usage: Option<&ProviderUsage>,
     target_available: impl FnOnce(&Reservation) -> bool,
 ) -> Result<(), RpcError> {
     let r = &rule.reservation;
@@ -916,6 +985,12 @@ fn tick(
         None
     };
     let writer_exhausted = intent.as_ref().is_some_and(|i| i.writer_exhausted);
+    let source_at_threshold = || {
+        writer_exhausted
+            || source_usage.is_some_and(|usage| {
+                subscription_below(usage, r.switch_at_percent, wall_now_ms() / 1000)
+            })
+    };
     let context = if recovering {
         let cp = rule
             .checkpoint
@@ -932,13 +1007,13 @@ fn tick(
     } else {
         // A surviving process owned by the previous daemon cannot be attached
         // to the new daemon. Wait for it to end instead of running both CLIs.
-        if !state
+        if state
             .session(&r.source_id)
-            .is_some_and(|s| !s.actor_finalized.load(Ordering::Acquire))
+            .is_none_or(|s| s.actor_finalized.load(Ordering::Acquire))
         {
             return Ok(());
         }
-        if !source_ready(state, rule, writer_exhausted)? {
+        if !source_ready(state, rule, source_at_threshold())? {
             return Ok(());
         }
         let context = crate::handoff::prepare(
@@ -966,7 +1041,7 @@ fn tick(
         if recovery_context(state, rule)?.is_none() {
             return Ok(());
         }
-    } else if !source_ready(state, rule, writer_exhausted)?
+    } else if !source_ready(state, rule, source_at_threshold())?
         || crate::handoff::process_children(r.pid).is_none_or(|c| !c.is_empty())
     {
         return Ok(());
@@ -1039,6 +1114,8 @@ fn tick(
 pub(crate) fn run(state: Arc<DaemonState>) {
     let shutdown = state.shutdown.subscribe();
     let mut retry_after = HashMap::new();
+    // These reservations share the local CLI account, but can use different thresholds.
+    let mut kimi_usage = KimiUsageCache::default();
     while !*shutdown.borrow() {
         let rules: Vec<_> = state
             .handoffs
@@ -1059,6 +1136,7 @@ pub(crate) fn run(state: Arc<DaemonState>) {
             if *shutdown.borrow() {
                 return;
             }
+            let mut source_usage = None;
             if rule.state == Status::Armed {
                 if observe(&state, &rule.reservation.source_id).is_err() {
                     continue;
@@ -1074,14 +1152,36 @@ pub(crate) fn run(state: Arc<DaemonState>) {
                     continue;
                 };
                 rule = current;
+                let r = &rule.reservation;
+                if r.agent == "kimi" {
+                    source_usage = kimi_usage.read(|| {
+                        state
+                            .runtime
+                            .block_on(term_integrations::subscriptions::handoff_usage(
+                                "kimi",
+                                &crate::paths::default_data_dir(),
+                                state.paths.root(),
+                            ))
+                    });
+                }
+                // Only the destination probe backs off. The source writer must
+                // stay held between attempts while its allowance is low.
+                if let Some(binding) = &rule.automation {
+                    let low = source_usage.is_some_and(|usage| {
+                        subscription_below(usage, r.switch_at_percent, wall_now_ms() / 1000)
+                    });
+                    if low || reported_low(&state, &rule) {
+                        binding.hold(&state, &r.source_id);
+                    }
+                }
                 if retry_after
-                    .get(&rule.reservation.request.request_id)
-                    .is_some_and(|time| std::time::Instant::now() < *time)
+                    .get(&r.request.request_id)
+                    .is_some_and(|until| Instant::now() < *until)
                 {
                     continue;
                 }
             }
-            if let Err(e) = tick(&state, &mut rule, |r| {
+            if let Err(e) = tick(&state, &mut rule, source_usage, |r| {
                 if !verified_route(&r.provider, &r.model) {
                     return false;
                 }
@@ -1097,7 +1197,7 @@ pub(crate) fn run(state: Arc<DaemonState>) {
                 if e == invalid("target subscription unavailable") {
                     retry_after.insert(
                         rule.reservation.request.request_id.clone(),
-                        std::time::Instant::now() + Duration::from_secs(60),
+                        Instant::now() + Duration::from_secs(60),
                     );
                 } else if e != storage_error() {
                     let _ = transition(&state, &rule, Status::Failed { error: e.message });
@@ -1127,9 +1227,9 @@ mod tests {
 
     #[test]
     fn expired_source_limits_and_unmatched_opencode_logins_do_not_qualify() {
-        assert!(exhausted(limit(100, Some(200)), 199));
-        assert!(!exhausted(limit(100, Some(200)), 200));
-        assert!(!exhausted(limit(100, None), 300_100));
+        assert!(exhausted(limit(100, Some(200)), 0, 199));
+        assert!(!exhausted(limit(100, Some(200)), 0, 200));
+        assert!(!exhausted(limit(100, None), 0, 300_100));
         let open = json!({"openai":{"type":"oauth","accountId":"one"}});
         assert!(!matching_accounts(
             &open,
@@ -1173,6 +1273,55 @@ mod tests {
         assert!(!available(&usage, "different", 1301));
         usage.windows.remove(0);
         assert!(!available(&usage, "different", 1000));
+    }
+
+    #[test]
+    fn the_switch_threshold_applies_to_reported_limits_and_the_source_subscription() {
+        use term_integrations::subscriptions::{ProviderUsage, UsageWindow};
+        let mut limits = limit(100, Some(200));
+        limits.five_hour.as_mut().unwrap().used_percent = 96;
+        assert!(!exhausted(limits, 0, 150));
+        assert!(exhausted(limits, 5, 150));
+        assert!(!exhausted(limits, 3, 150));
+        let window = |id: &str, remaining| UsageWindow {
+            id: id.into(),
+            label: id.into(),
+            used_percent: 100.0 - remaining,
+            remaining_percent: remaining,
+            window_duration_minutes: None,
+            resets_at: None,
+            used: None,
+            limit: None,
+        };
+        let mut usage = ProviderUsage {
+            provider: "kimi",
+            display_name: "Kimi Code",
+            status: "ready",
+            reason_code: None,
+            detail: None,
+            plan: None,
+            observed_at: Some(1000),
+            windows: vec![window("weekly", 40.0), window("five-hour", 4.0)],
+        };
+        let mut cache = KimiUsageCache::default();
+        let first = cache.read(|| Some(usage.clone())).unwrap();
+        assert!(subscription_below(first, 5, 1000));
+        let second = cache
+            .read(|| panic!("same account was probed twice"))
+            .unwrap();
+        assert!(!subscription_below(second, 3, 1000));
+        cache.checked_at = Instant::now().checked_sub(SOURCE_PROBE_EVERY);
+        assert!(cache.read(|| None).is_none());
+        assert!(cache
+            .read(|| panic!("failed probe repeated without waiting"))
+            .is_none());
+        // A stale reading or an elapsed reset says nothing about the quota now.
+        assert!(!subscription_below(&usage, 5, 1301));
+        usage.windows[1].resets_at = Some(900);
+        assert!(!subscription_below(&usage, 5, 1000));
+        // Model-scoped buckets do not describe the whole account.
+        usage.windows = vec![window("model-scoped:k3-primary", 0.0)];
+        assert!(!subscription_below(&usage, 5, 1000));
     }
 
     #[test]
@@ -1257,7 +1406,7 @@ mod tests {
         rpc(state, arm.clone()).unwrap();
         *state.handoffs.lock().unwrap() = Store::new(&dir);
         set_status("busy");
-        tick(state, &mut current(), |_| {
+        tick(state, &mut current(), None, |_| {
             panic!("busy source probed a target")
         })
         .unwrap();
@@ -1276,8 +1425,8 @@ mod tests {
             assert!(Instant::now() < deadline, "missing source output");
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(tick(state, &mut current(), |_| false).is_err());
-        tick(state, &mut current(), |_| {
+        assert!(tick(state, &mut current(), None, |_| false).is_err());
+        tick(state, &mut current(), None, |_| {
             rpc(state, cancel).unwrap();
             true
         })
@@ -1285,7 +1434,7 @@ mod tests {
         assert_eq!(state.storage.sessions().unwrap().len(), 1);
         rpc(state, arm).unwrap();
         let mut launched = current();
-        tick(state, &mut launched, |_| true).unwrap();
+        tick(state, &mut launched, None, |_| true).unwrap();
         let result = rpc(state, json!({"action":"list"})).unwrap();
         assert_eq!(result[0]["status"], "completed");
         let target_id = &result[0]["session_id"];
@@ -1308,7 +1457,7 @@ mod tests {
         assert!(matches!(launched.state, Status::Launching { .. }));
         assert!(transition(state, &current(), launched.state.clone()).unwrap());
         *state.handoffs.lock().unwrap() = Store::new(&dir);
-        tick(state, &mut current(), |_| {
+        tick(state, &mut current(), None, |_| {
             panic!("replayed a committed launch")
         })
         .unwrap();

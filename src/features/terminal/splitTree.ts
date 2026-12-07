@@ -334,12 +334,11 @@ export function adjustRatio(splitNode: SplitNode, parent: Size, delta: number): 
 /** Update one split node's ratio by id (immutable path rewrite). */
 export function withRatio(node: SplitNode, splitId: string, ratio: number): SplitNode {
   if (node.kind === "leaf") return node;
-  return {
-    ...node,
-    ratio: node.id === splitId ? ratio : node.ratio,
-    first: withRatio(node.first, splitId, ratio),
-    second: withRatio(node.second, splitId, ratio),
-  };
+  if (node.id === splitId) return node.ratio === ratio ? node : { ...node, ratio };
+  const first = withRatio(node.first, splitId, ratio);
+  if (first !== node.first) return { ...node, first };
+  const second = withRatio(node.second, splitId, ratio);
+  return second === node.second ? node : { ...node, second };
 }
 
 /** Find the split node with the given id (divider lookup). */

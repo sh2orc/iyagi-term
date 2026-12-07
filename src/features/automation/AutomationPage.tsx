@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
-import { RpcClientError, type DaemonClient } from "../daemon/client";
+import { RpcClientError, type DaemonClient, type HandoffRule } from "../daemon/client";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
@@ -27,6 +27,7 @@ import { useHandoffRules } from "../terminal/autoHandoff";
 import { agentDisplayName } from "../terminal/agentNames";
 import { abbreviateHome } from "../terminal/displayPath";
 import { useScheduleStore } from "../schedule/scheduleStore";
+import { usePreferences } from "../../store/preferences";
 import {
   countdownText,
   formatDuration,
@@ -71,6 +72,7 @@ import {
   type LiveTerminal,
   type TextMode,
 } from "./automationForm";
+import { HandoffModelSettings } from "../terminal/HandoffModelFields";
 import { isUnknownMethod, useAutomationStore } from "./automationStore";
 import "./automation.css";
 
@@ -232,7 +234,7 @@ export function AutomationPage({ client, handoffController }: {
   const live = useMemo(() => liveTerminals(tabs, panes), [tabs, panes]);
   const handoffSources = useMemo(() => live.flatMap(terminal => {
     const pane = panes[terminal.leafId];
-    if (pane?.phase !== "live" || !pane.agent || !supportsHandoffReservation(pane.agent.agent, pane.agent.session_source)) return [];
+    if (pane?.phase !== "live" || !pane.agent || !supportsHandoffReservation(pane.agent.agent, pane.agent.session_source, true)) return [];
     const source = handoffSource(pane);
     return source?.pid != null ? [source] : [];
   }), [live, panes]);
@@ -242,6 +244,7 @@ export function AutomationPage({ client, handoffController }: {
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const [onceOutcomes, setOnceOutcomes] = useState<Map<string, OnceOutcome> | null>(null);
+  const [terminalQuery, setTerminalQuery] = useState("");
   // 쓰다 만 폼으로 돌아오면 고치던 규칙은 세부 설정부터 펼쳐 둔다.
   const [advancedOpen, setAdvancedOpen] = useState(() => useAutomationStore.getState().draft?.editingRuleId != null);
   const [error, setError] = useState<string | null>(null);
@@ -272,6 +275,7 @@ export function AutomationPage({ client, handoffController }: {
   useEffect(() => {
     useAutomationStore.setState({ draft: formHasDraft(form) ? form : null });
   }, [form]);
+  const handoffRows = useHandoffRules((s) => s.rules);
   const formSources = useMemo(() => handoffSources.filter(source =>
     (form.targetKind === "all" || form.sessionIds.includes(source.sessionId))
     && (form.agentMode !== "only" || form.agents.includes(source.agent))),
@@ -283,6 +287,10 @@ export function AutomationPage({ client, handoffController }: {
   }, []);
   const [ai, setAi] = useState<AiConnectionState>({ status: "idle", config: null });
   const wantsAi = form.textMode === "ai" && form.trigger !== "once";
+  // 한도 전환은 AI가 쓰는 규칙만 받는다(이어받는 CLI에 목표를 넘긴다). 멈춘 규칙에는 예약이 걸리지 않는다.
+  const handoffBlocked = !wantsAi ? "automation.handoff.needsAi"
+    : form.editingRuleId !== null && rules.find((r) => r.rule_id === form.editingRuleId)?.status !== "active"
+      ? "automation.handoff.needsActive" : null;
   // 멈춘 규칙 카드의 "AI 연결"로 왔다 — 연결을 읽은 뒤 바로 고치는 칸을 펼치고 키 칸에 초점을 둔다.
   const [aiFix, setAiFix] = useState(false);
 
@@ -364,6 +372,7 @@ export function AutomationPage({ client, handoffController }: {
     const store = useWorkbenchStore.getState();
     const preselect = live.find((terminal) => terminal.leafId === store.automationLeafId) ?? null;
     setForm(defaultForm(preselect, Date.now()));
+    setTerminalQuery("");
     setAdvancedOpen(false);
     setError(null);
     setOnceOutcomes(null);
@@ -393,6 +402,7 @@ export function AutomationPage({ client, handoffController }: {
           outcomes.set(id, onceOutcome(labelFor(id), result));
         });
         const incomplete = [...outcomes.values()].some((item) => item.status !== "scheduled");
+        setTerminalQuery("");
         setOnceOutcomes(incomplete ? outcomes : null);
         if (incomplete) {
           const { tabs, panes } = useWorkbenchStore.getState();
@@ -437,26 +447,27 @@ export function AutomationPage({ client, handoffController }: {
     setError(null);
     try {
       const spec = specFromForm(form);
-      if (form.editingRuleId) {
-        const saved = await client.automationUpdate({ rule_id: form.editingRuleId, spec });
-        // 멈춰 둔 규칙은 고쳐도 멈춘 채로 남는다 — 저장만으로는 다시 입력하지 않는다고 알린다.
-        flashToast(t(saved.status === "paused" ? "automation.form.savedPaused" : "automation.form.saved"));
-      } else {
-        const choice = spec.writer && form.handoffChoice;
-        const plan = choice && handoffController ? await planHandoffs(handoffController, formSources, choice, labelFor) : null;
-        const saved = await client.automationCreate({ spec });
-        if (plan && handoffController) {
-          try {
-            flashToast(await armHandoffs(handoffController, plan, saved.rule_id, labelFor));
-          } catch (err) {
-            // The rule exists. Retry reservations from its card without recreating it.
-            const message = messageOf(err);
-            setActionError({ key: ruleErrorKey(saved.rule_id), message });
-            flashToast(message);
-          }
-        } else {
-          flashToast(t("automation.form.created"));
+      // 고칠 때는 이 규칙의 예약이 아직 없는 터미널만 새로 예약한다(planHandoffs가 거른다).
+      const choice = spec.writer && handoffBlocked === null ? form.handoffChoice : "";
+      const plan = choice && handoffController
+        ? await planHandoffs(handoffController, formSources, choice, labelFor, form.editingRuleId ?? undefined)
+        : null;
+      const saved = form.editingRuleId
+        ? await client.automationUpdate({ rule_id: form.editingRuleId, spec })
+        : await client.automationCreate({ spec });
+      if (plan?.length && handoffController) {
+        try {
+          flashToast(await armHandoffs(handoffController, plan, saved.rule_id, labelFor));
+        } catch (err) {
+          // The rule exists. Retry reservations from its card without recreating it.
+          const message = messageOf(err);
+          setActionError({ key: ruleErrorKey(saved.rule_id), message });
+          flashToast(message);
         }
+      } else {
+        // 멈춰 둔 규칙은 고쳐도 멈춘 채로 남는다 — 저장만으로는 다시 입력하지 않는다고 알린다.
+        flashToast(t(!form.editingRuleId ? "automation.form.created"
+          : saved.status === "paused" ? "automation.form.savedPaused" : "automation.form.saved"));
       }
       resetForm();
       // 요청이 가는 동안 화면을 떠났으면 폼 효과가 초안을 지우지 못한다 — 여기서 지운다.
@@ -468,7 +479,7 @@ export function AutomationPage({ client, handoffController }: {
       submitting.current = false;
       setBusy(false);
     }
-  }, [ai, client, form, handoffController, formSources, labelFor, live, onceOutcomes, resetForm, t]);
+  }, [ai, client, form, handoffBlocked, handoffController, formSources, labelFor, live, onceOutcomes, resetForm, t]);
 
   const run = useCallback(
     async (key: string, work: (c: AutomationPageClient) => Promise<unknown>) => {
@@ -514,6 +525,7 @@ export function AutomationPage({ client, handoffController }: {
     (rule: AutomationRule, mode: "edit" | "copy", fixConnection = false) => {
       const draft = formFromRule(rule, live, Date.now());
       setForm(mode === "copy" ? { ...draft, editingRuleId: null } : draft);
+      setTerminalQuery("");
       setOnceOutcomes(null);
       setAdvancedOpen(true);
       setError(null);
@@ -652,7 +664,10 @@ export function AutomationPage({ client, handoffController }: {
                       name="automation-target"
                       value={kind}
                       checked={form.targetKind === kind}
-                      onChange={() => update({ targetKind: kind })}
+                      onChange={() => {
+                        setTerminalQuery("");
+                        update({ targetKind: kind });
+                      }}
                     />
                     {t(`automation.form.target.${kind}`)}
                   </label>
@@ -665,6 +680,8 @@ export function AutomationPage({ client, handoffController }: {
                   live={live}
                   selected={form.sessionIds}
                   homeDir={homeDir}
+                  query={terminalQuery}
+                  onQueryChange={setTerminalQuery}
                   onChange={(sessionIds) => update({ sessionIds })}
                 />
               )}
@@ -807,10 +824,6 @@ export function AutomationPage({ client, handoffController }: {
                   {t(ai.status === "ready" && !ai.supportsContinuous
                     ? "automation.form.continuous.unsupported" : "automation.form.continuous.hint")}
                 </small>
-                {!editing && handoffController && <HandoffPicker
-                  value={form.handoffChoice} sources={formSources} busy={busy}
-                  onChange={handoffChoice => update({ handoffChoice })}
-                />}
                 <AiConnectionPanel
                   client={client}
                   state={ai}
@@ -863,6 +876,19 @@ export function AutomationPage({ client, handoffController }: {
             )}
             <small className="automation-hint">{t("automation.form.text.hint")}</small>
           </fieldset>
+
+          {!isOnce && handoffController ? (
+            <HandoffSection
+              value={form.handoffChoice}
+              sources={formSources}
+              reserved={editing ? Object.values(handoffRows).filter((row) =>
+                row.automation_rule_id === form.editingRuleId && row.status === "armed") : []}
+              blocked={handoffBlocked && t(handoffBlocked)}
+              busy={busy}
+              labelFor={labelFor}
+              onChange={(handoffChoice) => update({ handoffChoice })}
+            />
+          ) : null}
 
           <p className="automation-safety-summary">{t("automation.form.safetySummary")}</p>
           {wantsAi && !form.continuous && form.maxFires.trim() ? (
@@ -1141,6 +1167,7 @@ export function AutomationPage({ client, handoffController }: {
                         target.session_id === source.sessionId && target.phase !== "done")
                         && (rule.spec.target.kind === "all" || !rule.spec.agents?.length || rule.spec.agents.includes(source.agent)));
                       const plan = await planHandoffs(handoffController, sources, "auto", labelFor, rule.rule_id);
+                      if (!plan.length) throw new Error(t("automation.handoff.alreadyReserved"));
                       flashToast(await armHandoffs(handoffController, plan, rule.rule_id, labelFor));
                     }) : undefined}
                   onFireNow={() =>
@@ -1696,9 +1723,31 @@ function TerminalPicker(props: {
   live: readonly LiveTerminal[];
   selected: readonly string[];
   homeDir: string | null;
+  query: string;
+  onQueryChange: (query: string) => void;
   onChange: (sessionIds: string[]) => void;
 }): JSX.Element {
   const { t } = useI18n();
+  const searchRef = useRef<HTMLInputElement>(null);
+  const query = props.query.trim().toLowerCase();
+  const visible = useMemo(() => {
+    if (!query) return props.live;
+    const terms = query.split(/\s+/);
+    return props.live.filter(item => {
+      const agent = item.agent ? agentDisplayName(item.agent) : "";
+      const path = item.cwd ? abbreviateHome(item.cwd, props.homeDir) : "";
+      const text = [item.tabName, item.title, item.agent, agent, item.cwd, path].join(" ").toLowerCase();
+      return terms.every(term => text.includes(term));
+    });
+  }, [query, props.live, props.homeDir]);
+  const groups = useMemo(() => groupByTab(visible), [visible]);
+  const selected = useMemo(() => new Set(props.selected), [props.selected]);
+  const hiddenSelected = useMemo(() => {
+    if (!query) return 0;
+    const hidden = new Set(selected);
+    for (const item of visible) hidden.delete(item.sessionId);
+    return hidden.size;
+  }, [query, selected, visible]);
   if (props.live.length === 0) {
     return <p className="automation-empty">{t("automation.form.target.none")}</p>;
   }
@@ -1707,54 +1756,107 @@ function TerminalPicker(props: {
     props.onChange(on ? [...rest, sessionId] : rest);
   };
   return (
-    <div className="automation-picker">
-      {groupByTab(props.live).map((group) => (
-        <div key={group.tabId} className="automation-picker-group">
-          <div className="automation-picker-head">
-            <span className="automation-picker-tab">{group.tabName}</span>
-            {group.items.length > 1 ? (
-              <button
-                type="button"
-                onClick={() => {
-                  const ids = group.items.map((item) => item.sessionId);
-                  props.onChange([...props.selected.filter((id) => !ids.includes(id)), ...ids]);
-                }}
-              >
-                {t("automation.form.target.selectTab")}
-              </button>
-            ) : null}
-          </div>
-          {group.items.map((item) => (
-            <label key={item.sessionId} className="automation-picker-item">
-              <input
-                type="checkbox"
-                checked={props.selected.includes(item.sessionId)}
-                onChange={(event) => toggle(item.sessionId, event.target.checked)}
-              />
-              <span className="automation-picker-title">{item.title}</span>
-              {item.agent ? <span className="automation-picker-agent">{agentDisplayName(item.agent)}</span> : null}
-              {item.cwd ? (
-                <span className="automation-picker-cwd" title={item.cwd}>
-                  {abbreviateHome(item.cwd, props.homeDir)}
-                </span>
-              ) : null}
-            </label>
+    <>
+      {(props.live.length > 1 || props.query !== "") && (
+        <div className="automation-picker-search">
+          <input
+            type="search"
+            ref={searchRef}
+            value={props.query}
+            aria-label={t("automation.form.target.search")}
+            placeholder={t("automation.form.target.search")}
+            onChange={event => props.onQueryChange(event.target.value)}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === "Enter") event.preventDefault();
+              if (event.key === "Escape" && props.query !== "") {
+                event.preventDefault();
+                event.stopPropagation();
+                props.onQueryChange("");
+              }
+            }}
+          />
+          {props.query !== "" && (
+            <button type="button" onClick={() => {
+              props.onQueryChange("");
+              searchRef.current?.focus();
+            }}>{t("automation.form.target.clearSearch")}</button>
+          )}
+        </div>
+      )}
+      {query && (
+        <small className="automation-hint" role="status">
+          {t("automation.form.target.searchCount", { matches: visible.length, selected: selected.size })}
+          {hiddenSelected > 0 && " · " + t("automation.form.target.hiddenSelected", { n: hiddenSelected })}
+        </small>
+      )}
+      {groups.length > 0 && (
+        <div className="automation-picker">
+          {groups.map((group) => (
+            <div key={group.tabId} className="automation-picker-group">
+              <div className="automation-picker-head">
+                <span className="automation-picker-tab">{group.tabName}</span>
+                {group.items.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ids = group.items.map((item) => item.sessionId);
+                      props.onChange([...new Set([...props.selected, ...ids])]);
+                    }}
+                  >
+                    {t(query ? "automation.form.target.selectMatches" : "automation.form.target.selectTab")}
+                  </button>
+                )}
+              </div>
+              {group.items.map((item) => (
+                <label key={item.leafId} className="automation-picker-item">
+                  <input
+                    type="checkbox"
+                    checked={selected.has(item.sessionId)}
+                    onChange={(event) => toggle(item.sessionId, event.target.checked)}
+                  />
+                  <span className="automation-picker-title">{item.title}</span>
+                  {item.agent && <span className="automation-picker-agent">{agentDisplayName(item.agent)}</span>}
+                  {item.cwd && (
+                    <span className="automation-picker-cwd" title={item.cwd}>
+                      {abbreviateHome(item.cwd, props.homeDir)}
+                    </span>
+                  )}
+                </label>
+              ))}
+            </div>
           ))}
         </div>
-      ))}
-    </div>
+      )}
+    </>
   );
 }
 
-function HandoffPicker({ value, sources, busy, onChange }: {
+/** 예약·미리보기에 보이는 이어받는 AI 이름(Z.ai는 Claude Code로 돈다). */
+function handoffName(provider: string): string {
+  return provider === "zai" ? "Claude Code · Z.ai" : agentDisplayName(provider);
+}
+
+/**
+ * 4. 한도 전환 — 규칙의 AI 터미널이 한도에 걸리면 다른 CLI가 목표와 최근 기록을 받아 한 번 이어간다.
+ * 고르는 것은 이 규칙의 예약이고, 모델·추론 강도는 모든 전환이 같이 쓰는 기본값이다.
+ */
+function HandoffSection({ value, sources, reserved, blocked, busy, labelFor, onChange }: {
   value: AutomationFormState["handoffChoice"];
   sources: HandoffSource[];
+  /** 고치는 규칙에 이미 걸린 예약. */
+  reserved: readonly HandoffRule[];
+  /** 고를 수 없는 까닭(AI가 쓰지 않는 규칙·멈춘 규칙). */
+  blocked: string | null;
   busy: boolean;
+  labelFor: (sessionId: string) => string;
   onChange: (choice: AutomationFormState["handoffChoice"]) => void;
 }): JSX.Element {
   const { t } = useI18n();
   const [choices, setChoices] = useState<HandoffCandidate[] | null>(null);
   const [opened, setOpened] = useState(Boolean(value));
+  const switchAt = usePreferences(s => s.handoffSwitchPercent);
+  const setSwitchAt = usePreferences(s => s.setHandoffSwitchPercent);
   // The list is a preview. Saving rechecks availability before creating the rule.
   useEffect(() => {
     if (!opened) return;
@@ -1767,24 +1869,37 @@ function HandoffPicker({ value, sources, busy, onChange }: {
   if (value && choices) {
     for (const source of sources) {
       const target = chooseHandoff(choices, source, value);
-      const name = !target ? t("automation.handoff.noneAvailable")
-        : target.provider === "zai" ? "Claude Code · Z.ai" : agentDisplayName(target.kind);
-      preview.add(`${agentDisplayName(source.agent)} → ${name}`);
+      preview.add(`${agentDisplayName(source.agent)} → ${target ? handoffName(target.provider) : t("automation.handoff.noneAvailable")}`);
     }
   }
-  return <>
-    <label className="automation-label" htmlFor="automation-handoff">{t("automation.handoff.onLimit")}</label>
-    <select id="automation-handoff" value={value} disabled={busy} onFocus={() => setOpened(true)}
-      onChange={event => { setOpened(true); onChange(event.target.value as AutomationFormState["handoffChoice"]); }}>
-      <option value="">{t("automation.handoff.off")}</option>
-      <option value="auto">{t("automation.handoff.auto")}</option>
-      {AUTOMATION_AGENTS.filter(agent => agent === value || !choices || choices.some(c => c.kind === agent))
-        .map(agent => <option key={agent} value={agent}>{agentDisplayName(agent)}</option>)}
-    </select>
-    {value && <small className="automation-hint" role="status">
-      {sources.length ? [t("automation.handoff.scope"), ...preview].join(" · ") : t("automation.handoff.noSources")}
-    </small>}
-  </>;
+  return (
+    <fieldset className="automation-field automation-basic-field">
+      <legend><span className="automation-section-number" aria-hidden="true">4</span>{t("automation.handoff.onLimit")}</legend>
+      <small className="automation-hint">{t("automation.handoff.help")}</small>
+      <label className="automation-label" htmlFor="automation-handoff">{t("automation.handoff.target")}</label>
+      <select id="automation-handoff" value={value} disabled={busy || blocked !== null} onFocus={() => setOpened(true)}
+        onChange={event => { setOpened(true); onChange(event.target.value as AutomationFormState["handoffChoice"]); }}>
+        <option value="">{t("automation.handoff.off")}</option>
+        <option value="auto">{t("automation.handoff.auto")}</option>
+        {AUTOMATION_AGENTS.filter(agent => agent === value || !choices || choices.some(c => c.kind === agent))
+          .map(agent => <option key={agent} value={agent}>{agentDisplayName(agent)}</option>)}
+      </select>
+      {blocked ? <small className="automation-hint">{blocked}</small>
+        : value ? <small className="automation-hint" role="status">
+          {sources.length ? [t("automation.handoff.scope"), ...preview].join(" · ") : t("automation.handoff.noSources")}
+        </small> : null}
+      {reserved.length ? <small className="automation-hint">
+        {t("automation.handoff.current", {
+          list: reserved.map(row => `${labelFor(row.source_id)} → ${handoffName(row.provider)}`).join(", "),
+        })}
+      </small> : null}
+      <label className="automation-label" htmlFor="automation-handoff-percent">{t("automation.handoff.switchAt")}</label>
+      <input id="automation-handoff-percent" type="number" min={0} max={100} step={1} value={switchAt}
+        onChange={event => setSwitchAt(Number(event.target.value))} />
+      <small className="automation-hint">{t("automation.handoff.switchAtHint")}</small>
+      <HandoffModelSettings />
+    </fieldset>
+  );
 }
 
 function RuleCard(props: {
@@ -2070,7 +2185,7 @@ function TargetRow(props: {
       {last ? <span className="automation-target-when">{last}</span> : null}
       {source && props.handoffRuleId && <button type="button" onClick={() =>
         useWorkbenchStore.getState().openModal({ kind: "handoff", source, automationRuleId: props.handoffRuleId })}>
-        {reservation ? t("automation.handoff.reserved", { name: reservation.provider }) : t("automation.handoff.choose")}
+        {reservation ? t("automation.handoff.reserved", { name: handoffName(reservation.provider) }) : t("automation.handoff.choose")}
       </button>}
     </li>
   );

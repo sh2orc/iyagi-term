@@ -45,10 +45,13 @@ it.each([true, false])("파일 변경 내역의 확인 여부(%s)에 따라 승�
   seedStore({ missions: [mission], decisions: [decision] });
   const handle = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={()=>{}} />);
   try {
+    const buttons = handle.container.querySelectorAll<HTMLButtonElement>("[data-testid=decision-option]");
+    expect(buttons[0].disabled).toBe(true);
+    expect(buttons[1].disabled).toBe(false);
+    expect(handle.container.textContent).toContain(t("missions.decision.approvalLoading"));
     await flushAsync();
     expect(handle.container.textContent).toContain("/outside");
     expect(handle.container.textContent).not.toContain("private-provider-id");
-    const buttons = handle.container.querySelectorAll<HTMLButtonElement>("[data-testid=decision-option]");
     expect(buttons[0].disabled).toBe(!available);
     expect(buttons[1].disabled).toBe(false);
     if (available) {
@@ -57,6 +60,54 @@ it.each([true, false])("파일 변경 내역의 확인 여부(%s)에 따라 승�
       expect(handle.container.querySelector("pre")?.textContent).toContain("<script>untrusted()</script>");
       expect(handle.container.querySelector("script")).toBeNull();
     } else expect(handle.container.textContent).toContain("전체 변경 내역을 확인할 수 없어");
+  } finally { handle.unmount(); }
+});
+
+it.each([
+  ["조회 실패", null],
+  ["빈 요청", JSON.stringify({ provider_request_id: "req-1", question: "  " })],
+])("승인 내용을 확인할 수 없는 경우(%s)에는 거절만 전송할 수 있다", async (_reason, body) => {
+  const client = installMockClient();
+  const mission = fakeMission();
+  const decision = fakeDecision(mission.id, {
+    kind: "approval", options: [{ id: "accept", label: "Allow" }, { id: "decline", label: "Deny" }],
+    ...(body === null ? {} : { question_ref: await uploadMockText(client, body) }),
+  });
+  if (body === null) vi.spyOn(client, "artifactRead").mockRejectedValue(new Error("disconnected"));
+  const answer = vi.spyOn(client, "missionDecisionAnswer").mockResolvedValue(mutationResult(mission));
+  seedStore({ missions: [mission], decisions: [decision] });
+  const handle = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => {}} />);
+  try {
+    await flushAsync();
+    const accept = handle.container.querySelector<HTMLButtonElement>("[data-option-id=accept]")!;
+    const decline = handle.container.querySelector<HTMLButtonElement>("[data-option-id=decline]")!;
+    expect(accept.disabled).toBe(true);
+    expect(handle.container.querySelector("[data-testid=decision-question]")?.textContent).toBe(
+      t(body === null ? "missions.decision.questionError" : "missions.decision.approvalEmpty"),
+    );
+    click(accept);
+    click(decline);
+    await flushAsync();
+    expect(answer).toHaveBeenCalledTimes(1);
+    expect(answer.mock.calls[0][0]).toMatchObject({ decision_id: decision.id, option_id: "decline" });
+  } finally { handle.unmount(); }
+});
+
+it("일반 텍스트로 저장된 이전 승인 요청도 내용을 읽은 뒤 승인할 수 있다", async () => {
+  const client = installMockClient();
+  const mission = fakeMission();
+  const body = "Allow running git status in /repo?";
+  const decision = fakeDecision(mission.id, {
+    kind: "approval", question_ref: await uploadMockText(client, body), options: [{ id: "accept", label: "Allow" }],
+  });
+  seedStore({ missions: [mission], decisions: [decision] });
+  const handle = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => {}} />);
+  try {
+    const accept = handle.container.querySelector<HTMLButtonElement>("[data-option-id=accept]")!;
+    expect(accept.disabled).toBe(true);
+    await flushAsync();
+    expect(handle.container.querySelector("[data-testid=decision-question]")?.textContent).toBe(body);
+    expect(accept.disabled).toBe(false);
   } finally { handle.unmount(); }
 });
 

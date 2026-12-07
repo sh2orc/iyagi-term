@@ -90,6 +90,7 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
   const entry = useMissionEntryState();
   const [filter, setFilter] = useState<MissionListFilter>("all");
   const [query, setQuery] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
   const [lists, setLists] = useState<Record<ListKind, Mission[] | null>>({ active: null, archived: null });
   const [loading, setLoading] = useState<Record<ListKind, boolean>>({ active: false, archived: false });
   const [loadError, setLoadError] = useState<{ which: ListKind; error: MissionUiError } | null>(null);
@@ -320,7 +321,30 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
       className="mission-list-dialog"
       data-testid="mission-list"
       onKeyDown={(event) => {
-        if (event.key === "Escape") props.onClose();
+        if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          props.onClose();
+          return;
+        }
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+
+        if (event.target === searchRef.current) {
+          const first = event.currentTarget.querySelector<HTMLButtonElement>(".mission-list-open");
+          if (event.key === "ArrowDown" && first) {
+            event.preventDefault();
+            first.focus();
+          }
+          return;
+        }
+        if (!(event.target instanceof HTMLButtonElement)) return;
+        const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(".mission-list-open"));
+        const index = buttons.indexOf(event.target);
+        if (index < 0) return;
+        event.preventDefault();
+        const next = event.key === "ArrowDown" ? buttons[index + 1] : buttons[index - 1] ?? searchRef.current;
+        next?.focus();
       }}
     >
       <header className="mission-list-header">
@@ -335,15 +359,18 @@ export function MissionList(props: { onClose: () => void }): JSX.Element {
         {nothingAtAll ? null : newMissionButton}
       </header>
       <input
+        ref={searchRef}
         type="search"
         className="palette-input mission-list-search"
         autoFocus
         value={query}
         placeholder={t("missions.list.search")}
         aria-label={t("missions.list.search")}
+        aria-describedby="mission-list-keyboard-hint"
         onChange={(event) => setQuery(event.target.value)}
         data-testid="mission-list-search"
       />
+      <small className="muted" id="mission-list-keyboard-hint">{t("missions.list.keyboardHint")}</small>
       <div className="mission-list-filters" role="group" aria-label={t("missions.list.filterAria")}>
         {MISSION_LIST_FILTERS.map((candidate) => {
           const count = countFor(candidate);

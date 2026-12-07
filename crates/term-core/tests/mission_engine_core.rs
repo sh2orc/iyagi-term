@@ -194,6 +194,49 @@ fn e04_cycle_self_missing_and_cross_edges_reject_the_whole_plan() {
 }
 
 #[test]
+fn a_task_can_explicitly_depend_on_its_parent() {
+    let binding = Id::generate();
+    let m = mission(&binding);
+    let limits = MissionLimits::load();
+    let mut parent = candidate(
+        "parent",
+        TaskKind::Implement,
+        Some(Role::Builder),
+        &binding,
+        &[],
+    );
+    parent
+        .spec
+        .requirement_ids
+        .push(m.requirements[0].id.clone());
+    let mut child = candidate(
+        "child",
+        TaskKind::Implement,
+        Some(Role::Builder),
+        &binding,
+        &["parent"],
+    );
+    child.spec.parent_key = Some("parent".into());
+    let mut proposed = [child, parent];
+    let objectives = refs(&proposed);
+
+    let plan = validate_proposal(&m, &[], &proposed, &[], &objectives, &limits).unwrap();
+    let [parent_task, child_task] = plan.tasks.as_slice() else {
+        panic!("expected both tasks in dependency order");
+    };
+    assert_eq!(parent_task.id, proposed[1].id);
+    assert_eq!(child_task.id, proposed[0].id);
+    assert_eq!(child_task.parent_task_id.as_ref(), Some(&parent_task.id));
+    assert_eq!(child_task.depends_on, std::slice::from_ref(&parent_task.id));
+
+    proposed[0].spec.depends_on_keys.push("parent".into());
+    assert!(matches!(
+        validate_proposal(&m, &[], &proposed, &[], &objectives, &limits),
+        Err(PlanError::Graph(PlanGraphError::DuplicateEdge(_, _)))
+    ));
+}
+
+#[test]
 fn e05_retiring_a_succeeded_task_is_refused() {
     let binding = Id::generate();
     let m = mission(&binding);

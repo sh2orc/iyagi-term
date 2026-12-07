@@ -24,8 +24,10 @@ import {
   selectLiveRunCount,
   selectMissionTitle,
   selectOpenDecisionCount,
+  selectPrimaryRun,
   selectSucceededTaskCount,
   selectTaskList,
+  selectTaskRuns,
 } from "./selectors";
 
 const mission = (id: string, title: string, createdAt: string): Mission =>
@@ -73,6 +75,42 @@ beforeEach(() => {
 });
 
 describe("mission selectors — 05 §5 label 규칙", () => {
+  it("여러 할 일의 이력과 대표 실행을 찾을 때 같은 실행 목록을 한 번만 순회한다", () => {
+    const tasks = Array.from({ length: 24 }, (_, index) => task(`t-${index}`, "m-1", index, "succeeded"));
+    const records = tasks.map((item, index) => ({
+      ...run(`r-${index}`, "m-1", "succeeded"), task_id: item.id, attempt: 1,
+    }));
+    let scans = 0;
+    const runs = new Proxy(Object.fromEntries(records.map(record => [record.id, record])), {
+      ownKeys(target) {
+        scans++;
+        return Reflect.ownKeys(target);
+      },
+    });
+    const state = { ...useMissionStore.getState(), runs };
+    for (const [index, item] of tasks.entries()) {
+      expect(selectTaskRuns(state, item.id)).toEqual([records[index]]);
+      expect(selectPrimaryRun(state, item)).toBe(records[index]);
+    }
+    expect(scans).toBe(1);
+  });
+
+  it("활성 실행을 우선하고 없으면 시도 번호·ID 순서의 마지막 기록을 쓴다", () => {
+    const item = task("t-1", "m-1", 1, "running");
+    const first = { ...run("r-old", "m-1", "failed"), attempt: 1 };
+    const earlierId = { ...run("r-a", "m-1", "failed"), attempt: 2 };
+    const laterId = { ...run("r-z", "m-1", "running"), attempt: 2 };
+    const state = { ...useMissionStore.getState(), runs: {
+      [laterId.id]: laterId, [first.id]: first, [earlierId.id]: earlierId,
+    } };
+    const history = selectTaskRuns(state, item.id);
+    expect(history).toEqual([first, earlierId, laterId]);
+    history.reverse();
+    expect(selectPrimaryRun(state, { ...item, active_run_id: first.id })).toBe(first);
+    expect(selectPrimaryRun(state, { ...item, active_run_id: "removed" })).toBe(laterId);
+    expect(selectTaskRuns(state, item.id)).toEqual([first, earlierId, laterId]);
+  });
+
   it("selectTaskList는 plan ordinal 순서로 반환한다(재정렬 금지)", () => {
     const state = useMissionStore.getState();
     expect(selectTaskList(state, "m-1").map(task => task.id)).toEqual(["t-1", "t-2", "t-3"]);

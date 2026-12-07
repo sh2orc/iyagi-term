@@ -52,6 +52,7 @@ import {
   formatManifestBytes,
   manifestChangeLabelKey,
   parseCandidateManifest,
+  type ManifestEntry,
 } from "./manifest";
 import {
   acceptanceChecklist,
@@ -992,10 +993,24 @@ function glyphFor(status: CommandStatus | "no_command"): string {
 function CandidateChanges(props: { candidate: Candidate | null }): JSX.Element {
   const { t } = useI18n();
   const manifest = useArtifactText(props.candidate ? props.candidate.manifest_ref : null);
+  const [changeType, setChangeType] = useState("");
+  const { entries, byChange } = useMemo(() => {
+    const { entries } = parseCandidateManifest(manifest.text);
+    const byChange = new Map<string, ManifestEntry[]>();
+    for (const entry of entries) {
+      const group = byChange.get(entry.change);
+      if (group) group.push(entry);
+      else byChange.set(entry.change, [entry]);
+    }
+    return { entries, byChange };
+  }, [manifest.text]);
   if (!props.candidate) return <p className="muted">{t("missions.detail.noChanges")}</p>;
-  const parsed = parseCandidateManifest(manifest.text);
   const loading = manifest.text === null && !manifest.error;
   const commit = props.candidate.commit_oid.slice(0, 10);
+  const changeLabel = (change: string) => {
+    const key = manifestChangeLabelKey(change);
+    return key ? t(key) : change;
+  };
   return (
     <div>
       <p data-testid="result-diff-summary">
@@ -1003,19 +1018,28 @@ function CandidateChanges(props: { candidate: Candidate | null }): JSX.Element {
           ? t("missions.result.changesLoading", { commit })
           : manifest.error
             ? t("missions.result.changesUnreadable", { commit })
-            : t("missions.result.changesSummary", { count: parsed.entries.length, commit })}
+            : t("missions.result.changesSummary", { count: entries.length, commit })}
       </p>
-      <ManifestFileList entries={parsed.entries} className="mission-changes-list result-review-files">
-        {(entry) => {
-          const labelKey = manifestChangeLabelKey(entry.change);
-          return (
-            <li key={entry.path} className={`change-${entry.change}`} data-testid="result-file">
-              <span className="result-review-change">{labelKey ? t(labelKey) : entry.change}</span>{" "}
-              <span className="result-review-path">{entry.path}</span>
-              {entry.bytes !== null ? <span className="muted"> · {formatManifestBytes(entry.bytes)}</span> : null}
-            </li>
-          );
-        }}
+      {byChange.size > 1 ? (
+        <div className="result-review-change-filter" role="group" aria-label={t("missions.result.changeType")}>
+          {["", ...byChange.keys()].map(change => (
+            <button key={change} type="button" aria-pressed={change === changeType}
+              className={`mission-filter-chip${change === changeType ? " active" : ""}`}
+              onClick={() => setChangeType(change)}>
+              {change ? changeLabel(change) : t("missions.result.allChanges")} ({(byChange.get(change) ?? entries).length})
+            </button>
+          ))}
+        </div>
+      ) : null}
+      <ManifestFileList key={changeType} entries={byChange.get(changeType) ?? entries}
+        className="mission-changes-list result-review-files">
+        {(entry) => (
+          <li key={entry.path} className={`change-${entry.change}`} data-testid="result-file">
+            <span className="result-review-change">{changeLabel(entry.change)}</span>{" "}
+            <span className="result-review-path">{entry.path}</span>
+            {entry.bytes !== null ? <span className="muted"> · {formatManifestBytes(entry.bytes)}</span> : null}
+          </li>
+        )}
       </ManifestFileList>
     </div>
   );

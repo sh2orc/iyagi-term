@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { MessageRecovery } from "./MessageRecovery";
-import { uploadTextArtifact } from "./artifactUpload";
+import { MISSION_TEXT_MAX_BYTES, uploadTextArtifact } from "./artifactUpload";
 import { t, useI18nStore } from "../../i18n";
 import { click, fakeDecision, fakeMessage, fakeMission, fakeRef, fakeTask, flushAsync, installMockClient, renderUi, resetAllMissionState, seedStore, setValue } from "./testSupport";
 
@@ -125,9 +125,20 @@ it("작업 수신자와 UTF-8 상한을 유지하고 빈 메시지를 차단한�
   expect(ui.container.querySelector("label")?.textContent).toContain(task.title);
   setValue(field, " ");
   expect(ui.container.querySelector<HTMLButtonElement>('[data-testid="message-replacement-send"]')?.disabled).toBe(true);
-  setValue(field, "한".repeat(90000));
+  const atLimit = "a".repeat(MISSION_TEXT_MAX_BYTES - 3) + "한";
+  const overLimit = atLimit + "🙂";
+  setValue(field, overLimit);
+  expect(field.hasAttribute("maxlength")).toBe(false);
+  expect(field.value).toBe(overLimit);
+  const alert = ui.container.querySelector('[role="alert"]')!;
+  expect(alert.textContent).toBe(t("missions.messageRecovery.tooLarge", { excess: 4 }));
+  expect(field.getAttribute("aria-describedby")).toBe(alert.id);
   expect(ui.container.querySelector<HTMLButtonElement>('[data-testid="message-replacement-send"]')?.disabled).toBe(true);
+  submit(ui);
   expect(uploadTextArtifact).not.toHaveBeenCalled();
-  setValue(field, "Reviewed task instruction."); submit(ui); await flushAsync();
+  setValue(field, " " + atLimit + " ");
+  expect(ui.container.querySelector('[role="alert"]')).toBeNull();
+  submit(ui); await flushAsync();
+  expect(vi.mocked(uploadTextArtifact).mock.calls[0][1]).toBe(atLimit);
   expect(send.mock.calls[0][0].target_task_id).toBe(task.id); ui.unmount();
 });

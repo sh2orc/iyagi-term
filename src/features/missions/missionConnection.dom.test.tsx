@@ -10,7 +10,7 @@ import { createRoot, type Root } from "react-dom/client";
 import type { DaemonClient } from "../daemon/client";
 import { publishTransportStatus, resetTransportFeedForTests } from "../daemon/transportFeed";
 import { resetMissionClientForTests, setMissionClient } from "./clientAccess";
-import { resetMissionConnectionForTests, useMissionConnection, useMissionConnectionStore } from "./missionConnection";
+import { checkMissionConnection, resetMissionConnectionForTests, useMissionConnection, useMissionConnectionStore } from "./missionConnection";
 
 let root: Root | null = null;
 let container: HTMLElement | null = null;
@@ -66,5 +66,38 @@ describe("useMissionConnection", () => {
     });
     expect(transportStatus).toHaveBeenCalledTimes(1);
     expect(useMissionConnectionStore.getState().status).toBe("disconnected");
+  });
+
+  it("화면을 여는 동안 재연결되면 늦게 도착한 조회 오류로 다시 오프라인이 되지 않는다", async () => {
+    let fail!: (error: Error) => void;
+    const transportStatus = vi.fn(() => new Promise<never>((_, reject) => { fail = reject; }));
+    setMissionClient({ transportStatus } as unknown as DaemonClient);
+    mount();
+    expect(transportStatus).toHaveBeenCalledTimes(1);
+    act(() => {
+      publishTransportStatus({ connected: false, generation: 3 });
+      publishTransportStatus({ connected: true, generation: 4 });
+    });
+    await act(async () => { fail(new Error("timeout")); });
+    expect(useMissionConnectionStore.getState()).toMatchObject({ status: "connected", generation: 4, reconnects: 1 });
+  });
+
+  it("끊김이 확인된 뒤 이전 연결의 정상 응답이 와도 실제 복구 전까지 기다린다", async () => {
+    const connected = { controlAlive: true, dataAlive: true, generation: 3, daemonOutdated: false };
+    let finish!: (status: typeof connected) => void;
+    const transportStatus = vi.fn()
+      .mockImplementationOnce(() => new Promise<typeof connected>(resolve => { finish = resolve; }))
+      .mockResolvedValue({ ...connected, generation: 4 });
+    setMissionClient({ transportStatus } as unknown as DaemonClient);
+    publishTransportStatus({ connected: true, generation: 3 });
+    mount();
+
+    const checking = checkMissionConnection();
+    act(() => publishTransportStatus({ connected: false, generation: 3 }));
+    await act(async () => { finish(connected); await checking; });
+    expect(useMissionConnectionStore.getState()).toMatchObject({ status: "disconnected", generation: 3, reconnects: 0 });
+
+    await act(async () => { await checkMissionConnection(); });
+    expect(useMissionConnectionStore.getState()).toMatchObject({ status: "connected", generation: 4, reconnects: 1 });
   });
 });

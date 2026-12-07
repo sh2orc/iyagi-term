@@ -40,7 +40,8 @@ function QueueDrawerContent(): JSX.Element {
   const { t } = useI18n();
   const toggle = useWorkbenchStore((s) => s.toggleQueueDrawer);
   const reservations = useHandoffRules(s => s.rules);
-  const recoverable = Object.values(reservations).filter(r => r.status === "review" || r.status === "interrupted" || r.status === "armed");
+  const recoverable = Object.values(reservations).filter(r =>
+    r.status === "review" || r.status === "interrupted" || r.status === "armed" || r.status === "completed");
   const queue = useWorkbenchStore((s) => s.queue);
   const allWorkloads = useWorkbenchStore((s) => s.workloads);
   const workloads = allWorkloads.filter(w => !isFinishedWorkload(w.state));
@@ -92,6 +93,7 @@ function QueueDrawerContent(): JSX.Element {
       {recoverable.length > 0 && <section aria-label={t("handoff.reservations")}>
         <h3>{t("handoff.reservations")}</h3>
         {recoverable.map(row => {
+          const hasTarget = row.status === "completed" || row.status === "interrupted";
           const change = (action: "resume" | "cancel" | "ack") => syncHandoffs(() =>
             controller.handoffRules({ action, request_id: row.request_id, source_id: row.source_id }))
             .catch(() => controller.toast(t("handoff.changed")));
@@ -99,13 +101,15 @@ function QueueDrawerContent(): JSX.Element {
             <span>{row.cwd ?? row.source_id} → {row.provider}</span>
             {row.status === "review" && <p>{t("handoff.review")}</p>}
             {row.status === "interrupted" && <p>{t("handoff.interrupted")}</p>}
+            {row.status === "completed" && <p>{t("handoff.targetReady")}</p>}
             <div className="queue-entry-actions">
-              {row.status === "interrupted" && row.session_id && row.workload_id && <button onClick={() => {
-                if (!controller.attachSessionAt(row.session_id!, row.workload_id!, { kind: "new-tab", atIndex: useWorkbenchStore.getState().tabs.length }))
-                  controller.toast(t("handoff.autoUnavailable"));
+              {hasTarget && row.session_id && row.workload_id && <button onClick={() => {
+                if (!controller.focusSessionPane(row.session_id!)) {
+                  controller.attachSessionAt(row.session_id!, row.workload_id!, { kind: "new-tab", atIndex: useWorkbenchStore.getState().tabs.length });
+                }
               }}>{t("handoff.viewTarget")}</button>}
               {row.status === "review" && <button onClick={() => void change("resume")}>{t("handoff.resumeCheckpoint")}</button>}
-              {row.status === "interrupted" ? <button onClick={() => void change("ack")}>{t("handoff.dismiss")}</button>
+              {hasTarget ? <button onClick={() => void change("ack")}>{t("handoff.dismiss")}</button>
                 : <button onClick={() => void change("cancel")}>{t("handoff.disarm")}</button>}
             </div>
           </div>;

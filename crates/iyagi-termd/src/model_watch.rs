@@ -386,7 +386,9 @@ impl ModelWatch {
     /// 상태줄 브리지가 마지막으로 기록한 사용량 한도 스냅숏(세션별).
     /// 캐시 파일이 없거나 아직 못 읽었으면 `None`.
     pub fn usage_limits(&self) -> Option<AgentUsageLimits> {
-        self.limits.as_ref().and_then(|cached| cached.value)
+        self.limits
+            .as_ref()
+            .and_then(|cached| cached.value)
             .or_else(|| self.rollout.as_ref()?.value.limits)
     }
 
@@ -441,7 +443,11 @@ pub fn refresh(
             watch.provider = None;
             codex_current(ctx, resolved, brief.map(|b| b.pid), watch)
         }
-        "opencode" => watch.defaults.clone().filter(|o| !o.is_empty()).map(|o| (o, AgentModelSource::Defaults)),
+        "opencode" => watch
+            .defaults
+            .clone()
+            .filter(|o| !o.is_empty())
+            .map(|o| (o, AgentModelSource::Defaults)),
         "kimi" => match kimi_current(ctx, watch) {
             Some((observation, source, provider)) => {
                 watch.provider = provider;
@@ -664,7 +670,9 @@ fn codex_current(
             refresh_cached(&mut watch.rollout, &path, |path| {
                 let tail = agent_model::read_tail(path, agent_model::TAIL_READ_MAX);
                 CodexRollout {
-                    limits: tail.as_deref().and_then(crate::agent_usage::codex_rollout_limits),
+                    limits: tail
+                        .as_deref()
+                        .and_then(crate::agent_usage::codex_rollout_limits),
                     model: tail.as_deref().and_then(agent_model::codex_rollout_model),
                     turn: tail.as_deref().and_then(agent_model::codex_rollout_turn),
                 }

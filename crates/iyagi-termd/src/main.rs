@@ -241,11 +241,22 @@ fn main() {
 
     if let Some(command) = cli.command {
         let code = match command {
-            Command::HandoffHistory { session, from, through } => {
-                let journal = iyagi_termd_lib::paths::Paths::journal_at(&data_dir, session.as_str());
+            Command::HandoffHistory {
+                session,
+                from,
+                through,
+            } => {
+                let journal =
+                    iyagi_termd_lib::paths::Paths::journal_at(&data_dir, session.as_str());
                 match iyagi_termd_lib::handoff::read_page(&journal, from, through) {
-                    Ok(text) => { println!("{text}"); 0 }
-                    Err(error) => { eprintln!("{}", error.message); 1 }
+                    Ok(text) => {
+                        println!("{text}");
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("{}", error.message);
+                        1
+                    }
                 }
             }
             Command::Hook { agent } => iyagi_termd_lib::hook::run(&data_dir, &agent),

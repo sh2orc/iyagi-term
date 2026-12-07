@@ -33,7 +33,7 @@ function fakeController() {
     moveTab: vi.fn((_tabId: string, _delta: number) => undefined),
     regroupByProject: vi.fn(() => undefined),
     resumeAllSuspended: vi.fn(async () => undefined),
-    copyMemoryDiagnostics: vi.fn(() => true),
+    copyMemoryDiagnostics: vi.fn(async () => true),
     requestQuit: vi.fn(() => undefined),
     paneFontSize: vi.fn((_leafId: string) => 14),
     paneHasSelection: vi.fn((_leafId: string) => false),

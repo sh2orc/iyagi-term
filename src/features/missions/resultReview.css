@@ -210,6 +210,13 @@
   color: var(--fg-muted);
 }
 
+.result-review-change-filter {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .result-review-files .change-added {
   color: var(--ok);
 }

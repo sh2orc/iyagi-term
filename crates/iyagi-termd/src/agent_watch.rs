@@ -111,13 +111,23 @@ fn names_binary(path: &str, binary: &str) -> bool {
 /// can quote paths belonging to any of the other agents.
 fn process_agent(process: &ProcessBrief) -> Option<&'static str> {
     for path in process.exe.as_ref().into_iter().chain(process.cmd.first()) {
-        if let Some(sig) = SIGNATURES.iter().find(|sig| sig.binaries.iter().any(|b| names_binary(path, b))) {
+        if let Some(sig) = SIGNATURES
+            .iter()
+            .find(|sig| sig.binaries.iter().any(|b| names_binary(path, b)))
+        {
             return Some(sig.id);
         }
     }
-    for arg in process.cmd.iter().take_while(|arg| !arg.contains(['\r', '\n'])) {
+    for arg in process
+        .cmd
+        .iter()
+        .take_while(|arg| !arg.contains(['\r', '\n']))
+    {
         let path = arg.replace('\\', "/");
-        if let Some(sig) = SIGNATURES.iter().find(|sig| sig.path_markers.iter().any(|m| path.contains(m))) {
+        if let Some(sig) = SIGNATURES
+            .iter()
+            .find(|sig| sig.path_markers.iter().any(|m| path.contains(m)))
+        {
             return Some(sig.id);
         }
     }
@@ -128,7 +138,8 @@ fn process_agent(process: &ProcessBrief) -> Option<&'static str> {
 /// 순(BFS)으로 들어 있으므로 "사용자가 실행한 것"이 먼저 잡힌다 —
 /// claude가 보조 도구로 다른 에이전트를 띄워도 주인은 claude다.
 pub fn detect_agent_in_tree(tree: &[ProcessBrief]) -> Option<(&'static str, u32)> {
-    tree.iter().find_map(|process| Some((process_agent(process)?, process.pid)))
+    tree.iter()
+        .find_map(|process| Some((process_agent(process)?, process.pid)))
 }
 
 /// 명령행(관리 실행의 program/argv)에서 에이전트를 찾는다.
@@ -549,7 +560,12 @@ fn tick(state: &Arc<DaemonState>, watched: &mut HashMap<WorkloadId, Watched>) {
                 }
             }
             status.provider = watch.model.provider().map(str::to_string);
-            if agent == "kimi" && matches!(status.provider.as_deref(), Some("Kimi Code" | "Kimi Open Platform")) {
+            if agent == "kimi"
+                && matches!(
+                    status.provider.as_deref(),
+                    Some("Kimi Code" | "Kimi Open Platform")
+                )
+            {
                 if let Some(effort) = &guard.kimi_handoff_effort {
                     status.effort = Some(effort.clone());
                 }
@@ -560,7 +576,9 @@ fn tick(state: &Arc<DaemonState>, watched: &mut HashMap<WorkloadId, Watched>) {
             status.usage_limits = match watch.model.usage_limits() {
                 Some(limits) => Some(limits),
                 None => previous
-                    .filter(|p| p.agent == agent && p.pid == pid && p.session_id == status.session_id)
+                    .filter(|p| {
+                        p.agent == agent && p.pid == pid && p.session_id == status.session_id
+                    })
                     .and_then(|p| p.usage_limits),
             };
             let broadcast = !previous.is_some_and(|p| agent_status_eq(p, &status));
@@ -771,7 +789,10 @@ mod tests {
     #[test]
     fn handoff_output_cannot_override_the_running_cli() {
         let prompt = "Continue the task.\nPreviously edited @anthropic-ai/claude-code/cli.js";
-        assert_eq!(detect_agent_in_command("/bin/codex", &argv(&[prompt])), Some("codex"));
+        assert_eq!(
+            detect_agent_in_command("/bin/codex", &argv(&[prompt])),
+            Some("codex")
+        );
         let npm = argv(&["/lib/@openai/codex/bin/codex.js", prompt]);
         assert_eq!(detect_agent_in_command("/bin/node", &npm), Some("codex"));
         assert_eq!(detect_agent_in_command("/bin/echo", &argv(&[prompt])), None);

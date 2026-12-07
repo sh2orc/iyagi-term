@@ -55,7 +55,53 @@ function setup(terminal: TerminalLike): SessionController {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
-  useWorkbenchStore.setState({ panes: {}, focusedLeafId: null, toast: null });
+  useWorkbenchStore.setState({ panes: {}, focusedLeafId: null, toast: null, modal: null });
+});
+
+describe("memory diagnostics copy", () => {
+  it("waits for the clipboard before confirming the copy", async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    const writeText = vi.fn((_text: string) => new Promise<void>(resolve => { finish = resolve; }));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const result = setup(fakeTerminal()).copyMemoryDiagnostics();
+    expect(writeText.mock.calls[0][0]).toContain("live terminals: 1 / 1 panes");
+    expect(useWorkbenchStore.getState().toast).toBeNull();
+    finish();
+    await expect(result).resolves.toBe(true);
+    expect(useWorkbenchStore.getState().toast).toBe(t("diagnostics.memory.copied", { count: 1 }));
+  });
+
+  it("retains the exact report for manual copy when clipboard permission is denied", async () => {
+    const writeText = vi.fn(async (_text: string) => { throw new Error("denied"); });
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    await expect(setup(fakeTerminal()).copyMemoryDiagnostics()).resolves.toBe(false);
+    expect(useWorkbenchStore.getState().modal).toEqual({
+      kind: "memory-diagnostics", report: writeText.mock.calls[0][0],
+    });
+    expect(useWorkbenchStore.getState().toast).toBeNull();
+  });
+
+  it("offers the report when the clipboard API is missing", async () => {
+    vi.stubGlobal("navigator", {});
+    await expect(setup(fakeTerminal()).copyMemoryDiagnostics()).resolves.toBe(false);
+    expect(useWorkbenchStore.getState().modal).toMatchObject({
+      kind: "memory-diagnostics", report: expect.stringContaining("live terminals: 1 / 1 panes"),
+    });
+  });
+
+  it("preserves a dialog opened while waiting for clipboard permission", async () => {
+    vi.useFakeTimers();
+    let deny!: () => void;
+    const writeText = () => new Promise<void>((_resolve, reject) => { deny = () => reject(new Error("denied")); });
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const result = setup(fakeTerminal()).copyMemoryDiagnostics();
+    useWorkbenchStore.getState().openModal({ kind: "quit", sessions: 1 });
+    deny();
+    await expect(result).resolves.toBe(false);
+    expect(useWorkbenchStore.getState().modal).toEqual({ kind: "quit", sessions: 1 });
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.contextMenu.copyFailed"));
+  });
 });
 
 describe("SessionController pane context menu surface", () => {

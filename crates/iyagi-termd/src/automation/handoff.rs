@@ -9,6 +9,9 @@ pub(crate) struct Binding {
     generation: u64,
 }
 
+/// Longer than the handoff loop's 2 s pass plus a slow quota probe.
+const QUOTA_HOLD_MS: u64 = 10_000;
+
 pub(crate) struct Intent {
     pub goal: String,
     pub writer_exhausted: bool,
@@ -95,6 +98,18 @@ impl Binding {
             goal: writer.goal.clone(),
             writer_exhausted,
         }))
+    }
+
+    /// The source is at or below the switch threshold: keep the writer from
+    /// starting another turn for a few seconds.
+    pub fn hold(&self, state: &DaemonState, source: &SessionId) {
+        if let Some((_, t)) = engine()
+            .as_mut()
+            .and_then(|e| self.rule(state, e))
+            .and_then(|rt| bound_target(rt, self.generation, source))
+        {
+            t.quota_hold_until = state.now_ms().saturating_add(QUOTA_HOLD_MS);
+        }
     }
 
     pub fn release(&self, state: &DaemonState, source: &SessionId) {
@@ -202,6 +217,20 @@ pub(super) fn move_target(
     rt.parked
         .retain(|t| &t.session_id != dest && (!selected || &t.session_id != source));
     rt.targets.push(next);
+}
+
+/// No output, typing or daemon input for `quiet_ms`.
+pub(crate) fn screen_quiet(state: &DaemonState, session: &SessionId, quiet_ms: u64) -> bool {
+    watches()
+        .as_mut()
+        .and_then(|w| w.get_mut(session))
+        .is_some_and(|w| {
+            [w.last_output_ms, w.last_user_input_ms, w.last_injected_ms]
+                .into_iter()
+                .flatten()
+                .max()
+                .is_none_or(|at| state.now_ms().saturating_sub(at) >= quiet_ms)
+        })
 }
 
 pub(crate) fn input_clear(state: &DaemonState, session: &SessionId) -> bool {

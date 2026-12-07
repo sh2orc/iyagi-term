@@ -313,6 +313,12 @@ function LayoutRosterPanel({ onHighlight }: { onHighlight: (leafId: string | nul
       onUnplacedPointerDown={(item, event) =>
         startLayoutDrag(event, { kind: "session", sessionId: item.sessionId, workloadId: item.workloadId }, controller, "editor")
       }
+      onOpenUnplaced={(item) => {
+        const store = useWorkbenchStore.getState();
+        if (controller.attachSessionAt(item.sessionId, item.workloadId, { kind: "new-tab", atIndex: store.tabs.length })) {
+          store.setPage("terminal");
+        }
+      }}
     />
   );
 }
@@ -322,13 +328,14 @@ export interface LayoutRosterViewProps {
   onHighlight?: (leafId: string | null) => void;
   onPlacedPointerDown?: (leafId: string, event: ReactPointerEvent<HTMLLIElement>) => void;
   onUnplacedPointerDown?: (item: RosterUnplaced, event: ReactPointerEvent<HTMLLIElement>) => void;
+  onOpenUnplaced?: (item: RosterUnplaced) => void;
 }
 
 /**
  * 오른쪽 목록: 배치 안 됨(끌어 넣으면 다시 붙는다)을 먼저, 그다음 배치됨(끌면 원래 자리에서
  * 옮겨진다). 둘 다 끌 수 있고, 같은 터미널이 두 목록에 겹치지 않는다(layoutRoster).
  */
-export function LayoutRosterView({ roster, onHighlight, onPlacedPointerDown, onUnplacedPointerDown }: LayoutRosterViewProps): JSX.Element {
+export function LayoutRosterView({ roster, onHighlight, onPlacedPointerDown, onUnplacedPointerDown, onOpenUnplaced }: LayoutRosterViewProps): JSX.Element {
   const { t } = useI18n();
   const [filter, setFilter] = useState("");
   const query = filter.trim().toLowerCase();
@@ -381,6 +388,17 @@ export function LayoutRosterView({ roster, onHighlight, onPlacedPointerDown, onU
                     {item.title}
                   </span>
                   <span className="layout-roster-meta">{tailPath(item.cwd)}</span>
+                  {onOpenUnplaced && (
+                    <button
+                      type="button"
+                      className="layout-roster-open"
+                      tabIndex={0}
+                      aria-label={t("layoutEditor.roster.openTerminalInNewTab", { title: item.title })}
+                      onClick={() => onOpenUnplaced(item)}
+                    >
+                      {t("layoutEditor.roster.openInNewTab")}
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>

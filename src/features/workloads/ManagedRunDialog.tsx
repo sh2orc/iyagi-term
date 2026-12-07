@@ -18,7 +18,7 @@
  * 우선, 없으면 setManagedRunDeps로 wiring된 값을 쓴다.
  */
 
-import { useContext, useEffect, useMemo, useState } from "react";
+import { useContext, useEffect, useId, useMemo, useState } from "react";
 import { useI18n } from "../../i18n";
 import type { DaemonClient, LaunchOutcome } from "../daemon/client";
 import type { Capabilities } from "../../generated/Capabilities";
@@ -111,12 +111,14 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
     () => ({ ...fromProfilePolicy(profile?.policy ?? null), ...selection.overrides }),
     [profile?.policy, selection.overrides],
   );
-  const defaultCwd = useWorkbenchStore((s) => {
+  const terminalCwd = useWorkbenchStore((s) => {
     const pane = s.focusedLeafId ? s.panes[s.focusedLeafId] : null;
     return pane?.cwd ?? null;
   });
 
-  const [cwd, setCwd] = useState("");
+  const [cwdDraft, setCwdDraft] = useState<string | null>(null);
+  const cwdHintId = useId();
+  const launchFormId = useId();
   const [argvText, setArgvText] = useState("");
   const [priority, setPriority] = useState(1);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(props.capabilities ?? null);
@@ -168,8 +170,10 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
   const effective = profile ? effectiveLaunchCommand(profile, extraArgs, fullAutonomy) : null;
   const budget = effective ? validateArgvBudget(effective.argv) : null;
   const programCheck = profile ? validateProfileForLaunch(profile, platformFlag) : null;
-  // 표시와 조립이 같은 값을 쓴다: 빈 입력은 프로필 기본 → 포커스 pane cwd 순.
-  const cwdValue = cwd !== "" ? cwd : (profile?.cwd || defaultCwd || "");
+  const defaultCwd = profile?.cwd.trim() || terminalCwd?.trim() || "";
+  const cwdValue = cwdDraft ?? defaultCwd;
+  const launchCwd = cwdValue.trim() || defaultCwd;
+  const showCwdHint = !cwdValue.trim() && !!defaultCwd;
 
   const numericPolicy = useMemo(() => draftToNumericPolicy(policyDraft), [policyDraft]);
   const compose = useMemo(
@@ -177,11 +181,11 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
       profile
         ? composeLaunchRequest(
             profile,
-            { profileId: profile.id, cwd: cwdValue, extraArgv: extraArgs, fullAutonomy, claudeProvider, priority, policy: numericPolicy, cols: 80, rows: 24 },
+            { profileId: profile.id, cwd: launchCwd, extraArgv: extraArgs, fullAutonomy, claudeProvider, priority, policy: numericPolicy, cols: 80, rows: 24 },
             { uuid: UUID, platform: platformFlag },
           )
         : null,
-    [profile, cwdValue, extraArgs, fullAutonomy, claudeProvider, priority, numericPolicy, platformFlag],
+    [profile, launchCwd, extraArgs, fullAutonomy, claudeProvider, priority, numericPolicy, platformFlag],
   );
 
   const gate = capabilities
@@ -249,8 +253,9 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
     ? effectiveLaunchCommand(profile, [], fullAutonomy).argv
     : [];
 
-  return (
+  const launchForm = (
     <form
+      id={launchFormId}
       className="managed-form managed-run"
       onSubmit={(e) => {
         e.preventDefault();
@@ -296,21 +301,27 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
         {t("managed.cwdLabel")}
         <input
           value={cwdValue}
-          onChange={(e) => setCwd(e.target.value)}
-          placeholder={platformFlag === "windows" ? "D:\\project\\iyagi" : "/home/user/project"}
+          onChange={(e) => setCwdDraft(e.target.value)}
+          placeholder={defaultCwd ? undefined : platformFlag === "windows" ? "D:\\project\\iyagi" : "/home/user/project"}
           aria-label={t("managed.cwdAria")}
+          aria-describedby={showCwdHint ? cwdHintId : undefined}
         />
+        {showCwdHint && (
+          <small id={cwdHintId} className="muted managed-cwd-hint">
+            {t("managed.cwdDefaultHint", { path: launchCwd })}
+          </small>
+        )}
       </label>
 
-      {defaultCwd || profile?.cwd ? (
+      {terminalCwd || profile?.cwd ? (
         <div className="modal-actions" role="group" aria-label={t("managed.cwdAria")}>
-          {defaultCwd ? (
-            <button type="button" disabled={cwdValue === defaultCwd} title={defaultCwd} onClick={() => setCwd(defaultCwd)}>
+          {terminalCwd ? (
+            <button type="button" disabled={cwdValue === terminalCwd} title={terminalCwd} onClick={() => setCwdDraft(terminalCwd)}>
               {t("managed.useTerminalCwd")}
             </button>
           ) : null}
-          {profile?.cwd && profile.cwd !== defaultCwd ? (
-            <button type="button" disabled={cwdValue === profile.cwd} title={profile.cwd} onClick={() => setCwd("")}>
+          {profile?.cwd && profile.cwd !== terminalCwd ? (
+            <button type="button" disabled={cwdValue === profile.cwd} title={profile.cwd} onClick={() => setCwdDraft(null)}>
               {t("managed.useProfileCwd")}
             </button>
           ) : null}
@@ -383,7 +394,12 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
       ) : null}
 
       <p className="muted">{t("managed.queueNote")}</p>
+    </form>
+  );
 
+  return (
+    <div className="managed-form">
+      {launchForm}
       {props.onOpenProfiles ? <button type="button" onClick={props.onOpenProfiles}>{t("managed.editProfile")}</button> : <details className="profile-edit">
         <summary>{t("managed.editProfile")}</summary>
         <ProfileForm
@@ -407,12 +423,13 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
         </button>
         <button
           type="submit"
+          form={launchFormId}
           disabled={!canLaunch}
           title={gate.blocked ? gate.message ?? undefined : composeErrors[0]}
         >
           {t("managed.submit")}
         </button>
       </div>
-    </form>
+    </div>
   );
 }

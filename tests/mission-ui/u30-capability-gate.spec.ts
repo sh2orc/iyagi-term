@@ -4,7 +4,7 @@ import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { prepare, seedAndOpen } from "./helpers";
 
 for (const layout of ["700", "zoom200"] as const) {
-  test(`호환성 대기에서 ${layout} 화면의 검증된 모델만 선택한다`, async ({page}, testInfo) => {
+  test(`호환성 대기에서 ${layout} 화면의 목록 조회를 재시도하고 키보드로 검증된 모델을 고른다`, async ({page}, testInfo) => {
     await page.setViewportSize({width:layout === "700" ? 700 : 1440, height:1000});
     await prepare(page);
     const id = await seedAndOpen(page, {agents:1});
@@ -30,15 +30,29 @@ for (const layout of ["700", "zoom200"] as const) {
     await page.getByTestId("toggle-detail").click();
     await page.getByTestId("team-row").first().click();
     await expect(page.getByTestId("capability-notice")).toContainText("시도 횟수와 예산을 쓰지 않습니다");
+    const reconnect = await page.evaluateHandle(() => {
+      const client = window.__mockDaemon!.client as MockDaemonClient;
+      const list = client.bindingList;
+      client.bindingList = async () => {
+        throw new Error("connection interrupted");
+      };
+      return () => { client.bindingList = list; };
+    });
     await page.getByTestId("task-reassign").click();
     const picker = page.getByTestId("reassign-picker");
+    const retry = picker.getByRole("alert").getByRole("button", { name: "다시 시도" });
+    await expect(retry).toBeVisible();
+    await reconnect.evaluate(restore => restore());
+    await retry.press("Enter");
     await expect(picker.getByRole("button",{name:/미검증 모델/})).toBeDisabled();
     const supported = picker.getByRole("button",{name:/검증된 모델/});
     await expect(supported).toBeEnabled();
+    await page.keyboard.press("Tab");
+    await expect(supported).toBeFocused();
     await supported.scrollIntoViewIfNeeded();
     expect(await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
     await page.screenshot({path:testInfo.outputPath(`capability-${layout}.png`)});
-    await supported.click();
+    await page.keyboard.press("Enter");
     const after = await page.evaluate(async missionId => (await (window.__mockDaemon!.client as MockDaemonClient).missionSnapshot({mission_id:missionId,snapshot_id:null,cursor:null})).entities,id);
     expect(after.flatMap(e=>e.kind === "task" && e.value.id===prior.taskId ? [e.value] : [])[0].binding_id).toBe(prior.supported);
     expect(after.flatMap(e=>e.kind === "run" ? [e.value] : [])).toEqual([prior.run]);

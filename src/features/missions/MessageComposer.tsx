@@ -1,10 +1,9 @@
-import { useRef } from "react";
+import { useId, useMemo, useRef } from "react";
 import type { Mission } from "../../generated/Mission";
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
 import { usePreferences } from "../../store/preferences";
-import { MISSION_TEXT_MAX_BYTES } from "./artifactUpload";
-import { messageTargetAcceptsInput, restoreMessageDraft, setMessageDraft, submitMessage, useMessageDraft } from "./messageSubmission";
+import { messageExcessBytes, messageTargetAcceptsInput, restoreMessageDraft, setMessageDraft, submitMessage, useMessageDraft } from "./messageSubmission";
 
 type Props = {
   mission: Mission;
@@ -41,15 +40,16 @@ export function lockedComposerTextKey(mission: Mission): string {
 
 export function MessageComposer(props: Props): JSX.Element {
   const { mission, task } = props;
-  const { t } = useI18n();
+  const { language, t } = useI18n();
   const enterSend = usePreferences(s => s.missionEnterSend);
   const draft = useMessageDraft(mission.id, task?.id ?? null);
   const composingRef = useRef(false);
   const unresolved = !!draft.attempt?.params;
   const allowed = messageTargetAcceptsInput(mission, task ?? null);
   const offline = props.disconnected === true;
-  const tooLarge = new TextEncoder().encode(draft.text.trim()).byteLength > MISSION_TEXT_MAX_BYTES;
-  const disabled = offline || !draft.ready || draft.busy || (!unresolved && (!allowed || !draft.text.trim() || tooLarge));
+  const sizeErrorId = useId();
+  const excessBytes = useMemo(() => messageExcessBytes(draft.text), [draft.text]);
+  const disabled = offline || !draft.ready || draft.busy || (!unresolved && (!allowed || !draft.text.trim() || excessBytes > 0));
   const send = () => submitMessage(mission, task ?? null);
 
   // 작업 전체 입력창이 끝난 작업에서 권하는 다음 행동.
@@ -88,7 +88,8 @@ export function MessageComposer(props: Props): JSX.Element {
     <div className="mission-composer-recipient" data-testid={task ? "task-recipient" : "lead-recipient"}>{props.recipient}</div>
     <div className="mission-composer-row">
       <textarea className="mission-composer-input" value={draft.text} placeholder={props.placeholder}
-        aria-label={props.recipient} rows={2} maxLength={MISSION_TEXT_MAX_BYTES}
+        aria-label={props.recipient} rows={2} aria-invalid={excessBytes > 0 || undefined}
+        aria-describedby={excessBytes > 0 ? sizeErrorId : undefined}
         disabled={!draft.ready || draft.busy || unresolved || !allowed}
         data-testid={task ? "task-composer-input" : "lead-composer"}
         onChange={event => setMessageDraft(mission.id, task?.id ?? null, event.target.value)}
@@ -113,7 +114,9 @@ export function MessageComposer(props: Props): JSX.Element {
     {unresolved && !draft.busy ? <p className="muted" role="status" data-testid="message-receipt-note">{t("missions.composer.receiptPending")}</p> : null}
     {offline ? <p className="muted" data-testid="composer-offline">{t("missions.composer.lockedOffline")}</p> : null}
     {!allowed && !unresolved ? <p className="muted" data-testid="composer-locked">{t(lockedComposerTextKey(mission))}</p> : null}
-    {tooLarge ? <p className="mission-area-error" role="alert">{t("missions.messageRecovery.tooLarge")}</p> : null}
+    {excessBytes > 0 ? <p id={sizeErrorId} className="mission-area-error" role="alert">
+      {t("missions.messageRecovery.tooLarge", { excess: excessBytes.toLocaleString(language) })}
+    </p> : null}
     {draft.error ? <p className="mission-area-error" role="alert">{t(!draft.ready ? "missions.composer.restoreError" : unresolved ? "missions.composer.receiptError" : "missions.lead.sendError", { message: draft.error })}</p> : null}
     {next && nextReady ? <>
       <button type="button" onClick={next.run} data-testid={next.testId}>{t(next.label)}</button>

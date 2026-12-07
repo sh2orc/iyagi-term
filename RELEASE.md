@@ -7,31 +7,89 @@ with its SHA-256. How releases are built, signed, notarized and published:
 
 ## 0.1.29 — 2026-12-08
 
-Windows installers are back in step with the current code. The app itself is the same as 0.1.28;
-only the version number changed. Coming from 0.1.25, Windows gets everything in 0.1.26–0.1.28.
+A quota switch can fire before the CLI is fully out of allowance, Kimi can be a switch target
+without its hooks, and the handoff model and effort pickers show real model lists.
 
-### New on Windows since 0.1.25
+### Auto input
 
-- Move between split panes with `Ctrl+Shift+←` `→` `↑` `↓`.
-- Auto Input can hand a task to another AI when the CLI or the writer API runs out of quota.
-- Low disk space and failed history or resource-ledger writes are shown in the app.
-- Terminals reattach on their own, and a busy request no longer closes the daemon connection.
-- Auto Input no longer drops the connection, and input typed or pasted during replay is kept.
+- **A switch threshold replaces the all-or-nothing limit.** **Switch when the remaining quota
+  is at or below (%)** (default 5) sits next to the handoff model settings and is saved right
+  away; every handoff shares it, and each reservation keeps the value it was made with. When
+  any account window (5-hour, weekly, monthly) of the source CLI drops to the threshold, the
+  daemon stops composing further instructions for that terminal and switches to the other AI
+  while the screen is quiet. Before, the switch waited for 100 %, so a CLI stuck retrying an
+  exhausted provider kept the rule firing at it.
+- **Kimi can be a rule's switch source without its hooks.** An Auto Input rule may reserve a
+  switch for a Kimi terminal that has not connected the session hooks: the daemon reads Kimi's
+  subscription quota like the status strip does (once a minute), and a Kimi terminal that
+  shows no output, typing or daemon input for 10 seconds counts as finished. Claude and Codex
+  keep reporting their own limits; their switches fire at the threshold as reported. OpenCode
+  still needs its hooks first, and the "no coding CLI found" message says so.
+- The switch handoff carries the same goal excerpt, recent work and handoff model as a manual
+  "Continue with another AI".
+- **Editing a rule no longer resets its progress.** Renaming it or changing its targets keeps
+  the send counts, in-flight sends and switch reservations; only newly added terminals start
+  fresh. A switch can now also be scheduled for terminals the rule gained while editing, and
+  re-saving when everything is already reserved succeeds quietly instead of failing.
+- **A failed switch is announced.** The notification bell gains an "AI auto switch" entry
+  ("source → target switch failed") with a toast, and a finished switch stays in the queue
+  drawer as "the target AI terminal is ready" with **Show target terminal** and **Done** until
+  it is cleared.
+- "Send now" overrides the quota hold, and switch reservations are only made for rules where
+  the AI writes the next instruction — the reservation needs a goal to pass on.
+- **Kimi's on-screen limit error holds the rule.** Without its hooks Kimi can only report a
+  hard limit inside the terminal ("[provider.api_error] You've reached your … usage limit").
+  The watcher reads that message, keeps it across footer redraws, and Auto Input stops
+  writing to that terminal and marks the rule **held: CLI quota** until a person submits or
+  cancels. Before, the rule kept sending prompts at a CLI that could not run them.
 
-Details are in the 0.1.26, 0.1.27 and 0.1.28 sections of
-[RELEASE.md](https://github.com/sh2orc/iyagi-term/blob/main/RELEASE.md).
+### Terminal
+
+- Link detection no longer points one line below a link and measures links correctly in lines
+  with Korean and other wide characters.
+- A large paste appears in the terminal only once the CLI actually accepted it; image pastes
+  are size-checked before being read, the hint is in MiB, and an image just under the limit is
+  accepted again (a base64 padding bug rejected it).
+- If copying the memory diagnostics fails, a dialog with selectable text opens instead.
+- "Don't ask again" on the quit confirmation is saved only after the quit succeeded; a failed
+  quit says so and reverts the setting.
+- The command palette skips disabled commands, Enter on empty results no longer closes it, and
+  keyboard selection keeps the list scrolled. Settings search jumps straight to a single
+  result with Enter.
+- The system theme follows OS appearance changes live, and re-launching the app through a
+  symlink or alias activates the running app instead of starting a second one.
+- Search results offer "copy excerpt"; results in closed sessions open as plain text.
+
+### Missions and monitoring
+
+- The model reassignment picker shows loading, failure (with retry) and empty states; an
+  approval whose content cannot be read is refused; result review filters by change type with
+  counts; the mission list is keyboard-selectable; cost-limit errors show under their field;
+  the team editor detects conflicting edits; the activity log pauses while the window is
+  hidden.
+- Subscription usage windows show the time left until each window resets.
+
+### Handoff model pickers
+
+- **The model and effort fields are real pickers.** Claude Code, Codex and Z.ai offer their
+  known model lists, OpenCode and Kimi load the installed CLI's catalog, and **Type it in…**
+  accepts any model id when a list is unavailable. The effort list follows the chosen model.
+  The defaults moved out of Settings › Integrations into the places that use them: the rule's
+  handoff section and the handoff dialog (saved on the spot, shared by every switch).
 
 ### Upgrading
 
-- After installing, press **Restart** when Settings › General offers it for the older daemon.
-  Restarting ends open terminals; agent conversations can be resumed from each pane.
-- The installers are **not code-signed**. Use the setup or the MSI, not both. The memory resource
-  guard does not act on Windows yet, and the installers and the app window have not been tested.
-- There is no macOS 0.1.29 DMG yet; macOS stays on
-  [0.1.28](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.28).
+- The picker changes are in the app. The threshold switch and the hookless-Kimi reservation
+  come from the daemon and apply after a restart: when Settings › General offers a restart for
+  the older daemon, press **Restart**. Restarting ends open terminals; agent conversations can
+  be resumed from each pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- The Windows installers carry the 0.1.26–0.1.28 changes; the 0.1.29 app changes above are
+  macOS-only until Windows catches up. They are not code-signed yet.
 
 | Platform | File | SHA-256 |
 |---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.29_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_aarch64.dmg) | `2d583449046cd7500b6fc2b61779dce74365216a3eb03589c4c787b2b2a81e8c` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
 

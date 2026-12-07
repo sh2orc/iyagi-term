@@ -41,6 +41,7 @@ describe("sanitizePreferences", () => {
         codexFullAutonomy: true,
         claudeProvider: "zai-coding-plan",
         zaiMainModel: "glm-5.3-flash[1m]",
+        handoffSwitchPercent: 0,
         gatewayObservability: true,
         gatewayBlocked: true,
         gatewayPoolStrategy: "fill_first",
@@ -68,6 +69,7 @@ describe("sanitizePreferences", () => {
       claudeProvider: "zai-coding-plan",
       zaiMainModel: "glm-5.3-flash[1m]",
       handoffModels: {},
+      handoffSwitchPercent: 0,
       gatewayObservability: true,
       gatewayBlocked: true,
       gatewayPoolStrategy: "fill_first",
@@ -229,12 +231,14 @@ describe("preferences store", () => {
     usePreferences.getState().setReliefAutoYield(false);
     usePreferences.getState().setShortcutOverride("paste", { code: "KeyG", ctrl: true, meta: false, shift: true });
     usePreferences.getState().setTabSwipe({ sensitivity: "high", wrap: true });
+    usePreferences.getState().setHandoffSwitchPercent(12);
     expect(JSON.parse([...values.values()][0]).state).toEqual({
       claudeFullAutonomy: false,
       codexFullAutonomy: false,
       claudeProvider: "zai-coding-plan",
       zaiMainModel: "glm-5.3-flash[1m]",
       handoffModels: {},
+      handoffSwitchPercent: 12,
       gatewayObservability: true,
       gatewayBlocked: true,
       gatewayPoolStrategy: "fill_first",

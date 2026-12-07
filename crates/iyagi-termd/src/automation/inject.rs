@@ -14,7 +14,7 @@
 //! ([`pastes_every_text`]).
 //!
 //! 자동 입력 규칙은 입력 줄에 치다 만 글(사람의 초안, Enter가 먹히지 않아 남은 지난
-//! 보냄)이 있어도 멈추지 않는다 — 그 글을 먼저 지우고 친다([`type_over_draft`]).
+//! 보냄)이 있어도 멈추지 않는다 — [`type_into`]가 그 글을 먼저 지우고 친다.
 //!
 //! 부르는 쪽이 `claim_injection`으로 차례를 먼저 잡는다. 닿은 결과(`note_delivered`)와
 //! 남긴 글자(`note_left_unsent`)는 여기서 적는다.
@@ -56,7 +56,7 @@ pub enum TypeError {
     /// 못했다) — 보내지 않은 글자가 입력 줄에 남았다. 다시 치면 그 아래에 쌓이므로
     /// 다시 하지 않는다.
     LeftUnsent,
-    /// 치다 만 글을 지우는 사이 사람이 치기 시작했다 — 보낼 글은 아직 치지 않았다.
+    /// 사람이 치기 시작했거나 규칙의 보낼 조건이 사라졌다. 보낼 글은 아직 치지 않았다.
     Interrupted,
 }
 
@@ -82,35 +82,47 @@ pub fn type_text(
     text: &str,
     submit: bool,
 ) -> Result<(), TypeError> {
-    type_into(state, actor, session_id, attempt_ms, text, submit, false)
+    type_into(
+        state,
+        actor,
+        Input {
+            session_id,
+            attempt_ms,
+            text,
+            submit,
+            clear_draft: false,
+        },
+        || true,
+    )
 }
 
-/// 자동 입력 규칙의 쓰기: `draft`(입력 줄에 치다 만 글이 있다)면 그 글을 먼저 지우고,
-/// 앱이 지운 줄을 다시 그린 뒤 `text`를 친다. 규칙을 정했으면 남은 글 때문에 멈추지
-/// 않는다(Claude Code는 지운 글을 Ctrl-Y로 되살릴 수 있다고 알린다).
-pub(crate) fn type_over_draft(
-    state: &DaemonState,
-    actor: &SessionActorHandle,
-    session_id: &SessionId,
-    attempt_ms: u64,
-    text: &str,
-    submit: bool,
-    draft: bool,
-) -> Result<(), TypeError> {
-    type_into(state, actor, session_id, attempt_ms, text, submit, draft)
+pub(super) struct Input<'a> {
+    pub session_id: &'a SessionId,
+    pub attempt_ms: u64,
+    pub text: &'a str,
+    pub submit: bool,
+    /// 규칙에서만 사용한다. 입력 줄에 남은 초안이 있으면 먼저 지운다.
+    pub clear_draft: bool,
 }
 
-fn type_into(
+pub(super) fn type_into(
     state: &DaemonState,
     actor: &SessionActorHandle,
-    session_id: &SessionId,
-    attempt_ms: u64,
-    text: &str,
-    submit: bool,
-    clear_draft: bool,
+    input: Input<'_>,
+    still_allowed: impl Fn() -> bool,
 ) -> Result<(), TypeError> {
+    let Input {
+        session_id,
+        attempt_ms,
+        text,
+        submit,
+        clear_draft,
+    } = input;
     let agent = pane_agent(state, session_id);
     if clear_draft {
+        if !still_allowed() {
+            return Err(TypeError::Interrupted);
+        }
         let cleared_at = state.now_ms();
         write(actor, &clear_bytes(agent.is_some()))?;
         if !wait_for_echo(state, session_id, cleared_at) {
@@ -122,6 +134,9 @@ fn type_into(
         let typed_at = state.now_ms();
         let wrap = super::bracketed_paste(session_id)
             && (has_line_break(text) || pastes_every_text(agent.as_deref()));
+        if !still_allowed() {
+            return Err(TypeError::Interrupted);
+        }
         write(actor, &text_bytes(text, wrap))?;
         if submit && !wait_for_echo(state, session_id, typed_at) {
             super::note_left_unsent(session_id);
@@ -129,7 +144,12 @@ fn type_into(
         }
     }
     if submit {
-        if let Err(error) = write(actor, b"\r") {
+        let enter = if still_allowed() {
+            write(actor, b"\r")
+        } else {
+            Err(TypeError::Interrupted)
+        };
+        if let Err(error) = enter {
             if typed {
                 super::note_left_unsent(session_id);
                 return Err(TypeError::LeftUnsent);

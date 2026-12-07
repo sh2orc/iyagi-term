@@ -1,6 +1,6 @@
 import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { t } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import { RpcClientError } from "../daemon/client";
 import { ModelReassignPicker, type ReassignAction } from "./ModelReassignPicker";
 import { useMissionStore } from "./store";
@@ -39,6 +39,38 @@ function openPicker(action: ReassignAction) {
   }
   return { client, first, second, mission, ui, onClose, updatePolicy };
 }
+
+it.each(["ko", "en"] as const)("%s 재연결 후 목록을 다시 읽고 허용된 모델이 없는 경우를 안내한다", async language => {
+  useI18nStore.setState({ language });
+  const mission = fakeMission();
+  const task = fakeTask(mission.id, "failed");
+  const onClose = vi.fn();
+  const ui = renderUi(<ModelReassignPicker mission={mission} task={task} action="retry" onClose={onClose} />);
+  try {
+    expect(ui.container.querySelector('[role="alert"]')?.textContent).toContain(t("missions.detail.reassignLoadFailed"));
+    expect(ui.container.textContent).toContain(t("missions.sync.noClient"));
+    expect(ui.container.textContent).not.toContain(t("missions.detail.reassignEmpty"));
+
+    const client = installMockClient();
+    const list = vi.spyOn(client, "bindingList");
+    let finish!: (result: Awaited<ReturnType<typeof client.bindingList>>) => void;
+    list.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const control = vi.spyOn(client, "missionTaskControl");
+    click(ui.container.querySelector('[data-action="retry"]')!);
+    expect(ui.container.querySelector('[role="status"]')?.textContent).toBe(t("missions.detail.reassignLoading"));
+    expect(ui.container.querySelector('[role="alert"]')).toBeNull();
+    const cancel = ui.container.querySelector("button")!;
+    cancel.focus();
+    await act(async () => { finish({ bindings: [compatibleBinding()] }); });
+    expect(ui.container.querySelector('[role="status"]')?.textContent).toBe(t("missions.detail.reassignEmpty"));
+    expect(document.activeElement).toBe(cancel);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(control).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+  }
+});
 
 it("열린 선택기에 새로 허용된 모델을 즉시 표시하고 최신 리비전으로 재배정한다", async () => {
   const { client, second, mission, ui, onClose, updatePolicy } = openPicker("reassign");

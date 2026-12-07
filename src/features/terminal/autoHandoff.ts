@@ -1,7 +1,10 @@
 import { create } from "zustand";
+import { shallow } from "zustand/shallow";
 import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { RpcClientError, type HandoffRule } from "../daemon/client";
+import { useNotificationStore } from "../notifications/notificationStore";
+import { agentDisplayName } from "./agentNames";
 import type { SessionController } from "./sessionController";
 
 export const useHandoffRules = create<{ rules: Record<string, HandoffRule> }>(() => ({ rules: {} }));
@@ -11,7 +14,12 @@ export const useHandoffRules = create<{ rules: Record<string, HandoffRule> }>(()
 let pending = Promise.resolve();
 export function syncHandoffs(read: () => Promise<HandoffRule[]>): Promise<HandoffRule[]> {
   const result = pending.then(read).then(rows => {
-    useHandoffRules.setState({ rules: Object.fromEntries(rows.map(row => [row.source_id, row])) });
+    const previous = useHandoffRules.getState().rules;
+    const rules = Object.fromEntries(rows.map(row => {
+      const saved = previous[row.source_id];
+      return [row.source_id, saved && shallow(saved, row) ? saved : row] as const;
+    }));
+    if (!shallow(previous, rules)) useHandoffRules.setState({ rules });
     return rows;
   });
   pending = result.then(() => {}, () => {});
@@ -22,29 +30,65 @@ export function watchHandoffs(controller: SessionController): () => void {
   let active = true;
   let busy = false;
   let loaded = false;
-  const shown = new Set<string>();
+  // A completed launch can outlive a failed tab placement or an unfinished replay.
+  const seen = new Map<string, { triedTab?: boolean; notice?: HandoffRule["status"] }>();
   const check = async (force = false) => {
     if (!active || busy || (!force && loaded && !Object.keys(useHandoffRules.getState().rules).length)) return;
     busy = true;
     try {
       const rows = await syncHandoffs(() => controller.handoffRules({ action: "list" }));
       loaded = true;
-      for (const row of rows) {
+      const ids = new Set(rows.map(row => row.request_id));
+      for (const id of seen.keys()) if (!ids.has(id)) seen.delete(id);
+      for (const listed of rows) {
         if (!active) return;
-        if ((row.status === "review" || row.status === "interrupted") && !shown.has(row.request_id)) {
-          useWorkbenchStore.getState().toggleQueueDrawer(true);
-          shown.add(row.request_id);
-        }
-        if (row.status === "completed" && row.session_id && row.workload_id) {
-          const state = useWorkbenchStore.getState();
-          if (!Object.values(state.panes).some(pane => pane.sessionId === row.session_id)
-            && !controller.attachSessionAt(row.session_id, row.workload_id, { kind: "new-tab", atIndex: state.tabs.length })) {
-            state.toggleQueueDrawer(true);
+        // A preceding acknowledgement can return a newer snapshot of the other terminals.
+        const row = useHandoffRules.getState().rules[listed.source_id];
+        if (!row || row.request_id !== listed.request_id) continue;
+        const progress = seen.get(row.request_id) ?? {};
+        seen.set(row.request_id, progress);
+        const state = useWorkbenchStore.getState();
+        if (row.status === "completed") {
+          const pane = Object.values(state.panes).find(p => p.sessionId === row.session_id);
+          if (pane?.phase !== "live" && pane?.phase !== "exited") {
+            const firstAttempt = !progress.triedTab;
+            progress.triedTab = true;
+            if (pane?.phase === "replaying" || pane?.phase === "starting") continue;
+            if (!pane && firstAttempt && row.session_id && row.workload_id
+              && controller.attachSessionAt(row.session_id, row.workload_id, { kind: "new-tab", atIndex: state.tabs.length })) continue;
+            if (progress.notice !== row.status) state.toggleQueueDrawer(true);
+            progress.notice = row.status;
+            continue;
           }
+        } else if (row.status === "review" || row.status === "interrupted") {
+          if (progress.notice !== row.status) state.toggleQueueDrawer(true);
+          progress.notice = row.status;
+          continue;
         } else if (row.status === "failed") {
-          controller.toast(t("handoff.autoUnavailable") + (row.error ? " (" + row.error + ")" : ""));
+          if (progress.notice !== row.status) {
+            const pane = Object.values(state.panes).find(p => p.sessionId === row.source_id);
+            const title = t("handoff.failedTo", {
+              source: pane?.terminalTitle || pane?.title || row.cwd || row.source_id,
+              target: agentDisplayName(row.provider),
+            });
+            const detail = row.error?.trim() || t("handoff.autoUnavailable");
+            const added = useNotificationStore.getState().push({
+              id: `handoff:${row.source_id}:${row.request_id}:failed`,
+              kind: "handoff",
+              title,
+              detail,
+              at: new Date().toISOString(),
+              sessionId: row.source_id,
+              acknowledged: false,
+            });
+            if (added) controller.toast(`${title} · ${detail}`);
+            progress.notice = row.status;
+          }
         } else continue;
-        await syncHandoffs(() => controller.handoffRules({ action: "ack", source_id: row.source_id, request_id: row.request_id }));
+        // A lost receipt for one handoff must not delay opening the other terminals.
+        await syncHandoffs(() => controller.handoffRules({
+          action: "ack", source_id: row.source_id, request_id: row.request_id,
+        })).catch(() => {});
       }
     } catch (error) {
       // Retry transport failures. Older daemons can still do manual handoffs.

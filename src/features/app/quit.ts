@@ -39,7 +39,7 @@ export function tauriQuitPort(ipc: IpcAdapter = tauriIpcAdapter): QuitPort {
     ipc.invoke<void>(command).catch(() => undefined);
   return {
     ack: () => call("app_quit_ack"),
-    exit: () => call("app_quit"),
+    exit: () => ipc.invoke<void>("app_quit"),
     cancel: () => call("app_quit_cancel"),
     reveal: async () => {
       try {

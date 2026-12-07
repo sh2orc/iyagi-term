@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { sanitizePreferences } from "../../store/preferences";
-import { handoffModelArgv, handoffQuota, withHandoffModel, type HandoffCandidate } from "./handoff";
+import { handoffModelArgv, handoffQuota, supportsHandoffReservation, withHandoffModel, type HandoffCandidate } from "./handoff";
 import type { ProviderUsage, UsageWindow } from "../subscriptions/types";
 
 describe("handoff model settings", () => {
@@ -22,6 +22,19 @@ describe("handoff model settings", () => {
     const zai = { model: "glm-5.4", effort: "" };
     expect(sanitizePreferences({ handoffModels: { codex: { model: "--help", effort: "" }, claude, zai } }).handoffModels)
       .toEqual({ claude, zai });
+  });
+
+  it("keeps the switch threshold a whole percent and defaults to 5", () => {
+    expect(sanitizePreferences({}).handoffSwitchPercent).toBe(5);
+    expect(sanitizePreferences({ handoffSwitchPercent: 0 }).handoffSwitchPercent).toBe(0);
+    for (const bad of [101, -1, 2.5, "10"]) expect(sanitizePreferences({ handoffSwitchPercent: bad }).handoffSwitchPercent).toBe(5);
+  });
+
+  it("lets an Auto Input rule reserve a switch for Kimi without its hooks", () => {
+    expect(supportsHandoffReservation("kimi", null)).toBe(false);
+    expect(supportsHandoffReservation("kimi", null, true)).toBe(true);
+    expect(supportsHandoffReservation("opencode", null, true)).toBe(false);
+    expect(supportsHandoffReservation("opencode", "hook")).toBe(true);
   });
 
   it("only attributes allowance to the verified OpenCode account or the Kimi CLI login", () => {

@@ -41,6 +41,50 @@ pub(crate) const STATUS_GAP_MS: u64 = 3_000;
 /// 요청은 이미 답한 뒤에 늦게 온 것이다(hook 지연·안쪽 프로세스의 요청).
 pub(crate) const APPROVAL_STALE_MS: u64 = 5_000;
 
+/// Kimi can report a hard limit only in its TUI when its hooks are absent.
+/// Keep the error across footer redraws, until the user submits or cancels.
+#[derive(Debug, Clone, Default)]
+struct KimiQuota {
+    tail: String,
+    blocked: bool,
+}
+
+impl KimiQuota {
+    fn observe(&mut self, text: &str) {
+        if self.blocked {
+            return;
+        }
+        self.tail.push_str(text);
+        self.blocked = self
+            .tail
+            .match_indices("[provider.api_error]")
+            .any(|(at, tag)| {
+                if self.tail[..at]
+                    .trim_end()
+                    .lines()
+                    .next_back()
+                    .map(str::trim)
+                    != Some("Error:")
+                {
+                    return false;
+                }
+                // A redraw can wrap the message or split it between PTY chunks.
+                let mut words = self.tail[at + tag.len()..].split_whitespace();
+                matches!(words.next(), Some("You've" | "You’ve"))
+                    && words.by_ref().take(2).eq(["reached", "your"])
+                    && matches!(
+                        words.next(),
+                        Some("monthly" | "weekly" | "5-hour" | "7-day")
+                    )
+                    && words.next() == Some("usage")
+                    && words
+                        .next()
+                        .is_some_and(|word| word.trim_end_matches('.') == "limit")
+            });
+        trim_front(&mut self.tail, CARRY_MAX);
+    }
+}
+
 /// 제어 시퀀스 해석 상태(청크 경계를 넘어 이어진다).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Stripper {
@@ -336,6 +380,7 @@ pub(crate) struct SessionWatch {
     agent_present: bool,
     /// 마지막으로 본 AI CLI 루트 프로세스와 그 시각.
     agent_pid: Option<u32>,
+    kimi_quota: Option<KimiQuota>,
     agent_seen_ms: Option<u64>,
     /// 상태를 못 읽기 시작한 시각(틈이 `STATUS_GAP_MS`를 넘으면 사라진 것으로 본다).
     status_gap_since: Option<u64>,
@@ -361,6 +406,7 @@ pub(crate) struct WatchFacts {
     pub agent_status: Option<String>,
     /// 화면 끝이 승인 메뉴·비밀 입력처럼 보이면 그 이유.
     pub screen_block: Option<&'static str>,
+    pub kimi_quota_blocked: bool,
     /// 지난 틱 뒤에 보인 새 글자(앞에 `carry_len` 바이트의 지난 끝부분이 붙어 있다).
     pub scan_text: String,
     pub carry_len: usize,
@@ -400,6 +446,7 @@ impl SessionWatch {
             line_before_alt: None,
             agent_present: false,
             agent_pid: None,
+            kimi_quota: None,
             agent_seen_ms: None,
             status_gap_since: None,
             block_cache: None,
@@ -435,6 +482,9 @@ impl SessionWatch {
         }
         if text.is_empty() {
             return;
+        }
+        if let Some(quota) = &mut self.kimi_quota {
+            quota.observe(&text);
         }
         self.screen.push_str(&text);
         trim_front(&mut self.screen, SCREEN_TAIL_MAX);
@@ -493,6 +543,11 @@ impl SessionWatch {
         if scan.cancel {
             self.last_user_cancel_ms = Some(now_ms);
         }
+        if scan.submitted || scan.cancel {
+            if let Some(quota) = &mut self.kimi_quota {
+                *quota = KimiQuota::default();
+            }
+        }
         // 제출·멈춤·메뉴의 단축키 답은 화면의 물음을 지난 일로 만든다. 고치기·움직이기
         // 키(Backspace·Ctrl-U·화살표 …)와 비밀번호 칸에 치는 글자는 물음을 닫지 않는다 —
         // 지우면 몇 초 뒤 자동 입력이 그 칸에 들어간다.
@@ -537,7 +592,25 @@ impl SessionWatch {
     }
 
     /// 엔진 틱이 본 AI CLI(루트 프로세스와 스스로 알린 상태).
-    pub(crate) fn on_agent(&mut self, now_ms: u64, pid: Option<u32>, status: Option<&str>) {
+    pub(crate) fn on_agent(
+        &mut self,
+        now_ms: u64,
+        agent: Option<(u32, &str)>,
+        status: Option<&str>,
+    ) {
+        let pid = agent.map(|(pid, _)| pid);
+        if let Some((pid, name)) = agent {
+            if name != "kimi" {
+                self.kimi_quota = None;
+            } else if self.agent_pid != Some(pid) || self.kimi_quota.is_none() {
+                let mut quota = KimiQuota::default();
+                if self.agent_pid.is_none() {
+                    // The first process poll can arrive after the CLI printed the error.
+                    quota.observe(&self.screen);
+                }
+                self.kimi_quota = Some(quota);
+            }
+        }
         if let (Some(new), Some(old)) = (pid, self.agent_pid) {
             if new != old {
                 // 다른 프로세스다(나갔다가 새로 띄웠다) — 지난 프로세스의 상태·물음은 지난 일이다.
@@ -552,6 +625,9 @@ impl SessionWatch {
         self.agent_present = self
             .agent_seen_ms
             .is_some_and(|at| now_ms.saturating_sub(at) < STATUS_GAP_MS);
+        if !self.agent_present {
+            self.kimi_quota = None;
+        }
         self.on_agent_status(now_ms, status);
     }
 
@@ -657,6 +733,10 @@ impl SessionWatch {
         block
     }
 
+    pub(super) fn kimi_quota_blocked(&self) -> bool {
+        self.kimi_quota.as_ref().is_some_and(|quota| quota.blocked)
+    }
+
     /// 엔진 틱: 사실을 읽고 새 글자를 넘긴다(넘긴 글자는 다시 주지 않는다).
     /// 화면 끝 판정은 규칙이 있을 때만 한다(`with_screen`).
     pub(crate) fn take_facts(&mut self, with_screen: bool) -> WatchFacts {
@@ -680,6 +760,7 @@ impl SessionWatch {
             turn_ended_ms: self.turn_ended_ms,
             turn_signal_seen: self.turn_signal_seen,
             approval_requested: self.approval_requested_ms.is_some(),
+            kimi_quota_blocked: self.kimi_quota_blocked(),
             agent_status: self.agent_status.clone(),
             screen_block: if with_screen {
                 self.screen_block()
@@ -1081,7 +1162,7 @@ mod tests {
     fn shift_enter_in_an_ai_cli_keeps_the_draft_unsent() {
         // 이 앱은 Shift+Enter를 LF로 보낸다 — AI CLI는 초안에 줄을 더할 뿐이다.
         let mut w = watch();
-        w.on_agent(1_000, Some(7), Some("idle"));
+        w.on_agent(1_000, Some((7, "claude")), Some("idle"));
         w.on_client_input(2_000, b"first paragraph");
         w.on_client_input(2_500, b"\n");
         assert!(w.line_dirty, "아무것도 보내지 않았다");
@@ -1100,30 +1181,30 @@ mod tests {
     fn a_late_approval_request_does_not_hold_forever() {
         // 사람이 이미 답한 뒤에 hook이 늦게 알린 승인 요청.
         let mut w = watch();
-        w.on_agent(1_000, Some(7), Some("busy"));
+        w.on_agent(1_000, Some((7, "claude")), Some("busy"));
         w.on_approval_request(2_000);
-        w.on_agent(3_000, Some(7), Some("busy"));
+        w.on_agent(3_000, Some((7, "claude")), Some("busy"));
         assert!(
             w.approval_requested_ms.is_some(),
             "곧바로 버리지는 않는다(상태 폴링이 늦을 수 있다)"
         );
-        w.on_agent(2_000 + APPROVAL_STALE_MS, Some(7), Some("busy"));
+        w.on_agent(2_000 + APPROVAL_STALE_MS, Some((7, "claude")), Some("busy"));
         assert_eq!(w.approval_requested_ms, None);
         // 차례가 끝나면 그 안의 요청도 지난 일이다.
         w.on_approval_request(10_000);
-        w.on_agent(11_000, Some(7), Some("idle"));
+        w.on_agent(11_000, Some((7, "claude")), Some("idle"));
         assert_eq!(w.approval_requested_ms, None);
         // 확인 대기 중이면 그대로 둔다.
         let mut ask = watch();
-        ask.on_agent(1_000, Some(7), Some("busy"));
+        ask.on_agent(1_000, Some((7, "claude")), Some("busy"));
         ask.on_approval_request(2_000);
-        ask.on_agent(2_500, Some(7), Some("waiting"));
-        ask.on_agent(60_000, Some(7), Some("waiting"));
+        ask.on_agent(2_500, Some((7, "claude")), Some("waiting"));
+        ask.on_agent(60_000, Some((7, "claude")), Some("waiting"));
         assert!(ask.approval_requested_ms.is_some());
         // 상태를 알리지 않는 CLI는 짐작하지 않는다.
         let mut quiet = watch();
         quiet.on_approval_request(2_000);
-        quiet.on_agent(60_000, Some(9), None);
+        quiet.on_agent(60_000, Some((9, "claude")), None);
         assert!(quiet.approval_requested_ms.is_some());
     }
 
@@ -1131,20 +1212,20 @@ mod tests {
     fn a_short_gap_in_the_agent_status_is_not_a_change() {
         // 승인 메뉴 앞에서 프로세스 검사가 한 번 놓쳤다 — 물음은 그대로다.
         let mut w = watch();
-        w.on_agent(1_000, Some(7), Some("busy"));
+        w.on_agent(1_000, Some((7, "claude")), Some("busy"));
         w.on_output(
             1_100,
             b"Do you want to proceed?\r\n\xe2\x9d\xaf 1. Yes\r\n  2. No",
         );
         w.on_approval_request(1_200);
-        w.on_agent(1_500, Some(7), Some("waiting"));
+        w.on_agent(1_500, Some((7, "claude")), Some("waiting"));
         w.on_agent(2_000, None, None);
         let facts = w.take_facts(true);
         assert_eq!(facts.screen_block, Some("approval-pending"));
         assert!(facts.approval_requested);
         assert_eq!(facts.agent_status.as_deref(), Some("waiting"));
         assert!(w.agent_present, "잠깐 못 본 것이다");
-        w.on_agent(2_500, Some(7), Some("waiting"));
+        w.on_agent(2_500, Some((7, "claude")), Some("waiting"));
         // 틈이 길면 정말 사라진 것이다 — 물음도 지난 일이다.
         w.on_agent(3_000, None, None);
         w.on_agent(3_000 + STATUS_GAP_MS, None, None);
@@ -1156,26 +1237,56 @@ mod tests {
 
         // 차례 끝에 걸친 틈: busy → (틈) → idle도 차례 끝이다.
         let mut turn = watch();
-        turn.on_agent(1_000, Some(7), Some("idle"));
-        turn.on_agent(2_000, Some(7), Some("busy"));
-        turn.on_agent(30_000, Some(7), None);
-        turn.on_agent(30_500, Some(7), Some("idle"));
+        turn.on_agent(1_000, Some((7, "claude")), Some("idle"));
+        turn.on_agent(2_000, Some((7, "claude")), Some("busy"));
+        turn.on_agent(30_000, Some((7, "claude")), None);
+        turn.on_agent(30_500, Some((7, "claude")), Some("idle"));
         assert_eq!(turn.turn_ended_ms, Some(30_500));
 
         // 다른 프로세스로 바뀌었으면 지난 물음·차례는 이어지지 않는다.
         let mut restart = watch();
-        restart.on_agent(1_000, Some(7), Some("busy"));
+        restart.on_agent(1_000, Some((7, "claude")), Some("busy"));
         restart.on_output(
             1_100,
             b"Do you want to proceed?\r\n\xe2\x9d\xaf 1. Yes\r\n  2. No",
         );
-        restart.on_agent(1_500, Some(7), Some("waiting"));
-        restart.on_agent(2_000, Some(8), Some("idle"));
+        restart.on_agent(1_500, Some((7, "claude")), Some("waiting"));
+        restart.on_agent(2_000, Some((8, "claude")), Some("idle"));
         assert_eq!(
             restart.turn_ended_ms, None,
             "새 프로세스의 대기는 지난 차례의 끝이 아니다"
         );
         assert_eq!(restart.screen_block(), None);
+    }
+
+    #[test]
+    fn kimi_limit_without_hooks_survives_redraws_but_not_a_manual_retry_or_process_change() {
+        let mut w = SessionWatch::new(WorkloadId::generate());
+        w.on_agent(100, Some((7, "kimi")), None);
+        w.on_output(
+            110,
+            b"Error: [provider.api_error] 429 Too many requests\r\n",
+        );
+        assert!(!w.kimi_quota_blocked());
+        w.on_output(120, b"Error: [provider.api_");
+        w.on_output(130, b"error] You've reached your\r\n monthly usage li");
+        w.on_output(140, b"mit for this billing cycle.\r\n");
+        w.on_output(150, &vec![b'x'; SCREEN_TAIL_MAX + 1]);
+        w.on_agent(160, None, None);
+        assert!(w.take_facts(true).kimi_quota_blocked);
+        w.on_client_input(170, b"r");
+        assert!(w.kimi_quota_blocked());
+        w.on_client_input(180, b"\r");
+        assert!(!w.kimi_quota_blocked());
+
+        let error = b"\r\nError: [provider.api_error] You've reached your monthly usage limit.";
+        w.on_output(190, error);
+        assert!(w.kimi_quota_blocked());
+        w.on_agent(200, Some((8, "kimi")), None);
+        assert!(!w.kimi_quota_blocked());
+        w.on_agent(210, Some((9, "codex")), None);
+        w.on_output(220, error); // Handoff history echoed by a different CLI.
+        assert!(!w.kimi_quota_blocked());
     }
 
     #[test]

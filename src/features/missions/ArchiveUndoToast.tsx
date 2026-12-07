@@ -13,7 +13,7 @@
  * MissionErrorNotice의 role="alert" — 토스트 전체를 status로 감싸면 alert가 그 안에 중첩된다.
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
@@ -26,7 +26,7 @@ import { useWorkspaceUsage } from "./WorkspaceCleanup";
 import { formatStorageSize, workspaceCleanable, workspaceUsageEntry } from "./workspaceUsage";
 import "./missionPage.css";
 
-/** 되돌리기를 누르지 않으면 이 시간 뒤 사라진다. */
+/** 토스트를 조작하지 않는 동안의 표시 시간. */
 export const ARCHIVE_UNDO_MS = 8000;
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
@@ -34,15 +34,13 @@ const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 interface ActiveToast {
   root: Root;
   host: HTMLElement;
-  timer: ReturnType<typeof setTimeout> | null;
 }
 
 let active: ActiveToast | null = null;
 
 function dispose(handle: ActiveToast): void {
-  if (handle.timer !== null) clearTimeout(handle.timer);
-  handle.timer = null;
-  if (active === handle) active = null;
+  if (active !== handle) return;
+  active = null;
   // 자기 이벤트 처리 중에 root를 동기로 치우지 않는다.
   setTimeout(() => {
     handle.root.unmount();
@@ -61,17 +59,12 @@ export function showArchiveUndoToast(params: { missionId: string; title: string 
   const host = document.createElement("div");
   host.className = "mission-undo-toast-host";
   document.body.appendChild(host);
-  const handle: ActiveToast = { root: createRoot(host), host, timer: null };
-  handle.timer = setTimeout(() => dispose(handle), ARCHIVE_UNDO_MS);
+  const handle: ActiveToast = { root: createRoot(host), host };
   active = handle;
   handle.root.render(
     <ArchiveUndoToast
       missionId={params.missionId}
       title={params.title}
-      onHold={() => {
-        if (handle.timer !== null) clearTimeout(handle.timer);
-        handle.timer = null;
-      }}
       onDone={() => dispose(handle)}
     />,
   );
@@ -80,18 +73,25 @@ export function showArchiveUndoToast(params: { missionId: string; title: string 
 function ArchiveUndoToast(props: {
   missionId: string;
   title: string;
-  /** 사용자가 손을 댔다 — 자동으로 사라지지 않게 한다. */
-  onHold: () => void;
   onDone: () => void;
 }): JSX.Element {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<MissionUiError | null>(null);
+  const [focusInside, setFocusInside] = useState(false);
+  const [pointerInside, setPointerInside] = useState(false);
   const workspace = useWorkspaceUsage(props.missionId);
   const workspaceEntry = workspaceUsageEntry(workspace.usage, props.missionId);
+  const { onDone } = props;
+  const keepOpen = focusInside || pointerInside || busy || error !== null;
+
+  useEffect(() => {
+    if (keepOpen) return;
+    const timer = setTimeout(onDone, ARCHIVE_UNDO_MS);
+    return () => clearTimeout(timer);
+  }, [keepOpen, onDone]);
 
   const undo = async () => {
-    props.onHold();
     const client = getMissionClient();
     if (!client) {
       setError(missionError(t, new Error(t("missions.sync.noClient"))));
@@ -113,7 +113,7 @@ function ArchiveUndoToast(props: {
       );
       useWorkbenchStore.getState().openMissionTab(props.missionId, props.title);
       void useMissionStore.getState().syncMission(props.missionId);
-      props.onDone();
+      onDone();
     } catch (cause) {
       setError(missionError(t, cause));
     } finally {
@@ -122,7 +122,14 @@ function ArchiveUndoToast(props: {
   };
 
   return (
-    <div className="toast mission-undo-toast" data-testid="archive-undo-toast">
+    <div
+      className="toast mission-undo-toast"
+      data-testid="archive-undo-toast"
+      onFocus={() => setFocusInside(true)}
+      onBlur={(event) => setFocusInside(event.currentTarget.contains(event.relatedTarget))}
+      onPointerEnter={() => setPointerInside(true)}
+      onPointerLeave={() => setPointerInside(false)}
+    >
       <span role="status">{t("missions.control.archived")}</span>
       <button type="button" className="link" disabled={busy} onClick={() => void undo()} data-testid="archive-undo">
         {t("missions.control.undoArchive")}
@@ -131,7 +138,7 @@ function ArchiveUndoToast(props: {
         type="button"
         className="mission-undo-toast-close"
         aria-label={t("missions.common.close")}
-        onClick={props.onDone}
+        onClick={onDone}
       >
         ×
       </button>
@@ -143,7 +150,7 @@ function ArchiveUndoToast(props: {
             className="link"
             onClick={() => {
               useWorkbenchStore.getState().openModal({ kind: "mission-list" });
-              props.onDone();
+              onDone();
             }}
             data-testid="archive-cleanup-open-list"
           >

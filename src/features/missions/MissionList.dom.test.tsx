@@ -18,7 +18,7 @@ import { t, useI18nStore } from "../../i18n";
 import { MAX_MISSION_TABS, useWorkbenchStore, type TabState, type WorkbenchState } from "../../store/workbenchStore";
 import { setMissionClient } from "./clientAccess";
 import { formatMissionUpdatedAt, MissionList, missionMatchesQuery } from "./MissionList";
-import { click, fakeMission, flushAsync, renderUi, resetAllMissionState, setValue } from "./testSupport";
+import { click, fakeMission, flushAsync, pressKey, renderUi, resetAllMissionState, setValue } from "./testSupport";
 import { useMissionStore } from "./store";
 
 interface FakeListClient {
@@ -129,6 +129,58 @@ describe("MissionList 그룹과 행", () => {
     setValue(ui.container.querySelector<HTMLInputElement>("[data-testid=mission-list-search]")!, "없는 작업");
     expect(rows(ui.container)).toHaveLength(0);
     expect(ui.container.textContent).toContain(t("missions.list.noMatch"));
+    ui.unmount();
+  });
+});
+
+describe("MissionList 키보드 탐색", () => {
+  it("검색에 맞는 작업만 화면 순서대로 오가고 첫 행 위에서 검색창으로 돌아온다", async () => {
+    const active = fakeMission({ title: "인증 서버" });
+    const decision = fakeMission({ title: "인증 정책", open_decision_count: 1 });
+    installListClient([active, fakeMission({ title: "배포", phase: "awaiting_acceptance" }), decision]);
+    const ui = renderUi(<MissionList onClose={() => undefined} />);
+    await flushAsync();
+    const search = ui.container.querySelector<HTMLInputElement>("input[type=search]")!;
+    const first = ui.container.querySelector(`[data-mission-id="${decision.id}"] .mission-list-open`)!;
+    const last = ui.container.querySelector(`[data-mission-id="${active.id}"] .mission-list-open`)!;
+    setValue(search, "인증");
+    pressKey(search, "ArrowDown");
+    expect(document.activeElement).toBe(first);
+    pressKey(first, "ArrowDown");
+    expect(document.activeElement).toBe(last);
+    pressKey(last, "ArrowDown");
+    expect(document.activeElement).toBe(last);
+    pressKey(last, "ArrowUp");
+    expect(document.activeElement).toBe(first);
+    pressKey(first, "ArrowUp");
+    expect(document.activeElement).toBe(search);
+    setValue(search, "일치하지 않는 검색");
+    pressKey(search, "ArrowDown");
+    expect(document.activeElement).toBe(search);
+    ui.unmount();
+  });
+
+  it("조합 중인 키와 보조키는 검색에 두고 보관 해제 버튼의 키를 가로채지 않는다", async () => {
+    const close = vi.fn();
+    installListClient([fakeMission()], [fakeMission({ archived_at: "2026-09-13T03:00:00Z" })]);
+    const ui = renderUi(<MissionList onClose={close} />);
+    await flushAsync();
+    const search = ui.container.querySelector<HTMLInputElement>("input[type=search]")!;
+    for (const options of [{ isComposing: true }, { keyCode: 229 }, { ctrlKey: true }, { shiftKey: true }]) {
+      pressKey(search, "ArrowDown", options);
+      expect(document.activeElement).toBe(search);
+    }
+    pressKey(search, "Escape", { isComposing: true });
+    expect(close).not.toHaveBeenCalled();
+
+    click(ui.container.querySelector("[data-testid=mission-list-filter-archived]")!);
+    await flushAsync();
+    const unarchive = ui.container.querySelector<HTMLButtonElement>(".mission-list-unarchive")!;
+    unarchive.focus();
+    pressKey(unarchive, "ArrowUp");
+    expect(document.activeElement).toBe(unarchive);
+    pressKey(unarchive, "Escape");
+    expect(close).toHaveBeenCalledTimes(1);
     ui.unmount();
   });
 });

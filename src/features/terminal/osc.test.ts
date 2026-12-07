@@ -28,6 +28,17 @@ describe("cwdFromOsc7", () => {
   it("Windows 드라이브 문자 경로의 앞 슬래시를 덜어낸다", () => {
     expect(cwdFromOsc7("file:///C:/Users/me/repo")).toBe("C:/Users/me/repo");
   });
+  it.each([
+    ["file:///C:/", "C:\\"],
+    ["file://workstation/d:///", "d:\\"],
+  ])("드라이브 루트 보고 %s를 새 터미널의 절대 시작 경로로 받아들인다", (report, expected) => {
+    const cwd = cwdFromOsc7(report);
+    expect(cwd && acceptReportedCwd(cwd, "windows")).toBe(expected);
+  });
+  it("구분자 없는 드라이브 표기는 Windows 절대 경로로 취급하지 않는다", () => {
+    const cwd = cwdFromOsc7("file:///C:");
+    expect(cwd && acceptReportedCwd(cwd, "windows")).toBeNull();
+  });
   it("file:// 가 아니거나 깨진 URL은 null", () => {
     expect(cwdFromOsc7("http://example.com/x")).toBeNull();
     expect(cwdFromOsc7("not a url")).toBeNull();

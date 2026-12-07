@@ -57,18 +57,21 @@ pub fn parse(text: &str, provider_id: Option<&str>) -> Vec<ProbeModel> {
             break;
         }
         let line = line.trim();
-        // The listing is exactly `provider/model`; anything else (banner art,
-        // a warning, a nested path) is not a model row.
+        // Only the first slash separates the provider. OpenRouter model IDs
+        // include the publisher, such as `anthropic/claude-sonnet-5.5`.
         let Some((provider, model)) = line.split_once('/') else {
             continue;
         };
-        if model.contains('/') || provider.is_empty() || model.is_empty() {
+        if provider.is_empty() || provider.chars().any(char::is_whitespace) {
             continue;
         }
         if provider_id.is_some_and(|wanted| wanted != provider) {
             continue;
         }
-        if model.len() > MAX_MODEL_ID_BYTES || model.chars().any(char::is_control) {
+        if model.len() > MAX_MODEL_ID_BYTES
+            || line.chars().any(char::is_control)
+            || model.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
             continue;
         }
         if models.iter().any(|known| known.id == model) {
@@ -115,6 +118,25 @@ mod tests {
     }
 
     #[test]
+    fn namespaced_ids_keep_the_full_model_name_within_the_selected_provider() {
+        let listing = concat!(
+            "openrouter/anthropic/claude-sonnet-5.5\n",
+            "other/unrelated/model\n",
+            "openrouter/team-a/model\n",
+            "openrouter/team-b/model\n",
+            "openrouter/anthropic/claude-sonnet-5.5\n",
+        );
+        assert_eq!(
+            ids(&parse(listing, Some("openrouter"))),
+            [
+                "anthropic/claude-sonnet-5.5",
+                "team-a/model",
+                "team-b/model"
+            ]
+        );
+    }
+
+    #[test]
     fn non_model_rows_and_unusable_ids_are_dropped() {
         let long = format!("openai/{}", "m".repeat(MAX_MODEL_ID_BYTES + 1));
         let text = format!(
@@ -122,7 +144,10 @@ mod tests {
              openai\n\
              /leading\n\
              trailing/\n\
-             a/b/c\n\
+             openai//model\n\
+             openai/team/\n\
+             openai/../model\n\
+             warning: models/cache/unavailable\n\
              openai/gpt\u{1b}[m-5\n\
              {long}\n\
              openai/gpt-6-astra\n\

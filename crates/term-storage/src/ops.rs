@@ -736,16 +736,20 @@ pub(crate) fn insert_scheduled_command(
 pub(crate) fn claim_due_scheduled_commands(
     conn: &mut Connection,
     now_ms: u64,
+    limit: Option<u32>,
 ) -> StorageResult<Vec<ScheduledCommand>> {
     let tx = conn.transaction()?;
     let mut stmt = tx.prepare(
         "SELECT id, session_id, command, fire_at_ms, status, attempts, created_at_ms, fired_at_ms, reason_code
          FROM scheduled_commands
          WHERE status = 'pending' AND fire_at_ms <= ?1
-         ORDER BY fire_at_ms",
+         ORDER BY fire_at_ms LIMIT COALESCE(?2, -1)",
     )?;
     let candidates = stmt
-        .query_map([now_ms as i64], queries::scheduled_command_row)?
+        .query_map(
+            params![now_ms as i64, limit],
+            queries::scheduled_command_row,
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
 

@@ -161,6 +161,17 @@
   font-weight: 400;
 }
 
+/* 4번 묶음 안의 전환 모델 기본값 — 펼치면 CLI마다 모델·추론 강도. */
+.handoff-model-settings > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.handoff-model-settings > p {
+  margin: 6px 0;
+}
+
 .automation-advanced-content {
   display: flex;
   flex-direction: column;
@@ -562,6 +573,21 @@
 }
 
 /* 대상 터미널 고르기: 탭별 묶음. */
+.automation-picker-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.automation-picker-search input {
+  flex: 1;
+  min-width: 0;
+}
+
+.automation-picker-search button {
+  flex: none;
+}
+
 .automation-picker {
   display: flex;
   flex-direction: column;

@@ -25,7 +25,9 @@ export interface SavedWorkspace {
   activeTabId: string | null;
   focusedLeafId: string | null;
 }
-const text = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 4096;
+// User-entered titles are bounded by the workspace size when saved and read.
+const nonEmptyText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+const validId = (value: unknown): value is string => nonEmptyText(value) && value.length <= 4096;
 
 /**
  * 저장되는 탭 표현(05 §2): terminal은 id/title/root(직접 바꾼 이름이면
@@ -95,16 +97,16 @@ function makeDecoder(value: {
   const node = (root: unknown): SplitNode => {
     let leafCount = 0;
     const visit = (n: any, depth: number): SplitNode => {
-      if (!n || depth > 16 || !text(n.id) || ids.has(n.id)) throw new Error("invalid layout");
+      if (!n || depth > 16 || !validId(n.id) || ids.has(n.id)) throw new Error("invalid layout");
       ids.add(n.id);
       nodeIds.push(n.id);
       if (n.kind === "leaf") {
         if (++leafCount > MAX_PANES_PER_TAB) throw new Error("too many panes");
         const p = Object.prototype.hasOwnProperty.call(value.panes, n.id) ? value.panes[n.id] : undefined;
         const resume = decodeResumeInfo(p?.resume);
-        const hasSession = p && text(p.sessionId) && text(p.workloadId);
+        const hasSession = p && validId(p.sessionId) && validId(p.workloadId);
         if (!p || (!hasSession && !(p.sessionId == null && p.workloadId == null && resume)) ||
-          !text(p.viewId) || !text(p.title) || (hasSession && sessions.has(p.sessionId as string))) throw new Error("invalid pane");
+          !validId(p.viewId) || !nonEmptyText(p.title) || (hasSession && sessions.has(p.sessionId as string))) throw new Error("invalid pane");
         const sessionId = hasSession ? p.sessionId as string : null;
         const workloadId = hasSession ? p.workloadId as string : null;
         if (sessionId) {
@@ -135,7 +137,7 @@ export function decodeWorkspaceV1(raw: string | null): SavedWorkspace | null {
     const { panes, node } = makeDecoder(value);
     const tabIds = new Set<string>();
     const tabs = value.tabs.map((tab: any): TabState => {
-      if (!text(tab.id) || tabIds.has(tab.id) || !text(tab.title)) throw new Error("invalid tab");
+      if (!validId(tab.id) || tabIds.has(tab.id) || !nonEmptyText(tab.title)) throw new Error("invalid tab");
       tabIds.add(tab.id);
       const root = node(tab.root);
       // v1에는 kind가 없다 — 전부 terminal로 migration한다(id/title/root/pane 보존).
@@ -166,20 +168,20 @@ export function decodeWorkspace(raw: string | null): SavedWorkspace | null {
       const mark = checkpoint();
       try {
         if (entry?.kind === "mission") {
-          if (!text(entry.id) || tabIds.has(entry.id) || !text(entry.missionId) || missionIds.has(entry.missionId)) throw new Error("invalid mission tab");
+          if (!validId(entry.id) || tabIds.has(entry.id) || !validId(entry.missionId) || missionIds.has(entry.missionId)) throw new Error("invalid mission tab");
           tabIds.add(entry.id);
           missionIds.add(entry.missionId);
           tabs.push({ kind: "mission", id: entry.id, title: "", missionId: entry.missionId });
           continue;
         }
         if (entry?.kind === "agent-view") {
-          if (!text(entry.id) || tabIds.has(entry.id) || !text(entry.missionId) || !text(entry.taskId) || taskIds.has(entry.taskId)) throw new Error("invalid agent-view tab");
+          if (!validId(entry.id) || tabIds.has(entry.id) || !validId(entry.missionId) || !validId(entry.taskId) || taskIds.has(entry.taskId)) throw new Error("invalid agent-view tab");
           tabIds.add(entry.id);
           taskIds.add(entry.taskId);
           tabs.push({ kind: "agent-view", id: entry.id, title: "", missionId: entry.missionId, taskId: entry.taskId });
           continue;
         }
-        if (entry?.kind !== "terminal" || !text(entry.id) || tabIds.has(entry.id) || !text(entry.title)) throw new Error("invalid tab");
+        if (entry?.kind !== "terminal" || !validId(entry.id) || tabIds.has(entry.id) || !nonEmptyText(entry.title)) throw new Error("invalid tab");
         const root = node(entry.root);
         tabIds.add(entry.id);
         tabs.push({ kind: "terminal", id: entry.id, title: entry.title, root, ...(entry.titleEdited === true ? { titleEdited: true } : {}) });

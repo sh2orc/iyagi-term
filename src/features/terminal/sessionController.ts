@@ -139,6 +139,11 @@ export interface ShellSpec {
   agent?: CliKind;
 }
 
+interface PaneLaunchOptions {
+  deferLaunch?: boolean;
+  shell?: ShellSpec;
+}
+
 export interface ControllerDeps {
   client: DaemonClient;
   registry: TerminalRegistry;
@@ -531,7 +536,6 @@ export class SessionController {
   private deferredAttachTimer: ReturnType<typeof setTimeout> | null = null;
   private deferredAttachRun: Promise<void> | null = null;
 
-  private nextShell: ShellSpec | null = null;
   /** 종료 결정이 진행 중이면 그 약속(중복 클릭·중복 요청 합치기). */
   private quitInFlight: Promise<void> | null = null;
   /** 패턴 감지 쿨다운(W3-5): 재발화 억제. */
@@ -2152,15 +2156,7 @@ export class SessionController {
    * false이고, 그 사유는 splitFocused가 이미 문구로 알린다.
    */
   newTerminal(shell?: ShellSpec): boolean {
-    if (shell) this.nextShell = shell;
-    const store = useWorkbenchStore.getState();
-    const tab = store.tabs.find((t) => t.id === store.activeTabId) ?? null;
-    // mission 탭에는 pane을 만들지 않는다(05 §2) — 새 terminal 탭을 연다.
-    if (!tab || tab.kind !== "terminal" || !tab.root) {
-      const tabId = tab?.kind === "terminal" ? tab.id : this.createTab();
-      return this.createFirstPane(tabId);
-    }
-    return this.splitFocused("row");
+    return this.splitFocused("row", undefined, { shell });
   }
 
   /** 새 탭(팔레트/tab bar +). */
@@ -2517,7 +2513,7 @@ export class SessionController {
    * 빈 탭의 첫 pane에는 한도 판정이 없어 항상 만든다 — 분할 경로와 반환값을
    * 맞추기 위해 true를 돌려준다. `deferLaunch`면 자리만 만든다(시작 줄이 띄운다).
    */
-  createFirstPane(tabId: string, cwd?: string, options: { deferLaunch?: boolean } = {}): boolean {
+  createFirstPane(tabId: string, cwd?: string, options: PaneLaunchOptions = {}): boolean {
     const leafId = this.uuid();
     const viewId = this.uuid();
     const root = makeLeaf(leafId, viewId, null);
@@ -2542,7 +2538,7 @@ export class SessionController {
       },
       focusedLeafId: leafId,
     }));
-    if (!options.deferLaunch) void this.launchShell(leafId, cwd ?? this.pickCwd(null));
+    if (!options.deferLaunch) void this.launchShell(leafId, cwd ?? this.pickCwd(null), { shell: options.shell });
     return true;
   }
 
@@ -2611,12 +2607,11 @@ export class SessionController {
    * 반환값은 "pane을 만들었는가" — 거절 사유는 한도·공간 문구로 알린다.
    * `deferLaunch`면 자리만 만든다(시작 줄이 띄운다).
    */
-  splitFocused(axis: "row" | "column", cwdOverride?: string, options: { deferLaunch?: boolean } = {}): boolean {
+  splitFocused(axis: "row" | "column", cwdOverride?: string, options: PaneLaunchOptions = {}): boolean {
     const store = useWorkbenchStore.getState();
     const tab = store.tabs.find((t) => t.id === store.activeTabId);
     // mission 탭 활성 중 분할은 새 terminal 탭의 첫 pane이 된다(05 §2).
     if (!tab || tab.kind !== "terminal" || !tab.root) {
-      if (cwdOverride === undefined) return this.newTerminal();
       return this.createFirstPane(tab?.kind === "terminal" ? tab.id : this.createTab(), cwdOverride, options);
     }
     const focusedLeafId = store.focusedLeafId && store.panes[store.focusedLeafId] ? store.focusedLeafId : null;
@@ -2646,7 +2641,7 @@ export class SessionController {
       axis,
     );
     if (!ok) return false;
-    if (!options.deferLaunch) void this.launchShell(leafId, cwd);
+    if (!options.deferLaunch) void this.launchShell(leafId, cwd, { shell: options.shell });
     return true;
   }
 
@@ -2662,7 +2657,7 @@ export class SessionController {
    * 바꿔 열었으면 무엇을 바꿨는지 알린다. 에이전트 대화 재개(`agent`가 붙은 셸)는 대화가
    * 그 경로·그 CLI에 묶여 있어 바꿔 열지 않고, 사유를 남겨 "새 셸"로 잇게 한다.
    * `grid`: 이미 그려진 화면에서 잇는 PTY의 첫 크기(없으면 80×24 뒤 fit이 맞춘다).
-   * `shell`: 이 실행에만 쓸 셸(에이전트 재개) — 주면 1회용 `nextShell`은 건드리지 않는다.
+   * `shell`: 이 창을 열 때 고른 셸 또는 재개할 에이전트의 실행 명세.
    */
   private async launchShell(
     leafId: string,
@@ -2676,12 +2671,11 @@ export class SessionController {
     const store = useWorkbenchStore.getState();
     const pane = store.panes[leafId];
     if (!pane) return;
-    const shell: ShellSpec = options.shell ?? this.nextShell ?? this.deps.resolveShell?.() ?? {
+    const shell: ShellSpec = options.shell ?? this.deps.resolveShell?.() ?? {
       program: defaultShellProgram(this.deps.platform),
       argv: defaultShellArgv(this.deps.platform),
       label: t("terminal.fallbackShell"),
     };
-    if (!options.shell) this.nextShell = null; // 1회용: 다음 생성은 다시 기본 프로필
     const resuming = shell.agent !== undefined;
     const fallbackCwds = resuming ? [] : options.fallbackCwds ?? this.cwdCandidates(cwd).filter(c => c !== cwd);
     const shells = resuming ? [shell] : this.shellCandidates(shell);
@@ -4190,15 +4184,27 @@ export class SessionController {
    * 저장 배치를 비우고 종료한다 — 다음 실행이 죽은 세션을 복원하려 들지
    * 않게. 유지면 배치는 그대로 두어 다음 실행이 다시 연결한다.
    */
-  confirmQuit(terminate: boolean): Promise<void> {
+  confirmQuit(terminate: boolean, { remember = false }: { remember?: boolean } = {}): Promise<void> {
     if (this.quitInFlight) return this.quitInFlight;
     this.quitInFlight = (async () => {
       if (terminate) await this.terminateAllForQuit();
       // 터미널을 남겨 두고 끝낼 때만: 다음 시작이 저널 전체를 다시 재생하지 않도록 화면을 저장한다.
       else await this.flushReplaySnapshots();
+      // 네이티브 종료가 성공하면 웹뷰도 닫힌다. 준비를 마친 뒤 종료 요청 직전에 선택을 저장한다.
+      const preferences = usePreferences.getState();
+      const choice = terminate ? "terminate" : "keep";
+      if (remember) preferences.setQuitBehavior(choice);
+      try {
+        await this.deps.quit?.exit();
+      } catch {
+        if (remember && usePreferences.getState().quitBehavior === choice) {
+          preferences.setQuitBehavior(preferences.quitBehavior);
+        }
+        this.toast(t("quit.exitFailed"));
+        return;
+      }
       const store = useWorkbenchStore.getState();
       if (store.modal?.kind === "quit") store.closeModal();
-      await this.deps.quit?.exit();
     })().catch((error) => {
       this.toast(errorMessage(error, t("quit.failed")));
     }).finally(() => {
@@ -4615,6 +4621,11 @@ export class SessionController {
   async pasteImage(image: PasteImageSource, leafId?: string): Promise<boolean> {
     const port = this.deps.savePasteImage;
     if (!port) return false;
+    const reportTooLarge = () => {
+      this.toast(t("terminal.paste.imageTooLarge", { max: PASTE_IMAGE_MAX_BYTES / (1024 * 1024) }));
+      return true;
+    };
+    if (image.size !== undefined && image.size > PASTE_IMAGE_MAX_BYTES) return reportTooLarge();
     let bytes: Uint8Array;
     try {
       bytes = new Uint8Array(await image.arrayBuffer());
@@ -4622,10 +4633,7 @@ export class SessionController {
       return false;
     }
     if (bytes.byteLength === 0) return false;
-    if (bytes.byteLength > PASTE_IMAGE_MAX_BYTES) {
-      this.toast(t("terminal.paste.imageTooLarge", { max: PASTE_IMAGE_MAX_BYTES / (1024 * 1024) }));
-      return true;
-    }
+    if (bytes.byteLength > PASTE_IMAGE_MAX_BYTES) return reportTooLarge();
     try {
       const path = await port.save(bytes, image.type);
       this.pasteText(quoteDropPath(path, this.deps.platform), leafId);
@@ -4840,16 +4848,20 @@ export class SessionController {
    * 메모리 진단(W1-11): 살아 있는 터미널·scrollback 설정·JS 힙을 모아
    * 클립보드로 복사한다. 사용자가 매트릭스 실측 근거로 이슈에 붙인다.
    */
-  copyMemoryDiagnostics(): boolean {
+  async copyMemoryDiagnostics(): Promise<boolean> {
     const state = useWorkbenchStore.getState();
     const prefs = usePreferences.getState();
     const diagnostics = collectMemoryDiagnostics(state, prefs);
     const text = formatMemoryDiagnostics(diagnostics);
     try {
-      void navigator.clipboard?.writeText(text);
-      this.toast(t("diagnostics.memory.copied", { count: diagnostics.liveTerminals }));
+      await navigator.clipboard.writeText(text);
+      if (!this.disposed) this.toast(t("diagnostics.memory.copied", { count: diagnostics.liveTerminals }));
       return true;
     } catch {
+      if (this.disposed) return false;
+      const store = useWorkbenchStore.getState();
+      if (store.modal === null) store.openModal({ kind: "memory-diagnostics", report: text });
+      else this.toast(t("terminal.contextMenu.copyFailed"));
       return false;
     }
   }
@@ -4883,7 +4895,8 @@ export class SessionController {
     const prompt_header = handoffPrompt({ ...context, children: [], recent: "", first_seq: "{first_seq}", last_seq: "{last_seq}" }, "{reader_argv}");
     const action = automationRuleId ? { action: "arm_automation", rule_id: automationRuleId } as const : { action: "arm" } as const;
     return this.handoffRules({ ...action, source_id: source.sessionId, agent: source.agent, pid: source.pid,
-      conversation: source.conversation, resume_on_exit: resumeOnExit, after_seq: String(BigInt(context.first_seq) - 1n), provider: target.provider,
+      conversation: source.conversation, resume_on_exit: resumeOnExit, switch_at_percent: usePreferences.getState().handoffSwitchPercent,
+      after_seq: String(BigInt(context.first_seq) - 1n), provider: target.provider,
       model: target.selection.model, request, prompt_header });
   }
 

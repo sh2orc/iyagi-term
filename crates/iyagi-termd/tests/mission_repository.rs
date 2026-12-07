@@ -31,6 +31,33 @@ fn inspect(service: &MissionService, path: &Path) -> Value {
         .result
 }
 
+#[cfg(unix)]
+#[test]
+fn inspection_preserves_trailing_line_breaks_in_checkout_names() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(Storage::open(root.path().join("db")).unwrap());
+    let svc = service(&storage, root.path());
+    let plain = root.path().join("repo");
+    repository(&plain);
+    let original = inspect(&svc, &plain);
+
+    for name in ["repo\n", "repo\r", "repo\r\n"] {
+        let selected = root.path().join(name);
+        repository(&selected);
+        let subdir = selected.join("src");
+        std::fs::create_dir(&subdir).unwrap();
+        std::fs::write(subdir.join("selected.txt"), "local edit").unwrap();
+
+        let result = inspect(&svc, &subdir);
+        assert_eq!(
+            result["canonical_path"],
+            json!(selected.canonicalize().unwrap())
+        );
+        assert_ne!(result["repository_id"], original["repository_id"]);
+        assert_eq!(result["dirty_paths"], json!(["src/selected.txt"]));
+    }
+}
+
 #[test]
 fn linked_worktrees_subdirectories_and_symlinks_share_one_repository_identity() {
     let root = tempfile::tempdir().unwrap();

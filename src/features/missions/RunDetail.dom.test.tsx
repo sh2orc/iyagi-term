@@ -92,6 +92,50 @@ describe("RunDetail 헤더", () => {
     ui.unmount();
   });
 
+  it("실패 작업을 전환하면 새 진단을 읽는 동안 이전 작업의 실패 원인을 표시하지 않는다", async () => {
+    const client = installMockClient();
+    const mission = fakeMission();
+    const first = fakeTask(mission.id, "failed");
+    const second = fakeTask(mission.id, "failed");
+    const failure = {
+      failure_code: "CAPABILITY_UNSUPPORTED",
+      retry_evidence: { basis: "request_not_submitted", observed_at_unix_ms: "1", retry_after_unix_ms: null },
+    } as const;
+    const firstText = "Executable changed after installation check";
+    const secondText = "Runtime does not support this operation";
+    const firstRef = await uploadMockText(client, firstText);
+    const secondRef = await uploadMockText(client, secondText);
+    const runs = [
+      fakeRun(mission.id, first, "failed", { ...failure, result_ref: firstRef }),
+      fakeRun(mission.id, second, "failed", { ...failure, result_ref: secondRef }),
+    ];
+    seedStore({ missions: [mission], tasks: [first, second], runs });
+
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const read = client.artifactRead.bind(client);
+    vi.spyOn(client, "artifactRead").mockImplementation(async params => {
+      if (params.artifact_id === secondRef.id) await gate;
+      return read(params);
+    });
+    const detail = (task: typeof first) =>
+      <RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={noop} />;
+    const ui = renderUi(detail(first));
+    const notice = () => ui.container.querySelector("[data-testid=capability-notice]")!;
+    try {
+      await flushAsync();
+      expect(notice().textContent).toContain(firstText);
+      ui.rerender(detail(second));
+      expect(notice().textContent).not.toContain(firstText);
+      expect(notice().textContent).not.toContain(t("missions.compatibility.installationChanged"));
+      await act(async () => { release(); });
+      expect(notice().textContent).toContain(secondText);
+    } finally {
+      ui.unmount();
+      release();
+    }
+  });
+
   it("상태 안내의 모델 변경 행동은 재배정 선택기를 연다", async () => {
     const client = installMockClient();
     const binding = { ...compatibleBinding(), label: "Alt", model_id: "alt-model" };
@@ -231,6 +275,80 @@ describe("RunDetail 탭", () => {
 describe("RunDetail 활동", () => {
   beforeEach(() => { vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true); });
   afterEach(() => { vi.unstubAllGlobals(); });
+
+  function openRunningActivity() {
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    const run = fakeRun(mission.id, task, "running");
+    seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    return renderUi(<RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />);
+  }
+
+  async function setWindowHidden(value: boolean) {
+    Object.defineProperty(document, "hidden", { configurable: true, value });
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  }
+
+  it("숨겨진 창에서는 조회하지 않고 복귀하면 마지막 위치부터 읽으며, 완료 후에는 다시 조회하지 않는다", async () => {
+    const client = installMockClient();
+    const first = await uploadMockText(client, "first\n");
+    const last = await uploadMockText(client, "last\n");
+    const idle = { body_ref: null, next_offset: first.bytes, complete: false };
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockResolvedValueOnce({ body_ref: first, next_offset: first.bytes, complete: false })
+      .mockResolvedValueOnce(idle)
+      .mockResolvedValueOnce(idle)
+      .mockResolvedValueOnce({ body_ref: last, next_offset: "11", complete: true });
+    await setWindowHidden(true);
+    vi.useFakeTimers();
+    const ui = openRunningActivity();
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(activity).not.toHaveBeenCalled();
+      await setWindowHidden(false);
+      expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent).toBe("first\n");
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(activity).toHaveBeenCalledTimes(3);
+      await setWindowHidden(true);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(activity).toHaveBeenCalledTimes(3);
+      await setWindowHidden(false);
+      expect(activity.mock.calls.map(([p]) => p.after_offset)).toEqual(["0", first.bytes, first.bytes, first.bytes]);
+      expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent).toBe("first\nlast\n");
+      await setWindowHidden(true);
+      await setWindowHidden(false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(activity).toHaveBeenCalledTimes(4);
+    } finally {
+      ui.unmount();
+      Reflect.deleteProperty(document, "hidden");
+      vi.useRealTimers();
+    }
+  });
+
+  it("조회 도중 창이 여러 번 전환되어도 요청을 겹치지 않고 숨겨지면 다음 페이지를 기다린다", async () => {
+    const client = installMockClient();
+    const first = await uploadMockText(client, "buffered\n");
+    let finish!: (page: MissionActivityResult) => void;
+    const activity = vi.spyOn(client, "missionActivity")
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce({ body_ref: null, next_offset: first.bytes, complete: true });
+    const ui = openRunningActivity();
+    try {
+      await setWindowHidden(true);
+      await setWindowHidden(false);
+      await setWindowHidden(true);
+      expect(activity).toHaveBeenCalledTimes(1);
+      await act(async () => { finish({ body_ref: first, next_offset: first.bytes, complete: false }); });
+      expect(activity).toHaveBeenCalledTimes(1);
+      await setWindowHidden(false);
+      expect(activity.mock.calls.map(([p]) => p.after_offset)).toEqual(["0", first.bytes]);
+      expect(ui.container.querySelector("[data-testid=activity-log]")?.textContent).toBe("buffered\n");
+    } finally {
+      ui.unmount();
+      Reflect.deleteProperty(document, "hidden");
+    }
+  });
 
   it("다음 페이지 조회가 실패해도 읽던 로그를 유지하고 마지막 위치부터 이어 받는다", async () => {
     const client = installMockClient();

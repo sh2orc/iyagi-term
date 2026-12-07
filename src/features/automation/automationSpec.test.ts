@@ -245,6 +245,8 @@ describe("표시 문구", () => {
       "agent-busy",
       "no-turn-signal",
       "usage-limit",
+      "handoff-quota",
+      "cli-quota",
       "backoff",
       "retry-wait",
       "steps-done",
@@ -312,6 +314,10 @@ describe("paneAutomationSummary", () => {
     });
     expect(paneAutomationSummary([waiting], "s-2").heldReason).toBe("agent-waiting");
     expect(paneAutomationSummary([busy], "s-3").heldReason).toBeNull();
+    const quota = rule({
+      targets: [{ session_id: "s-1", phase: "held", fires: 0, reason_code: "cli-quota" }],
+    });
+    expect(paneAutomationSummary([quota], "s-1").heldReason).toBe("cli-quota");
   });
 });
 

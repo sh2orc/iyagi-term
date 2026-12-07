@@ -1050,11 +1050,18 @@ mod tests {
     #[test]
     fn codex_model_quota_does_not_replace_the_account_window() {
         let rate = |used: u8| json!({"primary":{"usedPercent":used,"windowDurationMins":300}});
-        let value = json!({"result":{"rateLimitsByLimitId":{"codex":rate(20),"codex-spark":rate(100)}}});
+        let value =
+            json!({"result":{"rateLimitsByLimitId":{"codex":rate(20),"codex-spark":rate(100)}}});
         let usage = parse_codex(&value, None).unwrap();
         assert_eq!(usage.windows.len(), 2);
-        assert!(usage.windows.iter().any(|w| !w.id.starts_with("model-scoped:") && w.remaining_percent == 80.0));
-        assert!(usage.windows.iter().any(|w| w.id == "model-scoped:codex-spark-primary" && w.remaining_percent == 0.0));
+        assert!(usage
+            .windows
+            .iter()
+            .any(|w| !w.id.starts_with("model-scoped:") && w.remaining_percent == 80.0));
+        assert!(usage
+            .windows
+            .iter()
+            .any(|w| w.id == "model-scoped:codex-spark-primary" && w.remaining_percent == 0.0));
     }
 
     #[test]

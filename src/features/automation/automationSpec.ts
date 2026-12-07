@@ -284,6 +284,8 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "agent-busy":
     case "no-turn-signal":
     case "usage-limit":
+    case "handoff-quota":
+    case "cli-quota":
     case "backoff":
     case "retry-wait":
     case "steps-done":
@@ -328,6 +330,7 @@ export function holdNeedsAttention(reason: string | null | undefined): boolean {
     || reason === "agent-waiting"
     || reason === "secret-prompt"
     || reason === "unsent-input"
+    || reason === "cli-quota"
   );
 }
 

@@ -80,6 +80,7 @@ const buttonByText = (scope: HTMLElement, text: string): HTMLButtonElement | und
   [...scope.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === text);
 
 beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   useI18nStore.setState({ language: "ko" });
   pool.list.mockResolvedValue([]);
 });
@@ -93,6 +94,7 @@ afterEach(() => {
   pool.add.mockReset();
   usePreferences.setState({ ...DEFAULT_PREFERENCES });
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("게이트웨이 카드", () => {
@@ -255,6 +257,25 @@ describe("게이트웨이 상태 폴 — 숨은 창", () => {
 });
 
 describe("키 풀 카드", () => {
+  it("목록 응답과 별명 입력으로 다시 그려져도 키 목록을 한 번만 조회한다", async () => {
+    const key = { id: "id-1", label: "개발용", created_epoch_ms: 1 };
+    // 실제 IPC처럼 응답마다 새 배열을 반환하되, 결함이 있어도 테스트는 끝나게 한다.
+    pool.list.mockResolvedValueOnce([key]).mockResolvedValueOnce([key]).mockResolvedValue([key]);
+    const el = await render({ gatewayStatus: vi.fn(async () => gatewayStatus()) });
+    const keyPool = card(el, "apiKeyPool");
+    expect(keyPool.querySelector(".key-pool-list")?.textContent).toContain(key.label);
+    const input = keyPool.querySelector<HTMLInputElement>("input.key-pool-label")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "새 별명");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(pool.list).toHaveBeenCalledTimes(1);
+
+    await act(async () => { useI18nStore.getState().setLanguage("en"); });
+    expect(keyPool.querySelector("h2")?.textContent).toBe(t("settings.item.apiKeyPool.label"));
+    expect(keyPool.querySelector(".key-pool-list")?.textContent).toContain(key.label);
+  });
+
   it("브리지 오류 코드는 안내 문구로, 그 밖의 문구는 원문으로 보인다", async () => {
     pool.add.mockRejectedValueOnce({ code: "INVALID_ARGUMENT", message: "key_pool_full" });
     const el = await render({ gatewayStatus: vi.fn(async () => gatewayStatus()) });
@@ -286,31 +307,5 @@ describe("키 풀 카드", () => {
     });
     expect(buttonByText(keyPool, t("settings.keyPool.add"))?.disabled).toBe(true);
     expect(keyPool.textContent).toContain(t("settings.keyPool.labelTooLong", { max: 64 }));
-  });
-});
-
-describe("플랫폼별 AI 전환 설정", () => {
-  it("모델 목록을 올바른 입력에 연결하고 Codex와 Claude의 모델·effort를 따로 저장한다", async () => {
-    const el = await render({ gatewayStatus: vi.fn(async () => gatewayStatus()) });
-    const settings = card(el, "handoffModels");
-    const fields = settings.querySelectorAll("fieldset");
-    const edit = async (input: HTMLInputElement, value: string) => {
-      expect(input.list).toBe(settings.querySelector(`datalist#${input.getAttribute("list")}`));
-      expect(input.list).not.toBeNull();
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-    };
-    const [codexModel, codexEffort] = fields[0].querySelectorAll("input");
-    const [claudeModel, claudeEffort] = fields[1].querySelectorAll("input");
-    await edit(codexModel, "example-codex");
-    await edit(codexEffort, "high");
-    await edit(claudeModel, "sonnet");
-    await edit(claudeEffort, "medium");
-    await act(async () => buttonByText(settings, t("handoff.saveModels"))!.click());
-    expect(usePreferences.getState().handoffModels).toEqual({
-      codex: { model: "example-codex", effort: "high" }, claude: { model: "sonnet", effort: "medium" },
-    });
   });
 });

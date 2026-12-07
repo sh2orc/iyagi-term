@@ -27,10 +27,10 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
 **최신: [0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)** (2026-12-08) —
-Windows 설치 파일이 0.1.26~0.1.28의 변경(분할 창 키보드 이동, 한도 도달 시 다른 AI로 전환,
-디스크 부족·저장 실패 알림)을 담아 새로 나왔습니다. 0.1.29은 아직 Windows 전용이며 macOS는
-[0.1.28](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.28)을 받으세요(앱 기능은 같습니다).
-버전별 변경 내용: [RELEASE_KR.md](RELEASE_KR.md).
+한도 전환이 100% 대신 기준값에서 일어나고, Kimi는 훅 없이도 전환 대상이 되며 화면에 띄운 한도
+오류가 규칙을 멈춥니다. 전환 모델·추론 강도 고르기가 실제 모델 목록을 보여 줍니다. macOS 전용이며
+Windows 설치 파일은 0.1.28까지의 변경을 담아 [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)에 있습니다.
+버전별 변경 내용: [RELEASE_KR.md](RELEASE_KR.md) (영문 전체 노트: [RELEASE.md](RELEASE.md)).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.28">
@@ -43,15 +43,17 @@ Windows 설치 파일이 0.1.26~0.1.28의 변경(분할 창 키보드 이동, �
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.28_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.28/IYAGI.Term_0.1.28_aarch64.dmg) | 18 MB | `9bd9abe57e3c3d893768d47db08b423b0f27c34087ae6667cd429b95b95eaf2b` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.29_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_aarch64.dmg) | 18 MB | `2d583449046cd7500b6fc2b61779dce74365216a3eb03589c4c787b2b2a81e8c` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | 12 MB | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | 17 MB | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
+
+Windows 설치 파일은 0.1.26~0.1.28의 변경을 담고 있습니다. 이번 0.1.29 앱 변경은 Windows가 따라잡을 때까지 macOS 전용입니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.28_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.29_aarch64.dmg
 ```
 
 ```powershell

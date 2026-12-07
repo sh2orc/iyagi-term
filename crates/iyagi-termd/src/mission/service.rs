@@ -984,10 +984,7 @@ impl MissionService {
         params: &Value,
     ) -> Result<Handled, MissionRpcError> {
         let params: MissionSnapshotParams = Self::parse(params)?;
-        let page = self
-            .snapshots
-            .page(&self.storage, conn, &params)
-            .map_err(Self::store_error)?;
+        let page = self.snapshots.page(&self.storage, conn, &params)?;
         Ok(serde_json::to_value(&page).unwrap_or(Value::Null).into())
     }
 
@@ -2140,15 +2137,10 @@ impl MissionService {
         params: &Value,
     ) -> Result<Handled, MissionRpcError> {
         let params: ArtifactBeginParams = Self::parse(params)?;
-        let (upload_id, chunk_bytes) = self.artifacts.begin(conn, &params).map_err(|message| {
-            MissionRpcError::new(
-                match message.as_str() {
-                    "bytes exceed the artifact limit" => MissionErrorCode::ArtifactLimit,
-                    _ => MissionErrorCode::InvalidArgument,
-                },
-                message,
-            )
-        })?;
+        let (upload_id, chunk_bytes) = self
+            .artifacts
+            .begin_checked(conn, &params)
+            .map_err(|(code, message)| MissionRpcError::new(code, message))?;
         let result = ArtifactBeginResult {
             upload_id,
             chunk_bytes,

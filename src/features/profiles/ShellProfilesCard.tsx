@@ -7,7 +7,7 @@
  * 그 판정을 그리기만 한다.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { isTauri } from "../bridge/ipc";
 import { useI18n } from "../../i18n";
 import { usePreferences } from "../../store/preferences";
@@ -73,62 +73,91 @@ export function ShellProfilesCard(): JSX.Element {
   // "다시 적용" 여부(upToDate)를 데몬이 판정하게 한다.
   const mainModel = usePreferences((s) => s.zaiMainModel);
   const [target, setTarget] = useState<ShellProfileTarget | null>(null);
+  const [targets, setTargets] = useState<ShellProfileTarget[]>([]);
   const [status, setStatus] = useState<ShellProfilesStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  // 첫 조회가 끝나기 전에는 "no status" 오류를 띄우지 않는다.
-  const [loaded, setLoaded] = useState(false);
+  const revision = useRef(0);
+  const pendingWrite = useRef<Promise<ShellProfilesStatus> | null>(null);
 
   const refresh = useCallback(async () => {
     if (!available) return;
+    const request = ++revision.current;
+    setStatus(null);
     setBusy(true);
     setError(null);
-    try { setStatus(await getShellProfilesStatus(mainModel, target ?? undefined)); }
-    catch (value) { setError(errorText(value)); }
-    finally { setBusy(false); setLoaded(true); }
+    try {
+      // 모델 설정이 쓰기 도중 바뀌면 파일 작업이 끝난 뒤 새 미리보기를 읽는다.
+      if (pendingWrite.current) await pendingWrite.current.catch(() => {});
+      if (request !== revision.current) return;
+      const next = await getShellProfilesStatus(mainModel, target ?? undefined);
+      if (request === revision.current) {
+        setTargets(next.availableTargets);
+        setStatus(next);
+      }
+    } catch (value) {
+      if (request === revision.current) setError(errorText(value));
+    } finally {
+      if (request === revision.current) setBusy(false);
+    }
   }, [available, mainModel, target]);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    void refresh();
+    return () => { revision.current++; };
+  }, [refresh]);
 
+  const preview = status && (!target || status.target === target) ? status : null;
   // "replace"는 사용자 정의 ccd/ccg를 지우지 않고 우리 블록을 rc 끝으로 옮겨
   // 가리는 적용이다. 이미 교체해 둔 설치를 다시 적용할 때도 같은 길을 쓴다.
   const run = async (action: "apply" | "replace" | "remove"): Promise<void> => {
+    if (!preview?.supported || busy || pendingWrite.current) return;
+    const request = revision.current;
     setBusy(true);
     setError(null);
-    const selectedTarget = target ?? status?.target ?? undefined;
     try {
-      setStatus(
-        action === "remove"
-          ? await removeShellProfiles(mainModel, selectedTarget)
-          : await applyShellProfiles(mainModel, action === "replace", selectedTarget),
-      );
+      pendingWrite.current = action === "remove"
+        ? removeShellProfiles(preview.mainModel, preview.target)
+        : applyShellProfiles(preview.mainModel, action === "replace", preview.target);
+      const next = await pendingWrite.current.finally(() => { pendingWrite.current = null; });
+      if (request === revision.current) setStatus(next);
     } catch (value) {
+      if (request !== revision.current) return;
+      setStatus(null);
       setError(errorText(value));
       // 충돌로 거절됐다면 어떤 줄이 걸렸는지 보여 주려고 상태를 다시 읽는다.
       if (isConflictError(value)) {
-        try { setStatus(await getShellProfilesStatus(mainModel, selectedTarget)); }
-        catch { /* 위에서 담은 오류 문구를 그대로 둔다. */ }
+        try {
+          const next = await getShellProfilesStatus(preview.mainModel, preview.target);
+          if (request === revision.current) setStatus(next);
+        } catch { /* 위에서 담은 오류 문구를 그대로 둔다. */ }
       }
-    } finally { setBusy(false); }
+    } finally {
+      if (request === revision.current) setBusy(false);
+    }
   };
 
-  const view = classifyShellProfiles(status, available ? { kind: "ready" } : { kind: "not-tauri" });
+  const view = classifyShellProfiles(preview, available ? { kind: "ready" } : { kind: "not-tauri" });
+  const selectedTarget = target ?? status?.target ?? targets[0];
 
   return (
     <section className="integration-block" data-setting-id="shellProfiles">
       <h3>{t("settings.item.shellProfiles.label")}</h3>
       <p className="muted">{t("settings.item.shellProfiles.description")}</p>
-      {status && status.target !== "zsh" && status.availableTargets.length > 0 ? (
+      {selectedTarget && selectedTarget !== "zsh" && targets.length > 0 ? (
         <p>
           <label htmlFor="shell-profile-target">{t("settings.shellProfiles.target")}</label>{" "}
           <select
             id="shell-profile-target"
             className="setting-select"
-            value={status.target}
+            value={selectedTarget}
             disabled={busy}
             onChange={(event) => setTarget(event.target.value as ShellProfileTarget)}
           >
-            {status.availableTargets.map((item) => (
+            {targets.includes(selectedTarget) ? null : (
+              <option value={selectedTarget} disabled>{targetLabel(selectedTarget)}</option>
+            )}
+            {targets.map((item) => (
               <option key={item} value={item}>{targetLabel(item)}</option>
             ))}
           </select>
@@ -139,7 +168,7 @@ export function ShellProfilesCard(): JSX.Element {
           <p>{t("settings.shellProfiles.notTauri")}</p>
           <pre className="hooks-snippet">{manualSnippet(null)}</pre>
         </div>
-      ) : !loaded && error === null ? (
+      ) : !status && error === null ? (
         <p className="muted" role="status">{t("settings.shellProfiles.busy")}</p>
       ) : view.kind === "unavailable" ? (
         view.reason === "unsupported" ? (
@@ -254,11 +283,13 @@ export function ShellProfilesCard(): JSX.Element {
           {error ? (
             <p className="setting-error" role="alert">{t("settings.shellProfiles.error", { message: error })}</p>
           ) : null}
-          <button type="button" disabled={busy} onClick={() => void refresh()}>
-            {t("settings.shellProfiles.refresh")}
-          </button>
         </>
       )}
+      {available ? (
+        <button type="button" disabled={busy} onClick={() => void refresh()}>
+          {t("settings.shellProfiles.refresh")}
+        </button>
+      ) : null}
     </section>
   );
 }

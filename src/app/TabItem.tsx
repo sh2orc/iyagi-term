@@ -394,8 +394,11 @@ export function TabItem({
           renaming
             ? undefined
             : (e) => {
-              if (e.key === "Enter" || e.key === " ") onSelect();
-              else if (e.key === "F2" && canRename) {
+              if (e.target !== e.currentTarget) return;
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onSelect();
+              } else if (e.key === "F2" && canRename) {
                 e.preventDefault();
                 onRenameStart();
               }

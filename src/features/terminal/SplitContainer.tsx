@@ -41,7 +41,7 @@ export const SplitContainer = memo(function SplitContainer(props: { tabId: strin
   );
 });
 
-function NodeView(props: { node: SplitNode }): JSX.Element {
+const NodeView = memo(function SplitNodeView(props: { node: SplitNode }): JSX.Element {
   const { node } = props;
   const tabId = useWorkbenchStore((s) => s.activeTabId);
   const setRatio = useWorkbenchStore((s) => s.setRatio);
@@ -112,7 +112,7 @@ function NodeView(props: { node: SplitNode }): JSX.Element {
       </div>
     </div>
   );
-}
+});
 
 interface DividerProps {
   axis: "row" | "column";

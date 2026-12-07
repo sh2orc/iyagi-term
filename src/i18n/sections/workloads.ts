@@ -71,6 +71,7 @@ export const ko = {
   // 관리 실행 대화상자 — cwd/argv
   "managed.cwdLabel": "작업 디렉터리(절대 경로 — 존재 확인은 실행 시)",
   "managed.cwdAria": "작업 디렉터리",
+  "managed.cwdDefaultHint": "비워 두면 {path}에서 실행합니다.",
   "managed.useTerminalCwd": "현재 터미널 경로 사용",
   "managed.useProfileCwd": "프로필 기본 경로 사용",
   "managed.argvLegend": "인수",
@@ -179,6 +180,7 @@ export const en: Record<keyof typeof ko, string> = {
   // Managed run dialog — cwd/argv
   "managed.cwdLabel": "Working directory (absolute path — existence checked at launch)",
   "managed.cwdAria": "Working directory",
+  "managed.cwdDefaultHint": "Leave this blank to run in {path}.",
   "managed.useTerminalCwd": "Use current terminal directory",
   "managed.useProfileCwd": "Use profile directory",
   "managed.argvLegend": "Arguments",

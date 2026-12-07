@@ -4,7 +4,7 @@
  * 클라이언트는 필요한 메서드만 가진 스텁.
  */
 
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { DaemonClient } from "../daemon/client";
 import type { Binding } from "../../generated/Binding";
 import type { BindingProbeParams } from "../../generated/BindingProbeParams";
@@ -19,7 +19,11 @@ import { CUSTOM_MODEL_OPTION, missionPolicy, newBinding } from "./configuration"
 import { QuickSetup } from "./QuickSetup";
 import { click, flushAsync, renderUi, resetAllMissionState, setValue, type RenderHandle } from "./testSupport";
 
-beforeEach(resetAllMissionState);
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  resetAllMissionState();
+});
+afterEach(() => vi.unstubAllGlobals());
 
 /**
  * The Z.ai key lives in the desktop key store behind the Tauri bridge, and the card reads it
@@ -238,9 +242,10 @@ it("reuses a matching saved connection and team without saving either again", as
     policy: missionPolicy([existing.id, apiKey.id]) };
   const team: TeamTemplate = { id: "team-match", revision: "2", label: "Existing team", repository_id: null,
     role_bindings: allRoles.map(role => ({ role, primary_binding_id: existing.id, fallback_binding_ids: [] })), policy: missionPolicy([existing.id]) };
+  const optionalReview = { ...team, id: "team-optional-review", policy: { ...team.policy, require_independent_review: false } };
   const { stub, client } = stubClient({
     runtimes: [detected({ runtime: "codex", proven_model_id: "gpt-5.6-luna", verified_roles: [...allRoles] })],
-    bindings: [apiKey, existing], templates: [partialTeam, team],
+    bindings: [apiKey, existing], templates: [partialTeam, optionalReview, team],
   });
   const onTeamCreated = vi.fn();
   const onBindingSaved = vi.fn();
@@ -258,6 +263,42 @@ it("reuses a matching saved connection and team without saving either again", as
     expect(stub.templateSave).not.toHaveBeenCalled();
     expect(onTeamCreated).toHaveBeenCalledWith(team);
     expect(codex.querySelector("[role=status]")?.textContent).toBe(t("missions.quickSetup.done", { label: "Existing team" }));
+  } finally { handle.unmount(); }
+});
+
+it("빠른 모드에서 현재 모델이 지원하는 역할만 저장하고 다음 요청부터 같은 팀을 재사용한다", async () => {
+  const roles: Role[] = ["lead", "builder"];
+  const binding = { ...newBinding("codex"), program: "/usr/local/bin/codex", model_id: "test-model", experimental_version: "0.161.0" };
+  const previousRoles: Role[] = [...roles, "integrator"];
+  const previousTeam: TeamTemplate = {
+    id: "team-with-integrator", revision: "1", label: "Integration team", repository_id: null,
+    role_bindings: previousRoles.map(role => ({ role, primary_binding_id: binding.id, fallback_binding_ids: [] })),
+    policy: { ...missionPolicy([binding.id]), allowed_roles: previousRoles, require_independent_review: false },
+  };
+  const { stub, client } = stubClient({
+    runtimes: [detected({ runtime: "codex", version: binding.experimental_version, grade: "unverified",
+      configured_model_id: binding.model_id, experimental_roles: roles })],
+    bindings: [binding], templates: [previousTeam],
+  });
+  const onTeamCreated = vi.fn();
+  const handle = renderUi(<QuickSetup client={client} onTeamCreated={onTeamCreated} />);
+  try {
+    await flushAsync();
+    const codex = card(handle, "Codex");
+    click(codex.querySelector<HTMLInputElement>("[data-testid=quick-setup-experimental-consent]")!);
+    const create = button(codex, "missions.quickSetup.create");
+    click(create);
+    await flushAsync();
+    expect(stub.templateSave).toHaveBeenCalledTimes(1);
+    const saved = stub.templateSave.mock.calls[0][0].template;
+    expect(saved.id).not.toBe(previousTeam.id);
+    expect(saved.role_bindings.map(entry => entry.role)).toEqual(roles);
+    expect(saved.policy.require_independent_review).toBe(false);
+    click(create);
+    await flushAsync();
+    expect(stub.templateSave).toHaveBeenCalledTimes(1);
+    expect(onTeamCreated).toHaveBeenCalledTimes(2);
+    expect(onTeamCreated).toHaveBeenLastCalledWith(expect.objectContaining({ id: saved.id }));
   } finally { handle.unmount(); }
 });
 

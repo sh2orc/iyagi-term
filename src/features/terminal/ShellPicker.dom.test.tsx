@@ -9,7 +9,7 @@ import { mockSystemProbe } from "../bridge/systemProbe";
 import { makeLeaf } from "./splitTree";
 import type { SessionController } from "./sessionController";
 import { ShellPicker } from "./ShellPicker";
-import { setShellProbe } from "./shellDeps";
+import { detectShellProfiles, setShellProbe } from "./shellDeps";
 import { customProfile, type DetectedShell } from "./shellProfiles";
 
 let host: HTMLDivElement;
@@ -68,7 +68,9 @@ it("내장 셸 탐지가 늦게 끝나도 그사이 추가하거나 삭제한 �
   let finish!: (shells: DetectedShell[]) => void;
   const listShells = vi.fn(() => new Promise<DetectedShell[]>(resolve => { finish = resolve; }));
   setShellProbe({ ...mockSystemProbe(), listShells });
+  const startup = detectShellProfiles("darwin");
   await mount();
+  expect(listShells).toHaveBeenCalledTimes(1);
   const added = customProfile("새 셸", "/opt/tools/nu", []);
   const settings = useShellProfileStore.getState();
   act(() => {
@@ -79,6 +81,7 @@ it("내장 셸 탐지가 늦게 끝나도 그사이 추가하거나 삭제한 �
   act(() => settings.setDefault(added.id));
   expect(button(".shell-picker > button").disabled).toBe(false);
   await act(async () => finish([{ program: "/bin/zsh", kind: "unix", distro: null }]));
+  expect((await startup).map(profile => profile.program)).toEqual(["/bin/zsh"]);
   act(() => button(".shell-picker-toggle").click());
   expect([...host.querySelectorAll(".shell-picker-label")].map(el => el.textContent)).toEqual(["zsh", added.label]);
   expect(listShells).toHaveBeenCalledTimes(1);

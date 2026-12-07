@@ -84,7 +84,7 @@ pub struct HooksStatus {
     pub current: Option<String>,
     /// 적용 후 전체 내용(변경이 없으면 None — 이미 모두 등록됨).
     pub proposed: Option<String>,
-    /// 이미 우리 훅이 몇 개 등록돼 있는가(우리 엔트리를 가진 group 수).
+    /// 관리 대상 이벤트 중 우리 훅이 등록된 이벤트 수.
     pub managed_entries: usize,
     /// 완전히 등록됐을 때의 개수(= 관리 대상 이벤트 수).
     pub expected_entries: usize,
@@ -236,26 +236,24 @@ fn group_has_managed(group: &Value, is_marker: MarkerPredicate) -> bool {
         .is_some_and(|entries| entries.iter().any(|e| entry_is_managed(e, is_marker)))
 }
 
-fn count_for_event(settings: &Value, event: &str, is_marker: MarkerPredicate) -> usize {
+fn event_has_managed_hook(settings: &Value, event: &str, is_marker: MarkerPredicate) -> bool {
     settings
         .get("hooks")
         .and_then(|h| h.get(event))
         .and_then(|g| g.as_array())
-        .map(|groups| {
+        .is_some_and(|groups| {
             groups
                 .iter()
-                .filter(|group| group_has_managed(group, is_marker))
-                .count()
+                .any(|group| group_has_managed(group, is_marker))
         })
-        .unwrap_or(0)
 }
 
-/// 관리 대상 이벤트 전체에서 우리 그룹 수를 합산.
+/// 같은 이벤트에 여러 그룹이 있어도 그 이벤트는 한 번만 센다.
 pub fn count_managed(settings: &Value, spec: &HooksSpec) -> usize {
     spec.events
         .iter()
-        .map(|event| count_for_event(settings, event, spec.is_marker))
-        .sum()
+        .filter(|event| event_has_managed_hook(settings, event, spec.is_marker))
+        .count()
 }
 
 /// 순수 로직: 아직 등록되지 않은 이벤트에만 우리 그룹을 추가한다. 이미
@@ -276,7 +274,7 @@ pub fn inject_managed(
     }
     let mut changed = false;
     for event in spec.events {
-        if count_for_event(settings, event, spec.is_marker) > 0 {
+        if event_has_managed_hook(settings, event, spec.is_marker) {
             continue; // 이 이벤트는 이미 등록됨 — 중복 추가 금지
         }
         let obj = settings

@@ -6,6 +6,7 @@ import type { Message } from "../../generated/Message";
 import type { MissionMessageParams } from "../../generated/MissionMessageParams";
 import type { Task } from "../../generated/Task";
 import { t } from "../../i18n";
+import { utf8ByteLength } from "../schedule/scheduleText";
 import { MISSION_TEXT_MAX_BYTES, uploadTextArtifact } from "./artifactUpload";
 import { getMissionClient } from "./clientAccess";
 import { useMissionStore } from "./store";
@@ -74,6 +75,10 @@ export function messageTargetAcceptsInput(mission: Mission, task: Task | null): 
       && !["succeeded", "failed", "cancelled", "superseded"].includes(task.state)));
 }
 
+export function messageExcessBytes(text: string): number {
+  return Math.max(0, utf8ByteLength(text.trim()) - MISSION_TEXT_MAX_BYTES);
+}
+
 // These daemon errors prove that this mutation was rejected. Transport/storage
 // errors and unknown error codes do not prove that the transaction did not commit.
 export function messageRequestRejected(cause: unknown): boolean {
@@ -96,7 +101,7 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
       && messageTargetAcceptsInput(latestMission, latestTask ?? null) && (!eligible || eligible()) };
   };
   if (!draft.attempt?.params && (!latestTarget().allowed || !draft.text.trim()
-    || new TextEncoder().encode(draft.text.trim()).byteLength > MISSION_TEXT_MAX_BYTES)) return;
+    || messageExcessBytes(draft.text) > 0)) return;
 
   const operation = newRequestId();
   let attempt: Attempt = draft.attempt ?? { text: draft.text.trim(), uploadId: newRequestId() };

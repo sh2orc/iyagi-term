@@ -6,7 +6,7 @@
  * "이어서 열기"를 눌렀을 때만 기록된 cwd에서 새 실행을 만든다.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useReducer, useState } from "react";
 import type { AgentSessionRecord } from "../../generated/AgentSessionRecord";
 import type { DaemonClient } from "../daemon/client";
 import { getManagedRunDeps } from "../workloads/managedRunDeps";
@@ -43,46 +43,42 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
   const closeModal = useWorkbenchStore((s) => s.closeModal);
   const close = props.onClose ?? closeModal;
   const client = props.client !== undefined ? props.client : (getManagedRunDeps()?.client ?? null);
+  // 목록을 연 터미널의 경로를 기준으로 삼아 조회 중 백그라운드의 cd에 흔들리지 않게 한다.
+  const [folder] = useState(() => {
+    const { focusedLeafId, panes } = useWorkbenchStore.getState();
+    return focusedLeafId ? panes[focusedLeafId]?.cwd : null;
+  });
+  const homeDir = useWorkbenchStore((s) => s.homeDir);
+  const [folderOnly, setFolderOnly] = useState(false);
+  const cwd = folderOnly ? folder : null;
   const [state, setState] = useState<LoadState>(() =>
     props.records ? { status: "ready", records: props.records } : { status: "loading" },
   );
   const [actionError, setActionError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const [revision, reload] = useReducer((n: number) => n + 1, 0);
 
-  /**
-   * 로드마다 순번을 올린다 — 제거를 빠르게 두 번 눌러 로드가 겹쳐도 가장
-   * 마지막에 시작한 것의 결과만 화면에 들어간다(먼저 끝난 옛 응답이
-   * 이기지 않게). 언마운트도 순번을 올려 진행 중인 응답을 버린다.
-   */
-  const loadSeq = useRef(0);
-
-  const load = useCallback(() => {
+  useEffect(() => {
+    if (props.records && revision === 0) return;
     if (!client) {
       setState({ status: "error" });
       return;
     }
-    const seq = (loadSeq.current += 1);
+    let current = true;
     setState({ status: "loading" });
     void client
-      .agentSessionList({ limit: 100 })
+      .agentSessionList(cwd ? { limit: 100, cwd } : { limit: 100 })
       .then((records) => {
-        if (seq !== loadSeq.current) return;
+        if (!current) return;
         setNow(Date.now());
         setState({ status: "ready", records });
       })
       .catch(() => {
         // 구 데몬(메서드 없음)도 여기로 온다 — 목록 대신 안내 문구를 낸다.
-        if (seq === loadSeq.current) setState({ status: "error" });
+        if (current) setState({ status: "error" });
       });
-  }, [client]);
-
-  useEffect(() => {
-    if (props.records) return;
-    load();
-    return () => {
-      loadSeq.current += 1;
-    };
-  }, [load, props.records]);
+    return () => { current = false; };
+  }, [client, cwd, props.records, revision]);
 
   // 상대 시각은 목록을 열어 둔 동안에도 흘러간다 — 로드 때 말고도 주기적으로
   // 기준점을 다시 잡는다. 행을 다시 읽지는 않는다(목록은 사용자 동작으로만).
@@ -97,13 +93,16 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
         client: client ?? { agentSessionForget: async () => ({ forgotten: false }) },
         controller,
         close,
-        reload: load,
+        reload,
         onError: setActionError,
       }),
-    [client, controller, close, load],
+    [client, controller, close],
   );
 
-  const records = state.status === "ready" ? state.records : [];
+  const records = useMemo(() => {
+    if (state.status !== "ready") return [];
+    return cwd ? state.records.filter((record) => record.cwd === cwd) : state.records;
+  }, [state, cwd]);
 
   return (
     <div
@@ -114,10 +113,16 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
     >
       <h2>{t("agentSessions.title")}</h2>
       <p className="muted">{t("agentSessions.hint")}</p>
+      {folder ? (
+        <label title={folder} style={{ overflowWrap: "anywhere" }}>
+          <input type="checkbox" checked={folderOnly} onChange={(event) => setFolderOnly(event.currentTarget.checked)} />{" "}
+          {t("agentSessions.onlyFolder", { path: abbreviateHome(folder, homeDir) })}
+        </label>
+      ) : null}
       {state.status === "loading" ? <p className="muted" role="status">{t("agentSessions.loading")}</p> : null}
       {state.status === "error" ? <p className="muted" role="alert">{t("agentSessions.error")}</p> : null}
       {state.status === "ready" && records.length === 0 ? (
-        <p className="muted">{t("agentSessions.empty")}</p>
+        <p className="muted" role="status">{t(cwd ? "agentSessions.emptyFolder" : "agentSessions.empty")}</p>
       ) : null}
       {records.length > 0 ? (
         <ul className="agent-session-list">

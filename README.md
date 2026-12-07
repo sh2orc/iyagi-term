@@ -28,13 +28,15 @@ Tauri 2 + React + xterm.js.
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
 **Latest: [0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)** (2026-12-08) —
-New Windows installers with the changes from 0.1.26–0.1.28: keyboard pane focus, quota handoff to
-another AI, and low-disk and failed-write notices. 0.1.29 is Windows only so far; on macOS use
-[0.1.28](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.28), which has the same app features.
+A quota switch fires at a threshold instead of 100 %, Kimi works as a switch target without its
+hooks and its on-screen limit error holds the rule, and the handoff model pickers show real
+model lists. macOS only; Windows stays on
+the Windows installers carry everything through 0.1.28
+([v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)).
 What changed in every version: [RELEASE.md](RELEASE.md).
 
 <p align="center">
-  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.28">
+  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29">
     <img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download IYAGI Terminal for macOS (Apple Silicon)">
   </a>
   <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29">
@@ -44,15 +46,18 @@ What changed in every version: [RELEASE.md](RELEASE.md).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.28_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.28/IYAGI.Term_0.1.28_aarch64.dmg) | 18 MB | `9bd9abe57e3c3d893768d47db08b423b0f27c34087ae6667cd429b95b95eaf2b` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.29_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_aarch64.dmg) | 18 MB | `2d583449046cd7500b6fc2b61779dce74365216a3eb03589c4c787b2b2a81e8c` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | 12 MB | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | 17 MB | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
+
+The Windows installers carry the 0.1.26–0.1.28 changes; the 0.1.29 app changes above are
+macOS-only until Windows catches up.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.28_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.29_aarch64.dmg
 ```
 
 ```powershell

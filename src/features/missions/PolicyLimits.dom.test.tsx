@@ -103,22 +103,41 @@ it("시간 단위를 바꾸면 같은 시간을 유지하고 24시간 상한으�
   ui.unmount();
 });
 
-it("정수가 아닌 한도와 잘못된 비용은 요청 없이 알린다", async () => {
+it("저장할 때 첫 오류 입력에 초점을 두고 오류 설명을 연결한 뒤 수정한 값만 저장한다", async () => {
   const client = installMockClient();
   const mission = fakeMission();
   seedStore({ missions: [mission] });
   const update = vi.spyOn(client, "missionPolicyUpdate").mockResolvedValue(result(mission.id));
   const ui = renderUi(<PolicyLimitsEditor mission={mission} />);
-  setValue(ui.container.querySelector<HTMLInputElement>("[data-testid=limits-starts]")!, "");
-  click(ui.container.querySelector("[data-testid=limits-save]")!);
+  const input = (name: string) => ui.container.querySelector<HTMLInputElement>(`[data-testid=limits-${name}]`)!;
+  const save = ui.container.querySelector<HTMLButtonElement>("[data-testid=limits-save]")!;
+  const checkError = (field: HTMLInputElement, message: string) => {
+    save.focus();
+    click(save);
+    expect(document.activeElement).toBe(field);
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    const description = document.getElementById(field.getAttribute("aria-describedby")!);
+    expect(description?.textContent).toBe(message);
+    expect(field.closest(".mission-limits-row")?.contains(description)).toBe(true);
+    expect(update).not.toHaveBeenCalled();
+  };
+  setValue(input("active"), "");
+  setValue(input("starts"), "1.5");
+  setValue(input("cost"), "-1");
+  checkError(input("active"), t("missions.limits.invalidTime"));
+  setValue(input("active"), "1.5");
+  expect(input("active").hasAttribute("aria-invalid")).toBe(false);
+  checkError(input("starts"), t("missions.limits.invalidNumber"));
+  setValue(input("starts"), "3");
+  checkError(input("cost"), t("missions.create.costInvalid"));
+  setValue(input("cost"), "2.75");
+  click(save);
   await flushAsync();
-  expect(ui.container.querySelector("[role=alert]")?.textContent).toBe(t("missions.limits.invalidNumber"));
-  setValue(ui.container.querySelector<HTMLInputElement>("[data-testid=limits-starts]")!, "3");
-  setValue(ui.container.querySelector<HTMLInputElement>("[data-testid=limits-cost]")!, "-1");
-  click(ui.container.querySelector("[data-testid=limits-save]")!);
-  await flushAsync();
-  expect(ui.container.querySelector("[role=alert]")?.textContent).toBe(t("missions.create.costInvalid"));
-  expect(update).not.toHaveBeenCalled();
+  expect(update).toHaveBeenCalledTimes(1);
+  expect(update.mock.calls[0][0].policy).toMatchObject({
+    active_time_limit_ms: "5400000", max_automatic_starts: 3, max_cost_usd_micros: "2750000",
+  });
+  expect(ui.container.querySelector("[aria-invalid=true], [role=alert]")).toBeNull();
   ui.unmount();
 });
 

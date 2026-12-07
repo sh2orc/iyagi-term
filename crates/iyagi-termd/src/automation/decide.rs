@@ -277,7 +277,7 @@ pub(crate) fn guard(g: &GuardFacts, now: u64) -> Option<&'static str> {
 pub(crate) fn hold_needs_attention(reason: &str) -> bool {
     matches!(
         reason,
-        "approval-pending" | "agent-waiting" | "secret-prompt" | "unsent-input"
+        "approval-pending" | "agent-waiting" | "secret-prompt" | "unsent-input" | super::CLI_QUOTA
     )
 }
 

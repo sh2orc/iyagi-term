@@ -147,6 +147,7 @@ pub(crate) enum WriterCommand {
     },
     ClaimDueScheduledCommands {
         now_ms: u64,
+        limit: Option<u32>,
         reply: ReplySender<Vec<ScheduledCommand>>,
     },
     RescheduleScheduledAttempt {
@@ -410,8 +411,12 @@ fn writer_loop(mut conn: Connection, commands: Receiver<WriterCommand>) {
             WriterCommand::InsertScheduledCommand { record, reply } => {
                 let _ = reply.send(ops::insert_scheduled_command(&mut conn, &record));
             }
-            WriterCommand::ClaimDueScheduledCommands { now_ms, reply } => {
-                let _ = reply.send(ops::claim_due_scheduled_commands(&mut conn, now_ms));
+            WriterCommand::ClaimDueScheduledCommands {
+                now_ms,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(ops::claim_due_scheduled_commands(&mut conn, now_ms, limit));
             }
             WriterCommand::RescheduleScheduledAttempt {
                 id,

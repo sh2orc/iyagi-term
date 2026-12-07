@@ -42,6 +42,7 @@ export const useMissionConnectionStore = create<MissionConnectionState>(() => ({
 let users = 0;
 let unsubscribe: (() => void) | null = null;
 let checking = false;
+let observationRevision = 0;
 
 /** 연결 상태를 한 번 읽는다(동기화 오류가 연결 문제처럼 보일 때도 즉시 부른다). */
 export async function checkMissionConnection(): Promise<void> {
@@ -49,11 +50,17 @@ export async function checkMissionConnection(): Promise<void> {
   const statusFn = client?.transportStatus;
   if (!client || !statusFn || checking) return;
   checking = true;
+  const revisionAtStart = observationRevision;
+  const applyIfCurrent = (status: MissionConnectionStatus, generation: number | null) => {
+    if (observationRevision === revisionAtStart && getMissionClient() === client) {
+      applyConnection(status, generation);
+    }
+  };
   try {
     const status = await statusFn.call(client);
-    applyConnection(status.controlAlive && status.dataAlive ? "connected" : "disconnected", status.generation);
+    applyIfCurrent(status.controlAlive && status.dataAlive ? "connected" : "disconnected", status.generation);
   } catch {
-    applyConnection("disconnected", null);
+    applyIfCurrent("disconnected", null);
   } finally {
     checking = false;
   }
@@ -61,6 +68,8 @@ export async function checkMissionConnection(): Promise<void> {
 
 /** 관찰 결과 반영 — 끊김→연결 또는 세대 변경이면 재연결로 센다. */
 export function applyConnection(status: MissionConnectionStatus, generation: number | null): void {
+  // 같은 상태를 다시 확인한 경우에도 그보다 먼저 시작한 조회의 응답은 낡았다.
+  observationRevision += 1;
   const previous = useMissionConnectionStore.getState();
   const nextGeneration = generation ?? previous.generation;
   const recovered = previous.status === "disconnected" && status === "connected";

@@ -7,6 +7,7 @@ import type { DetectedRuntime } from "../../generated/DetectedRuntime";
 import type { Role } from "../../generated/Role";
 import type { RuntimeKind } from "../../generated/RuntimeKind";
 import type { VerificationCommand } from "../../generated/VerificationCommand";
+import type { VerificationSaveParams } from "../../generated/VerificationSaveParams";
 import type { RepositoryInspectResult } from "../../generated/RepositoryInspectResult";
 import { useI18n } from "../../i18n";
 import { errorText, newRequestId } from "./viewUtils";
@@ -107,6 +108,7 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   const [repositoryPath,setRepositoryPath]=useState("");
   const [repository,setRepository]=useState<RepositoryInspectResult|null>(null),[commands,setCommands]=useState<VerificationCommand[]>([]);
   const [commandTitle,setCommandTitle]=useState(""),[program,setProgram]=useState(""),[args,setArgs]=useState(""),[cwd,setCwd]=useState("");
+  const pendingCommand = useRef<{ key: string; params: VerificationSaveParams } | null>(null);
   const [busy,setBusy]=useState(false),[error,setError]=useState<string|null>(null),[notice,setNotice]=useState<string|null>(null);
   // Models a connection's runtime advertised to probe(), keyed by binding id — the exact list for that connection.
   const [probedModels,setProbedModels]=useState<Record<string,ProbeModel[]>>({});
@@ -373,8 +375,24 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
   const saveCommand=()=>perform(async()=>{
     if (!repository || !commandTitle.trim() || !program.trim()) throw new Error(t("missions.settings.commandRequired"));
     let argv:string[];try{argv=parseCommandArgs(args);}catch{throw new Error(t("missions.settings.argsInvalid"));}
-    const {command}=await client.verificationSave({request_id:newRequestId(),expected_revision:"0",command:{id:newRequestId(),revision:"0",title:commandTitle,repository_id:repository.repository_id,program:program.trim(),argv,cwd_relative:cwd.trim(),timeout_ms:300000,env_profile_ref:null,allowed_network:false}});
-    setCommands(list=>[...list,command]);setCommandTitle("");setNotice(t("missions.settings.saved"));
+    const draft = {
+      title: commandTitle, repository_id: repository.repository_id, program: program.trim(), argv,
+      cwd_relative: cwd.trim(), timeout_ms: 300000, env_profile_ref: null, allowed_network: false,
+    };
+    // The daemon may have committed before the reply was lost. Replay the same
+    // request for this draft until a save is acknowledged.
+    const key = JSON.stringify(draft);
+    if (pendingCommand.current?.key !== key) {
+      pendingCommand.current = {
+        key,
+        params: { request_id: newRequestId(), expected_revision: "0", command: { ...draft, id: newRequestId(), revision: "0" } },
+      };
+    }
+    const { command } = await client.verificationSave(pendingCommand.current.params);
+    pendingCommand.current = null;
+    setCommands(list => list.some(item => item.id === command.id) ? list : [...list, command]);
+    setCommandTitle("");
+    setNotice(t("missions.settings.saved"));
   });
   const detected=detectedRuntimes[binding.runtime];
   // Both sources merge: probe first (exact for this connection), then what detect saw for its runtime.

@@ -1,13 +1,14 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
+import * as i18n from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { SplitContainer } from "./SplitContainer";
 import { makeLeaf, type SplitAxis, type SplitNode } from "./splitTree";
 
 vi.mock("./TerminalPane", () => ({ TerminalPane: () => null }));
 
-it.each<SplitAxis>(["row", "column"])("Enter로 %s 분할선의 축 그룹만 균등하게 맞추고 초점을 유지한다", (axis) => {
+it.each<SplitAxis>(["row", "column"])("%s 분할선을 옮기고 Enter로 균등하게 맞출 때 다른 축의 분할선은 다시 렌더링하지 않는다", (axis) => {
   const tree: SplitNode = {
     kind: "split", id: "outer", axis, ratio: 0.7, first: makeLeaf("a", "va"),
     second: {
@@ -22,26 +23,36 @@ it.each<SplitAxis>(["row", "column"])("Enter로 %s 분할선의 축 그룹만 �
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const label = vi.fn(i18n.t);
+  const locale = vi.spyOn(i18n, "useI18n").mockReturnValue({ language: "ko", t: label });
+  const crossLabel = axis === "row" ? "terminal.divider.column" : "terminal.divider.row";
   try {
     useWorkbenchStore.setState({ tabs: [{ kind: "terminal", id: "tab", title: "work", root: tree }], activeTabId: "tab" });
     act(() => root.render(<SplitContainer tabId="tab" />));
     const dividers = [...host.querySelectorAll<HTMLElement>('[role="separator"]')];
     const ratios = () => dividers.map(divider => Number(divider.getAttribute("aria-valuenow")));
     const inner = dividers[1];
+    inner.parentElement!.getBoundingClientRect = () => ({ width: 4004, height: 2004 }) as DOMRect;
     expect(inner.tabIndex).toBe(0);
     inner.focus();
-    const enter = (options: KeyboardEventInit = {}) => {
-      const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...options });
+    const press = (key: string, options: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options });
       act(() => { document.activeElement!.dispatchEvent(event); });
       return event.defaultPrevented;
     };
-    expect(enter({ ctrlKey: true })).toBe(false);
+    expect(press("Enter", { ctrlKey: true })).toBe(false);
     expect(ratios()).toEqual([70, 80, 60]);
-    expect(enter()).toBe(true);
+    expect(label).toHaveBeenCalledWith(crossLabel);
+    label.mockClear();
+    expect(press(axis === "row" ? "ArrowRight" : "ArrowDown")).toBe(true);
+    expect(ratios()).toEqual([70, 82, 60]);
+    expect(press("Enter")).toBe(true);
     expect(ratios()).toEqual([33, 50, 60]);
+    expect(label).not.toHaveBeenCalledWith(crossLabel);
     expect(document.activeElement).toBe(inner);
   } finally {
     act(() => root.unmount());
+    locale.mockRestore();
     host.remove();
     useWorkbenchStore.setState({ tabs, activeTabId });
     vi.unstubAllGlobals();

@@ -96,6 +96,33 @@ let counter = 0;
 const uuid = () => `id-${++counter}`;
 
 describe("SessionPipeline", () => {
+  it("does not report or broadcast a large input interrupted while waiting for capacity", async () => {
+    const term = new FakeTerm();
+    const client = new FakeClient();
+    client.attachResults.push({ epoch: "e1", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 });
+    const error = new Error("INPUT_OUTCOME_UNKNOWN");
+    vi.spyOn(client, "sessionInput").mockRejectedValueOnce(error);
+    const onInputError = vi.fn();
+    const onLocalInput = vi.fn();
+    const pipeline = new SessionPipeline(
+      { client, sessionId: "s1", viewId: "v1", terminal: term, uuid },
+      { onInputError, onLocalInput },
+    );
+    try {
+      await pipeline.attach();
+      const paste = pipeline.sendLargeInput("p".repeat(96 * 1024));
+      term.emit("pending local input");
+      await vi.waitFor(() => expect(onInputError).toHaveBeenCalledWith(error));
+      expect(await paste).toBe(false);
+      expect(onLocalInput).not.toHaveBeenCalled();
+      expect(onInputError).toHaveBeenCalledTimes(1);
+      term.emit("fresh input");
+      expect(onLocalInput).toHaveBeenCalledWith("fresh input");
+    } finally {
+      pipeline.dispose();
+    }
+  });
+
   it("shares overlapping attaches without losing output received before the reply", async () => {
     const term = new FakeTerm();
     const client = new FakeClient();
@@ -719,6 +746,24 @@ describe("InputQueue — 4 KiB chunks, one in-flight", () => {
     expect(queue.pendingBytes).toBe(0);
   });
 
+  it("drops the unscheduled tail of a large input after a send failure", async () => {
+    const send = vi.fn(async (_bytes: Uint8Array) => undefined)
+      .mockRejectedValueOnce(new Error("INPUT_OUTCOME_UNKNOWN"));
+    const queue = new InputQueue(send);
+    try {
+      const paste = queue.enqueueLarge("p".repeat(96 * 1024));
+      expect(queue.pendingBytes).toBe(64 * 1024);
+      await paste;
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(queue.pendingBytes).toBe(0);
+      queue.enqueue("fresh input");
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(new TextDecoder().decode(send.mock.calls[1][0])).toBe("fresh input");
+    } finally {
+      queue.dispose();
+    }
+  });
+
   it("rejects beyond the 64 KiB queue cap", () => {
     const queue = new InputQueue(async () => undefined);
     expect(() => queue.enqueue("y".repeat(70000))).toThrow();
@@ -885,6 +930,23 @@ describe("InputQueue — 연결 예산 재시도(PENDING_BUDGET)", () => {
     code: "BUSY",
     message: "too many pending session requests",
     details: { reason_code: "PENDING_BUDGET", retry_after_ms: retryAfterMs },
+  });
+
+  it("continues a waiting paste in order after a temporary budget rejection", async () => {
+    const delivered: string[] = [];
+    const send = vi.fn(async (bytes: Uint8Array) => {
+      delivered.push(new TextDecoder().decode(bytes));
+    }).mockRejectedValueOnce(budgetError());
+    const queue = new InputQueue(send);
+    try {
+      const chunks = Array.from({ length: 24 }, (_, i) => String.fromCharCode(65 + i).repeat(4096));
+      const paste = queue.enqueueLarge(chunks.join(""));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(await paste).toBe(true);
+      expect(delivered).toEqual(chunks);
+    } finally {
+      queue.dispose();
+    }
   });
 
   it("예산 거절은 청크를 버리지 않고 간격 뒤 같은 내용으로 다시 보낸다", async () => {

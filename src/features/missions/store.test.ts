@@ -15,6 +15,7 @@ import type { SnapshotPage } from "../../generated/SnapshotPage";
 import type { TaskState } from "../../generated/TaskState";
 import { RpcClientError } from "../daemon/client";
 import { t } from "../../i18n";
+import { selectMissionTabBadge } from "./missionStatus";
 import { useWorkbenchStore, type WorkbenchState } from "../../store/workbenchStore";
 import {
   openFirstMissionTab,
@@ -259,6 +260,48 @@ describe("missionStore — applyEventHint / startMissionSync", () => {
     fake.script = () => Promise.resolve(page([missionEntity("m-1", "로그인 기능")], null, "snap-C", "11"));
     await useMissionStore.getState().syncMission("m-1");
     expect(useMissionStore.getState().sync["m-1"]).toMatchObject({ dirty: false, atSeq: "11", hintSeq: null });
+  });
+
+  it.each([
+    { firstSeq: "10", reads: 2 },
+    { firstSeq: "14", reads: 1 },
+  ])("백그라운드 조회 중 도착한 결정은 첫 응답이 $firstSeq일 때 조회 $reads회로 배지에 반영된다", async ({ firstSeq, reads }) => {
+    const first = defer<SnapshotPage>();
+    const mission = missionEntity("m-1", "로그인 기능");
+    const latest = page([mission, decisionEntity("d-1", "open")], null, "snap-new", "14");
+    const read = vi.fn<FakeMissionClient["script"]>()
+      .mockResolvedValue(latest)
+      .mockReturnValueOnce(first.promise);
+    fake.script = read;
+    const syncing = useMissionStore.getState().syncMission("m-1");
+    for (const seq of ["12", "14", "13"]) {
+      fake.emit({ kind: "mission.changed", payload: { mission_id: "m-1", latest_seq: seq } });
+    }
+    expect(read).toHaveBeenCalledTimes(1);
+    first.resolve(firstSeq === "14" ? latest : page([mission], null, "snap-old", firstSeq));
+    await syncing;
+    await vi.waitFor(() => {
+      expect(selectMissionTabBadge(useMissionStore.getState(), "m-1")).toEqual({ kind: "decision", count: 1 });
+    });
+    expect(read).toHaveBeenCalledTimes(reads);
+    expect(useMissionStore.getState().sync["m-1"]).toMatchObject({ atSeq: "14", dirty: false });
+  });
+
+  it("추가 조회도 같은 과거 상태를 반환하면 새 이벤트까지 다시 조회하지 않는다", async () => {
+    const first = defer<SnapshotPage>();
+    const stale = page([missionEntity("m-1", "대기 중")], null);
+    const read = vi.fn<FakeMissionClient["script"]>()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(stale)
+      .mockRejectedValue(new Error("unexpected extra read"));
+    fake.script = read;
+    const syncing = useMissionStore.getState().syncMission("m-1");
+    fake.emit({ kind: "mission.changed", payload: { mission_id: "m-1", latest_seq: "12" } });
+    first.resolve(stale);
+    await syncing;
+    await flushMicrotasks();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(useMissionStore.getState().sync["m-1"]).toMatchObject({ atSeq: "10", dirty: true, error: null, loading: false });
   });
 
   it("mission.changed 이벤트를 hint로 연결하고, 해제되면 더 반응하지 않는다", async () => {

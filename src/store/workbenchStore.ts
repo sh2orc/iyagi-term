@@ -184,7 +184,7 @@ export type ModalState =
   | { kind: "about"; version: string }
   | { kind: "palette" }
   | { kind: "search" }
-  | { kind: "handoff"; source: import("../features/terminal/handoff").HandoffSource }
+  | { kind: "handoff"; automationRuleId?: string; source: import("../features/terminal/handoff").HandoffSource }
   | { kind: "managed-run" }
   | { kind: "shell-select" }
   /** 최근 에이전트 세션 목록(04-ui §5) — 이동·이어서 열기·기록 제거. */

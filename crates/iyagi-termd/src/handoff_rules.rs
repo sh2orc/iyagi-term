@@ -1,6 +1,9 @@
 //! One-shot terminal handoffs belong to the daemon. Store only the launch settings
 //! and reader instructions. Read the excerpt from the source journal at firing time.
-use crate::{orchestrator, scheduled_commands::wall_now_ms, state::DaemonState};
+use crate::{
+    automation::handoff as automation_handoff, orchestrator, scheduled_commands::wall_now_ms,
+    state::DaemonState,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -12,7 +15,7 @@ use std::{
 };
 use term_contracts::{
     error::ErrorCode,
-    ids::{ProcessIdentity, RequestId, SessionId, WorkloadId},
+    ids::{AutomationId, ProcessIdentity, RequestId, SessionId, WorkloadId},
     launch::{launch_fingerprint, LaunchMode, LaunchRequest, LaunchValidation},
     snapshot::AgentUsageLimits,
     RpcError, U64String,
@@ -72,6 +75,8 @@ struct Checkpoint {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Rule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automation: Option<automation_handoff::Binding>,
     reservation: Reservation,
     identity: ProcessIdentity,
     #[serde(default)]
@@ -228,6 +233,12 @@ enum Action {
     Routes,
     List,
     Arm(Reservation),
+    #[serde(rename = "arm_automation")]
+    ArmAutomation {
+        rule_id: AutomationId,
+        #[serde(flatten)]
+        reservation: Reservation,
+    },
     Resume {
         source_id: SessionId,
         request_id: RequestId,
@@ -250,6 +261,9 @@ fn report(rules: &Rules) -> Value {
     Value::Array(rules.values().map(|rule| {
         let r = &rule.reservation;
         let mut row = json!({"source_id":r.source_id,"request_id":r.request.request_id,"provider":r.provider,"cwd":r.request.cwd});
+        if let Some(binding) = &rule.automation {
+            row["automation_rule_id"] = json!(binding.rule_id);
+        }
         match &rule.state {
             Status::Review => row["status"] = json!("review"),
             Status::Armed => row["status"] = json!("armed"),
@@ -279,11 +293,20 @@ pub(crate) fn rpc(state: &DaemonState, params: Value) -> Result<Value, RpcError>
         return Ok(report(rules));
     }
     let mut rules = rules.clone();
+    let (action, automation_rule) = match action {
+        Action::ArmAutomation {
+            rule_id,
+            reservation,
+        } => (Action::Arm(reservation), Some(rule_id)),
+        other => (other, None),
+    };
     let cancel_action = matches!(action, Action::Cancel { .. });
     match action {
         Action::Arm(r) => {
             if let Some(current) = rules.get(&r.source_id) {
-                if current.reservation.request.request_id == r.request.request_id {
+                if current.reservation.request.request_id == r.request.request_id
+                    && current.automation.as_ref().map(|b| &b.rule_id) == automation_rule.as_ref()
+                {
                     return Ok(report(&rules));
                 }
                 return Err(invalid("source already has a handoff"));
@@ -329,6 +352,9 @@ pub(crate) fn rpc(state: &DaemonState, params: Value) -> Result<Value, RpcError>
             let identity = term_platform::identity::process_identity(r.pid)
                 .ok_or_else(|| invalid("source process ended"))?;
             let mut rule = Rule {
+                automation: automation_rule
+                    .map(|id| automation_handoff::Binding::new(state, id, &r.source_id, &r.agent))
+                    .transpose()?,
                 attempt_id: None,
                 checkpoint: None,
                 reservation: r,
@@ -352,7 +378,7 @@ pub(crate) fn rpc(state: &DaemonState, params: Value) -> Result<Value, RpcError>
             }) {
                 return Err(invalid("source agent changed"));
             }
-            source_ready(state, &rule)?;
+            source_ready(state, &rule, false)?;
             rule.checkpoint = Some(
                 observe_source(state, &rule)?
                     .ok_or_else(|| invalid("cannot verify source for recovery"))?,
@@ -422,6 +448,8 @@ pub(crate) fn rpc(state: &DaemonState, params: Value) -> Result<Value, RpcError>
     Ok(report(store.load()?))
 }
 
+pub(crate) const LIMIT_FRESH_MS: u64 = 300_000;
+
 fn exhausted(limits: AgentUsageLimits, now: u64) -> bool {
     [limits.five_hour, limits.seven_day, limits.provider_window]
         .into_iter()
@@ -429,13 +457,17 @@ fn exhausted(limits: AgentUsageLimits, now: u64) -> bool {
         .any(|w| {
             w.used_percent >= 100
                 && w.resets_at_unix_ms.map_or(
-                    now.saturating_sub(limits.observed_at_unix_ms) < 300_000,
+                    now.saturating_sub(limits.observed_at_unix_ms) < LIMIT_FRESH_MS,
                     |reset| reset > now,
                 )
         })
 }
 
-fn source_ready(state: &DaemonState, rule: &Rule) -> Result<bool, RpcError> {
+fn source_ready(
+    state: &DaemonState,
+    rule: &Rule,
+    writer_exhausted: bool,
+) -> Result<bool, RpcError> {
     let r = &rule.reservation;
     let Some(session) = state.session(&r.source_id) else {
         return Ok(false);
@@ -470,9 +502,10 @@ fn source_ready(state: &DaemonState, rule: &Rule) -> Result<bool, RpcError> {
     Ok(
         (conversation.is_none() || agent.session_id.as_ref() == conversation)
             && agent.session_status.as_deref() == Some("idle")
-            && agent
-                .usage_limits
-                .is_some_and(|limits| exhausted(limits, wall_now_ms())),
+            && (writer_exhausted
+                || agent
+                    .usage_limits
+                    .is_some_and(|limits| exhausted(limits, wall_now_ms()))),
     )
 }
 
@@ -807,6 +840,24 @@ fn completed(outcome: orchestrator::LaunchOutcome) -> Status {
     }
 }
 
+fn resolve_launch(state: &Arc<DaemonState>, rule: &Rule, result: Status) -> Result<(), RpcError> {
+    if let Some(binding) = &rule.automation {
+        let r = &rule.reservation;
+        if let Status::Completed { session_id, .. } = &result {
+            let agent = if r.provider == "zai" {
+                "claude"
+            } else {
+                &r.provider
+            };
+            binding.transfer(state, &r.source_id, session_id, agent);
+        } else {
+            binding.release(state, &r.source_id);
+        }
+    }
+    transition(state, rule, result)?;
+    Ok(())
+}
+
 fn tick(
     state: &Arc<DaemonState>,
     rule: &mut Rule,
@@ -832,6 +883,9 @@ fn tick(
                         .shell_interrupted_before_spawn(&workload_id)
                         .map_err(|_| storage_error())?
                 {
+                    if let Some(binding) = &rule.automation {
+                        binding.release(state, &r.source_id);
+                    }
                     commit_transition(state, rule, Status::Armed, Some(RequestId::generate()))?;
                     return Ok(());
                 }
@@ -842,10 +896,26 @@ fn tick(
                 error: "handoff request conflict".into(),
             },
         };
-        transition(state, rule, result)?;
-        return Ok(());
+        return resolve_launch(state, rule, result);
     }
     let recovering = !still_present(&rule.identity);
+    let intent = if let Some(binding) = &rule.automation {
+        if recovering && !rule.checkpoint.as_ref().is_some_and(|cp| cp.quota) {
+            return Err(invalid(
+                "AI automation source ended before its limit was observed",
+            ));
+        }
+        let Some(intent) = binding.intent(state, &r.source_id, false)? else {
+            return Ok(());
+        };
+        if !automation_handoff::input_clear(state, &r.source_id) {
+            return Ok(());
+        }
+        Some(intent)
+    } else {
+        None
+    };
+    let writer_exhausted = intent.as_ref().is_some_and(|i| i.writer_exhausted);
     let context = if recovering {
         let cp = rule
             .checkpoint
@@ -868,7 +938,7 @@ fn tick(
         {
             return Ok(());
         }
-        if !source_ready(state, rule)? {
+        if !source_ready(state, rule, writer_exhausted)? {
             return Ok(());
         }
         let context = crate::handoff::prepare(
@@ -896,14 +966,14 @@ fn tick(
         if recovery_context(state, rule)?.is_none() {
             return Ok(());
         }
-    } else if !source_ready(state, rule)?
+    } else if !source_ready(state, rule, writer_exhausted)?
         || crate::handoff::process_children(r.pid).is_none_or(|c| !c.is_empty())
     {
         return Ok(());
     }
     let mut request = r.request.clone();
     request.request_id = attempt_id.clone();
-    let prompt = r
+    let mut prompt = r
         .prompt_header
         .replace("{first_seq}", context["first_seq"].as_str().unwrap())
         .replace("{last_seq}", context["last_seq"].as_str().unwrap())
@@ -912,6 +982,12 @@ fn tick(
             &crate::handoff::reader_argv(state, &r.source_id)?.to_string(),
         )
         + context["recent"].as_str().unwrap();
+    if let Some(intent) = &intent {
+        prompt = format!(
+            "User goal (AI auto-input rule):\n{}\n\n{}",
+            intent.goal, prompt
+        );
+    }
     request.argv.push(prompt);
     let claimed = Status::Launching {
         fingerprint: launch_fingerprint(&request),
@@ -924,6 +1000,19 @@ fn tick(
         // Leave the claim for the next daemon, before touching the launch ledger.
         return Ok(());
     }
+    if let Some(binding) = &rule.automation {
+        // Claim the rule target after the slow probe and the durable launch claim.
+        // An edit, pause or connection repair during the probe supersedes the intent.
+        if !automation_handoff::input_clear(state, &r.source_id)
+            || !binding
+                .intent(state, &r.source_id, true)?
+                .is_some_and(|i| !writer_exhausted || i.writer_exhausted)
+        {
+            binding.release(state, &r.source_id);
+            transition(state, rule, Status::Armed)?;
+            return Ok(());
+        }
+    }
     let outcome = match orchestrator::launch(state.clone(), request) {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -931,7 +1020,12 @@ fn tick(
             // boundary. An error after the SQLite commit must use its receipt.
             if let Status::Launching { fingerprint } = &rule.state {
                 match state.storage.resolve_request(attempt_id, fingerprint) {
-                    Ok(RequestResolution::New) => return Err(error),
+                    Ok(RequestResolution::New) => {
+                        if let Some(binding) = &rule.automation {
+                            binding.release(state, &r.source_id);
+                        }
+                        return Err(error);
+                    }
                     Ok(_) => return Ok(()),
                     Err(_) => return Err(storage_error()),
                 }
@@ -939,8 +1033,7 @@ fn tick(
             return Err(error);
         }
     };
-    transition(state, rule, completed(outcome))?;
-    Ok(())
+    resolve_launch(state, rule, completed(outcome))
 }
 
 pub(crate) fn run(state: Arc<DaemonState>) {

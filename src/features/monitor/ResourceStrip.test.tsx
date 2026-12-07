@@ -35,7 +35,8 @@ function sample(percent: number): HostSample {
 function highLabels(host: HostSample | null): string[] {
   useWorkbenchStore.setState({ host });
   const html = renderToStaticMarkup(<ResourceStrip />);
-  return [...html.matchAll(/class="strip-segment strip-segment-high"[^>]*><span class="strip-label">([^<]+)/g)].map(m => m[1]);
+  // 클래스가 더 붙어도(예: 디스크 부족 강조) 찾는다.
+  return [...html.matchAll(/class="strip-segment[^"]*strip-segment-high[^"]*"[^>]*><span class="strip-label">([^<]+)/g)].map(m => m[1]);
 }
 
 describe("최근 자원 그래프", () => {
@@ -112,6 +113,58 @@ describe("resource strip utilization colors", () => {
     host.physical_total_bytes.value = "0";
     host.disks[0].free_bytes.value = "2000";
     expect(highLabels(host)).toEqual([]);
+  });
+});
+
+// 디스크 여유가 데몬 하한(2 GiB) 아래로 떨어지면 기록 저장·터미널 시작이 실패하기 시작한다.
+// 데몬은 그 상태를 로그에만 남기므로, 표시줄이 실패 전에 알려야 한다. 사용률 80% 강조로는
+// 안 된다 — 큰 디스크에서는 수십 GiB가 남아도 늘 켜져 있다.
+describe("resource strip disk space low", () => {
+  const GiB = 1024 ** 3;
+  function withDisk(freeBytes: number, capacityBytes = 500 * GiB): HostSample {
+    const host = sample(50);
+    host.disks[0] = {
+      mount: "/",
+      capacity_bytes: metric(String(capacityBytes)),
+      free_bytes: metric(String(freeBytes)),
+    };
+    return host;
+  }
+  function diskHtml(host: HostSample): string {
+    useWorkbenchStore.setState({ host });
+    const html = renderToStaticMarkup(<ResourceStrip />);
+    const chunk = html.split('<span class="strip-segment').slice(1).find((part) => part.includes('<span class="strip-label">Disk</span>'));
+    return chunk ?? "";
+  }
+
+  it("여유가 2 GiB 아래면 Disk 항목에 '디스크 공간 부족'을 위험색으로 붙이고 이유와 할 일을 tooltip에 적는다", () => {
+    const free = 1.5 * GiB;
+    const chunk = diskHtml(withDisk(free));
+    expect(chunk).toContain("strip-segment-critical");
+    expect(chunk).toContain(t("monitor.strip.diskLow"));
+    expect(chunk).toContain(t("monitor.strip.diskLowDetail", { floor: "2 GiB", free: "1.5 GiB" }));
+    // 사용률도 함께 적힌다(기존 tooltip 뒤에 이어 붙는다).
+    expect(chunk).toContain(t("monitor.strip.diskUtilization", { percent: 99.7 }));
+  });
+
+  it("2 GiB 이상이면 붙이지 않는다 — 사용률이 80%를 넘더라도 강조는 기존 것뿐이다", () => {
+    // 500 GiB 중 40 GiB 여유: 사용률 92%라 기존 80% 강조는 켜져 있다.
+    const plenty = diskHtml(withDisk(40 * GiB));
+    expect(plenty).toContain("strip-segment-high");
+    expect(plenty).not.toContain("strip-segment-critical");
+    expect(plenty).not.toContain(t("monitor.strip.diskLow"));
+    // 경계: 하한과 같으면 정상.
+    expect(diskHtml(withDisk(2 * GiB))).not.toContain("strip-segment-critical");
+    expect(diskHtml(withDisk(2 * GiB - 1))).toContain("strip-segment-critical");
+  });
+
+  it("여유를 잴 수 없으면 부족하다고 하지 않는다", () => {
+    const missing = withDisk(1 * GiB);
+    missing.disks[0].free_bytes.value = null;
+    expect(diskHtml(missing)).not.toContain("strip-segment-critical");
+    const host = withDisk(1 * GiB);
+    host.disks[0].free_bytes.quality = "unavailable";
+    expect(diskHtml(host)).not.toContain("strip-segment-critical");
   });
 });
 

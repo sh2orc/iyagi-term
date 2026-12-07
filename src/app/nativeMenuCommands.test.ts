@@ -302,6 +302,25 @@ describe("runNativeMenuCommand", () => {
     expect(controller.dispatchShortcut).toHaveBeenCalledWith("prev-tab");
   });
 
+  it("창 사이 이동 항목은 단축키와 같은 경로로 가고, 다른 화면에서 고르면 돌아온 뒤 다음 프레임에 옮긴다", () => {
+    const { controller, run } = setup();
+    run("focus-pane-right");
+    expect(controller.dispatchShortcut).toHaveBeenCalledWith("focus-pane-right");
+    // 설정 화면에서 고르면 창들이 아직 숨겨 있다(크기 0) — 다시 그려진 뒤에 잰다.
+    useWorkbenchStore.setState({ page: "settings" });
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+    try {
+      run("focus-pane-down");
+      expect(useWorkbenchStore.getState().page).toBe("terminal");
+      expect(controller.dispatchShortcut).not.toHaveBeenCalledWith("focus-pane-down");
+      frames.forEach((frame) => frame(0));
+      expect(controller.dispatchShortcut).toHaveBeenCalledWith("focus-pane-down");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("maps tab commands to the active tab", () => {
     const { controller, run } = setup();
     run("move-tab-left");

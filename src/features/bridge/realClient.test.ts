@@ -1027,6 +1027,35 @@ describe("RealDaemonClient mission RPCs", () => {
       .catch((err: unknown) => err)) as RpcClientError;
     expect(bare.details).toBeUndefined();
   });
+
+  // 키체인이 키 저장을 거절한 방식 — 화면이 원인을 말하려면 데몬이 보낸 OS 상태 코드까지 닿아야 한다.
+  it("keeps the credential store's OS status code and drops malformed ones", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    let thrown = 0;
+    ipc.handle("bridge_rpc", async () => {
+      thrown += 1;
+      throw {
+        code: "CAPABILITY_UNAVAILABLE",
+        message: "the OS credential store is unavailable, so the API key cannot be saved or read",
+        retryable: false,
+        details:
+          thrown === 1
+            ? { reason_code: "credential_locked", os_status: -25308 }
+            : { reason_code: "credential_failed", os_status: "-25308" },
+      };
+    });
+    const client = new RealDaemonClient(ipc);
+    const params = { base_url: "https://api.example.com/v1", model: "m", api_key: null };
+
+    const locked = (await client.automationAiSet(params).catch((err: unknown) => err)) as RpcClientError;
+    expect(locked.code).toBe("CAPABILITY_UNAVAILABLE");
+    expect(locked.details).toEqual({ reason_code: "credential_locked", os_status: -25308 });
+
+    // 숫자가 아니면(문자열 등) 버린다 — 상태 코드는 정수다.
+    const malformed = (await client.automationAiSet(params).catch((err: unknown) => err)) as RpcClientError;
+    expect(malformed.details).toEqual({ reason_code: "credential_failed" });
+  });
 });
 
 describe("transport fallback", () => {

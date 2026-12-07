@@ -229,6 +229,10 @@ describe("native menu bar model", () => {
       "detach-pane",
       "move-pane",
       "restart-pane",
+      "focus-pane-left",
+      "focus-pane-right",
+      "focus-pane-up",
+      "focus-pane-down",
       "next-tab",
       "prev-tab",
       "rename-tab",
@@ -256,6 +260,31 @@ describe("native menu bar model", () => {
       item(menu({ workloads: [workload("w-sus", { state: "INTERRUPTED", guard: suspendedGuard })] }), "resume-all")
         .enabled,
     ).toBe(false);
+  });
+
+  it("창 사이 이동 항목은 분할이 있는 탭의 초점 pane에서만 켜지고, 분할 항목 바로 뒤에 놓인다", () => {
+    const focus = ["focus-pane-left", "focus-pane-right", "focus-pane-up", "focus-pane-down"] as const;
+    // 창이 하나뿐이거나 초점 pane이 없으면 갈 곳이 없다.
+    const single = { tabs: [terminalTab("t1", ["a"])], activeTabId: "t1", panes: { a: pane("a") } };
+    for (const command of focus) expect(item(menu(single), command).enabled, command).toBe(false);
+    for (const command of focus) {
+      expect(item(menu({ ...single, focusedLeafId: "a" }), command).enabled, command).toBe(false);
+    }
+    const split = { tabs: [terminalTab("t1", ["a", "b"])], activeTabId: "t1", focusedLeafId: "a", panes: { a: pane("a"), b: pane("b") } };
+    for (const command of focus) {
+      // 화살표 조합은 메뉴 막대에 단 항목으로 등록하지 않는다 — 단축키는 페이지가 처리한다.
+      expect(item(menu(split), command), command).toMatchObject({ enabled: true, accelerator: null, shortcut: command });
+    }
+    const terminal = menu(split)[4]?.items ?? [];
+    const ids = terminal.flatMap((entry) => (entry.kind === "item" ? [entry.id] : []));
+    expect(ids.slice(0, 6)).toEqual([
+      nativeMenuItemId("split-row"),
+      nativeMenuItemId("split-column"),
+      ...focus.map(nativeMenuItemId),
+    ]);
+    expect(ids[6]).toBe(nativeMenuItemId("broadcast"));
+    // 대화상자가 열려 있으면 다른 터미널 명령과 같이 꺼진다.
+    expect(item(menu({ ...split, modal: { kind: "palette" } }), "focus-pane-right").enabled).toBe(false);
   });
 
   it("aims pane items at the focused pane of the tab being viewed, never a stale focus in another tab", () => {

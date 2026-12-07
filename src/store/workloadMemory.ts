@@ -12,7 +12,7 @@
 
 import type { WorkloadSummary } from "../generated/WorkloadSummary";
 import { isKnownAgent } from "../features/terminal/agentNames";
-import { persistedTitle, sanitizeOscTitle } from "../features/terminal/osc";
+import { isSpinnerFrame, persistedTitle, sanitizeOscTitle } from "../features/terminal/osc";
 import type { PaneMeta } from "./workbenchStore";
 
 export interface RememberedWorkload {
@@ -47,12 +47,14 @@ export function rememberedWorkload(memory: WorkloadMemory, workloadId: string): 
 }
 
 /**
- * 제목을 기억한다. 이미 같은 제목이거나 종료 명령 제목이면 같은 객체를 돌려준다
- * (구독자·저장을 깨우지 않게).
+ * 제목을 기억한다. 이미 같은 제목이거나, 지금 제목의 다음 스피너 프레임이거나, 종료 명령
+ * 제목이면 같은 객체를 돌려준다(구독자·저장을 깨우지 않게). 에이전트가 작업하는 동안 프레임은
+ * 초당 한 번 오므로, 프레임마다 객체를 만들면 열린 패널이 그 속도로 다시 그려진다.
  */
 export function rememberWorkloadTitle(memory: WorkloadMemory, workloadId: string, title: string): WorkloadMemory {
   const current = rememberedWorkload(memory, workloadId);
   if (current?.title === title || isShellExitTitle(title)) return memory;
+  if (current?.title && isSpinnerFrame(current.title, title)) return memory;
   // 계산된 키는 자기 속성으로 들어간다(`__proto__`도 setter를 타지 않는다).
   return { ...memory, [workloadId]: { agent: null, ...current, title } };
 }

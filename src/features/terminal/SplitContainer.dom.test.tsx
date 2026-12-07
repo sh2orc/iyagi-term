@@ -47,3 +47,44 @@ it.each<SplitAxis>(["row", "column"])("Enter로 %s 분할선의 축 그룹만 �
     vi.unstubAllGlobals();
   }
 });
+
+it.each([
+  { label: "Cmd", mods: { metaKey: true } },
+  { label: "Ctrl+Shift", mods: { ctrlKey: true, shiftKey: true } },
+])("$label+화살표는 분할선을 움직이지 않는다 — 창 사이 이동 단축키는 워크벤치가 처리한다", ({ mods }) => {
+  const { tabs, activeTabId } = useWorkbenchStore.getState();
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  try {
+    useWorkbenchStore.setState({
+      tabs: [{
+        kind: "terminal", id: "tab", title: "work",
+        root: { kind: "split", id: "outer", axis: "row", ratio: 0.7, first: makeLeaf("a", "va"), second: makeLeaf("b", "vb") },
+      }],
+      activeTabId: "tab",
+    });
+    act(() => root.render(<SplitContainer tabId="tab" />));
+    // 분할 비율의 한계는 부모 상자 크기로 계산한다 — 브라우저처럼 크기를 준다.
+    host.querySelector<HTMLElement>(".split")!.getBoundingClientRect = () => ({ width: 1000, height: 800 }) as DOMRect;
+    const divider = host.querySelector<HTMLElement>('[role="separator"]')!;
+    const value = () => Number(divider.getAttribute("aria-valuenow"));
+    divider.focus();
+    const press = (options: KeyboardEventInit) => {
+      const event = new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true, ...options });
+      act(() => { document.activeElement!.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    expect(press(mods)).toBe(false);
+    expect(value()).toBe(70);
+    // 맨 화살표는 그대로 분할선을 옮긴다.
+    expect(press({})).toBe(true);
+    expect(value()).toBe(68);
+    expect(document.activeElement).toBe(divider);
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    useWorkbenchStore.setState({ tabs, activeTabId });
+    vi.unstubAllGlobals();
+  }
+});

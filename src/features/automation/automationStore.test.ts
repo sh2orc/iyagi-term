@@ -221,6 +221,47 @@ describe("startAutomationSync", () => {
     }
   });
 
+  it("규칙이 멈추거나(키·요청 거절) 끝나면 창이 숨어 있을 때 데스크톱 알림으로 알린다 — 조용한 변화는 알리지 않는다", async () => {
+    // 밤새 돌린 규칙: 창이 숨어 있는 동안 토스트는 보이지 않고 4초면 사라진다. 키가 거절돼
+    // 멈추거나 끝낼 시각에 끝난 것은 알림 센터에만 남았다 — 돌아온 사람은 멈춘 줄도 몰랐다.
+    vi.stubGlobal("document", { hidden: true, addEventListener: () => undefined, removeEventListener: () => undefined });
+    const shown: Array<[string, string]> = [];
+    vi.stubGlobal("Notification", class {
+      static permission = "granted";
+      constructor(title: string, options: { body?: string }) { shown.push([title, options.body ?? ""]); }
+    });
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      // 알림 센터에 남지 않는 변화(보냄·곧 풀리는 보류·조용히 끝난 터미널)는 데스크톱에도 없다.
+      h.emit({ change: "fired" });
+      h.emit({ change: "held", reason_code: "user-typing" });
+      h.emit({ change: "target_done", reason_code: "stop-phrase", name: "loop" });
+      await settle();
+      expect(shown).toEqual([]);
+
+      h.emit({ change: "paused", reason_code: "ai-auth", detail: "HTTP 401 Unauthorized", name: "driver" });
+      await settle();
+      expect(shown).toEqual([
+        [t("automation.title"), t("automation.toast.paused", {
+          rule: "driver",
+          reason: `${t("automation.reason.ai-auth")}: HTTP 401 Unauthorized`,
+        })],
+      ]);
+      h.emit({ change: "ended", reason_code: "end-time", name: "driver" });
+      h.emit({ change: "target_done", reason_code: "no-progress", name: "driver" });
+      await settle();
+      expect(shown).toHaveLength(3);
+      expect(shown[1]).toEqual([t("automation.title"), t("automation.toast.ended", {
+        rule: "driver", reason: t("automation.reason.end-time"),
+      })]);
+    } finally {
+      stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("살아 있는 규칙이 있을 때만 가끔 다시 읽는다", async () => {
     vi.useFakeTimers();
     const h = harness();

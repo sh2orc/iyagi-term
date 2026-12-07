@@ -41,6 +41,10 @@ export function handoffSource(pane?: PaneMeta): HandoffSource | null {
   };
 }
 
+export function supportsHandoffReservation(agent: string, sessionSource?: string | null): boolean {
+  return agent === "claude" || agent === "codex" || ((agent === "opencode" || agent === "kimi") && sessionSource === "hook");
+}
+
 export function sourceStillOpen(source: HandoffSource): boolean {
   const current = handoffSource(useWorkbenchStore.getState().panes[source.leafId]);
   return !!current && current.sessionId === source.sessionId && current.cwd === source.cwd
@@ -93,7 +97,7 @@ export function withHandoffModel(candidate: HandoffCandidate, selection: Handoff
   return { ...candidate, selection, quota: verified ? handoffQuota(candidate.usage, Date.now(), model) : "unknown" };
 }
 
-export async function handoffCandidates(source: HandoffSource, force = false): Promise<HandoffCandidate[]> {
+export async function handoffCandidates(source: HandoffSource | null, force = false): Promise<HandoffCandidate[]> {
   const probe = getManagedRunDeps()?.probe;
   if (!probe) return [];
   const [programs, usage, routes] = await Promise.all([
@@ -103,7 +107,7 @@ export async function handoffCandidates(source: HandoffSource, force = false): P
   const targets: HandoffCandidate[] = [];
   for (const kind of ["codex", "claude", "opencode", "kimi"] as const) {
     const cli = programs.get(kind);
-    if (kind === source.agent || !cli) continue;
+    if (kind === source?.agent || !cli) continue;
     const provider = kind === "claude" && usePreferences.getState().claudeProvider === "zai-coding-plan" ? "zai" : kind;
     const limits = usage.find(row => row.provider === (provider === "opencode" ? "codex" : provider === "kimi" ? "kimi-code" : provider));
     const selection = usePreferences.getState().handoffModels[provider] ?? CLI_MODEL_DEFAULT;

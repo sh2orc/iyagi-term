@@ -34,14 +34,42 @@ export function sanitizeOscTitle(raw: string): string | null {
 }
 
 /**
- * 저장용 제목. 에이전트 CLI는 작업 중 제목 맨 앞 점자 스피너(⠋⠙⠹…)를 프레임마다
- * 바꿔 보낸다. 그대로 저장하면 값이 초당 여러 번 달라져 LocalStorage(WAL)가 GB 단위로
- * 불어나므로, 저장 직렬화에서는 맨 앞 스피너 글리프를 뗀다(화면 제목은 그대로).
+ * 저장용 제목. 에이전트 CLI는 작업 중 제목 맨 앞 스피너 글리프(⠋⠙⠹…, ◐◓◑◒…)를 프레임마다
+ * 바꿔 보낸다. 그대로 저장하면 값이 매초 달라져 LocalStorage(WAL)가 불어나므로, 저장
+ * 직렬화에서는 맨 앞 스피너를 뗀다(화면 제목은 그대로). 반원(◐◓◑◒)은 2026-12-07에 더했다 —
+ * Claude Code가 스피너를 점자에서 반원으로 바꾼 뒤로 이 목록이 빗나가, 실제 기기에서 WAL이
+ * 시간당 125 MiB 자라는 상태로 돌았다. 고정 접두사(대기 중 "✳ 작업")는 떼지 않는다.
  */
+const LEADING_SPINNER = /^(?:[\u2800-\u28ff]|[\u25d0-\u25d3])+\s*/;
+
 export function persistedTitle<T extends string | null | undefined>(title: T): T | string {
   if (typeof title !== "string") return title;
-  const stripped = title.replace(/^[\u2800-\u28ff]+\s*/, "");
+  const stripped = title.replace(LEADING_SPINNER, "");
   return stripped.length > 0 ? stripped : title;
+}
+
+/** 제목 맨 앞의 상태 글리프 — ASCII가 아닌 기호(글자·숫자·표시·공백·문장부호가 아닌 것). */
+const LEADING_GLYPH = /^[^\p{L}\p{N}\p{M}\p{Z}\p{P}\u0000-\u007f]+/u;
+
+/**
+ * 맨 앞 상태 글리프를 뗀 제목 — 스피너의 모든 프레임이 여기서 같은 값이 된다. 글리프가 바뀌는
+ * 것에 반응하지 않아도 되는 화면 부분이 제목을 비교할 때 쓴다. 저장에는 쓰지 않는다: 거기서는
+ * 목록에 없는 글리프(고정 접두사)를 남겨야 하므로 `persistedTitle`이 떼는 것이다.
+ */
+export function withoutStatusGlyph(title: string): string {
+  return title.replace(LEADING_GLYPH, "");
+}
+
+/**
+ * `after`가 `before`의 다음 스피너 프레임인가 — 맨 앞 상태 글리프만 다르고 나머지가 같은가.
+ * 저장·기억이 이를 제목 변경으로 세지 않으면, 위 목록에 없는 글리프로 스피너가 바뀌어도
+ * 쓰기가 나가지 않는다. 글리프는 둘 다 상태 글리프여야 한다 — 첫 글자만 다른 "alpha"와
+ * "gamma"는 다른 제목이다. 글리프가 사라지거나 새로 생기는 경우는 제목 변경이다.
+ */
+export function isSpinnerFrame(before: string, after: string): boolean {
+  const head = (title: string): string => [...title][0];
+  if (before === after || !LEADING_GLYPH.test(before) || !LEADING_GLYPH.test(after)) return false;
+  return withoutStatusGlyph(before) === withoutStatusGlyph(after) && head(before) !== head(after);
 }
 
 export function cwdFromOsc7(data: string): string | null {

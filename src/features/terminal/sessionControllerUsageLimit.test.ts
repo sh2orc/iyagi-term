@@ -13,6 +13,7 @@ import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { useNotificationStore } from "../notifications/notificationStore";
 import type { InterventionNotice } from "../../generated/InterventionNotice";
 import type { AgentStatus } from "../../generated/AgentStatus";
+import { t } from "../../i18n";
 
 function fakeTerminal(): TerminalLike {
   return {
@@ -192,5 +193,78 @@ describe("개입 알림의 대상 터미널", () => {
     } finally {
       client.dispose();
     }
+  });
+});
+
+// 데몬이 올리는 저널 저장 실패(디스크 가득 참 등): 그동안 앱을 다시 켜면 최근 출력이
+// 기록에서 빠진다. 데몬은 영어 제목과 사유 원문만 보내므로 화면이 언어별 문구로
+// 바꿔 알림 센터에 놓고, 누르면 그 터미널로 간다.
+describe("저널 저장 실패 알림", () => {
+  const failure: InterventionNotice = {
+    report_id: "journal-flush-failed:pty-leaf-1:1",
+    kind: "notification",
+    title: "Terminal history is not being saved",
+    detail: "disk full while writing journal /Users/me/.local/share/Iyagi/x.mtj",
+    source: "iyagi-termd",
+    reported_at: "2026-12-07T00:00:00Z",
+    notification_type: "journal_flush_failed",
+    pty_session_id: "pty-leaf-1",
+  };
+
+  it("이벤트로 오면 언어별 제목·설명(사유 포함)으로 알림 센터에 넣고 그 터미널로 연결한다", () => {
+    const { controller } = setup({ "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo") });
+    controller.handleEvent({ kind: "intervention.reported", payload: failure });
+    const item = useNotificationStore.getState().items[0];
+    expect(item.id).toBe(failure.report_id);
+    expect(item.title).toBe(t("notifications.journalFlushFailed.title"));
+    expect(item.detail).toBe(t("notifications.journalFlushFailed.detail", { reason: failure.detail ?? "" }));
+    expect(item.sessionId).toBe("pty-leaf-1");
+    expect(item.notificationType).toBe("journal_flush_failed");
+    expect(item.acknowledged).toBe(false);
+  });
+
+  it("앱을 다시 켠 뒤 저장된 알림 목록에서 읽어도 같은 문구다", async () => {
+    const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+    client.interventionList = async () => [failure];
+    const { controller } = setup({}, client);
+    controller.start();
+    for (let i = 0; i < 40; i += 1) await Promise.resolve();
+    const item = useNotificationStore.getState().items[0];
+    expect(item.id).toBe(failure.report_id);
+    expect(item.title).toBe(t("notifications.journalFlushFailed.title"));
+    expect(item.detail).toBe(t("notifications.journalFlushFailed.detail", { reason: failure.detail ?? "" }));
+    // 시작 때 읽은 항목은 과거 항목으로 읽음 상태다(기존 규칙 그대로).
+    expect(item.acknowledged).toBe(true);
+    controller.stop();
+  });
+
+  it("감사 원장 쓰기 실패도 같은 경로로 언어별 문구로 들어오고, 세션에는 연결되지 않는다", () => {
+    const { controller } = setup({ "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo") });
+    const { pty_session_id: _withoutSession, ...ledger } = failure;
+    controller.handleEvent({
+      kind: "intervention.reported",
+      payload: {
+        ...ledger,
+        report_id: "ledger-write-failed:1700000000000",
+        title: "The resource ledger is not being saved",
+        notification_type: "ledger_write_failed",
+      },
+    });
+    const item = useNotificationStore.getState().items[0];
+    expect(item.title).toBe(t("notifications.ledgerWriteFailed.title"));
+    expect(item.detail).toBe(t("notifications.ledgerWriteFailed.detail", { reason: failure.detail ?? "" }));
+    expect(item.sessionId).toBeNull();
+    expect(item.notificationType).toBe("ledger_write_failed");
+  });
+
+  it("다른 종류의 알림은 데몬이 보낸 문구를 그대로 쓴다", () => {
+    const { controller } = setup({ "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo") });
+    controller.handleEvent({
+      kind: "intervention.reported",
+      payload: { ...failure, report_id: "other", title: "재개 대기", notification_type: "quota_auto_resume_stale" },
+    });
+    const item = useNotificationStore.getState().items[0];
+    expect(item.title).toBe("재개 대기");
+    expect(item.detail).toBe(failure.detail);
   });
 });

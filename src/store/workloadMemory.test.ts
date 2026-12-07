@@ -210,3 +210,33 @@ describe("workload memory storage", () => {
     expect(() => saveWorkloadMemory({ "w-1": { title: "b", agent: null } })).not.toThrow();
   });
 });
+
+// 에이전트가 작업하는 동안 제목은 초당 한 번 스피너 프레임으로 바뀐다(2026-12-07 실측: 이 기기의
+// 저널에서 제목 변경의 94–100%). 프레임마다 기억 객체가 바뀌면 열린 패널이 그 속도로 다시
+// 그려지고 저장기가 매초 깨어난다. 글리프는 이스케이프로 — 점자·반원은 글자가 서로 비슷하다.
+describe("spinner frames are one title", () => {
+  const frames = ["\u25d1", "\u25d2", "\u280b", "\u2819", "\u2736", "\u2737"]; // 반원·점자·목록에 없는 별
+
+  it("맨 앞 글리프만 바뀌는 프레임은 같은 기억 객체를 돌려준다", () => {
+    const first = rememberWorkloadTitle({}, "w-1", "\u25d0 Fix login bug");
+    for (const frame of frames) {
+      expect(rememberWorkloadTitle(first, "w-1", `${frame} Fix login bug`)).toBe(first);
+    }
+    expect(rememberedWorkload(first, "w-1")?.title).toBe("\u25d0 Fix login bug");
+  });
+
+  it("제목 글자가 바뀌거나 글리프가 사라지면 새로 기억한다", () => {
+    const first = rememberWorkloadTitle({}, "w-1", "\u25d0 Fix login bug");
+    const renamed = rememberWorkloadTitle(first, "w-1", "\u25d1 Ship the importer");
+    expect(renamed).not.toBe(first);
+    expect(rememberedWorkload(renamed, "w-1")?.title).toBe("\u25d1 Ship the importer");
+    const plain = rememberWorkloadTitle(renamed, "w-1", "Ship the importer");
+    expect(plain).not.toBe(renamed);
+    expect(rememberedWorkload(plain, "w-1")?.title).toBe("Ship the importer");
+  });
+
+  it("첫 글자만 다른 글자 제목은 다른 제목이다", () => {
+    const first = rememberWorkloadTitle({}, "w-1", "alpha");
+    expect(rememberWorkloadTitle(first, "w-1", "gamma")).not.toBe(first);
+  });
+});

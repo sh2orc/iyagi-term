@@ -10,6 +10,7 @@ import {
   type SavedWorkspace,
 } from "./workspaceStorage";
 import type { SplitNode } from "../features/terminal/splitTree";
+import type { PaneMeta } from "./workbenchStore";
 
 function workspace(): SavedWorkspace {
   const pane = (id: string) => ({ leafId: id, viewId: `view-${id}`, sessionId: `session-${id}`, workloadId: `workload-${id}`, title: "zsh", cwd: "/project", phase: "live" as const, error: null, usage: {cpuCores: 1, residentBytes: 100}, flowBlocked: false });
@@ -35,6 +36,10 @@ function v1JsonFor(state: SavedWorkspace): string {
   ).filter(Boolean);
   return JSON.stringify({ version: 1, tabs, panes: state.panes, activeTabId: state.activeTabId, focusedLeafId: state.focusedLeafId });
 }
+
+/** 창 a의 제목만 바꾼 같은 작업 공간. */
+const withTitle = (base: SavedWorkspace, title: string): SavedWorkspace =>
+  ({ ...base, panes: { ...base.panes, a: { ...base.panes.a, title } } });
 
 /** readWorkspace/saveWorkspace가 보는 localStorage를 메모리로 갈아끼운다. */
 function stubLocalStorage(initial: Record<string, string> = {}): Map<string, string> {
@@ -260,8 +265,6 @@ describe("scheduleWorkspaceSave — LocalStorage write throttle", () => {
     vi.resetModules();
     return import("./workspaceStorage");
   }
-  const withTitle = (base: SavedWorkspace, title: string): SavedWorkspace =>
-    ({ ...base, panes: { ...base.panes, a: { ...base.panes.a, title } } });
 
   afterEach(() => {
     vi.useRealTimers();
@@ -421,5 +424,96 @@ describe("spinner glyph never reaches storage", () => {
     const encoded = new Set(spinnerFrames.map((frame) =>
       encodeWorkloadMemory({ w1: { title: `${frame} working`, agent: null } })));
     expect(encoded.size).toBe(1);
+  });
+
+  // 2026-12-07 실측: Claude Code가 스피너를 점자에서 반원(◐◑)으로 바꾼 뒤 점자만 떼는 규칙이
+  // 빗나가, 작업 중인 세션마다 두 키가 매초 다시 쓰졌고 실제 앱의 WAL이 시간당 125 MiB 자랐다.
+  const halfCircle = ["\u25d0", "\u25d1"];
+  const otherGlyphs = ["\u2736", "\u2737"]; // 목록에 없는 기호 — 다음에 스피너가 또 바뀌어도
+
+  it("encodeWorkspace and encodeWorkloadMemory are identical across half-circle spinner frames", async () => {
+    const { encodeWorkloadMemory } = await import("./workloadMemory");
+    const base = workspace();
+    expect(new Set(halfCircle.map((frame) => encodeWorkspace(withTitle(base, `${frame} working`)))).size).toBe(1);
+    expect(new Set(halfCircle.map((frame) => encodeWorkloadMemory({ w1: { title: `${frame} working`, agent: null } }))).size).toBe(1);
+  });
+
+  it("a spinner whose glyph is not in the list causes no write either — it rides along with the next real change", async () => {
+    vi.useFakeTimers();
+    const storage = stubLocalStorage();
+    const setItem = vi.spyOn(globalThis.localStorage, "setItem");
+    vi.resetModules();
+    const mod = await import("./workspaceStorage");
+    const base = workspace();
+
+    mod.scheduleWorkspaceSave(withTitle(base, `${otherGlyphs[0]} Build`));
+    expect(setItem).toHaveBeenCalledTimes(1);
+    for (const title of [`${otherGlyphs[1]} Build`, `${otherGlyphs[0]} Build`, `${otherGlyphs[1]} Build`]) {
+      vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS + 1);
+      mod.scheduleWorkspaceSave(withTitle(base, title));
+    }
+    vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS + 1);
+    expect(setItem).toHaveBeenCalledTimes(1);
+
+    // A real change is still saved within the second, carrying the latest frame.
+    const latest = withTitle(base, `${otherGlyphs[1]} Build`);
+    mod.scheduleWorkspaceSave({ ...latest, panes: { ...latest.panes, a: { ...latest.panes.a, cwd: "/new" } } });
+    vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS + 1);
+    expect(setItem).toHaveBeenCalledTimes(2);
+    expect(mod.decodeWorkspace(storage.get(mod.WORKSPACE_STORAGE_KEY_V2) ?? null)?.panes.a).toMatchObject({ cwd: "/new", title: `${otherGlyphs[1]} Build` });
+  });
+});
+
+describe("spinner frames through the real store", () => {
+  const halfCircle = ["◐", "◑"];
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /**
+   * 실제 경로 그대로: paneTerminalTitle → store 구독 → 두 저장기. 에이전트가 작업하는 동안
+   * 초당 한 번 온 프레임이 저장소에 닿으면, 실제 기기에서 본 것처럼 WAL이 계속 자란다.
+   */
+  it("1초에 한 번 온 반원 프레임동안 두 키 모두 한 번도 쓰지 않는다", async () => {
+    vi.useFakeTimers();
+    stubLocalStorage();
+    const setItem = vi.spyOn(globalThis.localStorage, "setItem");
+    vi.resetModules();
+    const mod = await import("./workspaceStorage");
+    const memory = await import("./workloadMemory");
+    const { useWorkbenchStore } = await import("./workbenchStore");
+    const { makeLeaf } = await import("../features/terminal/splitTree");
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab", title: "work", root: makeLeaf("a", "view-a", "session-a") }],
+      panes: { a: { leafId: "a", viewId: "view-a", sessionId: "session-a", workloadId: "workload-a", title: `${halfCircle[0]} Working on the importer`, cwd: "/project", phase: "live", error: null, usage: null, flowBlocked: false } as PaneMeta },
+      activeTabId: "tab",
+      focusedLeafId: "a",
+    });
+    // 첫 제목("zsh" → 작업 제목)은 실제 변경이라 저장되는 것이 맞다 — 그 저장이 끝난 뒤부터 센다.
+    useWorkbenchStore.getState().paneTerminalTitle("a", `${halfCircle[0]} Working on the importer`);
+    vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS + 1);
+    const afterLayout = setItem.mock.calls.length;
+    expect(mod.decodeWorkspace(localStorage.getItem(mod.WORKSPACE_STORAGE_KEY_V2))?.panes.a.title)
+      .toBe("Working on the importer");
+    // 저장된 제목에는 스피너 글리프가 없다(프레임이 달라도 같은 값).
+    expect(memory.readWorkloadMemory()["workload-a"].title).toBe("Working on the importer");
+
+    for (let second = 0; second < 60; second += 1) {
+      vi.advanceTimersByTime(1000);
+      useWorkbenchStore.getState().paneTerminalTitle("a", `${halfCircle[second % 2]} Working on the importer`);
+    }
+    vi.advanceTimersByTime(5000);
+    expect(setItem.mock.calls.length).toBe(afterLayout);
+    // 저장된 제목에는 스피너 글리프가 없다(프레임이 달라도 같은 값).
+    expect(memory.readWorkloadMemory()["workload-a"].title).toBe("Working on the importer");
+
+    // 제목 글자가 실제로 바뀌면 여전히 1초 안에 저장된다 (동작 그대로).
+    vi.advanceTimersByTime(1000);
+    useWorkbenchStore.getState().paneTerminalTitle("a", "Fixed the importer");
+    vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS + 1);
+    expect(setItem.mock.calls.length).toBeGreaterThan(afterLayout);
+    expect(mod.decodeWorkspace(localStorage.getItem(mod.WORKSPACE_STORAGE_KEY_V2))?.panes.a.title).toBe("Fixed the importer");
+    expect(memory.readWorkloadMemory()["workload-a"].title).toBe("Fixed the importer");
   });
 });

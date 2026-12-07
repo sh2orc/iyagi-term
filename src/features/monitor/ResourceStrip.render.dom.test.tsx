@@ -1,0 +1,108 @@
+/**
+ * 상태 표시줄 다시 그리기(happy-dom): 표시줄이 panes에서 읽는 것은 에이전트 감지뿐이다.
+ * 에이전트가 작업 중이면 제목이 초당 ~1회 스피너 프레임으로 바뀌는데(2026-12-07 실측), 그때마다
+ * panes 객체가 바뀌어 표시줄이 함께 다시 그려졌다 — 감지가 같으면 다시 그리지 않는다.
+ * 실제 엔진에서는 초당 오는 자원 표본(host) 때문에 표시줄이 이미 초당 한 번 그려진다.
+ */
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ControllerContext } from "../../app/controllerContext";
+import { t, useI18nStore } from "../../i18n";
+import type { AgentStatus } from "../../generated/AgentStatus";
+import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
+import type { SessionController } from "../terminal/sessionController";
+import { makeLeaf } from "../terminal/splitTree";
+import { clearTerminalActivity, markTerminalActivity } from "../terminal/activity";
+import { ResourceStrip } from "./ResourceStrip";
+
+const probe = vi.hoisted(() => ({ renders: 0 }));
+// 표시줄 안에서 늘 그려지는 자식 — 표시줄의 렌더 수를 센다.
+vi.mock("../subscriptions/SubscriptionUsageIndicator", () => ({
+  SubscriptionUsageIndicator: () => { probe.renders += 1; return null; },
+}));
+
+let root: Root | null = null;
+let host: HTMLElement | null = null;
+
+const FRAME_A = "\u25d0"; // ◐
+const FRAME_B = "\u25d1"; // ◑
+const claude = { agent: "claude", pid: 7, detected_at_ms: 1 } as AgentStatus;
+const pane = (title: string): PaneMeta => ({
+  leafId: "a", viewId: "view-a", sessionId: "sess-a", workloadId: "wl-a", title, cwd: "/work", phase: "live",
+  error: null, usage: null, flowBlocked: false, agent: claude,
+} as PaneMeta);
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
+  probe.renders = 0;
+  useI18nStore.setState({ language: "ko" });
+  useWorkbenchStore.setState({
+    tabs: [{ kind: "terminal", id: "tab-1", title: "work", root: makeLeaf("a", "view-a", "sess-a") }],
+    panes: { a: pane(`${FRAME_A} Build the importer`) },
+    activeTabId: "tab-1",
+    focusedLeafId: "a",
+    page: "terminal",
+    modal: null,
+    queueDrawerOpen: false,
+    graphDrawerOpen: false,
+    host: null,
+  });
+  host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  act(() => root!.render(
+    <ControllerContext.Provider value={{} as SessionController}>
+      <ResourceStrip />
+    </ControllerContext.Provider>,
+  ));
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = null;
+  host?.remove();
+  host = null;
+  useWorkbenchStore.setState({ panes: {}, tabs: [], focusedLeafId: null, workloadMemory: {} });
+  vi.unstubAllGlobals();
+});
+
+const managed = (): HTMLElement => host!.querySelector<HTMLElement>(".strip-managed")!;
+
+it("스피너 프레임만 바뀌면(panes 객체는 바뀌어도) 에이전트 감지가 같아 다시 그리지 않는다", () => {
+  const renders = probe.renders;
+  const text = managed().textContent;
+  expect(text).toContain("Claude Code 1");
+  for (const frame of [FRAME_B, FRAME_A, FRAME_B]) {
+    act(() => { useWorkbenchStore.getState().paneTerminalTitle("a", `${frame} Build the importer`); });
+    expect(probe.renders, JSON.stringify(frame)).toBe(renders);
+    expect(managed().textContent).toBe(text);
+  }
+});
+
+it("에이전트 감지가 바뀌면 다시 그린다", () => {
+  const renders = probe.renders;
+  act(() => { useWorkbenchStore.getState().paneAgent("a", null); });
+  expect(probe.renders).toBe(renders + 1);
+  expect(managed().textContent).toContain(t("monitor.strip.noAgents"));
+});
+
+// 활동은 다른 스토어(useTerminalActivity)에서 온다 — 요약을 panes 하나의 구독 안에서 계하게
+// 바꿨으므로, 그쪽이 바뀔 때도 표시줄이 따라 그려져야 한다.
+it("자체 상태를 알리지 않는 에이전트(Codex)는 출력 활동으로 '작업 중'을 따라간다", () => {
+  const codex = { agent: "codex", pid: 8, detected_at_ms: 1 } as AgentStatus;
+  act(() => { useWorkbenchStore.getState().paneAgent("a", codex); });
+  const working = t("monitor.strip.agentsWorking", { n: 1 });
+  expect(managed().textContent).not.toContain(working);
+  act(() => { markTerminalActivity("sess-a"); });
+  expect(managed().textContent).toContain(working);
+  act(() => { clearTerminalActivity("sess-a"); });
+  expect(managed().textContent).not.toContain(working);
+});
+
+it("에이전트가 사라졌다가 돌아오면 표시도 따라 돌아온다", () => {
+  act(() => { useWorkbenchStore.getState().paneAgent("a", null); });
+  act(() => { useWorkbenchStore.getState().paneAgent("a", claude); });
+  expect(managed().textContent).toContain("Claude Code 1");
+});

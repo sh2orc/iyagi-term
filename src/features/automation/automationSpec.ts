@@ -11,6 +11,7 @@ import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationSpec } from "../../generated/AutomationSpec";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
 import type { AutomationTrigger } from "../../generated/AutomationTrigger";
+import { RpcClientError } from "../daemon/client";
 import { formatDuration, utf8ByteLength, type TFunc } from "../schedule/scheduleText";
 
 /** term-contracts `automation::limits`의 거울. */
@@ -309,6 +310,8 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "ai-done":
     case "ai-not-configured":
     case "ai-rate-limited":
+    case "ai-quota":
+    case "ai-transferred":
     case "ai-auth":
     case "ai-rejected":
     case "ai-reconnected":
@@ -333,9 +336,66 @@ export function changeKey(change: AutomationChange): string {
 }
 
 /** 연결을 고쳐야 다시 실행되는 대상. 자동 재시도 대기와 직접 입력에 따른 멈춤은 제외한다. */
-export function aiConnectionPauseReason(target: AutomationTargetState): "ai-auth" | "ai-rejected" | null {
+export function aiConnectionPauseReason(target: AutomationTargetState): "ai-auth" | "ai-rejected" | "ai-quota" | null {
   const reason = target.reason_code;
-  return target.phase === "paused" && (reason === "ai-auth" || reason === "ai-rejected") ? reason : null;
+  return target.phase === "paused" && (reason === "ai-auth" || reason === "ai-rejected" || reason === "ai-quota") ? reason : null;
+}
+
+/**
+ * OS 자격 증명 저장소(키체인)가 키 저장·읽기·지우기를 거절한 방식. 데몬이 분류 이름과 OS 상태
+ * 코드만 보낸다(iyagi-termd `connections.rs`의 `CredentialFailure`) — OS 진단 문구는 데몬
+ * 로그에만 남는다. 예전에는 어떤 실패든 "사용할 수 없음" 한 문구였다.
+ */
+export interface CredentialStoreFailure {
+  /** `unavailable` 저장소 없음 · `locked` 잠김·승인 불가 · `denied` 접근 거절 · `failed` 그 밖 · `missing` 키 없음. */
+  reason: "unavailable" | "locked" | "denied" | "failed" | "missing";
+  /** OS 상태 코드(macOS Security의 것). 없으면 null. */
+  osStatus: number | null;
+}
+
+const CREDENTIAL_REASONS: ReadonlyArray<CredentialStoreFailure["reason"]> = ["unavailable", "locked", "denied", "failed", "missing"];
+const CREDENTIAL_PREFIX = "credential_";
+
+/** 모르는 분류 이름은 실패로 본다 — 짐작하여 거절이라고 하지 않는다. */
+function credentialFailure(reason: string, osStatus: number | null): CredentialStoreFailure {
+  return {
+    reason: CREDENTIAL_REASONS.find((known) => known === reason) ?? "failed",
+    osStatus,
+  };
+}
+
+/** 키 저장·지우기 RPC 오류의 `details`에 실린 저장소 실패(`reason_code: credential_*`) — 없으면 null. */
+export function credentialStoreFailureOf(error: unknown): CredentialStoreFailure | null {
+  if (!(error instanceof RpcClientError)) return null;
+  const reason = error.details?.reason_code;
+  if (reason === undefined || !reason.startsWith(CREDENTIAL_PREFIX)) return null;
+  return credentialFailure(reason.slice(CREDENTIAL_PREFIX.length), error.details?.os_status ?? null);
+}
+
+const CREDENTIAL_TAG = /\(credential_([a-z]+)(?: (-?\d+))?\)$/;
+
+/**
+ * 연결 확인·모델 목록의 실패 문구 끝에 붙은 저장소 실패 꼬리표(`(credential_locked -25308)`) —
+ * 없으면 null. 결과 문자열이라 RPC 오류의 `details`를 쓸 수 없어 데몬이 꼬리표로 싣는다.
+ */
+export function credentialStoreFailureInMessage(message: string | null | undefined): CredentialStoreFailure | null {
+  const match = message ? CREDENTIAL_TAG.exec(message) : null;
+  if (!match) return null;
+  return credentialFailure(match[1], match[2] === undefined ? null : Number(match[2]));
+}
+
+/** 저장소 실패의 화면 문구 — 무엇을 하다 못 했는지, 원인과 할 일, OS 상태 코드. */
+export function credentialFailureText(
+  action: "save" | "clear" | "read",
+  failure: CredentialStoreFailure,
+  t: TFunc,
+): string {
+  const parts = [
+    t(`automation.ai.storeError.${action}`),
+    t(`automation.ai.storeError.cause.${failure.reason}`),
+  ];
+  if (failure.osStatus !== null) parts.push(t("automation.ai.storeError.status", { status: failure.osStatus }));
+  return parts.join(" ");
 }
 
 /** 살아 있는 규칙(active·paused) — 끝난 규칙은 목록 아래에 기록으로만 남는다. */

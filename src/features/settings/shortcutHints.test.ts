@@ -7,7 +7,7 @@
 import { describe, expect, it } from "vitest";
 import { ko } from "../../i18n/sections/settings";
 import { mapShortcut, type Platform, type ShortcutContext } from "../terminal/shortcuts";
-import { shortcutHints } from "./shortcutHints";
+import { shortcutHints, type ShortcutHint } from "./shortcutHints";
 
 const platforms: Platform[] = ["darwin", "windows", "linux"];
 
@@ -58,5 +58,15 @@ describe("새 AI 작업 단축키", () => {
     const hint = shortcutHints(platform).find((h) => h.action === "new-mission");
     expect(hint?.labelKey).toBe("settings.shortcut.new-mission");
     expect(hint?.keys).toEqual(platform === "darwin" ? ["⌘", "⇧", "M"] : ["Ctrl", "Shift", "M"]);
+  });
+});
+
+describe("분할 창 사이 이동 단축키", () => {
+  it.each(platforms)("설정 → 단축키 표에 네 방향이 보인다 — macOS는 ⌘+화살표, 그 외는 Ctrl+Shift+화살표(%s)", (platform) => {
+    const keysOf = (action: ShortcutHint["action"]) => shortcutHints(platform).find((h) => h.action === action)?.keys;
+    expect(keysOf("focus-pane-left")).toEqual(platform === "darwin" ? ["⌘", "←"] : ["Ctrl", "Shift", "←"]);
+    expect(keysOf("focus-pane-right")).toEqual(platform === "darwin" ? ["⌘", "→"] : ["Ctrl", "Shift", "→"]);
+    expect(keysOf("focus-pane-up")).toEqual(platform === "darwin" ? ["⌘", "↑"] : ["Ctrl", "Shift", "↑"]);
+    expect(keysOf("focus-pane-down")).toEqual(platform === "darwin" ? ["⌘", "↓"] : ["Ctrl", "Shift", "↓"]);
   });
 });

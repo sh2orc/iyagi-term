@@ -22,7 +22,7 @@ describe("layout editor page rules", () => {
   it("only the page toggle and the palette pass through while terminals are hidden", () => {
     expect(layoutPageAllowsAction("layout-editor")).toBe(true);
     expect(layoutPageAllowsAction("palette")).toBe(true);
-    for (const action of ["paste", "copy", "split-row", "close-pane", "search", "zoom-in", "broadcast-toggle", "queue-toggle"] as const) {
+    for (const action of ["paste", "copy", "split-row", "close-pane", "search", "zoom-in", "broadcast-toggle", "queue-toggle", "focus-pane-right"] as const) {
       expect(layoutPageAllowsAction(action), action).toBe(false);
     }
   });

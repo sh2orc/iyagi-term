@@ -1,0 +1,108 @@
+/**
+ * 머리글 다시 그리기(happy-dom): 에이전트가 작업 중이면 제목 맨 앞 스피너가 초당 ~1회 바뀐다
+ * (2026-12-07 실측). 프레임마다 머리글 전체를 다시 그리면 실제 엔진에서 프레임당 수 ms가
+ * 들었다 — 제목 글자만 바뀌고 나머지는 가만히 있어야 한다. 제목 글자가 실제로 바뀌거나 다른
+ * pane 값이 바뀌면 여전히 다시 그린다. 실제 엔진의 초점·입력 경로는
+ * tests/terminal-ui/focus.spec.ts가 지킨다. 글리프는 이스케이프로 — 점자·반원은 글자가 서로 비슷하다.
+ */
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ControllerContext } from "../../app/controllerContext";
+import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
+import type { SessionController } from "./sessionController";
+import { makeLeaf } from "./splitTree";
+import { TerminalPane } from "./TerminalPane";
+
+const probe = vi.hoisted(() => ({ renders: 0 }));
+// TerminalView는 TerminalPane의 자식이라 머리글이 그려질 때마다 함께 그려진다 — 머리글 렌더 수.
+vi.mock("./TerminalView", () => ({
+  TerminalView: () => { probe.renders += 1; return null; },
+}));
+// 브랜치 표시는 저장소를 폴링한다 — 이 시험의 대상이 아니다.
+vi.mock("./GitBranchBadge", () => ({ GitBranchBadge: () => null }));
+
+let root: Root | null = null;
+let host: HTMLElement | null = null;
+
+const FRAME_A = "\u25d0"; // ◐
+const FRAME_B = "\u25d1"; // ◑
+const UNKNOWN_A = "\u2736"; // ✶ — 목록에 없는 글리프
+const UNKNOWN_B = "\u2737"; // ✷
+const TASK = "Build the importer";
+
+function pane(title: string): PaneMeta {
+  return {
+    leafId: "a", viewId: "view-a", sessionId: "sess-a", workloadId: "wl-a", title, terminalTitle: title, cwd: "/work",
+    phase: "live", error: null, usage: null, flowBlocked: false, agent: null,
+  } as PaneMeta;
+}
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  probe.renders = 0;
+  useWorkbenchStore.setState({
+    tabs: [{ kind: "terminal", id: "tab-1", title: "work", root: makeLeaf("a", "view-a", "sess-a") }],
+    panes: { a: pane(`${FRAME_A} ${TASK}`) },
+    activeTabId: "tab-1",
+    focusedLeafId: "a",
+    page: "terminal",
+    modal: null,
+    renamingTabId: null,
+    broadcastInput: false,
+  });
+  host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  act(() => root!.render(
+    <ControllerContext.Provider value={{} as SessionController}>
+      <TerminalPane leafId="a" />
+    </ControllerContext.Provider>,
+  ));
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = null;
+  host?.remove();
+  host = null;
+  useWorkbenchStore.setState({ panes: {}, tabs: [], focusedLeafId: null, workloadMemory: {} });
+  vi.unstubAllGlobals();
+});
+
+/** 머리글에 보이는 제목 글자(경로 칸 앞). */
+const shownTitle = (): string | null | undefined => host!.querySelector(".pane-title")?.firstChild?.textContent;
+const setTitle = (title: string): void => {
+  act(() => { useWorkbenchStore.getState().paneTerminalTitle("a", title); });
+};
+
+it("스피너 프레임만 바뀌면 제목 글자만 바뀌고 머리글은 다시 그리지 않는다 — 반원·목록에 없는 글리프 모두", () => {
+  const renders = probe.renders;
+  expect(shownTitle()).toBe(`${FRAME_A} ${TASK}`);
+  for (const frame of [FRAME_B, FRAME_A, UNKNOWN_A, UNKNOWN_B]) {
+    setTitle(`${frame} ${TASK}`);
+    expect(shownTitle(), JSON.stringify(frame)).toBe(`${frame} ${TASK}`);
+    expect(probe.renders, JSON.stringify(frame)).toBe(renders);
+  }
+});
+
+it("제목 글자가 실제로 바뀌면 다시 그리고 새 제목을 보인다", () => {
+  const renders = probe.renders;
+  setTitle(`${FRAME_A} Ship the importer`);
+  expect(probe.renders).toBe(renders + 1);
+  expect(shownTitle()).toBe(`${FRAME_A} Ship the importer`);
+});
+
+it("글리프가 사라진 제목은 다시 그린다 — 목록에 남을 이름이 바뀐다", () => {
+  const renders = probe.renders;
+  setTitle(TASK);
+  expect(probe.renders).toBe(renders + 1);
+  expect(shownTitle()).toBe(TASK);
+});
+
+it("제목이 아닌 pane 값이 바뀌면 여전히 다시 그린다", () => {
+  const renders = probe.renders;
+  act(() => { useWorkbenchStore.getState().paneCwd("a", "/other"); });
+  expect(probe.renders).toBe(renders + 1);
+  expect(host!.querySelector(".pane-cwd")?.textContent).toBe("/other");
+});

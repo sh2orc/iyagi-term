@@ -28,7 +28,9 @@ use term_contracts::automation::{
 };
 use term_contracts::error::{ErrorCode, RpcError};
 
-use crate::connections::{CredentialStore, OsCredentialStore};
+use crate::connections::{
+    credential_failure, CredentialFailure, CredentialStore, OsCredentialStore,
+};
 use crate::state::DaemonState;
 
 /// 연결 설정 파일(데이터 폴더).
@@ -174,7 +176,7 @@ impl AiStore {
                 if has_key {
                     self.credentials()?
                         .delete(KEY_ACCOUNT)
-                        .map_err(|_| store_unavailable())?;
+                        .map_err(|error| store_error("delete", &error))?;
                 }
                 has_key = false;
                 self.key = None;
@@ -182,7 +184,7 @@ impl AiStore {
             Some(key) => {
                 self.credentials()?
                     .put(KEY_ACCOUNT, key)
-                    .map_err(|_| store_unavailable())?;
+                    .map_err(|error| store_error("save", &error))?;
                 has_key = true;
                 self.key = Some(Zeroizing::new(key.to_string()));
             }
@@ -204,7 +206,7 @@ impl AiStore {
         if self.config.as_ref().is_some_and(|config| config.has_key) {
             self.credentials()?
                 .delete(KEY_ACCOUNT)
-                .map_err(|_| store_unavailable())?;
+                .map_err(|error| store_error("delete", &error))?;
         }
         match std::fs::remove_file(&self.path) {
             Ok(()) => {}
@@ -269,10 +271,13 @@ impl PendingEndpoint {
             (true, None) => {
                 let store = self
                     .credentials
-                    .ok_or_else(|| STORE_UNAVAILABLE.to_string())?;
-                Some(store.get(KEY_ACCOUNT).map_err(|_| {
-                    "the saved API key could not be read from the OS credential store".to_string()
-                })?)
+                    .as_ref()
+                    .ok_or_else(|| key_read_failed(None))?;
+                Some(
+                    store
+                        .get(KEY_ACCOUNT)
+                        .map_err(|error| key_read_failed(Some(&error)))?,
+                )
             }
         };
         Ok(Some(Endpoint {
@@ -289,6 +294,40 @@ fn invalid(message: impl Into<String>) -> RpcError {
 
 fn store_unavailable() -> RpcError {
     RpcError::new(ErrorCode::CapabilityUnavailable, STORE_UNAVAILABLE)
+}
+
+/// 저장소 실패를 RPC 오류로 — 분류 이름과 OS 상태 코드를 `details`에 싣는다(화면이 언어별
+/// 원인과 할 일을 보인다). OS 진단 문구는 보내지 않는다: 그건 `connections`의 로그에만 남는다.
+fn store_error(operation: &str, error: &std::io::Error) -> RpcError {
+    let Some(failure) = credential_failure(error) else {
+        // 저장소 구현이 분류를 싣지 않은 오류 — 원인을 모른다. 그 오류는 로그에만 적는다.
+        tracing::warn!(operation, error = %error, "credential store failed without a classification");
+        return store_unavailable();
+    };
+    let mut details = serde_json::Map::new();
+    details.insert("reason_code".into(), failure.failure.reason_code().into());
+    if let Some(status) = failure.os_status {
+        details.insert("os_status".into(), status.into());
+    }
+    RpcError::new(ErrorCode::CapabilityUnavailable, STORE_UNAVAILABLE)
+        .with_details(serde_json::Value::Object(details))
+}
+
+/// 저장된 키를 읽지 못한 이유 — 연결 확인·모델 목록·지시 작성의 실패 문구로 화면에 그대로
+/// 간다. 결과 문자열이라 RPC 오류의 `details`를 쓸 수 없으니, 분류와 OS 상태 코드를 괄호
+/// 꼬리표로 붙인다(`credential_locked -25308`): 화면이 그것을 언어별 원인으로 바꾸고, 못
+/// 바꾸는 옛 화면은 영어 설명만이라도 읽는다. `error`가 없으면 저장소 자체가 없다는 뜻이다.
+fn key_read_failed(error: Option<&std::io::Error>) -> String {
+    let Some(error) = error else {
+        return format!("{STORE_UNAVAILABLE} (credential_unavailable)");
+    };
+    let failure = credential_failure(error)
+        .map(|failure| match failure.os_status {
+            Some(status) => format!("{} {status}", failure.failure.reason_code()),
+            None => failure.failure.reason_code().to_string(),
+        })
+        .unwrap_or_else(|| CredentialFailure::Failed.reason_code().to_string());
+    format!("the saved API key could not be read from the OS credential store ({failure})")
 }
 
 fn save_failed() -> RpcError {
@@ -364,9 +403,15 @@ fn with_store<T>(state: &DaemonState, f: impl FnOnce(&mut AiStore) -> T) -> T {
         STORE.lock().unwrap_or_else(|poison| poison.into_inner());
     let store = guard.get_or_insert_with(|| {
         let root = state.paths.root();
-        let credentials = OsCredentialStore::for_automation(root)
-            .ok()
-            .map(|store| Arc::new(store) as Arc<dyn CredentialStore>);
+        let credentials = match OsCredentialStore::for_automation(root) {
+            Ok(store) => Some(Arc::new(store) as Arc<dyn CredentialStore>),
+            // 키 없는 연결만 된다. 원인을 로그에 남긴다(저장소가 주는 문구는 정해진 것이라
+            // 그대로 적어도 안전하다).
+            Err(error) => {
+                tracing::warn!(error = %error, "OS credential store could not be opened: the AI connection will keep no key");
+                None
+            }
+        };
         AiStore::open(root, credentials)
     });
     f(store)
@@ -1339,9 +1384,11 @@ pub(crate) enum FailureKind {
     Transient,
     /// 요청이 너무 잦다(429) — 서버가 알린 만큼(모르면 쉬는 시간만큼) 기다린다.
     RateLimited(Option<Duration>),
+    /// The provider explicitly reported an exhausted quota. A linked CLI can take over.
+    QuotaExhausted,
     /// 키를 받지 않는다(401·403) — 사람이 연결을 고쳐야 한다.
     Auth,
-    /// 요청을 받지 않는다(주소·모델·크레딧 — 400·402·404·422 …, 크레딧이 다 떨어진 429)
+    /// 요청을 받지 않는다(주소·모델·결제 문제 — 400·402·404·422 …)
     /// — 사람이 연결을 고쳐야 한다.
     Rejected,
 }
@@ -1528,7 +1575,7 @@ fn status_failure(
 ) -> Failure {
     match status.as_u16() {
         401 | 403 => Failure::new(FailureKind::Auth, message),
-        429 if out_of_credit(body) => Failure::new(FailureKind::Rejected, message),
+        402 | 429 if out_of_credit(body) => Failure::new(FailureKind::QuotaExhausted, message),
         429 => Failure::new(FailureKind::RateLimited(wait), message).retryable(),
         408 | 409 | 425 => Failure::transient(message).retryable(),
         _ if status.is_server_error() => Failure::transient(message).retryable(),
@@ -1543,7 +1590,7 @@ fn out_of_credit(body: &[u8]) -> bool {
         ["/error/code", "/error/type", "/code", "/type"]
             .iter()
             .filter_map(|pointer| value.pointer(pointer).and_then(Value::as_str))
-            .any(|code| code == "insufficient_quota")
+            .any(|code| matches!(code, "insufficient_quota" | "quota_exceeded" | "insufficient_credits"))
     })
 }
 
@@ -1866,6 +1913,170 @@ mod tests {
             .is_ok());
     }
 
+    /// 저장소가 거절하는 시험 저장소 — 실패는 실제 저장소와 같은 형태(분류를 싣는다)다.
+    #[derive(Default)]
+    struct RefusingCredentials {
+        save: Mutex<Option<std::io::Error>>,
+        read: Mutex<Option<std::io::Error>>,
+        delete: Mutex<Option<std::io::Error>>,
+    }
+
+    /// 거절은 한 번만 듣는다(가져가면 지워진다) — 시험 저장소는 그대로 두고 거절할 칸만 바꾼다.
+    fn refusing() -> Arc<RefusingCredentials> {
+        Arc::new(RefusingCredentials::default())
+    }
+    fn shared(credentials: &Arc<RefusingCredentials>) -> Arc<dyn CredentialStore> {
+        credentials.clone()
+    }
+    fn refuse(slot: &Mutex<Option<std::io::Error>>, error: std::io::Error) {
+        *slot.lock().unwrap() = Some(error);
+    }
+
+    impl CredentialStore for RefusingCredentials {
+        fn put(&self, _: &str, _: &str) -> std::io::Result<()> {
+            self.save.lock().unwrap().take().map_or(Ok(()), Err)
+        }
+        fn get(&self, _: &str) -> std::io::Result<Zeroizing<String>> {
+            self.read
+                .lock()
+                .unwrap()
+                .take()
+                .map_or_else(|| Ok(Zeroizing::new("sk-saved-key".to_string())), Err)
+        }
+        fn delete(&self, _: &str) -> std::io::Result<()> {
+            self.delete.lock().unwrap().take().map_or(Ok(()), Err)
+        }
+    }
+
+    fn refused(failure: CredentialFailure, os_status: Option<i32>) -> std::io::Error {
+        std::io::Error::other(crate::connections::CredentialError { failure, os_status })
+    }
+
+    /// 키 저장이 거절되면 원인이 `details`로 간다 — 옛 화면이 읽는 문구는 그대로다.
+    /// 2026-12-07: 저장이 "자격 증명 저장소를 사용할 수 없음" 한 문구로만 실패해, 잠김인지
+    /// 거절인지 사용자가 알 방법이 없었다.
+    #[test]
+    fn a_refused_key_save_says_why_and_keeps_the_message_for_older_screens() {
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = refusing();
+        refuse(
+            &credentials.save,
+            refused(CredentialFailure::Locked, Some(-25308)),
+        );
+        let mut store = AiStore::open(dir.path(), Some(shared(&credentials)));
+        let error = store
+            .set(&set_params(
+                "https://api.example.com/v1",
+                "m",
+                Some("sk-secret-1234"),
+            ))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::CapabilityUnavailable);
+        assert_eq!(error.message, STORE_UNAVAILABLE);
+        let details = error.details.expect("the cause travels in details");
+        assert_eq!(details["reason_code"], "credential_locked");
+        assert_eq!(details["os_status"], -25308);
+        // 분류 이름과 숫자뿐이다 — 키도 OS 진단 문구도 없다.
+        assert_eq!(details.as_object().map(serde_json::Map::len), Some(2));
+        // 저장되지 않았다.
+        assert_eq!(store.config(), None);
+        assert!(!dir.path().join(CONFIG_FILE).exists());
+    }
+
+    /// 분류를 싣지 않은 실패(다른 저장소 구현)는 원인을 짐작하지 않는다 — 옛 응답 그대로.
+    #[test]
+    fn an_unclassified_store_failure_stays_the_generic_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = refusing();
+        refuse(&credentials.save, std::io::Error::other("boom"));
+        let mut store = AiStore::open(dir.path(), Some(shared(&credentials)));
+        let error = store
+            .set(&set_params(
+                "https://api.example.com/v1",
+                "m",
+                Some("sk-secret-1234"),
+            ))
+            .unwrap_err();
+        assert_eq!(error.message, STORE_UNAVAILABLE);
+        assert_eq!(error.details, None);
+    }
+
+    /// 키 지우기가 거절되도 같은 방식이다.
+    #[test]
+    fn a_refused_key_delete_names_the_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = refusing();
+        let mut store = AiStore::open(dir.path(), Some(shared(&credentials)));
+        store
+            .set(&set_params(
+                "https://api.example.com/v1",
+                "m",
+                Some("sk-secret-1234"),
+            ))
+            .unwrap();
+        refuse(
+            &credentials.delete,
+            refused(CredentialFailure::Denied, Some(-25244)),
+        );
+        let error = store.clear().unwrap_err();
+        assert_eq!(error.code, ErrorCode::CapabilityUnavailable);
+        let details = error.details.expect("the cause travels in details");
+        assert_eq!(details["reason_code"], "credential_denied");
+        assert_eq!(details["os_status"], -25244);
+        // 지우지 못했으니 연결도 그대로다.
+        assert!(store.config().is_some());
+    }
+
+    /// 저장된 키를 읽지 못하면 연결 확인·모델 목록·지시 작성의 실패 문구 끝에 원인 꼬리표가
+    /// 붙는다 — 결과 문자열이라 `details`를 쓸 수 없다. 꼬리표는 분류 이름과 OS 상태 코드뿐이다.
+    #[test]
+    fn a_refused_key_read_names_the_cause_in_result_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = refusing();
+        let mut store = AiStore::open(dir.path(), Some(shared(&credentials)));
+        store
+            .set(&set_params(
+                "https://api.example.com/v1",
+                "m",
+                Some("sk-secret-1234"),
+            ))
+            .unwrap();
+
+        // 다시 연다 — 쓰기 직후에는 읽어 둔 키를 쓰므로 저장소를 다시 읽지 않는다.
+        let read = || match AiStore::open(dir.path(), Some(shared(&credentials))).endpoint() {
+            Err(reason) => reason,
+            Ok(_) => panic!("the refused read must fail"),
+        };
+        refuse(
+            &credentials.read,
+            refused(CredentialFailure::Denied, Some(-25244)),
+        );
+        assert_eq!(
+            read(),
+            "the saved API key could not be read from the OS credential store (credential_denied -25244)"
+        );
+        refuse(&credentials.read, refused(CredentialFailure::Locked, None));
+        assert_eq!(
+            read(),
+            "the saved API key could not be read from the OS credential store (credential_locked)"
+        );
+        // 분류를 싣지 않은 실패는 "실패"라고만 — OS 진단 문구(`boom`)는 보내지 않는다.
+        refuse(&credentials.read, std::io::Error::other("boom"));
+        assert_eq!(
+            read(),
+            "the saved API key could not be read from the OS credential store (credential_failed)"
+        );
+        // 저장소 자체가 없으면 그렇게 말한다.
+        let without_store = match AiStore::open(dir.path(), None).endpoint() {
+            Err(reason) => reason,
+            Ok(_) => panic!("reading without a credential store must fail"),
+        };
+        assert_eq!(
+            without_store,
+            "the OS credential store is unavailable, so the API key cannot be saved or read (credential_unavailable)"
+        );
+    }
+
     #[test]
     fn replies_are_read_as_an_instruction_done_or_hold() {
         let instruction = |text: &str| Reply::Instruction(text.into());
@@ -2087,7 +2298,7 @@ Tests:  12 passed
                 "429 Too Many Requests",
                 r#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota"}}"#
             ),
-            FailureKind::Rejected
+            FailureKind::QuotaExhausted
         );
         assert_eq!(
             kind_of("429 Too Many Requests\r\nRetry-After: 120", "{}"),

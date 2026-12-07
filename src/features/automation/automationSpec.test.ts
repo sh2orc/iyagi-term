@@ -6,12 +6,16 @@ import { describe, expect, it } from "vitest";
 import { t } from "../../i18n";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationSpec } from "../../generated/AutomationSpec";
+import { RpcClientError } from "../daemon/client";
 import {
   aiConnectionError,
   aiHost,
   automationReasonText,
   automationSpecError,
   containsIgnoreAsciiCase,
+  credentialFailureText,
+  credentialStoreFailureOf,
+  credentialStoreFailureInMessage,
   endTimeText,
   outgoingFullText,
   outgoingPreview,
@@ -310,3 +314,64 @@ describe("paneAutomationSummary", () => {
     expect(paneAutomationSummary([busy], "s-3").heldReason).toBeNull();
   });
 });
+
+// 키 저장·읽기가 키체인에서 거절된 이유. 2026-12-07: 저장이 "자격 증명 저장소를 사용할 수 없음"
+// 한 문구로만 실패해 사용자가 원인을 알 수 없었다. 데몬은 분류 이름과 OS 상태 코드만 보내고
+//(OS 진단 문구는 데몬 로그에만 남는다) 화면이 언어별 원인과 할 일을 붙인다.
+describe("키체인 저장소 실패의 분류", () => {
+  const unavailable = "the OS credential store is unavailable, so the API key cannot be saved or read";
+  const refused = (reasonCode?: string, osStatus?: number) =>
+    new RpcClientError("CAPABILITY_UNAVAILABLE", unavailable, false,
+      reasonCode === undefined ? undefined : { reason_code: reasonCode, os_status: osStatus });
+
+  it("키 저장·지우기 RPC 오류: details의 credential_* 분류와 OS 상태 코드를 읽는다", () => {
+    expect(credentialStoreFailureOf(refused("credential_denied", -25244))).toEqual({ reason: "denied", osStatus: -25244 });
+    // OS 상태 코드가 없으면(다른 플랫폼·keyring 자체의 실패) null — 0으로 꾸미지 않는다.
+    expect(credentialStoreFailureOf(refused("credential_locked"))).toEqual({ reason: "locked", osStatus: null });
+  });
+
+  it("저장소 실패가 아닌 오류는 null — 분류가 없으면(옛 데몬) 짐작하지 않는다", () => {
+    expect(credentialStoreFailureOf(refused())).toBeNull();
+    expect(credentialStoreFailureOf(refused("unsupported_capability"))).toBeNull();
+    expect(credentialStoreFailureOf(new Error(unavailable))).toBeNull();
+    expect(credentialStoreFailureOf(null)).toBeNull();
+  });
+
+  it("모르는 분류 이름은 실패로 본다 — 거절이라고 짐작하지 않는다", () => {
+    expect(credentialStoreFailureOf(refused("credential_rotated", 1))).toEqual({ reason: "failed", osStatus: 1 });
+  });
+
+  it("연결 확인·모델 목록의 결과 문구 끝 꼬리표에서 읽는다", () => {
+    const read = "the saved API key could not be read from the OS credential store";
+    expect(credentialStoreFailureInMessage(`${read} (credential_denied -25244)`)).toEqual({ reason: "denied", osStatus: -25244 });
+    expect(credentialStoreFailureInMessage(`${read} (credential_locked)`)).toEqual({ reason: "locked", osStatus: null });
+    expect(credentialStoreFailureInMessage(`${unavailable} (credential_unavailable)`)).toEqual({ reason: "unavailable", osStatus: null });
+    // 꼬리표가 없거나 글자가 다르면 저장소 실패가 아니다.
+    expect(credentialStoreFailureInMessage(read)).toBeNull();
+    expect(credentialStoreFailureInMessage("HTTP 401 Unauthorized (credential expired)")).toBeNull();
+    expect(credentialStoreFailureInMessage("(credential_denied -1) no prefix")).toBeNull();
+    expect(credentialStoreFailureInMessage(null)).toBeNull();
+    expect(credentialStoreFailureInMessage(undefined)).toBeNull();
+  });
+
+  it("문구: 무엇을 하다 못 했는지 + 원인과 할 일 + OS 상태 코드(있을 때만)", () => {
+    const denied = { reason: "denied" as const, osStatus: -25244 };
+    expect(credentialFailureText("save", denied, t)).toBe(
+      `${t("automation.ai.storeError.save")} ${t("automation.ai.storeError.cause.denied")} ${t("automation.ai.storeError.status", { status: -25244 })}`,
+    );
+    expect(credentialFailureText("clear", { reason: "failed", osStatus: null }, t)).toBe(
+      `${t("automation.ai.storeError.clear")} ${t("automation.ai.storeError.cause.failed")}`,
+    );
+  });
+
+  it("모든 분류·동작의 문구가 사전에 있다", () => {
+    for (const reason of ["unavailable", "locked", "denied", "failed", "missing"] as const) {
+      for (const action of ["save", "clear", "read"] as const) {
+        const text = credentialFailureText(action, { reason, osStatus: null }, t);
+        expect(text, `${action}.${reason}`).not.toContain(`automation.ai.storeError`);
+        expect(text, `${action}.${reason}`).toContain(t(`automation.ai.storeError.cause.${reason}`));
+      }
+    }
+  });
+});
+

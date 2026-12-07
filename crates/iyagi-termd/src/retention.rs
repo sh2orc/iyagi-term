@@ -35,12 +35,15 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use term_contracts::ids::SessionId;
+use term_contracts::intervention::{InterventionKind, InterventionReport};
 use term_storage::SessionRecord;
 
+use crate::governance_ledger::GovernanceLedger;
+use crate::sessions::JournalInner;
 use crate::state::DaemonState;
 
 /// 스윕 주기(1시간)와 시작 지연(30초 — 시작 직후 다른 초기화와 경합하지
@@ -70,6 +73,7 @@ const HEADROOM_REMIND_EVERY: Duration = Duration::from_secs(60 * 60);
 pub fn run(state: Arc<DaemonState>) {
     // 종료 신호 수신기는 루프 밖에서 한 번만 만든다(재시작마다 새로 만든다).
     let shutdown = state.shutdown.subscribe();
+    let mut notices = FailureNotices::default();
     std::thread::sleep(INITIAL_DELAY);
     while !*shutdown.borrow() {
         sweep(&state);
@@ -89,11 +93,21 @@ pub fn run(state: Arc<DaemonState>) {
                 PRESSURE_CHECK
             };
             if second.is_multiple_of(every.as_secs()) && second < TICK.as_secs() {
-                pressure_stuck = !relieve_space_pressure(&state);
-                relieve_disk_headroom(&state);
+                pressure_stuck = !check(&state, &mut notices);
             }
         }
     }
+}
+
+/// 스윕 사이의 정기 점검 — 루프가 [`PRESSURE_CHECK`](풀리지 않으면
+/// [`PRESSURE_STUCK_RECHECK`])마다 돌리는 몸통 그대로. 공간 압력을 풀었는가를
+/// 돌려준다(못 풀었으면 루프가 재확인 간격을 바꾼다).
+pub(crate) fn check(state: &Arc<DaemonState>, notices: &mut FailureNotices) -> bool {
+    let relieved = relieve_space_pressure(state);
+    relieve_disk_headroom(state);
+    report_journal_failures(state, &mut notices.journal);
+    report_ledger_failure(state, &mut notices.ledger);
+    relieved
 }
 
 /// 한 번의 정리 사이클. 개별 항목 실패는 건너뛰고 계속한다 — retention는
@@ -238,6 +252,232 @@ pub(crate) fn relieve_disk_headroom(state: &Arc<DaemonState>) {
     }
     sweep(state);
     prune_orchestration(state);
+}
+
+/// 저장 실패 알림의 회차 상태. 디스크가 가득 차면 열린 터미널마다 flush가 함께
+/// 실패한다. 저마다 알리면 같은 알림이 열린 터미널 수만큼 쌓이므로 회차마다 한 번만
+/// 알린다.
+#[derive(Default)]
+pub(crate) struct FailureNotice {
+    /// 이 회차에 이미 알렸다.
+    reported: bool,
+}
+
+impl FailureNotice {
+    /// 이번 점검에서 알릴지 정한다. `failing`은 실패 중인 세션이 하나라도 있는가,
+    /// `fresh`는 이번에 처음 실패한 세션이(알림 후보가) 있는가.
+    fn decide(&mut self, failing: bool, fresh: bool) -> bool {
+        if !failing {
+            // 아무도 실패하고 있지 않다 — 회차가 끝났다. 다음 실패는 다시 알린다.
+            self.reported = false;
+            return false;
+        }
+        if !fresh || self.reported {
+            return false;
+        }
+        self.reported = true;
+        true
+    }
+}
+
+/// 유지보수 루프 하나(데몬 하나)가 들고 있는 회차 상태 — 저널과 감사 원장은 따로
+/// 센다(원장은 가드가 움직일 때만 쓰여서 함께 실패하지 않을 수 있다). 루프의 소유로
+/// 두었으므로 시험은 저마다 자기 상태로 돌린다.
+#[derive(Default)]
+pub(crate) struct FailureNotices {
+    journal: FailureNotice,
+    ledger: FailureNotice,
+}
+
+/// 저널 flush가 실패하고 있는 세션을 사용자에게 알린다 — `intervention.reported`
+/// (계약 그대로, 종류는 Notification). 그동안 앱이 다시 시작되면 최근 출력이 기록에서
+/// 빠지는데, 지금까지는 로그만 남겼다. 디스크 실패 회차마다 한 번만(열린 터미널이
+/// 여럿이고 실패가 이어져도 쌓지 않는다). 잠금은 겹치게 잡지 않는다 — 세션 표에서
+/// 저널 핸들을 복사한 뒤 저널을 잡는다(`flush_now`의 대화형 경로와 같은 순서).
+/// 감사 원장(가드·완화가 걸어 둔 자원 조작의 기록)의 쓰기가 실패하고 있으면 같은
+/// 경로로 알린다 — 회차마다 한 번. 그동안 앱이 비정상 종료되면 마지막 조작이 다음
+/// 시작 때 풀리지 않을 수 있다.
+pub(crate) fn report_ledger_failure(state: &Arc<DaemonState>, notice: &mut FailureNotice) {
+    let Some(reason) = ledger_failure_to_report(&state.governance_ledger, notice) else {
+        return;
+    };
+    let report = storage_failure_report(StorageFailure::Ledger, None, &reason, unix_time_ms());
+    post_failure_report(state, report, StorageFailure::Ledger, &reason);
+}
+
+/// 이번 점검에서 알릴 감사 원장의 쓰기 실패 사유 — 없으면 None.
+pub(crate) fn ledger_failure_to_report(
+    ledger: &GovernanceLedger,
+    notice: &mut FailureNotice,
+) -> Option<String> {
+    let failing = ledger.is_write_failing();
+    let fresh = ledger.take_unreported_write_failure();
+    if notice.decide(failing, fresh.is_some()) {
+        fresh
+    } else {
+        None
+    }
+}
+
+/// 알림 링에 넣고 접속한 화면에 브로드캐스트한다(`DaemonState::report_intervention`).
+fn post_failure_report(
+    state: &Arc<DaemonState>,
+    report: InterventionReport,
+    kind: StorageFailure,
+    reason: &str,
+) {
+    match state.report_intervention(report) {
+        Ok(Some(_)) => tracing::info!(
+            failure = kind.notification_type(),
+            reason = %reason,
+            "storage failure reported to the UI"
+        ),
+        // 같은 id가 이미 알림 링에 있다 — 중복으로 묵살된 것뿐이다.
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "storage failure report was rejected"),
+    }
+}
+
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn report_journal_failures(state: &Arc<DaemonState>, notice: &mut FailureNotice) {
+    let journals: Vec<(SessionId, Arc<Mutex<JournalInner>>)> = {
+        let sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions
+            .iter()
+            .filter_map(|(id, entry)| {
+                entry
+                    .journal_inner
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .map(|inner| (id.clone(), inner))
+            })
+            .collect()
+    };
+    let Some((session_id, reason)) = journal_failure_to_report(&journals, notice) else {
+        return;
+    };
+    let report = storage_failure_report(
+        StorageFailure::Journal,
+        Some(&session_id),
+        &reason,
+        unix_time_ms(),
+    );
+    post_failure_report(state, report, StorageFailure::Journal, &reason);
+}
+
+/// 이번 점검에서 알릴 실패 하나 — 처음 실패한 세션과 그 사유. 없으면 None.
+/// 알림 후보는 모두 거둔다: 첫 번째 것만 알리고 같은 회차의 다른 세션 것은 버린다.
+pub(crate) fn journal_failure_to_report(
+    journals: &[(SessionId, Arc<Mutex<JournalInner>>)],
+    notice: &mut FailureNotice,
+) -> Option<(SessionId, String)> {
+    let mut any_failing = false;
+    let mut first_fresh: Option<(SessionId, String)> = None;
+    for (session_id, inner) in journals {
+        let (failing, fresh) = {
+            let mut inner = inner.lock().unwrap_or_else(|p| p.into_inner());
+            let failing = inner.is_flush_failing();
+            let fresh = inner.take_unreported_flush_failure();
+            (failing, fresh)
+        };
+        any_failing |= failing;
+        if first_fresh.is_none() {
+            if let Some(reason) = fresh {
+                first_fresh = Some((session_id.clone(), reason));
+            }
+        }
+    }
+    if notice.decide(any_failing, first_fresh.is_some()) {
+        first_fresh
+    } else {
+        None
+    }
+}
+
+/// 저장 실패의 종류. 둘 다 같은 경로(`intervention.reported`, 종류 Notification)로
+/// 가고 화면은 `notification_type`으로 가른다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StorageFailure {
+    /// 터미널 기록(저널)의 flush — 처음 실패한 세션 하나에 연결한다.
+    Journal,
+    /// 자원 조작의 감사 원장 쓰기 — 세션이 없다.
+    Ledger,
+}
+
+impl StorageFailure {
+    /// 알림 id의 머리 — 회차마다 시각을 붙여 구분한다(알림 링은 같은 id를 묵살한다).
+    fn id_prefix(self) -> &'static str {
+        match self {
+            Self::Journal => "journal-flush-failed",
+            Self::Ledger => "ledger-write-failed",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Journal => "Terminal history is not being saved",
+            Self::Ledger => "The resource ledger is not being saved",
+        }
+    }
+
+    fn notification_type(self) -> &'static str {
+        match self {
+            Self::Journal => "journal_flush_failed",
+            Self::Ledger => "ledger_write_failed",
+        }
+    }
+}
+
+/// 저장 실패 알림 한 건. 문구는 받는 화면이 언어별로 다시 쓴다(`notification_type`으로
+/// 가른다) — 여기 있는 영어는 그렇게 못 하는 옛 화면과 로그용이다.
+pub(crate) fn storage_failure_report(
+    kind: StorageFailure,
+    session_id: Option<&SessionId>,
+    reason: &str,
+    now_ms: u64,
+) -> InterventionReport {
+    // 회차마다 다른 id — 알림 링은 같은 id를 중복으로 묵살한다.
+    let report_id = match session_id {
+        Some(session_id) => {
+            format!("{}:{}:{now_ms}", kind.id_prefix(), session_id.as_str())
+        }
+        None => format!("{}:{now_ms}", kind.id_prefix()),
+    };
+    InterventionReport {
+        report_id,
+        kind: InterventionKind::Notification,
+        title: kind.title().to_string(),
+        // 사유만 싣는다(예: `disk full while writing journal …`) — 설명은 받는 화면이
+        // 언어별로 붙인다. 옛 화면은 제목과 사유만 보여도 뜻이 통한다.
+        detail: Some(bound_detail(reason)),
+        session_hint: None,
+        notification_type: Some(kind.notification_type().to_string()),
+        source: "iyagi-termd".to_string(),
+        pty_session_id: session_id.map(|session_id| session_id.to_string()),
+        workload_id: None,
+        ancestor_pids: Vec::new(),
+    }
+}
+
+/// 알림 본문 한도(`InterventionReport::validate`의 2000바이트) 안에서 char 경계로
+/// 자른다 — 거절당한 알림은 아무에게도 보이지 않는다.
+fn bound_detail(text: &str) -> String {
+    const MAX: usize = 1900;
+    if text.len() <= MAX {
+        return text.to_string();
+    }
+    let mut end = MAX;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 /// 디스크 여유 경고의 상태 기계. 확인(매분, 저널 열기 실패 때)마다 바닥
@@ -917,5 +1157,149 @@ mod tests {
             })
             .collect();
         assert_eq!(order, ["orphan", old.id.as_str(), new.id.as_str()]);
+    }
+}
+
+#[cfg(test)]
+mod storage_failure_report_tests {
+    use super::{ledger_failure_to_report, storage_failure_report, FailureNotice, StorageFailure};
+    use crate::governance_ledger::GovernanceLedger;
+    use term_contracts::ids::{ProcessIdentity, SessionId, WorkloadId};
+    use term_contracts::intervention::InterventionKind;
+
+    fn identity(pid: u32) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            start_token: format!("start-{pid}"),
+            boot_id: "boot".to_string(),
+        }
+    }
+
+    /// 디스크 가득 참 등으로 저널 쓰기가 실패 중인 세션은 사용자에게 알려야 한다.
+    /// 계약을 바꾸지 않고 기존 개입 알림 경로에 얹었으므로 그 검증을 통과해야 하고,
+    /// 회차마다 다른 id여야 한다(같으면 중복으로 묵살된다).
+    #[test]
+    fn journal_report_is_valid_and_unique_per_episode() {
+        let session = SessionId::generate();
+        let reason = "disk full while writing journal /Users/me/.local/share/Iyagi/x.mtj";
+        let first = storage_failure_report(StorageFailure::Journal, Some(&session), reason, 1_000);
+        let next = storage_failure_report(StorageFailure::Journal, Some(&session), reason, 61_000);
+        assert!(first.validate().is_ok());
+        assert_eq!(first.kind, InterventionKind::Notification);
+        assert_eq!(
+            first.notification_type.as_deref(),
+            Some("journal_flush_failed")
+        );
+        assert_eq!(first.pty_session_id.as_deref(), Some(session.as_str()));
+        assert!(first
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("disk full")));
+        assert_ne!(first.report_id, next.report_id);
+    }
+
+    /// 감사 원장 쓰기 실패 알림은 세션에 연결되지 않고 자기 종류로 찍힌다 — 저널
+    /// 알림과 id·종류가 섞이지 않는다.
+    #[test]
+    fn ledger_report_is_valid_and_distinct_from_the_journal_one() {
+        let first = storage_failure_report(StorageFailure::Ledger, None, "disk full", 1_000);
+        let next = storage_failure_report(StorageFailure::Ledger, None, "disk full", 61_000);
+        assert!(first.validate().is_ok());
+        assert_eq!(first.kind, InterventionKind::Notification);
+        assert_eq!(
+            first.notification_type.as_deref(),
+            Some("ledger_write_failed")
+        );
+        assert!(first.pty_session_id.is_none());
+        assert_ne!(first.report_id, next.report_id);
+        let journal = storage_failure_report(
+            StorageFailure::Journal,
+            Some(&SessionId::generate()),
+            "disk full",
+            1_000,
+        );
+        assert_eq!(
+            journal.notification_type.as_deref(),
+            Some("journal_flush_failed")
+        );
+        assert_ne!(journal.report_id, first.report_id);
+    }
+
+    /// 거절당한 알림은 아무에게도 보이지 않는다 — 긴 사유(경로 등)도 한도 안에
+    /// 들어가고, 여러 바이트로 이루어진 글자는 char 경계에서 자른다.
+    #[test]
+    fn a_long_reason_stays_inside_the_contract_limit() {
+        let report = storage_failure_report(
+            StorageFailure::Journal,
+            Some(&SessionId::generate()),
+            &"가".repeat(3_000),
+            2_000,
+        );
+        assert!(report.validate().is_ok(), "본문이 한도를 넘으면 거절된다");
+    }
+
+    /// 디스크가 가득 차면 열린 터미널마다 flush가 함께 실패한다 — 회차마다 한 번만
+    /// 알리고, 모두 회복하면 다음 실패를 다시 알린다.
+    #[test]
+    fn one_notice_per_failure_episode() {
+        let mut notice = FailureNotice::default();
+        assert!(!notice.decide(false, false), "실패가 없으면 알리지 않는다");
+        assert!(notice.decide(true, true), "회차의 첫 실패");
+        // 같은 회차에 다른 터미널이 실패해도, 실패가 이어져도 다시 알리지 않는다.
+        assert!(!notice.decide(true, true));
+        assert!(!notice.decide(true, false));
+        // 아직 실패 중이다 — 회차가 끝난 게 아니므로 그대로다.
+        assert!(!notice.decide(true, true));
+        assert!(!notice.decide(false, false), "모두 회복: 회차가 끝난다");
+        assert!(notice.decide(true, true), "새 회차는 다시 알린다");
+    }
+
+    /// 실제 원장 쓰기 실패가 저널과 같은 경로로 알림 한 건까지 이어지는지. 디스크를
+    /// 채우는 대신 임시 파일 자리에 디렉터리를 둬서 쓰기가 실제로 실패하게 한다.
+    #[test]
+    fn a_real_ledger_write_failure_reaches_one_valid_notice_per_episode() {
+        let mut notice = FailureNotice::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("governance-ledger.json");
+        let ledger = GovernanceLedger::new(path.clone());
+        let workload = WorkloadId::generate();
+        ledger.note_suspended(&workload, vec![identity(10)], None);
+        assert!(
+            ledger_failure_to_report(&ledger, &mut notice).is_none(),
+            "정상 쓰기"
+        );
+
+        let blocked = path.with_extension("json.tmp");
+        std::fs::create_dir(&blocked).expect("block the temp file");
+        ledger.note_suspended(&workload, vec![identity(11)], None);
+        assert!(ledger.is_write_failing());
+        let reason =
+            ledger_failure_to_report(&ledger, &mut notice).expect("첫 실패는 알림 건이 된다");
+        assert!(!reason.is_empty());
+        let notice_report = storage_failure_report(StorageFailure::Ledger, None, &reason, 1);
+        assert!(
+            notice_report.validate().is_ok(),
+            "화면에 가는 알림은 계약을 통과해야 한다"
+        );
+        assert_eq!(
+            notice_report.notification_type.as_deref(),
+            Some("ledger_write_failed")
+        );
+        // 실패가 이어져도 다시 알리지 않는다.
+        ledger.note_suspended(&workload, vec![identity(12)], None);
+        assert!(ledger_failure_to_report(&ledger, &mut notice).is_none());
+
+        // 쓰기가 도착하면 회차가 끝나고, 다음 실패는 다시 알린다.
+        std::fs::remove_dir(&blocked).expect("unblock");
+        ledger.note_resumed(&workload);
+        assert!(!ledger.is_write_failing());
+        assert!(ledger_failure_to_report(&ledger, &mut notice).is_none());
+        std::fs::create_dir(&blocked).expect("block again");
+        ledger.note_suspended(&workload, vec![identity(13)], None);
+        assert!(
+            ledger_failure_to_report(&ledger, &mut notice).is_some(),
+            "새 회차는 다시 알림 건이 된다"
+        );
+        std::fs::remove_dir(&blocked).expect("unblock");
     }
 }

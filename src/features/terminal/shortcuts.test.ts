@@ -409,3 +409,78 @@ describe("mapShortcut — 일시정지 모두 재개(resume-all)", () => {
     expect(shortcutHint("resume-all", "linux")).toBe("Ctrl+Shift+R");
   });
 });
+
+describe("mapShortcut — 분할 창 사이 이동(focus-pane-*)", () => {
+  const arrows = [
+    ["ArrowLeft", "focus-pane-left"],
+    ["ArrowRight", "focus-pane-right"],
+    ["ArrowUp", "focus-pane-up"],
+    ["ArrowDown", "focus-pane-down"],
+  ] as const;
+
+  it("darwin은 Cmd+화살표, windows/linux는 Ctrl+Shift+화살표", () => {
+    for (const [code, action] of arrows) {
+      expect(mapShortcut(keyEvent({ code, key: code, metaKey: true }), macCtx), code).toBe(action);
+      for (const ctx of [winCtx, linuxCtx]) {
+        expect(mapShortcut(keyEvent({ code, key: code, ctrlKey: true, shiftKey: true }), ctx), code).toBe(action);
+      }
+    }
+  });
+
+  it("맨 화살표·Shift+화살표·Alt+화살표·Ctrl+화살표(단어 이동)는 터미널 입력으로 남는다", () => {
+    for (const ctx of [macCtx, winCtx, linuxCtx]) {
+      for (const modifiers of [{}, { shiftKey: true }, { altKey: true }, { ctrlKey: true }]) {
+        expect(mapShortcut(keyEvent({ code: "ArrowLeft", key: "ArrowLeft", ...modifiers }), ctx), JSON.stringify(modifiers)).toBeNull();
+      }
+    }
+    // macOS의 Cmd+Shift+화살표, 다른 플랫폼의 Shift 없는 Ctrl+화살표(=단어 이동)도 그렇다.
+    expect(mapShortcut(keyEvent({ code: "ArrowUp", key: "ArrowUp", metaKey: true, shiftKey: true }), macCtx)).toBeNull();
+    expect(mapShortcut(keyEvent({ code: "ArrowUp", key: "ArrowUp", ctrlKey: true, metaKey: true }), macCtx)).toBeNull();
+    expect(mapShortcut(keyEvent({ code: "ArrowUp", key: "ArrowUp", metaKey: true }), winCtx)).toBeNull();
+  });
+
+  it("기본 조합이 다른 동작의 기본 조합과 겹치지 않고 터미널 예약 조합도 아니다", () => {
+    for (const platform of ["darwin", "windows", "linux"] as const) {
+      for (const [, action] of arrows) {
+        const binding = effectiveBinding(action, platform);
+        expect(binding, `${platform}:${action}`).not.toBeNull();
+        expect(isReservedForTerminal(binding!), platform).toBe(false);
+        expect(validateShortcutOverrides({ [action]: binding! }, platform), `${platform}:${action}`).toEqual([]);
+        for (const other of OVERRIDABLE_ACTIONS) {
+          if (other === action) continue;
+          expect(effectiveBinding(other, platform), `${platform}:${other}`).not.toEqual(binding);
+        }
+      }
+      // 네 방향을 한 번에 다시 지정해도 서로 겹치지 않는다.
+      expect(validateShortcutOverrides(Object.fromEntries(arrows.map(([, action]) => [action, effectiveBinding(action, platform)])), platform)).toEqual([]);
+    }
+  });
+
+  it("다른 조합과 같은 가드를 받고(모달·IME·Alt·반복), 재정의·pass 대상이다", () => {
+    const mac = keyEvent({ code: "ArrowRight", key: "ArrowRight", metaKey: true });
+    expect(mapShortcut(mac, { ...macCtx, modalOpen: true })).toBeNull();
+    expect(mapShortcut(mac, { ...macCtx, imeComposing: true })).toBeNull();
+    expect(mapShortcut({ ...mac, altKey: true }, macCtx)).toBeNull();
+    // 누르고 있어도 창을 연달아 건너뛰지 않는다 — 탭 순환 등 다른 포커스 변경 계열과 같다.
+    expect(mapShortcut({ ...mac, repeat: true }, macCtx)).toBeNull();
+    expect(OVERRIDABLE_ACTIONS).toContain("focus-pane-right");
+    expect(mapShortcut(mac, { ...macCtx, overrides: { "focus-pane-right": "pass" } })).toBeNull();
+    // 다른 조합으로 옮기면 옛 조합은 터미널로 간다.
+    const moved = { "focus-pane-right": { code: "KeyL", ctrl: false, meta: true, shift: false } };
+    expect(mapShortcut(keyEvent({ code: "KeyL", key: "l", metaKey: true }), { ...macCtx, overrides: moved })).toBe("focus-pane-right");
+    expect(mapShortcut(mac, { ...macCtx, overrides: moved })).toBeNull();
+  });
+
+  it("다른 동작을 창 사이 이동 기본 조합에 주려 하면 충돌로 막는다", () => {
+    expect(
+      validateShortcutOverrides({ copy: { code: "ArrowLeft", ctrl: false, meta: true, shift: false } }, "darwin"),
+    ).toEqual([["copy", "conflicts-default:focus-pane-left"]]);
+  });
+
+  it("shortcutHint: darwin은 ⌘←, windows는 Ctrl+Shift+←", () => {
+    expect(shortcutHint("focus-pane-left", "darwin")).toBe("⌘←");
+    expect(shortcutHint("focus-pane-down", "darwin")).toBe("⌘↓");
+    expect(shortcutHint("focus-pane-left", "windows")).toBe("Ctrl+Shift+←");
+    expect(shortcutHint("focus-pane-up", "linux")).toBe("Ctrl+Shift+↑");
+  });
+});

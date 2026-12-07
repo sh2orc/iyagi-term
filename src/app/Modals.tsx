@@ -99,7 +99,7 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
         {modal.kind === "quit" ? <QuitDialog sessions={modal.sessions} /> : null}
         {modal.kind === "palette" ? <Palette /> : null}
         {modal.kind === "search" ? <SearchDialog /> : null}
-        {modal.kind === "handoff" ? <HandoffDialog key={modal.source.sessionId} source={modal.source} /> : null}
+        {modal.kind === "handoff" ? <HandoffDialog key={JSON.stringify([modal.source.sessionId, modal.automationRuleId])} source={modal.source} automationRuleId={modal.automationRuleId} /> : null}
         {modal.kind === "managed-run" ? <ManagedRunDialogFeature /> : null}
         {modal.kind === "shell-select" ? <ShellSelectModal platform={props.platform} /> : null}
         {modal.kind === "agent-sessions" ? <AgentSessionsDialog /> : null}

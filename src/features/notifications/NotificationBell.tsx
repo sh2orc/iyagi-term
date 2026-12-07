@@ -84,7 +84,7 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
       props.onClose();
       return;
     }
-    focusSession(item.sessionId);
+    focusSession(item);
   };
 
   const sessionPane = (sessionId: string | null) =>
@@ -92,10 +92,17 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
       ? undefined
       : Object.values(useWorkbenchStore.getState().panes).find((p) => p.sessionId === sessionId);
 
-  const focusSession = (sessionId: string | null): void => {
+  const focusSession = (item: NotificationItem): void => {
     const state = useWorkbenchStore.getState();
-    const pane = sessionPane(sessionId);
-    if (!pane) return;
+    const pane = sessionPane(item.sessionId);
+    if (!pane) {
+      // 세션이 없는 알림은 애초에 갈 터미널이 없다 — 상세 내용은 자리에서 읽는다.
+      if (item.sessionId === null) return;
+      // 그 터미널은 닫혀 있다 — 예전에는 아무 일도 없이 패널만 열린 채 남았다. 읽음으로 하고 사실을 알린다.
+      useNotificationStore.getState().acknowledge(item.id);
+      controller.toast(t("notifications.paneClosed"));
+      return;
+    }
     const tab = state.tabs.find((t) => t.kind === "terminal" && t.root && listLeaves(t.root).some((leaf) => leaf.id === pane.leafId));
     if (tab) setActiveTab(tab.id);
     focusPane(pane.leafId);

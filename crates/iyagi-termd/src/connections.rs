@@ -121,6 +121,69 @@ pub trait CredentialStore: Send + Sync {
     fn delete(&self, account: &str) -> io::Result<()>;
 }
 
+/// 자격 증명 저장소가 실패한 방식 — OS 진단 문구 대신 로그·클라이언트에 전하는 분류.
+/// 화면은 `reason_code`로 언어별 원인과 할 일을 고른다. 예전에는 어떤 실패든 "사용할 수
+/// 없음" 한 가지였고 OS 오류는 버려져서, 사용자도 로그도 원인을 알 수 없었다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialFailure {
+    /// 쓸 수 있는 저장소가 없다(플랫폼 저장소 없음·키체인 없음·읽기 전용).
+    Unavailable,
+    /// 잠겨 있거나 승인 창을 띄울 수 없어 사용자의 허락을 받지 못했다.
+    Locked,
+    /// 이 프로그램의 접근이나 사용자의 승인이 거절됐다(다른 프로그램이 만든 항목 포함).
+    Denied,
+    /// 저장소가 요청을 처리하지 못했다(그 밖의 실패).
+    Failed,
+    /// 그 항목이 저장소에 없다.
+    Missing,
+}
+
+impl CredentialFailure {
+    /// 클라이언트가 문구를 고르는 이름(RPC `details.reason_code`).
+    pub fn reason_code(self) -> &'static str {
+        match self {
+            Self::Unavailable => "credential_unavailable",
+            Self::Locked => "credential_locked",
+            Self::Denied => "credential_denied",
+            Self::Failed => "credential_failed",
+            Self::Missing => "credential_missing",
+        }
+    }
+}
+
+/// 자격 증명 저장소 오류의 내용 — 분류와 OS 상태 코드(macOS Security의 것, 있을 때만).
+/// 비밀도 OS 진단 문구도 들어 있지 않다. 같은 값이 로그와 클라이언트에 간다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CredentialError {
+    pub failure: CredentialFailure,
+    pub os_status: Option<i32>,
+}
+impl std::fmt::Display for CredentialError {
+    /// 정해진 영어 문장과 분류 이름·OS 상태 코드 — OS 진단 문구는 없다.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sentence = match self.failure {
+            CredentialFailure::Unavailable => "the OS credential store is unavailable",
+            CredentialFailure::Locked => {
+                "the OS credential store is locked or cannot ask for the user's approval"
+            }
+            CredentialFailure::Denied => "the OS credential store denied access to the credential",
+            CredentialFailure::Failed => "the OS credential store failed",
+            CredentialFailure::Missing => "the credential is missing from the OS credential store",
+        };
+        write!(f, "{sentence} ({}", self.failure.reason_code())?;
+        if let Some(status) = self.os_status {
+            write!(f, ", OS status {status}")?;
+        }
+        f.write_str(")")
+    }
+}
+impl std::error::Error for CredentialError {}
+
+/// `io::Error`가 자격 증명 저장소의 실패인가 — 그렇으면 분류와 OS 상태 코드.
+pub fn credential_failure(error: &io::Error) -> Option<CredentialError> {
+    error.get_ref()?.downcast_ref::<CredentialError>().copied()
+}
+
 pub struct OsCredentialStore {
     service: String,
 }
@@ -143,25 +206,25 @@ impl OsCredentialStore {
         })
     }
     fn entry(&self, account: &str) -> io::Result<keyring::v1::Entry> {
-        keyring::v1::Entry::new(&self.service, account).map_err(|_| unavailable())
+        keyring::v1::Entry::new(&self.service, account).map_err(|error| store_error("open", &error))
     }
 }
 impl CredentialStore for OsCredentialStore {
     fn put(&self, account: &str, value: &str) -> io::Result<()> {
         self.entry(account)?
             .set_password(value)
-            .map_err(|_| unavailable())
+            .map_err(|error| store_error("save", &error))
     }
     fn get(&self, account: &str) -> io::Result<Zeroizing<String>> {
         self.entry(account)?
             .get_password()
             .map(Zeroizing::new)
-            .map_err(|_| unavailable())
+            .map_err(|error| store_error("read", &error))
     }
     fn delete(&self, account: &str) -> io::Result<()> {
         match self.entry(account)?.delete_credential() {
             Ok(()) | Err(keyring::v1::Error::NoEntry) => Ok(()),
-            Err(_) => Err(unavailable()),
+            Err(error) => Err(store_error("delete", &error)),
         }
     }
 }
@@ -527,11 +590,76 @@ pub(crate) fn private_directory(path: &Path) -> io::Result<()> {
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
-fn unavailable() -> io::Error {
+/// 저장소 오류를 분류해 로그에 남기고, 정해진 형태(분류·OS 상태 코드)로 바꾼다. 로그는 여기
+/// 한 곳에 남긴다 — 저장·읽기·지우기를 부르는 쪽마다 적지 않는다. `error`는 `Display`로만
+/// 적는다: keyring 오류의 `{:?}`에는 읽어 온 키의 원본 바이트를 싣는 변형이 있다.
+fn store_error(operation: &str, error: &keyring::v1::Error) -> io::Error {
+    let (failure, kind, os_status) = classify(error);
+    tracing::warn!(
+        operation,
+        failure = failure.reason_code(),
+        kind,
+        os_status = ?os_status,
+        error = %error,
+        "OS credential store refused the request",
+    );
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "OS credential store is unavailable, locked, or the credential is missing",
+        CredentialError { failure, os_status },
     )
+}
+
+/// keyring 오류 → 분류·keyring 종류 이름·OS 상태 코드. 종류 이름은 정해진 것만 쓴다 —
+/// `other`는 원문 바이트나 저장소 형식 설명을 담은 변형이다.
+fn classify(error: &keyring::v1::Error) -> (CredentialFailure, &'static str, Option<i32>) {
+    use keyring::v1::Error as StoreError;
+    let (failure, kind) = match error {
+        StoreError::NoEntry => (CredentialFailure::Missing, "no_entry"),
+        StoreError::NoStorageAccess(_) => (CredentialFailure::Denied, "no_storage_access"),
+        StoreError::NoDefaultStore => (CredentialFailure::Unavailable, "no_default_store"),
+        StoreError::PlatformFailure(_) => (CredentialFailure::Failed, "platform_failure"),
+        StoreError::TooLong(..) => (CredentialFailure::Failed, "too_long"),
+        StoreError::Invalid(..) => (CredentialFailure::Failed, "invalid"),
+        StoreError::BadStoreFormat(_) => (CredentialFailure::Failed, "bad_store_format"),
+        StoreError::NotSupportedByStore(_) => (CredentialFailure::Unavailable, "not_supported"),
+        _ => (CredentialFailure::Failed, "other"),
+    };
+    let os_status = os_status(error);
+    (refine(failure, os_status), kind, os_status)
+}
+
+/// macOS Security의 상태 코드 — keyring의 macOS 저장소가 그대로 싣는다. 다른 플랫폼은 없다.
+#[cfg(target_os = "macos")]
+fn os_status(error: &keyring::v1::Error) -> Option<i32> {
+    Some(
+        std::error::Error::source(error)?
+            .downcast_ref::<security_framework::base::Error>()?
+            .code(),
+    )
+}
+#[cfg(not(target_os = "macos"))]
+fn os_status(_error: &keyring::v1::Error) -> Option<i32> {
+    None
+}
+
+/// macOS Security의 상태 코드로 분류를 가린다(Security.framework `SecBase.h`). keyring은
+/// "접근 규칙" 실패와 그 밖의 실패만 가르므로, 잠김·거절·키체인 없음은 코드로 알 수 있다.
+/// 모르는 코드는 keyring이 가른 대로 둔다.
+#[cfg(target_os = "macos")]
+fn refine(failure: CredentialFailure, os_status: Option<i32>) -> CredentialFailure {
+    match os_status {
+        // 키체인 없음·읽기 전용·기본 키체인 없음
+        Some(-25291 | -25292 | -25294 | -25295 | -25307) => CredentialFailure::Unavailable,
+        // 승인 창을 띄울 수 없음(잠김·백그라운드·닫힌 덮개의 유지보수 깨어남)
+        Some(-25308 | -25315 | -25320) => CredentialFailure::Locked,
+        // 사용자가 취소·거절, 소유자·접근 제어·쓰기 권한
+        Some(-61 | -128 | -25243 | -25244 | -25293) => CredentialFailure::Denied,
+        _ => failure,
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn refine(failure: CredentialFailure, _os_status: Option<i32>) -> CredentialFailure {
+    failure
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -603,5 +731,212 @@ pub fn run_cli(root: &Path, command: ConnectionCommand) -> i32 {
             eprintln!("connection: {error}");
             1
         }
+    }
+}
+
+/// 저장소 실패의 분류와 전달. 실제 키체인은 건드리지 않는다 — keyring 오류를 직접 만든다.
+/// 2026-12-07에 키 저장이 실패했을 때는 어떤 코드였는지 사용자도 로그도 알 수 없었다.
+#[cfg(test)]
+mod credential_failure_tests {
+    use super::*;
+    use keyring::v1::Error as StoreError;
+
+    /// 잡은 로그(이 스레드의 기본 구독자 — 다른 시험과 섞이지 않는다).
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    fn capture<T>(run: impl FnOnce() -> T) -> (T, String) {
+        let buffer = LogBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let output = tracing::subscriber::with_default(subscriber, run);
+        let text = buffer.0.lock().unwrap().clone();
+        (output, String::from_utf8(text).unwrap())
+    }
+
+    /// keyring의 macOS 저장소가 돌려주는 모양 그대로 — OS 상태 코드를 담은 실패.
+    #[cfg(target_os = "macos")]
+    fn refused(status: i32) -> StoreError {
+        use security_framework::base::Error;
+        // 저장소의 분배: 접근 규칙 코드는 NoStorageAccess, 그 밖은 PlatformFailure.
+        match status {
+            -61 | -25244 | -25291 | -25292 | -25294 | -25295 => {
+                StoreError::NoStorageAccess(Box::new(Error::from_code(status)))
+            }
+            other => StoreError::PlatformFailure(Box::new(Error::from_code(other))),
+        }
+    }
+
+    /// macOS Security의 상태 코드가 말하는 거절 방식대로 가른다.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_os_status_code_tells_how_the_keychain_refused() {
+        let locked = [-25308, -25315, -25320]; // 승인 창을 띄울 수 없음
+        let denied = [-128, -25293, -25244, -25243, -61]; // 사용자·소유자·권한의 거절
+        let unavailable = [-25291, -25292, -25294, -25295, -25307]; // 키체인 없음·읽기 전용
+        for status in locked {
+            assert_eq!(
+                classify(&refused(status)).0,
+                CredentialFailure::Locked,
+                "{status}"
+            );
+        }
+        for status in denied {
+            assert_eq!(
+                classify(&refused(status)).0,
+                CredentialFailure::Denied,
+                "{status}"
+            );
+        }
+        for status in unavailable {
+            assert_eq!(
+                classify(&refused(status)).0,
+                CredentialFailure::Unavailable,
+                "{status}"
+            );
+        }
+        // 모르는 코드는 keyring이 가른 대로(그 밖의 실패) — 짐작하여 거절이라고 하지 않는다.
+        assert_eq!(classify(&refused(-999)).0, CredentialFailure::Failed);
+        assert_eq!(
+            classify(&refused(-25300)),
+            (CredentialFailure::Failed, "platform_failure", Some(-25300))
+        );
+    }
+
+    /// OS 상태 코드가 없어도(다른 플랫폼·keyring 자체의 실패) keyring이 가른 대로 분류한다.
+    #[test]
+    fn the_keyring_kind_classifies_without_an_os_status() {
+        let denied = StoreError::NoStorageAccess(Box::new(io::Error::other("access rule")));
+        assert_eq!(
+            classify(&denied),
+            (CredentialFailure::Denied, "no_storage_access", None)
+        );
+        let platform = StoreError::PlatformFailure(Box::new(io::Error::other("hr")));
+        assert_eq!(
+            classify(&platform),
+            (CredentialFailure::Failed, "platform_failure", None)
+        );
+        assert_eq!(
+            classify(&StoreError::NoEntry),
+            (CredentialFailure::Missing, "no_entry", None)
+        );
+        assert_eq!(
+            classify(&StoreError::NoDefaultStore),
+            (CredentialFailure::Unavailable, "no_default_store", None)
+        );
+        assert_eq!(
+            classify(&StoreError::TooLong("password".into(), 1)),
+            (CredentialFailure::Failed, "too_long", None)
+        );
+        assert_eq!(
+            classify(&StoreError::Invalid("service".into(), "nul".into())),
+            (CredentialFailure::Failed, "invalid", None)
+        );
+        assert_eq!(
+            classify(&StoreError::BadStoreFormat("db".into())),
+            (CredentialFailure::Failed, "bad_store_format", None)
+        );
+        assert_eq!(
+            classify(&StoreError::NotSupportedByStore("no store".into())),
+            (CredentialFailure::Unavailable, "not_supported", None)
+        );
+        // 원문 바이트를 담는 변형 — 종류 이름은 정해진 `other`로만.
+        assert_eq!(classify(&StoreError::BadEncoding(vec![0xff])).1, "other");
+    }
+
+    /// 분류 이름은 계약이다 — 화면(`automation.ai.storeError.*`)이 이 이름으로 문구를 고른다.
+    #[test]
+    fn reason_codes_are_stable_names() {
+        assert_eq!(
+            CredentialFailure::Unavailable.reason_code(),
+            "credential_unavailable"
+        );
+        assert_eq!(CredentialFailure::Locked.reason_code(), "credential_locked");
+        assert_eq!(CredentialFailure::Denied.reason_code(), "credential_denied");
+        assert_eq!(CredentialFailure::Failed.reason_code(), "credential_failed");
+        assert_eq!(
+            CredentialFailure::Missing.reason_code(),
+            "credential_missing"
+        );
+    }
+
+    /// 저장소가 돌려주는 오류에는 분류와 OS 상태 코드만 있다 — OS 진단 문구도, 다른 내용도 없다.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_returned_error_carries_the_cause_and_no_os_text() {
+        let error = store_error("save", &refused(-25308));
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            credential_failure(&error),
+            Some(CredentialError {
+                failure: CredentialFailure::Locked,
+                os_status: Some(-25308)
+            })
+        );
+        assert_eq!(
+            error.to_string(),
+            "the OS credential store is locked or cannot ask for the user's approval (credential_locked, OS status -25308)"
+        );
+        // OS가 붙이는 설명("User interaction is not allowed.")은 클라이언트로 가지 않는다.
+        assert!(!error.to_string().to_lowercase().contains("interaction"));
+    }
+
+    /// 저장소가 아니라 다른 곳의 io 오류를 저장소 실패로 둔갑시키지 않는다.
+    #[test]
+    fn other_io_errors_are_not_store_failures() {
+        assert_eq!(credential_failure(&io::Error::other("missing")), None);
+        assert_eq!(
+            credential_failure(&invalid("unsupported connection metadata")),
+            None
+        );
+    }
+
+    /// 로그는 원인을 말하고 키의 원문 바이트는 적지 않는다 — keyring 오류를 `{:?}`로
+    /// 적으면 읽어 온 키 바이트가 그대로 나간다.
+    #[test]
+    fn the_log_names_the_cause_and_never_the_key_bytes() {
+        let secret = b"sk-live-raw-key-bytes".to_vec();
+        let (error, log) =
+            capture(|| store_error("read", &StoreError::BadEncoding(secret.clone())));
+        assert_eq!(
+            credential_failure(&error).map(|failure| failure.failure),
+            Some(CredentialFailure::Failed)
+        );
+        assert!(
+            log.contains("OS credential store refused the request"),
+            "{log}"
+        );
+        assert!(log.contains(r#"operation="read""#), "{log}");
+        assert!(log.contains(r#"failure="credential_failed""#), "{log}");
+        assert!(log.contains(r#"kind="other""#), "{log}");
+        assert!(!log.contains("raw-key"), "{log}");
+        let raw = String::from_utf8_lossy(&secret).into_owned();
+        assert!(!log.contains(&raw), "{log}");
+
+        // 분류를 싣지 않은 io 오류는 로그에만 적는다(writer.rs) — 여기서는 저장소가 아니므로 없다.
+        let (error, quiet) = capture(|| io::Error::other("not a store failure"));
+        assert!(credential_failure(&error).is_none());
+        assert!(quiet.is_empty(), "{quiet}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_log_carries_the_os_status_code() {
+        let (_, log) = capture(|| store_error("save", &refused(-25244)));
+        assert!(log.contains(r#"os_status=Some(-25244)"#), "{log}");
+        assert!(log.contains(r#"failure="credential_denied""#), "{log}");
+        assert!(log.contains(r#"operation="save""#), "{log}");
     }
 }

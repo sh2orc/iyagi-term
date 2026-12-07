@@ -1,0 +1,226 @@
+//! Bind a one-shot CLI handoff to one incarnation of an AI rule's target.
+use super::*;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Binding {
+    pub rule_id: AutomationId,
+    daemon_id: String,
+    generation: u64,
+}
+
+pub(crate) struct Intent {
+    pub goal: String,
+    pub writer_exhausted: bool,
+}
+
+impl Binding {
+    pub fn new(
+        state: &DaemonState,
+        id: AutomationId,
+        source: &SessionId,
+        agent: &str,
+    ) -> Result<Self, RpcError> {
+        let guard = engine();
+        let rt = guard
+            .as_ref()
+            .and_then(|e| e.rules.iter().find(|rt| rt.rule.rule_id == id))
+            .filter(|rt| {
+                rt.rule.status == AutomationStatus::Active && rt.rule.spec.writer.is_some()
+            })
+            .ok_or_else(|| invalid("AI automation rule is no longer active"))?;
+        let target = rt
+            .targets
+            .iter()
+            .find(|t| {
+                &t.session_id == source
+                    && t.phase != AutomationTargetPhase::Done
+                    && t.accepts_agent(&rt.rule.spec, Some(agent))
+            })
+            .ok_or_else(|| invalid("AI automation target changed"))?;
+        Ok(Self {
+            rule_id: id,
+            generation: target.generation,
+            daemon_id: state.daemon_id.clone(),
+        })
+    }
+
+    fn rule<'a>(&self, state: &DaemonState, engine: &'a mut Engine) -> Option<&'a mut RuleRt> {
+        if state.daemon_id != self.daemon_id {
+            return None;
+        }
+        engine
+            .rules
+            .iter_mut()
+            .find(|rt| rt.rule.rule_id == self.rule_id)
+    }
+
+    pub fn intent(
+        &self,
+        state: &DaemonState,
+        source: &SessionId,
+        claim: bool,
+    ) -> Result<Option<Intent>, RpcError> {
+        let mut guard = engine();
+        let rt = guard
+            .as_mut()
+            .and_then(|e| self.rule(state, e))
+            .ok_or_else(|| invalid("AI automation target changed"))?;
+        let (rule, t) = bound_target(rt, self.generation, source)
+            .ok_or_else(|| invalid("AI automation target changed"))?;
+        if rule.status == AutomationStatus::Ended
+            || rule.spec.end_at_ms.is_some_and(|end| end <= wall_now_ms())
+        {
+            return Err(invalid("AI automation target ended"));
+        }
+        if t.phase == AutomationTargetPhase::Done {
+            return Err(invalid("AI automation target ended"));
+        }
+        let writer_exhausted =
+            t.phase == AutomationTargetPhase::Paused && t.reason == Some(AI_QUOTA);
+        if rule.status == AutomationStatus::Paused
+            || t.in_flight
+            || t.handoff_claimed
+            || (t.phase == AutomationTargetPhase::Paused && !writer_exhausted)
+        {
+            return Ok(None);
+        }
+        let writer = rule
+            .spec
+            .writer
+            .as_ref()
+            .ok_or_else(|| invalid("AI automation writer changed"))?;
+        t.handoff_claimed = claim;
+        Ok(Some(Intent {
+            goal: writer.goal.clone(),
+            writer_exhausted,
+        }))
+    }
+
+    pub fn release(&self, state: &DaemonState, source: &SessionId) {
+        if let Some((_, t)) = engine()
+            .as_mut()
+            .and_then(|e| self.rule(state, e))
+            .and_then(|rt| bound_target(rt, self.generation, source))
+        {
+            t.handoff_claimed = false;
+        }
+    }
+
+    pub fn transfer(
+        &self,
+        state: &Arc<DaemonState>,
+        source: &SessionId,
+        dest: &SessionId,
+        agent: &str,
+    ) {
+        let mut out = Outbox::default();
+        {
+            let mut guard = engine();
+            let Some(engine) = guard.as_mut() else { return };
+            let Some(rt) = self.rule(state, engine) else {
+                return;
+            };
+            move_target(
+                rt,
+                self.generation,
+                source,
+                dest,
+                agent,
+                state.now_ms(),
+                &mut out,
+            );
+            engine.commit(&mut out);
+        }
+        out.flush(state);
+    }
+}
+
+fn bound_target<'a>(
+    rt: &'a mut RuleRt,
+    generation: u64,
+    source: &SessionId,
+) -> Option<(&'a mut AutomationRule, &'a mut TargetRt)> {
+    let target = rt
+        .targets
+        .iter_mut()
+        .chain(&mut rt.parked)
+        .find(|t| &t.session_id == source && t.generation == generation)?;
+    Some((&mut rt.rule, target))
+}
+
+pub(super) fn move_target(
+    rt: &mut RuleRt,
+    generation: u64,
+    source: &SessionId,
+    dest: &SessionId,
+    agent: &str,
+    now: u64,
+    out: &mut Outbox,
+) {
+    let Some((rule, old)) = bound_target(rt, generation, source) else {
+        return;
+    };
+    old.handoff_claimed = false;
+    if old.phase == AutomationTargetPhase::Done || rule.status == AutomationStatus::Ended {
+        return;
+    }
+    let mut next = TargetRt::attached(dest.clone(), now, &rule.spec.trigger);
+    next.handoff_agent = Some(agent.to_owned());
+    next.clock.resumed_at = Some(now);
+    next.fires = old.fires;
+    next.last_fired_wall = old.last_fired_wall;
+    next.ai_sent = std::mem::take(&mut old.ai_sent);
+    next.stalls = old.stalls;
+    next.tree_fingerprint = old.tree_fingerprint;
+    // The CLI has the goal and can work on its own. The writer still needs
+    // its connection restored before it can compose another instruction.
+    if old.phase == AutomationTargetPhase::Paused {
+        next.phase = old.phase;
+        next.paused_at = old.paused_at;
+        next.reason = old.reason;
+        next.detail = old.detail.clone();
+    }
+    old.finish("ai-transferred");
+    if let AutomationTarget::Sessions { session_ids } = &mut rule.spec.target {
+        if let Some(id) = session_ids.iter_mut().find(|id| *id == source) {
+            *id = dest.clone();
+        }
+    }
+    rule.updated_at_ms = wall_now_ms();
+    out.event(
+        rule,
+        AutomationChange::Updated,
+        Some(dest),
+        Some("ai-transferred"),
+        None,
+    );
+    out.persist.push(rule.clone());
+    let selected = matches!(rule.spec.target, AutomationTarget::Sessions { .. });
+    rt.targets
+        .retain(|t| &t.session_id != dest && (!selected || &t.session_id != source));
+    rt.parked
+        .retain(|t| &t.session_id != dest && (!selected || &t.session_id != source));
+    rt.targets.push(next);
+}
+
+pub(crate) fn input_clear(state: &DaemonState, session: &SessionId) -> bool {
+    watches()
+        .as_mut()
+        .and_then(|w| w.get_mut(session))
+        .is_some_and(|w| {
+            decide::guard(
+                &GuardFacts {
+                    user_input_at: w.last_user_input_ms,
+                    line_dirty: w.line_dirty,
+                    approval_requested: w.approval_requested_ms.is_some(),
+                    agent_busy: w.agent_status.as_deref().is_some_and(screen::agent_working),
+                    screen_block: w.screen_block(),
+                    last_fired: w.last_injected_ms,
+                    ..GuardFacts::default()
+                },
+                state.now_ms(),
+            )
+            .is_none()
+        })
+}

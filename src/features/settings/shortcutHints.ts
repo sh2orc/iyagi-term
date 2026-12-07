@@ -34,6 +34,10 @@ interface Combo {
 const DARWIN: readonly Combo[] = [
   { action: "split-row", code: "KeyD", keyLabel: "D" },
   { action: "split-column", code: "KeyD", keyLabel: "D", shift: true },
+  { action: "focus-pane-left", code: "ArrowLeft", keyLabel: "←" },
+  { action: "focus-pane-right", code: "ArrowRight", keyLabel: "→" },
+  { action: "focus-pane-up", code: "ArrowUp", keyLabel: "↑" },
+  { action: "focus-pane-down", code: "ArrowDown", keyLabel: "↓" },
   { action: "close-pane", code: "KeyW", keyLabel: "W" },
   { action: "next-tab", code: "BracketRight", keyLabel: "]", shift: true },
   { action: "prev-tab", code: "BracketLeft", keyLabel: "[", shift: true },
@@ -54,6 +58,10 @@ const DARWIN: readonly Combo[] = [
 const OTHER: readonly Combo[] = [
   { action: "split-row", code: "KeyD", keyLabel: "D", shift: true },
   { action: "split-column", code: "KeyE", keyLabel: "E", shift: true },
+  { action: "focus-pane-left", code: "ArrowLeft", keyLabel: "←", shift: true },
+  { action: "focus-pane-right", code: "ArrowRight", keyLabel: "→", shift: true },
+  { action: "focus-pane-up", code: "ArrowUp", keyLabel: "↑", shift: true },
+  { action: "focus-pane-down", code: "ArrowDown", keyLabel: "↓", shift: true },
   { action: "close-pane", code: "KeyW", keyLabel: "W", shift: true },
   { action: "next-tab", code: "PageDown", keyLabel: "PgDn" },
   { action: "prev-tab", code: "PageUp", keyLabel: "PgUp" },

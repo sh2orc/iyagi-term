@@ -21,6 +21,9 @@ import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 import { listLeaves } from "../terminal/splitTree";
+import { armHandoffs, chooseHandoff, planHandoffs, type HandoffController } from "./quickHandoff";
+import { handoffCandidates, handoffSource, supportsHandoffReservation, type HandoffCandidate, type HandoffSource } from "../terminal/handoff";
+import { useHandoffRules } from "../terminal/autoHandoff";
 import { agentDisplayName } from "../terminal/agentNames";
 import { abbreviateHome } from "../terminal/displayPath";
 import { useScheduleStore } from "../schedule/scheduleStore";
@@ -30,13 +33,18 @@ import {
   scheduleReasonText,
   scheduleStatusKey,
   toLocalInputValue,
+  type TFunc,
 } from "../schedule/scheduleText";
 import {
   AUTOMATION_AGENTS,
   AUTOMATION_LIMITS,
   aiConnectionError,
+  aiConnectionPauseReason,
   aiHost,
   automationReasonText,
+  credentialFailureText,
+  credentialStoreFailureOf,
+  credentialStoreFailureInMessage,
   changeKey,
   endTimeText,
   holdNeedsAttention,
@@ -155,6 +163,20 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** 키 저장·지우기 실패의 문구 — 저장소(키체인)가 거절했다면 원인과 할 일, 아니면 데몬 메시지 그대로. */
+function keyStoreErrorText(error: unknown, action: "save" | "clear", t: TFunc): string {
+  const failure = credentialStoreFailureOf(error);
+  return failure
+    ? credentialFailureText(action, failure, t)
+    : t("automation.error.request", { message: messageOf(error) });
+}
+
+/** 연결 확인·모델 목록의 실패 문구 — 키체인이 저장된 키 읽기를 거절했다면 원인과 할 일, 아니면 데몬 문구 그대로. */
+function resultFailureText(message: string | null | undefined, t: TFunc): string {
+  const failure = credentialStoreFailureInMessage(message);
+  return failure ? credentialFailureText("read", failure, t) : message ?? "";
+}
+
 type OnceOutcome =
   | { status: "scheduled"; label: string }
   | { status: "failed" | "unknown"; label: string; message: string };
@@ -190,7 +212,10 @@ function readyAi(result: AutomationAiConfigResult): AiConnectionState {
 const ruleErrorKey = (ruleId: string) => `rule:${ruleId}`;
 const onceErrorKey = (scheduleId: string) => `once:${scheduleId}`;
 
-export function AutomationPage({ client }: { client: AutomationPageClient | null }): JSX.Element {
+export function AutomationPage({ client, handoffController }: {
+  client: AutomationPageClient | null;
+  handoffController?: HandoffController;
+}): JSX.Element {
   const { t } = useI18n();
   const tabs = useWorkbenchStore((s) => s.tabs);
   const panes = useWorkbenchStore((s) => s.panes);
@@ -205,6 +230,12 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   const listUnknown = !loaded || (loadError !== null && rules.length === 0);
   const scheduleItems = useScheduleStore((s) => s.items);
   const live = useMemo(() => liveTerminals(tabs, panes), [tabs, panes]);
+  const handoffSources = useMemo(() => live.flatMap(terminal => {
+    const pane = panes[terminal.leafId];
+    if (pane?.phase !== "live" || !pane.agent || !supportsHandoffReservation(pane.agent.agent, pane.agent.session_source)) return [];
+    const source = handoffSource(pane);
+    return source?.pid != null ? [source] : [];
+  }), [live, panes]);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const formHeadingRef = useRef<HTMLHeadingElement>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -241,6 +272,10 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   useEffect(() => {
     useAutomationStore.setState({ draft: formHasDraft(form) ? form : null });
   }, [form]);
+  const formSources = useMemo(() => handoffSources.filter(source =>
+    (form.targetKind === "all" || form.sessionIds.includes(source.sessionId))
+    && (form.agentMode !== "only" || form.agents.includes(source.agent))),
+  [handoffSources, form.targetKind, form.sessionIds, form.agentMode, form.agents]);
   const update = useCallback((patch: Partial<AutomationFormState>) => {
     setForm((current) => ({ ...current, ...patch }));
     setError(null);
@@ -248,6 +283,8 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   }, []);
   const [ai, setAi] = useState<AiConnectionState>({ status: "idle", config: null });
   const wantsAi = form.textMode === "ai" && form.trigger !== "once";
+  // 멈춘 규칙 카드의 "AI 연결"로 왔다 — 연결을 읽은 뒤 바로 고치는 칸을 펼치고 키 칸에 초점을 둔다.
+  const [aiFix, setAiFix] = useState(false);
 
   // AI 연결은 "AI가 작성"을 고를 때 처음 읽는다(구 데몬은 모르는 메서드라고 답한다).
   useEffect(() => {
@@ -317,6 +354,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   }, [confirmDelete]);
 
   const labels = useMemo(() => terminalLabels(live), [live]);
+  const leafBySession = useMemo(() => new Map(live.map(p => [p.sessionId, p.leafId] as const)), [live]);
   const labelFor = useCallback(
     (sessionId: string): string => labels.get(sessionId) ?? t("automation.list.closedPane"),
     [labels, t],
@@ -329,6 +367,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
     setAdvancedOpen(false);
     setError(null);
     setOnceOutcomes(null);
+    setAiFix(false);
   }, [live]);
 
   const submit = useCallback(async () => {
@@ -403,8 +442,21 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
         // 멈춰 둔 규칙은 고쳐도 멈춘 채로 남는다 — 저장만으로는 다시 입력하지 않는다고 알린다.
         flashToast(t(saved.status === "paused" ? "automation.form.savedPaused" : "automation.form.saved"));
       } else {
-        await client.automationCreate({ spec });
-        flashToast(t("automation.form.created"));
+        const choice = spec.writer && form.handoffChoice;
+        const plan = choice && handoffController ? await planHandoffs(handoffController, formSources, choice, labelFor) : null;
+        const saved = await client.automationCreate({ spec });
+        if (plan && handoffController) {
+          try {
+            flashToast(await armHandoffs(handoffController, plan, saved.rule_id, labelFor));
+          } catch (err) {
+            // The rule exists. Retry reservations from its card without recreating it.
+            const message = messageOf(err);
+            setActionError({ key: ruleErrorKey(saved.rule_id), message });
+            flashToast(message);
+          }
+        } else {
+          flashToast(t("automation.form.created"));
+        }
       }
       resetForm();
       // 요청이 가는 동안 화면을 떠났으면 폼 효과가 초안을 지우지 못한다 — 여기서 지운다.
@@ -416,7 +468,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
       submitting.current = false;
       setBusy(false);
     }
-  }, [ai, client, form, labelFor, live, onceOutcomes, resetForm, t]);
+  }, [ai, client, form, handoffController, formSources, labelFor, live, onceOutcomes, resetForm, t]);
 
   const run = useCallback(
     async (key: string, work: (c: AutomationPageClient) => Promise<unknown>) => {
@@ -459,13 +511,15 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   );
 
   const openRuleForm = useCallback(
-    (rule: AutomationRule, mode: "edit" | "copy") => {
+    (rule: AutomationRule, mode: "edit" | "copy", fixConnection = false) => {
       const draft = formFromRule(rule, live, Date.now());
       setForm(mode === "copy" ? { ...draft, editingRuleId: null } : draft);
       setOnceOutcomes(null);
       setAdvancedOpen(true);
       setError(null);
-      requestAnimationFrame(() => formHeadingRef.current?.focus());
+      setAiFix(fixConnection);
+      // "AI 연결"이면 초점은 연결 상자가 키 칸에 둔다(칸이 펼쳐진 뒤) — 제목이 그 뒤에 빼앗지 않게.
+      if (!fixConnection) requestAnimationFrame(() => formHeadingRef.current?.focus());
     },
     [live],
   );
@@ -753,11 +807,17 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                   {t(ai.status === "ready" && !ai.supportsContinuous
                     ? "automation.form.continuous.unsupported" : "automation.form.continuous.hint")}
                 </small>
+                {!editing && handoffController && <HandoffPicker
+                  value={form.handoffChoice} sources={formSources} busy={busy}
+                  onChange={handoffChoice => update({ handoffChoice })}
+                />}
                 <AiConnectionPanel
                   client={client}
                   state={ai}
                   onRetry={() => setAi({ status: "idle", config: null })}
                   onConfig={(result) => setAi(readyAi(result))}
+                  autoEdit={aiFix}
+                  onAutoEdit={() => setAiFix(false)}
                 />
               </>
             ) : !isOnce && form.textMode === "steps" ? (
@@ -1052,6 +1112,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
             <ul className="automation-rules">
               {rules.map((rule) => (
                 <RuleCard
+                  leafBySession={leafBySession}
                   key={rule.rule_id}
                   rule={rule}
                   now={now}
@@ -1074,6 +1135,14 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                   labelFor={labelFor}
                   onPause={() => void run(ruleErrorKey(rule.rule_id), (c) => c.automationUpdate({ rule_id: rule.rule_id, action: "pause" }))}
                   onResume={() => void run(ruleErrorKey(rule.rule_id), (c) => c.automationUpdate({ rule_id: rule.rule_id, action: "resume" }))}
+                  onQuickHandoff={handoffController && rule.status === "active" && rule.spec.writer ? () =>
+                    void run(ruleErrorKey(rule.rule_id), async () => {
+                      const sources = handoffSources.filter(source => rule.targets.some(target =>
+                        target.session_id === source.sessionId && target.phase !== "done")
+                        && (rule.spec.target.kind === "all" || !rule.spec.agents?.length || rule.spec.agents.includes(source.agent)));
+                      const plan = await planHandoffs(handoffController, sources, "auto", labelFor, rule.rule_id);
+                      flashToast(await armHandoffs(handoffController, plan, rule.rule_id, labelFor));
+                    }) : undefined}
                   onFireNow={() =>
                     void run(ruleErrorKey(rule.rule_id), async (c) => {
                       await c.automationUpdate({ rule_id: rule.rule_id, action: "fire_now" });
@@ -1081,6 +1150,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                     })
                   }
                   onOpenForm={busy ? undefined : (mode) => openRuleForm(rule, mode)}
+                  onFixConnection={busy ? undefined : () => openRuleForm(rule, "edit", true)}
                   onDelete={() => onDelete(rule)}
                 />
               ))}
@@ -1171,6 +1241,9 @@ function AiConnectionPanel(props: {
   state: AiConnectionState;
   onRetry: () => void;
   onConfig: (result: AutomationAiConfigResult) => void;
+  /** 멈춘 규칙 카드의 "AI 연결"로 왔다 — 저장된 연결을 읽은 뒤 고치는 칸을 펼치고 키 칸에 초점을 둔다. */
+  autoEdit?: boolean;
+  onAutoEdit?: () => void;
 }): JSX.Element {
   const { t } = useI18n();
   const { client, state } = props;
@@ -1183,6 +1256,9 @@ function AiConnectionPanel(props: {
   const [busy, setBusy] = useState<"save" | "test" | "clear" | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  /** "AI 연결" 단추가 초점을 둘 주소·키 칸. */
+  const urlFieldRef = useRef<HTMLInputElement>(null);
+  const keyFieldRef = useRef<HTMLInputElement>(null);
   const [models, setModels] = useState<ModelListState>({ status: "idle" });
   const [manualModel, setManualModel] = useState(false);
   /** 마지막으로 부른 (주소·키) — 같은 값으로 다시 부르지 않고, 늦게 온 옛 답은 버린다. */
@@ -1251,7 +1327,7 @@ function AiConnectionPanel(props: {
         setManualModel(false);
         setModel((current) => (current.trim() === "" && result.models.length === 1 ? result.models[0] : current));
       } else {
-        setModels({ status: "fail", message: result.message ?? "" });
+        setModels({ status: "fail", message: resultFailureText(result.message, t) });
       }
     } catch (err) {
       if (modelsRequest.current !== request) return;
@@ -1278,6 +1354,20 @@ function AiConnectionPanel(props: {
     if (config) void loadModels(config.base_url, "", false);
   };
 
+  // 멈춘 규칙 카드의 "AI 연결"로 왔다: 연결을 읽은 뒤 저장된 연결을 고치는 칸으로 바로 간다 —
+  // "AI가 작성"을 다시 누르고 "변경"을 찾지 않아도 키를 고칠 수 있게.
+  useEffect(() => {
+    if (!props.autoEdit || state.status !== "ready") return;
+    if (config !== null && !editing) startEdit();
+    // autoEdit·연결 상태가 바뀔 때만 본다 — 칸이 바뀐다고 다시 펼치지 않는다.
+  }, [props.autoEdit, state.status]);
+  // 초점은 칸이 그려진 뒤에(저장된 연결이면 펼친 다음 그린다) — 키 칸에 둔다.
+  useEffect(() => {
+    if (!props.autoEdit || !showForm) return;
+    (config === null ? urlFieldRef : keyFieldRef).current?.focus();
+    props.onAutoEdit?.();
+  }, [props.autoEdit, showForm]);
+
   const runTest = async () => {
     if (!client) return;
     setBusy("test");
@@ -1288,7 +1378,7 @@ function AiConnectionPanel(props: {
       setNote(
         result.ok
           ? { ok: true, text: t("automation.ai.test.ok", { reply: result.message ?? "", seconds }) }
-          : { ok: false, text: t("automation.ai.test.failed", { message: result.message ?? "" }) },
+          : { ok: false, text: t("automation.ai.test.failed", { message: resultFailureText(result.message, t) }) },
       );
     } catch (err) {
       setNote({ ok: false, text: t("automation.ai.test.failed", { message: messageOf(err) }) });
@@ -1320,7 +1410,7 @@ function AiConnectionPanel(props: {
       setEditing(false);
       setApiKey("");
     } catch (err) {
-      setNote({ ok: false, text: t("automation.error.request", { message: messageOf(err) }) });
+      setNote({ ok: false, text: keyStoreErrorText(err, "save", t) });
       setBusy(null);
       return;
     }
@@ -1341,7 +1431,7 @@ function AiConnectionPanel(props: {
       props.onConfig(await client.automationAiClear());
       setEditing(false);
     } catch (err) {
-      setNote({ ok: false, text: t("automation.error.request", { message: messageOf(err) }) });
+      setNote({ ok: false, text: keyStoreErrorText(err, "clear", t) });
     } finally {
       setBusy(null);
     }
@@ -1397,6 +1487,7 @@ function AiConnectionPanel(props: {
               </label>
               <input
                 id="automation-ai-url"
+                ref={urlFieldRef}
                 value={baseUrl}
                 maxLength={AUTOMATION_LIMITS.AI_URL_MAX_BYTES}
                 placeholder={t("automation.ai.url.placeholder")}
@@ -1426,6 +1517,7 @@ function AiConnectionPanel(props: {
               </label>
               <input
                 id="automation-ai-key"
+                ref={keyFieldRef}
                 type="password"
                 value={apiKey}
                 maxLength={AUTOMATION_LIMITS.AI_KEY_MAX_BYTES}
@@ -1654,7 +1746,49 @@ function TerminalPicker(props: {
   );
 }
 
+function HandoffPicker({ value, sources, busy, onChange }: {
+  value: AutomationFormState["handoffChoice"];
+  sources: HandoffSource[];
+  busy: boolean;
+  onChange: (choice: AutomationFormState["handoffChoice"]) => void;
+}): JSX.Element {
+  const { t } = useI18n();
+  const [choices, setChoices] = useState<HandoffCandidate[] | null>(null);
+  const [opened, setOpened] = useState(Boolean(value));
+  // The list is a preview. Saving rechecks availability before creating the rule.
+  useEffect(() => {
+    if (!opened) return;
+    let active = true;
+    handoffCandidates(null).then(rows => { if (active) setChoices(rows); })
+      .catch(() => { if (active) setChoices(null); });
+    return () => { active = false; };
+  }, [opened]);
+  const preview = new Set<string>();
+  if (value && choices) {
+    for (const source of sources) {
+      const target = chooseHandoff(choices, source, value);
+      const name = !target ? t("automation.handoff.noneAvailable")
+        : target.provider === "zai" ? "Claude Code · Z.ai" : agentDisplayName(target.kind);
+      preview.add(`${agentDisplayName(source.agent)} → ${name}`);
+    }
+  }
+  return <>
+    <label className="automation-label" htmlFor="automation-handoff">{t("automation.handoff.onLimit")}</label>
+    <select id="automation-handoff" value={value} disabled={busy} onFocus={() => setOpened(true)}
+      onChange={event => { setOpened(true); onChange(event.target.value as AutomationFormState["handoffChoice"]); }}>
+      <option value="">{t("automation.handoff.off")}</option>
+      <option value="auto">{t("automation.handoff.auto")}</option>
+      {AUTOMATION_AGENTS.filter(agent => agent === value || !choices || choices.some(c => c.kind === agent))
+        .map(agent => <option key={agent} value={agent}>{agentDisplayName(agent)}</option>)}
+    </select>
+    {value && <small className="automation-hint" role="status">
+      {sources.length ? [t("automation.handoff.scope"), ...preview].join(" · ") : t("automation.handoff.noSources")}
+    </small>}
+  </>;
+}
+
 function RuleCard(props: {
+  leafBySession: ReadonlyMap<string, string>;
   rule: AutomationRule;
   now: number;
   editing: boolean;
@@ -1669,7 +1803,10 @@ function RuleCard(props: {
   onPause: () => void;
   onResume: () => void;
   onFireNow: () => void;
+  onQuickHandoff?: () => void;
   onOpenForm?: (mode: "edit" | "copy") => void;
+  /** AI가 키·요청을 받지 않아 멈춘 규칙 — 연결을 고치는 칸으로 바로 간다. */
+  onFixConnection?: () => void;
   onDelete: () => void;
 }): JSX.Element {
   const { t } = useI18n();
@@ -1699,6 +1836,11 @@ function RuleCard(props: {
     spec.stall_limit != null ? t("automation.list.stallLimit", { n: spec.stall_limit }) : null,
     spec.end_at_ms != null ? t("automation.list.endAt", { time: endTimeText(spec.end_at_ms, props.now) }) : null,
   ].filter((part): part is string => part !== null);
+  // AI API가 키·요청을 받지 않아 멈춘 터미널 — 연결을 고치면(저장하면) 저절로 다시 돈다. 끝난 규칙은
+  // 연결을 고쳐도 다시 돌지 않으므로(편집으로 다시 만들어야 한다) 단추를 내지 않는다.
+  const aiConnectionBlocked = rule.status !== "ended" && rule.targets.some(
+    (state) => aiConnectionPauseReason(state) !== null,
+  );
   return (
     <li className={`automation-rule status-${rule.status}${props.editing ? " editing" : ""}`}>
       <div className="automation-rule-head">
@@ -1707,6 +1849,14 @@ function RuleCard(props: {
           {ruleTitle(spec, t)}
         </strong>
         <div className="automation-rule-actions">
+          {props.onQuickHandoff && <button type="button" disabled={props.busy} onClick={props.onQuickHandoff}>
+            {t("automation.handoff.quick")}
+          </button>}
+          {aiConnectionBlocked && props.onFixConnection ? (
+            <button type="button" title={t("automation.list.fixConnectionHint")} onClick={props.onFixConnection}>
+              {t("automation.list.fixConnection")}
+            </button>
+          ) : null}
           {rule.status === "active" ? (
             <button
               type="button"
@@ -1783,6 +1933,8 @@ function RuleCard(props: {
               state={state}
               now={props.now}
               paused={rule.status === "paused"}
+              leafId={props.leafBySession.get(state.session_id)}
+              handoffRuleId={spec.writer && rule.status === "active" && state.phase !== "done" ? rule.rule_id : undefined}
               steps={spec.steps?.length ?? null}
               label={props.labelFor(state.session_id)}
             />
@@ -1866,6 +2018,8 @@ function StepsEditor(props: { steps: readonly string[]; onChange: (steps: string
 }
 
 function TargetRow(props: {
+  leafId?: string;
+  handoffRuleId?: string;
   state: AutomationTargetState;
   now: number;
   paused: boolean;
@@ -1875,6 +2029,9 @@ function TargetRow(props: {
 }): JSX.Element {
   const { t } = useI18n();
   const { state } = props;
+  const pane = useWorkbenchStore(s => props.handoffRuleId && props.leafId ? s.panes[props.leafId] : undefined);
+  const reservation = useHandoffRules(s => s.rules[state.session_id]);
+  const source = pane?.phase === "live" && pane.sessionId === state.session_id ? handoffSource(pane) : null;
   const reason = automationReasonText(state.reason_code, t);
   const attention = state.phase === "held" && holdNeedsAttention(state.reason_code);
   // 규칙을 멈춰 두면 대상 단계는 그대로지만 보내지 않는다 — 다음 차례를 보이지 않는다.
@@ -1911,6 +2068,10 @@ function TargetRow(props: {
       </span>
       {next ? <span className="automation-target-when">{next}</span> : null}
       {last ? <span className="automation-target-when">{last}</span> : null}
+      {source && props.handoffRuleId && <button type="button" onClick={() =>
+        useWorkbenchStore.getState().openModal({ kind: "handoff", source, automationRuleId: props.handoffRuleId })}>
+        {reservation ? t("automation.handoff.reserved", { name: reservation.provider }) : t("automation.handoff.choose")}
+      </button>}
     </li>
   );
 }

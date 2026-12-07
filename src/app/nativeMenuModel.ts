@@ -60,6 +60,10 @@ export const NATIVE_MENU_COMMANDS = [
   "zoom-reset",
   "split-row",
   "split-column",
+  "focus-pane-left",
+  "focus-pane-right",
+  "focus-pane-up",
+  "focus-pane-down",
   "broadcast",
   "detach-pane",
   "move-pane",
@@ -388,6 +392,8 @@ export function buildNativeMenu(s: NativeMenuSnapshot): NativeMenuSubmenuSpec[] 
   // 새 창은 보고 있는 terminal 탭에 창이 있으면 초점 pane 옆으로(탭 상한 전까지), 창이 없거나 mission 계열
   // 탭이면 새 터미널로 시작한다(splitFocused·newTerminal).
   const canSplit = tab !== null && tab.kind === "terminal" && tab.hasPanes ? pane !== null && tab.canAddPane : true;
+  // 창 사이 이동은 분할이 있을 때만 뜻이 있다.
+  const canMoveFocus = pane !== null && tab !== null && tab.paneCount > 1;
   const clearable = pane !== null && pane.phase !== "starting" && pane.phase !== "replaying";
   const shellsReady = s.shells.length > 0 && !s.modalOpen;
 
@@ -506,6 +512,11 @@ export function buildNativeMenu(s: NativeMenuSnapshot): NativeMenuSubmenuSpec[] 
     submenu("iyagi-menu-terminal", text("terminal"), [
       command("split-row", "splitRow", { shortcut: "split-row", enabled: canSplit }),
       command("split-column", "splitColumn", { shortcut: "split-column", enabled: canSplit }),
+      // 화살표 조합은 메뉴 막대가 단 항목으로 등록하지 않는다(menuAccelerator) — 단축키는 페이지가 처리한다.
+      command("focus-pane-left", "focusPaneLeft", { shortcut: "focus-pane-left", enabled: canMoveFocus }),
+      command("focus-pane-right", "focusPaneRight", { shortcut: "focus-pane-right", enabled: canMoveFocus }),
+      command("focus-pane-up", "focusPaneUp", { shortcut: "focus-pane-up", enabled: canMoveFocus }),
+      command("focus-pane-down", "focusPaneDown", { shortcut: "focus-pane-down", enabled: canMoveFocus }),
       separator(),
       command("broadcast", "broadcast", { shortcut: "broadcast-toggle", checked: s.broadcast }),
       separator(),

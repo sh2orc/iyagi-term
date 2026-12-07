@@ -23,6 +23,8 @@ import type { AutomationDeleteParams } from "../../generated/AutomationDeletePar
 import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
 import type { ScheduleCancelParams } from "../../generated/ScheduleCancelParams";
 import type { ScheduleCreateParams } from "../../generated/ScheduleCreateParams";
+import * as handoff from "../terminal/handoff";
+import type { HandoffController } from "./quickHandoff";
 import { makeLeaf } from "../terminal/splitTree";
 import { RpcClientError } from "../daemon/client";
 import { useAutomationStore } from "./automationStore";
@@ -124,12 +126,12 @@ async function flush(): Promise<void> {
   });
 }
 
-async function render(client: AutomationPageClient): Promise<HTMLElement> {
+async function render(client: AutomationPageClient, handoffController?: HandoffController): Promise<HTMLElement> {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root?.render(<AutomationPage client={client} />);
+    root?.render(<AutomationPage client={client} handoffController={handoffController} />);
   });
   await flush();
   return container;
@@ -222,7 +224,7 @@ afterEach(() => {
 });
 
 describe("터미널 자동 입력 배지", () => {
-  it.each(["ai-auth", "ai-rejected"])("%s로 멈춘 터미널과 원인을 표시하고 복구 후 경고를 지운다", async (reason) => {
+  it.each(["ai-auth", "ai-rejected", "ai-quota"])("%s로 멈춘 터미널과 원인을 표시하고 복구 후 경고를 지운다", async (reason) => {
     const aiRule = rule({
       spec: { ...rule().spec, target: { kind: "all" }, writer: { goal: "테스트 완료" } },
       targets: [
@@ -259,6 +261,17 @@ describe("터미널 자동 입력 배지", () => {
 });
 
 describe("AutomationPage", () => {
+  it("AI 규칙의 한도 전환 선택을 해당 규칙과 터미널에 연결한다", async () => {
+    const aiRule = rule();
+    aiRule.spec = { ...aiRule.spec, writer: { goal: "Finish the parser" }, text: "" };
+    useWorkbenchStore.setState(({ panes }) => ({ panes: { ...panes, a: { ...panes.a, cwd: "/work" } } }));
+    const el = await render(fakeClient({ rules: [aiRule], history: [] }));
+    await click(buttonByText(el, t("automation.handoff.choose")));
+    expect(useWorkbenchStore.getState().modal).toMatchObject({
+      kind: "handoff", automationRuleId: aiRule.rule_id, source: { sessionId: "sess-a", agent: "claude" },
+    });
+  });
+
   it("연 자리의 터미널을 미리 고르고, 무출력 규칙을 계약 모양 그대로 만든다", async () => {
     const client = fakeClient();
     const el = await render(client);
@@ -1141,6 +1154,32 @@ describe("AutomationPage", () => {
     expect(spec.agents).toEqual([]);
   });
 
+  it("AI 규칙을 만들 때 현재 CLI를 제외하고 잔여량이 확인된 AI를 함께 예약한다", async () => {
+    const client = fakeClient(undefined, { base_url: "http://localhost/v1", model: "local", has_key: false });
+    useWorkbenchStore.setState(({ panes }) => ({ panes: { ...panes, a: { ...panes.a, cwd: "/work" } } }));
+    const candidate: handoff.HandoffCandidate = {
+      kind: "claude", provider: "claude", program: "/tools/claude", interpreter: null,
+      selection: { model: "", effort: "" }, quota: "available",
+    };
+    const codex: handoff.HandoffCandidate = { ...candidate, kind: "codex", provider: "codex", program: "/tools/codex" };
+    vi.spyOn(handoff, "handoffCandidates").mockResolvedValue([candidate, { ...codex, quota: "unknown" }, codex]);
+    const controller = { handoffRules: vi.fn().mockResolvedValue([]), reserveHandoff: vi.fn().mockResolvedValue([]) };
+    const el = await render(client, controller);
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+    setValue(el.querySelector("#automation-goal"), "Finish the parser");
+    const select = el.querySelector<HTMLSelectElement>("#automation-handoff")!;
+    expect(select.value).toBe("");
+    act(() => {
+      select.value = "auto";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await click(el.querySelector('button[type="submit"]'));
+    expect(client.automationCreate).toHaveBeenCalledTimes(1);
+    expect(controller.reserveHandoff).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: "sess-a", agent: "claude" }), codex, expect.any(String), false, "r-1",
+    );
+  });
+
   it("무제한 AI 규칙은 기본 횟수를 빼고 사용자가 지정한 중단 조건을 저장한다", async () => {
     const client = fakeClient(undefined, { base_url: "http://localhost/v1", model: "local", has_key: false });
     const el = await render(client);
@@ -1215,6 +1254,102 @@ describe("AutomationPage", () => {
     ]);
     expect(client.automationAiTest).toHaveBeenCalledTimes(1);
     expect(client.automationCreate).not.toHaveBeenCalled();
+  });
+
+  // 키체인이 키 저장·읽기를 거절한 경우. 예전에는 어떤 실패든 "처리하지 못했습니다: the OS
+  // credential store is unavailable …" 한 문장이어서 잠겼는지 거절됐는지 알 수 없었다.
+  describe("키체인 저장소 실패를 이유와 할 일로 보여 준다", () => {
+    const unavailable = "the OS credential store is unavailable, so the API key cannot be saved or read";
+    const read = "the saved API key could not be read from the OS credential store";
+    const saved = { base_url: "https://api.example.com/v1", model: "gpt-test", has_key: true };
+    const failNote = (el: HTMLElement) => el.querySelector(".automation-ai-note.fail")?.textContent ?? "";
+
+    it("키 저장이 거절되면(다른 빌드가 저장한 키·권한 거절) 원인과 할 일, OS 상태 코드를 보인다", async () => {
+      const client = fakeClient();
+      client.automationAiSet = vi.fn(async () => {
+        throw new RpcClientError("CAPABILITY_UNAVAILABLE", unavailable, false, { reason_code: "credential_denied", os_status: -25244 });
+      });
+      const el = await render(client);
+      await click(buttonByText(el, t("automation.form.aiIntro.action")));
+      setValue(el.querySelector("#automation-ai-url"), "https://api.example.com/v1");
+      setValue(el.querySelector("#automation-ai-key"), "sk-test");
+      setValue(el.querySelector("#automation-ai-model"), "gpt-test");
+      await click(buttonByText(el, t("automation.ai.save")));
+
+      expect(failNote(el)).toBe(
+        `${t("automation.ai.storeError.save")} ${t("automation.ai.storeError.cause.denied")} ${t("automation.ai.storeError.status", { status: -25244 })}`,
+      );
+      expect(failNote(el)).not.toContain("credential store");
+      // 저장되지 않았다 — 입력 칸은 그대로 두고(다시 시도할 수 있게) 연결 확인으로 넘어가지 않는다.
+      expect(el.querySelector("#automation-ai-key")).toBeTruthy();
+      expect(client.automationAiTest).not.toHaveBeenCalled();
+    });
+
+    it("키체인이 잠겨 있으면(승인 창을 띄울 수 없음) 그렇게 말한다", async () => {
+      const client = fakeClient();
+      client.automationAiSet = vi.fn(async () => {
+        throw new RpcClientError("CAPABILITY_UNAVAILABLE", unavailable, false, { reason_code: "credential_locked", os_status: -25308 });
+      });
+      const el = await render(client);
+      await click(buttonByText(el, t("automation.form.aiIntro.action")));
+      setValue(el.querySelector("#automation-ai-url"), "https://api.example.com/v1");
+      setValue(el.querySelector("#automation-ai-key"), "sk-test");
+      setValue(el.querySelector("#automation-ai-model"), "gpt-test");
+      await click(buttonByText(el, t("automation.ai.save")));
+
+      expect(failNote(el)).toBe(
+        `${t("automation.ai.storeError.save")} ${t("automation.ai.storeError.cause.locked")} ${t("automation.ai.storeError.status", { status: -25308 })}`,
+      );
+    });
+
+    it("연결을 지우다 거절되도 같은 방식이다", async () => {
+      const client = fakeClient({ rules: [], history: [] }, saved);
+      client.automationAiClear = vi.fn(async () => {
+        throw new RpcClientError("CAPABILITY_UNAVAILABLE", unavailable, false, { reason_code: "credential_denied" });
+      });
+      const el = await render(client);
+      // 저장된 연결이 있으면 "AI가 다음 지시 작성"을 눌러야 연결 상자가 보인다.
+      await click(buttonByText(el, t("automation.form.aiIntro.action")));
+      await click(buttonByText(el, t("automation.ai.clear")));
+      await click(buttonByText(el, t("automation.ai.clearConfirm")));
+      expect(failNote(el)).toBe(`${t("automation.ai.storeError.clear")} ${t("automation.ai.storeError.cause.denied")}`);
+    });
+
+    it("연결 확인이 저장된 키 읽기 거절로 실패하면 원인을 언어별로 보인다 — 영어 데몬 문구 대신", async () => {
+      const client = fakeClient({ rules: [], history: [] }, saved);
+      client.automationAiTest = vi.fn(async () => ({ ok: false, message: `${read} (credential_locked -25308)`, elapsed_ms: 5 }));
+      const el = await render(client);
+      await click(buttonByText(el, t("automation.form.aiIntro.action")));
+      await click(buttonByText(el, t("automation.ai.test")));
+      expect(failNote(el)).toBe(t("automation.ai.test.failed", {
+        message: `${t("automation.ai.storeError.read")} ${t("automation.ai.storeError.cause.locked")} ${t("automation.ai.storeError.status", { status: -25308 })}`,
+      }));
+    });
+
+    it("모델 목록을 저장된 키로 불러오다 거절되도 원인을 보인다", async () => {
+      const client = fakeClient({ rules: [], history: [] }, saved);
+      client.automationAiModels = vi.fn(async () => ({ ok: false, models: [], message: `${read} (credential_denied -25244)` }));
+      const el = await render(client);
+      await click(buttonByText(el, t("automation.form.aiIntro.action")));
+      await click(buttonByText(el, t("automation.ai.edit")));
+      expect(el.querySelector(".automation-ai-models-fail")?.textContent).toBe(t("automation.ai.models.failed", {
+        message: `${t("automation.ai.storeError.read")} ${t("automation.ai.storeError.cause.denied")} ${t("automation.ai.storeError.status", { status: -25244 })}`,
+      }));
+    });
+
+    it("저장소 실패가 아닌 오류(옛 데몬의 분류 없는 응답·다른 오류)는 데몬 메시지 그대로", async () => {
+      const client = fakeClient();
+      client.automationAiSet = vi.fn(async () => {
+        throw new RpcClientError("CAPABILITY_UNAVAILABLE", unavailable, false);
+      });
+      const el = await render(client);
+      await click(buttonByText(el, t("automation.form.aiIntro.action")));
+      setValue(el.querySelector("#automation-ai-url"), "https://api.example.com/v1");
+      setValue(el.querySelector("#automation-ai-key"), "sk-test");
+      setValue(el.querySelector("#automation-ai-model"), "gpt-test");
+      await click(buttonByText(el, t("automation.ai.save")));
+      expect(failNote(el)).toBe(t("automation.error.request", { message: unavailable }));
+    });
   });
 
   it("AI 연결: 주소와 키를 넣으면 모델 목록을 불러와 드롭다운으로 고르게 한다", async () => {
@@ -1455,6 +1590,64 @@ describe("AutomationPage", () => {
     expect(el.querySelector<HTMLInputElement>('input[name="automation-text-mode"][value="ai"]')?.checked).toBe(true);
     expect(el.querySelector<HTMLTextAreaElement>("#automation-goal")?.value).toBe("Ship the importer");
     expect(el.querySelector(".automation-ai-summary")?.textContent).toContain("gpt-test");
+  });
+
+  it.each(["ai-auth", "ai-rejected", "ai-quota"])("키·요청 거절(%s)로 멈춘 AI 규칙: 카드의 'AI 연결'이 저장된 연결의 키 칸까지 바로 간다", async (reason) => {
+    // 밤사이 키가 거절돼 규칙이 멈췄다 — 알림을 받고 돌아온 사람이 "AI가 작성"을 다시 누르고
+    // "변경"을 찾아 돌지 않도록, 멈춘 카드에서 한 번에 키를 고친다.
+    const saved = { base_url: "https://api.example.com/v1", model: "gpt-test", has_key: true };
+    const paused = rule({
+      spec: { ...rule().spec, text: "", writer: { goal: "Ship the importer" } },
+      targets: [{ session_id: "sess-a", phase: "paused", fires: 3, reason_code: reason, detail: "HTTP 401 Unauthorized" }],
+    });
+    const client = fakeClient({ rules: [paused], history: [] }, saved);
+    const el = await render(client);
+    const fix = buttonByText(el, t("automation.list.fixConnection"));
+    expect(fix?.title).toBe(t("automation.list.fixConnectionHint"));
+    await click(fix);
+
+    // 그 규칙의 편집 폼이 AI가 작성으로 열리고, 연결을 읽은 뒤 저장된 연결을 고치는 칸이 펼쳐진다.
+    expect(el.querySelector<HTMLInputElement>('input[name="automation-text-mode"][value="ai"]')?.checked).toBe(true);
+    expect(el.querySelector<HTMLTextAreaElement>("#automation-goal")?.value).toBe("Ship the importer");
+    expect(el.querySelector<HTMLInputElement>("#automation-ai-url")?.value).toBe(saved.base_url);
+    expect(el.querySelector<HTMLInputElement>("#automation-ai-key")?.value).toBe("");
+    expect(client.automationAiModels).toHaveBeenCalledWith({ base_url: saved.base_url, api_key: null });
+    // 초점은 바로 키 칸에 — 폼 제목이 그 뒤에 빼앗지 않는다.
+    expect(document.activeElement?.id).toBe("automation-ai-key");
+
+    // 키를 고쳐 저장한다 — 데몬이 연결 문제로 멈춘 규칙을 다시 돌린다.
+    setValue(el.querySelector("#automation-ai-key"), "sk-new");
+    await click(buttonByText(el, t("automation.ai.save")));
+    expect(client.automationAiSet).toHaveBeenCalledWith({ base_url: saved.base_url, model: saved.model, api_key: "sk-new" });
+    // 폼은 그 규칙을 편집 중인 그대로다(새 규칙 폼으로 바뀌지 않는다).
+    expect(el.querySelector('button[type="submit"]')?.textContent).toBe(t("automation.form.save"));
+
+    // 저장된 연결이 없으면(지운 뒤) 고치는 칸이 이미 펼쳐져 있다 — 주소 칸부터.
+    await leave();
+    const bare = await render(fakeClient({ rules: [paused], history: [] }, null));
+    await click(buttonByText(bare, t("automation.list.fixConnection")));
+    expect(bare.querySelector<HTMLInputElement>("#automation-ai-url")?.value).toBe("");
+    expect(document.activeElement?.id).toBe("automation-ai-url");
+
+    // 다른 이유로 멈춘 규칙, AI가 쓰지 않는 규칙, 끝난 규칙(연결을 고쳐도 다시 돌지 않는다)에는 단추가 없다.
+    const other = fakeClient(
+      {
+        rules: [
+          rule({ targets: [{ session_id: "sess-a", phase: "paused", fires: 1, reason_code: "user-input" }] }),
+          rule({
+            rule_id: "r-2",
+            spec: { ...rule().spec, text: "", writer: { goal: "Ship" } },
+            targets: [{ session_id: "sess-b", phase: "paused", fires: 1, reason_code: "user-input" }],
+          }),
+          rule({ ...paused, rule_id: "r-3", status: "ended", ended_reason: "end-time" }),
+        ],
+        history: [],
+      },
+      saved,
+    );
+    await leave();
+    const plain = await render(other);
+    expect(buttonByText(plain, t("automation.list.fixConnection"))).toBeUndefined();
   });
 
   it("AI 연결 조회 실패 후 목표를 보존하고, 재조회가 성공해야 규칙을 만들 수 있다", async () => {

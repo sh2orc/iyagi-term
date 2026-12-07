@@ -10,6 +10,8 @@ import { rightClickRouting } from "./paneContextMenu";
 import { reliefMenuItems } from "./reliefMenu";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
+import { useShallow } from "zustand/react/shallow";
+import { withoutStatusGlyph as stripStatusGlyph } from "./osc";
 import { useController } from "../../app/controllerContext";
 import { formatCores, formatGiB } from "../monitor/format";
 import { exitReasonText, isAbnormalExit, panePhaseText } from "../monitor/statusStrings";
@@ -47,6 +49,18 @@ interface PaneProps {
   leafId: string;
 }
 
+/**
+ * 맨 앞 상태 글리프를 뗀 제목의 pane — 글리프만 다른 프레임에서는 머리글이 다시 그려지지 않는다.
+ * 제목은 `title`·`terminalTitle` 두 칸에 들어가므로 둘 다 뗀다.
+ */
+function withoutStatusGlyph(pane: PaneMeta | undefined): PaneMeta | undefined {
+  if (!pane) return pane;
+  const title = stripStatusGlyph(pane.title);
+  const reported = typeof pane.terminalTitle === "string" ? stripStatusGlyph(pane.terminalTitle) : null;
+  if (title === pane.title && reported === null) return pane;
+  return reported === null ? { ...pane, title } : { ...pane, title, terminalTitle: reported };
+}
+
 /** 흐름 제어 배지가 켜지거나 꺼지기까지 그 상태가 이어져야 하는 시간. */
 const FLOW_BADGE_SETTLE_MS = 400;
 
@@ -68,7 +82,10 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
   const homeDir = useWorkbenchStore((s) => s.homeDir);
   const { t } = useI18n();
   const controller = useController();
-  const pane = useWorkbenchStore((s) => s.panes[leafId]);
+  // 에이전트가 작업 중이면 제목 맨 앞 스피너가 초당 ~1회 바뀐다. 그때마다 머리글 전체를 다시
+  // 그리지 않는다 — 여기서는 글리프를 뗀 제목으로 구독하고(값이 같으면 같은 객체), 도는 글리프는
+  // PaneTitleText가 혼자 다시 그린다. 프레임당 몇 ms가 머리글에 들지 않게 한다.
+  const pane = useWorkbenchStore(useShallow((s) => withoutStatusGlyph(s.panes[leafId])));
   const focused = useWorkbenchStore((s) => s.focusedLeafId === leafId);
   // 동기 입력은 렌더링 중인 pane(= 활성 탭) 전부에 적용된다.
   const broadcasting = useWorkbenchStore((s) => s.broadcastInput);
@@ -190,7 +207,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
           </span>
         ) : null}
         <span className="pane-title" title={pane.cwd ?? undefined}>
-          {terminalDisplayTitle(pane.title)}
+          <PaneTitleText leafId={leafId} />
           {pane.cwd ? <span className="pane-cwd">{abbreviateHome(pane.cwd, homeDir)}</span> : null}
         </span>
         <GitBranchBadge leafId={leafId} cwd={pane.cwd} />
@@ -285,6 +302,15 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
     </section>
   );
 });
+
+/**
+ * 제목 글자 — 작업 중인 에이전트의 스피너 글리프가 도는 부분이다. 머리글에서 이 글자만
+ * 혼자 다시 그린다(TerminalPane은 스피너를 뗀 제목으로 구독한다).
+ */
+function PaneTitleText({ leafId }: PaneProps): JSX.Element {
+  const title = useWorkbenchStore((s) => s.panes[leafId]?.title ?? "");
+  return <>{terminalDisplayTitle(title)}</>;
+}
 
 /**
  * 완화 배지(08-pressure-relief §2): 양보 중이면 "양보 중", 사용자가 자동

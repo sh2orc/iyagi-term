@@ -5,6 +5,7 @@
  * 계약의 `AutomationSpec`으로 바꾼다. "한 번(시각)"은 규칙이 아니라 예약 명령(`schedule.create`)
  * 이므로 따로 다룬다.
  */
+import type { HandoffTarget } from "../terminal/handoff";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationSpec } from "../../generated/AutomationSpec";
 import type { AutomationTrigger } from "../../generated/AutomationTrigger";
@@ -59,6 +60,7 @@ export interface AutomationFormState {
   /** AI가 작성할 때 맡기는 목표·지침. */
   goal: string;
   continuous: boolean;
+  handoffChoice: "" | "auto" | HandoffTarget;
   submit: boolean;
   stopPhrase: string;
   maxFires: string;
@@ -131,6 +133,7 @@ export function defaultForm(preselect: LiveTerminal | null, nowMs: number): Auto
     steps: ["", ""],
     goal: "",
     continuous: false,
+    handoffChoice: "",
     submit: true,
     stopPhrase: "",
     maxFires: "",
@@ -189,6 +192,7 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
 export function formHasDraft(form: AutomationFormState): boolean {
   return (
     form.editingRuleId !== null
+    || (form.textMode === "ai" && Boolean(form.handoffChoice))
     || [form.text, form.goal, form.name, form.phrase, form.stopPhrase, ...form.steps]
       .some((value) => value.trim() !== "")
   );

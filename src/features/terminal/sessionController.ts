@@ -30,6 +30,7 @@ import type { DaemonClient, DaemonEvent } from "../daemon/client";
 import { RpcClientError } from "../daemon/client";
 import { t } from "../../i18n";
 import type { ShortcutAction, Platform } from "./shortcuts";
+import { neighborPane, type FocusDirection, type PaneBox } from "./paneFocus";
 import { SessionPipeline, type PipelineSnapshot } from "./pipeline";
 import { REPLAY_SNAPSHOT_MAX_CHARS, type ReplaySnapshot, type ReplaySnapshotStore } from "./replaySnapshot";
 import { isHistoryRebuilder, markHistoryRebuilder } from "./zoomPreview";
@@ -852,11 +853,12 @@ export class SessionController {
       const notices = await this.deps.client.interventionList();
       const notifications = useNotificationStore.getState();
       for (const notice of [...notices].reverse()) {
+        const text = this.interventionText(notice);
         notifications.push({
           id: notice.report_id,
           kind: "intervention",
-          title: notice.title,
-          detail: notice.detail ?? null,
+          title: text.title,
+          detail: text.detail,
           at: notice.reported_at,
           sessionId: this.interventionSession(notice),
           interventionKind: notice.kind,
@@ -1841,11 +1843,12 @@ export class SessionController {
         const notice = event.payload;
         const sessionId = this.interventionSession(notice);
         const quotaStale = notice.notification_type === "quota_auto_resume_stale";
+        const text = this.interventionText(notice);
         const added = useNotificationStore.getState().push({
           id: notice.report_id,
           kind: "intervention",
-          title: notice.title,
-          detail: notice.detail ?? null,
+          title: text.title,
+          detail: text.detail,
           at: notice.reported_at,
           sessionId,
           interventionKind: notice.kind,
@@ -1977,6 +1980,29 @@ export class SessionController {
         acknowledged: false,
       });
       if (added) maybeDesktopNotify(t("notifications.kind.autoSuspended"), `${title} — ${detail}`);
+    }
+  }
+
+  /**
+   * 개입 신호의 화면 문구. 데몬이 올리는 저장 실패(터미널 기록 `journal_flush_failed`,
+   * 감사 원장 `ledger_write_failed`)만 여기서 언어별로 다시 쓴다 — 데몬은 영어 제목과
+   * 사유 원문만 보낸다. 설명은 사유에 붙인다.
+   */
+  private interventionText(notice: InterventionNotice): { title: string; detail: string | null } {
+    const reason = notice.detail ?? "";
+    switch (notice.notification_type) {
+      case "journal_flush_failed":
+        return {
+          title: t("notifications.journalFlushFailed.title"),
+          detail: t("notifications.journalFlushFailed.detail", { reason }),
+        };
+      case "ledger_write_failed":
+        return {
+          title: t("notifications.ledgerWriteFailed.title"),
+          detail: t("notifications.ledgerWriteFailed.detail", { reason }),
+        };
+      default:
+        return { title: notice.title, detail: notice.detail ?? null };
     }
   }
 
@@ -4482,6 +4508,12 @@ export class SessionController {
       case "resume-all":
         void this.resumeAllSuspended();
         break;
+      case "focus-pane-left":
+      case "focus-pane-right":
+      case "focus-pane-up":
+      case "focus-pane-down":
+        this.focusPaneInDirection(action.slice("focus-pane-".length) as FocusDirection);
+        break;
       default:
         break;
     }
@@ -4769,6 +4801,29 @@ export class SessionController {
     (term.element as HTMLElement | null)?.querySelector<HTMLTextAreaElement>("textarea")?.focus();
   }
 
+  /**
+   * 초점 pane을 그 방향의 이웃 창으로 옮긴다(분할 창 사이 이동 단축키·메뉴). 보고 있는 탭
+   * 안에서만 움직이고, 그 방향에 창이 없으면 그대로다.
+   */
+  focusPaneInDirection(direction: FocusDirection): void {
+    const state = useWorkbenchStore.getState();
+    const tab = state.tabs.find((candidate) => candidate.id === state.activeTabId);
+    const from = state.focusedLeafId;
+    if (!from || tab?.kind !== "terminal" || !tab.root) return;
+    const boxes: PaneBox[] = [];
+    for (const leaf of listLeaves(tab.root)) {
+      const rect = document.querySelector(`.terminal-pane[data-leaf-id="${leaf.id}"]`)?.getBoundingClientRect();
+      // 크기가 0인 창은 화면이 가려져 있는 것이다(다른 화면에서 막 돌아온 직후) — 후보가 아니다.
+      if (rect && rect.width > 0 && rect.height > 0) {
+        boxes.push({ leafId: leaf.id, left: rect.left, top: rect.top, width: rect.width, height: rect.height });
+      }
+    }
+    const target = neighborPane(boxes, from, direction);
+    if (target === null) return;
+    state.focusPane(target);
+    this.focusPaneTerminal(target);
+  }
+
   /** 메뉴의 "…복사" 항목 공용 — 성공·실패를 toast로 알린다. */
   async copyText(text: string): Promise<boolean> {
     try {
@@ -4821,12 +4876,13 @@ export class SessionController {
 
   handoffRules(action: HandoffRuleAction) { return this.deps.client.handoffRules(action); }
 
-  async reserveHandoff(source: HandoffSource, target: HandoffCandidate, requestId: string, resumeOnExit = false) {
+  async reserveHandoff(source: HandoffSource, target: HandoffCandidate, requestId: string, resumeOnExit = false, automationRuleId?: string) {
     const context = await this.readHandoff(source);
     if (!source.pid || source.agent === target.kind) throw new Error(t("handoff.changed"));
     const request = this.handoffRequest(target, context.cwd ?? source.cwd, requestId);
     const prompt_header = handoffPrompt({ ...context, children: [], recent: "", first_seq: "{first_seq}", last_seq: "{last_seq}" }, "{reader_argv}");
-    return this.handoffRules({ action: "arm", source_id: source.sessionId, agent: source.agent, pid: source.pid,
+    const action = automationRuleId ? { action: "arm_automation", rule_id: automationRuleId } as const : { action: "arm" } as const;
+    return this.handoffRules({ ...action, source_id: source.sessionId, agent: source.agent, pid: source.pid,
       conversation: source.conversation, resume_on_exit: resumeOnExit, after_seq: String(BigInt(context.first_seq) - 1n), provider: target.provider,
       model: target.selection.model, request, prompt_header });
   }

@@ -217,13 +217,54 @@ pub struct SharedJournal {
 /// 공정 몫 확인 주기(actor 시계). 전역 예산 잠금을 라운드마다 잡지 않는다.
 const FAIR_SHARE_CHECK_MS: u64 = 250;
 
+/// flush 실패 한 회차(실패 시작 → 회복)의 기억. 로그는 시작과 회복에 한 번,
+/// 사용자 알림은 회차마다 한 번만 간다 — 실패가 이어지는 동안 tick마다(초당
+/// 4번) 같은 경고·알림을 쌓지 않게 한다.
+#[derive(Default)]
+struct FlushFailure {
+    failing: bool,
+    /// 이 회차의 사유 — 유지보수 루프(retention)가 [`Self::take_unreported`]로
+    /// 가져갈 때까지 들고 있다.
+    unreported: Option<String>,
+}
+
+impl FlushFailure {
+    fn note(&mut self, session: &SessionId, result: &Result<bool, JournalFlowError>) {
+        match result {
+            Ok(true) => {
+                if std::mem::take(&mut self.failing) {
+                    tracing::info!(session = %session, "journal flush recovered");
+                }
+                // 이미 나은 실패는 알리지 않는다.
+                self.unreported = None;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                if !std::mem::replace(&mut self.failing, true) {
+                    tracing::warn!(
+                        session = %session,
+                        error = %e,
+                        "journal flush failed; retrying on the flush cadence"
+                    );
+                    self.unreported = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    /// 아직 알리지 않은 실패의 사유 — 가져가면 이 회차에는 다시 주지 않는다.
+    fn take_unreported(&mut self) -> Option<String> {
+        self.unreported.take()
+    }
+}
+
 pub struct JournalInner {
     writer: JournalWriter,
     storage: Arc<Storage>,
     session_id: SessionId,
-    /// flush가 실패하는 중인가. 디스크가 가득 찬 동안 같은 경고를 tick마다
+    /// flush 실패 회차의 기억. 디스크가 가득 찬 동안 같은 경고를 tick마다
     /// 쌓지 않고 실패의 시작과 회복만 남긴다(예전엔 세션마다 초당 10줄).
-    flush_failing: bool,
+    flush_failure: FlushFailure,
     /// 다음 공정 몫 확인 시각(actor 시계, [`FAIR_SHARE_CHECK_MS`] 간격).
     next_share_check_ms: u64,
     finished: bool,
@@ -406,7 +447,7 @@ impl JournalInner {
             writer,
             storage,
             session_id,
-            flush_failing: false,
+            flush_failure: FlushFailure::default(),
             next_share_check_ms: 0,
             finished: false,
         }
@@ -454,23 +495,18 @@ impl JournalInner {
     /// flush 결과 기록. 실패는 처음 한 번만 경고하고(재시도는 캐이던스가
     /// 맡는다), 실제로 flush가 다시 성공하면 회복을 남긴다.
     fn note_flush(&mut self, result: Result<bool, JournalFlowError>) {
-        match result {
-            Ok(true) => {
-                if std::mem::take(&mut self.flush_failing) {
-                    tracing::info!(session = %self.session_id, "journal flush recovered");
-                }
-            }
-            Ok(false) => {}
-            Err(e) => {
-                if !std::mem::replace(&mut self.flush_failing, true) {
-                    tracing::warn!(
-                        session = %self.session_id,
-                        error = %e,
-                        "journal flush failed; retrying on the flush cadence"
-                    );
-                }
-            }
-        }
+        self.flush_failure.note(&self.session_id, &result);
+    }
+
+    /// 아직 알리지 않은 flush 실패의 사유 — 유지보수 루프(retention)가 사용자에게
+    /// 알리는 데 쓴다. 회차마다 한 번만 주고, 회복하면 주지 않는다.
+    pub fn take_unreported_flush_failure(&mut self) -> Option<String> {
+        self.flush_failure.take_unreported()
+    }
+
+    /// flush가 실패하는 중인가 — 회차가 아직 끝나지 않았는지 판정하는 데 쓴다.
+    pub fn is_flush_failing(&self) -> bool {
+        self.flush_failure.failing
     }
 
     fn sync_progress(&mut self) {
@@ -2629,5 +2665,408 @@ mod journal_tick_tests {
         assert!(!session.wake_pending.load(Ordering::Acquire), "consumed");
         session.record_resize(2, 100, 30, 0);
         assert!(session.wake_pending.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod flush_failure_tests {
+    use super::{FlushFailure, JournalFlowError, JournalInner};
+    use std::sync::Arc;
+    use term_contracts::ids::SessionId;
+    use term_pty::journal::{GlobalJournalBudget, JournalOptions, JournalWriter};
+
+    #[cfg(unix)]
+    use std::{
+        ffi::CString,
+        os::unix::ffi::OsStrExt,
+        os::unix::fs::OpenOptionsExt,
+        path::Path,
+        sync::Mutex,
+        time::{Duration, SystemTime},
+    };
+
+    /// FIFO의 읽는 쪽. 쓰는 쪽이 아직 없어도 멈추지 않는다.
+    #[cfg(unix)]
+    fn fifo_reader(path: &Path) -> std::fs::File {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .expect("open the FIFO for reading")
+    }
+
+    /// 파일 대신 FIFO를 둔 뒤 그 위에 연 저널 writer와 그 읽는 쪽. 읽는 쪽을 닫으면
+    /// 쓰기가 실제로 실패한다(EPIPE) — 디스크를 채우는 대신 쓰는 방법.
+    #[cfg(unix)]
+    fn fifo_journal(path: &Path) -> (std::fs::File, JournalWriter) {
+        let c_path = CString::new(path.as_os_str().as_bytes()).expect("path without NUL");
+        // SAFETY: `c_path`는 NUL로 끝나는 이 시험의 임시 폴더 안 경로다.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
+        let reader = fifo_reader(path);
+        let writer = JournalWriter::open_with(
+            path,
+            uuid::Uuid::new_v4(),
+            JournalOptions {
+                session_limit: 64 * 1024 * 1024,
+                segment_cap: None,
+            },
+            GlobalJournalBudget::shared(64 * 1024 * 1024),
+        )
+        .expect("journal open on the FIFO");
+        (reader, writer)
+    }
+
+    /// 출력 한 조각을 넣고 캐이던스 flush까지 돌린 뒤, flush가 실패했는가.
+    #[cfg(unix)]
+    fn write(journal: &Arc<Mutex<JournalInner>>, text: &str, now_ms: u64) -> bool {
+        let mut inner = journal.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.writer.last_seq() == 0 {
+            inner.writer.append_resize(80, 24).expect("initial size");
+        }
+        inner.writer.append_output(text.as_bytes()).expect("append");
+        inner.tick(now_ms);
+        inner.is_flush_failing()
+    }
+
+    /// 알림 id에는 회차마다 벽시계 ms가 찍힌다(운영에서는 회차 사이가 1분 이상이라
+    /// 겹치지 않는다). 시험에서는 두 회차를 다른 밀리초에 띄운다.
+    #[cfg(unix)]
+    fn next_millisecond() {
+        let ms = |at: SystemTime| {
+            at.duration_since(SystemTime::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis())
+                .unwrap_or(0)
+        };
+        let start = ms(SystemTime::now());
+        while ms(SystemTime::now()) == start {
+            std::hint::spin_loop();
+        }
+    }
+
+    fn disk_full() -> JournalFlowError {
+        JournalFlowError::DiskFull {
+            path: "/tmp/iyagi-test.mtj".into(),
+        }
+    }
+
+    /// 기록이 디스크에 쓰이지 않는 동안은 사용자가 알아야 한다(앱을 다시 켜면
+    /// 최근 출력이 기록에서 빠진다) — 회차마다 한 번만, 그리고 이미 나은 실패는
+    /// 알리지 않는다.
+    #[test]
+    fn a_failure_episode_is_reported_once_and_never_after_recovery() {
+        let session = SessionId::generate();
+        let mut failure = FlushFailure::default();
+        assert!(failure.take_unreported().is_none(), "실패 전에는 없다");
+        failure.note(&session, &Ok(false));
+        failure.note(&session, &Ok(true));
+        assert!(failure.take_unreported().is_none(), "정상 flush에는 없다");
+
+        failure.note(&session, &Err(disk_full()));
+        let reason = failure.take_unreported().expect("첫 실패의 사유");
+        assert!(reason.contains("disk full"), "사유: {reason}");
+        // 실패가 이어져도(초당 4번 tick) 다시 주지 않는다.
+        failure.note(&session, &Err(disk_full()));
+        assert!(failure.take_unreported().is_none());
+
+        // 회복하면 아직 알리지 않은 실패도 지운다 — 이미 나은 일을 알리지 않는다.
+        failure.note(&session, &Ok(true));
+        assert!(failure.take_unreported().is_none());
+        failure.note(&session, &Err(disk_full()));
+        failure.note(&session, &Ok(true));
+        assert!(failure.take_unreported().is_none());
+
+        // 새 회차는 다시 알린다.
+        failure.note(&session, &Err(disk_full()));
+        assert!(failure.take_unreported().is_some());
+    }
+
+    /// 저널이 flush 실패를 받는 순간부터 알림 후보를 들고 있고 회복하면 내려놓는지 —
+    /// 유지보수 루프가 잡는 `take_unreported_flush_failure`까지 이어지는지. 실제 디스크
+    /// 가득 참은 시험에서 못 만들므로 writer가 그런 결과를 돌려준 지점부터 본다.
+    #[test]
+    fn journal_inner_hands_out_a_failure_until_a_flush_recovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = SessionId::generate();
+        let writer = JournalWriter::open_with(
+            dir.path().join("journal.mtj"),
+            uuid::Uuid::new_v4(),
+            JournalOptions {
+                session_limit: 64 * 1024 * 1024,
+                segment_cap: None,
+            },
+            GlobalJournalBudget::shared(64 * 1024 * 1024),
+        )
+        .expect("journal open");
+        let storage = Arc::new(
+            term_storage::Storage::open(dir.path().join("meta.db3")).expect("storage open"),
+        );
+        let mut inner = JournalInner::new(writer, storage, session);
+        assert!(inner.take_unreported_flush_failure().is_none());
+
+        inner.note_flush(Err(disk_full()));
+        let reason = inner
+            .take_unreported_flush_failure()
+            .expect("실패가 알림 후보로 나온다");
+        assert!(reason.contains("disk full"), "사유: {reason}");
+        assert!(
+            inner.take_unreported_flush_failure().is_none(),
+            "회차마다 한 번만"
+        );
+
+        inner.note_flush(Ok(true));
+        inner.note_flush(Err(disk_full()));
+        assert!(
+            inner.take_unreported_flush_failure().is_some(),
+            "다음 회차는 다시 알린다"
+        );
+    }
+
+    /// 실제 쓰기 실패가 알림 한 건까지 이어지는지. 디스크를 채우는 대신 저널 파일 자리에
+    /// FIFO를 두고 읽는 쪽을 닫는다 — 읽는 쪽 없는 파이프에 쓰면 커널이 그 쓰기를
+    /// 거절한다(EPIPE). 이미 열린 fd에는 chmod·파일 플래그가 닿지 않아 쓰기가 계속
+    /// 성공하므로, 쓰기가 "실제로" 실패하게 하는 확실한 방법이다. 경로: writer의 flush →
+    /// [`JournalInner::tick`]의 회차 기억 → 유지보수 루프의 판정 → 계약 검증을 통과하는
+    /// 알림. 저널이 두 개여도 디스크 실패 회차마다 한 번이다.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_write_failure_reaches_one_valid_notice_per_episode() {
+        use crate::retention::{
+            journal_failure_to_report, storage_failure_report, FailureNotice, StorageFailure,
+        };
+        use std::path::PathBuf;
+        use term_storage::Storage;
+
+        /// 파일 대신 FIFO를 가진 저널과 그 읽는 쪽.
+        fn journal(
+            dir: &Path,
+            storage: &Arc<Storage>,
+        ) -> (SessionId, PathBuf, std::fs::File, Arc<Mutex<JournalInner>>) {
+            let session = SessionId::generate();
+            let path = dir.join(format!("{}.mtj", session.as_str()));
+            let (reader, writer) = fifo_journal(&path);
+            let inner = JournalInner::new(writer, Arc::clone(storage), session.clone());
+            (session.clone(), path, reader, Arc::new(Mutex::new(inner)))
+        }
+
+        let mut episode = FailureNotice::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Arc::new(
+            term_storage::Storage::open(dir.path().join("meta.db3")).expect("storage open"),
+        );
+        let (a_id, a_path, a_reader, a) = journal(dir.path(), &storage);
+        let (b_id, b_path, b_reader, b) = journal(dir.path(), &storage);
+        let journals = vec![
+            (a_id.clone(), Arc::clone(&a)),
+            (b_id.clone(), Arc::clone(&b)),
+        ];
+        assert!(
+            !write(&a, "first", 0),
+            "읽는 쪽이 있는 동안은 쓰기가 도착한다"
+        );
+        assert!(!write(&b, "first", 0));
+        assert!(journal_failure_to_report(&journals, &mut episode).is_none());
+
+        // 두 터미널의 저널 쓰기가 함께 실패한다(디스크 하나의 일).
+        drop((a_reader, b_reader));
+        assert!(write(&a, "lost", 1_000), "커널이 쓰기를 거절한다");
+        assert!(write(&b, "lost", 1_000));
+
+        let (reported, reason) =
+            journal_failure_to_report(&journals, &mut episode).expect("첫 실패는 알림 건이 된다");
+        assert_eq!(reported, a_id);
+        assert!(reason.contains("Broken pipe"), "사유: {reason}");
+        let notice = storage_failure_report(StorageFailure::Journal, Some(&reported), &reason, 1);
+        assert!(
+            notice.validate().is_ok(),
+            "화면에 가는 알림은 계약을 통과해야 한다"
+        );
+        assert_eq!(
+            notice.notification_type.as_deref(),
+            Some("journal_flush_failed")
+        );
+
+        // 실패가 이어져도, 두 번째 터미널의 실패도 다시 알리지 않는다.
+        assert!(write(&a, "more", 2_000));
+        assert!(journal_failure_to_report(&journals, &mut episode).is_none());
+
+        // 한쪽이 나아도(읽는 쪽이 돌아오면) 나머지가 실패하는 동안에는 조용하다.
+        let a_reader = fifo_reader(&a_path);
+        assert!(!write(&a, "back", 3_000));
+        assert!(journal_failure_to_report(&journals, &mut episode).is_none());
+
+        // 모두 나으면 회차가 끝나고, 다음 실패는 다시 알린다.
+        let _b_reader = fifo_reader(&b_path);
+        assert!(!write(&b, "back", 3_000));
+        assert!(journal_failure_to_report(&journals, &mut episode).is_none());
+        drop(a_reader);
+        assert!(write(&a, "again", 4_000));
+        let (reported, _) = journal_failure_to_report(&journals, &mut episode)
+            .expect("새 회차는 다시 알림 건이 된다");
+        assert_eq!(reported, a_id);
+        let _a_reader = fifo_reader(&a_path);
+    }
+
+    /// 실제 운영 경로 끝까지 — 데몬을 같은 프로세스에서 기동하고 실제 세션을 하나
+    /// launch한 뒤, 그 세션의 저널 쓰기와 감사 원장 쓰기가 실제로 실패하게 만들고
+    /// 유지보수 루프의 정기 점검([`crate::retention::check`])을 돌린다: 세션 표 순회 →
+    /// 회차 판정 → `DaemonState::report_intervention` → 알림 링. 세션 표에 들어 있는
+    /// 저널 핸들과 원장은 launch·기동 경로가 만든 진짜다.
+    #[cfg(unix)]
+    #[test]
+    fn the_maintenance_check_reports_storage_failures_of_a_live_daemon() {
+        use crate::retention::{check, FailureNotices};
+        use crate::{orchestrator, Daemon};
+        use term_contracts::ids::{ProcessIdentity, RequestId, WorkloadId};
+        use term_contracts::intervention::InterventionReport;
+        use term_contracts::launch::LaunchRequest;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().canonicalize().expect("canonical data dir");
+        let daemon =
+            Daemon::start(data_dir.clone(), runtime.handle().clone()).expect("daemon start");
+        let state = &daemon.state;
+        let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+            "request_id": RequestId::generate(), "profile_id": "iyagi-journal-flush-notice",
+            "program": "/bin/sh", "argv": ["-c", "read line"], "cwd": data_dir,
+            "mode": "shell", "env_overrides": {},
+            "cols": 80, "rows": 24, "priority": 1,
+            "policy": {"reservation_bytes": "1048576", "cpu_slots": 1, "enforcement": "observe"}
+        }))
+        .expect("launch request");
+        let launched = orchestrator::launch(state.clone(), request).expect("launch");
+        let entry = state
+            .session(&launched.session_id)
+            .expect("the launched session is registered");
+        let inner = entry
+            .journal_inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .expect("the session's journal handle");
+
+        // 세션이 세션 표에 내놓은 저널 핸들 그대로 쓰기가 실패하게 — writer만 FIFO로
+        // 바꾼다(읽는 쪽을 닫으면 커널이 거절한다).
+        let fifo = dir.path().join("journal-on-fifo");
+        let (mut reader, on_fifo) = fifo_journal(&fifo);
+        {
+            let mut inner = inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.writer = on_fifo;
+            inner
+                .writer
+                .append_resize(80, 24)
+                .expect("initial size record");
+        }
+        let ledger_tmp = data_dir.join("governance-ledger.json.tmp");
+        // 원장에는 실제 워크로드와 상관없는 id를 적는다 — 세션 종료 경로와 섞이지 않게.
+        let ledger_workload = WorkloadId::generate();
+        let suspend = |pid: u32| {
+            state.governance_ledger.note_suspended(
+                &ledger_workload,
+                vec![ProcessIdentity {
+                    pid,
+                    start_token: format!("start-{pid}"),
+                    boot_id: "boot".to_string(),
+                }],
+                None,
+            )
+        };
+        let posted = |kind: &str| -> Vec<InterventionReport> {
+            state
+                .interventions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .recent()
+                .into_iter()
+                .map(|notice| notice.report)
+                .filter(|report| report.notification_type.as_deref() == Some(kind))
+                .collect()
+        };
+        let mut notices = FailureNotices::default();
+        assert!(
+            !write(&inner, "first", 0),
+            "읽는 쪽이 있는 동안은 쓰기가 도착한다"
+        );
+        check(state, &mut notices);
+        assert!(
+            posted("journal_flush_failed").is_empty() && posted("ledger_write_failed").is_empty(),
+            "정상일 때는 조용하다"
+        );
+
+        // 저널(읽는 쪽을 닫는다)과 원장(임시 파일 자리를 막는다)의 쓰기가 함께 실패한다.
+        drop(reader);
+        assert!(write(&inner, "lost", 1_000), "커널이 쓰기를 거절한다");
+        std::fs::create_dir(&ledger_tmp).expect("block the ledger temp file");
+        suspend(10);
+        assert!(state.governance_ledger.is_write_failing());
+
+        check(state, &mut notices);
+        let journal = posted("journal_flush_failed");
+        assert_eq!(journal.len(), 1, "저널 실패는 알림 한 건");
+        assert_eq!(
+            journal[0].pty_session_id.as_deref(),
+            Some(launched.session_id.as_str()),
+            "실패한 세션에 연결된다"
+        );
+        assert!(
+            journal[0]
+                .detail
+                .as_deref()
+                .is_some_and(|reason| reason.contains("Broken pipe")),
+            "사유: {:?}",
+            journal[0].detail
+        );
+        let ledger = posted("ledger_write_failed");
+        assert_eq!(ledger.len(), 1, "원장 실패는 알림 한 건");
+        assert!(ledger[0].pty_session_id.is_none());
+        assert!(
+            journal[0].validate().is_ok() && ledger[0].validate().is_ok(),
+            "알림 링에 든 알림은 계약을 통과해야 한다"
+        );
+
+        // 실패가 이어져도 같은 회차는 다시 알리지 않는다.
+        assert!(write(&inner, "more", 2_000));
+        suspend(11);
+        check(state, &mut notices);
+        assert_eq!(posted("journal_flush_failed").len(), 1);
+        assert_eq!(posted("ledger_write_failed").len(), 1);
+
+        // 둘 다 나으면 회차가 끝나고, 다음 실패는 다시 알린다.
+        reader = fifo_reader(&fifo);
+        assert!(!write(&inner, "back", 3_000));
+        std::fs::remove_dir(&ledger_tmp).expect("unblock");
+        state.governance_ledger.note_resumed(&ledger_workload);
+        check(state, &mut notices);
+        assert_eq!(posted("journal_flush_failed").len(), 1);
+        assert_eq!(posted("ledger_write_failed").len(), 1);
+        drop(reader);
+        assert!(write(&inner, "again", 4_000));
+        std::fs::create_dir(&ledger_tmp).expect("block again");
+        suspend(12);
+        next_millisecond();
+        check(state, &mut notices);
+        assert_eq!(
+            posted("journal_flush_failed").len(),
+            2,
+            "새 회차는 다시 알린다"
+        );
+        assert_eq!(posted("ledger_write_failed").len(), 2);
+        std::fs::remove_dir(&ledger_tmp).expect("unblock");
+
+        // 세션 actor를 멈춘다(PTY가 닫히며 셸이 끝난다).
+        state
+            .workload_entry(&launched.workload_id)
+            .expect("workload")
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .actor
+            .as_ref()
+            .expect("session actor")
+            .cancel();
+        crate::lifecycle::wait_for_terminal(state, Duration::from_secs(5));
     }
 }

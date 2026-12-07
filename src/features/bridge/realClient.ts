@@ -859,6 +859,10 @@ function toErrorDetails(value: unknown): RpcErrorDetails | undefined {
     details.decision_id = raw.decision_id;
     known = true;
   }
+  if (typeof raw.os_status === "number" && Number.isInteger(raw.os_status)) {
+    details.os_status = raw.os_status;
+    known = true;
+  }
   return known ? details : undefined;
 }
 

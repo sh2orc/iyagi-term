@@ -161,6 +161,29 @@ describe("NotificationBell 자동 입력 알림", () => {
     expect(focusPaneTerminal).not.toHaveBeenCalled();
   });
 
+  it("닫힌 터미널의 알림(권한 요청·작업 종료)은 읽음으로 하고 닫혔다고 알린다 — 눌러도 아무 일이 없는 항목이 되지 않게", () => {
+    useWorkbenchStore.setState({ tabs: [], panes: {} });
+    const gone: NotificationItem = {
+      ...notice, id: "perm:old", kind: "intervention", interventionKind: "permission", title: "빌드 권한 요청", workloadId: undefined,
+    };
+    useNotificationStore.getState().push(gone);
+    useNotificationStore.setState({ panelOpen: true });
+    const toast = vi.fn();
+    const el = render({ toast });
+    openFirst(el);
+    expect(toast).toHaveBeenCalledWith(t("notifications.paneClosed"));
+    expect(useNotificationStore.getState().items[0].acknowledged).toBe(true);
+    // 패널은 그대로 열려 있다 — 다른 항목을 고르거나 상세 내용을 읽을 수 있게.
+    expect(useNotificationStore.getState().panelOpen).toBe(true);
+    expect(focusPaneTerminal).not.toHaveBeenCalled();
+
+    // 세션 없는 알림(저장 실패 등)은 애초에 갈 곳이 없다 — "닫혔다"고 하지 않는다.
+    act(() => { useNotificationStore.setState({ items: [{ ...gone, id: "ledger", sessionId: null }] }); });
+    openFirst(el);
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(useNotificationStore.getState().items[0].acknowledged).toBe(false);
+  });
+
   it("대상 터미널이 살아 있는 보류 알림은 그 터미널로 간다", () => {
     useWorkbenchStore.setState({
       tabs: [{ kind: "terminal", id: "tab-1", title: "work", root: makeLeaf("a", "view-a") }],

@@ -78,6 +78,8 @@ function NodeView(props: { node: SplitNode }): JSX.Element {
       resetRatio();
       return;
     }
+    // Cmd·Ctrl과 함께 온 화살표는 분할선 것이 아니다(창 사이 이동 단축키) — 워크벤치의 처리기에 넘긴다.
+    if (event.metaKey || event.ctrlKey) return;
     const horizontalKeys = node.axis === "row"; // 세로 분할선 → 좌우 조작
     const step = event.shiftKey ? DIVIDER_STEP_LARGE : DIVIDER_STEP;
     let delta = 0;

@@ -1360,7 +1360,8 @@ export class MockDaemonClient implements DaemonClient {
   private handoffs = new Map<string, HandoffRule>();
   async handoffRoutes(): Promise<HandoffRoutes> { return { opencode_openai: false, kimi_models: [], kimi_catalog: [] }; }
   async handoffRules(action: HandoffRuleAction): Promise<HandoffRule[]> {
-    if (action.action === "arm") this.handoffs.set(action.source_id, {
+    if (action.action === "arm" || action.action === "arm_automation") this.handoffs.set(action.source_id, {
+      ...(action.action === "arm_automation" ? { automation_rule_id: action.rule_id } : {}),
       source_id: action.source_id, request_id: action.request.request_id, provider: action.provider, status: "armed",
     });
     if (action.action === "resume") {

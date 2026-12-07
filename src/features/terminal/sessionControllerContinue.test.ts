@@ -295,6 +295,11 @@ describe("handoff to a different coding CLI", () => {
       if (action.action !== "arm") throw Error("missing reservation");
       const launch = launches[0];
       expect(action.request).toEqual({ ...launch, request_id: "reserved-id", argv: launch.argv.slice(0, -1) });
+      await controller.reserveHandoff(source, target, "automation-id", false, "rule-id");
+      expect(vi.mocked(client.handoffRules).mock.lastCall?.[0]).toMatchObject({
+        action: "arm_automation", rule_id: "rule-id", source_id: source.sessionId,
+        request: { request_id: "automation-id" },
+      });
       expect(action.after_seq).toBe("5");
       expect(action.resume_on_exit).toBe(kind === "kimi");
       expect(action.prompt_header).toContain("{last_seq}");

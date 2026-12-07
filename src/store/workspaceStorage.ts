@@ -11,7 +11,7 @@
  */
 
 import type { PaneMeta, TabState } from "./workbenchStore";
-import { persistedTitle } from "../features/terminal/osc";
+import { isSpinnerFrame, persistedTitle } from "../features/terminal/osc";
 import { MAX_PANES_PER_TAB, type SplitNode } from "../features/terminal/splitTree";
 import { decodeResumeInfo } from "../features/agentSessions/types";
 
@@ -262,6 +262,12 @@ const savedPaneFields = [
   "leafId", "viewId", "sessionId", "workloadId", "title", "cwd", "resume", "backgroundColor",
 ] as const satisfies readonly (keyof PaneMeta)[];
 
+/**
+ * 저장할 가치가 있는 변화인가. 제목이 스피너 프레임(맨 앞 글리프만 다른 제목)으로만 바뀌었으면
+ * 같은 상태다 — 에이전트가 작업하는 동안 초당 한 번 오는 프레임마다 두 키를 다시 쓰면
+ * WebKit LocalStorage WAL이 시간당 100 MiB 넘게 자란다(2026-12-07 실측). 그 제목은 다음 실제
+ * 저장에 함께 담긴다.
+ */
 function sameWorkspaceInputs(a: SavedWorkspace, b: SavedWorkspace): boolean {
   if (a.tabs !== b.tabs || a.activeTabId !== b.activeTabId || a.focusedLeafId !== b.focusedLeafId) return false;
   if (a.panes === b.panes) return true;
@@ -270,7 +276,8 @@ function sameWorkspaceInputs(a: SavedWorkspace, b: SavedWorkspace): boolean {
   return ids.every((id) => {
     const before = a.panes[id];
     const after = b.panes[id];
-    return before === after || (!!after && savedPaneFields.every((key) => before[key] === after[key]));
+    return before === after || (!!after && savedPaneFields.every((key) =>
+      key === "title" ? before.title === after.title || isSpinnerFrame(before.title, after.title) : before[key] === after[key]));
   });
 }
 

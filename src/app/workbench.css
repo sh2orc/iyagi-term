@@ -1088,6 +1088,15 @@ button.primary {
   color: inherit;
 }
 
+/* 디스크 여유가 데몬 하한(2 GiB) 아래로 떨어진 상태 — 80% 강조는 큰 디스크에서는 늘 켜져
+   있어 신호가 아니다. 위험색·굵게에 뜻을 글자로 적는다. 밝은 테마가 따로 정하는 라벨·강조
+   색보다 확실히 앞서도록 선택자를 길게 썼다(--danger는 테마별 값이다). */
+:root .resource-strip .strip-metrics .strip-segment-critical,
+:root .resource-strip .strip-metrics .strip-segment-critical .strip-label {
+  color: var(--danger);
+  font-weight: 600;
+}
+
 .strip-managed {
   flex: 0 0 auto;
   font: inherit;

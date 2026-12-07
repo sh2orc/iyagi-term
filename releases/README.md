@@ -19,8 +19,8 @@ What changed in each version is in [RELEASE.md](../RELEASE.md). Asset naming:
 3. **Notarize and staple** the DMG (next section), then check that `spctl` reports
    `source=Notarized Developer ID` for the DMG and for the app inside it.
 4. **Record the hash and notes.** Run `shasum -a 256` on the DMG, then add the release notes
-   to `RELEASE.md` and update the download section of `README.md` and `README_KR.md`. Commit
-   with the version bump and push to `main`.
+   to `RELEASE.md` (Korean summary in `RELEASE_KR.md`) and update the download section of
+   `README.md` and `README_KR.md`. Commit with the version bump and push to `main`.
 5. **Publish** the GitHub Release from that commit, attaching the DMG under its dotted name:
 
    ```sh

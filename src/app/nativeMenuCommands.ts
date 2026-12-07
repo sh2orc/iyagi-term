@@ -68,6 +68,10 @@ const TERMINAL_PAGE_COMMANDS: ReadonlySet<NativeMenuCommand> = new Set<NativeMen
   "new-tab",
   "split-row",
   "split-column",
+  "focus-pane-left",
+  "focus-pane-right",
+  "focus-pane-up",
+  "focus-pane-down",
   "copy-selection",
   "paste-terminal",
   "select-all-terminal",
@@ -260,6 +264,17 @@ function runCommand(command: NativeMenuCommand, deps: NativeMenuCommandDeps): vo
     case "split-row":
     case "split-column":
       controller.dispatchShortcut(command);
+      return;
+    case "focus-pane-left":
+    case "focus-pane-right":
+    case "focus-pane-up":
+    case "focus-pane-down":
+      // 다른 화면에서 고르면 돌아온 직후라 창들이 아직 숨겨 있다(크기 0) — 다시 그려진 뒤에 잰다.
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => controller.dispatchShortcut(command));
+      } else {
+        controller.dispatchShortcut(command);
+      }
       return;
     case "broadcast":
       controller.toggleBroadcast();

@@ -22,6 +22,7 @@
 
 mod decide;
 mod guard;
+pub(crate) mod handoff;
 mod inject;
 mod keys;
 mod progress;
@@ -318,6 +319,9 @@ struct TargetRt {
     held_notified: Option<&'static str>,
     /// 쓰기 스레드가 도는 중.
     in_flight: bool,
+    handoff_claimed: bool,
+    // A transferred target accepts input only in its explicitly selected CLI.
+    handoff_agent: Option<String>,
     /// 진행 없음 검사: 지난번 보냄 직전의 작업 트리 지문과 연속으로 그대로였던 횟수.
     tree_fingerprint: Option<u64>,
     stalls: u32,
@@ -367,6 +371,8 @@ impl TargetRt {
             next_fire_mono: None,
             held_notified: None,
             in_flight: false,
+            handoff_claimed: false,
+            handoff_agent: None,
             tree_fingerprint: None,
             stalls: 0,
             fire_now: false,
@@ -377,6 +383,13 @@ impl TargetRt {
             ai_sent: Vec::new(),
             last_failure: None,
             detail: None,
+        }
+    }
+
+    fn accepts_agent(&self, spec: &AutomationSpec, agent: Option<&str>) -> bool {
+        match self.handoff_agent.as_deref() {
+            Some(selected) => agent == Some(selected),
+            None => agent_matches(&spec.agents, agent),
         }
     }
 
@@ -391,6 +404,8 @@ impl TargetRt {
             next_fire_mono: None,
             held_notified: None,
             in_flight: false,
+            handoff_claimed: false,
+            handoff_agent: None,
             tree_fingerprint: None,
             stalls: 0,
             fire_now: false,
@@ -446,7 +461,7 @@ impl TargetRt {
     /// 중이면 쉬는 시간을 접어 곧 다시 부른다. 바뀐 것이 있으면 true.
     fn reconnect_ai(&mut self, now: u64, trigger: &AutomationTrigger) -> bool {
         if self.phase == AutomationTargetPhase::Paused
-            && matches!(self.reason, Some(AI_AUTH | AI_REJECTED))
+            && matches!(self.reason, Some(AI_AUTH | AI_REJECTED | AI_QUOTA))
         {
             self.rearm(now, trigger);
             return true;
@@ -516,7 +531,13 @@ fn limit_reset(limits: Option<&AgentUsageLimits>, now_mono: u64, now_wall: u64) 
         .into_iter()
         .flatten()
         .filter(|window| window.used_percent >= 100)
-        .filter_map(|window| window.resets_at_unix_ms)
+        .map(|window| {
+            window.resets_at_unix_ms.unwrap_or_else(|| {
+                limits
+                    .observed_at_unix_ms
+                    .saturating_add(crate::handoff_rules::LIMIT_FRESH_MS)
+            })
+        })
         .max()
         .map(|reset| {
             if reset >= now_wall {
@@ -742,6 +763,7 @@ const AI_ERROR: &str = "ai-error";
 const AI_RATE_LIMITED: &str = "ai-rate-limited";
 /// AI API가 키를 받지 않는다(대상이 멈춘 이유 — 연결을 고치거나 재개하면 풀린다).
 const AI_AUTH: &str = "ai-auth";
+const AI_QUOTA: &str = "ai-quota";
 /// AI API가 요청을 받지 않는다 — 주소·모델·크레딧(대상이 멈춘 이유 — 연결을 고치거나
 /// 재개하면 풀린다).
 const AI_REJECTED: &str = "ai-rejected";
@@ -949,7 +971,9 @@ fn sync_targets(rt: &mut RuleRt, live: &[Live], now: u64, out: &mut Outbox) {
                     Some(target) => {
                         if terminal.is_none()
                             && target.phase != AutomationTargetPhase::Done
-                            && !target.in_flight
+                            && !target.in_flight && !target.handoff_claimed
+                            // The live snapshot may predate a concurrent transfer.
+                            && !(target.handoff_agent.is_some() && now <= target.clock.attached_at)
                         {
                             target.finish("session-exited");
                             out.event(
@@ -972,6 +996,7 @@ fn sync_targets(rt: &mut RuleRt, live: &[Live], now: u64, out: &mut Outbox) {
             let eligible = |l: &Live| {
                 l.mode == LaunchMode::Shell && agent_matches(&rule.spec.agents, l.agent.as_deref())
             };
+            let transferring = targets.iter().any(|t| t.handoff_claimed);
             for l in live.iter().filter(|l| eligible(l)) {
                 match targets.iter_mut().find(|t| t.session_id == l.session_id) {
                     // 같은 터미널에서 AI CLI를 새로 띄웠다 — 지난 대화의 끝·멈춤·횟수를
@@ -980,7 +1005,8 @@ fn sync_targets(rt: &mut RuleRt, live: &[Live], now: u64, out: &mut Outbox) {
                         if l.agent_pid.is_some()
                             && target.agent_pid.is_some()
                             && target.agent_pid != l.agent_pid
-                            && !target.in_flight =>
+                            && !target.in_flight
+                            && !target.handoff_claimed =>
                     {
                         *target = TargetRt::attached(l.session_id.clone(), now, &rule.spec.trigger);
                         target.agent_pid = l.agent_pid;
@@ -990,6 +1016,9 @@ fn sync_targets(rt: &mut RuleRt, live: &[Live], now: u64, out: &mut Outbox) {
                             target.agent_pid = l.agent_pid;
                         }
                     }
+                    // A launch can make the destination visible before its receipt
+                    // moves the source progress here. Wait one tick to attach new PTYs.
+                    None if transferring => {}
                     None => {
                         // 같은 에이전트가 잠깐 빠졌던 것이면 맡아 둔 진행을 되살린다.
                         let restored = parked
@@ -1016,7 +1045,15 @@ fn sync_targets(rt: &mut RuleRt, live: &[Live], now: u64, out: &mut Outbox) {
             while i < targets.len() {
                 let session_id = &targets[i].session_id;
                 let terminal = live.iter().find(|l| &l.session_id == session_id);
-                if targets[i].in_flight || terminal.is_some_and(eligible) {
+                if targets[i].in_flight
+                    || targets[i].handoff_claimed
+                    || (targets[i].handoff_agent.is_some() && now <= targets[i].clock.attached_at)
+                    || terminal.is_some_and(|l| {
+                        eligible(l)
+                            || targets[i].handoff_agent.is_some()
+                            || targets[i].reason == Some("ai-transferred")
+                    })
+                {
                     i += 1;
                     continue;
                 }
@@ -1104,7 +1141,7 @@ fn step_target(
     if t.phase == AutomationTargetPhase::Paused && !t.in_flight {
         resume_after_quiet_input(spec, t, f, now);
     }
-    if t.in_flight || t.phase == AutomationTargetPhase::Paused {
+    if t.in_flight || t.handoff_claimed || t.phase == AutomationTargetPhase::Paused {
         return;
     }
     let Some(terminal) = live.iter().find(|l| l.session_id == t.session_id) else {
@@ -1146,6 +1183,16 @@ fn step_target(
             Some("user-input"),
             None,
         );
+        return;
+    }
+    // A writer should not compose another instruction for an exhausted CLI
+    // while a handoff is probing the replacement subscription.
+    if spec.writer.is_some() && !t.fire_now && terminal.limit_reset.is_some_and(|reset| reset > now)
+    {
+        t.phase = AutomationTargetPhase::Watching;
+        t.reason = Some("usage-limit");
+        t.next_fire_mono = terminal.limit_reset;
+        t.held_notified = None;
         return;
     }
     let forced = t.fire_now;
@@ -1197,7 +1244,7 @@ fn step_target(
             let blocked = decide::guard(
                 &GuardFacts {
                     guard_suspended: terminal.suspended,
-                    agent_missing: !agent_matches(&spec.agents, terminal.agent.as_deref()),
+                    agent_missing: !t.accepts_agent(spec, terminal.agent.as_deref()),
                     user_input_at: s.last_user_input,
                     // 치다 만 글이 남아 있어도 보낸다 — 쓰는 쪽이 먼저 지운다
                     // (규칙을 정했으면 남은 글 때문에 멈추지 않는다, `claim_over_draft`).
@@ -1479,6 +1526,7 @@ fn compose_for(
                 ..unwritten(AI_RATE_LIMITED, Some(failure.message))
             },
             writer::FailureKind::Auth => unwritten(AI_AUTH, Some(failure.message)),
+            writer::FailureKind::QuotaExhausted => unwritten(AI_QUOTA, Some(failure.message)),
             writer::FailureKind::Rejected => unwritten(AI_REJECTED, Some(failure.message)),
         }),
     }
@@ -1665,7 +1713,7 @@ fn apply_outcome(
         // AI API가 키·요청을 받지 않는다(다시 불러도 같다) — 이 터미널에서 멈추고 알린다.
         // 재개하거나 연결을 고치면 풀린다. AI가 사람을 기다리자고 해서 멈추는 일은 없다
         // (`writer::compose`가 다시 묻고, 그래도 그러면 쉬었다 다시 묻는다).
-        Err(reason @ (AI_AUTH | AI_REJECTED)) => {
+        Err(reason @ (AI_AUTH | AI_REJECTED | AI_QUOTA)) => {
             if !already_done && t.phase != AutomationTargetPhase::Paused {
                 t.phase = AutomationTargetPhase::Paused;
                 t.reason = Some(reason);
@@ -3705,6 +3753,40 @@ mod tests {
         out.fires.pop()
     }
 
+    #[test]
+    fn handoff_preserves_the_writer_budget_and_only_drives_the_selected_cli() {
+        for all in [false, true] {
+            let source = SessionId::generate();
+            let dest = SessionId::generate();
+            let mut rt = ai_rule(&source);
+            rt.rule.spec.agents = Some(vec!["codex".into()]);
+            if all {
+                rt.rule.spec.target = AutomationTarget::All;
+            }
+            let mut live = vec![terminal(&source, Some("codex"))];
+            assert!(ai_step(&mut rt, &live, 0).is_none());
+            let old = &mut rt.targets[0];
+            old.fires = 1;
+            old.ai_sent.push("finish the parser".into());
+            let generation = old.generation;
+            let mut out = Outbox::default();
+            handoff::move_target(&mut rt, generation, &source, &dest, "claude", 1, &mut out);
+            // A replayed receipt or a tick whose snapshot predates the transfer.
+            handoff::move_target(&mut rt, generation, &source, &dest, "claude", 2, &mut out);
+            assert_eq!(out.events.len(), 1);
+            assert!(ai_step(&mut rt, &live, 0).is_none());
+            live.push(terminal(&dest, None));
+            assert!(ai_step(&mut rt, &live, 60_001).is_none());
+            live[1] = terminal(&dest, Some("claude"));
+            let job = ai_step(&mut rt, &live, 60_002).unwrap();
+            assert_eq!(job.session_id, dest);
+            let writer = job.writer.unwrap();
+            assert_eq!(writer.fires, 1);
+            assert_eq!(writer.max_fires, Some(2));
+            assert_eq!(writer.sent, vec!["finish the parser".to_owned()]);
+        }
+    }
+
     fn ai_finish(
         rt: &mut RuleRt,
         job: &FireJob,
@@ -3731,6 +3813,7 @@ mod tests {
                 AI_AUTH,
                 "HTTP 401 Unauthorized: Incorrect API key provided: ***",
             ),
+            (AI_QUOTA, "HTTP 429: insufficient_quota"),
             (
                 AI_REJECTED,
                 "HTTP 404 Not Found: The model `gpt-x` does not exist",

@@ -5,13 +5,14 @@
  * 않는다. 클릭하면 5분 그래프 drawer가 열린다.
  */
 
-import { memo, useContext, useMemo, useRef } from "react";
+import { memo, useContext, useRef } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useI18n } from "../../i18n";
 import { ControllerContext } from "../../app/controllerContext";
 import { useSurfaceFocus } from "../../app/focusTerminal";
 import type { HostSample } from "../../generated/HostSample";
 import type { Metric } from "../../generated/Metric";
-import { useWorkbenchStore } from "../../store/workbenchStore";
+import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { queueWaitText } from "./statusStrings";
 import {
   displayMetric,
@@ -31,15 +32,24 @@ import { summarizeAgents } from "./agentSummary";
 /** buildSegments/emptySegments로 넘기는 번역 함수(useI18n().t와 동일 형태). */
 type TFunc = (key: string, params?: Record<string, string | number>) => string;
 
+/**
+ * 디스크 여유 하한 — 데몬 `retention.rs`의 `DISK_HEADROOM_FLOOR_BYTES`와 같은 값이다(값이
+ * 바뀌면 함께 고친다). 이 아래로 떨어지면 데몬이 비상 정리를 시작하고, 곧 저널 쓰기와 새
+ * 터미널 시작이 실패한다. 사용률 80% 강조(.strip-segment-high)는 큰 디스크에서는 수십 GiB가
+ * 남아도 늘 켜져 있어 이 신호를 대신할 수 없다 — 그래서 절대 여유로 따로 알린다.
+ */
+export const DISK_HEADROOM_FLOOR_BYTES = 2 * 1024 ** 3;
+
 export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
   const { t } = useI18n();
   const host = useWorkbenchStore((s) => s.host);
   const running = useWorkbenchStore((s) => s.workloads.filter((w) => w.mode === "managed" && (w.state === "RUNNING" || w.state === "STARTING")).length);
   const queued = useWorkbenchStore((s) => s.queue.length);
-  // 터미널마다 감지한 에이전트 — 관리 실행이 아니어도(직접 친 claude·codex) 센다.
-  const panes = useWorkbenchStore((s) => s.panes);
+  // 터미널마다 감지한 에이전트 — 관리 실행이 아니어도(직접 친 claude·codex) 센다. 표시줄이
+  // panes에서 읽는 것은 이것뿐이다: 제목(스피너 프레임)·자원 표본으로 panes가 바뀌어도 감지가
+  // 같으면 다시 그리지 않는다 — 원시값만 남긴 요약을 useShallow로 구독한다.
   const activeSessions = useTerminalActivity((s) => s.sessions);
-  const agents = useMemo(() => summarizeAgents(Object.values(panes), activeSessions), [panes, activeSessions]);
+  const agents = useWorkbenchStore(useShallow((s) => agentSummaryView(Object.values(s.panes), activeSessions)));
   // 08-pressure-relief §2: 지금 양보 중인 세션 수. CPU 세그먼트에 붙여
   // "압력 때문에 무엇이 일어나고 있는지"를 압력 문구 옆에서 바로 읽게 한다.
   const yielded = useWorkbenchStore(
@@ -96,7 +106,7 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
         {segments.map((seg) => (
           <span
             key={seg.label}
-            className={`strip-segment${seg.utilization !== null && seg.utilization !== undefined && seg.utilization >= 0.8 ? " strip-segment-high" : ""}`}
+            className={`strip-segment${seg.utilization !== null && seg.utilization !== undefined && seg.utilization >= 0.8 ? " strip-segment-high" : ""}${seg.critical ? " strip-segment-critical" : ""}`}
             title={seg.title}
           >
             <span className="strip-label">{seg.label}</span> {seg.text}
@@ -116,7 +126,7 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
       >
         {agents.total === 0
           ? <span className="strip-agents-none">{t("monitor.strip.noAgents")}</span>
-          : agents.kinds.map((kind) => `${kind.name} ${kind.count}`).join(" · ")}
+          : agents.label}
         {agents.working > 0 ? <span className="strip-agents-working"> · {t("monitor.strip.agentsWorking", { n: agents.working })}</span> : null}
         {agents.waiting > 0 ? <span className="strip-agents-waiting"> · {t("monitor.strip.agentsWaiting", { n: agents.waiting })}</span> : null}
         {/* 관리 실행은 쓸 때만 보인다 — 늘 "0 실행 · 0 대기"면 읽을 것이 없다. */}
@@ -133,12 +143,26 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
   );
 });
 
+/**
+ * 표시줄이 그리는 요약 값 — 종류별 "이름 수"를 이은 글자와 세 수. 모두 원시값이라 감지가
+ * 같으면 useShallow가 같은 객체를 돌려준다.
+ */
+function agentSummaryView(
+  panes: PaneMeta[],
+  activeSessions: ReadonlySet<string>,
+): { label: string; total: number; working: number; waiting: number } {
+  const { kinds, ...counts } = summarizeAgents(panes, activeSessions);
+  return { ...counts, label: kinds.map((kind) => `${kind.name} ${kind.count}`).join(" · ") };
+}
+
 interface StripSegment {
   label: string;
   text: string;
   extra?: string;
   title?: string;
   utilization?: number | null;
+  /** 지금 행동이 필요한 상태다 — 80% 강조와 구분되는 위험색으로 보인다. */
+  critical?: boolean;
 }
 
 function buildSegments(host: HostSample, t: TFunc, yielded = 0): StripSegment[] {
@@ -153,7 +177,11 @@ function buildSegments(host: HostSample, t: TFunc, yielded = 0): StripSegment[] 
   const netTx = displayMetric(net ? net.tx_bytes_per_sec : absent, (v) => formatRate(v));
 
   const disk = host.disks[0] ?? null;
+  const diskFreeBytes = disk ? metricNumber(disk.free_bytes) : null;
   const diskFree = disk ? displayMetric(disk.free_bytes, (v) => formatGiB(parseU64(v) ?? null)) : unavailable(t("monitor.strip.noDisk"));
+  // 여유가 하한 아래다 — 기록 저장·터미널 시작이 실패하기 전에 보이게 한다. 데몬은 이 상태를
+  // 로그에만 남기므로, 앞서 화면의 유일한 단서는 실패 뒤의 toast였다.
+  const diskLow = diskFreeBytes !== null && diskFreeBytes < DISK_HEADROOM_FLOOR_BYTES;
 
   return [
     {
@@ -179,7 +207,11 @@ function buildSegments(host: HostSample, t: TFunc, yielded = 0): StripSegment[] 
       // HostSample 계약에 호스트 단위 디스크 속도가 없다 — "—"와 이유 tooltip.
       label: "Disk",
       text: t("monitor.strip.disk", { rw: UNAVAILABLE, free: diskFree.text }),
-      title: diskFree.unavailableReason ?? t("monitor.strip.noDiskRate"),
+      extra: diskLow ? t("monitor.strip.diskLow") : undefined,
+      critical: diskLow,
+      title: diskLow
+        ? t("monitor.strip.diskLowDetail", { floor: formatGiB(DISK_HEADROOM_FLOOR_BYTES), free: formatGiB(diskFreeBytes) })
+        : diskFree.unavailableReason ?? t("monitor.strip.noDiskRate"),
       utilization: disk ? usedCapacityRatio(metricNumber(disk.free_bytes), metricNumber(disk.capacity_bytes)) : null,
     },
     {

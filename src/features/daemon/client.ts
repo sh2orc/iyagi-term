@@ -138,6 +138,8 @@ export interface RpcErrorDetails {
   retry_after_ms?: number;
   /** Present on STALE_DECISION: the decision currently awaiting an answer. */
   decision_id?: string;
+  /** Present on `credential_*` reasons: the OS status code the credential store returned. */
+  os_status?: number;
 }
 
 /**
@@ -340,6 +342,7 @@ export interface HandoffRoutes {
   kimi_catalog: string[];
 }
 export interface HandoffRule {
+  automation_rule_id?: string;
   source_id: string;
   request_id: string;
   provider: string;
@@ -353,8 +356,10 @@ export type HandoffRuleAction =
   | { action: "list" }
   | { action: "cancel" | "ack" | "resume"; source_id: string; request_id: string }
   | { action: "clear"; source_id: string; after_seq: string }
-  | { action: "arm"; source_id: string; pid: number; agent: string; conversation: string | null; after_seq: string; resume_on_exit?: boolean;
-      provider: string; model: string; request: LaunchRequest; prompt_header: string };
+  | (({ action: "arm" } | { action: "arm_automation"; rule_id: string }) & {
+      source_id: string; pid: number; agent: string; conversation: string | null; after_seq: string;
+      resume_on_exit?: boolean; provider: string; model: string; request: LaunchRequest; prompt_header: string;
+    });
 
 export interface HandoffContext {
   recent: string;

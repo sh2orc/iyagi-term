@@ -83,15 +83,23 @@ async function expectTyped(
   }, { timeout: 5_000 }).toEqual({ text, elsewhere: 0 });
 }
 
-async function shortcuts(page: Page): Promise<{ split: string; closePane: string; nextTab: string; prevTab: string; palette: string; search: string }> {
+async function shortcuts(page: Page): Promise<{
+  split: string; splitDown: string; closePane: string; nextTab: string; prevTab: string; palette: string; search: string;
+  paneLeft: string; paneRight: string; paneUp: string; paneDown: string;
+}> {
   const darwin: boolean = await page.evaluate(async () => (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");
   return {
     split: darwin ? "Meta+d" : "Control+Shift+d",
+    splitDown: darwin ? "Meta+Shift+d" : "Control+Shift+e",
     closePane: darwin ? "Meta+w" : "Control+Shift+w",
     nextTab: darwin ? "Meta+Shift+BracketRight" : "Control+PageDown",
     prevTab: darwin ? "Meta+Shift+BracketLeft" : "Control+PageUp",
     palette: darwin ? "Meta+Shift+p" : "Control+Shift+p",
     search: darwin ? "Meta+f" : "Control+Shift+f",
+    paneLeft: darwin ? "Meta+ArrowLeft" : "Control+Shift+ArrowLeft",
+    paneRight: darwin ? "Meta+ArrowRight" : "Control+Shift+ArrowRight",
+    paneUp: darwin ? "Meta+ArrowUp" : "Control+Shift+ArrowUp",
+    paneDown: darwin ? "Meta+ArrowDown" : "Control+Shift+ArrowDown",
   };
 }
 
@@ -119,6 +127,77 @@ test("typing reaches the focused pane right after a split, by shortcut and by th
   // The button keeps its own focus: the pane it created must still take the keyboard.
   await page.locator(".shell-picker > button.primary").first().click();
   await expectTyped(page, "after button");
+});
+
+test("arrow shortcuts move the keyboard focus between split panes and never type into a terminal", async ({ page }) => {
+  // Before this, panes could only be told apart with the mouse: Tab is terminal input, and no
+  // modified arrow key did anything. Cmd+arrows (Ctrl+Shift+arrows elsewhere) now move the focus
+  // to the neighbouring pane; at an edge, or from a focused divider, the pane still owns the keys.
+  const keys = await shortcuts(page);
+  // Panes as drawn: position decides which one is left/right/above/below.
+  const panes = (): Promise<Array<{ leafId: string; focused: boolean; left: number; top: number }>> =>
+    page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".terminal-pane")].map((pane) => ({
+      leafId: pane.dataset.leafId!, focused: pane.classList.contains("focused"),
+      left: pane.getBoundingClientRect().left, top: pane.getBoundingClientRect().top,
+    })));
+  const focusedLeaf = async (): Promise<string> => (await panes()).find((pane) => pane.focused)!.leafId;
+  // Presses a shortcut and checks that it reached no terminal.
+  const quiet = async (key: string): Promise<void> => {
+    await page.evaluate(() => { (window as unknown as ReceivedWindow).__received = []; });
+    await page.keyboard.press(key);
+    await page.waitForTimeout(100);
+    expect(await received(page), `${key} types nothing`).toEqual([]);
+  };
+
+  await page.keyboard.press(keys.split);
+  const [first, second] = (await panes()).sort((a, b) => a.left - b.left);
+  const left = first.leafId;
+  const right = second.leafId;
+  expect(second.focused, "the pane created by the split takes the focus").toBe(true);
+  await expectTyped(page, "right pane");
+
+  await quiet(keys.paneLeft);
+  expect(await focusedLeaf()).toBe(left);
+  await expectTyped(page, "left pane");
+  // No pane above the left one: the focus stays.
+  await quiet(keys.paneUp);
+  expect(await focusedLeaf()).toBe(left);
+  await expectTyped(page, "still left");
+  await quiet(keys.paneRight);
+  expect(await focusedLeaf()).toBe(right);
+  await expectTyped(page, "right again");
+
+  // Split the right pane: right-top and right-bottom, the new one focused.
+  await page.keyboard.press(keys.splitDown);
+  await expect(page.locator(".terminal-pane")).toHaveCount(3);
+  const column = (await panes()).filter((pane) => pane.leafId !== left).sort((a, b) => a.top - b.top);
+  const [top, bottom] = column.map((pane) => pane.leafId);
+  expect(column[1].focused).toBe(true);
+  await expectTyped(page, "bottom");
+  await quiet(keys.paneUp);
+  expect(await focusedLeaf()).toBe(top);
+  await expectTyped(page, "top");
+  await quiet(keys.paneLeft);
+  expect(await focusedLeaf()).toBe(left);
+  await expectTyped(page, "top to left");
+  await quiet(keys.paneDown);
+  expect(await focusedLeaf()).toBe(left);
+  // Back to the right: the two right-hand panes are equally far, so the upper one is taken.
+  await quiet(keys.paneRight);
+  expect(await focusedLeaf()).toBe(top);
+  await expectTyped(page, "back to top");
+  await quiet(keys.paneDown);
+  expect(await focusedLeaf()).toBe(bottom);
+  await expectTyped(page, "bottom again");
+
+  // A focused divider used to swallow modified arrows by moving itself; the shortcut wins now.
+  const divider = page.locator('[role="separator"]').first();
+  await divider.focus();
+  const ratio = await divider.getAttribute("aria-valuenow");
+  await quiet(keys.paneLeft);
+  expect(await divider.getAttribute("aria-valuenow")).toBe(ratio);
+  expect(await focusedLeaf()).toBe(left);
+  await expectTyped(page, "after divider");
 });
 
 test("typing reaches the focused pane right after a tab switch, by shortcut and by clicking a tab", async ({ page }) => {

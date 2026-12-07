@@ -3,7 +3,81 @@
 Installers are published as [GitHub Releases](https://github.com/sh2orc/iyagi-term/releases),
 one per version (tag `v<version>`), and the latest is linked from the [README](README.md#download)
 with its SHA-256. How releases are built, signed, notarized and published:
-[releases/README.md](releases/README.md).
+[releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
+
+## 0.1.28 — 2026-12-07
+
+Split panes can be switched from the keyboard, Auto Input can hand a task to another AI when quota
+runs out, and a full disk or a keychain refusal is now shown in the app instead of only in the
+daemon log.
+
+### Terminal
+
+- **Move between split panes from the keyboard.** macOS `Cmd+←` `→` `↑` `↓`, Windows/Linux
+  `Ctrl+Shift+←` `→` `↑` `↓` move the focus to the nearest pane in that direction; at an edge it
+  stays where it is. `Option`/`Alt`+arrows are left to the terminal as Meta, which is why
+  iTerm2's and VS Code's `Cmd+Option+arrows` are not used. The combos can be changed under
+  Settings › Shortcuts, and the menu bar has the same four commands. In text fields `Cmd`+arrows
+  still move the caret.
+- **Claude Code's title spinner no longer rewrites saved state every second.** Claude Code now
+  animates the terminal title with `◐`/`◑`. Every frame changed the saved workspace and workload
+  titles, so both were written to local storage about once a second per working pane (about
+  120 MiB an hour of WebKit storage log on one machine). A spinner frame no longer counts as a
+  change; only a real title change is saved, and the pane header and status strip no longer
+  redraw on every frame.
+- The split divider no longer moves when `Cmd`/`Ctrl`+arrow is pressed while it has focus.
+
+### Auto input
+
+- **Hand the task to another AI when quota runs out.** A new rule has **When quota runs out**:
+  **Switch to an available AI automatically**, or a chosen CLI. Creating the rule schedules one
+  switch for each running target AI terminal; an existing rule has **Schedule automatic
+  handoff**, and **Choose an AI to take over at the limit** sets the model and effort per
+  terminal. When the CLI uses up its allowance or the writer API reports an exhausted quota, the
+  daemon checks the selected CLI's subscription and passes it the goal and the recent work in
+  the same directory, once. The rule keeps its send count and stop conditions. If the writer API
+  ran out, the new CLI works from the goal and auto input resumes once the API connection is
+  restored.
+- **Keychain errors say what happened.** Saving, reading or removing the API key failed with one
+  message, "the OS credential store is unavailable", whatever the cause, and the cause was
+  discarded. The message now says which step failed, why (keychain locked, access refused — for
+  example a key saved by another build —, no keychain, key missing) and what to do, with the OS
+  status code, which is also written to the daemon log.
+- **AI connection** button on a rule paused by a key or connection problem: it opens the rule
+  with the saved connection and the cursor in the key field. Saving restarts the rules that
+  paused on a connection problem.
+- Every Auto Input change that adds a notification-center item also shows a desktop
+  notification, so a rule paused on a bad key or ended at its end time is not silent while the
+  window is hidden.
+
+### Disk and storage
+
+- **The status strip warns when disk space is low.** Below 2 GiB free (the daemon's own floor),
+  the disk segment shows "· disk space low" with an explanation. Before, the only cue was the
+  80 %-used highlight, which stays on for most large disks.
+- **Failed writes reach the notification center.** When terminal history cannot be written to
+  disk ("Terminal history is not being saved") or the resource ledger cannot be saved ("The
+  resource ledger is not being saved"), one notice per episode appears with the reason. Before,
+  both were only in the daemon log. Saving resumes on its own once space is back.
+
+### Notifications
+
+- Opening a notice whose terminal is closed says "That terminal is closed" and marks the notice
+  read, instead of doing nothing.
+
+### Upgrading
+
+- The terminal, status strip and notification changes are in the app and apply once 0.1.28 is
+  installed. Quota handoff, the keychain messages and the storage notices come from the daemon
+  and apply after a restart: when Settings › General offers a restart for the older daemon,
+  press **Restart**. Restarting ends open terminals; agent conversations can be resumed from
+  each pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- Windows installers for 0.1.28 have not been built yet; Windows stays on 0.1.25.
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.28_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.28/IYAGI.Term_0.1.28_aarch64.dmg) | `9bd9abe57e3c3d893768d47db08b423b0f27c34087ae6667cd429b95b95eaf2b` |
 
 ## 0.1.27 — 2026-12-07
 

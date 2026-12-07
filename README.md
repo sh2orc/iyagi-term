@@ -27,11 +27,11 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.27](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.27)** (2026-12-07) —
-Terminals reattach on their own after a short connection problem instead of showing the red
-"Could not attach to the session" overlay, and paste during replay is kept. macOS only; Windows
-stays on [0.1.25](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.25).
-See [what's new](#whats-new-in-0127).
+**Latest: [0.1.28](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.28)** (2026-12-07) —
+Move between split panes with `Cmd`+arrow keys, let another AI take over an Auto Input task when
+quota runs out, and see low disk space and failed writes in the app. macOS only; Windows stays on
+[0.1.25](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.25).
+What changed in every version: [RELEASE.md](RELEASE.md).
 
 <p align="center">
   <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
@@ -44,18 +44,18 @@ See [what's new](#whats-new-in-0127).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.27_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.27/IYAGI.Term_0.1.27_aarch64.dmg) | 18 MB | `45d3b74a2d1be197393a9b9a2955b1cf49a3c67f75366529107f6c5a017886d7` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.28_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.28/IYAGI.Term_0.1.28_aarch64.dmg) | 18 MB | `9bd9abe57e3c3d893768d47db08b423b0f27c34087ae6667cd429b95b95eaf2b` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.25_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_x64-setup.exe) | 12 MB | `acf2d6fd373a00407933ee726ec347a4c199f068bf19e82cee98fa2c0f22ae6a` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.25_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_x64_en-US.msi) | 17 MB | `0b860db9e6f33962b0c8d467a02e624f87148a1bca1175147e9ea6e80b009be5` |
 
-Windows installers for 0.1.27 have not been built yet, so the Windows button and rows
+Windows installers for 0.1.28 have not been built yet, so the Windows button and rows
 above point to 0.1.25.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.27_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.28_aarch64.dmg
 ```
 
 ```powershell
@@ -109,264 +109,15 @@ installer and notes. Until 0.1.2 the DMGs were committed under `releases/`; they
 as release assets.
 </details>
 
-## What's new in 0.1.27
-
-- **Terminals reattach on their own.** A timed-out attach or a reconnect that stopped halfway used
-  to leave every pane on a red "Could not attach to the session" overlay until you pressed Retry.
-  A pane now stays on "Replaying history…" and retries by itself; the overlay is left for a session
-  that is gone or a failure that lasts about a minute.
-- **A busy request no longer closes the daemon connection.** Events queued behind one request
-  could fill the connection's queue and close it. The daemon now drains the queue while a request
-  runs.
-- **Paste during replay is kept**, and Auto Input buttons show a request in flight and keep a
-  failed one visible.
-- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.26
-
-- **Opening Auto Input no longer disconnects the app.** The rule list's recent changes outgrew the
-  64 KiB message limit, and the daemon closed the whole connection, which showed "rpc timed out" in
-  the AI connection box and broke attach and input with it. The list now sends the newest changes
-  that fit, and an oversized answer fails only its own call.
-- **Keys typed while a terminal catches up are kept** and sent in order once it is live, instead of
-  being dropped during attach or replay.
-- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.25
-
-- **Typing goes back to the terminal.** After a split, a tab switch, closing a pane or dialog, or
-  using the bell, status bar, shell picker or tab menu, the pane you see takes input again. Toolbar
-  buttons no longer take focus on a click, dialogs take focus and close with Esc, and Tab into a
-  pane makes it the focused pane.
-- **No more "rpc timed out" from a slow call.** AI writer connection calls, session search and the
-  process list run off the connection's request loop, so an unreachable AI address no longer
-  blocks attach and input.
-- **Login item.** Safe when two app processes register at once, and the row says when macOS needs
-  background activity approval.
-- **Auto Input and Settings.** A half-written rule survives leaving the page; Reset to defaults
-  keeps integrations, shortcuts and trackpad settings; clearing a custom font applies right away.
-- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.24
-
-- **Terminal handoff.** A session can be handed to Claude, Codex, OpenCode or Kimi with an excerpt
-  from its journal; automatic handoff can continue a session when its usage limit is reached.
-- **Git branch in the header.** The terminal header shows the current branch.
-- **Palette, search and layouts.** Command palette and search dialogs, and a dialog to move tabs
-  between layouts.
-- **Missions, monitor and settings.** Mission screens, the resource monitor and settings (Shortcuts
-  and Terminal panels) were reworked, and startup shows a loading state while the daemon comes up.
-
-## What's new in 0.1.23
-
-- **Auto input: Codex turns without hooks.** "When the response finishes" sees a Codex turn end
-  from Codex's own session log, so it works without registering and trusting the Codex hook.
-- **Auto input: sends to Codex submit.** Text no longer stays in Codex's input with an empty line
-  under it when Codex was busy as it arrived.
-- **Auto input: no stopping for you.** A half-typed line is cleared and the rule sends, and the AI
-  writer decides where you would step in instead of pausing (HOLD). It still ends a terminal when
-  the goal is met.
-- **AI writer and page.** Failures are sorted by what fixes them, secrets in the output are masked
-  before they go to the API, and Create stays in view on the Auto Input page.
-- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.22
-
-- **Auto input: no stall on a background shell.** When Claude ends its turn with a shell still
-  running in the background (a dev server, a watcher), "when the response finishes" now sends
-  instead of waiting for that shell.
-- **Auto input: why a rule waits.** The rule list shows "the AI CLI is working" while the agent
-  still reports work, such as background agents after an interim report.
-- **Auto input fixes.** Typing after an automatic resume pauses the terminal again, a typed API key
-  is sent only to its own server, and several page layout fixes.
-- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.21
-
-- **Auto input: pick the model from a list.** Enter the API address and key and the AI connection
-  loads the models that address offers into a dropdown; you can still type a model id.
-- **Auto input: paused terminals resume.** A terminal paused because you typed in it resumes once
-  you have not typed there for a while (2 minutes by default, set per rule, or never). A pause where
-  the AI asked for you still waits for Resume.
-- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.20
-
-- **Terminal display after sleep.** Glyphs that the GPU reclaimed while the Mac slept or the
-  window was hidden are uploaded again, so text no longer goes blank or garbled. Closed renderers
-  are reused, so a live pane keeps its WebGL context while you switch tabs.
-- **Scheduled commands in pages.** The schedule list loads 50 rows at a time, and scheduled and
-  auto-continue input waits out approval menus, password prompts and your own typing.
-- **Auto input history in the database.** The last 1,000 events survive a daemon restart, the rule
-  form is split into guided steps, and a missing CLI is reported separately from a spawn failure.
-- **Windows.** `ccd` and `ccg` can be installed into PowerShell 7 and Windows PowerShell profiles.
-- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.19
-
-- **Auto input: “AI writes it.”** Give a rule a goal and connect an OpenAI-compatible API
-  (address, model, key — OpenAI, OpenRouter, Ollama, LM Studio and the like). Each time the rule
-  fires, the AI reads the terminal's recent output and writes the next instruction; when the goal
-  is met it ends that terminal, and when you should look it pauses it and tells you why. The key
-  stays in the OS keychain; note that terminal output is sent to that API.
-- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.18
-
-- **“When the response ends” works in new Claude Code sessions.** In a session that had not saved
-  a conversation yet (just started, or right after `/clear`), auto input missed the end of the
-  first response and typed nothing. It sees it now, and a brand-new session waits for its first
-  response to end instead of getting the text right away.
-- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.17
-
-- **Scheduled sends submit in AI CLIs.** A command scheduled into Claude Code or Codex was typed
-  but not submitted, and the next automatic send typed below it. Automatic sends now type the
-  text, wait until the terminal has shown it, then press Enter on their own, and they hold
-  instead of typing below text that was not submitted.
-- **Upgrading.** Restart the daemon from Settings › General. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.16
-
-- **Auto input.** A new page (top-bar button, menu bar, pane right-click menu, command palette)
-  for rules that type a text and press Enter in chosen terminals when an AI CLI finishes its
-  response, every N minutes, after output goes quiet or when a phrase appears. Rules can send
-  steps in order and stop on a phrase, after a number of runs, after unchanged turns or at an end
-  time; **Send now** sends once. It holds and tells you why instead of sending into an approval
-  menu, a password prompt, half-typed input or an AI CLI waiting for your answer.
-- **One-off timed sends** moved onto the same page and get the same safety checks.
-- **Upgrading.** Restart the daemon from Settings › General. For Codex, apply its hook again in
-  Settings › Integrations to add `Stop`. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.15
-
-Windows installers only; macOS is still on 0.1.14. No feature changes: the source is 0.1.14 plus
-Windows build fixes, lint cleanups, and CI moved to GitHub-hosted runners.
-
-## What's new in 0.1.14
-
-- **GLM-5.4 preset.** Settings › Integrations › Z.ai Coding Plan › Main model offers
-  `glm-5.4[1m]`; the default stays `glm-5.3[1m]`.
-- **Custom model ids.** Pick **Custom…** and type any Z.ai id (lowercase, starting with `glm`,
-  e.g. `glm-5.4[1m]`). Panes, `ccg` and the generated launch-profile script all accept it, and the
-  1M compaction window is set only for ids ending in `[1m]`. Re-apply Launch profiles › ccd / ccg
-  to move `ccg` to the new model. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.13
-
-- **Up to 10 panes per tab.** Splitting, moving a pane to another tab, dropping a pane onto a
-  tab and merging tabs now stop at 10 panes instead of 8; the limit message shows the new count.
-- **Two rows of five.** Regrouping by project lays a tab out in two rows of up to five: 9 panes
-  become 5 over 4, 10 become 5 over 5, and larger groups are split across tabs of up to 10.
-  Splitting by hand still divides the focused pane, as before. Full notes:
-  [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.12
-
-- **`kimi-code` is detected.** Panes running the Kimi Code CLI under its `kimi-code` binary
-  (for example `~/.kimi-code/bin/kimi-code`) were not recognized; only `kimi` was. They now get
-  the agent badge with provider, model and effort, working/waiting markers and a place in the
-  status bar's agent count, which lists Kimi after OpenCode. Restart the daemon from
-  Settings › General to apply it.
-- **The window title names the agent.** It used to add only the model and effort of the focused
-  pane's agent; it now starts with the agent's name — `Kimi Code · K3.1 Pro · high`,
-  `Codex · gpt-5.6-sol · high`, `Z.ai · glm-5.3` for Claude Code on GLM. Full notes:
-  [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.11
-
-- **Works behind corporate TLS inspection.** The app and the daemon now trust the certificates
-  in the macOS keychain together with their bundled Mozilla roots, so a company CA (ePrism and
-  similar) installed on the Mac is accepted: usage gauges, the Kimi login refresh, the gateway
-  and auto-continue's network check no longer fail TLS behind such a proxy. CLIs running inside
-  terminals still use their own trust settings (e.g. `NODE_EXTRA_CA_CERTS`). Restart the daemon
-  from Settings › General to apply it there. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.10
-
-- **Kimi CLI login that stays usable.** When the `kimi` CLI's access token has expired or is
-  rejected, the app now refreshes it through the CLI's OAuth endpoint, holding the CLI's own
-  `oauth/<slot>.lock` so the two never rotate the refresh token at once, and writes the new
-  token back to the CLI's credential file (`0600`). 0.1.9 used the token only while it was
-  still valid. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.9
-
-- **Kimi usage that reads, membership only.** The gauge uses the `kimi` CLI login while its token
-  is valid (read-only, never refreshed) or a membership key, in whichever region (kimi.ai or
-  kimi.com) accepts it — 0.1.8 asked only kimi.com and sent the key without `Bearer`. The
-  pay-as-you-go Open Platform and the `cck` launcher are removed; the Kimi CLI is a built-in
-  launch profile instead. Re-apply the shell commands once if you installed them in 0.1.8.
-  Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.8
-
-- **Kimi integration.** Settings › Integrations › Kimi stores Kimi Code membership and Open
-  Platform keys in separate encrypted slots. The new `cck` shell command starts Claude Code on
-  the selected platform and model (K3 or K3.1 Pro, 1M/256K context), the usage popover shows
-  membership quota and Open Platform balance, and the `kimi` CLI is detected in panes with its
-  model and provider. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.7
-
-- **Cleaner WebGL glyph atlas in long sessions.** Clearing the atlas now checks and resets
-  every page, not just the first, so glyphs left on merged pages can no longer reappear as
-  fragments of other characters. If the atlas layout keeps changing within one frame, the
-  pane switches to the DOM renderer (WebGL returns shortly after) instead of drawing stale
-  coordinates. Full notes: [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.6
-
-- **The tab bar reveals the group you swipe to.** A two-finger swipe to a group scrolled out
-  of the tab bar now scrolls the bar just enough to bring it into view — and leaves the
-  position untouched when the group is already visible. Full notes:
-  [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.5
-
-- **Resource governance.** Memory pressure freezes workloads in stages — the pane you are
-  watching last — and revives them automatically as headroom returns. CPU monopolists yield,
-  admission limits scale to the host, and process accounting is native (the daemon's own CPU
-  cost dropped). Agent starts queue up instead of thundering.
-- **Crisp glyphs on fractional DPI.** Windows 125 %/150 % scaling no longer smears text: the
-  glyph atlas bakes at integer device pixels and the canvas keeps its exact size. Full notes:
-  [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.4
-
-- **Held keys repeat on macOS.** Holding a letter key — `h`/`j`/`k`/`l` in vim, for example — now
-  repeats like the arrow keys instead of moving once and stopping. Full notes:
-  [RELEASE.md](RELEASE.md).
-
-## What's new in 0.1.3
-
-- **Token usage observatory** (Settings › Integrations). Z.ai-routed Claude Code terminals can
-  send their model requests through a loopback gateway in the daemon. It keeps a per-session
-  token ledger and has a **kill switch** that refuses every routed request at once. Bodies are
-  never stored, and the real API key never reaches the terminal. Off by default.
-- **API key pool.** Register several Z.ai keys and the gateway rotates them per session
-  (round-robin or fill-first). A rate-limited key rests while the same request moves on to the
-  next key, and a key that fails authentication is set aside until you register it again.
-- **`Shift+Space` for every CJK input source.** The input-source toggle now works with Chinese
-  and Japanese input sources as well as Korean.
-- **Regroup names tabs after their project.** Tabs are named after the project folder, with
-  `-2`, `-3`… when two projects share a name.
-- **WebGL renderer.** A fix that had been missing from the shipped bundle is back, so resizing
-  no longer throws away and redraws the glyph atlas. A GPU that keeps losing contexts no longer
-  makes panes flip between renderers.
-
-After upgrading, open **Settings › General** and restart the daemon if it says a newer version is
-installed — the gateway needs the 0.1.3 daemon. Full notes: [RELEASE.md](RELEASE.md).
-
 ## Quick start
 
 1. macOS: open the DMG and drag **IYAGI Term** into Applications. Windows: run the installer.
    The shortcuts below are the macOS ones; see [Features](#features) for Windows.
 2. Run `claude`, `codex` or `opencode` in any pane as you always do. IYAGI detects them by
    process and shows the agent, model and working/waiting state in the pane header.
-3. Split with `Cmd+D` / `Cmd+Shift+D`. Open the command palette with `Cmd+Shift+P`, settings with
-   `Cmd+,` and the managed-run queue with `Cmd+B`.
+3. Split with `Cmd+D` / `Cmd+Shift+D` and move between split panes with `Cmd`+arrow keys. Open
+   the command palette with `Cmd+Shift+P`, settings with `Cmd+,` and the managed-run queue with
+   `Cmd+B`.
 4. Close the window — terminals keep running in the daemon. Reopen the app and they reattach
    with their history.
 
@@ -413,6 +164,10 @@ level, where the work actually runs:
 - Tabs and nested splits, up to 10 panes per tab (macOS `Cmd+D` / `Cmd+Shift+D`; Windows/Linux
   `Ctrl+Shift+D` / `Ctrl+Shift+E`). Drag dividers or move them with the arrow keys;
   double-click evens them out
+- **Move between split panes from the keyboard** — macOS `Cmd+←` `→` `↑` `↓`, Windows/Linux
+  `Ctrl+Shift+←` `→` `↑` `↓`. The focus goes to the neighbouring pane in that direction and
+  stays put at an edge. iTerm2's and VS Code's `Cmd+Option+arrows` are not used, because `Option`
+  stays the terminal's Meta. The combos can be changed under Settings → Shortcuts
 - Shell picker with detected shells and a default shell
 - Per-pane zoom (`Cmd/Ctrl` `=` `-` `0`), input broadcast to every pane in the tab
   (`Cmd+Shift+B` / `Ctrl+Shift+B`), and search over the scrollback or the whole session journal
@@ -448,6 +203,13 @@ level, where the work actually runs:
   send passes the goal and the terminal's recent output (up to about 12,000 characters) to that
   API and types the instruction it returns; values in that output that look like keys, tokens or
   passwords are masked before it is sent. By default, the rule ends for that terminal when the AI reports completion.
+  In a new rule, set **When quota runs out** to **Switch to an available AI automatically** or select a CLI.
+  Creating the rule schedules one switch for each currently running target AI terminal. On an existing rule, use
+  **Schedule automatic handoff**. For per-terminal model and effort choices, use **Choose an AI to take over at the limit**.
+  If the CLI exhausts its usage allowance or the writer API reports exhausted quota, the daemon checks the
+  selected CLI’s subscription and passes it the goal and work history in the same directory. The rule keeps
+  its send count and stop conditions. If the writer API ran out of quota, the new CLI works from the goal
+  and further automatic input resumes when you restore the API connection.
   Select **Continue without a send limit** to keep sending instructions after completion until
   you pause the rule or a configured stop condition is reached. It never pauses to wait for you: when the agent asks something, lacks a key
   or faces a risky step, the AI decides (the safest way that still moves toward the goal) and

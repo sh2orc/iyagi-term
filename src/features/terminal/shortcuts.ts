@@ -19,6 +19,9 @@
  *   Ctrl+M(CR)은 그대로 터미널에 간다.
  * - 일시정지 모두 재개 Cmd+Shift+R / Ctrl+Shift+R(08 §5). 자원 가드가 일시정지한
  *   작업 전체를 한 번에 재개한다 — 맨 Cmd+R·맨 Ctrl+R은 터미널에 남겨 둔다.
+ * - 분할 창 사이 이동 Cmd+←/→/↑/↓ / Ctrl+Shift+←/→/↑/↓. 초점 pane을 그 방향의
+ *   이웃 창으로 옮긴다. iTerm2·VS Code의 Cmd+Alt+화살표는 쓰지 않는다 — Alt는
+ *   터미널의 Meta다(아래 조건 ②). 맨 화살표·Shift+화살표는 터미널 입력이다.
  * - Windows/Linux Ctrl+D는 셸 EOF(0x04)로 전달(=앱 액션 아님),
  *   Ctrl+C는 선택 유무와 무관하게 터미널 interrupt 입력.
  * - 앱 단축키에 일치하는 경우에만 preventDefault한다(반환값 non-null).
@@ -44,7 +47,11 @@ export type ShortcutAction =
   | "next-tab" // 다음 탭(Cmd+Shift+] / Ctrl+PageDown)
   | "prev-tab" // 이전 탭(Cmd+Shift+[ / Ctrl+PageUp)
   | "new-mission" // 새 AI 작업 대화상자(Cmd+Shift+M / Ctrl+Shift+M)
-  | "resume-all"; // 일시정지(자원 가드) 작업 전체 재개(Cmd+Shift+R / Ctrl+Shift+R)
+  | "resume-all" // 일시정지(자원 가드) 작업 전체 재개(Cmd+Shift+R / Ctrl+Shift+R)
+  | "focus-pane-left" // 초점 pane을 그 방향의 이웃 창으로(Cmd+← / Ctrl+Shift+←)
+  | "focus-pane-right"
+  | "focus-pane-up"
+  | "focus-pane-down";
 
 export interface KeyEventLike {
   key: string;
@@ -102,7 +109,19 @@ export const OVERRIDABLE_ACTIONS: readonly ShortcutAction[] = [
   "prev-tab",
   "new-mission",
   "resume-all",
+  "focus-pane-left",
+  "focus-pane-right",
+  "focus-pane-up",
+  "focus-pane-down",
 ];
+
+/** 창 사이 이동 액션과 그 화살표 code — 액션 이름의 방향과 한 쌍이다. */
+const FOCUS_PANE_DIRECTIONS = {
+  "focus-pane-left": "ArrowLeft",
+  "focus-pane-right": "ArrowRight",
+  "focus-pane-up": "ArrowUp",
+  "focus-pane-down": "ArrowDown",
+} as const;
 
 /** 바인딩이 터미널 통과키(예약)인가 — 재정의 대상으로 금지(조건 ②). */
 export function isReservedForTerminal(binding: KeyBinding): boolean {
@@ -213,6 +232,11 @@ function candidateCodes(action: ShortcutAction, platform: Platform): string[] {
       return ["KeyM"];
     case "resume-all":
       return ["KeyR"];
+    case "focus-pane-left":
+    case "focus-pane-right":
+    case "focus-pane-up":
+    case "focus-pane-down":
+      return [FOCUS_PANE_DIRECTIONS[action]];
     default:
       return [];
   }
@@ -280,6 +304,12 @@ function defaultBindingFor(
       return { code: "KeyM", ctrl: !mac, meta: mac, shift: true };
     case "resume-all":
       return { code: "KeyR", ctrl: !mac, meta: mac, shift: true };
+    case "focus-pane-left":
+    case "focus-pane-right":
+    case "focus-pane-up":
+    case "focus-pane-down":
+      // macOS는 맨 Cmd+화살표, 그 외는 다른 앱 조합처럼 Ctrl+Shift+화살표.
+      return { code: FOCUS_PANE_DIRECTIONS[action], ctrl: !mac, meta: mac, shift: !mac };
     default:
       return null;
   }
@@ -335,6 +365,10 @@ const HINT_KEY_NAMES = new Map<string, string>([
   ["NumpadAdd", "+"],
   ["NumpadSubtract", "-"],
   ["Numpad0", "0"],
+  ["ArrowLeft", "←"],
+  ["ArrowRight", "→"],
+  ["ArrowUp", "↑"],
+  ["ArrowDown", "↓"],
 ]);
 
 function hintKeyName(code: string): string {
@@ -459,6 +493,15 @@ function defaultShortcut(event: KeyEventLike, ctx: ShortcutContext): ShortcutAct
       case "KeyR":
         // Cmd+Shift+R — 일시정지 작업 모두 재개. 맨 Cmd+R은 앱이 가져가지 않는다.
         return event.shiftKey ? "resume-all" : null;
+      case "ArrowLeft":
+        // Cmd+화살표 — 분할 창 사이 이동. Shift가 함께면 터미널에 남긴다.
+        return event.shiftKey ? null : "focus-pane-left";
+      case "ArrowRight":
+        return event.shiftKey ? null : "focus-pane-right";
+      case "ArrowUp":
+        return event.shiftKey ? null : "focus-pane-up";
+      case "ArrowDown":
+        return event.shiftKey ? null : "focus-pane-down";
       default:
         return null;
     }
@@ -506,6 +549,14 @@ function defaultShortcut(event: KeyEventLike, ctx: ShortcutContext): ShortcutAct
       return "new-mission";
     case "KeyR":
       return "resume-all";
+    case "ArrowLeft":
+      return "focus-pane-left";
+    case "ArrowRight":
+      return "focus-pane-right";
+    case "ArrowUp":
+      return "focus-pane-up";
+    case "ArrowDown":
+      return "focus-pane-down";
     default:
       return null;
   }

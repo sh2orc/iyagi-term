@@ -730,7 +730,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
           </button>
         </div>
       ) : null}
-      {page === "automation" ? <Suspense fallback={loading}><AutomationPage client={props.client} /></Suspense> : null}
+      {page === "automation" ? <Suspense fallback={loading}><AutomationPage client={props.client} handoffController={controller} /></Suspense> : null}
       {/* 토스트는 워크벤치 밖에 둔다 — 설정·배치 편집 화면이 떠 있어도(워크벤치 숨김) 막힌 이유·삭제 안내가 보여야 한다. */}
       {toast ? (
         <div className="toast" role="status" onClick={() => setToast(null)}>

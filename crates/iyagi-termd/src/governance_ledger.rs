@@ -63,6 +63,37 @@ struct LedgerFile {
 pub struct GovernanceLedger {
     path: PathBuf,
     entries: Mutex<BTreeMap<String, Entry>>,
+    /// 쓰기 실패 회차의 기억 — 유지보수 루프(retention)가 사용자에게 알리는 데 쓴다.
+    write_failure: Mutex<WriteFailure>,
+}
+
+/// 쓰기 실패 한 회차(실패 시작 → 회복)의 기억. 회차의 첫 실패 사유를 알림 후보로
+/// 들고 있다가 유지보수 루프가 가져가면 비운다. 성공하면 지운다 — 이미 나은 실패는
+/// 알리지 않는다. 저널의 `FlushFailure`(sessions.rs)와 같은 규칙이다.
+#[derive(Default)]
+struct WriteFailure {
+    failing: bool,
+    unreported: Option<String>,
+}
+
+impl WriteFailure {
+    fn note(&mut self, result: &Result<(), String>) {
+        match result {
+            Ok(()) => {
+                self.failing = false;
+                self.unreported = None;
+            }
+            Err(reason) => {
+                if !std::mem::replace(&mut self.failing, true) {
+                    self.unreported = Some(reason.clone());
+                }
+            }
+        }
+    }
+
+    fn take_unreported(&mut self) -> Option<String> {
+        self.unreported.take()
+    }
 }
 
 /// 기동 복구의 결과(로그용).
@@ -83,7 +114,33 @@ impl GovernanceLedger {
         Self {
             path,
             entries: Mutex::new(BTreeMap::new()),
+            write_failure: Mutex::new(WriteFailure::default()),
         }
+    }
+
+    /// 아직 알리지 않은 쓰기 실패의 사유 — 유지보수 루프(retention)가 사용자에게
+    /// 알리는 데 쓴다. 회차마다 한 번만 주고, 회복하면 주지 않는다.
+    pub(crate) fn take_unreported_write_failure(&self) -> Option<String> {
+        self.write_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_unreported()
+    }
+
+    /// 쓰기가 실패하는 중인가 — 회차가 아직 끝나지 않았는지 판정하는 데 쓴다.
+    pub(crate) fn is_write_failing(&self) -> bool {
+        self.write_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .failing
+    }
+
+    /// 쓰기 결과를 회차 기억에 남긴다.
+    fn write(&self, result: Result<(), String>) {
+        self.write_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .note(&result);
     }
 
     /// 정지가 걸렸다(부분 적용 포함 — 걸린 것이 하나라도 있으면 남긴다).
@@ -138,7 +195,7 @@ impl GovernanceLedger {
         let before = entries.len();
         entries.retain(|id, _| live.contains(id.as_str()));
         if entries.len() != before {
-            persist(&self.path, &entries);
+            self.write(persist(&self.path, &entries));
         }
     }
 
@@ -146,7 +203,7 @@ impl GovernanceLedger {
     pub fn clear(&self) {
         let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         entries.clear();
-        persist(&self.path, &entries);
+        self.write(persist(&self.path, &entries));
     }
 
     fn update(&self, workload_id: &WorkloadId, change: impl FnOnce(&mut Entry)) {
@@ -158,7 +215,7 @@ impl GovernanceLedger {
             entries.remove(workload_id.as_str());
         }
         if entries.get(workload_id.as_str()) != before.as_ref() {
-            persist(&self.path, &entries);
+            self.write(persist(&self.path, &entries));
         }
     }
 }
@@ -171,29 +228,36 @@ fn merge_identities(into: &mut Vec<ProcessIdentity>, identities: Vec<ProcessIden
     }
 }
 
-/// 장부를 원자적으로 쓴다(비었으면 파일을 지운다). 실패는 로그만 — 장부는
-/// 크래시 대비 보험이고, 쓰지 못했다고 조작을 되돌릴 이유는 없다.
-fn persist(path: &Path, entries: &BTreeMap<String, Entry>) {
+/// 장부를 원자적으로 쓴다(비었으면 파일을 지운다). 실패는 로그로 남기고 사유를
+/// 돌려준다 — 장부는 크래시 대비 보험이라 쓰지 못했다고 조작을 되돌리지는 않지만,
+/// 디스크가 나아질 때까지는 다음 쓰기도 실패하므로 그 사실은 사용자에게 알린다.
+fn persist(path: &Path, entries: &BTreeMap<String, Entry>) -> Result<(), String> {
     if entries.is_empty() {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(%error, "governance ledger could not be removed"),
-        }
-        return;
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                tracing::warn!(%error, "governance ledger could not be removed");
+                Err(error.to_string())
+            }
+        };
     }
     let file = LedgerFile {
         version: FORMAT_VERSION,
         entries: entries.clone(),
     };
     let Ok(bytes) = serde_json::to_vec(&file) else {
-        return;
+        return Ok(());
     };
     let temp = path.with_extension("json.tmp");
     let result = std::fs::write(&temp, &bytes).and_then(|()| std::fs::rename(&temp, path));
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&temp);
-        tracing::warn!(%error, "governance ledger could not be written");
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            tracing::warn!(%error, "governance ledger could not be written");
+            Err(error.to_string())
+        }
     }
 }
 
@@ -312,6 +376,40 @@ mod tests {
         assert!(!read(&path).unwrap().entries.contains_key(a.as_str()));
         ledger.note_restored(&b);
         assert!(!path.exists(), "비면 파일을 지운다");
+    }
+
+    /// 쓰기가 실패해도(디스크 가득 참 등) 항목은 메모리에 남고, 다음 성공한 쓰기가
+    /// 장부 전체를 덮어써서 실패하는 동안 적은 작업까지 복구된다 — 디스크가 나아면
+    /// 잃는 것이 없다. 그동안 앱이 죽으면 마지막 조작이 풀리지 않으므로 실패하는
+    /// 동안은 사용자에게 알린다(`retention::report_ledger_failure`). 디스크를 채우는
+    /// 대신 임시 파일 자리에 디렉터리를 둬서 쓰기가 실제로 실패하게 한다.
+    #[test]
+    fn a_failed_write_is_repaired_by_the_next_successful_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let ledger = GovernanceLedger::new(path.clone());
+        let a = WorkloadId::generate();
+        let b = WorkloadId::generate();
+        ledger.note_suspended(&a, vec![identity(10)], None);
+        assert!(read(&path).is_some(), "정상 기록");
+
+        let blocked = path.with_extension("json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        ledger.note_suspended(&b, vec![identity(20)], None);
+        // 디스크에는 앞서 성공한 내용만 남아 있다.
+        let on_disk = read(&path).unwrap();
+        assert!(on_disk.entries.contains_key(a.as_str()));
+        assert!(!on_disk.entries.contains_key(b.as_str()));
+
+        std::fs::remove_dir(&blocked).unwrap();
+        ledger.note_resumed(&a);
+        let on_disk = read(&path).unwrap();
+        assert!(!on_disk.entries.contains_key(a.as_str()));
+        assert_eq!(
+            on_disk.entries[b.as_str()].suspended.len(),
+            1,
+            "실패하는 동안 적은 작업도 함께 복구된다"
+        );
     }
 
     #[test]

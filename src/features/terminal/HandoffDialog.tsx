@@ -11,9 +11,9 @@ import { currentPlatform } from "./shortcuts";
 import { quoteDropPath } from "./dropPaste";
 import { HandoffModelFields } from "./HandoffModelFields";
 import { syncHandoffs, useHandoffRules } from "./autoHandoff";
-import { withHandoffModel, handoffCandidates, sourceAtLimit, sourceStillOpen, type HandoffCandidate, type HandoffSource } from "./handoff";
+import { withHandoffModel, handoffCandidates, supportsHandoffReservation, sourceAtLimit, sourceStillOpen, type HandoffCandidate, type HandoffSource } from "./handoff";
 
-export function HandoffDialog({ source }: { source: HandoffSource }): JSX.Element {
+export function HandoffDialog({ source, automationRuleId }: { source: HandoffSource; automationRuleId?: string }): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
   const close = useWorkbenchStore(s => s.closeModal);
@@ -52,7 +52,7 @@ export function HandoffDialog({ source }: { source: HandoffSource }): JSX.Elemen
       const key = JSON.stringify([choice.program, choice.provider, choice.selection, resumeOnExit]);
       const attempt = reservationAttempt.current?.key === key ? reservationAttempt.current : { key, id: crypto.randomUUID() };
       reservationAttempt.current = attempt;
-      await syncHandoffs(() => controller.reserveHandoff(source, choice, attempt.id, resumeOnExit));
+      await syncHandoffs(() => controller.reserveHandoff(source, choice, attempt.id, resumeOnExit, automationRuleId));
       reservationAttempt.current = null;
       rememberModel(choice.provider, choice.selection);
       if (mounted.current) close();
@@ -123,10 +123,11 @@ export function HandoffDialog({ source }: { source: HandoffSource }): JSX.Elemen
     .map(token => quoteDropPath(token, currentPlatform())).join(" ");
   const stale = !sourceStillOpen(source);
   const working = agentActivityFromStatus(pane?.agent?.session_status) === "working";
-  const canArm = source.pid !== null && (["claude", "codex"].includes(source.agent) || (["opencode", "kimi"].includes(source.agent) && pane?.agent?.session_source === "hook")) && !sourceAtLimit(pane);
+  const canArm = source.pid !== null && supportsHandoffReservation(source.agent, pane?.agent?.session_source) && (automationRuleId != null || !sourceAtLimit(pane));
   return (
     <div className="handoff-dialog">
-      <h2 id="handoff-title">{t("handoff.title")}</h2>
+      <h2 id="handoff-title">{t(automationRuleId ? "automation.handoff.choose" : "handoff.title")}</h2>
+      {automationRuleId && <p>{t("automation.handoff.help")}</p>}
       <p>{t("handoff.folder", { cwd: data?.context.cwd ?? source.cwd })}</p>
       {!data && !error && <p role="status">{t("handoff.loading")}</p>}
       {data && <>
@@ -136,15 +137,16 @@ export function HandoffDialog({ source }: { source: HandoffSource }): JSX.Elemen
         </details>
         {data.context.children?.length ? <p>{t("handoff.processes", { list: data.context.children.join(", ") })}</p> : null}
         {data.context.children === null && <p>{t("handoff.processUnknown")}</p>}
-        {working && <p role="status">{t("handoff.busy")}</p>}
+        {working && !automationRuleId && <p role="status">{t("handoff.busy")}</p>}
         {(source.agent === "kimi" ? pane?.agent?.session_source !== "hook" : data.choices.some(c => c.kind === "kimi")) && reader.includes("handoff-history") &&
           <details><summary>{t("handoff.kimiHook")}</summary>
             <p>{t("handoff.kimiHookHelp")}</p>
             <pre>{["SessionStart", "TurnStarted", "StopFailure", "Stop", "SessionEnd"].map(event =>
               `[[hooks]]\nevent = "${event}"\ncommand = ${JSON.stringify(kimiHookCommand)}`).join("\n\n")}</pre>
           </details>}
+        {automationRuleId && !canArm && <p role="status">{t("automation.handoff.sourceHook")}</p>}
         {data.choices.length === 0 && <p>{t("handoff.noTargets")}</p>}
-        {canArm && !armed && data.choices.length > 0 && <label>
+        {!automationRuleId && canArm && !armed && data.choices.length > 0 && <label>
           <input type="checkbox" checked={resumeOnExit} disabled={submitting} onChange={event => setResumeOnExit(event.target.checked)} />
           {t("handoff.resumeOnExit")}
         </label>}
@@ -160,14 +162,15 @@ export function HandoffDialog({ source }: { source: HandoffSource }): JSX.Elemen
             {choice.kind === "kimi" && <p>{t("handoff.kimiPrompt")}</p>}
             <div className="modal-actions">
               {canArm && !armed && <button type="button" disabled={disabled || choice.quota !== "available"} onClick={() => void reserve(choice, name)}>{t("handoff.arm")}</button>}
-              <button type="button" className="primary" disabled={disabled || working} onClick={() => void launch(choice)}>
+              {!automationRuleId && <button type="button" className="primary" disabled={disabled || working} onClick={() => void launch(choice)}>
                 {t("handoff.launch", { name })}
-              </button>
+              </button>}
             </div>
           </div>;
         })}
       </>}
-      {armed && <button type="button" disabled={submitting || armed.status !== "armed"} onClick={() => void cancel().catch(err => setError(formatLaunchError(err)))}>{t("handoff.disarm")}</button>}
+      {automationRuleId && armed && <p role="status">{t("automation.handoff.reserved", { name: armed.provider })}</p>}
+      {armed && (!automationRuleId || armed.automation_rule_id === automationRuleId) && <button type="button" disabled={submitting || armed.status !== "armed"} onClick={() => void cancel().catch(err => setError(formatLaunchError(err)))}>{t("handoff.disarm")}</button>}
       {stale && <p role="alert">{t("handoff.changed")}</p>}
       {error && <p role="alert">{error}</p>}
       <div className="modal-actions">

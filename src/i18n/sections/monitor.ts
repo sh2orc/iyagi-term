@@ -75,6 +75,8 @@ export const ko = {
   "monitor.strip.disk": "R/W {rw} · 여유 {free}",
   "monitor.strip.utilization": "사용률 {percent}%",
   "monitor.strip.diskUtilization": "저장 공간 사용률 {percent}%",
+  "monitor.strip.diskLow": "· 디스크 공간 부족",
+  "monitor.strip.diskLowDetail": "디스크 여유 공간이 {floor} 아래입니다({free}). 터미널 기록 저장이 실패하거나 새 터미널이 시작되지 않을 수 있습니다. 끝난 터미널을 닫거나 디스크 공간을 확보하세요.",
   "monitor.strip.ramBasis": "{source} · 시스템 전체 물리 메모리: 사용 / 전체. ‘사용’은 OS 기준(앱+wired+압축, 활성 모니터와 같음)이며, 재활용 가능한 캐시는 뺀 값이라 이 프로세스 하나의 메모리가 아닙니다.",
   // CPU 압력의 근거(08-pressure-relief §1.1) — tooltip 한 줄로만 노출한다.
   "monitor.strip.cpuPressureBasis": "CPU 압력: 사용 코어/전체 코어 비율 · 85% 경고 · 95% 위험 · 70% 이하 10초 지속 시 회복",
@@ -209,6 +211,8 @@ export const en: Record<keyof typeof ko, string> = {
   "monitor.strip.disk": "R/W {rw} · free {free}",
   "monitor.strip.utilization": "Utilization {percent}%",
   "monitor.strip.diskUtilization": "Storage utilization {percent}%",
+  "monitor.strip.diskLow": "· disk space low",
+  "monitor.strip.diskLowDetail": "Free disk space is below {floor} ({free}). Terminal history may fail to save and new terminals may not start. Close finished terminals or free up disk space.",
   "monitor.strip.ramBasis": "{source} · system-wide physical memory: used / total. ‘Used’ is the OS figure (app + wired + compressed, same as Activity Monitor), excluding reclaimable cache — not any single process's memory.",
   "monitor.strip.cpuPressureBasis": "CPU pressure: cores used / total · warning ≥85% · critical ≥95% · recovers when ≤70% for 10 s",
   "monitor.strip.noNetInterface": "No network interface available to aggregate",

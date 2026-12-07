@@ -772,4 +772,73 @@ describe("SessionPipeline 재생 중 typeahead", () => {
     expect(pipeline.currentMode).toBe("exited");
     expect(sent).toEqual([]);
   });
+
+  it("재생 중 붙여넣은 글도 모아 두었다가 live에 친 순서대로 보낸다 — 형제 배분은 되풀이하지 않는다", async () => {
+    const t = typingTerminal();
+    const { client, sent } = recordingClient("e1", 1);
+    const local: string[] = [];
+    const held: boolean[] = [];
+    const pipeline = new SessionPipeline(
+      { client, sessionId: "s1", viewId: "v1", terminal: t.terminal, uuid: () => "u" },
+      { onLocalInput: (data) => local.push(data), onInputHeld: (value) => held.push(value) },
+    );
+    await pipeline.attach();
+    expect(pipeline.currentMode).toBe("replay");
+    expect(held).toEqual([]); // 모인 입력이 없으면 알리지 않는다
+    t.type("l");
+    expect(held).toEqual([true]); // 처음 모을 때 한 번
+    // sendPaste는 이 호출 뒤에 형제 pane에 바로 배분한다.
+    await expect(pipeline.sendLargeInput("s\r")).resolves.toBe(true);
+    expect(held).toEqual([true]); // 이어지는 입력은 다시 알리지 않는다
+    pipeline.handleOutput(outputEvent("e1", 1, "a"));
+    await flush();
+    expect(pipeline.currentMode).toBe("live");
+    await vi.waitFor(() => expect(sent.join("")).toBe("ls\r"));
+    expect(held).toEqual([true, false]); // live에서 비우며 알린다
+    // 모은 키는 보낼 때 배분한다(쳤을 때는 막혀 있었다). 붙여넣기는 받을 때 이미 배분했다.
+    expect(local).toEqual(["l"]);
+    pipeline.dispose();
+  });
+
+  it("모은 입력은 상한(64K 글자)까지 — 넘치는 키·붙여넣기는 통째로 버리고 알린다, 앞선 입력은 그대로 보낸다", async () => {
+    const t = typingTerminal();
+    const { client, sent } = recordingClient("e1", 1);
+    const dropped = vi.fn();
+    const pipeline = new SessionPipeline(
+      { client, sessionId: "s1", viewId: "v1", terminal: t.terminal, uuid: () => "u" },
+      { onInputDropped: dropped },
+    );
+    await pipeline.attach();
+    t.type("l");
+    await expect(pipeline.sendLargeInput("p".repeat(65535))).resolves.toBe(true); // 1 + 65535 = 상한
+    expect(dropped).not.toHaveBeenCalled(); // 들어간 입력은 조용히 모은다
+    t.type("x");
+    await expect(pipeline.sendLargeInput("q")).resolves.toBe(false);
+    // 버린 입력 하나마다 바로 한 번 — live가 된 뒤 다시 알리지 않는다.
+    expect(dropped).toHaveBeenCalledTimes(2);
+    pipeline.handleOutput(outputEvent("e1", 1, "a"));
+    await flush();
+    await vi.waitFor(() => expect(sent.join("")).toBe(`l${"p".repeat(65535)}`));
+    expect(dropped).toHaveBeenCalledTimes(2);
+    pipeline.dispose();
+  });
+
+  it("끝난 세션의 재생 중에는 붙여넣기를 모으지 않는다 — 보낼 곳이 없고, 버렸다고 알리지도 않는다", async () => {
+    const t = typingTerminal();
+    const { client, sent } = recordingClient("e1", 1, true);
+    const dropped = vi.fn();
+    const pipeline = new SessionPipeline(
+      { client, sessionId: "s1", viewId: "v1", terminal: t.terminal, uuid: () => "u" },
+      { onInputDropped: dropped },
+    );
+    await pipeline.attach();
+    t.type("x");
+    await expect(pipeline.sendLargeInput("x")).resolves.toBe(false);
+    expect(dropped).not.toHaveBeenCalled();
+    pipeline.handleOutput(outputEvent("e1", 1, "bye"));
+    await flush();
+    expect(pipeline.currentMode).toBe("exited");
+    expect(sent).toEqual([]);
+    pipeline.dispose();
+  });
 });

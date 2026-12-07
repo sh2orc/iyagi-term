@@ -240,6 +240,31 @@ export function outgoingPreview(spec: AutomationSpec, t: TFunc): string {
   return t("automation.list.steps", { first: textPreview(steps[0], t), n: steps.length - 1 });
 }
 
+/**
+ * 카드 미리보기(첫 줄 40자)에 다 안 보이는 나머지가 있을 때, 전체를 보여 주는 글.
+ * 편집을 열지 않고 규칙이 보낼 내용을 검토하게 한다 — 편집을 열면 폼에 있던
+ * 초안이 그 규칙으로 바뀐다. 미리보기에 다 보이면 null(보이는 글을 되풀이하지 않는다).
+ */
+export function outgoingFullText(spec: AutomationSpec): string | null {
+  if (spec.writer != null) {
+    const goal = spec.writer.goal.trim();
+    const lines = goal.split(/\r?\n/);
+    const first = lines.findIndex((line) => line.trim() !== "");
+    const hidden =
+      [...(lines[first] ?? "").trim()].length > 40 || lines.some((line, index) => index !== first && line.trim() !== "");
+    return hidden ? goal : null;
+  }
+  const steps = spec.steps ?? null;
+  // 차례대로 보내기는 미리보기에 첫 단계와 개수만 보인다 — 번호를 붙여 전부 보인다.
+  if (steps != null && steps.length > 1) return steps.map((step, index) => `${index + 1}. ${step}`).join("\n");
+  // 빈 단계 목록은 텍스트 규칙과 같다(미리보기·폼도 그렇게 읽는다) — `steps[0]`을 그대로
+  // 읽으면 undefined.split으로 화면이 죽는다.
+  const text = steps != null && steps.length > 0 ? steps[0] : spec.text;
+  const firstLine = text.split(/\r?\n/).find((line) => line.trim() !== "") ?? "";
+  // 미리보기(textPreview)와 같은 판정: 첫 줄이 40자를 넘거나 줄이 더 있다(⏎…).
+  return [...firstLine.trim()].length > 40 || text.includes("\n") ? text : null;
+}
+
 /** 규칙 이름 — 사용자가 붙인 이름, 없으면 "조건 → 텍스트". */
 export function ruleTitle(spec: AutomationSpec, t: TFunc): string {
   const name = spec.name.trim();

@@ -144,8 +144,9 @@ export function buildPaneMenu(ctx: PaneMenuContext): ContextMenuEntry[] {
 
   sections.push([
     item("copy", "copy", { shortcut: hint("copy"), disabled: !ctx.hasSelection }),
-    // 재생·종료 중인 pane에 넣은 입력은 어디에도 가지 않는다.
-    item("paste", "paste", { shortcut: hint("paste"), disabled: ctx.phase !== "live" }),
+    // 재생 중에도 눌린다 — 친 키처럼 모아 두었다가 live에 보낸다. 끝난 세션의 재생이라면
+    // pipeline이 거절하고 화면에 안내한다.
+    item("paste", "paste", { shortcut: hint("paste"), disabled: ctx.phase !== "live" && ctx.phase !== "replaying" }),
     item("select-all", "selectAll"),
   ]);
 

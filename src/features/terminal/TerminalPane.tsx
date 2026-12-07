@@ -568,7 +568,13 @@ function PaneOverlay(props: {
     // 비치므로 재생이 살아 보이고(tmux attach), 화면을 숨겼다 드러내는 깜빡임도 없다.
     return (
       <div className="pane-overlay pane-overlay-replay" role="status">
-        <span className="pane-replay-badge">{t("terminal.overlay.replaying")}</span>
+        <span
+          className="pane-replay-badge"
+          title={pane.heldInput ? t("terminal.overlay.replayingHeldDetail") : undefined}
+        >
+          {t("terminal.overlay.replaying")}
+          {pane.heldInput ? ` · ${t("terminal.overlay.replayingHeld")}` : ""}
+        </span>
       </div>
     );
   }

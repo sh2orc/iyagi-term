@@ -189,6 +189,7 @@ export const ko = {
 
   "automation.list.title": "규칙",
   "automation.list.empty": "아직 규칙이 없습니다. 왼쪽에서 만들어 보세요.",
+  "automation.list.loading": "규칙 목록을 불러오는 중…",
   "automation.list.fireNow": "지금 보내기",
   "automation.list.fireNowHint": "조건을 기다리지 않고 한 번 보냅니다. 입력 중·승인 대기 같은 안전장치는 그대로 지킵니다.",
   "automation.list.pause": "멈춤",
@@ -489,6 +490,7 @@ export const en = {
 
   "automation.list.title": "Rules",
   "automation.list.empty": "No rules yet. Create one on the left.",
+  "automation.list.loading": "Loading rules…",
   "automation.list.fireNow": "Send now",
   "automation.list.fireNowHint": "Send once without waiting for the condition. Safety checks (typing, approval prompts…) still apply.",
   "automation.list.pause": "Pause",

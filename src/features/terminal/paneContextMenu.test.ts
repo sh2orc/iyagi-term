@@ -136,11 +136,12 @@ describe("buildPaneMenu — 상황별 비활성", () => {
     expect(item(buildPaneMenu(ctx({ hasSelection: true })), "copy")?.disabled).toBe(false);
   });
 
-  it("붙여넣기는 live pane에서만", () => {
-    for (const phase of ["starting", "replaying", "detached", "exited", "failed"] as const) {
+  it("붙여넣기는 live·재생 중 pane에서만 — 재생 중에는 모아 두었다가 live에 보낸다", () => {
+    for (const phase of ["starting", "detached", "exited", "failed"] as const) {
       expect(item(buildPaneMenu(ctx({ phase })), "paste")?.disabled, phase).toBe(true);
     }
     expect(item(buildPaneMenu(ctx()), "paste")?.disabled).toBe(false);
+    expect(item(buildPaneMenu(ctx({ phase: "replaying" })), "paste")?.disabled).toBe(false);
   });
 
   it("화면 지우기는 시작·재생 중에는 막고, 영향 범위를 detail로 알린다", () => {

@@ -114,6 +114,11 @@ export interface PaneMeta {
    */
   replayTrimmedBytes?: number | null;
   /**
+   * 재생·attach 중 모아 둔 입력이 있는가(재생 배지의 "입력 보관 중"). 저장하지
+   * 않는다 — pipeline이 붙을 때마다 다시 비워두고 다시 알린다.
+   */
+  heldInput?: boolean;
+  /**
    * 실행 중 확인한 Claude/Codex 대화. 배지가 사라져도 보존하고 작업공간에
    * 저장해 앱 복원·터미널 재실행에서 같은 ID를 사용한다. 새 셸은 지운다.
    */
@@ -386,6 +391,7 @@ export interface WorkbenchState {
   paneFlowBlocked(leafId: string, blocked: boolean): void;
   /** 잘린 헤드부터 재생했음을 기록(null이면 지움). */
   paneReplayTrimmed(leafId: string, bytes: number | null): void;
+  paneHeldInput(leafId: string, held: boolean): void;
   paneTitle(leafId: string, title: string, cwd: string | null): void;
   /** 터미널이 보고한 동적 제목(OSC 0/2) — pane 헤더와 관리 작업 목록이 함께 따른다. */
   paneTerminalTitle(leafId: string, title: string): void;
@@ -1048,6 +1054,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const pane = s.panes[leafId];
       if (!pane || (pane.replayTrimmedBytes ?? null) === bytes) return s;
       return { panes: { ...s.panes, [leafId]: { ...pane, replayTrimmedBytes: bytes } } };
+    }),
+
+  paneHeldInput: (leafId, held) =>
+    set((s) => {
+      const pane = s.panes[leafId];
+      if (!pane || pane.heldInput === held) return s;
+      return { panes: { ...s.panes, [leafId]: { ...pane, heldInput: held } } };
     }),
 
   paneTitle: (leafId, title, cwd) =>

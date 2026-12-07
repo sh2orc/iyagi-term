@@ -40,6 +40,7 @@ import {
   changeKey,
   endTimeText,
   holdNeedsAttention,
+  outgoingFullText,
   outgoingPreview,
   ruleTitle,
   triggerSummary,
@@ -185,6 +186,10 @@ function readyAi(result: AutomationAiConfigResult): AiConnectionState {
   return { status: "ready", config: result.config ?? null, supportsContinuous: result.supports_continuous === true };
 }
 
+/** 요청 실패가 어느 규칙·"한 번" 항목의 것인지 — 오류는 그 항목 바로 옆에 보인다. */
+const ruleErrorKey = (ruleId: string) => `rule:${ruleId}`;
+const onceErrorKey = (scheduleId: string) => `once:${scheduleId}`;
+
 export function AutomationPage({ client }: { client: AutomationPageClient | null }): JSX.Element {
   const { t } = useI18n();
   const tabs = useWorkbenchStore((s) => s.tabs);
@@ -194,6 +199,10 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   const history = useAutomationStore((s) => s.history);
   const unsupported = useAutomationStore((s) => s.unsupported);
   const loadError = useAutomationStore((s) => s.error);
+  const loaded = useAutomationStore((s) => s.loaded);
+  // 목록 내용을 모르는 상태 — 첫 조회가 끝나기 전이거나, 조회가 실패해 보여 줄 캐시도 없을 때.
+  // 이때는 "0개"·"규칙이 없습니다"라고 말하지 않는다(규칙이 사라진 것처럼 보인다).
+  const listUnknown = !loaded || (loadError !== null && rules.length === 0);
   const scheduleItems = useScheduleStore((s) => s.items);
   const live = useMemo(() => liveTerminals(tabs, panes), [tabs, panes]);
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -205,6 +214,13 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   // 쓰다 만 폼으로 돌아오면 고치던 규칙은 세부 설정부터 펼쳐 둔다.
   const [advancedOpen, setAdvancedOpen] = useState(() => useAutomationStore.getState().draft?.editingRuleId != null);
   const [error, setError] = useState<string | null>(null);
+  // 규칙 요청(멈춤·다시·지금 보내기·삭제·한 번 취소)의 마지막 실패와 그 대상. 토스트는
+  // 4초면 사라진다 — 놓치면 멈춘 줄 알고 AI가 계속 입력하므로, 방금 누른 버튼이 있는 그
+  // 카드 안에 남긴다(목록을 스크롤했어도 카드는 누른 바로 그자리에 보인다).
+  const [actionError, setActionError] = useState<{ key: string; message: string } | null>(null);
+  // 사용자가 누른 "다시 시도"가 진행 중인가. 2초마다 도는 배경 조회에는 묶지 않는다 — 그러면
+  // 데몬이 죽어 있는 동안 진행 중 안내와 버튼 비활성화가 주기적으로 떴다 사라진다.
+  const [retrying, setRetrying] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   // 최근 기록을 한 규칙으로 거른다(규칙이 여럿 돌 때 한 규칙이 한 일을 따라가게).
   const [historyRuleId, setHistoryRuleId] = useState<string | null>(null);
@@ -403,14 +419,28 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
   }, [ai, client, form, labelFor, live, onceOutcomes, resetForm, t]);
 
   const run = useCallback(
-    async (work: (c: AutomationPageClient) => Promise<unknown>) => {
-      if (!client) return;
+    async (key: string, work: (c: AutomationPageClient) => Promise<unknown>) => {
+      // 요청이 진행 중인 동안의 두 번째 누름은 무시한다(만들기·저장과 같다). "지금 보내기"가
+      // 두 번 가면 입력이 두 번 들어갈 수 있고, 멈춤 뒤의 재요청은 거절로 에러로 보인다.
+      if (!client || submitting.current) return;
+      submitting.current = true;
+      setBusy(true);
+      // 같은 대상의 앞선 실패는 다시 시도하는 순간 치운다 — 같은 문구로 또 실패해도 글자가
+      // 그대로여서 보조 기술이 다시 읽지 않는 일이 없게.
+      setActionError((current) => (current?.key === key ? null : current));
       try {
-        await work(client);
-      } catch (err) {
-        flashToast(t("automation.error.request", { message: messageOf(err) }));
+        try {
+          await work(client);
+        } catch (err) {
+          const message = t("automation.error.request", { message: messageOf(err) });
+          setActionError({ key, message });
+          flashToast(message);
+        }
+        await useAutomationStore.getState().refresh(client);
+      } finally {
+        submitting.current = false;
+        setBusy(false);
       }
-      await useAutomationStore.getState().refresh(client);
     },
     [client, t],
   );
@@ -423,7 +453,7 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
       }
       setConfirmDelete(null);
       if (form.editingRuleId === rule.rule_id) resetForm();
-      void run((c) => c.automationDelete({ rule_id: rule.rule_id }));
+      void run(ruleErrorKey(rule.rule_id), (c) => c.automationDelete({ rule_id: rule.rule_id }));
     },
     [confirmDelete, form.editingRuleId, resetForm, run],
   );
@@ -442,13 +472,13 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
 
   const cancelOnce = useCallback(
     (scheduleId: string) => {
-      if (!client) return;
-      void client
-        .scheduleCancel({ schedule_id: scheduleId })
-        .catch((err: unknown) => flashToast(t("automation.error.request", { message: messageOf(err) })))
-        .finally(() => void useScheduleStore.getState().refresh(client));
+      // 규칙 요청과 같은 길 — 진행 중 다시 누르지 않고, 실패는 페이지에 남는다.
+      void run(onceErrorKey(scheduleId), async (c) => {
+        await c.scheduleCancel({ schedule_id: scheduleId });
+        await useScheduleStore.getState().refresh(c);
+      });
     },
-    [client, t],
+    [run],
   );
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
@@ -980,14 +1010,43 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
         <section className="automation-side" aria-label={t("automation.list.title")}>
           {loadError ? (
             <p className="automation-error" role="alert">
-              {t("automation.loadError", { message: loadError })}
+              {t("automation.loadError", { message: loadError })}{" "}
+              {/* 이 화면은 2초마다 목록을 다시 읽고 재접속 뒤에도 다시 읽어 대개 저절로 회복된다
+                  — 기다리지 않고 바로 다시 읽는 길. */}
+              <button
+                type="button"
+                disabled={busy || !client || retrying}
+                onClick={() => {
+                  if (!client) return;
+                  setRetrying(true);
+                  void useAutomationStore.getState().refresh(client).finally(() => setRetrying(false));
+                }}
+              >
+                {t("missions.error.action.retry")}
+              </button>
+            </p>
+          ) : null}
+          {retrying ? (
+            // 사용자가 누른 다시 시도가 진행 중이다 — 버튼이 눌리지 않는 이유를 말한다. 오류와
+            // 함께 둔다: 실패해도 목록이 직전 값으로 남아 있으면 목록 자리에는 띄울 수 없다.
+            <p className="automation-hint" role="status">
+              {t("automation.list.loading")}
             </p>
           ) : null}
           <div className="automation-side-heading">
             <h2>{t("automation.list.title")}</h2>
-            <span>{t("automation.list.count", { n: rules.length })}</span>
+            {!listUnknown ? <span>{t("automation.list.count", { n: rules.length })}</span> : null}
           </div>
-          {rules.length === 0 ? (
+          {!loaded ? (
+            // 불러오는 동안 "규칙이 없습니다"라고 하면 데몬이 늦게 일어나는 동안 규칙이 사라진
+            // 것처럼 보인다. 다시 시도 중의 안내는 오류 줄 아래에 있다.
+            <p className="automation-hint" role="status">
+              {t("automation.list.loading")}
+            </p>
+          ) : listUnknown ? (
+            // 불러오기가 실패해 비어 있는 때는 "규칙이 없다"고 하지 않는다 — 위 오류가 말한다.
+            null
+          ) : rules.length === 0 ? (
             <p className="automation-empty">{t("automation.list.empty")}</p>
           ) : (
             <ul className="automation-rules">
@@ -1010,11 +1069,13 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                   }
                   // 끝나지도, 사람이 넘겨받아 멈추지도 않은 터미널이 하나라도 있어야 보낼 곳이 있다.
                   canFireNow={rule.targets.some((target) => target.phase !== "done" && target.phase !== "paused")}
+                  busy={busy}
+                  error={actionError?.key === ruleErrorKey(rule.rule_id) ? actionError.message : null}
                   labelFor={labelFor}
-                  onPause={() => void run((c) => c.automationUpdate({ rule_id: rule.rule_id, action: "pause" }))}
-                  onResume={() => void run((c) => c.automationUpdate({ rule_id: rule.rule_id, action: "resume" }))}
+                  onPause={() => void run(ruleErrorKey(rule.rule_id), (c) => c.automationUpdate({ rule_id: rule.rule_id, action: "pause" }))}
+                  onResume={() => void run(ruleErrorKey(rule.rule_id), (c) => c.automationUpdate({ rule_id: rule.rule_id, action: "resume" }))}
                   onFireNow={() =>
-                    void run(async (c) => {
+                    void run(ruleErrorKey(rule.rule_id), async (c) => {
                       await c.automationUpdate({ rule_id: rule.rule_id, action: "fire_now" });
                       flashToast(t("automation.toast.fireNow"));
                     })
@@ -1035,10 +1096,16 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                   key={item.schedule_id}
                   item={item}
                   now={now}
+                  busy={busy}
                   label={labelFor(item.session_id)}
                   onCancel={item.status === "pending" ? () => cancelOnce(item.schedule_id) : null}
                 />
               ))}
+              {actionError?.key.startsWith("once:") ? (
+                <li className="automation-error" role="alert">
+                  {actionError.message}
+                </li>
+              ) : null}
             </ul>
           ) : null}
 
@@ -1079,6 +1146,8 @@ export function AutomationPage({ client }: { client: AutomationPageClient | null
                         key={`${entry.rule_id}:${entry.change}:${entry.session_id ?? "-"}:${entry.at_ms}:${index}`}
                         entry={entry}
                         rule={rulesById.get(entry.rule_id) ?? null}
+                        live={entry.session_id != null && live.some((terminal) => terminal.sessionId === entry.session_id)}
+                        onEditRule={busy ? undefined : (target) => openRuleForm(target, "edit")}
                         labelFor={labelFor}
                       />
                     ))}
@@ -1592,6 +1661,10 @@ function RuleCard(props: {
   confirmingDelete: boolean;
   canResume: boolean;
   canFireNow: boolean;
+  /** 요청이 진행 중이다 — 멈춤·다시·지금 보내기·삭제는 다시 눌리지 않는다. */
+  busy: boolean;
+  /** 이 규칙의 마지막 요청이 실패한 까닭 — 누른 버튼 바로 아래에 보인다(보조 기술은 alert로 읽는다). */
+  error: string | null;
   labelFor: (sessionId: string) => string;
   onPause: () => void;
   onResume: () => void;
@@ -1614,6 +1687,8 @@ function RuleCard(props: {
       : spec.agents.length === 0
         ? t("automation.list.agentsAnyAi")
         : t("automation.list.agentsOnly", { names: spec.agents.map((agent) => agentDisplayName(agent)).join(", ") });
+  const fullText = outgoingFullText(spec);
+  const submitMark = spec.submit && (spec.text !== "" || spec.steps != null || spec.writer != null) ? " ⏎" : null;
   const meta = [
     triggerSummary(spec.trigger, t),
     target,
@@ -1635,7 +1710,7 @@ function RuleCard(props: {
           {rule.status === "active" ? (
             <button
               type="button"
-              disabled={!props.canFireNow}
+              disabled={props.busy || !props.canFireNow}
               title={t("automation.list.fireNowHint")}
               onClick={props.onFireNow}
             >
@@ -1643,16 +1718,16 @@ function RuleCard(props: {
             </button>
           ) : null}
           {rule.status === "active" && props.canResume ? (
-            <button type="button" title={t("automation.list.resumePausedHint")} onClick={props.onResume}>
+            <button type="button" title={t("automation.list.resumePausedHint")} disabled={props.busy} onClick={props.onResume}>
               {t("automation.list.resume")}
             </button>
           ) : null}
           {rule.status === "active" ? (
-            <button type="button" onClick={props.onPause}>
+            <button type="button" disabled={props.busy} onClick={props.onPause}>
               {t("automation.list.pause")}
             </button>
           ) : props.canResume ? (
-            <button type="button" onClick={props.onResume}>
+            <button type="button" disabled={props.busy} onClick={props.onResume}>
               {t("automation.list.resume")}
             </button>
           ) : null}
@@ -1665,18 +1740,36 @@ function RuleCard(props: {
           <button
             type="button"
             className={props.confirmingDelete ? "danger" : undefined}
+            disabled={props.busy}
             onClick={props.onDelete}
           >
             {props.confirmingDelete ? t("automation.list.deleteConfirm") : t("automation.list.delete")}
           </button>
         </div>
       </div>
+      {props.error ? (
+        <p className="automation-error" role="alert">
+          {props.error}
+        </p>
+      ) : null}
       <div className="automation-rule-meta">
         {meta.join(" · ")}
-        <span className="automation-rule-text">
-          <code>{outgoingPreview(spec, t)}</code>
-          {spec.submit && (spec.text !== "" || spec.steps != null || spec.writer != null) ? " ⏎" : null}
-        </span>
+        {/* 가려진 내용이 있으면 펼쳐 전체를 본다(마우스를 올려도 된다). summary는 키보드·터치·
+            보조 기술이 연다 — 편집을 열지 않으니 폼에 있는 초안은 그대로다. */}
+        {fullText ? (
+          <details className="automation-rule-text automation-rule-full">
+            <summary>
+              <code title={fullText}>{outgoingPreview(spec, t)}</code>
+              {submitMark}
+            </summary>
+            <code>{fullText}</code>
+          </details>
+        ) : (
+          <span className="automation-rule-text">
+            <code>{outgoingPreview(spec, t)}</code>
+            {submitMark}
+          </span>
+        )}
       </div>
       {rule.status === "ended" ? (
         <div className="automation-rule-ended">{automationReasonText(rule.ended_reason, t) ?? ""}</div>
@@ -1825,6 +1918,8 @@ function TargetRow(props: {
 function OnceRow(props: {
   item: ScheduledCommand;
   now: number;
+  /** 요청이 진행 중이다 — 취소는 다시 눌리지 않는다. */
+  busy: boolean;
   label: string;
   onCancel: (() => void) | null;
 }): JSX.Element {
@@ -1846,7 +1941,7 @@ function OnceRow(props: {
             : (scheduleReasonText(item.reason_code, t) ?? "")}
       </span>
       {props.onCancel ? (
-        <button type="button" onClick={props.onCancel}>
+        <button type="button" disabled={props.busy} onClick={props.onCancel}>
           {t("schedule.list.cancel")}
         </button>
       ) : null}
@@ -1857,28 +1952,62 @@ function OnceRow(props: {
 function HistoryRow(props: {
   entry: AutomationChangedPayload;
   rule: AutomationRule | null;
+  /** 입력이 들어간 터미널이 아직 열려 있는가 — 그러면 이름을 눌러 그곳으로 간다. */
+  live: boolean;
+  /** 이 기록의 규칙을 편집 폼으로 연다 — 요청이 진행 중이면 없다(이름은 눌리지 않는다). */
+  onEditRule?: (rule: AutomationRule) => void;
   labelFor: (sessionId: string) => string;
 }): JSX.Element {
   const { t } = useI18n();
   const { entry } = props;
   const reason = automationReasonText(entry.reason_code, t);
   const name = entry.name ?? (props.rule ? ruleTitle(props.rule.spec, t) : t("automation.title"));
+  const sessionId = entry.session_id ?? null;
   // 보낸(보내려던) 텍스트 — 차례대로 보내기에서는 어느 단계였는지가 여기 보인다.
   const text = entry.text != null && entry.text !== "" ? entry.text : null;
   return (
     <li className={`automation-history-row change-${entry.change}`}>
       <span className="automation-history-time">{new Date(entry.at_ms).toLocaleString()}</span>
       <span className="automation-history-change">{t(changeKey(entry.change))}</span>
-      <span className="automation-history-rule" title={name}>
-        {name}
-      </span>
+      {props.rule ? (
+        // 이 입력을 만든 규칙을 목록에서 찾지 않고 바로 고친다(규칙 카드의 "편집"과 같다).
+        // 요청이 진행 중인 동안은 글자로 바꾸지 않고 눌리지 않게만 한다 — 깜빡이지 않게.
+        <button
+          type="button"
+          className="automation-target-name automation-history-rule"
+          title={t("automation.form.edit")}
+          disabled={!props.onEditRule}
+          onClick={() => props.onEditRule?.(props.rule as AutomationRule)}
+        >
+          {name}
+        </button>
+      ) : (
+        <span className="automation-history-rule" title={name}>
+          {name}
+        </span>
+      )}
       {text ? (
         <details className="automation-history-text">
           <summary>{t("automation.history.showText")}</summary>
           <code>{text}</code>
         </details>
       ) : null}
-      {entry.session_id ? <span className="automation-history-target">{props.labelFor(entry.session_id)}</span> : null}
+      {sessionId ? (
+        // 결과는 그 터미널에 있다 — 규칙 카드의 대상 행처럼 이름을 눌러 바로 가게 한다.
+        // 닫힌 터미널은 갈 곳이 없으니 눌리지 않는 글자로 남긴다.
+        props.live ? (
+          <button
+            type="button"
+            className="automation-target-name"
+            title={t("search.journal.goto")}
+            onClick={() => revealSession(sessionId)}
+          >
+            {props.labelFor(sessionId)}
+          </button>
+        ) : (
+          <span className="automation-history-target">{props.labelFor(sessionId)}</span>
+        )
+      ) : null}
       {reason ? <span className="automation-history-reason">{reason}</span> : null}
       {entry.detail ? (
         <span className="automation-history-detail" title={entry.detail}>

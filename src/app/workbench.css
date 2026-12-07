@@ -890,6 +890,12 @@ button.primary {
   white-space: nowrap;
 }
 
+/* 알약은 어느 테마든 어둡지만 밝은 테마의 --fg-muted는 어두운 글자라 글자가 알약에
+   묻힌다(실측 대비 약 1.2:1). dark의 글자색(--fg 값)을 그대로 쓴다. */
+:root[data-theme="light"] .pane-replay-badge {
+  color: #d7dae0;
+}
+
 /* Finished output remains selectable and scrollable above a compact status bar. */
 .pane-body[data-phase="exited"] {
   display: flex;

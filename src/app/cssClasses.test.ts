@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 // vitest(node env)에서 ?raw가 빈 문자열로 변환되므로 파일을 직접 읽는다.
 const css = readFileSync(fileURLToPath(new URL("./workbench.css", import.meta.url)), "utf8");
+const automationCss = readFileSync(fileURLToPath(new URL("../features/automation/automation.css", import.meta.url)), "utf8");
 
 /**
  * 동적 클래스명-CSS 패리티 회귀 방지.
@@ -117,5 +118,57 @@ describe("에이전트 활동 마커(탭·pane 타이틀 앞)", () => {
     expect(css).toMatch(
       /@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.tab-agent-marker\.working,\s*\.pane-agent-marker\.working\s*\{[^}]*animation: none;/,
     );
+  });
+});
+
+describe("재생 배지(pane-replay-badge)", () => {
+  it("밝은 테마에서도 글자가 읽힌다 — 어두운 알약 위에 밝은 글자색 재정의가 있다", () => {
+    // 알약 배경은 테마와 무관하게 어두운데 밝은 테마의 --fg-muted는 어두운 글자다.
+    // 재정의가 없으면 "기록 재생 중…"이 알약에 묻혀 보이지 않는다(실측 대비 약 1.2:1).
+    const light = /:root\[data-theme="light"\] \.pane-replay-badge\s*\{([^}]*)\}/.exec(css);
+    expect(light).not.toBeNull();
+    expect(light![1]).toMatch(/color:\s*#[0-9a-f]{6}/i);
+  });
+
+  it("배지가 pane 배치를 밀어내지 않는다 — 재생 오버레이는 겹침층이고 배지는 한 줄이다", () => {
+    // 좁은 창(최소 240px) 실측: "기록 재생 중… · 입력 보관 중" 159px, 영문 186px.
+    // 오버레이가 배치에 관여하면 길어진 배지가 터미널을 밀어낸다.
+    expect(css).toMatch(/\.pane-overlay-replay\s*\{[^}]*position:\s*absolute;/);
+    expect(css).toMatch(/\.pane-replay-badge\s*\{[^}]*white-space:\s*nowrap;/);
+  });
+});
+
+describe("자동 입력 '한 번' 예약 행", () => {
+  it("취소 버튼은 줄어들지 않는다 — 긴 명령이 말줄임으로 물러난다", () => {
+    // 실측: 긴 명령으로 행이 넘치면 버튼이 비율대로 함께 줄어 "취소"가 글자 사이에서 두 줄로
+    // 꺾였다(1100px 창에서 32x38, 640px 창에서 41x38).
+    const button = /\.automation-once-row > button\s*\{([^}]*)\}/.exec(automationCss);
+    expect(button).not.toBeNull();
+    expect(button![1]).toMatch(/flex:\s*none;/);
+    expect(button![1]).toMatch(/white-space:\s*nowrap;/);
+    // 버튼이 물러서지 않으니 명령칸이 물러난다.
+    expect(automationCss).toMatch(/\.automation-once-command,\s*\.automation-history-rule\s*\{[^}]*min-width:\s*0;/);
+  });
+});
+
+describe("자동 입력 규칙 카드의 전체 보기 펼침", () => {
+  it("터치가 있는 화면에서는 펼침 줄이 자기 줄에 44px 높이로 눌리고, 마우스만 있는 화면 배치는 바꾸지 않는다", () => {
+    // 실측: 펼침 줄은 글자 높이 14px였고 눌리는 영역도 14px였다(터치 권장 최소는 44px).
+    // 위·아래가 버튼·링크와 6~18px 텈이라 자리를 안 바꾸고는 44px을 낼 수 없어 터치 화면에서만
+    // 미리보기를 자기 줄로 내린다.
+    // 미디어 블록은 여는 줄부터 줄 시작의 "}"까지(안쪽 규칙의 "}"는 들여쓰여 있다).
+    const start = automationCss.indexOf("@media (any-pointer: coarse)");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const end = automationCss.indexOf("\n}", start);
+    expect(end).toBeGreaterThan(start);
+    const coarse = automationCss.slice(start, end);
+    expect(coarse).toMatch(/\.automation-rule-full\s*\{[^}]*flex:\s*1 0 100%;/);
+    const summary = /\.automation-rule-full > summary\s*\{([^}]*)\}/.exec(coarse);
+    expect(summary).not.toBeNull();
+    expect(summary![1]).toMatch(/padding:\s*15px 0;/);
+    // 터치 미디어 규칙 밖에서는 펼침 줄에 크기·여백·자리를 바꾸는 규칙이 없다 — 마우스 화면은 그대로다.
+    const outside = automationCss.slice(0, start) + automationCss.slice(end);
+    expect(outside).not.toMatch(/\.automation-rule-full > summary\s*\{[^}]*(padding|height|margin)/);
+    expect(outside).not.toMatch(/\.automation-rule-full\s*\{[^}]*(padding|height|margin|flex)/);
   });
 });

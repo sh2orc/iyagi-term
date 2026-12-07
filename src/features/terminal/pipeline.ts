@@ -10,8 +10,9 @@
  * order. ACK `through_seq` is the last *contiguously* processed record.
  *
  * Replay: after attach, records up to `last_seq` replay sequentially.
- * Terminal-generated queries and user input during replay are NOT sent to
- * the daemon (guard flag); inputs unlock only in live mode.
+ * Terminal-generated queries during replay are NOT sent to the daemon
+ * (guard flag). Input from the person typing (keys, IME, paste) is held
+ * while attaching or replaying and sent in order once live.
  *
  * Clear: 화면 지우기는 마지막으로 적용한 레코드 뒤에서 화면·스크롤백을 지우고
  * 그 seq를 기억한다. 재생(재접속)은 저널 첫 레코드부터 다시 그리므로 같은
@@ -29,6 +30,7 @@ import type { SessionOutput } from "../../generated/SessionOutput";
 import type { ResizeAppliedPayload } from "../daemon/client";
 import type { PipelineClient } from "../daemon/client";
 import { base64ToBytes, bytesToBase64 } from "../daemon/base64";
+import { bracketedPaste } from "../security/paste";
 import { INPUT_REJECTION_REASONS } from "./inputHealth";
 import { ScreenOutputDetector } from "./screenOutput";
 import { preserveViewport, type ViewportTerminal } from "./viewport";
@@ -41,7 +43,7 @@ const RESIZE_NUDGE_MS = 120;
 const ACK_BATCH_BYTES = 65536;
 const INPUT_CHUNK_BYTES = 4096;
 const INPUT_QUEUE_BYTES = 65536;
-/** 재생·attach 동안 모아 두는 typeahead 상한(UTF-16 글자) — 넘친 입력은 버린다. */
+/** 재생·attach 동안 모아 두는 typeahead 상한(UTF-16 글자) — 넘친 입력은 버리고 알린다. */
 const TYPEAHEAD_MAX_CHARS = 65536;
 /**
  * 스냅샷을 xterm에 나눠 쓰는 조각 크기. xterm(6.0)은 WriteBuffer 항목 하나를
@@ -137,6 +139,16 @@ export interface AttachOptions {
   maxReplayBytes?: number | null;
 }
 
+/** `sendLargeInput`의 선택지. */
+export interface LargeInputOptions {
+  /**
+   * 보내는 순간에만 알 수 있는 머리말·꼬리말 — 붙여넣기의 괄호(DECSET 2004)다. 재생·attach
+   * 중 모아 둔 입력은 live가 된 뒤에 가는데, 그동안 터미널 모드는 아직 못 미친 기록 앞에서
+   * 멈춰 있어 실제 셸과 다를 수 있다. true면 data를 괄호 붙여넣기 마커로 감싼다.
+   */
+  bracketed?: () => boolean;
+}
+
 /** 화면 스냅샷(replaySnapshot.ts): 저널 `seq`까지 반영된 화면을 되살리는 직렬화 결과. */
 export interface PipelineSnapshot {
   seq: number;
@@ -165,6 +177,18 @@ export interface PipelineCallbacks {
    */
   onReplayStalled?(): void;
   onInputBlocked?(): void;
+  /**
+   * 재생·attach 중에 모아 둘 상한(TYPEAHEAD_MAX_CHARS)이 가득 차 사람의 입력을
+   * 버렸다. 그 입력은 잘려서가 아니라 통째로 가지 않는다. 끝난 세션의 입력은 여기로
+   * 오지 않는다 — 붙여넣기는 sendPaste가 따로 안내하고 친 키는 조용히 끝난다.
+   */
+  onInputDropped?(): void;
+  /**
+   * 재생·attach 중 모아 둔 사람 입력이 생겼다(true) / 비워졌다(false). 모아 둔
+   * 입력은 화면에 보이지 않으므로 배지가 "입력 보관 중"으로 알리는 근거다.
+   * 처음 모을 때 한 번만 true를 알린다(키마다 알리지 않는다).
+   */
+  onInputHeld?(held: boolean): void;
   onInputError?(error: Error): void;
   /** 입력 청크 하나가 데몬에 받아들여졌다 — 입력 막힘 표시를 걷는 근거. */
   onInputDelivered?(): void;
@@ -311,8 +335,12 @@ export class SessionPipeline {
   private stallTimer: unknown = null;
   /** 재생이 마지막으로 앞으로 나아간 시각(레코드 소비·스냅샷 조각 완료). */
   private lastProgressAt = 0;
-  /** 재생·attach 중에 사람이 친 입력 — live가 되면 순서대로 보낸다(typeahead). */
-  private typeahead: string[] = [];
+  /**
+   * 재생·attach 중에 사람이 친 입력 — live가 되면 순서대로 보낸다(typeahead).
+   * `broadcast`는 보낼 때 형제 pane에 배분할 입력(키보드·IME)인가: 붙여넣기는
+   * 받는 순간 sendPaste가 이미 배분했으므로 모았다 보낼 때 다시 배분하지 않는다.
+   */
+  private typeahead: Array<{ data: string; broadcast: boolean; options?: LargeInputOptions }> = [];
   private typeaheadChars = 0;
   /** 바로 다음 onData가 사람의 키보드·붙여넣기·IME 입력인가(xterm onUserInput이 직전에 켠다). */
   private userInputNext = false;
@@ -392,6 +420,11 @@ export class SessionPipeline {
   /** 마지막 화면 지우기 지점(레코드 seq). 없으면 0. */
   get clearMark(): number {
     return this.clearAfterSeq;
+  }
+
+  /** 세션이 끝났다(PTY가 없다) — 입력은 모아 두지도 보내지도 않는다. */
+  get sessionEnded(): boolean {
+    return this.exited;
   }
 
   /** 이번 attach가 재생으로 xterm에 쓴 저널 바이트(스냅샷 제외). */
@@ -1168,8 +1201,31 @@ export class SessionPipeline {
     const chunks = this.typeahead;
     this.typeahead = [];
     this.typeaheadChars = 0;
+    if (chunks.length > 0) this.callbacks.onInputHeld?.(false);
     if (this.mode !== "live") return;
-    for (const data of chunks) this.handleTerminalData(data);
+    for (const { data, broadcast, options } of chunks) {
+      // 모은 뒤에도 각자 오던 길로 보낸다 — 붙여넣기는 대용량 경로(배분은 받을 때 끝났다).
+      if (broadcast) this.handleTerminalData(data);
+      else void this.sendLargeInput(data, options);
+    }
+  }
+
+  /**
+   * 재생·attach 중 받은 사람 입력을 모아 둔다. 끝난 세션이면 모으지 않고 false
+   * (갈 곳이 없다 — 붙여넣기는 sendPaste가 안내한다). 상한을 넘은 입력도 모으지 않는데,
+   * 그때는 상한(메모리·입력 순서)을 지킨 채 조용히 사라지지 않도록 알린다.
+   */
+  private holdTypeahead(data: string, broadcast: boolean, options?: LargeInputOptions): boolean {
+    if (this.disposed || this.exited) return false;
+    if (this.typeaheadChars + data.length > TYPEAHEAD_MAX_CHARS) {
+      this.callbacks.onInputDropped?.();
+      return false;
+    }
+    const first = this.typeaheadChars === 0;
+    this.typeahead.push({ data, broadcast, options });
+    this.typeaheadChars += data.length;
+    if (first) this.callbacks.onInputHeld?.(true);
+    return true;
   }
 
   private flushAck(): void {
@@ -1216,10 +1272,7 @@ export class SessionPipeline {
     if (this.attaching || this.mode !== "live" || this.epoch === null) {
       // 재생이 화면을 따라잡는 동안 친 키는 버리지 않고 live에서 보낸다 — PTY는 그동안에도
       // 살아 있으므로 느린 ssh에 미리 치는 것과 같다. 끝난 세션의 입력은 갈 곳이 없다.
-      if (user && this.mode !== "exited" && this.typeaheadChars + data.length <= TYPEAHEAD_MAX_CHARS) {
-        this.typeahead.push(data);
-        this.typeaheadChars += data.length;
-      }
+      if (user) this.holdTypeahead(data, true);
       this.callbacks.onInputBlocked?.();
       return;
     }
@@ -1263,14 +1316,18 @@ export class SessionPipeline {
    * 대용량 입력 경로(붙여넣기): 4 KiB 청크로 나눠 큐 여유를 기다리며
    * 보낸다(1 MiB paste 허용 상한과 64 KiB 큐 상한의 정합성 — W1-8).
    */
-  async sendLargeInput(data: string): Promise<boolean> {
+  async sendLargeInput(data: string, options: LargeInputOptions = {}): Promise<boolean> {
     if (this.disposed || this.attaching || this.mode !== "live" || this.epoch === null) {
+      // 재생이 화면을 따라잡는 동안 붙여넣은 글도 친 키와 같이 버리지 않는다 — PTY는
+      // 살아 있고, 모은 키 사이 순서대로 live에서 보낸다(배분은 sendPaste가 이미 했다).
+      if (this.holdTypeahead(data, false, options)) return true;
       this.callbacks.onInputBlocked?.();
       return false;
     }
     this.screen.inputSent();
     try {
-      await this.input.enqueueLarge(data);
+      // 괄호 여부는 지금(보내는 순간)의 터미널 모드로 정한다 — 모아 뒀다면 live가 된 뒤다.
+      await this.input.enqueueLarge(options.bracketed?.() ? bracketedPaste(data) : data);
       return true;
     } catch (error) {
       this.callbacks.onInputError?.(error as Error);

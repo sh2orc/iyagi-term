@@ -13,6 +13,7 @@ import {
   automationSpecError,
   containsIgnoreAsciiCase,
   endTimeText,
+  outgoingFullText,
   outgoingPreview,
   paneAutomationSummary,
   ruleTitle,
@@ -208,6 +209,29 @@ describe("표시 문구", () => {
     );
     expect(outgoingPreview(spec({ text: "", steps: ["only"] }), t)).toBe("only");
     expect(ruleTitle(spec({ text: "", steps: ["plan", "build"] }), t)).toContain("plan");
+  });
+
+  it("전체 보기 글: 미리보기에 다 보이면 없고, 가려진 것이 있으면 전체를 준다", () => {
+    // 다 보이는 짧은 텍스트·Enter만 — 되풀이하지 않는다.
+    expect(outgoingFullText(spec({ text: "continue" }))).toBeNull();
+    expect(outgoingFullText(spec({ text: "" }))).toBeNull();
+    // 첫 줄 40자를 넘거나 줄이 더 있으면 전체.
+    expect(outgoingFullText(spec({ text: "가".repeat(41) }))).toBe("가".repeat(41));
+    expect(outgoingFullText(spec({ text: "first\nsecond" }))).toBe("first\nsecond");
+    expect(outgoingFullText(spec({ text: "first\n" }))).toBe("first\n"); // 미리보기는 "first ⏎…"
+    // 단계가 하나면 텍스트와 같고, 여럿이면 번호를 붙여 전부.
+    expect(outgoingFullText(spec({ text: "", steps: ["only"] }))).toBeNull();
+    // 빈 단계 목록은 텍스트 규칙과 같다 — 죽지 않는다(데몬이나 옛 규칙이 보낼 수 있는 모양).
+    expect(outgoingFullText(spec({ text: "continue", steps: [] }))).toBeNull();
+    expect(outgoingFullText(spec({ text: "가".repeat(41), steps: [] }))).toBe("가".repeat(41));
+    expect(outgoingFullText(spec({ text: "", steps: ["plan", "build", "review"] }))).toBe("1. plan\n2. build\n3. review");
+    // AI 목표도 첫 줄 40자·여러 줄로 가른다.
+    expect(outgoingFullText(spec({ text: "", writer: { goal: "ship it" } }))).toBeNull();
+    expect(outgoingFullText(spec({ text: "", writer: { goal: "\nShip the importer\nthen docs" } }))).toBe(
+      "Ship the importer\nthen docs",
+    );
+    expect(outgoingFullText(spec({ text: "", writer: { goal: "b".repeat(41) } }))).toBe("b".repeat(41));
+    expect(outgoingFullText(spec({ text: "", writer: { goal: " \n " } }))).toBeNull();
   });
 
   it("이유 문구: 아는 코드는 번역, 모르는 코드는 원문", () => {

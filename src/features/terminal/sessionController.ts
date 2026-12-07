@@ -59,7 +59,7 @@ import { paneProjectKey, planRegroup, projectTitle, uniqueTitle, type RegroupPla
 import type { LayoutDropAction, LayoutPlacement } from "./layoutDrag";
 import { isTerminalReport } from "./broadcast";
 import { paneLimitText, splitNoSpaceText } from "../monitor/statusStrings";
-import { inspectPaste, preparePaste, bracketedPasteEnabled, unwrapBracketedPaste } from "../security/paste";
+import { inspectPaste, preparePaste, bracketedPasteEnabled } from "../security/paste";
 import { acceptReportedCwd } from "./osc";
 import { ancestorDirs, filesystemRoot } from "./cwdFallback";
 import { isCleanExit, pasteTooLargeText, type PanePhase } from "../monitor/statusStrings";
@@ -3152,6 +3152,8 @@ export class SessionController {
     }
     const entry = this.deps.registry.acquire(pane.viewId);
     useWorkbenchStore.getState().paneReplayTrimmed(leafId, null);
+    // 앞선 pipeline이 모아 두다 버린 입력의 표시는 새 pipeline에 물려주지 않는다.
+    useWorkbenchStore.getState().paneHeldInput(leafId, false);
     const pipeline = new SessionPipeline(
       {
         client: this.deps.client,
@@ -3226,6 +3228,10 @@ export class SessionController {
         },
         onInputError: (error) => this.recoverFromInputFailure(pane.viewId, sessionId, error),
         onInputDelivered: () => setInputIssue(sessionId, null),
+        // 재생 중 모아 둘 입력이 꽉 차 버린 키·붙여넣기 — 조용히 사라지지 않게 알린다.
+        onInputDropped: () => this.toast(t("terminal.input.replayHoldFull")),
+        // 친 입력이 화면에 보이지 않고 모여 있다 — 재생 배지가 알린다.
+        onInputHeld: (held) => useWorkbenchStore.getState().paneHeldInput(leafId, held),
         onExit: () => {
           useWorkbenchStore.getState().panePhase(leafId, "exited");
         },
@@ -4532,17 +4538,21 @@ export class SessionController {
     const pane = leafId ? useWorkbenchStore.getState().panes[leafId] : undefined;
     const pipeline = pane ? this.pipelines.get(pane.viewId) : undefined;
     if (!leafId || !pipeline) return;
-    // xterm의 paste()와 같은 규칙: 개행은 CR로, 괄호는 이 pane의 셸이
-    // DECSET 2004를 켰을 때만(cmd·PowerShell 5는 마커를 문자 그대로 받는다).
-    const bracketed = bracketedPasteEnabled(this.paneTerminal(leafId));
-    const data = preparePaste(text, bracketed);
-    // 붙여넣기는 1 MiB까지 허용되므로 큐 여유를 기다리는 대용량 경로로
-    // 보낸다(W1-8: 64 KiB 큐 상한과의 정합성).
-    void pipeline.sendLargeInput(data);
-    if (useWorkbenchStore.getState().broadcastInput) {
-      // 형제에게는 붙여넣기 경계를 전달한다. 각 셸이 요청한 경우에만 마커를 유지한다.
-      this.broadcastToSiblings(leafId, bracketed ? data : preparePaste(text, true));
-    }
+    // xterm의 paste()와 같은 규칙: 개행은 CR로, 괄호는 이 pane의 셸이 DECSET 2004를
+    // 켰을 때만(cmd·PowerShell 5는 마커를 문자 그대로 받는다).
+    const body = preparePaste(text, false);
+    // 괄호 여부는 보내는 순간의 셸 모드로 정한다. 재생 중 모아 둔 붙여넣기는 live가 된 뒤에
+    // 가는데, 재생 중의 터미널 모드는 아직 못 미친 기록(프롬프트가 돌아오며 켜는 ?2004h) 앞에서
+    // 멈춰 있어 실제 셸과 다르다 — 꺼져 있다고 감싸지 않고 보내면 셸이 여러 줄을 바로 실행한다.
+    // 붙여넣기는 1 MiB까지 허용되므로 큐 여유를 기다리는 대용량 경로로 보낸다(W1-8: 64 KiB
+    // 큐 상한과의 정합성).
+    void pipeline
+      .sendLargeInput(body, { bracketed: () => bracketedPasteEnabled(this.paneTerminal(leafId)) })
+      .then((ok) => {
+        // 끝난 세션에는 갈 곳이 없다 — 메뉴는 재생 중에도 눌리므로 조용히 사라지지 않게 말한다.
+        if (!ok && pipeline.sessionEnded) this.toast(t("terminal.paste.ended"));
+      });
+    if (useWorkbenchStore.getState().broadcastInput) this.broadcastPaste(leafId, body);
   }
 
   /**
@@ -4560,24 +4570,41 @@ export class SessionController {
    * 절대 보내지 않는다 — 화면에 없는 셸에 명령이 들어가면 안 된다.
    * live가 아닌 pane은 pipeline이 스스로 막는다(replay 중 입력 금지, 02 §5-2).
    */
-  private broadcastToSiblings(originLeafId: string, data: string): void {
+  /** 같은 탭의 다른 pane — 동시 입력·붙여넣기 배분의 대상. 다른 탭의 창은 여기 없다. */
+  private siblingViews(originLeafId: string): Array<{ viewId: string; terminal: unknown }> {
     const store = useWorkbenchStore.getState();
-    if (!store.broadcastInput) return;
-    if (isTerminalReport(data)) return;
     const tab = store.tabs.find((t) => (t.kind === "terminal" ? findLeaf(t.root, originLeafId) !== null : false));
-    if (!tab || tab.kind !== "terminal" || !tab.root) return;
-    // 괄호 붙여넣기는 받는 pane의 셸이 그 모드를 켰을 때만 감싼 채 보낸다
-    // — 원본 pane의 모드가 형제에게도 맞으리란 보장이 없다.
-    const unwrapped = unwrapBracketedPaste(data);
+    if (!tab || tab.kind !== "terminal" || !tab.root) return [];
+    const views: Array<{ viewId: string; terminal: unknown }> = [];
     for (const leaf of listLeaves(tab.root)) {
       if (leaf.id === originLeafId) continue;
       const pane = store.panes[leaf.id];
       if (!pane) continue;
-      const sibling = this.deps.registry.get(pane.viewId)?.terminal;
-      const payload = unwrapped !== null && !bracketedPasteEnabled(sibling) ? unwrapped : data;
+      views.push({ viewId: pane.viewId, terminal: this.deps.registry.get(pane.viewId)?.terminal });
+    }
+    return views;
+  }
+
+  private broadcastToSiblings(originLeafId: string, data: string): void {
+    if (!useWorkbenchStore.getState().broadcastInput) return;
+    if (isTerminalReport(data)) return;
+    for (const { viewId } of this.siblingViews(originLeafId)) void this.pipelines.get(viewId)?.sendLargeInput(data);
+  }
+
+  /**
+   * 붙여넣기의 동시 입력: 같은 탭의 다른 pane에 같은 글을 보낸다. 괄호는 받는 pane의 셸이
+   * 그 모드를 켰을 때만 — 원본 pane의 모드가 형제에게도 맞으리란 보장이 없다. 괄호 여부는
+   * 보내는 순간(재생 중이면 live 뒤)의 각 셸 모드로 정한다.
+   */
+  private broadcastPaste(originLeafId: string, body: string): void {
+    if (!useWorkbenchStore.getState().broadcastInput) return;
+    if (isTerminalReport(body)) return;
+    for (const { viewId, terminal } of this.siblingViews(originLeafId)) {
       // 형제 전달도 대용량 경로로: 붙여넣기 배분이 큐 상한에 걸리지
       // 않게 한다(실패 시 pipeline이 onInputError로 알린다).
-      void this.pipelines.get(pane.viewId)?.sendLargeInput(payload);
+      void this.pipelines
+        .get(viewId)
+        ?.sendLargeInput(body, { bracketed: () => bracketedPasteEnabled(terminal) });
     }
   }
 

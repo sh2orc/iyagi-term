@@ -313,7 +313,10 @@ describe("native menu bar model", () => {
     expect(item(menu(base), "copy-selection").enabled).toBe(false);
     expect(item(menu(base, { paneHasSelection: (leafId) => leafId === "a" }), "copy-selection").enabled).toBe(true);
     const replaying = menu({ ...base, panes: { a: pane("a", { phase: "replaying" }) } });
-    expect(item(replaying, "paste-terminal").enabled).toBe(false);
+    // 재생 중에도 붙여넣기는 받는다(모아 두었다가 live에 보낸다) — 친 키와 같다.
+    expect(item(replaying, "paste-terminal").enabled).toBe(true);
+    const exited = menu({ ...base, panes: { a: pane("a", { phase: "exited" }) } });
+    expect(item(exited, "paste-terminal").enabled).toBe(false);
     expect(item(replaying, "select-all-terminal").enabled).toBe(true);
   });
 

@@ -470,7 +470,7 @@ export function buildNativeMenu(s: NativeMenuSnapshot): NativeMenuSubmenuSpec[] 
       separator(),
       // 위 시스템 항목은 입력 초점(DOM)을, 아래 셋은 초점 pane을 겨냥한다(오른쪽 클릭 메뉴의 클립보드 구획과 같다).
       command("copy-selection", "copySelection", { enabled: pane !== null && pane.hasSelection }),
-      command("paste-terminal", "pasteTerminal", { enabled: pane !== null && pane.phase === "live" }),
+      command("paste-terminal", "pasteTerminal", { enabled: pane !== null && (pane.phase === "live" || pane.phase === "replaying") }),
       command("select-all-terminal", "selectAllTerminal", { enabled: pane !== null }),
       separator(),
       command("find", "find", { shortcut: "search" }),

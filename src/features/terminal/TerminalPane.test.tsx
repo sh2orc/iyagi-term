@@ -74,6 +74,14 @@ describe("TerminalPane replay visibility", () => {
     expect(html).toContain("기록 재생 중…");
   });
 
+  it("재생 중 모아 둔 입력이 있을 때만 배지에 \"입력 보관 중\"을 덧붙인다", () => {
+    // 입력은 화면에 보이지 않고 모여 있다 — 사용자가 입력이 들어갔는지 알 수 있게 한다.
+    expect(renderPane("replaying")).not.toContain("입력 보관 중");
+    const html = renderPaneWith({ heldInput: true });
+    expect(html).toContain("기록 재생 중… · 입력 보관 중");
+    expect(html).toContain(`title="${t("terminal.overlay.replayingHeldDetail")}"`);
+  });
+
   it("시작·실패·종료 오버레이는 그대로 화면을 덮는다", () => {
     expect(renderPane("starting")).toContain('<div class="pane-overlay" role="status">');
     expect(renderPaneWith({ phase: "failed", error: "boom" })).toContain(

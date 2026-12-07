@@ -746,6 +746,34 @@
   font-family: "Nanum Gothic Coding", "Segoe UI", monospace;
 }
 
+/* 가려진 내용이 있는 규칙의 미리보기: 펼쳐 전체를 본다. summary는 키보드·터치·보조 기술이
+   연다(기록의 "입력 내용 보기"와 같은 방식). */
+.automation-rule-full > summary {
+  cursor: pointer;
+}
+
+.automation-rule-full > code {
+  display: block;
+  margin-top: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* 터치가 있는 화면에서는 펼침 줄의 눌리는 높이를 44px로. 글자 줄(14px)만 누르면 너무 작은데
+   위(동작 버튼)·아래(대상 터미널 링크)가 바로 붙어 자리를 안 바꾸고는 44px을 낼 수 없다.
+   그래서 터치 기기에서만 미리보기를 자기 줄로 내리고 여백으로 높인다(14 + 15×2).
+   마우스만 있는 화면의 배치는 그대로다. */
+@media (any-pointer: coarse) {
+  .automation-rule-full {
+    flex: 1 0 100%;
+  }
+
+  .automation-rule-full > summary {
+    padding: 15px 0;
+  }
+}
+
 .automation-rule-ended {
   color: var(--fg-muted);
   font-size: 12px;
@@ -853,6 +881,13 @@
 
 .automation-once-command {
   font-family: "Nanum Gothic Coding", "Segoe UI", monospace;
+}
+
+/* 취소 버튼은 줄어들지 않는다 — 긴 명령으로 행이 넘치면 명령이 말줄임으로 물러난다.
+   버튼이 비율대로 함께 줄면 "취소"가 글자 사이에서 두 줄로 꺾인다. */
+.automation-once-row > button {
+  flex: none;
+  white-space: nowrap;
 }
 
 .automation-history-text {

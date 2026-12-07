@@ -5,8 +5,12 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient, DaemonEvent, DaemonEventListener, PipelineClient } from "../daemon/client";
+import { base64ToBytes } from "../daemon/base64";
+import { MockDaemonClient } from "../daemon/mockClient";
+import type { SessionOutput } from "../../generated/SessionOutput";
 import { SessionController } from "./sessionController";
+import { SessionPipeline } from "./pipeline";
 import { TerminalRegistry, type TerminalLike } from "./registry";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { PASTE_MAX_BYTES } from "../security/paste";
@@ -63,19 +67,60 @@ function setup() {
   const pipelines = (controller as unknown as { pipelines: Map<string, unknown> }).pipelines;
   for (const viewId of Object.keys(sent)) {
     pipelines.set(viewId, {
-      sendLargeInput: async (data: string) => {
-        sent[viewId].push(data);
+      // 진짜 pipeline과 같은 계약: 괄호 여부는 보내는 순간에 묻는다.
+      sendLargeInput: async (data: string, options?: { bracketed?: () => boolean }) => {
+        sent[viewId].push(options?.bracketed?.() ? `\x1b[200~${data}\x1b[201~` : data);
         return true;
       },
     });
   }
-  return { controller, sent };
+  return { controller, sent, pipelines, registry };
+}
+
+/**
+ * 아직 "기록 재생 중…"인 진짜 pipeline — 저널 기록 하나를 받아야 live가 된다.
+ * 보낸 입력은 `sent[viewId]`에 쌓인다.
+ */
+/** 마이크로태스크 몇 차례 — 약속 뒤처리(.then 등)까지 돌게 한다. */
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 10; i += 1) await Promise.resolve();
+}
+
+function replayingPipeline(
+  viewId: string,
+  bracketed: boolean,
+  sent: Record<string, string[]>,
+  ended = false,
+): SessionPipeline {
+  const sessionId = `session-${viewId}`;
+  const client: PipelineClient = {
+    // ended: 끝난 세션 — 재생은 계속되지만 보낼 PTY가 없다.
+    sessionAttach: async () => ({ epoch: "e1", replay_from_seq: "1", last_seq: "1", cols: 80, rows: 24, ...(ended ? { exited: true } : {}) }),
+    sessionInput: async (params) => {
+      sent[viewId].push(new TextDecoder().decode(base64ToBytes(params.data_b64)));
+      return { input_id: params.input_id, accepted_bytes: 0 };
+    },
+    sessionResize: async () => ({ resize_id: "r", applied_seq: "0" }),
+    sessionAck: () => undefined,
+  };
+  return new SessionPipeline({
+    client,
+    sessionId,
+    viewId,
+    terminal: { ...fakeTerminal(bracketed), write: (_data, callback) => callback?.() },
+    uuid: () => "u",
+  });
+}
+
+/** 그 pipeline의 마지막 재생 기록 — 적용되면 live가 된다. */
+function replayRecord(viewId: string): SessionOutput {
+  return { session_id: `session-${viewId}`, epoch: "e1", seq: "1", kind: "output", data_b64: "YQ==", raw_len: 1 };
 }
 
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
-  useWorkbenchStore.setState({ panes: {}, focusedLeafId: null, modal: null, toast: null });
+  useWorkbenchStore.setState({ panes: {}, tabs: [], focusedLeafId: null, modal: null, toast: null, broadcastInput: false });
 });
 
 describe("SessionController paste", () => {
@@ -124,5 +169,188 @@ describe("SessionController paste", () => {
     await controller.pasteFromClipboard();
     expect(useWorkbenchStore.getState().toast).toBe(t("terminal.clipboard.readFailed"));
     expect(sent["view-1"]).toEqual([]);
+  });
+
+  it("pasteText into a pane that is still replaying is sent once the pane is live", async () => {
+    const { controller, pipelines, sent } = setup();
+    const pipeline = replayingPipeline("view-1", false, sent);
+    pipelines.set("view-1", pipeline);
+    await pipeline.attach();
+    controller.pasteText("pwd", "leaf-1");
+    expect(sent["view-1"]).toEqual([]);
+    pipeline.handleOutput(replayRecord("view-1"));
+    await vi.waitFor(() => expect(sent["view-1"]).toEqual(["pwd"]));
+    pipeline.dispose();
+  });
+
+  it("with broadcast input on, a sibling that is also replaying gets the paste once, not twice", async () => {
+    const { controller, pipelines, sent } = setup();
+    useWorkbenchStore.setState({
+      broadcastInput: true,
+      tabs: [{
+        kind: "terminal",
+        id: "tab-1",
+        title: "t",
+        root: {
+          kind: "split", id: "sp", axis: "row", ratio: 0.5,
+          first: { kind: "leaf", id: "leaf-1", session_id: null, view_id: "view-1" },
+          second: { kind: "leaf", id: "leaf-2", session_id: null, view_id: "view-2" },
+        },
+      }],
+    });
+    const origin = replayingPipeline("view-1", false, sent);
+    const sibling = replayingPipeline("view-2", true, sent);
+    pipelines.set("view-1", origin);
+    pipelines.set("view-2", sibling);
+    await Promise.all([origin.attach(), sibling.attach()]);
+    controller.pasteText("pwd", "leaf-1");
+    expect(sent).toEqual({ "view-1": [], "view-2": [] });
+    origin.handleOutput(replayRecord("view-1"));
+    sibling.handleOutput(replayRecord("view-2"));
+    await vi.waitFor(() => expect(sent).toEqual({ "view-1": ["pwd"], "view-2": ["\x1b[200~pwd\x1b[201~"] }));
+    origin.dispose();
+    sibling.dispose();
+  });
+
+  it("재생 중 붙여넣기의 괄호 여부는 보내는 순간의 셸 모드로 정한다 — 재생 중의 모드는 아직 못 미친 기록 앞에 멈춰 있다", async () => {
+    const { controller, sent, pipelines, registry } = setup();
+    const origin = replayingPipeline("view-1", false, sent);
+    const sibling = replayingPipeline("view-2", true, sent);
+    pipelines.set("view-1", origin);
+    pipelines.set("view-2", sibling);
+    await Promise.all([origin.attach(), sibling.attach()]);
+    useWorkbenchStore.setState({
+      broadcastInput: true,
+      tabs: [{
+        kind: "terminal",
+        id: "tab-1",
+        title: "t",
+        root: {
+          kind: "split", id: "sp", axis: "row", ratio: 0.5,
+          first: { kind: "leaf", id: "leaf-1", session_id: null, view_id: "view-1" },
+          second: { kind: "leaf", id: "leaf-2", session_id: null, view_id: "view-2" },
+        },
+      }],
+    });
+    // 붙여넣는 순간: 원본 셸은 괄호 모드가 꺼져 있다고 보이지만, 아직 재생되지 않은 기록에서
+    // 프롬프트가 돌아오며 켠다. 형제는 반대로 켜져 있다가 끈다.
+    expect(registry.get("view-1")?.terminal.modes?.bracketedPasteMode).toBe(false);
+    controller.pasteText("dir\r\ncd ..", "leaf-1");
+    expect(sent).toEqual({ "view-1": [], "view-2": [] });
+    registry.get("view-1")!.terminal.modes!.bracketedPasteMode = true;
+    registry.get("view-2")!.terminal.modes!.bracketedPasteMode = false;
+
+    origin.handleOutput(replayRecord("view-1"));
+    sibling.handleOutput(replayRecord("view-2"));
+    // 감싸지 않고 보내면 셸이 여러 줄을 바로 실행한다 — live가 된 뒤의 모드로 감싼다.
+    await vi.waitFor(() =>
+      expect(sent).toEqual({ "view-1": ["\x1b[200~dir\rcd ..\x1b[201~"], "view-2": ["dir\rcd .."] }),
+    );
+    origin.dispose();
+    sibling.dispose();
+  });
+
+  it("끝난 세션의 재생 중에 붙여넣으면 보내지 않고 그렇다고 안내한다 — 메뉴는 눌리므로 조용히 사라지지 않게", async () => {
+    const { controller, sent, pipelines } = setup();
+    const pipeline = replayingPipeline("view-1", false, sent, true);
+    pipelines.set("view-1", pipeline);
+    await pipeline.attach();
+    expect(pipeline.currentMode).toBe("replay");
+    controller.pasteText("pwd", "leaf-1");
+    await flushMicrotasks();
+    expect(sent["view-1"]).toEqual([]);
+    expect(useWorkbenchStore.getState().toast).toBe("끝난 터미널이라 붙여넣은 내용을 보내지 못했습니다");
+    pipeline.dispose();
+  });
+
+  it("a paste too big to hold during replay is reported through a toast instead of vanishing", async () => {
+    vi.useFakeTimers();
+    const baseSnapshot = await new MockDaemonClient({ resourceIntervalMs: 0 }).systemSnapshot();
+    const listeners = new Set<DaemonEventListener>();
+    const inputs: string[] = [];
+    const client = {
+      events: {
+        subscribe(listener: DaemonEventListener) {
+          listeners.add(listener);
+          return { dispose: () => listeners.delete(listener) };
+        },
+      },
+      systemSnapshot: async () => ({
+        ...baseSnapshot,
+        revision: 0,
+        workloads: [{ workload_id: "workload-1", session_id: "session-1", state: "RUNNING", last_error_code: null, title: "shell", cwd: "/tmp" }],
+      }),
+      interventionList: async () => [],
+      agentSessionList: async () => [],
+      // 저널은 기록 2개인데 1번만 도착한다 — 창은 "기록 재생 중…"에 머문다.
+      sessionAttach: async () => {
+        queueMicrotask(() => {
+          const event = {
+            kind: "session.output",
+            payload: { session_id: "session-1", epoch: "epoch-1", seq: "1", kind: "output", data_b64: "", raw_len: 0 },
+          };
+          for (const listener of listeners) listener(event as DaemonEvent);
+        });
+        return { epoch: "epoch-1", replay_from_seq: "1", last_seq: "2", cols: 80, rows: 24 };
+      },
+      sessionInput: async (params: { data_b64: string }) => {
+        inputs.push(params.data_b64);
+        return { input_id: "i", accepted_bytes: 0 };
+      },
+      sessionResize: async () => ({ resize_id: "r", applied_seq: "0" }),
+      sessionFocus: async () => ({ focused_session_ids: [] }),
+      sessionAck: () => undefined,
+      transportStatus: async () => ({ controlAlive: true, dataAlive: true, generation: 1 }),
+      reconnectTransport: async () => undefined,
+    } as unknown as DaemonClient;
+    // controller가 pipeline을 직접 만들게 한다 — 알림 연결(onInputDropped → toast)을 끝까지 검증한다.
+    const registry = new TerminalRegistry({
+      createTerminal: () => ({ ...fakeTerminal(false), write: (_data, callback) => callback?.() }),
+      createDom: () => ({ className: "", parentElement: null, remove: () => undefined }),
+    });
+    useWorkbenchStore.setState({
+      tabs: [{
+        kind: "terminal",
+        id: "tab-1",
+        title: "tab",
+        root: { kind: "leaf", id: "leaf-1", session_id: "session-1", view_id: "view-1" },
+      }],
+      activeTabId: "tab-1",
+      focusedLeafId: "leaf-1",
+      panes: { ...useWorkbenchStore.getState().panes, "leaf-1": { ...pane("leaf-1", "view-1"), sessionId: "session-1", workloadId: "workload-1", phase: "replaying" } },
+      revision: 0,
+    });
+    const controller = new SessionController({ client, registry, platform: "darwin" });
+    controller.start();
+    for (let i = 0; i < 40; i += 1) await Promise.resolve();
+    expect(useWorkbenchStore.getState().panes["leaf-1"]?.phase).toBe("replaying");
+
+    // 모아 둘 상한(64K 글자)보다 큰 붙여넣기 — 보내지도, 모이지도 않는다.
+    controller.pasteText("x".repeat(65537), "leaf-1");
+    expect(inputs).toEqual([]);
+    expect(useWorkbenchStore.getState().toast).toBe(
+      "아직 이전 기록을 재생 중인 터미널이라 입력을 보관할 수 없어 보내지 못했습니다. 재생이 끝난 뒤 다시 입력해 주세요",
+    );
+    // 버린 입력은 모인 것이 아니니 배지에 "입력 보관 중"을 보이지 않는다.
+    expect(useWorkbenchStore.getState().panes["leaf-1"]?.heldInput).toBe(false);
+
+    // 들어가는 크기는 조용히 모아 두고, 대신 재생 배지가 "입력 보관 중"을 보인다.
+    useWorkbenchStore.setState({ toast: null });
+    controller.pasteText("ls", "leaf-1");
+    expect(useWorkbenchStore.getState().toast).toBeNull();
+    expect(inputs).toEqual([]);
+    expect(useWorkbenchStore.getState().panes["leaf-1"]?.heldInput).toBe(true);
+
+    // 재생이 끝나면 모아 둔 입력을 보내고 표시를 걷는다.
+    for (const listener of listeners) {
+      listener({
+        kind: "session.output",
+        payload: { session_id: "session-1", epoch: "epoch-1", seq: "2", kind: "output", data_b64: "", raw_len: 0 },
+      } as DaemonEvent);
+    }
+    expect(useWorkbenchStore.getState().panes["leaf-1"]?.phase).toBe("live");
+    expect(useWorkbenchStore.getState().panes["leaf-1"]?.heldInput).toBe(false);
+    await vi.waitFor(() => expect(inputs.map((data) => new TextDecoder().decode(base64ToBytes(data)))).toEqual(["ls"]));
+    controller.dispose();
   });
 });

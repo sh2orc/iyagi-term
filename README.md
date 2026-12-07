@@ -27,17 +27,17 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.28](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.28)** (2026-12-07) —
-Move between split panes with `Cmd`+arrow keys, let another AI take over an Auto Input task when
-quota runs out, and see low disk space and failed writes in the app. macOS only; Windows stays on
-[0.1.25](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.25).
+**Latest: [0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)** (2026-12-08) —
+New Windows installers with the changes from 0.1.26–0.1.28: keyboard pane focus, quota handoff to
+another AI, and low-disk and failed-write notices. 0.1.29 is Windows only so far; on macOS use
+[0.1.28](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.28), which has the same app features.
 What changed in every version: [RELEASE.md](RELEASE.md).
 
 <p align="center">
-  <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
+  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.28">
     <img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download IYAGI Terminal for macOS (Apple Silicon)">
   </a>
-  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.25">
+  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29">
     <img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20x64-0078D4?style=for-the-badge" alt="Download IYAGI Terminal for Windows (x64)">
   </a>
 </p>
@@ -45,11 +45,8 @@ What changed in every version: [RELEASE.md](RELEASE.md).
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.28_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.28/IYAGI.Term_0.1.28_aarch64.dmg) | 18 MB | `9bd9abe57e3c3d893768d47db08b423b0f27c34087ae6667cd429b95b95eaf2b` |
-| Windows · x64 (setup) | [`IYAGI.Term_0.1.25_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_x64-setup.exe) | 12 MB | `acf2d6fd373a00407933ee726ec347a4c199f068bf19e82cee98fa2c0f22ae6a` |
-| Windows · x64 (MSI) | [`IYAGI.Term_0.1.25_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.25/IYAGI.Term_0.1.25_x64_en-US.msi) | 17 MB | `0b860db9e6f33962b0c8d467a02e624f87148a1bca1175147e9ea6e80b009be5` |
-
-Windows installers for 0.1.28 have not been built yet, so the Windows button and rows
-above point to 0.1.25.
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | 12 MB | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | 17 MB | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
 
 Check the download before opening it:
 
@@ -60,7 +57,7 @@ shasum -a 256 ~/Downloads/IYAGI.Term_0.1.28_aarch64.dmg
 
 ```powershell
 # Windows
-Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.25_x64-setup.exe" -Algorithm SHA256
+Get-FileHash "$HOME\Downloads\IYAGI.Term_0.1.29_x64-setup.exe" -Algorithm SHA256
 ```
 
 The result must match the hash above, the hash in [RELEASE.md](RELEASE.md) and the digest
@@ -74,7 +71,7 @@ The Windows installers and the programs inside them are **not code-signed**. Sma
 the two installers, not both. The daemon needs the Microsoft Visual C++ 2015–2022 Redistributable
 (x64), and the app uses the WebView2 runtime.
 
-They were built on a Windows machine from the unmodified `v0.1.25` tag. The memory resource guard
+They were built on a Windows machine from the unmodified `v0.1.29` tag. The memory resource guard
 does not act on Windows yet (no per-process suspend or kernel memory-pressure signal). The
 installers and the app window have not been tested.
 </details>
@@ -445,7 +442,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.27** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.29** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

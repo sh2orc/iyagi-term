@@ -2191,7 +2191,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "iyagi-app"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "base64 0.22.1",
  "core-foundation",
@@ -2222,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "iyagi-bench"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2234,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "iyagi-termd"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4852,7 +4852,7 @@ dependencies = [
 
 [[package]]
 name = "term-client"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4868,7 +4868,7 @@ dependencies = [
 
 [[package]]
 name = "term-contracts"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4881,7 +4881,7 @@ dependencies = [
 
 [[package]]
 name = "term-core"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "serde",
  "serde_json",
@@ -4893,7 +4893,7 @@ dependencies = [
 
 [[package]]
 name = "term-fixture"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -4910,7 +4910,7 @@ dependencies = [
 
 [[package]]
 name = "term-integrations"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "libc",
  "reqwest 0.12.28",
@@ -4929,7 +4929,7 @@ dependencies = [
 
 [[package]]
 name = "term-platform"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "libc",
  "serde",
@@ -4946,7 +4946,7 @@ dependencies = [
 
 [[package]]
 name = "term-pty"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4964,7 +4964,7 @@ dependencies = [
 
 [[package]]
 name = "term-secrets"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "ring",
  "serde",
@@ -4976,7 +4976,7 @@ dependencies = [
 
 [[package]]
 name = "term-storage"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "rusqlite",
  "serde",

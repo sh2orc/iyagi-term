@@ -33,8 +33,9 @@ What changed in each version is in [RELEASE.md](../RELEASE.md). Asset naming:
 6. **Verify** the published asset: download it from the release page and compare its
    `shasum -a 256` with the recorded hash and with the digest GitHub shows for the asset.
 
-README download buttons point to `releases/latest`, so they follow the newest release; the
-direct file links in the tables point to the exact tag.
+README download buttons point to `releases/latest` when the newest release has that platform's
+installer, and to the last tag that has it otherwise; the direct file links in the tables point to
+the exact tag.
 
 ## Windows installers
 

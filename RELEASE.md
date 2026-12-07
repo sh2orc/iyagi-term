@@ -5,6 +5,36 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.29 — 2026-12-08
+
+Windows installers are back in step with the current code. The app itself is the same as 0.1.28;
+only the version number changed. Coming from 0.1.25, Windows gets everything in 0.1.26–0.1.28.
+
+### New on Windows since 0.1.25
+
+- Move between split panes with `Ctrl+Shift+←` `→` `↑` `↓`.
+- Auto Input can hand a task to another AI when the CLI or the writer API runs out of quota.
+- Low disk space and failed history or resource-ledger writes are shown in the app.
+- Terminals reattach on their own, and a busy request no longer closes the daemon connection.
+- Auto Input no longer drops the connection, and input typed or pasted during replay is kept.
+
+Details are in the 0.1.26, 0.1.27 and 0.1.28 sections of
+[RELEASE.md](https://github.com/sh2orc/iyagi-term/blob/main/RELEASE.md).
+
+### Upgrading
+
+- After installing, press **Restart** when Settings › General offers it for the older daemon.
+  Restarting ends open terminals; agent conversations can be resumed from each pane.
+- The installers are **not code-signed**. Use the setup or the MSI, not both. The memory resource
+  guard does not act on Windows yet, and the installers and the app window have not been tested.
+- There is no macOS 0.1.29 DMG yet; macOS stays on
+  [0.1.28](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.28).
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
+
 ## 0.1.28 — 2026-12-07
 
 Split panes can be switched from the keyboard, Auto Input can hand a task to another AI when quota

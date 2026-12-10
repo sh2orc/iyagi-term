@@ -5,6 +5,7 @@ import {
   markTerminalActivity,
   recordSessionOutput,
   sessionLastOutputAt,
+  sessionOutputRevision,
   setVisibleOutputSessions,
   useTerminalActivity,
 } from "./activity";
@@ -80,6 +81,24 @@ describe("마지막 출력 시각(경과 배지용)", () => {
 
   it("기록 없는 세션은 null — 배지를 띄우지 않는 근거", () => {
     expect(sessionLastOutputAt("unknown")).toBeNull();
+  });
+
+  it("보이는 세션도 닫으면 출력과 revision을 정리하고 재연결 때 이전 revision을 재사용하지 않는다", () => {
+    setVisibleOutputSessions(["a"]);
+    markTerminalActivity("a");
+    recordSessionOutput("a");
+    const first = sessionOutputRevision("a");
+    expect(first).toBeGreaterThan(0);
+    expect(useTerminalActivity.getState().unread.has("a")).toBe(false);
+    clearTerminalActivity("a");
+    expect(sessionLastOutputAt("a")).toBeNull();
+    expect(sessionOutputRevision("a")).toBe(0);
+    expect(useTerminalActivity.getState().sessions.has("a")).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+
+    recordSessionOutput("a");
+    expect(sessionOutputRevision("a")).toBeGreaterThan(first);
+    clearTerminalActivity("a");
   });
 });
 

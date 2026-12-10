@@ -70,6 +70,22 @@ function outputEvent(epoch: string, seq: number, text: string): SessionOutput {
   };
 }
 
+it("종료 후 늦게 도착한 출력은 화면에 적용하되 활동 표시를 되살리지 않는다", async () => {
+  const terminal = fakeTerminal();
+  const onLiveOutput = vi.fn();
+  const pipeline = new SessionPipeline({
+    client: fakeClient("e1"), sessionId: "s1", viewId: "v1", terminal, uuid: () => "u",
+  }, { onLiveOutput });
+  await pipeline.attach();
+  pipeline.handleOutput(outputEvent("e1", 1, "before"));
+  expect(onLiveOutput).toHaveBeenCalledTimes(1);
+  pipeline.markExited();
+  pipeline.handleOutput(outputEvent("e1", 2, "after"));
+  expect(onLiveOutput).toHaveBeenCalledTimes(1);
+  expect(terminal.writes.map(bytes => new TextDecoder().decode(bytes))).toEqual(["before", "after"]);
+  pipeline.dispose();
+});
+
 describe("SessionPipeline attach RPC 상한", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());

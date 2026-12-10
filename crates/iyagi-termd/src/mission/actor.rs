@@ -243,12 +243,12 @@ impl IdleHints {
 const IDLE_SKIP_LIMIT: u32 = 7;
 
 /// (dispatch permitted, recovery failed, recovered exec count) — a change runs a pass at once.
-type IdleGate = (bool, bool, Option<usize>);
+pub type IdleGate = (bool, bool, Option<usize>);
 
 /// Skips full actor passes while nothing can change: no RPC or meaningful commit since the
 /// last quiet pass, the same recovery gate, and no parked retry/reset deadline reached.
 #[derive(Default)]
-struct IdleBackoff {
+pub struct IdleBackoff {
     quiet: Option<(u64, IdleGate, u64, u32)>,
 }
 
@@ -284,6 +284,32 @@ pub fn outbox_settled(pending: &[term_storage::mission::types::StoredOutbox]) ->
 }
 
 impl MissionActor {
+    /// One actor-loop turn: a full pass unless the idle backoff skips it. True when a pass ran.
+    pub fn turn(&mut self, backoff: &mut IdleBackoff, gate: IdleGate, now_ms: u64) -> bool {
+        let service = self.service.clone();
+        if !backoff.due(service.idle.epoch(), gate, now_ms) {
+            return false;
+        }
+        let (epoch, passes) = (service.idle.epoch(), service.idle.passes());
+        let ticked = self.tick();
+        if let Err(error) = &ticked {
+            tracing::warn!(code=?error.code, message=%error.message, "mission tick failed");
+        }
+        let quiet = ticked.is_ok()
+            && gate.0
+            && self.is_idle()
+            && service.idle.epoch() == epoch
+            && service.idle.passes() != passes
+            && !service.idle.waiting.load(Ordering::Acquire)
+            && service
+                .storage
+                .mission_outbox()
+                .is_ok_and(|pending| outbox_settled(&pending));
+        let deadline_ms = service.idle.next_deadline_ms.load(Ordering::Acquire);
+        backoff.settle(quiet.then_some((epoch, gate, deadline_ms)));
+        true
+    }
+
     /// No in-memory work: adapters, deliveries, completions and workers all report back here.
     fn is_idle(&self) -> bool {
         self.live.is_empty()
@@ -1303,21 +1329,7 @@ pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinH
             actor.set_dispatch_permitted(permitted);
             let gate = (permitted, recovery_failed, recovered_count);
             let now_ms = crate::agent_runtime::rate_limits::unix_millis();
-            if backoff.due(service.idle.epoch(), gate, now_ms) {
-                let (epoch, passes) = (service.idle.epoch(), service.idle.passes());
-                let ticked = actor.tick();
-                if let Err(error)=&ticked{tracing::warn!(code=?error.code,message=%error.message,"mission tick failed");}
-                let quiet = ticked.is_ok()
-                    && permitted
-                    && actor.is_idle()
-                    && service.idle.epoch() == epoch
-                    && service.idle.passes() != passes
-                    && !service.idle.waiting.load(Ordering::Acquire)
-                    && service.storage.mission_outbox().is_ok_and(|pending| outbox_settled(&pending));
-                backoff.settle(quiet.then(|| {
-                    (epoch, gate, service.idle.next_deadline_ms.load(Ordering::Acquire))
-                }));
-            }
+            actor.turn(&mut backoff, gate, now_ms);
             // Notifications carry only a revision hint, never result bodies.
             let mut cursor=None;
             loop {

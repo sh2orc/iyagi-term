@@ -79,6 +79,9 @@ pub struct AttachParams {
     pub max_replay_bytes: Option<U64String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_label: Option<String>,
+    /// Reattach as writer only while this view still owns the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_current_owner: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -99,6 +102,11 @@ pub struct AttachResult {
     /// The process has finished; replay remains available, input does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exited: Option<bool>,
+    /// Current writer when this view was attached; absent if there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_view_id: Option<ViewId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

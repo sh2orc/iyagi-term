@@ -22,4 +22,8 @@ resume_from_seq?: U64String | null,
  * mismatch. A `resume_from_seq` already inside the budget is honored as
  * is. Absent: replay everything retained.
  */
-max_replay_bytes?: U64String | null, client_label?: string | null, };
+max_replay_bytes?: U64String | null, client_label?: string | null, 
+/**
+ * Reattach as writer only while this view still owns the session.
+ */
+require_current_owner?: boolean | null, };

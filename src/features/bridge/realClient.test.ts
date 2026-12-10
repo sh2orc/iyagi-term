@@ -105,6 +105,26 @@ async function flush(times = 8): Promise<void> {
 }
 
 describe("RealDaemonClient lifecycle", () => {
+  it("maps daemon ownership events and take-control replies to the client contract", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => ({ epoch: "next", owner: "view-2" }));
+    const client = new RealDaemonClient(ipc);
+    const changes: unknown[] = [];
+    client.events.subscribe((event) => {
+      if (event.kind === "session.owner_changed") changes.push(event.payload);
+    });
+    await flush();
+    ipc.emit(0, {
+      event: "session.owner_changed",
+      payload: { session_id: "session-1", epoch: "next", old_owner: "view-1", new_owner: "view-2", new_owner_label: "phone" },
+    });
+    expect(changes).toMatchObject([{ owner_view_id: "view-2", new_owner_label: "phone" }]);
+    await expect(client.sessionTakeControl({ session_id: "session-1", view_id: "view-2", expected_owner: "view-1" }))
+      .resolves.toMatchObject({ epoch: "next", owner_view_id: "view-2" });
+    client.dispose();
+  });
+
   it.each(["bridge_connect", "bridge_open_data", "bridge_subscribe_events"])(
     "preserves typed errors from %s so launch failures show their cause",
     async (command) => {

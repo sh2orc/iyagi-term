@@ -525,7 +525,8 @@ export class RealDaemonClient implements DaemonClient {
   }
 
   async sessionTakeControl(params: TakeControlParams): Promise<TakeControlResult> {
-    return this.rpc<TakeControlResult>("session.take_control", params);
+    const result = await this.rpc<TakeControlResult & { owner?: string }>("session.take_control", params);
+    return { ...result, owner_view_id: result.owner_view_id ?? result.owner ?? params.view_id };
   }
 
   async sessionFocus(params: SessionFocusParams): Promise<SessionFocusResult> {
@@ -838,8 +839,13 @@ function toDaemonEvent(envelope: BridgeEventEnvelope): DaemonEvent | null {
       return { kind: "session.flow_blocked", payload: payload as EventPayload<"session.flow_blocked"> };
     case "session.exited":
       return { kind: "session.exited", payload: payload as EventPayload<"session.exited"> };
-    case "session.owner_changed":
-      return { kind: "session.owner_changed", payload: payload as EventPayload<"session.owner_changed"> };
+    case "session.owner_changed": {
+      const change = payload as EventPayload<"session.owner_changed"> & { new_owner?: string | null };
+      return { kind: "session.owner_changed", payload: {
+        ...change,
+        owner_view_id: change.owner_view_id ?? change.new_owner ?? null,
+      } };
+    }
     case "session.replay_required":
       return { kind: "session.replay_required", payload: payload as EventPayload<"session.replay_required"> };
     case "intervention.reported":

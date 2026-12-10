@@ -1744,22 +1744,6 @@ fn session_attach(
         }
     }
 
-    // Writer exclusivity: a new writer attach demotes the existing writer
-    // and emits owner_changed (spec §4: one writer; new writer wins).
-    let mut old_owner: Option<ViewId> = None;
-    if params.access == AttachAccess::Writer {
-        let current = session
-            .owner_view
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(owner) = current {
-            if owner != params.view_id {
-                old_owner = Some(owner);
-            }
-        }
-    }
-
     let epoch = uuid::Uuid::new_v4().to_string();
     let last_seq = session.last_seq.load(Ordering::Acquire);
     let (cols, rows) = *session.size.lock().unwrap_or_else(|p| p.into_inner());
@@ -1793,8 +1777,33 @@ fn session_attach(
         _ => (replay_from, 0),
     };
 
-    {
+    // Match the delivery pump's flow -> views lock order, then lock the owner.
+    // This makes conditional writer reattach atomic with a concurrent takeover.
+    let old_owner = {
+        let mut flow = session.flow.lock().unwrap_or_else(|p| p.into_inner());
         let mut views = session.views.lock().unwrap_or_else(|p| p.into_inner());
+        let mut owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
+        if !views.contains_key(&params.view_id)
+            && views.len() >= term_contracts::session::limits::VIEWS_PER_SESSION
+        {
+            return Err(RpcError::new(
+                ErrorCode::InvalidState,
+                "session already has the maximum number of views",
+            ));
+        }
+        if params.require_current_owner == Some(true)
+            && (params.access != AttachAccess::Writer || owner.as_ref() != Some(&params.view_id))
+        {
+            return Err(RpcError::new(
+                ErrorCode::InvalidState,
+                "view no longer owns the session",
+            ));
+        }
+        let old_owner = if params.access == AttachAccess::Writer {
+            owner.as_ref().filter(|id| *id != &params.view_id).cloned()
+        } else {
+            None
+        };
         if let Some(old) = &old_owner {
             if let Some(view) = views.get_mut(old) {
                 view.access = AttachAccess::Reader;
@@ -1813,13 +1822,9 @@ fn session_attach(
                 input_in_flight: false,
             },
         );
-    }
-    if params.access == AttachAccess::Writer {
-        *session.owner_view.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(params.view_id.clone());
-    }
-    {
-        let mut flow = session.flow.lock().unwrap_or_else(|p| p.into_inner());
+        if params.access == AttachAccess::Writer {
+            *owner = Some(params.view_id.clone());
+        }
         flow.attach_view(params.view_id.clone(), epoch.clone());
         // 스냅샷 재개: UI는 이미 `replay_from - 1`까지의 화면을 갖고 있어 그
         // 자리를 ACK한다(아무것도 보내기 전에도). 원장에 밑받침해 두면 그 ACK는
@@ -1827,7 +1832,8 @@ fn session_attach(
         if replay_from > 1 {
             flow.seed_view_acked(&params.view_id, &epoch, replay_from - 1);
         }
-    }
+        old_owner
+    };
     // 회수(retire)와의 경쟁: 보관 링에서 밀려난 종료 세션은 뷰가 0인 동안
     // 레지스트리에서 사라질 수 있다. 뷰를 넣은 뒤 한 번 더 확인한다 —
     // 이미 사라졌다면 이 항목은 아무도 도달할 수 없는 쓰레기이므로 알 수
@@ -1872,6 +1878,15 @@ fn session_attach(
         );
     }
 
+    let (owner_view_id, owner_label) = {
+        let views = session.views.lock().unwrap_or_else(|p| p.into_inner());
+        let owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let label = owner
+            .as_ref()
+            .and_then(|id| views.get(id))
+            .and_then(|view| view.client_label.clone());
+        (owner, label)
+    };
     let result = AttachResult {
         epoch,
         replay_from_seq: U64String::new(replay_from).expect("seq fits i64"),
@@ -1882,6 +1897,8 @@ fn session_attach(
             U64String::new(head.dropped_bytes.saturating_add(skipped_bytes)).expect("bytes fit i64")
         }),
         exited: Some(session.actor_finalized.load(Ordering::Acquire)),
+        owner_view_id,
+        owner_label,
     };
     serde_json::to_value(&result)
         .map_err(|e| RpcError::new(ErrorCode::DaemonUnavailable, e.to_string()))
@@ -2918,26 +2935,24 @@ fn session_take_control(
         .session(&session_id)
         .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "session not found"))?;
 
-    // CAS on the current owner.
-    let current = session
-        .owner_view
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    if current != expected_owner {
-        return Err(RpcError::new(
-            ErrorCode::InvalidState,
-            "expected_owner does not match the current owner",
-        ));
-    }
-    if current == Some(view_id.clone()) {
-        return Err(RpcError::new(
-            ErrorCode::InvalidArgument,
-            "view already owns the session",
-        ));
-    }
-    let new_owner_label = {
-        let views = session.views.lock().unwrap_or_else(|p| p.into_inner());
+    let new_epoch = uuid::Uuid::new_v4().to_string();
+    let (old_owner, new_owner_label) = {
+        let mut flow = session.flow.lock().unwrap_or_else(|p| p.into_inner());
+        let mut views = session.views.lock().unwrap_or_else(|p| p.into_inner());
+        let mut owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
+        let old_owner = owner.clone();
+        if old_owner != expected_owner {
+            return Err(RpcError::new(
+                ErrorCode::InvalidState,
+                "expected_owner does not match the current owner",
+            ));
+        }
+        if old_owner.as_ref() == Some(&view_id) {
+            return Err(RpcError::new(
+                ErrorCode::InvalidArgument,
+                "view already owns the session",
+            ));
+        }
         let view = views
             .get(&view_id)
             .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "view not attached"))?;
@@ -2947,14 +2962,7 @@ fn session_take_control(
                 "view not attached by this connection",
             ));
         }
-        view.client_label.clone()
-    };
-
-    // Swap: new writer, old writer demoted; fresh epoch for the new writer.
-    let new_epoch = uuid::Uuid::new_v4().to_string();
-    let old_owner = current;
-    {
-        let mut views = session.views.lock().unwrap_or_else(|p| p.into_inner());
+        let label = view.client_label.clone();
         if let Some(old) = &old_owner {
             if let Some(view) = views.get_mut(old) {
                 view.access = AttachAccess::Reader;
@@ -2964,13 +2972,10 @@ fn session_take_control(
             view.access = AttachAccess::Writer;
             view.epoch = new_epoch.clone();
         }
-    }
-    *session.owner_view.lock().unwrap_or_else(|p| p.into_inner()) = Some(view_id.clone());
-    session
-        .flow
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .attach_view(view_id.clone(), new_epoch.clone());
+        *owner = Some(view_id.clone());
+        flow.attach_view(view_id.clone(), new_epoch.clone());
+        (old_owner, label)
+    };
     session.wake();
     state.bump_revision();
     state.broadcast_control(

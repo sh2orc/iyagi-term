@@ -380,6 +380,10 @@ describe("NotificationBell 자동 입력 알림", () => {
     await act(async () => buttonByText(el, t("notifications.action.copyReviewedDraft"))!.click());
     expect(writeText).not.toHaveBeenCalled();
     expect(buttonByText(el, t("automation.draft.copyStale"))).toBeTruthy();
+    // 이미 오래된 초안을 검토한 뒤 같은 밀리초에 또 출력되어도 다시 검토한다.
+    recordSessionOutput("sess-a");
+    await act(async () => buttonByText(el, t("automation.draft.copyStale"))!.click());
+    expect(writeText).not.toHaveBeenCalled();
     await act(async () => buttonByText(el, t("automation.draft.copyStale"))!.click());
     expect(writeText).toHaveBeenCalledWith(text);
   });

@@ -37,6 +37,7 @@ import { AutomationPage, type AutomationPageClient } from "./AutomationPage";
 import { endTimeText } from "./automationSpec";
 import { AutomationBadge } from "./AutomationBadge";
 import { AutomationButton } from "./AutomationButton";
+import { clearTerminalActivity, recordSessionOutput } from "../terminal/activity";
 
 let root: Root | null = null;
 let container: HTMLElement | null = null;
@@ -220,6 +221,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root?.unmount());
+  clearTerminalActivity("sess-a");
   root = null;
   container?.remove();
   container = null;
@@ -378,6 +380,9 @@ describe("AutomationPage", () => {
     await click(el.querySelector(".automation-agent-list input"));
 
     expect(el.textContent).toContain(t("automation.form.targetAgentMismatch", { n: 1 }));
+    await click(boxes[1]);
+    expect(el.textContent).not.toContain(t("automation.form.targetAgentMismatch", { n: 1 }));
+    await click(boxes[1]);
     await click(el.querySelector('button[type="submit"]'));
     expect(client.automationCreate).toHaveBeenCalledTimes(1);
   });
@@ -1079,6 +1084,26 @@ describe("AutomationPage", () => {
     await click(buttonByText(row, t("notifications.action.reviewDraft")));
     expect(writeText).not.toHaveBeenCalled();
     await click(buttonByText(row, t("notifications.action.copyReviewedDraft")));
+    expect(writeText).toHaveBeenCalledWith(text);
+  });
+
+  it("오래된 초안을 검토한 뒤 같은 시각에 출력이 더 와도 다시 검토한다", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(5_000);
+    recordSessionOutput("sess-a");
+    const text = "continue";
+    const target = { session_id: "sess-a", phase: "paused" as const, fires: 1, reason_code: "cli-draft", draft_stale: true };
+    const event = { rule_id: "r-1", change: "paused" as const, session_id: "sess-a", reason_code: "cli-draft", text, at_ms: 3_000 };
+    const client = fakeClient({ rules: [rule({ targets: [target] })], history: [event] });
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const el = await render(client);
+    const row = el.querySelector<HTMLElement>(".automation-target")!;
+
+    await click(buttonByText(row, t("automation.draft.reviewStale")));
+    recordSessionOutput("sess-a");
+    await click(buttonByText(row, t("automation.draft.copyStale")));
+    expect(writeText).not.toHaveBeenCalled();
+    await click(buttonByText(row, t("automation.draft.copyStale")));
     expect(writeText).toHaveBeenCalledWith(text);
   });
 

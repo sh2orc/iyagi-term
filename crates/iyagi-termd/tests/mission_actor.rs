@@ -1392,6 +1392,11 @@ fn current_finding_dismissal_requires_owned_reason_and_is_idempotent() {
 
 #[test]
 fn uncertain_approval_receipt_is_persisted_unknown_without_retransmission() {
+    uncertain_answer_parked();
+}
+
+/// Runs an approval whose provider receipt is lost, leaving its answer row parked as `unknown`.
+fn uncertain_answer_parked() -> (Rig, MissionActor, Arc<std::sync::atomic::AtomicUsize>) {
     use iyagi_termd_lib::agent_runtime::{CancelReceipt, DeliveryReceipt, EventStream, RunProbe};
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct UncertainAnswer {
@@ -1495,6 +1500,50 @@ fn uncertain_approval_receipt_is_persisted_unknown_without_retransmission() {
             |o| o.operation == term_storage::mission::types::OutboxOperation::Answer
                 && o.state == term_storage::mission::types::OutboxState::Unknown
         ));
+    (rig, actor, calls)
+}
+
+#[test]
+fn idle_turns_back_off_on_an_unknown_outbox_row_but_never_on_prepared_or_sending() {
+    use iyagi_termd_lib::mission::actor::IdleBackoff;
+    use std::sync::atomic::Ordering;
+    use term_storage::mission::types::OutboxState;
+    let (rig, mut actor, calls) = uncertain_answer_parked();
+    let parked = rig.storage.mission_outbox().unwrap();
+    assert_eq!(parked.len(), 1);
+    assert_eq!(parked[0].state, OutboxState::Unknown);
+    // A fixed clock and recovery gate: only the backoff decides whether a turn runs a pass.
+    let gate = (true, false, Some(0));
+    let mut backoff = IdleBackoff::default();
+    let mut settling = 0;
+    while actor.turn(&mut backoff, gate, 0) {
+        settling += 1;
+        assert!(
+            settling < 5,
+            "only an unknown row is left, yet the loop never backed off"
+        );
+    }
+    // That was the first skipped turn: six more, one bounded pass, then the same again.
+    let ran: Vec<bool> = (0..15).map(|_| actor.turn(&mut backoff, gate, 0)).collect();
+    let expected = [vec![false; 6], vec![true], vec![false; 7], vec![true]].concat();
+    assert_eq!(
+        ran, expected,
+        "one full pass per eight turns, not a busy loop"
+    );
+    // Real Prepared/Sending rows come with a live run; parking this row isolates the outbox
+    // rule. A fresh backoff stands in for the wake of the commit that leaves such a row.
+    for state in [OutboxState::Sending, OutboxState::Prepared] {
+        rig.storage
+            .set_mission_outbox_state(parked[0].id.clone(), state, parked[0].updated_at.clone())
+            .unwrap();
+        let mut woken = IdleBackoff::default();
+        let ran: Vec<bool> = (0..16).map(|_| actor.turn(&mut woken, gate, 0)).collect();
+        assert!(
+            ran.iter().all(|ran| *ran),
+            "a {state:?} row waited behind the backoff: {ran:?}"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no turn resent the answer");
 }
 
 #[test]

@@ -19,6 +19,7 @@ import { base64ToBytes } from "../src/features/daemon/base64";
 import { layoutRoster } from "../src/features/terminal/layoutRoster";
 import { agentSessionActions } from "../src/features/agentSessions/actions";
 import { t } from "../src/i18n";
+import { markTerminalActivity, recordSessionOutput, sessionLastOutputAt, sessionOutputRevision, useTerminalActivity } from "../src/features/terminal/activity";
 
 class StackTerminal implements TerminalLike {
   order: string[] = [];
@@ -778,6 +779,60 @@ describe("controller end-to-end (mock daemon)", () => {
     controller.attachWorkloadTerminal(workload.workload_id);
     await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
     controller.stop(); registry.disposeAll(); mock.dispose();
+  });
+
+  it("clears activity when detaching a live pane and when disposing its remaining controller", async () => {
+    const { mock, controller } = makeStack();
+    try {
+      controller.start();
+      controller.newTerminal();
+      await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
+      const first = Object.values(useWorkbenchStore.getState().panes)[0];
+      expect(controller.splitFocused("row")).toBe(true);
+      await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes).filter(p => p.phase === "live")).toHaveLength(2));
+      const second = Object.values(useWorkbenchStore.getState().panes).find(p => p.leafId !== first.leafId)!;
+      for (const pane of [first, second]) {
+        markTerminalActivity(pane.sessionId!);
+        recordSessionOutput(pane.sessionId!);
+      }
+
+      await controller.closePane(first.leafId, false);
+      expect(sessionLastOutputAt(first.sessionId!)).toBeNull();
+      expect(sessionOutputRevision(first.sessionId!)).toBe(0);
+      expect(useTerminalActivity.getState().sessions.has(first.sessionId!)).toBe(false);
+      expect(useTerminalActivity.getState().unread.has(first.sessionId!)).toBe(false);
+      expect(sessionLastOutputAt(second.sessionId!)).not.toBeNull();
+      expect(sessionOutputRevision(second.sessionId!)).toBeGreaterThan(0);
+
+      controller.dispose();
+      expect(sessionLastOutputAt(second.sessionId!)).toBeNull();
+      expect(sessionOutputRevision(second.sessionId!)).toBe(0);
+      expect(useTerminalActivity.getState().sessions.has(second.sessionId!)).toBe(false);
+      expect(useTerminalActivity.getState().unread.has(second.sessionId!)).toBe(false);
+    } finally {
+      controller.dispose();
+      mock.dispose();
+    }
+  });
+
+  it("clears activity when the observed session exits", async () => {
+    const { mock, controller } = makeStack();
+    try {
+      controller.start();
+      controller.newTerminal();
+      await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
+      const sessionId = Object.values(useWorkbenchStore.getState().panes)[0].sessionId!;
+      markTerminalActivity(sessionId);
+      recordSessionOutput(sessionId);
+      mock.killSession(sessionId, 1);
+      expect(sessionLastOutputAt(sessionId)).toBeNull();
+      expect(sessionOutputRevision(sessionId)).toBe(0);
+      expect(useTerminalActivity.getState().sessions.has(sessionId)).toBe(false);
+      expect(useTerminalActivity.getState().unread.has(sessionId)).toBe(false);
+    } finally {
+      controller.dispose();
+      mock.dispose();
+    }
   });
 
   it("시작 도중에 닫아도 방금 만들어진 session을 남기지 않는다", async () => {

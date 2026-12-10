@@ -22,6 +22,7 @@ import { missionNotificationKindKey } from "./missionNotifications";
 import { useController } from "../../app/controllerContext";
 import { automationDraftNeedsReview } from "../automation/automationSpec";
 import { isAutomationDraftStale } from "../automation/draftFreshness";
+import { sessionOutputRevision } from "../terminal/activity";
 import { useAutomationStore } from "../automation/automationStore";
 import { useNow } from "../terminal/lastOutput";
 import { liveTerminals, terminalLabels } from "../automation/automationForm";
@@ -90,7 +91,7 @@ export function NotificationBell(): JSX.Element | null {
 function NotificationPanel(props: { onClose: () => void }): JSX.Element {
   const { t, language } = useI18n();
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [reviewedDraft, setReviewedDraft] = useState<{ id: string; text: string | undefined; stale: boolean } | null>(null);
+  const [reviewedDraft, setReviewedDraft] = useState<{ id: string; text: string | undefined; stale: boolean; revision: number } | null>(null);
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
   const items = useNotificationStore((s) => s.items);
   const rules = useAutomationStore((s) => s.rules);
@@ -165,7 +166,8 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
   };
   const draftCopyKey = (item: NotificationItem): string => {
     const stale = draftStale(item);
-    const reviewed = reviewedDraft?.id === item.id && reviewedDraft.text === item.draftText && reviewedDraft.stale === stale;
+    const reviewed = reviewedDraft?.id === item.id && reviewedDraft.text === item.draftText && reviewedDraft.stale === stale
+      && reviewedDraft.revision === (item.sessionId === null ? 0 : sessionOutputRevision(item.sessionId));
     if (stale) return reviewed ? "automation.draft.copyStale" : "automation.draft.reviewStale";
     if (automationDraftNeedsReview(item.draftText)) {
       return reviewed ? "notifications.action.copyReviewedDraft" : "notifications.action.reviewDraft";
@@ -194,9 +196,11 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
 
   const copyDraft = async (item: NotificationItem): Promise<void> => {
     const stale = draftStale(item);
-    const reviewed = reviewedDraft?.id === item.id && reviewedDraft.text === item.draftText && reviewedDraft.stale === stale;
+    const revision = item.sessionId === null ? 0 : sessionOutputRevision(item.sessionId);
+    const reviewed = reviewedDraft?.id === item.id && reviewedDraft.text === item.draftText && reviewedDraft.stale === stale
+      && reviewedDraft.revision === revision;
     if ((stale || automationDraftNeedsReview(item.draftText)) && !reviewed) {
-      setReviewedDraft({ id: item.id, text: item.draftText, stale });
+      setReviewedDraft({ id: item.id, text: item.draftText, stale, revision });
       setExpandedId(item.id);
       return;
     }
@@ -290,7 +294,9 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
               ) : null}
               {draftStale(item) ? <p role="status">{t("automation.draft.stale")}</p> : null}
               {reviewedDraft?.id === item.id && reviewedDraft.text === item.draftText
-                && reviewedDraft.stale === draftStale(item) && automationDraftNeedsReview(item.draftText) ? (
+                && reviewedDraft.stale === draftStale(item)
+                && reviewedDraft.revision === (item.sessionId === null ? 0 : sessionOutputRevision(item.sessionId))
+                && automationDraftNeedsReview(item.draftText) ? (
                 <p role="note">{t("notifications.draft.riskWarning")}</p>
               ) : null}
               {item.detail?.trim() ? (

@@ -53,13 +53,15 @@ async fn loopback_iroh_pair_control_data_shell_takeover_and_revoke() {
     )
     .await
     .expect("writer attach");
-    call(
+    let reader = call(
         &two.control,
         "session.attach",
         json!({"session_id": session_id, "view_id": view_two, "access": "reader", "client_label": "two"}),
     )
     .await
     .expect("reader attach");
+    assert_eq!(reader["owner_view_id"], view_one);
+    assert_eq!(reader["owner_label"], "one");
 
     send_input(
         &one.control,
@@ -82,6 +84,14 @@ async fn loopback_iroh_pair_control_data_shell_takeover_and_revoke() {
     let changed = wait_for_owner_changed(&mut two.control_events).await;
     assert_eq!(changed["new_owner"], view_two);
     assert_eq!(changed["new_owner_label"], "two");
+    let reattach_error = call(
+        &one.control,
+        "session.attach",
+        json!({"session_id": session_id, "view_id": view_one, "access": "writer", "require_current_owner": true}),
+    )
+    .await
+    .expect_err("a demoted view cannot reclaim control by reattaching");
+    assert_eq!(reattach_error.into_rpc().code, term_contracts::ErrorCode::InvalidState);
     let error = send_input(
         &one.control,
         &session_id,

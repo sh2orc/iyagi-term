@@ -26,6 +26,7 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
   const [targets, setTargets] = useState<MobileTarget[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [touchStart, setTouchStart] = useState<number | null>(null);
+  const [foregroundRevision, setForegroundRevision] = useState(0);
   const registry = useMemo(() => new TerminalRegistry({
     createTerminal: createDefaultTerminalFactory({ platform: "android" }),
     createFitAddon: createDefaultFitAddon,
@@ -45,6 +46,20 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
   const index = targets.findIndex((target) => `${target.hostId}:${target.sessionId}` === selected);
   const current = index >= 0 ? targets[index] : null;
 
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden) return;
+      setForegroundRevision((revision) => revision + 1);
+      for (const hostId of manager.hostIds()) {
+        // The open terminal reconnects its own host before reattaching.
+        if (hostId === "local" || hostId === current?.hostId) continue;
+        void manager.get(hostId).reconnectTransport?.().catch(() => undefined);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [manager, current?.hostId]);
+
   return (
     <main className="mobile-app"
       onTouchStart={(event) => setTouchStart(event.changedTouches[0]?.clientX ?? null)}
@@ -55,6 +70,11 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
         setTouchStart(null);
         if (Math.abs(delta) < 60 || index < 0) return;
         const next = delta < 0 ? Math.min(targets.length - 1, index + 1) : Math.max(0, index - 1);
+        if (next !== index) {
+          setTargets((items) => items.map((item) =>
+            current && item.hostId === current.hostId && item.sessionId === current.sessionId
+              ? { ...item, writer: false } : item));
+        }
         setSelected(`${targets[next].hostId}:${targets[next].sessionId}`);
       }}>
       {current ? (
@@ -75,7 +95,7 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
       ) : (
         <>
           <header className="mobile-home-header"><h1>IYAGI</h1><span>{t("mobile.homeHint")}</span></header>
-          <MobileHome manager={manager} hosts={hosts} onOpen={open} />
+          <MobileHome manager={manager} hosts={hosts} onOpen={open} foregroundRevision={foregroundRevision} />
           {targets.length > 0 ? (
             <nav className="mobile-open-tabs" aria-label={t("mobile.openTerminals")}>
               {targets.map((target) => (
@@ -91,10 +111,11 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
   );
 }
 
-function MobileHome({ manager, hosts, onOpen }: {
+function MobileHome({ manager, hosts, onOpen, foregroundRevision }: {
   manager: HostClientManager;
   hosts: HostDescriptor[];
   onOpen(target: MobileTarget): void;
+  foregroundRevision: number;
 }): JSX.Element {
   const { t } = useI18n();
   const [sessions, setSessions] = useState<Record<string, WorkloadSummary[]>>({});
@@ -106,22 +127,23 @@ function MobileHome({ manager, hosts, onOpen }: {
   useEffect(() => {
     let active = true;
     void manager.ready.then(async () => {
-      for (const host of hosts) {
+      await Promise.all(hosts.map(async (host) => {
         try {
           const client = manager.get(host.host_id);
           const snapshot = await client.systemSnapshot();
           const available = snapshot.workloads.filter((workload) => workload.session_id);
           if (active) setSessions((current) => ({ ...current, [host.host_id]: available }));
+          if (active) setErrors((current) => ({ ...current, [host.host_id]: "" }));
           if (client.summaryList) {
             await loadHostSummaries(client, host.host_id, available.flatMap((workload) => workload.session_id ? [workload.session_id] : [])).catch(() => undefined);
           }
         } catch (cause) {
           if (active) setErrors((current) => ({ ...current, [host.host_id]: cause instanceof Error ? cause.message : String(cause) }));
         }
-      }
+      }));
     });
     return () => { active = false; };
-  }, [manager, hosts]);
+  }, [manager, hosts, foregroundRevision]);
 
   const launch = async (host: HostDescriptor) => {
     if (busy) return;

@@ -176,7 +176,7 @@ const OUTPUT_CHUNK_BYTES = 16384;
 const OUTPUT_HIGH_BYTES = 262144;
 const OUTPUT_LOW_BYTES = 65536;
 const MANAGED_CONCURRENCY = 2;
-const VIEWS_PER_SESSION = 2;
+const VIEWS_PER_SESSION = 4;
 const MAX_COLS_ROWS = 1000;
 /** O1 §4: 스냅샷 page는 최대 50개 entity. */
 const SNAPSHOT_PAGE_ENTITIES = 50;
@@ -629,14 +629,24 @@ export class MockDaemonClient implements DaemonClient {
 
   async sessionAttach(params: AttachParams): Promise<AttachResult> {
     const session = this.requireSession(params.session_id);
-    if (session.views.size >= VIEWS_PER_SESSION) {
-      throw new RpcClientError("SESSION_LIMIT", "세션당 최대 2개 view만 attach할 수 있습니다.");
+    if (!session.views.has(params.view_id) && session.views.size >= VIEWS_PER_SESSION) {
+      throw new RpcClientError("SESSION_LIMIT", "세션당 최대 4개 view만 attach할 수 있습니다.");
     }
-    const access = session.writerViewId && session.writerViewId !== params.view_id ? "reader" : params.access;
+    if (params.require_current_owner && (params.access !== "writer" || session.writerViewId !== params.view_id)) {
+      throw new RpcClientError("INVALID_STATE", "view no longer owns the session");
+    }
+    const oldWriter = session.writerViewId;
+    const access = params.access;
+    if (access === "writer" && oldWriter && oldWriter !== params.view_id && session.views.has(oldWriter)) {
+      session.views.set(oldWriter, { viewId: oldWriter, access: "reader" });
+    }
     session.views.set(params.view_id, { viewId: params.view_id, access });
     if (access === "writer") session.writerViewId = params.view_id;
     // attach마다 새 epoch; replay record에도 현재 epoch가 붙는다(02 §4).
     session.epoch = this.opts.uuid();
+    if (access === "writer" && oldWriter && oldWriter !== params.view_id) {
+      this.emit({ kind: "session.owner_changed", payload: { session_id: session.id, epoch: session.epoch, owner_view_id: params.view_id } });
+    }
     // 스냅샷 복원(resume_from_seq): 저널 범위(1..=len+1) 안이면 그 seq부터 재생한다.
     const resume = params.resume_from_seq != null ? Number(params.resume_from_seq) : NaN;
     const replayFrom = Number.isSafeInteger(resume) && resume >= 1 && resume <= session.records.length + 1 ? resume : 1;
@@ -654,6 +664,7 @@ export class MockDaemonClient implements DaemonClient {
       exited: session.exited,
       cols: session.cols,
       rows: session.rows,
+      owner_view_id: session.writerViewId,
     };
   }
 
@@ -740,11 +751,18 @@ export class MockDaemonClient implements DaemonClient {
     if (session.writerViewId !== params.expected_owner) {
       throw new RpcClientError("INVALID_STATE", "소유자가 기대값과 다릅니다.");
     }
+    if (!session.views.has(params.view_id)) {
+      throw new RpcClientError("INVALID_ARGUMENT", "view not attached");
+    }
+    if (session.writerViewId === params.view_id) {
+      throw new RpcClientError("INVALID_ARGUMENT", "view already owns the session");
+    }
     const oldWriter = session.writerViewId;
     session.writerViewId = params.view_id;
     if (oldWriter && session.views.has(oldWriter)) {
       session.views.set(oldWriter, { viewId: oldWriter, access: "reader" });
     }
+    session.views.set(params.view_id, { viewId: params.view_id, access: "writer" });
     session.epoch = this.opts.uuid();
     session.ackedSeq = 0;
     session.lastDeliveredSeq = 0;

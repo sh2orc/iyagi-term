@@ -16,10 +16,15 @@ const timers = new Map<string, ReturnType<typeof setTimeout>>();
  * 조용한가"가 정보이므로 세션이 끝날 때까지 남긴다(clearTerminalActivity에서 정리).
  */
 const lastOutputAt = new Map<string, number>();
+// 같은 밀리초의 출력도 구분한다. 초안을 검토한 뒤 새 출력이 오면 재검토해야 한다.
+const outputRevision = new Map<string, number>();
+// 세션을 떼었다 다시 붙여도 이전 초안 검토의 revision과 겹치지 않게 한다.
+let nextOutputRevision = 0;
 
 /** 화면을 바꾼 live 출력이 적용됐다 — 활동 점과 별개로 마지막 출력 시각을 기억한다. */
 export function recordSessionOutput(sessionId: string): void {
   lastOutputAt.set(sessionId, Date.now());
+  outputRevision.set(sessionId, ++nextOutputRevision);
   if (visibleOutputSessions.has(sessionId) || useTerminalActivity.getState().unread.has(sessionId)) return;
   useTerminalActivity.setState(s => ({ unread: new Set([...s.unread, sessionId]) }));
 }
@@ -44,10 +49,16 @@ export function sessionLastOutputAt(sessionId: string): number | null {
   return lastOutputAt.get(sessionId) ?? null;
 }
 
+/** 세션에서 관찰한 화면 출력의 순번. */
+export function sessionOutputRevision(sessionId: string): number {
+  return outputRevision.get(sessionId) ?? 0;
+}
+
 /** 세션이 끝났다 — 활동 점과 마지막 출력 시각을 모두 지운다. */
 export function clearTerminalActivity(sessionId: string): void {
   expireTerminalActivity(sessionId);
   lastOutputAt.delete(sessionId);
+  outputRevision.delete(sessionId);
   if (useTerminalActivity.getState().unread.has(sessionId)) {
     useTerminalActivity.setState(s => {
       const unread = new Set(s.unread);

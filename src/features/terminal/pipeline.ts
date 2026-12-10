@@ -133,6 +133,7 @@ export type PipelineMode = "detached" | "replay" | "live" | "exited";
 export interface AttachOptions {
   /** Mobile panes can observe first and explicitly take control later. */
   access?: "writer" | "reader";
+  requireCurrentOwner?: boolean;
   /**
    * 재생 바이트 예산(`AttachParams.max_replay_bytes`). 보존된 저널이 이보다 크면
    * 데몬이 뒤쪽 세그먼트만 재생한다 — 앞부분은 잘린 헤드처럼 다뤄 live 전환 때
@@ -558,6 +559,7 @@ export class SessionPipeline {
             session_id: this.sessionId,
             view_id: this.viewId,
             access: options.access ?? "writer",
+            ...(options.requireCurrentOwner ? { require_current_owner: true } : {}),
             ...(resume ? { resume_from_seq: String(resume.seq + 1) } : {}),
             ...(maxReplay ? { max_replay_bytes: String(maxReplay) } : {}),
           })
@@ -835,7 +837,7 @@ export class SessionPipeline {
     if (event.epoch !== this.epoch) return; // 이전 epoch 무시
     const seq = Number(event.seq);
     if (seq < this.nextSeq) return; // duplicate retransmit
-    if (!this.received.has(seq) && seq > this.replayTargetSeq && event.kind === "output" && event.raw_len > 0) {
+    if (!this.exited && !this.received.has(seq) && seq > this.replayTargetSeq && event.kind === "output" && event.raw_len > 0) {
       this.callbacks.onLiveOutput?.();
     }
     const record: AppliedRecord = {

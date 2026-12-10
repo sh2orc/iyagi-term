@@ -49,6 +49,7 @@ export function MobileTerminal({ client, hostName, title, sessionId, writer, ini
   useEffect(() => {
     const entry = registry.acquire(viewId);
     let active = true;
+    let ownerEvents = 0;
     const pipeline = new SessionPipeline({
       client,
       sessionId,
@@ -65,36 +66,67 @@ export function MobileTerminal({ client, hostName, title, sessionId, writer, ini
       onInputError: (cause) => { if (active) setError(cause.message); },
       onReplayStalled: () => {
         if (!active || pipeline.isAttachPending) return;
-        void pipeline.attach(true, null, { access: accessRef.current }).catch((cause) => setError(String(cause)));
+        void pipeline.attach(true, null, {
+          access: accessRef.current,
+          requireCurrentOwner: accessRef.current === "writer",
+        }).catch((cause) => setError(String(cause)));
       },
     });
     pipelineRef.current = pipeline;
     registry.setFitHandler(viewId, (dimensions) => pipeline.requestResize(dimensions.cols, dimensions.rows));
     entry.refit();
-    const attach = () => pipeline.attach(false, null, { access: accessRef.current })
-      .then(() => { if (active) entry.refit(); })
+    const attach = () => {
+      const before = ownerEvents;
+      return pipeline.attach(false, null, { access: accessRef.current })
+      .then((result) => {
+        if (!active) return;
+        if (before === ownerEvents && result.owner_view_id !== undefined) {
+          setOwnerViewId(result.owner_view_id);
+          setOwnerLabel(result.owner_label ?? null);
+          accessRef.current = result.owner_view_id === viewId ? "writer" : "reader";
+        }
+        entry.refit();
+      })
       .catch((cause) => { if (active) setError(cause instanceof Error ? cause.message : String(cause)); });
-    void attach();
+    };
     const subscription = client.events.subscribe((event) => {
       if (event.kind === "session.output" && event.payload.session_id === sessionId) pipeline.handleOutput(event.payload);
       if (event.kind === "session.resize_applied" && event.payload.session_id === sessionId) pipeline.handleResizeApplied(event.payload);
       if (event.kind === "session.exited" && event.payload.session_id === sessionId) pipeline.handleExit(event.payload);
       if (event.kind === "session.owner_changed" && event.payload.session_id === sessionId) {
+        ownerEvents += 1;
+        accessRef.current = event.payload.owner_view_id === viewId ? "writer" : "reader";
         setOwnerViewId(event.payload.owner_view_id);
         setOwnerLabel(event.payload.new_owner_label ?? null);
       }
       if (event.kind === "session.replay_required" && event.payload.session_id === sessionId && event.payload.view_id === viewId) {
-        void pipeline.attach(true, null, { access: accessRef.current }).catch(() => undefined);
+        void pipeline.attach(true, null, {
+          access: accessRef.current,
+          requireCurrentOwner: accessRef.current === "writer",
+        }).catch(() => undefined);
       }
     });
+    void attach();
     const onVisibility = async () => {
-      if (document.hidden || !active || pipeline.isAttachPending) return;
+      if (document.hidden || !active) return;
       try {
+        if (pipeline.isAttachPending) await pipeline.attach().catch(() => undefined);
+        if (!active || document.hidden) return;
+        // Ownership can change while this client is disconnected. Rejoin as a
+        // reader and let the user explicitly take control again.
+        accessRef.current = "reader";
+        setOwnerViewId(undefined);
+        setOwnerLabel(null);
         await client.reconnectTransport?.();
         const seq = pipeline.snapshotSeq;
         const serialized = seq === null ? null : serializeTerminalState(entry.terminal);
         const snapshot = seq !== null && serialized ? { seq, ...serialized, clearMark: pipeline.clearMark } : null;
-        await pipeline.attach(true, snapshot, { access: accessRef.current });
+        const before = ownerEvents;
+        const result = await pipeline.attach(true, snapshot, { access: accessRef.current });
+        if (active && before === ownerEvents && result.owner_view_id !== undefined) {
+          setOwnerViewId(result.owner_view_id);
+          setOwnerLabel(result.owner_label ?? null);
+        }
       } catch (cause) {
         if (active) setError(cause instanceof Error ? cause.message : String(cause));
       }
@@ -121,6 +153,15 @@ export function MobileTerminal({ client, hostName, title, sessionId, writer, ini
         expected_owner: ownerViewId ?? null,
       });
       accessRef.current = "writer";
+      // take_control rotates the daemon's epoch; obtain a matching replay
+      // epoch before allowing input on this view.
+      const pipeline = pipelineRef.current;
+      if (!pipeline) return;
+      const entry = registry.get(viewId);
+      const seq = pipeline.snapshotSeq;
+      const serialized = seq === null || !entry ? null : serializeTerminalState(entry.terminal);
+      const snapshot = seq !== null && serialized ? { seq, ...serialized, clearMark: pipeline.clearMark } : null;
+      await pipeline.attach(true, snapshot, { access: "writer", requireCurrentOwner: true });
       setOwnerViewId(result.owner_view_id);
       setOwnerLabel(null);
       registry.get(viewId)?.terminal.focus?.();
@@ -178,7 +219,9 @@ export function MobileTerminal({ client, hostName, title, sessionId, writer, ini
         <form className="mobile-input" onSubmit={(event) => {
           event.preventDefault();
           const value = draft;
-          void send(mobileSubmission(value)).then((accepted) => { if (accepted) setDraft(""); });
+          void send(mobileSubmission(value)).then((accepted) => {
+            if (accepted) setDraft((current) => current === value ? "" : current);
+          });
         }}>
           <textarea
             aria-label={t("mobile.inputLabel")}

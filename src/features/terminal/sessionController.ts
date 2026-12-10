@@ -645,6 +645,9 @@ export class SessionController {
         view_id: pane.viewId,
         expected_owner: pane.ownerViewId ?? null,
       });
+      const pipeline = this.pipelines.get(pane.viewId);
+      if (!pipeline) throw new Error("Terminal view is no longer attached");
+      await pipeline.attach(true, this.currentSnapshot(pane.viewId), { access: "writer", requireCurrentOwner: true });
       useWorkbenchStore.setState((state) => ({
         panes: {
           ...state.panes,
@@ -1503,12 +1506,14 @@ export class SessionController {
     this.guardSeen.clear();
     this.startPool.dispose();
     this.pendingAgentResumes.clear();
+    const activitySessions = this.activitySessions();
     for (const [viewId, pipeline] of this.pipelines) {
       pipeline.dispose();
       this.releaseSessionRoute(pipeline.sessionId, viewId);
       this.deps.registry.setFitHandler(viewId, null);
     }
     this.pipelines.clear();
+    for (const sessionId of activitySessions) clearTerminalActivity(sessionId);
     this.sessionIndex.clear();
     this.workloadSession.clear();
     this.paneSizes.clear();
@@ -2005,7 +2010,8 @@ export class SessionController {
         this.maybeNotifyFinished(event.payload);
         if (!isFinishedWorkload(event.payload.state) && (event.payload.usage?.cpu_cores.value ?? 0) >= 0.02) {
           for (const pane of Object.values(useWorkbenchStore.getState().panes)) {
-            if (pane.workloadId === event.payload.workload_id && pane.sessionId && pane.phase === "live") markTerminalActivity(pane.sessionId);
+            if (pane.workloadId === event.payload.workload_id && pane.sessionId && pane.phase === "live"
+              && this.pipelines.has(pane.viewId)) markTerminalActivity(pane.sessionId);
           }
         }
         this.afterWorkloadsChanged([event.payload]);
@@ -2724,6 +2730,7 @@ export class SessionController {
     this.sessionIndex.delete(sessionId);
     this.pipelines.get(route.viewId)?.dispose();
     this.pipelines.delete(route.viewId);
+    this.clearUnobservedActivity(sessionId);
     this.releaseSessionRoute(sessionId, route.viewId);
     this.disposeView(route.viewId);
     void this.detachView(sessionId, route.viewId);
@@ -4456,9 +4463,27 @@ export class SessionController {
   /** 세션에 묶인 기록(패턴 감지용 꼬리·쿨다운, 데몬 재시작 표시)을 세션과 함께 버린다. */
   private forgetSessionText(sessionId: string | null): void {
     if (!sessionId) return;
+    this.clearUnobservedActivity(sessionId);
     this.patternCooldown.clear(sessionId);
     this.patternTails.delete(sessionId);
     this.daemonRestartedSessions.delete(sessionId);
+  }
+
+  /** 다른 view가 계속 관찰하는 세션의 활동은 유지한다. */
+  private clearUnobservedActivity(sessionId: string): void {
+    for (const pipeline of this.pipelines.values()) {
+      if (pipeline.sessionId === sessionId) return;
+    }
+    clearTerminalActivity(sessionId);
+  }
+
+  /** 재시도 대기 중이라 pipeline이 없는 pane도 컨트롤러와 함께 정리한다. */
+  private activitySessions(): Set<string> {
+    const sessions = new Set([...this.pipelines.values()].map(pipeline => pipeline.sessionId));
+    for (const pane of Object.values(useWorkbenchStore.getState().panes)) {
+      if (pane.sessionId && this.deps.registry.get(pane.viewId)) sessions.add(pane.sessionId);
+    }
+    return sessions;
   }
 
   // ------------------------------------------------------------------ quit
@@ -4579,12 +4604,14 @@ export class SessionController {
       expired = true;
       if (timer !== null) clearTimeout(timer);
     }
+    const activitySessions = this.activitySessions();
     for (const [viewId, pipeline] of this.pipelines) {
       pipeline.dispose();
       this.releaseSessionRoute(pipeline.sessionId, viewId);
       this.deps.registry.setFitHandler(viewId, null);
     }
     this.pipelines.clear();
+    for (const sessionId of activitySessions) clearTerminalActivity(sessionId);
     this.sessionIndex.clear();
     this.workloadSession.clear();
     this.liveSessions.clear();
@@ -4980,6 +5007,7 @@ export class SessionController {
         view_id: pane.viewId,
         expected_owner: pane.ownerViewId,
       });
+      await pipeline.attach(true, this.currentSnapshot(pane.viewId), { access: "writer", requireCurrentOwner: true });
       useWorkbenchStore.setState((state) => ({
         panes: { ...state.panes, [leafId]: { ...state.panes[leafId], ownerViewId: result.owner_view_id, ownerLabel: null } },
       }));

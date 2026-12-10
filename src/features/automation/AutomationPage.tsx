@@ -85,6 +85,7 @@ import { HandoffModelSettings } from "../terminal/HandoffModelFields";
 import { forgetFailureNotices, isUnknownMethod, useAutomationStore } from "./automationStore";
 import { copyText } from "../missions/ResultImport";
 import { isAutomationDraftStale } from "./draftFreshness";
+import { sessionOutputRevision } from "../terminal/activity";
 import "./automation.css";
 
 /** 화면이 떠 있는 동안 목록을 다시 읽는 주기. */
@@ -461,6 +462,11 @@ export function AutomationPage({ client, handoffController }: {
     (form.targetKind === "all" || form.sessionIds.includes(source.sessionId))
     && (form.agentMode !== "only" || form.agents.includes(source.agent))),
   [handoffSources, form.targetKind, form.sessionIds, form.agentMode, form.agents]);
+  // 특정 CLI가 현재 돌지 않는 대상은 규칙을 저장해도 해당 CLI가 나타날 때까지 기다린다.
+  const targetAgentMismatch = form.targetKind === "sessions" && form.agentMode === "only" && form.agents.length > 0
+    ? live.filter(terminal => form.sessionIds.includes(terminal.sessionId)
+      && (terminal.agent === null || !form.agents.includes(terminal.agent))).length
+    : 0;
   const update = useCallback((patch: Partial<AutomationFormState> | ((form: AutomationFormState) => Partial<AutomationFormState>)) => {
     setForm((current) => ({ ...current, ...(typeof patch === "function" ? patch(current) : patch) }));
     setError(null);
@@ -1297,6 +1303,11 @@ export function AutomationPage({ client, handoffController }: {
               ) : null}
               {form.agentMode !== "any" ? (
                 <small className="automation-hint">{t("automation.form.agents.hint")}</small>
+              ) : null}
+              {targetAgentMismatch > 0 ? (
+                <small className="automation-hint" role="status">
+                  {t("automation.form.targetAgentMismatch", { n: targetAgentMismatch })}
+                </small>
               ) : null}
             </fieldset>
             <fieldset className="automation-field">
@@ -2760,17 +2771,19 @@ const TargetRow = memo(function TargetRow(props: {
   );
   const draft = draftEvent?.text || null;
   const stale = draftEvent !== null && isAutomationDraftStale(state.session_id, draftEvent.at_ms, state);
-  const [reviewedDraft, setReviewedDraft] = useState<{ text: string; at: number; stale: boolean } | null>(null);
+  const revision = sessionOutputRevision(state.session_id);
+  const [reviewedDraft, setReviewedDraft] = useState<{ text: string; at: number; stale: boolean; revision: number } | null>(null);
   const reviewed = draftEvent !== null && reviewedDraft?.text === draft
-    && reviewedDraft.at === draftEvent.at_ms && reviewedDraft.stale === stale;
+    && reviewedDraft.at === draftEvent.at_ms && reviewedDraft.stale === stale && reviewedDraft.revision === revision;
   const copyDraft = async (text: string): Promise<void> => {
     if (!draftEvent) return;
     // 렌더링 뒤 터미널 출력이 도착할 수 있으므로 클릭할 때도 신선도를 확인한다.
     const currentStale = isAutomationDraftStale(state.session_id, draftEvent.at_ms, state);
+    const currentRevision = sessionOutputRevision(state.session_id);
     const currentReviewed = reviewedDraft?.text === text && reviewedDraft.at === draftEvent.at_ms
-      && reviewedDraft.stale === currentStale;
+      && reviewedDraft.stale === currentStale && reviewedDraft.revision === currentRevision;
     if ((currentStale || automationDraftNeedsReview(text)) && !currentReviewed) {
-      setReviewedDraft({ text, at: draftEvent.at_ms, stale: currentStale });
+      setReviewedDraft({ text, at: draftEvent.at_ms, stale: currentStale, revision: currentRevision });
       return;
     }
     if (!(await copyText(text))) {

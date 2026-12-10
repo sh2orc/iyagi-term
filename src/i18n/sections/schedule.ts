@@ -7,7 +7,7 @@ import type { SectionMessages } from "../core";
 
 export const ko = {
   "schedule.title": "예약 명령",
-  "schedule.command.hint": "명령 끝에 Enter가 함께 전송됩니다.",
+  "schedule.command.hint": "명령 끝에 Enter가 함께 전송되어 셸 명령으로 실행됩니다. 그 시각에 AI CLI 등 셸이 아닌 프로그램이 입력을 받고 있으면 치지 않고 건너뛰어 알립니다.",
   "schedule.quick.1m": "+1분",
   "schedule.quick.5m": "+5분",
   "schedule.quick.30m": "+30분",
@@ -43,6 +43,7 @@ export const ko = {
   "schedule.reason.write-failed": "터미널에 쓰지 못했습니다",
   "schedule.reason.delivery-unconfirmed": "전송 결과를 확인할 수 없습니다. 나중에 전송될 수도 있으니 다시 보내기 전에 터미널을 확인하세요.",
   "schedule.reason.daemon-restart": "실행 관리자가 재시작되어 건너뛰었습니다",
+  "schedule.reason.program-running": "셸이 아닌 프로그램(AI CLI 등)이 입력을 받고 있어 치지 않았습니다 — 필요하면 직접 입력하세요",
   "schedule.reason.unknown": "알 수 없는 사유",
 
   "schedule.error.past": "실행 시각은 현재보다 미래여야 합니다.",
@@ -62,7 +63,7 @@ export const ko = {
 
 export const en = {
   "schedule.title": "Scheduled command",
-  "schedule.command.hint": "An Enter is sent after the command.",
+  "schedule.command.hint": "An Enter is sent after the command, so it runs as a shell command. If an AI CLI or another program, not the shell, is taking input at that time, it is skipped and you are notified.",
   "schedule.quick.1m": "+1m",
   "schedule.quick.5m": "+5m",
   "schedule.quick.30m": "+30m",
@@ -98,6 +99,7 @@ export const en = {
   "schedule.reason.write-failed": "could not write to the terminal",
   "schedule.reason.delivery-unconfirmed": "Delivery could not be confirmed and may still complete. Check the terminal before sending again.",
   "schedule.reason.daemon-restart": "the daemon restarted before the scheduled time",
+  "schedule.reason.program-running": "a program other than the shell (such as an AI CLI) was taking input, so it was not typed — enter it yourself if needed",
   "schedule.reason.unknown": "unknown reason",
 
   "schedule.error.past": "The run time must be in the future.",

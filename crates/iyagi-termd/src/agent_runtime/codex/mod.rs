@@ -1167,7 +1167,7 @@ fn map_approval_decision(method: &str, answer: &str) -> Option<Value> {
 /// One whole activity line, framed for a tail that is concatenated verbatim:
 /// it opens a line when the tail is mid-sentence and always closes the line it
 /// wrote. Empty bodies produce nothing rather than a blank line.
-fn activity_line(body: &str, at_line_start: bool) -> String {
+pub(super) fn activity_line(body: &str, at_line_start: bool) -> String {
     let body = body.trim_end_matches('\n');
     if body.is_empty() {
         return String::new();
@@ -1955,11 +1955,7 @@ impl Engine {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 if will_retry {
-                    self.emit(AdapterEvent::Activity {
-                        run_id: self.run_id.clone(),
-                        fencing_token: self.token,
-                        chunk: "[provider error, will retry]".into(),
-                    });
+                    self.emit_activity_line("[provider error, will retry]");
                     true
                 } else {
                     let code = map_codex_error(params["error"].get("codexErrorInfo"));
@@ -2154,6 +2150,12 @@ fn map_codex_error(info: Option<&Value>) -> MissionErrorCode {
         }
         Some("sessionBudgetExceeded") => MissionErrorCode::BudgetExceeded,
         Some("contextWindowExceeded") => MissionErrorCode::ContextTooLarge,
+        // Codex 0.174.0 values a retry cannot change: they must not be
+        // auto-retried as an outage (resending a policy refusal included).
+        Some("modelNotFound") => MissionErrorCode::ModelUnavailable,
+        Some("cyberPolicy" | "bioPolicy" | "misalignmentPolicyViolation") => {
+            MissionErrorCode::PolicyDenied
+        }
         _ => MissionErrorCode::ProviderUnavailable,
     }
 }
@@ -2230,6 +2232,29 @@ fn approval_question(method: &str, params: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failures_a_retry_cannot_fix_are_not_reported_as_outages() {
+        let code = |info: Value| map_codex_error(Some(&info));
+        assert_eq!(
+            code(json!("modelNotFound")),
+            MissionErrorCode::ModelUnavailable
+        );
+        for refusal in ["cyberPolicy", "bioPolicy", "misalignmentPolicyViolation"] {
+            assert_eq!(code(json!(refusal)), MissionErrorCode::PolicyDenied);
+        }
+        // Capacity and server faults stay retryable outages.
+        for outage in [
+            "serverOverloaded",
+            "internalServerError",
+            "policyCapacityUnavailable",
+        ] {
+            assert_eq!(code(json!(outage)), MissionErrorCode::ProviderUnavailable);
+        }
+        let connection = json!({"httpConnectionFailed": {"httpStatusCode": 502}});
+        assert_eq!(code(connection), MissionErrorCode::ProviderUnavailable);
+        assert_eq!(map_codex_error(None), MissionErrorCode::ProviderUnavailable);
+    }
 
     #[test]
     fn cli_version_parses_the_installed_shape() {

@@ -436,7 +436,8 @@ function MissionListRow(props: {
     <li className={`mission-list-row group-${group}`} data-testid="mission-list-row" data-mission-id={mission.id}>
       <div className="mission-list-row-main">
         <button type="button" className="mission-list-open" onClick={() => props.onOpen(mission)}>
-          <span className="mission-list-title">{mission.title || t("missions.tabTitle")}</span>
+          {/* 긴 제목은 한 줄에서 "…"로 잘린다 — 저장소처럼 마우스를 올리면 전체를 보인다. */}
+          <span className="mission-list-title" title={mission.title || undefined}>{mission.title || t("missions.tabTitle")}</span>
           <span className="mission-list-meta">
             <span className="mission-list-repo" title={mission.repository_path}>
               {repositoryName(mission.repository_path)}

@@ -8,6 +8,7 @@
 
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { DaemonClient } from "../features/daemon/client";
+import type { HostClientManager } from "../features/bridge/hostClients";
 import { SessionController } from "../features/terminal/sessionController";
 import { TerminalRegistry } from "../features/terminal/registry";
 import { watchRendererRecovery } from "../features/terminal/rendererRecovery";
@@ -23,10 +24,12 @@ import {
   terminalTheme,
 } from "../features/terminal/xtermSetup";
 import { createIndexedDbSnapshotStore } from "../features/terminal/replaySnapshot";
+import { createTerminalSearch } from "../features/terminal/terminalSearch";
 import { resolveTheme, startThemeSync, systemPrefersLight, type ResolvedTheme } from "./theme";
 import { revealTabScroll } from "./tabReveal";
+import { platformBadgeSetter, startDockBadgeSync } from "./dockBadge";
 import { usePreferences } from "../store/preferences";
-import { currentPlatform, detectPlatform, mapShortcut, shortcutHint, type Platform, type ShortcutContext } from "../features/terminal/shortcuts";
+import { currentPlatform, detectPlatform, mapShortcut, shortcutHint, tabIndexForKey, type Platform, type ShortcutContext } from "../features/terminal/shortcuts";
 import { isNativePasteKey, terminalLeafIdOf } from "../features/terminal/nativePaste";
 import { attachTabSwipe } from "../features/terminal/tabSwipeDom";
 import { tabSwitchDirection } from "../features/terminal/tabSwitchEffect";
@@ -46,12 +49,16 @@ import { isTauri } from "../features/bridge/ipc";
 import { installNativeMenu } from "./nativeMenu";
 import { requestCloseTab } from "./tabCommands";
 import { refocusActiveTerminal } from "./focusTerminal";
+import { syncNativeWindowTitle } from "./nativeWindowTitle";
 import { fontFamilyToApply } from "../features/terminal/defaultFont";
 import { LiveTabItem } from "./TabItem";
 import { LayoutDragLayer } from "./LayoutDragLayer";
 import { layoutPageAllowsAction, leavesLayoutPage } from "./layoutPage";
 import { startLayoutDrag } from "./layoutDragSession";
 import { ShellPicker } from "../features/terminal/ShellPicker";
+import { HostStatusBar } from "../features/hosts/HostStatusBar";
+import { SummaryPanel } from "../features/summary/SummaryPanel";
+import { startSummarySync } from "../features/summary/summaryStore";
 import { useShellProfileStore } from "../stores/shellProfileStore";
 import { CMD_PATH, profileDisplayLabel, resolveProfile } from "../features/terminal/shellProfiles";
 import { cachedBuiltinProfiles, detectShellProfiles } from "../features/terminal/shellDeps";
@@ -87,8 +94,15 @@ const MissionCreateSidebar = lazy(() => import("../features/missions/MissionCrea
 const MissionPage = lazy(() => import("../features/missions/MissionPage").then((m) => ({ default: m.MissionPage })));
 const MissionAgentView = lazy(() => import("../features/missions/MissionAgentView").then((m) => ({ default: m.MissionAgentView })));
 
+/** 스크롤백 검색은 앱에 하나 — 강조 색은 찾을 때의 테마를 따른다. */
+const terminalSearch = createTerminalSearch(
+  getSearchAddon,
+  () => resolveTheme(usePreferences.getState().theme, systemPrefersLight()) === "light",
+);
+
 export interface WorkbenchProps {
   client: DaemonClient;
+  hosts?: HostClientManager;
   platform?: Platform;
   projectRoot?: string | null;
   home?: string;
@@ -145,6 +159,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     () =>
       new SessionController({
         client: props.client,
+        hosts: props.hosts,
         resolveShell: () => {
           const state = useShellProfileStore.getState();
           // 캐시된 탐지 결과 우선; 없으면 플랫폼 기본(비동기 탐지는
@@ -186,16 +201,13 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         config: { projectRoot: props.projectRoot ?? null, home: props.home },
         quit: isTauri() ? tauriQuitPort() : undefined,
         savePasteImage: isTauri() ? tauriPasteImagePort() : undefined,
-        searchHandler: (terminal, query, direction) => {
-          const addon = getSearchAddon(terminal);
-          if (!addon) return false;
-          return direction === "next" ? addon.findNext(query) : addon.findPrevious(query);
-        },
+        searchHandler: terminalSearch.search,
+        clearSearchHighlights: terminalSearch.clear,
         // 화면 스냅샷: 앱을 다시 켤 때 저널 전체 대신 스냅샷 + 그 뒤 레코드만 재생한다.
         replaySnapshots: typeof indexedDB !== "undefined" ? createIndexedDbSnapshotStore() : undefined,
         serializeTerminal: serializeTerminalState,
       }),
-    [props.client, props.projectRoot, props.home, platform],
+    [props.client, props.hosts, props.projectRoot, props.home, platform],
   );
 
   /**
@@ -262,6 +274,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
 
   // auto_continue.changed 구독: 네트워크 끊김 감지/회복 안내(토스트·알림 센터).
   useEffect(() => startAutoContinueSync(props.client), [props.client]);
+  useEffect(() => startSummarySync(props.client, props.hosts), [props.client, props.hosts]);
 
   // Rust(트레이 "종료"·마지막 창 파괴)가 보낸 종료 요청 → 같은 확인 흐름.
   useEffect(() => {
@@ -298,6 +311,12 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   // 잠자기·오래 가려짐 뒤에는 GPU에 올려 둔 글리프가 사라졌을 수 있다 — 다시 올린다.
   useEffect(() => watchRendererRecovery(() => controller.registry.refreshRenderers()), [controller]);
 
+  // Dock 아이콘 배지: 나를 기다리는 터미널 수(창이 뒤에 있어도 보인다).
+  useEffect(() => {
+    const setBadge = platformBadgeSetter();
+    return setBadge ? startDockBadgeSync(setBadge) : undefined;
+  }, []);
+
   // 테마(system→해석 포함)·기본 글자 크기 변경을 살아 있는 모든 터미널에
   // 반영한다(W1-6). startThemeSync가 <html data-theme> CSS 쪽을 맡고,
   // 같은 해석 값을 xterm 테마로도 흘린다.
@@ -321,6 +340,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         ...(fontFamily !== null ? { fontFamily } : {}),
         cursorStyle: prefs.cursorStyle,
         scrollback: prefs.scrollbackLines,
+        optionAsMeta: prefs.optionAsMeta,
       });
       // 테마가 바뀌면 tint 혼합 베이스도 바뀐다 — pane 배경색을 다시 계산한다.
       controller.applyAllPaneBackgrounds();
@@ -336,7 +356,8 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         state.baseFontSize !== prev.baseFontSize ||
         state.fontFamily !== prev.fontFamily ||
         state.cursorStyle !== prev.cursorStyle ||
-        state.scrollbackLines !== prev.scrollbackLines
+        state.scrollbackLines !== prev.scrollbackLines ||
+        state.optionAsMeta !== prev.optionAsMeta
       ) {
         applyToTerminals(resolveTheme(state.theme, systemPrefersLight()));
       }
@@ -379,7 +400,10 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
           : null;
       const prefix = activity === "working" ? "● " : activity === "waiting" ? "◌ " : "";
       const next = `${prefix}${parts.length > 0 ? `${parts.join(" — ")} — IYAGI Terminal` : "IYAGI Terminal"}`;
-      if (document.title !== next) document.title = next;
+      if (document.title !== next) {
+        document.title = next;
+        syncNativeWindowTitle(next);
+      }
     };
     apply();
     const unsubscribeWorkbench = useWorkbenchStore.subscribe(apply);
@@ -460,6 +484,12 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         return;
       }
       event.preventDefault();
+      if (action === "select-tab") {
+        // 어느 탭인지는 누른 숫자가 정한다 — 없는 번째면 아무 일도 없다.
+        const index = tabIndexForKey(event.code, store.tabs.length);
+        if (index !== null) store.setActiveTab(store.tabs[index].id);
+        return;
+      }
       controller.dispatchShortcut(action);
     };
     // 터미널에 닿은 네이티브 붙여넣기(단축키·편집 메뉴)는 xterm 기본 처리 대신 앱
@@ -605,8 +635,10 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     // 막대 콘텐츠 좌표를 직접 잰다(스무스 스크롤 도중에도 불변인 값).
     const tabRect = tab.getBoundingClientRect();
     const barRect = bar.getBoundingClientRect();
+    // 막대 오른쪽에 붙은 +(sticky)가 가리는 폭은 보이는 자리에서 뺀다 — 활성 탭이 그 밑에 숨지 않게.
+    const addWidth = bar.querySelector(".tab-add")?.getBoundingClientRect().width ?? 0;
     const target = revealTabScroll(
-      { scrollLeft: bar.scrollLeft, clientWidth: bar.clientWidth },
+      { scrollLeft: bar.scrollLeft, clientWidth: bar.clientWidth - addWidth },
       { offsetLeft: tabRect.left - barRect.left + bar.scrollLeft, offsetWidth: tabRect.width },
     );
     if (target !== null) {
@@ -679,10 +711,11 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
             <NewMissionButton />
             <ShellPicker
               platform={platform}
-              onNewTerminal={(shell) => {
+              hosts={props.hosts}
+              onNewTerminal={(shell, hostId) => {
                 // 이 단추가 초점을 가진 채(마우스·Enter) 새 pane을 만들었다 — 단추에 머물지 않고
                 // 그 pane이 바로 입력을 받게 한다(focusTerminal.ts).
-                if (controller.newTerminal(shell)) refocusActiveTerminal(controller, ".shell-picker");
+                if (controller.newTerminal(shell, hostId)) refocusActiveTerminal(controller, ".shell-picker");
               }}
             />
             <button
@@ -699,6 +732,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
             </button>
           </div>
         </header>
+        {props.hosts ? <HostStatusBar manager={props.hosts} /> : null}
         <div className="workbench-main">
           {missionCreate ? <Suspense fallback={loading}><MissionCreateSidebar /></Suspense> : null}
           <div className="split-scroll" ref={splitScrollRef}>
@@ -717,10 +751,11 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
           <QueueDrawer />
         </div>
         <GraphDrawer />
+        <SummaryPanel manager={props.hosts} />
         {/* 데몬이 오래됐을 때의 재시작 안내는 배너 대신 스트립의 작은 항목으로 — 배치를 흔들지 않는다. */}
         <ResourceStrip />
       </div>
-      {settingsOpen ? <Suspense fallback={loading}><SettingsPage client={props.client} platform={platform} /></Suspense> : null}
+      {settingsOpen ? <Suspense fallback={loading}><SettingsPage client={props.client} platform={platform} hosts={props.hosts} /></Suspense> : null}
       {page === "layout" ? <Suspense fallback={loading}><LayoutEditorPage platform={platform} /></Suspense> : null}
       {workspaceSaveIssue ? (
         <div className="workspace-save-warning">
@@ -748,6 +783,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
 function EmptyProject(): JSX.Element {
   const controller = useController();
   const openModal = useWorkbenchStore((s) => s.openModal);
+  const pendingQuickstarts = useWorkbenchStore((s) => s.pendingQuickstarts);
   const { t } = useI18n();
   const [programs, setPrograms] = useState<Map<CliKind, DetectedAgentProgram> | null>(null);
 
@@ -775,31 +811,39 @@ function EmptyProject(): JSX.Element {
     return [...list.filter((c) => c.program === last), ...list.filter((c) => c.program !== last)];
   }, [programs]);
 
-  const runQuickstart = (candidate: DetectedAgentProgram & { kind: CliKind }) => {
+  const runQuickstart = async (candidate: DetectedAgentProgram & { kind: CliKind }) => {
+    const { kind } = candidate;
+    const state = useWorkbenchStore.getState();
+    if (state.pendingQuickstarts.includes(kind)) return;
     // Claude 빠른 실행만 제공자 라우팅(Z.ai) 대상 — 구 데몬이면 실행하지 않고 알린다
     // (조용히 Anthropic으로 떨어지지 않는다).
     const routing = claudeProviderFor(
       candidate.kind,
       usePreferences.getState(),
-      useWorkbenchStore.getState().claudeProviderRouting,
+      state.claudeProviderRouting,
     );
     if (!routing.ok) {
       controller.toast(t(CLAUDE_PROVIDER_DAEMON_OUTDATED_KEY));
       return;
     }
-    rememberQuickstart(candidate.program);
-    void controller.runManaged({
-      program: candidate.interpreter?.executable ?? candidate.program,
-      argv: [
-        ...(candidate.interpreter?.scriptArgvPrefix ?? []),
-        ...autonomyArgv(candidate.kind, [], autonomyEnabled(candidate.kind, usePreferences.getState())),
-      ],
-      cwd: controller.defaultCwd(),
-      priority: 1,
-      reservationBytes: "2147483648",
-      title: candidate.kind,
-      claudeProvider: routing.provider,
-    });
+    useWorkbenchStore.setState({ pendingQuickstarts: [...state.pendingQuickstarts, kind] });
+    try {
+      rememberQuickstart(candidate.program);
+      await controller.runManaged({
+        program: candidate.interpreter?.executable ?? candidate.program,
+        argv: [
+          ...(candidate.interpreter?.scriptArgvPrefix ?? []),
+          ...autonomyArgv(kind, [], autonomyEnabled(kind, usePreferences.getState())),
+        ],
+        cwd: controller.defaultCwd(),
+        priority: 1,
+        reservationBytes: "2147483648",
+        title: kind,
+        claudeProvider: routing.provider,
+      });
+    } finally {
+      useWorkbenchStore.setState(s => ({ pendingQuickstarts: s.pendingQuickstarts.filter(item => item !== kind) }));
+    }
   };
 
   return (
@@ -829,10 +873,13 @@ function EmptyProject(): JSX.Element {
                     type="button"
                     className="empty-cli-card"
                     title={candidate.program}
-                    onClick={() => runQuickstart(candidate)}
+                    disabled={pendingQuickstarts.includes(candidate.kind)}
+                    onClick={() => void runQuickstart(candidate)}
                   >
                     <span className="empty-cli-name">{candidate.kind}</span>
-                    <span className="empty-cli-path">{candidate.program}</span>
+                    <span className="empty-cli-path">
+                      {pendingQuickstarts.includes(candidate.kind) ? t("app.empty.cliPending") : candidate.program}
+                    </span>
                   </button>
                   <AutonomyToggle kind={candidate.kind} />
                 </div>
@@ -896,7 +943,8 @@ function NewMissionButton(): JSX.Element | null {
         data-testid="new-mission-button"
         onClick={() => openMissionCreate(focusedRepositoryHint(useWorkbenchStore.getState()))}
       >
-        + {t("missions.newMission")}
+        + <span className="toolbar-label-full">{t("missions.newMission")}</span>
+        <span className="toolbar-label-short" aria-hidden="true">{t("missions.newMission.short")}</span>
       </button>
       {/* 닫은 작업 탭을 다시 여는 자리(작업은 탭과 무관하게 계속 실행된다). */}
       <button

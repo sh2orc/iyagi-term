@@ -17,7 +17,8 @@ const PERMISSION_PATTERNS: readonly RegExp[] = [
   /\b(y\/n|yes\/no)\b/i,
   /waiting for (your )?(approval|permission)/i,
   /\byour (permission|approval)\b/i,
-  /승인|허용.*\?/,
+  // 영어 줄과 같이 물음일 때만 — 괄호가 없으면 "승인되었습니다"처럼 "승인"만 있어도 맞았다.
+  /(승인|허용).*\?/,
 ];
 
 const QUESTION_PATTERNS: readonly RegExp[] = [

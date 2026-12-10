@@ -89,13 +89,18 @@ export function LeadConversation(props: LeadConversationProps): JSX.Element {
     const el = scrollRef.current;
     if (!el) return;
     const top = el.scrollTop;
-    for (const child of Array.from(el.children) as HTMLElement[]) {
-      if (child.offsetTop + child.offsetHeight > top) {
-        anchorRef.current = { element: child, offset: child.offsetTop - top };
-        return;
-      }
+    const cards = el.children;
+    // 세로로 쌓인 카드 중 하단이 뷰포트 위쪽을 처음 넘는 카드를 찾는다.
+    let low = 0;
+    let high = cards.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      const card = cards[mid] as HTMLElement;
+      if (card.offsetTop + card.offsetHeight > top) high = mid;
+      else low = mid + 1;
     }
-    anchorRef.current = null;
+    const card = cards.item(low) as HTMLElement | null;
+    anchorRef.current = card ? { element: card, offset: card.offsetTop - top } : null;
   };
 
   // 새 메시지: 따라가는 중이면 끝으로 붙이고, 아니면 새 활동 개수만 올린다.

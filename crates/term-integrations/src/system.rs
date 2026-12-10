@@ -162,24 +162,39 @@ fn git_cache_put(path: PathBuf, branch: Option<GitBranch>, now: Instant) {
 /// directory that owns HEAD; for that case the top level is the worktree
 /// folder itself, not the main repository the pointer leads to.
 fn resolve_git_dir(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
-    for dir in cwd.ancestors().take(GIT_WALK_MAX_DEPTH) {
+    // Git discovers the repository from the actual working directory. A symlink
+    // to a subdirectory can cross into (or out of) an entirely different repo.
+    let physical_cwd = cwd.canonicalize().ok()?;
+    for (depth, dir) in physical_cwd
+        .ancestors()
+        .take(GIT_WALK_MAX_DEPTH)
+        .enumerate()
+    {
         let dot_git = dir.join(".git");
         let Ok(meta) = std::fs::metadata(&dot_git) else {
             continue;
         };
-        if meta.is_dir() {
-            return Some((dir.to_path_buf(), dot_git));
-        }
-        if meta.is_file() && meta.len() <= GIT_HEAD_MAX_BYTES {
+        let git_dir = if meta.is_dir() {
+            dot_git
+        } else if meta.is_file() && meta.len() <= GIT_HEAD_MAX_BYTES {
             let content = std::fs::read_to_string(&dot_git).ok()?;
             let target = content.trim().strip_prefix("gitdir:")?.trim();
             if target.is_empty() {
                 return None;
             }
             let resolved = dir.join(target);
-            return resolved.is_dir().then_some((dir.to_path_buf(), resolved));
-        }
-        return None;
+            resolved.is_dir().then_some(resolved)?
+        } else {
+            return None;
+        };
+        // Keep the path spelling used in the terminal when it reaches this root.
+        let top_level = match cwd.ancestors().nth(depth) {
+            Some(alias) if alias == dir || alias.canonicalize().ok().as_deref() == Some(dir) => {
+                alias.to_path_buf()
+            }
+            _ => strip_verbatim_prefix(dir),
+        };
+        return Some((top_level, git_dir));
     }
     None
 }
@@ -1241,6 +1256,53 @@ mod tests {
         assert_eq!(branch.name, "wt-branch");
         assert_eq!(branch.top_level, worktree.path().to_string_lossy());
         assert_ne!(branch.top_level, main.path().to_string_lossy());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_branch_uses_the_repository_containing_the_symlink_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let outer = base.join("workspace");
+        let target = base.join("library");
+        for (repo, head) in [(&outer, "workspace"), (&target, "feature")] {
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            std::fs::write(repo.join(".git/HEAD"), format!("ref: refs/heads/{head}\n")).unwrap();
+        }
+        std::fs::create_dir_all(target.join("src/nested")).unwrap();
+        let link = outer.join("linked-source");
+        std::os::unix::fs::symlink(target.join("src"), &link).unwrap();
+
+        let branch = git_branch(&link.join("nested").to_string_lossy())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(branch.name, "feature");
+        assert_eq!(branch.top_level, target.to_string_lossy());
+
+        // A link directly to the repository already gives users a usable project path.
+        let root_link = outer.join("linked-project");
+        std::os::unix::fs::symlink(&target, &root_link).unwrap();
+        let branch = git_branch(&root_link.join("src").to_string_lossy())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(branch.top_level, root_link.to_string_lossy());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_branch_hides_the_enclosing_branch_when_a_symlink_leaves_the_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(outer.join(".git")).unwrap();
+        std::fs::write(outer.join(".git/HEAD"), "ref: refs/heads/workspace\n").unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let link = outer.join("external");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        assert_eq!(git_branch(&link.to_string_lossy()).await.unwrap(), None);
     }
 
     #[test]

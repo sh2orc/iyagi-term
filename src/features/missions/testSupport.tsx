@@ -29,6 +29,7 @@ import { decodePendingMessage, messageScope, PendingMessageConflict, setMessageJ
 import type { MissionMessageParams } from "../../generated/MissionMessageParams";
 import { resetBodyCacheForTests } from "./bodyCache";
 import { resetMissionClientForTests, setMissionClient } from "./clientAccess";
+import { resetMissionCreateDraftsForTests } from "./createDraft";
 
 export interface RenderHandle {
   container: HTMLElement;
@@ -367,6 +368,7 @@ export function resetAllMissionState(): void {
   useI18nStore.setState({ language: "ko" });
   resetMissionStoreForTests();
   resetMissionUiStoreForTests();
+  resetMissionCreateDraftsForTests();
   resetMessageDraftsForTests();
   setMessageJournalForTests(memoryMessageJournalForTests());
   resetBodyCacheForTests();

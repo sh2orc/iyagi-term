@@ -111,6 +111,9 @@ function isHorizontallyScrollable(element: Element): boolean {
   // 1px 여유: 소수 픽셀 레이아웃에서 scrollWidth가 clientWidth를 아주 조금
   // 넘는 일이 흔하다(스크롤은 실제로 일어나지 않는다).
   if (element.scrollWidth <= element.clientWidth + 1) return false;
+  // A text field with hidden text scrolls it on a horizontal wheel in Chromium (WebView2) while computing
+  // overflow-x as clip (WebKit: visible), so the style check below would miss it.
+  if (element.tagName === "INPUT") return true;
   try {
     const view = element.ownerDocument?.defaultView ?? null;
     const overflowX = view?.getComputedStyle(element).overflowX;

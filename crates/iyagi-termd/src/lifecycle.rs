@@ -140,8 +140,20 @@ pub fn assess_reconciliation(
     }
 }
 
+fn should_idle_exit(
+    remote_enabled: bool,
+    clients: usize,
+    active: usize,
+    idle_for: Duration,
+    threshold: Duration,
+    handoffs_pending: bool,
+) -> bool {
+    !remote_enabled && clients == 0 && active == 0 && idle_for >= threshold && !handoffs_pending
+}
+
 /// Idle-exit: no clients AND no active workloads for `idle_exit` → clean
-/// shutdown (spec 02-runner §1.5). Log retention alone never counts.
+/// shutdown (spec 02-runner §1.5). Log retention alone never counts, and an
+/// enabled remote listener keeps the daemon available for new clients.
 /// Supervised loop body (`supervisor::spawn_supervised`).
 pub fn run_idle_watcher(state: Arc<DaemonState>) {
     {
@@ -167,15 +179,18 @@ pub fn run_idle_watcher(state: Arc<DaemonState>) {
                 .unwrap_or_else(|p| p.into_inner())
                 .len();
             let active = state.active_workload_count();
-            if clients == 0
-                && active == 0
-                && idle_for >= threshold
-                && !state
+            if should_idle_exit(
+                state.remote.config().enabled,
+                clients,
+                active,
+                idle_for,
+                threshold,
+                state
                     .handoffs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .has_pending()
-            {
+                    .has_pending(),
+            ) {
                 tracing::info!(
                     idle_ms = idle_for.as_millis() as u64,
                     "idle exit: no clients and no active workloads"
@@ -289,6 +304,24 @@ pub fn recheck_reconciliation(state: &DaemonState) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_enabled_blocks_idle_exit_without_changing_other_guards() {
+        let threshold = Duration::from_secs(300);
+        assert!(should_idle_exit(false, 0, 0, threshold, threshold, false));
+        assert!(!should_idle_exit(true, 0, 0, threshold, threshold, false));
+        assert!(!should_idle_exit(false, 1, 0, threshold, threshold, false));
+        assert!(!should_idle_exit(false, 0, 1, threshold, threshold, false));
+        assert!(!should_idle_exit(false, 0, 0, threshold, threshold, true));
+        assert!(!should_idle_exit(
+            false,
+            0,
+            0,
+            threshold - Duration::from_secs(1),
+            threshold,
+            false
+        ));
+    }
 
     /// 살아 있는 생존자는 유예 안에서 재조정을 붙잡고, 사라지면(또는 유예가
     /// 지나면) 놓는다. 이미 없는 신원은 바로 빠진다.

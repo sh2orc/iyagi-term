@@ -100,7 +100,22 @@ fn is_managed(settings: &Value) -> bool {
         .get("statusLine")
         .and_then(|value| value.get("command"))
         .and_then(Value::as_str)
-        .is_some_and(|command| command.contains(MARKER))
+        .is_some_and(is_our_command)
+}
+
+/// `<iyagi-termd 경로> claude-usage` — 경로는 앱을 옮기거나 올리면 바뀌므로 파일 이름만 본다.
+/// 이름에 `claude-usage`가 든 사용자 자신의 스크립트를 우리 것으로 오인하지 않는다.
+/// 데몬이 원래 상태줄을 이어 실행할 때도 같은 판정으로 자기 자신만 건너뛴다.
+pub fn is_our_command(command: &str) -> bool {
+    let Some(program) = command.trim().strip_suffix(MARKER) else {
+        return false;
+    };
+    let Some(program) = program.strip_suffix(' ') else {
+        return false;
+    };
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let name = name.trim_matches(['\'', '"']).to_ascii_lowercase();
+    name == "iyagi-termd" || name == "iyagi-termd.exe"
 }
 
 fn read_settings(path: &Path) -> Result<Option<Value>, Error> {
@@ -211,5 +226,46 @@ mod tests {
         let restored: Value =
             serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
         assert!(restored.get("statusLine").is_none());
+    }
+
+    /// 사용자 자신의 상태줄 이름에 `claude-usage`가 들어 있어도 우리 것이 아니다 —
+    /// 켜짐으로 보이면 설치가 안 되고, 끄기는 없는 백업을 찾다 실패했다.
+    #[test]
+    fn a_user_script_named_claude_usage_is_not_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let mine = json!({"type":"command","command":"~/.claude/bin/claude-usage.sh"});
+        std::fs::write(&settings, pretty(&json!({"statusLine": mine}))).unwrap();
+        let command = "'/opt/IYAGI.app/Contents/MacOS/iyagi-termd' claude-usage";
+
+        assert!(!status(&settings, command).unwrap().active);
+        assert!(apply(&settings, dir.path(), command).unwrap().active);
+        remove(&settings, dir.path(), command).unwrap();
+        let restored: Value =
+            serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
+        assert_eq!(restored["statusLine"], mine);
+    }
+
+    /// 앱을 옮기거나 올려 경로가 바뀌어도 우리 명령은 알아본다(모든 플랫폼의 형태).
+    #[test]
+    fn our_command_is_recognised_wherever_the_binary_lives() {
+        for command in [
+            "iyagi-termd claude-usage",
+            "'/Applications/IYAGI.app/Contents/MacOS/iyagi-termd' claude-usage",
+            "'/Users/it'\\''s/iyagi-termd' claude-usage",
+            "C:\\IYAGI\\iyagi-termd.exe claude-usage",
+            "\"C:\\Program Files\\IYAGI\\iyagi-termd.exe\" claude-usage",
+        ] {
+            let settings = json!({"statusLine": {"type":"command","command": command}});
+            assert!(is_managed(&settings), "{command}");
+        }
+        for command in [
+            "claude-usage",
+            "npx ccusage claude-usage-report",
+            "my-claude-usage claude-usage",
+        ] {
+            let settings = json!({"statusLine": {"type":"command","command": command}});
+            assert!(!is_managed(&settings), "{command}");
+        }
     }
 }

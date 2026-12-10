@@ -831,6 +831,30 @@ function shellLaunch(requestId: string): LaunchRequest {
 }
 
 describe("MockDaemonClient automation.update", () => {
+  it.each(["active", "paused"] as const)("resumes the paused terminals of a %s AI rule", async (status) => {
+    const { client } = newMock();
+    const paused = { session_id: "first", phase: "paused", fires: 2, reason_code: "user-input", next_fire_at_ms: 90_000 } as const;
+    const watching = { session_id: "second", phase: "watching", fires: 1, next_fire_at_ms: 15_000 } as const;
+    const done = { session_id: "third", phase: "done", fires: 3, reason_code: "ai-done", detail: "Finished" } as const;
+    client.seedAutomationRules([{
+      rule_id: "rule", status, created_at_ms: 0, updated_at_ms: 0,
+      spec: {
+        name: "Review", target: { kind: "sessions", session_ids: ["first", "second", "third"] },
+        trigger: { kind: "output", phrase: "CHECK READY" }, text: "", writer: { goal: "Review the build" },
+        submit: true, pause_on_user_input: true,
+      },
+      targets: [paused, watching, done],
+    }]);
+
+    const resumed = await client.automationUpdate({ rule_id: "rule", action: "resume" });
+    expect(resumed.status).toBe("active");
+    expect(resumed.targets).toEqual([
+      { session_id: "first", phase: "watching", fires: 2 },
+      status === "active" ? watching : { session_id: "second", phase: "watching", fires: 1 },
+      done,
+    ]);
+  });
+
   it("keeps a retained terminal's progress across a form edit and resets it for a new instruction", async () => {
     const { client } = newMock();
     const source = (await client.workloadLaunch(shellLaunch("source"))).session_id!;
@@ -854,7 +878,9 @@ describe("MockDaemonClient automation.update", () => {
         name: "점검 계속",
         target: { kind: "sessions", session_ids: [source, added] },
         steps: null,
-        resume_after_input_ms: 120_000,
+        // 옛 설정만 바뀐 것은 진행을 처음으로 돌리지 않는다(데몬과 같다).
+        pause_on_user_input: false,
+        resume_after_input_ms: 0,
       },
     });
     expect(edited.status).toBe("paused");
@@ -866,6 +892,28 @@ describe("MockDaemonClient automation.update", () => {
       spec: { ...edited.spec, text: "review", target: { kind: "sessions", session_ids: [source] } },
     });
     expect(restarted.targets).toEqual([{ session_id: source, phase: "watching", fires: 0 }]);
+  });
+
+  it("regenerates only the selected stale AI draft", async () => {
+    const { client } = newMock();
+    client.seedAutomationRules([{
+      rule_id: "rule", status: "active", created_at_ms: 0, updated_at_ms: 0,
+      spec: {
+        name: "Review", target: { kind: "sessions", session_ids: ["first", "second"] },
+        trigger: { kind: "agent_done" }, text: "", writer: { goal: "Review the latest output" },
+        submit: true, pause_on_user_input: true,
+      },
+      targets: [
+        { session_id: "first", phase: "paused", fires: 2, reason_code: "cli-draft", draft_stale: true },
+        { session_id: "second", phase: "paused", fires: 1, reason_code: "cli-draft" },
+      ],
+    }]);
+
+    const result = await client.automationUpdate({ rule_id: "rule", action: "regenerate", session_id: "first" });
+    expect(result.targets[0]).toMatchObject({ session_id: "first", phase: "watching", fires: 3 });
+    expect(result.targets[0].draft_stale).toBeUndefined();
+    expect(result.targets[1]).toMatchObject({ session_id: "second", phase: "paused", fires: 1, reason_code: "cli-draft" });
+    await expect(client.automationUpdate({ rule_id: "rule", action: "regenerate", session_id: "second" })).rejects.toThrow("still current");
   });
 });
 

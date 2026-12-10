@@ -116,6 +116,50 @@ jobs:
       - run: cargo build -p iyagi-termd -p term-fixture --locked
       - run: python3 scripts/smoke_e2e.py
 
+  # Standalone headless daemon archives; no Tauri/GTK dependencies are built.
+  linux-daemon-dist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container: rust:1.89
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+          - arch: aarch64
+            target: aarch64-unknown-linux-gnu
+    env:
+      CARGO_HOME: ${{ github.workspace }}/.cargo
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the aarch64 cross linker
+        if: matrix.arch == 'aarch64'
+        run: apt-get update -qq && apt-get install -y -qq gcc-aarch64-linux-gnu
+      - run: rustup target add "${{ matrix.target }}"
+      - uses: actions/cache@v4
+        with:
+          key: linux-daemon-dist-${{ matrix.target }}-${{ github.ref }}-${{ hashFiles('Cargo.lock') }}
+          path: |
+            .cargo/registry/
+            target/
+      - run: cargo build --release -p iyagi-termd --locked --target "${{ matrix.target }}"
+      - name: Package the standalone daemon
+        run: |
+          set -euo pipefail
+          archive="iyagi-termd-linux-${{ matrix.arch }}.tar.gz"
+          staging="$(mktemp -d)"
+          cp "target/${{ matrix.target }}/release/iyagi-termd" "$staging/iyagi-termd"
+          mkdir -p dist
+          tar -C "$staging" -czf "dist/$archive" iyagi-termd
+          tar -tzf "dist/$archive"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iyagi-termd-linux-${{ matrix.arch }}
+          path: dist/iyagi-termd-linux-*.tar.gz
+          retention-days: 7
+
   # Linux cgroup delegation tests on a dedicated self-hosted runner label.
   # They self-skip without a delegated subtree; IYAGI_CGROUP_REQUIRE_DELEGATION
   # makes that skip a failure here so the job proves the real cgroup paths

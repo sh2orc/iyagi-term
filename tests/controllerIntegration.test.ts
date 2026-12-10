@@ -446,6 +446,78 @@ describe("controller end-to-end (mock daemon)", () => {
     controller.stop(); registry.disposeAll(); mock.dispose();
   });
 
+  it.each(["single tab", "all tabs"])("keeps a pane opened while tab termination is pending (%s)", async (scope) => {
+    const { mock, controller, registry, detachSpy } = makeStack();
+    const cancel = vi.spyOn(mock, "workloadCancel");
+    const release = holdNextDetach(mock);
+    let closing: Promise<void> | undefined;
+    try {
+      controller.start();
+      controller.newTerminal();
+      await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
+      const initial = useWorkbenchStore.getState();
+      const original = initial.panes[initial.focusedLeafId!];
+      if (scope === "all tabs") controller.requestCloseAllTabs();
+      else controller.requestClosePanes([original.leafId], initial.activeTabId!);
+      const confirmation = useWorkbenchStore.getState().modal;
+      if (confirmation?.kind !== "close-panes") throw new Error("expected close confirmation");
+      initial.closeModal();
+      closing = controller.confirmClosePanes(confirmation.leafIds, true, confirmation.tabId, confirmation.closeAllTabs);
+      expect(detachSpy).toHaveBeenCalledWith({ session_id: original.sessionId, view_id: original.viewId });
+
+      expect(controller.splitFocused("row")).toBe(true);
+      const addedId = useWorkbenchStore.getState().focusedLeafId!;
+      await vi.waitFor(() => expect(useWorkbenchStore.getState().panes[addedId]?.phase).toBe("live"));
+      release();
+      await closing;
+
+      const current = useWorkbenchStore.getState();
+      expect(Object.keys(current.panes)).toEqual([addedId]);
+      expect(current.activeTabId).toBe(initial.activeTabId);
+      expect(current.focusedLeafId).toBe(addedId);
+      expect(cancel.mock.calls.map(([params]) => params.workload_id)).toEqual([original.workloadId]);
+    } finally {
+      release();
+      await closing;
+      controller.stop(); registry.disposeAll(); mock.dispose();
+    }
+  });
+
+  it("keeps a pane reattached while an earlier terminating close is pending", async () => {
+    const { mock, controller, registry, detachSpy } = makeStack();
+    const release = holdNextDetach(mock);
+    let closing: Promise<void> | undefined;
+    try {
+      controller.start();
+      controller.newTerminal();
+      await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
+      const original = Object.values(useWorkbenchStore.getState().panes)[0];
+      closing = controller.closePane(original.leafId, true);
+      expect(detachSpy).toHaveBeenCalledWith({ session_id: original.sessionId, view_id: original.viewId });
+
+      // The user retries the same pane before the earlier close finishes.
+      controller.retryPane(original.leafId);
+      await vi.waitFor(() => {
+        const current = useWorkbenchStore.getState().panes[original.leafId];
+        expect(current?.viewId).not.toBe(original.viewId);
+      });
+      const reattached = useWorkbenchStore.getState().panes[original.leafId];
+      release();
+      await closing;
+
+      // The old close must not remove the new view. Its session may have exited
+      // because the original close terminated that workload, but the new view
+      // must remain available for the user to retry.
+      const current = useWorkbenchStore.getState().panes[original.leafId];
+      expect(current).toMatchObject({ viewId: reattached.viewId, sessionId: original.sessionId });
+      expect(useWorkbenchStore.getState().tabs).toHaveLength(1);
+    } finally {
+      release();
+      await closing;
+      controller.stop(); registry.disposeAll(); mock.dispose();
+    }
+  });
+
   it("always asks before closing every tab and applies the selected termination policy to all panes", async () => {
     const { mock, controller, registry } = makeStack();
     const cancel = vi.spyOn(mock, "workloadCancel");
@@ -728,6 +800,18 @@ describe("controller end-to-end (mock daemon)", () => {
     });
 
     mock.dispose();
+  });
+
+  it("reports whether each workload connection actually has an active pane", async () => {
+    const { mock, controller, registry } = makeStack();
+    controller.start();
+    controller.newTerminal();
+    await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
+    const pane = Object.values(useWorkbenchStore.getState().panes)[0];
+
+    await expect(controller.attachWorkloadTerminal(pane.workloadId!)).resolves.toBe(true);
+    await expect(controller.attachWorkloadTerminal("workload-without-session")).resolves.toBe(false);
+    controller.stop(); registry.disposeAll(); mock.dispose();
   });
 
   it("rejects split when the pane is too small and shows the exact message", async () => {

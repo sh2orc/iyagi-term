@@ -3,7 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { ProfilesPanel } from "./ProfilesPanel";
-import { seedProfiles, serializeProfiles, useProfilesStore } from "./profileStore";
+import { PROFILES_STORAGE_KEY, seedProfiles, serializeProfiles, useProfilesStore } from "./profileStore";
 import type { SystemProbe } from "./probeTypes";
 
 const original = seedProfiles();
@@ -119,6 +119,31 @@ it("빈 백업도 교체 전 개수를 보여주고, 취소 후 같은 파일을
   expect(host.textContent).toContain(t("profile.empty"));
 });
 
+it.each(["용량 초과", "접근 불가"])("저장소 %s 때 프로필을 유지하고, 같은 백업으로 다시 시도한다", async (failure) => {
+  const backup = [{ ...original[0], label: "가져온 프로필" }];
+  const previous = serializeProfiles(original);
+  const incoming = serializeProfiles(backup);
+  const saved = new Map([[PROFILES_STORAGE_KEY, previous]]);
+  const writable = { setItem: (key: string, value: string) => saved.set(key, value) };
+  vi.stubGlobal("localStorage", failure === "접근 불가" ? undefined : {
+    setItem() { throw new DOMException("Storage full", "QuotaExceededError"); },
+  });
+
+  await choose(new File([incoming], "backup.json"));
+  act(() => button(t("profile.importReplace")).click());
+  expect(useProfilesStore.getState().profiles).toEqual(original);
+  expect(saved.get(PROFILES_STORAGE_KEY)).toBe(previous);
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("profile.error.importSave"));
+  expect(host.textContent).toContain("backup.json");
+
+  vi.stubGlobal("localStorage", writable);
+  act(() => button(t("profile.importReplace")).click());
+  expect(useProfilesStore.getState().profiles).toEqual(backup);
+  expect(saved.get(PROFILES_STORAGE_KEY)).toBe(incoming);
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(button(t("profile.importReplace"))).toBeUndefined();
+});
+
 it("잘못된 새 파일을 고르면 앞서 읽기 시작한 백업이 뒤늦게 적용 후보로 나타나지 않는다", async () => {
   const slow = new File([], "slow.json");
   let resolve!: (text: string) => void;
@@ -129,4 +154,32 @@ it("잘못된 새 파일을 고르면 앞서 읽기 시작한 백업이 뒤늦�
   expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("profile.error.importDuplicate", { label: original[0].label }));
   expect(button(t("profile.importReplace"))).toBeUndefined();
   expect(useProfilesStore.getState().profiles).toEqual(original);
+});
+
+it("행의 삭제는 한 번 더 눌러야 지우고, 잠시 두면 원래대로 돌아간다", () => {
+  // 예전에는 "편집" 바로 옆 "삭제"를 한 번 누르면 경로·환경 변수·정책이 확인도 되돌리기도 없이 사라졌다.
+  vi.useFakeTimers();
+  try {
+    const rows = () => [...host.querySelectorAll<HTMLLIElement>(".profile-list-item")];
+    const deleteIn = (row: HTMLLIElement) => [...row.querySelectorAll("button")].at(-1)!;
+    const [first] = original;
+    const firstRow = () => rows().find((row) => row.querySelector(".workload-title")?.textContent === first.label)!;
+
+    act(() => deleteIn(firstRow()).click());
+    expect(useProfilesStore.getState().profiles).toHaveLength(original.length);
+    expect(deleteIn(firstRow()).textContent).toBe(t("profile.deleteConfirm"));
+
+    act(() => { vi.advanceTimersByTime(4_000); });
+    expect(deleteIn(firstRow()).textContent).toBe(t("profile.delete"));
+
+    act(() => deleteIn(firstRow()).click());
+    act(() => deleteIn(rows()[1]).click());
+    expect(deleteIn(firstRow()).textContent).toBe(t("profile.delete"));
+    expect(useProfilesStore.getState().profiles).toHaveLength(original.length);
+
+    act(() => deleteIn(rows()[1]).click());
+    expect(useProfilesStore.getState().profiles.map((p) => p.id)).toEqual(original.filter((_, i) => i !== 1).map((p) => p.id));
+  } finally {
+    vi.useRealTimers();
+  }
 });

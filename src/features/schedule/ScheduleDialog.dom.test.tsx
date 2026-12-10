@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
-import { t } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { ScheduleDialog, type ScheduleDialogClient } from "./ScheduleDialog";
 import { useScheduleStore } from "./scheduleStore";
@@ -13,6 +13,7 @@ const pending: ScheduledCommand = {
   created_at_ms: 1_800_000_000_000, fired_at_ms: null, reason_code: null,
 };
 
+const initialLanguage = useI18nStore.getState().language;
 let root: Root | null = null;
 let container: HTMLElement | null = null;
 
@@ -28,6 +29,7 @@ afterEach(() => {
   container = null;
   useScheduleStore.setState({ items: [], loaded: false, loadError: false, paginationSupported: false, pageCursor: "", nextCursor: null, previousCursors: [], pageLoading: false });
   vi.restoreAllMocks();
+  useI18nStore.setState({ language: initialLanguage });
 });
 
 async function render(client: ScheduleDialogClient): Promise<HTMLElement> {
@@ -116,4 +118,21 @@ it("연속 제출에도 같은 예약을 한 번만 만든다", async () => {
   expect(create).toHaveBeenCalledTimes(1);
   expect(create).toHaveBeenCalledWith({ session_id: "sess-1", command: "deploy", fire_at_ms: now + 60_020 });
   await act(async () => { finish({ schedule_id: "sch-1" }); });
+});
+
+it.each([
+  ["ko", /오후\s3:45:46/],
+  ["en", /3:45:46\sPM/],
+] as const)("보낸 시각은 시스템이 아닌 앱 언어로 쓴다 (%s)", async (language, time) => {
+  // 한국어 화면에 "3:45:46 PM"이 섞여 나왔다.
+  useI18nStore.setState({ language });
+  const at = new Date(2026, 11, 8, 15, 45, 46).getTime();
+  const fired: ScheduledCommand = { ...pending, status: "fired", attempts: 1, fire_at_ms: at, fired_at_ms: at };
+  const client: ScheduleDialogClient = {
+    scheduleCreate: vi.fn(), scheduleCancel: vi.fn(), scheduleList: vi.fn().mockResolvedValue([fired]),
+  };
+  const ui = await render(client);
+  const when = ui.querySelector(".schedule-fired .schedule-when")?.textContent;
+  expect(when).toBe(new Date(at).toLocaleTimeString(language));
+  expect(when).toMatch(time);
 });

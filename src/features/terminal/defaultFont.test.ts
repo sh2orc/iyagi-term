@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   BASE_LINE_HEIGHT,
+  checkFontStack,
   fontFamilyToApply,
   isFontRendered,
   lineHeightForCharHeight,
@@ -86,6 +87,22 @@ describe("isFontRendered", () => {
     const measure = measurer({ "Nanum Gothic Coding": 104 });
     expect(pickDefaultFontFamily((family) => isFontRendered(family, measure)))
       .toBe(`"Nanum Gothic Coding", ${LATIN_FALLBACK_STACK}`);
+  });
+
+  it("설정 스택 검사: 따옴표를 벗긴 이름 중 없는 것만 고르고, generic 이름은 따지지 않는다", () => {
+    const measure = measurer({ Menlo: 97, "Nanum Gothic Coding": 104 });
+    expect(checkFontStack(`D2Codng, 'Menlo', "Nanum Gothic Coding", Consolas, MONOSPACE, ui-monospace`, measure)).toEqual({
+      named: ["D2Codng", "Menlo", "Nanum Gothic Coding", "Consolas"],
+      missing: ["D2Codng", "Consolas"],
+    });
+    // 오타 하나뿐이면 전부 없다 — 터미널이 비고정폭 기본 글꼴로 떨어지는 경우다.
+    expect(checkFontStack("D2Codng", measure)).toEqual({ named: ["D2Codng"], missing: ["D2Codng"] });
+    expect(checkFontStack("monospace", measure)).toEqual({ named: [], missing: [] });
+  });
+
+  it("설정 스택 검사: 잴 수 없으면 없다고 하지 않는다", () => {
+    expect(checkFontStack("D2Codng, monospace", () => null)).toEqual({ named: ["D2Codng"], missing: [] });
+    expect(checkFontStack("D2Codng", null)).toEqual({ named: ["D2Codng"], missing: [] });
   });
 });
 

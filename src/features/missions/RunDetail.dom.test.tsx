@@ -469,6 +469,26 @@ describe("RunDetail 활동", () => {
 });
 
 describe("RunDetail 제어", () => {
+  it("다른 할 일을 선택하면 이전 할 일의 취소 확인을 닫고 새로 확인해야 한다", () => {
+    const mission = fakeMission();
+    const first = fakeTask(mission.id, "ready", { title: "첫 할 일" });
+    const second = fakeTask(mission.id, "ready", { title: "다음 할 일" });
+    seedStore({ missions: [mission], tasks: [first, second] });
+    const detail = (task: typeof first) =>
+      <RunDetail mission={mission} task={task} detailTab="changes" onDetailTabChange={noop} />;
+    const ui = renderUi(detail(first));
+    try {
+      click(ui.container.querySelector("[data-testid=task-cancel]")!);
+      expect(ui.container.querySelector("[role=alertdialog]")).not.toBeNull();
+      ui.rerender(detail(second));
+      expect(ui.container.querySelector("[role=alertdialog]")).toBeNull();
+      click(ui.container.querySelector("[data-testid=task-cancel]")!);
+      expect(ui.container.querySelector("[role=alertdialog]")?.getAttribute("aria-label")).toContain(second.title);
+    } finally {
+      ui.unmount();
+    }
+  });
+
   it("시작 전 할 일은 할 일 취소로, 의존 작업이 없으면 개수 문구 없이 확인한다", () => {
     const mission = fakeMission();
     const ready = fakeTask(mission.id, "ready", { required: false });

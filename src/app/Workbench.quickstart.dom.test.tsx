@@ -1,0 +1,58 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, vi } from "vitest";
+import { MockDaemonClient } from "../features/daemon/mockClient";
+import { getManagedRunDeps, setManagedRunDeps } from "../features/workloads/managedRunDeps";
+import { t } from "../i18n";
+import { useWorkbenchStore } from "../store/workbenchStore";
+import { Workbench } from "./Workbench";
+
+it("submits a quick start once while pending and allows another launch after failure", async () => {
+  const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+  const previousDeps = getManagedRunDeps();
+  const previousState = useWorkbenchStore.getState();
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  let fail!: (error: Error) => void;
+  const pending = new Promise<never>((_, reject) => { fail = reject; });
+  const launch = vi.spyOn(client, "workloadLaunch").mockReturnValue(pending);
+  try {
+    setManagedRunDeps({ client, probe: {
+      listClis: async () => [
+        { kind: "codex", program: "/tools/codex", resolvedTarget: null, installForm: "native" },
+        { kind: "opencode", program: "/tools/opencode", resolvedTarget: null, installForm: "native" },
+      ],
+      queryVersion: async () => null,
+    } });
+    useWorkbenchStore.getState().addTab("empty", "Empty");
+    await act(async () => root.render(<Workbench client={client} platform="darwin" home="/home/test" />));
+    const codex = host.querySelector<HTMLButtonElement>('button[title="/tools/codex"]')!;
+    const opencode = host.querySelector<HTMLButtonElement>('button[title="/tools/opencode"]')!;
+    act(() => { codex.click(); codex.click(); });
+    expect(launch.mock.calls.map(([request]) => request.program)).toEqual(["/tools/codex"]);
+    expect(codex.disabled).toBe(true);
+    expect(codex.textContent).toContain(t("app.empty.cliPending"));
+    expect(opencode.disabled).toBe(false);
+
+    await act(async () => fail(new Error("launch unavailable")));
+    expect(host.textContent).toContain("launch unavailable");
+    expect(codex.disabled).toBe(false);
+    expect(codex.textContent).toContain("/tools/codex");
+
+    launch.mockImplementation(async request => ({
+      workload_id: "retry", session_id: null, state: "QUEUED",
+      effective_policy: request.policy, missing_capabilities: [],
+    }));
+    await act(async () => codex.click());
+    expect(launch).toHaveBeenCalledTimes(2);
+    expect(useWorkbenchStore.getState().queueDrawerOpen).toBe(true);
+    expect(codex.disabled).toBe(false);
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    client.dispose();
+    setManagedRunDeps(previousDeps);
+    useWorkbenchStore.setState(previousState);
+  }
+});

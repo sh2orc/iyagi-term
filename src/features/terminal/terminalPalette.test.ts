@@ -52,3 +52,30 @@ describe("terminalTheme", () => {
     expect(terminalTheme("dark")).toBe(DARK_THEME);
   });
 });
+
+/** WCAG 대비(1..21). */
+function contrast(a: string, b: string): number {
+  const luminance = (hex: string) => {
+    const [r, g, bl] = [1, 3, 5].map((i) => {
+      const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+describe("밝은 테마의 밝은 변형", () => {
+  it("굵은·밝은 글자색도 보통 글자색만큼 배경에서 읽힌다", () => {
+    // 예전에는 밝은 변형이 없어 xterm 기본값(#eeeeec·#fce94f…)이 쓰여 굵은 흰색·노랑이 거의 안 보였다.
+    const base = ["red", "green", "yellow", "blue", "magenta", "cyan", "white"] as const;
+    const floor = Math.min(...base.map((name) => contrast(LIGHT_THEME[name], LIGHT_THEME.background)));
+    const palette = LIGHT_THEME as Record<string, string>;
+    for (const name of base) {
+      const bright = palette[`bright${name[0].toUpperCase()}${name.slice(1)}`];
+      expect(bright, name).toBeDefined();
+      expect(contrast(bright, LIGHT_THEME.background), name).toBeGreaterThanOrEqual(floor);
+    }
+  });
+});

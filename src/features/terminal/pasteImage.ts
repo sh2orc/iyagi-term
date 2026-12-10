@@ -9,10 +9,27 @@
 import type { IpcAdapter } from "../bridge/ipc";
 import { tauriIpcAdapter } from "../bridge/ipc";
 import { bytesToBase64, imageExtension } from "./clipboardImage";
+import type { DaemonClient } from "../daemon/client";
 
 export interface PasteImagePort {
   /** 임시 파일로 저장하고 절대 경로를 돌려준다. 실패는 reject. */
   save(bytes: Uint8Array, mime: string): Promise<string>;
+}
+
+export function remotePasteImagePort(client: DaemonClient): PasteImagePort {
+  return {
+    save: async (bytes, mime) => {
+      const ext = imageExtension(mime);
+      if (ext === null || !client.hostUploadBegin || !client.hostUploadChunk || !client.hostUploadEnd) {
+        throw new Error(`remote image upload unavailable: ${mime}`);
+      }
+      const uploadId = await client.hostUploadBegin(`pasted.${ext}`, bytes.byteLength);
+      for (let offset = 0, seq = 0; offset < bytes.byteLength; offset += 32 * 1024, seq += 1) {
+        await client.hostUploadChunk(uploadId, seq, bytesToBase64(bytes.subarray(offset, offset + 32 * 1024)));
+      }
+      return client.hostUploadEnd(uploadId);
+    },
+  };
 }
 
 export function tauriPasteImagePort(ipc: IpcAdapter = tauriIpcAdapter): PasteImagePort {

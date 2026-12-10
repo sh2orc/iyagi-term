@@ -23,10 +23,11 @@ pub mod discovery;
 pub mod events;
 pub mod launcher;
 pub mod mission;
+pub mod remote;
 pub mod transport;
 pub mod version;
 
 pub use client::{Client, ClientBuilder, ClientEvent, ConnectError, LaunchOutcome};
-pub use connection::{BridgeError, Connection, EventDelivery, EventPolicy};
-pub use transport::{BoxedStream, OsTransport, Stream, Transport};
+pub use connection::{pair, BridgeError, Connection, EventDelivery, EventPolicy};
+pub use transport::{BoxedStream, IrohTransport, OsTransport, Stream, Transport};
 pub use version::{build_version, daemon_is_outdated, restart_would_update};

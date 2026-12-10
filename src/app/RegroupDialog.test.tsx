@@ -139,6 +139,15 @@ describe("RegroupDialog preview", () => {
     expect(html).not.toContain("NO_COLOR");
   });
 
+  it("한 줄에서 잘리는 탭 이름과 터미널 이름은 마우스를 올리면 전체를 보인다", () => {
+    const html = render(plan);
+    expect(html).toContain('class="regroup-group-title" title="iyagi"');
+    expect(html).toContain('class="regroup-pane" title="claude"');
+    // 툴팁도 화면과 같은 표시 이름이다 — 내부 런처(env …)를 드러내지 않는다.
+    expect(html).toContain('class="regroup-pane" title="zsh"');
+    expect(html).not.toContain("NO_COLOR");
+  });
+
   it("적용·취소 두 갈래를 두고, 적용에 초점을 준다", () => {
     const html = render(plan);
     expect(html).toContain(t("regroup.apply"));

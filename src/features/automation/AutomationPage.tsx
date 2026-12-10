@@ -10,10 +10,11 @@
  * 여기서는 켜고 끄는 것이 아니라 무엇이 지켜지는지 알린다.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type InputHTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
-import { RpcClientError, type DaemonClient, type HandoffRule } from "../daemon/client";
+import { RpcClientError, type DaemonClient } from "../daemon/client";
+import type { AutomationAction } from "../../generated/AutomationAction";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
@@ -21,7 +22,7 @@ import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
 import { listLeaves } from "../terminal/splitTree";
-import { armHandoffs, chooseHandoff, planHandoffs, type HandoffController } from "./quickHandoff";
+import { armHandoffs, chooseHandoff, handoffAvailability, planHandoffs, type HandoffController } from "./quickHandoff";
 import { handoffCandidates, handoffSource, supportsHandoffReservation, type HandoffCandidate, type HandoffSource } from "../terminal/handoff";
 import { useHandoffRules } from "../terminal/autoHandoff";
 import { agentDisplayName } from "../terminal/agentNames";
@@ -31,9 +32,11 @@ import { usePreferences } from "../../store/preferences";
 import {
   countdownText,
   formatDuration,
+  fromLocalInputValue,
   scheduleReasonText,
   scheduleStatusKey,
   toLocalInputValue,
+  utf8ByteLength,
   type TFunc,
 } from "../schedule/scheduleText";
 import {
@@ -42,12 +45,16 @@ import {
   aiConnectionError,
   aiConnectionPauseReason,
   aiHost,
+  automationDraftNeedsReview,
   automationReasonText,
+  automationTextIssue,
+  canFireTargetNow,
   credentialFailureText,
   credentialStoreFailureOf,
   credentialStoreFailureInMessage,
   changeKey,
   endTimeText,
+  phraseError,
   holdNeedsAttention,
   outgoingFullText,
   outgoingPreview,
@@ -57,6 +64,7 @@ import {
 } from "./automationSpec";
 import {
   defaultForm,
+  defaultTriggerForAgents,
   formFromRule,
   formHasDraft,
   groupByTab,
@@ -67,13 +75,16 @@ import {
   specFromForm,
   terminalLabels,
   TRIGGER_CHOICES,
+  withAgentGuard,
   type AgentMode,
   type AutomationFormState,
   type LiveTerminal,
   type TextMode,
 } from "./automationForm";
 import { HandoffModelSettings } from "../terminal/HandoffModelFields";
-import { isUnknownMethod, useAutomationStore } from "./automationStore";
+import { forgetFailureNotices, isUnknownMethod, useAutomationStore } from "./automationStore";
+import { copyText } from "../missions/ResultImport";
+import { isAutomationDraftStale } from "./draftFreshness";
 import "./automation.css";
 
 /** 화면이 떠 있는 동안 목록을 다시 읽는 주기. */
@@ -84,6 +95,15 @@ const NOW_TICK_MS = 1_000;
 const DELETE_CONFIRM_MS = 4_000;
 const HISTORY_LIMIT = 1000;
 const ONCE_HISTORY_LIMIT = 10;
+const RETRY_FAILURE_REASONS = new Set([
+  "input-blocked",
+  "write-failed",
+  "left-unsent",
+  "cli-not-reading",
+  "ai-error",
+  "ai-rate-limited",
+  "ai-not-configured",
+]);
 /** 끝낼 시각 바로 고르기(지금부터). "아침 7시"는 따로. */
 const END_QUICK: ReadonlyArray<readonly [string, number]> = [
   ["schedule.quick.1h", 60 * 60 * 1_000],
@@ -113,6 +133,7 @@ export type AutomationPageClient = Pick<
   | "scheduleCreate"
   | "scheduleList"
   | "scheduleCancel"
+  | "transportStatus"
 >;
 
 /** AI가 작성으로 바꿀 때 채우는 안전한 기본 최대 횟수(비어 있을 때만). */
@@ -135,16 +156,6 @@ type ModelListState =
 /** 모델 드롭다운에서 "직접 입력…"을 뜻하는 값(모델 id와 겹치지 않게 제어 문자로 시작). */
 const MANUAL_MODEL = "\u0000manual";
 
-/** 직접 입력으로 멈춘 뒤 다시 돌기까지 고를 수 있는 시간(0 = 다시 돌지 않음). */
-const RESUME_AFTER_INPUT_CHOICES = [30_000, 60_000, 2 * 60_000, 5 * 60_000, 10 * 60_000, 30 * 60_000, 0];
-
-/** 고를 수 있는 시간 — 저장된 값이 목록에 없으면 그것도 넣는다. */
-function resumeChoices(current: string): number[] {
-  const value = Number(current);
-  if (!Number.isFinite(value) || RESUME_AFTER_INPUT_CHOICES.includes(value)) return RESUME_AFTER_INPUT_CHOICES;
-  return [...RESUME_AFTER_INPUT_CHOICES.slice(0, -1), value].sort((a, b) => a - b).concat(0);
-}
-
 /** 키 없이 부르는 로컬 서버(Ollama·LM Studio …)인가. */
 function isLoopbackUrl(url: string): boolean {
   try {
@@ -154,6 +165,8 @@ function isLoopbackUrl(url: string): boolean {
     return false;
   }
 }
+
+type AiConnectionAction = "save" | "test" | "clear" | null;
 
 /** AI 연결을 읽은 상태(화면에서 "AI가 작성"을 처음 고를 때 읽는다). */
 type AiConnectionState =
@@ -183,19 +196,97 @@ type OnceOutcome =
   | { status: "scheduled"; label: string }
   | { status: "failed" | "unknown"; label: string; message: string };
 
+function requestOutcomeUnknown(error: unknown): boolean {
+  if (!(error instanceof RpcClientError)) return true;
+  // term-client uses BUSY both for a daemon rejection and for an RPC deadline.
+  return (error.code === "BUSY" && error.message === "rpc timed out")
+    || ["DAEMON_UNAVAILABLE", "PROTOCOL_MISMATCH", "OUTCOME_UNKNOWN", "INPUT_OUTCOME_UNKNOWN"].includes(error.code);
+}
+
+/** 폼 오류마다 고칠 칸(앞의 것이 없으면 다음 것). 목표·단계 칸은 제출 처리에서 따로 옮긴다. */
+const PROBLEM_FIELDS: Record<string, readonly string[]> = {
+  "automation.error.targets": [".automation-picker-item input", 'input[name="automation-target"]:checked'],
+  "automation.error.targetsMany": [".automation-picker-item input:checked"],
+  "automation.error.agents": [".automation-agent-list input", 'input[name="automation-agents"]:checked'],
+  "automation.error.name": ["#automation-name"],
+  "automation.error.interval": ["#automation-every"],
+  "automation.error.quiet": ["#automation-idle"],
+  "automation.error.selfTrigger": ["#automation-phrase"],
+  "automation.error.text": ["#automation-text"],
+  "automation.error.onceText": ["#automation-text"],
+  "automation.error.nothing": ["#automation-text"],
+  "automation.error.past": ["#automation-once"],
+  "automation.error.steps": [".automation-steps textarea"],
+  "automation.error.stepEmpty": ['.automation-steps textarea[aria-invalid="true"]', ".automation-steps textarea"],
+  "automation.error.stepsTotal": [".automation-steps textarea"],
+  "automation.error.selfStop": ["#automation-stop"],
+  "automation.error.maxFires": ["#automation-max"],
+  "automation.error.stallLimit": ["#automation-stall"],
+  "automation.error.endAt": ["#automation-end"],
+  "automation.error.endPast": ["#automation-end"],
+};
+
+/** 문구 오류(`automation.error.phrase`)는 조건의 문구가 먼저 걸린다 — 그것이 멀쩡하면 고급 설정의 멈출 문구다. */
+function triggerPhraseFails(form: AutomationFormState): boolean {
+  return form.trigger === "output" && phraseError(form.phrase.trim()) !== null;
+}
+
+/** 오류가 가리키는 칸의 선택자(앞의 것이 없으면 다음 것). */
+function problemSelectors(errorKey: string, form: AutomationFormState): readonly string[] {
+  return errorKey === "automation.error.phrase"
+    ? [triggerPhraseFails(form) ? "#automation-phrase" : "#automation-stop"]
+    : PROBLEM_FIELDS[errorKey] ?? [];
+}
+
+/**
+ * 폼 오류는 아래 막대에만 뜬다 — 문제가 화면 위쪽(터미널 고르기)이나 방금 펼친 고급 설정에 있으면
+ * 어디를 고칠지 찾아야 했다. 그 칸으로 초점을 옮기고 화면 가운데로 끌어온다(펼친 칸이 그려진 뒤).
+ */
+function focusProblemField(formElement: HTMLFormElement, errorKey: string, form: AutomationFormState): void {
+  const selectors = problemSelectors(errorKey, form);
+  requestAnimationFrame(() => {
+    const field = selectors.map((selector) => formElement.querySelector<HTMLElement>(selector)).find(Boolean);
+    if (!field) return;
+    field.focus({ preventScroll: true });
+    field.scrollIntoView({ block: "center" });
+  });
+}
+
+/** 데몬이 `reason_code`로 알린, 사람이 고칠 수 있는 거절 — 데몬의 영어 문구 대신 풀어 쓴다. */
+const RULE_REJECTIONS = new Set([
+  "automation_rule_limit",
+  "automation_target_ended",
+  "automation_rule_missing",
+  "automation_rule_not_running",
+  "automation_no_ready_target",
+]);
+
+function ruleRequestErrorText(error: unknown, t: TFunc): string {
+  const params = { message: messageOf(error) };
+  if (requestOutcomeUnknown(error)) return t("automation.error.ruleUnconfirmed", params);
+  const reason = error instanceof RpcClientError ? error.details?.reason_code : undefined;
+  if (reason && RULE_REJECTIONS.has(reason)) {
+    return t(`automation.error.rejected.${reason}`, { max: AUTOMATION_LIMITS.MAX_LIVE_RULES });
+  }
+  if (error instanceof RpcClientError && error.code === "BUSY" && error.retryable) {
+    return t("automation.error.ruleBusy", params);
+  }
+  return t("automation.error.request", params);
+}
+
 function onceOutcome(label: string, result: PromiseSettledResult<unknown>): OnceOutcome {
   if (result.status === "fulfilled") return { status: "scheduled", label };
   const reason: unknown = result.reason;
   // schedule.create에는 멱등 키가 없어 응답 유실 후에는 예약 여부를 단정할 수 없다.
-  const rejected = reason instanceof RpcClientError &&
-    !["DAEMON_UNAVAILABLE", "PROTOCOL_MISMATCH", "OUTCOME_UNKNOWN", "INPUT_OUTCOME_UNKNOWN"].includes(reason.code);
-  return { status: rejected ? "failed" : "unknown", label, message: messageOf(reason) };
+  return { status: requestOutcomeUnknown(reason) ? "unknown" : "failed", label, message: messageOf(reason) };
 }
 
 /** 화면을 떠나 그 터미널로 간다(목록의 터미널 이름을 누르면). */
 function revealSession(sessionId: string): void {
   const state = useWorkbenchStore.getState();
-  const pane = Object.values(state.panes).find((candidate) => candidate.sessionId === sessionId);
+  const pane = Object.values(state.panes).find(
+    (candidate) => candidate.sessionId === sessionId && candidate.phase !== "exited" && candidate.phase !== "failed",
+  );
   if (!pane) return;
   const tab = state.tabs.find(
     (candidate) =>
@@ -212,7 +303,36 @@ function readyAi(result: AutomationAiConfigResult): AiConnectionState {
 
 /** 요청 실패가 어느 규칙·"한 번" 항목의 것인지 — 오류는 그 항목 바로 옆에 보인다. */
 const ruleErrorKey = (ruleId: string) => `rule:${ruleId}`;
+const PAUSE_ALL_KEY = "pause-all";
+const FORM_KEY = "form";
 const onceErrorKey = (scheduleId: string) => `once:${scheduleId}`;
+
+function newRuleForm(): AutomationFormState {
+  const { tabs, panes, automationLeafId } = useWorkbenchStore.getState();
+  const preselect = liveTerminals(tabs, panes).find(terminal => terminal.leafId === automationLeafId) ?? null;
+  return defaultForm(preselect, Date.now());
+}
+
+/** 작성 중인 초안은 화면을 다시 열어도 같은 객체를 읽고, 입력이 없는 폼의 선택은 이 화면에만 둔다. */
+function useRuleForm() {
+  const draft = useAutomationStore(s => s.draft);
+  const [emptyForm, setEmptyForm] = useState(newRuleForm);
+  const emptyFormRef = useRef(emptyForm);
+  const currentForm = useCallback(() => useAutomationStore.getState().draft ?? emptyFormRef.current, []);
+  const setForm = useCallback((change: AutomationFormState | ((value: AutomationFormState) => AutomationFormState)) => {
+    const current = currentForm();
+    const next = typeof change === "function" ? change(current) : change;
+    if (next === current) return;
+    if (formHasDraft(next)) {
+      useAutomationStore.setState({ draft: next });
+    } else {
+      emptyFormRef.current = next;
+      setEmptyForm(next);
+      if (useAutomationStore.getState().draft !== null) useAutomationStore.setState({ draft: null });
+    }
+  }, [currentForm]);
+  return { form: draft ?? emptyForm, setForm, currentForm };
+}
 
 export function AutomationPage({ client, handoffController }: {
   client: AutomationPageClient | null;
@@ -225,12 +345,25 @@ export function AutomationPage({ client, handoffController }: {
   const rules = useAutomationStore((s) => s.rules);
   const history = useAutomationStore((s) => s.history);
   const unsupported = useAutomationStore((s) => s.unsupported);
+  // 데몬은 앱을 업데이트·재시작해도 옛 버전으로 남는다 — 새 기능이 알아보기 어려운 오류로
+  // 실패하기 전에(예: "invalid handoff action") 재시작할 곳을 알린다.
+  const [daemonOutdated, setDaemonOutdated] = useState(false);
+  useEffect(() => {
+    let current = true;
+    void client?.transportStatus?.().then(
+      (status) => { if (current) setDaemonOutdated(status.daemonOutdated); },
+      () => undefined,
+    );
+    return () => { current = false; };
+  }, [client]);
   const loadError = useAutomationStore((s) => s.error);
   const loaded = useAutomationStore((s) => s.loaded);
   // 목록 내용을 모르는 상태 — 첫 조회가 끝나기 전이거나, 조회가 실패해 보여 줄 캐시도 없을 때.
   // 이때는 "0개"·"규칙이 없습니다"라고 말하지 않는다(규칙이 사라진 것처럼 보인다).
   const listUnknown = !loaded || (loadError !== null && rules.length === 0);
+  const activeCount = rules.filter((item) => item.status === "active").length;
   const scheduleItems = useScheduleStore((s) => s.items);
+  const scheduleLoadError = useScheduleStore((s) => s.loadError);
   const live = useMemo(() => liveTerminals(tabs, panes), [tabs, panes]);
   const handoffSources = useMemo(() => live.flatMap(terminal => {
     const pane = panes[terminal.leafId];
@@ -240,14 +373,53 @@ export function AutomationPage({ client, handoffController }: {
   }), [live, panes]);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const formHeadingRef = useRef<HTMLHeadingElement>(null);
+  const focusGoalOnOpen = useRef(false);
+  const attachGoal = useCallback((field: HTMLTextAreaElement | null) => {
+    if (field && focusGoalOnOpen.current) {
+      focusGoalOnOpen.current = false;
+      field.focus();
+    }
+  }, []);
   const [now, setNow] = useState(() => Date.now());
-  const [busy, setBusy] = useState(false);
-  const submitting = useRef(false);
+  const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const pendingRequests = useRef<Set<string>>(new Set());
+  const startRequest = useCallback((key: string): boolean => {
+    const pending = pendingRequests.current;
+    if (pending.has(key)) return false;
+    pending.add(key);
+    setPendingKeys(new Set(pending));
+    return true;
+  }, []);
+  const finishRequest = useCallback((key: string) => {
+    pendingRequests.current.delete(key);
+    setPendingKeys(new Set(pendingRequests.current));
+  }, []);
+  // 폼 요청은 기존처럼 전체를 잠그고, 개별 규칙은 그 규칙만 잠근다.
+  const busy = pendingKeys.has(FORM_KEY);
   const [onceOutcomes, setOnceOutcomes] = useState<Map<string, OnceOutcome> | null>(null);
+  // 예약 결과를 확인하는 동안에는 직전의 빈 목록도 오래된 값이다. 정기 조회 때는 현재 목록을 유지한다.
+  const scheduleListLoading = useScheduleStore((s) => !s.loaded || (busy && onceOutcomes !== null && s.pageLoading));
   const [terminalQuery, setTerminalQuery] = useState("");
+  const [ruleQuery, setRuleQuery] = useState("");
+  const ruleSearchRef = useRef<HTMLInputElement>(null);
+  const ruleSearch = ruleQuery.trim().toLowerCase();
+  const visibleRules = useMemo(() => {
+    if (!ruleSearch) return rules;
+    const terms = ruleSearch.split(/\s+/);
+    return rules.filter(({ spec }) => {
+      const text = [ruleTitle(spec, t), spec.text, spec.writer?.goal, ...(spec.steps ?? [])].join(" ").toLowerCase();
+      return terms.every(term => text.includes(term));
+    });
+  }, [rules, ruleSearch, t]);
   // 쓰다 만 폼으로 돌아오면 고치던 규칙은 세부 설정부터 펼쳐 둔다.
   const [advancedOpen, setAdvancedOpen] = useState(() => useAutomationStore.getState().draft?.editingRuleId != null);
   const [error, setError] = useState<string | null>(null);
+  // 오류를 낸 칸(id) — 초점이 떠나면 아래 막대의 문구만으로는 어느 칸인지 다시 찾아야 했다. 지금 오류가 그때의
+  // 문구일 때만 표시한다(칸을 고치면 update가 오류를 지운다).
+  const [problem, setProblem] = useState<{ fieldId: string; message: string } | null>(null);
+  const invalidField = error !== null && problem?.message === error ? problem.fieldId : null;
+  const invalidProps = (id: string): Pick<InputHTMLAttributes<HTMLInputElement>, "aria-invalid" | "aria-errormessage"> =>
+    invalidField === id ? { "aria-invalid": true, "aria-errormessage": "automation-form-error" } : {};
   // 규칙 요청(멈춤·다시·지금 보내기·삭제·한 번 취소)의 마지막 실패와 그 대상. 토스트는
   // 4초면 사라진다 — 놓치면 멈춘 줄 알고 AI가 계속 입력하므로, 방금 누른 버튼이 있는 그
   // 카드 안에 남긴다(목록을 스크롤했어도 카드는 누른 바로 그자리에 보인다).
@@ -263,40 +435,65 @@ export function AutomationPage({ client, handoffController }: {
    * 화면은 카운트다운으로 1초마다 다시 그려진다.
    */
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [form, setForm] = useState<AutomationFormState>(() => {
-    const saved = useAutomationStore.getState().draft;
-    if (saved) return saved;
-    const store = useWorkbenchStore.getState();
-    const preselect =
-      liveTerminals(store.tabs, store.panes).find((terminal) => terminal.leafId === store.automationLeafId) ?? null;
-    return defaultForm(preselect, Date.now());
+  const { form, setForm, currentForm } = useRuleForm();
+  // 터미널의 "⟳ 자동" 배지(또는 그 pane에서 연 화면)로 왔으면 그 터미널을 보는 규칙을 보인다 —
+  // 배지가 알린 보류가 어느 규칙인지 목록에서 찾지 않게. 사람이 볼 대상이 있는 규칙이 먼저다.
+  const [contextSession] = useState(() => {
+    const { tabs: openTabs, panes: openPanes, automationLeafId } = useWorkbenchStore.getState();
+    return liveTerminals(openTabs, openPanes).find((terminal) => terminal.leafId === automationLeafId)?.sessionId ?? null;
   });
-  // 폼을 스토어 초안으로 남긴다 — 화면은 나갈 때마다 사라지므로. 쓴 글이 없으면 두지 않는다.
-  useEffect(() => {
-    useAutomationStore.setState({ draft: formHasDraft(form) ? form : null });
-  }, [form]);
-  const handoffRows = useHandoffRules((s) => s.rules);
+  const contextRuleId = useMemo(() => {
+    const watching = rules.filter((item) => item.status !== "ended"
+      && item.targets.some((target) => target.session_id === contextSession));
+    const needsPerson = watching.find((item) => item.targets.some((target) => target.session_id === contextSession
+      && (target.phase === "paused" || (target.phase === "held" && holdNeedsAttention(target.reason_code)))));
+    return (needsPerson ?? watching[0])?.rule_id ?? null;
+  }, [rules, contextSession]);
+  // 고치거나 복사한 규칙의 터미널 중 끝난 것은 선택에서 빠진다(데몬이 받지 않는다) — 말없이 사라지지 않게 센다.
+  const endedTargets = useMemo(() => {
+    const sourceId = form.editingRuleId ?? form.copiedFromRuleId;
+    const target = rules.find((item) => item.rule_id === sourceId)?.spec.target;
+    return target?.kind === "sessions"
+      ? target.session_ids.filter((id) => !live.some((terminal) => terminal.sessionId === id)).length
+      : 0;
+  }, [rules, form.editingRuleId, form.copiedFromRuleId, live]);
   const formSources = useMemo(() => handoffSources.filter(source =>
     (form.targetKind === "all" || form.sessionIds.includes(source.sessionId))
     && (form.agentMode !== "only" || form.agents.includes(source.agent))),
   [handoffSources, form.targetKind, form.sessionIds, form.agentMode, form.agents]);
-  const update = useCallback((patch: Partial<AutomationFormState>) => {
-    setForm((current) => ({ ...current, ...patch }));
+  const update = useCallback((patch: Partial<AutomationFormState> | ((form: AutomationFormState) => Partial<AutomationFormState>)) => {
+    setForm((current) => ({ ...current, ...(typeof patch === "function" ? patch(current) : patch) }));
     setError(null);
     setOnceOutcomes(null);
-  }, []);
+  }, [setForm]);
+  const updateSteps = useCallback((edit: StepEdit) => update(current => ({ steps: edit(current.steps) })), [update]);
   const [ai, setAi] = useState<AiConnectionState>({ status: "idle", config: null });
+  const [aiAction, setAiAction] = useState<AiConnectionAction>(null);
+  const [aiConnectionDirty, setAiConnectionDirty] = useState(false);
   const wantsAi = form.textMode === "ai" && form.trigger !== "once";
+  // 저장된 AI 규칙의 연결은 초안의 전송 방식을 바꾸지 않고도 고칠 수 있다.
+  const [connectionRepair, setConnectionRepair] = useState<"focus" | "open" | null>(null);
+  const showConnection = wantsAi || (form.editingRuleId !== null && connectionRepair !== null);
+  const goalProblem = useMemo(() => {
+    if (!wantsAi) return null;
+    const bytes = utf8ByteLength(form.goal);
+    const kind = automationTextIssue(form.goal, bytes, AUTOMATION_LIMITS.GOAL_MAX_BYTES);
+    return kind ? { kind, bytes } : null;
+  }, [form.goal, wantsAi]);
+  const rulesById = useMemo(() => new Map(rules.map((rule) => [rule.rule_id, rule])), [rules]);
+  const editing = form.editingRuleId !== null;
+  const editingStatus = form.editingRuleId === null ? undefined : rulesById.get(form.editingRuleId)?.status;
+  const restartsOnSave = editingStatus === "ended";
+  const connectionNotice = !showConnection ? null
+    : aiAction === "save" || aiAction === "clear" ? "automation.ai.applyingChanges"
+    : aiConnectionDirty ? "automation.ai.unsavedChanges" : null;
   // 한도 전환은 AI가 쓰는 규칙만 받는다(이어받는 CLI에 목표를 넘긴다). 멈춘 규칙에는 예약이 걸리지 않는다.
   const handoffBlocked = !wantsAi ? "automation.handoff.needsAi"
-    : form.editingRuleId !== null && rules.find((r) => r.rule_id === form.editingRuleId)?.status !== "active"
+    : editing && editingStatus !== "active"
       ? "automation.handoff.needsActive" : null;
-  // 멈춘 규칙 카드의 "AI 연결"로 왔다 — 연결을 읽은 뒤 바로 고치는 칸을 펼치고 키 칸에 초점을 둔다.
-  const [aiFix, setAiFix] = useState(false);
-
-  // AI 연결은 "AI가 작성"을 고를 때 처음 읽는다(구 데몬은 모르는 메서드라고 답한다).
+  // AI 연결 상자를 처음 표시할 때 읽는다(구 데몬은 모르는 메서드라고 답한다).
   useEffect(() => {
-    if (!client || !wantsAi || ai.status !== "idle") return;
+    if (!client || !showConnection || ai.status !== "idle") return;
     setAi({ status: "loading", config: null });
     client.automationAiGet().then(
       (result) => setAi(readyAi(result)),
@@ -307,12 +504,13 @@ export function AutomationPage({ client, handoffController }: {
             : { status: "error", config: null, error: messageOf(err) },
         ),
     );
-  }, [ai.status, client, wantsAi]);
+  }, [ai.status, client, showConnection]);
 
   // "AI가 작성"으로 바꾸면 맨 셸에 글이 들어가지 않게 AI CLI가 돌 때만, 횟수 상한이 없으면
   // 안전한 기본값을 둔다(둘 다 폼에 보이고 고칠 수 있다).
   const chooseTextMode = useCallback(
     (mode: TextMode) => {
+      setConnectionRepair(null);
       setForm((current) => ({
         ...current,
         textMode: mode,
@@ -325,7 +523,7 @@ export function AutomationPage({ client, handoffController }: {
       }));
       setError(null);
     },
-    [],
+    [setForm],
   );
 
   // 화면을 열면 제목에 초점을 둔다 — 어느 화면인지 읽히고, 숨은 터미널에 입력이 가지 않는다.
@@ -349,11 +547,12 @@ export function AutomationPage({ client, handoffController }: {
 
   // 고른 터미널이 닫히면 선택에서 뺀다(데몬은 끝난 터미널을 대상으로 받지 않는다).
   useEffect(() => {
+    if (busy && form.trigger === "once") return;
     setForm((current) => {
       const ids = current.sessionIds.filter((id) => live.some((terminal) => terminal.sessionId === id));
       return ids.length === current.sessionIds.length ? current : { ...current, sessionIds: ids };
     });
-  }, [live]);
+  }, [busy, form.trigger, live, setForm]);
 
   useEffect(() => {
     if (confirmDelete === null) return;
@@ -369,26 +568,33 @@ export function AutomationPage({ client, handoffController }: {
   );
 
   const resetForm = useCallback(() => {
-    const store = useWorkbenchStore.getState();
-    const preselect = live.find((terminal) => terminal.leafId === store.automationLeafId) ?? null;
-    setForm(defaultForm(preselect, Date.now()));
+    setForm(newRuleForm());
     setTerminalQuery("");
     setAdvancedOpen(false);
     setError(null);
     setOnceOutcomes(null);
-    setAiFix(false);
-  }, [live]);
+    setConnectionRepair(null);
+  }, [setForm]);
 
-  const submit = useCallback(async () => {
-    if (submitting.current || !client) return;
+  const submit = useCallback(async (formElement: HTMLFormElement) => {
+    if (pendingRequests.current.size > 0 || !client) return;
+    const showRequestError = (message: string) => {
+      if (currentForm() === form && formElement.isConnected) setError(message);
+      else flashToast(message);
+    };
+    const showProblem = (errorKey: string) => {
+      const message = t(errorKey);
+      setError(message);
+      setProblem({ fieldId: /^#([\w-]+)$/.exec(problemSelectors(errorKey, form)[0] ?? "")?.[1] ?? "", message });
+      focusProblemField(formElement, errorKey, form);
+    };
     if (form.trigger === "once") {
       const plan = oncePlan(form, live, Date.now());
       if ("error" in plan) {
-        setError(t(plan.error));
+        showProblem(plan.error);
         return;
       }
-      submitting.current = true;
-      setBusy(true);
+      startRequest(FORM_KEY);
       setError(null);
       try {
         const results = await Promise.allSettled(
@@ -401,36 +607,59 @@ export function AutomationPage({ client, handoffController }: {
           const id = plan.sessionIds[index];
           outcomes.set(id, onceOutcome(labelFor(id), result));
         });
-        const incomplete = [...outcomes.values()].some((item) => item.status !== "scheduled");
-        setTerminalQuery("");
-        setOnceOutcomes(incomplete ? outcomes : null);
-        if (incomplete) {
-          const { tabs, panes } = useWorkbenchStore.getState();
-          const liveIds = new Set(liveTerminals(tabs, panes).map((terminal) => terminal.sessionId));
-          const sessionIds = plan.sessionIds.filter((id) => outcomes.get(id)?.status === "failed" && liveIds.has(id));
-          setForm((current) => ({ ...current, targetKind: "sessions", sessionIds }));
-        } else {
-          setForm((current) => ({ ...current, text: "" }));
-          // 요청이 가는 동안 화면을 떠났으면 폼 효과가 초안을 지우지 못한다 — 여기서 지운다.
-          useAutomationStore.setState({ draft: null });
+        const issue = [...outcomes.values()].find(item => item.status !== "scheduled");
+        const stillCurrent = currentForm() === form;
+        if (stillCurrent) {
+          setTerminalQuery("");
+          setOnceOutcomes(issue ? outcomes : null);
+          if (issue) {
+            const { tabs, panes } = useWorkbenchStore.getState();
+            const liveIds = new Set(liveTerminals(tabs, panes).map((terminal) => terminal.sessionId));
+            const sessionIds = plan.sessionIds.filter((id) => outcomes.get(id)?.status === "failed" && liveIds.has(id));
+            setForm({ ...form, targetKind: "sessions", sessionIds });
+          } else {
+            setForm({ ...form, text: "" });
+          }
         }
         const ok = results.filter((result) => result.status === "fulfilled").length;
-        if (ok > 0) flashToast(t("automation.form.scheduled", { n: ok }));
+        if (issue && (!stillCurrent || !formElement.isConnected)) {
+          flashToast(t(`automation.once.${issue.status}`, { terminal: issue.label, message: issue.message }));
+        } else if (ok > 0) flashToast(t("automation.form.scheduled", { n: ok }));
         await useScheduleStore.getState().refresh(client);
       } finally {
-        submitting.current = false;
-        setBusy(false);
+        finishRequest(FORM_KEY);
       }
       return;
     }
     const errorKey = ruleFormError(form);
     if (errorKey) {
-      if (["agents", "name", "phrase", "selfStop", "maxFires", "stallLimit", "endAt", "endPast"].some(
+      if (errorKey === "automation.error.goal") {
+        const field = formElement.querySelector<HTMLTextAreaElement>("#automation-goal");
+        field?.focus();
+        if (goalProblem && field) {
+          if (goalProblem.kind === "hasNul") {
+            const index = field.value.indexOf("\0");
+            field.setSelectionRange(index, index + 1);
+          }
+          setError(null);
+          return;
+        }
+      }
+      if (errorKey === "automation.error.text" && form.textMode === "steps") {
+        const field = formElement.querySelector<HTMLTextAreaElement>('.automation-steps textarea[aria-invalid="true"]');
+        if (field) {
+          setError(null);
+          field.focus();
+          return;
+        }
+      }
+      if (["agents", "name", "selfStop", "maxFires", "stallLimit", "endAt", "endPast"].some(
         (key) => errorKey === `automation.error.${key}`,
-      )) setAdvancedOpen(true);
-      setError(t(errorKey));
+      ) || (errorKey === "automation.error.phrase" && !triggerPhraseFails(form))) setAdvancedOpen(true);
+      showProblem(errorKey);
       return;
     }
+    if (connectionNotice !== null) return;
     if (form.textMode === "ai") {
       if (ai.status !== "ready") return;
       if (form.continuous && !ai.supportsContinuous) {
@@ -442,8 +671,7 @@ export function AutomationPage({ client, handoffController }: {
         return;
       }
     }
-    submitting.current = true;
-    setBusy(true);
+    startRequest(FORM_KEY);
     setError(null);
     try {
       const spec = specFromForm(form);
@@ -452,9 +680,14 @@ export function AutomationPage({ client, handoffController }: {
       const plan = choice && handoffController
         ? await planHandoffs(handoffController, formSources, choice, labelFor, form.editingRuleId ?? undefined)
         : null;
-      const saved = form.editingRuleId
-        ? await client.automationUpdate({ rule_id: form.editingRuleId, spec })
-        : await client.automationCreate({ spec });
+      const saved = await (form.editingRuleId
+        ? client.automationUpdate({ rule_id: form.editingRuleId, spec })
+        : client.automationCreate({ spec })).catch(async (err: unknown) => {
+        showRequestError(ruleRequestErrorText(err, t));
+        if (requestOutcomeUnknown(err)) await useAutomationStore.getState().refresh(client);
+        return null;
+      });
+      if (saved === null) return;
       if (plan?.length && handoffController) {
         try {
           flashToast(await armHandoffs(handoffController, plan, saved.rule_id, labelFor));
@@ -465,48 +698,81 @@ export function AutomationPage({ client, handoffController }: {
           flashToast(message);
         }
       } else {
-        // 멈춰 둔 규칙은 고쳐도 멈춘 채로 남는다 — 저장만으로는 다시 입력하지 않는다고 알린다.
         flashToast(t(!form.editingRuleId ? "automation.form.created"
-          : saved.status === "paused" ? "automation.form.savedPaused" : "automation.form.saved"));
+          : saved.status === "paused" ? "automation.form.savedPaused"
+          : restartsOnSave && saved.status === "active" ? "automation.form.savedActive" : "automation.form.saved"));
       }
-      resetForm();
-      // 요청이 가는 동안 화면을 떠났으면 폼 효과가 초안을 지우지 못한다 — 여기서 지운다.
-      useAutomationStore.setState({ draft: null });
+      if (currentForm() === form) resetForm();
       await useAutomationStore.getState().refresh(client);
     } catch (err) {
-      setError(t("automation.error.request", { message: messageOf(err) }));
+      showRequestError(t("automation.error.request", { message: messageOf(err) }));
     } finally {
-      submitting.current = false;
-      setBusy(false);
+      finishRequest(FORM_KEY);
     }
-  }, [ai, client, form, handoffBlocked, handoffController, formSources, labelFor, live, onceOutcomes, resetForm, t]);
+  }, [ai, client, connectionNotice, currentForm, finishRequest, form, goalProblem, handoffBlocked, handoffController, formSources, labelFor, live, onceOutcomes, resetForm, restartsOnSave, setForm, startRequest, t]);
 
   const run = useCallback(
-    async (key: string, work: (c: AutomationPageClient) => Promise<unknown>) => {
+    async (
+      key: string,
+      work: (c: AutomationPageClient) => Promise<void | string>,
+      errorText?: (err: unknown, t: TFunc) => string,
+      refresh: (c: AutomationPageClient) => Promise<void> = useAutomationStore.getState().refresh,
+    ) => {
       // 요청이 진행 중인 동안의 두 번째 누름은 무시한다(만들기·저장과 같다). "지금 보내기"가
       // 두 번 가면 입력이 두 번 들어갈 수 있고, 멈춤 뒤의 재요청은 거절로 에러로 보인다.
-      if (!client || submitting.current) return;
-      submitting.current = true;
-      setBusy(true);
+      // 같은 규칙의 두 번째 누름만 무시한다. 다른 규칙의 응답이 늦어져도
+      // 나머지 규칙은 멈추거나 재개할 수 있어야 한다.
+      if (!client || pendingRequests.current.has(FORM_KEY) || pendingRequests.current.has(PAUSE_ALL_KEY)) return;
+      if (key === PAUSE_ALL_KEY && pendingRequests.current.size > 0) return;
+      if (!startRequest(key)) return;
       // 같은 대상의 앞선 실패는 다시 시도하는 순간 치운다 — 같은 문구로 또 실패해도 글자가
       // 그대로여서 보조 기술이 다시 읽지 않는 일이 없게.
       setActionError((current) => (current?.key === key ? null : current));
       try {
+        let errorMessage: string | void;
         try {
-          await work(client);
+          errorMessage = await work(client);
         } catch (err) {
-          const message = t("automation.error.request", { message: messageOf(err) });
-          setActionError({ key, message });
-          flashToast(message);
+          errorMessage = errorText ? errorText(err, t) : t("automation.error.request", { message: messageOf(err) });
         }
-        await useAutomationStore.getState().refresh(client);
+        if (errorMessage) {
+          setActionError({ key, message: errorMessage });
+          flashToast(errorMessage);
+        }
+        await refresh(client);
       } finally {
-        submitting.current = false;
-        setBusy(false);
+        finishRequest(key);
       }
     },
-    [client, t],
+    [client, finishRequest, startRequest, t],
   );
+
+  // 여러 규칙이 여러 터미널에 입력하고 있을 때 한 번에 세운다 — 카드마다 누르는 사이에도 AI가 보낸다.
+  const pauseAll = () =>
+    run(PAUSE_ALL_KEY, async (c) => {
+      const ids = useAutomationStore.getState().rules.filter((item) => item.status === "active").map((item) => item.rule_id);
+      const results = await Promise.allSettled(ids.map((rule_id) => c.automationUpdate({ rule_id, action: "pause" })));
+      const failed = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+      if (failed.length > 0) {
+        return t("automation.list.pauseAllFailed", { n: failed.length, reason: ruleRequestErrorText(failed[0].reason, t) });
+      }
+      flashToast(t("automation.list.pausedAll", { n: ids.length }));
+    });
+
+  const runRuleAction = (ruleId: string, action: AutomationAction) =>
+    run(ruleErrorKey(ruleId), async (c) => {
+      // 직접 다시 보낸 것이 같은 이유로 실패해도 그 이유를 알린다(토스트가 그렇게 약속한다).
+      if (action === "fire_now") forgetFailureNotices(ruleId);
+      await c.automationUpdate({ rule_id: ruleId, action });
+      if (action === "fire_now") flashToast(t("automation.toast.fireNow"));
+    }, ruleRequestErrorText);
+
+  const regenerateDraft = useCallback((ruleId: string, sessionId: string) => {
+    void run(ruleErrorKey(ruleId), async (c) => {
+      await c.automationUpdate({ rule_id: ruleId, action: "regenerate", session_id: sessionId });
+      flashToast(t("automation.draft.regenerateRequested"));
+    }, ruleRequestErrorText);
+  }, [run, t]);
 
   const onDelete = useCallback(
     (rule: AutomationRule) => {
@@ -515,40 +781,68 @@ export function AutomationPage({ client, handoffController }: {
         return;
       }
       setConfirmDelete(null);
-      if (form.editingRuleId === rule.rule_id) resetForm();
-      void run(ruleErrorKey(rule.rule_id), (c) => c.automationDelete({ rule_id: rule.rule_id }));
+      const draftAtConfirmation = currentForm();
+      let acknowledged = false;
+      void run(ruleErrorKey(rule.rule_id), async (c) => {
+        await c.automationDelete({ rule_id: rule.rule_id });
+        acknowledged = true;
+      }, ruleRequestErrorText, async (c) => {
+        await useAutomationStore.getState().refresh(c);
+        const draft = currentForm();
+        if (draft.editingRuleId !== rule.rule_id) return;
+        if (!acknowledged) {
+          const { rules, error, unsupported } = useAutomationStore.getState();
+          if (error !== null || unsupported || rules.some(item => item.rule_id === rule.rule_id)) return;
+        }
+        if (acknowledged && draft === draftAtConfirmation) {
+          resetForm();
+        } else {
+          setForm({ ...draft, editingRuleId: null });
+          flashToast(t("automation.form.deletedDraft"));
+        }
+      });
     },
-    [confirmDelete, form.editingRuleId, resetForm, run],
+    [confirmDelete, currentForm, resetForm, run, setForm, t],
   );
 
   const openRuleForm = useCallback(
     (rule: AutomationRule, mode: "edit" | "copy", fixConnection = false) => {
-      const draft = formFromRule(rule, live, Date.now());
-      setForm(mode === "copy" ? { ...draft, editingRuleId: null } : draft);
-      setTerminalQuery("");
-      setOnceOutcomes(null);
-      setAdvancedOpen(true);
-      setError(null);
-      setAiFix(fixConnection);
+      if (mode === "copy" || currentForm().editingRuleId !== rule.rule_id) {
+        const draft = formFromRule(rule, live, Date.now());
+        setForm(mode === "copy" ? { ...draft, editingRuleId: null, copiedFromRuleId: rule.rule_id } : draft);
+        setTerminalQuery("");
+        setOnceOutcomes(null);
+        setAdvancedOpen(true);
+        setError(null);
+        setConnectionRepair(null);
+      }
       // "AI 연결"이면 초점은 연결 상자가 키 칸에 둔다(칸이 펼쳐진 뒤) — 제목이 그 뒤에 빼앗지 않게.
-      if (!fixConnection) requestAnimationFrame(() => formHeadingRef.current?.focus());
+      if (fixConnection) setConnectionRepair("focus");
+      else requestAnimationFrame(() => formHeadingRef.current?.focus());
     },
-    [live],
+    [currentForm, live, setForm],
   );
 
   const cancelOnce = useCallback(
     (scheduleId: string) => {
       // 규칙 요청과 같은 길 — 진행 중 다시 누르지 않고, 실패는 페이지에 남는다.
-      void run(onceErrorKey(scheduleId), async (c) => {
-        await c.scheduleCancel({ schedule_id: scheduleId });
-        await useScheduleStore.getState().refresh(c);
-      });
+      void run(
+        onceErrorKey(scheduleId),
+        async (c) => {
+          const { cancelled } = await c.scheduleCancel({ schedule_id: scheduleId });
+          if (!cancelled) return t("schedule.error.cancelTooLate");
+        },
+        (err, t) => requestOutcomeUnknown(err)
+          ? t("schedule.error.cancel", { message: messageOf(err) })
+          : ruleRequestErrorText(err, t),
+        useScheduleStore.getState().refresh,
+      );
     },
-    [run],
+    [run, t],
   );
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
-    if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+    if (event.key !== "Escape" || event.nativeEvent.isComposing || event.defaultPrevented || event.repeat) return;
     if (useWorkbenchStore.getState().modal !== null) return;
     const target = event.target as HTMLElement;
     event.preventDefault();
@@ -561,7 +855,6 @@ export function AutomationPage({ client, handoffController }: {
     useWorkbenchStore.getState().setPage("terminal");
   };
 
-  const rulesById = useMemo(() => new Map(rules.map((rule) => [rule.rule_id, rule])), [rules]);
   const historyRules = useMemo(() => {
     const options = new Map(rules.map((rule) => [rule.rule_id, ruleTitle(rule.spec, t)]));
     for (const entry of history) {
@@ -570,10 +863,24 @@ export function AutomationPage({ client, handoffController }: {
     return options;
   }, [history, rules, t]);
   const shownHistoryRule = historyRuleId !== null && historyRules.size > 1 && historyRules.has(historyRuleId) ? historyRuleId : null;
-  const shownHistory = useMemo(
-    () => (shownHistoryRule === null ? history : history.filter((entry) => entry.rule_id === shownHistoryRule)),
-    [history, shownHistoryRule],
-  );
+  const shownHistory = useMemo(() => {
+    if (!historyOpen) return [];
+    const entries = shownHistoryRule === null ? history : history.filter((entry) => entry.rule_id === shownHistoryRule);
+    const occurrences = new Map<string, number>();
+    const rows: { entry: AutomationChangedPayload; key: string }[] = [];
+    // 기록에는 고유 ID가 없다. 같은 이벤트가 같은 밀리초에 반복돼도 새 기록이 앞에
+    // 붙을 때 읽던 행의 키가 바뀌지 않도록, 같은 내용끼리만 오래된 것부터 번호를 매긴다.
+    for (let i = Math.min(entries.length, HISTORY_LIMIT) - 1; i >= 0; i--) {
+      const entry = entries[i];
+      const identity = JSON.stringify([
+        entry.rule_id, entry.change, entry.session_id, entry.at_ms, entry.name, entry.text, entry.reason_code, entry.detail,
+      ]);
+      const occurrence = occurrences.get(identity) ?? 0;
+      occurrences.set(identity, occurrence + 1);
+      rows.push({ entry, key: `${identity}:${occurrence}` });
+    }
+    return rows.reverse();
+  }, [history, historyOpen, shownHistoryRule]);
   const oncePending = useMemo(
     () =>
       scheduleItems
@@ -588,8 +895,16 @@ export function AutomationPage({ client, handoffController }: {
         .slice(0, ONCE_HISTORY_LIMIT),
     [scheduleItems],
   );
-  const editing = form.editingRuleId !== null;
   const isOnce = form.trigger === "once";
+  // 고급 설정이 접혀 있어도 언제 초안을 알리는지 보이게 한다("한 번"은 이 설정을 쓰지 않는다).
+  const agentSummary = isOnce ? null
+    : form.agentMode === "anyAi" ? "automation.form.agentsSummary.waits"
+      : form.agentMode === "any" && (form.targetKind === "all"
+        || live.some((terminal) => terminal.agent !== null && form.sessionIds.includes(terminal.sessionId)))
+        ? "automation.form.agentsSummary.any" : null;
+  const submitNotice = connectionNotice ?? (editing ? "automation.form.restartHint" : null);
+  const submitLabel = onceOutcomes ? "automation.once.retry" : !editing ? "automation.form.create"
+    : restartsOnSave ? "automation.form.saveAndRestart" : "automation.form.save";
 
   return (
     <main className="automation-page" aria-labelledby="automation-title" onKeyDown={onKeyDown}>
@@ -611,9 +926,16 @@ export function AutomationPage({ client, handoffController }: {
           </button>
         </div>
       </header>
-      {unsupported ? (
+      {unsupported || daemonOutdated ? (
         <p className="automation-notice" role="status">
-          {t("automation.unsupported")}
+          {t(unsupported ? "automation.unsupported" : "automation.daemonOutdated")}{" "}
+          <button
+            type="button"
+            className="automation-link"
+            onClick={() => useWorkbenchStore.getState().openSettings("general")}
+          >
+            {t("automation.openDaemonSettings")}
+          </button>
         </p>
       ) : null}
       <div className="automation-body">
@@ -623,7 +945,7 @@ export function AutomationPage({ client, handoffController }: {
           noValidate
           onSubmit={(event) => {
             event.preventDefault();
-            void submit();
+            void submit(event.currentTarget);
           }}
         >
           <div className="automation-form-heading">
@@ -642,9 +964,14 @@ export function AutomationPage({ client, handoffController }: {
                 type="button"
                 disabled={busy && isOnce}
                 onClick={() => {
+                  focusGoalOnOpen.current = true;
                   chooseTextMode("ai");
-                  if (form.trigger === "once") update({ trigger: "agent_done" });
-                  requestAnimationFrame(() => document.getElementById("automation-goal")?.focus());
+                  if (form.trigger === "once") {
+                    // 모든 터미널에는 앞으로 열릴 CLI도 포함된다. 필터가 없으면 완료 신호를 가정할 수 없다.
+                    const agents = form.agentMode === "only" ? form.agents : form.targetKind === "all" ? []
+                      : live.filter(terminal => form.sessionIds.includes(terminal.sessionId)).map(terminal => terminal.agent);
+                    update({ trigger: defaultTriggerForAgents(agents) });
+                  }
                 }}
               >
                 {t("automation.form.aiIntro.action")}
@@ -666,7 +993,7 @@ export function AutomationPage({ client, handoffController }: {
                       checked={form.targetKind === kind}
                       onChange={() => {
                         setTerminalQuery("");
-                        update({ targetKind: kind });
+                        update((current) => withAgentGuard(current, { ...current, targetKind: kind }, live));
                       }}
                     />
                     {t(`automation.form.target.${kind}`)}
@@ -676,14 +1003,19 @@ export function AutomationPage({ client, handoffController }: {
               {form.targetKind === "all" ? (
                 <small className="automation-hint">{t("automation.form.target.allHint")}</small>
               ) : (
-                <TerminalPicker
-                  live={live}
-                  selected={form.sessionIds}
-                  homeDir={homeDir}
-                  query={terminalQuery}
-                  onQueryChange={setTerminalQuery}
-                  onChange={(sessionIds) => update({ sessionIds })}
-                />
+                <>
+                  <TerminalPicker
+                    live={live}
+                    selected={form.sessionIds}
+                    homeDir={homeDir}
+                    query={terminalQuery}
+                    onQueryChange={setTerminalQuery}
+                    onChange={(sessionIds) => update((current) => withAgentGuard(current, { ...current, sessionIds }, live))}
+                  />
+                  {endedTargets > 0 ? (
+                    <small className="automation-hint">{t("automation.form.target.ended", { n: endedTargets })}</small>
+                  ) : null}
+                </>
               )}
             </fieldset>
 
@@ -715,6 +1047,7 @@ export function AutomationPage({ client, handoffController }: {
               {form.trigger === "every" ? (
                 <DurationInput
                   id="automation-every"
+                  inputProps={invalidProps("automation-every")}
                   label={t("automation.form.every.label")}
                   value={form.everyValue}
                   unit={form.everyUnit}
@@ -726,6 +1059,7 @@ export function AutomationPage({ client, handoffController }: {
                 <>
                   <DurationInput
                     id="automation-idle"
+                    inputProps={invalidProps("automation-idle")}
                     label={t("automation.form.idle.label")}
                     value={form.idleValue}
                     unit={form.idleUnit}
@@ -742,6 +1076,7 @@ export function AutomationPage({ client, handoffController }: {
                   </label>
                   <input
                     id="automation-phrase"
+                    {...invalidProps("automation-phrase")}
                     value={form.phrase}
                     maxLength={AUTOMATION_LIMITS.PHRASE_MAX_BYTES}
                     placeholder={t("automation.form.output.placeholder")}
@@ -757,10 +1092,13 @@ export function AutomationPage({ client, handoffController }: {
                   </label>
                   <input
                     id="automation-once"
+                    {...invalidProps("automation-once")}
                     type="datetime-local"
                     value={form.onceAt}
+                    aria-describedby="automation-once-picked"
                     onChange={(event) => update({ onceAt: event.target.value })}
                   />
+                  <PickedTime id="automation-once-picked" value={form.onceAt} />
                   <div className="automation-presets" role="group" aria-label={t("automation.form.once.label")}>
                     {ONCE_QUICK.map(([key, offset]) => (
                       <button
@@ -804,12 +1142,21 @@ export function AutomationPage({ client, handoffController }: {
                 </label>
                 <textarea
                   id="automation-goal"
+                  ref={attachGoal}
                   rows={4}
+                  required
                   value={form.goal}
+                  aria-invalid={goalProblem ? true : undefined}
+                  aria-describedby={goalProblem ? "automation-goal-error automation-goal-hint" : "automation-goal-hint"}
                   placeholder={t("automation.form.goal.placeholder")}
                   onChange={(event) => update({ goal: event.target.value })}
                 />
-                <small className="automation-hint">{t("automation.form.goal.hint")}</small>
+                {goalProblem && (
+                  <small id="automation-goal-error" className="automation-error">
+                    {t(`automation.form.goal.${goalProblem.kind}`, { bytes: goalProblem.bytes, max: AUTOMATION_LIMITS.GOAL_MAX_BYTES })}
+                  </small>
+                )}
+                <small id="automation-goal-hint" className="automation-hint">{t("automation.form.goal.hint")}</small>
                 <label className="automation-check">
                   <input
                     id="automation-continuous"
@@ -824,18 +1171,10 @@ export function AutomationPage({ client, handoffController }: {
                   {t(ai.status === "ready" && !ai.supportsContinuous
                     ? "automation.form.continuous.unsupported" : "automation.form.continuous.hint")}
                 </small>
-                <AiConnectionPanel
-                  client={client}
-                  state={ai}
-                  onRetry={() => setAi({ status: "idle", config: null })}
-                  onConfig={(result) => setAi(readyAi(result))}
-                  autoEdit={aiFix}
-                  onAutoEdit={() => setAiFix(false)}
-                />
               </>
             ) : !isOnce && form.textMode === "steps" ? (
               <>
-                <StepsEditor steps={form.steps} onChange={(steps) => update({ steps })} />
+                <StepsEditor steps={form.steps} onChange={updateSteps} />
                 <small className="automation-hint">{t("automation.form.steps.hint")}</small>
               </>
             ) : (
@@ -845,6 +1184,7 @@ export function AutomationPage({ client, handoffController }: {
                 </label>
                 <textarea
                   id="automation-text"
+                  {...invalidProps("automation-text")}
                   rows={3}
                   value={form.text}
                   placeholder={t("automation.form.text.placeholder")}
@@ -862,8 +1202,25 @@ export function AutomationPage({ client, handoffController }: {
                 </div>
               </>
             )}
+            {showConnection && (
+              <AiConnectionPanel
+                client={client}
+                state={ai}
+                busy={aiAction}
+                setBusy={setAiAction}
+                onDirtyChange={setAiConnectionDirty}
+                onRetry={() => setAi({ status: "idle", config: null })}
+                onConfig={(result) => setAi(readyAi(result))}
+                autoEdit={connectionRepair === "focus"}
+                onAutoEdit={() => setConnectionRepair(wantsAi ? null : "open")}
+              />
+            )}
             {isOnce ? (
-              <small className="automation-hint">{t("schedule.command.hint")}</small>
+              <>
+                <small className="automation-hint">{t("schedule.command.hint")}</small>
+                {/* 붙여넣기로 치는 것은 예약뿐이다 — 규칙은 치지 않고 초안으로 알린다. */}
+                <small className="automation-hint">{t("automation.form.text.hint")}</small>
+              </>
             ) : (
               <label className="automation-check">
                 <input
@@ -874,15 +1231,13 @@ export function AutomationPage({ client, handoffController }: {
                 {t("automation.form.submit")}
               </label>
             )}
-            <small className="automation-hint">{t("automation.form.text.hint")}</small>
           </fieldset>
 
           {!isOnce && handoffController ? (
             <HandoffSection
               value={form.handoffChoice}
               sources={formSources}
-              reserved={editing ? Object.values(handoffRows).filter((row) =>
-                row.automation_rule_id === form.editingRuleId && row.status === "armed") : []}
+              ruleId={form.editingRuleId}
               blocked={handoffBlocked && t(handoffBlocked)}
               busy={busy}
               labelFor={labelFor}
@@ -891,6 +1246,9 @@ export function AutomationPage({ client, handoffController }: {
           ) : null}
 
           <p className="automation-safety-summary">{t("automation.form.safetySummary")}</p>
+          {agentSummary ? (
+            <p className="automation-safety-summary">{t(agentSummary)}</p>
+          ) : null}
           {wantsAi && !form.continuous && form.maxFires.trim() ? (
             <p className="automation-safety-summary">{t("automation.form.aiLimitSummary", { n: form.maxFires })}</p>
           ) : null}
@@ -948,6 +1306,7 @@ export function AutomationPage({ client, handoffController }: {
               </label>
               <input
                 id="automation-stop"
+                {...invalidProps("automation-stop")}
                 value={form.stopPhrase}
                 maxLength={AUTOMATION_LIMITS.PHRASE_MAX_BYTES}
                 placeholder={t("automation.form.stopPhrase.placeholder")}
@@ -959,6 +1318,7 @@ export function AutomationPage({ client, handoffController }: {
               </label>
               <input
                 id="automation-max"
+                {...invalidProps("automation-max")}
                 type="number"
                 min={1}
                 max={AUTOMATION_LIMITS.MAX_FIRES}
@@ -973,6 +1333,7 @@ export function AutomationPage({ client, handoffController }: {
               </label>
               <input
                 id="automation-stall"
+                {...invalidProps("automation-stall")}
                 type="number"
                 min={1}
                 max={AUTOMATION_LIMITS.MAX_STALL_LIMIT}
@@ -987,10 +1348,13 @@ export function AutomationPage({ client, handoffController }: {
               </label>
               <input
                 id="automation-end"
+                {...invalidProps("automation-end")}
                 type="datetime-local"
                 value={form.endAt}
+                aria-describedby="automation-end-picked"
                 onChange={(event) => update({ endAt: event.target.value })}
               />
+              <PickedTime id="automation-end-picked" value={form.endAt} />
               <div className="automation-presets" role="group" aria-label={t("automation.form.endAt")}>
                 {END_QUICK.map(([key, offset]) => (
                   <button
@@ -1014,30 +1378,6 @@ export function AutomationPage({ client, handoffController }: {
                 ) : null}
               </div>
               <small className="automation-hint">{t("automation.form.endAt.hint")}</small>
-              <label className="automation-check">
-                <input
-                  type="checkbox"
-                  checked={form.pauseOnUserInput}
-                  onChange={(event) => update({ pauseOnUserInput: event.target.checked })}
-                />
-                {t("automation.form.pauseOnInput")}
-              </label>
-              {form.pauseOnUserInput ? (
-                <div className="automation-resume-after">
-                  <label htmlFor="automation-resume-after">{t("automation.form.resumeAfterInput")}</label>
-                  <select
-                    id="automation-resume-after"
-                    value={form.resumeAfterInput}
-                    onChange={(event) => update({ resumeAfterInput: event.target.value })}
-                  >
-                    {resumeChoices(form.resumeAfterInput).map((ms) => (
-                      <option key={ms} value={String(ms)}>
-                        {ms === 0 ? t("automation.form.resumeAfterInput.never") : formatDuration(ms, t)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              ) : null}
             </fieldset>
             <p className="automation-always-on">{t("automation.form.alwaysOn")}</p>
             <div className="automation-field">
@@ -1046,11 +1386,19 @@ export function AutomationPage({ client, handoffController }: {
               </label>
               <input
                 id="automation-name"
+                {...invalidProps("automation-name")}
                 value={form.name}
                 maxLength={AUTOMATION_LIMITS.NAME_MAX_BYTES}
                 placeholder={t("automation.form.name.placeholder")}
+                aria-describedby={form.name ? "automation-name-bytes" : undefined}
                 onChange={(event) => update({ name: event.target.value })}
               />
+              {/* 한도는 바이트인데 칸은 글자로 80자까지 받는다 — 한글 27자부터는 만들기를 눌러야 알았다. 지금 크기를 보인다. */}
+              {form.name ? (
+                <small id="automation-name-bytes" className="automation-hint">
+                  {t("automation.form.name.bytes", { bytes: utf8ByteLength(form.name), max: AUTOMATION_LIMITS.NAME_MAX_BYTES })}
+                </small>
+              ) : null}
             </div>
               </div>
             </details>
@@ -1071,8 +1419,11 @@ export function AutomationPage({ client, handoffController }: {
           ) : null}
           {/* 폼 아래에 붙어 늘 보이는 만들기·저장 — 폼이 길어도 스크롤하지 않고 누른다. */}
           <div className="automation-form-actions">
+            {submitNotice && (
+              <small id="automation-submit-notice" className="automation-hint" role="status">{t(submitNotice)}</small>
+            )}
             {error ? (
-              <p className="automation-error" role="alert">
+              <p id="automation-form-error" className="automation-error" role="alert">
                 {error}
               </p>
             ) : null}
@@ -1084,10 +1435,10 @@ export function AutomationPage({ client, handoffController }: {
                 </button>
               ) : null}
               <button type="submit" className="primary"
-                disabled={busy || !client || unsupported || (wantsAi && ai.status !== "ready")
+                aria-describedby={submitNotice ? "automation-submit-notice" : undefined}
+                disabled={pendingKeys.size > 0 || !client || unsupported || connectionNotice !== null || (wantsAi && ai.status !== "ready")
                   || (onceOutcomes !== null && form.sessionIds.length === 0)}>
-                {onceOutcomes ? t("automation.once.retry")
-                  : editing ? t("automation.form.save") : t("automation.form.create")}
+                {t(submitLabel)}
               </button>
             </div>
           </div>
@@ -1121,8 +1472,39 @@ export function AutomationPage({ client, handoffController }: {
           ) : null}
           <div className="automation-side-heading">
             <h2>{t("automation.list.title")}</h2>
-            {!listUnknown ? <span>{t("automation.list.count", { n: rules.length })}</span> : null}
+            {activeCount >= 2 && (
+              <button
+                type="button"
+                title={t("automation.list.pauseAllHint", { n: activeCount })}
+                disabled={pendingKeys.size > 0 || !client}
+                onClick={() => void pauseAll()}
+              >
+                {t("automation.list.pauseAll", { n: activeCount })}
+              </button>
+            )}
+            {!listUnknown && (
+              <span aria-live="polite" aria-atomic="true">
+                {ruleSearch
+                  ? t("automation.list.searchCount", { matches: visibleRules.length, total: rules.length })
+                  : t("automation.list.count", { n: rules.length })}
+              </span>
+            )}
           </div>
+          {actionError?.key === PAUSE_ALL_KEY ? (
+            <p className="automation-error" role="alert">{actionError.message}</p>
+          ) : null}
+          {loaded && !unsupported && (
+            <AutomationSearchField
+              inputRef={ruleSearchRef}
+              label={t("automation.list.search")}
+              clearLabel={t("automation.list.clearSearch")}
+              query={ruleQuery}
+              onChange={query => {
+                setRuleQuery(query);
+                setConfirmDelete(null);
+              }}
+            />
+          )}
           {!loaded ? (
             // 불러오는 동안 "규칙이 없습니다"라고 하면 데몬이 늦게 일어나는 동안 규칙이 사라진
             // 것처럼 보인다. 다시 시도 중의 안내는 오류 줄 아래에 있다.
@@ -1134,15 +1516,19 @@ export function AutomationPage({ client, handoffController }: {
             null
           ) : rules.length === 0 ? (
             <p className="automation-empty">{t("automation.list.empty")}</p>
+          ) : visibleRules.length === 0 ? (
+            <p className="automation-empty">{t("automation.list.noMatches")}</p>
           ) : (
             <ul className="automation-rules">
-              {rules.map((rule) => (
+              {visibleRules.map((rule) => (
                 <RuleCard
+                  searchRef={ruleSearchRef}
                   leafBySession={leafBySession}
                   key={rule.rule_id}
                   rule={rule}
                   now={now}
                   editing={form.editingRuleId === rule.rule_id}
+                  current={rule.rule_id === contextRuleId}
                   confirmingDelete={confirmDelete === rule.rule_id}
                   canResume={
                     // 끝낼 시각이 지났으면 데몬이 다시 돌리지 않는다 — 편집으로 시각을 고친다.
@@ -1154,13 +1540,12 @@ export function AutomationPage({ client, handoffController }: {
                         && (rule.spec.target.kind === "all"
                           || rule.spec.target.session_ids.some((id) => live.some((l) => l.sessionId === id)))))
                   }
-                  // 끝나지도, 사람이 넘겨받아 멈추지도 않은 터미널이 하나라도 있어야 보낼 곳이 있다.
-                  canFireNow={rule.targets.some((target) => target.phase !== "done" && target.phase !== "paused")}
-                  busy={busy}
+                  canFireNow={rule.targets.some(canFireTargetNow)}
+                  busy={busy || pendingKeys.has(PAUSE_ALL_KEY) || pendingKeys.has(ruleErrorKey(rule.rule_id))}
                   error={actionError?.key === ruleErrorKey(rule.rule_id) ? actionError.message : null}
                   labelFor={labelFor}
-                  onPause={() => void run(ruleErrorKey(rule.rule_id), (c) => c.automationUpdate({ rule_id: rule.rule_id, action: "pause" }))}
-                  onResume={() => void run(ruleErrorKey(rule.rule_id), (c) => c.automationUpdate({ rule_id: rule.rule_id, action: "resume" }))}
+                  onPause={() => void runRuleAction(rule.rule_id, "pause")}
+                  onResume={() => void runRuleAction(rule.rule_id, "resume")}
                   onQuickHandoff={handoffController && rule.status === "active" && rule.spec.writer ? () =>
                     void run(ruleErrorKey(rule.rule_id), async () => {
                       const sources = handoffSources.filter(source => rule.targets.some(target =>
@@ -1170,14 +1555,10 @@ export function AutomationPage({ client, handoffController }: {
                       if (!plan.length) throw new Error(t("automation.handoff.alreadyReserved"));
                       flashToast(await armHandoffs(handoffController, plan, rule.rule_id, labelFor));
                     }) : undefined}
-                  onFireNow={() =>
-                    void run(ruleErrorKey(rule.rule_id), async (c) => {
-                      await c.automationUpdate({ rule_id: rule.rule_id, action: "fire_now" });
-                      flashToast(t("automation.toast.fireNow"));
-                    })
-                  }
-                  onOpenForm={busy ? undefined : (mode) => openRuleForm(rule, mode)}
-                  onFixConnection={busy ? undefined : () => openRuleForm(rule, "edit", true)}
+                  onFireNow={() => void runRuleAction(rule.rule_id, "fire_now")}
+                  onRegenerate={regenerateDraft}
+                  onOpenForm={busy || pendingKeys.has(ruleErrorKey(rule.rule_id)) ? undefined : (mode) => openRuleForm(rule, mode)}
+                  onFixConnection={busy || pendingKeys.has(ruleErrorKey(rule.rule_id)) ? undefined : () => openRuleForm(rule, "edit", true)}
                   onDelete={() => onDelete(rule)}
                 />
               ))}
@@ -1185,15 +1566,26 @@ export function AutomationPage({ client, handoffController }: {
           )}
 
           <h2>{t("automation.once.title")}</h2>
-          {oncePending.length === 0 ? <p className="automation-empty">{t("automation.once.empty")}</p> : null}
-          {oncePending.length > 0 || onceDone.length > 0 ? (
+          {!client || scheduleLoadError ? (
+            <p className="automation-error" role="alert">
+              {t("schedule.error.list")}{" "}
+              {client && <button type="button" onClick={() => void useScheduleStore.getState().refresh(client)}>
+                {t("schedule.list.retry")}
+              </button>}
+            </p>
+          ) : scheduleListLoading ? (
+            <p className="automation-hint" role="status">{t("automation.once.loading")}</p>
+          ) : oncePending.length === 0 ? (
+            <p className="automation-empty">{t("automation.once.empty")}</p>
+          ) : null}
+          {oncePending.length > 0 || onceDone.length > 0 || actionError?.key.startsWith("once:") ? (
             <ul className="automation-once">
               {[...oncePending, ...onceDone].map((item) => (
                 <OnceRow
                   key={item.schedule_id}
                   item={item}
                   now={now}
-                  busy={busy}
+                  busy={busy || pendingKeys.has(onceErrorKey(item.schedule_id))}
                   label={labelFor(item.session_id)}
                   onCancel={item.status === "pending" ? () => cancelOnce(item.schedule_id) : null}
                 />
@@ -1238,13 +1630,13 @@ export function AutomationPage({ client, handoffController }: {
                   </p>
                 ) : (
                   <ul className="automation-history">
-                    {shownHistory.slice(0, HISTORY_LIMIT).map((entry, index) => (
+                    {shownHistory.map(({ entry, key }) => (
                       <HistoryRow
-                        key={`${entry.rule_id}:${entry.change}:${entry.session_id ?? "-"}:${entry.at_ms}:${index}`}
+                        key={key}
                         entry={entry}
                         rule={rulesById.get(entry.rule_id) ?? null}
                         live={entry.session_id != null && live.some((terminal) => terminal.sessionId === entry.session_id)}
-                        onEditRule={busy ? undefined : (target) => openRuleForm(target, "edit")}
+                        onEditRule={busy || pendingKeys.has(ruleErrorKey(entry.rule_id)) ? undefined : (target) => openRuleForm(target, "edit")}
                         labelFor={labelFor}
                       />
                     ))}
@@ -1266,6 +1658,9 @@ export function AutomationPage({ client, handoffController }: {
 function AiConnectionPanel(props: {
   client: AutomationPageClient | null;
   state: AiConnectionState;
+  busy: AiConnectionAction;
+  setBusy: (action: AiConnectionAction) => void;
+  onDirtyChange: (dirty: boolean) => void;
   onRetry: () => void;
   onConfig: (result: AutomationAiConfigResult) => void;
   /** 멈춘 규칙 카드의 "AI 연결"로 왔다 — 저장된 연결을 읽은 뒤 고치는 칸을 펼치고 키 칸에 초점을 둔다. */
@@ -1273,21 +1668,33 @@ function AiConnectionPanel(props: {
   onAutoEdit?: () => void;
 }): JSX.Element {
   const { t } = useI18n();
-  const { client, state } = props;
+  const { client, state, busy, setBusy, onDirtyChange } = props;
   const config = state.status === "ready" ? state.config : null;
   const [editing, setEditing] = useState(false);
   const [baseUrl, setBaseUrl] = useState("");
-  const [model, setModel] = useState("");
+  const [{ value: model, manual: manualModel }, setModelField] = useState({ value: "", manual: false });
   const [apiKey, setApiKey] = useState("");
   const [dropKey, setDropKey] = useState(false);
-  const [busy, setBusy] = useState<"save" | "test" | "clear" | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [invalidSave, setInvalidSave] = useState<{ problem: string } | null>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const errorId = useId();
   /** "AI 연결" 단추가 초점을 둘 주소·키 칸. */
   const urlFieldRef = useRef<HTMLInputElement>(null);
   const keyFieldRef = useRef<HTMLInputElement>(null);
   const [models, setModels] = useState<ModelListState>({ status: "idle" });
-  const [manualModel, setManualModel] = useState(false);
+  const focusAfterModelSwitch = useRef(false);
+  const focusModelField = useCallback((field: HTMLInputElement | HTMLSelectElement | null) => {
+    if (field && focusAfterModelSwitch.current) {
+      focusAfterModelSwitch.current = false;
+      field.focus();
+    }
+  }, []);
+  const switchModelField = (manual: boolean) => {
+    focusAfterModelSwitch.current = true;
+    setModelField(current => ({ ...current, manual }));
+  };
   /** 마지막으로 부른 (주소·키) — 같은 값으로 다시 부르지 않고, 늦게 온 옛 답은 버린다. */
   const modelsAsked = useRef<string | null>(null);
   const modelsRequest = useRef(0);
@@ -1304,6 +1711,30 @@ function AiConnectionPanel(props: {
     !drop && key.trim() !== "" && keyOrigin !== null && urlOrigin(url) !== keyOrigin;
   const keyHeld = keyBelongsElsewhere(baseUrl, apiKey, dropKey);
   const showForm = state.status === "ready" && (editing || config === null);
+  const params = {
+    base_url: baseUrl.trim(),
+    model: model.trim(),
+    // 비우면 저장된 키를 그대로 둔다. 지우기를 고르면 키 없이(로컬 서버).
+    api_key: dropKey ? "" : apiKey.trim() || null,
+  };
+  const fieldProblem = invalidSave && aiConnectionError(params) === invalidSave.problem ? invalidSave.problem : null;
+  const validationProps = (field: "url" | "model" | "key") =>
+    fieldProblem === `automation.ai.error.${field}` ? { "aria-invalid": true, "aria-describedby": errorId } : {};
+  useEffect(() => {
+    if (!invalidSave) return;
+    if (fieldProblem) {
+      panelRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+    } else {
+      setInvalidSave(null);
+    }
+  }, [invalidSave, fieldProblem]);
+  const dirty = editing && config !== null && (
+    baseUrl.trim() !== config.base_url || model.trim() !== config.model || apiKey.trim() !== "" || dropKey
+  );
+  useEffect(() => {
+    onDirtyChange(dirty);
+    return () => onDirtyChange(false);
+  }, [dirty, onDirtyChange]);
 
   /** 모델 목록을 처음 상태로 — 늦게 오는 답도 버린다. */
   const resetModels = () => {
@@ -1311,7 +1742,7 @@ function AiConnectionPanel(props: {
     modelsAsked.current = null;
     modelsBase.current = null;
     setModels({ status: "idle" });
-    setManualModel(false);
+    setModelField(current => current.manual ? { ...current, manual: false } : current);
   };
 
   /** 주소 전체가 목록의 범위다: 같은 서버의 다른 경로도 별도 API일 수 있다. */
@@ -1351,8 +1782,11 @@ function AiConnectionPanel(props: {
       if (modelsRequest.current !== request) return;
       if (result.ok && result.models.length > 0) {
         setModels({ status: "ok", list: result.models });
-        setManualModel(false);
-        setModel((current) => (current.trim() === "" && result.models.length === 1 ? result.models[0] : current));
+        // 한 모델만 있으면 기본값으로 고른다. 이미 직접 입력 중이면 빈 칸도 그대로 둔다.
+        if (result.models.length === 1) {
+          setModelField(current => !current.manual && current.value.trim() === ""
+            ? { value: result.models[0], manual: false } : current);
+        }
       } else {
         setModels({ status: "fail", message: resultFailureText(result.message, t) });
       }
@@ -1368,15 +1802,21 @@ function AiConnectionPanel(props: {
     return () => clearTimeout(timer);
   }, [confirmClear]);
 
-  const startEdit = () => {
-    setBaseUrl(config?.base_url ?? "");
-    setModel(config?.model ?? "");
+  const resetConnectionDraft = (saved: AutomationAiConfig | null) => {
+    resetModels();
+    setBaseUrl(saved?.base_url ?? "");
+    setModelField({ value: saved?.model ?? "", manual: false });
     setApiKey("");
     setDropKey(false);
-    setNote(null);
-    setEditing(true);
-    resetModels();
     setKeyOrigin(null);
+    setInvalidSave(null);
+    setNote(null);
+    setConfirmClear(false);
+    setEditing(saved !== null);
+  };
+
+  const startEdit = () => {
+    resetConnectionDraft(config);
     // 저장된 주소(와 키)로 바로 목록을 불러 둔다.
     if (config) void loadModels(config.base_url, "", false);
   };
@@ -1416,16 +1856,10 @@ function AiConnectionPanel(props: {
 
   const save = async () => {
     if (!client || busy || keyHeld) return;
-    const key = apiKey.trim();
-    const params = {
-      base_url: baseUrl.trim(),
-      model: model.trim(),
-      // 비우면 저장된 키를 그대로 둔다. 지우기를 고르면 키 없이(로컬 서버).
-      api_key: dropKey ? "" : key !== "" ? key : null,
-    };
     const problem = aiConnectionError(params);
     if (problem) {
-      setNote({ ok: false, text: t(problem) });
+      setNote(null);
+      setInvalidSave({ problem });
       return;
     }
     if (params.api_key) setKeyOrigin(urlOrigin(params.base_url));
@@ -1434,8 +1868,7 @@ function AiConnectionPanel(props: {
     try {
       const result = await client.automationAiSet(params);
       props.onConfig(result);
-      setEditing(false);
-      setApiKey("");
+      resetConnectionDraft(null);
     } catch (err) {
       setNote({ ok: false, text: keyStoreErrorText(err, "save", t) });
       setBusy(null);
@@ -1456,7 +1889,7 @@ function AiConnectionPanel(props: {
     setNote(null);
     try {
       props.onConfig(await client.automationAiClear());
-      setEditing(false);
+      resetConnectionDraft(null);
     } catch (err) {
       setNote({ ok: false, text: keyStoreErrorText(err, "clear", t) });
     } finally {
@@ -1466,6 +1899,7 @@ function AiConnectionPanel(props: {
 
   return (
     <div
+      ref={panelRef}
       className="automation-ai"
       role="group"
       aria-label={t("automation.ai.title")}
@@ -1515,6 +1949,7 @@ function AiConnectionPanel(props: {
               <input
                 id="automation-ai-url"
                 ref={urlFieldRef}
+                {...validationProps("url")}
                 value={baseUrl}
                 maxLength={AUTOMATION_LIMITS.AI_URL_MAX_BYTES}
                 placeholder={t("automation.ai.url.placeholder")}
@@ -1545,6 +1980,7 @@ function AiConnectionPanel(props: {
               <input
                 id="automation-ai-key"
                 ref={keyFieldRef}
+                {...validationProps("key")}
                 type="password"
                 value={apiKey}
                 maxLength={AUTOMATION_LIMITS.AI_KEY_MAX_BYTES}
@@ -1596,13 +2032,15 @@ function AiConnectionPanel(props: {
           {models.status === "ok" && !manualModel ? (
             <select
               id="automation-ai-model"
+              ref={focusModelField}
+              {...validationProps("model")}
               value={model.trim() === "" ? "" : model}
               onChange={(event) => {
                 if (event.target.value === MANUAL_MODEL) {
-                  setManualModel(true);
+                  switchModelField(true);
                   return;
                 }
-                setModel(event.target.value);
+                setModelField({ value: event.target.value, manual: false });
               }}
             >
               <option value="" disabled>
@@ -1621,16 +2059,19 @@ function AiConnectionPanel(props: {
           ) : (
             <input
               id="automation-ai-model"
+              ref={focusModelField}
+              {...validationProps("model")}
               value={model}
               maxLength={AUTOMATION_LIMITS.AI_MODEL_MAX_BYTES}
               placeholder={t("automation.ai.model.placeholder")}
               spellCheck={false}
               autoComplete="off"
-              onChange={(event) => setModel(event.target.value)}
+              onFocus={() => setModelField(current => current.manual ? current : { ...current, manual: true })}
+              onChange={(event) => setModelField({ value: event.target.value, manual: true })}
             />
           )}
           {models.status === "ok" && manualModel ? (
-            <button type="button" className="automation-link" onClick={() => setManualModel(false)}>
+            <button type="button" className="automation-link" onClick={() => switchModelField(false)}>
               {t("automation.ai.models.fromList")}
             </button>
           ) : null}
@@ -1647,7 +2088,7 @@ function AiConnectionPanel(props: {
           <small className="automation-hint">{t("automation.ai.privacy")}</small>
           <div className="automation-ai-actions">
             {config !== null ? (
-              <button type="button" disabled={busy !== null} onClick={() => setEditing(false)}>
+              <button type="button" disabled={busy !== null} onClick={() => resetConnectionDraft(null)}>
                 {t("automation.form.cancel")}
               </button>
             ) : null}
@@ -1676,6 +2117,7 @@ function AiConnectionPanel(props: {
         </div>
       ) : null}
       {busy === "test" && showForm ? <small className="automation-hint">{t("automation.ai.testing")}</small> : null}
+      {fieldProblem ? <p id={errorId} className="automation-ai-note fail" role="alert">{t(fieldProblem)}</p> : null}
       {note ? (
         <p className={note.ok ? "automation-ai-note ok" : "automation-ai-note fail"} role={note.ok ? "status" : "alert"}>
           {note.text}
@@ -1692,12 +2134,14 @@ function DurationInput(props: {
   unit: DurationUnit;
   onValue: (value: string) => void;
   onUnit: (unit: DurationUnit) => void;
+  inputProps?: InputHTMLAttributes<HTMLInputElement>;
 }): JSX.Element {
   const { t } = useI18n();
   return (
     <div className="automation-duration">
       <label htmlFor={props.id}>{props.label}</label>
       <input
+        {...props.inputProps}
         id={props.id}
         type="number"
         min={1}
@@ -1719,6 +2163,44 @@ function DurationInput(props: {
   );
 }
 
+function AutomationSearchField(props: {
+  inputRef?: RefObject<HTMLInputElement>;
+  label: string;
+  clearLabel: string;
+  query: string;
+  onChange: (query: string) => void;
+}): JSX.Element {
+  const localRef = useRef<HTMLInputElement>(null);
+  const searchRef = props.inputRef ?? localRef;
+  const clear = () => {
+    props.onChange("");
+    searchRef.current?.focus();
+  };
+  return (
+    <div className="automation-search" onKeyDown={event => {
+      if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+      if (event.key === "Enter" && event.target === searchRef.current) event.preventDefault();
+      if (event.key === "Escape" && props.query !== "") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) clear();
+      }
+    }}>
+      <input
+        type="search"
+        ref={searchRef}
+        value={props.query}
+        aria-label={props.label}
+        placeholder={props.label}
+        onChange={event => props.onChange(event.target.value)}
+      />
+      {props.query !== "" && (
+        <button type="button" onClick={clear}>{props.clearLabel}</button>
+      )}
+    </div>
+  );
+}
+
 function TerminalPicker(props: {
   live: readonly LiveTerminal[];
   selected: readonly string[];
@@ -1728,7 +2210,6 @@ function TerminalPicker(props: {
   onChange: (sessionIds: string[]) => void;
 }): JSX.Element {
   const { t } = useI18n();
-  const searchRef = useRef<HTMLInputElement>(null);
   const query = props.query.trim().toLowerCase();
   const visible = useMemo(() => {
     if (!query) return props.live;
@@ -1741,6 +2222,7 @@ function TerminalPicker(props: {
     });
   }, [query, props.live, props.homeDir]);
   const groups = useMemo(() => groupByTab(visible), [visible]);
+  const labels = useMemo(() => terminalLabels(props.live), [props.live]);
   const selected = useMemo(() => new Set(props.selected), [props.selected]);
   const hiddenSelected = useMemo(() => {
     if (!query) return 0;
@@ -1758,31 +2240,12 @@ function TerminalPicker(props: {
   return (
     <>
       {(props.live.length > 1 || props.query !== "") && (
-        <div className="automation-picker-search">
-          <input
-            type="search"
-            ref={searchRef}
-            value={props.query}
-            aria-label={t("automation.form.target.search")}
-            placeholder={t("automation.form.target.search")}
-            onChange={event => props.onQueryChange(event.target.value)}
-            onKeyDown={event => {
-              if (event.nativeEvent.isComposing) return;
-              if (event.key === "Enter") event.preventDefault();
-              if (event.key === "Escape" && props.query !== "") {
-                event.preventDefault();
-                event.stopPropagation();
-                props.onQueryChange("");
-              }
-            }}
-          />
-          {props.query !== "" && (
-            <button type="button" onClick={() => {
-              props.onQueryChange("");
-              searchRef.current?.focus();
-            }}>{t("automation.form.target.clearSearch")}</button>
-          )}
-        </div>
+        <AutomationSearchField
+          label={t("automation.form.target.search")}
+          clearLabel={t("automation.form.target.clearSearch")}
+          query={props.query}
+          onChange={props.onQueryChange}
+        />
       )}
       {query && (
         <small className="automation-hint" role="status">
@@ -1799,6 +2262,7 @@ function TerminalPicker(props: {
                 {group.items.length > 1 && (
                   <button
                     type="button"
+                    aria-label={`${t(query ? "automation.form.target.selectMatches" : "automation.form.target.selectTab")} · ${group.tabName}`}
                     onClick={() => {
                       const ids = group.items.map((item) => item.sessionId);
                       props.onChange([...new Set([...props.selected, ...ids])]);
@@ -1812,6 +2276,7 @@ function TerminalPicker(props: {
                 <label key={item.leafId} className="automation-picker-item">
                   <input
                     type="checkbox"
+                    aria-label={labels.get(item.sessionId) ?? item.title}
                     checked={selected.has(item.sessionId)}
                     onChange={(event) => toggle(item.sessionId, event.target.checked)}
                   />
@@ -1841,11 +2306,10 @@ function handoffName(provider: string): string {
  * 4. 한도 전환 — 규칙의 AI 터미널이 한도에 걸리면 다른 CLI가 목표와 최근 기록을 받아 한 번 이어간다.
  * 고르는 것은 이 규칙의 예약이고, 모델·추론 강도는 모든 전환이 같이 쓰는 기본값이다.
  */
-function HandoffSection({ value, sources, reserved, blocked, busy, labelFor, onChange }: {
+function HandoffSection({ value, sources, ruleId, blocked, busy, labelFor, onChange }: {
   value: AutomationFormState["handoffChoice"];
   sources: HandoffSource[];
-  /** 고치는 규칙에 이미 걸린 예약. */
-  reserved: readonly HandoffRule[];
+  ruleId: string | null;
   /** 고를 수 없는 까닭(AI가 쓰지 않는 규칙·멈춘 규칙). */
   blocked: string | null;
   busy: boolean;
@@ -1857,6 +2321,14 @@ function HandoffSection({ value, sources, reserved, blocked, busy, labelFor, onC
   const [opened, setOpened] = useState(Boolean(value));
   const switchAt = usePreferences(s => s.handoffSwitchPercent);
   const setSwitchAt = usePreferences(s => s.setHandoffSwitchPercent);
+  const handoffRows = useHandoffRules(s => s.rules);
+  const { reserved, pending, conflict } = useMemo(() => {
+    const rows = Object.values(handoffRows);
+    return {
+      reserved: rows.filter(row => ruleId !== null && row.automation_rule_id === ruleId && row.status === "armed"),
+      ...handoffAvailability(sources, rows, ruleId),
+    };
+  }, [sources, handoffRows, ruleId]);
   // The list is a preview. Saving rechecks availability before creating the rule.
   useEffect(() => {
     if (!opened) return;
@@ -1865,12 +2337,18 @@ function HandoffSection({ value, sources, reserved, blocked, busy, labelFor, onC
       .catch(() => { if (active) setChoices(null); });
     return () => { active = false; };
   }, [opened]);
-  const preview = new Set<string>();
-  if (value && choices) {
-    for (const source of sources) {
-      const target = chooseHandoff(choices, source, value);
-      preview.add(`${agentDisplayName(source.agent)} → ${target ? handoffName(target.provider) : t("automation.handoff.noneAvailable")}`);
+  function preview(choice: Exclude<typeof value, "">): string {
+    if (!sources.length) return t("automation.handoff.noSources");
+    if (conflict) return t("automation.handoff.conflict", { terminal: labelFor(conflict.sessionId) });
+    if (!pending.length) return t("automation.handoff.alreadyReserved");
+    const routes = new Set<string>();
+    if (choices) {
+      for (const source of pending) {
+        const target = chooseHandoff(choices, source, choice);
+        routes.add(`${agentDisplayName(source.agent)} → ${target ? handoffName(target.provider) : t("automation.handoff.noneAvailable")}`);
+      }
     }
+    return [t("automation.handoff.scope"), ...routes].join(" · ");
   }
   return (
     <fieldset className="automation-field automation-basic-field">
@@ -1886,7 +2364,7 @@ function HandoffSection({ value, sources, reserved, blocked, busy, labelFor, onC
       </select>
       {blocked ? <small className="automation-hint">{blocked}</small>
         : value ? <small className="automation-hint" role="status">
-          {sources.length ? [t("automation.handoff.scope"), ...preview].join(" · ") : t("automation.handoff.noSources")}
+          {preview(value)}
         </small> : null}
       {reserved.length ? <small className="automation-hint">
         {t("automation.handoff.current", {
@@ -1903,10 +2381,13 @@ function HandoffSection({ value, sources, reserved, blocked, busy, labelFor, onC
 }
 
 function RuleCard(props: {
+  searchRef: RefObject<HTMLInputElement>;
   leafBySession: ReadonlyMap<string, string>;
   rule: AutomationRule;
   now: number;
   editing: boolean;
+  /** 화면을 연 터미널을 보는 규칙 — 표시하고 처음 한 번 보이는 곳으로 스크롤한다. */
+  current: boolean;
   confirmingDelete: boolean;
   canResume: boolean;
   canFireNow: boolean;
@@ -1918,15 +2399,28 @@ function RuleCard(props: {
   onPause: () => void;
   onResume: () => void;
   onFireNow: () => void;
+  onRegenerate: (ruleId: string, sessionId: string) => void;
   onQuickHandoff?: () => void;
   onOpenForm?: (mode: "edit" | "copy") => void;
   /** AI가 키·요청을 받지 않아 멈춘 규칙 — 연결을 고치는 칸으로 바로 간다. */
   onFixConnection?: () => void;
   onDelete: () => void;
 }): JSX.Element {
-  const { t } = useI18n();
-  const { rule } = props;
+  const { t, language } = useI18n();
+  const { rule, searchRef } = props;
+  const cardRef = useRef<HTMLLIElement | null>(null);
+  // React가 카드를 떼기 전에 확인해야 그 안에 있던 초점을 찾을 수 있다.
+  const attachCard = useCallback((node: HTMLLIElement | null) => {
+    if (node === null && cardRef.current?.contains(document.activeElement)) searchRef.current?.focus();
+    cardRef.current = node;
+  }, [searchRef]);
+  useEffect(() => {
+    if (props.current) cardRef.current?.scrollIntoView({ block: "nearest" });
+  }, [props.current]);
   const spec = rule.spec;
+  const title = ruleTitle(spec, t);
+  const actionLabel = (action: string) => `${action} · ${title}`;
+  const [resultsOpen, setResultsOpen] = useState(false);
   const target =
     spec.target.kind === "all"
       ? t("automation.list.targetsAll")
@@ -1949,26 +2443,49 @@ function RuleCard(props: {
     spec.writer?.continuous ? t("automation.form.continuous") : null,
     !spec.writer?.continuous && spec.max_fires != null ? t("automation.list.maxFires", { n: spec.max_fires }) : null,
     spec.stall_limit != null ? t("automation.list.stallLimit", { n: spec.stall_limit }) : null,
-    spec.end_at_ms != null ? t("automation.list.endAt", { time: endTimeText(spec.end_at_ms, props.now) }) : null,
+    spec.end_at_ms != null ? t("automation.list.endAt", { time: endTimeText(spec.end_at_ms, props.now, language) }) : null,
   ].filter((part): part is string => part !== null);
   // AI API가 키·요청을 받지 않아 멈춘 터미널 — 연결을 고치면(저장하면) 저절로 다시 돈다. 끝난 규칙은
   // 연결을 고쳐도 다시 돌지 않으므로(편집으로 다시 만들어야 한다) 단추를 내지 않는다.
   const aiConnectionBlocked = rule.status !== "ended" && rule.targets.some(
     (state) => aiConnectionPauseReason(state) !== null,
   );
+  const targetList = rule.targets.length > 0 && (rule.status !== "ended" || resultsOpen) ? (
+    <ul className="automation-targets">
+      {rule.targets.map((state) => (
+        <TargetRow
+          key={state.session_id}
+          state={state}
+          now={rule.status === "active" && state.phase === "watching" && state.next_fire_at_ms != null ? props.now : 0}
+          ruleStatus={rule.status}
+          leafId={props.leafBySession.get(state.session_id)}
+          handoffRuleId={spec.writer && rule.status === "active" && state.phase !== "done" ? rule.rule_id : undefined}
+          steps={spec.steps?.length ?? null}
+          label={props.labelFor(state.session_id)}
+          ruleId={rule.rule_id}
+          busy={props.busy}
+          onRegenerate={spec.writer && rule.status === "active" ? props.onRegenerate : undefined}
+        />
+      ))}
+    </ul>
+  ) : null;
   return (
-    <li className={`automation-rule status-${rule.status}${props.editing ? " editing" : ""}`}>
+    <li
+      ref={attachCard}
+      className={`automation-rule status-${rule.status}${props.editing ? " editing" : ""}${props.current ? " current" : ""}`}
+      aria-current={props.current || undefined}
+    >
       <div className="automation-rule-head">
         <span className={`automation-status status-${rule.status}`}>{t(`automation.status.${rule.status}`)}</span>
-        <strong className="automation-rule-title" title={ruleTitle(spec, t)}>
-          {ruleTitle(spec, t)}
+        <strong className="automation-rule-title" title={title}>
+          {title}
         </strong>
         <div className="automation-rule-actions">
-          {props.onQuickHandoff && <button type="button" disabled={props.busy} onClick={props.onQuickHandoff}>
+          {props.onQuickHandoff && <button type="button" disabled={props.busy} onClick={props.onQuickHandoff} aria-label={actionLabel(t("automation.handoff.quick"))}>
             {t("automation.handoff.quick")}
           </button>}
           {aiConnectionBlocked && props.onFixConnection ? (
-            <button type="button" title={t("automation.list.fixConnectionHint")} onClick={props.onFixConnection}>
+            <button type="button" title={t("automation.list.fixConnectionHint")} onClick={props.onFixConnection} aria-label={actionLabel(t("automation.list.fixConnection"))}>
               {t("automation.list.fixConnection")}
             </button>
           ) : null}
@@ -1978,28 +2495,29 @@ function RuleCard(props: {
               disabled={props.busy || !props.canFireNow}
               title={t("automation.list.fireNowHint")}
               onClick={props.onFireNow}
+              aria-label={actionLabel(t("automation.list.fireNow"))}
             >
               {t("automation.list.fireNow")}
             </button>
           ) : null}
           {rule.status === "active" && props.canResume ? (
-            <button type="button" title={t("automation.list.resumePausedHint")} disabled={props.busy} onClick={props.onResume}>
+            <button type="button" title={t("automation.list.resumePausedHint")} disabled={props.busy} onClick={props.onResume} aria-label={actionLabel(t("automation.list.resume"))}>
               {t("automation.list.resume")}
             </button>
           ) : null}
           {rule.status === "active" ? (
-            <button type="button" disabled={props.busy} onClick={props.onPause}>
+            <button type="button" disabled={props.busy} onClick={props.onPause} aria-label={actionLabel(t("automation.list.pause"))}>
               {t("automation.list.pause")}
             </button>
           ) : props.canResume ? (
-            <button type="button" disabled={props.busy} onClick={props.onResume}>
+            <button type="button" disabled={props.busy} onClick={props.onResume} aria-label={actionLabel(t("automation.list.resume"))}>
               {t("automation.list.resume")}
             </button>
           ) : null}
-          <button type="button" onClick={() => props.onOpenForm?.("edit")} disabled={!props.onOpenForm}>
+          <button type="button" onClick={() => props.onOpenForm?.("edit")} disabled={!props.onOpenForm} aria-label={actionLabel(t("automation.list.edit"))}>
             {t("automation.list.edit")}
           </button>
-          <button type="button" onClick={() => props.onOpenForm?.("copy")} disabled={!props.onOpenForm}>
+          <button type="button" onClick={() => props.onOpenForm?.("copy")} disabled={!props.onOpenForm} aria-label={actionLabel(t("automation.list.copy"))}>
             {t("automation.list.copy")}
           </button>
           <button
@@ -2007,6 +2525,7 @@ function RuleCard(props: {
             className={props.confirmingDelete ? "danger" : undefined}
             disabled={props.busy}
             onClick={props.onDelete}
+            aria-label={actionLabel(props.confirmingDelete ? t("automation.list.deleteConfirm") : t("automation.list.delete"))}
           >
             {props.confirmingDelete ? t("automation.list.deleteConfirm") : t("automation.list.delete")}
           </button>
@@ -2037,136 +2556,260 @@ function RuleCard(props: {
         )}
       </div>
       {rule.status === "ended" ? (
-        <div className="automation-rule-ended">{automationReasonText(rule.ended_reason, t) ?? ""}</div>
-      ) : rule.targets.length === 0 ? (
+        <>
+          <div className="automation-rule-ended">{automationReasonText(rule.ended_reason, t) ?? ""}</div>
+          {rule.targets.length > 0 && (
+            <details
+              className="automation-target-results"
+              open={resultsOpen}
+              onToggle={(event) => setResultsOpen(event.currentTarget.open)}
+            >
+              <summary>{t("automation.list.targetResults", { n: rule.targets.length })}</summary>
+              {targetList}
+            </details>
+          )}
+        </>
+      ) : targetList ?? (
         <div className="automation-empty">{t("automation.list.noTargets")}</div>
-      ) : (
-        <ul className="automation-targets">
-          {rule.targets.map((state) => (
-            <TargetRow
-              key={state.session_id}
-              state={state}
-              now={props.now}
-              paused={rule.status === "paused"}
-              leafId={props.leafBySession.get(state.session_id)}
-              handoffRuleId={spec.writer && rule.status === "active" && state.phase !== "done" ? rule.rule_id : undefined}
-              steps={spec.steps?.length ?? null}
-              label={props.labelFor(state.session_id)}
-            />
-          ))}
-        </ul>
       )}
     </li>
   );
 }
 
+type StepNotice = { action: "added" | "moved" | "removed" | "cleared"; params?: Record<string, number> };
+type StepEdit = (steps: string[]) => string[];
+type StepDirection = "up" | "down";
+
 /** 차례대로 보낼 단계 목록: 번호·고치기·순서 바꾸기·빼기·더하기. */
-function StepsEditor(props: { steps: readonly string[]; onChange: (steps: string[]) => void }): JSX.Element {
+const StepsEditor = memo(function StepsEditor(props: { steps: readonly string[]; onChange: (edit: StepEdit) => void }): JSX.Element {
   const { t } = useI18n();
   const { steps, onChange } = props;
-  const set = (index: number, value: string) => onChange(steps.map((step, i) => (i === index ? value : step)));
-  const move = (index: number, delta: number) => {
-    const target = index + delta;
-    if (target < 0 || target >= steps.length) return;
-    const next = [...steps];
-    [next[index], next[target]] = [next[target], next[index]];
-    onChange(next);
-  };
-  const remove = (index: number) => onChange(steps.length > 1 ? steps.filter((_, i) => i !== index) : [""]);
+  const listRef = useRef<HTMLOListElement>(null);
+  const [notice, setNotice] = useState<(StepNotice & { sequence: number }) | null>(null);
+  const limitHintId = useId();
+  const count = steps.length;
+  const atLimit = count >= AUTOMATION_LIMITS.MAX_STEPS;
+  const pendingFocus = useRef<{ index: number; direction?: StepDirection } | null>(null);
+  useEffect(() => {
+    const target = pendingFocus.current;
+    if (!target) return;
+    pendingFocus.current = null;
+    const row = listRef.current?.children[target.index];
+    const moveButton = target.direction
+      ? row?.querySelector<HTMLButtonElement>(`button[data-move="${target.direction}"]`)
+      : null;
+    if (moveButton && !moveButton.disabled) moveButton.focus();
+    else row?.querySelector("textarea")?.focus();
+  }, [steps]);
+
+  const changeSteps = useCallback((edit: StepEdit, index: number, change: StepNotice, direction?: StepDirection) => {
+    pendingFocus.current = { index, direction };
+    setNotice(previous => ({ ...change, sequence: (previous?.sequence ?? 0) + 1 }));
+    onChange(edit);
+  }, [onChange]);
+  const editText = useCallback((index: number, value: string) => {
+    onChange(current => current.map((step, i) => i === index ? value : step));
+  }, [onChange]);
+  const move = useCallback((index: number, direction: StepDirection) => {
+    const target = index + (direction === "up" ? -1 : 1);
+    changeSteps(current => {
+      if (target < 0 || target >= current.length) return current;
+      const next = [...current];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    }, target, { action: "moved", params: { from: index + 1, to: target + 1 } }, direction);
+  }, [changeSteps]);
+  const remove = useCallback((index: number, last: boolean) => {
+    if (last && index === 0) {
+      changeSteps(() => [""], 0, { action: "cleared" });
+      return;
+    }
+    const focusIndex = last ? index - 1 : index;
+    changeSteps(current => current.filter((_, i) => i !== index), focusIndex, {
+      action: "removed", params: { n: index + 1, position: focusIndex + 1 },
+    });
+  }, [changeSteps]);
   return (
     <div className="automation-steps">
-      <ol aria-label={t("automation.form.steps")}>
+      <ol ref={listRef} aria-label={t("automation.form.steps")}>
         {steps.map((step, index) => (
-          <li key={index} className="automation-step">
-            <span className="automation-step-number" aria-hidden="true">
-              {index + 1}
-            </span>
-            <textarea
-              rows={2}
-              value={step}
-              aria-label={t("automation.form.step", { n: index + 1 })}
-              placeholder={index === 0 ? t("automation.form.step.placeholder") : undefined}
-              onChange={(event) => set(index, event.target.value)}
-            />
-            <span className="automation-step-actions">
-              <button
-                type="button"
-                aria-label={t("automation.form.step.up", { n: index + 1 })}
-                title={t("automation.form.step.up", { n: index + 1 })}
-                disabled={index === 0}
-                onClick={() => move(index, -1)}
-              >
-                ↑
-              </button>
-              <button
-                type="button"
-                aria-label={t("automation.form.step.down", { n: index + 1 })}
-                title={t("automation.form.step.down", { n: index + 1 })}
-                disabled={index === steps.length - 1}
-                onClick={() => move(index, 1)}
-              >
-                ↓
-              </button>
-              <button
-                type="button"
-                aria-label={t("automation.form.step.remove", { n: index + 1 })}
-                title={t("automation.form.step.remove", { n: index + 1 })}
-                onClick={() => remove(index)}
-              >
-                ×
-              </button>
-            </span>
-          </li>
+          <StepRow
+            key={index}
+            index={index}
+            step={step}
+            last={index === count - 1}
+            limitHintId={atLimit && index === count - 1 ? limitHintId : undefined}
+            t={t}
+            onEdit={editText}
+            onMove={move}
+            onRemove={remove}
+          />
         ))}
       </ol>
       <div className="automation-presets">
         <button
           type="button"
-          disabled={steps.length >= AUTOMATION_LIMITS.MAX_STEPS}
-          onClick={() => onChange([...steps, ""])}
+          disabled={atLimit}
+          aria-describedby={atLimit ? limitHintId : undefined}
+          onClick={() => changeSteps(current => [...current, ""], count, { action: "added", params: { n: count + 1 } })}
         >
           {t("automation.form.step.add")}
         </button>
+        {atLimit && <small id={limitHintId} className="automation-hint">
+          {t("automation.form.step.limit", { max: AUTOMATION_LIMITS.MAX_STEPS })}
+        </small>}
       </div>
+      <span className="automation-step-status" role="status" aria-atomic="true">
+        {notice && <span key={notice.sequence}>{t(`automation.form.step.${notice.action}`, { ...notice.params, count })}</span>}
+      </span>
     </div>
   );
-}
+});
 
-function TargetRow(props: {
+const StepRow = memo(function StepRow({
+  index, step, last, limitHintId, t, onEdit, onMove, onRemove,
+}: {
+  index: number;
+  step: string;
+  last: boolean;
+  limitHintId?: string;
+  t: TFunc;
+  onEdit: (index: number, value: string) => void;
+  onMove: (index: number, direction: StepDirection) => void;
+  onRemove: (index: number, last: boolean) => void;
+}): JSX.Element {
+  const onlyStep = index === 0 && last;
+  const errorId = useId();
+  const bytes = utf8ByteLength(step);
+  const issue = step.trim() === "" ? null : automationTextIssue(step, bytes);
+  const description = [limitHintId, issue && errorId].filter(Boolean).join(" ") || undefined;
+  return (
+    <li className="automation-step">
+      <span className="automation-step-number" aria-hidden="true">
+        {index + 1}
+      </span>
+      <div className="automation-step-input">
+        <textarea
+          rows={2}
+          value={step}
+          aria-label={t("automation.form.step", { n: index + 1 })}
+          aria-invalid={issue ? true : undefined}
+          aria-describedby={description}
+          placeholder={index === 0 ? t("automation.form.step.placeholder") : undefined}
+          onChange={(event) => onEdit(index, event.target.value)}
+        />
+        {issue && <small className="automation-error" id={errorId}>
+          {t(`automation.form.step.${issue}`, { n: index + 1, bytes, max: AUTOMATION_LIMITS.TEXT_MAX_BYTES })}
+        </small>}
+      </div>
+      <span className="automation-step-actions">
+        <button
+          type="button"
+          aria-label={t("automation.form.step.up", { n: index + 1 })}
+          title={t("automation.form.step.up", { n: index + 1 })}
+          disabled={index === 0}
+          data-move="up"
+          onClick={() => onMove(index, "up")}
+        >
+          ↑
+        </button>
+        <button
+          type="button"
+          aria-label={t("automation.form.step.down", { n: index + 1 })}
+          title={t("automation.form.step.down", { n: index + 1 })}
+          disabled={last}
+          data-move="down"
+          onClick={() => onMove(index, "down")}
+        >
+          ↓
+        </button>
+        <button
+          type="button"
+          aria-label={t(onlyStep ? "automation.form.step.clear" : "automation.form.step.remove", { n: index + 1 })}
+          title={t(onlyStep ? "automation.form.step.clear" : "automation.form.step.remove", { n: index + 1 })}
+          disabled={onlyStep && step === ""}
+          onClick={() => onRemove(index, last)}
+        >
+          ×
+        </button>
+      </span>
+    </li>
+  );
+});
+
+const TargetRow = memo(function TargetRow(props: {
   leafId?: string;
   handoffRuleId?: string;
   state: AutomationTargetState;
   now: number;
-  paused: boolean;
+  ruleStatus: AutomationRule["status"];
   /** 차례대로 보내는 규칙이면 단계 수. */
   steps: number | null;
   label: string;
+  ruleId: string;
+  busy: boolean;
+  onRegenerate?: (ruleId: string, sessionId: string) => void;
 }): JSX.Element {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const { state } = props;
+  // 초안으로 멈춘 터미널: 보낼 글이 든 알림은 이 화면에서 보이지 않는다(벨은 터미널 화면에만 있다) — 여기서 복사한다.
+  const draftEvent = useAutomationStore((s) =>
+    state.phase === "paused" && state.reason_code === "cli-draft"
+      ? s.history.find((e) => e.rule_id === props.ruleId && e.session_id === state.session_id && e.reason_code === "cli-draft") ?? null
+      : null,
+  );
+  const draft = draftEvent?.text || null;
+  const stale = draftEvent !== null && isAutomationDraftStale(state.session_id, draftEvent.at_ms, state);
+  const [reviewedDraft, setReviewedDraft] = useState<{ text: string; at: number; stale: boolean } | null>(null);
+  const reviewed = draftEvent !== null && reviewedDraft?.text === draft
+    && reviewedDraft.at === draftEvent.at_ms && reviewedDraft.stale === stale;
+  const copyDraft = async (text: string): Promise<void> => {
+    if (!draftEvent) return;
+    // 렌더링 뒤 터미널 출력이 도착할 수 있으므로 클릭할 때도 신선도를 확인한다.
+    const currentStale = isAutomationDraftStale(state.session_id, draftEvent.at_ms, state);
+    const currentReviewed = reviewedDraft?.text === text && reviewedDraft.at === draftEvent.at_ms
+      && reviewedDraft.stale === currentStale;
+    if ((currentStale || automationDraftNeedsReview(text)) && !currentReviewed) {
+      setReviewedDraft({ text, at: draftEvent.at_ms, stale: currentStale });
+      return;
+    }
+    if (!(await copyText(text))) {
+      flashToast(t("automation.draft.copyFailed"));
+      return;
+    }
+    revealSession(state.session_id);
+    flashToast(t("notifications.draft.copied"));
+  };
   const pane = useWorkbenchStore(s => props.handoffRuleId && props.leafId ? s.panes[props.leafId] : undefined);
   const reservation = useHandoffRules(s => s.rules[state.session_id]);
   const source = pane?.phase === "live" && pane.sessionId === state.session_id ? handoffSource(pane) : null;
   const reason = automationReasonText(state.reason_code, t);
-  const attention = state.phase === "held" && holdNeedsAttention(state.reason_code);
+  const attention = (state.phase === "held" && holdNeedsAttention(state.reason_code))
+    || RETRY_FAILURE_REASONS.has(state.reason_code ?? "");
   // 규칙을 멈춰 두면 대상 단계는 그대로지만 보내지 않는다 — 다음 차례를 보이지 않는다.
   const next =
-    props.paused || state.next_fire_at_ms == null
+    props.ruleStatus !== "active" || state.next_fire_at_ms == null
       ? null
       : state.phase === "watching"
         ? t("automation.list.next", { time: formatDuration(Math.max(0, state.next_fire_at_ms - props.now), t) })
-        : state.phase === "paused" && state.reason_code === "user-input"
-          ? t("automation.list.resumeIn", { time: formatDuration(Math.max(0, state.next_fire_at_ms - props.now), t) })
-          : null;
+        : null;
   const last =
     state.last_fired_at_ms != null
-      ? t("automation.list.last", { time: new Date(state.last_fired_at_ms).toLocaleTimeString() })
+      ? t("automation.list.last", { time: new Date(state.last_fired_at_ms).toLocaleTimeString(language) })
       : null;
+  const copyAction = stale
+    ? reviewed ? "automation.draft.copyStale" : "automation.draft.reviewStale"
+    : automationDraftNeedsReview(draft)
+      ? reviewed ? "notifications.action.copyReviewedDraft" : "notifications.action.reviewDraft"
+      : "notifications.action.copyDraft";
+  const actionLabel = (action: string) => t("automation.draft.actionFor", { action, target: props.label });
   return (
     <li className={`automation-target phase-${state.phase}${attention ? " attention" : ""}`}>
-      <button type="button" className="automation-target-name" onClick={() => revealSession(state.session_id)}>
-        {props.label}
-      </button>
+      {props.leafId ? (
+        <button type="button" className="automation-target-name" onClick={() => revealSession(state.session_id)}>
+          {props.label}
+        </button>
+      ) : <span className="automation-target-name">{props.label}</span>}
       <span className={`automation-phase phase-${state.phase}${attention ? " attention" : ""}`}>
         {t(`automation.phase.${state.phase}`)}
         {reason ? ` · ${reason}` : ""}
@@ -2183,12 +2826,53 @@ function TargetRow(props: {
       </span>
       {next ? <span className="automation-target-when">{next}</span> : null}
       {last ? <span className="automation-target-when">{last}</span> : null}
+      {draft && stale ? (
+        <span className="automation-target-detail" role="status">
+          {t("automation.draft.stale")}
+        </span>
+      ) : null}
+      {draft && stale && props.onRegenerate ? (
+        <button
+          type="button"
+          aria-label={actionLabel(t("automation.draft.regenerate"))}
+          disabled={props.busy}
+          onClick={() => props.onRegenerate?.(props.ruleId, state.session_id)}
+        >
+          {t("automation.draft.regenerate")}
+        </button>
+      ) : null}
+      {draft && (stale || automationDraftNeedsReview(draft)) && reviewed ? (
+        <span className="automation-target-detail" role="note">
+          {stale ? `${t("automation.draft.stale")} ` : ""}
+          {automationDraftNeedsReview(draft) ? `${t("notifications.draft.riskWarning")} ` : ""}
+          <code>{draft}</code>
+        </span>
+      ) : null}
+      {draft ? (
+        <button type="button" aria-label={actionLabel(t(copyAction))} onClick={() => void copyDraft(draft)}>
+          {t(copyAction)}
+        </button>
+      ) : null}
       {source && props.handoffRuleId && <button type="button" onClick={() =>
         useWorkbenchStore.getState().openModal({ kind: "handoff", source, automationRuleId: props.handoffRuleId })}>
         {reservation ? t("automation.handoff.reserved", { name: handoffName(reservation.provider) }) : t("automation.handoff.choose")}
       </button>}
     </li>
   );
+});
+
+/**
+ * 날짜·시간 칸은 브라우저가 앱 언어(lang)가 아니라 시스템 언어로 그린다 — 한국어 앱에서
+ * "12/08/2026, 03:45 PM"을 읽고 시각을 정하게 된다. 고른 시각을 앱 언어로 한 번 더 쓴다.
+ */
+function PickedTime(props: { id: string; value: string }): JSX.Element | null {
+  const { language } = useI18n();
+  const ms = fromLocalInputValue(props.value);
+  if (!Number.isFinite(ms)) return null;
+  const at = new Date(ms);
+  // "+1분" 같은 바로 고르기는 초까지 채운다 — 그때는 초도 보인다.
+  const text = at.toLocaleString(language, { dateStyle: "full", timeStyle: at.getSeconds() === 0 ? "short" : "medium" });
+  return <small id={props.id} className="automation-hint">{text}</small>;
 }
 
 function OnceRow(props: {
@@ -2199,12 +2883,12 @@ function OnceRow(props: {
   label: string;
   onCancel: (() => void) | null;
 }): JSX.Element {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const { item } = props;
   const pending = item.status === "pending" || item.status === "firing";
   return (
     <li className={`automation-once-row status-${item.status}`}>
-      <span className="automation-once-status">{t(scheduleStatusKey(item.status))}</span>
+      <span className="automation-once-status">{t(scheduleStatusKey(item.status, item.reason_code))}</span>
       <code className="automation-once-command" title={item.command}>
         {item.command}
       </code>
@@ -2213,7 +2897,7 @@ function OnceRow(props: {
         {pending
           ? countdownText(item.fire_at_ms, props.now, t)
           : item.status === "fired" && item.fired_at_ms != null
-            ? new Date(item.fired_at_ms).toLocaleTimeString()
+            ? new Date(item.fired_at_ms).toLocaleTimeString(language)
             : (scheduleReasonText(item.reason_code, t) ?? "")}
       </span>
       {props.onCancel ? (
@@ -2234,7 +2918,7 @@ function HistoryRow(props: {
   onEditRule?: (rule: AutomationRule) => void;
   labelFor: (sessionId: string) => string;
 }): JSX.Element {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const { entry } = props;
   const reason = automationReasonText(entry.reason_code, t);
   const name = entry.name ?? (props.rule ? ruleTitle(props.rule.spec, t) : t("automation.title"));
@@ -2243,7 +2927,7 @@ function HistoryRow(props: {
   const text = entry.text != null && entry.text !== "" ? entry.text : null;
   return (
     <li className={`automation-history-row change-${entry.change}`}>
-      <span className="automation-history-time">{new Date(entry.at_ms).toLocaleString()}</span>
+      <span className="automation-history-time">{new Date(entry.at_ms).toLocaleString(language)}</span>
       <span className="automation-history-change">{t(changeKey(entry.change))}</span>
       {props.rule ? (
         // 이 입력을 만든 규칙을 목록에서 찾지 않고 바로 고친다(규칙 카드의 "편집"과 같다).

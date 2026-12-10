@@ -8,6 +8,7 @@
  *   범위를 먼저 검사해 받아들여진 항목만 저장한다. 설정 전체 되돌리기는 데몬도 되돌린다.
  * - 자동 일시정지 알림 — 가드가 스스로 정지시킨 순간만 한 번, "보호"는 보호 + 재개.
  * - 전송 점검 — 창이 숨은 동안 10초에 한 번, 결과는 공유 소식으로.
+ * - 응답 종료 알림 — 보고 있지 않은 터미널의 에이전트가 응답을 마치면(작업 중 → idle) 한 번.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -26,6 +27,10 @@ import { resetTransportFeedForTests, subscribeTransportStatus } from "../daemon/
 import { t } from "../../i18n";
 import { SessionController } from "./sessionController";
 import { TerminalRegistry, type RegistryDom, type TerminalLike } from "./registry";
+import { makeLeaf } from "./splitTree";
+import { agentDisplayName } from "./agentNames";
+import { useAutomationStore } from "../automation/automationStore";
+import type { AutomationRule } from "../../generated/AutomationRule";
 
 function fakeTerminal(): TerminalLike {
   return {
@@ -636,5 +641,88 @@ describe("전송 점검", () => {
     for (const listener of listeners) listener();
     await vi.advanceTimersByTimeAsync(0);
     expect(h.calls.transport).toBe(4);
+  });
+});
+
+describe("응답 종료 알림", () => {
+  const claude = (status: string, pid = 42): WorkloadSummary["agent"] => ({ agent: "claude", pid, detected_at_ms: 1, session_status: status });
+  const stops = () => useNotificationStore.getState().items.filter((item) => item.interventionKind === "stop");
+  const title = () => `${agentDisplayName("claude")} · build`;
+
+  afterEach(() => useAutomationStore.setState({ rules: [] }));
+
+  /** leaf-1(세션 s1, 탭 t1)에 Claude가 돈다. 지금 보는 탭은 activeTabId다. */
+  async function setup(activeTabId: string) {
+    const h = harness({ snapshot: () => ({ ...baseSnapshot, workloads: [workload()], queue: [] }) });
+    active = h.controller;
+    await h.controller.restoreWorkspace();
+    useWorkbenchStore.setState({
+      tabs: [
+        { kind: "terminal", id: "t1", title: "a", root: makeLeaf("leaf-1", "view-1", "s1") },
+        { kind: "terminal", id: "t2", title: "b", root: makeLeaf("leaf-2", "view-2", "s2") },
+      ],
+      activeTabId,
+      page: "terminal",
+      panes: { "leaf-1": pane({ terminalTitle: "build" }) },
+    });
+    const status = (agent: WorkloadSummary["agent"]) => h.emit({ kind: "workload.changed", payload: workload({ agent }) });
+    /** 한 번의 응답: 작업 중 → 프롬프트 대기. */
+    const turn = () => {
+      status(claude("busy"));
+      status(claude("idle"));
+    };
+    return { status, turn };
+  }
+
+  it("보고 있지 않은 탭의 에이전트가 응답을 마치면 알리고, 그 탭에 다녀오기 전까지 더 쌓지 않는다", async () => {
+    const { turn } = await setup("t2");
+    turn();
+    expect(stops()).toEqual([
+      expect.objectContaining({ kind: "intervention", sessionId: "s1", title: title(), awaitingVisit: true, acknowledged: false }),
+    ]);
+    turn();
+    expect(stops()).toHaveLength(1);
+    useNotificationStore.getState().visitSessions(["s1"]);
+    turn();
+    expect(stops()).toHaveLength(2);
+  });
+
+  it("보고 있는 pane이면, 그리고 응답 끝이 아닌 전환·다른 프로세스면 알리지 않는다 — 설정 화면은 보고 있는 게 아니다", async () => {
+    vi.stubGlobal("document", { hidden: false });
+    const { status, turn } = await setup("t1");
+    turn();
+    expect(stops()).toEqual([]);
+
+    useWorkbenchStore.setState({ activeTabId: "t2" });
+    status(claude("busy"));
+    status(claude("waiting")); // 확인 대기는 훅 알림(권한·질문)이 따로 알린다
+    status(claude("busy"));
+    status(claude("idle", 99)); // 다른 프로세스(재시작)의 첫 상태
+    expect(stops()).toEqual([]);
+
+    useWorkbenchStore.setState({ activeTabId: "t1", page: "settings" });
+    turn();
+    expect(stops()).toHaveLength(1);
+  });
+
+  it("창이 숨어 있으면 보던 탭이어도 알리고 데스크톱 알림을 띄운다", async () => {
+    vi.stubGlobal("document", { hidden: true });
+    const shown: Array<{ title: string; body?: string }> = [];
+    vi.stubGlobal("Notification", Object.assign(function (this: unknown, heading: string, options?: NotificationOptions) {
+      shown.push({ title: heading, body: options?.body });
+    }, { permission: "granted" }));
+    const { turn } = await setup("t1");
+    turn();
+    expect(stops()).toHaveLength(1);
+    expect(shown).toEqual([{ title: t("notifications.kind.stop"), body: title() }]);
+  });
+
+  it("자동 입력이 겨누는 터미널은 응답 종료가 일상이라 알리지 않는다", async () => {
+    const { turn } = await setup("t2");
+    useAutomationStore.setState({
+      rules: [{ rule_id: "r1", status: "active", targets: [{ session_id: "s1", phase: "watching" }] } as unknown as AutomationRule],
+    });
+    turn();
+    expect(stops()).toEqual([]);
   });
 });

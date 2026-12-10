@@ -109,7 +109,8 @@ export function MessageComposer(props: Props): JSX.Element {
         {t(draft.busy ? "missions.lead.sending" : unresolved ? "missions.messageRecovery.checkReceipt" : "missions.lead.send")}
       </button>
     </div>
-    {!draft.ready ? <p className="muted" role="status">{t("missions.composer.restoring")}</p> : null}
+    {/* 읽기에 실패하면 진행 중 문구를 내린다 — 오류·다시 읽기와 함께 떠 기다려야 하는지 알 수 없었다. */}
+    {!draft.ready && !draft.error ? <p className="muted" role="status">{t("missions.composer.restoring")}</p> : null}
     {!draft.ready && draft.error ? <button type="button" onClick={() => void restoreMessageDraft(mission.id, task?.id ?? null)}>{t("missions.composer.restoreRetry")}</button> : null}
     {unresolved && !draft.busy ? <p className="muted" role="status" data-testid="message-receipt-note">{t("missions.composer.receiptPending")}</p> : null}
     {offline ? <p className="muted" data-testid="composer-offline">{t("missions.composer.lockedOffline")}</p> : null}

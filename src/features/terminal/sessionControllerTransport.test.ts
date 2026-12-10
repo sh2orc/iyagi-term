@@ -306,6 +306,8 @@ describe("SessionController transport recovery", () => {
   async function shellRestartHarness(options: {
     sessions: string[];
     restarted: boolean;
+    exitedWhileDisconnected?: boolean;
+    agentRecord?: AgentSessionRecord;
     reconnectFails?: Error;
     /** 재접속 뒤 처음 이만큼의 스냅샷·attach는 시간 초과로 실패한다. */
     snapshotTimeouts?: number;
@@ -321,7 +323,8 @@ describe("SessionController transport recovery", () => {
       healthy = true;
       generation += 1;
     });
-    const ended = () => options.restarted && generation > 0;
+    const ended = () => (options.restarted || options.exitedWhileDisconnected) && generation > 0;
+    const agentSessionList = vi.fn(async () => options.agentRecord ? [options.agentRecord] : []);
     let attachCount = 0;
     let snapshotTimeouts = 0;
     let attachTimeouts = 0;
@@ -343,13 +346,14 @@ describe("SessionController transport recovery", () => {
           revision: generation ? 1 : 100,
           workloads: options.sessions.map((sessionId) => ({
             workload_id: `w-${sessionId}`, session_id: sessionId,
-            state: ended() ? "INTERRUPTED" : "RUNNING", last_error_code: ended() ? "DAEMON_RESTART" : null,
+            state: options.exitedWhileDisconnected && generation ? "FAILED" : ended() ? "INTERRUPTED" : "RUNNING",
+            last_error_code: options.restarted && ended() ? "DAEMON_RESTART" : null,
             title: "shell", cwd: "/tmp",
           })),
         };
       },
       interventionList: async () => [],
-      agentSessionList: async () => [],
+      agentSessionList,
       sessionDetach: async () => ({}),
       sessionAttach: async (params: AttachParams) => {
         if (generation > 0 && attachTimeouts < (options.attachTimeouts ?? 0)) {
@@ -398,8 +402,31 @@ describe("SessionController transport recovery", () => {
       await vi.advanceTimersByTimeAsync(2000);
       await flush(32);
     };
-    return { controller, dropTransport, reconnectTransport };
+    return { controller, dropTransport, reconnectTransport, agentSessionList };
   }
+
+  it("연결 단절 중 끝난 AI 터미널도 재접속 뒤 같은 pane에서 대화를 이어서 열 수 있다", async () => {
+    const { controller, dropTransport, agentSessionList } = await shellRestartHarness({
+      sessions: ["s-1"],
+      restarted: false,
+      exitedWhileDisconnected: true,
+      agentRecord: {
+        id: "record-1", workload_id: "w-s-1", pty_session_id: "s-1",
+        agent: "claude", agent_session_id: "conversation-1", cwd: "/tmp", active: false,
+      } as AgentSessionRecord,
+    });
+    try {
+      expect(useWorkbenchStore.getState().panes["leaf-s-1"].phase).toBe("live");
+      await dropTransport();
+      await flush();
+      const pane = useWorkbenchStore.getState().panes["leaf-s-1"];
+      expect(pane.phase).toBe("exited");
+      expect(agentSessionList).toHaveBeenCalledWith({ workload_id: "w-s-1", pty_session_id: "s-1", limit: 1 });
+      expect(pane.resume?.agentSessionId).toBe("conversation-1");
+    } finally {
+      controller.dispose();
+    }
+  });
 
   it("데몬 재시작으로 끝난 일반 셸 창은 저널을 다시 재생한 뒤에도 재시작 사유를 남긴다", async () => {
     const { controller, dropTransport } = await shellRestartHarness({ sessions: ["s-1"], restarted: true });

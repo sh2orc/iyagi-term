@@ -80,7 +80,18 @@ impl MissionService {
             snapshots.rotate_left(start);
         }
         let mut slices = Vec::new();
+        let mut next_deadline = u64::MAX;
         for snapshot in &snapshots {
+            // Transient retries and rate-limit resets park a task until this deadline. A passed
+            // one keeps the actor ticking until its release lands (the release ran earlier in
+            // this pass or lost a CAS race). Paused missions wait for the resume RPC instead.
+            if snapshot.mission.state == term_contracts::mission::types::MissionState::Running {
+                for task in snapshot.tasks.iter().filter(|t| !t.state.is_terminal()) {
+                    if let Some(at) = &task.dispatch_after_unix_ms {
+                        next_deadline = next_deadline.min(at.get());
+                    }
+                }
+            }
             let states: HashMap<Id, TaskState> = snapshot
                 .tasks
                 .iter()
@@ -130,6 +141,16 @@ impl MissionService {
                 fairness_cursor: 0,
             });
         }
+        // Anything that can move without an RPC or a commit keeps the actor ticking: a held
+        // execution slot (process exit, unknown-run reconciliation), a pause/stop still settling,
+        // or a task ready to start (admission and capacity change on their own).
+        let waiting = slices.iter().any(|s| {
+            use term_contracts::mission::types::MissionState as M;
+            !s.live_runs.is_empty()
+                || matches!(s.state, M::Pausing | M::Stopping)
+                || (s.state == M::Running && !s.ready_tasks.is_empty())
+        });
+        self.idle.record_dispatch_pass(waiting, next_deadline);
         let mut dispatched = 0;
         for (choice, verdict) in scheduler::select_dispatches(&mut slices, CapLimits::default()) {
             let result = match verdict {

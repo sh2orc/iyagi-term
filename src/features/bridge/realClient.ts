@@ -19,8 +19,8 @@ import type { RepositoryInspectResult } from "../../generated/RepositoryInspectR
  * - ACKs          → invoke('bridge_ack') on the data connection
  *
  * Retryable errors normally trigger one retry; DAEMON_UNAVAILABLE reconnects
- * first. Operations without a durable idempotency key (schedule.create and
- * schedule.cancel) are sent only once when delivery is ambiguous.
+ * first. Schedule mutations and automation requests that can start work are
+ * sent once because they have no durable idempotency key.
  */
 
 import type { ErrorCode } from "../../generated/ErrorCode";
@@ -41,7 +41,7 @@ import type { ScheduleCreateResult } from "../../generated/ScheduleCreateResult"
 import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduleListResult } from "../../generated/ScheduleListResult";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
-import type { HandoffContext, HandoffRule, HandoffRuleAction, HandoffRoutes, LoginAgentStatus, ScheduleListPage } from "../daemon/client";
+import type { HandoffContext, HandoffRule, HandoffRuleAction, HandoffRoutes, LoginAgentStatus, ScheduleListPage, RemoteAccessStatus, RemoteDevice, PairingOffer, HostInfo } from "../daemon/client";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
 import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
@@ -69,6 +69,10 @@ import type { GuardPolicyParams } from "../../generated/GuardPolicyParams";
 import type { GuardPolicy } from "../../generated/GuardPolicy";
 import type { SessionSearchParams } from "../../generated/SessionSearchParams";
 import type { SessionSearchResult } from "../../generated/SessionSearchResult";
+import type { SummaryRecord } from "../../generated/SummaryRecord";
+import type { SummaryConfig } from "../../generated/SummaryConfig";
+import type { SummaryListParams } from "../../generated/SummaryListParams";
+import type { SummaryListResult } from "../../generated/SummaryListResult";
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import type { ArtifactBeginParams } from "../../generated/ArtifactBeginParams";
 import type { ArtifactBeginResult } from "../../generated/ArtifactBeginResult";
@@ -154,6 +158,7 @@ import { isTauri, tauriIpcAdapter } from "./ipc";
 interface BridgeEventEnvelope {
   event: string;
   payload: unknown;
+  host_id?: string;
 }
 
 /** Serialized `term_contracts::error::RpcError` rejected by invoke. */
@@ -186,6 +191,7 @@ export class RealDaemonClient implements DaemonClient {
   };
 
   private readonly listeners = new Set<DaemonEventListener>();
+  private readonly ipc: IpcAdapter;
   private connectPromise: Promise<void> | null = null;
   private reconnectPromise: Promise<void> | null = null;
   private eventChannel: unknown = null;
@@ -194,10 +200,17 @@ export class RealDaemonClient implements DaemonClient {
   private readonly uuid: () => string;
 
   constructor(
-    private readonly ipc: IpcAdapter = tauriIpcAdapter,
+    ipc: IpcAdapter = tauriIpcAdapter,
     uuid: () => string = () => crypto.randomUUID(),
+    readonly hostId = "local",
+    private readonly clientLabel?: string,
   ) {
     this.uuid = uuid;
+    this.ipc = hostId === "local" ? ipc : {
+      invoke: (command, args) => ipc.invoke(command,
+        command.startsWith("bridge_") ? { ...args, hostId } : args),
+      channel: (onMessage) => ipc.channel(onMessage),
+    };
   }
 
   // ---------------------------------------------------------------- lifecycle
@@ -274,6 +287,53 @@ export class RealDaemonClient implements DaemonClient {
     await this.reconnect();
   }
 
+  remoteStatus(): Promise<RemoteAccessStatus> {
+    return this.rpc("remote.status", {});
+  }
+
+  remoteEnable(listen?: string): Promise<RemoteAccessStatus> {
+    return this.rpc("remote.enable", listen ? { listen } : {});
+  }
+
+  remoteDisable(): Promise<RemoteAccessStatus> {
+    return this.rpc("remote.disable", {});
+  }
+
+  remotePairBegin(deviceName?: string): Promise<PairingOffer> {
+    return this.rpc("remote.pair_begin", deviceName ? { device_name: deviceName } : {});
+  }
+
+  async remoteDevices(): Promise<RemoteDevice[]> {
+    const result = await this.rpc<{ devices: RemoteDevice[] }>("remote.devices", {});
+    return result.devices;
+  }
+
+  async remoteRevoke(deviceId: string): Promise<boolean> {
+    const result = await this.rpc<{ revoked: boolean }>("remote.revoke", { device_id: deviceId });
+    return result.revoked;
+  }
+
+  hostInfo(): Promise<HostInfo> {
+    return this.rpc("host.info", {});
+  }
+
+  hostGitBranch(cwd: string): Promise<{ name: string; detached: boolean; top_level?: string | null } | null> {
+    return this.rpc("host.git_branch", { cwd });
+  }
+
+  async hostUploadBegin(name: string, size: number): Promise<string> {
+    const result = await this.rpc<{ upload_id: string }>("host.upload_begin", { name, size });
+    return result.upload_id;
+  }
+
+  async hostUploadChunk(uploadId: string, seq: number, dataB64: string): Promise<void> {
+    await this.rpc("host.upload_chunk", { upload_id: uploadId, seq, data_b64: dataB64 });
+  }
+
+  hostUploadEnd(uploadId: string): Promise<string> {
+    return this.rpc<{ path: string }>("host.upload_end", { upload_id: uploadId }).then((result) => result.path);
+  }
+
   /**
    * Retire the current (outdated) daemon without killing its workloads, then
    * reconnect so `bridge_connect` spawns a fresh daemon once the old one is
@@ -320,6 +380,7 @@ export class RealDaemonClient implements DaemonClient {
   // ------------------------------------------------------------------- events
 
   private dispatchEnvelope(message: BridgeEventEnvelope): void {
+    if (message.host_id !== this.hostId && (this.hostId !== "local" || message.host_id !== undefined)) return;
     // The native bridge groups queued records into one WebView delivery.
     // Keep each journal record intact: the pipeline still owns resize order
     // and acknowledges bytes only after xterm has consumed them.
@@ -328,7 +389,7 @@ export class RealDaemonClient implements DaemonClient {
         // 한 레코드가 dispatch를 깨뜨려도(잘못된 base64 등) 묶음의 나머지까지
         // 버리지 않는다 — 저널 순서에 구멍이 나면 재생이 영영 끝나지 않는다.
         try {
-          this.dispatchEnvelope({ event: "session.output", payload });
+          this.dispatchEnvelope({ event: "session.output", payload, host_id: message.host_id });
         } catch (error) {
           console.error("session.output dispatch failed", error);
         }
@@ -413,7 +474,8 @@ export class RealDaemonClient implements DaemonClient {
     // starts pushing replay records the moment attach lands (01 §3), and the
     // pipeline explicitly buffers records that arrive before the reply.
     await this.subscribeSession(params.session_id, params.view_id);
-    return this.rpc<AttachResult>("session.attach", params, {
+    const attachParams = this.clientLabel ? { ...params, client_label: this.clientLabel } : params;
+    return this.rpc<AttachResult>("session.attach", attachParams, {
       afterReconnect: () => this.subscribeSession(params.session_id, params.view_id),
     });
   }
@@ -566,7 +628,7 @@ export class RealDaemonClient implements DaemonClient {
   }
 
   async automationCreate(params: AutomationCreateParams): Promise<AutomationRule> {
-    const result = await this.rpc<AutomationRuleResult>("automation.create", params);
+    const result = await this.rpc<AutomationRuleResult>("automation.create", params, {}, false);
     return result.rule;
   }
 
@@ -576,7 +638,10 @@ export class RealDaemonClient implements DaemonClient {
   }
 
   async automationUpdate(params: AutomationUpdateParams): Promise<AutomationRule> {
-    const result = await this.rpc<AutomationRuleResult>("automation.update", params);
+    // Editing or resuming an ended rule restarts it. A replay can also fire a
+    // second time if the first send finished before the connection recovered.
+    const canStartWork = params.spec != null || params.action === "resume" || params.action === "fire_now";
+    const result = await this.rpc<AutomationRuleResult>("automation.update", params, {}, !canStartWork);
     return result.rule;
   }
 
@@ -603,6 +668,26 @@ export class RealDaemonClient implements DaemonClient {
 
   async automationAiModels(params: AutomationAiModelsParams): Promise<AutomationAiModelsResult> {
     return this.rpc<AutomationAiModelsResult>("automation.ai.models", params, {}, false);
+  }
+
+  summaryList(params: SummaryListParams = {}): Promise<SummaryListResult> {
+    return this.rpc("summary.list", params);
+  }
+
+  summarySet(sessionId: string, enabled: boolean): Promise<SummaryRecord> {
+    return this.rpc("summary.set", { session_id: sessionId, enabled });
+  }
+
+  summaryRunNow(sessionId: string): Promise<SummaryRecord> {
+    return this.rpc("summary.run_now", { session_id: sessionId }, {}, false);
+  }
+
+  summaryConfigGet(): Promise<SummaryConfig> {
+    return this.rpc("summary.config_get", {});
+  }
+
+  summaryConfigSet(config: SummaryConfig): Promise<SummaryConfig> {
+    return this.rpc("summary.config_set", config);
   }
 
   // ------------------------------------------------- O1 mission RPCs (O04)
@@ -779,6 +864,10 @@ function toDaemonEvent(envelope: BridgeEventEnvelope): DaemonEvent | null {
         kind: "automation.changed",
         payload: payload as EventPayload<"automation.changed">,
       };
+    case "summary.updated":
+      return { kind: "summary.updated", payload: payload as EventPayload<"summary.updated"> };
+    case "remote.state_changed":
+      return { kind: "remote.state_changed", payload };
     default:
       return null;
   }
@@ -873,7 +962,9 @@ function toErrorDetails(value: unknown): RpcErrorDetails | undefined {
 export function createDaemonClient(
   adapter: IpcAdapter = tauriIpcAdapter,
   detect: () => boolean = isTauri,
+  hostId = "local",
+  clientLabel?: string,
 ): DaemonClient {
   if (import.meta.env.DEV && !detect()) return new MockDaemonClient();
-  return new RealDaemonClient(adapter);
+  return new RealDaemonClient(adapter, () => crypto.randomUUID(), hostId, clientLabel);
 }

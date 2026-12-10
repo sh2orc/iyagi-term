@@ -11,14 +11,9 @@ pub(crate) const OUTPUT_SETTLE_MS: u64 = 1_500;
 pub(crate) const USER_TYPING_GRACE_MS: u64 = 5_000;
 /// 같은 터미널에 연달아 보내는 최소 간격(출력 문구 조건의 되먹임 방지).
 pub(crate) const MIN_REFIRE_MS: u64 = 3_000;
-/// 보낸 뒤 이보다 빨리 끝난 차례는 "일을 하지 못한" 차례로 본다 — 사용량 한도·인증
-/// 오류 같은 즉시 실패이거나, 할 일이 없다는 짧은 답이다.
-pub(crate) const QUICK_TURN_MS: u64 = 15_000;
-/// 빠른 차례가 이어질 때 쉬는 시간의 시작값과 상한(두 번째부터 두 배씩).
+/// 쓰지 못한 보냄을 다시 하기까지 쉬는 시간의 시작값과 상한(두 번째부터 두 배씩).
 pub(crate) const BACKOFF_BASE_MS: u64 = 30_000;
 pub(crate) const BACKOFF_MAX_MS: u64 = 30 * 60_000;
-/// 사용량 한도가 풀린 뒤 보내기 전에 더 기다리는 여유.
-pub(crate) const LIMIT_RESET_MARGIN_MS: u64 = 60_000;
 
 /// 대상의 시계.
 #[derive(Debug, Clone, Copy, Default)]
@@ -32,18 +27,11 @@ pub(crate) struct TargetClock {
     pub next_every_at: u64,
     /// `output` 문구를 마지막으로 본 시각.
     pub phrase_hit_at: Option<u64>,
-    /// 보낸 뒤 빨리 끝난 차례가 이어진 수(제대로 된 차례 하나면 0으로).
-    pub quick_streak: u32,
-    /// 그 뒤의 차례를 이미 잰 보냄(같은 보냄을 두 번 세지 않는다).
-    pub measured_fire: Option<u64>,
     /// 터미널에 쓰지 못한 보냄이 이어진 수(닿으면 0으로)와 그 마지막 시도.
     pub fail_streak: u32,
     pub last_failed: Option<u64>,
     /// 마지막 실패에 상대가 알린, 그 전에는 다시 하지 않을 시각(AI API의 Retry-After).
     pub retry_not_before: Option<u64>,
-    /// 직접 입력이 한동안 없어 저절로 다시 돌린 시각. 재개는 `last_fired`를 잊으므로,
-    /// 그 뒤의 직접 입력은 이 시각과 견줘 다시 멈춘다 — 사람이 누른 재개는 비운다.
-    pub resumed_at: Option<u64>,
 }
 
 /// 세션의 시계.
@@ -53,8 +41,6 @@ pub(crate) struct SessionClock {
     pub last_user_input: Option<u64>,
     /// 사람이 Enter로 제출한 마지막 시각.
     pub last_user_submit: Option<u64>,
-    /// 사람이 넘겨받은 마지막 입력(에이전트의 물음에 답한 키는 빠진다).
-    pub last_takeover_input: Option<u64>,
     /// 데몬이 대신 입력한 것이 이 터미널에 닿은 마지막 시도(어느 규칙·예약이든).
     pub last_delivered: Option<u64>,
     /// 사람이 Esc·Ctrl-C로 멈추라고 한 마지막 시각.
@@ -122,14 +108,13 @@ pub(crate) fn due(trigger: &AutomationTrigger, t: &TargetClock, s: &SessionClock
                 .into_iter()
                 .flatten()
                 .max();
-            // 사람이 Esc·Ctrl-C로 멈춘 차례에는 답하지 않는다 — 멈추라는 뜻이었다.
-            let interrupted = |ended: u64| {
-                s.last_user_cancel
-                    .is_some_and(|cancel| cancel <= ended && answered.is_none_or(|at| cancel > at))
-            };
+            // Esc·Ctrl-C는 응답이 끝난 뒤에 눌러도 그 차례의 후속 입력을 취소한다.
+            let interrupted = s
+                .last_user_cancel
+                .is_some_and(|cancel| answered.is_none_or(|at| cancel > at));
             let unanswered = s
                 .turn_ended
-                .filter(|&ended| answered.is_none_or(|at| ended > at) && !interrupted(ended));
+                .filter(|&ended| answered.is_none_or(|at| ended > at) && !interrupted);
             // 만든(또는 재개한) 뒤로 보낸 것도, 사람이 제출하거나 멈춘 것도, 시작하거나
             // 끝난 차례도 없는데 에이전트가 이미 프롬프트 대기 중이면 지금이 그 차례다 —
             // 언제 끝났는지 몰라도 기다릴 차례가 없다.
@@ -153,28 +138,8 @@ pub(crate) fn due(trigger: &AutomationTrigger, t: &TargetClock, s: &SessionClock
     }
 }
 
-/// 지난 보냄 뒤의 차례가 끝났으면 그 길이를 한 번 잰다. 빨리 끝났으면 빠른 차례가
-/// 이어진 수를 늘리고, 제대로 일했으면 0으로 돌린다.
-pub(crate) fn note_turn(t: &mut TargetClock, turn_ended: Option<u64>) {
-    let Some(fired) = t.last_fired else {
-        return;
-    };
-    if t.measured_fire == Some(fired) {
-        return;
-    }
-    let Some(ended) = turn_ended.filter(|&ended| ended > fired) else {
-        return;
-    };
-    t.measured_fire = Some(fired);
-    if ended - fired < QUICK_TURN_MS {
-        t.quick_streak = t.quick_streak.saturating_add(1);
-    } else {
-        t.quick_streak = 0;
-    }
-}
-
-/// 빠른 차례가 `streak`번 이어졌을 때 지난 보냄 뒤 쉬는 시간. 첫 번째는 봐준다
-/// ("다 했습니다" 한 번은 흔하다).
+/// 쓰지 못한 보냄이 `streak`번 이어졌을 때(다음 시도를 세어 넣는다) 쉬는 시간 — 1 이하는 0,
+/// 2부터 30초에서 두 배씩, 상한 30분.
 pub(crate) fn backoff_ms(streak: u32) -> u64 {
     if streak < 2 {
         return 0;
@@ -185,37 +150,15 @@ pub(crate) fn backoff_ms(streak: u32) -> u64 {
         .min(BACKOFF_MAX_MS)
 }
 
-/// 조건이 찼어도 지금 보내지 않고 기다릴 시각과 이유. 보낸 뒤의 차례가 빨리
-/// 끝났는데 에이전트가 사용량 한도를 다 썼다고 알리면 리셋까지(`usage-limit`),
-/// 빠른 차례가 이어지면 늘어나는 쉬는 시간만큼(`backoff`) 기다린다 — 실패하는
-/// 차례에 몇 초마다 다시 치는 고리를 끊는다.
-pub(crate) fn throttle(
-    t: &TargetClock,
-    limit_reset: Option<u64>,
-    now: u64,
-) -> Option<(u64, &'static str)> {
-    // 쓰지 못한 보냄은 30초, 1분, 2분 … 뒤에 다시 한다(막힌 터미널을 두드리지 않게).
-    // 상대가 더 오래 기다리라고 했으면(AI API의 Retry-After) 그때까지.
-    if let Some(failed) = t.last_failed.filter(|_| t.fail_streak > 0) {
-        let until = failed
-            .saturating_add(backoff_ms(t.fail_streak.saturating_add(1)))
-            .max(t.retry_not_before.unwrap_or(0));
-        if now < until {
-            return Some((until, "retry-wait"));
-        }
-    }
-    let fired = t.last_fired?;
-    if t.quick_streak == 0 {
-        return None;
-    }
-    if let Some(until) = limit_reset
-        .map(|reset| reset.saturating_add(LIMIT_RESET_MARGIN_MS))
-        .filter(|&until| until > now)
-    {
-        return Some((until, "usage-limit"));
-    }
-    let until = fired.saturating_add(backoff_ms(t.quick_streak));
-    (now < until).then_some((until, "backoff"))
+/// 조건이 찼어도 지금 보내지 않고 기다릴 시각과 이유: 쓰지 못한 보냄은 30초, 1분, 2분 … 뒤에
+/// 다시 한다(막힌 터미널을 두드리지 않게). 상대가 더 오래 기다리라고 했으면(AI API의
+/// Retry-After) 그때까지.
+pub(crate) fn throttle(t: &TargetClock, now: u64) -> Option<(u64, &'static str)> {
+    let failed = t.last_failed.filter(|_| t.fail_streak > 0)?;
+    let until = failed
+        .saturating_add(backoff_ms(t.fail_streak.saturating_add(1)))
+        .max(t.retry_not_before.unwrap_or(0));
+    (now < until).then_some((until, "retry-wait"))
 }
 
 /// 보내기 직전의 안전장치 사실.
@@ -233,6 +176,8 @@ pub(crate) struct GuardFacts {
     /// 에이전트가 응답을 만들거나 도구를 돌리는 중이라고 스스로 알린다 — 지금
     /// 치면 차례 중간에 끼어든다(CLI는 다음 메시지로 줄 세우거나 섞는다).
     pub agent_busy: bool,
+    /// 같은 터미널에 다른 규칙이 알린 초안이 남아 있다(사람이 거기서 아직 보내지 않았다).
+    pub other_draft: bool,
     pub last_fired: Option<u64>,
 }
 
@@ -264,6 +209,9 @@ pub(crate) fn guard(g: &GuardFacts, now: u64) -> Option<&'static str> {
     if g.agent_busy {
         return Some("agent-busy");
     }
+    if g.other_draft {
+        return Some("draft-pending");
+    }
     if g.last_fired
         .is_some_and(|at| now.saturating_sub(at) < MIN_REFIRE_MS)
     {
@@ -281,24 +229,6 @@ pub(crate) fn hold_needs_attention(reason: &str) -> bool {
     )
 }
 
-/// 자동 입력을 보낸 뒤 사람이 직접 입력했는가(그 터미널에서 멈출 조건). 에이전트의
-/// 물음에 답한 키는 세지 않는다 — 승인해 주면 규칙은 이어서 돈다.
-pub(crate) fn user_took_over(
-    pause_on_user_input: bool,
-    fires: u32,
-    t: &TargetClock,
-    s: &SessionClock,
-) -> bool {
-    // 마지막 보냄, 또는 그 뒤 저절로 재개했으면 재개한 때부터의 입력만 넘겨받은 것이다.
-    let since = match (t.last_fired, t.resumed_at) {
-        (Some(fired), Some(resumed)) => Some(fired.max(resumed)),
-        (fired, resumed) => fired.or(resumed),
-    };
-    pause_on_user_input
-        && fires > 0
-        && matches!((s.last_takeover_input, since), (Some(input), Some(since)) if input > since)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,64 +239,6 @@ mod tests {
             next_every_at: attached_at + 60_000,
             ..TargetClock::default()
         }
-    }
-
-    #[test]
-    fn quick_turns_after_a_fire_back_off_and_a_real_turn_resets_the_streak() {
-        let mut t = clock(0);
-        // 보낸 적이 없으면 잴 것이 없다.
-        note_turn(&mut t, Some(5_000));
-        assert_eq!(t.quick_streak, 0);
-
-        // 첫 빠른 차례는 봐준다.
-        t.last_fired = Some(10_000);
-        note_turn(&mut t, Some(9_000)); // 보내기 전에 끝난 차례는 이 보냄의 것이 아니다
-        assert_eq!(t.quick_streak, 0);
-        note_turn(&mut t, Some(12_000));
-        assert_eq!(t.quick_streak, 1);
-        note_turn(&mut t, Some(13_000)); // 같은 보냄은 한 번만 잰다
-        assert_eq!(t.quick_streak, 1);
-        assert_eq!(throttle(&t, None, 14_000), None);
-
-        // 두 번째부터 30초, 1분, 2분 … 쉰다.
-        t.last_fired = Some(20_000);
-        note_turn(&mut t, Some(21_000));
-        assert_eq!(t.quick_streak, 2);
-        assert_eq!(throttle(&t, None, 25_000), Some((50_000, "backoff")));
-        assert_eq!(throttle(&t, None, 50_000), None);
-        t.last_fired = Some(60_000);
-        note_turn(&mut t, Some(61_000));
-        assert_eq!(throttle(&t, None, 61_000), Some((120_000, "backoff")));
-        assert_eq!(backoff_ms(4), 120_000);
-        assert_eq!(backoff_ms(40), BACKOFF_MAX_MS, "상한에서 멈춘다");
-
-        // 제대로 일한 차례 하나면 처음으로 돌아간다.
-        t.last_fired = Some(200_000);
-        note_turn(&mut t, Some(200_000 + QUICK_TURN_MS));
-        assert_eq!(t.quick_streak, 0);
-        assert_eq!(throttle(&t, None, 200_000 + QUICK_TURN_MS), None);
-    }
-
-    #[test]
-    fn a_used_up_usage_limit_holds_until_the_reset_after_a_quick_turn() {
-        let mut t = clock(0);
-        t.last_fired = Some(10_000);
-        // 한도를 다 썼어도 보낸 뒤 제대로 일하고 있으면 막지 않는다(추가 사용량 등).
-        assert_eq!(throttle(&t, Some(3_600_000), 11_000), None);
-        // 보낸 뒤 곧바로 끝났으면 리셋 뒤 여유까지 기다린다 — 첫 빠른 차례부터.
-        note_turn(&mut t, Some(11_000));
-        assert_eq!(t.quick_streak, 1);
-        let until = 3_600_000 + LIMIT_RESET_MARGIN_MS;
-        assert_eq!(
-            throttle(&t, Some(3_600_000), 12_000),
-            Some((until, "usage-limit"))
-        );
-        assert_eq!(
-            throttle(&t, Some(3_600_000), until - 1),
-            Some((until, "usage-limit"))
-        );
-        // 리셋과 여유가 지나면 다시 보낸다.
-        assert_eq!(throttle(&t, Some(3_600_000), until), None);
     }
 
     #[test]
@@ -498,21 +370,45 @@ mod tests {
     }
 
     #[test]
+    fn a_user_cancel_after_turn_end_skips_that_reply_until_a_new_turn() {
+        let trigger = AutomationTrigger::AgentDone;
+        let target = clock(1_000);
+        let mut session = SessionClock {
+            turn_started: Some(2_000),
+            turn_ended: Some(10_000),
+            agent_idle: true,
+            ..SessionClock::default()
+        };
+        assert_eq!(due(&trigger, &target, &session, 11_500), Due::Now);
+
+        session.last_user_cancel = Some(12_000);
+        session.last_user_input = Some(12_000);
+        assert_eq!(due(&trigger, &target, &session, 30_000), Due::NotYet(None));
+
+        session.turn_started = Some(31_000);
+        assert_eq!(due(&trigger, &target, &session, 32_000), Due::NotYet(None));
+        session.turn_ended = Some(40_000);
+        assert_eq!(due(&trigger, &target, &session, 41_500), Due::Now);
+    }
+
+    #[test]
     fn a_failed_send_waits_longer_each_time_before_retrying() {
         let mut t = clock(0);
         // 쓰지 못한 시도에서 센다(조건은 닿은 보냄만 쓴다 — 처음이면 그런 보냄이 없다).
         t.last_failed = Some(10_000);
         t.fail_streak = 1;
-        assert_eq!(throttle(&t, None, 11_000), Some((40_000, "retry-wait")));
-        assert_eq!(throttle(&t, None, 40_000), None);
+        assert_eq!(throttle(&t, 11_000), Some((40_000, "retry-wait")));
+        assert_eq!(throttle(&t, 40_000), None);
         t.fail_streak = 3;
-        assert_eq!(throttle(&t, None, 11_000), Some((130_000, "retry-wait")));
-        // 한도 대기보다 쓰기 재시도가 먼저다(쓰지 못했으니 한도와 상관이 없다).
-        t.quick_streak = 1;
-        assert_eq!(
-            throttle(&t, Some(1_000_000), 11_000),
-            Some((130_000, "retry-wait"))
-        );
+        assert_eq!(throttle(&t, 11_000), Some((130_000, "retry-wait")));
+        assert_eq!(backoff_ms(40), BACKOFF_MAX_MS, "상한에서 멈춘다");
+        // 상대가 더 오래 기다리라고 했으면 그때까지.
+        t.retry_not_before = Some(500_000);
+        assert_eq!(throttle(&t, 11_000), Some((500_000, "retry-wait")));
+        // 닿은 보냄이 있어도(빨리 끝난 차례든 아니든) 실패가 없으면 쉬지 않는다.
+        t.fail_streak = 0;
+        t.last_fired = Some(10_500);
+        assert_eq!(throttle(&t, 11_000), None);
     }
 
     #[test]
@@ -584,29 +480,5 @@ mod tests {
         assert!(!hold_needs_attention("user-typing"));
         assert!(!hold_needs_attention("cooldown"));
         assert!(!hold_needs_attention("agent-missing"));
-    }
-
-    #[test]
-    fn takeover_needs_a_fire_then_later_input() {
-        let mut t = clock(0);
-        let mut s = SessionClock {
-            last_takeover_input: Some(500),
-            ..SessionClock::default()
-        };
-        assert!(
-            !user_took_over(true, 0, &t, &s),
-            "보내기 전 입력은 인계가 아니다"
-        );
-        t.last_fired = Some(1_000);
-        assert!(!user_took_over(true, 1, &t, &s));
-        // 물음에 답한 키(넘겨받은 입력이 아님)는 멈추지 않는다.
-        s.last_user_input = Some(1_200);
-        assert!(!user_took_over(true, 1, &t, &s));
-        s.last_takeover_input = Some(1_500);
-        assert!(user_took_over(true, 1, &t, &s));
-        assert!(
-            !user_took_over(false, 1, &t, &s),
-            "옵션이 꺼져 있으면 멈추지 않는다"
-        );
     }
 }

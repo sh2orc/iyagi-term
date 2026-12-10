@@ -730,7 +730,8 @@ pub(crate) fn insert_scheduled_command(
 
 /// 만료된 pending을 원자적으로 클레임한다: 하나의 트랜잭션에서 후보를
 /// 읽고 행마다 `pending→firing` 전환을 시도해, **실제로 뒤집힌 행만**
-/// 돌려준다(시도 횟수 `attempts`도 여기서 하나 올린다). 취소는 pending만
+/// 돌려준다(시도 횟수 `attempts`도 여기서 하나 올린다). 같은 세션에서는 원래 예약 시각과
+/// 삽입 순서의 첫 대기 행만 고른다 — 재시도를 뒤 예약이 앞지르지 않는다. 취소는 pending만
 /// 건드리므로 같은 행을 두고 다툴 수 없고, 이미 `firing`인 행은 이 연산이
 /// 다시 집어 오지도 않는다.
 pub(crate) fn claim_due_scheduled_commands(
@@ -742,8 +743,28 @@ pub(crate) fn claim_due_scheduled_commands(
     let mut stmt = tx.prepare(
         "SELECT id, session_id, command, fire_at_ms, status, attempts, created_at_ms, fired_at_ms, reason_code
          FROM scheduled_commands
-         WHERE status = 'pending' AND fire_at_ms <= ?1
-         ORDER BY fire_at_ms LIMIT COALESCE(?2, -1)",
+         WHERE status = 'pending'
+           AND fire_at_ms <= ?1
+           AND COALESCE(retry_at_ms, fire_at_ms) <= ?1
+           AND NOT EXISTS (
+             SELECT 1 FROM scheduled_commands earlier
+             WHERE earlier.session_id = scheduled_commands.session_id
+               AND (
+                 earlier.status = 'firing'
+                 OR (
+                   earlier.status = 'pending'
+                   AND (
+                     earlier.fire_at_ms < scheduled_commands.fire_at_ms
+                     OR (
+                       earlier.fire_at_ms = scheduled_commands.fire_at_ms
+                       AND earlier.rowid < scheduled_commands.rowid
+                     )
+                   )
+                 )
+               )
+           )
+         ORDER BY fire_at_ms, rowid
+         LIMIT COALESCE(?2, -1)",
     )?;
     let candidates = stmt
         .query_map(
@@ -771,7 +792,8 @@ pub(crate) fn claim_due_scheduled_commands(
     Ok(claimed)
 }
 
-/// 재시도: 클레임한 행을 `pending`으로 되돌려 미래 시각에 다시 만료시킨다.
+/// 재시도: 클레임한 행을 `pending`으로 되돌리고 재시도 시각을 기록한다.
+/// 원래 `fire_at_ms`는 바꾸지 않아 같은 세션의 예약 순서가 유지된다.
 /// `firing`이 아닌 행(부팅 스윕 등으로 이미 종착한 행)은 조용히 놔둔다.
 pub(crate) fn reschedule_scheduled_attempt(
     conn: &mut Connection,
@@ -780,7 +802,7 @@ pub(crate) fn reschedule_scheduled_attempt(
 ) -> StorageResult<()> {
     conn.execute(
         "UPDATE scheduled_commands
-         SET status = 'pending', fire_at_ms = ?2
+         SET status = 'pending', retry_at_ms = ?2
          WHERE id = ?1 AND status = 'firing'",
         params![id.as_str(), next_fire_at_ms as i64],
     )?;

@@ -226,7 +226,8 @@ export function validateEnvEntries(entries: readonly ProfileEnvEntry[]): EnvVali
     } else if (!ENV_KEY_RE.test(key)) {
       issues.push({ index, key, message: t("profile.error.envKeyForm") });
     }
-    const prev = seen.get(key);
+    // A blank name already has its own message; "'' is duplicated" would only add noise.
+    const prev = key ? seen.get(key) : undefined;
     if (prev !== undefined) {
       issues.push({ index, key, message: t("profile.error.envDuplicate", { key, index: prev + 1 }) });
     } else {

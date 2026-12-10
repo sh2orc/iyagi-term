@@ -224,6 +224,23 @@ describe("워크벤치 루트의 wheel 가로채기", () => {
     stop();
   });
 
+  it("글이 넘치는 입력 칸(탭 이름 편집 등)의 가로 스크롤은 그 칸이 임자다 — 넘치지 않으면 탭을 넘긴다", () => {
+    const { root, cycle, stop } = harness({ sensitivity: "high" });
+    const input = document.createElement("input");
+    root.appendChild(input);
+    // Chromium은 입력 칸의 overflow-x를 clip으로 계산하면서도 넘친 글을 휠로 스크롤한다.
+    input.setAttribute("style", "overflow-x: clip");
+    Object.defineProperty(input, "clientWidth", { value: 120, configurable: true });
+    Object.defineProperty(input, "scrollWidth", { value: 120, configurable: true });
+    expect(wheel(input, { deltaX: 300, at: 0 }).defaultPrevented).toBe(true);
+    expect(cycle).toHaveBeenCalledTimes(1);
+
+    Object.defineProperty(input, "scrollWidth", { value: 600, configurable: true });
+    expect(wheel(input, { deltaX: 300, at: 2_000 }).defaultPrevented).toBe(false);
+    expect(cycle).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
   it("설정이 꺼져 있으면 아무것도 하지 않는다", () => {
     const { screen, cycle, stop } = harness({ enabled: false });
     const event = wheel(screen, { deltaX: 400, at: 0 });

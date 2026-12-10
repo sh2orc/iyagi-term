@@ -70,12 +70,15 @@ describe("상태·이유 문구", () => {
   it("상태 키는 그대로 접두를 붙인다", () => {
     expect(scheduleStatusKey("pending")).toBe("schedule.status.pending");
     expect(scheduleStatusKey("fired")).toBe("schedule.status.fired");
+    expect(scheduleStatusKey("failed", "delivery-unconfirmed")).toBe("schedule.status.unconfirmed");
+    expect(scheduleStatusKey("failed", "write-failed")).toBe("schedule.status.failed");
   });
 
   it("아는 이유는 문구로, 모르는 이유는 원문으로", () => {
     expect(scheduleReasonText("session-gone", t)).toBe(t("schedule.reason.session-gone"));
     expect(scheduleReasonText("guard-suspended", t)).toBe(t("schedule.reason.guard-suspended"));
     expect(scheduleReasonText("delivery-unconfirmed", t)).toBe(t("schedule.reason.delivery-unconfirmed"));
+    expect(scheduleReasonText("program-running", t)).toBe(t("schedule.reason.program-running"));
     // 자동 입력과 같은 안전장치로 건너뛴 예약은 자동 입력의 이유 문구를 쓴다.
     expect(scheduleReasonText("approval-pending", t)).toBe(t("automation.reason.approval-pending"));
     expect(scheduleReasonText("agent-waiting", t)).toBe(t("automation.reason.agent-waiting"));

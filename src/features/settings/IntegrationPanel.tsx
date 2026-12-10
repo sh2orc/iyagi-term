@@ -307,6 +307,10 @@ function ZaiPanel(): JSX.Element {
                   aria-label={t("settings.zai.apiKey")}
                   placeholder={configured ? t("settings.zai.replacePlaceholder") : t("settings.zai.placeholder")}
                   onChange={(event) => setApiKey(event.target.value)}
+                  // 붙여 넣고 Enter로 저장한다 — 저장 단추가 켜지는 조건과 같다.
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.nativeEvent.isComposing && !busy && apiKey.trim().length >= 8) void save();
+                  }}
                 />
                 <button type="button" className="primary" disabled={busy || apiKey.trim().length < 8} onClick={() => void save()}>
                   {t("settings.zai.save")}
@@ -524,6 +528,9 @@ function KimiPanel(): JSX.Element {
                   aria-label={t("settings.kimi.apiKey")}
                   placeholder={configured ? t("settings.kimi.replacePlaceholder") : t("settings.kimi.placeholder")}
                   onChange={(event) => setApiKey(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.nativeEvent.isComposing && !busy && apiKey.trim().length >= 8) void save();
+                  }}
                 />
                 <button type="button" className="primary" disabled={busy || apiKey.trim().length < 8} onClick={() => void save()}>
                   {t("settings.kimi.save")}
@@ -1039,6 +1046,9 @@ function KeyPoolPanel({ controller, gateway }: { controller: SessionController |
               aria-label={t("settings.keyPool.apiKey")}
               placeholder={t("settings.keyPool.placeholder")}
               onChange={(event) => setApiKey(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing && !busy && !labelTooLong && apiKey.trim().length >= 8) void add();
+              }}
             />
             <button
               type="button"

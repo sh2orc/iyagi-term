@@ -19,6 +19,8 @@
  *   Ctrl+M(CR)은 그대로 터미널에 간다.
  * - 일시정지 모두 재개 Cmd+Shift+R / Ctrl+Shift+R(08 §5). 자원 가드가 일시정지한
  *   작업 전체를 한 번에 재개한다 — 맨 Cmd+R·맨 Ctrl+R은 터미널에 남겨 둔다.
+ * - 확인이 필요한 다음 터미널로 이동 Cmd+Shift+J / Ctrl+Shift+J — 아직 와 보지 않은 확인 요청 가운데
+ *   가장 오래 기다린 터미널(탭의 "확인 필요" 배지와 같은 기준).
  * - 분할 창 사이 이동 Cmd+←/→/↑/↓ / Ctrl+Shift+←/→/↑/↓. 초점 pane을 그 방향의
  *   이웃 창으로 옮긴다. iTerm2·VS Code의 Cmd+Alt+화살표는 쓰지 않는다 — Alt는
  *   터미널의 Meta다(아래 조건 ②). 맨 화살표·Shift+화살표는 터미널 입력이다.
@@ -28,7 +30,7 @@
  * - IME composition / modal / key repeat 중 pane 생성·포커스 변경 계열은 발동하지 않는다.
  */
 
-export type Platform = "darwin" | "windows" | "linux";
+export type Platform = "darwin" | "windows" | "linux" | "android";
 
 export type ShortcutAction =
   | "split-row" // 좌우 배치 분할(세로 분할선)
@@ -44,10 +46,15 @@ export type ShortcutAction =
   | "zoom-in" // 포커스 pane 글꼴 확대(Ctrl/Cmd+=, numpad +)
   | "zoom-out" // 포커스 pane 글꼴 축소(Ctrl/Cmd+-, numpad -)
   | "zoom-reset" // 기본 글꼴로 되돌리기(Ctrl/Cmd+0)
+  | "new-tab" // 새 탭(Cmd+T / Ctrl+Shift+T)
+  | "maximize-pane" // 초점 창 최대화 ↔ 모든 창 보기(Cmd+Shift+Enter / Ctrl+Shift+Enter)
+  | "clear-terminal" // 초점 창 화면·스크롤백 지우기(Cmd+K / Ctrl+Shift+K)
+  | "select-tab" // 탭 1–8번째·마지막(9)으로 이동(macOS Cmd+1…9 — 재정의 대상 아님)
   | "next-tab" // 다음 탭(Cmd+Shift+] / Ctrl+PageDown)
   | "prev-tab" // 이전 탭(Cmd+Shift+[ / Ctrl+PageUp)
   | "new-mission" // 새 AI 작업 대화상자(Cmd+Shift+M / Ctrl+Shift+M)
   | "resume-all" // 일시정지(자원 가드) 작업 전체 재개(Cmd+Shift+R / Ctrl+Shift+R)
+  | "next-awaiting" // 확인이 필요한 다음 터미널로 이동(Cmd+Shift+J / Ctrl+Shift+J)
   | "focus-pane-left" // 초점 pane을 그 방향의 이웃 창으로(Cmd+← / Ctrl+Shift+←)
   | "focus-pane-right"
   | "focus-pane-up"
@@ -105,15 +112,33 @@ export const OVERRIDABLE_ACTIONS: readonly ShortcutAction[] = [
   "zoom-in",
   "zoom-out",
   "zoom-reset",
+  "new-tab",
+  "maximize-pane",
+  "clear-terminal",
   "next-tab",
   "prev-tab",
   "new-mission",
   "resume-all",
+  "next-awaiting",
   "focus-pane-left",
   "focus-pane-right",
   "focus-pane-up",
   "focus-pane-down",
 ];
+
+/** 탭 번호 단축키의 물리 키(macOS Cmd+1…9). */
+const TAB_DIGIT_CODES = ["Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9"];
+
+/**
+ * 탭 번호 단축키가 고르는 탭의 위치: 1–8은 그 번째, 9는 마지막 탭(Safari·Chrome 관행). 그 탭이
+ * 없거나 숫자 키가 아니면 null.
+ */
+export function tabIndexForKey(code: string, tabCount: number): number | null {
+  const number = TAB_DIGIT_CODES.indexOf(code) + 1;
+  if (number === 0 || tabCount === 0) return null;
+  if (number === 9) return tabCount - 1;
+  return number <= tabCount ? number - 1 : null;
+}
 
 /** 창 사이 이동 액션과 그 화살표 code — 액션 이름의 방향과 한 쌍이다. */
 const FOCUS_PANE_DIRECTIONS = {
@@ -184,9 +209,9 @@ function bindingKey(binding: KeyBinding): string {
   return `${binding.ctrl ? "C" : ""}${binding.meta ? "M" : ""}${binding.shift ? "S" : ""}:${binding.code}`;
 }
 
-/** 이 플랫폼 기본표에서 그 조합을 쓰는 액션(있으면). */
+/** 이 플랫폼 기본표에서 그 조합을 쓰는 액션(있으면). 재정의할 수 없는 탭 번호도 자리를 차지한다. */
 function defaultBindingOwner(binding: KeyBinding, platform: Platform): ShortcutAction | null {
-  for (const action of OVERRIDABLE_ACTIONS) {
+  for (const action of [...OVERRIDABLE_ACTIONS, "select-tab" as const]) {
     for (const code of candidateCodes(action, platform)) {
       const candidate = defaultBindingFor(action, code, platform);
       if (candidate && sameBinding(candidate, binding)) return action;
@@ -224,6 +249,14 @@ function candidateCodes(action: ShortcutAction, platform: Platform): string[] {
       return ["Minus", "NumpadSubtract"];
     case "zoom-reset":
       return ["Digit0", "Numpad0"];
+    case "new-tab":
+      return ["KeyT"];
+    case "maximize-pane":
+      return ["Enter"];
+    case "clear-terminal":
+      return ["KeyK"];
+    case "select-tab":
+      return platform === "darwin" ? TAB_DIGIT_CODES : [];
     case "next-tab":
       return platform === "darwin" ? ["BracketRight"] : ["PageDown"];
     case "prev-tab":
@@ -232,6 +265,8 @@ function candidateCodes(action: ShortcutAction, platform: Platform): string[] {
       return ["KeyM"];
     case "resume-all":
       return ["KeyR"];
+    case "next-awaiting":
+      return ["KeyJ"];
     case "focus-pane-left":
     case "focus-pane-right":
     case "focus-pane-up":
@@ -290,6 +325,15 @@ function defaultBindingFor(
       return code === "Numpad0"
         ? { code: "Numpad0", ctrl: !mac, meta: mac, shift: false }
         : { code: "Digit0", ctrl: !mac, meta: mac, shift: false };
+    case "new-tab":
+      return { code: "KeyT", ctrl: !mac, meta: mac, shift: !mac };
+    case "maximize-pane":
+      return { code: "Enter", ctrl: !mac, meta: mac, shift: true };
+    case "clear-terminal":
+      return { code: "KeyK", ctrl: !mac, meta: mac, shift: !mac };
+    case "select-tab":
+      // Windows/Linux에는 없다: Ctrl+숫자·Ctrl+Shift+숫자는 셸 입력(Ctrl+^·NUL)이고 Alt는 Meta다.
+      return mac && TAB_DIGIT_CODES.includes(code) ? { code, ctrl: false, meta: true, shift: false } : null;
     // 탭 순환: macOS는 Cmd+Shift+[ ·](Safari·터미널 관행), 그 외는 맨
     // Ctrl+PageUp/PageDown(Windows Terminal·GNOME 터미널 관행).
     case "next-tab":
@@ -304,6 +348,8 @@ function defaultBindingFor(
       return { code: "KeyM", ctrl: !mac, meta: mac, shift: true };
     case "resume-all":
       return { code: "KeyR", ctrl: !mac, meta: mac, shift: true };
+    case "next-awaiting":
+      return { code: "KeyJ", ctrl: !mac, meta: mac, shift: true };
     case "focus-pane-left":
     case "focus-pane-right":
     case "focus-pane-up":
@@ -395,6 +441,7 @@ function hintLabel(binding: KeyBinding, platform: Platform): string {
 
 export function detectPlatform(userAgent: string, platformString: string): Platform {
   const ua = `${userAgent} ${platformString}`.toLowerCase();
+  if (ua.includes("android")) return "android";
   if (ua.includes("win")) return "windows";
   if (ua.includes("mac") || ua.includes("darwin")) return "darwin";
   return "linux";
@@ -482,6 +529,26 @@ function defaultShortcut(event: KeyEventLike, ctx: ShortcutContext): ShortcutAct
         // Cmd+F: 현재 pane scrollback 검색 열기. 맨 Ctrl+F는 셸의
         // forward-char(터미널 입력)이므로 darwin에서만 단독 Cmd+F.
         return event.shiftKey ? null : "search";
+      case "KeyT":
+        // Cmd+T — 새 탭. Cmd+Shift+T(브라우저의 닫은 탭 다시 열기)는 가져가지 않는다.
+        return event.shiftKey ? null : "new-tab";
+      case "Enter":
+        // Cmd+Shift+Enter — 창 최대화(iTerm2와 같다). 맨 Cmd+Enter는 앱이 가져가지 않는다.
+        return event.shiftKey ? "maximize-pane" : null;
+      case "KeyK":
+        // Cmd+K — 화면 지우기(Terminal.app·iTerm2와 같다). Cmd+Shift+K는 앱이 가져가지 않는다.
+        return event.shiftKey ? null : "clear-terminal";
+      case "Digit1":
+      case "Digit2":
+      case "Digit3":
+      case "Digit4":
+      case "Digit5":
+      case "Digit6":
+      case "Digit7":
+      case "Digit8":
+      case "Digit9":
+        // Cmd+1…9 — 그 번째 탭(9는 마지막). 어느 탭인지는 tabIndexForKey가 code로 정한다.
+        return event.shiftKey ? null : "select-tab";
       case "BracketRight":
         // Cmd+Shift+] — 다음 탭. Shift 없는 Cmd+]는 터미널로 보낸다.
         return event.shiftKey ? "next-tab" : null;
@@ -493,6 +560,9 @@ function defaultShortcut(event: KeyEventLike, ctx: ShortcutContext): ShortcutAct
       case "KeyR":
         // Cmd+Shift+R — 일시정지 작업 모두 재개. 맨 Cmd+R은 앱이 가져가지 않는다.
         return event.shiftKey ? "resume-all" : null;
+      case "KeyJ":
+        // Cmd+Shift+J — 확인이 필요한 다음 터미널. 맨 Cmd+J는 앱이 가져가지 않는다.
+        return event.shiftKey ? "next-awaiting" : null;
       case "ArrowLeft":
         // Cmd+화살표 — 분할 창 사이 이동. Shift가 함께면 터미널에 남긴다.
         return event.shiftKey ? null : "focus-pane-left";
@@ -545,10 +615,19 @@ function defaultShortcut(event: KeyEventLike, ctx: ShortcutContext): ShortcutAct
       return "paste";
     case "KeyF":
       return "search";
+    case "KeyT":
+      return "new-tab";
+    case "Enter":
+      return "maximize-pane";
+    case "KeyK":
+      // 맨 Ctrl+K는 셸의 줄 끝까지 지우기(readline kill-line)라 Shift와 함께만 가져간다.
+      return "clear-terminal";
     case "KeyM":
       return "new-mission";
     case "KeyR":
       return "resume-all";
+    case "KeyJ":
+      return "next-awaiting";
     case "ArrowLeft":
       return "focus-pane-left";
     case "ArrowRight":

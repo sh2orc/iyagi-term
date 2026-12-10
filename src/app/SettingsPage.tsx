@@ -25,6 +25,8 @@ import { ResourcePanel } from "../features/settings/ResourcePanel";
 import { ShortcutsPanel } from "../features/settings/ShortcutsPanel";
 import { MissionSettings } from "../features/missions/MissionSettings";
 import { IntegrationPanel } from "../features/settings/IntegrationPanel";
+import { HostsPanel } from "../features/hosts/HostsPanel";
+import type { HostClientManager } from "../features/bridge/hostClients";
 import {
   groupById,
   searchGroups,
@@ -50,7 +52,7 @@ function resetDeclarativeSettings(): void {
   useShellProfileStore.getState().setDefault(null);
 }
 
-export function SettingsPage({ client, platform }: { client: DaemonClient; platform: Platform }): JSX.Element {
+export function SettingsPage({ client, platform, hosts }: { client: DaemonClient; platform: Platform; hosts?: HostClientManager }): JSX.Element {
   const { t, language } = useI18n();
   // 관리 실행 진입점(팔레트·빈 프로젝트)은 "run" 그룹을 요청한다 — 페이지가
   // 이미 떠 있어도 요청이 바뀌면 그 그룹으로 옮긴다.
@@ -64,6 +66,9 @@ export function SettingsPage({ client, platform }: { client: DaemonClient; platf
     (first) => ({ group: first, visited: [first] }),
   );
   const [query, setQuery] = useState("");
+  // 검색 결과 가운데 화살표로 고른 것(명령 팔레트와 같다 — 초점은 검색 칸에 두고 Enter로 연다).
+  const [activeResult, setActiveResult] = useState(0);
+  const resultsRef = useRef<HTMLUListElement>(null);
   const [highlight, setHighlight] = useState<{ id: string } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
@@ -77,16 +82,18 @@ export function SettingsPage({ client, platform }: { client: DaemonClient; platf
   const hasDaemonRestart = !!client.restartDaemon;
   const { visibleGroups, matchedItems } = useMemo(() => {
     const available = (item: SettingsItemDef) =>
-      (item.id !== "loginAgent" || hasLoginAgent) && (item.id !== "daemonRestart" || hasDaemonRestart);
+      (item.id !== "loginAgent" || hasLoginAgent) && (item.id !== "daemonRestart" || hasDaemonRestart) &&
+      (item.id !== "optionAsMeta" || platform === "darwin");
     return { visibleGroups: searchGroups(query, t, available), matchedItems: searchItems(query, t, available) };
     // t는 렌더마다 만들어지지만 같은 언어에서는 같은 번역을 돌려준다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, language, hasLoginAgent, hasDaemonRestart]);
+  }, [query, language, hasLoginAgent, hasDaemonRestart, platform]);
 
   const openResult = (item: SettingsItemDef) => {
     setGroup(item.group);
     setHighlight({ id: item.id });
   };
+  const active = Math.min(activeResult, matchedItems.length - 1);
 
   // 검색으로 현재 그룹이 목록에서 빠지면 첫 결과로 옮겨 준다(빈 화면 방지).
   useEffect(() => {
@@ -158,13 +165,26 @@ export function SettingsPage({ client, platform }: { client: DaemonClient; platf
             value={query}
             placeholder={t("settings.searchPlaceholder")}
             aria-label={t("settings.search")}
-            onChange={(event) => setQuery(event.target.value)}
-            aria-keyshortcuts={matchedItems.length === 1 ? "Enter" : undefined}
+            onChange={(event) => { setQuery(event.target.value); setActiveResult(0); }}
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={matchedItems.length > 0}
+            aria-controls={matchedItems.length > 0 ? "settings-results-list" : undefined}
+            aria-activedescendant={matchedItems.length > 0 ? `settings-result-${active}` : undefined}
+            aria-keyshortcuts={matchedItems.length > 0 ? "Enter" : undefined}
             onKeyDown={(event) => {
-              if (event.key !== "Enter" || matchedItems.length !== 1 ||
-                  event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              // 한글 후보 창의 키는 입력기가 처리한다. WebKit은 조합 확정 때 keyCode 229만 보내기도 한다.
+              if (matchedItems.length === 0 || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                const next = Math.max(0, Math.min(matchedItems.length - 1, active + (event.key === "ArrowDown" ? 1 : -1)));
+                setActiveResult(next);
+                resultsRef.current?.children[next]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+              } else if (event.key === "Enter") {
+                openResult(matchedItems[active]);
+              } else {
+                return;
+              }
               event.preventDefault();
-              openResult(matchedItems[0]);
             }}
           />
           {visibleGroups.map(entry => (
@@ -181,12 +201,13 @@ export function SettingsPage({ client, platform }: { client: DaemonClient; platf
           {visibleGroups.length === 0 ? <p className="muted settings-search-none" role="status">{t("settings.searchNone")}</p> : null}
           {matchedItems.length > 0 ? (
             <div className="settings-results">
-              <h2>{t("settings.searchResults")}</h2>
-              <ul>
-                {matchedItems.map(entry => (
-                  <li key={entry.id}>
+              <h2 id="settings-results-title">{t("settings.searchResults")}</h2>
+              <ul ref={resultsRef} id="settings-results-list" role="listbox" aria-labelledby="settings-results-title">
+                {matchedItems.map((entry, index) => (
+                  <li key={entry.id} id={`settings-result-${index}`} role="option" aria-selected={index === active}>
                     <button
                       type="button"
+                      onMouseMove={() => setActiveResult(index)}
                       onClick={() => openResult(entry)}
                     >
                       <span>{t(entry.labelKey)}</span>
@@ -232,6 +253,7 @@ export function SettingsPage({ client, platform }: { client: DaemonClient; platf
           ))}
           {panel("shortcuts", <ShortcutsPanel platform={platform} />)}
           {panel("integrations", <IntegrationPanel />)}
+          {panel("hosts", hosts ? <HostsPanel manager={hosts} client={client} /> : <></>)}
           {panel("missions", <MissionSettings client={client} />)}
           {panel("compatibility", (
             <>

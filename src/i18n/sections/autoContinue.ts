@@ -5,8 +5,8 @@
 import type { SectionMessages } from "../core";
 
 export const ko = {
-  "autoContinue.armed": "네트워크 끊김 감지 — 회복되면 자동으로 continue를 보냅니다",
-  "autoContinue.fired": "네트워크 회복 — continue를 보냈습니다",
+  "autoContinue.armed": "네트워크 끊김 감지 — 회복되면 알려 드립니다",
+  "autoContinue.fired": "네트워크 회복 — 그 터미널에 continue를 입력해 이어 가세요",
   "autoContinue.disarmed": "자동 계속을 걷었습니다: {reason}",
 
   "autoContinue.reason.session-gone": "터미널이 종료됨",
@@ -18,8 +18,8 @@ export const ko = {
 };
 
 export const en = {
-  "autoContinue.armed": "Network is down — will send continue automatically once it recovers",
-  "autoContinue.fired": "Network recovered — sent continue",
+  "autoContinue.armed": "Network is down — you will be told when it recovers",
+  "autoContinue.fired": "Network recovered — type continue in that terminal to resume",
   "autoContinue.disarmed": "Auto-continue stopped: {reason}",
 
   "autoContinue.reason.session-gone": "the terminal ended",

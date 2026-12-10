@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { watchGitBranch, type GitBranchInfo } from "./gitBranch";
+import { ControllerContext } from "../../app/controllerContext";
 
 /** 폴링 결과가 같으면 상태를 갈아 끼우지 않는다(4초마다 헤더 리렌더 방지). */
 function sameBranch(a: GitBranchInfo | null, b: GitBranchInfo | null): boolean {
@@ -19,17 +20,28 @@ function sameBranch(a: GitBranchInfo | null, b: GitBranchInfo | null): boolean {
  */
 export function GitBranchBadge({ leafId, cwd }: { leafId: string; cwd: string | null }): JSX.Element | null {
   const { t } = useI18n();
+  const controller = useContext(ControllerContext);
+  const hostId = useWorkbenchStore((state) => state.panes[leafId]?.hostId ?? "local");
   const [branch, setBranch] = useState<GitBranchInfo | null>(null);
 
   useEffect(() => {
     setBranch(null);
     useWorkbenchStore.getState().paneProject(leafId, null);
     if (!cwd) return;
-    return watchGitBranch(cwd, (next) => {
+    const update = (next: GitBranchInfo | null) => {
       useWorkbenchStore.getState().paneProject(leafId, next?.top_level ?? null);
       setBranch((previous) => (sameBranch(previous, next) ? previous : next));
-    });
-  }, [cwd, leafId]);
+    };
+    if (hostId === "local") return watchGitBranch(cwd, update);
+    let active = true;
+    const refresh = () => {
+      if (!controller) { update(null); return; }
+      void controller.gitBranchForPane(leafId, cwd).then((next) => { if (active) update(next); });
+    };
+    refresh();
+    const timer = setInterval(refresh, 4000);
+    return () => { active = false; clearInterval(timer); };
+  }, [cwd, leafId, hostId, controller]);
 
   if (!branch) return null;
   const label = t(branch.detached ? "terminal.git.detached" : "terminal.git.branch", {

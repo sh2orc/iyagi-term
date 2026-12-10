@@ -72,6 +72,7 @@ const TERMINAL_PAGE_COMMANDS: ReadonlySet<NativeMenuCommand> = new Set<NativeMen
   "focus-pane-right",
   "focus-pane-up",
   "focus-pane-down",
+  "next-awaiting",
   "copy-selection",
   "paste-terminal",
   "select-all-terminal",
@@ -167,6 +168,9 @@ function runCommand(command: NativeMenuCommand, deps: NativeMenuCommandDeps): vo
     case "resume-all":
       // 결과는 toast·대기열 패널로 보이므로 터미널 화면으로 돌아갈 필요가 없다.
       void controller.resumeAllSuspended();
+      return;
+    case "next-awaiting":
+      controller.dispatchShortcut(command);
       return;
     case "close-pane":
       if (leafId) controller.requestClosePanes([leafId]);

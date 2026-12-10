@@ -8,7 +8,7 @@
  *   복사한다. 입력을 자동 실행하지 않는다.
  */
 
-import { useContext, useEffect, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import type { Candidate } from "../../generated/Candidate";
 import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
@@ -186,6 +186,7 @@ export function ResultImport(props: {
   const chosen = selected ?? recommended;
   const { status, copy } = useCopy();
   const [terminalNote, setTerminalNote] = useState<string | null>(null);
+  const opening = useRef(false);
 
   const rows: Array<{ kind: ImportCommandKind; label: string; help: string | null }> = [
     { kind: "merge", label: t("missions.result.importMerge"), help: t("missions.result.importMergeHelp") },
@@ -194,16 +195,23 @@ export function ResultImport(props: {
   ];
 
   const openInTerminal = async () => {
-    // 클립보드 쓰기는 사용자 동작 안에서 먼저 한다(탭 전환 전에).
-    const ok = await copyText(commands[chosen]);
-    const message = ok ? t("missions.result.openTerminalCopied") : t("missions.result.copyFailed");
-    if (controller) {
-      const tabId = controller.newTab();
-      controller.createFirstPane(tabId, mission.repository_path);
-      controller.toast(message);
-      setTerminalNote(null);
-    } else {
-      setTerminalNote(message);
+    // 클립보드 쓰기를 기다리는 사이 두 번째 클릭이 들어오면 터미널 탭이 둘 열렸다.
+    if (opening.current) return;
+    opening.current = true;
+    try {
+      // 클립보드 쓰기는 사용자 동작 안에서 먼저 한다(탭 전환 전에).
+      const ok = await copyText(commands[chosen]);
+      const message = ok ? t("missions.result.openTerminalCopied") : t("missions.result.copyFailed");
+      if (controller) {
+        const tabId = controller.newTab();
+        controller.createFirstPane(tabId, mission.repository_path);
+        controller.toast(message);
+        setTerminalNote(null);
+      } else {
+        setTerminalNote(message);
+      }
+    } finally {
+      opening.current = false;
     }
   };
 

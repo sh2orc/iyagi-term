@@ -12,7 +12,7 @@
 export type SplitAxis = "row" | "column";
 
 export type SplitNode =
-  | { kind: "leaf"; id: string; session_id: string | null; view_id: string }
+  | { kind: "leaf"; id: string; session_id: string | null; view_id: string; host_id?: string }
   | {
       kind: "split";
       id: string;
@@ -49,8 +49,17 @@ export const SPLIT_NO_SPACE_MESSAGE = "분할할 공간이 부족합니다";
 export const DIVIDER_STEP = 0.02;
 export const DIVIDER_STEP_LARGE = 0.1;
 
-export function makeLeaf(id: string, view_id: string, session_id: string | null = null): SplitNode {
-  return { kind: "leaf", id, session_id, view_id };
+export function makeLeaf(
+  id: string,
+  view_id: string,
+  session_id: string | null = null,
+  host_id?: string,
+): SplitNode {
+  return { kind: "leaf", id, session_id, view_id, ...(host_id && host_id !== "local" ? { host_id } : {}) };
+}
+
+export function leafHostId(node: SplitNode): string {
+  return node.kind === "leaf" ? node.host_id ?? "local" : "local";
 }
 
 export function leafCount(node: SplitNode | null): number {
@@ -139,7 +148,7 @@ export interface SplitOptions {
 export function split(
   node: SplitNode,
   leafId: string,
-  newLeaf: { id: string; view_id: string; session_id?: string | null },
+  newLeaf: { id: string; view_id: string; session_id?: string | null; host_id?: string },
   opts: SplitOptions,
 ): SplitNode | null {
   const newLeafNode: SplitNode = {
@@ -147,6 +156,7 @@ export function split(
     id: newLeaf.id,
     view_id: newLeaf.view_id,
     session_id: newLeaf.session_id ?? null,
+    ...(newLeaf.host_id && newLeaf.host_id !== "local" ? { host_id: newLeaf.host_id } : {}),
   };
   if (node.kind === "leaf") {
     if (node.id !== leafId) return null;

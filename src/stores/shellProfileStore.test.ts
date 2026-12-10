@@ -75,3 +75,21 @@ describe("shellProfileStore", () => {
     expect(state.custom).toHaveLength(0);
   });
 });
+
+it("저장소가 가득 차거나 막혀도 기본 셸 저장·셸 추가가 예외 없이 이번 실행 동안 반영된다", () => {
+  // 예전에는 setDefault가 던져서 셸 선택 대화상자가 닫히기만 하고 터미널이 열리지 않았다.
+  const storage = new MemoryStorage();
+  const useStore = createShellProfileStore(storage);
+  vi.spyOn(storage, "setItem").mockImplementation(() => {
+    throw new DOMException("quota", "QuotaExceededError");
+  });
+  vi.spyOn(storage, "removeItem").mockImplementation(() => {
+    throw new DOMException("blocked", "SecurityError");
+  });
+  const profile = customProfile("fish", "/opt/homebrew/bin/fish", []);
+  expect(() => useStore.getState().setDefault("zsh")).not.toThrow();
+  expect(useStore.getState().addCustom(profile)).toBe(true);
+  expect(useStore.getState().defaultProfileId).toBe("zsh");
+  expect(useStore.getState().custom.map((p) => p.id)).toEqual([profile.id]);
+  expect(() => useStore.persist.clearStorage()).not.toThrow();
+});

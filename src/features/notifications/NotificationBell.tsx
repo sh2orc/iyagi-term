@@ -9,7 +9,7 @@
  *   패널 하단에 붙여넣기용 등록 조각을 제공한다.
  */
 
-import { useContext, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { ControllerContext } from "../../app/controllerContext";
@@ -17,8 +17,14 @@ import { useSurfaceFocus } from "../../app/focusTerminal";
 import { interventionKindKey, selectUnreadCount, useNotificationStore, type NotificationItem } from "./notificationStore";
 import { listLeaves } from "../terminal/splitTree";
 import { openMissionTabAndSync } from "../missions/store";
+import { copyText } from "../missions/ResultImport";
 import { missionNotificationKindKey } from "./missionNotifications";
 import { useController } from "../../app/controllerContext";
+import { automationDraftNeedsReview } from "../automation/automationSpec";
+import { isAutomationDraftStale } from "../automation/draftFreshness";
+import { useAutomationStore } from "../automation/automationStore";
+import { useNow } from "../terminal/lastOutput";
+import { liveTerminals, terminalLabels } from "../automation/automationForm";
 
 export function NotificationBell(): JSX.Element | null {
   const { t } = useI18n();
@@ -33,10 +39,30 @@ export function NotificationBell(): JSX.Element | null {
   // 표시줄의 패널과 같은 규칙으로 돌려준다(focusTerminal.ts). 패널이 다른 화면으로 가며
   // 닫히거나(자동 입력·AI 작업) 다른 컨트롤이 초점을 갖고 있으면 그대로 둔다.
   useSurfaceFocus(open, controller, bellRef);
+  // 바깥(터미널 포함)을 누르면 닫는다 — 구독 사용량 패널과 같은 규칙. 예전에는 벨을 다시 누르거나 항목을
+  // 골라야만 닫혀 터미널을 가린 채 남았다. capture: xterm이 mousedown을 삼켜도 먼저 닫는다.
+  const rootRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (event: MouseEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setPanelOpen(false);
+    };
+    window.addEventListener("mousedown", onPointer, true);
+    return () => window.removeEventListener("mousedown", onPointer, true);
+  }, [open, setPanelOpen]);
   if (items.length === 0 && !open) return null;
 
   return (
-    <div className="notif">
+    <div
+      ref={rootRef}
+      className="notif"
+      // Esc는 벨·패널에 초점이 있을 때만 닫는다 — 터미널의 Esc는 셸(에이전트 중단 등)의 것이다.
+      onKeyDown={(event) => {
+        if (!open || event.key !== "Escape") return;
+        event.stopPropagation();
+        setPanelOpen(false);
+      }}
+    >
       <button
         ref={bellRef}
         type="button"
@@ -62,9 +88,17 @@ export function NotificationBell(): JSX.Element | null {
 }
 
 function NotificationPanel(props: { onClose: () => void }): JSX.Element {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [reviewedDraft, setReviewedDraft] = useState<{ id: string; text: string | undefined; stale: boolean } | null>(null);
+  const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
   const items = useNotificationStore((s) => s.items);
+  const rules = useAutomationStore((s) => s.rules);
+  const tabs = useWorkbenchStore((s) => s.tabs);
+  const panes = useWorkbenchStore((s) => s.panes);
+  const targetLabels = useMemo(() => terminalLabels(liveTerminals(tabs, panes)), [tabs, panes]);
+  // 마지막 출력 시각은 고빈도 구독 없이 읽고, 패널이 열린 동안 공유 틱으로 신선도를 다시 계산한다.
+  useNow();
   const setActiveTab = useWorkbenchStore((s) => s.setActiveTab);
   const focusPane = useWorkbenchStore((s) => s.focusPane);
   const controller = useController();
@@ -90,7 +124,9 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
   const sessionPane = (sessionId: string | null) =>
     sessionId === null
       ? undefined
-      : Object.values(useWorkbenchStore.getState().panes).find((p) => p.sessionId === sessionId);
+      : Object.values(useWorkbenchStore.getState().panes).find(
+        (p) => p.sessionId === sessionId && p.phase !== "exited" && p.phase !== "failed",
+      );
 
   const focusSession = (item: NotificationItem): void => {
     const state = useWorkbenchStore.getState();
@@ -113,6 +149,67 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
     props.onClose();
   };
 
+  // 초안은 사람이 보낸다 — 글만 복사해 그 터미널로 데려가면 붙여넣고 보내기만 남는다.
+  const draftContext = (item: NotificationItem) => {
+    const rule = rules.find((candidate) => candidate.rule_id === item.automationRuleId);
+    const target = rule?.targets.find((candidate) => candidate.session_id === item.sessionId);
+    return { rule, target };
+  };
+  const draftStale = (item: NotificationItem): boolean =>
+    item.draftText !== undefined && item.sessionId !== null
+      && isAutomationDraftStale(item.sessionId, Date.parse(item.at), draftContext(item).target);
+  const canRegenerate = (item: NotificationItem): boolean => {
+    const { rule, target } = draftContext(item);
+    return draftStale(item) && rule?.status === "active" && rule.spec.writer != null
+      && target?.phase === "paused" && target.reason_code === "cli-draft" && target.in_flight !== true;
+  };
+  const draftCopyKey = (item: NotificationItem): string => {
+    const stale = draftStale(item);
+    const reviewed = reviewedDraft?.id === item.id && reviewedDraft.text === item.draftText && reviewedDraft.stale === stale;
+    if (stale) return reviewed ? "automation.draft.copyStale" : "automation.draft.reviewStale";
+    if (automationDraftNeedsReview(item.draftText)) {
+      return reviewed ? "notifications.action.copyReviewedDraft" : "notifications.action.reviewDraft";
+    }
+    return "notifications.action.copyDraft";
+  };
+  const draftActionLabel = (action: string, item: NotificationItem): string => {
+    const terminal = item.sessionId === null ? null : targetLabels.get(item.sessionId) ?? item.sessionId;
+    return t("automation.draft.actionFor", {
+      action,
+      target: terminal === null ? item.title : `${item.title} · ${terminal}`,
+    });
+  };
+  const regenerateDraft = async (item: NotificationItem): Promise<void> => {
+    if (!item.automationRuleId || !item.sessionId || regeneratingId !== null) return;
+    setRegeneratingId(item.id);
+    try {
+      await controller.regenerateAutomationDraft(item.automationRuleId, item.sessionId);
+      controller.toast(t("automation.draft.regenerateRequested"));
+    } catch (error) {
+      controller.toast(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRegeneratingId(null);
+    }
+  };
+
+  const copyDraft = async (item: NotificationItem): Promise<void> => {
+    const stale = draftStale(item);
+    const reviewed = reviewedDraft?.id === item.id && reviewedDraft.text === item.draftText && reviewedDraft.stale === stale;
+    if ((stale || automationDraftNeedsReview(item.draftText)) && !reviewed) {
+      setReviewedDraft({ id: item.id, text: item.draftText, stale });
+      setExpandedId(item.id);
+      return;
+    }
+    if (!(await copyText(item.draftText ?? ""))) {
+      // 패널은 열어 둔다 — 상세 내용을 펼쳐 글을 직접 고를 수 있다.
+      controller.toast(t("notifications.draft.copyFailed"));
+      return;
+    }
+    useNotificationStore.getState().acknowledge(item.id);
+    if (sessionPane(item.sessionId)) focusSession(item);
+    controller.toast(t("notifications.draft.copied"));
+  };
+
   return (
     <div className="notif-panel" role="dialog" aria-label={t("notifications.panel")}>
       <div className="notif-header">
@@ -133,7 +230,7 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
             <li
               key={item.id}
               className={`notif-item${item.acknowledged ? "" : " unread"}${
-                item.notificationType === "quota_auto_resume_stale" && item.sessionId !== null
+                (item.notificationType === "quota_auto_resume_stale" && item.sessionId !== null) || item.draftText
                   ? " has-action"
                   : ""
               }`}
@@ -143,10 +240,10 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
                   {t(notificationKindKey(item))}
                 </span>
                 <span className="notif-title">{item.title}</span>
-                <span className="notif-at">{new Date(item.at).toLocaleTimeString()}</span>
+                <span className="notif-at">{new Date(item.at).toLocaleTimeString(language)}</span>
               </button>
-              {/* quota 재개 포기(stale): pane이 살아 있을 때만 "재개"를 건넨다.
-                  Enter 전송은 이 클릭이라는 사용자 제스처로만 나간다(§2.1). */}
+              {/* quota 재개 포기(stale): pane이 살아 있을 때만 그 터미널로 데려간다 — Enter는 사람이 친다
+                  (그새 AI CLI가 끝났으면 셸이 받는다). */}
               {item.notificationType === "quota_auto_resume_stale" && item.sessionId !== null ? (
                 <button
                   type="button"
@@ -154,14 +251,47 @@ function NotificationPanel(props: { onClose: () => void }): JSX.Element {
                   onClick={(e) => {
                     e.stopPropagation();
                     useNotificationStore.getState().acknowledge(item.id);
-                    controller.resumeAgentInPane(item.sessionId ?? "");
+                    controller.focusAgentToResume(item.sessionId ?? "");
                     props.onClose();
                   }}
                 >
                   {t("notifications.action.resume")}
                 </button>
+              ) : item.draftText ? (
+                <>
+                  {canRegenerate(item) ? (
+                    <button
+                      type="button"
+                      className="notif-action"
+                      aria-label={draftActionLabel(t(regeneratingId === item.id ? "automation.draft.regenerating" : "automation.draft.regenerate"), item)}
+                      disabled={regeneratingId !== null}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void regenerateDraft(item);
+                      }}
+                    >
+                      {t(regeneratingId === item.id ? "automation.draft.regenerating" : "automation.draft.regenerate")}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="notif-action"
+                    aria-label={draftActionLabel(t(draftCopyKey(item)), item)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void copyDraft(item);
+                    }}
+                  >
+                    {t(draftCopyKey(item))}
+                  </button>
+                </>
               ) : item.kind === "resource" && item.workloadId ? (
                 <ResourceActions notificationId={item.id} workloadId={item.workloadId} />
+              ) : null}
+              {draftStale(item) ? <p role="status">{t("automation.draft.stale")}</p> : null}
+              {reviewedDraft?.id === item.id && reviewedDraft.text === item.draftText
+                && reviewedDraft.stale === draftStale(item) && automationDraftNeedsReview(item.draftText) ? (
+                <p role="note">{t("notifications.draft.riskWarning")}</p>
               ) : null}
               {item.detail?.trim() ? (
                 <div className="notif-detail">

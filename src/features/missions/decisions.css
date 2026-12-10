@@ -254,21 +254,21 @@
   font-size: 12px;
 }
 
-.mission-team-row {
+.mission-team-editor-row {
   display: grid;
   grid-template-columns: minmax(10em, 1fr) auto;
   align-items: center;
   gap: 2px 8px;
 }
 
-.mission-team-row label {
+.mission-team-editor-row label {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
 
-.mission-team-row select {
+.mission-team-editor-row select {
   min-width: 0;
   max-width: 22em;
 }

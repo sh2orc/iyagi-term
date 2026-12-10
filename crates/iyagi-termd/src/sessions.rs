@@ -39,6 +39,7 @@ use crate::state::DaemonState;
 pub struct ViewEntry {
     pub view_id: ViewId,
     pub access: AttachAccess,
+    pub client_label: Option<String>,
     /// Control connection that attached this view; its linked data
     /// connection receives the output frames.
     pub conn: ConnectionId,
@@ -2041,6 +2042,7 @@ mod data_queue_tests {
             ConnHandle {
                 conn_id: ConnectionId::generate(),
                 role: ConnRole::Data,
+                origin: crate::ipc::Origin::Local,
                 linked_control: None,
                 tx,
                 coalesced: std::sync::Mutex::new(CoalescedOut::default()),
@@ -2655,6 +2657,7 @@ mod journal_tick_tests {
             ViewEntry {
                 view_id,
                 access: AttachAccess::Reader,
+                client_label: None,
                 conn: ConnectionId::generate(),
                 epoch: session.current_epoch(),
                 next_seq: 1,
@@ -2695,6 +2698,27 @@ mod flush_failure_tests {
             .custom_flags(libc::O_NONBLOCK)
             .open(path)
             .expect("open the FIFO for reading")
+    }
+
+    /// 읽는 쪽을 닫고, 어디에도 읽는 쪽이 남지 않을 때까지 기다린다. 다른 시험 스레드가
+    /// 막 fork한 자식은 exec(close-on-exec)할 때까지 이 fd의 사본을 쥐고, 그동안은 쓰기가
+    /// 도착한다. 읽는 쪽이 없는 FIFO는 O_NONBLOCK 쓰기 열기를 ENXIO로 거절한다.
+    #[cfg(unix)]
+    fn close_reader(reader: std::fs::File, path: &Path) {
+        drop(reader);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .is_ok()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a FIFO reader stayed open elsewhere"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// 파일 대신 FIFO를 둔 뒤 그 위에 연 저널 writer와 그 읽는 쪽. 읽는 쪽을 닫으면
@@ -2869,7 +2893,8 @@ mod flush_failure_tests {
         assert!(journal_failure_to_report(&journals, &mut episode).is_none());
 
         // 두 터미널의 저널 쓰기가 함께 실패한다(디스크 하나의 일).
-        drop((a_reader, b_reader));
+        close_reader(a_reader, &a_path);
+        close_reader(b_reader, &b_path);
         assert!(write(&a, "lost", 1_000), "커널이 쓰기를 거절한다");
         assert!(write(&b, "lost", 1_000));
 
@@ -2900,7 +2925,7 @@ mod flush_failure_tests {
         let _b_reader = fifo_reader(&b_path);
         assert!(!write(&b, "back", 3_000));
         assert!(journal_failure_to_report(&journals, &mut episode).is_none());
-        drop(a_reader);
+        close_reader(a_reader, &a_path);
         assert!(write(&a, "again", 4_000));
         let (reported, _) = journal_failure_to_report(&journals, &mut episode)
             .expect("새 회차는 다시 알림 건이 된다");
@@ -2963,6 +2988,15 @@ mod flush_failure_tests {
                 .append_resize(80, 24)
                 .expect("initial size record");
         }
+        // 세션 actor도 이 저널을 자기 시계(프로세스가 뜬 뒤의 ms)로 tick한다. 시험의 시각은
+        // 그 시계가 닿지 않는 곳에 둔다 — 사이에 든 actor의 flush가 `last_flush_ms`를
+        // 옮기면 시험의 flush가 "아직 차례 아님"이 되어 실패가 나지 않는다.
+        const T: u64 = 1 << 40;
+        let actor_tick = |at: u64| {
+            let _ = inner.lock().unwrap_or_else(|p| p.into_inner()).tick(at);
+        };
+        // 병렬 실행에서 실제로 난 틈: 바꾼 writer가 아직 flush 전일 때 actor가 돈다.
+        actor_tick(3_700);
         let ledger_tmp = data_dir.join("governance-ledger.json.tmp");
         // 원장에는 실제 워크로드와 상관없는 id를 적는다 — 세션 종료 경로와 섞이지 않게.
         let ledger_workload = WorkloadId::generate();
@@ -2990,7 +3024,7 @@ mod flush_failure_tests {
         };
         let mut notices = FailureNotices::default();
         assert!(
-            !write(&inner, "first", 0),
+            !write(&inner, "first", T),
             "읽는 쪽이 있는 동안은 쓰기가 도착한다"
         );
         check(state, &mut notices);
@@ -3000,8 +3034,8 @@ mod flush_failure_tests {
         );
 
         // 저널(읽는 쪽을 닫는다)과 원장(임시 파일 자리를 막는다)의 쓰기가 함께 실패한다.
-        drop(reader);
-        assert!(write(&inner, "lost", 1_000), "커널이 쓰기를 거절한다");
+        close_reader(reader, &fifo);
+        assert!(write(&inner, "lost", T + 1_000), "커널이 쓰기를 거절한다");
         std::fs::create_dir(&ledger_tmp).expect("block the ledger temp file");
         suspend(10);
         assert!(state.governance_ledger.is_write_failing());
@@ -3031,7 +3065,7 @@ mod flush_failure_tests {
         );
 
         // 실패가 이어져도 같은 회차는 다시 알리지 않는다.
-        assert!(write(&inner, "more", 2_000));
+        assert!(write(&inner, "more", T + 2_000));
         suspend(11);
         check(state, &mut notices);
         assert_eq!(posted("journal_flush_failed").len(), 1);
@@ -3039,22 +3073,50 @@ mod flush_failure_tests {
 
         // 둘 다 나으면 회차가 끝나고, 다음 실패는 다시 알린다.
         reader = fifo_reader(&fifo);
-        assert!(!write(&inner, "back", 3_000));
+        // 읽는 쪽이 돌아온 뒤 actor가 먼저 flush하려 해도 차례는 시험이 쥔다.
+        actor_tick(4_300);
+        assert!(!write(&inner, "back", T + 3_000));
         std::fs::remove_dir(&ledger_tmp).expect("unblock");
         state.governance_ledger.note_resumed(&ledger_workload);
         check(state, &mut notices);
         assert_eq!(posted("journal_flush_failed").len(), 1);
         assert_eq!(posted("ledger_write_failed").len(), 1);
-        drop(reader);
-        assert!(write(&inner, "again", 4_000));
+        close_reader(reader, &fifo);
+        assert!(write(&inner, "again", T + 4_000));
         std::fs::create_dir(&ledger_tmp).expect("block again");
         suspend(12);
         next_millisecond();
         check(state, &mut notices);
+        // 병렬 실행 700여 번 중 한 번 여기서 1건만 남았고 재현되지 않았다 — 다음 실패가
+        // 갈래(세션이 끝나 저널을 놓았나·왜 / 실패 중이 아닌가 / 알림 링)를 가리키게 상태를 남긴다.
+        let seen = format!(
+            "session holds its journal: {}, workload: {:?}, failing: {}, ring: {:?}",
+            entry
+                .journal_inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some(),
+            state.workload_entry(&launched.workload_id).map(|w| {
+                let w = w.lock().unwrap_or_else(|p| p.into_inner());
+                format!("{:?}, exit {:?}", w.state, w.exit_code)
+            }),
+            inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_flush_failing(),
+            state
+                .interventions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .recent()
+                .iter()
+                .map(|notice| notice.report.report_id.clone())
+                .collect::<Vec<_>>()
+        );
         assert_eq!(
             posted("journal_flush_failed").len(),
             2,
-            "새 회차는 다시 알린다"
+            "새 회차는 다시 알린다 — {seen}"
         );
         assert_eq!(posted("ledger_write_failed").len(), 2);
         std::fs::remove_dir(&ledger_tmp).expect("unblock");

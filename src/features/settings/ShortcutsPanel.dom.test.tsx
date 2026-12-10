@@ -5,6 +5,7 @@ import { usePreferences } from "../../store/preferences";
 import { t } from "../../i18n";
 import { OVERRIDABLE_ACTIONS } from "../terminal/shortcuts";
 import { ShortcutsPanel } from "./ShortcutsPanel";
+import { shortcutHints } from "./shortcutHints";
 
 let host: HTMLDivElement;
 let root: Root;
@@ -59,4 +60,16 @@ it("Alt 조합은 받지 않는다 — Alt를 빼고 다른 조합으로 저장�
   expect(usePreferences.getState().shortcutOverrides).toEqual({});
   expect(host.textContent).toContain(t("settings.shortcuts.error.reserved"));
   expect(host.querySelector(".shortcut-capturing")).not.toBeNull();
+});
+
+it("겹치는 조합은 기록 중인 행 바로 아래에서 어느 동작과 겹치는지 알린다", () => {
+  // 예전에는 목록 맨 아래에 "다른 동작이 이미…"만 떠서, 긴 목록에서는 화면 밖이었고 상대 동작도 알 수 없었다.
+  const row = document.activeElement!.closest("li");
+  expect(press(document.activeElement!, "t", "KeyT", { metaKey: true }).defaultPrevented).toBe(true);
+  expect(usePreferences.getState().shortcutOverrides).toEqual({});
+  const alert = host.querySelector<HTMLElement>('[role="alert"]');
+  expect(alert?.closest("li")).toBe(row);
+  const newTab = shortcutHints("darwin").find((hint) => hint.action === "new-tab")!;
+  expect(alert?.textContent).toBe(t("settings.shortcuts.error.conflicts", { action: t(newTab.labelKey) }));
+  expect(alert?.textContent).toContain(t(newTab.labelKey));
 });

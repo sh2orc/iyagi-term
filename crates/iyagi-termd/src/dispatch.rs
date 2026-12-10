@@ -286,7 +286,7 @@ pub async fn route(
             let state = Arc::clone(&state);
             // 읽기 전용 조회 — 엔진 잠금·저장소를 기다리는 동안 같은 연결의 attach·입력을 막지 않는다.
             return defer_blocking(&request.id, move || {
-                encode(&crate::automation::list(&state)).map(Some)
+                encode(&crate::automation::list(&state)?).map(Some)
             });
         }
         methods::AUTOMATION_UPDATE => {
@@ -333,6 +333,49 @@ pub async fn route(
             });
         }
         methods::RETENTION_SET_LIMIT => retention_set_limit(&state, &request.params).map(Some),
+        methods::SUMMARY_CONFIG_GET => encode(&state.summary.config()).map(Some),
+        methods::SUMMARY_CONFIG_SET => summary_config_set(&state, &request.params).map(Some),
+        methods::SUMMARY_LIST => summary_list(&state, &request.params).map(Some),
+        methods::SUMMARY_SET => summary_set(&state, &request.params).map(Some),
+        methods::SUMMARY_RUN_NOW => {
+            let state = Arc::clone(&state);
+            let params = request.params.clone();
+            run_blocking(move || summary_run_now(&state, &params).map(Some)).await
+        }
+        methods::REMOTE_STATUS => remote_status(&state).map(Some),
+        methods::REMOTE_ENABLE => remote_enable(&state, &request.params).map(Some),
+        methods::REMOTE_DISABLE => remote_disable(&state).map(Some),
+        methods::REMOTE_PAIR_BEGIN => remote_pair_begin(&state, &request.params).map(Some),
+        methods::REMOTE_DEVICES => Ok(Some(json!({ "devices": state.remote.devices() }))),
+        methods::REMOTE_REVOKE => remote_revoke(&state, &request.params).map(Some),
+        methods::HOST_INFO => Ok(Some(host_info(&state))),
+        methods::HOST_LIST_CLIS => {
+            run_blocking(|| encode(&term_integrations::system::scan_clis()).map(Some)).await
+        }
+        methods::HOST_LOCATE_PROGRAM => {
+            let params = request.params.clone();
+            run_blocking(move || host_locate_program(&params).map(Some)).await
+        }
+        methods::HOST_LIST_SHELLS => {
+            run_blocking(|| encode(&term_integrations::system::detect_shells()).map(Some)).await
+        }
+        methods::HOST_QUERY_VERSION => host_query_version(&request.params).await.map(Some),
+        methods::HOST_GIT_BRANCH => host_git_branch(&request.params).await.map(Some),
+        methods::HOST_UPLOAD_BEGIN => {
+            let state = Arc::clone(&state);
+            let params = request.params.clone();
+            run_blocking(move || host_upload_begin(&state, &params).map(Some)).await
+        }
+        methods::HOST_UPLOAD_CHUNK => {
+            let state = Arc::clone(&state);
+            let params = request.params.clone();
+            run_blocking(move || host_upload_chunk(&state, &params).map(Some)).await
+        }
+        methods::HOST_UPLOAD_END => {
+            let state = Arc::clone(&state);
+            let params = request.params.clone();
+            run_blocking(move || host_upload_end(&state, &params).map(Some)).await
+        }
         methods::DAEMON_SHUTDOWN => daemon_shutdown(&state, &request.params).map(Some),
         other => Err(RpcError::new(
             ErrorCode::InvalidArgument,
@@ -1644,6 +1687,40 @@ fn workload_processes(
     Ok(json!({ "processes": page, "next_cursor": next_cursor }))
 }
 
+fn validate_client_label(label: Option<&str>) -> Result<(), RpcError> {
+    if label.is_some_and(|label| {
+        label.chars().count() > term_contracts::session::limits::CLIENT_LABEL_MAX_CHARS
+    }) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidArgument,
+            "client_label must be at most 64 characters",
+        ));
+    }
+    Ok(())
+}
+
+fn owner_changed_payload(
+    session_id: &SessionId,
+    old_owner: Option<&ViewId>,
+    new_owner: &ViewId,
+    epoch: &str,
+    new_owner_label: Option<&str>,
+) -> serde_json::Value {
+    let mut payload = json!({
+        "session_id": session_id,
+        "old_owner": old_owner,
+        "new_owner": new_owner,
+        "epoch": epoch,
+    });
+    if let Some(label) = new_owner_label {
+        payload
+            .as_object_mut()
+            .expect("owner payload is an object")
+            .insert("new_owner_label".to_owned(), json!(label));
+    }
+    payload
+}
+
 fn session_attach(
     state: &Arc<DaemonState>,
     conn: &ConnectionId,
@@ -1651,9 +1728,10 @@ fn session_attach(
 ) -> Result<serde_json::Value, RpcError> {
     let params: AttachParams = serde_json::from_value(params.clone())
         .map_err(|e| RpcError::new(ErrorCode::InvalidArgument, e.to_string()))?;
+    validate_client_label(params.client_label.as_deref())?;
     let session = crate::session_recovery::load(state, &params.session_id)?;
 
-    // Attach limit: 2 views per session (spec §4).
+    // Attach limit: 4 views per session (spec §4).
     {
         let views = session.views.lock().unwrap_or_else(|p| p.into_inner());
         if !views.contains_key(&params.view_id)
@@ -1727,6 +1805,7 @@ fn session_attach(
             ViewEntry {
                 view_id: params.view_id.clone(),
                 access: params.access,
+                client_label: params.client_label.clone(),
                 conn: conn.clone(),
                 epoch: epoch.clone(),
                 // 보존된 헤드부터 재생한다(잘리지 않았으면 seq 1, spec §5).
@@ -1783,12 +1862,13 @@ fn session_attach(
         state.bump_revision();
         state.broadcast_control(
             term_contracts::rpc::RpcEventKind::SessionOwnerChanged,
-            json!({
-                "session_id": params.session_id,
-                "old_owner": old,
-                "new_owner": params.view_id,
-                "epoch": epoch,
-            }),
+            owner_changed_payload(
+                &params.session_id,
+                Some(&old),
+                &params.view_id,
+                &epoch,
+                params.client_label.as_deref(),
+            ),
         );
     }
 
@@ -2499,6 +2579,196 @@ fn session_relief(
         .map_err(|e| RpcError::new(ErrorCode::DaemonUnavailable, e.to_string()))
 }
 
+fn host_info(state: &Arc<DaemonState>) -> serde_json::Value {
+    let config = state.remote.config();
+    json!({
+        "host_name": config.host_name,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "home_dir": term_integrations::shell_profiles::home_dir()
+            .map(|path| path.to_string_lossy().into_owned()),
+        "daemon_build": crate::ipc::build_version(),
+    })
+}
+
+fn required_host_str<'a>(params: &'a serde_json::Value, field: &str) -> Result<&'a str, RpcError> {
+    params
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, format!("{field} missing")))
+}
+
+fn host_locate_program(params: &serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    let name = required_host_str(params, "name")?;
+    if !term_integrations::system::is_bare_program_name(name) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidArgument,
+            "program name must be a bare file name",
+        ));
+    }
+    encode(&term_integrations::system::locate_program(name))
+}
+
+async fn host_query_version(params: &serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    let program = required_host_str(params, "program")?;
+    let arg = required_host_str(params, "arg")?;
+    let version = term_integrations::system::query_version(program, arg)
+        .await
+        .map_err(|error| error.into_rpc())?;
+    encode(&version)
+}
+
+async fn host_git_branch(params: &serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    let cwd = required_host_str(params, "cwd")?;
+    let branch = term_integrations::system::git_branch(cwd)
+        .await
+        .map_err(|error| error.into_rpc())?;
+    encode(&branch)
+}
+
+fn host_upload_begin(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let name = required_host_str(params, "name")?;
+    let size = params
+        .get("size")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "size must be an integer"))?;
+    let upload_id = state.uploads.begin(name, size)?;
+    Ok(json!({ "upload_id": upload_id }))
+}
+
+fn host_upload_chunk(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let upload_id = required_host_str(params, "upload_id")?;
+    let seq = params
+        .get("seq")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "seq must be an integer"))?;
+    let data_b64 = required_host_str(params, "data_b64")?;
+    let received = state.uploads.chunk(upload_id, seq, data_b64)?;
+    Ok(json!({ "received": received }))
+}
+
+fn host_upload_end(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let upload_id = required_host_str(params, "upload_id")?;
+    let path = state.uploads.end(upload_id)?;
+    Ok(json!({ "path": path }))
+}
+
+fn remote_status(state: &Arc<DaemonState>) -> Result<serde_json::Value, RpcError> {
+    let config = state.remote.config();
+    let listener = match state.remote.listener_status() {
+        crate::remote::RemoteListenerStatus::Disabled => json!({ "state": "disabled" }),
+        crate::remote::RemoteListenerStatus::Open(address) => {
+            json!({ "state": "open", "address": address.to_string() })
+        }
+        crate::remote::RemoteListenerStatus::AddressRejected(reason) => {
+            json!({ "state": "address_rejected", "reason": reason })
+        }
+        crate::remote::RemoteListenerStatus::BindFailed(reason) => {
+            json!({ "state": "bind_failed", "reason": reason })
+        }
+    };
+    Ok(json!({
+        "enabled": config.enabled,
+        "listen": config.listen,
+        "host_id": state.remote.host_id().to_string(),
+        "host_name": config.host_name,
+        "listener": listener,
+        "connected_devices": state.connected_remote_devices(),
+    }))
+}
+
+fn remote_enable(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let listen = match params.get("listen") {
+        None => None,
+        Some(serde_json::Value::String(listen)) => Some(listen.clone()),
+        Some(_) => {
+            return Err(RpcError::new(
+                ErrorCode::InvalidArgument,
+                "listen must be a socket address string",
+            ));
+        }
+    };
+    state
+        .remote
+        .set_enabled(true, listen)
+        .map_err(|_| RpcError::new(ErrorCode::DaemonUnavailable, "could not save remote config"))?;
+    remote_status(state)
+}
+
+fn remote_disable(state: &Arc<DaemonState>) -> Result<serde_json::Value, RpcError> {
+    state
+        .remote
+        .set_enabled(false, None)
+        .map_err(|_| RpcError::new(ErrorCode::DaemonUnavailable, "could not save remote config"))?;
+    state.close_remote_connections();
+    state
+        .remote
+        .set_listener_status(crate::remote::RemoteListenerStatus::Disabled);
+    remote_status(state)
+}
+
+fn remote_pair_begin(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    if params
+        .get("device_name")
+        .is_some_and(|value| !value.is_string())
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidArgument,
+            "device_name must be a string",
+        ));
+    }
+    let (code, expires_at_ms) = state.remote.begin_pairing(crate::remote::wall_now_ms());
+    let config = state.remote.config();
+    Ok(json!({
+        "code": code,
+        "expires_at_ms": expires_at_ms,
+        "listen": config.listen,
+        "host_id": state.remote.host_id().to_string(),
+        "host_name": config.host_name,
+    }))
+}
+
+fn remote_revoke(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let device_id = params
+        .get("device_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "device_id missing"))?;
+    let device_id: iroh::EndpointId = device_id.parse().map_err(|_| {
+        RpcError::new(
+            ErrorCode::InvalidArgument,
+            "device_id must be an EndpointId",
+        )
+    })?;
+    let revoked = state.remote.revoke(&device_id).map_err(|_| {
+        RpcError::new(
+            ErrorCode::DaemonUnavailable,
+            "could not save remote devices",
+        )
+    })?;
+    if revoked {
+        state.close_remote_device(&device_id);
+    }
+    Ok(json!({ "revoked": revoked }))
+}
+
 /// `relief.set_policy` — 데몬 전체의 자동 완화 스위치(08 §2).
 /// 끄는 것만으로는 이미 양보 중인 세션이 복원되지 않는다: NORMAL 회복
 /// 경로나 수동 복원이 되돌린다.
@@ -2666,7 +2936,7 @@ fn session_take_control(
             "view already owns the session",
         ));
     }
-    {
+    let new_owner_label = {
         let views = session.views.lock().unwrap_or_else(|p| p.into_inner());
         let view = views
             .get(&view_id)
@@ -2677,7 +2947,8 @@ fn session_take_control(
                 "view not attached by this connection",
             ));
         }
-    }
+        view.client_label.clone()
+    };
 
     // Swap: new writer, old writer demoted; fresh epoch for the new writer.
     let new_epoch = uuid::Uuid::new_v4().to_string();
@@ -2704,12 +2975,13 @@ fn session_take_control(
     state.bump_revision();
     state.broadcast_control(
         term_contracts::rpc::RpcEventKind::SessionOwnerChanged,
-        json!({
-            "session_id": session_id,
-            "old_owner": old_owner,
-            "new_owner": view_id,
-            "epoch": new_epoch,
-        }),
+        owner_changed_payload(
+            &session_id,
+            old_owner.as_ref(),
+            &view_id,
+            &new_epoch,
+            new_owner_label.as_deref(),
+        ),
     );
     Ok(json!({ "epoch": new_epoch, "owner": view_id }))
 }
@@ -2831,6 +3103,31 @@ fn daemon_shutdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_label_limit_counts_unicode_characters() {
+        assert!(validate_client_label(None).is_ok());
+        assert!(validate_client_label(Some(&"맥".repeat(64))).is_ok());
+        assert!(validate_client_label(Some(&"맥".repeat(65))).is_err());
+    }
+
+    #[test]
+    fn owner_changed_label_is_present_only_when_attached() {
+        let session = SessionId::generate();
+        let old_owner = ViewId::generate();
+        let new_owner = ViewId::generate();
+        let with_label = owner_changed_payload(
+            &session,
+            Some(&old_owner),
+            &new_owner,
+            "epoch",
+            Some("phone"),
+        );
+        assert_eq!(with_label["new_owner_label"], "phone");
+        let without_label =
+            owner_changed_payload(&session, Some(&old_owner), &new_owner, "epoch", None);
+        assert!(without_label.get("new_owner_label").is_none());
+    }
 
     #[test]
     fn hook_reports_from_another_process_tree_are_foreign() {
@@ -3173,4 +3470,47 @@ mod resize_tests {
         drop(pending_b);
         assert!(!session_b.resize_in_flight.load(Ordering::Acquire));
     }
+}
+
+fn summary_config_set(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let config: term_contracts::summary::SummaryConfig = serde_json::from_value(params.clone())
+        .map_err(|error| RpcError::new(ErrorCode::InvalidArgument, error.to_string()))?;
+    encode(&state.summary.set_config(config)?)
+}
+
+fn summary_list(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let params: term_contracts::summary::SummaryListParams = serde_json::from_value(params.clone())
+        .map_err(|error| RpcError::new(ErrorCode::InvalidArgument, error.to_string()))?;
+    encode(&term_contracts::summary::SummaryListResult {
+        items: state.summary.list(state, params.session_ids),
+    })
+}
+
+fn summary_set(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let params: term_contracts::summary::SummarySetParams = serde_json::from_value(params.clone())
+        .map_err(|error| RpcError::new(ErrorCode::InvalidArgument, error.to_string()))?;
+    encode(
+        &state
+            .summary
+            .set_enabled(state, params.session_id, params.enabled)?,
+    )
+}
+
+fn summary_run_now(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let params: term_contracts::summary::SummaryRunNowParams =
+        serde_json::from_value(params.clone())
+            .map_err(|error| RpcError::new(ErrorCode::InvalidArgument, error.to_string()))?;
+    encode(&state.summary.run_now(state, params.session_id)?)
 }

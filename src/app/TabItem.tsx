@@ -8,7 +8,8 @@ import { AgentIcon } from "../features/terminal/AgentIcon";
  * "편집 중인가"만 알면 된다.
  */
 
-import { useEffect, useContext, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useContext, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useI18n } from "../i18n";
 import { ActionMenu, actionMenuPosition, type ActionMenuItem } from "./ActionMenu";
 import { ControllerContext } from "./controllerContext";
@@ -46,6 +47,8 @@ export interface TabItemProps {
   terminalTabCount?: number;
   active: boolean;
   running?: boolean;
+  /** 활동 점이 꺼진 뒤에도 아직 열어 보지 않은 출력이 있는 탭. */
+  unreadOutput?: boolean;
   /** 끝난/실패 pane이 있어 아직 사용자가 안 본 탭(W1-3 조용한 배지). */
   finished?: boolean;
   /** 대기 중(QUEUED) 작업이 있는 탭. */
@@ -159,12 +162,13 @@ function tabAgentActivity(
   let best: { activity: AgentActivity; agent: string } | null = null;
   for (const leaf of listLeaves(root)) {
     const pane = panes[leaf.id];
-    if (!pane?.agent || pane.phase !== "live") continue;
+    const agent = pane?.agent;
+    if (!agent || pane.phase !== "live") continue;
     const activity = resolveAgentActivity(
-      pane.agent,
+      agent,
       typeof pane.sessionId === "string" && activeSessions.has(pane.sessionId),
     );
-    const candidate = { activity, agent: pane.agent.agent };
+    const candidate = { activity, agent: agent.agent };
     if (activity === "waiting") return candidate;
     if (activity === "working" && best?.activity !== "working") best = candidate;
     else if (best === null) best = candidate;
@@ -185,8 +189,18 @@ export function LiveTabItem(props: TabItemProps): JSX.Element {
 
 function TerminalTabItem(props: Omit<TabItemProps, "tab"> & { tab: TerminalTab }): JSX.Element {
   const root = props.tab.root;
-  const activeSessions = useTerminalActivity(s => s.sessions);
-  const running = useWorkbenchStore(s => listLeaves(root).some(leaf => {
+  const leaves = useMemo(() => listLeaves(root), [root]);
+  const sessionIds = useWorkbenchStore(useShallow(s => leaves.map(leaf => s.panes[leaf.id]?.sessionId)));
+  // 이 탭에서 출력 중인 세션이 바뀔 때만 활동 표시를 갱신한다.
+  const activeSessions = useTerminalActivity(useShallow(s => {
+    const active = new Set<string>();
+    for (const id of sessionIds) {
+      if (id && s.sessions.has(id)) active.add(id);
+    }
+    return active;
+  }));
+  const unreadOutput = useTerminalActivity(s => sessionIds.some(id => id !== null && id !== undefined && s.unread.has(id)));
+  const running = useWorkbenchStore(s => leaves.some(leaf => {
     const pane = s.panes[leaf.id];
     if (!pane?.sessionId || pane.phase === "exited") return false;
     const workload = pane.workloadId === null ? undefined : s.workloadById.get(pane.workloadId);
@@ -194,17 +208,21 @@ function TerminalTabItem(props: Omit<TabItemProps, "tab"> & { tab: TerminalTab }
     if (pane.phase !== "live") return false;
     return activeSessions.has(pane.sessionId);
   }));
-  const finished = useWorkbenchStore(s => listLeaves(root).some(leaf => {
+  const finished = useWorkbenchStore(s => leaves.some(leaf => {
     const pane = s.panes[leaf.id];
     return pane?.phase === "exited" || pane?.phase === "failed";
   }));
-  // 미확인 개입 신호가 이 탭의 세션에 붙어 있으면 배지(W1-5).
+  // 아직 와 보지 않은 개입 요청이 이 탭의 세션에 붙어 있으면 배지(W1-5). 벨을 열어 목록만 본 것으로는
+  // 꺼지지 않는다 — 다른 탭의 요청을 잃지 않게. 이 탭에 오면(알림 항목을 눌러 와도) 꺼진다.
   const intervention = useNotificationStore(s => s.items.some(item => {
     const sessionId = item.sessionId;
-    if (item.kind !== "intervention" || item.acknowledged || sessionId === null) return false;
-    return listLeaves(root).some((leaf) => s2SessionMatch(leaf.id, sessionId));
+    if (item.kind !== "intervention" || !item.awaitingVisit || sessionId === null) return false;
+    return leaves.some((leaf) => s2SessionMatch(leaf.id, sessionId));
   }));
-  const queued = useWorkbenchStore(s => listLeaves(root).some(leaf => {
+  useEffect(() => {
+    if (props.active && intervention) useNotificationStore.getState().visitSessions(sessionIds);
+  }, [props.active, intervention, sessionIds]);
+  const queued = useWorkbenchStore(s => leaves.some(leaf => {
     const pane = s.panes[leaf.id];
     if (!pane?.workloadId) return false;
     return s.workloadById.get(pane.workloadId)?.state === "QUEUED";
@@ -213,14 +231,14 @@ function TerminalTabItem(props: Omit<TabItemProps, "tab"> & { tab: TerminalTab }
   const relief = useWorkbenchStore((s) => tabAutoRelief(s, root));
   // 자원 배지(W2): 이 탭의 살아 있는 pane 중 최대 CPU·RAM — 자원 관리가
   // "살아 있는 에이전트"에 상시 보이는 최소 증명이다.
-  // 객체를 새로 만드는 selector는 Object.is 비교를 항상 실패시켜 모든 탭이
-  // 매 스토어 갱신마다 다시 그려진다 — 원시값 둘로 구독한다.
-  const usageCpu = useWorkbenchStore((s) => maxPaneUsage(s.panes, root).cpu);
-  const usageRam = useWorkbenchStore((s) => maxPaneUsage(s.panes, root).ram);
+  // usage·활동 요약도 결과가 같으면 다시 그리지 않게 얕게 비교한다.
+  const { cpu: usageCpu, ram: usageRam, activitySummary } = useWorkbenchStore(useShallow((s) => ({
+    ...maxPaneUsage(s.panes, root),
+    activitySummary: tabAgentActivity(s.panes, root, activeSessions),
+  })));
   const usage = usageCpu === null && usageRam === null ? null : { cpuCores: usageCpu, residentBytes: usageRam };
-  // 타이틀 앞 활동 마커(원시값 둘로 구독 — 위 usage와 같은 이유).
-  const activity = useWorkbenchStore((s) => tabAgentActivity(s.panes, root, activeSessions)?.activity ?? null);
-  const activityAgent = useWorkbenchStore((s) => tabAgentActivity(s.panes, root, activeSessions)?.agent ?? null);
+  const activity = activitySummary?.activity ?? null;
+  const activityAgent = activitySummary?.agent ?? null;
   // 사용량 한도 리셋(막힌 pane 중 최소 — undefined=없음, null=시각 모름).
   // 카운트다운 갱신은 배지 컴포넌트의 공유 티커가 담당한다(탭 전체 재렌더 없음).
   const usageLimitResetsAt = useWorkbenchStore((s) => tabUsageLimitResetsAt(s.panes, root));
@@ -228,6 +246,7 @@ function TerminalTabItem(props: Omit<TabItemProps, "tab"> & { tab: TerminalTab }
     <TabItem
       {...props}
       running={running}
+      unreadOutput={unreadOutput}
       finished={finished}
       queued={queued}
       intervention={intervention}
@@ -313,6 +332,7 @@ export function TabItem({
   tabCount,
   active,
   running = false,
+  unreadOutput = false,
   finished = false,
   queued = false,
   intervention = false,
@@ -350,7 +370,9 @@ export function TabItem({
   // 깜빡인다. 마커 문구는 pane 헤더와 같은 키를 쓴다.
   const activityLabel = agentId && agentActivity ? agentActivityLabel(agentActivity, agentId) : null;
   const showRunningDot = running && agentActivity === null;
-  const tabTooltip = activityLabel ?? (showRunningDot ? t("app.tabRunning") : undefined);
+  const tabTooltip = !active && unreadOutput
+    ? t("app.tabUnreadOutput")
+    : activityLabel ?? (showRunningDot ? t("app.tabRunning") : undefined);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
   /**
    * 탭 메뉴(04-ui §2-5): 이름 → 자리 옮기기 → 합치기 → 닫기 순서다. 지금
@@ -382,6 +404,13 @@ export function TabItem({
         // 누른 채 움직이면 끌기(순서 바꾸기·합치기) — 임계값 전에 떼면 위의 클릭 그대로다.
         onPointerDown={renaming ? undefined : onLayoutDragStart}
         onDoubleClick={renaming || !canRename ? undefined : onRenameStart}
+        // 가운데 버튼 = ×(브라우저·VS Code·iTerm2와 같다). 누를 때 막아야 Windows 자동 스크롤·Linux 붙여넣기가 시작되지 않는다.
+        onMouseDown={renaming ? undefined : (event) => { if (event.button === 1) event.preventDefault(); }}
+        onAuxClick={renaming ? undefined : (event) => {
+          if (event.button !== 1) return;
+          event.preventDefault();
+          onClose();
+        }}
         onContextMenu={renaming ? undefined : (event) => {
           event.preventDefault();
           onSelect();
@@ -424,10 +453,26 @@ export function TabItem({
                 ) : null}
               </span>
             ) : null}
-            <span className={`tab-title${agentId ? ` agent-${agentId}` : ""}`}>
+            <span
+              className={`tab-title${agentId ? ` agent-${agentId}` : ""}`}
+              // 폭 상한으로 잘렸을 때만 전체 이름을 툴팁으로 — 다 보이는 탭은 탭의 활동 툴팁을 그대로 둔다.
+              onMouseEnter={(event) => {
+                const name = event.currentTarget;
+                if (name.scrollWidth > name.clientWidth) name.title = title;
+                else name.removeAttribute("title");
+              }}
+            >
               {agentId ? <AgentIcon agent={agentId} /> : null}
               {title}
             </span>
+            {!active && unreadOutput ? (
+              <span
+                className="tab-unread-output"
+                role="img"
+                aria-label={t("app.tabUnreadOutput")}
+                title={t("app.tabUnreadOutput")}
+              />
+            ) : null}
             {/* mission 탭 배지: 상태 우선 한 개. 낭독 영역이 아니다(결정 필요 전환만 MissionTabItem이 알린다). */}
             {missionBadge ? (
               <span

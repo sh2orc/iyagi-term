@@ -68,6 +68,26 @@ pub fn is_allowed_method(method: &str) -> bool {
             | methods::AUTOMATION_AI_CLEAR
             | methods::AUTOMATION_AI_TEST
             | methods::AUTOMATION_AI_MODELS
+            | methods::SUMMARY_LIST
+            | methods::SUMMARY_SET
+            | methods::SUMMARY_RUN_NOW
+            | methods::SUMMARY_CONFIG_GET
+            | methods::SUMMARY_CONFIG_SET
+            | methods::REMOTE_STATUS
+            | methods::REMOTE_ENABLE
+            | methods::REMOTE_DISABLE
+            | methods::REMOTE_PAIR_BEGIN
+            | methods::REMOTE_DEVICES
+            | methods::REMOTE_REVOKE
+            | methods::HOST_INFO
+            | methods::HOST_LIST_CLIS
+            | methods::HOST_LOCATE_PROGRAM
+            | methods::HOST_LIST_SHELLS
+            | methods::HOST_QUERY_VERSION
+            | methods::HOST_GIT_BRANCH
+            | methods::HOST_UPLOAD_BEGIN
+            | methods::HOST_UPLOAD_CHUNK
+            | methods::HOST_UPLOAD_END
             | methods::RETENTION_SET_LIMIT
             | methods::DAEMON_SHUTDOWN
             | mission_methods::MISSION_CREATE
@@ -140,8 +160,13 @@ fn validate_epoch(epoch: &str) -> Result<(), RpcError> {
 pub async fn bridge_connect(
     state: State<'_, BridgeState>,
     data_dir: Option<String>,
+    host_id: Option<String>,
 ) -> Result<HelloResult, RpcError> {
-    let mut inner = state.inner.lock().await;
+    let host = state
+        .host(host_id.as_deref())
+        .await
+        .map_err(BridgeError::into_rpc)?;
+    let mut inner = host.lock().await;
     inner
         .connect(data_dir.as_deref())
         .await
@@ -151,8 +176,15 @@ pub async fn bridge_connect(
 /// Open the data connection using the single-use data token minted by
 /// `bridge_connect`. Idempotent while the data connection is alive.
 #[tauri::command]
-pub async fn bridge_open_data(state: State<'_, BridgeState>) -> Result<(), RpcError> {
-    let mut inner = state.inner.lock().await;
+pub async fn bridge_open_data(
+    state: State<'_, BridgeState>,
+    host_id: Option<String>,
+) -> Result<(), RpcError> {
+    let host = state
+        .host(host_id.as_deref())
+        .await
+        .map_err(BridgeError::into_rpc)?;
+    let mut inner = host.lock().await;
     inner.open_data().await.map_err(BridgeError::into_rpc)
 }
 
@@ -160,10 +192,14 @@ pub async fn bridge_open_data(state: State<'_, BridgeState>) -> Result<(), RpcEr
 /// calls wait on the OS credential store (which can ask the user) or on the
 /// external API itself (`automation.ai.test` gives up after 30 s daemon-side),
 /// so a 5 s limit would report a healthy daemon as gone and reconnect.
+/// `binding.probe` runs the CLI itself: installation probe, local self-check
+/// (12 s budget) and a Codex model listing (8 s), one after another.
 fn rpc_timeout(method: &str) -> Duration {
     match method {
         methods::AUTOMATION_AI_TEST | methods::AUTOMATION_AI_MODELS => Duration::from_secs(50),
         methods::AUTOMATION_AI_SET | methods::AUTOMATION_AI_CLEAR => Duration::from_secs(60),
+        mission_methods::BINDING_PROBE => Duration::from_secs(30),
+        methods::SUMMARY_RUN_NOW => Duration::from_secs(55),
         _ => RPC_TIMEOUT,
     }
 }
@@ -177,13 +213,18 @@ pub async fn bridge_rpc(
     id: String,
     method: String,
     params: Value,
+    host_id: Option<String>,
 ) -> Result<Value, RpcError> {
     validate_rpc_id(&id)?;
     if !is_allowed_method(&method) {
         return Err(invalid_argument("method is not allowed through the bridge"));
     }
     let conn = {
-        let inner = state.inner.lock().await;
+        let host = state
+            .host(host_id.as_deref())
+            .await
+            .map_err(BridgeError::into_rpc)?;
+        let inner = host.lock().await;
         inner
             .control()
             .ok_or_else(|| RpcError::new(ErrorCode::DaemonUnavailable, "bridge is not connected"))?
@@ -220,8 +261,13 @@ pub async fn bridge_subscribe_session(
     session_id: String,
     view_id: String,
     on_output: Channel<Value>,
+    host_id: Option<String>,
 ) -> Result<(), RpcError> {
-    let inner = state.inner.lock().await;
+    let host = state
+        .host(host_id.as_deref())
+        .await
+        .map_err(BridgeError::into_rpc)?;
+    let inner = host.lock().await;
     if inner.data().is_none() {
         return Err(RpcError::new(
             ErrorCode::InvalidState,
@@ -240,8 +286,13 @@ pub async fn bridge_unsubscribe_session(
     state: State<'_, BridgeState>,
     session_id: String,
     view_id: String,
+    host_id: Option<String>,
 ) -> Result<(), RpcError> {
-    let inner = state.inner.lock().await;
+    let host = state
+        .host(host_id.as_deref())
+        .await
+        .map_err(BridgeError::into_rpc)?;
+    let inner = host.lock().await;
     inner.unsubscribe_session(&session_id, &view_id);
     Ok(())
 }
@@ -251,8 +302,13 @@ pub async fn bridge_unsubscribe_session(
 pub async fn bridge_subscribe_events(
     state: State<'_, BridgeState>,
     on_event: Channel<Value>,
+    host_id: Option<String>,
 ) -> Result<(), RpcError> {
-    let inner = state.inner.lock().await;
+    let host = state
+        .host(host_id.as_deref())
+        .await
+        .map_err(BridgeError::into_rpc)?;
+    let inner = host.lock().await;
     inner.push_event_channel(on_event);
     Ok(())
 }
@@ -264,6 +320,7 @@ pub async fn bridge_ack(
     session_id: String,
     epoch: String,
     through_seq: String,
+    host_id: Option<String>,
 ) -> Result<(), RpcError> {
     let session = SessionId::parse(&session_id)
         .map_err(|_| invalid_argument("session_id must be a UUID v4"))?;
@@ -276,7 +333,11 @@ pub async fn bridge_ack(
         through_seq: through,
     };
     let conn = {
-        let inner = state.inner.lock().await;
+        let host = state
+            .host(host_id.as_deref())
+            .await
+            .map_err(BridgeError::into_rpc)?;
+        let inner = host.lock().await;
         inner.data().ok_or_else(|| {
             RpcError::new(ErrorCode::DaemonUnavailable, "data connection is not open")
         })?
@@ -291,8 +352,15 @@ pub async fn bridge_ack(
 
 /// Close both connections. The daemon itself stays alive (02 §1-5).
 #[tauri::command]
-pub async fn bridge_disconnect(state: State<'_, BridgeState>) -> Result<(), RpcError> {
-    let mut inner = state.inner.lock().await;
+pub async fn bridge_disconnect(
+    state: State<'_, BridgeState>,
+    host_id: Option<String>,
+) -> Result<(), RpcError> {
+    let host = state
+        .host(host_id.as_deref())
+        .await
+        .map_err(BridgeError::into_rpc)?;
+    let mut inner = host.lock().await;
     inner.shutdown();
     Ok(())
 }
@@ -300,15 +368,30 @@ pub async fn bridge_disconnect(state: State<'_, BridgeState>) -> Result<(), RpcE
 /// Cheap revision getter for UI staleness checks (01 §4: UI discards older
 /// snapshots). Lock-free — never blocks connection work.
 #[tauri::command]
-pub fn bridge_revision(state: State<'_, BridgeState>) -> u64 {
-    state.revision.load(std::sync::atomic::Ordering::SeqCst)
+pub async fn bridge_revision(
+    state: State<'_, BridgeState>,
+    host_id: Option<String>,
+) -> Result<u64, RpcError> {
+    let host = state
+        .host(host_id.as_deref())
+        .await
+        .map_err(BridgeError::into_rpc)?;
+    let inner = host.lock().await;
+    Ok(inner.revision())
 }
 
 /// Read-only liveness probe used by the frontend watchdog. This distinguishes
 /// a silently closed data stream from a healthy control RPC connection.
 #[tauri::command]
-pub async fn bridge_connection_status(state: State<'_, BridgeState>) -> Result<Value, RpcError> {
-    let inner = state.inner.lock().await;
+pub async fn bridge_connection_status(
+    state: State<'_, BridgeState>,
+    host_id: Option<String>,
+) -> Result<Value, RpcError> {
+    let host = state
+        .host(host_id.as_deref())
+        .await
+        .map_err(BridgeError::into_rpc)?;
+    let inner = host.lock().await;
     let (control_alive, data_alive) = inner.connection_status();
     Ok(serde_json::json!({
         "control_alive": control_alive,
@@ -575,30 +658,18 @@ fn claude_usage_call(
     })
 }
 
-fn shell_quote(value: &str) -> String {
-    #[cfg(unix)]
-    {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
-    #[cfg(windows)]
-    {
-        // PowerShell interprets a quoted executable as a string, not a command.
-        // A path without shell metacharacters works unquoted in both PowerShell
-        // and cmd.exe, including Codex's hook runner.
-        if value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '\\' | '/' | '.' | '_' | '-'))
-        {
-            value.to_string()
-        } else {
-            format!("\"{}\"", value.replace('"', ""))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The daemon runs the installation probe, a local self-check (12 s budget)
+    /// and, for Codex, a model listing (8 s) in a row. Cutting it at 5 s showed
+    /// BUSY and the transparent retry ran the whole probe a second time.
+    #[test]
+    fn binding_probe_outlasts_the_daemon_side_probe_budget() {
+        assert!(rpc_timeout(mission_methods::BINDING_PROBE) >= Duration::from_secs(2 + 12 + 8));
+        assert_eq!(rpc_timeout("system.snapshot"), RPC_TIMEOUT);
+    }
 
     #[test]
     fn method_allowlist_excludes_hello_and_session_ack() {
@@ -850,10 +921,7 @@ fn hook_command(agent: Option<&str>) -> String {
 
 /// 명령 조립(순수): 이미 셸용으로 인용된 바이너리 토큰 + 서브커맨드.
 fn hook_command_from(binary: &str, agent: Option<&str>) -> String {
-    match agent {
-        Some(name) => format!("{binary} hook --agent {name}"),
-        None => format!("{binary} hook"),
-    }
+    term_integrations::hook_command::from_token(binary, agent)
 }
 
 /// 데몬 바이너리를 hook 명령에 박을 셸 토큰으로 만든다.
@@ -867,7 +935,7 @@ fn hook_command_from(binary: &str, agent: Option<&str>) -> String {
 /// 맨몸 `iyagi-termd`로 폴백한다.
 fn hook_binary_token(located: Option<std::path::PathBuf>) -> String {
     match absolute_daemon_binary(located) {
-        Some(path) => shell_quote(&path.to_string_lossy()),
+        Some(path) => term_integrations::hook_command::shell_quote(&path.to_string_lossy()),
         None => crate::bridge::daemon_manager::daemon_binary_name().to_string(),
     }
 }

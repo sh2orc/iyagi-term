@@ -157,7 +157,8 @@ export function SubscriptionUsageIndicator(): JSX.Element {
         <section ref={popover} className="subscription-popover" role="dialog" aria-label={t("monitor.quota.title")}>
           <header>
             <strong>{t("monitor.quota.title")}</strong>
-            <button type="button" tabIndex={0} disabled={loading} onClick={() => void refresh(true)}>
+            {/* aria-disabled, not disabled: opened by mouse mid-refresh, a disabled first button leaves focus in the terminal (Esc goes to xterm). */}
+            <button type="button" tabIndex={0} aria-disabled={loading || undefined} onClick={() => { if (!loading) void refresh(true); }}>
               {loading ? t("monitor.quota.loading") : t("monitor.quota.refresh")}
             </button>
           </header>

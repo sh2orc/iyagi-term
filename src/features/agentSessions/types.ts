@@ -89,6 +89,26 @@ export function sessionDisplayLabel(title: string | null | undefined, sessionId:
   return title && title.trim().length > 0 ? title : shortSessionId(sessionId);
 }
 
+/**
+ * 끝난 채 "이어서 열기"를 기다리는 pane — 같은 대화를 가리키는 pane은 첫 것만 센다(두 번 띄우지 않는다).
+ * 이미 시작 줄에서 차례를 기다리는 pane은 뺀다.
+ */
+export function panesAwaitingResume<P extends { phase: string; resume?: AgentResumeInfo | null; pendingStart?: unknown }>(
+  panes: Iterable<P>,
+): Array<P & { resume: AgentResumeInfo }> {
+  const seen = new Set<string>();
+  const waiting: Array<P & { resume: AgentResumeInfo }> = [];
+  for (const pane of panes) {
+    const { resume } = pane;
+    if (pane.phase !== "exited" || !resume || pane.pendingStart) continue;
+    const key = `${resume.agent}:${resume.agentSessionId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    waiting.push({ ...pane, resume });
+  }
+  return waiting;
+}
+
 /** CLI가 문서화한 재개 명령 — 툴팁에 원문 그대로 보여 준다. */
 export function resumeCommand(agent: string, sessionId: string): string | null {
   if (agent === "claude") return `claude --resume ${sessionId}`;

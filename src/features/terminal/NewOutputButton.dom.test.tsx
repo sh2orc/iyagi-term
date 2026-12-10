@@ -1,0 +1,109 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ControllerContext } from "../../app/controllerContext";
+import { t } from "../../i18n";
+import type { SessionController } from "./sessionController";
+import { AT_BOTTOM, NewOutputButton, nextNewOutputState } from "./NewOutputButton";
+
+describe("nextNewOutputState", () => {
+  it("올라가 있는 동안 쓰인 출력만 새 출력이고, 맨 아래로 오면 지운다 — 바뀌지 않으면 같은 객체", () => {
+    expect(nextNewOutputState(AT_BOTTOM, false, true)).toBe(AT_BOTTOM);
+    const away = nextNewOutputState(AT_BOTTOM, true, false);
+    expect(away).toEqual({ away: true, fresh: false });
+    expect(nextNewOutputState(away, true, false)).toBe(away);
+    const fresh = nextNewOutputState(away, true, true);
+    expect(fresh).toEqual({ away: true, fresh: true });
+    // 더 굴려 올라가도(쓰기 없음) 알림은 남는다.
+    expect(nextNewOutputState(fresh, true, false)).toBe(fresh);
+    expect(nextNewOutputState(fresh, false, false)).toEqual(AT_BOTTOM);
+  });
+});
+
+describe("NewOutputButton", () => {
+  type Listener = () => void;
+  let host: HTMLDivElement;
+  let root: Root;
+  let scroll: Listener[];
+  let write: Listener[];
+  let active: { type: string; viewportY: number; baseY: number };
+  let element: HTMLDivElement;
+  let wheels: number;
+  const scrollToBottom = vi.fn(() => {
+    active.viewportY = active.baseY;
+    for (const listener of scroll) listener();
+  });
+  const fire = (listeners: Listener[]) => act(() => { for (const listener of [...listeners]) listener(); });
+  const subscribe = (list: Listener[]) => (listener: Listener) => {
+    list.push(listener);
+    return { dispose: () => list.splice(list.indexOf(listener), 1) };
+  };
+  const button = () => host.querySelector<HTMLButtonElement>("button.new-output-below");
+
+  beforeEach(() => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    scroll = [];
+    write = [];
+    wheels = 0;
+    active = { type: "normal", viewportY: 100, baseY: 100 };
+    element = document.createElement("div");
+    element.innerHTML = '<div class="xterm-screen"></div><textarea></textarea>';
+    element.querySelector(".xterm-screen")!.addEventListener("wheel", () => { wheels += 1; });
+    document.body.appendChild(element);
+    const terminal = { buffer: { active }, onScroll: subscribe(scroll), onWriteParsed: subscribe(write), scrollToBottom, element };
+    const controller = { registry: { get: (viewId: string) => (viewId === "v1" ? { terminal } : undefined) } };
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() => root.render(
+      <ControllerContext.Provider value={controller as unknown as SessionController}>
+        <NewOutputButton viewId="v1" />
+      </ControllerContext.Provider>,
+    ));
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    element.remove();
+    scrollToBottom.mockClear();
+    vi.unstubAllGlobals();
+  });
+
+  it("맨 아래의 출력과 출력 없는 스크롤에는 없고, 올라가 있는 동안 출력이 오면 뜬다", () => {
+    fire(write);
+    expect(button()).toBeNull();
+    active.viewportY = 60;
+    fire(scroll);
+    expect(button()).toBeNull();
+    active.baseY = 101;
+    fire(write);
+    expect(button()?.textContent).toBe(t("terminal.newOutputBelow"));
+    // 손으로 맨 아래까지 돌아오면 사라진다.
+    active.viewportY = active.baseY;
+    fire(scroll);
+    expect(button()).toBeNull();
+  });
+
+  it("누르면 맨 아래로 가고 키보드를 터미널에 돌려주며, 그 위에서 굴린 휠은 터미널로 간다", () => {
+    active.viewportY = 10;
+    fire(write);
+    act(() => { button()!.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 100 })); });
+    expect(wheels).toBe(1);
+    act(() => button()!.click());
+    expect(scrollToBottom).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(element.querySelector("textarea"));
+    expect(button()).toBeNull();
+  });
+
+  it("전체 화면 앱의 대체 버퍼에서는 뜨지 않고, 내리면 구독을 푼다", () => {
+    active.type = "alternate";
+    active.viewportY = 0;
+    fire(write);
+    expect(button()).toBeNull();
+    act(() => root.unmount());
+    expect(scroll).toHaveLength(0);
+    expect(write).toHaveLength(0);
+    root = createRoot(host);
+  });
+});

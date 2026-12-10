@@ -17,12 +17,11 @@ async function scrollToFirstLine(page: Page, pane: Locator) {
 }
 
 test("finished terminal keeps history visible and scrollable, and connecting it continues below that history", async ({ page }) => {
-  await page.goto("/", { waitUntil: "load" });
-  await page.evaluate(async () => {
-    const load = (path: string) => import(path);
-    const { usePreferences } = await load("/src/store/preferences.ts");
-    usePreferences.getState().setGpuRenderer(false);
+  // This test reads xterm's DOM rows. Select that renderer before the registry is created.
+  await page.addInitScript(() => {
+    localStorage.setItem("iyagi.terminal-preferences.v1", JSON.stringify({ state: { gpuRenderer: false }, version: 0 }));
   });
+  await page.goto("/", { waitUntil: "load" });
   await page.getByRole("dialog").getByRole("button", { name: /^zsh/ }).click();
   const pane = page.locator('.pane-body[data-phase="live"]').first();
   await expect(pane).toBeVisible();

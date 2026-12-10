@@ -192,3 +192,21 @@ it("선택한 프로필을 편집하면 이번 실행에서 덮어쓴 값과 새
     policy: expect.objectContaining({ cpu_slots: 5, reservation_bytes: String(1.25 * 2 ** 30) }),
   }));
 });
+
+it("프로그램 경로가 없다는 경고 안에서 바로 프로필 편집으로 간다", async () => {
+  // 예전에는 경고가 맨 위에 있어도 경로를 넣을 "프로필 편집"은 긴 양식 맨 아래에만 있었다.
+  const profile = { ...makeProfile("agent", 1), descriptor: { ...seed.descriptor, program: "" } };
+  useProfilesStore.setState({ profiles: [profile] });
+  const onOpenProfiles = vi.fn();
+  const client = { systemSnapshot: async () => ({ capabilities: null }), workloadLaunch: vi.fn() } as unknown as DaemonClient;
+  await act(async () => root.render(
+    <ManagedRunDialog client={client} platform="darwin" onOpenProfiles={onOpenProfiles} onOpenCompatibility={vi.fn()}
+      onLaunched={vi.fn()} onClose={vi.fn()} />,
+  ));
+  const warning = [...container.querySelectorAll<HTMLElement>('[role="alert"]')].find((el) => el.textContent?.includes(t("profile.error.programRequired")));
+  expect(warning).toBeDefined();
+  const edit = [...warning!.querySelectorAll("button")].find((button) => button.textContent === t("managed.editProfile"));
+  expect(edit).toBeDefined();
+  act(() => edit!.click());
+  expect(onOpenProfiles).toHaveBeenCalledTimes(1);
+});

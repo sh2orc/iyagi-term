@@ -73,7 +73,8 @@ export function RegroupDialog({ plan }: { plan: RegroupPlan }): JSX.Element {
             {plan.groups.map((group, index) => (
               <li className="regroup-group" key={group.keepTabId ?? `group-${index}`}>
                 <span className="regroup-group-head">
-                  <span className="regroup-group-title">{terminalDisplayTitle(group.title)}</span>
+                  {/* 이름과 터미널은 한 줄에서 잘린다 — 마우스를 올리면 전체를 보인다(잘린 채로는 어느 터미널인지 가릴 수 없었다). */}
+                  <span className="regroup-group-title" title={terminalDisplayTitle(group.title)}>{terminalDisplayTitle(group.title)}</span>
                   <span className={`regroup-badge ${regroupBadgeClass(group)}`}>
                     {t(regroupBadgeKey(group))}
                   </span>
@@ -81,10 +82,11 @@ export function RegroupDialog({ plan }: { plan: RegroupPlan }): JSX.Element {
                 <span className="regroup-panes">
                   {group.leafIds.map((leafId) => {
                     const pane = panes[leafId];
+                    const name = pane ? terminalDisplayTitle(pane.title) : leafId;
                     return (
-                      <span className="regroup-pane" key={leafId}>
+                      <span className="regroup-pane" key={leafId} title={name}>
                         {pane?.agent ? <AgentIcon agent={pane.agent.agent} /> : null}
-                        {pane ? terminalDisplayTitle(pane.title) : leafId}
+                        {name}
                       </span>
                     );
                   })}

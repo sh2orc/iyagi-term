@@ -5,6 +5,8 @@
 //! 옮겼다 — 이 파일들은 `tauri::`를 전혀 쓰지 않는 순수 Rust였다:
 //!
 //! * `system` — CLI 탐색/검증, 셸 탐지, 콘솔 숨김.
+//! * `claude_hooks`/`codex_hooks` — CLI별 이벤트·판정자·동의 기반 적용.
+//! * `hook_command` — 앱과 headless CLI가 공유하는 hook 명령 인용.
 //! * `subscriptions` — Z.ai 키 저장/상태, 키 풀, 구독 사용량 조회.
 //! * `kimi` — Kimi Code 멤버십 할당량(CLI 로그인 또는 멤버십 키).
 //! * `claude_usage` — Claude Code 상태줄 사용량 캡처 스크립트 관리.
@@ -16,7 +18,10 @@
 //! re-export로 기존 경로를 유지한다.
 
 pub mod claude_usage;
+pub mod claude_hooks;
+pub mod codex_hooks;
 pub mod daemon_name;
+pub mod hook_command;
 pub mod hooks_json;
 pub mod kimi;
 pub mod powershell_profiles;

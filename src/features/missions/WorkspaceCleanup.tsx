@@ -120,7 +120,8 @@ export function WorkspaceCleanup(props: WorkspaceCleanupProps): JSX.Element | nu
 
   const summary = result ? (
     <div data-testid="workspace-cleanup-result">
-      <p className="mission-workspace-cleanup-done">
+      {/* 결과 버리기의 완료 문구처럼 알린다 — 확인창이 닫힌 뒤 화면 낭독기에는 아무 소식이 없었다. */}
+      <p className="mission-workspace-cleanup-done" role="status">
         {t("missions.workspaceCleanup.done", { removed: result.removed, size: formatStorageSize(result.freed_bytes) })}
       </p>
       {result.kept.length > 0 ? (

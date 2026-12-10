@@ -191,6 +191,7 @@ export function ResourcePanel(): JSX.Element {
                 void apply(field, { [field]: next } as Partial<GuardPolicy>);
               }}
               onInvalid={() => setError(field, t("settings.resources.error.number"))}
+              onRevert={() => setError(field, null)}
             />
             {errors[field] ? <span className="setting-error" role="alert">{errors[field]}</span> : null}
           </span>
@@ -264,6 +265,8 @@ function PolicyNumber(props: {
   disabled: boolean;
   onCommit: (value: number) => void;
   onInvalid: () => void;
+  /** 비우거나 지금 값으로 되돌려 보낼 것이 없을 때. */
+  onRevert: () => void;
 }): JSX.Element {
   const [draft, setDraft] = useState(props.value === null ? "" : String(props.value));
   useEffect(() => {
@@ -271,7 +274,12 @@ function PolicyNumber(props: {
   }, [props.value]);
   const commit = (): void => {
     const raw = draft.trim();
-    if (raw === "" || raw === String(props.value)) return;
+    if (raw === "" || Number(raw) === props.value) {
+      // 예전에는 그냥 끝나 빈 칸이나 이미 고친 값 옆에 지난 오류가 남았다 — 적용 중인 값을 다시 보인다.
+      setDraft(props.value === null ? "" : String(props.value));
+      props.onRevert();
+      return;
+    }
     const parsed = Number(raw);
     if (!Number.isFinite(parsed)) {
       props.onInvalid();

@@ -352,12 +352,12 @@ function ScheduleRow(props: {
   onCancel: (() => void) | null;
   canceling: boolean;
 }): JSX.Element {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const item = props.item;
   const pending = item.status === "pending" || item.status === "firing";
   return (
     <li className={`schedule-row schedule-${item.status}`}>
-      <span className="schedule-status" data-status={item.status}>{t(item.reason_code === "delivery-unconfirmed" ? "schedule.status.unconfirmed" : scheduleStatusKey(item.status))}</span>
+      <span className="schedule-status" data-status={item.status}>{t(scheduleStatusKey(item.status, item.reason_code))}</span>
       <span className="schedule-command" title={item.command}>{item.command}</span>
       <span className="schedule-target" title={props.paneTitle}>{props.paneTitle}</span>
       {pending ? (
@@ -366,7 +366,7 @@ function ScheduleRow(props: {
         <span className="schedule-when">{scheduleReasonText(item.reason_code, t) ?? ""}</span>
       )}
       {item.status === "fired" && item.fired_at_ms != null ? (
-        <span className="schedule-when">{new Date(item.fired_at_ms).toLocaleTimeString()}</span>
+        <span className="schedule-when">{new Date(item.fired_at_ms).toLocaleTimeString(language)}</span>
       ) : null}
       {props.onCancel ? (
         <button type="button" className="schedule-cancel" onClick={props.onCancel} disabled={props.canceling}>

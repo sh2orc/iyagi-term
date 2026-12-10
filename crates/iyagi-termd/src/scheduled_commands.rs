@@ -105,34 +105,73 @@ fn fire_one(state: Arc<DaemonState>, record: ScheduledCommand) {
             Some("session-gone"),
         );
     };
+    // 예약 명령은 셸 명령이다: 셸만 입력을 받을 때만 친다. 다른 프로그램(AI CLI·편집기·ssh …)이 앞이면 치지
+    // 않고 건너뛰어 알린다(알림에 명령이 실린다) — 그 프로그램이 읽기 전에 끝나면 셸이 실행하고, 그 프로그램이
+    // 받아도 셸 명령으로 쓴 글이 아니다.
+    //
+    // 한계: 이 판정과 PTY 쓰기를 한 번에 묶을 방법은 없다(automation::draft_job). 글자와 Enter를 쓰기 바로 앞에서
+    // 앞 그룹을 다시 보아(`shell_still_in_front`), 대화형 셸이 그새 앞을 넘긴 프로그램이면 글자를 치지 않거나
+    // (`program-running`) Enter를 치지 않는다(글자는 그 프로그램 입력 칸에 남을 수 있어 `left-unsent`로 알린다).
+    // 마지막 확인과 쓰기 사이 몇 ms 안에 앞이 바뀌거나, 잡 제어 없는 셸(스크립트)이 그 사이 띄운 자식이 읽으면
+    // 막지 못한다. 사람이 방금 친 입력은 차례(`claim_injection`)가 가린다.
+    if !crate::automation::only_the_shell_reads(&state, &actor, &session.workload_id) {
+        return finish(
+            &state,
+            &record,
+            ScheduledCommandStatus::Skipped,
+            Some("program-running"),
+        );
+    }
     // 자동 입력 안전장치(automation): 화면이 승인 메뉴·비밀 입력 칸이거나, AI
     // CLI가 사람의 확인을 기다린다고 알리거나, 사람이 치다 만 줄이 있으면 보내지
     // 않는다(Enter가 기본 선택지를 고르거나 명령이 비밀번호로 제출된다). 사람이
     // 막 치는 중이거나 다른 쓰기가 방금 쳤으면 잠깐 미룬다. 살핌과 "치기 시작함"
     // 표시는 한 번에 한다 — 다른 쓰기와 한 줄에 섞이지 않게.
-    let attempt = match crate::automation::claim_injection(&state, &record.session_id, true) {
-        Ok(attempt) => attempt,
-        Err("user-typing" | "cooldown") => return defer(&state, &record),
-        Err(reason) => {
-            return finish(
-                &state,
-                &record,
-                ScheduledCommandStatus::Skipped,
-                Some(reason),
-            );
-        }
-    };
+    let attempt =
+        match crate::automation::claim_shell_injection(&state, &actor, &record.session_id, true) {
+            Ok(attempt) => attempt,
+            Err("initializing" | "user-typing" | "cooldown") => return defer(&state, &record),
+            Err(reason) => {
+                return finish(
+                    &state,
+                    &record,
+                    ScheduledCommandStatus::Skipped,
+                    Some(reason),
+                );
+            }
+        };
     // 자동 입력 규칙과 같은 쓰기다: 명령을 먼저 쓰고, 앱이 받아 다시 그린 뒤 Enter를
     // 따로 친다. 한 덩이로 쓰면 AI CLI(Claude Code·Codex …)가 붙여넣기로 받아 Enter를
     // 줄바꿈으로 삼키고 명령은 입력 칸에 남는다. 명령 끝의 줄바꿈은 그 Enter다.
     let command = record.command.trim_end_matches(['\r', '\n']);
-    match crate::automation::type_text(&state, &actor, &record.session_id, attempt, command, true) {
+    let shell_in_front = || {
+        (!crate::automation::shell_still_in_front(&state, &actor, &session.workload_id))
+            .then_some("program-running")
+    };
+    match crate::automation::type_text(
+        &state,
+        &actor,
+        &record.session_id,
+        attempt,
+        command,
+        true,
+        shell_in_front,
+    ) {
         Ok(()) => {
             crate::model_watch::note_input(state.now_ms(), &session.workload_id);
             finish(&state, &record, ScheduledCommandStatus::Fired, None);
         }
         // 아무것도 닿지 않았다 — 잠시 뒤 다시 한다.
         Err(TypeError::Blocked) => retry_or_fail(&state, &record),
+        Err(TypeError::Guarded("initializing" | "user-typing" | "cooldown")) => {
+            defer(&state, &record)
+        }
+        Err(TypeError::Guarded(reason)) => finish(
+            &state,
+            &record,
+            ScheduledCommandStatus::Skipped,
+            Some(reason),
+        ),
         // 쓰지 못했거나 명령만 입력 줄에 남겼다. 다시 치면 그 아래에 쌓이므로 다시
         // 하지 않는다.
         Err(error) => finish(
@@ -144,8 +183,8 @@ fn fire_one(state: Arc<DaemonState>, record: ScheduledCommand) {
     }
 }
 
-/// 사람이 막 입력하는 중이라 잠깐 미룬다(시도 횟수 상한과 무관하게 — 쓰기를
-/// 시도한 것이 아니다). 미루는 동안에도 pending이라 취소할 수 있다.
+/// 터미널이 초기화 중이거나 사람이 막 입력하는 중이라 잠깐 미룬다(시도 횟수
+/// 상한과 무관하게 — 쓰기를 시도한 것이 아니다). 미루는 동안에도 pending이라 취소할 수 있다.
 fn defer(state: &DaemonState, record: &ScheduledCommand) {
     let next = wall_now_ms() + TYPING_DEFER_MS;
     if let Err(error) = state

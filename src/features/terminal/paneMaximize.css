@@ -1,0 +1,18 @@
+/* 최대화한 창 머리의 "창 N개 모두 보기"(paneMaximize.ts) — 다른 창이 닫힌 게 아니라 가려져 있음을 알리고 되돌린다. */
+.pane-show-all {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border: 1px solid var(--accent-strong);
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pane-show-all:hover {
+  background: var(--accent-strong);
+  color: #fff;
+}

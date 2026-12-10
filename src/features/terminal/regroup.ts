@@ -113,6 +113,15 @@ export function paneProjectKey(pane: Pick<PaneMeta, "cwd"> | undefined): string 
 }
 
 /**
+ * 묶을 때 견주는 값. Windows 경로(드라이브·UNC)는 대소문자와 구분자 모양을 가리지 않는다
+ * (displayPath.ts와 같은 규칙) — cmd는 드라이브 글자를 친 그대로(c:\Users) 두고, 도구에 따라
+ * C:/repo로 보고하기도 해서 같은 폴더가 두 탭으로 갈렸다. 이름에는 첫 pane의 원래 경로를 쓴다.
+ */
+function projectMatchKey(key: string): string {
+  return /^(?:[A-Za-z]:|\\\\)/.test(key) ? key.replace(/\//g, "\\").toLowerCase() : key;
+}
+
+/**
  * 경로의 마지막 조각(탭 이름용). 뒤따르는 구분자는 무시하고 `/`·`\` 둘 다
  * 자른다. 루트(`/`, `C:\`)처럼 조각이 없으면 경로 그대로.
  */
@@ -160,7 +169,7 @@ export function planRegroup(input: RegroupInput, options: RegroupOptions): Regro
     for (const leaf of leaves) {
       leafTab.set(leaf.id, tab.id);
       const key = paneProjectKey(input.panes[leaf.id]);
-      const bucketKey = key === null ? "none" : `project:${key}`;
+      const bucketKey = key === null ? "none" : `project:${projectMatchKey(key)}`;
       let bucket = buckets.get(bucketKey);
       if (!bucket) {
         bucket = { key, leafIds: [], fromTabIds: new Set() };

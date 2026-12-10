@@ -861,6 +861,15 @@ pub fn apply_three_way(cwd: &Path, patch: &[u8]) -> GitResult<ApplyOutcome> {
     let stdout_text = String::from_utf8_lossy(&output.stdout);
     let mut paths = Vec::new();
     for line in stderr.lines().chain(stdout_text.lines()) {
+        // Per-path failures without unmerged entries, e.g. editing a file the
+        // target deleted: `error: x.txt: does not exist in index`.
+        if let Some(path) = line.strip_prefix("error: ").and_then(|rest| {
+            rest.strip_suffix(": does not exist in index")
+                .or_else(|| rest.strip_suffix(": patch does not apply"))
+        }) {
+            paths.push(path.to_string());
+            continue;
+        }
         for marker in [
             "error: patch failed:",
             "CONFLICT (content): Merge conflict in",
@@ -868,6 +877,10 @@ pub fn apply_three_way(cwd: &Path, patch: &[u8]) -> GitResult<ApplyOutcome> {
             "Applied patch to '",
         ] {
             if let Some(rest) = line.strip_prefix(marker) {
+                // "Applied patch to 'y.txt' cleanly." is not a conflict.
+                if marker == "Applied patch to '" && !rest.ends_with("' with conflicts.") {
+                    continue;
+                }
                 let path = rest
                     .trim_end_matches("' with conflicts.")
                     .split(':')
@@ -999,6 +1012,29 @@ mod tests {
 
     fn staged_paths(dir: &Path) -> String {
         run_git(dir, &["diff", "--cached", "--name-only"]).unwrap()
+    }
+
+    /// A patch that edits a file the target deleted fails without unmerged
+    /// entries. The conflict must name that file, not the one git reports as
+    /// "Applied patch to 'y.txt' cleanly.".
+    #[test]
+    fn apply_conflict_names_the_deleted_file_not_a_cleanly_applied_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        commit_file(repo, "x.txt", "x1\n", "x");
+        let base = commit_file(repo, "y.txt", "y1\n", "y");
+        std::fs::write(repo.join("x.txt"), "x2\n").unwrap();
+        run_git(repo, &["add", "x.txt"]).unwrap();
+        let change = commit_file(repo, "y.txt", "y2\n", "edit both");
+        let patch = diff_commit(repo, &base, &change).unwrap();
+        run_git(repo, &["checkout", "-q", "--detach", &base]).unwrap();
+        run_git(repo, &["rm", "-q", "x.txt"]).unwrap();
+        run_git(repo, &["commit", "-q", "-m", "delete x"]).unwrap();
+
+        let outcome = apply_three_way(repo, &patch).unwrap();
+        assert!(!outcome.ok);
+        assert_eq!(outcome.conflict_paths, vec!["x.txt".to_string()]);
     }
 
     #[test]

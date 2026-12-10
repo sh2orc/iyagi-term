@@ -108,6 +108,9 @@ export function createIndexedDbSnapshotStore(factory: IDBFactory = indexedDB): R
     request.onblocked = () => { opening = undefined; reject(new Error("snapshot storage is blocked")); };
     request.onsuccess = () => {
       const db = request.result;
+      // The engine can drop the connection (storage process restart); without this every later call
+      // would hit the dead connection and snapshots would stop for the rest of the run.
+      db.onclose = () => { opening = undefined; };
       db.onversionchange = () => { db.close(); opening = undefined; };
       resolve(db);
     };

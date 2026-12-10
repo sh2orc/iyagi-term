@@ -187,6 +187,9 @@ function firstLine(text: string | null): string | null {
 
 type TextMode = "answer" | "revise" | "instruction" | null;
 
+// 보내기 전 답변 초안(결정별, 메모리만) — 배너를 접거나 앱 탭을 오가 패널이 다시 그려져도 친 글이 남는다.
+const answerDrafts = new Map<string, string>();
+
 export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const { t, language } = useI18n();
   const decision = props.decision;
@@ -196,7 +199,12 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const approvalUnavailable = decision.kind === "approval" && (!approval || fileChange?.details_available === false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<MissionUiError | null>(null);
-  const [text, setText] = useState("");
+  const [text, setTextState] = useState(() => answerDrafts.get(decision.id) ?? "");
+  const setText = (value: string) => {
+    if (value) answerDrafts.set(decision.id, value);
+    else answerDrafts.delete(decision.id);
+    setTextState(value);
+  };
   /** option = change_model 선택지(재배정 후 답변), remedy = 실패 결정의 모델 변경(재배정+재시도). */
   const [pickerMode, setPickerMode] = useState<"option" | "remedy" | null>(null);
   const [limitsOpen, setLimitsOpen] = useState(false);

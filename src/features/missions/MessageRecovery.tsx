@@ -3,7 +3,7 @@ import type { Message } from "../../generated/Message";
 import type { Mission } from "../../generated/Mission";
 import { useI18n } from "../../i18n";
 import { useMissionStore } from "./store";
-import { messageExcessBytes, restoreMessageDraft, setMessageDraft, submitMessage, useMessageDraft } from "./messageSubmission";
+import { messageExcessBytes, messageTargetAcceptsInput, restoreMessageDraft, setMessageDraft, submitMessage, useMessageDraft } from "./messageSubmission";
 
 type Props = { mission: Mission; message: Message; text: string | null; bodyError: boolean; original?: Message; replacement?: Message };
 
@@ -21,9 +21,8 @@ export function MessageRecovery(props: Props): JSX.Element | null {
   const { original, replacement } = props;
   const eligible = message.mission_id === mission.id && message.role === "user"
     && ["unknown", "rejected"].includes(message.delivery) && !decisionAnswer && !replacement
-    && !mission.archived_at && !["stopping", "completed", "cancelled", "failed"].includes(mission.state)
-    && (!message.target_task_id || (target?.mission_id === mission.id && target.kind !== "verify"
-      && !["succeeded", "failed", "cancelled", "superseded"].includes(target.state)));
+    // submitMessage와 같은 판정 — 다르면 보내기가 아무 표시 없이 멈춘다(자동 통합 단계).
+    && (!message.target_task_id || !!target) && messageTargetAcceptsInput(mission, target ?? null);
   const [open, setOpen] = useState(false);
   const state = useMessageDraft(mission.id, message.target_task_id, message.id,
     message.role === "user" && ["unknown", "rejected"].includes(message.delivery));

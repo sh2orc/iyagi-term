@@ -84,6 +84,16 @@ p.mission-create-follow-up:not(.mission-create-warning):not(.muted) {
   flex: none;
 }
 
+/* 키보드 초점은 체크박스(workbench.css 공통 규칙)와 같게 — 브라우저 기본 링은 상자에 붙거나(WebKit 간격 0)
+   1px라 같은 대화상자의 체크박스와 모양이 달랐다. 마우스로 고를 때는 :focus-visible이 아니어서 그대로다.
+   WebKit은 화살표로 옮겨 간 라디오를 :focus-visible로 보지 않아, 화살표를 누른 뒤(data-arrowed, 포인터를
+   누르면 풀린다)에는 :focus로도 그린다. */
+.mission-create-review input[type="radio"]:focus-visible,
+.mission-create-review[data-arrowed] input[type="radio"]:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .mission-create-experimental {
   margin: 0;
   font-size: 12px;
@@ -245,6 +255,10 @@ p.mission-experimental-badge {
   z-index: 1;
 }
 .mission-create-sidebar .mission-create-actions .primary { flex: 1; }
+/* 시작할 수 없을 때: 이유는 단추 위 한 줄, 단추는 흐리게 — 예전에는 비활성 "작업 시작"이 활성과 똑같이 보였다. */
+.mission-create-actions { flex-wrap: wrap; }
+.mission-create-actions .mission-create-submit-reason { flex-basis: 100%; }
+.mission-create-actions button:disabled { opacity: 0.55; cursor: not-allowed; }
 .mission-create-sidebar .mission-create-section { flex-shrink: 0; }
 .mission-create-sidebar .mission-create-field { flex-shrink: 0; min-width: 0; }
 .mission-create-sidebar textarea { min-height: 120px; }

@@ -360,6 +360,12 @@ impl MissionService {
         let result = self
             .storage
             .apply_mission_transition(transition)
+            // Callers drop a lost CAS race and retry on the next pass, so it must not be skipped.
+            .inspect_err(|error| {
+                if matches!(error, MissionStoreError::RevisionConflict { .. }) {
+                    self.idle.wake();
+                }
+            })
             .map_err(|error| match (error, rebased_from) {
                 (
                     MissionStoreError::RevisionConflict {
@@ -376,6 +382,7 @@ impl MissionService {
             next_clock.persisted_at = now;
             if !housekeeping {
                 next_clock.last_meaningful_at = Some(now);
+                self.idle.wake();
             }
             if next_clock.mission.is_none() && next_clock.runs.is_empty() {
                 clocks.0.remove(&id);
@@ -422,14 +429,19 @@ impl MissionService {
                 let due = {
                     let mut clocks = self.timing.lock().unwrap_or_else(|p| p.into_inner());
                     let now = (self.monotonic)();
-                    let current = self.read_mission(&mission.id)?;
-                    if mission_active(&current) {
-                        clocks
-                            .0
-                            .entry(current.id.clone())
-                            .or_insert_with(|| MissionClock::observe(Some(&current), now));
+                    // Every timed commit that activates a mission anchors it under this
+                    // lock, so only a mission listed as active without an anchor (after a
+                    // restart) needs its stored row. Loading each paused or finished
+                    // mission's full snapshot on every pass (10/s on the clock thread, twice
+                    // per actor tick) was idle CPU for nothing.
+                    if !clocks.0.contains_key(&mission.id) && mission_active(&mission) {
+                        let current = self.read_mission(&mission.id)?;
+                        if mission_active(&current) {
+                            let clock = MissionClock::observe(Some(&current), now);
+                            clocks.0.insert(current.id.clone(), clock);
+                        }
                     }
-                    clocks.0.get(&current.id).is_some_and(|clock| {
+                    clocks.0.get(&mission.id).is_some_and(|clock| {
                         let interval = checkpoint_interval(clock, now);
                         let elapsed = now.saturating_duration_since(clock.persisted_at);
                         elapsed >= interval || (force && elapsed >= Duration::from_millis(1))

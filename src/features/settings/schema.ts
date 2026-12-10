@@ -15,6 +15,7 @@ export type SettingsGroupId =
   | "resources"
   | "trackpad"
   | "integrations"
+  | "hosts"
   | "run"
   | "profiles"
   | "shortcuts"
@@ -50,6 +51,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroupDef[] = [
   group("resources"),
   group("trackpad"),
   group("integrations"),
+  group("hosts"),
   group("missions"),
   group("run"),
   group("profiles"),
@@ -139,6 +141,8 @@ export const SETTINGS_ITEMS: readonly SettingsItemDef[] = [
   ]),
   item("scrollback", "terminal", ["scrollback", "스크롤백", "기록", "줄"]),
   item("osc52", "terminal", ["osc52", "clipboard", "클립보드", "복사", "터미널에서 복사"]),
+  item("copyOnSelect", "terminal", ["copy", "select", "selection", "clipboard", "iterm", "복사", "선택", "클립보드", "자동 복사"]),
+  item("optionAsMeta", "terminal", ["option", "alt", "meta", "옵션", "메타", "esc", "단어 이동", "word", "readline"]),
   item("gpuRenderer", "terminal", ["gpu", "webgl", "renderer", "렌더러", "박스", "테두리", "끊김"]),
   item("agentBackgrounds", "terminal", [
     "background",

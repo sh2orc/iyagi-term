@@ -130,7 +130,7 @@ fn cancel_only_touches_pending_rows() {
 }
 
 #[test]
-fn reschedule_returns_the_claim_to_pending_with_a_new_fire_time() {
+fn reschedule_returns_the_claim_to_pending_with_a_retry_time() {
     let dir = tempfile::TempDir::new().unwrap();
     let storage = open(&dir.path().join("schedules.db3")).unwrap();
     let session = SessionId::generate();
@@ -145,6 +145,64 @@ fn reschedule_returns_the_claim_to_pending_with_a_new_fire_time() {
     assert!(storage
         .cancel_scheduled_command(&row.schedule_id, 2_100)
         .unwrap());
+}
+
+#[test]
+fn a_retry_keeps_the_original_order_within_its_session() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let storage = open(&dir.path().join("schedules.db3")).unwrap();
+    let session = SessionId::generate();
+    let other_session = SessionId::generate();
+    let first = pending(&session, "echo first", 2_000);
+    let second = pending(&session, "echo second", 2_001);
+    let independent = pending(&other_session, "echo independent", 2_002);
+    storage.insert_scheduled_command(first.clone()).unwrap();
+    storage.insert_scheduled_command(second.clone()).unwrap();
+    storage
+        .insert_scheduled_command(independent.clone())
+        .unwrap();
+
+    let claimed = storage
+        .claim_next_due_scheduled_command(2_001)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.schedule_id, first.schedule_id);
+    storage
+        .reschedule_scheduled_attempt(&first.schedule_id, 4_000)
+        .unwrap();
+
+    let next = storage
+        .claim_next_due_scheduled_command(2_002)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        next.schedule_id, independent.schedule_id,
+        "다른 터미널은 막지 않는다"
+    );
+    assert_ne!(next.session_id, session, "뒤 예약이 재시도를 앞질렀다");
+
+    let retry = storage
+        .claim_next_due_scheduled_command(4_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.schedule_id, first.schedule_id);
+    assert_eq!(
+        retry.fire_at_ms, 2_000,
+        "원래 예약 시각은 재시도 때 바뀌지 않는다"
+    );
+    storage
+        .finish_scheduled_command(
+            &first.schedule_id,
+            ScheduledCommandStatus::Fired,
+            4_000,
+            None,
+        )
+        .unwrap();
+    let following = storage
+        .claim_next_due_scheduled_command(4_001)
+        .unwrap()
+        .unwrap();
+    assert_eq!(following.schedule_id, second.schedule_id);
 }
 
 #[test]

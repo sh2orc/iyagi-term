@@ -6,6 +6,7 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { version as bundledVersion } from "../../src-tauri/tauri.conf.json";
 import { useI18nStore } from "../i18n";
 import { useNotificationStore, type NotificationItem } from "../features/notifications/notificationStore";
 import type { ShellProfile } from "../features/terminal/shellProfiles";
@@ -237,8 +238,7 @@ const notification: NotificationItem = {
   acknowledged: false,
 };
 
-function setup(overrides?: Partial<NativeMenuOptions>) {
-  const fake = fakeApi();
+function setup(overrides?: Partial<NativeMenuOptions>, fake = fakeApi()) {
   const nativeMenu = createNativeMenu(fake.api);
   const controller = fakeController();
   let keyListener: ((event: EchoKeyEvent) => void) | null = null;
@@ -312,6 +312,45 @@ beforeEach(() => {
 });
 
 describe("native menu bar", () => {
+  it("keeps menu commands available while the About version is pending", async () => {
+    const fake = fakeApi();
+    let finish!: (value: string) => void;
+    const version = new Promise<string>((resolve) => { finish = resolve; });
+    vi.spyOn(fake.api, "version").mockReturnValue(version);
+    const menu = setup(undefined, fake);
+    try {
+      await vi.waitFor(() => expect(menu.menuBars).toHaveLength(1));
+      click(menu.find(QUIT_MENU_ITEM_ID));
+      expect(menu.controller.requestQuit).toHaveBeenCalledOnce();
+      click(menu.find(ABOUT_MENU_ITEM_ID));
+      expect(menu.options.onAbout).toHaveBeenLastCalledWith(bundledVersion);
+
+      finish("1.2.3-custom");
+      await version;
+      click(menu.find(ABOUT_MENU_ITEM_ID));
+      expect(menu.options.onAbout).toHaveBeenLastCalledWith("1.2.3-custom");
+      expect(menu.menuBars).toHaveLength(1);
+    } finally {
+      finish("1.2.3-custom");
+      menu.stop();
+    }
+  });
+
+  it("uses the bundled About version when the native lookup fails", async () => {
+    const fake = fakeApi();
+    vi.spyOn(fake.api, "version").mockRejectedValue(new Error("version unavailable"));
+    const menu = setup(undefined, fake);
+    try {
+      await menu.nativeMenu.flush();
+      expect(menu.menuBars).toHaveLength(1);
+      click(menu.find(ABOUT_MENU_ITEM_ID));
+      expect(menu.options.onAbout).toHaveBeenCalledWith(bundledVersion);
+      expect(menu.options.onError).not.toHaveBeenCalled();
+    } finally {
+      menu.stop();
+    }
+  });
+
   it("builds the whole menu bar once, in the UI language, even when installed twice", async () => {
     const menu = setup();
     // StrictMode: 설치 → 해제 → 다시 설치.

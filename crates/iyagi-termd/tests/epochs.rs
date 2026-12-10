@@ -50,7 +50,7 @@ fn epoch_and_owner_rules() {
     let writer_attach = client
         .request(
             "session.attach",
-            json!({"session_id": session_id, "view_id": writer_view, "access": "writer"}),
+            json!({"session_id": session_id, "view_id": writer_view, "access": "writer", "client_label": "writer-device"}),
         )
         .expect("writer attach");
     let writer_epoch = writer_attach["epoch"].as_str().expect("epoch").to_string();
@@ -58,7 +58,7 @@ fn epoch_and_owner_rules() {
     let reader_attach = client
         .request(
             "session.attach",
-            json!({"session_id": session_id, "view_id": reader_view, "access": "reader"}),
+            json!({"session_id": session_id, "view_id": reader_view, "access": "reader", "client_label": "reader-device"}),
         )
         .expect("reader attach");
     let reader_epoch = reader_attach["epoch"].as_str().expect("epoch").to_string();
@@ -174,6 +174,7 @@ fn epoch_and_owner_rules() {
         .expect("owner_changed event");
     assert_eq!(changed["old_owner"], writer_view);
     assert_eq!(changed["new_owner"], reader_view);
+    assert_eq!(changed["new_owner_label"], "reader-device");
 
     // Old writer input now fails ownership; new owner succeeds.
     let err = client
@@ -201,13 +202,21 @@ fn epoch_and_owner_rules() {
         .expect("new owner input");
     assert_eq!(ok["accepted_bytes"], 1);
 
-    // Third attach exceeds the 2-view limit → INVALID_STATE.
+    // Four views are admitted; the fifth exceeds the limit.
+    for _ in 0..2 {
+        client
+            .request(
+                "session.attach",
+                json!({"session_id": session_id, "view_id": common::uuid_v4(), "access": "reader"}),
+            )
+            .expect("additional view within the four-view limit");
+    }
     let err = client
         .request(
             "session.attach",
             json!({"session_id": session_id, "view_id": common::uuid_v4(), "access": "reader"}),
         )
-        .expect_err("third view");
+        .expect_err("fifth view");
     assert_eq!(err["code"], "INVALID_STATE");
 
     // A new writer attach demotes the current writer + owner_changed.
@@ -223,7 +232,7 @@ fn epoch_and_owner_rules() {
     let attach = client
         .request(
             "session.attach",
-            json!({"session_id": session_id, "view_id": new_writer_view, "access": "writer"}),
+            json!({"session_id": session_id, "view_id": new_writer_view, "access": "writer", "client_label": "new-writer-device"}),
         )
         .expect("new writer attach");
     assert_ne!(attach["epoch"], new_epoch);
@@ -232,6 +241,7 @@ fn epoch_and_owner_rules() {
         .expect("second owner_changed");
     assert_eq!(changed["old_owner"], reader_view);
     assert_eq!(changed["new_owner"], new_writer_view);
+    assert_eq!(changed["new_owner_label"], "new-writer-device");
 
     // Data-role restriction: only session.ack on a data connection.
     let data_token = client.data_token.clone().expect("token");

@@ -2,6 +2,48 @@ import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { prepare, seedAndOpen } from "./helpers";
 
+test("할 일 중단 확인에서 키보드로 돌아오면 상세 화면과 실행 중인 할 일을 유지한다", async ({ page }) => {
+  await page.setViewportSize({ width: 700, height: 900 });
+  await prepare(page);
+  const id = await seedAndOpen(page, { agents: 1 });
+  await page.getByTestId("toggle-detail").click();
+  await page.getByTestId("team-row").first().click();
+
+  const trigger = page.getByRole("button", { name: "이 할 일 실행 중단", exact: true });
+  await trigger.focus();
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog).toBeVisible();
+  const dismiss = dialog.getByRole("button", { name: "취소", exact: true });
+  await expect(dismiss).toBeFocused();
+  await expect(dialog).toHaveAccessibleName(/이 할 일 실행 중단.*작업 1/);
+  await expect(dialog).toHaveAccessibleDescription(/계속할까요\? 필수 할 일을 취소해도 완료 조건은 그대로입니다/);
+
+  await page.keyboard.press("Shift+Tab");
+  await expect(dialog.getByRole("button", { name: "확인", exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+
+  await page.keyboard.press("Space");
+  await expect(dismiss).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  const tasks = await page.evaluate(async (missionId) => {
+    const { entities } = await window.__mockDaemon!.client.missionSnapshot({ mission_id: missionId, snapshot_id: null, cursor: null });
+    return entities.flatMap(entity => entity.kind === "task" ? [entity.value.state] : []);
+  }, id);
+  expect(tasks).toEqual(["running"]);
+
+  await page.keyboard.press("Enter");
+  await expect(dismiss).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("required-cancelled-notice")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "작업 1", exact: true })).toBeFocused();
+});
+
 for (const layout of ["700", "zoom200"] as const) {
   test(`필수 작업 취소 후 조건을 확인하고 ${layout} 화면에서 명시적으로 재시도한다`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width: layout === "700" ? 700 : 1440, height: 900 });

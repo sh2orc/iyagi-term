@@ -11,11 +11,12 @@
  *   앱 조합을 셸에 돌려주고 싶은 사용자의 유일한 출구.
  */
 
-import { useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { useI18n } from "../../i18n";
 import {
   OVERRIDABLE_ACTIONS,
   bindingLabel,
+  effectiveBinding,
   isReservedForTerminal,
   validateShortcutOverrides,
   type KeyBinding,
@@ -30,8 +31,16 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
   const { t } = useI18n();
   const hints = shortcutHints(props.platform);
   const overrides = usePreferences((s) => s.shortcutOverrides);
+  const editorId = useId();
+  const focusAfterReset = useRef<HTMLElement | null>(null);
   const [capturing, setCapturing] = useState<ShortcutAction | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
+
+  useEffect(() => {
+    // 복원된 조합이 설명에 반영된 뒤 같은 행으로 돌아간다.
+    focusAfterReset.current?.focus();
+    focusAfterReset.current = null;
+  }, [overrides]);
 
   function endCapture(): void {
     setCapturing(null);
@@ -63,9 +72,9 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
       meta: event.metaKey,
       shift: event.shiftKey,
     };
-    const errorKey = validateOverrideFor(capturing, binding, overrides, props.platform);
-    if (errorKey) {
-      setCaptureError(t(errorKey));
+    const error = validateOverrideFor(capturing, binding, overrides, props.platform);
+    if (error) {
+      setCaptureError(t(error.key, { action: error.clash ? labelFor(error.clash) : "" }));
       return;
     }
     usePreferences.getState().setShortcutOverride(capturing, binding);
@@ -75,6 +84,10 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
   const persistedErrors = validateShortcutOverrides(overrides, props.platform);
   const labelFor = (action: ShortcutAction): string =>
     t(hints.find((hint) => hint.action === action)?.labelKey ?? "settings.shortcuts.default");
+  const currentBindingLabel = (action: ShortcutAction): string => {
+    const binding = effectiveBinding(action, props.platform, overrides);
+    return binding ? bindingLabel(binding, props.platform) : t("settings.shortcuts.passedThrough");
+  };
 
   return (
     <>
@@ -96,7 +109,7 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
                 ) : null}
               </th>
               <td>
-                {overrideLabel(hint.action, overrides) ?? hint.keys.map((key) => <kbd key={key}>{key}</kbd>)}
+                {overrides[hint.action] ? currentBindingLabel(hint.action) : hint.keys.map((key) => <kbd key={key}>{key}</kbd>)}
               </td>
             </tr>
           ))}
@@ -112,80 +125,94 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
           </p>
         ) : null}
         <ul className="shortcut-override-list">
-          {OVERRIDABLE_ACTIONS.map((action) => (
-            <li key={action}>
-              <span className="shortcut-override-action">{labelFor(action)}</span>
-              <span className="shortcut-override-binding">
-                {overrideLabel(action, overrides) ?? t("settings.shortcuts.default")}
-              </span>
-              <button
-                type="button"
-                onClick={(event) => {
-                  event.currentTarget.focus();
-                  setCapturing(action);
-                  setCaptureError(null);
-                }}
-                onKeyDown={capturing === action ? recordKey : undefined}
-                onBlur={capturing === action ? endCapture : undefined}
-              >
-                {capturing === action ? (
-                  <span className="shortcut-capturing" role="status">{t("settings.shortcuts.capturing")}</span>
-                ) : t("settings.shortcuts.change")}
-              </button>
-              {capturing !== action && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => usePreferences.getState().setShortcutOverride(action, "pass")}
-                  >
-                    {t("settings.shortcuts.pass")}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={overrides[action] === undefined}
-                    onClick={() => usePreferences.getState().setShortcutOverride(action, null)}
-                  >
-                    {t("settings.shortcuts.reset")}
-                  </button>
-                </>
-              )}
-            </li>
-          ))}
+          {OVERRIDABLE_ACTIONS.map((action) => {
+            const rowId = `${editorId}-${action}`;
+            const changeId = `${rowId}-change`;
+            const bindingId = `${rowId}-binding`;
+            const recording = capturing === action;
+            return (
+              <li key={action}>
+                <span className="shortcut-override-action" id={rowId}>{labelFor(action)}</span>
+                <span className="shortcut-override-binding" id={bindingId}>
+                  {overrides[action] === undefined ? `${t("settings.shortcuts.default")} · ` : ""}{currentBindingLabel(action)}
+                </span>
+                <button
+                  id={changeId}
+                  type="button"
+                  aria-labelledby={`${changeId} ${rowId}`}
+                  aria-describedby={bindingId}
+                  onClick={(event) => {
+                    event.currentTarget.focus();
+                    setCapturing(action);
+                    setCaptureError(null);
+                  }}
+                  onKeyDown={recording ? recordKey : undefined}
+                  onBlur={recording ? endCapture : undefined}
+                >
+                  {recording ? (
+                    <span className="shortcut-capturing" role="status">{t("settings.shortcuts.capturing")}</span>
+                  ) : t("settings.shortcuts.change")}
+                </button>
+                {!recording && (
+                  <>
+                    <button
+                      type="button"
+                      id={`${rowId}-pass`}
+                      aria-labelledby={`${rowId}-pass ${rowId}`}
+                      aria-describedby={bindingId}
+                      onClick={() => usePreferences.getState().setShortcutOverride(action, "pass")}
+                    >
+                      {t("settings.shortcuts.pass")}
+                    </button>
+                    <button
+                      type="button"
+                      id={`${rowId}-reset`}
+                      aria-labelledby={`${rowId}-reset ${rowId}`}
+                      aria-describedby={bindingId}
+                      disabled={overrides[action] === undefined}
+                      onClick={(event) => {
+                        focusAfterReset.current = event.currentTarget.ownerDocument.getElementById(changeId);
+                        usePreferences.getState().setShortcutOverride(action, null);
+                      }}
+                    >
+                      {t("settings.shortcuts.reset")}
+                    </button>
+                  </>
+                )}
+                {/* 목록 맨 아래에 두면 긴 목록에서 화면 밖이라, 눌러도 아무 일 없는 것처럼 보였다. */}
+                {recording && captureError ? (
+                  <p className="setting-error" role="alert">
+                    {captureError}
+                  </p>
+                ) : null}
+              </li>
+            );
+          })}
         </ul>
-        {captureError ? (
-          <p className="setting-error" role="alert">
-            {captureError}
-          </p>
-        ) : null}
       </details>
     </>
   );
 }
 
-function overrideLabel(action: ShortcutAction, overrides: ShortcutOverrides): string | null {
-  const value = overrides[action];
-  if (!value) return null;
-  if (value === "pass") return "→ terminal";
-  return bindingLabel(value);
-}
-
-/** 저장 전 단일 후보 검증 — 오류 사유의 i18n 키를 반환한다. */
+/** 저장 전 단일 후보 검증 — 오류 사유의 i18n 키와, 충돌이면 이미 그 조합을 쓰는 동작을 반환한다. */
 function validateOverrideFor(
   action: ShortcutAction,
   binding: KeyBinding,
   overrides: ShortcutOverrides,
   platform: Platform,
-): string | null {
-  if (isReservedForTerminal(binding)) return "settings.shortcuts.error.reserved";
+): { key: string; clash?: ShortcutAction } | null {
+  if (isReservedForTerminal(binding)) return { key: "settings.shortcuts.error.reserved" };
   const candidate: ShortcutOverrides = { ...overrides };
   // 같은 액션의 기존 재정의를 교체할 때는 자기 자신과 충돌하지 않게 뺀다.
   delete candidate[action];
   const errors = validateShortcutOverrides({ ...candidate, [action]: binding }, platform);
   const own = errors.find(([errorAction]) => errorAction === action);
   if (own) {
-    return own[1].startsWith("conflicts")
-      ? "settings.shortcuts.error.conflicts"
-      : "settings.shortcuts.error.reserved";
+    // 사유는 "conflicts:<동작>" 또는 "conflicts-default:<동작>".
+    const [reason, clash] = own[1].split(":");
+    return reason.startsWith("conflicts")
+      ? { key: "settings.shortcuts.error.conflicts", clash: clash as ShortcutAction }
+      : { key: "settings.shortcuts.error.reserved" };
   }
   return null;
 }

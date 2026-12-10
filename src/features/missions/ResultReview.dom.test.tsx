@@ -700,6 +700,10 @@ describe("데몬 새 기능 연결(계약 A·C·D)", () => {
     expect(q(ui.container, "workspace-cleanup-result")?.textContent).toContain(
       t("missions.workspaceCleanup.done", { removed: 3, size: "10 MB" }),
     );
+    // 완료 문구는 status로 알린다(예전에는 평범한 문단이라 화면 낭독기에 알려지지 않았다).
+    expect(q(ui.container, "workspace-cleanup-result")?.querySelector("[role='status']")?.textContent).toBe(
+      t("missions.workspaceCleanup.done", { removed: 3, size: "10 MB" }),
+    );
     expect(q(ui.container, "workspace-cleanup-kept")).toBeNull();
     ui.unmount();
   });

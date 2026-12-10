@@ -141,7 +141,7 @@ describe("SessionController.pasteDroppedPaths", () => {
     harness.controller.pasteDroppedPaths(["/a/shot.png", "/a/build log.txt"], "leaf-2");
 
     expect(harness.pasted).toEqual([
-      { text: "/a/shot.png '/a/build log.txt'", leafId: "leaf-2" },
+      { text: "/a/shot.png '/a/build log.txt' ", leafId: "leaf-2" },
     ]);
     expect(useWorkbenchStore.getState().focusedLeafId).toBe("leaf-2");
   });

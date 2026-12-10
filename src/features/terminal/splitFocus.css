@@ -1,0 +1,13 @@
+/*
+ * 나눈 탭에서 키보드가 가는 창: 머리 위쪽에 강조색 띠, 다른 창 머리 글자는 흐리게. 예전에는 1px 테두리가
+ * 조금 밝아지는 것뿐이라(다크 #636773 / #33353d) 여러 에이전트를 나란히 둔 탭에서 엉뚱한 창에 치기 쉬웠다.
+ * 창이 하나인 탭과 최대화한 창은 .split 밖이라 그대로다. 띠는 --accent(머리 배경 대비 다크 6.3, 라이트 5.8 —
+ * --accent-strong은 다크에서 2.9라 3:1에 못 미친다).
+ */
+.split .terminal-pane.focused > .pane-header {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.split .terminal-pane:not(.focused) > .pane-header {
+  color: var(--fg-muted);
+}

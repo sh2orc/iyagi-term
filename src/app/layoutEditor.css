@@ -309,6 +309,10 @@
   text-overflow: ellipsis;
 }
 
+.layout-roster-state {
+  flex: 0 0 auto;
+}
+
 .layout-block-state.state-failed,
 .layout-block-state.state-exited {
   color: var(--danger);
@@ -435,6 +439,13 @@
 .layout-editor-page button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+/* 키보드로 고른 블록·배치됨 항목(Enter·Space로 그 터미널로 간다). 카드 본문이 넘침을 자르므로 안쪽에 긋는다. */
+.layout-block:focus-visible,
+.layout-roster-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 @media (max-width: 900px) {

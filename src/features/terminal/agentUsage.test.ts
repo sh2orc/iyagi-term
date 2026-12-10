@@ -45,9 +45,13 @@ describe("blockedWindow", () => {
     expect(blockedWindow(agent(undefined))).toBeNull();
   });
 
-  it("여러 창이 막혔으면 리셋이 가장 이른 것이 이긴다", () => {
+  it("여러 창이 막혔으면 리셋이 가장 늦은 것이 이긴다 — 모두 풀려야 다시 쓸 수 있다", () => {
     const best = blockedWindow(agent(limits([100, 900], [100, 300])), 0);
-    expect(best?.resets_at_unix_ms).toBe(300);
+    expect(best?.resets_at_unix_ms).toBe(900);
+    // 주간 창이 5시간 창보다 늦게 풀리면 처음부터 주간 창까지 센다(1시간 뒤 "0"이 되었다가 며칠로 뛰지 않는다).
+    expect(blockedWindow(agent(limits([100, 3_600_000], [100, 259_200_000])), 0)?.resets_at_unix_ms).toBe(259_200_000);
+    // 100% 미만인 창은 리셋이 늦어도 막힌 이유가 아니다.
+    expect(blockedWindow(agent(limits([100, 300], [99, 900])), 0)?.resets_at_unix_ms).toBe(300);
   });
 
   it("단기 한도가 풀린 뒤에도 주간 한도와 전환 배지를 유지한다", () => {

@@ -6,7 +6,7 @@
  * 저장 버튼은 없다 — 값은 바꾸는 즉시 적용·저장된다.
  */
 
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useI18n } from "../../i18n";
 import type { SettingsItemDef } from "./schema";
 
@@ -129,7 +129,15 @@ export function SettingNumber(props: {
   useEffect(() => {
     setDraft(String(props.value));
   }, [props.value]);
+  // 친 값이 blur·Enter 전에 칸째 사라지면(메뉴 명령으로 화면·설정 묶음이 바뀔 때) 버려졌다 — 그때도 적용한다.
+  const unsaved = useRef<string | null>(null);
+  const commitRef = useRef(commit);
+  commitRef.current = commit;
+  useEffect(() => () => {
+    if (unsaved.current !== null && unsaved.current.trim() !== "") commitRef.current(unsaved.current);
+  }, []);
   const commitDraft = (): void => {
+    unsaved.current = null;
     if (draft.trim() !== "") commit(draft);
     // clamp 결과가 현재 값과 같으면 effect가 돌지 않으므로 직접 되돌린다.
     setDraft(String(props.value));
@@ -154,7 +162,10 @@ export function SettingNumber(props: {
         step={props.step ?? 1}
         value={draft}
         aria-label={props.ariaLabel}
-        onChange={(event) => setDraft(event.target.value)}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          unsaved.current = event.target.value;
+        }}
         onBlur={commitDraft}
         onKeyDown={(event) => {
           if (event.key === "Enter") commitDraft();

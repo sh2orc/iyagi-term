@@ -6,11 +6,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonEvent } from "../daemon/client";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
 import type { AutomationListResult } from "../../generated/AutomationListResult";
+import type { AutomationRule } from "../../generated/AutomationRule";
 import { useNotificationStore } from "../notifications/notificationStore";
-import { useWorkbenchStore } from "../../store/workbenchStore";
+import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
+import { makeLeaf } from "../terminal/splitTree";
 import { t } from "../../i18n";
 import { publishTransportStatus, resetTransportFeedForTests } from "../daemon/transportFeed";
-import { BACKGROUND_REFRESH_MS, startAutomationSync, useAutomationStore } from "./automationStore";
+import { BACKGROUND_REFRESH_MS, forgetFailureNotices, startAutomationSync, useAutomationStore } from "./automationStore";
 
 const EMPTY: AutomationListResult = { rules: [], history: [] };
 
@@ -44,10 +46,12 @@ async function settle(): Promise<void> {
   for (let i = 0; i < 10; i += 1) await Promise.resolve();
 }
 
+const initialTabs = useWorkbenchStore.getState().tabs;
+
 afterEach(() => {
   useAutomationStore.setState({ rules: [], history: [], loaded: false, unsupported: false, error: null });
   useNotificationStore.setState({ items: [], panelOpen: false });
-  useWorkbenchStore.setState({ toast: null });
+  useWorkbenchStore.setState({ toast: null, panes: {}, tabs: initialTabs });
   vi.useRealTimers();
   vi.restoreAllMocks();
   resetTransportFeedForTests();
@@ -80,6 +84,24 @@ describe("useAutomationStore.refresh", () => {
     await first;
     expect(useAutomationStore.getState().history[0].rule_id).toBe("new");
   });
+
+  it("클라이언트를 바꾸면 새 목록을 기다리는 동안 이전 클라이언트의 응답을 표시하지 않는다", async () => {
+    let finishOld!: (result: AutomationListResult) => void;
+    let finishNew!: (result: AutomationListResult) => void;
+    const oldClient = harness(() => new Promise((resolve) => { finishOld = resolve; })).client;
+    const newClient = harness(() => new Promise((resolve) => { finishNew = resolve; })).client;
+    const { refresh } = useAutomationStore.getState();
+    const oldRequest = refresh(oldClient);
+    const newRequest = refresh(newClient);
+
+    finishOld({ rules: [], history: [{ rule_id: "old", change: "fired", at_ms: 1 }] });
+    await oldRequest;
+    expect(useAutomationStore.getState()).toMatchObject({ loaded: false, history: [] });
+
+    finishNew(EMPTY);
+    await newRequest;
+    expect(useAutomationStore.getState()).toMatchObject({ loaded: true, history: [] });
+  });
 });
 
 describe("startAutomationSync", () => {
@@ -101,6 +123,49 @@ describe("startAutomationSync", () => {
       await settle();
       expect(h.automationList).toHaveBeenCalledTimes(2);
       expect(useAutomationStore.getState().error).toBeNull();
+    } finally {
+      stop();
+    }
+  });
+
+  it("연결 단절 중 놓친 실패는 재연결 조회에서 해당 터미널 알림으로 복구하고 첫 기록은 되풀이하지 않는다", async () => {
+    const pane = (leafId: string, sessionId: string) => ({ leafId, sessionId, title: "zsh", phase: "live" }) as unknown as PaneMeta;
+    useWorkbenchStore.setState({
+      tabs: [
+        { kind: "terminal", id: "tab-1", title: "api", root: makeLeaf("a", "view-a") },
+        { kind: "terminal", id: "tab-2", title: "web", root: makeLeaf("b", "view-b") },
+      ],
+      panes: { a: pane("a", "sess-1"), b: pane("b", "sess-2") },
+    });
+    const oldFailure: AutomationChangedPayload = {
+      rule_id: "r-1", change: "failed", session_id: "sess-1", reason_code: "write-failed",
+      name: "driver", at_ms: 1_800_000_000_000,
+    };
+    const missedFailure: AutomationChangedPayload = {
+      rule_id: "r-1", change: "failed", session_id: "sess-2", reason_code: "ai-error",
+      name: "driver", detail: "HTTP 503 Service Unavailable", at_ms: 1_800_000_001_000,
+    };
+    const h = harness(() => Promise.resolve({ rules: [], history: [oldFailure] }));
+    publishTransportStatus({ connected: true, generation: 1 });
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      expect(useNotificationStore.getState().items).toHaveLength(0);
+
+      h.automationList.mockResolvedValue({ rules: [], history: [missedFailure, oldFailure] });
+      publishTransportStatus({ connected: true, generation: 2 });
+      await settle();
+      const reason = `${t("automation.reason.ai-error")}: HTTP 503 Service Unavailable`;
+      expect(useNotificationStore.getState().items).toMatchObject([{
+        title: "driver · web · zsh", detail: reason, sessionId: "sess-2",
+      }]);
+      expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.failed", {
+        rule: "driver · web · zsh", reason,
+      }));
+
+      publishTransportStatus({ connected: true, generation: 3 });
+      await settle();
+      expect(useNotificationStore.getState().items).toHaveLength(1);
     } finally {
       stop();
     }
@@ -204,6 +269,217 @@ describe("startAutomationSync", () => {
           reason: `${t("automation.reason.ai-error")}: HTTP 401 Unauthorized`,
         }),
       );
+    } finally {
+      stop();
+    }
+  });
+
+  it("AI CLI에 보낼 글은 초안으로 알린다 — 토스트와 알림에 그 글을 싣는다", async () => {
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      h.emit({ change: "paused", reason_code: "cli-draft", text: "run the tests", session_id: "sess-1", name: "driver" });
+      await settle();
+      const reason = `${t("automation.reason.cli-draft")}: run the tests`;
+      expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.draft", { rule: "driver", reason }));
+      expect(useNotificationStore.getState().items[0]).toMatchObject({
+        title: "driver", detail: reason, sessionId: "sess-1", automationRuleId: "r-1", draftText: "run the tests",
+      });
+    } finally {
+      stop();
+    }
+  });
+
+  it("초안은 규칙이 Enter까지 보내라고 하면 그렇다고 싣는다 — Enter만인 규칙도 무엇을 할지 보인다", async () => {
+    const rule = (rule_id: string, submit: boolean) => ({ rule_id, spec: { submit } }) as unknown as AutomationRule;
+    const h = harness(() => Promise.resolve({ rules: [rule("r-1", true), rule("r-2", true), rule("r-3", false)], history: [] }));
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      const draft = (rule_id: string, text: string, at_ms: number) =>
+        h.emit({ rule_id, change: "paused", reason_code: "cli-draft", text, session_id: "sess-1", at_ms });
+      draft("r-1", "continue", 1);
+      draft("r-2", "", 2);
+      draft("r-3", "y", 3);
+      await settle();
+      const reason = (detail: string) => `${t("automation.reason.cli-draft")}: ${detail}`;
+      expect(useNotificationStore.getState().items.map((item) => item.detail).sort()).toEqual([
+        reason(t("automation.draft.enter", { text: "continue" })),
+        reason(t("automation.draft.enterOnly")),
+        reason("y"),
+      ].sort());
+      // 복사할 글은 Enter 안내를 뺀 그대로 — Enter만인 초안에는 복사할 글이 없다.
+      expect(useNotificationStore.getState().items.map((item) => item.draftText).sort()).toEqual(["continue", "y", undefined]);
+    } finally {
+      stop();
+    }
+  });
+
+  it("터미널의 알림·토스트에는 자동 입력 화면과 같은 터미널 이름을 붙인다 — 모든 터미널 규칙의 알림이 서로 구별된다", async () => {
+    const pane = (leafId: string, sessionId: string) => ({ leafId, sessionId, title: "zsh", phase: "live" }) as unknown as PaneMeta;
+    useWorkbenchStore.setState({
+      tabs: [
+        { kind: "terminal", id: "tab-1", title: "api", root: makeLeaf("a", "view-a") },
+        { kind: "terminal", id: "tab-2", title: "web", root: makeLeaf("b", "view-b") },
+      ],
+      panes: { a: pane("a", "sess-1"), b: pane("b", "sess-2") },
+    });
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      const draft = (session_id: string, text: string, at_ms: number) =>
+        h.emit({ change: "paused", reason_code: "cli-draft", text, session_id, name: "driver", at_ms });
+      draft("sess-1", "continue", 1);
+      await settle();
+      const reason = `${t("automation.reason.cli-draft")}: continue`;
+      expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.draft", { rule: "driver · api · zsh", reason }));
+      draft("sess-2", "continue", 2);
+      // 규칙 전체의 변화와 닫힌 터미널의 변화는 규칙 이름만 — 붙일 터미널이 없다.
+      h.emit({ change: "ended", reason_code: "ai-done", name: "driver", at_ms: 3 });
+      draft("sess-gone", "y", 4);
+      await settle();
+      expect(useNotificationStore.getState().items.map((item) => item.title)).toEqual([
+        "driver", "driver", "driver · web · zsh", "driver · api · zsh",
+      ]);
+    } finally {
+      stop();
+    }
+  });
+
+  it("데몬이 다시 떠 끝난 터미널의 초안은 이어 간 터미널의 같은 초안이 대신한다 — 열린 터미널·다른 글은 둔다", async () => {
+    const panes = (...sessions: string[]) =>
+      useWorkbenchStore.setState({
+        panes: Object.fromEntries(sessions.map((sessionId, i) => [`p${i}`, { sessionId } as unknown as PaneMeta])),
+      });
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    const drafts = () =>
+      useNotificationStore.getState().items.map((item) => `${item.sessionId}:${item.detail?.split(": ").pop()}`).sort();
+    try {
+      await settle();
+      const draft = (session_id: string, text: string, at_ms: number, rule_id = "r-1") =>
+        h.emit({ rule_id, change: "paused", reason_code: "cli-draft", text, session_id, at_ms });
+      // 모든 터미널 규칙이 열린 두 터미널에 같은 글을 알렸다 — 둘 다 보낼 일이다.
+      panes("sess-1", "sess-2");
+      draft("sess-1", "continue", 1);
+      draft("sess-2", "continue", 2);
+      draft("sess-2", "continue", 3, "r-2");
+      await settle();
+      expect(drafts()).toEqual(["sess-1:continue", "sess-2:continue", "sess-2:continue"]);
+      // 데몬이 다시 떴다: sess-1은 끝나고 같은 pane에서 sess-3으로 이어 갔다.
+      panes("sess-3", "sess-2");
+      draft("sess-3", "write tests", 4);
+      await settle();
+      expect(drafts(), "글이 다르면 둔다").toContain("sess-1:continue");
+      draft("sess-3", "continue", 5);
+      await settle();
+      // sess-3의 앞 초안("write tests")은 같은 터미널의 새 초안이 대신한다.
+      expect(drafts()).toEqual(["sess-2:continue", "sess-2:continue", "sess-3:continue"]);
+    } finally {
+      stop();
+    }
+  });
+
+  it("같은 규칙이 같은 터미널에 새 초안을 내면 앞 초안은 알림 센터에서 빠진다 — 다른 터미널·다른 규칙·다른 알림은 둔다", async () => {
+    // 연속 작성 규칙: 사람이 그 터미널에서 보낸 뒤에야 다음 초안이 온다 — 앞 초안은 끝난 일이다.
+    useWorkbenchStore.setState({ panes: { p1: { sessionId: "sess-1" } as unknown as PaneMeta, p2: { sessionId: "sess-2" } as unknown as PaneMeta } });
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    const items = () => useNotificationStore.getState().items.map((item) => `${item.sessionId}:${item.draftText ?? item.detail}`);
+    try {
+      await settle();
+      const draft = (session_id: string, text: string, at_ms: number, rule_id = "r-1") =>
+        h.emit({ rule_id, change: "paused", reason_code: "cli-draft", text, session_id, at_ms });
+      draft("sess-1", "run the tests", 1);
+      draft("sess-2", "run the tests", 2);
+      draft("sess-1", "y", 3, "r-2");
+      h.emit({ change: "paused", reason_code: "ai-hold", detail: "which database?", session_id: "sess-1", at_ms: 4 });
+      await settle();
+      expect(items()).toHaveLength(4);
+
+      draft("sess-1", "fix the failing test", 5);
+      await settle();
+      expect(items()).toEqual([
+        "sess-1:fix the failing test",
+        `sess-1:${t("automation.reason.ai-hold")}: which database?`,
+        "sess-1:y",
+        "sess-2:run the tests",
+      ]);
+      // 같은 이벤트가 다시 와도 그 알림을 지웠다가 안 읽은 새 알림으로 되살리지 않는다.
+      const latest = useNotificationStore.getState().items[0]!;
+      useNotificationStore.getState().acknowledge(latest.id);
+      draft("sess-1", "fix the failing test", 5);
+      await settle();
+      expect(useNotificationStore.getState().items.filter((item) => item.id === latest.id)).toMatchObject([{ acknowledged: true }]);
+      // Enter만인 초안도 초안이다.
+      draft("sess-2", "", 6);
+      await settle();
+      expect(items()).not.toContain("sess-2:run the tests");
+    } finally {
+      stop();
+    }
+  });
+
+  it("같은 밀리초에 다시 만든 초안도 낡은 알림과 ID 충돌 없이 새 글로 교체한다", async () => {
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      h.emit({ change: "paused", reason_code: "cli-draft", text: "old instruction", session_id: "sess-1", at_ms: 100 });
+      await settle();
+      expect(useNotificationStore.getState().items[0]).toMatchObject({ draftText: "old instruction" });
+
+      h.emit({ change: "paused", reason_code: "cli-draft", text: "fresh instruction", session_id: "sess-1", at_ms: 100 });
+      await settle();
+      expect(useNotificationStore.getState().items).toHaveLength(1);
+      expect(useNotificationStore.getState().items[0]).toMatchObject({
+        sessionId: "sess-1",
+        draftText: "fresh instruction",
+        acknowledged: false,
+      });
+    } finally {
+      stop();
+    }
+  });
+
+  it("같은 터미널의 같은 실패가 되풀이되면 처음만 알리고, 보냄·규칙 변화·지금 보내기 뒤에는 다시 알린다", async () => {
+    // 연결이 끊긴 밤: 데몬은 30초 → 30분 간격으로 끝없이 다시 하고 매번 failed를 보낸다.
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    let at = 1_800_000_000_000;
+    const fail = (session_id: string, reason_code = "ai-error") =>
+      h.emit({ change: "failed", reason_code, session_id, name: "driver", at_ms: (at += 30_000) });
+    const notices = () => useNotificationStore.getState().items.length;
+    try {
+      await settle();
+      fail("sess-1");
+      fail("sess-1");
+      fail("sess-1");
+      await settle();
+      expect(notices()).toBe(1);
+
+      fail("sess-2");
+      fail("sess-1", "ai-rate-limited");
+      await settle();
+      expect(notices()).toBe(3);
+
+      h.emit({ change: "fired", session_id: "sess-1", at_ms: (at += 1) });
+      fail("sess-1", "ai-rate-limited");
+      fail("sess-2");
+      await settle();
+      expect(notices()).toBe(4);
+
+      h.emit({ change: "updated", at_ms: (at += 1) });
+      fail("sess-2");
+      await settle();
+      expect(notices()).toBe(5);
+
+      forgetFailureNotices("r-1");
+      fail("sess-2");
+      await settle();
+      expect(notices()).toBe(6);
     } finally {
       stop();
     }

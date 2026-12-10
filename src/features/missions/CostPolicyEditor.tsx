@@ -106,6 +106,8 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
   const touch = (field: LimitField) => {
     setTouched((current) => (current[field] ? current : { ...current, [field]: true }));
     setSaved(false);
+    // "범위 안으로 맞췄습니다"도 저장 안내처럼 다시 고치면 지운다 — 예전에는 범위 안 값으로 고친 뒤에도 남았다.
+    setClamped(false);
     if (validation?.field === field) setValidation(null);
   };
 
@@ -339,7 +341,7 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
           </button>
         ) : null}
       </div>
-      {clamped ? <p className="muted" data-testid="limits-clamped">{t("missions.limits.clamped")}</p> : null}
+      {clamped ? <p className="muted" role="status" data-testid="limits-clamped">{t("missions.limits.clamped")}</p> : null}
       {saved ? <p role="status" data-testid="limits-saved">{t("missions.limits.saved")}</p> : null}
       {error ? <MissionErrorNotice error={error} onRetry={() => void save()} /> : null}
     </section>

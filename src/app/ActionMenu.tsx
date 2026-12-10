@@ -89,7 +89,15 @@ export function nextMenuIndex(
   return indexes[(position + delta + indexes.length) % indexes.length];
 }
 
-/** 현재 항목 다음부터 돌며 label이 그 글자로 시작하는 첫 항목(대소문자 무시). */
+const HANGUL_INITIALS = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
+
+/** label 첫 음절의 초성(한글 음절이 아니면 null) — 한글 자판의 "ㄷ" 키가 "닫기"로 가게. */
+function hangulInitial(label: string): string | null {
+  const code = label.charCodeAt(0) - 0xac00;
+  return code >= 0 && code < 11172 ? HANGUL_INITIALS[Math.floor(code / 588)] : null;
+}
+
+/** 현재 항목 다음부터 돌며 label이 그 글자(또는 한글 초성)로 시작하는 첫 항목(대소문자 무시). */
 export function menuTypeAheadIndex(
   items: readonly ActionMenuItem[],
   currentIndex: number | null,
@@ -101,7 +109,8 @@ export function menuTypeAheadIndex(
   const position = currentIndex === null ? -1 : indexes.indexOf(currentIndex);
   for (let step = 1; step <= indexes.length; step += 1) {
     const index = indexes[(position + step + indexes.length) % indexes.length];
-    if (items[index].label.toLocaleLowerCase().startsWith(needle)) return index;
+    const label = items[index].label;
+    if (label.toLocaleLowerCase().startsWith(needle) || hangulInitial(label) === char) return index;
   }
   return null;
 }

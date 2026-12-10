@@ -106,3 +106,19 @@ it("에이전트가 사라졌다가 돌아오면 표시도 따라 돌아온다",
   act(() => { useWorkbenchStore.getState().paneAgent("a", claude); });
   expect(managed().textContent).toContain("Claude Code 1");
 });
+
+it("자원 수치 단추는 대기열 단추처럼 다시 누르면 그래프를 닫는다", () => {
+  // 예전에는 열기만 해서, 초점이 터미널에 있으면 패널의 작은 "×"로만 닫을 수 있었다.
+  // 닫히면 초점 복귀 훅이 컨트롤러를 부른다 — 그 자리만 채운다.
+  const controller = { focusPaneTerminal: vi.fn() } as unknown as SessionController;
+  act(() => root!.render(
+    <ControllerContext.Provider value={controller}>
+      <ResourceStrip />
+    </ControllerContext.Provider>,
+  ));
+  const metrics = host!.querySelector<HTMLButtonElement>(".strip-metrics")!;
+  act(() => metrics.click());
+  expect(useWorkbenchStore.getState().graphDrawerOpen).toBe(true);
+  act(() => metrics.click());
+  expect(useWorkbenchStore.getState().graphDrawerOpen).toBe(false);
+});

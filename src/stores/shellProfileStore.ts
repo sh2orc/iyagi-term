@@ -65,8 +65,23 @@ export function createShellProfileStore(storage?: Pick<Storage, "getItem" | "set
               return null;
             }
           },
-          setItem: (name, value) => storage?.setItem(name, JSON.stringify(value)),
-          removeItem: (name) => storage?.removeItem(name),
+          // persist calls these synchronously inside set(): a full or blocked storage would throw out of
+          // setDefault/addCustom (the shell dialog closes without opening the terminal). Keep the choice
+          // in memory for this run instead, as the preferences store does.
+          setItem: (name, value) => {
+            try {
+              storage?.setItem(name, JSON.stringify(value));
+            } catch {
+              /* Storage may be full or disabled. */
+            }
+          },
+          removeItem: (name) => {
+            try {
+              storage?.removeItem(name);
+            } catch {
+              /* Storage may be disabled. */
+            }
+          },
         },
         // 버전/구조가 다른 저장값은 조용히 버린다(스키마 불일치 거부).
         // persist는 merge에 봉투가 아닌 내부 state를 전달한다.

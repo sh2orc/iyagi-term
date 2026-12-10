@@ -11,15 +11,23 @@ import { useShellProfileStore } from "../../stores/shellProfileStore";
 import type { Platform } from "./shortcuts";
 import { detectShellProfiles } from "./shellDeps";
 import { profileDisplayLabel, resolveProfile, type ShellProfile } from "./shellProfiles";
+import { HostSelect } from "../hosts/HostSelect";
+import type { HostClientManager } from "../bridge/hostClients";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 
 export interface ShellPickerProps {
   platform: Platform;
-  onNewTerminal: (shell: { program: string; argv: string[]; label: string }) => void;
+  onNewTerminal: (shell: { program: string; argv: string[]; label: string }, hostId?: string) => void;
+  hosts?: HostClientManager;
 }
 
 export function ShellPicker(props: ShellPickerProps): JSX.Element {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const [hostId, setHostId] = useState(() => {
+    const state = useWorkbenchStore.getState();
+    return state.focusedLeafId ? state.panes[state.focusedLeafId]?.hostId ?? "local" : "local";
+  });
   const [builtin, setBuiltin] = useState<ShellProfile[] | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
@@ -68,20 +76,33 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
   const startWith = (profile: ShellProfile) => {
     setOpen(false);
     // 라벨은 화면 표시 언어로 번역해 넘긴다(pane 제목으로 쓰인다).
-    props.onNewTerminal({ program: profile.program, argv: profile.argv, label: profileDisplayLabel(profile, t) });
+    const shell = { program: profile.program, argv: profile.argv, label: profileDisplayLabel(profile, t) };
+    if (hostId === "local") props.onNewTerminal(shell);
+    else props.onNewTerminal(shell, hostId);
   };
 
   const display = (profile: ShellProfile | null) => (profile ? profileDisplayLabel(profile, t) : "");
+  const name = selected ? t("terminal.newTerminalWith", { label: display(selected) }) : t("terminal.newTerminal");
   return (
     <div className="shell-picker" ref={wrapRef}>
+      {props.hosts ? <HostSelect manager={props.hosts} value={hostId} onChange={setHostId} /> : null}
       <button
         type="button"
         className="primary"
         disabled={!selected}
-        aria-label={selected ? t("terminal.newTerminalWith", { label: display(selected) }) : t("terminal.newTerminal")}
+        aria-label={name}
+        title={name}
         onClick={() => selected && startWith(selected)}
       >
-        + {t("terminal.newTerminal")}{selected ? ` · ${display(selected)}` : ""}
+        {/* 좁은 창에서는 "새 터미널 · "을 감추고 "+ zsh"만 보인다(workbench.css .toolbar-label-full). */}
+        {selected ? (
+          <>
+            + <span className="toolbar-label-full">{t("terminal.newTerminal")} · </span>
+            {display(selected)}
+          </>
+        ) : (
+          `+ ${t("terminal.newTerminal")}`
+        )}
       </button>
       <button
         ref={toggle}
@@ -91,7 +112,11 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
         aria-expanded={open}
         aria-haspopup="menu"
         aria-label={t("terminal.choose")}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          const state = useWorkbenchStore.getState();
+          setHostId(state.focusedLeafId ? state.panes[state.focusedLeafId]?.hostId ?? "local" : "local");
+          setOpen((v) => !v);
+        }}
         // 마우스로 눌러도 초점을 가져가지 않는다(표시줄의 단추·벨과 같은 규칙) — 메뉴를
         // 열고 닫은 뒤에도 터미널이 입력을 그대로 받는다. 키보드로 여는 길은 그대로다.
         onMouseDown={(event) => event.preventDefault()}

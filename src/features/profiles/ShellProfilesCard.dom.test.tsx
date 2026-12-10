@@ -96,3 +96,29 @@ it("첫 조회에 실패해도 다시 확인할 수 있고 늦게 도착한 이�
     await act(async () => usePreferences.getState().setZaiMainModel(originalModel));
   }
 });
+
+it("새로 고침하는 동안 지금 내용을 남겨 두고 단추만 잠그며, 다시 읽기에 실패하면 이전 미리보기를 지운다", async () => {
+  const first = preview("pwsh");
+  const fresh = { ...first, rcPath: "C:/fresh/profile.ps1" };
+  let finish!: (status: profiles.ShellProfilesStatus) => void;
+  vi.spyOn(profiles, "getShellProfilesStatus")
+    .mockResolvedValueOnce(first)
+    .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+    .mockRejectedValueOnce(new Error("offline"));
+  await act(async () => root.render(<ShellProfilesCard />));
+
+  await act(async () => button("settings.shellProfiles.refresh")!.click());
+  // 카드가 "확인 중" 한 줄로 접히지 않는다 — 내용은 남고 고치는 단추만 잠긴다.
+  expect(host.textContent).toContain(first.rcPath);
+  expect(host.textContent).toContain(t("settings.shellProfiles.busy"));
+  expect(button("settings.shellProfiles.remove")!.disabled).toBe(true);
+
+  await act(async () => finish(fresh));
+  expect(host.textContent).toContain(fresh.rcPath);
+  expect(button("settings.shellProfiles.remove")!.disabled).toBe(false);
+
+  await act(async () => button("settings.shellProfiles.refresh")!.click());
+  expect(host.querySelector("[role=alert]")?.textContent).toContain("offline");
+  expect(host.textContent).not.toContain(fresh.rcPath);
+  expect(button("settings.shellProfiles.remove")).toBeUndefined();
+});

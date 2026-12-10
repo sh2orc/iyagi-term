@@ -82,7 +82,7 @@ impl Binding {
         let writer_exhausted =
             t.phase == AutomationTargetPhase::Paused && t.reason == Some(AI_QUOTA);
         if rule.status == AutomationStatus::Paused
-            || t.in_flight
+            || t.in_flight()
             || t.handoff_claimed
             || (t.phase == AutomationTargetPhase::Paused && !writer_exhausted)
         {
@@ -182,7 +182,6 @@ pub(super) fn move_target(
     }
     let mut next = TargetRt::attached(dest.clone(), now, &rule.spec.trigger);
     next.handoff_agent = Some(agent.to_owned());
-    next.clock.resumed_at = Some(now);
     next.fires = old.fires;
     next.last_fired_wall = old.last_fired_wall;
     next.ai_sent = std::mem::take(&mut old.ai_sent);

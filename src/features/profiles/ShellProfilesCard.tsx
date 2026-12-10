@@ -80,10 +80,11 @@ export function ShellProfilesCard(): JSX.Element {
   const revision = useRef(0);
   const pendingWrite = useRef<Promise<ShellProfilesStatus> | null>(null);
 
-  const refresh = useCallback(async () => {
+  /** `keepShown`: the refresh button keeps the card's content while it re-reads, so the page does not collapse and jump. */
+  const refresh = useCallback(async (keepShown = false) => {
     if (!available) return;
     const request = ++revision.current;
-    setStatus(null);
+    if (!keepShown) setStatus(null);
     setBusy(true);
     setError(null);
     try {
@@ -96,7 +97,11 @@ export function ShellProfilesCard(): JSX.Element {
         setStatus(next);
       }
     } catch (value) {
-      if (request === revision.current) setError(errorText(value));
+      if (request === revision.current) {
+        // A failed re-read must not leave the old preview actionable.
+        setStatus(null);
+        setError(errorText(value));
+      }
     } finally {
       if (request === revision.current) setBusy(false);
     }
@@ -286,7 +291,7 @@ export function ShellProfilesCard(): JSX.Element {
         </>
       )}
       {available ? (
-        <button type="button" disabled={busy} onClick={() => void refresh()}>
+        <button type="button" disabled={busy} onClick={() => void refresh(true)}>
           {t("settings.shellProfiles.refresh")}
         </button>
       ) : null}

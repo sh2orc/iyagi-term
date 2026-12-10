@@ -73,6 +73,8 @@ export interface TerminalLike extends ViewportTerminal {
   onData(callback: (data: string) => void): { dispose(): void };
   hasSelection(): boolean;
   getSelection(): string;
+  /** 선택 범위(검색 addon이 지금 일치를 선택해 둔다). node 테스트 가짜는 생략할 수 있다. */
+  getSelectionPosition?(): { start: { x: number; y: number }; end: { x: number; y: number } } | undefined;
   /** 전체 선택(컨텍스트 메뉴). node 테스트 가짜는 생략할 수 있다. */
   selectAll?(): void;
   /** 이 창의 화면·scrollback만 지운다 — 셸에는 아무것도 보내지 않는다. */
@@ -98,6 +100,7 @@ export interface TerminalLike extends ViewportTerminal {
     lineHeight?: number;
     cursorStyle?: "block" | "underline" | "bar";
     scrollback?: number;
+    macOptionIsMeta?: boolean;
     linkHandler?: unknown;
   };
   /**
@@ -937,6 +940,7 @@ export class TerminalRegistry {
     fontFamily?: string;
     cursorStyle?: "block" | "underline" | "bar";
     scrollback?: number;
+    optionAsMeta?: boolean;
   }): void {
     this.baseTheme = prefs.theme;
     for (const entry of this.entries.values()) {
@@ -947,6 +951,7 @@ export class TerminalRegistry {
       applyTheme(options, withBackground(prefs.theme, this.backgroundOverrides.get(entry.viewId) ?? null));
       if (prefs.cursorStyle !== undefined) options.cursorStyle = prefs.cursorStyle;
       if (prefs.scrollback !== undefined) options.scrollback = prefs.scrollback;
+      if (prefs.optionAsMeta !== undefined) options.macOptionIsMeta = prefs.optionAsMeta;
       if (prefs.fontFamily !== undefined && options.fontFamily !== prefs.fontFamily) {
         options.fontFamily = prefs.fontFamily;
         options.lineHeight = lineHeightForFont(prefs.fontFamily);

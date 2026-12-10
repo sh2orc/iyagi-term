@@ -381,6 +381,19 @@ describe("실행 제어 메뉴(05 §8)", () => {
     handle.unmount();
   });
 
+  it("중단 확인창은 제목을 이름으로 갖는다 — 보관 확인창처럼 낭독기가 무엇을 묻는지 읽는다", () => {
+    const mission = fakeMission({ state: "running" });
+    seedStore({ missions: [mission] });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    click(query(handle.container, "mission-control")!);
+    click(query(handle.container, "mission-cancel")!);
+    const confirm = query(handle.container, "mission-cancel-confirm")!;
+    const labelId = confirm.getAttribute("aria-labelledby");
+    expect(labelId).toBeTruthy();
+    expect(confirm.querySelector(`[id="${labelId}"]`)?.textContent).toBe(t("missions.control.cancelTitle"));
+    handle.unmount();
+  });
+
   it("일시정지는 최신 revision으로 보내고 충돌이면 다시 동기화 뒤 한 번 더 보낸다", async () => {
     const client = installMockClient();
     const mission = fakeMission({ state: "running", revision: "5" });

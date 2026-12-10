@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEL, HOLD_IME_WAIT_MS, HOLD_WINDOW_MS, tailEdit, WebKitImeCore } from "./imeBridge";
+import { DEL, HOLD_IME_WAIT_MS, HOLD_WINDOW_MS, tailEdit, WebKitImeCore, type ImeAction } from "./imeBridge";
 
 describe("tailEdit — 꼬리 교체 diff", () => {
   it("첫 자소 삽입", () => {
@@ -896,6 +896,42 @@ describe("입력 소스 홀드 창 — keyup 판정·자모 복원·투명 키 (
     bypass.inputSourceToggled();
     // 전환 뒤 자모는 새 음절이다(하+ㄴ → 한이 아니라 하ㄴ).
     expect(bypass.keydown(83, false, false, "ㄴ").emit).toBe("ㄴ");
+  });
+
+  it("스페이스 직후 Shift+Space가 일으킨 마침표 치환(' ' → '. ')은 전환 키의 것이라 되돌린다", () => {
+    // 실기 트레이스: 한국어 IME가 Shift+Space를 두 번째 스페이스로 받아 그 keydown(229)보다
+    // 먼저 꼬리 " "를 ". "로 바꿨고, 셸에는 "아 " 대신 "아. "가 갔다.
+    const typeThenReplace = (): { core: WebKitImeCore; shell: () => string; take: (a: ImeAction) => ImeAction } => {
+      const core = new WebKitImeCore();
+      let line = "";
+      const take = (a: ImeAction): ImeAction => {
+        for (const ch of a.emit ?? "") line = ch === DEL ? line.slice(0, -1) : line + ch;
+        return a;
+      };
+      core.beforeinput("insertText", "");
+      take(core.input("insertText", "ㅇ", "ㅇ"));
+      core.beforeinput("insertReplacementText", "ㅇ");
+      take(core.input("insertReplacementText", "아"));
+      take(core.keydown(32, false, false, " "));
+      core.beforeinput("insertText", "아");
+      take(core.input("insertText", "아 ", " "));
+      core.keyup(32, " ");
+      take(core.keydown(16, false, false, "Shift"));
+      core.beforeinput("insertReplacementText", "아 ");
+      take(core.input("insertReplacementText", "아. ", ". "));
+      return { core, shell: () => line, take };
+    };
+
+    const toggle = typeThenReplace();
+    const action = toggle.take(toggle.core.inputSourceToggled());
+    expect(toggle.shell()).toBe("아 ");
+    expect(action.textarea).toBe("아 "); // textarea도 셸과 같은 값으로(거울 불변식)
+
+    // 스페이스 두 번(치환 뒤 그 키의 keydown이 왔다)은 macOS 동작 그대로 마침표를 둔다.
+    const plain = typeThenReplace();
+    plain.take(plain.core.keydown(229, false, false, " "));
+    plain.take(plain.core.inputSourceToggled());
+    expect(plain.shell()).toBe("아. ");
   });
 });
 

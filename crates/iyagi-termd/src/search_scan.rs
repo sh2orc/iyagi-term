@@ -31,7 +31,9 @@ pub fn scan_journal(path: &Path, params: &SessionSearchParams, needle: &str) -> 
         truncated: false,
         scanned_bytes: 0,
     };
-    // 롤링 저널: 보존된 첫 세그먼트부터 활성 파일까지 차례로 본다. 잘린
+    // 롤링 저널: 활성 파일부터 닫힌 세그먼트를 최근 것부터 거슬러 본다. 예산(8 MiB)이
+    // 세션 보존량(기본 128 MiB)보다 작아, 오래된 쪽부터 읽으면 방금 스크롤백을 벗어난
+    // 출력에 닿기 전에 예산이 끝났다. 결과는 끝에서 seq 순으로 되돌린다. 잘린
     // 앞부분은 디스크에 없으므로 검색 대상도 아니다.
     //
     // 세그먼트 목록은 read_dir 열거로만 얻는다. JournalSet::open은 매칭을
@@ -42,12 +44,14 @@ pub fn scan_journal(path: &Path, params: &SessionSearchParams, needle: &str) -> 
     let Ok(closed) = term_pty::segments::list_closed_segments(path) else {
         return outcome;
     };
-    for (_, segment) in &closed {
-        if !scan_file(segment, params, needle, &mut outcome) {
-            return outcome;
+    if scan_file(path, params, needle, &mut outcome) {
+        for (_, segment) in closed.iter().rev() {
+            if !scan_file(segment, params, needle, &mut outcome) {
+                break;
+            }
         }
     }
-    scan_file(path, params, needle, &mut outcome);
+    outcome.matches.sort_by_key(|(seq, _)| *seq);
     outcome
 }
 
@@ -243,6 +247,46 @@ mod tests {
         assert!(outcome.matches.is_empty(), "{:?}", outcome.matches);
         let ceiling = lim::PER_SESSION_SCAN_BYTES + FILE_OPEN_COST;
         assert!(outcome.scanned_bytes <= ceiling);
+    }
+
+    /// 보존된 출력이 예산(8 MiB)보다 많으면 최근 출력부터 찾는다 — 스크롤백을 막
+    /// 벗어난 출력이 이 검색의 쓰임새다. 결과는 여전히 seq 순이다.
+    #[test]
+    fn scan_journal_spends_the_budget_on_the_newest_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("long.mtj");
+        let mut writer = JournalWriter::open_with(
+            &base,
+            uuid::Uuid::new_v4(),
+            JournalOptions {
+                session_limit: 64 * 1024 * 1024,
+                segment_cap: Some(1024 * 1024),
+            },
+            GlobalJournalBudget::shared_default(),
+        )
+        .unwrap();
+        writer.append_resize(80, 24).unwrap();
+        writer
+            .append_output(b"an old needle from the start")
+            .unwrap();
+        let filler = [b'f'; 16 * 1024];
+        for _ in 0..(lim::PER_SESSION_SCAN_BYTES / filler.len() as u64 + 64) {
+            writer.append_output(&filler).unwrap();
+        }
+        writer.append_output(b"a recent needle").unwrap();
+        writer.append_output(b"the latest needle").unwrap();
+        drop(writer);
+
+        let outcome = scan_journal(&base, &params(), "needle");
+        assert!(outcome.truncated);
+        let lines: Vec<&str> = outcome
+            .matches
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .collect();
+        assert_eq!(lines, ["a recent needle", "the latest needle"]);
+        assert!(outcome.matches[0].0 < outcome.matches[1].0);
+        assert!(outcome.scanned_bytes <= lim::PER_SESSION_SCAN_BYTES + FILE_OPEN_COST);
     }
 
     /// 머리가 잘린(레코드 영역이 빈) 세그먼트는 건너뛰고 나머지 런은 계속

@@ -38,6 +38,11 @@ interface ActiveToast {
 
 let active: ActiveToast | null = null;
 
+/** 창이 가려졌거나 다른 앱이 앞에 있는가 — 그동안은 되돌리기 시간을 세지 않는다. */
+function windowAway(): boolean {
+  return document.hidden || !document.hasFocus();
+}
+
 function dispose(handle: ActiveToast): void {
   if (active !== handle) return;
   active = null;
@@ -80,10 +85,24 @@ function ArchiveUndoToast(props: {
   const [error, setError] = useState<MissionUiError | null>(null);
   const [focusInside, setFocusInside] = useState(false);
   const [pointerInside, setPointerInside] = useState(false);
+  const [away, setAway] = useState(windowAway);
   const workspace = useWorkspaceUsage(props.missionId);
   const workspaceEntry = workspaceUsageEntry(workspace.usage, props.missionId);
   const { onDone } = props;
-  const keepOpen = focusInside || pointerInside || busy || error !== null;
+  const keepOpen = focusInside || pointerInside || busy || error !== null || away;
+
+  useEffect(() => {
+    const leave = () => setAway(true);
+    const check = () => setAway(windowAway());
+    document.addEventListener("visibilitychange", check);
+    window.addEventListener("blur", leave);
+    window.addEventListener("focus", check);
+    return () => {
+      document.removeEventListener("visibilitychange", check);
+      window.removeEventListener("blur", leave);
+      window.removeEventListener("focus", check);
+    };
+  }, []);
 
   useEffect(() => {
     if (keepOpen) return;

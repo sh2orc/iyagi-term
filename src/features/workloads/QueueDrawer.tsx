@@ -10,10 +10,10 @@ import { isFinishedWorkload } from "../../store/workloadState";
 import { workloadListAgent, workloadListTitle } from "./workloadTitle";
 import { syncHandoffs, useHandoffRules } from "../terminal/autoHandoff";
 import { AgentIcon } from "../terminal/AgentIcon";
-import { memo } from "react";
+import { memo, useEffect, useState } from "react";
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import { useWorkbenchStore } from "../../store/workbenchStore";
-import { rememberedWorkload } from "../../store/workloadMemory";
+import { rememberedWorkload, workloadHostId } from "../../store/workloadMemory";
 import { useController } from "../../app/controllerContext";
 import { useI18n } from "../../i18n";
 import {
@@ -30,6 +30,30 @@ import { displayMetric, formatCores, formatGiB, parseU64 } from "../monitor/form
 /** defaults.json admission — 안전 여유 계산용. */
 const HOST_RESERVE_MIN_BYTES = 2147483648;
 const HOST_RESERVE_PERCENT = 0.15;
+
+const ATTACH_ALL_CONCURRENCY = 3;
+
+/** 대량 attach·저널 재생이 동시에 몰리지 않게 하면서, 한 항목의 실패도 뒤의 항목도 모두 처리한다. */
+async function settleWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  run: (item: T) => Promise<R>,
+): Promise<PromiseSettledResult<R>[]> {
+  const results = new Array<PromiseSettledResult<R>>(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const index = next++;
+      try {
+        results[index] = { status: "fulfilled", value: await run(items[index]) };
+      } catch (error) {
+        results[index] = { status: "rejected", reason: error };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
 
 export const QueueDrawer = memo(function QueueDrawer(): JSX.Element | null {
   const open = useWorkbenchStore((s) => s.queueDrawerOpen);
@@ -50,7 +74,7 @@ function QueueDrawerContent(): JSX.Element {
   // 세션 요약 최소본(W4-3): 최근 종료 작업의 상태·종료 사유. 복구·재실행으로 새 작업이
   // 이어받은 작업은 관리 작업으로 옮겨 간 것이므로 여기서 뺀다.
   const finished = allWorkloads
-    .filter(w => isFinishedWorkload(w.state) && !rememberedWorkload(workloadMemory, w.workload_id)?.recoveredBy)
+    .filter(w => isFinishedWorkload(w.state) && !rememberedWorkload(workloadMemory, w.workload_id, workloadHostId(w))?.recoveredBy)
     .slice(-10)
     .reverse();
   const panes = useWorkbenchStore((s) => s.panes);
@@ -72,6 +96,25 @@ function QueueDrawerContent(): JSX.Element {
       hasSession(w) &&
       !(w.session_id !== null && Object.values(panes).some((p) => p.sessionId === w.session_id)),
   );
+  const [attachAllBusy, setAttachAllBusy] = useState(false);
+  const attachAll = async (): Promise<void> => {
+    if (attachAllBusy || attachable.length === 0) return;
+    setAttachAllBusy(true);
+    try {
+      const results = await settleWithConcurrency(
+        attachable,
+        ATTACH_ALL_CONCURRENCY,
+        (workload) => controller.attachWorkloadTerminal(workload.workload_id),
+      );
+      const failed = results.filter((result) => result.status === "rejected" || !result.value).length;
+      controller.toast(t(failed > 0 ? "queue.attachAll.partial" : "queue.attachAll.done", {
+        n: results.length - failed,
+        failed,
+      }));
+    } finally {
+      setAttachAllBusy(false);
+    }
+  };
   // 일시정지 모두 재개(08 §5)의 대상 — 단축키(⇧⌘R / Ctrl+Shift+R)와 같은 동작.
   const suspended = workloads.filter((w) => w.guard?.kind === "SUSPENDED");
   const totalBytes = parseU64(host?.physical_total_bytes.value ?? null);
@@ -131,7 +174,7 @@ function QueueDrawerContent(): JSX.Element {
                 <div className="queue-entry-head">
                   <span className="queue-order">#{index + 1}</span>
                   <span className="queue-title">{workload ? workloadListTitle(workload, panes, workloadMemory) : entry.workload_id.slice(0, 8)}</span>
-                  <span className="queue-priority" title={`priority ${entry.priority}`}>
+                  <span className="queue-priority" title={t("queue.requestedPriority", { level: priorityText(entry.priority) })}>
                     {priorityText(entry.effective_priority)}
                   </span>
                 </div>
@@ -160,12 +203,8 @@ function QueueDrawerContent(): JSX.Element {
           <button
             type="button"
             title={t("queue.attachAll.title")}
-            disabled={attachable.length === 0}
-            onClick={() => {
-              for (const workload of attachable) {
-                void controller.attachWorkloadTerminal(workload.workload_id);
-              }
-            }}
+            disabled={attachable.length === 0 || attachAllBusy}
+            onClick={() => void attachAll()}
           >
             {t("queue.attachAll", { n: attachable.length })}
           </button>
@@ -259,6 +298,8 @@ function ReliefPolicyToggle(): JSX.Element {
   );
 }
 
+const TERMINATE_CONFIRM_MS = 4_000;
+
 function WorkloadRow(props: { workload: WorkloadSummary }): JSX.Element {
   const { workload } = props;
   const { t } = useI18n();
@@ -277,6 +318,14 @@ function WorkloadRow(props: { workload: WorkloadSummary }): JSX.Element {
   const guard = workload.guard;
   const isSuspended = guard?.kind === "SUSPENDED";
   const suspendedNotice = isSuspended ? t(`queue.guard.reason.${(guard as { reason: string }).reason}`) : null;
+  // 한 번 누르면 실행 중인 터미널(AI 세션 포함)이 바로 끝났다 — 바로 옆이 "일시정지"다.
+  // 한 번 더 눌러야 끝내고, 잠시 두면 원래대로 돌아간다.
+  const [confirmTerminate, setConfirmTerminate] = useState(false);
+  useEffect(() => {
+    if (!confirmTerminate) return;
+    const timer = setTimeout(() => setConfirmTerminate(false), TERMINATE_CONFIRM_MS);
+    return () => clearTimeout(timer);
+  }, [confirmTerminate]);
 
   const sessionAttach = () => {
     // 살아 있는 세션만 pane으로 연결할 수 있다(queued는 session이 없다 — U14).
@@ -296,10 +345,12 @@ function WorkloadRow(props: { workload: WorkloadSummary }): JSX.Element {
         {workload.cancel_requested ? <span className="badge">{t("queue.cancelRequested")}</span> : null}
       </div>
       <div className="workload-meta">
-        <span>{priorityText(workload.priority)}</span>
+        <span>{t("queue.priority", { level: priorityText(workload.priority) })}</span>
         <span>{t("queue.reservation", { size: formatGiB(parseU64(workload.reservation_bytes) ?? null) })}</span>
-        <span>cpu_slots {workload.cpu_slots}</span>
-        <span>{workload.enforcement}</span>
+        <span>{t("queue.cpuSlots", { n: workload.cpu_slots })}</span>
+        <span title={t(`policy.enforcement.${workload.enforcement}.hint`)}>
+          {t("queue.enforcement", { mode: t(`policy.enforcement.${workload.enforcement}.label`) })}
+        </span>
       </div>
       {workload.usage ? <UsageLabels workload={workload} /> : null}
       {observeNotice ? <div className="workload-notice">{observeNotice}</div> : null}
@@ -322,8 +373,18 @@ function WorkloadRow(props: { workload: WorkloadSummary }): JSX.Element {
                 {t("queue.guard.suspend")}
               </button>
             )}
-            <button type="button" onClick={() => void controller.cancelWorkload(workload.workload_id)}>
-              {t("queue.terminate")}
+            <button
+              type="button"
+              onClick={() => {
+                if (!confirmTerminate) {
+                  setConfirmTerminate(true);
+                  return;
+                }
+                setConfirmTerminate(false);
+                void controller.cancelWorkload(workload.workload_id);
+              }}
+            >
+              {t(confirmTerminate ? "queue.terminateConfirm" : "queue.terminate")}
             </button>
           </>
         ) : null}
@@ -347,16 +408,21 @@ function UsageLabels(props: { workload: WorkloadSummary }): JSX.Element {
   const procs = displayMetric(usage.process_count, (v) => t("queue.processCount", { n: v }));
   return (
     <div className="workload-usage">
-      <span title={cpu.unavailableReason ?? `${cpu.source} · ${cpu.quality}`}>CPU {cpu.text}</span>
+      <span title={cpu.unavailableReason ?? t(`queue.quality.${cpu.quality}`)}>CPU {cpu.text}</span>
       <span title={resident.unavailableReason ?? t("queue.titleResident")}>{t("queue.memRss")} {resident.text}</span>
-      <span title={accounted.unavailableReason ?? t("queue.titleAccounted")}>
-        {t("queue.cgroupAccounted")} {accounted.text}
-      </span>
-      <span title={committed.unavailableReason ?? t("queue.titleCommit")}>
-        commit {committed.text}
-      </span>
-      <span title={procs.unavailableReason ?? undefined}>{t("queue.processes")} {procs.text}</span>
-      <span className="muted">{usage.coverage}</span>
+      {/* cgroup 계상은 Linux, commit은 Windows에만 있다 — 값이 없으면 칸을 내지 않는다(macOS에서는 늘 "—"였다). */}
+      {accounted.unavailableReason === null ? (
+        <span title={t("queue.titleAccounted")}>
+          {t("queue.cgroupAccounted")} {accounted.text}
+        </span>
+      ) : null}
+      {committed.unavailableReason === null ? (
+        <span title={t("queue.titleCommit")}>
+          {t("queue.commit")} {committed.text}
+        </span>
+      ) : null}
+      <span title={procs.unavailableReason ?? t(`queue.coverage.${usage.coverage}`)}>{t("queue.processes")} {procs.text}</span>
+      {usage.coverage === "partial" ? <span title={t("queue.coverage.partial")}>{t("queue.coveragePartial")}</span> : null}
     </div>
   );
 }

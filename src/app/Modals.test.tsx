@@ -90,4 +90,16 @@ describe("command palette — AI 작업 명령과 검색어", () => {
     expect(paletteCommandMatches({ label: t("palette.newTab") }, "mission")).toBe(false);
     expect(paletteCommandMatches({ label: t("palette.newTab") }, "")).toBe(true);
   });
+
+  it("여러 낱말은 각각 라벨이나 검색어 어디에든 있으면 찾는다(조사·어순 무관)", () => {
+    const moveLeft = { label: "탭을 왼쪽으로 이동" };
+    for (const query of ["탭 이동", "이동 탭", "  왼쪽   탭  ", "탭을 왼쪽"]) {
+      expect(paletteCommandMatches(moveLeft, query), query).toBe(true);
+    }
+    expect(paletteCommandMatches(moveLeft, "탭 오른쪽")).toBe(false);
+    // 낱말이 라벨과 검색어에 나뉘어 있어도 된다.
+    const settings = { label: t("palette.missionSettings"), keywords: [...MISSION_PALETTE_KEYWORDS, "quick setup"] };
+    expect(paletteCommandMatches(settings, "mission quick")).toBe(true);
+    expect(paletteCommandMatches(settings, "mission zoom")).toBe(false);
+  });
 });

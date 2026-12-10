@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import type { Finding } from "../../generated/Finding";
 import { FindingReview } from "./FindingReview";
-import { uploadTextArtifact } from "./artifactUpload";
+import { MISSION_TEXT_MAX_BYTES, uploadTextArtifact } from "./artifactUpload";
 import { t, useI18nStore } from "../../i18n";
 import { click, fakeMission, fakeRef, flushAsync, installMockClient, renderUi, resetAllMissionState, setValue } from "./testSupport";
 
@@ -43,6 +43,23 @@ it.each(["ko", "en"] as const)("%s 근거를 같은 미션에 저장한 뒤 현�
     expected_revision: props.mission.revision, resolution: "dismissed", reason_ref: reference }));
   expect(props.onRefresh).toHaveBeenCalledTimes(1);
   expect(ui.container.querySelector('[data-testid="finding-saved"]')?.textContent).toBe(t("missions.finding.saved"));
+  ui.unmount();
+});
+
+it("해제 사유 칸은 작성 안내를 설명으로 갖고, 너무 긴 사유면 잘못된 입력으로 표시해 오류를 먼저 연결한다", () => {
+  const { props } = setup();
+  const ui = renderUi(<FindingReview {...props} />);
+  const field = ui.container.querySelector<HTMLTextAreaElement>("textarea")!;
+  const described = () => (field.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean)
+    .map(id => ui.container.querySelector(`[id="${id}"]`)?.textContent ?? null);
+  expect(described()).toEqual([t("missions.finding.reasonHelp")]);
+  expect(field.getAttribute("aria-invalid")).toBeNull();
+  setValue(field, "a".repeat(MISSION_TEXT_MAX_BYTES + 1));
+  expect(field.getAttribute("aria-invalid")).toBe("true");
+  expect(described()).toEqual([t("missions.finding.tooLarge"), t("missions.finding.reasonHelp")]);
+  setValue(field, "Reviewed and justified.");
+  expect(field.getAttribute("aria-invalid")).toBeNull();
+  expect(described()).toEqual([t("missions.finding.reasonHelp")]);
   ui.unmount();
 });
 

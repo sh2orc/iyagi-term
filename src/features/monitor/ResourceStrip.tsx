@@ -28,6 +28,7 @@ import { RESOURCE_STRIP_PX } from "../terminal/splitTree";
 import { SubscriptionUsageIndicator } from "../subscriptions/SubscriptionUsageIndicator";
 import { useTerminalActivity } from "../terminal/activity";
 import { summarizeAgents } from "./agentSummary";
+import "./resourceStrip.css";
 
 /** buildSegments/emptySegments로 넘기는 번역 함수(useI18n().t와 동일 형태). */
 type TFunc = (key: string, params?: Record<string, string | number>) => string;
@@ -100,13 +101,14 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
         type="button"
         className="strip-metrics"
         aria-label={t("monitor.strip.openGraph")}
-        onClick={() => setGraphDrawer(true)}
+        // 옆의 대기열 단추·앱 메뉴처럼 다시 누르면 닫는다 — 예전에는 열기만 해서 패널의 작은 "×"로만 닫혔다.
+        onClick={() => setGraphDrawer(!graphDrawerOpen)}
         onMouseDown={(event) => event.preventDefault()}
       >
         {segments.map((seg) => (
           <span
             key={seg.label}
-            className={`strip-segment${seg.utilization !== null && seg.utilization !== undefined && seg.utilization >= 0.8 ? " strip-segment-high" : ""}${seg.critical ? " strip-segment-critical" : ""}`}
+            className={`strip-segment${seg.utilization !== null && seg.utilization !== undefined && seg.utilization >= 0.8 ? " strip-segment-high" : ""}${seg.critical ? " strip-segment-critical" : ""}${seg.quietExtra ? " strip-segment-quiet" : ""}`}
             title={seg.title}
           >
             <span className="strip-label">{seg.label}</span> {seg.text}
@@ -163,6 +165,8 @@ interface StripSegment {
   utilization?: number | null;
   /** 지금 행동이 필요한 상태다 — 80% 강조와 구분되는 위험색으로 보인다. */
   critical?: boolean;
+  /** 덧붙인 글이 평상시 문구(압력 보통)라 좁은 창에서 먼저 뺀다(resourceStrip.css). */
+  quietExtra?: boolean;
 }
 
 function buildSegments(host: HostSample, t: TFunc, yielded = 0): StripSegment[] {
@@ -193,6 +197,7 @@ function buildSegments(host: HostSample, t: TFunc, yielded = 0): StripSegment[] 
       extra:
         t("monitor.strip.pressure", { level: pressureText(host.cpu_pressure ?? "NORMAL") }) +
         (yielded > 0 ? ` ${t("monitor.strip.yielded", { count: yielded })}` : ""),
+      quietExtra: (host.cpu_pressure ?? "NORMAL") === "NORMAL" && yielded === 0,
       title: `${cpu.unavailableReason ?? `${cpu.source} · ${cpu.quality}`} · ${t("monitor.strip.cpuPressureBasis")}`,
       utilization: usageRatio(metricNumber(host.cpu_cores_used), host.logical_cpu_count),
     },
@@ -200,6 +205,7 @@ function buildSegments(host: HostSample, t: TFunc, yielded = 0): StripSegment[] 
       label: "RAM",
       text: `${ram.text} / ${formatGiB(total)}`,
       extra: t("monitor.strip.pressure", { level: pressureText(host.pressure) }),
+      quietExtra: host.pressure === "NORMAL",
       title: ram.unavailableReason ?? t("monitor.strip.ramBasis", { source: ram.source }),
       utilization: usageRatio(ramUsed.value, total),
     },

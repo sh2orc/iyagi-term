@@ -3,12 +3,13 @@
  * 그 창의 터미널이 키보드 초점을 받는다. 이웃은 화면에 그려진 사각형으로 고른다.
  */
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonClient } from "../daemon/client";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { SessionController } from "./sessionController";
 import { TerminalRegistry, type TerminalLike } from "./registry";
 import { makeLeaf, type SplitNode } from "./splitTree";
+import { useMaximizedPane } from "./paneMaximize";
 
 function pendingClient(): DaemonClient {
   return {
@@ -84,6 +85,8 @@ function setup() {
 afterEach(() => {
   host?.remove();
   useWorkbenchStore.setState({ tabs: [], panes: {}, activeTabId: null, focusedLeafId: null });
+  useMaximizedPane.setState({ leafId: null });
+  vi.unstubAllGlobals();
 });
 
 describe("focusPaneInDirection", () => {
@@ -99,6 +102,28 @@ describe("focusPaneInDirection", () => {
     controller.dispatchShortcut("focus-pane-up");
     expect(useWorkbenchStore.getState().focusedLeafId).toBe("a");
     expect(focused).toEqual(["b", "d", "c", "a"]);
+    controller.dispose();
+  });
+
+  it("최대화한 동안에도 원래 배치의 이웃으로 가며 최대화를 풀고, 이웃이 없는 방향이면 최대화를 그대로 둔다", () => {
+    // 터미널 초점은 다시 그린 뒤(다음 프레임)에 준다 — 여기서는 바로 돈다.
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
+    const { controller } = setup();
+    // a가 탭을 채우고 나머지는 화면에서 빠졌다(크기 0). 브라우저처럼 진짜 DOMRect(좌표가 getter)를 돌려준다.
+    for (const element of host.querySelectorAll<HTMLElement>(".terminal-pane")) {
+      const full = element.dataset.leafId === "a";
+      element.getBoundingClientRect = () => new DOMRect(0, 0, full ? 1000 : 0, full ? 800 : 0);
+    }
+    useMaximizedPane.setState({ leafId: "a" });
+    controller.dispatchShortcut("focus-pane-left");
+    controller.dispatchShortcut("focus-pane-up");
+    expect(useMaximizedPane.getState().leafId).toBe("a");
+    expect(useWorkbenchStore.getState().focusedLeafId).toBe("a");
+    expect(focused).toEqual([]);
+    controller.dispatchShortcut("focus-pane-down");
+    expect(useMaximizedPane.getState().leafId).toBeNull();
+    expect(useWorkbenchStore.getState().focusedLeafId).toBe("c");
+    expect(focused).toEqual(["c"]);
     controller.dispose();
   });
 

@@ -52,17 +52,17 @@ async function searchSettings(query: string) {
   return input;
 }
 
-function enter(input: HTMLInputElement, init: KeyboardEventInit = {}) {
-  const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init });
+function press(input: HTMLInputElement, key: string, init: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
   act(() => { input.dispatchEvent(event); });
   return event.defaultPrevented;
 }
 
+const enter = (input: HTMLInputElement, init: KeyboardEventInit = {}) => press(input, "Enter", init);
+
 it("여러 검색 결과에서 고른 설정에 초점을 옮기고, 같은 항목을 다시 골라도 바로 편집할 수 있다", async () => {
   await mount("general");
-  const input = await searchSettings("a");
-  expect(enter(input)).toBe(false);
-  expect(document.activeElement).toBe(input);
+  await searchSettings("a");
   const result = [...container.querySelectorAll<HTMLButtonElement>(".settings-results button")]
     .find(button => button.querySelector("span")?.textContent === t("settings.item.fontFamily.label"))!;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -71,6 +71,40 @@ it("여러 검색 결과에서 고른 설정에 초점을 옮기고, 같은 항�
     expect(field).not.toBeNull();
     expect(document.activeElement).toBe(field);
   }
+});
+
+it("검색 결과가 여럿이면 화살표로 고르고 Enter로 그 설정을 연다 — 초점은 검색 칸에 두고 고른 결과를 낭독기에 알린다", async () => {
+  await mount("general");
+  const input = await searchSettings("font");
+  const options = () => [...container.querySelectorAll<HTMLElement>('.settings-results [role="option"]')];
+  const selected = () => options().findIndex((option) => option.getAttribute("aria-selected") === "true");
+  const target = options().findIndex((option) => option.querySelector("span")?.textContent === t("settings.item.fontFamily.label"));
+  expect(options().length).toBeGreaterThan(1);
+  expect(target).toBeGreaterThan(0);
+  expect(input.getAttribute("role")).toBe("combobox");
+  expect(input.getAttribute("aria-expanded")).toBe("true");
+  expect(input.getAttribute("aria-keyshortcuts")).toBe("Enter");
+  // 처음에는 첫 결과 — Enter가 무엇을 열지 보인다. 맨 위·맨 아래에서는 더 가지 않는다.
+  expect(selected()).toBe(0);
+  expect(press(input, "ArrowUp")).toBe(true);
+  expect(selected()).toBe(0);
+  for (let i = 0; i < options().length + 2; i++) press(input, "ArrowDown");
+  expect(selected()).toBe(options().length - 1);
+  // 한글 조합 중의 화살표는 입력기 몫이다.
+  expect(press(input, "ArrowUp", { isComposing: true })).toBe(false);
+  expect(selected()).toBe(options().length - 1);
+  // 검색어를 바꾸면 다시 첫 결과부터.
+  await searchSettings("fon");
+  await searchSettings("font");
+  expect(selected()).toBe(0);
+  for (let i = 0; i < target; i++) press(input, "ArrowDown");
+  expect(selected()).toBe(target);
+  expect(input.getAttribute("aria-activedescendant")).toBe(options()[target].id);
+  expect(document.activeElement).toBe(input);
+  expect(enter(input)).toBe(true);
+  const field = container.querySelector<HTMLInputElement>('.settings-panel:not([hidden]) [data-setting-id="fontFamily"] input');
+  expect(field).not.toBeNull();
+  expect(document.activeElement).toBe(field);
 });
 
 it("검색 결과가 하나면 조합을 확정한 뒤 Enter로 이동하고, 비활성 설정은 값을 바꾸지 않고 라벨에 초점을 둔다", async () => {
@@ -161,4 +195,12 @@ it("'기본값으로 되돌리기'는 문구가 약속한 값만 되돌리고 �
   expect(after.shortcutOverrides["close-pane"]).toEqual({ code: "KeyW", ctrl: false, meta: true, shift: true });
   expect(after.tabSwipe.enabled).toBe(false);
   usePreferences.getState().resetAll();
+});
+
+it("Option을 Meta로 쓰는 설정은 macOS에서만 검색된다 — 다른 OS의 Alt는 원래 Meta다", async () => {
+  await mount("terminal");
+  await searchSettings("optionAsMeta");
+  expect(container.querySelectorAll(".settings-results button")).toHaveLength(1);
+  await act(async () => root.render(<SettingsPage client={client} platform="windows" />));
+  expect(container.querySelector(".settings-results button")).toBeNull();
 });

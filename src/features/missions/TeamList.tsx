@@ -100,6 +100,9 @@ export function TeamList(props: TeamListProps): JSX.Element {
     });
   }, [tasks, props.filter, props.search, modelByTask, awaitingIds, t]);
 
+  // 선택한 할 일(자동 선택·결정·대화 링크)이 펼친 행 밖이면 그 행까지 펼친다 — "더 보기" 뒤에 숨어 선택 표시가 안 보였다.
+  const selectedIndex = props.selectedTaskId === null ? -1 : filtered.findIndex((task) => task.id === props.selectedTaskId);
+  if (selectedIndex >= visible) setVisible(selectedIndex + 1);
   const rows = filtered.slice(0, visible);
 
   // keyboard: arrow로 선택 이동, Enter는 선택(이미 button이 처리), Escape 닫기.

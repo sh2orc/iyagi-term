@@ -38,6 +38,7 @@ export const NATIVE_MENU_COMMANDS = [
   "managed-run",
   "agent-sessions",
   "resume-all",
+  "next-awaiting",
   "close-pane",
   "close-tab",
   "close-all-tabs",
@@ -163,7 +164,8 @@ export interface NativeMenuContext {
   shells: NativeMenuShell[];
   /** 사용자 기본 글꼴 크기(되돌리기 목표). */
   baseFontSize: number;
-  notifications: { count: number; open: boolean };
+  /** awaiting: 아직 와 보지 않은 확인 요청이 열린 터미널에 있다(탭 배지와 같은 기준). */
+  notifications: { count: number; open: boolean; awaiting?: boolean };
   /** 스토어에 없는 터미널 상태: 지금 글꼴 크기. */
   paneFontSize(leafId: string): number;
   /** 스토어에 없는 터미널 상태: 선택 영역이 있는가. */
@@ -179,7 +181,8 @@ export interface NativeMenuSnapshot {
   overrides: ShortcutOverrides;
   shells: NativeMenuShell[];
   baseFontSize: number;
-  notifications: { count: number; open: boolean };
+  /** awaiting: 아직 와 보지 않은 확인 요청이 열린 터미널에 있다(탭 배지와 같은 기준). */
+  notifications: { count: number; open: boolean; awaiting?: boolean };
   modalOpen: boolean;
   page: WorkbenchState["page"];
   tabCount: number;
@@ -446,7 +449,7 @@ export function buildNativeMenu(s: NativeMenuSnapshot): NativeMenuSubmenuSpec[] 
       command("new-terminal", "newTerminal", { enabled: canSplit }),
       submenu("iyagi-menu-shells", text("newTerminalWith"), shellItems, shellsReady && canSplit),
       submenu("iyagi-menu-default-shell", text("defaultShell"), defaultShellItems, shellsReady),
-      command("new-tab", "newTab"),
+      command("new-tab", "newTab", { shortcut: "new-tab" }),
       // AI 작업: 프로덕션 빌드에서 데몬이 프로토콜을 선언하지 않으면 두 항목을 숨긴다(개발 빌드는 비활성).
       ...(s.missionsHidden
         ? []
@@ -480,7 +483,7 @@ export function buildNativeMenu(s: NativeMenuSnapshot): NativeMenuSubmenuSpec[] 
       command("select-all-terminal", "selectAllTerminal", { enabled: pane !== null }),
       separator(),
       command("find", "find", { shortcut: "search" }),
-      command("clear-terminal", "clearTerminal", { enabled: clearable }),
+      command("clear-terminal", "clearTerminal", { enabled: clearable, shortcut: "clear-terminal" }),
       separator(),
       command("copy-cwd", "copyCwd", { enabled: Boolean(pane?.cwd) }),
       command("copy-resume", "copyResume", { enabled: Boolean(pane?.resumeCommand) }),
@@ -531,6 +534,7 @@ export function buildNativeMenu(s: NativeMenuSnapshot): NativeMenuSubmenuSpec[] 
       // 탭 순환 — 트랙패드 두 손가락 가로 스와이프와 같은 동작이다.
       command("next-tab", "nextTab", { shortcut: "next-tab", enabled: s.tabCount > 1 }),
       command("prev-tab", "prevTab", { shortcut: "prev-tab", enabled: s.tabCount > 1 }),
+      command("next-awaiting", "nextAwaiting", { shortcut: "next-awaiting", enabled: s.notifications.awaiting === true }),
       separator(),
       command("rename-tab", "renameTab", { enabled: terminalTab }),
       command("move-tab-left", "moveTabLeft", { enabled: tab !== null && tab.index > 0 }),

@@ -594,9 +594,12 @@ function autoScrollTabBar(x: number, y: number): boolean {
   const barRect = bar.getBoundingClientRect();
   const headerRect = header.getBoundingClientRect();
   if (y < headerRect.top || y > headerRect.bottom) return false;
+  // The sticky + covers the bar's right end (wider than the edge band), so measure the band from where
+  // tabs stop showing, and keep scrolling past it as the left side does — the toolbar beside it takes no drop.
+  const addWidth = bar.querySelector(".tab-add")?.getBoundingClientRect().width ?? 0;
   let delta = 0;
   if (x < barRect.left + AUTOSCROLL_EDGE_PX) delta = -AUTOSCROLL_STEP_PX;
-  else if (x > barRect.right - AUTOSCROLL_EDGE_PX && x <= barRect.right) delta = AUTOSCROLL_STEP_PX;
+  else if (x > barRect.right - addWidth - AUTOSCROLL_EDGE_PX) delta = AUTOSCROLL_STEP_PX;
   if (delta === 0) return false;
   const before = bar.scrollLeft;
   bar.scrollLeft = before + delta;

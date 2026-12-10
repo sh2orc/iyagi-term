@@ -441,6 +441,52 @@ describe("LeadConversation 계획 카드와 빈 상태", () => {
     handle.unmount();
   });
 
+  it.each(["카드 안", "직전 카드 하단 경계"] as const)("긴 대화의 %s에서 적은 위치 조회로 읽던 자리를 유지한다", async position => {
+    const mission = fakeMission();
+    const messages = Array.from({ length: 128 }, () => fakeMessage(mission.id, "agent", { body_ref: mission.goal_ref }));
+    seedStore({ missions: [mission], messages });
+    const handle = renderUi(<LeadConversation mission={mission} onOpenRun={() => undefined} onStartFollowUp={() => undefined} />);
+    try {
+      const scroll = handle.container.querySelector<HTMLElement>("[data-testid='lead-scroll']")!;
+      const cards = Array.from(scroll.children);
+      const rows = cards.map((_, i) => ({ top: 0, height: 24 + (i % 5) * 7 }));
+      const layout = () => {
+        let top = 10;
+        for (const row of rows) {
+          row.top = top;
+          top += row.height + 8;
+        }
+        return top;
+      };
+      Object.defineProperty(scroll, "scrollHeight", { get: layout });
+      Object.defineProperty(scroll, "clientHeight", { value: 200 });
+      layout();
+      let reads = 0;
+      cards.forEach((card, i) => {
+        Object.defineProperties(card, {
+          offsetTop: { get() { reads++; return rows[i].top; } },
+          offsetHeight: { get() { reads++; return rows[i].height; } },
+        });
+      });
+      const i = cards.length - 12;
+      const start = position === "카드 안" ? rows[i].top + 6 : rows[i - 1].top + rows[i - 1].height;
+      scroll.scrollTop = start;
+      dispatch(scroll, new Event("scroll"));
+      const readsAtScroll = reads;
+
+      // 위 카드와 읽던 카드가 함께 커지면 위 카드의 증가분만큼만 스크롤을 보정해야 한다.
+      rows[i - 1].height += 40;
+      rows[i].height += 24;
+      layout();
+      cards[i - 1].append("늦게 도착한 본문");
+      await flushAsync(2);
+      expect(scroll.scrollTop).toBe(start + 40);
+      expect(readsAtScroll).toBeLessThanOrEqual(2 * Math.ceil(Math.log2(cards.length + 1)) + 1);
+    } finally {
+      handle.unmount();
+    }
+  });
+
   it("새 활동 버튼은 Lead 영역(뷰포트) 안에 놓인다", () => {
     const mission = fakeMission();
     const first = fakeMessage(mission.id, "agent");

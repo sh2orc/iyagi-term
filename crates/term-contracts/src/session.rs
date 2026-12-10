@@ -77,6 +77,8 @@ pub struct AttachParams {
     /// is. Absent: replay everything retained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_replay_bytes: Option<U64String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -338,7 +340,8 @@ pub mod limits {
     pub const ACK_COALESCE_MS: u64 = 16;
     pub const ACK_COALESCE_BYTES: usize = 65_536;
     pub const RESIZE_COALESCE_MS: u64 = 16;
-    pub const VIEWS_PER_SESSION: usize = 2;
+    pub const VIEWS_PER_SESSION: usize = 4;
+    pub const CLIENT_LABEL_MAX_CHARS: usize = 64;
     pub const INPUT_DEDUP_ENTRIES: usize = 256;
     pub const SCROLLBACK_LINES: usize = 2_000;
     pub const TERMINAL_MIN_DIM: u16 = 2;
@@ -348,6 +351,22 @@ pub mod limits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_client_label_is_optional_for_existing_clients() {
+        let legacy = serde_json::json!({
+            "session_id": SessionId::generate(),
+            "view_id": ViewId::generate(),
+            "access": AttachAccess::Reader,
+        });
+        let params: AttachParams = serde_json::from_value(legacy).expect("legacy attach");
+        assert_eq!(params.client_label, None);
+        assert!(serde_json::to_value(params)
+            .expect("serialize")
+            .get("client_label")
+            .is_none());
+        assert_eq!(limits::VIEWS_PER_SESSION, 4);
+    }
 
     #[test]
     fn exit_reason_defaults_for_older_daemons_and_omits_empty_detail() {

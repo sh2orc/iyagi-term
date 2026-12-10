@@ -20,8 +20,9 @@ use term_contracts::error::ErrorCode;
 use term_contracts::ids::SessionId;
 use term_contracts::rpc::{Frame, HelloResult, HelloRole, RpcEventKind};
 
-use super::connection::{BridgeError, Connection, OsTransport, Transport};
+use super::connection::{BridgeError, Connection, IrohTransport, OsTransport, Transport};
 use super::daemon_manager::{self, DaemonSpawner, OsDaemonSpawner, READY_POLL, READY_TIMEOUT};
+use base64::Engine as _;
 
 /// Frontend channel for control-connection events (`{event, payload}`).
 pub type EventChannel = Channel<Value>;
@@ -67,7 +68,10 @@ pub struct BridgeState {
     /// `None` until the first `connect` resolved a dir
     /// (see [`BridgeState::effective_data_dir`]).
     data_dir: ResolvedDataDir,
-    pub inner: AsyncMutex<BridgeInner>,
+    /// Local bridge remains directly reachable for existing native tests.
+    pub inner: Arc<AsyncMutex<BridgeInner>>,
+    remotes: AsyncMutex<HashMap<String, Arc<AsyncMutex<BridgeInner>>>>,
+    remote_endpoint: AsyncMutex<Option<iroh::Endpoint>>,
 }
 
 impl BridgeState {
@@ -93,11 +97,116 @@ impl BridgeState {
             Arc::new(SessionChannels::default()),
             Arc::clone(&revision),
         );
+        let data_dir = inner.resolved_data_dir();
         Self {
             revision,
-            data_dir: inner.resolved_data_dir(),
-            inner: AsyncMutex::new(inner),
+            data_dir,
+            inner: Arc::new(AsyncMutex::new(inner)),
+            remotes: AsyncMutex::new(HashMap::new()),
+            remote_endpoint: AsyncMutex::new(None),
         }
+    }
+
+    pub async fn host(
+        &self,
+        host_id: Option<&str>,
+    ) -> Result<Arc<AsyncMutex<BridgeInner>>, BridgeError> {
+        let host_id = host_id.unwrap_or("local");
+        if host_id == "local" {
+            return Ok(Arc::clone(&self.inner));
+        }
+        if host_id.parse::<iroh::EndpointId>().is_err() {
+            return Err(BridgeError::invalid_argument(
+                "host_id must be an iroh EndpointId",
+            ));
+        }
+        self.remotes
+            .lock()
+            .await
+            .get(host_id)
+            .cloned()
+            .ok_or_else(|| BridgeError::daemon_unavailable("remote host is not registered"))
+    }
+
+    pub async fn remote_transport(
+        &self,
+        host_id: &str,
+        direct_addr: std::net::SocketAddr,
+    ) -> Result<Arc<IrohTransport>, BridgeError> {
+        let host_id = host_id
+            .parse::<iroh::EndpointId>()
+            .map_err(|_| BridgeError::invalid_argument("host_id must be an iroh EndpointId"))?;
+        let mut slot = self.remote_endpoint.lock().await;
+        if slot.is_none() {
+            let data_dir = self.effective_data_dir()?;
+            let store = term_secrets::LocalSecretStore::iroh_endpoint(&data_dir);
+            let secret = match store.read().map_err(BridgeError::invalid_argument)? {
+                Some(encoded) => {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .map_err(|_| BridgeError::invalid_argument("credential_store_error"))?;
+                    let bytes: [u8; 32] = bytes
+                        .try_into()
+                        .map_err(|_| BridgeError::invalid_argument("credential_store_error"))?;
+                    iroh::SecretKey::from_bytes(&bytes)
+                }
+                None => {
+                    let secret = iroh::SecretKey::generate();
+                    let encoded =
+                        base64::engine::general_purpose::STANDARD.encode(secret.to_bytes());
+                    store
+                        .write(&encoded)
+                        .map_err(BridgeError::invalid_argument)?;
+                    secret
+                }
+            };
+            let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .secret_key(secret)
+                .bind()
+                .await
+                .map_err(|error| {
+                    BridgeError::daemon_unavailable(format!("iroh endpoint bind failed: {error}"))
+                })?;
+            *slot = Some(endpoint);
+        }
+        Ok(Arc::new(IrohTransport::from_shared_endpoint(
+            slot.as_ref().expect("remote endpoint initialized").clone(),
+            host_id,
+            direct_addr,
+        )))
+    }
+
+    pub async fn insert_remote(
+        &self,
+        host_id: String,
+        transport: Arc<IrohTransport>,
+    ) -> Result<(), BridgeError> {
+        if host_id.parse::<iroh::EndpointId>().is_err() || host_id == "local" {
+            return Err(BridgeError::invalid_argument(
+                "host_id must be a remote EndpointId",
+            ));
+        }
+        let mut remotes = self.remotes.lock().await;
+        if let Some(existing) = remotes.remove(&host_id) {
+            existing.lock().await.shutdown();
+        }
+        remotes.insert(
+            host_id.clone(),
+            Arc::new(AsyncMutex::new(BridgeInner::remote(
+                host_id,
+                transport,
+                Arc::new(AtomicU64::new(0)),
+            ))),
+        );
+        Ok(())
+    }
+
+    pub async fn remove_remote(&self, host_id: &str) -> bool {
+        let removed = self.remotes.lock().await.remove(host_id);
+        if let Some(inner) = &removed {
+            inner.lock().await.shutdown();
+        }
+        removed.is_some()
     }
 
     /// The daemon's data root: the dir the bridge resolved at `connect` (the
@@ -149,6 +258,8 @@ impl DataToken {
 }
 
 pub struct BridgeInner {
+    host_id: String,
+    remote: bool,
     transport: Arc<dyn Transport>,
     spawner: Arc<dyn DaemonSpawner>,
     locate: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
@@ -186,6 +297,8 @@ impl BridgeInner {
         revision: Arc<AtomicU64>,
     ) -> Self {
         Self {
+            host_id: "local".into(),
+            remote: false,
             transport,
             spawner,
             locate,
@@ -202,6 +315,20 @@ impl BridgeInner {
             daemon_outdated: false,
             last_daemon_id: None,
         }
+    }
+
+    fn remote(host_id: String, transport: Arc<IrohTransport>, revision: Arc<AtomicU64>) -> Self {
+        let mut inner = Self::new(
+            transport,
+            Arc::new(OsDaemonSpawner),
+            Arc::new(|| None),
+            Arc::new(EventChannels::default()),
+            Arc::new(SessionChannels::default()),
+            revision,
+        );
+        inner.host_id = host_id;
+        inner.remote = true;
+        inner
     }
 
     /// Test-only: shrink the spawn/ready budget.
@@ -244,6 +371,16 @@ impl BridgeInner {
         self.daemon_outdated
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    pub fn daemon_version(&self) -> Option<String> {
+        self.hello
+            .as_ref()
+            .map(|hello| hello.daemon_version.clone())
+    }
+
     /// Establish the control connection. Returns the cached hello while the
     /// control connection stays alive. Never logs the token.
     pub async fn connect(
@@ -258,6 +395,10 @@ impl BridgeInner {
             } else {
                 self.shutdown();
             }
+        }
+
+        if self.remote {
+            return self.connect_remote().await;
         }
 
         let data_dir = daemon_manager::resolve_data_dir(data_dir_override)?;
@@ -345,6 +486,7 @@ impl BridgeInner {
                                     Arc::clone(&self.session_channels),
                                     Arc::clone(&self.revision),
                                     EXITED_SESSION_GRACE,
+                                    self.host_id.clone(),
                                 );
                                 self.control = Some(Arc::new(conn));
                                 self.token = DataToken::mint(hello.data_token.clone());
@@ -384,6 +526,34 @@ impl BridgeInner {
         }
     }
 
+    async fn connect_remote(&mut self) -> Result<HelloResult, BridgeError> {
+        let stream = self.transport.connect("iroh").await?;
+        let (connection, hello, event_rx) =
+            Connection::open(stream, "", HelloRole::Control).await?;
+        let hello =
+            hello.ok_or_else(|| BridgeError::daemon_unavailable("missing control hello"))?;
+        if self.last_daemon_id.as_deref() != Some(hello.daemon_id.as_str()) {
+            self.revision.store(0, Ordering::SeqCst);
+            self.last_daemon_id = Some(hello.daemon_id.clone());
+        }
+        self.daemon_outdated = super::connection::daemon_is_outdated(
+            &super::connection::app_build_version(),
+            &hello.daemon_version,
+        );
+        spawn_control_forwarder(
+            event_rx,
+            Arc::clone(&self.event_channels),
+            Arc::clone(&self.session_channels),
+            Arc::clone(&self.revision),
+            EXITED_SESSION_GRACE,
+            self.host_id.clone(),
+        );
+        self.control = Some(Arc::new(connection));
+        self.token = DataToken::mint(hello.data_token.clone());
+        self.hello = Some(hello.clone());
+        Ok(hello)
+    }
+
     /// Open the data connection by consuming the single-use data token.
     /// Idempotent while alive; the token can never be reused afterwards.
     /// The TTL is 5 s — callers must open the data connection promptly
@@ -420,9 +590,12 @@ impl BridgeInner {
         if !matches!(self.token, DataToken::Minted(_)) {
             return Err(token_consumed());
         }
-        let endpoint =
+        let endpoint = if self.remote {
+            "iroh".to_owned()
+        } else {
             daemon_manager::read_runtime_file(&daemon_manager::endpoint_file(&self.data_dir))
-                .ok_or_else(|| BridgeError::daemon_unavailable("daemon endpoint file missing"))?;
+                .ok_or_else(|| BridgeError::daemon_unavailable("daemon endpoint file missing"))?
+        };
         let stream = self.transport.connect(&endpoint).await?;
         // The daemon burns the token on the data hello, so consume it only
         // once the transport is up: a transient connect failure must leave
@@ -433,6 +606,7 @@ impl BridgeInner {
             event_rx,
             Arc::clone(&self.session_channels),
             Arc::clone(&self.event_channels),
+            self.host_id.clone(),
         );
         self.data = Some(Arc::new(conn));
         Ok(())
@@ -539,6 +713,7 @@ fn spawn_control_forwarder(
     session_channels: Arc<SessionChannels>,
     revision: Arc<AtomicU64>,
     exited_grace: Duration,
+    host_id: String,
 ) {
     tokio::spawn(async move {
         while let Some(frame) = events.recv().await {
@@ -560,7 +735,7 @@ fn spawn_control_forwarder(
             }
             dispatch_to_channels(
                 &channels,
-                json!({ "event": kind, "payload": event.payload }),
+                json!({ "event": kind, "payload": event.payload, "host_id": host_id.clone() }),
             );
         }
     });
@@ -587,6 +762,7 @@ fn spawn_data_forwarder(
     mut events: mpsc::UnboundedReceiver<Frame>,
     session_channels: Arc<SessionChannels>,
     event_channels: Arc<EventChannels>,
+    host_id: String,
 ) {
     tokio::spawn(async move {
         const MAX_RECORDS: usize = 128;
@@ -618,35 +794,39 @@ fn spawn_data_forwarder(
                         .and_then(Value::as_u64)
                         .unwrap_or(0) as usize;
                     if bytes + raw_len > MAX_BYTES {
-                        flush_session_batch(&session_channels, &mut batch);
+                        flush_session_batch(&session_channels, &mut batch, &host_id);
                         bytes = 0;
                     }
                     bytes += raw_len;
                     batch.entry(session_id).or_default().push(event.payload);
                 } else {
                     // Keep non-output notifications behind preceding records.
-                    flush_session_batch(&session_channels, &mut batch);
+                    flush_session_batch(&session_channels, &mut batch, &host_id);
                     bytes = 0;
                     let Ok(kind) = serde_json::to_value(event.event) else {
                         continue;
                     };
                     dispatch_to_channels(
                         &event_channels,
-                        json!({ "event": kind, "payload": event.payload }),
+                        json!({ "event": kind, "payload": event.payload, "host_id": host_id.clone() }),
                     );
                 }
             }
-            flush_session_batch(&session_channels, &mut batch);
+            flush_session_batch(&session_channels, &mut batch, &host_id);
         }
     });
 }
 
-fn flush_session_batch(sessions: &Arc<SessionChannels>, batch: &mut HashMap<String, Vec<Value>>) {
+fn flush_session_batch(
+    sessions: &Arc<SessionChannels>,
+    batch: &mut HashMap<String, Vec<Value>>,
+    host_id: &str,
+) {
     for (session_id, mut records) in batch.drain() {
         let payload = if records.len() == 1 {
-            json!({ "event": "session.output", "payload": records.pop().unwrap() })
+            json!({ "event": "session.output", "payload": records.pop().unwrap(), "host_id": host_id })
         } else {
-            json!({ "event": "session.output.batch", "payload": records })
+            json!({ "event": "session.output.batch", "payload": records, "host_id": host_id })
         };
         route_session_output(sessions, &session_id, payload);
     }
@@ -1194,6 +1374,7 @@ mod tests {
             Arc::clone(&sessions),
             revision,
             Duration::from_millis(30),
+            "local".into(),
         );
         tx.send(Frame::Event(term_contracts::rpc::RpcEvent {
             v: 1,
@@ -1279,7 +1460,12 @@ mod tests {
             .unwrap();
         }
         drop(tx);
-        spawn_data_forwarder(rx, sessions, Arc::new(EventChannels::default()));
+        spawn_data_forwarder(
+            rx,
+            sessions,
+            Arc::new(EventChannels::default()),
+            "local".into(),
+        );
         tokio::time::timeout(Duration::from_secs(2), done.notified())
             .await
             .unwrap();
@@ -1348,7 +1534,12 @@ mod tests {
         );
 
         let (tx, rx) = mpsc::unbounded_channel();
-        spawn_data_forwarder(rx, Arc::clone(&sessions), Arc::clone(&events));
+        spawn_data_forwarder(
+            rx,
+            Arc::clone(&sessions),
+            Arc::clone(&events),
+            "local".into(),
+        );
 
         let output_payload = json!({
             "session_id": session_id, "epoch": "e1", "seq": "2", "kind": "output",

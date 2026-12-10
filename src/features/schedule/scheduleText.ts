@@ -8,8 +8,9 @@ import type { MessageParams } from "../../i18n/core";
 /** 코어 t()/useI18n().t와 같은 계약(테스트에서도 문구 주입이 가능하다). */
 export type TFunc = (key: string, params?: MessageParams) => string;
 
-/** 상태 배지 문구 키 — 알 수 없는 상태는 pending으로 표시하지 않고 원문을 믿는다. */
-export function scheduleStatusKey(status: ScheduledCommandStatus): string {
+/** 상태 배지 문구 키 — 전송 확인 불가는 실패와 구분하고, 알 수 없는 상태는 원문을 믿는다. */
+export function scheduleStatusKey(status: ScheduledCommandStatus, reason?: string | null): string {
+  if (reason === "delivery-unconfirmed") return "schedule.status.unconfirmed";
   return `schedule.status.${status}`;
 }
 
@@ -26,8 +27,10 @@ export function scheduleReasonText(
     case "write-failed":
     case "delivery-unconfirmed":
     case "daemon-restart":
+    case "program-running":
       return t(`schedule.reason.${reason}`);
     // 자동 입력과 같은 안전장치로 건너뛴 예약(승인 메뉴·AI CLI의 확인 대기·비밀번호 칸·치다 만 입력).
+    case "initializing":
     case "approval-pending":
     case "agent-waiting":
     case "secret-prompt":
@@ -40,12 +43,12 @@ export function scheduleReasonText(
   }
 }
 
-/** 남은 시간을 "2시간 3분 20초"·"3분"·"45초" 형태로. 0인 뒤쪽 단위는 생략. */
-export function formatDuration(ms: number, t: TFunc): string {
-  const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
+/** 카운트다운은 초로 올리고, 설정값은 밀리초까지 보인다. */
+export function formatDuration(ms: number, t: TFunc, precision: "seconds" | "milliseconds" = "seconds"): string {
+  const duration = Math.max(0, precision === "milliseconds" ? ms : Math.ceil(ms / 1000) * 1000);
+  const hours = Math.floor(duration / 3_600_000);
+  const minutes = Math.floor((duration % 3_600_000) / 60_000);
+  const seconds = (duration % 60_000) / 1000;
   const parts: string[] = [];
   if (hours > 0) parts.push(t("schedule.duration.h", { n: hours }));
   if (minutes > 0) parts.push(t("schedule.duration.m", { n: minutes }));

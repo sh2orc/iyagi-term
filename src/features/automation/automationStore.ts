@@ -11,11 +11,11 @@ import type { DaemonClient } from "../daemon/client";
 import { lastTransportStatus, subscribeTransportStatus } from "../daemon/transportFeed";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
 import type { AutomationRule } from "../../generated/AutomationRule";
-import { flashToast } from "../../store/workbenchStore";
-import { maybeDesktopNotify, useNotificationStore } from "../notifications/notificationStore";
+import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
+import { maybeDesktopNotify, useNotificationStore, type NotificationItem } from "../notifications/notificationStore";
 import { t } from "../../i18n";
 import { automationReasonText, holdNeedsAttention, isLiveRule } from "./automationSpec";
-import type { AutomationFormState } from "./automationForm";
+import { liveTerminals, terminalLabels, type AutomationFormState } from "./automationForm";
 
 /** 스토어가 쓰는 클라이언트 계약(시험 주입용 좁힘). */
 export type AutomationListClient = Pick<DaemonClient, "automationList">;
@@ -47,8 +47,9 @@ export function isUnknownMethod(error: unknown): boolean {
   return /unknown method/i.test(message) || /not allowed/i.test(message);
 }
 
-/** 겹친 조회의 늦은 응답이 새 응답을 덮지 않게 한다. */
 let refreshSeq = 0;
+let appliedRefreshSeq = 0;
+let refreshClient: AutomationListClient | undefined;
 
 export const useAutomationStore = create<AutomationState>((set) => ({
   rules: [],
@@ -59,18 +60,24 @@ export const useAutomationStore = create<AutomationState>((set) => ({
   draft: null,
   refresh: async (client) => {
     const seq = ++refreshSeq;
+    if (client !== refreshClient) {
+      refreshClient = client;
+      // 클라이언트 교체 전에 시작된 조회는 새 목록을 기다리는 동안에도 반영하지 않는다.
+      appliedRefreshSeq = seq - 1;
+    }
+    let update: Partial<AutomationState>;
     try {
       const result = await client.automationList();
-      if (seq !== refreshSeq) return;
-      set({ rules: result.rules, history: result.history, loaded: true, unsupported: false, error: null });
+      update = { rules: result.rules, history: result.history, unsupported: false, error: null };
     } catch (err) {
-      if (seq !== refreshSeq) return;
-      if (isUnknownMethod(err)) {
-        set({ rules: [], history: [], loaded: true, unsupported: true, error: null });
-        return;
-      }
-      set({ loaded: true, error: err instanceof Error ? err.message : String(err) });
+      update = isUnknownMethod(err)
+        ? { rules: [], history: [], unsupported: true, error: null }
+        : { error: err instanceof Error ? err.message : String(err) };
     }
+    // 다음 폴링이 시작됐어도 이 응답을 표시한다. 더 최근 결과를 이미 표시했으면 건너뛴다.
+    if (seq <= appliedRefreshSeq) return;
+    appliedRefreshSeq = seq;
+    set({ ...update, loaded: true });
   },
 }));
 
@@ -81,13 +88,81 @@ function ruleLabel(payload: AutomationChangedPayload): string {
   return t("automation.title");
 }
 
+/**
+ * 알림·토스트의 이름: 터미널의 변화면 자동 입력 화면과 같은 터미널 이름을 붙인다 — 모든 터미널 규칙이 여러
+ * 터미널에 낸 초안·보류가 규칙 이름만으로 쌓여, 눌러 봐야 어느 터미널인지 알 수 있었다.
+ */
+function noticeLabel(payload: AutomationChangedPayload): string {
+  const rule = ruleLabel(payload);
+  if (payload.session_id == null) return rule;
+  const { tabs, panes } = useWorkbenchStore.getState();
+  const terminal = terminalLabels(liveTerminals(tabs, panes)).get(payload.session_id);
+  return terminal ? `${rule} · ${terminal}` : rule;
+}
+
+/**
+ * 규칙·터미널마다 마지막으로 알린 실패 이유. 데몬은 AI·쓰기 실패를 30분 간격까지 끝없이
+ * 다시 하고 매번 `failed`를 보낸다 — 밤새 연결이 끊기면 같은 알림이 수십 번 쌓였다.
+ */
+const notifiedFailures = new Map<string, string>();
+
+/** 같은 실패도 다시 알리게 한다 — "지금 보내기"처럼 사람이 직접 다시 시도할 때. */
+export function forgetFailureNotices(ruleId: string): void {
+  for (const key of notifiedFailures.keys()) {
+    if (key.startsWith(`${ruleId}\n`)) notifiedFailures.delete(key);
+  }
+}
+
+/** 이미 알린 실패의 되풀이인가. 실패가 아닌 변화는 그 터미널(규칙 전체의 변화면 규칙)의 기억을 지운다. */
+function repeatsFailure(payload: AutomationChangedPayload): boolean {
+  const key = `${payload.rule_id}\n${payload.session_id ?? ""}`;
+  if (payload.change !== "failed") {
+    if (payload.session_id == null) forgetFailureNotices(payload.rule_id);
+    else notifiedFailures.delete(key);
+    return false;
+  }
+  const reason = payload.reason_code ?? "";
+  if (notifiedFailures.get(key) === reason) return true;
+  notifiedFailures.set(key, reason);
+  return false;
+}
+
+/**
+ * 새 초안이 대신하는 앞 초안을 알림 센터에서 뺀다.
+ * - 데몬이 다시 뜨면 터미널이 끝나고, 대화를 이어 간 새 터미널에 같은 규칙이 같은 초안을 다시 알린다(데몬은 끝난
+ *   터미널과 새 터미널을 잇지 못한다). 어느 pane에도 없는 터미널을 가리키는 같은 규칙·같은 글의 초안은 새것이
+ *   대신한다. 열린 터미널의 초안(모든 터미널 규칙이 여러 pane에 낸 것)은 두고, 글이 다르면(AI가 새로 쓴 지시) 둔다.
+ * - 같은 규칙이 같은 터미널에 낸 앞 초안 — 데몬은 사람이 그 터미널에서 보낸 뒤에야 다음 초안을 쓰므로 이미 끝난
+ *   일이다. 예전에는 연속 작성 규칙의 초안(사흘에 80개)이 같은 이름·"초안 복사"로 쌓여 낡은 지시를 복사할 수 있었고,
+ *   다른 알림이 100개 상한 밖으로 밀려났다.
+ */
+function dropReplacedDrafts(payload: AutomationChangedPayload, detail: string): void {
+  const panes = Object.values(useWorkbenchStore.getState().panes);
+  const draft = t("automation.reason.cli-draft");
+  const stale = (item: NotificationItem) =>
+    item.id.startsWith(`automation:${payload.rule_id}:`) && item.id.includes(":paused:") && (
+      (item.detail === detail && item.sessionId !== payload.session_id && !panes.some((pane) => pane.sessionId === item.sessionId))
+      || (payload.session_id != null && item.sessionId === payload.session_id && item.detail?.startsWith(draft) === true
+        && Date.parse(item.at) <= payload.at_ms));
+  const { items } = useNotificationStore.getState();
+  if (items.some(stale)) useNotificationStore.setState({ items: items.filter((item) => !stale(item)) });
+}
+
+/** 초안에 실을 글 — 규칙이 Enter까지 보내라고 하면 그렇다고 덧붙인다(빈 글이면 Enter만). 규칙을 모르면 글만. */
+function draftText(payload: AutomationChangedPayload): string | null {
+  const text = payload.text ?? null;
+  const rule = useAutomationStore.getState().rules.find((r) => r.rule_id === payload.rule_id);
+  if (text === null || rule?.spec.submit !== true) return text;
+  return text === "" ? t("automation.draft.enterOnly") : t("automation.draft.enter", { text });
+}
+
 /** 토스트·알림으로 흘릴 변화인가, 흘린다면 그 문구 키. */
 function noticeKey(payload: AutomationChangedPayload): string | null {
   switch (payload.change) {
     case "held":
       return holdNeedsAttention(payload.reason_code) ? "automation.toast.held" : null;
     case "paused":
-      return "automation.toast.paused";
+      return payload.reason_code === "cli-draft" ? "automation.toast.draft" : "automation.toast.paused";
     case "failed":
       return "automation.toast.failed";
     case "target_done":
@@ -101,6 +176,18 @@ function noticeKey(payload: AutomationChangedPayload): string | null {
   }
 }
 
+/** 알림 항목의 멱등 키와 조회 기록의 전체 식별자. */
+function changeId(payload: AutomationChangedPayload): string {
+  return `automation:${payload.rule_id}:${payload.session_id ?? "-"}:${payload.change}:${payload.at_ms}`;
+}
+
+function changeFingerprint(payload: AutomationChangedPayload): string {
+  return JSON.stringify([
+    payload.rule_id, payload.change, payload.session_id, payload.at_ms,
+    payload.name, payload.text, payload.reason_code, payload.detail,
+  ]);
+}
+
 /**
  * `automation.changed` 구독(Workbench 효과에서 호출). 구 데몬처럼 이벤트가 오지
  * 않으면 첫 조회만 하고 조용하다.
@@ -112,6 +199,44 @@ export function startAutomationSync(client: DaemonClient): () => void {
   let inFlight = false;
   let stale = false;
   let stopped = false;
+  let historyReady = false;
+  const seenChanges = new Set<string>();
+  const rememberChange = (payload: AutomationChangedPayload): boolean => {
+    const id = changeFingerprint(payload);
+    if (seenChanges.has(id)) return false;
+    seenChanges.add(id);
+    // 데몬 기록 1,000개와 아직 조회에 반영되지 않은 실시간 이벤트를 함께 기억한다.
+    if (seenChanges.size > 2_000) {
+      const oldest = seenChanges.values().next().value;
+      if (oldest !== undefined) seenChanges.delete(oldest);
+    }
+    return true;
+  };
+  const presentChange = (payload: AutomationChangedPayload): void => {
+    if (stopped || !rememberChange(payload)) return;
+    const key = repeatsFailure(payload) ? null : noticeKey(payload);
+    if (key === null) return;
+    const reasonText = automationReasonText(payload.reason_code, t) ?? "";
+    const detail = payload.detail ?? (payload.reason_code === "cli-draft" ? draftText(payload) : null) ?? "";
+    const reason = detail === "" ? reasonText : reasonText === "" ? detail : `${reasonText}: ${detail}`;
+    const label = noticeLabel(payload);
+    const title = t(key, { rule: label, reason });
+    if (payload.reason_code === "cli-draft") dropReplacedDrafts(payload, reason);
+    const added = useNotificationStore.getState().push({
+      id: changeId(payload),
+      kind: "automation",
+      title: label,
+      detail: reason === "" ? null : reason,
+      at: new Date(payload.at_ms).toISOString(),
+      sessionId: payload.session_id ?? null,
+      automationRuleId: payload.rule_id,
+      draftText: payload.reason_code === "cli-draft" && payload.text ? payload.text : undefined,
+      acknowledged: false,
+    });
+    if (!added) return;
+    flashToast(title);
+    maybeDesktopNotify(t("automation.title"), title);
+  };
   const refresh = (): void => {
     if (stopped) return;
     if (inFlight) {
@@ -122,6 +247,20 @@ export function startAutomationSync(client: DaemonClient): () => void {
     void useAutomationStore
       .getState()
       .refresh(client)
+      .then(() => {
+        if (stopped) return;
+        const { history, error, unsupported } = useAutomationStore.getState();
+        if (error !== null || unsupported) return;
+        if (!historyReady) {
+          historyReady = true;
+          // 앱을 연 뒤 처음 읽은 과거 기록을 새 알림으로 쏟지 않는다.
+          for (let i = history.length - 1; i >= 0; i -= 1) rememberChange(history[i]);
+          return;
+        }
+        // 구독이 끊긴 동안의 변화는 이벤트로 오지 않으므로 새 기록을 같은 알림 경로로 복구한다.
+        const missed = history.filter((entry) => !seenChanges.has(changeFingerprint(entry)));
+        for (let i = missed.length - 1; i >= 0; i -= 1) presentChange(missed[i]);
+      })
       .finally(() => {
         inFlight = false;
         if (stale) {
@@ -144,22 +283,29 @@ export function startAutomationSync(client: DaemonClient): () => void {
     if (event.kind !== "automation.changed") return;
     const payload = event.payload;
     refresh();
-    const key = noticeKey(payload);
+    if (stopped || !rememberChange(payload)) return;
+    const key = repeatsFailure(payload) ? null : noticeKey(payload);
     if (key === null) return;
     // AI가 멈춘 이유·부르지 못한 원인처럼 풀어 쓴 한 줄이 있으면 함께 보인다.
     const reasonText = automationReasonText(payload.reason_code, t) ?? "";
-    const detail = payload.detail ?? "";
+    // 보낼 글(초안)은 사람이 보낸다 — 알림에 그 글을 싣는다.
+    const detail = payload.detail ?? (payload.reason_code === "cli-draft" ? draftText(payload) : null) ?? "";
     const reason = detail === "" ? reasonText : reasonText === "" ? detail : `${reasonText}: ${detail}`;
-    const title = t(key, { rule: ruleLabel(payload), reason });
+    const label = noticeLabel(payload);
+    const title = t(key, { rule: label, reason });
     flashToast(title);
+    if (payload.reason_code === "cli-draft") dropReplacedDrafts(payload, reason);
     useNotificationStore.getState().push({
       // 멱등 키: 같은 규칙·터미널·변화·시각은 한 번만 쌓인다.
-      id: `automation:${payload.rule_id}:${payload.session_id ?? "-"}:${payload.change}:${payload.at_ms}`,
+      id: changeId(payload),
       kind: "automation",
-      title: ruleLabel(payload),
+      title: label,
       detail: reason === "" ? null : reason,
       at: new Date(payload.at_ms).toISOString(),
       sessionId: payload.session_id ?? null,
+      automationRuleId: payload.rule_id,
+      // 이유·Enter 안내를 뺀 글 — 상세 내용에서 이것만 골라 복사하기는 번거롭다.
+      draftText: payload.reason_code === "cli-draft" && payload.text ? payload.text : undefined,
       acknowledged: false,
     });
     // 알림 센터에 남는 변화는 창이 숨어 있으면 데스크톱으로도 알린다. 규칙이 사람 없이 멈춰
@@ -185,6 +331,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
   return () => {
     stopped = true;
+    notifiedFailures.clear();
     stopTransport();
     subscription.dispose();
     clearInterval(timer);

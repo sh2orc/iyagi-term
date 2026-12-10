@@ -123,6 +123,10 @@ import type { WorkspaceCleanupParams } from "../../generated/WorkspaceCleanupPar
 import type { WorkspaceCleanupResult } from "../../generated/WorkspaceCleanupResult";
 import type { WorkspaceUsageParams } from "../../generated/WorkspaceUsageParams";
 import type { WorkspaceUsageResult } from "../../generated/WorkspaceUsageResult";
+import type { SummaryRecord } from "../../generated/SummaryRecord";
+import type { SummaryConfig } from "../../generated/SummaryConfig";
+import type { SummaryListParams } from "../../generated/SummaryListParams";
+import type { SummaryListResult } from "../../generated/SummaryListResult";
 
 /**
  * Structured error details (01-contracts §7). Every field is optional:
@@ -191,6 +195,7 @@ export interface OwnerChangedPayload {
   session_id: SessionId;
   epoch: string;
   owner_view_id: ViewId | null;
+  new_owner_label?: string | null;
 }
 
 export interface MissionChangedPayload {
@@ -268,6 +273,8 @@ export type DaemonEvent = {
   | { kind: "auto_continue.changed"; payload: AutoContinueEventPayload }
   /** 자동 입력 규칙의 변화(만들기·실행·보류·멈춤·끝). 목록은 다시 읽는다. */
   | { kind: "automation.changed"; payload: AutomationChangedPayload }
+  | { kind: "summary.updated"; payload: { record: SummaryRecord } }
+  | { kind: "remote.state_changed"; payload: unknown }
 );
 
 export type DaemonEventListener = (event: DaemonEvent) => void;
@@ -406,6 +413,38 @@ export interface RetentionSetLimitResult {
  */
 export type LoginAgentStatus = "disabled" | "registered" | "needs_repair" | "needs_approval";
 
+export interface RemoteAccessStatus {
+  enabled: boolean;
+  listen: string;
+  host_id: string;
+  host_name: string;
+  listener: { state: string; address?: string; reason?: string };
+  connected_devices: string[];
+}
+
+export interface RemoteDevice {
+  device_id: string;
+  name: string;
+  paired_at_ms: number;
+  last_seen_ms: number;
+}
+
+export interface PairingOffer {
+  code: string;
+  expires_at_ms: number;
+  listen: string;
+  host_id: string;
+  host_name: string;
+}
+
+export interface HostInfo {
+  host_name: string;
+  os: string;
+  arch: string;
+  home_dir: string;
+  daemon_build: string;
+}
+
 export interface DaemonClient {
   /** The native macOS login registration. Omit enabled to inspect it. */
   loginAgent?(enabled?: boolean): Promise<LoginAgentStatus>;
@@ -428,6 +467,17 @@ export interface DaemonClient {
     daemonOutdated: boolean;
   }>;
   reconnectTransport?(): Promise<void>;
+  remoteStatus?(): Promise<RemoteAccessStatus>;
+  remoteEnable?(listen?: string): Promise<RemoteAccessStatus>;
+  remoteDisable?(): Promise<RemoteAccessStatus>;
+  remotePairBegin?(deviceName?: string): Promise<PairingOffer>;
+  remoteDevices?(): Promise<RemoteDevice[]>;
+  remoteRevoke?(deviceId: string): Promise<boolean>;
+  hostInfo?(): Promise<HostInfo>;
+  hostGitBranch?(cwd: string): Promise<{ name: string; detached: boolean; top_level?: string | null } | null>;
+  hostUploadBegin?(name: string, size: number): Promise<string>;
+  hostUploadChunk?(uploadId: string, seq: number, dataB64: string): Promise<void>;
+  hostUploadEnd?(uploadId: string): Promise<string>;
   /**
    * Retire the current (outdated) daemon without killing workloads
    * (`daemon.shutdown { stop_workloads: false }`), then reconnect so a fresh
@@ -552,6 +602,11 @@ export interface DaemonClient {
   gatewayStatus(): Promise<GatewayStatus>;
   /** 관측 라우팅 on/off(`enabled`)와 킬 스위치(`blocked`). 지정한 것만 바뀐다. */
   gatewaySetPolicy(params: GatewayPolicyParams): Promise<GatewayPolicy>;
+  summaryList?(params?: SummaryListParams): Promise<SummaryListResult>;
+  summarySet?(sessionId: string, enabled: boolean): Promise<SummaryRecord>;
+  summaryRunNow?(sessionId: string): Promise<SummaryRecord>;
+  summaryConfigGet?(): Promise<SummaryConfig>;
+  summaryConfigSet?(config: SummaryConfig): Promise<SummaryConfig>;
 
   // ------------------------------------------------------------ O1 mission RPCs
   //

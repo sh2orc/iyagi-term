@@ -5,7 +5,7 @@ import type { MockDaemonClient } from "../daemon/mockClient";
 import { MissionSettings } from "./MissionSettings";
 import { CUSTOM_MODEL_OPTION, missionPolicy, newBinding } from "./configuration";
 import { t, useI18nStore } from "../../i18n";
-import { click, flushAsync, installMockClient, renderUi, resetAllMissionState, setValue } from "./testSupport";
+import { click, flushAsync, installMockClient, pressKey, renderUi, resetAllMissionState, setValue } from "./testSupport";
 
 beforeEach(resetAllMissionState);
 
@@ -832,5 +832,23 @@ it("keeps a stored effort the runtime no longer advertises and saves it unchange
     expect(effort.value).toBe("xhigh");
     click(buttonIn(handle.container,"missions.settings.saveModel"));await flushAsync();
     expect(save.mock.calls[0][0].binding).toMatchObject({id:saved.id,effort:"xhigh"});
+  } finally { handle.unmount(); }
+});
+
+it("저장소 칸에서 Enter를 누르면 옆의 저장소 확인처럼 확인한다 — 한글 조합 중 Enter는 확정일 뿐이다", async () => {
+  const client=stubDetect(installMockClient());
+  const inspect=vi.spyOn(client,"repositoryInspect");
+  const handle=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const card=handle.container.querySelector("[data-setting-id=missionVerification]")!;
+    const repo=fieldIn(card,"missions.create.repo") as HTMLInputElement;
+    setValue(repo,"/fixture/repo");
+    pressKey(repo,"Enter",{isComposing:true});await flushAsync();
+    pressKey(repo,"Enter",{keyCode:229});await flushAsync();
+    expect(inspect).not.toHaveBeenCalled();
+    pressKey(repo,"Enter");await flushAsync();
+    expect(inspect).toHaveBeenCalledTimes(1);
+    expect(inspect).toHaveBeenCalledWith({path:"/fixture/repo"});
   } finally { handle.unmount(); }
 });

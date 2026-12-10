@@ -26,6 +26,8 @@ pub mod handoff;
 mod handoff_rules;
 pub mod helper;
 pub mod hook;
+pub mod host;
+pub mod integrations;
 pub mod ipc;
 pub mod key_pool;
 pub mod lifecycle;
@@ -35,13 +37,16 @@ mod opencode_integration;
 pub mod orchestrator;
 pub mod paths;
 pub mod relief;
+pub mod remote;
 pub mod retention;
 pub mod scheduled_commands;
 pub mod scheduler;
 pub mod search_scan;
+pub mod service;
 mod session_recovery;
 pub mod sessions;
 pub mod state;
+pub mod summary;
 pub mod supervisor;
 pub mod telemetry_loop;
 pub mod workspace;
@@ -213,6 +218,12 @@ impl Daemon {
             Arc::new(Mutex::new(budget))
         };
 
+        let remote = crate::remote::RemoteService::open(&paths).map_err(|e| {
+            eprintln!("iyagi-termd: remote configuration load failed: {e}");
+            1
+        })?;
+        let uploads = crate::host::UploadStore::new(paths.uploads_dir());
+        let summary = Arc::new(crate::summary::SummaryService::open(&paths));
         let state = Arc::new(DaemonState {
             daemon_id: daemon_id.clone(),
             config,
@@ -245,6 +256,9 @@ impl Daemon {
             journal_budget,
             flow_budget: term_pty::flow::GlobalOutputBudget::shared(),
             data_tokens: auth::DataTokens::new(DaemonConfig::load().data_token_ttl()),
+            remote,
+            uploads,
+            summary,
             gateway,
             usage_cache: Mutex::new(std::collections::HashMap::new()),
             focused_sessions: Mutex::new(std::collections::HashMap::new()),
@@ -337,6 +351,7 @@ impl Daemon {
         supervisor::spawn_supervised(&state, "handoffs", handoff_rules::run);
         supervisor::spawn_supervised(&state, "auto-continue", auto_continue::run);
         supervisor::spawn_supervised(&state, "automation", automation::run);
+        supervisor::spawn_supervised(&state, "summary", summary::run);
         supervisor::spawn_supervised(&state, "idle-watcher", lifecycle::run_idle_watcher);
         let mission_actor = mission::actor::spawn(Arc::clone(&state));
         // 관측 게이트웨이 수신 루프. `Connection: close` 단발 요청만 다루므로
@@ -361,6 +376,12 @@ impl Daemon {
                 let _ = ipc_state.shutdown.send(true);
             }
         });
+        let remote_state = Arc::clone(&state);
+        let remote_task = tokio::spawn(async move {
+            if let Err(error) = ipc::serve_remote(remote_state).await {
+                tracing::warn!(error = %error, "remote ipc listener did not open");
+            }
+        });
         #[cfg(unix)]
         spawn_signal_handlers(Arc::clone(&state));
 
@@ -374,6 +395,7 @@ impl Daemon {
         let _ = shutdown_rx.wait_for(|stop| *stop).await;
         tracing::info!("shutdown requested");
         ipc_task.abort();
+        remote_task.abort();
         gateway_task.abort();
         if let Some(actor) = mission_actor {
             // Keep storage and the daemon runtime alive until owned mission

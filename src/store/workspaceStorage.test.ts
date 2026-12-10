@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   WORKSPACE_STORAGE_KEY,
   WORKSPACE_STORAGE_KEY_V2,
+  WORKSPACE_STORAGE_KEY_V3,
   decodeWorkspace,
   decodeWorkspaceV1,
   encodeWorkspace,
@@ -126,6 +127,26 @@ describe("saved workspace", () => {
     expect(restored.focusedLeafId).toBe("b");
     expect(restored.panes.a).toMatchObject({ sessionId: "session-a", workloadId: "workload-a", phase: "replaying", usage: null });
   });
+  it("v3 preserves a host on each leaf and scopes duplicate wire session ids by host", () => {
+    const before = workspace();
+    before.panes.a.hostId = "host-a";
+    before.panes.b.hostId = "host-b";
+    before.panes.b.sessionId = before.panes.a.sessionId;
+    const encoded = encodeWorkspace(before);
+    expect(JSON.parse(encoded).version).toBe(3);
+    const restored = decodeWorkspace(encoded)!;
+    const root = restored.tabs[0].kind === "terminal" ? restored.tabs[0].root : null;
+    expect(root).toMatchObject({ first: { host_id: "host-a" }, second: { host_id: "host-b" } });
+    expect(restored.panes.a.hostId).toBe("host-a");
+    expect(restored.panes.b.hostId).toBe("host-b");
+    expect(restored.panes.b.sessionId).toBe(before.panes.a.sessionId);
+    const legacy = JSON.parse(encodeWorkspace(workspace()));
+    legacy.version = 2;
+    const migrated = decodeWorkspace(JSON.stringify(legacy));
+    expect(migrated?.panes.a.hostId).toBeUndefined();
+    expect(migrated?.panes.b.hostId).toBeUndefined();
+  });
+
   it("keeps the 'renamed by hand' mark across a save, and writes nothing for tabs without it", () => {
     const plain = workspace();
     expect(encodeWorkspace(plain)).not.toContain("titleEdited");
@@ -205,7 +226,7 @@ describe("workspace v2 — mission tab persistence (05-ui §2)", () => {
       { kind: "agent-view", id: "at", title: "task 뷰", missionId: "m-1", taskId: "t-1" },
     ];
     const encoded = encodeWorkspace(before);
-    expect(JSON.parse(encoded).version).toBe(2);
+    expect(JSON.parse(encoded).version).toBe(3);
     const restored = decodeWorkspace(encoded)!;
     expect(restored.tabs.find(t => t.id === "mt")).toEqual({ kind: "mission", id: "mt", title: "", missionId: "m-1" });
     expect(restored.tabs.find(t => t.id === "at")).toEqual({ kind: "agent-view", id: "at", title: "", missionId: "m-1", taskId: "t-1" });
@@ -266,22 +287,39 @@ describe("workspace v1 → v2 migration (U01)", () => {
     expect(decodeWorkspaceV1('{"version":2,"tabs":[],"panes":{}}')).toBeNull();
   });
 
-  it("read 순서는 v2 → 유효한 v1 → 빈 상태이고, v2 저장 후에도 v1 키를 지우지 않는다", () => {
+  it("v1의 빈 그룹이 있어도 나머지 세션·분할·선택 상태와 그룹을 함께 복원한다", () => {
+    const before = workspace();
+    before.tabs.push({ kind: "terminal", id: "empty", title: "Empty group", root: null });
+    before.activeTabId = "empty";
+    before.focusedLeafId = null;
+    const restored = decodeWorkspaceV1(v1JsonFor(before));
+    expect(restored?.tabs.map(tab => [tab.id, tab.kind === "terminal" ? tab.root?.kind ?? null : null])).toEqual([
+      ["tab", "split"],
+      ["empty", null],
+    ]);
+    expect(restored?.activeTabId).toBe("empty");
+    expect(restored?.focusedLeafId).toBeNull();
+    expect(restored?.panes.a).toMatchObject({ sessionId: "session-a" });
+    expect(restored?.panes.b).toMatchObject({ sessionId: "session-b" });
+  });
+
+  it("read 순서는 v3 → v2 → 유효한 v1 → 빈 상태이고, v3 저장 후에도 이전 키를 지우지 않는다", () => {
     const v1State = workspace();
     const v1 = v1JsonFor(v1State);
     const storage = stubLocalStorage({ [WORKSPACE_STORAGE_KEY]: v1 });
     // v2 없음 → v1 마이그레이션.
     let restored = readWorkspace()!;
     expect(restored.tabs[0]).toMatchObject({ kind: "terminal", id: "tab" });
-    // 저장은 v2 키에만.
+    // 새 저장은 v3 키에만.
     saveWorkspace(restored);
-    expect(storage.has(WORKSPACE_STORAGE_KEY_V2)).toBe(true);
-    expect(JSON.parse(storage.get(WORKSPACE_STORAGE_KEY_V2)!).version).toBe(2);
+    expect(storage.has(WORKSPACE_STORAGE_KEY_V3)).toBe(true);
+    expect(JSON.parse(storage.get(WORKSPACE_STORAGE_KEY_V3)!).version).toBe(3);
     expect(storage.get(WORKSPACE_STORAGE_KEY)).toBe(v1); // 자동 삭제 금지(05 §2)
-    // v2가 있으면 v2가 이긴다.
+    // v3가 없으면 저장된 v2가 v1보다 우선한다.
     const v2State = workspace();
     v2State.tabs = [{ kind: "terminal", id: "v2-tab", title: "V2", root: v2State.tabs[0].kind === "terminal" ? v2State.tabs[0].root : null }];
-    storage.set(WORKSPACE_STORAGE_KEY_V2, encodeWorkspace(v2State));
+    storage.delete(WORKSPACE_STORAGE_KEY_V3);
+    storage.set(WORKSPACE_STORAGE_KEY_V2, JSON.stringify({ ...JSON.parse(encodeWorkspace(v2State)), version: 2 }));
     restored = readWorkspace()!;
     expect(restored.tabs[0].id).toBe("v2-tab");
     // 둘 다 없으면 빈 상태.
@@ -319,7 +357,7 @@ describe("scheduleWorkspaceSave — LocalStorage write throttle", () => {
 
     vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS);
     expect(setItem).toHaveBeenCalledTimes(2);
-    const saved = mod.decodeWorkspace(storage.get(mod.WORKSPACE_STORAGE_KEY_V2) ?? null);
+    const saved = mod.decodeWorkspace(storage.get(mod.WORKSPACE_STORAGE_KEY_V3) ?? null);
     expect(saved?.panes.a.title).toBe("step 8");
   });
 
@@ -381,10 +419,10 @@ describe("scheduleWorkspaceSave — LocalStorage write throttle", () => {
     const mod = await freshModule();
     const original = workspace();
     mod.saveWorkspace(original);
-    const previous = storage.get(mod.WORKSPACE_STORAGE_KEY_V2);
+    const previous = storage.get(mod.WORKSPACE_STORAGE_KEY_V3);
     const oversized = { ...original, panes: { ...original.panes, a: { ...original.panes.a, cwd: "x".repeat(512_001) } } };
     mod.saveWorkspace(oversized);
-    expect(storage.get(mod.WORKSPACE_STORAGE_KEY_V2)).toBe(previous);
+    expect(storage.get(mod.WORKSPACE_STORAGE_KEY_V3)).toBe(previous);
     expect(mod.decodeWorkspace(previous ?? null)?.panes.a.cwd).toBe("/project");
   });
 
@@ -425,7 +463,7 @@ describe("scheduleWorkspaceSave — LocalStorage write throttle", () => {
     setItem.mockRestore();
     mod.retryWorkspaceSave(withTitle(state, "current"));
     vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS);
-    expect(mod.decodeWorkspace(storage.get(mod.WORKSPACE_STORAGE_KEY_V2) ?? null)?.panes.a.title).toBe("current");
+    expect(mod.decodeWorkspace(storage.get(mod.WORKSPACE_STORAGE_KEY_V3) ?? null)?.panes.a.title).toBe("current");
     expect(mod.getWorkspaceSaveIssue()).toBeNull();
   });
 });
@@ -491,7 +529,7 @@ describe("spinner glyph never reaches storage", () => {
     mod.scheduleWorkspaceSave({ ...latest, panes: { ...latest.panes, a: { ...latest.panes.a, cwd: "/new" } } });
     vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS + 1);
     expect(setItem).toHaveBeenCalledTimes(2);
-    expect(mod.decodeWorkspace(storage.get(mod.WORKSPACE_STORAGE_KEY_V2) ?? null)?.panes.a).toMatchObject({ cwd: "/new", title: `${otherGlyphs[1]} Build` });
+    expect(mod.decodeWorkspace(storage.get(mod.WORKSPACE_STORAGE_KEY_V3) ?? null)?.panes.a).toMatchObject({ cwd: "/new", title: `${otherGlyphs[1]} Build` });
   });
 });
 
@@ -525,7 +563,7 @@ describe("spinner frames through the real store", () => {
     useWorkbenchStore.getState().paneTerminalTitle("a", `${halfCircle[0]} Working on the importer`);
     vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS + 1);
     const afterLayout = setItem.mock.calls.length;
-    expect(mod.decodeWorkspace(localStorage.getItem(mod.WORKSPACE_STORAGE_KEY_V2))?.panes.a.title)
+    expect(mod.decodeWorkspace(localStorage.getItem(mod.WORKSPACE_STORAGE_KEY_V3))?.panes.a.title)
       .toBe("Working on the importer");
     // 저장된 제목에는 스피너 글리프가 없다(프레임이 달라도 같은 값).
     expect(memory.readWorkloadMemory()["workload-a"].title).toBe("Working on the importer");
@@ -544,7 +582,7 @@ describe("spinner frames through the real store", () => {
     useWorkbenchStore.getState().paneTerminalTitle("a", "Fixed the importer");
     vi.advanceTimersByTime(mod.WORKSPACE_SAVE_INTERVAL_MS + 1);
     expect(setItem.mock.calls.length).toBeGreaterThan(afterLayout);
-    expect(mod.decodeWorkspace(localStorage.getItem(mod.WORKSPACE_STORAGE_KEY_V2))?.panes.a.title).toBe("Fixed the importer");
+    expect(mod.decodeWorkspace(localStorage.getItem(mod.WORKSPACE_STORAGE_KEY_V3))?.panes.a.title).toBe("Fixed the importer");
     expect(memory.readWorkloadMemory()["workload-a"].title).toBe("Fixed the importer");
   });
 });

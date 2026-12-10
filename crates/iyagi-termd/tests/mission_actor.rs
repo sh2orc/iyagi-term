@@ -8,7 +8,7 @@ use iyagi_termd_lib::{
         AgentAdapter, RunStart,
     },
     mission::{
-        actor::{AdapterFactory, MissionActor},
+        actor::{outbox_settled, AdapterFactory, MissionActor},
         artifacts::ArtifactStore,
         workflow, MissionService,
     },
@@ -841,11 +841,17 @@ fn recovery_fences_sent_and_acknowledged_runs_without_resending() {
             .into_iter()
             .next()
             .unwrap();
+        // Rows still owed a pass keep the idle actor ticking.
+        assert_eq!(intent.state, OutboxState::Prepared);
+        assert!(!outbox_settled(&rig.storage.mission_outbox().unwrap()));
         let prepared = rig
             .service
             .prepare_run(&intent, &rig.dir.path().join("missions"))
             .unwrap()
             .unwrap();
+        let sending = rig.storage.mission_outbox().unwrap();
+        assert_eq!(sending[0].state, OutboxState::Sending);
+        assert!(!outbox_settled(&sending));
         let started = AdapterEvent::Started {
             run_id: prepared.start.run_id.clone(),
             fencing_token: prepared.start.fencing_token,
@@ -893,9 +899,11 @@ fn recovery_fences_sent_and_acknowledged_runs_without_resending() {
         actor.tick().unwrap();
         assert_eq!(rig.snapshot().runs.len(), 1);
         if !acknowledged {
-            assert_eq!(
-                rig.storage.mission_outbox().unwrap()[0].state,
-                OutboxState::Unknown
+            let pending = rig.storage.mission_outbox().unwrap();
+            assert_eq!(pending[0].state, OutboxState::Unknown);
+            assert!(
+                outbox_settled(&pending),
+                "a send parked by recovery stays unknown for good and must not disable the backoff"
             );
         }
     }

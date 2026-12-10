@@ -1,7 +1,6 @@
 /**
- * quota 자동 재개 포기(stale) 알림의 "재개" 경로(resumeAgentInPane)와
- * 개입 알림의 대상 터미널 판정 — Enter는 오직 이 클릭 경로로만
- * 나가고, live가 아니면 보내지 않는다.
+ * quota 자동 재개 포기(stale) 알림의 "터미널로 이동"(focusAgentToResume)과
+ * 개입 알림의 대상 터미널 판정 — Enter는 보내지 않고 그 pane으로 데려가 알린다.
  */
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -94,35 +93,25 @@ afterEach(() => {
   useWorkbenchStore.setState({ panes: {}, focusedLeafId: null, modal: null, toast: null });
 });
 
-describe("resumeAgentInPane", () => {
-  it("pane으로 이동하고 Enter(\\r)를 그 pane의 파이프라인으로만 보낸다", () => {
+describe("focusAgentToResume", () => {
+  it("그 pane으로 이동해 Enter를 누르라고 알리고, 아무 pane에도 보내지 않는다", () => {
     const { controller, sent } = setup({
       "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo"),
       "leaf-2": pane("leaf-2", "view-2", claudeAgent("cs-2"), "/repo"),
     });
-    expect(controller.resumeAgentInPane("pty-leaf-2")).toBe(true);
-    expect(sent["view-2"]).toEqual(["\r"]);
+    expect(controller.focusAgentToResume("pty-leaf-2")).toBe(true);
+    expect(sent["view-2"]).toEqual([]);
     expect(sent["view-1"]).toEqual([]);
     expect(useWorkbenchStore.getState().focusedLeafId).toBe("leaf-2");
+    expect(useWorkbenchStore.getState().toast).toBe(t("notifications.quotaStale.pressEnter"));
   });
 
-  it("pane이 없으면 보내지 않고 false", () => {
+  it("pane이 없으면 false", () => {
     const { controller, sent } = setup({
       "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo"),
     });
-    expect(controller.resumeAgentInPane("pty-gone")).toBe(false);
+    expect(controller.focusAgentToResume("pty-gone")).toBe(false);
     expect(sent["view-1"]).toEqual([]);
-  });
-
-  it("전송이 막히면(live 아님) 토스트로 알리고 false", () => {
-    const panes = { "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo") };
-    const { controller } = setup(panes);
-    const pipelines = (controller as unknown as { pipelines: Map<string, unknown> }).pipelines;
-    pipelines.set("view-1", {
-      sendInput: () => false,
-    });
-    expect(controller.resumeAgentInPane("pty-leaf-1")).toBe(false);
-    expect(useWorkbenchStore.getState().toast).toBeTruthy();
   });
 });
 
@@ -142,7 +131,7 @@ describe("개입 알림의 대상 터미널", () => {
     return item.sessionId;
   }
 
-  it("같은 폴더에서 온 알림은 보고한 PTY나 작업을 찾아 그 터미널에만 재개 입력을 보낸다", () => {
+  it("같은 폴더에서 온 알림은 보고한 PTY나 작업을 찾아 그 터미널로만 데려간다", () => {
     const { controller, sent } = setup({
       "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo"),
       "leaf-2": { ...pane("leaf-2", "view-2", claudeAgent("cs-2"), "/repo"), workloadId: "w2" },
@@ -151,8 +140,9 @@ describe("개입 알림의 대상 터미널", () => {
     expect(session).toBe("pty-leaf-2");
     expect(report(controller, { session_hint: "/repo", workload_id: "w2" })).toBe(session);
     expect(sent["view-2"]).toEqual([]);
-    expect(controller.resumeAgentInPane(session!)).toBe(true);
-    expect(sent["view-2"]).toEqual(["\r"]);
+    expect(controller.focusAgentToResume(session!)).toBe(true);
+    expect(useWorkbenchStore.getState().focusedLeafId).toBe("leaf-2");
+    expect(sent["view-2"]).toEqual([]);
     expect(sent["view-1"]).toEqual([]);
   });
 

@@ -19,16 +19,17 @@
 }
 
 .compat-cell.compat-supported {
-  color: #7ee2a8;
+  color: var(--ok);
 }
 
 .compat-cell.compat-unsupported {
-  color: #ff9c8a;
+  color: var(--danger);
 }
 
+/* 상태색은 테마 토큰을 쓴다 — dark 전용 파스텔은 라이트 배경에서 대비 1.1–1.6으로 안 읽혔다. */
 .compat-cell.compat-permission_required,
 .compat-cell.compat-conditional {
-  color: #ffd48a;
+  color: var(--warn);
 }
 
 .policy-editor fieldset,

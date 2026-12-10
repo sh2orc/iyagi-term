@@ -17,11 +17,15 @@ next_fire_at_ms?: number | null,
 /**
  * held·paused·done의 이유(`approval-pending`·`secret-prompt`·
  * `unsent-input`·`user-typing`·`agent-missing`·`guard-suspended`·
- * `user-input`·`stop-phrase`·`max-fires`·`session-exited`·`ai-done`·`ai-hold`·
+ * `cli-draft`·`stop-phrase`·`max-fires`·`session-exited`·`ai-done`·`ai-hold`·
  * `ai-error`·`ai-rate-limited`·`ai-auth`·`ai-rejected` …).
  */
 reason_code?: string | null, 
 /**
  * 이유를 풀어 쓴 한 줄(AI 호출이 실패한 원인 등 — 상한 [`limits::DETAIL_MAX`]).
  */
-detail?: string | null, };
+detail?: string | null, in_flight?: boolean | null, 
+/**
+ * 초안을 만든 뒤 같은 터미널에 새 출력이나 대화 변화가 있었다. 이전 데몬·초안이 아닌 대상은 생략한다.
+ */
+draft_stale?: boolean | null, };

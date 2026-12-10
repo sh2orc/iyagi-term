@@ -30,12 +30,13 @@ export function quoteDropPath(path: string, platform: Platform): string {
   return `'${path.replace(/'/g, "'\\''")}'`;
 }
 
-/** 떨어뜨린 경로 여럿 → 공백으로 이은 한 줄(빈 경로는 버린다). */
+/** 떨어뜨린 경로 여럿 → 공백으로 이은 한 줄 + 뒤 공백(빈 경로는 버린다). */
 export function dropPayload(paths: readonly string[], platform: Platform): string {
-  return paths
+  const words = paths
     .filter((path) => path.length > 0)
-    .map((path) => quoteDropPath(path, platform))
-    .join(" ");
+    .map((path) => quoteDropPath(path, platform));
+  // macOS Terminal·iTerm2처럼 뒤에 공백을 둔다 — 하나씩 이어 놓으면 두 경로가 한 낱말로 붙었다.
+  return words.length > 0 ? `${words.join(" ")} ` : "";
 }
 
 /**

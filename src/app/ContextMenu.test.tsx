@@ -167,6 +167,20 @@ describe("keyboard navigation targets", () => {
     expect(typeAheadId(list, "clear", "c")).toBe("copy");
     expect(typeAheadId(list, null, "z")).toBeNull();
   });
+
+  it("type-ahead matches a Korean label by the first syllable's initial consonant (한글 자판의 키 하나는 자모로 온다)", () => {
+    const list: ContextMenuEntry[] = [
+      { kind: "item", id: "copy", label: "복사", disabled: true },
+      { kind: "item", id: "paste", label: "붙여넣기" },
+      { kind: "item", id: "clear", label: "화면 지우기" },
+      { kind: "item", id: "bg", label: "배경색 지정…" },
+    ];
+    expect(typeAheadId(list, "paste", "ㅂ")).toBe("bg");
+    expect(typeAheadId(list, "bg", "ㅂ")).toBe("paste");
+    expect(typeAheadId(list, null, "ㅎ")).toBe("clear");
+    expect(typeAheadId(list, null, "화")).toBe("clear");
+    expect(typeAheadId(list, null, "ㄱ")).toBeNull();
+  });
 });
 
 describe("clampMenuPosition", () => {

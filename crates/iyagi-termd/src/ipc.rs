@@ -1,5 +1,5 @@
-//! IPC surface: platform listener (UDS / named pipe), async frame codec
-//! (length-prefixed JSON per `01-contracts.md` §3), and the per-connection
+//! IPC surface: local platform listener (UDS / named pipe), remote iroh/QUIC
+//! streams, async frame codec (length-prefixed JSON per `01-contracts.md` §3), and the per-connection
 //! loop (hello handshake, request dispatch, event fan-out).
 //!
 //! Violations — oversize frame, invalid UTF-8, nesting depth > 32, invalid
@@ -10,8 +10,9 @@ use std::io::Cursor;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use iroh::EndpointId;
 use serde_json::json;
 
 use term_contracts::ids::ConnectionId;
@@ -169,6 +170,21 @@ impl HeldOutbound {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    Local,
+    Remote { device_id: EndpointId },
+}
+
+impl Origin {
+    fn remote_device_id(&self) -> Option<&EndpointId> {
+        match self {
+            Origin::Local => None,
+            Origin::Remote { device_id } => Some(device_id),
+        }
+    }
+}
+
 /// Bind the main IPC endpoint and serve connections until shutdown.
 pub async fn serve(state: Arc<DaemonState>) -> std::io::Result<()> {
     let endpoint = state.paths.main_endpoint();
@@ -192,7 +208,7 @@ pub async fn serve(state: Arc<DaemonState>) -> std::io::Result<()> {
             };
             let state = Arc::clone(&state);
             tokio::spawn(async move {
-                handle_connection(state, stream).await;
+                handle_connection(state, stream, Origin::Local).await;
             });
         }
     }
@@ -239,18 +255,147 @@ pub async fn serve(state: Arc<DaemonState>) -> std::io::Result<()> {
             }
             let state = Arc::clone(&state);
             tokio::spawn(async move {
-                handle_connection(state, server).await;
+                handle_connection(state, server, Origin::Local).await;
             });
         }
     }
 }
 
+pub async fn serve_remote(state: Arc<DaemonState>) -> std::io::Result<()> {
+    let mut configs = state.remote.subscribe_config();
+    loop {
+        let config = configs.borrow_and_update().clone();
+        if !config.enabled {
+            state.close_remote_connections();
+            state
+                .remote
+                .set_listener_status(crate::remote::RemoteListenerStatus::Disabled);
+            if configs.changed().await.is_err() {
+                return Ok(());
+            }
+            continue;
+        }
+        let addr = match crate::remote::resolve_listen_addr(&config.listen) {
+            Ok(addr) => addr,
+            Err(error) => {
+                tracing::warn!(error = %error, "remote listen address rejected");
+                state.remote.set_listener_status(
+                    crate::remote::RemoteListenerStatus::AddressRejected(error.to_string()),
+                );
+                if configs.changed().await.is_err() {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        let endpoint =
+            match bind_remote_endpoint(&state, addr).await {
+                Ok(endpoint) => endpoint,
+                Err(error) => {
+                    tracing::warn!(error = %error, "remote iroh endpoint bind failed");
+                    state.remote.set_listener_status(
+                        crate::remote::RemoteListenerStatus::BindFailed(format!("{addr}: {error}")),
+                    );
+                    if configs.changed().await.is_err() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
+        state
+            .remote
+            .set_listener_status(crate::remote::RemoteListenerStatus::Open(addr));
+        tracing::info!(%addr, host_id = %state.remote.host_id(), "ipc listening (iroh quic)");
+        loop {
+            tokio::select! {
+                changed = configs.changed() => {
+                    state.close_remote_connections();
+                    endpoint.close().await;
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    break;
+                }
+                connecting = endpoint.accept() => {
+                    let Some(connecting) = connecting else {
+                        return Ok(());
+                    };
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        let connection = match connecting.await {
+                            Ok(connection) => connection,
+                            Err(error) => {
+                                tracing::debug!(error = %error, "iroh handshake failed");
+                                return;
+                            }
+                        };
+                        let origin = Origin::Remote {
+                            device_id: connection.remote_id(),
+                        };
+                        handle_iroh_connection(state, connection, origin).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+async fn bind_remote_endpoint(
+    state: &DaemonState,
+    addr: std::net::SocketAddr,
+) -> std::io::Result<iroh::Endpoint> {
+    remote_endpoint_builder(state.remote.secret_key(), addr)?
+        .bind()
+        .await
+        .map_err(std::io::Error::other)
+}
+
+fn remote_endpoint_builder(
+    secret_key: iroh::SecretKey,
+    addr: std::net::SocketAddr,
+) -> std::io::Result<iroh::endpoint::Builder> {
+    iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(secret_key)
+        .alpns(vec![crate::remote::IROH_ALPN.to_vec()])
+        .clear_ip_transports()
+        .bind_addr(addr)
+        .map_err(std::io::Error::other)
+}
+
+async fn handle_iroh_connection(
+    state: Arc<DaemonState>,
+    connection: iroh::endpoint::Connection,
+    origin: Origin,
+) {
+    loop {
+        let (send, recv) = match connection.accept_bi().await {
+            Ok(stream) => stream,
+            Err(_) => return,
+        };
+        let stream = tokio::io::join(recv, send);
+        let state = Arc::clone(&state);
+        let origin = origin.clone();
+        tokio::spawn(async move {
+            handle_connection(state, stream, origin).await;
+        });
+    }
+}
+
+fn method_allowed_for_origin(origin: &Origin, method: &str) -> bool {
+    !matches!(origin, Origin::Remote { .. }) || !method.starts_with("remote.")
+}
+
 /// One connection: hello within `hello_timeout`, then request/response +
 /// event fan-out until the peer goes away or a violation closes us.
-async fn handle_connection<S>(state: Arc<DaemonState>, stream: S)
+async fn handle_connection<S>(state: Arc<DaemonState>, stream: S, origin: Origin)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if let Some(device_id) = origin.remote_device_id() {
+        if state.remote.is_blocked(device_id, Instant::now()) {
+            return;
+        }
+    }
     let (mut read_half, mut write_half) = tokio::io::split(stream);
 
     // -- hello handshake (2 s) ---------------------------------------------
@@ -293,11 +438,83 @@ where
         Err(_) => return,
     };
 
+    if hello.role == HelloRole::Pair {
+        let Some(device_id) = origin.remote_device_id() else {
+            let err = RpcResponse::err(
+                request.id,
+                RpcError::new(
+                    ErrorCode::InvalidArgument,
+                    "pair hello requires a remote origin",
+                ),
+            );
+            let _ = write_frame(
+                &mut write_half,
+                &serde_json::to_value(&err).unwrap_or_default(),
+            )
+            .await;
+            return;
+        };
+        match state.remote.pair_at(
+            device_id,
+            hello.pairing_code.as_deref().unwrap_or_default(),
+            hello.device_name.as_deref().unwrap_or_default(),
+            crate::remote::wall_now_ms(),
+        ) {
+            Ok(Some(result)) => {
+                let response =
+                    RpcResponse::ok(request.id, serde_json::to_value(result).unwrap_or_default());
+                let _ = write_frame(
+                    &mut write_half,
+                    &serde_json::to_value(&response).unwrap_or_default(),
+                )
+                .await;
+            }
+            Ok(None) => {
+                state.remote.record_auth_failure(device_id, Instant::now());
+                let err = RpcResponse::err(
+                    request.id,
+                    RpcError::new(ErrorCode::InvalidArgument, "pairing failed"),
+                );
+                let _ = write_frame(
+                    &mut write_half,
+                    &serde_json::to_value(&err).unwrap_or_default(),
+                )
+                .await;
+            }
+            Err(_) => {
+                let err = RpcResponse::err(
+                    request.id,
+                    RpcError::new(ErrorCode::DaemonUnavailable, "could not save paired device"),
+                );
+                let _ = write_frame(
+                    &mut write_half,
+                    &serde_json::to_value(&err).unwrap_or_default(),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
     let conn_id = ConnectionId::generate();
     let (role, linked_control) = match hello.role {
         HelloRole::Control => {
-            let expected = state.paths.read_token();
-            if expected.is_empty() || !constant_time_eq(&hello.token, &expected) {
+            let authenticated = match &origin {
+                Origin::Local => {
+                    let expected = state.paths.read_token();
+                    !expected.is_empty() && constant_time_eq(&hello.token, &expected)
+                }
+                Origin::Remote { device_id } => {
+                    let authenticated = state
+                        .remote
+                        .authenticate_at(device_id, crate::remote::wall_now_ms());
+                    if !authenticated {
+                        state.remote.record_auth_failure(device_id, Instant::now());
+                    }
+                    authenticated
+                }
+            };
+            if !authenticated {
                 let err = RpcResponse::err(
                     request.id,
                     RpcError::new(ErrorCode::InvalidArgument, "authentication failed"),
@@ -313,6 +530,9 @@ where
         }
         HelloRole::Data => {
             let Some(control) = state.data_tokens.redeem(&hello.token) else {
+                if let Some(device_id) = origin.remote_device_id() {
+                    state.remote.record_auth_failure(device_id, Instant::now());
+                }
                 let err = RpcResponse::err(
                     request.id,
                     RpcError::new(ErrorCode::InvalidArgument, "data token invalid or expired"),
@@ -326,6 +546,7 @@ where
             };
             (ConnRole::Data, Some(control))
         }
+        HelloRole::Pair => unreachable!("pair hello returned before connection registration"),
     };
 
     // Outbound FIFO bound (defaults.json `limits.control_queue_entries`):
@@ -340,6 +561,7 @@ where
     let handle = Arc::new(ConnHandle {
         conn_id: conn_id.clone(),
         role,
+        origin: origin.clone(),
         linked_control: linked_control.clone(),
         tx,
         coalesced: std::sync::Mutex::new(CoalescedOut::default()),
@@ -503,6 +725,21 @@ where
                         }
                         continue 'connection;
                     };
+                    if !method_allowed_for_origin(&origin, &req.method) {
+                        let error = RpcResponse::err(
+                            req.id,
+                            RpcError::new(
+                                ErrorCode::InvalidArgument,
+                                "remote management RPC requires a local origin",
+                            ),
+                        );
+                        let value = serde_json::to_value(error).unwrap_or_default();
+                        let closed = closed_wait.as_mut();
+                        if !write_value_raced(&mut write_half, &value, closed).await {
+                            break 'connection;
+                        }
+                        continue 'connection;
+                    }
                     if role_for_loop == ConnRole::Control {
                         // Per-kind budgets, checked in wire order before the
                         // deferred work is even created.
@@ -749,5 +986,30 @@ mod tests {
             .await
             .expect("peer reads the frame");
         assert_eq!(&got, b"frame");
+    }
+
+    #[test]
+    fn remote_management_methods_require_a_local_origin() {
+        let remote = Origin::Remote {
+            device_id: iroh::SecretKey::generate().public(),
+        };
+        assert!(method_allowed_for_origin(&Origin::Local, "remote.status"));
+        assert!(method_allowed_for_origin(&Origin::Local, "system.snapshot"));
+        assert!(!method_allowed_for_origin(&remote, "remote.status"));
+        assert!(!method_allowed_for_origin(&remote, "remote.revoke"));
+        assert!(method_allowed_for_origin(&remote, "system.snapshot"));
+    }
+
+    #[tokio::test]
+    async fn direct_only_remote_endpoint_binds_loopback() {
+        let key = iroh::SecretKey::generate();
+        let addr = "127.0.0.1:0".parse().expect("loopback address");
+        let endpoint = remote_endpoint_builder(key.clone(), addr)
+            .expect("builder")
+            .bind()
+            .await
+            .expect("bind with configured crypto provider");
+        assert_eq!(endpoint.id(), key.public());
+        endpoint.close().await;
     }
 }

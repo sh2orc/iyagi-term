@@ -25,10 +25,17 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
   const [selectedTabId, setSelectedTabId] = useState(() => rows.find((row) => !row.disabled)?.tabId);
   const selectedIndex = rows.findIndex((row) => row.tabId === selectedTabId && !row.disabled);
   const listRef = useRef<HTMLUListElement>(null);
+  const keyboardSelection = useRef(true);
 
   // 목록 자체가 초점을 갖는다(팔레트는 입력이 그 역할) — ↑/↓·Enter·Escape가
   // 모두 이 컨테이너에서 처리된다.
   useEffect(() => listRef.current?.focus(), []);
+  useEffect(() => {
+    // Focus stays on the listbox, so the browser won't reveal its active option.
+    if (keyboardSelection.current && selectedIndex >= 0) {
+      listRef.current?.children[selectedIndex]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [selectedIndex]);
 
   const pick = (index: number): void => {
     const row = rows[index];
@@ -66,7 +73,10 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
               const next = event.key === "ArrowDown"
                 ? rows.slice(selectedIndex + 1).find((row) => !row.disabled)
                 : rows.slice(0, selectedIndex < 0 ? rows.length : selectedIndex).reverse().find((row) => !row.disabled);
-              if (next) setSelectedTabId(next.tabId);
+              if (next) {
+                keyboardSelection.current = true;
+                setSelectedTabId(next.tabId);
+              }
             } else if (event.key === "Enter") {
               event.preventDefault();
               pick(selectedIndex);
@@ -81,7 +91,11 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
               aria-disabled={row.disabled ? true : undefined}
               id={`move-target-option-${index}`}
               className={`move-target-row${row.disabled ? " disabled" : ""}`}
-              onMouseEnter={() => { if (!row.disabled) setSelectedTabId(row.tabId); }}
+              onMouseMove={() => {
+                if (row.disabled) return;
+                keyboardSelection.current = false;
+                setSelectedTabId(row.tabId);
+              }}
             >
               <button
                 type="button"

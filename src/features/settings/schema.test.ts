@@ -57,6 +57,8 @@ describe("settings schema", () => {
       "imeToggle",
       "scrollback",
       "osc52",
+      "copyOnSelect",
+      "optionAsMeta",
       "gpuRenderer",
       "agentBackgrounds",
       "agentBackgroundColors",

@@ -398,6 +398,11 @@ pub struct PrintRunDriver {
     duplicate_final: bool,
     requires_structured_result: bool,
     first_error: Option<(MissionErrorCode, String)>,
+    /// `error` slug of the assistant message that ended the turn on an API failure.
+    turn_error: Option<String>,
+    /// Whether the activity tail ends on a line boundary, so a whole line
+    /// (an API retry notice) never sticks to streamed text.
+    activity_at_line_start: bool,
 }
 
 impl PrintRunDriver {
@@ -413,6 +418,8 @@ impl PrintRunDriver {
             duplicate_final: false,
             requires_structured_result: false,
             first_error: None,
+            activity_at_line_start: true,
+            turn_error: None,
         }
     }
 
@@ -465,6 +472,9 @@ impl PrintRunDriver {
                 }
             }
             "assistant" => {
+                if let Some(slug) = value.get("error").and_then(Value::as_str) {
+                    self.turn_error = Some(slug.to_string());
+                }
                 // With the baseline's --include-partial-messages the deltas
                 // already carry the text; re-emitting full assistant blocks
                 // would duplicate it. The block fallback only fires when no
@@ -525,6 +535,20 @@ impl PrintRunDriver {
                         self.first_error = Some((classify_api_error(slug), slug.to_string()));
                     }
                 }
+                // Retries back off for minutes at the CLI's default of 10; say so
+                // instead of going quiet. Numbers only — no provider text.
+                let number = |key: &str| value.get(key).and_then(Value::as_u64);
+                let status = number("error_status")
+                    .map(|s| format!(" {s}"))
+                    .unwrap_or_default();
+                let body = match (number("attempt"), number("max_retries")) {
+                    (Some(attempt), Some(max)) => {
+                        format!("[provider error{status}, retry {attempt}/{max}]")
+                    }
+                    _ => format!("[provider error{status}, will retry]"),
+                };
+                let line = super::codex::activity_line(&body, self.activity_at_line_start);
+                self.emit_activity(&line);
             }
             // Other system subtypes (plugin_install, hook events,
             // permission_denied, …) are known kinds; values we do not use
@@ -624,12 +648,19 @@ impl PrintRunDriver {
                 }),
             }
         } else if !envelope.is_success() {
+            // An API failure ends with subtype "success" + is_error (CLI 2.1.340);
+            // the assistant message's `error` names the cause (a 404 has no api_retry).
+            let code = match (envelope.subtype.as_deref(), self.turn_error.as_deref()) {
+                (None | Some("success"), Some(slug)) => classify_api_error(slug),
+                (subtype, _) => map_result_subtype(subtype),
+            };
             self.emit_failed(
-                map_result_subtype(envelope.subtype.as_deref()),
+                code,
                 format!(
-                    "claude result reported error (subtype {}, is_error {})",
+                    "claude result reported error (subtype {}, is_error {}, error {})",
                     envelope.subtype.as_deref().unwrap_or("(absent)"),
-                    envelope.is_error
+                    envelope.is_error,
+                    self.turn_error.as_deref().unwrap_or("(absent)")
                 ),
             );
         } else {
@@ -654,6 +685,9 @@ impl PrintRunDriver {
     }
 
     fn emit_activity(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.activity_at_line_start = text.ends_with('\n');
+        }
         self.emit(AdapterEvent::Activity {
             run_id: self.run_id.clone(),
             fencing_token: self.fencing_token,
@@ -1565,5 +1599,134 @@ pub fn claude_binding(program: &str, auth_route: AuthRoute) -> Binding {
         local_evidence: None,
         estimated_run_cost_usd_micros: None,
         resource_policy: policy(),
+    }
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+
+    const INIT: &str =
+        r#"{"type":"system","subtype":"init","session_id":"s-1","model":"claude-sonnet-4-5"}"#;
+
+    /// The terminal failure code a stream ends with (exit 1, as the CLI exits).
+    fn failure_code(lines: &[String]) -> MissionErrorCode {
+        let fanout = Arc::new(FanOut::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        fanout.add_subscriber(tx);
+        let mut driver = PrintRunDriver::new(Id::generate(), 1, fanout);
+        driver.feed_line(INIT.as_bytes());
+        for line in lines {
+            driver.feed_line(line.as_bytes());
+        }
+        driver.finalize(Some(1), false);
+        while let Ok(event) = rx.try_recv() {
+            if let AdapterEvent::Failed { code, .. } = event {
+                return code;
+            }
+        }
+        panic!("no Failed event");
+    }
+
+    /// Every Activity chunk a stream produces, joined.
+    fn activity_text(lines: &[String]) -> String {
+        let fanout = Arc::new(FanOut::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        fanout.add_subscriber(tx);
+        let mut driver = PrintRunDriver::new(Id::generate(), 1, fanout);
+        driver.feed_line(INIT.as_bytes());
+        for line in lines {
+            driver.feed_line(line.as_bytes());
+        }
+        driver.finalize(Some(1), false);
+        let mut text = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AdapterEvent::Activity { chunk, .. } = event {
+                text.push_str(&chunk);
+            }
+        }
+        text
+    }
+
+    /// API retries can back off for minutes: each one is its own activity
+    /// line instead of silence, and it never sticks to streamed text.
+    #[test]
+    fn api_retries_are_shown_as_their_own_activity_lines() {
+        let delta = |text: &str| {
+            format!(
+                r#"{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"{text}"}}}}}}"#
+            )
+        };
+        // Shape Claude Code 2.1.340 printed against a local API answering 529.
+        let retry = |attempt: u32| {
+            format!(
+                r#"{{"type":"system","subtype":"api_retry","error":"overloaded","error_status":529,"attempt":{attempt},"max_retries":10,"retry_delay_ms":600}}"#
+            )
+        };
+        assert_eq!(
+            activity_text(&[delta("Checking"), retry(1), retry(2), delta("Done")]),
+            "Checking\n[provider error 529, retry 1/10]\n[provider error 529, retry 2/10]\nDone"
+        );
+        // A connection failure carries no HTTP status.
+        let no_status = r#"{"type":"system","subtype":"api_retry","error_status":null,"attempt":1,"max_retries":10}"#;
+        assert_eq!(
+            activity_text(&[no_status.to_string()]),
+            "[provider error, retry 1/10]\n"
+        );
+    }
+
+    /// The shape Claude Code 2.1.340 printed against a local API answering
+    /// `status`: api_retry events (if the error is retryable), an assistant
+    /// message carrying `error`, then `subtype: "success"` with `is_error`.
+    fn api_failure(status: u16, slug: &str, retries: u32) -> Vec<String> {
+        let mut lines: Vec<String> = (1..=retries)
+            .map(|attempt| {
+                format!(
+                    r#"{{"type":"system","subtype":"api_retry","attempt":{attempt},"max_retries":{retries},"retry_delay_ms":0,"error_status":{status},"error":"{slug}"}}"#
+                )
+            })
+            .collect();
+        lines.push(format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"API Error: {status}"}}]}},"error":"{slug}","api_error_status":{status}}}"#
+        ));
+        lines.push(format!(
+            r#"{{"type":"result","subtype":"success","is_error":true,"api_error_status":{status},"result":"API Error: {status}","session_id":"s-1"}}"#
+        ));
+        lines
+    }
+
+    /// A failed API call names its cause, so the mission screen offers the
+    /// fix that works (log in / change model) instead of a retry that cannot.
+    #[test]
+    fn an_api_failure_result_is_classified_by_its_error() {
+        assert_eq!(
+            failure_code(&api_failure(401, "authentication_failed", 2)),
+            MissionErrorCode::AuthRequired
+        );
+        assert_eq!(
+            failure_code(&api_failure(429, "rate_limit", 2)),
+            MissionErrorCode::ProviderRateLimited
+        );
+        // A missing model is not retried: the assistant message is the only clue.
+        assert_eq!(
+            failure_code(&api_failure(404, "model_not_found", 0)),
+            MissionErrorCode::ModelUnavailable
+        );
+        assert_eq!(
+            failure_code(&api_failure(400, "unknown", 0)),
+            MissionErrorCode::ProviderUnavailable
+        );
+    }
+
+    /// An error subtype keeps its own meaning even after an API hiccup.
+    #[test]
+    fn an_error_subtype_outranks_an_earlier_api_error() {
+        let mut lines = api_failure(429, "rate_limit", 1);
+        lines.pop();
+        lines.push(
+            r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true,"session_id":"s-1"}"#
+                .to_string(),
+        );
+        assert_eq!(failure_code(&lines), MissionErrorCode::BudgetExceeded);
     }
 }

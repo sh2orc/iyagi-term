@@ -1,7 +1,7 @@
-//! 네트워크 끊김 자동 continue: 세션 출력에서 API 연결 오류 문구를
-//! 감지하면(`armed`) 30초마다 인터넷을 확인하고, 회복되면 그 세션에
-//! `continue`를 입력한다(`fired`). 오류 한 번당 전송 한 번 — 회복 전송
-//! 뒤 같은 문구가 다시 출력되어야 다시 무장한다.
+//! 네트워크 끊김 continue 안내: 세션 출력에서 API 연결 오류 문구를
+//! 감지하면(`armed`) 30초마다 인터넷을 확인하고, 회복되면 그 AI CLI에
+//! `continue`를 입력하라고 알린다(`fired` — 터미널에는 아무것도 치지 않는다).
+//! 오류 한 번당 알림 한 번 — 같은 문구가 다시 출력되어야 다시 무장한다.
 //!
 //! 구성이 두 갈래다:
 //! * **감지**(`scan_output`)는 actor 루프 스레드에서 `NotifySink::emit`이
@@ -11,9 +11,7 @@
 //! * **회복 루프**(`run`)는 감독 스레드에서 무장 상태가 있을 때만 프로브한다.
 //!   blocking reqwest 한 번(연결 상한이 DNS+TCP+TLS을 함께 유계로 묶는다).
 //!
-//! 쓰기는 예약 명령과 같은 actor 직접 경로다(스케줄러는 데몬 수준
-//! 행위자 — view/epoch 소유권과 무관하다). 사용자가 에러 뒤 직접 입력한
-//! 세션에는 끼어들지 않는다(InputLog 비교).
+//! 사용자가 에러 뒤 직접 입력한 세션은 알리지 않고 걷는다(InputLog 비교).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -23,7 +21,6 @@ use term_contracts::auto_continue::{AutoContinuePayload, AutoContinueState};
 use term_contracts::ids::{SessionId, WorkloadId};
 use term_contracts::rpc::RpcEventKind;
 
-use crate::automation::TypeError;
 use crate::model_watch;
 use crate::scheduled_commands::{actor_for, wall_now_ms};
 use crate::sessions::SessionEntry;
@@ -35,7 +32,7 @@ use crate::state::DaemonState;
 pub const PHRASE: &str = "Can't reach the API server";
 /// 프로브 대상: 도달 자체가 "인터넷 됨"이다(HTTP 상태 코드는 무시한다 —
 /// 4xx/5xx도 DNS·경로·TLS가 살아 있다는 뜻이다).
-const PROBE_URL: &str = "https://api.anthropic.com";
+pub(crate) const PROBE_URL: &str = "https://api.anthropic.com";
 /// 청크 경계에 걸린 문구를 위한 세션별 롤링 테일.
 const TAIL_BYTES: usize = 512;
 /// 프로브 주기(사용자 지정: 30초). 무장되는 즉시 즉시 1회 돈다.
@@ -47,8 +44,6 @@ const TICK: Duration = Duration::from_secs(1);
 /// 프로브가 통한 뒤 이 시간 동안은 매 틱 다시 본다 — 사람이 막 치던 중이거나 다른
 /// 자동 입력의 쉬는 시간이라 미룬 세션이 다음 프로브(30초)까지 기다리지 않게.
 const RECOVERY_WINDOW: Duration = Duration::from_secs(10);
-/// 회복 시 보내는 입력(한 단어로 고정).
-const CONTINUE_COMMAND: &str = "continue";
 
 /// 세션별 감지 상태. `tail`은 문구를 못 찾은 청크도 이어 붙인다(경계 대응).
 struct Detection {
@@ -58,6 +53,8 @@ struct Detection {
     detected_at_mono: u64,
     /// 감지 시각(unix epoch ms) — 이벤트 페이로드용.
     detected_at_ms: u64,
+    /// 오류를 낸 AI CLI(감지 때 그 터미널의 CLI) — `continue`는 이 CLI가 입력을 받고 있을 때만 친다.
+    cli_pid: Option<u32>,
     tail: Vec<u8>,
 }
 
@@ -84,6 +81,7 @@ pub fn scan_output(state: &DaemonState, session: &Arc<SessionEntry>, bytes: &[u8
                 armed: false,
                 detected_at_mono: 0,
                 detected_at_ms: 0,
+                cli_pid: None,
                 tail: Vec::new(),
             });
         entry.tail.extend_from_slice(bytes);
@@ -96,6 +94,8 @@ pub fn scan_output(state: &DaemonState, session: &Arc<SessionEntry>, bytes: &[u8
             entry.armed = true;
             entry.detected_at_mono = state.now_ms();
             entry.detected_at_ms = wall_now_ms();
+            // 감지 맵 → 워크로드 순서로만 잠근다(반대 순서로 잠그는 곳이 없다).
+            entry.cli_pid = crate::automation::current_agent_pid(state, &entry.workload_id);
             armed_at = Some((entry.workload_id.clone(), entry.detected_at_ms));
         }
     }
@@ -141,7 +141,7 @@ pub fn run(state: Arc<DaemonState>) {
                 let now = Instant::now();
                 if next_probe_at.is_none_or(|at| now >= at) {
                     let started_mono = state.now_ms();
-                    let ok = probe_network();
+                    let ok = probe_network(&state.config.auto_continue_probe_url);
                     next_probe_at = Some(now + PROBE_INTERVAL);
                     if ok {
                         online = Some((started_mono, Instant::now()));
@@ -159,7 +159,7 @@ pub fn run(state: Arc<DaemonState>) {
 }
 
 /// 무장 항목 스냅샷(회복 판정은 락 밖에서 한다).
-fn armed_snapshot() -> Vec<(SessionId, WorkloadId, u64, u64)> {
+fn armed_snapshot() -> Vec<(SessionId, WorkloadId, u64, u64, Option<u32>)> {
     detections()
         .get_or_insert_with(HashMap::new)
         .iter()
@@ -170,6 +170,7 @@ fn armed_snapshot() -> Vec<(SessionId, WorkloadId, u64, u64)> {
                 entry.workload_id.clone(),
                 entry.detected_at_mono,
                 entry.detected_at_ms,
+                entry.cli_pid,
             )
         })
         .collect()
@@ -206,10 +207,10 @@ fn decide(
 /// 그 프로브가 회복을 증명하지 못한다 — 다음 프로브를 기다린다.
 fn recover_all(
     state: &Arc<DaemonState>,
-    armed: &[(SessionId, WorkloadId, u64, u64)],
+    armed: &[(SessionId, WorkloadId, u64, u64, Option<u32>)],
     verified_mono: u64,
 ) {
-    for (session_id, workload_id, detected_at_mono, detected_at_ms) in armed {
+    for (session_id, workload_id, detected_at_mono, detected_at_ms, cli_pid) in armed {
         if *detected_at_mono > verified_mono {
             continue;
         }
@@ -221,7 +222,7 @@ fn recover_all(
             RecoveryAction::Disarm(reason) => {
                 disarm(state, session_id, workload_id, reason, *detected_at_ms);
             }
-            RecoveryAction::Fire => fire(state, session_id, workload_id, *detected_at_ms),
+            RecoveryAction::Fire => fire(state, session_id, workload_id, *detected_at_ms, *cli_pid),
         }
     }
 }
@@ -234,6 +235,7 @@ fn fire(
     session_id: &SessionId,
     workload_id: &WorkloadId,
     detected_at_ms: u64,
+    cli_pid: Option<u32>,
 ) {
     let Some(actor) = actor_for(state, workload_id) else {
         disarm(
@@ -245,47 +247,22 @@ fn fire(
         );
         return;
     };
-    // 자동 입력 안전장치(automation)를 함께 따른다: 승인 메뉴·비밀 입력 칸·치다 만
-    // 줄·사람의 확인을 기다리는 CLI에는 치지 않는다. 막혀 있으면 무장을 유지해
-    // 다음 프로브에 다시 본다(사람이 입력하면 그때 "user-input"으로 풀린다). 살핌과
-    // "치기 시작함" 표시는 한 번에 한다 — 다른 쓰기와 한 줄에 섞이지 않게.
-    let attempt = match crate::automation::claim_injection(state, session_id, true) {
-        Ok(attempt) => attempt,
-        Err(reason) => {
-            tracing::debug!(reason, session = %session_id, "auto-continue held by the injection guard");
-            return;
-        }
-    };
-    // 자동 입력 규칙·예약 명령과 같은 쓰기다: `continue`를 먼저 쓰고, 앱이 받아 다시
-    // 그린 뒤 Enter를 따로 친다(한 덩이면 AI CLI가 Enter를 붙여넣은 줄바꿈으로 삼킨다).
-    match crate::automation::type_text(state, &actor, session_id, attempt, CONTINUE_COMMAND, true) {
-        Ok(()) => {
-            model_watch::note_input(state.now_ms(), workload_id);
-            finish(
-                state,
-                session_id,
-                workload_id,
-                AutoContinueState::Fired,
-                None,
-                wall_now_ms(),
-            );
-        }
-        // 아무것도 닿지 않았다 — 무장을 유지해 다음 프로브에 다시 한다.
-        Err(TypeError::Blocked) => {
-            tracing::debug!(session = %session_id, "auto-continue write blocked; stays armed");
-        }
-        // 쓰지 못했거나 `continue`만 입력 줄에 남겼다(다시 치면 그 아래에 쌓인다).
-        Err(error) => {
-            tracing::warn!(reason = error.reason(), session = %session_id, "auto-continue write failed");
-            disarm(
-                state,
-                session_id,
-                workload_id,
-                error.reason(),
-                detected_at_ms,
-            );
-        }
+    // 오류를 낸 AI CLI가 아직 그 터미널에서 입력을 받고 있을 때만 알린다 — 끝났거나(맨 셸) 멈춤·뒤로
+    // 보냄이면 "continue를 입력하세요"는 셸에 칠 명령이 된다.
+    if let Some(reason) = crate::automation::cli_input_block(state, &actor, workload_id, cli_pid) {
+        disarm(state, session_id, workload_id, reason, detected_at_ms);
+        return;
     }
+    // `continue`는 치지 않는다: 어떤 검사를 해도 그 뒤 PTY에 쓰기까지·CLI가 읽기까지 사이에 CLI가 끝나면
+    // 쓴 바이트를 남은 셸이 읽어 실행한다(터미널 입력을 그 CLI에만 줄 방법이 없다). 회복만 알리고 사람이 친다.
+    finish(
+        state,
+        session_id,
+        workload_id,
+        AutoContinueState::Fired,
+        None,
+        wall_now_ms(),
+    );
 }
 
 /// 무장을 걷고 disarmed를 방송한다.
@@ -344,7 +321,7 @@ fn broadcast(
 
 /// 인터넷 확인: blocking GET 한 번. 연결 상한이 DNS+TCP+TLS을 함께 묶는다
 /// (`agent_runtime/opencode/http.rs` 관례 — 감독 루프는 일반 스레드다).
-fn probe_network() -> bool {
+fn probe_network(url: &str) -> bool {
     let Ok(client) = reqwest::blocking::Client::builder()
         .connect_timeout(PROBE_TIMEOUT)
         .timeout(PROBE_TIMEOUT)
@@ -353,7 +330,7 @@ fn probe_network() -> bool {
         return false;
     };
     // 응답 내용은 읽지 않는다 — `send()`가 돌아왔으면 도달한 것이다.
-    client.get(PROBE_URL).send().is_ok()
+    client.get(url).send().is_ok()
 }
 
 #[cfg(test)]

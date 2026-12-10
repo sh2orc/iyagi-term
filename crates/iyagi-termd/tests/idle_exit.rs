@@ -122,3 +122,37 @@ fn b31_active_workload_keeps_the_daemon_alive() {
         Duration::from_secs(20),
     );
 }
+
+#[test]
+fn remote_enabled_keeps_the_daemon_alive_until_disabled() {
+    let mut daemon = DaemonProc::spawn(
+        "remote-idle-disabled",
+        Some(common::relaxed_admission(
+            json!({"timing_ms": {"idle_daemon_exit": 2000}}),
+        )),
+    );
+    {
+        let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+        let enabled = client
+            .request("remote.enable", json!({"listen": "127.0.0.1:0"}))
+            .expect("enable remote listener");
+        assert_eq!(enabled["enabled"], true);
+    }
+
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(
+        daemon.child.try_wait().expect("try_wait").is_none(),
+        "remote-enabled daemon must outlive the idle window"
+    );
+
+    {
+        let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+        let disabled = client
+            .request("remote.disable", json!({}))
+            .expect("disable remote listener");
+        assert_eq!(disabled["enabled"], false);
+    }
+    let status = common::wait_exit(&mut daemon.child, Duration::from_secs(12))
+        .expect("daemon must idle-exit after remote access is disabled");
+    assert!(status.success(), "clean exit expected, got {status}");
+}

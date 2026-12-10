@@ -4,8 +4,9 @@
  * so Windows paths keep their backslashes). Unbalanced quotes are rejected.
  *
  * Input starting with `[` is JSON only when it parses (then it must be an array of
- * strings) or clearly tries to be a JSON array (`["…` or `[]`-like) — anything else,
- * such as `[slow] tests`, is split on whitespace like plain text.
+ * strings) or clearly tries to be a JSON array (`["…` or `[]`-like, also `['…` and curly
+ * quotes, which JSON rejects) — anything else, such as `[slow] tests`, is split on
+ * whitespace like plain text.
  */
 export function parseCommandArgs(text: string): string[] {
   const source = text.trim();
@@ -15,8 +16,9 @@ export function parseCommandArgs(text: string): string[] {
     try {
       parsed = JSON.parse(source);
     } catch {
-      // A malformed JSON array is a typo, while a tag such as [slow] is literal.
-      if (/^\[\s*["\[\]]/.test(source)) throw new Error("invalid_args");
+      // A malformed JSON array is a typo, while a tag such as [slow] is literal. A Python-style
+      // ['a', 'b'] or a pasted curly-quoted list would otherwise split into "[a," and "b]".
+      if (/^\[\s*["'\u201c\u2018\[\]]/.test(source)) throw new Error("invalid_args");
     }
     if (parsed !== undefined) {
       if (!Array.isArray(parsed) || parsed.some((arg) => typeof arg !== "string")) {

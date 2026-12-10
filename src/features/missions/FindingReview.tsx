@@ -69,10 +69,13 @@ export function FindingReview(props: Props): JSX.Element {
     {finding.resolution_ref ? <><strong>{t("missions.finding.reasonSaved")}</strong><pre className="mission-finding-body">{resolution.error ? t("missions.finding.bodyError") : resolution.text ?? "…"}</pre></> : null}
     {actionable && !saved ? <div className="mission-finding-form">
       <label htmlFor={`finding-reason-${finding.id}`}>{t("missions.finding.reason")}</label>
+      {/* 작성 안내와 크기 오류를 칸에 잇는다 — 낭독기는 이름만 읽어 무엇을 써야 하는지·왜 막혔는지 몰랐다(메시지 입력란과 같은 방식). */}
       <textarea id={`finding-reason-${finding.id}`} rows={3} value={reason} disabled={busy}
+        aria-invalid={tooLarge || undefined}
+        aria-describedby={`${tooLarge ? `finding-reason-error-${finding.id} ` : ""}finding-reason-help-${finding.id}`}
         onChange={event => setReason(event.target.value)} data-testid="finding-reason" />
-      <p className="muted">{t("missions.finding.reasonHelp")}</p>
-      {tooLarge ? <p role="alert">{t("missions.finding.tooLarge")}</p> : null}
+      <p id={`finding-reason-help-${finding.id}`} className="muted">{t("missions.finding.reasonHelp")}</p>
+      {tooLarge ? <p id={`finding-reason-error-${finding.id}`} role="alert">{t("missions.finding.tooLarge")}</p> : null}
       <button type="button" disabled={busy || !reason.trim() || tooLarge} onClick={() => void dismiss()} data-testid="finding-dismiss">
         {t("missions.finding.dismiss")}
       </button>

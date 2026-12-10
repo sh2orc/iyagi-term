@@ -303,3 +303,71 @@ describe("QueueDrawer workload names", () => {
     expect(html).toContain('disabled=""');
   });
 });
+
+describe("QueueDrawer workload details", () => {
+  const measured = <T,>(value: T) => ({ value, source: "sysinfo", quality: "measured" as const, reason: null });
+  const missing = (reason: string) => ({ value: null, source: "none", quality: "unavailable" as const, reason });
+  function usage(overrides: Partial<NonNullable<WorkloadSummary["usage"]>> = {}): NonNullable<WorkloadSummary["usage"]> {
+    return {
+      workload_id: "workload-1",
+      cpu_cores: measured(0.7),
+      resident_bytes: measured("505413632"),
+      accounted_bytes: missing("cgroup-style accounting is linux-only"),
+      committed_bytes: missing("commit accounting is windows job-only"),
+      read_bytes_per_sec: measured(0),
+      write_bytes_per_sec: measured(0),
+      network_rx_bytes_per_sec: measured(0),
+      network_tx_bytes_per_sec: measured(0),
+      process_count: measured(3),
+      coverage: "observed_tree",
+      ...overrides,
+    };
+  }
+  function drawerHtml(): string {
+    return renderToStaticMarkup(
+      <ControllerContext.Provider value={{} as SessionController}>
+        <QueueDrawer />
+      </ControllerContext.Provider>,
+    );
+  }
+
+  it("speaks the user's language instead of daemon field names, and hides metrics this platform never has", () => {
+    useWorkbenchStore.setState({
+      queueDrawerOpen: true,
+      queue: [{ workload_id: "queued-1", request_id: "r-1", priority: 2, effective_priority: 1, queued_at_ms: 0 }],
+      workloads: [workload({ usage: usage() }), workload({ workload_id: "queued-1", state: "QUEUED", session_id: null })],
+      panes: {},
+    });
+    const html = drawerHtml();
+    for (const raw of ["cpu_slots", ">observe<", "observed_tree", "commit", "priority 2", "sysinfo", "measured"]) {
+      expect(html, raw).not.toContain(raw);
+    }
+    expect(html).toContain("우선순위 보통");
+    expect(html).toContain("CPU 슬롯 1개");
+    expect(html).toContain('title="상한을 적용하지 않고 자원 사용을 관측합니다.">자원 적용: 관측만</span>');
+    expect(html).toContain('title="측정값">CPU 0.7');
+    expect(html).toContain('title="요청한 우선순위: 낮음 — 오래 기다리면 한 단계씩 올라갑니다"');
+    expect(html).toContain('title="시작한 프로세스와 그 자손을 따라가며 셉니다');
+    // macOS: cgroup 계상·커밋 메모리는 늘 비어 있다 — "—" 칸을 내지 않는다.
+    expect(html).not.toContain("cgroup 계상");
+    expect(html).not.toContain("커밋 메모리");
+    expect(html).not.toContain("일부만 집계");
+  });
+
+  it("shows platform metrics when they are measured and flags a partial count", () => {
+    useWorkbenchStore.setState({
+      queueDrawerOpen: true,
+      queue: [],
+      workloads: [workload({
+        enforcement: "require",
+        usage: usage({ accounted_bytes: measured("1073741824"), committed_bytes: measured("2147483648"), coverage: "partial" }),
+      })],
+      panes: {},
+    });
+    const html = drawerHtml();
+    expect(html).toContain("자원 적용: 필수");
+    expect(html).toContain("cgroup 계상 1");
+    expect(html).toContain("커밋 메모리 2");
+    expect(html).toContain('title="일부 프로세스를 관측하지 못했습니다 — 실제 사용량은 더 클 수 있습니다">일부만 집계</span>');
+  });
+});

@@ -12,6 +12,11 @@
 //! <data>/runtime/daemon.lock         singleton marker + process identity
 //! <data>/runtime/socket-dir          recorded fallback socket dir (Unix)
 //! <data>/runtime/gate-*.sock         per-launch gate endpoints (Unix)
+//! <data>/remote/                     remote access configuration (0700)
+//! <data>/remote/remote.json          remote listener and host name (0600)
+//! <data>/remote/endpoint.key         persistent iroh secret key (0600)
+//! <data>/remote/devices.json         paired device EndpointIds (0600)
+//! <data>/uploads/                    completed and in-progress host uploads (0700)
 //! ```
 //!
 //! Singleton lock — ADR: instead of an OS-exclusive byte-range lock (which
@@ -190,7 +195,7 @@ fn root_hash(root: &Path) -> String {
 
 impl Paths {
     /// Create the directory tree (idempotent) and tighten permissions where
-    /// the platform supports it (Unix: 0700 runtime, 0700 data/config).
+    /// the platform supports it (Unix: 0700 runtime, remote, uploads, data/config).
     pub fn init(root: impl Into<PathBuf>) -> std::io::Result<Paths> {
         let root = root.into();
         for sub in [
@@ -198,6 +203,8 @@ impl Paths {
             "data",
             "data/journals",
             "runtime",
+            "remote",
+            "uploads",
             // O1 mission assets (04 §1): workspaces and artifact bodies live
             // under daemon ownership, ids only — never user text.
             "data/missions",
@@ -208,7 +215,7 @@ impl Paths {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for sub in ["config", "data", "runtime"] {
+            for sub in ["config", "data", "runtime", "remote", "uploads"] {
                 let meta = fs::metadata(root.join(sub))?;
                 let mut perms = meta.permissions();
                 perms.set_mode(0o700);
@@ -233,6 +240,12 @@ impl Paths {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+    pub fn remote_dir(&self) -> PathBuf {
+        self.root.join("remote")
+    }
+    pub fn uploads_dir(&self) -> PathBuf {
+        self.root.join("uploads")
     }
     pub fn db(&self) -> PathBuf {
         self.root.join("data/iyagi.db")

@@ -13,7 +13,7 @@
  * - mutation은 mutateWithResync, 오류는 MissionErrorNotice. 낭독 영역 없음.
  */
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 import type { Binding } from "../../generated/Binding";
@@ -90,6 +90,7 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
     : null;
   const display = taskStatusDisplay(task.state, liveRunState);
   const model = primaryRun?.observed_model ?? primaryRun?.requested_model ?? primaryRun?.binding_snapshot?.model_id ?? null;
+  const titleRef = useRef<HTMLHeadingElement>(null);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [instructOpen, setInstructOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -132,7 +133,7 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
     <section className="mission-detail" data-testid="run-detail">
       <header className="mission-detail-header">
         <div className="mission-detail-title-row">
-          <h3 className="mission-detail-title">{task.title}</h3>
+          <h3 ref={titleRef} tabIndex={-1} className="mission-detail-title">{task.title}</h3>
           <span className={`mission-task-state-label state-${task.state}`}>{t(display.labelKey)}</span>
           {experimental ? (
             <span className="mission-experimental-badge" title={t("missions.experimentalRun.tooltip")} data-testid="detail-experimental-badge">
@@ -179,6 +180,7 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
         <RunExitAttestation mission={mission} run={primaryRun} />
         <CapabilityNotice task={task} run={primaryRun} onChangeModel={changeModel} onOpenSettings={openSettings} />
         <TaskActions
+          key={task.id}
           mission={mission}
           task={task}
           controls={controls}
@@ -186,6 +188,7 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
           onPickerOpenChange={setPickerOpen}
           onOpenLead={props.onOpenLead}
           onOpenSettings={openSettings}
+          onFocusTask={() => titleRef.current?.focus()}
         />
         {isDeterministicIntegration(task) ? (
           <p className="muted" data-testid="integration-instructions">
@@ -643,6 +646,7 @@ function TaskActions(props: {
   onPickerOpenChange: (open: boolean) => void;
   onOpenLead?: () => void;
   onOpenSettings: () => void;
+  onFocusTask: () => void;
 }): JSX.Element {
   const { t } = useI18n();
   const { controls } = props;
@@ -652,12 +656,22 @@ function TaskActions(props: {
   const controlPending = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<MissionUiError | null>(null);
-  const [confirmCancel, setConfirmCancel] = useState(false);
+  /** 확인창을 열 때 본 동작과 대상을 함께 보존한다. */
+  const [pendingCancel, setPendingCancel] = useState<{ guard: TaskActionGuard; labelKey: string } | null>(null);
+  const confirmId = useId();
+  const cancelTrigger = useRef<HTMLButtonElement>(null);
   const lastAction = useRef<"cancel" | "retry" | null>(null);
-  /** 취소 확인창을 열 때 본 전제 — 확인을 누른 뒤 보내는 요청도 이 화면 기준이어야 한다. */
-  const cancelGuard = useRef<TaskActionGuard | null>(null);
   const captureGuard = () => selectTaskActionGuard(useMissionStore.getState(), props.task);
   const dependentCount = useDependentCount(props.mission.id, props.task.id);
+
+  const dismissCancel = () => {
+    setPendingCancel(null);
+    if (cancelTrigger.current && !cancelTrigger.current.matches(":disabled")) {
+      cancelTrigger.current.focus();
+    } else {
+      props.onFocusTask();
+    }
+  };
 
   const control = async (action: "cancel" | "retry", guard: TaskActionGuard = captureGuard()) => {
     if (controlPending.current) return;
@@ -721,12 +735,16 @@ function TaskActions(props: {
       ) : null}
       {controls.cancel.visible ? (
         <button
+          ref={cancelTrigger}
           type="button"
           className="danger"
           disabled={busy}
+          aria-haspopup="dialog"
+          aria-expanded={pendingCancel !== null}
+          aria-controls={pendingCancel ? confirmId : undefined}
           onClick={() => {
-            cancelGuard.current = captureGuard();
-            setConfirmCancel(true);
+            if (pendingCancel) dismissCancel();
+            else setPendingCancel({ guard: captureGuard(), labelKey: controls.cancel.labelKey });
           }}
           data-testid="task-cancel"
         >
@@ -763,27 +781,40 @@ function TaskActions(props: {
           ) : null}
         </p>
       ))}
-      {confirmCancel ? (
-        <div className="mission-inline-confirm" role="alertdialog" aria-modal={false} data-testid="task-cancel-confirm">
-          <p>
+      {pendingCancel ? (
+        <div
+          id={confirmId}
+          className="mission-inline-confirm"
+          role="alertdialog"
+          aria-modal={false}
+          aria-label={`${t(pendingCancel.labelKey)} · ${props.task.title}`}
+          aria-describedby={props.task.required ? `${confirmId}-impact ${confirmId}-required` : `${confirmId}-impact`}
+          data-testid="task-cancel-confirm"
+          onKeyDown={(event) => {
+            if (event.key !== "Escape" || event.defaultPrevented) return;
+            event.preventDefault();
+            event.stopPropagation();
+            dismissCancel();
+          }}
+        >
+          <p id={`${confirmId}-impact`}>
             {dependentCount > 0
               ? t("missions.detail.actionCancelConfirm", { count: dependentCount })
               : t("missions.detail.actionCancelConfirmPlain")}
           </p>
-          {props.task.required ? <p>{t("missions.detail.requiredCancelled")}</p> : null}
+          {props.task.required ? <p id={`${confirmId}-required`}>{t("missions.detail.requiredCancelled")}</p> : null}
           <button
             type="button"
             className="danger"
             onClick={() => {
-              setConfirmCancel(false);
-              const guard = cancelGuard.current ?? captureGuard();
-              cancelGuard.current = null;
-              void control("cancel", guard);
+              setPendingCancel(null);
+              props.onFocusTask();
+              void control("cancel", pendingCancel.guard);
             }}
           >
             {t("missions.common.ok")}
           </button>
-          <button type="button" onClick={() => setConfirmCancel(false)}>
+          <button type="button" autoFocus onClick={dismissCancel}>
             {t("missions.common.cancel")}
           </button>
         </div>

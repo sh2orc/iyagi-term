@@ -166,7 +166,8 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
     }
     const envCheck = validateEnvEntries(draft.env);
     if (!envCheck.ok) {
-      setError(envCheck.issues.map((i) => i.message).join("\n"));
+      // 오류는 폼 아래에 모아 보이므로, 이름이 있는 행은 그 이름을 앞에 붙여 어느 변수의 문제인지 알린다.
+      setError(envCheck.issues.map((i) => (i.key ? `${i.key}: ${i.message}` : i.message)).join("\n"));
       return;
     }
     if (draft.cwd.trim()) {

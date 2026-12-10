@@ -207,6 +207,38 @@ describe("SessionController relief mirror", () => {
 });
 
 describe("SessionController manual relief", () => {
+  it.each(["paneRelief", "protectWorkload"] as const)(
+    "%s 보호 응답이 늦으면 다시 연결한 원래 세션에만 반영한다",
+    async (entryPoint) => {
+      let reply!: (value: SessionReliefResult) => void;
+      const response = new Promise<SessionReliefResult>((resolve) => {
+        reply = resolve;
+      });
+      const h = harness({ relief: () => response });
+      active = h.controller;
+      useWorkbenchStore.setState({ panes: { "leaf-1": pane() } });
+      useWorkbenchStore.getState().upsertWorkload(workload());
+
+      const pending = entryPoint === "paneRelief"
+        ? h.controller.paneRelief("leaf-1", "protect")
+        : h.controller.protectWorkload("w1");
+      expect(h.reliefCalls).toEqual([{ session_id: "s1", action: "protect" }]);
+
+      useWorkbenchStore.setState({
+        panes: {
+          "leaf-1": pane({ sessionId: "s2", workloadId: "w2" }),
+          "leaf-2": pane({ leafId: "leaf-2", viewId: "view-2" }),
+        },
+      });
+      reply({ relief: { kind: "NONE" }, protected: true });
+      await pending;
+
+      const panes = useWorkbenchStore.getState().panes;
+      expect(panes["leaf-1"].protected).toBe(false);
+      expect(panes["leaf-2"].protected).toBe(true);
+    },
+  );
+
   it("pane의 세션으로 session.relief를 부르고 응답을 곧바로 pane에 반영한다", async () => {
     const h = harness({
       relief: async () => ({

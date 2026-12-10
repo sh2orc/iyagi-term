@@ -155,6 +155,7 @@ export function buildPaneMenu(ctx: PaneMenuContext): ContextMenuEntry[] {
     item("find", "find", { shortcut: hint("search") }),
     // 시작·재생 중에 지우면 곧바로 재생 출력이 다시 채운다.
     item("clear", "clear", {
+      shortcut: hint("clear-terminal"),
       disabled: ctx.phase === "starting" || ctx.phase === "replaying",
       detail: t("terminal.contextMenu.clearDetail"),
     }),

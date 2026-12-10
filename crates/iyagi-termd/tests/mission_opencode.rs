@@ -363,6 +363,52 @@ fn sse_correlates_session_parent_and_parts_without_utf8_slicing_panics() {
     );
 }
 
+/// OpenCode retries a failed provider call on its own (`session.status`
+/// retry, once per attempt): each attempt is one activity line with its number
+/// only. The status message is provider text and never reaches the events.
+#[test]
+fn provider_retries_are_shown_by_attempt_without_provider_text() {
+    let retry = |attempt: u64| {
+        event(
+            "session.status",
+            json!({"sessionID":"ses_owned","status":{"type":"retry","attempt":attempt,
+                "message":"secret-key-value overloaded","next":1}}),
+        )
+    };
+    let mut foreign = retry(9);
+    foreign["properties"]["sessionID"] = json!("ses_other");
+    let events = vec![
+        connected(),
+        update(assistant("msg_final", None)),
+        part("prt_a", "Checking"),
+        retry(1),
+        foreign,
+        retry(2),
+        part("prt_b", "Done"),
+        update(assistant("msg_final", Some("stop"))),
+        idle(),
+    ];
+    let (_, _, _, out) = execute(events, saved());
+    let text: String = out
+        .iter()
+        .filter_map(|e| match e {
+            AdapterEvent::Activity { chunk, .. } => Some(chunk.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        text,
+        "Checking\n[provider error, retry 1]\n[provider error, retry 2]\nDone"
+    );
+    assert!(!format!("{out:?}").contains("secret-key-value"));
+    assert_eq!(
+        out.iter()
+            .filter(|e| matches!(e, AdapterEvent::Result { .. }))
+            .count(),
+        1
+    );
+}
+
 #[test]
 fn only_persisted_correlated_final_structured_evidence_can_succeed() {
     let sequence = || vec![connected(), update(saved()["info"].clone()), idle()];
@@ -573,6 +619,11 @@ fn provider_errors_are_normalized_and_raw_secrets_never_enter_events() {
     for (name, status, code) in [
         ("ProviderAuthError", 401, MissionErrorCode::AuthRequired),
         ("APIError", 429, MissionErrorCode::ProviderRateLimited),
+        // A rejected key or unknown model is not retried as a provider outage.
+        ("APIError", 401, MissionErrorCode::AuthRequired),
+        ("APIError", 403, MissionErrorCode::AuthRequired),
+        ("APIError", 404, MissionErrorCode::ModelUnavailable),
+        ("APIError", 500, MissionErrorCode::ProviderUnavailable),
         ("StructuredOutputError", 0, MissionErrorCode::ResultInvalid),
     ] {
         let (_, _, _, out) = execute(

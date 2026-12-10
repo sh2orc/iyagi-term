@@ -6,7 +6,7 @@
  * "이어서 열기"를 눌렀을 때만 기록된 cwd에서 새 실행을 만든다.
  */
 
-import { useEffect, useMemo, useReducer, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { AgentSessionRecord } from "../../generated/AgentSessionRecord";
 import type { DaemonClient } from "../daemon/client";
 import { getManagedRunDeps } from "../workloads/managedRunDeps";
@@ -104,8 +104,25 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
     return cwd ? state.records.filter((record) => record.cwd === cwd) : state.records;
   }, [state, cwd]);
 
+  // 제거한 행의 단추가 사라지면 초점이 body로 빠져 Esc가 대화상자에 닿지 않고 Tab은 뒤의 탭 막대로 샜다 —
+  // 다시 읽은 목록에서 같은 자리의 행(마지막이었으면 그 위, 다 지웠으면 닫기)으로 돌려놓는다.
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const forgottenAt = useRef<number | null>(null);
+  useEffect(() => {
+    const at = forgottenAt.current;
+    if (at === null || state.status === "loading") return;
+    forgottenAt.current = null;
+    const dialog = dialogRef.current;
+    if (!dialog || dialog.contains(document.activeElement)) return;
+    const rows = dialog.querySelectorAll(".agent-session-row");
+    const next = rows[Math.min(at, rows.length - 1)]?.querySelector<HTMLElement>(".agent-session-forget")
+      ?? dialog.querySelector<HTMLElement>(".agent-session-close");
+    next?.focus();
+  }, [state]);
+
   return (
     <div
+      ref={dialogRef}
       className="agent-sessions-dialog"
       onKeyDown={(e) => {
         if (e.key === "Escape") close();
@@ -126,16 +143,38 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
       ) : null}
       {records.length > 0 ? (
         <ul className="agent-session-list">
-          {records.map((record) => (
-            <AgentSessionRow key={record.id} record={record} now={now} actions={actions} />
+          {records.map((record, index) => (
+            <AgentSessionRow
+              key={record.id}
+              record={record}
+              now={now}
+              actions={actions}
+              onForget={() => {
+                forgottenAt.current = index;
+                void actions.forget(record);
+              }}
+            />
           ))}
         </ul>
       ) : null}
       {actionError ? <p className="muted" role="alert">{actionError}</p> : null}
       <div className="modal-actions">
+        {client && (
+          <button
+            type="button"
+            aria-disabled={state.status === "loading" || undefined}
+            onClick={() => {
+              if (state.status === "loading") return;
+              setActionError(null);
+              reload();
+            }}
+          >
+            {t("agentSessions.refresh")}
+          </button>
+        )}
         {/* 다른 대화상자(Modals.tsx)와 같은 초점 규칙: 닫기 버튼이 초점을
             받아 Escape가 바로 이 컨테이너의 핸들러까지 올라온다. */}
-        <button type="button" autoFocus onClick={close}>
+        <button type="button" className="agent-session-close" autoFocus onClick={close}>
           {t("agentSessions.close")}
         </button>
       </div>
@@ -147,9 +186,10 @@ function AgentSessionRow(props: {
   record: AgentSessionRecord;
   now: number;
   actions: ReturnType<typeof agentSessionActions>;
+  onForget: () => void;
 }): JSX.Element {
   const { t } = useI18n();
-  const { record, now, actions } = props;
+  const { record, now, actions, onForget } = props;
   const homeDir = useWorkbenchStore((s) => s.homeDir);
   const label = sessionDisplayLabel(record.title, record.agent_session_id);
   // 재개 인자를 만들 수 있을 때만 누를 수 있다 — 에이전트 종류와 세션 id의
@@ -201,8 +241,9 @@ function AgentSessionRow(props: {
         )}
         <button
           type="button"
+          className="agent-session-forget"
           aria-label={t("agentSessions.forgetAria", { label })}
-          onClick={() => void actions.forget(record)}
+          onClick={onForget}
         >
           {t("agentSessions.forget")}
         </button>

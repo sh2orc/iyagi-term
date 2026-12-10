@@ -17,6 +17,7 @@ import {
   rememberWorkloadRecovery,
   rememberWorkloadTitle,
   rememberedWorkload,
+  pruneWorkloadMemory,
   saveWorkloadMemory,
   scheduleWorkloadMemorySave,
   type RememberedWorkload,
@@ -278,5 +279,23 @@ describe("spinner frames are one title", () => {
   it("첫 글자만 다른 글자 제목은 다른 제목이다", () => {
     const first = rememberWorkloadTitle({}, "w-1", "alpha");
     expect(rememberWorkloadTitle(first, "w-1", "gamma")).not.toBe(first);
+  });
+});
+
+
+describe("remote workload memory keys", () => {
+  it("uses host prefixes for titles, agents, recovery and pruning without changing local keys", () => {
+    let memory = rememberWorkloadTitle({}, "same", "local title");
+    memory = rememberWorkloadTitle(memory, "same", "remote title", "host-a");
+    expect(Object.keys(memory).sort()).toEqual(["host-a:same", "same"]);
+    expect(rememberedWorkload(memory, "same")?.title).toBe("local title");
+    expect(rememberedWorkload(memory, "same", "host-a")?.title).toBe("remote title");
+    memory = rememberWorkloadAgents(memory, [{ workload_id: "same", hostId: "host-a", agent: { agent: "codex" } } as never]);
+    expect(rememberedWorkload(memory, "same", "host-a")?.agent).toBe("codex");
+    memory = rememberWorkloadRecovery(memory, "same", "replacement", "host-a");
+    expect(rememberedWorkload(memory, "same", "host-a")?.recoveredBy).toBe("host-a:replacement");
+    const pruned = pruneWorkloadMemory(memory, [{ workload_id: "same", hostId: "host-a" } as never], {});
+    expect(rememberedWorkload(pruned, "same", "host-a")).not.toBeNull();
+    expect(rememberedWorkload(pruned, "same")).toBeNull();
   });
 });

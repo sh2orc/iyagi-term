@@ -12,11 +12,12 @@
 
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import type { PaneMeta } from "../../store/workbenchStore";
-import { isShellExitTitle, rememberedWorkload, type WorkloadMemory } from "../../store/workloadMemory";
+import { isShellExitTitle, rememberedWorkload, workloadHostId, type WorkloadMemory } from "../../store/workloadMemory";
+import { persistedTitle } from "../terminal/osc";
 import { terminalDisplayTitle } from "../terminal/shellEnvironment";
 
 export function workloadListTitle(
-  workload: Pick<WorkloadSummary, "workload_id" | "session_id" | "title">,
+  workload: Pick<WorkloadSummary, "workload_id" | "session_id" | "title"> & { hostId?: string },
   panes: Record<string, PaneMeta>,
   memory: WorkloadMemory,
 ): string {
@@ -26,11 +27,14 @@ export function workloadListTitle(
     const sameWorkload =
       pane.workloadId === workload.workload_id || (sessionId !== null && pane.sessionId === sessionId);
     if (sameWorkload && pane.terminalTitle && !isShellExitTitle(pane.terminalTitle)) {
-      return terminalDisplayTitle(pane.terminalTitle);
+      // 작업 중 에이전트가 프레임마다 바꾸는 맨 앞 스피너는 뗀다 — 목록 행이 프레임마다 다시 그려지지 않고,
+      // 다시 켠 뒤의 기억한 이름(같은 규칙으로 저장된다)과 같다. 고정 접두사(✳)는 남는다.
+      return terminalDisplayTitle(persistedTitle(pane.terminalTitle));
     }
   }
-  const remembered = rememberedWorkload(memory, workload.workload_id)?.title;
-  return terminalDisplayTitle(remembered ?? workload.title);
+  const remembered = rememberedWorkload(memory, workload.workload_id, workloadHostId(workload))?.title;
+  // 이번 실행 중에 기억한 제목은 닫던 순간의 스피너 프레임을 달고 있다 — 멈춘 스피너는 작업 중처럼 보인다.
+  return terminalDisplayTitle(persistedTitle(remembered ?? workload.title));
 }
 
 /**
@@ -39,8 +43,8 @@ export function workloadListTitle(
  * 기억한 값을 쓴다. 에이전트를 실행한 적이 없으면 null.
  */
 export function workloadListAgent(
-  workload: Pick<WorkloadSummary, "workload_id" | "agent">,
+  workload: Pick<WorkloadSummary, "workload_id" | "agent"> & { hostId?: string },
   memory: WorkloadMemory,
 ): string | null {
-  return rememberedWorkload(memory, workload.workload_id)?.agent ?? workload.agent?.agent ?? null;
+  return rememberedWorkload(memory, workload.workload_id, workloadHostId(workload))?.agent ?? workload.agent?.agent ?? null;
 }

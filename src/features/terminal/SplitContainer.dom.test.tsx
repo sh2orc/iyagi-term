@@ -4,6 +4,7 @@ import { expect, it, vi } from "vitest";
 import * as i18n from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { SplitContainer } from "./SplitContainer";
+import { clearTerminalActivity, recordSessionOutput, useTerminalActivity } from "./activity";
 import { makeLeaf, type SplitAxis, type SplitNode } from "./splitTree";
 
 vi.mock("./TerminalPane", () => ({ TerminalPane: () => null }));
@@ -94,6 +95,42 @@ it.each([
     expect(document.activeElement).toBe(divider);
   } finally {
     act(() => root.unmount());
+    host.remove();
+    useWorkbenchStore.setState({ tabs, activeTabId });
+    vi.unstubAllGlobals();
+  }
+});
+
+
+it("보이는 탭과 다른 탭의 출력을 구분하고, 탭을 내리면 미확인 추적을 다시 시작한다", () => {
+  const { tabs, activeTabId } = useWorkbenchStore.getState();
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  act(() => {
+    clearTerminalActivity("sa");
+    clearTerminalActivity("sb");
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab", title: "work", root: makeLeaf("a", "va", "sa") }],
+      activeTabId: "tab",
+    });
+    root.render(<SplitContainer tabId="tab" />);
+  });
+  try {
+    act(() => recordSessionOutput("sa"));
+    expect(useTerminalActivity.getState().unread.has("sa")).toBe(false);
+    act(() => recordSessionOutput("sb"));
+    expect(useTerminalActivity.getState().unread.has("sb")).toBe(true);
+
+    act(() => root.unmount());
+    act(() => recordSessionOutput("sa"));
+    expect(useTerminalActivity.getState().unread.has("sa")).toBe(true);
+  } finally {
+    act(() => {
+      root.unmount();
+      clearTerminalActivity("sa");
+      clearTerminalActivity("sb");
+    });
     host.remove();
     useWorkbenchStore.setState({ tabs, activeTabId });
     vi.unstubAllGlobals();

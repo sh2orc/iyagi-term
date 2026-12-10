@@ -68,7 +68,9 @@ function bundlerTriple() {
 }
 
 const exeSuffix = triple.includes("windows") ? ".exe" : "";
-const source = join(repoRoot, "target", profile, `iyagi-termd${exeSuffix}`);
+// Cargo resolves a relative CARGO_TARGET_DIR from the build's working directory.
+const targetDir = process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : join(repoRoot, "target");
+const source = join(targetDir, profile, `iyagi-termd${exeSuffix}`);
 const outDir = join(repoRoot, "src-tauri", "binaries");
 
 // Names to stage: the cargo-target triple plus, on Windows, the bundler's

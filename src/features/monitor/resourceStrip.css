@@ -1,0 +1,25 @@
+/*
+ * 좁은 창의 아래 표시줄(workbench.css의 .resource-strip에 보탠다). 넘치는 항목을 글자 가운데서 자르던 것을
+ * ("NET ↓ 1.3"), 항목을 통째로 다음 줄로 보내 감춘다 — 한 줄 높이로 묶어 둔 둘째 줄은 보이지 않는다.
+ * 항목 순서(CPU·RAM·Disk·NET)가 남길 순서이고, 행동이 필요한 디스크 경고는 맨 앞으로 옮겨 사라지지 않게
+ * 한다. 사라진 항목은 표시줄을 눌러 여는 그래프에 그대로 있다.
+ */
+.resource-strip .strip-metrics {
+  flex-wrap: wrap;
+  align-content: flex-start;
+  /* 줄 높이 = 상자 높이라 첫 줄만 보인다. 2em(24px)은 글꼴 제 줄 높이(맥 15px, 한글 대체 글꼴은 1.45em까지)보다
+     넉넉해 글자 위아래가 잘리지 않고, 고정값이라 대체 글꼴이 줄을 키우지도 못한다. 표시줄 안쪽(27px) 안이다. */
+  line-height: 2em;
+  height: 2em;
+}
+
+.resource-strip .strip-segment-critical {
+  order: -1;
+}
+
+/* 압력이 보통이면 그 문구("· 압력 보통" — 영어는 130px)부터 뺀다. 높음·위험은 남는다. */
+@media (max-width: 1200px) {
+  .resource-strip .strip-segment-quiet .strip-extra {
+    display: none;
+  }
+}

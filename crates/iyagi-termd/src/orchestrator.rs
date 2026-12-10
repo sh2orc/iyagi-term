@@ -976,34 +976,52 @@ fn start_managed_admitted(
     let cancelled_during_start = state
         .workload_entry(workload_id)
         .is_some_and(|e| e.lock().unwrap_or_else(|p| p.into_inner()).cancel_requested);
+    #[cfg(debug_assertions)]
+    cancel_after_check_for_test(&state, workload_id);
     if !cancelled_during_start {
         if let Err(e) = state.storage.mark_running(workload_id) {
-            fail_workload(
+            let cancel_raced = state.workload_entry(workload_id).is_some_and(|entry| {
+                entry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .cancel_requested
+            });
+            if !cancel_raced {
+                fail_workload(
+                    state,
+                    workload_id,
+                    ErrorCode::DaemonUnavailable,
+                    "running commit failed",
+                );
+                cleanup_pty(state, workload_id, &pty);
+                release_reservation(state, workload_id);
+                return Err(storage_error(e));
+            }
+        } else {
+            set_entry_state(state, workload_id, WorkloadState::Running);
+            // 관리 실행은 트리 감시 대상이 아니므로 명령 서명으로 에이전트를
+            // 미리 찍는다(Running 브로드캐스트에 함께 실린다).
+            #[cfg(unix)]
+            let agent_pid = child_pid;
+            #[cfg(windows)]
+            let agent_pid = 0; // Windows 헬퍼는 목표 pid를 보고하지 않는다.
+            crate::agent_watch::stamp_command_agent(
                 state,
                 workload_id,
-                ErrorCode::DaemonUnavailable,
-                "running commit failed",
+                &descriptor.program,
+                &descriptor.argv,
+                agent_pid,
             );
-            cleanup_pty(state, workload_id, &pty);
-            release_reservation(state, workload_id);
-            return Err(storage_error(e));
+            state.workload_state_changed(workload_id);
         }
-        set_entry_state(state, workload_id, WorkloadState::Running);
-        // 관리 실행은 트리 감시 대상이 아니므로 명령 서명으로 에이전트를
-        // 미리 찍는다(Running 브로드캐스트에 함께 실린다).
-        #[cfg(unix)]
-        let agent_pid = child_pid;
-        #[cfg(windows)]
-        let agent_pid = 0; // Windows 헬퍼는 목표 pid를 보고하지 않는다.
-        crate::agent_watch::stamp_command_agent(
-            state,
-            workload_id,
-            &descriptor.program,
-            &descriptor.argv,
-            agent_pid,
-        );
-        state.workload_state_changed(workload_id);
     }
+    let cancelled_during_start = cancelled_during_start
+        || state.workload_entry(workload_id).is_some_and(|entry| {
+            entry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .cancel_requested
+        });
 
     state.touch_activity();
 
@@ -1012,6 +1030,26 @@ fn start_managed_admitted(
         return Ok(WorkloadState::Stopping);
     }
     Ok(WorkloadState::Running)
+}
+
+#[cfg(debug_assertions)]
+fn cancel_after_check_for_test(state: &Arc<DaemonState>, workload_id: &WorkloadId) {
+    let marked = state.workload_entry(workload_id).is_some_and(|entry| {
+        entry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .descriptor
+            .as_ref()
+            .is_some_and(|descriptor| {
+                descriptor
+                    .argv
+                    .iter()
+                    .any(|arg| arg == "--cancel-after-check")
+            })
+    });
+    if marked {
+        let _ = cancel_workload(Arc::clone(state), workload_id);
+    }
 }
 
 /// Descriptor the platform sees: `observe` enforcement never applies OS hard

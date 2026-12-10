@@ -74,7 +74,8 @@
   border-radius: 6px;
   line-height: 1.4;
 }
-.settings-panel .mission-settings input:focus-visible,
+/* 체크박스는 앱 공통 초점(2px 띄움, workbench.css)을 따른다 — 새 작업 대화상자의 같은 동의 상자와 같게. */
+.settings-panel .mission-settings input:not([type="checkbox"]):focus-visible,
 .settings-panel .mission-settings select:focus-visible,
 .settings-panel .mission-settings textarea:focus-visible {
   border-color: var(--accent);
@@ -107,6 +108,8 @@
 .settings-results h2 { margin: 0 0 6px; font-size: 12px; color: var(--fg-muted); font-weight: 600; }
 .settings-results ul { list-style: none; margin: 0; padding: 0; }
 .settings-results button { gap: 2px; }
+/* 화살표로 고른 결과 — Enter가 여는 것. 그룹 목록의 선택과 같은 모양. */
+.settings-results li[aria-selected="true"] > button { background: var(--bg-elevated); border-color: var(--accent); }
 .settings-results small { color: var(--fg-muted); }
 
 .settings-nav-footer { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 10px; }
@@ -183,7 +186,8 @@
 .setting-error { margin: 8px 0 0; color: var(--danger); }
 
 /* 스크롤백 메모리 어림 — 컨트롤 아래 작은 안내(2만 줄 초과는 경고색). */
-.setting-scrollback { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.setting-scrollback,
+.setting-font-family { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 4px; }
 .setting-hint { color: var(--fg-muted); font-size: 12px; max-width: 36ch; text-align: right; }
 .setting-hint-warn { color: var(--warn, #d9a441); }
 
@@ -270,6 +274,11 @@
   align-items: center;
   font-size: 12px;
   flex-wrap: wrap;
+}
+
+.shortcut-override-list li .setting-error {
+  grid-column: 1 / -1;
+  margin: 0;
 }
 
 .shortcut-override-binding {

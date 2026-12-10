@@ -115,4 +115,27 @@ describe("newTerminal on empty workbench (첫 실행)", () => {
     expect(Object.keys(state.panes)).toHaveLength(2);
     expect(state.tabs[0].kind === "terminal" ? state.tabs[0].root?.kind : null).toBe("split");
   });
+
+  it.each([
+    [{ width: 1000, height: 700 }, 2, "row"],
+    // 좌우로는 좁고 위아래로는 넉넉하다 — 예전에는 "분할할 공간이 부족합니다"만 뜨고 아무것도 열리지 않았다.
+    [{ width: 400, height: 700 }, 2, "column"],
+    [{ width: 400, height: 200 }, 1, null],
+  ] as const)("좌우로 나눌 공간이 없으면 위아래로 연다 (%o)", (size, panes, axis) => {
+    useWorkbenchStore.setState({ tabs: [], activeTabId: null, focusedLeafId: null, panes: {} });
+    const controller = new SessionController({
+      client: stubClient,
+      registry: new TerminalRegistry({ createTerminal: () => fakeTerminal(), createDom: fakeDom }),
+      platform: "windows",
+    });
+    controller.newTerminal();
+    const first = useWorkbenchStore.getState();
+    (controller as unknown as { paneSizes: Map<string, typeof size> }).paneSizes.set(first.panes[first.focusedLeafId!].viewId, size);
+    controller.newTerminal();
+
+    const state = useWorkbenchStore.getState();
+    expect(Object.keys(state.panes)).toHaveLength(panes);
+    const root = state.tabs[0].kind === "terminal" ? state.tabs[0].root : null;
+    expect(root?.kind === "split" ? root.axis : null).toBe(axis);
+  });
 });

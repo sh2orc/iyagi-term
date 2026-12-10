@@ -55,7 +55,11 @@ pub struct CapturedCandidate {
 /// `allowed` entries are exact files or `dir/` prefixes.
 pub fn path_allowed(path: &str, allowed: &[String]) -> bool {
     let normalized = path.replace('\\', "/");
-    if normalized.starts_with('/') || normalized.contains("..") || normalized.contains('\0') {
+    // A whole `..` segment, not a substring: `app/[...slug]/page.tsx` is a valid name.
+    if normalized.starts_with('/')
+        || normalized.split('/').any(|segment| segment == "..")
+        || normalized.contains('\0')
+    {
         return false;
     }
     if normalized == ".git" || normalized.starts_with(".git/") {
@@ -225,6 +229,40 @@ mod tests {
         assert!(!path_allowed("src/ui/a.ts", &allowed));
         assert!(!path_allowed("../outside", &allowed));
         assert!(!path_allowed(".git/config", &allowed));
+    }
+
+    /// Dots inside a name (catch-all routes like `[...slug]`) are a valid file
+    /// name; only a whole `..` segment climbs out of the scope.
+    #[test]
+    fn path_scoping_allows_dots_in_names_but_not_parent_segments() {
+        let allowed = vec!["app/".to_string()];
+        assert!(path_allowed("app/docs/[...slug]/page.tsx", &allowed));
+        assert!(path_allowed("app/[[...rest]]/page.tsx", &allowed));
+        assert!(path_allowed("app/notes..md", &allowed));
+        assert!(!path_allowed("app/../outside", &allowed));
+        assert!(!path_allowed("app\\..\\outside", &allowed));
+        assert!(!path_allowed("app/docs/..", &allowed));
+        assert!(!path_allowed("..", &["../".to_string()]));
+    }
+
+    #[test]
+    fn capture_accepts_a_catch_all_route_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = repo_with_base(dir.path());
+        git::run_git_for_test(dir.path(), &["checkout", "--detach", "-q"]);
+        let route = dir.path().join("app/docs/[...slug]");
+        std::fs::create_dir_all(&route).unwrap();
+        std::fs::write(route.join("page.tsx"), "export {};\n").unwrap();
+        let candidate = capture(
+            dir.path(),
+            &Id::generate(),
+            vec![Id::generate()],
+            &["app/".to_string()],
+            &base,
+        )
+        .unwrap();
+        let paths: Vec<_> = candidate.manifest.entries.iter().map(|e| &e.path).collect();
+        assert_eq!(paths, ["app/docs/[...slug]/page.tsx"]);
     }
 
     #[test]

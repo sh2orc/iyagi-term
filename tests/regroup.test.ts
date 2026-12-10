@@ -426,3 +426,26 @@ describe("이름 — 프로젝트 이름, 겹치면 -2, -3…", () => {
     ]);
   });
 });
+
+describe("Windows 경로 — 대소문자·구분자만 다른 cwd는 한 프로젝트", () => {
+  it("groups C:\\Repo, c:\\repo\\ and C:/repo together, named from the first pane, but keeps POSIX case", () => {
+    const tabs: TabState[] = [
+      { kind: "terminal", id: "t1", title: "탭 1", root: rowOf(["a"]) },
+      { kind: "terminal", id: "t2", title: "탭 2", root: rowOf(["b", "c"]) },
+      { kind: "terminal", id: "t3", title: "탭 3", root: rowOf(["d", "e"]) },
+    ];
+    const panes = {
+      a: pane("a", { cwd: "C:\\Work\\Repo" }),
+      b: pane("b", { cwd: "c:\\work\\repo\\" }),
+      c: pane("c", { cwd: "C:/Work/Repo" }),
+      d: pane("d", { cwd: "/srv/App" }),
+      e: pane("e", { cwd: "/srv/app" }),
+    };
+    const plan = planRegroup({ tabs, panes, activeTabId: "t1", focusedLeafId: null }, opts);
+    expect(plan.groups.map((g) => [g.title, g.leafIds])).toEqual([
+      ["Repo", ["a", "b", "c"]],
+      ["App", ["d"]],
+      ["app", ["e"]],
+    ]);
+  });
+});

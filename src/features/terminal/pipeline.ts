@@ -131,6 +131,8 @@ export type PipelineMode = "detached" | "replay" | "live" | "exited";
 
 /** attach 선택지. */
 export interface AttachOptions {
+  /** Mobile panes can observe first and explicitly take control later. */
+  access?: "writer" | "reader";
   /**
    * 재생 바이트 예산(`AttachParams.max_replay_bytes`). 보존된 저널이 이보다 크면
    * 데몬이 뒤쪽 세그먼트만 재생한다 — 앞부분은 잘린 헤드처럼 다뤄 live 전환 때
@@ -273,6 +275,8 @@ export class SessionPipeline {
    * 못하므로(xterm 계약), 다 파싱되기 전에 초기화하면 이전 epoch의 낡은 바이트가
    * 스냅샷·재생이 그린 화면 위에 다시 찍혀 같은 내용이 두 번 보인다. */
   private inflightWrites = 0;
+  /** xterm에 넘겨 아직 파싱이 끝나지 않은 live 출력 쓰기(재생 기록은 세지 않는다). */
+  private liveWrites = 0;
   private writeDrainWaiters: Array<() => void> = [];
   /** 이번 attach가 잘린 헤드부터 재생 중이다 — live 전환 때 크기를 흔든다. */
   private replayTrimmed = false;
@@ -407,6 +411,14 @@ export class SessionPipeline {
 
   get currentMode(): PipelineMode {
     return this.mode;
+  }
+
+  /**
+   * xterm이 지금 파싱하는 바이트가 live 출력이다 — 쓰기는 한 번에 한 묶음이고 묶음은 재생/live 경계를
+   * 넘지 않는다. 벨·알림 시퀀스(terminalAttention.ts)가 재접속 재생에서 다시 울리지 않게 한다.
+   */
+  get parsingLiveOutput(): boolean {
+    return this.mode === "live" && this.liveWrites > 0;
   }
 
   get currentEpoch(): string | null {
@@ -545,7 +557,7 @@ export class SessionPipeline {
           .sessionAttach({
             session_id: this.sessionId,
             view_id: this.viewId,
-            access: "writer",
+            access: options.access ?? "writer",
             ...(resume ? { resume_from_seq: String(resume.seq + 1) } : {}),
             ...(maxReplay ? { max_replay_bytes: String(maxReplay) } : {}),
           })
@@ -1072,7 +1084,8 @@ export class SessionPipeline {
         }
       }
       this.applying = true;
-      if (this.callbacks.onOutputText && this.mode === "live" && record.seq > this.replayTargetSeq) {
+      const live = this.mode === "live" && record.seq > this.replayTargetSeq;
+      if (this.callbacks.onOutputText && live) {
         try {
           this.callbacks.onOutputText(this.decoder.decode(bytes, { stream: true }));
         } catch {
@@ -1082,8 +1095,10 @@ export class SessionPipeline {
       const generation = this.generation;
       zoomPreviewFor(this.terminal)?.outputPending();
       this.inflightWrites += 1;
+      if (live) this.liveWrites += 1;
       this.terminal.write(bytes, () => {
         this.inflightWrites -= 1;
+        if (live) this.liveWrites -= 1;
         this.notifyWriteDrained();
         // xterm.reset()은 대기 중인 write 콜백을 취소하지 않는다 — 재접속 뒤
         // 도착한 이전 epoch의 완료가 새 epoch의 순서·ACK를 깨지 않게 한다.

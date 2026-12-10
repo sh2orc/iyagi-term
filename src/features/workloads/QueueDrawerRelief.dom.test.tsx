@@ -132,6 +132,157 @@ it.each([true, false])("opens the completed handoff from the queue (existing tab
   else expect(controller.attachSessionAt).toHaveBeenCalledWith("target", "work", expect.objectContaining({ kind: "new-tab" }));
 });
 
+it("작업 종료는 한 번 더 눌러야 보내고, 잠시 두면 원래대로 돌아간다", async () => {
+  // 예전에는 "일시정지" 옆 "작업 종료 후 닫기"를 한 번 누르면 실행 중인 터미널이 바로 끝났다.
+  vi.useFakeTimers();
+  try {
+    const controller = controllerFor(client!);
+    controller.cancelWorkload = vi.fn(async () => {});
+    useWorkbenchStore.setState({ workloads: [{
+      workload_id: "build", session_id: "session", title: "build project", cwd: "/work", program: "make",
+      mode: "managed", state: "RUNNING", priority: 1, cpu_slots: 1,
+      reservation_bytes: "0", enforcement: "observe", root_exited: false, cancel_requested: false,
+      connection: "attached", relief: { kind: "NONE" }, guard: { kind: "NONE" }, protected: false,
+    }] });
+    render(controller);
+    const terminate = () => [...container!.querySelectorAll(".workload-actions button")].at(-1) as HTMLButtonElement;
+    expect(terminate().textContent).toBe(t("queue.terminate"));
+
+    await act(async () => { terminate().click(); });
+    expect(controller.cancelWorkload).not.toHaveBeenCalled();
+    expect(terminate().textContent).toBe(t("queue.terminateConfirm"));
+
+    act(() => { vi.advanceTimersByTime(4_000); });
+    expect(terminate().textContent).toBe(t("queue.terminate"));
+
+    await act(async () => { terminate().click(); });
+    await act(async () => { terminate().click(); });
+    expect(controller.cancelWorkload).toHaveBeenCalledTimes(1);
+    expect(controller.cancelWorkload).toHaveBeenCalledWith("build");
+    expect(terminate().textContent).toBe(t("queue.terminate"));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("모두 연결은 일부가 열리지 않아도 성공·실패 수를 알린다", async () => {
+  const controller = controllerFor(client!);
+  controller.attachWorkloadTerminal = vi.fn(async (workloadId: string) => workloadId === "w-live");
+  controller.toast = vi.fn();
+  useWorkbenchStore.setState({ workloads: ["w-live", "w-missing"].map((workload_id) => ({
+    workload_id,
+    session_id: `session-${workload_id}`,
+    title: workload_id,
+    cwd: "/work",
+    program: "zsh",
+    mode: "shell",
+    state: "RUNNING",
+    priority: 1,
+    cpu_slots: 1,
+    reservation_bytes: "0",
+    enforcement: "observe",
+    root_exited: false,
+    cancel_requested: false,
+    connection: "detached",
+    relief: { kind: "NONE" },
+    guard: { kind: "NONE" },
+    protected: false,
+  })) });
+  render(controller);
+  const attachAll = [...container!.querySelectorAll("button")].find((button) => button.textContent === t("queue.attachAll", { n: 2 }));
+  expect(attachAll).toBeDefined();
+  await act(async () => { attachAll!.click(); });
+
+  expect(controller.attachWorkloadTerminal).toHaveBeenCalledTimes(2);
+  expect(controller.toast).toHaveBeenCalledWith(t("queue.attachAll.partial", { n: 1, failed: 1 }));
+});
+
+it("모두 연결이 진행 중이면 다시 눌러 중복 실행하지 않는다", async () => {
+  const controller = controllerFor(client!);
+  let release!: (connected: boolean) => void;
+  controller.attachWorkloadTerminal = vi.fn(() => new Promise<boolean>((resolve) => { release = resolve; }));
+  controller.toast = vi.fn();
+  useWorkbenchStore.setState({ workloads: [{
+    workload_id: "w-live",
+    session_id: "session-live",
+    title: "live",
+    cwd: "/work",
+    program: "zsh",
+    mode: "shell",
+    state: "RUNNING",
+    priority: 1,
+    cpu_slots: 1,
+    reservation_bytes: "0",
+    enforcement: "observe",
+    root_exited: false,
+    cancel_requested: false,
+    connection: "detached",
+    relief: { kind: "NONE" },
+    guard: { kind: "NONE" },
+    protected: false,
+  }] });
+  render(controller);
+  const attachAll = [...container!.querySelectorAll("button")].find((button) => button.textContent === t("queue.attachAll", { n: 1 }))!;
+  await act(async () => { attachAll.click(); });
+  expect(attachAll.disabled).toBe(true);
+  await act(async () => { attachAll.click(); });
+  expect(controller.attachWorkloadTerminal).toHaveBeenCalledTimes(1);
+
+  await act(async () => { release(true); });
+  expect(controller.attachWorkloadTerminal).toHaveBeenCalledTimes(1);
+  expect(attachAll.disabled).toBe(false);
+  expect(controller.toast).toHaveBeenCalledWith(t("queue.attachAll.done", { n: 1, failed: 0 }));
+});
+
+it("모두 연결은 진행 중인 attach를 제한하면서 전체 대상과 실패를 보존한다", async () => {
+  const controller = controllerFor(client!);
+  let active = 0;
+  let maximum = 0;
+  const pending = new Map<string, (connected: boolean) => void>();
+  controller.attachWorkloadTerminal = vi.fn((workloadId: string) => {
+    active += 1;
+    maximum = Math.max(maximum, active);
+    return new Promise<boolean>((resolve, reject) => {
+      pending.set(workloadId, (connected) => {
+        active -= 1;
+        if (connected) resolve(true);
+        else reject(new Error("attach failed"));
+      });
+    });
+  });
+  controller.toast = vi.fn();
+  useWorkbenchStore.setState({ workloads: Array.from({ length: 8 }, (_, index) => ({
+    workload_id: `w-${index}`,
+    session_id: `session-${index}`,
+    title: `terminal-${index}`,
+    cwd: "/work",
+    program: "zsh",
+    mode: "shell",
+    state: "RUNNING",
+    priority: 1,
+    cpu_slots: 1,
+    reservation_bytes: "0",
+    enforcement: "observe",
+    root_exited: false,
+    cancel_requested: false,
+    connection: "detached",
+    relief: { kind: "NONE" },
+    guard: { kind: "NONE" },
+    protected: false,
+  })) });
+  render(controller);
+  const attachAll = [...container!.querySelectorAll("button")].find((button) => button.textContent === t("queue.attachAll", { n: 8 }))!;
+  await act(async () => { attachAll.click(); });
+  expect(maximum).toBe(3);
+
+  for (let index = 0; index < 8; index += 1) {
+    await act(async () => { pending.get(`w-${index}`)?.(index !== 4); });
+  }
+  expect(controller.attachWorkloadTerminal).toHaveBeenCalledTimes(8);
+  expect(maximum).toBe(3);
+  expect(controller.toast).toHaveBeenCalledWith(t("queue.attachAll.partial", { n: 7, failed: 1 }));
+});
+
 describe("QueueDrawer auto-yield toggle", () => {
   it("끄면 relief.set_policy를 보내고 데몬이 돌려준 값을 반영한다", async () => {
     const setPolicy = vi.spyOn(client as MockDaemonClient, "reliefSetPolicy");

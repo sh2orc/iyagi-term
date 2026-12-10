@@ -236,6 +236,18 @@ fn apply_utf8_ctype_default(cmd: &mut CommandBuilder, env_overrides: &BTreeMap<S
 }
 
 /// A session-owned PTY: master + once-acquired writer + first child handle.
+/// [`PtyHandle::input_side`]: who reads the terminal's input right now.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputSide {
+    pub foreground_group: u32,
+    /// Line-buffered input (a shell running a command, `read`); full-screen
+    /// and prompt UIs (AI CLIs, line editors) switch it off.
+    pub canonical: bool,
+    /// Input bytes written to the terminal that no program has read yet.
+    pub pending: usize,
+}
+
 pub struct PtyHandle {
     /// `None` after [`PtyHandle::close`]: the master is the pty's lifetime
     /// owner. On Windows taking+dropping it runs `ClosePseudoConsole`, which
@@ -487,6 +499,10 @@ impl PtyHandle {
         for arg in argv.iter().skip(1) {
             cmd.arg(arg);
         }
+        // An inherited size can mask this PTY's actual dimensions in child
+        // programs, even after resize. Explicit launch overrides still apply below.
+        cmd.env_remove("COLUMNS");
+        cmd.env_remove("LINES");
         // Advertise our xterm renderer, independent of the daemon's parent
         // terminal (GUI launches may have no TERM, agents may pass TERM=dumb).
         // Color policy from an IDE/agent belongs to its captured output, not
@@ -759,6 +775,44 @@ impl PtyHandle {
     /// Pid of the first child, if the platform reports one.
     pub fn pid(&self) -> Option<u32> {
         self.pid
+    }
+
+    /// Who takes the terminal's input right now, for a writer that must not
+    /// type into the wrong program: the foreground process group, whether
+    /// input is line-buffered (canonical) and how many input bytes nobody has
+    /// read yet. `None` when the pty is closed or the kernel would not say.
+    #[cfg(unix)]
+    pub fn input_side(&self) -> Option<InputSide> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let (foreground_group, slave) = {
+            let master = self.master.lock().unwrap_or_else(|p| p.into_inner());
+            let master = master.as_ref()?;
+            (master.process_group_leader()?, master.tty_name()?)
+        };
+        let foreground_group = u32::try_from(foreground_group).ok()?;
+        // The line mode and unread input are the slave side's: open it only to
+        // look, never as a controlling tty, and close it right away.
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+            .open(slave)
+            .ok()?;
+        // SAFETY: tcgetattr fills the zeroed struct from an open tty fd.
+        let mut mode: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut mode) } != 0 {
+            return None;
+        }
+        let mut pending: libc::c_int = 0;
+        // SAFETY: FIONREAD stores one int for an open tty fd.
+        if unsafe { libc::ioctl(slave.as_raw_fd(), libc::FIONREAD, &mut pending) } != 0 {
+            return None;
+        }
+        Some(InputSide {
+            foreground_group,
+            canonical: mode.c_lflag & libc::ICANON != 0,
+            pending: usize::try_from(pending).ok()?,
+        })
     }
 
     fn lock_writer(&self) -> MutexGuard<'_, Option<Box<dyn Write + Send>>> {

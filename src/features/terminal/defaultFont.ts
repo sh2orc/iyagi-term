@@ -65,16 +65,46 @@ export function isFontRendered(family: string, measure: (font: string) => number
   return false;
 }
 
-/** 브라우저 전용 결정 경로(xtermSetup·fontFamilyToApply가 부른다). */
-export function resolveDefaultFontFamily(): string {
-  if (typeof document === "undefined") return LATIN_FALLBACK_STACK;
+/** 캔버스로 측정 문자열의 폭을 잰다. 캔버스가 없으면(node 시험·SSR) null. */
+function canvasMeasure(): ((font: string) => number) | null {
+  if (typeof document === "undefined") return null;
   const ctx = document.createElement("canvas").getContext("2d");
-  if (!ctx) return LATIN_FALLBACK_STACK;
-  const measure = (font: string): number => {
+  if (!ctx) return null;
+  return (font) => {
     ctx.font = font;
     return ctx.measureText(PROBE_TEXT).width;
   };
+}
+
+/** 브라우저 전용 결정 경로(xtermSetup·fontFamilyToApply가 부른다). */
+export function resolveDefaultFontFamily(): string {
+  const measure = canvasMeasure();
+  if (!measure) return LATIN_FALLBACK_STACK;
   return pickDefaultFontFamily((family) => isFontRendered(family, measure));
+}
+
+/** CSS generic 글꼴 이름 — 늘 무엇으로든 그려지므로 설치 여부를 따지지 않는다. */
+const GENERIC_FAMILIES = new Set([
+  "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif", "ui-sans-serif",
+  "ui-monospace", "ui-rounded", "emoji", "math", "fangsong", "-apple-system", "blinkmacsystemfont",
+]);
+
+/**
+ * 설정에 적은 글꼴 스택 검사: 이름 붙은 글꼴(named)과 그중 이 컴퓨터에서 그려지지 않는 것(missing — 설치 안 됨·오타).
+ * 하나도 그려지지 않으면 터미널은 웹뷰 기본 글꼴(보통 Times 같은 비고정폭)로 떨어져 글자 사이가 벌어진다.
+ * 잴 수 없으면 missing은 비운다 — 모르는 것을 경고하지 않는다.
+ */
+export function checkFontStack(
+  stack: string,
+  measure: ((font: string) => number | null) | null = canvasMeasure(),
+): { named: string[]; missing: string[] } {
+  // shortcut: 쉼표가 든 글꼴 이름은 둘로 갈린다 — 그런 이름을 쓰는 사용자가 나오면 따옴표를 아는 분리로 바꾼다.
+  const named = stack
+    .split(",")
+    .map((part) => part.trim().replace(/^(["'])(.*)\1$/, "$2").trim())
+    .filter((name) => name.length > 0 && !GENERIC_FAMILIES.has(name.toLowerCase()));
+  if (!measure || measure("13px monospace") === null) return { named, missing: [] };
+  return { named, missing: named.filter((name) => !isFontRendered(name, measure)) };
 }
 
 /**

@@ -14,6 +14,7 @@ import type { WorkloadSummary } from "../generated/WorkloadSummary";
 import { isKnownAgent } from "../features/terminal/agentNames";
 import { isSpinnerFrame, persistedTitle, sanitizeOscTitle } from "../features/terminal/osc";
 import type { PaneMeta } from "./workbenchStore";
+import { normalizeHostId, scopedWorkloadKey } from "../features/bridge/hostKeys";
 
 export interface RememberedWorkload {
   /** 터미널이 마지막으로 보고한 제목(OSC 0/2). 아직 보고 전이면 null. */
@@ -41,9 +42,16 @@ export function isShellExitTitle(title: string): boolean {
   return SHELL_EXIT_TITLE.test(title.trim());
 }
 
+export function workloadHostId(workload: unknown): string {
+  if (typeof workload !== "object" || workload === null) return "local";
+  const hostId = (workload as { hostId?: unknown }).hostId;
+  return typeof hostId === "string" ? normalizeHostId(hostId) : "local";
+}
+
 /** 기억한 작업 모습(없으면 null). 자기 속성만 읽는다. */
-export function rememberedWorkload(memory: WorkloadMemory, workloadId: string): RememberedWorkload | null {
-  return Object.hasOwn(memory, workloadId) ? memory[workloadId] : null;
+export function rememberedWorkload(memory: WorkloadMemory, workloadId: string, hostId?: string): RememberedWorkload | null {
+  const key = scopedWorkloadKey(hostId, workloadId);
+  return Object.hasOwn(memory, key) ? memory[key] : null;
 }
 
 /**
@@ -51,12 +59,13 @@ export function rememberedWorkload(memory: WorkloadMemory, workloadId: string): 
  * 제목이면 같은 객체를 돌려준다(구독자·저장을 깨우지 않게). 에이전트가 작업하는 동안 프레임은
  * 초당 한 번 오므로, 프레임마다 객체를 만들면 열린 패널이 그 속도로 다시 그려진다.
  */
-export function rememberWorkloadTitle(memory: WorkloadMemory, workloadId: string, title: string): WorkloadMemory {
-  const current = rememberedWorkload(memory, workloadId);
+export function rememberWorkloadTitle(memory: WorkloadMemory, workloadId: string, title: string, hostId?: string): WorkloadMemory {
+  const key = scopedWorkloadKey(hostId, workloadId);
+  const current = rememberedWorkload(memory, key);
   if (current?.title === title || isShellExitTitle(title)) return memory;
   if (current?.title && isSpinnerFrame(current.title, title)) return memory;
   // 계산된 키는 자기 속성으로 들어간다(`__proto__`도 setter를 타지 않는다).
-  return { ...memory, [workloadId]: { agent: null, ...current, title } };
+  return { ...memory, [key]: { agent: null, ...current, title } };
 }
 
 /** 끝난 작업을 새 작업이 이어받았다고 기억한다. 같은 연결이면 같은 객체를 돌려준다. */
@@ -64,10 +73,13 @@ export function rememberWorkloadRecovery(
   memory: WorkloadMemory,
   fromWorkloadId: string,
   toWorkloadId: string,
+  hostId?: string,
 ): WorkloadMemory {
-  const current = rememberedWorkload(memory, fromWorkloadId);
-  if (fromWorkloadId === toWorkloadId || current?.recoveredBy === toWorkloadId) return memory;
-  return { ...memory, [fromWorkloadId]: { title: null, agent: null, ...current, recoveredBy: toWorkloadId } };
+  const fromKey = scopedWorkloadKey(hostId, fromWorkloadId);
+  const toKey = scopedWorkloadKey(hostId, toWorkloadId);
+  const current = rememberedWorkload(memory, fromKey);
+  if (fromKey === toKey || current?.recoveredBy === toKey) return memory;
+  return { ...memory, [fromKey]: { title: null, agent: null, ...current, recoveredBy: toKey } };
 }
 
 /**
@@ -80,9 +92,10 @@ export function rememberWorkloadAgents(memory: WorkloadMemory, workloads: readon
   for (const workload of workloads) {
     const agent = workload.agent?.agent;
     if (!agent || !isKnownAgent(agent)) continue;
-    const current = rememberedWorkload(next, workload.workload_id);
+    const key = scopedWorkloadKey(workloadHostId(workload), workload.workload_id);
+    const current = rememberedWorkload(next, key);
     if (current?.agent === agent) continue;
-    next = { ...next, [workload.workload_id]: { title: null, ...current, agent } };
+    next = { ...next, [key]: { title: null, ...current, agent } };
   }
   return next;
 }
@@ -96,9 +109,9 @@ export function pruneWorkloadMemory(
   workloads: readonly WorkloadSummary[],
   panes: Record<string, PaneMeta>,
 ): WorkloadMemory {
-  const keep = new Set<string>(workloads.map((workload) => workload.workload_id));
+  const keep = new Set<string>(workloads.map((workload) => scopedWorkloadKey(workloadHostId(workload), workload.workload_id)));
   for (const pane of Object.values(panes)) {
-    if (pane.workloadId) keep.add(pane.workloadId);
+    if (pane.workloadId) keep.add(scopedWorkloadKey(pane.hostId, pane.workloadId));
   }
   const entries = Object.entries(memory);
   const kept = entries.filter(([workloadId]) => keep.has(workloadId));
@@ -116,10 +129,10 @@ export function forgetDroppedWorkloads(
   after: readonly WorkloadSummary[],
 ): WorkloadMemory {
   if (before.length === after.length) return memory;
-  const retained = new Set(after.map((workload) => workload.workload_id));
+  const retained = new Set(after.map((workload) => scopedWorkloadKey(workloadHostId(workload), workload.workload_id)));
   const dropped = new Set(
     before
-      .map((workload) => workload.workload_id)
+      .map((workload) => scopedWorkloadKey(workloadHostId(workload), workload.workload_id))
       .filter((workloadId) => !retained.has(workloadId) && Object.hasOwn(memory, workloadId)),
   );
   return dropped.size === 0

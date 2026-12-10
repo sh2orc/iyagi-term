@@ -9,7 +9,7 @@ import { t } from "../../i18n";
 import { RpcClientError } from "../daemon/client";
 import { MissionAgentView } from "./MissionAgentView";
 import { startMissionSync, useMissionStore } from "./store";
-import { click, fakeMission, fakeTask, flushAsync, installMockClient, renderUi, resetAllMissionState, seedStore } from "./testSupport";
+import { click, fakeMission, fakeTask, flushAsync, installMockClient, renderUi, resetAllMissionState, seedStore, uploadMockText } from "./testSupport";
 
 vi.mock("./RunDetail", async () => {
   const { createElement } = await import("react");
@@ -124,5 +124,34 @@ describe("MissionAgentView 조회 실패 복구", () => {
       ui.unmount();
       stop();
     }
+  });
+});
+
+describe("MissionAgentView 머리글 목표", () => {
+  async function headerGoal(goal: string): Promise<Element> {
+    const client = installMockClient();
+    const mission = fakeMission({ goal_ref: await uploadMockText(client, goal) });
+    const task = fakeTask(mission.id, "running");
+    seedStore({ missions: [mission], tasks: [task] });
+    useMissionStore.setState({ syncMission: async () => settledStatus(mission.id) });
+    const ui = renderUi(<MissionAgentView missionId={mission.id} taskId={task.id} />);
+    await flushAsync(4);
+    const line = ui.container.querySelector(".mission-header-title .muted")!;
+    const copy = line.cloneNode(true) as Element;
+    ui.unmount();
+    return copy;
+  }
+
+  it("80자에서 자른 목표는 …로 잘렸음을 보이고, 전체 목표는 툴팁으로 보인다", async () => {
+    // 경계의 이모지(서로게이트 쌍)를 반으로 가르지 않는다.
+    const goal = `${"가".repeat(79)}😀 그리고 나머지 요구 사항`;
+    const line = await headerGoal(goal);
+    expect(line.textContent).toBe(`· ${"가".repeat(79)}😀…`);
+    expect(line.getAttribute("title")).toBe(goal);
+  });
+
+  it("80자 이하 목표는 그대로 보인다", async () => {
+    const line = await headerGoal("로그인 기능을 구현해 주세요.");
+    expect(line.textContent).toBe("· 로그인 기능을 구현해 주세요.");
   });
 });

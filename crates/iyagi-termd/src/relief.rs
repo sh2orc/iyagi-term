@@ -351,10 +351,12 @@ impl ReliefController {
             }
             let over = workload.cpu_cores.is_some_and(|cores| cores > limit);
             record.cpu_samples.push_back((now_ms, over));
+            // 창 시작(now - sustain)에 걸친 표본 하나는 남긴다 — 틱은 1초보다 조금씩 길어
+            // 정확히 sustain만큼 지난 표본이 거의 없고, 그것까지 버리면 창이 차지 않는다(hot).
             while record
                 .cpu_samples
-                .front()
-                .is_some_and(|(at, _)| now_ms.saturating_sub(*at) > sustain)
+                .get(1)
+                .is_some_and(|(at, _)| now_ms.saturating_sub(*at) >= sustain)
             {
                 record.cpu_samples.pop_front();
             }
@@ -1436,6 +1438,18 @@ mod tests {
         }
         let ops = hog_plan(&mut c, 221_000, &w, 0.5);
         assert_eq!(restored_ids(&ops), vec![w.workload_id.as_str()]);
+    }
+
+    /// 실제 텔레메트리 틱은 1초 + 틱 작업 시간이라 표본이 정확히 1000 ms 간격이 아니다 —
+    /// 그래도 지속 창(20 초)을 채우면 양보한다. 그 전에는 하지 않는다.
+    #[test]
+    fn cpu_hog_is_yielded_when_ticks_are_a_little_over_a_second_apart() {
+        let mut c = controller(true);
+        let w = running();
+        let first = (0..60u64)
+            .map(|k| k * 1_005)
+            .find(|now| !hog_plan(&mut c, *now, &w, 8.0).is_empty());
+        assert_eq!(first, Some(20 * 1_005));
     }
 
     /// 1초 틱에서 한 번 한도 아래로 내려간다고 독점 판정이 처음부터 다시

@@ -378,3 +378,21 @@ describe("ResourceStrip 에이전트 요약", () => {
     expect(html).toContain(t("monitor.strip.managed", { running: 1, queued: 0 }));
   });
 });
+
+describe("ResourceStrip 좁은 창: 평상시 압력 문구만 먼저 뺄 수 있게 표시한다", () => {
+  /** 평상시 문구로 표시된(strip-segment-quiet) 항목의 라벨. */
+  function quietSegments(host: HostSample): string[] {
+    useWorkbenchStore.setState({ host, workloads: [] });
+    const html = renderToStaticMarkup(<ResourceStrip />);
+    return [...html.matchAll(/<span class="strip-segment[^"]*strip-segment-quiet"[^>]*><span class="strip-label">(\w+)</g)].map((m) => m[1]);
+  }
+
+  it("압력이 보통이면 CPU·RAM 항목을 평상시 문구로 표시한다 — Disk·NET은 압력 문구가 없다", () => {
+    expect(quietSegments(sample(30))).toEqual(["CPU", "RAM"]);
+  });
+
+  it("높음·위험이면 그 항목의 압력 문구는 좁은 창에서도 남는다", () => {
+    expect(quietSegments({ ...sample(30), pressure: "CRITICAL", cpu_pressure: "WARNING" })).toEqual([]);
+    expect(quietSegments({ ...sample(30), pressure: "WARNING" })).toEqual(["CPU"]);
+  });
+});

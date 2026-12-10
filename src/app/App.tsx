@@ -10,6 +10,7 @@
 import { useEffect, useLayoutEffect, useState } from "react";
 import { homeDir } from "@tauri-apps/api/path";
 import { createDaemonClient } from "../features/bridge/realClient";
+import { HostClientManager } from "../features/bridge/hostClients";
 import { isTauri, tauriIpcAdapter } from "../features/bridge/ipc";
 import { mockSystemProbe, tauriSystemProbe } from "../features/bridge/systemProbe";
 import { setManagedRunDeps } from "../features/workloads/managedRunDeps";
@@ -18,6 +19,8 @@ import { autoConfigureDetectedProfiles } from "../features/profiles/autoDiscover
 import { installMockDaemonTestHarness } from "../features/missions/devHarness";
 import { useI18n } from "../i18n";
 import { Workbench } from "./Workbench";
+import { MobileApp } from "../features/mobile/MobileApp";
+import { currentPlatform } from "../features/terminal/shortcuts";
 
 const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
 
@@ -27,12 +30,16 @@ const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayou
  * change during a session.
  */
 const client = createDaemonClient();
+const hosts = new HostClientManager(client);
 
 // Vite can replace this module without destroying the native WebView. Drop
 // callbacks held by the superseded client so only the next controller owns
 // daemon events; workloads themselves remain in the detached daemon.
 if (import.meta.hot) {
-  import.meta.hot.dispose(() => client.dispose?.());
+  import.meta.hot.dispose(() => {
+    hosts.dispose();
+    client.dispose?.();
+  });
 }
 
 // 관리 실행 폼(I11)은 DaemonClient와 SystemProbe를 seam으로 주입받는다.
@@ -40,7 +47,7 @@ if (import.meta.hot) {
 const probe = import.meta.env.DEV && !isTauri() ? mockSystemProbe() : tauriSystemProbe(tauriIpcAdapter);
 setManagedRunDeps({ client, probe });
 setShellProbe(probe);
-if (isTauri()) {
+if (isTauri() && currentPlatform() !== "android") {
   void autoConfigureDetectedProfiles(probe).catch(() => undefined);
 } else if (import.meta.env.DEV) {
   // 브라우저 미리보기 전용 시나리오 패드(O16): window.__mockDaemon 노출.
@@ -48,25 +55,37 @@ if (isTauri()) {
   installMockDaemonTestHarness(client);
 }
 
-export function App(): JSX.Element | null {
-  const { language } = useI18n();
+export function App(): JSX.Element {
+  const { language, t } = useI18n();
   const [home, setHome] = useState<string | undefined>();
   const [error, setError] = useState<string | null>(null);
+  const mobile = currentPlatform() === "android";
   usePrePaintEffect(() => {
     document.documentElement.lang = language;
   }, [language]);
 
   useEffect(() => {
-    if (!isTauri()) return;
+    if (mobile || !isTauri() || home !== undefined || error !== null) return;
     let active = true;
     void homeDir().then(
       (path) => { if (active) setHome(path); },
       (cause: unknown) => { if (active) setError(String(cause)); },
     );
     return () => { active = false; };
-  }, []);
-  if (error) return <p role="alert">{error}</p>;
+  }, [home, error, mobile]);
+  if (mobile) return <MobileApp manager={hosts} />;
   // Resolve the native home before Workbench can launch its first session.
-  if (isTauri() && home === undefined) return null;
-  return <Workbench client={client} home={home} />;
+  if (isTauri() && home === undefined) {
+    return (
+      <main className="app-startup">
+        {error === null ? <p role="status">{t("app.startup.loadingHome")}</p> : (
+          <>
+            <p role="alert">{t("app.startup.homeError", { reason: error })}</p>
+            <button type="button" onClick={() => setError(null)}>{t("app.startup.retry")}</button>
+          </>
+        )}
+      </main>
+    );
+  }
+  return <Workbench client={client} hosts={hosts} home={home} />;
 }

@@ -2,10 +2,10 @@
 import type { HelloRole } from "./HelloRole";
 
 /**
- * First control-connection message (must arrive within 2s).
+ * First connection message (must arrive within 2s).
  */
 export type HelloParams = { client_id: string, 
 /**
- * One-shot secret; redacted from every log surface.
+ * Local runtime token, or empty for a remotely paired control/pair hello.
  */
-token: string, role: HelloRole, };
+token: string, role: HelloRole, pairing_code?: string | null, device_name?: string | null, };

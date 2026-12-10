@@ -83,6 +83,14 @@ export function nextNavigableId(
   return ids[(index + delta + ids.length) % ids.length];
 }
 
+const CHOSEONG = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
+
+/** 한글 음절의 첫소리(가 → ㄱ). 음절이 아니면 null. */
+function initialConsonant(char: string): string | null {
+  const offset = char.charCodeAt(0) - 0xac00;
+  return offset >= 0 && offset < 11172 ? CHOSEONG[Math.floor(offset / 588)] : null;
+}
+
 /** 현재 항목 다음부터 돌며 label이 그 글자로 시작하는 첫 항목(대소문자 무시). */
 export function typeAheadId(
   entries: readonly ContextMenuEntry[],
@@ -95,7 +103,8 @@ export function typeAheadId(
   const start = currentId === null ? -1 : items.findIndex((item) => item.id === currentId);
   for (let step = 1; step <= items.length; step++) {
     const item = items[(start + step + items.length) % items.length];
-    if (item.label.toLocaleLowerCase().startsWith(needle)) return item.id;
+    // 한글 자판에서는 키 하나가 자모(ㅂ)로 오므로 첫 음절의 첫소리와도 맞춘다(ㅂ → 복사·붙여넣기).
+    if (item.label.toLocaleLowerCase().startsWith(needle) || initialConsonant(item.label) === needle) return item.id;
   }
   return null;
 }

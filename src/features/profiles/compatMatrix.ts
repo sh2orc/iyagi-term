@@ -99,7 +99,8 @@ export function r1DefaultRows(): CompatRow[] {
 }
 
 export function platformLabel(platform: string): string {
-  const key = platform.toLowerCase();
+  // Real daemons report "<os>-<mechanism>" (macos-observed-tree, windows-job, linux-cgroup.v2).
+  const key = platform.toLowerCase().split("-")[0];
   if (key === "darwin" || key === "macos") return "macOS";
   if (key === "windows" || key === "win32") return "Windows";
   if (key === "linux") return "Linux";
@@ -121,7 +122,7 @@ export function buildCompatRows(capabilities: Capabilities | null): CompatRow[] 
   const memory = liveCell(capabilities.memory_limit_kind);
   const notice =
     memory.support !== "supported"
-      ? (observeOnlyText(capabilities.platform, "observe") ??
+      ? (observeOnlyText(label, "observe") ??
         t("compat.observeOnlyFallback", { label }))
       : null;
   rows.push({

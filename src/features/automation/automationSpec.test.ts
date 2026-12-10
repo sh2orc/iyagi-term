@@ -10,6 +10,7 @@ import { RpcClientError } from "../daemon/client";
 import {
   aiConnectionError,
   aiHost,
+  automationDraftNeedsReview,
   automationReasonText,
   automationSpecError,
   containsIgnoreAsciiCase,
@@ -114,12 +115,8 @@ describe("automationSpecError", () => {
     expect(automationSpecError(spec({ stall_limit: 0 }))).toBe("automation.error.stallLimit");
     expect(automationSpecError(spec({ stall_limit: 21 }))).toBe("automation.error.stallLimit");
     expect(automationSpecError(spec({ stall_limit: 1.5 }))).toBe("automation.error.stallLimit");
-    expect(automationSpecError(spec({ resume_after_input_ms: 0 }))).toBeNull();
-    expect(automationSpecError(spec({ resume_after_input_ms: 60_000 }))).toBeNull();
-    expect(automationSpecError(spec({ resume_after_input_ms: 9_999 }))).toBe("automation.error.resumeAfterInput");
-    expect(automationSpecError(spec({ resume_after_input_ms: 24 * 3_600_000 + 1 }))).toBe(
-      "automation.error.resumeAfterInput",
-    );
+    // 화면에 없는 옛 설정은 폼이 막지 않는다(저장된 값을 그대로 돌려보낸다 — 데몬이 검증한다).
+    expect(automationSpecError(spec({ resume_after_input_ms: 9_999 }))).toBeNull();
     expect(automationSpecError(spec({ end_at_ms: 1_900_000_000_000 }))).toBeNull();
     expect(automationSpecError(spec({ end_at_ms: 0 }))).toBe("automation.error.endAt");
     expect(automationSpecError(spec({ end_at_ms: Number.NaN }))).toBe("automation.error.endAt");
@@ -166,10 +163,18 @@ describe("표시 문구", () => {
     expect(textPreview("x".repeat(50), t)).toBe(`${"x".repeat(40)}…`);
   });
 
-  it("끝 시각: 오늘이면 시:분, 다른 날이면 월/일까지", () => {
+  it.each([
+    ["ko", /^오전\s7:05$/, /^12월 4일 오전\s7:00$/, /^오후\s7:30$/, /^2027년 1월 2일 오전\s7:00$/],
+    ["en", /^7:05\sAM$/, /^Dec 4, 7:00\sAM$/, /^7:30\sPM$/, /^Jan 2, 2027, 7:00\sAM$/],
+  ] as const)("끝 시각: 오늘이면 시각만, 올해면 월·일까지, 다른 해면 연도까지 앱 언어로 (%s)", (language, today, tomorrow, evening, nextYear) => {
+    // 한국어·영어 모두 "12/4 07:00"으로 나왔고, 12월에 고른 1월 2일은 연도 없이 "1/2"였다.
     const now = new Date(2026, 11, 3, 1, 0).getTime();
-    expect(endTimeText(new Date(2026, 11, 3, 7, 5).getTime(), now)).toBe("07:05");
-    expect(endTimeText(new Date(2026, 11, 4, 7, 0).getTime(), now)).toBe("12/4 07:00");
+    expect(endTimeText(new Date(2026, 11, 3, 7, 5).getTime(), now, language)).toMatch(today);
+    expect(endTimeText(new Date(2026, 11, 4, 7, 0).getTime(), now, language)).toMatch(tomorrow);
+    expect(endTimeText(new Date(2026, 11, 3, 19, 30).getTime(), now, language)).toMatch(evening);
+    expect(endTimeText(new Date(2027, 0, 2, 7, 0).getTime(), now, language)).toMatch(nextYear);
+    // 같은 달·같은 날이어도 해가 다르면 오늘이 아니다.
+    expect(endTimeText(new Date(2027, 11, 3, 7, 5).getTime(), now, language)).toContain("2027");
   });
 
   it("AI 작성기: 텍스트·단계와 함께 쓰지 않고, 목표가 있어야 하며, Enter를 꺼도 보낼 것이 있다", () => {
@@ -247,11 +252,11 @@ describe("표시 문구", () => {
       "usage-limit",
       "handoff-quota",
       "cli-quota",
-      "backoff",
       "retry-wait",
       "steps-done",
       "no-progress",
       "end-time",
+      "cli-not-reading",
       "ai-writing",
       "ai-error",
       "ai-hold",
@@ -266,6 +271,9 @@ describe("표시 문구", () => {
       expect(t(`automation.reason.${code}`)).not.toBe(`automation.reason.${code}`);
     }
     expect(automationReasonText("brand-new-reason", t)).toBe("brand-new-reason");
+    // 초안만 알리는 지금은 생기지 않는 옛 이유(직접 입력 멈춤·빠른 응답 쉬기)는 문구를 두지 않는다.
+    expect(automationReasonText("user-input", t)).toBe("user-input");
+    expect(automationReasonText("backoff", t)).toBe("backoff");
     expect(automationReasonText(null, t)).toBeNull();
   });
 
@@ -378,6 +386,35 @@ describe("키체인 저장소 실패의 분류", () => {
         expect(text, `${action}.${reason}`).toContain(t(`automation.ai.storeError.cause.${reason}`));
       }
     }
+  });
+});
+
+describe("자동 입력 초안의 위험 행동 검토", () => {
+  it.each([
+    "rm -rf build",
+    "sudo rm /var/tmp/old-release",
+    "printf updated > settings.json",
+    "cat notes.txt >> ~/.config/app.conf",
+    "npm run deploy",
+    "terraform apply",
+    "git push --force-with-lease",
+    "kubectl apply -f release.yaml",
+    "Remove-Item -Recurse .\\build",
+  ])("파괴적 행동은 복사 전 검토가 필요하다: %s", (text) => {
+    expect(automationDraftNeedsReview(text)).toBe(true);
+  });
+
+  it.each([
+    "continue",
+    "run the tests",
+    "npm run build",
+    "check the release status",
+    "Explain why the deployment failed",
+    null,
+    undefined,
+    "",
+  ])("일반 초안과 빈 초안은 기존 복사 흐름을 유지한다: %s", (text) => {
+    expect(automationDraftNeedsReview(text)).toBe(false);
   });
 });
 

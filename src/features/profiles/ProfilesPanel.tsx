@@ -6,7 +6,7 @@
  *   <ProfilesPanel probe={probe} capabilities={snapshot.capabilities} />
  */
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Capabilities } from "../../generated/Capabilities";
 import { useI18n } from "../../i18n";
 import type { SystemProbe } from "./probeTypes";
@@ -26,6 +26,8 @@ export interface ProfilesPanelProps {
   capabilities?: Capabilities | null;
 }
 
+const DELETE_CONFIRM_MS = 4_000;
+
 export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
   const { t } = useI18n();
   const profiles = useProfilesStore((s) => s.profiles);
@@ -33,6 +35,14 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
   const importJson = useProfilesStore((s) => s.importJson);
   const exportJson = useProfilesStore((s) => s.exportJson);
   const [editingId, setEditingId] = useState<string | null>(null);
+  // 한 번 눌러 바로 지우면 경로·환경 변수·정책이 확인도 되돌리기도 없이 사라졌다(바로 옆이 "편집") —
+  // 자동 입력 규칙처럼 한 번 더 눌러야 지운다. 잠시 뒤 원래대로 돌아간다.
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  useEffect(() => {
+    if (confirmDelete === null) return;
+    const timer = setTimeout(() => setConfirmDelete(null), DELETE_CONFIRM_MS);
+    return () => clearTimeout(timer);
+  }, [confirmDelete]);
   const [creating, setCreating] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ filename: string; count: number; text: string } | null>(null);
@@ -60,12 +70,14 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
   const applyImport = (): void => {
     if (!preview) return;
     const result = importJson(preview.text);
-    setPreview(null);
-    if (!result.ok) setImportError(result.error);
-    else {
-      setEditingId(null);
-      setCreating(false);
+    if (!result.ok) {
+      setImportError(result.error);
+      return;
     }
+    setImportError(null);
+    setPreview(null);
+    setEditingId(null);
+    setCreating(false);
   };
 
   const onExport = (): void => {
@@ -96,8 +108,18 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
             <button type="button" onClick={() => { setCreating(false); setEditingId(p.id); }}>
               {t("profile.edit")}
             </button>
-            <button type="button" onClick={() => { if (removeProfile(p.id) && editingId === p.id) setEditingId(null); }}>
-              {t("profile.delete")}
+            <button
+              type="button"
+              onClick={() => {
+                if (confirmDelete !== p.id) {
+                  setConfirmDelete(p.id);
+                  return;
+                }
+                setConfirmDelete(null);
+                if (removeProfile(p.id) && editingId === p.id) setEditingId(null);
+              }}
+            >
+              {t(confirmDelete === p.id ? "profile.deleteConfirm" : "profile.delete")}
             </button>
           </li>
         ))}
@@ -129,7 +151,7 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
         <div className="workload-notice notice-warn" role="group" aria-label={t("profile.importJson")}>
           <p role="status">{t("profile.importPreview", { file: preview.filename, current: profiles.length, incoming: preview.count })}</p>
           <div className="modal-actions">
-            <button type="button" onClick={() => setPreview(null)}>{t("profile.form.cancel")}</button>
+            <button type="button" onClick={() => { setPreview(null); setImportError(null); }}>{t("profile.form.cancel")}</button>
             <button type="button" onClick={applyImport}>{t("profile.importReplace")}</button>
           </div>
         </div>

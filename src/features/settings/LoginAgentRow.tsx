@@ -18,13 +18,19 @@ export function LoginAgentRow({ item, client }: { item: SettingsItemDef; client:
   const [busy, setBusy] = useState(false);
   const current = useRef(0);
 
-  const update = useCallback(async (enabled?: boolean) => {
+  const update = useCallback(async (enabled?: boolean, quiet = false) => {
     const id = ++current.current;
-    setBusy(true);
-    setError("");
+    // The focus re-check stays quiet: disabling the buttons would drop keyboard focus and flash "loading".
+    if (!quiet) {
+      setBusy(true);
+      setError("");
+    }
     try {
       const actual = await client.loginAgent!(enabled);
-      if (id === current.current) setStatus(actual);
+      if (id === current.current) {
+        setStatus(actual);
+        setError("");
+      }
     } catch (reason) {
       if (id === current.current) {
         setError(String(reason));
@@ -42,7 +48,7 @@ export function LoginAgentRow({ item, client }: { item: SettingsItemDef; client:
 
   useEffect(() => {
     if (busy) return;
-    const refresh = () => { void update(); };
+    const refresh = () => { void update(undefined, true); };
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
   }, [busy, update]);

@@ -47,7 +47,7 @@ import type { AutomationListResult } from "../../generated/AutomationListResult"
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationSpec } from "../../generated/AutomationSpec";
 import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
-import { aiConnectionError, AUTOMATION_LIMITS, automationSpecError } from "../automation/automationSpec";
+import { aiConnectionError, automationSpecError, canFireTargetNow } from "../automation/automationSpec";
 import type { ArtifactBeginParams } from "../../generated/ArtifactBeginParams";
 import type { ArtifactBeginResult } from "../../generated/ArtifactBeginResult";
 import type { ArtifactCommitParams } from "../../generated/ArtifactCommitParams";
@@ -1275,6 +1275,7 @@ export class MockDaemonClient implements DaemonClient {
     const rule = this.automationRules.find((candidate) => candidate.rule_id === params.rule_id);
     if (!rule) throw new RpcClientError("INVALID_ARGUMENT", "automation rule not found");
     if (params.action === "fire_now") return this.automationFireNow(rule, params);
+    if (params.action === "regenerate") return this.automationRegenerateDraft(rule, params);
     if (params.spec) {
       this.checkAutomationTargets(params.spec);
       this.checkAutomationWriter(params.spec);
@@ -1296,7 +1297,17 @@ export class MockDaemonClient implements DaemonClient {
       if (rule.status === "ended") throw new RpcClientError("INVALID_STATE", "the rule has ended");
       rule.status = "paused";
     } else if (params.action === "resume") {
-      if (rule.status === "ended") rule.targets = [];
+      if (rule.status === "ended") {
+        rule.targets = [];
+      } else {
+        for (const target of rule.targets) {
+          if (target.phase === "done" || (rule.status === "active" && target.phase !== "paused")) continue;
+          target.phase = "watching";
+          delete target.reason_code;
+          delete target.detail;
+          delete target.next_fire_at_ms;
+        }
+      }
       rule.status = "active";
       rule.ended_reason = null;
     }
@@ -1313,7 +1324,7 @@ export class MockDaemonClient implements DaemonClient {
       throw new RpcClientError("INVALID_STATE", "only a running rule can send now — resume it first");
     }
     rule.targets = this.automationTargets(rule);
-    const ready = rule.targets.filter((target) => target.phase !== "done" && target.phase !== "paused");
+    const ready = rule.targets.filter(canFireTargetNow);
     if (ready.length === 0) {
       throw new RpcClientError("INVALID_STATE", "none of this rule's terminals can take input now");
     }
@@ -1322,6 +1333,26 @@ export class MockDaemonClient implements DaemonClient {
       target.fires += 1;
       target.last_fired_at_ms = at;
     }
+    this.automationChanged(rule, "fired");
+    return structuredClone(rule);
+  }
+
+  private automationRegenerateDraft(rule: AutomationRule, params: AutomationUpdateParams): AutomationRule {
+    if (params.spec) throw new RpcClientError("INVALID_ARGUMENT", "regenerate cannot be combined with an edit");
+    if (rule.status !== "active" || !rule.spec.writer) {
+      throw new RpcClientError("INVALID_STATE", "only a running AI rule can regenerate a draft");
+    }
+    rule.targets = this.automationTargets(rule);
+    const target = rule.targets.find((candidate) => candidate.session_id === params.session_id);
+    if (target?.phase !== "paused" || target.reason_code !== "cli-draft") {
+      throw new RpcClientError("INVALID_STATE", "the selected draft has already changed");
+    }
+    if (target.draft_stale !== true) throw new RpcClientError("INVALID_STATE", "the selected draft is still current");
+    target.phase = "watching";
+    delete target.reason_code;
+    delete target.draft_stale;
+    target.fires += 1;
+    target.last_fired_at_ms = this.opts.monotonicNow();
     this.automationChanged(rule, "fired");
     return structuredClone(rule);
   }
@@ -2795,7 +2826,9 @@ function automationTargetSettings(spec: AutomationSpec): string {
     agents: spec.agents == null ? null : [...new Set(spec.agents)].sort(),
     writer: spec.writer == null ? null : { ...spec.writer, continuous: spec.writer.continuous ?? false },
     max_fires: spec.writer?.continuous ? null : spec.max_fires,
-    resume_after_input_ms: spec.resume_after_input_ms ?? AUTOMATION_LIMITS.DEFAULT_RESUME_AFTER_INPUT_MS,
+    // 옛 설정(직접 입력하면 멈춤·다시 시작)은 데몬처럼 비교에서 뺀다 — 바꿔도 다시 시작하지 않는다.
+    pause_on_user_input: null,
+    resume_after_input_ms: null,
   };
   // Rust의 Option은 생략한 필드와 명시적인 null을 같은 값으로 읽는다.
   return canonicalJson(Object.fromEntries(Object.entries(settings).filter(([, value]) => value != null)));

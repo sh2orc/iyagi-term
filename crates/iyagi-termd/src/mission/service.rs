@@ -121,6 +121,9 @@ pub struct MissionService {
     pub(super) storage: Arc<Storage>,
     pub(super) dispatch_guard: std::sync::Mutex<()>,
     pub(super) dispatch_cursor: std::sync::atomic::AtomicUsize,
+    /// Idle-backoff hints for the actor loop (actor.rs `IdleBackoff`): bumped after every RPC
+    /// and every meaningful commit, plus what the last dispatch pass saw.
+    pub(super) idle: super::actor::IdleHints,
     pub(super) artifacts: ArtifactStore,
     snapshots: SnapshotCache,
     pub(super) limits: MissionLimits,
@@ -153,6 +156,7 @@ impl MissionService {
             storage,
             dispatch_guard: std::sync::Mutex::new(()),
             dispatch_cursor: std::sync::atomic::AtomicUsize::new(0),
+            idle: Default::default(),
             artifacts,
             snapshots: SnapshotCache::new(),
             limits: MissionLimits::load(),
@@ -275,6 +279,23 @@ impl MissionService {
     /// Entry point from dispatch. `conn` scopes staging uploads and the
     /// snapshot cache.
     pub fn handle(
+        &self,
+        conn: &ConnectionId,
+        method: &str,
+        params: &Value,
+    ) -> Result<Handled, MissionRpcError> {
+        let result = self.handle_request(conn, method, params);
+        // After the change is durable, so an idle actor never runs its pass before it lands.
+        // Every method wakes it, including binding/config saves that commit no transition, except
+        // the two reads the UI refetches on each change hint: they run on read-only connections
+        // and only fill this connection's snapshot cache, so they can give the actor no work.
+        if !matches!(method, methods::MISSION_LIST | methods::MISSION_SNAPSHOT) {
+            self.idle.wake();
+        }
+        result
+    }
+
+    fn handle_request(
         &self,
         conn: &ConnectionId,
         method: &str,

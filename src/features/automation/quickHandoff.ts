@@ -1,5 +1,6 @@
 import { t } from "../../i18n";
 import { validHandoffModel } from "../../store/preferences";
+import type { HandoffRule } from "../daemon/client";
 import { syncHandoffs } from "../terminal/autoHandoff";
 import { handoffCandidates, type HandoffCandidate, type HandoffSource, type HandoffTarget } from "../terminal/handoff";
 import type { SessionController } from "../terminal/sessionController";
@@ -23,15 +24,21 @@ export function chooseHandoff(candidates: HandoffCandidate[], source: HandoffSou
   return available[0];
 }
 
+export function handoffAvailability(sources: readonly HandoffSource[], rows: readonly HandoffRule[], ruleId?: string | null) {
+  const bySource = new Map(rows.map(row => [row.source_id, row]));
+  const conflict = sources.find(source => {
+    const row = bySource.get(source.sessionId);
+    return row !== undefined && (!ruleId || row.automation_rule_id !== ruleId);
+  });
+  return { conflict, pending: sources.filter(source => !bySource.has(source.sessionId)) };
+}
+
 /** Discover installations and read subscriptions once for the whole selection. */
 export async function planHandoffs(controller: HandoffController, sources: HandoffSource[], choice: Choice, labelFor: (id: string) => string, ruleId?: string) {
   if (!sources.length) throw new Error(t("automation.handoff.noSources"));
   const rows = await syncHandoffs(() => controller.handoffRules({ action: "list" }));
-  const conflict = sources.find(source => rows.some(row => row.source_id === source.sessionId
-    && (!ruleId || row.automation_rule_id !== ruleId)));
+  const { conflict, pending } = handoffAvailability(sources, rows, ruleId);
   if (conflict) throw new Error(t("automation.handoff.conflict", { terminal: labelFor(conflict.sessionId) }));
-  const reserved = new Set(rows.map(row => row.source_id));
-  const pending = sources.filter(source => !reserved.has(source.sessionId));
   // Every terminal already has this rule's reservation: nothing to add.
   if (!pending.length) return [];
   const candidates = await handoffCandidates(null);

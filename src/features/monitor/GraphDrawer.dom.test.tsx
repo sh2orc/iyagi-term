@@ -85,3 +85,28 @@ it("정지한 그래프를 닫았다 열면 닫힌 동안의 샘플부터 실시
   act(() => resourceHistory.push(sample(1)));
   expect(host.textContent).toContain(cpuSummary(1, 6));
 });
+
+it("CPU·RAM·디스크 선은 전체 용량을 위끝으로 그려 그 높이가 사용 비율이고, 전체를 함께 적는다 — NET은 최고값 기준이다", () => {
+  const cells = () => [...host.querySelectorAll("figure.graph-cell")];
+  const lastY = (cell: Element) => Number(cell.querySelector("path")!.getAttribute("d")!.split(",").pop()!.replace(/[^\d.]/g, ""));
+  const [cpu, ram, rx] = cells();
+  // 8코어 중 2코어: 아래에서 1/4(28px 상자에서 y=21). 예전에는 최고값 기준이라 늘 맨 위(y=0)였다.
+  expect(lastY(cpu)).toBeCloseTo(21, 1);
+  expect(cpu.querySelector("small")!.textContent).toBe(`${cpuSummary(2, 2)} · ${t("monitor.graph.total", { total: formatCores(8) })}`);
+  // 4 KiB 중 3 KiB 사용: 3/4 높이.
+  expect(lastY(ram)).toBeCloseTo(7, 1);
+  expect(ram.querySelector("small")!.textContent).toContain(t("monitor.graph.total", { total: "4 KiB" }));
+  // 망 속도에는 전체가 없다 — 지금까지의 최고값이 위끝이다.
+  expect(lastY(rx)).toBeCloseTo(0, 1);
+  expect(rx.querySelector("small")!.textContent).not.toContain(t("monitor.graph.total", { total: "" }).trim());
+
+  // 디스크 여유는 용량 기준, 전체를 넘는 값(측정 어긋남)은 위로 빠져나가지 않고 그 값이 위끝이 된다.
+  act(() => resourceHistory.push({
+    ...sample(10),
+    disks: [{ mount: "/", capacity_bytes: measured(String(1000 * 1024 ** 3)), free_bytes: measured(String(250 * 1024 ** 3)) }],
+  }));
+  const [cpuAfter, , , , disk] = cells();
+  expect(lastY(disk)).toBeCloseTo(21, 1);
+  expect(disk.querySelector("small")!.textContent).toContain(t("monitor.graph.total", { total: "1000 GiB" }));
+  expect(lastY(cpuAfter)).toBeCloseTo(0, 1);
+});

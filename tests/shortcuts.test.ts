@@ -154,8 +154,9 @@ describe("단축키 재정의(W3-2) — 조건 4개", () => {
 
   it("③ 충돌 검사 — 재정의 간·기본표와 같은 조합 거부", () => {
     const both = {
-      "split-row": binding("KeyT", { ctrl: true, shift: true }),
-      "close-pane": binding("KeyT", { ctrl: true, shift: true }),
+      // 기본표에 없는 조합(Ctrl+Shift+T는 새 탭의 기본이다).
+      "split-row": binding("KeyY", { ctrl: true, shift: true }),
+      "close-pane": binding("KeyY", { ctrl: true, shift: true }),
     } as const;
     const errors = validateShortcutOverrides(both, "windows");
     expect(errors).toHaveLength(1);

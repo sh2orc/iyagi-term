@@ -49,6 +49,7 @@ impl Storage {
     /// [`Storage::take_reconciliation_report`] (spec §6).
     pub fn open(path: impl AsRef<Path>) -> StorageResult<Storage> {
         let mut conn = Connection::open(path.as_ref())?;
+        migration::check_supported_version(&conn)?;
         configure_write_connection(&conn)?;
 
         migration::migrate(&mut conn)?;
@@ -370,7 +371,7 @@ impl Storage {
         Ok(rows.pop())
     }
 
-    /// 재시도: 클레임한 행을 미래 시각에 다시 만료시킨다.
+    /// 재시도: 클레임한 행을 pending으로 되돌리고 재시도 시각을 기록한다(원래 예약 시각은 유지).
     pub fn reschedule_scheduled_attempt(
         &self,
         id: &ScheduleId,

@@ -48,9 +48,11 @@ bytes = "1"
 keyring = "4.2.0"
 zeroize = { version = "1.8", features = ["serde"] }
 httpdate = "1.0.3"
+iroh = { version = "1.4.1", features = ["tls-ring"] }
 
 [dev-dependencies]
 rusqlite = { workspace = true }
+term-client = { workspace = true }
 jsonschema = { version = "0.33", default-features = false }
 
 [target.'cfg(unix)'.dependencies]

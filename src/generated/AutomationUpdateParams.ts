@@ -2,10 +2,15 @@
 import type { AutomationAction } from "./AutomationAction";
 import type { AutomationId } from "./AutomationId";
 import type { AutomationSpec } from "./AutomationSpec";
+import type { SessionId } from "./SessionId";
 
 /**
  * `automation.update` params: 상태 동작 또는 정의 교체(둘 다 주면 정의를
  * 바꾼 뒤 동작을 적용한다). 정의를 바꾸면 대상별 진행 상황은 새로 시작한다 —
  * 멈춘 규칙은 멈춘 채로 남고, 끝난 규칙은 다시 돈다.
  */
-export type AutomationUpdateParams = { rule_id: AutomationId, action?: AutomationAction | null, spec?: AutomationSpec | null, };
+export type AutomationUpdateParams = { rule_id: AutomationId, action?: AutomationAction | null, spec?: AutomationSpec | null, 
+/**
+ * `regenerate`가 다시 작성할 초안의 터미널.
+ */
+session_id?: SessionId | null, };

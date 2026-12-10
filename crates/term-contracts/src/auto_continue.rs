@@ -20,7 +20,7 @@ use crate::ids::{SessionId, WorkloadId};
 pub enum AutoContinueState {
     /// 오류 문구를 출력에서 보았다 — 네트워크 회복을 기다리는 중.
     Armed,
-    /// 네트워크가 회복돼 `continue`를 보냈다.
+    /// 네트워크가 회복됐다 — 사람이 `continue`를 입력하도록 알린다(데몬은 치지 않는다).
     Fired,
     /// 세션 종료·사용자 직접 입력 등으로 감시를 걷었다(`reason` 참조).
     Disarmed,

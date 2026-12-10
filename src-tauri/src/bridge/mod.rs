@@ -19,6 +19,7 @@ pub mod commands;
 pub mod connection;
 pub mod daemon_manager;
 mod hooks_json;
+pub mod hosts;
 pub mod ime;
 pub mod kimi;
 #[cfg(target_os = "macos")]

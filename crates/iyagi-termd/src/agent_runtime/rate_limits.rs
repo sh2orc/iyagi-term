@@ -24,7 +24,21 @@ pub fn claude(value: &Value, now_ms: u64) -> Option<RateLimitObservation> {
     if info["status"] != "rejected" {
         return None;
     }
-    observation(now_ms, info["resetsAt"].as_u64()?.checked_mul(1000)?)
+    // `resetsAt` is only the server's representative window. When several
+    // unified windows are rejected (5h and 7d), the account stays blocked until
+    // the latest of them resets — the same rule `codex` applies.
+    let rejected = info["unifiedWindows"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, window)| window["status"] == "rejected")
+        .filter_map(|(_, window)| window["resetsAt"].as_u64());
+    let resets = info["resetsAt"]
+        .as_u64()
+        .into_iter()
+        .chain(rejected)
+        .max()?;
+    observation(now_ms, resets.checked_mul(1000)?)
 }
 
 pub fn codex(value: &Value, now_ms: u64) -> Option<RateLimitObservation> {
@@ -121,6 +135,24 @@ mod tests {
             )
             .is_none());
         }
+    }
+
+    #[test]
+    fn claude_holds_until_every_rejected_window_resets() {
+        // Shape Claude Code 2.1.340 printed for a subscription 429 with both
+        // the 5h and the 7d window rejected (representative claim: five_hour).
+        let mut event = json!({"rate_limit_info":{"status":"rejected","resetsAt":3600,
+            "rateLimitType":"five_hour","overageStatus":"rejected","isUsingOverage":false,
+            "unifiedWindows":{"five_hour":{"utilization":1,"resetsAt":3600,"status":"rejected"},
+                "seven_day":{"utilization":1,"resetsAt":259_200,"status":"rejected"}}}});
+        let hold = |event: &Value| claude(event, 1000).unwrap().resets_at_unix_ms.get();
+        assert_eq!(hold(&event), 259_200_000);
+        // A window that is not rejected does not extend the hold.
+        event["rate_limit_info"]["unifiedWindows"]["seven_day"]["status"] =
+            json!("allowed_warning");
+        assert_eq!(hold(&event), 3_600_000);
+        event["rate_limit_info"]["unifiedWindows"] = json!("not-an-object");
+        assert_eq!(hold(&event), 3_600_000);
     }
 
     #[test]

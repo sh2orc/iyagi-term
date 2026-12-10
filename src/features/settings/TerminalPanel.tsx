@@ -9,7 +9,7 @@
  * - 창 닫을 때 종료: 확인 대화상자의 "다시 묻지 않기"와 같은 값이다.
  */
 
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { useI18n } from "../../i18n";
 import {
   CURSOR_STYLES,
@@ -30,6 +30,7 @@ import { useShellProfileStore } from "../../stores/shellProfileStore";
 import { detectShellProfiles } from "../terminal/shellDeps";
 import { parseCommandArgs } from "../app/commandArgs";
 import { AGENT_TINT_KEYS, tintedSurface, type AgentTintKey } from "../terminal/paneBackground";
+import { checkFontStack } from "../terminal/defaultFont";
 import { resolveTheme, systemPrefersLight } from "../../app/theme";
 import { terminalTheme } from "../terminal/terminalPalette";
 import { customProfile, profileDisplayLabel, type ShellProfile } from "../terminal/shellProfiles";
@@ -45,7 +46,9 @@ const cursorStyleItem = items.find((i) => i.id === "cursorStyle")!;
 const imeToggleItem = items.find((i) => i.id === "imeToggle")!;
 const scrollbackItem = items.find((i) => i.id === "scrollback")!;
 const osc52Item = items.find((i) => i.id === "osc52")!;
+const copyOnSelectItem = items.find((i) => i.id === "copyOnSelect")!;
 const gpuRendererItem = items.find((i) => i.id === "gpuRenderer")!;
+const optionAsMetaItem = items.find((i) => i.id === "optionAsMeta")!;
 const agentBackgroundsItem = items.find((i) => i.id === "agentBackgrounds")!;
 const agentBackgroundColorsItem = items.find((i) => i.id === "agentBackgroundColors")!;
 /** 색 고르기 행의 에이전트 이름 — 제품 이름이라 번역하지 않는다. */
@@ -93,11 +96,16 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
     usePreferences.getState().setFontFamily(fontDraft);
     setFontDraft(usePreferences.getState().fontFamily ?? "");
   };
+  // 확정한 목록에서 이 컴퓨터에 없는 글꼴 — 오타 하나로 터미널이 비고정폭 기본 글꼴로 떨어져도 예전에는 아무 표시가 없었다.
+  const fontCheck = useMemo(() => (fontFamily ? checkFontStack(fontFamily) : null), [fontFamily]);
+  const fontNoneInstalled = fontCheck !== null && fontCheck.missing.length === fontCheck.named.length;
   const cursorStyle = usePreferences((s) => s.cursorStyle);
   const imeToggle = usePreferences((s) => s.imeToggle);
   const scrollbackLines = usePreferences((s) => s.scrollbackLines);
   const osc52Write = usePreferences((s) => s.osc52Write);
+  const copyOnSelect = usePreferences((s) => s.copyOnSelect);
   const gpuRenderer = usePreferences((s) => s.gpuRenderer);
+  const optionAsMeta = usePreferences((s) => s.optionAsMeta);
   const agentBackgrounds = usePreferences((s) => s.agentBackgrounds);
   const agentBackgroundColors = usePreferences((s) => s.agentBackgroundColors);
   // 미리보기는 지금 테마 기준이다 — 밝은 테마도 어두운 테마와 같은 면이
@@ -110,24 +118,58 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
 
   return (
     <>
+      {/* 글꼴 크기가 맨 위다(묶음 설명·schema 순서) — 개입 배지 아래 12번째 줄에 있어 창 아래로 스크롤해야 찾았다. */}
+      <SettingRow
+        item={fontSizeItem}
+        changed={baseFontSize !== DEFAULT_PREFERENCES.baseFontSize}
+        onReset={() => usePreferences.getState().resetPreference("baseFontSize")}
+      >
+        {(id) => (
+          <SettingNumber
+            id={id}
+            value={baseFontSize}
+            min={MIN_BASE_FONT_SIZE}
+            max={MAX_BASE_FONT_SIZE}
+            unit={t("settings.item.fontSize.unit")}
+            ariaLabel={t(fontSizeItem.labelKey)}
+            onChange={(value) => usePreferences.getState().setBaseFontSize(value)}
+          />
+        )}
+      </SettingRow>
+
       <SettingRow
         item={fontFamilyItem}
         changed={fontFamily !== DEFAULT_PREFERENCES.fontFamily}
         onReset={() => usePreferences.getState().resetPreference("fontFamily")}
       >
         {(id) => (
-          <input
-            id={id}
-            className="setting-input"
-            aria-label={t(fontFamilyItem.labelKey)}
-            value={fontDraft}
-            placeholder={'Consolas, Menlo, "Nanum Gothic Coding", monospace'}
-            onChange={(e) => setFontDraft(e.target.value)}
-            onBlur={commitFontFamily}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") commitFontFamily();
-            }}
-          />
+          <span className="setting-font-family">
+            <input
+              id={id}
+              className="setting-input"
+              aria-label={t(fontFamilyItem.labelKey)}
+              aria-describedby={fontCheck?.missing.length ? `${id}-missing` : undefined}
+              value={fontDraft}
+              placeholder={'Consolas, Menlo, "Nanum Gothic Coding", monospace'}
+              onChange={(e) => setFontDraft(e.target.value)}
+              onBlur={commitFontFamily}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") commitFontFamily();
+              }}
+            />
+            {fontCheck?.missing.length ? (
+              <small
+                id={`${id}-missing`}
+                className={`setting-hint${fontNoneInstalled ? " setting-hint-warn" : ""}`}
+                role="status"
+                data-testid="font-family-missing"
+              >
+                {t(fontNoneInstalled ? "settings.item.fontFamily.noneInstalled" : "settings.item.fontFamily.missing", {
+                  list: fontCheck.missing.join(", "),
+                })}
+              </small>
+            ) : null}
+          </span>
         )}
       </SettingRow>
 
@@ -212,6 +254,38 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
       </SettingRow>
 
       <SettingRow
+        item={copyOnSelectItem}
+        changed={copyOnSelect !== DEFAULT_PREFERENCES.copyOnSelect}
+        onReset={() => usePreferences.getState().resetPreference("copyOnSelect")}
+      >
+        {(id) => (
+          <SettingToggle
+            id={id}
+            checked={copyOnSelect}
+            stateLabel={t(copyOnSelect ? "settings.on" : "settings.off")}
+            onChange={(checked) => usePreferences.getState().setCopyOnSelect(checked)}
+          />
+        )}
+      </SettingRow>
+
+      {props.platform === "darwin" ? (
+        <SettingRow
+          item={optionAsMetaItem}
+          changed={optionAsMeta !== DEFAULT_PREFERENCES.optionAsMeta}
+          onReset={() => usePreferences.getState().resetPreference("optionAsMeta")}
+        >
+          {(id) => (
+            <SettingToggle
+              id={id}
+              checked={optionAsMeta}
+              stateLabel={t(optionAsMeta ? "settings.on" : "settings.off")}
+              onChange={(checked) => usePreferences.getState().setOptionAsMeta(checked)}
+            />
+          )}
+        </SettingRow>
+      ) : null}
+
+      <SettingRow
         item={gpuRendererItem}
         changed={gpuRenderer !== DEFAULT_PREFERENCES.gpuRenderer}
         onReset={() => usePreferences.getState().resetPreference("gpuRenderer")}
@@ -287,24 +361,6 @@ export function TerminalPanel(props: { platform: Platform }): JSX.Element {
             checked={interventionTextBadge}
             stateLabel={t(interventionTextBadge ? "settings.on" : "settings.off")}
             onChange={(checked) => usePreferences.getState().setInterventionTextBadge(checked)}
-          />
-        )}
-      </SettingRow>
-
-      <SettingRow
-        item={fontSizeItem}
-        changed={baseFontSize !== DEFAULT_PREFERENCES.baseFontSize}
-        onReset={() => usePreferences.getState().resetPreference("baseFontSize")}
-      >
-        {(id) => (
-          <SettingNumber
-            id={id}
-            value={baseFontSize}
-            min={MIN_BASE_FONT_SIZE}
-            max={MAX_BASE_FONT_SIZE}
-            unit={t("settings.item.fontSize.unit")}
-            ariaLabel={t(fontSizeItem.labelKey)}
-            onChange={(value) => usePreferences.getState().setBaseFontSize(value)}
           />
         )}
       </SettingRow>

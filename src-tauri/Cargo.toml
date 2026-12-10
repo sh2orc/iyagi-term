@@ -9,9 +9,8 @@ description = "iyagi — Tauri shell: window, IPC bridge to iyagi-termd"
 
 [lib]
 name = "iyagi_app_lib"
-# Desktop-only R1: the bin target links this rlib directly. cdylib/staticlib
-# are the mobile shape and trip GNU ld's export-ordinal limit on this host.
-crate-type = ["rlib"]
+# Android links cdylib; desktop binaries continue to use this rlib directly.
+crate-type = ["rlib", "cdylib"]
 
 [build-dependencies]
 tauri-build = { version = "2.6.3", features = [] }
@@ -23,6 +22,7 @@ tauri-plugin-shell = "2"
 base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = "3.27"
 uuid = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -31,8 +31,10 @@ term-contracts = { workspace = true }
 term-client = { workspace = true }
 term-integrations = { workspace = true }
 term-secrets = { workspace = true }
+iroh = { version = "1.4.1", features = ["tls-ring"] }
 reqwest = { version = "0.12.23", default-features = false, features = ["json", "rustls-tls"] }
 time = { version = "0.3.44", features = ["parsing"] }
+tauri-plugin-notification = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -42,7 +44,6 @@ libc = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 plist = "1"
-tempfile = "3"
 # 길게 누른 문자 키 반복(lib.rs disable_press_and_hold): NSUserDefaults 등록 기본값.
 # tauri(wry·tao)가 이미 끌어오는 Objective-C 바인딩과 버전을 맞춘다.
 objc2 = "0.6"
@@ -66,6 +67,3 @@ windows = { workspace = true, features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-tempfile = "3"

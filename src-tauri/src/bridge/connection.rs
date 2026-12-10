@@ -17,7 +17,7 @@ pub use term_client::connection::{
     BridgeError, Connection, HELLO_TIMEOUT, RPC_TIMEOUT, WRITER_QUEUE,
 };
 #[allow(unused_imports)]
-pub use term_client::transport::{BoxedStream, OsTransport, Stream, Transport};
+pub use term_client::transport::{BoxedStream, IrohTransport, OsTransport, Stream, Transport};
 #[allow(unused_imports)]
 pub use term_client::version::{daemon_is_outdated, restart_would_update};
 

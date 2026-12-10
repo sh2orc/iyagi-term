@@ -6,6 +6,7 @@ import {
   mapShortcut,
   OVERRIDABLE_ACTIONS,
   shortcutHint,
+  tabIndexForKey,
   validateShortcutOverrides,
   type ShortcutContext,
 } from "./shortcuts";
@@ -361,6 +362,31 @@ describe("mapShortcut — 새 AI 작업(new-mission)", () => {
   });
 });
 
+describe("mapShortcut — 확인이 필요한 다음 터미널(next-awaiting)", () => {
+  it("darwin Cmd+Shift+J, windows/linux Ctrl+Shift+J — 맨 Cmd+J·맨 Ctrl+J·맨 J는 터미널에 남는다", () => {
+    expect(mapShortcut(keyEvent({ code: "KeyJ", key: "J", metaKey: true, shiftKey: true }), macCtx)).toBe("next-awaiting");
+    expect(mapShortcut(keyEvent({ code: "KeyJ", key: "j", metaKey: true }), macCtx)).toBeNull();
+    for (const ctx of [winCtx, linuxCtx]) {
+      expect(mapShortcut(keyEvent({ code: "KeyJ", key: "J", ctrlKey: true, shiftKey: true }), ctx)).toBe("next-awaiting");
+      expect(mapShortcut(keyEvent({ code: "KeyJ", key: "j", ctrlKey: true }), ctx)).toBeNull();
+      expect(mapShortcut(keyEvent({ code: "KeyJ", key: "j" }), ctx)).toBeNull();
+    }
+  });
+
+  it("기본 조합이 다른 동작과 겹치지 않고 터미널 예약 조합도 아니며, 재정의 대상이다", () => {
+    for (const platform of ["darwin", "windows", "linux"] as const) {
+      const binding = effectiveBinding("next-awaiting", platform);
+      expect(binding, platform).not.toBeNull();
+      expect(isReservedForTerminal(binding!), platform).toBe(false);
+      expect(validateShortcutOverrides({ "next-awaiting": binding! }, platform), platform).toEqual([]);
+      for (const other of OVERRIDABLE_ACTIONS) {
+        if (other !== "next-awaiting") expect(effectiveBinding(other, platform), `${platform}:${other}`).not.toEqual(binding);
+      }
+    }
+    expect(OVERRIDABLE_ACTIONS).toContain("next-awaiting");
+  });
+});
+
 describe("mapShortcut — 일시정지 모두 재개(resume-all)", () => {
   it("darwin Cmd+Shift+R, windows/linux Ctrl+Shift+R", () => {
     expect(mapShortcut(keyEvent({ code: "KeyR", key: "R", metaKey: true, shiftKey: true }), macCtx)).toBe("resume-all");
@@ -482,5 +508,87 @@ describe("mapShortcut — 분할 창 사이 이동(focus-pane-*)", () => {
     expect(shortcutHint("focus-pane-down", "darwin")).toBe("⌘↓");
     expect(shortcutHint("focus-pane-left", "windows")).toBe("Ctrl+Shift+←");
     expect(shortcutHint("focus-pane-up", "linux")).toBe("Ctrl+Shift+↑");
+  });
+});
+
+describe("mapShortcut — 새 탭·탭 번호", () => {
+  it("새 탭은 darwin Cmd+T, windows/linux Ctrl+Shift+T — 맨 Ctrl+T(셸의 글자 바꾸기)와 Cmd+Shift+T는 가져가지 않는다", () => {
+    expect(mapShortcut(keyEvent({ code: "KeyT", key: "t", metaKey: true }), macCtx)).toBe("new-tab");
+    expect(mapShortcut(keyEvent({ code: "KeyT", key: "T", metaKey: true, shiftKey: true }), macCtx)).toBeNull();
+    for (const ctx of [winCtx, linuxCtx]) {
+      expect(mapShortcut(keyEvent({ code: "KeyT", key: "T", ctrlKey: true, shiftKey: true }), ctx)).toBe("new-tab");
+      expect(mapShortcut(keyEvent({ code: "KeyT", key: "t", ctrlKey: true }), ctx)).toBeNull();
+    }
+    expect(OVERRIDABLE_ACTIONS).toContain("new-tab");
+  });
+
+  it("macOS Cmd+1…9는 탭 번호다 — Shift·Option·Ctrl 조합, 길게 누름, 다른 OS의 숫자 조합은 터미널에 남긴다", () => {
+    for (const digit of [1, 2, 5, 9]) {
+      expect(mapShortcut(keyEvent({ code: `Digit${digit}`, key: String(digit), metaKey: true }), macCtx)).toBe("select-tab");
+    }
+    expect(mapShortcut(keyEvent({ code: "Digit1", key: "!", metaKey: true, shiftKey: true }), macCtx)).toBeNull();
+    expect(mapShortcut(keyEvent({ code: "Digit1", key: "¡", metaKey: true, altKey: true }), macCtx)).toBeNull();
+    expect(mapShortcut(keyEvent({ code: "Digit1", key: "1", metaKey: true, repeat: true }), macCtx)).toBeNull();
+    expect(mapShortcut(keyEvent({ code: "Digit0", key: "0", metaKey: true }), macCtx)).toBe("zoom-reset");
+    for (const ctx of [winCtx, linuxCtx]) {
+      // Ctrl+Shift+6은 vim의 Ctrl+^, Ctrl+2·Ctrl+Shift+2는 NUL, Alt+숫자는 Meta 인자다.
+      for (const event of [
+        { code: "Digit6", key: "^", ctrlKey: true, shiftKey: true },
+        { code: "Digit2", key: "2", ctrlKey: true },
+        { code: "Digit1", key: "1", altKey: true },
+      ]) {
+        expect(mapShortcut(keyEvent(event), ctx), `${ctx.platform}:${event.code}`).toBeNull();
+      }
+    }
+  });
+
+  it("탭 번호가 고르는 위치: 1–8은 그 번째, 9는 마지막, 없는 번째·숫자가 아닌 키는 null", () => {
+    expect(tabIndexForKey("Digit1", 3)).toBe(0);
+    expect(tabIndexForKey("Digit3", 3)).toBe(2);
+    expect(tabIndexForKey("Digit4", 3)).toBeNull();
+    expect(tabIndexForKey("Digit9", 3)).toBe(2);
+    expect(tabIndexForKey("Digit9", 12)).toBe(11);
+    expect(tabIndexForKey("Digit9", 0)).toBeNull();
+    expect(tabIndexForKey("Digit0", 3)).toBeNull();
+    expect(tabIndexForKey("KeyT", 3)).toBeNull();
+  });
+
+  it("다른 동작을 Cmd+숫자로 옮기면 탭 번호와 겹친다고 거절하고, 새 탭은 다른 조합으로 옮길 수 있다", () => {
+    const cmd1 = { code: "Digit1", ctrl: false, meta: true, shift: false };
+    expect(validateShortcutOverrides({ palette: cmd1 }, "darwin")).toEqual([["palette", "conflicts-default:select-tab"]]);
+    const moved = { code: "KeyN", ctrl: false, meta: true, shift: true };
+    expect(validateShortcutOverrides({ "new-tab": moved }, "darwin")).toEqual([]);
+    const ctx = { ...macCtx, overrides: { "new-tab": moved } };
+    expect(mapShortcut(keyEvent({ code: "KeyN", key: "N", metaKey: true, shiftKey: true }), ctx)).toBe("new-tab");
+    expect(mapShortcut(keyEvent({ code: "KeyT", key: "t", metaKey: true }), ctx)).toBeNull();
+  });
+});
+
+describe("mapShortcut — 창 최대화", () => {
+  it("darwin Cmd+Shift+Enter, windows/linux Ctrl+Shift+Enter — 맨 Cmd+Enter·Shift+Enter·Ctrl+Enter와 길게 누름은 터미널에 남긴다", () => {
+    expect(mapShortcut(keyEvent({ code: "Enter", key: "Enter", metaKey: true, shiftKey: true }), macCtx)).toBe("maximize-pane");
+    expect(mapShortcut(keyEvent({ code: "Enter", key: "Enter", metaKey: true }), macCtx)).toBeNull();
+    expect(mapShortcut(keyEvent({ code: "Enter", key: "Enter", shiftKey: true }), macCtx)).toBeNull();
+    expect(mapShortcut(keyEvent({ code: "Enter", key: "Enter", metaKey: true, shiftKey: true, repeat: true }), macCtx)).toBeNull();
+    for (const ctx of [winCtx, linuxCtx]) {
+      expect(mapShortcut(keyEvent({ code: "Enter", key: "Enter", ctrlKey: true, shiftKey: true }), ctx)).toBe("maximize-pane");
+      expect(mapShortcut(keyEvent({ code: "Enter", key: "Enter", ctrlKey: true }), ctx)).toBeNull();
+      expect(mapShortcut(keyEvent({ code: "Enter", key: "Enter", shiftKey: true }), ctx)).toBeNull();
+    }
+    expect(OVERRIDABLE_ACTIONS).toContain("maximize-pane");
+  });
+});
+
+describe("mapShortcut — 화면 지우기", () => {
+  it("darwin Cmd+K, windows/linux Ctrl+Shift+K — 맨 Ctrl+K(셸의 kill-line)와 Cmd+Shift+K는 터미널에 남긴다", () => {
+    expect(mapShortcut(keyEvent({ code: "KeyK", key: "k", metaKey: true }), macCtx)).toBe("clear-terminal");
+    expect(mapShortcut(keyEvent({ code: "KeyK", key: "K", metaKey: true, shiftKey: true }), macCtx)).toBeNull();
+    for (const ctx of [macCtx, winCtx, linuxCtx]) {
+      expect(mapShortcut(keyEvent({ code: "KeyK", key: "k", ctrlKey: true }), ctx)).toBeNull();
+    }
+    for (const ctx of [winCtx, linuxCtx]) {
+      expect(mapShortcut(keyEvent({ code: "KeyK", key: "K", ctrlKey: true, shiftKey: true }), ctx)).toBe("clear-terminal");
+    }
+    expect(OVERRIDABLE_ACTIONS).toContain("clear-terminal");
   });
 });

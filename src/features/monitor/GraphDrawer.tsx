@@ -60,7 +60,7 @@ function OpenGraphDrawer(): JSX.Element {
                   : t("monitor.graph.awaitingSamples")}
               </span>
             </figcaption>
-            <MetricChart metric={key} values={values} />
+            <MetricChart metric={key} values={values} scaleMax={meta?.scaleMax ?? null} />
           </figure>
         ))}
       </div>
@@ -74,14 +74,15 @@ function formatGraphValue(metric: GraphMetricKey, value: number | null): string 
   return formatBytesPerSec(value);
 }
 
-function MetricChart({ metric, values }: { metric: GraphMetricKey; values: Array<number | null> }): JSX.Element {
+function MetricChart({ metric, values, scaleMax }: { metric: GraphMetricKey; values: Array<number | null>; scaleMax: number | null }): JSX.Element {
   const { t } = useI18n();
   const numeric = values.filter((v): v is number => v !== null);
   if (numeric.length === 0) {
     return <div className="sparkline sparkline-empty">{UNAVAILABLE}</div>;
   }
   const peak = Math.max(...numeric);
-  const span = Math.max(peak, 0.000001);
+  // 전체 용량이 있으면 그것을 위끝으로 — 최고값 기준이면 한가한 CPU도 선이 늘 맨 위에 붙어 꽉 찬 것처럼 보였다.
+  const span = Math.max(scaleMax ?? 0, peak, 0.000001);
   const width = 100;
   const height = 28;
   let d = "";
@@ -100,7 +101,7 @@ function MetricChart({ metric, values }: { metric: GraphMetricKey; values: Array
       <small>{t(metric === "diskFreeGiB" ? "monitor.graph.currentLow" : "monitor.graph.currentHigh", {
         current: formatGraphValue(metric, values[values.length - 1]),
         extreme: formatGraphValue(metric, metric === "diskFreeGiB" ? Math.min(...numeric) : peak),
-      })}</small>
+      })}{scaleMax !== null ? ` · ${t("monitor.graph.total", { total: formatGraphValue(metric, scaleMax) })}` : null}</small>
     </>
   );
 }

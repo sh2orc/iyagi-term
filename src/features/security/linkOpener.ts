@@ -59,11 +59,13 @@ export async function openExternal(raw: string, deps: OpenExternalDeps = {}): Pr
 /** https/http URL 후보 추출(링크 provider용). */
 export function findUrls(text: string): Array<{ start: number; end: number; url: string }> {
   const results: Array<{ start: number; end: number; url: string }> = [];
-  const pattern = /https?:\/\/[^\s'"<>)]+/gi;
+  const pattern = /https?:\/\/[^\s'"<>)`]+/gi;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(text)) !== null) {
-    const url = sanitizeUrl(match[0]);
-    if (url) results.push({ start: match.index, end: match.index + match[0].length, url });
+    // 문장 끝 구두점("…/repo." "…/a,")은 주소가 아니다 — 밑줄 범위(end)도 같이 줄인다.
+    const raw = match[0].replace(/[.,;:!?]+$/, "");
+    const url = sanitizeUrl(raw);
+    if (url) results.push({ start: match.index, end: match.index + raw.length, url });
   }
   return results;
 }

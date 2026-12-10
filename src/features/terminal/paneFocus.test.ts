@@ -1,7 +1,8 @@
 /** 분할 창 사이 이동 — 방향별 이웃 창 고르기(단축키 `focus-pane-*`). */
 
 import { describe, expect, it } from "vitest";
-import { neighborPane, type FocusDirection, type PaneBox } from "./paneFocus";
+import { neighborPane, treePaneBoxes, type FocusDirection, type PaneBox } from "./paneFocus";
+import { makeLeaf, type SplitNode } from "./splitTree";
 
 function box(leafId: string, left: number, top: number, width: number, height: number): PaneBox {
   return { leafId, left, top, width, height };
@@ -20,6 +21,25 @@ const moves = (panes: PaneBox[], from: string): Record<FocusDirection, string | 
   right: neighborPane(panes, from, "right"),
   up: neighborPane(panes, from, "up"),
   down: neighborPane(panes, from, "down"),
+});
+
+describe("treePaneBoxes", () => {
+  it("분할 비율대로 창 자리를 나눈다 — 화면에 그려지지 않은(최대화로 숨은) 창도 원래 자리를 안다", () => {
+    const tree: SplitNode = {
+      kind: "split", id: "row", axis: "row", ratio: 0.5,
+      first: { kind: "split", id: "col-1", axis: "column", ratio: 0.5, first: makeLeaf("a", "view-a"), second: makeLeaf("c", "view-c") },
+      second: { kind: "split", id: "col-2", axis: "column", ratio: 0.5, first: makeLeaf("b", "view-b"), second: makeLeaf("d", "view-d") },
+    };
+    const frame = { left: 0, top: 0, width: 1000, height: 800 };
+    expect(treePaneBoxes(tree, frame)).toEqual([GRID[0], GRID[2], GRID[1], GRID[3]]);
+    expect(moves(treePaneBoxes(tree, frame), "a")).toEqual({ left: null, right: "b", up: null, down: "c" });
+    // 비율이 고르지 않고 frame이 화면 안쪽에서 시작해도 자리를 그대로 옮긴다.
+    const uneven: SplitNode = { kind: "split", id: "row", axis: "row", ratio: 0.25, first: makeLeaf("a", "view-a"), second: makeLeaf("b", "view-b") };
+    expect(treePaneBoxes(uneven, { left: 10, top: 40, width: 800, height: 600 })).toEqual([
+      box("a", 10, 40, 200, 600),
+      box("b", 210, 40, 600, 600),
+    ]);
+  });
 });
 
 describe("neighborPane", () => {

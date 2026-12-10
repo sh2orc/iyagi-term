@@ -10,7 +10,7 @@
  * 렌더러(MissionErrorNotice)는 JSX가 필요해 별도 .tsx에 두고 여기서 재수출한다.
  */
 
-import type { MessageParams } from "../../i18n";
+import { resolveLanguage, useI18nStore, type MessageParams } from "../../i18n";
 import { formatClock } from "./viewUtils";
 
 export type MissionErrorAction = "resync" | "open_settings" | "retry" | "login" | "change_model" | "open_list";
@@ -226,10 +226,13 @@ export function missionError(t: MissionTranslate, cause: unknown): MissionUiErro
   }
 
   if (facts.code === "PROVIDER_RATE_LIMITED") {
+    const at = new Date(Date.now() + Math.max(0, facts.retryAfterMs ?? 0));
+    // 오늘 안이면 HH:MM, 그 뒤면 다른 한도 안내처럼 날짜까지 — 며칠 뒤 풀리는 한도가 "14:02"로만 보여 오늘로 읽혔다.
+    const time = at.toDateString() === new Date().toDateString()
+      ? formatClock(at.toISOString())
+      : at.toLocaleString(resolveLanguage(useI18nStore.getState().language));
     const message = facts.retryAfterMs !== null
-      ? t("missions.error.code.providerRateLimitedUntil", {
-          time: formatClock(new Date(Date.now() + Math.max(0, facts.retryAfterMs)).toISOString()),
-        })
+      ? t("missions.error.code.providerRateLimitedUntil", { time })
       : t("missions.error.code.providerRateLimited");
     return { code: facts.code, reasonCode: facts.reasonCode, message, detail, action: "change_model" };
   }

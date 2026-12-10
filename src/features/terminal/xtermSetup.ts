@@ -62,6 +62,20 @@ export function getSearchAddon(terminal: unknown): SearchAddon | null {
   return null;
 }
 
+/**
+ * 화면 지우기 뒤 검색 addon을 새로 단다. addon은 찾은 줄의 글자를 15초 동안 캐시하고(SearchLineCache) 줄바꿈·
+ * 커서 이동·크기 변경에만 버리는데, xterm clear()는 그중 어느 것도 내지 않는다 — 그대로 두면 지운 직후의 검색이
+ * 지운 줄을 계속 찾는다. 공개 API(dispose·loadAddon)만 쓴다.
+ */
+export function resetSearchAddon(terminal: unknown): void {
+  const previous = getSearchAddon(terminal);
+  if (!previous) return;
+  previous.dispose();
+  const fresh = new SearchAddon();
+  (terminal as { loadAddon(addon: SearchAddon): void }).loadAddon(fresh);
+  searchAddons.set(terminal as object, fresh);
+}
+
 /** 화면 스냅샷 직렬화(replaySnapshot.ts — 앱 재시작 때 저널 전체 재생을 건너뛴다). */
 const serializeAddons = new WeakMap<object, SerializeAddon>();
 
@@ -174,6 +188,7 @@ export function createDefaultTerminalFactory(options: TerminalFactoryOptions = {
       fontFamily,
       cursorStyle: prefs.cursorStyle ?? "block",
       cursorBlink: true,
+      macOptionIsMeta: prefs.optionAsMeta,
       // 박스·블록·파워라인 글자를 글꼴 대신 셀 크기로 직접 그린다 — WebGL
       // 렌더러에서만 효력이 있고 DOM 렌더러는 글꼴 그대로 그린다(xterm 계약).
       customGlyphs: true,
@@ -358,21 +373,21 @@ export function attachWebKitImeBridge(
   // 다음 입력부터 폴백 이벤트로 돌아갈 수 있으므로 영구 전환하지 않는다.
   let nativeCompositionActive = false;
   // 폴백 폰트의 한글 어드밴스는 2셀 격자보다 좁다(예: 0.865em vs 1.2em).
-  // preet를 격자 폭에 맞춰 늘려야 확정 시 글자가 오른쪽으로 점프하지
-  // 않는다. 폰트/크기별로 한 번만 측정한다.
-  let spacingCache: { fontSize: number; spacing: string } | null = null;
+  // 조합 중인 글자도 두 셀에 맞춘다. 글꼴과 셀 너비가 같으면 이전 측정값을 쓴다.
+  let spacingCache: { font: string; cellWidth: number; spacing: string } | null = null;
   const hangulLetterSpacing = (): string => {
     const cell = (internals as {
       _renderService?: { dimensions?: { css?: { cell?: { width: number } } } };
     })._renderService?.dimensions?.css?.cell;
     const options = (terminal as { options?: { fontFamily?: string; fontSize?: number } }).options;
     if (!cell || !options?.fontFamily) return "";
-    if (spacingCache && spacingCache.fontSize === options.fontSize) return spacingCache.spacing;
+    const font = `${options.fontSize ?? 13}px ${options.fontFamily}`;
+    if (spacingCache?.font === font && spacingCache.cellWidth === cell.width) return spacingCache.spacing;
     let spacing = "";
     try {
       const ctx = document.createElement("canvas").getContext("2d");
       if (ctx) {
-        ctx.font = `${options.fontSize ?? 13}px ${options.fontFamily}`;
+        ctx.font = font;
         const advance = ctx.measureText("한").width;
         const want = cell.width * 2;
         if (advance > 0 && want > advance) spacing = `${want - advance}px`;
@@ -380,7 +395,7 @@ export function attachWebKitImeBridge(
     } catch {
       // 측정 실패 시 격자 보정 없이 동작한다.
     }
-    spacingCache = { fontSize: options.fontSize ?? 0, spacing };
+    spacingCache = { font, cellWidth: cell.width, spacing };
     return spacing;
   };
   // 조합 중 .xterm 루트에 .ime-composing을 부여/해제한다 — CSS가 그때만
@@ -464,6 +479,10 @@ export function attachWebKitImeBridge(
     if (action.preventDefault && ev) ev.preventDefault();
     if (action.scheduleSettle) armSettle();
     if (action.holdTimerMs) armHold(action.holdTimerMs);
+    if (action.textarea !== undefined) {
+      note(`  -> textarea=${JSON.stringify(action.textarea)}`);
+      textarea.value = action.textarea;
+    }
     renderPreedit();
     // textarea 비우기는 이벤트 핸들러(onInput/onKeyDown/resync/settle-timer)가
     // 조합 continuation 여부를 보고 예약·취소·실행한다 — 여기서 즉시 비우면
@@ -821,35 +840,52 @@ export const browserResizeObserverFactory: NonNullable<RegistryDeps["createResiz
     ? new ResizeObserver(() => callback())
     : { observe: () => undefined, unobserve: () => undefined, disconnect: () => undefined };
 
+/** 줄바꿈으로 이어 붙여 보는 화면 줄의 상한(앞뒤 각각). */
+const MAX_WRAPPED_ROWS = 64;
+
 function makeUrlLinkProvider(term: ITerminal): ILinkProvider {
   return {
     provideLinks(bufferLineNumber: number, callback: (links: ILink[] | undefined) => void) {
       try {
         const buffer = term.buffer.active;
+        // 터미널이 자동 줄바꿈한 줄(isWrapped)은 앞 줄에 이어 한 줄로 본다 — 예전에는 화면 한 줄만 봐서, 폭을 넘는
+        // 긴 URL(`codex login`·OAuth 주소 등)이 첫 줄에서 잘린 주소로 열리고 다음 줄은 링크도 아니었다.
+        // shortcut: 앞뒤 MAX_WRAPPED_ROWS 줄까지만 잇는다 — 그보다 긴 한 줄짜리 URL이 보이면 늘린다.
         // Link positions are 1-based. getLine takes a 0-based buffer row.
-        const line = buffer.getLine(bufferLineNumber - 1);
-        const matches = line ? findUrls(line.translateToString(true)) : [];
-        if (!line || matches.length === 0) {
+        const row = bufferLineNumber - 1;
+        let first = row;
+        while (first > 0 && row - first < MAX_WRAPPED_ROWS && buffer.getLine(first)?.isWrapped) first--;
+        let last = row;
+        while (last - row < MAX_WRAPPED_ROWS && buffer.getLine(last + 1)?.isWrapped) last++;
+        // 글(빈 칸은 공백, 넓은 글자의 뒤 칸은 없음 — translateToString과 같다)과 UTF-16 단위마다의 칸.
+        const cell = buffer.getNullCell();
+        let text = "";
+        const cells: Array<{ x: number; y: number; width: number }> = [];
+        for (let y = first; y <= last; y++) {
+          const line = buffer.getLine(y);
+          if (!line) break;
+          // 다음 줄로 이어지는 줄 끝의 빈 칸(글자 없음)은 넓은 글자가 한 칸에 들어가지 못하고 넘어가며 남긴 자리다 —
+          // 글에 넣으면 URL이 거기서 끊긴다. 진짜 공백(" ")은 그대로 둔다.
+          let end = line.length;
+          while (y < last && end > 0 && line.getCell(end - 1, cell)?.getChars() === "") end--;
+          for (let x = 0; x < end; x++) {
+            line.getCell(x, cell);
+            const width = cell.getWidth();
+            if (width === 0) continue;
+            const chars = cell.getChars() || " ";
+            text += chars;
+            for (let i = 0; i < chars.length; i++) cells.push({ x, y, width });
+          }
+        }
+        const matches = findUrls(text.trimEnd()).filter(({ start, end }) => cells[start]!.y <= row && row <= cells[end - 1]!.y);
+        if (matches.length === 0) {
           callback(undefined);
           return;
         }
-        // Matches arrive in text order. Walk the cells once to translate UTF-16
-        // offsets into terminal columns, including wide glyphs and combining marks.
-        const cell = buffer.getNullCell();
-        let column = 0;
-        let offset = 0;
-        const columnAt = (textOffset: number): number => {
-          while (offset < textOffset && column < line.length) {
-            line.getCell(column, cell);
-            offset += cell.getChars().length || 1; // empty cells translate to spaces
-            column += cell.getWidth() || 1;
-          }
-          return column;
-        };
         const links = matches.map(({ start, end, url }) => ({
           range: {
-            start: { x: columnAt(start) + 1, y: bufferLineNumber },
-            end: { x: columnAt(end), y: bufferLineNumber },
+            start: { x: cells[start]!.x + 1, y: cells[start]!.y + 1 },
+            end: { x: cells[end - 1]!.x + cells[end - 1]!.width, y: cells[end - 1]!.y + 1 },
           },
           text: url,
           activate: (_event: unknown, text: string) => {

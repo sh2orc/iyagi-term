@@ -17,8 +17,9 @@
 
 import { CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu } from "@tauri-apps/api/menu";
 import { getVersion } from "@tauri-apps/api/app";
+import { version as bundledVersion } from "../../src-tauri/tauri.conf.json";
 import { resolveLanguage, translate, useI18nStore, type Language } from "../i18n";
-import { useNotificationStore } from "../features/notifications/notificationStore";
+import { oldestAwaitingSession, useNotificationStore } from "../features/notifications/notificationStore";
 import { detectShellProfiles } from "../features/terminal/shellDeps";
 import { profileDisplayLabel, type ShellProfile } from "../features/terminal/shellProfiles";
 import { effectiveBinding, type Platform } from "../features/terminal/shortcuts";
@@ -397,7 +398,6 @@ export function createNativeMenu<H>(api: NativeMenuApi<H>): NativeMenuInstaller 
   };
 
   const buildMenuBar = async (spec: NativeMenuSubmenuSpec[]): Promise<{ version: string; roots: MenuNode<H>[] }> => {
-    const version = await api.version();
     const roots: MenuNode<H>[] = [];
     try {
       for (const entry of spec) roots.push(await create(entry));
@@ -407,7 +407,12 @@ export function createNativeMenu<H>(api: NativeMenuApi<H>): NativeMenuInstaller 
       for (const root of roots) await closeTree(root);
       throw error;
     }
-    return { version, roots };
+    // About can show the bundled version until the native build reports its own.
+    const menuBar = { version: bundledVersion, roots };
+    void api.version()
+      .then((version) => { menuBar.version = version; })
+      .catch(() => undefined);
+    return menuBar;
   };
 
   async function run(): Promise<void> {
@@ -421,7 +426,9 @@ export function createNativeMenu<H>(api: NativeMenuApi<H>): NativeMenuInstaller 
       const preferences = usePreferences.getState();
       const storedDefaultShell = useShellProfileStore.getState().defaultProfileId;
       const notifications = useNotificationStore.getState();
-      const snapshot = nativeMenuSnapshot(useWorkbenchStore.getState(), {
+      const workbench = useWorkbenchStore.getState();
+      const panes = Object.values(workbench.panes);
+      const snapshot = nativeMenuSnapshot(workbench, {
         platform: current.platform,
         language,
         overrides: preferences.shortcutOverrides,
@@ -432,7 +439,11 @@ export function createNativeMenu<H>(api: NativeMenuApi<H>): NativeMenuInstaller 
           label: shellLabel(profile, language),
           isDefault: profile.id === storedDefaultShell,
         })),
-        notifications: { count: notifications.items.length, open: notifications.panelOpen },
+        notifications: {
+          count: notifications.items.length,
+          open: notifications.panelOpen,
+          awaiting: oldestAwaitingSession(notifications.items, (id) => panes.some((pane) => pane.sessionId === id)) !== null,
+        },
         paneFontSize: (leafId) => current.controller.paneFontSize(leafId),
         paneHasSelection: (leafId) => current.controller.paneHasSelection(leafId),
       });

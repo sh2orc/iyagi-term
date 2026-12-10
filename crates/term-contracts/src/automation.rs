@@ -116,13 +116,11 @@ pub struct AutomationSpec {
     /// 고칠 때 이미 지난 시각이면 거절한다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_at_ms: Option<u64>,
-    /// 자동 입력을 한 번이라도 보낸 뒤 사용자가 그 터미널에 직접 입력하면 그
-    /// 터미널에서는 멈춘다(규칙을 재개하거나 `resume_after_input_ms`가 지나면 풀린다).
+    /// 옛 설정 "직접 입력하면 멈춤". 저장된 규칙을 그대로 읽고 돌려주려고 받아 두기만 한다 — 규칙은
+    /// 초안만 알리므로 아무 효과가 없다.
     #[serde(default)]
     pub pause_on_user_input: bool,
-    /// 직접 입력으로 멈춘 터미널은 그 뒤 이 시간(ms) 동안 직접 입력이 없으면 다시 돈다.
-    /// 없으면 [`limits::DEFAULT_RESUME_AFTER_INPUT_MS`], 0이면 다시 돌지 않는다(재개를
-    /// 눌러야 풀린다).
+    /// 옛 설정 "다시 시작까지"(ms). 위와 같다 — 어떤 값이든 받고 쓰지 않는다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_after_input_ms: Option<u64>,
 }
@@ -148,8 +146,8 @@ pub enum AutomationTargetPhase {
     Watching,
     /// 조건은 찼지만 안전장치가 막았다(`reason_code`).
     Held,
-    /// 자동 입력 뒤 사용자가 직접 입력해 멈췄다. 규칙을 재개하거나, 직접 입력이
-    /// `resume_after_input_ms` 동안 없으면 풀린다.
+    /// 멈췄다(`reason_code`): 초안을 알리고 사람이 그 터미널에서 보내기를 기다리거나(`cli-draft`),
+    /// AI 연결 문제로 멈췄다(연결을 고치거나 규칙을 재개하면 풀린다).
     Paused,
     /// 이 터미널에서는 끝났다(`reason_code`).
     Done,
@@ -170,13 +168,19 @@ pub struct AutomationTargetState {
     pub next_fire_at_ms: Option<u64>,
     /// held·paused·done의 이유(`approval-pending`·`secret-prompt`·
     /// `unsent-input`·`user-typing`·`agent-missing`·`guard-suspended`·
-    /// `user-input`·`stop-phrase`·`max-fires`·`session-exited`·`ai-done`·`ai-hold`·
+    /// `cli-draft`·`stop-phrase`·`max-fires`·`session-exited`·`ai-done`·`ai-hold`·
     /// `ai-error`·`ai-rate-limited`·`ai-auth`·`ai-rejected` …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
     /// 이유를 풀어 쓴 한 줄(AI 호출이 실패한 원인 등 — 상한 [`limits::DETAIL_MAX`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    // AI 작성이나 터미널 쓰기가 진행 중이면 true. 이전 데몬과 유휴 대상은 생략한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight: Option<bool>,
+    /// 초안을 만든 뒤 같은 터미널에 새 출력이나 대화 변화가 있었다. 이전 데몬·초안이 아닌 대상은 생략한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_stale: Option<bool>,
 }
 
 /// 규칙 한 건(정의 + 상태 + 대상별 진행 상황).
@@ -208,7 +212,8 @@ pub enum AutomationChange {
     Fired,
     /// 조건이 찼지만 안전장치가 막았다(사람이 볼 일이 있는 이유만 흐른다).
     Held,
-    /// 사용자가 직접 입력해 한 터미널에서 멈췄다.
+    /// 한 터미널에서 멈췄다 — 초안을 알렸거나(`cli-draft`, 사람이 거기서 보내면 이어 간다) AI 연결이
+    /// 키·요청을 받지 않는다(연결을 고치거나 재개하면 풀린다).
     Paused,
     /// 한 터미널에서 끝났다.
     TargetDone,
@@ -277,6 +282,8 @@ pub enum AutomationAction {
     /// 그대로라 막히면 보내지 않고 그 이유를 보인다. 실행 중인 규칙만, 정의 교체와 함께
     /// 쓸 수 없다.
     FireNow,
+    /// 선택한 터미널의 오래된 AI 초안을 최신 맥락으로 다시 작성한다. `session_id`가 필요하다.
+    Regenerate,
 }
 
 /// `automation.update` params: 상태 동작 또는 정의 교체(둘 다 주면 정의를
@@ -290,6 +297,9 @@ pub struct AutomationUpdateParams {
     pub action: Option<AutomationAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<AutomationSpec>,
+    /// `regenerate`가 다시 작성할 초안의 터미널.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
 }
 
 /// `automation.delete` params.
@@ -459,10 +469,8 @@ pub mod limits {
     pub const MAX_FIRES: u32 = 10_000;
     /// 진행 없음 한도(연속 횟수) 상한.
     pub const MAX_STALL_LIMIT: u32 = 20;
-    /// 직접 입력으로 멈춘 뒤 다시 돌기까지 입력이 없어야 하는 시간(기본·하한·상한).
+    /// 옛 설정 "다시 시작까지"의 기본값 — 앱이 새 규칙에 그대로 적는다(데몬은 쓰지 않는다).
     pub const DEFAULT_RESUME_AFTER_INPUT_MS: u64 = 2 * 60 * 1_000;
-    pub const MIN_RESUME_AFTER_INPUT_MS: u64 = 10_000;
-    pub const MAX_RESUME_AFTER_INPUT_MS: u64 = 24 * 60 * 60 * 1_000;
     /// 고른 터미널 수 상한.
     pub const MAX_TARGETS: usize = 64;
     /// AI CLI 필터 항목 수·이름 길이 상한.
@@ -500,15 +508,6 @@ impl AutomationSpec {
             None
         } else {
             self.max_fires
-        }
-    }
-
-    /// 직접 입력으로 멈춘 뒤 다시 돌기까지 기다리는 시간(다시 돌지 않으면 None).
-    pub fn resume_after_input(&self) -> Option<u64> {
-        match self.resume_after_input_ms {
-            None => Some(limits::DEFAULT_RESUME_AFTER_INPUT_MS),
-            Some(0) => None,
-            Some(ms) => Some(ms),
         }
     }
 
@@ -646,11 +645,6 @@ impl AutomationSpec {
         }
         if self.end_at_ms == Some(0) {
             return Err("the end time is invalid");
-        }
-        if let Some(ms) = self.resume_after_input_ms {
-            if ms != 0 && !(MIN_RESUME_AFTER_INPUT_MS..=MAX_RESUME_AFTER_INPUT_MS).contains(&ms) {
-                return Err("the resume-after-input wait must be 0 or 10 s..=24 h");
-            }
         }
         Ok(())
     }
@@ -990,6 +984,21 @@ mod tests {
         assert!(s.validate().is_ok());
     }
 
+    /// 옛 설정(직접 입력하면 멈춤·다시 시작)이 든 저장본은 예전 범위 밖의 값이어도 읽히고, 다시 쓸 때 그대로
+    /// 남는다(이전 버전이 읽어도 같다).
+    #[test]
+    fn legacy_input_pause_fields_are_read_and_kept() {
+        let id = SessionId::generate();
+        let json = format!(
+            r#"{{"target":{{"kind":"sessions","session_ids":["{id}"]}},"trigger":{{"kind":"agent_done"}},"text":"continue","submit":true,"pause_on_user_input":true,"resume_after_input_ms":5}}"#
+        );
+        let s: AutomationSpec = serde_json::from_str(&json).unwrap();
+        assert!(s.validate().is_ok());
+        let back = serde_json::to_value(&s).unwrap();
+        assert_eq!(back["pause_on_user_input"], true);
+        assert_eq!(back["resume_after_input_ms"], 5);
+    }
+
     #[test]
     fn validate_rejects_out_of_range_triggers() {
         let too_fast = spec(AutomationTrigger::Every { interval_ms: 9_999 }, "ls");
@@ -1057,20 +1066,11 @@ mod tests {
         assert!(s.validate().is_err());
         s.max_fires = Some(3);
         assert!(s.validate().is_ok());
-        s.resume_after_input_ms = Some(9_999);
-        assert!(s.validate().is_err());
-        s.resume_after_input_ms = Some(limits::MAX_RESUME_AFTER_INPUT_MS + 1);
-        assert!(s.validate().is_err());
-        s.resume_after_input_ms = Some(0);
-        assert!(s.validate().is_ok());
-        assert_eq!(s.resume_after_input(), None);
-        s.resume_after_input_ms = None;
-        assert_eq!(
-            s.resume_after_input(),
-            Some(limits::DEFAULT_RESUME_AFTER_INPUT_MS)
-        );
-        s.resume_after_input_ms = Some(60_000);
-        assert!(s.validate().is_ok());
+        // 옛 설정 "다시 시작까지"는 어떤 값이든 받는다 — 쓰지 않으니 막을 까닭이 없다.
+        for legacy in [Some(0), Some(5), Some(u64::MAX), None] {
+            s.resume_after_input_ms = legacy;
+            assert!(s.validate().is_ok(), "{legacy:?}");
+        }
         s.stall_limit = Some(0);
         assert_eq!(
             s.validate().unwrap_err(),

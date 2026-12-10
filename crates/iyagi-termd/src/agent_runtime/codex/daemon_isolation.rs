@@ -109,12 +109,27 @@ mod tests {
         (dir, path)
     }
 
+    /// Ask until the probe answers: another test spawning a long-lived child at
+    /// the moment a probe creates its pipes can inherit the write end before
+    /// close-on-exec is set (macOS has no `pipe2`) and hold EOF past the probe
+    /// timeout. That answer is inconclusive and not cached, so the next lookup
+    /// probes again — the same as a spawn in the daemon.
+    fn answered(path: &Path) -> Vec<String> {
+        for _ in 0..3 {
+            let prefix = argv_prefix(path);
+            if !prefix.is_empty() {
+                return prefix;
+            }
+        }
+        Vec::new()
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_build_that_accepts_the_flag_gets_the_prefix() {
         let (_dir, path) = script("printf 'codex-cli 0.159.0\\n'");
         assert_eq!(
-            argv_prefix(&path),
+            answered(&path),
             vec!["--no-daemon".to_owned()],
             "any exit-0 answer to --no-daemon --version means the flag parses"
         );
@@ -146,22 +161,31 @@ mod tests {
     fn the_probe_runs_once_per_program_path() {
         let (dir, path) =
             script("printf 'codex-cli 0.159.0\\n' >> \"$0.calls\"; printf 'codex-cli 0.159.0\\n'");
+        let calls = path.with_extension("calls");
+        assert_eq!(answered(&path), vec!["--no-daemon".to_owned()]);
+        std::fs::remove_file(&calls).unwrap();
         assert_eq!(argv_prefix(&path), vec!["--no-daemon".to_owned()]);
-        assert_eq!(argv_prefix(&path), vec!["--no-daemon".to_owned()]);
-        let calls = std::fs::read_to_string(path.with_extension("calls")).unwrap();
-        assert_eq!(
-            calls.trim(),
-            "codex-cli 0.159.0",
+        assert!(
+            !calls.exists(),
             "the second lookup was served from the cache"
         );
         // A second program path is probed independently.
         let other = dir.path().join("codex-other");
         std::fs::copy(&path, &other).unwrap();
-        let _ = std::fs::remove_file(path.with_extension("calls"));
-        assert_eq!(argv_prefix(&other), vec!["--no-daemon".to_owned()]);
-        assert!(
-            !path.with_extension("calls").exists(),
-            "the first path was not probed again"
+        assert_eq!(answered(&other), vec!["--no-daemon".to_owned()]);
+        assert!(!calls.exists(), "the first path was not probed again");
+        assert!(dir.path().join("codex-other.calls").exists());
+    }
+
+    /// A probe that could not tell (timed out) is not cached: the next lookup
+    /// asks again instead of dropping the flag for good.
+    #[test]
+    #[cfg(unix)]
+    fn an_inconclusive_probe_is_asked_again() {
+        let (_dir, path) = script(
+            "if [ ! -e \"$0.once\" ]; then : > \"$0.once\"; sleep 30; fi\nprintf 'codex-cli 0.159.0\\n'",
         );
+        assert!(argv_prefix(&path).is_empty(), "timed out — could not tell");
+        assert_eq!(answered(&path), vec!["--no-daemon".to_owned()]);
     }
 }

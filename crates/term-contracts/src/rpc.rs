@@ -10,6 +10,7 @@ use crate::error::RpcError;
 use crate::ids::ConnectionId;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const IROH_ALPN: &[u8] = b"iyagi/terminal/1";
 /// `u32 LE length + UTF-8 JSON`, hard maximum 65,536 bytes including prefix.
 pub const MAX_FRAME_BYTES: usize = 65_536;
 /// Nesting depth cap for decoded JSON.
@@ -235,16 +236,25 @@ pub enum RpcEventKind {
     /// [`crate::automation::AutomationChangedPayload`].
     #[serde(rename = "automation.changed")]
     AutomationChanged,
+    /// A terminal summary changed. Payload: [`crate::summary::SummaryUpdatedPayload`].
+    #[serde(rename = "summary.updated")]
+    SummaryUpdated,
 }
 
-/// First control-connection message (must arrive within 2s).
+/// First connection message (must arrive within 2s).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct HelloParams {
+    #[serde(default)]
     pub client_id: String,
-    /// One-shot secret; redacted from every log surface.
+    /// Local runtime token, or empty for a remotely paired control/pair hello.
+    #[serde(default)]
     pub token: String,
     pub role: HelloRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -253,6 +263,15 @@ pub struct HelloParams {
 pub enum HelloRole {
     Control,
     Data,
+    Pair,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PairHelloResult {
+    pub device_id: String,
+    pub host_id: String,
+    pub host_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -298,6 +317,21 @@ pub mod methods {
     pub const WORKLOAD_RESUME: &str = "workload.resume";
     pub const GUARD_SET_POLICY: &str = "guard.set_policy";
     pub const RETENTION_SET_LIMIT: &str = "retention.set_limit";
+    pub const REMOTE_STATUS: &str = "remote.status";
+    pub const REMOTE_ENABLE: &str = "remote.enable";
+    pub const REMOTE_DISABLE: &str = "remote.disable";
+    pub const REMOTE_PAIR_BEGIN: &str = "remote.pair_begin";
+    pub const REMOTE_DEVICES: &str = "remote.devices";
+    pub const REMOTE_REVOKE: &str = "remote.revoke";
+    pub const HOST_INFO: &str = "host.info";
+    pub const HOST_LIST_CLIS: &str = "host.list_clis";
+    pub const HOST_LOCATE_PROGRAM: &str = "host.locate_program";
+    pub const HOST_LIST_SHELLS: &str = "host.list_shells";
+    pub const HOST_QUERY_VERSION: &str = "host.query_version";
+    pub const HOST_GIT_BRANCH: &str = "host.git_branch";
+    pub const HOST_UPLOAD_BEGIN: &str = "host.upload_begin";
+    pub const HOST_UPLOAD_CHUNK: &str = "host.upload_chunk";
+    pub const HOST_UPLOAD_END: &str = "host.upload_end";
     pub const REMOTE_LIST_HOSTS: &str = "remote.list_hosts";
     pub const REMOTE_UPSERT_HOST: &str = "remote.upsert_host";
     pub const REMOTE_REMOVE_HOST: &str = "remote.remove_host";
@@ -322,6 +356,11 @@ pub mod methods {
     pub const AUTOMATION_AI_CLEAR: &str = "automation.ai.clear";
     pub const AUTOMATION_AI_TEST: &str = "automation.ai.test";
     pub const AUTOMATION_AI_MODELS: &str = "automation.ai.models";
+    pub const SUMMARY_LIST: &str = "summary.list";
+    pub const SUMMARY_SET: &str = "summary.set";
+    pub const SUMMARY_RUN_NOW: &str = "summary.run_now";
+    pub const SUMMARY_CONFIG_GET: &str = "summary.config_get";
+    pub const SUMMARY_CONFIG_SET: &str = "summary.config_set";
     pub const GATEWAY_STATUS: &str = "gateway.status";
     pub const GATEWAY_SET_POLICY: &str = "gateway.set_policy";
     pub const DAEMON_SHUTDOWN: &str = "daemon.shutdown";
@@ -392,6 +431,42 @@ mod tests {
             decode_frame(&mut cursor),
             Err(FrameError::Truncated)
         ));
+    }
+
+    #[test]
+    fn remote_hello_fields_are_optional_for_existing_clients() {
+        let legacy = serde_json::json!({
+            "client_id": "old-client",
+            "token": "runtime-token",
+            "role": "control"
+        });
+        let hello: HelloParams = serde_json::from_value(legacy).expect("legacy hello");
+        assert_eq!(hello.role, HelloRole::Control);
+        let encoded = serde_json::to_value(hello).expect("serialize");
+        assert!(encoded.get("pairing_code").is_none());
+
+        let pair: HelloParams = serde_json::from_value(serde_json::json!({
+            "role": "pair",
+            "pairing_code": "ABCDEFGH",
+            "device_name": "phone"
+        }))
+        .expect("pair hello without local credentials");
+        assert_eq!(pair.role, HelloRole::Pair);
+        assert_eq!(pair.pairing_code.as_deref(), Some("ABCDEFGH"));
+    }
+
+    #[test]
+    fn pair_hello_result_round_trips() {
+        let result = PairHelloResult {
+            device_id: "device-1".into(),
+            host_id: "host-1".into(),
+            host_name: "mac-mini".into(),
+        };
+        let encoded = serde_json::to_value(&result).expect("serialize");
+        assert_eq!(
+            serde_json::from_value::<PairHelloResult>(encoded).expect("deserialize"),
+            result
+        );
     }
 
     #[test]

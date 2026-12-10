@@ -5,12 +5,18 @@ import {
   markTerminalActivity,
   recordSessionOutput,
   sessionLastOutputAt,
+  setVisibleOutputSessions,
   useTerminalActivity,
 } from "./activity";
 
 describe("terminal activity", () => {
   beforeEach(() => vi.useFakeTimers());
-  afterEach(() => { for (const id of useTerminalActivity.getState().sessions) clearTerminalActivity(id); vi.useRealTimers(); });
+  afterEach(() => {
+    const activity = useTerminalActivity.getState();
+    for (const id of new Set([...activity.sessions, ...activity.unread])) clearTerminalActivity(id);
+    setVisibleOutputSessions([]);
+    vi.useRealTimers();
+  });
   it("goes idle after three seconds and renews only for new activity", () => {
     expect(useTerminalActivity.getState().sessions.size).toBe(0);
     markTerminalActivity("a");
@@ -34,7 +40,12 @@ describe("terminal activity", () => {
 
 describe("마지막 출력 시각(경과 배지용)", () => {
   beforeEach(() => vi.useFakeTimers());
-  afterEach(() => { for (const id of useTerminalActivity.getState().sessions) clearTerminalActivity(id); vi.useRealTimers(); });
+  afterEach(() => {
+    const activity = useTerminalActivity.getState();
+    for (const id of new Set([...activity.sessions, ...activity.unread])) clearTerminalActivity(id);
+    setVisibleOutputSessions([]);
+    vi.useRealTimers();
+  });
 
   it("idle 전환으로 지워지지 않고 세션 종료 때 지워진다", () => {
     recordSessionOutput("a");
@@ -69,5 +80,30 @@ describe("마지막 출력 시각(경과 배지용)", () => {
 
   it("기록 없는 세션은 null — 배지를 띄우지 않는 근거", () => {
     expect(sessionLastOutputAt("unknown")).toBeNull();
+  });
+});
+
+
+describe("미확인 출력", () => {
+  afterEach(() => {
+    clearTerminalActivity("a");
+    setVisibleOutputSessions([]);
+  });
+
+  it("보이는 세션은 바로 읽고, 숨은 세션만 한 번 미확인으로 바꾼다", () => {
+    recordSessionOutput("a");
+    expect(useTerminalActivity.getState().unread.has("a")).toBe(true);
+    const unread = useTerminalActivity.getState();
+    recordSessionOutput("a");
+    expect(useTerminalActivity.getState()).toBe(unread);
+
+    setVisibleOutputSessions(["a"]);
+    expect(useTerminalActivity.getState().unread.has("a")).toBe(false);
+    recordSessionOutput("a");
+    expect(useTerminalActivity.getState().unread.has("a")).toBe(false);
+
+    setVisibleOutputSessions([]);
+    recordSessionOutput("a");
+    expect(useTerminalActivity.getState().unread.has("a")).toBe(true);
   });
 });

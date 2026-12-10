@@ -5,7 +5,7 @@ import { useWorkbenchStore, type PaneExitInfo, type PaneMeta } from "../../store
 import type { SessionController } from "./sessionController";
 import { agentMissionMenuItems, TerminalPane } from "./TerminalPane";
 import type { AgentStatus } from "../../generated/AgentStatus";
-import { t } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import { clearTerminalActivity, recordSessionOutput } from "./activity";
 
 // React's server snapshot is fixed when the Zustand store is created. Read the
@@ -21,6 +21,17 @@ vi.mock("../../store/workbenchStore", async (importOriginal) => {
     ),
   };
 });
+
+// useI18n의 언어도 서버 렌더에서는 처음 값에 고정된다 — 시험이 고른 언어를 읽게 한다.
+vi.mock("../../i18n", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../i18n")>();
+  return {
+    ...actual,
+    useI18n: () => ({ language: actual.resolveLanguage(actual.useI18nStore.getState().language), t: actual.t }),
+  };
+});
+
+const initialLanguage = useI18nStore.getState().language;
 
 const pane: PaneMeta = {
   leafId: "leaf-1",
@@ -240,11 +251,19 @@ describe("이어서 열 수 있는 종료 pane 오버레이(04-ui §5)", () => {
       expect(html).toContain(">~/iyagi<");
       expect(html).toContain(`${t("terminal.resume.cwdLabel")}: /work/iyagi`);
       // 헤더의 cwd도 같은 규칙, 툴팁은 원문.
-      expect(html).toContain('<span class="pane-cwd">~/other</span>');
+      expect(html).toContain('<span class="pane-cwd"><span class="pane-cwd-dir">~/</span><span class="pane-cwd-base">other</span></span>');
       expect(html).toContain('title="/work/other"');
     } finally {
       useWorkbenchStore.setState({ homeDir: null });
     }
+  });
+
+  it("헤더 경로는 마지막 폴더 이름을 따로 그린다 — 좁은 창에서는 앞쪽부터 줄어든다", () => {
+    // 예전에는 경로 끝이 잘려 좁은 분할 창들이 모두 "/Users/dev/work/comp…"로 같아 보였다.
+    const posix = renderPaneWith({ cwd: "/Users/dev/work/company/services/billing-api" });
+    expect(posix).toContain('<span class="pane-cwd-dir">/Users/dev/work/company/services/</span><span class="pane-cwd-base">billing-api</span>');
+    const windows = renderPaneWith({ cwd: "C:\\work\\services\\billing-worker" });
+    expect(windows).toContain('<span class="pane-cwd-dir">C:\\work\\services\\</span><span class="pane-cwd-base">billing-worker</span>');
   });
 
   it("세션 이름 툴팁에 전체 id와 그 CLI의 재개 명령을 넣는다(배지와 같은 규칙)", () => {
@@ -270,6 +289,33 @@ describe("이어서 열 수 있는 종료 pane 오버레이(04-ui §5)", () => {
   it.each(quietExits)("%s는 세 줄 그대로 — 사유 줄을 붙이지 않는다", (_label, exit) => {
     const html = renderPaneWith({ phase: "exited", sessionId: null, workloadId: null, resume, exit });
     expect(html).not.toContain("pane-exit-reason");
+  });
+
+  it("이어서 열 대화가 둘 이상이면(데몬 재시작 등) 한 번에 여는 버튼을 더한다 — 같은 대화·줄에 선 pane은 세지 않는다", () => {
+    const other = { ...resume, recordId: "rec-2", agentSessionId: "fedcba9876543210" };
+    const self: PaneMeta = { ...pane, phase: "exited", resume };
+    const withPanes = (...extra: PaneMeta[]) => {
+      useWorkbenchStore.setState({
+        panes: Object.fromEntries([self, ...extra].map((p) => [p.leafId, p])),
+        focusedLeafId: pane.leafId,
+      });
+      return renderToStaticMarkup(
+        <ControllerContext.Provider value={{} as SessionController}>
+          <TerminalPane leafId={pane.leafId} />
+        </ControllerContext.Provider>,
+      );
+    };
+    const openAll = (n: number) => t("terminal.resume.openAll", { n });
+    const exited = (leafId: string, info: typeof resume, extra: Partial<PaneMeta> = {}): PaneMeta =>
+      ({ ...pane, leafId, viewId: `view-${leafId}`, phase: "exited", resume: info, ...extra });
+
+    expect(withPanes()).not.toContain(openAll(1));
+    expect(withPanes(exited("leaf-2", resume))).not.toContain("모두 이어서 열기");
+    expect(withPanes(exited("leaf-2", other, { pendingStart: "turn" }))).not.toContain("모두 이어서 열기");
+    expect(withPanes(exited("leaf-2", other, { phase: "live" }))).not.toContain("모두 이어서 열기");
+    const html = withPanes(exited("leaf-2", other), exited("leaf-3", resume));
+    expect(html).toContain(`>${openAll(2)}</button>`);
+    expect(html).toContain(t("terminal.resume.openAll.title", { n: 2 }));
   });
 
   it("재개 기록이 없으면 기존 종료 오버레이 그대로다", () => {
@@ -415,6 +461,7 @@ describe("마지막 출력 경과 배지(에이전트 pane)", () => {
   afterEach(() => {
     clearTerminalActivity(pane.sessionId ?? "session-1");
     vi.useRealTimers();
+    useI18nStore.setState({ language: initialLanguage });
   });
 
   /** 시각을 고정하고 pane 세션의 마지막 출력을 elapsedMs 전으로 둔다. */
@@ -430,9 +477,20 @@ describe("마지막 출력 경과 배지(에이전트 pane)", () => {
 
     expect(html).toContain("pane-last-output");
     expect(html).toContain(t("terminal.pane.lastOutput.label", { elapsed: t("terminal.pane.lastOutput.minutes", { n: 1 }) }));
-    // 절대 시각은 툴팁에 — 배지 텍스트와 함께 근거를 남긴다.
-    expect(html).toContain(t("terminal.pane.lastOutput.tooltip", { time: new Date("2026-01-15T14:00:00").toLocaleTimeString() }));
     expect(html).not.toContain("pane-last-output stale");
+  });
+
+  it.each([
+    ["ko", /오후\s2:00:00/],
+    ["en", /2:00:00\sPM/],
+  ] as const)("툴팁의 마지막 출력 시각은 시스템이 아닌 앱 언어로 쓴다 (%s)", (language, time) => {
+    // 절대 시각은 툴팁에 — 배지 텍스트와 함께 근거를 남긴다. 한국어 화면에 "2:00:00 PM"이 섞여 나왔다.
+    useI18nStore.setState({ language });
+    seedLastOutput(90_000);
+    const html = renderPaneWith({ phase: "live", agent });
+    const tooltip = t("terminal.pane.lastOutput.tooltip", { time: new Date("2026-01-15T14:00:00").toLocaleTimeString(language) });
+    expect(tooltip).toMatch(time);
+    expect(html).toContain(`title="${tooltip}"`);
   });
 
   it("30분 이상 조용하면 한 단계 더 강조한다", () => {

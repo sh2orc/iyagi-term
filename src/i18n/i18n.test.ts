@@ -3,12 +3,13 @@
  * 그리고 섹션별 ko/en 키 집합 동일성(번역 누락 방지).
  */
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_LANGUAGE,
   createI18nStore,
   detectLanguage,
   formatMessage,
+  resolveLanguage,
   translate,
   useI18nStore,
 } from "./core";
@@ -21,6 +22,7 @@ import { profilesSection } from "./sections/profiles";
 import { missionsSection } from "./sections/missions";
 import { scheduleSection } from "./sections/schedule";
 import { autoContinueSection } from "./sections/autoContinue";
+import { automationSection } from "./sections/automation";
 
 describe("formatMessage", () => {
   it("substitutes {name} placeholders", () => {
@@ -49,18 +51,38 @@ describe("translate", () => {
 });
 
 describe("detectLanguage", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
   it("returns the default language when navigator is absent (node)", () => {
     expect(detectLanguage()).toBe(DEFAULT_LANGUAGE);
   });
 
-  it("maps ko* → ko, anything else → en (브라우저 환경 흉내)", () => {
+  it("detects Korean and English from the primary language when the preference list is unavailable", () => {
     // window까지 붙여야 브라우저 경로로 들어간다(node에선 window가 없다).
     vi.stubGlobal("window", {});
     vi.stubGlobal("navigator", { language: "ko-KR" });
     expect(detectLanguage()).toBe("ko");
     vi.stubGlobal("navigator", { language: "en-US" });
     expect(detectLanguage()).toBe("en");
-    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    { languages: ["ja-JP", "KO-kr", "en-US"], expected: "ko" },
+    { languages: ["fr-CA", "en-GB", "ko-KR"], expected: "en" },
+    { languages: ["kok-IN", "fr-FR"], expected: "en" },
+  ])("uses the first supported language in $languages for automatic mode", ({ languages, expected }) => {
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("navigator", { language: languages[0], languages });
+
+    expect(resolveLanguage(null)).toBe(expected);
+    expect(resolveLanguage("ko")).toBe("ko");
+    expect(resolveLanguage("en")).toBe("en");
+  });
+
+  it("uses the primary language when the webview provides an empty preference list", () => {
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("navigator", { language: "ko-KR", languages: [] });
+    expect(resolveLanguage(null)).toBe("ko");
   });
 });
 
@@ -75,6 +97,7 @@ describe("ko/en key parity (번역 누락 방지)", () => {
     missions: missionsSection,
     schedule: scheduleSection,
     autoContinue: autoContinueSection,
+    automation: automationSection,
   };
 
   it.each(Object.keys(sections))("%s 섹션의 ko/en 키 집합이 동일하다", (name) => {

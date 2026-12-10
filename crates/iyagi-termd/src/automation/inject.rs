@@ -1,4 +1,4 @@
-//! 대신 입력하기 — 자동 입력 규칙·예약 명령·자동 continue가 함께 쓰는 쓰기 경로.
+//! 대신 입력하기 — 예약 명령의 쓰기 경로(규칙·자동 continue는 치지 않고 알린다).
 //!
 //! 글자와 Enter를 한 덩이로 쓰지 않는다. 붙여넣기를 알아보는 AI CLI(Claude Code·
 //! Codex·Gemini …)는 한 번에 읽은 글자 뒤의 Enter를 붙여넣은 줄바꿈으로 받아
@@ -13,8 +13,9 @@
 //! 넣으므로 Codex에는 글자를 늘 괄호 붙여넣기로 감싸 끝을 분명히 한다
 //! ([`pastes_every_text`]).
 //!
-//! 자동 입력 규칙은 입력 줄에 치다 만 글(사람의 초안, Enter가 먹히지 않아 남은 지난
-//! 보냄)이 있어도 멈추지 않는다 — [`type_into`]가 그 글을 먼저 지우고 친다.
+//! 입력 줄을 지우는 키(Ctrl-U 등)는 치지 않는다. 치다 만 글(사람의 초안, Enter가 먹히지
+//! 않아 남은 지난 보냄)이 있으면 차례를 잡지 못하고(`unsent-input`) 사람이 보내거나 지울
+//! 때까지 기다린다 — AI CLI가 끝나는 틈에 지우는 키가 셸에 닿으면 사람의 줄을 지운다.
 //!
 //! 부르는 쪽이 `claim_injection`으로 차례를 먼저 잡는다. 닿은 결과(`note_delivered`)와
 //! 남긴 글자(`note_left_unsent`)는 여기서 적는다.
@@ -39,8 +40,6 @@ const ECHO_QUIET_MS: u64 = 150;
 const SUBMIT_MAX_WAIT: Duration = Duration::from_millis(2_000);
 /// 기다리는 동안 살피는 간격.
 const POLL: Duration = Duration::from_millis(20);
-/// 치다 만 글을 지울 때 비우는 줄 수의 상한.
-const CLEAR_LINES: usize = 40;
 
 /// 쓰기마다 새 input_id(actor의 멱등 dedup이 지난 쓰기를 재생하지 않게).
 static INPUT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -56,8 +55,8 @@ pub enum TypeError {
     /// 못했다) — 보내지 않은 글자가 입력 줄에 남았다. 다시 치면 그 아래에 쌓이므로
     /// 다시 하지 않는다.
     LeftUnsent,
-    /// 사람이 치기 시작했거나 규칙의 보낼 조건이 사라졌다. 보낼 글은 아직 치지 않았다.
-    Interrupted,
+    /// 차례를 잡은 뒤 화면·입력 상태가 바뀌어 보낼 글을 쓰기 전에 막혔다.
+    Guarded(&'static str),
 }
 
 impl TypeError {
@@ -67,13 +66,13 @@ impl TypeError {
             TypeError::Blocked => "input-blocked",
             TypeError::Failed => "write-failed",
             TypeError::LeftUnsent => "left-unsent",
-            TypeError::Interrupted => "user-typing",
+            TypeError::Guarded(reason) => reason,
         }
     }
 }
 
 /// `text`를 치고, `submit`이면 Enter를 따로 친다. `attempt_ms`는 `claim_injection`이
-/// 준 시각이다.
+/// 준 시각이다. `block`은 쓰기마다 바로 앞에서 다시 묻는 부르는 쪽의 막는 이유다.
 pub fn type_text(
     state: &DaemonState,
     actor: &SessionActorHandle,
@@ -81,75 +80,31 @@ pub fn type_text(
     attempt_ms: u64,
     text: &str,
     submit: bool,
+    block: impl Fn() -> Option<&'static str>,
 ) -> Result<(), TypeError> {
-    type_into(
-        state,
-        actor,
-        Input {
-            session_id,
-            attempt_ms,
-            text,
-            submit,
-            clear_draft: false,
-        },
-        || true,
-    )
-}
-
-pub(super) struct Input<'a> {
-    pub session_id: &'a SessionId,
-    pub attempt_ms: u64,
-    pub text: &'a str,
-    pub submit: bool,
-    /// 규칙에서만 사용한다. 입력 줄에 남은 초안이 있으면 먼저 지운다.
-    pub clear_draft: bool,
-}
-
-pub(super) fn type_into(
-    state: &DaemonState,
-    actor: &SessionActorHandle,
-    input: Input<'_>,
-    still_allowed: impl Fn() -> bool,
-) -> Result<(), TypeError> {
-    let Input {
-        session_id,
-        attempt_ms,
-        text,
-        submit,
-        clear_draft,
-    } = input;
     let agent = pane_agent(state, session_id);
-    if clear_draft {
-        if !still_allowed() {
-            return Err(TypeError::Interrupted);
+    let write_allowed = |bytes: &[u8]| {
+        if let Some(reason) = super::block_after_claim(session_id, attempt_ms, state.now_ms()) {
+            return Err(TypeError::Guarded(reason));
         }
-        let cleared_at = state.now_ms();
-        write(actor, &clear_bytes(agent.is_some()))?;
-        if !wait_for_echo(state, session_id, cleared_at) {
-            return Err(TypeError::Interrupted);
+        if let Some(reason) = block() {
+            return Err(TypeError::Guarded(reason));
         }
-    }
+        write(actor, bytes)
+    };
     let typed = !text.is_empty();
     if typed {
         let typed_at = state.now_ms();
         let wrap = super::bracketed_paste(session_id)
             && (has_line_break(text) || pastes_every_text(agent.as_deref()));
-        if !still_allowed() {
-            return Err(TypeError::Interrupted);
-        }
-        write(actor, &text_bytes(text, wrap))?;
+        write_allowed(&text_bytes(text, wrap))?;
         if submit && !wait_for_echo(state, session_id, typed_at) {
             super::note_left_unsent(session_id);
             return Err(TypeError::LeftUnsent);
         }
     }
     if submit {
-        let enter = if still_allowed() {
-            write(actor, b"\r")
-        } else {
-            Err(TypeError::Interrupted)
-        };
-        if let Err(error) = enter {
+        if let Err(error) = write_allowed(b"\r") {
             if typed {
                 super::note_left_unsent(session_id);
                 return Err(TypeError::LeftUnsent);
@@ -174,23 +129,6 @@ fn text_bytes(text: &str, wrap: bool) -> Vec<u8> {
     } else {
         body.into_bytes()
     }
-}
-
-/// 입력 줄을 비우는 키. 줄 끝으로 가서(Ctrl-E) 그 줄을 지우고(Ctrl-U) 앞 줄과
-/// 잇기(Backspace)를 되풀이한다 — 여러 줄 초안(Enter가 줄바꿈으로 들어가 남은 지난
-/// 보냄 포함)도 비운다. 빈 줄에서는 아무 일도 하지 않는다(Claude Code 2.1.337·Codex
-/// 0.149에서 한 줄·끝 줄바꿈·세 줄·빈 줄 모두 확인). Ctrl-C·Esc는 쓰지 않는다 — 빈
-/// 입력에서는 나가기·되감기 메뉴를 부른다. AI CLI가 없는 터미널(셸)은 한 줄이다:
-/// Ctrl-E Ctrl-U면 줄이 빈다(빈 줄의 Backspace는 벨을 울린다).
-fn clear_bytes(agent: bool) -> Vec<u8> {
-    let mut keys = b"\x05\x15".to_vec();
-    if agent {
-        for _ in 1..CLEAR_LINES {
-            keys.extend_from_slice(b"\x7f\x15");
-        }
-        keys.push(0x7f);
-    }
-    keys
 }
 
 fn has_line_break(text: &str) -> bool {
@@ -417,16 +355,6 @@ mod tests {
         assert_eq!(TypeError::Blocked.reason(), "input-blocked");
         assert_eq!(TypeError::Failed.reason(), "write-failed");
         assert_eq!(TypeError::LeftUnsent.reason(), "left-unsent");
-        assert_eq!(TypeError::Interrupted.reason(), "user-typing");
-    }
-
-    /// 줄 끝으로 가서 40줄까지 지운다. 셸에는 Backspace를 치지 않는다.
-    #[test]
-    fn clearing_a_draft_goes_to_the_end_and_erases_line_by_line() {
-        let mut agent = b"\x05".to_vec();
-        agent.extend(b"\x15\x7f".repeat(CLEAR_LINES));
-        assert_eq!(clear_bytes(true), agent);
-        assert_eq!(clear_bytes(false), b"\x05\x15".to_vec());
     }
 
     #[test]

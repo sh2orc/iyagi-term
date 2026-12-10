@@ -4,7 +4,9 @@
 mod bridge;
 #[cfg(target_os = "macos")]
 mod display_recovery;
+#[cfg(desktop)]
 mod quit;
+#[cfg(desktop)]
 mod single_instance;
 
 use bridge::commands::{
@@ -18,8 +20,10 @@ use bridge::commands::{
     system_locate_program, system_query_version, zai_api_key_remove, zai_api_key_set,
     zai_api_key_status, zai_key_pool_add, zai_key_pool_list, zai_key_pool_remove,
 };
+use bridge::hosts::{hosts_add, hosts_list, hosts_remove, hosts_rename};
 use bridge::ime::{ime_state, ime_toggle};
 use bridge::paste_image::paste_save_image;
+#[cfg(desktop)]
 use quit::{app_quit, app_quit_ack, app_quit_cancel};
 
 /// `windows_sys` bundles each DLL's externs into a single object, so linking
@@ -44,6 +48,7 @@ extern "system" fn TaskDialogIndirect(
 /// 트레이 "열기"로 창을 표시하고, "종료"로 앱 종료를 요청한다.
 /// 창 닫기와 트레이 "종료"는 모두 `app.exit` → `ExitRequested`로 들어와 quit.rs가 가로채어
 /// 살아 있는 터미널을 함께 끝낼지 프론트에 먼저 묻는다.
+#[cfg(desktop)]
 fn setup_tray(app: &tauri::App) {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::TrayIconBuilder;
@@ -84,6 +89,7 @@ fn setup_tray(app: &tauri::App) {
 }
 
 /// 메인 창을 보이게 하고 포커스를 돌린다(트레이 "열기"·아이콘 클릭·두 번째 실행 공용).
+#[cfg(desktop)]
 fn show_main_window(app: &tauri::AppHandle) {
     use tauri::Manager;
     if let Some(window) = app.get_webview_window("main") {
@@ -113,6 +119,7 @@ fn disable_press_and_hold() {
 /// 이 데이터 디렉터리의 첫 앱이면 그 잠금을 돌려준다. 다른 앱이 이미 떠 있으면
 /// 그 앱을 앞으로 불러내고 `Err(())` — 이 실행은 뜨지 않는다. 판정 자체를 하지
 /// 못하면(데이터 디렉터리를 모름·권한) 막지 않고 띄운다(`Ok(None)`).
+#[cfg(desktop)]
 fn claim_single_instance() -> Result<Option<single_instance::Primary>, ()> {
     // UI는 데이터 디렉터리를 바꾸지 않는다(bridge_connect의 재정의는 시험용) —
     // 브리지가 붙을 데몬의 기본 디렉터리가 곧 이 앱이 쓰는 디렉터리다.
@@ -140,7 +147,7 @@ fn claim_single_instance() -> Result<Option<single_instance::Primary>, ()> {
     }
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[cfg(desktop)]
 pub fn run() {
     // 같은 데이터 디렉터리의 앱은 하나만 뜬다(single_instance) — 두 번째 실행은
     // 첫 앱을 앞으로 불러내고 여기서 끝난다.
@@ -155,6 +162,7 @@ pub fn run() {
     // app, and is a no-op when nothing changed (stamp check).
     bridge::daemon_manager::refresh_stable_daemon_copy();
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_shell::init())
         .manage(bridge::state::BridgeState::new())
         .manage(quit::QuitState::default())
@@ -171,6 +179,10 @@ pub fn run() {
             bridge_disconnect,
             bridge_connection_status,
             bridge_revision,
+            hosts_list,
+            hosts_add,
+            hosts_remove,
+            hosts_rename,
             system_list_clis,
             system_list_shells,
             system_git_branch,
@@ -259,4 +271,61 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[cfg(mobile)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .manage(bridge::state::BridgeState::new())
+        .invoke_handler(tauri::generate_handler![
+            bridge_connect,
+            bridge_rpc,
+            bridge_open_data,
+            bridge_subscribe_session,
+            bridge_unsubscribe_session,
+            bridge_subscribe_events,
+            bridge_ack,
+            bridge_disconnect,
+            bridge_connection_status,
+            bridge_revision,
+            hosts_list,
+            hosts_add,
+            hosts_remove,
+            hosts_rename,
+            system_list_clis,
+            system_list_shells,
+            system_git_branch,
+            system_query_version,
+            system_locate_program,
+            ime_state,
+            ime_toggle,
+            paste_save_image,
+            claude_hooks_status,
+            claude_hooks_apply,
+            claude_hooks_remove,
+            codex_hooks_status,
+            codex_hooks_apply,
+            codex_hooks_remove,
+            claude_usage_status,
+            claude_usage_apply,
+            claude_usage_remove,
+            subscription_usage_refresh,
+            zai_api_key_status,
+            zai_api_key_set,
+            zai_api_key_remove,
+            zai_key_pool_list,
+            zai_key_pool_add,
+            zai_key_pool_remove,
+            kimi_api_key_status,
+            kimi_api_key_set,
+            kimi_api_key_remove,
+            shell_profiles_status,
+            shell_profiles_apply,
+            shell_profiles_remove,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building iyagi mobile")
+        .run(|_, _| {});
 }

@@ -4,7 +4,7 @@ import { AgentIcon } from "./AgentIcon";
  * xterm container, STARTING placeholder, retry/close on failure.
  */
 
-import { memo, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { memo, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
 import { TerminalContextMenu, type PaneMenuAnchor } from "./TerminalContextMenu";
 import { rightClickRouting } from "./paneContextMenu";
 import { reliefMenuItems } from "./reliefMenu";
@@ -19,6 +19,8 @@ import { findLeaf, leafCount, PANE_HEADER_PX } from "./splitTree";
 import { ActionMenu, actionMenuPosition, type ActionMenuItem } from "../../app/ActionMenu";
 import { startLayoutDrag } from "../../app/layoutDragSession";
 import { TerminalView } from "./TerminalView";
+import { toggleMaximizedPane } from "./paneMaximize";
+import { refocusActiveTerminal, useSurfaceFocus } from "../../app/focusTerminal";
 import { terminalDisplayTitle } from "./shellEnvironment";
 import {
   agentActivityLabel,
@@ -32,7 +34,7 @@ import { useTerminalActivity, sessionLastOutputAt } from "./activity";
 import { useInputHealth } from "./inputHealth";
 import { elapsedPhrase, showsLastOutput, staleClass, useNow } from "./lastOutput";
 import { agentModelLabel, isAgentModelProvisional } from "./agentModel";
-import { resumeCommand, sessionDisplayLabel, type AgentResumeInfo } from "../agentSessions/types";
+import { panesAwaitingResume, resumeCommand, sessionDisplayLabel, type AgentResumeInfo } from "../agentSessions/types";
 import { abbreviateHome } from "./displayPath";
 import type { AgentStatus } from "../../generated/AgentStatus";
 import { GitBranchBadge } from "./GitBranchBadge";
@@ -44,9 +46,15 @@ import { openMissionCreate, paneRepositoryHint } from "../missions/entry";
 import { isFinishedWorkload } from "../../store/workloadState";
 import type { GuardReason } from "../../generated/GuardReason";
 import { AutomationBadge } from "../automation/AutomationBadge";
+import type { HostClientManager } from "../bridge/hostClients";
+import "../hosts/hosts.css";
+import { useSummaryStore } from "../summary/summaryStore";
+import { scopedSessionKey } from "../bridge/hostKeys";
 
 interface PaneProps {
   leafId: string;
+  /** 최대화돼 이 창 하나로 탭을 채우고 있다 — 그 탭의 창 수(paneMaximize.ts). */
+  maximizedOf?: number;
 }
 
 /**
@@ -78,7 +86,7 @@ function useSettledFlag(value: boolean, delayMs: number): boolean {
   return settled;
 }
 
-export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): JSX.Element {
+export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: PaneProps): JSX.Element {
   const homeDir = useWorkbenchStore((s) => s.homeDir);
   const { t } = useI18n();
   const controller = useController();
@@ -116,6 +124,10 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
   // 흐름 제어 배지는 출력이 많을 때 초당 여러 번 켜졌다 꺼진다 — 잠시 이어진
   // 상태만 보여 헤더가 깜빡이지 않게 한다.
   const flowPaused = useSettledFlag(pane?.flowBlocked ?? false, FLOW_BADGE_SETTLE_MS);
+  const summary = useSummaryStore((state) => pane?.sessionId
+    ? state.records[scopedSessionKey(pane.hostId, pane.sessionId)]
+    : undefined);
+  const openSummary = useSummaryStore((state) => state.open);
 
   if (!pane) return <section className="terminal-pane pane-empty" />;
 
@@ -135,8 +147,15 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
   const openHandoff = () => { if (source) openModal({ kind: "handoff", source }); };
   const menuItems: ActionMenuItem[] = [
     ...(source ? [{ label: t("handoff.title"), onSelect: openHandoff }] : []),
+    ...(controller.hostManager ? [{ label: t("summary.open"), onSelect: () => openSummary(pane.hostId ?? "local") }] : []),
     ...reliefMenuItems(controller, leafId, pane, schedulingYield, t),
     ...agentMissionMenuItems(pane, missionProtocol, t),
+    {
+      label: t(maximizedOf ? "app.paneMenu.showAll" : "app.paneMenu.maximize"),
+      // 창이 다시 그려지며 입력 칸이 옮겨진다 — 그린 뒤 초점을 돌려준다.
+      onSelect: () => { toggleMaximizedPane(leafId); refocusActiveTerminal(controller); },
+      disabled: aloneInTab,
+    },
     { label: t("app.paneMenu.detach"), onSelect: () => controller.detachPaneToNewTab(leafId), disabled: aloneInTab },
     { label: t("app.paneMenu.moveTo"), onSelect: () => openModal({ kind: "move-pane", leafId }), disabled: !hasOtherTab },
     { label: t("terminal.pane.close"), onSelect: onClose },
@@ -199,6 +218,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
         onPointerDown={(event) => startLayoutDrag(event, { kind: "pane", leafId }, controller)}
       >
         <span className="pane-grip" aria-hidden="true" title={t("app.drag.paneHint")} />
+        {pane.hostId && pane.hostId !== "local" ? <PaneHostBadge hostId={pane.hostId} manager={controller.hostManager} /> : null}
         {pane.agent && pane.phase === "live" ? (
           // 자리를 고정한다: 마커가 나타났다 사라질 때(작업 중 ↔ idle, 몇 초마다)
           // 제목과 배지가 좌우로 밀리며 헤더가 떨리지 않게.
@@ -207,10 +227,15 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
           </span>
         ) : null}
         <span className="pane-title" title={pane.cwd ?? undefined}>
-          <PaneTitleText leafId={leafId} />
-          {pane.cwd ? <span className="pane-cwd">{abbreviateHome(pane.cwd, homeDir)}</span> : null}
+          <span className="pane-title-text"><PaneTitleText leafId={leafId} /></span>
+          {pane.cwd ? <PaneCwd path={abbreviateHome(pane.cwd, pane.hostId && pane.hostId !== "local" ? pane.homeDir ?? null : homeDir)} /> : null}
         </span>
         <GitBranchBadge leafId={leafId} cwd={pane.cwd} />
+        {summary && summary.updated_at_ms > 0 ? (
+          <button type="button" className="summary-badge" title={summary.summary} onClick={() => openSummary(pane.hostId ?? "local")}>
+            {t(`summary.status.${summary.status}`)}
+          </button>
+        ) : null}
         {pane.agent ? <AgentBadge agent={pane.agent} /> : null}
         {/* 사용량 한도 카운트다운(statusLine 관찰값 — 세션별). live에서만:
             끝난 세션의 한도는 더 의미가 없다. */}
@@ -244,12 +269,23 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
         {pane.interventionBadge ? (
           <span className="pane-intervention-badge" role="status">{t("terminal.pane.interventionBadge")}</span>
         ) : null}
+        {maximizedOf ? (
+          <button
+            type="button"
+            className="pane-show-all"
+            title={t("app.paneMenu.showAll")}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => { toggleMaximizedPane(leafId); refocusActiveTerminal(controller); }}
+          >
+            {t("app.pane.showAllCount", { n: maximizedOf })}
+          </button>
+        ) : null}
         {pane.usage ? (
           <span className="pane-usage" title={t("terminal.pane.usageTitle")}>
             CPU {formatCores(pane.usage.cpuCores)} · RAM {formatGiB(pane.usage.residentBytes)}
           </span>
         ) : null}
-        {/* 실행 위치 배지("로컬")는 R2 원격 실행이 붙을 때 "원격일 때만" 되살린다 — 지금은 항상 로컬이라 정보가 없다. */}
+        {/* 원격 pane에만 호스트 배지를 붙인다 — 로컬에는 중복 정보를 표시하지 않는다. */}
         <button
           type="button"
           className="pane-menu"
@@ -280,6 +316,12 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
           ×
         </button>
       </header>
+      {pane.ownerViewId && pane.ownerViewId !== pane.viewId ? (
+        <div className="pane-owner" role="status">
+          <span>{t("hosts.owner", { name: pane.ownerLabel ?? pane.ownerViewId })}</span>
+          <button type="button" onClick={() => void controller.takePaneControl(leafId)}>{t("hosts.takeControl")}</button>
+        </div>
+      ) : null}
       <div
         className="pane-body"
         data-phase={pane.phase}
@@ -293,6 +335,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
           onNewShell={onNewShell}
           onClose={onClose}
           onResume={onResume}
+          onResumeAll={() => controller.resumeAllAwaitingAgents()}
           onStartNow={onStartNow}
         />
       </div>
@@ -307,6 +350,31 @@ export const TerminalPane = memo(function TerminalPane({ leafId }: PaneProps): J
  * 제목 글자 — 작업 중인 에이전트의 스피너 글리프가 도는 부분이다. 머리글에서 이 글자만
  * 혼자 다시 그린다(TerminalPane은 스피너를 뗀 제목으로 구독한다).
  */
+function PaneHostBadge({ hostId, manager }: { hostId: string; manager?: HostClientManager }): JSX.Element | null {
+  const hosts = useSyncExternalStore(
+    (listener) => manager?.subscribe(listener) ?? (() => undefined),
+    () => manager?.hosts() ?? [],
+    () => manager?.hosts() ?? [],
+  );
+  const host = hosts.find((candidate) => candidate.host_id === hostId);
+  return (
+    <span className="host-badge" style={{ "--host-color": host?.color ?? "#5b8def" } as CSSProperties} title={hostId}>
+      {host?.name ?? `${hostId.slice(0, 8)}…`}
+    </span>
+  );
+}
+
+/** 경로 앞쪽부터 줄이고 마지막 폴더 이름은 남긴다 — 좁은 분할 창들이 모두 "/Users/me/wor…"로 같아 보였다. */
+function PaneCwd({ path }: { path: string }): JSX.Element {
+  const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1;
+  return (
+    <span className="pane-cwd">
+      <span className="pane-cwd-dir">{path.slice(0, cut)}</span>
+      <span className="pane-cwd-base">{path.slice(cut)}</span>
+    </span>
+  );
+}
+
 function PaneTitleText({ leafId }: PaneProps): JSX.Element {
   const title = useWorkbenchStore((s) => s.panes[leafId]?.title ?? "");
   return <>{terminalDisplayTitle(title)}</>;
@@ -528,7 +596,7 @@ function AgentBadge({ agent }: { agent: AgentStatus }): JSX.Element {
  * 한 번도 없었던 세션(배지를 띄울 근거가 없다)은 아무것도 보이지 않는다.
  */
 function LastOutputBadge({ sessionId }: { sessionId: string }): JSX.Element | null {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   useNow();
   const at = sessionLastOutputAt(sessionId);
   if (at === null) return null;
@@ -539,7 +607,7 @@ function LastOutputBadge({ sessionId }: { sessionId: string }): JSX.Element | nu
   return (
     <span
       className={`pane-last-output${staleClass(elapsed)}`}
-      title={t("terminal.pane.lastOutput.tooltip", { time: new Date(at).toLocaleTimeString() })}
+      title={t("terminal.pane.lastOutput.tooltip", { time: new Date(at).toLocaleTimeString(language) })}
     >
       {t("terminal.pane.lastOutput.label", { elapsed: t(phrase.key, phrase.params) })}
     </span>
@@ -554,11 +622,18 @@ function PaneOverlay(props: {
   onNewShell: () => void;
   onClose: () => void;
   onResume: (resume: AgentResumeInfo) => void;
+  /** "이어서 열기"를 기다리는 끝난 대화를 모두 연다. */
+  onResumeAll: () => void;
   /** 시작 줄에서 기다리는 pane을 지금 띄운다. */
   onStartNow?: () => void;
 }): JSX.Element | null {
   const { t } = useI18n();
-  const { pane, focused, onRetry, onNewShell, onClose, onResume, onStartNow } = props;
+  const { pane, focused, onRetry, onNewShell, onClose, onResume, onResumeAll, onStartNow } = props;
+  // 끝남·실패 오버레이의 첫 단추(다시 시작·다시 시도) — 다른 오버레이가 떠 있으면 비어 있다.
+  const actionRef = useRef<HTMLButtonElement>(null);
+  // 오버레이가 걷히면(다시 시작·이어서 열기) 눌렀던 단추와 함께 초점이 body로 빠진다 — 보던 터미널로 돌려준다.
+  useSurfaceFocus(pane.phase === "exited" || pane.phase === "failed", useController(), actionRef);
+  useOverlayFocus(focused, actionRef, `${pane.phase}:${pane.pendingStart ?? ""}:${pane.resume ? 1 : 0}`);
   if (pane.pendingStart) {
     // 에이전트 시작 줄(P2-5)에서 차례를 기다린다: 이유와 "지금 시작"을 보인다 —
     // 끝난 자리의 "이어서 열기" 대신(이미 열기로 했다).
@@ -609,7 +684,7 @@ function PaneOverlay(props: {
       <div className="pane-overlay pane-overlay-error" role="alert">
         <p>{pane.error ?? t("terminal.overlay.failed")}</p>
         <div className="overlay-actions">
-          <button type="button" onClick={onRetry}>
+          <button type="button" ref={actionRef} onClick={onRetry}>
             {t("terminal.overlay.retry")}
           </button>
           {pane.resume ? (
@@ -633,6 +708,7 @@ function PaneOverlay(props: {
         onNewShell={onNewShell}
         onClose={onClose}
         onResume={onResume}
+        onResumeAll={onResumeAll}
       />
     );
   }
@@ -642,7 +718,7 @@ function PaneOverlay(props: {
         <p>{pane.error ?? t("terminal.overlay.exited")}</p>
         {pane.exit ? <p className="pane-exit-reason">{exitReasonText(pane.exit)}</p> : null}
         <div className="overlay-actions">
-          <button type="button" onClick={onRetry}>
+          <button type="button" ref={actionRef} onClick={onRetry}>
             {t("terminal.overlay.restart")}
           </button>
           <button type="button" onClick={onClose}>
@@ -660,6 +736,23 @@ function PaneOverlay(props: {
  * 비정상 종료(코드≠0·시그널·OOM·저널 한도)일 때만 그 사이에 사유 한 줄을
  * 더한다(W1-1) — 정상 종료·사용자 취소는 세 줄 그대로다.
  */
+/**
+ * 초점 pane의 프로세스가 끝나 오버레이가 떴으면 Enter 한 번으로 이어 갈 수 있게 주 단추에 초점을 준다 —
+ * 끝난 터미널의 입력 칸에 남으면 타자는 버려지고 Tab도 터미널이 삼켜 단추에 갈 수 없었다. 다른 pane·
+ * 팔레트·모달에 초점이 가 있으면 빼앗지 않는다(초점이 이 pane 안이거나 아무 데도 없을 때만).
+ */
+function useOverlayFocus(focused: boolean, buttonRef: RefObject<HTMLButtonElement>, overlay?: string): void {
+  useEffect(() => {
+    if (!focused) return;
+    const button = buttonRef.current;
+    if (!button) return;
+    const active = document.activeElement;
+    const section = button.closest(".terminal-pane");
+    if (active && active !== document.body && !(section?.contains(active) ?? false)) return;
+    button.focus();
+  }, [focused, buttonRef, overlay]);
+}
+
 function ResumeOverlay(props: {
   pane: PaneMeta;
   resume: AgentResumeInfo;
@@ -667,23 +760,15 @@ function ResumeOverlay(props: {
   onNewShell: () => void;
   onClose: () => void;
   onResume: (resume: AgentResumeInfo) => void;
+  onResumeAll: () => void;
 }): JSX.Element {
   const { t } = useI18n();
-  const { pane, resume, focused, onNewShell, onClose, onResume } = props;
+  const { pane, resume, focused, onNewShell, onClose, onResume, onResumeAll } = props;
   const homeDir = useWorkbenchStore((s) => s.homeDir);
+  // 데몬 재시작 등으로 여러 대화가 한꺼번에 끝났으면 pane마다 누르지 않게 한 번에 여는 길을 준다.
+  const waiting = useWorkbenchStore((s) => panesAwaitingResume(Object.values(s.panes)).length);
   const primaryRef = useRef<HTMLButtonElement>(null);
-  // 초점 pane의 프로세스가 끝나 이 오버레이가 떴으면 Enter 한 번으로 이어
-  // 열 수 있게 버튼에 초점을 준다. 다른 pane·팔레트·모달에 초점이 가 있으면
-  // 빼앗지 않는다(초점이 이 pane 안이거나 아무 데도 없을 때만).
-  useEffect(() => {
-    if (!focused) return;
-    const button = primaryRef.current;
-    if (!button) return;
-    const active = document.activeElement;
-    const section = button.closest(".terminal-pane");
-    if (active && active !== document.body && !(section?.contains(active) ?? false)) return;
-    button.focus();
-  }, [focused]);
+  useOverlayFocus(focused, primaryRef);
 
   const command = resumeCommand(resume.agent, resume.agentSessionId);
   const sessionTooltip = [
@@ -714,6 +799,11 @@ function ResumeOverlay(props: {
         <button type="button" className="primary" ref={primaryRef} onClick={() => onResume(resume)}>
           {t("terminal.resume.open")}
         </button>
+        {waiting > 1 ? (
+          <button type="button" title={t("terminal.resume.openAll.title", { n: waiting })} onClick={onResumeAll}>
+            {t("terminal.resume.openAll", { n: waiting })}
+          </button>
+        ) : null}
         <button type="button" onClick={onNewShell}>
           {t("terminal.resume.newShell")}
         </button>

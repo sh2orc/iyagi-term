@@ -232,6 +232,8 @@ describe("buildPaneMenu — 단축키 표시", () => {
     expect(item(mac, "select-all")?.shortcut).toBeUndefined();
     const win = buildPaneMenu(ctx({ platform: "windows" }));
     expect(item(win, "split-column")?.shortcut).toBe("Ctrl+Shift+E");
+    expect(item(mac, "clear")?.shortcut).toBe("⌘K");
+    expect(item(win, "clear")?.shortcut).toBe("Ctrl+Shift+K");
     const passed = buildPaneMenu(ctx({ overrides: { copy: "pass" } }));
     expect(item(passed, "copy")?.shortcut).toBeNull();
   });

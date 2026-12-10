@@ -462,6 +462,7 @@ impl Client {
             session_id: session_id.clone(),
             view_id: view_id.clone(),
             access,
+            client_label: None,
             // M1은 디스크 화면 스냅샷이 없다 — resume_from_seq를 보내지 않는다.
             resume_from_seq: None,
             max_replay_bytes: max_replay_bytes

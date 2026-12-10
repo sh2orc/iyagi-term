@@ -1,8 +1,10 @@
 //! `automation` — 자동 입력 규칙(automation/mod.rs).
 //!
 //! 계약:
+//! * 규칙은 터미널에 치지 않는다: 보낼 때가 되면 보낼 글을 알리고(`paused`/`cli-draft`, 보낸 것으로
+//!   센다) 그 터미널에서 멈춘다. 사람이 거기서 보내면 다음 차례를 기다린다.
 //! * 출력 문구 조건: 문구가 새로 나타나면 사람이 친 뒤의 유예(5 s)가 지나고
-//!   출력이 가라앉은 뒤 텍스트와 Enter를 입력한다(`fired`). 최대 횟수에 닿으면
+//!   출력이 가라앉은 뒤 보낼 글을 알린다. 최대 횟수에 닿으면
 //!   그 터미널은 끝나고, 고른 터미널이 모두 끝나면 규칙도 끝난다(`completed`).
 //! * CLI hook이 그 터미널의 승인 요청을 알리면(PTY 환경 변수로 귀속) 보내지
 //!   않고 한 번 알린다(`held`/`approval-pending`). 사람이 답하면 다시 보낸다.
@@ -22,6 +24,10 @@ use std::time::{Duration, Instant};
 use common::{b64, uuid_v4, Client, DaemonProc};
 
 const SETTLE: Duration = Duration::from_secs(30);
+/// AI CLI가 끝난 뒤의 셸 대신: 읽은 줄마다 `LINE[…]`을 찍는다(입력 모드와 무관하게 줄 단위로 읽는다).
+#[cfg(unix)]
+const LINE_SHELL: &str =
+    "exec /bin/sh -c 'while IFS= read -r l; do printf \"LINE[%s]\\n\" \"$l\"; done'";
 
 fn spawn(tag: &str) -> DaemonProc {
     DaemonProc::spawn(tag, Some(common::relaxed_admission(json!({}))))
@@ -111,6 +117,16 @@ fn wait_journal(control: &mut Client, session: &str, needle: &str) {
     }
 }
 
+/// 규칙이 치지 않고 알린 초안(`paused`/`cli-draft`)을 기다린다 — 손으로 멈춘 `paused`는 건너뛴다.
+fn wait_draft(control: &mut Client, forbid: &[&str]) -> Value {
+    loop {
+        let paused = wait_change(control, "paused", forbid);
+        if paused["reason_code"] == "cli-draft" {
+            return paused;
+        }
+    }
+}
+
 fn create(control: &mut Client, spec: Value) -> Result<Value, Value> {
     control
         .request("automation.create", json!({ "spec": spec }))
@@ -118,7 +134,7 @@ fn create(control: &mut Client, spec: Value) -> Result<Value, Value> {
 }
 
 #[test]
-fn output_phrase_rule_types_after_the_typing_grace_and_completes_at_max_runs() {
+fn output_phrase_rule_drafts_after_the_typing_grace_and_completes_at_max_runs() {
     let daemon = spawn("automation-fire");
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
     let session = live_echo_shell(&mut control);
@@ -133,7 +149,9 @@ fn output_phrase_rule_types_after_the_typing_grace_and_completes_at_max_runs() {
             "text": "ping-from-rule",
             "submit": true,
             "max_fires": 1,
+            // 옛 설정(직접 입력하면 멈춤·다시 시작)은 예전 범위 밖의 값이어도 받고, 아무것도 바꾸지 않는다.
             "pause_on_user_input": true,
+            "resume_after_input_ms": 5,
         }),
     )
     .expect("automation.create");
@@ -142,27 +160,27 @@ fn output_phrase_rule_types_after_the_typing_grace_and_completes_at_max_runs() {
     let rule_id = rule["rule_id"].as_str().expect("rule id").to_string();
 
     // 에코 픽스처가 입력을 출력으로 돌려준다 — 문구가 화면에 나타난다. 이
-    // 입력은 사람이 친 것이므로 유예가 지나기 전에는 보내지 않는다.
+    // 입력은 사람이 친 것이므로 유예가 지나기 전에는 알리지 않는다.
     let typed_at = Instant::now();
     send_input(&mut control, &session, &epoch, &view, "READY-FOR-NEXT\r");
-    let fired = wait_change(&mut control, "fired", &["held", "failed", "paused"]);
+    let draft = wait_draft(&mut control, &["held", "failed", "fired"]);
     assert!(
         typed_at.elapsed() >= Duration::from_millis(4_500),
-        "fired {:?} after the person typed — inside the typing grace",
+        "drafted {:?} after the person typed — inside the typing grace",
         typed_at.elapsed()
     );
-    assert_eq!(fired["rule_id"], json!(rule_id));
-    assert_eq!(fired["session_id"], json!(session));
-    assert_eq!(fired["text"], "ping-from-rule");
-    assert_eq!(fired["name"], "next step");
+    assert_eq!(draft["rule_id"], json!(rule_id));
+    assert_eq!(draft["session_id"], json!(session));
+    assert_eq!(draft["text"], "ping-from-rule");
+    assert_eq!(draft["name"], "next step");
 
     let done = wait_change(&mut control, "target_done", &["fired"]);
     assert_eq!(done["reason_code"], "max-fires", "{done}");
     let ended = wait_change(&mut control, "ended", &["fired"]);
     assert_eq!(ended["reason_code"], "completed", "{ended}");
 
-    // 텍스트가 실제로 PTY에 들어갔다(에코가 돌려준 출력).
-    wait_journal(&mut control, &session, "ping-from-rule");
+    // 보낼 글은 PTY에 들어가지 않았다(에코가 돌려주지 않았다).
+    assert_eq!(records(&mut control, &session, "ping-from-rule"), 0);
 
     let list = control
         .request("automation.list", json!({}))
@@ -173,9 +191,15 @@ fn output_phrase_rule_types_after_the_typing_grace_and_completes_at_max_runs() {
     assert_eq!(listed["targets"][0]["fires"], 1, "{list}");
     assert_eq!(listed["targets"][0]["phase"], "done", "{list}");
     assert!(listed["targets"][0]["last_fired_at_ms"].is_u64(), "{list}");
+    assert_eq!(
+        listed["spec"]["resume_after_input_ms"], 5,
+        "kept as stored: {list}"
+    );
     let history = list["history"].as_array().expect("history");
     assert_eq!(history[0]["change"], "ended", "newest first: {list}");
-    assert!(history.iter().any(|event| event["change"] == "fired"));
+    assert!(history
+        .iter()
+        .any(|event| event["change"] == "paused" && event["reason_code"] == "cli-draft"));
 }
 
 #[test]
@@ -213,7 +237,7 @@ fn a_hook_approval_request_holds_the_rule_until_the_person_answers() {
         )
         .expect("intervention.report");
 
-    let held = wait_change(&mut control, "held", &["fired"]);
+    let held = wait_change(&mut control, "held", &["fired", "paused"]);
     assert_eq!(held["reason_code"], "approval-pending", "{held}");
     assert_eq!(held["session_id"], json!(session));
     assert_eq!(held["text"], "go on");
@@ -225,11 +249,11 @@ fn a_hook_approval_request_holds_the_rule_until_the_person_answers() {
     assert_eq!(target["reason_code"], "approval-pending", "{list}");
     assert_eq!(target["fires"], 0, "{list}");
 
-    // 사람이 메뉴에 답했다 — 보류가 풀리고, 유예가 지나면 보낸다.
+    // 사람이 메뉴에 답했다 — 보류가 풀리고, 유예가 지나면 보낼 글을 알린다.
     send_input(&mut control, &session, &epoch, &view, "y\r");
-    let fired = wait_change(&mut control, "fired", &["failed"]);
-    assert_eq!(fired["text"], "go on");
-    wait_journal(&mut control, &session, "go on");
+    let draft = wait_draft(&mut control, &["failed", "fired"]);
+    assert_eq!(draft["text"], "go on");
+    assert_eq!(records(&mut control, &session, "go on"), 0);
 }
 
 #[test]
@@ -279,11 +303,11 @@ fn an_agent_done_rule_answers_the_turn_end_a_cli_hook_reports() {
         .expect("agent_session.report");
     assert_eq!(report["recorded"], true, "{report}");
 
-    let fired = wait_change(&mut control, "fired", &["held", "failed", "paused"]);
-    assert_eq!(fired["text"], "next-turn-please");
-    wait_journal(&mut control, &session, "next-turn-please");
+    let draft = wait_draft(&mut control, &["held", "failed", "fired"]);
+    assert_eq!(draft["text"], "next-turn-please");
     let done = wait_change(&mut control, "target_done", &["fired"]);
     assert_eq!(done["reason_code"], "max-fires", "{done}");
+    assert_eq!(records(&mut control, &session, "next-turn-please"), 0);
 }
 
 #[test]
@@ -349,6 +373,80 @@ fn self_triggering_rules_and_dead_targets_are_rejected() {
         list["rules"].as_array().is_some_and(Vec::is_empty),
         "{list}"
     );
+}
+
+#[test]
+fn a_failed_rule_restore_recovers_the_original_schedule_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Some(common::relaxed_admission(json!({})));
+    let (rule_id, previous_session) =
+        {
+            let mut first = DaemonProc::spawn_on(
+                dir.path().into(),
+                "automation-before-restore",
+                config.clone(),
+            );
+            let (mut control, _) = Client::control(&first.endpoint, &first.token);
+            let session = live_echo_shell(&mut control);
+            let rule = create(&mut control, json!({
+            "target": { "kind": "all" }, "trigger": { "kind": "every", "interval_ms": 10_000 },
+            "text": "restored-rule-input", "submit": true, "max_fires": 1
+        })).unwrap();
+            control
+                .request(
+                    "automation.update",
+                    json!({ "rule_id": rule["rule_id"], "action": "fire_now" }),
+                )
+                .unwrap();
+            let draft = wait_draft(&mut control, &["failed", "fired"]);
+            assert_eq!(draft["session_id"], session);
+            first.kill();
+            (rule["rule_id"].clone(), session)
+        };
+
+    // Make just the first rule reads fail while preserving the stored row and history.
+    let db = rusqlite::Connection::open(dir.path().join("data/iyagi.db")).unwrap();
+    db.execute_batch("ALTER TABLE automation_rules RENAME TO saved_rules")
+        .unwrap();
+    let second = DaemonProc::spawn_on(dir.path().into(), "automation-after-restore", config);
+    let (mut control, _) = Client::control(&second.endpoint, &second.token);
+    let error = control
+        .request("automation.list", json!({}))
+        .expect_err("an unreadable schedule must not appear empty");
+    assert_eq!(error["code"], "BUSY", "{error}");
+    assert_eq!(error["retryable"], true);
+    let pause = control
+        .request(
+            "automation.update",
+            json!({ "rule_id": rule_id, "action": "pause" }),
+        )
+        .expect_err("an unrestored rule must not be treated as missing");
+    assert_eq!(pause["code"], "BUSY", "{pause}");
+    db.execute_batch("ALTER TABLE saved_rules RENAME TO automation_rules")
+        .unwrap();
+
+    // No automation RPC should be needed to restart the schedule.
+    let started = Instant::now();
+    let session = live_echo_shell(&mut control);
+    let draft = wait_draft(&mut control, &["failed", "fired"]);
+    assert_eq!(draft["rule_id"], rule_id);
+    assert_eq!(draft["session_id"], session);
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert_eq!(records(&mut control, &session, "restored-rule-input"), 0);
+    let list = control.request("automation.list", json!({})).unwrap();
+    assert_eq!(list["rules"].as_array().unwrap().len(), 1);
+    let target = &list["rules"][0]["targets"][0];
+    assert_eq!(target["session_id"], session);
+    assert_eq!(target["fires"], 1);
+    assert_eq!(target["phase"], "done");
+    let drafted_sessions: Vec<_> = list["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["rule_id"] == rule_id && event["reason_code"] == "cli-draft")
+        .map(|event| event["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(drafted_sessions, [session, previous_session]);
 }
 
 #[test]
@@ -469,13 +567,21 @@ struct FakeAi {
 }
 
 fn fake_ai(replies: &[&str]) -> FakeAi {
+    let mut script: std::collections::VecDeque<String> =
+        replies.iter().map(|reply| reply.to_string()).collect();
+    fake_ai_with(move || {
+        script
+            .pop_front()
+            .unwrap_or_else(|| "HOLD: the script ran out".into())
+    })
+}
+
+fn fake_ai_with(mut next_reply: impl FnMut() -> String + Send + 'static) -> FakeAi {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake AI");
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = std::sync::Arc::clone(&requests);
-    let mut script: std::collections::VecDeque<String> =
-        replies.iter().map(|reply| reply.to_string()).collect();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
@@ -504,9 +610,7 @@ fn fake_ai(replies: &[&str]) -> FakeAi {
             let reply = if system.contains("connection test") {
                 "OK".to_string()
             } else {
-                script
-                    .pop_front()
-                    .unwrap_or_else(|| "HOLD: the script ran out".into())
+                next_reply()
             };
             seen.lock().unwrap().push((head, body));
             let answer = json!({
@@ -524,11 +628,11 @@ fn fake_ai(replies: &[&str]) -> FakeAi {
 }
 
 /// AI 작성기: 연결이 없으면 규칙을 만들지 않는다. 연결하면 정한 때마다 목표와 그
-/// 터미널의 최근 출력을 API에 보내 받은 지시를 입력하고, 다음 부름에는 보낸 지시를
-/// 함께 준다. `DONE`이면 그 터미널을 끝내고 규칙을 마친다. 키 없이(로컬 서버) 쓰므로
-/// OS 자격 증명 저장소는 건드리지 않는다.
+/// 터미널의 최근 출력을 API에 보내 받은 지시를 초안으로 알리고(치지 않는다), 사람이 그
+/// 터미널에서 보낸 뒤의 다음 부름에는 알린 지시를 함께 준다. `DONE`이면 그 터미널을 끝내고
+/// 규칙을 마친다. 키 없이(로컬 서버) 쓰므로 OS 자격 증명 저장소는 건드리지 않는다.
 #[test]
-fn an_ai_writer_rule_types_what_the_api_answers_until_it_says_done() {
+fn an_ai_writer_rule_drafts_what_the_api_answers_until_it_says_done() {
     let ai = fake_ai(&["ai-step-one", "DONE: all set"]);
     let daemon = spawn("automation-ai-writer");
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
@@ -573,10 +677,12 @@ fn an_ai_writer_rule_types_what_the_api_answers_until_it_says_done() {
     let rule = create(&mut control, spec).expect("automation.create");
     assert_eq!(rule["spec"]["writer"]["goal"], "Finish the CSV importer");
 
-    let fired = wait_change(&mut control, "fired", &["failed", "held", "paused"]);
-    assert_eq!(fired["text"], "ai-step-one", "{fired}");
-    wait_journal(&mut control, &session, "ai-step-one");
-    let done = wait_change(&mut control, "target_done", &["fired", "failed"]);
+    let draft = wait_draft(&mut control, &["failed", "held", "fired"]);
+    assert_eq!(draft["text"], "ai-step-one", "{draft}");
+    assert_eq!(records(&mut control, &session, "ai-step-one"), 0);
+    // 사람이 그 터미널에서 보내야 다음 차례에 다시 묻는다.
+    send_input(&mut control, &session, &epoch, &view, "by-hand\r");
+    let done = wait_change(&mut control, "target_done", &["fired", "failed", "paused"]);
     assert_eq!(done["reason_code"], "ai-done", "{done}");
     assert_eq!(done["detail"], "all set", "{done}");
     let ended = wait_change(&mut control, "ended", &["fired"]);
@@ -630,7 +736,266 @@ fn an_ai_writer_rule_types_what_the_api_answers_until_it_says_done() {
 }
 
 #[test]
-fn continuous_ai_keeps_typing_after_done_and_a_stored_cap_until_paused_or_stopped() {
+fn overlapping_turn_rules_wait_for_the_pending_writer_on_its_terminal() {
+    let (started, writing) = std::sync::mpsc::channel();
+    let (release, response) = std::sync::mpsc::channel();
+    let ai = fake_ai_with(move || {
+        started.send(()).unwrap();
+        response.recv_timeout(SETTLE).unwrap();
+        "first-rule-input".into()
+    });
+    let daemon = spawn("automation-overlapping-turn");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let shared = live_echo_shell(&mut control);
+    let independent = live_echo_shell(&mut control);
+    control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "fake" }),
+        )
+        .unwrap();
+    let report_stop = |client: &mut Client, session: &str| {
+        let report = client
+            .request(
+                "agent_session.report",
+                json!({
+                    "agent": "codex", "session_id": session, "event": "stop",
+                    "pty_session_id": session, "source": "codex-hook"
+                }),
+            )
+            .unwrap();
+        assert_eq!(report["recorded"], true);
+    };
+    create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [shared] },
+            "trigger": { "kind": "agent_done" }, "writer": { "goal": "Plan the next step" },
+            "text": "", "submit": true, "max_fires": 1
+        }),
+    )
+    .unwrap();
+    report_stop(&mut control, &shared);
+    writing.recv_timeout(SETTLE).expect("first writer started");
+    drop(control);
+
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let second = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [shared, independent] },
+            "trigger": { "kind": "agent_done" }, "text": "second-rule-input",
+            "submit": true, "max_fires": 1
+        }),
+    )
+    .unwrap();
+    report_stop(&mut control, &independent);
+    let draft = wait_draft(&mut control, &["fired", "failed"]);
+    assert_eq!(
+        (draft["session_id"].as_str(), draft["text"].as_str()),
+        (Some(independent.as_str()), Some("second-rule-input")),
+        "another rule answered the same turn while the AI writer was composing: {draft}"
+    );
+    release.send(()).unwrap();
+    let draft = wait_draft(&mut control, &["fired", "failed"]);
+    assert_eq!(
+        (draft["session_id"].as_str(), draft["text"].as_str()),
+        (Some(shared.as_str()), Some("first-rule-input")),
+        "{draft}"
+    );
+    for (session, text) in [
+        (&shared, "first-rule-input"),
+        (&independent, "second-rule-input"),
+    ] {
+        assert_eq!(records(&mut control, session, text), 0);
+    }
+
+    // 한 차례에 초안 하나: 사람이 shared에서 보내기 전에는 새 차례가 끝나도 두 번째 규칙이 또 알리지 않는다.
+    report_stop(&mut control, &shared);
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let list = control.request("automation.list", json!({})).unwrap();
+        let waiting = list["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|rule| rule["rule_id"] == second["rule_id"])
+            .flat_map(|rule| rule["targets"].as_array().unwrap())
+            .any(|t| t["session_id"] == shared.as_str() && t["reason_code"] == "draft-pending");
+        if waiting {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the second rule did not wait for the draft: {list}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    while let Some(event) = control.wait_event("automation.changed", Duration::from_millis(300)) {
+        assert_ne!(event["reason_code"], "cli-draft", "a second draft: {event}");
+    }
+    let (view, epoch) = attach_writer(&mut control, &shared);
+    send_input(&mut control, &shared, &epoch, &view, "by-hand\r");
+    report_stop(&mut control, &shared);
+    let draft = wait_draft(&mut control, &["fired", "failed"]);
+    assert_eq!(
+        (draft["session_id"].as_str(), draft["text"].as_str()),
+        (Some(shared.as_str()), Some("second-rule-input")),
+        "{draft}"
+    );
+    assert_eq!(ai.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn pause_then_resume_discards_a_pending_ai_instruction_before_sending_again() {
+    let (started, request) = std::sync::mpsc::channel();
+    let (release, response) = std::sync::mpsc::channel();
+    let mut first = true;
+    let ai = fake_ai_with(move || {
+        if std::mem::take(&mut first) {
+            started.send(()).unwrap();
+            response.recv_timeout(SETTLE).unwrap();
+            "obsolete-instruction".into()
+        } else {
+            "fresh-instruction".into()
+        }
+    });
+    let daemon = spawn("automation-ai-pause-resume");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let session = live_echo_shell(&mut control);
+    control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "fake" }),
+        )
+        .unwrap();
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [session] },
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "text": "", "writer": { "goal": "Review the build" }, "submit": true
+        }),
+    )
+    .unwrap();
+    let action = |c: &mut Client, name: &str| {
+        c.request(
+            "automation.update",
+            json!({ "rule_id": rule["rule_id"], "action": name }),
+        )
+    };
+    action(&mut control, "fire_now").unwrap();
+    request
+        .recv_timeout(SETTLE)
+        .expect("first AI call in progress");
+    action(&mut control, "pause").unwrap();
+    action(&mut control, "resume").unwrap();
+    let busy = action(&mut control, "fire_now").unwrap_err();
+    assert_eq!(busy["code"], "INVALID_STATE");
+    release.send(()).unwrap();
+
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let list = control.request("automation.list", json!({})).unwrap();
+        let target = &list["rules"][0]["targets"][0];
+        if target["in_flight"] != true {
+            assert_eq!(target["fires"], 0, "the cancelled instruction was sent");
+            break;
+        }
+        assert!(Instant::now() < deadline, "cancelled call never drained");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    action(&mut control, "fire_now").unwrap();
+    // 취소한 지시는 알리지도 않는다 — 처음 오는 초안이 새 지시다.
+    let draft = wait_draft(&mut control, &["failed", "ended", "fired"]);
+    assert_eq!(draft["text"], "fresh-instruction");
+    assert_eq!(records(&mut control, &session, "fresh-instruction"), 0);
+    assert_eq!(records(&mut control, &session, "obsolete-instruction"), 0);
+    assert_eq!(ai.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn changing_ai_connection_discards_a_pending_reply_from_the_previous_server() {
+    let (started, request) = std::sync::mpsc::channel();
+    let (release, response) = std::sync::mpsc::channel();
+    let previous = fake_ai_with(move || {
+        started.send(()).unwrap();
+        response.recv_timeout(SETTLE).unwrap();
+        "obsolete-server-instruction".into()
+    });
+    let current = fake_ai(&["current-server-instruction"]);
+    let daemon = spawn("automation-ai-connection-generation");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let session = live_echo_shell(&mut control);
+    control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": previous.base_url, "model": "previous-model" }),
+        )
+        .unwrap();
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [session] },
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "text": "", "writer": { "goal": "Review the build" }, "submit": true
+        }),
+    )
+    .unwrap();
+    let action = |c: &mut Client, name: &str| {
+        c.request(
+            "automation.update",
+            json!({ "rule_id": rule["rule_id"], "action": name }),
+        )
+    };
+    action(&mut control, "fire_now").unwrap();
+    request
+        .recv_timeout(SETTLE)
+        .expect("previous AI call in progress");
+
+    control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": current.base_url, "model": "current-model" }),
+        )
+        .expect("replace the AI connection while the old call is running");
+    release.send(()).unwrap();
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let list = control.request("automation.list", json!({})).unwrap();
+        let target = &list["rules"][0]["targets"][0];
+        if target["in_flight"] != true {
+            assert_ne!(
+                target["reason_code"], "cli-draft",
+                "the previous server supplied a draft: {target}"
+            );
+            assert_eq!(
+                target["fires"], 0,
+                "the discarded draft must not advance the rule"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "the previous call never drained");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    action(&mut control, "fire_now").expect("retry with the current connection");
+    let draft = wait_draft(&mut control, &["failed", "ended", "fired"]);
+    assert_eq!(draft["text"], "current-server-instruction");
+    assert_eq!(
+        records(&mut control, &session, "current-server-instruction"),
+        0
+    );
+    assert_eq!(
+        records(&mut control, &session, "obsolete-server-instruction"),
+        0
+    );
+    assert_eq!(previous.requests.lock().unwrap().len(), 1);
+    assert_eq!(current.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn continuous_ai_keeps_drafting_after_done_and_a_stored_cap_until_paused_or_stopped() {
     let ai = fake_ai(&["DONE", "DONE", "next-milestone"]);
     let daemon = spawn("automation-continuous");
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
@@ -656,14 +1021,16 @@ fn continuous_ai_keeps_typing_after_done_and_a_stored_cap_until_paused_or_stoppe
     )
     .expect("create continuous rule");
 
-    let unexpected = ["paused", "failed", "target_done", "ended"];
-    let first = wait_change(&mut control, "fired", &unexpected);
+    let unexpected = ["fired", "failed", "target_done", "ended"];
+    let first = wait_draft(&mut control, &unexpected);
     let instruction = first["text"].as_str().expect("continuation instruction");
     assert!(!instruction.is_empty() && !instruction.contains("DONE"));
-    wait_journal(&mut control, &session, instruction);
-    let second = wait_change(&mut control, "fired", &unexpected);
+    assert_eq!(records(&mut control, &session, instruction), 0);
+    // 사람이 그 터미널에서 보내야 다음 차례로 간다.
+    send_input(&mut control, &session, &epoch, &view, "by-hand\r");
+    let second = wait_draft(&mut control, &unexpected);
     assert_eq!(second["text"], "next-milestone");
-    wait_journal(&mut control, &session, "next-milestone");
+    assert_eq!(records(&mut control, &session, "next-milestone"), 0);
 
     let id = &rule["rule_id"];
     let paused = control
@@ -685,4 +1052,450 @@ fn continuous_ai_keeps_typing_after_done_and_a_stored_cap_until_paused_or_stoppe
     let stopped = wait_change(&mut control, "target_done", &["fired"]);
     assert_eq!(stopped["reason_code"], "stop-phrase");
     wait_change(&mut control, "ended", &["fired"]);
+}
+
+/// AI가 지시를 쓰는 동안 그 터미널의 AI CLI가 끝나게 하고, 남은 맨 셸(echo)에 그 지시가 쳐졌는지
+/// 돌려준다. `claude`라는 이름으로 도는 프로세스를 감시가 AI CLI로 보고, 끝나면 echo 셸이 남는다.
+#[cfg(unix)]
+fn cli_exits_while_the_ai_writes(tag: &str, agents: Value) -> (Value, bool) {
+    let (started, request) = std::sync::mpsc::channel();
+    let (release, response) = std::sync::mpsc::channel();
+    let ai = fake_ai_with(move || {
+        started.send(()).unwrap();
+        response.recv_timeout(SETTLE).unwrap();
+        "bare-shell-command".into()
+    });
+    let dir = std::env::temp_dir().join(format!("iyagi-fake-claude-{}", uuid_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let claude = dir.join("claude");
+    std::os::unix::fs::symlink("/bin/sleep", &claude).unwrap();
+    let daemon = spawn(tag);
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "fake" }),
+        )
+        .unwrap();
+    let mut launch = common::launch_request("shell", &[], "1048576");
+    launch["program"] = json!("/bin/sh");
+    // `claude`는 AI CLI처럼 키 단위 입력 모드에서 돈다(줄 단위면 데몬이 CLI가 읽지 않는다고 본다).
+    launch["argv"] = json!([
+        "-c",
+        format!(
+            "stty -icanon; '{}' 600; exec '{}' echo",
+            claude.display(),
+            common::fixture_bin()
+        )
+    ]);
+    let launched = control.request("workload.launch", launch).unwrap();
+    let session = launched["session_id"].as_str().unwrap().to_string();
+    let workload = launched["workload_id"].clone();
+    let agent_pid = |c: &mut Client| {
+        common::snapshot_workload(c, &workload).and_then(|w| w["agent"]["pid"].as_u64())
+    };
+    let deadline = Instant::now() + SETTLE;
+    let pid = loop {
+        if let Some(pid) = agent_pid(&mut control) {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fake claude was never detected"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [session] },
+            "agents": agents,
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "text": "", "writer": { "goal": "Keep the build green" }, "submit": true
+        }),
+    )
+    .unwrap();
+    control
+        .request(
+            "automation.update",
+            json!({ "rule_id": rule["rule_id"], "action": "fire_now" }),
+        )
+        .unwrap();
+    request.recv_timeout(SETTLE).expect("AI call in progress");
+
+    // AI가 쓰는 동안 CLI가 끝난다 — 감시가 알아챌 때까지 기다린 뒤 답을 돌려준다.
+    let killed = std::process::Command::new("kill")
+        .arg(pid.to_string())
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let deadline = Instant::now() + SETTLE;
+    while agent_pid(&mut control).is_some() {
+        assert!(Instant::now() < deadline, "the exit was never noticed");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    release.send(()).unwrap();
+
+    let deadline = Instant::now() + SETTLE;
+    let target = loop {
+        let list = control.request("automation.list", json!({})).unwrap();
+        let target = list["rules"][0]["targets"][0].clone();
+        if target["in_flight"] != true {
+            break target;
+        }
+        assert!(Instant::now() < deadline, "the AI call never drained");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // 셸은 살아 있다 — 쳤다면 echo가 저널에 남겼을 것이다.
+    let (view, epoch) = attach_writer(&mut control, &session);
+    send_input(
+        &mut control,
+        &session,
+        &epoch,
+        &view,
+        "shell-still-echoes\r",
+    );
+    wait_journal(&mut control, &session, "shell-still-echoes");
+    let typed = control
+        .request(
+            "session.search",
+            json!({ "session_id": session, "query": "bare-shell-command" }),
+        )
+        .unwrap()["matches"]
+        .as_array()
+        .is_some_and(|matches| !matches.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+    (target, typed)
+}
+
+/// "AI CLI가 돌 때만"(`agents: []`): 정한 뒤 AI가 지시를 쓰는 동안 CLI가 끝나면 남은 맨 셸에
+/// 그 지시를 치지 않는다 — 셸에서는 명령으로 실행된다. 보낸 것으로 세지도 않는다.
+#[cfg(unix)]
+#[test]
+fn an_ai_cli_only_rule_never_types_into_the_bare_shell_left_after_the_cli_exits() {
+    let (target, typed) = cli_exits_while_the_ai_writes("automation-agent-exits", json!([]));
+    assert!(
+        !typed,
+        "the AI instruction reached the bare shell: {target}"
+    );
+    assert_eq!(target["fires"], 0, "{target}");
+}
+
+/// "가리지 않음"(`agents: null`)도 치지 않는다 — CLI가 끝난 뒤 셸만 입력을 받아도 보낼 글을 초안으로 알린다.
+#[cfg(unix)]
+#[test]
+fn an_any_program_rule_only_drafts_even_for_the_bare_shell() {
+    let (target, typed) = cli_exits_while_the_ai_writes("automation-any-program", Value::Null);
+    assert!(
+        !typed,
+        "the AI instruction reached the bare shell: {target}"
+    );
+    assert_eq!(target["fires"], 1, "{target}");
+    assert_eq!(target["reason_code"], "cli-draft", "{target}");
+}
+
+/// 자동 입력 직전 입력 줄을 지우는 키는 치지 않는다: AI CLI가 끝나는 중이면(프로세스는 있지만 더는
+/// 읽지 않는다) 그 키는 남은 셸에 닿아 사람의 줄을 지운다. 치다 만 글이 있으면 "unsent-input"으로
+/// 기다리고 알린다 — CLI가 끝나도 사람의 줄은 셸에 그대로 가고, 규칙의 글은 닿지 않는다.
+#[cfg(unix)]
+#[test]
+fn a_half_typed_line_is_never_erased_into_the_shell_when_the_cli_exits() {
+    // `claude`는 읽지 않는다 — 끝나는 중인 CLI처럼 받은 키가 줄 단위 입력에 쌓였다가 뒤의 셸로 간다.
+    let dir = std::env::temp_dir().join(format!("iyagi-fake-claude-{}", uuid_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let claude = dir.join("claude");
+    std::os::unix::fs::symlink("/bin/sleep", &claude).unwrap();
+    let daemon = spawn("automation-draft-cli-exits");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let mut launch = common::launch_request("shell", &[], "1048576");
+    launch["program"] = json!("/bin/sh");
+    launch["argv"] = json!([
+        "-c",
+        format!(
+            "'{}' 600; exec '{}' echo",
+            claude.display(),
+            common::fixture_bin()
+        )
+    ]);
+    let launched = control.request("workload.launch", launch).unwrap();
+    let session = launched["session_id"].as_str().unwrap().to_string();
+    let workload = launched["workload_id"].clone();
+    let deadline = Instant::now() + SETTLE;
+    let pid = loop {
+        if let Some(pid) = common::snapshot_workload(&mut control, &workload)
+            .and_then(|w| w["agent"]["pid"].as_u64())
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fake claude was never detected"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let (view, epoch) = attach_writer(&mut control, &session);
+    send_input(&mut control, &session, &epoch, &view, "draft-in-cli");
+    let typed_at = Instant::now();
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [session] },
+            "agents": [],
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "text": "bare-shell-command", "submit": true
+        }),
+    )
+    .unwrap();
+    // 치는 동안(5초)이 지나 보낼 때가 됐다.
+    std::thread::sleep(Duration::from_millis(5_500).saturating_sub(typed_at.elapsed()));
+    control
+        .request(
+            "automation.update",
+            json!({ "rule_id": rule["rule_id"], "action": "fire_now" }),
+        )
+        .unwrap();
+    let held = wait_change(&mut control, "held", &["fired", "failed"]);
+    assert_eq!(held["reason_code"], "unsent-input", "{held}");
+
+    // CLI가 끝나고 셸이 사람의 줄을 받는다.
+    assert!(std::process::Command::new("kill")
+        .arg(pid.to_string())
+        .status()
+        .unwrap()
+        .success());
+    let deadline = Instant::now() + SETTLE;
+    while std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+    {
+        assert!(Instant::now() < deadline, "the fake claude never exited");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    send_input(&mut control, &session, &epoch, &view, "-done\r");
+    let records = |c: &mut Client, query: &str| {
+        c.request(
+            "session.search",
+            json!({ "session_id": session, "query": query }),
+        )
+        .unwrap()["matches"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    while records(&mut control, "-done") < 2 {
+        assert!(Instant::now() < deadline, "the shell never read the line");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // echo 셸이 읽은 한 줄이 사람이 친 그대로다 — 지우는 키도 규칙의 글도 끼지 않았다.
+    assert_eq!(
+        records(&mut control, "draft-in-cli-done"),
+        1,
+        "the person's line was erased or mixed"
+    );
+    assert_eq!(records(&mut control, "bare-shell-command"), 0);
+    let list = control.request("automation.list", json!({})).unwrap();
+    assert_eq!(list["rules"][0]["targets"][0]["fires"], 0, "{list}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 가짜 AI CLI(`claude` 이름의 링크) 하나를 띄운 데몬. 끝나면 CLI 프로세스와 링크를 치운다(실패해도).
+#[cfg(unix)]
+struct FakeCli {
+    control: Client,
+    session: String,
+    pid: u64,
+    dir: std::path::PathBuf,
+    _daemon: DaemonProc,
+}
+
+#[cfg(unix)]
+impl Drop for FakeCli {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("kill")
+            .arg(self.pid.to_string())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// `script`의 `{claude}`를 `program`을 가리키는 `claude` 링크로 바꿔 띄우고, 감시가 알아본 뒤 고정 글을
+/// 보내는 "AI CLI가 돌 때만" 규칙을 곧바로 보낸다.
+#[cfg(unix)]
+fn fire_at_a_fake_cli(tag: &str, program: &str, script: &str) -> FakeCli {
+    let dir = std::env::temp_dir().join(format!("iyagi-fake-claude-{}", uuid_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let claude = dir.join("claude");
+    std::os::unix::fs::symlink(program, &claude).unwrap();
+    let daemon = spawn(tag);
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let mut launch = common::launch_request("shell", &[], "1048576");
+    launch["program"] = json!("/bin/sh");
+    launch["argv"] = json!([
+        "-c",
+        script.replace("{claude}", &format!("'{}'", claude.display()))
+    ]);
+    let launched = control.request("workload.launch", launch).unwrap();
+    let session = launched["session_id"].as_str().unwrap().to_string();
+    let workload = launched["workload_id"].clone();
+    let deadline = Instant::now() + SETTLE;
+    let pid = loop {
+        if let Some(pid) = common::snapshot_workload(&mut control, &workload)
+            .and_then(|w| w["agent"]["pid"].as_u64())
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fake claude was never detected"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [session] },
+            "agents": [],
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "text": "bare-shell-command", "submit": true
+        }),
+    )
+    .unwrap();
+    control
+        .request(
+            "automation.update",
+            json!({ "rule_id": rule["rule_id"], "action": "fire_now" }),
+        )
+        .unwrap();
+    FakeCli {
+        control,
+        session,
+        pid,
+        dir,
+        _daemon: daemon,
+    }
+}
+
+fn records(control: &mut Client, session: &str, query: &str) -> usize {
+    control
+        .request(
+            "session.search",
+            json!({ "session_id": session, "query": query }),
+        )
+        .unwrap()["matches"]
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+#[cfg(unix)]
+fn fires(control: &mut Client) -> u64 {
+    let list = control.request("automation.list", json!({})).unwrap();
+    list["rules"][0]["targets"][0]["fires"].as_u64().unwrap()
+}
+
+/// "AI CLI가 돌 때만" 규칙은 읽는 CLI(키 단위 모드에서 읽은 바이트를 되비춘다)에도 치지 않는다 — 보낼 글을
+/// 초안으로 알리고(`paused`·`cli-draft`) 그 터미널에서 멈춘다. 사람이 거기서 보내면 다시 돈다.
+#[cfg(unix)]
+#[test]
+fn an_ai_cli_rule_shows_a_draft_instead_of_typing() {
+    let mut cli = fire_at_a_fake_cli(
+        "automation-cli-draft",
+        &common::fixture_bin(),
+        "stty -icanon -echo; exec {claude} echo",
+    );
+    let draft = wait_change(&mut cli.control, "paused", &["fired", "failed", "held"]);
+    assert_eq!(draft["reason_code"], "cli-draft", "{draft}");
+    assert_eq!(draft["text"], "bare-shell-command", "{draft}");
+    assert_eq!(fires(&mut cli.control), 1);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        records(&mut cli.control, &cli.session, "bare-shell-command"),
+        0
+    );
+    let (view, epoch) = attach_writer(&mut cli.control, &cli.session);
+    send_input(&mut cli.control, &cli.session, &epoch, &view, "by-hand\r");
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let list = cli.control.request("automation.list", json!({})).unwrap();
+        if list["rules"][0]["targets"][0]["phase"] == "watching" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the draft never released: {list}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// 끝나기 시작한 CLI: 터미널을 줄 단위로 되돌렸다(프로세스는 아직 있다) — 아무것도 치지 않는다.
+#[cfg(unix)]
+#[test]
+fn a_cli_back_in_line_mode_gets_nothing_typed() {
+    let mut cli = fire_at_a_fake_cli(
+        "automation-cli-line-mode",
+        "/bin/sleep",
+        &format!("{{claude}} 600; {LINE_SHELL}"),
+    );
+    let failure = wait_change(&mut cli.control, "failed", &["fired"]);
+    assert_eq!(failure["reason_code"], "cli-not-reading", "{failure}");
+    assert_eq!(fires(&mut cli.control), 0);
+    // 터미널이 친 글을 되비추는 모드다 — 쳤다면 저널에 남았다.
+    assert_eq!(
+        records(&mut cli.control, &cli.session, "bare-shell-command"),
+        0
+    );
+}
+
+/// 검사로는 읽는 것처럼 보이는 CLI(앞 그룹·키 단위 모드·쌓인 입력 없음)가 곧 끝나도 남은 셸에는 아무것도
+/// 가지 않는다 — 데몬은 AI CLI에 바이트를 쓰지 않는다. 셸이 읽은 줄은 사람이 친 그대로다.
+#[cfg(unix)]
+#[test]
+fn a_cli_exiting_right_after_the_check_leaves_the_shell_untouched() {
+    let mut cli = fire_at_a_fake_cli(
+        "automation-cli-exits-after-check",
+        "/bin/sleep",
+        &format!("stty -icanon -echo; {{claude}} 600; {LINE_SHELL}"),
+    );
+    let draft = wait_change(&mut cli.control, "paused", &["fired", "failed"]);
+    assert_eq!(draft["reason_code"], "cli-draft", "{draft}");
+    assert!(std::process::Command::new("kill")
+        .arg(cli.pid.to_string())
+        .status()
+        .unwrap()
+        .success());
+    let (view, epoch) = attach_writer(&mut cli.control, &cli.session);
+    send_input(&mut cli.control, &cli.session, &epoch, &view, "-done\r");
+    let deadline = Instant::now() + SETTLE;
+    while records(&mut cli.control, &cli.session, "LINE[-done]") == 0 {
+        assert!(Instant::now() < deadline, "the shell never read the line");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        records(&mut cli.control, &cli.session, "bare-shell-command"),
+        0
+    );
+}
+
+/// 멈추거나(Ctrl-Z) 뒤로 보낸 CLI: 프로세스는 살아 있지만 터미널 입력은 앞의 셸이 받는다 — 셸도 키 단위
+/// 모드(zsh 줄 편집기처럼)여서 앞(foreground) 그룹만이 가른다. 아무것도 치지 않는다.
+#[cfg(unix)]
+#[test]
+fn a_suspended_or_background_cli_gets_nothing_typed() {
+    let mut cli = fire_at_a_fake_cli(
+        "automation-cli-in-background",
+        "/bin/sleep",
+        "set -m; {claude} 600 & stty -icanon; wait",
+    );
+    let failure = wait_change(&mut cli.control, "failed", &["fired"]);
+    assert_eq!(failure["reason_code"], "cli-not-reading", "{failure}");
+    assert_eq!(fires(&mut cli.control), 0);
+    assert_eq!(
+        records(&mut cli.control, &cli.session, "bare-shell-command"),
+        0
+    );
 }

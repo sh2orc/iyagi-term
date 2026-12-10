@@ -303,6 +303,8 @@ struct Watched {
     ticks: u32,
     /// 마지막으로 저장한 (agent, 세션 id).
     persisted: Option<(String, String)>,
+    /// 그때 함께 저장한 제목.
+    persisted_title: Option<String>,
     /// 현재 모델·effort 추적(`model_watch`).
     model: crate::model_watch::ModelWatch,
 }
@@ -340,6 +342,19 @@ fn should_reresolve(agent: &str, resolved: bool, ticks: u32) -> bool {
         "claude" => true,
         _ => ticks.is_multiple_of(CODEX_RERESOLVE_EVERY),
     }
+}
+
+/// 세션 기록을 (다시) 쓸 것인가: 세션이 처음 잡혔거나 바뀌었을 때, 그리고 같은
+/// 세션에 제목이 새로 붙거나 바뀌었을 때다. Codex는 첫 질문 몇 초 뒤에야
+/// `thread_name`을 남기므로 처음 저장할 때는 제목이 없다. 제목을 잠깐 못 읽은
+/// 것(`None`)은 바뀐 것이 아니다.
+fn needs_persist(
+    persisted: Option<&(String, String)>,
+    persisted_title: Option<&str>,
+    key: &(String, String),
+    title: Option<&str>,
+) -> bool {
+    persisted != Some(key) || (title.is_some() && title != persisted_title)
 }
 
 /// `detected_at_ms`를 뺀 나머지가 같은가. 감지 시각은 (agent, pid)가
@@ -450,6 +465,7 @@ fn tick(state: &Arc<DaemonState>, watched: &mut HashMap<WorkloadId, Watched>) {
                     detected_at_ms: now,
                     ticks: 0,
                     persisted: None,
+                    persisted_title: None,
                     model: crate::model_watch::ModelWatch::new(),
                 },
             );
@@ -604,30 +620,36 @@ fn tick(state: &Arc<DaemonState>, watched: &mut HashMap<WorkloadId, Watched>) {
             state.workload_state_changed(&workload_id);
         }
 
-        // 저장: 세션 id가 처음 잡혔거나 바뀌었을 때만.
+        // 저장: 세션 id가 처음 잡혔거나 바뀌었을 때, 같은 세션의 제목이 새로 생겼을 때.
         let Some((session_id, cwd, pty_session_id, source)) = persist else {
             continue;
         };
         let key = (agent.clone(), session_id.clone());
-        if watched
+        let resolved = watched.get(&workload_id).and_then(|w| w.resolved.clone());
+        let title = resolved.as_ref().and_then(|r| r.title.clone());
+        let (persisted, persisted_title) = watched
             .get(&workload_id)
-            .is_some_and(|w| w.persisted.as_ref() == Some(&key))
-        {
+            .map(|w| (w.persisted.clone(), w.persisted_title.clone()))
+            .unwrap_or_default();
+        if !needs_persist(
+            persisted.as_ref(),
+            persisted_title.as_deref(),
+            &key,
+            title.as_deref(),
+        ) {
             continue;
         }
-        if let Some(watch) = watched.get(&workload_id) {
-            if let Some((prev_agent, prev_session)) = watch.persisted.clone() {
-                if let Err(error) = state.storage.end_agent_session(
-                    &workload_id,
-                    &prev_agent,
-                    &prev_session,
-                    END_REPLACED,
-                ) {
-                    tracing::warn!(workload = %workload_id, %error, "agent session end failed");
-                }
+        // 다른 세션으로 바뀐 경우만 이전 기록을 닫는다(제목 갱신은 같은 기록이다).
+        if let Some((prev_agent, prev_session)) = persisted.filter(|p| *p != key) {
+            if let Err(error) = state.storage.end_agent_session(
+                &workload_id,
+                &prev_agent,
+                &prev_session,
+                END_REPLACED,
+            ) {
+                tracing::warn!(workload = %workload_id, %error, "agent session end failed");
             }
         }
-        let resolved = watched.get(&workload_id).and_then(|w| w.resolved.clone());
         let program = brief.and_then(|brief| agent_session::observed_program(brief, &agent));
         let ok = persist_upsert(
             state,
@@ -637,7 +659,7 @@ fn tick(state: &Arc<DaemonState>, watched: &mut HashMap<WorkloadId, Watched>) {
                 agent: agent.clone(),
                 agent_session_id: session_id.clone(),
                 cwd: resolved.as_ref().and_then(|r| r.cwd.clone()).unwrap_or(cwd),
-                title: resolved.as_ref().and_then(|r| r.title.clone()),
+                title: title.clone(),
                 program,
                 source: source.unwrap_or(AgentSessionSource::Registry),
             },
@@ -645,6 +667,7 @@ fn tick(state: &Arc<DaemonState>, watched: &mut HashMap<WorkloadId, Watched>) {
         if ok {
             if let Some(watch) = watched.get_mut(&workload_id) {
                 watch.persisted = Some(key);
+                watch.persisted_title = title;
             }
         }
     }
@@ -688,6 +711,24 @@ fn persist_upsert(state: &Arc<DaemonState>, upsert: AgentSessionUpsert) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_that_arrives_after_the_first_save_is_saved_too() {
+        let key = ("codex".to_string(), "thread-1".to_string());
+        // 처음 잡힌 세션은 제목이 없어도 저장한다.
+        assert!(needs_persist(None, None, &key, None));
+        // 같은 세션에 몇 초 뒤 thread_name이 생기면 다시 저장한다.
+        assert!(needs_persist(Some(&key), None, &key, Some("Fix login")));
+        // 이름이 바뀌어도(Claude /rename) 다시 저장한다.
+        assert!(needs_persist(Some(&key), Some("old"), &key, Some("new")));
+        // 같은 제목이거나 잠깐 못 읽었으면 쓰지 않는다.
+        assert!(!needs_persist(Some(&key), Some("same"), &key, Some("same")));
+        assert!(!needs_persist(Some(&key), Some("same"), &key, None));
+        assert!(!needs_persist(Some(&key), None, &key, None));
+        // 다른 세션이면 제목과 상관없이 저장한다.
+        let other = ("codex".to_string(), "thread-2".to_string());
+        assert!(needs_persist(Some(&key), Some("t"), &other, Some("t")));
+    }
 
     #[test]
     fn opencode_resume_flags_identify_the_exact_session() {

@@ -4,7 +4,7 @@
  * - 사전은 섹션 파일(sections/*.ts)의 ko/en 평면 키→문자열 레코드를
  *   index.ts가 registerMessages()로 병합한다. 키는 "area.name" 점 표기.
  * - 문자열 파라미터는 "{name}" 치환: t("app.tabTitle", { index: 2 }).
- * - 언어 선택: 저장된 값(setLanguage) > navigator 감지(ko* → ko, else en).
+ * - 언어 선택: 저장된 값(setLanguage) > 시스템 선호 순서에서 처음 지원하는 언어 > en.
  *   node 테스트 환경(navigator 없음)에서는 항상 기본 언어(ko)라 SSR/시험이
  *   결정적이다.
  * - React 컴포넌트는 useI18n()이 언어 구독까지 담당해 전환 즉시 리렌더된다.
@@ -35,8 +35,13 @@ export interface SectionMessages {
  */
 export function detectLanguage(): Language {
   if (typeof window === "undefined") return DEFAULT_LANGUAGE;
-  const tag = (navigator.language ?? "").toLowerCase();
-  return tag.startsWith("ko") ? "ko" : "en";
+  const preferred = navigator.languages?.length ? navigator.languages : [navigator.language ?? ""];
+  for (const tag of preferred) {
+    const primary = tag.split("-", 1)[0].toLowerCase();
+    const supported = LANGUAGES.find((language) => language === primary);
+    if (supported) return supported;
+  }
+  return "en";
 }
 
 /** {name} 치환 — 파라미터에 없는 자리표시자는 그대로 둔다. */

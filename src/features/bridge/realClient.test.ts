@@ -6,6 +6,7 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
+import type { AutomationSpec } from "../../generated/AutomationSpec";
 import type { Policy } from "../../generated/Policy";
 import type { CliCandidate } from "./systemProbe";
 import { mockSystemProbe, tauriSystemProbe } from "./systemProbe";
@@ -805,6 +806,28 @@ describe("RealDaemonClient schedule mutations", () => {
   });
 });
 
+describe.each(["DAEMON_UNAVAILABLE", "BUSY"])("RealDaemonClient automation mutations on %s", (code) => {
+  const spec: AutomationSpec = {
+    name: "continue", target: { kind: "all" }, trigger: { kind: "agent_done" },
+    text: "continue", submit: true, pause_on_user_input: true,
+  };
+  it.each(["create", "edit", "resume", "fire_now"] as const)("%s is sent once when its reply is lost", async (action) => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => {
+      throw { code, message: "reply lost", retryable: true };
+    });
+    const client = new RealDaemonClient(ipc);
+    const operation = action === "create"
+      ? client.automationCreate({ spec })
+      : client.automationUpdate(action === "edit" ? { rule_id: "rule-1", spec } : { rule_id: "rule-1", action });
+    await expect(operation).rejects.toMatchObject({ code, message: "reply lost" });
+    expect(ipc.bridgeRpcArgs().map(call => call.method)).toEqual([
+      action === "create" ? "automation.create" : "automation.update",
+    ]);
+  });
+});
+
 describe("RealDaemonClient mission RPCs", () => {
   function fakePolicy(): Policy {
     return {
@@ -1126,5 +1149,56 @@ describe("system probe", () => {
     const versionCalls = ipc.calls.filter((call) => call.command === "system_query_version");
     expect(versionCalls).toHaveLength(1);
     expect(versionCalls[0].args).toEqual({ program: "C:/x/codex.exe", arg: "--version" });
+  });
+});
+
+
+describe("RealDaemonClient remote host routing", () => {
+  it("adds hostId to every bridge call, labels attach, and drops foreign events", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async (args) => {
+      if (args.method === "session.attach") {
+        return { epoch: "epoch-1", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 };
+      }
+      return { ok: true };
+    });
+    const client = new RealDaemonClient(ipc, () => "request-id", "host-a", "macbook");
+    const seen: string[] = [];
+    client.events.subscribe((event) => seen.push(event.kind));
+    await client.sessionAttach({ session_id: "session-1", view_id: "view-1", access: "writer" });
+    ipc.emit(0, { event: "session.owner_changed", host_id: "host-b", payload: { session_id: "session-1", epoch: "e", owner_view_id: null } });
+    ipc.emit(0, { event: "session.owner_changed", host_id: "host-a", payload: { session_id: "session-1", epoch: "e", owner_view_id: null } });
+    expect(seen).toEqual(["session.owner_changed"]);
+    expect(ipc.calls.length).toBeGreaterThan(0);
+    for (const call of ipc.calls) expect(call.args?.hostId).toBe("host-a");
+    expect(ipc.bridgeRpcArgs()[0].params).toMatchObject({ client_label: "macbook" });
+  });
+});
+
+
+describe("RealDaemonClient summary RPCs", () => {
+  it("maps summary methods and summary.updated events", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    const record = { session_id: "s", enabled: true, status: "idle", summary: "quiet", needs_attention: false, source_seq: "1", updated_at_ms: 1, stale: false };
+    ipc.handle("bridge_rpc", async (args) => {
+      if (args.method === "summary.list") return { items: [record] };
+      if (args.method === "summary.config_get") return { enabled: false, interval_min: 10, max_calls_per_hour: 12 };
+      return record;
+    });
+    const client = new RealDaemonClient(ipc);
+    expect((await client.summaryList()).items).toEqual([record]);
+    await client.summarySet("s", true);
+    await client.summaryRunNow("s");
+    expect(await client.summaryConfigGet()).toMatchObject({ interval_min: 10 });
+    await client.summaryConfigSet({ enabled: true, interval_min: 5, max_calls_per_hour: 3 });
+    expect(ipc.calls.filter((call) => call.command === "bridge_rpc").map((call) => call.args?.method)).toEqual([
+      "summary.list", "summary.set", "summary.run_now", "summary.config_get", "summary.config_set",
+    ]);
+    const seen: string[] = [];
+    client.events.subscribe((event) => { if (event.kind === "summary.updated") seen.push(event.payload.record.summary); });
+    ipc.emit(0, { event: "summary.updated", payload: { record } });
+    expect(seen).toEqual(["quiet"]);
   });
 });

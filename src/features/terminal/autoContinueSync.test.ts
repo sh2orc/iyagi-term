@@ -45,6 +45,10 @@ describe("autoContinueReasonText", () => {
     expect(autoContinueReasonText("user-input")).toBe(t("autoContinue.reason.user-input"));
     expect(autoContinueReasonText("delivery-unconfirmed")).toBe(t("autoContinue.reason.delivery-unconfirmed"));
     expect(autoContinueReasonText("left-unsent")).toBe(t("automation.reason.left-unsent"));
+    for (const reason of ["agent-missing", "cli-not-reading"]) {
+      expect(autoContinueReasonText(reason)).toBe(t(`automation.reason.${reason}`));
+      expect(t(`automation.reason.${reason}`)).not.toBe(`automation.reason.${reason}`);
+    }
     expect(autoContinueReasonText("brand-new")).toBe("brand-new");
     expect(autoContinueReasonText(null)).toBe(t("autoContinue.reason.unknown"));
   });

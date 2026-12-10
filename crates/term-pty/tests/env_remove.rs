@@ -22,17 +22,23 @@ fn seed_parent_environment() {
         std::env::set_var(INHERITED, "from-parent");
         std::env::set_var(KEPT, "kept");
         std::env::set_var(OVERRIDDEN, "from-parent");
+        std::env::set_var("COLUMNS", "133");
+        std::env::set_var("LINES", "51");
     });
 }
 
 fn probe_environment(overrides: BTreeMap<String, String>, env_remove: &[String]) -> String {
-    seed_parent_environment();
     let script = format!(
         "printf 'INHERITED:[%s] KEPT:[%s] OVERRIDDEN:[%s] ABSENT:[%s] TERM:[%s]\\n' \
          \"${{{INHERITED}-unset}}\" \"${{{KEPT}-unset}}\" \"${{{OVERRIDDEN}-unset}}\" \
          \"${{{ABSENT}-unset}}\" \"$TERM\""
     );
-    let argv = vec!["/bin/sh".into(), "-c".into(), script];
+    run_probe(&script, overrides, env_remove)
+}
+
+fn run_probe(script: &str, overrides: BTreeMap<String, String>, env_remove: &[String]) -> String {
+    seed_parent_environment();
+    let argv = vec!["/bin/sh".into(), "-c".into(), script.into()];
     let pty = PtyHandle::spawn(80, 24, "/bin/sh", &argv, &overrides, env_remove, None).unwrap();
     let mut reader = pty.reader().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -94,4 +100,25 @@ fn empty_env_remove_leaves_the_inherited_environment_alone() {
     assert_eq!(field(&output, "INHERITED"), "from-parent", "{output}");
     assert_eq!(field(&output, "KEPT"), "kept", "{output}");
     assert_eq!(field(&output, "OVERRIDDEN"), "from-parent", "{output}");
+}
+
+const GEOMETRY_PROBE: &str = r#"printf 'PTY:[%s] COLUMNS:[%s] LINES:[%s]\n' "$(stty size)" "$(printenv COLUMNS)" "$(printenv LINES)""#;
+
+#[test]
+fn new_pty_does_not_export_the_launchers_screen_size() {
+    let output = run_probe(GEOMETRY_PROBE, BTreeMap::new(), &[]);
+    assert_eq!(field(&output, "PTY").trim(), "24 80", "{output}");
+    assert_eq!(field(&output, "COLUMNS"), "", "{output}");
+    assert_eq!(field(&output, "LINES"), "", "{output}");
+}
+
+#[test]
+fn explicit_screen_size_environment_reaches_the_program() {
+    let overrides = BTreeMap::from([
+        ("COLUMNS".into(), "92".into()),
+        ("LINES".into(), "37".into()),
+    ]);
+    let output = run_probe(GEOMETRY_PROBE, overrides, &[]);
+    assert_eq!(field(&output, "COLUMNS"), "92", "{output}");
+    assert_eq!(field(&output, "LINES"), "37", "{output}");
 }

@@ -69,6 +69,8 @@ export interface ImeAction {
   scheduleSettle?: boolean;
   /** 홀드 창 타이머를 이 지연으로 (재)가동 — attach 계층이 releaseHeldLatin을 예약한다. */
   holdTimerMs?: number;
+  /** textarea 값을 이 값으로 되돌린다 — 코어가 IME의 변경을 취소했을 때(거울 불변식). */
+  textarea?: string;
 }
 
 /** 홀드 창 기본 수명 — 앱 시작 직후 IME 활성화(~1초)를 덮는다. keyup 판정이 보통 먼저 끝낸다. */
@@ -217,6 +219,11 @@ export class WebKitImeCore {
    * 같은 자모를 삽입하면(IME도 그 키를 처리한 것) 마지막 자모를 되돌린다.
    */
   private automatonTentative = false;
+  /**
+   * 직전 IME 변경이 macOS "스페이스 두 번 → 마침표"(꼬리 " " → ". ")였으면 그 전 값.
+   * 다음 이벤트가 Shift+Space 전환이면 그 치환은 전환 키가 일으킨 것이다.
+   */
+  private periodSubstitutedFrom: string | null = null;
 
   // 확정은 이벤트 신호(마커·다음 자소·실제 키)가 담당하며 타이핑 속도와
   // 무관하다. 이 타이머는 조합이 묶인 채 멈추는 병적 상태를 푸는 안전망일
@@ -334,11 +341,31 @@ export class WebKitImeCore {
   inputSourceToggled(): ImeAction {
     this.selfEchoedKey = null;
     this.suppressKeypressKey = null;
+    const undo = this.undoPeriodSubstitution();
     const release = this.releaseHeldLatin();
     this.automaton.commit();
     this.automatonTentative = false;
-    if (!this.koreanSession()) return release.emit ? { emit: release.emit } : {};
-    return mergeEmit(release.emit ?? "", this.armInputSourceHold());
+    const prefix = (undo?.emit ?? "") + (release.emit ?? "");
+    const restore = undo ? { textarea: undo.textarea } : {};
+    if (!this.koreanSession()) return prefix ? { ...restore, emit: prefix } : restore;
+    return { ...restore, ...mergeEmit(prefix, this.armInputSourceHold()) };
+  }
+
+  /**
+   * 전환 키가 일으킨 마침표 치환을 되돌린다. 한국어 IME는 스페이스 직후의 Shift+Space를
+   * 두 번째 스페이스로 받아 그 keydown보다 먼저 꼬리 " "를 ". "로 바꾼다(실기 트레이스:
+   * `inp insertReplacementText ". "` 뒤 `kd 229 key=" " shift=true`). 전환 키는 입력이
+   * 아니므로 셸과 textarea를 치환 전 값으로 돌린다.
+   */
+  private undoPeriodSubstitution(): { emit: string; textarea: string } | null {
+    const before = this.periodSubstitutedFrom;
+    this.periodSubstitutedFrom = null;
+    if (before === null || this.textValue !== `${before.slice(0, -1)}. `) return null;
+    const { deletes, insert } = tailEdit(this.shellValue, before);
+    this.shellValue = before;
+    this.textValue = before;
+    this.pending = false;
+    return { emit: DEL.repeat(deletes) + insert, textarea: before };
   }
 
   /**
@@ -433,6 +460,7 @@ export class WebKitImeCore {
     // 스킵 판정이 남아 다음 글자를 삼키는 일이 없게 한다.
     const passedKey = this.lastPassedPrintableKey;
     this.lastPassedPrintableKey = null;
+    this.periodSubstitutedFrom = null;
     const capturedSpace = this.lastInsertCapturedSpace;
     this.lastInsertCapturedSpace = false;
     const nextValue = normalizeImeText(value);
@@ -460,6 +488,9 @@ export class WebKitImeCore {
       if (nextValue === this.textValue) {
         // 값 변화가 없는 확정 마커 — 대기 중 조합을 지금 내보낸다.
         return { ...this.settle(), block: true };
+      }
+      if (this.textValue.endsWith(" ") && nextValue === `${this.textValue.slice(0, -1)}. `) {
+        this.periodSubstitutedFrom = this.textValue;
       }
       this.textValue = nextValue;
       this.pending = true;
@@ -560,6 +591,7 @@ export class WebKitImeCore {
     hasCommandModifier = false,
     key?: string,
   ): ImeAction {
+    this.periodSubstitutedFrom = null; // 치환 뒤 다른 키가 왔다 — 그 치환은 이 키의 것이다
     if (isTransparentKey(keyCode, key)) return {};
     // keypress 억제는 직전 keydown과 짝을 이룰 때만 유효하다 — 새 keydown이
     // 오면 초기화해 오래 남은 억제가 나중 글자를 삼키지 않게 한다.
@@ -731,6 +763,7 @@ export class WebKitImeCore {
     this.lastPassedPrintableKey = null;
     this.selfEchoedKey = null;
     this.suppressKeypressKey = null;
+    this.periodSubstitutedFrom = null;
     this.automaton.commit();
     this.automatonTentative = false;
   }

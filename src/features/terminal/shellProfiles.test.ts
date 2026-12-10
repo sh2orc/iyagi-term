@@ -101,6 +101,8 @@ describe("builtinProfiles (macOS/Linux)", () => {
       program: "/opt/homebrew/bin/bash", argv: ["-l", "-i"],
     });
     expect(new Set(profiles.map((p) => p.id)).size).toBe(2);
+    // 두 행 모두 이름이 "bash"라 설명 줄(경로)로 구별한다 — 예전에는 설명도 "bash"였다.
+    expect(profiles.map((p) => p.detail)).toEqual(["/opt/homebrew/bin/bash", "/bin/bash"]);
   });
 
   it("starts macOS and Linux shells as interactive login shells", () => {

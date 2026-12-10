@@ -1,0 +1,40 @@
+import { describe, expect, it } from "vitest";
+import { auxiliaryInput, isMobileLayout, mobileSubmission, shouldReconnectAfterVisibility } from "./mobileInput";
+import { detectPlatform } from "../terminal/shortcuts";
+
+describe("mobile terminal input", () => {
+  it("uses native input submission with an explicit carriage return", () => {
+    expect(mobileSubmission("echo 한글")).toBe("echo 한글\r");
+    expect(mobileSubmission("")).toBe("\r");
+  });
+
+  it("maps every auxiliary key and modifier without invoking app shortcuts", () => {
+    expect(auxiliaryInput("esc", false, false)).toBe("\x1b");
+    expect(auxiliaryInput("tab", false, false)).toBe("\t");
+    expect(auxiliaryInput("up", false, false)).toBe("\x1b[A");
+    expect(auxiliaryInput("down", false, false)).toBe("\x1b[B");
+    expect(auxiliaryInput("left", false, false)).toBe("\x1b[D");
+    expect(auxiliaryInput("right", false, false)).toBe("\x1b[C");
+    expect(auxiliaryInput("pipe", false, false)).toBe("|");
+    expect(auxiliaryInput("tilde", false, false)).toBe("~");
+    expect(auxiliaryInput("slash", false, false)).toBe("/");
+    expect(auxiliaryInput("pipe", true, false)).toBe("\x1c");
+    expect(auxiliaryInput("slash", true, false)).toBe("\x1f");
+    expect(auxiliaryInput("up", true, false)).toBe("\x1b[1;5A");
+    expect(auxiliaryInput("slash", false, true)).toBe("\x1b/");
+  });
+});
+
+describe("mobile platform and lifecycle", () => {
+  it("detects Android before generic Linux and enables the narrow layout", () => {
+    expect(detectPlatform("Mozilla/5.0 (Linux; Android 15) WebView", "Linux armv8l")).toBe("android");
+    expect(isMobileLayout(390, "android")).toBe(true);
+    expect(isMobileLayout(600, "linux")).toBe(true);
+    expect(isMobileLayout(601, "linux")).toBe(false);
+  });
+
+  it("reconnects only when returning to the foreground", () => {
+    expect(shouldReconnectAfterVisibility(false)).toBe(true);
+    expect(shouldReconnectAfterVisibility(true)).toBe(false);
+  });
+});

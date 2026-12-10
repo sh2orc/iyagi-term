@@ -182,6 +182,10 @@ describe("native menu bar model", () => {
     expect(item(bar, "new-mission")).toMatchObject({ accelerator: "Cmd+Shift+KeyM", shortcut: "new-mission" });
     expect(item(bar, "mission-list")).toMatchObject({ accelerator: null, shortcut: null });
     expect(item(bar, "resume-all")).toMatchObject({ accelerator: "Cmd+Shift+KeyR", shortcut: "resume-all" });
+    expect(item(bar, "new-tab")).toMatchObject({ accelerator: "Cmd+KeyT", shortcut: "new-tab" });
+    expect(item(menu({}, { platform: "windows" }), "new-tab").accelerator).toBe("Ctrl+Shift+KeyT");
+    expect(item(bar, "clear-terminal")).toMatchObject({ accelerator: "Cmd+KeyK", shortcut: "clear-terminal" });
+    expect(item(menu({}, { platform: "windows" }), "clear-terminal").accelerator).toBe("Ctrl+Shift+KeyK");
     // 메뉴만 가진 조합은 페이지 단축키가 아니다(되울림 거르기 대상이 아니다).
     expect(item(bar, "settings")).toMatchObject({ accelerator: "CmdOrCtrl+,", shortcut: null });
     expect(item(bar, "quit")).toMatchObject({ accelerator: "CmdOrCtrl+Q", shortcut: null });
@@ -243,6 +247,7 @@ describe("native menu bar model", () => {
       "new-mission",
       "mission-list",
       "resume-all",
+      "next-awaiting",
     ];
     for (const command of disabled) expect(item(bar, command).enabled, command).toBe(false);
     const enabled = NATIVE_MENU_COMMANDS.filter((command) => !disabled.includes(command));
@@ -447,6 +452,12 @@ describe("native menu bar model", () => {
     const openEmpty = menu({}, { notifications: { count: 0, open: true } });
     expect(item(openEmpty, "notifications")).toMatchObject({ enabled: true, checked: true });
     expect(item(openEmpty, "clear-notifications").enabled).toBe(false);
+  });
+
+  it("offers the jump to a waiting terminal only while one is waiting, with its shortcut", () => {
+    expect(item(menu({}, { notifications: { count: 1, open: false } }), "next-awaiting").enabled).toBe(false);
+    const waiting = item(menu({}, { notifications: { count: 1, open: false, awaiting: true } }), "next-awaiting");
+    expect(waiting).toMatchObject({ enabled: true, accelerator: "Cmd+Shift+KeyJ" });
   });
 
   it("offers a new AI mission only when the daemon speaks the mission protocol", () => {

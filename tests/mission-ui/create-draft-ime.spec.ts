@@ -6,6 +6,25 @@ test.beforeEach(async ({ page }) => {
   await page.getByTestId("new-mission-button").click();
 });
 
+test("작성 패널을 닫았다가 다시 열어도 입력과 실행 설정을 복원한다", async ({ page }) => {
+  let panel = page.getByTestId("mission-create-sidebar");
+  await panel.getByTestId("create-goal").fill("검색 결과 정렬을 개선해 주세요.");
+  await panel.getByTestId("create-requirements").locator("summary").click();
+  await panel.getByTestId("create-req-0").fill("같은 점수의 기존 순서를 유지한다");
+  await panel.getByTestId("create-run-settings").locator("summary").click();
+  await panel.getByTestId("create-parallel").fill("2");
+  await panel.getByTestId("create-cost-cap").fill("3.25");
+  await panel.getByRole("button", { name: "닫기", exact: true }).click();
+  await expect(panel).toBeHidden();
+
+  await page.getByTestId("new-mission-button").click();
+  panel = page.getByTestId("mission-create-sidebar");
+  await expect(panel.getByTestId("create-goal")).toHaveValue("검색 결과 정렬을 개선해 주세요.");
+  await expect(panel.getByTestId("create-req-0")).toHaveValue("같은 점수의 기존 순서를 유지한다");
+  await expect(panel.getByTestId("create-parallel")).toHaveValue("2");
+  await expect(panel.getByTestId("create-cost-cap")).toHaveValue("3.25");
+});
+
 test("목표 입력기의 Esc와 이미 처리된 Esc는 작성 중인 패널을 닫지 않는다", async ({ page }) => {
   const panel = page.getByTestId("mission-create-sidebar");
   const goal = panel.getByTestId("create-goal");

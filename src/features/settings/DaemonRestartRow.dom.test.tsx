@@ -116,7 +116,8 @@ describe("DaemonRestartRow", () => {
     await click(el.querySelector("[data-testid='daemon-restart']"));
     await click(el.querySelector("[data-testid='daemon-restart-confirm']"));
     expect(restartDaemon).toHaveBeenCalledWith({ force: true });
-    expect(el.textContent).toContain(t("settings.item.daemonRestart.failed"));
+    // 실패는 alert로 알린다(예전에는 글자만 보이고 화면 낭독기에는 알려지지 않았다).
+    expect(el.querySelector("[role='alert']")?.textContent).toBe(t("settings.item.daemonRestart.failed"));
     const button = el.querySelector<HTMLButtonElement>("[data-testid='daemon-restart']");
     expect(button?.disabled).toBe(false);
   });

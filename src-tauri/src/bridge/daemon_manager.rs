@@ -188,11 +188,8 @@ pub fn stable_daemon_copy(source: &Path, data_dir: &Path) -> io::Result<PathBuf>
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    let tmp = dir.join(format!(
-        ".{}.{}.tmp",
-        daemon_binary_name(),
-        uuid::Uuid::new_v4()
-    ));
+    let temp_name = format!(".{}.{}.tmp", daemon_binary_name(), uuid::Uuid::new_v4());
+    let tmp = tempfile::TempPath::try_from_path(dir.join(temp_name))?;
     std::fs::copy(source, &tmp)?;
     #[cfg(unix)]
     {
@@ -200,7 +197,7 @@ pub fn stable_daemon_copy(source: &Path, data_dir: &Path) -> io::Result<PathBuf>
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     }
     clear_quarantine(&tmp);
-    std::fs::rename(&tmp, &target)?;
+    tmp.persist(&target)?;
     std::fs::write(&stamp_path, stamp)?;
     Ok(target)
 }
@@ -605,6 +602,36 @@ mod tests {
             .any(|e| { e.unwrap().file_name().to_string_lossy().ends_with(".tmp") }));
         // A missing source is an error, not a silent fallback.
         assert!(stable_daemon_copy(&dir.path().join("nope"), &data).is_err());
+    }
+
+    #[test]
+    fn failed_stable_copy_replacements_leave_no_extra_files_and_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let source = dir.path().join("bundled-daemon");
+        std::fs::write(&source, b"updated daemon").unwrap();
+        // Copying can finish, but a file cannot replace this directory.
+        let target = stable_daemon_path(&data);
+        std::fs::create_dir_all(&target).unwrap();
+        let bin = target.parent().unwrap();
+        let other_copy = bin.join(".another-update.tmp");
+        std::fs::write(&other_copy, b"keep").unwrap();
+
+        for _ in 0..2 {
+            assert!(stable_daemon_copy(&source, &data).is_err());
+        }
+        assert!(target.is_dir());
+        assert_eq!(std::fs::read(&other_copy).unwrap(), b"keep");
+        assert_eq!(
+            bin.read_dir().unwrap().count(),
+            2,
+            "failed updates leaked files"
+        );
+
+        std::fs::remove_dir(&target).unwrap();
+        assert_eq!(stable_daemon_copy(&source, &data).unwrap(), target);
+        assert_eq!(std::fs::read(&target).unwrap(), b"updated daemon");
+        assert!(target.with_extension("stamp").is_file());
     }
 
     /// A quarantined source (app run from a downloaded DMG) must not hand

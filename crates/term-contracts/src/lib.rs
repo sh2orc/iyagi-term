@@ -34,6 +34,7 @@ pub mod schedule;
 pub mod session;
 pub mod snapshot;
 pub mod state;
+pub mod summary;
 pub mod workload;
 
 pub use agent_session::{

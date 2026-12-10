@@ -46,6 +46,19 @@ export interface MissionUiState {
   rightPane: RightPane | null;
   /** 이 화면이 마지막으로 관찰한 phase — 인수 대기로 "바뀌는 순간"을 한 번만 잡는다. */
   observedPhase: Phase | null;
+  /**
+   * 결과 화면의 직접 확인 체크와 그 후보. 결과 화면이 닫혔다 다시 그려져도(팀 작업 ↔ 결과, 앱 탭 전환)
+   * 남게 여기 둔다 — 다른 후보의 체크는 쓰지 않는다. persist하지 않으므로 앱을 끄면 사라진다.
+   */
+  resultAcks: ResultAcks | null;
+}
+
+export interface ResultAcks {
+  candidateId: string;
+  verificationIds: string[];
+  humanRequirementIds: string[];
+  /** `${run.id}:${reconciliation_ref.sha256}` — 증거가 바뀌면 확인이 풀린다. */
+  runKeys: string[];
 }
 
 export const LEAD_RATIO_MIN = 0.45;
@@ -90,6 +103,7 @@ export function defaultMissionUi(): MissionUiState {
     sheetOpen: false,
     rightPane: null,
     observedPhase: null,
+    resultAcks: null,
   };
 }
 

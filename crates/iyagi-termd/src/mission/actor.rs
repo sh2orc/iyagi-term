@@ -204,7 +204,96 @@ pub struct MissionActor {
     integration_executor: Option<super::verification_exec::Executor>,
 }
 
+/// What the actor loop needs to know to skip a pass safely (see [`IdleBackoff`]).
+#[derive(Default)]
+pub(super) struct IdleHints {
+    /// Bumped after every RPC and every meaningful (non-housekeeping) commit, from any thread.
+    epoch: std::sync::atomic::AtomicU64,
+    /// Bumped by each completed dispatch pass, so a tick that never reached it is not idle.
+    passes: std::sync::atomic::AtomicU64,
+    /// The last dispatch pass saw work that can move on its own (engine.rs `dispatch_tick`).
+    waiting: AtomicBool,
+    /// Earliest `dispatch_after` of a running mission's parked task, passed or not (u64::MAX: none).
+    next_deadline_ms: std::sync::atomic::AtomicU64,
+}
+
+impl IdleHints {
+    pub(super) fn wake(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn record_dispatch_pass(&self, waiting: bool, next_deadline_ms: u64) {
+        self.waiting.store(waiting, Ordering::Release);
+        self.next_deadline_ms
+            .store(next_deadline_ms, Ordering::Release);
+        self.passes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn passes(&self) -> u64 {
+        self.passes.load(Ordering::Acquire)
+    }
+}
+
+/// At most this many 250 ms loop turns are skipped in a row: anything the wake signals miss
+/// (a transient read failure retried on the next pass) is delayed by at most 2 s.
+const IDLE_SKIP_LIMIT: u32 = 7;
+
+/// (dispatch permitted, recovery failed, recovered exec count) — a change runs a pass at once.
+type IdleGate = (bool, bool, Option<usize>);
+
+/// Skips full actor passes while nothing can change: no RPC or meaningful commit since the
+/// last quiet pass, the same recovery gate, and no parked retry/reset deadline reached.
+#[derive(Default)]
+struct IdleBackoff {
+    quiet: Option<(u64, IdleGate, u64, u32)>,
+}
+
+impl IdleBackoff {
+    fn due(&mut self, epoch: u64, gate: IdleGate, now_ms: u64) -> bool {
+        if let Some((quiet_epoch, quiet_gate, deadline_ms, skipped)) = self.quiet.as_mut() {
+            if *quiet_epoch == epoch
+                && *quiet_gate == gate
+                && now_ms < *deadline_ms
+                && *skipped < IDLE_SKIP_LIMIT
+            {
+                *skipped += 1;
+                return false;
+            }
+        }
+        self.quiet = None;
+        true
+    }
+
+    /// `Some((epoch, gate, next deadline))` when the pass just run found nothing to do.
+    fn settle(&mut self, quiet: Option<(u64, IdleGate, u64)>) {
+        self.quiet = quiet.map(|(epoch, gate, deadline_ms)| (epoch, gate, deadline_ms, 0));
+    }
+}
+
+/// True when no pending outbox row is owed a pass. Restart recovery parks an interrupted send
+/// as `unknown` for good (it is never resent and nothing moves it on), so only prepared and
+/// sending rows keep an idle actor ticking.
+pub fn outbox_settled(pending: &[term_storage::mission::types::StoredOutbox]) -> bool {
+    pending
+        .iter()
+        .all(|intent| intent.state == OutboxState::Unknown)
+}
+
 impl MissionActor {
+    /// No in-memory work: adapters, deliveries, completions and workers all report back here.
+    fn is_idle(&self) -> bool {
+        self.live.is_empty()
+            && self.verifications.is_empty()
+            && self.integrations.is_empty()
+            && self.deliveries.is_empty()
+            && self.delivering.is_empty()
+            && self.completions.is_empty()
+    }
+
     pub fn new(service: Arc<MissionService>, root: PathBuf, factory: AdapterFactory) -> Self {
         Self {
             service,
@@ -1192,6 +1281,7 @@ pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinH
         let mut seen=HashMap::new();
         let mut recovery_failed = false;
         let mut recovered_count = None;
+        let mut backoff = IdleBackoff::default();
         while !*shutdown.borrow() {
             supervisor.update_host(state.admission_host());
             match supervisor.refresh_recovery() {
@@ -1209,8 +1299,25 @@ pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinH
                     recovery_failed = true;
                 }
             }
-            actor.set_dispatch_permitted(supervisor.ledger().recovery_ready());
-            if let Err(error)=actor.tick(){tracing::warn!(code=?error.code,message=%error.message,"mission tick failed");}
+            let permitted = supervisor.ledger().recovery_ready();
+            actor.set_dispatch_permitted(permitted);
+            let gate = (permitted, recovery_failed, recovered_count);
+            let now_ms = crate::agent_runtime::rate_limits::unix_millis();
+            if backoff.due(service.idle.epoch(), gate, now_ms) {
+                let (epoch, passes) = (service.idle.epoch(), service.idle.passes());
+                let ticked = actor.tick();
+                if let Err(error)=&ticked{tracing::warn!(code=?error.code,message=%error.message,"mission tick failed");}
+                let quiet = ticked.is_ok()
+                    && permitted
+                    && actor.is_idle()
+                    && service.idle.epoch() == epoch
+                    && service.idle.passes() != passes
+                    && !service.idle.waiting.load(Ordering::Acquire)
+                    && service.storage.mission_outbox().is_ok_and(|pending| outbox_settled(&pending));
+                backoff.settle(quiet.then(|| {
+                    (epoch, gate, service.idle.next_deadline_ms.load(Ordering::Acquire))
+                }));
+            }
             // Notifications carry only a revision hint, never result bodies.
             let mut cursor=None;
             loop {
@@ -1228,6 +1335,75 @@ pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinH
         let _ = recovery_worker.join();
         let _ = clock_worker.join();
     }).expect("mission actor thread"))
+}
+
+#[cfg(test)]
+mod idle_backoff_tests {
+    use super::*;
+
+    const GATE: IdleGate = (true, false, Some(0));
+
+    fn quiet(deadline_ms: u64) -> IdleBackoff {
+        let mut backoff = IdleBackoff::default();
+        assert!(backoff.due(1, GATE, 0), "no quiet pass yet: always run");
+        backoff.settle(Some((1, GATE, deadline_ms)));
+        backoff
+    }
+
+    #[test]
+    fn a_quiet_actor_runs_a_full_pass_at_least_every_eighth_turn() {
+        let mut backoff = quiet(u64::MAX);
+        for turn in 0..IDLE_SKIP_LIMIT {
+            assert!(!backoff.due(1, GATE, 0), "turn {turn} is skipped");
+        }
+        assert!(backoff.due(1, GATE, 0), "the bound forces a pass");
+        assert!(
+            backoff.due(1, GATE, 0),
+            "until a pass is quiet again, every turn runs"
+        );
+    }
+
+    #[test]
+    fn rpc_commit_gate_or_deadline_runs_the_next_turn() {
+        let mut backoff = quiet(5_000);
+        assert!(backoff.due(2, GATE, 0), "an RPC or a meaningful commit");
+        let mut backoff = quiet(5_000);
+        assert!(
+            backoff.due(1, (false, false, Some(0)), 0),
+            "dispatch permission changed"
+        );
+        let mut backoff = quiet(5_000);
+        assert!(
+            backoff.due(1, (true, false, Some(1)), 0),
+            "recovery count changed"
+        );
+        let mut backoff = quiet(5_000);
+        assert!(!backoff.due(1, GATE, 4_999));
+        assert!(
+            backoff.due(1, GATE, 5_000),
+            "a parked retry or reset is due"
+        );
+    }
+
+    #[test]
+    fn a_busy_pass_never_starts_a_backoff() {
+        let mut backoff = quiet(u64::MAX);
+        assert!(!backoff.due(1, GATE, 0));
+        backoff.settle(None);
+        for _ in 0..3 {
+            assert!(backoff.due(1, GATE, 0));
+        }
+    }
+
+    #[test]
+    fn hints_count_wakes_and_dispatch_passes() {
+        let hints = IdleHints::default();
+        hints.wake();
+        hints.record_dispatch_pass(true, 42);
+        assert_eq!((hints.epoch(), hints.passes()), (1, 1));
+        assert!(hints.waiting.load(Ordering::Acquire));
+        assert_eq!(hints.next_deadline_ms.load(Ordering::Acquire), 42);
+    }
 }
 
 #[cfg(test)]

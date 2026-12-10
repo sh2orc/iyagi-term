@@ -842,3 +842,26 @@ describe("SessionPipeline 재생 중 typeahead", () => {
     pipeline.dispose();
   });
 });
+
+describe("SessionPipeline live 파싱 표시", () => {
+  it("재생 기록을 쓰는 동안은 live가 아니고, live 기록을 쓰는 동안만 live다 — 쓰기가 끝나면 다시 아니다", async () => {
+    const seen: Array<[string, boolean]> = [];
+    let pipeline: SessionPipeline | null = null;
+    const terminal: PipelineTerminal = {
+      ...fakeTerminal(),
+      // fake의 write는 그 자리에서 파싱한다 — 벨 처리기가 볼 값을 기록한다.
+      write: (data: Uint8Array, callback?: () => void) => {
+        seen.push([new TextDecoder().decode(data), pipeline!.parsingLiveOutput]);
+        callback?.();
+      },
+    };
+    pipeline = new SessionPipeline({ client: fakeClient("e1", 1, 1), sessionId: "s1", viewId: "v1", terminal, uuid: () => "u" });
+    await pipeline.attach();
+    expect(pipeline.currentMode).toBe("replay");
+    pipeline.handleOutput(outputEvent("e1", 1, "old\u0007"));
+    expect(pipeline.currentMode).toBe("live");
+    pipeline.handleOutput(outputEvent("e1", 2, "new\u0007"));
+    expect(seen).toEqual([["old\u0007", false], ["new\u0007", true]]);
+    expect(pipeline.parsingLiveOutput).toBe(false);
+  });
+});

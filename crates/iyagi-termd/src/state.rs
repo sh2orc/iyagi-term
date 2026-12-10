@@ -42,6 +42,15 @@ pub enum ConnRole {
     Data,
 }
 
+fn remote_origin_matches(origin: &crate::ipc::Origin, expected: Option<&iroh::EndpointId>) -> bool {
+    match origin {
+        crate::ipc::Origin::Local => false,
+        crate::ipc::Origin::Remote { device_id } => {
+            expected.is_none_or(|expected| expected == device_id)
+        }
+    }
+}
+
 /// [`ConnHandle::reserve_frame`]이 큐 칸을 주지 못한 이유 — 데이터 프레임(펌프) 전용.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameBackoff {
@@ -56,6 +65,7 @@ pub enum FrameBackoff {
 pub struct ConnHandle {
     pub conn_id: ConnectionId,
     pub role: ConnRole,
+    pub origin: crate::ipc::Origin,
     /// For data connections: the control connection whose views this data
     /// connection serves.
     pub linked_control: Option<ConnectionId>,
@@ -486,6 +496,9 @@ pub struct DaemonState {
     pub flow_budget: Arc<Mutex<term_pty::flow::GlobalOutputBudget>>,
 
     pub data_tokens: DataTokens,
+    pub remote: crate::remote::RemoteService,
+    pub uploads: crate::host::UploadStore,
+    pub summary: Arc<crate::summary::SummaryService>,
     /// 로컬 관측 게이트웨이(루프백 프록시 + 토큰 장부). 수신은 별도
     /// 태스크(`gateway::serve`), 정책은 `gateway.set_policy`가 소유한다.
     pub gateway: Arc<crate::gateway::Gateway>,
@@ -768,6 +781,38 @@ impl DaemonState {
                 handle.close();
             }
         }
+    }
+
+    pub fn close_remote_connections(&self) {
+        self.close_remote_matching(None);
+    }
+
+    pub fn close_remote_device(&self, device_id: &iroh::EndpointId) {
+        self.close_remote_matching(Some(device_id));
+    }
+
+    fn close_remote_matching(&self, expected: Option<&iroh::EndpointId>) {
+        let conns = self.connections.lock().unwrap_or_else(|p| p.into_inner());
+        for handle in conns.values() {
+            if remote_origin_matches(&handle.origin, expected) {
+                handle.close();
+            }
+        }
+    }
+
+    pub fn connected_remote_devices(&self) -> Vec<String> {
+        let conns = self.connections.lock().unwrap_or_else(|p| p.into_inner());
+        let mut devices: Vec<String> = conns
+            .values()
+            .filter(|handle| handle.role == ConnRole::Control)
+            .filter_map(|handle| match &handle.origin {
+                crate::ipc::Origin::Local => None,
+                crate::ipc::Origin::Remote { device_id } => Some(device_id.to_string()),
+            })
+            .collect();
+        devices.sort();
+        devices.dedup();
+        devices
     }
 
     /// Data connection (if any) currently serving `control`'s views.
@@ -1255,12 +1300,26 @@ mod tests {
         assert!(b > a);
     }
 
+    #[test]
+    fn remote_close_matching_never_selects_local_or_other_devices() {
+        let device = iroh::SecretKey::generate().public();
+        let other = iroh::SecretKey::generate().public();
+        let remote = crate::ipc::Origin::Remote {
+            device_id: device.clone(),
+        };
+        assert!(!remote_origin_matches(&crate::ipc::Origin::Local, None));
+        assert!(remote_origin_matches(&remote, None));
+        assert!(remote_origin_matches(&remote, Some(&device)));
+        assert!(!remote_origin_matches(&remote, Some(&other)));
+    }
+
     fn test_handle(capacity: usize) -> (ConnHandle, mpsc::Receiver<Vec<u8>>) {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(capacity);
         (
             ConnHandle {
                 conn_id: ConnectionId::generate(),
                 role: ConnRole::Control,
+                origin: crate::ipc::Origin::Local,
                 linked_control: None,
                 tx,
                 coalesced: std::sync::Mutex::new(CoalescedOut::default()),

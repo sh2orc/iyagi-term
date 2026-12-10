@@ -288,11 +288,14 @@ export function createProfilesStore(
   getStorage: () => ProfilesStorage | null,
   uuid: () => string = defaultUuid,
 ) {
-  const persist = (profiles: LaunchProfile[]): void => {
+  const persist = (profiles: LaunchProfile[]): boolean => {
     try {
-      getStorage()?.setItem(PROFILES_STORAGE_KEY, serializeProfiles(profiles));
+      const storage = getStorage();
+      if (!storage) return false;
+      storage.setItem(PROFILES_STORAGE_KEY, serializeProfiles(profiles));
+      return true;
     } catch {
-      // 저장 실패는 세션 내 상태를 유지한 채 무시한다.
+      return false;
     }
   };
 
@@ -384,8 +387,8 @@ export function createProfilesStore(
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : t("profile.error.importFailed") };
       }
+      if (!persist(profiles)) return { ok: false, error: t("profile.error.importSave") };
       set({ profiles });
-      persist(profiles);
       return { ok: true };
     },
 

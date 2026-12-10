@@ -60,6 +60,27 @@ it("키보드 초점이 빠져도 포인터가 토스트 위에 있으면 기다
   expect(toast.isConnected).toBe(false);
 });
 
+it("창이 가려졌거나 다른 앱으로 넘어간 동안에는 시간을 세지 않고 돌아온 뒤 8초 후 닫는다", () => {
+  const { toast } = showToast();
+  advance(ARCHIVE_UNDO_MS - 100);
+  act(() => { window.dispatchEvent(new Event("blur")); });
+  advance(ARCHIVE_UNDO_MS * 3);
+  expect(toast.isConnected).toBe(true);
+  // An own property over the prototype getter; deleting it restores the original (spy restore would not).
+  let hidden = true;
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+  act(() => { window.dispatchEvent(new Event("focus")); });
+  advance(ARCHIVE_UNDO_MS * 3);
+  expect(toast.isConnected).toBe(true);
+  hidden = false;
+  act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+  advance(ARCHIVE_UNDO_MS - 1);
+  expect(toast.isConnected).toBe(true);
+  advance(2);
+  expect(toast.isConnected).toBe(false);
+  Reflect.deleteProperty(document, "hidden");
+});
+
 it("조작하지 않은 토스트는 8초 뒤 닫히고 되돌리기 실패 안내는 직접 닫을 수 있다", () => {
   const idle = showToast();
   advance(ARCHIVE_UNDO_MS + 1);

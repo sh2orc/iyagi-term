@@ -28,8 +28,14 @@ describe("quoteDropPath", () => {
 describe("dropPayload", () => {
   it("joins every dropped path with a space and skips empty entries", () => {
     expect(dropPayload(["/a/one.png", "", "/a/two log.txt"], "linux")).toBe(
-      "/a/one.png '/a/two log.txt'",
+      "/a/one.png '/a/two log.txt' ",
     );
+  });
+
+  it("ends with a space so a second drop does not glue onto the first path", () => {
+    const typed = dropPayload(["/a/one.png"], "darwin") + dropPayload(["/a/two.png"], "darwin");
+    expect(typed).toBe("/a/one.png /a/two.png ");
+    expect(dropPayload([String.raw`C:\my files\a.png`], "windows")).toBe(String.raw`"C:\my files\a.png" `);
   });
 
   it("is empty when nothing usable was dropped", () => {

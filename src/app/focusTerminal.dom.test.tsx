@@ -9,7 +9,7 @@
 
 import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeLeaf, type SplitNode } from "../features/terminal/splitTree";
 import { useWorkbenchStore, type PaneMeta } from "../store/workbenchStore";
 import { refocusActiveTerminal, useSurfaceFocus } from "./focusTerminal";
@@ -264,4 +264,54 @@ it("컨트롤러가 없을 때 마우스로 연 표면이 닫혀도 터미널로
   act(() => surface.inside()!.focus());
   surface.render(false);
   expect(document.activeElement).toBe(document.body);
+});
+
+describe("빈 탭(Cmd+T·탭 막대 +)", () => {
+  /** 빈 탭 화면의 "새 터미널" 단추를 붙여 둔다(Workbench EmptyProject와 같은 모양). */
+  const emptyProject = (): HTMLButtonElement => {
+    const page = document.createElement("div");
+    page.className = "empty-project";
+    page.innerHTML = '<div class="empty-actions"><button class="primary">새 터미널</button><button>관리 실행</button></div>';
+    document.body.appendChild(page);
+    return page.querySelector("button")!;
+  };
+
+  it("초점이 아무 데도 없으면 \"새 터미널\" 단추로 — Enter로 바로 셸을 연다", () => {
+    useWorkbenchStore.setState({ tabs: [{ kind: "terminal", id: "tab-2", title: "탭 2", root: null }], activeTabId: "tab-2" });
+    const primary = emptyProject();
+    run();
+    expect(document.activeElement).toBe(primary);
+    expect(focus).not.toHaveBeenCalled();
+  });
+
+  it("탭이 하나도 없을 때도, 탭 막대에 남은 초점도 옮긴다", () => {
+    useWorkbenchStore.setState({ tabs: [], activeTabId: null });
+    const primary = emptyProject();
+    const bar = document.createElement("nav");
+    bar.className = "tab-bar";
+    const tab = document.createElement("div");
+    tab.tabIndex = 0;
+    bar.appendChild(tab);
+    document.body.appendChild(bar);
+    tab.focus();
+    run();
+    expect(document.activeElement).toBe(primary);
+  });
+
+  it("다른 컨트롤의 초점·열린 대화상자·다른 화면은 건드리지 않는다", () => {
+    useWorkbenchStore.setState({ tabs: [{ kind: "terminal", id: "tab-2", title: "탭 2", root: null }], activeTabId: "tab-2" });
+    emptyProject();
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+    input.focus();
+    run();
+    expect(document.activeElement).toBe(input);
+    input.blur();
+    for (const blocked of [{ modal: { kind: "managed-run" } }, { page: "automation" }] as const) {
+      useWorkbenchStore.setState(blocked as never);
+      run();
+      expect(document.activeElement).toBe(document.body);
+      useWorkbenchStore.setState({ modal: null, page: "terminal" });
+    }
+  });
 });

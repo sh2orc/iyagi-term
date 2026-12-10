@@ -7,10 +7,14 @@
  * 동작(분할·찾기·닫기·분리·이동·새 AI 작업)은 예외다.
  */
 
+import { resolveTheme, systemPrefersLight } from "../../app/theme";
+import { usePreferences } from "../../store/preferences";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { openMissionCreate } from "../missions/entry";
 import { openExternal } from "../security/linkOpener";
 import type { PaneMenuAction } from "./paneContextMenu";
+import { paneBackgroundColor } from "./paneBackground";
+import { terminalTheme } from "./terminalPalette";
 import type { SessionController } from "./sessionController";
 
 export type PaneMenuController = Pick<
@@ -110,7 +114,11 @@ export function runPaneMenuAction(
       if (typeof document === "undefined") break;
       const input = document.createElement("input");
       input.type = "color";
-      if (values.backgroundColor) input.value = values.backgroundColor;
+      // 지정한 색이 없으면 지금 보이는 배경(에이전트 색조 또는 테마)에서 시작한다 — 예전에는 검정에서 시작해 살짝만 바꾸기 어려웠다.
+      const prefs = usePreferences.getState();
+      const theme = terminalTheme(resolveTheme(prefs.theme, systemPrefersLight())).background;
+      const agent = useWorkbenchStore.getState().panes[leafId]?.agent ?? null;
+      input.value = values.backgroundColor ?? paneBackgroundColor(prefs, { custom: null, agent }, theme) ?? theme;
       input.style.position = "fixed";
       input.style.opacity = "0";
       input.style.pointerEvents = "none";

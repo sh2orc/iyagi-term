@@ -167,3 +167,99 @@ fn managed_require_with_unsupported_limit_is_rejected() {
         assert_eq!(launch["state"], "RUNNING");
     }
 }
+
+#[test]
+fn concurrent_launch_cancellation_never_becomes_a_launch_failure() {
+    let daemon = DaemonProc::spawn("gated-cancel-race", None);
+    let fixture = common::fixture_bin();
+    const RUNS: usize = 32;
+    let mut handles = Vec::new();
+    for _ in 0..RUNS {
+        let endpoint = daemon.endpoint.clone();
+        let token = daemon.token.clone();
+        let fixture = fixture.clone();
+        handles.push(std::thread::spawn(move || {
+            let (mut client, _) = Client::control(&endpoint, &token);
+            let launched = client
+                .request("workload.launch", managed_launch(&fixture, vec!["echo".into()]))
+                .expect("launch during cancellation race");
+            client
+                .request(
+                    "workload.cancel",
+                    json!({"request_id": common::uuid_v4(), "workload_id": launched["workload_id"]}),
+                )
+                .expect("cancel during launch race");
+            launched["workload_id"].as_str().unwrap().to_string()
+        }));
+    }
+    let ids: Vec<String> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let snapshot = client
+            .request("system.snapshot", json!({}))
+            .expect("snapshot");
+        let terminal: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                snapshot["workloads"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|workload| workload["workload_id"].as_str() == Some(id.as_str()))
+                    .map(|workload| workload["state"].as_str().unwrap().to_string())
+                    .unwrap_or_else(|| "MISSING".into())
+            })
+            .collect();
+        if terminal.iter().all(|state| {
+            matches!(state.as_str(), "CANCELLED" | "FAILED" | "SUCCEEDED")
+                && Instant::now() < deadline
+        }) {
+            assert!(
+                terminal.iter().all(|state| state == "CANCELLED"),
+                "cancel was overwritten: {terminal:?}"
+            );
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cancellation never settled: {terminal:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn cancellation_between_the_start_check_and_running_commit_stays_cancelled() {
+    let daemon = DaemonProc::spawn("gated-cancel-after-check", None);
+    let fixture = common::fixture_bin();
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let request = managed_launch(&fixture, vec!["echo".into(), "--cancel-after-check".into()]);
+    let result = control.request("workload.launch", request);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let snapshot = control
+            .request("system.snapshot", json!({}))
+            .expect("snapshot");
+        let Some(workload) = snapshot["workloads"].as_array().unwrap().first() else {
+            panic!(
+                "workload disappeared after cancellation: {snapshot}; launch result: {result:?}"
+            );
+        };
+        if workload["state"] == "CANCELLED" {
+            return;
+        }
+        if workload["state"] == "FAILED" {
+            panic!("cancellation became a launch failure: {workload}; launch result: {result:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cancel never settled: {workload}; launch result: {result:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

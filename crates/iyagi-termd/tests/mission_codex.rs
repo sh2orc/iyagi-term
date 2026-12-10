@@ -168,6 +168,41 @@ async fn joined_activity(stream: &mut EventStream) -> (String, AdapterEvent) {
     }
 }
 
+/// A provider error Codex will retry is its own activity line: it neither
+/// sticks to the half-streamed sentence before it nor to the text after it.
+#[tokio::test]
+async fn a_retried_provider_error_is_its_own_activity_line() {
+    let path = fixture("handshake_success.jsonl");
+    let adapter = CodexAdapter::with_peer_factory(Arc::new(move |_| {
+        let mut lines = codex::load_transcript(&path)?;
+        let first_delta = lines
+            .iter()
+            .position(|line| {
+                matches!(line, codex::TranscriptLine::S { msg }
+                    if msg["method"] == "item/agentMessage/delta")
+            })
+            .expect("recorded delta");
+        let error = serde_json::json!({"method": "error", "params": {
+            "threadId": TID, "turnId": UID, "willRetry": true,
+            "error": {"message": "overloaded", "codexErrorInfo": "serverOverloaded"},
+        }});
+        lines.insert(first_delta + 1, codex::TranscriptLine::S { msg: error });
+        Ok(RecordedPeer::new(lines))
+    }));
+    let mut stream = adapter.subscribe();
+    adapter.start(run_start(binding(false))).expect("start");
+    let started = next_event(&mut stream).await;
+    assert!(
+        matches!(started, AdapterEvent::Started { .. }),
+        "{started:?}"
+    );
+    let (text, _) = joined_activity(&mut stream).await;
+    assert_eq!(
+        text,
+        "로그인 모듈 확인 중...\n[provider error, will retry]\n{\"kind\": \"re"
+    );
+}
+
 #[tokio::test]
 async fn transport_failure_is_retryable_only_before_attempting_the_task_frame() {
     use codex::{PeerError, PeerEvent, ProtocolPeer};

@@ -274,7 +274,7 @@ fn run_original_statusline(data_dir: &Path, input: &[u8]) {
     let Some(command) = value.get("command").and_then(Value::as_str) else {
         return;
     };
-    if command.contains("claude-usage") {
+    if term_integrations::claude_usage::is_our_command(command) {
         return;
     }
 
@@ -312,6 +312,24 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 원래 상태줄이 이름에 `claude-usage`가 든 사용자 스크립트여도 이어서 실행한다 —
+    /// 건너뛰는 것은 우리 명령(자기 호출)뿐이다.
+    #[cfg(unix)]
+    #[test]
+    fn runs_a_user_statusline_whose_name_mentions_claude_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let script = dir.path().join("claude-usage.sh");
+        std::fs::write(&script, format!("touch '{}'\n", ran.display())).unwrap();
+        let backup = dir.path().join("config/claude-statusline-original.json");
+        std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        let original = json!({"type": "command", "command": format!("sh '{}'", script.display())});
+        std::fs::write(&backup, original.to_string()).unwrap();
+
+        run_original_statusline(dir.path(), b"{}");
+        assert!(ran.exists());
+    }
 
     #[test]
     fn keeps_only_subscription_windows() {

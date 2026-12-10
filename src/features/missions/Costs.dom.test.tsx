@@ -70,3 +70,17 @@ it("모델의 예상 비용을 정수 micros로 저장하고 비우면 미확인
   setValue(field("missions.settings.estimatedCost"),"");click(button);await flushAsync();
   expect(save.mock.calls[1][0].binding.estimated_run_cost_usd_micros).toBeNull();ui.unmount();
 });
+
+it("토큰 수는 시스템 지역이 아니라 앱 언어로 자릿수를 묶는다", () => {
+  // 독일 지역의 영어 화면에서는 1.234.567처럼 보였다(앱의 다른 숫자·날짜는 앱 언어를 따른다).
+  useI18nStore.setState({ language: "en" });
+  const format = vi.spyOn(BigInt.prototype, "toLocaleString");
+  const mission = fakeMission(), task = fakeTask(mission.id, "running");
+  const run = fakeRun(mission.id, task, "succeeded", { binding_snapshot: newBinding(), usage: { input_tokens: "1234567", output_tokens: null, cost_usd_micros: null, cost_source: "unknown" } });
+  const ui = renderUi(<UsageSummary runs={[run]} />);
+  expect(ui.container.textContent).toContain("1,234,567");
+  expect(format.mock.calls.length).toBeGreaterThan(0);
+  expect(format.mock.calls.every(([locale]) => locale === "en")).toBe(true);
+  format.mockRestore();
+  ui.unmount();
+});

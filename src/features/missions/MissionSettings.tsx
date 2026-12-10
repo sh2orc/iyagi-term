@@ -577,7 +577,9 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
         <h4>{t("missions.settings.repoSection")}</h4>
         <div className="mission-field-row">
           <Field label={t("missions.create.repo")}>
-            <input value={repositoryPath} disabled={busy} onChange={e=>{setRepositoryPath(e.target.value);setRepository(null);setCommands([]);}}/>
+            {/* 경로를 넣고 Enter만 눌러도 확인한다 — 예전에는 아무 일도 없어 옆 단추를 따로 눌러야 했다. 조합 중 Enter(WebKit은 확정 뒤에도 229)는 한글 확정이다. */}
+            <input value={repositoryPath} disabled={busy} onChange={e=>{setRepositoryPath(e.target.value);setRepository(null);setCommands([]);}}
+              onKeyDown={e=>{if(e.key==="Enter"&&!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229&&repositoryPath.trim())void inspect();}}/>
           </Field>
           <button type="button" disabled={busy||!repositoryPath.trim()} onClick={()=>void inspect()}>{t("missions.create.inspect")}</button>
         </div>

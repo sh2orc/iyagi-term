@@ -497,6 +497,10 @@ struct Shared {
     completions: Arc<WriteCompletions>,
     /// The pty's input-stall marker ([`PtyHandle::input_blocked_marker`]).
     input_blocked: Arc<std::sync::atomic::AtomicU64>,
+    /// For [`SessionActorHandle::input_side`] — weak, so a handle never keeps
+    /// the pty open.
+    #[cfg(unix)]
+    pty: std::sync::Weak<PtyHandle>,
 }
 
 impl Shared {
@@ -697,6 +701,12 @@ impl SessionActorHandle {
 
     /// Request a resize (validated 2..=1000 at the handle; the actor then
     /// applies after idle immediately, coalesces follow-ups within 16 ms).
+    /// [`PtyHandle::input_side`]; `None` once the pty is gone.
+    #[cfg(unix)]
+    pub fn input_side(&self) -> Option<crate::pty::InputSide> {
+        self.shared.pty.upgrade()?.input_side()
+    }
+
     /// Ordinary control op: `Busy` when the 128 mailbox slots are taken;
     /// cancel still works in that state.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), ActorError> {
@@ -857,6 +867,8 @@ pub fn start(
         cancel: Arc::clone(&cancel),
         completions: Arc::clone(&completions),
         input_blocked: pty.input_blocked_marker(),
+        #[cfg(unix)]
+        pty: Arc::downgrade(&pty),
         status: Mutex::new(SessionStatus {
             session_id: session_id.clone(),
             lifecycle: SessionLifecycle::Starting,

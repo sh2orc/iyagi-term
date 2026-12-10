@@ -2,8 +2,8 @@
 //! 때마다, 사용자가 정한 OpenAI 호환 chat completions API에 목표와 그 터미널의 최근
 //! 출력을 보내 다음 지시를 받는다.
 //!
-//! * 연결(주소·모델)은 데이터 폴더의 `automation-ai.json`(0600)에, 키는 OS 자격 증명
-//!   저장소에 둔다. 키는 RPC 응답·이벤트·로그에 싣지 않고, 오류 문구에 섞여 나오면
+//! * 연결(주소·모델)은 데이터 디렉터리의 `automation-ai.json`(0600)에, 키는 OS 자격 증명
+//!   저장소 또는 사용할 수 없을 때 암호화된 로컬 대체 저장소에 둔다. 키는 RPC 응답·이벤트·로그에 싣지 않고, 오류 문구에 섞여 나오면
 //!   가린다.
 //! * 부르기는 쓰기 스레드가 한다(blocking — 엔진 틱을 막지 않는다). reqwest의 blocking
 //!   클라이언트는 비동기 실행기 밖의 스레드에서만 쓴다.
@@ -393,6 +393,77 @@ fn origin_of(url: &str) -> Option<String> {
         .map(|url| url.origin().ascii_serialization())
 }
 
+struct EncryptedCredentialFallback {
+    primary: Option<Arc<dyn CredentialStore>>,
+    local: term_secrets::LocalSecretStore,
+}
+
+impl EncryptedCredentialFallback {
+    fn new(root: &Path, primary: Option<Arc<dyn CredentialStore>>) -> Self {
+        Self {
+            primary,
+            local: term_secrets::LocalSecretStore::automation_ai(root),
+        }
+    }
+
+    fn local_error(error: &'static str) -> std::io::Error {
+        std::io::Error::other(error)
+    }
+}
+
+impl CredentialStore for EncryptedCredentialFallback {
+    fn put(&self, account: &str, value: &str) -> std::io::Result<()> {
+        if let Some(primary) = &self.primary {
+            match primary.put(account, value) {
+                Ok(()) => {
+                    self.local.remove().map_err(Self::local_error)?;
+                    return Ok(());
+                }
+                Err(error)
+                    if credential_failure(&error).is_some_and(|failure| {
+                        failure.failure == CredentialFailure::Unavailable
+                    }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.local.write(value).map_err(Self::local_error)
+    }
+
+    fn get(&self, account: &str) -> std::io::Result<Zeroizing<String>> {
+        if let Some(primary) = &self.primary {
+            match primary.get(account) {
+                Ok(value) => return Ok(value),
+                Err(error)
+                    if credential_failure(&error).is_some_and(|failure| {
+                        matches!(
+                            failure.failure,
+                            CredentialFailure::Unavailable | CredentialFailure::Missing
+                        )
+                    }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.local
+            .read_zeroizing()
+            .map_err(Self::local_error)?
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "credential_missing"))
+    }
+
+    fn delete(&self, account: &str) -> std::io::Result<()> {
+        if let Some(primary) = &self.primary {
+            match primary.delete(account) {
+                Ok(()) => {}
+                Err(error)
+                    if credential_failure(&error).is_some_and(|failure| {
+                        failure.failure == CredentialFailure::Unavailable
+                    }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.local.remove().map_err(Self::local_error)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 데몬의 연결 하나
 
@@ -405,14 +476,13 @@ fn with_store<T>(state: &DaemonState, f: impl FnOnce(&mut AiStore) -> T) -> T {
         let root = state.paths.root();
         let credentials = match OsCredentialStore::for_automation(root) {
             Ok(store) => Some(Arc::new(store) as Arc<dyn CredentialStore>),
-            // 키 없는 연결만 된다. 원인을 로그에 남긴다(저장소가 주는 문구는 정해진 것이라
-            // 그대로 적어도 안전하다).
             Err(error) => {
-                tracing::warn!(error = %error, "OS credential store could not be opened: the AI connection will keep no key");
+                tracing::warn!(error = %error, "OS credential store could not be opened: using the encrypted local fallback");
                 None
             }
         };
-        AiStore::open(root, credentials)
+        let credentials = Arc::new(EncryptedCredentialFallback::new(root, credentials));
+        AiStore::open(root, Some(credentials))
     });
     f(store)
 }
@@ -703,6 +773,18 @@ fn read_reply(answer: &Value) -> Result<Reply, Failure> {
     if finish == Some("content_filter") {
         return Err(Failure::transient(
             "the AI provider's content filter stopped the answer",
+        ));
+    }
+    let has_tool_call = message.is_some_and(|message| {
+        message
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| !calls.is_empty())
+            || message.get("function_call").is_some_and(Value::is_object)
+    });
+    if has_tool_call || matches!(finish, Some("tool_calls" | "function_call")) {
+        return Err(Failure::transient(
+            "the AI requested a tool call instead of returning a final answer",
         ));
     }
     let Some(content) = reply_content(answer) else {
@@ -1430,7 +1512,11 @@ const NO_CONTENT: &str = "the API answer has no choices[0].message.content";
 
 /// chat completions를 한 번 부르고 답 JSON을 돌려준다. 오류 문구는 사람이 읽는 한 줄이다
 /// (키는 가린다).
-fn post_chat(endpoint: &Endpoint, messages: &Value, timeout: Duration) -> Result<Value, Failure> {
+pub(crate) fn post_chat(
+    endpoint: &Endpoint,
+    messages: &Value,
+    timeout: Duration,
+) -> Result<Value, Failure> {
     let client = http_client()?;
     let url = format!("{}/chat/completions", endpoint.base_url);
     let mut request = client
@@ -2354,6 +2440,45 @@ Tests:  12 passed
         assert!(error.message.starts_with("HTTP 503"), "{error:?}");
     }
 
+    #[test]
+    fn ai_retry_timeout_leaves_the_retry_to_the_scheduler() {
+        // The loopback socket accepts TCP connections but sends no HTTP response.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let error = chat_with_retries(
+            &endpoint_at(&base, None),
+            &json!([]),
+            Duration::from_millis(100),
+            &|| true,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, FailureKind::Transient);
+        assert!(error.message.contains("did not answer"), "{error:?}");
+        listener.set_nonblocking(true).unwrap();
+        let _first_request = listener.accept().expect("one timed-out request");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn ai_retry_cancelled_during_the_inline_wait_skips_the_next_request() {
+        let (base, server) = serve_once("503 Service Unavailable", "{}");
+        let checks = std::cell::Cell::new(0);
+        let error = chat_with_retries(&endpoint_at(&base, None), &json!([]), TEST_TIMEOUT, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() == 1
+        })
+        .unwrap_err();
+        assert!(server
+            .join()
+            .unwrap()
+            .starts_with("POST /v1/chat/completions "));
+        assert_eq!(checks.get(), 2);
+        assert!(error.message.starts_with("HTTP 503"), "{error:?}");
+    }
+
     /// 사람을 기다리자는 답(`HOLD`)은 받지 않는다 — 그러지 말라고 한 번 더 묻고, 그래도
     /// 그러면 잠깐의 실패다(규칙은 멈추지 않고 쉬었다 다시 묻는다). 지시문에도 HOLD가 없다.
     #[test]
@@ -2450,6 +2575,33 @@ Tests:  12 passed
         );
         assert_eq!(retry_after(&headers(&[("retry-after", "-3")])), None);
         assert_eq!(retry_after(&headers(&[])), None);
+    }
+
+    #[test]
+    fn tool_call_turns_cannot_complete_the_rule_or_supply_the_next_instruction() {
+        let call = json!({"name": "check_build", "arguments": "{}"});
+        let tool = json!({"id": "call_1", "type": "function", "function": call});
+        for choice in [
+            json!({"finish_reason": "tool_calls", "message": {"content": "DONE: build checked", "tool_calls": [tool]}}),
+            json!({"finish_reason": "function_call", "message": {"content": "Checking the build now."}}),
+            json!({"message": {"content": "Checking the build now.", "tool_calls": [tool]}}),
+            json!({"message": {"content": "DONE", "function_call": call}}),
+        ] {
+            let answer = json!({"choices": [choice]}).to_string();
+            let (base, server) = serve_once("200 OK", &answer);
+            let reply = ask(&endpoint_at(&base, None), &input("", &[]));
+            server.join().unwrap();
+            let error = reply.expect_err("a pending tool call is not a final writer answer");
+            assert_eq!(error.kind, FailureKind::Transient);
+            assert!(error.message.contains("tool call"), "{error:?}");
+        }
+        let ordinary = json!({"choices": [{"finish_reason": "stop", "message": {
+            "content": "Review the build.", "tool_calls": [], "function_call": null
+        }}]});
+        assert_eq!(
+            read_reply(&ordinary),
+            Ok(Reply::Instruction("Review the build.".into()))
+        );
     }
 
     /// 거절·내용 거르개는 보낼 지시가 없다(잠깐의 실패 — 쉬었다 다시 묻는다). 출력 상한에
@@ -2737,6 +2889,17 @@ Tests:  12 passed
         server.join().unwrap();
         assert!(error.contains("401"), "{error}");
         assert!(!error.contains("sk-secret"), "{error}");
+    }
+
+    #[test]
+    fn encrypted_credential_fallback_persists_without_an_os_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EncryptedCredentialFallback::new(dir.path(), None);
+        store.put(KEY_ACCOUNT, "local-secret").unwrap();
+        let reopened = EncryptedCredentialFallback::new(dir.path(), None);
+        assert_eq!(reopened.get(KEY_ACCOUNT).unwrap().as_str(), "local-secret");
+        reopened.delete(KEY_ACCOUNT).unwrap();
+        assert!(reopened.get(KEY_ACCOUNT).is_err());
     }
 
     #[test]

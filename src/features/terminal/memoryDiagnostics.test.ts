@@ -5,6 +5,7 @@ import {
   formatMemoryDiagnostics,
   type MemoryDiagnostics,
 } from "./memoryDiagnostics";
+import { scrollbackMemoryMB } from "../settings/scrollbackEstimate";
 
 describe("collectMemoryDiagnostics", () => {
   it("live/replaying pane만 liveTerminals에 센다", () => {
@@ -20,7 +21,8 @@ describe("collectMemoryDiagnostics", () => {
     );
     expect(d.liveTerminals).toBe(2); // live + replaying
     expect(d.totalPanes).toBe(3);
-    expect(d.scrollbackBudgetBytes).toBe(2 * 2000 * 120);
+    // 설정 화면의 "pane당 약 N MB"와 같은 어림이어야 한다 — 예전에는 줄당 120바이트로 18배 넘게 작았다.
+    expect(d.scrollbackBudgetBytes / 2 / (1024 * 1024)).toBeCloseTo(scrollbackMemoryMB(2000), 1);
   });
 
   it("scrollbackLines를 prefs에서 읽는다", () => {

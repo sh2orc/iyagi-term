@@ -70,6 +70,9 @@ export function createMessageJournal(factory: IDBFactory = indexedDB): MessageJo
     request.onsuccess = () => {
       const db = request.result;
       if (abandoned) { db.close(); return; }
+      // The engine can drop the connection (storage process restart); without this every later
+      // send would fail on the dead connection until the app restarts.
+      db.onclose = () => { opening = undefined; };
       db.onversionchange = () => { db.close(); opening = undefined; };
       resolve(db);
     };

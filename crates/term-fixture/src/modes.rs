@@ -17,7 +17,22 @@ use crate::rng::XorShift64;
 /// Page size used to touch allocated memory so RSS actually grows.
 const PAGE: usize = 4096;
 
-pub fn echo() -> i32 {
+pub fn echo(raw: bool) -> i32 {
+    #[cfg(unix)]
+    if raw {
+        // SAFETY: tcgetattr/tcsetattr on stdin with a termios they fill.
+        unsafe {
+            let mut mode: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut mode) == 0 {
+                mode.c_lflag &= !(libc::ICANON | libc::ECHO);
+                mode.c_cc[libc::VMIN] = 1;
+                mode.c_cc[libc::VTIME] = 0;
+                libc::tcsetattr(0, libc::TCSANOW, &mode);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = raw;
     // Raw byte round-trip: read a chunk, write it back, flush. Used for
     // UTF-8 split and paste comparisons, so no interpretation of the bytes.
     let mut stdin = std::io::stdin().lock();
@@ -38,6 +53,15 @@ pub fn echo() -> i32 {
             Err(_) => return 1,
         }
     }
+}
+
+/// Run `command` with this terminal, wait for it, then echo what is typed.
+pub fn then(command: &[String]) -> i32 {
+    let Some((program, args)) = command.split_first() else {
+        return 2;
+    };
+    let _ = std::process::Command::new(program).args(args).status();
+    echo(false)
 }
 
 /// An AI CLI prompt with paste detection, the way Ink (Claude Code) and Codex

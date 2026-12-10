@@ -18,6 +18,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { useI18n } from "../i18n";
@@ -28,11 +29,11 @@ import { useWorkbenchStore, type PaneMeta, type TabState } from "../store/workbe
 import { usePreferences } from "../store/preferences";
 import { AgentIcon } from "../features/terminal/AgentIcon";
 import { layoutTabName } from "../features/terminal/layoutDrag";
-import { layoutRoster, type LayoutRoster, type RosterUnplaced } from "../features/terminal/layoutRoster";
+import { layoutRoster, type LayoutRoster, type RosterPlaced, type RosterUnplaced } from "../features/terminal/layoutRoster";
 import { leafCount, MAX_PANES_PER_TAB, type SplitNode } from "../features/terminal/splitTree";
 import { shortcutHint, type Platform } from "../features/terminal/shortcuts";
 import { terminalDisplayTitle } from "../features/terminal/shellEnvironment";
-import { panePhaseText } from "../features/monitor/statusStrings";
+import { panePhaseText, workloadStateText } from "../features/monitor/statusStrings";
 import "./layoutEditor.css";
 
 export function LayoutEditorPage({ platform }: { platform: Platform }): JSX.Element {
@@ -250,15 +251,26 @@ function LayoutBlock(props: { leafId: string; tabId: string; highlighted: boolea
       focused={focused}
       highlighted={highlighted}
       onPointerDown={(event) => startLayoutDrag(event, { kind: "pane", leafId }, controller, "editor")}
-      onOpen={() => {
-        // 두 번 누르면 그 터미널로 바로 간다.
-        const store = useWorkbenchStore.getState();
-        store.setActiveTab(tabId);
-        store.focusPane(leafId);
-        store.setPage("terminal");
-      }}
+      onOpen={() => openPlacedTerminal(tabId, leafId)}
     />
   );
+}
+
+/** 배치된 터미널로 바로 간다 — 블록·목록 항목을 두 번 누르거나, 키보드로 골라 Enter·Space를 누를 때. */
+function openPlacedTerminal(tabId: string, leafId: string): void {
+  const store = useWorkbenchStore.getState();
+  store.setActiveTab(tabId);
+  store.focusPane(leafId);
+  store.setPage("terminal");
+}
+
+/** 끌기만 되던 블록·목록 항목을 키보드로도 연다(button 역할의 Enter·Space). */
+function openOnActivationKey(open: () => void) {
+  return (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    open();
+  };
 }
 
 export interface LayoutBlockViewProps {
@@ -280,6 +292,9 @@ export function LayoutBlockView({ leafId, pane, focused, highlighted, onPointerD
       className={`layout-block phase-${phase}${focused ? " focused" : ""}${highlighted ? " highlighted" : ""}`}
       data-layout-leaf-id={leafId}
       title={t("layoutEditor.block.hint")}
+      role={onOpen ? "button" : undefined}
+      tabIndex={onOpen ? 0 : undefined}
+      onKeyDown={onOpen ? openOnActivationKey(onOpen) : undefined}
       onPointerDown={onPointerDown}
       onDoubleClick={onOpen}
     >
@@ -313,6 +328,7 @@ function LayoutRosterPanel({ onHighlight }: { onHighlight: (leafId: string | nul
       onUnplacedPointerDown={(item, event) =>
         startLayoutDrag(event, { kind: "session", sessionId: item.sessionId, workloadId: item.workloadId }, controller, "editor")
       }
+      onOpenPlaced={(item) => openPlacedTerminal(item.tabId, item.leafId)}
       onOpenUnplaced={(item) => {
         const store = useWorkbenchStore.getState();
         if (controller.attachSessionAt(item.sessionId, item.workloadId, { kind: "new-tab", atIndex: store.tabs.length })) {
@@ -329,22 +345,25 @@ export interface LayoutRosterViewProps {
   onPlacedPointerDown?: (leafId: string, event: ReactPointerEvent<HTMLLIElement>) => void;
   onUnplacedPointerDown?: (item: RosterUnplaced, event: ReactPointerEvent<HTMLLIElement>) => void;
   onOpenUnplaced?: (item: RosterUnplaced) => void;
+  /** 배치된 터미널로 간다(두 번 누르기·Enter·Space) — 보드의 블록과 같다. */
+  onOpenPlaced?: (item: RosterPlaced) => void;
 }
 
 /**
  * 오른쪽 목록: 배치 안 됨(끌어 넣으면 다시 붙는다)을 먼저, 그다음 배치됨(끌면 원래 자리에서
  * 옮겨진다). 둘 다 끌 수 있고, 같은 터미널이 두 목록에 겹치지 않는다(layoutRoster).
  */
-export function LayoutRosterView({ roster, onHighlight, onPlacedPointerDown, onUnplacedPointerDown, onOpenUnplaced }: LayoutRosterViewProps): JSX.Element {
+export function LayoutRosterView({ roster, onHighlight, onPlacedPointerDown, onUnplacedPointerDown, onOpenUnplaced, onOpenPlaced }: LayoutRosterViewProps): JSX.Element {
   const { t } = useI18n();
   const [filter, setFilter] = useState("");
   const query = filter.trim().toLowerCase();
   const matches = (text: string | null) => text?.toLowerCase().includes(query);
   const placed = query
-    ? roster.placed.filter((item) => matches(item.title) || matches(item.cwd) || matches(item.tabTitle))
+    ? roster.placed.filter((item) =>
+      matches(item.title) || matches(item.cwd) || matches(item.tabTitle) || matches(panePhaseText(item.phase)))
     : roster.placed;
   const unplaced = query
-    ? roster.unplaced.filter((item) => matches(item.title) || matches(item.cwd))
+    ? roster.unplaced.filter((item) => matches(item.title) || matches(item.cwd) || matches(workloadStateText(item.state)))
     : roster.unplaced;
   return (
     <aside className="layout-roster" aria-label={t("layoutEditor.roster.title")}>
@@ -387,7 +406,12 @@ export function LayoutRosterView({ roster, onHighlight, onPlacedPointerDown, onU
                     {item.agent ? <AgentIcon agent={item.agent.agent} /> : null}
                     {item.title}
                   </span>
-                  <span className="layout-roster-meta">{tailPath(item.cwd)}</span>
+                  <span className="layout-roster-meta">
+                    <span className={`layout-roster-state layout-block-state state-${item.state.toLowerCase()}`}>
+                      {workloadStateText(item.state)}
+                    </span>
+                    {tailPath(item.cwd)}
+                  </span>
                   {onOpenUnplaced && (
                     <button
                       type="button"
@@ -423,12 +447,22 @@ export function LayoutRosterView({ roster, onHighlight, onPlacedPointerDown, onU
                 onPointerDown={onPlacedPointerDown ? (event) => onPlacedPointerDown(item.leafId, event) : undefined}
                 onPointerEnter={onHighlight ? () => onHighlight(item.leafId) : undefined}
                 onPointerLeave={onHighlight ? () => onHighlight(null) : undefined}
+                // 키보드로 고르면 손을 올린 것처럼 보드의 블록을 짚는다.
+                onFocus={onHighlight ? () => onHighlight(item.leafId) : undefined}
+                onBlur={onHighlight ? () => onHighlight(null) : undefined}
+                role={onOpenPlaced ? "button" : undefined}
+                tabIndex={onOpenPlaced ? 0 : undefined}
+                onKeyDown={onOpenPlaced ? openOnActivationKey(() => onOpenPlaced(item)) : undefined}
+                onDoubleClick={onOpenPlaced ? () => onOpenPlaced(item) : undefined}
               >
                 <span className="layout-roster-title">
                   {item.agent ? <AgentIcon agent={item.agent.agent} /> : null}
                   {item.title}
                 </span>
                 <span className="layout-roster-meta">
+                  <span className={`layout-roster-state layout-block-state state-${item.phase}`}>
+                    {panePhaseText(item.phase)}
+                  </span>
                   <span className="layout-roster-chip">{item.tabTitle}</span>
                   {item.cwd ? tailPath(item.cwd) : null}
                 </span>

@@ -28,10 +28,10 @@ export const AUTOMATION_LIMITS = {
   MAX_QUIET_MS: 24 * 60 * 60 * 1_000,
   MAX_FIRES: 10_000,
   MAX_STALL_LIMIT: 20,
+  /** 옛 설정 "다시 시작까지"의 기본값 — 새 규칙에 그대로 적는다(데몬은 쓰지 않는다). */
   DEFAULT_RESUME_AFTER_INPUT_MS: 2 * 60 * 1_000,
-  MIN_RESUME_AFTER_INPUT_MS: 10_000,
-  MAX_RESUME_AFTER_INPUT_MS: 24 * 60 * 60 * 1_000,
   MAX_TARGETS: 64,
+  MAX_LIVE_RULES: 32,
   MAX_AGENTS: 8,
   GOAL_MAX_BYTES: 4_000,
   AI_URL_MAX_BYTES: 512,
@@ -55,11 +55,34 @@ export function containsIgnoreAsciiCase(haystack: string, needle: string): boole
   return needle !== "" && foldAscii(haystack).includes(foldAscii(needle));
 }
 
-function phraseError(phrase: string): string | null {
+/** 복사 전에 사람이 전체 내용을 검토할 파괴적 행동의 신호다. 셸 실행 차단 장치는 아니다. */
+export function automationDraftNeedsReview(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return [
+    /(?:^|[\s;&|(])["'`]?(?:sudo\s+|command\s+)?rm(?:\s|$)/i,
+    /(?:^|[\s;&|(])["'`]?(?:Remove-Item|ri)(?:\s|$)/i,
+    /(?:^|\s)>>?\s*(?:\/|\.{1,2}[\\/]|~[\\/]|["']?[A-Za-z0-9_.-])/,
+    /\b(?:sed\s+[^;\n]*-i|perl\s+[^;\n]*-pi)\b/i,
+    /\b(?:git\s+(?:push|reset\s+--hard|clean\s+-[a-z]*f)|docker\s+push)\b/i,
+    /\b(?:(?:npm|pnpm|yarn)\s+run\s+deploy|(?:netlify|flyctl|fly|serverless|sls)\s+deploy)\b/i,
+    /\b(?:vercel\s+(?:--prod|deploy)|kubectl\s+(?:apply|delete|replace))\b/i,
+    /\b(?:terraform\s+(?:apply|destroy)|pulumi\s+up|helm\s+(?:upgrade|install))\b/i,
+    /\b(?:drop\s+table|truncate\s+table|delete\s+from)\b/i,
+  ].some((pattern) => pattern.test(text));
+}
+
+export function phraseError(phrase: string): string | null {
   if ([...phrase.trim()].length < AUTOMATION_LIMITS.PHRASE_MIN_CHARS) return "automation.error.phrase";
   if (utf8ByteLength(phrase) > AUTOMATION_LIMITS.PHRASE_MAX_BYTES) return "automation.error.phrase";
   if (CONTROL.test(phrase)) return "automation.error.phrase";
   return null;
+}
+
+export function automationTextIssue(
+  text: string, bytes = utf8ByteLength(text), limit: number = AUTOMATION_LIMITS.TEXT_MAX_BYTES,
+): "tooLong" | "hasNul" | null {
+  if (bytes > limit) return "tooLong";
+  return text.includes("\0") ? "hasNul" : null;
 }
 
 /** 규칙 정의의 첫 문제(i18n 키). 문제가 없으면 null. 데몬 검증과 같은 순서다. */
@@ -85,7 +108,7 @@ export function automationSpecError(spec: AutomationSpec): string | null {
     for (const step of steps) {
       if (step.trim() === "") return "automation.error.stepEmpty";
       const bytes = utf8ByteLength(step);
-      if (bytes > AUTOMATION_LIMITS.TEXT_MAX_BYTES || step.includes("\0")) return "automation.error.text";
+      if (automationTextIssue(step, bytes)) return "automation.error.text";
       total += bytes;
     }
     if (total > AUTOMATION_LIMITS.STEPS_TOTAL_MAX_BYTES) return "automation.error.stepsTotal";
@@ -94,7 +117,7 @@ export function automationSpecError(spec: AutomationSpec): string | null {
   if (writer !== null) {
     if (spec.text !== "" || steps !== null) return "automation.error.writerMixed";
     if (writer.goal.trim() === "") return "automation.error.goal";
-    if (utf8ByteLength(writer.goal) > AUTOMATION_LIMITS.GOAL_MAX_BYTES || writer.goal.includes("\0")) {
+    if (automationTextIssue(writer.goal, utf8ByteLength(writer.goal), AUTOMATION_LIMITS.GOAL_MAX_BYTES)) {
       return "automation.error.goal";
     }
   }
@@ -121,7 +144,7 @@ export function automationSpecError(spec: AutomationSpec): string | null {
     if (error) return error;
     if (outgoing.some((text) => containsIgnoreAsciiCase(text, trigger.phrase))) return "automation.error.selfTrigger";
   }
-  if (utf8ByteLength(spec.text) > AUTOMATION_LIMITS.TEXT_MAX_BYTES || spec.text.includes("\0")) {
+  if (automationTextIssue(spec.text)) {
     return "automation.error.text";
   }
   if (spec.text === "" && steps === null && writer === null && !spec.submit) return "automation.error.nothing";
@@ -151,16 +174,6 @@ export function automationSpecError(spec: AutomationSpec): string | null {
   }
   if (spec.end_at_ms != null && (!Number.isInteger(spec.end_at_ms) || spec.end_at_ms <= 0)) {
     return "automation.error.endAt";
-  }
-  const resume = spec.resume_after_input_ms;
-  if (
-    resume != null
-    && resume !== 0
-    && (!Number.isInteger(resume)
-      || resume < AUTOMATION_LIMITS.MIN_RESUME_AFTER_INPUT_MS
-      || resume > AUTOMATION_LIMITS.MAX_RESUME_AFTER_INPUT_MS)
-  ) {
-    return "automation.error.resumeAfterInput";
   }
   return null;
 }
@@ -195,24 +208,30 @@ export function aiHost(baseUrl: string): string {
   }
 }
 
-/** 끝 시각 표시: 오늘이면 "07:00", 아니면 "12/4 07:00"(로컬 시각). */
-export function endTimeText(endMs: number, nowMs: number): string {
+/**
+ * 끝 시각 표시(로컬 시각, 앱 언어) — 미션 목록의 갱신 시각과 같은 규칙: 오늘이면 "오전 7:00"·"7:00 AM",
+ * 올해면 "12월 4일 오전 7:00"·"Dec 4, 7:00 AM", 다른 해면 "2027년 1월 2일 오전 7:00"·"Jan 2, 2027, 7:00 AM".
+ */
+export function endTimeText(endMs: number, nowMs: number, language: string): string {
   const end = new Date(endMs);
   const now = new Date(nowMs);
-  const pad = (n: number): string => `${n}`.padStart(2, "0");
-  const time = `${pad(end.getHours())}:${pad(end.getMinutes())}`;
-  const sameDay =
-    end.getFullYear() === now.getFullYear() && end.getMonth() === now.getMonth() && end.getDate() === now.getDate();
-  return sameDay ? time : `${end.getMonth() + 1}/${end.getDate()} ${time}`;
+  const sameYear = end.getFullYear() === now.getFullYear();
+  const sameDay = sameYear && end.getMonth() === now.getMonth() && end.getDate() === now.getDate();
+  return end.toLocaleString(language, {
+    ...(sameYear ? {} : { year: "numeric" }),
+    ...(sameDay ? {} : { month: "short", day: "numeric" }),
+    hour: "numeric",
+    minute: "2-digit",
+  });
 }
 
 /** "5분마다"·"출력이 10분 없으면"·"“Tests passed” 출력되면"·"응답이 끝나면". */
 export function triggerSummary(trigger: AutomationTrigger, t: TFunc): string {
   switch (trigger.kind) {
     case "every":
-      return t("automation.trigger.every", { time: formatDuration(trigger.interval_ms, t) });
+      return t("automation.trigger.every", { time: formatDuration(trigger.interval_ms, t, "milliseconds") });
     case "idle":
-      return t("automation.trigger.idle", { time: formatDuration(trigger.quiet_ms, t) });
+      return t("automation.trigger.idle", { time: formatDuration(trigger.quiet_ms, t, "milliseconds") });
     case "output":
       return t("automation.trigger.output", { phrase: trigger.phrase });
     case "agent_done":
@@ -273,6 +292,12 @@ export function ruleTitle(spec: AutomationSpec, t: TFunc): string {
   return `${triggerSummary(spec.trigger, t)} → ${outgoingPreview(spec, t)}`;
 }
 
+/** 데몬의 fire_now 대상 판정. 이전 데몬도 AI가 작성 중이면 이유 코드로 알려 준다. */
+export function canFireTargetNow(target: AutomationTargetState): boolean {
+  const inFlight = target.in_flight ?? (target.reason_code === "ai-writing");
+  return target.phase !== "done" && target.phase !== "paused" && !inFlight;
+}
+
 /** 이유 문구. 모르는 코드는 원문 그대로(데몬이 새 코드를 보내도 거짓말하지 않는다). */
 export function automationReasonText(reason: string | null | undefined, t: TFunc): string | null {
   if (reason == null || reason === "") return null;
@@ -286,7 +311,6 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "usage-limit":
     case "handoff-quota":
     case "cli-quota":
-    case "backoff":
     case "retry-wait":
     case "steps-done":
     case "no-progress":
@@ -295,7 +319,6 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "agent-missing":
     case "guard-suspended":
     case "cooldown":
-    case "user-input":
     case "stop-phrase":
     case "max-fires":
     case "session-exited":
@@ -306,6 +329,9 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "write-failed":
     case "input-blocked":
     case "left-unsent":
+    case "cli-not-reading":
+    case "cli-draft":
+    case "draft-pending":
     case "ai-writing":
     case "ai-error":
     case "ai-hold":
@@ -317,6 +343,7 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "ai-auth":
     case "ai-rejected":
     case "ai-reconnected":
+    case "initializing":
       return t(`automation.reason.${reason}`);
     default:
       return reason;
@@ -444,5 +471,5 @@ export const UNIT_MS: Record<DurationUnit, number> = { s: 1_000, m: 60_000, h: 3
 export function splitDuration(ms: number): { value: number; unit: DurationUnit } {
   if (ms % UNIT_MS.h === 0) return { value: ms / UNIT_MS.h, unit: "h" };
   if (ms % UNIT_MS.m === 0) return { value: ms / UNIT_MS.m, unit: "m" };
-  return { value: Math.round(ms / UNIT_MS.s), unit: "s" };
+  return { value: ms / UNIT_MS.s, unit: "s" };
 }

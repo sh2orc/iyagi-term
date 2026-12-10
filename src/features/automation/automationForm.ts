@@ -28,6 +28,11 @@ export const TRIGGER_CHOICES: readonly TriggerChoice[] = ["agent_done", "idle", 
  */
 const TURN_SIGNALING_AGENTS: ReadonlySet<string> = new Set(["claude", "codex", "opencode"]);
 
+export function defaultTriggerForAgents(agents: readonly (string | null)[]): "agent_done" | "idle" {
+  return agents.length > 0 && agents.every(agent => agent !== null && TURN_SIGNALING_AGENTS.has(agent))
+    ? "agent_done" : "idle";
+}
+
 /** AI CLI 필터 방식: 가리지 않음(None) · AI CLI가 돌 때만(Some([])) · 고른 CLI만(Some([..])). */
 export type AgentMode = "any" | "anyAi" | "only";
 
@@ -40,6 +45,8 @@ export type TextMode = "same" | "steps" | "ai";
 export interface AutomationFormState {
   /** 고치는 중인 규칙(없으면 새 규칙). */
   editingRuleId: string | null;
+  /** "복사해서 만들기"의 원래 규칙 — 끝난 터미널 안내가 초안과 함께 남는다(화면을 닫았다 열어도). */
+  copiedFromRuleId?: string;
   name: string;
   targetKind: "sessions" | "all";
   sessionIds: string[];
@@ -68,8 +75,10 @@ export interface AutomationFormState {
   stallLimit: string;
   /** 끝낼 시각(`datetime-local` 값, ""면 없음). */
   endAt: string;
+  /** 화면에 없는 옛 설정 — 초안만 알리는 지금은 효과가 없다. 저장된 값을 그대로 돌려보내 옛 규칙의 설정
+   *  비교(고치면 다시 시작하는지)와 이전 데몬이 바뀌지 않게 한다. */
   pauseOnUserInput: boolean;
-  /** 직접 입력으로 멈춘 뒤 입력이 없으면 다시 돌기까지(ms 문자열, "0"이면 다시 돌지 않음). */
+  /** 위와 같은 옛 설정(ms 문자열, "0"이면 다시 돌지 않음). */
   resumeAfterInput: string;
 }
 
@@ -121,7 +130,7 @@ export function defaultForm(preselect: LiveTerminal | null, nowMs: number): Auto
     sessionIds: preselect ? [preselect.sessionId] : [],
     agentMode: preselect?.agent ? "anyAi" : "any",
     agents: [],
-    trigger: preselect?.agent && TURN_SIGNALING_AGENTS.has(preselect.agent) ? "agent_done" : "idle",
+    trigger: defaultTriggerForAgents([preselect?.agent ?? null]),
     everyValue: "10",
     everyUnit: "m",
     idleValue: "5",
@@ -142,6 +151,23 @@ export function defaultForm(preselect: LiveTerminal | null, nowMs: number): Auto
     pauseOnUserInput: true,
     resumeAfterInput: String(AUTOMATION_LIMITS.DEFAULT_RESUME_AFTER_INPUT_MS),
   };
+}
+
+/**
+ * 새 규칙의 대상에 AI CLI가 도는 터미널이 새로 들어오거나 "모든 터미널"로 바꾸면, "가리지 않음"을 "AI CLI가 돌 때만"으로
+ * 둔다 — CLI가 끝난 뒤 맨 셸에 글이 들어가 명령으로 실행되지 않게(AI CLI 터미널에서 연 폼의 기본값과 같다). 고치는 규칙은
+ * 저장된 값을 그대로 두고, 맨 셸만 고르면 바꾸지 않는다.
+ */
+export function withAgentGuard(
+  before: AutomationFormState,
+  after: AutomationFormState,
+  live: readonly LiveTerminal[],
+): AutomationFormState {
+  if (after.editingRuleId !== null || after.agentMode !== "any") return after;
+  const toAll = after.targetKind === "all" && before.targetKind !== "all";
+  const addsAi = after.targetKind === "sessions" && after.sessionIds.some((id) => !before.sessionIds.includes(id)
+    && live.some((terminal) => terminal.sessionId === id && terminal.agent !== null));
+  return toAll || addsAi ? { ...after, agentMode: "anyAi" } : after;
 }
 
 /** 규칙을 고치는 폼. 이미 끝난 터미널은 대상에서 뺀다(데몬이 거절한다). */

@@ -150,4 +150,62 @@ describe("resumeAllSuspended", () => {
     );
     controller.dispose();
   });
+
+  it("모두 재개가 진행 중이면 같은 요청을 다시 볼 때 중복해서 볼 수 없다", async () => {
+    const { client, ids } = await seedSuspended(2);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const resume = vi.spyOn(client, "workloadResume").mockImplementation(async (params) => {
+      await gate;
+      return MockDaemonClient.prototype.workloadResume.call(client, params);
+    });
+    const controller = new SessionController({ client, registry: registry(), platform: "darwin" });
+
+    const first = controller.resumeAllSuspended();
+    await vi.waitFor(() => expect(resume).toHaveBeenCalledTimes(2));
+    const second = controller.resumeAllSuspended();
+    await vi.waitFor(() => expect(resume).toHaveBeenCalledTimes(2));
+    expect(resume.mock.calls.map((call) => call[0].workload_id).sort()).toEqual([...ids].sort());
+
+    release();
+    await Promise.all([first, second]);
+    // 데몬의 workload.changed가 반영된 뒤에는 이미 풀린 대상을 다시 재개하지 않는다.
+    useWorkbenchStore.getState().applySnapshot(await client.systemSnapshot());
+    await controller.resumeAllSuspended();
+    expect(resume).toHaveBeenCalledTimes(2);
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.workload.resumeAllDone", { n: 2 }));
+    controller.dispose();
+  });
+});
+
+
+describe("개별 재개와 모두 재개의 동시 요청", () => {
+  it("같은 작업은 요청 순서대로 한 번만 재개하고 다른 작업은 기다리지 않는다", async () => {
+    const { client, ids } = await seedSuspended(2);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const resume = vi.spyOn(client, "workloadResume").mockImplementationOnce(async (params) => {
+      await gate;
+      return MockDaemonClient.prototype.workloadResume.call(client, params);
+    });
+    const controller = new SessionController({ client, registry: registry(), platform: "darwin" });
+
+    const individual = controller.resumeWorkload(ids[0]);
+    await vi.waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+    const bulk = controller.resumeAllSuspended();
+    await vi.waitFor(() => expect(resume).toHaveBeenCalledWith(
+      expect.objectContaining({ workload_id: ids[1] }),
+    ));
+    expect(resume).toHaveBeenCalledTimes(2);
+
+    release();
+    await Promise.all([individual, bulk]);
+    expect(resume.mock.calls.map(([params]) => params.workload_id).sort()).toEqual([...ids].sort());
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.workload.resumeAllDone", { n: 2 }));
+    const snapshot = await client.systemSnapshot();
+    for (const id of ids) {
+      expect(snapshot.workloads.find(workload => workload.workload_id === id)?.guard).toEqual({ kind: "NONE" });
+    }
+    controller.dispose();
+  });
 });

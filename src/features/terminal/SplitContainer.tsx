@@ -12,7 +12,7 @@
  * - Ratio clamp uses recursive leaf minimums only.
  */
 
-import { memo, useCallback, useRef, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import {
@@ -21,10 +21,17 @@ import {
   DIVIDER_STEP_LARGE,
   adjustRatio,
   clampRatio,
+  findLeaf,
+  leafCount,
+  listLeaves,
   minSize,
   type SplitNode,
 } from "./splitTree";
 import { TerminalPane } from "./TerminalPane";
+import { useMaximizedPane } from "./paneMaximize";
+import { setVisibleOutputSessions } from "./activity";
+import "./paneMaximize.css";
+import "./splitFocus.css";
 
 export const SplitContainer = memo(function SplitContainer(props: { tabId: string }): JSX.Element | null {
   // mission/agent-view 탭에는 root가 없다(05 §2 kind guard) — 렌더 자체가
@@ -33,10 +40,35 @@ export const SplitContainer = memo(function SplitContainer(props: { tabId: strin
     const tab = s.tabs.find((t) => t.id === props.tabId);
     return tab?.kind === "terminal" ? tab.root : null;
   });
+  const focusedLeafId = useWorkbenchStore((s) => s.focusedLeafId);
+  const maximized = useMaximizedPane((s) => s.leafId);
+  // 초점이 다른 창으로 가면 최대화를 푼다(paneMaximize.ts).
+  useEffect(() => {
+    if (maximized !== null && maximized !== focusedLeafId) useMaximizedPane.setState({ leafId: null });
+  }, [maximized, focusedLeafId]);
+  const onlyLeafId = maximized !== null && maximized === focusedLeafId && findLeaf(root, maximized) ? maximized : null;
+  const visibleSessions = useMemo(() => {
+    if (!root) return [];
+    return listLeaves(root)
+      .filter(leaf => onlyLeafId === null || leaf.id === onlyLeafId)
+      .map(leaf => leaf.kind === "leaf" ? leaf.session_id : null)
+      .filter((id): id is string => typeof id === "string");
+  }, [root, onlyLeafId]);
+  useEffect(() => {
+    const sync = () => setVisibleOutputSessions(document.hidden ? [] : visibleSessions);
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      setVisibleOutputSessions([]);
+    };
+  }, [visibleSessions]);
   if (!root) return null;
+  // 최대화한 창이 이 탭의 초점 창이면 그 창 하나로 채운다 — 나머지는 탭을 바꿀 때처럼 내린다.
+  const paneCount = onlyLeafId ? leafCount(root) : 1;
   return (
     <div className="split-root">
-      <NodeView node={root} />
+      {paneCount > 1 ? <TerminalPane leafId={maximized!} maximizedOf={paneCount} /> : <NodeView node={root} />}
     </div>
   );
 });

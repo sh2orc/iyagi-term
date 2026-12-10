@@ -78,3 +78,141 @@ impl Transport for OsTransport {
         })
     }
 }
+
+pub struct IrohTransport {
+    endpoint: iroh::Endpoint,
+    remote: iroh::EndpointAddr,
+    connection: tokio::sync::Mutex<Option<iroh::endpoint::Connection>>,
+}
+
+impl IrohTransport {
+    pub async fn new(
+        secret_key: iroh::SecretKey,
+        host_id: iroh::EndpointId,
+        direct_addr: std::net::SocketAddr,
+    ) -> Result<Self, BridgeError> {
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(secret_key)
+            .bind()
+            .await
+            .map_err(|error| {
+                BridgeError::daemon_unavailable(format!("iroh endpoint bind failed: {error}"))
+            })?;
+        Ok(Self {
+            endpoint,
+            remote: iroh::EndpointAddr::new(host_id).with_ip_addr(direct_addr),
+            connection: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    pub fn from_shared_endpoint(
+        endpoint: iroh::Endpoint,
+        host_id: iroh::EndpointId,
+        direct_addr: std::net::SocketAddr,
+    ) -> Self {
+        Self {
+            endpoint,
+            remote: iroh::EndpointAddr::new(host_id).with_ip_addr(direct_addr),
+            connection: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn device_id(&self) -> iroh::EndpointId {
+        self.endpoint.id()
+    }
+
+    async fn shared_connection(&self) -> Result<iroh::endpoint::Connection, BridgeError> {
+        let mut current = self.connection.lock().await;
+        if let Some(connection) = current.as_ref() {
+            if connection.close_reason().is_none() {
+                return Ok(connection.clone());
+            }
+        }
+        let connection = self
+            .endpoint
+            .connect(self.remote.clone(), term_contracts::rpc::IROH_ALPN)
+            .await
+            .map_err(|error| {
+                BridgeError::daemon_unavailable(format!("iroh connect failed: {error}"))
+            })?;
+        *current = Some(connection.clone());
+        Ok(connection)
+    }
+}
+
+impl Transport for IrohTransport {
+    fn connect<'a>(
+        &'a self,
+        _endpoint: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxedStream, BridgeError>> + Send + 'a>> {
+        Box::pin(async move {
+            let connection = self.shared_connection().await?;
+            let (send, recv) = connection.open_bi().await.map_err(|error| {
+                BridgeError::daemon_unavailable(format!("iroh stream open failed: {error}"))
+            })?;
+            Ok(Box::new(tokio::io::join(recv, send)) as BoxedStream)
+        })
+    }
+}
+
+#[cfg(test)]
+mod iroh_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn two_connect_calls_share_one_quic_connection_and_open_two_streams() {
+        let server_key = iroh::SecretKey::generate();
+        let server = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(server_key)
+            .alpns(vec![term_contracts::rpc::IROH_ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .expect("server bind address")
+            .bind()
+            .await
+            .expect("server endpoint");
+        let server_addr = server
+            .bound_sockets()
+            .into_iter()
+            .find(std::net::SocketAddr::is_ipv4)
+            .expect("IPv4 loopback");
+        let server_id = server.id();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let connection = server
+                .accept()
+                .await
+                .expect("incoming connection")
+                .await
+                .expect("handshake");
+            for expected in [b"one", b"two"] {
+                let (mut send, mut recv) = connection.accept_bi().await.expect("stream");
+                let mut received = [0u8; 3];
+                recv.read_exact(&mut received).await.expect("read");
+                assert_eq!(&received, expected);
+                send.write_all(&received).await.expect("write");
+                send.flush().await.expect("flush");
+                send.finish().expect("finish");
+            }
+            done_rx.await.expect("client completion");
+        });
+        let transport = IrohTransport::new(iroh::SecretKey::generate(), server_id, server_addr)
+            .await
+            .expect("client transport");
+        for expected in [b"one", b"two"] {
+            let mut stream = transport.connect("iroh").await.expect("client stream");
+            stream.write_all(expected).await.expect("client write");
+            stream.flush().await.expect("client flush");
+            let mut response = [0u8; 3];
+            stream.read_exact(&mut response).await.expect("client read");
+            assert_eq!(&response, expected);
+        }
+        done_tx.send(()).expect("server completion receiver");
+        tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("two streams on the accepted connection")
+            .expect("server task");
+        transport.endpoint.close().await;
+    }
+}

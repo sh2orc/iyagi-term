@@ -28,9 +28,18 @@ export function acceptReportedCwd(cwd: string, platform: Platform): string | nul
   return isAbsolutePath(cwd, "other") ? cwd : null;
 }
 
+/**
+ * 보이지 않는 제어·서식 문자: C0·DEL·C1, 그리고 bidi 임베딩·오버라이드·격리
+ * (U+202A–U+202E, U+2066–U+2069). 터미널 출력이 탭 제목·알림 문구의 글자 순서를
+ * 뒤집어(`\u202Egnp.exe` → "exe.png"로 보임) 다른 이름처럼 꾸미지 못하게 뗀다.
+ * RTL 글자 자체와 방향 표시(LRM·RLM)는 순서를 뒤집지 못하므로 그대로 둔다.
+ */
+const TITLE_CONTROLS = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
+
 export function sanitizeOscTitle(raw: string): string | null {
-  const title = raw.replace(/[\x00-\x1f\x7f]/g, "").trim();
-  return title.length > 0 ? title.slice(0, MAX_TITLE_LEN) : null;
+  const title = raw.replace(TITLE_CONTROLS, "").trim();
+  // 상한에서 자를 때 이모지(서로게이트 쌍)를 반으로 갈라 "�"를 남기지 않는다.
+  return title.length > 0 ? title.slice(0, MAX_TITLE_LEN).replace(/[\ud800-\udbff]$/, "") : null;
 }
 
 /**

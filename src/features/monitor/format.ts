@@ -52,9 +52,11 @@ export function formatCoreNumber(cores: number | null): string {
 /** GiB-first byte formatting: 2 GiB, 1.3 GiB, 512 MiB, 3 KiB. */
 export function formatGiB(bytes: number | null): string {
   if (bytes === null || !Number.isFinite(bytes)) return UNAVAILABLE;
-  if (bytes >= GiB) return `${trim1(bytes / GiB)} GiB`;
-  if (bytes >= MiB) return `${trim1(bytes / MiB)} MiB`;
-  if (bytes >= KiB) return `${trim1(bytes / KiB)} KiB`;
+  // Promote on the shown (rounded) value: 1023.96 MiB reads "1 GiB", not "1024 MiB".
+  const shown = (value: number) => Number(trim1(value));
+  if (shown(bytes / MiB) >= 1024) return `${trim1(bytes / GiB)} GiB`;
+  if (shown(bytes / KiB) >= 1024) return `${trim1(bytes / MiB)} MiB`;
+  if (Math.round(bytes) >= 1024) return `${trim1(bytes / KiB)} KiB`;
   return `${Math.round(bytes)} B`;
 }
 

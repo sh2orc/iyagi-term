@@ -1,7 +1,11 @@
 import { create } from "zustand";
 
 export const ACTIVITY_IDLE_MS = 3000;
-export const useTerminalActivity = create<{ sessions: ReadonlySet<string> }>(() => ({ sessions: new Set() }));
+export const useTerminalActivity = create<{ sessions: ReadonlySet<string>; unread: ReadonlySet<string> }>(() => ({
+  sessions: new Set(),
+  unread: new Set(),
+}));
+let visibleOutputSessions: ReadonlySet<string> = new Set();
 const latest = new Map<string, number>();
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -16,6 +20,23 @@ const lastOutputAt = new Map<string, number>();
 /** 화면을 바꾼 live 출력이 적용됐다 — 활동 점과 별개로 마지막 출력 시각을 기억한다. */
 export function recordSessionOutput(sessionId: string): void {
   lastOutputAt.set(sessionId, Date.now());
+  if (visibleOutputSessions.has(sessionId) || useTerminalActivity.getState().unread.has(sessionId)) return;
+  useTerminalActivity.setState(s => ({ unread: new Set([...s.unread, sessionId]) }));
+}
+
+/** 보이는 세션이 바뀌었다 — 그동안 쌓인 미확인 출력은 이제 볼 수 있으므로 해제한다. */
+export function setVisibleOutputSessions(sessionIds: readonly string[]): void {
+  visibleOutputSessions = new Set(sessionIds);
+  markSessionsRead(sessionIds);
+}
+
+/** 활동 점의 3초와 무관하게, 사용자가 실제로 연 세션의 미확인 표시만 지운다. */
+export function markSessionsRead(sessionIds: readonly string[]): void {
+  const { unread } = useTerminalActivity.getState();
+  if (!sessionIds.some(id => unread.has(id))) return;
+  const remaining = new Set(unread);
+  for (const id of sessionIds) remaining.delete(id);
+  useTerminalActivity.setState({ unread: remaining });
 }
 
 /** 마지막 live 출력 시각(ms). 아직 출력이 없으면 null. */
@@ -27,6 +48,13 @@ export function sessionLastOutputAt(sessionId: string): number | null {
 export function clearTerminalActivity(sessionId: string): void {
   expireTerminalActivity(sessionId);
   lastOutputAt.delete(sessionId);
+  if (useTerminalActivity.getState().unread.has(sessionId)) {
+    useTerminalActivity.setState(s => {
+      const unread = new Set(s.unread);
+      unread.delete(sessionId);
+      return { unread };
+    });
+  }
 }
 
 /**

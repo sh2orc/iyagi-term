@@ -98,11 +98,28 @@ button.primary {
   color: #fff;
 }
 
+/* 체크박스 키보드 초점: 브라우저 기본 링은 상자에 붙어(Chromium 1px, WebKit 간격 0) 체크된 상자의 테두리와
+   섞이고, WebKit에서는 배경과의 대비가 2:1 남짓이었다 — 강조색 2px를 상자에서 띄워 그린다. 마우스로 누를 때는
+   :focus-visible이 아니어서 그대로다. 대화상자마다 따로 정한 모양(.quit-dialog 등)이 뒤에서 이긴다. */
+input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .muted {
   color: var(--fg-muted);
 }
 
 /* ---- layout shell --------------------------------------------------- */
+
+.app-startup {
+  max-width: 42rem;
+  max-height: 100%;
+  margin-inline: auto;
+  padding: 24px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
 
 .workbench {
   display: flex;
@@ -142,6 +159,14 @@ button.primary {
   color: var(--fg-muted);
 }
 
+/* 긴 이름(AI 작업 탭은 목표 첫 줄 48자까지)이 탭 하나로 막대를 채워 다른 탭을 밖으로 밀어내지 않게 —
+   잘린 이름은 마우스를 올리면 툴팁으로 읽는다(TabItem). */
+.tab-title {
+  max-width: 16em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .tab.active {
   background: var(--bg-elevated);
   border-color: var(--border);
@@ -168,6 +193,15 @@ button.primary {
   border-radius: 50%;
   background: #87df9f;
   box-shadow: 0 0 6px rgba(100, 210, 135, 0.5);
+}
+
+.tab-unread-output {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 55%, transparent);
 }
 
 /* 에이전트 활동 마커(탭·pane 타이틀 앞 — iTerm2에서 CLI가 제목에 스피너를
@@ -440,6 +474,13 @@ button.primary {
 
 .tab-add {
   padding: 1px 8px;
+  /* 탭이 많아 막대가 가로로 말리면 끝의 +가 밀려 나가 보이지 않았다 — 막대 오른쪽에 붙여 늘 보이게 한다.
+     탭은 그 밑으로 지나가고, 왼쪽 띠(막대 배경색)가 + 바로 옆에 걸친 탭 글자를 가린다. */
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  flex: none;
+  box-shadow: -6px 0 0 var(--bg-panel);
 }
 
 /* 동시 입력은 상단 토글과 각 pane의 테두리·배지로 표시한다. */
@@ -463,6 +504,28 @@ button.primary {
   display: flex;
   gap: 8px;
   flex: 0 0 auto;
+}
+
+/* 좁은 창에서는 글자 단추를 줄여(+ 새 AI 작업 → + AI, + 새 터미널 · zsh → + zsh) 탭 자리를 남긴다 — 640px
+   영어 창에서 탭 막대가 94px까지 줄어 탭이 하나도 다 보이지 않았다. 줄인 글자는 화면에서만 감추고 단추
+   이름(낭독)에는 남긴다. */
+.toolbar-label-short {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .top-actions .toolbar-label-full {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .top-actions .toolbar-label-short {
+    display: inline;
+  }
 }
 
 /* 상단 바 아이콘 버튼: 텍스트 라벨 대신 16px 라인 아이콘(Modals.tsx 종료
@@ -655,6 +718,7 @@ button.primary {
 }
 
 .pane-title {
+  display: flex;
   flex: 0 1 auto;
   min-width: 0;
   white-space: nowrap;
@@ -667,6 +731,28 @@ button.primary {
   color: var(--fg-muted);
   margin-left: 6px;
   font-weight: 400;
+}
+
+/* 줄일 때는 경로 앞쪽만 줄어든다 — 제목과 마지막 폴더 이름은 혼자 넘칠 때만 잘린다.
+   폴더 이름을 남겨야 좁은 분할 창끼리 구분된다. flex-shrink 비율로는 소수점만큼이라도
+   함께 줄어 말줄임이 붙으므로 0으로 막는다. */
+.pane-title-text,
+.pane-cwd-dir,
+.pane-cwd-base {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pane-title-text,
+.pane-cwd-base {
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.pane-cwd {
+  display: flex;
+  min-width: 0;
 }
 
 .pane-git-branch {
@@ -1296,6 +1382,13 @@ button.primary {
   justify-content: center;
   padding-top: 12vh;
   z-index: 20;
+}
+
+/* 터미널 검색: 지금 일치가 대화상자 밑에 깔리면 화면 아래로 비켜 선다(SearchDialog). */
+.modal-backdrop:has(.search-dialog.below) {
+  align-items: flex-end;
+  padding-top: 0;
+  padding-bottom: 48px;
 }
 
 .modal {
@@ -2505,8 +2598,11 @@ button.primary {
   text-align: center;
 }
 
+/* 선택지가 넷(모두 이어서 열기)이면 좁은 pane(최소 240px)에서 넘친다 — 줄을 바꿔 가운데 둔다. */
 .pane-overlay-resume .overlay-actions {
   margin-top: 4px;
+  flex-wrap: wrap;
+  justify-content: center;
 }
 
 /* 사유 줄은 제목 바로 아래, 위치 줄과 같은 크기로 — 오버레이 gap이 간격을 맡는다. */
@@ -2563,6 +2659,11 @@ button.primary {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.agent-sessions-dialog button[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: wait;
 }
 
 .agent-session-list {

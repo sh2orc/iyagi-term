@@ -269,17 +269,14 @@ pub fn inject_managed(
     hook_command: &str,
     spec: &HooksSpec,
 ) -> Result<bool, HooksError> {
-    if !settings.is_object() {
-        *settings = json!({});
-    }
     let mut changed = false;
     for event in spec.events {
         if event_has_managed_hook(settings, event, spec.is_marker) {
             continue; // 이 이벤트는 이미 등록됨 — 중복 추가 금지
         }
-        let obj = settings
-            .as_object_mut()
-            .expect("normalized to object above");
+        let obj = settings.as_object_mut().ok_or_else(|| {
+            HooksError::InvalidJson("settings root must be an object".to_string())
+        })?;
         let hooks_obj = obj
             .entry("hooks")
             .or_insert_with(|| json!({}))

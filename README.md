@@ -187,23 +187,40 @@ level, where the work actually runs:
   tabs; drag tabs to reorder or hold over one to merge. The layout editor (`Cmd+Shift+G`) shows
   every group as a card with a mini-map, and can regroup everything by Git repository after a
   preview — tabs are named after the project, with `-2`, `-3`… for duplicates
-- **Auto input.** Types text and presses Enter in chosen terminals (or all of them) when an AI
+- **Auto input.** Prepares the text to send to chosen terminals (or all of them) when an AI
   CLI finishes its response, on an interval, after output has been quiet for a while, or when a
-  phrase appears — to send `continue` to an AI CLI that has no loop of its own, or to repeat a
-  command. “When a response finishes” uses Claude Code's session status, the Codex session log
+  phrase appears — such as `continue` for an AI CLI that has no loop of its own — and shows it as a
+  draft in a notice for you to send. “When a response finishes” uses Claude Code's session status, the Codex session log
   (daemon 0.1.23 and later), or the OpenCode plugin's completion signal. It
   holds and tells you instead of sending while the AI CLI waits for your answer, a permission
   request is pending (hooks) or an approval or selection menu or a password prompt is on
-  screen; a half-typed line left in the input is cleared before sending; it waits while you type
-  or while Claude Code is still working. When a
-  response ends right after a send (usage limit, error, nothing left to do) it backs off from 30
-  seconds upward, and when Claude Code reports its usage limit used up it sends after the reset.
-  Instead of repeating one text, “Steps in order” sends a list (plan → implement → test …) one
-  step per turn, and a step that could not be written is retried shortly rather than skipped.
+  screen; a half-typed line left in the input is never erased — it waits until you send it
+  (Enter) or clear it (Ctrl-U); it waits while you type
+  or while Claude Code is still working. No rule types into the terminal, whatever is in front:
+  a write cannot be tied to the program that reads it, so the program in front can change between
+  any check and the write (an AI CLI exits and the shell runs the text, or a program starts and
+  gets the shell command). When its turn comes a rule shows the text as a draft in a notice and
+  pauses that terminal; once you send it (or anything else) there, the rule waits for the next
+  turn. Until you do, no other rule shows a draft for that terminal either, so overlapping rules
+  give one draft per turn. A daemon restart ends its terminals and the pending draft is not kept:
+  when you continue the conversation in the same pane, a rule may draft there again, and the
+  notification center then replaces the earlier identical draft that pointed at the closed
+  terminal (an AI-written draft can differ and stays). If the AI CLI a rule is limited to (including a CLI that took over at a quota limit) is
+  exiting, suspended (Ctrl-Z) or in the background, you are told instead of getting a draft. A
+  one-time scheduled send is a shell command: it is typed with Enter only while nothing but the
+  shell takes the input, and skipped with a notice while an AI CLI, an editor, ssh or any other
+  program is in front. Right before the text and again before the Enter it checks that the shell
+  still holds the terminal, so a program the shell started in between gets no Enter (you are told
+  the text was left unsent). The check and the write still cannot be made one step: a program
+  that takes the terminal in the last few milliseconds, or a child that a script shell without
+  job control starts in between, can still receive the command. When Claude Code reports its
+  usage limit used up, a rule whose text the AI writes drafts after the reset.
+  Instead of repeating one text, “Steps in order” drafts a list (plan → implement → test …) one
+  step per turn, and a step that could not be drafted is retried shortly rather than skipped.
   With “AI writes it” the text comes from an AI: write a goal and connect an OpenAI-compatible
   API (address, model and key — OpenAI, OpenRouter, Ollama, LM Studio and the like), and each
-  send passes the goal and the terminal's recent output (up to about 12,000 characters) to that
-  API and types the instruction it returns; values in that output that look like keys, tokens or
+  draft passes the goal and the terminal's recent output (up to about 12,000 characters) to that
+  API and drafts the instruction it returns; values in that output that look like keys, tokens or
   passwords are masked before it is sent. By default, the rule ends for that terminal when the AI reports completion.
   In a new rule, set **When quota runs out** to **Switch to an available AI automatically** or select a CLI.
   Creating the rule schedules one switch for each currently running target AI terminal. On an existing rule, use
@@ -212,7 +229,7 @@ level, where the work actually runs:
   selected CLI’s subscription and passes it the goal and work history in the same directory. The rule keeps
   its send count and stop conditions. If the writer API ran out of quota, the new CLI works from the goal
   and further automatic input resumes when you restore the API connection.
-  Select **Continue without a send limit** to keep sending instructions after completion until
+  Select **Continue without a draft limit** to keep drafting instructions after completion until
   you pause the rule or a configured stop condition is reached. It never pauses to wait for you: when the agent asks something, lacks a key
   or faces a risky step, the AI decides (the safest way that still moves toward the goal) and
   keeps it going. Brief API failures (a dropped connection, a 5xx, a
@@ -224,8 +241,8 @@ level, where the work actually runs:
   AI CLI's Git repository without a new commit or a changed file (it looks only at file names,
   sizes and modification times, never contents). An end time (say 7 AM) stops an overnight rule
   on schedule, and if it passed while the computer slept the rule ends as soon as it wakes.
-  “Send now” on a running rule sends once without waiting for its condition; the same safety
-  checks apply, and if one blocks the send you see why.
+  “Draft now” on a running rule drafts once without waiting for its condition; the same safety
+  checks apply, and if one blocks it you see why.
   Rules can stop on a phrase or after a number of runs and can be limited to panes running
   an AI CLI; one-off timed sends live on the same page (top-bar button, pane right-click menu,
   command palette). The daemon runs the rules, so they keep going with the window closed

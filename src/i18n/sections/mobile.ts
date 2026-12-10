@@ -1,0 +1,38 @@
+import type { SectionMessages } from "../core";
+
+export const mobileSection: SectionMessages = {
+  ko: {
+    "mobile.homeHint": "원격 호스트의 터미널",
+    "mobile.noHosts": "시작하려면 호스트의 EndpointId·주소·짝짓기 코드로 호스트를 추가하세요.",
+    "mobile.newTerminal": "새 원격 터미널",
+    "mobile.noSessions": "열 수 있는 터미널이 없습니다.",
+    "mobile.manageHosts": "호스트 관리",
+    "mobile.hideHosts": "호스트 관리 닫기",
+    "mobile.openTerminals": "열린 터미널",
+    "mobile.back": "호스트 홈으로",
+    "mobile.directInput": "직접 입력",
+    "mobile.inputMode": "입력창 모드",
+    "mobile.auxiliaryKeys": "보조 키",
+    "mobile.inputLabel": "터미널에 볼 입력",
+    "mobile.send": "전송",
+    "mobile.notCreated": "터미널이 만들어지지 않았습니다.",
+    "mobile.exitedBody": "터미널이 종료되었습니다.",
+  },
+  en: {
+    "mobile.homeHint": "Terminals on remote hosts",
+    "mobile.noHosts": "Add a host with its EndpointId, address, and pairing code to begin.",
+    "mobile.newTerminal": "New remote terminal",
+    "mobile.noSessions": "No terminals available to open.",
+    "mobile.manageHosts": "Manage hosts",
+    "mobile.hideHosts": "Close host management",
+    "mobile.openTerminals": "Open terminals",
+    "mobile.back": "Host home",
+    "mobile.directInput": "Direct input",
+    "mobile.inputMode": "Input field mode",
+    "mobile.auxiliaryKeys": "Auxiliary keys",
+    "mobile.inputLabel": "Input for the terminal",
+    "mobile.send": "Send",
+    "mobile.notCreated": "The terminal was not created.",
+    "mobile.exitedBody": "The terminal exited.",
+  },
+};

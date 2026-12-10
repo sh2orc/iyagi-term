@@ -50,6 +50,8 @@ export interface GraphMetricMeta {
   source: string | null;
   quality: string | null;
   unavailableReason: string | null;
+  /** 세로축 위끝 = 전체 용량(코어 수·전체 메모리·디스크 용량, 같은 단위). null이면 그 구간의 최고값(NET). */
+  scaleMax: number | null;
 }
 
 type Listener = () => void;
@@ -95,10 +97,12 @@ export class GraphCollector {
     const diskFreeBytes = disk ? metricNumber(disk.free_bytes) : null;
     this.rings.diskFreeGiB.push(diskFreeBytes !== null ? diskFreeBytes / GiB : null);
 
+    const totalBytes = metricNumber(sample.physical_total_bytes);
+    const capacityBytes = disk ? metricNumber(disk.capacity_bytes) : null;
     this.meta = {
-      cpuCores: metricMeta(t("monitor.graph.cpu"), sample.cpu_cores_used),
+      cpuCores: metricMeta(t("monitor.graph.cpu"), sample.cpu_cores_used, sample.logical_cpu_count),
       ramUsedGiB: {
-        ...metricMeta(t("monitor.graph.ram"), ramUsed),
+        ...metricMeta(t("monitor.graph.ram"), ramUsed, totalBytes !== null ? totalBytes / GiB : null),
         unit: "GiB",
       },
       netRxBytesPerSec: net
@@ -108,7 +112,11 @@ export class GraphCollector {
         ? metricMeta(`NET ↑ ${net.name} (B/s)`, net.tx_bytes_per_sec)
         : unavailableMeta("NET ↑"),
       diskFreeGiB: sample.disks[0]
-        ? metricMeta(t("monitor.graph.diskFreeMount", { mount: sample.disks[0].mount }), sample.disks[0].free_bytes)
+        ? metricMeta(
+            t("monitor.graph.diskFreeMount", { mount: sample.disks[0].mount }),
+            sample.disks[0].free_bytes,
+            capacityBytes !== null ? capacityBytes / GiB : null,
+          )
         : unavailableMeta(t("monitor.graph.diskFree")),
     };
     for (const listener of this.listeners) listener();
@@ -124,7 +132,7 @@ export class GraphCollector {
   }
 }
 
-function metricMeta(label: string, metric: Metric<number | string>): GraphMetricMeta {
+function metricMeta(label: string, metric: Metric<number | string>, scaleMax: number | null = null): GraphMetricMeta {
   const unavailable = metric.value === null || metric.quality === "unavailable";
   return {
     label,
@@ -132,6 +140,7 @@ function metricMeta(label: string, metric: Metric<number | string>): GraphMetric
     source: metric.source,
     quality: metric.quality,
     unavailableReason: unavailable ? (metric.reason ?? t("monitor.graph.cannotMeasure", { source: metric.source })) : null,
+    scaleMax: scaleMax !== null && Number.isFinite(scaleMax) && scaleMax > 0 ? scaleMax : null,
   };
 }
 
@@ -142,6 +151,7 @@ function unavailableMeta(label: string): GraphMetricMeta {
     source: null,
     quality: null,
     unavailableReason: t("monitor.graph.noMetrics"),
+    scaleMax: null,
   };
 }
 

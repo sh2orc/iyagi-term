@@ -289,3 +289,12 @@ describe("workload memory pruning (store)", () => {
     });
   });
 });
+
+it("작업 중 스피너 프레임은 목록 이름에서 떼고, 고정 접두사(✳)는 남긴다", () => {
+  // 스피너가 돌 때마다 이름이 바뀌어 목록이 깜빡였고, 이번 실행에서 창을 닫으면 멈춘 프레임이 남았다.
+  for (const frame of ["◐ Fix login bug", "◓ Fix login bug", "⠋ Fix login bug"]) {
+    expect(workloadListTitle(workload, { "leaf-1": pane({ terminalTitle: frame }) }, {})).toBe("Fix login bug");
+    expect(workloadListTitle(workload, {}, { "workload-1": { title: frame, agent: "claude" } })).toBe("Fix login bug");
+  }
+  expect(workloadListTitle(workload, { "leaf-1": pane({ terminalTitle: "✳ Fix login bug" }) }, {})).toBe("✳ Fix login bug");
+});

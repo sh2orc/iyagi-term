@@ -46,8 +46,17 @@ export interface NotificationItem {
   missionEvent?: "decision" | "acceptance" | "failed";
   /** 자원 알림(kind "resource")의 작업 id — "재개"·"보호"가 이 작업에 간다. */
   workloadId?: string;
+  /** 자동 입력 초안이 그 터미널에 보낼 글 그대로 — "초안 복사"가 이 글만 복사한다. */
+  /** 자동 입력 초안의 규칙 — 신선도 확인과 대상별 재생성에 쓴다. */
+  automationRuleId?: string;
+  draftText?: string;
   /** 사용자가 확인했는지(패널 열람·항목 클릭). */
   acknowledged: boolean;
+  /**
+   * 개입 요청이 그 터미널의 탭에 "확인 필요" 배지를 띄우는가 — 그 탭에 가면(항목을 눌러 가도) 꺼진다.
+   * 벨을 열어 목록만 본 것(acknowledged)으로는 꺼지지 않는다.
+   */
+  awaitingVisit?: boolean;
 }
 
 const MAX_ITEMS = 100;
@@ -60,6 +69,8 @@ interface NotificationState {
   push(item: NotificationItem): boolean;
   acknowledge(id: string): void;
   acknowledgeAll(): void;
+  /** 이 세션들의 탭에 왔다 — 그 개입 요청의 탭 배지를 끈다. */
+  visitSessions(sessionIds: readonly (string | null | undefined)[]): void;
   clear(): void;
   /**
    * 패널 열기/닫기. 열면 전부 읽음 처리하고 데스크톱 알림 권한을 묻는다 — 벨·메뉴 클릭은 명시적
@@ -90,11 +101,32 @@ export const useNotificationStore = create<NotificationState>((set, get) => ({
     })),
   acknowledgeAll: () =>
     set((s) => ({ items: s.items.map((item) => ({ ...item, acknowledged: true })) })),
+  visitSessions: (sessionIds) => {
+    const ids = new Set(sessionIds);
+    const visited = (item: NotificationItem) => item.awaitingVisit === true && ids.has(item.sessionId);
+    if (!get().items.some(visited)) return;
+    set((s) => ({ items: s.items.map((item) => (visited(item) ? { ...item, awaitingVisit: false } : item)) }));
+  },
   clear: () => set({ items: [] }),
 }));
 
 export function selectUnreadCount(items: NotificationItem[]): number {
   return items.filter((item) => !item.acknowledged).length;
+}
+
+/**
+ * 아직 와 보지 않은 확인 요청(탭 배지와 같은 기준) 가운데 가장 오래 기다린 것의 세션 — 그 터미널이
+ * 열려 있는 것만(`hasPane`). 없으면 null. 항목은 최신이 앞이다.
+ */
+export function oldestAwaitingSession(
+  items: readonly NotificationItem[],
+  hasPane: (sessionId: string) => boolean,
+): string | null {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const { kind, awaitingVisit, sessionId } = items[index];
+    if (kind === "intervention" && awaitingVisit && sessionId !== null && hasPane(sessionId)) return sessionId;
+  }
+  return null;
 }
 
 /** 개입 요청(kind별 문구용 라벨 — i18n 키를 반환한다). */

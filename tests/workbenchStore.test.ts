@@ -8,6 +8,7 @@ import {
   MAX_MISSION_TABS,
   flashToast,
   pruneFinishedWorkloads,
+  toastDurationMs,
   selectActiveRoot,
   selectHost,
   useWorkbenchStore,
@@ -1225,6 +1226,29 @@ describe("close-all/quit 흐름 — mission은 숨김, 취소 없음 (05 §8)", 
       useWorkbenchStore.getState().setToast("탭 상한 안내");
       vi.advanceTimersByTime(10_000);
       expect(useWorkbenchStore.getState().toast).toBe("탭 상한 안내");
+    } finally {
+      controller.dispose();
+      vi.useRealTimers();
+      useWorkbenchStore.setState({ toast: null });
+    }
+  });
+
+  it("긴 안내 토스트는 글자 수만큼 더 오래 보인다(짧으면 4초, 길어도 10초까지) — 안내 토스트·제어기 토스트 모두", () => {
+    expect(toastDurationMs("탭을 닫았습니다")).toBe(FLASH_TOAST_MS);
+    expect(toastDurationMs("가".repeat(65))).toBe(6_500);
+    expect(toastDurationMs("a".repeat(400))).toBe(10_000);
+    vi.useFakeTimers();
+    const controller = new SessionController({ client: makeClient().client, registry: stubRegistry(), platform: "windows" });
+    const long = "아직 이전 기록을 재생 중인 터미널이라 입력을 보관할 수 없어 보내지 못했습니다. 재생이 끝난 뒤 다시 입력해 주세요";
+    try {
+      resetStore();
+      for (const show of [() => flashToast(long), () => controller.toast(long)]) {
+        show();
+        vi.advanceTimersByTime(FLASH_TOAST_MS + 1000);
+        expect(useWorkbenchStore.getState().toast).toBe(long);
+        vi.advanceTimersByTime(toastDurationMs(long) - FLASH_TOAST_MS - 1000);
+        expect(useWorkbenchStore.getState().toast).toBeNull();
+      }
     } finally {
       controller.dispose();
       vi.useRealTimers();

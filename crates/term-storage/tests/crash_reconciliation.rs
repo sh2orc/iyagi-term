@@ -10,7 +10,7 @@ use term_contracts::ids::{ProcessIdentity, SessionId, WorkloadId};
 use term_contracts::metrics::UsageCoverage;
 use term_contracts::state::WorkloadState;
 use term_contracts::workload::{GroupKind, ProcessOwnership};
-use term_storage::LaunchIntentOutcome;
+use term_storage::{LaunchIntentOutcome, StorageError};
 
 fn ownership_for(workload_id: &WorkloadId) -> ProcessOwnership {
     ProcessOwnership {
@@ -24,6 +24,52 @@ fn ownership_for(workload_id: &WorkloadId) -> ProcessOwnership {
         group_reference: Some("job-object-7".into()),
         coverage: UsageCoverage::Group,
     }
+}
+
+#[test]
+fn opening_a_newer_database_preserves_running_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("meta.db3");
+    let intent = launch_intent("newer-schema");
+    {
+        let storage = open(&path).unwrap();
+        storage.record_launch_intent(intent.clone()).unwrap();
+        storage.mark_starting(&intent.workload_id).unwrap();
+        storage.mark_running(&intent.workload_id).unwrap();
+    }
+    let conn = raw_conn(&path);
+    conn.execute_batch("PRAGMA journal_mode = DELETE").unwrap();
+    let newer: i64 = conn
+        .query_row(
+            "INSERT INTO schema_migrations(version, applied_at)
+             SELECT MAX(version) + 1, CURRENT_TIMESTAMP FROM schema_migrations
+             RETURNING version",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(conn);
+
+    let error = open(&path).err();
+    let conn = raw_conn(&path);
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM workloads WHERE id = ?1",
+            [intent.workload_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        state, "RUNNING",
+        "an older daemon must not reconcile this work"
+    );
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    assert!(
+        matches!(error, Some(StorageError::MigrationFailed { version, .. }) if version == newer)
+    );
 }
 
 #[test]

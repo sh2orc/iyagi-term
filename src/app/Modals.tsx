@@ -27,6 +27,7 @@ import { useShellProfileStore } from "../stores/shellProfileStore";
 import { profileDisplayLabel } from "../features/terminal/shellProfiles";
 import { useI18n } from "../i18n";
 import type { Platform } from "../features/terminal/shortcuts";
+import { PLAIN_SEARCH, type SearchFlags } from "../features/terminal/terminalSearch";
 import { focusedRepositoryHint, openMissionCreate } from "../features/missions/entry";
 import { missionEntryState } from "../features/missions/capability";
 import { openMissionList } from "../features/missions/entryPoints";
@@ -50,10 +51,41 @@ export const MISSION_PALETTE_KEYWORDS: readonly string[] = ["mission", "미션",
 
 /** 팔레트 검색: 라벨 또는 검색어에 질의가 들어 있으면(대소문자 무시·앞뒤 공백 무시). */
 export function paletteCommandMatches(command: Pick<PaletteCommand, "label" | "keywords">, query: string): boolean {
-  const needle = query.trim().toLowerCase();
-  if (needle.length === 0) return true;
-  if (command.label.toLowerCase().includes(needle)) return true;
-  return (command.keywords ?? []).some((keyword) => keyword.toLowerCase().includes(needle));
+  // 낱말마다 따로 찾는다 — 통째로 찾으면 "탭 이동"이 조사·어순 때문에 "탭을 왼쪽으로 이동"을 못 찾았다.
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const texts = [command.label, ...(command.keywords ?? [])].map((text) => text.toLowerCase());
+  return words.every((word) => texts.some((text) => text.includes(word)));
+}
+
+const MODAL_TAB_STOPS = [
+  "button:not(:disabled)",
+  "input:not(:disabled)",
+  "select:not(:disabled)",
+  "textarea:not(:disabled)",
+  "a[href]",
+  "[tabindex]:not([tabindex='-1'])",
+].join(",");
+
+/** 모달의 양 끝에서는 Tab이 뒤의 터미널로 빠지지 않고 안의 컨트롤을 순환한다. */
+function keepTabInModal(event: KeyboardEvent<HTMLDivElement>): void {
+  if (event.key !== "Tab" || event.defaultPrevented) return;
+  const dialog = event.currentTarget;
+  const controls = Array.from(dialog.querySelectorAll<HTMLElement>(MODAL_TAB_STOPS))
+    .filter(control => control.tabIndex >= 0 && !control.hidden && control.getAttribute("aria-hidden") !== "true");
+  if (controls.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = controls[0];
+  const last = controls[controls.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey && (active === first || !dialog.contains(active))) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && (active === last || !dialog.contains(active))) {
+    event.preventDefault();
+    first.focus();
+  }
 }
 
 export function ModalHost(props: { platform: Platform }): JSX.Element | null {
@@ -91,6 +123,8 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
         // 빠져나올 수 있게. 자기 Esc를 둔 대화상자(팔레트는 전파를 끊고, 나머지는 같은
         // 닫기를 한 번 더 부를 뿐)와 종료 확인(진행 중에는 Esc를 무시한다)은 그대로 둔다.
         onKeyDown={(event) => {
+          keepTabInModal(event);
+          if (event.key === "Tab") return;
           if (modal.kind === "quit" || event.key !== "Escape" || event.defaultPrevented) return;
           // 한글 후보 창의 Esc(조합 취소)는 입력기의 것이다. WebKit은 조합 확정 때 keyCode 229만 보내기도 한다.
           if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
@@ -180,6 +214,7 @@ function Palette(): JSX.Element {
           "idle", "무출력", "schedule", "예약", "timer", "타이머", "cron", "command", "명령",
         ],
       },
+      { label: t("palette.nextAwaiting"), run: () => controller.dispatchShortcut("next-awaiting") },
       { label: t("palette.resumeAll"), run: () => controller.dispatchShortcut("resume-all") },
       ...(missionEntry.hidden
         ? []
@@ -355,25 +390,52 @@ function Palette(): JSX.Element {
 
 type SearchFeedback =
   | { kind: "pending" }
-  | { kind: "message"; key: "search.found" | "search.none" | "search.journal.failed" }
+  | { kind: "message"; key: "search.found" | "search.none" | "search.journal.failed" | "search.invalidRegex" }
+  | { kind: "position"; index: number; count: number }
   | { kind: "results"; result: SessionSearchResult };
+
+/** 대소문자 구분·정규식은 앱이 켜져 있는 동안 기억한다(다시 열어도 그대로 — VS Code 찾기와 같다). */
+let lastSearchFlags: SearchFlags = PLAIN_SEARCH;
 
 function SearchDialog(): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<"scrollback" | "journal">("scrollback");
+  const [flags, setFlags] = useState<SearchFlags>(lastSearchFlags);
   const [feedback, setFeedback] = useState<SearchFeedback | null>(null);
+  // 지금 일치가 대화상자 밑에 깔리면 화면 반대쪽(위↔아래)으로 비켜 선다 — 그대로면 "1개 중 1번째"만 보이고 일치는 가려졌다.
+  const [below, setBelow] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const journalResults = feedback?.kind === "results" ? feedback.result : null;
-  const statusKey = feedback?.kind === "pending" ? "search.journal.searching"
-    : feedback?.kind === "message" ? feedback.key : null;
+  const status = feedback?.kind === "pending" ? t("search.journal.searching")
+    : feedback?.kind === "message" ? t(feedback.key)
+      : feedback?.kind === "position" ? t("search.position", { index: feedback.index, count: feedback.count }) : null;
+  // 닫으면 스크롤백에 남긴 일치 항목 강조를 지운다.
+  useEffect(() => () => controller.clearSearchHighlights(), [controller]);
   const changeScope = (next: typeof scope) => {
     setScope(next);
     setFeedback(null);
+    controller.clearSearchHighlights();
+  };
+  const changeFlag = (flag: keyof SearchFlags, on: boolean) => {
+    const next = { ...flags, [flag]: on };
+    lastSearchFlags = next;
+    setFlags(next);
+    setFeedback(null);
+    // 같은 검색어라도 옵션이 바뀌면 지난 강조는 다른 결과다.
+    controller.clearSearchHighlights();
   };
   const run = (direction: "next" | "previous") => {
-    const found = controller.searchFocused(query, direction);
-    setFeedback({ kind: "message", key: found ? "search.found" : "search.none" });
+    const { found, index, count, invalidPattern } = controller.searchFocused(query, direction, flags);
+    setFeedback(invalidPattern ? { kind: "message", key: "search.invalidRegex" }
+      : found && index !== null && count !== null ? { kind: "position", index, count }
+        : { kind: "message", key: found ? "search.found" : "search.none" });
+    const match = found ? controller.searchMatchRect() : null;
+    const box = dialogRef.current?.closest(".modal")?.getBoundingClientRect();
+    if (match && box && match.left < box.right && box.left < match.right && match.top < box.bottom && box.top < match.bottom) {
+      setBelow((current) => !current);
+    }
   };
   const runJournal = async () => {
     const term = query.trim();
@@ -390,7 +452,7 @@ function SearchDialog(): JSX.Element {
     setFeedback((current) => current === request ? next : current);
   };
   return (
-    <div className="search-dialog">
+    <div ref={dialogRef} className={`search-dialog${below ? " below" : ""}`}>
       <h2>{t("search.title")}</h2>
       <p className="muted">{t(scope === "journal" ? "search.journal.hint" : "search.hint")}</p>
       <input
@@ -399,9 +461,12 @@ function SearchDialog(): JSX.Element {
         value={query}
         placeholder={t("search.placeholder")}
         aria-label={t("search.aria")}
+        aria-invalid={feedback?.kind === "message" && feedback.key === "search.invalidRegex" ? true : undefined}
         onChange={(e) => {
           setQuery(e.target.value);
           setFeedback(null);
+          // 바뀐 검색어에 지난 검색어의 강조가 남지 않게 한다.
+          controller.clearSearchHighlights();
         }}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
@@ -430,6 +495,18 @@ function SearchDialog(): JSX.Element {
           {t("search.scope.journal")}
         </label>
       </div>
+      {scope === "scrollback" ? (
+        <div className="search-scope" role="group" aria-label={t("search.option.aria")}>
+          <label>
+            <input type="checkbox" checked={flags.caseSensitive} onChange={(e) => changeFlag("caseSensitive", e.target.checked)} />
+            {t("search.option.caseSensitive")}
+          </label>
+          <label>
+            <input type="checkbox" checked={flags.regex} onChange={(e) => changeFlag("regex", e.target.checked)} />
+            {t("search.option.regex")}
+          </label>
+        </div>
+      ) : null}
       <div className="modal-actions">
         {scope === "scrollback" ? (
           <>
@@ -446,7 +523,7 @@ function SearchDialog(): JSX.Element {
           </button>
         )}
       </div>
-      {statusKey ? <p className="muted" role="status">{t(statusKey)}</p> : null}
+      {status ? <p className="muted" role="status">{status}</p> : null}
       {scope === "journal" && journalResults ? <JournalSearchResults result={journalResults} /> : null}
     </div>
   );
@@ -611,6 +688,8 @@ function QuitDialog({ sessions }: { sessions: number }): JSX.Element {
 function ResumeAgentsDialog({ workloadIds }: { workloadIds: string[] }): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const resumeButton = useRef<HTMLButtonElement>(null);
   const workloadById = useWorkbenchStore((s) => s.workloadById);
   const panes = useWorkbenchStore((s) => s.panes);
   const workloadMemory = useWorkbenchStore((s) => s.workloadMemory);
@@ -639,11 +718,17 @@ function ResumeAgentsDialog({ workloadIds }: { workloadIds: string[] }): JSX.Ele
           </li>
         ))}
       </ul>
-      <div className="overlay-actions">
-        <button type="button" autoFocus onClick={() => useWorkbenchStore.getState().closeModal()}>
+      <div className="overlay-actions" onKeyDown={event => {
+        if (event.key !== "Tab" || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+        // 이 확인창에는 두 동작만 있어 Tab과 Shift+Tab 모두 반대쪽 버튼으로 간다.
+        event.preventDefault();
+        const next = event.target === cancelButton.current ? resumeButton : cancelButton;
+        next.current?.focus();
+      }}>
+        <button ref={cancelButton} type="button" autoFocus onClick={() => useWorkbenchStore.getState().closeModal()}>
           {t("terminal.close.cancel")}
         </button>
-        <button type="button" onClick={start}>
+        <button ref={resumeButton} type="button" onClick={start}>
           {t("queue.resumeAll.confirm")}
         </button>
       </div>

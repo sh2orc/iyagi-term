@@ -20,6 +20,13 @@ describe("detectInterventionPattern", () => {
     expect(detectInterventionPattern("x".repeat(9000))).toBeNull();
   });
 
+  it("한국어 승인·허용 문구도 영어처럼 물음일 때만 잡는다", () => {
+    expect(detectInterventionPattern("이 명령 실행을 승인할까요?")).toBe("permission");
+    expect(detectInterventionPattern("파일 쓰기를 허용하시겠습니까?")).toBe("permission");
+    expect(detectInterventionPattern("PR이 승인되었습니다.")).toBeNull();
+    expect(detectInterventionPattern("승인 완료\n다음 단계?")).toBeNull();
+  });
+
   it("여러 패턴이 겹치면 permission이 우선한다", () => {
     expect(detectInterventionPattern("waiting for your approval (y/n)")).toBe("permission");
   });

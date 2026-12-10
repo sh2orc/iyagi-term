@@ -78,6 +78,8 @@ export function TrackpadPanel(): JSX.Element {
           <SettingToggle
             id={id}
             checked={tabSwipe.reverse}
+            // 방향 반전은 스와이프에만 쓰인다(감도와 같다). 순환·애니메이션은 키보드 탭 이동에도 쓰여 그대로 둔다.
+            disabled={!tabSwipe.enabled}
             stateLabel={onOff(tabSwipe.reverse)}
             onChange={(checked) => update({ reverse: checked })}
           />

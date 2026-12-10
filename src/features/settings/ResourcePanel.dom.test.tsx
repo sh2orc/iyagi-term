@@ -215,6 +215,28 @@ describe("ResourcePanel", () => {
     expect(fake.setGuardPolicy).toHaveBeenLastCalledWith({ rss_sustain_ms: "12000" });
   });
 
+  it("범위 밖 값을 지금 값으로 되돌리거나 비우면 보내지 않고 사유를 지운 뒤 지금 값을 보인다", async () => {
+    // 예전에는 지금 값(8)으로 고쳐도, 칸을 비워도 지난 사유가 남았고 빈 칸은 그대로 비어 있었다.
+    useWorkbenchStore.setState({ guardPolicy: { ...DEFAULTS }, guardPolicyDefault: DEFAULTS });
+    const fake = controller();
+    const el = render(fake);
+    const memory = row(el, "resourceRssLimit").querySelector("input") as HTMLInputElement;
+    const alert = () => row(el, "resourceRssLimit").querySelector("[role='alert']");
+    setValue(memory, "0");
+    await commit(memory);
+    expect(alert()?.textContent).toBe(t("settings.resources.error.rssLimit"));
+    setValue(memory, "8");
+    await commit(memory);
+    expect(alert()).toBeNull();
+    setValue(memory, "0");
+    await commit(memory);
+    setValue(memory, "");
+    await commit(memory);
+    expect(alert()).toBeNull();
+    expect(memory.value).toBe("8");
+    expect(fake.setGuardPolicy).not.toHaveBeenCalled();
+  });
+
   it("데몬이 거절하면 그 사유를 항목 아래에 보인다", async () => {
     useWorkbenchStore.setState({ guardPolicy: { ...DEFAULTS }, guardPolicyDefault: DEFAULTS });
     const fake = controller({

@@ -26,7 +26,8 @@ const REPORT_FINALS = new Set(["R", "c", "n", "t"]);
  */
 export function isTerminalReport(data: string): boolean {
   if (data.length < 2 || data[0] !== "\x1b") return false;
-  if (REPORT_INTRODUCERS.has(data[1])) return true;
+  // A bare `ESC ]`/`ESC _`/`ESC P`… is Alt+key (Option as Meta); a real report has a body.
+  if (REPORT_INTRODUCERS.has(data[1])) return data.length > 2;
   if (data[1] !== "[") return false; // SS3(`ESC O …`) 기능키 등은 사용자 입력
   // DECSET 1004: 초점 획득·해제는 이 pane의 상태만 보고한다.
   if (data === "\x1b[I" || data === "\x1b[O") return true;

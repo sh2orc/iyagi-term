@@ -17,6 +17,8 @@ import { missionsSection } from "./sections/missions";
 import { scheduleSection } from "./sections/schedule";
 import { autoContinueSection } from "./sections/autoContinue";
 import { automationSection } from "./sections/automation";
+import { mobileSection } from "./sections/mobile";
+import { summarySection } from "./sections/summary";
 
 registerMessages(appSection);
 // settings는 app 뒤에 등록한다 — 설정 페이지 문구의 정본은 이 섹션이다.
@@ -29,6 +31,8 @@ registerMessages(missionsSection);
 registerMessages(scheduleSection);
 registerMessages(autoContinueSection);
 registerMessages(automationSection);
+registerMessages(mobileSection);
+registerMessages(summarySection);
 
 export {
   detectLanguage,

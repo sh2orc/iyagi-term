@@ -9,6 +9,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ControllerContext } from "../../app/controllerContext";
+import { t } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import type { SessionController } from "./sessionController";
 import { makeLeaf } from "./splitTree";
@@ -105,4 +106,32 @@ it("제목이 아닌 pane 값이 바뀌면 여전히 다시 그린다", () => {
   act(() => { useWorkbenchStore.getState().paneCwd("a", "/other"); });
   expect(probe.renders).toBe(renders + 1);
   expect(host!.querySelector(".pane-cwd")?.textContent).toBe("/other");
+});
+
+it("초점 pane이 실패·종료되면 첫 단추(다시 시도)로 초점을 옮기고, 오버레이가 걷히면 터미널로 돌려준다", () => {
+  // 끝난 터미널의 입력 칸에 초점이 남으면 타자는 버려지고 Tab도 터미널이 삼켜 단추에 갈 수 없었다.
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
+  const focusPaneTerminal = vi.fn();
+  act(() => root!.render(
+    <ControllerContext.Provider value={{ focusPaneTerminal } as unknown as SessionController}>
+      <TerminalPane leafId="a" />
+    </ControllerContext.Provider>,
+  ));
+  const typing = host!.querySelector(".terminal-pane")!.appendChild(document.createElement("textarea"));
+  typing.focus();
+  const setPhase = (phase: PaneMeta["phase"]) => act(() => {
+    useWorkbenchStore.setState((s) => ({ panes: { a: { ...s.panes.a, phase, error: phase === "failed" ? "boom" : null } } }));
+  });
+  setPhase("failed");
+  expect(document.activeElement?.textContent).toBe(t("terminal.overlay.retry"));
+  // 다시 시도로 오버레이가 걷히면 눌렀던 단추가 사라진다 — 초점을 그 터미널로.
+  setPhase("live");
+  expect(focusPaneTerminal).toHaveBeenCalledWith("a");
+
+  // 다른 곳(대화상자 입력 칸 등)에 초점이 있으면 빼앗지 않는다.
+  const elsewhere = document.body.appendChild(document.createElement("input"));
+  elsewhere.focus();
+  setPhase("exited");
+  expect(document.activeElement).toBe(elsewhere);
+  elsewhere.remove();
 });

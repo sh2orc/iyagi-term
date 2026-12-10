@@ -39,6 +39,11 @@ export function MissionAgentView(props: { missionId: string; taskId: string }): 
   }, [props.missionId, syncMission]);
 
   const goal = useArtifactText(mission ? mission.goal_ref : (null as ArtifactRef | null));
+  // 머리글에는 목표 앞 80자만 보인다. 예전에는 표시 없이 문장 중간에서 끊겨 전체처럼 읽혔다 —
+  // 잘렸으면 …를 붙이고 전체는 툴팁으로 둔다. 글자 단위로 잘라 이모지를 반으로 가르지 않는다.
+  const goalText = goal.error ? "" : goal.text ?? "";
+  const goalChars = Array.from(goalText);
+  const goalLine = goalChars.length > 80 ? `${goalChars.slice(0, 80).join("")}…` : goalText;
 
   // mission 기록이 없거나, 이 보기의 snapshot을 다 받았는데(더 새 힌트도 없음) 이 할 일이 없으면
   // 더 기다릴 것이 없다. 동기화가 끝나기 전·진행 중에는 로딩으로 둔다.
@@ -87,7 +92,7 @@ export function MissionAgentView(props: { missionId: string; taskId: string }): 
       <header className="mission-header">
         <div className="mission-header-title">
           <h2>{task.title}</h2>
-          <span className="muted">· {goal.error ? "" : (goal.text ?? "").slice(0, 80)}</span>
+          <span className="muted" title={goalText || undefined}>· {goalLine}</span>
         </div>
       </header>
       <RunDetail

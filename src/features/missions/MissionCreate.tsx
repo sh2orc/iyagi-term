@@ -15,6 +15,8 @@
  * 사용자 확인을 기본으로 둔다. 보존 안내와 사용법은 맨 아래.
  *
  * 흐름: goal artifact upload → mission.create → 작업 탭 열기 → 탭에서 start.
+ * 패널을 닫았다가 다시 열 때는 입력과 시작 재시도 대상을 앱 세션의 초안에서 복원하고,
+ * 작업 탭으로 넘기거나 시작을 마치면 그 초안은 지운다.
  * 탭 상한일 때는 아래의 대화상자 내 start/재시도 흐름을 유지한다.
  * create 성공/start 실패는 오류와 함께 주 버튼을 `다시 시작`(같은 mission, 새 request_id)으로
  * 바꿔 새 작업이 또 생기지 않게 한다. 시작 실패가 base_changed(또는 repository_changed)면
@@ -71,14 +73,14 @@ import { getMissionClient } from "./clientAccess";
 import { MISSION_TEXT_MAX_BYTES, uploadTextArtifact } from "./artifactUpload";
 import { roleLabel } from "./labels";
 import { newRequestId } from "./viewUtils";
+import {
+  nextMissionCreateDraftOwner,
+  useMissionCreateDraftStore,
+  type CreatedMissionDraft,
+  type MissionCreateDraft,
+  type RequirementDraft,
+} from "./createDraft";
 import "./createFlow.css";
-
-interface RequirementDraft {
-  key: number;
-  text: string;
-  verificationId: string;
-  human: boolean;
-}
 
 let requirementKeySeed = 1;
 
@@ -151,14 +153,17 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const workbenchPage = useWorkbenchStore((state) => state.page);
   const initialRepositoryPath = props.initialRepositoryPath?.trim() ? props.initialRepositoryPath : "";
   const followUpOf = props.followUpOf?.trim() ? props.followUpOf.trim() : null;
-  const [repositoryPath, setRepositoryPath] = useState(initialRepositoryPath);
+  const draftKey = JSON.stringify([initialRepositoryPath, props.initialGoal ?? null, followUpOf]);
+  const [draftOwner] = useState(nextMissionCreateDraftOwner);
+  const [restoredDraft] = useState(() => useMissionCreateDraftStore.getState().claim(draftKey, draftOwner));
+  const [repositoryPath, setRepositoryPath] = useState(restoredDraft?.repositoryPath ?? initialRepositoryPath);
   const [repository, setRepository] = useState<RepositoryInspectResult | null>(null);
-  const [locationOpen, setLocationOpen] = useState(!initialRepositoryPath);
+  const [locationOpen, setLocationOpen] = useState(restoredDraft?.locationOpen ?? !initialRepositoryPath);
   const [repositoryError, setRepositoryError] = useState<MissionUiError | null>(null);
   const [commands, setCommands] = useState<VerificationCommand[]>([]);
   const [checkingRepository, setCheckingRepository] = useState(false);
   /** 저장소가 더러울 때만 쓰는 선택 — 기본은 켜짐(비공개 base 스냅샷으로 포함해 시작). */
-  const [includeUncommitted, setIncludeUncommitted] = useState(true);
+  const [includeUncommitted, setIncludeUncommitted] = useState(restoredDraft?.includeUncommitted ?? true);
   const includeUncommittedId = useId();
   /** 마지막 확인 뒤 경로를 고쳤는가 — 입력을 벗어날 때 자동 확인할지 정한다. */
   const pathEdited = useRef(false);
@@ -166,13 +171,13 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   const inspectSeq = useRef(0);
   /** 확인(버튼·자동) 번호 — 진행 표시와 오류는 마지막 확인의 것만 남긴다. */
   const checkSeq = useRef(0);
-  const [goal, setGoal] = useState(() => props.initialGoal ?? "");
+  const [goal, setGoal] = useState(() => restoredDraft?.goal ?? props.initialGoal ?? "");
   const composing = useRef(false);
   const [templates, setTemplates] = useState<TeamTemplate[] | null>(null);
   const [templateRefresh, setTemplateRefresh] = useState(0);
   /** 팀 템플릿 조회 실패(연결 없음 포함). */
   const [templateError, setTemplateError] = useState<MissionUiError | null>(null);
-  const [templateId, setTemplateId] = useState<string | null>(null);
+  const [templateId, setTemplateId] = useState<string | null>(restoredDraft?.templateId ?? null);
   /** 빠른 설정이 모델 연결을 새로 저장했거나 사용자가 다시 시도할 때 역할 점검을 다시 돌리는 신호. */
   const [bindingRefresh, setBindingRefresh] = useState(0);
   /** 모델 연결 목록 조회 실패 — 역할 점검을 못 해 제출이 막힌 이유를 보이고 다시 시도하게 한다. */
@@ -180,35 +185,89 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   /** 역할 점검에 쓰는 저장된 모델 연결(조회 중이면 null). */
   const [configuredBindings, setConfiguredBindings] = useState<Binding[] | null>(null);
   /** 리뷰 포함(true)/생략(false). null이면 고른 팀을 따른다. */
-  const [reviewChoice, setReviewChoice] = useState<boolean | null>(null);
+  const [reviewChoice, setReviewChoice] = useState<boolean | null>(restoredDraft?.reviewChoice ?? null);
   const submitReasonId = useId();
   const reviewGroupName = useId();
-  const [requirements, setRequirements] = useState<RequirementDraft[]>([
-    { key: requirementKeySeed++, text: "", verificationId: "", human: false },
-  ]);
-  const [maxParallel, setMaxParallel] = useState(4);
-  const [maxAttempts, setMaxAttempts] = useState(2);
-  const [timeLimitMs, setTimeLimitMs] = useState(DEFAULT_TIME_LIMIT_MS);
+  /** 검토 방식 라디오를 화살표로 옮겼다(포인터를 누르면 풀린다) — WebKit은 이때 :focus-visible을 주지 않는다. */
+  const [reviewArrowed, setReviewArrowed] = useState(false);
+  // 라디오 밖(대화상자 밖 포함)을 눌러도 풀어, 나중에 초점이 스크립트로 돌아올 때 테두리가 남지 않게 한다.
+  useEffect(() => {
+    if (!reviewArrowed) return;
+    const release = () => setReviewArrowed(false);
+    window.addEventListener("pointerdown", release, true);
+    return () => window.removeEventListener("pointerdown", release, true);
+  }, [reviewArrowed]);
+  const [requirements, setRequirements] = useState<RequirementDraft[]>(() => {
+    if (!restoredDraft) return [{ key: requirementKeySeed++, text: "", verificationId: "", human: false }];
+    for (const requirement of restoredDraft.requirements) requirementKeySeed = Math.max(requirementKeySeed, requirement.key + 1);
+    return restoredDraft.requirements;
+  });
+  const [maxParallel, setMaxParallel] = useState(restoredDraft?.maxParallel ?? 4);
+  const [maxAttempts, setMaxAttempts] = useState(restoredDraft?.maxAttempts ?? 2);
+  const [timeLimitMs, setTimeLimitMs] = useState(restoredDraft?.timeLimitMs ?? DEFAULT_TIME_LIMIT_MS);
   /** 분 입력의 편집 중 문자열 — 지우고 다시 쓰는 동안 값을 강제로 되돌리지 않는다. */
-  const [timeLimitText, setTimeLimitText] = useState(String(DEFAULT_TIME_LIMIT_MS / MINUTE_MS));
-  const [costCap, setCostCap] = useState("");
-  const [unknownCost, setUnknownCost] = useState<"block" | "allow_with_notice" | null>(null);
-  const [allowNetwork, setAllowNetwork] = useState(false);
-  const [autoPlan, setAutoPlan] = useState(true);
+  const [timeLimitText, setTimeLimitText] = useState(restoredDraft?.timeLimitText ?? String(DEFAULT_TIME_LIMIT_MS / MINUTE_MS));
+  const [costCap, setCostCap] = useState(restoredDraft?.costCap ?? "");
+  const [unknownCost, setUnknownCost] = useState<"block" | "allow_with_notice" | null>(restoredDraft?.unknownCost ?? null);
+  const [allowNetwork, setAllowNetwork] = useState(restoredDraft?.allowNetwork ?? false);
+  const [autoPlan, setAutoPlan] = useState(restoredDraft?.autoPlan ?? true);
   const [submitting, setSubmitting] = useState(false);
   /** 제출 중인 일이 이미 만든 작업의 다시 시작인가(버튼 문구). */
   const [restarting, setRestarting] = useState(false);
   const [validationError, setValidationError] = useState<MissionUiError | null>(null);
   const [startError, setStartError] = useState<MissionUiError | null>(null);
   /** create는 성공했고 start만 남은 상태(재시도 대상) — 이 동안 새 작업을 만들지 않는다. */
-  const [createdMission, setCreatedMission] = useState<{ id: string; revision: string; title: string } | null>(null);
+  const [createdMission, setCreatedMission] = useState<CreatedMissionDraft | null>(restoredDraft?.createdMission ?? null);
   /** 같은 값을 비동기 흐름이 곧바로 읽는다(렌더 전 재제출 방지). */
-  const createdRef = useRef<{ id: string; revision: string; title: string } | null>(null);
+  const createdRef = useRef<CreatedMissionDraft | null>(restoredDraft?.createdMission ?? null);
   const syncMission = useMissionStore((s) => s.syncMission);
 
-  const rememberCreated = (value: { id: string; revision: string; title: string } | null) => {
+  const saveDraft = (created: CreatedMissionDraft | null = createdMission) => {
+    const draft: MissionCreateDraft = {
+      repositoryPath,
+      locationOpen,
+      includeUncommitted,
+      goal,
+      templateId,
+      reviewChoice,
+      requirements,
+      maxParallel,
+      maxAttempts,
+      timeLimitMs,
+      timeLimitText,
+      costCap,
+      unknownCost,
+      allowNetwork,
+      autoPlan,
+      createdMission: created,
+    };
+    useMissionCreateDraftStore.getState().save(draftKey, draftOwner, draft);
+  };
+  useEffect(() => {
+    saveDraft();
+  }, [
+    repositoryPath,
+    locationOpen,
+    includeUncommitted,
+    goal,
+    templateId,
+    reviewChoice,
+    requirements,
+    maxParallel,
+    maxAttempts,
+    timeLimitMs,
+    timeLimitText,
+    costCap,
+    unknownCost,
+    allowNetwork,
+    autoPlan,
+    createdMission,
+  ]);
+
+  const rememberCreated = (value: CreatedMissionDraft | null) => {
     createdRef.current = value;
     setCreatedMission(value);
+    saveDraft(value);
   };
 
   // ---------------------------------------------------------------- 후속 작업 base
@@ -392,9 +451,9 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     }
   };
 
-  // 연 자리의 저장소가 채워져 있으면 곧바로 확인한다(마운트 때 한 번).
+  // 연 자리 또는 복원한 초안의 저장소가 채워져 있으면 곧바로 확인한다(마운트 때 한 번).
   useEffect(() => {
-    if (initialRepositoryPath) void checkRepository();
+    if (repositoryPath.trim()) void checkRepository();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -414,6 +473,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   /** 시작까지 마친 작업의 탭을 열고 대화상자를 닫는다. */
   const finishStarted = (mission: { id: string; title: string }) => {
     rememberCreated(null);
+    useMissionCreateDraftStore.getState().clear(draftKey, draftOwner);
     const openMissionTab = useWorkbenchStore.getState().openMissionTab;
     const tabId = openMissionTab(mission.id, mission.title);
     if (tabId !== null) void syncMission(mission.id);
@@ -531,6 +591,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         useMissionUiStore.getState().patchUi(mission.id, { startRequested: true });
         void syncMission(mission.id);
         rememberCreated(null);
+        useMissionCreateDraftStore.getState().clear(draftKey, draftOwner);
         props.onClose();
         return;
       }
@@ -614,8 +675,9 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
     const draft = createdRef.current;
     const workbench = useWorkbenchStore.getState();
     if (draft) {
+      useMissionCreateDraftStore.getState().clear(draftKey, draftOwner);
       props.onClose();
-      // 대화상자를 닫으면 만든 작업을 잃는다 — 탭에 열어 두고 어디에 있는지 알린다.
+      // 설정으로 이동하면 시작 재시도 화면이 사라지므로 만든 작업을 탭에 열어 둔다.
       const tabId = workbench.openMissionTab(draft.id, draft.title);
       if (tabId !== null) void syncMission(draft.id);
       workbench.openSettings("missions");
@@ -975,7 +1037,12 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
             {runSettingsSummary}
           </span>
         </summary>
-        <fieldset className="mission-create-field mission-create-review" data-testid="create-review-mode">
+        <fieldset
+          className="mission-create-field mission-create-review"
+          data-testid="create-review-mode"
+          data-arrowed={reviewArrowed || undefined}
+          onKeyDown={(e) => { if (e.key.startsWith("Arrow")) setReviewArrowed(true); }}
+        >
           <legend>{t("missions.create.reviewMode")}</legend>
           <label className="mission-create-check">
             <input
@@ -1109,12 +1176,13 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
         </div>
       ) : null}
 
-      {submitReason ? (
-        <p className="muted mission-create-submit-reason" id={submitReasonId} data-testid="create-submit-reason">
-          {submitReason}
-        </p>
-      ) : null}
       <div className="mission-create-actions">
+        {/* 이유는 단추와 같은 고정 줄에 둔다 — 양식 맨 아래(스크롤 너머)에 있어 "작업 시작"이 왜 안 눌리는지 보이지 않았다. */}
+        {submitReason ? (
+          <p className="muted mission-create-submit-reason" id={submitReasonId} data-testid="create-submit-reason">
+            {submitReason}
+          </p>
+        ) : null}
         <button
           type="button"
           className="primary"

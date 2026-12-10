@@ -265,7 +265,7 @@ fn text_field(payload: &serde_json::Value, key: &str) -> Option<String> {
 /// 읽기에는 타임아웃이 걸려 있다([`RPC_READ_TIMEOUT`]/[`RPC_DEADLINE`]).
 /// 시간이 넘으면 다른 모든 실패와 똑같이 stderr 한 줄로 끝난다(종료 코드는
 /// 언제나 0이다) — 데몬이 느린 것 때문에 CLI가 멈추면 안 된다.
-fn send_rpc(
+pub fn send_rpc(
     data_dir: &std::path::Path,
     method: &str,
     params: serde_json::Value,
@@ -392,13 +392,23 @@ fn map_hook_payload(
 
     // 멱등 키: 페이로드 내용 해시 — hook 재시도·에이전트 재실행이 같은
     // 알림을 두 번 띄우지 않게 한다. 종류·세션 id까지 넣어 같은 cwd와
-    // 문구를 공유하는 두 세션이 한 알림으로 병합되지 않게 한다.
+    // 문구를 공유하는 두 세션이 한 알림으로 병합되지 않게 한다. 프롬프트 id
+    // (Claude 공통 필드: 처리 중인 사용자 프롬프트의 UUID)도 넣는다 — 재시도는
+    // 같은 값을 싣지만, 다음 턴에 같은 문구로 뜬 승인 요청은 새 알림이 된다.
+    // 서브에이전트 id(공통 필드 agent_id)도 넣어, 나란히 도는 서브에이전트가
+    // 같은 문구로 묻는 요청을 하나로 합치지 않는다.
+    // shortcut: 한 에이전트가 한 턴 안에서 같은 문구로 두 번 물은 요청은 여전히
+    // 한 알림이다 — Notification 페이로드에 요청별 id(tool_use_id 등)가 생기면 넣는다.
+    let prompt_id = payload.get("prompt_id").and_then(|v| v.as_str());
+    let subagent_id = payload.get("agent_id").and_then(|v| v.as_str());
     let report_id = deterministic_id(
         event,
         message,
         cwd,
         notification_type.as_deref(),
         agent_session_id,
+        prompt_id,
+        subagent_id,
     );
 
     Ok(InterventionReport {
@@ -464,10 +474,21 @@ fn deterministic_id(
     cwd: &str,
     notification_type: Option<&str>,
     agent_session_id: Option<&str>,
+    prompt_id: Option<&str>,
+    subagent_id: Option<&str>,
 ) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (event, message, cwd, notification_type, agent_session_id).hash(&mut hasher);
+    (
+        event,
+        message,
+        cwd,
+        notification_type,
+        agent_session_id,
+        prompt_id,
+        subagent_id,
+    )
+        .hash(&mut hasher);
     format!("hook-{:016x}", hasher.finish())
 }
 
@@ -707,6 +728,65 @@ mod tests {
         assert!(a.title.ends_with('…'));
         assert!(a.title.len() <= 201);
         assert!(a.validate().is_ok());
+    }
+
+    /// 같은 문구의 승인 요청이라도 다음 프롬프트에서 뜬 것은 새 알림이다.
+    /// 같은 이벤트의 재시도는 같은 prompt_id를 실어 데몬의 멱등 링에서 계속
+    /// 걸러진다.
+    #[test]
+    fn same_wording_in_a_later_prompt_is_a_new_report() {
+        let ask = |prompt_id: &str| {
+            serde_json::json!({
+                "hook_event_name": "Notification",
+                "message": "Claude needs your permission to use Bash",
+                "notification_type": "permission_prompt",
+                "session_id": SESSION,
+                "cwd": "/work",
+                "prompt_id": prompt_id,
+            })
+        };
+        let first_prompt = "0b6f1c2e-6d1a-4d3e-9a51-2f0c6a7b8c91";
+        let next_prompt = "5a2d9e40-1f3b-4c6d-8e7f-90a1b2c3d4e5";
+        let mut ring = crate::state::InterventionRing::new();
+        let mut deliver = |prompt_id: &str| {
+            let report = map_hook_payload(&ask(prompt_id), CLAUDE_SOURCE).unwrap();
+            assert!(report.validate().is_ok());
+            ring.insert(term_contracts::InterventionNotice {
+                report,
+                reported_at: "2026-12-10T00:00:00.000Z".into(),
+            })
+        };
+        assert!(deliver(first_prompt), "the first request notifies");
+        assert!(!deliver(first_prompt), "a retry of it is deduplicated");
+        assert!(
+            deliver(next_prompt),
+            "the same wording in the next prompt notifies"
+        );
+        assert!(!deliver(next_prompt), "and its retry is deduplicated too");
+    }
+
+    /// 같은 턴에서 나란히 도는 서브에이전트 둘이 같은 문구로 승인을 물으면 둘 다
+    /// 알린다. 한 서브에이전트 요청의 재시도는 계속 하나로 합쳐진다.
+    #[test]
+    fn parallel_subagents_asking_the_same_thing_are_separate_reports() {
+        let ask = |agent_id: Option<&str>| {
+            let mut payload = serde_json::json!({
+                "hook_event_name": "Notification",
+                "message": "Claude needs your permission to use Bash",
+                "notification_type": "permission_prompt",
+                "session_id": SESSION,
+                "cwd": "/work",
+                "prompt_id": "0b6f1c2e-6d1a-4d3e-9a51-2f0c6a7b8c91",
+            });
+            if let Some(agent_id) = agent_id {
+                payload["agent_id"] = agent_id.into();
+            }
+            map_hook_payload(&payload, CLAUDE_SOURCE).unwrap().report_id
+        };
+        assert_eq!(ask(Some("agent-a1")), ask(Some("agent-a1")));
+        assert_ne!(ask(Some("agent-a1")), ask(Some("agent-b2")));
+        assert_ne!(ask(Some("agent-a1")), ask(None));
+        assert_eq!(ask(None), ask(None));
     }
 
     #[test]

@@ -572,6 +572,7 @@ export const missionsSection: SectionMessages = {
     "missions.guide.title": "AI 작업 사용법",
     // `+`/팔레트 진입점(05 §3)
     "missions.newMission": "새 AI 작업",
+    "missions.newMission.short": "AI",
     // 앱 셸 진입점·작업 목록·탭 배지·탭 닫기 안내
     "missions.newMission.hint": "할 일을 적으면 선택한 팀이 시작합니다.",
     "missions.newMission.updateApp": "데몬의 AI 작업 프로토콜이 이 앱보다 새롭습니다. 앱을 업데이트하세요.",
@@ -1671,6 +1672,7 @@ export const missionsSection: SectionMessages = {
     "missions.messageRecovery.saved": "The new message was saved. Check its delivery status in the conversation.",
     "missions.guide.title": "How AI missions work",
     "missions.newMission": "New AI mission",
+    "missions.newMission.short": "AI",
     "missions.newMission.hint": "Hand a goal to an AI team — it plans, implements, and reviews in parts, then asks you to confirm the verified result.",
     "missions.newMission.updateApp": "The daemon speaks a newer AI mission protocol than this app. Update the app.",
     "missions.list.title": "AI missions",

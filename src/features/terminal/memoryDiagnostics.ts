@@ -9,6 +9,7 @@
 
 import type { WorkbenchState } from "../../store/workbenchStore";
 import type { PreferenceValues } from "../../store/preferences";
+import { SCROLLBACK_ASSUMED_COLS, SCROLLBACK_BYTES_PER_CELL } from "../settings/scrollbackEstimate";
 
 export interface PaneMemoryEntry {
   leafId: string;
@@ -22,7 +23,7 @@ export interface MemoryDiagnostics {
   liveTerminals: number;
   totalPanes: number;
   scrollbackLines: number;
-  /** 이론 상한: liveTerminals × scrollbackLines × 평균 줄 폭(추정 120바이트). */
+  /** 이론 상한: liveTerminals × scrollbackLines × 줄당 바이트(설정 화면의 어림과 같다). */
   scrollbackBudgetBytes: number;
   panes: PaneMemoryEntry[];
   /** performance.memory — Chromium webview에서만 존재. */
@@ -42,9 +43,9 @@ export function collectMemoryDiagnostics(
   const panes = Object.values(state.panes);
   const live = panes.filter((p) => p.phase === "live" || p.phase === "replaying");
   const scrollbackLines = prefs.scrollbackLines;
-  // xterm 버퍼의 실메모리는 줄 폭·attribute에 따라 변한다 — 평균 120바이트는
-  // 합리적 추정치이며 실측은 jsHeap으로 보강한다(§8 기록).
-  const avgLineBytes = 120;
+  // 설정 → 터미널의 스크롤백 안내와 같은 어림(셀당 12바이트 × 200열)을 쓴다 — 예전의 줄당 120바이트는
+  // xterm 버퍼(셀당 12바이트)를 열 배 넘게 낮춰 잡아 두 화면의 숫자가 달랐다. 실측은 jsHeap으로 보강한다.
+  const avgLineBytes = SCROLLBACK_ASSUMED_COLS * SCROLLBACK_BYTES_PER_CELL;
   const perf = (
     globalThis as { performance?: { memory?: MemoryInfoLike } }
   ).performance?.memory;

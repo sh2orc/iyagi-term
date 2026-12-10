@@ -14,6 +14,16 @@ describe("sanitizeOscTitle", () => {
   it("200자 상한", () => {
     expect(sanitizeOscTitle("x".repeat(300))?.length).toBe(200);
   });
+  it("글자 순서를 뒤집는 bidi 제어와 C1 제어를 뗀다", () => {
+    expect(sanitizeOscTitle("report\u202Egnp.exe")).toBe("reportgnp.exe");
+    expect(sanitizeOscTitle("a\x85b\u2066c\u2069\u202A")).toBe("abc");
+    // RTL 글자와 방향 표시(RLM)는 남는다.
+    expect(sanitizeOscTitle("שלום\u200F")).toBe("שלום\u200F");
+  });
+  it("상한에서 이모지를 반으로 자르지 않는다", () => {
+    expect(sanitizeOscTitle("x".repeat(199) + "🚀")).toBe("x".repeat(199));
+    expect(sanitizeOscTitle("x".repeat(198) + "🚀")).toBe("x".repeat(198) + "🚀");
+  });
 });
 
 describe("cwdFromOsc7", () => {

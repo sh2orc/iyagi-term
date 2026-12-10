@@ -147,7 +147,8 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
           );
         })
       )}
-      <button type="button" onClick={props.onClose}>
+      {/* Closing mid-request would not stop it: the "cancelled" change would still land. */}
+      <button type="button" disabled={busy} onClick={props.onClose}>
         {t("missions.common.cancel")}
       </button>
       {error ? <MissionErrorNotice error={error} /> : null}

@@ -110,6 +110,11 @@ describe("manifest 표시 도구", () => {
     expect(formatManifestBytes(1536)).toBe("1.5 KiB");
     expect(formatManifestBytes(20480)).toBe("20 KiB");
     expect(formatManifestBytes(3 * 1024 * 1024)).toBe("3 MiB");
+    // 반올림이 1024가 되는 값은 다음 단위로 올린다("1024 KiB"·"1024 MiB"가 아니다).
+    expect(formatManifestBytes(1024 * 1024 - 1)).toBe("1 MiB");
+    expect(formatManifestBytes(1023.94 * 1024)).toBe("1023.9 KiB");
+    expect(formatManifestBytes(1024 * 1024 * 1024 - 1)).toBe("1 GiB");
+    expect(formatManifestBytes(2048 * 1024 * 1024 * 1024)).toBe("2048 GiB");
     expect(MANIFEST_VISIBLE_LIMIT).toBe(20);
   });
 });

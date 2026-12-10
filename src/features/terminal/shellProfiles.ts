@@ -160,7 +160,8 @@ export function defaultShellArgv(platform: Platform): string[] {
 }
 
 function unixProfile(program: string, label: string, platform: Platform): ShellProfile {
-  return { id: label, label, labelKey: null, program, argv: ["zsh", "bash"].includes(label) ? defaultShellArgv(platform) : [], kind: "unix", detail: label, builtin: true };
+  // 설명 줄은 이름이 아니라 경로다 — /bin/bash와 Homebrew bash처럼 이름이 같은 셸을 목록에서 구별한다.
+  return { id: label, label, labelKey: null, program, argv: ["zsh", "bash"].includes(label) ? defaultShellArgv(platform) : [], kind: "unix", detail: program, builtin: true };
 }
 
 /** 기본 프로필 결정: 저장된 id → 플랫폼 관례(Windows PowerShell, macOS zsh, else 첫 항목). */

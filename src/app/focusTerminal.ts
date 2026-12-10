@@ -12,6 +12,10 @@
  *   - 호출자가 자기 것이라 밝힌 단추(`anchor`) — 그 단추로 방금 터미널을 만들었을 때.
  * 벨·토글 같은 상단 바 단추는 밝히지 않는다: 키보드로 닫은 사람은 그 단추에 머물러 다음
  * 항목으로 가야 한다.
+ *
+ * 보고 있는 탭이 비어 있으면(Cmd+T·탭 막대 +, 탭이 하나도 없을 때) 같은 규칙으로 그 화면의
+ * "새 터미널" 단추에 초점을 준다 — Enter로 바로 셸을 연다. 예전에는 초점이 body에 남아 Cmd+T
+ * 뒤에 마우스로 단추를 눌러야 했다.
  */
 import { useEffect, useRef, type RefObject } from "react";
 import type { SessionController } from "../features/terminal/sessionController";
@@ -26,19 +30,27 @@ export function refocusActiveTerminal(
   requestAnimationFrame(() => {
     const state = useWorkbenchStore.getState();
     const leafId = state.focusedLeafId;
-    // 대화상자·이름 편집이 열려 있으면 그쪽 입력 칸의 것이다. 보고 있는 pane이 활성 탭
-    // 것일 때만(AI 작업 탭을 보는 동안은 건드리지 않는다).
-    if (state.page !== "terminal" || state.modal !== null || state.renamingTabId !== null || !leafId) return;
+    // 대화상자·이름 편집이 열려 있으면 그쪽 입력 칸의 것이다.
+    if (state.page !== "terminal" || state.modal !== null || state.renamingTabId !== null) return;
     const tab = state.tabs.find((candidate) => candidate.id === state.activeTabId);
-    if (tab?.kind !== "terminal" || !tab.root || !findLeaf(tab.root, leafId)) return;
     const active = document.activeElement;
-    // 이미 보고 있는 pane의 입력 칸이다.
-    if (active?.closest("[data-leaf-id]")?.getAttribute("data-leaf-id") === leafId) return;
+    let move: () => void;
+    if (tab === undefined || (tab.kind === "terminal" && !tab.root)) {
+      const primary = document.querySelector<HTMLElement>(".empty-project .empty-actions .primary");
+      if (!primary) return;
+      move = () => primary.focus();
+    } else {
+      // 보고 있는 pane이 활성 탭 것일 때만(AI 작업 탭을 보는 동안은 건드리지 않는다).
+      if (tab.kind !== "terminal" || !tab.root || !leafId || !findLeaf(tab.root, leafId)) return;
+      // 이미 보고 있는 pane의 입력 칸이다.
+      if (active?.closest("[data-leaf-id]")?.getAttribute("data-leaf-id") === leafId) return;
+      move = () => controller.focusPaneTerminal(leafId);
+    }
     const inTabBar = active?.closest(".tab-bar") != null;
     const inTerminal = active?.classList.contains("xterm-helper-textarea") ?? false;
     const onCallerButton = anchor !== undefined && active?.closest(anchor) != null;
     if (active && active !== document.body && !inTabBar && !inTerminal && !onCallerButton) return;
-    controller.focusPaneTerminal(leafId);
+    move();
   });
 }
 

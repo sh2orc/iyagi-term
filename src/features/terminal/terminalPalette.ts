@@ -42,6 +42,16 @@ export const LIGHT_THEME = {
   magenta: "#7a4ba3",
   cyan: "#1f7a85",
   white: "#57606a",
+  // 밝은 변형(xterm은 굵은 글자도 이 색으로 그린다)을 비워 두면 xterm 기본값이 쓰여 이 배경에서
+  // 대비가 1.1~3.8:1이다(굵은 흰색·노랑은 거의 안 보인다). 같은 색을 써서 굵기로만 구별한다.
+  // brightBlack은 기본값(#555753)도 6.7:1이라 그대로 둔다.
+  brightRed: "#b3424a",
+  brightGreen: "#3f7f3f",
+  brightYellow: "#8a6d1a",
+  brightBlue: "#2456b3",
+  brightMagenta: "#7a4ba3",
+  brightCyan: "#1f7a85",
+  brightWhite: "#57606a",
 };
 
 export type TerminalThemeName = "dark" | "light";

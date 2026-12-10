@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { useController } from "../../app/controllerContext";
@@ -10,6 +10,7 @@ import { usePreferences, validHandoffModel } from "../../store/preferences";
 import { currentPlatform } from "./shortcuts";
 import { quoteDropPath } from "./dropPaste";
 import { HandoffModelFields } from "./HandoffModelFields";
+import { abbreviateHome } from "./displayPath";
 import { syncHandoffs, useHandoffRules } from "./autoHandoff";
 import { withHandoffModel, handoffCandidates, supportsHandoffReservation, sourceAtLimit, sourceStillOpen, type HandoffCandidate, type HandoffSource } from "./handoff";
 
@@ -18,6 +19,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
   const controller = useController();
   const close = useWorkbenchStore(s => s.closeModal);
   const pane = useWorkbenchStore(s => s.panes[source.leafId]);
+  const homeDir = useWorkbenchStore(s => s.homeDir);
   const [drafts, setDrafts] = useState(() => usePreferences.getState().handoffModels);
   const rememberModel = usePreferences(s => s.setHandoffModel);
   const armed = useHandoffRules(s => s.rules[source.sessionId]);
@@ -30,6 +32,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
   const attempts = useRef(new Map<string, { id: string; context: HandoffContext; target: HandoffCandidate }>());
   const reservationAttempt = useRef<{ key: string; id: string } | null>(null);
   const mounted = useRef(false);
+  const choiceId = useId();
   useEffect(() => {
     mounted.current = true;
     let active = true;
@@ -123,12 +126,13 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
     .map(token => quoteDropPath(token, currentPlatform())).join(" ");
   const stale = !sourceStillOpen(source);
   const working = agentActivityFromStatus(pane?.agent?.session_status) === "working";
+  const cwd = data?.context.cwd ?? source.cwd;
   const canArm = source.pid !== null && supportsHandoffReservation(source.agent, pane?.agent?.session_source, automationRuleId != null) && (automationRuleId != null || !sourceAtLimit(pane));
   return (
     <div className="handoff-dialog">
       <h2 id="handoff-title">{t(automationRuleId ? "automation.handoff.choose" : "handoff.title")}</h2>
       {automationRuleId && <p>{t("automation.handoff.help")}</p>}
-      <p>{t("handoff.folder", { cwd: data?.context.cwd ?? source.cwd })}</p>
+      <p title={cwd}>{t("handoff.folder", { cwd: abbreviateHome(cwd, homeDir) })}</p>
       {!data && !error && <p role="status">{t("handoff.loading")}</p>}
       {data && <>
         <details>
@@ -154,15 +158,17 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
           const choice = withHandoffModel(candidate, drafts[candidate.provider] ?? candidate.selection);
           const name = choice.provider === "zai" ? "Claude Code · Z.ai Coding Plan" : CLI_KIND_LABELS[choice.kind];
           const disabled = !validHandoffModel(choice.provider, choice.selection) || stale || submitting || choice.quota === "blocked" || choice.quota === "login";
-          return <div className="handoff-choice" key={choice.kind}>
+          // Every target repeats the same arm button; the group name says which target, the quota line why it is off.
+          const quotaId = `${choiceId}-${choice.kind}-quota`;
+          return <div className="handoff-choice" key={choice.kind} role="group" aria-label={name}>
             <HandoffModelFields provider={choice.provider} value={choice.selection} disabled={submitting}
               onChange={value => setDrafts(prev => ({ ...prev, [choice.provider]: value }))} />
-            <span>{t(`handoff.quota.${choice.quota}`)}</span>
+            <span id={quotaId}>{t(`handoff.quota.${choice.quota}`)}</span>
             {choice.kind === "opencode" && choice.quota === "unknown" && <p>{t("handoff.opencodeQuota")}</p>}
             {choice.kind === "kimi" && <p>{t("handoff.kimiPrompt")}</p>}
             <div className="modal-actions">
-              {canArm && !armed && <button type="button" disabled={disabled || choice.quota !== "available"} onClick={() => void reserve(choice, name)}>{t("handoff.arm")}</button>}
-              {!automationRuleId && <button type="button" className="primary" disabled={disabled || working} onClick={() => void launch(choice)}>
+              {canArm && !armed && <button type="button" aria-describedby={quotaId} disabled={disabled || choice.quota !== "available"} onClick={() => void reserve(choice, name)}>{t("handoff.arm")}</button>}
+              {!automationRuleId && <button type="button" className="primary" aria-describedby={quotaId} disabled={disabled || working} onClick={() => void launch(choice)}>
                 {t("handoff.launch", { name })}
               </button>}
             </div>

@@ -18,6 +18,8 @@ use zeroize::Zeroizing;
 pub(crate) const FORMAT: &[u8] = b"IYAGI-SECRET-1\0";
 const CONTEXT: &[u8] = b"iyagi:zai-coding-plan-api-key:v1";
 const KIMI_CODE_CONTEXT: &[u8] = b"iyagi:kimi-code-api-key:v1";
+const IROH_ENDPOINT_CONTEXT: &[u8] = b"iyagi:iroh-endpoint-key:v1";
+const AUTOMATION_AI_CONTEXT: &[u8] = b"iyagi:automation-ai-api-key:v1";
 pub(crate) const LIMIT: u64 = 4096;
 static ACCESS: Mutex<()> = Mutex::new(());
 
@@ -37,6 +39,14 @@ impl LocalSecretStore {
 
     pub fn kimi_code(data_dir: &Path) -> Self {
         Self::slot(data_dir, "kimi-code.enc", KIMI_CODE_CONTEXT)
+    }
+
+    pub fn automation_ai(data_dir: &Path) -> Self {
+        Self::slot(data_dir, "automation-ai.enc", AUTOMATION_AI_CONTEXT)
+    }
+
+    pub fn iroh_endpoint(data_dir: &Path) -> Self {
+        Self::slot(data_dir, "iroh-endpoint.enc", IROH_ENDPOINT_CONTEXT)
     }
 
     fn slot(data_dir: &Path, file_name: &'static str, context: &'static [u8]) -> Self {
@@ -133,7 +143,13 @@ impl LocalSecretStore {
 }
 
 /// master.key로 암호화하는 저장소 파일(단일 키, 키 풀).
-const MASTER_KEY_USERS: [&str; 3] = ["zai.enc", "keys.enc", "kimi-code.enc"];
+const MASTER_KEY_USERS: [&str; 5] = [
+    "zai.enc",
+    "keys.enc",
+    "kimi-code.enc",
+    "iroh-endpoint.enc",
+    "automation-ai.enc",
+];
 
 /// 더는 쓰지 않는 슬롯. 0.1.8의 Kimi Open Platform(종량제) 키가 여기 남는다.
 const RETIRED_SLOTS: [&str; 1] = ["kimi-open-platform.enc"];

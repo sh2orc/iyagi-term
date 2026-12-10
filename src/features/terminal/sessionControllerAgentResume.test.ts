@@ -493,6 +493,36 @@ describe("이어서 열기 시작 줄(수동 경로)", () => {
     } finally { controller.dispose(); }
   });
 
+  it("모두 이어서 열기: 끝난 대화를 같은 시작 줄로 차례로 띄우고, 같은 대화를 가리키는 pane은 한 번만", async () => {
+    const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const launches = holdLaunches(client);
+    seedWorkspace(
+      savedPane({ sessionId: null, workloadId: null, phase: "exited", resume: info() }),
+      savedPane({ leafId: "leaf-2", viewId: "view-2", sessionId: null, workloadId: null, phase: "exited", resume: second() }),
+      savedPane({ leafId: "leaf-3", viewId: "view-3", sessionId: null, workloadId: null, phase: "exited", resume: info() }),
+    );
+    const controller = new SessionController({ client, registry: registry(), platform: "darwin" });
+    try {
+      controller.resumeAllAwaitingAgents();
+      await vi.waitFor(() => expect(launches).toHaveLength(1));
+      expect(commandLine(launches[0])).toContain("agent-session-0001");
+      // 둘째 대화는 시작 간격(1.5초) 동안 줄에서 기다린다 — 그 pane에 대기 이유가 뜬다.
+      expect(controller.isStartPending("leaf-2")).toBe(true);
+      expect(useWorkbenchStore.getState().panes["leaf-2"]).toMatchObject({ phase: "exited", pendingStart: "turn" });
+      // 첫 pane과 같은 대화를 가리키는 pane은 줄에 서지 않고 버튼으로 남는다.
+      expect(controller.isStartPending("leaf-3")).toBe(false);
+      expect(useWorkbenchStore.getState().panes["leaf-3"].phase).toBe("exited");
+
+      controller.startPendingNow("leaf-2");
+      await vi.waitFor(() => expect(launches).toHaveLength(2));
+      expect(commandLine(launches[1])).toContain("agent-session-0002");
+      // 다시 눌러도 이미 띄우는 대화를 또 띄우지 않는다.
+      controller.resumeAllAwaitingAgents();
+      await new Promise((done) => setTimeout(done, 0));
+      expect(launches).toHaveLength(2);
+    } finally { controller.dispose(); }
+  });
+
   it("세션 목록(새 pane): 줄에서 기다리게 되면 실행을 기다리지 않고 곧바로 돌아온다 — 새 pane은 시작 중 + 대기 표시", async () => {
     vi.useFakeTimers();
     const probe = launchProbe();
@@ -1302,7 +1332,7 @@ describe("대기열 터미널 연결에서 종료된 에이전트 복구", () =>
       workloads: [
         { ...workload(), workload_id: "w-a", session_id: "s-w-a" },
         { ...workload(), workload_id: "w-b", session_id: "s-w-b" },
-        { ...workload(), workload_id: "w-plain", session_id: "s-w-plain" },
+        { ...workload(), workload_id: "w-plain", session_id: "s-w-plain", title: "Plain terminal" },
       ],
     });
     vi.useFakeTimers();
@@ -1312,7 +1342,12 @@ describe("대기열 터미널 연결에서 종료된 에이전트 복구", () =>
       // 시작 줄: 첫 대화는 곧바로, 둘째는 1.5초 간격 뒤에 뜬다 — 일괄 재개는 그사이
       // 기다리지 않고 자리(대기 표시)만 잡아 둔 채 결과를 알린다.
       expect(probe.launches).toHaveLength(1);
-      expect(useWorkbenchStore.getState().toast).toBe(t("queue.resumeAll.partial", { n: 2, failed: 1 }));
+      expect(useWorkbenchStore.getState().toast).toBe(t("queue.resumeAll.partialWithNames", {
+        n: 2,
+        failed: 1,
+        names: "Plain terminal",
+        extra: "",
+      }));
       await vi.advanceTimersByTimeAsync(1600);
       // 기록 없는 터미널은 새 셸로 잇지 않는다 — 대화 둘만 실행한다.
       expect(probe.launches).toHaveLength(2);

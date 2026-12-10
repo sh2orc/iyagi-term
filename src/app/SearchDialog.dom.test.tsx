@@ -13,16 +13,19 @@ let root: Root;
 let input: HTMLInputElement;
 const searchJournals = vi.fn<SessionController["searchJournals"]>();
 const searchFocused = vi.fn<SessionController["searchFocused"]>();
+const searchMatchRect = vi.fn<SessionController["searchMatchRect"]>();
+const clearSearchHighlights = vi.fn<SessionController["clearSearchHighlights"]>();
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   searchJournals.mockResolvedValue({ matches: [], truncated: false, sessions_scanned: 0 });
+  searchMatchRect.mockReturnValue(null);
   useWorkbenchStore.getState().openModal({ kind: "search" });
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
   act(() => root.render(
-    <ControllerContext.Provider value={{ searchJournals, searchFocused } as unknown as SessionController}>
+    <ControllerContext.Provider value={{ searchJournals, searchFocused, searchMatchRect, clearSearchHighlights } as unknown as SessionController}>
       <ModalHost platform="darwin" />
     </ControllerContext.Provider>,
   ));
@@ -36,6 +39,8 @@ afterEach(() => {
   useWorkbenchStore.getState().closeModal();
   searchJournals.mockReset();
   searchFocused.mockReset();
+  searchMatchRect.mockReset();
+  clearSearchHighlights.mockReset();
   vi.unstubAllGlobals();
 });
 
@@ -90,7 +95,7 @@ describe("터미널 기록 검색", () => {
     edit("build");
     enter();
     scope("scrollback");
-    searchFocused.mockReturnValue(true);
+    searchFocused.mockReturnValue({ found: true, index: null, count: null });
     enter();
     await act(async () => old.resolve(result("previous search")));
     expect(host.querySelector('[role="status"]')?.textContent).toBe(t("search.found"));
@@ -130,5 +135,101 @@ describe("터미널 기록 검색", () => {
     await act(async () => retry.resolve(result("build passed")));
     expect(host.querySelector(".search-journal-results")?.textContent).toContain("build passed");
     expect(searchJournals.mock.calls).toEqual([["build"], ["build"]]);
+  });
+});
+
+describe("스크롤백 검색 위치", () => {
+  it("지금 일치가 대화상자 밑에 깔리면 화면 반대쪽(위↔아래)으로 비켜 서고, 가리지 않으면 그대로 둔다", () => {
+    scope("scrollback");
+    edit("alpha");
+    const dialog = host.querySelector<HTMLElement>(".search-dialog")!;
+    let box = { left: 300, top: 80, right: 700, bottom: 350 };
+    vi.spyOn(dialog.closest<HTMLElement>(".modal")!, "getBoundingClientRect").mockImplementation(() =>
+      ({ ...box, x: box.left, y: box.top, width: box.right - box.left, height: box.bottom - box.top }) as DOMRect);
+    const below = () => dialog.classList.contains("below");
+    searchFocused.mockReturnValue({ found: true, index: 1, count: 2 });
+    // 대화상자 옆의 일치는 보인다 — 그대로.
+    searchMatchRect.mockReturnValue({ left: 10, top: 170, right: 90, bottom: 190 });
+    enter();
+    expect(below()).toBe(false);
+    // 밑에 깔린 일치 — 아래로 비켜 선다.
+    searchMatchRect.mockReturnValue({ left: 390, top: 170, right: 470, bottom: 190 });
+    enter();
+    expect(below()).toBe(true);
+    // 아래 자리에서 다음 일치를 덮으면 다시 위로.
+    box = { left: 300, top: 390, right: 700, bottom: 650 };
+    searchMatchRect.mockReturnValue({ left: 390, top: 590, right: 470, bottom: 610 });
+    enter();
+    expect(below()).toBe(false);
+    // 찾지 못했으면 일치 자리를 묻지 않고, 화면 밖 일치(null)는 자리를 바꾸지 않는다.
+    searchMatchRect.mockClear();
+    searchFocused.mockReturnValue({ found: false, index: null, count: null });
+    enter();
+    expect(searchMatchRect).not.toHaveBeenCalled();
+    searchFocused.mockReturnValue({ found: true, index: 2, count: 2 });
+    searchMatchRect.mockReturnValue(null);
+    enter();
+    expect(below()).toBe(false);
+  });
+
+  it("몇 개 중 몇 번째인지 알리고, 검색어·범위를 바꾸거나 닫으면 남긴 강조를 지운다", () => {
+    scope("scrollback");
+    clearSearchHighlights.mockClear();
+    edit("alpha");
+    expect(clearSearchHighlights).toHaveBeenCalledTimes(1);
+    searchFocused.mockReturnValue({ found: true, index: 3, count: 6 });
+    enter();
+    expect(searchFocused).toHaveBeenLastCalledWith("alpha", "next", { caseSensitive: false, regex: false });
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(t("search.position", { index: 3, count: 6 }));
+    // 위치를 모르면(강조 상한 초과) 예전 문구, 없으면 없다고 한다.
+    searchFocused.mockReturnValue({ found: true, index: null, count: 1000 });
+    enter();
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(t("search.found"));
+    searchFocused.mockReturnValue({ found: false, index: null, count: null });
+    enter();
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(t("search.none"));
+
+    scope("journal");
+    expect(clearSearchHighlights).toHaveBeenCalledTimes(2);
+    act(() => useWorkbenchStore.getState().closeModal());
+    expect(clearSearchHighlights).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("찾기 옵션(대소문자 구분·정규식)", () => {
+  const option = (index: 0 | 1) => host.querySelectorAll<HTMLInputElement>('[role="group"] input[type="checkbox"]')[index];
+
+  it("스크롤백에서만 보이고, 켜면 강조를 지운 뒤 그 옵션으로 찾으며, 다시 열어도 기억한다", () => {
+    expect(host.querySelector('[role="group"]')).toBeNull();
+    scope("scrollback");
+    expect(host.querySelector('[role="group"]')?.textContent).toBe(t("search.option.caseSensitive") + t("search.option.regex"));
+    edit("Error");
+    clearSearchHighlights.mockClear();
+    act(() => option(0).click());
+    expect(clearSearchHighlights).toHaveBeenCalledTimes(1);
+    searchFocused.mockReturnValue({ found: true, index: 1, count: 2 });
+    enter();
+    expect(searchFocused).toHaveBeenLastCalledWith("Error", "next", { caseSensitive: true, regex: false });
+
+    act(() => useWorkbenchStore.getState().closeModal());
+    act(() => useWorkbenchStore.getState().openModal({ kind: "search" }));
+    input = host.querySelector<HTMLInputElement>(".search-dialog .palette-input")!;
+    expect(option(0).checked).toBe(true);
+    act(() => option(0).click());
+    expect(option(0).checked).toBe(false);
+  });
+
+  it("잘못된 정규식은 찾지 못했다고 하지 않고 식이 틀렸다고 알리며, 검색어를 고치면 그 표시를 지운다", () => {
+    scope("scrollback");
+    act(() => option(1).click());
+    edit("fail(");
+    searchFocused.mockReturnValue({ found: false, index: null, count: null, invalidPattern: true });
+    enter();
+    expect(searchFocused).toHaveBeenLastCalledWith("fail(", "next", { caseSensitive: false, regex: true });
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(t("search.invalidRegex"));
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    edit("fail(ed)?");
+    expect(input.hasAttribute("aria-invalid")).toBe(false);
+    act(() => option(1).click());
   });
 });

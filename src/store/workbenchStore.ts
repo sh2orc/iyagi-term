@@ -59,6 +59,7 @@ import type { PanePhase } from "../features/monitor/statusStrings";
 import { parseU64 } from "../features/monitor/format";
 import { decodeResumeInfo, type AgentResumeInfo } from "../features/agentSessions/types";
 import type { SettingsGroupId } from "../features/settings/schema";
+import type { CliKind } from "../features/profiles/types";
 import { isFinishedWorkload } from "./workloadState";
 
 export interface PaneExitInfo {
@@ -72,6 +73,11 @@ export interface PaneExitInfo {
 export interface PaneMeta {
   leafId: string;
   viewId: string;
+  /** Absent means the local daemon (workspace v1/v2 compatibility). */
+  hostId?: string;
+  ownerViewId?: string | null;
+  ownerLabel?: string | null;
+  homeDir?: string | null;
   sessionId: string | null;
   workloadId: string | null;
   title: string;
@@ -274,6 +280,7 @@ export interface WorkbenchState {
    */
   guardPolicyDefault: GuardPolicy | null;
   queueDrawerOpen: boolean;
+  pendingQuickstarts: readonly CliKind[];
   graphDrawerOpen: boolean;
   modal: ModalState | null;
   /** Non-modal task composer alongside the terminal group. */
@@ -325,7 +332,7 @@ export interface WorkbenchState {
   applySplit(
     tabId: string,
     focusedLeafId: string,
-    newPane: { leafId: string; viewId: string; sessionId: string | null; title: string; cwd: string | null },
+    newPane: { leafId: string; viewId: string; hostId?: string; sessionId: string | null; title: string; cwd: string | null },
     splitId: string,
     axis: "row" | "column",
   ): boolean;
@@ -372,6 +379,7 @@ export interface WorkbenchState {
     pane: {
       leafId: string;
       viewId: string;
+      hostId?: string;
       sessionId: string;
       workloadId: string | null;
       title: string;
@@ -398,7 +406,7 @@ export interface WorkbenchState {
   /** 터미널이 보고한 동적 제목(OSC 0/2) — pane 헤더와 관리 작업 목록이 함께 따른다. */
   paneTerminalTitle(leafId: string, title: string): void;
   /** 끝난 작업을 새 작업이 이어받았다(복구·재실행) — 최근 종료 목록에서 뺀다. */
-  markWorkloadRecovered(fromWorkloadId: string, toWorkloadId: string): void;
+  markWorkloadRecovered(fromWorkloadId: string, toWorkloadId: string, hostId?: string): void;
   /** OSC 7로 갱신된 실제 cwd(헤더·분할 상속이 참값을 쓴다 — W1-4). */
   paneCwd(leafId: string, cwd: string): void;
   /** cwd가 속한 git 최상위 경로(없으면 null). 같은 값이면 상태를 바꾸지 않는다. */
@@ -475,6 +483,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   guardPolicy: null,
   guardPolicyDefault: null,
   queueDrawerOpen: false,
+  pendingQuickstarts: [],
   graphDrawerOpen: false,
   modal: null,
   missionCreate: null,
@@ -650,7 +659,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const nextRoot = split(
       root,
       focusedLeafId,
-      { id: newPane.leafId, view_id: newPane.viewId, session_id: newPane.sessionId },
+      { id: newPane.leafId, view_id: newPane.viewId, session_id: newPane.sessionId, host_id: newPane.hostId },
       { splitId, axis },
     );
     if (!nextRoot) return false;
@@ -664,6 +673,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         [newPane.leafId]: {
           leafId: newPane.leafId,
           viewId: newPane.viewId,
+          hostId: newPane.hostId ?? "local",
           sessionId: newPane.sessionId,
           workloadId: null,
           title: newPane.title,
@@ -754,7 +764,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const next = split(
         target.root,
         anchor,
-        { id: leaf.id, view_id: leaf.view_id, session_id: leaf.session_id },
+        { id: leaf.id, view_id: leaf.view_id, session_id: leaf.session_id, host_id: leaf.host_id },
         { splitId, axis: "row" },
       );
       if (!next) return false;
@@ -902,7 +912,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   placeNewPane: (placement, pane, ids) => {
     const s = get();
     if (s.panes[pane.leafId] || terminalTabOf(s.tabs, pane.leafId)) return null;
-    const leaf: SplitNode = { kind: "leaf", id: pane.leafId, view_id: pane.viewId, session_id: pane.sessionId };
+    const leaf: SplitNode = { kind: "leaf", id: pane.leafId, view_id: pane.viewId, session_id: pane.sessionId, ...(pane.hostId && pane.hostId !== "local" ? { host_id: pane.hostId } : {}) };
     let tabs: TabState[];
     let tabId: string;
     if (placement.kind === "new-tab") {
@@ -939,6 +949,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         [pane.leafId]: {
           leafId: pane.leafId,
           viewId: pane.viewId,
+          hostId: pane.hostId ?? "local",
           sessionId: pane.sessionId,
           workloadId: pane.workloadId,
           title: pane.title,
@@ -1084,7 +1095,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         pane.workloadId ??
         (pane.sessionId === null ? null : s.workloadBySession.get(pane.sessionId)?.workload_id ?? null);
       const workloadMemory =
-        workloadId === null ? s.workloadMemory : rememberWorkloadTitle(s.workloadMemory, workloadId, title);
+        workloadId === null ? s.workloadMemory : rememberWorkloadTitle(s.workloadMemory, workloadId, title, pane.hostId);
       // attach 재생은 같은 OSC를 다시 보낸다 — 같은 값이면 구독자를 깨우지 않는다.
       const paneChanged = pane.title !== title || pane.terminalTitle !== title;
       if (!paneChanged && workloadMemory === s.workloadMemory) return s;
@@ -1094,9 +1105,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       };
     }),
 
-  markWorkloadRecovered: (fromWorkloadId, toWorkloadId) =>
+  markWorkloadRecovered: (fromWorkloadId, toWorkloadId, hostId) =>
     set((s) => {
-      const workloadMemory = rememberWorkloadRecovery(s.workloadMemory, fromWorkloadId, toWorkloadId);
+      const workloadMemory = rememberWorkloadRecovery(s.workloadMemory, fromWorkloadId, toWorkloadId, hostId);
       return workloadMemory === s.workloadMemory ? s : { workloadMemory };
     }),
 
@@ -1265,8 +1276,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   toggleBroadcastInput: (on) => set((s) => ({ broadcastInput: on ?? !s.broadcastInput })),
 }));
 
-/** 잠깐 보이는 안내 토스트의 기본 표시 시간(컨트롤러 토스트와 같다). */
+/** 잠깐 보이는 안내 토스트의 기본(가장 짧은) 표시 시간(컨트롤러 토스트와 같다). */
 export const FLASH_TOAST_MS = 4000;
+
+/**
+ * 토스트 표시 시간 — 긴 안내는 글자당 0.1초(10초까지). 예전에는 65자 안내("재생이 끝난 뒤 다시 입력해 주세요"
+ * 등)도 4초 만에 사라져 끝까지 읽기 어려웠다.
+ */
+export function toastDurationMs(message: string): number {
+  return Math.min(10_000, Math.max(FLASH_TOAST_MS, message.length * 100));
+}
 let flashToastTimer: ReturnType<typeof setTimeout> | null = null;
 
 /** 스스로 사라지는 토스트의 마지막 주인(flashToast·세션 제어기 toast가 같이 쓴다). */
@@ -1286,6 +1305,12 @@ export function showOwnedToast(message: string): object {
  */
 export function clearOwnedToast(token: object, message: string): void {
   if (timedToastOwner !== token) return;
+  // 포인터를 올려 읽는 중이면 떠날 때 지운다.
+  const hovered = typeof document === "undefined" ? null : document.querySelector(".toast:hover");
+  if (hovered) {
+    hovered.addEventListener("mouseleave", () => clearOwnedToast(token, message), { once: true });
+    return;
+  }
   timedToastOwner = null;
   if (useWorkbenchStore.getState().toast === message) useWorkbenchStore.getState().setToast(null);
 }
@@ -1294,7 +1319,7 @@ export function clearOwnedToast(token: object, message: string): void {
  * 잠깐 보이는 안내 토스트(탭 닫기 안내·결정 필요 낭독 등). 시간이 지나도 그사이 다른 토스트가
  * 떴으면 지우지 않는다 — 더 중요한 안내(탭 상한 등)나 세션 제어기 토스트를 덮거나 지우지 않게.
  */
-export function flashToast(message: string, durationMs: number = FLASH_TOAST_MS): void {
+export function flashToast(message: string, durationMs: number = toastDurationMs(message)): void {
   const token = showOwnedToast(message);
   if (flashToastTimer !== null) clearTimeout(flashToastTimer);
   flashToastTimer = setTimeout(() => {

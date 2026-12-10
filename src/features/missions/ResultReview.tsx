@@ -25,6 +25,7 @@ import type { Task } from "../../generated/Task";
 import type { Verification } from "../../generated/Verification";
 import { useI18n } from "../../i18n";
 import { useMissionStore, type MissionStoreState } from "./store";
+import { useMissionUiStore } from "./uiStore";
 import {
   selectCandidateFindings,
   selectCandidateVerifications,
@@ -231,11 +232,10 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
   const boundCandidateId = boundCandidateIdRef.current;
   const candidateChanged = boundCandidateId !== null && candidateId !== null && boundCandidateId !== candidateId;
 
-  // 사용자 확인 체크 — 후보가 바뀌면 전부 풀린다.
-  const [acks, setAcks] = useState<AckState>(NO_ACKS);
-  useEffect(() => {
-    setAcks(NO_ACKS);
-  }, [candidateId]);
+  // 사용자 확인 체크 — 후보가 바뀌면 전부 풀린다. 화면 밖(ui store)에 두어 팀 작업 ↔ 결과·앱 탭을 오가도
+  // 남는다 — 예전에는 결과 화면이 다시 그려질 때마다 모두 풀려 확인을 처음부터 다시 눌러야 했다.
+  const storedAcks = useMissionUiStore((s) => s.perMission[mission.id]?.resultAcks ?? null);
+  const acks: AckState = storedAcks !== null && storedAcks.candidateId === candidateId ? storedAcks : NO_ACKS;
   const acknowledgements = useMemo(() => acknowledgementsFor(acks, runs), [acks, runs]);
   const checklist = useMemo(
     () =>
@@ -556,11 +556,18 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
   const hasConfirmations = humanChecks.length > 0 || observed.length > 0 || uncertain.length > 0;
   const openFindings = findings.filter((finding) => finding.resolution === "open");
   const confirmDisabled = accepted || busy;
-  const toggle = (field: "verificationIds" | "humanRequirementIds" | "runKeys", id: string, checked: boolean) =>
-    setAcks((current) => ({
-      ...current,
-      [field]: checked ? [...current[field].filter((item) => item !== id), id] : current[field].filter((item) => item !== id),
-    }));
+  const toggle = (field: "verificationIds" | "humanRequirementIds" | "runKeys", id: string, checked: boolean) => {
+    if (candidateId === null) return;
+    const ui = useMissionUiStore.getState();
+    const stored = ui.getUi(mission.id).resultAcks;
+    const current = stored !== null && stored.candidateId === candidateId ? stored : { ...NO_ACKS, candidateId };
+    ui.patchUi(mission.id, {
+      resultAcks: {
+        ...current,
+        [field]: checked ? [...current[field].filter((item) => item !== id), id] : current[field].filter((item) => item !== id),
+      },
+    });
+  };
   const showImport = () => {
     importRef.current?.scrollIntoView?.({ block: "start" });
   };

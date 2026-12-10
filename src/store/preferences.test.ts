@@ -55,6 +55,8 @@ describe("sanitizePreferences", () => {
         imeToggle: "on",
         scrollbackLines: 5000,
         osc52Write: true,
+        copyOnSelect: true,
+        optionAsMeta: true,
         gpuRenderer: false,
         tabSwitchEffect: false,
         interventionTextBadge: false,
@@ -83,6 +85,8 @@ describe("sanitizePreferences", () => {
       imeToggle: "on",
       scrollbackLines: 5000,
       osc52Write: true,
+      copyOnSelect: true,
+      optionAsMeta: true,
       gpuRenderer: false,
       tabSwitchEffect: false,
       interventionTextBadge: false,
@@ -106,7 +110,7 @@ describe("sanitizePreferences", () => {
   });
 
   it("drops unknown themes, bad types and out-of-range sizes", () => {
-    expect(sanitizePreferences({ theme: "solarized", baseFontSize: "big", terminateOnClose: 1 })).toEqual(
+    expect(sanitizePreferences({ theme: "solarized", baseFontSize: "big", terminateOnClose: 1, optionAsMeta: "yes" })).toEqual(
       DEFAULT_PREFERENCES,
     );
     expect(sanitizePreferences({ baseFontSize: 999 }).baseFontSize).toBe(MAX_BASE_FONT_SIZE);
@@ -219,6 +223,8 @@ describe("preferences store", () => {
     usePreferences.getState().setImeToggle("on");
     usePreferences.getState().setScrollbackLines(4096);
     usePreferences.getState().setOsc52Write(true);
+    usePreferences.getState().setCopyOnSelect(true);
+    usePreferences.getState().setOptionAsMeta(true);
     usePreferences.getState().setInterventionTextBadge(true);
     usePreferences.getState().setCliAutonomy("claude", false);
     usePreferences.getState().setCliAutonomy("codex", false);
@@ -260,6 +266,8 @@ describe("preferences store", () => {
       imeToggle: "on",
       scrollbackLines: 4096,
       osc52Write: true,
+      copyOnSelect: true,
+      optionAsMeta: true,
       gpuRenderer: true,
       tabSwitchEffect: true,
       interventionTextBadge: true,

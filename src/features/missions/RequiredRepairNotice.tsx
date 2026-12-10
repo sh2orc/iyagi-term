@@ -17,7 +17,10 @@ export function requiredRepairOwner(s: Pick<MissionStoreState, "tasks" | "runs">
 export function RequiredRepairNotice({ mission, task }: { mission: Mission; task: Task }): JSX.Element | null {
   const { t } = useI18n();
   const repair = useMissionStore(s => {
-    if (task.failure_repair_run_ids?.length) return task;
+    // 원래 할 일이 모두 대체됐으면(계획 채택) 지난 기록이다 — 데몬도 같은 기준이다(failure_repair.rs).
+    if (task.failure_repair_run_ids?.length) {
+      return task.failure_repair_run_ids.some(id => s.tasks[s.runs[id]?.task_id ?? ""]?.state !== "superseded") ? task : null;
+    }
     return requiredRepairOwner(s, task);
   });
   if (!repair || repair.kind !== "plan" || repair.role !== "lead"

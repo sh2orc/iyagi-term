@@ -259,6 +259,14 @@ pub fn process_exists(pid: u32) -> bool {
     with_refreshed(pid, ProcessRefreshKind::nothing(), |_| Some(())).is_some()
 }
 
+/// The process exists and can run: not a zombie or exiting and not stopped
+/// (SIGSTOP, Ctrl-Z) — [`process_exists`] is true for those. Asks the OS each
+/// time (sysinfo keeps the state it first saw on macOS); Windows only knows
+/// whether the process exists.
+pub fn process_runs(pid: u32) -> bool {
+    crate::native_proc::runs(pid).unwrap_or_else(|| process_exists(pid))
+}
+
 /// 한 pid의 현재 작업 디렉터리. 권한이 없거나 프로세스가 사라졌으면 `None`.
 pub fn process_cwd(pid: u32) -> Option<String> {
     with_refreshed(
@@ -332,6 +340,35 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::process::Command;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_or_dead_child_does_not_run() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        assert!(process_runs(pid));
+        let signal = |sig: &str| {
+            let status = Command::new("kill").args([sig, &pid.to_string()]).status();
+            assert!(status.unwrap().success());
+        };
+        signal("-STOP");
+        assert!(process_exists(pid));
+        assert!(!process_runs(pid), "stopped (Ctrl-Z, SIGSTOP)");
+        signal("-CONT");
+        assert!(process_runs(pid));
+        // 거두기 전의 끝난 자식(좀비).
+        signal("-KILL");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while process_runs(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the zombie still runs"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.wait().unwrap();
+        assert!(!process_exists(pid));
+    }
 
     #[test]
     fn cyclic_process_inventory_is_bounded_and_keeps_other_descendants() {

@@ -17,6 +17,7 @@ import {
   ruleFormError,
   specFromForm,
   terminalLabels,
+  withAgentGuard,
   type AutomationFormState,
   type LiveTerminal,
 } from "./automationForm";
@@ -407,5 +408,34 @@ describe("terminalLabels", () => {
       s3: "api · claude #2",
       s4: "web · claude",
     });
+  });
+});
+
+describe("withAgentGuard — 맨 셸에 보내지 않게", () => {
+  const live = [
+    { leafId: "a", sessionId: "sess-a", tabId: "t", tabName: "api", title: "claude", agent: "claude", cwd: null },
+    { leafId: "b", sessionId: "sess-b", tabId: "t", tabName: "api", title: "zsh", agent: null, cwd: null },
+  ] satisfies LiveTerminal[];
+  const shellForm = (): AutomationFormState => defaultForm(live[1], NOW);
+
+  it("새 규칙에 AI CLI 터미널을 더하거나 모든 터미널로 바꾸면 'AI CLI가 돌 때만'으로 둔다", () => {
+    const before = shellForm();
+    expect(before.agentMode).toBe("any");
+    expect(withAgentGuard(before, { ...before, sessionIds: ["sess-b", "sess-a"] }, live).agentMode).toBe("anyAi");
+    expect(withAgentGuard(before, { ...before, targetKind: "all" }, live).agentMode).toBe("anyAi");
+  });
+
+  it("맨 셸만 고르거나, 이미 고른 값·고치는 규칙·이미 있던 대상은 그대로 둔다", () => {
+    const before = shellForm();
+    const noAi = { ...before, sessionIds: [], targetKind: "sessions" as const };
+    expect(withAgentGuard(noAi, { ...noAi, sessionIds: ["sess-b"] }, live).agentMode).toBe("any");
+    expect(withAgentGuard(before, { ...before, sessionIds: ["sess-b", "sess-a"], agentMode: "only", agents: ["codex"] }, live).agentMode).toBe("only");
+    const editing = { ...before, editingRuleId: "r-1" };
+    expect(withAgentGuard(editing, { ...editing, sessionIds: ["sess-b", "sess-a"] }, live).agentMode).toBe("any");
+    // 사람이 AI CLI 터미널을 둔 채 "가리지 않음"으로 바꿨다면 다른 대상을 빼도 되돌리지 않는다.
+    const chosen = { ...before, sessionIds: ["sess-a", "sess-b"] };
+    expect(withAgentGuard(chosen, { ...chosen, sessionIds: ["sess-a"] }, live).agentMode).toBe("any");
+    const all = { ...before, targetKind: "all" as const };
+    expect(withAgentGuard(all, { ...all, name: "x" }, live).agentMode).toBe("any");
   });
 });

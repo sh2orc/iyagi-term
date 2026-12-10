@@ -1,0 +1,12 @@
+/* File-change approval diff lines. The +/- marks stay in the text, so colour is not the only cue. */
+.mission-file-approval .diff-add {
+  color: var(--ok);
+}
+
+.mission-file-approval .diff-del {
+  color: var(--danger);
+}
+
+.mission-file-approval .diff-hunk {
+  color: var(--fg-muted);
+}

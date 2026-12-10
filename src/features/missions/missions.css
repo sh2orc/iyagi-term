@@ -1211,6 +1211,9 @@
 
 .mission-settings > .mission-guide { margin: 0; padding: 14px 18px; border-radius: 10px; }
 
+/* 비활성 단추(동의 전 Z.ai 팀 만들기, 확인 전 저장소 확인 등)가 활성과 똑같아 눌러도 반응 없는 것처럼 보였다. */
+.mission-settings button:disabled { opacity: 0.55; cursor: not-allowed; }
+
 /* 저장 버튼은 카드 아래쪽에 있다 — 결과 문구는 스크롤을 따라와야 눈에 든다. */
 .mission-settings-status {
   position: sticky;

@@ -33,6 +33,21 @@ enum Command {
         #[arg(long, default_value = "claude")]
         agent: String,
     },
+    /// Manage this host's iroh remote access through local daemon RPC.
+    Remote {
+        #[command(subcommand)]
+        command: RemoteCommand,
+    },
+    /// Install, remove, or inspect local Claude/Codex hooks.
+    Integrations {
+        #[command(subcommand)]
+        command: IntegrationCommand,
+    },
+    /// Install the headless Linux systemd user unit.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
     /// Capture Claude Code subscription rate-limit fields for iyagi's
     /// local usage display, then preserve the user's original status line.
     ClaudeUsage,
@@ -61,6 +76,45 @@ enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum RemoteCommand {
+    Enable {
+        #[arg(long)]
+        listen: Option<String>,
+    },
+    Disable,
+    Status,
+    Pair {
+        #[arg(long)]
+        name: Option<String>,
+    },
+    Devices,
+    Revoke {
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum IntegrationCommand {
+    Install {
+        #[arg(value_parser = ["claude-hooks", "codex-hooks"])]
+        target: String,
+    },
+    Remove {
+        #[arg(value_parser = ["claude-hooks", "codex-hooks"])]
+        target: String,
+    },
+    Status {
+        #[arg(value_parser = ["claude-hooks", "codex-hooks"])]
+        target: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceCommand {
+    Install,
+}
+
 /// `--version`에 빌드 id(`ipc::build_version`)를 그대로 싣는다. 앱은 연결된
 /// 데몬의 hello `daemon_version`을 자기 빌드 id뿐 아니라 디스크의 데몬
 /// 바이너리가 보고하는 이 값과도 비교해, 다시 빌드했지만 옛 프로세스가 아직
@@ -68,6 +122,92 @@ enum Command {
 /// 개발 함정).
 fn cli_version() -> &'static str {
     Box::leak(iyagi_termd_lib::ipc::build_version().into_boxed_str())
+}
+
+fn run_remote(data_dir: &std::path::Path, command: RemoteCommand) -> i32 {
+    use term_contracts::rpc::methods;
+
+    let (method, params) = match command {
+        RemoteCommand::Enable { listen } => (
+            methods::REMOTE_ENABLE,
+            listen
+                .map(|listen| serde_json::json!({ "listen": listen }))
+                .unwrap_or_else(|| serde_json::json!({})),
+        ),
+        RemoteCommand::Disable => (methods::REMOTE_DISABLE, serde_json::json!({})),
+        RemoteCommand::Status => (methods::REMOTE_STATUS, serde_json::json!({})),
+        RemoteCommand::Pair { name } => (
+            methods::REMOTE_PAIR_BEGIN,
+            name.map(|name| serde_json::json!({ "device_name": name }))
+                .unwrap_or_else(|| serde_json::json!({})),
+        ),
+        RemoteCommand::Devices => (methods::REMOTE_DEVICES, serde_json::json!({})),
+        RemoteCommand::Revoke { id } => (
+            methods::REMOTE_REVOKE,
+            serde_json::json!({ "device_id": id }),
+        ),
+    };
+    match iyagi_termd_lib::hook::send_rpc(data_dir, method, params) {
+        Ok(reply) => {
+            if let Some(error) = reply.get("error") {
+                eprintln!("daemon rejected: {error}");
+                return 1;
+            }
+            let result = reply
+                .get("result")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            match serde_json::to_string_pretty(&result) {
+                Ok(text) => {
+                    println!("{text}");
+                    0
+                }
+                Err(error) => {
+                    eprintln!("response encode: {error}");
+                    1
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
+}
+
+fn print_cli_json<T: serde::Serialize>(result: Result<T, String>) -> i32 {
+    match result {
+        Ok(value) => match serde_json::to_string_pretty(&value) {
+            Ok(text) => {
+                println!("{text}");
+                0
+            }
+            Err(error) => {
+                eprintln!("response encode: {error}");
+                1
+            }
+        },
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
+}
+
+fn run_integrations(command: IntegrationCommand) -> i32 {
+    use iyagi_termd_lib::integrations::IntegrationOperation;
+    let (operation, target) = match command {
+        IntegrationCommand::Install { target } => (IntegrationOperation::Install, target),
+        IntegrationCommand::Remove { target } => (IntegrationOperation::Remove, target),
+        IntegrationCommand::Status { target } => (IntegrationOperation::Status, target),
+    };
+    print_cli_json(iyagi_termd_lib::integrations::execute(&target, operation))
+}
+
+fn run_service(command: ServiceCommand) -> i32 {
+    match command {
+        ServiceCommand::Install => print_cli_json(iyagi_termd_lib::service::install()),
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -260,6 +400,9 @@ fn main() {
                 }
             }
             Command::Hook { agent } => iyagi_termd_lib::hook::run(&data_dir, &agent),
+            Command::Remote { command } => run_remote(&data_dir, command),
+            Command::Integrations { command } => run_integrations(command),
+            Command::Service { command } => run_service(command),
             Command::ClaudeUsage => iyagi_termd_lib::claude_usage::run(&data_dir),
             Command::Connection { command } => {
                 iyagi_termd_lib::connections::run_cli(&data_dir, command)
@@ -321,5 +464,56 @@ mod tests {
             .count();
         assert_eq!(logs, LOG_FILES_KEPT);
         assert!(dir.path().join("unrelated.txt").exists());
+    }
+
+    #[test]
+    fn remote_management_commands_parse() {
+        for args in [
+            vec!["iyagi-termd", "remote", "status"],
+            vec!["iyagi-termd", "remote", "disable"],
+            vec!["iyagi-termd", "remote", "devices"],
+            vec![
+                "iyagi-termd",
+                "remote",
+                "enable",
+                "--listen",
+                "127.0.0.1:47391",
+            ],
+            vec!["iyagi-termd", "remote", "pair", "--name", "phone"],
+            vec!["iyagi-termd", "remote", "revoke", "endpoint-id"],
+        ] {
+            Cli::try_parse_from(args).expect("remote command parses");
+        }
+        let cli = Cli::try_parse_from([
+            "iyagi-termd",
+            "remote",
+            "enable",
+            "--listen",
+            "127.0.0.1:47391",
+        ])
+        .expect("enable command");
+        let Some(Command::Remote {
+            command: RemoteCommand::Enable { listen },
+        }) = cli.command
+        else {
+            panic!("expected remote enable");
+        };
+        assert_eq!(listen.as_deref(), Some("127.0.0.1:47391"));
+    }
+
+    #[test]
+    fn integration_and_service_commands_parse() {
+        for args in [
+            vec!["iyagi-termd", "integrations", "status", "claude-hooks"],
+            vec!["iyagi-termd", "integrations", "install", "codex-hooks"],
+            vec!["iyagi-termd", "integrations", "remove", "claude-hooks"],
+            vec!["iyagi-termd", "service", "install"],
+        ] {
+            Cli::try_parse_from(args).expect("R1-6 command parses");
+        }
+        assert!(
+            Cli::try_parse_from(["iyagi-termd", "integrations", "status", "unknown-hooks"])
+                .is_err()
+        );
     }
 }

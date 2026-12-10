@@ -245,7 +245,7 @@ describe("MissionCreate 탭 상한에서 start 실패 → 재시도", () => {
       return originalControl(params);
     };
     const onClose = vi.fn();
-    const handle = renderUi(<MissionCreate onClose={onClose} />);
+    let handle = renderUi(<MissionCreate onClose={onClose} />);
 
     await fillAndSubmit(handle, "결제 리팩터링");
     await flushAsync();
@@ -263,8 +263,15 @@ describe("MissionCreate 탭 상한에서 start 실패 → 재시도", () => {
     const retry = handle.container.querySelector("[data-testid='create-retry-start']") as HTMLButtonElement;
     expect(retry.textContent).toBe(t("missions.create.retryStart"));
 
+    // 사이드바를 닫았다가 다시 열어도 새 작업을 만드는 대신 같은 시작 재시도를 이어간다.
+    handle.unmount();
+    handle = renderUi(<MissionCreate onClose={onClose} />);
+    await flushAsync();
+    const restoredRetry = handle.container.querySelector("[data-testid='create-retry-start']") as HTMLButtonElement;
+    expect(restoredRetry.textContent).toBe(t("missions.create.retryStart"));
+
     client.missionControl = originalControl;
-    click(retry);
+    click(restoredRetry);
     await flushAsync();
 
     // 재시도는 새 mission을 만들지 않는다 — 중복 없이 그대로 시작.
@@ -298,6 +305,42 @@ describe("MissionCreate 탭 상한에서 start 실패 → 재시도", () => {
     await flushAsync();
     expect(submit.disabled).toBe(false);
     handle.unmount();
+  });
+});
+
+describe("MissionCreate 작성 초안 복원", () => {
+  it("패널을 닫았다가 다시 열어도 목표·완료 조건·실행 설정을 유지한다", async () => {
+    await configuredClient();
+    let ui = renderUi(<MissionCreate onClose={() => undefined} />);
+    await fillRequired(ui);
+    setValue(query(ui, "create-goal"), "검색 정렬을 개선해 주세요");
+    click(query(ui, "create-run-settings").querySelector("summary")!);
+    setValue(query(ui, "create-parallel"), "2");
+    setValue(query(ui, "create-cost-cap"), "3.25");
+    ui.unmount();
+
+    ui = renderUi(<MissionCreate onClose={() => undefined} />);
+    await flushAsync();
+    expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("검색 정렬을 개선해 주세요");
+    expect(query<HTMLInputElement>(ui, "create-req-0").value).toBe("Required outcome");
+    expect(query<HTMLInputElement>(ui, "create-parallel").value).toBe("2");
+    expect(query<HTMLInputElement>(ui, "create-cost-cap").value).toBe("3.25");
+    ui.unmount();
+  });
+
+  it("생성을 마치고 작업 탭으로 넘긴 초안은 다시 열 때 복원하지 않는다", async () => {
+    const client = await configuredClient();
+    let ui = renderUi(<MissionCreate onClose={() => undefined} />);
+    await fillAndSubmit(ui, "완료한 생성의 초안");
+    expect(client.missions).toHaveLength(1);
+    ui.unmount();
+
+    ui = renderUi(<MissionCreate onClose={() => undefined} />);
+    await flushAsync();
+    expect(query<HTMLTextAreaElement>(ui, "create-goal").value).toBe("");
+    expect(ui.container.querySelector("[data-testid=create-retry-start]")).toBeNull();
+    expect(ui.container.querySelector("[data-testid=create-submit]")).not.toBeNull();
+    ui.unmount();
   });
 });
 
@@ -500,6 +543,8 @@ describe("MissionCreate 팀", () => {
     const reason = query<HTMLElement>(ui, "create-submit-reason");
     expect(reason.textContent).toBe(t("missions.create.submitReason.noTeam"));
     expect(query<HTMLButtonElement>(ui, "create-submit").getAttribute("aria-describedby")).toBe(reason.id);
+    // 이유는 단추와 같은 (하단 고정) 줄 안에 있다 — 예전에는 양식 맨 아래 스크롤 너머에 있었다.
+    expect(reason.parentElement).toBe(query<HTMLButtonElement>(ui, "create-submit").parentElement);
 
     // 빠른 설정이 모델 연결과 네 역할 팀을 저장한 뒤 알린 것처럼.
     const created = await saveTeam(client, "Quick team");

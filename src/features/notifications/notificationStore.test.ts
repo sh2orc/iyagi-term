@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   interventionKindKey,
   maybeDesktopNotify,
+  oldestAwaitingSession,
   selectUnreadCount,
   useNotificationStore,
 } from "./notificationStore";
@@ -51,6 +52,38 @@ describe("notificationStore — 유계·멱등·읽음", () => {
     expect(selectUnreadCount(useNotificationStore.getState().items)).toBe(1);
     useNotificationStore.getState().acknowledgeAll();
     expect(selectUnreadCount(useNotificationStore.getState().items)).toBe(0);
+  });
+
+  it("벨을 열어 읽어도 탭 배지(awaitingVisit)는 남고, 그 세션의 탭에 와야 꺼진다", () => {
+    const store = useNotificationStore.getState();
+    store.push(item("a", { sessionId: "s-1", awaitingVisit: true }));
+    store.push(item("b", { sessionId: "s-2", awaitingVisit: true }));
+    store.setPanelOpen(true);
+    store.setPanelOpen(false);
+    const after = (id: string) => useNotificationStore.getState().items.find((entry) => entry.id === id);
+    expect(selectUnreadCount(useNotificationStore.getState().items)).toBe(0);
+    expect([after("a")?.awaitingVisit, after("b")?.awaitingVisit]).toEqual([true, true]);
+
+    const before = useNotificationStore.getState().items;
+    store.visitSessions(["s-9", undefined]);
+    expect(useNotificationStore.getState().items).toBe(before); // 바뀐 것이 없으면 다시 그리지 않는다
+    store.visitSessions(["s-1", undefined]);
+    expect([after("a")?.awaitingVisit, after("b")?.awaitingVisit]).toEqual([false, true]);
+  });
+
+  it("확인이 필요한 다음 터미널은 와 보지 않은 요청 가운데 가장 오래된 것 — 닫힌 터미널·다른 종류는 건너뛴다", () => {
+    const items = [ // 최신이 앞
+      item("newest", { sessionId: "s-new", awaitingVisit: true }),
+      item("visited", { sessionId: "s-visited", awaitingVisit: false }),
+      item("other-kind", { kind: "automation", sessionId: "s-auto", awaitingVisit: true }),
+      item("closed", { sessionId: "s-closed", awaitingVisit: true }),
+      item("oldest", { sessionId: "s-old", awaitingVisit: true }),
+      item("no-session", { sessionId: null, awaitingVisit: true }),
+    ];
+    const open = (id: string) => id !== "s-closed";
+    expect(oldestAwaitingSession(items, open)).toBe("s-old");
+    expect(oldestAwaitingSession(items.filter((entry) => entry.id !== "oldest"), open)).toBe("s-new");
+    expect(oldestAwaitingSession(items.slice(1, 3), open)).toBeNull();
   });
 });
 

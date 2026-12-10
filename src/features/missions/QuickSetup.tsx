@@ -380,7 +380,11 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
     {detectError?<p role="alert" className="mission-area-error">{t("missions.quickSetup.detectFailed",{error:detectError})}</p>:null}
     {routes.length>0?<div className="mission-quick-setup-cards">
       {routes.map(route=><RuntimeCard key={route.key} route={route} compact={compact} zaiKey={zaiKey}
-        model={models[route.key] ?? ""} onModel={value=>setModels(previous=>({...previous,[route.key]:value}))}
+        // A new model drops this card's last outcome: it described the previous model's attempt.
+        model={models[route.key] ?? ""} onModel={value=>{
+          setModels(previous=>({...previous,[route.key]:value}));
+          setStatus(current=>current?.route===route.key ? null : current);
+        }}
         consented={!!route.detected.version && consents[route.key]===route.detected.version}
         onConsent={accepted=>setConsents(previous=>({...previous,[route.key]:accepted && route.detected.version ? route.detected.version : undefined}))}
         busy={busy!==null || loading} running={busy===route.key} onCreate={()=>void createTeam(route)}

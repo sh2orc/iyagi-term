@@ -4,6 +4,9 @@
 //! * 만료된 예약은 데몬 루프가 actor 경로로 쓰고 `schedule.fired`(outcome
 //!   `fired`)를 방송한다 — view/epoch 소유권과 무관하다,
 //! * 세션이 먼저 끝나면 finalize 훅이 pending을 `skipped("session-exited")`로,
+//! * 셸이 아닌 프로그램이 입력을 받는 동안에는 치지 않고 `skipped("program-running")`으로 알린다
+//!   (뒤의 작업은 막지 않는다), 친 뒤 비밀번호 칸이 뜨거나 셸이 앞을 다른 프로그램에 넘겼으면 Enter를
+//!   치지 않는다(`failed("left-unsent")`) — 판정과 쓰기 사이의 틈은 줄일 뿐 없애지 못한다,
 //! * 취소는 pending일 때만,
 //! * 과거 시각·없는 세션·빈 명령은 생성 단계에서 거절,
 //! * 클레임된 `firing` 행은 두 번 발사되지 않는다(스토리지 클레임 원자성).
@@ -16,6 +19,10 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SETTLE: Duration = Duration::from_secs(30);
+/// 읽은 줄마다 `LINE[…]`을 찍는 셸(입력 모드와 무관하게 줄 단위로 읽는다).
+#[cfg(unix)]
+const LINE_SHELL: &str =
+    "exec /bin/sh -c 'while IFS= read -r l; do printf \"LINE[%s]\\n\" \"$l\"; done'";
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -84,6 +91,208 @@ fn due_command_is_written_and_broadcast() {
     assert!(
         row["fired_at_ms"].as_u64().expect("fired_at_ms") >= row["fire_at_ms"].as_u64().unwrap()
     );
+}
+
+/// 줄 단위 셸은 첫 출력 전에도 입력이 커널 큐에서 안전하게 기다린다 — 프롬프트 출력을
+/// 만들지 않는 셸이 영원히 initializing에 갇히지 않는다.
+#[cfg(unix)]
+#[test]
+fn a_command_can_queue_before_the_shells_first_output() {
+    let daemon = DaemonProc::spawn(
+        "schedule-before-first-output",
+        Some(common::relaxed_admission(json!({}))),
+    );
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let mut launch = launch_request("shell", &["-c", LINE_SHELL], "1048576");
+    launch["program"] = json!("/bin/sh");
+    let session = launch_shell(&mut control, launch);
+    schedule(
+        &mut control,
+        &session,
+        "before-first-output",
+        now_ms() + 500,
+    );
+
+    let event = control
+        .wait_event("schedule.fired", SETTLE)
+        .expect("fired event");
+    assert_eq!(event["outcome"], "fired", "payload: {event}");
+    wait_found(&mut control, &session, "LINE[before-first-output]");
+}
+
+fn found(control: &mut Client, session: &str, query: &str) -> bool {
+    let search = control
+        .request(
+            "session.search",
+            json!({ "session_id": session, "query": query }),
+        )
+        .expect("session.search");
+    !search["matches"].as_array().unwrap().is_empty()
+}
+
+fn wait_found(control: &mut Client, session: &str, query: &str) {
+    let deadline = std::time::Instant::now() + SETTLE;
+    while !found(control, session, query) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "`{query}` never reached the journal"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// 사람이 친 것처럼 `data`를 보낸다.
+fn type_by_hand(control: &mut Client, session: &str, data: &[u8]) {
+    let view = common::uuid_v4();
+    let attach = control
+        .request(
+            "session.attach",
+            json!({ "session_id": session, "view_id": view, "access": "writer" }),
+        )
+        .expect("attach");
+    control
+        .request(
+            "session.input",
+            json!({
+                "session_id": session, "epoch": attach["epoch"], "view_id": view,
+                "input_id": common::uuid_v4(), "data_b64": common::b64(data),
+            }),
+        )
+        .expect("session.input");
+}
+
+fn launch_shell(control: &mut Client, launch: Value) -> String {
+    let launched = control.request("workload.launch", launch).expect("launch");
+    launched["session_id"].as_str().unwrap().to_string()
+}
+
+/// `launch`의 셸 아래 프로그램이 입력을 읽어 되비춘 뒤에 예약이 돈다 — 치지 않고 건너뛰어 알린다(알림에
+/// 명령이 실린다).
+fn skipped_while_a_program_reads(tag: &str, launch: Value) {
+    let daemon = DaemonProc::spawn(tag, Some(common::relaxed_admission(json!({}))));
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let session = launch_shell(&mut control, launch);
+    type_by_hand(&mut control, &session, b"program-reads\r");
+    wait_found(&mut control, &session, "program-reads");
+    schedule(&mut control, &session, "rm -rf scratch", now_ms() + 500);
+    let event = control
+        .wait_event("schedule.fired", SETTLE)
+        .expect("skipped event");
+    assert_eq!(event["outcome"], "skipped", "payload: {event}");
+    assert_eq!(event["reason_code"], "program-running", "payload: {event}");
+    assert_eq!(event["command"], "rm -rf scratch");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !found(&mut control, &session, "scratch"),
+        "the command was typed"
+    );
+}
+
+/// 셸 아래의 프로그램이 입력을 받는 동안에는 예약 명령을 치지 않는다 — 그 프로그램이 읽기 전에 끝나면 셸이
+/// 실행한다. 셸만 읽는 터미널에는 친다(위의 시험). 셸 그룹 안의 자식(잡 제어 없음).
+#[test]
+fn a_command_is_not_typed_while_another_program_reads() {
+    let fixture = common::fixture_bin();
+    skipped_while_a_program_reads(
+        "schedule-program-running",
+        launch_request("shell", &["then", &fixture, "echo"], "1048576"),
+    );
+}
+
+/// 대화형 셸처럼 잡 제어가 명령을 따로 그룹에 두고 터미널 앞을 넘긴 경우도 같다.
+#[cfg(unix)]
+#[test]
+fn a_command_is_not_typed_while_a_foreground_job_reads() {
+    let mut launch = launch_request("shell", &[], "1048576");
+    launch["program"] = json!("/bin/bash");
+    launch["argv"] = json!([
+        "-c",
+        format!("set -m; '{}' echo; {LINE_SHELL}", common::fixture_bin())
+    ]);
+    skipped_while_a_program_reads("schedule-foreground-job", launch);
+}
+
+/// 셸 뒤에서 도는 작업(잡 제어 셸의 `&`, gitstatusd 같은 도우미)은 터미널 입력을 읽지 못한다 — 셸만 읽으므로
+/// 명령을 친다.
+#[cfg(unix)]
+#[test]
+fn a_background_job_does_not_stop_a_command() {
+    let daemon = DaemonProc::spawn(
+        "schedule-background-job",
+        Some(common::relaxed_admission(json!({}))),
+    );
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let mut launch = launch_request("shell", &[], "1048576");
+    launch["program"] = json!("/bin/sh");
+    launch["argv"] = json!(["-c", format!("set -m; sleep 30 & {LINE_SHELL}")]);
+    let session = launch_shell(&mut control, launch);
+    schedule(&mut control, &session, "shell-command", now_ms() + 1_500);
+    let event = control
+        .wait_event("schedule.fired", SETTLE)
+        .expect("fired event");
+    assert_eq!(event["outcome"], "fired", "payload: {event}");
+    wait_found(&mut control, &session, "LINE[shell-command]");
+}
+
+/// 명령을 친 뒤 화면이 비밀번호 칸으로 바뀌면 Enter를 치지 않는다 — 사람의 Enter만 그 칸을 넘긴다. 셸이
+/// 직접(내장 `read -n`) 명령 네 바이트를 Enter 없이 읽고 비밀번호 칸을 연다.
+#[cfg(unix)]
+#[test]
+fn a_password_prompt_after_the_command_withholds_the_enter() {
+    let daemon = DaemonProc::spawn(
+        "schedule-late-prompt",
+        Some(common::relaxed_admission(json!({}))),
+    );
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let script = "stty -echo -icanon min 1 time 0 && printf 'READY\\n' && \
+                  read -r -n 4 _ && stty icanon && \
+                  printf 'Password:' && IFS= read -r answer && printf 'PROMPT-ANSWERED\\n'";
+    let mut launch = launch_request("shell", &["-c", script], "1048576");
+    launch["program"] = json!("/bin/bash");
+    let session = launch_shell(&mut control, launch);
+    wait_found(&mut control, &session, "READY");
+    schedule(&mut control, &session, "next", now_ms() + 500);
+    let event = control
+        .wait_event("schedule.fired", SETTLE)
+        .expect("schedule event");
+    assert_eq!(event["outcome"], "failed", "payload: {event}");
+    assert_eq!(event["reason_code"], "left-unsent", "payload: {event}");
+    assert!(!found(&mut control, &session, "PROMPT-ANSWERED"));
+    type_by_hand(&mut control, &session, b"\r");
+    wait_found(&mut control, &session, "PROMPT-ANSWERED");
+}
+
+/// 판정 뒤 셸이 앞을 프로그램에 넘기면(잡 제어) 그 프로그램에 Enter를 치지 않는다 — 글자는 그 프로그램 입력 칸에
+/// 남았을 수 있어 `failed("left-unsent")`로 알린다. 셸이 내장 `read -n`으로 명령 네 바이트를 읽은 뒤 줄 단위로
+/// 읽는 프로그램을 앞에 띄운다(셸만 읽던 때 판정했다).
+#[cfg(unix)]
+#[test]
+fn a_program_taking_the_terminal_after_the_check_gets_no_enter() {
+    let daemon = DaemonProc::spawn(
+        "schedule-late-program",
+        Some(common::relaxed_admission(json!({}))),
+    );
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let script = "set -m; stty -icanon min 1 time 0; printf 'READY\\n'; read -r -n 4 _; \
+                  stty icanon; /bin/sh -c 'IFS= read -r l; printf \"CHILD-GOT\\n\"'";
+    let mut launch = launch_request("shell", &["-c", script], "1048576");
+    launch["program"] = json!("/bin/bash");
+    let session = launch_shell(&mut control, launch);
+    wait_found(&mut control, &session, "READY");
+    schedule(&mut control, &session, "next", now_ms() + 500);
+    let event = control
+        .wait_event("schedule.fired", SETTLE)
+        .expect("schedule event");
+    assert_eq!(event["outcome"], "failed", "payload: {event}");
+    assert_eq!(event["reason_code"], "left-unsent", "payload: {event}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !found(&mut control, &session, "CHILD-GOT"),
+        "the Enter reached the program"
+    );
+    // 그 프로그램은 읽고 있었다 — 사람의 Enter는 받는다.
+    type_by_hand(&mut control, &session, b"\r");
+    wait_found(&mut control, &session, "CHILD-GOT");
 }
 
 #[test]

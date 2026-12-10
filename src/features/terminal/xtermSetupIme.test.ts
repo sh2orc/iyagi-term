@@ -234,6 +234,55 @@ describe("attachWebKitImeBridge — Space 단일 소유권", () => {
     detach();
   });
 
+  it.each([
+    { change: "글꼴", fontFamily: "Wide", cellWidth: 8, expectedSpacing: "" },
+    { change: "셀 너비", fontFamily: "Narrow", cellWidth: 9.5, expectedSpacing: "7px" },
+  ])("같은 글자 크기에서 $change 변경 후 한글 조합 표시를 새 격자에 맞춘다", ({
+    fontFamily, cellWidth, expectedSpacing,
+  }) => {
+    const ctx = {
+      font: "",
+      measureText: vi.fn((): { width: number } => ({ width: ctx.font.endsWith("Wide") ? 16 : 12 })),
+    };
+    vi.stubGlobal("document", { createElement: () => ({ getContext: () => ctx }) });
+    const textarea = { value: "" };
+    const host = new FakeHost(textarea);
+    const view = { textContent: "", style: { letterSpacing: "" }, classList: { add: vi.fn(), remove: vi.fn() } };
+    const cell = { width: 8 };
+    const options = { fontFamily: "Narrow", fontSize: 13 };
+    const terminal = {
+      options,
+      _core: {
+        coreService: { triggerDataEvent: vi.fn() },
+        _renderService: { dimensions: { css: { cell } } },
+        _compositionHelper: { _compositionView: view, updateCompositionElements: vi.fn() },
+      },
+    };
+    const detach = attachWebKitImeBridge(host as unknown as HTMLElement, terminal, { engine: "webkit" });
+    const input = (type: string, text: string) => {
+      host.dispatch("beforeinput", inputEvent(type, text));
+      textarea.value = text;
+      host.dispatch("input", inputEvent(type, text));
+    };
+    try {
+      input("insertText", "ㅎ");
+      expect(view.style.letterSpacing).toBe("4px");
+      options.fontFamily = fontFamily;
+      cell.width = cellWidth;
+      input("insertReplacementText", "하");
+      expect(view.textContent).toBe("하");
+      expect(view.style.letterSpacing).toBe(expectedSpacing);
+      ctx.measureText.mockClear();
+      input("insertReplacementText", "한");
+      expect(view.textContent).toBe("한");
+      expect(view.style.letterSpacing).toBe(expectedSpacing);
+      expect(ctx.measureText).not.toHaveBeenCalled();
+    } finally {
+      detach();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("조합 중 .xterm에 .ime-composing을 부여하고 확정 시 제거한다(캐럿 숨김)", () => {
     const textarea = { value: "" };
     const classSet = new Set<string>();

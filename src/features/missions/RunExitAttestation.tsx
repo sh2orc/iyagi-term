@@ -165,6 +165,8 @@ export function RunExitAttestation(props: { mission: Mission; run: Run | null })
               onClick={() => {
                 setOpen(false);
                 setChecked(false);
+                // Without the check its retry would do nothing, so the failure leaves with the panel.
+                setError(null);
               }}
               data-testid="run-attest-cancel"
             >

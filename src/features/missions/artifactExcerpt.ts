@@ -94,7 +94,8 @@ export async function readArtifactExcerpt(
   const head = await readRange(client, ref.id, 0, edge);
   const tail = skipContinuation(await readRange(client, ref.id, totalBytes - edge, edge));
   return {
-    head: decoder().decode(head),
+    // stream: a character cut at the head's end stays unread instead of showing as U+FFFD.
+    head: decoder().decode(head, { stream: true }),
     tail: decoder().decode(tail),
     totalBytes,
     shownHeadBytes: head.byteLength,

@@ -171,6 +171,12 @@ pub fn exe_path(pid: u32) -> Option<String> {
     imp::exe(pid)
 }
 
+/// 살아서 돌 수 있는가 — 없거나 좀비·끝나는 중이거나 멈췄으면(SIGSTOP·Ctrl-Z) `false`.
+/// 이 플랫폼에서 알 수 없으면 `None`.
+pub fn runs(pid: u32) -> Option<bool> {
+    imp::runs(pid)
+}
+
 /// argv(env는 읽어도 버린다).
 pub fn argv(pid: u32) -> Option<Vec<String>> {
     imp::args_and_env(pid).map(|(argv, _)| argv)
@@ -361,6 +367,11 @@ mod imp {
         })
     }
 
+    pub fn runs(pid: u32) -> Option<bool> {
+        // `bsd_info`는 없는 pid와 좀비를 거른다.
+        Some(bsd_info(pid).is_some_and(|info| info.pbi_status != libc::SSTOP))
+    }
+
     pub fn exe(pid: u32) -> Option<String> {
         let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         // 안전성: 버퍼 크기를 함께 넘긴다.
@@ -534,6 +545,14 @@ mod imp {
         })
     }
 
+    pub fn runs(pid: u32) -> Option<bool> {
+        // `split_stat`은 좀비·끝나는 중(Z·X)을 거른다. T는 멈춤, t는 추적 중이다.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let runs = split_stat(&stat)
+            .is_some_and(|(_, fields)| !matches!(fields.first().copied(), None | Some("T" | "t")));
+        Some(runs)
+    }
+
     pub fn exe(pid: u32) -> Option<String> {
         std::fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
@@ -568,6 +587,10 @@ mod imp {
     }
 
     pub fn exe(_pid: u32) -> Option<String> {
+        None
+    }
+
+    pub fn runs(_pid: u32) -> Option<bool> {
         None
     }
 

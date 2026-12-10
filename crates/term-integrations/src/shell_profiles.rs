@@ -275,6 +275,17 @@ pub fn rc_path(home: &Path) -> PathBuf {
     home.join(RC_FILE)
 }
 
+/// rc를 실제로 고칠 파일. dotfiles로 관리하는 rc는 심볼릭 링크다 — 링크 자리에 임시 파일을
+/// rename하면 링크가 일반 파일로 바뀌어 dotfiles와 끊기므로, 편집기처럼 가리키는 파일에 쓴다.
+fn rc_write_path(rc: &Path) -> PathBuf {
+    match std::fs::symlink_metadata(rc) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::canonicalize(rc).unwrap_or_else(|_| rc.to_path_buf())
+        }
+        _ => rc.to_path_buf(),
+    }
+}
+
 // ------------------------------------------------------------- 텍스트 렌더링
 
 /// POSIX 홑따옴표 인용. 이 모듈이 만드는 텍스트는 언제나 zsh가 읽으므로
@@ -899,7 +910,7 @@ fn apply_with(
         upsert_block(&rc_text, &block)
     };
     if next != rc_text {
-        hooks_json::write_settings_file(&rc, &next).map_err(write_error)?;
+        hooks_json::write_settings_file(&rc_write_path(&rc), &next).map_err(write_error)?;
     }
     // 설치 직후라 `installed = true` — 아래 `status_with`는 동적 탐지를 아예
     // 건너뛰므로 `fresh_probe` 값은 결과에 영향을 주지 않는다.
@@ -935,7 +946,7 @@ fn remove_with(
     if let Some(rc_text) = read_text(&rc)? {
         let (next, changed) = strip_block(&rc_text);
         if changed {
-            hooks_json::write_settings_file(&rc, &next).map_err(write_error)?;
+            hooks_json::write_settings_file(&rc_write_path(&rc), &next).map_err(write_error)?;
         }
     }
     match std::fs::remove_file(script_path(data_dir)) {
@@ -1415,6 +1426,45 @@ mod tests {
         );
         // 두 번째 제거는 아무 일도 하지 않는다.
         assert!(remove_as(home.path(), data.path(), &probe()).is_ok());
+    }
+
+    /// dotfiles로 관리하는 `~/.zshrc`(심볼릭 링크)는 링크를 그대로 두고 가리키는 파일을 고친다.
+    #[cfg(unix)]
+    #[test]
+    fn apply_and_remove_keep_a_symlinked_zshrc_linked() {
+        let home = tempfile::TempDir::new().unwrap();
+        let data = tempfile::TempDir::new().unwrap();
+        let dotfiles = home.path().join("dotfiles");
+        std::fs::create_dir(&dotfiles).unwrap();
+        let target = dotfiles.join("zshrc");
+        std::fs::write(&target, "export EDITOR=vim\n").unwrap();
+        let rc = home.path().join(".zshrc");
+        std::os::unix::fs::symlink("dotfiles/zshrc", &rc).unwrap();
+
+        apply_as(home.path(), data.path(), DEFAULT_MAIN_MODEL, &probe()).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&rc)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "apply must keep the link"
+        );
+        assert!(std::fs::read_to_string(&target)
+            .unwrap()
+            .contains(BLOCK_BEGIN));
+
+        remove_as(home.path(), data.path(), &probe()).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&rc)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "remove must keep the link"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "export EDITOR=vim\n"
+        );
     }
 
     #[cfg(unix)]

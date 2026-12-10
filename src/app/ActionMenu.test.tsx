@@ -105,6 +105,22 @@ describe("keyboard navigation targets", () => {
     expect(menuTypeAheadIndex(menu, null, "z")).toBeNull();
   });
 
+  it("한글 자판으로 누른 초성은 첫 음절이 그 초성인 항목으로 간다 — 쌍자음은 따로 본다", () => {
+    const korean: ActionMenuItem[] = [
+      { label: "다른 AI로 이어서", onSelect: noop },
+      { label: "새 탭으로 분리", onSelect: noop },
+      { label: "다른 탭으로 이동…", onSelect: noop },
+      { label: "터미널 창 닫기", onSelect: noop, danger: true },
+      { label: "따로 열기", onSelect: noop },
+    ];
+    expect(menuTypeAheadIndex(korean, null, "ㄷ")).toBe(0);
+    expect(menuTypeAheadIndex(korean, 0, "ㄷ")).toBe(2);
+    expect(menuTypeAheadIndex(korean, 2, "ㄷ")).toBe(0);
+    expect(menuTypeAheadIndex(korean, null, "ㄸ")).toBe(4);
+    expect(menuTypeAheadIndex(korean, null, "ㅎ")).toBeNull();
+    expect(menuKeyAction(korean, 0, "ㅌ")).toEqual({ kind: "focus", index: 3 });
+  });
+
   it("키마다 반응을 정한다 — 화살표·Home/End는 이동, Enter/Space는 실행, Esc/Tab은 닫기", () => {
     expect(menuKeyAction(menu, 0, "ArrowDown")).toEqual({ kind: "focus", index: 2 });
     expect(menuKeyAction(menu, 2, "ArrowUp")).toEqual({ kind: "focus", index: 0 });

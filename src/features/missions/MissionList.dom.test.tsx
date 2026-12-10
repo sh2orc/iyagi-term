@@ -106,6 +106,8 @@ describe("MissionList 그룹과 행", () => {
     expect(failedRow.textContent).not.toContain(t("missions.list.decisions", { count: 1 }));
     // 저장소 끝의 구분자를 떼고 이름만.
     expect(ui.container.querySelector(`[data-mission-id="${running.id}"] .mission-list-repo`)?.textContent).toBe("search");
+    // 한 줄에서 잘리는 제목도 마우스를 올리면 전체가 보인다.
+    expect(decisionRow.querySelector(".mission-list-title")?.getAttribute("title")).toBe("결제 연동");
     // 목록 요약은 store에도 들어가 열린 탭 제목·배지를 채운다.
     expect(useMissionStore.getState().missions[decision.id]?.title).toBe("결제 연동");
     ui.unmount();

@@ -810,8 +810,9 @@ function MissionHeader(props: {
           </div>
         ) : null}
         {confirm === "cancel" ? (
-          <div className="mission-inline-confirm" role="alertdialog" data-testid="mission-cancel-confirm">
-            <h4>{t("missions.control.cancelTitle")}</h4>
+          // 보관·초안 삭제 확인창처럼 제목을 이름으로 — 없으면 낭독기가 이름 없는 "경고 대화상자"만 읽었다.
+          <div className="mission-inline-confirm" role="alertdialog" aria-labelledby={`cancel-title-${mission.id}`} data-testid="mission-cancel-confirm">
+            <h4 id={`cancel-title-${mission.id}`}>{t("missions.control.cancelTitle")}</h4>
             <p>{t("missions.control.cancelBody", { runs: liveRuns })}</p>
             <button type="button" className="danger" disabled={blocked} onClick={() => void control("cancel")} data-testid="mission-cancel-ok">
               {t("missions.common.ok")}

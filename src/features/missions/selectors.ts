@@ -271,9 +271,12 @@ export function selectDecisionByAnswerMessage(
   return null;
 }
 
-/** 사용자 의미의 할 일인가 — 대체된 할 일·검증·통합 단계는 계획 개수에서 뺀다. */
+/**
+ * 사용자 의미의 할 일인가 — 대체된 할 일·검증·통합 단계는 계획 개수에서 뺀다. Lead가 계획을
+ * 세우는 할 일(kind "plan": 시작할 때의 "Plan the mission", 다시 계획할 때마다 하나씩)도 계획이 아니다.
+ */
 export function isUserFacingTask(task: Task): boolean {
-  return task.state !== "superseded" && task.kind !== "verify" && task.kind !== "integrate";
+  return task.state !== "superseded" && task.kind !== "plan" && task.kind !== "verify" && task.kind !== "integrate";
 }
 
 /** 계획 카드의 `작업 N개` — isUserFacingTask 기준. */

@@ -157,17 +157,14 @@ describe("자동 입력 규칙 카드의 전체 보기 펼침", () => {
     // 위·아래가 버튼·링크와 6~18px 텈이라 자리를 안 바꾸고는 44px을 낼 수 없어 터치 화면에서만
     // 미리보기를 자기 줄로 내린다.
     // 미디어 블록은 여는 줄부터 줄 시작의 "}"까지(안쪽 규칙의 "}"는 들여쓰여 있다).
-    const start = automationCss.indexOf("@media (any-pointer: coarse)");
-    expect(start).toBeGreaterThanOrEqual(0);
-    const end = automationCss.indexOf("\n}", start);
-    expect(end).toBeGreaterThan(start);
-    const coarse = automationCss.slice(start, end);
+    const touchMedia = /^@media\s*\(any-pointer:\s*coarse\)\s*\{[\s\S]*?^\}/gm;
+    const coarse = (automationCss.match(touchMedia) ?? []).join("\n");
     expect(coarse).toMatch(/\.automation-rule-full\s*\{[^}]*flex:\s*1 0 100%;/);
     const summary = /\.automation-rule-full > summary\s*\{([^}]*)\}/.exec(coarse);
     expect(summary).not.toBeNull();
     expect(summary![1]).toMatch(/padding:\s*15px 0;/);
     // 터치 미디어 규칙 밖에서는 펼침 줄에 크기·여백·자리를 바꾸는 규칙이 없다 — 마우스 화면은 그대로다.
-    const outside = automationCss.slice(0, start) + automationCss.slice(end);
+    const outside = automationCss.replace(touchMedia, "");
     expect(outside).not.toMatch(/\.automation-rule-full > summary\s*\{[^}]*(padding|height|margin)/);
     expect(outside).not.toMatch(/\.automation-rule-full\s*\{[^}]*(padding|height|margin|flex)/);
   });

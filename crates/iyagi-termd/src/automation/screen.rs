@@ -325,6 +325,8 @@ pub(crate) struct SessionWatch {
     fresh: String,
     /// 최근에 보인 글자(AI가 다음 지시를 쓸 때의 문맥 — 입력해도 비우지 않는다).
     context: String,
+    /// 다음 글자 앞에 붙일 공백·줄바꿈. 커서 이동만으로 AI 문맥을 밀어내지 않는다.
+    pending_layout: String,
     /// 지난 훑기의 끝부분.
     carry: String,
     /// 화면을 바꾼 마지막 출력.
@@ -337,9 +339,6 @@ pub(crate) struct SessionWatch {
     pub last_user_input_ms: Option<u64>,
     /// 사람이 Enter로 제출한 마지막 시각.
     pub last_user_submit_ms: Option<u64>,
-    /// 사람이 넘겨받은 마지막 입력 — 에이전트의 물음(확인 대기·승인 요청·승인 메뉴)에
-    /// 답한 키는 빼고 센다. "직접 입력하면 멈춤"이 쓴다.
-    pub last_takeover_input_ms: Option<u64>,
     /// 데몬이 대신 입력하기 시작한 마지막 시각(자동 입력 규칙·예약 명령·자동
     /// continue 공용) — 다른 규칙과 예약이 같은 터미널에 잇달아 치지 않게 한다.
     pub last_injected_ms: Option<u64>,
@@ -394,7 +393,6 @@ pub(crate) struct WatchFacts {
     pub last_output_ms: Option<u64>,
     pub last_user_input_ms: Option<u64>,
     pub last_user_submit_ms: Option<u64>,
-    pub last_takeover_input_ms: Option<u64>,
     pub last_injected_ms: Option<u64>,
     pub last_delivered_ms: Option<u64>,
     pub last_user_cancel_ms: Option<u64>,
@@ -407,6 +405,8 @@ pub(crate) struct WatchFacts {
     /// 화면 끝이 승인 메뉴·비밀 입력처럼 보이면 그 이유.
     pub screen_block: Option<&'static str>,
     pub kimi_quota_blocked: bool,
+    /// 입력 줄에 치다 만 글이 남아 있다(사람의 초안·Enter가 먹히지 않은 지난 보냄).
+    pub line_dirty: bool,
     /// 지난 틱 뒤에 보인 새 글자(앞에 `carry_len` 바이트의 지난 끝부분이 붙어 있다).
     pub scan_text: String,
     pub carry_len: usize,
@@ -420,13 +420,13 @@ impl SessionWatch {
             screen: String::new(),
             fresh: String::new(),
             context: String::new(),
+            pending_layout: String::new(),
             carry: String::new(),
             last_output_ms: None,
             size: None,
             last_resize_ms: None,
             last_user_input_ms: None,
             last_user_submit_ms: None,
-            last_takeover_input_ms: None,
             last_injected_ms: None,
             last_delivered_ms: None,
             last_user_cancel_ms: None,
@@ -463,8 +463,8 @@ impl SessionWatch {
         } else {
             bytes
         };
-        let mut text = String::new();
-        let feed = self.stripper.feed(bytes, &mut text);
+        let previous_len = self.screen.len();
+        let feed = self.stripper.feed(bytes, &mut self.screen);
         if let Some(on) = feed.bracketed_paste {
             self.bracketed_paste = on;
         }
@@ -480,25 +480,32 @@ impl SessionWatch {
             }
             self.alt_screen = on;
         }
+        let text = &self.screen[previous_len..];
         if text.is_empty() {
             return;
         }
         if let Some(quota) = &mut self.kimi_quota {
-            quota.observe(&text);
+            quota.observe(text);
         }
-        self.screen.push_str(&text);
-        trim_front(&mut self.screen, SCREEN_TAIL_MAX);
         self.block_cache = None;
         let settling = self
             .last_resize_ms
             .is_some_and(|at| now_ms.saturating_sub(at) < RESIZE_SETTLE.as_millis() as u64);
-        if feed.visible && !settling {
-            self.last_output_ms = Some(now_ms);
-            self.fresh.push_str(&text);
+        if !settling {
+            self.fresh.push_str(text);
             trim_front(&mut self.fresh, FRESH_MAX);
-            self.context.push_str(&text);
-            trim_front(&mut self.context, CONTEXT_MAX);
+            if feed.visible {
+                self.last_output_ms = Some(now_ms);
+                self.context.push_str(&self.pending_layout);
+                self.pending_layout.clear();
+                self.context.push_str(text);
+                trim_front(&mut self.context, CONTEXT_MAX);
+            } else {
+                self.pending_layout.push_str(text);
+                trim_front(&mut self.pending_layout, CARRY_MAX);
+            }
         }
+        trim_front(&mut self.screen, SCREEN_TAIL_MAX);
     }
 
     /// 최근에 보인 글자(제어 시퀀스를 걷어 낸 근사 — 오래된 것이 앞).
@@ -522,15 +529,14 @@ impl SessionWatch {
             return;
         }
         // 에이전트가 사람의 답을 기다리던 중이면(확인 대기·승인 요청·승인 메뉴) 이 키는 그
-        // 물음에 대한 답이다 — 자동 입력을 넘겨받은 것도, 입력 줄에 글자를 남긴 것도
-        // 아니다(승인하면 규칙은 이어서 돈다). Esc·Ctrl-C는 답이 아니라 멈추라는 뜻이다.
+        // 물음에 대한 답이다 — 입력 줄에 글자를 남긴 것이 아니다. Esc·Ctrl-C는 답이 아니라
+        // 멈추라는 뜻이다.
         let answering = !scan.cancel
             && (self.agent_status.as_deref() == Some("waiting")
                 || self.approval_requested_ms.is_some()
                 || self.screen_block() == Some("approval-pending"));
         self.last_user_input_ms = Some(now_ms);
         if !answering {
-            self.last_takeover_input_ms = Some(now_ms);
             match scan.line {
                 LineEffect::Dirty => self.line_dirty = true,
                 LineEffect::Clean => self.line_dirty = false,
@@ -672,8 +678,7 @@ impl SessionWatch {
         // 대기에 머물면 그 차례는 곧바로 끝난 것이다 — 1초 폴링이 놓친 아주 짧은
         // 차례(사용량 한도·인증 오류 같은 즉시 실패)이거나 차례를 열지 않는 입력
         // (`/clear` 같은 명령)이다. 그대로 두면 "응답이 끝나면" 규칙이 오지 않을 차례
-        // 끝을 영영 기다리고, 실패한 차례를 빠른 차례로 세지도 못한다. 사람이 직접
-        // 제출한 것은 짐작하지 않는다(사람이 다루는 중이다).
+        // 끝을 영영 기다린다. 사람이 직접 제출한 것은 짐작하지 않는다(사람이 다루는 중이다).
         if at_prompt && self.injected_into_idle_agent {
             if let Some(submit) = self.injected_submit_ms {
                 let seen = [
@@ -752,7 +757,6 @@ impl SessionWatch {
             last_output_ms: self.last_output_ms,
             last_user_input_ms: self.last_user_input_ms,
             last_user_submit_ms: self.last_user_submit_ms,
-            last_takeover_input_ms: self.last_takeover_input_ms,
             last_injected_ms: self.last_injected_ms,
             last_delivered_ms: self.last_delivered_ms,
             last_user_cancel_ms: self.last_user_cancel_ms,
@@ -761,6 +765,7 @@ impl SessionWatch {
             turn_signal_seen: self.turn_signal_seen,
             approval_requested: self.approval_requested_ms.is_some(),
             kimi_quota_blocked: self.kimi_quota_blocked(),
+            line_dirty: self.line_dirty,
             agent_status: self.agent_status.clone(),
             screen_block: if with_screen {
                 self.screen_block()
@@ -970,25 +975,21 @@ mod tests {
     }
 
     #[test]
-    fn answering_the_agents_question_is_not_a_takeover() {
+    fn answering_the_agents_question_leaves_the_input_line_alone() {
         let mut w = watch();
         w.on_agent_status(1_000, Some("waiting"));
-        w.on_client_input(2_000, b"\r");
+        w.on_client_input(2_000, b"y");
         assert_eq!(w.last_user_input_ms, Some(2_000), "유예는 그대로 준다");
-        assert_eq!(w.last_takeover_input_ms, None);
+        assert!(!w.line_dirty, "물음에 답한 키는 입력 줄에 남지 않는다");
         // hook 승인 요청에 답한 것도 마찬가지다.
         w.on_agent_status(3_000, Some("busy"));
         w.on_approval_request(3_500);
         w.on_client_input(4_000, b"1");
-        assert_eq!(w.last_takeover_input_ms, None);
-        // 물음 앞에서 Esc·Ctrl-C는 답이 아니라 멈추라는 뜻이다.
-        w.on_approval_request(4_500);
-        w.on_client_input(4_600, b"\x1b");
-        assert_eq!(w.last_takeover_input_ms, Some(4_600));
-        // 물음이 없을 때 친 것은 넘겨받은 것이다.
+        assert!(!w.line_dirty);
+        // 물음이 없을 때 친 것은 입력 줄에 남는다.
         w.on_agent_status(4_800, Some("idle"));
-        w.on_client_input(5_000, b"go on\r");
-        assert_eq!(w.last_takeover_input_ms, Some(5_000));
+        w.on_client_input(5_000, b"go on");
+        assert!(w.line_dirty);
     }
 
     #[test]
@@ -1122,11 +1123,6 @@ mod tests {
         ask.on_client_input(4, b"\x03");
         assert_eq!(ask.screen_block(), None);
         assert_eq!(ask.last_user_cancel_ms, Some(4));
-        assert_eq!(
-            ask.last_takeover_input_ms,
-            Some(4),
-            "멈춤은 넘겨받은 것이다"
-        );
     }
 
     #[test]
@@ -1141,7 +1137,7 @@ mod tests {
         w.on_client_input(2_500, b"q");
         w.on_output(2_600, b"\x1b[?1049l");
         assert!(!w.line_dirty, "나오면 들어가기 전의 줄 그대로다");
-        assert_eq!(w.last_takeover_input_ms, Some(2_500), "사람이 다룬 것이다");
+        assert_eq!(w.last_user_input_ms, Some(2_500), "사람이 다룬 것이다");
         // 치다 만 줄이 있었으면 나와서도 그대로다.
         w.on_client_input(3_000, b"rm -rf bui");
         w.on_output(3_100, b"\x1b[?1049h");
@@ -1324,6 +1320,50 @@ mod tests {
         assert!(
             !fresh_hit(&third, "all done"),
             "이미 넘긴 문구는 다시 세지 않는다"
+        );
+    }
+
+    #[test]
+    fn separate_output_chunks_preserve_spaces_in_rule_phrases() {
+        let mut w = watch();
+        w.on_output(10, b"BUILD");
+        w.take_facts(true);
+        w.on_output(11, b"  ");
+        let gap = w.take_facts(true);
+        assert_eq!(gap.last_output_ms, Some(10));
+        assert!(fresh_hit(&gap, "build  "));
+        w.on_output(12, b"READY");
+        let facts = w.take_facts(true);
+        assert!(fresh_hit(&facts, "build  ready"));
+        assert!(!fresh_hit(&facts, "buildready"));
+        assert!(!fresh_hit(&w.take_facts(true), "build  ready"));
+    }
+
+    #[test]
+    fn separate_output_chunks_preserve_lines_in_the_ai_context() {
+        let mut w = watch();
+        w.on_output(10, b"tests failed");
+        w.on_output(11, b"\r");
+        w.on_output(12, b"\n");
+        w.on_output(13, b"retry scheduled");
+        assert_eq!(w.context(), "tests failed\nretry scheduled");
+        assert!(!fresh_hit(&w.take_facts(true), "failedretry"));
+    }
+
+    #[test]
+    fn whitespace_alone_does_not_displace_the_last_ai_context() {
+        let mut w = watch();
+        w.on_output(1, b"build failed");
+        let padding = vec![b' '; CHUNK_SCAN_MAX];
+        for _ in 0..=CONTEXT_MAX / CHUNK_SCAN_MAX {
+            w.on_output(2, &padding);
+        }
+        assert_eq!(w.context(), "build failed");
+        assert_eq!(w.last_output_ms, Some(1));
+        w.on_output(3, b"retry scheduled");
+        assert_eq!(
+            w.context().split_whitespace().collect::<Vec<_>>(),
+            ["build", "failed", "retry", "scheduled"]
         );
     }
 

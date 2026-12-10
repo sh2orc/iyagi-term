@@ -7,6 +7,8 @@
  * 같으면 먼저 그려진 창이다(2×2에서 오른쪽 위 창에서 ←를 누르면 왼쪽 위 창).
  */
 
+import type { SplitNode } from "./splitTree";
+
 export type FocusDirection = "left" | "right" | "up" | "down";
 
 export interface PaneBox {
@@ -15,6 +17,21 @@ export interface PaneBox {
   top: number;
   width: number;
   height: number;
+}
+
+/**
+ * 분할 트리가 frame 안에 놓을 창들의 사각형(분할 비율대로 — 분할선 두께는 무시한다). 최대화로 숨은 창은 화면에
+ * 자리가 없어, 최대화한 동안의 이동은 이것으로 원래 배치를 본다.
+ */
+export function treePaneBoxes(node: SplitNode, frame: Omit<PaneBox, "leafId">): PaneBox[] {
+  if (node.kind === "leaf") return [{ leafId: node.id, ...frame }];
+  const row = node.axis === "row";
+  const size = (row ? frame.width : frame.height) * node.ratio;
+  const first = row ? { ...frame, width: size } : { ...frame, height: size };
+  const second = row
+    ? { ...frame, left: frame.left + size, width: frame.width - size }
+    : { ...frame, top: frame.top + size, height: frame.height - size };
+  return [...treePaneBoxes(node.first, first), ...treePaneBoxes(node.second, second)];
 }
 
 /** 분할선 두께의 반올림 오차 — 이 안의 차이는 같은 자리로 본다. */

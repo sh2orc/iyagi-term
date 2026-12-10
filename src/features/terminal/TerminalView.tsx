@@ -9,6 +9,8 @@
 
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { useController } from "../../app/controllerContext";
+import { NewOutputButton } from "./NewOutputButton";
+import { copyOnSelectFailedMessage, copySelectionOnRelease } from "./copyOnSelect";
 import "@xterm/xterm/css/xterm.css";
 
 const usePrePaintEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
@@ -17,6 +19,7 @@ export function TerminalView(props: { viewId: string }): JSX.Element {
   const { viewId } = props;
   const controller = useController();
   const hostRef = useRef<HTMLDivElement>(null);
+  const pendingCopyCleanup = useRef<(() => void) | null>(null);
 
   // A split reparents the existing pane. In the browser, move the registry-
   // owned xterm DOM during the layout phase so an empty host is never painted.
@@ -26,10 +29,28 @@ export function TerminalView(props: { viewId: string }): JSX.Element {
     const entry = controller.registry.acquire(viewId);
     entry.mount(host);
     return () => {
+      pendingCopyCleanup.current?.();
+      pendingCopyCleanup.current = null;
       // DOM + subscriptions only — 세션과 xterm 인스턴스는 유지된다.
       entry.unmount();
     };
   }, [viewId, controller]);
 
-  return <div className="terminal-view" ref={hostRef} />;
+  return (
+    <>
+      <div
+        className="terminal-view"
+        ref={hostRef}
+        onMouseDown={(event) => {
+          pendingCopyCleanup.current?.();
+          pendingCopyCleanup.current = copySelectionOnRelease(
+            event,
+            controller.registry.get(viewId)?.terminal,
+            () => controller.toast(copyOnSelectFailedMessage()),
+          ) ?? null;
+        }}
+      />
+      <NewOutputButton viewId={viewId} />
+    </>
+  );
 }

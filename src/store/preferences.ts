@@ -190,6 +190,13 @@ export interface PreferenceValues {
   scrollbackLines: number;
   /** OSC 52 클립보드 쓰기 허용(기본 거절 — 04 §6, W2). */
   osc52Write: boolean;
+  /** 마우스로 고른 글을 떼는 순간 클립보드에 복사(iTerm2처럼, copyOnSelect.ts). 기본 끔 — 클립보드가 저절로 바뀌지 않게. */
+  copyOnSelect: boolean;
+  /**
+   * macOS에서 Option을 Meta로 쓴다(Option+B → ESC b). 끄면 Option+글자는 특수문자(∫ 등)를 낸다 —
+   * 기본은 macOS 터미널들처럼 끔. 다른 OS의 Alt는 원래 Meta다.
+   */
+  optionAsMeta: boolean;
   /**
    * WebGL 렌더러(기본 켬). 박스·블록 글자가 행 틈 없이 이어진다. GPU/드라이버
    * 문제가 있으면 끄면 xterm 기본 DOM 렌더러를 쓴다(04-ui §4).
@@ -249,6 +256,8 @@ export const DEFAULT_PREFERENCES: PreferenceValues = {
   imeToggle: "auto",
   scrollbackLines: 2000,
   osc52Write: false,
+  copyOnSelect: false,
+  optionAsMeta: false,
   gpuRenderer: true,
   agentBackgrounds: true,
   agentBackgroundColors: { ...DEFAULT_AGENT_TINTS },
@@ -276,6 +285,8 @@ export const SETTINGS_RESET_KEYS = [
   "imeToggle",
   "scrollbackLines",
   "osc52Write",
+  "copyOnSelect",
+  "optionAsMeta",
   "gpuRenderer",
   "agentBackgrounds",
   "agentBackgroundColors",
@@ -388,6 +399,10 @@ export function sanitizePreferences(raw: unknown): PreferenceValues {
         : DEFAULT_PREFERENCES.scrollbackLines,
     osc52Write:
       typeof value.osc52Write === "boolean" ? value.osc52Write : DEFAULT_PREFERENCES.osc52Write,
+    copyOnSelect:
+      typeof value.copyOnSelect === "boolean" ? value.copyOnSelect : DEFAULT_PREFERENCES.copyOnSelect,
+    optionAsMeta:
+      typeof value.optionAsMeta === "boolean" ? value.optionAsMeta : DEFAULT_PREFERENCES.optionAsMeta,
     gpuRenderer:
       typeof value.gpuRenderer === "boolean" ? value.gpuRenderer : DEFAULT_PREFERENCES.gpuRenderer,
     agentBackgrounds:
@@ -514,6 +529,8 @@ export interface PreferencesState extends PreferenceValues {
   setImeToggle(mode: ImeToggleMode): void;
   setScrollbackLines(lines: number): void;
   setOsc52Write(value: boolean): void;
+  setCopyOnSelect(value: boolean): void;
+  setOptionAsMeta(value: boolean): void;
   setGpuRenderer(value: boolean): void;
   /** 에이전트별 배경 tint 켜기/끄기(paneBackground.ts). */
   setAgentBackgrounds(enabled: boolean): void;
@@ -602,6 +619,8 @@ export const usePreferences = create<PreferencesState>()(
         set({ imeToggle: IME_TOGGLE_MODES.includes(imeToggle) ? imeToggle : "auto" }),
       setScrollbackLines: (lines) => set({ scrollbackLines: clampScrollbackLines(lines) }),
       setOsc52Write: (osc52Write) => set({ osc52Write }),
+      setCopyOnSelect: (copyOnSelect) => set({ copyOnSelect }),
+      setOptionAsMeta: (optionAsMeta) => set({ optionAsMeta }),
       setGpuRenderer: (gpuRenderer) => set({ gpuRenderer }),
       setTabSwitchEffect: (tabSwitchEffect) => set({ tabSwitchEffect }),
       setInterventionTextBadge: (interventionTextBadge) => set({ interventionTextBadge }),
@@ -649,6 +668,8 @@ export const usePreferences = create<PreferencesState>()(
         imeToggle: state.imeToggle,
         scrollbackLines: state.scrollbackLines,
         osc52Write: state.osc52Write,
+        copyOnSelect: state.copyOnSelect,
+        optionAsMeta: state.optionAsMeta,
         gpuRenderer: state.gpuRenderer,
         agentBackgrounds: state.agentBackgrounds,
         agentBackgroundColors: state.agentBackgroundColors,

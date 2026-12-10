@@ -113,6 +113,24 @@ pub(crate) fn check(state: &Arc<DaemonState>, notices: &mut FailureNotices) -> b
 /// 한 번의 정리 사이클. 개별 항목 실패는 건너뛰고 계속한다 — retention는
 /// 스스로 데몬을 멈추지 않는다.
 fn sweep(state: &Arc<DaemonState>) {
+    sweep_journals(state);
+    // lifecycle_events도 같은 틱에 정리한다(W2): 최근 5,000건만 유지.
+    if let Err(error) = state.storage.prune_lifecycle_events(LIFECYCLE_KEEP_RECENT) {
+        tracing::warn!(%error, "lifecycle_events prune failed");
+    }
+    // 에이전트 세션 목록도 같은 틱에 정리한다(02 §8).
+    match state
+        .storage
+        .prune_agent_sessions(AGENT_SESSION_MAX_AGE_DAYS, AGENT_SESSION_KEEP_AT_MOST)
+    {
+        Ok(0) => {}
+        Ok(pruned) => tracing::info!(pruned, "agent sessions pruned"),
+        Err(error) => tracing::warn!(%error, "agent_sessions prune failed"),
+    }
+    prune_orchestration(state);
+}
+
+fn sweep_journals(state: &DaemonState) {
     let days = state.config.journal_retention_days();
     let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(u64::from(days) * 86_400))
     else {
@@ -127,7 +145,9 @@ fn sweep(state: &Arc<DaemonState>) {
     };
     // 저널 디렉터리는 스윕마다 한 번만 열거한다(세션마다 열거하면
     // O(세션 × 파일)이다).
-    let runs = journal_runs(&state.paths.journals_dir());
+    let Some(runs) = journal_runs(&state.paths.journals_dir(), None) else {
+        return;
+    };
     let mut removed = 0usize;
     let mut released = 0u64;
     for record in &candidates {
@@ -154,21 +174,6 @@ fn sweep(state: &Arc<DaemonState>) {
             "journal retention sweep done"
         );
     }
-    // lifecycle_events도 같은 틱에 정리한다(W2): 최근 5,000건만 유지.
-    if let Err(error) = state.storage.prune_lifecycle_events(LIFECYCLE_KEEP_RECENT) {
-        tracing::warn!(%error, "lifecycle_events prune failed");
-    }
-    // 에이전트 세션 목록도 같은 틱에 정리한다(02 §8).
-    match state
-        .storage
-        .prune_agent_sessions(AGENT_SESSION_MAX_AGE_DAYS, AGENT_SESSION_KEEP_AT_MOST)
-    {
-        Ok(0) => {}
-        Ok(pruned) => tracing::info!(pruned, "agent sessions pruned"),
-        Err(error) => tracing::warn!(%error, "agent_sessions prune failed"),
-    }
-    // 미션 오케스트레이션 테이블도 같은 틱에 정리한다.
-    prune_orchestration(state);
 }
 
 /// 미션 오케스트레이션 테이블 정리: housekeeping 이벤트는 미션별 꼬리만,
@@ -545,7 +550,9 @@ pub fn relieve_space_pressure(state: &DaemonState) -> bool {
         return true;
     }
     let low_water = watermark(limit, PRESSURE_LOW_PERCENT);
-    let runs = journal_runs(&state.paths.journals_dir());
+    let Some(runs) = journal_runs(&state.paths.journals_dir(), None) else {
+        return false;
+    };
     let candidates = match state.storage.terminal_unpinned_sessions() {
         Ok(list) => list,
         Err(error) => {
@@ -615,7 +622,10 @@ pub fn relieve_space_pressure(state: &DaemonState) -> bool {
 /// 기동 시 전역 예산 시드: 이 모듈이 관리하는 저널 파일(`journal_runs`)의
 /// 디스크 바이트 합. 시드와 방출이 같은 파일 집합, 같은 단위를 쓴다.
 pub fn journal_bytes_on_disk(dir: &Path) -> u64 {
-    journal_runs(dir).values().map(|run| run.bytes).sum()
+    let mut runs = BTreeMap::new();
+    // Startup accounting can still count known bytes from a partial listing.
+    let _ = collect_journal_runs(dir, None, &mut runs);
+    runs.values().map(|run| run.bytes).sum()
 }
 
 /// lifecycle_events 유지 상한(W2).
@@ -700,24 +710,27 @@ fn evict_session(
     if skip_live_session(live) {
         return None;
     }
-    // 파일을 지우기 *전에* 보관 링·레지스트리에서 뺀다. 지운 뒤에
-    // 빼면 그 사이 attach된 뷰가 파일 없는 항목에 붙어 20 ms마다 read
-    // 실패를 반복한다. 아직 등록돼 있으면(방금 attach됨) 이번 스윕은
-    // 건너뛴다 — 다음 스윕이 다시 본다.
-    state.forget_session(&record.id);
-    if state.session(&record.id).is_some() {
-        return None;
-    }
     // 롤링 저널은 파일 여러 개(활성 + 닫힌 세그먼트)다 — 전부 지운다. 이번
     // 데몬이 돌린 세션(레지스트리에 있던 것)은 열거 뒤에도 회전했을 수 있어
     // 다시 열거하고, 이전 세대의 세션은 열거해 둔 목록을 그대로 쓴다. 그래도
     // 남은 파일은 행이 'deleted'로 닫힌 뒤 고아 런으로 정리된다.
-    let base = state.paths.journal(record.id.as_str());
     let files = match (live, run) {
-        (Some(_), _) => term_pty::segments::journal_files(&base),
+        (Some(_), _) => {
+            let id = record.id.as_str();
+            match journal_runs(&state.paths.journals_dir(), Some(id))?.remove(id) {
+                Some(run) if !run.readable => return None,
+                Some(run) => run.files,
+                None => Vec::new(),
+            }
+        }
         (None, Some(run)) => run.files.clone(),
         (None, None) => Vec::new(),
     };
+    // 읽는 중에 다시 붙은 뷰가 있으면 파일을 남기고 다음 스윕에서 다시 본다.
+    state.forget_session(&record.id);
+    if state.session(&record.id).is_some() {
+        return None;
+    }
     let removal = remove_run_files(&files);
     // 디스크에서 사라진 바이트는 마킹 결과와 무관하게 지금 방출한다. 다음
     // 스윕은 그 파일을 찾지 못해 0을 방출하므로 같은 바이트가 두 번 나가지
@@ -840,17 +853,37 @@ impl DiskRun {
 
 /// 평평한 저널 디렉터리를 세션 id별 런으로 묶는다. 데몬이 만드는 이름만
 /// 센다(`run_session_id`) — 그 밖의 파일은 저널이 아니므로 시드에도 축출에도
-/// 들어가지 않는다. 디렉터리가 없거나 읽을 수 없으면 비어 있다.
-fn journal_runs(dir: &Path) -> BTreeMap<String, DiskRun> {
-    let mut runs: BTreeMap<String, DiskRun> = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return runs;
-    };
-    for entry in entries.flatten() {
+/// 들어가지 않는다. 목록을 끝까지 읽은 경우에만 누락된 저널을 삭제로 판정한다.
+fn journal_runs(dir: &Path, only_session: Option<&str>) -> Option<BTreeMap<String, DiskRun>> {
+    let mut runs = BTreeMap::new();
+    if let Err(error) = collect_journal_runs(dir, only_session, &mut runs) {
+        tracing::warn!(%error, path = %dir.display(), "journal retention skipped an incomplete directory listing");
+        return None;
+    }
+    Some(runs)
+}
+
+fn collect_journal_runs(
+    dir: &Path,
+    only_session: Option<&str>,
+    runs: &mut BTreeMap<String, DiskRun>,
+) -> std::io::Result<()> {
+    let mut result = Ok(());
+    for entry in std::fs::read_dir(dir)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                result = Err(error);
+                continue;
+            }
+        };
         let file_name = entry.file_name();
         let Some(id) = file_name.to_str().and_then(run_session_id) else {
             continue;
         };
+        if only_session.is_some_and(|selected| id != selected) {
+            continue;
+        }
         let meta = entry.metadata();
         if meta.as_ref().is_ok_and(|meta| !meta.is_file()) {
             continue;
@@ -867,7 +900,7 @@ fn journal_runs(dir: &Path) -> BTreeMap<String, DiskRun> {
         run.files.push(entry.path());
         run.bytes += meta.len();
     }
-    runs
+    result
 }
 
 /// 저널 파일 이름 → 세션 id. `<id>.mtj`(활성 파일)나 `<id>.mtj.<k>`(닫힌
@@ -1052,6 +1085,104 @@ mod tests {
         assert!(keep_for_retention(Some(&run(at(500), false)), cutoff));
     }
 
+    #[test]
+    fn sweep_preserves_replay_after_the_journal_directory_returns() {
+        use term_contracts::ids::{RequestId, U64String, WorkloadId};
+        use term_contracts::launch::{Enforcement, LaunchMode, LaunchPolicy, Priority};
+        use term_contracts::WorkloadState;
+        use term_pty::journal::JournalWriter;
+        use term_storage::{LaunchIntent, RequestMethod};
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let session = SessionId::generate();
+        let workload = WorkloadId::generate();
+        let path = state.paths.journal(session.as_str());
+        state
+            .storage
+            .record_launch_intent(LaunchIntent {
+                request_id: RequestId::generate(),
+                method: RequestMethod::Launch,
+                fingerprint: "0".repeat(64),
+                title: "retained session".into(),
+                task_id: None,
+                attempt_id: None,
+                attempt_ordinal: 1,
+                workload_id: workload.clone(),
+                session_id: session.clone(),
+                mode: LaunchMode::Shell,
+                priority: Priority(1),
+                policy: LaunchPolicy {
+                    reservation_bytes: U64String::new(1024).unwrap(),
+                    cpu_slots: 1,
+                    enforcement: Enforcement::Observe,
+                    memory_max_bytes: None,
+                    cpu_max_cores: None,
+                    pids_max: None,
+                },
+                journal_relative_path: format!("journals/{session}.mtj"),
+                journal_limit_bytes: 1 << 20,
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap();
+        let mut writer =
+            JournalWriter::open(&path, uuid::Uuid::parse_str(session.as_str()).unwrap()).unwrap();
+        writer.append_resize(80, 24).unwrap();
+        let last_seq = writer.append_output(b"saved output").unwrap();
+        writer.flush_now().unwrap();
+        drop(writer);
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        state
+            .storage
+            .update_session_progress(&session, last_seq, bytes)
+            .unwrap();
+        state
+            .storage
+            .mark_terminal(&workload, WorkloadState::Interrupted, None, None)
+            .unwrap();
+
+        let journals = state.paths.journals_dir();
+        let offline = dir.path().join("offline-journals");
+        std::fs::rename(&journals, &offline).unwrap();
+        sweep(&state);
+        std::fs::write(&journals, b"not a directory").unwrap();
+        sweep(&state);
+        std::fs::remove_file(&journals).unwrap();
+        std::fs::rename(&offline, &journals).unwrap();
+        let replay = crate::session_recovery::load(&state, &session)
+            .expect("retained output must reopen after the directory returns");
+        assert_eq!(replay.last_seq.load(Ordering::Acquire), last_seq);
+        assert_eq!(
+            state
+                .storage
+                .session(&session)
+                .unwrap()
+                .unwrap()
+                .journal_bytes,
+            bytes
+        );
+
+        // A successful scan can still retire a genuinely missing journal.
+        std::fs::remove_file(path).unwrap();
+        sweep(&state);
+        assert_eq!(
+            state
+                .storage
+                .session(&session)
+                .unwrap()
+                .unwrap()
+                .replay_status,
+            "deleted"
+        );
+    }
+
     /// 시드와 축출은 데몬이 만드는 저널 이름만 센다: 정규형 UUID v4의
     /// `<id>.mtj`와 숫자 접미사 `<id>.mtj.<k>`.
     #[test]
@@ -1085,7 +1216,7 @@ mod tests {
         let not_a_file = dir.path().join(format!("{other}.mtj"));
         std::fs::create_dir(&not_a_file).unwrap();
 
-        let runs = journal_runs(dir.path());
+        let runs = journal_runs(dir.path(), None).unwrap();
         assert_eq!(runs.len(), 1);
         let run = &runs[id.as_str()];
         assert_eq!(run.bytes, 27);

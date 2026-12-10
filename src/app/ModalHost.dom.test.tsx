@@ -31,7 +31,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function render(controller: Partial<SessionController> = { cancelQuit, quitPending: false }): void {
+function render(controller: Partial<SessionController> = { cancelQuit, quitPending: false, clearSearchHighlights: vi.fn() }): void {
   act(() => root.render(
     <ControllerContext.Provider value={controller as SessionController}>
       <ModalHost platform="darwin" />
@@ -105,4 +105,25 @@ describe("ModalHost", () => {
       usePreferences.getState().setQuitBehavior(previous);
     }
   });
+});
+
+
+it.each([{ name: "Tab", shiftKey: false }, { name: "Shift+Tab", shiftKey: true }])("모달의 끝에서 $name도 뒤의 터미널로 빠지지 않고 안에서 순환한다", ({ shiftKey }) => {
+  const terminal = document.createElement("textarea");
+  document.body.appendChild(terminal);
+  try {
+    useWorkbenchStore.getState().openModal({ kind: "notice", message: "too large" });
+    render();
+    const button = host.querySelector<HTMLButtonElement>("button")!;
+    expect(document.activeElement).toBe(button);
+    const event = new KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true, cancelable: true });
+    act(() => { button.dispatchEvent(event); });
+    // happy-dom은 기본 Tab 이동을 수행하지 않으므로, 막지 못한 경우만 브라우저처럼 뒤로 볼낸다.
+    if (!event.defaultPrevented) terminal.focus();
+    expect(useWorkbenchStore.getState().modal?.kind).toBe("notice");
+    expect(document.activeElement).toBe(button);
+    expect(event.defaultPrevented).toBe(true);
+  } finally {
+    terminal.remove();
+  }
 });

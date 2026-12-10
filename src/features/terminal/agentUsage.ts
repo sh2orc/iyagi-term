@@ -16,9 +16,10 @@ import type { AgentUsageLimitWindow } from "../../generated/AgentUsageLimitWindo
 /** 리셋이 지나도 이 유예 동안은 배지를 둔다 — 경계에서 흔들리지 않게. */
 export const USAGE_LIMIT_EXPIRY_GRACE_MS = 120_000;
 
-const NO_RESET_SENTINEL = Number.MAX_SAFE_INTEGER;
-
-/** 막힌(≥100%) 창 중 리셋이 가장 이른 것. 동률이면 5시간 창. 없으면 null. */
+/**
+ * 막힌(≥100%) 창 중 리셋이 가장 늦은 것 — 막힌 창이 모두 풀려야 다시 쓸 수 있다(5시간 창이
+ * 먼저 풀려도 주간 창이 100%면 여전히 막혀 있다). 동률이면 5시간 창. 없으면 null.
+ */
 export function blockedWindow(
   agent: AgentStatus | null | undefined,
   nowMs = Date.now(),
@@ -26,13 +27,13 @@ export function blockedWindow(
   const limits = agent?.usage_limits ?? null;
   if (!limits) return null;
   let best: AgentUsageLimitWindow | null = null;
-  let bestAt = NO_RESET_SENTINEL;
+  let bestAt: number | null = null;
   const provider = nowMs - limits.observed_at_unix_ms < SUBSCRIPTION_POLL_MS ? limits.provider_window : null;
   for (const window of [limits.five_hour, limits.seven_day, provider]) {
     if (!window || window.used_percent < 100 || !usageLimitVisible(window.resets_at_unix_ms, nowMs)) continue;
     // 리셋을 모르는 창은 정적 배지 폴백 — 시각을 아는 창이 항상 이긴다.
-    const at = window.resets_at_unix_ms ?? NO_RESET_SENTINEL;
-    if (best === null || at < bestAt) {
+    const at = window.resets_at_unix_ms ?? null;
+    if (best === null || (at !== null && (bestAt === null || at > bestAt))) {
       best = window;
       bestAt = at;
     }

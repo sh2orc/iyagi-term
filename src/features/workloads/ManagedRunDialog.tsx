@@ -281,6 +281,8 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
       {programCheck && !programCheck.ok ? (
         <div className="workload-notice notice-warn" role="alert">
           <pre>{programCheck.message}</pre>
+          {/* 경로 칸은 이 양식이 아니라 프로필에 있다 — 같은 단추가 긴 양식 맨 아래에만 있어 찾기 어려웠다. */}
+          {props.onOpenProfiles ? <button type="button" onClick={props.onOpenProfiles}>{t("managed.editProfile")}</button> : null}
         </div>
       ) : null}
 

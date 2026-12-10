@@ -7,7 +7,7 @@
  */
 
 import type { DaemonClient } from "../daemon/client";
-import { useI18n, useI18nStore, type Language } from "../../i18n";
+import { detectLanguage, useI18n, useI18nStore, type Language } from "../../i18n";
 import { usePreferences, type ThemePreference } from "../../store/preferences";
 import { SettingRow, SettingSelect } from "./controls";
 import { LoginAgentRow } from "./LoginAgentRow";
@@ -20,7 +20,7 @@ const [languageItem, themeItem, daemonRestartItem, loginAgentItem] = itemsInGrou
 type LanguageChoice = "auto" | Language;
 
 export function GeneralPanel({ client, platform }: { client?: DaemonClient; platform?: Platform }): JSX.Element {
-  const { t, language } = useI18n();
+  const { t } = useI18n();
   const stored = useI18nStore((s) => s.language);
   const setLanguage = useI18nStore((s) => s.setLanguage);
   const theme = usePreferences((s) => s.theme);
@@ -37,7 +37,8 @@ export function GeneralPanel({ client, platform }: { client?: DaemonClient; plat
             id={id}
             value={stored ?? "auto"}
             options={[
-              { value: "auto", label: t("settings.item.language.auto").replace("{language}", t(`settings.item.language.${language}`)) },
+              // 자동이 고를 언어(시스템 언어)를 보인다 — 지금 고른 언어를 보이면 "자동 (한국어)"를 골랐는데 영어가 된다.
+              { value: "auto", label: t("settings.item.language.auto").replace("{language}", t(`settings.item.language.${detectLanguage()}`)) },
               { value: "ko", label: t("settings.item.language.ko") },
               { value: "en", label: t("settings.item.language.en") },
             ]}

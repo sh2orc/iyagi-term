@@ -185,7 +185,8 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
     const picked = pickFor(role);
     const known = (bindings ?? []).some((binding) => binding.id === picked);
     return (
-      <div className="mission-team-row" key={role} data-testid={`team-row-${role}`}>
+      // 팀 목록의 할 일 행(단추)과 class를 나누어 쓴다 — 같은 이름이면 손가락 커서·강조 테두리가 붙고 격자가 덮였다.
+      <div className="mission-team-editor-row" key={role} data-testid={`team-row-${role}`}>
         <label>
           {roleLabel(t, role)}
           <select

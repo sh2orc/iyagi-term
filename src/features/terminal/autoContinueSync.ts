@@ -21,6 +21,9 @@ export function autoContinueReasonText(reason: string | null | undefined): strin
       return t(`autoContinue.reason.${reason}`);
     // `continue`는 입력했지만 Enter를 보내지 못했다(자동 입력과 같은 이유 문구).
     case "left-unsent":
+    // 오류를 낸 AI CLI가 없거나 입력을 받지 않아 아무것도 치지 않았다.
+    case "agent-missing":
+    case "cli-not-reading":
       return t(`automation.reason.${reason}`);
     default:
       return reason;

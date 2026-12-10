@@ -2,7 +2,7 @@
 //!
 //! Deterministic load programs used by backend/UI acceptance tests
 //! (spec `06-verification.md` §2). Calls no LLM and touches only its given
-//! temp working directory. Modes: echo, flood, tui, memory, cpu, tree,
+//! temp working directory. Modes: echo, then, flood, tui, memory, cpu, tree,
 //! escape, side-effect, gate-observer, io, exit, agent-fake.
 
 mod app_server;
@@ -42,7 +42,17 @@ enum Mode {
         pure: bool,
     },
     /// Echo raw stdin bytes back on stdout (UTF-8 split / paste comparison).
-    Echo,
+    Echo {
+        /// Unix: read key by key without terminal echo first, like an AI CLI.
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Run `command` in this terminal and wait for it, then `echo` — the shell
+    /// an AI CLI leaves behind when it exits.
+    Then {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// An AI CLI prompt with paste detection (Claude Code, Codex): an Enter read
     /// on its own submits, an Enter read in the same chunk as text becomes a
     /// newline in the prompt. Checks that injected input sends text and Enter
@@ -149,7 +159,8 @@ fn main() {
             Ok(()) => 0,
             Err(_) => 1,
         },
-        Mode::Echo => modes::echo(),
+        Mode::Echo { raw } => modes::echo(raw),
+        Mode::Then { command } => modes::then(&command),
         Mode::PastePrompt { poll_ms } => modes::paste_prompt(poll_ms),
         Mode::Flood {
             bytes,

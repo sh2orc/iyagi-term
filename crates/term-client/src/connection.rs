@@ -27,7 +27,8 @@ use uuid::Uuid;
 
 use term_contracts::error::{ErrorCode, RpcError};
 use term_contracts::rpc::{
-    self, Frame, FrameError, HelloParams, HelloResult, HelloRole, RpcRequest, RpcResponse,
+    self, Frame, FrameError, HelloParams, HelloResult, HelloRole, PairHelloResult, RpcRequest,
+    RpcResponse,
 };
 
 use crate::codec;
@@ -254,6 +255,53 @@ impl EventSink {
     }
 }
 
+pub async fn pair(
+    stream: BoxedStream,
+    pairing_code: &str,
+    device_name: &str,
+) -> Result<PairHelloResult, BridgeError> {
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
+    let hello_id = Uuid::new_v4().to_string();
+    let params = HelloParams {
+        client_id: String::new(),
+        token: String::new(),
+        role: HelloRole::Pair,
+        pairing_code: Some(pairing_code.to_owned()),
+        device_name: Some(device_name.to_owned()),
+    };
+    let request = RpcRequest::new(
+        hello_id.clone(),
+        rpc::methods::HELLO,
+        serde_json::to_value(params).expect("pair hello serializes"),
+    );
+    codec::write_frame(
+        &mut write_half,
+        &serde_json::to_value(request).expect("pair request serializes"),
+    )
+    .await?;
+    let response = timeout(HELLO_TIMEOUT, async {
+        loop {
+            let value = codec::read_frame(&mut read_half).await?;
+            if let Ok(Frame::Response(response)) = Frame::from_json(value) {
+                if response.id == hello_id {
+                    return Ok::<RpcResponse, BridgeError>(response);
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| BridgeError::daemon_unavailable("daemon pair hello timed out"))??;
+    if let Some(error) = response.error {
+        return Err(BridgeError::Rpc(error));
+    }
+    serde_json::from_value(response.result.unwrap_or(Value::Null)).map_err(|error| {
+        BridgeError::Rpc(RpcError::new(
+            ErrorCode::ProtocolMismatch,
+            format!("pair hello result malformed: {error}"),
+        ))
+    })
+}
+
 /// One framed daemon connection: hello handshake, an id-matched pending map
 /// for RPCs, a single writer task, and a reader task that broadcasts events.
 pub struct Connection {
@@ -307,6 +355,8 @@ impl Connection {
             client_id: Uuid::new_v4().to_string(),
             token: token.to_string(),
             role,
+            pairing_code: None,
+            device_name: None,
         })
         .map_err(|e| BridgeError::Frame(FrameError::InvalidJson(e.to_string())))?;
         let request = RpcRequest::new(hello_id.clone(), rpc::methods::HELLO, params);
@@ -391,6 +441,11 @@ impl Connection {
                     )));
                 }
                 None
+            }
+            HelloRole::Pair => {
+                return Err(BridgeError::invalid_argument(
+                    "pair hello requires the pairing API",
+                ));
             }
         };
 
@@ -484,12 +539,17 @@ impl Connection {
         let value = serde_json::to_value(&request).expect("rpc request serializes");
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id.to_string(), tx);
-        if self.outgoing.send(value).await.is_err() {
-            self.pending.lock().await.remove(id);
-            return Err(BridgeError::daemon_unavailable("bridge writer closed"));
-        }
-        match tokio::time::timeout(limit, rx).await {
-            Ok(Ok(resp)) => match resp {
+        let exchange = async {
+            if self.outgoing.send(value).await.is_err() {
+                self.pending.lock().await.remove(id);
+                return Err(BridgeError::daemon_unavailable("bridge writer closed"));
+            }
+            rx.await
+                .map_err(|_| BridgeError::daemon_unavailable("connection closed during rpc"))
+        };
+        // The same deadline covers waiting for a writer slot and the daemon's reply.
+        match timeout(limit, exchange).await {
+            Ok(reply) => match reply? {
                 RawResponse::Typed(resp) => match resp.error {
                     Some(err) => Err(BridgeError::Rpc(err)),
                     None => Ok(resp.result.unwrap_or(Value::Null)),
@@ -502,10 +562,6 @@ impl Connection {
                     }
                 }
             },
-            // Reader dropped the pending entry: the connection died mid-call.
-            Ok(Err(_)) => Err(BridgeError::daemon_unavailable(
-                "connection closed during rpc",
-            )),
             // The connection is still up — only this call was slow (a large
             // journal search, a snapshot under load). BUSY lets the client
             // retry once without tearing down every session's output route,
@@ -876,6 +932,54 @@ mod tests {
         peer.await.unwrap();
         assert_eq!(err.code, ErrorCode::StaleEpoch);
         assert!(!err.retryable);
+    }
+
+    #[tokio::test]
+    async fn rpc_deadline_expires_in_the_writer_queue_without_sending_the_request() {
+        let (client, mut daemon) = duplex(4096);
+        let peer = tokio::spawn(async move {
+            let hello = read_request(&mut daemon).await;
+            write_value(
+                &mut daemon,
+                json!({"v": 1, "id": hello["id"], "result": hello_result_json(DATA_TOKEN)}),
+            )
+            .await;
+            let next = read_request(&mut daemon).await;
+            write_value(
+                &mut daemon,
+                json!({"v": 1, "id": next["id"], "result": true}),
+            )
+            .await;
+            next["id"].clone()
+        });
+        let (conn, _hello, _events) = Connection::open(Box::new(client), "tok", HelloRole::Control)
+            .await
+            .unwrap();
+        // Hold all slots so the writer cannot admit this RPC until we release them.
+        let slots = conn.outgoing.try_reserve_many(WRITER_QUEUE).unwrap();
+        let waiting = conn.call_with_timeout(
+            "expired",
+            "system.snapshot",
+            Value::Null,
+            Duration::from_millis(30),
+        );
+        let error = timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("the RPC deadline must also bound the wait for a writer slot")
+            .unwrap_err()
+            .into_rpc();
+        assert_eq!(error.code, ErrorCode::Busy);
+        assert!(error.retryable);
+        assert!(conn.pending.lock().await.is_empty());
+        assert!(!conn.is_closed());
+
+        drop(slots);
+        let response = conn
+            .call("fresh", "system.snapshot", Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(peer.await.unwrap(), "fresh");
+        assert_eq!(response, true);
     }
 
     #[tokio::test]

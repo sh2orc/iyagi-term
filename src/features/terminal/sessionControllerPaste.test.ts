@@ -183,10 +183,35 @@ describe("SessionController paste", () => {
     pipeline.dispose();
   });
 
+  it("다른 탭으로 전환한 뒤에는 숨은 탭의 다른 pane으로 동기 입력을 본내지 않는다", () => {
+    const { controller, sent } = setup();
+    useWorkbenchStore.setState({
+      broadcastInput: true,
+      activeTabId: "tab-2",
+      tabs: [
+        {
+          kind: "terminal",
+          id: "tab-1",
+          title: "origin",
+          root: {
+            kind: "split", id: "sp-1", axis: "row", ratio: 0.5,
+            first: { kind: "leaf", id: "leaf-1", session_id: null, view_id: "view-1" },
+            second: { kind: "leaf", id: "leaf-2", session_id: null, view_id: "view-2" },
+          },
+        },
+        { kind: "terminal", id: "tab-2", title: "visible", root: { kind: "leaf", id: "leaf-3", session_id: null, view_id: "view-3" } },
+      ],
+    });
+    controller.pasteText("pwd", "leaf-1");
+    expect(sent["view-1"]).toEqual(["pwd"]);
+    expect(sent["view-2"]).toEqual([]);
+  });
+
   it("with broadcast input on, a sibling that is also replaying gets the paste once, not twice", async () => {
     const { controller, pipelines, sent } = setup();
     useWorkbenchStore.setState({
       broadcastInput: true,
+      activeTabId: "tab-1",
       tabs: [{
         kind: "terminal",
         id: "tab-1",
@@ -221,6 +246,7 @@ describe("SessionController paste", () => {
     await Promise.all([origin.attach(), sibling.attach()]);
     useWorkbenchStore.setState({
       broadcastInput: true,
+      activeTabId: "tab-1",
       tabs: [{
         kind: "terminal",
         id: "tab-1",

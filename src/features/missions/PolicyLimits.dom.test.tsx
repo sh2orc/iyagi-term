@@ -81,6 +81,23 @@ it("입력을 policy_ceiling으로 맞추고 분 단위 시간을 ms로 바꿔 �
   ui.unmount();
 });
 
+it("범위를 벗어난 값을 맞춘 안내는 낭독되고, 값을 다시 고치면 사라진다", () => {
+  installMockClient();
+  const mission = fakeMission();
+  seedStore({ missions: [mission] });
+  const ui = renderUi(<PolicyLimitsEditor mission={mission} />);
+  const parallel = ui.container.querySelector<HTMLInputElement>("[data-testid=limits-parallel]")!;
+  const notice = () => ui.container.querySelector("[data-testid=limits-clamped]");
+  setValue(parallel, "99");
+  act(() => parallel.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+  expect(parallel.value).toBe("8");
+  expect(notice()?.getAttribute("role")).toBe("status");
+  // 범위 안의 값으로 고친 뒤에는 "맞췄습니다"가 남아 있으면 안 된다.
+  setValue(parallel, "3");
+  expect(notice()).toBeNull();
+  ui.unmount();
+});
+
 it("시간 단위를 바꾸면 같은 시간을 유지하고 24시간 상한으로 맞춘다", async () => {
   const client = installMockClient();
   const mission = fakeMission();

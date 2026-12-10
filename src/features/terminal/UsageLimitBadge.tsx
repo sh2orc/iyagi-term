@@ -29,18 +29,20 @@ export function UsageLimitBadge(props: {
     resetsAtMs === null
       ? t("app.usageLimitNoReset")
       : formatDuration(Math.max(0, resetsAtMs - now), t);
+  // 모래시계는 장식이다 — 낭독기가 버튼마다 "hourglass not done"을 읽지 않게 숨긴다(의미는 title).
+  const icon = <span aria-hidden="true">⏳</span>;
   const className =
     props.variant === "tab"
       ? "tab-badge tab-badge-usage-limit"
       : "pane-usage-limit";
   if (props.onHandoff) return (
     <button type="button" className={className} title={t("app.usageLimitBadge")} onClick={props.onHandoff}>
-      ⏳ {label} · {t("handoff.title")}
+      {icon} {label} · {t("handoff.title")}
     </button>
   );
   return (
     <span className={className} title={t("app.usageLimitBadge")}>
-      ⏳ {label}
+      {icon} {label}
     </span>
   );
 }

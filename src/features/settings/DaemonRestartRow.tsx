@@ -89,7 +89,8 @@ export function DaemonRestartRow({ item, client }: { item: SettingsItemDef; clie
               {phase === "restarting" ? t("settings.item.daemonRestart.restarting") : t("settings.item.daemonRestart.button")}
             </button>
           )}
-          {phase === "failed" ? <p className="setting-error">{t("settings.item.daemonRestart.failed")}</p> : null}
+          {/* 성공 문구(role=status)처럼 실패도 화면 낭독기에 알린다 — 로그인 시 실행 행의 오류와 같다. */}
+          {phase === "failed" ? <p className="setting-error" role="alert">{t("settings.item.daemonRestart.failed")}</p> : null}
         </div>
       )}
     </SettingRow>

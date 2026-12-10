@@ -1,4 +1,5 @@
 import { useI18n } from "../../i18n";
+import "./fileChangeApproval.css";
 
 interface Change { path: string; diff: string; kind: { type: "add" | "delete" | "update"; move_path?: string | null } }
 export interface FileChangeRequest { reason: string | null; grant_root: string | null; details_available: boolean; changes: Change[] | null }
@@ -26,6 +27,22 @@ export function fileChangeRequest(text: string | null | undefined): FileChangeRe
   } catch { return null; }
 }
 
+/**
+ * Per-line diff tone. Codex sends a unified diff for updates (only lines after the first @@ are changes)
+ * and the file body for adds and deletes, so every line of those is added or removed.
+ */
+export function diffLines(kind: Change["kind"]["type"], diff: string): { text: string; tone: "add" | "del" | "hunk" | null }[] {
+  let inHunk = false;
+  return diff.split("\n").map((text) => {
+    if (kind !== "update") return { text, tone: kind === "add" ? "add" : "del" };
+    if (text.startsWith("@@")) {
+      inHunk = true;
+      return { text, tone: "hunk" };
+    }
+    return { text, tone: !inHunk ? null : text.startsWith("+") ? "add" : text.startsWith("-") ? "del" : null };
+  });
+}
+
 export function FileChangeApproval({ request }: { request: FileChangeRequest }): JSX.Element {
   const { t } = useI18n();
   return <div className="mission-file-approval" data-testid="file-change-approval">
@@ -35,7 +52,9 @@ export function FileChangeApproval({ request }: { request: FileChangeRequest }):
     {request.changes?.map((change, index) => <div key={index}>
       <strong>{t(`missions.decision.file.${change.kind.type}`)}: <code>{change.path}</code></strong>
       {change.kind.move_path != null ? <p>{t("missions.decision.moveTo", { path: change.kind.move_path })}</p> : null}
-      <pre>{change.diff}</pre>
+      <pre>{diffLines(change.kind.type, change.diff).map((line, lineIndex) => (
+        <span key={lineIndex} className={line.tone ? `diff-${line.tone}` : undefined}>{lineIndex > 0 ? "\n" : ""}{line.text}</span>
+      ))}</pre>
     </div>)}
   </div>;
 }

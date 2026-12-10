@@ -79,13 +79,15 @@ export const PolicyEditor = memo(function PolicyEditor(props: PolicyEditorProps)
       )}
 
       <div className="policy-numbers">
-        <label>
+        {/* for 없이 감싸면 첫 단추("−")가 라벨 대상이 되어, 라벨 글자만 눌러도 예약이 줄었다. */}
+        <label htmlFor={`${idPrefix}-reservation`}>
           {t("policy.reservation")}
           <span className="stepper">
             <button type="button" aria-label={t("policy.reservation.decrease")} onClick={() => stepReservation(-0.25)}>
               −
             </button>
             <input
+              id={`${idPrefix}-reservation`}
               type="number"
               min={MIN_RESERVATION_GIB}
               step={0.25}

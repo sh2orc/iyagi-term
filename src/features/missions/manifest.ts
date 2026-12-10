@@ -92,12 +92,16 @@ export function manifestChangeLabelKey(change: string): string | null {
 
 /** 파일 크기 표기: 512 B, 3.2 KiB, 1.5 MiB. */
 export function formatManifestBytes(bytes: number): string {
-  const trim = (value: number) => {
-    const rounded = Math.round(value * 10) / 10;
-    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
-  };
-  if (bytes >= 1024 * 1024 * 1024) return `${trim(bytes / (1024 * 1024 * 1024))} GiB`;
-  if (bytes >= 1024 * 1024) return `${trim(bytes / (1024 * 1024))} MiB`;
-  if (bytes >= 1024) return `${trim(bytes / 1024)} KiB`;
-  return `${bytes} B`;
+  if (!(bytes >= 1024)) return `${bytes} B`;
+  const units = ["KiB", "MiB", "GiB"];
+  const round = (value: number) => Math.round(value * 10) / 10;
+  let size = bytes / 1024;
+  let unit = 0;
+  // 반올림 결과가 1024가 되면 다음 단위로 올린다(1023.96 KiB → 1 MiB, workspaceUsage와 같은 규칙).
+  while (round(size) >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  const rounded = round(size);
+  return `${Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)} ${units[unit]}`;
 }

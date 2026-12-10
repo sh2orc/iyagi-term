@@ -184,6 +184,8 @@ impl OpencodeAdapter {
         let mut terminal = false;
         let mut text_parts = HashMap::<String, String>::new();
         let mut retained_bytes = 0usize;
+        // Whether the activity tail ends on a line boundary (see codex::activity_line).
+        let mut at_line_start = true;
         let stream = self.transport.event_stream("/event", &mut |event| {
             if terminal {
                 return false;
@@ -343,6 +345,7 @@ impl OpencodeAdapter {
                     text_parts.insert(key, next);
                     retained_bytes = total;
                     if !chunk.is_empty() {
+                        at_line_start = chunk.ends_with('\n');
                         emit(AdapterEvent::Activity {
                             run_id: run_id.clone(),
                             fencing_token: token,
@@ -401,6 +404,21 @@ impl OpencodeAdapter {
                 "session.error" => {
                     self.fail_provider(run_id, token, &props["error"], &mut emit);
                     terminal = true;
+                }
+                "session.status" if props["status"]["type"] == "retry" => {
+                    // OpenCode backs off between attempts on its own; say so
+                    // instead of going quiet. The attempt number only: the
+                    // status message and action carry provider text.
+                    let body = match props["status"]["attempt"].as_u64() {
+                        Some(attempt) => format!("[provider error, retry {attempt}]"),
+                        None => "[provider error, will retry]".to_owned(),
+                    };
+                    emit(AdapterEvent::Activity {
+                        run_id: run_id.clone(),
+                        fencing_token: token,
+                        chunk: super::codex::activity_line(&body, at_line_start),
+                    });
+                    at_line_start = true;
                 }
                 "session.idle" | "session.status"
                     if kind == "session.idle" || props["status"]["type"] == "idle" =>
@@ -618,9 +636,15 @@ impl OpencodeAdapter {
             Some("ContextOverflowError" | "MessageOutputLengthError") => Code::ContextTooLarge,
             Some("StructuredOutputError") => Code::ResultInvalid,
             Some("MessageAbortedError") => Code::OutcomeUnknown,
-            Some("APIError") if provider_error["data"]["statusCode"] == 429 => {
-                Code::ProviderRateLimited
-            }
+            // OpenCode passes the provider's HTTP status through and does not
+            // retry a non-retryable 4xx itself, so a mission retry cannot fix
+            // these either (OpenCode 1.15.5 `fromError`).
+            Some("APIError") => match provider_error["data"]["statusCode"].as_u64() {
+                Some(429) => Code::ProviderRateLimited,
+                Some(401 | 403) => Code::AuthRequired,
+                Some(404) => Code::ModelUnavailable,
+                _ => Code::ProviderUnavailable,
+            },
             _ => Code::ProviderUnavailable,
         };
         if code == Code::OutcomeUnknown {

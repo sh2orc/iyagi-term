@@ -2138,6 +2138,29 @@ describe("AutomationPage", () => {
     expect(entries).toEqual([approval, other, outcome]);
   });
 
+  it("기록 펼침 이름은 해당 행의 표시 정보만 참조하고 입력과 상세 사유를 읽지 않는다", async () => {
+    const el = await render(fakeClient({ rules: [rule()], history: [
+      { rule_id: "r-1", session_id: "sess-a", at_ms: 3000, change: "fired", text: "input-only" },
+      { rule_id: "old", session_id: "closed", at_ms: 2000, name: "검토", change: "failed", detail: "detail-only" },
+      { rule_id: "old", at_ms: 1000, name: "password=hidden", change: "held", text: "hidden" },
+    ] }));
+    await openHistory(el);
+    const rows = el.querySelectorAll(".automation-history-row");
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      const summary = row.querySelector("summary")!;
+      const ids = summary.getAttribute("aria-labelledby")!.split(" ");
+      const labels = ids.map(id => document.getElementById(id));
+      expect(labels.every(label => label && row.contains(label))).toBe(true);
+      const name = labels.map(label => label!.textContent).join(" ");
+      expect(name).toContain(t("automation.history.details"));
+      for (const selector of [".automation-history-rule", ".automation-history-change", ".automation-history-time"]) {
+        expect(name).toContain(row.querySelector(selector)!.textContent);
+      }
+      expect(name).not.toMatch(/input-only|detail-only|hidden/);
+    }
+  });
+
   it("기록 결과 복사는 선택한 입력의 공백과 줄바꿈을 보존하고 실패 행은 상세 사유를 복사한다", async () => {
     const text = "  변경 검토\n다음 단계  ";
     const writeText = vi.fn(async (_text: string) => undefined);

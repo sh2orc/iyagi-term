@@ -3266,6 +3266,7 @@ const HistoryRow = memo(function HistoryRow(props: {
 }): JSX.Element {
   const { t, language } = useI18n();
   const entry = maskEntry(props.entry);
+  const rowId = useId();
   const [expanded, setExpanded] = useState(false);
   const reason = automationReasonText(entry.reason_code, t);
   const name = entry.name ?? props.ruleName ?? t("automation.title");
@@ -3277,13 +3278,14 @@ const HistoryRow = memo(function HistoryRow(props: {
   const result = useDetail ? entry.detail : text;
   return (
     <li className={`automation-history-row change-${entry.change}`}>
-      <span className="automation-history-time">{time}</span>
-      <span className="automation-history-change">{t(changeKey(entry.change))}</span>
+      <span id={rowId + "-time"} className="automation-history-time">{time}</span>
+      <span id={rowId + "-change"} className="automation-history-change">{t(changeKey(entry.change))}</span>
       {props.ruleName !== undefined ? (
         // 이 입력을 만든 규칙을 목록에서 찾지 않고 바로 고친다(규칙 카드의 "편집"과 같다).
         // 요청이 진행 중인 동안은 글자로 바꾸지 않고 눌리지 않게만 한다 — 깜빡이지 않게.
         <button
           type="button"
+          id={rowId + "-rule"}
           className="automation-target-name automation-history-rule"
           title={t("automation.form.edit")}
           disabled={!props.onEditRule}
@@ -3292,13 +3294,15 @@ const HistoryRow = memo(function HistoryRow(props: {
           {name}
         </button>
       ) : (
-        <span className="automation-history-rule" title={name}>
+        <span id={rowId + "-rule"} className="automation-history-rule" title={name}>
           {name}
         </span>
       )}
       {text || entry.detail || entry.change === "failed" ? (
         <details className="automation-history-text" onToggle={e => setExpanded(e.currentTarget.open)}>
-          <summary>{t("automation.history.details")}</summary>
+          <summary aria-labelledby={`${rowId}-details ${rowId}-rule ${rowId}-change ${rowId}-time${sessionId ? ` ${rowId}-target` : ""}`}>
+            <span id={rowId + "-details"}>{t("automation.history.details")}</span>
+          </summary>
           {text && <code>{text}</code>}
           {expanded && (
             <>
@@ -3319,6 +3323,7 @@ const HistoryRow = memo(function HistoryRow(props: {
         props.live ? (
           <button
             type="button"
+            id={rowId + "-target"}
             className="automation-target-name"
             title={t("search.journal.goto")}
             onClick={() => revealSession(sessionId)}
@@ -3326,7 +3331,7 @@ const HistoryRow = memo(function HistoryRow(props: {
             {props.labelFor(sessionId)}
           </button>
         ) : (
-          <span className="automation-history-target">{props.labelFor(sessionId)}</span>
+          <span id={rowId + "-target"} className="automation-history-target">{props.labelFor(sessionId)}</span>
         )
       ) : null}
       {reason ? <span className="automation-history-reason">{reason}</span> : null}

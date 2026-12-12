@@ -483,6 +483,7 @@ export function AutomationPage({ client, handoffController }: {
   const fires = useMemo(() => pendingFor(client, pendingFires), [client]);
   const saves = useMemo(() => pendingFor(client, pendingSaves), [client]);
   const firingIds = useStore(fires);
+  const executionBlocked = (ruleId: string) => loadError !== null || firingIds.includes(ruleId);
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const pendingRequests = useRef<Set<string>>(new Set());
   const startRequest = useCallback((key: string): boolean => {
@@ -943,7 +944,8 @@ export function AutomationPage({ client, handoffController }: {
     }, ruleRequestErrorText), [run, t]);
 
   const runExecution = useCallback(async (ruleId: string, execute: () => Promise<void>) => {
-    if (fires.getState().includes(ruleId)) return;
+    // 전송 접수 뒤 조회가 끊기면 카드에는 아직 실행 전 상태가 남아 있을 수 있다.
+    if (useAutomationStore.getState().error !== null || fires.getState().includes(ruleId)) return;
     fires.setState(ids => [...ids, ruleId], true);
     try {
       await execute();
@@ -1832,8 +1834,8 @@ export function AutomationPage({ client, handoffController }: {
                           || rule.spec.target.session_ids.some((id) => live.some((l) => l.sessionId === id)))))
                   }
                   scopeChanged={rule.rule_id === changedScopeId}
-                  executionPending={firingIds.includes(rule.rule_id)}
-                  canFireNow={rule.rule_id !== changedScopeId && !firingIds.includes(rule.rule_id)
+                  executionBlocked={executionBlocked(rule.rule_id)}
+                  canFireNow={rule.rule_id !== changedScopeId && !executionBlocked(rule.rule_id)
                     && rule.targets.some(canFireTargetNow)}
                   busy={busy || pendingKeys.has(PAUSE_ALL_KEY) || pendingKeys.has(ruleErrorKey(rule.rule_id))}
                   error={actionError?.key === ruleErrorKey(rule.rule_id) ? actionError.message : null}
@@ -2685,7 +2687,7 @@ function RuleCard(props: {
   confirmingDelete: boolean;
   canResume: boolean;
   scopeChanged: boolean;
-  executionPending: boolean;
+  executionBlocked: boolean;
   canFireNow: boolean;
   /** 요청이 진행 중이다 — 멈춤·다시·지금 보내기·삭제는 다시 눌리지 않는다. */
   busy: boolean;
@@ -2766,7 +2768,7 @@ function RuleCard(props: {
           label={props.labelFor(state.session_id)}
           ruleId={rule.rule_id}
           // 검토·복구·초안 동작은 멈춘 대상에만 있다. 나머지는 재시도 버튼이 있을 때만 잠근다.
-          busy={(props.busy && state.phase === "paused") || ((props.busy || props.executionPending) && canRetryAiTarget(state))}
+          busy={(props.busy && state.phase === "paused") || ((props.busy || props.executionBlocked) && canRetryAiTarget(state))}
           onRegenerate={spec.writer && rule.status === "active" ? props.onRegenerate : undefined}
           aiWriter={!!spec.writer}
           onRetryAiTarget={spec.writer && rule.status === "active" ? props.onRetryAiTarget : undefined}

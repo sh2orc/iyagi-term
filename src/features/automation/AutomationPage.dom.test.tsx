@@ -1055,6 +1055,29 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });
 
+  it("전송 뒤 조회 실패 시 이전 상태로 전송·재시도할 수 없고 목록을 다시 읽으면 풀린다", async () => {
+    const failed = rule({
+      spec: { ...rule().spec, text: "", writer: { goal: "검토" } },
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 0, reason_code: "ai-error" }],
+    });
+    const client = fakeClient({ rules: [failed], history: [] });
+    const el = await render(client);
+    const card = el.querySelector<HTMLElement>(".automation-rule")!;
+    const send = () => buttonByText(card, t("automation.list.fireNow"))!;
+    const retry = () => buttonByText(card, t("automation.target.retry"))!;
+    client.automationList.mockRejectedValueOnce(new Error("offline"));
+    await click(send());
+    expect(send().disabled).toBe(true);
+    expect(retry().disabled).toBe(true);
+    expect(buttonByText(card, t("automation.list.pause"))!.disabled).toBe(false);
+    await click(send());
+    await click(retry());
+    await click(el.querySelector(".automation-side > .automation-error button"));
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(send().disabled).toBe(false);
+    expect(retry().disabled).toBe(false);
+  });
+
   it.each(["fire_now", "retry_target"])("%s 응답 전에 다시 열어도 같은 규칙의 실행·재시도만 차단한다", async action => {
     const failed = rule({
       spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },

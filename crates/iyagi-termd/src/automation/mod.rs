@@ -44,7 +44,7 @@ use term_contracts::automation::{
     AutomationTargetPhase, AutomationTargetState, AutomationTrigger, AutomationUpdateParams,
 };
 use term_contracts::error::{ErrorCode, RpcError};
-use term_contracts::ids::{AutomationId, ProcessIdentity, SessionId, WorkloadId};
+use term_contracts::ids::{AutomationId, ProcessIdentity, RequestId, SessionId, WorkloadId};
 use term_contracts::launch::LaunchMode;
 use term_contracts::rpc::RpcEventKind;
 use term_contracts::snapshot::AgentUsageLimits;
@@ -332,6 +332,8 @@ struct Engine {
     rules: Vec<RuleRt>,
     // 저장 시각은 상태 갱신에도 바뀐다. 설정 변경만 별도 버전으로 구분한다.
     rule_revisions: HashMap<AutomationId, String>,
+    // 실행을 예약한 요청만 기록한다. 데몬 재시작 시에는 규칙 버전도 새로 발급한다.
+    fire_requests: HashMap<RequestId, (AutomationId, String)>,
     /// 터미널마다 알린 마지막 초안(알린 규칙·시각) — 사람이 그 터미널에서 보낼 때까지 다른 규칙은 또
     /// 알리지 않는다(한 차례에 초안 하나).
     drafted: HashMap<SessionId, (AutomationId, u64)>,
@@ -2636,12 +2638,58 @@ fn check_fire_revision(current: Option<&str>, expected: Option<&str>) -> Result<
     )
 }
 
+// 진행 상태나 목표 본문은 보관하지 않는다. 같은 ID를 다른 규칙·버전에 쓰면 거절한다.
+fn is_fire_replay(
+    accepted: &mut HashMap<RequestId, (AutomationId, String)>,
+    versions: &HashMap<AutomationId, String>,
+    id: &RequestId,
+    rule_id: &AutomationId,
+    revision: &str,
+) -> Result<bool, RpcError> {
+    if let Some((rule, version)) = accepted.get(id) {
+        return if rule == rule_id && version == revision {
+            Ok(true)
+        } else {
+            Err(RpcError::new(
+                ErrorCode::RequestConflict,
+                "fire_now request id already accepted for another rule or revision",
+            ))
+        };
+    }
+    // 유효한 ID를 시간이나 순서만으로 버리면 늦은 재전달이 다시 실행된다.
+    // 삭제·편집으로 버전 검사에서 이미 거절되는 항목만 회수한다.
+    const MAX_REQUESTS: usize = 65_536;
+    if accepted.len() >= MAX_REQUESTS {
+        accepted.retain(|_, (rule, version)| versions.get(rule) == Some(version));
+        if accepted.len() >= MAX_REQUESTS {
+            return Err(RpcError::new(
+                ErrorCode::Busy,
+                "fire_now request limit reached",
+            ));
+        }
+    }
+    Ok(false)
+}
+
 /// `automation.update`.
 pub fn update(
     state: &Arc<DaemonState>,
     params: AutomationUpdateParams,
 ) -> Result<AutomationRuleSnapshot, RpcError> {
     ensure_loaded(state)?;
+    let fire_request = match &params.request_id {
+        Some(id) => {
+            if params.action != Some(AutomationAction::FireNow) {
+                return Err(invalid("request_id requires fire_now"));
+            }
+            let revision = params
+                .expected_rule_revision
+                .as_deref()
+                .ok_or_else(|| invalid("fire_now request_id requires a rule revision"))?;
+            Some((id.clone(), revision))
+        }
+        None => None,
+    };
     let fire_now = params.action == Some(AutomationAction::FireNow);
     let regenerate = params.action == Some(AutomationAction::Regenerate);
     let retry_target = params.action == Some(AutomationAction::RetryTarget);
@@ -2693,6 +2741,19 @@ pub fn update(
                     .map(String::as_str),
                 params.expected_rule_revision.as_deref(),
             )?;
+            if let Some((id, revision)) = &fire_request {
+                if is_fire_replay(
+                    &mut engine.fire_requests,
+                    &engine.rule_revisions,
+                    id,
+                    &params.rule_id,
+                    revision,
+                )? {
+                    // 이미 접수된 실행이다. 현재 상태만 돌려주고 새 대상도 예약하지 않는다.
+                    let current = snapshot_with_context(rt, now, wall, &context);
+                    return Ok(engine.versioned(current));
+                }
+            }
         }
         let was_ended = rt.rule.status == AutomationStatus::Ended;
         let reviving =
@@ -2714,7 +2775,14 @@ pub fn update(
         match params.action {
             Some(AutomationAction::Pause) => rt.pause()?,
             Some(AutomationAction::Resume) => resume(rt, now),
-            Some(AutomationAction::FireNow) => fire_now_targets(rt, &live, now, &mut out)?,
+            Some(AutomationAction::FireNow) => {
+                fire_now_targets(rt, &live, now, &mut out)?;
+                if let Some((id, revision)) = fire_request {
+                    engine
+                        .fire_requests
+                        .insert(id, (params.rule_id.clone(), revision.to_owned()));
+                }
+            }
             Some(AutomationAction::Regenerate) => regenerate_draft(
                 rt,
                 &live,
@@ -3018,6 +3086,30 @@ pub fn delete(state: &Arc<DaemonState>, rule_id: &AutomationId) -> Result<bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fire_request_id_binds_one_rule_and_revision() {
+        let rule = AutomationId::generate();
+        let other = AutomationId::generate();
+        let id = RequestId::generate();
+        let versions = HashMap::from([(rule.clone(), "v1".to_string())]);
+        let mut requests = HashMap::from([(id.clone(), (rule.clone(), "v1".to_string()))]);
+        assert!(is_fire_replay(&mut requests, &versions, &id, &rule, "v1").unwrap());
+        assert!(!is_fire_replay(
+            &mut requests,
+            &versions,
+            &RequestId::generate(),
+            &rule,
+            "v1"
+        )
+        .unwrap());
+        for (target, revision) in [(&other, "v1"), (&rule, "v2")] {
+            let error =
+                is_fire_replay(&mut requests, &versions, &id, target, revision).unwrap_err();
+            assert_eq!(error.code, ErrorCode::RequestConflict);
+            assert!(!error.retryable);
+        }
+    }
 
     #[test]
     fn fire_revision_does_not_fall_back_to_the_current_edit() {

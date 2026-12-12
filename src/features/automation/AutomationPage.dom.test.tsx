@@ -1473,8 +1473,10 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
     await click(buttonByText(card!, t("automation.list.fireNow")));
     expect(client.automationUpdate.mock.calls).toEqual(["old", "new"].map(expected_rule_revision => [
-      { rule_id: ai.rule_id, action: "fire_now", expected_rule_revision },
+      { rule_id: ai.rule_id, action: "fire_now", expected_rule_revision, request_id: expect.any(String) },
     ]));
+    const ids = client.automationUpdate.mock.calls.map(([request]) => request.request_id);
+    expect(ids[1]).not.toBe(ids[0]);
   });
 
   it.each(["fire_now", "retry_target"])("저장 알림이 늦어도 %s 직전에 같은 시각의 다른 설정을 거절한다", async action => {

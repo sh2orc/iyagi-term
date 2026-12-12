@@ -2,6 +2,7 @@
 import type { AutomationAction } from "./AutomationAction";
 import type { AutomationId } from "./AutomationId";
 import type { AutomationSpec } from "./AutomationSpec";
+import type { RequestId } from "./RequestId";
 import type { SessionId } from "./SessionId";
 
 /**
@@ -13,4 +14,4 @@ export type AutomationUpdateParams = { rule_id: AutomationId, expected_rule_revi
 /**
  * `regenerate` 또는 `retry_target`의 대상 터미널.
  */
-session_id?: SessionId | null, };
+session_id?: SessionId | null, request_id?: RequestId, };

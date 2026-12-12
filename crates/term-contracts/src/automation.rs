@@ -23,7 +23,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::ids::{AutomationId, SessionId};
+use crate::ids::{AutomationId, RequestId, SessionId};
 
 /// 규칙이 겨누는 터미널.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -316,6 +316,10 @@ pub struct AutomationUpdateParams {
     /// `regenerate` 또는 `retry_target`의 대상 터미널.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
+    // 버전이 있는 fire_now 한 번의 UUID. 같은 요청을 재전달할 때는 그대로 보낸다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub request_id: Option<RequestId>,
 }
 
 /// `automation.delete` params.

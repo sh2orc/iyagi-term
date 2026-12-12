@@ -1110,7 +1110,9 @@ export function AutomationPage({ client, handoffController }: {
       // 직접 다시 보낸 것이 같은 이유로 실패해도 그 이유를 알린다(토스트가 그렇게 약속한다).
       if (action === "fire_now") forgetFailureNotices(ruleId);
       await c.automationUpdate({
-        rule_id: ruleId, action, ...(revision != null ? { expected_rule_revision: revision } : {}),
+        rule_id: ruleId, action,
+        // 새로 누를 때만 새 ID를 발급한다. 같은 요청을 재전달할 때는 버전과 ID가 함께 간다.
+        ...(revision != null ? { expected_rule_revision: revision, request_id: crypto.randomUUID() } : {}),
       });
       if (action === "fire_now") flashToast(t("automation.toast.fireNow"));
     }, ruleRequestErrorText), [run, t]);

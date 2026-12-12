@@ -987,6 +987,96 @@ fn ending_a_session_while_ai_is_replying_discards_the_pending_draft() {
 }
 
 #[test]
+fn fire_now_deduplicates_across_connections_without_consuming_rejected_ids() {
+    let (started, request) = std::sync::mpsc::channel();
+    let (release, response) = std::sync::mpsc::channel();
+    let mut first = true;
+    let ai = fake_ai_with(move || {
+        if std::mem::take(&mut first) {
+            started.send(()).unwrap();
+            response.recv_timeout(SETTLE).unwrap();
+            "accepted-once".into()
+        } else {
+            "new-explicit-send".into()
+        }
+    });
+    let daemon = spawn("fire-once");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let (mut peer, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let session = live_echo_shell(&mut control);
+    control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "fake" }),
+        )
+        .unwrap();
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [session] },
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "text": "", "writer": { "goal": "Review" }, "submit": true
+        }),
+    )
+    .unwrap();
+    let fire = json!({
+        "rule_id": rule["rule_id"], "action": "fire_now",
+        "expected_rule_revision": rule["rule_revision"], "request_id": uuid_v4()
+    });
+    let send = |c: &mut Client, p: &Value| c.request("automation.update", p.clone());
+    let mut invalid = fire.clone();
+    invalid["request_id"] = json!("bad-id");
+    assert_eq!(
+        send(&mut control, &invalid).unwrap_err()["code"],
+        "INVALID_ARGUMENT"
+    );
+
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let parallel = scope.spawn(|| {
+            barrier.wait();
+            send(&mut peer, &fire).unwrap();
+        });
+        barrier.wait();
+        send(&mut control, &fire).unwrap();
+        parallel.join().unwrap();
+    });
+    request.recv_timeout(SETTLE).unwrap();
+    // 같은 ID면 작성 중에도 성공이다. 다른 ID는 지금 실패해도 소모되면 안 된다.
+    send(&mut peer, &fire).unwrap();
+    let mut next = fire.clone();
+    next["request_id"] = json!(uuid_v4());
+    assert_eq!(send(&mut peer, &next).unwrap_err()["code"], "INVALID_STATE");
+    release.send(()).unwrap();
+    let fired = wait_fired(&mut control, &["failed", "held"]);
+    assert_eq!(fired["text"], "accepted-once");
+    std::thread::sleep(Duration::from_millis(3200));
+    send(&mut control, &next).unwrap();
+    let fired = wait_fired(&mut control, &["failed", "held"]);
+    assert_eq!(fired["text"], "new-explicit-send");
+
+    // 마지막 ID 하나만 기억하면 이전 요청이 다시 실행된다.
+    let current = send(&mut peer, &fire).unwrap();
+    assert_eq!(current["rule"]["targets"][0]["fires"], 2);
+    let saved = send(
+        &mut control,
+        &json!({ "rule_id": rule["rule_id"], "spec": rule["spec"] }),
+    )
+    .unwrap();
+    assert_eq!(
+        send(&mut peer, &fire).unwrap_err()["code"],
+        "REVISION_CONFLICT"
+    );
+    let mut reused = fire.clone();
+    reused["expected_rule_revision"] = saved["rule"]["rule_revision"].clone();
+    assert_eq!(
+        send(&mut peer, &reused).unwrap_err()["code"],
+        "REQUEST_CONFLICT"
+    );
+    assert_eq!(ai.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn fire_now_cannot_reuse_a_revision_after_daemon_restart() {
     let dir = tempfile::tempdir().unwrap();
     let config = Some(common::relaxed_admission(json!({})));

@@ -63,7 +63,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   const ai = createServer((_req, res) => {
     calls++;
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "review-ok" } }] }));
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: `review-ok-${calls}` } }] }));
   });
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -183,6 +183,25 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     expect(outcomes).toEqual(["REVISION_CONFLICT", "accepted"]);
     expect(saved.rule_revision).not.toBe(created.result.rule.rule_revision);
     expect(requests.map(r => r.expected_rule_revision)).toEqual([created.result.rule.rule_revision, saved.rule_revision]);
+
+    if (recovery === "review") {
+      const executions = async () => {
+        const { rules, history } = (await rpc(dir, "automation.list", {})).result;
+        return { calls, fires: rules[0].targets[0].fires,
+          events: history.filter((event: { change: string }) => event.change === "fired").length };
+      };
+      const once = { calls: 1, fires: 1, events: 1 };
+      await expect.poll(executions).toEqual(once);
+      // 응답 유실 후 다른 연결에서 같은 요청을 그대로 재전달한다. 첫 실행은 이미 끝났다.
+      expect(requests[1].request_id).toBeTruthy();
+      expect(requests[1].request_id).not.toBe(requests[0].request_id);
+      // 짧은 중복은 터미널의 3초 간격 제한에도 막힌다. 그 이후의 재전달을 검증한다.
+      await new Promise(resolve => setTimeout(resolve, 3200));
+      await page.evaluate(request => window.__mockDaemon!.client.automationUpdate(request), requests[1]);
+      // 즉시 실행은 다음 엔진 틱(500ms)에 처리된다. 여러 틱이 지나도 추가 호출이나 전송이 없어야 한다.
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      expect(await executions()).toEqual(once);
+    }
   } finally {
     release();
     daemon.kill();

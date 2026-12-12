@@ -85,7 +85,55 @@ for (const scenario of ["owner", "ownerPause"] as const) {
     crossSave({ page, context }, scenario));
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "late" | "typed" | "submitted" | "switch" | "retarget" | "join" | "owner" | "ownerPause") {
+test("두 탭에 같은 AI 결과가 방송돼도 입력·제출·데스크톱 완료 알림은 한 번뿐이다", ({ page, context }) =>
+  crossSave({ page, context }, "broadcast"));
+
+// 탭마다 별도 제어 연결로 같은 실행의 실제 데몬 방송을 받는다. 인증 정보는 Node에만 둔다.
+async function completionStream(dir: string) {
+  const { readFile } = await import("node:fs/promises");
+  const { createConnection } = await import("node:net");
+  const runtime = (name: string) => readFile(join(dir, "runtime", name), "utf8").then(s => s.trim());
+  const token = await runtime("token");
+  const socket = createConnection(await runtime("endpoint"));
+  socket.setTimeout(10000, () => socket.destroy(new Error("completion event timeout")));
+  const hello = Buffer.from(JSON.stringify({
+    v: 1, id: "hello", method: "hello", params: { client_id: randomUUID(), token, role: "control" },
+  }));
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(hello.length);
+  socket.write(Buffer.concat([header, hello]));
+  async function* frames() {
+    let pending = Buffer.alloc(0);
+    for await (const chunk of socket) {
+      pending = Buffer.concat([pending, chunk]);
+      while (pending.length >= 4 && pending.length >= 4 + pending.readUInt32LE()) {
+        const end = 4 + pending.readUInt32LE();
+        yield JSON.parse(pending.subarray(4, end).toString());
+        pending = pending.subarray(end);
+      }
+    }
+    throw new Error("daemon closed the event stream");
+  }
+  const stream = frames();
+  const reply = (await stream.next()).value;
+  expect(reply.id).toBe("hello");
+  expect(reply.error).toBeUndefined();
+  return async () => {
+    const events = [];
+    try {
+      for await (const frame of stream) {
+        if (frame.event !== "automation.changed") continue;
+        events.push(frame.payload);
+        if (frame.payload.change === "ended") break;
+      }
+      return events;
+    } finally {
+      socket.destroy();
+    }
+  };
+}
+
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "late" | "typed" | "submitted" | "switch" | "retarget" | "join" | "owner" | "ownerPause" | "broadcast") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -93,6 +141,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   let daemon = start();
   let exit = once(daemon, "exit");
   let calls = 0;
+  const broadcast = recovery === "broadcast";
   const overlap = recovery === "owner" || recovery === "ownerPause";
   const switching = recovery === "switch" || recovery === "retarget" || recovery === "join";
   const race = recovery === "late" || recovery === "typed" || recovery === "submitted";
@@ -120,7 +169,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     if (recovery === "cancelPending" && calls === 1) {
       res.on("close", () => { disconnected = !res.writableEnded; });
     }
-    if (switching || ((loseReply || edit || race || overlap) && calls === 1)) await blocked;
+    if (switching || ((loseReply || edit || race || overlap || broadcast) && calls === 1)) await blocked;
     if (recovery === "failed") {
       res.destroy();
       return;
@@ -156,8 +205,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       (await rpc(dir, "session.search", { session_id, query })).result.matches.length;
     const launch = async () => {
       const launched = await rpc(dir, "workload.launch", {
-        request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: switching || race || overlap ? process.execPath : IYAGI_FIXTURE,
-        argv: switching || race || overlap ? ["-e", terminal] : ["echo"], env_overrides: {}, mode: "shell", cols: 80, rows: 24, priority: 1,
+        request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: switching || race || overlap || broadcast ? process.execPath : IYAGI_FIXTURE,
+        argv: switching || race || overlap || broadcast ? ["-e", terminal] : ["echo"], env_overrides: {}, mode: "shell", cols: 80, rows: 24, priority: 1,
         policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
       });
       expect(launched.result?.state, JSON.stringify(launched.error)).toBe("RUNNING");
@@ -168,7 +217,9 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const config = { base_url: `http://127.0.0.1:${address.port}/v1`, model: "local" };
     expect((await rpc(dir, "automation.ai.set", config)).error).toBeUndefined();
     const created = await rpc(dir, "automation.create", { spec: {
-      name: "검토", target: { kind: "all" }, trigger: { kind: "idle", quiet_ms: 300_000 },
+      name: "검토",
+      ...(broadcast ? { target: { kind: "sessions", session_ids: [session_id] }, max_fires: 1 } : { target: { kind: "all" } }),
+      trigger: { kind: "idle", quiet_ms: 300_000 },
       text: "", writer: { goal: "기존 목표" }, submit: true, pause_on_user_input: true,
     } });
     expect(created.error).toBeUndefined();
@@ -180,7 +231,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     }
 
     // 잠금을 공유하지 않는 편집기와, 브라우저의 사전 검사를 마친 실행 탭.
-    if (!loseReply && !edit && !stop && !race) await page.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
+    if (!broadcast && !loseReply && !edit && !stop && !race) await page.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
     const runner = await context.newPage();
     const requests: AutomationRuleUpdate[] = [];
     let peerResult: string | undefined;
@@ -193,7 +244,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       await tab.exposeFunction("listRules", async () => prior && tab === page && !peerResult
         ? prior : (await rpc(dir, "automation.list", {})).result);
       await tab.exposeFunction("updateRule", async (params: AutomationRuleUpdate) => {
-        if (tab === runner) {
+        if (tab === runner || broadcast) {
           requests.push(params);
           await gate;
         }
@@ -249,6 +300,64 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     }
     await connect(page);
     await connect(runner);
+    if (broadcast) {
+      release();
+      const tabs = [page, runner];
+      await runner.locator(".automation-rule").getByRole("button", { name: /^지금 보내기/ }).press("Enter");
+      await expect.poll(() => calls).toBe(1);
+      // 두 창이 뒤에 있을 때의 OS 알림 요청만 계측한다. 탭 간 잠금·저장소는 실제 Chromium을 쓴다.
+      for (const tab of tabs) {
+        await tab.evaluate(() => {
+          const client = window.__mockDaemon!.client;
+          const input = client.sessionInput.bind(client);
+          client.sessionInput = params => {
+            performance.mark("tab-input");
+            return input(params);
+          };
+          Object.defineProperty(document, "hidden", { value: true, configurable: true });
+          Object.defineProperty(window, "Notification", { configurable: true, value: class {
+            static permission = "granted";
+            constructor() { performance.mark("desktop-notice"); }
+          } });
+        });
+      }
+      const subscribers = await Promise.all(tabs.map(() => completionStream(dir)));
+      answer();
+      const batches = await Promise.all(subscribers.map(read => read()));
+      expect(batches[0]).toEqual(batches[1]);
+      expect(batches[0].filter(e => e.change === "fired")).toMatchObject([{ session_id, text: "review-ok-1" }]);
+      await Promise.all(tabs.map((tab, i) => tab.evaluate(events => {
+        const client = window.__mockDaemon!.client as unknown as { emit(event: unknown): void };
+        // 실시간 방송 뒤 동일 프레임까지 재전달한다.
+        for (const payload of [...events, ...events]) client.emit({ kind: "automation.changed", payload });
+      }, batches[i])));
+      for (const tab of tabs) {
+        await expect(tab.locator(".automation-status.status-ended")).toHaveText("끝남");
+        await expect.poll(() => tab.evaluate(async () => {
+          const { useAutomationStore } = await import("/src/features/automation/automationStore.ts");
+          const { useNotificationStore } = await import("/src/features/notifications/notificationStore.ts");
+          const { rules, history } = useAutomationStore.getState();
+          return {
+            state: rules[0]?.status,
+            fires: rules[0]?.targets[0]?.fires,
+            inputs: performance.getEntriesByName("tab-input").length,
+            sent: history.filter(e => e.change === "fired").length,
+            notices: useNotificationStore.getState().items.filter(item => item.kind === "automation").length,
+          };
+        })).toEqual({ state: "ended", fires: 1, inputs: 0, sent: 1, notices: 1 });
+      }
+      await expect.poll(() => matches("SENT[review-ok-1]")).toBe(1);
+      expect(await matches("SENT[")).toBe(1);
+      expect(await matches("LINE[review-ok-1]")).toBe(1);
+      expect(calls).toBe(1);
+      expect(requests).toHaveLength(1);
+      // 두 탭에서 이미 큐에 넣은 알림까지 모두 끝난 뒤 센다.
+      await page.evaluate(() => navigator.locks.request("iyagi.desktop-notices.v1", () => undefined));
+      const counts = await Promise.all(tabs.map(tab => tab.evaluate(() =>
+        performance.getEntriesByName("desktop-notice").length)));
+      expect(counts.sort()).toEqual([0, 1]);
+      return;
+    }
     if (overlap) {
       release();
       const first = runner.locator(".automation-rule").filter({ hasText: "기존 목표" });

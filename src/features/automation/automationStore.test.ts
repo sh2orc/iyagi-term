@@ -604,6 +604,57 @@ describe("startAutomationSync", () => {
     }
   });
 
+  it("실시간과 조회 복구가 같은 OS 알림을 공유하되 새 결과와 탭별 알림 센터는 유지한다", async () => {
+    const doc = { hidden: true, addEventListener() {}, removeEventListener() {} };
+    vi.stubGlobal("document", doc);
+    let saved = "";
+    vi.stubGlobal("localStorage", {
+      getItem: () => saved || null,
+      setItem: (_key: string, value: string) => { saved = value; },
+    });
+    let queue = Promise.resolve();
+    vi.stubGlobal("navigator", { locks: {
+      request: (_key: string, fn: () => void) => (queue = queue.then(fn)),
+    } });
+    const shown: string[] = [];
+    vi.stubGlobal("Notification", class {
+      static permission = "granted";
+      constructor(_title: string, options: NotificationOptions) { shown.push(options.tag!); }
+    });
+    const event: AutomationChangedPayload = { rule_id: "r-1", change: "ended", at_ms: 41, name: "private title", text: "private result" };
+    const live = harness();
+    let stop = startAutomationSync(live.client);
+    try {
+      await settle();
+      live.emit(event);
+      await queue;
+      expect(shown).toHaveLength(1);
+      expect(saved).not.toContain("private");
+      stop();
+      useNotificationStore.setState({ items: [] });
+      let history: AutomationChangedPayload[] = [];
+      const peer = harness(async () => ({ ...EMPTY, history }));
+      stop = startAutomationSync(peer.client);
+      await settle();
+      history = [event];
+      peer.emit({ change: "fired" });
+      await settle();
+      await queue;
+      expect(useNotificationStore.getState().items).toHaveLength(1);
+      expect(shown).toHaveLength(1);
+      peer.emit({ ...event, at_ms: 42 });
+      await queue;
+      expect(new Set(shown).size).toBe(2);
+      peer.emit({ ...event, at_ms: 43 });
+      doc.hidden = false;
+      await queue;
+      expect(shown).toHaveLength(2);
+    } finally {
+      stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("규칙이 멈추거나(키·요청 거절) 끝나면 창이 숨어 있을 때 데스크톱 알림으로 알린다 — 조용한 변화는 알리지 않는다", async () => {
     // 밤새 돌린 규칙: 창이 숨어 있는 동안 토스트는 보이지 않고 4초면 사라진다. 키가 거절돼
     // 멈추거나 끝낼 시각에 끝난 것은 알림 센터에만 남았다 — 돌아온 사람은 멈춘 줄도 몰랐다.

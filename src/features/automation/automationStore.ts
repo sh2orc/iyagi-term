@@ -272,7 +272,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
     });
     if (!added) return;
     flashToast(title);
-    maybeDesktopNotify(t("automation.title"), title);
+    maybeDesktopNotify(t("automation.title"), title, changeId(payload));
   };
   const refresh = (): void => {
     if (stopped) return;
@@ -350,7 +350,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
     // 알림 센터에 남는 변화는 창이 숨어 있으면 데스크톱으로도 알린다. 규칙이 사람 없이 멈춰
     // 있거나(키·요청 거절) 끝난 채로 밤이 지나가면, 돌아와서 토스트는 사라지고 창만 멈춰
     // 있는 상태였다 — 일시적 실패(failed)는 알리면서 멈춤·끝은 알리지 않았던 것과 반대다.
-    maybeDesktopNotify(t("automation.title"), title);
+    maybeDesktopNotify(t("automation.title"), title, changeId(payload));
   });
   // 모든 터미널 규칙은 새 터미널을 틱에서 붙이고, 보류·감시 전환은 이벤트가 없다 —
   // 살아 있는 규칙이 있을 때만 가끔 다시 읽어 배지를 맞춘다. 창이 숨어 있으면 배지를 볼

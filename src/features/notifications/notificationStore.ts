@@ -182,12 +182,43 @@ export function requestDesktopPermission(): void {
   }
 }
 
-export function maybeDesktopNotify(title: string, body: string): void {
+// 한 데몬의 방송을 탭마다 받는다. 각 탭의 알림 센터는 유지하고 OS 알림만 공유한다.
+const DESKTOP_CLAIMS = "iyagi.desktop-notices.v1";
+
+function notifyOnce(id: string, show: () => boolean): void {
+  let recent: string[] = [];
   try {
-    if (typeof document !== "undefined" && document.hidden === false) return;
+    const saved: unknown = JSON.parse(localStorage.getItem(DESKTOP_CLAIMS) ?? "[]");
+    if (Array.isArray(saved)) recent = saved.filter(entry => typeof entry === "string");
+  } catch {
+    // 저장소가 차단된 창에서도 같은 tag의 알림은 브라우저가 대체할 수 있다.
+  }
+  if (recent.includes(id) || !show()) return;
+  try {
+    // 데몬의 최근 기록 범위만 유지한다. 제목·본문이나 AI 응답은 저장하지 않는다.
+    localStorage.setItem(DESKTOP_CLAIMS, JSON.stringify([...recent.slice(-999), id]));
+  } catch {
+    // 이미 표시한 알림을 다시 보내지 않는다.
+  }
+}
+
+export function maybeDesktopNotify(title: string, body: string, eventId?: string): void {
+  try {
     const ctor = (globalThis as { Notification?: typeof Notification }).Notification;
-    if (!ctor || ctor.permission !== "granted") return;
-    new ctor(title, { body, silent: true });
+    const eligible = () => (typeof document === "undefined" || document.hidden !== false) && ctor?.permission === "granted";
+    if (!ctor || !eligible()) return;
+    const show = () => {
+      // 잠금을 기다리는 동안 창이 보이게 되면 다른 숨은 탭이 알릴 수 있게 한다.
+      if (!eligible()) return false;
+      new ctor(title, { body, silent: true, ...(eventId && { tag: eventId }) });
+      return true;
+    };
+    if (eventId && typeof navigator !== "undefined" && navigator.locks) {
+      // 조회·표시·기록을 같은 배타 잠금 안에서 끝낸다. 표시 실패는 다음 탭을 막지 않는다.
+      void navigator.locks.request(DESKTOP_CLAIMS, () => notifyOnce(eventId, show)).catch(() => undefined);
+    } else {
+      show();
+    }
   } catch {
     // 알림 채널 실패는 알림센터 항목으로 충분하다.
   }

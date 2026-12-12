@@ -24,10 +24,28 @@ interface VisibilitySource {
 export function watchRendererRecovery(recover: () => void, source: VisibilitySource = document): () => void {
   let hiddenAt: number | null = source.visibilityState === "hidden" ? Date.now() : null;
   let lastTick = Date.now();
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let stopped = false;
+
+  const stopTimer = (): void => {
+    if (timer === null) return;
+    clearInterval(timer);
+    timer = null;
+  };
+  const startTimer = (): void => {
+    if (stopped || timer !== null || source.visibilityState === "hidden") return;
+    timer = setInterval(() => {
+      const now = Date.now();
+      const gap = now - lastTick;
+      lastTick = now;
+      if (gap >= WAKE_GAP_MS && source.visibilityState !== "hidden") recover();
+    }, TICK_MS);
+  };
 
   const onVisibility = (): void => {
     if (source.visibilityState === "hidden") {
       hiddenAt ??= Date.now();
+      stopTimer();
       return;
     }
     const hiddenFor = hiddenAt === null ? 0 : Date.now() - hiddenAt;
@@ -35,18 +53,14 @@ export function watchRendererRecovery(recover: () => void, source: VisibilitySou
     // 숨은 동안 늦춰진 타이머가 돌아온 뒤 잠자기로 한 번 더 세지 않게 한다.
     lastTick = Date.now();
     if (hiddenFor >= HIDDEN_RECOVERY_MS) recover();
+    startTimer();
   };
-  const timer = setInterval(() => {
-    const now = Date.now();
-    const gap = now - lastTick;
-    lastTick = now;
-    // 숨은 창은 타이머가 늦춰지고 보이지도 않는다 — 돌아올 때 위에서 처리한다.
-    if (gap >= WAKE_GAP_MS && source.visibilityState !== "hidden") recover();
-  }, TICK_MS);
 
   source.addEventListener("visibilitychange", onVisibility);
+  startTimer();
   return () => {
-    clearInterval(timer);
+    stopped = true;
+    stopTimer();
     source.removeEventListener("visibilitychange", onVisibility);
   };
 }

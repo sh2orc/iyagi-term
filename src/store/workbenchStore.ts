@@ -16,6 +16,7 @@ import {
   rememberWorkloadRecovery,
   rememberWorkloadTitle,
   scheduleWorkloadMemorySave,
+  workloadHostId,
   type WorkloadMemory,
 } from "./workloadMemory";
 import { t } from "../i18n";
@@ -35,9 +36,11 @@ import type { WorkloadUsageBrief } from "../generated/WorkloadUsageBrief";
 import {
   balanceAllAxisGroups,
   balanceAxisGroup,
+  axisGroupMembers,
   closeLeaf,
   detachLeaf,
   findLeaf,
+  findSplit,
   joinTrees,
   leafCount,
   listLeaves,
@@ -75,8 +78,18 @@ export interface PaneMeta {
   viewId: string;
   /** Absent means the local daemon (workspace v1/v2 compatibility). */
   hostId?: string;
+  /** Future launches in this pane require server-side reservation. */
+  reservedPlacement?: boolean;
+  reservedArchitecture?: "aarch64" | "x86_64";
+  reservedCpuSlots?: number;
+  reservedGpu?: boolean;
+  reservedMemoryBytes?: number;
+  reservedDiskBytes?: number;
+  reservedLaunchUncertain?: boolean;
   ownerViewId?: string | null;
   ownerLabel?: string | null;
+  /** This view observes the session without owning input. */
+  readOnly?: boolean;
   homeDir?: string | null;
   sessionId: string | null;
   workloadId: string | null;
@@ -247,6 +260,10 @@ export interface WorkbenchState {
   workloadMemory: WorkloadMemory;
   queue: QueueEntry[];
   host: HostSample | null;
+  /** Recent remote telemetry, isolated by host and cleared on expiry. */
+  remoteHostSamples: Readonly<Record<string, HostSample>>;
+  localHostSampleReceivedAt: number | null;
+  remoteHostSampleReceivedAt: Readonly<Record<string, number>>;
   revision: number;
   /** capabilities.platform — 문구 생성용 enum 데이터(04 §7). */
   daemonPlatform: string | null;
@@ -432,13 +449,15 @@ export interface WorkbenchState {
   // ---- daemon mirror
   setQueue(queue: QueueEntry[]): void;
   upsertWorkload(workload: WorkloadSummary): void;
+  retainHostWorkloads(hostIds: ReadonlySet<string>): void;
   setHostSample(sample: HostSample): void;
+  setRemoteHostSample(hostId: string, sample: HostSample | null): void;
   /**
    * `resource.snapshot`에 실린 워크로드별 최신 사용량(cpu·rss)을 요약에 덧댄다 —
    * pane·탭 배지가 초 단위로 살아 있게. 값이 같은 항목은 건드리지 않고, 바뀐 것이
    * 하나도 없으면 상태도 바꾸지 않는다(구독자를 깨우지 않는다). 바뀌었으면 true.
    */
-  applyUsage(usage: readonly WorkloadUsageBrief[]): boolean;
+  applyUsage(usage: readonly WorkloadUsageBrief[], hostId?: string): boolean;
   applyResourceSample(sample: ResourceSnapshotEvent): void;
   applySnapshot(snapshot: Snapshot): void;
   /** `relief.set_policy` 응답을 그대로 반영한다(08 §2 — 데몬이 적용한 값). */
@@ -471,6 +490,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   workloadMemory: readWorkloadMemory(),
   queue: [],
   host: null,
+  remoteHostSamples: {},
+  localHostSampleReceivedAt: null,
+  remoteHostSampleReceivedAt: {},
   revision: 0,
   daemonPlatform: null,
   homeDir: null,
@@ -698,7 +720,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (tab.kind !== "terminal" || !tab.root) continue;
       const result = closeLeaf(tab.root, leafId);
       if (result.root === tab.root && result.focusLeafId === null) continue; // not in this tab
-      const balancedRoot = result.root ? balanceAllAxisGroups(result.root) : null;
+      // Rebalance only groups affected by the removed pane. Other groups may
+      // contain sizes the user adjusted and must not change on close.
+      let balancedRoot = result.root;
+      let ancestor: SplitNode = tab.root;
+      while (balancedRoot && ancestor.kind === "split") {
+        const current = findSplit(result.root, ancestor.id);
+        if (current?.kind === "split" &&
+            axisGroupMembers(ancestor, ancestor.axis).length !== axisGroupMembers(current, current.axis).length) {
+          balancedRoot = balanceAxisGroup(balancedRoot, ancestor.id);
+        }
+        ancestor = findLeaf(ancestor.first, leafId) ? ancestor.first : ancestor.second;
+      }
       const panes = { ...s.panes };
       delete panes[leafId];
       set({
@@ -1009,6 +1042,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             phase: "replaying",
             // 새 세션은 이전 세션이 보고한 제목을 이름으로 물려받지 않는다.
             terminalTitle: pane.sessionId === sessionId ? pane.terminalTitle : null,
+            // An exit reason belongs to the old session, not its replacement.
+            exit: pane.sessionId === sessionId ? pane.exit : null,
+            ownerViewId: pane.sessionId === sessionId ? pane.ownerViewId : null,
+            ownerLabel: pane.sessionId === sessionId ? pane.ownerLabel : null,
+            readOnly: pane.sessionId === sessionId ? pane.readOnly : false,
           },
         },
       };
@@ -1176,7 +1214,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   upsertWorkload: (workload) =>
     set((s) => {
-      const idx = s.workloads.findIndex((w) => w.workload_id === workload.workload_id);
+      const idx = s.workloads.findIndex((w) => w.workload_id === workload.workload_id && workloadHostId(w) === workloadHostId(workload));
       const workloads = [...s.workloads];
       if (idx < 0) {
         workloads.push(workload);
@@ -1198,23 +1236,55 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         workloads: retained,
         workloadMemory,
         ...indexes,
-        panes: syncPaneResources(s.panes, indexes.workloadById),
+        panes: syncPaneResources(s.panes, retained),
       };
     }),
 
-  setHostSample: (sample) => set({ host: sample }),
+  retainHostWorkloads: (hostIds) => set((s) => {
+    const workloads = s.workloads.filter((workload) => {
+      const hostId = workloadHostId(workload);
+      return hostId === "local" || hostIds.has(hostId);
+    });
+    if (workloads.length === s.workloads.length) return s;
+    const indexes = reindexWorkloads(workloads);
+    return { workloads, ...indexes, panes: syncPaneResources(s.panes, workloads) };
+  }),
 
-  applyUsage: (usage) => {
-    const patch = workloadUsagePatch(get(), usage);
+  setHostSample: (sample) => set({ host: sample, localHostSampleReceivedAt: null }),
+
+  setRemoteHostSample: (hostId, sample) => set((s) => {
+    if (hostId === "local") return s;
+    if (sample) return { remoteHostSamples: { ...s.remoteHostSamples, [hostId]: sample }, remoteHostSampleReceivedAt: { ...s.remoteHostSampleReceivedAt, [hostId]: Date.now() } };
+    let changed = false;
+    const workloads = s.workloads.map((workload) => {
+      if (workloadHostId(workload) !== hostId || !workload.usage) return workload;
+      changed = true;
+      return { ...workload, usage: null };
+    });
+    if (!Object.hasOwn(s.remoteHostSamples, hostId) && !changed) return s;
+    const next = { ...s.remoteHostSamples };
+    delete next[hostId];
+    const times = { ...s.remoteHostSampleReceivedAt };
+    delete times[hostId];
+    return {
+      remoteHostSamples: next,
+      remoteHostSampleReceivedAt: times,
+      ...(changed ? { workloads, ...reindexWorkloads(workloads), panes: syncPaneResources(s.panes, workloads) } : {}),
+    };
+  }),
+
+  applyUsage: (usage, hostId = "local") => {
+    const state = get();
+    const patch = workloadUsagePatch(state, usage, hostId);
     if (!patch) return false;
-    set(patch);
+    set({ ...patch, panes: syncPaneResources(state.panes, patch.workloads) });
     return true;
   },
 
   applyResourceSample: (sample) => set((s) => {
     const patch = workloadUsagePatch(s, sample.usage);
-    const panes = syncPaneResources(s.panes, patch?.workloadById ?? s.workloadById);
-    return { ...patch, host: sample.host, panes };
+    const panes = syncPaneResources(s.panes, patch?.workloads ?? s.workloads);
+    return { ...patch, host: sample.host, localHostSampleReceivedAt: Date.now(), panes };
   }),
 
   applySnapshot: (snapshot) => {
@@ -1225,7 +1295,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({
       workloads: snapshot.workloads,
       ...indexes,
-      panes: syncPaneResources(s.panes, indexes.workloadById),
+      panes: syncPaneResources(s.panes, snapshot.workloads),
       // snapshot은 데몬이 기억하는 작업 전부다 — 거기도 없고 pane도 가리키지 않는 작업은 더 부를 곳이 없다.
       workloadMemory: pruneWorkloadMemory(
         rememberWorkloadAgents(s.workloadMemory, snapshot.workloads),
@@ -1234,6 +1304,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       ),
       queue: snapshot.queue,
       host: snapshot.host,
+      localHostSampleReceivedAt: null,
       revision: snapshot.revision,
       daemonPlatform: snapshot.capabilities.platform,
       missionProtocol: missionProtocolVersion(snapshot.capabilities) ?? null,
@@ -1273,7 +1344,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   setToast: (message) => set({ toast: message }),
   toggleQueueDrawer: (open) => set((s) => ({ queueDrawerOpen: open ?? !s.queueDrawerOpen })),
   setGraphDrawer: (open) => set({ graphDrawerOpen: open }),
-  toggleBroadcastInput: (on) => set((s) => ({ broadcastInput: on ?? !s.broadcastInput })),
+  toggleBroadcastInput: (on) => set((s) => {
+    const broadcastInput = on ?? !s.broadcastInput;
+    return broadcastInput === s.broadcastInput ? s : { broadcastInput };
+  }),
 }));
 
 /** 잠깐 보이는 안내 토스트의 기본(가장 짧은) 표시 시간(컨트롤러 토스트와 같다). */
@@ -1415,12 +1489,19 @@ export function paneReliefFrom(state: ReliefState | null | undefined): PaneRelie
 /** 같은 표본의 작업 요약과 pane 배지를 한 번에 알린다. 바뀐 pane만 복사한다. */
 function syncPaneResources(
   panes: WorkbenchState["panes"],
-  workloads: WorkbenchState["workloadById"],
+  workloads: readonly WorkloadSummary[],
 ): WorkbenchState["panes"] {
+  const byHost = new Map<string, Map<string, WorkloadSummary | null>>();
+  for (const workload of workloads) {
+    const host = workloadHostId(workload);
+    let entries = byHost.get(host);
+    if (!entries) byHost.set(host, entries = new Map());
+    entries.set(workload.workload_id, entries.has(workload.workload_id) ? null : workload);
+  }
   let next = panes;
   for (const pane of Object.values(panes)) {
     if (!pane.workloadId) continue;
-    const workload = workloads.get(pane.workloadId);
+    const workload = byHost.get(workloadHostId(pane))?.get(pane.workloadId);
     const measured = workload?.usage;
     let usage = pane.usage;
     if (!measured) {
@@ -1445,11 +1526,16 @@ function syncPaneResources(
   return next;
 }
 
-function workloadUsagePatch(s: WorkbenchState, usage: readonly WorkloadUsageBrief[]) {
+function workloadUsagePatch(s: WorkbenchState, usage: readonly WorkloadUsageBrief[], hostId = "local") {
   if (usage.length === 0) return null;
   const patched = new Map<string, WorkloadSummary>();
+  const byId = new Map<string, WorkloadSummary | null>();
+  for (const workload of s.workloads) {
+    if (workloadHostId(workload) !== hostId) continue;
+    byId.set(workload.workload_id, byId.has(workload.workload_id) ? null : workload);
+  }
   for (const brief of usage) {
-    const current = s.workloadById.get(brief.workload_id);
+    const current = byId.get(brief.workload_id);
     if (!current || isFinishedWorkload(current.state)) continue;
     const before = current.usage ?? null;
     if (before && sameMetric(before.cpu_cores, brief.cpu_cores) && sameMetric(before.resident_bytes, brief.resident_bytes)) {
@@ -1463,7 +1549,7 @@ function workloadUsagePatch(s: WorkbenchState, usage: readonly WorkloadUsageBrie
     });
   }
   if (patched.size === 0) return null;
-  const workloads = s.workloads.map((workload) => patched.get(workload.workload_id) ?? workload);
+  const workloads = s.workloads.map((workload) => workloadHostId(workload) === hostId ? patched.get(workload.workload_id) ?? workload : workload);
   return { workloads, ...reindexWorkloads(workloads) };
 }
 

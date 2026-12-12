@@ -79,6 +79,51 @@ describe("projectTitle / paneProjectKey", () => {
 });
 
 describe("planRegroup", () => {
+  it("같은 경로라도 호스트별로 나누고 각 호스트의 창만 함께 묶는다", () => {
+    const tabs: TabState[] = [
+      { kind: "terminal", id: "t1", title: "one", root: rowOf(["a", "b", "c"]) },
+      { kind: "terminal", id: "t2", title: "two", root: rowOf(["d", "e", "f"]) },
+    ];
+    const panes = {
+      a: pane("a", { cwd: "/work/app" }),
+      b: pane("b", { cwd: "/work/app", hostId: "remote" }),
+      c: pane("c"),
+      d: pane("d", { cwd: "/work/app/", hostId: "local" }),
+      e: pane("e", { cwd: "/work/app", hostId: "remote" }),
+      f: pane("f", { hostId: "remote" }),
+    };
+    const input = { tabs, panes, activeTabId: "t1", focusedLeafId: "b" };
+    const plan = planRegroup(input, opts);
+    expect(plan.groups.map((group) => [group.hostId, group.key, group.leafIds])).toEqual([
+      ["local", "/work/app", ["a", "d"]],
+      ["remote", "/work/app", ["b", "e"]],
+      ["local", null, ["c"]],
+      ["remote", null, ["f"]],
+    ]);
+    const result = applyRegroupPlan(input, plan, makeId)!;
+    expect(result.focusedLeafId).toBe("b");
+    expect(planRegroup({ ...input, tabs: result.tabs }, opts).changed).toBe(false);
+  });
+
+  it("pane 호스트가 없으면 레이아웃 leaf의 호스트를 사용한다", () => {
+    const tabs: TabState[] = [
+      { kind: "terminal", id: "t1", title: "one", root: makeLeaf("a", "v-a", "s-a", "remote") },
+      { kind: "terminal", id: "t2", title: "two", root: makeLeaf("b", "v-b", "s-b") },
+    ];
+    const panes = { a: pane("a", { cwd: "/app" }), b: pane("b", { cwd: "/app" }) };
+    const plan = planRegroup({ tabs, panes, activeTabId: "t1", focusedLeafId: "a" }, opts);
+    expect(plan.groups.map((group) => [group.hostId, group.leafIds])).toEqual([["remote", ["a"]], ["local", ["b"]]]);
+  });
+
+  it("미리보기 후 호스트가 바뀌면 같은 경로와 배치여도 계획 적용을 거절한다", () => {
+    const tabs: TabState[] = [{ kind: "terminal", id: "t1", title: "old", root: rowOf(["a"]) }];
+    const input = { tabs, panes: { a: pane("a", { cwd: "/app" }) }, activeTabId: "t1", focusedLeafId: "a" };
+    const plan = planRegroup(input, opts);
+    expect(plan.changed).toBe(true);
+    const stale = { ...input, panes: { a: pane("a", { cwd: "/app", hostId: "remote" }) } };
+    expect(applyRegroupPlan(stale, plan, makeId)).toBeNull();
+  });
+
   it("leaves a tab alone when every pane in it already belongs to one project and the layout is already the grid", () => {
     const tabs: TabState[] = [
       // 이미 2행 격자 모양(gridOf) — 그래야 손대지 않는 "그대로" 경로를 탄다.

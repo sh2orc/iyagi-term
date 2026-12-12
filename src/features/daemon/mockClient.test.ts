@@ -915,6 +915,27 @@ describe("MockDaemonClient automation.update", () => {
     expect(result.targets[1]).toMatchObject({ session_id: "second", phase: "paused", fires: 1, reason_code: "cli-draft" });
     await expect(client.automationUpdate({ rule_id: "rule", action: "regenerate", session_id: "second" })).rejects.toThrow("still current");
   });
+
+  it("retries only a failed AI target and leaves an existing draft alone", async () => {
+    const { client } = newMock();
+    client.seedAutomationRules([{
+      rule_id: "rule", status: "active", created_at_ms: 0, updated_at_ms: 0,
+      spec: {
+        name: "Review", target: { kind: "sessions", session_ids: ["first", "second"] },
+        trigger: { kind: "agent_done" }, text: "", writer: { goal: "Review" },
+        submit: true, pause_on_user_input: true,
+      },
+      targets: [
+        { session_id: "first", phase: "paused", fires: 1, reason_code: "cli-draft" },
+        { session_id: "second", phase: "watching", fires: 0, reason_code: "ai-error" },
+      ],
+    }]);
+    const result = await client.automationUpdate({ rule_id: "rule", action: "retry_target", session_id: "second" });
+    expect(result.targets[0]).toMatchObject({ session_id: "first", phase: "paused", fires: 1, reason_code: "cli-draft" });
+    expect(result.targets[1]).toMatchObject({ session_id: "second", fires: 0, reason_code: "ai-writing", in_flight: true });
+    await expect(client.automationUpdate({ rule_id: "rule", action: "retry_target", session_id: "second" })).rejects.toThrow();
+    await expect(client.automationUpdate({ rule_id: "rule", action: "retry_target", session_id: "first" })).rejects.toThrow();
+  });
 });
 
 // 08-pressure-relief §1: session.focus는 "이 창이 보는 세션"을 기록하고,

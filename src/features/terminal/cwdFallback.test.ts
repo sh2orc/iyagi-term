@@ -20,6 +20,18 @@ describe("ancestorDirs: 쓸 수 없는 시작 경로 대신 시도할 상위 경
     expect(ancestorDirs("C:\\Users\\me\\x", "darwin")).toEqual([]);
   });
 
+  it("..을 제거해 실제 상위가 아닌 디렉터리로 되돌아가지 않는다", () => {
+    expect(ancestorDirs("/home/me/link/../project/missing", "linux")).toEqual([
+      "/home/me/link/../project",
+      "/home/me/link/..",
+    ]);
+    expect(ancestorDirs("C:\\Users\\me\\link\\..\\project\\missing", "windows")).toEqual([
+      "C:\\Users\\me\\link\\..\\project",
+      "C:\\Users\\me\\link\\..",
+    ]);
+    expect(ancestorDirs("/home/me/link/..", "linux")).toEqual([]);
+  });
+
   it("Windows 드라이브·UNC 경로는 그 뿌리 아래에서만 올라간다", () => {
     expect(ancestorDirs("C:\\Users\\me\\src\\app", "windows")).toEqual(["C:\\Users\\me\\src", "C:\\Users\\me"]);
     expect(ancestorDirs("D:/work/repo/sub", "windows")).toEqual(["D:\\work\\repo"]);

@@ -161,8 +161,11 @@ export class TabSwipeRecognizer {
 
   feed(event: TabSwipeWheelLike): TabSwipeDirection | null {
     this.consumed = false;
-    // 페이지 단위(PageUp/PageDown을 흉내 내는 휠)는 트랙패드 제스처가 아니다.
-    if (event.deltaMode === DELTA_MODE_PAGE) return null;
+    // 페이지 단위 휠은 다른 입력이다. 이전 스와이프 누적·잠금도 이어지지 않아야 한다.
+    if (event.deltaMode === DELTA_MODE_PAGE) {
+      this.reset();
+      return null;
+    }
 
     const scale = event.deltaMode === DELTA_MODE_LINE ? TAB_SWIPE_LINE_HEIGHT_PX : 1;
     const deltaX = event.deltaX * scale;

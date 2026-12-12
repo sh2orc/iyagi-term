@@ -4,10 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ControllerContext } from "../../app/controllerContext";
 import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
-import type { HandoffContext } from "../daemon/client";
+import type { HandoffContext, HandoffRule } from "../daemon/client";
 import type { SessionController } from "./sessionController";
 import type { HandoffCandidate, HandoffSource } from "./handoff";
 import { HandoffDialog } from "./HandoffDialog";
+import { useHandoffRules } from "./autoHandoff";
 
 vi.mock("./handoff", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./handoff")>()),
@@ -36,11 +37,40 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   useWorkbenchStore.setState({ homeDir: null });
+  useHandoffRules.setState({ rules: {} });
   host.remove();
   vi.unstubAllGlobals();
 });
 
 describe("HandoffDialog", () => {
+  it("prevents repeated cancellation while pending and allows retry after an error", async () => {
+    const armed: HandoffRule = { source_id: "s-1", request_id: "reserve-1", status: "armed", provider: "codex" };
+    useHandoffRules.setState({ rules: { "s-1": armed } });
+    let reject!: (error: unknown) => void;
+    const handoffRules = vi.fn()
+      .mockImplementationOnce(() => new Promise<HandoffRule[]>((_resolve, fail) => { reject = fail; }))
+      .mockResolvedValueOnce([]);
+    const local = { ...controller, handoffRules } as unknown as SessionController;
+    await act(async () => {
+      root.render(<ControllerContext.Provider value={local}><HandoffDialog source={source} /></ControllerContext.Provider>);
+    });
+    const cancel = [...host.querySelectorAll("button")].find(button => button.textContent === t("handoff.disarm"))!;
+    expect(cancel.disabled).toBe(false);
+    await act(async () => { cancel.click(); cancel.click(); });
+    expect(handoffRules).toHaveBeenCalledTimes(1);
+    expect(handoffRules).toHaveBeenCalledWith({ action: "cancel", source_id: "s-1", request_id: "reserve-1" });
+    expect(cancel.disabled).toBe(true);
+    expect([...host.querySelectorAll('[role="status"]')].map(item => item.textContent)).toContain(t("handoff.cancelling"));
+    await act(async () => { reject(new Error("cancel failed")); });
+    expect(cancel.disabled).toBe(false);
+    expect(host.textContent).toContain("cancel failed");
+    expect(host.textContent).not.toContain(t("handoff.cancelling"));
+    await act(async () => { cancel.click(); });
+    expect(handoffRules).toHaveBeenCalledTimes(2);
+    expect(useHandoffRules.getState().rules).toEqual({});
+    expect(host.textContent).not.toContain("cancel failed");
+  });
+
   // Each target repeats "Switch once when the limit is reached": without a group
   // name a screen reader hears identical buttons and never learns the target.
   it("names each target group and explains its buttons with the quota line", async () => {

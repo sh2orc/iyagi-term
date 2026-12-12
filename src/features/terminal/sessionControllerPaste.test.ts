@@ -67,6 +67,7 @@ function setup() {
   const pipelines = (controller as unknown as { pipelines: Map<string, unknown> }).pipelines;
   for (const viewId of Object.keys(sent)) {
     pipelines.set(viewId, {
+      canAcceptLargeInput: () => true,
       // 진짜 pipeline과 같은 계약: 괄호 여부는 보내는 순간에 묻는다.
       sendLargeInput: async (data: string, options?: { bracketed?: () => boolean }) => {
         sent[viewId].push(options?.bracketed?.() ? `\x1b[200~${data}\x1b[201~` : data);
@@ -159,6 +160,52 @@ describe("SessionController paste", () => {
     expect(sent["view-1"]).toEqual(["pwd"]);
   });
 
+  it("cancels a pending clipboard read when the user selects another pane", async () => {
+    const { controller, sent } = setup();
+    let finish!: (text: string) => void;
+    const readText = vi.fn(() => new Promise<string>((resolve) => { finish = resolve; }));
+    vi.stubGlobal("navigator", { clipboard: { readText } });
+    const paste = controller.pasteFromClipboard();
+    await Promise.resolve();
+    expect(readText).toHaveBeenCalledOnce();
+    useWorkbenchStore.setState({ focusedLeafId: "leaf-2" });
+    finish("pwd");
+    await paste;
+    expect(sent["view-1"]).toEqual([]);
+    expect(sent["view-2"]).toEqual([]);
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.clipboard.targetChanged"));
+  });
+
+  it("cancels a pending clipboard read if its pane is replaced", async () => {
+    const { controller, sent } = setup();
+    let finish!: (text: string) => void;
+    vi.stubGlobal("navigator", { clipboard: { readText: () => new Promise<string>((resolve) => { finish = resolve; }) } });
+    const paste = controller.pasteFromClipboard();
+    await Promise.resolve();
+    useWorkbenchStore.setState((state) => ({
+      panes: { ...state.panes, "leaf-1": pane("leaf-1", "view-2") },
+    }));
+    finish("pwd");
+    await paste;
+    expect(sent["view-1"]).toEqual([]);
+    expect(sent["view-2"]).toEqual([]);
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.clipboard.targetChanged"));
+  });
+
+  it("does not report a cancelled paste when the clipboard is empty", async () => {
+    const { controller, sent } = setup();
+    let finish!: (text: string) => void;
+    vi.stubGlobal("navigator", { clipboard: { readText: () => new Promise<string>((resolve) => { finish = resolve; }) } });
+    const paste = controller.pasteFromClipboard();
+    await Promise.resolve();
+    useWorkbenchStore.setState({ focusedLeafId: "leaf-2" });
+    finish("");
+    await paste;
+    expect(sent["view-1"]).toEqual([]);
+    expect(sent["view-2"]).toEqual([]);
+    expect(useWorkbenchStore.getState().toast).toBeNull();
+  });
+
   it("pasteFromClipboard reports a failed read through the toast", async () => {
     vi.useFakeTimers();
     const { controller, sent } = setup();
@@ -206,6 +253,34 @@ describe("SessionController paste", () => {
     expect(sent["view-1"]).toEqual(["pwd"]);
     expect(sent["view-2"]).toEqual([]);
   });
+
+  it.each(["read-only", "ended", "replay-full"] as const)(
+    "원본이 붙여넣기를 받을 수 없으면 형제 pane에도 보내지 않는다: %s",
+    async (reason) => {
+      const { controller, pipelines, sent } = setup();
+      useWorkbenchStore.setState({
+        broadcastInput: true,
+        activeTabId: "tab-1",
+        tabs: [{
+          kind: "terminal", id: "tab-1", title: "t",
+          root: {
+            kind: "split", id: "sp", axis: "row", ratio: 0.5,
+            first: { kind: "leaf", id: "leaf-1", session_id: null, view_id: "view-1" },
+            second: { kind: "leaf", id: "leaf-2", session_id: null, view_id: "view-2" },
+          },
+        }],
+      });
+      const origin = replayingPipeline("view-1", false, sent, reason === "ended");
+      pipelines.set("view-1", origin);
+      if (reason === "read-only") origin.setReadOnly(true);
+      await origin.attach();
+
+      controller.pasteText(reason === "replay-full" ? "x".repeat(65537) : "pwd", "leaf-1");
+      await flushMicrotasks();
+      expect(sent).toEqual({ "view-1": [], "view-2": [] });
+      origin.dispose();
+    },
+  );
 
   it("with broadcast input on, a sibling that is also replaying gets the paste once, not twice", async () => {
     const { controller, pipelines, sent } = setup();

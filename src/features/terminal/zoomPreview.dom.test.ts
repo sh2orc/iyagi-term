@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { usePreferences } from "../../store/preferences";
 import { beginZoomPreview, cancelZoomPreview, observeHistoryRedraws, zoomPreviewFor } from "./zoomPreview";
 
 function terminal() {
@@ -261,6 +262,27 @@ describe("zoom preview lifecycle", () => {
     beginZoomPreview(term);
     term.element.dispatchEvent(new WheelEvent("wheel"));
     expect(zoomPreviewFor(term)).toBeUndefined();
+  });
+
+  it("keeps the preview during a user-defined zoom shortcut but still yields to typing", () => {
+    const previous = usePreferences.getState().shortcutOverrides;
+    const term = terminal();
+    try {
+      usePreferences.setState({ shortcutOverrides: {
+        "zoom-in": { code: "F8", ctrl: true, meta: false, shift: false },
+      } });
+      beginZoomPreview(term);
+      const preview = zoomPreviewFor(term);
+      term.element.dispatchEvent(new KeyboardEvent("keydown", { key: "F8", code: "F8", ctrlKey: true, repeat: true }));
+      expect(zoomPreviewFor(term)).toBe(preview);
+      beginZoomPreview(term);
+      expect(zoomPreviewFor(term)).toBe(preview);
+      term.element.dispatchEvent(new KeyboardEvent("keydown", { key: "a", code: "KeyA" }));
+      expect(zoomPreviewFor(term)).toBeUndefined();
+    } finally {
+      cancelZoomPreview(term);
+      usePreferences.setState({ shortcutOverrides: previous });
+    }
   });
 
   it("releases the preview if its renderer disappears before the final viewport sync", () => {

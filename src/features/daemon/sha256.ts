@@ -104,7 +104,12 @@ export async function sha256HexAuto(bytes: Uint8Array): Promise<string> {
     // Callers hand freshly allocated (ArrayBuffer-backed) payloads to the
     // mock; the assertion only satisfies TS 5.9's generic TypedArrays.
     const data = bytes as Uint8Array<ArrayBuffer>;
-    return digestToHex(await subtle.digest("SHA-256", data));
+    try {
+      return digestToHex(await subtle.digest("SHA-256", data));
+    } catch {
+      // Some WebViews expose SubtleCrypto but cannot perform this digest.
+      // The same byte payload can still be hashed by the local implementation.
+    }
   }
   return sha256Hex(bytes);
 }

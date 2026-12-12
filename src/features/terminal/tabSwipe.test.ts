@@ -163,6 +163,23 @@ describe("세로 우위", () => {
 });
 
 describe("deltaMode", () => {
+  it("페이지 단위 스크롤 뒤에는 이전 가로 이동을 다음 스와이프에 더하지 않는다", () => {
+    const r = new TabSwipeRecognizer({ stepPx: 60 });
+    expect(r.feed(wheel({ deltaX: 40, timeStamp: 0 }))).toBeNull();
+    expect(r.feed(wheel({ deltaY: 1, deltaMode: 2, timeStamp: 16 }))).toBeNull();
+    expect(r.consumedLastEvent).toBe(false);
+    expect(r.feed(wheel({ deltaX: 30, timeStamp: 32 }))).toBeNull();
+    expect(r.feed(wheel({ deltaX: 30, timeStamp: 48 }))).toBe("next");
+  });
+
+  it("페이지 단위 스크롤 뒤에는 직전 스와이프 잠금이 새 입력을 막지 않는다", () => {
+    const r = new TabSwipeRecognizer({ stepPx: 60 });
+    expect(r.feed(wheel({ deltaX: 60, timeStamp: 0 }))).toBe("next");
+    expect(r.feed(wheel({ deltaY: 1, deltaMode: 2, timeStamp: 16 }))).toBeNull();
+    expect(r.consumedLastEvent).toBe(false);
+    expect(r.feed(wheel({ deltaX: 60, timeStamp: 32 }))).toBe("next");
+  });
+
   it("줄 단위(1)는 16px로 환산한다", () => {
     const r = new TabSwipeRecognizer({ stepPx: 120 });
     // 8줄 × 16px = 128px ≥ 120

@@ -68,12 +68,16 @@ export function isFontRendered(family: string, measure: (font: string) => number
 /** 캔버스로 측정 문자열의 폭을 잰다. 캔버스가 없으면(node 시험·SSR) null. */
 function canvasMeasure(): ((font: string) => number) | null {
   if (typeof document === "undefined") return null;
-  const ctx = document.createElement("canvas").getContext("2d");
-  if (!ctx) return null;
-  return (font) => {
-    ctx.font = font;
-    return ctx.measureText(PROBE_TEXT).width;
-  };
+  try {
+    const ctx = document.createElement("canvas").getContext("2d");
+    if (!ctx) return null;
+    return (font) => {
+      ctx.font = font;
+      return ctx.measureText(PROBE_TEXT).width;
+    };
+  } catch {
+    return null;
+  }
 }
 
 /** 브라우저 전용 결정 경로(xtermSetup·fontFamilyToApply가 부른다). */
@@ -89,6 +93,28 @@ const GENERIC_FAMILIES = new Set([
   "ui-monospace", "ui-rounded", "emoji", "math", "fangsong", "-apple-system", "blinkmacsystemfont",
 ]);
 
+/** CSS 글꼴 스택의 따옴표 안 쉼표는 글꼴 이름의 일부다. */
+function splitFontStack(stack: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < stack.length; i++) {
+    const char = stack[i];
+    if (char === "\\") {
+      i++; // 이스케이프된 따옴표나 쉼표는 구분자가 아니다.
+    } else if (quote) {
+      if (char === quote) quote = null;
+    } else if (char === "'" || char === '"') {
+      quote = char;
+    } else if (char === ",") {
+      parts.push(stack.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(stack.slice(start));
+  return parts;
+}
+
 /**
  * 설정에 적은 글꼴 스택 검사: 이름 붙은 글꼴(named)과 그중 이 컴퓨터에서 그려지지 않는 것(missing — 설치 안 됨·오타).
  * 하나도 그려지지 않으면 터미널은 웹뷰 기본 글꼴(보통 Times 같은 비고정폭)로 떨어져 글자 사이가 벌어진다.
@@ -98,13 +124,17 @@ export function checkFontStack(
   stack: string,
   measure: ((font: string) => number | null) | null = canvasMeasure(),
 ): { named: string[]; missing: string[] } {
-  // shortcut: 쉼표가 든 글꼴 이름은 둘로 갈린다 — 그런 이름을 쓰는 사용자가 나오면 따옴표를 아는 분리로 바꾼다.
-  const named = stack
-    .split(",")
+  const named = splitFontStack(stack)
     .map((part) => part.trim().replace(/^(["'])(.*)\1$/, "$2").trim())
     .filter((name) => name.length > 0 && !GENERIC_FAMILIES.has(name.toLowerCase()));
-  if (!measure || measure("13px monospace") === null) return { named, missing: [] };
-  return { named, missing: named.filter((name) => !isFontRendered(name, measure)) };
+  if (!measure) return { named, missing: [] };
+  try {
+    if (measure("13px monospace") === null) return { named, missing: [] };
+    return { named, missing: named.filter((name) => !isFontRendered(name, measure)) };
+  } catch {
+    // An unavailable measurement cannot establish that a font is missing.
+    return { named, missing: [] };
+  }
 }
 
 /**

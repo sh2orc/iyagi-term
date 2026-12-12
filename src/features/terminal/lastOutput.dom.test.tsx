@@ -89,6 +89,25 @@ describe("공유 티커 — 숨은 창에서는 멈춘다", () => {
     expect(first).toHaveBeenCalledTimes(1);
     expect(second).toHaveBeenCalledTimes(1);
   });
+
+  it("같은 콜백을 여러 번 구독해도 각 해제는 자기 구독에만 적용된다", () => {
+    const listener = vi.fn();
+    const stopFirst = subscribeNow(listener);
+    const stopSecond = subscribeNow(listener);
+    try {
+      vi.advanceTimersByTime(NOW_TICK_MS);
+      expect(listener).toHaveBeenCalledTimes(2);
+      stopFirst();
+      stopFirst(); // 이미 해제한 구독을 다시 해제해도 나머지를 건드리지 않는다.
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(NOW_TICK_MS);
+      expect(listener).toHaveBeenCalledTimes(3);
+    } finally {
+      stopFirst();
+      stopSecond();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
 
 describe("useNow", () => {

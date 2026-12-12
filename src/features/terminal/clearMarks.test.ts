@@ -40,6 +40,18 @@ describe("clear marks", () => {
     expect(JSON.parse(data.get(KEY) ?? "[]")).toHaveLength(CLEAR_MARKS_RETAINED);
   });
 
+  it("a session that is attached again keeps its mark after many newer clears elsewhere", () => {
+    stubStorage();
+    saveClearMark("long-lived", 500);
+    for (let i = 1; i < CLEAR_MARKS_RETAINED; i++) saveClearMark(`other${i}`, i);
+    // 앱을 다시 켜 이 터미널이 붙으며 지점을 읽는다 — 아직 쓰는 세션이다.
+    expect(loadClearMark("long-lived")).toBe(500);
+    for (let i = CLEAR_MARKS_RETAINED; i < CLEAR_MARKS_RETAINED + 10; i++) saveClearMark(`other${i}`, i);
+    // 예전에는 지운 순서로만 밀려나 여기서 null이었다(재생이 지운 출력을 되살린다).
+    expect(loadClearMark("long-lived")).toBe(500);
+    expect(loadClearMark("other1")).toBeNull();
+  });
+
   it("ignores invalid seqs and corrupt storage", () => {
     stubStorage({ [KEY]: "{not json" });
     expect(loadClearMark("s1")).toBeNull();

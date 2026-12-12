@@ -81,18 +81,34 @@ export function isDarkColor(hex: string): boolean | null {
 /**
  * 이 배경 위에서 글자가 읽히는 팔레트 — 지금 글자색으로 충분하면 null.
  *
- * pane 배경을 테마와 다른 명암으로 덮어쓸 때 쓴다(paneBackground.ts): 밝은
- * 테마에서도 에이전트 tint는 어두운 면이라, 밝은 테마의 검은 글자를 그대로
- * 두면 글자가 배경에 묻힌다. 반대로 어두운 테마에 사용자가 밝은 배경을
- * 고른 경우도 같은 이유로 뒤집는다.
+ * pane 배경을 바꿀 때 쓴다(paneBackground.ts). 밝기 구분만으로는 중간색
+ * 배경에서 대비 부족을 놓치므로 실제 명도 대비를 보고, 부족할 때만 두 기본
+ * 팔레트 가운데 더 나은 것을 쓴다. 어느 쪽도 더 낫지 않으면 현재 색을 둔다.
  */
+function relativeLuminance(hex: string): number | null {
+  if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return null;
+  const channel = (offset: number): number => {
+    const value = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5);
+}
+
+function contrastRatio(a: number, b: number): number {
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+
 export function readablePaletteFor(
   background: string,
   foreground: string,
 ): TerminalPalette | null {
-  const darkBackground = isDarkColor(background);
-  const darkForeground = isDarkColor(foreground);
-  if (darkBackground === null || darkForeground === null) return null;
-  if (darkBackground !== darkForeground) return null;
-  return darkBackground ? DARK_THEME : LIGHT_THEME;
+  const bg = relativeLuminance(background);
+  const fg = relativeLuminance(foreground);
+  if (bg === null || fg === null) return null;
+  const current = contrastRatio(bg, fg);
+  if (current >= 4.5) return null;
+  const dark = contrastRatio(bg, relativeLuminance(DARK_THEME.foreground)!);
+  const light = contrastRatio(bg, relativeLuminance(LIGHT_THEME.foreground)!);
+  const best = dark >= light ? DARK_THEME : LIGHT_THEME;
+  return Math.max(dark, light) > current ? best : null;
 }

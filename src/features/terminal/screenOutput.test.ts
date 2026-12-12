@@ -28,7 +28,13 @@ function fakeTerm(lines: string[], options: { type?: string; baseY?: number; row
 describe("screenSignature — 보이는 화면의 글자", () => {
   it("사용자 스크롤 위치와 무관하게 버퍼 맨 아래 rows줄을 읽는다", () => {
     const term = fakeTerm(["old 1", "old 2", "row a", "row b"], { baseY: 2, rows: 2 });
-    expect(screenSignature(term)).toBe(["normal", "4", "row a", "row b"].join("\n"));
+    expect(screenSignature(term)).toBe(["normal", "row a", "row b"].join("\n"));
+  });
+
+  it("보이는 줄이 같으면 스크롤백 길이가 달라도 같은 화면이다", () => {
+    const short = fakeTerm(["old", "row a", "row b"], { baseY: 1, rows: 2 });
+    const long = fakeTerm(["older", "old", "row a", "row b"], { baseY: 2, rows: 2 });
+    expect(screenSignature(short)).toBe(screenSignature(long));
   });
 
   it("줄 끝 공백은 무시하고, 대체 화면 전환은 변화로 본다", () => {

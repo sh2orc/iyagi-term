@@ -9,7 +9,7 @@
  *
  * 프로젝트 키는 pane의 cwd(셸의 현재 작업 디렉터리 — OSC 7로 보고된다;
  * claude/codex 같은 에이전트 pane이면 그 에이전트를 시작한 디렉터리)다.
- * 두 pane은 cwd가 같을 때만 같은 프로젝트다. 이미 한 프로젝트만 담고 있는
+ * 두 pane은 호스트와 cwd가 같을 때만 같은 프로젝트다. 이미 한 프로젝트만 담고 있는
  * 탭은 id를 그대로 둔다 — 배치가 이미 새 격자(gridLayout, 위아래 두 줄)
  * 모양이면 트리는 손대지 않고(비율까지 보존, 다시 그리지 않음), 모양이
  * 다르면(예: 한 줄로 늘어선 옛 배치) leaf의 현재 시각 순서로 트리만 새로
@@ -26,6 +26,7 @@
  */
 
 import type { PaneMeta, TabState } from "../../store/workbenchStore";
+import { normalizeHostId } from "../bridge/hostKeys";
 import { findLeaf, gridLayout, layoutShape, listLeaves, MAX_PANES_PER_TAB, nearestLeaf, type SplitNode } from "./splitTree";
 
 export interface RegroupInput {
@@ -38,6 +39,8 @@ export interface RegroupInput {
 export interface RegroupGroup {
   /** 프로젝트 키(경로). 프로젝트를 모르는 pane 묶음은 null. */
   key: string | null;
+  /** pane이 있는 그룹의 호스트. 빈 탭은 호스트가 없다. */
+  hostId?: string;
   /** 결과 탭 이름(겹치면 `-2`, `-3`… — `uniqueTitle`). */
   title: string;
   /** 결과 탭에 들어갈 leaf(시각 순서). */
@@ -158,7 +161,7 @@ export function planRegroup(input: RegroupInput, options: RegroupOptions): Regro
   const maxPerTab = options.maxPerTab ?? MAX_PANES_PER_TAB;
   // 키 → 첫 등장 순서대로의 묶음. pane이 없는 탭(빈 terminal 탭, mission 계열
   // 탭)은 자기만의 자리(키 `tab:<id>`)를 갖는다.
-  const buckets = new Map<string, { key: string | null; leafIds: string[]; fromTabIds: Set<string> }>();
+  const buckets = new Map<string, { key: string | null; hostId?: string; leafIds: string[]; fromTabIds: Set<string> }>();
   const leafTab = new Map<string, string>();
   for (const tab of input.tabs) {
     const leaves = listLeaves(terminalRoot(tab));
@@ -168,11 +171,13 @@ export function planRegroup(input: RegroupInput, options: RegroupOptions): Regro
     }
     for (const leaf of leaves) {
       leafTab.set(leaf.id, tab.id);
-      const key = paneProjectKey(input.panes[leaf.id]);
-      const bucketKey = key === null ? "none" : `project:${projectMatchKey(key)}`;
+      const pane = input.panes[leaf.id];
+      const key = paneProjectKey(pane);
+      const hostId = normalizeHostId(pane?.hostId ?? (leaf.kind === "leaf" ? leaf.host_id : undefined));
+      const bucketKey = JSON.stringify([hostId, key === null ? null : projectMatchKey(key)]);
       let bucket = buckets.get(bucketKey);
       if (!bucket) {
-        bucket = { key, leafIds: [], fromTabIds: new Set() };
+        bucket = { key, hostId, leafIds: [], fromTabIds: new Set() };
         buckets.set(bucketKey, bucket);
       }
       bucket.leafIds.push(leaf.id);
@@ -205,6 +210,7 @@ export function planRegroup(input: RegroupInput, options: RegroupOptions): Regro
       const relayout = layoutShape(currentRoot) !== expectedShape;
       groups.push({
         key: bucket.key,
+        ...(bucket.hostId ? { hostId: bucket.hostId } : {}),
         title: soleTab.title,
         leafIds: bucket.leafIds,
         fromTabIds,
@@ -224,6 +230,7 @@ export function planRegroup(input: RegroupInput, options: RegroupOptions): Regro
       const leafIds = ordered.slice(i * maxPerTab, (i + 1) * maxPerTab);
       groups.push({
         key: bucket.key,
+        ...(bucket.hostId ? { hostId: bucket.hostId } : {}),
         title: baseTitle,
         leafIds,
         fromTabIds: [...new Set(leafIds.map((id) => leafTab.get(id)!))],

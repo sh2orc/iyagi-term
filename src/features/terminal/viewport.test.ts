@@ -58,6 +58,39 @@ describe("preserveViewport", () => {
     expect(marker.dispose).toHaveBeenCalledOnce();
   });
 
+  it.each([-2, 2])("finds a retained line near an inaccurate marker without scanning the scrollback (%i)", (delta) => {
+    const { buffer, marker, terminal } = fixture(50_000);
+    buffer.baseY = 100_000;
+    const identity = {};
+    let anchorRow = 50_000;
+    const getLine = vi.fn((row: number) => row >= 0 && row < 100_000
+      ? { isWrapped: false, _line: row === anchorRow ? identity : undefined }
+      : undefined);
+    buffer.getLine = getLine as typeof buffer.getLine;
+
+    preserveViewport(terminal, () => {
+      marker.line = 70_000;
+      anchorRow = marker.line + delta;
+      getLine.mockClear();
+    });
+
+    expect(terminal.scrollToLine).toHaveBeenCalledWith(70_000 + delta);
+    expect(getLine.mock.calls.length).toBeLessThan(10);
+    expect(marker.dispose).toHaveBeenCalledOnce();
+  });
+
+  it("does not scroll when a retained line was trimmed despite a live marker", () => {
+    const { buffer, marker, terminal } = fixture();
+    const identity = {};
+    let retained = true;
+    buffer.getLine = ((row: number) => row >= 0 && row < 100
+      ? { isWrapped: false, _line: retained && row === 40 ? identity : undefined }
+      : undefined) as typeof buffer.getLine;
+    preserveViewport(terminal, () => { retained = false; marker.line = 10; });
+    expect(terminal.scrollToLine).not.toHaveBeenCalled();
+    expect(marker.dispose).toHaveBeenCalledOnce();
+  });
+
   it.each(["bottom", "alternate"])("retains xterm behavior for %s", (mode) => {
     const { buffer, terminal } = fixture(mode === "bottom" ? 100 : 40);
     if (mode === "alternate") buffer.type = "alternate";

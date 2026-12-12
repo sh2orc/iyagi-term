@@ -135,6 +135,25 @@ describe("resumeAllSuspended", () => {
     controller.dispose();
   });
 
+  it("종료된 작업에 남은 SUSPENDED 표시는 건너뛰고 실제 재개 수만 알린다", async () => {
+    const { client, ids } = await seedSuspended(1);
+    const live = useWorkbenchStore.getState().workloads.find((workload) => workload.workload_id === ids[0])!;
+    const ended = { ...live, workload_id: "finished-stale", state: "FAILED" as const };
+    useWorkbenchStore.setState({ workloads: [live, ended] });
+    const resume = vi.spyOn(client, "workloadResume");
+    const controller = new SessionController({ client, registry: registry(), platform: "darwin" });
+
+    await controller.resumeAllSuspended();
+    expect(resume.mock.calls.map(([params]) => params.workload_id)).toEqual(ids);
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.workload.resumeAllDone", { n: 1 }));
+
+    useWorkbenchStore.setState({ workloads: [ended], toast: null });
+    await controller.resumeAllSuspended();
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(useWorkbenchStore.getState().toast).toBeNull();
+    controller.dispose();
+  });
+
   it("일부 실패는 같은 자리에서 개수로 알린다(건별 toast 아님)", async () => {
     const { client, ids } = await seedSuspended(2);
     vi.spyOn(client, "workloadResume").mockImplementation(async (params) => {

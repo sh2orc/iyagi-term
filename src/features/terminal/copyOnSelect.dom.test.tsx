@@ -49,6 +49,27 @@ it("고른 것 없이 뗀 클릭·오른쪽 버튼·꺼진 설정은 클립보�
   expect(writeText).not.toHaveBeenCalled();
 });
 
+it("선택 중 창 포커스를 잃으면 다른 터미널에서 뗄 때 이전 선택을 복사하지 않는다", () => {
+  const oldTerminal = { hasSelection: () => true, getSelection: () => "old pane" };
+  const newTerminal = { hasSelection: () => true, getSelection: () => "new pane" };
+  copySelectionOnRelease({ button: 0 }, oldTerminal);
+  window.dispatchEvent(new Event("blur"));
+
+  copySelectionOnRelease({ button: 0 }, newTerminal);
+  release();
+  expect(writeText).toHaveBeenCalledTimes(1);
+  expect(writeText).toHaveBeenCalledWith("new pane");
+});
+
+it("명시적으로 취소하면 마우스를 놓거나 창 포커스를 잃어도 복사하지 않는다", () => {
+  selection = "cancelled";
+  const cleanup = copySelectionOnRelease({ button: 0 }, terminal);
+  cleanup?.();
+  release();
+  window.dispatchEvent(new Event("blur"));
+  expect(writeText).not.toHaveBeenCalled();
+});
+
 it("웹뷰가 쓰기를 거절하거나 클립보드 API가 없으면 조용히 넘어가지 않고 알린다", async () => {
   // 누른 채 5초가 넘은 끌기: WebKit·Chromium 모두 NotAllowedError로 거절한다.
   writeText.mockImplementation(() => Promise.reject(new DOMException("blocked", "NotAllowedError")));

@@ -88,11 +88,15 @@ export function createTerminalSearch(getAddon: (terminal: unknown) => SearchPort
   return {
     search(terminal: unknown, query: string, direction: "next" | "previous", flags: SearchFlags = PLAIN_SEARCH): SearchOutcome {
       const addon = getAddon(terminal);
-      if (!addon) return NO_SEARCH_MATCH;
+      if (!addon) {
+        clear();
+        return NO_SEARCH_MATCH;
+      }
       if (flags.regex) {
         try {
           RegExp(query, "g"); // addon과 같은 생성 — 식이 잘못됐으면 찾기 전에 알린다.
         } catch {
+          clear();
           return { ...NO_SEARCH_MATCH, invalidPattern: true };
         }
       }

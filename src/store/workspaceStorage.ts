@@ -9,6 +9,8 @@
  */
 
 import type { PaneMeta, TabState } from "./workbenchStore";
+import { RESERVED_LAUNCH_UNCERTAIN_MESSAGE } from "../features/terminal/reservedLaunchSafety";
+import { validPlacementCpuSlots, validPlacementMemoryBytes } from "../features/terminal/hostPlacement";
 import { isSpinnerFrame, persistedTitle } from "../features/terminal/osc";
 import { MAX_PANES_PER_TAB, type SplitNode } from "../features/terminal/splitTree";
 import { decodeResumeInfo } from "../features/agentSessions/types";
@@ -18,6 +20,15 @@ export const WORKSPACE_STORAGE_KEY_V2 = "iyagi.workspace.v2";
 export const WORKSPACE_STORAGE_KEY_V3 = "iyagi.workspace.v3";
 /** 저장과 복원에 같은 한도를 써서 읽을 수 없는 데이터로 이전 저장을 덮지 않는다. */
 const MAX_WORKSPACE_LENGTH = 512_000;
+// Older readers reject non-boolean placement modes instead of silently
+// restoring a CPU-constrained pane with the default reservation.
+const CPU_SLOTS_PLACEMENT = "cpu-slots-v1";
+const GPU_PLACEMENT = "gpu-v1";
+const MEMORY_PLACEMENT = "memory-bytes-v1";
+const DISK_PLACEMENT = "journal-disk-bytes-v1";
+// Encode GPU in combined modes so a missing flag cannot silently drop it.
+const GPU_MEMORY_PLACEMENT = "gpu-memory-bytes-v1";
+const GPU_DISK_PLACEMENT = "gpu-journal-disk-bytes-v1";
 export interface SavedWorkspace {
   tabs: TabState[];
   panes: Record<string, PaneMeta>;
@@ -41,22 +52,30 @@ export type PersistedTab =
 
 /** Only layout and session references are stored: never terminal output or env. */
 export function encodeWorkspace(state: SavedWorkspace): string {
-  const panes: Record<string, PaneMeta> = Object.create(null);
+  const panes: Record<string, Omit<PaneMeta, "reservedPlacement"> & { reservedPlacement?: boolean | typeof CPU_SLOTS_PLACEMENT | typeof GPU_PLACEMENT | typeof MEMORY_PLACEMENT | typeof DISK_PLACEMENT | typeof GPU_MEMORY_PLACEMENT | typeof GPU_DISK_PLACEMENT }> = Object.create(null);
   const prune = (node: SplitNode): SplitNode | null => {
     if (node.kind === "leaf") {
       const pane = state.panes[node.id];
       if (!pane) return null;
       const resume = decodeResumeInfo(pane.resume);
       const hasSession = Boolean(pane.sessionId && pane.workloadId);
-      if (!hasSession && !resume) return null;
+      const uncertain = pane.reservedPlacement === true && pane.reservedLaunchUncertain === true;
+      if (!hasSession && !resume && !uncertain) return null;
       panes[node.id] = {
         leafId: pane.leafId, viewId: pane.viewId, ...(pane.hostId && pane.hostId !== "local" ? { hostId: pane.hostId } : {}),
         sessionId: hasSession ? pane.sessionId : null,
         workloadId: hasSession ? pane.workloadId : null,
         title: persistedTitle(pane.title), cwd: pane.cwd, resume,
+        ...(pane.reservedPlacement ? { reservedPlacement: pane.reservedDiskBytes !== undefined ? (pane.reservedGpu ? GPU_DISK_PLACEMENT : DISK_PLACEMENT) : pane.reservedMemoryBytes !== undefined ? (pane.reservedGpu ? GPU_MEMORY_PLACEMENT : MEMORY_PLACEMENT) : pane.reservedGpu ? GPU_PLACEMENT : pane.reservedCpuSlots !== undefined ? CPU_SLOTS_PLACEMENT : true } : {}),
+        ...(pane.reservedArchitecture ? { reservedArchitecture: pane.reservedArchitecture } : {}),
+        ...(pane.reservedCpuSlots !== undefined ? { reservedCpuSlots: pane.reservedCpuSlots } : {}),
+        ...(pane.reservedGpu ? { reservedGpu: true } : {}),
+        ...(pane.reservedMemoryBytes !== undefined ? { reservedMemoryBytes: pane.reservedMemoryBytes } : {}),
+        ...(pane.reservedDiskBytes !== undefined ? { reservedDiskBytes: pane.reservedDiskBytes } : {}),
+        ...(uncertain ? { reservedLaunchUncertain: true } : {}),
         // 사용자가 고른 창별 배경색은 leafId와 함께 보존한다(paneBackground).
         backgroundColor: pane.backgroundColor ?? null,
-        usage: null, error: null, flowBlocked: false, phase: hasSession ? "replaying" : "exited",
+        usage: null, error: uncertain ? RESERVED_LAUNCH_UNCERTAIN_MESSAGE : null, flowBlocked: false, phase: uncertain ? "failed" : hasSession ? "replaying" : "exited",
       };
       return { ...node, session_id: pane.sessionId, ...(pane.hostId && pane.hostId !== "local" ? { host_id: pane.hostId } : {}) };
     }
@@ -78,20 +97,21 @@ export function encodeWorkspace(state: SavedWorkspace): string {
 
 /**
  * Shared leaf/split walker for both versions: fills `panes` from the stored
- * pane map, enforces id/session uniqueness, and depth/width limits. The raw
+ * pane map, enforces id/session/view uniqueness, and depth/width limits. The raw
  * payload size bounds the total work; live and resumable panes can together
  * exceed the daemon's concurrent-session limit.
  */
 function makeDecoder(value: {
-  panes: Record<string, { sessionId: unknown; workloadId: unknown; viewId: unknown; hostId?: unknown; title: unknown; cwd: unknown; resume?: unknown; backgroundColor?: unknown }>;
+  panes: Record<string, { sessionId: unknown; workloadId: unknown; viewId: unknown; hostId?: unknown; title: unknown; cwd: unknown; resume?: unknown; backgroundColor?: unknown; reservedPlacement?: unknown; reservedArchitecture?: unknown; reservedCpuSlots?: unknown; reservedGpu?: unknown; reservedMemoryBytes?: unknown; reservedDiskBytes?: unknown; reservedLaunchUncertain?: unknown }>;
 }) {
   const panes: Record<string, PaneMeta> = Object.create(null);
-  const ids = new Set<string>(), sessions = new Set<string>();
-  const nodeIds: string[] = [], sessionIds: string[] = [], paneIds: string[] = [];
-  const checkpoint = () => ({ nodes: nodeIds.length, sessions: sessionIds.length, panes: paneIds.length });
+  const ids = new Set<string>(), sessions = new Set<string>(), views = new Set<string>();
+  const nodeIds: string[] = [], sessionIds: string[] = [], viewIds: string[] = [], paneIds: string[] = [];
+  const checkpoint = () => ({ nodes: nodeIds.length, sessions: sessionIds.length, views: viewIds.length, panes: paneIds.length });
   const rollback = (mark: ReturnType<typeof checkpoint>) => {
     while (nodeIds.length > mark.nodes) ids.delete(nodeIds.pop()!);
     while (sessionIds.length > mark.sessions) sessions.delete(sessionIds.pop()!);
+    while (viewIds.length > mark.views) views.delete(viewIds.pop()!);
     while (paneIds.length > mark.panes) delete panes[paneIds.pop()!];
   };
   const node = (root: unknown): SplitNode => {
@@ -105,11 +125,25 @@ function makeDecoder(value: {
         const p = Object.prototype.hasOwnProperty.call(value.panes, n.id) ? value.panes[n.id] : undefined;
         const resume = decodeResumeInfo(p?.resume);
         if (p?.hostId != null && !validId(p.hostId)) throw new Error("invalid host");
+        const memoryPlacement = p?.reservedPlacement === MEMORY_PLACEMENT || p?.reservedPlacement === GPU_MEMORY_PLACEMENT;
+        const diskPlacement = p?.reservedPlacement === DISK_PLACEMENT || p?.reservedPlacement === GPU_DISK_PLACEMENT;
+        const reservedPlacement = p?.reservedPlacement === true || p?.reservedPlacement === CPU_SLOTS_PLACEMENT || p?.reservedPlacement === GPU_PLACEMENT || memoryPlacement || diskPlacement;
+        if (p?.reservedPlacement != null && typeof p.reservedPlacement !== "boolean" && !reservedPlacement) throw new Error("invalid placement mode");
+        const gpuRequired = p?.reservedPlacement === GPU_PLACEMENT || p?.reservedPlacement === GPU_MEMORY_PLACEMENT || p?.reservedPlacement === GPU_DISK_PLACEMENT;
+        if ((gpuRequired && p?.reservedGpu !== true) || (p?.reservedGpu === true && !gpuRequired && !memoryPlacement && !diskPlacement) || (p?.reservedGpu != null && p.reservedGpu !== true)) throw new Error("invalid GPU placement");
+        if ((memoryPlacement && !validPlacementMemoryBytes(p?.reservedMemoryBytes)) || (p?.reservedMemoryBytes !== undefined && (!validPlacementMemoryBytes(p.reservedMemoryBytes) || (!memoryPlacement && !diskPlacement)))) throw new Error("invalid memory placement");
+        if (diskPlacement !== validPlacementMemoryBytes(p?.reservedDiskBytes) || (p?.reservedDiskBytes !== undefined && !diskPlacement)) throw new Error("invalid disk placement");
+        if (p?.reservedArchitecture != null && (!reservedPlacement || (p.reservedArchitecture !== "aarch64" && p.reservedArchitecture !== "x86_64"))) throw new Error("invalid placement architecture");
+        if ((p?.reservedCpuSlots !== undefined && (!reservedPlacement || !validPlacementCpuSlots(p.reservedCpuSlots))) || (p?.reservedPlacement === CPU_SLOTS_PLACEMENT && !validPlacementCpuSlots(p.reservedCpuSlots))) throw new Error("invalid placement CPU slots");
+        if (p?.reservedLaunchUncertain != null && typeof p.reservedLaunchUncertain !== "boolean") throw new Error("invalid launch state");
+        if (p?.reservedLaunchUncertain === true && !reservedPlacement) throw new Error("invalid uncertain launch");
         const hostId = validId(p?.hostId) ? p.hostId : "local";
         const hasSession = p && validId(p.sessionId) && validId(p.workloadId);
         const scopedSession = hasSession ? `${hostId}:${p.sessionId as string}` : null;
-        if (!p || (!hasSession && !(p.sessionId == null && p.workloadId == null && resume)) ||
-          !validId(p.viewId) || !nonEmptyText(p.title) || (scopedSession !== null && sessions.has(scopedSession))) throw new Error("invalid pane");
+        if (!p || (!hasSession && !(p.sessionId == null && p.workloadId == null && (resume || p.reservedLaunchUncertain === true))) ||
+          !validId(p.viewId) || views.has(p.viewId) || !nonEmptyText(p.title) || (scopedSession !== null && sessions.has(scopedSession))) throw new Error("invalid pane");
+        views.add(p.viewId);
+        viewIds.push(p.viewId);
         const sessionId = hasSession ? p.sessionId as string : null;
         const workloadId = hasSession ? p.workloadId as string : null;
         if (sessionId && scopedSession) {
@@ -117,7 +151,7 @@ function makeDecoder(value: {
           sessionIds.push(scopedSession);
         }
         // 완화 상태(08 §2)는 저장하지 않는다 — 데몬 상태라 첫 snapshot이 정한다.
-        panes[n.id] = { leafId: n.id, viewId: p.viewId, ...(p.hostId != null ? { hostId } : {}), sessionId, workloadId, title: p.title, cwd: typeof p.cwd === "string" ? p.cwd : null, resume, phase: sessionId ? "replaying" : "exited", error: null, usage: null, flowBlocked: false, relief: { kind: "NONE" }, protected: false, backgroundColor: /^#[0-9a-fA-F]{6}$/.test(String(p.backgroundColor)) ? String(p.backgroundColor).toLowerCase() : null };
+        panes[n.id] = { leafId: n.id, viewId: p.viewId, ...(p.hostId != null ? { hostId } : {}), ...(reservedPlacement ? { reservedPlacement: true } : {}), ...(p.reservedArchitecture === "aarch64" || p.reservedArchitecture === "x86_64" ? { reservedArchitecture: p.reservedArchitecture } : {}), ...(validPlacementCpuSlots(p.reservedCpuSlots) ? { reservedCpuSlots: p.reservedCpuSlots } : {}), ...(p.reservedGpu === true ? { reservedGpu: true } : {}), ...(validPlacementMemoryBytes(p.reservedMemoryBytes) ? { reservedMemoryBytes: p.reservedMemoryBytes } : {}), ...(validPlacementMemoryBytes(p.reservedDiskBytes) ? { reservedDiskBytes: p.reservedDiskBytes } : {}), ...(p.reservedLaunchUncertain === true ? { reservedLaunchUncertain: true } : {}), sessionId, workloadId, title: p.title, cwd: typeof p.cwd === "string" ? p.cwd : null, resume, phase: p.reservedLaunchUncertain === true ? "failed" : sessionId ? "replaying" : "exited", error: p.reservedLaunchUncertain === true ? RESERVED_LAUNCH_UNCERTAIN_MESSAGE : null, usage: null, flowBlocked: false, relief: { kind: "NONE" }, protected: false, backgroundColor: /^#[0-9a-fA-F]{6}$/.test(String(p.backgroundColor)) ? String(p.backgroundColor).toLowerCase() : null };
         paneIds.push(n.id);
         return { kind: "leaf", id: n.id, view_id: p.viewId, session_id: sessionId, ...(p.hostId != null ? { host_id: hostId } : {}) };
       }
@@ -266,7 +300,7 @@ let lastWriteAt = 0;
 
 // encodeWorkspace가 pane에서 읽는 원본 필드. 자원 표본은 이 값들을 바꾸지 않는다.
 const savedPaneFields = [
-  "leafId", "viewId", "hostId", "sessionId", "workloadId", "title", "cwd", "resume", "backgroundColor",
+  "leafId", "viewId", "hostId", "sessionId", "workloadId", "title", "cwd", "resume", "backgroundColor", "reservedPlacement", "reservedArchitecture", "reservedCpuSlots", "reservedGpu", "reservedMemoryBytes", "reservedDiskBytes", "reservedLaunchUncertain",
 ] as const satisfies readonly (keyof PaneMeta)[];
 
 /**

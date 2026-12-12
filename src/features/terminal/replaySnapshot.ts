@@ -10,17 +10,19 @@
  * 다뤄 전체 재생으로 물러난다. 세션 id로만 찾으며 출력 원문 외의 비밀은 넣지 않는다.
  */
 
+import { parseSequence, sequenceValue, type SequenceValue } from "./sequence";
+
 export interface ReplaySnapshot {
   sessionId: string;
   /** 스냅샷 화면에 반영된 마지막 저널 seq. 재생은 seq + 1부터 잇는다. */
-  seq: number;
+  seq: SequenceValue;
   /** 직렬화할 때의 격자. 쓰기 전에 xterm을 이 크기로 맞춘다. */
   cols: number;
   rows: number;
   /** 화면·스크롤백·대체 화면·모드를 되살리는 제어 시퀀스 문자열. */
   data: string;
   /** 뜰 때 이미 반영된 화면 지우기 지점(clearMarks.ts, 0이면 없음). */
-  clearMark: number;
+  clearMark: SequenceValue;
   /** OSC 0/2 제목 — 직렬화 결과에는 제목 시퀀스가 없어 따로 둔다. */
   terminalTitle: string | null;
   /** CLI가 기록을 지우고 동기 출력으로 다시 그리는가(zoomPreview 판단). */
@@ -54,18 +56,19 @@ export function decodeReplaySnapshot(raw: unknown, sessionId: string): ReplaySna
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   if (r.sessionId !== sessionId) return null;
-  if (!positiveInt(r.seq, Number.MAX_SAFE_INTEGER) || !positiveInt(r.cols, MAX_GRID) || !positiveInt(r.rows, MAX_GRID)) {
+  const seq = parseSequence(r.seq);
+  if (seq === null || seq === 0n || !positiveInt(r.cols, MAX_GRID) || !positiveInt(r.rows, MAX_GRID)) {
     return null;
   }
   if (typeof r.data !== "string" || r.data.length > REPLAY_SNAPSHOT_MAX_CHARS) return null;
   if (r.terminalTitle !== null && typeof r.terminalTitle !== "string") return null;
   return {
     sessionId,
-    seq: r.seq,
+    seq: sequenceValue(seq),
     cols: r.cols,
     rows: r.rows,
     data: r.data,
-    clearMark: typeof r.clearMark === "number" && Number.isSafeInteger(r.clearMark) && r.clearMark > 0 ? r.clearMark : 0,
+    clearMark: sequenceValue(parseSequence(r.clearMark) ?? 0n),
     terminalTitle: r.terminalTitle,
     historyRebuilder: r.historyRebuilder === true,
     savedAt: typeof r.savedAt === "number" && Number.isFinite(r.savedAt) ? r.savedAt : 0,
@@ -99,22 +102,37 @@ function transactionDone(tx: IDBTransaction): Promise<void> {
 
 export function createIndexedDbSnapshotStore(factory: IDBFactory = indexedDB): ReplaySnapshotStore {
   let opening: Promise<IDBDatabase> | undefined;
-  const open = () => opening ??= new Promise<IDBDatabase>((resolve, reject) => {
-    const request = factory.open(REPLAY_SNAPSHOT_DB, 1);
-    request.onupgradeneeded = () => {
-      if (!request.result.objectStoreNames.contains(TABLE)) request.result.createObjectStore(TABLE);
-    };
-    request.onerror = () => { opening = undefined; reject(request.error ?? new Error("snapshot storage could not be opened")); };
-    request.onblocked = () => { opening = undefined; reject(new Error("snapshot storage is blocked")); };
-    request.onsuccess = () => {
-      const db = request.result;
-      // The engine can drop the connection (storage process restart); without this every later call
-      // would hit the dead connection and snapshots would stop for the rest of the run.
-      db.onclose = () => { opening = undefined; };
-      db.onversionchange = () => { db.close(); opening = undefined; };
-      resolve(db);
-    };
-  });
+  const open = (): Promise<IDBDatabase> => {
+    if (opening) return opening;
+    let abandoned = false;
+    const attempt = new Promise<IDBDatabase>((resolve, reject) => {
+      const request = factory.open(REPLAY_SNAPSHOT_DB, 1);
+      const timer = setTimeout(() => {
+        abandoned = true;
+        reject(new Error("snapshot storage open timed out"));
+      }, LOAD_TIMEOUT_MS);
+      request.onupgradeneeded = () => {
+        if (!request.result.objectStoreNames.contains(TABLE)) request.result.createObjectStore(TABLE);
+      };
+      request.onerror = () => { clearTimeout(timer); abandoned = true; reject(request.error ?? new Error("snapshot storage could not be opened")); };
+      request.onblocked = () => { clearTimeout(timer); abandoned = true; reject(new Error("snapshot storage is blocked")); };
+      request.onsuccess = () => {
+        clearTimeout(timer);
+        const db = request.result;
+        // A blocked request can still succeed after a newer attempt has opened.
+        if (abandoned) { db.close(); return; }
+        const clear = () => { if (opening === attempt) opening = undefined; };
+        // An old connection closing must not invalidate a newer one.
+        db.onclose = clear;
+        db.onversionchange = () => { db.close(); clear(); };
+        resolve(db);
+      };
+    });
+    opening = attempt;
+    // Also forget synchronous open errors (e.g. disabled storage), so later calls can retry.
+    void attempt.catch(() => { if (opening === attempt) opening = undefined; });
+    return attempt;
+  };
 
   const load = async (sessionId: string): Promise<ReplaySnapshot | null> => {
     const db = await open();

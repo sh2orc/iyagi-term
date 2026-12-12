@@ -23,7 +23,7 @@ export interface MemoryDiagnostics {
   liveTerminals: number;
   totalPanes: number;
   scrollbackLines: number;
-  /** 이론 상한: liveTerminals × scrollbackLines × 줄당 바이트(설정 화면의 어림과 같다). */
+  /** 전체 pane의 추정 상한: 실제 버퍼 생성 여부·사용량과는 다르다. */
   scrollbackBudgetBytes: number;
   panes: PaneMemoryEntry[];
   /** performance.memory — Chromium webview에서만 존재. */
@@ -36,6 +36,22 @@ interface MemoryInfoLike {
   jsHeapSizeLimit: number;
 }
 
+function readJsHeap(): MemoryDiagnostics["jsHeap"] {
+  try {
+    const memory = (globalThis as { performance?: { memory?: MemoryInfoLike } }).performance?.memory;
+    if (!memory) return null;
+    const usedBytes = memory.usedJSHeapSize;
+    const totalBytes = memory.totalJSHeapSize;
+    const limitBytes = memory.jsHeapSizeLimit;
+    if (![usedBytes, totalBytes, limitBytes].every((value) =>
+      typeof value === "number" && Number.isFinite(value) && value >= 0)) return null;
+    return { usedBytes, totalBytes, limitBytes };
+  } catch {
+    // Optional WebView memory APIs can be inaccessible; pane diagnostics remain useful.
+    return null;
+  }
+}
+
 export function collectMemoryDiagnostics(
   state: Pick<WorkbenchState, "panes">,
   prefs: Pick<PreferenceValues, "scrollbackLines">,
@@ -46,27 +62,19 @@ export function collectMemoryDiagnostics(
   // 설정 → 터미널의 스크롤백 안내와 같은 어림(셀당 12바이트 × 200열)을 쓴다 — 예전의 줄당 120바이트는
   // xterm 버퍼(셀당 12바이트)를 열 배 넘게 낮춰 잡아 두 화면의 숫자가 달랐다. 실측은 jsHeap으로 보강한다.
   const avgLineBytes = SCROLLBACK_ASSUMED_COLS * SCROLLBACK_BYTES_PER_CELL;
-  const perf = (
-    globalThis as { performance?: { memory?: MemoryInfoLike } }
-  ).performance?.memory;
   return {
     liveTerminals: live.length,
     totalPanes: panes.length,
     scrollbackLines,
-    scrollbackBudgetBytes: live.length * scrollbackLines * avgLineBytes,
+    // 종료된 pane과 숨은 탭의 터미널도 기존 스크롤백을 보유할 수 있다.
+    scrollbackBudgetBytes: panes.length * scrollbackLines * avgLineBytes,
     panes: panes.map((p) => ({
       leafId: p.leafId,
       sessionId: p.sessionId,
       phase: p.phase,
       title: p.title,
     })),
-    jsHeap: perf
-      ? {
-          usedBytes: perf.usedJSHeapSize,
-          totalBytes: perf.totalJSHeapSize,
-          limitBytes: perf.jsHeapSizeLimit,
-        }
-      : null,
+    jsHeap: readJsHeap(),
   };
 }
 
@@ -76,14 +84,16 @@ export function formatMemoryDiagnostics(d: MemoryDiagnostics): string {
     `iyagi memory diagnostics`,
     `  live terminals: ${d.liveTerminals} / ${d.totalPanes} panes`,
     `  scrollback: ${d.scrollbackLines} lines/pane`,
-    `  scrollback budget (est): ${(d.scrollbackBudgetBytes / 1024 / 1024).toFixed(1)} MiB`,
+    `  scrollback budget (est, all panes): ${(d.scrollbackBudgetBytes / 1024 / 1024).toFixed(1)} MiB`,
     d.jsHeap
       ? `  JS heap: ${(d.jsHeap.usedBytes / 1024 / 1024).toFixed(1)} / ${(d.jsHeap.totalBytes / 1024 / 1024).toFixed(1)} MiB (limit ${(d.jsHeap.limitBytes / 1024 / 1024).toFixed(0)} MiB)`
-      : `  JS heap: not available (non-Chromium webview)`,
+      : `  JS heap: not available`,
     `  panes:`,
   ];
   for (const p of d.panes) {
-    lines.push(`    ${p.leafId.slice(0, 8)} [${p.phase}] ${p.title}`);
+    // User-supplied titles can contain line separators; keep one row per pane.
+    const title = p.title.replace(/[\r\n\u2028\u2029]+/g, " ");
+    lines.push(`    ${p.leafId.slice(0, 8)} [${p.phase}] ${title}`);
   }
   return lines.join("\n");
 }

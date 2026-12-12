@@ -19,6 +19,39 @@ const targetPane: PaneMeta = {
   cwd: null, phase: "replaying", error: null, usage: null, flowBlocked: false,
 };
 
+it("coalesces focus events during a slow list and then discovers a new reservation", async () => {
+  let finishFirst!: (rows: HandoffRule[]) => void;
+  const review: HandoffRule = { ...reservation, status: "review" };
+  const handoffRules = vi.fn()
+    .mockImplementationOnce(() => new Promise<HandoffRule[]>(resolve => { finishFirst = resolve; }))
+    .mockResolvedValue([review]);
+  const controller = { handoffRules, attachSessionAt: vi.fn(), toast: vi.fn() };
+  const stop = watchHandoffs(controller as unknown as SessionController);
+  try {
+    await vi.waitFor(() => expect(handoffRules).toHaveBeenCalledTimes(1));
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("focus"));
+    expect(handoffRules).toHaveBeenCalledTimes(1);
+    finishFirst([]);
+    await vi.waitFor(() => expect(handoffRules).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(useHandoffRules.getState().rules.original).toEqual(review));
+    expect(useWorkbenchStore.getState().queueDrawerOpen).toBe(true);
+  } finally { stop(); }
+});
+
+it("does not run a queued focus refresh after the watcher is stopped", async () => {
+  let finish!: (rows: HandoffRule[]) => void;
+  const handoffRules = vi.fn(() => new Promise<HandoffRule[]>(resolve => { finish = resolve; }));
+  const stop = watchHandoffs({ handoffRules } as unknown as SessionController);
+  await vi.waitFor(() => expect(handoffRules).toHaveBeenCalledTimes(1));
+  window.dispatchEvent(new Event("focus"));
+  stop();
+  finish([]);
+  for (let i = 0; i < 10; i += 1) await Promise.resolve();
+  expect(handoffRules).toHaveBeenCalledTimes(1);
+});
+
 it("restores an offline reservation and attaches its completed session on a later app start", async () => {
   let rows = [reservation];
   const handoffRules = vi.fn(async (action: HandoffRuleAction) => {

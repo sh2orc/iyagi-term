@@ -22,6 +22,7 @@ import {
   split,
   dockLeaf,
   findLeaf,
+  findSplit,
   insertBeside,
   layoutShape,
   replaceLeaf,
@@ -467,6 +468,34 @@ describe("끌어 놓기 트리 연산(04-ui §2-5) — insertBeside / dockLeaf /
     const next = dockLeaf(root, "a", "c", "bottom", "s1")!;
     expect(layoutShape(next)).toBe('row("b",column("c","a"))');
     expect(findLeaf(next, "a")).toBe(findLeaf(root, "a"));
+  });
+
+  it("preserves unrelated pane sizes when moving a pane within a tab", () => {
+    const unrelated = columnOf(leafNode("c"), leafNode("d"), "unrelated", 0.3);
+    const root = rowOf(rowOf(leafNode("a"), leafNode("b"), "source"), unrelated, "outer", 0.65);
+
+    const next = dockLeaf(root, "a", "b", "bottom", "new-split")!;
+
+    expect(layoutShape(next)).toBe('row(column("b","a"),column("c","d"))');
+    const outer = findSplit(next, "outer");
+    const untouched = findSplit(next, "unrelated");
+    expect(outer?.kind === "split" ? outer.ratio : null).toBe(0.5);
+    expect(untouched?.kind === "split" ? untouched.ratio : null).toBe(0.3);
+    expect(untouched).toBe(unrelated);
+  });
+
+  it("preserves an ancestor ratio when removing a pane does not change its axis group", () => {
+    const root = rowOf(
+      columnOf(leafNode("a"), leafNode("b"), "source", 0.4),
+      columnOf(leafNode("c"), leafNode("d"), "target", 0.3),
+      "outer", 0.65,
+    );
+
+    const next = dockLeaf(root, "a", "c", "bottom", "new-split")!;
+
+    expect(layoutShape(next)).toBe('row("b",column("c","a","d"))');
+    const outer = findSplit(next, "outer");
+    expect(outer?.kind === "split" ? outer.ratio : null).toBe(0.65);
   });
 
   it("dockLeaf returns the same root when the pane already sits there, so tuned ratios survive", () => {

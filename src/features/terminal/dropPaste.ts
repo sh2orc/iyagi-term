@@ -51,9 +51,17 @@ export function toCssPoint(
   return { x: position.x / ratio, y: position.y / ratio };
 }
 
-/** 그 자리에 있는 터미널 pane의 leaf id(터미널 밖이면 null). */
+/** 그 자리에 있는 터미널 pane의 leaf id(터미널 본문 또는 비대화형 헤더). */
 export function leafIdAtPoint(x: number, y: number, doc: Document): string | null {
-  return terminalLeafIdOf(doc.elementFromPoint(x, y));
+  const target = doc.elementFromPoint(x, y);
+  const terminal = terminalLeafIdOf(target);
+  if (terminal !== null) return terminal;
+  // 헤더 제목에 파일을 놓아도 그 pane을 가리킨다. 버튼·입력 칸은 제외한다.
+  const header = target?.closest(".pane-header");
+  if (!target || !header) return null;
+  const control = target.closest('button, a, input, select, textarea, [contenteditable], [role="button"], [tabindex]:not([tabindex="-1"])');
+  if (control && header.contains(control)) return null;
+  return header?.closest(".terminal-pane[data-leaf-id]")?.getAttribute("data-leaf-id") ?? null;
 }
 
 /** 끄는 동안 대상 pane만 테두리로 표시한다(null이면 전부 지운다). */

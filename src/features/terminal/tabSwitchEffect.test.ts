@@ -3,7 +3,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { TAB_SWITCH_DURATION_MS, tabSwitchDirection } from "./tabSwitchEffect";
+import { TAB_SWITCH_DURATION_MS, tabSwitchDirection, tabSwitchDirectionForOrder } from "./tabSwitchEffect";
 
 describe("tabSwitchDirection", () => {
   it("오른쪽 탭으로 가면 next", () => {
@@ -33,5 +33,21 @@ describe("tabSwitchDirection", () => {
 describe("TAB_SWITCH_DURATION_MS", () => {
   it("빠릿한 150ms다", () => {
     expect(TAB_SWITCH_DURATION_MS).toBe(150);
+  });
+});
+
+describe("tabSwitchDirectionForOrder", () => {
+  it("활성 탭을 닫으면 인덱스가 당겨져도 기존 순서의 이웃 방향을 쓴다", () => {
+    const previous = { activeId: "b", ids: ["a", "b", "c"] };
+    expect(tabSwitchDirectionForOrder(previous, "c", ["a", "c"])).toBe("next");
+    expect(tabSwitchDirectionForOrder(previous, "a", ["a", "c"])).toBe("prev");
+  });
+
+  it("새 탭은 현재 순서로 판단하고, 같은 탭의 재정렬에는 반응하지 않는다", () => {
+    const previous = { activeId: "b", ids: ["a", "b"] };
+    expect(tabSwitchDirectionForOrder(previous, "c", ["a", "b", "c"])).toBe("next");
+    expect(tabSwitchDirectionForOrder(previous, "b", ["b", "a"])).toBeNull();
+    expect(tabSwitchDirectionForOrder(previous, "missing", ["a", "b"])).toBeNull();
+    expect(tabSwitchDirectionForOrder(null, "a", ["a"])).toBeNull();
   });
 });

@@ -7,7 +7,7 @@
  * 신호다(`isLive`): 재접속 때 저널을 재생하며 지난 벨이 다시 울리면 안 된다.
  */
 
-import { sanitizeOscTitle } from "./osc";
+import { MAX_TITLE_LEN, sanitizeOscTitle } from "./osc";
 
 export interface AttentionTarget {
   /** 지금 파싱 중인 바이트가 live 출력이다. */
@@ -32,7 +32,16 @@ export function osc9Message(data: string): string | null {
 export function osc777Message(data: string): string | null {
   const [command, title = "", ...body] = data.split(";");
   if (command !== "notify") return null;
-  return sanitizeOscTitle([title, body.join(";")].filter((part) => part.trim()).join(" — "));
+  const cleanTitle = sanitizeOscTitle(title);
+  const cleanBody = sanitizeOscTitle(body.join(";"));
+  if (!cleanTitle) return cleanBody;
+  if (!cleanBody) return cleanTitle;
+  // 제목이 상한을 채워도 실제 알림 내용이 남도록 본문에 최대 절반을 남긴다.
+  const titleLimit = MAX_TITLE_LEN - " — ".length - Math.min(cleanBody.length, Math.floor(MAX_TITLE_LEN / 2));
+  const shortTitle = cleanTitle.length > titleLimit
+    ? `${sanitizeOscTitle(cleanTitle.slice(0, titleLimit - 1)) ?? ""}…`
+    : cleanTitle;
+  return sanitizeOscTitle(`${shortTitle} — ${cleanBody}`);
 }
 
 /**

@@ -460,12 +460,41 @@ describe("SessionController deferred attach drain", () => {
 });
 
 describe("SessionController forced re-attach backoff", () => {
-  const shed = (h: StallHarness) =>
+  const shed = (h: StallHarness, epoch?: string) => {
+    const pipeline = internals(h.controller).pipelines.get("view-1") as unknown as { currentEpoch: string | null };
     h.emit({
       kind: "session.replay_required",
-      payload: { session_id: "session-1", view_id: "view-1", epoch: "stale", first_seq: "1" },
+      payload: { session_id: "session-1", view_id: "view-1", epoch: epoch ?? pipeline.currentEpoch!, first_seq: "1" },
     });
+  };
   const phase = () => useWorkbenchStore.getState().panes["leaf-1"].phase;
+
+  it("ignores a late old epoch and cancels a delayed replay after another reattach", async () => {
+    const h = await stalledHarness({ lastSeq: "0" });
+    try {
+      shed(h, "epoch-1");
+      await flush();
+      expect(h.attachCount()).toBe(2);
+      shed(h, "epoch-1");
+      await flush();
+      expect(h.attachCount()).toBe(2);
+      expect(phase()).toBe("live");
+
+      shed(h, "epoch-2"); // Backoff schedules a reattach in one second.
+      const pipeline = internals(h.controller).pipelines.get("view-1") as unknown as { attach(reset: boolean): Promise<unknown> };
+      await pipeline.attach(true); // An independent recovery rotates to epoch-3 first.
+      expect(h.attachCount()).toBe(3);
+      shed(h, "epoch-3"); // The old timer must not swallow the new epoch's request.
+      await vi.advanceTimersByTimeAsync(1000);
+      await flush();
+      expect(h.attachCount()).toBe(3);
+      await vi.advanceTimersByTimeAsync(1000);
+      await flush();
+      expect(h.attachCount()).toBe(4);
+    } finally {
+      h.controller.dispose();
+    }
+  });
 
   it("replay_required가 잇달으면 backoff로 합치고 상한을 넘기면 실패로 끝낸다", async () => {
     // 빈 저널(last_seq 0): 붙자마자 live라 막힘 감시가 끼어들지 않는다.

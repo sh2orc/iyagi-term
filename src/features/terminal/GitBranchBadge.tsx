@@ -34,13 +34,49 @@ export function GitBranchBadge({ leafId, cwd }: { leafId: string; cwd: string | 
     };
     if (hostId === "local") return watchGitBranch(cwd, update);
     let active = true;
+    let pending = false;
+    let refreshAfterPending = false;
+    let generation = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      if (!active || document.hidden) return;
+      if (pending) { refreshAfterPending = true; return; }
       if (!controller) { update(null); return; }
-      void controller.gitBranchForPane(leafId, cwd).then((next) => { if (active) update(next); });
+      pending = true;
+      refreshAfterPending = false;
+      const requestGeneration = generation;
+      const publish = (next: GitBranchInfo | null) => {
+        if (active && !document.hidden && requestGeneration === generation) update(next);
+      };
+      void controller.gitBranchForPane(leafId, cwd).then(publish, () => publish(null)).finally(() => {
+        pending = false;
+        if (!active || document.hidden) return;
+        if (refreshAfterPending || requestGeneration !== generation) {
+          refreshAfterPending = false;
+          refresh();
+        } else {
+          timer = setTimeout(refresh, 4000);
+        }
+      });
     };
+    const onVisibility = () => {
+      if (document.hidden) {
+        generation += 1;
+        clearTimeout(timer);
+        timer = undefined;
+      } else {
+        refresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     refresh();
-    const timer = setInterval(refresh, 4000);
-    return () => { active = false; clearInterval(timer); };
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [cwd, leafId, hostId, controller]);
 
   if (!branch) return null;

@@ -7,11 +7,16 @@ import { getManagedRunDeps } from "../workloads/managedRunDeps";
 import { refreshSubscriptionUsage } from "../subscriptions/client";
 import { SUBSCRIPTION_POLL_MS } from "../subscriptions/autoRefresh";
 import type { ProviderUsage } from "../subscriptions/types";
+import { normalizeHostId } from "../bridge/hostKeys";
 
 export type HandoffTarget = "claude" | "codex" | "opencode" | "kimi";
 export interface HandoffSource {
   leafId: string;
+  /** Captured when the source is selected; older callers may omit it. */
+  viewId?: string;
   sessionId: string;
+  workloadId?: string | null;
+  hostId?: string;
   agent: string;
   pid: number | null;
   conversation: string | null;
@@ -20,8 +25,10 @@ export interface HandoffSource {
 
 export function handoffSource(pane?: PaneMeta): HandoffSource | null {
   if (!pane?.sessionId) return null;
+  const identity = { leafId: pane.leafId, viewId: pane.viewId, sessionId: pane.sessionId,
+    workloadId: pane.workloadId ?? null, hostId: normalizeHostId(pane.hostId) };
   if (pane.phase === "exited" && pane.resume) {
-    return { leafId: pane.leafId, sessionId: pane.sessionId, agent: pane.resume.agent,
+    return { ...identity, agent: pane.resume.agent,
       pid: null, conversation: pane.resume.agentSessionId, cwd: pane.resume.cwd };
   }
   if (pane.phase === "exited" && pane.cwd) {
@@ -31,12 +38,12 @@ export function handoffSource(pane?: PaneMeta): HandoffSource | null {
     const exe = work?.program.split(/[\\/]/).pop()?.toLowerCase().replace(/\.exe$/, "");
     const agent = pane.agent?.agent ?? (exe === "kimi-code" ? "kimi" : exe);
     if (agent && ["kimi", "opencode", "codex", "claude"].includes(agent) && (pane.agent || work?.session_id === pane.sessionId)) {
-      return { leafId: pane.leafId, sessionId: pane.sessionId, agent, pid: null, conversation: null, cwd: pane.cwd };
+      return { ...identity, agent, pid: null, conversation: null, cwd: pane.cwd };
     }
   }
   if (!pane.agent || !pane.cwd || pane.phase !== "live") return null;
   return {
-    leafId: pane.leafId, sessionId: pane.sessionId, agent: pane.agent.agent,
+    ...identity, agent: pane.agent.agent,
     pid: pane.agent.pid, conversation: pane.agent.session_id ?? null, cwd: pane.cwd,
   };
 }
@@ -50,6 +57,9 @@ export function supportsHandoffReservation(agent: string, sessionSource?: string
 export function sourceStillOpen(source: HandoffSource): boolean {
   const current = handoffSource(useWorkbenchStore.getState().panes[source.leafId]);
   return !!current && current.sessionId === source.sessionId && current.cwd === source.cwd
+    && normalizeHostId(current.hostId) === normalizeHostId(source.hostId)
+    && (source.viewId === undefined || current.viewId === source.viewId)
+    && (source.workloadId === undefined || current.workloadId === source.workloadId)
     && current.pid === source.pid && current.agent === source.agent
     && (!source.conversation || current.conversation === source.conversation);
 }

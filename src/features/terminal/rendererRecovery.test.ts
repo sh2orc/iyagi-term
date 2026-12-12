@@ -77,4 +77,37 @@ describe("watchRendererRecovery", () => {
     expect(doc.listenerCount).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("숨은 창은 타이머를 사용하지 않고 다시 보이면 하나만 재개한다", () => {
+    const doc = fakeDocument("hidden");
+    const recover = vi.fn();
+    const stop = watchRendererRecovery(recover, doc);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(HIDDEN_RECOVERY_MS);
+    doc.set("visible");
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+    doc.set("visible");
+    expect(vi.getTimerCount()).toBe(1);
+    doc.set("hidden");
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(HIDDEN_RECOVERY_MS - 1);
+    doc.set("visible");
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+    stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("복구 도중 감시를 해제해도 타이머를 다시 시작하지 않는다", () => {
+    const doc = fakeDocument("hidden");
+    let stop = () => {};
+    const recover = vi.fn(() => stop());
+    stop = watchRendererRecovery(recover, doc);
+    vi.advanceTimersByTime(HIDDEN_RECOVERY_MS);
+    doc.set("visible");
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(doc.listenerCount).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

@@ -15,6 +15,13 @@ describe("compactModelLabel", () => {
     expect(compactModelLabel("claude-haiku-4-5-20251001")).toBe("Haiku 4.5");
   });
 
+  it("점으로 표기된 모델 버전도 헤더에 짧게 표시하고 다른 모델은 그대로 둔다", () => {
+    expect(compactModelLabel("claude-sonnet-5.5")).toBe("Sonnet 5.5");
+    expect(compactModelLabel("claude-opus-5.1-20260514[1m]")).toBe("Opus 5.1 (1M)");
+    expect(compactModelLabel("claude-sonnet-5.5-custom")).toBe("claude-sonnet-5.5-custom");
+    expect(compactModelLabel("gpt-5.5-sol")).toBe("gpt-5.5-sol");
+  });
+
   it("실행 인수 별칭과 Codex 모델은 원문을 지킨다", () => {
     expect(compactModelLabel("opus[1m]")).toBe("opus (1M)");
     expect(compactModelLabel("sonnet")).toBe("sonnet");

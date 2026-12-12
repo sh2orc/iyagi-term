@@ -21,6 +21,7 @@ import {
   saveWorkloadMemory,
   scheduleWorkloadMemorySave,
   type RememberedWorkload,
+  type WorkloadMemory,
 } from "./workloadMemory";
 
 function stubStorage(initial: Record<string, string> = {}): Map<string, string> {
@@ -64,6 +65,20 @@ describe("workload memory codec", () => {
     expect(Object.keys(decoded)).toHaveLength(WORKLOAD_MEMORY_RETAINED);
     expect(decoded["w-0"]).toBeUndefined();
     expect(decoded[`w-${WORKLOAD_MEMORY_RETAINED + 2}`]).toEqual({ title: `t${WORKLOAD_MEMORY_RETAINED + 2}`, agent: null });
+  });
+
+  it.each(["title", "agent", "recovery"] as const)("retains an older workload updated through %s when storage is full", (field) => {
+    let memory: WorkloadMemory = Object.fromEntries(
+      Array.from({ length: WORKLOAD_MEMORY_RETAINED + 1 }, (_, i) => [`w-${i}`, { title: `t${i}`, agent: null }]),
+    );
+    if (field === "title") memory = rememberWorkloadTitle(memory, "w-0", "new title");
+    if (field === "agent") memory = rememberWorkloadAgents(memory, [{ workload_id: "w-0", agent: { agent: "codex" } } as never]);
+    if (field === "recovery") memory = rememberWorkloadRecovery(memory, "w-0", "w-new");
+
+    const decoded = decodeWorkloadMemory(encodeWorkloadMemory(memory));
+    expect(decoded["w-0"]).toEqual(memory["w-0"]);
+    expect(decoded["w-1"]).toBeUndefined();
+    expect(Object.keys(decoded)).toHaveLength(WORKLOAD_MEMORY_RETAINED);
   });
 
   it("drops corrupt entries one by one and re-sanitizes stored values", () => {

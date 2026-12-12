@@ -16,6 +16,8 @@ interface BufferInternals {
   clearAllMarkers?(): void;
   clear?(): void;
   fillViewportRows?(): void;
+  ybase?: number;
+  savedY?: number;
 }
 
 interface ClearableTerminal {
@@ -33,7 +35,13 @@ export function clearTerminalHistory(terminal: unknown): void {
   }
   const normal = term._core?._bufferService?.buffers?.normal;
   if (!normal?.clear || !normal.fillViewportRows) return;
+  // xterm의 저장된 커서 행은 스크롤백을 포함한 절대 위치다. clear()는
+  // ybase만 0으로 돌리므로 저장된 행도 화면 기준으로 옮겨야 한다.
+  const savedY = typeof normal.savedY === "number" && typeof normal.ybase === "number"
+    ? Math.max(0, normal.savedY - normal.ybase)
+    : undefined;
   normal.clearAllMarkers?.();
   normal.clear();
   normal.fillViewportRows();
+  if (savedY !== undefined) normal.savedY = savedY;
 }

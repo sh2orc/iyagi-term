@@ -81,6 +81,8 @@ export function createImeToggle(deps: ImeToggleDeps): ImeToggle {
   let family: ImeFamily | null = null;
   let refreshing: Promise<ImeState | null> | null = null;
   let inFlight = false;
+  // 완료된 전환보다 먼저 시작한 조회는 뒤늦게 돌아와도 그 결과를 덮어쓰지 않는다.
+  let toggleRevision = 0;
 
   const refresh = (): Promise<ImeState | null> => {
     if (!deps.ipc) {
@@ -89,15 +91,17 @@ export function createImeToggle(deps: ImeToggleDeps): ImeToggle {
     }
     if (refreshing) return refreshing;
     const ipc = deps.ipc;
+    const revision = toggleRevision;
     refreshing = ipc
       .invoke<ImeState>("ime_state")
       .then((state) => {
+        if (revision !== toggleRevision) return null;
         available = state.available;
         family = state.family;
         return state;
       })
       .catch(() => {
-        available = false;
+        if (revision === toggleRevision) available = false;
         return null;
       })
       .finally(() => {
@@ -139,6 +143,7 @@ export function createImeToggle(deps: ImeToggleDeps): ImeToggle {
     deps.ipc
       .invoke<ImeState>("ime_toggle")
       .then((state) => {
+        toggleRevision += 1;
         available = state.available;
         family = state.family;
         report(state);

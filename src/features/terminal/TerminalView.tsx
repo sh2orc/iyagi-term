@@ -32,7 +32,7 @@ export function TerminalView(props: { viewId: string }): JSX.Element {
       pendingCopyCleanup.current?.();
       pendingCopyCleanup.current = null;
       // DOM + subscriptions only — 세션과 xterm 인스턴스는 유지된다.
-      entry.unmount();
+      entry.unmount(host);
     };
   }, [viewId, controller]);
 

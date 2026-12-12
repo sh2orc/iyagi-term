@@ -53,7 +53,9 @@ export function attachTabSwipe(root: HTMLElement, deps: TabSwipeDeps): () => voi
 
   const onWheel = (event: WheelEvent): void => {
     const prefs = deps.prefs();
-    if (!prefs.enabled) {
+    // Chromium/WebView2 reports trackpad pinch zoom as Ctrl+wheel. It must not
+    // be counted as a tab swipe, including any preceding partial gesture.
+    if (!prefs.enabled || event.ctrlKey) {
       recognizer.reset();
       return;
     }

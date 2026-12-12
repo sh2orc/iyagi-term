@@ -66,6 +66,7 @@ function wheel(
     deltaX?: number;
     deltaY?: number;
     deltaMode?: number;
+    ctrlKey?: boolean;
     at?: number;
     /** WKWebView가 실어 보내는 손가락 접촉 위상(webkitPhase). */
     phase?: string;
@@ -80,6 +81,8 @@ function wheel(
     bubbles: true,
     cancelable: true,
   });
+  // happy-dom의 WheelEvent는 MouseEvent를 상속하지 않아 수정 키를 복사하지 않는다.
+  Object.defineProperty(event, "ctrlKey", { value: init.ctrlKey ?? false, configurable: true });
   Object.defineProperty(event, "timeStamp", { value: init.at ?? 0, configurable: true });
   if (init.phase !== undefined) {
     Object.defineProperty(event, "webkitPhase", { value: init.phase, configurable: true });
@@ -96,6 +99,38 @@ afterEach(() => {
 });
 
 describe("워크벤치 루트의 wheel 가로채기", () => {
+  it("부분 스와이프 뒤 페이지 휠은 터미널에 전달하고 다음 스와이프를 새로 센다", () => {
+    const { terminalScreen, cycle, stop } = harness({ sensitivity: "high" }); // step 48
+    const seen = vi.fn();
+    terminalScreen.addEventListener("wheel", seen);
+    expect(wheel(terminalScreen, { deltaX: 30, at: 0 }).defaultPrevented).toBe(true);
+    const page = wheel(terminalScreen, { deltaY: 1, deltaMode: 2, at: 16 });
+    expect(page.defaultPrevented).toBe(false);
+    expect(seen).toHaveBeenCalledOnce();
+    expect(seen).toHaveBeenCalledWith(page);
+    wheel(terminalScreen, { deltaX: 30, at: 32 });
+    expect(cycle).not.toHaveBeenCalled();
+    wheel(terminalScreen, { deltaX: 20, at: 48 });
+    expect(cycle.mock.calls).toEqual([["next"]]);
+    stop();
+  });
+
+  it("Ctrl+휠 확대는 전달하고 이전 가로 스와이프 누적을 버린다", () => {
+    const { screen, cycle, stop } = harness({ sensitivity: "high" }); // step 48
+    const seen = vi.fn();
+    screen.addEventListener("wheel", seen);
+    expect(wheel(screen, { deltaX: 30, at: 0 }).defaultPrevented).toBe(true);
+    const zoom = wheel(screen, { deltaX: 80, deltaY: 10, ctrlKey: true, at: 16 });
+    expect(zoom.defaultPrevented).toBe(false);
+    expect(seen).toHaveBeenCalledTimes(1);
+    expect(cycle).not.toHaveBeenCalled();
+    wheel(screen, { deltaX: 30, at: 32 });
+    expect(cycle).not.toHaveBeenCalled();
+    wheel(screen, { deltaX: 20, at: 48 });
+    expect(cycle.mock.calls).toEqual([["next"]]);
+    stop();
+  });
+
   it("step을 넘은 가로 제스처가 탭을 넘기고 이벤트를 소비한다", () => {
     const { screen, cycle, stop } = harness({ sensitivity: "medium" }); // step 78
     const first = wheel(screen, { deltaX: 60, at: 0 });

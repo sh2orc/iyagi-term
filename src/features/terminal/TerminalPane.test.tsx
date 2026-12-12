@@ -5,6 +5,7 @@ import { useWorkbenchStore, type PaneExitInfo, type PaneMeta } from "../../store
 import type { SessionController } from "./sessionController";
 import { agentMissionMenuItems, TerminalPane } from "./TerminalPane";
 import type { AgentStatus } from "../../generated/AgentStatus";
+import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import { t, useI18nStore } from "../../i18n";
 import { clearTerminalActivity, recordSessionOutput } from "./activity";
 
@@ -354,6 +355,28 @@ describe("시작 줄 대기 표시(P2-5)", () => {
 });
 
 describe("가드 경고 칩(08 §5 guard_warning)", () => {
+  it("shows guard state only for the pane's host when workload IDs collide", () => {
+    const previous = useWorkbenchStore.getState();
+    const base = {
+      workload_id: "workload-1", session_id: "session-1", mode: "shell" as const, state: "RUNNING" as const, priority: 1, title: "zsh", cwd: "/tmp",
+      program: "/bin/zsh", reservation_bytes: "0", cpu_slots: 1, enforcement: "observe" as const, root_exited: false,
+      cancel_requested: false, connection: "attached" as const, relief: { kind: "NONE" as const },
+      guard: { kind: "SUSPENDED" as const, since_ms: "1", reason: "memory_limit" as const, manual: false, partial: false },
+      guard_warning: "cpu_limit" as const, protected: false,
+    };
+    try {
+      useWorkbenchStore.setState({ workloads: [], workloadById: new Map(), workloadBySession: new Map() });
+      useWorkbenchStore.getState().upsertWorkload(base);
+      useWorkbenchStore.getState().upsertWorkload({ ...base, hostId: "remote", guard: { kind: "NONE" }, guard_warning: null } as unknown as WorkloadSummary);
+      const remote = renderPaneWith({ phase: "live", hostId: "remote" });
+      expect(remote).not.toContain('class="pane-guard"');
+      expect(remote).not.toContain("pane-guard-warning");
+      const local = renderPaneWith({ phase: "live", hostId: "local" });
+      expect(local).toContain('class="pane-guard"');
+      expect(local).toContain("pane-guard-warning");
+    } finally { useWorkbenchStore.setState(previous); }
+  });
+
   function renderWithWarning(warning: "host_memory_pressure" | "cpu_limit" | null, state: "RUNNING" | "SUCCEEDED" = "RUNNING"): string {
     useWorkbenchStore.getState().upsertWorkload({
       workload_id: "workload-1", session_id: "session-1", mode: "shell", state, priority: 1, title: "zsh", cwd: "/tmp",

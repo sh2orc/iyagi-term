@@ -447,6 +447,82 @@ describe("controller end-to-end (mock daemon)", () => {
     controller.stop(); registry.disposeAll(); mock.dispose();
   });
 
+  it("다른 pane의 detach가 지연되어도 나머지 pane 종료를 시작한다", async () => {
+    const { mock, controller, registry } = makeStack();
+    const cancel = vi.spyOn(mock, "workloadCancel");
+    let closing: Promise<void> | undefined;
+    let release: (() => void) | undefined;
+    try {
+      controller.start();
+      controller.newTerminal();
+      controller.newTerminal();
+      await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes).filter(pane => pane.phase === "live")).toHaveLength(2));
+      const [first, second] = Object.values(useWorkbenchStore.getState().panes);
+      release = holdNextDetach(mock);
+      closing = controller.confirmClosePanes([first.leafId, second.leafId], true);
+
+      await vi.waitFor(() => expect(cancel.mock.calls.map(([params]) => params.workload_id)).toContain(second.workloadId));
+      expect(cancel.mock.calls.map(([params]) => params.workload_id)).not.toContain(first.workloadId);
+      expect(useWorkbenchStore.getState().panes[first.leafId]).toBeDefined();
+      expect(useWorkbenchStore.getState().panes[second.leafId]).toBeUndefined();
+    } finally {
+      release?.();
+      await closing;
+      controller.stop(); registry.disposeAll(); mock.dispose();
+    }
+  });
+
+  it("일괄 종료 순서를 기다리다 새 view로 재연결한 pane은 종료하지 않는다", async () => {
+    const { mock, controller, registry, detachSpy } = makeStack();
+    const cancel = vi.spyOn(mock, "workloadCancel");
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let closing: Promise<void> | undefined;
+    try {
+      controller.start();
+      for (let index = 0; index < 4; index += 1) controller.newTerminal();
+      await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes).filter(pane => pane.phase === "live")).toHaveLength(4));
+      const panes = Object.values(useWorkbenchStore.getState().panes);
+      const blocked = new Set(panes.slice(0, 3).map(pane => pane.sessionId));
+      vi.mocked(mock.sessionDetach).mockImplementation(async (params) => {
+        if (blocked.has(params.session_id)) await gate;
+        return MockDaemonClient.prototype.sessionDetach.call(mock, params);
+      });
+      closing = controller.confirmClosePanes(panes.map(pane => pane.leafId), true);
+      expect(detachSpy).toHaveBeenCalledTimes(3);
+
+      const fourth = panes[3];
+      controller.retryPane(fourth.leafId);
+      await vi.waitFor(() => expect(useWorkbenchStore.getState().panes[fourth.leafId]?.viewId).not.toBe(fourth.viewId));
+      const newViewId = useWorkbenchStore.getState().panes[fourth.leafId].viewId;
+      release();
+      await closing;
+
+      expect(useWorkbenchStore.getState().panes[fourth.leafId]?.viewId).toBe(newViewId);
+      expect(cancel.mock.calls.map(([params]) => params.workload_id)).not.toContain(fourth.workloadId);
+    } finally {
+      release();
+      await closing;
+      controller.stop(); registry.disposeAll(); mock.dispose();
+    }
+  });
+
+  it("일괄 종료에 같은 pane이 중복되어도 작업 종료 요청은 한 번만 보낸다", async () => {
+    const { mock, controller, registry, detachSpy } = makeStack();
+    const cancel = vi.spyOn(mock, "workloadCancel");
+    try {
+      controller.start();
+      controller.newTerminal();
+      await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
+      const pane = Object.values(useWorkbenchStore.getState().panes)[0];
+      await controller.confirmClosePanes([pane.leafId, pane.leafId], true);
+      expect(detachSpy).toHaveBeenCalledTimes(1);
+      expect(cancel).toHaveBeenCalledTimes(1);
+    } finally {
+      controller.stop(); registry.disposeAll(); mock.dispose();
+    }
+  });
+
   it.each(["single tab", "all tabs"])("keeps a pane opened while tab termination is pending (%s)", async (scope) => {
     const { mock, controller, registry, detachSpy } = makeStack();
     const cancel = vi.spyOn(mock, "workloadCancel");
@@ -776,7 +852,11 @@ describe("controller end-to-end (mock daemon)", () => {
     await vi.waitFor(async () => expect((await mock.systemSnapshot()).workloads).toHaveLength(1));
     expect(cancel).not.toHaveBeenCalled();
     const workload = (await mock.systemSnapshot()).workloads[0];
-    controller.attachWorkloadTerminal(workload.workload_id);
+    // The daemon can expose the workload before the pending launch reply has
+    // registered its session with the controller.
+    const state = controller as unknown as { workloadSession: Map<string, string> };
+    await vi.waitFor(() => expect(state.workloadSession.get(workload.workload_id)).toBe(workload.session_id));
+    expect(await controller.attachWorkloadTerminal(workload.workload_id)).toBe(true);
     await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
     controller.stop(); registry.disposeAll(); mock.dispose();
   });
@@ -1271,6 +1351,30 @@ describe("복원 시 고아 세션 cwd별 묶기(04-ui §2-5)", () => {
     restored.stop();
     restoredRegistry.disposeAll();
     mock.dispose();
+  });
+
+  it("does not adopt a terminal opened during startup restore as a second pane", async () => {
+    const { mock, registry, controller, launchSpy } = makeStack();
+    // The daemon starts the shell and reports it at once; the pane learns its
+    // session only after restore has finished.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    launchSpy.mockImplementationOnce(async (request) => {
+      const launched = await MockDaemonClient.prototype.workloadLaunch.call(mock, request);
+      await gate;
+      return launched;
+    });
+    controller.start();
+    controller.newTerminal();
+    await controller.restoreWorkspace();
+    expect(Object.keys(useWorkbenchStore.getState().panes)).toHaveLength(1);
+
+    release();
+    await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes).map((p) => p.phase)).toEqual(["live"]));
+    const [pane] = Object.values(useWorkbenchStore.getState().panes);
+    expect((await mock.systemSnapshot()).workloads.map((w) => w.session_id)).toEqual([pane.sessionId]);
+    expect(useWorkbenchStore.getState().tabs).toHaveLength(1);
+    controller.stop(); registry.disposeAll(); mock.dispose();
   });
 
   it("groupOrphansByCwd: same cwd → one group named after the folder, lone workloads keep their title, cap splits with numbers", () => {

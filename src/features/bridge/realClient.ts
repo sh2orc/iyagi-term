@@ -1,5 +1,6 @@
 import type { RepositoryInspectParams } from "../../generated/RepositoryInspectParams";
 import type { RepositoryInspectResult } from "../../generated/RepositoryInspectResult";
+import type { DetectedShell } from "../terminal/shellProfiles";
 /**
  * Real `DaemonClient` over the Tauri bridge (ticket I04).
  *
@@ -73,6 +74,7 @@ import type { SummaryRecord } from "../../generated/SummaryRecord";
 import type { SummaryConfig } from "../../generated/SummaryConfig";
 import type { SummaryListParams } from "../../generated/SummaryListParams";
 import type { SummaryListResult } from "../../generated/SummaryListResult";
+import type { SummaryDraftSendParams } from "../../generated/SummaryDraftSendParams";
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import type { ArtifactBeginParams } from "../../generated/ArtifactBeginParams";
 import type { ArtifactBeginResult } from "../../generated/ArtifactBeginResult";
@@ -192,10 +194,14 @@ export class RealDaemonClient implements DaemonClient {
 
   private readonly listeners = new Set<DaemonEventListener>();
   private readonly ipc: IpcAdapter;
+  private readonly sessionChannelIds = new Map<string, number>();
   private connectPromise: Promise<void> | null = null;
   private reconnectPromise: Promise<void> | null = null;
+  private remoteUpdateRequired = false;
   private eventChannel: unknown = null;
   private transportGeneration = 0;
+  /** Control connection behind `transportGeneration` (daemon hello id). */
+  private transportConnectionId: string | null = null;
   private disposed = false;
   private readonly uuid: () => string;
 
@@ -221,22 +227,33 @@ export class RealDaemonClient implements DaemonClient {
       this.connectPromise = (async () => {
         // bridge_connect returns HelloResult; the data_token TTL is 5s, so
         // the data connection opens immediately after it (01 §3).
-        await this.ipc.invoke("bridge_connect");
+        const hello = await this.ipc.invoke<{ connection_id?: unknown } | undefined>("bridge_connect");
+        this.noteTransportConnection(hello?.connection_id);
         await this.ipc.invoke("bridge_open_data");
+        if (this.disposed) throw new Error("daemon client disposed");
         if (this.eventChannel === null) {
           const channel = this.ipc.channel<BridgeEventEnvelope>((message) =>
             this.dispatchEnvelope(message),
           );
           await this.ipc.invoke("bridge_subscribe_events", { onEvent: channel });
+          if (this.disposed) throw new Error("daemon client disposed");
           this.eventChannel = channel;
         }
+        this.remoteUpdateRequired = false;
       })().catch(async (error: unknown) => {
+        if (this.hostId !== "local" && asRpcError(error)?.code === "PROTOCOL_MISMATCH") {
+          this.remoteUpdateRequired = true;
+        }
         this.connectPromise = null;
         this.eventChannel = null;
         // A half-open bridge (control up, data token already minted/burned)
         // would make every later bridge_open_data fail with INVALID_STATE;
         // tear it down so the next attempt re-hellos with a fresh token.
-        await this.ipc.invoke("bridge_disconnect").catch(() => undefined);
+        // A replacement client may already be using this shared host bridge.
+        // Disposing this client must not disconnect that newer connection.
+        if (!this.disposed) {
+          await this.ipc.invoke("bridge_disconnect").catch(() => undefined);
+        }
         throw toClientError(error);
       });
     }
@@ -251,8 +268,9 @@ export class RealDaemonClient implements DaemonClient {
         this.connectPromise = null;
         this.eventChannel = null;
         await this.ipc.invoke("bridge_disconnect").catch(() => undefined);
+        const before = this.transportGeneration;
         await this.ensureConnected();
-        this.transportGeneration += 1;
+        if (this.transportGeneration === before) this.transportGeneration += 1;
       })().finally(() => {
         this.reconnectPromise = null;
       });
@@ -274,12 +292,14 @@ export class RealDaemonClient implements DaemonClient {
       control_alive: boolean;
       data_alive: boolean;
       daemon_outdated?: boolean;
+      connection_id?: string | null;
     }>("bridge_connection_status");
+    if (status.control_alive) this.noteTransportConnection(status.connection_id);
     return {
       controlAlive: status.control_alive,
       dataAlive: status.data_alive,
       generation: this.transportGeneration,
-      daemonOutdated: status.daemon_outdated === true,
+      daemonOutdated: status.daemon_outdated === true || this.remoteUpdateRequired,
     };
   }
 
@@ -315,6 +335,14 @@ export class RealDaemonClient implements DaemonClient {
 
   hostInfo(): Promise<HostInfo> {
     return this.rpc("host.info", {});
+  }
+
+  hostListShells(): Promise<DetectedShell[]> {
+    return this.rpc("host.list_shells", {});
+  }
+
+  hostLocateProgram(name: string): Promise<string | null> {
+    return this.rpc("host.locate_program", { name });
   }
 
   hostGitBranch(cwd: string): Promise<{ name: string; detached: boolean; top_level?: string | null } | null> {
@@ -420,14 +448,20 @@ export class RealDaemonClient implements DaemonClient {
     retryAllowed = true,
   ): Promise<T> {
     await this.ensureConnected();
+    if (this.disposed) throw new Error("daemon client disposed");
     const id = this.uuid();
     try {
       return await this.ipc.invoke<T>("bridge_rpc", { id, method, params });
     } catch (error) {
       const rpcError = asRpcError(error);
+      if (this.hostId !== "local" && rpcError && (
+        rpcError.code === "PROTOCOL_MISMATCH" || rpcError.code === "METHOD_NOT_FOUND"
+        || (rpcError.code === "INVALID_ARGUMENT" && rpcError.message.startsWith("unknown method "))
+      )) this.remoteUpdateRequired = true;
       if (rpcError && retryAllowed && rpcError.retryable) {
         if (rpcError.code === "DAEMON_UNAVAILABLE") {
           await this.reconnect().catch(() => undefined);
+          if (this.disposed) throw new Error("daemon client disposed");
           // A reconnect clears the bridge's session-channel table; calls
           // that depend on a channel re-register it before retrying, or
           // the retried attach would succeed daemon-side with no route for
@@ -449,11 +483,51 @@ export class RealDaemonClient implements DaemonClient {
   }
 
   async workloadLaunch(request: LaunchRequest): Promise<LaunchOutcome> {
-    return this.rpc<LaunchOutcome>("workload.launch", request);
+    // The dialog must see an ambiguous managed launch rather than a later
+    // retry error that could conceal an already accepted request.
+    return this.rpc<LaunchOutcome>("workload.launch", request, {}, request.mode !== "managed");
+  }
+
+  async workloadLaunchReservedShell(request: LaunchRequest, placementGeneration?: number): Promise<LaunchOutcome> {
+    return this.rpc<LaunchOutcome>("workload.launch_reserved_shell", this.boundToPlacement(request, placementGeneration), {}, false);
+  }
+
+  async workloadLaunchReservedShellArch(request: LaunchRequest, architecture: "aarch64" | "x86_64", placementGeneration?: number): Promise<LaunchOutcome> {
+    return this.rpc<LaunchOutcome>("workload.launch_reserved_shell_arch", this.boundToPlacement({ ...request, required_architecture: architecture }, placementGeneration), {}, false);
+  }
+
+  async workloadLaunchReservedShellGpu(request: LaunchRequest, architecture?: "aarch64" | "x86_64", placementGeneration?: number): Promise<LaunchOutcome> {
+    return this.rpc<LaunchOutcome>("workload.launch_reserved_shell_gpu_v1", this.boundToPlacement(architecture ? { ...request, required_architecture: architecture } : request, placementGeneration), {}, false);
+  }
+
+  async workloadLaunchReservedShellResources(request: LaunchRequest, diskBytes: number, gpu: boolean, architecture?: "aarch64" | "x86_64", placementGeneration?: number): Promise<LaunchOutcome> {
+    return this.rpc<LaunchOutcome>("workload.launch_reserved_shell_resources_v1", this.boundToPlacement({ ...request, required_disk_bytes: String(diskBytes), require_gpu: gpu, ...(architecture ? { required_architecture: architecture } : {}) }, placementGeneration), {}, false);
+  }
+
+  /** Another client of the shared host bridge can replace its connection
+   * without this object's reconnect; count that as a new generation too. */
+  private noteTransportConnection(id: unknown): void {
+    if (typeof id !== "string" || !id || id === this.transportConnectionId) return;
+    if (this.transportConnectionId !== null) this.transportGeneration += 1;
+    this.transportConnectionId = id;
+  }
+
+  /** An automatic placement runs only on the connection it was decided on:
+   * the daemon refuses the launch on any other (`expected_connection_id`). */
+  private boundToPlacement<T extends object>(params: T, placementGeneration: number | undefined): T {
+    if (placementGeneration === undefined) return params;
+    if (placementGeneration !== this.transportGeneration || this.transportConnectionId === null) {
+      throw new RpcClientError("INVALID_STATE", "Host transport changed before reserved shell launch", false, { reason_code: "connection_changed" });
+    }
+    return { ...params, expected_connection_id: this.transportConnectionId };
   }
 
   async workloadCancel(params: CancelParams): Promise<CancelResult> {
     return this.rpc<CancelResult>("workload.cancel", params);
+  }
+
+  async workloadCancelQueued(params: CancelParams): Promise<CancelResult> {
+    return this.rpc<CancelResult>("workload.cancel_queued_v1", params, {}, false);
   }
 
   async workloadReprioritize(params: ReprioritizeParams): Promise<ReprioritizeResult> {
@@ -470,6 +544,7 @@ export class RealDaemonClient implements DaemonClient {
 
   async sessionAttach(params: AttachParams): Promise<AttachResult> {
     await this.ensureConnected();
+    if (this.disposed) throw new Error("daemon client disposed");
     // Register the per-view output channel BEFORE attach: the daemon
     // starts pushing replay records the moment attach lands (01 §3), and the
     // pipeline explicitly buffers records that arrive before the reply.
@@ -484,11 +559,27 @@ export class RealDaemonClient implements DaemonClient {
     const channel = this.ipc.channel<BridgeEventEnvelope>((message) =>
       this.dispatchEnvelope(message),
     );
-    await this.ipc.invoke("bridge_subscribe_session", {
-      sessionId,
-      viewId,
-      onOutput: channel,
-    });
+    const key = JSON.stringify([sessionId, viewId]);
+    const channelId = (channel as { id?: unknown } | null)?.id;
+    if (typeof channelId !== "number" || !Number.isInteger(channelId) || channelId < 0 || channelId > 0xffff_ffff) {
+      throw new Error("session output channel has no valid ID");
+    }
+    const previousChannelId = this.sessionChannelIds.get(key);
+    this.sessionChannelIds.set(key, channelId);
+    try {
+      await this.ipc.invoke("bridge_subscribe_session", {
+        sessionId,
+        viewId,
+        onOutput: channel,
+        guarded: true,
+      });
+    } catch (error) {
+      if (this.sessionChannelIds.get(key) === channelId) {
+        if (previousChannelId === undefined) this.sessionChannelIds.delete(key);
+        else this.sessionChannelIds.set(key, previousChannelId);
+      }
+      throw error;
+    }
   }
 
   async sessionDetach(params: { session_id: string; view_id: string }): Promise<{ detached: true }> {
@@ -497,10 +588,15 @@ export class RealDaemonClient implements DaemonClient {
 
   /** Drop this view's bridge channel (fire-and-forget; unknown ids are no-ops). */
   sessionUnsubscribe(params: { session_id: string; view_id: string }): void {
+    const key = JSON.stringify([params.session_id, params.view_id]);
+    const channelId = this.sessionChannelIds.get(key);
+    if (channelId === undefined) return;
+    this.sessionChannelIds.delete(key);
     void this.ipc
       .invoke("bridge_unsubscribe_session", {
         sessionId: params.session_id,
         viewId: params.view_id,
+        channelId,
       })
       .catch(() => undefined);
   }
@@ -681,6 +777,11 @@ export class RealDaemonClient implements DaemonClient {
 
   summaryRunNow(sessionId: string): Promise<SummaryRecord> {
     return this.rpc("summary.run_now", { session_id: sessionId }, {}, false);
+  }
+
+  /** Never retried here: a reconnect changes the epoch and the caller reports the outcome. */
+  summaryDraftSend(params: SummaryDraftSendParams): Promise<InputResult> {
+    return this.rpc<InputResult>("summary.draft_send", params, {}, false);
   }
 
   summaryConfigGet(): Promise<SummaryConfig> {

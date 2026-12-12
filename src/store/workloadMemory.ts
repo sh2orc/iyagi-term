@@ -54,6 +54,14 @@ export function rememberedWorkload(memory: WorkloadMemory, workloadId: string, h
   return Object.hasOwn(memory, key) ? memory[key] : null;
 }
 
+/** 실제로 바뀐 항목은 저장 상한을 적용할 때 최근 항목으로 남긴다. */
+function rememberRecent(memory: WorkloadMemory, key: string, value: RememberedWorkload): WorkloadMemory {
+  const rest = { ...memory };
+  delete rest[key];
+  // 계산된 속성으로 넣어 `__proto__`도 자기 속성으로 보관한다.
+  return { ...rest, [key]: value };
+}
+
 /**
  * 제목을 기억한다. 이미 같은 제목이거나, 지금 제목의 다음 스피너 프레임이거나, 종료 명령
  * 제목이면 같은 객체를 돌려준다(구독자·저장을 깨우지 않게). 에이전트가 작업하는 동안 프레임은
@@ -64,8 +72,7 @@ export function rememberWorkloadTitle(memory: WorkloadMemory, workloadId: string
   const current = rememberedWorkload(memory, key);
   if (current?.title === title || isShellExitTitle(title)) return memory;
   if (current?.title && isSpinnerFrame(current.title, title)) return memory;
-  // 계산된 키는 자기 속성으로 들어간다(`__proto__`도 setter를 타지 않는다).
-  return { ...memory, [key]: { agent: null, ...current, title } };
+  return rememberRecent(memory, key, { agent: null, ...current, title });
 }
 
 /** 끝난 작업을 새 작업이 이어받았다고 기억한다. 같은 연결이면 같은 객체를 돌려준다. */
@@ -79,7 +86,7 @@ export function rememberWorkloadRecovery(
   const toKey = scopedWorkloadKey(hostId, toWorkloadId);
   const current = rememberedWorkload(memory, fromKey);
   if (fromKey === toKey || current?.recoveredBy === toKey) return memory;
-  return { ...memory, [fromKey]: { title: null, agent: null, ...current, recoveredBy: toKey } };
+  return rememberRecent(memory, fromKey, { title: null, agent: null, ...current, recoveredBy: toKey });
 }
 
 /**
@@ -95,7 +102,7 @@ export function rememberWorkloadAgents(memory: WorkloadMemory, workloads: readon
     const key = scopedWorkloadKey(workloadHostId(workload), workload.workload_id);
     const current = rememberedWorkload(next, key);
     if (current?.agent === agent) continue;
-    next = { ...next, [key]: { title: null, ...current, agent } };
+    next = rememberRecent(next, key, { title: null, ...current, agent });
   }
   return next;
 }
@@ -152,8 +159,8 @@ type StoredEntry =
   | [workloadId: string, title: string | null, agent: string | null, recoveredBy: string];
 
 /**
- * 삽입 순서 그대로 [workload id, 제목, 에이전트(, 이어받은 작업)] 배열로 쓴다 — 넘치면
- * 오래된 것부터 버린다. 이어받은 작업이 없으면 네 번째 칸을 쓰지 않는다.
+ * 마지막으로 변경된 순서대로 [workload id, 제목, 에이전트(, 이어받은 작업)] 배열로 쓴다 —
+ * 넘치면 오래된 것부터 버린다. 이어받은 작업이 없으면 네 번째 칸을 쓰지 않는다.
  */
 export function encodeWorkloadMemory(memory: WorkloadMemory): string {
   const entries: StoredEntry[] = Object.entries(memory)

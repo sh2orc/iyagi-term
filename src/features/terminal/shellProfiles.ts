@@ -10,6 +10,12 @@
 
 import type { Platform } from "./shortcuts";
 
+export function hostPlatform(os: string): Platform {
+  if (os === "macos" || os === "darwin") return "darwin";
+  if (os === "linux" || os === "windows") return os;
+  throw new Error(`Unsupported host operating system: ${os}`);
+}
+
 export type ShellKind = "powershell" | "pwsh" | "cmd" | "wsl" | "unix";
 
 export interface ShellProfile {
@@ -72,7 +78,7 @@ export function builtinProfiles(platform: Platform, detected: DetectedShell[]): 
     // 첫 실행 대화상자가 고를 것이 없어 멈춘다 — PowerShell 5와 cmd는
     // 모든 Windows에 있으니 관례 경로로 합성한다. 하나라도 탐지됐으면
     // 탐지 결과를 그대로 믿는다.
-    const nothingUsable = !has("powershell") && !has("cmd");
+    const nothingUsable = !has("powershell") && !has("pwsh") && !has("cmd");
     const powershell = first("powershell") ?? (nothingUsable ? { program: POWERSHELL_PATH } : undefined);
     const cmd = first("cmd") ?? (nothingUsable ? { program: CMD_PATH } : undefined);
     const profiles: ShellProfile[] = [];

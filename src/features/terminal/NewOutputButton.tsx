@@ -58,9 +58,11 @@ export function NewOutputButton(props: { viewId: string }): JSX.Element | null {
   const { viewId } = props;
   const controller = useController();
   const { t } = useI18n();
-  const [state, setState] = useState(AT_BOTTOM);
+  const [state, setState] = useState(() => ({ viewId, output: AT_BOTTOM }));
 
   useEffect(() => {
+    setState((previous) => previous.viewId === viewId && previous.output === AT_BOTTOM
+      ? previous : { viewId, output: AT_BOTTOM });
     const terminal = scrollableTerminal(controller.registry.get(viewId)?.terminal);
     if (!terminal) return;
     let current = AT_BOTTOM;
@@ -68,7 +70,7 @@ export function NewOutputButton(props: { viewId: string }): JSX.Element | null {
       const next = nextNewOutputState(current, scrolledUp(terminal), wrote);
       if (next === current) return;
       current = next;
-      setState(next);
+      setState({ viewId, output: next });
     };
     const subscriptions = [terminal.onScroll(() => update(false)), terminal.onWriteParsed(() => update(true))];
     update(false);
@@ -77,7 +79,7 @@ export function NewOutputButton(props: { viewId: string }): JSX.Element | null {
     };
   }, [controller, viewId]);
 
-  if (!state.fresh) return null;
+  if (state.viewId !== viewId || !state.output.fresh) return null;
   const jumpToBottom = (): void => {
     const terminal = scrollableTerminal(controller.registry.get(viewId)?.terminal);
     terminal?.scrollToBottom();

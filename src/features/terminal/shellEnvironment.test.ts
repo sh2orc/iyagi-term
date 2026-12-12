@@ -9,6 +9,13 @@ describe("shell color environment", () => {
     expect(terminalDisplayTitle("My project terminal")).toBe("My project terminal");
     expect(terminalDisplayTitle("env node server.js")).toBe("env node server.js");
   });
+  it("keeps a script path out of the pane's shell title", () => {
+    const prefix = "env -u NO_COLOR -u FORCE_COLOR -u CLICOLOR -u CLICOLOR_FORCE ";
+    expect(terminalDisplayTitle(`${prefix}/bin/bash /tmp/jobs/start.sh`)).toBe("bash");
+    expect(terminalDisplayTitle(`${prefix}/opt/homebrew/bin/fish /tmp/scripts/setup.fish -i`)).toBe("fish");
+    expect(terminalDisplayTitle(`${prefix}/Users/A User/bin/zsh -l`)).toBe("zsh");
+    expect(terminalDisplayTitle("/bin/bash /tmp/jobs/start.sh")).toBe("/bin/bash /tmp/jobs/start.sh");
+  });
   it.skipIf(process.platform === "win32")("removes conflicting colors even when an older daemon passes them on", () => {
     const command = cleanShellCommand("darwin", { program: process.execPath, argv: ["-e", "console.log(JSON.stringify([process.env.NO_COLOR,process.env.FORCE_COLOR,process.env.CLICOLOR,process.env.CLICOLOR_FORCE]))"] });
     const output = execFileSync(command.program, command.argv, {

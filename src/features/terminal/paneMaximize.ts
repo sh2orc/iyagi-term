@@ -26,3 +26,15 @@ export function toggleMaximizedPane(leafId: string | null): void {
   if (state.focusedLeafId !== leafId) state.focusPane(leafId);
   useMaximizedPane.setState({ leafId });
 }
+
+function holdingTabId(tabs: ReturnType<typeof useWorkbenchStore.getState>["tabs"], leafId: string): string | null {
+  return tabs.find((tab) => tab.kind === "terminal" && tab.root && findLeaf(tab.root, leafId))?.id ?? null;
+}
+
+// 최대화한 창이 다른 탭으로 가면(창 이동·탭 합치기·새 탭으로 분리) 푼다. 초점이 그 창을 따라가 위 규칙으로는 풀리지
+// 않아, 옮겨 간 탭에 원래 있던 창들이 가려진 채 그 창만 꽉 차 보였다.
+useWorkbenchStore.subscribe((state, prev) => {
+  const leafId = useMaximizedPane.getState().leafId;
+  if (leafId === null || state.tabs === prev.tabs) return;
+  if (holdingTabId(state.tabs, leafId) !== holdingTabId(prev.tabs, leafId)) useMaximizedPane.setState({ leafId: null });
+});

@@ -80,6 +80,24 @@ describe("startAutoContinueSync", () => {
     stop();
   });
 
+  it("회복 알림은 어느 터미널인지 이름을 단다 — 여러 터미널이 함께 회복돼도 구별된다", () => {
+    const saved = useWorkbenchStore.getState().panes;
+    useWorkbenchStore.setState({
+      panes: { leaf: { leafId: "leaf", viewId: "view", sessionId: "sess-1", workloadId: "wl-1", title: "zsh", terminalTitle: "⠂ claude · api" } as never },
+    });
+    const h = harness();
+    const stop = startAutoContinueSync(h.client);
+    try {
+      h.emit(event("fired"));
+      // 맨 앞 스피너 프레임은 떼고 단다.
+      expect(useWorkbenchStore.getState().toast).toBe(`claude · api · ${t("autoContinue.fired")}`);
+      expect(useNotificationStore.getState().items[0]).toMatchObject({ title: `claude · api · ${t("autoContinue.fired")}` });
+    } finally {
+      stop();
+      useWorkbenchStore.setState({ panes: saved });
+    }
+  });
+
   it("세션 종료 해제는 조용히 넘어간다", () => {
     const h = harness();
     const stop = startAutoContinueSync(h.client);

@@ -51,11 +51,13 @@ export function ShellSelectDialog(props: ShellSelectDialogProps): JSX.Element {
         <div
           className="shell-select-list"
           aria-label={t("terminal.menu")}
-          // 다른 탭으로 이동 목록처럼 위·아래 화살표로 셸 사이를 옮겨 다닌다(끝에서는 멈춘다).
+          // 다른 탭으로 이동 목록처럼 위·아래 화살표로 셸 사이를 옮겨 다니고(끝에서는 멈춘다) Home·End로 처음·끝에 간다.
           onKeyDown={(event) => {
-            if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+            if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
             const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(".shell-select-item"));
-            const next = items[items.indexOf(event.target as HTMLButtonElement) + (event.key === "ArrowDown" ? 1 : -1)];
+            const next = event.key === "Home" ? items[0]
+              : event.key === "End" ? items[items.length - 1]
+                : items[items.indexOf(event.target as HTMLButtonElement) + (event.key === "ArrowDown" ? 1 : -1)];
             event.preventDefault();
             next?.focus();
           }}

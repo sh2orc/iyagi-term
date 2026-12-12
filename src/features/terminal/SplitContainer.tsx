@@ -12,9 +12,10 @@
  * - Ratio clamp uses recursive leaf minimums only.
  */
 
-import { memo, useCallback, useEffect, useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useCallback, useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
+import { useShallow } from "zustand/react/shallow";
 import {
   DIVIDER_PX,
   DIVIDER_STEP,
@@ -29,7 +30,7 @@ import {
 } from "./splitTree";
 import { TerminalPane } from "./TerminalPane";
 import { useMaximizedPane } from "./paneMaximize";
-import { setVisibleOutputSessions } from "./activity";
+import { activitySessionKey, setVisibleOutputSessions } from "./activity";
 import "./paneMaximize.css";
 import "./splitFocus.css";
 
@@ -47,13 +48,17 @@ export const SplitContainer = memo(function SplitContainer(props: { tabId: strin
     if (maximized !== null && maximized !== focusedLeafId) useMaximizedPane.setState({ leafId: null });
   }, [maximized, focusedLeafId]);
   const onlyLeafId = maximized !== null && maximized === focusedLeafId && findLeaf(root, maximized) ? maximized : null;
-  const visibleSessions = useMemo(() => {
+  const visibleSessions = useWorkbenchStore(useShallow((state) => {
     if (!root) return [];
     return listLeaves(root)
       .filter(leaf => onlyLeafId === null || leaf.id === onlyLeafId)
-      .map(leaf => leaf.kind === "leaf" ? leaf.session_id : null)
+      .map(leaf => {
+        const pane = state.panes[leaf.id];
+        const sessionId = pane?.sessionId ?? (leaf.kind === "leaf" ? leaf.session_id : null);
+        return sessionId ? activitySessionKey(pane?.hostId, sessionId) : null;
+      })
       .filter((id): id is string => typeof id === "string");
-  }, [root, onlyLeafId]);
+  }));
   useEffect(() => {
     const sync = () => setVisibleOutputSessions(document.hidden ? [] : visibleSessions);
     sync();
@@ -131,6 +136,7 @@ const NodeView = memo(function SplitNodeView(props: { node: SplitNode }): JSX.El
         <NodeView node={node.first} />
       </div>
       <Divider
+        key={JSON.stringify([tabId, node.id])}
         axis={node.axis}
         ratio={node.ratio}
         minFirst={node.axis === "row" ? minSize(node.first).width : minSize(node.first).height}
@@ -163,6 +169,13 @@ function Divider(props: DividerProps): JSX.Element {
   const dragRef = useRef<{ pointerId: number; startX: number; startY: number; startRatio: number } | null>(null);
   const rafRef = useRef<number | null>(null);
   const pendingRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    rafRef.current = null;
+    pendingRef.current = null;
+    dragRef.current = null;
+  }, []);
 
   const clampLocal = useCallback(
     (proposed: number) => {

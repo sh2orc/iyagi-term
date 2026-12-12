@@ -46,6 +46,8 @@ export interface NotificationItem {
   missionEvent?: "decision" | "acceptance" | "failed";
   /** 자원 알림(kind "resource")의 작업 id — "재개"·"보호"가 이 작업에 간다. */
   workloadId?: string;
+  /** 자원·작업 종료 알림이 발생한 호스트. 예전 로컬 알림은 생략한다. */
+  hostId?: string;
   /** 자동 입력 초안이 그 터미널에 보낼 글 그대로 — "초안 복사"가 이 글만 복사한다. */
   /** 자동 입력 초안의 규칙 — 신선도 확인과 대상별 재생성에 쓴다. */
   automationRuleId?: string;

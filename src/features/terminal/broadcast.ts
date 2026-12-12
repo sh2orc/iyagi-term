@@ -20,6 +20,11 @@ const REPORT_INTRODUCERS = new Set(["]", "P", "_", "^", "X"]);
 /** 응답 전용 CSI 최종 바이트: 커서 위치, device attributes, status, window ops. */
 const REPORT_FINALS = new Set(["R", "c", "n", "t"]);
 
+/** xterm의 ANSI/DEC 모드 질의 응답(DECRPM). onData 배분에서만 사용한다. */
+export function isTerminalModeReport(data: string): boolean {
+  return /^\x1b\[\??\d+;[0-4]\$y$/.test(data);
+}
+
 /**
  * 터미널이 스스로 만들어 낸 보고인가(= 다른 pane에 배분하면 안 되는가).
  * 사람이 친 키는 여기서 false여야 한다.

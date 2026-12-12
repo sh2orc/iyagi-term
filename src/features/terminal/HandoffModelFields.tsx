@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { CLI_MODEL_DEFAULT, HANDOFF_PROVIDERS, usePreferences, validHandoffModel, ZAI_MAIN_MODELS, type HandoffModel, type HandoffProvider } from "../../store/preferences";
 import type { DetectedRuntime } from "../../generated/DetectedRuntime";
@@ -44,6 +44,16 @@ export function HandoffModelFields({ provider, value, onChange, disabled }: {
   const [status, setStatus] = useState<"loading" | "loaded" | "failed">(fixed ? "loaded" : "loading");
   const [retry, setRetry] = useState(0);
   const [typed, setTyped] = useState({ model: false, effort: false });
+  // 다시 불러오는 동안 단추가 사라져 초점이 문서 맨 앞으로 빠진다 — 끝나면 단추(또 실패)나 모델 칸(성공)으로 돌려준다.
+  const retryButton = useRef<HTMLButtonElement>(null);
+  const modelSelect = useRef<HTMLSelectElement>(null);
+  const refocus = useRef(false);
+  useEffect(() => {
+    if (status === "loading" || !refocus.current) return;
+    refocus.current = false;
+    if (document.activeElement !== null && document.activeElement !== document.body) return;
+    (status === "failed" ? retryButton.current : modelSelect.current)?.focus();
+  }, [status]);
   useEffect(() => {
     if (FIXED_MODELS[provider]) return;
     let active = true;
@@ -79,7 +89,7 @@ export function HandoffModelFields({ provider, value, onChange, disabled }: {
   return <fieldset className="handoff-model-fields" disabled={disabled}>
     <legend>{routeNames[provider]}</legend>
     <label>{t("handoff.model")}
-      <select value={typedModel ? TYPED : value.model} onChange={event => pick("model", event.target.value)}>
+      <select ref={modelSelect} value={typedModel ? TYPED : value.model} onChange={event => pick("model", event.target.value)}>
         <option value="">{t("handoff.cliDefault")}</option>
         {models.map(model => <option key={model} value={model}>{compactModelLabel(model)}</option>)}
         <option value={TYPED}>{t("handoff.typed")}</option>
@@ -99,7 +109,7 @@ export function HandoffModelFields({ provider, value, onChange, disabled }: {
     {status === "loading" && <span role="status">{t("handoff.catalogLoading")}</span>}
     {status === "failed" && <>
       <span role="status">{t("handoff.catalogFailed")}</span>
-      <button type="button" onClick={() => setRetry(n => n + 1)}>{t("handoff.catalog")}</button>
+      <button ref={retryButton} type="button" onClick={() => { refocus.current = true; setRetry(n => n + 1); }}>{t("handoff.catalog")}</button>
     </>}
     {!validHandoffModel(provider, value) && <span role="alert">{t("handoff.invalidModel")}</span>}
   </fieldset>;

@@ -65,3 +65,43 @@ test("나눈 탭의 초점 창 머리에 강조 띠가 붙고 초점을 옮기�
   await expect(panes).toHaveCount(1);
   expect((await look(header(0))).shadow).toBe("none");
 });
+
+/** ⋯ 단추의 불투명도와, 그만큼 머리 배경에 섞여 보이는 글자색이 배경과 이루는 대비(WCAG). */
+function menuLook(menu: Locator): Promise<{ opacity: number; contrast: number }> {
+  return menu.evaluate((element) => {
+    const rgb = (value: string) => (value.match(/\d+(\.\d+)?/g) ?? []).slice(0, 3).map(Number);
+    const luminance = ([r, g, b]: number[]) => {
+      const f = (c: number) => (c / 255 <= 0.03928 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4);
+      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    };
+    const opacity = Number(getComputedStyle(element).opacity);
+    const background = rgb(getComputedStyle(element.closest(".pane-header")!).backgroundColor);
+    const seen = rgb(getComputedStyle(element).color).map((c, i) => c * opacity + background[i] * (1 - opacity));
+    const [hi, lo] = [luminance(seen), luminance(background)].sort((a, b) => b - a);
+    return { opacity, contrast: (hi + 0.05) / (lo + 0.05) };
+  });
+}
+
+test("나눈 탭의 흐린 창에서도 ⋯는 3:1 넘게 보이고, 머리에 올리면 더 또렷해진다", async ({ page }) => {
+  // 흐린 머리 글자(--fg-muted)에 ⋯의 평소 흐림(0.45)이 겹쳐 대비가 다크 2.3, 라이트 2.0까지 떨어졌었다.
+  await page.setViewportSize({ width: 1100, height: 640 });
+  await prepare(page);
+  const darwin: boolean = await page.evaluate(async () => (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");
+  const panes = page.locator(".terminal-pane");
+  const menu = (index: number) => panes.nth(index).locator(":scope > .pane-header .pane-menu");
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
+  await page.locator(".terminal-view").first().click();
+  await page.keyboard.press(darwin ? "Meta+d" : "Control+Shift+d");
+  await expect(panes).toHaveCount(2);
+  await expect(panes.nth(1)).toHaveClass(/focused/);
+  for (const theme of ["dark", "light"] as const) {
+    await setTheme(page, theme);
+    await page.mouse.move(825, 400);
+    const resting = await menuLook(menu(0));
+    expect(resting.contrast, `${theme} 흐린 창 ⋯ 대비`).toBeGreaterThanOrEqual(3);
+    // 보고 있는 창의 ⋯는 그대로다.
+    expect((await menuLook(menu(1))).opacity).toBe(0.8);
+    await panes.nth(0).locator(".pane-title").hover();
+    expect((await menuLook(menu(0))).opacity, `${theme} 머리 hover`).toBeGreaterThan(resting.opacity);
+  }
+});

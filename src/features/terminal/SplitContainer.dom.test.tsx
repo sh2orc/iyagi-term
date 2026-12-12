@@ -2,9 +2,9 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import * as i18n from "../../i18n";
-import { useWorkbenchStore } from "../../store/workbenchStore";
+import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { SplitContainer } from "./SplitContainer";
-import { clearTerminalActivity, recordSessionOutput, useTerminalActivity } from "./activity";
+import { activitySessionKey, clearTerminalActivity, recordSessionOutput, useTerminalActivity } from "./activity";
 import { makeLeaf, type SplitAxis, type SplitNode } from "./splitTree";
 
 vi.mock("./TerminalPane", () => ({ TerminalPane: () => null }));
@@ -134,5 +134,30 @@ it("보이는 탭과 다른 탭의 출력을 구분하고, 탭을 내리면 미�
     host.remove();
     useWorkbenchStore.setState({ tabs, activeTabId });
     vi.unstubAllGlobals();
+  }
+});
+
+it("does not mark another host's matching session as visible", () => {
+  const { tabs, activeTabId, panes } = useWorkbenchStore.getState();
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const remoteKey = activitySessionKey("remote", "shared");
+  try {
+    act(() => {
+      useWorkbenchStore.setState({
+        tabs: [{ kind: "terminal", id: "tab", title: "work", root: makeLeaf("a", "va", "shared") }],
+        activeTabId: "tab",
+        panes: { a: { leafId: "a", viewId: "va", sessionId: "shared", hostId: "local" } as PaneMeta },
+      });
+      root.render(<SplitContainer tabId="tab" />);
+    });
+    act(() => recordSessionOutput("shared", "remote"));
+    expect(useTerminalActivity.getState().unread.has(remoteKey)).toBe(true);
+    act(() => recordSessionOutput("shared", "local"));
+    expect(useTerminalActivity.getState().unread.has("shared")).toBe(false);
+  } finally {
+    act(() => { root.unmount(); clearTerminalActivity("shared"); clearTerminalActivity(remoteKey); });
+    host.remove();
+    useWorkbenchStore.setState({ tabs, activeTabId, panes });
   }
 });

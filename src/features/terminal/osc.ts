@@ -13,6 +13,8 @@ import type { Platform } from "./shortcuts";
 
 export const MAX_TITLE_LEN = 200;
 const MAX_CWD_LEN = 4096;
+// 데몬의 launch 검증은 Unicode 제어 문자(C0·DEL·C1)가 든 cwd를 거절한다.
+const CWD_CONTROLS = /[\u0000-\u001f\u007f-\u009f]/;
 
 /**
  * 셸이 보고한 cwd를 "다음 pane의 시작 cwd"로 써도 되는 형태로 다듬는다.
@@ -21,6 +23,7 @@ const MAX_CWD_LEN = 4096;
  * INVALID_ARGUMENT로 거절하므로 버린다(null). 드라이브 경로는 `\\`로 통일.
  */
 export function acceptReportedCwd(cwd: string, platform: Platform): string | null {
+  if (CWD_CONTROLS.test(cwd)) return null;
   if (platform === "windows") {
     if (!isAbsolutePath(cwd, "windows")) return null;
     return cwd.replace(/\//g, "\\");
@@ -92,7 +95,7 @@ export function cwdFromOsc7(data: string): string | null {
     path = path.replace(/\/+$/, "") || "/";
     // 드라이브 루트의 구분자를 보존한다. Windows에서 C:만 있으면 상대 경로다.
     if (/^[A-Za-z]:$/.test(path)) return path + "/";
-    if (path.length === 0 || path.length > MAX_CWD_LEN) return null;
+    if (path.length === 0 || path.length > MAX_CWD_LEN || CWD_CONTROLS.test(path)) return null;
     return path;
   } catch {
     return null;

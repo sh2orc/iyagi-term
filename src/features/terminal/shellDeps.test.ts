@@ -1,9 +1,91 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { mockSystemProbe } from "../bridge/systemProbe";
-import { cachedBuiltinProfiles, detectShellProfiles, resolveDefaultShell, setShellProbe } from "./shellDeps";
+import { cachedBuiltinProfiles, detectPlacementShellProfiles, detectShellProfiles, resolveDefaultShell, setShellProbe } from "./shellDeps";
 import type { DetectedShell } from "./shellProfiles";
 
 afterEach(() => setShellProbe(null));
+
+it("keeps manual fallback but rejects automatic placement after a failed probe and retries", async () => {
+  const listShells = vi.fn()
+    .mockRejectedValueOnce(new Error("shell discovery unavailable"))
+    .mockResolvedValueOnce([{ kind: "unix", program: "/bin/bash", distro: null }]);
+  setShellProbe({ ...mockSystemProbe(), listShells });
+
+  expect((await detectShellProfiles("darwin")).some((profile) => profile.program === "/bin/zsh")).toBe(true);
+  await expect(detectPlacementShellProfiles("darwin")).rejects.toThrow("Local shell discovery failed");
+  expect(listShells).toHaveBeenCalledTimes(1);
+  expect((await detectPlacementShellProfiles("darwin"))[0].program).toBe("/bin/bash");
+  expect(listShells).toHaveBeenCalledTimes(2);
+});
+
+it("shares a failed local discovery across simultaneous automatic placements", async () => {
+  let fail!: (error: Error) => void;
+  const listShells = vi.fn(() => new Promise<DetectedShell[]>((_, reject) => { fail = reject; }));
+  setShellProbe({ ...mockSystemProbe(), listShells });
+
+  const placements = Array.from({ length: 3 }, () => detectPlacementShellProfiles("darwin"));
+  const results = Promise.allSettled(placements);
+  fail(new Error("shell discovery unavailable"));
+  expect((await results).map((result) => result.status)).toEqual(["rejected", "rejected", "rejected"]);
+  expect(listShells).toHaveBeenCalledTimes(1);
+});
+
+it("rejects automatic placement when no local discovery provider is available", async () => {
+  setShellProbe(null);
+  expect((await detectShellProfiles("darwin")).some((profile) => profile.program === "/bin/zsh")).toBe(true);
+  await expect(detectPlacementShellProfiles("darwin")).rejects.toThrow("Local shell discovery failed");
+});
+
+it("does not expose a timed-out result through the shared cache, even briefly", async () => {
+  let finish!: (shells: DetectedShell[]) => void;
+  const pending = new Promise<DetectedShell[]>((resolve) => { finish = resolve; });
+  const listShells = vi.fn().mockReturnValueOnce(pending).mockResolvedValue([
+    { kind: "unix", program: "/opt/bin/fresh", distro: null },
+  ]);
+  setShellProbe({ ...mockSystemProbe(), listShells });
+  vi.useFakeTimers();
+  try {
+    const manual = detectShellProfiles("darwin");
+    let observed = "";
+    const afterManual = manual.then(() => { observed = cachedBuiltinProfiles("darwin")[0].program; });
+    const placement = detectPlacementShellProfiles("darwin");
+    const rejected = expect(placement).rejects.toThrow("timed out");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await rejected;
+    finish([{ kind: "unix", program: "/opt/bin/stale", distro: null }]);
+    await afterManual;
+    expect(observed).not.toBe("/opt/bin/stale");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect((await detectPlacementShellProfiles("darwin"))[0].program).toBe("/opt/bin/fresh");
+    expect(listShells).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("does not let a timed-out probe overwrite a replacement probe's cache", async () => {
+  let finish!: (shells: DetectedShell[]) => void;
+  const pending = new Promise<DetectedShell[]>((resolve) => { finish = resolve; });
+  setShellProbe({ ...mockSystemProbe(), listShells: () => pending });
+  vi.useFakeTimers();
+  try {
+    const old = detectPlacementShellProfiles("darwin");
+    const rejected = expect(old).rejects.toThrow("timed out");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await rejected;
+    const listShells = vi.fn(async () => [{ kind: "unix" as const, program: "/opt/bin/fish", distro: null }]);
+    setShellProbe({ ...mockSystemProbe(), listShells });
+    expect((await detectPlacementShellProfiles("darwin"))[0].program).toBe("/opt/bin/fish");
+    finish([{ kind: "unix", program: "/bin/old", distro: null }]);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect((await detectShellProfiles("darwin"))[0].program).toBe("/opt/bin/fish");
+    expect(listShells).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it("시작 시 겹친 셸 목록 요청은 한 번만 탐지하고 같은 기본 셸과 WSL 목록을 받는다", async () => {
   let finish!: (shells: DetectedShell[]) => void;

@@ -27,12 +27,26 @@ const QUESTION_PATTERNS: readonly RegExp[] = [
   /답변을 기다/i,
 ];
 
+/** 한 검사 구간과 세션별 출력 문맥의 최대 길이. */
+export const INTERVENTION_CONTEXT_LENGTH = 8192;
+const PATTERN_WINDOW_OVERLAP = 256;
+
 /** 이 출력 조각에서 개입 문구를 찾는다. 여러 개면 permission 우선. */
 export function detectInterventionPattern(text: string): InterventionPattern | null {
-  if (text.length === 0 || text.length > 8192) return null;
-  if (PERMISSION_PATTERNS.some((pattern) => pattern.test(text))) return "permission";
-  if (QUESTION_PATTERNS.some((pattern) => pattern.test(text))) return "question";
-  return null;
+  let foundQuestion = false;
+  for (let start = 0; start < text.length; start += INTERVENTION_CONTEXT_LENGTH - PATTERN_WINDOW_OVERLAP) {
+    const end = Math.min(start + INTERVENTION_CONTEXT_LENGTH, text.length);
+    // Preserve word-boundary behavior at artificial window edges.
+    const prefix = start > 0 ? (/\w/.test(text[start - 1]) ? "x" : " ") : "";
+    const suffix = end < text.length ? (/\w/.test(text[end]) ? "x" : " ") : "";
+    const window = prefix + text.slice(start, end) + suffix;
+    if (PERMISSION_PATTERNS.some((pattern) => pattern.test(window))) return "permission";
+    if (!foundQuestion && QUESTION_PATTERNS.some((pattern) => pattern.test(window))) {
+      foundQuestion = true;
+    }
+    if (end === text.length) break;
+  }
+  return foundQuestion ? "question" : null;
 }
 
 /** 같은 패턴 재발화 억제 창(밀리초) — 배지 스팸 방지. */

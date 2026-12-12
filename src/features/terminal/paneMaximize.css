@@ -16,3 +16,12 @@
   background: var(--accent-strong);
   color: #fff;
 }
+
+/* Keep the restore, menu and close controls visible in a narrow maximized pane. */
+.pane-show-all ~ .pane-usage {
+  flex: 0 1 21ch;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

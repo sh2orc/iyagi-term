@@ -5,6 +5,9 @@ import type { DaemonClient } from "../daemon/client";
 import type { InputParams } from "../../generated/InputParams";
 import { base64ToBytes } from "../daemon/base64";
 import { useWorkbenchStore } from "../../store/workbenchStore";
+import { useDraftStore } from "../summary/draftStore";
+import { t } from "../../i18n";
+import type { SummaryDraftSendParams } from "../../generated/SummaryDraftSendParams";
 
 function terminalLike(): TerminalLike {
   return {
@@ -22,13 +25,14 @@ async function flush(): Promise<void> {
 describe("SessionController summary draft insertion", () => {
   afterEach(() => useWorkbenchStore.setState({ tabs: [], panes: {}, activeTabId: null, focusedLeafId: null, workloads: [], queue: [] }));
 
-  it("takes control when needed and inserts without a trailing Enter or broadcast", async () => {
+  it("stages without PTY input and sends a reviewed draft only through the guarded RPC", async () => {
     const inputs: InputParams[] = [];
     const client = {
       workloadLaunch: async () => ({ workload_id: "workload", session_id: "session", state: "RUNNING" as const,
         effective_policy: { reservation_bytes: "1", cpu_slots: 1, enforcement: "observe" as const }, missing_capabilities: [] }),
       sessionAttach: async () => ({ epoch: "epoch", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 }),
       sessionInput: async (params: InputParams) => { inputs.push(params); return { input_id: params.input_id, accepted_bytes: base64ToBytes(params.data_b64).length }; },
+      summaryDraftSend: vi.fn(async (params: SummaryDraftSendParams) => ({ input_id: params.input_id, accepted_bytes: base64ToBytes(params.data_b64).length, queued: false })),
       sessionTakeControl: async () => ({ epoch: "epoch-2", owner_view_id: "" }),
       sessionAck: () => undefined,
       sessionUnsubscribe: vi.fn(), sessionDetach: vi.fn(async () => ({ detached: true as const })),
@@ -47,11 +51,31 @@ describe("SessionController summary draft insertion", () => {
     expect(pane.phase).toBe("live");
     useWorkbenchStore.setState((state) => ({ panes: { ...state.panes, [pane.leafId]: { ...pane, ownerViewId: "other-view" } } }));
 
-    expect(await controller.insertDraft(pane.leafId, "echo safe\r\n")).toBe(true);
+    expect(await controller.insertDraft(pane.leafId, "echo safe\r\nnext\tvalue\n")).toBe(true);
     await flush();
-    expect(client.sessionTakeControl).toHaveBeenCalledWith(expect.objectContaining({ expected_owner: "other-view" }));
-    expect(inputs).toHaveLength(1);
-    expect(new TextDecoder().decode(base64ToBytes(inputs[0].data_b64))).toBe("echo safe");
+    expect(inputs).toHaveLength(0);
+    expect(client.sessionTakeControl).not.toHaveBeenCalled();
+    expect(useDraftStore.getState().drafts.session).toBe("echo safe\r\nnext\tvalue\n");
+    // Another device owns input: refused here, without an RPC or taking control.
+    await expect(controller.sendDraft(pane.leafId, "echo safe\r\nnext\tvalue\n", () => true, "1")).rejects.toThrow(t("summary.sendNotOwner"));
+    await flush();
+    expect(client.summaryDraftSend).not.toHaveBeenCalled();
+    expect(client.sessionTakeControl).not.toHaveBeenCalled();
+    expect(inputs).toHaveLength(0);
+
+    // This view owns input: one guarded draft RPC, never session.input. The
+    // reviewed seq is capped at what this view has shown (nothing yet).
+    useWorkbenchStore.setState((state) => ({ panes: { ...state.panes, [pane.leafId]: { ...pane, ownerViewId: pane.viewId } } }));
+    await controller.sendDraft(pane.leafId, "echo safe\r\nnext\tvalue\n", () => true, "1");
+    expect(client.summaryDraftSend).toHaveBeenCalledTimes(1);
+    const sent = vi.mocked(client.summaryDraftSend!).mock.calls[0][0];
+    expect(sent).toMatchObject({ session_id: "session", epoch: "epoch", expected_output_seq: "0" });
+    expect(new TextDecoder().decode(base64ToBytes(sent.data_b64))).toBe("echo safe next value\r");
+    expect(inputs).toHaveLength(0);
+
+    // A review that went stale before the send leaves the PTY untouched.
+    await expect(controller.sendDraft(pane.leafId, "late", () => false, "1")).rejects.toThrow(t("summary.stale"));
+    expect(client.summaryDraftSend).toHaveBeenCalledTimes(1);
     controller.scheduleDispose();
   });
 });

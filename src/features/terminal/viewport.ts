@@ -45,6 +45,35 @@ function lineIdentity(line: { isWrapped: boolean } | undefined): object | undefi
   return (line as { _line?: object } | undefined)?._line;
 }
 
+function findAnchor(
+  buffer: NonNullable<ViewportTerminal["buffer"]>["active"],
+  anchor: object,
+  markerLine: number | undefined,
+): number | undefined {
+  // Reflow usually leaves an inaccurate marker close to the retained line.
+  // Search outwards from it before traversing the rest of a large scrollback.
+  if (markerLine !== undefined && markerLine >= 0 && buffer.getLine(markerLine)) {
+    let above = markerLine - 1;
+    let below = markerLine + 1;
+    let reachedEnd = false;
+    while (above >= 0 || !reachedEnd) {
+      if (above >= 0 && lineIdentity(buffer.getLine(above--)) === anchor) return above + 1;
+      if (!reachedEnd) {
+        const candidate = buffer.getLine(below);
+        if (!candidate) reachedEnd = true;
+        else if (lineIdentity(candidate) === anchor) return below;
+        below++;
+      }
+    }
+    return undefined;
+  }
+  for (let row = 0; ; row++) {
+    const candidate = buffer.getLine(row);
+    if (!candidate) return undefined;
+    if (lineIdentity(candidate) === anchor) return row;
+  }
+}
+
 /**
  * xterm adjusts viewportY with the screen's row count during resize, even when
  * the reader is in scrollback. Anchor the logical line instead: markers follow
@@ -70,12 +99,7 @@ export function preserveViewport(terminal: ViewportTerminal, change: () => void)
     if (terminal.buffer?.active === buffer) {
       let target = marker && !marker.isDisposed ? marker.line : undefined;
       if (anchor && (target === undefined || lineIdentity(buffer.getLine(target)) !== anchor)) {
-        target = undefined;
-        for (let row = 0; ; row++) {
-          const candidate = buffer.getLine(row);
-          if (!candidate) break;
-          if (lineIdentity(candidate) === anchor) { target = row; break; }
-        }
+        target = findAnchor(buffer, anchor, target);
       }
       if (target !== undefined) scrollToAnchor(terminal, target + Math.floor(offset / (terminal.cols ?? 1)));
     }

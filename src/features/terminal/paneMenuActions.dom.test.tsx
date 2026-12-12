@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AgentStatus } from "../../generated/AgentStatus";
-import { DEFAULT_PREFERENCES, usePreferences } from "../../store/preferences";
+import { usePreferences } from "../../store/preferences";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { paneBackgroundColor } from "./paneBackground";
 import { runPaneMenuAction, type PaneMenuController } from "./paneMenuActions";
@@ -16,7 +16,8 @@ const controller = {
   focusPaneTerminal: vi.fn(),
 } as unknown as PaneMenuController;
 const values = { link: null, cwd: null, repository: null, resumeCommand: null };
-const previousPanes = useWorkbenchStore.getState().panes;
+let previousWorkbench: Pick<ReturnType<typeof useWorkbenchStore.getState>, "panes" | "focusedLeafId" | "page" | "modal">;
+let previousPreferences: Pick<ReturnType<typeof usePreferences.getState>, "theme" | "agentBackgrounds">;
 
 function pickerStart(backgroundColor: string | null, agent: AgentStatus | null = null): string {
   useWorkbenchStore.setState({ panes: { "leaf-1": { leafId: "leaf-1", agent } as never } });
@@ -24,12 +25,21 @@ function pickerStart(backgroundColor: string | null, agent: AgentStatus | null =
   return document.querySelector<HTMLInputElement>('input[type="color"]')!.value;
 }
 
-beforeEach(() => usePreferences.setState({ theme: "light", agentBackgrounds: true }));
+beforeEach(() => {
+  vi.clearAllMocks();
+  const { panes, focusedLeafId, page, modal } = useWorkbenchStore.getState();
+  previousWorkbench = { panes, focusedLeafId, page, modal };
+  const { theme, agentBackgrounds } = usePreferences.getState();
+  previousPreferences = { theme, agentBackgrounds };
+  usePreferences.setState({ theme: "light", agentBackgrounds: true });
+  useWorkbenchStore.setState({ page: "terminal", modal: null });
+});
 
 afterEach(() => {
   document.querySelectorAll('input[type="color"]').forEach((input) => input.remove());
-  useWorkbenchStore.setState({ panes: previousPanes, focusedLeafId: null });
-  usePreferences.setState({ theme: DEFAULT_PREFERENCES.theme, agentBackgrounds: DEFAULT_PREFERENCES.agentBackgrounds });
+  document.querySelectorAll("[data-test-other-input]").forEach((input) => input.remove());
+  useWorkbenchStore.setState(previousWorkbench);
+  usePreferences.setState(previousPreferences);
 });
 
 it("지정한 색이 없으면 테마 배경에서 시작한다(검정 아님)", () => {
@@ -45,4 +55,48 @@ it("에이전트 색조가 칠해진 창은 그 색조에서 시작한다", () =
 
 it("직접 지정한 색이 있으면 그 색에서 시작한다", () => {
   expect(pickerStart("#123456")).toBe("#123456");
+});
+
+it("색을 고르는 동안은 초점을 옮기지 않고 선택 후 원래 pane으로 돌려준다", () => {
+  pickerStart(null);
+  const input = document.querySelector<HTMLInputElement>('input[type="color"]')!;
+  expect(controller.focusPaneTerminal).not.toHaveBeenCalled();
+  input.value = "#123456";
+  input.dispatchEvent(new Event("change"));
+  expect(controller.setPaneBackgroundColor).toHaveBeenCalledWith("leaf-1", "#123456");
+  expect(controller.focusPaneTerminal).toHaveBeenCalledWith("leaf-1");
+  expect(input.isConnected).toBe(false);
+});
+
+it("취소하면 배경색을 바꾸지 않고 원래 pane으로 돌려준다", () => {
+  pickerStart(null);
+  const input = document.querySelector<HTMLInputElement>('input[type="color"]')!;
+  input.dispatchEvent(new Event("cancel"));
+  expect(controller.setPaneBackgroundColor).not.toHaveBeenCalled();
+  expect(controller.focusPaneTerminal).toHaveBeenCalledWith("leaf-1");
+  expect(input.isConnected).toBe(false);
+});
+
+it("취소할 때 다른 입력란으로 옮긴 초점을 빼앗지 않는다", () => {
+  pickerStart(null);
+  const input = document.querySelector<HTMLInputElement>('input[type="color"]')!;
+  const other = document.createElement("input");
+  other.setAttribute("data-test-other-input", "");
+  document.body.appendChild(other);
+  other.focus();
+  input.dispatchEvent(new Event("cancel"));
+  expect(controller.setPaneBackgroundColor).not.toHaveBeenCalled();
+  expect(controller.focusPaneTerminal).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(other);
+  expect(input.isConnected).toBe(false);
+  other.remove();
+});
+
+it("색 선택 중 다른 pane으로 옮겼으면 새 pane을 방해하지 않는다", () => {
+  pickerStart(null);
+  const input = document.querySelector<HTMLInputElement>('input[type="color"]')!;
+  useWorkbenchStore.setState({ focusedLeafId: "leaf-2" });
+  input.dispatchEvent(new Event("cancel"));
+  expect(controller.focusPaneTerminal).not.toHaveBeenCalled();
+  expect(input.isConnected).toBe(false);
 });

@@ -46,4 +46,21 @@ describe("UsageLimitBadge", () => {
     expect(badge.textContent).toBe(`⏳ ${t("app.usageLimitNoReset")}`);
     expect(spokenText(badge).trim()).toBe(t("app.usageLimitNoReset"));
   });
+
+  it("names the limit and remaining time for the handoff button", () => {
+    const remaining = 2 * 3_600_000;
+    const handoff = vi.fn();
+    act(() => root.render(<UsageLimitBadge resetsAtMs={Date.now() + remaining} variant="pane" onHandoff={handoff} />));
+    const button = host.querySelector("button")!;
+    expect(button.getAttribute("aria-label")).toBe(
+      `${t("app.usageLimitBadge")} ${formatDuration(remaining, t)} · ${t("handoff.title")}`,
+    );
+    act(() => button.click());
+    expect(handoff).toHaveBeenCalledOnce();
+
+    act(() => root.render(<UsageLimitBadge resetsAtMs={null} variant="pane" onHandoff={handoff} />));
+    expect(host.querySelector("button")!.getAttribute("aria-label")).toBe(
+      `${t("app.usageLimitNoReset")} · ${t("handoff.title")}`,
+    );
+  });
 });

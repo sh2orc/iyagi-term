@@ -31,9 +31,10 @@ export function blockedWindow(
   const provider = nowMs - limits.observed_at_unix_ms < SUBSCRIPTION_POLL_MS ? limits.provider_window : null;
   for (const window of [limits.five_hour, limits.seven_day, provider]) {
     if (!window || window.used_percent < 100 || !usageLimitVisible(window.resets_at_unix_ms, nowMs)) continue;
-    // 리셋을 모르는 창은 정적 배지 폴백 — 시각을 아는 창이 항상 이긴다.
+    // 하나라도 리셋을 모르면 전체 한도가 풀릴 시각도 모른다.
     const at = window.resets_at_unix_ms ?? null;
-    if (best === null || (at !== null && (bestAt === null || at > bestAt))) {
+    if (at === null) return window;
+    if (bestAt === null || at > bestAt) {
       best = window;
       bestAt = at;
     }

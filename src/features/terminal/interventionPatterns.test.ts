@@ -30,6 +30,16 @@ describe("detectInterventionPattern", () => {
   it("여러 패턴이 겹치면 permission이 우선한다", () => {
     expect(detectInterventionPattern("waiting for your approval (y/n)")).toBe("permission");
   });
+
+  it("긴 출력에서도 경계를 가로지르는 문구를 감지하고 permission을 우선한다", () => {
+    expect(detectInterventionPattern(`${".".repeat(8180)}waiting for your input`)).toBe("question");
+    expect(detectInterventionPattern(`waiting for your input\n${".".repeat(9000)}\nDo you want to proceed?`)).toBe("permission");
+  });
+
+  it("검사 경계가 단어 중간에 있어도 잘못된 승인 문구로 인식하지 않는다", () => {
+    expect(detectInterventionPattern(`${"x".repeat(8192 - 256)}approve?`)).toBeNull();
+    expect(detectInterventionPattern(`${".".repeat(8187)}allowxyz?`)).toBeNull();
+  });
 });
 
 describe("PatternCooldown — 재발화 억제", () => {

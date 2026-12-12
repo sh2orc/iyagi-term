@@ -214,7 +214,10 @@ function defaultBindingOwner(binding: KeyBinding, platform: Platform): ShortcutA
   for (const action of [...OVERRIDABLE_ACTIONS, "select-tab" as const]) {
     for (const code of candidateCodes(action, platform)) {
       const candidate = defaultBindingFor(action, code, platform);
-      if (candidate && sameBinding(candidate, binding)) return action;
+      // Zoom accepts Shift as well (notably Cmd/Ctrl+Shift+= on a '+' key).
+      // Treat every accepted default combination as occupied during validation.
+      if (candidate && (sameBinding(candidate, binding) ||
+        (action.startsWith("zoom-") && sameBinding({ ...candidate, shift: true }, binding)))) return action;
     }
   }
   return null;

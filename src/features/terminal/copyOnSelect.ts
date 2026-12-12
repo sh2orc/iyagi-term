@@ -26,7 +26,12 @@ export function copySelectionOnRelease(
   onFailed?: () => void,
 ): (() => void) | undefined {
   if (event.button !== 0 || !terminal || !usePreferences.getState().copyOnSelect) return undefined;
+  const cleanup = () => {
+    window.removeEventListener("mouseup", onMouseUp);
+    window.removeEventListener("blur", cleanup);
+  };
   const onMouseUp = () => {
+    cleanup();
     if (!terminal.hasSelection()) return;
     if (!navigator.clipboard) {
       onFailed?.();
@@ -36,8 +41,10 @@ export function copySelectionOnRelease(
   };
   // xterm은 끌기를 끝내는 mouseup을 document에서 받는다 — window(bubble)는 그 뒤라 선택이 정해져 있다.
   // 사용자 동작 안에서 바로 쓴다(웹뷰는 동작 밖의 클립보드 쓰기를 거절한다).
-  window.addEventListener("mouseup", onMouseUp, { once: true });
-  return () => window.removeEventListener("mouseup", onMouseUp);
+  window.addEventListener("mouseup", onMouseUp);
+  // 창 밖에서 버튼을 놓쳐도 다음 터미널의 mouseup에 예전 선택을 복사하지 않는다.
+  window.addEventListener("blur", cleanup);
+  return cleanup;
 }
 
 /** 복사하지 못했을 때의 안내 — 지금 복사 단축키를 알려 준다(재정의해 껐으면 오른쪽 클릭 메뉴). */

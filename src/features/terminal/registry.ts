@@ -84,7 +84,7 @@ export interface TerminalLike extends ViewportTerminal {
    * DEC 모드 상태. mouseTrackingMode가 "none"이 아니면 앱(vim·htop 등)이
    * 마우스를 받고 있어 오른쪽 클릭도 그 앱의 입력이다.
    */
-  modes?: { mouseTrackingMode?: string; bracketedPasteMode?: boolean };
+  modes?: { mouseTrackingMode?: string; bracketedPasteMode?: boolean; applicationCursorKeysMode?: boolean };
   attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean): void;
   loadAddon(addon: unknown): void;
   element: unknown;
@@ -122,6 +122,11 @@ interface CellMetricsSource {
       dimensions?: { css?: { cell?: { width: unknown; height: unknown } } };
     };
   };
+}
+
+/** Match the daemon's launch and resize grid bounds. */
+function validGridDimension(value: number): boolean {
+  return Number.isInteger(value) && value >= 2 && value <= 1000;
 }
 
 /** 현재 셀 메트릭(읽을 수 없으면 null — 가짜 터미널·구형 xterm). */
@@ -217,7 +222,7 @@ export interface RegistryEntry {
   /** Attach DOM+subscriptions; safe to call repeatedly. */
   mount(parent: MountPoint): void;
   /** DOM+subscriptions only — the terminal instance survives (U09). */
-  unmount(): void;
+  unmount(parent?: MountPoint): void;
   /** Full disposal (explicit detach). Next attach replays via journal. */
   dispose(): void;
   /** Recompute fit dimensions and notify the fit handler. */
@@ -239,6 +244,7 @@ export interface RegistryEntry {
 
 class RegistryEntryImpl implements RegistryEntry {
   mounted = false;
+  private disposed = false;
   private resizeObserver: ResizeObserverLike | null = null;
   private fitAddon: FitAddonLike | null = null;
   private fitHandler: ((dims: FitDimensions) => void) | null = null;
@@ -280,6 +286,7 @@ class RegistryEntryImpl implements RegistryEntry {
   }
 
   mount(parent: MountPoint): void {
+    if (this.disposed) return;
     if (this.mounted && Object.is(this.dom.parentElement, parent)) {
       this.refit();
       return;
@@ -327,7 +334,15 @@ class RegistryEntryImpl implements RegistryEntry {
     if (this.terminal.rows) this.terminal.refresh?.(0, this.terminal.rows - 1);
   }
 
-  unmount(): void {
+  unmount(parent?: MountPoint): void {
+    if (this.disposed) return;
+    // A previous React host can clean up after this entry moved to a new host.
+    // Only the current host may detach its DOM and visibility subscriptions.
+    if (parent && this.dom.parentElement && !Object.is(this.dom.parentElement, parent)) return;
+    this.unmountInternal();
+  }
+
+  private unmountInternal(): void {
     cancelZoomPreview(this.terminal);
     this.cancelFontFitFrame();
     this.cancelCellRefit();
@@ -455,7 +470,9 @@ class RegistryEntryImpl implements RegistryEntry {
   }
 
   dispose(): void {
-    this.unmount();
+    if (this.disposed) return;
+    this.disposed = true;
+    this.unmountInternal();
     this.dropRenderer(); // unmount는 이제 렌더러를 살려 두므로 여기서 확실히 회수
     this.fitHandler = null;
     const cleanup = this.openCleanup;
@@ -475,6 +492,15 @@ class RegistryEntryImpl implements RegistryEntry {
     this.fit();
   }
 
+  private proposeFitDimensions(): { cols: number; rows: number } | undefined {
+    try {
+      return this.fitAddon?.proposeDimensions();
+    } catch {
+      // The renderer may not have dimensions yet; a later fit can retry.
+      return undefined;
+    }
+  }
+
   private fit(): void {
     // 숨은 탭의 터미널은 DOM에서 떼어져 있다(Workbench는 활성 탭만 그린다).
     // 떼어진 host에서 FitAddon은 NaN 크기를 내놓으므로 아예 계산하지 않는다.
@@ -483,8 +509,10 @@ class RegistryEntryImpl implements RegistryEntry {
     // Settings keeps the terminal DOM mounted but hidden. Do not shrink
     // live PTYs to FitAddon's minimum dimensions while it has no layout.
     if (rect && (rect.width <= 0 || rect.height <= 0)) return;
-    const dims = this.fitAddon?.proposeDimensions();
-    if (!dims) return;
+    const dims = this.proposeFitDimensions();
+    // FitAddon may report NaN while cell metrics are unavailable. Never send
+    // invalid dimensions to xterm or the daemon; a later fit can retry.
+    if (!dims || !validGridDimension(dims.cols) || !validGridDimension(dims.rows)) return;
     if (!this.fitHandler) {
       // 아직 세션이 붙지 않은 터미널(새 pane의 첫 mount): 저널 순서를 따를
       // pipeline이 없으므로 격자를 곧바로 host에 맞춘다 — 기본 80×24로 작게
@@ -576,7 +604,8 @@ class RegistryEntryImpl implements RegistryEntry {
     this.stopRenderWatch = null;
     const basis = cellMetricsOf(this.terminal);
     this.cellBasis = basis;
-    if (basis === null || typeof this.terminal.onRender !== "function") return;
+    // 첫 렌더 전에는 메트릭이 없을 수 있다. 렌더 알림은 미리 붙여 나중에 계산된 값을 감지한다.
+    if (typeof this.terminal.onRender !== "function") return;
     let subscription: { dispose(): void };
     try {
       subscription = this.terminal.onRender(() => this.onRenderCheckCells());
@@ -628,10 +657,10 @@ class RegistryEntryImpl implements RegistryEntry {
     if (!this.mounted) return null;
     const rect = this.dom.parentElement?.getBoundingClientRect();
     if (rect && (rect.width <= 0 || rect.height <= 0)) return null;
-    const dims = this.fitAddon?.proposeDimensions();
+    const dims = this.proposeFitDimensions();
     if (!dims) return null;
-    const fits = (n: number): boolean => Number.isInteger(n) && n >= 2 && n <= 1000;
-    return fits(dims.cols) && fits(dims.rows) ? { cols: dims.cols, rows: dims.rows } : null;
+    return validGridDimension(dims.cols) && validGridDimension(dims.rows)
+      ? { cols: dims.cols, rows: dims.rows } : null;
   }
 }
 
@@ -708,6 +737,18 @@ function tintCacheFor(base: unknown): Map<string, unknown> {
  */
 function applyTheme(options: NonNullable<TerminalLike["options"]>, theme: unknown): void {
   if (options.theme !== theme) options.theme = theme;
+}
+
+/** Reuse a pane's active tint even after it has been evicted from the shared cache. */
+function applyBackgroundTheme(options: NonNullable<TerminalLike["options"]>, theme: unknown, color: string | null): void {
+  const baseOrigin = isThemeObject(theme) ? tintOrigins.get(theme) : undefined;
+  const base = baseOrigin ? baseOrigin.base : theme;
+  const current = options.theme;
+  const currentOrigin = isThemeObject(current) ? tintOrigins.get(current) : undefined;
+  if (color !== null && currentOrigin && currentOrigin.base === base &&
+      (current as Record<string, unknown>).background === color &&
+      (current as Record<string, unknown>).cursorAccent === color) return;
+  applyTheme(options, withBackground(theme, color));
 }
 
 export class TerminalRegistry {
@@ -948,14 +989,15 @@ export class TerminalRegistry {
       if (!options) continue;
       // pane별 덮어쓰기가 있으면 새 기본 테마 위에 다시 얹는다. 테마가 그대로면(글꼴·
       // 스크롤백만 바뀐 호출) 같은 참조가 나와 대입하지 않는다 — xterm이 테마를 다시 적용하지 않게.
-      applyTheme(options, withBackground(prefs.theme, this.backgroundOverrides.get(entry.viewId) ?? null));
+      applyBackgroundTheme(options, prefs.theme, this.backgroundOverrides.get(entry.viewId) ?? null);
       if (prefs.cursorStyle !== undefined) options.cursorStyle = prefs.cursorStyle;
       if (prefs.scrollback !== undefined) options.scrollback = prefs.scrollback;
       if (prefs.optionAsMeta !== undefined) options.macOptionIsMeta = prefs.optionAsMeta;
-      if (prefs.fontFamily !== undefined && options.fontFamily !== prefs.fontFamily) {
-        options.fontFamily = prefs.fontFamily;
-        options.lineHeight = lineHeightForFont(prefs.fontFamily);
-        entry.refit();
+      const fontFamily = prefs.fontFamily;
+      const fontFamilyChanged = fontFamily !== undefined && options.fontFamily !== fontFamily;
+      if (fontFamilyChanged) {
+        options.fontFamily = fontFamily;
+        options.lineHeight = lineHeightForFont(fontFamily);
       }
       if (
         prefs.fontSize !== undefined &&
@@ -963,6 +1005,8 @@ export class TerminalRegistry {
         options.fontSize !== prefs.fontSize
       ) {
         entry.setFontSize(prefs.fontSize);
+      } else if (fontFamilyChanged) {
+        entry.refit();
       }
     }
   }
@@ -980,7 +1024,7 @@ export class TerminalRegistry {
     const options = this.entries.get(viewId)?.terminal.options;
     if (!options) return;
     // workload.changed마다 같은 색으로 다시 불린다 — 기억해 둔 같은 참조면 대입하지 않는다.
-    applyTheme(options, withBackground(this.baseTheme ?? options.theme, color));
+    applyBackgroundTheme(options, this.baseTheme ?? options.theme, color);
   }
 
   /** 현재 기본 테마의 배경색(없으면 null) — tint 혼합의 베이스 계산용. */

@@ -9,17 +9,30 @@ import { builtinProfiles, resolveProfile, type ShellProfile } from "./shellProfi
 
 let probe: SystemProbe | null = null;
 let cache = new Map<Platform, ShellProfile[] | Promise<ShellProfile[]>>();
+let placementCache = new Map<Platform, Promise<ShellProfile[]>>();
+const expiredProbes = new WeakSet<Promise<ShellProfile[]>>();
+const failedProfiles = new WeakSet<ShellProfile[]>();
 
 export function setShellProbe(next: SystemProbe | null): void {
-  if (probe !== next) cache = new Map();
+  if (probe !== next) {
+    cache = new Map();
+    placementCache = new Map();
+  }
   probe = next;
 }
 
+function fallbackProfiles(platform: Platform): ShellProfile[] {
+  const profiles = builtinProfiles(platform, []);
+  failedProfiles.add(profiles);
+  return profiles;
+}
+
 async function loadBuiltinProfiles(platform: Platform, source: SystemProbe | null): Promise<ShellProfile[]> {
+  if (!source) return fallbackProfiles(platform);
   try {
-    return builtinProfiles(platform, source ? await source.listShells() : []);
+    return builtinProfiles(platform, await source.listShells());
   } catch {
-    return builtinProfiles(platform, []);
+    return fallbackProfiles(platform);
   }
 }
 
@@ -32,8 +45,51 @@ export async function detectShellProfiles(platform: Platform): Promise<ShellProf
   const pending = loadBuiltinProfiles(platform, probe);
   probeCache.set(platform, pending);
   const profiles = await pending;
-  probeCache.set(platform, profiles);
+  if (probeCache.get(platform) === pending && !expiredProbes.has(pending)) {
+    probeCache.set(platform, profiles);
+  }
   return profiles;
+}
+
+/** Bound automatic placement without duplicating an outstanding local probe. */
+export function detectPlacementShellProfiles(platform: Platform): Promise<ShellProfile[]> {
+  const attempts = placementCache;
+  const existing = attempts.get(platform);
+  if (existing) return existing;
+  const probeCache = cache;
+  const raw = detectShellProfiles(platform);
+  const pending = probeCache.get(platform);
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout>;
+  const bounded = new Promise<ShellProfile[]>((resolve, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (pending && !Array.isArray(pending)) expiredProbes.add(pending);
+      reject(new Error("Local shell discovery timed out"));
+    }, 5_000);
+    void raw.then(
+      (profiles) => {
+        clearTimeout(timer);
+        if (failedProfiles.has(profiles)) {
+          // Manual launches may use a fallback; placement requires discovery.
+          if (probeCache.get(platform) === profiles) probeCache.delete(platform);
+          reject(new Error("Local shell discovery failed"));
+          return;
+        }
+        resolve(profiles);
+      },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
+  attempts.set(platform, bounded);
+  const clear = () => {
+    if (attempts.get(platform) === bounded) attempts.delete(platform);
+    // Do not use a late result for a future placement; the next attempt must
+    // discover again. A replacement probe owns a different cache.
+    if (timedOut && probeCache.get(platform) === pending) probeCache.delete(platform);
+  };
+  void raw.then(clear, clear);
+  return bounded;
 }
 
 /** 기본 프로필(비동기 탐지 포함) — controller deps.resolveShell용. */

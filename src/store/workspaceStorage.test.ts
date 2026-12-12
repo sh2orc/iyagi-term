@@ -58,6 +58,123 @@ afterEach(() => {
 });
 
 describe("saved workspace", () => {
+  it.each([undefined, "x86_64"] as const)("retains an unresolved reserved launch without a session across restart (architecture: %s)", (architecture) => {
+    const before = workspace();
+    before.panes.a = { ...before.panes.a, sessionId: null, workloadId: null, reservedPlacement: true, ...(architecture ? { reservedArchitecture: architecture } : {}), reservedLaunchUncertain: true, phase: "failed" };
+    const restored = decodeWorkspace(encodeWorkspace(before))!;
+    expect(restored.panes.a.reservedLaunchUncertain).toBe(true);
+    expect(restored.panes.a.reservedArchitecture).toBe(architecture);
+    expect(restored.panes.a.phase).toBe("failed");
+    expect(restored.panes.a.error).toMatch(/outcome.*unknown/i);
+  });
+  it("preserves the reserved placement requirement across workspace restoration", () => {
+    const before = workspace();
+    before.panes.a.reservedPlacement = true;
+    before.panes.a.reservedArchitecture = "aarch64";
+    const encoded = encodeWorkspace(before);
+    const restored = decodeWorkspace(encoded)!;
+    expect(restored.panes.a.reservedPlacement).toBe(true);
+    expect(restored.panes.a.reservedArchitecture).toBe("aarch64");
+    expect(restored.panes.b.reservedPlacement).toBeUndefined();
+    const malformed = JSON.parse(encoded);
+    malformed.panes.a.reservedPlacement = "true";
+    expect(decodeWorkspace(JSON.stringify(malformed))?.panes.a).toBeUndefined();
+    const invalidArch = JSON.parse(encoded);
+    invalidArch.panes.a.reservedArchitecture = "unknown";
+    expect(decodeWorkspace(JSON.stringify(invalidArch))?.panes.a).toBeUndefined();
+  });
+  it("preserves and validates the reserved CPU slots across workspace restoration", () => {
+    const before = workspace();
+    before.panes.a = { ...before.panes.a, reservedPlacement: true, reservedCpuSlots: 2 };
+    const encoded = encodeWorkspace(before);
+    expect(decodeWorkspace(encoded)!.panes.a.reservedCpuSlots).toBe(2);
+    const persisted = JSON.parse(encoded);
+    expect(persisted.panes.a.reservedPlacement).toBe("cpu-slots-v1");
+    // Older readers require a boolean and therefore quarantine this pane.
+    expect(typeof persisted.panes.a.reservedPlacement).not.toBe("boolean");
+    const missingSlots = JSON.parse(encoded);
+    delete missingSlots.panes.a.reservedCpuSlots;
+    expect(decodeWorkspace(JSON.stringify(missingSlots))?.panes.a).toBeUndefined();
+    for (const slots of [0, 1.5, 1025, null, "2"]) {
+      const invalid = JSON.parse(encoded);
+      invalid.panes.a.reservedCpuSlots = slots;
+      expect(decodeWorkspace(JSON.stringify(invalid))?.panes.a).toBeUndefined();
+    }
+    const unreserved = JSON.parse(encoded);
+    unreserved.panes.a.reservedPlacement = false;
+    expect(decodeWorkspace(JSON.stringify(unreserved))?.panes.a).toBeUndefined();
+    before.panes.a = { ...before.panes.a, sessionId: null, workloadId: null, reservedLaunchUncertain: true };
+    const uncertain = decodeWorkspace(encodeWorkspace(before))!.panes.a;
+    expect(uncertain.reservedCpuSlots).toBe(2);
+    expect(uncertain.reservedLaunchUncertain).toBe(true);
+  });
+  it("preserves a GPU reservation without allowing an older reader to drop it", () => {
+    const before = workspace();
+    before.panes.a = { ...before.panes.a, reservedPlacement: true, reservedGpu: true, reservedCpuSlots: 2 };
+    const encoded = encodeWorkspace(before);
+    const saved = JSON.parse(encoded);
+    expect(saved.panes.a.reservedPlacement).toBe("gpu-v1");
+    expect(decodeWorkspace(encoded)!.panes.a.reservedGpu).toBe(true);
+    delete saved.panes.a.reservedGpu;
+    expect(decodeWorkspace(JSON.stringify(saved))?.panes.a).toBeUndefined();
+  });
+  it.each([
+    ["memory", { reservedMemoryBytes: 4 * 1024 ** 3 }, "gpu-memory-bytes-v1"],
+    ["disk only", { reservedDiskBytes: 1024 ** 3 }, "gpu-journal-disk-bytes-v1"],
+    ["disk", { reservedMemoryBytes: 4 * 1024 ** 3, reservedDiskBytes: 1024 ** 3 }, "gpu-journal-disk-bytes-v1"],
+  ] as const)("rejects a missing GPU requirement in a saved GPU and %s combination", (_name, resources, marker) => {
+    const before = workspace();
+    before.panes.a = { ...before.panes.a, reservedPlacement: true, reservedGpu: true, ...resources };
+    const encoded = encodeWorkspace(before);
+    const saved = JSON.parse(encoded);
+    expect(saved.panes.a.reservedPlacement).toBe(marker);
+    expect(decodeWorkspace(encoded)!.panes.a).toMatchObject({ reservedGpu: true, ...resources });
+    delete saved.panes.a.reservedGpu;
+    expect(decodeWorkspace(JSON.stringify(saved))?.panes.a).toBeUndefined();
+  });
+
+  it("continues reading legacy combined GPU markers and disk-only markers", () => {
+    const before = workspace();
+    before.panes.a = { ...before.panes.a, reservedPlacement: true, reservedGpu: true, reservedMemoryBytes: 4 * 1024 ** 3, reservedDiskBytes: 1024 ** 3 };
+    const saved = JSON.parse(encodeWorkspace(before));
+    saved.panes.a.reservedPlacement = "journal-disk-bytes-v1";
+    expect(decodeWorkspace(JSON.stringify(saved))!.panes.a).toMatchObject({ reservedGpu: true, reservedDiskBytes: 1024 ** 3 });
+    delete saved.panes.a.reservedDiskBytes;
+    saved.panes.a.reservedPlacement = "memory-bytes-v1";
+    expect(decodeWorkspace(JSON.stringify(saved))!.panes.a).toMatchObject({ reservedGpu: true, reservedMemoryBytes: 4 * 1024 ** 3 });
+    delete saved.panes.a.reservedGpu;
+    saved.panes.a.reservedPlacement = "journal-disk-bytes-v1";
+    saved.panes.a.reservedDiskBytes = 1024 ** 3;
+    expect(decodeWorkspace(JSON.stringify(saved))!.panes.a).toMatchObject({ reservedDiskBytes: 1024 ** 3 });
+  });
+
+  it("preserves memory and combined GPU requirements using a new placement marker", () => {
+    const before = workspace();
+    before.panes.a = { ...before.panes.a, reservedPlacement: true, reservedGpu: true, reservedCpuSlots: 2, reservedMemoryBytes: 4 * 1024 ** 3 };
+    const encoded = encodeWorkspace(before);
+    const saved = JSON.parse(encoded);
+    expect(saved.panes.a.reservedPlacement).toBe("gpu-memory-bytes-v1");
+    expect(decodeWorkspace(encoded)!.panes.a).toMatchObject({ reservedGpu: true, reservedCpuSlots: 2, reservedMemoryBytes: 4 * 1024 ** 3 });
+    for (const memory of [undefined, 0, -1, 1.5, "4294967296", Number.MAX_SAFE_INTEGER + 1]) {
+      const invalid = JSON.parse(encoded);
+      invalid.panes.a.reservedMemoryBytes = memory;
+      expect(decodeWorkspace(JSON.stringify(invalid))?.panes.a).toBeUndefined();
+    }
+  });
+
+  it("preserves disk, memory, CPU and GPU requirements together", () => {
+    const before = workspace();
+    before.panes.a = { ...before.panes.a, reservedPlacement: true, reservedGpu: true, reservedCpuSlots: 2, reservedMemoryBytes: 4 * 1024 ** 3, reservedDiskBytes: 1024 ** 3 };
+    const encoded = encodeWorkspace(before);
+    const saved = JSON.parse(encoded);
+    expect(saved.panes.a.reservedPlacement).toBe("gpu-journal-disk-bytes-v1");
+    expect(decodeWorkspace(encoded)!.panes.a).toMatchObject({ reservedGpu: true, reservedCpuSlots: 2, reservedMemoryBytes: 4 * 1024 ** 3, reservedDiskBytes: 1024 ** 3 });
+    for (const disk of [undefined, 0, -1, 1.5, "1073741824", Number.MAX_SAFE_INTEGER + 1]) {
+      const invalid = JSON.parse(encoded);
+      invalid.panes.a.reservedDiskBytes = disk;
+      expect(decodeWorkspace(JSON.stringify(invalid))?.panes.a).toBeUndefined();
+    }
+  });
   it.each([9, 10])("restores a tab with %i panes in both workspace formats", (count) => {
     const before = manyPaneWorkspace(count);
     for (const restored of [decodeWorkspace(encodeWorkspace(before)), decodeWorkspaceV1(v1JsonFor(before))]) {
@@ -337,6 +454,36 @@ describe("scheduleWorkspaceSave — LocalStorage write throttle", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("persists a reservation uncertainty change even when the layout is unchanged", async () => {
+    vi.useFakeTimers();
+    stubLocalStorage();
+    const mod = await freshModule();
+    const state = workspace();
+    state.panes.a = { ...state.panes.a, reservedPlacement: true };
+    mod.scheduleWorkspaceSave(state);
+    const changed = { ...state, panes: { ...state.panes, a: {
+      ...state.panes.a, reservedLaunchUncertain: true,
+    } } };
+    mod.scheduleWorkspaceSave(changed);
+    mod.flushWorkspaceSave();
+    expect(mod.readWorkspace()?.panes.a.reservedLaunchUncertain).toBe(true);
+  });
+
+  it("persists an architecture change when the layout and reservation mode are unchanged", async () => {
+    vi.useFakeTimers();
+    stubLocalStorage();
+    const mod = await freshModule();
+    const state = workspace();
+    state.panes.a = { ...state.panes.a, reservedPlacement: true };
+    mod.scheduleWorkspaceSave(state);
+    const changed = { ...state, panes: { ...state.panes, a: {
+      ...state.panes.a, reservedArchitecture: "aarch64" as const,
+    } } };
+    mod.scheduleWorkspaceSave(changed);
+    mod.flushWorkspaceSave();
+    expect(mod.readWorkspace()?.panes.a.reservedArchitecture).toBe("aarch64");
   });
 
   it("writes the first change at once, then coalesces rapid title churn into one trailing write", async () => {

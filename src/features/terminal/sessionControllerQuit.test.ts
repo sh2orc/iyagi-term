@@ -16,6 +16,7 @@ import { useWorkbenchStore, type WorkbenchState } from "../../store/workbenchSto
 import { DEFAULT_PREFERENCES, usePreferences } from "../../store/preferences";
 import { tauriQuitPort, type QuitPort } from "../app/quit";
 import { t } from "../../i18n";
+import { useDraftStore } from "../summary/draftStore";
 
 function fakeTerminal(): TerminalLike {
   return {
@@ -110,6 +111,23 @@ describe("quit confirmation", () => {
     controller.stop();
   });
 
+  it("gives a pending draft save a bounded wait before exiting", async () => {
+    let saved!: (done: boolean) => void;
+    const flush = vi.spyOn(useDraftStore, "flush").mockReturnValue(new Promise((resolve) => { saved = resolve; }));
+    try {
+      const { controller, quit } = makeStack();
+      controller.start();
+      controller.requestQuit();
+      await vi.waitFor(() => expect(flush).toHaveBeenCalledWith(1_000));
+      expect(quit.calls).toEqual(["ack"]);
+      saved(true);
+      await vi.waitFor(() => expect(quit.calls).toEqual(["ack", "exit"]));
+      controller.stop();
+    } finally {
+      flush.mockRestore();
+    }
+  });
+
   it("asks when terminals are live and reports how many", async () => {
     const { controller, quit } = makeStack();
     controller.start();
@@ -178,6 +196,166 @@ describe("quit confirmation", () => {
       return snapshot.then((s) => expect(s.workloads.every((w) => w.state === "CANCELLED")).toBe(true));
     });
     controller.stop();
+  });
+
+  it("terminates same-ID local and remote memory-and-disk workloads before exiting", async () => {
+    let localActive = true;
+    let remoteActive = true;
+    const localCancel = vi.fn(async () => { localActive = false; return { state: "STOPPING" }; });
+    const remoteCancel = vi.fn(async () => { remoteActive = false; return { state: "STOPPING" }; });
+    const local = { systemSnapshot: vi.fn(async () => ({ workloads: localActive ? [{ workload_id: "shared", state: "RUNNING" }] : [] })), workloadCancel: localCancel };
+    const remote = { systemSnapshot: vi.fn(async () => ({ workloads: remoteActive ? [{ workload_id: "shared", state: "RUNNING" }] : [] })), workloadCancel: remoteCancel };
+    const hosts = { hostIds: () => ["local", "remote"], get: (id: string) => id === "remote" ? remote : local };
+    const quit = fakeQuitPort();
+    const registry = new TerminalRegistry({ createTerminal: fakeTerminal, createDom: () => ({ className: "", parentElement: null, remove: () => undefined }) as RegistryDom });
+    const controller = new SessionController({ client: local as never, hosts: hosts as never, registry, platform: "darwin", quit: quit.port });
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab", title: "remote", root: { kind: "leaf", id: "leaf", view_id: "view", session_id: "session", host_id: "remote" } }],
+      panes: { leaf: { leafId: "leaf", viewId: "view", hostId: "remote", sessionId: "session", workloadId: "shared", title: "shell", cwd: "/tmp", phase: "live", error: null, usage: null, flowBlocked: false, reservedPlacement: true, reservedMemoryBytes: 4 * 1024 ** 3, reservedDiskBytes: 1024 ** 3 } },
+      activeTabId: "tab", focusedLeafId: "leaf",
+    });
+    try {
+      await controller.confirmQuit(true);
+      expect(localCancel).toHaveBeenCalledTimes(1);
+      expect(remoteCancel).toHaveBeenCalledTimes(1);
+      expect(localCancel).toHaveBeenCalledWith(expect.objectContaining({ workload_id: "shared", force: true }));
+      expect(remoteCancel).toHaveBeenCalledWith(expect.objectContaining({ workload_id: "shared", force: true }));
+      expect(local.systemSnapshot).toHaveBeenCalledTimes(2);
+      expect(remote.systemSnapshot).toHaveBeenCalledTimes(2);
+      expect(quit.calls).toContain("exit");
+      expect(useWorkbenchStore.getState().panes).toEqual({});
+    } finally { controller.dispose(); }
+  });
+
+  it("retains the remote resource pane and does not exit when its snapshot fails", async () => {
+    const local = { systemSnapshot: vi.fn(async () => ({ workloads: [] })), workloadCancel: vi.fn() };
+    const remote = { systemSnapshot: vi.fn(async () => { throw new Error("remote unavailable"); }), workloadCancel: vi.fn() };
+    const hosts = { hostIds: () => ["local", "remote"], get: (id: string) => id === "remote" ? remote : local };
+    const quit = fakeQuitPort();
+    const registry = new TerminalRegistry({ createTerminal: fakeTerminal, createDom: () => ({ className: "", parentElement: null, remove: () => undefined }) as RegistryDom });
+    const controller = new SessionController({ client: local as never, hosts: hosts as never, registry, platform: "darwin", quit: quit.port });
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab", title: "remote", root: { kind: "leaf", id: "leaf", view_id: "view", session_id: "session", host_id: "remote" } }],
+      panes: { leaf: { leafId: "leaf", viewId: "view", hostId: "remote", sessionId: "session", workloadId: "remote-work", title: "shell", cwd: "/tmp", phase: "live", error: null, usage: null, flowBlocked: false, reservedPlacement: true, reservedMemoryBytes: 4 * 1024 ** 3, reservedDiskBytes: 1024 ** 3 } },
+      activeTabId: "tab", focusedLeafId: "leaf",
+    });
+    try {
+      await controller.confirmQuit(true);
+      expect(quit.calls).not.toContain("exit");
+      expect(useWorkbenchStore.getState().panes.leaf).toMatchObject({ hostId: "remote", workloadId: "remote-work", reservedMemoryBytes: 4 * 1024 ** 3, reservedDiskBytes: 1024 ** 3 });
+      expect(remote.workloadCancel).not.toHaveBeenCalled();
+    } finally { controller.dispose(); }
+  });
+
+  it("retains a remote resource pane after cancellation fails and exits only after retry succeeds", async () => {
+    let active = true;
+    const local = { systemSnapshot: vi.fn(async () => ({ workloads: [] })), workloadCancel: vi.fn() };
+    const remoteCancel = vi.fn().mockRejectedValueOnce(new Error("cancel unavailable")).mockImplementation(async () => { active = false; return { state: "STOPPING" }; });
+    const remote = { systemSnapshot: vi.fn(async () => ({ workloads: active ? [{ workload_id: "remote-work", state: "RUNNING" }] : [] })), workloadCancel: remoteCancel };
+    const hosts = { hostIds: () => ["local", "remote"], get: (id: string) => id === "remote" ? remote : local };
+    const quit = fakeQuitPort();
+    const registry = new TerminalRegistry({ createTerminal: fakeTerminal, createDom: () => ({ className: "", parentElement: null, remove: () => undefined }) as RegistryDom });
+    const controller = new SessionController({ client: local as never, hosts: hosts as never, registry, platform: "darwin", quit: quit.port });
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab", title: "remote", root: { kind: "leaf", id: "leaf", view_id: "view", session_id: "session", host_id: "remote" } }],
+      panes: { leaf: { leafId: "leaf", viewId: "view", hostId: "remote", sessionId: "session", workloadId: "remote-work", title: "shell", cwd: "/tmp", phase: "live", error: null, usage: null, flowBlocked: false, reservedPlacement: true, reservedMemoryBytes: 4 * 1024 ** 3, reservedDiskBytes: 1024 ** 3 } },
+      activeTabId: "tab", focusedLeafId: "leaf",
+    });
+    try {
+      await controller.confirmQuit(true);
+      expect(quit.calls).not.toContain("exit");
+      expect(useWorkbenchStore.getState().panes.leaf).toMatchObject({ hostId: "remote", workloadId: "remote-work", reservedDiskBytes: 1024 ** 3 });
+      await controller.confirmQuit(true);
+      expect(remoteCancel).toHaveBeenCalledTimes(2);
+      expect(quit.calls).toContain("exit");
+      expect(useWorkbenchStore.getState().panes).toEqual({});
+    } finally { controller.dispose(); }
+  });
+
+  it("does not discard a remote resource pane if its connection changes during shutdown", async () => {
+    let finish!: (snapshot: { workloads: [] }) => void;
+    const pending = new Promise<{ workloads: [] }>((resolve) => { finish = resolve; });
+    const local = { systemSnapshot: vi.fn(async () => ({ workloads: [] })), workloadCancel: vi.fn() };
+    const old = { systemSnapshot: vi.fn(() => pending), workloadCancel: vi.fn() };
+    const replacement = { systemSnapshot: vi.fn(async () => ({ workloads: [] })), workloadCancel: vi.fn() };
+    let current: typeof old | typeof replacement = old;
+    const hosts = { hostIds: () => ["local", "remote"], get: (id: string) => id === "remote" ? current : local };
+    const quit = fakeQuitPort();
+    const registry = new TerminalRegistry({ createTerminal: fakeTerminal, createDom: () => ({ className: "", parentElement: null, remove: () => undefined }) as RegistryDom });
+    const controller = new SessionController({ client: local as never, hosts: hosts as never, registry, platform: "darwin", quit: quit.port });
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab", title: "remote", root: { kind: "leaf", id: "leaf", view_id: "view", session_id: "session", host_id: "remote" } }],
+      panes: { leaf: { leafId: "leaf", viewId: "view", hostId: "remote", sessionId: "session", workloadId: "remote-work", title: "shell", cwd: "/tmp", phase: "live", error: null, usage: null, flowBlocked: false, reservedPlacement: true, reservedMemoryBytes: 4 * 1024 ** 3, reservedDiskBytes: 1024 ** 3 } },
+      activeTabId: "tab", focusedLeafId: "leaf",
+    });
+    try {
+      const closing = controller.confirmQuit(true);
+      await vi.waitFor(() => expect(old.systemSnapshot).toHaveBeenCalledTimes(1));
+      current = replacement;
+      finish({ workloads: [] });
+      await closing;
+      expect(quit.calls).not.toContain("exit");
+      expect(useWorkbenchStore.getState().panes.leaf?.workloadId).toBe("remote-work");
+      expect(replacement.workloadCancel).not.toHaveBeenCalled();
+    } finally { controller.dispose(); }
+  });
+
+  it("shares an in-flight host cancellation when another host fails and quit is retried", async () => {
+    let finishLocal!: () => void;
+    const pending = new Promise<void>((resolve) => { finishLocal = resolve; });
+    let localActive = true;
+    let remoteActive = true;
+    const localCancel = vi.fn(async () => { await pending; localActive = false; return { state: "STOPPING" }; });
+    const remoteCancel = vi.fn().mockRejectedValueOnce(new Error("remote cancel failed")).mockImplementation(async () => { remoteActive = false; return { state: "STOPPING" }; });
+    const local = { systemSnapshot: vi.fn(async () => ({ workloads: localActive ? [{ workload_id: "shared", state: "RUNNING" }] : [] })), workloadCancel: localCancel };
+    const remote = { systemSnapshot: vi.fn(async () => ({ workloads: remoteActive ? [{ workload_id: "shared", state: "RUNNING" }] : [] })), workloadCancel: remoteCancel };
+    const hosts = { hostIds: () => ["local", "remote"], get: (id: string) => id === "remote" ? remote : local };
+    const quit = fakeQuitPort();
+    const registry = new TerminalRegistry({ createTerminal: fakeTerminal, createDom: () => ({ className: "", parentElement: null, remove: () => undefined }) as RegistryDom });
+    const controller = new SessionController({ client: local as never, hosts: hosts as never, registry, platform: "darwin", quit: quit.port });
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab", title: "remote", root: { kind: "leaf", id: "leaf", view_id: "view", session_id: "session", host_id: "remote" } }],
+      panes: { leaf: { leafId: "leaf", viewId: "view", hostId: "remote", sessionId: "session", workloadId: "shared", title: "shell", cwd: "/tmp", phase: "live", error: null, usage: null, flowBlocked: false, reservedPlacement: true, reservedMemoryBytes: 4 * 1024 ** 3, reservedDiskBytes: 1024 ** 3 } },
+      activeTabId: "tab", focusedLeafId: "leaf",
+    });
+    let retry: Promise<void> | undefined;
+    try {
+      await controller.confirmQuit(true);
+      expect(localCancel).toHaveBeenCalledTimes(1);
+      expect(remoteCancel).toHaveBeenCalledTimes(1);
+      expect(quit.calls).not.toContain("exit");
+      retry = controller.confirmQuit(true);
+      await vi.waitFor(() => expect(remoteCancel).toHaveBeenCalledTimes(2));
+      expect(localCancel).toHaveBeenCalledTimes(1);
+      expect(quit.calls).not.toContain("exit");
+      finishLocal();
+      await retry;
+      expect(quit.calls).toContain("exit");
+    } finally {
+      finishLocal();
+      if (retry) await retry;
+      controller.dispose();
+    }
+  });
+
+  it("does not cancel or exit for a duplicate workload in one remote snapshot", async () => {
+    const local = { systemSnapshot: vi.fn(async () => ({ workloads: [] })), workloadCancel: vi.fn() };
+    const remote = { systemSnapshot: vi.fn(async () => ({ workloads: [{ workload_id: "remote-work", state: "RUNNING" }, { workload_id: "remote-work", state: "RUNNING" }] })), workloadCancel: vi.fn(async () => { throw new Error("unexpected cancel"); }) };
+    const hosts = { hostIds: () => ["local", "remote"], get: (id: string) => id === "remote" ? remote : local };
+    const quit = fakeQuitPort();
+    const registry = new TerminalRegistry({ createTerminal: fakeTerminal, createDom: () => ({ className: "", parentElement: null, remove: () => undefined }) as RegistryDom });
+    const controller = new SessionController({ client: local as never, hosts: hosts as never, registry, platform: "darwin", quit: quit.port });
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab", title: "remote", root: { kind: "leaf", id: "leaf", view_id: "view", session_id: "session", host_id: "remote" } }],
+      panes: { leaf: { leafId: "leaf", viewId: "view", hostId: "remote", sessionId: "session", workloadId: "remote-work", title: "shell", cwd: "/tmp", phase: "live", error: null, usage: null, flowBlocked: false, reservedPlacement: true, reservedMemoryBytes: 4 * 1024 ** 3, reservedDiskBytes: 1024 ** 3 } },
+      activeTabId: "tab", focusedLeafId: "leaf",
+    });
+    try {
+      await controller.confirmQuit(true);
+      expect(remote.workloadCancel).not.toHaveBeenCalled();
+      expect(quit.calls).not.toContain("exit");
+      expect(useWorkbenchStore.getState().panes.leaf?.workloadId).toBe("remote-work");
+    } finally { controller.dispose(); }
   });
 
   it("includes running workloads missing from the window's cached state", async () => {

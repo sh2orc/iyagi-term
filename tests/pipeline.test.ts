@@ -96,6 +96,125 @@ let counter = 0;
 const uuid = () => `id-${++counter}`;
 
 describe("SessionPipeline", () => {
+  it.each(["event", "attach-reply"] as const)("clears held input as soon as exit is known: %s", async (source) => {
+    const client = new FakeClient();
+    let finishAttach!: (value: AttachResult) => void;
+    vi.spyOn(client, "sessionAttach").mockImplementation(() => new Promise(resolve => { finishAttach = resolve; }));
+    const held = vi.fn();
+    const discarded = vi.fn();
+    const pipeline = new SessionPipeline(
+      { client, sessionId: "s1", viewId: "v1", terminal: new FakeTerm(), uuid },
+      { onInputHeld: held, onPendingInputDiscarded: discarded },
+    );
+    try {
+      const attaching = pipeline.attach();
+      expect(await pipeline.sendLargeInput("held input")).toBe(true);
+      expect(held.mock.calls).toEqual([[true]]);
+      if (source === "event") {
+        pipeline.handleExit({ session_id: "s1", exit_code: 1, reason: "process_exit", descendants_remaining: false });
+        expect(held.mock.calls).toEqual([[true], [false]]);
+      }
+      finishAttach({ epoch: "e1", replay_from_seq: "1", last_seq: "1", cols: 80, rows: 24, exited: true });
+      await attaching;
+      expect(held.mock.calls).toEqual([[true], [false]]);
+      expect(discarded).toHaveBeenCalledOnce();
+      expect(discarded).toHaveBeenCalledWith("exited");
+      expect(client.inputs).toEqual([]);
+    } finally {
+      pipeline.dispose();
+    }
+  });
+
+  it("drops queued input immediately when a session exits during an in-flight write", async () => {
+    const client = new FakeClient();
+    client.attachResults.push({ epoch: "e1", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 });
+    let finish!: (value: { input_id: string; accepted_bytes: number }) => void;
+    const send = vi.spyOn(client, "sessionInput").mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const discarded = vi.fn();
+    const pipeline = new SessionPipeline(
+      { client, sessionId: "s1", viewId: "v1", terminal: new FakeTerm(), uuid },
+      { onPendingInputDiscarded: discarded },
+    );
+    try {
+      await pipeline.attach();
+      expect(pipeline.sendInput("in-flight")).toBe(true);
+      expect(pipeline.sendInput("queued")).toBe(true);
+      pipeline.handleExit({ session_id: "s1", exit_code: 1, reason: "process_exit", descendants_remaining: false });
+      expect(discarded).toHaveBeenCalledOnce();
+      expect(discarded).toHaveBeenCalledWith("exited");
+      finish({ input_id: "first", accepted_bytes: 9 });
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(pipeline.sendInput("later")).toBe(false);
+    } finally {
+      pipeline.dispose();
+    }
+  });
+
+  it("does not send old queued input across reconnect, while preserving input entered during replay", async () => {
+    const term = new FakeTerm();
+    const client = new FakeClient();
+    client.attachResults.push({ epoch: "e1", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 });
+    let rejectOld!: (error: unknown) => void;
+    const send = vi.spyOn(client, "sessionInput").mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOld = reject; }));
+    const discarded = vi.fn();
+    const errors = vi.fn();
+    const pipeline = new SessionPipeline(
+      { client, sessionId: "s1", viewId: "v1", terminal: term, uuid },
+      { onPendingInputDiscarded: discarded, onInputError: errors },
+    );
+    try {
+      await pipeline.attach();
+      pipeline.sendInput("in-flight");
+      pipeline.sendInput("old-queued");
+      let finishAttach!: (value: AttachResult) => void;
+      vi.spyOn(client, "sessionAttach").mockImplementationOnce(() => new Promise(resolve => { finishAttach = resolve; }));
+      const reconnect = pipeline.attach();
+      expect(discarded).toHaveBeenCalledWith("reconnecting");
+      expect(await pipeline.sendLargeInput("new-input")).toBe(true);
+      finishAttach({ epoch: "e2", replay_from_seq: "1", last_seq: "1", cols: 80, rows: 24 });
+      await reconnect;
+      rejectOld(new Error("old connection closed"));
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(errors).not.toHaveBeenCalled();
+      pipeline.handleOutput(outputEvent("s1", "e2", 1, "replayed"));
+      term.drain();
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+      expect(send.mock.calls[1][0]).toMatchObject({ session_id: "s1", epoch: "e2" });
+      expect(new TextDecoder().decode(base64ToBytes(send.mock.calls[1][0].data_b64))).toBe("new-input");
+    } finally {
+      pipeline.dispose();
+    }
+  });
+
+  it("disposal prevents old queued input from reaching a replacement session in the same view", async () => {
+    const term = new FakeTerm();
+    const client = new FakeClient();
+    client.attachResults.push(
+      { epoch: "e1", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 },
+      { epoch: "e2", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 },
+    );
+    let finishOld!: (value: { input_id: string; accepted_bytes: number }) => void;
+    const send = vi.spyOn(client, "sessionInput").mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }));
+    const old = new SessionPipeline({ client, sessionId: "old", viewId: "v1", terminal: term, uuid });
+    await old.attach();
+    old.sendInput("in-flight");
+    old.sendInput("old-queued");
+    old.dispose();
+    const replacement = new SessionPipeline({ client, sessionId: "new", viewId: "v1", terminal: term, uuid });
+    try {
+      await replacement.attach();
+      replacement.sendInput("new-input");
+      finishOld({ input_id: "first", accepted_bytes: 9 });
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      expect(send.mock.calls.map(([params]) => params.session_id)).toEqual(["old", "new"]);
+      expect(new TextDecoder().decode(base64ToBytes(send.mock.calls[1][0].data_b64))).toBe("new-input");
+    } finally {
+      replacement.dispose();
+    }
+  });
+
   it("does not report or broadcast a large input interrupted while waiting for capacity", async () => {
     const term = new FakeTerm();
     const client = new FakeClient();
@@ -317,6 +436,37 @@ describe("SessionPipeline", () => {
     term.drain();
     expect(term.order).toEqual(["write:frame", "reset", "write:fresh"]);
     pipeline.dispose();
+  });
+
+  it("releases a reattach waiting for an old write when the pane closes", async () => {
+    const term = new FakeTerm();
+    const reset = vi.fn();
+    const client = new FakeClient();
+    client.attachResults.push({ epoch: "e1", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 });
+    const pipeline = new SessionPipeline({
+      client, sessionId: "s1", viewId: "v1",
+      terminal: Object.assign(term, { reset }), uuid,
+    });
+    await pipeline.attach();
+    pipeline.handleOutput(outputEvent("s1", "e1", 1, "old output"));
+    expect(term.pendingWrites).toHaveLength(1);
+
+    client.attachResults.push({ epoch: "e2", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 });
+    const settled = vi.fn();
+    const reattach = pipeline.attach(true).then(settled);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    expect(settled).not.toHaveBeenCalled();
+
+    pipeline.dispose();
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    expect(settled).toHaveBeenCalledOnce();
+    expect(pipeline.isAttachPending).toBe(false);
+    expect(reset).not.toHaveBeenCalled();
+
+    // A late xterm callback cannot revive the closed pipeline.
+    term.consume();
+    await reattach;
+    expect(reset).not.toHaveBeenCalled();
   });
 
   it("applies output and resize records in strict journal order", async () => {
@@ -724,6 +874,64 @@ describe("SessionPipeline", () => {
 });
 
 describe("InputQueue — 4 KiB chunks, one in-flight", () => {
+  it("preserves input order at the session.input RPC while a large input waits for capacity", async () => {
+    const term = new FakeTerm();
+    const client = new FakeClient();
+    client.attachResults.push({ epoch: "e1", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 });
+    let releaseFirst!: () => void;
+    const sent: string[] = [];
+    vi.spyOn(client, "sessionInput").mockImplementation(async (params) => {
+      const text = new TextDecoder().decode(base64ToBytes(params.data_b64));
+      sent.push(text);
+      if (sent.length === 1) await new Promise<void>(resolve => { releaseFirst = resolve; });
+      return { input_id: params.input_id, accepted_bytes: text.length };
+    });
+    const pipeline = new SessionPipeline({ client, sessionId: "s1", viewId: "v1", terminal: term, uuid });
+    try {
+      await pipeline.attach();
+      expect(pipeline.sendInput("x")).toBe(true);
+      const first = pipeline.sendLargeInput("A".repeat(65536));
+      const second = pipeline.sendLargeInput("B\r");
+      term.emit("C");
+      releaseFirst();
+      expect(await first).toBe(true);
+      expect(await second).toBe(true);
+      await vi.waitFor(() => expect(sent.join("").length).toBe(65540));
+      const output = sent.join("");
+      expect(output.indexOf("B")).toBe(65537);
+      expect(output.slice(-3)).toBe("B\rC");
+    } finally {
+      pipeline.dispose();
+    }
+  });
+
+  it("discards waiting producers without blocking another terminal or subsequent input", async () => {
+    let release!: () => void;
+    const sent: string[] = [];
+    const queue = new InputQueue(async (bytes) => {
+      sent.push(new TextDecoder().decode(bytes));
+      if (sent.length === 1) await new Promise<void>(resolve => { release = resolve; });
+    });
+    const otherSend = vi.fn(async () => undefined);
+    const other = new InputQueue(otherSend);
+    try {
+      queue.enqueue("x");
+      const first = queue.enqueueLarge("A".repeat(65536));
+      const second = queue.enqueueLarge("later");
+      other.enqueue("other terminal");
+      expect(otherSend).toHaveBeenCalledOnce();
+      queue.discardPending();
+      expect(await first).toBe(false);
+      expect(await second).toBe(false);
+      queue.enqueue("fresh");
+      release();
+      await vi.waitFor(() => expect(sent).toEqual(["x", "fresh"]));
+    } finally {
+      queue.dispose();
+      other.dispose();
+    }
+  });
+
   it("chunks large input into ≤4 KiB writes", async () => {
     const sent: Uint8Array[] = [];
     const queue = new InputQueue(async (bytes) => {
@@ -752,7 +960,7 @@ describe("InputQueue — 4 KiB chunks, one in-flight", () => {
     const queue = new InputQueue(send);
     try {
       const paste = queue.enqueueLarge("p".repeat(96 * 1024));
-      expect(queue.pendingBytes).toBe(64 * 1024);
+      expect(queue.pendingBytes).toBe(60 * 1024); // 나머지 4 KiB는 전송 중인 청크에 예약한다.
       await paste;
       expect(send).toHaveBeenCalledTimes(1);
       expect(queue.pendingBytes).toBe(0);
@@ -804,10 +1012,9 @@ describe("InputQueue — 4 KiB chunks, one in-flight", () => {
     await vi.waitFor(() => expect(queue.pendingBytes).toBe(61440));
     expect(gates.length).toBe(1); // 전송 1개만 진행 중(동시 미완료 write 1개)
 
-    // 두 번째 대량 입력: 청크 1개는 여유(61440+4096=65536)에 들어가고,
-    // 그다음 청크는 큐가 가득 찬 상태라 수용량을 기다린다.
+    // 전송 중인 청크도 수용량을 차지하므로 두 번째 입력은 응답을 기다린다.
     const second = queue.enqueueLarge("z".repeat(8192));
-    await vi.waitFor(() => expect(queue.pendingBytes).toBe(65536));
+    expect(queue.pendingBytes).toBe(61440);
     expect(gates.length).toBe(1); // capacity 대기 중 — 새 전송이 시작되지 않는다
 
     gates[0](); // 첫 전송 완료 → 큐에서 다음 청크 빠짐 → 대기자가 채워넣는다
@@ -930,6 +1137,74 @@ describe("InputQueue — 연결 예산 재시도(PENDING_BUDGET)", () => {
     code: "BUSY",
     message: "too many pending session requests",
     details: { reason_code: "PENDING_BUDGET", retry_after_ms: retryAfterMs },
+  });
+
+  it("전송 중 채워진 큐에서도 예산 거절 청크를 상한 안에서 재시도한다", async () => {
+    let rejectFirst!: (error: unknown) => void;
+    const delivered: string[] = [];
+    let first = true;
+    const queue = new InputQueue((bytes) => {
+      const chunk = new TextDecoder().decode(bytes);
+      if (first) {
+        first = false;
+        return new Promise<void>((_resolve, reject) => { rejectFirst = reject; });
+      }
+      delivered.push(chunk);
+      return Promise.resolve();
+    });
+    try {
+      const chunks = Array.from({ length: 24 }, (_, i) => String.fromCharCode(65 + i).repeat(4096));
+      const pending = queue.enqueueLarge(chunks.join(""));
+      expect(queue.pendingBytes).toBe(60 * 1024);
+      expect(queue.fitsNow("x")).toBe(false);
+      rejectFirst(budgetError());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(queue.pendingBytes).toBe(64 * 1024);
+      expect(queue.fitsNow("x")).toBe(false);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(await pending).toBe(true);
+      expect(delivered).toEqual(chunks);
+      expect(queue.didOverflow).toBe(false);
+    } finally {
+      queue.dispose();
+    }
+  });
+
+  it("한 세션의 연결 예산 거절이 다른 세션의 입력을 막지 않고 순서대로 복구한다", async () => {
+    const client = new FakeClient();
+    client.attachResults.push(
+      { epoch: "e1", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 },
+      { epoch: "e2", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 },
+    );
+    let rejectFirst!: (error: unknown) => void;
+    const sent: Array<{ session: string; text: string }> = [];
+    let first = true;
+    vi.spyOn(client, "sessionInput").mockImplementation((params) => {
+      sent.push({ session: params.session_id, text: new TextDecoder().decode(base64ToBytes(params.data_b64)) });
+      if (params.session_id === "s1" && first) {
+        first = false;
+        return new Promise((_resolve, reject) => { rejectFirst = reject; });
+      }
+      return Promise.resolve({ input_id: params.input_id, accepted_bytes: 0 });
+    });
+    const a = new SessionPipeline({ client, sessionId: "s1", viewId: "v1", terminal: new FakeTerm(), uuid });
+    const b = new SessionPipeline({ client, sessionId: "s2", viewId: "v2", terminal: new FakeTerm(), uuid });
+    try {
+      await a.attach();
+      await b.attach();
+      const chunks = Array.from({ length: 17 }, (_, i) => String.fromCharCode(65 + i).repeat(4096));
+      const pending = a.sendLargeInput(chunks.join(""));
+      expect(b.sendInput("other session")).toBe(true);
+      expect(sent.slice(0, 2).map((entry) => entry.session)).toEqual(["s1", "s2"]);
+      rejectFirst(budgetError());
+      await vi.advanceTimersByTimeAsync(10);
+      expect(await pending).toBe(true);
+      expect(sent.filter((entry) => entry.session === "s1").slice(1).map((entry) => entry.text)).toEqual(chunks);
+      expect(sent.filter((entry) => entry.session === "s2").map((entry) => entry.text)).toEqual(["other session"]);
+    } finally {
+      a.dispose();
+      b.dispose();
+    }
   });
 
   it("continues a waiting paste in order after a temporary budget rejection", async () => {

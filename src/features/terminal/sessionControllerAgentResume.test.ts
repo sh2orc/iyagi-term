@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionRecord } from "../../generated/AgentSessionRecord";
 import type { HostSample } from "../../generated/HostSample";
 import type { LaunchRequest } from "../../generated/LaunchRequest";
+import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import type { Metric } from "../../generated/Metric";
 import type { DaemonClient, DaemonEvent } from "../daemon/client";
 import { RpcClientError } from "../daemon/client";
@@ -31,6 +32,7 @@ import { TerminalRegistry, type TerminalLike } from "./registry";
 import type { AgentResumeInfo } from "../agentSessions/types";
 import { t } from "../../i18n";
 import { decodeWorkspace, encodeWorkspace } from "../../store/workspaceStorage";
+import type { HostClientManager } from "../bridge/hostClients";
 
 function fakeTerminal(): TerminalLike {
   return {
@@ -465,6 +467,152 @@ function info(overrides: Partial<AgentResumeInfo> = {}): AgentResumeInfo {
 describe("이어서 열기 시작 줄(수동 경로)", () => {
   const second = (): AgentResumeInfo =>
     info({ recordId: "rec-2", agentSessionId: "agent-session-0002", cwd: "/work/web", title: "web" });
+
+  it("resumes the same conversation id independently on two hosts", async () => {
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remote = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const localLaunches = holdLaunches(local);
+    const remoteLaunches = holdLaunches(remote);
+    const hosts = { get: (hostId: string) => {
+      if (hostId !== "remote") throw new Error(`unexpected host ${hostId}`);
+      return remote;
+    } } as unknown as HostClientManager;
+    seedWorkspace(
+      savedPane({ leafId: "local", viewId: "view-local", hostId: "local", sessionId: null, workloadId: null, phase: "exited", resume: info() }),
+      savedPane({ leafId: "remote", viewId: "view-remote", hostId: "remote", sessionId: null, workloadId: null, phase: "exited", resume: info() }),
+    );
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    try {
+      controller.resumeAllAwaitingAgents();
+      await vi.waitFor(() => expect(localLaunches).toHaveLength(1));
+      expect(controller.isStartPending("remote")).toBe(true);
+      controller.startPendingNow("remote");
+      await vi.waitFor(() => expect(remoteLaunches).toHaveLength(1));
+      expect(commandLine(localLaunches[0])).toContain("agent-session-0001");
+      expect(commandLine(remoteLaunches[0])).toContain("agent-session-0001");
+    } finally {
+      controller.dispose();
+      local.dispose();
+      remote.dispose();
+    }
+  });
+
+  it("does not let a running local conversation suppress the remote one", async () => {
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remote = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remoteLaunches = holdLaunches(remote);
+    const hosts = { get: () => remote } as unknown as HostClientManager;
+    seedWorkspace(savedPane({ leafId: "remote", viewId: "view-remote", hostId: "remote", sessionId: null, workloadId: null, phase: "exited", resume: info() }));
+    useWorkbenchStore.setState({ workloads: [{
+      workload_id: "local-work", session_id: "local-session", hostId: "local", state: "RUNNING",
+      agent: { agent: "claude", pid: 7, session_id: "agent-session-0001" },
+    } as unknown as WorkloadSummary] });
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    try {
+      controller.resumeAllAwaitingAgents();
+      await vi.waitFor(() => expect(remoteLaunches).toHaveLength(1));
+      expect(commandLine(remoteLaunches[0])).toContain("agent-session-0001");
+    } finally {
+      controller.dispose();
+      local.dispose();
+      remote.dispose();
+    }
+  });
+
+  it("treats an older pane without a host id as local even when a remote pane is focused", async () => {
+    const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const launches = holdLaunches(client);
+    seedWorkspace(
+      savedPane({ leafId: "local", viewId: "view-local", sessionId: null, workloadId: null, phase: "exited", resume: info() }),
+      savedPane({ leafId: "remote", viewId: "view-remote", hostId: "remote", sessionId: null, workloadId: null, phase: "starting", resume: info() }),
+    );
+    useWorkbenchStore.setState({ focusedLeafId: "remote" });
+    const controller = new SessionController({ client, registry: registry(), platform: "darwin" });
+    try {
+      void controller.resumeAgentSession(info(), { leafId: "local" });
+      await vi.waitFor(() => expect(launches).toHaveLength(1));
+      expect(commandLine(launches[0])).toContain("agent-session-0001");
+    } finally {
+      controller.dispose();
+      client.dispose();
+    }
+  });
+
+  it("keeps a new resume on the requested host when focus changes during discovery", async () => {
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remote = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const localLaunches = holdLaunches(local);
+    const remoteLaunches = holdLaunches(remote);
+    const details = await remote.hostInfo();
+    let release!: () => void;
+    vi.spyOn(remote, "hostInfo").mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve(details); }));
+    const hosts = { get: () => remote } as unknown as HostClientManager;
+    seedWorkspace(
+      savedPane({ leafId: "local", viewId: "view-local", hostId: "local", phase: "live", resume: null }),
+      savedPane({ leafId: "remote", viewId: "view-remote", hostId: "remote", phase: "live", resume: null }),
+    );
+    useWorkbenchStore.setState({ focusedLeafId: "remote" });
+    const controller = new SessionController({ client: local, hosts, registry: registry(), platform: "darwin" });
+    try {
+      void controller.resumeAgentSession(info(), { newPane: true });
+      expect(remote.hostInfo).toHaveBeenCalledOnce();
+      useWorkbenchStore.setState({ focusedLeafId: "local" });
+      release();
+      await vi.waitFor(() => expect(remoteLaunches).toHaveLength(1));
+      expect(localLaunches).toHaveLength(0);
+      const created = Object.values(useWorkbenchStore.getState().panes).find((pane) => pane.leafId !== "local" && pane.leafId !== "remote");
+      expect(created?.hostId).toBe("remote");
+    } finally {
+      controller.dispose();
+      local.dispose();
+      remote.dispose();
+    }
+  });
+
+  it("resumes the active tab when two tabs reference the same conversation", async () => {
+    const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const launches = holdLaunches(client);
+    const hidden = savedPane({ leafId: "hidden", viewId: "view-hidden", sessionId: null, workloadId: null, phase: "exited", resume: info() });
+    const active = savedPane({ leafId: "active", viewId: "view-active", sessionId: null, workloadId: null, phase: "exited", resume: info() });
+    seedWorkspace(hidden, active);
+    useWorkbenchStore.setState({
+      tabs: [
+        { kind: "terminal", id: "hidden-tab", title: "hidden", root: makeLeaf(hidden.leafId, hidden.viewId, null) },
+        { kind: "terminal", id: "active-tab", title: "active", root: makeLeaf(active.leafId, active.viewId, null) },
+      ],
+      activeTabId: "active-tab", focusedLeafId: active.leafId,
+    });
+    const controller = new SessionController({ client, registry: registry(), platform: "darwin" });
+    try {
+      controller.resumeAllAwaitingAgents();
+      await vi.waitFor(() => expect(launches).toHaveLength(1));
+      expect(useWorkbenchStore.getState().panes.active.phase).toBe("starting");
+      expect(useWorkbenchStore.getState().panes.hidden.phase).toBe("exited");
+      expect(commandLine(launches[0])).toContain("agent-session-0001");
+    } finally { controller.dispose(); }
+  });
+
+  it("restores the active duplicate conversation instead of the earlier hidden tab", async () => {
+    const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const launches = holdLaunches(client);
+    const hidden = savedPane({ leafId: "hidden", viewId: "view-hidden", sessionId: null, workloadId: null, phase: "exited", resume: info() });
+    const active = savedPane({ leafId: "active", viewId: "view-active", sessionId: null, workloadId: null, phase: "exited", resume: info() });
+    seedWorkspace(hidden, active);
+    useWorkbenchStore.setState({
+      tabs: [
+        { kind: "terminal", id: "hidden-tab", title: "hidden", root: makeLeaf(hidden.leafId, hidden.viewId, null) },
+        { kind: "terminal", id: "active-tab", title: "active", root: makeLeaf(active.leafId, active.viewId, null) },
+      ],
+      activeTabId: "active-tab", focusedLeafId: active.leafId,
+    });
+    const controller = new SessionController({ client, registry: registry(), platform: "darwin" });
+    try {
+      await controller.restoreWorkspace();
+      await vi.waitFor(() => expect(launches).toHaveLength(1));
+      expect(useWorkbenchStore.getState().panes.active.phase).toBe("starting");
+      expect(useWorkbenchStore.getState().panes.hidden.phase).toBe("exited");
+    } finally { controller.dispose(); }
+  });
 
   it("계속 버튼: 줄이 차 있으면 그 pane에 대기 이유를 보이고 '지금 시작'으로 곧바로 띄운다", async () => {
     const client = new MockDaemonClient({ resourceIntervalMs: 0 });
@@ -1249,7 +1397,7 @@ describe("대기열 터미널 연결에서 종료된 에이전트 복구", () =>
     const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
     const attach = vi.spyOn(controller, "attachSessionToNewPane").mockImplementation(() => undefined);
     await controller.attachWorkloadTerminal("w-old");
-    expect(attach).toHaveBeenCalledWith("s-old", "w-old");
+    expect(attach).toHaveBeenCalledWith("s-old", "w-old", "local");
     expect(probe.launches).toHaveLength(0);
     controller.dispose();
   });

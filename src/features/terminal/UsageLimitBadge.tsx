@@ -36,7 +36,15 @@ export function UsageLimitBadge(props: {
       ? "tab-badge tab-badge-usage-limit"
       : "pane-usage-limit";
   if (props.onHandoff) return (
-    <button type="button" className={className} title={t("app.usageLimitBadge")} onClick={props.onHandoff}>
+    <button
+      type="button"
+      className={className}
+      title={t("app.usageLimitBadge")}
+      aria-label={resetsAtMs === null
+        ? `${label} · ${t("handoff.title")}`
+        : `${t("app.usageLimitBadge")} ${label} · ${t("handoff.title")}`}
+      onClick={props.onHandoff}
+    >
       {icon} {label} · {t("handoff.title")}
     </button>
   );

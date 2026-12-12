@@ -50,6 +50,9 @@ export function ancestorDirs(path: string, platform: Platform): string[] {
   if (!parsed) return [];
   const out: string[] = [];
   for (let depth = parsed.parts.length - 1; depth >= 2; depth -= 1) {
+    // Removing `..` would move back into the directory it left, not to an
+    // ancestor. Resolving it lexically is unsafe when an earlier part is a symlink.
+    if (parsed.parts[depth] === "..") break;
     out.push(join(parsed.root, parsed.parts.slice(0, depth), platform));
   }
   return out;

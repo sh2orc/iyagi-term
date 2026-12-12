@@ -61,15 +61,25 @@ export function pastedText(data: DataTransfer | null | undefined): string {
  */
 export function imageFileOf(data: DataTransfer | null | undefined): File | null {
   if (!data) return null;
+  let firstUnsupported: File | null = null;
   for (const item of Array.from(data.items ?? [])) {
     if (item.kind !== "file" || imageExtension(item.type) === null) continue;
-    const file = item.getAsFile();
-    if (file) return file;
+    let file: File | null;
+    try {
+      file = item.getAsFile();
+    } catch {
+      continue;
+    }
+    if (!file) continue;
+    // 실제 저장은 File.type으로 결정된다. 항목 형식과 다르면 다음 후보를 먼저 본다.
+    if (imageExtension(file.type) !== null) return file;
+    firstUnsupported ??= file;
   }
   for (const file of Array.from(data.files ?? [])) {
     if (imageExtension(file.type) !== null) return file;
   }
-  return null;
+  // 다른 후보가 없으면 기존처럼 반환해 호출자의 실패 처리 경로를 유지한다.
+  return firstUnsupported;
 }
 
 /** 3바이트의 배수로 나눠 조각마다 인코딩하면 마지막 조각에만 패딩이 붙는다. */

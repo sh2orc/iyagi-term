@@ -152,7 +152,7 @@ function MobileHome({ manager, hosts, onOpen, foregroundRevision }: {
     try {
       const client = manager.get(host.host_id);
       const info = await client.hostInfo?.();
-      if (!info) throw new Error("host.info unavailable");
+      if (!info?.home_dir) throw new Error("host.info unavailable");
       const request: LaunchRequest = {
         request_id: crypto.randomUUID(), profile_id: "mobile-shell", mode: "shell",
         cwd: info.home_dir, program: "/bin/sh", argv: [], env_overrides: {},

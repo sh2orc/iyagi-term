@@ -245,7 +245,7 @@ describe("SessionController transport recovery", () => {
     const controller = new SessionController({ client, registry, platform: "darwin" });
 
     controller.start();
-    await flush();
+    await flush(4);
     expect(attachCount).toBe(1);
     expect(useWorkbenchStore.getState().panes["leaf-1"].phase).toBe("live");
 

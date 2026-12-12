@@ -21,6 +21,7 @@ import { SessionController } from "./sessionController";
 import { makeLeaf } from "./splitTree";
 import { handoffSource } from "./handoff";
 import { TerminalRegistry, type TerminalLike } from "./registry";
+import type { HostClientManager } from "../bridge/hostClients";
 
 const ROOT = "/work/iyagi";
 const HOME = "/home/me";
@@ -118,13 +119,13 @@ function seed(pane: PaneMeta): void {
   });
 }
 
-function controllerFor(client: DaemonClient): SessionController {
+function controllerFor(client: DaemonClient, hosts?: HostClientManager): SessionController {
   const registry = new TerminalRegistry({
     createTerminal: () => fakeTerminal(),
     createDom: () => ({ className: "", parentElement: null, remove: () => undefined }),
   });
   registry.acquire("view-1");
-  return new SessionController({ client, registry, platform: "darwin", config: { projectRoot: ROOT, home: HOME } });
+  return new SessionController({ client, hosts, registry, platform: "darwin", config: { projectRoot: ROOT, home: HOME } });
 }
 
 const pane = () => useWorkbenchStore.getState().panes["leaf-1"];
@@ -276,6 +277,37 @@ describe("창의 재실행과 대화 재개", () => {
 });
 
 describe("handoff to a different coding CLI", () => {
+  it("attaches a remote handoff on its source host before workload events arrive", async () => {
+    const { client: local, launches: localLaunches } = probe();
+    const { client: remote, launches: remoteLaunches } = probe();
+    const localAttach = vi.fn(() => new Promise<never>(() => undefined));
+    const remoteAttach = vi.fn(() => new Promise<never>(() => undefined));
+    local.sessionAttach = localAttach;
+    remote.sessionAttach = remoteAttach;
+    const hosts = { get: (hostId: string) => {
+      if (hostId !== "remote") throw new Error(`unexpected host ${hostId}`);
+      return remote;
+    } } as unknown as HostClientManager;
+    const meta = exitedPane({ hostId: "remote", phase: "live", agent: { agent: "claude", pid: 42, detected_at_ms: 1, session_status: "idle" } });
+    seed(meta);
+    const controller = controllerFor(local, hosts);
+    try {
+      const source = handoffSource(meta)!;
+      const context = { source_pid: 42, children: [], cwd: LAST_CWD, first_seq: "1", last_seq: "8",
+        recent: "finish the task", reader_argv: ["/bin/iyagi-termd", "handoff-history"] };
+      const target = { kind: "codex", program: "/tools/codex", interpreter: null, provider: "codex", quota: "available",
+        selection: { model: "example", effort: "high" } } as const;
+      await controller.launchHandoff(source, target, context, "remote-handoff");
+      for (let i = 0; i < 16; i += 1) await Promise.resolve();
+      expect(remoteLaunches).toHaveLength(1);
+      expect(localLaunches).toHaveLength(0);
+      const destination = Object.values(useWorkbenchStore.getState().panes).find(item => item.sessionId === "s-1");
+      expect(destination).toMatchObject({ hostId: "remote", workloadId: "w-1" });
+      expect(remoteAttach).toHaveBeenCalledWith(expect.objectContaining({ session_id: "s-1" }));
+      expect(localAttach).not.toHaveBeenCalled();
+    } finally { controller.dispose(); }
+  });
+
   it.each(["kimi", "opencode"] as const)("uses the same %s launch settings for manual and daemon reservations", async kind => {
     const { client, launches } = probe();
     const meta = exitedPane({ phase: "live", agent: { agent: "claude", pid: 42, detected_at_ms: 1, session_status: "idle" } });

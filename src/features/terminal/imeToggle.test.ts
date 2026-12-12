@@ -176,6 +176,32 @@ describe("createImeToggle", () => {
     await flush();
     expect(toggle.family()).toBe("zh");
   });
+
+  it.each(["old result", "old failure"])("ignores an %s after a newer toggle completes", async (outcome) => {
+    let resolveRefresh!: (state: ImeState) => void;
+    let rejectRefresh!: (error: Error) => void;
+    const initial = new Promise<ImeState>((resolve, reject) => {
+      resolveRefresh = resolve;
+      rejectRefresh = reject;
+    });
+    const { ipc } = fakeIpc({
+      ime_state: () => initial,
+      ime_toggle: async () => ({ ...chinese, native: false }),
+    });
+    const toggle = createImeToggle({ ipc, getMode: () => "on", showHud: vi.fn() });
+    const refresh = toggle.refresh();
+    const onState = vi.fn();
+    expect(toggle.handleKeydown(keydown(), {}, onState)).toBe(true);
+    await flush();
+    expect(onState).toHaveBeenCalledWith({ ...chinese, native: false });
+
+    if (outcome === "old result") resolveRefresh({ ...korean, available: false });
+    else rejectRefresh(new Error("outdated query failed"));
+    // Callers must not apply the outdated family to their own pane either.
+    expect(await refresh).toBeNull();
+    expect(toggle.family()).toBe("zh");
+    expect(toggle.availability()).toBe(true);
+  });
 });
 
 describe("showImeBalloon", () => {

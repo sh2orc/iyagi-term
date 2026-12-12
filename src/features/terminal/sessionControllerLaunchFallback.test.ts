@@ -99,6 +99,18 @@ describe("새 터미널: 시작 경로를 쓸 수 없을 때", () => {
     } finally { controller.dispose(); }
   });
 
+  it("상위 경로에 ..이 있으면 이미 벗어난 디렉터리 대신 home에서 연다", async () => {
+    const projectRoot = `${HOME}/src/link/../missing`;
+    const parent = `${HOME}/src/link/..`;
+    const { controller, launches } = setup({ projectRoot, missingCwds: [projectRoot, parent] });
+    try {
+      controller.newTerminal();
+      await vi.waitFor(() => expect(panes()[0]?.sessionId).toBe("s-3"));
+      expect(launches.map((request) => request.cwd)).toEqual([projectRoot, parent, HOME]);
+      expect(panes()[0].cwd).toBe(HOME);
+    } finally { controller.dispose(); }
+  });
+
   it("분할은 셸이 마지막으로 알린 경로(지워진 worktree)의 가까운 상위 경로에서 연다", async () => {
     const worktree = `${ROOT}/.worktrees/feature-x/crates`;
     const { controller, launches } = setup({ missingCwds: [worktree, `${ROOT}/.worktrees/feature-x`] });

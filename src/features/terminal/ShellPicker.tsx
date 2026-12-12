@@ -9,29 +9,98 @@ import { ControllerContext } from "../../app/controllerContext";
 import { useSurfaceFocus } from "../../app/focusTerminal";
 import { useShellProfileStore } from "../../stores/shellProfileStore";
 import type { Platform } from "./shortcuts";
-import { detectShellProfiles } from "./shellDeps";
-import { profileDisplayLabel, resolveProfile, type ShellProfile } from "./shellProfiles";
-import { HostSelect } from "../hosts/HostSelect";
-import type { HostClientManager } from "../bridge/hostClients";
+import { detectPlacementShellProfiles, detectShellProfiles } from "./shellDeps";
+import { builtinProfiles, hostPlatform, profileDisplayLabel, resolveProfile, type ShellProfile } from "./shellProfiles";
+import { AUTO_CUSTOM_HOST_ID, automaticArchitecture, automaticCpuSlots, automaticGpu, automaticMemoryBytes, automaticJournalBytes, HostSelect, isAutoHostId } from "../hosts/HostSelect";
+import { placementHostInfo, placementShells, placementSnapshot, placementTransportStatus, type HostClientManager } from "../bridge/hostClients";
 import { useWorkbenchStore } from "../../store/workbenchStore";
+import { architectureKey, assessHostsForShell, placementRequirementsSupported, type PlacementArchitecture, type PlacementCandidate, type PlacementReason, type PlacementRequirements } from "./hostPlacement";
+import type { Snapshot } from "../../generated/Snapshot";
 
 export interface ShellPickerProps {
   platform: Platform;
-  onNewTerminal: (shell: { program: string; argv: string[]; label: string }, hostId?: string) => void;
+  onNewTerminal: (shell: { program: string; argv: string[]; label: string }, hostId?: string, reserved?: boolean, architecture?: PlacementArchitecture, cpuSlots?: number, requireGpu?: boolean, memoryBytes?: number, diskBytes?: number, transportGeneration?: number) => boolean | void;
   hosts?: HostClientManager;
+  /** Resource requirements use reserved launches. */
+  placementRequirements?: Readonly<PlacementRequirements>;
 }
+
+type CustomResources = { cpu: string; memory: string; gpu: boolean; disk: string };
+function customPlacementRequirements(value: CustomResources): PlacementRequirements | null {
+  const cpuSlots = /^\d+$/.test(value.cpu) ? Number(value.cpu) : NaN;
+  const gib = (text: string): number | null => {
+    // Convert decimal GiB exactly: Number(text) can round a request down
+    // before the bytes are rounded up. Bound input before BigInt conversion.
+    if (text.length > 128 || !/^\d+(?:\.\d+)?$/.test(text)) return null;
+    const [whole, fraction = ""] = text.split(".");
+    const scale = 10n ** BigInt(fraction.length);
+    const numerator = (BigInt(whole) * scale + BigInt(fraction || "0")) * 1073741824n;
+    const bytes = (numerator + scale - 1n) / scale;
+    return bytes > 0n && bytes <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bytes) : null;
+  };
+  const memoryBytes = gib(value.memory);
+  const diskBytes = value.disk === "" ? undefined : gib(value.disk);
+  if (!Number.isInteger(cpuSlots) || cpuSlots < 1 || cpuSlots > 1024 || memoryBytes === null || diskBytes === null) return null;
+  return { cpuSlots, memoryBytes, requireGpu: value.gpu, diskBytes };
+}
+
+const reasonKeys: Record<PlacementReason, string> = {
+  unavailable: "hosts.reasonUnavailable", busy: "hosts.reasonBusy", concurrency: "hosts.reservationConcurrency", cpuUnknown: "hosts.reasonCpuUnknown", cpuFull: "hosts.reasonCpuFull",
+  memoryUnknown: "hosts.reasonMemoryUnknown", memoryFull: "hosts.reasonMemoryFull", gpuUnknown: "hosts.reasonGpuUnknown", gpuFull: "hosts.reasonGpuFull",
+  diskUnknown: "hosts.reasonDiskUnknown", diskFull: "hosts.reasonDiskFull", architecture: "hosts.reasonArchitecture",
+};
 
 export function ShellPicker(props: ShellPickerProps): JSX.Element {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const [placing, setPlacing] = useState(false);
+  const [placementNotice, setPlacementNotice] = useState<string | null>(null);
+  const [customResources, setCustomResources] = useState<CustomResources>({ cpu: "1", memory: "2", gpu: false, disk: "" });
   const [hostId, setHostId] = useState(() => {
     const state = useWorkbenchStore.getState();
     return state.focusedLeafId ? state.panes[state.focusedLeafId]?.hostId ?? "local" : "local";
   });
-  const [builtin, setBuiltin] = useState<ShellProfile[] | null>(null);
+  const focusedHost = useWorkbenchStore((state) =>
+    state.focusedLeafId ? state.panes[state.focusedLeafId]?.hostId ?? "local" : "local");
+  const [builtin, setBuiltin] = useState<{ hostId: string; profiles: ShellProfile[] } | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
+  const currentHost = useRef(hostId);
+  currentHost.current = hostId;
+  const currentHosts = useRef(props.hosts);
+  currentHosts.current = props.hosts;
+  const placementGeneration = useRef(0);
+  const currentRequirements = useRef(props.placementRequirements);
+  currentRequirements.current = props.placementRequirements;
+  const requirementsSupported = placementRequirementsSupported(props.placementRequirements);
+  const configuredArchitecture = requirementsSupported ? props.placementRequirements?.architecture : undefined;
+  const configuredGpu = requirementsSupported ? props.placementRequirements?.requireGpu : undefined;
+  const configuredCpuSlots = requirementsSupported ? props.placementRequirements?.cpuSlots : undefined;
+  const configuredMemoryBytes = requirementsSupported ? props.placementRequirements?.memoryBytes : undefined;
+  const configuredDiskBytes = requirementsSupported ? props.placementRequirements?.diskBytes : undefined;
+  const placingRef = useRef(false);
+  const mounted = useRef(true);
+  const updateCustom = (change: Partial<CustomResources>) => {
+    placementGeneration.current += 1;
+    placingRef.current = false;
+    setPlacing(false);
+    setPlacementNotice(null);
+    setCustomResources((current) => ({ ...current, ...change }));
+  };
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; placementGeneration.current += 1; }; }, []);
+  useEffect(() => {
+    placementGeneration.current += 1;
+    placingRef.current = false;
+    setPlacing(false);
+    setPlacementNotice(null);
+  }, [configuredArchitecture, configuredGpu, configuredCpuSlots, configuredMemoryBytes, configuredDiskBytes, requirementsSupported]);
+  useEffect(() => {
+    placementGeneration.current += 1;
+    placingRef.current = false;
+    setPlacing(false);
+    setPlacementNotice(null);
+  }, [props.hosts]);
   // 마우스로 열면 초점이 메뉴 안의 첫 항목으로(Esc로 바로 닫고 Tab으로 오가게 — pane ⋯ 메뉴와
   // 같다), 닫혀 초점이 사라지면(항목을 고르면 그 단추가 사라진다) 키보드로 연 경우 이
   // 단추로, 아니면 보고 있는 터미널로 돌려간다. macOS WebKit의 Tab 탐색을 위해
@@ -42,20 +111,41 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
   const defaultId = useShellProfileStore((s) => s.defaultProfileId);
   const custom = useShellProfileStore((s) => s.custom);
   const setDefault = useShellProfileStore((s) => s.setDefault);
-  const profiles = [...(builtin ?? []), ...custom];
-  const selected = builtin === null
-    ? custom.find(profile => profile.id === defaultId)
-    : resolveProfile(profiles, defaultId);
+  const detected = builtin?.hostId === hostId ? builtin.profiles : null;
+  const profiles = [...(detected ?? []), ...(hostId === "local" ? custom : [])];
+  const selected = detected === null
+    ? hostId === "local" ? custom.find(profile => profile.id === defaultId) : null
+    : resolveProfile(profiles, hostId === "local" ? defaultId : null);
+
+  useEffect(() => {
+    if (currentHost.current !== focusedHost) {
+      placementGeneration.current += 1;
+      placingRef.current = false;
+      setPlacing(false);
+      setPlacementNotice(null);
+    }
+    setHostId(focusedHost);
+  }, [focusedHost]);
 
   useEffect(() => {
     let alive = true;
-    void detectShellProfiles(props.platform).then((detected) => {
-      if (alive) setBuiltin(detected);
+    const load = async () => {
+      if (isAutoHostId(hostId)) return [];
+      if (hostId === "local") return detectShellProfiles(props.platform);
+      const client = props.hosts?.get(hostId);
+      if (!client?.hostInfo || !client.hostListShells) throw new Error("Host shell discovery unavailable");
+      const [info, shells] = await Promise.all([placementHostInfo(client), placementShells(client)]);
+      return builtinProfiles(hostPlatform(info.os), shells);
+    };
+    void load().then((profiles) => {
+      if (alive) setBuiltin({ hostId, profiles });
+    }).catch(() => {
+      if (alive) setBuiltin({ hostId, profiles: [] });
     });
     return () => {
       alive = false;
     };
-  }, [props.platform]);
+  }, [props.platform, props.hosts, hostId]);
 
   useEffect(() => {
     if (!open) return;
@@ -75,24 +165,211 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
 
   const startWith = (profile: ShellProfile) => {
     setOpen(false);
+    if (!requirementsSupported) {
+      setPlacementNotice(t("hosts.autoUnavailable"));
+      return;
+    }
     // 라벨은 화면 표시 언어로 번역해 넘긴다(pane 제목으로 쓰인다).
     const shell = { program: profile.program, argv: profile.argv, label: profileDisplayLabel(profile, t) };
+    if (configuredCpuSlots !== undefined || configuredArchitecture !== undefined || configuredGpu === true || configuredMemoryBytes !== undefined || configuredDiskBytes !== undefined) {
+      const architecture = configuredArchitecture === undefined ? null : architectureKey(configuredArchitecture);
+      if (configuredArchitecture !== undefined && !architecture) {
+        setPlacementNotice(t("hosts.autoUnavailable"));
+        return;
+      }
+      if (configuredDiskBytes !== undefined) props.onNewTerminal(shell, hostId, true, architecture ?? undefined, configuredCpuSlots, configuredGpu === true ? true : undefined, configuredMemoryBytes, configuredDiskBytes);
+      else if (configuredMemoryBytes !== undefined) props.onNewTerminal(shell, hostId, true, architecture ?? undefined, configuredCpuSlots, configuredGpu === true ? true : undefined, configuredMemoryBytes);
+      else if (configuredGpu === true) props.onNewTerminal(shell, hostId, true, architecture ?? undefined, configuredCpuSlots, true);
+      else if (configuredCpuSlots !== undefined) props.onNewTerminal(shell, hostId, true, architecture ?? undefined, configuredCpuSlots);
+      else props.onNewTerminal(shell, hostId, true, architecture ?? undefined);
+      return;
+    }
     if (hostId === "local") props.onNewTerminal(shell);
     else props.onNewTerminal(shell, hostId);
+  };
+
+  const startAutomatically = async () => {
+    const manager = props.hosts;
+    if (!manager || placingRef.current) return;
+    placingRef.current = true;
+    const generation = placementGeneration.current;
+    const configuredSupported = requirementsSupported;
+    const configured = configuredSupported ? { ...props.placementRequirements } : {};
+    const selectedArchitecture = automaticArchitecture(hostId);
+    const custom = hostId === AUTO_CUSTOM_HOST_ID ? customPlacementRequirements(customResources) : undefined;
+    const selectedCpuSlots = custom?.cpuSlots ?? automaticCpuSlots(hostId);
+    const selectedGpu = custom?.requireGpu ?? automaticGpu(hostId);
+    const selectedMemory = custom?.memoryBytes ?? automaticMemoryBytes(hostId);
+    const selectedDisk = custom?.diskBytes ?? automaticJournalBytes(hostId);
+    const requirements = { ...configured, ...(selectedArchitecture ? { architecture: selectedArchitecture } : {}), ...(selectedCpuSlots ? { cpuSlots: selectedCpuSlots } : {}), ...(selectedGpu ? { requireGpu: true } : {}), ...(selectedMemory !== undefined ? { memoryBytes: selectedMemory } : {}), ...(selectedDisk !== undefined ? { diskBytes: selectedDisk } : {}) };
+    const active = () => mounted.current && currentHosts.current === manager && currentHost.current === hostId && isAutoHostId(hostId) && placementGeneration.current === generation &&
+      placementRequirementsSupported(currentRequirements.current) === configuredSupported &&
+      (!configuredSupported || (currentRequirements.current?.architecture === configured.architecture && currentRequirements.current?.requireGpu === configured.requireGpu && currentRequirements.current?.cpuSlots === configured.cpuSlots && currentRequirements.current?.memoryBytes === configured.memoryBytes && currentRequirements.current?.diskBytes === configured.diskBytes));
+    setPlacing(true);
+    setPlacementNotice(null);
+    let failureMessage = t("hosts.reasonUnavailable");
+    const excluded = new Set<string>();
+    const choose = async (): Promise<{ hostId: string; generation: number | null } | null> => {
+      if (!configuredSupported) return null;
+      const statuses = await manager.statuses();
+      if (!active()) return null;
+      const connected = statuses.filter((status) => !excluded.has(status.hostId) && status.controlAlive && status.dataAlive && !status.daemonOutdated);
+      const snapshots = new Map<string, Snapshot>();
+      const journalMounts = new Map<string, string | null>();
+      const architectures = new Map<string, string | null>();
+      const gpus = new Map<string, { total: number; available: number }>();
+      const diskReservations = new Map<string, { mount: string; available_bytes: string }>();
+      const reservations = new Map<string, { reservation_bytes: string; cpu_slots: number }>();
+      let next = 0;
+      const worker = async () => {
+        while (active() && next < connected.length) {
+          const status = connected[next++];
+          try {
+            const client = manager.get(status.hostId);
+            if (!client.hostInfo) continue;
+            const [snapshot, info] = await Promise.all([placementSnapshot(client), placementHostInfo(client)]);
+            if (manager.get(status.hostId) !== client) continue;
+            snapshots.set(status.hostId, snapshot);
+            journalMounts.set(status.hostId, info.journal_disk_mount ?? null);
+            architectures.set(status.hostId, typeof info.arch === "string" ? info.arch : null);
+            if (info.gpu_placement_v1) gpus.set(status.hostId, info.gpu_placement_v1);
+            if (info.journal_disk_placement_v1) diskReservations.set(status.hostId, info.journal_disk_placement_v1);
+            if (info.reservation_placement_v1) reservations.set(status.hostId, info.reservation_placement_v1);
+          } catch {
+            // Missing or ambiguous host state must never become a candidate.
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, connected.length) }, worker));
+      if (!active()) return null;
+      const state = useWorkbenchStore.getState();
+      const candidates: PlacementCandidate[] = statuses.flatMap((status) => {
+        const local = status.hostId === "local";
+        const sample = local ? state.host : state.remoteHostSamples[status.hostId];
+        const receivedAt = local ? state.localHostSampleReceivedAt : state.remoteHostSampleReceivedAt[status.hostId];
+        const snapshot = snapshots.get(status.hostId);
+        return sample && receivedAt != null && snapshot ? [{ ...status, sample, receivedAt, snapshot, journalMount: journalMounts.get(status.hostId) ?? null, architecture: architectures.get(status.hostId) ?? null, gpuPlacement: gpus.get(status.hostId) ?? null, journalDiskPlacement: diskReservations.get(status.hostId) ?? null, reservationPlacement: reservations.get(status.hostId) ?? null }] : [];
+      });
+      const assessment = assessHostsForShell(candidates, Date.now(), requirements);
+      if (!assessment.hostId) failureMessage = assessment.reasons.map((reason) => t(reasonKeys[reason])).join(" ");
+      if (!assessment.hostId) return null;
+      const status = statuses.find((entry) => entry.hostId === assessment.hostId);
+      const generation = status?.generation;
+      return { hostId: assessment.hostId, generation: typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0 ? generation : null };
+    };
+    try {
+      if (custom === null) { failureMessage = t("hosts.resourceInvalid"); throw new Error("invalid custom resources"); }
+      if (selectedArchitecture && configured.architecture !== undefined && architectureKey(configured.architecture) !== selectedArchitecture) {
+        failureMessage = t("hosts.resourceConflict");
+        throw new Error("conflicting architecture requirements");
+      }
+      if (selectedCpuSlots && configured.cpuSlots !== undefined && configured.cpuSlots !== selectedCpuSlots) {
+        failureMessage = t("hosts.resourceConflict");
+        throw new Error("conflicting CPU requirements");
+      }
+      if ((selectedGpu && configured.requireGpu === false) || (custom && configured.requireGpu === true && !selectedGpu)) { failureMessage = t("hosts.resourceConflict"); throw new Error("conflicting GPU requirements"); }
+      if (selectedMemory !== undefined && configured.memoryBytes !== undefined && configured.memoryBytes !== selectedMemory) { failureMessage = t("hosts.resourceConflict"); throw new Error("conflicting memory requirements"); }
+      if (configured.diskBytes !== undefined && ((custom && custom.diskBytes !== configured.diskBytes) || (selectedDisk !== undefined && configured.diskBytes !== selectedDisk))) { failureMessage = t("hosts.resourceConflict"); throw new Error("conflicting disk requirements"); }
+      let chosen: string | null = null;
+      let selectedGeneration: number | null = null;
+      let profile: ShellProfile | null = null;
+      let selectedClient: ReturnType<HostClientManager["get"]> | null = null;
+      while (active()) {
+        profile = null;
+        const selection = await choose();
+        if (!active()) return;
+        if (!selection) throw new Error("no eligible host");
+        chosen = selection.hostId;
+        selectedGeneration = selection.generation;
+        try {
+          selectedClient = manager.get(chosen);
+          const profiles = chosen === "local"
+            ? [...await detectPlacementShellProfiles(props.platform), ...useShellProfileStore.getState().custom]
+            : await (async () => {
+                const client = selectedClient!;
+                const [info, shells] = await Promise.all([placementHostInfo(client), placementShells(client)]);
+                return builtinProfiles(hostPlatform(info.os), shells);
+              })();
+          if (!active()) return;
+          if (manager.get(chosen) !== selectedClient) throw new Error("host client changed during discovery");
+          profile = resolveProfile(profiles, chosen === "local" ? useShellProfileStore.getState().defaultProfileId : null);
+        } catch {
+          if (!active()) return;
+        }
+        if (!profile) {
+          excluded.add(chosen);
+          continue;
+        }
+        const confirmed = await choose();
+        if (!active()) return;
+        if (!confirmed) throw new Error("no eligible host");
+        try {
+          if (!selectedClient || confirmed.hostId !== chosen || confirmed.generation !== selectedGeneration || manager.get(chosen) !== selectedClient) throw new Error("host changed during placement");
+          if (selectedClient.transportStatus) {
+            const transport = await placementTransportStatus(selectedClient);
+            if (!active()) return;
+            if (selectedGeneration === null || transport.generation !== selectedGeneration || !transport.controlAlive || !transport.dataAlive || transport.daemonOutdated || manager.get(chosen) !== selectedClient) throw new Error("host transport changed before launch");
+          }
+        } catch {
+          if (!active()) return;
+          excluded.add(chosen);
+          continue;
+        }
+        break;
+      }
+      if (!chosen || !profile || !selectedClient || !active()) return;
+      if (!active()) return;
+      if (manager.get(chosen) !== selectedClient) throw new Error("host client changed before launch");
+      const shell = { program: profile.program, argv: profile.argv, label: profileDisplayLabel(profile, t) };
+      const architecture = architectureKey(requirements.architecture);
+      let started: boolean | void;
+      if (selectedGeneration !== null) started = props.onNewTerminal(shell, chosen, true, architecture ?? undefined, requirements.cpuSlots, requirements.requireGpu === true ? true : undefined, requirements.memoryBytes, requirements.diskBytes, selectedGeneration);
+      else if (requirements.diskBytes !== undefined) started = props.onNewTerminal(shell, chosen, true, architecture ?? undefined, requirements.cpuSlots, requirements.requireGpu === true ? true : undefined, requirements.memoryBytes, requirements.diskBytes);
+      else if (requirements.memoryBytes !== undefined) started = props.onNewTerminal(shell, chosen, true, architecture ?? undefined, requirements.cpuSlots, requirements.requireGpu === true ? true : undefined, requirements.memoryBytes);
+      else if (requirements.requireGpu === true) started = props.onNewTerminal(shell, chosen, true, architecture ?? undefined, requirements.cpuSlots, true);
+      else if (requirements.cpuSlots !== undefined) started = props.onNewTerminal(shell, chosen, true, architecture ?? undefined, requirements.cpuSlots);
+      else if (architecture) started = props.onNewTerminal(shell, chosen, true, architecture);
+      else started = props.onNewTerminal(shell, chosen, true);
+      // The controller reports pane/session limits itself. Do not overwrite
+      // that failure with a host-selection success message.
+      if (started === false) return;
+      const name = chosen === "local" ? t("hosts.local") : manager.hosts().find((item) => item.host_id === chosen)?.name ?? chosen;
+      const notice = t("hosts.autoChosen", { name });
+      setPlacementNotice(notice);
+      controller?.toast(notice);
+    } catch {
+      if (active()) setPlacementNotice(failureMessage);
+    } finally {
+      if (placementGeneration.current === generation) {
+        placingRef.current = false;
+        if (mounted.current) setPlacing(false);
+      }
+    }
   };
 
   const display = (profile: ShellProfile | null) => (profile ? profileDisplayLabel(profile, t) : "");
   const name = selected ? t("terminal.newTerminalWith", { label: display(selected) }) : t("terminal.newTerminal");
   return (
     <div className="shell-picker" ref={wrapRef}>
-      {props.hosts ? <HostSelect manager={props.hosts} value={hostId} onChange={setHostId} /> : null}
+      {props.hosts ? <HostSelect manager={props.hosts} value={hostId} onChange={(value) => { placementGeneration.current += 1; placingRef.current = false; setPlacing(false); setPlacementNotice(null); setHostId(value); }} allowAuto /> : null}
+      {hostId === AUTO_CUSTOM_HOST_ID ? (
+        <details className="shell-resource-settings" open>
+          <summary>{t("hosts.customResources")}</summary>
+          <div className="shell-resource-fields">
+            <label>{t("hosts.resourceCpu")}<input type="text" inputMode="numeric" value={customResources.cpu} onChange={(event) => updateCustom({ cpu: event.target.value })} /></label>
+            <label>{t("hosts.resourceMemory")}<input type="text" inputMode="decimal" value={customResources.memory} onChange={(event) => updateCustom({ memory: event.target.value })} /></label>
+            <label>{t("hosts.resourceDisk")}<input type="text" inputMode="decimal" value={customResources.disk} onChange={(event) => updateCustom({ disk: event.target.value })} /></label>
+            <label><input type="checkbox" checked={customResources.gpu} onChange={(event) => updateCustom({ gpu: event.target.checked })} /> {t("hosts.resourceGpu")}</label>
+          </div>
+        </details>
+      ) : null}
       <button
         type="button"
         className="primary"
-        disabled={!selected}
+        disabled={placing || (!isAutoHostId(hostId) && !selected)}
         aria-label={name}
         title={name}
-        onClick={() => selected && startWith(selected)}
+        onClick={() => isAutoHostId(hostId) ? void startAutomatically() : selected && startWith(selected)}
       >
         {/* 좁은 창에서는 "새 터미널 · "을 감추고 "+ zsh"만 보인다(workbench.css .toolbar-label-full). */}
         {selected ? (
@@ -104,19 +381,17 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
           `+ ${t("terminal.newTerminal")}`
         )}
       </button>
+      {placementNotice ? <span role="status">{placementNotice}</span> : null}
       <button
         ref={toggle}
         type="button"
         tabIndex={0}
         className="primary shell-picker-toggle"
+        disabled={placing || isAutoHostId(hostId)}
         aria-expanded={open}
         aria-haspopup="menu"
         aria-label={t("terminal.choose")}
-        onClick={() => {
-          const state = useWorkbenchStore.getState();
-          setHostId(state.focusedLeafId ? state.panes[state.focusedLeafId]?.hostId ?? "local" : "local");
-          setOpen((v) => !v);
-        }}
+        onClick={() => setOpen((v) => !v)}
         // 마우스로 눌러도 초점을 가져가지 않는다(표시줄의 단추·벨과 같은 규칙) — 메뉴를
         // 열고 닫은 뒤에도 터미널이 입력을 그대로 받는다. 키보드로 여는 길은 그대로다.
         onMouseDown={(event) => event.preventDefault()}
@@ -143,7 +418,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
                   <span className="shell-picker-label">{display(profile)}</span>
                   {profile.detail ? <span className="shell-picker-detail">{profile.detail}</span> : null}
                 </button>
-                {defaultId === profile.id ? (
+                {hostId !== "local" ? null : defaultId === profile.id ? (
                   <span className="shell-picker-default" aria-label={t("terminal.defaultBadgeAria")}>
                     {t("terminal.defaultBadge")}
                   </span>

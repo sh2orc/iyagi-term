@@ -24,6 +24,13 @@ describe("abbreviateHome — 홈 아래 경로만 ~로 줄인다", () => {
     expect(abbreviateHome("/home/u/proj", "C:\\Users\\x")).toBe("/home/u/proj");
   });
 
+  it("POSIX 역슬래시는 파일 이름의 일부이며 홈 경계나 끝 구분자가 아니다", () => {
+    expect(abbreviateHome("/home/user\\backup/project", "/home/user")).toBe("/home/user\\backup/project");
+    expect(abbreviateHome("/home/user\\/project", "/home/user\\")).toBe("~/project");
+    expect(abbreviateHome("/home/user\\", "/home/user\\")).toBe("~");
+    expect(abbreviateHome("/home/user\\other/project", "/home/user\\")).toBe("/home/user\\other/project");
+  });
+
   it("뿌리는 홈으로 보지 않는다 — 모든 경로가 ~가 되어 버린다", () => {
     expect(abbreviateHome("/opt/proj", "/")).toBe("/opt/proj");
     expect(abbreviateHome("C:\\proj", "C:\\")).toBe("C:\\proj");

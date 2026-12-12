@@ -30,19 +30,26 @@ export function watchHandoffs(controller: SessionController): () => void {
   let active = true;
   let busy = false;
   let loaded = false;
+  let refreshAfterBusy = false;
   // A completed launch can outlive a failed tab placement or an unfinished replay.
   const seen = new Map<string, { triedTab?: boolean; notice?: HandoffRule["status"] }>();
   const check = async (force = false) => {
-    if (!active || busy || (!force && loaded && !Object.keys(useHandoffRules.getState().rules).length)) return;
+    if (!active) return;
+    if (busy) {
+      if (force) refreshAfterBusy = true;
+      return;
+    }
+    if (!force && loaded && !Object.keys(useHandoffRules.getState().rules).length) return;
     busy = true;
     try {
       const rows = await syncHandoffs(() => controller.handoffRules({ action: "list" }));
       loaded = true;
       const ids = new Set(rows.map(row => row.request_id));
       for (const id of seen.keys()) if (!ids.has(id)) seen.delete(id);
+      const acknowledgements: HandoffRule[] = [];
       for (const listed of rows) {
         if (!active) return;
-        // A preceding acknowledgement can return a newer snapshot of the other terminals.
+        // A user action can replace the list while this watcher is active.
         const row = useHandoffRules.getState().rules[listed.source_id];
         if (!row || row.request_id !== listed.request_id) continue;
         const progress = seen.get(row.request_id) ?? {};
@@ -85,7 +92,14 @@ export function watchHandoffs(controller: SessionController): () => void {
             progress.notice = row.status;
           }
         } else continue;
-        // A lost receipt for one handoff must not delay opening the other terminals.
+        acknowledgements.push(row);
+      }
+      // Process every listed terminal before waiting for a slow acknowledgement.
+      // Keep RPCs serialized and recheck the snapshot after each acknowledgement.
+      for (const row of acknowledgements) {
+        if (!active) return;
+        const latest = useHandoffRules.getState().rules[row.source_id];
+        if (!latest || latest.request_id !== row.request_id || latest.status !== row.status) continue;
         await syncHandoffs(() => controller.handoffRules({
           action: "ack", source_id: row.source_id, request_id: row.request_id,
         })).catch(() => {});
@@ -94,7 +108,13 @@ export function watchHandoffs(controller: SessionController): () => void {
       // Retry transport failures. Older daemons can still do manual handoffs.
       loaded = error instanceof RpcClientError && /unknown method|not allowed through the bridge/.test(error.message);
     }
-    finally { busy = false; }
+    finally {
+      busy = false;
+      if (active && refreshAfterBusy) {
+        refreshAfterBusy = false;
+        void check(true);
+      }
+    }
   };
   const focus = () => void check(true);
   void check(true);

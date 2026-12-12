@@ -22,13 +22,24 @@ describe("collectMemoryDiagnostics", () => {
     expect(d.liveTerminals).toBe(2); // live + replaying
     expect(d.totalPanes).toBe(3);
     // 설정 화면의 "pane당 약 N MB"와 같은 어림이어야 한다 — 예전에는 줄당 120바이트로 18배 넘게 작았다.
-    expect(d.scrollbackBudgetBytes / 2 / (1024 * 1024)).toBeCloseTo(scrollbackMemoryMB(2000), 1);
+    expect(d.scrollbackBudgetBytes / 3 / (1024 * 1024)).toBeCloseTo(scrollbackMemoryMB(2000), 1);
+    // 종료된 pane의 기록도 남아 있을 수 있으므로 live pane만 기준으로 삼지 않는다.
+    expect(d.scrollbackBudgetBytes).toBeGreaterThan(2 * scrollbackMemoryMB(2000) * 1024 * 1024);
   });
 
   it("scrollbackLines를 prefs에서 읽는다", () => {
     const d = collectMemoryDiagnostics({ panes: {} }, { scrollbackLines: 5000 });
     expect(d.scrollbackLines).toBe(5000);
     expect(d.scrollbackBudgetBytes).toBe(0); // live 없음
+  });
+
+  it("종료된 pane만 남아도 스크롤백 추정 예산을 유지한다", () => {
+    const d = collectMemoryDiagnostics({ panes: {
+      ended: { leafId: "ended", viewId: "v-ended", sessionId: "s", workloadId: null,
+        title: "finished", cwd: null, phase: "exited", error: null, usage: null, flowBlocked: false },
+    } }, { scrollbackLines: 2000 });
+    expect(d.liveTerminals).toBe(0);
+    expect(d.scrollbackBudgetBytes / (1024 * 1024)).toBeCloseTo(scrollbackMemoryMB(2000), 1);
   });
 });
 
@@ -45,6 +56,24 @@ describe("formatMemoryDiagnostics", () => {
     const text = formatMemoryDiagnostics(d);
     expect(text).toContain("live terminals: 3 / 4 panes");
     expect(text).toContain("scrollback: 2000 lines/pane");
+    expect(text).toContain("scrollback budget (est, all panes):");
     expect(text).toContain("not available");
+  });
+
+  it("keeps each pane on one line even when a title contains line separators", () => {
+    const d: MemoryDiagnostics = {
+      liveTerminals: 2,
+      totalPanes: 2,
+      scrollbackLines: 2000,
+      scrollbackBudgetBytes: 0,
+      panes: [
+        { leafId: "first", sessionId: "s1", phase: "live", title: "build\r\nserver\u2028worker\u2029ready" },
+        { leafId: "second", sessionId: "s2", phase: "live", title: "shell" },
+      ],
+      jsHeap: null,
+    };
+    const rows = formatMemoryDiagnostics(d).split("\n").slice(-2);
+    expect(rows).toEqual(["    first [live] build server worker ready", "    second [live] shell"]);
+    expect(d.panes[0].title).toBe("build\r\nserver\u2028worker\u2029ready");
   });
 });

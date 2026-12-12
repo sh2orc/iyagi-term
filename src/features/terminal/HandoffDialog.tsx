@@ -28,11 +28,24 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
   const [reload, setReload] = useState(0);
   const [resumeOnExit, setResumeOnExit] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const lock = useRef(false);
   const attempts = useRef(new Map<string, { id: string; context: HandoffContext; target: HandoffCandidate }>());
   const reservationAttempt = useRef<{ key: string; id: string } | null>(null);
   const mounted = useRef(false);
+  const launchButton = useRef<HTMLButtonElement | null>(null);
   const choiceId = useId();
+  useEffect(() => {
+    if (submitting || !error || !launchButton.current) return;
+    const button = launchButton.current;
+    launchButton.current = null;
+    // Disabling a focused button can send focus to the document body. Do not
+    // steal focus if the user deliberately moved to another control.
+    if (button.isConnected && !button.disabled &&
+        (document.activeElement === document.body || document.activeElement === button)) {
+      button.focus();
+    }
+  }, [error, submitting]);
   useEffect(() => {
     mounted.current = true;
     let active = true;
@@ -47,6 +60,25 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
   const cancel = () => syncHandoffs(() => controller.handoffRules({
     action: "cancel", source_id: source.sessionId, request_id: armed.request_id,
   }));
+  const cancelReservation = async () => {
+    if (lock.current || !armed) return;
+    lock.current = true;
+    setSubmitting(true);
+    setCancelling(true);
+    setError("");
+    try {
+      await cancel();
+    } catch (err) {
+      if (mounted.current) setError(formatLaunchError(err));
+      else controller.toast(formatLaunchError(err));
+    } finally {
+      lock.current = false;
+      if (mounted.current) {
+        setSubmitting(false);
+        setCancelling(false);
+      }
+    }
+  };
   const reserve = async (choice: HandoffCandidate, name: string) => {
     if (lock.current) return;
     lock.current = true;
@@ -168,7 +200,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
             {choice.kind === "kimi" && <p>{t("handoff.kimiPrompt")}</p>}
             <div className="modal-actions">
               {canArm && !armed && <button type="button" aria-describedby={quotaId} disabled={disabled || choice.quota !== "available"} onClick={() => void reserve(choice, name)}>{t("handoff.arm")}</button>}
-              {!automationRuleId && <button type="button" className="primary" aria-describedby={quotaId} disabled={disabled || working} onClick={() => void launch(choice)}>
+              {!automationRuleId && <button type="button" className="primary" aria-describedby={quotaId} disabled={disabled || working} onClick={event => { launchButton.current = event.currentTarget; void launch(choice); }}>
                 {t("handoff.launch", { name })}
               </button>}
             </div>
@@ -176,7 +208,8 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
         })}
       </>}
       {automationRuleId && armed && <p role="status">{t("automation.handoff.reserved", { name: armed.provider })}</p>}
-      {armed && (!automationRuleId || armed.automation_rule_id === automationRuleId) && <button type="button" disabled={submitting || armed.status !== "armed"} onClick={() => void cancel().catch(err => setError(formatLaunchError(err)))}>{t("handoff.disarm")}</button>}
+      {armed && (!automationRuleId || armed.automation_rule_id === automationRuleId) && <button type="button" disabled={submitting || armed.status !== "armed"} onClick={() => void cancelReservation()}>{t("handoff.disarm")}</button>}
+      {cancelling && <p role="status">{t("handoff.cancelling")}</p>}
       {stale && <p role="alert">{t("handoff.changed")}</p>}
       {error && <p role="alert">{error}</p>}
       <div className="modal-actions">

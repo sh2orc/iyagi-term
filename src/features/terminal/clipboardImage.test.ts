@@ -85,6 +85,25 @@ describe("imageFileOf", () => {
     expect(imageFileOf(clipboard({ files: [{ type: "text/csv" }, gif] }))).toBe(gif);
   });
 
+  it("skips an item whose file has an unsupported type and finds the next usable image", () => {
+    const unusable = { type: "application/octet-stream" };
+    const png = { type: "image/png" };
+    expect(imageFileOf(clipboard({
+      items: [item("file", "image/png", unusable), item("file", "image/png", png)],
+    }))).toBe(png);
+    expect(imageFileOf(clipboard({ items: [item("file", "image/png", unusable)], files: [png] }))).toBe(png);
+    expect(imageFileOf(clipboard({ items: [item("file", "image/png", unusable)] }))).toBe(unusable);
+  });
+
+  it("continues to another image if an item cannot be read", () => {
+    const failed: DataTransferItem = {
+      kind: "file", type: "image/png", getAsFile: () => { throw new Error("unavailable"); },
+      getAsString: () => undefined, webkitGetAsEntry: () => null,
+    };
+    const png = { type: "image/png" };
+    expect(imageFileOf(clipboard({ items: [failed, item("file", "image/png", png)] }))).toBe(png);
+  });
+
   it("is null with nothing to paste", () => {
     expect(imageFileOf(null)).toBeNull();
     expect(imageFileOf(clipboard({}))).toBeNull();

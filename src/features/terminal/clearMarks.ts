@@ -7,10 +7,12 @@
  * 세션 id는 다시 쓰이지 않으므로 가장 최근 것만 남긴다.
  */
 
+import { parseSequence, sequenceValue, type SequenceValue } from "./sequence";
+
 const STORAGE_KEY = "iyagi.terminal-clear-marks.v1";
 export const CLEAR_MARKS_RETAINED = 64;
 
-type ClearMark = [sessionId: string, seq: number];
+type ClearMark = [sessionId: string, seq: SequenceValue];
 
 function readMarks(): ClearMark[] {
   try {
@@ -24,8 +26,7 @@ function readMarks(): ClearMark[] {
         typeof entry[0] === "string" &&
         entry[0].length > 0 &&
         entry[0].length <= 128 &&
-        Number.isSafeInteger(entry[1]) &&
-        entry[1] > 0,
+        (parseSequence(entry[1]) ?? 0n) > 0n,
     );
   } catch {
     return [];
@@ -41,15 +42,22 @@ function writeMarks(marks: ClearMark[]): void {
 }
 
 /** 이 세션을 마지막으로 지운 지점(레코드 seq). 없으면 null. */
-export function loadClearMark(sessionId: string): number | null {
-  const found = readMarks().find(([id]) => id === sessionId);
-  return found ? found[1] : null;
+export function loadClearMark(sessionId: string): SequenceValue | null {
+  const marks = readMarks();
+  const index = marks.findIndex(([id]) => id === sessionId);
+  if (index < 0) return null;
+  const [found] = marks.splice(index, 1);
+  // 다시 붙는 세션의 지점은 가장 최근으로 옮긴다 — 지운 순서로만 밀어내면 계속 쓰는 터미널의 지점이
+  // 다른 세션 64번의 지우기 뒤에 사라져, 다음 재생이 지운 출력을 되살렸다.
+  if (index !== marks.length) writeMarks([...marks, found]);
+  return sequenceValue(parseSequence(found[1])!);
 }
 
 /** 지운 지점을 기록한다(같은 세션은 덮어쓰고 가장 최근으로 옮긴다). */
-export function saveClearMark(sessionId: string, seq: number): void {
-  if (!Number.isSafeInteger(seq) || seq <= 0 || sessionId.length === 0) return;
+export function saveClearMark(sessionId: string, seq: SequenceValue): void {
+  const parsed = parseSequence(seq);
+  if (parsed === null || parsed === 0n || sessionId.length === 0) return;
   const marks = readMarks().filter(([id]) => id !== sessionId);
-  marks.push([sessionId, seq]);
+  marks.push([sessionId, sequenceValue(parsed)]);
   writeMarks(marks.slice(-CLEAR_MARKS_RETAINED));
 }

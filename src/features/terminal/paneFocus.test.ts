@@ -31,14 +31,36 @@ describe("treePaneBoxes", () => {
       second: { kind: "split", id: "col-2", axis: "column", ratio: 0.5, first: makeLeaf("b", "view-b"), second: makeLeaf("d", "view-d") },
     };
     const frame = { left: 0, top: 0, width: 1000, height: 800 };
-    expect(treePaneBoxes(tree, frame)).toEqual([GRID[0], GRID[2], GRID[1], GRID[3]]);
+    expect(treePaneBoxes(tree, frame)).toEqual([
+      box("a", 0, 0, 498, 398), box("c", 0, 402, 498, 398),
+      box("b", 502, 0, 498, 398), box("d", 502, 402, 498, 398),
+    ]);
     expect(moves(treePaneBoxes(tree, frame), "a")).toEqual({ left: null, right: "b", up: null, down: "c" });
     // 비율이 고르지 않고 frame이 화면 안쪽에서 시작해도 자리를 그대로 옮긴다.
     const uneven: SplitNode = { kind: "split", id: "row", axis: "row", ratio: 0.25, first: makeLeaf("a", "view-a"), second: makeLeaf("b", "view-b") };
     expect(treePaneBoxes(uneven, { left: 10, top: 40, width: 800, height: 600 })).toEqual([
-      box("a", 10, 40, 200, 600),
-      box("b", 210, 40, 600, 600),
+      box("a", 10, 40, 199, 600),
+      box("b", 213, 40, 597, 600),
     ]);
+  });
+
+  it("최대화 상태에서도 분할선을 포함한 실제 배치와 같은 이웃을 고른다", () => {
+    const tree: SplitNode = {
+      kind: "split", id: "outer", axis: "column", ratio: 0.7,
+      first: { kind: "split", id: "top", axis: "row", ratio: 0.7,
+        first: { kind: "split", id: "top-left", axis: "row", ratio: 0.3, first: makeLeaf("a", "a"), second: makeLeaf("b", "b") },
+        second: makeLeaf("c", "c") },
+      second: { kind: "split", id: "bottom", axis: "row", ratio: 0.2, first: makeLeaf("d", "d"),
+        second: { kind: "split", id: "bottom-right", axis: "row", ratio: 0.2, first: makeLeaf("e", "e"), second: makeLeaf("f", "f") } },
+    };
+    const frame = { left: 0, top: 0, width: 2400, height: 1800 };
+    const visibleLayout = [
+      box("a", 0, 0, 501.96, 1257.2), box("b", 505.96, 0, 1171.24, 1257.2),
+      box("c", 1681.2, 0, 718.8, 1257.2), box("d", 0, 1261.2, 479.2, 538.8),
+      box("e", 483.2, 1261.2, 382.56, 538.8), box("f", 869.76, 1261.2, 1530.24, 538.8),
+    ];
+    expect(neighborPane(visibleLayout, "e", "up")).toBe("b");
+    expect(neighborPane(treePaneBoxes(tree, frame), "e", "up")).toBe("b");
   });
 });
 
@@ -78,6 +100,25 @@ describe("neighborPane", () => {
     const gapped = [box("a", 0, 0, 498.6, 800), box("b", 502.6, 0, 497.4, 800)];
     expect(neighborPane(gapped, "a", "right")).toBe("b");
     expect(neighborPane([box("a", 0, 0, 500.4, 800), box("b", 500, 0, 500, 800)], "a", "right")).toBe("b");
+  });
+
+  it("대각선 창의 간격이 조금 더 가까워도 진행 방향에 겹치는 창을 우선한다", () => {
+    const panes = [
+      box("current", 0, 0, 500, 400),
+      box("diagonal", 500, 400, 500, 400),
+      box("right", 504, 0, 496, 400),
+      box("down", 0, 404, 500, 396),
+    ];
+    expect(neighborPane(panes, "current", "right")).toBe("right");
+    expect(neighborPane(panes, "current", "down")).toBe("down");
+    expect(neighborPane(panes, "right", "left")).toBe("current");
+    expect(neighborPane(panes, "down", "up")).toBe("current");
+  });
+
+  it("방향에 겹치는 창이 없으면 가장 가까운 대각선 창을 고른다", () => {
+    const panes = [box("current", 0, 0, 500, 400), box("near", 500, 400, 500, 400), box("far", 1000, 400, 500, 400)];
+    expect(neighborPane(panes, "current", "right")).toBe("near");
+    expect(neighborPane(panes, "current", "down")).toBe("near");
   });
 
   it("초점 창이 목록에 없거나 창이 없으면 아무 데도 가지 않는다", () => {

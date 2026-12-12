@@ -1,5 +1,7 @@
 import type { Terminal } from "@xterm/xterm";
+import { usePreferences } from "../../store/preferences";
 import { deferTerminalPaints } from "./paintGate";
+import { currentPlatform, mapShortcut } from "./shortcuts";
 import { syncViewport } from "./viewport";
 
 // The reveal-side quiet window must span MORE than one pipeline coalesce
@@ -377,10 +379,14 @@ class ZoomPreview {
     const onPointer = () => this.dispose();
     const onKey = (event: KeyboardEvent) => {
       if (["Meta", "Control", "Alt", "Shift"].includes(event.key)) return;
-      const zoom = (event.metaKey || event.ctrlKey) && (
+      const action = mapShortcut(event, {
+        platform: currentPlatform(), imeComposing: event.isComposing,
+        modalOpen: false, hasSelection: false, overrides: usePreferences.getState().shortcutOverrides,
+      });
+      const zoom = action === "zoom-in" || action === "zoom-out" || action === "zoom-reset" || ((event.metaKey || event.ctrlKey) && (
         ["Equal", "Minus", "Digit0", "NumpadAdd", "NumpadSubtract", "Numpad0"].includes(event.code) ||
         ["=", "+", "-", "0"].includes(event.key)
-      );
+      ));
       if (!zoom) this.dispose();
     };
     const element = terminal.element!;

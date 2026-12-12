@@ -44,6 +44,18 @@ describe("readablePaletteFor", () => {
     expect(readablePaletteFor("nope", LIGHT_THEME.foreground)).toBeNull();
     expect(readablePaletteFor(TINTED_DARK, "nope")).toBeNull();
   });
+  it("서로 다른 명암으로 분류돼도 실제 대비가 부족하면 더 읽기 쉬운 팔레트를 고른다", () => {
+    const background = "#808080";
+    expect(isDarkColor(background)).not.toBe(isDarkColor(DARK_THEME.foreground));
+    expect(contrast(background, DARK_THEME.foreground)).toBeLessThan(4.5);
+    const replacement = readablePaletteFor(background, DARK_THEME.foreground);
+    expect(replacement).toBe(LIGHT_THEME);
+    expect(contrast(background, replacement!.foreground)).toBeGreaterThan(contrast(background, DARK_THEME.foreground));
+  });
+  it("기존 대비가 충분하거나 다른 기본 팔레트가 더 나쁘면 현재 색을 보존한다", () => {
+    expect(readablePaletteFor("#555555", DARK_THEME.foreground)).toBeNull();
+    expect(readablePaletteFor("#808080", LIGHT_THEME.foreground)).toBeNull();
+  });
 });
 
 describe("terminalTheme", () => {

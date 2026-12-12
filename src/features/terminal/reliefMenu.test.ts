@@ -84,17 +84,24 @@ describe("reliefMenuItems", () => {
     expect(labels(pane({ sessionId: null, phase: "exited" }))).toEqual([]);
   });
 
-  it("지원하지 않는 플랫폼에서는 흐리게 두고 데몬의 사유를 툴팁에 싣는다", () => {
+  it.each(["unsupported", "permission_required"] as const)("양보가 %s여도 보호는 사용할 수 있고, 양보에만 사유를 표시한다", (support) => {
     const reason = "위임 cgroup이 없어 되돌릴 수 없습니다";
+    const controller = fakeController();
     const items = reliefMenuItems(
-      fakeController(),
+      controller,
       "leaf-1",
       pane(),
-      { support: "unsupported", reason },
+      { support, reason },
       t,
     );
-    expect(items.map((item) => item.disabled)).toEqual([true, true]);
-    expect(items.map((item) => item.title)).toEqual([reason, reason]);
+    expect(items.map((item) => item.disabled)).toEqual([true, false]);
+    expect(items.map((item) => item.title)).toEqual([reason, undefined]);
+    items[1].onSelect();
+    expect(controller.paneRelief).toHaveBeenCalledWith("leaf-1", "protect");
+    const protectedItems = reliefMenuItems(controller, "leaf-1", pane({ protected: true }), { support, reason }, t);
+    expect(protectedItems[0]).toMatchObject({ label: t("app.paneMenu.reliefUnprotect"), disabled: false });
+    protectedItems[0].onSelect();
+    expect(controller.paneRelief).toHaveBeenCalledWith("leaf-1", "unprotect");
   });
 
   it("구 데몬(capability 미보고)도 지원하지 않는 것으로 보고 기본 사유를 쓴다", () => {

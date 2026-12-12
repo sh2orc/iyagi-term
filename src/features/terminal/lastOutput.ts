@@ -98,14 +98,16 @@ function onVisibilityChange(): void {
  * 표시 관찰자를 함께 켜고, 돌려준 해제 함수로 마지막 구독자가 빠지면 둘 다 끈다.
  */
 export function subscribeNow(listener: () => void): () => void {
-  nowListeners.add(listener);
+  // 같은 콜백을 여러 소비자가 써도 각 구독을 독립적으로 해제한다.
+  const subscription = () => listener();
+  nowListeners.add(subscription);
   if (!visibilityWatched && typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibilityChange);
     visibilityWatched = true;
   }
   startTicker();
   return () => {
-    nowListeners.delete(listener);
+    nowListeners.delete(subscription);
     if (nowListeners.size > 0) return;
     stopTicker();
     if (visibilityWatched && typeof document !== "undefined") {

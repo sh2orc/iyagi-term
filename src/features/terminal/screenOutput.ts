@@ -34,7 +34,7 @@ export interface ScreenBufferSource {
 }
 
 /**
- * 보이는 화면의 글자 서명: 활성 버퍼 종류와 줄 수, 그리고 화면 줄(사용자 스크롤
+ * 보이는 화면의 글자 서명: 활성 버퍼 종류와 화면 줄(사용자 스크롤
  * 위치와 무관하게 버퍼 맨 아래 rows줄)의 글자. 색·커서·터미널 모드는 넣지 않는다
  * — 그것만 바꾸는 바이트는 출력이 아니다. 버퍼가 없는 터미널(node 테스트 가짜)은
  * null.
@@ -44,7 +44,8 @@ export function screenSignature(term: unknown): string | null {
   const active = source?.buffer?.active;
   const rows = source?.rows;
   if (!active || typeof rows !== "number" || rows <= 0) return null;
-  const parts = [active.type, String(active.length)];
+  // 보이지 않는 스크롤백이 늘어도 화면 글자가 그대로면 새 출력으로 세지 않는다.
+  const parts = [active.type];
   for (let y = active.baseY; y < active.baseY + rows; y++) {
     parts.push(active.getLine(y)?.translateToString(true) ?? "");
   }

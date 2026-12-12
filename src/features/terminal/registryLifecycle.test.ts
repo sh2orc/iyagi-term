@@ -90,8 +90,8 @@ describe("TerminalRegistry onOpen cleanup", () => {
     });
     const entry = registry.acquire("view-1");
     entry.dispose();
-    entry.dispose(); // idempotent: the hook must not run again
-    expect(order).toEqual(["hook", "terminal", "terminal"]);
+    entry.dispose(); // idempotent: neither the hook nor the terminal is disposed twice
+    expect(order).toEqual(["hook", "terminal"]);
   });
 
   it("tolerates hooks that return nothing or throw", () => {

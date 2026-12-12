@@ -123,14 +123,23 @@ export function runPaneMenuAction(
       input.style.opacity = "0";
       input.style.pointerEvents = "none";
       document.body.appendChild(input);
-      const cleanup = (): void => input.remove();
+      const cleanup = (): void => {
+        const active = document.activeElement;
+        input.remove();
+        const state = useWorkbenchStore.getState();
+        // 고르는 동안 다른 창·입력란으로 옮겼다면 그쪽 초점을 지킨다.
+        if (state.page === "terminal" && state.modal === null && state.focusedLeafId === leafId &&
+            (!active || active === document.body || active === input)) {
+          controller.focusPaneTerminal(leafId);
+        }
+      };
       input.addEventListener("change", () => {
         controller.setPaneBackgroundColor(leafId, input.value);
         cleanup();
       });
       input.addEventListener("cancel", cleanup);
       input.click();
-      break;
+      return;
     }
     case "bg-reset":
       controller.setPaneBackgroundColor(leafId, null);

@@ -20,6 +20,15 @@ describe("알림 시퀀스 문구", () => {
     expect(osc777Message("notify;;")).toBeNull();
     expect(osc777Message("preexec")).toBeNull();
   });
+
+  it("긴 제목이 본문을 밀어내지 않고 제어 문자만 있는 부분은 생략한다", () => {
+    const message = osc777Message(`notify;${"긴".repeat(220)};승인이 필요합니다`);
+    expect(message).toContain(" — 승인이 필요합니다");
+    expect(message).toContain("…");
+    expect(message!.length).toBeLessThanOrEqual(200);
+    expect(osc777Message("notify;\u0007;본문")).toBe("본문");
+    expect(osc777Message("notify;\u0007;\u0001")).toBeNull();
+  });
 });
 
 describe("bindTerminalAttention", () => {
@@ -63,6 +72,17 @@ describe("bindTerminalAttention", () => {
     expect(second).toEqual([null]);
     expect(first).toHaveLength(3);
     expect(terminal.counts()).toEqual({ bells: 1, osc9: 1, osc777: 1 });
+  });
+
+  it("live 알림의 긴 제목 뒤에도 실제 본문을 전달한다", () => {
+    const terminal = fakeTerminal();
+    const messages: Array<string | null> = [];
+    bindTerminalAttention(terminal, { isLive: () => true, onAttention: (message) => messages.push(message) });
+    expect(terminal.osc(777, `notify;${"작업".repeat(110)};빌드 실패`)).toBe(true);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain(" — 빌드 실패");
+    expect(terminal.osc(777, "notify;\u0007;\u0001")).toBe(false);
+    expect(messages).toHaveLength(1);
   });
 
   it("벨이나 파서가 없는 터미널(테스트 대역)은 건너뛴다", () => {

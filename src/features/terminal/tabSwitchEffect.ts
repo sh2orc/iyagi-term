@@ -27,3 +27,18 @@ export function tabSwitchDirection(
   if (prevIndex === null || nextIndex < 0 || nextIndex === prevIndex) return null;
   return nextIndex > prevIndex ? "next" : "prev";
 }
+
+/** 이전 탭이 닫혀 인덱스가 당겨져도, 닫기 전 순서로 이웃 방향을 판정한다. */
+export function tabSwitchDirectionForOrder(
+  previous: { activeId: string; ids: readonly string[] } | null,
+  activeId: string | null,
+  ids: readonly string[],
+): TabSwitchDirection | null {
+  if (!previous || !activeId || previous.activeId === activeId) return null;
+  const before = previous.ids.indexOf(previous.activeId);
+  const nextBefore = previous.ids.indexOf(activeId);
+  if (before < 0 || !ids.includes(activeId)) return null;
+  if (nextBefore >= 0) return tabSwitchDirection(before, nextBefore);
+  const beforeNow = ids.indexOf(previous.activeId);
+  return tabSwitchDirection(beforeNow >= 0 ? beforeNow : before, ids.indexOf(activeId));
+}

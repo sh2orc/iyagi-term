@@ -30,7 +30,7 @@ import {
   agentSessionBadgeLabel,
   resolveAgentActivity,
 } from "./agentNames";
-import { useTerminalActivity, sessionLastOutputAt } from "./activity";
+import { activitySessionKey, useTerminalActivity, sessionLastOutputAt } from "./activity";
 import { useInputHealth } from "./inputHealth";
 import { elapsedPhrase, showsLastOutput, staleClass, useNow } from "./lastOutput";
 import { agentModelLabel, isAgentModelProvisional } from "./agentModel";
@@ -44,9 +44,11 @@ import { UsageLimitBadge } from "./UsageLimitBadge";
 import { missionEntryState } from "../missions/capability";
 import { openMissionCreate, paneRepositoryHint } from "../missions/entry";
 import { isFinishedWorkload } from "../../store/workloadState";
+import { workloadHostId } from "../../store/workloadMemory";
+import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import type { GuardReason } from "../../generated/GuardReason";
 import { AutomationBadge } from "../automation/AutomationBadge";
-import type { HostClientManager } from "../bridge/hostClients";
+import type { HostClientManager, HostDescriptor } from "../bridge/hostClients";
 import "../hosts/hosts.css";
 import { useSummaryStore } from "../summary/summaryStore";
 import { scopedSessionKey } from "../bridge/hostKeys";
@@ -56,6 +58,8 @@ interface PaneProps {
   /** 최대화돼 이 창 하나로 탭을 채우고 있다 — 그 탭의 창 수(paneMaximize.ts). */
   maximizedOf?: number;
 }
+
+const NO_HOSTS: HostDescriptor[] = [];
 
 /**
  * 맨 앞 상태 글리프를 뗀 제목의 pane — 글리프만 다른 프레임에서는 머리글이 다시 그려지지 않는다.
@@ -117,7 +121,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   // 활동 마커의 출력 활동 근거 — 자체 상태를 알리지 않는 에이전트(Codex·opencode)용.
   const outputActive = useTerminalActivity(
-    (s) => typeof pane?.sessionId === "string" && s.sessions.has(pane.sessionId),
+    (s) => typeof pane?.sessionId === "string" && s.sessions.has(activitySessionKey(pane.hostId, pane.sessionId)),
   );
   // 오른쪽 클릭 메뉴가 열린 자리(닫혀 있으면 null) — pane 안의 UI 상태라 store에 두지 않는다.
   const [menuAnchor, setMenuAnchor] = useState<PaneMenuAnchor | null>(null);
@@ -218,7 +222,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
         onPointerDown={(event) => startLayoutDrag(event, { kind: "pane", leafId }, controller)}
       >
         <span className="pane-grip" aria-hidden="true" title={t("app.drag.paneHint")} />
-        {pane.hostId && pane.hostId !== "local" ? <PaneHostBadge hostId={pane.hostId} manager={controller.hostManager} /> : null}
+        <PaneHostBadge hostId={pane.hostId ?? "local"} manager={controller.hostManager} />
         {pane.agent && pane.phase === "live" ? (
           // 자리를 고정한다: 마커가 나타났다 사라질 때(작업 중 ↔ idle, 몇 초마다)
           // 제목과 배지가 좌우로 밀리며 헤더가 떨리지 않게.
@@ -243,7 +247,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
           <UsageLimitBadge resetsAtMs={now => paneUsageLimitResetsAt(pane.agent, now)} variant="pane" onHandoff={source ? openHandoff : undefined} />
         ) : null}
         {pane.agent && pane.phase === "live" && typeof pane.sessionId === "string" ? (
-          <LastOutputBadge sessionId={pane.sessionId} />
+          <LastOutputBadge sessionId={pane.sessionId} hostId={pane.hostId} />
         ) : null}
         {/* 자동 입력 규칙이 이 터미널을 보고 있다(대신 입력할 수 있는 것은 늘 보이게). */}
         {pane.phase === "live" && typeof pane.sessionId === "string" ? (
@@ -254,6 +258,11 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
         {pane.phase !== "live" ? (
           <span className={`pane-state state-${pane.phase}`}>{panePhaseText(pane.phase)}</span>
         ) : null}
+        <span className="pane-detached-announcement" role="status" aria-atomic="true">
+          {pane.phase === "detached"
+            ? `${t("terminal.pane.aria", { title: terminalDisplayTitle(pane.title) })}: ${panePhaseText(pane.phase)}`
+            : ""}
+        </span>
         {flowPaused ? <span className="pane-flow">{t("terminal.pane.flowPaused")}</span> : null}
         <ReliefBadges pane={pane} />
         <InputHealthBadges pane={pane} />
@@ -312,13 +321,15 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
             onClose={closeMenu}
           />
         ) : null}
-        <button type="button" className="pane-close" aria-label={t("terminal.pane.close")} onClick={onClose}>
+        <button type="button" className="pane-close"
+          aria-label={pane.title.trim() ? t("terminal.pane.closeFor", { title: terminalDisplayTitle(pane.title) }) : t("terminal.pane.close")}
+          onClick={onClose}>
           ×
         </button>
       </header>
-      {pane.ownerViewId && pane.ownerViewId !== pane.viewId ? (
+      {pane.readOnly || (pane.ownerViewId && pane.ownerViewId !== pane.viewId) ? (
         <div className="pane-owner" role="status">
-          <span>{t("hosts.owner", { name: pane.ownerLabel ?? pane.ownerViewId })}</span>
+          <span>{pane.ownerViewId && pane.ownerViewId !== pane.viewId ? t("hosts.owner", { name: pane.ownerLabel ?? pane.ownerViewId }) : t("hosts.noOwner")}</span>
           <button type="button" onClick={() => void controller.takePaneControl(leafId)}>{t("hosts.takeControl")}</button>
         </div>
       ) : null}
@@ -351,22 +362,32 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
  * 혼자 다시 그린다(TerminalPane은 스피너를 뗀 제목으로 구독한다).
  */
 function PaneHostBadge({ hostId, manager }: { hostId: string; manager?: HostClientManager }): JSX.Element | null {
+  const { t } = useI18n();
   const hosts = useSyncExternalStore(
     (listener) => manager?.subscribe(listener) ?? (() => undefined),
-    () => manager?.hosts() ?? [],
-    () => manager?.hosts() ?? [],
+    () => manager?.hosts() ?? NO_HOSTS,
+    () => manager?.hosts() ?? NO_HOSTS,
   );
   const host = hosts.find((candidate) => candidate.host_id === hostId);
+  const localLabel = t("hosts.local");
+  const sameName = host ? hosts.filter((candidate) => candidate.name === host.name) : [];
+  const duplicateName = !!host && (sameName.length > 1 || host.name === localLabel);
+  const duplicateAddress = !!host && sameName.some((candidate) => candidate.host_id !== host.host_id && candidate.direct_addr === host.direct_addr);
+  const label = hostId === "local" ? localLabel : host
+    ? duplicateName ? `${duplicateAddress ? `${host.host_id} · ` : ""}${host.direct_addr} · ${host.name}` : host.name
+    : `${hostId.slice(0, 8)}…`;
   return (
-    <span className="host-badge" style={{ "--host-color": host?.color ?? "#5b8def" } as CSSProperties} title={hostId}>
-      {host?.name ?? `${hostId.slice(0, 8)}…`}
+    <span className="host-badge" style={{ "--host-color": host?.color ?? "#5b8def", maxWidth: "40%", minWidth: 0 } as CSSProperties} title={host ? `${host.name} · ${host.direct_addr} · ${host.host_id}` : hostId}>
+      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}</span>
     </span>
   );
 }
 
 /** 경로 앞쪽부터 줄이고 마지막 폴더 이름은 남긴다 — 좁은 분할 창들이 모두 "/Users/me/wor…"로 같아 보였다. */
 function PaneCwd({ path }: { path: string }): JSX.Element {
-  const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1;
+  // 끝 구분자는 마지막 폴더에 속한다 — 루트나 끝에 /가 있는 경로도 좁은 창에서 사라지지 않게.
+  const withoutTrailingSeparators = path.replace(/[\\/]+$/, "");
+  const cut = Math.max(withoutTrailingSeparators.lastIndexOf("/"), withoutTrailingSeparators.lastIndexOf("\\")) + 1;
   return (
     <span className="pane-cwd">
       <span className="pane-cwd-dir">{path.slice(0, cut)}</span>
@@ -429,20 +450,27 @@ function ReliefBadges({ pane }: { pane: PaneMeta }): JSX.Element | null {
  * 읽지 않음)은 데몬이 입력을 거절할 때 켜진다. 예전에는 둘 다 큐 서랍에만
  * 있거나 아예 보이지 않아, pane은 멀쩡한데 키만 사라지는 것처럼 보였다.
  */
+function workloadForPane(workloads: readonly WorkloadSummary[], pane: PaneMeta): WorkloadSummary | undefined {
+  if (pane.workloadId === null && pane.sessionId === null) return undefined;
+  let match: WorkloadSummary | undefined;
+  for (const workload of workloads) {
+    if (workloadHostId(workload) !== workloadHostId(pane)) continue;
+    if (pane.workloadId !== null ? workload.workload_id !== pane.workloadId : workload.session_id !== pane.sessionId) continue;
+    if (match) return undefined;
+    match = workload;
+  }
+  return match;
+}
+
 function InputHealthBadges({ pane }: { pane: PaneMeta }): JSX.Element | null {
   const { t } = useI18n();
   const controller = useController();
   const sessionId = pane.sessionId;
-  // 가드 상태를 파생 인덱스 한 번의 조회로 문자열 프리미티브에 담는다 — 객체/배열
-  // 셀렉터는 스냅샷마다 참조가 새로 만들어져 헤더를 다시 그리고, 배열 스캔은
-  // pane 수만큼 반복된다. ""=이 pane의 워크로드가 목록에 없음, "r"=정지 아님,
+  // 가드 상태를 문자열 프리미티브로 구독한다. 같은 ID가 다른 호스트에 있을 수
+  // 있으므로 pane 호스트까지 대조한다. ""=워크로드가 없음, "r"=정지 아님,
   // "s:<workload_id>:<reason>:<manual>"=일시정지.
   const guardKey = useWorkbenchStore((s) => {
-    const workload = pane.workloadId !== null
-      ? s.workloadById.get(pane.workloadId)
-      : pane.sessionId !== null
-        ? s.workloadBySession.get(pane.sessionId)
-        : undefined;
+    const workload = workloadForPane(s.workloads, pane);
     if (workload === undefined) return "";
     if (workload.guard?.kind !== "SUSPENDED") return "r";
     return `s:${workload.workload_id}:${workload.guard.reason}:${workload.guard.manual}`;
@@ -497,11 +525,7 @@ function InputHealthBadges({ pane }: { pane: PaneMeta }): JSX.Element | null {
 function GuardWarningBadge({ pane }: { pane: PaneMeta }): JSX.Element | null {
   const { t } = useI18n();
   const reason = useWorkbenchStore((s): GuardReason | null => {
-    const workload = pane.workloadId !== null
-      ? s.workloadById.get(pane.workloadId)
-      : pane.sessionId !== null
-        ? s.workloadBySession.get(pane.sessionId)
-        : undefined;
+    const workload = workloadForPane(s.workloads, pane);
     if (!workload || isFinishedWorkload(workload.state)) return null;
     return workload.guard_warning ?? null;
   });
@@ -595,10 +619,10 @@ function AgentBadge({ agent }: { agent: AgentStatus }): JSX.Element {
  * 공유 티커(useNow)로 다시 그리고, 문구는 분 단위 이상에서만 바뀐다. 출력이
  * 한 번도 없었던 세션(배지를 띄울 근거가 없다)은 아무것도 보이지 않는다.
  */
-function LastOutputBadge({ sessionId }: { sessionId: string }): JSX.Element | null {
+function LastOutputBadge({ sessionId, hostId }: { sessionId: string; hostId?: string | null }): JSX.Element | null {
   const { t, language } = useI18n();
   useNow();
-  const at = sessionLastOutputAt(sessionId);
+  const at = sessionLastOutputAt(sessionId, hostId);
   if (at === null) return null;
   const elapsed = Math.max(0, Date.now() - at);
   // 10초 이내는 띄우지 않는다 — 방금 출력한 터미널은 활동 점이 알려 준다.
@@ -792,7 +816,7 @@ function ResumeOverlay(props: {
           {" · "}
         </span>
         <span className="pane-resume-cwd" title={`${t("terminal.resume.cwdLabel")}: ${resume.cwd}`}>
-          {abbreviateHome(resume.cwd, homeDir)}
+          {abbreviateHome(resume.cwd, pane.hostId && pane.hostId !== "local" ? pane.homeDir ?? null : homeDir)}
         </span>
       </p>
       <div className="overlay-actions">

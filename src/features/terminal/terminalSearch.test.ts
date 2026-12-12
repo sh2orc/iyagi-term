@@ -71,6 +71,34 @@ describe("터미널 스크롤백 검색", () => {
     expect(second.clearDecorations).toHaveBeenCalledTimes(1);
   });
 
+  it("잘못된 정규식이나 검색할 수 없는 터미널로 바뀌면 이전 결과 강조를 지운다", () => {
+    const first = fakeAddon(2);
+    const second = fakeAddon(3);
+    const search = createTerminalSearch((terminal) => terminal === "a" ? first : terminal === "b" ? second : null, () => false);
+    search.search("a", "build", "next");
+    expect(search.search("b", "(", "previous", { caseSensitive: false, regex: true }))
+      .toEqual({ found: false, index: null, count: null, invalidPattern: true });
+    expect(first.clearDecorations).toHaveBeenCalledTimes(1);
+    expect(second.findPrevious).not.toHaveBeenCalled();
+    search.clear();
+    expect(first.clearDecorations).toHaveBeenCalledTimes(1);
+
+    search.search("b", "deploy", "next");
+    expect(search.search("missing", "deploy", "next")).toEqual({ found: false, index: null, count: null });
+    expect(second.clearDecorations).toHaveBeenCalledTimes(1);
+    search.clear();
+    expect(second.clearDecorations).toHaveBeenCalledTimes(1);
+  });
+
+  it("같은 터미널의 유효하지 않은 정규식도 남아 있던 강조를 지운다", () => {
+    const addon = fakeAddon(2);
+    const search = createTerminalSearch(() => addon, () => true);
+    search.search("a", "build", "next");
+    search.search("a", "[", "next", { caseSensitive: true, regex: true });
+    expect(addon.clearDecorations).toHaveBeenCalledOnce();
+    expect(addon.findNext).toHaveBeenCalledTimes(1);
+  });
+
   it("강조 배경은 addon이 받는 #RRGGBB이고, 밝은·어두운 테마에서 글자가 읽히는 쪽이다", () => {
     for (const light of [true, false]) {
       const colors = searchDecorations(light);

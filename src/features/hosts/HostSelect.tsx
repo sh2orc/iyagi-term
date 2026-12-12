@@ -1,25 +1,97 @@
-import { useSyncExternalStore } from "react";
+import { useId, useSyncExternalStore } from "react";
 import { useI18n } from "../../i18n";
 import { LOCAL_HOST_ID, type HostClientManager } from "../bridge/hostClients";
+export const AUTO_HOST_ID = "__auto__";
+export const AUTO_ARM64_HOST_ID = "__auto_aarch64__";
+export const AUTO_X64_HOST_ID = "__auto_x86_64__";
+export const AUTO_TWO_CPU_HOST_ID = "__auto_two_cpu__";
+export const AUTO_GPU_HOST_ID = "__auto_gpu_v1__";
+export const AUTO_FOUR_GIB_HOST_ID = "__auto_four_gib__";
+export const AUTO_JOURNAL_GIB_HOST_ID = "__auto_journal_gib__";
+export const AUTO_COMBINED_HOST_ID = "__auto_gpu_cpu_memory_journal_v1__";
+export const AUTO_CUSTOM_HOST_ID = "__auto_custom_resources__";
 
-export function HostSelect({ manager, value, onChange, allowLocal = true }: {
+export function isAutoHostId(id: string): boolean {
+  return id === AUTO_HOST_ID || id === AUTO_ARM64_HOST_ID || id === AUTO_X64_HOST_ID || id === AUTO_TWO_CPU_HOST_ID || id === AUTO_GPU_HOST_ID || id === AUTO_FOUR_GIB_HOST_ID || id === AUTO_JOURNAL_GIB_HOST_ID || id === AUTO_COMBINED_HOST_ID || id === AUTO_CUSTOM_HOST_ID;
+}
+
+export function automaticJournalBytes(id: string): number | undefined {
+  return id === AUTO_JOURNAL_GIB_HOST_ID || id === AUTO_COMBINED_HOST_ID ? 1024 ** 3 : undefined;
+}
+
+export function automaticMemoryBytes(id: string): number | undefined {
+  return id === AUTO_FOUR_GIB_HOST_ID || id === AUTO_COMBINED_HOST_ID ? 4 * 1024 ** 3 : undefined;
+}
+
+export function automaticGpu(id: string): boolean {
+  return id === AUTO_GPU_HOST_ID || id === AUTO_COMBINED_HOST_ID;
+}
+
+export function automaticCpuSlots(id: string): number | undefined {
+  return id === AUTO_TWO_CPU_HOST_ID || id === AUTO_COMBINED_HOST_ID ? 2 : undefined;
+}
+
+export function automaticArchitecture(id: string): "aarch64" | "x86_64" | undefined {
+  if (id === AUTO_ARM64_HOST_ID) return "aarch64";
+  if (id === AUTO_X64_HOST_ID) return "x86_64";
+  return undefined;
+}
+
+export function HostSelect({ manager, value, onChange, allowLocal = true, allowAuto = false, disabled = false, ariaLabel }: {
   manager: HostClientManager;
   value: string;
   onChange(hostId: string): void;
   allowLocal?: boolean;
+  allowAuto?: boolean;
+  disabled?: boolean;
+  ariaLabel?: string;
 }): JSX.Element | null {
   const { t } = useI18n();
   const hosts = useSyncExternalStore((listener) => manager.subscribe(listener), () => manager.hosts(), () => manager.hosts());
+  const detailId = useId();
   if (!allowLocal && hosts.length === 0) return null;
+  const combinedLabel = `${t("hosts.auto")} · CPU × 2 · RAM 4 GiB · GPU × 1 · Journal 1 GiB`;
+  const reservedLabels = [
+    ...(allowLocal ? [t("hosts.local")] : []),
+    ...(allowAuto ? [t("hosts.auto"), t("hosts.customResources"), `${t("hosts.auto")} · ARM64`, `${t("hosts.auto")} · x86-64`, `${t("hosts.auto")} · CPU × 2`, `${t("hosts.auto")} · GPU × 1`, `${t("hosts.auto")} · RAM 4 GiB`, `${t("hosts.auto")} · Journal 1 GiB`, combinedLabel] : []),
+  ];
+  const hostLabel = (host: (typeof hosts)[number]): string => {
+    const sameName = hosts.filter((other) => other.name === host.name);
+    const needsAddress = sameName.length > 1 || reservedLabels.includes(host.name);
+    const sameAddress = sameName.some((other) => other.host_id !== host.host_id && other.direct_addr === host.direct_addr);
+    return needsAddress
+      ? `${host.name} — ${host.direct_addr}${sameAddress ? ` (${host.host_id})` : ""}`
+      : host.name;
+  };
+  const selectedHost = hosts.find((host) => host.host_id === value);
   return (
-    <select
-      className="host-select"
-      aria-label={t("hosts.select")}
-      value={value}
-      onChange={(event) => onChange(event.target.value)}
-    >
-      {allowLocal ? <option value={LOCAL_HOST_ID}>{t("hosts.local")}</option> : null}
-      {hosts.map((host) => <option key={host.host_id} value={host.host_id}>{host.name}</option>)}
-    </select>
+    <span className="host-select-control">
+      <select
+        className="host-select"
+        aria-label={ariaLabel ?? t("hosts.select")}
+        aria-describedby={selectedHost ? detailId : undefined}
+        title={selectedHost ? hostLabel(selectedHost) : value === AUTO_COMBINED_HOST_ID ? combinedLabel : undefined}
+        value={value}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.value)}
+      >
+        {allowLocal ? <option value={LOCAL_HOST_ID}>{t("hosts.local")}</option> : null}
+        {allowAuto ? <option value={AUTO_HOST_ID}>{t("hosts.auto")}</option> : null}
+        {allowAuto ? <option value={AUTO_ARM64_HOST_ID}>{t("hosts.auto")} · ARM64</option> : null}
+        {allowAuto ? <option value={AUTO_X64_HOST_ID}>{t("hosts.auto")} · x86-64</option> : null}
+        {allowAuto ? <option value={AUTO_TWO_CPU_HOST_ID}>{t("hosts.auto")} · CPU × 2</option> : null}
+        {allowAuto ? <option value={AUTO_GPU_HOST_ID}>{t("hosts.auto")} · GPU × 1</option> : null}
+        {allowAuto ? <option value={AUTO_FOUR_GIB_HOST_ID}>{t("hosts.auto")} · RAM 4 GiB</option> : null}
+        {allowAuto ? <option value={AUTO_JOURNAL_GIB_HOST_ID}>{t("hosts.auto")} · Journal 1 GiB</option> : null}
+        {allowAuto ? <option value={AUTO_COMBINED_HOST_ID}>{combinedLabel}</option> : null}
+        {allowAuto ? <option value={AUTO_CUSTOM_HOST_ID}>{t("hosts.customResources")}</option> : null}
+        {hosts.map((host) => <option key={host.host_id} value={host.host_id}>{hostLabel(host)}</option>)}
+      </select>
+      {selectedHost ? (
+        <span id={detailId} className="host-select-detail">
+          {selectedHost.name} · {selectedHost.direct_addr} · {selectedHost.host_id}
+        </span>
+      ) : null}
+    </span>
   );
 }

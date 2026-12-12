@@ -1,4 +1,5 @@
-import { isDeterministicIntegration, taskRunsInPhase } from "../missions/executionKind";
+import { attemptsSpent, isDeterministicIntegration, taskRunsInPhase } from "../missions/executionKind";
+import { LIVE_RUN_STATES } from "../missions/selectors";
 import type { GatewayPolicy } from "../../generated/GatewayPolicy";
 import type { GatewayPolicyParams } from "../../generated/GatewayPolicyParams";
 import type { GatewayStatus } from "../../generated/GatewayStatus";
@@ -31,6 +32,7 @@ import type { ScheduleCreateParams } from "../../generated/ScheduleCreateParams"
 import type { ScheduleCreateResult } from "../../generated/ScheduleCreateResult";
 import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
+import type { SummaryDraftSendParams } from "../../generated/SummaryDraftSendParams";
 import type { HandoffContext, HandoffRule, HandoffRuleAction, HandoffRoutes, ScheduleListPage } from "./client";
 import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
@@ -409,6 +411,37 @@ export class MockDaemonClient implements DaemonClient {
 
   // ---------------------------------------------------------------- snapshot
 
+  async hostInfo() {
+    const wait = this.missionWait();
+    return {
+      host_name: "preview", os: "linux", arch: "mock", home_dir: "/home", daemon_build: "mock", journal_disk_mount: "C:\\",
+      ...(wait ? { mission_wait_v1: wait } : {}),
+    };
+  }
+
+  /**
+   * 데몬 host.info `mission_wait_v1`(02-engine §6)의 축소판: 실행 중인 작업에 ready 할 일이 있고 살아 있는 Run이
+   * 동시 실행 한도를 채웠으면 그 사유. mock은 배정을 흉내 내지 않으므로 한도 미만의 ready는 사유 없이 남는다.
+   */
+  private missionWait(): { reason: QueueReason; active: number; need_bytes: string } | null {
+    let active = 0;
+    let need: string | null = null;
+    for (const state of this.missionStates.values()) {
+      for (const entity of state.entities.values()) {
+        if (entity.kind === "run" && LIVE_RUN_STATES.includes(entity.value.state)) active += 1;
+        if (need === null && entity.kind === "task" && entity.value.state === "ready" && state.mission.state === "running") {
+          // 데몬과 같은 요청 크기: binding의 예약, binding 없는 결정적 실행은 512 MiB.
+          need = this.bindings.get(entity.value.binding_id ?? "")?.resource_policy.reservation_bytes ?? "536870912";
+        }
+      }
+    }
+    return need !== null && active >= this.opts.managedConcurrency ? { reason: "WAIT_CONCURRENCY", active, need_bytes: need } : null;
+  }
+
+  async hostListShells(): Promise<import("../terminal/shellProfiles").DetectedShell[]> {
+    return [{ program: "/bin/bash", kind: "unix", distro: null, isDefault: true }];
+  }
+
   async systemSnapshot(): Promise<Snapshot> {
     if (!this.hostSample) this.hostSample = this.nextHostSample();
     return {
@@ -560,6 +593,13 @@ export class MockDaemonClient implements DaemonClient {
     this.workloads.set(workload.id, workload);
   }
 
+  async workloadCancelQueued(params: CancelParams): Promise<CancelResult> {
+    const workload = this.requireWorkload(params.workload_id);
+    if (workload.state === "CANCELLED") return { state: "CANCELLED" };
+    if (workload.state !== "QUEUED") throw new RpcClientError("INVALID_STATE", "Workload is no longer queued");
+    return this.workloadCancel(params);
+  }
+
   async workloadCancel(params: CancelParams): Promise<CancelResult> {
     const w = this.requireWorkload(params.workload_id);
     w.cancelRequested = true;
@@ -618,7 +658,7 @@ export class MockDaemonClient implements DaemonClient {
     const summary = this.workloadSummary(w);
     this.emit({ kind: "workload.changed", payload: summary });
     this.scheduleFlush();
-    return { workload: summary };
+    return { workload_id: w.id, policy: w.request.policy };
   }
 
   async workloadProcesses(_params: ProcessesParams): Promise<ProcessesResult> {
@@ -641,11 +681,16 @@ export class MockDaemonClient implements DaemonClient {
       session.views.set(oldWriter, { viewId: oldWriter, access: "reader" });
     }
     session.views.set(params.view_id, { viewId: params.view_id, access });
+    // 데몬처럼: 쥐고 있던 view가 reader로 다시 붙으면 입력 권한을 내려놓는다.
+    const released = access === "reader" && oldWriter === params.view_id;
     if (access === "writer") session.writerViewId = params.view_id;
+    else if (released) session.writerViewId = null;
     // attach마다 새 epoch; replay record에도 현재 epoch가 붙는다(02 §4).
     session.epoch = this.opts.uuid();
     if (access === "writer" && oldWriter && oldWriter !== params.view_id) {
       this.emit({ kind: "session.owner_changed", payload: { session_id: session.id, epoch: session.epoch, owner_view_id: params.view_id } });
+    } else if (released) {
+      this.emit({ kind: "session.owner_changed", payload: { session_id: session.id, epoch: session.epoch, owner_view_id: null } });
     }
     // 스냅샷 복원(resume_from_seq): 저널 범위(1..=len+1) 안이면 그 seq부터 재생한다.
     const resume = params.resume_from_seq != null ? Number(params.resume_from_seq) : NaN;
@@ -692,6 +737,34 @@ export class MockDaemonClient implements DaemonClient {
     this.appendRecord(session, { kind: "output", bytes });
     this.scheduleFlush();
     return { input_id: params.input_id, accepted_bytes: bytes.length };
+  }
+
+  /**
+   * 데몬의 summary.draft_send와 같은 규칙: 초안이 기준으로 삼은 화면
+   * (expected_output_seq) 뒤에 출력이 생겼으면 아무것도 쓰지 않고 거절한다.
+   */
+  async summaryDraftSend(params: SummaryDraftSendParams): Promise<InputResult> {
+    const session = this.requireSession(params.session_id);
+    if (params.epoch !== session.epoch) throw new RpcClientError("STALE_EPOCH", "이전 epoch의 입력은 거절됩니다.");
+    const expected = Number(params.expected_output_seq);
+    if (!Number.isSafeInteger(expected) || expected < 0 || expected > session.records.length) {
+      throw new RpcClientError("INVALID_ARGUMENT", "expected_output_seq is ahead of the session journal");
+    }
+    let lastOutput = 0;
+    for (let index = session.records.length - 1; index >= 0 && lastOutput === 0; index--) {
+      if (session.records[index].kind === "output") lastOutput = session.records[index].seq;
+    }
+    if (lastOutput > expected) {
+      throw new RpcClientError("INVALID_STATE", "the screen changed after the draft was reviewed; nothing was written", false, { reason_code: "OUTPUT_CHANGED" });
+    }
+    const view = session.views.get(this.writerViewOf(session) ?? "");
+    if (!view || view.access !== "writer") {
+      throw new RpcClientError("NOT_INPUT_OWNER", "읽기 전용 view는 입력을 보낼 수 없습니다.");
+    }
+    const bytes = base64ToBytes(params.data_b64);
+    this.appendRecord(session, { kind: "output", bytes });
+    this.scheduleFlush();
+    return { input_id: params.input_id, accepted_bytes: bytes.length, queued: false };
   }
 
   async sessionResize(params: ResizeParams): Promise<ResizeResult> {
@@ -1294,6 +1367,7 @@ export class MockDaemonClient implements DaemonClient {
     if (!rule) throw new RpcClientError("INVALID_ARGUMENT", "automation rule not found");
     if (params.action === "fire_now") return this.automationFireNow(rule, params);
     if (params.action === "regenerate") return this.automationRegenerateDraft(rule, params);
+    if (params.action === "retry_target") return this.automationRetryTarget(rule, params);
     if (params.spec) {
       this.checkAutomationTargets(params.spec);
       this.checkAutomationWriter(params.spec);
@@ -1332,6 +1406,24 @@ export class MockDaemonClient implements DaemonClient {
     rule.updated_at_ms = this.opts.monotonicNow();
     rule.targets = this.automationTargets(rule);
     this.automationChanged(rule, "updated");
+    return structuredClone(rule);
+  }
+
+  private automationRetryTarget(rule: AutomationRule, params: AutomationUpdateParams): AutomationRule {
+    if (params.spec || !params.session_id) throw new RpcClientError("INVALID_ARGUMENT", "retry_target requires one session and no edit");
+    if (rule.status !== "active" || !rule.spec.writer) throw new RpcClientError("INVALID_STATE", "only a running AI rule can retry");
+    rule.targets = this.automationTargets(rule);
+    const target = rule.targets.find((candidate) => candidate.session_id === params.session_id);
+    const connectionFailure = target?.phase === "paused" && ["ai-auth", "ai-rejected", "ai-quota"].includes(target.reason_code ?? "");
+    const transientFailure = target && target.phase !== "paused" && target.phase !== "done" &&
+      ["ai-error", "ai-rate-limited", "ai-not-configured", "cli-not-reading", "input-blocked", "write-failed"]
+        .includes(target.reason_code ?? "");
+    if (!target || target.in_flight || (!connectionFailure && !transientFailure)) {
+      throw new RpcClientError("INVALID_STATE", "target is no longer waiting to retry");
+    }
+    target.phase = "watching";
+    target.in_flight = true;
+    target.reason_code = "ai-writing";
     return structuredClone(rule);
   }
 
@@ -1873,7 +1965,8 @@ export class MockDaemonClient implements DaemonClient {
             throw new RpcClientError("STALE_DECISION", "Integration has no current termination evidence");
           }
           if (params.option_id === "retry_reconciled_task") {
-            if (task.value.attempt_count >= state.mission.policy.max_attempts_per_task) throw new RpcClientError("POLICY_DENIED", "Attempt budget exhausted");
+            const runs = [...state.entities.values()].flatMap(e => e.kind === "run" ? [e.value] : []);
+            if (attemptsSpent(task.value, runs) >= state.mission.policy.max_attempts_per_task) throw new RpcClientError("POLICY_DENIED", "Attempt budget exhausted");
             state.entities.set(task.value.id, { kind: "task", value: { ...task.value, state: "ready", blocked_code: null, workspace_id: null,
               contract: { ...task.value.contract, objective_ref: task.value.integration.plan_ref },
               integration: { ...task.value.integration, step: "automatic" } } });
@@ -2780,6 +2873,7 @@ export class MockDaemonClient implements DaemonClient {
         reason: null,
       },
       logical_cpu_count: 12,
+      disk_sample_age_ms: 0,
       disks: [
         {
           mount: "C:\\",

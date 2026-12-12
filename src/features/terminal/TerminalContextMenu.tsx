@@ -66,6 +66,7 @@ export function TerminalContextMenu(props: {
     resumeCommand: paneResumeCommand(pane),
     backgroundColor: pane.backgroundColor ?? null,
   };
+  const missionEntry = missionEntryState(missionProtocol);
   const entries = buildPaneMenu({
     platform: currentPlatform(),
     overrides,
@@ -74,7 +75,9 @@ export function TerminalContextMenu(props: {
     link: values.link,
     cwd: values.cwd,
     project: pane.project ?? null,
-    missionEntry: missionEntryState(missionProtocol),
+    // Mission creation runs locally; a remote cwd can still be copied, but
+    // must not expose an action that has no usable local repository.
+    missionEntry: { ...missionEntry, hidden: missionEntry.hidden || !values.repository },
     broadcast,
     canSplit,
     canDetach,

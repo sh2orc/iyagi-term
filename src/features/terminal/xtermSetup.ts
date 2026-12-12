@@ -31,7 +31,7 @@ import { lineHeightForFont, resolveDefaultFontFamily } from "./defaultFont";
 import { WebKitImeCore, detectImeEngine, normalizeImeText, type ImeAction, type ImeEngine } from "./imeBridge";
 import { currentPlatform, type Platform } from "./shortcuts";
 import { defaultImeToggle, isImeToggleChord, type ImeToggle } from "./imeToggle";
-import { findUrls, openExternal } from "../security/linkOpener";
+import { findUrls, openExternal, sanitizeUrl } from "../security/linkOpener";
 import { setHoveredLink } from "./linkHover";
 import { base64ToBytes } from "../daemon/base64";
 import { usePreferences } from "../../store/preferences";
@@ -201,9 +201,9 @@ export function createDefaultTerminalFactory(options: TerminalFactoryOptions = {
       activate: (_event, text) => {
         if (/^https?:\/\//i.test(text)) void openExternal(text);
       },
-      // 오른쪽 클릭 메뉴의 링크 항목 근거 — 여는 정책과 같게 http/https만.
-      hover: (_event, text) => setHoveredLink(term, /^https?:\/\//i.test(text) ? text : null),
-      leave: () => setHoveredLink(term, null),
+      // 오른쪽 클릭 메뉴의 링크 항목과 주소 툴팁의 근거 — 여는 정책과 같게 http/https만.
+      hover: (_event, text) => showHoveredLink(term, /^https?:\/\//i.test(text) ? text : null),
+      leave: () => showHoveredLink(term, null),
     };
     const search = new SearchAddon();
     term.loadAddon(search);
@@ -840,6 +840,21 @@ export const browserResizeObserverFactory: NonNullable<RegistryDeps["createResiz
     ? new ResizeObserver(() => callback())
     : { observe: () => undefined, unobserve: () => undefined, disconnect: () => undefined };
 
+/**
+ * 마우스 아래 링크를 기억하고(오른쪽 클릭 메뉴의 근거) 실제로 열릴 주소를 툴팁으로 보인다. OSC 8 링크는 보이는 글
+ * ("PR #12")과 주소가 달라도 누르면 바로 열리므로 누르기 전에 갈 곳을 볼 수 있어야 한다. 툴팁은 여는 쪽(openExternal)과
+ * 같은 정규화 결과라, 국제화 도메인은 punycode로·한글 경로는 퍼센트 인코딩으로 보인다.
+ */
+export function showHoveredLink(
+  term: { element?: Pick<HTMLElement, "setAttribute" | "removeAttribute"> },
+  url: string | null,
+): void {
+  setHoveredLink(term, url);
+  const target = url === null ? null : sanitizeUrl(url);
+  if (target) term.element?.setAttribute("title", target);
+  else term.element?.removeAttribute("title");
+}
+
 /** 줄바꿈으로 이어 붙여 보는 화면 줄의 상한(앞뒤 각각). */
 const MAX_WRAPPED_ROWS = 64;
 
@@ -894,11 +909,11 @@ function makeUrlLinkProvider(term: ITerminal): ILinkProvider {
           hover: (_event: unknown, text: string) => {
             term.element?.style.setProperty("cursor", "pointer");
             // 오른쪽 클릭 메뉴가 "링크 열기·링크 주소 복사"를 보일 근거.
-            setHoveredLink(term, text);
+            showHoveredLink(term, text);
           },
           leave: () => {
             term.element?.style.removeProperty("cursor");
-            setHoveredLink(term, null);
+            showHoveredLink(term, null);
           },
         }));
         callback(links);

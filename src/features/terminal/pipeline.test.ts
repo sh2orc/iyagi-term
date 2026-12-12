@@ -86,6 +86,150 @@ it("종료 후 늦게 도착한 출력은 화면에 적용하되 활동 표시�
   pipeline.dispose();
 });
 
+it("read-only recovery rejects input until control is explicitly restored", async () => {
+  const send = vi.fn(async () => ({ input_id: "i", accepted_bytes: 1 }));
+  const pipeline = new SessionPipeline({
+    client: { ...fakeClient("e1"), sessionInput: send },
+    sessionId: "s1", viewId: "v1", terminal: fakeTerminal(), uuid: () => "u",
+  });
+  pipeline.setReadOnly(true);
+  await pipeline.attach(false, null, { access: "reader" });
+  expect(pipeline.sendInput("a")).toBe(false);
+  expect(await pipeline.sendLargeInput("paste")).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+  pipeline.setReadOnly(false);
+  expect(await pipeline.sendLargeInput("x")).toBe(true);
+  expect(send).toHaveBeenCalledTimes(1);
+  pipeline.dispose();
+});
+
+it("ignores a late replay request but retains a new epoch request arriving before its attach reply", async () => {
+  let finish!: (reply: AttachResult) => void;
+  let calls = 0;
+  const client = {
+    ...fakeClient("old"),
+    sessionAttach: () => ++calls === 1 ? Promise.resolve(attachResult("old", 1, 0))
+      : new Promise<AttachResult>((resolve) => { finish = resolve; }),
+  };
+  const pipeline = new SessionPipeline({ client, sessionId: "s1", viewId: "v1", terminal: fakeTerminal(), uuid: () => "u" });
+  try {
+    await pipeline.attach();
+    const attach = pipeline.attach(true);
+    const old = vi.fn();
+    const current = vi.fn();
+    pipeline.whenReplayRequired("old", old);
+    pipeline.whenReplayRequired("new", current);
+    expect(old).not.toHaveBeenCalled();
+    expect(current).not.toHaveBeenCalled();
+    finish(attachResult("new", 1, 0));
+    await attach;
+    await Promise.resolve();
+    expect(old).not.toHaveBeenCalled();
+    expect(current).toHaveBeenCalledOnce();
+    pipeline.whenReplayRequired("old", old);
+    expect(old).not.toHaveBeenCalled();
+  } finally {
+    pipeline.dispose();
+  }
+});
+
+it("rejects a new attach after disposal even while the old attach is pending", async () => {
+  let reply!: (result: AttachResult) => void;
+  const sessionAttach = vi.fn(() => new Promise<AttachResult>((resolve) => { reply = resolve; }));
+  const onModeChange = vi.fn();
+  const pipeline = new SessionPipeline({
+    client: { ...fakeClient("old"), sessionAttach },
+    sessionId: "s1", viewId: "v1", terminal: fakeTerminal(), uuid: () => "u",
+  }, { onModeChange });
+  const pending = pipeline.attach();
+  pipeline.dispose();
+
+  await expect(pipeline.attach()).rejects.toThrow("pipeline disposed");
+  expect(sessionAttach).toHaveBeenCalledTimes(1);
+
+  const replacement = new SessionPipeline({
+    client: fakeClient("new"), sessionId: "s1", viewId: "v1", terminal: fakeTerminal(), uuid: () => "u",
+  });
+  try {
+    await replacement.attach();
+    reply(attachResult("old", 1, 0));
+    await pending;
+    expect(onModeChange).not.toHaveBeenCalled();
+    expect(replacement.currentEpoch).toBe("new");
+    expect(replacement.currentMode).toBe("live");
+  } finally {
+    replacement.dispose();
+  }
+});
+
+it("waits for submitted draft acceptance and reports discarded input", async () => {
+  let finish!: (result: { input_id: string; accepted_bytes: number }) => void;
+  const send = vi.fn(() => new Promise<{ input_id: string; accepted_bytes: number }>((resolve) => { finish = resolve; }));
+  const pipeline = new SessionPipeline({
+    client: { ...fakeClient("e1"), sessionInput: send },
+    sessionId: "s1", viewId: "v1", terminal: fakeTerminal(), uuid: () => "u",
+  });
+  await pipeline.attach();
+  let settled = false;
+  const pending = pipeline.sendLargeInput("draft\r", { waitForAcceptance: true }).then((result) => { settled = true; return result; });
+  await Promise.resolve();
+  expect(settled).toBe(false);
+  finish({ input_id: "u", accepted_bytes: 6 });
+  expect(await pending).toBe(true);
+  const interrupted = pipeline.sendLargeInput("other\r", { waitForAcceptance: true });
+  pipeline.setReadOnly(true);
+  finish({ input_id: "u", accepted_bytes: 6 });
+  expect(await interrupted).toBe(false);
+  pipeline.dispose();
+});
+
+it("rechecks a reviewed draft after earlier queued input finishes", async () => {
+  let finish!: (result: { input_id: string; accepted_bytes: number }) => void;
+  const send = vi.fn(() => new Promise<{ input_id: string; accepted_bytes: number }>((resolve) => { finish = resolve; }));
+  const pipeline = new SessionPipeline({
+    client: { ...fakeClient("e1"), sessionInput: send },
+    sessionId: "s1", viewId: "v1", terminal: fakeTerminal(), uuid: () => "u",
+  });
+  await pipeline.attach();
+  pipeline.sendInput("first");
+  let fresh = true;
+  const pending = pipeline.sendLargeInput("draft\r", { waitForAcceptance: true, beforeEnqueue: () => fresh });
+  fresh = false;
+  finish({ input_id: "u", accepted_bytes: 5 });
+  expect(await pending).toBe(false);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(await pipeline.sendLargeInput("a".repeat(4097), { beforeEnqueue: () => true })).toBe(false);
+  expect(send).toHaveBeenCalledTimes(1);
+  pipeline.dispose();
+});
+
+it("discards queued input when ownership is lost while a send is in flight", async () => {
+  let finishFirst: (() => void) | undefined;
+  const sent: string[] = [];
+  const send: PipelineClient["sessionInput"] = async (params) => {
+    sent.push(params.data_b64);
+    if (sent.length === 1) await new Promise<void>((resolve) => { finishFirst = resolve; });
+    return { input_id: params.input_id, accepted_bytes: 1 };
+  };
+  const ownershipLost = vi.fn();
+  const pipeline = new SessionPipeline({
+    client: { ...fakeClient("e1"), sessionInput: send },
+    sessionId: "s1", viewId: "v1", terminal: fakeTerminal(), uuid: () => "u",
+  }, { onInputOwnershipLost: ownershipLost });
+  await pipeline.attach();
+  expect(pipeline.sendInput("first")).toBe(true);
+  expect(pipeline.sendInput("queued")).toBe(true);
+  pipeline.setReadOnly(true);
+  finishFirst?.();
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  expect(sent).toHaveLength(1);
+  expect(ownershipLost).toHaveBeenCalledTimes(1);
+  pipeline.setReadOnly(false);
+  expect(await pipeline.sendLargeInput("after control")).toBe(true);
+  expect(sent).toHaveLength(2);
+  pipeline.dispose();
+});
+
 describe("SessionPipeline attach RPC 상한", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());

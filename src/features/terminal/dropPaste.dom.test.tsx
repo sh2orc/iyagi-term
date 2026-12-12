@@ -78,6 +78,29 @@ describe("leafIdAtPoint", () => {
     const empty = { elementFromPoint: () => null } as unknown as Document;
     expect(leafIdAtPoint(10, 10, empty)).toBeNull();
   });
+
+  it("accepts a pane header title as the target without capturing header controls", () => {
+    const pane = document.createElement("section");
+    pane.className = "terminal-pane";
+    pane.dataset.leafId = "leaf-8";
+    pane.tabIndex = 0;
+    const header = document.createElement("header");
+    header.className = "pane-header";
+    const title = document.createElement("span");
+    const button = document.createElement("button");
+    const icon = document.createElement("span");
+    const editable = document.createElement("input");
+    button.appendChild(icon);
+    header.append(title, button, editable);
+    pane.appendChild(header);
+    document.body.appendChild(pane);
+    const doc = (target: Element) => ({ elementFromPoint: () => target }) as unknown as Document;
+
+    expect(leafIdAtPoint(10, 10, doc(title))).toBe("leaf-8");
+    expect(leafIdAtPoint(10, 10, doc(icon))).toBeNull();
+    expect(leafIdAtPoint(10, 10, doc(editable))).toBeNull();
+    pane.remove();
+  });
 });
 
 describe("markDropTarget", () => {

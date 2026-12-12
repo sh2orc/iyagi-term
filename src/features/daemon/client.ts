@@ -1,5 +1,6 @@
 import type { RepositoryInspectParams } from "../../generated/RepositoryInspectParams";
 import type { RepositoryInspectResult } from "../../generated/RepositoryInspectResult";
+import type { DetectedShell } from "../terminal/shellProfiles";
 /**
  * Typed, mockable daemon client surface (01-contracts.md §4).
  *
@@ -127,6 +128,7 @@ import type { SummaryRecord } from "../../generated/SummaryRecord";
 import type { SummaryConfig } from "../../generated/SummaryConfig";
 import type { SummaryListParams } from "../../generated/SummaryListParams";
 import type { SummaryListResult } from "../../generated/SummaryListResult";
+import type { SummaryDraftSendParams } from "../../generated/SummaryDraftSendParams";
 
 /**
  * Structured error details (01-contracts §7). Every field is optional:
@@ -294,6 +296,8 @@ export interface LaunchOutcome {
   state: WorkloadState;
   effective_policy: LaunchPolicy;
   missing_capabilities: string[];
+  gpu_device_id?: string | null;
+  disk_reservation?: { mount: string; bytes: string } | null;
 }
 
 export interface CancelParams {
@@ -322,7 +326,8 @@ export interface UpdatePolicyParams {
 }
 
 export interface UpdatePolicyResult {
-  workload: WorkloadSummary;
+  workload_id: WorkloadId;
+  policy: LaunchPolicy;
 }
 
 export interface ProcessSummary {
@@ -441,8 +446,16 @@ export interface HostInfo {
   host_name: string;
   os: string;
   arch: string;
-  home_dir: string;
+  home_dir: string | null;
   daemon_build: string;
+  /** Mount containing daemon journals; absent on older daemons, null when unknown. */
+  journal_disk_mount?: string | null;
+  gpu_placement_v1?: { total: number; available: number };
+  journal_disk_placement_v1?: { mount: string; available_bytes: string };
+  /** Ledger commitments, including reservations held by surviving descendants. */
+  /** `active`/`concurrency`: the daemon's managed_concurrency check (newer daemons). */
+  /** `cpu_slot_capacity`: its CPU slot limit, from the CPUs it may use (newer daemons). */
+  reservation_placement_v1?: { reservation_bytes: string; cpu_slots: number; active?: number; concurrency?: number; cpu_slot_capacity?: number };
 }
 
 export interface DaemonClient {
@@ -474,6 +487,8 @@ export interface DaemonClient {
   remoteDevices?(): Promise<RemoteDevice[]>;
   remoteRevoke?(deviceId: string): Promise<boolean>;
   hostInfo?(): Promise<HostInfo>;
+  hostListShells?(): Promise<DetectedShell[]>;
+  hostLocateProgram?(name: string): Promise<string | null>;
   hostGitBranch?(cwd: string): Promise<{ name: string; detached: boolean; top_level?: string | null } | null>;
   hostUploadBegin?(name: string, size: number): Promise<string>;
   hostUploadChunk?(uploadId: string, seq: number, dataB64: string): Promise<void>;
@@ -492,7 +507,14 @@ export interface DaemonClient {
 
   systemSnapshot(): Promise<Snapshot>;
   workloadLaunch(request: LaunchRequest): Promise<LaunchOutcome>;
+  /** `placementGeneration`: the `transportStatus().generation` an automatic
+   * placement was decided on; the launch then runs only on that connection. */
+  workloadLaunchReservedShell?(request: LaunchRequest, placementGeneration?: number): Promise<LaunchOutcome>;
+  workloadLaunchReservedShellArch?(request: LaunchRequest, architecture: "aarch64" | "x86_64", placementGeneration?: number): Promise<LaunchOutcome>;
+  workloadLaunchReservedShellGpu?(request: LaunchRequest, architecture?: "aarch64" | "x86_64", placementGeneration?: number): Promise<LaunchOutcome>;
+  workloadLaunchReservedShellResources?(request: LaunchRequest, diskBytes: number, gpu: boolean, architecture?: "aarch64" | "x86_64", placementGeneration?: number): Promise<LaunchOutcome>;
   workloadCancel(params: CancelParams): Promise<CancelResult>;
+  workloadCancelQueued?(params: CancelParams): Promise<CancelResult>;
   workloadReprioritize(params: ReprioritizeParams): Promise<ReprioritizeResult>;
   workloadUpdatePolicy(params: UpdatePolicyParams): Promise<UpdatePolicyResult>;
   workloadProcesses(params: ProcessesParams): Promise<ProcessesResult>;
@@ -605,6 +627,12 @@ export interface DaemonClient {
   summaryList?(params?: SummaryListParams): Promise<SummaryListResult>;
   summarySet?(sessionId: string, enabled: boolean): Promise<SummaryRecord>;
   summaryRunNow?(sessionId: string): Promise<SummaryRecord>;
+  /**
+   * A person's reviewed draft, written only while the terminal shows nothing
+   * newer than `expected_output_seq`. Every error except INPUT_OUTCOME_UNKNOWN
+   * (or a lost connection) means nothing was written; never retry it blindly.
+   */
+  summaryDraftSend?(params: SummaryDraftSendParams): Promise<InputResult>;
   summaryConfigGet?(): Promise<SummaryConfig>;
   summaryConfigSet?(config: SummaryConfig): Promise<SummaryConfig>;
 
@@ -680,6 +708,7 @@ export interface DaemonClient {
 export interface PipelineClient {
   sessionAttach(params: AttachParams): Promise<AttachResult>;
   sessionInput(params: InputParams): Promise<InputResult>;
+  summaryDraftSend?(params: SummaryDraftSendParams): Promise<InputResult>;
   sessionResize(params: ResizeParams): Promise<ResizeResult>;
   sessionAck(ack: SessionAck): void;
 }

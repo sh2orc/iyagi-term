@@ -33,9 +33,11 @@ export function publishTransportStatus(observation: TransportObservation): void 
 
 /** 관찰을 구독한다 — 해제 함수를 돌려준다. */
 export function subscribeTransportStatus(listener: Listener): () => void {
-  listeners.add(listener);
+  // Each caller owns its subscription, even when callbacks are shared.
+  const subscription: Listener = (observation) => listener(observation);
+  listeners.add(subscription);
   return () => {
-    listeners.delete(listener);
+    listeners.delete(subscription);
   };
 }
 

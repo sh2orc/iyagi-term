@@ -55,10 +55,14 @@ export function layoutRoster(
     if (pane.workloadId) attachedWorkloads.add(pane.workloadId);
   }
 
+  const names = state.tabs.flatMap((tab) => (tab.kind === "terminal" ? [{ id: tab.id, name: layoutTabName(state.tabs, tab.id) }] : []));
   const placed: RosterPlaced[] = [];
   for (const tab of state.tabs) {
     if (tab.kind !== "terminal") continue;
-    const tabTitle = layoutTabName(state.tabs, tab.id);
+    // 같은 이름의 그룹이 여럿이면 칩만으로는 어느 그룹인지 모른다 — 탭 이동 대화상자처럼 그룹 순서대로 #번호를 붙인다.
+    const name = layoutTabName(state.tabs, tab.id);
+    const same = names.filter((entry) => entry.name === name);
+    const tabTitle = same.length > 1 ? `${name} #${same.findIndex((entry) => entry.id === tab.id) + 1}` : name;
     for (const leaf of listLeaves(tab.root)) {
       const pane = state.panes[leaf.id];
       if (!pane) continue;

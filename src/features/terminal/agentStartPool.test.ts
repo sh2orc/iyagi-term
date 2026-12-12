@@ -107,6 +107,23 @@ describe("AgentStartPool", () => {
     h.pool.dispose();
   });
 
+  it("시계가 뒤로 바뀌어도 다음 시작은 간격 한 번만 기다린다", async () => {
+    const h = harness();
+    const wall = Date.UTC(2026, 11, 11, 10, 0);
+    vi.setSystemTime(wall);
+    const jobs = ["a", "b"].map(job);
+    h.pool.enqueue(jobs[0]);
+    await vi.advanceTimersByTimeAsync(START_MIN_SPACING_MS);
+    // 시계가 한 시간 뒤로 바뀌었다(수동 조정·시간 동기화).
+    vi.setSystemTime(wall - 3_600_000);
+    h.pool.enqueue(jobs[1]);
+    await vi.advanceTimersByTimeAsync(START_MIN_SPACING_MS);
+    // 예전에는 시계가 따라잡을 때까지(한 시간) "차례 대기"였다.
+    expect(started(jobs)).toEqual(["a", "b"]);
+    expect(h.waits.get("b") ?? null).toBeNull();
+    h.pool.dispose();
+  });
+
   it("기동 확인이 없어도 시작 뒤 12초면 슬롯을 놓는다", async () => {
     const h = harness({ memory: "WARNING", cpu: "NORMAL" });
     const jobs = ["a", "b"].map(job);

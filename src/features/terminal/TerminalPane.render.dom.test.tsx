@@ -9,7 +9,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ControllerContext } from "../../app/controllerContext";
-import { t } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import type { SessionController } from "./sessionController";
 import { makeLeaf } from "./splitTree";
@@ -76,6 +76,30 @@ const shownTitle = (): string | null | undefined => host!.querySelector(".pane-t
 const setTitle = (title: string): void => {
   act(() => { useWorkbenchStore.getState().paneTerminalTitle("a", title); });
 };
+
+it("여러 창의 닫기 버튼이 각 제목을 현재 언어로 알리고 제목 변경을 반영한다", () => {
+  const previousLanguage = useI18nStore.getState().language;
+  try {
+    act(() => {
+      useI18nStore.setState({ language: "ko" });
+      useWorkbenchStore.setState({ panes: {
+        a: pane("build"),
+        b: { ...pane("tests"), leafId: "b", viewId: "view-b", sessionId: "sess-b", workloadId: "wl-b" },
+      } });
+      root!.render(<ControllerContext.Provider value={{} as SessionController}>
+        <TerminalPane leafId="a" /><TerminalPane leafId="b" />
+      </ControllerContext.Provider>);
+    });
+    const labels = () => [...host!.querySelectorAll(".pane-close")].map((button) => button.getAttribute("aria-label"));
+    expect(labels()).toEqual(["터미널 창 build 닫기", "터미널 창 tests 닫기"]);
+    act(() => { useWorkbenchStore.getState().paneTitle("a", "logs", null); });
+    expect(labels()).toEqual(["터미널 창 logs 닫기", "터미널 창 tests 닫기"]);
+    act(() => { useI18nStore.setState({ language: "en" }); });
+    expect(labels()).toEqual(["Close terminal pane logs", "Close terminal pane tests"]);
+  } finally {
+    act(() => { useI18nStore.setState({ language: previousLanguage }); });
+  }
+});
 
 it("스피너 프레임만 바뀌면 제목 글자만 바뀌고 머리글은 다시 그리지 않는다 — 반원·목록에 없는 글리프 모두", () => {
   const renders = probe.renders;

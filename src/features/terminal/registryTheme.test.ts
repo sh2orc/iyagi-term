@@ -84,6 +84,50 @@ describe("withBackground — (기본 테마, 색)별 같은 참조", () => {
 });
 
 describe("TerminalRegistry — 같은 테마면 options.theme에 대입하지 않는다", () => {
+  it("does not reapply unchanged pane colors when more panes exist than cached tints", () => {
+    const terminals: ReturnType<typeof countingTerminal>[] = [];
+    const registry = new TerminalRegistry({
+      createTerminal: () => {
+        const current = countingTerminal(BASE);
+        terminals.push(current);
+        return current.terminal;
+      },
+      createDom: makeDom,
+    });
+    try {
+      registry.applyGlobalPreferences({ theme: BASE });
+      const colors = Array.from({ length: 33 }, (_, i) => `#${(i + 1).toString(16).padStart(6, "0")}`);
+      colors.forEach((color, i) => {
+        registry.acquire(`pane-${i}`);
+        registry.setBackgroundOverride(`pane-${i}`, color);
+      });
+      expect(terminals.every((terminal) => terminal.assignments.length === 1)).toBe(true);
+      const firstAppliedTheme = terminals[0].terminal.options?.theme;
+      // 33 distinct colors evict the first from the 32-entry cache, while
+      // the pane still owns its original theme object.
+      expect(withBackground(BASE, colors[0])).not.toBe(firstAppliedTheme);
+
+      registry.applyGlobalPreferences({ theme: BASE, scrollback: 5000 });
+      expect(terminals.map((terminal) => terminal.assignments.length)).toEqual(colors.map(() => 1));
+      expect(terminals[0].terminal.options?.theme).toBe(firstAppliedTheme);
+      colors.forEach((color, i) => registry.setBackgroundOverride(`pane-${i}`, color));
+      expect(terminals.map((terminal) => terminal.assignments.length)).toEqual(colors.map(() => 1));
+      expect(terminals[0].terminal.options?.theme).toBe(firstAppliedTheme);
+
+      const nextBase = { ...BASE, foreground: "#eeeeee" };
+      registry.applyGlobalPreferences({ theme: nextBase });
+      terminals.forEach(({ terminal, assignments }, i) => {
+        expect(assignments).toHaveLength(2);
+        expect(terminal.options?.theme).toMatchObject({ foreground: "#eeeeee", background: colors[i] });
+      });
+      registry.setBackgroundOverride("pane-0", null);
+      expect(terminals[0].terminal.options?.theme).toBe(nextBase);
+      expect(terminals[1].assignments).toHaveLength(2);
+    } finally {
+      registry.disposeAll();
+    }
+  });
+
   it("같은 색의 배경 덮어쓰기를 반복해도 한 번만 대입하고, null은 기본 테마로 되돌린다", () => {
     const { terminal, assignments } = countingTerminal();
     const registry = new TerminalRegistry({ createTerminal: () => terminal, createDom: makeDom });

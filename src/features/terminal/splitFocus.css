@@ -11,3 +11,9 @@
 .split .terminal-pane:not(.focused) > .pane-header {
   color: var(--fg-muted);
 }
+
+/* ⋯는 늘 보여야 하는 단추라 평소 0.45로만 흐린데(workbench.css), 위의 흐린 글자색이 겹쳐 대비가 다크 2.3·라이트 2.0으로
+   3:1에 못 미쳤다. 쉬는 동안만 0.7로 올린다(다크 3.5·라이트 3.3) — 머리 hover·초점 때의 0.8은 그대로다. */
+.split .terminal-pane:not(.focused) > .pane-header:not(:hover):not(:focus-within) .pane-menu {
+  opacity: 0.7;
+}

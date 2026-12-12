@@ -112,6 +112,13 @@ export function minSize(node: SplitNode): Size {
  * Message per 04-ui.md §2-2: `분할할 공간이 부족합니다`, 아무 것도 생성하지 않는다.
  */
 export function canSplit(parent: Size, axis: SplitAxis): CanSplitResult {
+  // A non-finite measurement cannot establish that either pane will fit.
+  if (!Number.isFinite(parent.width)) {
+    return { ok: false, reason: "width", message: SPLIT_NO_SPACE_MESSAGE };
+  }
+  if (!Number.isFinite(parent.height)) {
+    return { ok: false, reason: "height", message: SPLIT_NO_SPACE_MESSAGE };
+  }
   if (axis === "row") {
     if (parent.width < LEAF_MIN_WIDTH_PX * 2 + DIVIDER_PX) {
       return { ok: false, reason: "width", message: SPLIT_NO_SPACE_MESSAGE };
@@ -480,7 +487,18 @@ export function dockLeaf(
   if (leafId === targetLeafId || !findLeaf(root, targetLeafId)) return null;
   const detached = detachLeaf(root, leafId);
   if (!detached.leaf || !detached.root) return null;
-  const next = insertBeside(balanceAllAxisGroups(detached.root), targetLeafId, detached.leaf, edge, splitId);
+  // Only axis groups whose member count changed need rebalancing. Other
+  // subtrees and perpendicular ancestors may contain user-adjusted sizes.
+  let remaining = detached.root;
+  for (const ancestor of pathTo(root, leafId) ?? []) {
+    if (ancestor.kind !== "split") continue;
+    const after = findSplit(detached.root, ancestor.id);
+    if (after?.kind === "split" &&
+        axisGroupMembers(ancestor, ancestor.axis).length !== axisGroupMembers(after, after.axis).length) {
+      remaining = balanceAxisGroup(remaining, ancestor.id);
+    }
+  }
+  const next = insertBeside(remaining, targetLeafId, detached.leaf, edge, splitId);
   if (!next) return null;
   return layoutShape(next) === layoutShape(root) ? root : next;
 }

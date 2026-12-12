@@ -8,8 +8,8 @@
 
 import type { AgentStatus } from "../../generated/AgentStatus";
 
-/** `claude-<family>-<major>[-<minor>][-YYYYMMDD][[1m]]` 형태의 모델 id. */
-const CLAUDE_MODEL_ID = /^claude-([a-z]+)-(\d{1,2}(?:-\d{1,2})*)(?:-\d{8})?(\[1m\])?$/i;
+/** `claude-<family>-<version>[-YYYYMMDD][[1m]]` — 버전은 하이픈·점 구분을 모두 받는다. */
+const CLAUDE_MODEL_ID = /^claude-([a-z]+)-(\d{1,2}(?:[.-]\d{1,2})*)(?:-\d{8})?(\[1m\])?$/i;
 
 /**
  * 좁은 헤더에 맞게 다듬는다: "Opus 5 (1M context)" → "Opus 5 (1M)",

@@ -16,10 +16,12 @@ import { createDaemonClient, RealDaemonClient } from "./realClient";
 import { MockDaemonClient } from "../daemon/mockClient";
 import { RpcClientError } from "../daemon/client";
 import { GraphCollector } from "../monitor/graphRing";
+import type { LaunchRequest } from "../../generated/LaunchRequest";
 
 /** Fake channel: records the sink so tests can push messages into it. */
 interface FakeChannel {
   __fakeChannel: true;
+  id: number;
   onmessage: (message: unknown) => void;
 }
 
@@ -38,6 +40,7 @@ class FakeIpc implements IpcAdapter {
   channel<T>(onMessage: (message: T) => void): unknown {
     const channel: FakeChannel = {
       __fakeChannel: true,
+      id: this.channels.length + 1,
       onmessage: (message) => onMessage(message as T),
     };
     this.channels.push(channel);
@@ -105,6 +108,198 @@ async function flush(times = 8): Promise<void> {
 }
 
 describe("RealDaemonClient lifecycle", () => {
+  it("does not send a queued detach after the client is disposed and replaced", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => ({ epoch: "new-epoch" }));
+    const oldClient = new RealDaemonClient(ipc);
+    await oldClient.systemSnapshot();
+
+    const detach = oldClient.sessionDetach({ session_id: "s1", view_id: "v1" })
+      .catch((error: unknown) => error);
+    oldClient.dispose();
+    const replacement = new RealDaemonClient(ipc);
+    try {
+      await expect(replacement.sessionAttach({ session_id: "s1", view_id: "v1", access: "writer" }))
+        .resolves.toMatchObject({ epoch: "new-epoch" });
+      await expect(detach).resolves.toMatchObject({ message: "daemon client disposed" });
+      expect(ipc.bridgeRpcArgs().filter((call) => call.method === "session.detach")).toHaveLength(0);
+      expect(ipc.bridgeRpcArgs().filter((call) => call.method === "session.attach")).toHaveLength(1);
+    } finally {
+      replacement.dispose();
+    }
+  });
+
+  it("does not subscribe a session when disposed after an already-connected attach starts", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => ({}));
+    const client = new RealDaemonClient(ipc);
+    await client.systemSnapshot();
+
+    const attach = client.sessionAttach({ session_id: "s1", view_id: "v1", access: "writer" });
+    client.dispose();
+
+    await expect(attach).rejects.toThrow("daemon client disposed");
+    expect(ipc.commandNames()).not.toContain("bridge_subscribe_session");
+    expect(ipc.bridgeRpcArgs().filter((call) => call.method === "session.attach")).toHaveLength(0);
+  });
+
+  it.each(["bridge_open_data", "bridge_subscribe_events"])(
+    "does not attach a disposed client after a pending %s completes",
+    async (delayedCommand) => {
+      const ipc = new FakeIpc();
+      stubLifecycle(ipc);
+      ipc.handle("bridge_rpc", async () => ({ epoch: "new-epoch" }));
+      let resume!: () => void;
+      let started!: () => void;
+      const blocked = new Promise<void>((resolve) => { resume = resolve; });
+      const reached = new Promise<void>((resolve) => { started = resolve; });
+      let first = true;
+      ipc.handle(delayedCommand, async () => {
+        if (first) {
+          first = false;
+          started();
+          await blocked;
+        }
+        return null;
+      });
+
+      const oldClient = new RealDaemonClient(ipc);
+      const params = { session_id: "s1", view_id: "v1", access: "writer" as const };
+      const oldAttach = oldClient.sessionAttach(params).catch((error: unknown) => error);
+      await reached;
+      oldClient.dispose();
+
+      const replacement = new RealDaemonClient(ipc);
+      await expect(replacement.sessionAttach(params)).resolves.toMatchObject({ epoch: "new-epoch" });
+      resume();
+      await expect(oldAttach).resolves.toMatchObject({ message: "daemon client disposed" });
+
+      expect(ipc.commandNames().filter((name) => name === "bridge_subscribe_session")).toHaveLength(1);
+      expect(ipc.bridgeRpcArgs().filter((call) => call.method === "session.attach")).toHaveLength(1);
+      expect(ipc.commandNames()).not.toContain("bridge_disconnect");
+      replacement.dispose();
+    },
+  );
+
+  it("sends journal disk requirements through the versioned resources RPC without fallback", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => { throw { code: "INVALID_ARGUMENT", message: "unknown resources method", retryable: false }; });
+    const client = new RealDaemonClient(ipc);
+    const request = { request_id: "one" } as unknown as LaunchRequest;
+    try {
+      await expect(client.workloadLaunchReservedShellResources(request, 1024 ** 3, true, "aarch64")).rejects.toBeInstanceOf(RpcClientError);
+      expect(ipc.bridgeRpcArgs()).toEqual([expect.objectContaining({ method: "workload.launch_reserved_shell_resources_v1", params: { ...request, required_disk_bytes: String(1024 ** 3), require_gpu: true, required_architecture: "aarch64" } })]);
+    } finally { client.dispose(); }
+  });
+  it("sends a GPU requirement through the versioned RPC without fallback", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => { throw { code: "INVALID_ARGUMENT", message: "unknown GPU method", retryable: false }; });
+    const client = new RealDaemonClient(ipc);
+    const request = { request_id: "one" } as unknown as LaunchRequest;
+    try {
+      await expect(client.workloadLaunchReservedShellGpu(request, "aarch64")).rejects.toBeInstanceOf(RpcClientError);
+      expect(ipc.bridgeRpcArgs()).toEqual([expect.objectContaining({ method: "workload.launch_reserved_shell_gpu_v1", params: { ...request, required_architecture: "aarch64" } })]);
+    } finally { client.dispose(); }
+  });
+  it("sends architecture through the guarded method and never falls back", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => { throw { code: "INVALID_ARGUMENT", message: "unknown method workload.launch_reserved_shell_arch", retryable: false }; });
+    const client = new RealDaemonClient(ipc);
+    const request = { request_id: "one" } as unknown as LaunchRequest;
+    try {
+      await expect(client.workloadLaunchReservedShellArch(request, "aarch64")).rejects.toBeInstanceOf(RpcClientError);
+      expect(ipc.bridgeRpcArgs()).toEqual([expect.objectContaining({ method: "workload.launch_reserved_shell_arch", params: { ...request, required_architecture: "aarch64" } })]);
+    } finally {
+      client.dispose();
+    }
+  });
+  it.each([
+    { code: "INVALID_ARGUMENT", message: "unknown method workload.launch_reserved_shell", retryable: false },
+    { code: "DAEMON_UNAVAILABLE", message: "reply lost", retryable: true },
+  ])("does not fall back or retry reserved shell launch on $code", async (failure) => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => { throw failure; });
+    const client = new RealDaemonClient(ipc);
+    const request = { request_id: "one", policy: { reservation_bytes: "2147483648", cpu_slots: 1 } } as unknown as LaunchRequest;
+    try {
+      await expect(client.workloadLaunchReservedShell(request)).rejects.toBeInstanceOf(RpcClientError);
+      expect(ipc.bridgeRpcArgs()).toEqual([expect.objectContaining({
+        method: "workload.launch_reserved_shell", params: request,
+      })]);
+    } finally {
+      client.dispose();
+    }
+  });
+  it("binds an automatic placement to the daemon connection it was decided on", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    let connectionId = helloResult().connection_id;
+    ipc.handle("bridge_connection_status", async () => ({ control_alive: true, data_alive: true, connection_id: connectionId }));
+    ipc.handle("bridge_rpc", async () => ({ workload_id: "w", session_id: "s", state: "RUNNING" }));
+    const client = new RealDaemonClient(ipc);
+    const request = { request_id: "one" } as unknown as LaunchRequest;
+    try {
+      const placed = await client.transportStatus();
+      await client.workloadLaunchReservedShellResources(request, 1024 ** 3, false, undefined, placed.generation);
+      expect(ipc.bridgeRpcArgs().at(-1)).toMatchObject({ params: { ...request, expected_connection_id: connectionId } });
+      // Another client of the shared host bridge reconnected it.
+      connectionId = "00000000-0000-4000-8000-000000000002";
+      expect((await client.transportStatus()).generation).toBe(placed.generation + 1);
+      const sent = ipc.bridgeRpcArgs().length;
+      await expect(client.workloadLaunchReservedShell(request, placed.generation))
+        .rejects.toMatchObject({ code: "INVALID_STATE", details: { reason_code: "connection_changed" } });
+      expect(ipc.bridgeRpcArgs()).toHaveLength(sent);
+    } finally { client.dispose(); }
+  });
+  it("counts its own reconnect once even though the new hello names a new connection", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    let hello = helloResult();
+    ipc.handle("bridge_connect", async () => hello);
+    ipc.handle("bridge_rpc", async () => ({}));
+    const client = new RealDaemonClient(ipc);
+    try {
+      await client.systemSnapshot();
+      const before = (await client.transportStatus()).generation;
+      hello = { ...hello, connection_id: "00000000-0000-4000-8000-000000000002" };
+      await client.reconnectTransport();
+      expect((await client.transportStatus()).generation).toBe(before + 1);
+    } finally { client.dispose(); }
+  });
+  it("marks only the affected remote host as needing an update after protocol mismatch", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_connect", async (args) => {
+      if (args.hostId === "host-a") throw { code: "PROTOCOL_MISMATCH", message: "version", retryable: false };
+      return helloResult();
+    });
+    const incompatible = new RealDaemonClient(ipc, () => "id", "host-a");
+    const compatible = new RealDaemonClient(ipc, () => "id", "host-b");
+    await incompatible.systemSnapshot().catch(() => undefined);
+    compatible.events.subscribe(() => undefined);
+    await flush();
+    expect((await incompatible.transportStatus()).daemonOutdated).toBe(true);
+    expect((await compatible.transportStatus()).daemonOutdated).toBe(false);
+    incompatible.dispose();
+    compatible.dispose();
+  });
+
+  it("marks a remote host for update when its daemon does not know a method", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => { throw { code: "INVALID_ARGUMENT", message: 'unknown method "host.info"', retryable: false }; });
+    const client = new RealDaemonClient(ipc, () => "id", "host-a");
+    await client.hostInfo().catch(() => undefined);
+    expect((await client.transportStatus()).daemonOutdated).toBe(true);
+    client.dispose();
+  });
+
   it("maps daemon ownership events and take-control replies to the client contract", async () => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);
@@ -324,6 +519,15 @@ describe("RealDaemonClient lifecycle", () => {
 });
 
 describe("RealDaemonClient rpc mapping", () => {
+  it("uses only the versioned queued cancellation method when the daemon rejects it", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => { throw new Error("unknown method"); });
+    const client = new RealDaemonClient(ipc);
+    await expect(client.workloadCancelQueued({ request_id: "request", workload_id: "workload" })).rejects.toThrow();
+    expect(ipc.bridgeRpcArgs().map((call) => call.method)).toEqual(["workload.cancel_queued_v1"]);
+  });
+
   it("maps methods to bridge_rpc with fresh printable ids", async () => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);
@@ -409,6 +613,61 @@ describe("RealDaemonClient rpc mapping", () => {
 });
 
 describe("RealDaemonClient retry semantics", () => {
+  it("does not restore an old session subscription after disposal during reconnect", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    let resumeDisconnect!: () => void;
+    let disconnectStarted!: () => void;
+    const blocked = new Promise<void>((resolve) => { resumeDisconnect = resolve; });
+    const started = new Promise<void>((resolve) => { disconnectStarted = resolve; });
+    ipc.handle("bridge_disconnect", async () => {
+      disconnectStarted();
+      await blocked;
+      return null;
+    });
+    let attachAttempts = 0;
+    ipc.handle("bridge_rpc", async (args) => {
+      if (args.method === "session.attach" && attachAttempts++ === 0) {
+        throw { code: "DAEMON_UNAVAILABLE", message: "connection lost", retryable: true };
+      }
+      return { epoch: "new-epoch" };
+    });
+
+    const params = { session_id: "s1", view_id: "v1", access: "writer" as const };
+    const oldClient = new RealDaemonClient(ipc);
+    const oldAttach = oldClient.sessionAttach(params).catch((error: unknown) => error);
+    await started;
+    oldClient.dispose();
+    const replacement = new RealDaemonClient(ipc);
+    try {
+      await expect(replacement.sessionAttach(params)).resolves.toMatchObject({ epoch: "new-epoch" });
+      resumeDisconnect();
+      await expect(oldAttach).resolves.toMatchObject({ message: "daemon client disposed" });
+      expect(ipc.commandNames().filter((name) => name === "bridge_subscribe_session")).toHaveLength(2);
+      expect(ipc.bridgeRpcArgs().filter((call) => call.method === "session.attach")).toHaveLength(2);
+    } finally {
+      resumeDisconnect();
+      replacement.dispose();
+    }
+  });
+
+  it("does not hide an ambiguous managed launch behind an automatic reconnect and retry", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    let attempts = 0;
+    ipc.handle("bridge_rpc", async () => {
+      attempts += 1;
+      if (attempts === 1) throw { code: "DAEMON_UNAVAILABLE", message: "reply lost", retryable: true };
+      throw { code: "CWD_UNAVAILABLE", message: "directory disappeared", retryable: false };
+    });
+    const client = new RealDaemonClient(ipc);
+    const request = { request_id: "managed-one", mode: "managed" } as LaunchRequest;
+    try {
+      await expect(client.workloadLaunch(request)).rejects.toMatchObject({ code: "DAEMON_UNAVAILABLE" });
+      expect(ipc.bridgeRpcArgs()).toEqual([expect.objectContaining({ method: "workload.launch", params: request })]);
+    } finally { client.dispose(); }
+  });
+
   it("retries exactly once on DAEMON_UNAVAILABLE after a full reconnect", async () => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);
@@ -633,7 +892,12 @@ describe("RealDaemonClient session streams", () => {
   it("unsubscribes a view through bridge_unsubscribe_session (fire-and-forget)", async () => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => ({ epoch: "e1" }));
     const client = new RealDaemonClient(ipc);
+    await client.sessionAttach({
+      session_id: "00000000-0000-4000-8000-0000000000cc",
+      view_id: "00000000-0000-4000-8000-0000000000dd", access: "writer",
+    });
     client.sessionUnsubscribe({
       session_id: "00000000-0000-4000-8000-0000000000cc",
       view_id: "00000000-0000-4000-8000-0000000000dd",
@@ -643,13 +907,92 @@ describe("RealDaemonClient session streams", () => {
     expect(call?.args).toEqual({
       sessionId: "00000000-0000-4000-8000-0000000000cc",
       viewId: "00000000-0000-4000-8000-0000000000dd",
+      channelId: ipc.channels[1].id,
     });
     // A failing unsubscribe never surfaces (the bridge treats unknown ids as no-ops).
     ipc.handle("bridge_unsubscribe_session", async () => {
       throw new Error("boom");
     });
+    await client.sessionAttach({ session_id: "s", view_id: "v", access: "writer" });
     expect(() => client.sessionUnsubscribe({ session_id: "s", view_id: "v" })).not.toThrow();
     await flush();
+  });
+
+  it("marks new session registrations as guarded and sends their channel id on release", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => ({ epoch: "e1" }));
+    const client = new RealDaemonClient(ipc);
+    const params = { session_id: "s", view_id: "v", access: "writer" as const };
+    try {
+      await client.sessionAttach(params);
+      const subscription = ipc.calls.find((call) => call.command === "bridge_subscribe_session");
+      expect(subscription?.args).toMatchObject({ guarded: true, sessionId: "s", viewId: "v" });
+      client.sessionUnsubscribe(params);
+      const unsubscribe = ipc.calls.find((call) => call.command === "bridge_unsubscribe_session");
+      expect(unsubscribe?.args).toMatchObject({ channelId: ipc.channels[1].id, sessionId: "s", viewId: "v" });
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("keeps a replacement channel when an older unsubscribe arrives late", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => ({ epoch: "e1" }));
+    let registered: FakeChannel | undefined;
+    let resume!: () => void;
+    const blocked = new Promise<void>((resolve) => { resume = resolve; });
+    ipc.handle("bridge_subscribe_session", async (args) => {
+      registered = args.onOutput as FakeChannel;
+      return null;
+    });
+    ipc.handle("bridge_unsubscribe_session", async (args) => {
+      await blocked;
+      if (registered?.id === args.channelId) registered = undefined;
+      return null;
+    });
+    const params = { session_id: "s", view_id: "v", access: "writer" as const };
+    const oldClient = new RealDaemonClient(ipc);
+    const replacement = new RealDaemonClient(ipc);
+    try {
+      await oldClient.sessionAttach(params);
+      const oldId = registered!.id;
+      oldClient.sessionUnsubscribe(params);
+      await replacement.sessionAttach(params);
+      const newId = registered!.id;
+      expect(newId).not.toBe(oldId);
+      resume();
+      await flush();
+      expect(registered?.id).toBe(newId);
+      expect(ipc.calls.find((call) => call.command === "bridge_unsubscribe_session")?.args?.channelId).toBe(oldId);
+    } finally {
+      resume();
+      oldClient.dispose();
+      replacement.dispose();
+    }
+  });
+
+  it("retains the previous channel identity when replacement subscription fails", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => ({ epoch: "e1" }));
+    let subscriptions = 0;
+    ipc.handle("bridge_subscribe_session", async () => {
+      if (++subscriptions === 2) throw new Error("subscription failed");
+      return null;
+    });
+    const client = new RealDaemonClient(ipc);
+    const params = { session_id: "s", view_id: "v", access: "writer" as const };
+    try {
+      await client.sessionAttach(params);
+      const originalId = ipc.channels[1].id;
+      await expect(client.sessionAttach(params)).rejects.toThrow("subscription failed");
+      client.sessionUnsubscribe(params);
+      expect(ipc.calls.find((call) => call.command === "bridge_unsubscribe_session")?.args?.channelId).toBe(originalId);
+    } finally {
+      client.dispose();
+    }
   });
 
   it("routes control events from the event channel", async () => {
@@ -1022,6 +1365,19 @@ describe("RealDaemonClient mission RPCs", () => {
     expect(rpcError.details).toEqual({ current_revision: "7" });
   });
 
+  it("preserves a placement rejection reason from the daemon", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => {
+      throw { code: "BUSY", message: "no GPU is available", retryable: true,
+        details: { reason_code: "PLACEMENT_GPU_INSUFFICIENT" } };
+    });
+    const client = new RealDaemonClient(ipc);
+    const error = await client.systemSnapshot().catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(RpcClientError);
+    expect((error as RpcClientError).details?.reason_code).toBe("PLACEMENT_GPU_INSUFFICIENT");
+  });
+
   it("keeps retry_after_ms and decision_id details and omits absent ones", async () => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);
@@ -1211,14 +1567,34 @@ describe("RealDaemonClient summary RPCs", () => {
     expect((await client.summaryList()).items).toEqual([record]);
     await client.summarySet("s", true);
     await client.summaryRunNow("s");
+    const draft = { session_id: "s", epoch: "e", input_id: "draft-1", data_b64: "eA0=", expected_output_seq: "1" };
+    await client.summaryDraftSend(draft);
     expect(await client.summaryConfigGet()).toMatchObject({ interval_min: 10 });
     await client.summaryConfigSet({ enabled: true, interval_min: 5, max_calls_per_hour: 3 });
     expect(ipc.calls.filter((call) => call.command === "bridge_rpc").map((call) => call.args?.method)).toEqual([
-      "summary.list", "summary.set", "summary.run_now", "summary.config_get", "summary.config_set",
+      "summary.list", "summary.set", "summary.run_now", "summary.draft_send", "summary.config_get", "summary.config_set",
     ]);
+    expect(ipc.bridgeRpcArgs().find((call) => call.method === "summary.draft_send")?.params).toEqual(draft);
     const seen: string[] = [];
     client.events.subscribe((event) => { if (event.kind === "summary.updated") seen.push(event.payload.record.summary); });
     ipc.emit(0, { event: "summary.updated", payload: { record } });
     expect(seen).toEqual(["quiet"]);
+  });
+
+  it.each([
+    { code: "DAEMON_UNAVAILABLE", message: "reply lost", retryable: true },
+    { code: "BUSY", message: "the program did not accept input in time", retryable: true },
+  ])("never retries a reviewed draft on $code", async (failure) => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => { throw failure; });
+    const client = new RealDaemonClient(ipc);
+    try {
+      await expect(client.summaryDraftSend({ session_id: "s", epoch: "e", input_id: "draft-1", data_b64: "eA0=", expected_output_seq: "1" }))
+        .rejects.toMatchObject({ code: failure.code });
+      expect(ipc.bridgeRpcArgs().filter((call) => call.method === "summary.draft_send")).toHaveLength(1);
+    } finally {
+      client.dispose();
+    }
   });
 });

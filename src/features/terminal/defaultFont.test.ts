@@ -104,6 +104,14 @@ describe("isFontRendered", () => {
     expect(checkFontStack("D2Codng, monospace", () => null)).toEqual({ named: ["D2Codng"], missing: [] });
     expect(checkFontStack("D2Codng", null)).toEqual({ named: ["D2Codng"], missing: [] });
   });
+
+  it("따옴표로 감싼 글꼴 이름의 쉼표는 이름을 나누지 않는다", () => {
+    const measure = measurer({ "Studio, Mono": 104, Menlo: 97 });
+    expect(checkFontStack(`"Studio, Mono", 'Missing, Font', Menlo, monospace`, measure)).toEqual({
+      named: ["Studio, Mono", "Missing, Font", "Menlo"],
+      missing: ["Missing, Font"],
+    });
+  });
 });
 
 describe("lineHeightForCharHeight", () => {

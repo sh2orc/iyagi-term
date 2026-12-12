@@ -57,4 +57,29 @@ describe("ShellSelectDialog 화살표 이동", () => {
     press("ArrowUp");
     expect(focused()).toBe("/bin/zsh -l -i");
   });
+
+  it("Home·End로 처음·마지막 셸에 바로 간다 — 탭 이동 목록과 같다", async () => {
+    // 예전에는 Home·End가 아무 일도 하지 않았다(셸이 많은 Windows·WSL에서 끝까지 화살표를 여러 번 눌러야 했다).
+    setShellProbe({
+      listShells: async () => [
+        { program: "/bin/zsh", kind: "unix", distro: null, isDefault: true },
+        { program: "/bin/bash", kind: "unix", distro: null },
+        { program: "/opt/homebrew/bin/fish", kind: "unix", distro: null },
+      ],
+    } as unknown as SystemProbe);
+    await detectShellProfiles("darwin");
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(<ShellSelectDialog platform="darwin" onPick={() => undefined} />);
+    });
+    const items = [...container.querySelectorAll<HTMLButtonElement>(".shell-select-item")];
+    items[0].focus();
+
+    press("End");
+    expect(document.activeElement).toBe(items[items.length - 1]);
+    press("Home");
+    expect(document.activeElement).toBe(items[0]);
+  });
 });

@@ -29,6 +29,7 @@ describe("NewOutputButton", () => {
   let active: { type: string; viewportY: number; baseY: number };
   let element: HTMLDivElement;
   let wheels: number;
+  let controller: { registry: { get: ReturnType<typeof vi.fn> } };
   const scrollToBottom = vi.fn(() => {
     active.viewportY = active.baseY;
     for (const listener of scroll) listener();
@@ -51,7 +52,7 @@ describe("NewOutputButton", () => {
     element.querySelector(".xterm-screen")!.addEventListener("wheel", () => { wheels += 1; });
     document.body.appendChild(element);
     const terminal = { buffer: { active }, onScroll: subscribe(scroll), onWriteParsed: subscribe(write), scrollToBottom, element };
-    const controller = { registry: { get: (viewId: string) => (viewId === "v1" ? { terminal } : undefined) } };
+    controller = { registry: { get: vi.fn((viewId: string) => (viewId === "v1" ? { terminal } : undefined)) } };
     host = document.createElement("div");
     document.body.appendChild(host);
     root = createRoot(host);
@@ -105,5 +106,31 @@ describe("NewOutputButton", () => {
     expect(scroll).toHaveLength(0);
     expect(write).toHaveLength(0);
     root = createRoot(host);
+  });
+
+  it("터미널을 바꾸면 이전 터미널의 새 출력 표시가 남지 않고 새 터미널의 출력을 따른다", () => {
+    active.viewportY = 10;
+    fire(write);
+    expect(button()).not.toBeNull();
+
+    const nextScroll: Listener[] = [];
+    const nextWrite: Listener[] = [];
+    const nextActive = { type: "normal", viewportY: 100, baseY: 100 };
+    const nextTerminal = {
+      buffer: { active: nextActive }, onScroll: subscribe(nextScroll), onWriteParsed: subscribe(nextWrite), scrollToBottom,
+    };
+    controller.registry.get.mockImplementation((viewId: string) => viewId === "v2" ? { terminal: nextTerminal } : undefined);
+    act(() => root.render(
+      <ControllerContext.Provider value={controller as unknown as SessionController}>
+        <NewOutputButton viewId="v2" />
+      </ControllerContext.Provider>,
+    ));
+    expect(button()).toBeNull();
+    expect(scroll).toHaveLength(0);
+    expect(write).toHaveLength(0);
+
+    nextActive.viewportY = 10;
+    fire(nextWrite);
+    expect(button()).not.toBeNull();
   });
 });

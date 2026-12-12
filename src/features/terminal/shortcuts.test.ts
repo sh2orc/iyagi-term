@@ -62,6 +62,20 @@ describe("mapShortcut — darwin", () => {
 });
 
 describe("mapShortcut — pane zoom (Ctrl/Cmd + =/-/0)", () => {
+  it.each(["darwin", "windows", "linux"] as const)("%s의 Shift 줌 기본 조합은 다른 동작에 배정할 수 없다", (platform) => {
+    const ctx: ShortcutContext = { ...winCtx, platform };
+    for (const [code, action] of [
+      ["Equal", "zoom-in"], ["NumpadAdd", "zoom-in"],
+      ["Minus", "zoom-out"], ["NumpadSubtract", "zoom-out"],
+      ["Digit0", "zoom-reset"], ["Numpad0", "zoom-reset"],
+    ] as const) {
+      const binding = { code, ctrl: platform !== "darwin", meta: platform === "darwin", shift: true };
+      expect(mapShortcut(keyEvent({ code, ctrlKey: binding.ctrl, metaKey: binding.meta, shiftKey: true }), ctx)).toBe(action);
+      expect(validateShortcutOverrides({ search: binding }, platform)).toEqual([["search", `conflicts-default:${action}`]]);
+      expect(validateShortcutOverrides({ [action]: binding }, platform)).toEqual([]);
+    }
+  });
+
   it("maps Ctrl+= / Ctrl+- / Ctrl+0 on windows/linux", () => {
     expect(mapShortcut(keyEvent({ code: "Equal", key: "=", ctrlKey: true }), winCtx)).toBe("zoom-in");
     expect(mapShortcut(keyEvent({ code: "Minus", key: "-", ctrlKey: true }), winCtx)).toBe("zoom-out");

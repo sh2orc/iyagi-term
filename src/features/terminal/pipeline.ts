@@ -30,6 +30,7 @@ import type { SessionOutput } from "../../generated/SessionOutput";
 import type { ResizeAppliedPayload } from "../daemon/client";
 import type { PipelineClient } from "../daemon/client";
 import { base64ToBytes, bytesToBase64 } from "../daemon/base64";
+import { MAX_SEQUENCE, parseSequence, sequenceValue, type SequenceValue } from "./sequence";
 import { bracketedPaste } from "../security/paste";
 import { INPUT_REJECTION_REASONS } from "./inputHealth";
 import { ScreenOutputDetector } from "./screenOutput";
@@ -118,7 +119,7 @@ export interface PipelineTerminal extends ViewportTerminal {
 }
 
 interface AppliedRecord {
-  seq: number;
+  seq: bigint;
   kind: "output" | "resize";
   bytes?: Uint8Array;
   rawLen: number;
@@ -150,16 +151,20 @@ export interface LargeInputOptions {
    * 멈춰 있어 실제 셸과 다를 수 있다. true면 data를 괄호 붙여넣기 마커로 감싼다.
    */
   bracketed?: () => boolean;
+  /** Wait until queued chunks are accepted or discarded before reporting success. */
+  waitForAcceptance?: boolean;
+  /** Recheck a user-reviewed draft after earlier queued input has drained. */
+  beforeEnqueue?: () => boolean;
 }
 
 /** 화면 스냅샷(replaySnapshot.ts): 저널 `seq`까지 반영된 화면을 되살리는 직렬화 결과. */
 export interface PipelineSnapshot {
-  seq: number;
+  seq: SequenceValue;
   cols: number;
   rows: number;
   data: string;
   /** 스냅샷을 뜰 때 이미 반영된 화면 지우기 지점(0이면 없음). */
-  clearMark?: number;
+  clearMark?: SequenceValue;
 }
 
 export interface PipelineCallbacks {
@@ -172,7 +177,7 @@ export interface PipelineCallbacks {
    * 없다. 재생이 끝나면 pipeline이 크기를 한 번 흔들어 TUI가 전체 화면을
    * 다시 그리게 한다 — 잘린 지점 이전 화면 상태는 복원하지 않는다.
    */
-  onReplayTrimmed?(droppedBytes: number, fromSeq: number): void;
+  onReplayTrimmed?(droppedBytes: number, fromSeq: SequenceValue): void;
   /**
    * 재생이 막혔다(레코드가 오지 않아 throughSeq가 한 칸도 못 나아갔다).
    * 어느 쪽 결함인지와 무관하게 유일한 회복은 다시 붙는 것이므로 controller가
@@ -186,6 +191,9 @@ export interface PipelineCallbacks {
    * 오지 않는다 — 붙여넣기는 sendPaste가 따로 안내하고 친 키는 조용히 끝난다.
    */
   onInputDropped?(): void;
+  onInputOwnershipLost?(): void;
+  /** 종료 또는 재연결로 아직 전송하지 않은 입력을 폐기했다. */
+  onPendingInputDiscarded?(reason: "exited" | "reconnecting"): void;
   /**
    * 재생·attach 중 모아 둔 사람 입력이 생겼다(true) / 비워졌다(false). 모아 둔
    * 입력은 화면에 보이지 않으므로 배지가 "입력 보관 중"으로 알리는 근거다.
@@ -201,6 +209,8 @@ export interface PipelineCallbacks {
    * 부르지 않는다 — 배분받은 입력이 다시 배분되면 무한 반사가 된다.
    */
   onLocalInput?(data: string): void;
+  /** Capture broadcast recipients when input is received, before replay or queue delays. */
+  captureLocalInput?(data: string): () => void;
   /**
    * live 출력 텍스트(W3-5 패턴 감지용). 재생 레코드에는 부르지 않는다
    * — 재접속마다 과거 배지가 재발화되지 않게.
@@ -211,7 +221,7 @@ export interface PipelineCallbacks {
    * 세션별로 기억해 두면 앱을 다시 켠 뒤의 재생에서도 같은 자리에서 지운다.
    * 재생이 기억된 지점을 다시 지울 때는 부르지 않는다.
    */
-  onCleared?(afterSeq: number): void;
+  onCleared?(afterSeq: SequenceValue): void;
   /**
    * 화면 글자를 바꾼 live 출력(마지막 출력 경과 배지). `onLiveOutput`과 달리
    * 마우스·포커스 모드 재설정이나 크기 변경 뒤 다시 그리기처럼 화면이 그대로인
@@ -236,7 +246,7 @@ export interface PipelineDeps {
    */
   clearTerminal?: () => void;
   /** 이전에 지운 지점(레코드 seq) — 재생이 그 레코드를 지나면 다시 지운다. */
-  clearAfterSeq?: number | null;
+  clearAfterSeq?: SequenceValue | null;
   /** 보이는 화면의 글자 서명(screenOutput.screenSignature). 없으면 화면 비교 없이 센다. */
   screenSignature?: () => string | null;
   /**
@@ -263,6 +273,7 @@ export class SessionPipeline {
   readonly viewId: string;
 
   private mode: PipelineMode = "detached";
+  private readOnly: boolean | null = null;
   private exited = false;
   private attaching = false;
   private attachRun: Promise<AttachResult> | null = null;
@@ -270,7 +281,7 @@ export class SessionPipeline {
   private epoch: string | null = null;
   /** attach마다 증가 — 이전 attach의 xterm write 콜백을 무시하는 기준. */
   private generation = 0;
-  private replayTargetSeq = 0;
+  private replayTargetSeq = 0n;
   /** xterm에 넘겼으나 파싱 콜백이 아직 돌지 않은 write 수. attach 경계에서 이것이
    * 0이 되기를 기다린다 — terminal.reset()은 대기 중인 write 입력을 취소하지
    * 못하므로(xterm 계약), 다 파싱되기 전에 초기화하면 이전 epoch의 낡은 바이트가
@@ -281,9 +292,10 @@ export class SessionPipeline {
   private writeDrainWaiters: Array<() => void> = [];
   /** 이번 attach가 잘린 헤드부터 재생 중이다 — live 전환 때 크기를 흔든다. */
   private replayTrimmed = false;
-  private nextSeq = 1; // next journal seq we accept on the stream
-  private received = new Map<number, AppliedRecord>();
+  private nextSeq = 1n; // next journal seq we accept on the stream
+  private received = new Map<bigint, AppliedRecord>();
   private pending: AppliedRecord[] = [];
+  private pendingHead = 0;
   /**
    * `pending`에 남은 크기 레코드 수. 크기 레코드는 FIFO 장벽이라 앞선 출력이
    * 열어 둔 묶음 창 뒤에서 기다리면 격자 변경이 그만큼 늦는다 — 매번 큐를
@@ -310,18 +322,19 @@ export class SessionPipeline {
    * write/paint 빈도를 낮춘다 — 버퍼 적용은 그대로라 출력은 잃지 않는다.
    */
   private hidden = false;
-  private throughSeq = 0;
+  private throughSeq = 0n;
   private ackBytes = 0;
   private ackTimer: unknown = null;
   private resizeInFlight = false;
   private lastSentResize: { cols: number; rows: number } | null = null;
   private proposedResize: { cols: number; rows: number } | null = null;
+  private resizeRequestVersion = 0;
   private readonly input: InputQueue;
   private readonly decoder = new TextDecoder("utf-8", { fatal: false });
   private dataSub: { dispose(): void } | null = null;
   private disposed = false;
   /** 마지막 화면 지우기 지점(이 레코드까지 적용한 뒤 지웠다). 0이면 없음. */
-  private clearAfterSeq = 0;
+  private clearAfterSeq = 0n;
   /** write가 진행 중일 때 누른 화면 지우기 — 그 write가 끝나면 지운다. */
   private clearQueued = false;
   /** 스냅샷을 xterm에 쓰는 중이다 — 끝나기 전에는 live로 바꾸지 않는다. */
@@ -345,7 +358,7 @@ export class SessionPipeline {
    * `broadcast`는 보낼 때 형제 pane에 배분할 입력(키보드·IME)인가: 붙여넣기는
    * 받는 순간 sendPaste가 이미 배분했으므로 모았다 보낼 때 다시 배분하지 않는다.
    */
-  private typeahead: Array<{ data: string; broadcast: boolean; options?: LargeInputOptions }> = [];
+  private typeahead: Array<{ data: string; broadcast: boolean; options?: LargeInputOptions; broadcastDispatch?: () => void }> = [];
   private typeaheadChars = 0;
   /** 바로 다음 onData가 사람의 키보드·붙여넣기·IME 입력인가(xterm onUserInput이 직전에 켠다). */
   private userInputNext = false;
@@ -381,9 +394,7 @@ export class SessionPipeline {
     this.terminal = deps.terminal;
     this.clearTerminal = deps.clearTerminal ?? null;
     this.repaintTrimmedReplay = deps.repaintTrimmedReplay ?? null;
-    if (deps.clearAfterSeq && Number.isSafeInteger(deps.clearAfterSeq) && deps.clearAfterSeq > 0) {
-      this.clearAfterSeq = deps.clearAfterSeq;
-    }
+    this.clearAfterSeq = parseSequence(deps.clearAfterSeq) ?? 0n;
     this.screen = new ScreenOutputDetector(
       deps.screenSignature ?? (() => null),
       () => this.callbacks.onScreenOutput?.(),
@@ -414,6 +425,24 @@ export class SessionPipeline {
     return this.mode;
   }
 
+  /** Stop queued input when another view owns the terminal. */
+  setReadOnly(readOnly: boolean, syncTerminalInput = true): void {
+    if (this.readOnly === readOnly) return;
+    this.readOnly = readOnly;
+    const options = (this.terminal as { options?: { disableStdin?: boolean } }).options;
+    if (syncTerminalInput && options) options.disableStdin = readOnly;
+    if (readOnly) {
+      const hadPending = this.typeahead.length > 0 || this.input.pendingBytes > 0;
+      this.input.discardPending();
+      if (this.typeahead.length > 0) this.callbacks.onInputHeld?.(false);
+      this.typeahead = [];
+      this.typeaheadChars = 0;
+      if (hadPending) this.callbacks.onInputOwnershipLost?.();
+    } else {
+      this.flushResize();
+    }
+  }
+
   /**
    * xterm이 지금 파싱하는 바이트가 live 출력이다 — 쓰기는 한 번에 한 묶음이고 묶음은 재생/live 경계를
    * 넘지 않는다. 벨·알림 시퀀스(terminalAttention.ts)가 재접속 재생에서 다시 울리지 않게 한다.
@@ -426,13 +455,23 @@ export class SessionPipeline {
     return this.epoch;
   }
 
-  get ackedThrough(): number {
-    return this.throughSeq;
+  /** An event may precede an attach reply or arrive after a newer epoch. */
+  whenReplayRequired(epoch: string, callback: () => void): void {
+    const check = () => {
+      if (!this.disposed && this.epoch === epoch) callback();
+    };
+    const pending = this.attachRun;
+    if (pending) void pending.then(check, check);
+    else check();
+  }
+
+  get ackedThrough(): SequenceValue {
+    return sequenceValue(this.throughSeq);
   }
 
   /** 마지막 화면 지우기 지점(레코드 seq). 없으면 0. */
-  get clearMark(): number {
-    return this.clearAfterSeq;
+  get clearMark(): SequenceValue {
+    return sequenceValue(this.clearAfterSeq);
   }
 
   /** 세션이 끝났다(PTY가 없다) — 입력은 모아 두지도 보내지도 않는다. */
@@ -450,11 +489,11 @@ export class SessionPipeline {
    * 레코드 경계에서만 뜬다: 쓰는 중·스냅샷 복원 중·대기 레코드가 있으면 화면이
    * 어느 seq와도 정확히 맞지 않는다. 재생 중에도 뜨지 않는다(곧 끝난다).
    */
-  get snapshotSeq(): number | null {
+  get snapshotSeq(): SequenceValue | null {
     if (this.disposed || this.attaching || this.applying || this.restoring || this.clearQueued) return null;
     if (this.mode !== "live" && this.mode !== "exited") return null;
-    if (this.pending.length > 0 || this.received.size > 0 || this.outputTimer !== null) return null;
-    return this.throughSeq > 0 ? this.throughSeq : null;
+    if (this.pendingHead < this.pending.length || this.received.size > 0 || this.outputTimer !== null) return null;
+    return this.throughSeq > 0n ? sequenceValue(this.throughSeq) : null;
   }
 
   /**
@@ -490,17 +529,17 @@ export class SessionPipeline {
     this.applyClear(this.throughSeq);
   }
 
-  private applyClear(afterSeq: number): void {
+  private applyClear(afterSeq: bigint): void {
     this.clearTerminal?.();
     // 지운 빈 화면이 새 기준 — 뒤따르는 제어 바이트가 "화면이 바뀌었다"로 세지지 않게.
     if (this.mode === "live") this.screen.rebaseline();
     this.rememberClear(afterSeq);
   }
 
-  private rememberClear(afterSeq: number): void {
+  private rememberClear(afterSeq: bigint): void {
     if (afterSeq <= this.clearAfterSeq) return;
     this.clearAfterSeq = afterSeq;
-    this.callbacks.onCleared?.(afterSeq);
+    this.callbacks.onCleared?.(sequenceValue(afterSeq));
   }
 
   /**
@@ -518,8 +557,8 @@ export class SessionPipeline {
     // Transport recovery and the replay watchdog can request the same attach.
     // Two RPCs would rotate the daemon epoch twice and discard each other's
     // early output, leaving a permanent gap in the replay stream.
-    if (this.attachRun) return this.attachRun;
     if (this.disposed) return Promise.reject(new Error("pipeline disposed"));
+    if (this.attachRun) return this.attachRun;
     this.attachRun = this.performAttach(resetTerminal, snapshot, options).finally(() => {
       this.attachRun = null;
     });
@@ -538,7 +577,15 @@ export class SessionPipeline {
   ): Promise<AttachResult> {
     this.attaching = true;
     this.stopStallWatch();
-    const resume = snapshot && Number.isSafeInteger(snapshot.seq) && snapshot.seq > 0 ? snapshot : null;
+    if (this.epoch !== null) {
+      // 전송 전 입력이 재생을 건너뛰거나 새 epoch로 흘러가지 않게 한다.
+      // 이미 전송 중인 요청의 결과는 알 수 없으므로 재전송하지 않는다.
+      const hadPending = this.input.pendingBytes > 0;
+      this.input.discardPending();
+      if (hadPending) this.callbacks.onPendingInputDiscarded?.("reconnecting");
+    }
+    const snapshotSeq = snapshot ? parseSequence(snapshot.seq) : null;
+    const resume = snapshot && snapshotSeq !== null && snapshotSeq > 0n && snapshotSeq < MAX_SEQUENCE ? snapshot : null;
     const budget = options.maxReplayBytes;
     const maxReplay = typeof budget === "number" && Number.isSafeInteger(budget) && budget > 0 ? budget : null;
     let result: AttachResult;
@@ -560,7 +607,7 @@ export class SessionPipeline {
             view_id: this.viewId,
             access: options.access ?? "writer",
             ...(options.requireCurrentOwner ? { require_current_owner: true } : {}),
-            ...(resume ? { resume_from_seq: String(resume.seq + 1) } : {}),
+            ...(resume ? { resume_from_seq: String(snapshotSeq! + 1n) } : {}),
             ...(maxReplay ? { max_replay_bytes: String(maxReplay) } : {}),
           })
           .then(
@@ -587,21 +634,23 @@ export class SessionPipeline {
       await this.writeDrained();
       if (this.disposed) return result;
       // An exit event can arrive while the attach reply is in flight.
-      this.exited ||= result.exited === true;
-      const fromSeq = Number(result.replay_from_seq);
+      if (result.exited === true) this.discardExitedInput();
+      const fromSeq = parseSequence(result.replay_from_seq);
+      const lastSeq = parseSequence(result.last_seq);
+      if (fromSeq === null || fromSeq === 0n || lastSeq === null) throw new Error("Invalid journal sequence in attach response");
       // 데몬이 스냅샷 바로 다음부터 재생할 때만 스냅샷을 쓴다. 다르면(저널 앞부분이
       // 잘렸거나 필드를 모르는 구 데몬) 스냅샷을 버리고 평소처럼 전체 재생한다.
-      const restore = resume && fromSeq === resume.seq + 1 ? resume : null;
-      this.rotateEpoch(result.epoch, fromSeq, Number(result.last_seq));
+      const restore = resume && fromSeq === snapshotSeq! + 1n ? resume : null;
+      this.rotateEpoch(result.epoch, fromSeq, lastSeq);
       // 첫 재생 기록/스냅샷 조각이 실제로 쓰이기 직전에 초기화한다 — attach
       // 응답과 첫 바이트 사이의 빈 화면을 없앤다. attach마다 무조건 덮어
       // 쓰므로 이전 epoch의 흔적(true)이 남지 않는다.
       this.pendingReset = resetTerminal || restore !== null;
       const dropped = result.replay_dropped_bytes ? Number(result.replay_dropped_bytes) : 0;
       // 스냅샷은 잘린 지점 이전 화면까지 담고 있다 — 잘림을 알리거나 크기를 흔들지 않는다.
-      this.replayTrimmed = !restore && (dropped > 0 || fromSeq > 1);
+      this.replayTrimmed = !restore && (dropped > 0 || fromSeq > 1n);
       if (this.replayTrimmed) {
-        this.callbacks.onReplayTrimmed?.(dropped, fromSeq);
+        this.callbacks.onReplayTrimmed?.(dropped, sequenceValue(fromSeq));
       }
       if (restore) this.applySnapshot(restore);
     } catch (error) {
@@ -646,7 +695,7 @@ export class SessionPipeline {
         // 스냅샷을 뜬 뒤 같은 seq에서 화면을 지웠다면 스냅샷에는 지우기 전 화면이
         // 있다. 그 뒤 지점은 재생이 지나며 지우지만, 이 지점은 재생되지 않으니
         // 여기서 지운다.
-        if (this.clearAfterSeq === snapshot.seq && (snapshot.clearMark ?? 0) < this.clearAfterSeq) {
+        if (this.clearAfterSeq === parseSequence(snapshot.seq) && (parseSequence(snapshot.clearMark) ?? 0n) < this.clearAfterSeq) {
           this.clearTerminal?.();
         }
         this.pump();
@@ -690,7 +739,7 @@ export class SessionPipeline {
   }
 
   private notifyWriteDrained(): void {
-    if (this.inflightWrites > 0) return;
+    if (this.inflightWrites > 0 && !this.disposed) return;
     const waiters = this.writeDrainWaiters;
     this.writeDrainWaiters = [];
     for (const resolve of waiters) resolve();
@@ -703,7 +752,7 @@ export class SessionPipeline {
     this.terminal.reset?.();
   }
 
-  private rotateEpoch(epoch: string, fromSeq: number, lastSeq: number): void {
+  private rotateEpoch(epoch: string, fromSeq: bigint, lastSeq: bigint): void {
     cancelZoomPreview(this.terminal);
     // 이전 epoch에서 write 도중 누른 화면 지우기는 그 epoch가 적용한 곳까지로
     // 확정한다 — 화면은 곧 재생이 다시 그리고, 재생이 그 지점에서 지운다.
@@ -718,6 +767,7 @@ export class SessionPipeline {
     this.nextSeq = fromSeq;
     this.received.clear();
     this.pending = [];
+    this.pendingHead = 0;
     this.pendingResizes = 0;
     this.clearOutputTimer();
     this.clearResizeRedraw();
@@ -739,7 +789,7 @@ export class SessionPipeline {
     this.startStallWatch();
     // 계약(session.rs): replay_from_seq는 새 세션에서 1이지만 더 클 수 있다.
     // 그 앞은 이미 소비된 것으로 두어야 ACK와 live 전환이 이어진다.
-    this.throughSeq = fromSeq - 1;
+    this.throughSeq = fromSeq - 1n;
     this.ackBytes = 0;
     this.clearAckTimer();
     this.setMode("replay");
@@ -818,12 +868,13 @@ export class SessionPipeline {
     if (repaint ? size.cols <= 1 : size.rows <= 1) return;
     if (repaint) {
       this.applyClear(this.throughSeq);
-      this.requestResize(size.cols - 1, size.rows);
+      this.requestResize(size.cols === 2 ? 3 : size.cols - 1, size.rows);
     } else {
-      this.requestResize(size.cols, size.rows - 1);
+      this.requestResize(size.cols, size.rows === 2 ? 3 : size.rows - 1);
     }
+    const version = this.resizeRequestVersion;
     this.timers.setTimeout(() => {
-      if (!this.disposed) this.requestResize(size.cols, size.rows);
+      if (!this.disposed && this.resizeRequestVersion === version) this.requestResize(size.cols, size.rows);
     }, RESIZE_NUDGE_MS);
   }
 
@@ -835,11 +886,11 @@ export class SessionPipeline {
       return;
     }
     if (event.epoch !== this.epoch) return; // 이전 epoch 무시
-    const seq = Number(event.seq);
-    if (seq < this.nextSeq) return; // duplicate retransmit
-    if (!this.exited && !this.received.has(seq) && seq > this.replayTargetSeq && event.kind === "output" && event.raw_len > 0) {
-      this.callbacks.onLiveOutput?.();
-    }
+    const seq = parseSequence(event.seq);
+    if (seq === null || seq === 0n) return;
+    // A retransmit can also duplicate an out-of-order record still waiting
+    // for a gap. Keep the first record and do not decode the duplicate.
+    if (seq < this.nextSeq || this.received.has(seq)) return;
     const record: AppliedRecord = {
       seq,
       kind: event.kind,
@@ -850,6 +901,15 @@ export class SessionPipeline {
       consumed: false,
     };
     this.received.set(seq, record);
+    // Activity is advisory: a failing UI subscriber must not lose the output
+    // record and leave every later sequence waiting for a gap that never fills.
+    if (!this.exited && seq > this.replayTargetSeq && event.kind === "output" && event.raw_len > 0) {
+      try {
+        this.callbacks.onLiveOutput?.();
+      } catch (error) {
+        console.error("Terminal activity notification failed", error);
+      }
+    }
     zoomPreviewFor(this.terminal)?.outputPending();
     this.drainReceived();
     // 크기 레코드는 FIFO 장벽이다. 앞선 조각이 열어 둔 묶음 창(16ms, Windows
@@ -888,8 +948,19 @@ export class SessionPipeline {
    */
   markExited(): void {
     if (this.disposed) return;
-    this.exited = true;
+    this.discardExitedInput();
     if (this.mode === "live") this.setMode("exited");
+  }
+
+  private discardExitedInput(): void {
+    this.exited = true;
+    const hadHeld = this.typeahead.length > 0;
+    const hadPending = hadHeld || this.input.pendingBytes > 0;
+    this.input.discardPending();
+    this.typeahead = [];
+    this.typeaheadChars = 0;
+    if (hadHeld) this.callbacks.onInputHeld?.(false);
+    if (hadPending) this.callbacks.onPendingInputDiscarded?.("exited");
   }
 
   private drainReceived(): void {
@@ -914,9 +985,10 @@ export class SessionPipeline {
           // 도착을 포함하면 첫 resize도 항상 홀드되어 홀수 resize(줌 한 번)까지
           // 늦어진다. 첫 단계는 즉시 적용하고 뒤따르는 연쇄만 접는다.
           const arrivedAt = Date.now();
+          const sinceLastResize = arrivedAt - this.lastResizeArrivalAt;
           this.resizeBurstActive =
             this.lastResizeArrivalAt > 0 &&
-            arrivedAt - this.lastResizeArrivalAt < RESIZE_BURST_GAP_MS;
+            sinceLastResize >= 0 && sinceLastResize < RESIZE_BURST_GAP_MS;
           this.lastResizeArrivalAt = arrivedAt;
           this.renewResizeHold();
         }
@@ -948,7 +1020,8 @@ export class SessionPipeline {
     // 닫히는 순간까지만 홀드를 이어간다. 이어감이 없으면 33–59 ms 간격의 드래그
     // 단계가 매번 "새 버스트"로 풀려 중간 격자가 그려진다.
     const quietFor = Date.now() - this.lastResizeArrivalAt;
-    if (this.lastResizeArrivalAt > 0 && quietFor < RESIZE_BURST_GAP_MS) {
+    // A backward wall-clock adjustment is not an ongoing resize burst.
+    if (this.lastResizeArrivalAt > 0 && quietFor >= 0 && quietFor < RESIZE_BURST_GAP_MS) {
       this.resizeHoldTimer = this.timers.setTimeout(
         () => this.flushResizeHold(),
         RESIZE_BURST_GAP_MS - quietFor,
@@ -967,9 +1040,18 @@ export class SessionPipeline {
     this.resizeHoldTimer = null;
   }
 
-  /** `pending.shift()` + 장벽 카운터 유지. 큐에서 빼는 곳은 전부 이걸 쓴다. */
+  /** Advance without shifting the whole backlog; occasionally release consumed entries. */
   private shiftPending(): AppliedRecord | undefined {
-    const record = this.pending.shift();
+    const record = this.pending[this.pendingHead];
+    if (!record) return undefined;
+    this.pendingHead += 1;
+    if (this.pendingHead === this.pending.length) {
+      this.pending = [];
+      this.pendingHead = 0;
+    } else if (this.pendingHead >= 1024 && this.pendingHead * 2 >= this.pending.length) {
+      this.pending = this.pending.slice(this.pendingHead);
+      this.pendingHead = 0;
+    }
     if (record?.kind === "resize") this.pendingResizes--;
     return record;
   }
@@ -982,7 +1064,7 @@ export class SessionPipeline {
     // live 버스트의 첫 resize는 잠깐 홀드해 이어지는 drag 단계와 접는다.
     // 재생은 즉시(과거 저널을 되살리는 길이라 지연이 체감된다), 홀수 resize도 즉시.
     if (this.mode === "live" && this.resizeBurstActive) {
-      const head = this.pending[0];
+      const head = this.pending[this.pendingHead];
       if (
         head?.kind === "resize" && !head.consumed &&
         (head.cols ?? 0) > 0 && (head.rows ?? 0) > 0
@@ -1012,7 +1094,7 @@ export class SessionPipeline {
       ? Math.max(baseCoalesceMs, RESIZE_REDRAW_QUIET_MS)
       : baseCoalesceMs;
     if (!coalesced && coalesceMs > 0 && !covered && this.mode === "live" &&
-      this.pending[0]?.kind === "output" && this.pendingResizes === 0) {
+      this.pending[this.pendingHead]?.kind === "output" && this.pendingResizes === 0) {
       if (waitForRedraw && this.resizeRedrawTimer === null) {
         this.resizeRedrawTimer = this.timers.setTimeout(() => {
           this.resizeRedrawTimer = null;
@@ -1030,10 +1112,12 @@ export class SessionPipeline {
     // 묶음 창이 끝났는데 프레임이 열린 채(커서 숨김으로 끝남)면 상한 안에서 다음
     // 조각을 한 창 더 기다린다. 커서를 계속 숨겨 두는 프로그램은 조각마다 숨김을
     // 다시 보내지 않으므로 붙잡히지 않는다(이 묶음이 연 프레임만 본다).
+    // A wall-clock adjustment must not extend the frame hold indefinitely.
+    const frameHoldElapsed = Date.now() - this.batchStartedAt;
     if (
       coalesced && coalesceMs > 0 && !covered && !this.hidden && this.mode === "live" &&
-      this.pending[0]?.kind === "output" && this.pendingResizes === 0 &&
-      Date.now() - this.batchStartedAt < FRAME_HOLD_MAX_MS &&
+      this.pending[this.pendingHead]?.kind === "output" && this.pendingResizes === 0 &&
+      frameHoldElapsed >= 0 && frameHoldElapsed < FRAME_HOLD_MAX_MS &&
       this.pendingFrameOpen()
     ) {
       this.outputTimer = this.timers.setTimeout(() => {
@@ -1069,7 +1153,7 @@ export class SessionPipeline {
       const replayed = record.seq <= this.replayTargetSeq;
       let length = bytes.length;
       while (!this.isClearBarrier(records[records.length - 1])) {
-        const next = this.pending[0];
+        const next = this.pending[this.pendingHead];
         if (next?.kind !== "output" || !next.bytes) break;
         if ((next.seq <= this.replayTargetSeq) !== replayed) break;
         if (length + next.bytes.length > ACK_BATCH_BYTES) break;
@@ -1115,7 +1199,7 @@ export class SessionPipeline {
         if (record.seq > this.replayTargetSeq) this.screen.outputApplied();
         // 쓰는 동안 밀린 기록은 이미 시간상 묶인 것이다 — 묶음 창을 다시 기다리지
         // 않고 곧바로 잇는다(창마다 64 KiB로 처리량이 묶이지 않게).
-        this.pump(this.pending.length > 0);
+        this.pump(this.pendingHead < this.pending.length);
       });
       return;
     }
@@ -1151,28 +1235,41 @@ export class SessionPipeline {
   /**
    * 다음에 쓸 출력 묶음(선두의 연속 출력 레코드, 최대 ACK_BATCH_BYTES)이 커서를
    * 숨긴 채 끝나는가 — 마지막 커서 제어가 `ESC[?25l`이면 TUI 프레임이 아직
-   * 열린 것이다. 뒤에서부터 훑어 처음 만나는 제어로 판정한다.
+   * 열린 것이다. 레코드 경계를 넘어 뒤에서부터 훑어 처음 만나는 제어로 판정한다.
+   * 묶음이 가득 찼거나 다음 레코드가 들어갈 수 없으면 더 기다려도 합칠 수 없다.
    */
   private pendingFrameOpen(): boolean {
     let length = 0;
-    let end = 0;
+    let end = this.pendingHead;
     while (end < this.pending.length) {
       const next = this.pending[end];
-      if (next.kind !== "output" || !next.bytes || length + next.bytes.length > ACK_BATCH_BYTES) break;
+      if (next.kind !== "output" || !next.bytes) break;
+      if (length + next.bytes.length > ACK_BATCH_BYTES) return false;
       length += next.bytes.length;
       end += 1;
+      if (length === ACK_BATCH_BYTES) return false;
     }
-    for (let i = end - 1; i >= 0; i -= 1) {
+    let matched = 0;
+    let verdict: "hidden" | "shown" | null = null;
+    for (let i = end - 1; i >= this.pendingHead; i -= 1) {
       const bytes = this.pending[i].bytes!;
-      const verdict = lastCursorVisibility(bytes);
-      if (verdict !== null) return verdict === "hidden";
+      for (let j = bytes.length - 1; j >= 0; j -= 1) {
+        const byte = bytes[j];
+        if (matched > 0 && byte === CURSOR_HIDE[5 - matched]) {
+          matched += 1;
+          if (matched === CURSOR_HIDE.length) return verdict === "hidden";
+          continue;
+        }
+        verdict = byte === CURSOR_HIDE[5] ? "hidden" : byte === CURSOR_SHOW[5] ? "shown" : null;
+        matched = verdict === null ? 0 : 1;
+      }
     }
     return false;
   }
 
   /** 재생이 기억된 화면 지우기 지점을 지나는 레코드 — 묶어 쓰기가 여기서 끊긴다. */
   private isClearBarrier(record: AppliedRecord): boolean {
-    return this.clearAfterSeq > 0 && record.seq === this.clearAfterSeq && record.seq <= this.replayTargetSeq;
+    return this.clearAfterSeq > 0n && record.seq === this.clearAfterSeq && record.seq <= this.replayTargetSeq;
   }
 
   private onConsumed(record: AppliedRecord): void {
@@ -1184,10 +1281,10 @@ export class SessionPipeline {
     if (record.seq === this.clearAfterSeq && record.seq <= this.replayTargetSeq) {
       this.clearTerminal?.();
     }
-    if (record.seq === this.throughSeq + 1) {
+    if (record.seq === this.throughSeq + 1n) {
       this.throughSeq = record.seq;
       // Advance over records already consumed out of order upstream.
-      while (this.pending.length > 0 && this.pending[0].consumed && this.pending[0].seq === this.throughSeq + 1) {
+      while (this.pendingHead < this.pending.length && this.pending[this.pendingHead].consumed && this.pending[this.pendingHead].seq === this.throughSeq + 1n) {
         this.throughSeq = (this.shiftPending() as AppliedRecord).seq;
       }
     }
@@ -1220,9 +1317,9 @@ export class SessionPipeline {
     this.typeaheadChars = 0;
     if (chunks.length > 0) this.callbacks.onInputHeld?.(false);
     if (this.mode !== "live") return;
-    for (const { data, broadcast, options } of chunks) {
+    for (const { data, broadcast, options, broadcastDispatch } of chunks) {
       // 모은 뒤에도 각자 오던 길로 보낸다 — 붙여넣기는 대용량 경로(배분은 받을 때 끝났다).
-      if (broadcast) this.handleTerminalData(data);
+      if (broadcast) this.handleTerminalData(data, broadcastDispatch);
       else void this.sendLargeInput(data, options);
     }
   }
@@ -1232,14 +1329,14 @@ export class SessionPipeline {
    * (갈 곳이 없다 — 붙여넣기는 sendPaste가 안내한다). 상한을 넘은 입력도 모으지 않는데,
    * 그때는 상한(메모리·입력 순서)을 지킨 채 조용히 사라지지 않도록 알린다.
    */
-  private holdTypeahead(data: string, broadcast: boolean, options?: LargeInputOptions): boolean {
+  private holdTypeahead(data: string, broadcast: boolean, options?: LargeInputOptions, broadcastDispatch?: () => void): boolean {
     if (this.disposed || this.exited) return false;
     if (this.typeaheadChars + data.length > TYPEAHEAD_MAX_CHARS) {
       this.callbacks.onInputDropped?.();
       return false;
     }
     const first = this.typeaheadChars === 0;
-    this.typeahead.push({ data, broadcast, options });
+    this.typeahead.push({ data, broadcast, options, broadcastDispatch });
     this.typeaheadChars += data.length;
     if (first) this.callbacks.onInputHeld?.(true);
     return true;
@@ -1247,7 +1344,7 @@ export class SessionPipeline {
 
   private flushAck(): void {
     this.clearAckTimer();
-    if (this.epoch === null || this.throughSeq === 0 || this.disposed) return;
+    if (this.epoch === null || this.throughSeq === 0n || this.disposed) return;
     this.client.sessionAck({
       session_id: this.sessionId,
       epoch: this.epoch,
@@ -1282,34 +1379,36 @@ export class SessionPipeline {
    * Terminal data (keystrokes and terminal-generated query responses).
    * During replay nothing is sent to the daemon (02 §5-2).
    */
-  private handleTerminalData(data: string): void {
+  private handleTerminalData(data: string, broadcastDispatch?: () => void): void {
     if (this.disposed) return;
     const user = this.userInputNext;
     this.userInputNext = false;
+    if (this.readOnly) return;
     if (this.attaching || this.mode !== "live" || this.epoch === null) {
       // 재생이 화면을 따라잡는 동안 친 키는 버리지 않고 live에서 보낸다 — PTY는 그동안에도
       // 살아 있으므로 느린 ssh에 미리 치는 것과 같다. 끝난 세션의 입력은 갈 곳이 없다.
-      if (user) this.holdTypeahead(data, true);
+      if (user) this.holdTypeahead(data, true, undefined, this.callbacks.captureLocalInput?.(data));
       this.callbacks.onInputBlocked?.();
       return;
     }
     // 입력(키·마우스·포커스 보고)에 대한 앱의 반응 — 에코·다시 그리기·앱 안
     // 스크롤 — 은 마지막 출력으로 세지 않는다(screenOutput.ts).
     this.screen.inputSent();
+    const dispatch = broadcastDispatch ?? this.callbacks.captureLocalInput?.(data) ?? (() => this.callbacks.onLocalInput?.(data));
     // 브라우저가 xterm textarea로 직접 흘린 대량 붙여넣기(onData)도
     // 있으므로, 큐에 통째로 안 들어가는 입력은 대용량 경로로 보낸다.
     if (!this.input.fitsNow(data)) {
       void this.input
         .enqueueLarge(data)
         .then((accepted) => {
-          if (accepted) this.callbacks.onLocalInput?.(data);
+          if (accepted) dispatch();
         })
         .catch((error) => this.callbacks.onInputError?.(error as Error));
       return;
     }
     try {
       this.input.enqueue(data);
-      this.callbacks.onLocalInput?.(data);
+      dispatch();
     } catch (error) {
       this.callbacks.onInputError?.(error as Error);
     }
@@ -1317,6 +1416,7 @@ export class SessionPipeline {
 
   /** Direct input path (paste). Same live-mode gate as keystrokes. */
   sendInput(data: string): boolean {
+    if (this.readOnly) return false;
     if (this.disposed || this.attaching || this.mode !== "live" || this.epoch === null) {
       this.callbacks.onInputBlocked?.();
       return false;
@@ -1331,12 +1431,21 @@ export class SessionPipeline {
     }
   }
 
+  /** Whether a paste can enter this pipeline now, before distributing it to sibling panes. */
+  canAcceptLargeInput(data: string): boolean {
+    if (this.readOnly || this.disposed) return false;
+    if (!this.attaching && this.mode === "live" && this.epoch !== null) return true;
+    return !this.exited && this.typeaheadChars + data.length <= TYPEAHEAD_MAX_CHARS;
+  }
+
   /**
    * 대용량 입력 경로(붙여넣기): 4 KiB 청크로 나눠 큐 여유를 기다리며
    * 보낸다(1 MiB paste 허용 상한과 64 KiB 큐 상한의 정합성 — W1-8).
    */
   async sendLargeInput(data: string, options: LargeInputOptions = {}): Promise<boolean> {
+    if (this.readOnly) return false;
     if (this.disposed || this.attaching || this.mode !== "live" || this.epoch === null) {
+      if (options.waitForAcceptance) return false;
       // 재생이 화면을 따라잡는 동안 붙여넣은 글도 친 키와 같이 버리지 않는다 — PTY는
       // 살아 있고, 모은 키 사이 순서대로 live에서 보낸다(배분은 sendPaste가 이미 했다).
       if (this.holdTypeahead(data, false, options)) return true;
@@ -1346,11 +1455,56 @@ export class SessionPipeline {
     this.screen.inputSent();
     try {
       // 괄호 여부는 지금(보내는 순간)의 터미널 모드로 정한다 — 모아 뒀다면 live가 된 뒤다.
-      return await this.input.enqueueLarge(options.bracketed?.() ? bracketedPaste(data) : data);
+      const generation = this.input.discardGeneration;
+      if (options.beforeEnqueue) {
+        // A guarded draft is one RPC: no later chunk may remain behind other input.
+        if (new TextEncoder().encode(data).length > INPUT_CHUNK_BYTES ||
+          !await this.input.waitForIdle(generation) || this.readOnly || this.disposed ||
+          this.attaching || this.mode !== "live" || this.epoch === null || !options.beforeEnqueue()) return false;
+      }
+      const accepted = await this.input.enqueueLarge(options.bracketed?.() ? bracketedPaste(data) : data);
+      return accepted && (!options.waitForAcceptance || await this.input.waitForIdle(generation));
     } catch (error) {
       this.callbacks.onInputError?.(error as Error);
       return false;
     }
+  }
+
+  /**
+   * A person's reviewed AI draft as one `summary.draft_send`, sent after every
+   * earlier input was answered and ahead of anything typed meanwhile. The
+   * daemon writes it only if the terminal printed nothing after `reviewedSeq`
+   * — capped at what this view has shown — so a draft never vouches for
+   * output nobody saw. Never retried and never sent through `session.input`.
+   * False: not sent for a local reason (not live, read-only, earlier input
+   * failed, `beforeSend` false). Daemon refusals throw with their code.
+   */
+  async sendReviewedDraft(data: string, reviewedSeq: SequenceValue, beforeSend: () => boolean): Promise<boolean> {
+    const sendDraft = this.client.summaryDraftSend?.bind(this.client);
+    if (!sendDraft) {
+      throw Object.assign(new Error("summary.draft_send is unavailable"), { code: "CAPABILITY_UNAVAILABLE" });
+    }
+    const bytes = new TextEncoder().encode(data);
+    const reviewed = parseSequence(reviewedSeq);
+    if (bytes.length === 0 || bytes.length > INPUT_CHUNK_BYTES || reviewed === null || !this.acceptsInputNow()) return false;
+    const sent = await this.input.exclusive(this.input.discardGeneration, async () => {
+      if (!this.acceptsInputNow() || !beforeSend()) return false;
+      this.screen.inputSent();
+      await sendDraft({
+        session_id: this.sessionId,
+        epoch: this.epoch!,
+        input_id: this.uuidFn(),
+        data_b64: bytesToBase64(bytes),
+        expected_output_seq: String(reviewed < this.throughSeq ? reviewed : this.throughSeq),
+      });
+      this.callbacks.onInputDelivered?.();
+      return true;
+    });
+    return sent === true;
+  }
+
+  private acceptsInputNow(): boolean {
+    return !this.readOnly && !this.disposed && !this.attaching && this.mode === "live" && this.epoch !== null;
   }
 
   /**
@@ -1362,6 +1516,7 @@ export class SessionPipeline {
   requestResize(cols: number, rows: number): void {
     // NaN(떼어진 host에서 fit)은 `<= 0`을 통과하므로 유한한 양수만 받는다.
     if (this.disposed || !(Number.isFinite(cols) && cols > 0 && Number.isFinite(rows) && rows > 0)) return;
+    this.resizeRequestVersion += 1;
     // Always replace the pending target, even if it matches the in-flight
     // size (A → B → A must discard B).
     this.proposedResize = { cols, rows };
@@ -1380,7 +1535,7 @@ export class SessionPipeline {
   }
 
   private flushResize(): void {
-    if (this.resizeInFlight || this.attaching || this.epoch === null || this.disposed) return;
+    if (this.resizeInFlight || this.attaching || this.epoch === null || this.disposed || this.readOnly) return;
     // 재생 중에도 최신 fit을 곧바로 보낸다: 크기 기록은 저널 꼬리에 붙어 재생이
     // 끝나는 그 자리에서 순서대로 적용되고, 그에 답한 TUI의 다시 그리기도 바로
     // 뒤에 실린다. live가 될 때까지 미루면 재생 내내 스냅샷/과거 격자로 그려졌다가
@@ -1418,8 +1573,8 @@ export class SessionPipeline {
         // 남고 커서 자리가 틀린다. PTY는 이미 그 크기이므로 이후 출력과 맞는다.
         if (this.disposed || this.epoch !== epoch) return;
         zoomPreviewFor(this.terminal)?.resizeAcknowledged();
-        const applied = Number(result?.applied_seq);
-        if (!Number.isFinite(applied) || applied > this.throughSeq) return;
+        const applied = parseSequence(result?.applied_seq);
+        if (applied === null || applied > this.throughSeq) return;
         if (this.pendingResizes > 0) return;
         const grid = this.terminal as { cols?: number; rows?: number };
         if (grid.cols === proposed.cols && grid.rows === proposed.rows) return;
@@ -1444,6 +1599,7 @@ export class SessionPipeline {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.notifyWriteDrained();
     cancelZoomPreview(this.terminal);
     this.clearOutputTimer();
     this.clearResizeRedraw();
@@ -1459,27 +1615,12 @@ export class SessionPipeline {
     this.input.dispose();
     this.earlyEvents = [];
     this.pending = [];
+    this.pendingHead = 0;
     this.pendingResizes = 0;
     this.clearResizeHold();
     this.received.clear();
     this.proposedResize = null;
   }
-}
-
-/**
- * `bytes` 안의 마지막 커서 표시/숨김 제어(`ESC[?25h` / `ESC[?25l`)를 뒤에서부터
- * 찾는다. 없으면 null. 레코드 경계에 걸친 제어는 보지 못한다(그러면 붙잡지
- * 않을 뿐이다).
- */
-function lastCursorVisibility(bytes: Uint8Array): "hidden" | "shown" | null {
-  for (let i = bytes.length - CURSOR_HIDE.length; i >= 0; i -= 1) {
-    if (bytes[i] !== 0x1b || bytes[i + 1] !== 0x5b || bytes[i + 2] !== 0x3f ||
-      bytes[i + 3] !== 0x32 || bytes[i + 4] !== 0x35) continue;
-    const last = bytes[i + 5];
-    if (last === CURSOR_HIDE[5]) return "hidden";
-    if (last === CURSOR_SHOW[5]) return "shown";
-  }
-  return null;
 }
 
 /**
@@ -1490,7 +1631,7 @@ function lastCursorVisibility(bytes: Uint8Array): "hidden" | "shown" | null {
  * 정해진 간격으로 유한하게 다시 보낸다 — 데몬은 그 거절을 dispatch 전에
  * 내므로 세션에 닿지 않았다(재전송 금지 계약과 충돌하지 않는다).
  *
- * 상한 검사는 "큐에 **남아 있는** 바이트"에만 적용한다 — 붙여넣기 허용
+ * 상한 검사는 큐에 남아 있거나 전송 중인 바이트에 적용한다 — 붙여넣기 허용
  * 상한(1 MiB)과 큐 상한(64 KiB)이 서로 어긋나 64 KiB를 넘는 paste가
  * 즉시 거부되던 결함의 수정(SOTA_GAP_REVIEW W1-8). 입력은 enqueue 시점에
  * 4 KiB 청크로 쪼개고, 대용량은 `enqueueLarge`가 큐 여유를 기다리며
@@ -1501,16 +1642,19 @@ export class InputQueue {
   private queuedBytes = 0;
   /**
    * 예산(PENDING_BUDGET) 거절로 되돌아와 재시도 간격을 기다리는 청크. 큐 밖
-   * 슬롯에 두고 그 바이트를 `reservedBytes`로 계상한다 — 대기자가 송신 중에
-   * 비워진 자리에 밀어 넣었다가 되돌아온 청크와 함께 상한을 넘기는 일을 막는다.
-   * 정상 송신은 예약하지 않는다(이른 깨움 입장 유지 — 파이프라인 처리).
+   * 슬롯에 두고 그 바이트를 `reservedBytes`로 계상한다.
    */
   private retryHead: { data: Uint8Array; retries: number } | null = null;
   private reservedBytes = 0;
+  /** 전송 중인 청크도 거절되면 돌아올 수 있어 수용량을 미리 확보한다. */
+  private inFlightBytes = 0;
   private inFlight = false;
   private disposed = false;
   private overflowed = false;
   private capacityWaiters: Array<() => void> = [];
+  /** 입력 하나의 마지막 청크가 큐에 들어가기 전 다음 입력이 끼어들지 않도록 한다. */
+  private largeInputActive = false;
+  private largeInputWaiters: Array<() => void> = [];
   /** 큐를 폐기하면 이전 용량 대기자도 남은 입력을 중단한다. */
   private discardCount = 0;
   /** 예산 재시도 예약 — 해제(dispose)하거나 다음 drain이 대신 흘리면 끊는다. */
@@ -1534,9 +1678,48 @@ export class InputQueue {
     return this.queuedBytes + this.reservedBytes;
   }
 
+  get discardGeneration(): number { return this.discardCount; }
+
+  async waitForIdle(generation: number): Promise<boolean> {
+    while (!this.disposed && this.discardCount === generation &&
+      (this.inFlight || this.chunks.length > 0 || this.retryTimer !== null || this.largeInputActive)) {
+      await this.waitForCapacity();
+    }
+    return !this.disposed && this.discardCount === generation;
+  }
+
+  /**
+   * Run `work` once every earlier chunk was answered, holding the large-input
+   * slot so input arriving meanwhile queues behind it. Null when the queue was
+   * discarded first (an earlier input failed or ownership was lost).
+   */
+  async exclusive<T>(generation: number, work: () => Promise<T>): Promise<T | null> {
+    if (this.disposed) return null;
+    if (this.largeInputActive) {
+      await new Promise<void>((resolve) => this.largeInputWaiters.push(resolve));
+    } else {
+      this.largeInputActive = true;
+    }
+    try {
+      while (!this.disposed && this.discardCount === generation &&
+        (this.inFlight || this.chunks.length > 0 || this.retryTimer !== null)) {
+        await this.waitForCapacity();
+      }
+      if (this.disposed || this.discardCount !== generation) return null;
+      return await work();
+    } finally {
+      const next = this.largeInputWaiters.shift();
+      if (next) next();
+      else {
+        this.largeInputActive = false;
+        this.notifyCapacity();
+      }
+    }
+  }
+
   /** 이 입력 전체가 지금 큐에 들어가는가(동기 경로 유지 판정). */
   fitsNow(text: string): boolean {
-    if (this.disposed) return false;
+    if (this.disposed || this.largeInputActive) return false;
     // 전체 길이로 판정한다 — 첫 청크만 보면 중간 크기 입력이 동기 경로에서
     // 도중에 넘쳐 꼬리를 잃는다(대용량 경로는 용량을 기다린다).
     return this.canFit(new TextEncoder().encode(text).length);
@@ -1544,6 +1727,10 @@ export class InputQueue {
 
   enqueue(text: string): void {
     if (this.disposed) return;
+    if (this.largeInputActive) {
+      void this.enqueueLarge(text).catch((error) => this.onError?.(error));
+      return;
+    }
     const bytes = new TextEncoder().encode(text);
     try {
       let offset = 0;
@@ -1565,24 +1752,38 @@ export class InputQueue {
   async enqueueLarge(text: string): Promise<boolean> {
     if (this.disposed) return false;
     const discardCount = this.discardCount;
-    const bytes = new TextEncoder().encode(text);
-    let offset = 0;
-    while (!this.disposed && this.discardCount === discardCount) {
-      if (offset === bytes.length) return true;
-      const slice = bytes.subarray(offset, Math.min(offset + INPUT_CHUNK_BYTES, bytes.length));
-      if (!this.canFit(slice.length)) {
-        await this.waitForCapacity();
-        continue;
-      }
-      this.pushChunk(slice);
-      offset += slice.length;
-      void this.drain();
+    if (this.largeInputActive) {
+      await new Promise<void>((resolve) => this.largeInputWaiters.push(resolve));
+    } else {
+      this.largeInputActive = true;
     }
-    return false;
+    try {
+      const bytes = new TextEncoder().encode(text);
+      let offset = 0;
+      while (!this.disposed && this.discardCount === discardCount) {
+        if (offset === bytes.length) return true;
+        const slice = bytes.subarray(offset, Math.min(offset + INPUT_CHUNK_BYTES, bytes.length));
+        if (!this.canFit(slice.length)) {
+          await this.waitForCapacity();
+          continue;
+        }
+        this.pushChunk(slice);
+        offset += slice.length;
+        void this.drain();
+      }
+      return false;
+    } finally {
+      const next = this.largeInputWaiters.shift();
+      if (next) next();
+      else {
+        this.largeInputActive = false;
+        this.notifyCapacity();
+      }
+    }
   }
 
   private canFit(len: number): boolean {
-    return this.queuedBytes + this.reservedBytes + len <= INPUT_QUEUE_BYTES;
+    return this.queuedBytes + this.reservedBytes + this.inFlightBytes + len <= INPUT_QUEUE_BYTES;
   }
 
   private pushChunk(chunk: Uint8Array): void {
@@ -1611,6 +1812,7 @@ export class InputQueue {
     this.inFlight = true;
     try {
       while (this.chunks.length > 0 && !this.disposed) {
+        const discardCount = this.discardCount;
         const head = this.chunks[0];
         let chunk = head.data;
         if (chunk.length > INPUT_CHUNK_BYTES) {
@@ -1620,18 +1822,20 @@ export class InputQueue {
           this.chunks.shift();
         }
         this.queuedBytes -= chunk.length;
-        // 큐에서 빠진 시점에 수용량 대기자를 깨운다(전송 완료를 기다리면
-        // 느린 전송 하나가 뒤따르는 대량 입력을 불필요하게 막는다) — 되돌아올
-        // 수 있는 청크(예산 재시도)는 reservedBytes로 자리를 지킨다.
-        this.notifyCapacity();
+        this.inFlightBytes = chunk.length;
         try {
           const reply = await this.send(chunk);
+          this.inFlightBytes = 0;
+          this.notifyCapacity();
           // 750 ms 상한의 Queued는 받아들여졌을 뿐 아직 쓰이지 않았다 — 막힘
           // 배지를 끄는 '전달' 신호로 세지 않는다(간헐적 진행에서 배지 진동 방지).
-          if ((reply as { queued?: unknown } | void)?.queued !== true) {
+          if (!this.disposed && discardCount === this.discardCount &&
+              (reply as { queued?: unknown } | void)?.queued !== true) {
             this.onDelivered?.();
           }
         } catch (error) {
+          this.inFlightBytes = 0;
+          if (discardCount !== this.discardCount) continue;
           const backoff = backpressureRetryOf(error);
           if (backoff !== null && head.retries < INPUT_BACKPRESSURE_RETRIES && !this.disposed) {
             // 연결 단위 입력 예산: 이 청크는 거절됐을 뿐 PTY에는 닿지
@@ -1675,6 +1879,17 @@ export class InputQueue {
 
   get didOverflow(): boolean {
     return this.overflowed;
+  }
+
+  discardPending(): void {
+    this.discardCount++;
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.retryHead = null;
+    this.chunks = [];
+    this.queuedBytes = 0;
+    this.reservedBytes = 0;
+    this.notifyCapacity();
   }
 
   dispose(): void {

@@ -36,14 +36,16 @@ const DETACHED_CODES = new Set(["STALE_EPOCH", "NOT_INPUT_OWNER", "DAEMON_UNAVAI
 
 export function classifyInputRejection(error: Error): InputRejection {
   const { code, details } = error as Error & { code?: unknown; details?: { reason_code?: unknown } };
-  if ((typeof code === "string" && DETACHED_CODES.has(code)) || error.message === "not attached") {
+  if (typeof code === "string" && DETACHED_CODES.has(code)) {
     return "detached";
   }
   const reason = details?.reason_code;
   if (reason === INPUT_REJECTION_REASONS.stalled) return "stalled";
   if (reason === INPUT_REJECTION_REASONS.guardSuspended) return "suspended";
-  if (reason === INPUT_REJECTION_REASONS.queueFull) return "other";
+  // 명시된 다른 원인은 메시지만 보고 막힘·일시정지로 추측하지 않는다.
+  if (typeof reason === "string" && reason.length > 0) return "other";
   // reason_code를 싣지 않는 구 데몬: 메시지로 같은 두 경우를 알아본다.
+  if (error.message === "not attached") return "detached";
   if (code === "BUSY" && error.message === "input queue is full") return "stalled";
   if (code === "INVALID_STATE" && error.message.includes("suspended by the resource guard")) return "suspended";
   return "other";

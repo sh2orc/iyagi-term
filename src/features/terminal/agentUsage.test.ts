@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { AgentStatus } from "../../generated/AgentStatus";
-import { blockedWindow, tabUsageLimitResetsAt, usageLimitVisible } from "./agentUsage";
+import { blockedWindow, paneUsageLimitResetsAt, tabUsageLimitResetsAt, usageLimitVisible } from "./agentUsage";
 import { makeRoot, type PaneLike } from "./agentUsageTestUtils";
 
 function agent(limits: AgentStatus["usage_limits"]): AgentStatus {
@@ -60,10 +60,13 @@ describe("blockedWindow", () => {
     expect(tabUsageLimitResetsAt({ a: { agent: quota } }, makeRoot(["a"]), 200000)).toBe(300000);
   });
 
-  it("리셋을 모르는 창은 정적 폴백 — 시각을 아는 창이 있으면 진다", () => {
+  it("같은 pane에서 막힌 한도의 리셋을 하나라도 모르면 정적 표시를 쓴다", () => {
     expect(blockedWindow(agent(limits([100, null])))?.resets_at_unix_ms).toBeNull();
-    const timed = blockedWindow(agent(limits([100, null], [100, 700])), 0);
-    expect(timed?.resets_at_unix_ms).toBe(700);
+    for (const quota of [limits([100, null], [100, 700]), limits([100, 700], [100, null])]) {
+      expect(blockedWindow(agent(quota), 0)?.resets_at_unix_ms).toBeNull();
+      expect(paneUsageLimitResetsAt(agent(quota), 0)).toBeNull();
+    }
+    expect(paneUsageLimitResetsAt(agent(limits([100, 700], [99, null])), 0)).toBe(700);
   });
 });
 

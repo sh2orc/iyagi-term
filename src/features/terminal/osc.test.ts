@@ -53,6 +53,12 @@ describe("cwdFromOsc7", () => {
     expect(cwdFromOsc7("http://example.com/x")).toBeNull();
     expect(cwdFromOsc7("not a url")).toBeNull();
   });
+  it("디코딩한 경로의 제어 문자는 거부하고 일반 Unicode 경로는 보존한다", () => {
+    for (const path of ["file:///work/%00bad", "file:///work/%0Abad", "file:///work/%C2%85bad"]) {
+      expect(cwdFromOsc7(path)).toBeNull();
+    }
+    expect(cwdFromOsc7("file:///work/%ED%95%9C%EA%B8%80%20repo")).toBe("/work/한글 repo");
+  });
 });
 
 describe("acceptReportedCwd — 다음 pane의 시작 cwd로 써도 되는가(W3 Windows)", () => {
@@ -71,5 +77,11 @@ describe("acceptReportedCwd — 다음 pane의 시작 cwd로 써도 되는가(W3
     expect(acceptReportedCwd("/Users/u", "darwin")).toBe("/Users/u");
     expect(acceptReportedCwd("C:\\Users\\u", "darwin")).toBeNull();
     expect(acceptReportedCwd("relative/dir", "linux")).toBeNull();
+  });
+  it("저장된 경로에도 제어 문자가 있으면 플랫폼에 관계없이 거부한다", () => {
+    expect(acceptReportedCwd("/work/\u0000bad", "darwin")).toBeNull();
+    expect(acceptReportedCwd("/work/\u0085bad", "linux")).toBeNull();
+    expect(acceptReportedCwd("C:\\work\\bad\nname", "windows")).toBeNull();
+    expect(acceptReportedCwd("/work/한글 repo", "linux")).toBe("/work/한글 repo");
   });
 });

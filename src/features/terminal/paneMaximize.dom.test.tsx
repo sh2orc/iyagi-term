@@ -69,6 +69,25 @@ describe("창 최대화", () => {
     expect(shown()).toEqual(["a", "b", "c"]);
   });
 
+  it("최대화한 창을 다른 탭으로 옮기면 풀린다 — 옮겨 간 탭의 원래 창이 가려지지 않는다", () => {
+    run(() => toggleMaximizedPane("b"));
+    // 창 이동은 초점을 옮긴 창에 둔 채 그 탭을 보여 준다.
+    run(() => {
+      useWorkbenchStore.getState().movePaneToTab("b", "solo", "moved");
+      useWorkbenchStore.setState({ activeTabId: "solo", focusedLeafId: "b" });
+    });
+    run(() => root.render(<SplitContainer tabId="solo" />));
+    expect(useMaximizedPane.getState().leafId).toBeNull();
+    expect(shown()).toEqual(["z", "b"]);
+  });
+
+  it("탭 이름을 바꾸는 등 창이 같은 탭에 머무는 변경에는 최대화가 유지된다", () => {
+    run(() => toggleMaximizedPane("b"));
+    run(() => useWorkbenchStore.getState().renameTab("tab", "renamed"));
+    expect(useMaximizedPane.getState().leafId).toBe("b");
+    expect(shown()).toEqual(["b3"]);
+  });
+
   it("창이 하나뿐인 탭, 보고 있지 않은 탭의 창, 빈 초점에는 아무 일도 없다", () => {
     run(() => toggleMaximizedPane("z"));
     run(() => toggleMaximizedPane(null));

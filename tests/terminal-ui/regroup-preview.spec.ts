@@ -19,6 +19,8 @@ test("a project change during regroup requires a fresh preview before applying",
   const dialog = page.getByRole("dialog");
   const apply = dialog.getByRole("button", { name: /^(Regroup|다시 묶기)$/ });
   await preview.click();
+  await expect(dialog).toHaveAccessibleName(/^(Regroup tabs by project|프로젝트별로 탭 다시 묶기)$/);
+  await expect(dialog).toHaveAccessibleDescription(/^(Gathers terminal panes|터미널 창을 현재 작업 폴더)/);
   await expect(dialog.getByText("api", { exact: true })).toBeVisible();
 
   await reportCwd(page, "/projects/docs");

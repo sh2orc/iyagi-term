@@ -334,6 +334,10 @@ function editChanged(base: AutomationRule["spec"], latest: AutomationRule["spec"
   return JSON.stringify(base) !== JSON.stringify(latest);
 }
 
+function editLockName(ruleId: string): string {
+  return `iyagi:automation-edit:${ruleId}`;
+}
+
 async function saveRuleEdit(
   client: AutomationPageClient, ruleId: string, base: AutomationFormState["editBase"],
   spec: AutomationRule["spec"], warn: (key: string) => void,
@@ -361,7 +365,7 @@ async function saveRuleEdit(
   };
   // 조회와 저장을 같은 잠금 안에서 수행한다. 대기시킨 초안이 나중에 저장되지 않게 한다.
   if (!navigator.locks) return checkAndWrite();
-  return navigator.locks.request(`iyagi:automation-edit:${ruleId}`, { ifAvailable: true }, lock => {
+  return navigator.locks.request(editLockName(ruleId), { ifAvailable: true }, lock => {
     if (lock) return checkAndWrite();
     warn("automation.form.editBusy");
     return null;
@@ -452,6 +456,15 @@ function executionLocks(rules: readonly AutomationRule[], pending: readonly Pend
 
 function isCoolingDown(target: AutomationTargetState): boolean {
   return target.phase === "held" && target.reason_code === "cooldown";
+}
+
+// 전체 전송은 일부 대상만 제외해서 요청할 수 없다. 재시도는 지정한 터미널만 차지한다.
+function executionSessions(rule: AutomationRule, sessionId?: string): string[] {
+  if (sessionId != null) {
+    const target = rule.targets.find(item => item.session_id === sessionId);
+    return rule.spec.writer && target && canRetryAiTarget(target) ? [sessionId] : [];
+  }
+  return repeatSendRisk(rule) ? [] : rule.targets.filter(canFireTargetNow).map(target => target.session_id);
 }
 
 function sameSelection(saved: readonly string[], selected: readonly string[]): boolean {
@@ -674,6 +687,9 @@ export function AutomationPage({ client, handoffController }: {
   }, [form.goal, wantsAi]);
   const { processing } = locks;
   const rulesById = useMemo(() => new Map(rules.map((rule) => [rule.rule_id, rule])), [rules]);
+  // 마지막으로 그린 규칙을 읽되, 목록 갱신마다 모든 기록 행의 재시도 콜백을 바꾸지 않는다.
+  const displayedRules = useRef(rulesById);
+  useLayoutEffect(() => { displayedRules.current = rulesById; }, [rulesById]);
   const editing = form.editingRuleId !== null;
   const saving = useStore(saves, ids => form.editingRuleId !== null && ids.includes(form.editingRuleId));
   const editedRule = form.editingRuleId === null ? undefined : rulesById.get(form.editingRuleId);
@@ -1084,15 +1100,10 @@ export function AutomationPage({ client, handoffController }: {
   const runExecution = useCallback(async (ruleId: string, execute: () => Promise<void>, sessionId?: string) => {
     // 다음 렌더 전에 다른 카드나 기록에서 실행할 수도 있어 클릭 시점에 다시 확인한다.
     const { rules, error } = useAutomationStore.getState();
-    const rule = rules.find(item => item.rule_id === ruleId);
-    if (error !== null || rule?.status !== "active") return;
-    if (sessionId != null) {
-      const target = rule.targets.find(item => item.session_id === sessionId);
-      if (!rule.spec.writer || !target || !canRetryAiTarget(target)) return;
-    } else if (repeatSendRisk(rule)) return;
+    const rule = displayedRules.current.get(ruleId);
+    if (!client || error !== null || rule?.status !== "active" || !rules.includes(rule)) return;
     const current = executionLocks(rules, fires.getState());
-    // 전체 전송은 일부 대상만 제외해서 요청할 수 없다. 재시도는 지정한 터미널만 차지한다.
-    const sessions = sessionId != null ? [sessionId] : rule.targets.filter(canFireTargetNow).map(target => target.session_id);
+    const sessions = executionSessions(rule, sessionId);
     if (current.ruleIds.has(ruleId) || !sessions.length || sessions.some(id => current.sessions.has(id))) return;
     const request = { ruleId, sessions: draftsOnly(rule) ? [] : sessions };
     fires.setState(requests => [...requests, request], true);
@@ -1107,10 +1118,16 @@ export function AutomationPage({ client, handoffController }: {
       const keys = [
         `iyagi:automation:${ruleId}`,
         ...[...new Set(request.sessions)].sort().map(id => `iyagi:automation-session:${id}`),
+        editLockName(ruleId),
       ];
       const acquire = async (index: number): Promise<void> => {
         await webLocks.request(keys[index], { ifAvailable: true }, async lock => {
           if (!lock) {
+            if (index === keys.length - 1) {
+              flashToast(t("automation.toast.checkRule"));
+              await useAutomationStore.getState().refresh(client);
+              return;
+            }
             flashToast(t(index === 0 ? "automation.toast.otherTab" : "automation.toast.otherRuleTab"));
             return;
           }
@@ -1122,6 +1139,19 @@ export function AutomationPage({ client, handoffController }: {
             return;
           }
           if (index + 1 < keys.length) return acquire(index + 1);
+
+          // 저장 응답·탭 알림보다 먼저 누를 수 있다. 저장과 같은 잠금 안에서
+          // 화면에 보였던 설정과 전송 범위를 다시 확인하고 제출까지 잠금을 유지한다.
+          await latest.refresh(client);
+          const verified = useAutomationStore.getState();
+          const saved = verified.rules.find(item => item.rule_id === ruleId);
+          const otherLocks = executionLocks(verified.rules, fires.getState().filter(item => item !== request));
+          if (verified.error !== null || saved?.status !== "active" || editChanged(rule.spec, saved.spec) ||
+            !sameSelection(sessions, executionSessions(saved, sessionId)) ||
+            otherLocks.ruleIds.has(ruleId) || sessions.some(id => otherLocks.sessions.has(id))) {
+            flashToast(t("automation.toast.checkRule"));
+            return;
+          }
           await execute();
         });
       };
@@ -1132,7 +1162,7 @@ export function AutomationPage({ client, handoffController }: {
     } finally {
       fires.setState(requests => requests.filter(item => item !== request), true);
     }
-  }, [fires, t]);
+  }, [client, fires, t]);
 
   const runRuleAction = useCallback(async (ruleId: string, action: AutomationAction) => {
     if (action !== "fire_now") return dispatchRuleAction(ruleId, action);

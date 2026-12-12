@@ -1445,6 +1445,72 @@ describe("AutomationPage", () => {
     expect(send.disabled).toBe(false);
   });
 
+  it.each(["fire_now", "retry_target"])("저장 알림이 늦어도 %s 직전에 같은 시각의 다른 설정을 거절한다", async action => {
+    const held = new Set<string>();
+    vi.stubGlobal("navigator", { locks: {
+      request: async (name: string, _options: LockOptions, callback: LockGrantedCallback<Promise<void>>) => {
+        held.add(name);
+        try {
+          await callback({ name, mode: "exclusive" });
+        } finally {
+          held.delete(name);
+        }
+      },
+    } });
+    const ai = rule({
+      spec: { ...rule().spec, writer: { goal: "기존 목표" }, text: "" },
+      targets: [{ session_id: "sess-a", phase: "watching", reason_code: "ai-error", fires: 0 }],
+    });
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    const send = () => buttonByText(el, t(action === "fire_now" ? "automation.list.fireNow" : "automation.target.retry"));
+    const saved = { ...ai, spec: { ...ai.spec, writer: { goal: "새 목표" } } };
+    const editLock = `iyagi:automation-edit:${ai.rule_id}`;
+    const checks: boolean[] = [];
+    client.automationList.mockImplementation(async () => {
+      checks.push(held.has(editLock));
+      return { rules: [saved], history: [] };
+    });
+    await click(send());
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.checkRule"));
+    expect(el.querySelector(".automation-rule")?.textContent).toContain("새 목표");
+    expect(checks).toEqual([true]);
+    expect(held.size).toBe(0);
+
+    // 진행 시각만 바뀌면 다시 누른 요청은 허용하되, 제출까지 편집 잠금을 놓지 않는다.
+    client.automationList.mockResolvedValue({ rules: [{ ...saved, updated_at_ms: 2 }], history: [] });
+    client.automationUpdate.mockImplementation(async () => {
+      checks.push(held.has(editLock));
+      return saved;
+    });
+    await click(send());
+    expect(checks).toEqual([true, true]);
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(held.size).toBe(0);
+  });
+
+  it.each(["offline", "targets"])("제출 직전 조회에 실패하거나 전송 대상이 달라지면 중단한다 (%s)", async change => {
+    vi.stubGlobal("navigator", { locks: {
+      request: (name: string, _options: LockOptions, callback: LockGrantedCallback<Promise<void>>) =>
+        callback({ name, mode: "exclusive" }),
+    } });
+    const ai = rule({
+      spec: { ...rule().spec, target: { kind: "all" }, writer: { goal: "검토" }, text: "" },
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 0 }],
+    });
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    if (change === "offline") client.automationList.mockRejectedValueOnce(new Error("offline"));
+    else client.automationList.mockResolvedValueOnce({
+      rules: [{ ...ai, targets: [{ ...ai.targets[0], session_id: "sess-b" }] }], history: [],
+    });
+    await click(buttonByText(el, t("automation.list.fireNow")));
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.checkRule"));
+    expect(useAutomationStore.getState().error).toBe(change === "offline" ? "offline" : null);
+  });
+
   it("탭 간 잠금을 얻기 전에 규칙이 멈추면 이전 요청을 실행하지 않는다", async () => {
     const ai = rule({ spec: { ...rule().spec, writer: { goal: "검토" }, text: "" } });
     const client = fakeClient({ rules: [ai], history: [] });

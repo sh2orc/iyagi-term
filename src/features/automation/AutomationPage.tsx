@@ -930,7 +930,7 @@ export function AutomationPage({ client, handoffController }: {
     [confirmDelete, currentForm, resetForm, run, setForm, t],
   );
 
-  const openRuleForm = useCallback(
+  const loadRuleForm = useCallback(
     (rule: AutomationRule, mode: "edit" | "copy", fixConnection = false) => {
       if (mode === "copy" || currentForm().editingRuleId !== rule.rule_id) {
         const draft = formFromRule(rule, live, Date.now());
@@ -948,44 +948,52 @@ export function AutomationPage({ client, handoffController }: {
     [currentForm, live, setForm],
   );
 
-  const historyEditDialog = useRef<HTMLDialogElement>(null);
-  const [historyEdit, setHistoryEdit] = useState<{
+  const replacementDialog = useRef<HTMLDialogElement>(null);
+  const [replacement, setReplacement] = useState<{
     id: string; draft: AutomationFormState; client: AutomationPageClient | null;
+    mode: "history" | "edit" | "copy"; fixConnection: boolean;
   } | null>(null);
-  // 기록에는 표시할 이름만 넘긴다. 대상이 갱신될 때마다 모든 기록에 새 규칙 객체를 넘기지 않고,
-  // 편집할 때는 같은 이름으로 설정이 바뀐 경우까지 포함해 최신 규칙을 연다.
-  const editHistoryRule = useCallback((id: string) => {
+  const openRuleForm = useCallback((rule: AutomationRule, mode: "history" | "edit" | "copy", fixConnection = false) => {
     const { rules, draft } = useAutomationStore.getState();
-    const rule = rules.find(item => item.rule_id === id);
-    if (!rule) return;
-    if (draft && draft.editingRuleId !== id) {
-      setHistoryEdit({ id, draft, client });
-      return;
+    if (draft && (mode === "copy" || draft.editingRuleId !== rule.rule_id)) {
+      // 같은 규칙도 복사하면 저장된 목표로 돌아간다. 전송 방식 전환으로 가려진 목표도 보호한다.
+      const saved = rules.find(item => item.rule_id === draft.editingRuleId);
+      if (mode === "history" || draft.goal !== (saved?.spec.writer?.goal ?? "")) {
+        setReplacement({ id: rule.rule_id, draft, client, mode, fixConnection });
+        return;
+      }
     }
-    openRuleForm(rule, "edit");
-  }, [client, openRuleForm]);
+    loadRuleForm(rule, mode === "copy" ? "copy" : "edit", fixConnection);
+  }, [client, loadRuleForm]);
 
-  // 기록 목록이 폴링으로 교체되어도 확인 대상은 규칙 ID와 당시 초안에 묶어 둔다.
+  // 기록에는 표시할 이름만 넘기고, 편집을 요청할 때 최신 규칙을 읽는다.
+  const editHistoryRule = useCallback((id: string) => {
+    const rule = useAutomationStore.getState().rules.find(item => item.rule_id === id);
+    if (rule) openRuleForm(rule, "history");
+  }, [openRuleForm]);
+
+  // 목록 갱신 중에도 확인 대상은 규칙 ID와 당시 초안에 묶어 둔다.
+  const replacementRule = replacement && rulesById.get(replacement.id);
   useLayoutEffect(() => {
-    const dialog = historyEditDialog.current;
-    if (!historyEdit || !dialog) return;
-    if (historyEdit.client !== client || historyEdit.draft !== form || !rulesById.has(historyEdit.id)) {
-      dialog.close();
-      setHistoryEdit(null);
+    const dialog = replacementDialog.current;
+    if (!replacement) return;
+    if (replacement.client !== client || replacement.draft !== form || !replacementRule) {
+      dialog?.close();
+      setReplacement(null);
       formHeadingRef.current?.focus();
-    } else if (!dialog.open) {
+    } else if (dialog && !dialog.open) {
       dialog.showModal();
     }
-  }, [historyEdit, client, form, rulesById]);
+  }, [replacement, client, form, replacementRule]);
 
-  const confirmHistoryEdit = () => {
-    if (!historyEdit || historyEdit.client !== client) return;
+  const confirmReplacement = () => {
+    if (!replacement || replacement.client !== client) return;
     const { rules, draft } = useAutomationStore.getState();
-    const rule = rules.find(item => item.rule_id === historyEdit.id);
-    historyEditDialog.current?.close();
-    setHistoryEdit(null);
-    if (rule && draft === historyEdit.draft && !busy && !pendingKeys.has(ruleErrorKey(rule.rule_id))) {
-      openRuleForm(rule, "edit");
+    const rule = rules.find(item => item.rule_id === replacement.id);
+    replacementDialog.current?.close();
+    setReplacement(null);
+    if (rule && draft === replacement.draft && !busy && !pendingKeys.has(ruleErrorKey(rule.rule_id))) {
+      loadRuleForm(rule, replacement.mode === "copy" ? "copy" : "edit", replacement.fixConnection);
     }
   };
 
@@ -1834,14 +1842,18 @@ export function AutomationPage({ client, handoffController }: {
           </details>
         </section>
       </div>
-      {historyEdit && (
-        <dialog ref={historyEditDialog} className="automation-history-edit"
+      {replacement && replacementRule && (
+        <dialog ref={replacementDialog} className="automation-history-edit"
           aria-labelledby="history-edit-title" aria-describedby="history-edit-warning"
-          onKeyDown={event => event.stopPropagation()} onClose={() => setHistoryEdit(null)}>
-          <h3 id="history-edit-title">{t("automation.history.openRule", { name: historyRules.get(historyEdit.id) ?? "" })}</h3>
-          <p id="history-edit-warning">{t("automation.history.replaceWarning")}</p>
-          <button type="button" onClick={() => historyEditDialog.current?.close()}>{t("automation.history.keepDraft")}</button>
-          <button type="button" className="danger" onClick={confirmHistoryEdit}>{t("automation.history.replaceDraft")}</button>
+          onKeyDown={event => event.stopPropagation()} onClose={() => setReplacement(null)}>
+          <h3 id="history-edit-title">{t(replacement.mode === "copy" ? "automation.list.openCopy" : "automation.history.openRule", {
+            name: replacement.mode === "history" ? historyRules.get(replacement.id) ?? "" : ruleTitle(replacementRule.spec, t),
+          })}</h3>
+          <p id="history-edit-warning">{t(replacement.mode === "history" ? "automation.history.replaceWarning" : "automation.list.replaceWarning")}</p>
+          <button type="button" onClick={() => replacementDialog.current?.close()}>{t("automation.history.keepDraft")}</button>
+          <button type="button" className="danger" onClick={confirmReplacement}>
+            {t(replacement.mode === "copy" ? "automation.list.replaceCopy" : "automation.history.replaceDraft")}
+          </button>
         </dialog>
       )}
     </main>

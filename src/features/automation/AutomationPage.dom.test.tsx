@@ -1500,6 +1500,33 @@ describe("AutomationPage", () => {
     expect(el.querySelector<HTMLTextAreaElement>("#automation-goal")?.value).toBe("새 목표");
   });
 
+  it.each(["copy", "edit"] as const)("카드에서 목표를 덮어쓰기 전에 확인하고 선택한 방식으로 최신 규칙을 연다 (%s)", async mode => {
+    const saved = rule({ spec: { ...rule().spec, text: "", writer: { goal: "기존 목표" } } });
+    const other = { ...saved, rule_id: "r-2" };
+    const client = fakeClient({ rules: [saved, other], history: [] });
+    const el = await render(client);
+    const cards = el.querySelectorAll<HTMLElement>(".automation-rule");
+    await click(buttonByText(cards[0], t("automation.list.edit")));
+    const goal = () => el.querySelector<HTMLTextAreaElement>("#automation-goal")!;
+    setValue(goal(), "저장 전 수정");
+    const trigger = mode === "copy" ? buttonByText(cards[0], t("automation.list.copy")) : buttonByText(cards[1], t("automation.list.edit"));
+    await click(trigger);
+    await click(buttonByText(el, t("automation.history.keepDraft")));
+    expect(goal().value).toBe("저장 전 수정");
+    expect(useAutomationStore.getState().draft?.editingRuleId).toBe(saved.rule_id);
+
+    await click(trigger);
+    const target = mode === "copy" ? saved : other;
+    act(() => useAutomationStore.setState({
+      rules: [{ ...target, spec: { ...target.spec, writer: { goal: "최신 목표" } } }],
+    }));
+    await click(buttonByText(el, t(mode === "copy" ? "automation.list.replaceCopy" : "automation.history.replaceDraft")));
+    expect(goal().value).toBe("최신 목표");
+    expect(useAutomationStore.getState().draft?.editingRuleId).toBe(mode === "copy" ? null : other.rule_id);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(client.automationCreate).not.toHaveBeenCalled();
+  });
+
   it("기록에서 초안 교체를 취소하면 입력을 유지하고 확인하면 최신 규칙만 연다", async () => {
     const saved = rule({ spec: { ...rule().spec, text: "", writer: { goal: "기존 목표" } } });
     const client = fakeClient({

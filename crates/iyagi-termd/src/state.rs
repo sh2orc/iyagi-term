@@ -5,8 +5,8 @@
 //! registry locks while performing storage/platform calls. Cross-cutting
 //! operations (launch, finalize) run on dedicated blocking threads.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -363,11 +363,17 @@ pub const FINISHED_WORKLOADS_RETAINED: usize = 64;
 /// 드롭되면 자리를 돌려준다.
 pub struct LaunchSlot<'a> {
     state: &'a DaemonState,
+    /// 이 자리로 시작하는 실행이 등록할 id.
+    pub workload_id: WorkloadId,
 }
 
 impl Drop for LaunchSlot<'_> {
     fn drop(&mut self) {
-        self.state.launches_in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.state
+            .launches_in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.workload_id);
     }
 }
 
@@ -378,6 +384,17 @@ pub struct FocusReport {
     pub focused: Option<SessionId>,
     /// 화면에 보이는 세션 전부(포커스 포함, 정렬·중복 제거). 구 앱은 비운다.
     pub visible: Vec<SessionId>,
+}
+
+/// Registered workloads that have not ended.
+fn active_count(workloads: &HashMap<WorkloadId, Arc<Mutex<WorkloadEntry>>>) -> usize {
+    workloads
+        .values()
+        .filter(|e| {
+            let guard = e.lock().unwrap_or_else(|p| p.into_inner());
+            !guard.state.is_terminal()
+        })
+        .count()
 }
 
 /// 세션 id 목록을 정렬하고 중복을 지운다.
@@ -533,8 +550,8 @@ pub struct DaemonState {
     pub governance_ledger: crate::governance_ledger::GovernanceLedger,
     /// 종료 경로가 시작됐다 — 이미 계획된 자동 정지·양보도 적용하지 않는다.
     pub governance_closing: AtomicBool,
-    /// 세션 상한을 통과했지만 아직 등록되지 않은 실행 수([`LaunchSlot`]).
-    pub launches_in_flight: AtomicU32,
+    /// 세션 상한을 통과해 시작하는 중인 실행([`LaunchSlot`]).
+    pub launches_in_flight: Mutex<HashSet<WorkloadId>>,
     /// 직접 셸의 관측 멤버(루트 트리 + 부모가 바뀌어 트리 밖으로 나간 예전
     /// 멤버 + 워크로드 env 태그가 붙은 고아). 텔레메트리 스레드가 2초마다
     /// 갱신하고, 계량 공급자와 정지·양보 적용이 함께 읽는다.
@@ -1162,43 +1179,35 @@ impl DaemonState {
         }
     }
 
-    /// Count of non-terminal workloads (session-limit admission).
     /// 세션 상한 안에서 실행 하나의 자리를 잡는다. 상한 검사와 등록 사이에
     /// 동시 실행이 끼어들어 둘 다 통과하지 않게 한다(예전에는 각자 센 뒤
-    /// 각자 등록해 상한을 넘을 수 있었다). 슬롯이 살아 있는 동안 그 실행은
-    /// 활성 수에 더해진다 — 등록 뒤 잠시 이중으로 세는 쪽(보수적)이다.
+    /// 각자 등록해 상한을 넘을 수 있었다). 슬롯의 id로 등록된 실행은 활성 수가
+    /// 이미 세므로 시작하는 중이어도 더하지 않는다. 둘 다 세면 실행 하나가 두
+    /// 자리를 차지해, 잇달아 여는 터미널이 자리가 남아 있어도 거절된다.
     pub fn reserve_launch_slot(&self) -> Option<LaunchSlot<'_>> {
-        let limit = self.config.session_limit() as usize;
-        loop {
-            let in_flight = self.launches_in_flight.load(Ordering::Acquire);
-            if self.active_workload_count() + in_flight as usize >= limit {
-                return None;
-            }
-            if self
-                .launches_in_flight
-                .compare_exchange(
-                    in_flight,
-                    in_flight + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                return Some(LaunchSlot { state: self });
-            }
+        let workloads = self.workloads.lock().unwrap_or_else(|p| p.into_inner());
+        let mut in_flight = self
+            .launches_in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let unregistered = in_flight
+            .iter()
+            .filter(|id| !workloads.contains_key(*id))
+            .count();
+        if active_count(&workloads) + unregistered >= self.config.session_limit() as usize {
+            return None;
         }
+        let workload_id = WorkloadId::generate();
+        in_flight.insert(workload_id.clone());
+        Some(LaunchSlot {
+            state: self,
+            workload_id,
+        })
     }
 
+    /// Count of non-terminal workloads (idle exit).
     pub fn active_workload_count(&self) -> usize {
-        self.workloads
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .filter(|e| {
-                let guard = e.lock().unwrap_or_else(|p| p.into_inner());
-                !guard.state.is_terminal()
-            })
-            .count()
+        active_count(&self.workloads.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// Broadcast `queue.changed` with the current queue snapshot.

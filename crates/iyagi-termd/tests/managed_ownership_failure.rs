@@ -1,4 +1,5 @@
 //! A managed target must not start without durable process ownership.
+#![cfg(unix)]
 
 mod common;
 
@@ -6,7 +7,6 @@ use common::{launch_request, Client, DaemonProc};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
 #[test]
 fn ownership_write_failure_aborts_managed_target_before_release() {
     let daemon = DaemonProc::spawn(

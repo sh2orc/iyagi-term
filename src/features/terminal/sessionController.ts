@@ -2751,19 +2751,21 @@ export class SessionController {
     if (added) maybeDesktopNotify(t("notifications.kind.question"), title);
   }
 
-  /** 지금 보고 있는 pane인가 — 창이 앞에 있고 터미널 화면의 활성 탭이다. */
+  /** 지금 보고 있는 pane인가 — 창이 앞에 있고, 터미널 화면의 활성 탭이며, 최대화한 다른 pane에 가려지지 않았다. */
   private lookingAt(leafId: string): boolean {
+    const maximized = useMaximizedPane.getState().leafId;
     return (
       typeof document !== "undefined" && !document.hidden && document.hasFocus() &&
-      useWorkbenchStore.getState().page === "terminal" && this.activeTabLeafIds().has(leafId)
+      useWorkbenchStore.getState().page === "terminal" && this.activeTabLeafIds().has(leafId) &&
+      (maximized === null || maximized === leafId)
     );
   }
 
   /**
    * 터미널이 부른다(벨·OSC 9/777 알림 — terminalAttention.ts): 보고 있지 않은 터미널이면 알림센터에 올리고
-   * 그 탭에 "확인 필요" 배지를 띄운다 — 창이 숨어 있으면 데스크톱 알림도. 보고 있는 pane(창이 앞에 있고
-   * 터미널 화면의 활성 탭)이면 조용하다. 이미 와 보길 기다리는 알림(훅의 승인·응답 종료 포함)이 있는
-   * 터미널에는 더 쌓지 않는다 — 벨을 거듭 울려도 탭에 다녀오기 전까지 하나다.
+   * 그 탭에 "확인 필요" 배지를 띄운다 — 창이 숨어 있으면 데스크톱 알림도. 보고 있는 pane(lookingAt)이면
+   * 조용하다. 이미 와 보길 기다리는 알림(훅의 승인·응답 종료 포함)이 있는 터미널에는 더 쌓지 않는다 —
+   * 벨을 거듭 울려도 탭에 다녀오기 전까지 하나다.
    */
   private noticeTerminalAttention(leafId: string, sessionId: string, message: string | null): void {
     const pane = useWorkbenchStore.getState().panes[leafId];

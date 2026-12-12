@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use term_contracts::ids::{ProcessIdentity, WorkloadId};
 
-#[cfg(unix)]
 pub(crate) fn is_session_leader(identity: &ProcessIdentity) -> bool {
     let Ok(pid) = i32::try_from(identity.pid) else {
         return false;
@@ -16,13 +15,7 @@ pub(crate) fn is_session_leader(identity: &ProcessIdentity) -> bool {
     pid > 0 && unsafe { libc::getsid(pid) } == pid
 }
 
-#[cfg(not(unix))]
-pub(crate) fn is_session_leader(_identity: &ProcessIdentity) -> bool {
-    false
-}
-
 /// `None` is uncertainty, never evidence that a session is empty.
-#[cfg(unix)]
 pub(crate) fn live_session_members(root: &ProcessIdentity) -> Option<usize> {
     if term_platform::identity::boot_id() != root.boot_id {
         return Some(0);
@@ -31,7 +24,6 @@ pub(crate) fn live_session_members(root: &ProcessIdentity) -> Option<usize> {
     session_members_in_snapshot(root, &snapshot)
 }
 
-#[cfg(unix)]
 fn session_members_in_snapshot(
     root: &ProcessIdentity,
     snapshot: &term_platform::native_proc::Snapshot,
@@ -72,17 +64,12 @@ fn session_members_in_snapshot(
     Some(count)
 }
 
-#[cfg(not(unix))]
-pub(crate) fn live_session_members(_root: &ProcessIdentity) -> Option<usize> {
-    None
-}
-
 struct TrackerState {
     observed: BTreeMap<u32, ProcessIdentity>,
     persisted: Vec<ProcessIdentity>,
 }
 
-#[cfg(all(unix, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn may_be_alive_unverified(pid: u32) -> bool {
     !matches!(
         term_platform::identity::process_identity_checked(pid),
@@ -90,7 +77,7 @@ fn may_be_alive_unverified(pid: u32) -> bool {
     )
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn may_be_alive_unverified(pid: u32) -> bool {
     if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         return !stat
@@ -166,7 +153,6 @@ impl ReservedSessionWatch {
     /// Verify all anchors against both inventory and native process identity.
     /// Persist observed members before they can count as releasable, including
     /// same-session children that could detach after a daemon restart.
-    #[cfg(unix)]
     pub(crate) fn refresh(&self) -> Option<usize> {
         if self.observer_failed.load(Ordering::Acquire) {
             return None;
@@ -260,11 +246,6 @@ impl ReservedSessionWatch {
         } else {
             Some(in_session.saturating_add(escaped.len()))
         }
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn refresh(&self) -> Option<usize> {
-        None
     }
 
     pub(crate) fn is_empty(&self) -> bool {

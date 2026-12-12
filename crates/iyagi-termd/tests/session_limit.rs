@@ -57,3 +57,37 @@ fn fourth_launch_hits_session_limit() {
     assert_eq!(running, 3, "existing workloads keep running");
     let _ = Duration::from_millis(1);
 }
+
+/// A launch that is still starting holds one seat, not two: terminals opened
+/// right after each other can fill every seat.
+#[test]
+fn launches_started_together_can_fill_every_seat() {
+    const SEATS: u64 = 8;
+    for mode in ["shell", "managed"] {
+        let daemon = common::DaemonProc::spawn(
+            "session-limit-together",
+            Some(json!({"limits": {"sessions": SEATS}})),
+        );
+        std::thread::scope(|scope| {
+            for seat in 0..SEATS {
+                let daemon = &daemon;
+                scope.spawn(move || {
+                    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+                    // Apart enough to be registered, close enough to still be starting.
+                    std::thread::sleep(Duration::from_millis(2 * seat));
+                    let mut request = shell_request(vec!["echo".into()]);
+                    request["mode"] = json!(mode);
+                    client
+                        .request("workload.launch", request)
+                        .unwrap_or_else(|e| panic!("{mode}: free seat {seat} was refused: {e}"));
+                });
+            }
+        });
+
+        let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+        let err = client
+            .request("workload.launch", shell_request(vec!["echo".into()]))
+            .expect_err("every seat is taken");
+        assert_eq!(err["code"], "SESSION_LIMIT", "{mode}: got {err}");
+    }
+}

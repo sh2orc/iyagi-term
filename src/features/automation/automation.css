@@ -886,6 +886,18 @@
   overflow-wrap: anywhere;
 }
 
+/* 스스로 다시 하는 실패 행도 넘치면 줄을 바꾼다 — "초안 준비 실패"·원인·다시 시도 단추까지 한 줄에 넣으려다 모두 함께 줄어
+   터미널 이름이 "닫."으로, 단추 글자가 한 글자씩 세로로 섰다(1200px 창의 목록 435px). 원인만 한 줄로 줄이고, 12em도 남지
+   않으면 다음 줄로 보낸다. */
+.automation-target.attention.phase-watching {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+.automation-target.attention.phase-watching .automation-target-detail[title] {
+  flex-basis: 12em;
+}
+
 .automation-targets {
   margin-top: 0;
   gap: 2px;

@@ -1007,11 +1007,11 @@ fn agent_session_report(
                     status.session_status = Some("busy".into());
                 }
                 AgentSessionEvent::Stop => status.session_status = Some("idle".into()),
-                AgentSessionEvent::Start | AgentSessionEvent::Clear | AgentSessionEvent::Resume => {
-                    if previous.as_ref() != Some(&report.session_id) {
-                        status.usage_limits = None;
-                        status.session_status = None;
-                    }
+                AgentSessionEvent::Start | AgentSessionEvent::Clear | AgentSessionEvent::Resume
+                    if previous.as_ref() != Some(&report.session_id) =>
+                {
+                    status.usage_limits = None;
+                    status.session_status = None;
                 }
                 _ => {}
             }

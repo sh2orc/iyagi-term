@@ -11,6 +11,8 @@ test("관리 실행에서 기본 경로를 키보드로 지우고 새 작업 디
     store.updateProfile(store.profiles[0].id, { cwd });
   }, defaultPath);
   await page.getByRole("button", { name: "설정", exact: true }).click();
+  // 설정은 그룹 하나씩 보인다(처음은 일반).
+  await page.getByRole("button", { name: /^관리 실행 / }).click();
   const field = page.getByRole("textbox", { name: "작업 디렉터리", exact: true });
   await expect(field).toHaveValue(defaultPath);
   await field.press("ControlOrMeta+a");

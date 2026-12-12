@@ -357,14 +357,14 @@ fn launch_shell(
     // when the user needs a terminal (to find and stop the offender). What
     // pressure does govern is the managed queue (WAIT_HOST_PRESSURE) and the
     // relief/guard loops over already-running workloads.
-    let Some(_launch_slot) = state.reserve_launch_slot() else {
+    let Some(launch_slot) = state.reserve_launch_slot() else {
         return Err(RpcError::new(
             ErrorCode::SessionLimit,
             format!("session limit {} reached", state.config.session_limit()),
         ));
     };
 
-    let (workload_id, session_id) = (WorkloadId::generate(), SessionId::generate());
+    let (workload_id, session_id) = (launch_slot.workload_id.clone(), SessionId::generate());
     // A failed or duplicate launch must return its slot even before the
     // workload is registered. Once running, lifecycle teardown owns it.
     let mut rollback = ShellReservationRollback {
@@ -1241,7 +1241,7 @@ fn launch_managed(
     canonical_cwd: std::path::PathBuf,
     claude_provider: Option<ResolvedClaudeProvider>,
 ) -> Result<LaunchOutcome, RpcError> {
-    let Some(_launch_slot) = state.reserve_launch_slot() else {
+    let Some(launch_slot) = state.reserve_launch_slot() else {
         return Err(RpcError::new(
             ErrorCode::SessionLimit,
             format!("session limit {} reached", state.config.session_limit()),
@@ -1272,7 +1272,7 @@ fn launch_managed(
         .with_details(serde_json::json!({ "missing": missing })));
     }
 
-    let (workload_id, session_id) = (WorkloadId::generate(), SessionId::generate());
+    let (workload_id, session_id) = (launch_slot.workload_id.clone(), SessionId::generate());
     let mut env = launch_env(request, &session_id, &workload_id);
     // 라우팅된 Claude pane: 토큰을 **뺀** provider 변수만 얹는다. 이 descriptor
     // 는 대기열에 남을 수 있으므로(`WorkloadEntry`) 토큰은 시작 시점에
@@ -3793,6 +3793,60 @@ pub fn core_error(e: CoreError) -> RpcError {
 mod placement_cpu_tests {
     use super::*;
     use term_contracts::metrics::{Metric, PressureLevel};
+
+    /// A launch holds one seat from the limit check until it ends, also while
+    /// it is already registered and its terminal is still starting.
+    #[test]
+    fn a_starting_launch_holds_exactly_one_seat() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+            "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
+            "argv": [], "env_overrides": {}, "mode": "shell", "executor": {"kind":"local"},
+            "cols": 80, "rows": 24, "priority": 1, "policy": {
+                "reservation_bytes": "1048576", "cpu_slots": 1, "enforcement": "observe",
+                "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null,
+            },
+        })).unwrap();
+
+        let mut starting = Vec::new();
+        for seat in 1..=state.config.session_limit() {
+            let slot = state
+                .reserve_launch_slot()
+                .unwrap_or_else(|| panic!("seat {seat} is free"));
+            let entry = register_workload(
+                &state,
+                &request,
+                request.policy.clone(),
+                slot.workload_id.clone(),
+                SessionId::generate(),
+                None,
+                None,
+            );
+            starting.push((slot, entry));
+        }
+        assert!(state.reserve_launch_slot().is_none(), "every seat is taken");
+
+        starting[0].1.lock().unwrap().state = WorkloadState::Failed;
+        let unregistered = state
+            .reserve_launch_slot()
+            .expect("a launch that ended leaves its seat");
+        assert!(
+            state.reserve_launch_slot().is_none(),
+            "a launch that is not registered yet holds its seat too"
+        );
+        drop(unregistered);
+        assert!(
+            state.reserve_launch_slot().is_some(),
+            "a launch that failed before it was registered returns its seat"
+        );
+    }
 
     #[test]
     fn launch_failure_storage_outage_does_not_invent_terminal_state() {

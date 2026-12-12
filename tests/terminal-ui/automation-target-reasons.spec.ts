@@ -4,6 +4,12 @@ import { prepare } from "../mission-ui/helpers";
 const DETAIL = "HTTP 401 Unauthorized: invalid api key provided for this organization (request id req_0123456789abcdef)";
 
 const clipped = (locator: Locator) => locator.evaluate((el) => el.scrollWidth > el.clientWidth);
+/** 글이 그려진 줄 수 — 글 조각이 여럿이어도 같은 줄은 한 번 센다. */
+const lines = (locator: Locator) => locator.evaluate((el) => {
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  return new Set([...range.getClientRects()].map((rect) => Math.round(rect.top))).size;
+});
 
 test("사람이 할 일이 있는 터미널 행은 이유와 원인을 끝까지 보이고, 스스로 다시 하는 행은 한 줄로 둔다", async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 800 });
@@ -32,11 +38,17 @@ test("사람이 할 일이 있는 터미널 행은 이유와 원인을 끝까지
   for (const row of [rows.nth(0), rows.nth(1)]) {
     expect(await clipped(row.locator(".automation-phase"))).toBe(false);
   }
-  expect(await clipped(rows.nth(0).locator(".automation-target-detail"))).toBe(false);
-  // 30초 뒤 스스로 다시 하는 행은 한 줄로 두고 전체 원인은 툴팁으로 본다.
-  await expect(rows.nth(2)).toHaveClass(/\battention\b/);
-  await expect(rows.nth(2).locator(".automation-phase")).toHaveClass(/\battention\b/);
-  const retrying = rows.nth(2).locator(".automation-target-detail");
+  // 원인은 title이 있는 칸이다 — "초안 준비 실패" 같은 짧은 표시도 같은 클래스를 쓴다.
+  expect(await clipped(rows.nth(0).locator(".automation-target-detail[title]"))).toBe(false);
+  // 30초 뒤 스스로 다시 하는 행은 원인을 한 줄로 줄이고 전체 원인은 툴팁으로 본다.
+  const retryRow = rows.nth(2);
+  await expect(retryRow).toHaveClass(/\battention\b/);
+  await expect(retryRow.locator(".automation-phase")).toHaveClass(/\battention\b/);
+  const retrying = retryRow.locator(".automation-target-detail[title]");
   expect(await clipped(retrying)).toBe(true);
   await expect(retrying).toHaveAttribute("title", DETAIL);
+  // 줄이는 것은 원인뿐이다 — 한 줄에 다 넣으려다 이름이 "닫."으로, 다시 시도 단추가 한 글자씩 세로로 섰다.
+  expect(await clipped(retryRow.locator(".automation-target-name"))).toBe(false);
+  expect(await clipped(retryRow.locator(".automation-phase"))).toBe(false);
+  expect(await lines(retryRow.getByRole("button", { name: /다시 시도/ }))).toBe(1);
 });

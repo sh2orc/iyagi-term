@@ -691,6 +691,7 @@ async fn read_zai(secrets_data_dir: &Path) -> ProviderUsage {
 
 /// Reads the key from `store` and GETs `url` with it. Every failure is
 /// already the provider row to show (reason code only, never the key).
+#[allow(clippy::result_large_err)] // one HTTP call a minute, not a hot path
 async fn fetch_keyed_json(
     store: LocalSecretStore,
     url: &str,

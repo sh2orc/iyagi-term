@@ -40,6 +40,7 @@ pub mod orchestrator;
 pub mod paths;
 pub mod relief;
 pub mod remote;
+#[cfg(unix)]
 mod reserved_session;
 pub mod retention;
 pub mod scheduled_commands;
@@ -276,7 +277,7 @@ impl Daemon {
             guard_policy_default,
             governance_ledger: governance_ledger::GovernanceLedger::new(ledger_path),
             governance_closing: AtomicBool::new(false),
-            launches_in_flight: std::sync::atomic::AtomicU32::new(0),
+            launches_in_flight: Default::default(),
             shell_members: Arc::new(Mutex::new(std::collections::HashMap::new())),
             reconciliation_survivors: Mutex::new(None),
             reconciliation_reserved_roots: Mutex::new(Vec::new()),

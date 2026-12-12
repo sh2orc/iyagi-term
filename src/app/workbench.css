@@ -501,6 +501,7 @@ input[type="checkbox"]:focus-visible {
 }
 
 .top-actions {
+  position: relative; /* 알림 패널(.notif-panel)이 자리를 잡는 기준 */
   display: flex;
   gap: 8px;
   flex: 0 0 auto;
@@ -2163,10 +2164,6 @@ input[type="checkbox"]:focus-visible {
 
 /* ---- 알림센터(W1-5 최소) ------------------------------------------------ */
 
-.notif {
-  position: relative;
-}
-
 .notif-bell {
   position: relative;
 }
@@ -2186,12 +2183,15 @@ input[type="checkbox"]:focus-visible {
   text-align: center;
 }
 
+/* 벨의 오른쪽 끝에 맞춰 왼쪽으로 펼치되, 창 왼쪽 8px 안에서 멈춘다 — 벨이 상단 도구의 맨 왼쪽이라 좁은 창에서 알림 종류와
+   제목 앞부분이 창 밖으로 잘렸다. 도구 폭이 언어·호스트·창 폭에 따라 오르내려 창 폭만으로는 나눌 수 없어, 기준인
+   .top-actions의 폭(100%)에서 셈한다: 28px은 벨의 폭, 10px은 상단 줄의 오른쪽 여백이다. */
 .notif-panel {
   position: absolute;
-  right: 0;
+  right: min(100% - 28px, 100vw - 10px - 340px - 8px);
   top: calc(100% + 6px);
   width: 340px;
-  max-height: 380px;
+  max-height: min(380px, 100vh - var(--header-h) - 8px);
   overflow-y: auto;
   /* 화살표·Tab으로 옮긴 초점이 경계에 붙으면 바깥에 그려지는 초점 링이 잘렸다 — 링(아래 4px)보다 넉넉히 띄워 스크롤한다. */
   scroll-padding-block: 6px;

@@ -1079,9 +1079,9 @@ mod tests {
         watch.on_client_input(11, b"\x1bP>|xterm\x1b\\");
         assert_eq!(watch.last_user_input_ms, None);
 
-        for (index, key) in [b']', b'P', b'_', b'^'].into_iter().enumerate() {
+        for (index, key) in b"]P_^".iter().enumerate() {
             let at = 20 + index as u64;
-            watch.on_client_input(at, &[0x1b, key]);
+            watch.on_client_input(at, &[0x1b, *key]);
             assert_eq!(watch.last_user_input_ms, Some(at));
             assert_eq!(watch.last_user_cancel_ms, None);
             assert!(!watch.line_dirty);

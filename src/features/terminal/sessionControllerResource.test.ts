@@ -30,6 +30,7 @@ import { SessionController } from "./sessionController";
 import { TerminalRegistry, type RegistryDom, type TerminalLike } from "./registry";
 import { makeLeaf } from "./splitTree";
 import { agentDisplayName } from "./agentNames";
+import { useMaximizedPane } from "./paneMaximize";
 import { useAutomationStore } from "../automation/automationStore";
 import type { AutomationRule } from "../../generated/AutomationRule";
 
@@ -735,7 +736,10 @@ describe("질문·승인 대기 알림", () => {
   const questions = () => items().filter((item) => item.interventionKind === "question");
   const title = () => `${agentDisplayName("claude")} · build`;
 
-  afterEach(() => useAutomationStore.setState({ rules: [] }));
+  afterEach(() => {
+    useAutomationStore.setState({ rules: [] });
+    useMaximizedPane.setState({ leafId: null });
+  });
 
   /** leaf-1(세션 s1, 탭 t1)에 Claude가 돈다. 지금 보는 탭은 activeTabId다. first는 앱이 처음 본 상태. */
   async function setup(activeTabId: string, first: WorkloadSummary["agent"] = claude("busy")) {
@@ -794,16 +798,25 @@ describe("질문·승인 대기 알림", () => {
     expect(items().map((item) => item.interventionKind)).toEqual(["question", "stop"]);
   });
 
-  it("보고 있는 터미널이면 조용하고, 다른 앱을 보고 있으면 활성 탭이어도 알린다", async () => {
+  it("보고 있는 터미널이면 조용하고, 다른 앱을 보고 있거나 최대화한 옆 pane에 가려졌으면 활성 탭이어도 알린다", async () => {
     let focused = true;
     vi.stubGlobal("document", { hidden: false, hasFocus: () => focused });
     const { status } = await setup("t1");
-    status(claude("waiting"));
+    const ask = () => {
+      status(claude("busy"));
+      status(claude("waiting"));
+    };
+    ask();
+    useMaximizedPane.setState({ leafId: "leaf-1" });
+    ask();
     expect(items()).toEqual([]);
-    status(claude("busy"));
-    focused = false;
-    status(claude("waiting"));
+    useMaximizedPane.setState({ leafId: "leaf-of-the-same-tab" });
+    ask();
     expect(questions()).toHaveLength(1);
+    useMaximizedPane.setState({ leafId: null });
+    focused = false;
+    ask();
+    expect(questions()).toHaveLength(2);
   });
 
   it("창이 숨어 있으면 데스크톱 알림을 띄운다", async () => {

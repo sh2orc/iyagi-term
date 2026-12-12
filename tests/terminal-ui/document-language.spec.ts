@@ -13,14 +13,15 @@ test.beforeEach(async ({ page }) => {
   await page.goto("/");
 });
 
+// The toolbar globe has no text, so its name says what it does: it offers the other language.
 test("the document identifies the automatically detected UI language", async ({ page }) => {
-  await expect(page.getByRole("button", { name: "Switch language" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Switch to Korean" })).toBeVisible();
   await expect(page.locator("html")).toHaveAttribute("lang", "en");
 });
 
 test("the document follows the toolbar choice, a reload and a reset to automatic", async ({ page }) => {
-  await page.getByRole("button", { name: "Switch language" }).click();
-  const koreanToggle = page.getByRole("button", { name: "언어 전환" });
+  await page.getByRole("button", { name: "Switch to Korean" }).click();
+  const koreanToggle = page.getByRole("button", { name: "영어로 전환" });
   const html = page.locator("html");
   await expect(koreanToggle).toBeVisible();
   await expect(html).toHaveAttribute("lang", "ko");

@@ -113,3 +113,31 @@ test("다른 탭 에이전트의 질문은 훅 없이도 알림센터와 탭 배
   await expect(count).toHaveCount(0);
   await expect(badge).toHaveCount(0);
 });
+
+test("최대화한 창에 가려진 옆 창의 질문도 벨로 알리고, 누르면 최대화를 풀고 그 창으로 간다", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await prepare(page);
+  await expect.poll(() => firstTabWorkload(page)).not.toBeNull();
+  const workloadId = (await firstTabWorkload(page))!;
+  const panes = page.locator(".terminal-pane");
+  const asking = (await panes.first().getAttribute("data-leaf-id"))!;
+  const mod = await page.evaluate(async () => (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin") ? "Meta" : "Control+Shift";
+  await page.locator(".terminal-view").first().click();
+  await page.keyboard.press(`${mod}+d`);
+  await expect(panes).toHaveCount(2);
+  const count = page.locator(".notif-bell .notif-count");
+
+  // 나란히 보이는 창의 질문은 화면에 떠 있다.
+  await claudeReports(page, workloadId, ["busy", "waiting"]);
+  await expect(count).toHaveCount(0);
+
+  // 분할로 생긴 창(초점)을 최대화하면 질문한 창이 화면에서 빠진다.
+  await page.keyboard.press(mod === "Meta" ? "Meta+Shift+Enter" : "Control+Shift+Enter");
+  await expect(panes).toHaveCount(1);
+  await claudeReports(page, workloadId, ["busy", "waiting"]);
+  await expect(count).toHaveText("1");
+  await page.locator(".notif-bell").click();
+  await page.locator(".notif-list li").first().locator("button").first().click();
+  await expect(panes).toHaveCount(2);
+  await expect(page.locator(".terminal-pane:has(:focus)")).toHaveAttribute("data-leaf-id", asking);
+});

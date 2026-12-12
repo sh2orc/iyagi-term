@@ -103,7 +103,8 @@ const SCREENS: Screen[] = [
     open: async (page) => {
       await page.getByRole("button", { name: "설정", exact: true }).click();
       await page.locator(".settings-nav button").filter({ hasText: /^실행 프로필/ }).click();
-      await page.locator(".profile-list-item").first().getByRole("button", { name: "편집", exact: true }).click();
+      // 편집 단추마다 프로필 이름이 붙는다("편집: codex").
+      await page.locator(".profile-list-item").first().getByRole("button", { name: /^편집: / }).click();
       await page.getByRole("button", { name: "+ 환경 변수", exact: true }).click();
     },
     box: `label:has-text("보안 저장소 참조") input[type=checkbox]`,

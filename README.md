@@ -270,9 +270,9 @@ level, where the work actually runs:
   resumes or forgets a session. On relaunch, restored panes resume their conversation — at most
   three at a time, and not while host memory is critical
 - Notification center for permission requests, questions, finished responses and finished
-  managed runs, with desktop notifications while the window is hidden. Claude's questions,
-  permission requests and finished responses need no setup; the rest works through Claude/Codex
-  hooks and an injected OpenCode plugin — your global CLI config is never edited
+  managed runs, with desktop notifications while the window is hidden. Claude's questions
+  and permission requests and Claude/Codex finished responses need no setup; the rest works
+  through Claude/Codex hooks and an injected OpenCode plugin — your global CLI config is never edited
 - Subscription usage gauges for Codex, Claude, Z.ai and Kimi Code in the status bar. The popover shows
   each window's usage and reset time, rounded up to the next minute — providers roll windows at
   second boundaries (e.g. 16:59:59) that their own dashboards already show rounded (17:00)

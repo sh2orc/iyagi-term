@@ -461,9 +461,14 @@ function isCoolingDown(target: AutomationTargetState): boolean {
 }
 
 // 전체 전송은 일부 대상만 제외해서 요청할 수 없다. 재시도는 지정한 터미널만 차지한다.
-function executionSessions(rule: AutomationRule, sessionId?: string): string[] {
+function executionSessions(rule: AutomationRule, sessionId?: string, editRevision?: string): string[] {
   if (sessionId != null) {
     const target = rule.targets.find(item => item.session_id === sessionId);
+    if (editRevision) {
+      const snapshot: AutomationRuleSnapshot = rule;
+      return snapshot.rule_revision === editRevision && rule.spec.writer && target?.reason_code === "edit-review"
+        && target.phase === "paused" && !target.in_flight ? [sessionId] : [];
+    }
     return rule.spec.writer && target && canRetryAiTarget(target) ? [sessionId] : [];
   }
   return repeatSendRisk(rule) ? [] : rule.targets.filter(canFireTargetNow).map(target => target.session_id);
@@ -1133,13 +1138,13 @@ export function AutomationPage({ client, handoffController }: {
       }
     }, ruleRequestErrorText), [run, t]);
 
-  const runExecution = useCallback(async (ruleId: string, execute: () => Promise<void>, sessionId?: string) => {
+  const runExecution = useCallback(async (ruleId: string, execute: () => Promise<void>, sessionId?: string, editRevision?: string) => {
     // 다음 렌더 전에 다른 카드나 기록에서 실행할 수도 있어 클릭 시점에 다시 확인한다.
     const { rules, error } = useAutomationStore.getState();
     const rule = displayedRules.current.get(ruleId);
     if (!client || error !== null || rule?.status !== "active" || !rules.includes(rule)) return;
     const current = executionLocks(rules, fires.getState());
-    const sessions = executionSessions(rule, sessionId);
+    const sessions = executionSessions(rule, sessionId, editRevision);
     if (current.ruleIds.has(ruleId) || !sessions.length || sessions.some(id => current.sessions.has(id))) return;
     const request = { ruleId, sessions: draftsOnly(rule) ? [] : sessions };
     fires.setState(requests => [...requests, request], true);
@@ -1183,7 +1188,7 @@ export function AutomationPage({ client, handoffController }: {
           const saved = verified.rules.find(item => item.rule_id === ruleId);
           const otherLocks = executionLocks(verified.rules, fires.getState().filter(item => item !== request));
           if (verified.error !== null || saved?.status !== "active" || editChanged(rule.spec, saved.spec) ||
-            !sameSelection(sessions, executionSessions(saved, sessionId)) ||
+            !sameSelection(sessions, executionSessions(saved, sessionId, editRevision)) ||
             otherLocks.ruleIds.has(ruleId) || sessions.some(id => otherLocks.sessions.has(id))) {
             flashToast(t("automation.toast.checkRule"));
             return;
@@ -1212,6 +1217,16 @@ export function AutomationPage({ client, handoffController }: {
     const revision = shown?.rule_revision;
     return runExecution(ruleId, () => dispatchRuleAction(ruleId, action, revision));
   }, [dispatchRuleAction, runExecution]);
+
+  const resolveEdit = useCallback((ruleId: string, sessionId: string, revision: string, apply: boolean) => {
+    const decide = () => run(ruleErrorKey(ruleId), async c => {
+      await c.automationUpdate({
+        rule_id: ruleId, session_id: sessionId, expected_rule_revision: revision,
+        action: apply ? "recompose_edited" : "cancel_edited",
+      });
+    }, ruleRequestErrorText);
+    return apply ? runExecution(ruleId, decide, sessionId, revision) : decide();
+  }, [run, runExecution]);
 
   const regenerateDraft = useCallback((ruleId: string, sessionId: string) => {
     void run(ruleErrorKey(ruleId), async (c) => {
@@ -2085,6 +2100,7 @@ export function AutomationPage({ client, handoffController }: {
                 <RuleCard
                   recoveryId={pendingKeys.has(ruleErrorKey(rule.rule_id)) ? undefined : recoveries.get(rule.rule_id)}
                   onCheckFire={checkFire}
+                  onResolveEdit={resolveEdit}
                   searchRef={ruleSearchRef}
                   leafBySession={leafBySession}
                   key={rule.rule_id}
@@ -2100,7 +2116,7 @@ export function AutomationPage({ client, handoffController }: {
                     (rule.spec.end_at_ms == null || rule.spec.end_at_ms > now)
                     && (rule.status === "paused"
                       // 도는 규칙도 멈춘 터미널(직접 입력·AI가 사람을 부름)이 있으면 다시 돌린다.
-                      || (rule.status === "active" && rule.targets.some((target) => target.phase === "paused"))
+                      || (rule.status === "active" && rule.targets.some((target) => target.reason_code !== "edit-review" && target.phase === "paused"))
                       || (rule.status === "ended"
                         && (rule.spec.target.kind === "all"
                           || rule.spec.target.session_ids.some((id) => live.some((l) => l.sessionId === id)))))
@@ -2109,7 +2125,7 @@ export function AutomationPage({ client, handoffController }: {
                   executionBlocked={executionBlocked(rule.rule_id)}
                   blockedSessions={rule.status === "active" && !locks.ruleIds.has(rule.rule_id)
                     && rule.targets.some(target => locks.sessions.has(target.session_id)
-                      && (canFireTargetNow(target) || canRetryAiTarget(target))) ? locks.sessions : undefined}
+                      && (canFireTargetNow(target) || canRetryAiTarget(target) || target.reason_code === "edit-review")) ? locks.sessions : undefined}
                   canFireNow={rule.rule_id !== changedScopeId && !executionBlocked(rule.rule_id)
                     && rule.targets.some(canFireTargetNow)}
                   busy={busy || pendingKeys.has(PAUSE_ALL_KEY) || pendingKeys.has(ruleErrorKey(rule.rule_id))}
@@ -2967,6 +2983,7 @@ function RuleCard(props: {
   canFireNow: boolean;
   recoveryId?: string;
   onCheckFire: () => Promise<void>;
+  onResolveEdit: (ruleId: string, sessionId: string, revision: string, apply: boolean) => Promise<void>;
   /** 요청이 진행 중이다 — 멈춤·다시·지금 보내기·삭제는 다시 눌리지 않는다. */
   busy: boolean;
   /** 이 규칙의 마지막 요청이 실패한 까닭 — 누른 버튼 바로 아래에 보인다(보조 기술은 alert로 읽는다). */
@@ -2999,6 +3016,8 @@ function RuleCard(props: {
   const actionLabel = (action: string) => `${action} · ${title}`;
   const recoveryHintId = useId();
   const [checkingFire, setCheckingFire] = useState(false);
+  const snapshot: AutomationRuleSnapshot = rule;
+  const revision = snapshot.rule_revision;
   const recoveryId = props.recoveryId;
   const outcome = recoveryId ? fireOutcome(rule.targets, recoveryId) : null;
   const scopeHintId = useId();
@@ -3071,7 +3090,7 @@ function RuleCard(props: {
     <li
       ref={attachCard}
       id={`automation-rule-${rule.rule_id}`}
-      tabIndex={props.error || recoveryId ? -1 : undefined}
+      tabIndex={props.error || recoveryId || rule.targets.some(t => t.reason_code === "edit-review") ? -1 : undefined}
       aria-describedby={props.error ? statusId : undefined}
       className={`automation-rule status-${rule.status}${props.editing ? " editing" : ""}${props.current ? " current" : ""}`}
       aria-current={props.current || undefined}
@@ -3139,6 +3158,33 @@ function RuleCard(props: {
         </p>
       ) : null}
       {spec.writer && <AiCompletion targets={rule.targets} name={spec.name} labelFor={props.labelFor} />}
+      {revision && spec.writer && rule.status === "active" && rule.targets.map(target => {
+        if (target.reason_code !== "edit-review" || target.phase !== "paused") return null;
+        const id = target.session_id;
+        const label = props.labelFor(id);
+        const disabled = props.busy || props.executionBlocked;
+        const decide = (apply: boolean) => {
+          cardRef.current?.focus();
+          void props.onResolveEdit(rule.rule_id, id, revision, apply);
+        };
+        // 다시 저장되면 열린 검토도 닫는다. 편집 폼의 초안과 저장된 목표는 분리한다.
+        return (
+          <div key={JSON.stringify([id, revision])} className="automation-safety-summary">
+            <p role="alert">{t("automation.editReview.notice", { target: label })}</p>
+            <details>
+              <summary>{t("automation.editReview.review")}</summary>
+              <p style={{ whiteSpace: "pre-wrap" }}>{spec.writer?.goal}</p>
+              {target.in_flight && <p role="status">{t("automation.editReview.wait")}</p>}
+              <p>{t(spec.submit ? "automation.editReview.submit" : "automation.editReview.type", { target: label })}</p>
+              <button type="button" disabled={disabled || target.in_flight || !!recoveryId || props.blockedSessions?.has(id)}
+                onClick={() => decide(true)}>{t("automation.editReview.apply")}</button>
+            </details>
+            <button type="button" disabled={disabled} onClick={() => decide(false)}>
+              {t("automation.editReview.cancel")}
+            </button>
+          </div>
+        );
+      })}
       {recoveryId && outcome && (
         <div className="automation-safety-summary">
           <p id={recoveryHintId} role="status" aria-atomic="true">{t(`automation.recovery.${outcome}`)}</p>

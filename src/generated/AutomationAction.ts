@@ -3,4 +3,4 @@
 /**
  * `automation.update`의 상태 동작.
  */
-export type AutomationAction = "pause" | "resume" | "fire_now" | "regenerate" | "retry_target";
+export type AutomationAction = "pause" | "resume" | "fire_now" | "regenerate" | "retry_target" | "recompose_edited" | "cancel_edited";

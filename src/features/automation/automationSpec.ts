@@ -332,6 +332,8 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "cli-not-reading":
     case "cli-draft":
     case "draft-pending":
+    case "edit-review":
+    case "edit-cancelled":
     case "ai-writing":
     case "ai-error":
     case "ai-hold":

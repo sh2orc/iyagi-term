@@ -1032,6 +1032,8 @@ const AI_RECONNECTED: &str = "ai-reconnected";
 const AI_NOT_CONFIGURED: &str = "ai-not-configured";
 /// AI가 다음 지시를 쓰는 중(쓰기 스레드가 도는 동안).
 const AI_WRITING: &str = "ai-writing";
+const EDIT_REVIEW: &str = "edit-review";
+const EDIT_CANCELLED: &str = "edit-cancelled";
 
 /// 진행 없음 한도를 채워 보내지 않았다(대상의 끝난 이유이기도 하다).
 const NO_PROGRESS: &str = "no-progress";
@@ -2245,6 +2247,17 @@ fn apply_outcome(
         Err(_) if cancelled => AutomationFireStatus::Unconfirmed,
         Err(_) => AutomationFireStatus::Failed,
     });
+    // 저장 전 이미 쓰기가 시작됐다면 미전송으로 안내하거나 재작성을 제안하지 않는다.
+    if matches!(t.reason, Some(EDIT_REVIEW | EDIT_CANCELLED)) {
+        match result {
+            Ok(()) if t.reason == Some(EDIT_REVIEW) => {
+                t.phase = AutomationTargetPhase::Watching;
+                t.reason = None;
+            }
+            Err(reason @ ("left-unsent" | "submit-timeout")) => t.reason = Some(reason),
+            _ => {}
+        }
+    }
     if t.reason == Some(AI_WRITING) {
         t.reason = None;
     }
@@ -2742,7 +2755,12 @@ fn update_rule(
         .zip(params.expected_rule_revision.as_deref());
     let fire_now = params.action == Some(AutomationAction::FireNow);
     let regenerate = params.action == Some(AutomationAction::Regenerate);
-    let retry_target = params.action == Some(AutomationAction::RetryTarget);
+    let resolve_edit = matches!(
+        params.action,
+        Some(AutomationAction::RecomposeEdited | AutomationAction::CancelEdited)
+    );
+    // 개별 대상의 검토 결정도 재시도처럼 정의를 변경·저장하지 않는 단일 대상 동작이다.
+    let retry_target = params.action == Some(AutomationAction::RetryTarget) || resolve_edit;
     if (fire_now || regenerate || retry_target) && params.spec.is_some() {
         return Err(invalid(
             "fire_now, regenerate or retry_target cannot be combined with an edit",
@@ -2783,7 +2801,7 @@ fn update_rule(
             ));
         };
         // 같은 엔진 잠금 안에서 대상을 동기화하거나 실행을 예약하기 전에 비교한다.
-        if fire_now {
+        if fire_now || resolve_edit {
             check_fire_revision(
                 engine
                     .rule_revisions
@@ -2791,6 +2809,8 @@ fn update_rule(
                     .map(String::as_str),
                 params.expected_rule_revision.as_deref(),
             )?;
+        }
+        if fire_now {
             if let Some((id, revision)) = &fire_request {
                 if is_fire_replay(
                     &mut engine.fire_requests,
@@ -2828,7 +2848,7 @@ fn update_rule(
                     .rule_revisions
                     .insert(params.rule_id.clone(), uuid::Uuid::new_v4().to_string());
             }
-            rt.edit_spec(spec, now);
+            edit_with_fence(rt, spec, &live, now, &mut out);
         }
         match params.action {
             Some(AutomationAction::Pause) => rt.pause()?,
@@ -2855,6 +2875,15 @@ fn update_rule(
                 &context,
                 &mut out,
             )?,
+            Some(action @ (AutomationAction::RecomposeEdited | AutomationAction::CancelEdited)) => {
+                sync_targets(rt, &live, now, &mut out);
+                resolve_edited_target(
+                    rt,
+                    params.session_id.as_ref().expect("validated session_id"),
+                    action,
+                    now,
+                )?;
+            }
             Some(AutomationAction::RetryTarget) => retry_ai_target(
                 rt,
                 &live,
@@ -2880,6 +2909,80 @@ fn update_rule(
     };
     out.flush(state);
     Ok(updated)
+}
+
+/// 이름·대상만 바꾸면 기존 전송 횟수와 generation이 유지된다. 저장과 같은 잠금에서
+/// 이전 AI 예약을 거두고 이미 떠난 작성도 wants_fire 검사를 통과하지 못하게 한다.
+fn edit_with_fence(
+    rt: &mut RuleRt,
+    spec: AutomationSpec,
+    live: &[Live],
+    now: u64,
+    out: &mut Outbox,
+) {
+    let mut interrupted = HashSet::new();
+    if rt.rule.spec.writer.is_some() && spec.writer.is_some() {
+        for t in rt.targets.iter().chain(&rt.parked) {
+            if t.fire_now
+                || (t.fire_state == FireState::Running && t.reason == Some(AI_WRITING))
+                || t.reason == Some(EDIT_REVIEW)
+            {
+                interrupted.insert(t.session_id.clone());
+            }
+        }
+    }
+    rt.edit_spec(spec, now);
+    if interrupted.is_empty() {
+        return;
+    }
+    // 목표 변경으로 대상이 새로 만들어져도 남아 있는 같은 터미널만 검토한다.
+    sync_targets(rt, live, now, out);
+    for t in rt.targets.iter_mut().chain(&mut rt.parked) {
+        if !interrupted.contains(&t.session_id) || t.phase == AutomationTargetPhase::Done {
+            continue;
+        }
+        if t.fire_state == FireState::Running {
+            t.fire_state = FireState::Cancelled;
+        } else if t.fire_now {
+            t.settle_manual_fire(AutomationFireStatus::Unconfirmed);
+        }
+        t.fire_now = false;
+        t.phase = AutomationTargetPhase::Paused;
+        t.reason = Some(EDIT_REVIEW);
+        t.next_fire_mono = None;
+        t.last_failure = None;
+        t.detail = None;
+    }
+}
+
+/// 같은 검토에서 두 탭이 동시에 결정해도 첫 결정만 유효하다. 이전 응답은 재사용하지 않는다.
+fn resolve_edited_target(
+    rt: &mut RuleRt,
+    session_id: &SessionId,
+    action: AutomationAction,
+    now: u64,
+) -> Result<(), RpcError> {
+    let Some(t) = rt.targets.iter_mut().find(|t| {
+        &t.session_id == session_id
+            && rt.rule.status == AutomationStatus::Active
+            && rt.rule.spec.writer.is_some()
+            && t.phase == AutomationTargetPhase::Paused
+            && t.reason == Some(EDIT_REVIEW)
+            && (action == AutomationAction::CancelEdited || !t.in_flight())
+    }) else {
+        return Err(rejected(
+            ErrorCode::InvalidState,
+            "target is not waiting for edit review",
+            "automation_draft_changed",
+        ));
+    };
+    if action == AutomationAction::RecomposeEdited {
+        t.rearm(now, &rt.rule.spec.trigger);
+        t.fire_now = true;
+    } else {
+        t.reason = Some(EDIT_CANCELLED);
+    }
+    Ok(())
 }
 
 /// AI 작성 실패만 그 터미널에서 다시 시도한다. 다른 대상과 기존 초안은 건드리지 않는다.
@@ -3064,7 +3167,9 @@ fn resume(rt: &mut RuleRt, now: u64) {
         let trigger = &rt.rule.spec.trigger;
         // 맡아 둔(잠깐 조건을 벗어난) 터미널도 함께 — 돌아왔을 때 멈춘 채면 재개가 안 먹은 것이다.
         for target in rt.targets.iter_mut().chain(rt.parked.iter_mut()) {
-            if resume_all || target.phase == AutomationTargetPhase::Paused {
+            if target.reason != Some(EDIT_REVIEW)
+                && (resume_all || target.phase == AutomationTargetPhase::Paused)
+            {
                 target.rearm(now, trigger);
             }
         }
@@ -5743,6 +5848,41 @@ mod tests {
         let mut out = Outbox::default();
         step_rule(rt, live, &HashMap::new(), now, &mut out);
         out.fires.pop()
+    }
+
+    #[test]
+    fn editing_while_writing_fences_the_reply_until_one_review_decision() {
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, Some("codex"))];
+        let mut rt = ai_rule(&id);
+        assert!(ai_step(&mut rt, &live, 0).is_none());
+        let job = ai_step(&mut rt, &live, 60_000).unwrap();
+        let mut engine = Engine {
+            rules: vec![rt],
+            ..Engine::default()
+        };
+        let mut spec = engine.rules[0].rule.spec.clone();
+        spec.name = "renamed".into();
+        let mut out = Outbox::default();
+        edit_with_fence(&mut engine.rules[0], spec, &live, 60_001, &mut out);
+        assert!(!engine.wants_fire(&job, 60_002, 0));
+        let rt = &mut engine.rules[0];
+        complete(rt, &job, Err(DEFERRED));
+        resume(rt, 60_003);
+        assert!(ai_step(rt, &live, 130_000).is_none());
+        assert_eq!(rt.targets[0].fires, 0);
+        assert_eq!(rt.targets[0].reason, Some(EDIT_REVIEW));
+        let apply = AutomationAction::RecomposeEdited;
+        resolve_edited_target(rt, &id, apply, 130_001).unwrap();
+        assert!(resolve_edited_target(rt, &id, apply, 130_002).is_err());
+        // 다시 작성하기로 했어도 다음 틱 전에 저장하면 예약까지 무효화한다.
+        let mut spec = rt.rule.spec.clone();
+        spec.writer.as_mut().unwrap().goal = "edited again".into();
+        edit_with_fence(rt, spec, &live, 130_003, &mut out);
+        resolve_edited_target(rt, &id, AutomationAction::CancelEdited, 130_004).unwrap();
+        assert!(resolve_edited_target(rt, &id, apply, 130_005).is_err());
+        assert!(ai_step(rt, &live, 200_000).is_none());
+        assert_eq!(rt.targets[0].reason, Some(EDIT_CANCELLED));
     }
 
     #[test]

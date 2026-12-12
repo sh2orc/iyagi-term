@@ -1445,6 +1445,29 @@ describe("AutomationPage", () => {
     expect(send.disabled).toBe(false);
   });
 
+  it("검토 중 다시 저장되면 적용 선택을 닫고 새로 검토한 대상과 버전만 요청한다", async () => {
+    const ai = {
+      ...rule({ targets: [{ session_id: "sess-a", phase: "paused", reason_code: "edit-review", fires: 0 }] }),
+      spec: { ...rule().spec, writer: { goal: "저장된 목표" }, text: "" },
+      rule_revision: "rev1",
+    };
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    const review = () => el.querySelector<HTMLDetailsElement>(".automation-safety-summary details")!;
+    expect(review().open).toBe(false);
+    review().open = true;
+    const updated = { ...ai, rule_revision: "rev2" };
+    client.automationList.mockResolvedValue({ rules: [updated], history: [] });
+    await act(async () => { await useAutomationStore.getState().refresh(client); });
+    expect(review().open).toBe(false);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    review().open = true;
+    await click(buttonByText(el, t("automation.editReview.apply")));
+    expect(client.automationUpdate.mock.calls).toEqual([[
+      { rule_id: ai.rule_id, session_id: "sess-a", expected_rule_revision: "rev2", action: "recompose_edited" },
+    ]]);
+  });
+
   it("응답 유실 시 같은 요청의 모든 대상이 확인되기 전에는 완료나 새 실행으로 넘어가지 않는다", async () => {
     const target = { session_id: "sess-a", phase: "watching" as const, fires: 3 };
     const ai = {

@@ -319,6 +319,10 @@ pub enum AutomationAction {
     Regenerate,
     /// AI 작성이 실패한 터미널 하나만 다시 시도한다(안전장치는 유지).
     RetryTarget,
+    /// 저장 중 중단한 터미널 하나를 검토한 버전으로 다시 작성한다. session_id와 expected_rule_revision이 필요하다.
+    RecomposeEdited,
+    /// 같은 버전의 검토를 취소하고 해당 터미널은 멈춰 둔다.
+    CancelEdited,
 }
 
 /// `automation.update` params: 상태 동작 또는 정의 교체(둘 다 주면 정의를

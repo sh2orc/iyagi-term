@@ -61,7 +61,11 @@ for (const recovery of ["review", "cancel"] as const) {
     crossSave({ page, context }, recovery));
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed") {
+for (const edit of ["rename", "cancelPending", "goal"] as const) {
+  test(`다른 탭이 AI 작성 중 저장하면 이전 적용을 막고 검토·취소 전까지 초안을 보존한다 (${edit})`, ({ page, context }) => crossSave({ page, context }, edit));
+}
+
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed" | "rename" | "cancelPending" | "goal") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -69,15 +73,18 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   let daemon = start();
   let exit = once(daemon, "exit");
   let calls = 0;
+  const prompts: string[] = [];
+  const edit = recovery === "rename" || recovery === "cancelPending" || recovery === "goal";
   const loseReply = recovery === "lost" || recovery === "failed";
   let answer!: () => void;
   const blocked = new Promise<void>(resolve => { answer = resolve; });
   const ai = createServer(async (req, res) => {
     // 요청 본문이 서버에 도달한 뒤에만 응답을 지연하거나 연결을 끊는다.
-    req.resume();
-    await once(req, "end");
+    let body = "";
+    for await (const chunk of req.setEncoding("utf8")) body += chunk;
+    prompts.push(body);
     calls++;
-    if (loseReply && calls === 1) await blocked;
+    if ((loseReply || edit) && calls === 1) await blocked;
     if (recovery === "failed") {
       res.destroy();
       return;
@@ -111,7 +118,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     expect(created.error).toBeUndefined();
 
     // 잠금을 공유하지 않는 편집기와, 브라우저의 사전 검사를 마친 실행 탭.
-    if (!loseReply) await page.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
+    if (!loseReply && !edit) await page.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
     const runner = await context.newPage();
     const requests: AutomationRuleUpdate[] = [];
     const outcomes: string[] = [];
@@ -158,6 +165,78 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const card = runner.locator(".automation-rule");
     const send = card.getByRole("button", { name: /^지금 보내기/ });
     await expect(card).toContainText("기존 목표");
+    if (edit) {
+      release();
+      const current = async () => (await rpc(dir, "automation.list", {})).result.rules[0];
+      await send.press("Enter");
+      await expect.poll(() => calls).toBe(1);
+      await runner.getByRole("button", { name: "편집 · 검토" }).click();
+      const draft = runner.locator("#automation-goal");
+      await draft.fill("보존할 미저장 초안");
+      await page.getByRole("button", { name: "편집 · 검토" }).click();
+      if (recovery !== "goal") await page.locator("#automation-name").fill("이름 수정");
+      else await page.locator("#automation-goal").fill("최신 목표");
+      await page.locator('.automation-form button[type="submit"]').click();
+      await expect(page.locator("#automation-goal")).toHaveCount(0);
+      const saved = await current();
+      expect(saved.rule_revision).not.toBe(created.result.rule.rule_revision);
+      await expect(draft).toHaveValue("보존할 미저장 초안");
+      if (recovery !== "cancelPending") {
+        answer();
+        await expect.poll(async () => (await current()).targets[0].in_flight).toBeFalsy();
+      }
+      const notice = card.getByRole("alert").filter({ hasText: "이전 요청을 중단했습니다" });
+      await expect(notice).toBeVisible();
+      expect((await current()).targets[0]).toMatchObject({ fires: 0, phase: "paused", reason_code: "edit-review" });
+      expect(calls).toBe(1);
+      // 다른 탭에 남아 있던 이전 버전의 적용도 같은 잠금에서 거부한다.
+      const stale = await page.evaluate(async params => {
+        try {
+          await window.__mockDaemon!.client.automationUpdate(params);
+          return "accepted";
+        } catch (error) {
+          return (error as RpcClientError).code;
+        }
+      }, {
+        rule_id: saved.rule_id, session_id: saved.targets[0].session_id,
+        action: "recompose_edited" as const, expected_rule_revision: created.result.rule.rule_revision,
+      });
+      expect(stale).toBe("REVISION_CONFLICT");
+      const apply = card.getByRole("button", { name: "다시 작성해 적용" });
+      await expect(apply).toBeHidden();
+      await card.getByText("최신 저장 목표 검토", { exact: true }).press("Enter");
+      await expect(card.locator("details[open]")).toContainText(saved.spec.writer.goal);
+      expect(calls).toBe(1);
+      if (recovery !== "goal") {
+        if (recovery === "cancelPending") await expect(apply).toBeDisabled();
+        const cancel = card.getByRole("button", { name: "적용 취소" });
+        await expect(cancel).toBeEnabled();
+        await cancel.press("Enter");
+        await expect(card).toContainText("적용 취소됨");
+        answer();
+        await expect.poll(async () => (await current()).targets[0].in_flight).toBeFalsy();
+        expect((await current()).targets[0]).toMatchObject({ fires: 0, phase: "paused" });
+        expect(calls).toBe(1);
+      } else {
+        await expect(apply).toBeEnabled();
+        await apply.press("Enter");
+        await expect.poll(async () => (await current()).targets[0].fires).toBe(1);
+        expect(calls).toBe(2);
+        expect(prompts[1]).toContain("최신 목표");
+        expect(prompts[1]).not.toContain("보존할 미저장 초안");
+        await expect(card).toContainText("AI 입력 완료");
+      }
+      await expect(notice).toHaveCount(0);
+      await expect(draft).toHaveValue("보존할 미저장 초안");
+      expect((await current()).spec).toEqual(saved.spec);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toMatchObject({
+        expected_rule_revision: saved.rule_revision, session_id: saved.targets[0].session_id,
+        action: recovery === "goal" ? "recompose_edited" : "cancel_edited",
+      });
+      expect(outcomes).toEqual(["accepted", "accepted"]);
+      return;
+    }
     if (loseReply) {
       release();
       await send.press("Enter");

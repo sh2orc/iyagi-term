@@ -3973,7 +3973,7 @@ describe("AutomationPage", () => {
     expect(buttonByText(el, t("automation.history.retry"))).toBeUndefined();
   });
 
-  it.each(["newer", "spec", "paused", "partial", "offline", "inFlight"])(
+  it.each(["newer", "spec", "paused", "partial", "offline", "inFlight", "closed"])(
     "기록 재실행 확인 중 대상이나 설정이 바뀌면 요청을 취소한다 (%s)", async change => {
       const target = { session_id: "sess-a", phase: "watching" as const, reason_code: "ai-error", fires: 0 };
       const spec = { ...rule().spec, text: "", writer: { goal: "검토" }, protected: true };
@@ -3984,11 +3984,14 @@ describe("AutomationPage", () => {
       };
       const el = await render(fakeClient({ rules: [failed], history: [event] }));
       await openHistory(el);
-      await click(el.querySelector(".automation-history-text summary"));
+      const summary = el.querySelector<HTMLElement>(".automation-history-text summary")!;
+      await click(summary);
       await click(buttonByText(el, t("automation.history.retry")));
       expect(el.querySelector("dialog[open]")?.textContent).toContain(t("automation.history.retryProtected"));
+      buttonByText(el, t("automation.history.retryConfirm"))!.focus();
       act(() => {
         const { setState } = useAutomationStore;
+        if (change === "closed") useWorkbenchStore.setState({ panes: {} });
         if (change === "newer") setState({ history: [{ ...event, change: "fired" }, event] });
         if (change === "spec") setState({ rules: [{ ...failed, spec: { ...failed.spec, submit: false } }] });
         if (change === "paused") setState({ rules: [{ ...failed, status: "paused" }] });
@@ -3997,6 +4000,7 @@ describe("AutomationPage", () => {
         if (change === "inFlight") setState({ rules: [{ ...failed, targets: [{ ...target, in_flight: true }] }] });
       });
       expect(el.querySelector("dialog[open]")).toBeNull();
+      expect(document.activeElement).toBe(summary);
       expect(buttonByText(el, t("automation.history.retryConfirm"))).toBeUndefined();
     },
   );

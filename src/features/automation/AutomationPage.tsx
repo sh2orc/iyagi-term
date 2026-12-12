@@ -3321,18 +3321,29 @@ function historyRetrySpec(store: ReturnType<typeof useAutomationStore.getState>,
 
 type RetryAi = (ruleId: string, sessionId: string) => void;
 
-function HistoryRetry({ entry, label, onRetry }: {
-  entry: AutomationChangedPayload; label: string; onRetry?: RetryAi;
+// 재실행을 접수하거나 대상이 바뀌면 호출 버튼이 사라질 수 있다. 취소·Escape는 기본 복귀를 유지한다.
+function closeRetryToSummary(dialog: HTMLDialogElement) {
+  if (!dialog.open) return;
+  const summary = dialog.closest("details")?.querySelector("summary");
+  dialog.close();
+  if (summary) {
+    summary.focus({ preventScroll: true });
+    scrollInAutomation(summary, "if-needed");
+  }
+}
+
+function HistoryRetry({ entry, label, live, onRetry }: {
+  entry: AutomationChangedPayload; label: string; live: boolean; onRetry?: RetryAi;
 }): JSX.Element | null {
   const { t } = useI18n();
   const id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
-  const spec = useAutomationStore(store => historyRetrySpec(store, entry));
+  const spec = useAutomationStore(store => live ? historyRetrySpec(store, entry) : undefined);
   const [review, setReview] = useState<{ spec: AutomationRule["spec"] & { protected?: boolean }; retry: RetryAi } | null>(null);
   useLayoutEffect(() => {
     if (!review || !dialog.current) return;
     if (JSON.stringify(review.spec) !== JSON.stringify(spec) || review.retry !== onRetry) {
-      dialog.current.close();
+      closeRetryToSummary(dialog.current);
       setReview(null);
       flashToast(t("automation.error.rejected.automation_target_not_retryable"));
     } else if (!dialog.current.open) {
@@ -3343,10 +3354,8 @@ function HistoryRetry({ entry, label, onRetry }: {
   if (!spec && !review) return null;
   const confirm = () => {
     if (!review || !entry.session_id || !dialog.current?.open) return;
-    const summary = dialog.current.closest("details")?.querySelector("summary");
-    dialog.current.close();
+    closeRetryToSummary(dialog.current);
     setReview(null);
-    summary?.focus({ preventScroll: true });
     if (review.retry !== onRetry || JSON.stringify(review.spec) !== JSON.stringify(historyRetrySpec(useAutomationStore.getState(), entry))) {
       flashToast(t("automation.error.rejected.automation_target_not_retryable"));
       return;
@@ -3434,8 +3443,8 @@ const HistoryRow = memo(function HistoryRow(props: {
               {result && entry.reason_code !== "secret-prompt" && (
                 <HistoryResultCopy result={result} useDetail={useDetail} name={name} time={time} />
               )}
-              {entry.change === "failed" && sessionId && props.live && (
-                <HistoryRetry entry={entry} label={auditText(props.labelFor(sessionId))} onRetry={props.onRetry} />
+              {entry.change === "failed" && sessionId && (
+                <HistoryRetry entry={entry} live={props.live} label={auditText(props.labelFor(sessionId))} onRetry={props.onRetry} />
               )}
             </>
           )}

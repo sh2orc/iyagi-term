@@ -1290,6 +1290,45 @@ describe("AutomationPage", () => {
     expect(live.textContent).toBe("");
   });
 
+  it("다른 탭의 중단 알림은 데몬에서 재확인하고 그동안 해당 규칙의 실행만 막는다", async () => {
+    const postMessage = vi.fn();
+    const close = vi.fn();
+    let receive!: (event: { data: unknown }) => void;
+    vi.stubGlobal("BroadcastChannel", class {
+      postMessage = postMessage;
+      close = close;
+      set onmessage(handler: typeof receive) { receive = handler; }
+    });
+    const ai = rule({
+      spec: { ...rule().spec, writer: { goal: "private" }, text: "" },
+      targets: [{ session_id: "sess-a", phase: "watching", reason_code: "ai-error", fires: 0 }],
+    });
+    const other = rule({ rule_id: "r-2", targets: [{ session_id: "sess-b", phase: "watching", fires: 0 }] });
+    const client = fakeClient({ rules: [ai, other], history: [] });
+    const el = await render(client);
+    const [card, independent] = el.querySelectorAll<HTMLElement>(".automation-rule");
+    const retry = buttonByText(card, t("automation.target.retry"))!;
+    let finish!: () => void;
+    client.automationList.mockClear().mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ rules: [ai, other], history: [] });
+    }));
+    act(() => receive({ data: ["unknown"] }));
+    expect(client.automationList).not.toHaveBeenCalled();
+    act(() => receive({ data: [ai.rule_id] }));
+    expect(retry.disabled).toBe(true);
+    expect(buttonByText(independent, t("automation.list.fireNow"))!.disabled).toBe(false);
+    await click(retry);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    await act(async () => finish());
+    expect(retry.disabled).toBe(false);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    act(() => useAutomationStore.setState({ rules: [{ ...ai, status: "paused" }, other] }));
+    expect(postMessage.mock.calls).toEqual([[[ai.rule_id]]]);
+    leave();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
   it.each(["ko", "en"] as const)("다른 탭과 대상이 겹치면 전체 전송을 버리고 재시도는 지정한 터미널만 잠근다 (%s)", async language => {
     useI18nStore.setState({ language });
     const held = new Set(["iyagi:automation-session:sess-b"]);

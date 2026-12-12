@@ -683,6 +683,48 @@ export function AutomationPage({ client, handoffController }: {
     [setForm],
   );
 
+  // 데몬 이벤트가 한 탭에만 도착해도 다음 폴링까지 중단된 규칙을 다시 실행하지 않는다.
+  useEffect(() => {
+    if (!client || typeof BroadcastChannel === "undefined") return;
+    let channel: BroadcastChannel;
+    try {
+      channel = new BroadcastChannel("iyagi:automation:stopped");
+    } catch {
+      return; // 채널을 허용하지 않는 웹뷰는 기존 이벤트와 조회를 사용한다.
+    }
+    const checking = new Set<string>();
+    const unsubscribe = useAutomationStore.subscribe((state, previous) => {
+      if (state.rules === previous.rules || !state.loaded || state.error !== null || state.unsupported) return;
+      const current = new Map(state.rules.map(rule => [rule.rule_id, rule.status]));
+      const stopped = previous.rules.filter(rule => {
+        if (!rule.spec.writer || rule.status !== "active" || checking.has(rule.rule_id)) return false;
+        const status = current.get(rule.rule_id);
+        return status === "paused" || status === undefined;
+      });
+      if (stopped.length) channel.postMessage(stopped.map(rule => rule.rule_id));
+    });
+    channel.onmessage = ({ data }) => {
+      // 다른 탭의 메시지는 조회 신호로만 쓴다. 목표·입력·결과는 공유하지 않는다.
+      if (!Array.isArray(data)) return;
+      const ids = new Set(data);
+      const { rules, refresh } = useAutomationStore.getState();
+      const checks = rules.filter(rule => rule.spec.writer && rule.status === "active" &&
+        ids.has(rule.rule_id) && !checking.has(rule.rule_id))
+        .map(rule => ({ ruleId: rule.rule_id, sessions: [] }));
+      if (!checks.length) return;
+      for (const check of checks) checking.add(check.ruleId);
+      fires.setState(requests => [...requests, ...checks], true);
+      void refresh(client).finally(() => {
+        for (const check of checks) checking.delete(check.ruleId);
+        fires.setState(requests => requests.filter(item => !checks.some(check => check === item)), true);
+      });
+    };
+    return () => {
+      unsubscribe();
+      channel.close();
+    };
+  }, [client, fires]);
+
   // 화면을 열면 제목에 초점을 둔다 — 어느 화면인지 읽히고, 숨은 터미널에 입력이 가지 않는다.
   useEffect(() => headingRef.current?.focus(), []);
 
@@ -1011,7 +1053,8 @@ export function AutomationPage({ client, handoffController }: {
           }
           // 잠금 콜백은 비동기다. 그 사이 멈추거나 교체된 규칙으로 보내지 않는다.
           const latest = useAutomationStore.getState();
-          if (latest.error !== null || !latest.rules.includes(rule)) {
+          if (latest.error !== null || !latest.rules.includes(rule) ||
+            fires.getState().some(item => item !== request && item.ruleId === ruleId)) {
             flashToast(t("automation.toast.checkRule"));
             return;
           }

@@ -7,7 +7,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act } from "react";
+import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
@@ -34,7 +34,7 @@ import { RpcClientError } from "../daemon/client";
 import { useAutomationStore } from "./automationStore";
 import { useScheduleStore } from "../schedule/scheduleStore";
 import { failedHistoryQuery, historyFilterCatalog, historyPageRecovery } from "./auditPages";
-import { AutomationPage, historyFilterOptions, HistoryPageReload, proposalTimelines, type AutomationPageClient } from "./AutomationPage";
+import { AutomationPage, historyFilterOptions, HistoryFilterReset, HistoryPageReload, proposalTimelines, type AutomationPageClient } from "./AutomationPage";
 import { endTimeText } from "./automationSpec";
 import { AutomationBadge } from "./AutomationBadge";
 import { AutomationButton } from "./AutomationButton";
@@ -2055,6 +2055,28 @@ describe("AutomationPage", () => {
     expect(el.querySelector(".automation-once [role=alert]")?.textContent)
       .toBe(t("schedule.error.cancel", { message: "rpc timed out" }));
     expect(client.scheduleCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])("기록 필터 초기화는 키보드로 실행할 때만 초점을 돌린다 (검색 지원 %s)", async searchable => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const searchRef = createRef<HTMLInputElement>();
+    const statusRef = createRef<HTMLSelectElement>();
+    const onReset = vi.fn();
+    await act(async () => root?.render(<>
+      {searchable && <input type="search" ref={searchRef} />}
+      <select ref={statusRef} />
+      <HistoryFilterReset label="Reset" searchRef={searchRef} statusRef={statusRef} onReset={onReset}
+        focus={field => field?.focus()} />
+    </>));
+    const reset = container.querySelector("button")!;
+    reset.focus();
+    act(() => { reset.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 })); });
+    expect(document.activeElement).toBe(reset);
+    await click(reset);
+    expect(document.activeElement).toBe(searchable ? searchRef.current : statusRef.current);
+    expect(onReset).toHaveBeenCalledTimes(2);
   });
 
   it("조회 실패 후 같은 데몬과 기록 버전에서만 필터 선택지를 유지한다", () => {

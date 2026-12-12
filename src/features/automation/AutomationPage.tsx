@@ -3087,6 +3087,22 @@ export function historyFilterOptions(
   return { historyRules: rules, historyTargets: [...targets] };
 }
 
+export function HistoryFilterReset({ label, searchRef, statusRef, onReset, focus }: {
+  label: string;
+  searchRef: RefObject<HTMLInputElement>;
+  statusRef: RefObject<HTMLSelectElement>;
+  onReset: () => void;
+  focus: (field: HTMLElement | null) => void;
+}): JSX.Element {
+  return (
+    <button type="button" onClick={event => {
+      // 초기화 버튼이 사라지기 전에 키보드 탐색을 이어 준다. 터치로는 화면 키보드를 열지 않는다.
+      if (event.detail === 0) focus(searchRef.current ?? statusRef.current);
+      onReset();
+    }}>{label}</button>
+  );
+}
+
 // 재조회 중에도 버튼을 유지해 키보드 초점이 문서로 빠지지 않게 한다.
 export function HistoryPageReload({ status, onReload, label }: {
   status?: HistoryPageStatus;

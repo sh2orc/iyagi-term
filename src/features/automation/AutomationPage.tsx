@@ -15,7 +15,7 @@ import { createStore, useStore, type StoreApi } from "zustand";
 import { shallow } from "zustand/shallow";
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
-import { RpcClientError, type DaemonClient } from "../daemon/client";
+import { RpcClientError, type AutomationRuleSnapshot, type DaemonClient } from "../daemon/client";
 import type { AutomationAction } from "../../generated/AutomationAction";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
@@ -324,6 +324,7 @@ const RULE_REJECTIONS = new Set([
   "automation_target_ended",
   "automation_rule_missing",
   "automation_rule_not_running",
+  "automation_rule_changed",
   "automation_no_ready_target",
   "automation_target_missing",
   "automation_target_not_retryable",
@@ -1089,11 +1090,13 @@ export function AutomationPage({ client, handoffController }: {
       flashToast(t("automation.list.pausedAll", { n: ids.length }));
     });
 
-  const dispatchRuleAction = useCallback((ruleId: string, action: AutomationAction) =>
+  const dispatchRuleAction = useCallback((ruleId: string, action: AutomationAction, revision?: string) =>
     run(ruleErrorKey(ruleId), async (c) => {
       // 직접 다시 보낸 것이 같은 이유로 실패해도 그 이유를 알린다(토스트가 그렇게 약속한다).
       if (action === "fire_now") forgetFailureNotices(ruleId);
-      await c.automationUpdate({ rule_id: ruleId, action });
+      await c.automationUpdate({
+        rule_id: ruleId, action, ...(revision != null ? { expected_rule_revision: revision } : {}),
+      });
       if (action === "fire_now") flashToast(t("automation.toast.fireNow"));
     }, ruleRequestErrorText), [run, t]);
 
@@ -1171,7 +1174,10 @@ export function AutomationPage({ client, handoffController }: {
       const saved = rules.find(rule => rule.rule_id === ruleId);
       if (!saved || hasUnsavedScope(saved, draft)) return;
     }
-    return runExecution(ruleId, () => dispatchRuleAction(ruleId, action));
+    // 잠금·조회 도중 새 설정이 도착해도 사용자가 누른 버전을 최신 버전으로 바꾸지 않는다.
+    const shown: AutomationRuleSnapshot | undefined = displayedRules.current.get(ruleId);
+    const revision = shown?.rule_revision;
+    return runExecution(ruleId, () => dispatchRuleAction(ruleId, action, revision));
   }, [dispatchRuleAction, runExecution]);
 
   const regenerateDraft = useCallback((ruleId: string, sessionId: string) => {

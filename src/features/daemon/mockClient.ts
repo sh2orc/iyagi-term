@@ -45,7 +45,6 @@ import type { AutomationChangedPayload } from "../../generated/AutomationChanged
 import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
 import type { AutomationDeleteParams } from "../../generated/AutomationDeleteParams";
 import type { AutomationDeleteResult } from "../../generated/AutomationDeleteResult";
-import type { AutomationListResult } from "../../generated/AutomationListResult";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationSpec } from "../../generated/AutomationSpec";
 import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
@@ -151,6 +150,9 @@ import type { WorkspaceUsageEntry } from "../../generated/WorkspaceUsageEntry";
 import type { WorkspaceUsageParams } from "../../generated/WorkspaceUsageParams";
 import type { WorkspaceUsageResult } from "../../generated/WorkspaceUsageResult";
 import type {
+  AutomationRuleList,
+  AutomationRuleSnapshot,
+  AutomationRuleUpdate,
   CancelParams,
   CancelResult,
   DaemonClient,
@@ -1276,14 +1278,17 @@ export class MockDaemonClient implements DaemonClient {
 
   // ---- 자동 입력 규칙(automation.*): 메모리 표. 모의는 조건을 돌리지 않는다 — 정의·상태·대상
   // 목록·기록만 데몬과 같은 모양으로 돌려준다(화면 개발·시험용).
-  private automationRules: AutomationRule[] = [];
+  private automationRules: AutomationRuleSnapshot[] = [];
   private automationHistory: AutomationChangedPayload[] = [];
   /** AI 작성기 연결(모의는 부르지 않는다 — 연결 확인은 늘 성공한다). */
   private automationAi: AutomationAiConfig | null = null;
 
   /** 시험용: 규칙을 심는다(대상 진행 상황 포함 — 데몬 메모리를 흉내 낸다). */
   seedAutomationRules(rules: readonly AutomationRule[]): void {
-    this.automationRules = rules.map((rule) => structuredClone(rule));
+    this.automationRules = rules.map(rule => ({
+      ...(rule.spec.writer ? { rule_revision: "0" } : {}),
+      ...structuredClone(rule),
+    }));
   }
 
   private liveSessionIds(): string[] {
@@ -1334,15 +1339,16 @@ export class MockDaemonClient implements DaemonClient {
     }
   }
 
-  async automationCreate(params: AutomationCreateParams): Promise<AutomationRule> {
+  async automationCreate(params: AutomationCreateParams): Promise<AutomationRuleSnapshot> {
     this.checkAutomationTargets(params.spec);
     this.checkAutomationWriter(params.spec);
     if (this.automationRules.filter((rule) => rule.status !== "ended").length >= 32) {
       throw new RpcClientError("INVALID_STATE", "too many automation rules (max 32 active or paused)");
     }
     const now = this.opts.monotonicNow();
-    const rule: AutomationRule = {
+    const rule: AutomationRuleSnapshot = {
       rule_id: this.opts.uuid(),
+      ...(params.spec.writer ? { rule_revision: "0" } : {}),
       spec: structuredClone(params.spec),
       status: "active",
       created_at_ms: now,
@@ -1356,7 +1362,7 @@ export class MockDaemonClient implements DaemonClient {
     return structuredClone(rule);
   }
 
-  async automationList(): Promise<AutomationListResult> {
+  async automationList(): Promise<AutomationRuleList> {
     for (const rule of this.automationRules) rule.targets = this.automationTargets(rule);
     const rules = [...this.automationRules].sort(
       (a, b) => Number(a.status === "ended") - Number(b.status === "ended") || a.created_at_ms - b.created_at_ms,
@@ -1364,10 +1370,18 @@ export class MockDaemonClient implements DaemonClient {
     return { rules: structuredClone(rules), history: structuredClone(this.automationHistory) };
   }
 
-  async automationUpdate(params: AutomationUpdateParams): Promise<AutomationRule> {
+  async automationUpdate(params: AutomationRuleUpdate): Promise<AutomationRuleSnapshot> {
     const rule = this.automationRules.find((candidate) => candidate.rule_id === params.rule_id);
     if (!rule) throw new RpcClientError("INVALID_ARGUMENT", "automation rule not found");
-    if (params.action === "fire_now") return this.automationFireNow(rule, params);
+    if (params.action === "fire_now") {
+      // 이전 클라이언트의 버전 생략은 최초 설정에서만 허용한다. 검사와 실행 사이에 양보하지 않는다.
+      if ((params.expected_rule_revision ?? "0") !== (rule.rule_revision ?? "0")) {
+        throw new RpcClientError("REVISION_CONFLICT", "automation rule changed", false, {
+          reason_code: "automation_rule_changed", current_revision: rule.rule_revision,
+        });
+      }
+      return this.automationFireNow(rule, params);
+    }
     if (params.action === "regenerate") return this.automationRegenerateDraft(rule, params);
     if (params.action === "retry_target") return this.automationRetryTarget(rule, params);
     if (params.spec) {
@@ -1382,6 +1396,8 @@ export class MockDaemonClient implements DaemonClient {
       if (reviving || automationTargetSettings(rule.spec) !== automationTargetSettings(params.spec)) {
         rule.targets = [];
       }
+      // 같은 시각에 A → B → A로 돌아와도 이전 요청은 유효해지지 않는다.
+      if (rule.rule_revision != null || params.spec.writer) rule.rule_revision = this.opts.uuid();
       rule.spec = structuredClone(params.spec);
       // 데몬과 같이: 멈춰 둔 규칙은 고쳐도 멈춘 채로, 끝난 규칙은 고치면 다시 돈다.
       if (rule.status === "ended") rule.status = "active";

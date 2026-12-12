@@ -831,6 +831,38 @@ function shellLaunch(requestId: string): LaunchRequest {
 }
 
 describe("MockDaemonClient automation.update", () => {
+  it("rejects stale immediate sends across edits, even when the original AI settings return", async () => {
+    const { client } = newMock();
+    await client.workloadLaunch(shellLaunch("review"));
+    await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
+    const original = await client.automationCreate({ spec: {
+      name: "Review", target: { kind: "all" }, trigger: { kind: "idle", quiet_ms: 300_000 },
+      text: "", writer: { goal: "First" }, submit: true, pause_on_user_input: true,
+    } });
+    const rule_id = original.rule_id;
+    const request = { rule_id, action: "fire_now" as const };
+    const stale = { ...request, expected_rule_revision: original.rule_revision };
+    const edited = await client.automationUpdate({ rule_id, spec: { ...original.spec, writer: { goal: "Second" } } });
+    const restored = await client.automationUpdate({ rule_id, spec: original.spec });
+    const saved = await client.automationList();
+    const conflict = {
+      code: "REVISION_CONFLICT", retryable: false,
+      details: { reason_code: "automation_rule_changed", current_revision: restored.rule_revision },
+    };
+    await expect(client.automationUpdate(stale)).rejects.toMatchObject(conflict);
+    await expect(client.automationUpdate(request)).rejects.toMatchObject(conflict);
+    expect(await client.automationList()).toEqual(saved);
+    expect(new Set([original.rule_revision, edited.rule_revision, restored.rule_revision]).size).toBe(3);
+    expect(saved.rules[0].rule_revision).toBe(restored.rule_revision);
+
+    // 상태 변경은 설정 버전을 소비하지 않는다.
+    await client.automationUpdate({ rule_id, action: "pause" });
+    await client.automationUpdate({ rule_id, action: "resume" });
+    const sent = await client.automationUpdate({ ...request, expected_rule_revision: restored.rule_revision });
+    expect(sent.targets[0].fires).toBe(1);
+    expect(sent.rule_revision).toBe(restored.rule_revision);
+  });
+
   it.each(["active", "paused"] as const)("resumes the paused terminals of a %s AI rule", async (status) => {
     const { client } = newMock();
     const paused = { session_id: "first", phase: "paused", fires: 2, reason_code: "user-input", next_fire_at_ms: 90_000 } as const;

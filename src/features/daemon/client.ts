@@ -130,13 +130,18 @@ import type { SummaryListParams } from "../../generated/SummaryListParams";
 import type { SummaryListResult } from "../../generated/SummaryListResult";
 import type { SummaryDraftSendParams } from "../../generated/SummaryDraftSendParams";
 
+// 설정 버전을 제공하는 데몬에서만 즉시 실행에 사용한다. 진행 시각과 별개다.
+export type AutomationRuleSnapshot = AutomationRule & { rule_revision?: string };
+export type AutomationRuleList = Omit<AutomationListResult, "rules"> & { rules: AutomationRuleSnapshot[] };
+export type AutomationRuleUpdate = AutomationUpdateParams & { expected_rule_revision?: string };
+
 /**
  * Structured error details (01-contracts §7). Every field is optional:
  * absent means genuinely unknown, never zero. Wire `null`s normalize to
  * missing fields.
  */
 export interface RpcErrorDetails {
-  /** Present on REVISION_CONFLICT: the mission's current revision. */
+  /** Present on REVISION_CONFLICT: the current revision. */
   current_revision?: string;
   /** Machine-readable reason slug (e.g. unsupported capability reason). */
   reason_code?: string;
@@ -588,11 +593,11 @@ export interface DaemonClient {
    * 차면 데몬이 대상 터미널에 텍스트를 입력한다 — 창을 닫아도 돈다. 구 데몬에는
    * 메서드가 없으므로 호출부가 실패를 안내한다.
    */
-  automationCreate(params: AutomationCreateParams): Promise<AutomationRule>;
+  automationCreate(params: AutomationCreateParams): Promise<AutomationRuleSnapshot>;
   /** 규칙 전부(대상별 진행 상황 포함) + 최근 변화(`automation.list`). */
-  automationList(): Promise<AutomationListResult>;
+  automationList(): Promise<AutomationRuleList>;
   /** 멈춤·재개 또는 정의 교체(`automation.update`). */
-  automationUpdate(params: AutomationUpdateParams): Promise<AutomationRule>;
+  automationUpdate(params: AutomationRuleUpdate): Promise<AutomationRuleSnapshot>;
   /** 규칙 삭제(`automation.delete`). 없던 규칙이면 deleted: false. */
   automationDelete(params: AutomationDeleteParams): Promise<AutomationDeleteResult>;
   /**

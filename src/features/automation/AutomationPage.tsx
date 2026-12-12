@@ -362,6 +362,23 @@ function firesFor(client: AutomationPageClient | null) {
   return store;
 }
 
+function sameSelection(saved: readonly string[], selected: readonly string[]): boolean {
+  if (saved.length !== selected.length) return false;
+  const ids = new Set(selected);
+  return saved.every(id => ids.has(id));
+}
+
+// fire_now는 편집 폼이 아니라 저장된 규칙 전체에 적용된다. 선택 순서만 바뀌면 범위는 같다.
+function hasUnsavedScope(rule: AutomationRule, draft: AutomationFormState | null): boolean {
+  if (!rule.spec.writer || draft?.editingRuleId !== rule.rule_id) return false;
+  const { target, agents } = rule.spec;
+  if (target.kind !== draft.targetKind) return true;
+  if (target.kind === "sessions" && !sameSelection(target.session_ids, draft.sessionIds)) return true;
+  if (agents == null) return draft.agentMode !== "any";
+  if (agents.length === 0) return draft.agentMode !== "anyAi";
+  return draft.agentMode !== "only" || !sameSelection(agents, draft.agents);
+}
+
 /** 요청 실패가 어느 규칙·"한 번" 항목의 것인지 — 오류는 그 항목 바로 옆에 보인다. */
 const ruleErrorKey = (ruleId: string) => `rule:${ruleId}`;
 const PAUSE_ALL_KEY = "pause-all";
@@ -560,7 +577,9 @@ export function AutomationPage({ client, handoffController }: {
   }, [form.goal, wantsAi]);
   const rulesById = useMemo(() => new Map(rules.map((rule) => [rule.rule_id, rule])), [rules]);
   const editing = form.editingRuleId !== null;
-  const editingStatus = form.editingRuleId === null ? undefined : rulesById.get(form.editingRuleId)?.status;
+  const editedRule = form.editingRuleId === null ? undefined : rulesById.get(form.editingRuleId);
+  const editingStatus = editedRule?.status;
+  const changedScopeId = editedRule && hasUnsavedScope(editedRule, form) ? editedRule.rule_id : null;
   const restartsOnSave = editingStatus === "ended";
   const connectionNotice = !showConnection ? null
     : aiAction === "save" || aiAction === "clear" ? "automation.ai.applyingChanges"
@@ -876,6 +895,11 @@ export function AutomationPage({ client, handoffController }: {
   const runRuleAction = useCallback(async (ruleId: string, action: AutomationAction) => {
     if (action !== "fire_now") return dispatchRuleAction(ruleId, action);
     if (fires.getState().includes(ruleId)) return;
+    const { draft, rules } = useAutomationStore.getState();
+    if (draft?.editingRuleId === ruleId) {
+      const saved = rules.find(rule => rule.rule_id === ruleId);
+      if (!saved || hasUnsavedScope(saved, draft)) return;
+    }
     fires.setState(ids => [...ids, ruleId], true);
     try {
       await dispatchRuleAction(ruleId, action);
@@ -1745,7 +1769,9 @@ export function AutomationPage({ client, handoffController }: {
                         && (rule.spec.target.kind === "all"
                           || rule.spec.target.session_ids.some((id) => live.some((l) => l.sessionId === id)))))
                   }
-                  canFireNow={!firingIds.includes(rule.rule_id) && rule.targets.some(canFireTargetNow)}
+                  scopeChanged={rule.rule_id === changedScopeId}
+                  canFireNow={rule.rule_id !== changedScopeId && !firingIds.includes(rule.rule_id)
+                    && rule.targets.some(canFireTargetNow)}
                   busy={busy || pendingKeys.has(PAUSE_ALL_KEY) || pendingKeys.has(ruleErrorKey(rule.rule_id))}
                   error={actionError?.key === ruleErrorKey(rule.rule_id) ? actionError.message : null}
                   labelFor={labelFor}
@@ -2594,6 +2620,7 @@ function RuleCard(props: {
   current: boolean;
   confirmingDelete: boolean;
   canResume: boolean;
+  scopeChanged: boolean;
   canFireNow: boolean;
   /** 요청이 진행 중이다 — 멈춤·다시·지금 보내기·삭제는 다시 눌리지 않는다. */
   busy: boolean;
@@ -2625,6 +2652,8 @@ function RuleCard(props: {
   const spec = rule.spec;
   const title = ruleTitle(spec, t);
   const actionLabel = (action: string) => `${action} · ${title}`;
+  const scopeHintId = useId();
+  const scopeHint = props.scopeChanged && rule.status === "active" ? t("automation.list.unsavedScope") : null;
   const [resultsOpen, setResultsOpen] = useState(false);
   const target =
     spec.target.kind === "all"
@@ -2702,7 +2731,8 @@ function RuleCard(props: {
             <button
               type="button"
               disabled={props.busy || !props.canFireNow}
-              title={t("automation.list.fireNowHint")}
+              aria-describedby={scopeHint ? scopeHintId : undefined}
+              title={scopeHint ?? t("automation.list.fireNowHint")}
               onClick={props.onFireNow}
               aria-label={actionLabel(t("automation.list.fireNow"))}
             >
@@ -2745,6 +2775,7 @@ function RuleCard(props: {
           {props.error}
         </p>
       ) : null}
+      {scopeHint && <p id={scopeHintId} className="automation-safety-summary" role="status">{scopeHint}</p>}
       <div className="automation-rule-meta">
         {meta.join(" · ")}
         {/* 가려진 내용이 있으면 펼쳐 전체를 본다(마우스를 올려도 된다). summary는 키보드·터치·

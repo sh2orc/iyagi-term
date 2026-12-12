@@ -964,6 +964,35 @@ describe("AutomationPage", () => {
     });
   });
 
+  it("AI 규칙의 대상이나 CLI 필터를 바꾸면 해당 규칙만 즉시 실행을 막고 원복하면 허용한다", async () => {
+    const ai = rule({ spec: { ...rule().spec, text: "", writer: { goal: "검토" } } });
+    const client = fakeClient({ rules: [ai, { ...ai, rule_id: "r-2" }], history: [] });
+    const el = await render(client);
+    const cards = el.querySelectorAll<HTMLElement>(".automation-rule");
+    const send = (index = 0) => buttonByText(cards[index], t("automation.list.fireNow"))!;
+    await click(buttonByText(cards[0], t("automation.list.edit")));
+    const boxes = el.querySelectorAll(".automation-picker-item input");
+    await click(boxes[1]);
+    await click(boxes[0]);
+    expect(send().disabled).toBe(true);
+    expect(send(1).disabled).toBe(false);
+    expect(buttonByText(cards[0], t("automation.list.pause"))?.disabled).toBe(false);
+    await click(send());
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    await click(boxes[0]);
+    await click(boxes[1]);
+    expect(send().disabled).toBe(false);
+    await click(el.querySelector('input[name="automation-agents"][value="any"]'));
+    expect(send().disabled).toBe(true);
+    await click(el.querySelector('input[name="automation-agents"][value="anyAi"]'));
+    expect(send().disabled).toBe(false);
+    await click(el.querySelector('input[name="automation-target"][value="all"]'));
+    expect(send().disabled).toBe(true);
+    await click(buttonByText(el.querySelector<HTMLElement>(".automation-form-buttons")!, t("automation.form.cancel")));
+    expect(send().disabled).toBe(false);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
   it("지금 보내기: 화면을 다시 열어도 같은 연결의 같은 규칙만 잠그고 실패하면 재시도할 수 있다", async () => {
     const ai = rule({
       spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },

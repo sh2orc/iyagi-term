@@ -28,7 +28,7 @@ RUN set -eux; \
       "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${triple}/rustup-init"; \
     echo "${rustup_sha256}  /tmp/rustup-init" | sha256sum -c -; \
     chmod +x /tmp/rustup-init; \
-    /tmp/rustup-init -y --default-toolchain 1.89 --profile minimal -c clippy -c rustfmt; \
+    /tmp/rustup-init -y --default-toolchain 1.91 --profile minimal -c clippy -c rustfmt; \
     rm -f /tmp/rustup-init
 ENV PATH=/root/.cargo/bin:$PATH CARGO_HOME=/cache/cargo-home
 WORKDIR /work

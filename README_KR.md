@@ -26,14 +26,14 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)** (2026-12-08) —
-한도 전환이 100% 대신 기준값에서 일어나고, Kimi는 훅 없이도 전환 대상이 되며 화면에 띄운 한도
-오류가 규칙을 멈춥니다. 전환 모델·추론 강도 고르기가 실제 모델 목록을 보여 줍니다. macOS 전용이며
-Windows 설치 파일은 0.1.28까지의 변경을 담아 [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)에 있습니다.
+**최신: [0.1.30](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.30)** (2026-12-12) —
+자동 입력 규칙이 직접 입력하는 대신 보낼 글을 초안으로 보여 주고, 다른 컴퓨터의 터미널을 이 앱에서
+함께 쓰며, 고른 터미널의 진행 상황을 AI가 요약합니다. Claude Code를 MiniMax M Plan으로 실행할 수도
+있습니다. macOS 전용이며 Windows는 [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)에 머뭅니다.
 버전별 변경 내용: [RELEASE_KR.md](RELEASE_KR.md) (영문 전체 노트: [RELEASE.md](RELEASE.md)).
 
 <p align="center">
-  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.28">
+  <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
     <img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="IYAGI Terminal macOS(Apple Silicon) 다운로드">
   </a>
   <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29">
@@ -43,17 +43,17 @@ Windows 설치 파일은 0.1.28까지의 변경을 담아 [v0.1.29](https://gith
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.29_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_aarch64.dmg) | 18 MB | `2d583449046cd7500b6fc2b61779dce74365216a3eb03589c4c787b2b2a81e8c` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.30_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.30/IYAGI.Term_0.1.30_aarch64.dmg) | 27 MB | `58c41bd940321073854331dadd4f8c3ec17793fa62f4a1c05d7c2fdf2383e948` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | 12 MB | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | 17 MB | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
 
-Windows 설치 파일은 0.1.26~0.1.28의 변경을 담고 있습니다. 이번 0.1.29 앱 변경은 Windows가 따라잡을 때까지 macOS 전용입니다.
+Windows 설치 파일은 아직 0.1.29이며 0.1.28까지의 변경을 담고 있습니다. 0.1.29와 0.1.30의 앱 변경은 Windows가 따라잡을 때까지 macOS 전용입니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.29_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.30_aarch64.dmg
 ```
 
 ```powershell
@@ -155,6 +155,13 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
   `Ctrl+Shift+←` `→` `↑` `↓`. 초점이 그 방향의 이웃 창으로 가고, 가장자리에서는 그대로입니다.
   iTerm2·VS Code의 `Cmd+Option+방향키`는 쓰지 않습니다 — `Option`은 터미널의 Meta로 남겨 두기
   때문입니다. 조합은 설정 › 단축키에서 바꿀 수 있습니다
+- 창 최대화(`Cmd+Shift+Enter` / `Ctrl+Shift+Enter`), 새 탭(`Cmd+T` / `Ctrl+Shift+T`), 번호로 탭 이동(macOS
+  `Cmd+1`–`9`), 화면 지우기(`Cmd+K` / `Ctrl+Shift+K`)
+- **다른 컴퓨터의 터미널.** **설정 › 호스트**에서 다른 컴퓨터의 데몬과 짝지으면 그 컴퓨터의 터미널을 이
+  앱의 탭과 분할 창에서 함께 열고 보고 입력합니다. 새 터미널은 고른 호스트나 CPU·메모리·GPU·저널
+  디스크에 여유가 있는 호스트에서 엽니다. 원격 접속은 기본으로 꺼져 있고, 데몬은 Tailscale이나 자기
+  컴퓨터 주소에서 짝지은 기기만 받습니다. 실제 컴퓨터 사이에서는 아직 시험하지 않았습니다
+  ([설계](docs/implementation/10-remote-multi-host.md))
 - 감지된 셸과 기본 셸을 고르는 셸 선택기
 - pane별 확대/축소(`Cmd/Ctrl` `=` `-` `0`), 탭의 모든 pane 동시 입력(`Cmd+Shift+B` /
   `Ctrl+Shift+B`), scrollback 또는 세션 저널 전체 검색(`Cmd+F` / `Ctrl+Shift+F`)
@@ -245,17 +252,24 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 - 권한 요청·질문·응답 완료·관리 실행 종료를 모으는 알림 센터, 창이 숨어 있으면 데스크톱 알림.
   Claude의 질문·권한 요청과 Claude·Codex의 응답 완료는 등록하지 않아도 모이고, 나머지는 Claude/Codex
   hooks와 주입형 OpenCode 플러그인으로 동작합니다. CLI 전역 설정은 건드리지 않습니다
-- 상태 표시줄의 Codex·Claude·Z.ai·Kimi Code 구독 사용량 게이지. 팝오버는 창별 사용량과 초기화 시각을
+- **AI 요약**(터미널 메뉴, 기본 꺼짐): 켠 터미널마다 상태와 세 줄 이내의 요약을 보여 줍니다. 자동 입력에
+  저장한 AI 연결을 쓰며, 제안한 답은 사람이 검토하고 보내는 초안입니다
+- 상태 표시줄이 실행 중인 빌드와 시험(cargo, rustc, xcodebuild, Vitest, Jest, tsc)을 보여 주고, 앱이 시작할
+  때 다시 여는 AI는 그것이 끝나기를 최대 2분 기다립니다
+- 상태 표시줄의 Codex·Claude·Z.ai·MiniMax·Kimi Code 구독 사용량 게이지. 팝오버는 창별 사용량과 초기화 시각을
   보여주되 분 단위로 올립니다 — 공급자의 창은 16:59:59처럼 초 단위 경계에서 돌아가고,
   claude.ai 등 자체 대시보드도 17:00으로 올려 표기합니다
 
-**Z.ai 라우팅, 토큰 관측, 키 풀**
+**Z.ai·MiniMax 라우팅, 토큰 관측, 키 풀**
 
 - **설정 › 연동 › Z.ai Coding Plan**의 스위치 하나로 Claude Code 터미널(빠른 시작, Claude 프로필,
   `ccd`/`ccg` 셸 함수, 일회성 `claude-exec`)을 Z.ai(GLM)로 라우팅합니다. 이어서 여는 대화는 쓰던
   제공자를 유지합니다. 키는 로컬 암호화
   저장소(`term-secrets`, AES-256-GCM)에 있고 실행 요청에는 들어가지 않습니다
   ([안내](docs/orchestration/USER_GUIDE_KR.md#claude-code-터미널--zaiglm))
+- **MiniMax M Plan**: **설정 › 연동 › MiniMax**에 넣은 구독 키도 같은 저장소에 보관합니다. 5시간·주간
+  사용량을 보여 주고, 셸 함수 `ccm`으로 Claude Code를 MiniMax에서 실행하며, Claude Code 터미널을
+  MiniMax로 라우팅할 수 있습니다. Z.ai 라우팅과는 동시에 켜지지 않습니다
 - **토큰 사용량 관측**(기본 꺼짐): 라우팅된 터미널이 데몬의 루프백 게이트웨이를 거쳐 가며, 세션별
   토큰을 계량하고 킬 스위치를 제공합니다. 요청·응답 본문은 저장하지 않습니다
   ([설계](docs/implementation/08-local-gateway.md))
@@ -315,7 +329,7 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 
 **설정·화면**
 
-- 검색되는 설정: 일반, 터미널, 연동, 관리 실행, 실행 프로필, 단축키, 호환성
+- 검색되는 설정: 일반, 터미널, 연동, 호스트, 관리 실행, 실행 프로필, 단축키, 호환성
 - OS 설정을 바로 따르는 시스템·어둡게·밝게 테마, 한국어/영어 UI
 
 ## 아키텍처
@@ -356,7 +370,7 @@ Playwright · Tauri 2.11 · Rust 2021 (tokio, portable-pty, rusqlite, sysinfo, t
 
 ## 개발
 
-요구 사항: Rust 1.89 이상(MSRV), Node 22 LTS, Python 3. 대상: macOS arm64/x86_64, Windows x86_64,
+요구 사항: Rust 1.91 이상(MSRV), Node 22 LTS, Python 3. 대상: macOS arm64/x86_64, Windows x86_64,
 Linux x86_64. lockfile을 커밋하며 CI는 `npm ci`와 `cargo --locked`를 씁니다.
 
 ```sh
@@ -405,7 +419,7 @@ docker run --rm --platform linux/arm64 \
 ```
 
 네임드 볼륨이 빌드·cargo 캐시를 실행 사이에 유지합니다. `--platform linux/arm64`는 Apple
-Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크스페이스 MSRV인 Rust 1.89를 고정합니다.
+Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크스페이스 MSRV인 Rust 1.91을 고정합니다.
 </details>
 
 ### 릴리스
@@ -423,6 +437,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 | [docs/implementation/07-korean-ime.md](docs/implementation/07-korean-ime.md) | 한글·CJK IME 브리지 계약 (macOS WKWebView × xterm) |
 | [docs/implementation/08-local-gateway.md](docs/implementation/08-local-gateway.md) | 루프백 관측 게이트웨이와 킬 스위치 |
 | [docs/implementation/09-key-pool-rotation.md](docs/implementation/09-key-pool-rotation.md) | API 키 풀과 회전 엔진 |
+| [docs/implementation/10-remote-multi-host.md](docs/implementation/10-remote-multi-host.md) | 다른 컴퓨터의 터미널: 짝짓기, Linux 설치, 보안, 한계 |
 | [docs/implementation/resource-governance-plan.md](docs/implementation/resource-governance-plan.md) | 자원 가드·압력 완화 설계와 임계값 |
 | [docs/security/](docs/security/) | 보안 감사 기록 |
 | [RELEASE.md](RELEASE.md) | 버전별 릴리스 노트 (영어) |
@@ -430,7 +445,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.29**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.30**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 
@@ -439,6 +454,9 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
   리뷰 → 인수)이 macOS에서 통과했습니다. 남은 일: 릴리스 빌드에서 켜기, 다른 CLI/OS/인증 조합의
   호환성 증거, Windows 네이티브 복구, 그 외
   [구현 상태](docs/orchestration/IMPLEMENTATION_STATUS.md)가 추적하는 항목들
+- **원격 호스트: 0.1.30에 포함, 실제 컴퓨터 사이에서는 아직 시험하지 않음.** 짝짓기, 여러 호스트의 터미널,
+  배치, AI 요약이 들어 있습니다. 두 번째 Mac·Linux 서버·휴대폰 확인이 남아 있고, 안드로이드 앱은
+  배포하지 않았습니다
 - **게이트웨이 Phase 2–3** — Codex 트래픽 관측, 그다음 명시적 opt-in 뒤의 쿼터 인식 계정 풀
   ([로드맵](docs/implementation/09-key-pool-rotation.md))
 - **R2** — SSH 원격 실행, 터미널 상태 체크포인트, CLI별 심화 연동

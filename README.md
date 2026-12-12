@@ -27,16 +27,15 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)** (2026-12-08) —
-A quota switch fires at a threshold instead of 100 %, Kimi works as a switch target without its
-hooks and its on-screen limit error holds the rule, and the handoff model pickers show real
-model lists. macOS only; Windows stays on
-the Windows installers carry everything through 0.1.28
-([v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)).
+**Latest: [0.1.30](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.30)** (2026-12-12) —
+Auto Input rules show a draft for you to send instead of typing it, terminals on other computers
+open next to local ones, an AI summary panel reports on the terminals you choose, and Claude Code
+can run on a MiniMax M Plan. macOS only; Windows stays on
+[v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29).
 What changed in every version: [RELEASE.md](RELEASE.md).
 
 <p align="center">
-  <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29">
+  <a href="https://github.com/sh2orc/iyagi-term/releases/latest">
     <img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download IYAGI Terminal for macOS (Apple Silicon)">
   </a>
   <a href="https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29">
@@ -46,18 +45,18 @@ What changed in every version: [RELEASE.md](RELEASE.md).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.29_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_aarch64.dmg) | 18 MB | `2d583449046cd7500b6fc2b61779dce74365216a3eb03589c4c787b2b2a81e8c` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.30_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.30/IYAGI.Term_0.1.30_aarch64.dmg) | 27 MB | `58c41bd940321073854331dadd4f8c3ec17793fa62f4a1c05d7c2fdf2383e948` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | 12 MB | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | 17 MB | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
 
-The Windows installers carry the 0.1.26–0.1.28 changes; the 0.1.29 app changes above are
-macOS-only until Windows catches up.
+The Windows installers are still 0.1.29 and carry the changes through 0.1.28; the app changes of
+0.1.29 and 0.1.30 are macOS-only until Windows catches up.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.29_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.30_aarch64.dmg
 ```
 
 ```powershell
@@ -170,6 +169,14 @@ level, where the work actually runs:
   `Ctrl+Shift+←` `→` `↑` `↓`. The focus goes to the neighbouring pane in that direction and
   stays put at an edge. iTerm2's and VS Code's `Cmd+Option+arrows` are not used, because `Option`
   stays the terminal's Meta. The combos can be changed under Settings → Shortcuts
+- Maximize a pane (`Cmd+Shift+Enter` / `Ctrl+Shift+Enter`), open a tab (`Cmd+T` / `Ctrl+Shift+T`) or
+  go to one by number (macOS `Cmd+1`–`9`), and clear the screen (`Cmd+K` / `Ctrl+Shift+K`)
+- **Terminals on other computers.** Pair another computer's daemon under **Settings › Hosts** and its
+  terminals open, show and take input here, in the same tabs and splits as local ones. A new
+  terminal opens on the host you choose, or on one with enough free CPU, memory, GPU and journal
+  disk. Remote access is off by default; the daemon accepts only paired devices, on a Tailscale or
+  loopback address. Not yet tried between real computers
+  ([design](docs/implementation/10-remote-multi-host.md), Korean)
 - Shell picker with detected shells and a default shell
 - Per-pane zoom (`Cmd/Ctrl` `=` `-` `0`), input broadcast to every pane in the tab
   (`Cmd+Shift+B` / `Ctrl+Shift+B`), and search over the scrollback or the whole session journal
@@ -273,17 +280,25 @@ level, where the work actually runs:
   managed runs, with desktop notifications while the window is hidden. Claude's questions
   and permission requests and Claude/Codex finished responses need no setup; the rest works
   through Claude/Codex hooks and an injected OpenCode plugin — your global CLI config is never edited
-- Subscription usage gauges for Codex, Claude, Z.ai and Kimi Code in the status bar. The popover shows
+- **AI summary** (pane menu, off by default): a status and up to three lines for each terminal you turn
+  on, written through the AI connection saved for Auto Input. A suggested reply is a draft that you
+  review and send
+- The status strip names running builds and tests (cargo, rustc, xcodebuild, Vitest, Jest, tsc), and
+  agents the app reopens at startup wait up to two minutes for them
+- Subscription usage gauges for Codex, Claude, Z.ai, MiniMax and Kimi Code in the status bar. The popover shows
   each window's usage and reset time, rounded up to the next minute — providers roll windows at
   second boundaries (e.g. 16:59:59) that their own dashboards already show rounded (17:00)
 
-**Z.ai routing, token observatory and key pool**
+**Z.ai and MiniMax routing, token observatory and key pool**
 
 - One switch under **Settings › Integrations › Z.ai Coding Plan** routes Claude Code terminals
   (quickstart, Claude profiles, the `ccd`/`ccg` shell functions and one-shot `claude-exec`)
   to Z.ai (GLM). A resumed conversation stays on the provider it last used. The key lives in
   an encrypted local store (`term-secrets`, AES-256-GCM) and never enters a launch request
   ([guide](docs/orchestration/USER_GUIDE.md#claude-code-terminals--zai-glm))
+- **MiniMax M Plan**: the subscription key under **Settings › Integrations › MiniMax** goes into the same
+  store. It shows the 5-hour and weekly usage, runs Claude Code on MiniMax with the `ccm` shell
+  function, and can route Claude Code terminals; Z.ai and MiniMax routing are never on together
 - **Token usage observatory** (off by default): routed terminals go through a loopback
   gateway in the daemon, which meters tokens per session and offers a kill switch. Request and
   response bodies are never stored ([design](docs/implementation/08-local-gateway.md))
@@ -347,7 +362,7 @@ level, where the work actually runs:
 
 **Settings & appearance**
 
-- Searchable settings: General, Terminal, Integrations, Managed run, Launch profiles, Keyboard
+- Searchable settings: General, Terminal, Integrations, Hosts, Managed run, Launch profiles, Keyboard
   shortcuts and Compatibility
 - System / Dark / Light themes that follow the OS live; Korean and English UI
 
@@ -390,7 +405,7 @@ Playwright · Tauri 2.11 · Rust 2021 (tokio, portable-pty, rusqlite, sysinfo, t
 
 ## Development
 
-Requirements: Rust ≥ 1.89 (MSRV), Node 22 LTS, Python 3. Targets: macOS arm64/x86_64, Windows
+Requirements: Rust ≥ 1.91 (MSRV), Node 22 LTS, Python 3. Targets: macOS arm64/x86_64, Windows
 x86_64, Linux x86_64. Lockfiles are committed; CI uses `npm ci` and `cargo --locked`.
 
 ```sh
@@ -440,7 +455,7 @@ docker run --rm --platform linux/arm64 \
 ```
 
 The named volumes keep build and cargo caches between runs. `--platform linux/arm64` is for
-Apple Silicon; omit it on x86_64 hosts. The image pins Rust 1.89, the workspace MSRV.
+Apple Silicon; omit it on x86_64 hosts. The image pins Rust 1.91, the workspace MSRV.
 </details>
 
 ### Releasing
@@ -458,6 +473,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 | [docs/implementation/07-korean-ime.md](docs/implementation/07-korean-ime.md) | Korean/CJK IME bridge contract (macOS WKWebView × xterm) |
 | [docs/implementation/08-local-gateway.md](docs/implementation/08-local-gateway.md) | Loopback observability gateway and kill switch (Korean) |
 | [docs/implementation/09-key-pool-rotation.md](docs/implementation/09-key-pool-rotation.md) | API key pool and rotation engine (Korean) |
+| [docs/implementation/10-remote-multi-host.md](docs/implementation/10-remote-multi-host.md) | Terminals on other computers: pairing, Linux setup, security, limits (Korean) |
 | [docs/implementation/resource-governance-plan.md](docs/implementation/resource-governance-plan.md) | Resource guard and pressure relief design and thresholds (Korean) |
 | [docs/security/](docs/security/) | Security audit records |
 | [RELEASE.md](RELEASE.md) | Release notes for every version |
@@ -465,7 +481,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.29** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.30** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 
@@ -475,6 +491,9 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
   acceptance) has passed on macOS. Still open: enabling it in release builds, compatibility
   evidence for other CLI/OS/authentication combinations, Windows native recovery and the items
   in [implementation status](docs/orchestration/IMPLEMENTATION_STATUS.md)
+- **Remote hosts: shipped in 0.1.30, not yet tried between real computers.** Pairing, terminals on
+  several hosts, placement and AI summaries are in place; checks with a second Mac, a Linux server
+  and a phone are open, and the Android app is not released
 - **Gateway Phase 2–3** — Codex traffic observation, then quota-aware account pools behind an
   explicit opt-in ([roadmap](docs/implementation/09-key-pool-rotation.md))
 - **R2** — remote execution over SSH, terminal state checkpoints, per-CLI deep integration

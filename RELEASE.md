@@ -5,6 +5,118 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.30 — 2026-12-12
+
+Auto Input no longer types into terminals: a rule shows its text as a draft and you send it.
+Terminals on other computers can sit next to local ones, an AI summary panel reports on the
+terminals you choose, and Claude Code can run on a MiniMax M Plan.
+
+### Auto input
+
+- **Rules draft instead of typing.** When a rule's turn comes, its text arrives in a notice with
+  **Copy draft**, and you send it in the terminal yourself. Between any check and the write the
+  program in front can change: an AI CLI exits, and the shell runs the text. Nothing can close
+  that gap, so no rule types any more. **A rule that used to run unattended now waits for you.**
+  There is one draft per terminal at a time; once you send something there, the rule waits for its
+  next turn.
+- **The other automatic keystrokes are gone too.** After a network outage the app tells you the
+  connection is back instead of sending `continue`, and a terminal held by an old quota message
+  offers **Go to terminal** instead of sending Enter.
+- **A one-time scheduled send is a shell command.** It is typed only while the shell itself takes
+  the input, and skipped with a notice while an AI CLI, an editor, `ssh` or another program is in
+  front.
+- A draft that may delete data or deploy asks for a review before it can be copied. A draft the
+  terminal has moved past is marked as out of date, and **Regenerate with latest context** writes
+  a new one. A single terminal whose draft failed can be retried on its own.
+- The rule list has a search and **Pause all**, and long texts show their size limit while you type.
+
+### Terminals on other computers (new)
+
+- **Settings › Hosts connects this app to the IYAGI daemon on another computer.** Its terminals
+  open, show and take input here, in the same tabs and splits as local ones, and each pane names
+  its host. On the other computer choose **Enable remote access** and **Create pairing code** (on
+  a machine without a screen: `iyagi-termd remote enable` and `iyagi-termd remote pair`), then add
+  it here with its EndpointId, address and code.
+- **Off by default, and only for paired devices.** The daemon listens on a Tailscale or loopback
+  address only, the connection is encrypted with both sides identified by key, a code works once
+  within five minutes, and a device can be revoked on the host.
+- One device types in a terminal at a time; the others read along and can **Take input control**.
+- A new terminal opens on the host you choose. **Choose by available resources** picks one by free
+  CPU, memory, journal disk and, if you ask for it, an NVIDIA GPU, and says why when nothing fits.
+- Pasting an image works in a remote pane; dragging files into it does not.
+- **Not yet tried between real computers.** This was tested over loopback on one Mac and with
+  simulated hosts; a second Mac, a Linux server and a phone are still open. This release has no
+  Linux download and no phone app.
+
+### AI summaries (new)
+
+- **AI summary** in the pane menu opens a panel with a status and up to three lines for each
+  terminal you turn on. It uses the AI connection saved for Auto Input and is off by default;
+  periodic summaries have an interval and an hourly call limit. Values that look like keys, tokens
+  or passwords are masked before anything is sent.
+- A suggested reply is a draft you can edit. **Send draft** writes it only if the terminal printed
+  nothing after your review.
+
+### Claude Code on other providers
+
+- **MiniMax M Plan.** Settings › Integrations › MiniMax keeps the subscription key in the app's
+  encrypted store, shows the 5-hour and weekly usage in the status bar, and can route Claude Code
+  launches to MiniMax. `ccm` joins `ccd` and `ccg` once you apply the shell commands again under
+  Settings › Launch profiles. Only keys of the global service (api.minimax.io) work.
+- **A resumed conversation stays on the provider it last used.** Reopening used to follow the
+  routing switch, so a Claude conversation could continue on GLM without saying so.
+
+### Agents and notifications
+
+- **Claude Code's questions and permission requests are announced without hooks:** in the
+  notification center, on the tab, as a count on the Dock icon, and on the desktop while the window
+  is hidden. `Cmd+Shift+J` (`Ctrl+Shift+J`) goes to the terminal that has waited longest.
+- **Agent CLIs installed with npm now start when the app was opened from Finder** or the daemon by
+  the login item. Their `node` was not on the PATH there, so the launch ended with exit code 127.
+- **The status strip names running builds and tests** (cargo, rustc, xcodebuild, Vitest, Jest, tsc).
+  Agents the app reopens by itself at startup wait up to two minutes for them; **Start now** skips
+  the wait, and whatever you start yourself goes ahead.
+- **Resume all** reopens every ended agent conversation, a few at a time.
+
+### Terminal
+
+- New shortcuts: `Cmd+T` opens a tab, `Cmd+1`–`9` go to a tab by number, `Cmd+Shift+Enter`
+  maximizes a pane and `Cmd+K` clears the screen. On Windows and Linux these are `Ctrl+Shift` with
+  `T`, `Enter` and `K`, without the tab numbers.
+- Find has **Match case** and **Regular expression**. **New output ↓** appears when something is
+  printed while you are scrolled up, and tabs mark output you have not seen.
+- Settings › Terminal adds **Copy on select** and, on macOS, **Use Option as Meta key**. Both are
+  off by default.
+- **Waiting input is never sent late.** If a terminal ends, reconnects or is taken over while your
+  input is still waiting, it is dropped and the app says so.
+- The active tab stays in view when tabs grow or the bar gets narrower, and a long default shell
+  name no longer pushes the toolbar buttons off the window.
+- Searching saved output matches the text as it looked on screen, and a link shows the address it
+  opens.
+
+### Interface
+
+- Keyboard focus is visible on every control and stays there while it saves or reloads, the dialogs
+  fit the smallest window, and the app follows the system's increased-contrast setting.
+- NET in the status strip counts physical interfaces only. VPN tunnels and virtual-machine bridges
+  used to be added on top.
+
+### Upgrading
+
+- **Restart the daemon after updating:** Settings › General offers it while the older one runs.
+  Until then that daemon keeps working as before: Auto Input rules still type, and remote hosts,
+  summaries, MiniMax routing and the build display are not available. Restarting ends open
+  terminals; agent conversations can be resumed from each pane.
+- If you route Claude Code to Z.ai: the app learns a conversation's provider while it runs. One
+  that has not run since the update still follows the routing switch when you resume it.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- There are no Windows installers for 0.1.30; Windows stays on 0.1.29.
+- Building from source now needs Rust 1.91.
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.30_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.30/IYAGI.Term_0.1.30_aarch64.dmg) | `58c41bd940321073854331dadd4f8c3ec17793fa62f4a1c05d7c2fdf2383e948` |
+
 ## 0.1.29 — 2026-12-08
 
 A quota switch can fire before the CLI is fully out of allowance, Kimi can be a switch target

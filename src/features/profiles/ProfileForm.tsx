@@ -116,7 +116,11 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
     };
   }, [props.probe]);
 
-  const patch = (p: Partial<ProfileFormDraft>): void => setDraft((d) => ({ ...d, ...p }));
+  // 고치는 순간 "저장했습니다"는 더는 사실이 아니다 — 남아 있으면 저장 안 한 내용도, 실패한 저장도 저장된 것처럼 보였다.
+  const patch = (p: Partial<ProfileFormDraft>): void => {
+    setSaved(false);
+    setDraft((d) => ({ ...d, ...p }));
+  };
 
   const suggestions = useMemo(
     () => (discovery.status === "ready" ? candidatesForKind(discovery.candidates, draft.kind) : []),
@@ -159,6 +163,7 @@ export function ProfileForm(props: ProfileFormProps): JSX.Element {
   const save = (): void => {
     if (versionProbe.status === "pending") return;
     setError(null);
+    setSaved(false);
     const programCheck = validateProgram({ program, platform, interpreter });
     if (!programCheck.ok) {
       setError(programCheck.message);

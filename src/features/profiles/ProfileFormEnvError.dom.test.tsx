@@ -51,3 +51,20 @@ it("환경 변수 오류 앞에 그 변수 이름을 붙이고, 이름이 빈 �
     [`API_TOKEN: ${t("profile.error.envValueRequired")}`, t("profile.error.envKeyEmpty")].join("\n"),
   );
 });
+
+it("저장한 뒤 다시 고치면 \"저장했습니다\"를 지운다 — 고친 내용이 저장되지 않았는데도, 저장이 실패해도 남아 있었다", async () => {
+  const savedShown = () => [...host.querySelectorAll('[role="status"]')].some((el) => el.textContent === t("profile.form.saved"));
+  const program = host.querySelector<HTMLInputElement>('input[placeholder="/usr/local/bin/program"]')!;
+  await type(byLabel(t("profile.form.nameAria")), "저장 안내 시험");
+  await type(program, "/usr/local/bin/tool");
+  await act(async () => host.querySelector("form")!.requestSubmit());
+  expect(savedShown()).toBe(true);
+
+  await type(byLabel(t("profile.form.nameAria")), "저장 안내 시험 2");
+  expect(savedShown()).toBe(false);
+
+  await type(program, "");
+  await act(async () => host.querySelector("form")!.requestSubmit());
+  expect(host.querySelector('[role="alert"]')).not.toBeNull();
+  expect(savedShown()).toBe(false);
+});

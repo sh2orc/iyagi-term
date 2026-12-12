@@ -105,11 +105,12 @@ export function ProfilesPanel(props: ProfilesPanelProps): JSX.Element {
             <span className="muted">{CLI_KIND_LABELS[p.descriptor.kind]}</span>
             <code title={p.descriptor.program}>{p.descriptor.program || t("profile.programUnset")}</code>
             <span className="muted">{versionProbeText(p.descriptor.detected_version === null ? { status: "unavailable", value: null } : { status: "value", value: p.descriptor.detected_version })}</span>
-            <button type="button" onClick={() => { setCreating(false); setEditingId(p.id); }}>
+            <button type="button" aria-label={t("profile.editAria", { label: p.label })} onClick={() => { setCreating(false); setEditingId(p.id); }}>
               {t("profile.edit")}
             </button>
             <button
               type="button"
+              aria-label={t(confirmDelete === p.id ? "profile.deleteConfirmAria" : "profile.deleteAria", { label: p.label })}
               onClick={() => {
                 if (confirmDelete !== p.id) {
                   setConfirmDelete(p.id);

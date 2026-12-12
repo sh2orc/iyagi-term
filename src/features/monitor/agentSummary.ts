@@ -34,7 +34,10 @@ export function summarizeAgents(
   for (const pane of panes) {
     if (!pane.agent || pane.phase !== "live") continue;
     const id = agentDisplayId(pane.agent.agent, pane.agent.model);
-    const kind = kinds.get(id) ?? { id, name: agentDisplayName(pane.agent.agent, pane.agent.model, pane.agent.provider), count: 0 };
+    const name = agentDisplayName(pane.agent.agent, pane.agent.model, pane.agent.provider);
+    const kind = kinds.get(id) ?? { id, name, count: 0 };
+    // 같은 종류인데 제공자 이름이 다르면(Kimi Code·Kimi Open Platform) 한쪽 이름으로 둘 다 세지 않는다.
+    if (kind.name !== name) kind.name = agentDisplayName(pane.agent.agent, pane.agent.model);
     kind.count += 1;
     kinds.set(id, kind);
     total += 1;

@@ -23,3 +23,22 @@ it("주소 안의 구두점·질의는 그대로 둔다", () => {
     "https://example.com/v1.2:3",
   ]);
 });
+
+it("URL 안의 짝이 맞는 괄호는 보존하고 바깥 닫는 괄호는 제외한다", () => {
+  const text = "문서 (https://example.com/a_(b(c))). 다음 https://example.com/x)https://example.com/y";
+  const matches = findUrls(text);
+  expect(matches.map(({ start, end }) => text.slice(start, end))).toEqual([
+    "https://example.com/a_(b(c))",
+    "https://example.com/x",
+    "https://example.com/y",
+  ]);
+  expect(matches[0].url).toBe("https://example.com/a_(b(c))");
+});
+
+it("마크다운 링크와 주소 뒤 구두점은 주소에서 제외한다", () => {
+  const text = "[설명](https://example.com/wiki/Foo_(bar)), (https://example.com/next).";
+  expect(findUrls(text).map(({ start, end }) => text.slice(start, end))).toEqual([
+    "https://example.com/wiki/Foo_(bar)",
+    "https://example.com/next",
+  ]);
+});

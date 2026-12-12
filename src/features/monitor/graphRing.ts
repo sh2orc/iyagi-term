@@ -9,6 +9,7 @@ import type { Metric } from "../../generated/Metric";
 import { t } from "../../i18n";
 import { metricNumber } from "./format";
 import { usedPhysicalMemory } from "./headroom";
+import { networkTotal } from "./networkTotal";
 
 export const GRAPH_SAMPLES = 300;
 
@@ -60,7 +61,8 @@ export class GraphCollector {
   readonly rings: Record<GraphMetricKey, SampleRing>;
   private readonly listeners = new Set<Listener>();
   private meta: Record<GraphMetricKey, GraphMetricMeta> | null = null;
-  private interfaceName: string | null = null;
+  /** `NetworkTotal.key`: a new set of interfaces starts the NET lines anew. */
+  private interfaceKey: string | null = null;
   private diskMount: string | null = null;
 
   constructor(capacity = GRAPH_SAMPLES) {
@@ -78,12 +80,12 @@ export class GraphCollector {
     const GiB = 1024 ** 3;
     const ramUsed = usedPhysicalMemory(sample);
 
-    const net = sample.interfaces.find((i) => !i.is_loopback);
+    const net = networkTotal(sample.interfaces);
     const disk = sample.disks[0];
-    if (net && net.name !== this.interfaceName) {
+    if (net && net.key !== this.interfaceKey) {
       this.rings.netRxBytesPerSec.clear();
       this.rings.netTxBytesPerSec.clear();
-      this.interfaceName = net.name;
+      this.interfaceKey = net.key;
     }
     if (disk && disk.mount !== this.diskMount) {
       this.rings.diskFreeGiB.clear();
@@ -92,8 +94,8 @@ export class GraphCollector {
 
     this.rings.cpuCores.push(metricNumber(sample.cpu_cores_used));
     this.rings.ramUsedGiB.push(ramUsed.value !== null ? ramUsed.value / GiB : null);
-    this.rings.netRxBytesPerSec.push(net ? metricNumber(net.rx_bytes_per_sec) : null);
-    this.rings.netTxBytesPerSec.push(net ? metricNumber(net.tx_bytes_per_sec) : null);
+    this.rings.netRxBytesPerSec.push(net ? metricNumber(net.rx) : null);
+    this.rings.netTxBytesPerSec.push(net ? metricNumber(net.tx) : null);
     const diskFreeBytes = disk ? metricNumber(disk.free_bytes) : null;
     this.rings.diskFreeGiB.push(diskFreeBytes !== null ? diskFreeBytes / GiB : null);
 
@@ -106,10 +108,10 @@ export class GraphCollector {
         unit: "GiB",
       },
       netRxBytesPerSec: net
-        ? metricMeta(`NET ↓ ${net.name} (B/s)`, net.rx_bytes_per_sec)
+        ? metricMeta(`NET ↓ ${net.label ? `${net.label} ` : ""}(B/s)`, net.rx)
         : unavailableMeta("NET ↓"),
       netTxBytesPerSec: net
-        ? metricMeta(`NET ↑ ${net.name} (B/s)`, net.tx_bytes_per_sec)
+        ? metricMeta(`NET ↑ ${net.label ? `${net.label} ` : ""}(B/s)`, net.tx)
         : unavailableMeta("NET ↑"),
       diskFreeGiB: sample.disks[0]
         ? metricMeta(

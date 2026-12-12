@@ -122,3 +122,38 @@ it("새로 고침하는 동안 지금 내용을 남겨 두고 단추만 잠그�
   expect(host.textContent).not.toContain(fresh.rcPath);
   expect(button("settings.shellProfiles.remove")).toBeUndefined();
 });
+
+it("다시 확인·대상 선택이 끝나면 그 컨트롤로 초점을 돌려준다 — 읽는 동안 비활성이 되며 브라우저가 초점을 빼, Enter가 먹히지 않았다", async () => {
+  const first = preview("pwsh");
+  let finish = (_: profiles.ShellProfilesStatus) => {};
+  const read = vi.spyOn(profiles, "getShellProfilesStatus").mockResolvedValueOnce(first);
+  await act(async () => root.render(<ShellProfilesCard />));
+  // 브라우저는 초점이 있던 컨트롤이 비활성이 되면 초점을 뺀다. happy-dom은 빼지 않으므로 잠깐 둔 칸으로 떨어뜨린다.
+  const dropFocus = () => {
+    const sink = document.body.appendChild(document.createElement("input"));
+    sink.focus();
+    sink.remove();
+  };
+
+  read.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const refresh = button("settings.shellProfiles.refresh")!;
+  refresh.focus();
+  await act(async () => refresh.click());
+  expect(refresh.disabled).toBe(true);
+  dropFocus();
+  await act(async () => finish(first));
+  expect(refresh.disabled).toBe(false);
+  expect(document.activeElement).toBe(refresh);
+
+  read.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const target = host.querySelector("select")!;
+  target.focus();
+  await act(async () => {
+    target.value = "powershell";
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(target.disabled).toBe(true);
+  dropFocus();
+  await act(async () => finish(preview("powershell")));
+  expect(document.activeElement).toBe(host.querySelector("select"));
+});

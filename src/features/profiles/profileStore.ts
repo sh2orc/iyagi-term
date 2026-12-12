@@ -217,7 +217,8 @@ export function normalizeProfileShape(v: unknown): LaunchProfile | null {
   };
 }
 
-export function parseEnvelope(text: string): ProfileEnvelope {
+/** `keepValid`(저장본 복원): 형식에 어긋난 항목만 건너뛴다. 가져오기는 하나라도 어긋나면 거부한다. 전부 어긋나면 둘 다 거부. */
+export function parseEnvelope(text: string, keepValid = false): ProfileEnvelope {
   const raw = JSON.parse(text) as { version?: unknown; profiles?: unknown };
   if (raw === null || typeof raw !== "object") throw new Error(t("profile.error.notObject"));
   if (raw.version !== PROFILES_EXPORT_VERSION) {
@@ -229,9 +230,10 @@ export function parseEnvelope(text: string): ProfileEnvelope {
   const profiles: LaunchProfile[] = [];
   for (const p of raw.profiles) {
     const normalized = normalizeProfileShape(p);
-    if (!normalized) throw new Error(t("profile.error.badShape"));
-    profiles.push(normalized);
+    if (normalized) profiles.push(normalized);
+    else if (!keepValid) throw new Error(t("profile.error.badShape"));
   }
+  if (profiles.length === 0 && raw.profiles.length > 0) throw new Error(t("profile.error.badShape"));
   return { version: PROFILES_EXPORT_VERSION, profiles };
 }
 
@@ -320,7 +322,10 @@ export function createProfilesStore(
       if (!storage) return seedProfiles(uuid);
       const raw = storage.getItem(PROFILES_STORAGE_KEY);
       if (raw === null) return freshSeed();
-      const { profiles } = parseEnvelope(raw);
+      // 한 항목을 이 버전이 읽지 못해도(다른 버전이 쓴 CLI 종류·손상) 나머지 사용자 프로필은 살린다 — 예전에는 전부
+      // 기본 프로필로 바뀌고 다음 저장이 덮어써 사라졌다.
+      // shortcut: 읽지 못한 항목은 다음 저장 때 빠진다 — 버전 간 왕복까지 지켜야 하면 원본 항목을 따로 보존한다.
+      const { profiles } = parseEnvelope(raw, true);
       const seeded = readSeededKinds(storage);
       const needsSeeds = SEED_KINDS.some((kind) => !seeded.includes(kind));
       const migrated = needsSeeds ? addUnseededProfiles(profiles, seeded, uuid) : profiles;

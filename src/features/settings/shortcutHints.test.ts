@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import { ko } from "../../i18n/sections/settings";
-import { mapShortcut, type Platform, type ShortcutContext } from "../terminal/shortcuts";
+import { mapShortcut, shortcutHint, type Platform, type ShortcutContext } from "../terminal/shortcuts";
 import { shortcutHints, type ShortcutHint } from "./shortcutHints";
 
 const platforms: Platform[] = ["darwin", "windows", "linux"];
@@ -43,6 +43,15 @@ describe.each(platforms)("shortcut hints (%s)", (platform) => {
     const first = hints[0].keys[0];
     expect(first).toBe(platform === "darwin" ? "⌘" : "Ctrl");
   });
+
+  it("기본 행의 조합이 오른쪽 클릭 메뉴·툴팁과 같은 순서로 보인다", () => {
+    // 예전에는 macOS 표가 ⌘ ⇧ D였다(오른쪽 클릭 메뉴·툴팁·메뉴 막대는 ⇧⌘D). 표만 쓰는 두 표기 —
+    // 탭 번호 범위(1–9)와 Mac 글쇠 이름(Return) — 는 맞춰 놓고 비교한다.
+    for (const hint of hints) {
+      const shown = hint.keys.join(platform === "darwin" ? "" : "+").replace("1–9", "1").replace("Return", "Enter");
+      expect(shown, hint.action).toBe(shortcutHint(hint.action, platform));
+    }
+  });
 });
 
 describe("macOS 복사", () => {
@@ -57,7 +66,7 @@ describe("새 AI 작업 단축키", () => {
   it.each(platforms)("설정 → 단축키 표에 새 AI 작업이 보인다(%s)", (platform) => {
     const hint = shortcutHints(platform).find((h) => h.action === "new-mission");
     expect(hint?.labelKey).toBe("settings.shortcut.new-mission");
-    expect(hint?.keys).toEqual(platform === "darwin" ? ["⌘", "⇧", "M"] : ["Ctrl", "Shift", "M"]);
+    expect(hint?.keys).toEqual(platform === "darwin" ? ["⇧", "⌘", "M"] : ["Ctrl", "Shift", "M"]);
   });
 });
 

@@ -73,3 +73,18 @@ it("겹치는 조합은 기록 중인 행 바로 아래에서 어느 동작과 �
   expect(alert?.textContent).toBe(t("settings.shortcuts.error.conflicts", { action: t(newTab.labelKey) }));
   expect(alert?.textContent).toContain(t(newTab.labelKey));
 });
+
+it("저장된 재정의가 어긋나면 개수만이 아니라 그 행에 사유를 보인다", () => {
+  // 두 동작이 같은 조합을 저장하고 있다(기본 조합이 바뀐 새 버전 등). 예전에는 "1개가 충돌"만 보여 어느 행인지 몰랐다.
+  const combo = { code: "KeyY", ctrl: false, meta: true, shift: true };
+  act(() => usePreferences.setState({ shortcutOverrides: { "split-row": combo, "split-column": combo } }));
+  const label = (action: string) => t(shortcutHints("darwin").find((hint) => hint.action === action)!.labelKey);
+  const rows = [...host.querySelectorAll(".shortcut-override-list li")];
+  const rowOf = (action: string) => rows.find((row) => row.querySelector(".shortcut-override-action")!.textContent === label(action))!;
+  const notice = rowOf("split-column").querySelector<HTMLElement>("p.setting-error");
+  expect(notice?.textContent).toBe(t("settings.shortcuts.error.conflicts", { action: label("split-row") }));
+  // 변경 단추를 고르면 사유도 함께 읽힌다.
+  const change = rowOf("split-column").querySelector("button")!;
+  expect(change.getAttribute("aria-describedby")?.split(" ")).toContain(notice!.id);
+  expect(rowOf("split-row").querySelector("p.setting-error")).toBeNull();
+});

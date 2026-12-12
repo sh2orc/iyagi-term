@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { LaunchRequest } from "../../generated/LaunchRequest";
 import type { LaunchProfile } from "../profiles/types";
 import { defaultProfilePolicy } from "../profiles/types";
-import { useI18nStore } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import { composeLaunchRequest, type ManagedRunFormInput } from "./launchComposer";
 
 let seq = 0;
@@ -227,6 +227,24 @@ describe("composeLaunchRequest — 실행 직전 차단", () => {
     const result = composeLaunchRequest(badEnv, form({ profileId: "p-codex" }), { uuid, platform: "windows" });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.errors.some((e) => e.includes("NUL"))).toBe(true);
+  });
+
+  it("env 오류 앞에 그 변수 이름을 붙인다 — 프로필 폼처럼, 여러 변수 중 어느 것인지 알 수 있게", () => {
+    // 가져온 프로필은 값이 빠진 항목을 null로 채워 받아들이므로(profileStore) 실행할 때에야 걸린다.
+    const imported: LaunchProfile = {
+      ...nativeProfile(),
+      env: [
+        { key: "API_BASE", value: "https://x", secretRef: null },
+        { key: "API_TOKEN", value: null, secretRef: null },
+        { key: "", value: "1", secretRef: null },
+      ],
+    };
+    const result = composeLaunchRequest(imported, form({ profileId: "p-codex" }), { uuid, platform: "windows" });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors).toContain(`API_TOKEN: ${t("profile.error.envValueRequired")}`);
+      expect(result.errors).toContain(t("profile.error.envKeyEmpty"));
+    }
   });
 
   it("모든 오류를 모아서 돌려준다", () => {

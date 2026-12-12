@@ -124,8 +124,17 @@ export function overlayGuardPolicy(base: GuardPolicy, overrides: Partial<GuardPo
   return merged;
 }
 
+/** 데몬의 U64String은 앞의 0을 정규화한다. 잘못된 값은 숫자로 같다고 취급하지 않는다. */
+function sameGuardField(field: GuardField, a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (field !== "rss_limit_bytes" && field !== "sustain_ms" && field !== "rss_sustain_ms") return false;
+  const left = u64Value(a);
+  const right = u64Value(b);
+  return left !== null && right !== null && left === right;
+}
+
 export function sameGuardPolicy(a: GuardPolicy, b: GuardPolicy): boolean {
-  return GUARD_FIELDS.every((field) => a[field] === b[field]);
+  return GUARD_FIELDS.every((field) => sameGuardField(field, a[field], b[field]));
 }
 
 /**
@@ -143,7 +152,7 @@ export function nextGuardOverrides(
   for (const field of GUARD_FIELDS) {
     const value = patch[field];
     if (value === undefined) continue;
-    if (value === defaults[field]) delete next[field];
+    if (sameGuardField(field, value, defaults[field])) delete next[field];
     else (next as Record<GuardField, unknown>)[field] = value;
   }
   for (const field of reset) delete next[field];
@@ -151,7 +160,7 @@ export function nextGuardOverrides(
 }
 
 export function sameGuardOverrides(a: Partial<GuardPolicy>, b: Partial<GuardPolicy>): boolean {
-  return GUARD_FIELDS.every((field) => a[field] === b[field]);
+  return GUARD_FIELDS.every((field) => sameGuardField(field, a[field], b[field]));
 }
 
 /** GiB 입력 → 바이트 문자열(반올림). 숫자가 아니면 null. */

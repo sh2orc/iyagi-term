@@ -273,4 +273,23 @@ describe("ResourcePanel", () => {
     );
     expect((row(offline, "resourceCpuLimit").querySelector("input") as HTMLInputElement).disabled).toBe(true);
   });
+
+  it("스위치를 바꾸면 저장이 끝난 뒤 그 스위치로 초점을 돌려준다 — 잠긴 동안 브라우저가 초점을 빼 Space가 먹히지 않았다", async () => {
+    useWorkbenchStore.setState({ guardPolicy: DEFAULTS, schedulingYield: { support: "supported" } });
+    let finish!: (policy: GuardPolicy) => void;
+    const save = vi.fn<SessionController["setGuardPolicy"]>(() => new Promise(resolve => { finish = resolve; }));
+    const el = render(controller({ setGuardPolicy: save }));
+    const suspend = row(el, "resourceAutoSuspend").querySelector("input")!;
+    suspend.focus();
+    act(() => suspend.click());
+    expect(suspend.disabled).toBe(true);
+    // 브라우저는 초점이 있던 컨트롤이 비활성이 되면 초점을 뺀다. happy-dom은 빼지 않으므로 잠깐 둔 칸으로 초점을 떨어뜨린다.
+    const sink = document.body.appendChild(document.createElement("input"));
+    sink.focus();
+    sink.remove();
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => finish({ ...DEFAULTS, auto_suspend: false }));
+    expect(suspend.disabled).toBe(false);
+    expect(document.activeElement).toBe(suspend);
+  });
 });

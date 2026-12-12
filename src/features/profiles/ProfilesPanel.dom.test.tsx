@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { t } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import { ProfilesPanel } from "./ProfilesPanel";
 import { PROFILES_STORAGE_KEY, seedProfiles, serializeProfiles, useProfilesStore } from "./profileStore";
 import type { SystemProbe } from "./probeTypes";
@@ -181,5 +181,33 @@ it("행의 삭제는 한 번 더 눌러야 지우고, 잠시 두면 원래대로
     expect(useProfilesStore.getState().profiles.map((p) => p.id)).toEqual(original.filter((_, i) => i !== 1).map((p) => p.id));
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it.each([
+  { language: "ko" as const, edit: "편집", remove: "삭제", confirm: "한 번 더 누르면 삭제" },
+  { language: "en" as const, edit: "Edit", remove: "Delete", confirm: "Click again to delete" },
+])("$language 프로필별 편집·삭제 버튼과 삭제 확인 단계를 접근 가능한 이름으로 구분한다", async ({ language, edit, remove, confirm }) => {
+  const previousLanguage = useI18nStore.getState().language;
+  act(() => useI18nStore.setState({ language }));
+  try {
+    const [first, second] = original;
+    const byName = (name: string) => [...host.querySelectorAll<HTMLButtonElement>(".profile-list button")]
+      .find((item) => item.getAttribute("aria-label") === name)!;
+
+    expect(byName(`${edit}: ${first.label}`)).toBeDefined();
+    expect(byName(`${edit}: ${second.label}`)).toBeDefined();
+    await act(async () => byName(`${edit}: ${second.label}`).click());
+    expect(host.querySelector(".profile-form h3")?.textContent).toBe(t("profile.form.editTitle", { label: second.label }));
+
+    act(() => byName(`${remove}: ${first.label}`).click());
+    expect(byName(`${confirm}: ${first.label}`)).toBeDefined();
+    expect(byName(`${remove}: ${second.label}`)).toBeDefined();
+    expect(useProfilesStore.getState().profiles).toHaveLength(original.length);
+    act(() => byName(`${confirm}: ${first.label}`).click());
+    expect(useProfilesStore.getState().profiles.map((profile) => profile.id))
+      .toEqual(original.filter((profile) => profile.id !== first.id).map((profile) => profile.id));
+  } finally {
+    act(() => useI18nStore.setState({ language: previousLanguage }));
   }
 });

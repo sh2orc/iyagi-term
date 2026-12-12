@@ -5,7 +5,7 @@
  * 않는다. 클릭하면 5분 그래프 drawer가 열린다.
  */
 
-import { memo, useContext, useRef } from "react";
+import { memo, useContext, useId, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useI18n } from "../../i18n";
 import { ControllerContext } from "../../app/controllerContext";
@@ -23,11 +23,13 @@ import {
   pressureText,
   UNAVAILABLE,
 } from "./format";
-import { safeAvailableBytes, usedPhysicalMemory } from "./headroom";
+import { usedPhysicalMemory } from "./headroom";
+import { queueWaitContext } from "./queueContext";
 import { RESOURCE_STRIP_PX } from "../terminal/splitTree";
 import { SubscriptionUsageIndicator } from "../subscriptions/SubscriptionUsageIndicator";
 import { useTerminalActivity } from "../terminal/activity";
 import { summarizeAgents } from "./agentSummary";
+import { networkTotal } from "./networkTotal";
 import "./resourceStrip.css";
 
 /** buildSegments/emptySegments로 넘기는 번역 함수(useI18n().t와 동일 형태). */
@@ -65,18 +67,8 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
   // 관리를 체감하는 자리다 — QueueDrawer를 열지 않아도 이유가 보인다.
   const waitReason = useWorkbenchStore((s) => {
     if (s.queue.length === 0) return null;
-    const workloads = s.workloads;
-    const runningManaged = workloads.filter(
-      (w) => w.mode === "managed" && (w.state === "RUNNING" || w.state === "STARTING"),
-    ).length;
     const entry = s.queue[0];
-    const need = s.workloadById.get(entry.workload_id);
-    return queueWaitText(entry.wait_reason, {
-      runningManaged,
-      needBytes: need ? parseU64(need.reservation_bytes) : null,
-      // QueueDrawer와 같은 예비 계산 — 스트립만 "여유 —"로 비지 않게.
-      safeAvailableBytes: safeAvailableBytes(s.host),
-    });
+    return queueWaitText(entry.wait_reason, queueWaitContext(entry, s.workloads, s.host, s.remoteHostSamples));
   });
   const setGraphDrawer = useWorkbenchStore((s) => s.setGraphDrawer);
   const toggleQueueDrawer = useWorkbenchStore((s) => s.toggleQueueDrawer);
@@ -89,10 +81,21 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
   const controller = useContext(ControllerContext);
   const graphButton = useRef<HTMLButtonElement>(null);
   const queueButton = useRef<HTMLButtonElement>(null);
+  const queueDescriptionId = useId();
   useSurfaceFocus(graphDrawerOpen, controller, graphButton);
   useSurfaceFocus(queueDrawerOpen, controller, queueButton);
 
   const segments = host ? buildSegments(host, t, yielded) : emptySegments(t);
+  // 고정 aria-label이 버튼 안의 상태를 가리므로 같은 요약을 접근성 설명으로 연결한다.
+  const agentLabel = agents.total === 0 ? t("monitor.strip.noAgents") : agents.label;
+  const queueSummary = [
+    agentLabel,
+    agents.working > 0 ? t("monitor.strip.agentsWorking", { n: agents.working }) : null,
+    agents.waiting > 0 ? t("monitor.strip.agentsWaiting", { n: agents.waiting }) : null,
+    running + queued > 0 ? t("monitor.strip.managed", { running, queued }) : null,
+    suspended > 0 ? t("monitor.strip.suspended", { n: suspended }) : null,
+    waitReason,
+  ].filter((part): part is string => Boolean(part)).join(" · ");
 
   return (
     <footer className="resource-strip" style={{ height: RESOURCE_STRIP_PX }} role="contentinfo">
@@ -122,13 +125,13 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
         type="button"
         className="strip-managed"
         aria-label={t("monitor.strip.openQueue")}
+        aria-describedby={queueDescriptionId}
+        aria-expanded={queueDrawerOpen}
         title={t("monitor.strip.agentsTitle")}
         onClick={() => toggleQueueDrawer()}
         onMouseDown={(event) => event.preventDefault()}
       >
-        {agents.total === 0
-          ? <span className="strip-agents-none">{t("monitor.strip.noAgents")}</span>
-          : agents.label}
+        {agents.total === 0 ? <span className="strip-agents-none">{agentLabel}</span> : agentLabel}
         {agents.working > 0 ? <span className="strip-agents-working"> · {t("monitor.strip.agentsWorking", { n: agents.working })}</span> : null}
         {agents.waiting > 0 ? <span className="strip-agents-waiting"> · {t("monitor.strip.agentsWaiting", { n: agents.waiting })}</span> : null}
         {/* 관리 실행은 쓸 때만 보인다 — 늘 "0 실행 · 0 대기"면 읽을 것이 없다. */}
@@ -141,6 +144,7 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
         ) : null}
         {waitReason ? <span className="strip-wait-reason"> · {waitReason}</span> : null}
       </button>
+      <span id={queueDescriptionId} hidden>{queueSummary}</span>
     </footer>
   );
 });
@@ -175,10 +179,10 @@ function buildSegments(host: HostSample, t: TFunc, yielded = 0): StripSegment[] 
   const ramUsed = usedPhysicalMemory(host);
   const ram = displayMetric(ramUsed, formatGiB);
 
-  const net = host.interfaces.find((i) => !i.is_loopback) ?? null;
+  const net = networkTotal(host.interfaces);
   const absent = absentMetric<number>(t("monitor.strip.noNetInterface"));
-  const netRx = displayMetric(net ? net.rx_bytes_per_sec : absent, (v) => formatRate(v));
-  const netTx = displayMetric(net ? net.tx_bytes_per_sec : absent, (v) => formatRate(v));
+  const netRx = displayMetric(net ? net.rx : absent, (v) => formatRate(v));
+  const netTx = displayMetric(net ? net.tx : absent, (v) => formatRate(v));
 
   const disk = host.disks[0] ?? null;
   const diskFreeBytes = disk ? metricNumber(disk.free_bytes) : null;
@@ -223,7 +227,7 @@ function buildSegments(host: HostSample, t: TFunc, yielded = 0): StripSegment[] 
     {
       label: "NET",
       text: `↓ ${netRx.text} ↑ ${netTx.text}`,
-      extra: net ? `· ${net.name}` : "",
+      extra: net?.label ? `· ${net.label}` : "",
       title: netRx.unavailableReason ?? netTx.unavailableReason ?? `${netRx.source} · ${netRx.quality}`,
     },
   ].map((segment) => ({

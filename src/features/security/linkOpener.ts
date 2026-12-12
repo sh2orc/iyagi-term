@@ -59,11 +59,36 @@ export async function openExternal(raw: string, deps: OpenExternalDeps = {}): Pr
 /** https/http URL 후보 추출(링크 provider용). */
 export function findUrls(text: string): Array<{ start: number; end: number; url: string }> {
   const results: Array<{ start: number; end: number; url: string }> = [];
-  const pattern = /https?:\/\/[^\s'"<>)`]+/gi;
+  const pattern = /https?:\/\/[^\s'"<>`]+/gi;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(text)) !== null) {
+    // URL 안의 짝이 맞는 괄호(IPv6 대괄호 포함)는 보존하고 바깥 닫는 괄호는 제외한다.
+    let depth = 0;
+    let bracketDepth = 0;
+    let end = match[0].length;
+    for (let i = 0; i < match[0].length; i++) {
+      if (match[0][i] === "(") depth++;
+      else if (match[0][i] === "[") bracketDepth++;
+      else if (match[0][i] === "]") {
+        if (bracketDepth === 0) {
+          end = i;
+          pattern.lastIndex = match.index + i + 1;
+          break;
+        }
+        bracketDepth--;
+      }
+      else if (match[0][i] === ")") {
+        if (depth === 0) {
+          end = i;
+          // 닫는 괄호 뒤에 공백 없이 다른 URL이 이어져도 다시 찾는다.
+          pattern.lastIndex = match.index + i + 1;
+          break;
+        }
+        depth--;
+      }
+    }
     // 문장 끝 구두점("…/repo." "…/a,")은 주소가 아니다 — 밑줄 범위(end)도 같이 줄인다.
-    const raw = match[0].replace(/[.,;:!?]+$/, "");
+    const raw = match[0].slice(0, end).replace(/[.,;:!?]+$/, "");
     const url = sanitizeUrl(raw);
     if (url) results.push({ start: match.index, end: match.index + raw.length, url });
   }

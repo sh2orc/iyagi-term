@@ -134,7 +134,9 @@ export const PolicyEditor = memo(function PolicyEditor(props: PolicyEditorProps)
           <input
             type="number"
             min={0.1}
-            step={0.5}
+            // 단계는 min부터 센다 — step 0.5면 0.1·0.6·1.1…만 맞는 값이라 2코어를 넣으면 브라우저가 저장·실행을 막았다.
+            // 데몬은 (0, 1024]의 어떤 값이든 받는다. 화살표 키는 1코어씩 움직인다.
+            step="any"
             value={draft.cpuMaxCores ?? ""}
             placeholder={t("policy.unsetPlaceholder")}
             onChange={(e) => onChange({ cpuMaxCores: e.target.value === "" ? null : Number(e.target.value) })}

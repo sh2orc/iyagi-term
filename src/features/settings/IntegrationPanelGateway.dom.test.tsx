@@ -134,6 +134,23 @@ describe("게이트웨이 카드", () => {
     expect(card(el, "apiKeyPool").textContent).toContain(t("settings.keyPool.empty"));
   });
 
+  it("토큰·요청 수는 시스템이 아닌 앱 언어로 쓴다 — 독일어 시스템의 영어 화면에 1.234.567이 나왔다", async () => {
+    useI18nStore.setState({ language: "en" });
+    usePreferences.setState({ gatewayObservability: true });
+    // 로캘을 주지 않은 호출은 시스템 기본(여기서는 독일어)을 따른다.
+    const real = Number.prototype.toLocaleString;
+    vi.spyOn(Number.prototype, "toLocaleString").mockImplementation(function (this: number, locales?: Intl.LocalesArgument, options?: Intl.NumberFormatOptions) {
+      return real.call(this, locales ?? "de-DE", options);
+    });
+    const totals = { input_tokens: 1234567, output_tokens: 2048, cache_read_tokens: 0, cache_write_tokens: 0, requests: 1500, failures: 0 };
+    const sessions = [{ workload_id: "w-1", model: "glm-4.6", usage: { ...totals } }] as unknown as GatewayStatus["sessions"];
+    const el = await render({ gatewayStatus: vi.fn(async () => gatewayStatus({ totals, sessions })) });
+    const text = card(el, "gatewayObservability").textContent ?? "";
+    expect(text).toContain("1,234,567");
+    expect(text).toContain("2,048");
+    expect(text).not.toContain("1.234.567");
+  });
+
   it("라우팅이 꺼져 있으면 차단 버튼을 잠그고 안내와 불일치 경고를 보인다", async () => {
     usePreferences.setState({ gatewayObservability: true });
     const el = await render({ gatewayStatus: vi.fn(async () => gatewayStatus({ enabled: false, listening: false })) });

@@ -15,6 +15,7 @@ import type { PaneMeta } from "../../store/workbenchStore";
 import { isShellExitTitle, rememberedWorkload, workloadHostId, type WorkloadMemory } from "../../store/workloadMemory";
 import { persistedTitle } from "../terminal/osc";
 import { terminalDisplayTitle } from "../terminal/shellEnvironment";
+import { normalizeHostId } from "../bridge/hostKeys";
 
 export function workloadListTitle(
   workload: Pick<WorkloadSummary, "workload_id" | "session_id" | "title"> & { hostId?: string },
@@ -23,7 +24,9 @@ export function workloadListTitle(
 ): string {
   // session_id는 생략될 수 있다(대기 중) — 없는 값끼리 짝짓지 않는다.
   const sessionId = workload.session_id ?? null;
+  const hostId = workloadHostId(workload);
   for (const pane of Object.values(panes)) {
+    if (normalizeHostId(pane.hostId) !== hostId) continue;
     const sameWorkload =
       pane.workloadId === workload.workload_id || (sessionId !== null && pane.sessionId === sessionId);
     if (sameWorkload && pane.terminalTitle && !isShellExitTitle(pane.terminalTitle)) {
@@ -32,7 +35,7 @@ export function workloadListTitle(
       return terminalDisplayTitle(persistedTitle(pane.terminalTitle));
     }
   }
-  const remembered = rememberedWorkload(memory, workload.workload_id, workloadHostId(workload))?.title;
+  const remembered = rememberedWorkload(memory, workload.workload_id, hostId)?.title;
   // 이번 실행 중에 기억한 제목은 닫던 순간의 스피너 프레임을 달고 있다 — 멈춘 스피너는 작업 중처럼 보인다.
   return terminalDisplayTitle(persistedTitle(remembered ?? workload.title));
 }

@@ -8,6 +8,8 @@ import { ResourceStrip } from "./ResourceStrip";
 import { GraphCollector, resourceHistory } from "./graphRing";
 import { GraphDrawer } from "./GraphDrawer";
 import { formatCores } from "./format";
+import type { WorkloadSummary } from "../../generated/WorkloadSummary";
+import type { QueueEntry } from "../../generated/QueueEntry";
 
 // SSR normally reads Zustand's initial snapshot; select the test's current sample.
 vi.mock("../../store/workbenchStore", async (importOriginal) => {
@@ -91,6 +93,26 @@ function segment(host: HostSample, label: string): { title: string; extra: strin
   };
 }
 afterEach(() => useWorkbenchStore.setState({ host: null }));
+
+it("shows a remote queue reason without borrowing local memory or other hosts' running counts", () => {
+  const remote = { workload_id: "remote-wait", hostId: "remote", mode: "managed", state: "QUEUED", reservation_bytes: String(2 * 1024 ** 3) } as unknown as WorkloadSummary;
+  const localRunning = { ...remote, workload_id: "local-run", hostId: "local", state: "RUNNING" } as WorkloadSummary;
+  const remoteRunning = { ...remote, workload_id: "remote-run", state: "RUNNING" } as WorkloadSummary;
+  const queue = { workload_id: "remote-wait", wait_reason: "WAIT_MEMORY_HEADROOM" } as QueueEntry;
+  const local = sample(50);
+  local.physical_total_bytes = metric(String(8 * 1024 ** 3));
+  local.physical_available_bytes = metric(String(3 * 1024 ** 3));
+  try {
+    useWorkbenchStore.setState({ host: local, queue: [queue], workloads: [remote, localRunning, remoteRunning] });
+    let html = renderToStaticMarkup(<ResourceStrip />);
+    expect(html).toContain(t("monitor.queue.memoryHeadroom", { need: "2 GiB", safe: "—" }));
+    useWorkbenchStore.setState({ queue: [{ ...queue, wait_reason: "WAIT_CONCURRENCY" }] });
+    html = renderToStaticMarkup(<ResourceStrip />);
+    expect(html).toContain(t("monitor.queue.concurrency", { count: 1 }));
+  } finally {
+    useWorkbenchStore.setState({ host: null, queue: [], workloads: [] });
+  }
+});
 
 describe("resource strip utilization colors", () => {
   it("turns CPU, RAM and disk red at 80% and restores normal color below it", () => {

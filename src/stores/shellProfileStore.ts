@@ -87,18 +87,13 @@ export function createShellProfileStore(storage?: Pick<Storage, "getItem" | "set
         // persist는 merge에 봉투가 아닌 내부 state를 전달한다.
         merge: (persisted, current) => {
           const state = persisted as Record<string, unknown> | null;
-          if (
-            !state ||
-            !Array.isArray(state.custom) ||
-            !state.custom.every(isProfile)
-          ) {
-            return current;
-          }
+          if (!state || !Array.isArray(state.custom)) return current;
+          // 잘못된 항목은 그 항목만 버린다 — 통째로 버리면 다음 변경이 빈 목록을 저장해 나머지 셸까지 영영 잃는다.
           return {
             ...current,
             defaultProfileId:
               typeof state.defaultProfileId === "string" ? state.defaultProfileId : null,
-            custom: state.custom,
+            custom: state.custom.filter(isProfile),
           };
         },
       },

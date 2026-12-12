@@ -11,7 +11,7 @@
  *   입력은 로컬 초안이고 blur/Enter에 확정한다(한 글자마다 보내지 않는다).
  */
 
-import { useContext, useEffect, useId, useState } from "react";
+import { useContext, useEffect, useId, useRef, useState } from "react";
 import type { GuardPolicy } from "../../generated/GuardPolicy";
 import { ControllerContext } from "../../app/controllerContext";
 import { useI18n } from "../../i18n";
@@ -86,6 +86,18 @@ export function ResourcePanel(): JSX.Element {
   const [errors, setErrors] = useState<Partial<Record<GuardField | "auto_yield", string>>>({});
   const [pendingWrites, setPendingWrites] = useState(0);
   const busy = pendingWrites > 0;
+  // 쓰는 동안 비활성이 된 스위치에서 브라우저가 초점을 뺀다 — 끝나면 누른 자리로 돌려준다(Space로 바로 다시 바꾸게).
+  const busyFocus = useRef<HTMLElement | null>(null);
+  const beginWrite = (): void => {
+    if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) busyFocus.current = document.activeElement;
+    setPendingWrites((count) => count + 1);
+  };
+  useEffect(() => {
+    const target = busyFocus.current;
+    if (busy || !target) return;
+    busyFocus.current = null;
+    if ((document.activeElement === null || document.activeElement === document.body) && target.isConnected) target.focus();
+  }, [busy]);
   const ready = policy !== null && controller !== null;
 
   const setError = (field: GuardField | "auto_yield", message: string | null): void =>
@@ -102,7 +114,7 @@ export function ResourcePanel(): JSX.Element {
 
   const apply = async (field: GuardField, patch: Partial<GuardPolicy>): Promise<void> => {
     if (!controller) return;
-    setPendingWrites((count) => count + 1);
+    beginWrite();
     try {
       await controller.setGuardPolicy(patch);
       setError(field, null);
@@ -115,7 +127,7 @@ export function ResourcePanel(): JSX.Element {
 
   const reset = async (fields: readonly GuardField[]): Promise<void> => {
     if (!controller) return;
-    setPendingWrites((count) => count + 1);
+    beginWrite();
     try {
       await controller.resetGuardPolicy(fields);
       for (const field of fields) setError(field, null);
@@ -128,7 +140,7 @@ export function ResourcePanel(): JSX.Element {
 
   const applyAutoYield = async (value: boolean): Promise<void> => {
     if (!controller) return;
-    setPendingWrites((count) => count + 1);
+    beginWrite();
     try {
       await controller.setReliefAutoYield(value);
       setError("auto_yield", null);

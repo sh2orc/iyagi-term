@@ -91,6 +91,18 @@ afterEach(() =>
   useWorkbenchStore.setState({ queueDrawerOpen: false, workloads: [], queue: [], panes: {}, workloadMemory: {} }),
 );
 
+it("shows queue positions per host and omits them when an entry's host is unknown", () => {
+  const entry = (id: string) => ({ workload_id: id, request_id: `req-${id}`, priority: 1, effective_priority: 1, queued_at_ms: 1 });
+  const local1 = workload({ workload_id: "local-1", state: "QUEUED", session_id: null });
+  const local2 = workload({ workload_id: "local-2", state: "QUEUED", session_id: null });
+  const remote = { ...workload({ workload_id: "remote-1", state: "QUEUED", session_id: null }), hostId: "remote" };
+  const render = () => renderToStaticMarkup(<ControllerContext.Provider value={{} as SessionController}><QueueDrawer /></ControllerContext.Provider>);
+  useWorkbenchStore.setState({ queueDrawerOpen: true, panes: {}, queue: [entry("local-1"), entry("local-2"), entry("remote-1")], workloads: [local1, local2, remote] });
+  expect([...render().matchAll(/class="queue-order">([^<]*)</g)].map(match => match[1])).toEqual(["#1", "#2", "#1"]);
+  useWorkbenchStore.setState({ queue: [entry("unknown"), entry("local-1"), entry("remote-1")] });
+  expect(render()).not.toContain('class="queue-order"');
+});
+
 describe("QueueDrawer workload names", () => {
   it("shows the attached terminal's latest title instead of the launch title", () => {
     useWorkbenchStore.setState({

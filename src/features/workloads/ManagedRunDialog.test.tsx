@@ -215,7 +215,7 @@ describe("프로필 프로그램 규칙이 대화상자에 반영된다", () => 
 });
 
 describe("Claude 제공자 라우팅(Z.ai) — 대화상자 자체 관문", () => {
-  const routedLine = (model: string) => t("managed.claudeProviderRouted", { model });
+  const routedLine = (model: string) => t("managed.claudeProviderRouted", { provider: "Z.ai Coding Plan", model });
   const outdated = () => t("settings.zai.launch.daemonOutdated");
 
   afterEach(() => usePreferences.setState({ claudeProvider: "anthropic", zaiMainModel: "glm-5.3[1m]" }));

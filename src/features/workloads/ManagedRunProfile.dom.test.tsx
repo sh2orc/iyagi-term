@@ -56,6 +56,32 @@ async function mount(profiles: LaunchProfile[], { inlineProfile = false } = {}) 
   };
 }
 
+it("추가 인수의 한도와 오류를 입력 칸에 연결하고 입력마다 카운터를 알리지 않는다", async () => {
+  const { run } = await mount([makeProfile("agent", 1)]);
+  const input = container.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${t("managed.extraArgsAria")}"]`)!;
+  const description = document.getElementById(input.getAttribute("aria-describedby")!);
+  expect(description).not.toBeNull();
+  expect(description?.textContent).toContain("/256");
+  expect(description?.hasAttribute("aria-live")).toBe(false);
+  expect(input.hasAttribute("aria-invalid")).toBe(false);
+  expect(run.disabled).toBe(false);
+
+  const edit = (text: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, text);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  edit(Array.from({ length: 257 }, () => "arg").join("\n"));
+  expect(input.getAttribute("aria-invalid")).toBe("true");
+  const count = document.getElementById(input.getAttribute("aria-describedby")!)?.textContent?.match(/(\d+)\/256/)?.[1];
+  expect(Number(count)).toBeGreaterThan(256);
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain(count);
+  expect(run.disabled).toBe(true);
+
+  edit("arg");
+  expect(input.hasAttribute("aria-invalid")).toBe(false);
+  expect(run.disabled).toBe(false);
+});
+
 it("인라인 프로필 저장과 관리 실행을 독립적으로 제출한다", async () => {
   const profile = makeProfile("agent", 1);
   const { launch, run } = await mount([profile], { inlineProfile: true });

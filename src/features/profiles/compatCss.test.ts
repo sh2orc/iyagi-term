@@ -20,3 +20,8 @@ it.each([
   expect(rule, support).toBeDefined();
   expect(/color:\s*([^;]+);/.exec(rule!)?.[1].trim()).toBe(token);
 });
+
+it("표는 카드면(--bg-panel) 위에 그린다 — 라이트 설정 화면 바탕에서 --warn이 AA에 못 미치지 않게", () => {
+  const rule = /\.compat-matrix table\s*\{([^}]*)\}/.exec(css)?.[1];
+  expect(/background:\s*([^;]+);/.exec(rule ?? "")?.[1].trim()).toBe("var(--bg-panel)");
+});

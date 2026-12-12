@@ -5,7 +5,7 @@
  */
 
 import { beforeEach, expect, it, vi } from "vitest";
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { SettingNumber } from "./controls";
 
@@ -61,4 +61,32 @@ it("손대지 않았거나, Enter로 확정했거나, 비운 칸은 사라질 �
   type(input, "");
   act(() => root.unmount());
   expect(onChange).toHaveBeenCalledTimes(1);
+});
+
+it("슬라이더로 새 값을 고른 뒤 닫아도 이전 숫자 초안이 다시 적용되지 않는다", () => {
+  const onChange = vi.fn();
+  function Controlled() {
+    const [value, setValue] = useState(2000);
+    return <SettingNumber id="n" value={value} min={500} max={100000} ariaLabel="scrollback"
+      onChange={(next) => { onChange(next); setValue(next); }} />;
+  }
+  act(() => root.render(<Controlled />));
+  const input = host.querySelector<HTMLInputElement>('input[type="number"]')!;
+  const slider = host.querySelector<HTMLInputElement>('input[type="range"]')!;
+  type(input, "20000");
+  type(slider, "4000");
+  expect(input.value).toBe("4000");
+  expect(onChange.mock.calls).toEqual([[4000]]);
+  act(() => root.unmount());
+  expect(onChange.mock.calls).toEqual([[4000]]);
+});
+
+it("외부 설정값이 초안을 대체한 뒤 닫아도 오래된 값을 보내지 않는다", () => {
+  const onChange = vi.fn();
+  const input = render(onChange);
+  type(input, "20000");
+  act(() => root.render(<SettingNumber id="n" value={4000} min={500} max={100000} ariaLabel="scrollback" onChange={onChange} />));
+  expect(input.value).toBe("4000");
+  act(() => root.unmount());
+  expect(onChange).not.toHaveBeenCalled();
 });

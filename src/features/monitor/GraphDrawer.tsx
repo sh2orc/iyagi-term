@@ -30,9 +30,22 @@ function OpenGraphDrawer(): JSX.Element {
   useEffect(() => {
     if (!live) return;
     const refresh = () => setGraphs(readGraphs());
-    const sub = resourceHistory.subscribe(refresh);
-    refresh();
-    return () => sub.dispose();
+    let sub: { dispose(): void } | null = null;
+    const visibilityChanged = () => {
+      if (document.hidden) {
+        sub?.dispose();
+        sub = null;
+      } else if (sub === null) {
+        sub = resourceHistory.subscribe(refresh);
+        refresh();
+      }
+    };
+    visibilityChanged();
+    document.addEventListener("visibilitychange", visibilityChanged);
+    return () => {
+      document.removeEventListener("visibilitychange", visibilityChanged);
+      sub?.dispose();
+    };
   }, [live]);
 
   return (

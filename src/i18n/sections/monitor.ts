@@ -15,6 +15,7 @@ export const ko = {
   "monitor.queue.cpuSlots": "대기: 사용 가능한 CPU 슬롯이 없습니다.",
   "monitor.queue.reservationBudget": "대기: 관리 실행 메모리 예산이 부족합니다.",
   "monitor.queue.unschedulable": "실행 불가: 요청 자원이 관리 예산보다 큽니다. 실행 조건을 조정해 주세요.",
+  "monitor.queue.diskHeadroom": "대기: 디스크 여유 공간이 {floor} 아래입니다({free}). 공간이 확보되면 시작합니다.",
   "monitor.queue.unknown": "대기: 사유를 확인하는 중입니다.",
 
   "monitor.observeOnly": "관측만 가능: 이 {platform} 실행에서는 메모리 강제 상한을 적용할 수 없습니다.",
@@ -95,6 +96,7 @@ export const ko = {
   "monitor.quota.desktopOnly": "데스크톱 앱에서 사용량을 확인할 수 있습니다.",
   "monitor.quota.remaining": "{percent}% 남음",
   "monitor.quota.usedRemaining": "{used}% 사용 · {remaining}% 남음",
+  "monitor.quota.remainingAria": "{provider} · {window} 잔여량",
   "monitor.quota.count": "{used} / {limit} 사용",
   "monitor.quota.resets": "초기화 예정 {time}",
   "monitor.quota.timeRemaining": "{duration} 남음",
@@ -157,6 +159,7 @@ export const en: Record<keyof typeof ko, string> = {
   "monitor.queue.reservationBudget": "Queued: the managed-run memory budget is exhausted.",
   "monitor.queue.unschedulable":
     "Unschedulable: the requested resources exceed the managed budget. Please adjust the run requirements.",
+  "monitor.queue.diskHeadroom": "Queued: free disk space is below {floor} ({free}). It will start once space is freed.",
   "monitor.queue.unknown": "Queued: determining the reason.",
 
   "monitor.observeOnly": "Observe only: a hard memory cap cannot be enforced on this {platform} host.",
@@ -235,6 +238,7 @@ export const en: Record<keyof typeof ko, string> = {
   "monitor.quota.desktopOnly": "Usage is available in the desktop app.",
   "monitor.quota.remaining": "{percent}% left",
   "monitor.quota.usedRemaining": "{used}% used · {remaining}% left",
+  "monitor.quota.remainingAria": "{provider} · {window} remaining",
   "monitor.quota.count": "{used} / {limit} used",
   "monitor.quota.resets": "Scheduled reset {time}",
   "monitor.quota.timeRemaining": "{duration} to reset",

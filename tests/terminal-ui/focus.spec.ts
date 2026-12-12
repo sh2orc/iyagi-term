@@ -246,8 +246,10 @@ test("command palette keeps the selected command and search field visible in a s
   await page.setViewportSize({ width: 760, height: 400 });
   const keys = await shortcuts(page);
   await page.keyboard.press(keys.palette);
-  const input = page.getByRole("combobox");
-  const list = page.getByRole("listbox");
+  // The toolbar's host picker is a combobox too — look inside the palette dialog only.
+  const palette = page.getByRole("dialog");
+  const input = palette.getByRole("combobox");
+  const list = palette.getByRole("listbox");
   await expect(input).toBeFocused();
   const originalTop = await input.evaluate(element => element.getBoundingClientRect().top);
   const options = list.getByRole("option").filter({ has: page.locator("button:enabled") });

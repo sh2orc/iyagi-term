@@ -38,6 +38,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  Reflect.deleteProperty(document, "hidden");
   host.remove();
   useWorkbenchStore.getState().setGraphDrawer(false);
   vi.restoreAllMocks();
@@ -72,6 +73,43 @@ it("실시간 갱신을 끄면 곡선·수치·장치명이 고정되고 다시 
   expect(grid.textContent).not.toContain("en0");
   act(() => resourceHistory.push(sample(4, "en2")));
   expect(grid.textContent).toContain(cpuSummary(4, 8));
+});
+
+it("숨은 창에서는 그래프를 다시 읽지 않고 돌아오면 그동안의 표본까지 갱신한다", () => {
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+  const readCpu = vi.spyOn(resourceHistory.rings.cpuCores, "toArray");
+  const subscribe = vi.spyOn(resourceHistory, "subscribe");
+  const grid = host.querySelector(".graph-grid")!;
+  const before = grid.innerHTML;
+  hidden = true;
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  act(() => {
+    resourceHistory.push(sample(8));
+    resourceHistory.push(sample(1));
+  });
+  expect(readCpu).not.toHaveBeenCalled();
+  expect(grid.innerHTML).toBe(before);
+
+  hidden = false;
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  expect(grid.textContent).toContain(cpuSummary(1, 8));
+  expect(readCpu).toHaveBeenCalledTimes(1);
+  expect(subscribe).toHaveBeenCalledTimes(1);
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  expect(subscribe).toHaveBeenCalledTimes(1);
+  act(() => resourceHistory.push(sample(4)));
+  expect(grid.textContent).toContain(cpuSummary(4, 8));
+
+  act(() => liveUpdates().click());
+  const paused = grid.innerHTML;
+  hidden = true;
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  act(() => resourceHistory.push(sample(6)));
+  hidden = false;
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  expect(grid.innerHTML).toBe(paused);
+  expect(subscribe).toHaveBeenCalledTimes(1);
 });
 
 it("정지한 그래프를 닫았다 열면 닫힌 동안의 샘플부터 실시간으로 보여준다", () => {

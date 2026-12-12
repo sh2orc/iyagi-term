@@ -345,3 +345,24 @@ describe("가져온 프로필의 누락 필드 보충(D#5)", () => {
     expect(normalizeProfileShape({ ...minimal, policy: { enforcement: "observe", cpu_slots: 1.5 } })).toBeNull();
   });
 });
+
+describe("읽지 못하는 저장 항목 하나 (다른 버전이 쓴 CLI 종류·손상)", () => {
+  it("그 항목만 건너뛰고 나머지 사용자 프로필을 살린다 — 예전에는 전부 기본 프로필로 바뀌었다; 가져오기는 그대로 거부한다", () => {
+    const storage = new MemoryStorage();
+    const mine = makeProfile("mine");
+    const future = { ...makeProfile("future"), descriptor: { ...makeProfile("x").descriptor, kind: "future-cli" } };
+    const text = JSON.stringify({ version: PROFILES_EXPORT_VERSION, profiles: [...seedProfiles(uuid), mine, future] });
+    storage.setItem(PROFILES_STORAGE_KEY, text);
+    storage.setItem(PROFILES_SEEDED_KEY, JSON.stringify(["codex", "claude", "opencode", "kimi"]));
+
+    const store = createProfilesStore(() => storage, uuid);
+    expect(store.getState().profiles.map((p) => p.label)).toEqual(["codex", "claude", "opencode", "kimi", "mine"]);
+    // 바꾼 것이 없으면 저장본을 다시 쓰지 않는다 — 그 항목을 아는 버전으로 돌아가면 그대로 있다.
+    expect(storage.getItem(PROFILES_STORAGE_KEY)).toBe(text);
+    expect(store.getState().importJson(text).ok).toBe(false);
+
+    // 하나도 읽지 못하면 예전처럼 기본 프로필.
+    storage.setItem(PROFILES_STORAGE_KEY, JSON.stringify({ version: PROFILES_EXPORT_VERSION, profiles: [future] }));
+    expect(createProfilesStore(() => storage, uuid).getState().profiles).toHaveLength(4);
+  });
+});

@@ -100,7 +100,8 @@ export function composeLaunchRequest(
 
   // 4) env: allowlist 검증 + 일반 값만 env_overrides로(비밀 참조는 제외).
   const envCheck = validateEnvEntries(profile.env);
-  if (!envCheck.ok) errors.push(...envCheck.issues.map((i) => i.message));
+  // 프로필 폼과 같이 이름이 있는 항목은 이름을 앞에 붙인다 — 어느 변수의 문제인지 알 수 있게.
+  if (!envCheck.ok) errors.push(...envCheck.issues.map((i) => (i.key ? `${i.key}: ${i.message}` : i.message)));
   const env_overrides = envOverridesForLaunch(profile.env);
 
   // 4-1) 제공자 라우팅과 충돌하는 env — 데몬 규칙의 미러(데몬도 같은 키를

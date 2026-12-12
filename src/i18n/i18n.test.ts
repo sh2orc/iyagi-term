@@ -33,6 +33,44 @@ describe("formatMessage", () => {
   it("leaves unknown placeholders untouched", () => {
     expect(formatMessage("WSL — {distro}", {})).toBe("WSL — {distro}");
     expect(formatMessage("no params")).toBe("no params");
+    expect(formatMessage("{label}을(를) 지웁니다", {})).toBe("{label}을(를) 지웁니다");
+  });
+
+  it("picks the Korean particle that fits the filled value", () => {
+    expect(formatMessage("{label}을(를) 적용할 수 없습니다", { label: "메모리 상한" })).toBe("메모리 상한을 적용할 수 없습니다");
+    expect(formatMessage("{label}을(를) 되돌리기", { label: "테마" })).toBe("테마를 되돌리기");
+    expect(formatMessage("‘{task}’이(가) 대기 중", { task: "API 구현" })).toBe("‘API 구현’이 대기 중");
+    expect(formatMessage("{name}은(는) 켜짐", { name: "트랙패드" })).toBe("트랙패드는 켜짐");
+    // ㄹ 받침 뒤의 (으)로는 "로"다.
+    expect(formatMessage("{model}(으)로 바꿉니다", { model: "서울" })).toBe("서울로 바꿉니다");
+    expect(formatMessage("{model}(으)로 바꿉니다", { model: "구글 검색" })).toBe("구글 검색으로 바꿉니다");
+  });
+
+  it("reads numbers aloud to pick the particle", () => {
+    const attempt = (n: number | string) => formatMessage("시도 {n}이(가) 진행 중", { n });
+    expect([1, 2, 3, 4, 6, 9, 10, 20, 100, 0].map(attempt)).toEqual([
+      "시도 1이 진행 중", "시도 2가 진행 중", "시도 3이 진행 중", "시도 4가 진행 중", "시도 6이 진행 중",
+      "시도 9가 진행 중", "시도 10이 진행 중", "시도 20이 진행 중", "시도 100이 진행 중", "시도 0이 진행 중",
+    ]);
+    // 모델 이름 끝의 판 번호: 오·이·육(ㄱ 받침)·칠(ㄹ 받침).
+    expect(formatMessage("{m}(으)로", { m: "claude-sonnet-4-5" })).toBe("claude-sonnet-4-5로");
+    expect(formatMessage("{m}(으)로", { m: "gpt-5.2" })).toBe("gpt-5.2로");
+    expect(formatMessage("{m}(으)로", { m: "glm-4.6" })).toBe("glm-4.6으로");
+    expect(formatMessage("{m}(으)로", { m: "o7" })).toBe("o7로");
+  });
+
+  it("keeps both forms when the value's reading is unknown", () => {
+    expect(formatMessage("{keys}은(는) 충돌합니다", { keys: "ANTHROPIC_BASE_URL" })).toBe("ANTHROPIC_BASE_URL은(는) 충돌합니다");
+    expect(formatMessage("{m}(으)로", { m: "Opus" })).toBe("Opus(으)로");
+    expect(formatMessage("{p}이(가)", { p: "50%" })).toBe("50%이(가)");
+  });
+
+  it("reads the policy editor notices without bracketed particles", () => {
+    const require = formatMessage(profilesSection.ko["caps.notice.require"], { support: "미지원", label: "메모리 상한" });
+    const prefer = formatMessage(profilesSection.ko["caps.notice.prefer"], { label: "CPU 상한" });
+    for (const notice of [require, prefer]) expect(notice).not.toMatch(/을\(를\)|이\(가\)/);
+    expect(require).toContain("메모리 상한");
+    expect(prefer).toContain("CPU 상한");
   });
 });
 

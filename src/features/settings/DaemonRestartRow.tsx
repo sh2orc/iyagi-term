@@ -9,7 +9,7 @@
  * 데몬도 살릴 수 있게). 데몬의 PTY도 함께 끝나므로 확인 문구가 그것을 알린다.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { DaemonClient } from "../daemon/client";
 import { useI18n } from "../../i18n";
 import { SettingRow } from "./controls";
@@ -21,6 +21,14 @@ export function DaemonRestartRow({ item, client }: { item: SettingsItemDef; clie
   const { t } = useI18n();
   const [outdated, setOutdated] = useState<boolean | null>(null);
   const [phase, setPhase] = useState<Phase>("idle");
+  // 확인 단계의 단추들은 누르면 사라진다 — 초점을 재시작 단추로 돌려놓지 않으면 문서 맨 앞으로 빠졌다.
+  const restartButton = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
+  useEffect(() => {
+    if (!returnFocus.current || phase === "confirm" || phase === "restarting") return;
+    returnFocus.current = false;
+    restartButton.current?.focus();
+  }, [phase]);
 
   const refresh = useCallback(async () => {
     try {
@@ -37,6 +45,7 @@ export function DaemonRestartRow({ item, client }: { item: SettingsItemDef; clie
   }, [refresh]);
 
   const restart = async (): Promise<void> => {
+    returnFocus.current = true;
     setPhase("restarting");
     try {
       await client.restartDaemon?.({ force: true });
@@ -70,7 +79,8 @@ export function DaemonRestartRow({ item, client }: { item: SettingsItemDef; clie
             <>
               <p>{t("settings.item.daemonRestart.confirm")}</p>
               <div className="daemon-restart-actions">
-                <button type="button" onClick={() => setPhase("idle")}>
+                {/* 모든 터미널이 끝나는 동작이라 초점은 안전한 쪽(취소)에 둔다. */}
+                <button type="button" autoFocus onClick={() => { returnFocus.current = true; setPhase("idle"); }}>
                   {t("settings.cancel")}
                 </button>
                 <button id={id} type="button" onClick={() => void restart()} data-testid="daemon-restart-confirm">
@@ -80,6 +90,7 @@ export function DaemonRestartRow({ item, client }: { item: SettingsItemDef; clie
             </>
           ) : (
             <button
+              ref={restartButton}
               id={id}
               type="button"
               disabled={phase === "restarting"}

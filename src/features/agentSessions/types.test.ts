@@ -9,7 +9,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { AgentSessionRecord } from "../../generated/AgentSessionRecord";
-import { decodeResumeInfo, isSafeSessionId, resumeArgv, resumeCommand, resumeInfoFrom } from "./types";
+import { decodeResumeInfo, isSafeSessionId, paneResumeCommand, panesAwaitingResume, resumeArgv, resumeCommand, resumeInfoFrom } from "./types";
 
 function record(overrides: Partial<AgentSessionRecord> = {}): AgentSessionRecord {
   return {
@@ -30,6 +30,16 @@ function record(overrides: Partial<AgentSessionRecord> = {}): AgentSessionRecord
     ...overrides,
   };
 }
+
+it("counts matching conversation ids separately for different hosts", () => {
+  const resume = resumeInfoFrom(record())!;
+  const panes = [
+    { id: "local", phase: "exited", resume },
+    { id: "local-duplicate", hostId: "local", phase: "exited", resume },
+    { id: "remote", hostId: "remote", phase: "exited", resume },
+  ];
+  expect(panesAwaitingResume(panes).map((pane) => pane.id)).toEqual(["local", "remote"]);
+});
 
 describe("isSafeSessionId", () => {
   it.each([
@@ -98,5 +108,24 @@ describe("resumeArgv", () => {
     for (const autonomy of [false, true]) {
       expect(resumeArgv("opencode", id, autonomy)).toEqual(["--session", id]);
     }
+  });
+});
+
+describe("복사 가능한 재개 명령", () => {
+  it.each(["claude", "codex", "opencode", "kimi"])("%s는 안전하지 않은 ID로 명령을 만들지 않는다", (agent) => {
+    for (const id of ["--yolo", "a b", "abc;echo injected", "a$(echo injected)", "", "x".repeat(129)]) {
+      expect(resumeCommand(agent, id)).toBeNull();
+    }
+  });
+
+  it("현재 ID가 안전하지 않으면 오래된 기록으로 대체하지 않고 명령을 숨긴다", () => {
+    expect(paneResumeCommand({
+      agent: { agent: "codex", session_id: "abc;echo injected" },
+      resume: { agent: "codex", agentSessionId: "older-session" },
+    })).toBeNull();
+    expect(paneResumeCommand({
+      agent: { agent: "codex", session_id: null },
+      resume: { agent: "codex", agentSessionId: "valid-session" },
+    })).toBe("codex resume valid-session");
   });
 });

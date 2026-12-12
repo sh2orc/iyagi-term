@@ -7,6 +7,7 @@ import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { MockDaemonClient } from "../daemon/mockClient";
 import type { SessionController } from "../terminal/sessionController";
+import { makeLeaf } from "../terminal/splitTree";
 import { AgentSessionsDialog } from "./AgentSessionsDialog";
 
 const home = "/home/dev";
@@ -15,6 +16,7 @@ const other = home + "/other";
 let root: Root;
 let host: HTMLElement;
 let client: MockDaemonClient;
+let previous: Pick<ReturnType<typeof useWorkbenchStore.getState>, "homeDir" | "focusedLeafId" | "panes" | "tabs" | "activeTabId">;
 
 function record(id: number, cwd: string): AgentSessionRecord {
   const at = new Date(Date.UTC(2026, 0, 1) + id * 60_000).toISOString();
@@ -26,8 +28,12 @@ function record(id: number, cwd: string): AgentSessionRecord {
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const { homeDir, focusedLeafId, panes, tabs, activeTabId } = useWorkbenchStore.getState();
+  previous = { homeDir, focusedLeafId, panes, tabs, activeTabId };
   useWorkbenchStore.setState({
     homeDir: home, focusedLeafId: "pane",
+    tabs: [{ kind: "terminal", id: "tab", title: "shell", root: makeLeaf("pane", "v") }],
+    activeTabId: "tab",
     panes: { pane: {
       leafId: "pane", viewId: "v", sessionId: "s", workloadId: "w", title: "shell", cwd: folder,
       phase: "live", error: null, usage: null, flowBlocked: false,
@@ -42,7 +48,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   client.dispose();
-  useWorkbenchStore.setState({ homeDir: null, focusedLeafId: null, panes: {} });
+  useWorkbenchStore.setState(previous);
   vi.unstubAllGlobals();
 });
 
@@ -137,7 +143,7 @@ it("기록을 제거하는 동안 범위를 바꾸면 제거 완료 후에도 �
     () => new Promise(resolve => { finish = resolve; }),
   );
   await open();
-  const remove = host.querySelector<HTMLButtonElement>('button[aria-label]')!;
+  const remove = host.querySelector<HTMLButtonElement>(".agent-session-forget")!;
   act(() => remove.click());
   await act(async () => toggle().click());
   list.mockClear();
@@ -173,4 +179,26 @@ it("현재 터미널이 없으면 전체 기록을 보여 준다", async () => {
   await open();
   expect(toggle()).toBeNull();
   expect(titles()).toEqual(["Session 1"]);
+});
+
+it("다른 탭을 보는 동안에는 숨은 pane의 경로를 현재 폴더로 제안하지 않는다", async () => {
+  client.seedAgentSessions([record(1, folder), record(2, other)]);
+  useWorkbenchStore.setState((state) => ({
+    tabs: [...state.tabs, { kind: "terminal", id: "other", title: "other", root: makeLeaf("other-pane", "other-view") }],
+    activeTabId: "other",
+  }));
+  const list = vi.spyOn(client, "agentSessionList");
+  await open();
+  expect(toggle()).toBeNull();
+  expect(titles()).toHaveLength(2);
+  expect(list).toHaveBeenCalledWith({ limit: 100 });
+});
+
+it("AI 작업 탭에서는 이전 터미널의 폴더 필터를 표시하지 않는다", async () => {
+  useWorkbenchStore.setState((state) => ({
+    tabs: [...state.tabs, { kind: "mission", id: "mission", title: "mission", missionId: "m1" }],
+    activeTabId: "mission",
+  }));
+  await open();
+  expect(toggle()).toBeNull();
 });

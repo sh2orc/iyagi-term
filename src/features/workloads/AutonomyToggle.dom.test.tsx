@@ -27,13 +27,13 @@ function render(description: boolean) {
   return { input, note, label: host.querySelector("label")! };
 }
 
-it("설명을 펼치지 않는 빠른 시작 카드에서도 무엇을 건너뛰는지 툴팁과 접근성 설명으로 알린다", () => {
+it("빠른 시작과 전체 설정에서 자율 권한 설명을 항상 표시하고 연결한다", () => {
   const text = t("settings.item.claudeFullAutonomy.description");
 
   const compact = render(false);
   expect(compact.note?.textContent).toBe(text);
-  expect(compact.note?.hidden).toBe(true);
-  expect(compact.label.title).toBe(text);
+  expect(compact.note?.hidden).toBe(false);
+  expect(compact.label.hasAttribute("title")).toBe(false);
 
   const full = render(true);
   expect(full.note?.textContent).toBe(text);

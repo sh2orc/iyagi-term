@@ -13,6 +13,7 @@ export const ko = {
   "queue.empty": "대기 중인 작업이 없습니다.",
   "queue.pendingEval": "평가 대기",
   "queue.cancel": "취소",
+  "queue.hostUnknown": "작업의 호스트가 확인되면 취소할 수 있습니다.",
 
   // QueueDrawer — 압력 완화 정책(08-pressure-relief §2)
   "queue.relief.section": "압력 완화",
@@ -30,6 +31,7 @@ export const ko = {
   "queue.aria.workloads": "관리 작업",
   "queue.workloadCount": "관리 작업 ({n})",
   "queue.noWorkloads": "등록된 작업이 없습니다.",
+  "queue.workloadAction": "{title} ({id}): {action}",
   "queue.rootExited": "root 종료됨 · 자손 실행 중",
   "queue.cancelRequested": "종료 요청됨",
   "queue.reservation": "예약 {size}",
@@ -73,6 +75,12 @@ export const ko = {
 
   // 관리 실행 대화상자 — 머리/프로필
   "managed.title": "관리 실행",
+  "managed.host": "실행 호스트",
+  "managed.remoteNote": "프로그램 경로, 작업 폴더, 인수와 환경 변수를 선택한 호스트에 전달합니다. 해당 호스트에서 사용 가능한 값인지 확인하세요.",
+  "managed.remoteChanged": "호스트 상태나 입력이 바뀌었습니다. 확인 후 다시 실행하세요.",
+  "managed.acceptedHostChanged": "{host}에서 실행이 접수된 뒤 연결이 바뀌었습니다. 다시 실행하기 전에 해당 호스트의 작업 상태를 확인하세요.",
+  "managed.launchOutcomeUnknown": "{host}에서 실행 요청의 결과를 확인할 수 없습니다. 다른 실행을 시작하기 전에 해당 호스트의 작업과 대기열을 확인하세요.",
+  "managed.routeConflict": "실행은 접수되었지만 다른 호스트와 식별자가 겹쳐 자동 연결할 수 없습니다. 호스트에서 작업 상태를 확인하세요.",
   "managed.noDaemon": "데몬 연결이 구성되지 않았습니다(setManagedRunDeps 필요).",
   "managed.profile": "프로필",
   "managed.profileAria": "실행 프로필",
@@ -138,6 +146,7 @@ export const en: Record<keyof typeof ko, string> = {
   "queue.empty": "No workloads are waiting.",
   "queue.pendingEval": "Awaiting evaluation",
   "queue.cancel": "Cancel",
+  "queue.hostUnknown": "Cancellation is available once the workload's host is identified.",
 
   // QueueDrawer — pressure relief policy (08-pressure-relief §2)
   "queue.relief.section": "Pressure relief",
@@ -155,6 +164,7 @@ export const en: Record<keyof typeof ko, string> = {
   "queue.aria.workloads": "Managed workloads",
   "queue.workloadCount": "Managed workloads ({n})",
   "queue.noWorkloads": "No workloads registered.",
+  "queue.workloadAction": "{title} ({id}): {action}",
   "queue.rootExited": "Root exited · children still running",
   "queue.cancelRequested": "Termination requested",
   "queue.reservation": "Reserved {size}",
@@ -198,6 +208,12 @@ export const en: Record<keyof typeof ko, string> = {
 
   // Managed run dialog — header/profile
   "managed.title": "Managed run",
+  "managed.host": "Run host",
+  "managed.remoteNote": "The program path, working directory, arguments and environment variables are sent to the selected host. Verify they are valid there.",
+  "managed.remoteChanged": "The host or input changed. Review and try again.",
+  "managed.acceptedHostChanged": "The run was accepted by {host} before the connection changed. Check that host's workload before starting it again.",
+  "managed.launchOutcomeUnknown": "The run outcome on {host} is unknown. Check that host's workloads and queue before starting another run.",
+  "managed.routeConflict": "The run was accepted, but its identifier conflicts with another host. Check its status on the host.",
   "managed.noDaemon": "Daemon connection is not configured (setManagedRunDeps required).",
   "managed.profile": "Profile",
   "managed.profileAria": "Run profile",

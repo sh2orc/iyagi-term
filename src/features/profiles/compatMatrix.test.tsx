@@ -117,6 +117,19 @@ describe("CompatibilityMatrix 렌더링 (데이터 → 문자열)", () => {
   });
 });
 
+describe("CompatibilityMatrix 안내 문구", () => {
+  it("Mac의 현재 실행 행이 macOS 기본 행과 같은 안내를 내면 한 번만 보인다", () => {
+    const html = renderToString(<CompatibilityMatrix capabilities={liveCaps({ platform: "macos-observed-tree" })} />);
+    expect(html.split(MACOS_OBSERVE_ONLY)).toHaveLength(2);
+  });
+
+  it("다른 안내는 그대로 둘 다 보인다", () => {
+    const html = renderToString(<CompatibilityMatrix capabilities={liveCaps({ platform: "windows" })} />);
+    expect(html).toContain(MACOS_OBSERVE_ONLY);
+    expect(html).toContain("관측만 가능: 이 Windows 실행에서는 메모리 강제 상한을 적용할 수 없습니다.");
+  });
+});
+
 describe("en 번역 검증 (i18n 키 → 영어 문구)", () => {
   it("호환성 셀/출처 문구가 영어 사전으로 나온다", () => {
     expect(translate("en", "compat.cell.supported")).toBe("Supported");

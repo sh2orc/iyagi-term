@@ -84,10 +84,10 @@ export async function discoverResumeProgram(
   return null;
 }
 
-/** Resolve the program and any interpreter prefix once per scan. */
-export async function discoverAgentPrograms(probe: SystemProbe): Promise<Map<CliKind, DetectedAgentProgram>> {
-  const candidates = await probe.listClis();
-  const locateNode = nodeLocator(probe);
+async function chooseByKind(
+  candidates: readonly CliCandidate[],
+  locateNode: () => Promise<string | null>,
+): Promise<Map<CliKind, DetectedAgentProgram>> {
   const programs = new Map<CliKind, DetectedAgentProgram>();
   for (const kind of BUILTIN_KINDS) {
     const chosen = await chooseCandidate(candidates.filter(c => c.kind === kind), locateNode);
@@ -96,37 +96,68 @@ export async function discoverAgentPrograms(probe: SystemProbe): Promise<Map<Cli
   return programs;
 }
 
-/** Fill only untouched built-in profiles; user-selected paths always win. */
+/** Resolve the program and any interpreter prefix once per scan. */
+export async function discoverAgentPrograms(probe: SystemProbe): Promise<Map<CliKind, DetectedAgentProgram>> {
+  return chooseByKind(await probe.listClis(), nodeLocator(probe));
+}
+
+/**
+ * The version query's rejection for a path that is not a file — the Rust bridge's `validate_program`
+ * (term-integrations system.rs) message. Any other failure (timeout, a shim that cannot be queried) is
+ * "unknown", and the stored path is kept.
+ */
+const PROGRAM_MISSING = "program does not exist";
+
+async function programMissing(probe: SystemProbe, program: string): Promise<boolean> {
+  try {
+    await probe.queryVersion(program);
+    return false;
+  } catch (error) {
+    return typeof error === "object" && error !== null && (error as { message?: unknown }).message === PROGRAM_MISSING;
+  }
+}
+
+/**
+ * Fill untouched built-in profiles, and repair one whose program file is gone (a CLI reinstalled
+ * elsewhere, e.g. opencode from ~/.opencode/bin to npm). A program that still exists always wins.
+ */
 export async function autoConfigureDetectedProfiles(
   probe: SystemProbe,
   store: ProfilesStore = useProfilesStore,
 ): Promise<number> {
-  const chosenByKind = await discoverAgentPrograms(probe);
-  const targets = store.getState().profiles.filter((profile) =>
+  const candidates = await probe.listClis();
+  const chosenByKind = await chooseByKind(candidates, nodeLocator(probe));
+  // A path the scan just found exists — no need to start it to know that.
+  const found = new Set(candidates.flatMap((c) => (c.resolvedTarget ? [c.program, c.resolvedTarget] : [c.program])));
+  const builtIns = store.getState().profiles.filter((profile) =>
     BUILTIN_KINDS.has(profile.descriptor.kind) &&
     profile.label === profile.descriptor.kind &&
-    profile.descriptor.program.trim() === "" &&
     chosenByKind.has(profile.descriptor.kind),
   );
 
-  const detected = await Promise.all(targets.map(async (profile) => {
+  const detected = await Promise.all(builtIns.map(async (profile) => {
+    const stored = profile.descriptor.program;
+    const path = stored.trim();
+    if (path !== "" && (found.has(path) || !(await programMissing(probe, path)))) return null;
     const chosen = chosenByKind.get(profile.descriptor.kind) as DetectedAgentProgram;
     const version = await probe.queryVersion(chosen.program).catch(() => null);
-    return { id: profile.id, ...chosen, version };
+    return { id: profile.id, stored, repair: path !== "", ...chosen, version };
   }));
 
   let applied = 0;
   for (const result of detected) {
+    if (!result) continue;
     const current = store.getState().profileById(result.id);
-    // Re-check after the async version query so a concurrent user edit wins.
-    if (!current || current.descriptor.program.trim() !== "") continue;
+    // Re-check after the async queries so a concurrent user edit wins.
+    if (!current || current.descriptor.program !== result.stored) continue;
     const update = store.getState().updateProfile(result.id, {
       descriptor: {
         ...current.descriptor,
         program: result.program,
         detected_version: result.version,
       },
-      interpreter: result.interpreter ?? current.interpreter,
+      // A repaired program brings its own launcher; the old one belonged to the deleted install.
+      interpreter: result.repair ? result.interpreter : result.interpreter ?? current.interpreter,
     });
     if (update.ok) applied += 1;
   }

@@ -173,7 +173,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
                 {provider.plan ? <span>{provider.plan}</span> : null}
               </div>
               {provider.status === "ready" ? provider.windows.map((window) => (
-                <QuotaWindow key={window.id} window={window} />
+                <QuotaWindow key={window.id} provider={provider.displayName} window={window} />
               )) : (
                 <p className="muted">{reasonText(provider.reasonCode, t)}</p>
               )}
@@ -188,7 +188,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
   );
 }
 
-function QuotaWindow({ window }: { window: UsageWindow }): JSX.Element {
+function QuotaWindow({ provider, window }: { provider: string; window: UsageWindow }): JSX.Element {
   const { language, t } = useI18n();
   return (
     <div className="subscription-window">
@@ -199,7 +199,7 @@ function QuotaWindow({ window }: { window: UsageWindow }): JSX.Element {
           remaining: Math.round(window.remainingPercent),
         })}</strong>
       </div>
-      <progress max={100} value={window.remainingPercent} aria-label={`${window.label} ${Math.round(window.remainingPercent)}%`} />
+      <progress max={100} value={window.remainingPercent} aria-label={t("monitor.quota.remainingAria", { provider, window: window.label })} />
       {window.used !== null && window.limit !== null ? (
         <small>{t("monitor.quota.count", { used: formatCount(window.used), limit: formatCount(window.limit) })}</small>
       ) : null}

@@ -765,7 +765,7 @@ function useGatewayStatus(controller: SessionController | null): GatewayFeed {
  * - 구 데몬(gateway.* 없음)은 안내 문구로만 흡수한다.
  */
 function GatewayPanel({ controller, gateway }: { controller: SessionController | null; gateway: GatewayFeed }): JSX.Element {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const { available, status, unsupported } = gateway;
   const enabled = usePreferences((s) => s.gatewayObservability);
   const setEnabled = usePreferences((s) => s.setGatewayObservability);
@@ -797,7 +797,8 @@ function GatewayPanel({ controller, gateway }: { controller: SessionController |
   };
 
   const switchId = useId();
-  const fmt = (n: number): string => n.toLocaleString();
+  // 시스템이 아닌 앱 언어로 — 독일어 시스템의 영어 화면에 1.234.567이 나왔다.
+  const fmt = (n: number): string => n.toLocaleString(language);
   const totals = status?.totals;
   // 동작 오류가 우선, 없으면 폴 오류(마지막 상태는 그대로 보인다).
   const shownError = error ?? gateway.error;

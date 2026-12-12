@@ -79,12 +79,26 @@ export function ShellProfilesCard(): JSX.Element {
   const [busy, setBusy] = useState(false);
   const revision = useRef(0);
   const pendingWrite = useRef<Promise<ShellProfilesStatus> | null>(null);
+  // 조회·적용 동안 비활성이 된 단추·대상 선택에서 브라우저가 초점을 뺀다 — 끝나면 그 자리로 돌려준다(Enter로 다시).
+  const sectionRef = useRef<HTMLElement>(null);
+  const busyFocus = useRef<HTMLElement | null>(null);
+  const rememberFocus = (): void => {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && sectionRef.current?.contains(active)) busyFocus.current = active;
+  };
+  useEffect(() => {
+    const target = busyFocus.current;
+    if (busy || !target) return;
+    busyFocus.current = null;
+    if ((document.activeElement === null || document.activeElement === document.body) && target.isConnected) target.focus();
+  }, [busy]);
 
   /** `keepShown`: the refresh button keeps the card's content while it re-reads, so the page does not collapse and jump. */
   const refresh = useCallback(async (keepShown = false) => {
     if (!available) return;
     const request = ++revision.current;
     if (!keepShown) setStatus(null);
+    rememberFocus();
     setBusy(true);
     setError(null);
     try {
@@ -118,6 +132,7 @@ export function ShellProfilesCard(): JSX.Element {
   const run = async (action: "apply" | "replace" | "remove"): Promise<void> => {
     if (!preview?.supported || busy || pendingWrite.current) return;
     const request = revision.current;
+    rememberFocus();
     setBusy(true);
     setError(null);
     try {
@@ -146,7 +161,7 @@ export function ShellProfilesCard(): JSX.Element {
   const selectedTarget = target ?? status?.target ?? targets[0];
 
   return (
-    <section className="integration-block" data-setting-id="shellProfiles">
+    <section ref={sectionRef} className="integration-block" data-setting-id="shellProfiles">
       <h3>{t("settings.item.shellProfiles.label")}</h3>
       <p className="muted">{t("settings.item.shellProfiles.description")}</p>
       {selectedTarget && selectedTarget !== "zsh" && targets.length > 0 ? (

@@ -17,6 +17,9 @@ export function LoginAgentRow({ item, client }: { item: SettingsItemDef; client:
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const current = useRef(0);
+  // 누른 단추는 동작 중 비활성이 되거나("복구 필요"의 끄기) 사라져 초점이 문서 맨 앞으로 빠졌다 — 끝나면 주 단추로 돌려준다.
+  const mainButton = useRef<HTMLButtonElement>(null);
+  const refocus = useRef(false);
 
   const update = useCallback(async (enabled?: boolean, quiet = false) => {
     const id = ++current.current;
@@ -47,6 +50,16 @@ export function LoginAgentRow({ item, client }: { item: SettingsItemDef; client:
   }, [update]);
 
   useEffect(() => {
+    if (busy || !refocus.current) return;
+    refocus.current = false;
+    // 그사이 사용자가 다른 곳으로 옮겼으면 빼앗지 않는다.
+    if (!document.activeElement || document.activeElement === document.body) mainButton.current?.focus();
+  }, [busy]);
+  const act = (enabled?: boolean) => {
+    refocus.current = true;
+    void update(enabled);
+  };
+  useEffect(() => {
     if (busy) return;
     const refresh = () => { void update(undefined, true); };
     window.addEventListener("focus", refresh);
@@ -60,12 +73,12 @@ export function LoginAgentRow({ item, client }: { item: SettingsItemDef; client:
       {status && <p role="status">{t(statusKeys[status])}</p>}
       {error && <p role="alert" className="setting-error">{t("settings.item.loginAgent.error")} {error}</p>}
       {status === null
-        ? <button id={id} disabled={busy} onClick={() => void update()}>{t(busy ? "settings.item.loginAgent.loading" : "settings.item.loginAgent.retry")}</button>
+        ? <button id={id} ref={mainButton} disabled={busy} onClick={() => act()}>{t(busy ? "settings.item.loginAgent.loading" : "settings.item.loginAgent.retry")}</button>
         : <div className="daemon-restart-actions">
-          <button id={id} disabled={busy} onClick={() => void update(enable)}>
+          <button id={id} ref={mainButton} disabled={busy} onClick={() => act(enable)}>
             {t(status === "needs_repair" ? "settings.item.loginAgent.repair" : action)}
           </button>
-          {status === "needs_repair" && <button disabled={busy} onClick={() => void update(false)}>{t("settings.item.loginAgent.disable")}</button>}
+          {status === "needs_repair" && <button disabled={busy} onClick={() => act(false)}>{t("settings.item.loginAgent.disable")}</button>}
         </div>}
     </div>}
   </SettingRow>;

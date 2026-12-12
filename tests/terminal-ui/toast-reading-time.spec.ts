@@ -30,3 +30,36 @@ test("긴 안내 토스트는 4초보다 오래 보이고, 포인터를 올려 �
   await page.mouse.move(5, 5);
   await expect(toast).toHaveCount(0, { timeout: 1000 });
 });
+
+test("Escape dismisses an open toast without consuming Escape when no toast is open", async ({ page }) => {
+  await prepare(page);
+  const toast = page.locator(".toast");
+  await page.evaluate(async () => (await import("/src/store/workbenchStore.ts")).flashToast("notice"));
+  await expect(toast).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(toast).toHaveCount(0);
+
+  const prevented = await page.evaluate(() => {
+    const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  expect(prevented).toBe(false);
+});
+
+test("layout Escape keeps priority over an open toast", async ({ page }) => {
+  await prepare(page);
+  await page.evaluate(async () => {
+    const store = await import("/src/store/workbenchStore.ts");
+    store.useWorkbenchStore.getState().setPage("layout");
+    store.flashToast("notice");
+  });
+  await expect(page.locator(".toast")).toBeVisible();
+  const result = await page.evaluate(async () => {
+    const store = await import("/src/store/workbenchStore.ts");
+    const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    window.dispatchEvent(event);
+    return { page: store.useWorkbenchStore.getState().page, toast: store.useWorkbenchStore.getState().toast };
+  });
+  expect(result).toEqual({ page: "terminal", toast: "notice" });
+});

@@ -34,6 +34,15 @@ describe("summarizeAgents", () => {
     ]);
   });
 
+  it("names a kind without a provider when its terminals use different providers", () => {
+    const summary = summarizeAgents([
+      pane({ agent: "kimi", provider: "Kimi Code" }),
+      pane({ agent: "kimi", provider: "Kimi Open Platform" }),
+    ], new Set());
+    // Before: "Kimi Code 2" — the second terminal runs on Kimi Open Platform.
+    expect(summary.kinds.map((kind) => [kind.id, kind.name, kind.count])).toEqual([["kimi", "Kimi CLI", 2]]);
+  });
+
   it("counts only live panes", () => {
     const summary = summarizeAgents([
       pane({ agent: "claude" }, { phase: "exited" }),

@@ -1,7 +1,9 @@
 /**
  * Command arguments as argv, never shell text: a JSON array of strings, or
- * whitespace-separated words where '…' and "…" group literal text (no escapes,
- * so Windows paths keep their backslashes). Unbalanced quotes are rejected.
+ * whitespace-separated words where '…', "…" and “…” group literal text (no escapes,
+ * so Windows paths keep their backslashes). Unbalanced quotes are rejected. Curly double
+ * quotes come from text pasted out of notes and documents; curly single quotes are left as
+ * they are, since ’ is also the apostrophe in words like don’t.
  *
  * Input starting with `[` is JSON only when it parses (then it must be an array of
  * strings) or clearly tries to be a JSON array (`["…` or `[]`-like, also `['…` and curly
@@ -36,8 +38,8 @@ export function parseCommandArgs(text: string): string[] {
     if (quote !== null) {
       if (char === quote) quote = null;
       else current += char;
-    } else if (char === "'" || char === '"') {
-      quote = char;
+    } else if (char === "'" || char === '"' || char === "\u201c") {
+      quote = char === "\u201c" ? "\u201d" : char;
       started = true;
     } else if (/\s/.test(char)) {
       if (started) args.push(current);

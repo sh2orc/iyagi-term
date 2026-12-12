@@ -17,14 +17,13 @@ export function AutonomyToggle({ kind, description = false, disabled = false }: 
   const note = t(`settings.item.${setting}.description`);
   return (
     <div className="cli-autonomy" data-setting-id={setting}>
-      {/* Without the visible note (quick-start cards) what "full autonomy" skips still reaches hover and screen readers. */}
-      <label className="cli-autonomy-label" htmlFor={id} title={description ? undefined : note}>
+      <label className="cli-autonomy-label" htmlFor={id}>
         <input id={id} type="checkbox" checked={checked} disabled={disabled}
           aria-describedby={`${id}-description`}
           onChange={(e) => setAutonomy(kind, e.target.checked)} />
         <span>{t(`settings.item.${setting}.label`)}</span>
       </label>
-      <p id={`${id}-description`} className="muted" hidden={!description}>{note}</p>
+      <p id={`${id}-description`} className={description ? "muted" : "muted cli-autonomy-compact-note"}>{note}</p>
     </div>
   );
 }

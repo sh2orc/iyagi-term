@@ -13,8 +13,8 @@ import type { WorkloadState } from "../../generated/WorkloadState";
 import { formatGiB } from "./format";
 
 export interface QueueWaitContext {
-  /** 현재 RUNNING/STARTING 관리 작업 수. */
-  runningManaged: number;
+  /** 아직 활성 예약을 보유할 수 있는 관리 작업 수. */
+  runningManaged: number | null;
   /** 대기 작업의 요청 reservation bytes. */
   needBytes: number | null;
   /** 안전 여유를 제외한 사용 가능 bytes (host available - reserve). */
@@ -30,7 +30,7 @@ export function queueWaitText(reason: QueueReason | null | undefined, ctx: Queue
   if (!reason || reason === "ADMIT") return null;
   switch (reason) {
     case "WAIT_CONCURRENCY":
-      return t("monitor.queue.concurrency", { count: ctx.runningManaged });
+      return t("monitor.queue.concurrency", { count: ctx.runningManaged ?? "—" });
     case "WAIT_MEMORY_HEADROOM": {
       const need = ctx.needBytes !== null ? formatGiB(ctx.needBytes) : "—";
       const safe = ctx.safeAvailableBytes !== null ? formatGiB(ctx.safeAvailableBytes) : "—";

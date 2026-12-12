@@ -10,6 +10,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ControllerContext } from "../../app/controllerContext";
 import { t, useI18nStore } from "../../i18n";
 import type { AgentStatus } from "../../generated/AgentStatus";
+import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import type { SessionController } from "../terminal/sessionController";
 import { makeLeaf } from "../terminal/splitTree";
@@ -105,6 +106,31 @@ it("에이전트가 사라졌다가 돌아오면 표시도 따라 돌아온다",
   act(() => { useWorkbenchStore.getState().paneAgent("a", null); });
   act(() => { useWorkbenchStore.getState().paneAgent("a", claude); });
   expect(managed().textContent).toContain("Claude Code 1");
+});
+
+it("작업 대기열 단추에서 에이전트·대기·일시정지 상태와 패널 열림을 읽을 수 있다", () => {
+  const workload: WorkloadSummary = {
+    workload_id: "w1", session_id: "sess-a", title: "build", cwd: "/work", program: "make",
+    mode: "managed", state: "RUNNING", priority: 1, cpu_slots: 1, reservation_bytes: "0", enforcement: "observe",
+    root_exited: false, cancel_requested: false, connection: "attached", relief: { kind: "NONE" }, protected: false,
+    guard: { kind: "SUSPENDED", since_ms: "1", reason: "manual", manual: true, partial: false },
+  };
+  act(() => {
+    useWorkbenchStore.getState().paneAgent("a", { ...claude, session_status: "waiting" });
+    useWorkbenchStore.setState({
+      workloads: [workload],
+      queue: [{ workload_id: "w2", request_id: "r2", priority: 1, effective_priority: 1, queued_at_ms: 1 }],
+    });
+  });
+  expect(managed().getAttribute("aria-label")).toBe(t("monitor.strip.openQueue"));
+  const description = document.getElementById(managed().getAttribute("aria-describedby") ?? "")?.textContent ?? "";
+  expect(description).toContain("Claude Code 1");
+  expect(description).toContain(t("monitor.strip.agentsWaiting", { n: 1 }));
+  expect(description).toContain(t("monitor.strip.managed", { running: 1, queued: 1 }));
+  expect(description).toContain(t("monitor.strip.suspended", { n: 1 }));
+  expect(managed().getAttribute("aria-expanded")).toBe("false");
+  act(() => managed().click());
+  expect(managed().getAttribute("aria-expanded")).toBe("true");
 });
 
 it("자원 수치 단추는 대기열 단추처럼 다시 누르면 그래프를 닫는다", () => {

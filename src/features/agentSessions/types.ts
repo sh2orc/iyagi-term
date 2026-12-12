@@ -9,6 +9,7 @@
 import type { AgentSessionRecord } from "../../generated/AgentSessionRecord";
 import { autonomyArgv } from "../workloads/autonomy";
 import { t } from "../../i18n";
+import { normalizeHostId } from "../bridge/hostKeys";
 
 /** 이어서 열기 인자가 계약으로 확정된 에이전트만 재개할 수 있다. */
 export type ResumableAgent = "claude" | "codex" | "opencode" | "kimi";
@@ -90,10 +91,10 @@ export function sessionDisplayLabel(title: string | null | undefined, sessionId:
 }
 
 /**
- * 끝난 채 "이어서 열기"를 기다리는 pane — 같은 대화를 가리키는 pane은 첫 것만 센다(두 번 띄우지 않는다).
+ * 끝난 채 "이어서 열기"를 기다리는 pane — 같은 호스트의 같은 대화는 첫 것만 센다.
  * 이미 시작 줄에서 차례를 기다리는 pane은 뺀다.
  */
-export function panesAwaitingResume<P extends { phase: string; resume?: AgentResumeInfo | null; pendingStart?: unknown }>(
+export function panesAwaitingResume<P extends { phase: string; resume?: AgentResumeInfo | null; pendingStart?: unknown; hostId?: string }>(
   panes: Iterable<P>,
 ): Array<P & { resume: AgentResumeInfo }> {
   const seen = new Set<string>();
@@ -101,7 +102,7 @@ export function panesAwaitingResume<P extends { phase: string; resume?: AgentRes
   for (const pane of panes) {
     const { resume } = pane;
     if (pane.phase !== "exited" || !resume || pane.pendingStart) continue;
-    const key = `${resume.agent}:${resume.agentSessionId}`;
+    const key = JSON.stringify([normalizeHostId(pane.hostId), resume.agent, resume.agentSessionId]);
     if (seen.has(key)) continue;
     seen.add(key);
     waiting.push({ ...pane, resume });
@@ -109,8 +110,9 @@ export function panesAwaitingResume<P extends { phase: string; resume?: AgentRes
   return waiting;
 }
 
-/** CLI가 문서화한 재개 명령 — 툴팁에 원문 그대로 보여 준다. */
+/** CLI가 문서화한 재개 명령 — 복사해 셸에 넣어도 안전한 ID만 표시한다. */
 export function resumeCommand(agent: string, sessionId: string): string | null {
+  if (!isSafeSessionId(sessionId)) return null;
   if (agent === "claude") return `claude --resume ${sessionId}`;
   if (agent === "codex") return `codex resume ${sessionId}`;
   if (agent === "opencode" || agent === "kimi") return `${agent} --session ${sessionId}`;
@@ -154,10 +156,11 @@ const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
 
-/** 상대 시각(분/시간/일). 정확한 시각은 행 툴팁의 원문이 맡는다. */
+/** 상대 시각(분/시간/일). 시계 차이로 크게 미래인 기록은 원문 시각을 표시한다. */
 export function relativeTimeText(iso: string, now: number = Date.now()): string {
   const at = Date.parse(iso);
   if (!Number.isFinite(at)) return iso;
+  if (at - now >= MINUTE_MS) return iso;
   const elapsed = Math.max(0, now - at);
   if (elapsed < MINUTE_MS) return t("agentSessions.time.now");
   if (elapsed < HOUR_MS) return t("agentSessions.time.minutes", { n: Math.floor(elapsed / MINUTE_MS) });

@@ -86,6 +86,23 @@ describe("workloadListTitle", () => {
     expect(workloadListTitle({ workload_id: "queued", session_id: null, title: "codex" }, { "leaf-3": detached }, {})).toBe("codex");
   });
 
+  it("matches workload and session ids only within the same host", () => {
+    const remote = pane({ hostId: "remote", terminalTitle: "remote task" });
+    const local = pane({ leafId: "local-leaf", terminalTitle: "local task" });
+    // 다른 호스트의 같은 workload id가 먼저 나와도 로컬 pane을 골라야 한다.
+    expect(workloadListTitle(workload, { remote, local }, {})).toBe("local task");
+    expect(workloadListTitle({ ...workload, hostId: "remote" }, { local, remote }, {})).toBe("remote task");
+
+    // workload id 없이 세션으로 연결한 경우에도 같은 호스트만 비교한다.
+    const remoteBySession = { ...remote, workloadId: null };
+    const localBySession = { ...local, workloadId: null };
+    expect(workloadListTitle(workload, { remoteBySession, localBySession }, {})).toBe("local task");
+    expect(workloadListTitle({ ...workload, hostId: "remote" }, { localBySession, remoteBySession }, {})).toBe("remote task");
+    expect(workloadListTitle({ ...workload, hostId: "remote" }, { local }, {
+      "remote:workload-1": { title: "remembered remote", agent: null },
+    })).toBe("remembered remote");
+  });
+
   it("uses the title the workload last reported once its pane is gone", () => {
     const memory = { "workload-1": { title: "✳ Fix login bug", agent: "claude" } };
     expect(workloadListTitle(workload, {}, memory)).toBe("✳ Fix login bug");

@@ -56,13 +56,12 @@ export const CompatibilityMatrix = memo(function CompatibilityMatrix(
           ))}
         </tbody>
       </table>
-      {rows
-        .filter((row) => row.notice !== null)
-        .map((row) => (
-          <p key={`${row.platform}-notice`} className="workload-notice" role="note">
-            {row.notice}
-          </p>
-        ))}
+      {/* 같은 안내는 한 번만 — Mac에서는 macOS 기본 행과 현재 실행 행이 같은 문장을 낸다. */}
+      {[...new Set(rows.map((row) => row.notice).filter((notice): notice is string => notice !== null))].map((notice) => (
+        <p key={notice} className="workload-notice" role="note">
+          {notice}
+        </p>
+      ))}
     </div>
   );
 });

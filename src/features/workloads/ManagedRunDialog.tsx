@@ -18,9 +18,9 @@
  * 우선, 없으면 setManagedRunDeps로 wiring된 값을 쓴다.
  */
 
-import { useContext, useEffect, useId, useMemo, useState } from "react";
+import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
-import type { DaemonClient, LaunchOutcome } from "../daemon/client";
+import { RpcClientError, type DaemonClient, type LaunchOutcome } from "../daemon/client";
 import type { Capabilities } from "../../generated/Capabilities";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { ControllerContext } from "../../app/controllerContext";
@@ -42,6 +42,8 @@ import { formatGiB } from "../monitor/format";
 import { usePreferences } from "../../store/preferences";
 import { autonomyEnabled, effectiveLaunchCommand } from "./autonomy";
 import { AutonomyToggle } from "./AutonomyToggle";
+import { HostSelect } from "../hosts/HostSelect";
+import { placementSnapshot, type HostClientManager } from "../bridge/hostClients";
 import "../profiles/profiles.css";
 
 export interface ManagedRunDialogProps {
@@ -50,6 +52,7 @@ export interface ManagedRunDialogProps {
   onOpenCompatibility?: () => void;
   /** 없으면 managedRunDeps seam 사용. 둘 다 없으면 실행 버튼 비활성화. */
   client?: DaemonClient | null;
+  hosts?: HostClientManager;
   probe?: SystemProbe | null;
   platform?: Platform;
   /** snapshot capabilities 초기값(이미 알고 있을 때). 없으면 mount 후 systemSnapshot으로 조회. */
@@ -61,7 +64,7 @@ export interface ManagedRunDialogProps {
    */
   profiles?: LaunchProfile[] | null;
   /** 실행 결과 라우팅 override(테스트/커스텀 wiring). 기본: pane 연결 또는 큐. */
-  onLaunched?: (outcome: LaunchOutcome) => void;
+  onLaunched?: (outcome: LaunchOutcome, hostId: string) => void;
 }
 
 function detectPlatformSafe(): Platform {
@@ -89,11 +92,18 @@ const UUID = makeUuid();
 export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
   const { t } = useI18n();
   const deps = getManagedRunDeps();
-  const client = props.client !== undefined ? props.client : (deps?.client ?? null);
+  const localClient = props.client !== undefined ? props.client : (deps?.client ?? null);
   const probe = props.probe !== undefined ? props.probe : (deps?.probe ?? null);
-  const platform: Platform = props.platform ?? detectPlatformSafe();
-  const platformFlag: PlatformFlag = platform === "windows" ? "windows" : "other";
   const controller = useContext(ControllerContext);
+  const hosts = props.hosts ?? controller?.hostManager;
+  const [targetHost, setTargetHost] = useState("local");
+  const targetRef = useRef(targetHost);
+  targetRef.current = targetHost;
+  const requestGeneration = useRef(0);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; requestGeneration.current += 1; }; }, []);
+  const client = targetHost === "local" ? localClient : hosts?.has(targetHost) ? hosts.get(targetHost) : null;
+  const localPlatform: Platform = props.platform ?? detectPlatformSafe();
 
   const closeModal = useWorkbenchStore((s) => s.closeModal);
   const close = props.onClose ?? closeModal;
@@ -113,37 +123,51 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
   );
   const terminalCwd = useWorkbenchStore((s) => {
     const pane = s.focusedLeafId ? s.panes[s.focusedLeafId] : null;
-    return pane?.cwd ?? null;
+    return pane && (pane.hostId ?? "local") === targetHost ? pane.cwd : null;
   });
 
-  const [cwdDraft, setCwdDraft] = useState<string | null>(null);
+  const [cwdDrafts, setCwdDrafts] = useState<Record<string, string>>({});
+  const cwdDraft = cwdDrafts[targetHost] ?? null;
+  const setCwdDraft = (value: string | null) => setCwdDrafts((current) => {
+    const next = { ...current };
+    if (value === null) delete next[targetHost];
+    else next[targetHost] = value;
+    return next;
+  });
   const cwdHintId = useId();
+  const argvBudgetId = useId();
   const launchFormId = useId();
   const [argvText, setArgvText] = useState("");
   const [priority, setPriority] = useState(1);
-  const [capabilities, setCapabilities] = useState<Capabilities | null>(props.capabilities ?? null);
+  const [capabilityState, setCapabilityState] = useState<{ hostId: string; value: Capabilities | null }>({ hostId: "local", value: props.capabilities ?? null });
+  const capabilities = capabilityState.hostId === targetHost ? capabilityState.value : null;
+  const remotePlatform = capabilities?.platform.toLowerCase();
+  const knownRemotePlatform = remotePlatform === "windows" || remotePlatform === "win32" || remotePlatform === "linux" || remotePlatform === "macos" || remotePlatform === "darwin";
+  const platformFlag: PlatformFlag = targetHost === "local" ? (localPlatform === "windows" ? "windows" : "other") : (remotePlatform === "windows" || remotePlatform === "win32" ? "windows" : "other");
   const [capabilitiesError, setCapabilitiesError] = useState<string | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
+  const launchingRef = useRef(false);
+  const [acceptedHostChanged, setAcceptedHostChanged] = useState(false);
+  const acceptedHostChangedRef = useRef(false);
 
   useEffect(() => {
     if (!client) return;
     let alive = true;
-    client
-      .systemSnapshot()
+    (targetHost === "local" ? client.systemSnapshot() : placementSnapshot(client))
       .then((snapshot) => {
-        if (alive) setCapabilities(snapshot.capabilities);
+        if (alive) { setCapabilityState({ hostId: targetHost, value: snapshot.capabilities }); setCapabilitiesError(null); }
       })
       .catch((error: unknown) => {
         if (alive) {
-          setCapabilities(null);
+          setCapabilityState({ hostId: targetHost, value: null });
           setCapabilitiesError(error instanceof Error ? error.message : t("managed.errorCapabilities"));
         }
       });
     return () => {
       alive = false;
     };
-  }, [client]);
+  }, [client, targetHost]);
 
   const fullAutonomy = usePreferences((s) => profile ? autonomyEnabled(profile.descriptor.kind, s) : false);
   // Claude 프로필만 제공자 라우팅(Z.ai) 대상. 데몬 지원은 방금 조회한 capabilities가
@@ -170,7 +194,7 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
   const effective = profile ? effectiveLaunchCommand(profile, extraArgs, fullAutonomy) : null;
   const budget = effective ? validateArgvBudget(effective.argv) : null;
   const programCheck = profile ? validateProfileForLaunch(profile, platformFlag) : null;
-  const defaultCwd = profile?.cwd.trim() || terminalCwd?.trim() || "";
+  const defaultCwd = (targetHost === "local" ? profile?.cwd.trim() : "") || terminalCwd?.trim() || "";
   const cwdValue = cwdDraft ?? defaultCwd;
   const launchCwd = cwdValue.trim() || defaultCwd;
   const showCwdHint = !cwdValue.trim() && !!defaultCwd;
@@ -180,13 +204,15 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
     () =>
       profile
         ? composeLaunchRequest(
-            profile,
+            targetHost === "local" ? profile : { ...profile, cwd: "" },
             { profileId: profile.id, cwd: launchCwd, extraArgv: extraArgs, fullAutonomy, claudeProvider, priority, policy: numericPolicy, cols: 80, rows: 24 },
             { uuid: UUID, platform: platformFlag },
           )
         : null,
-    [profile, launchCwd, extraArgs, fullAutonomy, claudeProvider, priority, numericPolicy, platformFlag],
+    [profile, launchCwd, extraArgs, fullAutonomy, claudeProvider, priority, numericPolicy, platformFlag, targetHost],
   );
+  const composeRef = useRef(compose);
+  composeRef.current = compose;
 
   const gate = capabilities
     ? capabilityGate(numericPolicy, capabilities)
@@ -194,7 +220,8 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
   const composeErrors = compose && !compose.ok ? compose.errors : [];
   const programInvalid = programCheck !== null && !programCheck.ok;
   const canLaunch =
-    !!client && !!compose?.ok && !gate.blocked && !launching && !programInvalid && budget?.ok !== false && !routingRefused;
+    !!client && !!compose?.ok && !gate.blocked && !launching && !acceptedHostChanged && !programInvalid && budget?.ok !== false && !routingRefused &&
+    (targetHost === "local" || (!!capabilities && knownRemotePlatform));
 
   /**
    * 이 컴퓨터가 받을 수 없는 크기의 예약은 데몬이 거절하지 않고 받을 수 있는 최대로
@@ -208,10 +235,15 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
       : null;
   };
 
-  const routeOutcome = (outcome: LaunchOutcome): void => {
+  const routeOutcome = (outcome: LaunchOutcome, hostId: string): void => {
     const store = useWorkbenchStore.getState();
+    if (controller && controller.registerWorkloadHost(outcome.workload_id, outcome.session_id, hostId) === false) {
+      store.toggleQueueDrawer(true);
+      controller.toast(t("managed.routeConflict"));
+      return;
+    }
     if (props.onLaunched) {
-      props.onLaunched(outcome);
+      props.onLaunched(outcome, hostId);
       return;
     }
     const notify = (message: string): void => {
@@ -222,7 +254,7 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
     if (outcome.session_id) {
       // 즉시 입장 허용 — 전용 PTY에 writer로 연결(04 §1).
       if (controller) {
-        controller.attachSessionToNewPane(outcome.session_id, outcome.workload_id);
+        controller.attachSessionToNewPane(outcome.session_id, outcome.workload_id, hostId);
       } else {
         store.toggleQueueDrawer(true);
       }
@@ -235,17 +267,63 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
   };
 
   const submit = async (): Promise<void> => {
+    if (launchingRef.current || acceptedHostChangedRef.current || !client || !compose || !compose.ok || gate.blocked || routingRefused || (targetHost !== "local" && (!capabilities || !knownRemotePlatform))) return;
     setLaunchError(null);
-    if (!client || !compose || !compose.ok || gate.blocked || routingRefused) return;
+    launchingRef.current = true;
+    const hostId = targetHost;
+    const hostLabel = hostId === "local" ? t("hosts.local") : `${hosts?.hosts().find((host) => host.host_id === hostId)?.name ?? hostId} (${hostId})`;
+    const generation = requestGeneration.current;
+    const currentRemoteClient = (): DaemonClient | null => {
+      try { return hosts?.has(hostId) ? hosts.get(hostId) : null; } catch { return null; }
+    };
     setLaunching(true);
+    let awaitingLaunch = false;
     try {
+      if (hostId !== "local") {
+        const latest = await placementSnapshot(client);
+        if (!mounted.current || generation !== requestGeneration.current || targetRef.current !== hostId || composeRef.current !== compose) return;
+        if (currentRemoteClient() !== client) throw new Error(t("managed.remoteChanged"));
+        if (latest.capabilities.platform !== capabilities?.platform || capabilityGate(numericPolicy, latest.capabilities).blocked ||
+            (!!compose.request.claude_provider && !latest.capabilities.claude_provider_routing)) throw new Error(t("managed.remoteChanged"));
+      }
+      awaitingLaunch = true;
       const outcome = await client.workloadLaunch(compose.request);
+      if (!outcome || typeof outcome.workload_id !== "string" || !outcome.workload_id) throw new Error("Malformed launch response");
+      awaitingLaunch = false;
+      if (hostId !== "local" && currentRemoteClient() !== client) {
+        acceptedHostChangedRef.current = true;
+        const message = t("managed.acceptedHostChanged", { host: hostLabel });
+        if (mounted.current) {
+          setAcceptedHostChanged(true);
+          setLaunchError(message);
+        } else {
+          useWorkbenchStore.getState().setToast(message);
+        }
+        return;
+      }
       close();
-      routeOutcome(outcome);
+      routeOutcome(outcome, hostId);
     } catch (error) {
-      setLaunchError(formatLaunchError(error));
+      // These rejections occur before a managed workload is admitted. Other
+      // errors can occur after its intent was recorded or a process started.
+      const definitelyRejected = error instanceof RpcClientError &&
+        (error.code === "PROGRAM_NOT_FOUND" || error.code === "CWD_UNAVAILABLE" ||
+          error.code === "RESOURCE_UNSCHEDULABLE" || error.code === "QUEUE_FULL");
+      if (awaitingLaunch && !definitelyRejected) {
+        // The request may already have started and reserved resources. Keep
+        // this dialog from submitting a different request until it is checked.
+        acceptedHostChangedRef.current = true;
+        const message = t("managed.launchOutcomeUnknown", { host: hostLabel });
+        if (mounted.current) {
+          setAcceptedHostChanged(true);
+          setLaunchError(message);
+        } else {
+          useWorkbenchStore.getState().setToast(message);
+        }
+      } else if (mounted.current) setLaunchError(formatLaunchError(error));
     } finally {
-      setLaunching(false);
+      launchingRef.current = false;
+      if (mounted.current) setLaunching(false);
     }
   };
 
@@ -263,6 +341,14 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
       }}
     >
       <h2>{t("managed.title")}</h2>
+
+      {hosts ? <label>{t("managed.host")}<HostSelect manager={hosts} value={targetHost} disabled={launching || acceptedHostChanged} ariaLabel={t("managed.host")} onChange={(hostId) => {
+        requestGeneration.current += 1;
+        targetRef.current = hostId;
+        setTargetHost(hostId);
+        setLaunchError(null);
+      }} /></label> : null}
+      {targetHost !== "local" ? <p className="muted">{t("managed.remoteNote")}</p> : null}
 
       {!client ? <p className="workload-notice notice-warn">{t("managed.noDaemon")}</p> : null}
 
@@ -323,7 +409,7 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
             </button>
           ) : null}
           {profile?.cwd && profile.cwd !== terminalCwd ? (
-            <button type="button" disabled={cwdValue === profile.cwd} title={profile.cwd} onClick={() => setCwdDraft(null)}>
+            <button type="button" disabled={cwdValue === profile.cwd} title={profile.cwd} onClick={() => setCwdDraft(profile.cwd)}>
               {t("managed.useProfileCwd")}
             </button>
           ) : null}
@@ -342,10 +428,11 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
         ) : null}
         <label>
           {t("managed.extraArgs")}
-          <textarea value={argvText} onChange={(e) => setArgvText(e.target.value)} rows={2} aria-label={t("managed.extraArgsAria")} />
+          <textarea value={argvText} onChange={(e) => setArgvText(e.target.value)} rows={2} aria-label={t("managed.extraArgsAria")}
+            aria-describedby={budget ? argvBudgetId : undefined} aria-invalid={budget && !budget.ok ? true : undefined} />
         </label>
         {budget ? (
-          <p className="muted" aria-live="polite">
+          <p id={argvBudgetId} className="muted">
             {t("managed.argvBudget", {
               count: budget.count,
               maxCount: budget.maxCount,

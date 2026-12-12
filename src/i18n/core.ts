@@ -4,6 +4,7 @@
  * - 사전은 섹션 파일(sections/*.ts)의 ko/en 평면 키→문자열 레코드를
  *   index.ts가 registerMessages()로 병합한다. 키는 "area.name" 점 표기.
  * - 문자열 파라미터는 "{name}" 치환: t("app.tabTitle", { index: 2 }).
+ *   "{label}을(를)"처럼 자리표시자 바로 뒤의 괄호 조사는 채운 값의 받침에 맞춰 하나로 고른다.
  * - 언어 선택: 저장된 값(setLanguage) > 시스템 선호 순서에서 처음 지원하는 언어 > en.
  *   node 테스트 환경(navigator 없음)에서는 항상 기본 언어(ko)라 SSR/시험이
  *   결정적이다.
@@ -44,12 +45,54 @@ export function detectLanguage(): Language {
   return "en";
 }
 
-/** {name} 치환 — 파라미터에 없는 자리표시자는 그대로 둔다. */
+/** 받침에 따라 갈리는 조사 — [받침 뒤, 받침 없는 말 뒤]. 사전에는 "{label}을(를)"처럼 두 꼴을 함께 적는다. */
+const PARTICLES: Record<string, readonly [string, string]> = {
+  "을(를)": ["을", "를"],
+  "이(가)": ["이", "가"],
+  "은(는)": ["은", "는"],
+  "(으)로": ["으로", "로"],
+};
+/** {name}, 닫는 따옴표·괄호 하나("‘{task}’이(가)"), 괄호 조사. */
+const PLACEHOLDER = /\{(\w+)\}([’'"」』)\]]?)(을\(를\)|이\(가\)|은\(는\)|\(으\)로)?/g;
+const RIEUL = 8;
+/** 숫자를 읽은 끝소리의 종성 번호: 영 일 이 삼 사 오 육 칠 팔 구. */
+const DIGIT_CODA = [21, 8, 0, 16, 0, 0, 1, 8, 8, 0];
+/** 끝의 0이 n개면 십·백·천으로, 4~7개면 "만"으로 끝나게 읽는다. */
+const TENS_CODA = [17, 1, 4, 4, 4, 4, 4];
+
+/** 값을 소리 내 읽었을 때 끝 글자의 종성 번호(0 = 받침 없음). 읽는 법을 정할 수 없으면(영문 등) null. */
+function finalCoda(value: string): number | null {
+  const text = value.replace(/[\s’'"」』)\]]+$/, "");
+  const last = text.charCodeAt(text.length - 1);
+  if (last >= 0xac00 && last <= 0xd7a3) return (last - 0xac00) % 28;
+  const number = /(\d+)(\.\d+)?$/.exec(text);
+  if (!number) return null;
+  // 소수점 아래는 한 자리씩 읽는다("4.10" → 사 점 일 영).
+  const digits = number[2] ?? number[1];
+  const zeros = number[2] ? 0 : /0*$/.exec(digits)![0].length;
+  if (zeros === 0 || zeros === digits.length) return DIGIT_CODA[Number(digits[digits.length - 1])] ?? null;
+  return TENS_CODA[zeros - 1] ?? null;
+}
+
+function pickParticle(value: string, particle: string): string {
+  const coda = finalCoda(value);
+  const forms = PARTICLES[particle];
+  if (coda === null || !forms) return particle;
+  // ㄹ 받침 뒤의 (으)로는 "로"다(서울로·1로).
+  return coda === 0 || (coda === RIEUL && particle === "(으)로") ? forms[1] : forms[0];
+}
+
+/**
+ * {name} 치환 — 파라미터에 없는 자리표시자는 그대로 둔다. 바로 뒤의 괄호 조사는 채운 값에 맞는 한 꼴로
+ * 줄인다("메모리 상한을(를)" → "메모리 상한을"). 영문처럼 읽는 법을 모르는 값 뒤에서는 괄호 표기를 둔다.
+ */
 export function formatMessage(template: string, params?: MessageParams): string {
   if (!params) return template;
-  return template.replace(/\{(\w+)\}/g, (whole, name: string) =>
-    name in params ? String(params[name]) : whole,
-  );
+  return template.replace(PLACEHOLDER, (whole, name: string, close: string, particle: string | undefined) => {
+    if (!(name in params)) return whole;
+    const value = String(params[name]);
+    return value + close + (particle ? pickParticle(value, particle) : "");
+  });
 }
 
 const bundles: Record<Language, Messages> = { ko: {}, en: {} };

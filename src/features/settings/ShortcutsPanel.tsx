@@ -74,7 +74,7 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
     };
     const error = validateOverrideFor(capturing, binding, overrides, props.platform);
     if (error) {
-      setCaptureError(t(error.key, { action: error.clash ? labelFor(error.clash) : "" }));
+      setCaptureError(errorText(error));
       return;
     }
     usePreferences.getState().setShortcutOverride(capturing, binding);
@@ -82,8 +82,11 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
   }
 
   const persistedErrors = validateShortcutOverrides(overrides, props.platform);
+  // 저장된 재정의가 어긋나면 위의 개수만으로는 어느 행을 되돌릴지 알 수 없다 — 그 행에 사유를 보인다.
+  const persistedReason = new Map(persistedErrors);
   const labelFor = (action: ShortcutAction): string =>
     t(hints.find((hint) => hint.action === action)?.labelKey ?? "settings.shortcuts.default");
+  const errorText = (error: OverrideError): string => t(error.key, { action: error.clash ? labelFor(error.clash) : "" });
   const currentBindingLabel = (action: ShortcutAction): string => {
     const binding = effectiveBinding(action, props.platform, overrides);
     return binding ? bindingLabel(binding, props.platform) : t("settings.shortcuts.passedThrough");
@@ -130,6 +133,8 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
             const changeId = `${rowId}-change`;
             const bindingId = `${rowId}-binding`;
             const recording = capturing === action;
+            const stored = recording ? undefined : persistedReason.get(action);
+            const storedErrorId = `${rowId}-stored-error`;
             return (
               <li key={action}>
                 <span className="shortcut-override-action" id={rowId}>{labelFor(action)}</span>
@@ -140,7 +145,7 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
                   id={changeId}
                   type="button"
                   aria-labelledby={`${changeId} ${rowId}`}
-                  aria-describedby={bindingId}
+                  aria-describedby={stored ? `${bindingId} ${storedErrorId}` : bindingId}
                   onClick={(event) => {
                     event.currentTarget.focus();
                     setCapturing(action);
@@ -179,6 +184,11 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
                     </button>
                   </>
                 )}
+                {stored ? (
+                  <p className="setting-error" id={storedErrorId}>
+                    {errorText(reasonError(stored))}
+                  </p>
+                ) : null}
                 {/* 목록 맨 아래에 두면 긴 목록에서 화면 밖이라, 눌러도 아무 일 없는 것처럼 보였다. */}
                 {recording && captureError ? (
                   <p className="setting-error" role="alert">
@@ -194,25 +204,29 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
   );
 }
 
-/** 저장 전 단일 후보 검증 — 오류 사유의 i18n 키와, 충돌이면 이미 그 조합을 쓰는 동작을 반환한다. */
+/** 오류 사유의 i18n 키와, 충돌이면 이미 그 조합을 쓰는 동작. */
+type OverrideError = { key: string; clash?: ShortcutAction };
+
+/** validateShortcutOverrides의 사유("reserved", "conflicts:<동작>", "conflicts-default:<동작>") → 문구. */
+function reasonError(reason: string): OverrideError {
+  const [kind, clash] = reason.split(":");
+  return kind.startsWith("conflicts")
+    ? { key: "settings.shortcuts.error.conflicts", clash: clash as ShortcutAction }
+    : { key: "settings.shortcuts.error.reserved" };
+}
+
+/** 저장 전 단일 후보 검증. */
 function validateOverrideFor(
   action: ShortcutAction,
   binding: KeyBinding,
   overrides: ShortcutOverrides,
   platform: Platform,
-): { key: string; clash?: ShortcutAction } | null {
+): OverrideError | null {
   if (isReservedForTerminal(binding)) return { key: "settings.shortcuts.error.reserved" };
   const candidate: ShortcutOverrides = { ...overrides };
   // 같은 액션의 기존 재정의를 교체할 때는 자기 자신과 충돌하지 않게 뺀다.
   delete candidate[action];
   const errors = validateShortcutOverrides({ ...candidate, [action]: binding }, platform);
   const own = errors.find(([errorAction]) => errorAction === action);
-  if (own) {
-    // 사유는 "conflicts:<동작>" 또는 "conflicts-default:<동작>".
-    const [reason, clash] = own[1].split(":");
-    return reason.startsWith("conflicts")
-      ? { key: "settings.shortcuts.error.conflicts", clash: clash as ShortcutAction }
-      : { key: "settings.shortcuts.error.reserved" };
-  }
-  return null;
+  return own ? reasonError(own[1]) : null;
 }

@@ -92,9 +92,9 @@ export function shortcutHints(platform: Platform): ShortcutHint[] {
   const darwin = platform === "darwin";
   const combos = darwin ? DARWIN : OTHER;
   return combos.map((combo) => {
-    const keys = [darwin ? "⌘" : "Ctrl"];
-    if (combo.shift) keys.push(darwin ? "⇧" : "Shift");
-    keys.push(combo.keyLabel);
+    const shift = combo.shift ? [darwin ? "⇧" : "Shift"] : [];
+    // macOS는 메뉴 막대·오른쪽 클릭 메뉴·툴팁(shortcuts.ts의 hintLabel)처럼 ⇧를 ⌘ 앞에 둔다(⇧⌘D).
+    const keys = darwin ? [...shift, "⌘", combo.keyLabel] : ["Ctrl", ...shift, combo.keyLabel];
     return {
       action: combo.action,
       labelKey: `settings.shortcut.${combo.action}`,

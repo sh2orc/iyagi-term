@@ -14,6 +14,7 @@ import { useWorkbenchStore } from "../../store/workbenchStore";
 import { useController } from "../../app/controllerContext";
 import { agentDisplayName } from "../terminal/agentNames";
 import { abbreviateHome } from "../terminal/displayPath";
+import { findLeaf } from "../terminal/splitTree";
 import { useI18n } from "../../i18n";
 import { agentSessionActions } from "./actions";
 import { relativeTimeText, resumeInfoFrom, sessionDisplayLabel } from "./types";
@@ -45,8 +46,11 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
   const client = props.client !== undefined ? props.client : (getManagedRunDeps()?.client ?? null);
   // 목록을 연 터미널의 경로를 기준으로 삼아 조회 중 백그라운드의 cd에 흔들리지 않게 한다.
   const [folder] = useState(() => {
-    const { focusedLeafId, panes } = useWorkbenchStore.getState();
-    return focusedLeafId ? panes[focusedLeafId]?.cwd : null;
+    const { focusedLeafId, panes, tabs, activeTabId } = useWorkbenchStore.getState();
+    const tab = tabs.find((candidate) => candidate.id === activeTabId);
+    return focusedLeafId && tab?.kind === "terminal" && findLeaf(tab.root, focusedLeafId)
+      ? panes[focusedLeafId]?.cwd ?? null
+      : null;
   });
   const homeDir = useWorkbenchStore((s) => s.homeDir);
   const [folderOnly, setFolderOnly] = useState(false);
@@ -55,6 +59,10 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
     props.records ? { status: "ready", records: props.records } : { status: "loading" },
   );
   const [actionError, setActionError] = useState<string | null>(null);
+  const forgettingIds = useRef(new Set<string>());
+  const [forgetting, setForgetting] = useState<ReadonlySet<string>>(() => new Set());
+  const resumingIds = useRef(new Set<string>());
+  const [resuming, setResuming] = useState<ReadonlySet<string>>(() => new Set());
   const [now, setNow] = useState(() => Date.now());
   const [revision, reload] = useReducer((n: number) => n + 1, 0);
 
@@ -149,9 +157,30 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
               record={record}
               now={now}
               actions={actions}
-              onForget={() => {
+              forgetting={forgetting.has(record.id)}
+              resuming={resuming.has(record.id)}
+              onResume={async () => {
+                if (resumingIds.current.has(record.id)) return;
+                resumingIds.current.add(record.id);
+                setResuming(new Set(resumingIds.current));
+                try {
+                  await actions.resume(record);
+                } finally {
+                  resumingIds.current.delete(record.id);
+                  setResuming(new Set(resumingIds.current));
+                }
+              }}
+              onForget={async () => {
+                if (forgettingIds.current.has(record.id)) return;
+                forgettingIds.current.add(record.id);
+                setForgetting(new Set(forgettingIds.current));
                 forgottenAt.current = index;
-                void actions.forget(record);
+                try {
+                  await actions.forget(record);
+                } finally {
+                  forgettingIds.current.delete(record.id);
+                  setForgetting(new Set(forgettingIds.current));
+                }
               }}
             />
           ))}
@@ -186,10 +215,13 @@ function AgentSessionRow(props: {
   record: AgentSessionRecord;
   now: number;
   actions: ReturnType<typeof agentSessionActions>;
-  onForget: () => void;
+  forgetting: boolean;
+  resuming: boolean;
+  onResume: () => Promise<void>;
+  onForget: () => Promise<void>;
 }): JSX.Element {
   const { t } = useI18n();
-  const { record, now, actions, onForget } = props;
+  const { record, now, actions, forgetting, resuming, onResume, onForget } = props;
   const homeDir = useWorkbenchStore((s) => s.homeDir);
   const label = sessionDisplayLabel(record.title, record.agent_session_id);
   // 재개 인자를 만들 수 있을 때만 누를 수 있다 — 에이전트 종류와 세션 id의
@@ -223,6 +255,7 @@ function AgentSessionRow(props: {
           <button
             type="button"
             disabled={!record.pty_session_id}
+            aria-label={t("agentSessions.gotoAria", { label })}
             title={record.pty_session_id ? undefined : t("agentSessions.gotoUnavailable")}
             onClick={() => actions.focus(record)}
           >
@@ -233,8 +266,11 @@ function AgentSessionRow(props: {
             type="button"
             className="primary"
             disabled={!resumable}
+            aria-label={t("agentSessions.resumeAria", { label })}
+            aria-disabled={resuming || undefined}
+            aria-busy={resuming || undefined}
             title={resumable ? undefined : t("agentSessions.notResumable")}
-            onClick={() => void actions.resume(record)}
+            onClick={() => void onResume()}
           >
             {t("agentSessions.resume")}
           </button>
@@ -243,7 +279,9 @@ function AgentSessionRow(props: {
           type="button"
           className="agent-session-forget"
           aria-label={t("agentSessions.forgetAria", { label })}
-          onClick={onForget}
+          aria-disabled={forgetting || undefined}
+          aria-busy={forgetting || undefined}
+          onClick={() => void onForget()}
         >
           {t("agentSessions.forget")}
         </button>

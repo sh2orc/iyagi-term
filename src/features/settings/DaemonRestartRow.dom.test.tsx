@@ -122,6 +122,27 @@ describe("DaemonRestartRow", () => {
     expect(button?.disabled).toBe(false);
   });
 
+  it("키보드 초점이 확인 단계와 그 뒤에도 행 안에 남는다 — 누른 단추가 사라져 초점이 문서 맨 앞으로 빠졌다", async () => {
+    const transportStatus = vi.fn(async () => ({ controlAlive: true, dataAlive: true, generation: 0, daemonOutdated: false }));
+    const restartDaemon = vi.fn(async () => {});
+    const el = await render(fakeClient({ transportStatus, restartDaemon }));
+    const restartButton = () => el.querySelector<HTMLButtonElement>("[data-testid='daemon-restart']");
+    const cancel = () => [...el.querySelectorAll("button")].find((b) => b.textContent === t("settings.cancel")) ?? null;
+
+    restartButton()!.focus();
+    await click(restartButton());
+    // 모든 터미널이 끝나는 동작이라 안전한 쪽(취소)에 초점을 둔다.
+    expect(document.activeElement).toBe(cancel());
+
+    await click(cancel());
+    expect(document.activeElement).toBe(restartButton());
+
+    await click(restartButton());
+    await click(el.querySelector("[data-testid='daemon-restart-confirm']"));
+    expect(restartDaemon).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(restartButton());
+  });
+
   it("재시작 seam이 없는 클라이언트에서는 행을 그리지 않는다", async () => {
     const el = await render(fakeClient());
     expect(el.querySelector("[data-setting-id='daemonRestart']")).toBeNull();

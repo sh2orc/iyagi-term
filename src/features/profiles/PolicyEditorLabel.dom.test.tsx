@@ -43,3 +43,18 @@ it("예약 라벨은 숫자 입력 칸을 가리키고, 라벨을 눌러도 값�
   await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="예약 감소"]')!.click());
   expect(onChange).toHaveBeenLastCalledWith({ reservationGiB: defaultPolicyDraft().reservationGiB - 0.25 });
 });
+
+it("CPU 상한은 2코어·1.5코어 같은 값을 브라우저 검증이 막지 않는다(단계가 min 0.1부터 0.5씩이었다)", () => {
+  const cpu = host.querySelector<HTMLInputElement>(".caps-editor label:nth-of-type(2) input")!;
+  expect(cpu.closest("label")!.textContent).toContain("CPU");
+  // HTML 규칙을 직접 적용한다(단계는 min부터 센다) — jsdom의 stepMismatch는 WebKit·Chromium과 달리 2를 통과시킨다.
+  const min = Number(cpu.min);
+  const allowed = (value: number): boolean => {
+    if (cpu.step === "any") return true;
+    const steps = (value - min) / Number(cpu.step);
+    return Math.abs(steps - Math.round(steps)) < 1e-9;
+  };
+  expect(["1", "1.5", "2", "4", "0.25"].filter((value) => !allowed(Number(value)))).toEqual([]);
+  // 하한은 그대로다(데몬은 0을 거절한다).
+  expect(min).toBe(0.1);
+});

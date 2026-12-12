@@ -37,6 +37,8 @@ export interface AutoRefreshInput {
 export function autoRefreshAllowed(input: AutoRefreshInput): boolean {
   if (input.hidden) return false;
   if (input.pressure !== null && input.pressure !== "NORMAL") return false;
-  if (input.lastRefreshAt !== null && input.now - input.lastRefreshAt < input.minGapMs) return false;
+  const elapsed = input.lastRefreshAt === null ? null : input.now - input.lastRefreshAt;
+  // 시계가 뒤로 바뀌면(수동 조정·시간 동기화) 경과가 음수다 — 그만큼 자동 갱신이 멈추지 않게 지난 것으로 본다.
+  if (elapsed !== null && elapsed >= 0 && elapsed < input.minGapMs) return false;
   return true;
 }

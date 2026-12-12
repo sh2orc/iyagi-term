@@ -17,6 +17,7 @@ import {
   msToSeconds,
   nextGuardOverrides,
   overlayGuardPolicy,
+  sameGuardOverrides,
   sameGuardPolicy,
   sanitizeGuardOverrides,
   secondsToMs,
@@ -91,6 +92,21 @@ describe("변경분 정리·합성", () => {
     overrides = nextGuardOverrides(overrides, { cpu_cores_limit: defaults.cpu_cores_limit }, defaults);
     expect(overrides).toEqual({ sustain_ms: "30000" });
     expect(nextGuardOverrides(overrides, {}, defaults, ["sustain_ms"])).toEqual({});
+  });
+
+  it("데몬처럼 앞의 0이 다른 숫자 문자열을 같은 정책과 기본값으로 본다", () => {
+    const defaults = FALLBACK_GUARD_POLICY;
+    const padded = {
+      ...defaults,
+      rss_limit_bytes: `0${defaults.rss_limit_bytes}`,
+      sustain_ms: `0${defaults.sustain_ms}`,
+      rss_sustain_ms: `0${defaults.rss_sustain_ms}`,
+    };
+    expect(sameGuardPolicy(defaults, padded)).toBe(true);
+    expect(sameGuardOverrides({ sustain_ms: "020000" }, { sustain_ms: "20000" })).toBe(true);
+    expect(nextGuardOverrides({ sustain_ms: "30000" }, { sustain_ms: "020000" }, defaults)).toEqual({});
+    expect(sameGuardPolicy(defaults, { ...padded, sustain_ms: "020001" })).toBe(false);
+    expect(sameGuardOverrides({ sustain_ms: "not-a-number" }, { sustain_ms: "also-invalid" })).toBe(false);
   });
 });
 

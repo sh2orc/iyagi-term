@@ -1,3 +1,4 @@
+import { handoffQuota } from "../terminal/handoff";
 import type { ProviderUsage, UsageWindow } from "./types";
 
 const WEEK_MINUTES = 7 * 24 * 60;
@@ -5,12 +6,12 @@ const WEEK_MINUTES = 7 * 24 * 60;
 export interface QuotaGauge {
   provider: ProviderUsage["provider"];
   name: string;
-  /** 표시 대상 창의 잔여율(반올림, 0–100으로 제한). */
+  /** 표시 대상 창의 잔여율(반올림, 0–100으로 제한). 공급자가 막혔으면 0. */
   remaining: number;
 }
 
 /** Codex는 7일 창, 나머지 공급자는 가장 짧은 창의 잔여율로 요약한다. */
-export function quotaGauges(providers: ProviderUsage[]): QuotaGauge[] {
+export function quotaGauges(providers: ProviderUsage[], now = Date.now()): QuotaGauge[] {
   return providers.flatMap((provider) => {
     if (provider.status !== "ready") return [];
     // 주간 데이터가 없을 때 단기 사용량을 7일 기준으로 대신 표시하지 않는다.
@@ -18,8 +19,10 @@ export function quotaGauges(providers: ProviderUsage[]): QuotaGauge[] {
     const window = provider.provider === "codex"
       ? accountWindows.find((window) => window.windowDurationMinutes === WEEK_MINUTES)
       : primaryWindow(accountWindows);
+    // 보이지 않는 창(Claude 7일, Codex 5시간)이 다 차면 공급자가 일을 받지 않는다 — 자동 전환과 같은 판정으로 0%를 보인다.
+    const blocked = handoffQuota(provider, now) === "blocked";
     const gauges: QuotaGauge[] = window
-      ? [{ provider: provider.provider, name: provider.displayName, remaining: Math.min(100, Math.max(0, Math.round(window.remainingPercent))) }]
+      ? [{ provider: provider.provider, name: provider.displayName, remaining: blocked ? 0 : Math.min(100, Math.max(0, Math.round(window.remainingPercent))) }]
       : [];
     if (provider.provider === "claude") {
       for (const scoped of provider.windows.filter((window) => window.id.startsWith("model-scoped:"))) {

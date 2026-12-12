@@ -93,3 +93,23 @@ it("저장소가 가득 차거나 막혀도 기본 셸 저장·셸 추가가 예
   expect(useStore.getState().custom.map((p) => p.id)).toEqual([profile.id]);
   expect(() => useStore.persist.clearStorage()).not.toThrow();
 });
+
+it("저장값의 잘못된 항목 하나는 그 항목만 버린다 — 예전에는 다른 셸과 기본 셸까지 버려, 다음 변경이 빈 목록으로 저장을 덮어써 영영 잃었다", async () => {
+  const storage = new MemoryStorage();
+  const bash = customProfile("bash", "/usr/bin/bash", []);
+  storage.setItem(
+    "iyagi.shellprofiles.v1",
+    JSON.stringify({ state: { defaultProfileId: bash.id, custom: [bash, { id: "custom:broken", label: "broken" }] }, version: 0 }),
+  );
+  const store = createShellProfileStore(storage);
+  await vi.waitFor(() => {
+    expect(store.persist.hasHydrated()).toBe(true);
+  });
+  expect(store.getState().custom.map((p) => p.id)).toEqual([bash.id]);
+  expect(store.getState().defaultProfileId).toBe(bash.id);
+  // 다음 변경이 저장소에 쓰는 목록에도 그 셸이 남는다.
+  store.getState().addCustom(customProfile("fish", "/usr/bin/fish", []));
+  const saved = JSON.parse(storage.getItem("iyagi.shellprofiles.v1")!) as { state: ShellProfileState };
+  expect(saved.state.custom.map((p) => p.id)).toEqual([bash.id, "custom:fish"]);
+  expect(saved.state.defaultProfileId).toBe(bash.id);
+});

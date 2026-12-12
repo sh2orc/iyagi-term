@@ -5,10 +5,12 @@
   overflow-x: auto;
 }
 
+/* 표는 카드면(--bg-panel) 위에 둔다 — 라이트 설정 화면 바탕(--bg)에서는 --warn 대비가 4.42로 AA(4.5)에 못 미쳤다. */
 .compat-matrix table {
   border-collapse: collapse;
   font-size: 12px;
   width: 100%;
+  background: var(--bg-panel);
 }
 
 .compat-matrix th,

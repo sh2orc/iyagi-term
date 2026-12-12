@@ -3,4 +3,5 @@
 .cli-autonomy input[type="checkbox"] { width: 16px; height: 16px; flex: 0 0 auto; margin: 0; }
 .cli-autonomy p { margin: 6px 0 0; line-height: 1.5; }
 .empty-cli-entry { display: flex; flex-direction: column; min-width: 0; }
+.empty-cli-entry .cli-autonomy-compact-note { max-width: 240px; overflow-wrap: anywhere; }
 .empty-cli-entry .empty-cli-card { width: 100%; }

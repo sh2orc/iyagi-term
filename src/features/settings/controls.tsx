@@ -126,11 +126,13 @@ export function SettingNumber(props: {
   // 숫자 입력은 로컬 초안 — 한 글자마다 clamp되면 "12"가 9→92→24로 튄다.
   // blur/Enter에 확정하고 슬라이더는 즉시 반영한다.
   const [draft, setDraft] = useState(String(props.value));
+  const unsaved = useRef<string | null>(null);
   useEffect(() => {
     setDraft(String(props.value));
+    // 외부 값으로 표시를 덮었다면 사라질 때 예전 초안을 다시 적용하지 않는다.
+    unsaved.current = null;
   }, [props.value]);
   // 친 값이 blur·Enter 전에 칸째 사라지면(메뉴 명령으로 화면·설정 묶음이 바뀔 때) 버려졌다 — 그때도 적용한다.
-  const unsaved = useRef<string | null>(null);
   const commitRef = useRef(commit);
   commitRef.current = commit;
   useEffect(() => () => {
@@ -152,7 +154,12 @@ export function SettingNumber(props: {
         step={props.step ?? 1}
         value={props.value}
         aria-label={props.ariaLabel}
-        onChange={(event) => commit(event.target.value)}
+        onChange={(event) => {
+          const value = event.target.value;
+          unsaved.current = null;
+          setDraft(value);
+          commit(value);
+        }}
       />
       <input
         type="number"

@@ -34,8 +34,8 @@ export function hostReserveBytes(totalBytes: number | null): number | null {
 
 /** 예비를 뺀 안전 여유(0 하한) — 측정값이 없으면 null(0으로 대체하지 않는다). */
 export function safeAvailableBytes(host: HostSample | null): number | null {
-  const total = parseU64(host?.physical_total_bytes.value ?? null);
-  const available = parseU64(host?.physical_available_bytes.value ?? null);
+  const total = parseU64(host?.physical_total_bytes?.value ?? null);
+  const available = parseU64(host?.physical_available_bytes?.value ?? null);
   const reserve = hostReserveBytes(total);
   return available !== null && reserve !== null ? Math.max(0, available - reserve) : null;
 }

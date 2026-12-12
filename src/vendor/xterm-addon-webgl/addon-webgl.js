@@ -3196,6 +3196,15 @@ var TextureAtlas = class _TextureAtlas {
     this._evictAllPages();
     this._createNewPage();
   }
+  /**
+   * One and a half times the window in device pixels: every cell on screen can hold a glyph of
+   * its own and still fit. The rest is history, and each terminal keeps a GPU copy of all of it.
+   */
+  _maxPixels() {
+    const view = this._document.defaultView;
+    const visible = view ? view.innerWidth * view.innerHeight * this._config.devicePixelRatio ** 2 : Infinity;
+    return Math.min(33554432 /* MAX_ATLAS_PIXELS */, Math.max(4194304 /* MIN_ATLAS_PIXELS */, visible * 1.5));
+  }
   _createNewPage() {
     if (this._pages.length > 0) {
       let pixels = this._textureSize * this._textureSize;
@@ -3204,7 +3213,7 @@ var TextureAtlas = class _TextureAtlas {
           pixels += page.canvas.width * page.canvas.height;
         }
       }
-      if (pixels > 33554432 /* MAX_ATLAS_PIXELS */) {
+      if (pixels > this._maxPixels()) {
         this._evictAllPages();
       }
     }
@@ -4235,8 +4244,11 @@ function takeContext(document2, preserveDrawingBuffer) {
     const entry = pool[i];
     if (entry.gl.isContextLost()) {
       pool.splice(i, 1);
+      entry.canvas.remove();
     } else if (entry.document === document2 && entry.preserveDrawingBuffer === preserveDrawingBuffer) {
       pool.splice(i, 1);
+      entry.canvas.remove();
+      entry.canvas.removeAttribute("style");
       return { canvas: entry.canvas, gl: entry.gl };
     }
   }
@@ -4252,9 +4264,23 @@ function returnContext(context, document2, preserveDrawingBuffer) {
   canvas.width = 1;
   canvas.height = 1;
   gl.clearColor(0, 0, 0, 0);
-  gl.clear(gl.COLOR_BUFFER_BIT);
-  canvas.removeAttribute("style");
-  pool.push({ canvas, gl, document: document2, preserveDrawingBuffer });
+  const entry = { canvas, gl, document: document2, preserveDrawingBuffer };
+  pool.push(entry);
+  canvas.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none";
+  document2.body.appendChild(canvas);
+  let frames = 0;
+  const present = () => {
+    if (!pool.includes(entry)) {
+      return;
+    }
+    if (frames++ === 3 /* FRAMES_TO_PRESENT */) {
+      canvas.remove();
+      return;
+    }
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    requestAnimationFrame(present);
+  };
+  present();
 }
 
 // vendor/xterm-addon-webgl/src/DevicePixelObserver.ts
@@ -4552,12 +4578,8 @@ var GlyphRenderer = class extends Disposable {
     for (let i = 0; i < TextureAtlas.maxAtlasPages; i++) {
       const glTexture = new GLTexture(throwIfFalsy(gl.createTexture()));
       this._register(toDisposable(() => gl.deleteTexture(glTexture.texture)));
-      gl.activeTexture(gl.TEXTURE0 + i);
-      gl.bindTexture(gl.TEXTURE_2D, glTexture.texture);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 0, 0, 255]));
       this._atlasTextures[i] = glTexture;
+      this._clearAtlasPageTexture(gl, i);
     }
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -4685,6 +4707,11 @@ var GlyphRenderer = class extends Disposable {
         this._bindAtlasPageTexture(gl, this._atlas, i);
       }
     }
+    for (let i = pageCount; i < this._atlasTextures.length; i++) {
+      if (this._atlasTextures[i].version !== 0) {
+        this._clearAtlasPageTexture(gl, i);
+      }
+    }
     gl.drawElementsInstanced(gl.TRIANGLE_STRIP, 4, gl.UNSIGNED_BYTE, 0, bufferLength / INDICES_PER_CELL);
   }
   setAtlas(atlas) {
@@ -4701,6 +4728,16 @@ var GlyphRenderer = class extends Disposable {
     for (const glTexture of this._atlasTextures) {
       glTexture.version = -1;
     }
+  }
+  /** Version 0 marks the 1x1 placeholder: page versions start at 1, and -1 asks for an upload. */
+  _clearAtlasPageTexture(gl, i) {
+    gl.activeTexture(gl.TEXTURE0 + i);
+    gl.bindTexture(gl.TEXTURE_2D, this._atlasTextures[i].texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 0, 0, 255]));
+    this._atlasTextures[i].version = 0;
   }
   _bindAtlasPageTexture(gl, atlas, i) {
     gl.activeTexture(gl.TEXTURE0 + i);
@@ -5270,6 +5307,7 @@ var BaseRenderLayer = class extends Disposable {
 var LinkRenderLayer = class extends BaseRenderLayer {
   constructor(container, zIndex, terminal, linkifier2, coreBrowserService, optionsService, themeService) {
     super(terminal, container, "link", zIndex, true, coreBrowserService, optionsService, themeService);
+    this._canvas.style.display = "none";
     this._register(linkifier2.onShowLinkUnderline((e) => this._handleShowLinkUnderline(e)));
     this._register(linkifier2.onHideLinkUnderline((e) => this._handleHideLinkUnderline(e)));
   }
@@ -5292,6 +5330,7 @@ var LinkRenderLayer = class extends BaseRenderLayer {
     }
   }
   _handleShowLinkUnderline(e) {
+    this._canvas.style.display = "";
     if (e.fg === INVERTED_DEFAULT_COLOR) {
       this._ctx.fillStyle = this._themeService.colors.background.css;
     } else if (e.fg !== void 0 && is256Color(e.fg)) {
@@ -5312,6 +5351,7 @@ var LinkRenderLayer = class extends BaseRenderLayer {
   }
   _handleHideLinkUnderline(e) {
     this._clearCurrentLink();
+    this._canvas.style.display = "none";
   }
 };
 

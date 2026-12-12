@@ -42,15 +42,20 @@ for (const gpu of [false, true]) {
       const synchronized = term.modes.synchronizedOutputMode;
       beginZoomPreview(term);
       const snapshot = fingerprint(term.element.querySelector(".terminal-zoom-preview .xterm-screen"));
+      const copies = [...term.element.querySelectorAll<HTMLCanvasElement>(".terminal-zoom-preview canvas")];
       cancelZoomPreview(term);
+      const stillHoldingPixels = copies.filter((copy) => copy.width > 0).length;
       await write("\x1b[?2026l");
       entry.dispose();
-      return { displayed, snapshot, bufferHasPendingFrame, synchronized };
+      return { displayed, snapshot, bufferHasPendingFrame, synchronized, copies: copies.length, stillHoldingPixels };
     }, gpu);
     expect(result.bufferHasPendingFrame).toBe(true);
     expect(result.synchronized).toBe(true);
     expect(result.displayed).toBeTruthy();
     if (gpu) expect(result.displayed!.split(",").some((hash: string) => Number(hash) !== 0)).toBe(true);
     expect(result.snapshot).toEqual(result.displayed);
+    // A dropped canvas holds a buffer as large as the pane until the next garbage collection.
+    expect(result.copies > 0).toBe(gpu);
+    expect(result.stillHoldingPixels).toBe(0);
   });
 }

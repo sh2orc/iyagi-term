@@ -18,7 +18,9 @@ export interface IPooledContext {
 
 const enum Constants {
   /** Enough for the renderers of one screen; a pooled context holds a 1x1 buffer and no resources. */
-  MAX_POOLED = 12
+  MAX_POOLED = 12,
+  /** The old buffer goes from shown to spare to freed, plus one to spare. */
+  FRAMES_TO_PRESENT = 3
 }
 
 const pool: (IPooledContext & { document: Document, preserveDrawingBuffer: boolean })[] = [];
@@ -28,8 +30,11 @@ export function takeContext(document: Document, preserveDrawingBuffer: boolean):
     const entry = pool[i];
     if (entry.gl.isContextLost()) {
       pool.splice(i, 1);
+      entry.canvas.remove();
     } else if (entry.document === document && entry.preserveDrawingBuffer === preserveDrawingBuffer) {
       pool.splice(i, 1);
+      entry.canvas.remove();
+      entry.canvas.removeAttribute('style');
       return { canvas: entry.canvas, gl: entry.gl };
     }
   }
@@ -52,7 +57,23 @@ export function returnContext(context: IPooledContext, document: Document, prese
   canvas.width = 1;
   canvas.height = 1;
   gl.clearColor(0, 0, 0, 0);
-  gl.clear(gl.COLOR_BUFFER_BIT);
-  canvas.removeAttribute('style');
-  pool.push({ canvas, gl, document, preserveDrawingBuffer });
+  const entry = { canvas, gl, document, preserveDrawingBuffer };
+  pool.push(entry);
+  // WebKit keeps the last presented buffer, as large as the terminal was, until newer frames replace
+  // it, and it presents only canvases that are in the document.
+  canvas.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none';
+  document.body.appendChild(canvas);
+  let frames = 0;
+  const present = (): void => {
+    if (!pool.includes(entry)) {
+      return;
+    }
+    if (frames++ === Constants.FRAMES_TO_PRESENT) {
+      canvas.remove();
+      return;
+    }
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    requestAnimationFrame(present);
+  };
+  present();
 }

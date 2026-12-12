@@ -196,12 +196,8 @@ export class GlyphRenderer extends Disposable {
     for (let i = 0; i < TextureAtlas.maxAtlasPages; i++) {
       const glTexture = new GLTexture(throwIfFalsy(gl.createTexture()));
       this._register(toDisposable(() => gl.deleteTexture(glTexture.texture)));
-      gl.activeTexture(gl.TEXTURE0 + i);
-      gl.bindTexture(gl.TEXTURE_2D, glTexture.texture);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 0, 0, 255]));
       this._atlasTextures[i] = glTexture;
+      this._clearAtlasPageTexture(gl, i);
     }
 
     // Allow drawing of transparent texture
@@ -385,6 +381,13 @@ export class GlyphRenderer extends Disposable {
         this._bindAtlasPageTexture(gl, this._atlas, i);
       }
     }
+    // Pages that were evicted, merged or belong to a previous atlas leave their copy here, up to
+    // 64MB each. Give it back now, not when a new page happens to take the same index.
+    for (let i = pageCount; i < this._atlasTextures.length; i++) {
+      if (this._atlasTextures[i].version !== 0) {
+        this._clearAtlasPageTexture(gl, i);
+      }
+    }
 
     // Draw the viewport
     gl.drawElementsInstanced(gl.TRIANGLE_STRIP, 4, gl.UNSIGNED_BYTE, 0, bufferLength / INDICES_PER_CELL);
@@ -406,6 +409,19 @@ export class GlyphRenderer extends Disposable {
     for (const glTexture of this._atlasTextures) {
       glTexture.version = -1;
     }
+  }
+
+  /** Version 0 marks the 1x1 placeholder: page versions start at 1, and -1 asks for an upload. */
+  private _clearAtlasPageTexture(gl: IWebGL2RenderingContext, i: number): void {
+    gl.activeTexture(gl.TEXTURE0 + i);
+    gl.bindTexture(gl.TEXTURE_2D, this._atlasTextures[i].texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    // No mipmaps. Without this WebKit on macOS 26 allocates the whole chain anyway, and its smaller
+    // levels keep the old storage alive when a page of another size is uploaded to this texture.
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 0, 0, 255]));
+    this._atlasTextures[i].version = 0;
   }
 
   private _bindAtlasPageTexture(gl: IWebGL2RenderingContext, atlas: ITextureAtlas, i: number): void {

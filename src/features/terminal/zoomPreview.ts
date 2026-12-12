@@ -589,7 +589,8 @@ class ZoomPreview {
     Object.assign(this.screen.style, {
       position: "absolute", left: "0", top: "0", bottom: "auto", transform: "none",
     });
-    this.overlay.replaceChildren(this.screen);
+    this.clearOverlay();
+    this.overlay.appendChild(this.screen);
     const scrollbar = terminal.element!.querySelector<HTMLElement>(".xterm-scrollable-element > .scrollbar.vertical");
     if (scrollbar) {
       const copy = snapshotScrollbar(scrollbar);
@@ -700,8 +701,17 @@ class ZoomPreview {
     this.overlay.remove();
     // While observing a possible delayed clear, retain only the lightweight
     // handlers. A new clear/zoom captures the current screen again.
-    this.overlay.replaceChildren();
+    this.clearOverlay();
     this.screen = undefined;
+  }
+
+  /**
+   * A dropped canvas keeps its pixels until the next garbage collection, which an idle app may not
+   * reach for hours. Every resize copies each pane, so empty the copies now.
+   */
+  private clearOverlay(): void {
+    for (const canvas of this.overlay.querySelectorAll("canvas")) canvas.width = canvas.height = 0;
+    this.overlay.replaceChildren();
   }
 
   private keepAlive(): void {
@@ -791,7 +801,8 @@ function snapshotElement(source: HTMLElement): HTMLElement {
     for (const property of properties) clone.style.setProperty(property, style.getPropertyValue(property));
     clone.style.transition = "none";
     clone.style.animation = "none";
-    if (original instanceof HTMLCanvasElement && clone instanceof HTMLCanvasElement) {
+    // A hidden layer (link underline without a link) has nothing to copy.
+    if (original instanceof HTMLCanvasElement && clone instanceof HTMLCanvasElement && style.display !== "none") {
       const context = clone.getContext("2d");
       if (!context) throw new Error("snapshot canvas unavailable");
       context.drawImage(original, 0, 0);

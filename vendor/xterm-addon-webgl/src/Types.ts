@@ -26,6 +26,7 @@ export interface ICursorRenderModel {
 }
 
 export interface IWebGL2RenderingContext extends WebGLRenderingContext {
+  readonly TEXTURE_MAX_LEVEL: number;
   vertexAttribDivisor(index: number, divisor: number): void;
   createVertexArray(): IWebGLVertexArrayObject;
   bindVertexArray(vao: IWebGLVertexArrayObject | null): void;

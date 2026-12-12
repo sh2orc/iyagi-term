@@ -48,9 +48,11 @@ const enum Constants {
    * bound the atlas: 4 pages become one of twice the size up to the hardware limit, so a long
    * session of truecolor output grew pages to 8192 squared (256MB each, copied into the GL textures
    * of every terminal sharing the atlas). This is about three times the visible area of a 5K
-   * display, so glyphs on screen never compete for room.
+   * display, so glyphs on screen never compete for room. Smaller windows get a smaller limit.
    */
-  MAX_ATLAS_PIXELS = 33554432
+  MAX_ATLAS_PIXELS = 33554432,
+  /** The limit never goes below 16 pages of the initial size (16MB as RGBA). */
+  MIN_ATLAS_PIXELS = 4194304
 }
 
 interface ICharAtlasActiveRow {
@@ -184,6 +186,16 @@ export class TextureAtlas implements ITextureAtlas {
     this._createNewPage();
   }
 
+  /**
+   * One and a half times the window in device pixels: every cell on screen can hold a glyph of
+   * its own and still fit. The rest is history, and each terminal keeps a GPU copy of all of it.
+   */
+  private _maxPixels(): number {
+    const view = this._document.defaultView;
+    const visible = view ? view.innerWidth * view.innerHeight * this._config.devicePixelRatio ** 2 : Infinity;
+    return Math.min(Constants.MAX_ATLAS_PIXELS, Math.max(Constants.MIN_ATLAS_PIXELS, visible * 1.5));
+  }
+
   private _createNewPage(): AtlasPage {
     if (this._pages.length > 0) {
       let pixels = this._textureSize * this._textureSize;
@@ -193,7 +205,7 @@ export class TextureAtlas implements ITextureAtlas {
           pixels += page.canvas.width * page.canvas.height;
         }
       }
-      if (pixels > Constants.MAX_ATLAS_PIXELS) {
+      if (pixels > this._maxPixels()) {
         this._evictAllPages();
       }
     }

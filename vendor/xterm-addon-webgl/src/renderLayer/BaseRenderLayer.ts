@@ -14,7 +14,7 @@ import { throwIfFalsy } from 'browser/renderer/shared/RendererUtils';
 import { TEXT_BASELINE } from '../Constants';
 
 export abstract class BaseRenderLayer extends Disposable implements IRenderLayer {
-  private _canvas: HTMLCanvasElement;
+  protected _canvas: HTMLCanvasElement;
   protected _ctx!: CanvasRenderingContext2D;
   private _deviceCharWidth: number = 0;
   private _deviceCharHeight: number = 0;

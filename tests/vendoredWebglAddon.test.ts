@@ -51,6 +51,9 @@ describe("vendored WebGL addon (vendor/xterm-addon-webgl)", () => {
     expect(bundle).toContain("takeContext(");
     expect(bundle).toContain("returnContext(");
     expect(bundle).toContain("33554432 /* MAX_ATLAS_PIXELS */");
+    expect(bundle).toContain("if (pixels > this._maxPixels())");
+    expect(bundle).toContain("this._clearAtlasPageTexture(gl, i);");
+    expect(bundle).toContain("gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 0);");
     // cols × rows 곱이 같은 크기 변경에서도 행 수를 따로 본다.
     expect(bundle).toContain("if (rows !== this.lineLengths.length)");
   });

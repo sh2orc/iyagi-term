@@ -1,0 +1,133 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { describe, expect, it, vi } from "vitest";
+import { MockDaemonClient } from "../daemon/mockClient";
+import type { HostClientManager, HostDescriptor } from "../bridge/hostClients";
+import { currentPlatform } from "../terminal/shortcuts";
+import { MobileApp } from "./MobileApp";
+import { useSummaryStore } from "../summary/summaryStore";
+import { t } from "../../i18n";
+
+vi.mock("../terminal/shortcuts", async (original) => ({
+  ...await original<typeof import("../terminal/shortcuts")>(),
+  currentPlatform: vi.fn(() => "linux"),
+}));
+
+describe("mobile host list", () => {
+  it.each(["linux", "android"] as const)("shows local host on %s only when available", async (platform) => {
+    vi.mocked(currentPlatform).mockReturnValue(platform);
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const hosts: HostDescriptor[] = [];
+    const manager = {
+      local, ready: Promise.resolve(), hosts: () => hosts,
+      hostIds: () => ["local"], get: () => local,
+      refresh: async () => undefined,
+      subscribe: () => () => undefined, subscribeEvents: () => () => undefined,
+    } as unknown as HostClientManager;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<MobileApp manager={manager} />); });
+      expect(container.querySelectorAll(".mobile-host-card")).toHaveLength(platform === "android" ? 0 : 1);
+    } finally {
+      await act(async () => root.unmount());
+      local.dispose();
+      container.remove();
+    }
+  });
+
+  it("shows a remote host's session summary on the mobile home screen", async () => {
+    vi.mocked(currentPlatform).mockReturnValue("android");
+    useSummaryStore.setState({ records: {} });
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const remote = {
+      systemSnapshot: async () => ({ workloads: [{ workload_id: "work", session_id: "session", title: "remote shell", state: "RUNNING", agent: null }] }),
+      summaryList: async () => ({ items: [{ session_id: "session", enabled: true, status: "working", summary: "Remote progress", needs_attention: false, source_seq: "4", updated_at_ms: 10, stale: false }] }),
+    };
+    const hosts: HostDescriptor[] = [{ host_id: "remote", name: "EC2", direct_addr: "100.64.0.1:47391", color: "#5b8def", control_alive: true, data_alive: true }];
+    const manager = {
+      local, ready: Promise.resolve(), hosts: () => hosts, hostIds: () => ["local", "remote"],
+      get: (id: string) => id === "remote" ? remote : local,
+      subscribe: () => () => undefined, subscribeEvents: () => () => undefined,
+    } as unknown as HostClientManager;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<MobileApp manager={manager} />); });
+      expect(container.querySelector(".mobile-host-card")?.textContent).toContain("Remote progress");
+    } finally {
+      await act(async () => root.unmount());
+      local.dispose();
+      useSummaryStore.setState({ records: {} });
+      container.remove();
+    }
+  });
+
+  it("shows why a remote summary was skipped, even before the first summary", async () => {
+    vi.mocked(currentPlatform).mockReturnValue("android");
+    useSummaryStore.setState({ records: {} });
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const skipped = { enabled: true, status: "error", summary: "", needs_attention: false, source_seq: "0", updated_at_ms: 0, stale: false };
+    const remote = {
+      systemSnapshot: async () => ({ workloads: [
+        { workload_id: "work-a", session_id: "limited", title: "limited shell", state: "RUNNING", agent: null },
+        { workload_id: "work-b", session_id: "failed", title: "failed shell", state: "RUNNING", agent: null },
+      ] }),
+      summaryList: async () => ({ items: [
+        { ...skipped, session_id: "limited", error: "hourly summary call limit reached" },
+        { ...skipped, session_id: "failed", error: "provider refused the request" },
+      ] }),
+    };
+    const hosts: HostDescriptor[] = [{ host_id: "remote", name: "EC2", direct_addr: "100.64.0.1:47391", color: "#5b8def", control_alive: true, data_alive: true }];
+    const manager = {
+      local, ready: Promise.resolve(), hosts: () => hosts, hostIds: () => ["local", "remote"],
+      get: (id: string) => id === "remote" ? remote : local,
+      subscribe: () => () => undefined, subscribeEvents: () => () => undefined,
+    } as unknown as HostClientManager;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<MobileApp manager={manager} />); });
+      const card = container.querySelector(".mobile-host-card")?.textContent ?? "";
+      expect(card).toContain(t("summary.errorLimit"));
+      expect(card).not.toContain("hourly summary call limit reached");
+      expect(card).toContain("provider refused the request");
+    } finally {
+      await act(async () => root.unmount());
+      local.dispose();
+      useSummaryStore.setState({ records: {} });
+      container.remove();
+    }
+  });
+
+  it("reconnects remote hosts without trying a nonexistent Android local daemon", async () => {
+    vi.mocked(currentPlatform).mockReturnValue("android");
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const localReconnect = vi.fn(async () => undefined);
+    const remoteReconnect = vi.fn(async () => undefined);
+    Object.assign(local, { reconnectTransport: localReconnect });
+    const remote = { systemSnapshot: async () => ({ workloads: [] }), reconnectTransport: remoteReconnect };
+    const hosts: HostDescriptor[] = [{ host_id: "remote", name: "Remote", direct_addr: "100.64.0.1:47391", color: "#5b8def", control_alive: true, data_alive: true }];
+    const manager = {
+      local, ready: Promise.resolve(), hosts: () => hosts, hostIds: () => ["local", "remote"],
+      get: (id: string) => id === "remote" ? remote : local,
+      subscribe: () => () => undefined, subscribeEvents: () => () => undefined,
+    } as unknown as HostClientManager;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<MobileApp manager={manager} />); });
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(remoteReconnect).toHaveBeenCalledTimes(1);
+      expect(localReconnect).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+      local.dispose();
+      container.remove();
+    }
+  });
+});

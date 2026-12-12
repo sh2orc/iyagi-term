@@ -1,37 +1,66 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
-import type { DaemonClient } from "../daemon/client";
-import { SessionPipeline } from "../terminal/pipeline";
+import { RpcClientError, type DaemonClient } from "../daemon/client";
+import { hostErrorText, isConnectionErrorText } from "../hosts/hostErrors";
+import { classifyInputRejection } from "../terminal/inputHealth";
+import { SessionPipeline, type PipelineMode, type PipelineSnapshot } from "../terminal/pipeline";
 import type { TerminalRegistry } from "../terminal/registry";
 import { serializeTerminalState } from "../terminal/xtermSetup";
-import { auxiliaryInput, mobileSubmission, type MobileAuxKey } from "./mobileInput";
+import { panePhaseText } from "../monitor/statusStrings";
+import { auxiliaryInput, BRIEF_ABSENCE_MS, mobileSubmission, onForeground, type MobileAuxKey } from "./mobileInput";
 import { showMobileForegroundNotification } from "./notifications";
+import { draftStorageMessage, useDraftStore } from "../summary/draftStore";
+import { scopedSessionKey } from "../bridge/hostKeys";
+import { refreshSummary, summaryFor, summarySendGuard, useSummaryStore } from "../summary/summaryStore";
+import { submitReviewedDraft } from "../summary/draftSubmission";
 import "./mobile.css";
 
-export function MobileTerminal({ client, hostName, title, sessionId, writer, initialDraft, registry, onClose }: {
+/** Same as the desktop's transport check. */
+const CONNECTION_CHECK_MS = 2000;
+const RECONNECT_MAX_DELAY_MS = 15_000;
+
+export function MobileTerminal({ client, hostId = "local", hostName, title, sessionId, writer, registry, onClose }: {
   client: DaemonClient;
+  hostId?: string;
   hostName: string;
   title: string;
   sessionId: string;
   writer: boolean;
-  initialDraft?: string;
   registry: TerminalRegistry;
   onClose(): void;
 }): JSX.Element {
   const { t } = useI18n();
   const [viewId] = useState(() => crypto.randomUUID());
-  const [phase, setPhase] = useState("replaying");
+  const [phase, setPhase] = useState<PipelineMode | "replaying">("replaying");
+  // What went wrong with the last action, until the next one.
   const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useState(initialDraft ?? "");
+  // Set while this view is cut off from the host, with the last failure if any.
+  const [offline, setOffline] = useState<{ reason: string | null } | null>(null);
+  // Only the draft store: a sent draft must not reappear (without its origin) in the box.
+  const draft = useDraftStore((state) => state.drafts[scopedSessionKey(hostId, sessionId)]) ?? "";
+  const origin = useDraftStore((state) => state.origins[scopedSessionKey(hostId, sessionId)]);
+  const draftStorage = useDraftStore((state) => state.storage);
+  const draftLost = useDraftStore((state) => state.lost);
+  const summary = useSummaryStore((state) => state.records[scopedSessionKey(hostId, sessionId)]);
   const [inputMode, setInputMode] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
   const [ctrl, setCtrl] = useState(false);
   const [alt, setAlt] = useState(false);
   const [ownerViewId, setOwnerViewId] = useState<string | null | undefined>(writer ? viewId : undefined);
   const [ownerLabel, setOwnerLabel] = useState<string | null>(null);
+  const [readOnly, setReadOnly] = useState(!writer);
   const pipelineRef = useRef<SessionPipeline | null>(null);
+  const submittingRef = useRef(false);
   const accessRef = useRef<"writer" | "reader">(writer ? "writer" : "reader");
+  const takingControl = useRef(false);
+  const reconnecting = useRef(false);
+  // This view is, or may be, no longer attached on the host: attach it again.
+  const lost = useRef(false);
+  const ownerVersion = useRef(0);
+  const currentOwner = useRef<string | null | undefined>(writer ? viewId : undefined);
   const hostRef = useRef<HTMLDivElement>(null);
-  const canWrite = ownerViewId === viewId;
+  const canWrite = ownerViewId === viewId && !readOnly;
+  const canUseAuxiliaryKeys = canWrite && phase !== "exited";
 
   useEffect(() => {
     const options = registry.get(viewId)?.terminal.options as { disableStdin?: boolean } | undefined;
@@ -50,6 +79,42 @@ export function MobileTerminal({ client, hostName, title, sessionId, writer, ini
     const entry = registry.acquire(viewId);
     let active = true;
     let ownerEvents = 0;
+    lost.current = false;
+    reconnecting.current = false;
+    // The connection may be dead although it looks alive: redial before use.
+    let suspect = false;
+    // This view had the input when it was cut off, and no other view took it since.
+    let resumeControl = false;
+    let generation: number | null = null;
+    let failures = 0;
+    let retryAt = 0;
+    const resume = () => {
+      if (!active || !resumeControl || lost.current || reconnecting.current || pipeline.isAttachPending
+        || pipeline.currentMode !== "live") return;
+      resumeControl = false;
+      // An older host still names this view as the owner after it came back as a reader.
+      if (!currentOwner.current || currentOwner.current === viewId) void takeControl(true);
+    };
+    const reattach = () => {
+      lost.current = true;
+      void check();
+    };
+    const retryLater = (cause: unknown) => {
+      if (!active) return;
+      lost.current = true;
+      failures += 1;
+      retryAt = performance.now() + Math.min(RECONNECT_MAX_DELAY_MS, 1000 * 2 ** (failures - 1));
+      setOffline({ reason: hostErrorText(cause) });
+    };
+    const attachFailed = (cause: unknown) => {
+      if (!(cause instanceof RpcClientError) || cause.retryable) return retryLater(cause);
+      // The host answered and refused: trying again would not change that.
+      if (!active) return;
+      lost.current = false;
+      resumeControl = false;
+      setOffline(null);
+      setError(hostErrorText(cause));
+    };
     const pipeline = new SessionPipeline({
       client,
       sessionId,
@@ -57,37 +122,54 @@ export function MobileTerminal({ client, hostName, title, sessionId, writer, ini
       terminal: entry.terminal,
       outputCoalesceMs: 16,
     }, {
-      onModeChange: (mode) => { if (active) setPhase(mode); },
+      onModeChange: (mode) => {
+        if (!active) return;
+        setPhase(mode);
+        if (mode === "live") resume();
+      },
       onExit: () => {
         if (!active) return;
         setPhase("exited");
         void showMobileForegroundNotification(title, t("mobile.exitedBody"));
       },
-      onInputError: (cause) => { if (active) setError(cause.message); },
-      onReplayStalled: () => {
-        if (!active || pipeline.isAttachPending) return;
-        void pipeline.attach(true, null, {
-          access: accessRef.current,
-          requireCurrentOwner: accessRef.current === "writer",
-        }).catch((cause) => setError(String(cause)));
+      onInputError: (cause) => {
+        if (!active) return;
+        const detached = classifyInputRejection(cause) === "detached";
+        if (detached) reattach();
+        setError(detached ? t("terminal.input.discardedOnReconnect") : hostErrorText(cause));
       },
+      onInputDelivered: () => { if (active) setError(null); },
+      onInputOwnershipLost: () => {
+        if (active) setError(t(reconnecting.current ? "terminal.input.discardedOnReconnect" : "terminal.input.ownershipLost"));
+      },
+      onReplayStalled: reattach,
     });
     pipelineRef.current = pipeline;
+    pipeline.setReadOnly(accessRef.current === "reader", false);
     registry.setFitHandler(viewId, (dimensions) => pipeline.requestResize(dimensions.cols, dimensions.rows));
     entry.refit();
-    const attach = () => {
+    const attach = (reset = false, snapshot: PipelineSnapshot | null = null) => {
       const before = ownerEvents;
-      return pipeline.attach(false, null, { access: accessRef.current })
+      return pipeline.attach(reset, snapshot, { access: accessRef.current })
       .then((result) => {
         if (!active) return;
         if (before === ownerEvents && result.owner_view_id !== undefined) {
+          currentOwner.current = result.owner_view_id;
           setOwnerViewId(result.owner_view_id);
           setOwnerLabel(result.owner_label ?? null);
-          accessRef.current = result.owner_view_id === viewId ? "writer" : "reader";
+          const observing = accessRef.current === "reader" || result.owner_view_id !== viewId;
+          if (observing) accessRef.current = "reader";
+          pipeline.setReadOnly(observing, false);
+          setReadOnly(observing);
         }
         entry.refit();
+        lost.current = false;
+        failures = 0;
+        setOffline(null);
+        // Lost input still needs the person; a connection error is settled now.
+        setError((current) => isConnectionErrorText(current) ? null : current);
       })
-      .catch((cause) => { if (active) setError(cause instanceof Error ? cause.message : String(cause)); });
+      .catch(attachFailed);
     };
     const subscription = client.events.subscribe((event) => {
       if (event.kind === "session.output" && event.payload.session_id === sessionId) pipeline.handleOutput(event.payload);
@@ -95,46 +177,81 @@ export function MobileTerminal({ client, hostName, title, sessionId, writer, ini
       if (event.kind === "session.exited" && event.payload.session_id === sessionId) pipeline.handleExit(event.payload);
       if (event.kind === "session.owner_changed" && event.payload.session_id === sessionId) {
         ownerEvents += 1;
-        accessRef.current = event.payload.owner_view_id === viewId ? "writer" : "reader";
+        ownerVersion.current += 1;
+        currentOwner.current = event.payload.owner_view_id;
+        if (event.payload.owner_view_id && event.payload.owner_view_id !== viewId) resumeControl = false;
+        const observing = event.payload.owner_view_id !== viewId || accessRef.current === "reader" || takingControl.current;
+        if (event.payload.owner_view_id !== viewId) accessRef.current = "reader";
+        pipeline.setReadOnly(observing, false);
+        setReadOnly(observing);
         setOwnerViewId(event.payload.owner_view_id);
         setOwnerLabel(event.payload.new_owner_label ?? null);
       }
       if (event.kind === "session.replay_required" && event.payload.session_id === sessionId && event.payload.view_id === viewId) {
-        void pipeline.attach(true, null, {
-          access: accessRef.current,
-          requireCurrentOwner: accessRef.current === "writer",
-        }).catch(() => undefined);
+        pipeline.whenReplayRequired(event.payload.epoch, reattach);
       }
     });
-    void attach();
-    const onVisibility = async () => {
-      if (document.hidden || !active) return;
+    const recover = async (redial: boolean) => {
+      lost.current = true;
+      setOffline((current) => current ?? { reason: null });
+      // Another device may take the input meanwhile: come back as a reader.
+      if (accessRef.current === "writer") resumeControl = true;
+      accessRef.current = "reader";
+      ownerVersion.current += 1;
+      pipeline.setReadOnly(true, false);
+      setReadOnly(true);
+      currentOwner.current = undefined;
+      setOwnerViewId(undefined);
+      setOwnerLabel(null);
       try {
-        if (pipeline.isAttachPending) await pipeline.attach().catch(() => undefined);
-        if (!active || document.hidden) return;
-        // Ownership can change while this client is disconnected. Rejoin as a
-        // reader and let the user explicitly take control again.
-        accessRef.current = "reader";
-        setOwnerViewId(undefined);
-        setOwnerLabel(null);
-        await client.reconnectTransport?.();
-        const seq = pipeline.snapshotSeq;
-        const serialized = seq === null ? null : serializeTerminalState(entry.terminal);
-        const snapshot = seq !== null && serialized ? { seq, ...serialized, clearMark: pipeline.clearMark } : null;
-        const before = ownerEvents;
-        const result = await pipeline.attach(true, snapshot, { access: accessRef.current });
-        if (active && before === ownerEvents && result.owner_view_id !== undefined) {
-          setOwnerViewId(result.owner_view_id);
-          setOwnerLabel(result.owner_label ?? null);
+        if (redial) await client.reconnectTransport?.();
+        suspect = false;
+        // Read before attaching: a connection replaced later must be noticed.
+        generation = (await client.transportStatus?.())?.generation ?? null;
+      } catch (cause) {
+        return retryLater(cause);
+      }
+      const seq = pipeline.snapshotSeq;
+      const serialized = seq === null ? null : serializeTerminalState(entry.terminal);
+      await attach(true, seq !== null && serialized ? { seq, ...serialized, clearMark: pipeline.clearMark } : null);
+    };
+    // Nothing tells a view that its connection is gone, so ask while the app is
+    // in front. Any other call of this client can also replace the connection.
+    let checking = false;
+    const check = async () => {
+      if (!active || checking || document.hidden || pipeline.isAttachPending
+        || pipeline.currentMode === "exited" || performance.now() < retryAt) return;
+      checking = true;
+      try {
+        const status = await client.transportStatus?.();
+        if (!active || takingControl.current || pipeline.isAttachPending) return;
+        const dead = suspect || (!!status && !(status.controlAlive && status.dataAlive));
+        const replaced = !!status && generation !== null && status.generation !== generation;
+        if (dead || replaced || lost.current) {
+          reconnecting.current = true;
+          await recover(dead);
+        } else if (status) {
+          generation = status.generation;
         }
       } catch (cause) {
-        if (active) setError(cause instanceof Error ? cause.message : String(cause));
+        retryLater(cause);
+      } finally {
+        checking = false;
+        if (active) reconnecting.current = false;
       }
+      resume();
     };
-    document.addEventListener("visibilitychange", onVisibility);
+    void attach().then(check);
+    const timer = setInterval(() => void check(), CONNECTION_CHECK_MS);
+    const stopForeground = onForeground((awayMs) => {
+      if (awayMs > BRIEF_ABSENCE_MS) suspect = true;
+      retryAt = 0;
+      void check();
+    });
     return () => {
       active = false;
-      document.removeEventListener("visibilitychange", onVisibility);
+      clearInterval(timer);
+      stopForeground();
       subscription.dispose();
       pipeline.dispose();
       pipelineRef.current = null;
@@ -145,46 +262,58 @@ export function MobileTerminal({ client, hostName, title, sessionId, writer, ini
     };
   }, [client, sessionId, viewId, registry, title, t]);
 
-  const takeControl = async () => {
+  const takeControl = async (resuming = false) => {
+    const pipeline = pipelineRef.current;
+    if (!pipeline || takingControl.current || reconnecting.current || pipeline.isAttachPending) return;
+    takingControl.current = true;
+    if (!resuming) setError(null);
+    const before = ownerVersion.current;
     try {
-      const result = await client.sessionTakeControl({
-        session_id: sessionId,
-        view_id: viewId,
-        expected_owner: ownerViewId ?? null,
-      });
-      accessRef.current = "writer";
+      const owner = currentOwner.current === viewId ? viewId : (await client.sessionTakeControl({
+        session_id: sessionId, view_id: viewId, expected_owner: currentOwner.current ?? null,
+      })).owner_view_id;
       // take_control rotates the daemon's epoch; obtain a matching replay
       // epoch before allowing input on this view.
-      const pipeline = pipelineRef.current;
-      if (!pipeline) return;
       const entry = registry.get(viewId);
       const seq = pipeline.snapshotSeq;
       const serialized = seq === null || !entry ? null : serializeTerminalState(entry.terminal);
       const snapshot = seq !== null && serialized ? { seq, ...serialized, clearMark: pipeline.clearMark } : null;
-      await pipeline.attach(true, snapshot, { access: "writer", requireCurrentOwner: true });
-      setOwnerViewId(result.owner_view_id);
+      const attached = await pipeline.attach(true, snapshot, { access: "writer", requireCurrentOwner: true });
+      if (pipelineRef.current !== pipeline || (attached.owner_view_id != null && attached.owner_view_id !== viewId)
+        || (ownerVersion.current !== before && currentOwner.current !== viewId)) throw new Error(t("terminal.session.attachFailed"));
+      accessRef.current = "writer";
+      currentOwner.current = owner;
+      pipeline.setReadOnly(false, false);
+      setReadOnly(false);
+      setOwnerViewId(owner);
       setOwnerLabel(null);
-      registry.get(viewId)?.terminal.focus?.();
+      if (!resuming) registry.get(viewId)?.terminal.focus?.();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      // The host may have changed this view's epoch or owner before it failed.
+      lost.current = true;
+      // Nobody asked for a resume: when it fails, the button is there again.
+      if (!resuming) setError(hostErrorText(cause));
+    } finally {
+      takingControl.current = false;
     }
   };
 
-  const send = async (text: string): Promise<boolean> => {
+  const send = async (text: string, waitForAcceptance = false, beforeEnqueue?: () => boolean): Promise<boolean> => {
     const pipeline = pipelineRef.current;
     if (!pipeline || !canWrite || phase === "exited") return false;
     try {
-      const accepted = await pipeline.sendLargeInput(text);
+      const accepted = await pipeline.sendLargeInput(text, { waitForAcceptance, beforeEnqueue });
       if (!accepted && pipeline.sessionEnded) setError(t("mobile.exitedBody"));
       return accepted;
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(hostErrorText(cause));
       return false;
     }
   };
 
   const aux = (key: MobileAuxKey) => {
-    void send(auxiliaryInput(key, ctrl, alt));
+    const applicationCursor = registry.get(viewId)?.terminal.modes?.applicationCursorKeysMode ?? false;
+    void send(auxiliaryInput(key, ctrl, alt, applicationCursor));
     setCtrl(false);
     setAlt(false);
   };
@@ -193,12 +322,16 @@ export function MobileTerminal({ client, hostName, title, sessionId, writer, ini
     <section className="mobile-terminal" aria-label={`${hostName}: ${title}`}>
       <header className="mobile-terminal-header">
         <button type="button" aria-label={t("mobile.back")} onClick={onClose}>‹</button>
-        <div><strong>{title}</strong><small>{hostName} · {phase}</small></div>
+        <div><strong>{title}</strong><small>{hostName} · {panePhaseText(offline && phase !== "exited" ? "detached" : phase === "replay" ? "replaying" : phase)}</small></div>
         <button type="button" onClick={() => setInputMode((value) => !value)}>{inputMode ? t("mobile.directInput") : t("mobile.inputMode")}</button>
       </header>
-      {!canWrite && phase !== "exited" ? (
+      {offline && phase !== "exited" ? (
         <div className="mobile-owner" role="status">
-          <span>{t("hosts.owner", { name: ownerLabel ?? hostName })}</span>
+          <span>{t("mobile.reconnecting")}{offline.reason ? ` ${offline.reason}` : ""}</span>
+        </div>
+      ) : !canWrite && phase !== "exited" ? (
+        <div className="mobile-owner" role="status">
+          <span>{ownerViewId && ownerViewId !== viewId ? t("hosts.owner", { name: ownerLabel ?? ownerViewId }) : t("hosts.noOwner")}</span>
           <button type="button" onClick={() => void takeControl()}>{t("hosts.takeControl")}</button>
         </div>
       ) : null}
@@ -206,11 +339,13 @@ export function MobileTerminal({ client, hostName, title, sessionId, writer, ini
       <div className="mobile-terminal-view" ref={hostRef} onClick={() => {
         if (!inputMode) registry.get(viewId)?.terminal.focus?.();
       }} />
-      <div className="mobile-aux" aria-label={t("mobile.auxiliaryKeys")}>
-        <button type="button" aria-pressed={ctrl} onClick={() => setCtrl((value) => !value)}>Ctrl</button>
-        <button type="button" aria-pressed={alt} onClick={() => setAlt((value) => !value)}>Alt</button>
+      <div className="mobile-aux" role="group" aria-label={t("mobile.auxiliaryKeys")}>
+        <button type="button" disabled={!canUseAuxiliaryKeys} aria-pressed={ctrl} onClick={() => setCtrl((value) => !value)}>Ctrl</button>
+        <button type="button" disabled={!canUseAuxiliaryKeys} aria-pressed={alt} onClick={() => setAlt((value) => !value)}>Alt</button>
         {(["esc", "tab", "up", "down", "left", "right", "pipe", "tilde", "slash"] as const).map((key) => (
-          <button type="button" key={key} disabled={!canWrite} onClick={() => aux(key)}>
+          <button type="button" key={key} disabled={!canUseAuxiliaryKeys} onClick={() => aux(key)}
+            aria-label={key === "up" ? t("mobile.keyUp") : key === "down" ? t("mobile.keyDown")
+              : key === "left" ? t("mobile.keyLeft") : key === "right" ? t("mobile.keyRight") : undefined}>
             {{ esc: "Esc", tab: "Tab", up: "↑", down: "↓", left: "←", right: "→", pipe: "|", tilde: "~", slash: "/" }[key]}
           </button>
         ))}
@@ -218,21 +353,47 @@ export function MobileTerminal({ client, hostName, title, sessionId, writer, ini
       {inputMode ? (
         <form className="mobile-input" onSubmit={(event) => {
           event.preventDefault();
+          if (submittingRef.current) return;
+          submittingRef.current = true;
+          setSubmitting(true);
+          setError(null);
           const value = draft;
-          void send(mobileSubmission(value)).then((accepted) => {
-            if (accepted) setDraft((current) => current === value ? "" : current);
-          });
+          void (async () => {
+            try {
+              if (origin) {
+                // An AI draft goes only through the guarded send, never session.input.
+                const before = summaryFor(hostId, sessionId);
+                const latest = await refreshSummary(client, hostId, sessionId);
+                if (latest.stale && !before?.stale) throw new Error(t("summary.stale"));
+                if (!before || latest.updated_at_ms !== before.updated_at_ms || latest.source_seq !== before.source_seq) throw new Error(t("summary.changed"));
+                const pipeline = pipelineRef.current;
+                if (!pipeline || !canWrite || phase === "exited") throw new Error(t("summary.sendNotReady"));
+                await submitReviewedDraft(pipeline, value, origin.sourceSeq, summarySendGuard(hostId, sessionId));
+                useDraftStore.getState().clearIfUnchanged(hostId, sessionId, value);
+              } else if (await send(mobileSubmission(value), true)) {
+                useDraftStore.getState().clearIfUnchanged(hostId, sessionId, value);
+              }
+            } catch (cause) {
+              setError(hostErrorText(cause));
+            } finally {
+              submittingRef.current = false;
+              setSubmitting(false);
+            }
+          })();
         }}>
+          {summary && origin && draft && (summary.stale || summary.source_seq !== origin.sourceSeq || summary.updated_at_ms !== origin.updatedAtMs)
+            ? <span role="status">{t("summary.stale")}</span> : null}
+          {draft ? <small role="status">{t(draftStorageMessage({ storage: draftStorage, lost: draftLost }))}</small> : null}
           <textarea
             aria-label={t("mobile.inputLabel")}
             value={draft}
-            onChange={(event) => setDraft(event.target.value)}
+            onChange={(event) => useDraftStore.getState().set(hostId, sessionId, event.target.value)}
             rows={2}
             enterKeyHint="send"
-            disabled={!canWrite}
+            disabled={!canWrite || draftStorage === "loading"}
             autoFocus
           />
-          <button type="submit" className="primary" disabled={!canWrite || phase === "exited"}>{t("mobile.send")}</button>
+          <button type="submit" className="primary" disabled={submitting || !canWrite || phase === "exited" || draftStorage === "loading"}>{t("mobile.send")}</button>
         </form>
       ) : null}
     </section>

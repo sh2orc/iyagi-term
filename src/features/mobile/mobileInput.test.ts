@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { auxiliaryInput, isMobileLayout, mobileSubmission, shouldReconnectAfterVisibility } from "./mobileInput";
+import { auxiliaryInput, isMobileLayout, mobileSubmission } from "./mobileInput";
 import { detectPlatform } from "../terminal/shortcuts";
 
 describe("mobile terminal input", () => {
@@ -23,6 +23,18 @@ describe("mobile terminal input", () => {
     expect(auxiliaryInput("up", true, false)).toBe("\x1b[1;5A");
     expect(auxiliaryInput("slash", false, true)).toBe("\x1b/");
   });
+
+  it.each([
+    ["up", "A"], ["down", "B"], ["right", "C"], ["left", "D"],
+  ] as const)("encodes Alt and Ctrl+Alt with the %s arrow", (key, final) => {
+    expect(auxiliaryInput(key, false, true)).toBe(`\x1b[1;3${final}`);
+    expect(auxiliaryInput(key, true, true)).toBe(`\x1b[1;7${final}`);
+    expect(auxiliaryInput(key, true, false)).toBe(`\x1b[1;5${final}`);
+    expect(auxiliaryInput(key, false, false)).toBe(`\x1b[${final}`);
+    expect(auxiliaryInput(key, false, false, true)).toBe(`\x1bO${final}`);
+    expect(auxiliaryInput(key, false, true, true)).toBe(`\x1b[1;3${final}`);
+    expect(auxiliaryInput(key, true, true, true)).toBe(`\x1b[1;7${final}`);
+  });
 });
 
 describe("mobile platform and lifecycle", () => {
@@ -31,10 +43,5 @@ describe("mobile platform and lifecycle", () => {
     expect(isMobileLayout(390, "android")).toBe(true);
     expect(isMobileLayout(600, "linux")).toBe(true);
     expect(isMobileLayout(601, "linux")).toBe(false);
-  });
-
-  it("reconnects only when returning to the foreground", () => {
-    expect(shouldReconnectAfterVisibility(false)).toBe(true);
-    expect(shouldReconnectAfterVisibility(true)).toBe(false);
   });
 });

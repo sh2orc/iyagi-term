@@ -10,7 +10,7 @@ export function mobileSubmission(text: string): string {
   return `${text}\r`;
 }
 
-export function auxiliaryInput(key: MobileAuxKey, ctrl: boolean, alt: boolean): string {
+export function auxiliaryInput(key: MobileAuxKey, ctrl: boolean, alt: boolean, applicationCursor = false): string {
   const plain: Record<MobileAuxKey, string> = {
     esc: "\x1b",
     tab: "\t",
@@ -23,19 +23,61 @@ export function auxiliaryInput(key: MobileAuxKey, ctrl: boolean, alt: boolean): 
     slash: "/",
   };
   let input = plain[key];
+  if (key === "up" || key === "down" || key === "left" || key === "right") {
+    if (ctrl || alt) {
+      // xterm modifier parameter: 1 + Shift(1) + Alt(2) + Ctrl(4).
+      const modifier = 1 + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+      return `\x1b[1;${modifier}${input.slice(-1)}`;
+    }
+    if (applicationCursor) return `\x1bO${input.slice(-1)}`;
+  }
   if (ctrl) {
     if (key === "pipe") input = "\x1c";
     else if (key === "slash") input = "\x1f";
     else if (key === "tilde") input = "\x1e";
-    else if (key.startsWith("up") || key.startsWith("down") || key.startsWith("left") || key.startsWith("right")) {
-      input = `${input.slice(0, -1)}1;5${input.slice(-1)}`;
-    } else if (input.length === 1) {
+    else if (input.length === 1) {
       input = String.fromCharCode(input.toUpperCase().charCodeAt(0) & 0x1f);
     }
   }
   return alt ? `\x1b${input}` : input;
 }
 
-export function shouldReconnectAfterVisibility(hidden: boolean): boolean {
-  return !hidden;
+/** A phone notices a lost host within 15 s of silence (`DEVICE_IDLE_TIMEOUT`),
+ * so after a shorter absence the connection status can be trusted. */
+export const BRIEF_ABSENCE_MS = 10_000;
+
+/** Calls `returned` each time the app comes back to the front, with how long it was away. */
+export function onForeground(returned: (awayMs: number) => void): () => void {
+  let leftAt: number | null = null;
+  const listener = () => {
+    if (document.hidden) {
+      leftAt = Date.now();
+      return;
+    }
+    returned(leftAt === null ? Infinity : Date.now() - leftAt);
+    leftAt = null;
+  };
+  document.addEventListener("visibilitychange", listener);
+  return () => document.removeEventListener("visibilitychange", listener);
+}
+
+/**
+ * Keeps the app inside the part of the page that can be seen. Android's WebView
+ * shrinks and moves only the visual viewport for its keyboard, so 100dvh reaches behind it.
+ */
+export function followVisibleArea(app: HTMLElement): (() => void) | undefined {
+  const viewport = window.visualViewport;
+  if (!viewport) return;
+  const apply = () => {
+    if (viewport.scale !== 1) return; // a pinch zoom, not the keyboard
+    app.style.setProperty("--visible-height", `${viewport.height}px`);
+    app.style.marginTop = `${viewport.offsetTop}px`;
+  };
+  apply();
+  viewport.addEventListener("resize", apply);
+  viewport.addEventListener("scroll", apply);
+  return () => {
+    viewport.removeEventListener("resize", apply);
+    viewport.removeEventListener("scroll", apply);
+  };
 }

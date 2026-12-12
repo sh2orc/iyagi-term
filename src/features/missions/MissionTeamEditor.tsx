@@ -14,7 +14,7 @@
  * - 저장은 mutateWithResync, 오류는 MissionErrorNotice.
  */
 
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { Binding } from "../../generated/Binding";
 import type { Mission } from "../../generated/Mission";
 import type { Role } from "../../generated/Role";
@@ -73,10 +73,13 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   const { t } = useI18n();
   const titleId = useId();
   const [bindings, setBindings] = useState<Binding[] | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [loadError, setLoadError] = useState<MissionUiError | null>(null);
   const [edits, setEdits] = useState<TeamEdits>({});
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<MissionUiError | null>(null);
+  const sectionRef = useRef<HTMLElement>(null);
   const editable = EDITABLE_STATES.includes(mission.state);
   // 허용 역할 + 이미 배정된 역할(정책과 어긋난 기록도 저장에서 잃지 않는다).
   const roles = ROLE_ORDER.filter(
@@ -85,9 +88,12 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
 
   useEffect(() => {
     let alive = true;
+    setBindings(null);
+    setLoadError(null);
     const client = getMissionClient();
     if (!client) {
       setBindings([]);
+      setLoadError(missionError(t, new Error(t("missions.sync.noClient"))));
       return;
     }
     client.bindingList().then(
@@ -97,16 +103,23 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
       (cause) => {
         if (alive) {
           setBindings([]);
-          setError(missionError(t, cause));
+          setLoadError(missionError(t, cause));
         }
       },
     );
     return () => {
       alive = false;
     };
-    // 선택지 목록은 편집기를 열 때 읽는다.
+    // 선택지 목록은 편집기를 열거나 조회를 다시 시도할 때 읽는다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mission.id]);
+  }, [mission.id, loadAttempt]);
+
+  // 메뉴 항목에서 열면 그 항목이 사라져 초점이 문서 맨 앞에 남는다(Esc도 닿지 않았다) — 목록을 읽은 뒤
+  // 첫 칸으로 옮긴다. 사용자가 이미 다른 곳에 둔 초점은 빼앗지 않는다.
+  useEffect(() => {
+    if (bindings === null || (document.activeElement !== null && document.activeElement !== document.body)) return;
+    sectionRef.current?.querySelector<HTMLElement>("select:not(:disabled), button:not(:disabled)")?.focus();
+  }, [bindings]);
 
   // 저장 결과가 스토어에 반영된 역할은 이후의 원격 변경도 그대로 따라간다.
   useEffect(() => {
@@ -119,7 +132,7 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   const pickFor = (role: Role) => edits[role] ? edits[role].value : primaryFor(mission.role_bindings, role);
   const dirty = roles.some((role) => pickFor(role) !== primaryFor(mission.role_bindings, role));
   const missingRequired = roles.filter((role) => requiredTeamRole(mission, role) && !pickFor(role));
-  const disabled = busy || !editable || bindings === null;
+  const disabled = busy || !editable || bindings === null || loadError !== null;
 
   const save = async () => {
     const client = getMissionClient();
@@ -238,13 +251,15 @@ export function MissionTeamEditor(props: MissionTeamEditorProps): JSX.Element {
   };
 
   return (
-    <section className="mission-team-editor" aria-labelledby={titleId} data-testid="mission-team-editor">
+    <section ref={sectionRef} className="mission-team-editor" aria-labelledby={titleId} data-testid="mission-team-editor">
       <h4 id={titleId}>{t("missions.team.title")}</h4>
       <p className="muted">{t("missions.team.applies")}</p>
-      {bindings === null ? <p className="muted">…</p> : roles.map(roleRow)}
-      {bindings !== null && bindings.length === 0 ? (
+      {bindings === null ? <p className="muted">…</p> : loadError === null ? roles.map(roleRow) : null}
+      {bindings !== null && loadError === null && bindings.length === 0 ? (
         <p className="muted" data-testid="team-no-bindings">{t("missions.detail.noModel")}</p>
       ) : null}
+      {loadError ? <MissionErrorNotice error={{ ...loadError, action: "retry" }}
+        onRetry={() => setLoadAttempt((attempt) => attempt + 1)} /> : null}
       {!editable ? <p className="muted" data-testid="team-not-editable">{t("missions.team.notEditable")}</p> : null}
       {missingRequired.length > 0 ? (
         <p className="mission-area-error" role="alert" data-testid="team-missing-required">

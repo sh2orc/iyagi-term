@@ -11,7 +11,7 @@ import { useWorkbenchStore } from "../../store/workbenchStore";
 import { openMissionCreate } from "./entry";
 import { newMissionGoalDraft, openNewMissionFrom } from "./followUp";
 import { resetMissionClientForTests } from "./clientAccess";
-import { fakeMission, installMockClient } from "./testSupport";
+import { fakeMission, fakeRef, installMockClient } from "./testSupport";
 
 beforeEach(() => {
   useI18nStore.setState({ language: "ko" });
@@ -74,7 +74,7 @@ describe("newMissionGoalDraft", () => {
 describe("후속 작업 목표를 읽는 동안 다른 화면을 연 경우", () => {
   function startSlowFollowUp() {
     const client = installMockClient();
-    const source = fakeMission({ state: "completed", repository_path: "/first" });
+    const source = fakeMission({ state: "completed", repository_path: "/first", goal_ref: fakeRef("5") });
     let finish!: (page: ArtifactReadResult) => void;
     const slow = new Promise<ArtifactReadResult>(resolve => { finish = resolve; });
     const read = vi.spyOn(client, "artifactRead").mockReturnValueOnce(slow);
@@ -95,7 +95,7 @@ describe("후속 작업 목표를 읽는 동안 다른 화면을 연 경우", ()
   it("두 작업을 연달아 선택하면 마지막으로 고른 작업의 저장소와 목표를 유지한다", async () => {
     const slow = startSlowFollowUp();
     slow.read.mockResolvedValueOnce({ data_b64: btoa("second"), next_offset: "6", complete: true });
-    const second = fakeMission({ state: "failed", repository_path: "/second" });
+    const second = fakeMission({ state: "failed", repository_path: "/second", goal_ref: fakeRef("6") });
     await openNewMissionFrom(second, "same-goal");
     slow.finish();
     await slow.pending;

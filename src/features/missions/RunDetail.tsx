@@ -233,6 +233,10 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
         ))}
       </div>
       <div className="mission-detail-body">
+        {/* Keep every tab's aria-controls target in the DOM without mounting inactive content. */}
+        {tabs.filter((tab) => tab !== activeTab).map((tab) => (
+          <div key={tab} role="tabpanel" id={`mission-detail-panel-${tab}`} aria-labelledby={`mission-detail-tab-${tab}`} hidden />
+        ))}
         {activeTab === "activity" ? (
           <div role="tabpanel" id="mission-detail-panel-activity" aria-labelledby="mission-detail-tab-activity">
             <ActivityTab key={primaryRun?.id} missionId={mission.id} runId={primaryRun?.id ?? null} />
@@ -326,7 +330,8 @@ function BlockedReason({ task, run }: { task: Task; run: Run | null }): JSX.Elem
 
 function ActivityTab(props: { missionId: string; runId: string | null }): JSX.Element {
   const { t } = useI18n();
-  const [activityText, setActivityText] = useState("");
+  const [activity, setActivity] = useState({ text: "", truncated: false });
+  const activityText = activity.text;
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -362,11 +367,20 @@ function ActivityTab(props: { missionId: string; runId: string | null }): JSX.El
         for (let i = 0; i < 4 && !document.hidden; i++) {
           const page = await client.missionActivity({ mission_id: props.missionId, run_id: runId, after_offset: nextOffset.current, max_bytes: 65536 });
           if (stopped) return;
+          let text = "";
           if (page.body_ref) {
-            const text = await readArtifactText(client, page.body_ref.id, Number(page.body_ref.bytes));
+            text = await readArtifactText(client, page.body_ref.id, Number(page.body_ref.bytes));
             if (stopped) return;
-            setActivityText((previous) => (previous + text).split("\n").slice(-200).join("\n").slice(-262144));
           }
+          let gap = false;
+          try {
+            gap = BigInt(page.next_offset) > BigInt(nextOffset.current) + BigInt(page.body_ref?.bytes ?? "0");
+          } catch { /* Invalid offsets remain the daemon's error to report. */ }
+          if (text || gap) setActivity((previous) => {
+            const lines = (previous.text + text).split("\n");
+            const tail = lines.slice(-200).join("\n");
+            return { text: tail.slice(-262144), truncated: previous.truncated || gap || lines.length > 200 || tail.length > 262144 };
+          });
           const advanced = page.next_offset !== nextOffset.current;
           nextOffset.current = page.next_offset;
           if (page.complete) {
@@ -426,11 +440,15 @@ function ActivityTab(props: { missionId: string; runId: string | null }): JSX.El
       </button>
     </div>
   ) : null;
-  if (!activityText && retryNotice) return retryNotice;
+  const truncatedNotice = activity.truncated ? (
+    <p className="muted" role="note" data-testid="activity-truncated">{t("missions.detail.activityTruncated")}</p>
+  ) : null;
+  if (!activityText && retryNotice) return <>{truncatedNotice}{retryNotice}</>;
   if (!loaded && !activityText) return <p className="muted" data-testid="activity-loading">{t("missions.detail.activityLoading")}</p>;
-  if (!activityText) return <p className="muted" data-testid="activity-empty">{t("missions.detail.activityEmpty")}</p>;
+  if (!activityText) return <>{truncatedNotice}<p className="muted" data-testid="activity-empty">{t("missions.detail.activityEmpty")}</p></>;
   return (
     <div className="mission-activity">
+      {truncatedNotice}
       <pre ref={logRef} className="mission-activity-log" data-testid="activity-log" tabIndex={0} onScroll={onScroll}>
         {activityText}
       </pre>

@@ -187,6 +187,14 @@ export function ResultImport(props: {
   const { status, copy } = useCopy();
   const [terminalNote, setTerminalNote] = useState<string | null>(null);
   const opening = useRef(false);
+  const openGeneration = useRef(0);
+
+  // A delayed clipboard reply must not navigate away from a different result
+  // or reopen a terminal after this view has been closed.
+  useEffect(() => () => {
+    openGeneration.current += 1;
+    opening.current = false;
+  }, [mission.id, mission.repository_path, candidate.id, commands[chosen], controller]);
 
   const rows: Array<{ kind: ImportCommandKind; label: string; help: string | null }> = [
     { kind: "merge", label: t("missions.result.importMerge"), help: t("missions.result.importMergeHelp") },
@@ -198,9 +206,11 @@ export function ResultImport(props: {
     // 클립보드 쓰기를 기다리는 사이 두 번째 클릭이 들어오면 터미널 탭이 둘 열렸다.
     if (opening.current) return;
     opening.current = true;
+    const generation = ++openGeneration.current;
     try {
       // 클립보드 쓰기는 사용자 동작 안에서 먼저 한다(탭 전환 전에).
       const ok = await copyText(commands[chosen]);
+      if (generation !== openGeneration.current) return;
       const message = ok ? t("missions.result.openTerminalCopied") : t("missions.result.copyFailed");
       if (controller) {
         const tabId = controller.newTab();
@@ -211,7 +221,7 @@ export function ResultImport(props: {
         setTerminalNote(message);
       }
     } finally {
-      opening.current = false;
+      if (generation === openGeneration.current) opening.current = false;
     }
   };
 

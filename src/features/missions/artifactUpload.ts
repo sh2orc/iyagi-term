@@ -12,15 +12,10 @@ import type { ArtifactRef } from "../../generated/ArtifactRef";
 import type { DaemonClient } from "../daemon/client";
 import { bytesToBase64 } from "../daemon/base64";
 import { sha256HexAuto } from "../daemon/sha256";
+import { newRequestId } from "./requestId";
 
 /** 목표 최대 256 KiB UTF-8(05 §3) — 나머지 텍스트에도 같은 상한을 적용한다. */
 export const MISSION_TEXT_MAX_BYTES = 256 * 1024;
-
-function newRequestId(): string {
-  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-    ? crypto.randomUUID()
-    : `req-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
 
 export interface UploadTextOptions {
   /** 기존 미션의 메시지는 해당 ID에 귀속한다. 새 목표만 null staging. */
@@ -52,7 +47,10 @@ export async function uploadTextArtifact(
     bytes: String(bytes.byteLength),
     sha256: await sha256HexAuto(bytes),
   });
-  const chunkBytes = Math.max(1, begin.chunk_bytes);
+  const chunkBytes = begin.chunk_bytes;
+  if (bytes.byteLength > 0 && (!Number.isSafeInteger(chunkBytes) || chunkBytes <= 0)) {
+    throw new Error("Invalid artifact upload chunk size");
+  }
   for (let offset = 0; offset < bytes.byteLength; offset += chunkBytes) {
     const slice = bytes.subarray(offset, Math.min(offset + chunkBytes, bytes.byteLength));
     await client.artifactWrite({

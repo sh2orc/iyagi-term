@@ -13,7 +13,7 @@
  *   정리됨 · 외부 영향 미확인"으로 구분한다. 낭독 영역은 만들지 않는다.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Mission } from "../../generated/Mission";
 import type { Run } from "../../generated/Run";
 import { useI18n } from "../../i18n";
@@ -41,6 +41,14 @@ export function RunExitAttestation(props: { mission: Mission; run: Run | null })
     setChecked(false);
     setError(null);
   }, [runId]);
+  // 여는 단추·취소는 누르면 사라진다 — 열면 체크 상자(autoFocus)로, 취소하면 여는 단추로 초점을 옮긴다.
+  const openButton = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
+  useEffect(() => {
+    if (open || !returnFocus.current) return;
+    returnFocus.current = false;
+    openButton.current?.focus();
+  }, [open]);
 
   if (!run || !runAwaitsExitAttestation(run)) return null;
 
@@ -105,6 +113,7 @@ export function RunExitAttestation(props: { mission: Mission; run: Run | null })
         actions={
           open ? null : (
             <button
+              ref={openButton}
               type="button"
               onClick={() => {
                 setError(null);
@@ -141,6 +150,7 @@ export function RunExitAttestation(props: { mission: Mission; run: Run | null })
           <label className="mission-attest-check">
             <input
               type="checkbox"
+              autoFocus
               checked={checked}
               disabled={busy}
               onChange={(event) => setChecked(event.target.checked)}
@@ -163,6 +173,7 @@ export function RunExitAttestation(props: { mission: Mission; run: Run | null })
               type="button"
               disabled={busy}
               onClick={() => {
+                returnFocus.current = true;
                 setOpen(false);
                 setChecked(false);
                 // Without the check its retry would do nothing, so the failure leaves with the panel.

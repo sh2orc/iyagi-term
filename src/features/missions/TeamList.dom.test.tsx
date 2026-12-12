@@ -236,6 +236,28 @@ describe("TeamList 키보드 선택", () => {
     expect(selected).toBe(seeded.running.id);
     handle.unmount();
   });
+
+  it("Home/End로 첫·마지막 행을 고르고 초점을 옮긴다 — 알림 패널·셸 선택기와 같다", () => {
+    // 예전에는 화살표만 받아 Home/End가 아무 일도 하지 않았다(목록이 길면 끝까지 화살표를 눌러야 했다).
+    seedTeam();
+    let selected: string | null = null;
+    const handle = renderTeam({ onSelectTask: (taskId) => { selected = taskId; } });
+    const ids = [...handle.container.querySelectorAll<HTMLElement>("[data-task-id]")].map((node) => node.dataset.taskId);
+    expect(ids.length).toBeGreaterThan(2);
+    const list = handle.container.querySelector("[data-testid='team-list']") as HTMLElement;
+    const press = (key: string) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      list.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(press("End")).toBe(true);
+    expect(selected).toBe(ids[ids.length - 1]);
+    expect((document.activeElement as HTMLElement | null)?.dataset.taskId).toBe(ids[ids.length - 1]);
+    expect(press("Home")).toBe(true);
+    expect(selected).toBe(ids[0]);
+    expect((document.activeElement as HTMLElement | null)?.dataset.taskId).toBe(ids[0]);
+    handle.unmount();
+  });
 });
 
 function renderTeam(overrides: Partial<TeamListProps> = {}) {
@@ -292,6 +314,23 @@ describe("TeamList 보조 정보(05 §5)", () => {
     const handle = renderTeam();
     expect(handle.container.querySelector("[data-testid='retry-left']")?.textContent).toBe(
       t("missions.team.retryLeft", { count: 3 }),
+    );
+    handle.unmount();
+  });
+
+  it("호스트가 시작시키지 않은 결정적 실행은 남은 재시도를 줄이지 않는다", () => {
+    const mission = fakeMission({ id: MISSION_ID });
+    mission.policy = { ...mission.policy, max_attempts_per_task: 3 };
+    const failed = fakeTask(MISSION_ID, "failed", { title: "통합", attempt_count: 3 });
+    const unstarted = fakeRun(MISSION_ID, failed, "failed", {
+      binding_snapshot: null,
+      retry_evidence: { basis: "request_not_submitted", observed_at_unix_ms: "1", retry_after_unix_ms: null },
+    });
+    failed.active_run_id = null;
+    seedStore({ missions: [mission], tasks: [failed], runs: [unstarted] });
+    const handle = renderTeam();
+    expect(handle.container.querySelector("[data-testid='retry-left']")?.textContent).toBe(
+      t("missions.team.retryLeft", { count: 1 }),
     );
     handle.unmount();
   });

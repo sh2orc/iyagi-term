@@ -5,7 +5,7 @@
  * 낭독 영역(role=status/aria-live)을 만들지 않는다 — 결정 알림은 배너가 맡는다.
  */
 
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import { useI18n } from "../../i18n";
 import "./decisions.css";
 
@@ -18,15 +18,18 @@ export interface StatusNoticeProps {
 
 export function StatusNotice(props: StatusNoticeProps): JSX.Element {
   const { t } = useI18n();
+  const id = useId();
+  const lineId = `${id}-line`;
+  const detailsId = `${id}-details`;
   return (
     <div className="mission-status-notice" data-testid={props.testId}>
       <div className="mission-status-notice-row">
-        <span className="mission-status-notice-line" data-testid={`${props.testId}-line`}>{props.line}</span>
+        <span id={lineId} className="mission-status-notice-line" data-testid={`${props.testId}-line`}>{props.line}</span>
         {props.actions ? <span className="mission-status-notice-actions">{props.actions}</span> : null}
       </div>
       {props.details ? (
         <details className="mission-status-notice-details">
-          <summary>{t("missions.common.details")}</summary>
+          <summary id={detailsId} aria-labelledby={`${lineId} ${detailsId}`}>{t("missions.common.details")}</summary>
           <div className="mission-status-notice-body">{props.details}</div>
         </details>
       ) : null}

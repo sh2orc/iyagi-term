@@ -127,3 +127,29 @@ it("완료 미션과 다른 미션·후보의 지적은 해제 입력을 제공�
     ui.unmount();
   }
 });
+
+it("해제를 누른 뒤 초점을 돌려준다 — 저장 중 단추가 비활성이 되며 브라우저가 초점을 빼, 실패하면 다시 누를 곳도 성공 뒤 머물 곳도 없었다", async () => {
+  const { props, resolve } = setup();
+  resolve.mockRejectedValueOnce(new Error("receipt unavailable"));
+  const ui = renderUi(<FindingReview {...props} />);
+  setValue(ui.container.querySelector<HTMLTextAreaElement>("textarea")!, "Reviewed and justified.");
+  const press = async () => {
+    const button = ui.container.querySelector<HTMLButtonElement>('[data-testid="finding-dismiss"]')!;
+    button.focus();
+    click(button);
+    // 브라우저는 초점이 있던 단추가 비활성이 되면 초점을 뺀다. happy-dom은 빼지 않고 비활성 단추의 blur()도
+    // 무시하므로, 잠깐 둔 칸에 초점을 줬다 지워 초점을 문서로 떨어뜨린다.
+    expect(button.disabled).toBe(true);
+    const sink = document.body.appendChild(document.createElement("input"));
+    sink.focus();
+    sink.remove();
+    expect(document.activeElement).toBe(document.body);
+    await flushAsync();
+  };
+  await press();
+  expect(document.activeElement).toBe(ui.container.querySelector('[data-testid="finding-dismiss"]'));
+  await press();
+  expect(ui.container.querySelector('[data-testid="finding-saved"]')).not.toBeNull();
+  expect(document.activeElement).toBe(ui.container.querySelector('[data-testid="finding-review"]'));
+  ui.unmount();
+});

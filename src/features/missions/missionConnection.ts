@@ -41,18 +41,20 @@ export const useMissionConnectionStore = create<MissionConnectionState>(() => ({
 
 let users = 0;
 let unsubscribe: (() => void) | null = null;
-let checking = false;
+let checkingClient: ReturnType<typeof getMissionClient> = null;
+let checkSequence = 0;
 let observationRevision = 0;
 
 /** 연결 상태를 한 번 읽는다(동기화 오류가 연결 문제처럼 보일 때도 즉시 부른다). */
 export async function checkMissionConnection(): Promise<void> {
   const client = getMissionClient();
   const statusFn = client?.transportStatus;
-  if (!client || !statusFn || checking) return;
-  checking = true;
+  if (!client || !statusFn || checkingClient === client) return;
+  checkingClient = client;
+  const sequence = ++checkSequence;
   const revisionAtStart = observationRevision;
   const applyIfCurrent = (status: MissionConnectionStatus, generation: number | null) => {
-    if (observationRevision === revisionAtStart && getMissionClient() === client) {
+    if (sequence === checkSequence && observationRevision === revisionAtStart && getMissionClient() === client) {
       applyConnection(status, generation);
     }
   };
@@ -62,7 +64,7 @@ export async function checkMissionConnection(): Promise<void> {
   } catch {
     applyIfCurrent("disconnected", null);
   } finally {
-    checking = false;
+    if (sequence === checkSequence) checkingClient = null;
   }
 }
 

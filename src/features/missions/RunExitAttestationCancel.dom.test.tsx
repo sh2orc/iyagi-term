@@ -41,3 +41,21 @@ it("실패한 뒤 취소하면 오류와 다시 시도 버튼이 함께 사라�
   expect(ui.container.querySelector("[role=alert]")).toBeNull();
   ui.unmount();
 });
+
+it("열면 체크 상자로, 취소하면 여는 단추로 초점을 옮긴다 — 누른 단추가 사라져 초점이 문서 맨 앞으로 빠졌다", () => {
+  installMockClient();
+  const mission = fakeMission({ revision: "5" });
+  const task = fakeTask(mission.id, "blocked", { blocked_code: "outcome_unknown" });
+  const run = fakeRun(mission.id, task, "unknown", { exec_id: null });
+  seedStore({ missions: [mission], tasks: [task], runs: [run] });
+  const ui = renderUi(<RunExitAttestation mission={mission} run={run} />);
+  const byId = (id: string) => ui.container.querySelector<HTMLElement>(`[data-testid=${id}]`);
+
+  byId("run-attest-open")!.focus();
+  click(byId("run-attest-open")!);
+  expect(document.activeElement).toBe(byId("run-attest-check"));
+  click(byId("run-attest-cancel")!);
+  expect(byId("run-attest-panel")).toBeNull();
+  expect(document.activeElement).toBe(byId("run-attest-open"));
+  ui.unmount();
+});

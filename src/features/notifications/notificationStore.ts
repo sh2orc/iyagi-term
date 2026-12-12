@@ -42,8 +42,10 @@ export interface NotificationItem {
   notificationType?: string | null;
   /** AI 작업 알림(kind "mission")의 작업 id — 클릭하면 그 작업 탭을 연다. */
   missionId?: string;
-  /** AI 작업 알림의 사건 종류(결정 필요·확정 대기·실패) — 라벨용. */
-  missionEvent?: "decision" | "acceptance" | "failed";
+  /** AI 작업 알림의 사건 종류(결정 필요·확정 대기·실패·결정 답변 전달 실패) — 라벨·이동용. */
+  missionEvent?: "decision" | "acceptance" | "failed" | "deliveryFailed";
+  /** 전달 실패 알림이 가리키는 결정 답변 메시지 — 누르면 대화의 그 카드로 간다. */
+  messageId?: string;
   /** 자원 알림(kind "resource")의 작업 id — "재개"·"보호"가 이 작업에 간다. */
   workloadId?: string;
   /** 자원·작업 종료 알림이 발생한 호스트. 예전 로컬 알림은 생략한다. */

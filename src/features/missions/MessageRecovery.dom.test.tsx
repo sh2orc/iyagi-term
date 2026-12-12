@@ -142,3 +142,18 @@ it("작업 수신자와 UTF-8 상한을 유지하고 빈 메시지를 차단한�
   expect(vi.mocked(uploadTextArtifact).mock.calls[0][1]).toBe(atLimit);
   expect(send.mock.calls[0][0].target_task_id).toBe(task.id); ui.unmount();
 });
+
+it("열면 본문 칸으로, 닫으면 여는 단추로 초점을 옮긴다 — 누른 단추가 사라져 초점이 문서 맨 앞으로 빠졌다", async () => {
+  const { props } = setup();
+  const ui = renderUi(<MessageRecovery {...props} />);
+  await flushAsync(3);
+  const opener = () => ui.container.querySelector<HTMLButtonElement>('[data-testid="message-replace-open"]');
+  opener()!.focus();
+  click(opener()!);
+  expect(document.activeElement).toBe(ui.container.querySelector("textarea"));
+  const close = [...ui.container.querySelectorAll("button")].find((b) => b.textContent === t("missions.messageRecovery.close"))!;
+  click(close);
+  expect(ui.container.querySelector("textarea")).toBeNull();
+  expect(document.activeElement).toBe(opener());
+  ui.unmount();
+});

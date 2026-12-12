@@ -12,6 +12,14 @@ import { getMissionClient } from "./clientAccess";
 import { useMissionStore } from "./store";
 import { errorText, newRequestId, isDeterministicIntegration } from "./viewUtils";
 import { getMessageJournal, messageScope, PendingMessageConflict, readPendingMessageBody } from "./messageJournal";
+import { missionError } from "./errors";
+
+// 데몬 오류는 다른 작업 화면처럼 사람 문장으로 — 원문 "REVISION_CONFLICT: expected revision…"이 한국어 화면에도 그대로 보였다.
+// 코드 없는 오류(이 앱이 만든 번역 문구·저장소 오류)는 문구를 그대로 둔다.
+function messageErrorText(cause: unknown): string {
+  return cause instanceof Error && typeof (cause as { code?: unknown }).code === "string"
+    ? missionError(t, cause).message : errorText(cause);
+}
 
 type Attempt = { text: string; uploadId: string; reference?: ArtifactRef; params?: MissionMessageParams };
 type Draft = { text: string; busy: boolean; ready: boolean; error: string | null; attempt?: Attempt; operation?: string; deferredText?: string; saved?: boolean };
@@ -55,7 +63,7 @@ export async function restoreMessageDraft(missionId: string, taskId: string | nu
     else useDraftStore.setState(s => ({ entries: { ...s.entries, [key]: { ...draft, ready: true, operation: undefined, error: null } } }));
   } catch (cause) {
     useDraftStore.setState(s => s.entries[key]?.operation === operation ? { entries: { ...s.entries,
-      [key]: { ...s.entries[key], operation: undefined, error: errorText(cause) } } } : s);
+      [key]: { ...s.entries[key], operation: undefined, error: messageErrorText(cause) } } } : s);
   }
 }
 
@@ -115,6 +123,7 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
   try {
     const client = getMissionClient();
     if (!client) throw new Error(t("missions.sync.noClient"));
+    const isNewRequest = !attempt.params;
     if (!attempt.params) {
       const reference = attempt.reference ?? await uploadTextArtifact(client, attempt.text, {
         missionId: mission.id, requestId: attempt.uploadId,
@@ -135,6 +144,14 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
     // an unresolved request. Persistence must finish before message mutation.
     await getMessageJournal().save(attempt.params!);
     if (!current()) return;
+    // A new request has not reached the daemon yet. The target can close while
+    // the recovery record is being stored; discard that record before letting
+    // the user edit the unsent draft. Existing requests must still be replayed.
+    if (isNewRequest && !latestTarget().allowed) {
+      await getMessageJournal().forget(attempt.params!);
+      attempt = { ...attempt, params: undefined };
+      throw new Error(t(source ? "missions.messageRecovery.changed" : "missions.composer.closed"));
+    }
     try {
       await client.missionMessage(attempt.params!);
       committed = true;
@@ -156,7 +173,7 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
   } catch (cause) {
     if (cause instanceof PendingMessageConflict) {
       if (current()) await adoptPending(key, cause.pending, committed ? draft.deferredText : draft.text);
-    } else update({ attempt, error: errorText(cause) });
+    } else update({ attempt, error: messageErrorText(cause) });
   } finally {
     update({ busy: false, operation: undefined });
   }

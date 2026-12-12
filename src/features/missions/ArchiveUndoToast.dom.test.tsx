@@ -1,6 +1,8 @@
 import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ARCHIVE_UNDO_MS, dismissArchiveUndoToast, showArchiveUndoToast } from "./ArchiveUndoToast";
+import { RpcClientError } from "../daemon/client";
+import { fakeMission, installMockClient, resetAllMissionState, seedStore } from "./testSupport";
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -93,4 +95,30 @@ it("조작하지 않은 토스트는 8초 뒤 닫히고 되돌리기 실패 안�
   act(() => close.click());
   advance(1);
   expect(toast.isConnected).toBe(false);
+});
+
+it("되돌리기가 실패하면 되돌리기 단추로 초점을 돌려준다 — 되돌리는 동안 비활성이 되며 브라우저가 초점을 빼, Enter로 다시 할 수 없었다", async () => {
+  const client = installMockClient();
+  seedStore({ missions: [fakeMission({ id: "archived", state: "cancelled" })] });
+  let fail = (_: Error) => {};
+  vi.spyOn(client, "missionControl").mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
+  try {
+    const { toast, undo } = showToast();
+    undo.focus();
+    act(() => undo.click());
+    // 브라우저는 초점이 있던 단추가 비활성이 되면 초점을 뺀다. happy-dom은 빼지 않고 비활성 단추의 blur()도
+    // 무시하므로, 잠깐 둔 칸에 초점을 줬다 지워 초점을 문서로 떨어뜨린다.
+    expect(undo.disabled).toBe(true);
+    const sink = document.body.appendChild(document.createElement("input"));
+    sink.focus();
+    sink.remove();
+    expect(document.activeElement).toBe(document.body);
+    fail(new RpcClientError("INTERNAL", "socket closed"));
+    for (let i = 0; i < 5; i += 1) await act(async () => { await Promise.resolve(); });
+    expect(toast.querySelector("[role=alert]")).not.toBeNull();
+    expect(undo.disabled).toBe(false);
+    expect(document.activeElement).toBe(undo);
+  } finally {
+    resetAllMissionState();
+  }
 });

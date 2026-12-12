@@ -37,6 +37,7 @@ import { MessageComposer } from "./MessageComposer";
 import { MessageRecovery } from "./MessageRecovery";
 import { decisionOptionLabel, deliveryLabelKey } from "./labels";
 import { missionError } from "./errors";
+import { useMissionUiStore } from "./uiStore";
 import { formatClock, formatElapsedTime, useArtifactText } from "./viewUtils";
 
 export interface LeadConversationProps {
@@ -168,6 +169,26 @@ export function LeadConversation(props: LeadConversationProps): JSX.Element {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   };
+
+  // 알림에서 온 이동 요청: 그 메시지 카드를 가운데로 가져와 초점을 두고, 위를 읽는 중으로 바꿔
+  // 끝 따라가기가 다시 끌어내리지 않게 한다. 동기화가 끝나도 카드가 없으면 요청만 지운다(끝 따라가기 유지).
+  const focusMessageId = useMissionUiStore((s) => s.perMission[mission.id]?.focusMessageId ?? null);
+  const syncLoading = useMissionStore((s) => s.sync[mission.id]?.loading ?? false);
+  useEffect(() => {
+    if (focusMessageId === null) return;
+    const el = scrollRef.current;
+    const target = document.getElementById(`mission-message-${focusMessageId}`);
+    if (el && target && el.contains(target)) {
+      followRef.current = false;
+      setFollow(false);
+      target.scrollIntoView?.({ block: "center" });
+      target.focus({ preventScroll: true });
+      rememberAnchor();
+    } else if (syncLoading) {
+      return;
+    }
+    useMissionUiStore.getState().patchUi(mission.id, { focusMessageId: null });
+  }, [focusMessageId, messages, syncLoading, mission.id]);
 
   const ended = mission.state === "failed" || mission.state === "cancelled";
 
@@ -322,7 +343,7 @@ function PlanCard(props: { tasks: Array<{ id: string; title: string }> }): JSX.E
         type="button"
         className="mission-plan-toggle"
         aria-expanded={open}
-        aria-label={open ? t("missions.lead.planCollapse") : t("missions.lead.planExpand")}
+        aria-label={`${t(open ? "missions.lead.planCollapse" : "missions.lead.planExpand")} · ${t("missions.lead.planTasks", { count: props.tasks.length })}`}
         onClick={() => setOpen(!open)}
         data-testid="plan-toggle"
       >
@@ -428,7 +449,8 @@ function LeadMessage(props: { message: Message; mission: Mission; original?: Mes
       <header className="mission-msg-header">
         <span className="mission-msg-role">{t(roleKey)}</span>
         <span className="mission-msg-time muted">{formatClock(message.created_at)}</span>
-        {message.role === "user" ? (
+        {/* 결정 답변은 승인 응답만 전달 상태가 갱신되고 나머지는 queued로 남는다 — 실패만 보인다. */}
+        {message.role === "user" || (isDecisionAnswer && message.delivery === "rejected") ? (
           <span className={`mission-msg-delivery delivery-${message.delivery}`}>
             {t(deliveryLabelKey(message.delivery))}
           </span>

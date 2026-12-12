@@ -295,6 +295,11 @@
   cursor: default;
 }
 
+.mission-undo-toast-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .mission-undo-toast .mission-error-notice {
   flex-basis: 100%;
 }

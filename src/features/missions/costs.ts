@@ -1,5 +1,6 @@
 import type { Run } from "../../generated/Run";
 import type { Decision } from "../../generated/Decision";
+import { runHoldsExecutionSlot } from "./runReconciliation";
 
 export function isCostDecision(decision: Decision | null): boolean {
   return decision?.kind === "budget" && decision.options.some(o=>o.id === "stop_cost_mission");
@@ -15,7 +16,7 @@ export function summarizeUsage(runs: readonly Run[]) {
   let input = 0n, output = 0n, unknownInput = 0, unknownOutput = 0;
   for (const run of runs) {
     if (!run.binding_snapshot) continue;
-    const owned = !["succeeded", "failed", "cancelled"].includes(run.state);
+    const owned = runHoldsExecutionSlot(run);
     if (run.dispatch_state === "unsent" && !owned) continue;
     if (run.usage.input_tokens === null) unknownInput++; else input += BigInt(run.usage.input_tokens);
     if (run.usage.output_tokens === null) unknownOutput++; else output += BigInt(run.usage.output_tokens);

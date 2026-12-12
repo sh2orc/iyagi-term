@@ -255,12 +255,13 @@ function normalizeDebugCode(code: string): string {
 /** Task.blocked_code → 짧은 이유. 모르면 "진행 불가". */
 export function blockedReasonLabel(t: LabelTranslate, code: string | null | undefined): string {
   if (!code) return t("missions.blocked.unknown");
-  const direct = BLOCKED_KEYS[code];
+  const direct = Object.hasOwn(BLOCKED_KEYS, code) ? BLOCKED_KEYS[code] : undefined;
   if (direct) return t(direct);
   if (code.startsWith("capability_")) return t("missions.blocked.capability");
   if (code.startsWith("cost_")) return t("missions.blocked.cost");
   if (code.startsWith("provider_blocked:")) return t("missions.blocked.providerBlocked");
-  const normalized = BLOCKED_KEYS[normalizeDebugCode(code)];
+  const normalizedCode = normalizeDebugCode(code);
+  const normalized = Object.hasOwn(BLOCKED_KEYS, normalizedCode) ? BLOCKED_KEYS[normalizedCode] : undefined;
   return normalized ? t(normalized) : t("missions.blocked.unknown");
 }
 

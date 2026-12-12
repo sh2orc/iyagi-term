@@ -224,3 +224,19 @@ it("끝난 작업은 팀을 바꿀 수 없다고 알리고 선택을 막는다",
   expect(ui.container.querySelector<HTMLSelectElement>("[data-testid=team-pick-lead]")!.disabled).toBe(true);
   ui.unmount();
 });
+
+it("열면 목록을 읽은 뒤 첫 역할 칸으로 초점을 옮긴다 — 메뉴 항목이 사라져 초점이 문서 맨 앞에 남고 Esc도 닿지 않았다", async () => {
+  const { mission } = teamRig();
+  (document.activeElement as HTMLElement | null)?.blur();
+  const ui = renderUi(<MissionTeamEditor mission={mission} onClose={() => undefined} />);
+  await flushAsync();
+  expect(document.activeElement).toBe(ui.container.querySelector("[data-testid=team-pick-lead]"));
+  ui.unmount();
+  // 사용자가 이미 다른 곳에 초점을 두었으면 빼앗지 않는다.
+  const elsewhere = document.body.appendChild(document.createElement("button"));
+  elsewhere.focus();
+  const again = renderUi(<MissionTeamEditor mission={mission} onClose={() => undefined} />);
+  await flushAsync();
+  expect(document.activeElement).toBe(elsewhere);
+  again.unmount(); elsewhere.remove();
+});

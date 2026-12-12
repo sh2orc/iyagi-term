@@ -59,7 +59,9 @@ export function importCommands(
   mission: { id: string; title: string },
   candidate: { id: string; base_oid: string; commit_oid: string },
 ): ImportCommands {
-  const branchName = `ai/${branchSlug(mission.title, mission.id)}`;
+  // 커밋 앞 7자를 붙인다 — 같은 미션의 다음 후보(또는 제목이 같은 다른 미션)를 가져올 때 이미 만든
+  // 브랜치와 이름이 겹쳐 `git switch -c`가 "already exists"로 실패했다.
+  const branchName = `ai/${branchSlug(mission.title, mission.id)}-${candidate.commit_oid.slice(0, 7)}`;
   return {
     refName: candidateRefName(mission.id, candidate.id),
     branchName,

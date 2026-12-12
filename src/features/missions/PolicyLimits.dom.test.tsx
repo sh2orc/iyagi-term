@@ -191,3 +191,37 @@ it("REVISION_CONFLICT면 재동기화한 최신 정책 위에 한 번 더 저장
     useMissionStore.setState({ syncMission: original });
   }
 });
+
+it("저장을 누른 뒤 초점을 돌려준다 — 저장 중 단추가 비활성이 되며 브라우저가 초점을 빼, 실패 뒤 다시 누를 곳도 성공 뒤 Esc로 닫을 곳도 없었다", async () => {
+  const client = installMockClient();
+  const mission = fakeMission({ revision: "5" });
+  seedStore({ missions: [mission] });
+  vi.spyOn(client, "missionPolicyUpdate")
+    .mockRejectedValueOnce(new RpcClientError("INVALID_ARGUMENT", "rejected"))
+    .mockResolvedValueOnce(result(mission.id));
+  const ui = renderUi(<PolicyLimitsEditor mission={mission} onClose={() => {}} />);
+  setValue(ui.container.querySelector<HTMLInputElement>("[data-testid=limits-repair]")!, "2");
+  const press = async () => {
+    const button = ui.container.querySelector<HTMLButtonElement>("[data-testid=limits-save]")!;
+    button.focus();
+    click(button);
+    // 브라우저는 초점이 있던 단추가 비활성이 되면 초점을 뺀다. happy-dom은 빼지 않고 비활성 단추의 blur()도
+    // 무시하므로, 잠깐 둔 칸에 초점을 줬다 지워 초점을 문서로 떨어뜨린다.
+    expect(button.disabled).toBe(true);
+    const sink = document.body.appendChild(document.createElement("input"));
+    sink.focus();
+    sink.remove();
+    expect(document.activeElement).toBe(document.body);
+    await flushAsync();
+  };
+  try {
+    await press();
+    expect(ui.container.querySelector("[role=alert]")).not.toBeNull();
+    expect(document.activeElement).toBe(ui.container.querySelector("[data-testid=limits-save]"));
+    await press();
+    expect(ui.container.querySelector("[data-testid=limits-saved]")).not.toBeNull();
+    expect(document.activeElement).toBe(ui.container.querySelector("[data-testid=limits-close]"));
+  } finally {
+    ui.unmount();
+  }
+});

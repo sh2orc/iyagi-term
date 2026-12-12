@@ -11,7 +11,7 @@
  */
 
 import { resolveLanguage, useI18nStore, type MessageParams } from "../../i18n";
-import { formatClock } from "./viewUtils";
+import { endTimeText } from "../automation/automationSpec";
 
 export type MissionErrorAction = "resync" | "open_settings" | "retry" | "login" | "change_model" | "open_list";
 
@@ -71,6 +71,8 @@ const REASONS: Record<string, Mapping> = {
   // 시작 전 팀 검사(service.rs): Builder는 항상, Reviewer는 리뷰 포함일 때만 필요하다.
   builder_missing: { key: "missions.error.reason.builderMissing", action: "open_settings" },
   reviewer_missing: { key: "missions.error.reason.reviewerMissing", action: "open_settings" },
+  // 저장소 .iyagi/roles/<role>.md가 일반 파일이 아니거나 상한 초과·비 UTF-8(10 §2). 경로는 detail에 있다.
+  role_instruction_invalid: { key: "missions.error.reason.roleInstructionInvalid", action: null },
   model_unavailable: { key: "missions.error.reason.modelUnavailable", action: "change_model" },
   capability_unsupported: { key: "missions.error.reason.capabilityUnsupported", action: "change_model" },
   illegal_transition: { key: "missions.error.reason.illegalTransition", action: "resync" },
@@ -226,11 +228,10 @@ export function missionError(t: MissionTranslate, cause: unknown): MissionUiErro
   }
 
   if (facts.code === "PROVIDER_RATE_LIMITED") {
-    const at = new Date(Date.now() + Math.max(0, facts.retryAfterMs ?? 0));
-    // 오늘 안이면 HH:MM, 그 뒤면 다른 한도 안내처럼 날짜까지 — 며칠 뒤 풀리는 한도가 "14:02"로만 보여 오늘로 읽혔다.
-    const time = at.toDateString() === new Date().toDateString()
-      ? formatClock(at.toISOString())
-      : at.toLocaleString(resolveLanguage(useI18nStore.getState().language));
+    const now = Date.now();
+    // 대기 안내(RateLimitNotice)·알림과 같은 표기: 오늘이면 시각만, 다른 날은 짧은 날짜까지 — 며칠 뒤 풀리는 한도가 "14:02"로만
+    // 보여 오늘로 읽혔고, 같은 화면의 안내("오전 8:17")와 오류("08:17", 다른 날은 "12/12/2026, 8:17:43 AM")가 달랐다.
+    const time = endTimeText(now + Math.max(0, facts.retryAfterMs ?? 0), now, resolveLanguage(useI18nStore.getState().language));
     const message = facts.retryAfterMs !== null
       ? t("missions.error.code.providerRateLimitedUntil", { time })
       : t("missions.error.code.providerRateLimited");

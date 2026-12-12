@@ -11,10 +11,13 @@
 import type { DaemonClient } from "../daemon/client";
 
 let actionClient: DaemonClient | null = null;
+const listeners = new Set<() => void>();
 
 /** Workbench 마운트에서 호출(동기화 구독과 같은 시점). 해제는 null 전달. */
 export function setMissionClient(client: DaemonClient | null): void {
+  if (actionClient === client) return;
   actionClient = client;
+  for (const listener of listeners) listener();
 }
 
 /** mutation용 client — 없으면 null(호출부는 오류를 영역에 표시한다). */
@@ -22,7 +25,13 @@ export function getMissionClient(): DaemonClient | null {
   return actionClient;
 }
 
+/** 화면이 현재 client의 교체를 관찰할 수 있게 한다. */
+export function subscribeMissionClient(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
 /** 시험 정리용. */
 export function resetMissionClientForTests(): void {
-  actionClient = null;
+  setMissionClient(null);
 }

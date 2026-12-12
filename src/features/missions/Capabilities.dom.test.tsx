@@ -27,6 +27,8 @@ it.each(["ko", "en"] as const)("%s 호환성 대기는 검증된 모델로만 �
   const invalid = buttons.find(b=>b.textContent?.startsWith("Unverified"))!;
   expect(invalid.disabled).toBe(true);
   expect(invalid.title).toBe(t("missions.compatibility.unsupported"));
+  expect(invalid.textContent).toContain(t("missions.compatibility.unsupported"));
+  expect(buttons.find(b=>b.textContent?.startsWith("Verified"))?.textContent).not.toContain(t("missions.compatibility.unsupported"));
   click(invalid); expect(save).not.toHaveBeenCalled();
   click(buttons.find(b=>b.textContent?.startsWith("Verified"))!); await flushAsync();
   expect(save.mock.calls[0][0]).toMatchObject({action:"reassign", binding_id:supported.id});

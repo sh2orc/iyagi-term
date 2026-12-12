@@ -3,7 +3,7 @@
  * native isComposing 둘 다) · 수신자 고정 · draft 분리.
  */
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { LeadConversation, parseDecisionAnswer } from "./LeadConversation";
 import { RunDetail } from "./RunDetail";
@@ -28,6 +28,8 @@ import { MissionMessageParams } from "../../generated/MissionMessageParams";
 import { t } from "../../i18n";
 import { missionError } from "./errors";
 import { decisionOptionLabel } from "./labels";
+import { useMissionStore } from "./store";
+import { useMissionUiStore } from "./uiStore";
 
 beforeEach(() => {
   resetAllMissionState();
@@ -323,6 +325,100 @@ describe("LeadConversation 결정 답변 메시지", () => {
     const card = handle.container.querySelector("[data-testid='decision-answer-card']");
     expect(card?.textContent).toContain(t("missions.lead.decisionAnswer", { option: "기존 API 유지" }));
     expect(card?.textContent).toContain(t("missions.lead.decisionNote", { text: "호환성은 다음 릴리스에서 정리합니다." }));
+    handle.unmount();
+  });
+
+  it("전달되지 못한 결정 답변에만 '전달 실패' 배지를 둔다", async () => {
+    const mission = fakeMission();
+    const rejected = fakeMessage(mission.id, "system", { delivery: "rejected" });
+    // 승인 응답이 아닌 결정 답변은 queued로 남는다 — '대기 중'으로 보이면 안 된다.
+    const queued = fakeMessage(mission.id, "system", { delivery: "queued", created_at: "2026-09-13T01:01:00.000Z" });
+    const other = fakeMessage(mission.id, "system", { delivery: "rejected", created_at: "2026-09-13T01:02:00.000Z" });
+    const decisions = [rejected, queued].map((message) =>
+      fakeDecision(mission.id, { state: "answered", selected_option_id: "keep", answer_message_id: message.id }));
+    seedStore({ missions: [mission], decisions, messages: [rejected, queued, other] });
+    const handle = renderUi(<LeadConversation mission={mission} onOpenRun={() => undefined} onStartFollowUp={() => undefined} />);
+    await flushAsync(6);
+    const badge = (id: string) =>
+      handle.container.querySelector(`[id='mission-message-${id}'] .mission-msg-delivery`)?.textContent ?? null;
+    expect(badge(rejected.id)).toBe(t("missions.delivery.rejected"));
+    expect(badge(queued.id)).toBeNull();
+    expect(badge(other.id)).toBeNull();
+    handle.unmount();
+  });
+});
+
+describe("LeadConversation 알림에서 온 카드 이동", () => {
+  const original = Element.prototype.scrollIntoView;
+  let scrolled: Element[] = [];
+  beforeEach(() => {
+    scrolled = [];
+    Element.prototype.scrollIntoView = function (this: Element, options?: boolean | ScrollIntoViewOptions) {
+      expect(options).toEqual({ block: "center" });
+      scrolled.push(this);
+    };
+  });
+  afterEach(() => {
+    Element.prototype.scrollIntoView = original;
+  });
+
+  function setup(syncLoading: boolean, withAnswer: boolean) {
+    const mission = fakeMission();
+    const answer = fakeMessage(mission.id, "system", { delivery: "rejected", created_at: "2026-09-13T01:01:00.000Z" });
+    const messages = [
+      fakeMessage(mission.id, "user", { created_at: "2026-09-13T01:00:00.000Z" }),
+      fakeMessage(mission.id, "user", { created_at: "2026-09-13T01:02:00.000Z" }),
+    ];
+    seedStore({
+      missions: [mission],
+      decisions: [fakeDecision(mission.id, { state: "answered", selected_option_id: "keep", answer_message_id: answer.id })],
+      messages: withAnswer ? [...messages, answer] : messages,
+    });
+    useMissionStore.setState((s) => ({
+      sync: { ...s.sync, [mission.id]: { atSeq: "10", revision: "1", loading: syncLoading, error: null, dirty: false, hintSeq: null } },
+    }));
+    useMissionUiStore.getState().patchUi(mission.id, { rightPane: "lead", focusMessageId: answer.id });
+    const handle = renderUi(<LeadConversation mission={mission} onOpenRun={() => undefined} onStartFollowUp={() => undefined} />);
+    const pending = () => useMissionUiStore.getState().perMission[mission.id]?.focusMessageId ?? null;
+    const card = () => handle.container.querySelector(`[id='mission-message-${answer.id}']`);
+    return { handle, mission, answer, pending, card };
+  }
+
+  it("요청한 결정 답변 카드를 가운데로 가져와 초점을 두고 요청을 지운다", async () => {
+    const { handle, mission, pending, card } = setup(false, true);
+    await flushAsync(3);
+    expect(card()).not.toBeNull();
+    expect(scrolled).toEqual([card()]);
+    expect(document.activeElement).toBe(card());
+    expect(pending()).toBeNull();
+    // 카드를 읽는 동안 새 메시지가 와도 끝으로 끌려가지 않고 새 활동으로만 알린다.
+    act(() => seedStore({ messages: [fakeMessage(mission.id, "agent", { created_at: "2026-09-13T03:00:00.000Z" })] }));
+    expect(handle.container.querySelector("[data-testid='new-activity']")?.textContent)
+      .toBe(t("missions.lead.newActivity", { count: 1 }));
+    handle.unmount();
+  });
+
+  it("동기화 중에 카드가 아직 없으면 기다렸다가, 도착하면 그 카드로 간다", async () => {
+    const { handle, mission, answer, pending, card } = setup(true, false);
+    await flushAsync(3);
+    expect(scrolled).toEqual([]);
+    expect(pending()).toBe(answer.id);
+    act(() => {
+      seedStore({ messages: [answer] });
+      useMissionStore.setState((s) => ({ sync: { ...s.sync, [mission.id]: { ...s.sync[mission.id], loading: false } } }));
+    });
+    await flushAsync(3);
+    expect(scrolled).toEqual([card()]);
+    expect(pending()).toBeNull();
+    handle.unmount();
+  });
+
+  it("동기화가 끝났는데 카드가 없으면 요청만 지우고 지금의 대화 이동으로 둔다", async () => {
+    const { handle, mission, pending } = setup(false, false);
+    await flushAsync(3);
+    expect(scrolled).toEqual([]);
+    expect(pending()).toBeNull();
+    expect(useMissionUiStore.getState().perMission[mission.id]?.rightPane).toBe("lead");
     handle.unmount();
   });
 });

@@ -44,6 +44,9 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
   const [catalog, setCatalog] = useState<CatalogState>({ status: "loading" });
   const [loadAttempt, setLoadAttempt] = useState(0);
   const pickerRef = useRef<HTMLDivElement>(null);
+  // 연 단추를 기억해 두고 취소하면 돌려준다 — 선택기가 사라지며 초점이 문서 맨 앞으로 빠졌다.
+  // 열 때 초점을 옮기지는 않는다: RunDetail은 할 일이 바뀔 때 선택기를 한 번 그렸다 닫으므로 방금 누른 행의 초점을 빼앗는다.
+  const [opener] = useState(() => document.activeElement);
   const titleId = useId();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<MissionUiError | null>(null);
@@ -143,12 +146,16 @@ export function ModelReassignPicker(props: ModelReassignPickerProps): JSX.Elemen
               onClick={() => void pick(binding)}
             >
               {binding.label} · {binding.model_id}
+              {!supported ? <> — {t("missions.compatibility.unsupported")}</> : null}
             </button>
           );
         })
       )}
       {/* Closing mid-request would not stop it: the "cancelled" change would still land. */}
-      <button type="button" disabled={busy} onClick={props.onClose}>
+      <button type="button" disabled={busy} onClick={() => {
+        props.onClose();
+        if (opener instanceof HTMLElement) opener.focus();
+      }}>
         {t("missions.common.cancel")}
       </button>
       {error ? <MissionErrorNotice error={error} /> : null}

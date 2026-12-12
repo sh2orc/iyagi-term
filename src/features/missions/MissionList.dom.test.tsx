@@ -355,6 +355,30 @@ describe("MissionList 작업 공간 정리(계약 D)", () => {
     ui.unmount();
   });
 
+  it("정리 확인창은 열리면 취소에 초점을 두고, 취소하면 정리 단추로 돌려준다 — 작업 취소 확인창(RunDetail)과 같다", async () => {
+    // 예전에는 확인창(alertdialog)이 열려도 초점이 밖에 남았고, 취소를 누르면 초점이 문서 맨 앞으로 빠졌다.
+    const archived = fakeMission({ title: "지난 작업", state: "completed", phase: "done", archived_at: "2026-09-13T02:00:00.000Z" });
+    const usage: WorkspaceUsageResult = {
+      missions: [{ mission_id: archived.id, workspaces: 1, bytes: String(4 * MB), cleanable: true, blocked_reason: null }],
+      total_bytes: String(4 * MB),
+    };
+    installListClient([], [archived], { workspaceUsage: vi.fn(async () => usage), workspaceCleanup: vi.fn() });
+    const ui = renderUi(<MissionList onClose={() => undefined} />);
+    await flushAsync();
+    click(ui.container.querySelector("[data-testid=mission-list-filter-archived]")!);
+    await flushAsync();
+
+    const target = row(ui.container, archived.id);
+    const trigger = target.querySelector<HTMLButtonElement>("[data-testid=workspace-cleanup-button]")!;
+    trigger.focus();
+    click(trigger);
+    expect(document.activeElement).toBe(target.querySelector("[data-testid=workspace-cleanup-cancel]"));
+    click(target.querySelector("[data-testid=workspace-cleanup-cancel]")!);
+    expect(target.querySelector("[data-testid=workspace-cleanup-confirm]")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    ui.unmount();
+  });
+
   it("정리는 확인창을 거쳐 보내고, 제거 수·확보 용량·남긴 항목과 이유를 보인 뒤 사용량을 다시 읽는다", async () => {
     const archived = fakeMission({ title: "지난 작업", state: "completed", phase: "done", archived_at: "2026-09-13T02:00:00.000Z" });
     const usage: WorkspaceUsageResult = {

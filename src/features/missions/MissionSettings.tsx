@@ -141,7 +141,15 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     for (const runtime of detected) byRuntime[runtime.runtime]=runtime;
     setDetectedRuntimes(byRuntime);
   },[]);
-  const perform=async(action:()=>Promise<void>)=>{setBusy(true);setError(null);setNotice(null);try{await action();}catch(e){setError(errorText(e));}finally{setBusy(false);}};
+  // 일하는 동안 칸·단추가 비활성이 되어 브라우저가 초점을 뺀다(저장소 칸 Enter 뒤 다음 Tab이 엉뚱한 곳으로 갔다) — 끝나면 누른 곳으로 돌려준다.
+  const busyFocus=useRef<HTMLElement|null>(null);
+  useEffect(()=>{
+    const target=busyFocus.current;
+    if(busy||!target)return;
+    busyFocus.current=null;
+    if((document.activeElement===null||document.activeElement===document.body)&&target.isConnected)target.focus();
+  },[busy]);
+  const perform=async(action:()=>Promise<void>)=>{busyFocus.current=document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null;setBusy(true);setError(null);setNotice(null);try{await action();}catch(e){setError(errorText(e));}finally{setBusy(false);}};
   const saveBinding=()=>perform(async()=>{
     if (!binding.label.trim() || !binding.program.trim() || !binding.model_id.trim()) throw new Error(t("missions.settings.bindingRequired"));
     if (!validConnectionRefs(binding)) throw new Error(t("missions.settings.connectionInvalid"));
@@ -292,8 +300,10 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
       const value=selected[role];
       const choice=parseChoice(value);
       if (!choice) {
-        if (!known.some(b=>b.id===value && b.enabled)) throw new Error(t("missions.settings.teamRequired"));
+        const existing=known.find(b=>b.id===value && b.enabled);
+        if (!existing) throw new Error(t("missions.settings.teamRequired"));
         ids[role]=value;
+        if (!bindingSupportsRole(existing,role)) unsupported.push(role);
         continue;
       }
       let connection=resolved.get(value);

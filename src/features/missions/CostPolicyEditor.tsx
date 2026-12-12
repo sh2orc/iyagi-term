@@ -103,6 +103,17 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
     if (validation) invalidInput.current?.focus();
   }, [validation]);
 
+  // 저장 중 비활성이 된 단추에서 브라우저가 초점을 빼(창의 Esc도 닿지 않았다) — 끝나면 저장 단추(실패, 다시 누를 수 있게)나 닫기 단추(성공)로 돌려준다.
+  const saveButton = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
+  useEffect(() => {
+    if (busy || !returnFocus.current) return;
+    returnFocus.current = false;
+    if (document.activeElement !== null && document.activeElement !== document.body) return;
+    (saved ? closeButton.current : saveButton.current)?.focus();
+  }, [busy, saved]);
+
   const touch = (field: LimitField) => {
     setTouched((current) => (current[field] ? current : { ...current, [field]: true }));
     setSaved(false);
@@ -152,6 +163,7 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
       setError(missionError(t, new Error(t("missions.sync.noClient"))));
       return;
     }
+    returnFocus.current = true;
     setBusy(true);
     try {
       await mutateWithResync(mission.id, (latest) =>
@@ -332,11 +344,11 @@ export function PolicyLimitsEditor(props: { mission: Mission; onClose?: () => vo
       </details>
       {!editable ? <p className="muted">{t("missions.limits.notEditable")}</p> : null}
       <div className="mission-limits-actions">
-        <button type="button" className="primary" disabled={disabled || !dirty} onClick={() => void save()} data-testid="limits-save">
+        <button ref={saveButton} type="button" className="primary" disabled={disabled || !dirty} onClick={() => void save()} data-testid="limits-save">
           {t("missions.limits.save")}
         </button>
         {props.onClose ? (
-          <button type="button" onClick={props.onClose} data-testid="limits-close">
+          <button ref={closeButton} type="button" onClick={props.onClose} data-testid="limits-close">
             {t("missions.common.close")}
           </button>
         ) : null}

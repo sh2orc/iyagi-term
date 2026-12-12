@@ -852,3 +852,29 @@ it("저장소 칸에서 Enter를 누르면 옆의 저장소 확인처럼 확인�
     expect(inspect).toHaveBeenCalledWith({path:"/fixture/repo"});
   } finally { handle.unmount(); }
 });
+
+it("저장소 칸에서 Enter로 확인한 뒤 초점을 그 칸으로 돌려준다 — 확인 중 칸이 비활성이 되며 브라우저가 초점을 빼, 다음 Tab이 엉뚱한 곳으로 갔다", async () => {
+  const client=stubDetect(installMockClient());
+  const original=client.repositoryInspect.bind(client);
+  let release=()=>{};
+  vi.spyOn(client,"repositoryInspect").mockImplementation(params=>new Promise(resolve=>{release=()=>resolve(original(params));}));
+  const handle=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const card=handle.container.querySelector("[data-setting-id=missionVerification]")!;
+    const repo=fieldIn(card,"missions.create.repo") as HTMLInputElement;
+    setValue(repo,"/fixture/repo");
+    repo.focus();
+    pressKey(repo,"Enter");
+    expect(repo.disabled).toBe(true);
+    // 브라우저는 초점이 있던 칸이 비활성이 되면 초점을 뺀다. happy-dom은 빼지 않으므로 잠깐 둔 칸에 초점을 줬다 지운다.
+    const sink=document.body.appendChild(document.createElement("input"));
+    sink.focus();
+    sink.remove();
+    expect(document.activeElement).toBe(document.body);
+    release();
+    await flushAsync();
+    expect(card.querySelector(".mission-settings-repo")).not.toBeNull();
+    expect(document.activeElement).toBe(repo);
+  } finally { handle.unmount(); }
+});

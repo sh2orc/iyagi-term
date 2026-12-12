@@ -400,12 +400,12 @@ describe("결과 가져오기", () => {
     expect(q(ui.container, "import-base")?.textContent).toBe(candidate.base_oid);
     expect(q(ui.container, "import-ref")?.textContent).toBe(`refs/iyagi/missions/${mission.id}/candidates/${candidate.id}`);
     expect(q(ui.container, "import-command-merge")?.textContent).toContain(`git merge --ff-only ${candidate.commit_oid}`);
-    expect(q(ui.container, "import-command-branch")?.textContent).toContain(`git switch -c ai/add-login-form ${candidate.commit_oid}`);
+    expect(q(ui.container, "import-command-branch")?.textContent).toContain(`git switch -c ai/add-login-form-${candidate.commit_oid.slice(0, 7)} ${candidate.commit_oid}`);
     expect(q(ui.container, "import-command-diff")?.textContent).toContain(`git diff ${candidate.base_oid} ${candidate.commit_oid}`);
 
     click(q(ui.container, "copy-branch")!);
     await flushAsync();
-    expect(writeText).toHaveBeenCalledWith(`git switch -c ai/add-login-form ${candidate.commit_oid}`);
+    expect(writeText).toHaveBeenCalledWith(`git switch -c ai/add-login-form-${candidate.commit_oid.slice(0, 7)} ${candidate.commit_oid}`);
     expect(q(ui.container, "import-command-branch")?.textContent).toContain(t("missions.result.copied"));
     ui.unmount();
   });
@@ -423,7 +423,7 @@ describe("결과 가져오기", () => {
     expect(q(ui.container, "import-summary")?.textContent).toContain(
       "현재 브랜치가 AI 작업 시작 시점과 다릅니다 — ff-only 병합은 실패할 수 있으니 새 브랜치로 가져오세요",
     );
-    expect(q(ui.container, "import-summary-command")?.textContent).toBe(`git switch -c ai/add-login-form ${candidate.commit_oid}`);
+    expect(q(ui.container, "import-summary-command")?.textContent).toBe(`git switch -c ai/add-login-form-${candidate.commit_oid.slice(0, 7)} ${candidate.commit_oid}`);
     ui.unmount();
 
     inspect.mockResolvedValue({ repository_id: "repo", canonical_path: "/repo", head_oid: candidate.base_oid, clean: true, dirty_paths: [], verification_supported: true });

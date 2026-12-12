@@ -9,13 +9,21 @@ describe("importCommands", () => {
     expect(candidateRefName("m-1", "c-2")).toBe("refs/iyagi/missions/m-1/candidates/c-2");
   });
 
+  it("같은 미션의 다른 후보는 다른 브랜치 이름을 받는다 — 두 번째 git switch -c가 \"already exists\"로 실패했다", () => {
+    const mission = { id: "m-1", title: "Add login form" };
+    const first = importCommands(mission, { id: "c-1", base_oid: BASE, commit_oid: COMMIT });
+    const second = importCommands(mission, { id: "c-2", base_oid: BASE, commit_oid: "f".repeat(40) });
+    expect(first.branchName).not.toBe(second.branchName);
+    expect(second.branch).toBe(`git switch -c ${second.branchName} ${"f".repeat(40)}`);
+  });
+
   it("ff-only 병합·새 브랜치·변경 보기 명령", () => {
     const commands = importCommands({ id: "m-1", title: "Add login form" }, { id: "c-2", base_oid: BASE, commit_oid: COMMIT });
     expect(commands).toEqual({
       refName: "refs/iyagi/missions/m-1/candidates/c-2",
-      branchName: "ai/add-login-form",
+      branchName: "ai/add-login-form-aaaaaaa",
       merge: `git merge --ff-only ${COMMIT}`,
-      branch: `git switch -c ai/add-login-form ${COMMIT}`,
+      branch: `git switch -c ai/add-login-form-aaaaaaa ${COMMIT}`,
       diff: `git diff ${BASE} ${COMMIT}`,
     });
   });

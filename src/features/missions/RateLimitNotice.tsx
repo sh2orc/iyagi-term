@@ -1,11 +1,13 @@
 import type { Task } from "../../generated/Task";
 import { useI18n } from "../../i18n";
+import { endTimeText } from "../automation/automationSpec";
 import { StatusNotice } from "./StatusNotice";
 
 /** 해제/재시도 시각(알 수 없으면 "확인할 수 없음"). */
 function dispatchAfter(task: Task, language: string, unknown: string): string {
   const date = task.dispatch_after_unix_ms == null ? null : new Date(Number(task.dispatch_after_unix_ms));
-  return date && Number.isFinite(date.getTime()) ? date.toLocaleString(language) : unknown;
+  // 알림·자동 입력의 끝 시각과 같은 표기(오늘이면 시각만, 다른 날은 "Dec 12"처럼) — "12/11/2026, 8:17:43 AM"은 월·일이 모호했다.
+  return date && Number.isFinite(date.getTime()) ? endTimeText(date.getTime(), Date.now(), language) : unknown;
 }
 
 export function RateLimitNotice({ task, onChangeModel }: { task: Task; onChangeModel?: () => void }): JSX.Element | null {

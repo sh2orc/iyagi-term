@@ -700,7 +700,7 @@ export function MissionCreate(props: MissionCreateProps): JSX.Element {
   try {
     costSummary = dollarsToMicros(costCap) === null
       ? t("missions.create.costCapNone")
-      : t("missions.create.costCapSummary", { cap: costCap.trim() });
+      : t("missions.create.costCapSummary", { cap: costCap.trim().replace(/^\$\s*/, "") });
   } catch {
     costSummary = t("missions.create.costCapInvalidSummary");
   }

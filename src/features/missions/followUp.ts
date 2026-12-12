@@ -12,7 +12,7 @@ import type { Mission } from "../../generated/Mission";
 import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { readArtifactText } from "./bodyCache";
-import { getMissionClient } from "./clientAccess";
+import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 import { focusedRepositoryHint, openMissionCreate } from "./entry";
 
 export type NewMissionSource = "follow-up" | "same-goal";
@@ -47,9 +47,12 @@ export async function openNewMissionFrom(mission: Mission, source: NewMissionSou
     if (next.missionCreate !== previous.missionCreate || next.activeTabId !== previous.activeTabId
       || next.page !== previous.page || next.modal !== previous.modal) cancel();
   });
+  // 목표를 읽는 중 연결 대상이 바뀌면 이전 데몬의 목표로 새 작업을 열지 않는다.
+  const unsubscribeClient = subscribeMissionClient(cancel);
   function cancel() {
     if (cancelPendingOpen !== cancel) return;
     unsubscribe();
+    unsubscribeClient();
     cancelPendingOpen = null;
   }
   cancelPendingOpen = cancel;

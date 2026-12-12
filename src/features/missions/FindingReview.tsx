@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Finding } from "../../generated/Finding";
 import type { Mission } from "../../generated/Mission";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
@@ -20,6 +20,16 @@ export function FindingReview(props: Props): JSX.Element {
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // 저장 중 비활성이 된 단추에서 브라우저가 초점을 뺀다 — 끝나면 단추(실패, 다시 누를 수 있게)나 지적 항목(성공)으로 돌려준다.
+  const item = useRef<HTMLLIElement>(null);
+  const dismissButton = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
+  useEffect(() => {
+    if (busy || !returnFocus.current) return;
+    returnFocus.current = false;
+    if (document.activeElement !== null && document.activeElement !== document.body) return;
+    (saved ? item.current : dismissButton.current)?.focus();
+  }, [busy, saved]);
   const current = useRef(props);
   current.current = props;
   const submitting = useRef(false);
@@ -62,7 +72,7 @@ export function FindingReview(props: Props): JSX.Element {
     }
   };
 
-  return <li className={`finding-${finding.resolution}`} data-testid="finding-review" data-anchor={`finding:${finding.id}`} tabIndex={-1}>
+  return <li ref={item} className={`finding-${finding.resolution}`} data-testid="finding-review" data-anchor={`finding:${finding.id}`} tabIndex={-1}>
     <span className={`finding-severity severity-${finding.severity}`} data-testid="finding-severity">{severityLabel(t, finding.severity)}</span>
     {finding.path ? <span className="muted"> · {finding.path}{finding.line !== null ? `:${finding.line}` : ""}</span> : null}
     <pre className="mission-finding-body">{evidence.error ? t("missions.finding.bodyError") : evidence.text ?? "…"}</pre>
@@ -76,7 +86,8 @@ export function FindingReview(props: Props): JSX.Element {
         onChange={event => setReason(event.target.value)} data-testid="finding-reason" />
       <p id={`finding-reason-help-${finding.id}`} className="muted">{t("missions.finding.reasonHelp")}</p>
       {tooLarge ? <p id={`finding-reason-error-${finding.id}`} role="alert">{t("missions.finding.tooLarge")}</p> : null}
-      <button type="button" disabled={busy || !reason.trim() || tooLarge} onClick={() => void dismiss()} data-testid="finding-dismiss">
+      <button ref={dismissButton} type="button" disabled={busy || !reason.trim() || tooLarge}
+        onClick={() => { returnFocus.current = true; void dismiss(); }} data-testid="finding-dismiss">
         {t("missions.finding.dismiss")}
       </button>
     </div> : null}

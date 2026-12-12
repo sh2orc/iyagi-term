@@ -690,6 +690,12 @@ function MissionHeader(props: {
     }
   };
 
+  // 취소는 확인창을 연 단추로 초점을 돌려준다(중단은 메뉴 단추) — 누른 단추가 사라져 문서 맨 앞으로 빠졌다.
+  const dismissConfirm = (opener: string) => {
+    setConfirm(null);
+    menuRef.current?.querySelector<HTMLElement>(`[data-testid='${opener}']`)?.focus();
+  };
+
   const retryLast = () => {
     const action = lastAction.current;
     if (action === null) return;
@@ -817,7 +823,8 @@ function MissionHeader(props: {
             <button type="button" className="danger" disabled={blocked} onClick={() => void control("cancel")} data-testid="mission-cancel-ok">
               {t("missions.common.ok")}
             </button>
-            <button type="button" onClick={() => setConfirm(null)}>
+            {/* 되돌리기 어려운 동작이라 열리면 안전한 쪽(취소)에 초점을 둔다 — 아래 두 확인창도 같다. */}
+            <button type="button" autoFocus onClick={() => dismissConfirm("mission-control")}>
               {t("missions.common.cancel")}
             </button>
           </div>
@@ -829,7 +836,7 @@ function MissionHeader(props: {
             <button type="button" className="primary" disabled={blocked} onClick={() => void control("archive")} data-testid="mission-archive-ok">
               {t("missions.control.archive")}
             </button>
-            <button type="button" onClick={() => setConfirm(null)}>
+            <button type="button" autoFocus onClick={() => dismissConfirm("mission-archive")}>
               {t("missions.common.cancel")}
             </button>
           </div>
@@ -891,7 +898,7 @@ function MissionHeader(props: {
             <button type="button" className="danger" disabled={blocked} onClick={() => void deleteDraft()} data-testid="mission-draft-delete-ok">
               {t("missions.draft.delete")}
             </button>
-            <button type="button" onClick={() => setConfirm(null)}>
+            <button type="button" autoFocus onClick={() => dismissConfirm("mission-draft-delete")}>
               {t("missions.common.cancel")}
             </button>
           </div>

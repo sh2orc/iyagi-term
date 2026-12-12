@@ -2,12 +2,13 @@
  * mission 화면 공용 소형 도구(O16) — artifact 본문 비동기 훅과 시각 포맷.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
-import { getMissionClient } from "./clientAccess";
+import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 import { readArtifactText } from "./bodyCache";
 
 export { isInternalIntegration, isDeterministicIntegration } from "./executionKind";
+export { newRequestId } from "./requestId";
 
 export interface ArtifactTextState {
   /** null = 아직 로드 중이거나 실패. 빈 문자열 = 실제 빈 본문. */
@@ -21,34 +22,30 @@ export interface ArtifactTextState {
  */
 export function useArtifactText(ref: ArtifactRef | null): ArtifactTextState {
   const artifactId = ref?.id ?? null;
-  const [result, setResult] = useState<{ id: string; value: ArtifactTextState } | null>(null);
+  const client = useSyncExternalStore(subscribeMissionClient, getMissionClient, getMissionClient);
+  const [result, setResult] = useState<{ id: string; client: NonNullable<typeof client>; value: ArtifactTextState } | null>(null);
 
   useEffect(() => {
     setResult(null);
-    if (artifactId === null) return;
+    if (artifactId === null || !client) return;
     let alive = true;
-    const client = getMissionClient();
-    if (!client) {
-      setResult({ id: artifactId, value: { text: null, error: true } });
-      return;
-    }
     const byteLength = Number(ref?.bytes ?? 0);
     readArtifactText(client, artifactId, byteLength)
       .then((text) => {
-        if (alive) setResult({ id: artifactId, value: { text, error: false } });
+        if (alive) setResult({ id: artifactId, client, value: { text, error: false } });
       })
       .catch(() => {
-        if (alive) setResult({ id: artifactId, value: { text: null, error: true } });
+        if (alive) setResult({ id: artifactId, client, value: { text: null, error: true } });
       });
     return () => {
       alive = false;
     };
-    // ref?.id만 감시한다 — bytes는 같은 artifact에서 변하지 않는다.
+    // bytes는 같은 artifact에서 변하지 않는다. 다른 client의 같은 ID는 별도 본문이다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [artifactId]);
+  }, [artifactId, client]);
 
-  if (result && result.id === artifactId) return result.value;
-  return { text: artifactId === null ? "" : null, error: false };
+  if (result && result.id === artifactId && result.client === client) return result.value;
+  return { text: artifactId === null ? "" : null, error: artifactId !== null && client === null };
 }
 
 /** ISO 시각 → 현지 HH:MM(보고 링크의 시간 표기). */
@@ -72,13 +69,6 @@ export function minutesSince(iso: string | null): number {
   const then = new Date(iso).getTime();
   if (Number.isNaN(then)) return 0;
   return Math.max(1, Math.floor((Date.now() - then) / 60000));
-}
-
-/** 새 request_id — mutation 멱등 키(01 §2). */
-export function newRequestId(): string {
-  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-    ? crypto.randomUUID()
-    : `req-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
 /**

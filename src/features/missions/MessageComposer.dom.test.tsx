@@ -209,7 +209,7 @@ it("동시에 열린 같은 수신자의 입력창은 하나의 전송만 시작
   const first = await s.mount(), second = await s.mount();
   setValue(s.input(first), "동시에 보내지 않기");
   act(() => { s.button(first).click(); s.button(second).click(); }); await flushAsync(12);
-  expect(send).toHaveBeenCalledTimes(1); expect(s.input(second).disabled).toBe(true);
+  expect(send).toHaveBeenCalledTimes(1); expect(s.input(second).readOnly).toBe(true);
   resolve({ mission_id: s.mission.id, revision: "2", event_seq: "1", entity_ids: [] }); await flushAsync();
   expect(s.input(first).value).toBe(""); expect(s.input(second).value).toBe(""); first.unmount(); second.unmount();
 });
@@ -301,3 +301,19 @@ it("멈추는 중·보관된 작업의 입력창은 상태별 이유를 보이�
   ui.unmount();
 });
 
+
+it("보내는 동안 입력창은 읽기 전용일 뿐 비활성이 되지 않는다 — 비활성이 되면 브라우저가 초점을 빼 Enter로 보낸 뒤 이어 쓸 수 없었다", async () => {
+  const s = await setup("lead");
+  let resolve!: (value: Awaited<ReturnType<typeof s.client.missionMessage>>) => void;
+  vi.spyOn(s.client, "missionMessage").mockImplementation(() => new Promise(r => { resolve = r; }));
+  const ui = await s.mount();
+  const input = s.input(ui);
+  input.focus();
+  setValue(input, "이어서 쓸 메시지");
+  pressKey(input, "Enter"); await flushAsync(12);
+  expect(s.button(ui).disabled).toBe(true);
+  expect(input.disabled).toBe(false); expect(input.readOnly).toBe(true);
+  resolve({ mission_id: s.mission.id, revision: "2", event_seq: "1", entity_ids: [] }); await flushAsync();
+  expect(input.value).toBe(""); expect(input.readOnly).toBe(false); expect(document.activeElement).toBe(input);
+  ui.unmount();
+});

@@ -66,7 +66,8 @@ export { parseCommandArgs } from "../app/commandArgs";
 /** Parse dollars without floating-point rounding or accepting NaN/negative caps. */
 export function dollarsToMicros(text: string): string | null {
   if (!text.trim()) return null;
-  const match=/^(\d+)(?:\.(\d{1,6}))?$/.exec(text.trim());
+  // A leading $ is how people write a USD amount; the field is labelled USD anyway.
+  const match=/^\$?\s*(\d+)(?:\.(\d{1,6}))?$/.exec(text.trim());
   if (!match) throw new Error("invalid_cost");
   const value=BigInt(match[1])*1_000_000n+BigInt((match[2] ?? "").padEnd(6,"0"));
   if (value<=0n || value>9_223_372_036_854_775_807n) throw new Error("invalid_cost");

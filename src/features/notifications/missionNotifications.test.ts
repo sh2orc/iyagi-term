@@ -5,7 +5,9 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Decision } from "../../generated/Decision";
+import type { Message } from "../../generated/Message";
 import type { Mission } from "../../generated/Mission";
+import { t } from "../../i18n";
 import { resetMissionStoreForTests, useMissionStore } from "../missions/store";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { missionNotificationId, startMissionNotifications } from "./missionNotifications";
@@ -129,6 +131,46 @@ describe("mission notifications — snapshot 경로(결정 id)", () => {
     useMissionStore.setState((s) => ({ decisions: { ...s.decisions } }));
     setMission(mission({ open_decision_count: 5, revision: "9" }));
     expect(ids()).toHaveLength(1);
+  });
+
+  it("전달되지 못한 결정 답변은 메시지 id로 한 번만 알리고, 처음 본 snapshot의 실패는 기준선이다", () => {
+    const answered = (id: string, messageId: string) => decision(id, {
+      state: "answered", answer_message_id: messageId, selected_option_id: "keep",
+      options: [{ id: "keep", label: "기존 API 유지" }],
+    });
+    const message = (id: string, delivery: Message["delivery"]) =>
+      ({ id, mission_id: "m-1", role: "system", delivery }) as Message;
+    setMission(mission());
+    stop = startMissionNotifications(useMissionStore, { now: () => START });
+    useMissionStore.setState({
+      decisions: { "d-old": answered("d-old", "msg-old"), "d-1": answered("d-1", "msg-1") },
+      messages: { "msg-old": message("msg-old", "rejected"), "msg-1": message("msg-1", "queued") },
+    });
+    syncRecord();
+    expect(ids()).toEqual([]);
+
+    useMissionStore.setState((s) => ({ messages: { ...s.messages, "msg-1": message("msg-1", "rejected") } }));
+    expect(ids()).toEqual([missionNotificationId("m-1", "deliveryFailed", "msg-1")]);
+    expect(useNotificationStore.getState().items[0]).toMatchObject({
+      kind: "mission", missionId: "m-1", missionEvent: "deliveryFailed", messageId: "msg-1", title: "로그인 기능",
+      detail: t("missions.lead.decisionAnswer", { option: "기존 API 유지" }),
+    });
+    // 실패처럼 알림 센터에만 — 데스크톱 알림은 사용자의 손이 필요한 사건만.
+    expect(desktop.calls).toEqual([]);
+
+    // 같은 snapshot이 다시 와도 중복 없음, 처음부터 실패로 도착한 새 답변은 알린다.
+    useMissionStore.setState((s) => ({
+      decisions: { ...s.decisions, "d-2": answered("d-2", "msg-2") },
+      messages: { ...s.messages, "msg-2": message("msg-2", "rejected") },
+    }));
+    expect(ids()).toEqual([
+      missionNotificationId("m-1", "deliveryFailed", "msg-2"),
+      missionNotificationId("m-1", "deliveryFailed", "msg-1"),
+    ]);
+    // 사용자가 지운 알림은 다음 snapshot에서 되살아나지 않는다.
+    useNotificationStore.getState().clear();
+    useMissionStore.setState((s) => ({ messages: { ...s.messages } }));
+    expect(ids()).toEqual([]);
   });
 
   it("사용자가 그 작업 탭을 보고 있으면 남기지 않는다", () => {

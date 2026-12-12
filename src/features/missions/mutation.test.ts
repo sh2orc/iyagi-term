@@ -69,6 +69,45 @@ describe("mutateWithResync", () => {
     expect(revisions).toEqual(["7", "9"]);
   });
 
+  it("동기화 client가 없어 실패하면 오래된 mission으로 다시 요청하지 않는다", async () => {
+    seedMission("7");
+    const first = conflict();
+    const attempt = vi.fn(() => Promise.reject(first));
+
+    await expect(mutateWithResync("mission-1", attempt)).rejects.toBe(first);
+    expect(useMissionStore.getState().sync["mission-1"].error).not.toBeNull();
+    expect(attempt).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { loading: true, dirty: false, error: null },
+    { loading: false, dirty: true, error: null },
+    { loading: false, dirty: false, error: "offline" },
+  ])("동기화가 미완료이거나 실패한 상태에서는 새 revision이 보여도 재시도하지 않는다: %o", async (state) => {
+    seedMission("7");
+    useMissionStore.setState({ syncMission: async (missionId) => {
+      useMissionStore.setState((s) => ({
+        missions: { ...s.missions, [missionId]: { ...s.missions[missionId], revision: "9" } },
+        sync: { ...s.sync, [missionId]: { atSeq: "9", revision: "9", hintSeq: null, ...state } },
+      }));
+    } });
+    const first = conflict();
+    const attempt = vi.fn(() => Promise.reject(first));
+
+    await expect(mutateWithResync("mission-1", attempt)).rejects.toBe(first);
+    expect(attempt).toHaveBeenCalledTimes(1);
+  });
+
+  it("동기화해도 충돌한 revision 그대로면 재시도하지 않는다", async () => {
+    seedMission("7");
+    installSync("7");
+    const first = conflict();
+    const attempt = vi.fn(() => Promise.reject(first));
+
+    await expect(mutateWithResync("mission-1", attempt)).rejects.toBe(first);
+    expect(attempt).toHaveBeenCalledTimes(1);
+  });
+
   it("재시도도 충돌하면 원래 오류를 던지고 더 시도하지 않는다", async () => {
     seedMission("7");
     const sync = installSync("8");

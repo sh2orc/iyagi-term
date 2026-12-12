@@ -6,10 +6,10 @@
  * 앞/뒤 일부만 `artifact.read`(페이지 4 KiB 이하)로 읽고 캐시하지 않는다.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 import type { DaemonClient } from "../daemon/client";
-import { getMissionClient } from "./clientAccess";
+import { getMissionClient, subscribeMissionClient } from "./clientAccess";
 
 /** 이 크기 이하는 전체를 보여 준다. */
 export const EXCERPT_FULL_MAX_BYTES = 64 * 1024;
@@ -51,12 +51,15 @@ async function readRange(
     });
     const bytes = decodeBase64(page.data_b64);
     const next = Number(page.next_offset);
+    if (!Number.isSafeInteger(next) || next !== position + bytes.byteLength || next > end || (!page.complete && next === position)) {
+      throw new Error("Artifact cursor does not match the received bytes");
+    }
+    if (page.complete && next < end) throw new Error("Artifact ended before the expected length");
     if (bytes.byteLength > 0) {
       chunks.push(bytes);
       total += bytes.byteLength;
     }
     if (page.complete) break;
-    if (!Number.isSafeInteger(next) || next <= position) throw new Error("Artifact cursor did not advance");
     position = next;
   }
   const joined = new Uint8Array(Math.min(total, length));
@@ -111,31 +114,29 @@ export interface ArtifactExcerptState {
 /** ref가 null이면 읽지 않는다(접힌 로그는 펼칠 때만 읽는다). */
 export function useArtifactExcerpt(ref: ArtifactRef | null): ArtifactExcerptState {
   const artifactId = ref?.id ?? null;
-  const [state, setState] = useState<ArtifactExcerptState>({ excerpt: null, error: false });
+  const client = useSyncExternalStore(subscribeMissionClient, getMissionClient, getMissionClient);
+  const [state, setState] = useState<{
+    id: string;
+    client: NonNullable<typeof client>;
+    value: ArtifactExcerptState;
+  } | null>(null);
   useEffect(() => {
-    if (!ref) {
-      setState({ excerpt: null, error: false });
-      return;
-    }
-    const client = getMissionClient();
-    if (!client) {
-      setState({ excerpt: null, error: true });
-      return;
-    }
+    setState(null);
+    if (!ref || !client) return;
     let alive = true;
-    setState({ excerpt: null, error: false });
     readArtifactExcerpt(client, ref)
       .then((excerpt) => {
-        if (alive) setState({ excerpt, error: false });
+        if (alive) setState({ id: ref.id, client, value: { excerpt, error: false } });
       })
       .catch(() => {
-        if (alive) setState({ excerpt: null, error: true });
+        if (alive) setState({ id: ref.id, client, value: { excerpt: null, error: true } });
       });
     return () => {
       alive = false;
     };
-    // artifact id만 감시한다 — 같은 artifact의 bytes는 바뀌지 않는다.
+    // 같은 client의 artifact는 불변이지만, 다른 client의 같은 ID는 다른 본문일 수 있다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [artifactId]);
-  return state;
+  }, [artifactId, client]);
+  if (state && state.id === artifactId && state.client === client) return state.value;
+  return { excerpt: null, error: artifactId !== null && client === null };
 }

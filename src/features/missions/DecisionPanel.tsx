@@ -212,6 +212,9 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
   const composingRef = useRef(false);
   const limitsRef = useRef<HTMLDivElement | null>(null);
   const lastAnswer = useRef<{ optionId: string | null; withText: boolean } | null>(null);
+  // 보내는 동안 보내기·선택지 단추가 비활성이 되어 브라우저가 초점을 뺀다 — 끝나고 단추가 남아 있으면(실패) 그리로 돌려준다.
+  const answerFocus = useRef<HTMLElement | null>(null);
+  const panelRef = useRef<HTMLElement | null>(null);
 
   const obsolete = decision.state === "obsolete";
   const closed = obsolete || decision.state === "answered";
@@ -329,6 +332,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
       setError(missionError(t, new Error(t("missions.sync.noClient"))));
       return;
     }
+    answerFocus.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
     setBusy(true);
     setError(null);
     try {
@@ -353,6 +357,16 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
       setBusy(false);
     }
   };
+
+  useEffect(() => {
+    const target = answerFocus.current;
+    if (busy || !target) return;
+    answerFocus.current = null;
+    if (document.activeElement !== null && document.activeElement !== document.body) return;
+    // 오류 알림의 다시 시도는 보내는 동안 알림째 사라진다 — 또 실패하면 새 알림의 행동 단추로 옮긴다.
+    (target.isConnected ? target
+      : panelRef.current?.querySelector<HTMLElement>('[data-testid="decision-footer"] > [data-testid="mission-error"] [data-testid="mission-error-action"]'))?.focus();
+  }, [busy]);
 
   const chooseOption = (option: DecisionOption) => {
     if (option.id === "change_model" && task) {
@@ -395,6 +409,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
 
   return (
     <section
+      ref={panelRef}
       className={`mission-decision mission-decision-bounded${obsolete ? " obsolete" : ""}${decision.blocking ? " blocking" : ""}`}
       aria-labelledby={`decision-question-${decision.id}`}
       data-testid="decision-panel"
@@ -460,24 +475,26 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
       ) : null}
       {integrationConflict && question.error ? <p className="mission-area-error">{t("missions.decision.questionError")}</p> : null}
 
-      {proposal && proposal.tasks.length > 0 ? (
+      {proposal && (proposal.tasks.length > 0 || proposal.retire.length > 0) ? (
         <div data-testid="decision-plan">
-          <strong>{t("missions.decision.plan.tasks")}</strong>
-          <ol className="mission-decision-plan">
-            {proposal.tasks.map((item) => {
-              const deps = item.dependsOn.map(titleOf).filter((title): title is string => title !== null);
-              return (
-                <li key={item.id} data-testid="decision-plan-task">
-                  <span>{item.title}</span>{" "}
-                  <span className="mission-plan-meta">
-                    · {roleLabel(t, item.role)}
-                    {item.required ? null : ` · ${t("missions.decision.plan.optional")}`}
-                    {deps.length > 0 ? ` · ${t("missions.decision.plan.dependsOn", { titles: deps.join(", ") })}` : null}
-                  </span>
-                </li>
-              );
-            })}
-          </ol>
+          {proposal.tasks.length > 0 ? <>
+            <strong>{t("missions.decision.plan.tasks")}</strong>
+            <ol className="mission-decision-plan">
+              {proposal.tasks.map((item) => {
+                const deps = item.dependsOn.map(titleOf).filter((title): title is string => title !== null);
+                return (
+                  <li key={item.id} data-testid="decision-plan-task">
+                    <span>{item.title}</span>{" "}
+                    <span className="mission-plan-meta">
+                      · {roleLabel(t, item.role)}
+                      {item.required ? null : ` · ${t("missions.decision.plan.optional")}`}
+                      {deps.length > 0 ? ` · ${t("missions.decision.plan.dependsOn", { titles: deps.join(", ") })}` : null}
+                    </span>
+                  </li>
+                );
+              })}
+            </ol>
+          </> : null}
           {proposal.retire.length > 0 ? (
             <p className="muted">
               {t("missions.decision.plan.retire", { titles: proposal.retire.map(titleOf).filter((title): title is string => title !== null).join(", ") || String(proposal.retire.length) })}
@@ -519,7 +536,8 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
           <textarea
             value={text}
             rows={3}
-            disabled={busy}
+            // 보내는 동안은 읽기 전용만 — disabled면 브라우저가 초점을 빼서 Ctrl+Enter로 보낸 뒤 이어 쓰거나 다시 보낼 수 없었다.
+            readOnly={busy}
             placeholder={t("missions.decision.text.placeholder")}
             data-testid="decision-text"
             onChange={(event) => setText(event.target.value)}

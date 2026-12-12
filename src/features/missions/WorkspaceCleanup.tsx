@@ -7,7 +7,7 @@
  *   mission revision과 무관한 요청이라 mutateWithResync를 쓰지 않는다.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { WorkspaceCleanupResult } from "../../generated/WorkspaceCleanupResult";
 import type { WorkspaceUsageEntry } from "../../generated/WorkspaceUsageEntry";
 import type { WorkspaceUsageResult } from "../../generated/WorkspaceUsageResult";
@@ -40,12 +40,16 @@ export function useWorkspaceUsage(missionId: string | null, enabled = true): Wor
   useEffect(() => {
     if (!enabled) return;
     const client = getMissionClient();
-    if (!client) return;
+    if (!client) {
+      setUsage(null);
+      return;
+    }
     let alive = true;
     let pending: Promise<WorkspaceUsageResult>;
     try {
       pending = client.workspaceUsage({ mission_id: missionId });
     } catch {
+      setUsage(null);
       return;
     }
     Promise.resolve(pending).then(
@@ -74,11 +78,21 @@ export interface WorkspaceCleanupProps {
 }
 
 export function WorkspaceCleanup(props: WorkspaceCleanupProps): JSX.Element | null {
+  return <WorkspaceCleanupForMission key={props.missionId} {...props} />;
+}
+
+function WorkspaceCleanupForMission(props: WorkspaceCleanupProps): JSX.Element | null {
   const { t } = useI18n();
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<MissionUiError | null>(null);
   const [result, setResult] = useState<WorkspaceCleanupResult | null>(null);
+  const trigger = useRef<HTMLButtonElement | null>(null);
+  // 작업 취소 확인창(RunDetail)처럼 취소는 초점을 정리 단추로 돌려준다 — 누른 단추가 사라져 문서 맨 앞으로 빠졌다.
+  const dismiss = () => {
+    setConfirmOpen(false);
+    trigger.current?.focus();
+  };
   const titleId = `workspace-cleanup-title-${props.missionId}`;
 
   const cleanup = async () => {
@@ -151,6 +165,7 @@ export function WorkspaceCleanup(props: WorkspaceCleanupProps): JSX.Element | nu
       <div className="mission-workspace-cleanup" data-testid="workspace-cleanup">
         {summary}
         <button
+          ref={trigger}
           type="button"
           className="mission-workspace-cleanup-button"
           disabled={busy}
@@ -175,7 +190,8 @@ export function WorkspaceCleanup(props: WorkspaceCleanupProps): JSX.Element | nu
               <button type="button" className="danger" onClick={() => void cleanup()} data-testid="workspace-cleanup-ok">
                 {t("missions.workspaceCleanup.confirmOk")}
               </button>
-              <button type="button" onClick={() => setConfirmOpen(false)} data-testid="workspace-cleanup-cancel">
+              {/* 지우는 동작이라 열리면 안전한 쪽(취소)에 초점을 둔다. */}
+              <button type="button" autoFocus onClick={dismiss} data-testid="workspace-cleanup-cancel">
                 {t("missions.common.cancel")}
               </button>
             </div>

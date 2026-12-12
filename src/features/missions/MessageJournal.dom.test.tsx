@@ -5,7 +5,8 @@ import { MessageRecovery } from "./MessageRecovery";
 import { getMessageJournal, messageScope, setMessageJournalForTests } from "./messageJournal";
 import { resetMessageDraftsForTests } from "./messageSubmission";
 import { uploadTextArtifact } from "./artifactUpload";
-import { t } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
+import { RpcClientError } from "../daemon/client";
 import { click, fakeMessage, fakeMission, flushAsync, installMockClient, memoryMessageJournalForTests, renderUi, resetAllMissionState, seedStore, setValue } from "./testSupport";
 
 beforeEach(resetAllMissionState);
@@ -194,4 +195,21 @@ it("이전 복구 읽기가 늦게 끝나도 새 화면 상태를 덮어쓰지 �
   const next = await s.mount(); setValue(s.input(next), "새 화면의 초안");
   release(null); await flushAsync(5);
   expect(s.input(next).value).toBe("새 화면의 초안"); next.unmount();
+});
+
+it.each([false, true])("데몬 거절·응답 없음은 원문 코드 대신 작업 화면의 사람 문장으로 보인다: replacement=%s", async replacement => {
+  useI18nStore.setState({ language: "ko" });
+  const s = await setup(replacement);
+  vi.spyOn(s.client, "missionMessage")
+    .mockRejectedValueOnce(new RpcClientError("REVISION_CONFLICT", "expected revision 3 does not match current revision 4"))
+    .mockRejectedValueOnce(new RpcClientError("DAEMON_UNAVAILABLE", "daemon request timed out after 5000 ms", true));
+  const ui = await s.mount();
+  const alertText = () => ui.container.querySelector('[role="alert"]')?.textContent;
+  setValue(s.input(ui), "문서도 고쳐 주세요"); click(s.button(ui)); await flushAsync(12);
+  // 거절이 확인되면 전송 실패 문장, 응답을 못 받았으면 저장 확인 필요 문장 — 어느 쪽이든 원문 코드는 없다.
+  expect(alertText()).toBe(t("missions.lead.sendError", { message: t("missions.error.code.revisionConflict") }));
+  click(s.button(ui)); await flushAsync(12);
+  expect(alertText()).toBe(t("missions.composer.receiptError", { message: t("missions.error.code.connection") }));
+  expect(alertText()).not.toMatch(/DAEMON_UNAVAILABLE|timed out/);
+  ui.unmount();
 });

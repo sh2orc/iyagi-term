@@ -67,13 +67,16 @@ export function formatMissionUpdatedAt(iso: string, now: Date = new Date()): str
 }
 
 /** 검색어 일치(제목·저장소 경로·저장소 이름, 대소문자 무시). */
+// macOS가 만든 한글 폴더 이름은 자모가 풀린 NFD로 오기도 한다 — 입력기 검색어(NFC)와 같은 글자인데 찾지 못했다.
+const fold = (text: string): string => text.normalize("NFC").toLowerCase();
+
 export function missionMatchesQuery(mission: Pick<Mission, "title" | "repository_path">, query: string): boolean {
-  const needle = query.trim().toLowerCase();
+  const needle = fold(query.trim());
   if (needle.length === 0) return true;
   return (
-    mission.title.toLowerCase().includes(needle) ||
-    mission.repository_path.toLowerCase().includes(needle) ||
-    repositoryName(mission.repository_path).toLowerCase().includes(needle)
+    fold(mission.title).includes(needle) ||
+    fold(mission.repository_path).includes(needle) ||
+    fold(repositoryName(mission.repository_path)).includes(needle)
   );
 }
 
@@ -460,6 +463,7 @@ function MissionListRow(props: {
           <button
             type="button"
             className="mission-list-unarchive"
+            aria-label={t("missions.list.unarchiveFor", { title: mission.title || t("missions.tabTitle"), repository: repositoryName(mission.repository_path) })}
             disabled={props.busy}
             onClick={() => props.onUnarchive(mission)}
             data-testid="mission-list-unarchive"

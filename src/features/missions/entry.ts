@@ -7,11 +7,12 @@
  */
 
 import { findLeaf } from "../terminal/splitTree";
+import { normalizeHostId } from "../bridge/hostKeys";
 import { useWorkbenchStore, type PaneMeta, type WorkbenchState } from "../../store/workbenchStore";
 
-/** pane이 가리키는 저장소 후보: git 최상위 경로, 없으면 cwd(빈 문자열은 없는 값). */
-export function paneRepositoryHint(pane: Pick<PaneMeta, "cwd" | "project"> | null | undefined): string | null {
-  if (!pane) return null;
+/** Mission creation uses the local daemon, so only local pane paths are valid hints. */
+export function paneRepositoryHint(pane: Pick<PaneMeta, "cwd" | "project" | "hostId"> | null | undefined): string | null {
+  if (!pane || normalizeHostId(pane.hostId) !== "local") return null;
   return pane.project || pane.cwd || null;
 }
 

@@ -223,6 +223,69 @@ describe("missionStore — syncMission", () => {
     await useMissionStore.getState().syncMission("m-1");
     expect(Object.keys(useMissionStore.getState().tasks)).toEqual(["t-1"]);
   });
+
+  it.each(["success", "failure"] as const)("연결 교체 후 이전 조회의 늦은 %s는 새 작업 상태를 덮지 않는다", async (outcome) => {
+    let finishOld!: (value: SnapshotPage) => void;
+    let failOld!: (reason: Error) => void;
+    fake.script = () => new Promise((resolve, reject) => { finishOld = resolve; failOld = reject; });
+    const oldRequest = useMissionStore.getState().syncMission("m-1");
+    const fresh = defer<SnapshotPage>();
+    const replacement = new FakeMissionClient();
+    replacement.script = () => fresh.promise;
+    const oldStop = stop;
+    stop = startMissionSync(clientOf(replacement));
+    fake.emit({ kind: "mission.changed", payload: { mission_id: "m-1", latest_seq: "100" } });
+    expect(useMissionStore.getState().sync["m-1"]?.hintSeq).toBeNull();
+    oldStop(); // 이전 연결의 해제가 새 연결까지 끊지 않는다.
+    expect(replacement.snapshotCalls).toHaveLength(1);
+    const newRequest = useMissionStore.getState().syncMission("m-1");
+    fresh.resolve(page([missionEntity("m-1", "새 연결의 작업"), taskEntity("new", 1, "running")], null, "new", "20"));
+    await newRequest;
+
+    if (outcome === "success") finishOld(page([missionEntity("m-1", "오래된 작업"), taskEntity("old", 1, "failed")], "1"));
+    else failOld(new Error("old connection failed"));
+    await oldRequest;
+    expect(fake.snapshotCalls).toHaveLength(1); // 이전 연결의 다음 페이지는 더 요청하지 않는다.
+    expect(useMissionStore.getState().missions["m-1"]).toMatchObject({ title: "새 연결의 작업" });
+    expect(Object.keys(useMissionStore.getState().tasks)).toEqual(["new"]);
+    expect(useMissionStore.getState().sync["m-1"]).toMatchObject({ atSeq: "20", loading: false, error: null });
+  });
+
+  it("동기화 도중 연결이 끊기면 로딩을 풀고 같은 client의 재연결에서 다시 읽는다", async () => {
+    const old = defer<SnapshotPage>();
+    fake.script = vi.fn<FakeMissionClient["script"]>()
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValue(page([missionEntity("m-1", "재연결 후")], null, "new", "20"));
+    const oldRequest = useMissionStore.getState().syncMission("m-1");
+    stop();
+    expect(useMissionStore.getState().sync["m-1"]?.loading).toBe(false);
+    old.resolve(page([missionEntity("m-1", "끊기기 전")], null));
+    await oldRequest;
+    expect(useMissionStore.getState().missions["m-1"]).toBeUndefined();
+
+    stop = startMissionSync(clientOf(fake));
+    await useMissionStore.getState().syncMission("m-1");
+    expect(fake.snapshotCalls).toHaveLength(2);
+    expect(useMissionStore.getState().missions["m-1"]).toMatchObject({ title: "재연결 후" });
+    expect(useMissionStore.getState().sync["m-1"]).toMatchObject({ atSeq: "20", loading: false, error: null });
+  });
+
+  it("같은 client로 구독을 교체한 뒤 이전 구독을 해제해도 새 동기화는 유지된다", async () => {
+    const old = defer<SnapshotPage>();
+    fake.script = vi.fn<FakeMissionClient["script"]>()
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValue(page([missionEntity("m-1", "새 구독")], null, "new", "20"));
+    const oldRequest = useMissionStore.getState().syncMission("m-1");
+    const oldStop = stop;
+    stop = startMissionSync(clientOf(fake));
+    oldStop();
+    await useMissionStore.getState().syncMission("m-1");
+    old.resolve(page([missionEntity("m-1", "이전 구독")], null));
+    await oldRequest;
+    expect(fake.snapshotCalls).toHaveLength(2);
+    expect(useMissionStore.getState().missions["m-1"]).toMatchObject({ title: "새 구독" });
+    expect(useMissionStore.getState().sync["m-1"]).toMatchObject({ atSeq: "20", loading: false, error: null });
+  });
 });
 
 describe("missionStore — applyEventHint / startMissionSync", () => {

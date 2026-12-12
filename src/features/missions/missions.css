@@ -50,13 +50,17 @@
 .mission-cost-policy label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
 .mission-cost-policy input, .mission-cost-policy select { max-width: 100%; min-width: 0; }
 
+/* 두 줄까지 접는다 — 한 줄 말줄임은 창이 1200px 아래면 만들 때 붙는 제목(목표 첫 줄 48자)도 잘랐고,
+   탭 제목도 잘려 이 화면 어디서도 전체 제목을 볼 수 없었다. 짧은 제목은 그대로 한 줄이다. */
 .mission-header-title h2 {
   margin: 0;
   font-size: 14px;
   font-weight: 600;
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
   max-width: 40vw;
 }
 
@@ -1194,6 +1198,8 @@
 .mission-guide p { line-height: 1.6; }
 .mission-guide-trouble { margin-top: 8px; }
 .mission-guide-trouble > summary { font-weight: 500; }
+.mission-guide-trouble h4 { margin: 12px 0 4px; }
+.mission-guide-trouble section > p { margin: 0; }
 
 /* ---- 설정 → AI 작업 ----------------------------------------------------
  * 카드 하나 = 설정 항목 하나. 카드마다 제목 아래 한 줄 설명을 두고, 그 안의

@@ -127,6 +127,36 @@ describe("MissionAgentView 조회 실패 복구", () => {
   });
 });
 
+describe("MissionAgentView 다시 시도 초점", () => {
+  it("다시 시도가 또 실패하면 새 알림의 다시 시도로 초점을 옮긴다 — 예전에는 문서로 빠져 Enter가 먹히지 않았다", async () => {
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    const client = installMockClient();
+    const refused = new RpcClientError("INTERNAL", "socket closed");
+    vi.spyOn(client, "missionSnapshot").mockRejectedValueOnce(refused).mockRejectedValueOnce(refused);
+    const stop = startMissionSync(client);
+    const ui = renderUi(<MissionAgentView missionId={mission.id} taskId={task.id} />);
+    try {
+      await flushAsync(2);
+      const retry = ui.container.querySelector<HTMLButtonElement>('[data-testid="mission-error-action"]')!;
+      retry.focus();
+      click(retry);
+      expect(retry.isConnected).toBe(false);
+      // 브라우저는 지워진 단추의 초점을 문서로 돌린다 — happy-dom에서도 같은 자리에서 시작하게 맞춘다.
+      const sink = document.body.appendChild(document.createElement("input"));
+      sink.focus();
+      sink.remove();
+      await flushAsync(2);
+      const again = ui.container.querySelector<HTMLButtonElement>('[data-testid="mission-error-action"]');
+      expect(again).not.toBeNull();
+      expect(document.activeElement).toBe(again);
+    } finally {
+      ui.unmount();
+      stop();
+    }
+  });
+});
+
 describe("MissionAgentView 머리글 목표", () => {
   async function headerGoal(goal: string): Promise<Element> {
     const client = installMockClient();

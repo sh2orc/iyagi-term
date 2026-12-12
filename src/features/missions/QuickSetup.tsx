@@ -366,6 +366,16 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
     }
   };
 
+  // 감지·팀 만들기 동안 단추가 비활성이 되어 브라우저가 초점을 뺀다 — 끝나면 누른 단추로 돌려준다.
+  const actionFocus=useRef<HTMLElement|null>(null);
+  const rememberFocus=()=>{actionFocus.current=document.activeElement instanceof HTMLElement && document.activeElement!==document.body ? document.activeElement : null;};
+  useEffect(()=>{
+    const target=actionFocus.current;
+    if (loading || busy!==null || !target) return;
+    actionFocus.current=null;
+    if ((document.activeElement===null || document.activeElement===document.body) && target.isConnected) target.focus();
+  },[loading,busy]);
+
   const render=(message: Message)=>"text" in message ? message.text : t(message.key,message.params);
   const routes=setupRoutes(runtimes);
   return <section className={`mission-quick-setup${compact?" is-compact":""}`} data-testid="mission-quick-setup" data-setting-id={settingId} aria-busy={loading || busy!==null}>
@@ -375,7 +385,7 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
     </>}
     <div className="mission-quick-setup-toolbar">
       {loading?<span className="muted">{t("missions.quickSetup.detecting")}</span>:null}
-      <button type="button" disabled={loading || busy!==null} onClick={()=>{readZaiKey();void detect();}}>{t("missions.quickSetup.redetect")}</button>
+      <button type="button" disabled={loading || busy!==null} onClick={()=>{rememberFocus();readZaiKey();void detect();}}>{t("missions.quickSetup.redetect")}</button>
     </div>
     {detectError?<p role="alert" className="mission-area-error">{t("missions.quickSetup.detectFailed",{error:detectError})}</p>:null}
     {routes.length>0?<div className="mission-quick-setup-cards">
@@ -387,7 +397,7 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
         }}
         consented={!!route.detected.version && consents[route.key]===route.detected.version}
         onConsent={accepted=>setConsents(previous=>({...previous,[route.key]:accepted && route.detected.version ? route.detected.version : undefined}))}
-        busy={busy!==null || loading} running={busy===route.key} onCreate={()=>void createTeam(route)}
+        busy={busy!==null || loading} running={busy===route.key} onCreate={()=>{rememberFocus();void createTeam(route);}}
         status={status?.route===route.key ? {tone:status.tone,text:render(status.message)} : null}/>)}
     </div>:null}
   </section>;

@@ -702,3 +702,31 @@ it("Z.ai 키가 없으면 카드가 이유를 말하며 잠기고, 키를 등록
       .toBe(t("missions.quickSetup.experimental.consentRequired"));
   } finally { removeBridge(); handle.unmount(); }
 });
+
+it("다시 찾기가 끝나면 그 단추로 초점을 돌려준다 — 찾는 동안 비활성이 되며 브라우저가 초점을 빼, 다음 Tab·Enter가 엉뚱한 데서 시작했다", async () => {
+  const runtimes = [detected({ runtime: "codex", proven_model_id: "gpt-5.6-luna", verified_roles: [...allRoles] })];
+  const { stub, client } = stubClient({ runtimes });
+  const handle = renderUi(<QuickSetup client={client} />);
+  try {
+    await flushAsync();
+    let finish = () => {};
+    stub.runtimeDetect.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ runtimes }); }));
+    const redetect = button(handle.container, "missions.quickSetup.redetect");
+    redetect.focus();
+    click(redetect);
+    expect(redetect.disabled).toBe(true);
+    // 브라우저는 초점이 있던 단추가 비활성이 되면 초점을 뺀다. happy-dom은 빼지 않고 비활성 단추의 blur()도
+    // 무시하므로, 잠깐 둔 칸에 초점을 줬다 지워 초점을 문서로 떨어뜨린다.
+    const sink = document.body.appendChild(document.createElement("input"));
+    sink.focus();
+    sink.remove();
+    expect(document.activeElement).toBe(document.body);
+    // 감지 요청은 클릭 뒤 마이크로태스크에서 나간다 — 나간 뒤에 끝낸다.
+    await flushAsync();
+    expect(stub.runtimeDetect).toHaveBeenCalledTimes(2);
+    finish();
+    await flushAsync();
+    expect(redetect.disabled).toBe(false);
+    expect(document.activeElement).toBe(redetect);
+  } finally { handle.unmount(); }
+});

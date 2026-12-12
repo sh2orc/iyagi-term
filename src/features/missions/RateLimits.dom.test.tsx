@@ -2,6 +2,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { RateLimitNotice, RetryNotice } from "./RateLimitNotice";
 import { click, fakeMission, fakeTask, renderUi, resetAllMissionState } from "./testSupport";
 import { t, useI18nStore } from "../../i18n";
+import { endTimeText } from "../automation/automationSpec";
 
 beforeEach(resetAllMissionState);
 
@@ -10,7 +11,7 @@ it.each(["ko", "en"] as const)("%s 자동 재시도 시각과 보존되는 실�
   const after = Date.UTC(2026, 8, 16, 10, 30);
   const task = fakeTask(fakeMission().id, "blocked", { blocked_code: "transient_retry", dispatch_after_unix_ms: String(after) });
   const ui = renderUi(<RetryNotice task={task} />);
-  expect(ui.container.textContent).toContain(new Date(after).toLocaleString(language));
+  expect(ui.container.textContent).toContain(endTimeText(after, Date.now(), language));
   expect(ui.container.textContent).toContain(t("missions.retry.options"));
   expect(ui.container.querySelector("button")).toBeNull();
   ui.unmount();
@@ -26,10 +27,30 @@ it.each(["ko", "en"] as const)("%s 해제 시각과 이전 실패 복구의 차�
   const reset = Date.UTC(2026, 8, 16, 10, 30);
   const task = fakeTask(fakeMission().id, "blocked", { blocked_code: "provider_rate_limited", dispatch_after_unix_ms: String(reset) });
   const ui = renderUi(<RateLimitNotice task={task} />);
-  expect(ui.container.textContent).toContain(new Date(reset).toLocaleString(language));
+  expect(ui.container.textContent).toContain(endTimeText(reset, Date.now(), language));
   expect(ui.container.textContent).toContain(t("missions.quota.options"));
   expect(ui.container.querySelector("button")).toBeNull();
   ui.unmount();
+});
+
+it("대기 시각은 알림과 같은 표기 — 오늘이면 시각만, 다른 날은 짧은 날짜, 초 없이", () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(2026, 11, 11, 6, 0));
+  try {
+    useI18nStore.setState({ language: "en" });
+    const line = (at: Date) => {
+      const task = fakeTask(fakeMission().id, "blocked", { blocked_code: "transient_retry", dispatch_after_unix_ms: String(at.getTime()) });
+      const ui = renderUi(<RetryNotice task={task} />);
+      const text = ui.container.querySelector("[data-testid=retry-notice-line]")?.textContent;
+      ui.unmount();
+      return text;
+    };
+    // 예전에는 "12/11/2026, 8:17:43 AM" — 12월 11일인지 11월 12일인지 알 수 없었다.
+    expect(line(new Date(2026, 11, 11, 8, 17, 43))).toMatch(/· after 8:17\sAM$/u);
+    expect(line(new Date(2026, 11, 12, 8, 17, 43))).toMatch(/· after Dec 12, 8:17\sAM$/u);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("종료 작업에는 과거 해제 시각을 활성 대기로 표시하지 않는다", () => {
@@ -45,7 +66,7 @@ it("대기 안내는 한 줄 상태·모델 변경 행동·자세히로 보여 �
   const task = fakeTask(fakeMission().id, "blocked", { blocked_code: "provider_rate_limited", dispatch_after_unix_ms: String(reset) });
   const ui = renderUi(<RateLimitNotice task={task} onChangeModel={onChangeModel} />);
   expect(ui.container.querySelector("[data-testid=rate-limit-notice-line]")?.textContent)
-    .toBe(t("missions.notice.rateLimit", { reset: new Date(reset).toLocaleString("ko") }));
+    .toBe(t("missions.notice.rateLimit", { reset: endTimeText(reset, Date.now(), "ko") }));
   expect(ui.container.querySelector("details")?.textContent).toContain(t("missions.quota.options"));
   expect(ui.container.querySelector("[role=status], [aria-live]")).toBeNull();
   click(ui.container.querySelector("[data-testid=rate-limit-change-model]")!);

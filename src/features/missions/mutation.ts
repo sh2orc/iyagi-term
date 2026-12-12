@@ -17,8 +17,8 @@ function latestMission(missionId: string): Mission | null {
 
 /**
  * attempt(latest)를 보낸다. attempt가 null을 돌려주면(행동이 더 이상 유효하지
- * 않음) StaleActionError. 충돌이면 syncMission 후 1회만 재시도하고, 그래도
- * 충돌이면 원래 오류를 던진다.
+ * 않음) StaleActionError. 충돌이면 동기화가 완료되고 revision이 바뀌었을 때만
+ * 1회 재시도하며, 동기화 실패나 재충돌 시 원래 오류를 던진다.
  */
 export async function mutateWithResync<T>(
   missionId: string,
@@ -32,7 +32,12 @@ export async function mutateWithResync<T>(
   } catch (error) {
     if (!isRevisionConflict(error)) throw error;
     await useMissionStore.getState().syncMission(missionId);
+    // syncMission은 오류를 던지는 대신 상태에 기록한다. 다른 연결의 동기화가
+    // 진행 중이거나 새 이벤트를 아직 반영하지 못한 경우에도 재시도하면 안 된다.
+    const status = useMissionStore.getState().sync[missionId];
+    if (status && (status.loading || status.dirty || status.error !== null)) throw error;
     const refreshed = latestMission(missionId);
+    if (refreshed && refreshed.revision === first?.revision) throw error;
     const retry = refreshed ? attempt(refreshed) : null;
     if (retry === null) throw new StaleActionError();
     try {

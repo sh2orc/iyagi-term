@@ -15,10 +15,13 @@ import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { makeLeaf } from "../terminal/splitTree";
 import { NotificationBell, notificationKindKey } from "./NotificationBell";
-import { useNotificationStore, type NotificationItem } from "./notificationStore";
+import { selectUnreadCount, useNotificationStore, type NotificationItem } from "./notificationStore";
 import { useAutomationStore } from "../automation/automationStore";
+import { resetMissionStoreForTests } from "../missions/store";
+import { useMissionUiStore } from "../missions/uiStore";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import { clearTerminalActivity, recordSessionOutput } from "../terminal/activity";
+import { RpcClientError } from "../daemon/client";
 
 const initialLanguage = useI18nStore.getState().language;
 let root: Root | null = null;
@@ -51,7 +54,9 @@ it.each([
   ["ko", /오후\s3:45:46/],
   ["en", /3:45:46\sPM/],
 ] as const)("알림 시각은 시스템이 아닌 앱 언어로 쓴다 (%s)", (language, time) => {
-  // 한국어 화면에 "3:45:46 PM"이 섞여 나왔다.
+  // 한국어 화면에 "3:45:46 PM"이 섞여 나왔다. 같은 날 알림이다(다른 날이면 날짜가 붙는다 — 아래).
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(2026, 11, 8, 18, 0, 0));
   useI18nStore.setState({ language });
   const at = new Date(2026, 11, 8, 15, 45, 46);
   useNotificationStore.getState().push({ ...notice, at: at.toISOString() });
@@ -60,6 +65,21 @@ it.each([
   const shown = el.querySelector(".notif-at")?.textContent;
   expect(shown).toBe(at.toLocaleTimeString(language));
   expect(shown).toMatch(time);
+});
+
+it.each([
+  ["같은 날 자정 직후", new Date(2026, 11, 8, 0, 0, 5), /^오전\s12:00:05$/],
+  ["전날 자정 직전", new Date(2026, 11, 7, 23, 59, 55), /^12월\s7일\s오후\s11:59$/],
+  ["지난해", new Date(2025, 11, 31, 23, 59, 55), /^2025년\s12월\s31일\s오후\s11:59$/],
+] as const)("오늘이 아닌 알림은 날짜를 붙인다 — %s", (_when, at, shown) => {
+  // 오래 켜 둔 앱에서 어제 알림이 한 시간 전 알림과 똑같은 "오전 12:59:00"으로 보였다.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(2026, 11, 8, 0, 30, 0));
+  useI18nStore.setState({ language: "ko" });
+  useNotificationStore.getState().push({ ...notice, at: at.toISOString() });
+  useNotificationStore.setState({ panelOpen: true });
+  const el = render({});
+  expect(el.querySelector(".notif-at")?.textContent).toMatch(shown);
 });
 
 describe("NotificationBell 패널 초점", () => {
@@ -82,6 +102,62 @@ describe("NotificationBell 패널 초점", () => {
       renamingTabId: null,
     });
     useNotificationStore.getState().push({ ...notice, sessionId: "sess-a" });
+  });
+
+  it("벨도 상단 다른 아이콘처럼 툴팁을 띄우고, 이름에 안 읽은 수를 담는다 — aria-label이 배지 숫자를 가렸다", () => {
+    useNotificationStore.getState().push({ ...notice, id: "unread-2", sessionId: "sess-a" });
+    const el = render({});
+    expect(bell(el).getAttribute("aria-label")).toBe(`${t("notifications.bell")} · 2`);
+    expect(bell(el).title).toBe(`${t("notifications.bell")} · 2`);
+    // 열면 다 읽은 것 — 숫자가 사라지면 이름도 그냥 "알림"이다.
+    act(() => bell(el).click());
+    expect(bell(el).getAttribute("aria-label")).toBe(t("notifications.bell"));
+    expect(bell(el).title).toBe(t("notifications.bell"));
+  });
+
+  it.each([
+    [99, "99"],
+    [100, "99+"],
+  ] as const)("배지는 99까지 그대로, 넘으면 99+ — 이름·툴팁은 정확한 수 (%i개)", (count, badge) => {
+    // 저장소는 100개에서 자르므로 100은 "그 이상"이다 — "100"은 정확한 수처럼 보였고 벨을 61% 가렸다.
+    useNotificationStore.setState({
+      items: Array.from({ length: count }, (_, i) => ({ ...notice, id: `many:${i}`, acknowledged: false })),
+    });
+    const el = render({});
+    const shown = el.querySelector(".notif-count")!;
+    expect(shown.textContent).toBe(badge);
+    // 숫자는 이름에 있다 — 배지 글자까지 읽으면 "99+"가 정확한 수 뒤에 한 번 더 붙는다.
+    expect(shown.getAttribute("aria-hidden")).toBe("true");
+    expect(bell(el).getAttribute("aria-label")).toBe(`${t("notifications.bell")} · ${count}`);
+    expect(bell(el).title).toBe(`${t("notifications.bell")} · ${count}`);
+  });
+
+  it("열 때 안 읽었던 알림은 패널이 열려 있는 동안 새것으로 표시한다 — 여는 순간 다 읽음 처리되어 어느 것이 새것인지 몰랐다", () => {
+    // beforeEach의 알림 하나는 이미 본 것으로 둔다.
+    useNotificationStore.setState((s) => ({ items: s.items.map((item) => ({ ...item, acknowledged: true })) }));
+    useNotificationStore.getState().push({ ...notice, id: "fresh-1", title: "fresh one", sessionId: "sess-a" });
+    useNotificationStore.getState().push({ ...notice, id: "fresh-2", title: "fresh two", sessionId: "sess-a" });
+    const el = render({});
+    const marked = () => [...el.querySelectorAll(".notif-item.unread .notif-title")].map((node) => node.textContent);
+
+    act(() => bell(el).click());
+    expect(marked()).toEqual(["fresh two", "fresh one"]);
+    // 읽음 처리(배지·Dock 수)는 지금처럼 여는 순간이다.
+    expect(selectUnreadCount(useNotificationStore.getState().items)).toBe(0);
+    expect(el.querySelector(".notif-count")).toBeNull();
+
+    // 닫았다 다시 열면 이미 본 것이다. 메뉴처럼 스토어로 열어도 같다.
+    act(() => bell(el).click());
+    act(() => useNotificationStore.getState().setPanelOpen(true));
+    expect(marked()).toEqual([]);
+  });
+
+  it("두 줄을 넘어 잘린 알림 제목도 마우스를 올리면 전부 읽힌다", () => {
+    // 제목은 두 줄에서 잘리는데(workbench.css) 툴팁도, 펼친 상세 내용에도 제목 전체가 없었다.
+    const title = "Import the CSV files from the shared drive, reconcile them with the ledger and report every mismatch";
+    useNotificationStore.setState({ items: [{ ...notice, id: "long-title", title }], panelOpen: true });
+    const el = render({});
+    expect(el.querySelector(".notif-title")?.getAttribute("title")).toBe(title);
   });
 
   it("벨은 마우스로 눌러도 초점을 가져가지 않는다 — 입력하던 곳이 패널을 열고 닫은 뒤에도 초점을 지킨다", () => {
@@ -314,11 +390,21 @@ describe("NotificationBell 자동 입력 알림", () => {
     expect(el.querySelectorAll(".notif-action")).toHaveLength(1);
     const copy = () => buttonByText(el, t("notifications.action.copyDraft"))!;
 
-    await act(async () => copy().click());
-    expect(toast).toHaveBeenLastCalledWith(t("notifications.draft.copyFailed"));
+    await act(async () => { copy().focus(); copy().click(); });
+    // 알림은 한 일(펼쳐 글을 골라 둠)과 패널 안에서 듣는 복사 키를 그대로 말한다 — 터미널 복사 바인딩(Ctrl+Shift+C)이 아니다.
+    expect(toast).toHaveBeenLastCalledWith(t("notifications.draft.copyFailed", { key: "Ctrl+C" }));
+    expect(toast.mock.lastCall?.[0]).toContain("Ctrl+C");
+    expect(el.querySelector(".notif-detail button")?.getAttribute("aria-expanded")).toBe("true");
+    expect(el.querySelector(".notif-detail p")?.textContent).toContain("run the tests");
+    // 상세 내용은 "이유: 글 ⏎ (끝에 Enter)"다 — 끌어서 고르지 않아도 ⌘C로 가져가게 글만 골라 둔다.
+    expect(document.getSelection()?.toString()).toBe("run the tests");
+    expect(document.activeElement).toBe(copy());
     expect(useNotificationStore.getState().panelOpen).toBe(true);
     expect(useNotificationStore.getState().items[0].acknowledged).toBe(false);
     expect(useWorkbenchStore.getState().page).toBe("automation");
+    vi.stubGlobal("navigator", { platform: "MacIntel", clipboard: { writeText } });
+    await act(async () => copy().click());
+    expect(toast.mock.lastCall?.[0]).toContain("⌘C");
 
     writeText.mockResolvedValue(undefined);
     await act(async () => copy().click());
@@ -327,6 +413,32 @@ describe("NotificationBell 자동 입력 알림", () => {
     expect(useWorkbenchStore.getState()).toMatchObject({ page: "terminal", activeTabId: "tab-1", focusedLeafId: "a" });
     expect(useNotificationStore.getState().items[0].acknowledged).toBe(true);
     expect(useNotificationStore.getState().panelOpen).toBe(false);
+  });
+
+  it("복사를 기다리는 사이 초안이 새것으로 바뀌면 거절돼도 골라 뒀다고 하지 않는다 — 초안이 바뀌었다고 알린다", async () => {
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab-1", title: "work", root: makeLeaf("a", "view-a") }],
+      panes: { a: pane("a", "sess-a") },
+    });
+    const draft = (at: number, text: string) => auto({
+      id: `automation:r1:sess-a:paused:${at}`, sessionId: "sess-a", draftText: text,
+      detail: `${t("automation.reason.cli-draft")}: ${text}`,
+    });
+    useNotificationStore.setState({ items: [draft(1, "run the tests")], panelOpen: true });
+    let refuse = (_error: Error): void => {};
+    const writeText = vi.fn((_text: string) => new Promise<void>((_resolve, reject) => { refuse = reject; }));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const toast = vi.fn();
+    const el = render({ toast });
+    document.getSelection()?.removeAllRanges();
+
+    await act(async () => buttonByText(el, t("notifications.action.copyDraft"))!.click());
+    act(() => useNotificationStore.setState({ items: [draft(2, "run the linter instead")] }));
+    await act(async () => refuse(new Error("denied")));
+
+    expect(document.getSelection()?.toString()).toBe("");
+    expect(toast).toHaveBeenLastCalledWith(t("automation.error.rejected.automation_draft_changed"));
+    expect(useNotificationStore.getState().items.map((item) => item.draftText)).toEqual(["run the linter instead"]);
   });
 
   it("위험한 자동 입력 초안은 전체 내용을 검토한 뒤 두 번째 클릭에서만 복사한다", async () => {
@@ -356,6 +468,33 @@ describe("NotificationBell 자동 입력 알림", () => {
     await act(async () => buttonByText(el, t("notifications.action.copyReviewedDraft"))!.click());
     expect(writeText).toHaveBeenCalledWith(text);
     expect(useNotificationStore.getState().items[0].acknowledged).toBe(true);
+  });
+
+  it("검토 단추를 더블클릭해도 두 번째 클릭은 복사하지 않는다 — 위험 안내를 본 뒤 다시 눌러야 한다", async () => {
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab-1", title: "work", root: makeLeaf("a", "view-a") }],
+      panes: { a: pane("a", "sess-a") },
+    });
+    const text = "git push --force origin main";
+    useNotificationStore.setState({
+      items: [auto({ id: "automation:r1:sess-a:paused:1", sessionId: "sess-a", draftText: text, detail: text })],
+      panelOpen: true,
+    });
+    const writeText = vi.fn(async (_text: string): Promise<void> => undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const el = render({ toast: vi.fn() });
+    // 브라우저의 더블클릭: 같은 단추에 detail 1, 2인 click이 잇따른다 — 그 사이 단추 글이 "복사"로 바뀐다.
+    const click = (button: HTMLElement, detail: number) =>
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
+
+    await act(async () => click(buttonByText(el, t("notifications.action.reviewDraft"))!, 1));
+    await act(async () => click(buttonByText(el, t("notifications.action.copyReviewedDraft"))!, 2));
+    expect(writeText).not.toHaveBeenCalled();
+    expect(el.querySelector('[role="note"]')?.textContent).toBe(t("notifications.draft.riskWarning"));
+    expect(useNotificationStore.getState().panelOpen).toBe(true);
+
+    await act(async () => click(buttonByText(el, t("notifications.action.copyReviewedDraft"))!, 1));
+    expect(writeText).toHaveBeenCalledWith(text);
   });
 
   it("위험한 초안을 검토한 뒤 새 출력이 오면 오래된 초안을 다시 검토한다", async () => {
@@ -395,7 +534,8 @@ describe("NotificationBell 자동 입력 알림", () => {
     const staleRule = {
       rule_id: "r-1", status: "active",
       spec: { writer: { goal: "최신 상태로 마무리" } },
-      targets: [{ session_id: "sess-a", phase: "paused", reason_code: "cli-draft", fires: 1 }],
+      // 데몬도 초안 뒤의 변화를 봤다 — 재생성은 데몬이 받아 줄 때만 나온다.
+      targets: [{ session_id: "sess-a", phase: "paused", reason_code: "cli-draft", fires: 1, draft_stale: true }],
     } as AutomationRule;
     useAutomationStore.setState({ rules: [staleRule] });
     useWorkbenchStore.setState({
@@ -424,6 +564,73 @@ describe("NotificationBell 자동 입력 알림", () => {
     expect(el.querySelector(".notif-detail p")?.textContent).toContain(text);
     await act(async () => buttonByText(el, t("automation.draft.copyStale"))!.click());
     expect(writeText).toHaveBeenCalledWith(text);
+  });
+
+  it("데몬이 초안을 아직 최신으로 보면 이 창의 출력만으로는 재생성을 띄우지 않는다 — 누를 때마다 거절됐다", async () => {
+    // 데몬은 보이는 출력만 변화로 센다(창 크기를 바꾼 직후의 다시 그리기는 뺀다). 이 창은 출력이 오기만 하면 센다.
+    vi.useFakeTimers();
+    vi.setSystemTime(2_000);
+    recordSessionOutput("sess-a");
+    const currentRule = {
+      rule_id: "r-1", status: "active", spec: { writer: { goal: "최신 상태로 마무리" } },
+      targets: [{ session_id: "sess-a", phase: "paused", reason_code: "cli-draft", fires: 1 }],
+    } as AutomationRule;
+    useAutomationStore.setState({ rules: [currentRule] });
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab-1", title: "work", root: makeLeaf("a", "view-a") }],
+      panes: { a: pane("a", "sess-a") },
+    });
+    const text = "이전 맥락의 지시";
+    useNotificationStore.setState({
+      items: [auto({
+        id: "automation:r1:sess-a:paused:1", automationRuleId: "r-1", sessionId: "sess-a",
+        at: new Date(1_000).toISOString(), draftText: text, detail: text,
+      })],
+      panelOpen: true,
+    });
+    const writeText = vi.fn(async (_text: string): Promise<void> => undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const el = render({ toast: vi.fn(), regenerateAutomationDraft: vi.fn() });
+    // 오래됐을 수 있다는 안내와 검토 후 복사는 그대로 — 재생성만 데몬이 받아 줄 때 띄운다.
+    expect(el.textContent).toContain(t("automation.draft.stale"));
+    expect(buttonByText(el, t("automation.draft.regenerate"))).toBeFalsy();
+    expect(buttonByText(el, t("automation.draft.reviewStale"))).toBeTruthy();
+
+    // 데몬도 변화를 보면(다음 조회) 재생성이 나온다.
+    act(() => useAutomationStore.setState({
+      rules: [{ ...currentRule, targets: [{ ...currentRule.targets[0], draft_stale: true }] }],
+    }));
+    expect(buttonByText(el, t("automation.draft.regenerate"))).toBeTruthy();
+  });
+
+  it("재생성 거절은 데몬 원문 대신 자동 입력 화면과 같은 문구로 알린다", async () => {
+    const staleRule = {
+      rule_id: "r-1", status: "active", spec: { writer: { goal: "최신 상태로 마무리" } },
+      targets: [{ session_id: "sess-a", phase: "paused", reason_code: "cli-draft", fires: 1, draft_stale: true }],
+    } as AutomationRule;
+    useAutomationStore.setState({ rules: [staleRule] });
+    useWorkbenchStore.setState({
+      tabs: [{ kind: "terminal", id: "tab-1", title: "work", root: makeLeaf("a", "view-a") }],
+      panes: { a: pane("a", "sess-a") },
+    });
+    useNotificationStore.setState({
+      items: [auto({ id: "automation:r1:sess-a:paused:1", automationRuleId: "r-1", sessionId: "sess-a", draftText: "x", detail: "x" })],
+      panelOpen: true,
+    });
+    // 목록을 다시 읽기 전(최대 5초)에 그 터미널에서 초안을 보냈거나 AI가 새로 쓰기 시작했다 — 데몬의 거절 그대로.
+    const regenerateAutomationDraft = vi.fn(async (): Promise<void> => {
+      throw new RpcClientError("INVALID_STATE", "the selected draft has already changed", false, { reason_code: "automation_draft_changed" });
+    });
+    const toast = vi.fn();
+    const el = render({ toast, regenerateAutomationDraft });
+    await act(async () => buttonByText(el, t("automation.draft.regenerate"))!.click());
+    expect(toast).toHaveBeenLastCalledWith(t("automation.error.rejected.automation_draft_changed"));
+    expect(t("automation.error.rejected.automation_draft_changed")).not.toBe("automation.error.rejected.automation_draft_changed");
+
+    // 풀어 쓸 이유가 없는 실패는 자동 입력 화면처럼 원문을 감싼다.
+    regenerateAutomationDraft.mockRejectedValueOnce(new Error("daemon connection closed"));
+    await act(async () => buttonByText(el, t("automation.draft.regenerate"))!.click());
+    expect(toast).toHaveBeenLastCalledWith(t("automation.error.request", { message: "daemon connection closed" }));
   });
   it("여러 알림의 같은 초안 작업도 규칙과 터미널을 구분해 읽는다", () => {
     const makeRule = (ruleId: string, sessionId: string) => ({
@@ -463,6 +670,85 @@ function workload(guard: WorkloadSummary["guard"]): WorkloadSummary {
     cancel_requested: false, connection: "attached", relief: { kind: "NONE" }, guard, guard_warning: null, protected: false,
   };
 }
+
+it.each([
+  ["m-fail", "deliveryFailed", "msg-x", "lead", "msg-x"],
+  // 카드 정보가 없는 전달 실패 알림은 대화로만 간다.
+  ["m-fail-old", "deliveryFailed", undefined, "lead", null],
+  ["m-decision", "decision", "msg-x", undefined, undefined],
+] as const)("AI 작업 알림(%s, %s)을 누르면 그 작업 탭을 열고, 전달 실패만 대화의 그 카드로 간다", (missionId, missionEvent, messageId, pane, focus) => {
+  useNotificationStore.getState().push({
+    id: `mission:${missionId}:${missionEvent}:x`, kind: "mission", title: "로그인 기능", detail: null,
+    at: "2026-10-14T00:00:00.000Z", sessionId: null, missionId, missionEvent, messageId, acknowledged: false,
+  });
+  useNotificationStore.setState({ panelOpen: true });
+  const el = render({});
+  expect(el.querySelector(".notif-kind")?.textContent)
+    .toBe(t(missionEvent === "deliveryFailed" ? "missions.delivery.rejected" : "notifications.kind.missionDecision"));
+  act(() => el.querySelector<HTMLButtonElement>(".notif-item > button")!.click());
+  const workbench = useWorkbenchStore.getState();
+  expect(workbench.tabs.find((tab) => tab.id === workbench.activeTabId)).toMatchObject({ kind: "mission", missionId });
+  expect(useMissionUiStore.getState().perMission[missionId]?.rightPane).toBe(pane);
+  expect(useMissionUiStore.getState().perMission[missionId]?.focusMessageId).toBe(focus);
+  expect(useNotificationStore.getState().items[0].acknowledged).toBe(true);
+  useMissionUiStore.setState({ perMission: {} });
+  resetMissionStoreForTests();
+});
+
+it("열린 패널의 항목 사이를 화살표·Home/End로 옮기고, 수정 키가 붙은 화살표는 두고 간다", () => {
+  const store = useNotificationStore.getState();
+  store.push({ ...notice, id: "guard:w3:10", title: "셋째", detail: "상세" });
+  // 초안 복사 단추도 항목 바로 아래에 있다 — 항목 단위로 움직여야 한다.
+  store.push({
+    id: "automation:r1:-:ended:2", kind: "automation", title: "둘째", detail: "상세", draftText: "continue",
+    at: "2026-12-06T23:00:00.000Z", sessionId: null, acknowledged: false,
+  });
+  store.push({ ...notice, id: "guard:w1:10", title: "첫째", detail: "상세" });
+  const el = render({});
+  const bellButton = el.querySelector<HTMLButtonElement>(".notif-bell")!;
+  act(() => bellButton.click());
+  const rows = [...el.querySelectorAll<HTMLElement>(".notif-item")];
+  const main = rows.map((row) => row.querySelector<HTMLButtonElement>(":scope > button")!);
+  expect(rows).toHaveLength(3);
+  expect(rows[1].querySelectorAll(":scope > button").length).toBeGreaterThan(1);
+  const key = (target: Element, name: string, init: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true, ...init });
+    act(() => { target.dispatchEvent(event); });
+    return event;
+  };
+  bellButton.focus();
+  expect(key(bellButton, "ArrowDown").defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(main[0]);
+  key(main[0], "ArrowDown");
+  expect(document.activeElement).toBe(main[1]);
+  // 같은 항목의 다른 단추(초안 복사·상세)에서도 다음 항목으로 간다.
+  const copy = [...rows[1].querySelectorAll<HTMLButtonElement>(":scope > button")].at(-1)!;
+  key(copy, "ArrowDown");
+  expect(document.activeElement).toBe(main[2]);
+  key(main[2], "ArrowDown");
+  expect(document.activeElement).toBe(main[2]);
+  key(rows[2].querySelector(".notif-detail button")!, "ArrowUp");
+  expect(document.activeElement).toBe(main[1]);
+  key(main[1], "Home");
+  expect(document.activeElement).toBe(main[0]);
+  key(main[0], "End");
+  expect(document.activeElement).toBe(main[2]);
+  key(main[2], "ArrowUp");
+  expect(document.activeElement).toBe(main[1]);
+  bellButton.focus();
+  key(bellButton, "ArrowUp");
+  expect(document.activeElement).toBe(main[2]);
+  // Cmd/Ctrl/Shift가 붙은 화살표(창 분할 초점 이동)는 가로채지 않는다.
+  for (const init of [{ metaKey: true }, { ctrlKey: true, shiftKey: true }]) {
+    expect(key(main[2], "ArrowUp", init).defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(main[2]);
+  }
+  // 닫힌 패널에서는 벨의 화살표가 아무것도 하지 않는다.
+  act(() => useNotificationStore.setState({ panelOpen: false }));
+  bellButton.focus();
+  expect(key(bellButton, "ArrowDown").defaultPrevented).toBe(false);
+  expect(document.activeElement).toBe(bellButton);
+});
 
 const notice: NotificationItem = {
   id: "guard:w1:10",
@@ -520,6 +806,55 @@ it("알림의 상세 내용을 제자리에서 읽고 접으며 새 알림이 �
 });
 
 describe("NotificationBell 자원 알림", () => {
+  it.each(["resource", "workload-finished"] as const)("opens the %s notification's host when another host has the same session ID", (kind) => {
+    const pane = (hostId: string): PaneMeta => ({ leafId: hostId, viewId: `view-${hostId}`, hostId, sessionId: "shared", workloadId: `work-${hostId}`, title: hostId, cwd: "/work", phase: "live", error: null, usage: null, flowBlocked: false });
+    useWorkbenchStore.setState({
+      tabs: ["local", "remote"].map((id) => ({ kind: "terminal" as const, id, title: id, root: makeLeaf(id, `view-${id}`, "shared", id) })),
+      panes: { local: pane("local"), remote: pane("remote") }, activeTabId: "local", focusedLeafId: "local", page: "terminal",
+    });
+    useNotificationStore.getState().push({ ...notice, id: "remote-notice", kind, sessionId: "shared", hostId: "remote" });
+    useNotificationStore.setState({ panelOpen: true });
+    const el = render({ toast: vi.fn() });
+    act(() => el.querySelector<HTMLButtonElement>(".notif-item > button")!.click());
+    expect(useWorkbenchStore.getState().activeTabId).toBe("remote");
+    expect(useWorkbenchStore.getState().focusedLeafId).toBe("remote");
+  });
+
+  it.each(["resource", "workload-finished"] as const)("does not open a different host when the %s notification's pane is missing", (kind) => {
+    const local = { leafId: "local", viewId: "view-local", hostId: "local", sessionId: "shared", workloadId: "local-work", title: "local", cwd: "/work", phase: "live", error: null, usage: null, flowBlocked: false } as PaneMeta;
+    useWorkbenchStore.setState({ tabs: [{ kind: "terminal", id: "local", title: "local", root: makeLeaf("local", "view-local", "shared", "local") }], panes: { local }, activeTabId: "local", focusedLeafId: "local", page: "terminal" });
+    useNotificationStore.getState().push({ ...notice, id: "remote-notice", kind, sessionId: "shared", hostId: "remote" });
+    useNotificationStore.setState({ panelOpen: true });
+    const toast = vi.fn();
+    const el = render({ toast });
+    act(() => el.querySelector<HTMLButtonElement>(".notif-item > button")!.click());
+    expect(toast).toHaveBeenCalledWith(t("notifications.paneClosed"));
+    expect(useWorkbenchStore.getState().focusedLeafId).toBe("local");
+    expect(useNotificationStore.getState().panelOpen).toBe(true);
+  });
+
+  it("does not offer actions for another host or an ambiguous workload ID", () => {
+    const suspended = { kind: "SUSPENDED" as const, since_ms: "10", reason: "host_memory_pressure" as const, manual: false, partial: false };
+    const local = workload(suspended);
+    const remote = { ...workload(suspended), hostId: "remote" } as unknown as WorkloadSummary;
+    useWorkbenchStore.getState().upsertWorkload(local);
+    useNotificationStore.getState().push({ ...notice, id: "remote-notice", hostId: "remote" });
+    useNotificationStore.setState({ panelOpen: true });
+    const controller = { resumeWorkload: vi.fn(async () => undefined), protectWorkload: vi.fn(async () => undefined) };
+    const el = render(controller);
+    expect(buttonByText(el, t("notifications.resource.resume"))).toBeUndefined();
+    act(() => useWorkbenchStore.getState().upsertWorkload(remote));
+    expect(buttonByText(el, t("notifications.resource.resume"))).toBeUndefined();
+    act(() => {
+      useWorkbenchStore.setState({ workloads: [], workloadById: new Map(), workloadBySession: new Map() });
+      useWorkbenchStore.getState().upsertWorkload(remote);
+    });
+    const resume = buttonByText(el, t("notifications.resource.resume"));
+    expect(resume).toBeDefined();
+    act(() => resume!.click());
+    expect(controller.resumeWorkload).toHaveBeenCalledWith("w1");
+  });
+
   it("정지된 작업이면 재개·보호를 그 자리에서 고르고, 고르면 읽음으로 한다", () => {
     useWorkbenchStore.getState().upsertWorkload(
       workload({ kind: "SUSPENDED", since_ms: "10", reason: "host_memory_pressure", manual: false, partial: false }),

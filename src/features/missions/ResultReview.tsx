@@ -255,6 +255,15 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [acceptError, setAcceptError] = useState<MissionUiError | null>(null);
   const confirmRef = useRef<HTMLDivElement | null>(null);
+  const acceptButtonRef = useRef<HTMLButtonElement | null>(null);
+  const confirmOkRef = useRef<HTMLButtonElement | null>(null);
+  // 확정하는 동안 비활성이 된 확인 단추에서 브라우저가 초점을 뺀다 — 실패해 확인창이 남으면 확인 단추로 돌려준다.
+  const refocusOk = useRef(false);
+  useEffect(() => {
+    if (busy || !refocusOk.current) return;
+    refocusOk.current = false;
+    if (document.activeElement === null || document.activeElement === document.body) confirmOkRef.current?.focus();
+  }, [busy]);
   const detailsRef = useRef<HTMLDivElement | null>(null);
   const importRef = useRef<HTMLElement | null>(null);
 
@@ -389,6 +398,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
     const expected = payload;
     const ackState = acks;
     const reviewedNow = reviewed;
+    refocusOk.current = true;
     setBusy(true);
     setAcceptError(null);
     try {
@@ -685,6 +695,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
         {accepted ? null : (
           <div className="result-review-accept-row">
             <button
+              ref={acceptButtonRef}
               type="button"
               className="primary mission-result-accept"
               disabled={busy || acceptBlocked}
@@ -721,6 +732,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
             </p>
             <div className="result-review-confirm-actions">
               <button
+                ref={confirmOkRef}
                 type="button"
                 className="primary"
                 disabled={busy || acceptBlocked}
@@ -729,7 +741,16 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
               >
                 {busy ? t("missions.result.accepting") : t("missions.result.acceptAction")}
               </button>
-              <button type="button" onClick={() => setConfirmOpen(false)} data-testid="accept-confirm-cancel">
+              {/* 되돌릴 수 없는 확정이라 열리면 취소에 초점을 두고, 취소하면 확정 단추로 돌아간다(정리·작업 취소 확인창과 같다). */}
+              <button
+                type="button"
+                autoFocus
+                onClick={() => {
+                  setConfirmOpen(false);
+                  acceptButtonRef.current?.focus();
+                }}
+                data-testid="accept-confirm-cancel"
+              >
                 {t("missions.common.cancel")}
               </button>
             </div>
@@ -886,6 +907,14 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
         <section className="mission-result-section" data-anchor="requirements" tabIndex={-1}>
           <h4>{t("missions.result.requirements")}</h4>
           <table className="mission-req-table" data-testid="req-table">
+            <caption className="result-review-sr-only">{t("missions.result.requirements")}</caption>
+            <thead className="result-review-sr-only">
+              <tr>
+                <th scope="col">{t("missions.result.requirementsStatusColumn")}</th>
+                <th scope="col">{t("missions.result.requirementsTextColumn")}</th>
+                <th scope="col">{t("missions.result.requirementsVerificationColumn")}</th>
+              </tr>
+            </thead>
             <tbody>
               {mission.requirements.map((requirement) => {
                 const evidence = checklist.requirements.find((item) => item.requirementId === requirement.id);
@@ -894,7 +923,7 @@ export function ResultReview(props: ResultReviewProps): JSX.Element {
                   <tr key={requirement.id} data-testid="req-row" data-status={rowStatus}>
                     <td className="result-review-req-glyph" data-testid="req-status">
                       {rowStatus === "no_command" ? null : (
-                        <span aria-label={t(`missions.result.commandStatus.${rowStatus}`)}>{glyphFor(rowStatus)}</span>
+                        <span role="img" aria-label={t(`missions.result.commandStatus.${rowStatus}`)}>{glyphFor(rowStatus)}</span>
                       )}
                     </td>
                     <td className="mission-req-text">{requirement.text}</td>

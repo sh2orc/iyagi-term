@@ -47,3 +47,11 @@ it("수정 diff는 @@ 뒤의 +/- 줄만 칠하고, 추가·삭제 파일은 본�
   expect(tones(created)).toEqual(["diff-add", "diff-add"]);
   expect(tones(removed)).toEqual(["diff-del", "diff-del"]);
 });
+
+it("긴 diff 상자는 Tab을 받아 키보드로 끝까지 넘길 수 있다 — 안에 초점 받을 것이 없어 WebKit에서는 닿지 못했다", () => {
+  render({ reason: null, grant_root: null, details_available: true, changes: [{ path: "new.md", diff: added, kind: { type: "add" } }] });
+  const box = host.querySelector<HTMLElement>('[data-testid="file-change-approval"]')!;
+  expect(box.tabIndex).toBe(0);
+  box.focus();
+  expect(document.activeElement).toBe(box);
+});

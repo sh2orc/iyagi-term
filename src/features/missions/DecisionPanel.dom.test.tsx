@@ -556,6 +556,38 @@ describe("DecisionPanel 실패·한도 결정", () => {
     }
   });
 
+  it("모델 선택기를 취소하면 연 단추로 초점을 돌려준다 — 선택기가 사라지며 초점이 문서 맨 앞으로 빠졌다", async () => {
+    const client = installMockClient();
+    const binding = { ...compatibleBinding(), label: "Fallback", model_id: "fallback-model" };
+    const mission = fakeMission();
+    mission.policy.allowed_binding_ids = [binding.id];
+    const task = fakeTask(mission.id, "failed");
+    const run = fakeRun(mission.id, task, "failed", { failure_code: "MODEL_UNAVAILABLE" });
+    task.active_run_id = null;
+    const decision = fakeDecision(mission.id, { kind: "recovery", affected_task_ids: [task.id], requesting_run_id: run.id,
+      options: [{ id: "retry_failed_task", label: "Host retry" }, { id: "stop_failed_mission", label: "Host stop" }] });
+    seedStore({ missions: [mission], tasks: [task], runs: [run], decisions: [decision] });
+    client.bindingList = vi.fn(async () => ({ bindings: [binding] }));
+    const control = vi.spyOn(client, "missionTaskControl");
+    const handle = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => undefined} />);
+    try {
+      await flushAsync();
+      const opener = handle.container.querySelector<HTMLButtonElement>("[data-testid=decision-change-model]")!;
+      opener.focus();
+      click(opener);
+      await flushAsync();
+      const picker = handle.container.querySelector("[data-testid=reassign-picker]")!;
+      const cancel = [...picker.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === t("missions.common.cancel"))!;
+      cancel.focus();
+      click(cancel);
+      expect(handle.container.querySelector("[data-testid=reassign-picker]")).toBeNull();
+      expect(document.activeElement).toBe(opener);
+      expect(control).not.toHaveBeenCalled();
+    } finally {
+      handle.unmount();
+    }
+  });
+
   it("활성 시간 한도 결정은 한도 편집기를 열어 바꾼 한도만 최신 정책 위에 저장한다", async () => {
     const client = installMockClient();
     const question = await uploadMockText(client, "The mission execution budget (active_time_limit) is exhausted.");

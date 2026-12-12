@@ -90,7 +90,8 @@ export function MessageComposer(props: Props): JSX.Element {
       <textarea className="mission-composer-input" value={draft.text} placeholder={props.placeholder}
         aria-label={props.recipient} rows={2} aria-invalid={excessBytes > 0 || undefined}
         aria-describedby={excessBytes > 0 ? sizeErrorId : undefined}
-        disabled={!draft.ready || draft.busy || unresolved || !allowed}
+        // 보내는 동안은 읽기 전용만 — disabled면 브라우저가 초점을 빼서 Enter로 보낸 뒤 이어 쓸 수 없었다.
+        disabled={!draft.busy && (!draft.ready || unresolved || !allowed)} readOnly={draft.busy}
         data-testid={task ? "task-composer-input" : "lead-composer"}
         onChange={event => setMessageDraft(mission.id, task?.id ?? null, event.target.value)}
         onCompositionStart={() => { composingRef.current = true; }}

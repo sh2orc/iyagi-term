@@ -289,6 +289,35 @@ describe("RunDetail 활동", () => {
     await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
   }
 
+  it.each(["display limit", "daemon tail"])("알려지지 않은 활동 앞부분이 생략되면 안내한다: %s", async (kind) => {
+    const client = installMockClient();
+    const text = kind === "display limit"
+      ? Array.from({ length: 220 }, (_, index) => `line-${index}`).join("\n")
+      : "available activity";
+    const body = await uploadMockText(client, text);
+    const mission = fakeMission();
+    const task = fakeTask(mission.id, "running");
+    const run = fakeRun(mission.id, task, "running");
+    seedStore({ missions: [mission], tasks: [task], runs: [run] });
+    client.missionActivity = vi.fn(async () => ({
+      body_ref: body,
+      next_offset: (BigInt(body.bytes) + (kind === "daemon tail" ? 100n : 0n)).toString(),
+      complete: true,
+    }));
+    const ui = renderUi(<RunDetail mission={mission} task={task} detailTab="activity" onDetailTabChange={noop} />);
+    try {
+      await flushAsync();
+      expect(ui.container.querySelector("[data-testid=activity-truncated]")?.textContent).toBe(t("missions.detail.activityTruncated"));
+      const log = ui.container.querySelector("[data-testid=activity-log]")?.textContent ?? "";
+      if (kind === "display limit") {
+        expect(log).not.toContain("line-0\n");
+        expect(log).toContain("line-219");
+      } else {
+        expect(log).toBe(text);
+      }
+    } finally { ui.unmount(); }
+  });
+
   it("숨겨진 창에서는 조회하지 않고 복귀하면 마지막 위치부터 읽으며, 완료 후에는 다시 조회하지 않는다", async () => {
     const client = installMockClient();
     const first = await uploadMockText(client, "first\n");
@@ -454,6 +483,7 @@ describe("RunDetail 활동", () => {
     await flushAsync();
     const log = ui.container.querySelector<HTMLPreElement>("[data-testid=activity-log]")!;
     expect(log.textContent).toContain("line 2");
+    expect(ui.container.querySelector("[data-testid=activity-truncated]")).toBeNull();
     expect(ui.container.querySelector("[data-testid=activity-latest]")).toBeNull();
     Object.defineProperty(log, "scrollHeight", { configurable: true, value: 1000 });
     Object.defineProperty(log, "clientHeight", { configurable: true, value: 200 });

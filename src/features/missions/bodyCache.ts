@@ -126,10 +126,14 @@ async function readPages(client: ArtifactReader, artifactId: string, byteLength:
   for (;;) {
     const page = await client.artifactRead({ artifact_id: artifactId, offset: String(offset), max_bytes: 4096 });
     const nextOffset = Number(page.next_offset);
-    if (!Number.isSafeInteger(nextOffset) || nextOffset < offset || (!page.complete && nextOffset === offset)) {
-      throw new Error("Artifact cursor did not advance");
+    const bytes = base64ToBytes(page.data_b64);
+    if (!Number.isSafeInteger(nextOffset) || nextOffset !== offset + bytes.byteLength || (!page.complete && nextOffset === offset)) {
+      throw new Error("Artifact cursor does not match the received bytes");
     }
-    text += decoder.decode(base64ToBytes(page.data_b64), { stream: true });
+    if (byteLength > 0 && (nextOffset > byteLength || (page.complete && nextOffset < byteLength))) {
+      throw new Error("Artifact length does not match its metadata");
+    }
+    text += decoder.decode(bytes, { stream: true });
     offset = nextOffset;
     if (page.complete || (byteLength > 0 && offset >= byteLength)) break;
   }

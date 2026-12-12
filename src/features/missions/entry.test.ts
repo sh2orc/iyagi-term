@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { makeLeaf, type SplitNode } from "../terminal/splitTree";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { focusedRepositoryHint, openMissionCreate, paneRepositoryHint } from "./entry";
+import { requestNewMission } from "./entryPoints";
 
 function row(ids: readonly string[]): SplitNode {
   const head = ids[0] ?? "leaf";
@@ -62,6 +63,12 @@ describe("paneRepositoryHint", () => {
     expect(paneRepositoryHint({ cwd: null, project: null })).toBeNull();
     expect(paneRepositoryHint(undefined)).toBeNull();
   });
+
+  it("does not pass remote pane paths to the local mission client", () => {
+    expect(paneRepositoryHint({ hostId: "remote", cwd: "/repo/src", project: "/repo" })).toBeNull();
+    expect(paneRepositoryHint({ hostId: "remote", cwd: "/repo/src", project: null })).toBeNull();
+    expect(paneRepositoryHint({ hostId: "local", cwd: "/repo/src", project: "/repo" })).toBe("/repo");
+  });
 });
 
 describe("focusedRepositoryHint", () => {
@@ -69,6 +76,22 @@ describe("focusedRepositoryHint", () => {
     expect(focusedRepositoryHint(useWorkbenchStore.getState())).toBe("/work/app");
     useWorkbenchStore.setState({ focusedLeafId: "b" });
     expect(focusedRepositoryHint(useWorkbenchStore.getState())).toBe("/work/other");
+  });
+
+  it("opens a blank repository field when the focused terminal belongs to another host", () => {
+    const state = useWorkbenchStore.getState();
+    const previousProtocol = state.missionProtocol;
+    try {
+      useWorkbenchStore.setState({
+        missionProtocol: 1,
+        panes: { ...state.panes, a: { ...state.panes.a, hostId: "remote" } },
+      });
+      expect(focusedRepositoryHint(useWorkbenchStore.getState())).toBeNull();
+      expect(requestNewMission(false)).toBe(true);
+      expect(useWorkbenchStore.getState().missionCreate?.repositoryPath).toBeNull();
+    } finally {
+      useWorkbenchStore.setState({ missionProtocol: previousProtocol });
+    }
   });
 
   it("returns null while a mission tab is visible", () => {

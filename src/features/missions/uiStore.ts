@@ -51,6 +51,8 @@ export interface MissionUiState {
    * 남게 여기 둔다 — 다른 후보의 체크는 쓰지 않는다. persist하지 않으므로 앱을 끄면 사라진다.
    */
   resultAcks: ResultAcks | null;
+  /** 대화에서 한 번 가운데로 가져올 메시지(알림에서 온 이동) — 대화가 처리하면 null로 되돌린다. */
+  focusMessageId: string | null;
 }
 
 export interface ResultAcks {
@@ -104,6 +106,7 @@ export function defaultMissionUi(): MissionUiState {
     rightPane: null,
     observedPhase: null,
     resultAcks: null,
+    focusMessageId: null,
   };
 }
 

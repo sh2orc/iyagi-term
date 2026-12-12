@@ -5,7 +5,7 @@
  * 동기화가 끝나기 전에는 판단하지 않는다(이전 동기화 결과로 "기록 없음"이 잠깐 비치지 않게).
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { useMissionStore } from "./store";
@@ -26,17 +26,17 @@ export function MissionAgentView(props: { missionId: string; taskId: string }): 
   const patchUi = useMissionUiStore((s) => s.patchUi);
 
   /** 이 보기가 요청한 동기화가 한 번 끝났는가(그 전에는 로딩으로 보인다). */
-  const [synced, setSynced] = useState(false);
+  const [syncedFor, setSyncedFor] = useState<{ missionId: string; taskId: string } | null>(null);
   useEffect(() => {
     let alive = true;
-    setSynced(false);
+    setSyncedFor(null);
     void syncMission(props.missionId).finally(() => {
-      if (alive) setSynced(true);
+      if (alive) setSyncedFor({ missionId: props.missionId, taskId: props.taskId });
     });
     return () => {
       alive = false;
     };
-  }, [props.missionId, syncMission]);
+  }, [props.missionId, props.taskId, syncMission]);
 
   const goal = useArtifactText(mission ? mission.goal_ref : (null as ArtifactRef | null));
   // 머리글에는 목표 앞 80자만 보인다. 예전에는 표시 없이 문장 중간에서 끊겨 전체처럼 읽혔다 —
@@ -47,11 +47,22 @@ export function MissionAgentView(props: { missionId: string; taskId: string }): 
 
   // mission 기록이 없거나, 이 보기의 snapshot을 다 받았는데(더 새 힌트도 없음) 이 할 일이 없으면
   // 더 기다릴 것이 없다. 동기화가 끝나기 전·진행 중에는 로딩으로 둔다.
-  const settledSync = synced && !syncStatus?.loading ? syncStatus : null;
+  const settledSync = syncedFor?.missionId === props.missionId && syncedFor.taskId === props.taskId
+    && !syncStatus?.loading ? syncStatus : null;
   const notFound = settledSync && (
     classifySyncError(settledSync.error) === "not_found" ||
     (mission !== null && task === null && settledSync.error === null && !settledSync.dirty && settledSync.atSeq !== "0")
   );
+
+  // 다시 시도하는 동안 오류 알림째 로딩 문구로 바뀌어 초점이 문서로 빠진다 — 또 실패하면 새 알림의 다시 시도로 옮긴다.
+  const loadingRef = useRef<HTMLDivElement | null>(null);
+  const retryFocus = useRef(false);
+  useEffect(() => {
+    if (!retryFocus.current || !settledSync) return;
+    retryFocus.current = false;
+    if (document.activeElement !== null && document.activeElement !== document.body) return;
+    loadingRef.current?.querySelector<HTMLElement>('[data-testid="mission-error-action"]')?.focus();
+  }, [settledSync]);
 
   if (notFound) {
     const closeTab = () => {
@@ -74,11 +85,14 @@ export function MissionAgentView(props: { missionId: string; taskId: string }): 
 
   if (!mission || !task) {
     return (
-      <div className="mission-page mission-page-loading">
+      <div className="mission-page mission-page-loading" ref={loadingRef}>
         {settledSync?.error ? (
           <MissionErrorNotice
             error={{ ...missionError(t, syncErrorCause(settledSync.error)), action: "retry" }}
-            onRetry={() => void syncMission(props.missionId)}
+            onRetry={() => {
+              retryFocus.current = true;
+              void syncMission(props.missionId);
+            }}
           />
         ) : (
           <p className="muted" role="status">{t("missions.sync.loading")}</p>

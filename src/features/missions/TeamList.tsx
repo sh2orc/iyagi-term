@@ -21,6 +21,8 @@ import type { Task } from "../../generated/Task";
 import type { Run } from "../../generated/Run";
 import { useI18n } from "../../i18n";
 import { useMissionStore } from "./store";
+import { useHostWaitText } from "./hostWait";
+import { attemptsSpent } from "./executionKind";
 import {
   selectLiveRunCount,
   selectOpenDecisionCount,
@@ -82,6 +84,8 @@ export function TeamList(props: TeamListProps): JSX.Element {
   const awaitingIds = useMemo(() => taskKeySet(awaitingKey), [awaitingKey]);
   const taskById = useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
   const missionPaused = missionState === "paused" || missionState === "pausing";
+  // 배정은 실행 중인 작업에서만 일어난다 — 그때만 호스트가 붙잡아 둔 사유를 묻는다.
+  const hostWait = useHostWaitText(missionState === "running" && tasks.some((task) => task.state === "ready"));
 
   const filtered = useMemo(() => {
     const needle = props.search.trim().toLowerCase();
@@ -105,17 +109,20 @@ export function TeamList(props: TeamListProps): JSX.Element {
   if (selectedIndex >= visible) setVisible(selectedIndex + 1);
   const rows = filtered.slice(0, visible);
 
-  // keyboard: arrow로 선택 이동, Enter는 선택(이미 button이 처리), Escape 닫기.
+  // keyboard: arrow로 선택 이동, Home/End는 첫·마지막 행(알림 패널·셸 선택기와 같다), Enter는 선택(이미 button이 처리), Escape 닫기.
   const onKeyDown = (event: React.KeyboardEvent) => {
     if (event.key === "Escape" && props.onRequestCloseSheet) {
       props.onRequestCloseSheet();
       return;
     }
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
     const index = rows.findIndex((task) => task.id === props.selectedTaskId);
     const delta = event.key === "ArrowDown" ? 1 : -1;
-    const next = rows.length === 0 ? -1 : Math.min(rows.length - 1, Math.max(0, index + delta));
+    const next = rows.length === 0 ? -1
+      : event.key === "Home" ? 0
+        : event.key === "End" ? rows.length - 1
+          : Math.min(rows.length - 1, Math.max(0, index + delta));
     if (next >= 0 && rows[next]) {
       props.onSelectTask(rows[next].id);
       const node = listRef.current?.querySelector<HTMLButtonElement>(
@@ -136,7 +143,7 @@ export function TeamList(props: TeamListProps): JSX.Element {
             <span className="counter-decisions">{t("missions.team.decisionCount", { count: openDecisions })}</span>
           </span>
         </div>
-        <div className="mission-team-filters" role="group" aria-label={t("missions.team.listAria")}>
+        <div className="mission-team-filters" role="group" aria-label={t("missions.list.filterAria")}>
           {FILTERS.map((filter) => (
             <button
               key={filter}
@@ -183,6 +190,7 @@ export function TeamList(props: TeamListProps): JSX.Element {
               selected={task.id === props.selectedTaskId}
               model={modelByTask[task.id] ?? null}
               missionPaused={missionPaused}
+              hostWait={hostWait}
               maxAttempts={maxAttempts}
               now={now}
               taskById={taskById}
@@ -213,6 +221,8 @@ function TeamRow(props: {
   selected: boolean;
   model: string | null;
   missionPaused: boolean;
+  /** 호스트 용량 대기 사유 문구 — 호스트가 붙잡지 않았으면 null. */
+  hostWait: string | null;
   maxAttempts: number | null;
   now: number;
   taskById: ReadonlyMap<string, Task>;
@@ -272,7 +282,7 @@ function TeamRow(props: {
         ) : null}
         {task.state === "ready" ? (
           <span className="muted" data-testid="ready-reason">
-            {t(props.missionPaused ? "missions.team.pausedReady" : "missions.team.readyReason")}
+            {props.missionPaused ? t("missions.team.pausedReady") : props.hostWait ?? t("missions.team.readyReason")}
           </span>
         ) : null}
         {task.state === "running" && primaryRun ? (
@@ -280,7 +290,7 @@ function TeamRow(props: {
         ) : null}
         {task.state === "failed" && task.attempt_count > 0 && props.maxAttempts !== null ? (
           <span className="muted" data-testid="retry-left">
-            {t("missions.team.retryLeft", { count: Math.max(0, props.maxAttempts - task.attempt_count) })}
+            {t("missions.team.retryLeft", { count: Math.max(0, props.maxAttempts - attemptsSpent(task, runs)) })}
           </span>
         ) : null}
         {showHistory ? (

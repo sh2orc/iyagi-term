@@ -30,7 +30,10 @@ export function MissionGuide({ settingId }: { settingId?: string }): JSX.Element
     <ol data-testid="mission-guide-steps">{MISSION_GUIDE_STEPS.map(step=><li key={step}>{t(`missions.guide.${step}`)}</li>)}</ol>
     <details className="mission-guide-trouble" data-testid="mission-guide-trouble">
       <summary>{t("missions.guide.troubleTitle")}</summary>
-      {MISSION_GUIDE_TROUBLE.map(item=><p key={item} className="muted">{t(`missions.guide.${item}`)}</p>)}
+      {MISSION_GUIDE_TROUBLE.map(item=><section key={item}>
+        <h4>{t(`missions.guide.topic.${item}`)}</h4>
+        <p className="muted">{t(`missions.guide.${item}`)}</p>
+      </section>)}
     </details>
   </details>;
 }

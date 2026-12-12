@@ -720,6 +720,10 @@ describe("MissionCreate 완료 조건·실행 설정", () => {
     expect(summary()).not.toContain("$abc");
     setValue(cost, "5.00");
     expect(summary()).toContain(t("missions.create.costCapSummary", { cap: "5.00" }));
+    // 달러 기호를 붙여 써도 요약은 $를 한 번만 쓴다.
+    setValue(cost, "$5");
+    expect(summary()).toContain(t("missions.create.costCapSummary", { cap: "5" }));
+    expect(summary()).not.toContain("$$");
     setValue(cost, "");
     expect(summary()).toContain(t("missions.create.costCapNone"));
     ui.unmount();

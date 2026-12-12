@@ -394,6 +394,28 @@ describe("실행 제어 메뉴(05 §8)", () => {
     handle.unmount();
   });
 
+  // 예전에는 확인창이 열려도 초점이 밖(중단은 사라진 메뉴 항목이라 문서 맨 앞)에 남았고, 취소하면 문서 맨 앞으로 빠졌다.
+  it.each([
+    ["중단", () => fakeMission({ state: "running" }), ["mission-control", "mission-cancel"], "mission-cancel-confirm", "mission-control"],
+    ["보관", () => fakeMission({ state: "completed", phase: "done" }), ["mission-archive"], "mission-archive-confirm", "mission-archive"],
+    ["초안 삭제", () => fakeMission({ state: "draft" }), ["mission-draft-delete"], "mission-draft-delete-confirm", "mission-draft-delete"],
+  ])("%s 확인창은 열리면 취소에 초점을 두고, 취소하면 연 단추로 초점을 돌려준다", (_name, make, openPath, confirmId, opener) => {
+    const mission = make();
+    seedStore({ missions: [mission] });
+    const handle = renderUi(<MissionPage missionId={mission.id} />);
+    for (const id of openPath) {
+      query(handle.container, id)!.focus();
+      click(query(handle.container, id)!);
+    }
+    const confirm = query(handle.container, confirmId)!;
+    const cancel = [...confirm.querySelectorAll("button")].find((b) => b.textContent === t("missions.common.cancel"))!;
+    expect(document.activeElement).toBe(cancel);
+    click(cancel);
+    expect(query(handle.container, confirmId)).toBeNull();
+    expect(document.activeElement).toBe(query(handle.container, opener));
+    handle.unmount();
+  });
+
   it("일시정지는 최신 revision으로 보내고 충돌이면 다시 동기화 뒤 한 번 더 보낸다", async () => {
     const client = installMockClient();
     const mission = fakeMission({ state: "running", revision: "5" });

@@ -13,7 +13,7 @@
  * MissionErrorNotice의 role="alert" — 토스트 전체를 status로 감싸면 alert가 그 안에 중첩된다.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
@@ -90,6 +90,14 @@ function ArchiveUndoToast(props: {
   const workspaceEntry = workspaceUsageEntry(workspace.usage, props.missionId);
   const { onDone } = props;
   const keepOpen = focusInside || pointerInside || busy || error !== null || away;
+  // 되돌리는 동안 비활성이 된 단추에서 브라우저가 초점을 뺀다 — 실패해 토스트가 남으면 그 단추로 돌려준다(Enter로 다시).
+  const undoButton = useRef<HTMLButtonElement>(null);
+  const refocus = useRef(false);
+  useEffect(() => {
+    if (busy || !refocus.current) return;
+    refocus.current = false;
+    if (document.activeElement === null || document.activeElement === document.body) undoButton.current?.focus();
+  }, [busy]);
 
   useEffect(() => {
     const leave = () => setAway(true);
@@ -116,6 +124,7 @@ function ArchiveUndoToast(props: {
       setError(missionError(t, new Error(t("missions.sync.noClient"))));
       return;
     }
+    refocus.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -149,8 +158,11 @@ function ArchiveUndoToast(props: {
       onPointerEnter={() => setPointerInside(true)}
       onPointerLeave={() => setPointerInside(false)}
     >
-      <span role="status">{t("missions.control.archived")}</span>
-      <button type="button" className="link" disabled={busy} onClick={() => void undo()} data-testid="archive-undo">
+      <span role="status" aria-label={t("missions.control.archivedNamed", { title: props.title || t("missions.tabTitle") })}>
+        {t("missions.control.archived")}
+      </span>
+      <span className="mission-undo-toast-title">{props.title || t("missions.tabTitle")}</span>
+      <button ref={undoButton} type="button" className="link" disabled={busy} onClick={() => void undo()} data-testid="archive-undo">
         {t("missions.control.undoArchive")}
       </button>
       <button

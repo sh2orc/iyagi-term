@@ -6,9 +6,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MissionErrorCode } from "../../generated/MissionErrorCode";
 import { RpcClientError } from "../daemon/client";
-import { t, useI18nStore } from "../../i18n";
+import { resolveLanguage, t, useI18nStore } from "../../i18n";
+import { endTimeText } from "../automation/automationSpec";
 import { isRevisionConflict, missionError, StaleActionError, withSupportedActions } from "./errors";
-import { formatClock } from "./viewUtils";
 
 beforeEach(() => {
   useI18nStore.setState({ language: "ko" });
@@ -174,7 +174,7 @@ describe("missionError 매핑", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-17T03:00:00.000Z"));
     const error = missionError(t, new RpcClientError("PROVIDER_RATE_LIMITED", "slow down", true, { retry_after_ms: 90 * 60_000 }));
-    const time = formatClock(new Date(Date.now() + 90 * 60_000).toISOString());
+    const time = endTimeText(Date.now() + 90 * 60_000, Date.now(), resolveLanguage(useI18nStore.getState().language));
     expect(error.message).toBe(t("missions.error.code.providerRateLimitedUntil", { time }));
     expect(error.action).toBe("change_model");
     const unknown = missionError(t, new RpcClientError("PROVIDER_RATE_LIMITED", "slow down"));

@@ -321,6 +321,7 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "cooldown":
     case "stop-phrase":
     case "max-fires":
+    case "ai-session-ended":
     case "session-exited":
     case "session-gone":
     case "completed":

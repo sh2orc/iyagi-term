@@ -272,6 +272,37 @@ describe("startAutomationSync", () => {
     }
   });
 
+  it("작성 중 종료된 터미널은 규칙에만 연결해 한 번 알리고 복구 기록도 중복하지 않는다", async () => {
+    const h = harness();
+    publishTransportStatus({ connected: true, generation: 1 });
+    const stop = startAutomationSync(h.client);
+    const ended: AutomationChangedPayload = {
+      change: "target_done", reason_code: "ai-session-ended", rule_id: "r-1",
+      session_id: "removed", name: "loop", at_ms: 42,
+    };
+    const ruleEnd = { ...ended, change: "ended" as const, session_id: null };
+    try {
+      await settle();
+      h.emit(ended);
+      h.emit(ruleEnd);
+      await settle();
+      const detail = t("automation.reason.ai-session-ended");
+      expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.targetStopped", { rule: "loop", reason: detail }));
+      const missed = { ...ended, session_id: "also-removed", at_ms: 43 };
+      h.automationList.mockResolvedValue({ rules: [], history: [missed, ruleEnd, ended] });
+      publishTransportStatus({ connected: true, generation: 2 });
+      await settle();
+      const items = useNotificationStore.getState().items;
+      expect(items).toHaveLength(2);
+      for (const item of items) {
+        expect(item).toMatchObject({ sessionId: null, automationRuleId: "r-1", detail });
+        expect(item.draftText).toBeUndefined();
+      }
+    } finally {
+      stop();
+    }
+  });
+
   it("파일 변경이 없어 멈춘 터미널은 알리고, 같은 이유의 규칙 끝은 되풀이하지 않는다", async () => {
     const h = harness();
     const stop = startAutomationSync(h.client);

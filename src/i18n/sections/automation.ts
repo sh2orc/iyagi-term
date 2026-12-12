@@ -356,6 +356,7 @@ export const ko = {
   "automation.reason.unnamedRuleProcessing": "다른 규칙이 이 터미널에서 처리 중입니다. 이번 입력은 보내지 않았습니다",
   "automation.reason.stop-phrase": "멈춤 문구가 나타났습니다",
   "automation.reason.max-fires": "최대 횟수를 채웠습니다",
+  "automation.reason.ai-session-ended": "대상 터미널이 종료되어 AI 작성을 중단했습니다",
   "automation.reason.session-exited": "터미널이 끝났습니다",
   "automation.reason.session-gone": "터미널이 없습니다",
   "automation.reason.completed": "완료",
@@ -466,6 +467,7 @@ export const ko = {
   "automation.draft.regenerating": "최신 초안 생성 중…",
   "automation.draft.regenerateRequested": "선택한 터미널의 최신 맥락으로 초안을 다시 생성합니다",
   "automation.draft.actionFor": "{action} · {target}",
+  "automation.toast.targetStopped": "{rule} · {reason}",
   "automation.toast.stalled": "자동 입력 중단: {rule} — {reason}",
 
   "automation.badge": "자동",
@@ -824,6 +826,7 @@ export const en = {
   "automation.reason.unnamedRuleProcessing": "Another rule is running in this terminal. This input was held back.",
   "automation.reason.stop-phrase": "the stop phrase appeared",
   "automation.reason.max-fires": "reached the max runs",
+  "automation.reason.ai-session-ended": "AI drafting stopped because the target terminal closed",
   "automation.reason.session-exited": "the terminal ended",
   "automation.reason.session-gone": "the terminal is gone",
   "automation.reason.completed": "completed",
@@ -934,6 +937,7 @@ export const en = {
   "automation.draft.regenerating": "Generating a fresh draft…",
   "automation.draft.regenerateRequested": "Regenerating the draft with the selected terminal's latest context",
   "automation.draft.actionFor": "{action} · {target}",
+  "automation.toast.targetStopped": "{rule} · {reason}",
   "automation.toast.stalled": "Auto input stopped: {rule} — {reason}",
 
   "automation.badge": "Auto",

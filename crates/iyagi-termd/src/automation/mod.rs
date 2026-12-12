@@ -369,7 +369,13 @@ impl Engine {
             .flat_map(|rt| rt.targets.iter_mut().chain(&mut rt.parked))
         {
             if &target.session_id == session_id && target.fire_state == FireState::Running {
-                target.fire_state = FireState::Cancelled;
+                // 실행 소유권을 거두는 순간에 원인을 고정한다. 다음 틱의 대상 목록은
+                // 이미 새 터미널로 바뀌었을 수 있다.
+                target.fire_state = if target.reason == Some(AI_WRITING) {
+                    FireState::SessionEnded
+                } else {
+                    FireState::Cancelled
+                };
             }
         }
     }
@@ -544,6 +550,8 @@ enum FireState {
     Running,
     /// 취소한 작업이 결과를 돌려줄 때까지 새 보냄을 시작하지 않는다.
     Cancelled,
+    /// 작성 중 원래 세션이 사라졌다. 같은 세대의 쓰기 결과만 정리할 수 있다.
+    SessionEnded,
 }
 
 struct TargetRt {
@@ -1075,6 +1083,7 @@ const AI_RECONNECTED: &str = "ai-reconnected";
 const AI_NOT_CONFIGURED: &str = "ai-not-configured";
 /// AI가 다음 지시를 쓰는 중(쓰기 스레드가 도는 동안).
 const AI_WRITING: &str = "ai-writing";
+const AI_SESSION_ENDED: &str = "ai-session-ended";
 const EDIT_REVIEW: &str = "edit-review";
 const EDIT_CANCELLED: &str = "edit-cancelled";
 
@@ -1720,7 +1729,13 @@ fn maybe_end(rt: &mut RuleRt, out: &mut Outbox) {
         )
     });
     let stalled = rt.targets.iter().any(|t| t.reason == Some(NO_PROGRESS));
-    let reason = if completed {
+    // 마지막 대상의 작성 중단을 규칙 전체의 성공으로 바꾸거나 두 번 알리지 않는다.
+    let interrupted = out.events.last().is_some_and(|event| {
+        event.rule_id == rt.rule.rule_id && event.reason_code.as_deref() == Some(AI_SESSION_ENDED)
+    });
+    let reason = if interrupted {
+        AI_SESSION_ENDED
+    } else if completed {
         "completed"
     } else if stalled {
         NO_PROGRESS
@@ -2303,7 +2318,25 @@ fn apply_outcome(
         detail,
         retry_at,
     } = outcome;
-    let cancelled = std::mem::replace(&mut t.fire_state, FireState::Idle) == FireState::Cancelled;
+    let state = std::mem::replace(&mut t.fire_state, FireState::Idle);
+    // 실제 전송·부분 입력·제출 여부가 불확실한 결과는 기존 경로에서 보존한다.
+    // 종료된 세션의 늦은 초안·완료·오류는 본문 없이 한 번만 기록한다.
+    if state == FireState::SessionEnded
+        && !matches!(result, Ok(()) | Err("left-unsent" | "submit-timeout"))
+    {
+        t.settle_manual_fire(AutomationFireStatus::Failed);
+        t.detail = None;
+        t.finish(AI_SESSION_ENDED);
+        out.event(
+            rule,
+            AutomationChange::TargetDone,
+            Some(&t.session_id),
+            Some(AI_SESSION_ENDED),
+            None,
+        );
+        return;
+    }
+    let cancelled = matches!(state, FireState::Cancelled | FireState::SessionEnded);
     t.settle_manual_fire(match result {
         Ok(()) | Err(CLI_DRAFT | AI_DONE) => AutomationFireStatus::Completed,
         Err(DEFERRED | "left-unsent" | "submit-timeout") => AutomationFireStatus::Unconfirmed,
@@ -3612,6 +3645,12 @@ mod tests {
             rules: vec![rt, other_rt],
             ..Engine::default()
         };
+        engine.rules[0].targets[0].manual_fire = Some(AutomationFireReceipt {
+            request_id: RequestId::generate(),
+            target_count: 1,
+            status: AutomationFireStatus::Pending,
+        });
+        engine.cancel_session(&id);
         engine.cancel_session(&id);
         assert!(!engine.wants_fire(&job, 60_001, 0));
         assert!(engine.wants_fire(&other_job, 60_001, 0));
@@ -3629,7 +3668,16 @@ mod tests {
             60_001,
             &mut out,
         );
-        assert!(out.events.is_empty());
+        assert_eq!(out.events.len(), 1);
+        let stopped = &out.events[0];
+        assert_eq!(stopped.session_id.as_ref(), Some(&id));
+        assert_eq!(stopped.reason_code.as_deref(), Some(AI_SESSION_ENDED));
+        assert!(stopped.text.is_none() && stopped.detail.is_none());
+        assert_eq!(targets[0].phase, AutomationTargetPhase::Done);
+        assert_eq!(
+            targets[0].manual_fire.as_ref().unwrap().status,
+            AutomationFireStatus::Failed
+        );
         assert_eq!(targets[0].fires, 0);
         assert!(!targets[0].in_flight());
     }

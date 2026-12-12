@@ -76,6 +76,9 @@ for (const timing of ["late", "typed", "submitted"] as const) {
     crossSave({ page, context }, timing));
 }
 
+test("AI 작성 중 다른 탭이 터미널을 삭제하면 새 터미널로 보내지 않고 두 탭에 중단을 알린다", ({ page, context }) =>
+  crossSave({ page, context }, "expired"));
+
 for (const timing of ["switch", "retarget", "join"] as const) {
   test(`터미널 전환 중 지연된 AI 요청은 처음 확인한 세션 밖으로 보내지 않는다 (${timing})`, ({ page, context }) =>
     crossSave({ page, context }, timing));
@@ -134,7 +137,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "late" | "typed" | "submitted" | "switch" | "retarget" | "join" | "owner" | "ownerPause" | "broadcast") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "late" | "typed" | "submitted" | "switch" | "retarget" | "join" | "owner" | "ownerPause" | "broadcast" | "expired") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -144,10 +147,11 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   let calls = 0;
   const broadcast = recovery === "broadcast";
   const overlap = recovery === "owner" || recovery === "ownerPause";
-  const switching = recovery === "switch" || recovery === "retarget" || recovery === "join";
+  const switching = recovery === "switch" || recovery === "retarget" || recovery === "join" || recovery === "expired";
   const race = recovery === "late" || recovery === "typed" || recovery === "submitted";
   const stop = recovery === "headers" || recovery === "body";
   let disconnected = false;
+  let replyAttempted = false;
   const prompts: string[] = [];
   const edit = recovery === "rename" || recovery === "cancelPending" || recovery === "goal";
   const loseReply = recovery === "lost" || recovery === "failed";
@@ -167,7 +171,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       res.end(JSON.stringify({ choices: [{ message: { content: "cancelled-first" } }] }));
       return;
     }
-    if (recovery === "cancelPending" && calls === 1) {
+    if ((recovery === "cancelPending" || recovery === "expired") && calls === 1) {
       res.on("close", () => { disconnected = !res.writableEnded; });
     }
     if (switching || ((loseReply || edit || race || overlap || broadcast) && calls === 1)) await blocked;
@@ -175,6 +179,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       res.destroy();
       return;
     }
+    if (recovery === "expired") replyAttempted = true;
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: `review-ok-${sequence}` } }] }));
   });
@@ -202,6 +207,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       });
     `;
     let session_id = "";
+    let workloadId = "";
     const matches = async (query: string) =>
       (await rpc(dir, "session.search", { session_id, query })).result.matches.length;
     const launch = async () => {
@@ -212,6 +218,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       });
       expect(launched.result?.state, JSON.stringify(launched.error)).toBe("RUNNING");
       session_id = launched.result.session_id;
+      workloadId = launched.result.workload_id;
     };
     await launch();
     const original = session_id;
@@ -476,6 +483,21 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       }
       await page.bringToFront();
       await peer.locator(".automation-target-name").click();
+      if (recovery === "expired") {
+        // 다른 탭이 작성 대상 PTY를 종료한다. AI 응답은 새 PTY가 뜰 때까지 보류한다.
+        await page.exposeFunction("endWorkload", async (params: Parameters<DaemonClient["workloadCancel"]>[0]) => {
+          const reply = await rpc(dir, "workload.cancel", params);
+          if (reply.error) throw new Error(reply.error.message);
+          return reply.result;
+        });
+        await page.evaluate(params => {
+          const client = window.__mockDaemon!.client;
+          client.workloadCancel = (window as unknown as { endWorkload: DaemonClient["workloadCancel"] }).endWorkload;
+          return client.workloadCancel(params);
+        }, { workload_id: workloadId, request_id: randomUUID(), force: true });
+        await expect.poll(async () => (await current()).rules[0].targets).toEqual([]);
+        await expect.poll(() => disconnected).toBe(true);
+      }
       await launch();
       expect(session_id).not.toBe(original);
       await page.getByTestId("new-tab-button").click();
@@ -500,7 +522,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       answer();
       await expect.poll(async () => (await current()).rules[0].targets.every((t: { in_flight?: boolean }) => !t.in_flight)).toBe(true);
       // 대상이 교체되면 이전 세션은 목록에서 빠진다. 지연 응답 뒤 다음 엔진 틱까지 관찰한다.
-      if (recovery === "retarget") await runner.waitForTimeout(1000);
+      if (recovery === "retarget" || recovery === "expired") await runner.waitForTimeout(1000);
       const snapshot = await current();
       const events = snapshot.history.filter((e: { change: string }) => e.change === "fired");
       expect(await matches("LINE[review-ok-")).toBe(0);
@@ -516,6 +538,43 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         expect((await rpc(dir, "session.search", { session_id: original, query: "review-ok-" })).result.matches).toHaveLength(0);
       }
       expect(calls).toBe(joinedBeforeAccept ? 0 : 1);
+      if (recovery === "expired") {
+        expect(replyAttempted).toBe(true);
+        expect(requests).toHaveLength(1);
+        expect(snapshot.rules[0].targets).toMatchObject([{ session_id, fires: 0 }]);
+        expect(JSON.stringify(snapshot)).not.toContain("review-ok-1");
+        const stopped = snapshot.history.filter((e: { session_id?: string }) => e.session_id === original);
+        expect(stopped).toMatchObject([{ change: "target_done", reason_code: "ai-session-ended" }]);
+        await page.locator(".automation-button").click();
+        for (const tab of [page, runner]) {
+          // 기록을 별도 페이지로 읽는 데몬에서도 브라우저의 빈 모의 기록을 섞지 않는다.
+          if (snapshot.history_revision) {
+            await tab.exposeFunction("queryHistory", async (params: unknown) => {
+              const reply = await rpc(dir, "automation.history_query", params);
+              if (reply.error) throw new Error(reply.error.message);
+              return reply.result;
+            });
+            await tab.evaluate(() => {
+              const { queryHistory } = window as unknown as { queryHistory(query: unknown): Promise<unknown> };
+              Object.assign(window.__mockDaemon!.client, { automationHistoryQuery: queryHistory });
+            });
+          }
+          await tab.evaluate(payload => {
+            const client = window.__mockDaemon!.client as unknown as { emit(event: unknown): void; flush(): void };
+            client.emit({ kind: "automation.changed", payload });
+            client.flush();
+          }, stopped[0]);
+          const rule = tab.locator(".automation-rule");
+          await expect(rule).not.toContainText("AI가 다음 지시를 쓰는 중");
+          await tab.locator(".automation-history-disclosure > summary").press("Enter");
+          await expect(tab.locator(".automation-history-reason")).toContainText("대상 터미널이 종료되어 AI 작성을 중단했습니다");
+          const notices = await tab.evaluate(async () => {
+            const { useNotificationStore } = await import("/src/features/notifications/notificationStore.ts");
+            return useNotificationStore.getState().items.filter(item => item.kind === "automation");
+          });
+          expect(notices).toMatchObject([{ sessionId: null, automationRuleId: created.result.rule.rule_id }]);
+        }
+      }
       if (joinedBeforeAccept) {
         // 새 목록을 확인한 뒤 다시 누른 별도 요청만 두 세션을 예약한다.
         await send.press("Enter");

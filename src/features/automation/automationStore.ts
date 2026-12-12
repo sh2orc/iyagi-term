@@ -220,11 +220,12 @@ function claimNoticeKey(payload: AutomationChangedPayload): string | null {
     case "failed":
       return "automation.toast.failed";
     case "target_done":
+      if (payload.reason_code === "ai-session-ended") return "automation.toast.targetStopped";
       // 진행이 없어 멈춘 터미널은 사람이 봐야 한다(다른 끝남은 조용히 — 규칙 끝에서 알린다).
       return payload.reason_code === "no-progress" ? "automation.toast.stalled" : null;
     case "ended":
-      // 진행 없음으로 끝난 규칙은 터미널마다 이미 알렸다.
-      if (payload.reason_code === "no-progress") return null;
+      // 대상별로 이미 알린 중단은 규칙이 끝날 때 되풀이하지 않는다.
+      if (payload.reason_code === "no-progress" || payload.reason_code === "ai-session-ended") return null;
       return claimCompletion(payload) ? "automation.toast.ended" : null;
     default:
       return null;
@@ -290,7 +291,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
       title: label,
       detail: reason === "" ? null : reason,
       at: new Date(payload.at_ms).toISOString(),
-      sessionId: payload.session_id ?? null,
+      sessionId: payload.reason_code === "ai-session-ended" ? null : payload.session_id ?? null,
       automationRuleId: payload.rule_id,
       draftText: payload.reason_code === "cli-draft" && payload.text ? payload.text : undefined,
       acknowledged: false,
@@ -366,7 +367,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
       title: label,
       detail: reason === "" ? null : reason,
       at: new Date(payload.at_ms).toISOString(),
-      sessionId: payload.session_id ?? null,
+      sessionId: payload.reason_code === "ai-session-ended" ? null : payload.session_id ?? null,
       automationRuleId: payload.rule_id,
       // 이유·Enter 안내를 뺀 글 — 상세 내용에서 이것만 골라 복사하기는 번거롭다.
       draftText: payload.reason_code === "cli-draft" && payload.text ? payload.text : undefined,

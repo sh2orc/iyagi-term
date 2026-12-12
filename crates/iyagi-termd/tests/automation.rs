@@ -977,6 +977,18 @@ fn ending_a_session_while_ai_is_replying_discards_the_pending_draft() {
         let list = control.request("automation.list", json!({})).unwrap();
         let target = &list["rules"][0]["targets"][0];
         if target["in_flight"] != true {
+            assert_eq!(target["reason_code"], "ai-session-ended");
+            assert_eq!(list["rules"][0]["ended_reason"], "ai-session-ended");
+            let stopped: Vec<_> = list["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["session_id"] == session)
+                .collect();
+            assert_eq!(stopped.len(), 1);
+            assert_eq!(stopped[0]["change"], "target_done");
+            assert_eq!(stopped[0]["reason_code"], "ai-session-ended");
+            assert!(stopped[0]["text"].is_null() && stopped[0]["detail"].is_null());
             assert_eq!(
                 target["fires"], 0,
                 "stale draft advanced the rule: {target}"

@@ -179,6 +179,8 @@ pub(crate) struct GuardFacts {
     pub agent_busy: bool,
     /// 같은 터미널에 다른 규칙이 알린 초안이 남아 있다(사람이 거기서 아직 보내지 않았다).
     pub other_draft: bool,
+    /// 사용자가 입력을 위임한 규칙은 확인·입력 상태를 묻지 않는다.
+    pub delegated: bool,
     pub last_fired: Option<u64>,
 }
 
@@ -190,28 +192,30 @@ pub(crate) fn guard(g: &GuardFacts, now: u64) -> Option<&'static str> {
     if g.agent_missing {
         return Some("agent-missing");
     }
-    if g.user_input_at
-        .is_some_and(|at| now.saturating_sub(at) < USER_TYPING_GRACE_MS)
-    {
-        return Some("user-typing");
-    }
-    if g.line_dirty {
-        return Some("unsent-input");
-    }
-    if g.approval_requested {
-        return Some("approval-pending");
-    }
-    if g.agent_waiting {
-        return Some("agent-waiting");
-    }
-    if let Some(reason) = g.screen_block {
-        return Some(reason);
-    }
-    if g.agent_busy {
-        return Some("agent-busy");
-    }
-    if g.other_draft {
-        return Some("draft-pending");
+    if !g.delegated {
+        if g.user_input_at
+            .is_some_and(|at| now.saturating_sub(at) < USER_TYPING_GRACE_MS)
+        {
+            return Some("user-typing");
+        }
+        if g.line_dirty {
+            return Some("unsent-input");
+        }
+        if g.approval_requested {
+            return Some("approval-pending");
+        }
+        if g.agent_waiting {
+            return Some("agent-waiting");
+        }
+        if let Some(reason) = g.screen_block {
+            return Some(reason);
+        }
+        if g.agent_busy {
+            return Some("agent-busy");
+        }
+        if g.other_draft {
+            return Some("draft-pending");
+        }
     }
     if g.last_fired
         .is_some_and(|at| now.saturating_sub(at) < MIN_REFIRE_MS)
@@ -494,6 +498,29 @@ mod tests {
             Some("unsent-input"),
             "유예가 지나면 다음 이유"
         );
+        g.agent_missing = true;
+        assert_eq!(guard(&g, now), Some("agent-missing"));
+        g.guard_suspended = true;
+        assert_eq!(guard(&g, now), Some("guard-suspended"));
+    }
+
+    #[test]
+    fn delegated_rules_bypass_prompt_guards_but_not_target_or_concurrency_guards() {
+        let now = 100_000;
+        let mut g = GuardFacts {
+            user_input_at: Some(now),
+            line_dirty: true,
+            approval_requested: true,
+            agent_waiting: true,
+            screen_block: Some("secret-prompt"),
+            agent_busy: true,
+            other_draft: true,
+            delegated: true,
+            ..GuardFacts::default()
+        };
+        assert_eq!(guard(&g, now), None);
+        g.last_fired = Some(now);
+        assert_eq!(guard(&g, now), Some("cooldown"));
         g.agent_missing = true;
         assert_eq!(guard(&g, now), Some("agent-missing"));
         g.guard_suspended = true;

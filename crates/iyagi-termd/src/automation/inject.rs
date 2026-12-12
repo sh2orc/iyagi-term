@@ -82,10 +82,41 @@ pub fn type_text(
     submit: bool,
     block: impl Fn() -> Option<&'static str>,
 ) -> Result<(), TypeError> {
+    type_text_inner(
+        state, actor, session_id, attempt_ms, text, submit, false, block,
+    )
+}
+
+pub(super) fn type_delegated(
+    state: &DaemonState,
+    actor: &SessionActorHandle,
+    session_id: &SessionId,
+    attempt_ms: u64,
+    text: &str,
+    submit: bool,
+    block: impl Fn() -> Option<&'static str>,
+) -> Result<(), TypeError> {
+    type_text_inner(
+        state, actor, session_id, attempt_ms, text, submit, true, block,
+    )
+}
+
+fn type_text_inner(
+    state: &DaemonState,
+    actor: &SessionActorHandle,
+    session_id: &SessionId,
+    attempt_ms: u64,
+    text: &str,
+    submit: bool,
+    delegated: bool,
+    block: impl Fn() -> Option<&'static str>,
+) -> Result<(), TypeError> {
     let agent = pane_agent(state, session_id);
     let write_allowed = |bytes: &[u8]| {
-        if let Some(reason) = super::block_after_claim(session_id, attempt_ms, state.now_ms()) {
-            return Err(TypeError::Guarded(reason));
+        if !delegated {
+            if let Some(reason) = super::block_after_claim(session_id, attempt_ms, state.now_ms()) {
+                return Err(TypeError::Guarded(reason));
+            }
         }
         if let Some(reason) = block() {
             return Err(TypeError::Guarded(reason));
@@ -98,7 +129,7 @@ pub fn type_text(
         let wrap = super::bracketed_paste(session_id)
             && (has_line_break(text) || pastes_every_text(agent.as_deref()));
         write_allowed(&checked_text_bytes(text, wrap)?)?;
-        if submit && !wait_for_echo(state, session_id, typed_at) {
+        if submit && !wait_for_echo(state, session_id, typed_at, delegated) {
             super::note_left_unsent(session_id);
             return Err(TypeError::LeftUnsent);
         }
@@ -205,7 +236,12 @@ fn classify(error: &ActorError) -> TypeError {
 }
 
 /// 글자를 쓴 뒤 Enter를 칠 때까지 기다린다. 그새 사람이 치기 시작했으면 `false`.
-fn wait_for_echo(state: &DaemonState, session_id: &SessionId, typed_at: u64) -> bool {
+fn wait_for_echo(
+    state: &DaemonState,
+    session_id: &SessionId,
+    typed_at: u64,
+    delegated: bool,
+) -> bool {
     let started = Instant::now();
     loop {
         std::thread::sleep(POLL);
@@ -215,7 +251,7 @@ fn wait_for_echo(state: &DaemonState, session_id: &SessionId, typed_at: u64) -> 
             typed_at,
             state.now_ms(),
             last_output,
-            last_user_input,
+            if delegated { None } else { last_user_input },
         ) {
             Ready::Wait => {}
             Ready::Submit => return true,

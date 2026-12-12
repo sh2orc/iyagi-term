@@ -261,7 +261,10 @@ pub(crate) fn set_reserved_descendants(
     identities: &[term_contracts::ids::ProcessIdentity],
 ) -> StorageResult<()> {
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM reserved_shell_descendants WHERE workload_id = ?1", [workload_id.as_str()])?;
+    tx.execute(
+        "DELETE FROM reserved_shell_descendants WHERE workload_id = ?1",
+        [workload_id.as_str()],
+    )?;
     for identity in identities {
         tx.execute("INSERT INTO reserved_shell_descendants(workload_id, pid, start_token, boot_id) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![workload_id.as_str(), identity.pid, identity.start_token, identity.boot_id])?;

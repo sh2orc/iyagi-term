@@ -1546,8 +1546,7 @@ impl AgentAdapter for ClaudePrintAdapter {
                     // A run that already exited stops at once: confirm it in
                     // this call. Later calls never wait for a running stop.
                     let started = std::time::Instant::now();
-                    while !fresh.is_finished() && started.elapsed() < Duration::from_millis(250)
-                    {
+                    while !fresh.is_finished() && started.elapsed() < Duration::from_millis(250) {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     fresh

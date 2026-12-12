@@ -119,7 +119,10 @@ pub fn type_text(
 /// 제어 문자는 셸의 편집 키나 괄호 붙여넣기 종료로 해석될 수 있다.
 /// 원문을 조용히 바꾸지 말고, 한 바이트도 쓰기 전에 전체 입력을 거절한다.
 fn checked_text_bytes(text: &str, wrap: bool) -> Result<Vec<u8>, TypeError> {
-    if text.bytes().any(|byte| (byte < 0x20 && byte != b'\r' && byte != b'\n') || byte == 0x7f) {
+    if text
+        .bytes()
+        .any(|byte| (byte < 0x20 && byte != b'\r' && byte != b'\n') || byte == 0x7f)
+    {
         return Err(TypeError::Guarded("invalid-control-character"));
     }
     Ok(text_bytes(text, wrap))
@@ -326,10 +329,21 @@ mod tests {
     #[test]
     fn rejects_terminal_control_characters_before_typing_automated_text() {
         for wrap in [false, true] {
-            for text in ["echo safe\x1b[201~\recho unsafe", "abc\x03", "abc\t", "abc\x7f"] {
-                assert_eq!(checked_text_bytes(text, wrap), Err(TypeError::Guarded("invalid-control-character")));
+            for text in [
+                "echo safe\x1b[201~\recho unsafe",
+                "abc\x03",
+                "abc\t",
+                "abc\x7f",
+            ] {
+                assert_eq!(
+                    checked_text_bytes(text, wrap),
+                    Err(TypeError::Guarded("invalid-control-character"))
+                );
             }
-            assert_eq!(checked_text_bytes("한글\r\nnext", wrap), Ok(text_bytes("한글\r\nnext", wrap)));
+            assert_eq!(
+                checked_text_bytes("한글\r\nnext", wrap),
+                Ok(text_bytes("한글\r\nnext", wrap))
+            );
         }
     }
 

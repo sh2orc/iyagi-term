@@ -13,7 +13,7 @@ use term_contracts::error::{ErrorCode, RpcError};
 /// that works on a local pane into a generic failure on a remote one.
 pub const MAX_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_UPLOAD_CHUNK_BYTES: usize = 32 * 1024;
-const MAX_ENCODED_CHUNK_BYTES: usize = 4 * ((MAX_UPLOAD_CHUNK_BYTES + 2) / 3);
+const MAX_ENCODED_CHUNK_BYTES: usize = 4 * MAX_UPLOAD_CHUNK_BYTES.div_ceil(3);
 const UPLOAD_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 const FILE_PREFIX: &str = "iyagi-upload-";
 /// Unfinished uploads kept at once. The app sends one image at a time per

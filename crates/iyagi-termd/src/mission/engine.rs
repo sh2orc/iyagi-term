@@ -29,12 +29,15 @@ use super::service::MissionService;
 /// Answering it would change nothing, so decision.answer rejects it.
 pub(super) const ADJUST_LIMITS: &str = "adjust_limits";
 
+/// `(free, floor)` bytes of the disk under the workspaces; see [`HostAdmission::with_disk`].
+type DiskProbe = Box<dyn Fn() -> Option<(u64, u64)> + Send + Sync>;
+
 /// Host admission asked before a Run is created (02 §6 step 5). The exec
 /// ledger still reserves at spawn; asking first keeps a task `ready` instead
 /// of spending an attempt on a launch the host would refuse (02 §3).
 pub struct HostAdmission {
     supervisor: Arc<crate::exec::ExecSupervisor>,
-    disk: Option<Box<dyn Fn() -> Option<(u64, u64)> + Send + Sync>>,
+    disk: Option<DiskProbe>,
     waiting: Option<WaitReason>,
 }
 

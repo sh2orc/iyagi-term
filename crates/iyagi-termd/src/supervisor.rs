@@ -115,7 +115,9 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
             ready_tx.send(()).unwrap();
-            done_tx.send(wait_for_restart(&receiver, Duration::from_secs(5))).unwrap();
+            done_tx
+                .send(wait_for_restart(&receiver, Duration::from_secs(5)))
+                .unwrap();
         });
         ready_rx.recv().unwrap();
         assert!(done_rx.recv_timeout(Duration::from_millis(100)).is_err());

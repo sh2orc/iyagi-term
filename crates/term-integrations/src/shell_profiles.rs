@@ -335,7 +335,12 @@ fn double_quoted_escape(value: &str) -> String {
 /// 모드). `ccd`/`ccg`는 손으로 쓰던 같은 이름의 헬퍼를 대체하는 것이라 그
 /// 동작을 그대로 잇는다 — 플래그가 없으면 Claude Code가 설정의 기본 모드
 /// (auto 등)로 떠서 "교체" 뒤에 권한 모드가 조용히 바뀐다.
-pub fn render_script(daemon_bin_abs: &str, data_dir: &str, main_model: &str, minimax_model: &str) -> String {
+pub fn render_script(
+    daemon_bin_abs: &str,
+    data_dir: &str,
+    main_model: &str,
+    minimax_model: &str,
+) -> String {
     let binary = double_quoted_escape(daemon_bin_abs);
     let dir = shell_quote(data_dir);
     let model = shell_quote(main_model);
@@ -885,7 +890,15 @@ fn apply_with(
     }
     // 쓰기 직전 판정이다 — 캐시된 "충돌 없음"을 믿고 사용자 정의를 덮어쓰지
     // 않도록 항상 새로 탐지한다(`fresh_probe = true`).
-    let current = status_with(Some(home), data_dir, daemon_bin, main_model, minimax_model, probe, true);
+    let current = status_with(
+        Some(home),
+        data_dir,
+        daemon_bin,
+        main_model,
+        minimax_model,
+        probe,
+        true,
+    );
     if !current.supported {
         return Err(ShellProfilesError::Unsupported(
             current.reason.unwrap_or("unsupported"),
@@ -960,7 +973,14 @@ pub fn remove(
     main_model: &str,
     minimax_model: &str,
 ) -> Result<ShellProfilesStatus, ShellProfilesError> {
-    remove_with(home, data_dir, daemon_bin, main_model, minimax_model, &Probe::from_env())
+    remove_with(
+        home,
+        data_dir,
+        daemon_bin,
+        main_model,
+        minimax_model,
+        &Probe::from_env(),
+    )
 }
 
 fn remove_with(
@@ -1084,7 +1104,15 @@ mod tests {
 
     #[cfg(unix)]
     fn apply_as(home: &Path, data: &Path, model: &str, probe: &Probe) -> Applied {
-        apply_with(home, data, Some(&bin_of(data)), model, DEFAULT_MINIMAX_MODEL, false, probe)
+        apply_with(
+            home,
+            data,
+            Some(&bin_of(data)),
+            model,
+            DEFAULT_MINIMAX_MODEL,
+            false,
+            probe,
+        )
     }
 
     fn replace_as(home: &Path, data: &Path, probe: &Probe) -> Applied {
@@ -1101,7 +1129,14 @@ mod tests {
 
     #[cfg(unix)]
     fn remove_as(home: &Path, data: &Path, probe: &Probe) -> Applied {
-        remove_with(home, data, Some(&bin_of(data)), DEFAULT_MAIN_MODEL, DEFAULT_MINIMAX_MODEL, probe)
+        remove_with(
+            home,
+            data,
+            Some(&bin_of(data)),
+            DEFAULT_MAIN_MODEL,
+            DEFAULT_MINIMAX_MODEL,
+            probe,
+        )
     }
 
     #[test]
@@ -1160,7 +1195,12 @@ mod tests {
     #[test]
     fn render_script_quotes_paths_with_spaces_and_escapes_dollars() {
         // 설치본처럼 공백이 든 경로 + 셸이 확장했을 `$`.
-        let text = render_script("/opt/Iyagi $T/iyagi-termd", "/My Dir", "glm-5.3-flash[1m]", DEFAULT_MINIMAX_MODEL);
+        let text = render_script(
+            "/opt/Iyagi $T/iyagi-termd",
+            "/My Dir",
+            "glm-5.3-flash[1m]",
+            DEFAULT_MINIMAX_MODEL,
+        );
         // 겹따옴표 안의 `$`는 이스케이프되고, 경로의 공백은 그대로 살아 있다.
         assert!(text.contains("bin=\"/opt/Iyagi \\$T/iyagi-termd\";"));
         assert!(text.contains(
@@ -1171,9 +1211,15 @@ mod tests {
         ));
         assert!(text.ends_with('\n'));
         // 홑따옴표가 든 경로도 POSIX 인용 규칙을 지킨다.
-        assert!(render_script("/x", "/it's", DEFAULT_MAIN_MODEL, DEFAULT_MINIMAX_MODEL).contains("'/it'\\''s'"));
+        assert!(
+            render_script("/x", "/it's", DEFAULT_MAIN_MODEL, DEFAULT_MINIMAX_MODEL)
+                .contains("'/it'\\''s'")
+        );
         // 백슬래시와 백틱도 셸 해석에서 빠져나온다.
-        assert!(render_script("/a\\b`c", "/d", DEFAULT_MAIN_MODEL, DEFAULT_MINIMAX_MODEL).contains("/a\\\\b\\`c"));
+        assert!(
+            render_script("/a\\b`c", "/d", DEFAULT_MAIN_MODEL, DEFAULT_MINIMAX_MODEL)
+                .contains("/a\\\\b\\`c")
+        );
     }
 
     /// 이름이 바뀐 repo에서 떠 있던 데몬이 죽은 `IYAGI_DAEMON_BIN`을 주입해도
@@ -1195,7 +1241,11 @@ mod tests {
         let baked = fake("baked");
         let live = fake("live");
         let script = dir.path().join("profiles.zsh");
-        std::fs::write(&script, render_script(&baked, "/d", DEFAULT_MAIN_MODEL, DEFAULT_MINIMAX_MODEL)).unwrap();
+        std::fs::write(
+            &script,
+            render_script(&baked, "/d", DEFAULT_MAIN_MODEL, DEFAULT_MINIMAX_MODEL),
+        )
+        .unwrap();
         let run = |override_bin: &str| {
             let out = std::process::Command::new("/bin/zsh")
                 .args([

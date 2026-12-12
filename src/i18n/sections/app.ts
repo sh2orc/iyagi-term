@@ -213,6 +213,7 @@ export const ko = {
   "notifications.kind.question": "질문 대기",
   "notifications.kind.stop": "응답 종료",
   "notifications.kind.notification": "알림",
+  "notifications.diskLow.title": "디스크 공간이 부족합니다",
   "notifications.journalFlushFailed.title": "터미널 기록을 저장하지 못하고 있습니다",
   "notifications.journalFlushFailed.detail": "디스크 공간이 부족해 터미널 기록이 디스크에 쓰이지 않고 있습니다. 디스크 공간이 돌아오면 자동으로 다시 저장합니다. 그동안 앱을 다시 켜면 최근 출력이 기록에서 빠질 수 있습니다. (이유: {reason})",
   "notifications.ledgerWriteFailed.title": "자원 관리 기록이 저장되지 않고 있습니다",
@@ -241,7 +242,7 @@ export const ko = {
   "notifications.quotaStale.pressEnter": "재개하려면 이 터미널에서 Enter를 누르세요 — 자동으로 보내지 않습니다(AI CLI가 끝났으면 셸이 받습니다).",
   "notifications.paneClosed": "그 터미널은 닫혀 있습니다",
   "notifications.noneAwaiting": "확인을 기다리는 터미널이 없습니다",
-  "notifications.hooksHint": "CLI hooks 연동: iyagi-termd hook 을 CLI의 hook 명령으로 등록하면 승인 요청이 여기에 모입니다. 앱은 CLI 설정 파일을 직접 수정하지 않습니다.",
+  "notifications.hooksHint": "Claude의 승인 요청과 질문은 등록하지 않아도 여기에 모입니다. 다른 CLI는 iyagi-termd hook을 그 CLI의 hook 명령으로 등록하면 모입니다. 앱은 CLI 설정 파일을 직접 수정하지 않습니다.",
 
   // 빈 프로젝트 퀵스타트(W1-10): 감지된 CLI 1-클릭 관리 실행.
   "app.empty.cliSection": "감지된 AI CLI",
@@ -604,6 +605,7 @@ export const en: Record<keyof typeof ko, string> = {
   "notifications.kind.question": "Waiting for your answer",
   "notifications.kind.stop": "Response finished",
   "notifications.kind.notification": "Notification",
+  "notifications.diskLow.title": "Disk space is low",
   "notifications.journalFlushFailed.title": "Terminal history is not being saved",
   "notifications.journalFlushFailed.detail": "Disk space is low, so terminal history is not being written to disk. Saving resumes on its own once space is back. Until then, recent output may be missing from the history if the app restarts. (Reason: {reason})",
   "notifications.ledgerWriteFailed.title": "The resource ledger is not being saved",
@@ -632,7 +634,7 @@ export const en: Record<keyof typeof ko, string> = {
   "notifications.quotaStale.pressEnter": "Press Enter in this terminal to resume — it is not sent for you (if the AI CLI has exited, the shell would get it).",
   "notifications.paneClosed": "That terminal is closed",
   "notifications.noneAwaiting": "No terminal is waiting for you",
-  "notifications.hooksHint": "CLI hooks: register `iyagi-termd hook` as your CLI's hook command and permission requests land here. The app never edits your CLI config files directly.",
+  "notifications.hooksHint": "Claude's permission requests and questions land here without any setup. For other CLIs, register `iyagi-termd hook` as the CLI's hook command. The app never edits your CLI config files directly.",
 
   // Empty-project quickstart (W1-10): one-click managed run of a detected CLI.
   "app.empty.cliSection": "Detected AI CLIs",

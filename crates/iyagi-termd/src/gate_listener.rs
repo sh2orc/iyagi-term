@@ -485,7 +485,9 @@ mod probe_tests {
 
         let mut client = SyncStream::connect(ep).expect("connect to the first listener");
         client.write_all(b"ok").expect("client write");
-        let mut io = listener.accept(Instant::now() + Duration::from_secs(1)).expect("accept");
+        let mut io = listener
+            .accept(Instant::now() + Duration::from_secs(1))
+            .expect("accept");
         let mut bytes = [0; 2];
         io.read_exact(&mut bytes).expect("read from first listener");
         assert_eq!(&bytes, b"ok");

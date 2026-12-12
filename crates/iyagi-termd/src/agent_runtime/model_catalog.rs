@@ -193,12 +193,23 @@ pub fn observed_claude_models(claude_dir: &Path) -> Vec<ProbeModel> {
 ///
 /// * `Some("anthropic")` — the aliases plus observed ids starting with
 ///   `claude-`.
+/// * `Some("minimax-m-plan")` — the ids that route accepts, whatever was observed.
 /// * `Some(_)` — observed ids that are neither `claude-*` nor an alias. The
 ///   aliases are Anthropic-route only: another route does not accept `opus` as
 ///   an id, it overrides what `opus` resolves to through its own environment.
 /// * `None` — everything observed, for a caller that does not yet know which
 ///   provider the binding will name.
 pub fn claude_models(claude_dir: Option<&Path>, provider_id: Option<&str>) -> Vec<ProbeModel> {
+    if provider_id == Some(crate::claude_provider::MINIMAX_PROVIDER_ID) {
+        return term_contracts::launch::MINIMAX_CLAUDE_MAIN_MODELS
+            .iter()
+            .map(|id| ProbeModel {
+                id: (*id).to_owned(),
+                // MiniMax documents no effort setting for Claude Code.
+                efforts: Vec::new(),
+            })
+            .collect();
+    }
     let anthropic_route = provider_id == Some(ANTHROPIC_PROVIDER_ID);
     let mut models = if anthropic_route || provider_id.is_none() {
         claude_aliases()
@@ -208,7 +219,7 @@ pub fn claude_models(claude_dir: Option<&Path>, provider_id: Option<&str>) -> Ve
     for observed in claude_dir.map(observed_claude_models).unwrap_or_default() {
         // Named provider: keep the ids that read as its own — the Anthropic
         // route wants exactly what the other routes do not.
-        // MiniMax ids come from `ccm` and routed panes; no mission route serves them.
+        // MiniMax ids come from `ccm` and routed panes; only its own route serves them.
         let keep = provider_id.is_none()
             || (anthropic_route == anthropic_model_id(&observed.id)
                 && !observed.id.starts_with("MiniMax"));
@@ -464,9 +475,23 @@ mod tests {
             ["glm-5.3"],
             "the aliases name Anthropic families, not this route's models"
         );
+        for home in [Some(dir.path()), None] {
+            assert_eq!(
+                ids(&claude_models(home, Some("minimax-m-plan"))),
+                ["MiniMax-M4[1m]", "MiniMax-M3.1-Flash"],
+                "this route takes a fixed set, not what a transcript happened to name"
+            );
+        }
         assert_eq!(
             ids(&claude_models(Some(dir.path()), None)),
-            ["opus", "sonnet", "haiku", "glm-5.3", "MiniMax-M4", "claude-opus-5"],
+            [
+                "opus",
+                "sonnet",
+                "haiku",
+                "glm-5.3",
+                "MiniMax-M4",
+                "claude-opus-5"
+            ],
             "a caller without a provider still sees everything observed"
         );
         assert!(

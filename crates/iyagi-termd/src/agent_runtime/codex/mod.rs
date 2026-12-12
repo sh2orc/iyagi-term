@@ -2198,7 +2198,10 @@ fn workspace_instruction_source(sources: &Value, workspace: &Path) -> Option<Str
 /// what the approval would actually allow.
 fn approval_question(method: &str, params: &Value) -> String {
     let mut question = approval_subject(method, params);
-    if let Some(network) = params.get("networkApprovalContext").filter(|v| !v.is_null()) {
+    if let Some(network) = params
+        .get("networkApprovalContext")
+        .filter(|v| !v.is_null())
+    {
         let field = |name| network.get(name).and_then(Value::as_str).unwrap_or("?");
         question.push_str(&format!(
             "; network access: {} {}",
@@ -2207,7 +2210,9 @@ fn approval_question(method: &str, params: &Value) -> String {
         ));
     }
     if let Some(root) = params.get("grantRoot").and_then(Value::as_str) {
-        question.push_str(&format!("; write access for the rest of the session under: {root}"));
+        question.push_str(&format!(
+            "; write access for the rest of the session under: {root}"
+        ));
     }
     if let Some(reason) = params.get("reason").and_then(Value::as_str) {
         question.push_str(&format!("; reason: {reason}"));
@@ -2485,15 +2490,24 @@ mod tests {
                 "reason":"install dependencies",
             }),
         );
-        assert!(network.contains("network access: https registry.npmjs.org"), "{network}");
-        assert!(network.contains("reason: install dependencies"), "{network}");
+        assert!(
+            network.contains("network access: https registry.npmjs.org"),
+            "{network}"
+        );
+        assert!(
+            network.contains("reason: install dependencies"),
+            "{network}"
+        );
         let patch = approval_question(
             "applyPatchApproval",
             &json!({"fileChanges":{"a.txt":{}}, "grantRoot":"/outside", "reason":null, "networkApprovalContext":null}),
         );
         assert!(patch.contains("1 file change(s)"), "{patch}");
         assert!(patch.contains("under: /outside"), "{patch}");
-        assert!(!patch.contains("reason") && !patch.contains("network"), "{patch}");
+        assert!(
+            !patch.contains("reason") && !patch.contains("network"),
+            "{patch}"
+        );
     }
 
     /// Regression: a 4 KiB question cap auto-rejected nearly every real

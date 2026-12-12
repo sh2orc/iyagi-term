@@ -783,7 +783,13 @@ fn an_open_approval_does_not_stop_independent_work() {
 fn a_failed_verification_is_superseded_by_the_repaired_candidates_check() {
     let rig = Rig::new(
         true,
-        &["ls-files", "--error-unmatch", "api.txt", "ui.txt", "fix.txt"],
+        &[
+            "ls-files",
+            "--error-unmatch",
+            "api.txt",
+            "ui.txt",
+            "fix.txt",
+        ],
     );
     let normal = factory(Arc::new(Mutex::new(vec![])));
     let repairing: AdapterFactory = Arc::new(move |run| {
@@ -827,7 +833,11 @@ fn a_failed_verification_is_superseded_by_the_repaired_candidates_check() {
         checks.iter().map(|(_, state)| *state).collect::<Vec<_>>(),
         [TaskState::Superseded, TaskState::Succeeded]
     );
-    assert_eq!(snapshot.verifications.len(), 2, "the failed run stays as history");
+    assert_eq!(
+        snapshot.verifications.len(),
+        2,
+        "the failed run stays as history"
+    );
     let current: Vec<_> = snapshot
         .verifications
         .iter()

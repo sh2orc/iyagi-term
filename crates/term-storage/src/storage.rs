@@ -128,17 +128,33 @@ impl Storage {
             let mut children = conn.prepare(
                 "SELECT d.pid, d.start_token, d.boot_id FROM reserved_shell_descendants d \
                  JOIN workloads w ON w.id = d.workload_id \
-                 WHERE w.mode = 'shell' AND w.state = 'INTERRUPTED' AND w.last_error_code = ?1"
+                 WHERE w.mode = 'shell' AND w.state = 'INTERRUPTED' AND w.last_error_code = ?1",
             )?;
-            identities.extend(children.query_map([ops::REASON_DAEMON_RESTART], |row| {
-                Ok(term_contracts::ids::ProcessIdentity { pid: row.get(0)?, start_token: row.get(1)?, boot_id: row.get(2)? })
-            })?.collect::<Result<Vec<_>, _>>()?);
+            identities.extend(
+                children
+                    .query_map([ops::REASON_DAEMON_RESTART], |row| {
+                        Ok(term_contracts::ids::ProcessIdentity {
+                            pid: row.get(0)?,
+                            start_token: row.get(1)?,
+                            boot_id: row.get(2)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
             Ok(identities)
         })
     }
 
-    pub fn set_reserved_descendants(&self, workload_id: &WorkloadId, identities: Vec<term_contracts::ids::ProcessIdentity>) -> StorageResult<()> {
-        self.exec(|reply| WriterCommand::SetReservedDescendants { workload_id: workload_id.clone(), identities, reply })
+    pub fn set_reserved_descendants(
+        &self,
+        workload_id: &WorkloadId,
+        identities: Vec<term_contracts::ids::ProcessIdentity>,
+    ) -> StorageResult<()> {
+        self.exec(|reply| WriterCommand::SetReservedDescendants {
+            workload_id: workload_id.clone(),
+            identities,
+            reply,
+        })
     }
 
     /// QUEUED -> STARTING. Stamps `started_at`.

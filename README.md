@@ -270,8 +270,9 @@ level, where the work actually runs:
   resumes or forgets a session. On relaunch, restored panes resume their conversation — at most
   three at a time, and not while host memory is critical
 - Notification center for permission requests, questions, finished responses and finished
-  managed runs, with desktop notifications while the window is hidden. It works through
-  Claude/Codex hooks and an injected OpenCode plugin — your global CLI config is never edited
+  managed runs, with desktop notifications while the window is hidden. Claude's questions,
+  permission requests and finished responses need no setup; the rest works through Claude/Codex
+  hooks and an injected OpenCode plugin — your global CLI config is never edited
 - Subscription usage gauges for Codex, Claude, Z.ai and Kimi Code in the status bar. The popover shows
   each window's usage and reset time, rounded up to the next minute — providers roll windows at
   second boundaries (e.g. 16:59:59) that their own dashboards already show rounded (17:00)
@@ -279,9 +280,9 @@ level, where the work actually runs:
 **Z.ai routing, token observatory and key pool**
 
 - One switch under **Settings › Integrations › Z.ai Coding Plan** routes Claude Code terminals
-  (quickstart, Claude profiles, the `ccd`/`ccg` shell functions, resume and one-shot
-  `claude-exec`) to Z.ai (GLM). The key lives in an encrypted local store (`term-secrets`,
-  AES-256-GCM) and never enters a launch request
+  (quickstart, Claude profiles, the `ccd`/`ccg` shell functions and one-shot `claude-exec`)
+  to Z.ai (GLM). A resumed conversation stays on the provider it last used. The key lives in
+  an encrypted local store (`term-secrets`, AES-256-GCM) and never enters a launch request
   ([guide](docs/orchestration/USER_GUIDE.md#claude-code-terminals--zai-glm))
 - **Token usage observatory** (off by default): routed terminals go through a loopback
   gateway in the daemon, which meters tokens per session and offers a kill switch. Request and

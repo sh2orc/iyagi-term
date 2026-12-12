@@ -95,7 +95,7 @@ export function NotificationBell(): JSX.Element | null {
         // 수정 키가 붙은 화살표는 창 분할 초점 이동의 것이라 두고 간다.
         if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
         if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-        // 항목 단위로 센다 — 재개·초안 단추도 항목 바로 아래에 있어 단추 단위면 같은 항목 안에 머문다.
+        // 항목 단위로 센다 — 재개·초안 단추도 항목 안에 있어 단추 단위면 같은 항목 안에 머문다.
         const rows = [...(rootRef.current?.querySelectorAll<HTMLElement>(".notif-item") ?? [])];
         if (rows.length === 0) return;
         const row = (event.target as Element).closest<HTMLElement>(".notif-item");
@@ -344,11 +344,7 @@ function NotificationPanel(props: { fresh: ReadonlySet<string>; onClose: () => v
             <li
               key={item.id}
               onFocus={(e) => { focusedRow.current = { el: e.target, item, index }; }}
-              className={`notif-item${item.acknowledged && !props.fresh.has(item.id) ? "" : " unread"}${
-                (item.notificationType === "quota_auto_resume_stale" && item.sessionId !== null) || item.draftText
-                  ? " has-action"
-                  : ""
-              }`}
+              className={`notif-item${item.acknowledged && !props.fresh.has(item.id) ? "" : " unread"}`}
             >
               <button type="button" onClick={() => openItem(item)} title={item.detail ?? undefined}>
                 <span className="notif-kind">
@@ -361,20 +357,22 @@ function NotificationPanel(props: { fresh: ReadonlySet<string>; onClose: () => v
               {/* quota 재개 포기(stale): pane이 살아 있을 때만 그 터미널로 데려간다 — Enter는 사람이 친다
                   (그새 AI CLI가 끝났으면 셸이 받는다). */}
               {item.notificationType === "quota_auto_resume_stale" && item.sessionId !== null ? (
-                <button
-                  type="button"
-                  className="notif-action"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    useNotificationStore.getState().acknowledge(item.id);
-                    controller.focusAgentToResume(item.sessionId ?? "");
-                    props.onClose();
-                  }}
-                >
-                  {t("notifications.action.resume")}
-                </button>
+                <div className="notif-actions">
+                  <button
+                    type="button"
+                    className="notif-action"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      useNotificationStore.getState().acknowledge(item.id);
+                      controller.focusAgentToResume(item.sessionId ?? "");
+                      props.onClose();
+                    }}
+                  >
+                    {t("notifications.action.resume")}
+                  </button>
+                </div>
               ) : item.draftText ? (
-                <>
+                <div className="notif-actions">
                   {canRegenerate(item) ? (
                     <button
                       type="button"
@@ -403,7 +401,7 @@ function NotificationPanel(props: { fresh: ReadonlySet<string>; onClose: () => v
                   >
                     {t(draftCopyKey(item))}
                   </button>
-                </>
+                </div>
               ) : item.kind === "resource" && item.workloadId ? (
                 <ResourceActions notificationId={item.id} workloadId={item.workloadId} hostId={item.hostId} />
               ) : null}
@@ -479,6 +477,7 @@ function ResourceActions(props: { notificationId: string; workloadId: string; ho
     <div className="notif-actions">
       <button
         type="button"
+        className="notif-action"
         onClick={() => {
           done();
           void controller.resumeWorkload(props.workloadId);
@@ -488,6 +487,7 @@ function ResourceActions(props: { notificationId: string; workloadId: string; ho
       </button>
       <button
         type="button"
+        className="notif-action"
         title={t("notifications.resource.protectTitle")}
         onClick={() => {
           done();

@@ -243,7 +243,8 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
   기록 삭제를 합니다. 다시 실행하면 복원된 pane이 대화를 이어서 엽니다 — 동시에 최대 3개씩,
   호스트 메모리가 치명적일 때는 기다립니다
 - 권한 요청·질문·응답 완료·관리 실행 종료를 모으는 알림 센터, 창이 숨어 있으면 데스크톱 알림.
-  Claude/Codex hooks와 주입형 OpenCode 플러그인으로 동작하며 CLI 전역 설정은 건드리지 않습니다
+  Claude의 질문·권한 요청·응답 완료는 등록하지 않아도 모이고, 나머지는 Claude/Codex hooks와 주입형
+  OpenCode 플러그인으로 동작합니다. CLI 전역 설정은 건드리지 않습니다
 - 상태 표시줄의 Codex·Claude·Z.ai·Kimi Code 구독 사용량 게이지. 팝오버는 창별 사용량과 초기화 시각을
   보여주되 분 단위로 올립니다 — 공급자의 창은 16:59:59처럼 초 단위 경계에서 돌아가고,
   claude.ai 등 자체 대시보드도 17:00으로 올려 표기합니다
@@ -251,7 +252,8 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 **Z.ai 라우팅, 토큰 관측, 키 풀**
 
 - **설정 › 연동 › Z.ai Coding Plan**의 스위치 하나로 Claude Code 터미널(빠른 시작, Claude 프로필,
-  `ccd`/`ccg` 셸 함수, 재개, 일회성 `claude-exec`)을 Z.ai(GLM)로 라우팅합니다. 키는 로컬 암호화
+  `ccd`/`ccg` 셸 함수, 일회성 `claude-exec`)을 Z.ai(GLM)로 라우팅합니다. 이어서 여는 대화는 쓰던
+  제공자를 유지합니다. 키는 로컬 암호화
   저장소(`term-secrets`, AES-256-GCM)에 있고 실행 요청에는 들어가지 않습니다
   ([안내](docs/orchestration/USER_GUIDE_KR.md#claude-code-터미널--zaiglm))
 - **토큰 사용량 관측**(기본 꺼짐): 라우팅된 터미널이 데몬의 루프백 게이트웨이를 거쳐 가며, 세션별

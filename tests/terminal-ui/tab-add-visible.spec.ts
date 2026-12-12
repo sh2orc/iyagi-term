@@ -45,3 +45,25 @@ test("탭이 막대를 넘쳐도 새 탭 +는 늘 보이고 활성 탭을 가리
   await expect(tabs).toHaveCount(7);
   await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
 });
+
+test("막대가 좁아져도 활성 탭은 가려지지 않는다", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  await prepare(page);
+  await page.evaluate(() => window.__mockHosts!.add("host-a", "Mac mini"));
+  const tabs = page.getByRole("tab");
+  const barWidth = () => page.locator("nav.tab-bar").evaluate((el) => el.clientWidth);
+  for (let count = 2; count <= 6; count += 1) {
+    await page.getByTestId("new-tab-button").click();
+    await expect(tabs).toHaveCount(count);
+  }
+
+  // 창을 줄이면 마지막 탭이 통째로 막대 밖에 남았다.
+  await page.setViewportSize({ width: 640, height: 600 });
+  await expect.poll(barWidth).toBeLessThan(300);
+  await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
+
+  // 좁은 창의 호스트 칸은 원격 호스트를 고르면 이름만큼 넓어지고 막대는 그만큼 좁아진다.
+  await page.locator(".top-actions .host-select").selectOption("host-a");
+  await expect.poll(barWidth).toBeLessThan(200);
+  await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
+});

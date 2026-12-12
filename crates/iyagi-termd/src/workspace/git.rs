@@ -820,7 +820,8 @@ pub fn apply_three_way(cwd: &Path, patch: &[u8]) -> GitResult<ApplyOutcome> {
         if outcome.ok && excluded.is_empty() {
             return Ok(outcome);
         }
-        let unmerged = !outcome.ok && !run_git_bytes(cwd, &["ls-files", "--unmerged", "-z"])?.is_empty();
+        let unmerged =
+            !outcome.ok && !run_git_bytes(cwd, &["ls-files", "--unmerged", "-z"])?.is_empty();
         let new: Vec<String> = outcome
             .conflict_paths
             .iter()

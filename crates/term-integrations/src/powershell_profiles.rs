@@ -143,7 +143,12 @@ fn ps_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-pub fn render_script(daemon_bin_abs: &str, data_dir: &str, main_model: &str, minimax_model: &str) -> String {
+pub fn render_script(
+    daemon_bin_abs: &str,
+    data_dir: &str,
+    main_model: &str,
+    minimax_model: &str,
+) -> String {
     let binary = ps_quote(daemon_bin_abs);
     let dir = ps_quote(data_dir);
     let model = ps_quote(main_model);
@@ -489,7 +494,16 @@ pub fn status(
         .or(requested.filter(|target| *target != ShellProfileTarget::Zsh))
         .unwrap_or(ShellProfileTarget::PowerShell);
     status_with(
-        home, data_dir, daemon_bin, main_model, minimax_model, target, available, host, true, false,
+        home,
+        data_dir,
+        daemon_bin,
+        main_model,
+        minimax_model,
+        target,
+        available,
+        host,
+        true,
+        false,
     )
 }
 
@@ -613,7 +627,14 @@ pub fn remove(
     requested: Option<ShellProfileTarget>,
 ) -> Result<ShellProfilesStatus, ShellProfilesError> {
     let host = resolve_host(requested);
-    remove_with_host(Some(home), data_dir, daemon_bin, main_model, minimax_model, host)
+    remove_with_host(
+        Some(home),
+        data_dir,
+        daemon_bin,
+        main_model,
+        minimax_model,
+        host,
+    )
 }
 
 fn remove_with_host(

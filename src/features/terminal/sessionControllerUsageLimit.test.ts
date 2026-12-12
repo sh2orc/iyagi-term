@@ -247,6 +247,35 @@ describe("저널 저장 실패 알림", () => {
     expect(item.notificationType).toBe("ledger_write_failed");
   });
 
+  it("디스크 부족 예고는 남은 크기를 넣은 언어별 문구로, 세션 연결 없이 들어온다", () => {
+    const { controller } = setup({ "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo") });
+    const { pty_session_id: _withoutSession, ...low } = failure;
+    controller.handleEvent({
+      kind: "intervention.reported",
+      payload: { ...low, report_id: "disk-low:1700000000000", title: "Free disk space is low", detail: "1.5 GiB", notification_type: "disk_low" },
+    });
+    const item = useNotificationStore.getState().items[0];
+    expect(item.title).toBe(t("notifications.diskLow.title"));
+    expect(item.detail).toBe(t("monitor.strip.diskLowDetail", { floor: "2 GiB", free: "1.5 GiB" }));
+    expect(item.detail).toContain("1.5 GiB");
+    expect(item.sessionId).toBeNull();
+  });
+
+  it("다른 호스트의 알림은 터미널에 이어지지 않을 때만 제목에 호스트 이름을 붙인다", () => {
+    const { controller } = setup({ "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo") });
+    (controller as unknown as { deps: { hosts: unknown } }).deps.hosts = { has: () => true, hosts: () => [{ host_id: "build-server-1", name: "빌드 서버" }] };
+    const { pty_session_id: _withoutSession, ...low } = { ...failure, notification_type: "disk_low", detail: "1.5 GiB" };
+    const titleFrom = (payload: InterventionNotice, hostId: string) => {
+      controller.handleEvent({ kind: "intervention.reported", payload }, hostId);
+      return useNotificationStore.getState().items.find((item) => item.id === payload.report_id)?.title;
+    };
+    const title = t("notifications.diskLow.title");
+    expect(titleFrom({ ...low, report_id: "disk-low:1" }, "build-server-1")).toBe(`빌드 서버 · ${title}`);
+    expect(titleFrom({ ...low, report_id: "disk-low:2" }, "unnamed-host-2")).toBe(`unnamed- · ${title}`);
+    expect(titleFrom({ ...low, report_id: "disk-low:3" }, "local")).toBe(title);
+    expect(titleFrom({ ...failure, report_id: "journal:1" }, "build-server-1")).toBe(t("notifications.journalFlushFailed.title"));
+  });
+
   it("다른 종류의 알림은 데몬이 보낸 문구를 그대로 쓴다", () => {
     const { controller } = setup({ "leaf-1": pane("leaf-1", "view-1", claudeAgent("cs-1"), "/repo") });
     controller.handleEvent({

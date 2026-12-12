@@ -57,7 +57,10 @@ fn each_provider_key_reaches_only_its_own_endpoint() {
             let minimax = launched(gateway, mode, "minimax_m_plan", "MiniMax-M4[1m]");
             assert_eq!(
                 minimax,
-                ("https://api.minimax.io/anthropic".into(), MINIMAX_KEY.into()),
+                (
+                    "https://api.minimax.io/anthropic".into(),
+                    MINIMAX_KEY.into()
+                ),
                 "{mode}, gateway {gateway}"
             );
         }
@@ -68,6 +71,9 @@ fn each_provider_key_reaches_only_its_own_endpoint() {
         );
         let (url, token) = launched(true, mode, "zai_coding_plan", "glm-5.3[1m]");
         assert!(url.starts_with("http://127.0.0.1:"), "{mode}: {url}");
-        assert_ne!(token, ZAI_KEY, "{mode}: the child only gets a gateway token");
+        assert_ne!(
+            token, ZAI_KEY,
+            "{mode}: the child only gets a gateway token"
+        );
     }
 }

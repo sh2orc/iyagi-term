@@ -123,7 +123,8 @@ impl Snapshot {
     /// 기록된 신원이 스냅샷 시점에도 같은 프로세스인가.
     pub fn is_alive(&self, recorded: &ProcessIdentity) -> bool {
         recorded.boot_id == self.boot_id
-            && self.entries
+            && self
+                .entries
                 .get(&recorded.pid)
                 .is_some_and(|entry| entry.start_token == recorded.start_token)
     }

@@ -404,7 +404,10 @@ mod tests {
             req.claude_provider = Some(ClaudeProvider::MinimaxMPlan {
                 main_model: bad.into(),
             });
-            assert!(matches!(req.validate(), LaunchValidation::Invalid(_)), "{bad}");
+            assert!(
+                matches!(req.validate(), LaunchValidation::Invalid(_)),
+                "{bad}"
+            );
         }
     }
 

@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 
 use iyagi_termd_lib::{automation, orchestrator, Daemon};
 use serde_json::json;
+use term_contracts::agent_session::AgentSessionSource;
 use term_contracts::automation::AutomationAiSetParams;
 use term_contracts::ids::{RequestId, U64String};
 use term_contracts::launch::{Enforcement, LaunchMode, LaunchPolicy, LaunchRequest, Priority};
 use term_contracts::remote::ExecutorChoice;
-use term_contracts::agent_session::AgentSessionSource;
 use term_storage::AgentSessionUpsert;
 
 fn launch(
@@ -110,16 +110,20 @@ fn fake_openai_summary_round_trip_never_writes_the_draft() {
     let session_id = launch(&daemon.state, dir.path(), "printf 'ready\\n'; cat");
     let session = daemon.state.session(&session_id).unwrap();
     let secret = "sk-12345678901234567890";
-    daemon.state.storage.upsert_agent_session(AgentSessionUpsert {
-        workload_id: session.workload_id.clone(),
-        pty_session_id: Some(session_id.clone()),
-        agent: "claude".into(),
-        agent_session_id: "summary-test-session".into(),
-        cwd: format!("/work/{secret}"),
-        title: Some(format!("token={secret}")),
-        program: None,
-        source: AgentSessionSource::Hook,
-    }).unwrap();
+    daemon
+        .state
+        .storage
+        .upsert_agent_session(AgentSessionUpsert {
+            workload_id: session.workload_id.clone(),
+            pty_session_id: Some(session_id.clone()),
+            agent: "claude".into(),
+            agent_session_id: "summary-test-session".into(),
+            cwd: format!("/work/{secret}"),
+            title: Some(format!("token={secret}")),
+            program: None,
+            source: AgentSessionSource::Hook,
+        })
+        .unwrap();
     daemon
         .state
         .summary
@@ -127,7 +131,11 @@ fn fake_openai_summary_round_trip_never_writes_the_draft() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     let record = loop {
-        let record = daemon.state.summary.run_now(&daemon.state, session_id.clone()).unwrap();
+        let record = daemon
+            .state
+            .summary
+            .run_now(&daemon.state, session_id.clone())
+            .unwrap();
         if record.updated_at_ms > 0 {
             break record;
         }
@@ -139,7 +147,10 @@ fn fake_openai_summary_round_trip_never_writes_the_draft() {
     let request = server.join().unwrap();
     let request = String::from_utf8_lossy(&request);
     assert!(request.contains("ready"));
-    assert!(!request.contains(secret), "metadata secrets must not reach the provider");
+    assert!(
+        !request.contains(secret),
+        "metadata secrets must not reach the provider"
+    );
     assert!(request.contains("[redacted]"));
     assert!(!forbidden.exists(), "summary draft must not reach the PTY");
     let cached = daemon
@@ -159,20 +170,39 @@ fn fake_openai_summary_round_trip_never_writes_the_draft() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let resized_seq = session.last_seq.load(std::sync::atomic::Ordering::Acquire);
-    assert!(resized_seq > record.source_seq.get(), "resize must be recorded");
-    assert!(!daemon.state.summary.list(&daemon.state, Some(vec![session_id.clone()]))[0].stale,
-        "a resize alone must not stale the suggestion");
-    actor.write_input("summary-stale-test", b"new output\n").unwrap();
+    assert!(
+        resized_seq > record.source_seq.get(),
+        "resize must be recorded"
+    );
+    assert!(
+        !daemon
+            .state
+            .summary
+            .list(&daemon.state, Some(vec![session_id.clone()]))[0]
+            .stale,
+        "a resize alone must not stale the suggestion"
+    );
+    actor
+        .write_input("summary-stale-test", b"new output\n")
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     while session.last_seq.load(std::sync::atomic::Ordering::Acquire) <= resized_seq
         && Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(session.last_seq.load(std::sync::atomic::Ordering::Acquire) > resized_seq,
-        "new output must be recorded");
-    assert!(daemon.state.summary.list(&daemon.state, Some(vec![session_id]))[0].stale,
-        "new output must stale the suggestion");
+    assert!(
+        session.last_seq.load(std::sync::atomic::Ordering::Acquire) > resized_seq,
+        "new output must be recorded"
+    );
+    assert!(
+        daemon
+            .state
+            .summary
+            .list(&daemon.state, Some(vec![session_id]))[0]
+            .stale,
+        "new output must stale the suggestion"
+    );
 
     let quiet_id = launch(&daemon.state, dir.path(), "cat");
     daemon

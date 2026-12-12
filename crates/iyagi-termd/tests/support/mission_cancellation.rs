@@ -133,10 +133,16 @@ fn late_approval_or_disconnect_does_not_revive_a_cancelled_task() {
                 fencing_token,
             }
         };
-        rig.service.apply_adapter_event(&rig.id, &event, None).unwrap();
+        rig.service
+            .apply_adapter_event(&rig.id, &event, None)
+            .unwrap();
         let snapshot = rig.snapshot();
         assert_eq!(snapshot.tasks[0].state, TaskState::Cancelled, "{last}");
-        let expected = if last == "failed" { RunState::Cancelled } else { RunState::Unknown };
+        let expected = if last == "failed" {
+            RunState::Cancelled
+        } else {
+            RunState::Unknown
+        };
         assert_eq!(snapshot.runs[0].state, expected, "{last}");
     }
 }
@@ -187,10 +193,22 @@ fn stopping_through_a_decision_retires_the_other_open_decisions() {
         json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":rig.snapshot().mission.revision,
             "decision_id":decision.id,"option_id":"stop_mission","answer_ref":null})
     };
-    rpc(&rig.service, &rig.conn, "mission.decision.answer", answer(&stop));
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.decision.answer",
+        answer(&stop),
+    );
     let stopped = rig.snapshot();
     assert_eq!(stopped.mission.open_decision_count, 0);
-    let state = |id: &Id| stopped.decisions.iter().find(|d| &d.id == id).unwrap().state;
+    let state = |id: &Id| {
+        stopped
+            .decisions
+            .iter()
+            .find(|d| &d.id == id)
+            .unwrap()
+            .state
+    };
     assert_eq!(state(&stop.id), DecisionState::Answered);
     assert_eq!(state(&other.id), DecisionState::Obsolete);
     assert!(rig

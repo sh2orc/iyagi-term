@@ -464,7 +464,7 @@ fn cancel_preserves_unconfirmed_and_unknown_execution_ownership() {
     workflow::commit_upserts(
         &rig.service,
         snapshot.mission,
-        "sent",
+        "fixture.sent",
         "sent",
         MissionEventType::Changed,
         snapshot

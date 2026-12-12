@@ -650,20 +650,27 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         ? bar.querySelector<HTMLElement>(`[data-tab-id="${CSS.escape(activeTabId)}"]`)
         : null;
     if (!bar || !tab) return;
-    // offsetLeft의 기준은 offsetParent다 — .tab-bar가 정적 배치라 기준이
-    // body가 되어 top-bar의 패딩만큼 어긋난다. rect 차이 + scrollLeft로
-    // 막대 콘텐츠 좌표를 직접 잰다(스무스 스크롤 도중에도 불변인 값).
-    const tabRect = tab.getBoundingClientRect();
-    const barRect = bar.getBoundingClientRect();
-    // 막대 오른쪽에 붙은 +(sticky)가 가리는 폭은 보이는 자리에서 뺀다 — 활성 탭이 그 밑에 숨지 않게.
-    const addWidth = bar.querySelector(".tab-add")?.getBoundingClientRect().width ?? 0;
-    const target = revealTabScroll(
-      { scrollLeft: bar.scrollLeft, clientWidth: bar.clientWidth - addWidth },
-      { offsetLeft: tabRect.left - barRect.left + bar.scrollLeft, offsetWidth: tabRect.width },
-    );
-    if (target !== null) {
-      bar.scrollTo({ left: target, behavior: "smooth" });
-    }
+    const reveal = () => {
+      // offsetLeft의 기준은 offsetParent다 — .tab-bar가 정적 배치라 기준이
+      // body가 되어 top-bar의 패딩만큼 어긋난다. rect 차이 + scrollLeft로
+      // 막대 콘텐츠 좌표를 직접 잰다(스무스 스크롤 도중에도 불변인 값).
+      const tabRect = tab.getBoundingClientRect();
+      const barRect = bar.getBoundingClientRect();
+      // 막대 오른쪽에 붙은 +(sticky)가 가리는 폭은 보이는 자리에서 뺀다 — 활성 탭이 그 밑에 숨지 않게.
+      const addWidth = bar.querySelector(".tab-add")?.getBoundingClientRect().width ?? 0;
+      const target = revealTabScroll(
+        { scrollLeft: bar.scrollLeft, clientWidth: bar.clientWidth - addWidth },
+        { offsetLeft: tabRect.left - barRect.left + bar.scrollLeft, offsetWidth: tabRect.width },
+      );
+      if (target !== null) {
+        bar.scrollTo({ left: target, behavior: "smooth" });
+      }
+    };
+    reveal();
+    // 막대 폭은 창 크기와 상단 호스트 칸의 값으로도 바뀐다 — 좁아진 막대에 활성 탭이 가려진 채 남지 않게 다시 맞춘다.
+    const observer = browserResizeObserverFactory(reveal);
+    observer.observe(bar);
+    return () => observer.disconnect();
   }, [activeTabId, tabs, pageOpen]);
 
   // 활성 탭이 바뀌면 들어오는 탭에 슬라이드+페이드를 건다. 방향은 인덱스

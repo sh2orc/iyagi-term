@@ -396,7 +396,8 @@ fn launch_request() -> Value {
         "cwd": std::env::temp_dir().to_string_lossy(),
         "program": "/bin/sh",
         "argv": [],
-        "env_overrides": {},
+        // Keep the typed test lines out of the developer's real shell history.
+        "env_overrides": {"HISTFILE": "/dev/null"},
         "mode": "shell",
         "cols": 80,
         "rows": 24,

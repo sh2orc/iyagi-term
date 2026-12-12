@@ -69,6 +69,12 @@ const DISK_HEADROOM_FLOOR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// 바닥 아래가 이어지는 동안의 상기 경고 간격. 확인은 매분이지만 경고는
 /// 진입·회복 때와 이 간격마다만 남긴다(매분 같은 경고가 하루 수백 줄 쌓였다).
 const HEADROOM_REMIND_EVERY: Duration = Duration::from_secs(60 * 60);
+/// 바닥 아래가 점검 이만큼 이어져야 사용자에게 알린다. 첫 점검이 정리를 돌리므로, 그걸로
+/// 풀리거나 빌드가 잠깐 스친 하락은 조용히 지나간다.
+const DISK_LOW_CONFIRM_CHECKS: u32 = 2;
+/// 여유가 점검 이만큼(약 10분) 이어져야 다음 하락을 새로 알린다. 빌드가 바닥을 오르내리는
+/// 동안 같은 알림이 쌓이지 않게 한다.
+const DISK_LOW_REARM_CHECKS: u32 = 10;
 
 /// Supervised loop body (`supervisor::spawn_supervised`).
 pub fn run(state: Arc<DaemonState>) {
@@ -106,6 +112,7 @@ pub fn run(state: Arc<DaemonState>) {
 pub(crate) fn check(state: &Arc<DaemonState>, notices: &mut FailureNotices) -> bool {
     let relieved = relieve_space_pressure(state);
     relieve_disk_headroom(state);
+    report_disk_low(state, &mut notices.disk_low);
     report_journal_failures(state, &mut notices.journal);
     report_ledger_failure(state, &mut notices.ledger);
     relieved
@@ -226,7 +233,12 @@ fn journal_disk_eligible(disks: &[DiskSample], target: &Path, disk_age_ms: Optio
     let Some(disk) = journal_disk_for_path(disks, target) else {
         return false;
     };
-    if disks.iter().filter(|candidate| candidate.mount == disk.mount).count() != 1 {
+    if disks
+        .iter()
+        .filter(|candidate| candidate.mount == disk.mount)
+        .count()
+        != 1
+    {
         return false;
     }
     if !matches!(
@@ -235,8 +247,7 @@ fn journal_disk_eligible(disks: &[DiskSample], target: &Path, disk_age_ms: Optio
     ) || !matches!(
         disk.capacity_bytes.quality,
         MetricQuality::Measured | MetricQuality::Estimated
-    )
-    {
+    ) {
         return false;
     }
     match (&disk.free_bytes.value, &disk.capacity_bytes.value) {
@@ -253,7 +264,9 @@ pub(crate) fn placement_journal_disk_ready(state: &DaemonState) -> bool {
     placement_journal_disk_observation(state).is_some()
 }
 
-pub(crate) fn placement_journal_disk_observation(state: &DaemonState) -> Option<term_core::reservation::DiskObservation> {
+pub(crate) fn placement_journal_disk_observation(
+    state: &DaemonState,
+) -> Option<term_core::reservation::DiskObservation> {
     placement_journal_disk_observation_with_clock(state, || state.now_ms())
 }
 
@@ -385,13 +398,63 @@ impl FailureNotice {
     }
 }
 
+/// 디스크 부족 알림의 회차 상태([`DISK_LOW_CONFIRM_CHECKS`], [`DISK_LOW_REARM_CHECKS`]).
+#[derive(Default)]
+pub(crate) struct DiskLowNotice {
+    /// 연달아 바닥 아래였던 점검 수.
+    below: u32,
+    /// 연달아 바닥 위였던 점검 수.
+    above: u32,
+    /// 이 회차에 이미 알렸다.
+    reported: bool,
+}
+
+impl DiskLowNotice {
+    /// 점검 하나를 세고, 이번에 알릴지 돌려준다.
+    fn observe(&mut self, below: bool) -> bool {
+        if !below {
+            self.below = 0;
+            self.above = self.above.saturating_add(1);
+            if self.above >= DISK_LOW_REARM_CHECKS {
+                self.reported = false;
+            }
+            return false;
+        }
+        self.above = 0;
+        self.below = self.below.saturating_add(1);
+        if self.reported || self.below < DISK_LOW_CONFIRM_CHECKS {
+            return false;
+        }
+        self.reported = true;
+        true
+    }
+}
+
 /// 유지보수 루프 하나(데몬 하나)가 들고 있는 회차 상태 — 저널과 감사 원장은 따로
 /// 센다(원장은 가드가 움직일 때만 쓰여서 함께 실패하지 않을 수 있다). 루프의 소유로
 /// 두었으므로 시험은 저마다 자기 상태로 돌린다.
 #[derive(Default)]
 pub(crate) struct FailureNotices {
+    disk_low: DiskLowNotice,
     journal: FailureNotice,
     ledger: FailureNotice,
+}
+
+/// 디스크 여유가 바닥 아래로 이어지면 저장이 실패하기 전에 알린다. 실제 로그에서 저장
+/// 실패 네 번 중 세 번은 바닥 아래로 내려간 지 한 시간이 넘은 뒤였다. 측정값이 없으면
+/// 세지 않는다.
+fn report_disk_low(state: &Arc<DaemonState>, notice: &mut DiskLowNotice) {
+    let Some(free) = disk_free_bytes(state) else {
+        return;
+    };
+    if !notice.observe(free < DISK_HEADROOM_FLOOR_BYTES) {
+        return;
+    }
+    // 0.1 GiB 단위로 내림한다 — 반올림하면 1.96 GiB가 "2 GiB 아래(2.0 GiB)"가 된다.
+    let tenths = free.saturating_mul(10) >> 30;
+    let free_text = format!("{}.{} GiB", tenths / 10, tenths % 10);
+    let report = storage_failure_report(StorageFailure::DiskLow, None, &free_text, unix_time_ms());
+    post_failure_report(state, report, StorageFailure::DiskLow, &free_text);
 }
 
 /// 저널 flush가 실패하고 있는 세션을 사용자에게 알린다 — `intervention.reported`
@@ -506,7 +569,7 @@ pub(crate) fn journal_failure_to_report(
     }
 }
 
-/// 저장 실패의 종류. 둘 다 같은 경로(`intervention.reported`, 종류 Notification)로
+/// 저장 실패와 그 예고의 종류. 모두 같은 경로(`intervention.reported`, 종류 Notification)로
 /// 가고 화면은 `notification_type`으로 가른다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StorageFailure {
@@ -514,6 +577,9 @@ pub(crate) enum StorageFailure {
     Journal,
     /// 자원 조작의 감사 원장 쓰기 — 세션이 없다.
     Ledger,
+    /// 아직 실패 전이다: 디스크 여유가 바닥 아래로 이어진다. 세션이 없고, 사유 자리에
+    /// 남은 크기를 싣는다.
+    DiskLow,
 }
 
 impl StorageFailure {
@@ -522,6 +588,7 @@ impl StorageFailure {
         match self {
             Self::Journal => "journal-flush-failed",
             Self::Ledger => "ledger-write-failed",
+            Self::DiskLow => "disk-low",
         }
     }
 
@@ -529,6 +596,7 @@ impl StorageFailure {
         match self {
             Self::Journal => "Terminal history is not being saved",
             Self::Ledger => "The resource ledger is not being saved",
+            Self::DiskLow => "Free disk space is low",
         }
     }
 
@@ -536,6 +604,7 @@ impl StorageFailure {
         match self {
             Self::Journal => "journal_flush_failed",
             Self::Ledger => "ledger_write_failed",
+            Self::DiskLow => "disk_low",
         }
     }
 }
@@ -1289,11 +1358,17 @@ mod tests {
             free_bytes: Metric::measured("test", U64String::new(free).unwrap()),
         };
         let path = Path::new("/data/journals");
-        let valid = vec![disk("/", 10 << 30), disk("/data", DISK_HEADROOM_FLOOR_BYTES)];
+        let valid = vec![
+            disk("/", 10 << 30),
+            disk("/data", DISK_HEADROOM_FLOOR_BYTES),
+        ];
         assert!(journal_disk_eligible(&valid, path, Some(9_999)));
         assert!(!journal_disk_eligible(&valid, path, None));
         assert!(!journal_disk_eligible(&valid, path, Some(10_000)));
-        let low = vec![disk("/", 10 << 30), disk("/data", DISK_HEADROOM_FLOOR_BYTES - 1)];
+        let low = vec![
+            disk("/", 10 << 30),
+            disk("/data", DISK_HEADROOM_FLOOR_BYTES - 1),
+        ];
         assert!(!journal_disk_eligible(&low, path, Some(0)));
         let mut unavailable = valid.clone();
         unavailable[1].free_bytes = Metric::unavailable("test", "no reading");
@@ -1303,7 +1378,11 @@ mod tests {
         assert!(!journal_disk_eligible(&inconsistent, path, Some(0)));
         let duplicate = vec![disk("/data", 4 << 30), disk("/data", 4 << 30)];
         assert!(!journal_disk_eligible(&duplicate, path, Some(0)));
-        assert!(!journal_disk_eligible(&valid[1..], Path::new("/other"), Some(0)));
+        assert!(!journal_disk_eligible(
+            &valid[1..],
+            Path::new("/other"),
+            Some(0)
+        ));
     }
 
     #[cfg(unix)]
@@ -1667,7 +1746,10 @@ mod tests {
 
 #[cfg(test)]
 mod storage_failure_report_tests {
-    use super::{ledger_failure_to_report, storage_failure_report, FailureNotice, StorageFailure};
+    use super::{
+        check, ledger_failure_to_report, storage_failure_report, FailureNotice, FailureNotices,
+        StorageFailure, DISK_HEADROOM_FLOOR_BYTES,
+    };
     use crate::governance_ledger::GovernanceLedger;
     use term_contracts::ids::{ProcessIdentity, SessionId, WorkloadId};
     use term_contracts::intervention::InterventionKind;
@@ -1757,6 +1839,78 @@ mod storage_failure_report_tests {
         assert!(!notice.decide(true, true));
         assert!(!notice.decide(false, false), "모두 회복: 회차가 끝난다");
         assert!(notice.decide(true, true), "새 회차는 다시 알린다");
+    }
+
+    /// 정기 점검이 디스크 부족을 저장이 실패하기 전에 알린다: 잠깐 스친 하락은 조용하고,
+    /// 이어지면 한 번만, 빌드가 바닥을 오르내려도 늘지 않고, 여유가 충분히 이어진 뒤의
+    /// 하락은 다시 알린다. 바닥과 같은 값과 측정 실패는 부족이 아니다.
+    #[test]
+    fn the_maintenance_check_warns_once_while_disk_space_stays_low() {
+        use term_contracts::metrics::{DiskSample, Metric};
+        use term_contracts::U64String;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .expect("daemon start")
+            .state;
+        let mount = state.paths.journals_dir().to_string_lossy().into_owned();
+        let mut notices = FailureNotices::default();
+        // 점검 한 번. 지금까지 올라온 디스크 부족 알림의 사유(남은 크기)를 돌려준다.
+        let mut checked = |free: Option<u64>| -> Vec<String> {
+            state.host.lock().unwrap().0.as_mut().unwrap().disks = vec![DiskSample {
+                mount: mount.clone(),
+                capacity_bytes: Metric::measured("test", U64String::new(100 << 30).unwrap()),
+                free_bytes: match free {
+                    Some(bytes) => Metric::measured("test", U64String::new(bytes).unwrap()),
+                    None => Metric::unavailable("test", "no reading"),
+                },
+            }];
+            check(&state, &mut notices);
+            let interventions = state.interventions.lock().unwrap();
+            interventions
+                .recent()
+                .into_iter()
+                .filter(|n| n.report.notification_type.as_deref() == Some("disk_low"))
+                .map(|n| {
+                    assert!(n.report.validate().is_ok());
+                    assert!(n.report.pty_session_id.is_none());
+                    n.report.detail.unwrap_or_default()
+                })
+                .collect()
+        };
+        const FLOOR: u64 = DISK_HEADROOM_FLOOR_BYTES;
+
+        assert!(
+            checked(Some(FLOOR)).is_empty(),
+            "바닥과 같으면 부족이 아니다"
+        );
+        assert!(checked(Some(FLOOR)).is_empty());
+        assert!(checked(Some(FLOOR - 1)).is_empty(), "첫 점검은 지켜본다");
+        assert!(checked(Some(FLOOR)).is_empty(), "스친 하락은 조용하다");
+        assert!(checked(Some(FLOOR - 1)).is_empty());
+        assert!(checked(None).is_empty(), "측정하지 못한 점검은 세지 않는다");
+        assert_eq!(checked(Some(FLOOR - 1)), ["1.9 GiB"], "이어지면 알린다");
+        assert_eq!(checked(Some(1 << 29)).len(), 1, "더 줄어도 같은 회차다");
+
+        // 여유가 9번 이어진 것으로는 회차가 끝나지 않는다.
+        for _ in 0..9 {
+            checked(Some(FLOOR));
+        }
+        checked(Some(1 << 29));
+        assert_eq!(
+            checked(Some(1 << 29)).len(),
+            1,
+            "오르내리는 동안은 쌓지 않는다"
+        );
+        for _ in 0..10 {
+            checked(Some(FLOOR));
+        }
+        assert_eq!(checked(Some(1 << 29)).len(), 1);
+        assert_eq!(checked(Some(1 << 29)), ["1.9 GiB", "0.5 GiB"], "새 회차");
     }
 
     /// 실제 원장 쓰기 실패가 저널과 같은 경로로 알림 한 건까지 이어지는지. 디스크를

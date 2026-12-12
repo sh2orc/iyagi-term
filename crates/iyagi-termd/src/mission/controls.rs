@@ -182,7 +182,11 @@ impl MissionService {
             let lifted = |d: &Decision| {
                 if super::pipeline::is_review_repair_decision(d) {
                     repairs_left
-                } else if d.options.iter().any(|o| o.id == super::engine::ADJUST_LIMITS) {
+                } else if d
+                    .options
+                    .iter()
+                    .any(|o| o.id == super::engine::ADJUST_LIMITS)
+                {
                     starts_left
                 } else {
                     starts_left && repairs_left

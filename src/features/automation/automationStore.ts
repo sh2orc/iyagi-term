@@ -12,7 +12,7 @@ import { lastTransportStatus, subscribeTransportStatus } from "../daemon/transpo
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
-import { maybeDesktopNotify, useNotificationStore, type NotificationItem } from "../notifications/notificationStore";
+import { isAwaitingAnswer, maybeDesktopNotify, useNotificationStore, type NotificationItem } from "../notifications/notificationStore";
 import { t } from "../../i18n";
 import { automationReasonText, holdNeedsAttention, isLiveRule } from "./automationSpec";
 import { liveTerminals, terminalLabels, type AutomationFormState } from "./automationForm";
@@ -185,6 +185,13 @@ function noticeKey(payload: AutomationChangedPayload): string | null {
   }
 }
 
+/** 에이전트가 답을 기다려 보류했는데 그 기다림은 이미 알렸다("질문 대기") — 알림 센터에 겹쳐 쌓지 않는다. */
+function waitAlreadyNoticed(payload: AutomationChangedPayload): boolean {
+  return payload.change === "held" &&
+    (payload.reason_code === "agent-waiting" || payload.reason_code === "approval-pending") &&
+    isAwaitingAnswer(payload.session_id);
+}
+
 /** 알림 항목의 멱등 키와 조회 기록의 전체 식별자. */
 function changeId(payload: AutomationChangedPayload): string {
   return `automation:${payload.rule_id}:${payload.session_id ?? "-"}:${payload.change}:${payload.at_ms}`;
@@ -224,7 +231,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
   const presentChange = (payload: AutomationChangedPayload): void => {
     if (stopped || !rememberChange(payload)) return;
     const key = repeatsFailure(payload) ? null : noticeKey(payload);
-    if (key === null) return;
+    if (key === null || waitAlreadyNoticed(payload)) return;
     const reasonText = automationReasonText(payload.reason_code, t) ?? "";
     const detail = payload.detail ?? (payload.reason_code === "cli-draft" ? draftText(payload) : null) ?? "";
     const reason = detail === "" ? reasonText : reasonText === "" ? detail : `${reasonText}: ${detail}`;
@@ -303,6 +310,8 @@ export function startAutomationSync(client: DaemonClient): () => void {
     const label = noticeLabel(payload);
     const title = t(key, { rule: label, reason });
     flashToast(title);
+    // 토스트는 그대로 보인다 — "지금 보내기"를 누른 사람에게는 그것이 답이다.
+    if (waitAlreadyNoticed(payload)) return;
     if (payload.reason_code === "cli-draft") dropReplacedDrafts(payload, reason);
     useNotificationStore.getState().push({
       // 멱등 키: 같은 규칙·터미널·변화·시각은 한 번만 쌓인다.

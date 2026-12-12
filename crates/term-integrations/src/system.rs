@@ -9,6 +9,7 @@
 //! never started at all (CreateProcess cannot run it).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
@@ -585,6 +586,37 @@ fn path_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
+/// `PATH` for a program started without a shell. Finder, launchd and systemd hand down only the
+/// system folders, so an npm launcher (`#!/usr/bin/env node`) exits 127 with `node` right beside
+/// it. The program's own folder goes first, so its launcher runs on the Node it was installed with
+/// and not on an older system one. [`extra_install_dirs`] go last, so they change nothing the
+/// inherited entries already resolve. `None` = keep `PATH` as it is (nothing to add, or Windows,
+/// where a GUI app already gets the user's full `PATH`).
+// shortcut: folders that only a shell startup file adds stay missing; ask the login shell for its
+// PATH when users need those too.
+pub fn path_env_for(program: &Path) -> Option<OsString> {
+    if cfg!(windows) {
+        return None;
+    }
+    let inherited = std::env::var_os("PATH").filter(|path| !path.is_empty())?;
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&inherited).collect();
+    let known = dirs.len();
+    if let Some(own) = program.parent().map(Path::to_path_buf) {
+        if own.is_absolute() && !dirs.contains(&own) {
+            dirs.insert(0, own);
+        }
+    }
+    for dir in extra_install_dirs() {
+        if dir.is_absolute() && dir.is_dir() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    if dirs.len() == known {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 pub fn extra_install_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(windows)]
@@ -747,6 +779,7 @@ pub async fn query_version(program: &str, arg: &str) -> Result<Option<String>, B
     let mut command = Command::new(&program);
     command
         .arg(arg)
+        .envs(path_env_for(&program).map(|path| ("PATH", path)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -851,6 +884,22 @@ pub fn extract_version(text: &str) -> Option<String> {
         i = end.max(i + 1);
     }
     None
+}
+
+/// An npm-style launcher whose interpreter, installed only beside it, runs `body`.
+#[cfg(all(test, unix))]
+pub(crate) fn npm_launcher(dir: &Path, name: &str, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let file = dir.join(name);
+    for (path, text) in [
+        (dir.join("iyagi-test-node"), format!("#!/bin/sh\n{body}\n")),
+        (file.clone(), "#!/usr/bin/env iyagi-test-node\n".into()),
+    ] {
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    file.to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -1027,6 +1076,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, None);
+    }
+
+    /// nvm's Codex is `#!/usr/bin/env node`; a Finder-launched app has no `node` on its PATH.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn query_version_runs_a_launcher_whose_interpreter_sits_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = npm_launcher(dir.path(), "codex", "echo codex-cli 1.2.3");
+        let version = query_version(&codex, "--version").await.unwrap();
+        assert_eq!(version.as_deref(), Some("1.2.3"));
     }
 
     /// The app repairs a built-in profile whose program was deleted only on this exact refusal

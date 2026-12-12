@@ -110,7 +110,10 @@ pub(crate) fn retry_failed_starting(state: &Arc<DaemonState>, now: std::time::In
         let registry = state.workloads.lock().unwrap_or_else(|p| p.into_inner());
         registry.iter().find_map(|(id, entry)| {
             let guard = entry.lock().unwrap_or_else(|p| p.into_inner());
-            guard.starting_recovery_at.filter(|at| *at <= now).map(|_| id.clone())
+            guard
+                .starting_recovery_at
+                .filter(|at| *at <= now)
+                .map(|_| id.clone())
         })
     };
     if let Some(id) = due {
@@ -131,9 +134,11 @@ fn reserve_queued(
     };
     // Fitting may use the earlier sample, but the final admission decision
     // must use telemetry read after acquiring the reservation ledger lock.
-    state.ledger.try_admit_and_reserve_revalidated(workload_id.clone(), request, || {
-        Some(state.admission_host())
-    })?;
+    state
+        .ledger
+        .try_admit_and_reserve_revalidated(workload_id.clone(), request, || {
+            Some(state.admission_host())
+        })?;
     Ok(policy)
 }
 
@@ -179,7 +184,9 @@ fn restore_after_spawn_failure(
         }
         if let Some(entry) = state.workload_entry(workload_id) {
             let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.state == WorkloadState::Queued { guard.queue_reason = None; }
+            if guard.state == WorkloadState::Queued {
+                guard.queue_reason = None;
+            }
         }
         state.broadcast_queue_changed();
     }
@@ -200,22 +207,38 @@ mod tests {
         use term_contracts::U64String;
 
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
         let mut host = state.host.lock().unwrap().0.clone().unwrap();
         host.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
         host.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
         *state.host.lock().unwrap() = (Some(host), state.now_ms());
         *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
         let captured = state.admission_host();
-        let policy = LaunchPolicy { reservation_bytes: U64String::new(1 << 20).unwrap(), cpu_slots: 1,
-            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let policy = LaunchPolicy {
+            reservation_bytes: U64String::new(1 << 20).unwrap(),
+            cpu_slots: 1,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
+        };
         let (locked_tx, locked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let blocker_state = Arc::clone(&state);
         let blocker = std::thread::spawn(move || {
             blocker_state.ledger.try_admit_and_reserve_revalidated(
-                WorkloadId::generate(), AdmissionRequest { reservation_bytes: 0, cpu_slots: 0 }, || {
+                WorkloadId::generate(),
+                AdmissionRequest {
+                    reservation_bytes: 0,
+                    cpu_slots: 0,
+                },
+                || {
                     locked_tx.send(()).unwrap();
                     release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                     None
@@ -227,33 +250,54 @@ mod tests {
         let worker_state = Arc::clone(&state);
         let worker_id = id.clone();
         let worker_policy = policy.clone();
-        let worker = std::thread::spawn(move || reserve_queued(&worker_state, &captured, &worker_id, &worker_policy));
+        let worker = std::thread::spawn(move || {
+            reserve_queued(&worker_state, &captured, &worker_id, &worker_policy)
+        });
         *state.pressure_level.lock().unwrap() = PressureLevel::Critical;
         release_tx.send(()).unwrap();
         blocker.join().unwrap().unwrap_err();
         let result = worker.join().unwrap();
-        assert!(matches!(result, Err(term_core::CoreError::AdmissionDenied { reason: QueueReason::WaitHostPressure })));
+        assert!(matches!(
+            result,
+            Err(term_core::CoreError::AdmissionDenied {
+                reason: QueueReason::WaitHostPressure
+            })
+        ));
         assert!(!state.ledger.is_active(&id));
 
         *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
         {
             let mut sample = state.host.lock().unwrap();
-            sample.0.as_mut().unwrap().physical_available_bytes = Metric::measured("test", U64String::new(1 << 30).unwrap());
+            sample.0.as_mut().unwrap().physical_available_bytes =
+                Metric::measured("test", U64String::new(1 << 30).unwrap());
             sample.1 = state.now_ms();
         }
-        assert!(matches!(reserve_queued(&state, &captured, &id, &policy),
-            Err(term_core::CoreError::AdmissionDenied { reason: QueueReason::WaitMemoryHeadroom })));
+        assert!(matches!(
+            reserve_queued(&state, &captured, &id, &policy),
+            Err(term_core::CoreError::AdmissionDenied {
+                reason: QueueReason::WaitMemoryHeadroom
+            })
+        ));
         assert!(!state.ledger.is_active(&id));
         {
             let mut sample = state.host.lock().unwrap();
-            sample.0.as_mut().unwrap().physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+            sample.0.as_mut().unwrap().physical_available_bytes =
+                Metric::measured("test", U64String::new(12 << 30).unwrap());
             sample.1 = state.now_ms();
         }
-        state.reconciliation_required.store(true, std::sync::atomic::Ordering::Release);
-        assert!(matches!(reserve_queued(&state, &captured, &id, &policy),
-            Err(term_core::CoreError::AdmissionDenied { reason: QueueReason::WaitTelemetry })));
+        state
+            .reconciliation_required
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            reserve_queued(&state, &captured, &id, &policy),
+            Err(term_core::CoreError::AdmissionDenied {
+                reason: QueueReason::WaitTelemetry
+            })
+        ));
         assert!(!state.ledger.is_active(&id));
-        state.reconciliation_required.store(false, std::sync::atomic::Ordering::Release);
+        state
+            .reconciliation_required
+            .store(false, std::sync::atomic::Ordering::Release);
         assert!(reserve_queued(&state, &captured, &id, &policy).is_ok());
         assert!(state.ledger.release(&id));
     }
@@ -261,22 +305,44 @@ mod tests {
     #[test]
     fn spawn_failure_restores_reserved_queue_slot_and_releases_resources() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
         let workload = WorkloadId::generate();
-        state.queue.enqueue(workload.clone(), RequestId::generate(), Priority(1)).unwrap();
+        state
+            .queue
+            .enqueue(workload.clone(), RequestId::generate(), Priority(1))
+            .unwrap();
         for _ in 1..state.queue.config().max_entries {
-            state.queue.enqueue(WorkloadId::generate(), RequestId::generate(), Priority(1)).unwrap();
+            state
+                .queue
+                .enqueue(WorkloadId::generate(), RequestId::generate(), Priority(1))
+                .unwrap();
         }
         state.ledger.reserve(workload.clone(), 1024, 1).unwrap();
         let (outcome, slot) = state.queue.pick_next_with_slot(|candidate| {
-            if candidate.workload_id == &workload { QueueReason::Admit } else { QueueReason::WaitConcurrency }
+            if candidate.workload_id == &workload {
+                QueueReason::Admit
+            } else {
+                QueueReason::WaitConcurrency
+            }
         });
         assert_eq!(outcome.picked.unwrap().workload_id, workload);
-        assert!(state.queue.enqueue(WorkloadId::generate(), RequestId::generate(), Priority(1)).is_err());
+        assert!(state
+            .queue
+            .enqueue(WorkloadId::generate(), RequestId::generate(), Priority(1))
+            .is_err());
         restore_after_spawn_failure(&state, &workload, slot.unwrap());
         assert!(!state.ledger.is_active(&workload));
         assert_eq!(state.queue.len(), state.queue.config().max_entries as usize);
-        assert!(state.queue.snapshot().iter().any(|entry| entry.workload_id == workload));
+        assert!(state
+            .queue
+            .snapshot()
+            .iter()
+            .any(|entry| entry.workload_id == workload));
     }
 }

@@ -306,7 +306,9 @@ async fn structured_auth_retry_failure_maps_to_auth_required() {
                 );
                 return;
             }
-            AdapterEvent::Started { .. } | AdapterEvent::ModelObserved { .. } | AdapterEvent::Activity { .. } => {}
+            AdapterEvent::Started { .. }
+            | AdapterEvent::ModelObserved { .. }
+            | AdapterEvent::Activity { .. } => {}
             other => panic!("unexpected event {other:?}"),
         }
     }
@@ -327,7 +329,9 @@ async fn mid_stream_disconnect_without_exit_is_disconnected_not_success() {
             .expect("event");
         match event {
             AdapterEvent::Disconnected { .. } => return,
-            AdapterEvent::Started { .. } | AdapterEvent::ModelObserved { .. } | AdapterEvent::Activity { .. } => {}
+            AdapterEvent::Started { .. }
+            | AdapterEvent::ModelObserved { .. }
+            | AdapterEvent::Activity { .. } => {}
             other => panic!("transport disconnect must not be a result: {other:?}"),
         }
     }
@@ -359,7 +363,9 @@ async fn unknown_event_kinds_and_malformed_lines_are_counted_not_fatal() {
                     term_contracts::mission::types::ProviderResult::Report { .. }
                 ));
             }
-            AdapterEvent::Usage { .. } | AdapterEvent::Started { .. } | AdapterEvent::ModelObserved { .. } => {}
+            AdapterEvent::Usage { .. }
+            | AdapterEvent::Started { .. }
+            | AdapterEvent::ModelObserved { .. } => {}
             other => panic!("unexpected event {other:?}"),
         }
     }

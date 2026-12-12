@@ -7,6 +7,8 @@ use std::{
 };
 use term_contracts::mission::{MissionErrorCode, MissionRpcError};
 
+// The membership lookup (also in Apple's system.sb): without it every xcrun shim such as
+// /usr/bin/git falls back to `xcodebuild -find` when Xcode.app is selected, 1–18 s a call.
 const PROFILE: &str = r#"(version 1)
 (deny default)
 (allow process-exec)
@@ -18,6 +20,7 @@ const PROFILE: &str = r#"(version 1)
 (allow file-write* (subpath (param "OUTPUT")))
 (allow file-write-data (literal "/dev/null"))
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.membership"))
 "#;
 
 /// Suffix marking the output sibling of a verification workspace.
@@ -190,6 +193,52 @@ print('verified boundaries')
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A verify command's `git` is the xcrun shim. It must find git in the
+    /// user's xcrun cache: a fallback to xcodebuild cost every call 1–18 s
+    /// and timed mission runs out.
+    #[test]
+    fn an_xcrun_shim_runs_without_falling_back_to_xcodebuild() {
+        // Without developer tools the shim offers to install them instead.
+        if !Command::new("xcode-select")
+            .arg("-p")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return;
+        }
+        // The daemon's own unconfined git calls fill that cache first.
+        let warm = Command::new("/usr/bin/git")
+            .arg("--version")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(warm.status.success());
+        // The daemon layout: the read denies cover the data tree, not the
+        // per-user temp folder that holds the cache.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("data/missions/mission/workspaces/candidate");
+        std::fs::create_dir_all(&root).unwrap();
+        let isolation = Isolation::prepare(&root, false).unwrap();
+        let (program, argv) = isolation.launch("/usr/bin/git", &["--version".into()]);
+        let output = Command::new(program)
+            .args(argv)
+            .current_dir(&root)
+            .env_clear()
+            .envs(&isolation.env)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && !stderr.contains("xcodebuild"),
+            "{stderr}"
         );
     }
 

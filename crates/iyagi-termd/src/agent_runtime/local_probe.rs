@@ -93,8 +93,12 @@ pub const CLAUDE_FLAGS: [&str; 14] = [
 ];
 /// Flags a single capability depends on; any other missing flag breaks
 /// every launch, so it disproves every launch-dependent capability.
-const CLAUDE_CAPABILITY_FLAGS: [&str; 4] =
-    ["--json-schema", "--output-format", "--permission-mode", "--tools"];
+const CLAUDE_CAPABILITY_FLAGS: [&str; 4] = [
+    "--json-schema",
+    "--output-format",
+    "--permission-mode",
+    "--tools",
+];
 
 /// Routes the OpenCode adapter posts to, with the short slug a missing one
 /// reports. The path templates are the served OpenAPI ones (`opencode/mod.rs`).
@@ -1173,7 +1177,13 @@ mod tests {
         let report = claude_help_report(&no_launch);
         assert_eq!(report.failures, vec!["flag_missing:--safe-mode"]);
         let caps = capabilities(RuntimeKind::Claude, &report);
-        for support in [&caps.structured_result, &caps.events, &caps.usage, &caps.read_only, &caps.scoped_write] {
+        for support in [
+            &caps.structured_result,
+            &caps.events,
+            &caps.usage,
+            &caps.read_only,
+            &caps.scoped_write,
+        ] {
             assert_eq!(support, &disproven());
         }
 

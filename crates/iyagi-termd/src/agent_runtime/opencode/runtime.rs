@@ -377,7 +377,10 @@ mod tests {
         assert!(weak.upgrade().is_none());
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
         assert!(matches!(adapter.inspect(&finished_id), RunProbe::Absent));
-        assert!(matches!(adapter.close(&running_id), CancelReceipt::Accepted));
+        assert!(matches!(
+            adapter.close(&running_id),
+            CancelReceipt::Accepted
+        ));
         assert!(matches!(adapter.inspect(&running_id), RunProbe::Running));
     }
 }

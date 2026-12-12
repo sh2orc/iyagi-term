@@ -138,6 +138,9 @@ pub struct MissionService {
     pub(super) workspace_housekeeping: super::workspace_cleanup::Housekeeping,
     /// Wall-clock now (injected for tests).
     now: Box<dyn Fn() -> String + Send + Sync>,
+    /// A commit with a state edge outside `states.json` panics (tests) or is
+    /// logged and kept (the daemon, see [`Self::with_lenient_transitions`]).
+    pub(super) strict_transitions: bool,
 }
 
 impl MissionService {
@@ -171,7 +174,15 @@ impl MissionService {
             ceiling: PolicyCeiling::load(),
             workspace_housekeeping: Default::default(),
             now: Box::new(term_storage::time::now_iso8601),
+            strict_transitions: true,
         }
+    }
+
+    /// The daemon logs an edge outside `states.json` and commits it anyway:
+    /// refusing would leave the mission stuck on a path tests never took.
+    pub fn with_lenient_transitions(mut self) -> Self {
+        self.strict_transitions = false;
+        self
     }
 
     pub fn with_daemon_id(mut self, id: Id) -> Self {
@@ -1960,26 +1971,32 @@ impl MissionService {
                         verified_roles.len() == detection::SETUP_ROLES.len(),
                         report.as_ref().map(|report| report.protocol_ok),
                     );
-                    // A second provider route this CLI serves: Claude Code reads Z.ai Coding
-                    // Plan candidates from its own transcripts (the ids that are neither
+                    // Further provider routes this CLI serves. MiniMax M Plan takes a fixed set
+                    // of models; its row also tells the app that this daemon can run the
+                    // route. Claude Code reads Z.ai Coding Plan candidates from its own transcripts (the ids that are neither
                     // `claude-*` nor an alias) — the mission equivalent of the `ccg` launch
                     // profile. Only a found CLI has routes worth listing.
                     let alt_models = match facts.runtime {
                         RuntimeKind::Claude
                             if facts.program.as_deref().is_some_and(|p| !p.is_empty()) =>
                         {
-                            let candidates = crate::agent_runtime::model_catalog::claude_models(
-                                env.claude_dir().as_deref(),
-                                Some("zai-coding-plan"),
-                            );
-                            if candidates.is_empty() {
-                                None
-                            } else {
-                                Some(vec![term_contracts::mission::rpc::RuntimeAltModels {
-                                    provider_id: "zai-coding-plan".to_owned(),
-                                    models: candidates,
-                                }])
-                            }
+                            let claude_dir = env.claude_dir();
+                            Some(
+                                [
+                                    "zai-coding-plan",
+                                    crate::claude_provider::MINIMAX_PROVIDER_ID,
+                                ]
+                                .into_iter()
+                                .map(|provider| term_contracts::mission::rpc::RuntimeAltModels {
+                                    provider_id: provider.to_owned(),
+                                    models: crate::agent_runtime::model_catalog::claude_models(
+                                        claude_dir.as_deref(),
+                                        Some(provider),
+                                    ),
+                                })
+                                .filter(|alt| !alt.models.is_empty())
+                                .collect(),
+                            )
                         }
                         _ => None,
                     };

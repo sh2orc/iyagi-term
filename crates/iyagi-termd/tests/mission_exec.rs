@@ -1076,10 +1076,15 @@ async fn supervised_claude_close_does_not_claim_confirmation_during_store_outage
     assert_eq!(supervisor.ledger().active_count(), 1);
     store.fail_exit.store(false, Ordering::Release);
     eventually(|| supervisor.ledger().active_count() == 0).await;
-    assert!(matches!(
-        adapter.close(&id),
-        iyagi_termd_lib::agent_runtime::CancelReceipt::Confirmed { .. }
-    ));
+    // A close whose stop thread has not returned yet stays Accepted; the
+    // actor asks again, so does this test.
+    eventually(|| {
+        matches!(
+            adapter.close(&id),
+            iyagi_termd_lib::agent_runtime::CancelReceipt::Confirmed { .. }
+        )
+    })
+    .await;
 }
 
 #[tokio::test]

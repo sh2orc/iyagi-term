@@ -34,8 +34,8 @@ use term_contracts::ids::SessionId;
 use term_contracts::session::limits::OUTPUT_HIGH_BYTES;
 
 use crate::input::{
-    ChunkGuard, Clock, DedupBegin, GuardRefusal, InputChunk, InputDedup, InputOutcome,
-    InputQueue, InputQueueError, ResizeCoalescer, SystemClock,
+    ChunkGuard, Clock, DedupBegin, GuardRefusal, InputChunk, InputDedup, InputOutcome, InputQueue,
+    InputQueueError, ResizeCoalescer, SystemClock,
 };
 use crate::pty::{validate_size, GuardedAttempt, PtyHandle};
 
@@ -593,7 +593,12 @@ impl Shared {
     /// sits right after the newest assigned seq, so a review at or before that
     /// seq stays refused, while one that saw a later record can still pass.
     fn note_output_lost(&self, len: usize) {
-        let next = self.status.lock().unwrap_or_else(|p| p.into_inner()).last_seq + 1;
+        let next = self
+            .status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_seq
+            + 1;
         self.last_output_seq.fetch_max(next, Ordering::AcqRel);
         self.journaled_bytes.fetch_add(len as u64, Ordering::AcqRel);
     }
@@ -725,7 +730,10 @@ impl SessionActorHandle {
         }
         let guard = ChunkGuard::new(expected_output_seq, allowed, Instant::now() + window);
         let rx = self.shared.completions.register(input_id);
-        if let Err(e) = self.input.try_enqueue_guarded(input_id, data, guard.clone()) {
+        if let Err(e) = self
+            .input
+            .try_enqueue_guarded(input_id, data, guard.clone())
+        {
             self.shared.completions.unregister(input_id);
             dedup.abort(input_id);
             return Err(ActorError::Input(e));
@@ -1924,14 +1932,27 @@ mod completion_tests {
             last_output_seq: AtomicU64::new(5),
         };
         let (mut stash, mut stash_bytes, mut dropped) = (VecDeque::new(), 0usize, 0u64);
-        let mut push = |item| journal_stash_push(&mut stash, &mut stash_bytes, &mut dropped, item, &shared);
+        let mut push =
+            |item| journal_stash_push(&mut stash, &mut stash_bytes, &mut dropped, item, &shared);
         push(StashItem::Resize { cols: 80, rows: 24 });
         push(StashItem::Output(vec![b'x'; 600 * 1024]));
-        assert_eq!(shared.journaled_bytes.load(Ordering::Acquire), 0, "nothing lost yet");
+        assert_eq!(
+            shared.journaled_bytes.load(Ordering::Acquire),
+            0,
+            "nothing lost yet"
+        );
         // Overflow drops the resize and the first output (oldest first).
         push(StashItem::Output(vec![b'y'; 600 * 1024]));
         assert_eq!(dropped, 4 + 600 * 1024);
-        assert_eq!(shared.journaled_bytes.load(Ordering::Acquire), 600 * 1024, "only output bytes were read from the pty");
-        assert_eq!(shared.last_output_seq.load(Ordering::Acquire), 8, "lost output sits after seq 7");
+        assert_eq!(
+            shared.journaled_bytes.load(Ordering::Acquire),
+            600 * 1024,
+            "only output bytes were read from the pty"
+        );
+        assert_eq!(
+            shared.last_output_seq.load(Ordering::Acquire),
+            8,
+            "lost output sits after seq 7"
+        );
     }
 }

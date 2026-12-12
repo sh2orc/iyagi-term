@@ -198,8 +198,10 @@ impl OwnedChild {
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
+        let path = term_integrations::system::path_env_for(std::path::Path::new(program));
         command
             .args(args)
+            .envs(path.map(|path| ("PATH", path)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

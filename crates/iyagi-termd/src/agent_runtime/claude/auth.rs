@@ -3,6 +3,7 @@
 //! evidence and the official SDK control protocol referenced in the guide.
 use super::{invalid_input, permission_denied, LaunchPlan};
 use crate::agent_runtime::{RunStart, WorkspaceAccess};
+use crate::claude_provider::MINIMAX_PROVIDER_ID;
 use crate::connections::ConnectionStore;
 use serde_json::Value;
 use std::{
@@ -18,7 +19,8 @@ pub(crate) type PrivateDirectory = Arc<Mutex<Option<tempfile::TempDir>>>;
 enum Source {
     ApiKey,
     SubscriptionToken,
-    ZaiToken,
+    /// The bearer token of a routed provider (Z.ai, MiniMax).
+    RoutedToken,
     ManagedSubscription,
 }
 
@@ -40,7 +42,7 @@ impl AuthScope {
                     account["tokenSource"] == "CLAUDE_CODE_OAUTH_TOKEN"
                         && account["apiKeySource"].is_null()
                 }
-                Source::ZaiToken => {
+                Source::RoutedToken => {
                     account["tokenSource"] == "ANTHROPIC_AUTH_TOKEN"
                         && account["apiKeySource"].is_null()
                 }
@@ -69,7 +71,7 @@ pub(crate) fn configure(
     if run.binding.runtime != RuntimeKind::Claude
         || !matches!(
             run.binding.provider_id.as_str(),
-            "anthropic" | "zai-coding-plan"
+            "anthropic" | "zai-coding-plan" | MINIMAX_PROVIDER_ID
         )
     {
         return Err(invalid_input(
@@ -136,26 +138,46 @@ pub(crate) fn configure(
             && run.binding.auth_route == AuthRoute::Subscription
             && run.binding.credential_ref.is_none()
             && run.binding.endpoint_ref.is_none();
-        let (key, redactor, base, zai_keystore) = if managed_zai {
+        let minimax = run.binding.provider_id == MINIMAX_PROVIDER_ID;
+        if minimax
+            && !crate::agent_runtime::capability_evidence::adapter_supports_route(&run.binding)
+        {
+            return Err(invalid_input(
+                "MiniMax M Plan requires the stored M Plan key and a supported model",
+            ));
+        }
+        let (key, redactor, base) = if managed_zai || minimax {
             let secrets_root = secrets_root.ok_or_else(|| {
-                permission_denied("Claude key store is unavailable for Z.ai Coding Plan")
+                permission_denied("Claude key store is unavailable for this provider")
             })?;
-            let token =
-                crate::claude_provider::StartToken::read(secrets_root).map_err(|error| {
-                    permission_denied(format!(
-                        "Z.ai Coding Plan key: {}",
-                        crate::claude_provider::reason_code(&error).unwrap_or("unavailable")
-                    ))
-                })?;
+            // The key and the endpoint are picked together, so neither provider
+            // can receive the other one's key.
+            let (name, base, token) = if minimax {
+                let provider = term_contracts::launch::ClaudeProvider::MinimaxMPlan {
+                    main_model: run.binding.model_id.clone(),
+                };
+                (
+                    "MiniMax M Plan",
+                    crate::claude_provider::CLAUDE_MINIMAX_BASE_URL,
+                    crate::claude_provider::StartToken::read_for(secrets_root, &provider),
+                )
+            } else {
+                (
+                    "Z.ai Coding Plan",
+                    crate::connections::CLAUDE_ZAI_BASE_URL,
+                    crate::claude_provider::StartToken::read(secrets_root),
+                )
+            };
+            let token = token.map_err(|error| {
+                permission_denied(format!(
+                    "{name} key: {}",
+                    crate::claude_provider::reason_code(&error).unwrap_or("unavailable")
+                ))
+            })?;
             let redactor = Arc::clone(&token.redactor);
             let key = token.token.clone();
             drop(token);
-            (
-                key,
-                Some(redactor),
-                crate::connections::CLAUDE_ZAI_BASE_URL.to_owned(),
-                true,
-            )
+            (key, Some(redactor), base.to_owned())
         } else {
             let resolved = connections
                 .ok_or_else(|| permission_denied("Claude connection store unavailable"))?
@@ -163,7 +185,7 @@ pub(crate) fn configure(
             let base = resolved.info.base_url.clone();
             let redactor = resolved.redactor();
             let key = resolved.into_api_key();
-            (key, Some(redactor), base, false)
+            (key, Some(redactor), base)
         };
         base_url = base;
         crate::connections::private_directory(root)?;
@@ -187,8 +209,8 @@ pub(crate) fn configure(
         plan.config_dir = private.path().join("claude");
         plan.private = Some(Arc::new(Mutex::new(Some(private))));
         plan.redactor = redactor;
-        let source = if zai_keystore || run.binding.provider_id == "zai-coding-plan" {
-            Source::ZaiToken
+        let source = if run.binding.provider_id != "anthropic" {
+            Source::RoutedToken
         } else if run.binding.auth_route == AuthRoute::ApiKey {
             Source::ApiKey
         } else {
@@ -197,7 +219,7 @@ pub(crate) fn configure(
         env.insert(
             match source {
                 Source::ApiKey => "ANTHROPIC_API_KEY",
-                Source::ZaiToken => "ANTHROPIC_AUTH_TOKEN",
+                Source::RoutedToken => "ANTHROPIC_AUTH_TOKEN",
                 _ => "CLAUDE_CODE_OAUTH_TOKEN",
             }
             .into(),
@@ -228,6 +250,11 @@ pub(crate) fn configure(
             let (name, value) = crate::claude_provider::ZAI_AUTO_COMPACT_WINDOW;
             env.insert(name.into(), value.into());
         }
+    }
+    // MiniMax serves no `claude-*` id, so every model slot must name its own:
+    // the same table as a routed pane and `ccm`.
+    if run.binding.provider_id == MINIMAX_PROVIDER_ID {
+        env.extend(crate::claude_provider::minimax_env(&run.binding.model_id));
     }
     env.insert("ANTHROPIC_BASE_URL".into(), base_url);
     let permission = match run.workspace_access {

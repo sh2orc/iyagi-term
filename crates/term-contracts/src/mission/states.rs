@@ -1,7 +1,9 @@
 //! Allowed state transitions — the executable mirror of
 //! `docs/orchestration/states.json`. Edge conditions beyond the raw graph
 //! (who may trigger, side effects) live in the engine docs (02); this table
-//! only answers "is the edge legal at all".
+//! only answers "is the edge legal at all". Some edges skip a middle state
+//! that one transaction would enter and leave (02 §3 "한 번에 지나는 전이");
+//! the daemon checks every commit against this table.
 
 use super::types::{MissionState, Run, RunState, TaskState};
 
@@ -14,22 +16,30 @@ const MISSION_EDGES: &[(MissionState, &[MissionState])] = &[
         MissionState::Running,
         &[
             MissionState::Pausing,
+            MissionState::Paused,
             MissionState::Stopping,
             MissionState::Completed,
             MissionState::Failed,
+            MissionState::Cancelled,
         ],
     ),
     (
         MissionState::Pausing,
         &[
             MissionState::Paused,
+            MissionState::Running,
             MissionState::Stopping,
             MissionState::Failed,
+            MissionState::Cancelled,
         ],
     ),
     (
         MissionState::Paused,
-        &[MissionState::Running, MissionState::Stopping],
+        &[
+            MissionState::Running,
+            MissionState::Stopping,
+            MissionState::Cancelled,
+        ],
     ),
     (
         MissionState::Stopping,
@@ -45,6 +55,7 @@ const TASK_EDGES: &[(TaskState, &[TaskState])] = &[
         TaskState::Planned,
         &[
             TaskState::Ready,
+            TaskState::Running,
             TaskState::Blocked,
             TaskState::Cancelled,
             TaskState::Superseded,
@@ -62,6 +73,7 @@ const TASK_EDGES: &[(TaskState, &[TaskState])] = &[
     (
         TaskState::Running,
         &[
+            TaskState::Ready,
             TaskState::AwaitingInput,
             TaskState::AwaitingReview,
             TaskState::Succeeded,
@@ -90,7 +102,9 @@ const TASK_EDGES: &[(TaskState, &[TaskState])] = &[
     (
         TaskState::Blocked,
         &[
+            TaskState::Planned,
             TaskState::Ready,
+            TaskState::Running,
             TaskState::Failed,
             TaskState::Cancelled,
             TaskState::Superseded,
@@ -100,6 +114,7 @@ const TASK_EDGES: &[(TaskState, &[TaskState])] = &[
         TaskState::Failed,
         &[
             TaskState::Ready,
+            TaskState::Blocked,
             TaskState::Cancelled,
             TaskState::Superseded,
         ],
@@ -115,7 +130,12 @@ const TASK_EDGES: &[(TaskState, &[TaskState])] = &[
 const RUN_EDGES: &[(RunState, &[RunState])] = &[
     (
         RunState::Prepared,
-        &[RunState::Starting, RunState::Cancelled],
+        &[
+            RunState::Starting,
+            RunState::Running,
+            RunState::Failed,
+            RunState::Cancelled,
+        ],
     ),
     (
         RunState::Starting,
@@ -134,6 +154,7 @@ const RUN_EDGES: &[(RunState, &[RunState])] = &[
             RunState::Stopping,
             RunState::Succeeded,
             RunState::Failed,
+            RunState::Cancelled,
             RunState::Interrupted,
             RunState::Unknown,
         ],
@@ -143,6 +164,7 @@ const RUN_EDGES: &[(RunState, &[RunState])] = &[
         &[
             RunState::Running,
             RunState::Stopping,
+            RunState::Succeeded,
             RunState::Failed,
             RunState::Interrupted,
             RunState::Unknown,

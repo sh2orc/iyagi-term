@@ -1337,9 +1337,7 @@ mod tests {
     fn remote_close_matching_never_selects_local_or_other_devices() {
         let device = iroh::SecretKey::generate().public();
         let other = iroh::SecretKey::generate().public();
-        let remote = crate::ipc::Origin::Remote {
-            device_id: device.clone(),
-        };
+        let remote = crate::ipc::Origin::Remote { device_id: device };
         assert!(!remote_origin_matches(&crate::ipc::Origin::Local, None));
         assert!(remote_origin_matches(&remote, None));
         assert!(remote_origin_matches(&remote, Some(&device)));

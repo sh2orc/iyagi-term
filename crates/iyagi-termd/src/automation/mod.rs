@@ -1621,7 +1621,10 @@ fn maybe_end(rt: &mut RuleRt, out: &mut Outbox) {
 
 fn hold_target(rule: &AutomationRule, t: &mut TargetRt, reason: &'static str, out: &mut Outbox) {
     // 연결 오류를 다시 시도했지만 입력 보호에 막혔다면 이전 오류를 유지해 다시 시도할 수 있어야 한다.
-    let retry_failure = t.fire_now.then_some(t.last_failure).flatten()
+    let retry_failure = t
+        .fire_now
+        .then_some(t.last_failure)
+        .flatten()
         .filter(|failure| matches!(*failure, AI_AUTH | AI_REJECTED | AI_QUOTA));
     t.phase = AutomationTargetPhase::Held;
     t.reason = Some(reason);
@@ -2065,7 +2068,8 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, outcome: FireOutcome) 
                         // 실제로 닿은 입력이나 전송되지 않은 잔여 글은 아래에서 계속 기록한다.
                         Err(
                             DEFERRED | NO_PROGRESS | AI_DONE | CLI_DRAFT | AI_ERROR
-                            | AI_RATE_LIMITED | AI_NOT_CONFIGURED | AI_AUTH | AI_REJECTED | AI_QUOTA,
+                            | AI_RATE_LIMITED | AI_NOT_CONFIGURED | AI_AUTH | AI_REJECTED
+                            | AI_QUOTA,
                         ) => {}
                         Err(reason) => out.event_with_detail(
                             rule,
@@ -2651,7 +2655,11 @@ fn retry_ai_target(
         ));
     }
     sync_targets(rt, live, now, out);
-    let Some(target) = rt.targets.iter_mut().find(|target| &target.session_id == session_id) else {
+    let Some(target) = rt
+        .targets
+        .iter_mut()
+        .find(|target| &target.session_id == session_id)
+    else {
         return Err(rejected(
             ErrorCode::InvalidArgument,
             "terminal is not a target of this rule",
@@ -2665,7 +2673,14 @@ fn retry_ai_target(
         AutomationTargetPhase::Paused | AutomationTargetPhase::Done
     ) && matches!(
         target.last_failure,
-        Some(AI_ERROR | AI_RATE_LIMITED | AI_NOT_CONFIGURED | CLI_NOT_READING | "input-blocked" | "write-failed")
+        Some(
+            AI_ERROR
+                | AI_RATE_LIMITED
+                | AI_NOT_CONFIGURED
+                | CLI_NOT_READING
+                | "input-blocked"
+                | "write-failed"
+        )
     );
     if (!connection_failure && !transient_failure) || target.in_flight() || target.fire_now {
         return Err(rejected(
@@ -2769,9 +2784,9 @@ fn regenerate_draft(
             "automation_draft_changed",
         ));
     }
-    if !context
+    if context
         .get(session_id)
-        .is_some_and(|&changed_at| changed_at > target.paused_at)
+        .is_none_or(|&changed_at| changed_at <= target.paused_at)
     {
         return Err(rejected(
             ErrorCode::InvalidState,
@@ -3018,7 +3033,12 @@ mod tests {
         });
         ready_rx.recv().unwrap();
         assert!(!session_moved_since(&id, 20_000));
-        watches().as_mut().unwrap().get_mut(&id).unwrap().on_client_input(20_000, b"draft");
+        watches()
+            .as_mut()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .on_client_input(20_000, b"draft");
         let other_moved = session_moved_since(&other, 20_000);
         let later_request_moved = session_moved_since(&id, 20_001);
         reply_tx.send(()).unwrap();
@@ -3026,9 +3046,15 @@ mod tests {
         forget_session(&id);
         forget_session(&other);
 
-        assert!(pending_moved, "typing in the same millisecond must discard the pending reply");
+        assert!(
+            pending_moved,
+            "typing in the same millisecond must discard the pending reply"
+        );
         assert!(!other_moved, "another terminal's reply must remain valid");
-        assert!(!later_request_moved, "earlier typing must not invalidate every later request");
+        assert!(
+            !later_request_moved,
+            "earlier typing must not invalidate every later request"
+        );
     }
 
     #[test]
@@ -3097,8 +3123,14 @@ mod tests {
         let shell = [terminal(&id, None)];
         assert!(ai_step(&mut shell_rule, &shell, 0).is_none());
         let shell_job = ai_step(&mut shell_rule, &shell, 60_000).expect("shell AI job");
-        assert!(writer_agent_matches(shell_job.writer.as_ref().unwrap(), None));
-        assert!(!writer_agent_matches(shell_job.writer.as_ref().unwrap(), Some(4_243)));
+        assert!(writer_agent_matches(
+            shell_job.writer.as_ref().unwrap(),
+            None
+        ));
+        assert!(!writer_agent_matches(
+            shell_job.writer.as_ref().unwrap(),
+            Some(4_243)
+        ));
     }
 
     #[test]
@@ -3381,14 +3413,20 @@ mod tests {
         for reason in [AI_AUTH, AI_REJECTED, AI_QUOTA] {
             let ready = SessionId::generate();
             let failed = SessionId::generate();
-            let live = vec![terminal(&ready, Some("claude")), terminal(&failed, Some("claude"))];
+            let live = vec![
+                terminal(&ready, Some("claude")),
+                terminal(&failed, Some("claude")),
+            ];
             let mut rt = ai_rule(&ready);
             rt.rule.spec.target = AutomationTarget::Sessions {
                 session_ids: vec![ready.clone(), failed.clone()],
             };
-            rt.rule.spec.trigger = AutomationTrigger::Every { interval_ms: 3_600_000 };
+            rt.rule.spec.trigger = AutomationTrigger::Every {
+                interval_ms: 3_600_000,
+            };
             rt.rule.spec.max_fires = None;
-            rt.targets = [&ready, &failed].into_iter()
+            rt.targets = [&ready, &failed]
+                .into_iter()
                 .map(|id| TargetRt::attached(id.clone(), 0, &rt.rule.spec.trigger))
                 .collect();
             rt.targets[0].phase = AutomationTargetPhase::Paused;
@@ -3398,25 +3436,40 @@ mod tests {
             rt.targets[1].reason = Some(reason);
             rt.targets[1].detail = Some("connection failure details".into());
             let mut out = Outbox::default();
-            let facts = HashMap::from([(failed.clone(), WatchFacts {
-                last_user_input_ms: Some(10_000),
-                ..WatchFacts::default()
-            })]);
+            let facts = HashMap::from([(
+                failed.clone(),
+                WatchFacts {
+                    last_user_input_ms: Some(10_000),
+                    ..WatchFacts::default()
+                },
+            )]);
 
             retry_ai_target(&mut rt, &live, &failed, 10_000, &mut out).unwrap();
             step_rule(&mut rt, &live, &facts, 10_100, &mut out);
-            assert!(out.fires.is_empty(), "retry must respect user input: {reason}");
-            assert!(out.events.iter().any(|event| event.session_id.as_ref() == Some(&failed)
-                && event.reason_code.as_deref() == Some("user-typing")));
+            assert!(
+                out.fires.is_empty(),
+                "retry must respect user input: {reason}"
+            );
+            assert!(out
+                .events
+                .iter()
+                .any(|event| event.session_id.as_ref() == Some(&failed)
+                    && event.reason_code.as_deref() == Some("user-typing")));
             assert_eq!(rt.targets[1].phase, AutomationTargetPhase::Paused);
             assert_eq!(rt.targets[1].reason, Some(reason));
-            assert_eq!(rt.targets[1].detail.as_deref(), Some("connection failure details"));
+            assert_eq!(
+                rt.targets[1].detail.as_deref(),
+                Some("connection failure details")
+            );
             assert!(!rt.targets[1].fire_now);
             assert_eq!(rt.targets[0].reason, Some(CLI_DRAFT));
             assert_eq!(rt.targets[0].fires, 1);
 
             step_rule(&mut rt, &live, &facts, 16_000, &mut out);
-            assert!(out.fires.is_empty(), "a blocked one-shot retry must not run later");
+            assert!(
+                out.fires.is_empty(),
+                "a blocked one-shot retry must not run later"
+            );
             retry_ai_target(&mut rt, &live, &failed, 16_000, &mut out).unwrap();
             step_rule(&mut rt, &live, &facts, 16_001, &mut out);
             assert_eq!(out.fires.len(), 1);
@@ -3430,7 +3483,12 @@ mod tests {
     fn retry_ai_target_accepts_unwritten_failures_but_not_left_unsent() {
         let id = SessionId::generate();
         let live = vec![terminal(&id, Some("claude"))];
-        for reason in [CLI_NOT_READING, "input-blocked", "write-failed", "left-unsent"] {
+        for reason in [
+            CLI_NOT_READING,
+            "input-blocked",
+            "write-failed",
+            "left-unsent",
+        ] {
             let mut rt = rule(AutomationTarget::Sessions {
                 session_ids: vec![id.clone()],
             });
@@ -5222,7 +5280,11 @@ mod tests {
         let removed = SessionId::generate();
         let retained = SessionId::generate();
         let partial = SessionId::generate();
-        let live = vec![terminal(&removed, Some("codex")), terminal(&retained, Some("codex")), terminal(&partial, Some("codex"))];
+        let live = vec![
+            terminal(&removed, Some("codex")),
+            terminal(&retained, Some("codex")),
+            terminal(&partial, Some("codex")),
+        ];
         let mut rt = ai_rule(&removed);
         rt.rule.spec.target = AutomationTarget::Sessions {
             session_ids: vec![removed.clone(), retained.clone(), partial.clone()],
@@ -5232,43 +5294,78 @@ mod tests {
         step_rule(&mut rt, &live, &HashMap::new(), 60_000, &mut out);
         assert_eq!(out.fires.len(), 3);
         let mut jobs = out.fires;
-        let removed_job = jobs.remove(jobs.iter().position(|job| job.session_id == removed).unwrap());
-        let retained_job = jobs.remove(jobs.iter().position(|job| job.session_id == retained).unwrap());
+        let removed_job = jobs.remove(
+            jobs.iter()
+                .position(|job| job.session_id == removed)
+                .unwrap(),
+        );
+        let retained_job = jobs.remove(
+            jobs.iter()
+                .position(|job| job.session_id == retained)
+                .unwrap(),
+        );
         let partial_job = jobs.pop().unwrap();
-        *engine() = Some(Engine { rules: vec![rt], ..Engine::default() });
-
-        complete_fire(&state, &retained_job, FireOutcome {
-            result: Err(CLI_DRAFT), written: Some("valid instruction".into()),
-            ..FireOutcome::of(Ok(()))
+        *engine() = Some(Engine {
+            rules: vec![rt],
+            ..Engine::default()
         });
+
+        complete_fire(
+            &state,
+            &retained_job,
+            FireOutcome {
+                result: Err(CLI_DRAFT),
+                written: Some("valid instruction".into()),
+                ..FireOutcome::of(Ok(()))
+            },
+        );
         {
             let mut guard = engine();
             let rt = &mut guard.as_mut().unwrap().rules[0];
             let mut edited = rt.rule.spec.clone();
-            edited.target = AutomationTarget::Sessions { session_ids: vec![retained.clone()] };
+            edited.target = AutomationTarget::Sessions {
+                session_ids: vec![retained.clone()],
+            };
             rt.edit_spec(edited, 60_001);
             assert_eq!(rt.targets.len(), 1);
             assert_eq!(rt.targets[0].reason, Some(CLI_DRAFT));
         }
 
-        complete_fire(&state, &removed_job, FireOutcome {
-            result: Err(AI_ERROR), detail: Some("obsolete AI failure".into()),
-            ..FireOutcome::of(Ok(()))
-        });
-        complete_fire(&state, &partial_job, FireOutcome {
-            result: Err("left-unsent"), written: Some("partially entered".into()),
-            ..FireOutcome::of(Ok(()))
-        });
+        complete_fire(
+            &state,
+            &removed_job,
+            FireOutcome {
+                result: Err(AI_ERROR),
+                detail: Some("obsolete AI failure".into()),
+                ..FireOutcome::of(Ok(()))
+            },
+        );
+        complete_fire(
+            &state,
+            &partial_job,
+            FireOutcome {
+                result: Err("left-unsent"),
+                written: Some("partially entered".into()),
+                ..FireOutcome::of(Ok(()))
+            },
+        );
         let guard = engine();
         let engine = guard.as_ref().unwrap();
-        assert!(engine.history.iter().any(|event|
-            event.session_id.as_ref() == Some(&retained)
+        assert!(engine
+            .history
+            .iter()
+            .any(|event| event.session_id.as_ref() == Some(&retained)
                 && event.reason_code.as_deref() == Some(CLI_DRAFT)
                 && event.text.as_deref() == Some("valid instruction")));
-        assert!(!engine.history.iter().any(|event|
-            event.session_id.as_ref() == Some(&removed) && event.change == AutomationChange::Failed));
-        assert!(engine.history.iter().any(|event|
-            event.session_id.as_ref() == Some(&partial)
+        assert!(!engine
+            .history
+            .iter()
+            .any(|event| event.session_id.as_ref() == Some(&removed)
+                && event.change == AutomationChange::Failed));
+        assert!(engine
+            .history
+            .iter()
+            .any(|event| event.session_id.as_ref() == Some(&partial)
                 && event.reason_code.as_deref() == Some("left-unsent")
                 && event.text.as_deref() == Some("partially entered")));
         assert!(engine.drafted.contains_key(&retained));
@@ -5360,8 +5457,13 @@ mod tests {
     #[test]
     fn ai_writer_does_not_call_provider_without_a_terminal_actor() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
         let session = SessionId::generate();
         let live = [terminal(&session, None)];
         let mut rule = ai_rule(&session);
@@ -5374,7 +5476,10 @@ mod tests {
             calls += 1;
             Ok("an instruction".into())
         });
-        assert_eq!(calls, 0, "an unavailable terminal must not trigger an AI request");
+        assert_eq!(
+            calls, 0,
+            "an unavailable terminal must not trigger an AI request"
+        );
         assert_eq!(outcome.result, Err("session-gone"));
     }
 

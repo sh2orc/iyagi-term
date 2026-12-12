@@ -186,7 +186,10 @@ mod tests {
         ] {
             assert_eq!(screen_block(prompt), Some("approval-pending"), "{prompt}");
         }
-        assert_eq!(screen_block("I can answer yes or no after reviewing the code."), None);
+        assert_eq!(
+            screen_block("I can answer yes or no after reviewing the code."),
+            None
+        );
         assert_eq!(screen_block("The options are (yes or nothing)."), None);
     }
 

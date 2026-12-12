@@ -587,7 +587,11 @@ mod tests {
         let inner = MacGroupInner::default();
         let member = identity::process_identity(std::process::id()).unwrap();
         // Another observation recorded this member after the old snapshot.
-        inner.recorded.lock().unwrap().insert(member.pid, member.clone());
+        inner
+            .recorded
+            .lock()
+            .unwrap()
+            .insert(member.pid, member.clone());
         let (verified, _, _, _) = verify_members(&inner, 0, &[]).unwrap();
         assert!(verified.iter().any(|item| item.same_process(&member)));
         assert!(inner.recorded.lock().unwrap().contains_key(&member.pid));

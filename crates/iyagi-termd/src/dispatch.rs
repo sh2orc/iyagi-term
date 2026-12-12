@@ -48,24 +48,45 @@ pub enum Outcome {
 // Values and shapes are validated by LaunchRequest deserialization below.
 fn launch_has_unknown_fields(params: &serde_json::Value) -> bool {
     fn unknown(value: &serde_json::Value, allowed: &[&str]) -> bool {
-        value.as_object().is_some_and(|fields| {
-            fields.keys().any(|key| !allowed.contains(&key.as_str()))
-        })
+        value
+            .as_object()
+            .is_some_and(|fields| fields.keys().any(|key| !allowed.contains(&key.as_str())))
     }
     const REQUEST_FIELDS: &[&str] = &[
-        "request_id", "profile_id", "cwd", "program", "argv", "env_overrides", "mode",
-        "executor", "cols", "rows", "priority", "policy", "claude_provider",
-        "required_architecture", "atomic_placement", "required_disk_bytes", "require_gpu",
+        "request_id",
+        "profile_id",
+        "cwd",
+        "program",
+        "argv",
+        "env_overrides",
+        "mode",
+        "executor",
+        "cols",
+        "rows",
+        "priority",
+        "policy",
+        "claude_provider",
+        "required_architecture",
+        "atomic_placement",
+        "required_disk_bytes",
+        "require_gpu",
         "expected_connection_id",
     ];
     const POLICY_FIELDS: &[&str] = &[
-        "reservation_bytes", "cpu_slots", "enforcement", "memory_max_bytes", "cpu_max_cores",
+        "reservation_bytes",
+        "cpu_slots",
+        "enforcement",
+        "memory_max_bytes",
+        "cpu_max_cores",
         "pids_max",
     ];
     if unknown(params, REQUEST_FIELDS) {
         return true;
     }
-    if params.get("policy").is_some_and(|value| unknown(value, POLICY_FIELDS)) {
+    if params
+        .get("policy")
+        .is_some_and(|value| unknown(value, POLICY_FIELDS))
+    {
         return true;
     }
     if let Some(executor) = params.get("executor") {
@@ -78,7 +99,9 @@ fn launch_has_unknown_fields(params: &serde_json::Value) -> bool {
             return true;
         }
     }
-    params.get("claude_provider").is_some_and(|provider| unknown(provider, &["kind", "main_model"]))
+    params
+        .get("claude_provider")
+        .is_some_and(|provider| unknown(provider, &["kind", "main_model"]))
 }
 
 /// Route one RPC request. `linked_control` is set for data connections;
@@ -131,7 +154,8 @@ pub async fn route(
             let state = Arc::clone(&state);
             let params = request.params.clone();
             let resources = request.method == methods::WORKLOAD_LAUNCH_RESERVED_SHELL_RESOURCES;
-            let gpu = request.method == methods::WORKLOAD_LAUNCH_RESERVED_SHELL_GPU || (resources && params.get("require_gpu") == Some(&json!(true)));
+            let gpu = request.method == methods::WORKLOAD_LAUNCH_RESERVED_SHELL_GPU
+                || (resources && params.get("require_gpu") == Some(&json!(true)));
             let guarded_arch = request.method == methods::WORKLOAD_LAUNCH_RESERVED_SHELL_ARCH
                 || ((gpu || resources) && params.get("required_architecture").is_some());
             let reserved_shell = request.method != methods::WORKLOAD_LAUNCH;
@@ -143,15 +167,24 @@ pub async fn route(
                 match params.get("expected_connection_id") {
                     None => {}
                     Some(_) if !reserved_shell => {
-                        return Err(RpcError::new(ErrorCode::InvalidArgument, "expected_connection_id requires a reserved shell launch"));
+                        return Err(RpcError::new(
+                            ErrorCode::InvalidArgument,
+                            "expected_connection_id requires a reserved shell launch",
+                        ));
                     }
                     Some(serde_json::Value::String(expected)) if expected == conn.as_str() => {}
                     Some(serde_json::Value::String(_)) => {
-                        return Err(RpcError::new(ErrorCode::InvalidState, "the connection changed since placement")
-                            .with_details(json!({ "reason_code": "connection_changed" })));
+                        return Err(RpcError::new(
+                            ErrorCode::InvalidState,
+                            "the connection changed since placement",
+                        )
+                        .with_details(json!({ "reason_code": "connection_changed" })));
                     }
                     Some(_) => {
-                        return Err(RpcError::new(ErrorCode::InvalidArgument, "expected_connection_id must be a string"));
+                        return Err(RpcError::new(
+                            ErrorCode::InvalidArgument,
+                            "expected_connection_id must be a string",
+                        ));
                     }
                 }
                 // Unknown resource requirements cannot be silently ignored.
@@ -162,16 +195,39 @@ pub async fn route(
                     ));
                 }
                 let disk_bytes = if resources {
-                    if params.get("require_gpu").is_some_and(|value| !value.is_boolean()) {
-                        return Err(RpcError::new(ErrorCode::InvalidArgument, "require_gpu must be a boolean"));
+                    if params
+                        .get("require_gpu")
+                        .is_some_and(|value| !value.is_boolean())
+                    {
+                        return Err(RpcError::new(
+                            ErrorCode::InvalidArgument,
+                            "require_gpu must be a boolean",
+                        ));
                     }
-                    Some(params.get("required_disk_bytes").and_then(|value| value.as_str())
-                        .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
-                        .and_then(|value| value.parse::<u64>().ok()).filter(|value| *value > 0)
-                        .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "required_disk_bytes must be a positive decimal string"))?)
+                    Some(
+                        params
+                            .get("required_disk_bytes")
+                            .and_then(|value| value.as_str())
+                            .filter(|value| {
+                                !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+                            })
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .filter(|value| *value > 0)
+                            .ok_or_else(|| {
+                                RpcError::new(
+                                    ErrorCode::InvalidArgument,
+                                    "required_disk_bytes must be a positive decimal string",
+                                )
+                            })?,
+                    )
                 } else {
-                    if params.get("required_disk_bytes").is_some() || params.get("require_gpu").is_some() {
-                        return Err(RpcError::new(ErrorCode::InvalidArgument, "use workload.launch_reserved_shell_resources_v1 for disk requirements"));
+                    if params.get("required_disk_bytes").is_some()
+                        || params.get("require_gpu").is_some()
+                    {
+                        return Err(RpcError::new(
+                            ErrorCode::InvalidArgument,
+                            "use workload.launch_reserved_shell_resources_v1 for disk requirements",
+                        ));
                     }
                     None
                 };
@@ -215,7 +271,13 @@ pub async fn route(
                     ));
                 }
                 let outcome = if let Some(bytes) = disk_bytes {
-                    orchestrator::launch_reserved_shell_resources(Arc::clone(&state), req, guarded_arch, gpu, bytes)
+                    orchestrator::launch_reserved_shell_resources(
+                        Arc::clone(&state),
+                        req,
+                        guarded_arch,
+                        gpu,
+                        bytes,
+                    )
                 } else if gpu {
                     orchestrator::launch_reserved_shell_gpu(Arc::clone(&state), req, guarded_arch)
                 } else if guarded_arch {
@@ -229,13 +291,17 @@ pub async fn route(
                     let device = gpu
                         .then(|| state.ledger.gpu_device_for(&o.workload_id))
                         .flatten();
-                    let disk = resources.then(|| state.ledger.disk_for(&o.workload_id)).flatten();
+                    let disk = resources
+                        .then(|| state.ledger.disk_for(&o.workload_id))
+                        .flatten();
                     let mut result = launch_result(o);
                     if gpu {
                         result["gpu_device_id"] = json!(device);
                     }
                     if resources {
-                        result["disk_reservation"] = json!(disk.map(|d| json!({"mount": d.mount, "bytes": d.bytes.to_string()})));
+                        result["disk_reservation"] =
+                            json!(disk
+                                .map(|d| json!({"mount": d.mount, "bytes": d.bytes.to_string()})));
                     }
                     Some(result)
                 })
@@ -249,7 +315,8 @@ pub async fn route(
                 let workload_id: WorkloadId = parse_id(&params, "workload_id")?;
                 let state = orchestrator::cancel_queued_workload(state, &workload_id)?;
                 Ok(Some(json!({ "state": state })))
-            }).await
+            })
+            .await
         }
         methods::WORKLOAD_CANCEL => {
             let state = Arc::clone(&state);
@@ -1707,7 +1774,10 @@ fn workload_reprioritize(
     }
     // Keep the item queued throughout the change; aging restarts as before.
     if !state.queue.reprioritize(&workload_id, priority) {
-        return Err(RpcError::new(ErrorCode::InvalidState, "workload is no longer queued"));
+        return Err(RpcError::new(
+            ErrorCode::InvalidState,
+            "workload is no longer queued",
+        ));
     }
     {
         let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
@@ -1794,18 +1864,21 @@ pub(crate) fn apply_queued_policy(
     effective: LaunchPolicy,
 ) -> Result<(), RpcError> {
     let invalid = || RpcError::new(ErrorCode::InvalidState, "policy changes are QUEUED-only");
-    state.queue.when_queued(workload_id, || {
-        let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.state != WorkloadState::Queued || guard.cancel_requested {
-            return Err(invalid());
-        }
-        guard.requested_policy = requested;
-        guard.policy = effective.clone();
-        if let Some(descriptor) = guard.descriptor.as_mut() {
-            descriptor.policy = effective;
-        }
-        Ok(())
-    }).unwrap_or_else(|| Err(invalid()))
+    state
+        .queue
+        .when_queued(workload_id, || {
+            let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.state != WorkloadState::Queued || guard.cancel_requested {
+                return Err(invalid());
+            }
+            guard.requested_policy = requested;
+            guard.policy = effective.clone();
+            if let Some(descriptor) = guard.descriptor.as_mut() {
+                descriptor.policy = effective;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|| Err(invalid()))
 }
 
 fn workload_processes(
@@ -1927,7 +2000,10 @@ fn validate_attached_session(
             *owner = None;
         }
     }
-    Err(RpcError::new(ErrorCode::InvalidArgument, "session not found"))
+    Err(RpcError::new(
+        ErrorCode::InvalidArgument,
+        "session not found",
+    ))
 }
 
 fn session_attach(
@@ -2074,7 +2150,11 @@ fn session_attach(
 
     let (owner_view_id, owner_label) = {
         let views = session.views.lock().unwrap_or_else(|p| p.into_inner());
-        let owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let owner = session
+            .owner_view
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let label = owner
             .as_ref()
             .and_then(|id| views.get(id))
@@ -2479,11 +2559,10 @@ fn draft_send_error(
         ActorError::Input(term_pty::input::InputQueueError::ChunkTooLarge { .. }) => {
             RpcError::new(ErrorCode::InvalidArgument, "input chunk exceeds 4 KiB")
         }
-        ActorError::Input(term_pty::input::InputQueueError::QueueFull { .. }) => RpcError::new(
-            ErrorCode::Busy,
-            "input queue is full; nothing was sent",
-        )
-        .with_details(json!({ "reason_code": REASON_INPUT_QUEUE_FULL })),
+        ActorError::Input(term_pty::input::InputQueueError::QueueFull { .. }) => {
+            RpcError::new(ErrorCode::Busy, "input queue is full; nothing was sent")
+                .with_details(json!({ "reason_code": REASON_INPUT_QUEUE_FULL }))
+        }
         ActorError::InputOutcomeUnknown => RpcError::new(
             ErrorCode::InputOutcomeUnknown,
             "draft write outcome unknown; check the terminal and do not resend automatically",
@@ -2981,15 +3060,14 @@ fn host_info(state: &Arc<DaemonState>) -> serde_json::Value {
     });
     // Reservations can outlive a shell's root and terminal workload state.
     let active = state.ledger.active_workloads();
-    let totals = active.iter().try_fold(
-        (0u64, 0u64),
-        |(bytes, slots), workload| {
+    let totals = active
+        .iter()
+        .try_fold((0u64, 0u64), |(bytes, slots), workload| {
             Some((
                 bytes.checked_add(workload.reservation_bytes)?,
                 slots.checked_add(u64::from(workload.cpu_slots))?,
             ))
-        },
-    );
+        });
     if let Some((bytes, slots)) = totals {
         info["reservation_placement_v1"] = json!({
             "reservation_bytes": bytes.to_string(),
@@ -3003,22 +3081,33 @@ fn host_info(state: &Arc<DaemonState>) -> serde_json::Value {
         });
     }
     // Mission dispatch holding ready work off the host is no mission event (02 §3).
-    if let Some(wait) = state.missions.as_ref().and_then(|missions| missions.host_wait()) {
+    if let Some(wait) = state
+        .missions
+        .as_ref()
+        .and_then(|missions| missions.host_wait())
+    {
         info["mission_wait_v1"] = wait.wire();
     }
-    let provider = state.gpu_inventory.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let provider = state
+        .gpu_inventory
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
     if let Some(provider) = provider {
         let mut bindings = std::collections::HashMap::new();
         if let Ok(capacity) = state.ledger.gpu_availability(|| {
             crate::orchestrator::bound_gpu_inventory(provider.as_ref(), &mut bindings)
         }) {
-            info["gpu_placement_v1"] = json!({"total": capacity.total, "available": capacity.available});
+            info["gpu_placement_v1"] =
+                json!({"total": capacity.total, "available": capacity.available});
         }
     }
-    if let Some((mount, available)) = state.ledger.disk_availability_with(|| {
-        crate::retention::placement_journal_disk_observation(state)
-    }) {
-        info["journal_disk_placement_v1"] = json!({"mount": mount, "available_bytes": available.to_string()});
+    if let Some((mount, available)) = state
+        .ledger
+        .disk_availability_with(|| crate::retention::placement_journal_disk_observation(state))
+    {
+        info["journal_disk_placement_v1"] =
+            json!({"mount": mount, "available_bytes": available.to_string()});
     }
     info
 }
@@ -3771,61 +3860,136 @@ mod tests {
             .unwrap()
             .state;
         let id = SessionId::generate();
-        let (old, _old_journal, _) = crate::sessions::journal_release_tests::session_entry(old_dir.path(), &id);
-        let (replacement, _new_journal, _) = crate::sessions::journal_release_tests::session_entry(new_dir.path(), &id);
+        let (old, _old_journal, _) =
+            crate::sessions::journal_release_tests::session_entry(old_dir.path(), &id);
+        let (replacement, _new_journal, _) =
+            crate::sessions::journal_release_tests::session_entry(new_dir.path(), &id);
         let view_id = ViewId::generate();
         let attach = |session: &SessionEntry, epoch: &str| {
-            session.flow.lock().unwrap().attach_view(view_id.clone(), epoch);
-            session.views.lock().unwrap().insert(view_id.clone(), ViewEntry {
-                view_id: view_id.clone(), access: AttachAccess::Writer, client_label: None,
-                conn: ConnectionId::generate(), epoch: epoch.into(), next_seq: 1, input_in_flight: false,
-            });
+            session
+                .flow
+                .lock()
+                .unwrap()
+                .attach_view(view_id.clone(), epoch);
+            session.views.lock().unwrap().insert(
+                view_id.clone(),
+                ViewEntry {
+                    view_id: view_id.clone(),
+                    access: AttachAccess::Writer,
+                    client_label: None,
+                    conn: ConnectionId::generate(),
+                    epoch: epoch.into(),
+                    next_seq: 1,
+                    input_in_flight: false,
+                },
+            );
             *session.owner_view.lock().unwrap() = Some(view_id.clone());
         };
 
-        state.sessions.lock().unwrap().insert(id.clone(), Arc::clone(&old));
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Arc::clone(&old));
         // Attach already holds the old Arc, but retirement wins before it
         // inserts its view. Recovery then registers a fresh entry at the same ID.
         old.actor_finalized.store(true, Ordering::Release);
-        assert!(Arc::ptr_eq(&state.sessions.lock().unwrap().remove(&id).unwrap(), &old));
+        assert!(Arc::ptr_eq(
+            &state.sessions.lock().unwrap().remove(&id).unwrap(),
+            &old
+        ));
         attach(&old, "old");
         attach(&replacement, "new");
-        state.sessions.lock().unwrap().insert(id.clone(), Arc::clone(&replacement));
-        assert_eq!(validate_attached_session(&state, &old, &view_id, "old").unwrap_err().code, ErrorCode::InvalidArgument);
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Arc::clone(&replacement));
+        assert_eq!(
+            validate_attached_session(&state, &old, &view_id, "old")
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
         assert!(!old.views.lock().unwrap().contains_key(&view_id));
         assert_eq!(*old.owner_view.lock().unwrap(), None);
         assert!(old.flow.lock().unwrap().view_epoch(&view_id).is_none());
-        assert_eq!(replacement.views.lock().unwrap().get(&view_id).map(|view| view.epoch.as_str().to_owned()), Some("new".to_owned()));
-        assert_eq!(*replacement.owner_view.lock().unwrap(), Some(view_id.clone()));
-        assert_eq!(replacement.flow.lock().unwrap().view_epoch(&view_id).as_deref(), Some("new"));
+        assert_eq!(
+            replacement
+                .views
+                .lock()
+                .unwrap()
+                .get(&view_id)
+                .map(|view| view.epoch.as_str().to_owned()),
+            Some("new".to_owned())
+        );
+        assert_eq!(
+            *replacement.owner_view.lock().unwrap(),
+            Some(view_id.clone())
+        );
+        assert_eq!(
+            replacement
+                .flow
+                .lock()
+                .unwrap()
+                .view_epoch(&view_id)
+                .as_deref(),
+            Some("new")
+        );
         assert!(validate_attached_session(&state, &replacement, &view_id, "new").is_ok());
 
         // Another in-flight attach of the old object must not lose its newer epoch.
         attach(&old, "old-newer");
         assert!(validate_attached_session(&state, &old, &view_id, "old").is_err());
-        assert_eq!(old.views.lock().unwrap().get(&view_id).map(|view| view.epoch.as_str().to_owned()), Some("old-newer".to_owned()));
-        assert_eq!(old.flow.lock().unwrap().view_epoch(&view_id).as_deref(), Some("old-newer"));
+        assert_eq!(
+            old.views
+                .lock()
+                .unwrap()
+                .get(&view_id)
+                .map(|view| view.epoch.as_str().to_owned()),
+            Some("old-newer".to_owned())
+        );
+        assert_eq!(
+            old.flow.lock().unwrap().view_epoch(&view_id).as_deref(),
+            Some("old-newer")
+        );
     }
 
     #[test]
     fn reviewed_draft_owner_check_follows_take_control_detach_and_reattach() {
         let dir = tempfile::tempdir().unwrap();
-        let (session, _journal, _) =
-            crate::sessions::journal_release_tests::session_entry(dir.path(), &SessionId::generate());
+        let (session, _journal, _) = crate::sessions::journal_release_tests::session_entry(
+            dir.path(),
+            &SessionId::generate(),
+        );
         let (view, other) = (ViewId::generate(), ViewId::generate());
         let attach = |id: &ViewId, epoch: &str| {
-            session.views.lock().unwrap().insert(id.clone(), ViewEntry {
-                view_id: id.clone(), access: AttachAccess::Writer, client_label: None,
-                conn: ConnectionId::generate(), epoch: epoch.into(), next_seq: 1, input_in_flight: false,
-            });
+            session.views.lock().unwrap().insert(
+                id.clone(),
+                ViewEntry {
+                    view_id: id.clone(),
+                    access: AttachAccess::Writer,
+                    client_label: None,
+                    conn: ConnectionId::generate(),
+                    epoch: epoch.into(),
+                    next_seq: 1,
+                    input_in_flight: false,
+                },
+            );
             *session.owner_view.lock().unwrap() = Some(id.clone());
         };
         attach(&view, "e1");
         assert!(view_owns_input(&session, &view, "e1"));
         attach(&other, "e2");
-        assert!(!view_owns_input(&session, &view, "e1"), "another writer took control");
+        assert!(
+            !view_owns_input(&session, &view, "e1"),
+            "another writer took control"
+        );
         attach(&view, "e3");
-        assert!(!view_owns_input(&session, &view, "e1"), "re-attached under a new epoch");
+        assert!(
+            !view_owns_input(&session, &view, "e1"),
+            "re-attached under a new epoch"
+        );
         assert!(view_owns_input(&session, &view, "e3"));
         session.views.lock().unwrap().remove(&view);
         assert!(!view_owns_input(&session, &view, "e3"), "detached");
@@ -3834,8 +3998,15 @@ mod tests {
     #[test]
     fn stale_view_cleanup_keeps_reconnected_and_other_session_flows() {
         let dir = tempfile::tempdir().unwrap();
-        let (old_session, _old_journal, _) = crate::sessions::journal_release_tests::session_entry(dir.path(), &SessionId::generate());
-        let (other_session, _other_journal, _) = crate::sessions::journal_release_tests::session_entry(dir.path(), &SessionId::generate());
+        let (old_session, _old_journal, _) = crate::sessions::journal_release_tests::session_entry(
+            dir.path(),
+            &SessionId::generate(),
+        );
+        let (other_session, _other_journal, _) =
+            crate::sessions::journal_release_tests::session_entry(
+                dir.path(),
+                &SessionId::generate(),
+            );
         let old_conn = ConnectionId::generate();
         let new_conn = ConnectionId::generate();
         let id = ViewId::generate();
@@ -3843,10 +4014,18 @@ mod tests {
             let mut flow = session.flow.lock().unwrap();
             let mut views = session.views.lock().unwrap();
             let mut owner = session.owner_view.lock().unwrap();
-            views.insert(id.clone(), ViewEntry {
-                view_id: id.clone(), access: AttachAccess::Writer, client_label: None,
-                conn: conn.clone(), epoch: epoch.to_owned(), next_seq: 1, input_in_flight: false,
-            });
+            views.insert(
+                id.clone(),
+                ViewEntry {
+                    view_id: id.clone(),
+                    access: AttachAccess::Writer,
+                    client_label: None,
+                    conn: conn.clone(),
+                    epoch: epoch.to_owned(),
+                    next_seq: 1,
+                    input_in_flight: false,
+                },
+            );
             *owner = Some(id.clone());
             flow.attach_view(id.clone(), epoch);
         };
@@ -3855,18 +4034,46 @@ mod tests {
         attach(&other_session, &new_conn, "other-session");
         attach(&old_session, &new_conn, "reconnected");
 
-        assert_eq!(detach_collected_views(&old_session, &old_conn, &stale_snapshot), 0);
-        for (session, expected) in [(&old_session, "reconnected"), (&other_session, "other-session")] {
-            assert_eq!(session.views.lock().unwrap().get(&id).map(|v| v.conn.clone()), Some(new_conn.clone()));
+        assert_eq!(
+            detach_collected_views(&old_session, &old_conn, &stale_snapshot),
+            0
+        );
+        for (session, expected) in [
+            (&old_session, "reconnected"),
+            (&other_session, "other-session"),
+        ] {
+            assert_eq!(
+                session
+                    .views
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .map(|v| v.conn.clone()),
+                Some(new_conn.clone())
+            );
             assert_eq!(*session.owner_view.lock().unwrap(), Some(id.clone()));
-            assert_eq!(session.flow.lock().unwrap().view_epoch(&id).as_deref(), Some(expected));
+            assert_eq!(
+                session.flow.lock().unwrap().view_epoch(&id).as_deref(),
+                Some(expected)
+            );
             assert!(session.flow.lock().unwrap().can_send(&id));
         }
         // An explicit detach of the new connection must remove only its session's view.
-        assert_eq!(detach_collected_views(&old_session, &new_conn, std::slice::from_ref(&id)), 1);
+        assert_eq!(
+            detach_collected_views(&old_session, &new_conn, std::slice::from_ref(&id)),
+            1
+        );
         assert!(old_session.views.lock().unwrap().is_empty());
         assert_eq!(old_session.flow.lock().unwrap().view_epoch(&id), None);
-        assert_eq!(other_session.flow.lock().unwrap().view_epoch(&id).as_deref(), Some("other-session"));
+        assert_eq!(
+            other_session
+                .flow
+                .lock()
+                .unwrap()
+                .view_epoch(&id)
+                .as_deref(),
+            Some("other-session")
+        );
         assert_eq!(*other_session.owner_view.lock().unwrap(), Some(id));
     }
 
@@ -3874,14 +4081,20 @@ mod tests {
     fn disconnect_cleanup_preserves_a_view_reattached_by_another_connection() {
         let dir = tempfile::tempdir().unwrap();
         let session_id = SessionId::generate();
-        let (session, _journal, _) = crate::sessions::journal_release_tests::session_entry(dir.path(), &session_id);
+        let (session, _journal, _) =
+            crate::sessions::journal_release_tests::session_entry(dir.path(), &session_id);
         let old_conn = ConnectionId::generate();
         let new_conn = ConnectionId::generate();
         let reattached = ViewId::generate();
         let abandoned = ViewId::generate();
         let view = |id: &ViewId, conn: &ConnectionId, epoch: &str| ViewEntry {
-            view_id: id.clone(), access: AttachAccess::Writer, client_label: None,
-            conn: conn.clone(), epoch: epoch.to_owned(), next_seq: 1, input_in_flight: false,
+            view_id: id.clone(),
+            access: AttachAccess::Writer,
+            client_label: None,
+            conn: conn.clone(),
+            epoch: epoch.to_owned(),
+            next_seq: 1,
+            input_in_flight: false,
         };
         {
             let mut views = session.views.lock().unwrap();
@@ -3891,7 +4104,11 @@ mod tests {
         let stale_snapshot = DaemonState::views_for_conn(&session, &old_conn);
         assert_eq!(stale_snapshot.len(), 2);
         // The replacement attach wins between the old connection's snapshot and cleanup.
-        session.views.lock().unwrap().insert(reattached.clone(), view(&reattached, &new_conn, "new"));
+        session
+            .views
+            .lock()
+            .unwrap()
+            .insert(reattached.clone(), view(&reattached, &new_conn, "new"));
         *session.owner_view.lock().unwrap() = Some(reattached.clone());
         {
             let mut flow = session.flow.lock().unwrap();
@@ -3899,12 +4116,21 @@ mod tests {
             flow.attach_view(abandoned.clone(), "abandoned");
         }
 
-        assert_eq!(detach_collected_views(&session, &old_conn, &stale_snapshot), 1);
+        assert_eq!(
+            detach_collected_views(&session, &old_conn, &stale_snapshot),
+            1
+        );
         let views = session.views.lock().unwrap();
-        assert_eq!(views.get(&reattached).map(|view| &view.conn), Some(&new_conn));
+        assert_eq!(
+            views.get(&reattached).map(|view| &view.conn),
+            Some(&new_conn)
+        );
         assert!(!views.contains_key(&abandoned));
         drop(views);
-        assert_eq!(*session.owner_view.lock().unwrap(), Some(reattached.clone()));
+        assert_eq!(
+            *session.owner_view.lock().unwrap(),
+            Some(reattached.clone())
+        );
         let flow = session.flow.lock().unwrap();
         assert_eq!(flow.view_epoch(&reattached).as_deref(), Some("new"));
         assert_eq!(flow.view_epoch(&abandoned), None);

@@ -144,12 +144,13 @@ pub fn zai_env(main_model: &str) -> BTreeMap<String, String> {
     env
 }
 
+/// AI 작업(미션) 연결이 쓰는 MiniMax 제공자 id. 프론트의 같은 값과 맞춘다.
+pub const MINIMAX_PROVIDER_ID: &str = "minimax-m-plan";
 /// MiniMax M Plan의 Claude Code 엔드포인트. 이 URL과 아래 압축 창은 안내
 /// 문서(platform.minimax.io/docs/m-plan/claude-code)의 값이다.
 pub const CLAUDE_MINIMAX_BASE_URL: &str = "https://api.minimax.io/anthropic";
 /// 1M(`[1m]`) 모델의 자동 압축 창 — Z.ai와 달리 512K를 권한다.
-pub const MINIMAX_AUTO_COMPACT_WINDOW: (&str, &str) =
-    ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "524288");
+pub const MINIMAX_AUTO_COMPACT_WINDOW: (&str, &str) = ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "524288");
 
 /// MiniMax 라우팅의 비밀 아닌 변수 표. [`zai_env`]처럼 pane과 `claude-exec`(`ccm`)가
 /// 함께 쓴다. 모든 슬롯이 같은 모델이다.
@@ -239,7 +240,12 @@ impl StartToken {
     ) -> Result<Self, RpcError> {
         let token = match store.read_zeroizing() {
             Ok(Some(token)) if !token.is_empty() => token,
-            Ok(_) => return Err(rejected(missing, format!("{name} API key is not configured"))),
+            Ok(_) => {
+                return Err(rejected(
+                    missing,
+                    format!("{name} API key is not configured"),
+                ))
+            }
             Err(_) => {
                 return Err(rejected(
                     unreadable,
@@ -475,8 +481,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         store_with_key(dir.path());
-        let err =
-            resolve(dir.path(), &request("/x/claude", &[], minimax()), true).unwrap_err();
+        let err = resolve(dir.path(), &request("/x/claude", &[], minimax()), true).unwrap_err();
         assert_eq!(reason_code(&err), Some(REASON_MINIMAX_KEY_MISSING));
 
         term_secrets::LocalSecretStore::minimax(dir.path())
@@ -488,9 +493,13 @@ mod tests {
         assert_eq!(*routed.token, "minimax-test-key-0123456789");
         assert_eq!(routed.env["ANTHROPIC_BASE_URL"], CLAUDE_MINIMAX_BASE_URL);
         assert_eq!(routed.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "524288");
-        let zai = resolve(dir.path(), &request("/x/claude", &[], zai("glm-5.3[1m]")), false)
-            .unwrap()
-            .unwrap();
+        let zai = resolve(
+            dir.path(),
+            &request("/x/claude", &[], zai("glm-5.3[1m]")),
+            false,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(*zai.token, KEY);
         assert_eq!(zai.env["ANTHROPIC_BASE_URL"], CLAUDE_ZAI_BASE_URL);
         assert!(!minimax_env("MiniMax-M3.1-Flash").contains_key("CLAUDE_CODE_AUTO_COMPACT_WINDOW"));

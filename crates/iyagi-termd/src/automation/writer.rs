@@ -776,9 +776,9 @@ fn read_reply(answer: &Value) -> Result<Reply, Failure> {
         .and_then(|message| message.get("content"))
         .and_then(Value::as_array)
         .and_then(|parts| {
-            parts.iter().find(|part| {
-                part.get("type").and_then(Value::as_str) == Some("refusal")
-            })
+            parts
+                .iter()
+                .find(|part| part.get("type").and_then(Value::as_str) == Some("refusal"))
         })
     {
         let reason = part
@@ -2542,7 +2542,10 @@ Tests:  12 passed
         let (base, server) = serve_once("200 OK", done);
         let result = ask(&endpoint_at(&base, None), &input("", &[])).unwrap();
         server.join().unwrap();
-        assert_eq!(result, Next::Done(Some("Build complete Tests: 42 passed".into())));
+        assert_eq!(
+            result,
+            Next::Done(Some("Build complete Tests: 42 passed".into()))
+        );
 
         let hold = r#"{"choices":[{"message":{"content":"HOLD: Need a choice\nDatabase has two options"},"finish_reason":"stop"}]}"#;
         let (base, server) = serve_seq(&[("200 OK", hold), ("200 OK", INSTRUCTION_ANSWER)]);
@@ -2551,7 +2554,8 @@ Tests:  12 passed
             Next::Instruction("Run the tests.".into())
         );
         let requests = server.join().unwrap();
-        let second: Value = serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let second: Value =
+            serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(
             second["messages"][2]["content"],
             "HOLD: Need a choice Database has two options"
@@ -2657,12 +2661,16 @@ Tests:  12 passed
     #[test]
     fn content_refusal_cannot_become_a_draft_or_complete_a_rule() {
         for (text, refusal) in [
-            ("Run the tests.", json!({"type": "refusal", "refusal": "Cannot do that"})),
+            (
+                "Run the tests.",
+                json!({"type": "refusal", "refusal": "Cannot do that"}),
+            ),
             ("DONE: finished", json!({"type": "refusal"})),
         ] {
             let answer = json!({"choices": [{"finish_reason": "stop", "message": {
                 "content": [{"type": "text", "text": text}, refusal]
-            }}]}).to_string();
+            }}]})
+            .to_string();
             let (base, server) = serve_once("200 OK", &answer);
             let failure = ask(&endpoint_at(&base, None), &input("", &[])).unwrap_err();
             server.join().unwrap();
@@ -2672,7 +2680,10 @@ Tests:  12 passed
         let answer = json!({"choices": [{"finish_reason": "stop", "message": {
             "content": [{"type": "text", "text": "Run the "}, {"type": "text", "text": "tests."}]
         }}]});
-        assert_eq!(read_reply(&answer), Ok(Reply::Instruction("Run the tests.".into())));
+        assert_eq!(
+            read_reply(&answer),
+            Ok(Reply::Instruction("Run the tests.".into()))
+        );
     }
 
     #[test]

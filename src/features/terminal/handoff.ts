@@ -75,10 +75,12 @@ export function handoffQuota(usage?: ProviderUsage, now = Date.now(), model = ""
   if (usage?.status !== "ready") {
     return usage?.status === "notConfigured" || usage?.reasonCode === "subscription_login_required" ? "login" : "unknown";
   }
-  const accountWindows = usage.windows.filter(w => !w.id.startsWith("model-scoped:")
-    && (usage.provider !== "zai" || w.id.startsWith("tokens_limit")));
-  const windows = [...accountWindows];
   const normalized = model.toLowerCase().replace(/\[[^\]]*\]$/, "").replaceAll("_", "-");
+  // MiniMax-M4 draws on the weekly allowance only (the daemon applies the same rule before it switches).
+  const accountWindows = usage.windows.filter(w => !w.id.startsWith("model-scoped:")
+    && (usage.provider !== "zai" || w.id.startsWith("tokens_limit"))
+    && !(usage.provider === "minimax" && w.id === "5h" && normalized.startsWith("minimax-m4")));
+  const windows = [...accountWindows];
   for (const window of usage.windows) {
     if (!normalized || !window.id.startsWith("model-scoped:")) continue;
     const bucket = window.id.slice("model-scoped:".length).toLowerCase().replace(/-(primary|secondary)$/, "").replaceAll("_", "-");
@@ -105,9 +107,13 @@ export function withHandoffModel(candidate: HandoffCandidate, selection: Handoff
   const { provider, routes } = candidate;
   const verified = provider === "opencode" ? routes?.opencode_openai && selection.model.startsWith("openai/")
     : provider === "kimi" ? routes?.kimi_models.includes(selection.model) && candidate.usage?.reasonCode !== "kimi_dashboard_key" : true;
-  const model = provider === "opencode" ? selection.model.slice("openai/".length) : selection.model;
+  const model = provider === "opencode" ? selection.model.slice("openai/".length)
+    : provider === "minimax" ? selection.model || usePreferences.getState().minimaxMainModel : selection.model;
   return { ...candidate, selection, quota: verified ? handoffQuota(candidate.usage, Date.now(), model) : "unknown" };
 }
+
+/** Claude Code runs on the provider the launch routing names, so the switch checks that account's quota. */
+export const CLAUDE_ROUTE_PROVIDERS = { anthropic: "claude", "zai-coding-plan": "zai", "minimax-m-plan": "minimax" } as const;
 
 export async function handoffCandidates(source: HandoffSource | null, force = false): Promise<HandoffCandidate[]> {
   const probe = getManagedRunDeps()?.probe;
@@ -120,7 +126,7 @@ export async function handoffCandidates(source: HandoffSource | null, force = fa
   for (const kind of ["codex", "claude", "opencode", "kimi"] as const) {
     const cli = programs.get(kind);
     if (kind === source?.agent || !cli) continue;
-    const provider = kind === "claude" && usePreferences.getState().claudeProvider === "zai-coding-plan" ? "zai" : kind;
+    const provider = kind === "claude" ? CLAUDE_ROUTE_PROVIDERS[usePreferences.getState().claudeProvider] : kind;
     const limits = usage.find(row => row.provider === (provider === "opencode" ? "codex" : provider === "kimi" ? "kimi-code" : provider));
     const selection = usePreferences.getState().handoffModels[provider] ?? CLI_MODEL_DEFAULT;
     targets.push(withHandoffModel({ ...cli, kind, provider, selection, routes, usage: limits, quota: "unknown" }, selection));
@@ -131,8 +137,8 @@ export async function handoffCandidates(source: HandoffSource | null, force = fa
 export function handoffModelArgv(provider: HandoffProvider, selection: HandoffModel): string[] {
   if (!validHandoffModel(provider, selection)) throw new Error(t("handoff.invalidModel"));
   const args: string[] = provider === "opencode" ? ["run", "--interactive"] : [];
-  // The routed Claude process resolves the sonnet slot to the selected GLM.
-  if (selection.model) args.push("--model", provider === "zai" ? "sonnet" : selection.model);
+  // The routed Claude process resolves the sonnet slot to the selected GLM or MiniMax model.
+  if (selection.model) args.push("--model", provider === "zai" || provider === "minimax" ? "sonnet" : selection.model);
   if (selection.effort) {
     if (provider === "codex") args.push("-c", `model_reasoning_effort=${JSON.stringify(selection.effort)}`);
     else if (provider === "opencode") args.push("--variant", selection.effort);

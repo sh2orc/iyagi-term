@@ -342,25 +342,39 @@ describe("handoff to a different coding CLI", () => {
       expect(launch.env_overrides).toEqual(kind === "kimi" ? { KIMI_MODEL_THINKING_EFFORT: "high" } : {});
     } finally { controller.dispose(); }
   });
-  it("hands off to Claude on the Anthropic account even while Claude launches are routed to MiniMax", async () => {
-    const { client } = probe();
+  it("hands off to Claude Code on the routed provider and stops when the routing changed meanwhile", async () => {
     const meta = exitedPane({ phase: "live", agent: { agent: "codex", pid: 42, detected_at_ms: 1, session_status: "idle" } });
-    seed(meta);
-    const previous = usePreferences.getState().claudeProvider;
-    usePreferences.setState({ claudeProvider: "minimax-m-plan" });
-    const controller = controllerFor(client);
+    const reserve = async (claudeProvider: "anthropic" | "zai-coding-plan" | "minimax-m-plan", provider: "claude" | "zai" | "minimax", model = "") => {
+      const { client } = probe();
+      seed(meta);
+      usePreferences.setState({ claudeProvider });
+      const controller = controllerFor(client);
+      try {
+        client.sessionHandoff = vi.fn().mockResolvedValue({ source_pid: 42, children: [], cwd: LAST_CWD, first_seq: "6", last_seq: "8",
+          recent: "", reader_argv: [] });
+        client.handoffRules = vi.fn().mockResolvedValue([]);
+        await controller.reserveHandoff(handoffSource(meta)!, { kind: "claude", program: "/tools/claude", interpreter: null,
+          provider, quota: "available", selection: { model, effort: "" } }, "reserved-id", false);
+        const action = vi.mocked(client.handoffRules).mock.calls[0][0];
+        if (action.action !== "arm") throw Error("missing reservation");
+        return action.request.claude_provider;
+      } finally { controller.dispose(); }
+    };
     try {
-      client.sessionHandoff = vi.fn().mockResolvedValue({ source_pid: 42, children: [], cwd: LAST_CWD, first_seq: "6", last_seq: "8",
-        recent: "", reader_argv: [] });
-      client.handoffRules = vi.fn().mockResolvedValue([]);
-      await controller.reserveHandoff(handoffSource(meta)!, { kind: "claude", program: "/tools/claude", interpreter: null,
-        provider: "claude", quota: "available", selection: { model: "", effort: "" } }, "reserved-id", false);
-      const action = vi.mocked(client.handoffRules).mock.calls[0][0];
-      if (action.action !== "arm") throw Error("missing reservation");
-      expect(action.request.claude_provider).toBeUndefined();
+      useWorkbenchStore.setState({ claudeProviderRouting: true, claudeMinimaxRouting: true });
+      expect(await reserve("anthropic", "claude")).toBeUndefined();
+      expect(await reserve("zai-coding-plan", "zai", "glm-5.4")).toEqual({ kind: "zai_coding_plan", main_model: "glm-5.4" });
+      expect(await reserve("minimax-m-plan", "minimax")).toEqual({ kind: "minimax_m_plan", main_model: "MiniMax-M4[1m]" });
+      expect(await reserve("minimax-m-plan", "minimax", "MiniMax-M3.1-Flash")).toEqual({ kind: "minimax_m_plan", main_model: "MiniMax-M3.1-Flash" });
+      // The quota that was checked belongs to another account.
+      for (const [routed, checked] of [["minimax-m-plan", "claude"], ["minimax-m-plan", "zai"], ["zai-coding-plan", "minimax"], ["anthropic", "minimax"]] as const) {
+        await expect(reserve(routed, checked)).rejects.toThrow();
+      }
+      useWorkbenchStore.setState({ claudeMinimaxRouting: false });
+      await expect(reserve("minimax-m-plan", "minimax")).rejects.toThrow();
     } finally {
-      controller.dispose();
-      usePreferences.setState({ claudeProvider: previous });
+      usePreferences.setState({ claudeProvider: "anthropic" });
+      useWorkbenchStore.setState({ claudeProviderRouting: false, claudeMinimaxRouting: false });
     }
   });
   it("opens a new tab with the selected model, effort, same folder and journal excerpt", async () => {

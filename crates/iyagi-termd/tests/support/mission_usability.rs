@@ -931,7 +931,10 @@ fn start_pins_target_role_files_and_each_run_sees_only_its_own() {
             (".iyagi/roles/lead.md", b"Plan in small steps.\n"),
             (".iyagi/roles/reviewer.md", b"Check tests first.\n"),
             (".iyagi/roles/builder.md", b" \n\t\n"),
-            (".iyagi/roles/documenter.md", b"Not a role of this mission.\n"),
+            (
+                ".iyagi/roles/documenter.md",
+                b"Not a role of this mission.\n",
+            ),
             (".iyagi/roles/README.md", b"Not a role file.\n"),
         ],
     );

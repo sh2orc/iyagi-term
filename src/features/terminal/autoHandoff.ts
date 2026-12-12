@@ -4,7 +4,7 @@ import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { RpcClientError, type HandoffRule } from "../daemon/client";
 import { useNotificationStore } from "../notifications/notificationStore";
-import { agentDisplayName } from "./agentNames";
+import { handoffTargetName } from "./agentNames";
 import type { SessionController } from "./sessionController";
 
 export const useHandoffRules = create<{ rules: Record<string, HandoffRule> }>(() => ({ rules: {} }));
@@ -76,7 +76,7 @@ export function watchHandoffs(controller: SessionController): () => void {
             const pane = Object.values(state.panes).find(p => p.sessionId === row.source_id);
             const title = t("handoff.failedTo", {
               source: pane?.terminalTitle || pane?.title || row.cwd || row.source_id,
-              target: agentDisplayName(row.provider),
+              target: handoffTargetName(row.provider),
             });
             const detail = row.error?.trim() || t("handoff.autoUnavailable");
             const added = useNotificationStore.getState().push({

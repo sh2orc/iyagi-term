@@ -65,7 +65,11 @@ impl GateJournal {
     fn wait_for(&self, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !self.text().contains(needle) {
-            assert!(Instant::now() < deadline, "never saw {needle:?} in {:?}", self.text());
+            assert!(
+                Instant::now() < deadline,
+                "never saw {needle:?} in {:?}",
+                self.text()
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -102,7 +106,13 @@ impl JournalSink for GateJournal {
     }
 }
 
-fn shell(script: &str) -> (SessionActorHandle, GateJournal, std::thread::JoinHandle<term_pty::actor::SessionStatus>) {
+fn shell(
+    script: &str,
+) -> (
+    SessionActorHandle,
+    GateJournal,
+    std::thread::JoinHandle<term_pty::actor::SessionStatus>,
+) {
     let argv = vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
     let pty = Arc::new(
         PtyHandle::spawn(80, 24, "/bin/sh", &argv, &BTreeMap::new(), &[], None).expect("spawn sh"),
@@ -115,7 +125,11 @@ fn shell(script: &str) -> (SessionActorHandle, GateJournal, std::thread::JoinHan
     (handle, journal, join)
 }
 
-fn finish(handle: SessionActorHandle, journal: &GateJournal, join: std::thread::JoinHandle<term_pty::actor::SessionStatus>) {
+fn finish(
+    handle: SessionActorHandle,
+    journal: &GateJournal,
+    join: std::thread::JoinHandle<term_pty::actor::SessionStatus>,
+) {
     journal.set_closed(false);
     handle.cancel();
     assert!(handle.wait_finalized(Duration::from_secs(8)).is_some());
@@ -142,7 +156,12 @@ fn guarded_input_is_written_once_when_nothing_changed_since_review() {
     let replay = handle
         .write_input_guarded_await("draft-1", b"hello\r", reviewed, || true, WINDOW)
         .expect("duplicate id replays");
-    assert_eq!(replay, InputReply::Replayed { outcome: InputOutcome::Accepted(6) });
+    assert_eq!(
+        replay,
+        InputReply::Replayed {
+            outcome: InputOutcome::Accepted(6)
+        }
+    );
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(journal.text().matches("GOT:").count(), 1);
     finish(handle, &journal, join);
@@ -157,12 +176,18 @@ fn guarded_input_is_refused_after_newer_output_and_never_reaches_the_program() {
     let reviewed = journal.last_output_seq();
     journal.wait_for("LATER");
 
-    let refused = handle.write_input_guarded_await("draft-1", b"rm -rf x\r", reviewed, || true, WINDOW);
-    assert_eq!(refused, Err(ActorError::Refused(GuardRefusal::OutputChanged)));
+    let refused =
+        handle.write_input_guarded_await("draft-1", b"rm -rf x\r", reviewed, || true, WINDOW);
+    assert_eq!(
+        refused,
+        Err(ActorError::Refused(GuardRefusal::OutputChanged))
+    );
     // A retry of the same request replays the refusal; it is never written.
     assert_eq!(
         handle.write_input_guarded_await("draft-1", b"rm -rf x\r", u64::MAX, || true, WINDOW),
-        Ok(InputReply::Replayed { outcome: InputOutcome::Refused(GuardRefusal::OutputChanged) })
+        Ok(InputReply::Replayed {
+            outcome: InputOutcome::Refused(GuardRefusal::OutputChanged)
+        })
     );
 
     // The program's next line is the person's own input, not the draft.
@@ -181,7 +206,9 @@ fn guarded_input_is_refused_while_read_output_is_not_journaled_yet() {
     // Hold the journal shut, then make the program print: the actor takes
     // the bytes from the reader but cannot give them a seq.
     journal.set_closed(true);
-    handle.write_input_await("person", b"first\r", WINDOW).expect("person input");
+    handle
+        .write_input_await("person", b"first\r", WINDOW)
+        .expect("person input");
     std::thread::sleep(Duration::from_millis(300));
 
     // Even a reviewer claiming to have seen every seq is refused: the
@@ -210,10 +237,18 @@ fn guarded_input_is_refused_when_the_caller_condition_fails() {
     let owner = Arc::new(AtomicBool::new(false));
     let check = Arc::clone(&owner);
     assert_eq!(
-        handle.write_input_guarded_await("draft-1", b"draft\r", reviewed, move || check.load(Ordering::Acquire), WINDOW),
+        handle.write_input_guarded_await(
+            "draft-1",
+            b"draft\r",
+            reviewed,
+            move || check.load(Ordering::Acquire),
+            WINDOW
+        ),
         Err(ActorError::Refused(GuardRefusal::NotAllowed))
     );
-    handle.write_input_await("person", b"check\r", WINDOW).expect("person input");
+    handle
+        .write_input_await("person", b"check\r", WINDOW)
+        .expect("person input");
     journal.wait_for("GOT:check");
     assert!(!journal.text().contains("GOT:draft"));
     finish(handle, &journal, join);
@@ -246,36 +281,68 @@ fn guarded_input_expires_instead_of_waiting_on_a_program_that_does_not_read() {
     }
     let started = Instant::now();
     assert_eq!(
-        handle.write_input_guarded_await("draft-head", b"y", reviewed, || true, Duration::from_millis(300)),
+        handle.write_input_guarded_await(
+            "draft-head",
+            b"y",
+            reviewed,
+            || true,
+            Duration::from_millis(300)
+        ),
         Err(ActorError::Refused(GuardRefusal::Expired))
     );
-    assert!(started.elapsed() < Duration::from_secs(2), "refusal took {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "refusal took {:?}",
+        started.elapsed()
+    );
 
     // Now park the writer thread itself behind a stalled chunk: the guarded
     // chunk is abandoned while queued and never written later.
     handle.write_input("stuck", &[b'z'; 1024]).expect("queued");
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(
-        handle.write_input_guarded_await("draft-queued", b"y", reviewed, || true, Duration::from_millis(300)),
+        handle.write_input_guarded_await(
+            "draft-queued",
+            b"y",
+            reviewed,
+            || true,
+            Duration::from_millis(300)
+        ),
         Err(ActorError::Refused(GuardRefusal::Expired))
     );
     assert_eq!(
-        handle.write_input_guarded_await("draft-queued", b"y", reviewed, || true, Duration::from_millis(300)),
-        Ok(InputReply::Replayed { outcome: InputOutcome::Refused(GuardRefusal::Expired) })
+        handle.write_input_guarded_await(
+            "draft-queued",
+            b"y",
+            reviewed,
+            || true,
+            Duration::from_millis(300)
+        ),
+        Ok(InputReply::Replayed {
+            outcome: InputOutcome::Refused(GuardRefusal::Expired)
+        })
     );
 
     handle.cancel();
     assert!(handle.wait_finalized(Duration::from_secs(8)).is_some());
     let _ = join.join();
-    assert!(filler.join().expect("filler thread").is_err(), "close aborts the stalled filler");
+    assert!(
+        filler.join().expect("filler thread").is_err(),
+        "close aborts the stalled filler"
+    );
 }
 
 /// The kernel-pending half of the fence: output nobody has read yet refuses
 /// the write even though the caller's check would pass.
 #[test]
 fn guarded_write_sees_output_still_waiting_in_the_kernel() {
-    let argv = vec!["/bin/sh".to_string(), "-c".to_string(), "stty -echo; echo PENDING; sleep 30".to_string()];
-    let pty = PtyHandle::spawn(80, 24, "/bin/sh", &argv, &BTreeMap::new(), &[], None).expect("spawn sh");
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "stty -echo; echo PENDING; sleep 30".to_string(),
+    ];
+    let pty =
+        PtyHandle::spawn(80, 24, "/bin/sh", &argv, &BTreeMap::new(), &[], None).expect("spawn sh");
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         pty.try_guarded_write(b"y", |_| Ok(())),

@@ -700,7 +700,10 @@ fn a_raised_mission_parallel_limit_is_honoured_up_to_the_global_cap() {
     let dispatched = results
         .iter()
         .filter(|(_, verdict)| {
-            matches!(verdict, term_core::mission::scheduler::DispatchVerdict::Dispatch(_))
+            matches!(
+                verdict,
+                term_core::mission::scheduler::DispatchVerdict::Dispatch(_)
+            )
         })
         .count();
     assert_eq!(dispatched, 6);

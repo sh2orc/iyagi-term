@@ -452,3 +452,50 @@ fn quiet_missions_decay_checkpoint_cadence_and_meaningful_commits_reset_it() {
     rig.service.dispatch_tick().unwrap();
     assert_eq!(rig.snapshot().mission.active_time_ms.get(), 123_000);
 }
+
+/// `states.json` holds at the one commit point every mission write passes
+/// (02 §3): a test seed may write any state, an engine commit may not.
+#[test]
+fn a_commit_outside_the_state_table_panics_but_a_test_seed_does_not() {
+    let (rig, _) = rig();
+    let snapshot = rig.snapshot();
+    let mut task = snapshot.tasks[0].clone();
+    task.state = term_contracts::mission::types::TaskState::Succeeded;
+    workflow::commit_upserts(
+        &rig.service,
+        snapshot.mission,
+        "fixture.state",
+        "seed",
+        MissionEventType::Changed,
+        vec![Entity::Task(Box::new(task.clone()))],
+    )
+    .unwrap();
+    task.state = term_contracts::mission::types::TaskState::Ready;
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        workflow::commit_upserts(
+            &rig.service,
+            rig.snapshot().mission,
+            "engine.reopen",
+            "reopen",
+            MissionEventType::Changed,
+            vec![Entity::Task(Box::new(task.clone()))],
+        )
+    }))
+    .expect_err("succeeded -> ready is not an edge");
+    let message = refused
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        message.contains(&format!(
+            "engine.reopen commits state edges outside states.json: task {} Succeeded -> Ready",
+            task.id
+        )),
+        "{message}"
+    );
+    assert_eq!(
+        rig.snapshot().tasks[0].state,
+        term_contracts::mission::types::TaskState::Succeeded,
+        "nothing was committed"
+    );
+}

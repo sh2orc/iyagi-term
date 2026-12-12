@@ -31,8 +31,14 @@ mod tests {
     fn successful_spawn_follows_writer_acquisition() {
         let events = RefCell::new(Vec::new());
         let result = writer_before_spawn(
-            || { events.borrow_mut().push("writer"); Ok::<_, ()>(1) },
-            || { events.borrow_mut().push("spawn"); Ok::<_, ()>(2) },
+            || {
+                events.borrow_mut().push("writer");
+                Ok::<_, ()>(1)
+            },
+            || {
+                events.borrow_mut().push("spawn");
+                Ok::<_, ()>(2)
+            },
         );
         assert_eq!(result, Ok((1, 2)));
         assert_eq!(*events.borrow(), ["writer", "spawn"]);

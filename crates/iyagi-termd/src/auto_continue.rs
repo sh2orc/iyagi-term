@@ -164,8 +164,11 @@ pub fn run(state: Arc<DaemonState>) {
     }
 }
 
+/// 무장 항목: (세션, 워크로드, 감지 시각 mono, 감지 시각 ms, CLI pid, 세대).
+type Armed = (SessionId, WorkloadId, u64, u64, Option<u32>, u64);
+
 /// 무장 항목 스냅샷(회복 판정은 락 밖에서 한다).
-fn armed_snapshot() -> Vec<(SessionId, WorkloadId, u64, u64, Option<u32>, u64)> {
+fn armed_snapshot() -> Vec<Armed> {
     detections()
         .get_or_insert_with(HashMap::new)
         .iter()
@@ -212,11 +215,7 @@ fn decide(
 
 /// 프로브 성공 뒤 무장 항목을 판정·실행한다. 프로브를 시작한 뒤에 본 오류는
 /// 그 프로브가 회복을 증명하지 못한다 — 다음 프로브를 기다린다.
-fn recover_all(
-    state: &Arc<DaemonState>,
-    armed: &[(SessionId, WorkloadId, u64, u64, Option<u32>, u64)],
-    verified_mono: u64,
-) {
+fn recover_all(state: &Arc<DaemonState>, armed: &[Armed], verified_mono: u64) {
     for (session_id, workload_id, detected_at_mono, detected_at_ms, cli_pid, generation) in armed {
         if *detected_at_mono > verified_mono {
             continue;

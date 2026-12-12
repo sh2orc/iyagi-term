@@ -14,7 +14,7 @@ import { errorText, newRequestId } from "./viewUtils";
 import { CUSTOM_MODEL_OPTION, dollarsToMicros, missionPolicy, newBinding, parseCommandArgs, validConnectionRefs } from "./configuration";
 import { microsToDollars } from "./costs";
 import { MissionGuide } from "./MissionGuide";
-import { QuickSetup, anthropicModelId, detectedGrade, isUnverifiedGrade, modelChoices, runtimeNames, zaiModelChoices } from "./QuickSetup";
+import { QuickSetup, anthropicModelId, detectedGrade, isUnverifiedGrade, minimaxModelChoices, MINIMAX_PROVIDER_ID, modelChoices, runtimeNames, zaiModelChoices } from "./QuickSetup";
 import { bindingSupportsRole, bindingTrust, localEvidenceSummary, type BindingTrust } from "./bindingSupport";
 import { roleLabel } from "./labels";
 import "./missions.css";
@@ -185,8 +185,8 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
     const translated=t(key);
     return translated===key ? provider : translated;
   };
-  /** A route that launches only on stored credentials: OpenCode. Claude Code's Z.ai route launches
-   * on the daemon's own key store — the ccg key — with no stored connection. */
+  /** A route that launches only on stored credentials: OpenCode. Claude Code's Z.ai and MiniMax routes
+   * launch on the daemon's own key store — the ccg and ccm keys — with no stored connection. */
   const needsSource=(choice: NewConnectionChoice): boolean=>choice.runtime==="opencode";
   const draftFor=(choice: NewConnectionChoice): Binding | null=>{
     const detectedRuntime=detectedRuntimes[choice.runtime];
@@ -201,12 +201,12 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
       auth_route:source?.auth_route ?? "subscription",credential_ref:source?.credential_ref ?? null,endpoint_ref:source?.endpoint_ref ?? null,enabled:true,experimental_version:null};
   };
   // Consent is needed wherever the registry claims nothing: the stored-credential OpenCode route and
-  // Claude Code's Z.ai key-store route (no evidence of their own), or an unverified CLI version. A
+  // Claude Code's Z.ai and MiniMax key-store routes (no evidence of their own), or an unverified CLI version. A
   // model other than the evidence-pinned one is not a reason to ask (11 §8).
   const choiceNeedsConsent=(choice: NewConnectionChoice): boolean=>{
     const detectedRuntime=detectedRuntimes[choice.runtime];
     if (!detectedRuntime) return true;
-    return needsSource(choice) || (choice.runtime==="claude" && choice.provider==="zai-coding-plan")
+    return needsSource(choice) || (choice.runtime==="claude" && ["zai-coding-plan",MINIMAX_PROVIDER_ID].includes(choice.provider))
       || isUnverifiedGrade(detectedGrade(detectedRuntime));
   };
   const choiceVersion=(choice: NewConnectionChoice): string | null=>
@@ -257,6 +257,8 @@ export function MissionSettings({client}:{client:DaemonClient}): JSX.Element {
       if (own.length>0) groups.push({key:`${runtime}:${provider}`,label:groupLabel(runtime,provider),choices:own,blocked:false,hintKey:null});
       const zaiChoices=dedupeValid([...zaiIds].map(model=>({runtime,provider:"zai-coding-plan",model})));
       if (zaiChoices.length>0) groups.push({key:"claude:zai-coding-plan",label:groupLabel(runtime,"zai-coding-plan"),choices:zaiChoices,blocked:false,hintKey:"missions.settings.claudeZaiTeamHint"});
+      const minimaxChoices=dedupeValid(minimaxModelChoices(detectedRuntime).map(model=>({runtime,provider:MINIMAX_PROVIDER_ID,model})));
+      if (minimaxChoices.length>0) groups.push({key:`claude:${MINIMAX_PROVIDER_ID}`,label:groupLabel(runtime,MINIMAX_PROVIDER_ID),choices:minimaxChoices,blocked:false,hintKey:"missions.settings.claudeMinimaxTeamHint"});
     } else {
       const own=dedupeValid(listed.map(model=>({runtime,provider,model})));
       if (own.length>0) groups.push({key:`${runtime}:${provider}`,label:groupLabel(runtime,provider),choices:own,blocked:false,hintKey:null});

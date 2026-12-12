@@ -253,9 +253,10 @@ pub(crate) fn kimi_code_home() -> Option<PathBuf> {
 
 fn resolve_codex(codex_home: &Path, pid: u32) -> Option<Resolved> {
     let lock_dir = codex_home.join("thread-writer-locks");
-    let session_id = codex_session_with_fallback(codex_session_from_open_fds(pid, &lock_dir), || {
-        codex_session_from_lock_mtime(pid, &lock_dir)
-    })?;
+    let session_id =
+        codex_session_with_fallback(codex_session_from_open_fds(pid, &lock_dir), || {
+            codex_session_from_lock_mtime(pid, &lock_dir)
+        })?;
     let title = codex_title(codex_home, &session_id);
     Some(Resolved {
         session_id,

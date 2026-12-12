@@ -216,11 +216,18 @@ u UU N... 100644 100644 100644 100644 aaaa bbbb cccc conflict.txt\0\
         let status = (0..=STAT_MAX)
             .map(|i| format!("? file-{i}\0"))
             .collect::<String>();
-        let observed = fingerprint(dir.path(), status.as_bytes(), Instant::now() + Duration::from_secs(10));
+        let observed = fingerprint(
+            dir.path(),
+            status.as_bytes(),
+            Instant::now() + Duration::from_secs(10),
+        );
         assert_eq!(observed, None, "an incomplete scan must remain unknown");
         let result = probe(Some(7), 1).judge(observed);
         assert_eq!(result.stalls, 1);
-        assert!(!result.stalled_out, "unknown progress must not stop automation");
+        assert!(
+            !result.stalled_out,
+            "unknown progress must not stop automation"
+        );
     }
 
     fn git(dir: &Path, args: &[&str]) {

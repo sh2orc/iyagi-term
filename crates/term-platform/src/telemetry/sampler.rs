@@ -1330,7 +1330,10 @@ mod tests {
         }
         let recovered = sampler.poll_host(20_000);
         assert_eq!(recovered.disk_sample_age_ms, Some(0));
-        assert_eq!(recovered.disks[0].free_bytes.value.as_ref().unwrap().get(), 1 << 30);
+        assert_eq!(
+            recovered.disks[0].free_bytes.value.as_ref().unwrap().get(),
+            1 << 30
+        );
     }
 
     #[cfg(any(unix, windows))]

@@ -17,8 +17,8 @@
 //! 이 crate에 tauri/React/Ratatui 타입이 들어가지 않는다. bridge는 얇은
 //! re-export로 기존 경로를 유지한다.
 
-pub mod claude_usage;
 pub mod claude_hooks;
+pub mod claude_usage;
 pub mod codex_hooks;
 pub mod daemon_name;
 pub mod hook_command;

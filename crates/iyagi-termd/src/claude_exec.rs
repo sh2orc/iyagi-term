@@ -217,9 +217,12 @@ fn anthropic_remove(current_env: impl Iterator<Item = (String, String)>) -> Vec<
             }
             continue;
         }
-        if let Some((var, _)) = ANTHROPIC_ROUTED_TUNING.iter().find(|(candidate, injected)| {
-            candidate.eq_ignore_ascii_case(&name) && value == *injected
-        }) {
+        if let Some((var, _)) = ANTHROPIC_ROUTED_TUNING
+            .iter()
+            .find(|(candidate, injected)| {
+                candidate.eq_ignore_ascii_case(&name) && value == *injected
+            })
+        {
             routed.insert(*var);
         }
     }
@@ -234,8 +237,12 @@ fn anthropic_remove(current_env: impl Iterator<Item = (String, String)>) -> Vec<
 /// 값이 우리가 라우팅하는 모델 id인가(대소문자 무시 `glm`·`minimax` 접두사).
 fn is_zai_model(value: &str) -> bool {
     let bytes = value.as_bytes();
-    bytes.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"glm"))
-        || bytes.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"minimax"))
+    bytes
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"glm"))
+        || bytes
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"minimax"))
 }
 
 /// PATH에서 찾는 실행 파일 이름. npm shim(`claude.cmd`)은 Windows에서만
@@ -634,16 +641,21 @@ mod tests {
         ];
         for (name, value) in ANTHROPIC_ROUTED_TUNING {
             assert!(
-                tables.iter().any(|env| env.get(name).is_some_and(|v| v == value)),
+                tables
+                    .iter()
+                    .any(|env| env.get(name).is_some_and(|v| v == value)),
                 "{name}={value}"
             );
         }
         // 반대로, 우리가 넣는 압축 창은 모두 표에 있어야 지워진다.
         for env in &tables {
             let window = &env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"];
-            assert!(ANTHROPIC_ROUTED_TUNING
-                .iter()
-                .any(|(name, value)| *name == "CLAUDE_CODE_AUTO_COMPACT_WINDOW" && value == window));
+            assert!(
+                ANTHROPIC_ROUTED_TUNING
+                    .iter()
+                    .any(|(name, value)| *name == "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+                        && value == window)
+            );
         }
     }
 
@@ -658,19 +670,34 @@ mod tests {
     #[test]
     fn minimax_plan_routes_every_slot_to_the_m_plan_model() {
         let planned = plan("minimax", None, env(&[])).unwrap();
-        assert_eq!(planned.set["ANTHROPIC_BASE_URL"], claude_provider::CLAUDE_MINIMAX_BASE_URL);
-        for slot in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"] {
+        assert_eq!(
+            planned.set["ANTHROPIC_BASE_URL"],
+            claude_provider::CLAUDE_MINIMAX_BASE_URL
+        );
+        for slot in [
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        ] {
             assert_eq!(planned.set[slot], DEFAULT_MINIMAX_MAIN_MODEL);
         }
         assert_eq!(planned.set["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "524288");
         assert!(!planned.set.contains_key(TOKEN_ENV));
-        assert!(planned.remove.iter().any(|name| name == "ANTHROPIC_API_KEY"));
+        assert!(planned
+            .remove
+            .iter()
+            .any(|name| name == "ANTHROPIC_API_KEY"));
         assert!(plan("minimax", Some("MiniMax-M3.1-Flash"), env(&[])).is_ok());
         for bad in ["glm-5.3", "MiniMax-M4; rm -rf", "MiniMax M4"] {
             assert!(plan("minimax", Some(bad), env(&[])).is_err(), "{bad}");
         }
         // `ccd` inside a ccm-started shell drops the MiniMax pin.
-        let back = plan("anthropic", None, env(&[("ANTHROPIC_MODEL", "MiniMax-M4[1m]")])).unwrap();
+        let back = plan(
+            "anthropic",
+            None,
+            env(&[("ANTHROPIC_MODEL", "MiniMax-M4[1m]")]),
+        )
+        .unwrap();
         assert!(back.remove.iter().any(|name| name == "ANTHROPIC_MODEL"));
     }
 

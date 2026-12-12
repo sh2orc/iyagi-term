@@ -197,6 +197,8 @@ const MOCK_CLAUDE_MODELS = ["opus", "sonnet", "haiku"];
 const MOCK_OPENCODE_MODELS = ["glm-5.3"];
 /** runtime.detect fixture의 Claude Z.ai 경로(ccg 라우팅) 후보. */
 const MOCK_CLAUDE_ZAI_MODELS = ["glm-5.3"];
+/** MiniMax 경로(ccm 라우팅)는 정해진 모델만 받는다. */
+const MOCK_CLAUDE_MINIMAX_MODELS = ["MiniMax-M4[1m]", "MiniMax-M3.1-Flash"];
 /** LocalEvidence.os — 데몬이 관측값으로 채우는 자리(11 §3.3). */
 const MOCK_OS = "macos";
 /** Codex 자가 진단의 sandbox 사례 수(POSIX, python3 있음 — 11 §6). */
@@ -2274,7 +2276,7 @@ export class MockDaemonClient implements DaemonClient {
           suggested_provider_id: "anthropic",
           proven_model_id: null,
           models: mockAdvertisedModels("claude"),
-          alt_models: [{ provider_id: "zai-coding-plan", models: MOCK_CLAUDE_ZAI_MODELS.map((id) => ({ id, efforts: [] })) }],
+          alt_models: ["zai-coding-plan", "minimax-m-plan"].map((provider_id) => ({ provider_id, models: mockAdvertisedModels("claude", provider_id) })),
           verified_roles: [],
           grade: "verified_locally",
           experimental_roles: ["lead", "builder", "reviewer", "integrator"],
@@ -2996,7 +2998,7 @@ function mockInstalledVersion(runtime: Binding["runtime"]): string | null {
 /** 런타임이 실제로 광고한다고 흉내내는 모델 목록(runtime.detect·bindingProbe가 공유). */
 function mockAdvertisedModels(runtime: Binding["runtime"], providerId?: string): ProbeModel[] {
   const ids = runtime === "codex" ? MOCK_CODEX_MODELS : runtime === "claude"
-    ? (providerId === "zai-coding-plan" ? MOCK_CLAUDE_ZAI_MODELS : MOCK_CLAUDE_MODELS)
+    ? (providerId === "zai-coding-plan" ? MOCK_CLAUDE_ZAI_MODELS : providerId === "minimax-m-plan" ? MOCK_CLAUDE_MINIMAX_MODELS : MOCK_CLAUDE_MODELS)
     : runtime === "opencode" ? MOCK_OPENCODE_MODELS : [];
   return ids.map((id) => ({ id, efforts: [] }));
 }
@@ -3013,6 +3015,8 @@ function mockAdapterSupportsRoute(binding: Binding): boolean {
       return (binding.provider_id === "anthropic" && binding.auth_route === "subscription" && noRefs)
         // Z.ai Coding Plan also launches on the daemon's own key store (no stored connection).
         || (binding.provider_id === "zai-coding-plan" && binding.auth_route === "subscription" && noRefs)
+        || (binding.provider_id === "minimax-m-plan" && binding.auth_route === "subscription" && noRefs
+          && MOCK_CLAUDE_MINIMAX_MODELS.includes(binding.model_id))
         || (["anthropic", "zai-coding-plan"].includes(binding.provider_id)
           && (binding.auth_route === "api_key" || binding.auth_route === "subscription") && refs);
     case "opencode":

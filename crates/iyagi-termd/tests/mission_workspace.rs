@@ -686,7 +686,10 @@ fn capture_rejects_a_symlink_to_a_path_outside_the_allowed_scope() {
     std::fs::create_dir(path.join("src")).unwrap();
     symlink("../base.txt", path.join("src/link")).unwrap();
     let error = capture(&path, &Id::generate(), vec![], &["src/".into()], &head).unwrap_err();
-    assert!(error.to_string().contains("outside the allowed paths"), "{error}");
+    assert!(
+        error.to_string().contains("outside the allowed paths"),
+        "{error}"
+    );
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
     // Pointing inside the scope stays allowed.
     std::fs::remove_file(path.join("src/link")).unwrap();

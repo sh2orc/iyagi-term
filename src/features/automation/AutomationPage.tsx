@@ -25,7 +25,7 @@ import { listLeaves } from "../terminal/splitTree";
 import { armHandoffs, chooseHandoff, handoffAvailability, planHandoffs, type HandoffController } from "./quickHandoff";
 import { handoffCandidates, handoffSource, supportsHandoffReservation, type HandoffCandidate, type HandoffSource } from "../terminal/handoff";
 import { useHandoffRules } from "../terminal/autoHandoff";
-import { agentDisplayName } from "../terminal/agentNames";
+import { agentDisplayName, handoffTargetName } from "../terminal/agentNames";
 import { abbreviateHome } from "../terminal/displayPath";
 import { useScheduleStore } from "../schedule/scheduleStore";
 import { usePreferences } from "../../store/preferences";
@@ -2380,11 +2380,6 @@ function TerminalPicker(props: {
   );
 }
 
-/** 예약·미리보기에 보이는 이어받는 AI 이름(Z.ai는 Claude Code로 돈다). */
-function handoffName(provider: string): string {
-  return provider === "zai" ? "Claude Code · Z.ai" : agentDisplayName(provider);
-}
-
 /**
  * 4. 한도 전환 — 규칙의 AI 터미널이 한도에 걸리면 다른 CLI가 목표와 최근 기록을 받아 한 번 이어간다.
  * 고르는 것은 이 규칙의 예약이고, 모델·추론 강도는 모든 전환이 같이 쓰는 기본값이다.
@@ -2428,7 +2423,7 @@ function HandoffSection({ value, sources, ruleId, blocked, busy, labelFor, onCha
     if (choices) {
       for (const source of pending) {
         const target = chooseHandoff(choices, source, choice);
-        routes.add(`${agentDisplayName(source.agent)} → ${target ? handoffName(target.provider) : t("automation.handoff.noneAvailable")}`);
+        routes.add(`${agentDisplayName(source.agent)} → ${target ? handoffTargetName(target.provider) : t("automation.handoff.noneAvailable")}`);
       }
     }
     return [t("automation.handoff.scope"), ...routes].join(" · ");
@@ -2451,7 +2446,7 @@ function HandoffSection({ value, sources, ruleId, blocked, busy, labelFor, onCha
         </small> : null}
       {reserved.length ? <small className="automation-hint">
         {t("automation.handoff.current", {
-          list: reserved.map(row => `${labelFor(row.source_id)} → ${handoffName(row.provider)}`).join(", "),
+          list: reserved.map(row => `${labelFor(row.source_id)} → ${handoffTargetName(row.provider)}`).join(", "),
         })}
       </small> : null}
       <label className="automation-label" htmlFor="automation-handoff-percent">{t("automation.handoff.switchAt")}</label>
@@ -2965,7 +2960,7 @@ const TargetRow = memo(function TargetRow(props: {
       ) : null}
       {source && props.handoffRuleId && <button type="button" onClick={() =>
         useWorkbenchStore.getState().openModal({ kind: "handoff", source, automationRuleId: props.handoffRuleId })}>
-        {reservation ? t("automation.handoff.reserved", { name: handoffName(reservation.provider) }) : t("automation.handoff.choose")}
+        {reservation ? t("automation.handoff.reserved", { name: handoffTargetName(reservation.provider) }) : t("automation.handoff.choose")}
       </button>}
     </li>
   );

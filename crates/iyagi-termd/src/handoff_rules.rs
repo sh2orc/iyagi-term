@@ -226,9 +226,38 @@ fn verified_route(provider: &str, model: &str) -> bool {
     match provider {
         "opencode" => model.starts_with("openai/") && routes().opencode_openai,
         "kimi" => routes().kimi_models.iter().any(|alias| alias == model),
-        "codex" | "claude" | "zai" => true,
+        "codex" | "claude" | "zai" | "minimax" => true,
         _ => false,
     }
+}
+
+/// Z.ai and MiniMax run inside Claude Code.
+fn target_agent(provider: &str) -> &str {
+    match provider {
+        "zai" | "minimax" => "claude",
+        other => other,
+    }
+}
+
+/// Whether the launch selector names the provider whose quota the rule checks.
+/// A mismatch would send the work, and the bill, to another account.
+fn selector_matches(r: &Reservation) -> bool {
+    match &r.request.claude_provider {
+        None => !matches!(r.provider.as_str(), "zai" | "minimax"),
+        Some(ClaudeProvider::ZaiCodingPlan { .. }) => r.provider == "zai",
+        Some(ClaudeProvider::MinimaxMPlan { main_model }) => {
+            r.provider == "minimax" && (r.model.is_empty() || &r.model == main_model)
+        }
+    }
+}
+
+/// MiniMax-M4 draws on the weekly allowance only, so the 5-hour window says
+/// nothing about it. Other models and an unknown model keep both windows.
+fn for_model(mut usage: ProviderUsage, model: &str) -> ProviderUsage {
+    if usage.provider == "minimax" && model.to_ascii_lowercase().starts_with("minimax-m4") {
+        usage.windows.retain(|w| w.id != "5h");
+    }
+    usage
 }
 
 #[derive(Deserialize)]
@@ -315,21 +344,13 @@ pub(crate) fn rpc(state: &DaemonState, params: Value) -> Result<Value, RpcError>
                 }
                 return Err(invalid("source already has a handoff"));
             }
-            let kind = if r.provider == "zai" {
-                "claude"
-            } else {
-                &r.provider
-            };
+            let kind = target_agent(&r.provider);
             if !matches!(r.agent.as_str(), "claude" | "codex" | "opencode" | "kimi")
                 || kind == r.agent
                 || r.request.mode != LaunchMode::Shell
                 || r.request.validate() != LaunchValidation::Valid
                 || r.request.profile_id != format!("iyagi-handoff-{kind}")
-                || match &r.request.claude_provider {
-                    None => r.provider == "zai",
-                    Some(ClaudeProvider::ZaiCodingPlan { .. }) => r.provider != "zai",
-                    Some(ClaudeProvider::MinimaxMPlan { .. }) => true,
-                }
+                || !selector_matches(&r)
                 || r.prompt_header.len() > 8192
                 || r.switch_at_percent > 100
                 || !r.request.env_overrides.iter().all(|(k, v)| {
@@ -350,7 +371,7 @@ pub(crate) fn rpc(state: &DaemonState, params: Value) -> Result<Value, RpcError>
                 .map(|pair| pair[1].as_str());
             let expected = if r.model.is_empty() {
                 None
-            } else if r.provider == "zai" {
+            } else if matches!(r.provider.as_str(), "zai" | "minimax") {
                 Some("sonnet")
             } else {
                 Some(r.model.as_str())
@@ -462,16 +483,16 @@ pub(crate) const LIMIT_FRESH_MS: u64 = 300_000;
 /// A CLI without turn reports (Kimi without its hooks) counts as idle after this
 /// much silence with no child process running.
 const HOOKLESS_QUIET_MS: u64 = 10_000;
-/// The status bar polls subscriptions once a minute. Kimi's probe is an uncached request.
+/// The status bar polls subscriptions once a minute. These probes are uncached requests.
 const SOURCE_PROBE_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
-struct KimiUsageCache {
+struct SourceUsageCache {
     checked_at: Option<Instant>,
     usage: Option<ProviderUsage>,
 }
 
-impl KimiUsageCache {
+impl SourceUsageCache {
     fn read(&mut self, probe: impl FnOnce() -> Option<ProviderUsage>) -> Option<&ProviderUsage> {
         if self
             .checked_at
@@ -498,8 +519,8 @@ fn exhausted(limits: AgentUsageLimits, switch_at_percent: u8, now: u64) -> bool 
 }
 
 /// The source's account quota, read like the status bar does, is at or below the
-/// threshold. Only Kimi: Claude and Codex report their own limits to the daemon,
-/// and an OpenCode source does not say which account it uses.
+/// threshold. Only Kimi and Claude Code on MiniMax: Claude and Codex report their
+/// own limits to the daemon, and an OpenCode source does not say which account it uses.
 fn subscription_below(usage: &ProviderUsage, switch_at_percent: u8, now: u64) -> bool {
     usage.status == "ready"
         && usage
@@ -510,6 +531,22 @@ fn subscription_below(usage: &ProviderUsage, switch_at_percent: u8, now: u64) ->
                 && w.remaining_percent <= f64::from(switch_at_percent)
                 && w.resets_at.is_none_or(|at| at > now)
         })
+}
+
+/// The MiniMax model a Claude Code source last answered with. Claude Code reports
+/// no limits on that route, for a routed pane and for `ccm` alike.
+fn minimax_source_model(state: &DaemonState, r: &Reservation) -> Option<String> {
+    if r.agent != "claude" {
+        return None;
+    }
+    let session = state.session(&r.source_id)?;
+    let entry = state.workload_entry(&session.workload_id)?;
+    let entry = entry.lock().unwrap_or_else(|p| p.into_inner());
+    let agent = entry.agent.as_ref().filter(|a| a.pid == r.pid)?;
+    agent
+        .model
+        .clone()
+        .filter(|model| model.to_ascii_lowercase().starts_with("minimax"))
 }
 
 /// The source reports its own limits (Claude's status line) at or past the threshold.
@@ -916,12 +953,7 @@ fn resolve_launch(state: &Arc<DaemonState>, rule: &Rule, result: Status) -> Resu
     if let Some(binding) = &rule.automation {
         let r = &rule.reservation;
         if let Status::Completed { session_id, .. } = &result {
-            let agent = if r.provider == "zai" {
-                "claude"
-            } else {
-                &r.provider
-            };
-            binding.transfer(state, &r.source_id, session_id, agent);
+            binding.transfer(state, &r.source_id, session_id, target_agent(&r.provider));
         } else {
             binding.release(state, &r.source_id);
         }
@@ -1119,7 +1151,8 @@ pub(crate) fn run(state: Arc<DaemonState>) {
     let shutdown = state.shutdown.subscribe();
     let mut retry_after = HashMap::new();
     // These reservations share the local CLI account, but can use different thresholds.
-    let mut kimi_usage = KimiUsageCache::default();
+    let mut kimi_usage = SourceUsageCache::default();
+    let mut minimax_usage = SourceUsageCache::default();
     while !*shutdown.borrow() {
         let rules: Vec<_> = state
             .handoffs
@@ -1157,21 +1190,27 @@ pub(crate) fn run(state: Arc<DaemonState>) {
                 };
                 rule = current;
                 let r = &rule.reservation;
+                let probe = |provider: &str| {
+                    state
+                        .runtime
+                        .block_on(term_integrations::subscriptions::handoff_usage(
+                            provider,
+                            &crate::paths::default_data_dir(),
+                            state.paths.root(),
+                        ))
+                };
                 if r.agent == "kimi" {
-                    source_usage = kimi_usage.read(|| {
-                        state
-                            .runtime
-                            .block_on(term_integrations::subscriptions::handoff_usage(
-                                "kimi",
-                                &crate::paths::default_data_dir(),
-                                state.paths.root(),
-                            ))
-                    });
+                    source_usage = kimi_usage.read(|| probe("kimi")).cloned();
+                } else if let Some(model) = minimax_source_model(&state, r) {
+                    source_usage = minimax_usage
+                        .read(|| probe("minimax"))
+                        .cloned()
+                        .map(|usage| for_model(usage, &model));
                 }
                 // Only the destination probe backs off. The source writer must
                 // stay held between attempts while its allowance is low.
                 if let Some(binding) = &rule.automation {
-                    let low = source_usage.is_some_and(|usage| {
+                    let low = source_usage.as_ref().is_some_and(|usage| {
                         subscription_below(usage, r.switch_at_percent, wall_now_ms() / 1000)
                     });
                     if low || reported_low(&state, &rule) {
@@ -1185,10 +1224,14 @@ pub(crate) fn run(state: Arc<DaemonState>) {
                     continue;
                 }
             }
-            if let Err(e) = tick(&state, &mut rule, source_usage, |r| {
+            if let Err(e) = tick(&state, &mut rule, source_usage.as_ref(), |r| {
                 if !verified_route(&r.provider, &r.model) {
                     return false;
                 }
+                let model = match &r.request.claude_provider {
+                    Some(ClaudeProvider::MinimaxMPlan { main_model }) => main_model,
+                    _ => &r.model,
+                };
                 state
                     .runtime
                     .block_on(term_integrations::subscriptions::handoff_usage(
@@ -1196,7 +1239,7 @@ pub(crate) fn run(state: Arc<DaemonState>) {
                         &crate::paths::default_data_dir(),
                         state.paths.root(),
                     ))
-                    .is_some_and(|u| available(&u, &r.model, wall_now_ms() / 1000))
+                    .is_some_and(|u| available(&for_model(u, model), model, wall_now_ms() / 1000))
             }) {
                 if e == invalid("target subscription unavailable") {
                     retry_after.insert(
@@ -1307,7 +1350,7 @@ mod tests {
             observed_at: Some(1000),
             windows: vec![window("weekly", 40.0), window("five-hour", 4.0)],
         };
-        let mut cache = KimiUsageCache::default();
+        let mut cache = SourceUsageCache::default();
         let first = cache.read(|| Some(usage.clone())).unwrap();
         assert!(subscription_below(first, 5, 1000));
         let second = cache
@@ -1329,6 +1372,97 @@ mod tests {
     }
 
     #[test]
+    fn minimax_quota_follows_the_model_the_rule_runs() {
+        use term_integrations::subscriptions::UsageWindow;
+        let window = |id: &str, remaining| UsageWindow {
+            id: id.into(),
+            label: id.into(),
+            used_percent: 100.0 - remaining,
+            remaining_percent: remaining,
+            window_duration_minutes: None,
+            resets_at: None,
+            used: None,
+            limit: None,
+        };
+        let usage = |five_hour, weekly| ProviderUsage {
+            provider: "minimax",
+            display_name: "MiniMax",
+            status: "ready",
+            reason_code: None,
+            detail: None,
+            plan: None,
+            observed_at: Some(1000),
+            windows: vec![window("5h", five_hour), window("7d", weekly)],
+        };
+        let target =
+            |five, week, model: &str| available(&for_model(usage(five, week), model), model, 1000);
+        assert!(target(0.0, 40.0, "MiniMax-M4[1m]"));
+        assert!(!target(40.0, 0.0, "MiniMax-M4[1m]"));
+        assert!(!target(0.0, 40.0, "MiniMax-M3.1-Flash"));
+        let source =
+            |five, week, model| subscription_below(&for_model(usage(five, week), model), 5, 1000);
+        assert!(!source(0.0, 40.0, "MiniMax-M4"));
+        assert!(source(40.0, 4.0, "MiniMax-M4"));
+        assert!(source(0.0, 40.0, "MiniMax-M3.1-Flash"));
+        // Without a weekly window nothing proves that M4 has allowance left.
+        let mut five_only = usage(40.0, 40.0);
+        five_only.windows.truncate(1);
+        assert!(!available(
+            &for_model(five_only, "MiniMax-M4"),
+            "MiniMax-M4",
+            1000
+        ));
+        // Only MiniMax names its window this way; nobody else loses one.
+        let mut other = usage(0.0, 40.0);
+        other.provider = "codex";
+        assert_eq!(for_model(other, "MiniMax-M4").windows.len(), 2);
+    }
+
+    #[test]
+    fn a_rule_runs_only_on_the_provider_whose_quota_it_checks() {
+        let matches = |provider: &str, model: &str, selector: Value| {
+            let mut request = json!({
+                "request_id": RequestId::generate(), "profile_id": "iyagi-handoff-claude",
+                "program": "/bin/claude", "argv": [], "cwd": "/", "mode": "shell", "env_overrides": {},
+                "cols": 80, "rows": 24, "priority": 1,
+                "policy": {"reservation_bytes": "1048576", "cpu_slots": 1, "enforcement": "observe"}
+            });
+            if !selector.is_null() {
+                request["claude_provider"] = selector;
+            }
+            selector_matches(
+                &serde_json::from_value(json!({
+                    "source_id": SessionId::generate(), "pid": 1, "agent": "codex", "after_seq": "0",
+                    "provider": provider, "model": model, "request": request, "prompt_header": ""
+                }))
+                .unwrap(),
+            )
+        };
+        let minimax = json!({"kind": "minimax_m_plan", "main_model": "MiniMax-M4[1m]"});
+        let zai = json!({"kind": "zai_coding_plan", "main_model": "glm-5.3[1m]"});
+        for (provider, selector) in [
+            ("claude", Value::Null),
+            ("zai", zai.clone()),
+            ("minimax", minimax.clone()),
+        ] {
+            for named in ["claude", "codex", "zai", "minimax"] {
+                let expected = named == provider
+                    || (selector.is_null() && matches!(named, "claude" | "codex"));
+                assert_eq!(
+                    matches(named, "", selector.clone()),
+                    expected,
+                    "{named} {selector}"
+                );
+            }
+        }
+        assert!(matches("minimax", "MiniMax-M4[1m]", minimax.clone()));
+        assert!(!matches("minimax", "MiniMax-M3.1-Flash", minimax));
+        assert_eq!(target_agent("minimax"), "claude");
+        assert_eq!(target_agent("zai"), "claude");
+        assert_eq!(target_agent("kimi"), "kimi");
+    }
+
+    #[test]
     fn corrupt_reservations_are_preserved() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("data")).unwrap();
@@ -1336,6 +1470,97 @@ mod tests {
         fs::write(&store.path, "{").unwrap();
         assert!(store.load().is_err());
         assert_eq!(fs::read_to_string(&store.path).unwrap(), "{");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_armed_minimax_rule_launches_claude_code_on_minimax() {
+        use std::os::unix::fs::PermissionsExt;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let daemon = crate::Daemon::start(dir.clone(), runtime.handle().clone()).unwrap();
+        let state = &daemon.state;
+        term_secrets::LocalSecretStore::new(state.paths.root())
+            .write("zai-handoff-key")
+            .unwrap();
+        term_secrets::LocalSecretStore::minimax(state.paths.root())
+            .write("minimax-handoff-key")
+            .unwrap();
+        let launch = |profile: &str, program: &Path, argv: Value| {
+            json!({
+                "request_id": RequestId::generate(), "profile_id": profile,
+                "program": program, "argv": argv, "cwd": dir, "mode": "shell", "env_overrides": {},
+                "cols": 80, "rows": 24, "priority": 1,
+                "policy": {"reservation_bytes": "1048576", "cpu_slots": 1, "enforcement": "observe"}
+            })
+        };
+        let source = orchestrator::launch(
+            state.clone(),
+            serde_json::from_value(launch(
+                "shell",
+                Path::new("/bin/sh"),
+                json!(["-c", "echo JOURNAL-MARKER; read line"]),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let entry = state.workload_entry(&source.workload_id).unwrap();
+        let pid = entry.lock().unwrap().shell_pid.unwrap();
+        crate::agent_watch::stamp_command_agent(state, &source.workload_id, "codex", &[], pid);
+        {
+            let mut entry = entry.lock().unwrap();
+            let agent = entry.agent.as_mut().unwrap();
+            agent.session_status = Some("idle".into());
+            agent.usage_limits = Some(limit(wall_now_ms(), None));
+        }
+        let claude = dir.join("claude");
+        let seen = dir.join("seen");
+        fs::write(
+            &claude,
+            format!(
+                "#!/bin/sh\nprintf '%s ' \"$ANTHROPIC_BASE_URL\" \"$ANTHROPIC_AUTH_TOKEN\" \"$ANTHROPIC_DEFAULT_SONNET_MODEL\" \"$1\" \"$2\" > {0}.tmp\nmv {0}.tmp {0}\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut request = launch(
+            "iyagi-handoff-claude",
+            &claude,
+            json!(["--model", "sonnet"]),
+        );
+        let arm = |request: &Value| {
+            json!({"action": "arm", "source_id": source.session_id, "pid": pid, "agent": "codex",
+                "after_seq": "0", "provider": "minimax", "model": "MiniMax-M4[1m]", "request": request,
+                "prompt_header": "journal {first_seq}..{last_seq}\n"})
+        };
+        // Without the selector this would open on the Anthropic account.
+        assert!(rpc(state, arm(&request)).is_err());
+        request["claude_provider"] =
+            json!({"kind": "minimax_m_plan", "main_model": "MiniMax-M4[1m]"});
+        rpc(state, arm(&request)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !seen.is_file() {
+            assert!(Instant::now() < deadline, "the switch did not launch");
+            let rule = state.handoffs.lock().unwrap().load().unwrap()[&source.session_id].clone();
+            if rule.state == Status::Armed {
+                let _ = tick(state, &mut rule.clone(), None, |r| r.provider == "minimax");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            fs::read_to_string(&seen).unwrap().trim_end(),
+            "https://api.minimax.io/anthropic minimax-handoff-key MiniMax-M4[1m] --model sonnet"
+        );
+        assert!(!fs::read_to_string(dir.join("data/handoff-rules.json"))
+            .unwrap()
+            .contains("minimax-handoff-key"));
+        entry.lock().unwrap().actor.as_ref().unwrap().cancel();
     }
 
     #[cfg(unix)]

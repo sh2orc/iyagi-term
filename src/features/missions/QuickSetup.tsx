@@ -10,7 +10,7 @@ import type { TeamTemplate } from "../../generated/TeamTemplate";
 import { useI18n, type MessageParams } from "../../i18n";
 import { ZAI_MAIN_MODELS } from "../../store/preferences";
 import { isTauri } from "../bridge/ipc";
-import { SUBSCRIPTION_REFRESH_EVENT, getZaiKeyStatus } from "../subscriptions/client";
+import { SUBSCRIPTION_REFRESH_EVENT, getMinimaxKeyStatus, getZaiKeyStatus } from "../subscriptions/client";
 import { bindingSupportsRole } from "./bindingSupport";
 import { CUSTOM_MODEL_OPTION, missionPolicy, newBinding, REVIEWED_TEAM_ROLES } from "./configuration";
 import { errorText, newRequestId } from "./viewUtils";
@@ -31,6 +31,11 @@ export const runtimeNames: Record<RuntimeKind, string>={codex:"Codex",claude:"Cl
  */
 export const ZAI_PROVIDER_ID="zai-coding-plan";
 const ZAI_PROVIDER_NAME="Z.ai Coding Plan";
+/** The same idea on MiniMax M Plan (`ccm`). The daemon lists its models, so the route is offered
+ * only by a daemon that can run it. */
+export const MINIMAX_PROVIDER_ID="minimax-m-plan";
+/** Routes that launch on a key in the app's own store instead of a CLI sign-in. */
+type KeyStore="zai" | "minimax";
 
 /** One card: a detected CLI on one of the provider routes it serves. */
 export interface SetupRoute {
@@ -40,8 +45,8 @@ export interface SetupRoute {
   label: string;
   detected: DetectedRuntime;
   provider: string;
-  /** The derived Z.ai route rather than the one detect suggested. */
-  zai: boolean;
+  /** The key a derived route launches on; null for the route detect suggested. */
+  keyStore: KeyStore | null;
 }
 
 /**
@@ -52,10 +57,13 @@ export function setupRoutes(runtimes: DetectedRuntime[]): SetupRoute[] {
   return runtimes.flatMap(detected=>{
     const fallback=detected.runtime==="claude" ? "anthropic" : detected.runtime==="codex" ? "openai" : "";
     const own: SetupRoute={key:detected.runtime,label:runtimeNames[detected.runtime],detected,
-      provider:detected.suggested_provider_id || fallback,zai:false};
+      provider:detected.suggested_provider_id || fallback,keyStore:null};
     if (detected.runtime!=="claude" || detected.installation!=="verified" || !detected.program) return [own];
-    return [own,{key:`claude:${ZAI_PROVIDER_ID}`,label:`${runtimeNames.claude} · ${ZAI_PROVIDER_NAME}`,
-      detected,provider:ZAI_PROVIDER_ID,zai:true}];
+    const routes: SetupRoute[]=[own,{key:`claude:${ZAI_PROVIDER_ID}`,label:`${runtimeNames.claude} · ${ZAI_PROVIDER_NAME}`,
+      detected,provider:ZAI_PROVIDER_ID,keyStore:"zai"}];
+    if (minimaxModelChoices(detected).length>0) routes.push({key:`claude:${MINIMAX_PROVIDER_ID}`,
+      label:`${runtimeNames.claude} · MiniMax M Plan`,detected,provider:MINIMAX_PROVIDER_ID,keyStore:"minimax"});
+    return routes;
   });
 }
 
@@ -133,13 +141,19 @@ export function anthropicModelId(id: string): boolean {
 export function zaiModelChoices(detected: DetectedRuntime): string[] {
   const advertised=(detected.alt_models ?? []).filter(alt=>alt.provider_id===ZAI_PROVIDER_ID)
     .flatMap(alt=>alt.models.map(entry=>entry.id));
-  const observed=modelChoices(detected).filter(id=>!anthropicModelId(id));
+  const observed=modelChoices(detected).filter(id=>!anthropicModelId(id) && !/^minimax/i.test(id));
   return [...new Set<string>([...ZAI_MAIN_MODELS,...advertised,...observed])];
+}
+
+/** Models the daemon runs on the MiniMax route; empty when it does not know the route. */
+export function minimaxModelChoices(detected: DetectedRuntime): string[] {
+  return (detected.alt_models ?? []).filter(alt=>alt.provider_id===MINIMAX_PROVIDER_ID).flatMap(alt=>alt.models.map(entry=>entry.id));
 }
 
 /** Every model one card offers, narrowed to what that card's own route could actually launch. */
 export function routeModelChoices(route: SetupRoute): string[] {
-  if (route.zai) return zaiModelChoices(route.detected);
+  if (route.keyStore==="zai") return zaiModelChoices(route.detected);
+  if (route.keyStore==="minimax") return minimaxModelChoices(route.detected);
   // Only ids the Anthropic route serves: a foreign id (GLM through Z.ai) belongs to the card beside
   // this one, and here it would save a binding that cannot run.
   return route.detected.runtime==="claude" ? modelChoices(route.detected).filter(anthropicModelId)
@@ -169,14 +183,14 @@ export function isUnverifiedGrade(grade: CompatibilityGrade): boolean {
 /**
  * The grade of one card. Shipped evidence — and the version line it carries — is keyed by provider
  * and auth route (`capability_evidence::shipped_route_matches`), so what detect recorded for the
- * Anthropic login says nothing about the Z.ai route: nobody ran that one live. The derived card
+ * Anthropic login says nothing about the Z.ai or MiniMax route: nobody ran those live. The derived card
  * therefore stays unverified however well the CLI itself is graded, and is opened by this machine's
  * own self-check or the user's experimental consent — the same judgement the team-template picker
  * already makes for a Z.ai pick.
  */
 export function routeGrade(route: SetupRoute): CompatibilityGrade {
   const grade=detectedGrade(route.detected);
-  return route.zai && grade!=="not_installed" ? "unverified" : grade;
+  return route.keyStore && grade!=="not_installed" ? "unverified" : grade;
 }
 
 export interface QuickTeamShape {
@@ -213,11 +227,11 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
    * (display only — consent is per connection and does not expire when the CLI updates, 11 §3.4). */
   const [consents,setConsents]=useState<Partial<Record<string, string>>>({});
   const [busy,setBusy]=useState<string|null>(null),[status,setStatus]=useState<ActionStatus|null>(null);
-  /** Whether the app key store holds a Z.ai key — the only credential the Z.ai route launches on
+  /** Whether the app key store holds each route's key — the only credential that route launches on
    * (claude/auth.rs reads it at start time, per connection nothing is stored). `null` means unasked,
    * which is also what a build without the desktop bridge stays on: the card then offers the route
    * without asserting a key state it cannot check. */
-  const [zaiKey,setZaiKey]=useState<boolean|null>(null);
+  const [keys,setKeys]=useState<Record<KeyStore, boolean|null>>({zai:null,minimax:null});
   const mounted=useRef(true),generation=useRef(0),inFlight=useRef(false);
   useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
   // Kept in a ref, and synced by an effect declared before the detect effect below: an inline
@@ -250,30 +264,30 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
   },[client]);
   useEffect(()=>{void detect();},[detect]);
   // The key is registered in Settings → Integrations, outside this component and possibly after it
-  // mounted, so the Z.ai card re-reads the store on every detect as well as on mount. A failure
+  // mounted, so the derived cards re-read the store on every detect as well as on mount. A failure
   // leaves the state unknown rather than claiming the key is gone.
-  const readZaiKey=useCallback(()=>{
+  const readKeys=useCallback(()=>{
     if (!isTauri()) return;
-    void getZaiKeyStatus().then(
-      status=>{if (mounted.current) setZaiKey(status.configured);},
-      ()=>{if (mounted.current) setZaiKey(null);},
-    );
+    for (const [store,read] of [["zai",getZaiKeyStatus],["minimax",getMinimaxKeyStatus]] as const) {
+      const set=(configured: boolean|null)=>{if (mounted.current) setKeys(previous=>({...previous,[store]:configured}));};
+      void read().then(status=>set(status.configured),()=>set(null));
+    }
   },[]);
-  useEffect(()=>{readZaiKey();},[readZaiKey]);
-  // The key is registered one card away, in the same settings screen: Z.ai Coding Plan announces
+  useEffect(()=>{readKeys();},[readKeys]);
+  // The key is registered one card away, in the same settings screen, which announces
   // every save and removal on this event, so the card unlocks (or locks) where the user is looking
   // instead of waiting for a re-detect.
   useEffect(()=>{
-    window.addEventListener(SUBSCRIPTION_REFRESH_EVENT,readZaiKey);
-    return()=>window.removeEventListener(SUBSCRIPTION_REFRESH_EVENT,readZaiKey);
-  },[readZaiKey]);
+    window.addEventListener(SUBSCRIPTION_REFRESH_EVENT,readKeys);
+    return()=>window.removeEventListener(SUBSCRIPTION_REFRESH_EVENT,readKeys);
+  },[readKeys]);
 
   const createTeam=async(route: SetupRoute)=>{
     const detected=route.detected,runtime=detected.runtime,model=(models[route.key] ?? "").trim();
     if (inFlight.current || loading || !model || detected.installation!=="verified" || runtime==="opencode") return;
-    // The Z.ai route launches on the stored key alone: without one the daemon rejects the run with
-    // `zai_key_missing`, so the card stops here instead of saving a connection that cannot run.
-    if (route.zai && zaiKey===false) return;
+    // A derived route launches on the stored key alone: without one the daemon rejects the run with
+    // `zai_key_missing` or `minimax_key_missing`, so the card stops here instead of saving a connection that cannot run.
+    if (route.keyStore && keys[route.keyStore]===false) return;
     const grade=routeGrade(route);
     if (grade==="not_installed") return;
     // An unverified version runs only with the user's consent. A model other than the pinned one
@@ -385,11 +399,11 @@ export function QuickSetup({client, compact=false, settingId, onTeamCreated, onB
     </>}
     <div className="mission-quick-setup-toolbar">
       {loading?<span className="muted">{t("missions.quickSetup.detecting")}</span>:null}
-      <button type="button" disabled={loading || busy!==null} onClick={()=>{rememberFocus();readZaiKey();void detect();}}>{t("missions.quickSetup.redetect")}</button>
+      <button type="button" disabled={loading || busy!==null} onClick={()=>{rememberFocus();readKeys();void detect();}}>{t("missions.quickSetup.redetect")}</button>
     </div>
     {detectError?<p role="alert" className="mission-area-error">{t("missions.quickSetup.detectFailed",{error:detectError})}</p>:null}
     {routes.length>0?<div className="mission-quick-setup-cards">
-      {routes.map(route=><RuntimeCard key={route.key} route={route} compact={compact} zaiKey={zaiKey}
+      {routes.map(route=><RuntimeCard key={route.key} route={route} compact={compact} storedKey={route.keyStore ? keys[route.keyStore] : null}
         // A new model drops this card's last outcome: it described the previous model's attempt.
         model={models[route.key] ?? ""} onModel={value=>{
           setModels(previous=>({...previous,[route.key]:value}));
@@ -412,8 +426,8 @@ const gradeBadge: Record<CompatibilityGrade, {key: string; tone: "is-verified" |
   not_installed:{key:"missions.quickSetup.grade.not_installed",tone:"is-blocked"},
 };
 
-function RuntimeCard({route, compact, zaiKey, model, onModel, consented, onConsent, busy, running, onCreate, status}: {
-  route: SetupRoute; compact: boolean; zaiKey: boolean | null; model: string; onModel: (value: string) => void;
+function RuntimeCard({route, compact, storedKey, model, onModel, consented, onConsent, busy, running, onCreate, status}: {
+  route: SetupRoute; compact: boolean; storedKey: boolean | null; model: string; onModel: (value: string) => void;
   consented: boolean; onConsent: (accepted: boolean) => void;
   busy: boolean; running: boolean; onCreate: () => void; status: {tone: Tone; text: string} | null;
 }): JSX.Element {
@@ -439,19 +453,18 @@ function RuntimeCard({route, compact, zaiKey, model, onModel, consented, onConse
   const canConsent=unverified && experimentalShape!==null && !!detected.version;
   const needsConsent=unverified && !consented;
   // A key the store does not have is the one thing this card cannot fix on its own.
-  const zaiBlocked=route.zai && zaiKey===false;
-  const disabled=busy || missing || opencode || !installed || !trimmed || needsConsent || zaiBlocked || (unverified && !canConsent);
+  const keyBlocked=route.keyStore!==null && storedKey===false;
+  const disabled=busy || missing || opencode || !installed || !trimmed || needsConsent || keyBlocked || (unverified && !canConsent);
   // Installed and usable except for the model field: say so next to the disabled button.
-  const needsModel=installed && !opencode && !trimmed && !needsConsent && !zaiBlocked;
+  const needsModel=installed && !opencode && !trimmed && !needsConsent && !keyBlocked;
   const consentMissing=canConsent && needsConsent;
   const withCommand=(key: string, command: string)=>{
     const [before,after=""]=t(key).split("{command}");
     return <>{before}<code>{command}</code>{after}</>;
   };
-  // The Z.ai route ignores the CLI's Anthropic sign-in entirely — what decides whether it can run
+  // A derived route ignores the CLI's Anthropic sign-in entirely — what decides whether it can run
   // is the stored key, so that is what the card reports in the same place.
-  const login=route.zai ? (zaiKey===null ? t("missions.quickSetup.zaiKey.unknown")
-      : zaiKey ? t("missions.quickSetup.zaiKey.found") : t("missions.quickSetup.zaiKey.missing"))
+  const login=route.keyStore ? t(`missions.quickSetup.${route.keyStore}Key.${storedKey===null ? "unknown" : storedKey ? "found" : "missing"}`)
     : detected.login==="found" ? t("missions.quickSetup.login.found")
     : detected.login==="unknown" ? t("missions.quickSetup.login.unknown")
     : detected.runtime==="codex" ? withCommand("missions.quickSetup.login.not_found.codex","codex login")
@@ -481,7 +494,7 @@ function RuntimeCard({route, compact, zaiKey, model, onModel, consented, onConse
       {missing?null:<span className="muted">{detected.version ? t("missions.quickSetup.version",{version:detected.version}) : t("missions.quickSetup.versionUnknown")}</span>}
     </div>
     {detected.program?<code className="mission-quick-setup-path">{detected.program}</code>:null}
-    {route.zai?<p className="muted mission-quick-setup-route">{t("missions.quickSetup.zaiRoute")}</p>:null}
+    {route.keyStore?<p className="muted mission-quick-setup-route">{t(`missions.quickSetup.${route.keyStore}Route`)}</p>:null}
     {missing?null:<p className="mission-quick-setup-login">{login}</p>}
     {badge}
     {opencode ? <p className="muted">{t(compact ? "missions.quickSetup.opencodeManualSettings" : "missions.quickSetup.opencodeManual")}</p>
@@ -489,7 +502,8 @@ function RuntimeCard({route, compact, zaiKey, model, onModel, consented, onConse
         {choices.length>0 ? <select value={manualEntry ? CUSTOM_MODEL_OPTION : model} disabled={busy || missing} data-testid="quick-setup-model"
           onChange={e=>{const picked=e.target.value;if (picked===CUSTOM_MODEL_OPTION) {setManual(true);onModel("");} else {setManual(false);onModel(picked);}}}>
           {choices.map(id=><option key={id} value={id}>{id===detected.proven_model_id ? t("missions.quickSetup.modelVerified",{model:id}) : id}</option>)}
-          <option value={CUSTOM_MODEL_OPTION}>{t("missions.quickSetup.modelCustom")}</option>
+          {/* The daemon refuses any other id on the MiniMax route. */}
+          {route.keyStore==="minimax" ? null : <option value={CUSTOM_MODEL_OPTION}>{t("missions.quickSetup.modelCustom")}</option>}
         </select> : null}
         {manualEntry ? <input value={model} disabled={busy || missing} autoComplete="off" spellCheck={false} data-testid="quick-setup-model-manual"
           aria-label={t("missions.quickSetup.modelCustomInput")} onChange={e=>onModel(e.target.value)}/> : null}
@@ -501,12 +515,12 @@ function RuntimeCard({route, compact, zaiKey, model, onModel, consented, onConse
         {t("missions.quickSetup.experimental.use")}
       </label>
       <p id={riskId} className="mission-quick-setup-experimental-risk">
-        {route.zai ? t("missions.quickSetup.experimental.zaiRisk") : t("missions.quickSetup.experimental.risk",{version})}</p>
+        {route.keyStore ? t(`missions.quickSetup.experimental.${route.keyStore}Risk`) : t("missions.quickSetup.experimental.risk",{version})}</p>
       {experimentalShape.requireReview ? null
         : <p className="mission-quick-setup-experimental-note" data-testid="quick-setup-experimental-quick-only">{t("missions.quickSetup.experimental.quickOnly")}</p>}
     </div> : <p className="mission-quick-setup-reason" data-testid="quick-setup-experimental-unavailable">{t("missions.quickSetup.experimental.unavailable")}</p>) : null}
-    <button type="button" disabled={disabled} aria-busy={running} aria-describedby={needsModel || consentMissing || zaiBlocked?reasonId:undefined} onClick={onCreate}>{t("missions.quickSetup.create")}</button>
-    {zaiBlocked?<p id={reasonId} className="mission-quick-setup-reason">{t("missions.quickSetup.zaiKeyRequired")}</p>
+    <button type="button" disabled={disabled} aria-busy={running} aria-describedby={needsModel || consentMissing || keyBlocked?reasonId:undefined} onClick={onCreate}>{t("missions.quickSetup.create")}</button>
+    {keyBlocked?<p id={reasonId} className="mission-quick-setup-reason">{t(`missions.quickSetup.${route.keyStore}KeyRequired`)}</p>
       :needsModel?<p id={reasonId} className="mission-quick-setup-reason">{t("missions.quickSetup.modelRequired")}</p>
       :consentMissing?<p id={reasonId} className="mission-quick-setup-reason">{t("missions.quickSetup.experimental.consentRequired")}</p>:null}
     {status?<p role={status.tone==="blocked" || status.tone==="error" ? "alert" : "status"}

@@ -282,7 +282,7 @@ fn reserved_root_may_be_alive(recorded: &term_contracts::ids::ProcessIdentity) -
         }
         // A PTY session can outlive its leader. Unknown inventory keeps the
         // reconciliation gate closed rather than releasing on root exit.
-        return crate::reserved_session::live_session_members(recorded) != Some(0);
+        crate::reserved_session::live_session_members(recorded) != Some(0)
     }
     #[cfg(not(unix))]
     true

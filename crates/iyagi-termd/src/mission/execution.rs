@@ -719,7 +719,9 @@ impl MissionService {
                 .iter()
                 .find(|pinned| pinned.role == role)
         }) {
-            Some(pinned) => json!({"role":pinned.role,"source_path":pinned.source_path,"blob_oid":pinned.blob_oid,"text":read(&pinned.artifact)?}),
+            Some(pinned) => {
+                json!({"role":pinned.role,"source_path":pinned.source_path,"blob_oid":pinned.blob_oid,"text":read(&pinned.artifact)?})
+            }
             None => serde_json::Value::Null,
         };
         let document = json!({"mission_id":snapshot.mission.id,"task_id":task.id,"task_kind":task.kind,"role":task.role,

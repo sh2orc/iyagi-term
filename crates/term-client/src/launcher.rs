@@ -69,7 +69,9 @@ pub fn locate(explicit: Option<&Path>, data_dir: Option<&Path>) -> Option<PathBu
 }
 
 fn first_executable(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
-    candidates.into_iter().find(|p| p.is_file() && is_executable(p))
+    candidates
+        .into_iter()
+        .find(|p| p.is_file() && is_executable(p))
 }
 
 /// `PATH`에서 실행 파일을 찾는다(std는 경로 탐색을 제공하지 않는다).
@@ -262,7 +264,10 @@ mod tests {
         std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::set_permissions(&usable, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert_eq!(first_executable([stale.clone(), usable.clone()]), Some(usable));
+        assert_eq!(
+            first_executable([stale.clone(), usable.clone()]),
+            Some(usable)
+        );
         assert_eq!(first_executable([stale]), None);
     }
 

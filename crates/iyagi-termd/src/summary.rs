@@ -113,7 +113,9 @@ impl SummaryService {
         let budget_path = root.join("summary-budget.json");
         let budget = match std::fs::metadata(&budget_path) {
             Ok(_) => read_json(&budget_path, 64 * 1024),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(CallBudget::default()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Some(CallBudget::default())
+            }
             Err(_) => None,
         };
         Self {
@@ -134,8 +136,12 @@ impl SummaryService {
     /// Reserve durably before the HTTP request; unavailable or corrupt state fails closed.
     fn reserve_call(&self, now_ms: u64, maximum: u32) -> Result<bool, RpcError> {
         let mut slot = self.budget.lock().unwrap_or_else(|p| p.into_inner());
-        let budget = slot.as_mut().ok_or_else(|| invalid("summary call budget is unavailable"))?;
-        if !budget.allow(now_ms, maximum) { return Ok(false); }
+        let budget = slot
+            .as_mut()
+            .ok_or_else(|| invalid("summary call budget is unavailable"))?;
+        if !budget.allow(now_ms, maximum) {
+            return Ok(false);
+        }
         save_json(&self.root.join("summary-budget.json"), budget)?;
         Ok(true)
     }
@@ -219,9 +225,9 @@ impl SummaryService {
                 None => StoredSummary::new(id.clone()).record,
             };
             if record.updated_at_ms > 0 {
-                record.stale = state.session(&id).is_some_and(|session| {
-                    self.has_new_output(&session, record.source_seq.get())
-                });
+                record.stale = state
+                    .session(&id)
+                    .is_some_and(|session| self.has_new_output(&session, record.source_seq.get()));
             }
             result.push(record);
         }
@@ -237,13 +243,19 @@ impl SummaryService {
             return false;
         }
         let mut cursors = self.stale_cursors.lock().unwrap_or_else(|p| p.into_inner());
-        let cursor = cursors.entry(session.session_id.clone()).or_insert(StaleCursor {
-            source_seq,
-            checked_seq: source_seq,
-            stale: false,
-        });
+        let cursor = cursors
+            .entry(session.session_id.clone())
+            .or_insert(StaleCursor {
+                source_seq,
+                checked_seq: source_seq,
+                stale: false,
+            });
         if cursor.source_seq != source_seq {
-            *cursor = StaleCursor { source_seq, checked_seq: source_seq, stale: false };
+            *cursor = StaleCursor {
+                source_seq,
+                checked_seq: source_seq,
+                stale: false,
+            };
         }
         if cursor.stale {
             return true;
@@ -251,7 +263,11 @@ impl SummaryService {
         if through <= cursor.checked_seq {
             return false;
         }
-        let writer = session.journal_inner.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let writer = session
+            .journal_inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         if let Some(writer) = writer {
             writer.lock().unwrap_or_else(|p| p.into_inner()).flush_now();
         }
@@ -259,7 +275,11 @@ impl SummaryService {
         let mut next = cursor.checked_seq.saturating_add(1);
         while next <= through {
             let records = match crate::sessions::read_journal_range(
-                &session.journal_path, &head, next, through, &session.journal_offsets,
+                &session.journal_path,
+                &head,
+                next,
+                through,
+                &session.journal_offsets,
             ) {
                 Ok(records) if !records.is_empty() => records,
                 // Missing, trimmed or unreadable records cannot prove freshness;
@@ -635,7 +655,12 @@ fn mask_summary_fields(value: Value) -> Value {
     match value {
         Value::String(text) => Value::String(mask_secrets(&text)),
         Value::Array(values) => Value::Array(values.into_iter().map(mask_summary_fields).collect()),
-        Value::Object(values) => Value::Object(values.into_iter().map(|(key, value)| (key, mask_summary_fields(value))).collect()),
+        Value::Object(values) => Value::Object(
+            values
+                .into_iter()
+                .map(|(key, value)| (key, mask_summary_fields(value)))
+                .collect(),
+        ),
         other => other,
     }
 }
@@ -703,7 +728,9 @@ mod tests {
         assert!(restarted.reserve_call(3_601_000, 1).unwrap());
         drop(restarted);
         std::fs::write(paths.root().join("summary-budget.json"), "invalid").unwrap();
-        assert!(SummaryService::open(&paths).reserve_call(4_000_000, 1).is_err());
+        assert!(SummaryService::open(&paths)
+            .reserve_call(4_000_000, 1)
+            .is_err());
     }
 
     #[test]

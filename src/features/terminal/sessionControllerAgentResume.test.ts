@@ -958,6 +958,118 @@ describe("resumeAgentSession: 프로그램·인자·cwd", () => {
         expect(useWorkbenchStore.getState().toast).toBe(t("settings.zai.launch.daemonOutdated"));
       } finally { controller.dispose(); }
     });
+
+    describe("대화가 돌던 제공자가 설정보다 앞선다", () => {
+      const zai = { kind: "zai_coding_plan", main_model: "glm-5.4[1m]" };
+      const minimax = { kind: "minimax_m_plan", main_model: "MiniMax-M4[1m]" };
+
+      beforeEach(() => {
+        const data = new Map<string, string>();
+        vi.stubGlobal("localStorage", {
+          getItem: (key: string) => data.get(key) ?? null,
+          setItem: (key: string, value: string) => void data.set(key, value),
+          removeItem: (key: string) => void data.delete(key),
+        });
+        usePreferences.setState({ zaiMainModel: "glm-5.4[1m]" });
+        useWorkbenchStore.setState({ claudeProviderRouting: true, claudeMinimaxRouting: true });
+      });
+      afterEach(() => {
+        useWorkbenchStore.setState({ claudeMinimaxRouting: false });
+        vi.unstubAllGlobals();
+      });
+
+      /** 터미널에서 이 모델로 도는 대화를 데몬이 알려 왔다. */
+      function observe(model: string): void {
+        seedWorkspace(savedPane({ phase: "live" }));
+        const controller = new SessionController({ client: launchProbe().client, registry: registry(), platform: "darwin" });
+        controller.handleEvent({
+          kind: "workload.changed",
+          payload: {
+            workload_id: "w-old", session_id: "s-old", mode: "shell", state: "RUNNING", title: "zsh", cwd: "/work/iyagi",
+            agent: { agent: "claude", pid: 1, detected_at_ms: 1, session_id: "agent-session-0001", model, model_source: "status_line" },
+          },
+        } as unknown as DaemonEvent);
+        controller.dispose();
+        resetWorkspace();
+      }
+
+      it.each([
+        ["Claude 대화는 Z.ai 라우팅이 켜져 있어도", "Opus 5.5", "zai-coding-plan", undefined],
+        ["GLM 대화는 라우팅이 꺼져 있어도", "glm-5.4[1m]", "anthropic", zai],
+        ["MiniMax 대화는 Z.ai 라우팅이 켜져 있어도", "MiniMax-M4[1m]", "zai-coding-plan", minimax],
+      ] as const)("%s 앱 복원과 세션 목록에서 쓰던 제공자로 이어진다", async (_name, model, setting, provider) => {
+        usePreferences.setState({ claudeProvider: setting });
+        observe(model);
+
+        const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+        client.seedAgentSessions([record()]);
+        const restored = holdLaunches(client);
+        seedWorkspace(savedPane());
+        const restarted = new SessionController({ client, registry: registry(), platform: "darwin" });
+        await restarted.restoreWorkspace();
+        await vi.waitFor(() => expect(restored).toHaveLength(1));
+        restarted.dispose();
+        expect(restored[0].claude_provider).toEqual(provider);
+
+        resetWorkspace();
+        const probe = launchProbe();
+        const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
+        await controller.resumeAgentSession(info(), { newPane: true });
+        await vi.waitFor(() => expect(probe.launches).toHaveLength(1));
+        controller.dispose();
+        expect(probe.launches[0].claude_provider).toEqual(provider);
+      });
+
+      it("앱에 그 제공자의 키가 없으면 설정을 따른다 — 사용자가 자기 환경 변수로 붙인 GLM 대화", async () => {
+        observe("glm-5.4[1m]");
+        const probe = launchProbe();
+        const accept = probe.client.workloadLaunch;
+        probe.client.workloadLaunch = async (request) => {
+          const outcome = await accept(request);
+          if (request.claude_provider) {
+            throw new RpcClientError("INVALID_ARGUMENT", "no key", false, { reason_code: "zai_key_missing" });
+          }
+          return outcome;
+        };
+        const resume = info();
+        seedWorkspace(savedPane({ phase: "exited", resume }));
+        const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
+        try {
+          await controller.resumeAgentSession(resume, { leafId: "leaf-1" });
+          expect(probe.launches.map((launch) => launch.claude_provider)).toEqual([zai, undefined]);
+          expect(probe.launches[1].request_id).not.toBe(probe.launches[0].request_id);
+          expect(useWorkbenchStore.getState().panes["leaf-1"].workloadId).toBe("w-2");
+        } finally { controller.dispose(); }
+      });
+
+      it("설정도 그 제공자인데 키가 없으면 사유를 남기고 멈춘다", async () => {
+        usePreferences.setState({ claudeProvider: "zai-coding-plan" });
+        observe("glm-5.4[1m]");
+        const probe = launchProbe();
+        probe.client.workloadLaunch = vi.fn().mockRejectedValue(
+          new RpcClientError("INVALID_ARGUMENT", "no key", false, { reason_code: "zai_key_missing" }));
+        const resume = info();
+        seedWorkspace(savedPane({ phase: "exited", resume }));
+        const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
+        try {
+          await controller.resumeAgentSession(resume, { leafId: "leaf-1" });
+          const pane = useWorkbenchStore.getState().panes["leaf-1"];
+          expect(pane.phase).toBe("failed");
+          expect(pane.error).toBe(t("settings.zai.launch.keyMissing"));
+        } finally { controller.dispose(); }
+      });
+
+      it("데몬이 그 라우팅을 모르면 설정을 따른다", async () => {
+        observe("MiniMax-M4[1m]");
+        useWorkbenchStore.setState({ claudeMinimaxRouting: false });
+        const probe = launchProbe();
+        const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
+        await controller.resumeAgentSession(info(), { newPane: true });
+        await vi.waitFor(() => expect(probe.launches).toHaveLength(1));
+        controller.dispose();
+        expect("claude_provider" in probe.launches[0]).toBe(false);
+      });
+    });
   });
 
   it("저장했던 exe가 이동했으면 현재 설치 경로에서 같은 대화를 한 번 연다", async () => {

@@ -743,7 +743,10 @@ fn retry_one_failed_ai_target_leaves_the_other_draft_untouched() {
     let first = live_echo_shell(&mut control);
     let second = live_echo_shell(&mut control);
     control
-        .request("automation.ai.set", json!({ "base_url": ai.base_url, "model": "fake" }))
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "fake" }),
+        )
         .unwrap();
     let rule = create(
         &mut control,
@@ -756,15 +759,22 @@ fn retry_one_failed_ai_target_leaves_the_other_draft_untouched() {
     .unwrap();
     let rule_id = rule["rule_id"].as_str().unwrap();
     control
-        .request("automation.update", json!({ "rule_id": rule_id, "action": "fire_now" }))
+        .request(
+            "automation.update",
+            json!({ "rule_id": rule_id, "action": "fire_now" }),
+        )
         .unwrap();
 
     let deadline = Instant::now() + SETTLE;
     let (ready, failed) = loop {
         let list = control.request("automation.list", json!({})).unwrap();
         let targets = list["rules"][0]["targets"].as_array().unwrap();
-        let ready = targets.iter().find(|target| target["reason_code"] == "cli-draft");
-        let failed = targets.iter().find(|target| target["reason_code"] == "ai-error");
+        let ready = targets
+            .iter()
+            .find(|target| target["reason_code"] == "cli-draft");
+        let failed = targets
+            .iter()
+            .find(|target| target["reason_code"] == "ai-error");
         if let (Some(ready), Some(failed)) = (ready, failed) {
             break (
                 ready["session_id"].as_str().unwrap().to_string(),
@@ -776,30 +786,47 @@ fn retry_one_failed_ai_target_leaves_the_other_draft_untouched() {
     };
     assert_ne!(ready, failed);
     assert!(
-        control.request("automation.update", json!({
-            "rule_id": rule_id, "action": "retry_target", "session_id": ready
-        })).is_err(),
+        control
+            .request(
+                "automation.update",
+                json!({
+                    "rule_id": rule_id, "action": "retry_target", "session_id": ready
+                })
+            )
+            .is_err(),
         "an existing draft is not retryable"
     );
     control
-        .request("automation.update", json!({
-            "rule_id": rule_id, "action": "retry_target", "session_id": failed
-        }))
+        .request(
+            "automation.update",
+            json!({
+                "rule_id": rule_id, "action": "retry_target", "session_id": failed
+            }),
+        )
         .expect("retry only the failed terminal");
 
     let deadline = Instant::now() + SETTLE;
     loop {
         let list = control.request("automation.list", json!({})).unwrap();
         let targets = list["rules"][0]["targets"].as_array().unwrap();
-        let retried = targets.iter().find(|target| target["session_id"] == failed.as_str()).unwrap();
+        let retried = targets
+            .iter()
+            .find(|target| target["session_id"] == failed.as_str())
+            .unwrap();
         if retried["reason_code"] == "cli-draft" {
-            let original = targets.iter().find(|target| target["session_id"] == ready.as_str()).unwrap();
+            let original = targets
+                .iter()
+                .find(|target| target["session_id"] == ready.as_str())
+                .unwrap();
             assert_eq!(original["reason_code"], "cli-draft");
             assert_eq!(original["fires"], 1);
             assert_eq!(retried["fires"], 1);
             break;
         }
-        assert!(Instant::now() < deadline, "the failed target did not produce a draft: {list}");
+        assert!(
+            Instant::now() < deadline,
+            "the failed target did not produce a draft: {list}"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(ai.requests.lock().unwrap().len(), 4);

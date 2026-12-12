@@ -12,11 +12,9 @@ use std::time::{Duration, Instant};
 use term_contracts::error::ErrorCode;
 use term_contracts::gate::GateTarget;
 use term_contracts::ids::{SessionId, WorkloadId};
-#[cfg(test)]
-use term_contracts::{ids::RequestId, launch::Priority};
 use term_contracts::launch::{
-    ClaudeProvider,
-    launch_fingerprint, Enforcement, LaunchMode, LaunchPolicy, LaunchRequest, LaunchValidation,
+    launch_fingerprint, ClaudeProvider, Enforcement, LaunchMode, LaunchPolicy, LaunchRequest,
+    LaunchValidation,
 };
 use term_contracts::metrics::{Metric, MetricQuality, PressureLevel, UsageCoverage};
 use term_contracts::session::{ExitReason, SessionExit};
@@ -24,6 +22,8 @@ use term_contracts::snapshot::QueueReason;
 use term_contracts::state::{TerminalConnection, WorkloadState};
 use term_contracts::workload::{ProcessOwnership, WorkloadDescriptor};
 use term_contracts::RpcError;
+#[cfg(test)]
+use term_contracts::{ids::RequestId, launch::Priority};
 use term_core::{AdmissionRequest, CoreError};
 use term_pty::actor::{SessionActorConfig, TeardownInfo};
 use term_pty::gate::{GateServer, StartOutcome};
@@ -109,10 +109,17 @@ pub(crate) fn launch_reserved_shell_gpu(
 }
 
 pub(crate) fn launch_reserved_shell_resources(
-    state: Arc<DaemonState>, request: LaunchRequest, guarded_arch: bool, gpu: bool, disk_bytes: u64,
+    state: Arc<DaemonState>,
+    request: LaunchRequest,
+    guarded_arch: bool,
+    gpu: bool,
+    disk_bytes: u64,
 ) -> Result<LaunchOutcome, RpcError> {
     if request.mode != LaunchMode::Shell || disk_bytes == 0 {
-        return Err(RpcError::new(ErrorCode::InvalidArgument, "disk reservation requires shell mode and positive bytes"));
+        return Err(RpcError::new(
+            ErrorCode::InvalidArgument,
+            "disk reservation requires shell mode and positive bytes",
+        ));
     }
     launch_inner(state, request, true, guarded_arch, gpu, Some(disk_bytes))
 }
@@ -130,14 +137,20 @@ fn launch_request_fingerprint(
     }
     use sha2::{Digest, Sha256};
     let source = if let Some(bytes) = disk_bytes {
-        format!("reserved-shell-resources-v1:{}:{guarded_arch}:{gpu}:{bytes}:{original}", std::env::consts::ARCH)
+        format!(
+            "reserved-shell-resources-v1:{}:{guarded_arch}:{gpu}:{bytes}:{original}",
+            std::env::consts::ARCH
+        )
     } else if gpu {
         format!(
             "reserved-shell-gpu-v1:{}:{guarded_arch}:{original}",
             std::env::consts::ARCH
         )
     } else if guarded_arch {
-        format!("reserved-shell-arch-v1:{}:{original}", std::env::consts::ARCH)
+        format!(
+            "reserved-shell-arch-v1:{}:{original}",
+            std::env::consts::ARCH
+        )
     } else {
         format!("reserved-shell-v1:{original}")
     };
@@ -156,7 +169,8 @@ fn launch_inner(
     if let LaunchValidation::Invalid(reason) = request.validate() {
         return Err(RpcError::new(ErrorCode::InvalidArgument, reason));
     }
-    let fingerprint = launch_request_fingerprint(&request, reserved_shell, guarded_arch, gpu, disk_bytes);
+    let fingerprint =
+        launch_request_fingerprint(&request, reserved_shell, guarded_arch, gpu, disk_bytes);
 
     // (2) Duplicate request check BEFORE any filesystem access (spec §2:
     // 중복 요청은 실행 파일이 이후 삭제되었어도 기존 실행 결과를 반환).
@@ -252,18 +266,16 @@ fn launch_inner(
         crate::claude_provider::resolve(state.paths.root(), &request, gateway_pool)?;
 
     match request.mode {
-        LaunchMode::Shell => {
-            launch_shell(
-                &state,
-                &request,
-                canonical_cwd,
-                claude_provider,
-                reserved_shell,
-                guarded_arch,
-                gpu,
-                disk_bytes,
-            )
-        }
+        LaunchMode::Shell => launch_shell(
+            &state,
+            &request,
+            canonical_cwd,
+            claude_provider,
+            reserved_shell,
+            guarded_arch,
+            gpu,
+            disk_bytes,
+        ),
         LaunchMode::Managed => launch_managed(&state, &request, canonical_cwd, claude_provider),
     }
 }
@@ -327,6 +339,7 @@ pub(crate) fn existing_outcome(
 // ---------------------------------------------------------------------------
 // Shell mode
 
+#[allow(clippy::too_many_arguments)]
 fn launch_shell(
     state: &Arc<DaemonState>,
     request: &LaunchRequest,
@@ -361,9 +374,19 @@ fn launch_shell(
     let mut cuda_visible_device = None;
     if reserved_shell {
         if let Some(bytes) = disk_bytes {
-            cuda_visible_device = reserve_resources_shell_placement(state, &request.policy, &workload_id, bytes, gpu)?;
+            cuda_visible_device = reserve_resources_shell_placement(
+                state,
+                &request.policy,
+                &workload_id,
+                bytes,
+                gpu,
+            )?;
         } else if gpu {
-            cuda_visible_device = Some(reserve_gpu_shell_placement(state, &request.policy, &workload_id)?);
+            cuda_visible_device = Some(reserve_gpu_shell_placement(
+                state,
+                &request.policy,
+                &workload_id,
+            )?);
         } else {
             reserve_shell_placement(state, &request.policy, &workload_id)?;
         }
@@ -466,7 +489,7 @@ fn launch_shell(
     state.workload_state_changed(&workload_id);
 
     let argv = full_argv(&request.program, &request.argv);
-    let mut env = with_iyagi_identity(&request.env_overrides, &session_id, &workload_id);
+    let mut env = launch_env(request, &session_id, &workload_id);
     // 라우팅된 Claude pane: provider 변수와 토큰을 얹고, 상속된 provider/auth
     // 변수는 `env_remove`로 먼저 지운다(비라우팅은 빈 목록 = 예전과 동일).
     if let Some(routed) = &claude_provider {
@@ -509,19 +532,39 @@ fn launch_shell(
     // 기록하지 않는다: 신원 없는 pid는 절대 닻이 되지 않으며 그 셸은 관측·
     // 완화 대상에서 빠질 뿐이다. RUNNING 커밋보다 먼저 끝내야 첫 관측 틱이
     // 닻 없는 셸을 보지 않는다.
-    let root_identity = pty.pid().filter(|pid| *pid > 0)
+    let root_identity = pty
+        .pid()
+        .filter(|pid| *pid > 0)
         .and_then(term_platform::identity::process_identity);
     if reserved_shell {
         let Some(identity) = root_identity.as_ref() else {
             kill_and_reap_shell(state, &workload_id, &pty);
-            fail_workload(state, &workload_id, ErrorCode::CapabilityUnavailable, "reserved shell identity unavailable");
-            return Err(RpcError::new(ErrorCode::CapabilityUnavailable, "reserved shell identity unavailable"));
+            fail_workload(
+                state,
+                &workload_id,
+                ErrorCode::CapabilityUnavailable,
+                "reserved shell identity unavailable",
+            );
+            return Err(RpcError::new(
+                ErrorCode::CapabilityUnavailable,
+                "reserved shell identity unavailable",
+            ));
         };
         #[cfg(unix)]
-        if !term_platform::native_proc::supported() || !crate::reserved_session::is_session_leader(identity) {
+        if !term_platform::native_proc::supported()
+            || !crate::reserved_session::is_session_leader(identity)
+        {
             kill_and_reap_shell(state, &workload_id, &pty);
-            fail_workload(state, &workload_id, ErrorCode::CapabilityUnavailable, "reserved PTY session cannot be observed");
-            return Err(RpcError::new(ErrorCode::CapabilityUnavailable, "reserved PTY session cannot be observed"));
+            fail_workload(
+                state,
+                &workload_id,
+                ErrorCode::CapabilityUnavailable,
+                "reserved PTY session cannot be observed",
+            );
+            return Err(RpcError::new(
+                ErrorCode::CapabilityUnavailable,
+                "reserved PTY session cannot be observed",
+            ));
         }
         let ownership = ProcessOwnership {
             workload_id: workload_id.clone(),
@@ -532,7 +575,12 @@ fn launch_shell(
         };
         if let Err(error) = state.storage.save_group_identity(ownership) {
             kill_and_reap_shell(state, &workload_id, &pty);
-            fail_workload(state, &workload_id, ErrorCode::DaemonUnavailable, "reserved shell identity persistence failed");
+            fail_workload(
+                state,
+                &workload_id,
+                ErrorCode::DaemonUnavailable,
+                "reserved shell identity persistence failed",
+            );
             return Err(storage_error(error));
         }
     }
@@ -557,7 +605,8 @@ fn launch_shell(
     set_entry_state(state, &workload_id, WorkloadState::Running);
     state.workload_state_changed(&workload_id);
 
-    if let Err(e) = start_session_actor(
+    // The failed journal path kills the shell before releasing its slot.
+    start_session_actor(
         state,
         &workload_id,
         &session_id,
@@ -568,10 +617,7 @@ fn launch_shell(
         claude_provider
             .as_ref()
             .map(|routed| Arc::clone(&routed.redactor)),
-    ) {
-        // The failed journal path kills the shell before releasing its slot.
-        return Err(e);
-    }
+    )?;
     rollback.workload_id = None;
     state.touch_activity();
 
@@ -987,7 +1033,10 @@ fn cpu_observation_eligible(
         || pressure != PressureLevel::Normal
         || logical_cpus == 0
         || required_slots == 0
-        || !matches!(usage.quality, MetricQuality::Measured | MetricQuality::Estimated)
+        || !matches!(
+            usage.quality,
+            MetricQuality::Measured | MetricQuality::Estimated
+        )
     {
         return false;
     }
@@ -1020,9 +1069,13 @@ fn placement_memory_values(
     total: &Metric<term_contracts::ids::U64String>,
     available: &Metric<term_contracts::ids::U64String>,
 ) -> Option<(u64, u64)> {
-    if !matches!(total.quality, MetricQuality::Measured | MetricQuality::Estimated)
-        || !matches!(available.quality, MetricQuality::Measured | MetricQuality::Estimated)
-    {
+    if !matches!(
+        total.quality,
+        MetricQuality::Measured | MetricQuality::Estimated
+    ) || !matches!(
+        available.quality,
+        MetricQuality::Measured | MetricQuality::Estimated
+    ) {
         return None;
     }
     let total = total.value.as_ref()?.get();
@@ -1044,25 +1097,47 @@ fn placement_admission_host(state: &DaemonState) -> Option<term_core::AdmissionH
         available_bytes: Some(available_bytes),
         sample_age_ms: state.now_ms().checked_sub(at)?,
         reconciliation_required: state.reconciliation_required.load(AtomicOrdering::Acquire),
-        pressure: *state.pressure_level.lock().unwrap_or_else(|p| p.into_inner()),
+        pressure: *state
+            .pressure_level
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()),
     })
 }
 
-fn fresh_placement_host(state: &DaemonState, cpu_slots: u32, check_disk: bool) -> Option<term_core::AdmissionHost> {
+fn fresh_placement_host(
+    state: &DaemonState,
+    cpu_slots: u32,
+    check_disk: bool,
+) -> Option<term_core::AdmissionHost> {
     let (sample, at) = state.host.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let sample = sample?;
     let age = state.now_ms().checked_sub(at)?;
-    let (total_bytes, available_bytes) = placement_memory_values(&sample.physical_total_bytes, &sample.physical_available_bytes)?;
+    let (total_bytes, available_bytes) = placement_memory_values(
+        &sample.physical_total_bytes,
+        &sample.physical_available_bytes,
+    )?;
     if state.reconciliation_required.load(AtomicOrdering::Acquire)
-        || !cpu_observation_eligible(&sample.cpu_cores_used, sample.logical_cpu_count, sample.cpu_pressure, Some(age), state.ledger.config().telemetry_stale_ms, cpu_slots)
+        || !cpu_observation_eligible(
+            &sample.cpu_cores_used,
+            sample.logical_cpu_count,
+            sample.cpu_pressure,
+            Some(age),
+            state.ledger.config().telemetry_stale_ms,
+            cpu_slots,
+        )
         || (check_disk && !crate::retention::placement_journal_disk_ready(state))
     {
         return None;
     }
     Some(term_core::AdmissionHost {
-        total_bytes, available_bytes: Some(available_bytes), sample_age_ms: age,
+        total_bytes,
+        available_bytes: Some(available_bytes),
+        sample_age_ms: age,
         reconciliation_required: false,
-        pressure: *state.pressure_level.lock().unwrap_or_else(|p| p.into_inner()),
+        pressure: *state
+            .pressure_level
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()),
     })
 }
 
@@ -1198,7 +1273,7 @@ fn launch_managed(
     }
 
     let (workload_id, session_id) = (WorkloadId::generate(), SessionId::generate());
-    let mut env = with_iyagi_identity(&request.env_overrides, &session_id, &workload_id);
+    let mut env = launch_env(request, &session_id, &workload_id);
     // 라우팅된 Claude pane: 토큰을 **뺀** provider 변수만 얹는다. 이 descriptor
     // 는 대기열에 남을 수 있으므로(`WorkloadEntry`) 토큰은 시작 시점에
     // `start_managed_admitted`가 저장소에서 다시 읽어 gate 프레임에만 넣고,
@@ -1225,12 +1300,27 @@ fn launch_managed(
     // (높은 우선순위면 다음 틱에 바로 시작한다).
     // Keep a denied managed request ahead of later direct reservations until
     // its queue entry is published (or its persistence fails).
-    let admission_guard = state.admission_gate.lock().unwrap_or_else(|p| p.into_inner());
+    let admission_guard = state
+        .admission_gate
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     // A concurrent copy may have recorded the request while this one waited
     // for the gate. Resolve it before checking queue capacity.
-    match state.storage.resolve_request(&request.request_id, &launch_request_fingerprint(request, false, false, false, None)) {
-        Ok(RequestResolution::Existing { workload_id, state: ws, .. }) => return existing_outcome(state, &workload_id, ws),
-        Ok(RequestResolution::Conflict) => return Err(RpcError::new(ErrorCode::RequestConflict, "request id already recorded with a different fingerprint")),
+    match state.storage.resolve_request(
+        &request.request_id,
+        &launch_request_fingerprint(request, false, false, false, None),
+    ) {
+        Ok(RequestResolution::Existing {
+            workload_id,
+            state: ws,
+            ..
+        }) => return existing_outcome(state, &workload_id, ws),
+        Ok(RequestResolution::Conflict) => {
+            return Err(RpcError::new(
+                ErrorCode::RequestConflict,
+                "request id already recorded with a different fingerprint",
+            ))
+        }
         Ok(RequestResolution::New) => {}
         Err(error) => return Err(storage_error(error)),
     }
@@ -1258,10 +1348,25 @@ fn launch_managed(
             // to the existing workload instead of a phantom queue entry.
             // A held queue slot prevents a concurrent requeue from consuming
             // capacity after the intent has been persisted.
-            let queue_slot = state.queue.reserve_slot(
-                workload_id.clone(), request.request_id.clone(), request.priority,
-            ).map_err(core_error)?;
-            match record_intent(state, request, &policy, &workload_id, &session_id, false, false, false, None) {
+            let queue_slot = state
+                .queue
+                .reserve_slot(
+                    workload_id.clone(),
+                    request.request_id.clone(),
+                    request.priority,
+                )
+                .map_err(core_error)?;
+            match record_intent(
+                state,
+                request,
+                &policy,
+                &workload_id,
+                &session_id,
+                false,
+                false,
+                false,
+                None,
+            ) {
                 Ok(RecordOutcome::Created) => {}
                 Ok(RecordOutcome::Existing {
                     workload_id: existing,
@@ -1296,7 +1401,17 @@ fn launch_managed(
 
     // Admitted: persist intent FIRST (§7.1 invariant: intent commit before
     // STARTING commit before any child exists).
-    match record_intent(state, request, &policy, &workload_id, &session_id, false, false, false, None) {
+    match record_intent(
+        state,
+        request,
+        &policy,
+        &workload_id,
+        &session_id,
+        false,
+        false,
+        false,
+        None,
+    ) {
         Ok(RecordOutcome::Created) => {}
         Ok(RecordOutcome::Existing {
             workload_id: existing,
@@ -1345,17 +1460,26 @@ fn admit_direct_managed(
     workload_id: &WorkloadId,
     admission: AdmissionRequest,
 ) -> Result<term_core::ReservationGuard, CoreError> {
-    state.queue.when_empty(|| {
-        // Re-read after both queue and ledger locks have been acquired.
-        state.ledger.try_admit_and_reserve_revalidated(workload_id.clone(), admission, || {
-            Some(state.admission_host())
+    state
+        .queue
+        .when_empty(|| {
+            // Re-read after both queue and ledger locks have been acquired.
+            state
+                .ledger
+                .try_admit_and_reserve_revalidated(workload_id.clone(), admission, || {
+                    Some(state.admission_host())
+                })
         })
-    }).unwrap_or_else(|| {
-        let reason = state.queue.snapshot().first().and_then(|head| head.wait_reason)
-            .filter(|reason| *reason != QueueReason::Admit)
-            .unwrap_or(QueueReason::WaitConcurrency);
-        Err(CoreError::AdmissionDenied { reason })
-    })
+        .unwrap_or_else(|| {
+            let reason = state
+                .queue
+                .snapshot()
+                .first()
+                .and_then(|head| head.wait_reason)
+                .filter(|reason| *reason != QueueReason::Admit)
+                .unwrap_or(QueueReason::WaitConcurrency);
+            Err(CoreError::AdmissionDenied { reason })
+        })
 }
 
 /// The gated launch sequence (spec `02-runner.md` §3, normative order).
@@ -1411,7 +1535,7 @@ fn start_managed_admitted_with_hooks(
             return Err(RpcError::new(
                 ErrorCode::InvalidArgument,
                 "workload vanished",
-            ))
+            ));
         }
     };
     let Some(descriptor) = descriptor else {
@@ -1435,25 +1559,32 @@ fn start_managed_admitted_with_hooks(
     let zai_routed = matches!(routed, Some(ClaudeProvider::ZaiCodingPlan { .. }));
     let start_token = if let Some(provider) = &routed {
         match zai_routed
-            .then(|| state.gateway.start_route(workload_id, &descriptor.session_id))
+            .then(|| {
+                state
+                    .gateway
+                    .start_route(workload_id, &descriptor.session_id)
+            })
             .flatten()
         {
             Some(token) => {
                 via_gateway = true;
                 Some(token)
             }
-            None => match crate::claude_provider::StartToken::read_for(state.paths.root(), provider) {
-                Ok(token) => Some(token),
-                Err(error) => {
-                    fail_workload(
-                        state,
-                        workload_id,
-                        ErrorCode::InvalidArgument,
-                        crate::claude_provider::reason_code(&error).unwrap_or("claude_provider"),
-                    );
-                    return Err(error);
+            None => {
+                match crate::claude_provider::StartToken::read_for(state.paths.root(), provider) {
+                    Ok(token) => Some(token),
+                    Err(error) => {
+                        fail_workload(
+                            state,
+                            workload_id,
+                            ErrorCode::InvalidArgument,
+                            crate::claude_provider::reason_code(&error)
+                                .unwrap_or("claude_provider"),
+                        );
+                        return Err(error);
+                    }
                 }
-            },
+            }
         }
     } else {
         None
@@ -1783,7 +1914,7 @@ fn start_managed_admitted_with_hooks(
         .workload_entry(workload_id)
         .is_some_and(|e| e.lock().unwrap_or_else(|p| p.into_inner()).cancel_requested);
     #[cfg(debug_assertions)]
-    cancel_after_check_for_test(&state, workload_id);
+    cancel_after_check_for_test(state, workload_id);
     if !cancelled_during_start {
         if let Err(e) = state.storage.mark_running(workload_id) {
             let cancel_raced = state.workload_entry(workload_id).is_some_and(|entry| {
@@ -1931,6 +2062,31 @@ fn with_iyagi_identity(
     env
 }
 
+/// 실행할 프로그램의 환경: 요청의 값, 우리 식별자, 그리고 셸을 거치지 않는 프로그램의 PATH
+/// ([`term_integrations::system::path_env_for`]). 셸에는 PATH를 넣지 않는다 — 설정 파일로 직접
+/// 만드는데, 미리 들어 있으면 "이미 있으면 더하지 않는" 설정(rustup·uv)이 건너뛰어 명령을 찾는
+/// 순서가 달라진다.
+fn launch_env(
+    request: &LaunchRequest,
+    session_id: &SessionId,
+    workload_id: &WorkloadId,
+) -> BTreeMap<String, String> {
+    let mut env = with_iyagi_identity(&request.env_overrides, session_id, workload_id);
+    let (program, _) = crate::agent_session::strip_env_launcher(&request.program, &request.argv);
+    let program = std::path::Path::new(&program);
+    let is_shell = matches!(
+        program.file_name().and_then(|name| name.to_str()),
+        Some("sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "elvish")
+    );
+    if !is_shell && !env.contains_key("PATH") {
+        let path = term_integrations::system::path_env_for(program);
+        if let Some(path) = path.and_then(|path| path.into_string().ok()) {
+            env.insert("PATH".to_string(), path);
+        }
+    }
+    env
+}
+
 fn title_of(request: &LaunchRequest) -> String {
     if request.mode == LaunchMode::Shell {
         match request.profile_id.as_str() {
@@ -1982,6 +2138,7 @@ fn title_of(request: &LaunchRequest) -> String {
 /// `policy`는 실제로 적용할 정책이다(관리 실행은 호스트에 맞춰 줄였을 수
 /// 있다). 지문은 언제나 요청 원문으로 만든다 — 같은 요청의 재전송이 충돌로
 /// 보이지 않게.
+#[allow(clippy::too_many_arguments)]
 fn record_intent(
     state: &Arc<DaemonState>,
     request: &LaunchRequest,
@@ -2001,7 +2158,13 @@ fn record_intent(
     let intent = LaunchIntent {
         request_id: request.request_id.clone(),
         method: RequestMethod::Launch,
-        fingerprint: launch_request_fingerprint(request, reserved_shell, guarded_arch, gpu, disk_bytes),
+        fingerprint: launch_request_fingerprint(
+            request,
+            reserved_shell,
+            guarded_arch,
+            gpu,
+            disk_bytes,
+        ),
         title: title_of(request),
         task_id,
         attempt_id,
@@ -2241,10 +2404,13 @@ fn fail_unstarted_managed(state: &Arc<DaemonState>, workload_id: &WorkloadId, re
     );
     let terminal = match failure {
         Ok(()) => Ok(WorkloadState::Failed),
-        Err(term_storage::StorageError::InvalidState { from: WorkloadState::Stopping, .. }) => {
-            state.storage.interrupt_unstarted_stopping(workload_id, code_as_str(ErrorCode::InvalidArgument))
-                .map(|()| WorkloadState::Interrupted)
-        }
+        Err(term_storage::StorageError::InvalidState {
+            from: WorkloadState::Stopping,
+            ..
+        }) => state
+            .storage
+            .interrupt_unstarted_stopping(workload_id, code_as_str(ErrorCode::InvalidArgument))
+            .map(|()| WorkloadState::Interrupted),
         Err(error) => Err(error),
     };
     match terminal {
@@ -2262,7 +2428,9 @@ fn fail_unstarted_managed(state: &Arc<DaemonState>, workload_id: &WorkloadId, re
             state.workload_state_changed(workload_id);
             state.note_workload_terminal(workload_id);
         }
-        Err(error) => tracing::warn!(workload = %workload_id, %error, reason, "could not record unstarted managed failure"),
+        Err(error) => {
+            tracing::warn!(workload = %workload_id, %error, reason, "could not record unstarted managed failure")
+        }
     }
 }
 
@@ -2270,28 +2438,49 @@ fn fail_unstarted_managed(state: &Arc<DaemonState>, workload_id: &WorkloadId, re
 /// already been picked. Interrupt only a still-queued durable intent; a
 /// failed or ambiguous recovery write must not invent a terminal result.
 fn interrupt_queued_after_starting_failure(state: &Arc<DaemonState>, workload_id: &WorkloadId) {
-    let _gate = state.admission_gate.lock().unwrap_or_else(|p| p.into_inner());
+    let _gate = state
+        .admission_gate
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     release_reservation(state, workload_id);
     attempt_queued_starting_interruption(state, workload_id, Instant::now());
 }
 
 /// Called by the scheduler only for marked jobs; never re-launches them.
-pub(crate) fn retry_queued_starting_failure(state: &Arc<DaemonState>, workload_id: &WorkloadId, now: Instant) {
-    let _gate = state.admission_gate.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(entry) = state.workload_entry(workload_id) else { return };
+pub(crate) fn retry_queued_starting_failure(
+    state: &Arc<DaemonState>,
+    workload_id: &WorkloadId,
+    now: Instant,
+) {
+    let _gate = state
+        .admission_gate
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let Some(entry) = state.workload_entry(workload_id) else {
+        return;
+    };
     {
         let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
         if guard.state != WorkloadState::Queued || guard.cancel_requested {
             guard.starting_recovery_at = None;
             return;
         }
-        if !guard.starting_recovery_at.is_some_and(|at| at <= now) { return; }
+        if guard.starting_recovery_at.is_none_or(|at| at > now) {
+            return;
+        }
     }
     attempt_queued_starting_interruption(state, workload_id, now);
 }
 
-fn attempt_queued_starting_interruption(state: &Arc<DaemonState>, workload_id: &WorkloadId, now: Instant) {
-    match state.storage.interrupt_unstarted_queued(workload_id, "STARTING_WRITE_FAILED".into()) {
+fn attempt_queued_starting_interruption(
+    state: &Arc<DaemonState>,
+    workload_id: &WorkloadId,
+    now: Instant,
+) {
+    match state
+        .storage
+        .interrupt_unstarted_queued(workload_id, "STARTING_WRITE_FAILED".into())
+    {
         Ok(()) => {
             if let Some(entry) = state.workload_entry(workload_id) {
                 let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2310,13 +2499,15 @@ fn attempt_queued_starting_interruption(state: &Arc<DaemonState>, workload_id: &
         Err(error) => {
             if let Some(entry) = state.workload_entry(workload_id) {
                 let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
-                guard.starting_recovery_at = if !matches!(error, term_storage::StorageError::InvalidState { .. })
-                    && guard.state == WorkloadState::Queued && !guard.cancel_requested
-                {
-                    Some(now + Duration::from_secs(5))
-                } else {
-                    None
-                };
+                guard.starting_recovery_at =
+                    if !matches!(error, term_storage::StorageError::InvalidState { .. })
+                        && guard.state == WorkloadState::Queued
+                        && !guard.cancel_requested
+                    {
+                        Some(now + Duration::from_secs(5))
+                    } else {
+                        None
+                    };
             }
             tracing::warn!(workload = %workload_id, %error, "could not interrupt queued workload after starting write failure");
         }
@@ -2498,10 +2689,16 @@ fn start_session_actor(
     });
     #[cfg(unix)]
     let reserved_watch = if reserved_direct_shell && group.is_none() {
-        state.shell_identity(workload_id).map(|root| crate::reserved_session::ReservedSessionWatch::new(
-            root, workload_id.clone(), Arc::clone(&state.storage),
-        ))
-    } else { None };
+        state.shell_identity(workload_id).map(|root| {
+            crate::reserved_session::ReservedSessionWatch::new(
+                root,
+                workload_id.clone(),
+                Arc::clone(&state.storage),
+            )
+        })
+    } else {
+        None
+    };
     let cleanup = Arc::new(SessionFinalizer {
         state: Arc::clone(state),
         workload_id: workload_id.clone(),
@@ -2574,11 +2771,19 @@ impl term_pty::actor::SessionCleanup for SessionFinalizer {
 /// Terminal finalization: root-exit bookkeeping, DRAINING → terminal,
 /// reservation release, sampler untrack, group teardown, events.
 pub fn finalize_session(state: Arc<DaemonState>, workload_id: WorkloadId, info: TeardownInfo) {
-    finalize_session_inner(state, workload_id, info, #[cfg(unix)] None);
+    finalize_session_inner(
+        state,
+        workload_id,
+        info,
+        #[cfg(unix)]
+        None,
+    );
 }
 
 fn finalize_session_inner(
-    state: Arc<DaemonState>, workload_id: WorkloadId, info: TeardownInfo,
+    state: Arc<DaemonState>,
+    workload_id: WorkloadId,
+    info: TeardownInfo,
     #[cfg(unix)] reserved_watch: Option<Arc<crate::reserved_session::ReservedSessionWatch>>,
 ) {
     // 세션이 끝났다: 이 세션을 향한 pending 예약은 이제 발사할 수 없다.
@@ -2703,8 +2908,14 @@ fn finalize_session_inner(
         // Cancellation can close the actor while descendants still exist.
         // Keep the reservation until the PTY session is observed empty.
         spawn_reserved_session_watcher(
-            Arc::clone(&state), workload_id, session_id, info.cancelled,
-            exit_code, journal_stop_code.map(str::to_string), oom_kill_count, reserved_watch,
+            Arc::clone(&state),
+            workload_id,
+            session_id,
+            info.cancelled,
+            exit_code,
+            journal_stop_code.map(str::to_string),
+            oom_kill_count,
+            reserved_watch,
         );
         return;
     }
@@ -2741,6 +2952,7 @@ fn finalize_session_inner(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn spawn_reserved_session_watcher(
     state: Arc<DaemonState>,
     workload_id: WorkloadId,
@@ -2761,13 +2973,25 @@ fn spawn_reserved_session_watcher(
             let shutdown = state.shutdown.subscribe();
             loop {
                 // Keep the storage row non-terminal for crash reconciliation.
-                if *shutdown.borrow() { return; }
+                if *shutdown.borrow() {
+                    return;
+                }
                 let empty = reserved_watch.as_ref().map_or_else(
                     || crate::reserved_session::live_session_members(&root) == Some(0),
                     |watch| watch.is_empty(),
                 );
                 if empty {
-                    finish_workload(&state, &workload_id, &session_id, cancelled, exit_code, false, true, journal_stop_code, oom_kill_count);
+                    finish_workload(
+                        &state,
+                        &workload_id,
+                        &session_id,
+                        cancelled,
+                        exit_code,
+                        false,
+                        true,
+                        journal_stop_code,
+                        oom_kill_count,
+                    );
                     return;
                 }
                 std::thread::sleep(Duration::from_secs(1));
@@ -3178,19 +3402,29 @@ pub fn cancel_queued_workload(
     state: Arc<DaemonState>,
     workload_id: &WorkloadId,
 ) -> Result<WorkloadState, RpcError> {
-    let _gate = state.admission_gate.lock().unwrap_or_else(|p| p.into_inner());
-    let entry = state.workload_entry(workload_id)
+    let _gate = state
+        .admission_gate
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let entry = state
+        .workload_entry(workload_id)
         .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "workload not found"))?;
     let current = entry.lock().unwrap_or_else(|p| p.into_inner()).state;
     if current == WorkloadState::Cancelled {
         return Ok(current);
     }
     if current != WorkloadState::Queued {
-        return Err(RpcError::new(ErrorCode::InvalidState, "workload is no longer queued"));
+        return Err(RpcError::new(
+            ErrorCode::InvalidState,
+            "workload is no longer queued",
+        ));
     }
     // The storage writer serializes this compare-and-transition with STARTING.
     // Do not remove the queue entry or release resources when it fails.
-    state.storage.cancel_queued(workload_id).map_err(storage_error)?;
+    state
+        .storage
+        .cancel_queued(workload_id)
+        .map_err(storage_error)?;
     {
         let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
         guard.state = WorkloadState::Cancelled;
@@ -3229,13 +3463,20 @@ pub fn cancel_workload_with_force(
     // Publication holds the same gate until the persisted queued workload is
     // in the queue. Do not cancel the registry entry halfway through it.
     let queued_gate = if state_now == WorkloadState::Queued {
-        Some(state.admission_gate.lock().unwrap_or_else(|p| p.into_inner()))
+        Some(
+            state
+                .admission_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        )
     } else {
         None
     };
     if queued_gate.is_some() {
         state_now = entry_arc.lock().unwrap_or_else(|p| p.into_inner()).state;
-        if state_now.is_terminal() { return Ok(state_now); }
+        if state_now.is_terminal() {
+            return Ok(state_now);
+        }
     }
     if state_now == WorkloadState::Queued {
         // 스토리지의 종료 기록이 먼저다. 스케줄러가 방금 STARTING으로
@@ -3556,10 +3797,21 @@ mod placement_cpu_tests {
     #[test]
     fn launch_failure_storage_outage_does_not_invent_terminal_state() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
-        let policy = LaunchPolicy { reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(), cpu_slots: 1,
-            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let policy = LaunchPolicy {
+            reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(),
+            cpu_slots: 1,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
+        };
         let request: LaunchRequest = serde_json::from_value(serde_json::json!({
             "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
             "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
@@ -3567,7 +3819,10 @@ mod placement_cpu_tests {
         })).unwrap();
         let id = WorkloadId::generate();
         let session = SessionId::generate();
-        record_intent(&state, &request, &policy, &id, &session, false, false, false, None).unwrap();
+        record_intent(
+            &state, &request, &policy, &id, &session, false, false, false, None,
+        )
+        .unwrap();
         let entry = register_workload(&state, &request, policy, id.clone(), session, None, None);
         state.storage.mark_starting(&id).unwrap();
         entry.lock().unwrap().state = WorkloadState::Starting;
@@ -3575,14 +3830,31 @@ mod placement_cpu_tests {
         let db = rusqlite::Connection::open(dir.path().join("data/iyagi.db")).unwrap();
         db.execute_batch("CREATE TRIGGER reject_launch_failure BEFORE UPDATE OF state ON workloads WHEN NEW.state = 'FAILED' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
 
-        fail_workload(&state, &id, ErrorCode::SpawnFailed, "injected launch failure");
+        fail_workload(
+            &state,
+            &id,
+            ErrorCode::SpawnFailed,
+            "injected launch failure",
+        );
         assert!(!state.ledger.is_active(&id));
-        assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Starting);
+        assert_eq!(
+            state.storage.workload_record(&id).unwrap().unwrap().state,
+            WorkloadState::Starting
+        );
         assert_eq!(entry.lock().unwrap().state, WorkloadState::Starting);
         assert!(!state.finished_workloads.lock().unwrap().contains(&id));
-        db.execute_batch("DROP TRIGGER reject_launch_failure;").unwrap();
-        fail_workload(&state, &id, ErrorCode::SpawnFailed, "retry after storage recovery");
-        assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Failed);
+        db.execute_batch("DROP TRIGGER reject_launch_failure;")
+            .unwrap();
+        fail_workload(
+            &state,
+            &id,
+            ErrorCode::SpawnFailed,
+            "retry after storage recovery",
+        );
+        assert_eq!(
+            state.storage.workload_record(&id).unwrap().unwrap().state,
+            WorkloadState::Failed
+        );
         assert_eq!(entry.lock().unwrap().state, WorkloadState::Failed);
         assert!(state.finished_workloads.lock().unwrap().contains(&id));
     }
@@ -3590,12 +3862,24 @@ mod placement_cpu_tests {
     #[test]
     fn admitted_queued_workload_starting_write_failure_is_not_stranded() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
-        let policy = LaunchPolicy { reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(), cpu_slots: 1,
-            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let policy = LaunchPolicy {
+            reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(),
+            cpu_slots: 1,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
+        };
         let db = rusqlite::Connection::open(dir.path().join("data/iyagi.db")).unwrap();
-        for (reject_recovery, cancel_before_retry) in [(false, false), (true, false), (true, true)] {
+        for (reject_recovery, cancel_before_retry) in [(false, false), (true, false), (true, true)]
+        {
             let request: LaunchRequest = serde_json::from_value(serde_json::json!({
                 "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
                 "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
@@ -3603,14 +3887,44 @@ mod placement_cpu_tests {
             })).unwrap();
             let id = WorkloadId::generate();
             let session = SessionId::generate();
-            record_intent(&state, &request, &policy, &id, &session, false, false, false, None).unwrap();
-            let descriptor = WorkloadDescriptor { workload_id: id.clone(), session_id: session.clone(),
-                cwd: request.cwd.clone(), program: request.program.clone(), argv: vec![], env_overrides: BTreeMap::new(),
-                cols: 80, rows: 24, policy: policy.clone() };
-            let entry = register_workload(&state, &request, policy.clone(), id.clone(), session, Some(descriptor), None);
-            state.queue.enqueue(id.clone(), request.request_id.clone(), Priority(1)).unwrap();
+            record_intent(
+                &state, &request, &policy, &id, &session, false, false, false, None,
+            )
+            .unwrap();
+            let descriptor = WorkloadDescriptor {
+                workload_id: id.clone(),
+                session_id: session.clone(),
+                cwd: request.cwd.clone(),
+                program: request.program.clone(),
+                argv: vec![],
+                env_overrides: BTreeMap::new(),
+                cols: 80,
+                rows: 24,
+                policy: policy.clone(),
+            };
+            let entry = register_workload(
+                &state,
+                &request,
+                policy.clone(),
+                id.clone(),
+                session,
+                Some(descriptor),
+                None,
+            );
+            state
+                .queue
+                .enqueue(id.clone(), request.request_id.clone(), Priority(1))
+                .unwrap();
             state.ledger.reserve(id.clone(), 1024, 1).unwrap();
-            assert_eq!(state.queue.pick_next(|_| QueueReason::Admit).picked.unwrap().workload_id, id);
+            assert_eq!(
+                state
+                    .queue
+                    .pick_next(|_| QueueReason::Admit)
+                    .picked
+                    .unwrap()
+                    .workload_id,
+                id
+            );
             let sql = if reject_recovery {
                 "CREATE TRIGGER reject_starting_test BEFORE UPDATE OF state ON workloads WHEN NEW.state IN ('STARTING', 'INTERRUPTED') BEGIN SELECT RAISE(ABORT, 'injected state failure'); END;"
             } else {
@@ -3618,12 +3932,25 @@ mod placement_cpu_tests {
             };
             db.execute_batch(sql).unwrap();
             start_admitted(Arc::clone(&state), id.clone());
-            let expected = if reject_recovery { WorkloadState::Queued } else { WorkloadState::Interrupted };
-            assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, expected);
+            let expected = if reject_recovery {
+                WorkloadState::Queued
+            } else {
+                WorkloadState::Interrupted
+            };
+            assert_eq!(
+                state.storage.workload_record(&id).unwrap().unwrap().state,
+                expected
+            );
             assert_eq!(entry.lock().unwrap().state, expected);
             assert!(!state.ledger.is_active(&id));
-            assert!(!state.queue.snapshot().iter().any(|item| item.workload_id == id));
-            if !reject_recovery { assert!(entry.lock().unwrap().descriptor.is_none()); }
+            assert!(!state
+                .queue
+                .snapshot()
+                .iter()
+                .any(|item| item.workload_id == id));
+            if !reject_recovery {
+                assert!(entry.lock().unwrap().descriptor.is_none());
+            }
             if reject_recovery {
                 {
                     let mut guard = entry.lock().unwrap();
@@ -3631,13 +3958,20 @@ mod placement_cpu_tests {
                     guard.starting_recovery_at = Some(Instant::now());
                 }
                 crate::scheduler::tick(&state);
-                assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Queued);
+                assert_eq!(
+                    state.storage.workload_record(&id).unwrap().unwrap().state,
+                    WorkloadState::Queued
+                );
                 assert!(!state.ledger.is_active(&id));
             }
-            db.execute_batch("DROP TRIGGER reject_starting_test;").unwrap();
+            db.execute_batch("DROP TRIGGER reject_starting_test;")
+                .unwrap();
             if reject_recovery {
                 if cancel_before_retry {
-                    assert_eq!(cancel_queued_workload(Arc::clone(&state), &id).unwrap(), WorkloadState::Cancelled);
+                    assert_eq!(
+                        cancel_queued_workload(Arc::clone(&state), &id).unwrap(),
+                        WorkloadState::Cancelled
+                    );
                 }
                 {
                     let mut guard = entry.lock().unwrap();
@@ -3645,11 +3979,22 @@ mod placement_cpu_tests {
                     guard.starting_recovery_at = Some(Instant::now());
                 }
                 crate::scheduler::tick(&state);
-                let recovered = if cancel_before_retry { WorkloadState::Cancelled } else { WorkloadState::Interrupted };
-                assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, recovered);
+                let recovered = if cancel_before_retry {
+                    WorkloadState::Cancelled
+                } else {
+                    WorkloadState::Interrupted
+                };
+                assert_eq!(
+                    state.storage.workload_record(&id).unwrap().unwrap().state,
+                    recovered
+                );
                 assert_eq!(entry.lock().unwrap().state, recovered);
                 assert!(!state.ledger.is_active(&id));
-                assert!(!state.queue.snapshot().iter().any(|item| item.workload_id == id));
+                assert!(!state
+                    .queue
+                    .snapshot()
+                    .iter()
+                    .any(|item| item.workload_id == id));
             }
         }
     }
@@ -3657,10 +4002,21 @@ mod placement_cpu_tests {
     #[test]
     fn cancelled_before_starting_publish_keeps_stopping_when_recovery_write_fails() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
-        let policy = LaunchPolicy { reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(), cpu_slots: 1,
-            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let policy = LaunchPolicy {
+            reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(),
+            cpu_slots: 1,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
+        };
         let request: LaunchRequest = serde_json::from_value(serde_json::json!({
             "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
             "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
@@ -3668,36 +4024,66 @@ mod placement_cpu_tests {
         })).unwrap();
         let id = WorkloadId::generate();
         let session = SessionId::generate();
-        record_intent(&state, &request, &policy, &id, &session, false, false, false, None).unwrap();
+        record_intent(
+            &state, &request, &policy, &id, &session, false, false, false, None,
+        )
+        .unwrap();
         let entry = register_workload(&state, &request, policy, id.clone(), session, None, None);
         state.ledger.reserve(id.clone(), 1024, 1).unwrap();
         let db = rusqlite::Connection::open(dir.path().join("data/iyagi.db")).unwrap();
         db.execute_batch("CREATE TRIGGER reject_cancel_recovery BEFORE UPDATE OF state ON workloads WHEN NEW.state = 'INTERRUPTED' BEGIN SELECT RAISE(ABORT, 'injected recovery failure'); END;").unwrap();
-        let error = start_managed_admitted_with_hooks(&state, &id, || {
-            assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Starting);
-            assert_eq!(entry.lock().unwrap().state, WorkloadState::Queued);
-            assert_eq!(cancel_workload(Arc::clone(&state), &id).unwrap(), WorkloadState::Stopping);
-            assert_eq!(entry.lock().unwrap().state, WorkloadState::Stopping);
-        }, || {}).unwrap_err();
+        let error = start_managed_admitted_with_hooks(
+            &state,
+            &id,
+            || {
+                assert_eq!(
+                    state.storage.workload_record(&id).unwrap().unwrap().state,
+                    WorkloadState::Starting
+                );
+                assert_eq!(entry.lock().unwrap().state, WorkloadState::Queued);
+                assert_eq!(
+                    cancel_workload(Arc::clone(&state), &id).unwrap(),
+                    WorkloadState::Stopping
+                );
+                assert_eq!(entry.lock().unwrap().state, WorkloadState::Stopping);
+            },
+            || {},
+        )
+        .unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         let stored = state.storage.workload_record(&id).unwrap().unwrap();
         assert_eq!(stored.state, WorkloadState::Stopping);
         assert!(stored.cancel_requested);
         assert_eq!(entry.lock().unwrap().state, WorkloadState::Stopping);
         assert!(!state.ledger.is_active(&id));
-        db.execute_batch("DROP TRIGGER reject_cancel_recovery;").unwrap();
+        db.execute_batch("DROP TRIGGER reject_cancel_recovery;")
+            .unwrap();
         fail_unstarted_managed(&state, &id, "retry after storage recovery");
-        assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Interrupted);
+        assert_eq!(
+            state.storage.workload_record(&id).unwrap().unwrap().state,
+            WorkloadState::Interrupted
+        );
         assert_eq!(entry.lock().unwrap().state, WorkloadState::Interrupted);
     }
 
     #[test]
     fn missing_descriptor_cancelled_after_starting_recovers_without_reservation() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
-        let policy = LaunchPolicy { reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(), cpu_slots: 1,
-            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let policy = LaunchPolicy {
+            reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(),
+            cpu_slots: 1,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
+        };
         let db = rusqlite::Connection::open(dir.path().join("data/iyagi.db")).unwrap();
         for fail_interrupted_write in [false, true] {
             let request: LaunchRequest = serde_json::from_value(serde_json::json!({
@@ -3707,32 +4093,64 @@ mod placement_cpu_tests {
             })).unwrap();
             let id = WorkloadId::generate();
             let session = SessionId::generate();
-            record_intent(&state, &request, &policy, &id, &session, false, false, false, None).unwrap();
-            let entry = register_workload(&state, &request, policy.clone(), id.clone(), session, None, None);
+            record_intent(
+                &state, &request, &policy, &id, &session, false, false, false, None,
+            )
+            .unwrap();
+            let entry = register_workload(
+                &state,
+                &request,
+                policy.clone(),
+                id.clone(),
+                session,
+                None,
+                None,
+            );
             state.ledger.reserve(id.clone(), 1024, 1).unwrap();
             if fail_interrupted_write {
                 db.execute_batch("CREATE TRIGGER reject_unstarted_interrupted BEFORE UPDATE OF state ON workloads WHEN NEW.state = 'INTERRUPTED' BEGIN SELECT RAISE(ABORT, 'injected interruption failure'); END;").unwrap();
             }
             let error = start_managed_admitted_after_starting(&state, &id, || {
-                assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Starting);
-                assert_eq!(cancel_workload(Arc::clone(&state), &id).unwrap(), WorkloadState::Stopping);
-                assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Stopping);
-            }).unwrap_err();
+                assert_eq!(
+                    state.storage.workload_record(&id).unwrap().unwrap().state,
+                    WorkloadState::Starting
+                );
+                assert_eq!(
+                    cancel_workload(Arc::clone(&state), &id).unwrap(),
+                    WorkloadState::Stopping
+                );
+                assert_eq!(
+                    state.storage.workload_record(&id).unwrap().unwrap().state,
+                    WorkloadState::Stopping
+                );
+            })
+            .unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidArgument);
-            let expected = if fail_interrupted_write { WorkloadState::Stopping } else { WorkloadState::Interrupted };
+            let expected = if fail_interrupted_write {
+                WorkloadState::Stopping
+            } else {
+                WorkloadState::Interrupted
+            };
             let stored = state.storage.workload_record(&id).unwrap().unwrap();
             assert_eq!(stored.state, expected);
             assert!(stored.cancel_requested);
             assert_eq!(entry.lock().unwrap().state, expected);
             assert!(!state.ledger.is_active(&id));
             if fail_interrupted_write {
-                db.execute_batch("DROP TRIGGER reject_unstarted_interrupted;").unwrap();
+                db.execute_batch("DROP TRIGGER reject_unstarted_interrupted;")
+                    .unwrap();
                 fail_unstarted_managed(&state, &id, "retry after storage recovery");
-                assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Interrupted);
+                assert_eq!(
+                    state.storage.workload_record(&id).unwrap().unwrap().state,
+                    WorkloadState::Interrupted
+                );
                 assert_eq!(entry.lock().unwrap().state, WorkloadState::Interrupted);
             }
             fail_unstarted_managed(&state, &id, "duplicate cleanup");
-            assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Interrupted);
+            assert_eq!(
+                state.storage.workload_record(&id).unwrap().unwrap().state,
+                WorkloadState::Interrupted
+            );
             assert_eq!(entry.lock().unwrap().state, WorkloadState::Interrupted);
         }
     }
@@ -3740,12 +4158,25 @@ mod placement_cpu_tests {
     #[test]
     fn managed_start_missing_entry_or_descriptor_releases_reservation_and_records_failure() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
-        let policy = LaunchPolicy { reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(), cpu_slots: 1,
-            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let policy = LaunchPolicy {
+            reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(),
+            cpu_slots: 1,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
+        };
         let db = rusqlite::Connection::open(dir.path().join("data/iyagi.db")).unwrap();
-        for (missing_entry, fail_terminal_write) in [(true, false), (false, false), (true, true), (false, true)] {
+        for (missing_entry, fail_terminal_write) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
             let request: LaunchRequest = serde_json::from_value(serde_json::json!({
                 "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
                 "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
@@ -3753,21 +4184,49 @@ mod placement_cpu_tests {
             })).unwrap();
             let id = WorkloadId::generate();
             let session = SessionId::generate();
-            record_intent(&state, &request, &policy, &id, &session, false, false, false, None).unwrap();
-            let entry = if missing_entry { None } else {
-                Some(register_workload(&state, &request, policy.clone(), id.clone(), session, None, None))
+            record_intent(
+                &state, &request, &policy, &id, &session, false, false, false, None,
+            )
+            .unwrap();
+            let entry = if missing_entry {
+                None
+            } else {
+                Some(register_workload(
+                    &state,
+                    &request,
+                    policy.clone(),
+                    id.clone(),
+                    session,
+                    None,
+                    None,
+                ))
             };
             state.ledger.reserve(id.clone(), 1024, 1).unwrap();
             if fail_terminal_write {
                 db.execute_batch("CREATE TRIGGER reject_missing_descriptor_failure BEFORE UPDATE OF state ON workloads WHEN NEW.state = 'FAILED' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
             }
-            assert_eq!(start_managed_admitted(&state, &id).unwrap_err().code, ErrorCode::InvalidArgument);
-            assert!(!state.ledger.is_active(&id), "missing_entry={missing_entry}, failed_write={fail_terminal_write}");
-            let expected = if fail_terminal_write { WorkloadState::Starting } else { WorkloadState::Failed };
+            assert_eq!(
+                start_managed_admitted(&state, &id).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+            assert!(
+                !state.ledger.is_active(&id),
+                "missing_entry={missing_entry}, failed_write={fail_terminal_write}"
+            );
+            let expected = if fail_terminal_write {
+                WorkloadState::Starting
+            } else {
+                WorkloadState::Failed
+            };
             let stored = state.storage.workload_record(&id).unwrap().unwrap();
             assert_eq!(stored.state, expected);
-            if let Some(entry) = entry { assert_eq!(entry.lock().unwrap().state, expected); }
-            if fail_terminal_write { db.execute_batch("DROP TRIGGER reject_missing_descriptor_failure;").unwrap(); }
+            if let Some(entry) = entry {
+                assert_eq!(entry.lock().unwrap().state, expected);
+            }
+            if fail_terminal_write {
+                db.execute_batch("DROP TRIGGER reject_missing_descriptor_failure;")
+                    .unwrap();
+            }
         }
     }
 
@@ -3778,11 +4237,17 @@ mod placement_cpu_tests {
         use term_contracts::U64String;
 
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
         let mut sample = state.host.lock().unwrap().0.clone().unwrap();
         sample.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
-        sample.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+        sample.physical_available_bytes =
+            Metric::measured("test", U64String::new(12 << 30).unwrap());
         sample.cpu_cores_used = Metric::measured("test", 0.0);
         sample.logical_cpu_count = 8;
         sample.cpu_pressure = PressureLevel::Normal;
@@ -3795,10 +4260,16 @@ mod placement_cpu_tests {
         let at = state.now_ms();
         *state.host.lock().unwrap() = (Some(sample), at);
         let initial = term_core::AdmissionHost {
-            total_bytes: 16 << 30, available_bytes: Some(12 << 30), sample_age_ms: 0,
-            reconciliation_required: false, pressure: PressureLevel::Normal,
+            total_bytes: 16 << 30,
+            available_bytes: Some(12 << 30),
+            sample_age_ms: 0,
+            reconciliation_required: false,
+            pressure: PressureLevel::Normal,
         };
-        let request = AdmissionRequest { reservation_bytes: 1 << 20, cpu_slots: 1 };
+        let request = AdmissionRequest {
+            reservation_bytes: 1 << 20,
+            cpu_slots: 1,
+        };
         let id = WorkloadId::generate();
         let pressure = state.pressure_level.lock().unwrap();
         let now = Arc::new(AtomicU64::new(at));
@@ -3810,23 +4281,40 @@ mod placement_cpu_tests {
         let worker = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
             reserve_combined_from_snapshot(
-                &worker_state, &initial, &worker_id, request, 1 << 30,
+                &worker_state,
+                &initial,
+                &worker_id,
+                request,
+                1 << 30,
                 Some(|| Some(vec!["mock-gpu".to_string()])),
-                || fresh_combined_placement_with_clock(&worker_state, 1, || {
-                    clock_tx.send(()).unwrap();
-                    worker_now.load(AtomicOrdering::SeqCst)
-                }),
+                || {
+                    fresh_combined_placement_with_clock(&worker_state, 1, || {
+                        clock_tx.send(()).unwrap();
+                        worker_now.load(AtomicOrdering::SeqCst)
+                    })
+                },
             )
         });
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let called_while_blocked = clock_rx.recv_timeout(Duration::from_millis(100)).is_ok();
-        now.store(at + state.ledger.config().telemetry_stale_ms + 1, AtomicOrdering::SeqCst);
+        now.store(
+            at + state.ledger.config().telemetry_stale_ms + 1,
+            AtomicOrdering::SeqCst,
+        );
         drop(pressure);
         let result = worker.join().unwrap();
-        assert!(!called_while_blocked, "sample age must be measured after waiting for pressure");
-        assert!(matches!(result, Err(term_core::reservation::DiskPlacementError::Admission(
-            CoreError::AdmissionDenied { reason: QueueReason::WaitTelemetry }
-        ))));
+        assert!(
+            !called_while_blocked,
+            "sample age must be measured after waiting for pressure"
+        );
+        assert!(matches!(
+            result,
+            Err(term_core::reservation::DiskPlacementError::Admission(
+                CoreError::AdmissionDenied {
+                    reason: QueueReason::WaitTelemetry
+                }
+            ))
+        ));
         assert!(!state.ledger.is_active(&id));
         assert_eq!(state.ledger.active_count(), 0);
     }
@@ -4057,20 +4545,41 @@ mod placement_cpu_tests {
         use term_contracts::metrics::MetricQuality;
         use term_contracts::U64String;
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
         let mut sample = state.host.lock().unwrap().0.clone().unwrap();
         sample.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
         sample.physical_total_bytes.quality = MetricQuality::Unavailable;
-        sample.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+        sample.physical_available_bytes =
+            Metric::measured("test", U64String::new(12 << 30).unwrap());
         *state.host.lock().unwrap() = (Some(sample), state.now_ms());
         *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
         let id = WorkloadId::generate();
-        let request = AdmissionRequest { reservation_bytes: 1 << 20, cpu_slots: 1 };
-        assert!(matches!(admit_direct_managed(&state, &id, request),
-            Err(CoreError::AdmissionDenied { reason: QueueReason::WaitTelemetry })));
+        let request = AdmissionRequest {
+            reservation_bytes: 1 << 20,
+            cpu_slots: 1,
+        };
+        assert!(matches!(
+            admit_direct_managed(&state, &id, request),
+            Err(CoreError::AdmissionDenied {
+                reason: QueueReason::WaitTelemetry
+            })
+        ));
         assert!(!state.ledger.is_active(&id));
-        state.host.lock().unwrap().0.as_mut().unwrap().physical_total_bytes.quality = MetricQuality::Estimated;
+        state
+            .host
+            .lock()
+            .unwrap()
+            .0
+            .as_mut()
+            .unwrap()
+            .physical_total_bytes
+            .quality = MetricQuality::Estimated;
         assert!(admit_direct_managed(&state, &id, request).is_ok());
         assert!(state.ledger.release(&id));
     }
@@ -4081,33 +4590,55 @@ mod placement_cpu_tests {
         use term_contracts::U64String;
 
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
         let mut sample = state.host.lock().unwrap().0.clone().unwrap();
         sample.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
-        sample.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+        sample.physical_available_bytes =
+            Metric::measured("test", U64String::new(12 << 30).unwrap());
         *state.host.lock().unwrap() = (Some(sample), state.now_ms());
         *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
-        let admission = AdmissionRequest { reservation_bytes: 1 << 20, cpu_slots: 1 };
+        let admission = AdmissionRequest {
+            reservation_bytes: 1 << 20,
+            cpu_slots: 1,
+        };
         let (locked_tx, locked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let blocker_state = Arc::clone(&state);
-        let blocker = std::thread::spawn(move || blocker_state.ledger.try_admit_and_reserve_revalidated(
-            WorkloadId::generate(), AdmissionRequest { reservation_bytes: 0, cpu_slots: 0 }, || {
-                locked_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                None
-            },
-        ));
+        let blocker = std::thread::spawn(move || {
+            blocker_state.ledger.try_admit_and_reserve_revalidated(
+                WorkloadId::generate(),
+                AdmissionRequest {
+                    reservation_bytes: 0,
+                    cpu_slots: 0,
+                },
+                || {
+                    locked_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    None
+                },
+            )
+        });
         locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let id = WorkloadId::generate();
         let worker_id = id.clone();
         let worker_state = Arc::clone(&state);
-        let worker = std::thread::spawn(move || admit_direct_managed(&worker_state, &worker_id, admission));
+        let worker =
+            std::thread::spawn(move || admit_direct_managed(&worker_state, &worker_id, admission));
         *state.pressure_level.lock().unwrap() = PressureLevel::Critical;
         release_tx.send(()).unwrap();
         blocker.join().unwrap().unwrap_err();
-        assert!(matches!(worker.join().unwrap(), Err(CoreError::AdmissionDenied { reason: QueueReason::WaitHostPressure })));
+        assert!(matches!(
+            worker.join().unwrap(),
+            Err(CoreError::AdmissionDenied {
+                reason: QueueReason::WaitHostPressure
+            })
+        ));
         assert!(!state.ledger.is_active(&id));
 
         let request: LaunchRequest = serde_json::from_value(serde_json::json!({
@@ -4116,33 +4647,56 @@ mod placement_cpu_tests {
             "cols": 80, "rows": 24, "priority": 1, "policy": { "reservation_bytes": "1048576", "cpu_slots": 1,
                 "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
         })).unwrap();
-        let queued = launch_managed(&state, &request, std::path::PathBuf::from("/tmp"), None).unwrap();
+        let queued =
+            launch_managed(&state, &request, std::path::PathBuf::from("/tmp"), None).unwrap();
         assert_eq!(queued.state, WorkloadState::Queued);
-        assert!(state.queue.snapshot().iter().any(|entry| entry.workload_id == queued.workload_id));
+        assert!(state
+            .queue
+            .snapshot()
+            .iter()
+            .any(|entry| entry.workload_id == queued.workload_id));
         assert!(!state.ledger.is_active(&queued.workload_id));
-        assert!(matches!(admit_direct_managed(&state, &id, admission),
-            Err(CoreError::AdmissionDenied { reason: QueueReason::WaitConcurrency })));
+        assert!(matches!(
+            admit_direct_managed(&state, &id, admission),
+            Err(CoreError::AdmissionDenied {
+                reason: QueueReason::WaitConcurrency
+            })
+        ));
         assert!(!state.ledger.is_active(&id));
         cancel_queued_workload(Arc::clone(&state), &queued.workload_id).unwrap();
         *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
         {
             let mut host = state.host.lock().unwrap();
-            host.0.as_mut().unwrap().physical_available_bytes = Metric::measured("test", U64String::new(1 << 30).unwrap());
+            host.0.as_mut().unwrap().physical_available_bytes =
+                Metric::measured("test", U64String::new(1 << 30).unwrap());
             host.1 = state.now_ms();
         }
-        assert!(matches!(admit_direct_managed(&state, &id, admission),
-            Err(CoreError::AdmissionDenied { reason: QueueReason::WaitMemoryHeadroom })));
+        assert!(matches!(
+            admit_direct_managed(&state, &id, admission),
+            Err(CoreError::AdmissionDenied {
+                reason: QueueReason::WaitMemoryHeadroom
+            })
+        ));
         assert!(!state.ledger.is_active(&id));
         {
             let mut host = state.host.lock().unwrap();
-            host.0.as_mut().unwrap().physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+            host.0.as_mut().unwrap().physical_available_bytes =
+                Metric::measured("test", U64String::new(12 << 30).unwrap());
             host.1 = state.now_ms();
         }
-        state.reconciliation_required.store(true, std::sync::atomic::Ordering::Release);
-        assert!(matches!(admit_direct_managed(&state, &id, admission),
-            Err(CoreError::AdmissionDenied { reason: QueueReason::WaitTelemetry })));
+        state
+            .reconciliation_required
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            admit_direct_managed(&state, &id, admission),
+            Err(CoreError::AdmissionDenied {
+                reason: QueueReason::WaitTelemetry
+            })
+        ));
         assert!(!state.ledger.is_active(&id));
-        state.reconciliation_required.store(false, std::sync::atomic::Ordering::Release);
+        state
+            .reconciliation_required
+            .store(false, std::sync::atomic::Ordering::Release);
         assert!(admit_direct_managed(&state, &id, admission).is_ok());
         assert!(state.ledger.release(&id));
     }
@@ -4150,10 +4704,21 @@ mod placement_cpu_tests {
     #[test]
     fn queued_cancel_storage_failure_preserves_queue_and_reservation_for_retry() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
-        let policy = LaunchPolicy { reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(), cpu_slots: 1,
-            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let policy = LaunchPolicy {
+            reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(),
+            cpu_slots: 1,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
+        };
         let request: LaunchRequest = serde_json::from_value(serde_json::json!({
             "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
             "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
@@ -4161,9 +4726,15 @@ mod placement_cpu_tests {
         })).unwrap();
         let id = WorkloadId::generate();
         let session = SessionId::generate();
-        record_intent(&state, &request, &policy, &id, &session, false, false, false, None).unwrap();
+        record_intent(
+            &state, &request, &policy, &id, &session, false, false, false, None,
+        )
+        .unwrap();
         let entry = register_workload(&state, &request, policy, id.clone(), session, None, None);
-        state.queue.enqueue(id.clone(), request.request_id.clone(), Priority(1)).unwrap();
+        state
+            .queue
+            .enqueue(id.clone(), request.request_id.clone(), Priority(1))
+            .unwrap();
         state.ledger.reserve(id.clone(), 1024, 1).unwrap();
         let db = rusqlite::Connection::open(dir.path().join("data/iyagi.db")).unwrap();
         db.execute_batch("CREATE TRIGGER reject_cancel BEFORE UPDATE OF state ON workloads WHEN NEW.state = 'CANCELLED' BEGIN SELECT RAISE(ABORT, 'injected cancel failure'); END;").unwrap();
@@ -4174,24 +4745,53 @@ mod placement_cpu_tests {
         assert!(!stored.cancel_requested);
         assert_eq!(entry.lock().unwrap().state, WorkloadState::Queued);
         assert!(!entry.lock().unwrap().cancel_requested);
-        assert!(state.queue.snapshot().iter().any(|item| item.workload_id == id));
+        assert!(state
+            .queue
+            .snapshot()
+            .iter()
+            .any(|item| item.workload_id == id));
         assert!(state.ledger.is_active(&id));
 
         db.execute_batch("DROP TRIGGER reject_cancel;").unwrap();
-        assert_eq!(cancel_workload(Arc::clone(&state), &id).unwrap(), WorkloadState::Cancelled);
-        assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Cancelled);
-        assert!(!state.queue.snapshot().iter().any(|item| item.workload_id == id));
+        assert_eq!(
+            cancel_workload(Arc::clone(&state), &id).unwrap(),
+            WorkloadState::Cancelled
+        );
+        assert_eq!(
+            state.storage.workload_record(&id).unwrap().unwrap().state,
+            WorkloadState::Cancelled
+        );
+        assert!(!state
+            .queue
+            .snapshot()
+            .iter()
+            .any(|item| item.workload_id == id));
         assert!(!state.ledger.is_active(&id));
     }
 
     #[test]
     fn queued_cancel_is_atomic_against_start_and_preserves_reservations_on_failure() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
-        let policy = LaunchPolicy { reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(), cpu_slots: 1,
-            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
-        for durable in [WorkloadState::Queued, WorkloadState::Starting, WorkloadState::Draining] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let policy = LaunchPolicy {
+            reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(),
+            cpu_slots: 1,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
+        };
+        for durable in [
+            WorkloadState::Queued,
+            WorkloadState::Starting,
+            WorkloadState::Draining,
+        ] {
             let request: LaunchRequest = serde_json::from_value(serde_json::json!({
                 "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
                 "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
@@ -4199,34 +4799,80 @@ mod placement_cpu_tests {
             })).unwrap();
             let id = WorkloadId::generate();
             let session = SessionId::generate();
-            record_intent(&state, &request, &policy, &id, &session, false, false, false, None).unwrap();
-            let entry = register_workload(&state, &request, policy.clone(), id.clone(), session, None, None);
-            state.queue.enqueue(id.clone(), request.request_id.clone(), Priority(1)).unwrap();
+            record_intent(
+                &state, &request, &policy, &id, &session, false, false, false, None,
+            )
+            .unwrap();
+            let entry = register_workload(
+                &state,
+                &request,
+                policy.clone(),
+                id.clone(),
+                session,
+                None,
+                None,
+            );
+            state
+                .queue
+                .enqueue(id.clone(), request.request_id.clone(), Priority(1))
+                .unwrap();
             state.ledger.reserve(id.clone(), 1024, 1).unwrap();
             // Simulate the window after the writer advanced but before the
             // scheduler published the new state to the in-memory registry.
-            if durable != WorkloadState::Queued { state.storage.mark_starting(&id).unwrap(); }
+            if durable != WorkloadState::Queued {
+                state.storage.mark_starting(&id).unwrap();
+            }
             if durable == WorkloadState::Draining {
                 state.storage.mark_running(&id).unwrap();
-                state.storage.transition_to(&id, WorkloadState::Draining).unwrap();
+                state
+                    .storage
+                    .transition_to(&id, WorkloadState::Draining)
+                    .unwrap();
             }
-            let request = term_contracts::rpc::RpcRequest::new("cancel", term_contracts::rpc::methods::WORKLOAD_CANCEL_QUEUED, serde_json::json!({ "workload_id": id }));
+            let request = term_contracts::rpc::RpcRequest::new(
+                "cancel",
+                term_contracts::rpc::methods::WORKLOAD_CANCEL_QUEUED,
+                serde_json::json!({ "workload_id": id }),
+            );
             let response = runtime.block_on(crate::dispatch::route(
-                Arc::clone(&state), &term_contracts::ids::ConnectionId::generate(),
-                crate::state::ConnRole::Control, None, &request, &mut 0,
+                Arc::clone(&state),
+                &term_contracts::ids::ConnectionId::generate(),
+                crate::state::ConnRole::Control,
+                None,
+                &request,
+                &mut 0,
             ));
-            let crate::dispatch::Outcome::Reply(response) = response else { panic!("expected cancellation response") };
+            let crate::dispatch::Outcome::Reply(response) = response else {
+                panic!("expected cancellation response")
+            };
             if durable == WorkloadState::Queued {
                 assert_eq!(response["result"]["state"], "CANCELLED");
-                assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Cancelled);
+                assert_eq!(
+                    state.storage.workload_record(&id).unwrap().unwrap().state,
+                    WorkloadState::Cancelled
+                );
                 assert!(!state.ledger.is_active(&id));
-                assert!(!state.queue.snapshot().iter().any(|item| item.workload_id == id));
-                assert_eq!(cancel_queued_workload(Arc::clone(&state), &id).unwrap(), WorkloadState::Cancelled);
+                assert!(!state
+                    .queue
+                    .snapshot()
+                    .iter()
+                    .any(|item| item.workload_id == id));
+                assert_eq!(
+                    cancel_queued_workload(Arc::clone(&state), &id).unwrap(),
+                    WorkloadState::Cancelled
+                );
             } else {
                 assert_eq!(response["error"]["code"], "INVALID_STATE");
-                assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, durable);
+                assert_eq!(
+                    state.storage.workload_record(&id).unwrap().unwrap().state,
+                    durable
+                );
                 assert!(state.ledger.is_active(&id));
-                assert!(state.queue.snapshot().iter().any(|item| item.workload_id == id));
+                assert!(state
+                    .queue
+                    .snapshot()
+                    .iter()
+                    .any(|item| item.workload_id == id));
                 assert!(!entry.lock().unwrap().cancel_requested);
                 state.queue.cancel(&id);
                 state.ledger.release(&id);
@@ -4262,7 +4908,10 @@ mod placement_cpu_tests {
         use term_contracts::ids::U64String;
         use term_contracts::metrics::DiskSample;
 
-        struct ChangingGpu { state: std::sync::Weak<DaemonState>, resource: &'static str }
+        struct ChangingGpu {
+            state: std::sync::Weak<DaemonState>,
+            resource: &'static str,
+        }
         impl crate::state::GpuInventory for ChangingGpu {
             fn devices(&self) -> Option<Vec<String>> {
                 let state = self.state.upgrade().unwrap();
@@ -4271,22 +4920,35 @@ mod placement_cpu_tests {
                 match self.resource {
                     "cpu" => sample.cpu_cores_used = Metric::unavailable("test", "lost"),
                     "cpu_full" => sample.cpu_cores_used = Metric::measured("test", 8.0),
-                    "memory" => sample.physical_available_bytes = Metric::unavailable("test", "lost"),
-                    "memory_full" => sample.physical_available_bytes = Metric::measured("test", U64String::new(1 << 20).unwrap()),
+                    "memory" => {
+                        sample.physical_available_bytes = Metric::unavailable("test", "lost")
+                    }
+                    "memory_full" => {
+                        sample.physical_available_bytes =
+                            Metric::measured("test", U64String::new(1 << 20).unwrap())
+                    }
                     "disk" => sample.disks[0].free_bytes = Metric::unavailable("test", "lost"),
                     "age" => host.1 = state.now_ms().saturating_add(1_000),
                     _ => unreachable!(),
                 }
                 Some(vec!["mock-gpu".into()])
             }
-            fn cuda_visible_device(&self, id: &str) -> Option<String> { Some(id.into()) }
+            fn cuda_visible_device(&self, id: &str) -> Option<String> {
+                Some(id.into())
+            }
         }
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
         let mut healthy = state.host.lock().unwrap().0.clone().unwrap();
         healthy.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
-        healthy.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+        healthy.physical_available_bytes =
+            Metric::measured("test", U64String::new(12 << 30).unwrap());
         healthy.cpu_cores_used = Metric::measured("test", 0.0);
         healthy.logical_cpu_count = 8;
         healthy.cpu_pressure = PressureLevel::Normal;
@@ -4297,35 +4959,55 @@ mod placement_cpu_tests {
             free_bytes: Metric::measured("test", U64String::new(10 << 30).unwrap()),
         }];
         *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
-        let policy = LaunchPolicy { reservation_bytes: U64String::new(1 << 20).unwrap(), cpu_slots: 1,
-            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let policy = LaunchPolicy {
+            reservation_bytes: U64String::new(1 << 20).unwrap(),
+            cpu_slots: 1,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
+        };
         for resource in ["cpu", "cpu_full", "memory", "memory_full", "disk", "age"] {
             for disk in [false, true] {
                 *state.host.lock().unwrap() = (Some(healthy.clone()), state.now_ms());
-                *state.gpu_inventory.lock().unwrap() = Some(Arc::new(ChangingGpu { state: Arc::downgrade(&state), resource }));
+                *state.gpu_inventory.lock().unwrap() = Some(Arc::new(ChangingGpu {
+                    state: Arc::downgrade(&state),
+                    resource,
+                }));
                 let id = WorkloadId::generate();
                 let result = if disk {
-                    reserve_resources_shell_placement(&state, &policy, &id, 1 << 30, true).map(|_| ())
+                    reserve_resources_shell_placement(&state, &policy, &id, 1 << 30, true)
+                        .map(|_| ())
                 } else {
                     reserve_gpu_shell_placement(&state, &policy, &id).map(|_| ())
                 };
                 let active = state.ledger.is_active(&id);
                 state.ledger.release(&id);
-                assert_eq!(result.unwrap_err().code, ErrorCode::Busy, "{resource}, disk={disk}");
+                assert_eq!(
+                    result.unwrap_err().code,
+                    ErrorCode::Busy,
+                    "{resource}, disk={disk}"
+                );
                 assert!(!active, "{resource}, disk={disk}: no partial reservation");
             }
         }
         struct StableGpu;
         impl crate::state::GpuInventory for StableGpu {
-            fn devices(&self) -> Option<Vec<String>> { Some(vec!["mock-gpu".into()]) }
-            fn cuda_visible_device(&self, id: &str) -> Option<String> { Some(id.into()) }
+            fn devices(&self) -> Option<Vec<String>> {
+                Some(vec!["mock-gpu".into()])
+            }
+            fn cuda_visible_device(&self, id: &str) -> Option<String> {
+                Some(id.into())
+            }
         }
         for disk in [false, true] {
             *state.host.lock().unwrap() = (Some(healthy.clone()), state.now_ms());
             *state.gpu_inventory.lock().unwrap() = Some(Arc::new(StableGpu));
             let id = WorkloadId::generate();
             let device = if disk {
-                reserve_resources_shell_placement(&state, &policy, &id, 1 << 30, true).unwrap().unwrap()
+                reserve_resources_shell_placement(&state, &policy, &id, 1 << 30, true)
+                    .unwrap()
+                    .unwrap()
             } else {
                 reserve_gpu_shell_placement(&state, &policy, &id).unwrap()
             };
@@ -4341,10 +5023,21 @@ mod placement_cpu_tests {
         use term_core::admission::AdmissionHost;
 
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
-        let old = LaunchPolicy { reservation_bytes: U64String::new(1 << 30).unwrap(), cpu_slots: 1,
-            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let old = LaunchPolicy {
+            reservation_bytes: U64String::new(1 << 30).unwrap(),
+            cpu_slots: 1,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
+        };
         let mut changed = old.clone();
         changed.reservation_bytes = U64String::new(3 << 30).unwrap();
         let request: LaunchRequest = serde_json::from_value(serde_json::json!({
@@ -4354,30 +5047,68 @@ mod placement_cpu_tests {
         })).unwrap();
         let id = WorkloadId::generate();
         let session_id = SessionId::generate();
-        let descriptor = WorkloadDescriptor { workload_id: id.clone(), session_id: session_id.clone(),
-            cwd: request.cwd.clone(), program: request.program.clone(), argv: vec![], env_overrides: BTreeMap::new(),
-            cols: 80, rows: 24, policy: old.clone() };
-        let entry = register_workload(&state, &request, old.clone(), id.clone(), session_id, Some(descriptor), None);
-        state.queue.enqueue(id.clone(), request.request_id.clone(), Priority(1)).unwrap();
-        crate::dispatch::apply_queued_policy(&state, &id, &entry, changed.clone(), changed.clone()).unwrap();
-        assert_eq!(entry.lock().unwrap().descriptor.as_ref().unwrap().policy, changed);
-        crate::dispatch::apply_queued_policy(&state, &id, &entry, old.clone(), old.clone()).unwrap();
+        let descriptor = WorkloadDescriptor {
+            workload_id: id.clone(),
+            session_id: session_id.clone(),
+            cwd: request.cwd.clone(),
+            program: request.program.clone(),
+            argv: vec![],
+            env_overrides: BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+            policy: old.clone(),
+        };
+        let entry = register_workload(
+            &state,
+            &request,
+            old.clone(),
+            id.clone(),
+            session_id,
+            Some(descriptor),
+            None,
+        );
+        state
+            .queue
+            .enqueue(id.clone(), request.request_id.clone(), Priority(1))
+            .unwrap();
+        crate::dispatch::apply_queued_policy(&state, &id, &entry, changed.clone(), changed.clone())
+            .unwrap();
+        assert_eq!(
+            entry.lock().unwrap().descriptor.as_ref().unwrap().policy,
+            changed
+        );
+        crate::dispatch::apply_queued_policy(&state, &id, &entry, old.clone(), old.clone())
+            .unwrap();
 
         let (reserved_tx, reserved_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let scheduler_state = Arc::clone(&state);
         let scheduler_entry = Arc::clone(&entry);
-        let scheduler = std::thread::spawn(move || scheduler_state.queue.pick_next(|candidate| {
-            let policy = scheduler_entry.lock().unwrap().requested_policy.clone();
-            scheduler_state.ledger.try_admit_and_reserve(
-                &AdmissionHost { total_bytes: 16 << 30, available_bytes: Some(12 << 30),
-                    sample_age_ms: 0, reconciliation_required: false, pressure: PressureLevel::Normal },
-                candidate.workload_id.clone(), AdmissionRequest { reservation_bytes: policy.reservation_bytes.get(), cpu_slots: policy.cpu_slots },
-            ).unwrap();
-            reserved_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            QueueReason::Admit
-        }));
+        let scheduler = std::thread::spawn(move || {
+            scheduler_state.queue.pick_next(|candidate| {
+                let policy = scheduler_entry.lock().unwrap().requested_policy.clone();
+                scheduler_state
+                    .ledger
+                    .try_admit_and_reserve(
+                        &AdmissionHost {
+                            total_bytes: 16 << 30,
+                            available_bytes: Some(12 << 30),
+                            sample_age_ms: 0,
+                            reconciliation_required: false,
+                            pressure: PressureLevel::Normal,
+                        },
+                        candidate.workload_id.clone(),
+                        AdmissionRequest {
+                            reservation_bytes: policy.reservation_bytes.get(),
+                            cpu_slots: policy.cpu_slots,
+                        },
+                    )
+                    .unwrap();
+                reserved_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                QueueReason::Admit
+            })
+        });
         reserved_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
@@ -4386,23 +5117,53 @@ mod placement_cpu_tests {
         let update_id = id.clone();
         let updater = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
-            let result = crate::dispatch::apply_queued_policy(&update_state, &update_id, &update_entry, changed.clone(), changed);
+            let result = crate::dispatch::apply_queued_policy(
+                &update_state,
+                &update_id,
+                &update_entry,
+                changed.clone(),
+                changed,
+            );
             done_tx.send(result.is_ok()).unwrap();
         });
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let early = done_rx.recv_timeout(Duration::from_millis(150));
         release_tx.send(()).unwrap();
         assert_eq!(scheduler.join().unwrap().picked.unwrap().workload_id, id);
-        let accepted = match early { Ok(value) => value, Err(mpsc::RecvTimeoutError::Timeout) => done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Err(error) => panic!("update failed: {error}") };
+        let accepted = match early {
+            Ok(value) => value,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                done_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            }
+            Err(error) => panic!("update failed: {error}"),
+        };
         updater.join().unwrap();
-        assert!(!accepted, "a selected workload must reject a late queued-only policy update");
+        assert!(
+            !accepted,
+            "a selected workload must reject a late queued-only policy update"
+        );
         let guard = entry.lock().unwrap();
         assert_eq!(guard.policy, old);
         assert_eq!(guard.descriptor.as_ref().unwrap().policy, old);
         let reservations = state.ledger.reservations();
-        let (_, reserved) = reservations.iter().find(|(workload, _)| workload == &id).unwrap();
-        assert_eq!(reserved.reservation_bytes, guard.descriptor.as_ref().unwrap().policy.reservation_bytes.get());
-        assert_eq!(reserved.cpu_slots, guard.descriptor.as_ref().unwrap().policy.cpu_slots);
+        let (_, reserved) = reservations
+            .iter()
+            .find(|(workload, _)| workload == &id)
+            .unwrap();
+        assert_eq!(
+            reserved.reservation_bytes,
+            guard
+                .descriptor
+                .as_ref()
+                .unwrap()
+                .policy
+                .reservation_bytes
+                .get()
+        );
+        assert_eq!(
+            reserved.cpu_slots,
+            guard.descriptor.as_ref().unwrap().policy.cpu_slots
+        );
         drop(guard);
         state.ledger.release(&id);
     }
@@ -4415,12 +5176,21 @@ mod placement_cpu_tests {
 
         struct MockGpu;
         impl crate::state::GpuInventory for MockGpu {
-            fn devices(&self) -> Option<Vec<String>> { Some(vec!["mock-gpu".into()]) }
-            fn cuda_visible_device(&self, id: &str) -> Option<String> { Some(id.into()) }
+            fn devices(&self) -> Option<Vec<String>> {
+                Some(vec!["mock-gpu".into()])
+            }
+            fn cuda_visible_device(&self, id: &str) -> Option<String> {
+                Some(id.into())
+            }
         }
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
         let mut host = state.host.lock().unwrap().0.clone().unwrap();
         host.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
         host.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
@@ -4437,8 +5207,12 @@ mod placement_cpu_tests {
         *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
         *state.gpu_inventory.lock().unwrap() = Some(Arc::new(MockGpu));
         let policy = LaunchPolicy {
-            reservation_bytes: U64String::new(1 << 20).unwrap(), cpu_slots: 1,
-            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None,
+            reservation_bytes: U64String::new(1 << 20).unwrap(),
+            cpu_slots: 1,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
         };
 
         // Model the managed request after denial but before its queue entry is published.
@@ -4451,24 +5225,46 @@ mod placement_cpu_tests {
         let retry_policy = policy.clone();
         let worker = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
-            done_tx.send(reserve_resources_shell_placement(&worker_state, &policy, &worker_id, 1 << 30, true)).unwrap();
+            done_tx
+                .send(reserve_resources_shell_placement(
+                    &worker_state,
+                    &policy,
+                    &worker_id,
+                    1 << 30,
+                    true,
+                ))
+                .unwrap();
         });
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let early = done_rx.recv_timeout(Duration::from_millis(150));
         let queued = WorkloadId::generate();
-        state.queue.enqueue(queued.clone(), RequestId::generate(), Priority(1)).unwrap();
+        state
+            .queue
+            .enqueue(queued.clone(), RequestId::generate(), Priority(1))
+            .unwrap();
         drop(pending);
         let result = match early {
             Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                done_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            }
             Err(error) => panic!("reservation worker failed: {error}"),
         };
         worker.join().unwrap();
         state.ledger.release(&id);
-        assert_eq!(result.unwrap_err().code, ErrorCode::Busy, "queued work must precede a new combined reservation");
+        assert_eq!(
+            result.unwrap_err().code,
+            ErrorCode::Busy,
+            "queued work must precede a new combined reservation"
+        );
         assert_eq!(state.queue.snapshot()[0].workload_id, queued);
         assert!(state.queue.cancel(&queued));
-        assert_eq!(reserve_resources_shell_placement(&state, &retry_policy, &id, 1 << 30, true).unwrap().as_deref(), Some("mock-gpu"));
+        assert_eq!(
+            reserve_resources_shell_placement(&state, &retry_policy, &id, 1 << 30, true)
+                .unwrap()
+                .as_deref(),
+            Some("mock-gpu")
+        );
         assert!(state.ledger.release(&id));
     }
 
@@ -4479,12 +5275,21 @@ mod placement_cpu_tests {
 
         struct PanickingBinding;
         impl crate::state::GpuInventory for PanickingBinding {
-            fn devices(&self) -> Option<Vec<String>> { Some(vec!["mock-gpu".into()]) }
-            fn cuda_visible_device(&self, _: &str) -> Option<String> { panic!("mock binding failure") }
+            fn devices(&self) -> Option<Vec<String>> {
+                Some(vec!["mock-gpu".into()])
+            }
+            fn cuda_visible_device(&self, _: &str) -> Option<String> {
+                panic!("mock binding failure")
+            }
         }
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
         let mut host = state.host.lock().unwrap().0.clone().unwrap();
         host.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
         host.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
@@ -4501,23 +5306,39 @@ mod placement_cpu_tests {
         *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
         *state.gpu_inventory.lock().unwrap() = Some(Arc::new(PanickingBinding));
         let policy = LaunchPolicy {
-            reservation_bytes: U64String::new(1 << 20).unwrap(), cpu_slots: 1,
-            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None,
+            reservation_bytes: U64String::new(1 << 20).unwrap(),
+            cpu_slots: 1,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
         };
         let id = WorkloadId::generate();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             reserve_resources_shell_placement(&state, &policy, &id, 1 << 30, true)
         }));
         assert!(result.is_err());
-        assert!(!state.ledger.is_active(&id), "a failed binding must leave no reservation");
+        assert!(
+            !state.ledger.is_active(&id),
+            "a failed binding must leave no reservation"
+        );
         assert_eq!(state.ledger.active_count(), 0);
         struct ValidBinding;
         impl crate::state::GpuInventory for ValidBinding {
-            fn devices(&self) -> Option<Vec<String>> { Some(vec!["mock-gpu".into()]) }
-            fn cuda_visible_device(&self, id: &str) -> Option<String> { Some(id.into()) }
+            fn devices(&self) -> Option<Vec<String>> {
+                Some(vec!["mock-gpu".into()])
+            }
+            fn cuda_visible_device(&self, id: &str) -> Option<String> {
+                Some(id.into())
+            }
         }
         *state.gpu_inventory.lock().unwrap() = Some(Arc::new(ValidBinding));
-        assert_eq!(reserve_resources_shell_placement(&state, &policy, &id, 1 << 30, true).unwrap().as_deref(), Some("mock-gpu"));
+        assert_eq!(
+            reserve_resources_shell_placement(&state, &policy, &id, 1 << 30, true)
+                .unwrap()
+                .as_deref(),
+            Some("mock-gpu")
+        );
         assert_eq!(state.ledger.disk_for(&id).unwrap().bytes, 1 << 30);
         assert!(state.ledger.release(&id));
     }
@@ -4530,11 +5351,17 @@ mod placement_cpu_tests {
         use term_contracts::metrics::DiskSample;
 
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
         let mut healthy = state.host.lock().unwrap().0.clone().unwrap();
         healthy.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
-        healthy.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+        healthy.physical_available_bytes =
+            Metric::measured("test", U64String::new(12 << 30).unwrap());
         healthy.cpu_cores_used = Metric::measured("test", 0.0);
         healthy.logical_cpu_count = 8;
         healthy.cpu_pressure = PressureLevel::Normal;
@@ -4558,10 +5385,12 @@ mod placement_cpu_tests {
             let (held_tx, held_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
             let holder = Arc::clone(&state);
-            let lock = std::thread::spawn(move || holder.queue.when_empty(|| {
-                held_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            }));
+            let lock = std::thread::spawn(move || {
+                holder.queue.when_empty(|| {
+                    held_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                })
+            });
             held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             let id = WorkloadId::generate();
             let worker_id = id.clone();
@@ -4577,14 +5406,20 @@ mod placement_cpu_tests {
                 let mut host = state.host.lock().unwrap();
                 let sample = host.0.as_mut().unwrap();
                 match resource {
-                    "memory" => sample.physical_available_bytes = Metric::unavailable("test", "lost"),
+                    "memory" => {
+                        sample.physical_available_bytes = Metric::unavailable("test", "lost")
+                    }
                     "cpu" => sample.cpu_cores_used = Metric::unavailable("test", "lost"),
                     _ => sample.disk_sample_age_ms = None,
                 }
             }
             release_tx.send(()).unwrap();
             lock.join().unwrap();
-            assert_eq!(worker.join().unwrap().unwrap_err().code, ErrorCode::Busy, "{resource}");
+            assert_eq!(
+                worker.join().unwrap().unwrap_err().code,
+                ErrorCode::Busy,
+                "{resource}"
+            );
             assert!(!state.ledger.is_active(&id));
         }
         *state.host.lock().unwrap() = (Some(healthy), state.now_ms());
@@ -4601,7 +5436,9 @@ mod placement_cpu_tests {
         *state.gpu_inventory.lock().unwrap() = Some(Arc::new(MissingBinding));
         let id = WorkloadId::generate();
         assert_eq!(
-            reserve_gpu_shell_placement(&state, &policy, &id).unwrap_err().code,
+            reserve_gpu_shell_placement(&state, &policy, &id)
+                .unwrap_err()
+                .code,
             ErrorCode::CapabilityUnavailable
         );
         assert!(!state.ledger.is_active(&id));
@@ -4616,7 +5453,10 @@ mod placement_cpu_tests {
         assert_eq!(placement_memory_values(&total, &available), Some((16, 8)));
         let mut estimated = total.clone();
         estimated.quality = MetricQuality::Estimated;
-        assert_eq!(placement_memory_values(&estimated, &available), Some((16, 8)));
+        assert_eq!(
+            placement_memory_values(&estimated, &available),
+            Some((16, 8))
+        );
         let mut unknown_total = total.clone();
         unknown_total.quality = MetricQuality::Unavailable;
         assert_eq!(placement_memory_values(&unknown_total, &available), None);
@@ -4625,7 +5465,10 @@ mod placement_cpu_tests {
         assert_eq!(placement_memory_values(&total, &unknown_available), None);
         assert_eq!(placement_memory_values(&total, &measured(17)), None);
         assert_eq!(placement_memory_values(&measured(0), &measured(0)), None);
-        assert_eq!(placement_memory_values(&total, &Metric::unavailable("test", "missing")), None);
+        assert_eq!(
+            placement_memory_values(&total, &Metric::unavailable("test", "missing")),
+            None
+        );
     }
 
     #[test]
@@ -4634,22 +5477,88 @@ mod placement_cpu_tests {
         let eligible = |metric: &Metric<f64>, cores, pressure, age, slots| {
             cpu_observation_eligible(metric, cores, pressure, age, 3_000, slots)
         };
-        assert!(eligible(&measured(7.0), 8, PressureLevel::Normal, Some(2_999), 1));
-        assert!(eligible(&Metric::estimated("test", 1.0), 8, PressureLevel::Normal, Some(3_000), 1));
-        assert!(!eligible(&measured(7.01), 8, PressureLevel::Normal, Some(0), 1));
-        assert!(!eligible(&measured(1.0), 8, PressureLevel::Warning, Some(0), 1));
-        assert!(!eligible(&measured(1.0), 8, PressureLevel::Critical, Some(0), 1));
+        assert!(eligible(
+            &measured(7.0),
+            8,
+            PressureLevel::Normal,
+            Some(2_999),
+            1
+        ));
+        assert!(eligible(
+            &Metric::estimated("test", 1.0),
+            8,
+            PressureLevel::Normal,
+            Some(3_000),
+            1
+        ));
+        assert!(!eligible(
+            &measured(7.01),
+            8,
+            PressureLevel::Normal,
+            Some(0),
+            1
+        ));
+        assert!(!eligible(
+            &measured(1.0),
+            8,
+            PressureLevel::Warning,
+            Some(0),
+            1
+        ));
+        assert!(!eligible(
+            &measured(1.0),
+            8,
+            PressureLevel::Critical,
+            Some(0),
+            1
+        ));
         assert!(!eligible(&measured(1.0), 8, PressureLevel::Normal, None, 1));
-        assert!(!eligible(&measured(1.0), 8, PressureLevel::Normal, Some(3_001), 1));
-        assert!(!eligible(&Metric::unavailable("test", "unknown"), 8, PressureLevel::Normal, Some(0), 1));
+        assert!(!eligible(
+            &measured(1.0),
+            8,
+            PressureLevel::Normal,
+            Some(3_001),
+            1
+        ));
+        assert!(!eligible(
+            &Metric::unavailable("test", "unknown"),
+            8,
+            PressureLevel::Normal,
+            Some(0),
+            1
+        ));
         let mut invalid_quality = measured(1.0);
         invalid_quality.quality = term_contracts::metrics::MetricQuality::Unavailable;
-        assert!(!eligible(&invalid_quality, 8, PressureLevel::Normal, Some(0), 1));
+        assert!(!eligible(
+            &invalid_quality,
+            8,
+            PressureLevel::Normal,
+            Some(0),
+            1
+        ));
         for value in [f64::NAN, f64::INFINITY, -1.0, 9.0] {
-            assert!(!eligible(&measured(value), 8, PressureLevel::Normal, Some(0), 1));
+            assert!(!eligible(
+                &measured(value),
+                8,
+                PressureLevel::Normal,
+                Some(0),
+                1
+            ));
         }
-        assert!(!eligible(&measured(0.0), 0, PressureLevel::Normal, Some(0), 1));
-        assert!(!eligible(&measured(6.5), 8, PressureLevel::Normal, Some(0), 2));
+        assert!(!eligible(
+            &measured(0.0),
+            0,
+            PressureLevel::Normal,
+            Some(0),
+            1
+        ));
+        assert!(!eligible(
+            &measured(6.5),
+            8,
+            PressureLevel::Normal,
+            Some(0),
+            2
+        ));
     }
 }
 

@@ -2221,9 +2221,13 @@ input[type="checkbox"]:focus-visible {
   gap: 4px;
 }
 
-.notif-item button {
+/* 항목 본문 단추와 "상세 내용"만 — 항목 안 모든 단추에 걸던 때에는 동작 단추(.notif-action)의 바탕·테두리까지 지웠다.
+   종류 이름은 행 폭의 35%까지만 쓰고 넘으면 줄을 바꾼다 — 영어 "AI mission awaiting confirmation"(171px)이
+   제목에 56px만 남겼다. 들어가는 이름(한국어 전부, "Workload finished")은 한 줄 그대로다. */
+.notif-item > button:first-child,
+.notif-detail button {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: fit-content(35%) 1fr auto;
   gap: 8px;
   align-items: baseline;
   width: 100%;
@@ -2241,7 +2245,8 @@ input[type="checkbox"]:focus-visible {
   border-color: #4f7ad0;
 }
 
-.notif-item button:hover {
+.notif-item > button:first-child:hover,
+.notif-detail button:hover {
   background: rgba(97, 175, 239, 0.12);
 }
 
@@ -2251,26 +2256,9 @@ input[type="checkbox"]:focus-visible {
   outline-offset: 2px;
 }
 
-/* quota 재개 포기(stale) 알림의 행: 본문 버튼 + "재개" 액션 버튼. */
-.notif-item.has-action {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: stretch;
-  gap: 4px;
-}
-
-.notif-item.has-action > button:first-child {
-  min-width: 0;
-}
-
-/* 알림 행의 종류 이름은 행 폭의 35%까지만 쓰고 넘으면 줄을 바꾼다 — 영어 "AI mission awaiting confirmation"(171px)이
-   제목에 56px만 남겼다. 들어가는 이름(한국어 전부, "Workload finished")은 한 줄 그대로다. 액션 단추의 격자는 건드리지 않는다. */
-.notif-item > button:first-child {
-  grid-template-columns: fit-content(35%) 1fr auto;
-}
-
-.notif-detail {
-  grid-column: 1 / -1;
+/* 초안 안내(오래됨·위험) — 본문·상세 글과 같은 자리에서 시작한다. */
+.notif-item > p {
+  margin: 0 8px 6px;
 }
 
 .notif-detail button {
@@ -2341,17 +2329,14 @@ input[type="checkbox"]:focus-visible {
   font-size: 11px;
 }
 
-/* 자동 일시정지 알림의 "재개"·"보호" — 항목 아래 오른쪽에 작게. */
+/* 항목의 동작 단추 — 항목 아래 오른쪽에. 한 줄에 다 들어가지 않으면 마지막 단추(복사)를 윗줄에 둔다: 검토를 누르면 그
+   단추의 글이 길어져 줄이 바뀌는데(영어), 누른 자리에 "재생성"이 오면 잘못 눌린다. */
 .notif-actions {
   display: flex;
+  flex-wrap: wrap-reverse;
   justify-content: flex-end;
   gap: 6px;
   padding: 2px 8px 6px;
-}
-
-.notif-actions button {
-  padding: 2px 8px;
-  font-size: 11px;
 }
 
 .tab-badge-intervention {
@@ -2437,7 +2422,9 @@ input[type="checkbox"]:focus-visible {
    위 규칙들 상당수는 dark 배경 위에 옅은 파스텔 글자를 올리도록 만들어졌다.
    라이트에서는 그 색이 거의 흰색 배경 위에 얹혀 안 읽히거나(배지·running
    탭 글자), 반대로 어두운 스크림에 어두운 글자가 빠진다(pane 오버레이).
-   색 토큰으로 해결되지 않는 것만 여기서 덮어쓴다. */
+   색 토큰으로 해결되지 않는 것만 여기서 덮어쓴다.
+   이 선택자는 명시도가 높아 같은 속성을 쓰는 상태 규칙(파일 놓기·동시 입력·막힌
+   자리·hover)까지 이긴다. 그 상태는 :not()으로 빼거나 아래에서 다시 정한다. */
 
 :root[data-theme="light"] .tab.running:not(.active) {
   background: rgba(76, 190, 111, 0.14);
@@ -2465,7 +2452,7 @@ input[type="checkbox"]:focus-visible {
   box-shadow: none;
 }
 
-:root[data-theme="light"] .terminal-pane.focused {
+:root[data-theme="light"] .terminal-pane.focused:not(.broadcasting):not(.drop-target) {
   border-color: #848b97;
 }
 
@@ -2530,6 +2517,10 @@ input[type="checkbox"]:focus-visible {
   color: #1f5cb0;
 }
 
+:root[data-theme="light"] .notif-action:hover {
+  background: rgba(31, 92, 176, 0.2);
+}
+
 :root[data-theme="light"] .notif-kind {
   color: #1f5cb0;
 }
@@ -2551,7 +2542,7 @@ input[type="checkbox"]:focus-visible {
 
 /* 라이트에서는 경계선만으로 카드가 떠 보이지 않는다 — 얕은 그림자로
    프레임(--bg) 위에 pane을 올린다. */
-:root[data-theme="light"] .terminal-pane {
+:root[data-theme="light"] .terminal-pane:not(.drop-target) {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
@@ -2942,8 +2933,8 @@ body.layout-dragging.layout-drop-blocked * {
   background: rgba(97, 175, 239, 0.18);
 }
 
-:root[data-theme="light"] .layout-drop-zone,
-:root[data-theme="light"] .layout-drop-tab {
+:root[data-theme="light"] .layout-drop-zone:not(.blocked),
+:root[data-theme="light"] .layout-drop-tab:not(.blocked) {
   background: rgba(25, 102, 179, 0.14);
 }
 

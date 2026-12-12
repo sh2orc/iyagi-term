@@ -30,9 +30,11 @@ afterEach(() => vi.unstubAllGlobals());
  * through this module. `isTauri()` stays real: only the case that cares about the key installs the
  * bridge marker, so every other case keeps the "status unknown" path a browser build would take.
  */
+const minimaxKeyStore = vi.hoisted(() => ({ configured: false }));
 const zaiKeyStore = vi.hoisted(() => ({ configured: false, reads: 0 }));
 vi.mock("../subscriptions/client", () => ({
   SUBSCRIPTION_REFRESH_EVENT: "iyagi-subscription-refresh",
+  getMinimaxKeyStatus: async () => ({ configured: minimaxKeyStore.configured }),
   getZaiKeyStatus: async () => { zaiKeyStore.reads += 1; return { configured: zaiKeyStore.configured }; },
 }));
 function installTauriBridge(): () => void {
@@ -729,4 +731,41 @@ it("다시 찾기가 끝나면 그 단추로 초점을 돌려준다 — 찾는 �
     expect(redetect.disabled).toBe(false);
     expect(document.activeElement).toBe(redetect);
   } finally { handle.unmount(); }
+});
+
+it("MiniMax 카드는 지원하는 데몬에서만 나오고, 제 키가 있을 때만 제 모델로 연결을 저장한다", async () => {
+  zaiKeyStore.configured = true;
+  minimaxKeyStore.configured = false;
+  const removeBridge = installTauriBridge();
+  const row = (minimax: boolean) => detected({ runtime: "claude", version: "2.1.277", configured_model_id: "MiniMax-M4[1m]", experimental_roles: [...allRoles],
+    models: [{ id: "opus", efforts: [] }],
+    alt_models: minimax ? [{ provider_id: "minimax-m-plan", models: ["MiniMax-M4[1m]", "MiniMax-M3.1-Flash"].map(id => ({ id, efforts: [] })) }] : [] });
+  const old = renderUi(<QuickSetup client={stubClient({ runtimes: [row(false)] }).client} />);
+  try {
+    await flushAsync();
+    expect([...old.container.querySelectorAll("[data-provider]")].map(node => node.getAttribute("data-provider"))).toEqual(["anthropic", "zai-coding-plan"]);
+  } finally { old.unmount(); }
+  const { stub, client } = stubClient({ runtimes: [row(true)],
+    probe: binding => withCapabilities(binding, "experimental_opt_in") });
+  const handle = renderUi(<QuickSetup client={client} />);
+  const options = (name: string) => [...card(handle, name).querySelector<HTMLSelectElement>("[data-testid=quick-setup-model]")!.options].map(option => option.value);
+  try {
+    await flushAsync();
+    // 다른 경로의 모델이 섞이지 않는다.
+    expect(options("Claude Code")).toEqual(["opus", CUSTOM_MODEL_OPTION]);
+    expect(options("Claude Code · Z.ai Coding Plan")).toEqual(["glm-5.3[1m]", "glm-5.3-flash[1m]", "glm-5.4[1m]", CUSTOM_MODEL_OPTION]);
+    expect(options("Claude Code · MiniMax M Plan")).toEqual(["MiniMax-M4[1m]", "MiniMax-M3.1-Flash"]);
+    const minimax = card(handle, "Claude Code · MiniMax M Plan");
+    expect(minimax.querySelector("[data-grade]")?.getAttribute("data-grade")).toBe("unverified");
+    // Z.ai 키가 있어도 이 카드는 열리지 않는다.
+    expect(minimax.querySelector<HTMLElement>(".mission-quick-setup-reason")!.textContent).toBe(t("missions.quickSetup.minimaxKeyRequired"));
+    minimaxKeyStore.configured = true;
+    window.dispatchEvent(new Event("iyagi-subscription-refresh"));
+    await flushAsync();
+    click(minimax.querySelector("[data-testid=quick-setup-experimental-consent]")!);
+    click(button(minimax, "missions.quickSetup.create"));
+    await flushAsync();
+    expect(stub.bindingSave.mock.calls[0][0].binding).toMatchObject({ runtime: "claude", provider_id: "minimax-m-plan", model_id: "MiniMax-M4[1m]",
+      auth_route: "subscription", credential_ref: null, endpoint_ref: null, experimental_version: "2.1.277" });
+  } finally { removeBridge(); handle.unmount(); }
 });

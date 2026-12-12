@@ -203,6 +203,55 @@ describe("startAutomationSync", () => {
     expect(h.disposed()).toBe(true);
   });
 
+  it("같은 기다림을 '질문 대기'로 이미 알렸으면 보류는 토스트만 보인다 — 답한 뒤·다른 터미널·다른 보류는 알림 센터에도 오른다", async () => {
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    const held = (reason_code: string, session_id: string, at_ms: number) => {
+      useWorkbenchStore.setState({ toast: null });
+      h.emit({ change: "held", reason_code, session_id, name: "nudge", at_ms });
+      expect(useWorkbenchStore.getState().toast).toContain(t(`automation.reason.${reason_code}`));
+    };
+    const holds = () => useNotificationStore.getState().items.filter((item) => item.kind === "automation").map((item) => item.sessionId);
+    try {
+      useNotificationStore.getState().push({
+        id: "waiting:sess-1:1", kind: "intervention", interventionKind: "question", title: "Claude · build", detail: null,
+        at: "2026-12-12T00:00:00Z", sessionId: "sess-1", acknowledged: false, awaitingVisit: true, awaitingAnswer: true,
+      });
+      held("agent-waiting", "sess-1", 1);
+      held("approval-pending", "sess-1", 2);
+      expect(holds()).toEqual([]);
+      held("unsent-input", "sess-1", 3);
+      held("agent-waiting", "sess-2", 4);
+      expect(holds()).toEqual(["sess-2", "sess-1"]);
+      useNotificationStore.getState().answered("sess-1");
+      held("agent-waiting", "sess-1", 5);
+      expect(holds()).toEqual(["sess-1", "sess-2", "sess-1"]);
+    } finally {
+      stop();
+    }
+  });
+
+  it("연결이 끊긴 사이의 보류도 이미 알린 기다림이면 알림 센터에 겹쳐 올리지 않는다", async () => {
+    const missed = { rule_id: "r-1", change: "held", reason_code: "agent-waiting", session_id: "sess-1", name: "nudge", at_ms: 9 } as AutomationChangedPayload;
+    const calls = [() => Promise.resolve(EMPTY), () => Promise.resolve({ rules: [], history: [missed] })];
+    const h = harness(() => calls.shift()!());
+    publishTransportStatus({ connected: true, generation: 1 });
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      useNotificationStore.getState().push({
+        id: "waiting:sess-1:1", kind: "intervention", interventionKind: "question", title: "Claude · build", detail: null,
+        at: "2026-12-12T00:00:00Z", sessionId: "sess-1", acknowledged: false, awaitingVisit: true, awaitingAnswer: true,
+      });
+      publishTransportStatus({ connected: true, generation: 2 });
+      await settle();
+      expect(h.automationList).toHaveBeenCalledTimes(2);
+      expect(useNotificationStore.getState().items.map((item) => item.kind)).toEqual(["intervention"]);
+    } finally {
+      stop();
+    }
+  });
+
   it("몰려온 변화는 겹친 조회 없이 끝난 뒤 한 번 더 읽는 것으로 모은다", async () => {
     const h = harness();
     const stop = startAutomationSync(h.client);

@@ -335,8 +335,16 @@ fn writer_loop(mut conn: Connection, commands: Receiver<WriterCommand>) {
             WriterCommand::SaveGroupIdentity { ownership, reply } => {
                 let _ = reply.send(ops::save_group_identity(&mut conn, &ownership));
             }
-            WriterCommand::SetReservedDescendants { workload_id, identities, reply } => {
-                let _ = reply.send(ops::set_reserved_descendants(&mut conn, &workload_id, &identities));
+            WriterCommand::SetReservedDescendants {
+                workload_id,
+                identities,
+                reply,
+            } => {
+                let _ = reply.send(ops::set_reserved_descendants(
+                    &mut conn,
+                    &workload_id,
+                    &identities,
+                ));
             }
             WriterCommand::SetQueueReason {
                 workload_id,

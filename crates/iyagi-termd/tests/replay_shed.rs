@@ -51,7 +51,10 @@ fn data_conn_death_sheds_pending_view_with_replay_required() {
             json!({"session_id": session, "view_id": view, "access": "reader"}),
         )
         .expect("attach");
-    let old_epoch = attached["epoch"].as_str().expect("initial epoch").to_owned();
+    let old_epoch = attached["epoch"]
+        .as_str()
+        .expect("initial epoch")
+        .to_owned();
 
     // 재생이 흐름 크레딧에 막혀 끝까지 못 갔다(보낼 레코드가 남아 있다).
     let blocked = control
@@ -87,10 +90,12 @@ fn data_conn_death_sheds_pending_view_with_replay_required() {
     );
     // A notification can be delivered after this same view has already reattached.
     // Its original epoch must remain distinguishable from the new one.
-    let new_attach = control.request(
-        "session.attach",
-        json!({"session_id": session, "view_id": view, "access": "reader"}),
-    ).expect("reattach same view");
+    let new_attach = control
+        .request(
+            "session.attach",
+            json!({"session_id": session, "view_id": view, "access": "reader"}),
+        )
+        .expect("reattach same view");
     assert_ne!(new_attach["epoch"].as_str(), replay["epoch"].as_str());
 }
 

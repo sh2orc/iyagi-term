@@ -397,9 +397,18 @@ mod tests {
         let trigger = AutomationTrigger::AgentDone;
         let target = clock(1_000);
         for mut session in [
-            SessionClock { turn_started: Some(2_000), ..SessionClock::default() },
-            SessionClock { last_user_submit: Some(2_000), ..SessionClock::default() },
-            SessionClock { last_delivered: Some(2_000), ..SessionClock::default() },
+            SessionClock {
+                turn_started: Some(2_000),
+                ..SessionClock::default()
+            },
+            SessionClock {
+                last_user_submit: Some(2_000),
+                ..SessionClock::default()
+            },
+            SessionClock {
+                last_delivered: Some(2_000),
+                ..SessionClock::default()
+            },
         ] {
             session.last_user_cancel = Some(2_000);
             session.turn_ended = Some(3_000);

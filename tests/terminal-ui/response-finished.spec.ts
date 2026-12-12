@@ -7,6 +7,9 @@ import { prepare } from "../mission-ui/helpers";
  * 알림센터에 "응답 종료"가 오르고 그 탭에 "확인 필요" 배지가 뜬다. 항목을 누르면 그 터미널로 가고 배지가
  * 꺼진다. 지금 보고 있는 터미널의 응답 종료는 알리지 않는다. 예전에는 README가 약속한 이 알림을 아무도
  * 만들지 않아, 배경 탭의 에이전트가 끝났는지 알려면 탭을 하나씩 열어 봐야 했다.
+ *
+ * 질문·승인 대기 알림: 같은 상태 보고가 "답을 기다림"으로 바뀌면 훅을 등록하지 않았어도 "질문 대기"로 알린다.
+ * 예전에는 훅이 없으면 다른 탭의 질문이 탭 제목의 작은 표식으로만 보였다.
  */
 
 /** 첫 탭 터미널의 작업 id(데몬이 에이전트를 감지한 대상). 세션이 아직 없으면 null. */
@@ -25,9 +28,9 @@ function paneStatus(page: Page, workloadId: string): Promise<string | null> {
     Object.values(m.useWorkbenchStore.getState().panes).find((p) => p.workloadId === ${JSON.stringify(workloadId)})?.agent?.session_status ?? null)`);
 }
 
-/** 데몬(mock)의 에이전트 감시가 Claude의 상태 보고를 받은 것처럼 흘린다 — 작업 중이었다가 응답을 마친다. */
-async function claudeTurn(page: Page, workloadId: string): Promise<void> {
-  for (const status of ["busy", "idle"]) {
+/** 데몬(mock)의 에이전트 감시가 Claude의 상태 보고를 받은 것처럼 차례로 흘린다. */
+async function claudeReports(page: Page, workloadId: string, statuses: string[]): Promise<void> {
+  for (const status of statuses) {
     await page.evaluate(({ workloadId, status }) => {
       (window.__mockDaemon!.client as MockDaemonClient).reportAgent(workloadId, {
         agent: "claude", pid: 4242, detected_at_ms: 1, session_status: status,
@@ -37,6 +40,9 @@ async function claudeTurn(page: Page, workloadId: string): Promise<void> {
     await expect.poll(() => paneStatus(page, workloadId)).toBe(status);
   }
 }
+
+/** 한 번의 응답 — 작업 중이었다가 응답을 마친다. */
+const claudeTurn = (page: Page, workloadId: string): Promise<void> => claudeReports(page, workloadId, ["busy", "idle"]);
 
 test("다른 탭 에이전트의 응답 종료는 알림센터와 탭 배지로 알리고, 보고 있는 터미널은 조용하다", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -66,6 +72,44 @@ test("다른 탭 에이전트의 응답 종료는 알림센터와 탭 배지로 
 
   // 지금 보고 있는 터미널이 응답을 마치면 알리지 않는다.
   await claudeTurn(page, workloadId);
+  await expect(count).toHaveCount(0);
+  await expect(badge).toHaveCount(0);
+});
+
+test("다른 탭 에이전트의 질문은 훅 없이도 알림센터와 탭 배지로 알리고, 답하면 배지가 꺼진다", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await prepare(page);
+  await expect.poll(() => firstTabWorkload(page)).not.toBeNull();
+  const workloadId = (await firstTabWorkload(page))!;
+  await page.getByTestId("new-tab-button").click();
+  const tabs = page.getByRole("tab");
+  await expect(tabs).toHaveCount(2);
+  await expect(tabs.nth(1)).toHaveAttribute("aria-selected", "true");
+  const badge = tabs.nth(0).locator(".tab-badge-intervention");
+  const bell = page.locator(".notif-bell");
+  const count = bell.locator(".notif-count");
+
+  await claudeReports(page, workloadId, ["busy", "waiting"]);
+  await expect(badge).toBeVisible();
+  await expect(count).toHaveText("1");
+
+  // 이 탭에 오지 않고 답했다(휴대폰 등) — 더 확인할 것이 없으니 배지가 꺼지고, 다음 질문에 다시 켜진다.
+  await claudeReports(page, workloadId, ["busy"]);
+  await expect(badge).toHaveCount(0);
+  await claudeReports(page, workloadId, ["waiting"]);
+  await expect(badge).toBeVisible();
+  await expect(count).toHaveText("2");
+
+  await bell.click();
+  const item = page.locator(".notif-list li").first();
+  await expect(item.locator(".notif-kind")).toHaveText("질문 대기");
+  await expect(item.locator(".notif-title")).toContainText("Claude");
+  await item.locator("button").first().click();
+  await expect(tabs.nth(0)).toHaveAttribute("aria-selected", "true");
+  await expect(badge).toHaveCount(0);
+
+  // 지금 보고 있는 터미널의 질문은 화면에 떠 있으니 알리지 않는다.
+  await claudeReports(page, workloadId, ["busy", "waiting"]);
   await expect(count).toHaveCount(0);
   await expect(badge).toHaveCount(0);
 });

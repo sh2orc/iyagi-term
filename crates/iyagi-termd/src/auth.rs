@@ -155,7 +155,7 @@ impl RemoteAuthLimiter {
     pub fn record_failure(&self, peer: &EndpointId, now: Instant) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         peers.sweep(now);
-        let entry = peers.failures.entry(peer.clone()).or_default();
+        let entry = peers.failures.entry(*peer).or_default();
         entry.prune(now);
         if entry.blocked_until.is_some_and(|until| until > now) {
             return;

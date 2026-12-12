@@ -175,7 +175,8 @@ impl Daemon {
                 )
                 .with_daemon_id(
                     term_contracts::mission::types::Id::parse(&daemon_id).expect("daemon UUID"),
-                ),
+                )
+                .with_lenient_transitions(),
             )
         });
         // O14: recover pending mission intents before anything dispatches —

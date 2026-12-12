@@ -47,6 +47,21 @@ terminal mission에는 새 메시지를 전송하지 않는다. UI는 결과에 
 - blocked → ready: 차단 원인이 해결되고 기존 run이 더 쓰지 않는다는 증거가 있음.
 - superseded: 미시작/실패 작업을 새 계획이 대체. 성공한 task를 수정·되돌리지 않는다.
 
+**한 번에 지나는 전이.** 한 트랜잭션이 중간 상태에 들어갔다 바로 나오면 중간 상태를 기록하지 않고 최종 상태만 쓴다. 중간 상태를 떠나는 조건은 그대로 지켜야 하며, states.json은 이 전이도 허용 목록에 둔다.
+- 미션 running → paused: pause 요청 때 live run이 0이다(pausing → paused 조건).
+- 미션 pausing → running: live run이 끝나기 전에 사용자가 재개했다. pause만 거두며 실행은 그대로다.
+- 미션 running/pausing/paused → cancelled: cancel 뒤 실행 자리를 잡은 Run이 없다(stopping → cancelled 조건).
+- Task planned/blocked → running: dispatch가 준비 조건(의존 작업 성공, 열린 차단 결정 없음, blocked는 의존·재개 대기 사유일 때만)을 확인하고 같은 트랜잭션에서 Run을 만든다. 복구 결정 `resume_unsent`도 작업이 가진 미전송 Run을 그대로 보내며 blocked에서 running으로 돌린다.
+- Task failed → blocked: 실패를 기록한 뒤 자동 재시도(`blocked:transient_retry`)나 계획 형식 수리(`blocked:plan_format_repair`)를 기다린다.
+- Task running → ready: 통합 작업의 충돌 해결 Run(Integrator)이 patch를 내면 같은 작업의 다음 단계(결정적 통합 이어가기)를 새 Run으로 실행하도록 ready가 된다. 작업이 끝난 것이 아니므로 succeeded를 거치지 않는다.
+- Task blocked → planned: policy.update로 한도 사유(`attempt_limit`·`automatic_start_limit`·`active_time_limit`·`binding_missing`)가 풀리면 준비 조건을 다시 검사하도록 planned로 돌린다.
+- Run prepared → running: 검증·통합 같은 결정적 실행은 provider 시작 확인이 없으므로 실행을 맡을 때 바로 running이 된다.
+- Run prepared → failed: workspace 준비가 실패해 프로세스를 시작하지 못했다.
+- Run awaiting_input → succeeded: 승인을 기다리는 동안 provider가 최종 결과를 냈다. 그 Run의 열린 승인 결정은 obsolete가 된다.
+- Run running → cancelled: 검증·통합 명령이 끝나 Exec 종료를 확인한 뒤, 또는 provider의 최종 이벤트가 취소된 작업·중단 중인 미션에 도착했을 때 취소로 기록한다. 종료가 이미 확인됐으므로 stopping을 거치지 않는다.
+
+데몬은 모든 미션 커밋(`timing.rs` `apply_timed_transition`)을 이 표와 대조한다. 시험은 표에 없는 전이에서 실패하고(`fixture.*` seed는 제외), 실제 데몬은 경고 로그를 남기고 커밋한다. 확인하지 못한 경로에서 미션이 멈추지 않게 하기 위해서다.
+
 Run.succeeded 조건은 provider final success **및** typed AgentResult 유효성, 필요한 프로세스 종료/turn 종료·쓰기 정지 확인이다. exit 0만으로는 충분하지 않다. verifier Run은 exit/입력 무결성/로그 capture로 판정한다. API transport disconnection은 성공 신호가 아니다.
 
 Run.unknown/interrupted는 terminal 기록이다. recovery 후 새 run을 만들며 기존 Run에 `reconciliation_ref`(확인 증거 artifact)를 붙인다. unknown resolution 전에는 동일 task의 새 run을 생성할 수 없다. binding 재배정도 동일 규칙을 따른다.

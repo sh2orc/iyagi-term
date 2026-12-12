@@ -7,7 +7,7 @@
 
 import { usePreferences } from "../../store/preferences";
 import { getWorkspaceSaveIssue, retryWorkspaceSave } from "../../store/workspaceStorage";
-import { SHELL_CPU_SLOTS, SHELL_RESERVATION_BYTES, validPlacementCpuSlots, validPlacementMemoryBytes, type PlacementArchitecture } from "./hostPlacement";
+import { JOURNAL_DISK_FLOOR_BYTES, SHELL_CPU_SLOTS, SHELL_RESERVATION_BYTES, validPlacementCpuSlots, validPlacementMemoryBytes, type PlacementArchitecture } from "./hostPlacement";
 import { RESERVED_LAUNCH_UNCERTAIN_MESSAGE, ReservedLaunchUncertainError } from "./reservedLaunchSafety";
 import { rememberedWorkload, workloadHostId } from "../../store/workloadMemory";
 import { isFinishedWorkload } from "../../store/workloadState";
@@ -15,7 +15,7 @@ import { isAbsolutePath } from "../profiles/validation";
 import { cleanShellCommand, terminalDisplayTitle } from "./shellEnvironment";
 import { activitySessionKey, clearTerminalActivity, markTerminalActivity, recordSessionOutput } from "./activity";
 import { classifyInputRejection, inputIssueOf, setInputIssue } from "./inputHealth";
-import { handoffModelArgv, handoffPrompt, sourceStillOpen, type HandoffSource, type HandoffCandidate } from "./handoff";
+import { CLAUDE_ROUTE_PROVIDERS, handoffModelArgv, handoffPrompt, sourceStillOpen, type HandoffSource, type HandoffCandidate } from "./handoff";
 import type { HandoffContext, HandoffRuleAction } from "../daemon/client";
 import { agentActivityFromStatus } from "./agentNames";
 import { screenSignature } from "./screenOutput";
@@ -87,6 +87,7 @@ import {
 } from "../../store/workbenchStore";
 import {
   interventionKindKey,
+  isAwaitingAnswer,
   maybeDesktopNotify,
   oldestAwaitingSession,
   useNotificationStore,
@@ -112,6 +113,7 @@ import {
   type AgentResumeInfo,
   type ResumableAgent,
 } from "../agentSessions/types";
+import { rememberClaudeProvider, rememberedClaudeProvider } from "../agentSessions/claudeProviderMemory";
 import { autonomyArgv, autonomyEnabled } from "../workloads/autonomy";
 import type { ClaudeProvider } from "../../generated/ClaudeProvider";
 import type { CliKind } from "../profiles/types";
@@ -132,6 +134,7 @@ import { agentDisplayName } from "./agentNames";
 import { requestNewMission } from "../missions/entryPoints";
 import { publishTransportStatus } from "../daemon/transportFeed";
 import { AgentStartPool, type AgentStartJob } from "./agentStartPool";
+import { formatGiB } from "../monitor/format";
 import { heavyTasks } from "../monitor/heavyTasks";
 import {
   FALLBACK_GUARD_POLICY,
@@ -326,6 +329,14 @@ function responseFinished(previous: AgentStatus | null, next: AgentStatus | null
   return (
     previous !== null && next !== null && previous.agent === next.agent && previous.pid === next.pid &&
     agentActivityFromStatus(previous.session_status) === "working" && agentActivityFromStatus(next.session_status) === "idle"
+  );
+}
+
+/** 같은 에이전트 프로세스가 사람의 답(권한·질문·대화상자)을 기다리기 시작했다고 스스로 알렸다. */
+function startedWaiting(previous: AgentStatus | null, next: AgentStatus | null): next is AgentStatus {
+  return (
+    previous !== null && next !== null && previous.agent === next.agent && previous.pid === next.pid &&
+    agentActivityFromStatus(previous.session_status) !== "waiting" && agentActivityFromStatus(next.session_status) === "waiting"
   );
 }
 
@@ -2510,12 +2521,18 @@ export class SessionController {
         // 자동 재개 포기(stale — Enter 대기)"만.
         const notice = event.payload;
         const sessionId = this.interventionSession(notice);
+        // Claude의 훅은 승인·질문 창이 뜬 지 약 6초 뒤에 온다 — 에이전트 상태로 이미 알린 기다림이면 두 번 알리지 않는다.
+        if ((notice.kind === "permission" || notice.kind === "question") && isAwaitingAnswer(sessionId)) break;
         const quotaStale = notice.notification_type === "quota_auto_resume_stale";
         const text = this.interventionText(notice);
+        // 터미널에 이어지지 않는 알림(디스크 부족 등)은 호스트 이름이 없으면 이 컴퓨터의 일로 읽힌다.
+        const remoteHost = sessionId === null && hostId !== "local"
+          ? this.deps.hosts?.hosts().find((host) => host.host_id === hostId)?.name ?? hostId.slice(0, 8)
+          : null;
         const added = useNotificationStore.getState().push({
           id: notice.report_id,
           kind: "intervention",
-          title: text.title,
+          title: remoteHost === null ? text.title : `${remoteHost} · ${text.title}`,
           detail: text.detail,
           at: notice.reported_at,
           sessionId,
@@ -2707,6 +2724,42 @@ export class SessionController {
   }
 
   /**
+   * 질문·승인 대기 알림: 보고 있지 않은 터미널의 에이전트가 사람의 답을 기다리기 시작하면 알림센터에 올리고 그
+   * 탭에 "확인 필요" 배지를 띄운다 — 창이 숨어 있으면 데스크톱 알림도. Claude는 IYAGI 터미널에서 벨도 알림
+   * 시퀀스도 보내지 않아(2.1.346에서 확인), 훅을 등록하지 않으면 다른 탭의 질문을 알릴 길이 없었다. 자동 입력이
+   * 겨누는 터미널도 알린다 — "응답이 끝나면" 규칙은 응답 도중의 질문을 보류로 알리지 않는다.
+   */
+  private noticeAgentWaiting(pane: PaneMeta, agent: AgentStatus): void {
+    const sessionId = pane.sessionId;
+    if (!sessionId || this.lookingAt(pane.leafId)) return;
+    const notifications = useNotificationStore.getState();
+    // 훅이 먼저 알린 요청을 아직 와 보지 않았으면 더 쌓지 않는다. 응답 종료·벨은 다른 일이라 질문을 막지 않는다.
+    if (notifications.items.some((item) => item.sessionId === sessionId && item.awaitingVisit && (item.interventionKind === "permission" || item.interventionKind === "question"))) return;
+    const title = `${agentDisplayName(agent.agent, agent.model, agent.provider)} · ${terminalDisplayTitle(pane.terminalTitle ?? pane.title)}`;
+    const added = notifications.push({
+      id: `waiting:${sessionId}:${Date.now()}:${(responseNoticeSeq += 1)}`,
+      kind: "intervention",
+      interventionKind: "question",
+      title,
+      detail: null,
+      at: new Date().toISOString(),
+      sessionId,
+      acknowledged: false,
+      awaitingVisit: true,
+      awaitingAnswer: true,
+    });
+    if (added) maybeDesktopNotify(t("notifications.kind.question"), title);
+  }
+
+  /** 지금 보고 있는 pane인가 — 창이 앞에 있고 터미널 화면의 활성 탭이다. */
+  private lookingAt(leafId: string): boolean {
+    return (
+      typeof document !== "undefined" && !document.hidden && document.hasFocus() &&
+      useWorkbenchStore.getState().page === "terminal" && this.activeTabLeafIds().has(leafId)
+    );
+  }
+
+  /**
    * 터미널이 부른다(벨·OSC 9/777 알림 — terminalAttention.ts): 보고 있지 않은 터미널이면 알림센터에 올리고
    * 그 탭에 "확인 필요" 배지를 띄운다 — 창이 숨어 있으면 데스크톱 알림도. 보고 있는 pane(창이 앞에 있고
    * 터미널 화면의 활성 탭)이면 조용하다. 이미 와 보길 기다리는 알림(훅의 승인·응답 종료 포함)이 있는
@@ -2714,11 +2767,7 @@ export class SessionController {
    */
   private noticeTerminalAttention(leafId: string, sessionId: string, message: string | null): void {
     const pane = useWorkbenchStore.getState().panes[leafId];
-    if (!pane || pane.sessionId !== sessionId) return;
-    const watching =
-      typeof document !== "undefined" && !document.hidden && document.hasFocus() &&
-      useWorkbenchStore.getState().page === "terminal" && this.activeTabLeafIds().has(leafId);
-    if (watching) return;
+    if (!pane || pane.sessionId !== sessionId || this.lookingAt(leafId)) return;
     const notifications = useNotificationStore.getState();
     if (notifications.items.some((item) => item.kind === "intervention" && item.sessionId === sessionId && item.awaitingVisit)) return;
     const title = terminalDisplayTitle(pane.terminalTitle ?? pane.title);
@@ -2739,8 +2788,8 @@ export class SessionController {
 
   /**
    * 개입 신호의 화면 문구. 데몬이 올리는 저장 실패(터미널 기록 `journal_flush_failed`,
-   * 감사 원장 `ledger_write_failed`)만 여기서 언어별로 다시 쓴다 — 데몬은 영어 제목과
-   * 사유 원문만 보낸다. 설명은 사유에 붙인다.
+   * 감사 원장 `ledger_write_failed`)와 그 예고(`disk_low`, 사유 자리에 남은 크기)만 여기서
+   * 언어별로 다시 쓴다 — 데몬은 영어 제목과 사유 원문만 보낸다. 설명은 사유에 붙인다.
    */
   private interventionText(notice: InterventionNotice): { title: string; detail: string | null } {
     const reason = notice.detail ?? "";
@@ -2754,6 +2803,11 @@ export class SessionController {
         return {
           title: t("notifications.ledgerWriteFailed.title"),
           detail: t("notifications.ledgerWriteFailed.detail", { reason }),
+        };
+      case "disk_low":
+        return {
+          title: t("notifications.diskLow.title"),
+          detail: t("monitor.strip.diskLowDetail", { floor: formatGiB(JOURNAL_DISK_FLOOR_BYTES), free: reason }),
         };
       default:
         return { title: notice.title, detail: notice.detail ?? null };
@@ -2862,7 +2916,13 @@ export class SessionController {
       // 올 때마다 모든 pane을 갈아 끼워 header 전부가 다시 그려졌다.
       if (!sameAgentStatus(pane.agent ?? null, next)) {
         if (responseFinished(pane.agent ?? null, next)) this.noticeResponseFinished(pane, next);
+        if (startedWaiting(pane.agent ?? null, next)) this.noticeAgentWaiting(pane, next);
+        // 감지가 한 틱 빈 것(null)은 답이 아니다 — 다른 상태를 알릴 때만 기다림을 끝낸다.
+        if (next && pane.sessionId && agentActivityFromStatus(next.session_status) !== "waiting") {
+          useNotificationStore.getState().answered(pane.sessionId);
+        }
         store.paneAgent(pane.leafId, next);
+        if (next) rememberClaudeProvider(next);
       }
       // 배경 tint는 변화 여부와 무관하게 항상 최신으로 맞춘다 — 뷰가 이후에
       // 만들어지는 경우(앱 복원·미뤄진 attach) registry가 저장된 값을 적용한다.
@@ -3487,6 +3547,8 @@ export class SessionController {
       grid?: { cols: number; rows: number } | null;
       shell?: ShellSpec;
       transportGeneration?: number;
+      /** 대화가 돌던 제공자로 열 수 없어 설정의 라우팅으로 다시 시도한다. */
+      followClaudeSetting?: boolean;
     } = {},
   ): Promise<void> {
     const store = useWorkbenchStore.getState();
@@ -3607,14 +3669,20 @@ export class SessionController {
     };
     // Claude 재개만 제공자 라우팅 대상이다(일반 셸·셸 프로필은 아니다). 선택자만
     // 실린다 — 키는 데몬이 실행 시점에 넣으므로 요청·지문·제목에 남지 않는다.
+    // 대화가 돌던 제공자를 알면 설정보다 앞선다(claudeProviderMemory).
+    const ownProvider = shell.agent === "claude" && pane.resume && !options.followClaudeSetting
+      ? rememberedClaudeProvider(pane.resume.agentSessionId)
+      : null;
     if (shell.agent === "claude") {
+      const prefs = usePreferences.getState();
       const routing = claudeProviderFor(
         "claude",
-        usePreferences.getState(),
+        ownProvider ? { ...prefs, claudeProvider: ownProvider } : prefs,
         useWorkbenchStore.getState().claudeProviderRouting,
         useWorkbenchStore.getState().claudeMinimaxRouting,
       );
       if (!routing.ok) {
+        if (ownProvider) return this.launchShell(leafId, cwd, { ...options, followClaudeSetting: true });
         // 구 데몬은 claude_provider를 모른다 — Anthropic으로 조용히 떨어지지
         // 않고 거절한다(사용자는 GLM으로 도는 줄 알고 Anthropic 사용량을 쓴다).
         this.detachedPendingLaunches.delete(leafId);
@@ -3739,6 +3807,11 @@ export class SessionController {
       await this.attachPane(leafId, outcome.session_id);
     } catch (error) {
       this.detachedPendingLaunches.delete(leafId);
+      // 앱에 키가 없는 등으로 그 제공자로 라우팅할 수 없으면 설정을 따른다 — 사용자가 자기
+      // 환경 변수로 붙인 GLM 대화는 앱 키 없이 돌고 있었으므로 라우팅 없이 열어야 한다.
+      if (ownProvider && claudeProviderErrorMessage(error) !== null) {
+        return this.launchShell(leafId, cwd, { ...options, followClaudeSetting: true });
+      }
       if (reserved) {
         useWorkbenchStore.setState((state) => {
           const current = state.panes[leafId];
@@ -6505,14 +6578,15 @@ export class SessionController {
   }
 
   private handoffRequest(target: HandoffCandidate, cwd: string, requestId: string): LaunchRequest {
-    const stored = usePreferences.getState();
-    // MiniMax는 전환 대상이 아니다 — "Claude" 후보는 Anthropic 한도로 고른 것이므로 그 계정으로 연다.
-    const prefs = stored.claudeProvider === "minimax-m-plan" ? { ...stored, claudeProvider: "anthropic" as const } : stored;
-    const providerPrefs = target.provider === "zai" && target.selection.model
-      ? { ...prefs, zaiMainModel: target.selection.model } : prefs;
-    const routing = claudeProviderFor(target.kind, providerPrefs, useWorkbenchStore.getState().claudeProviderRouting);
+    const prefs = usePreferences.getState();
+    const model = target.selection.model;
+    const providerPrefs = { ...prefs, ...(model && target.provider === "zai" ? { zaiMainModel: model } : {}),
+      ...(model && target.provider === "minimax" ? { minimaxMainModel: model } : {}) };
+    const { claudeProviderRouting, claudeMinimaxRouting } = useWorkbenchStore.getState();
+    const routing = claudeProviderFor(target.kind, providerPrefs, claudeProviderRouting, claudeMinimaxRouting);
     if (!routing.ok) throw new Error(t(CLAUDE_PROVIDER_DAEMON_OUTDATED_KEY));
-    if ((routing.provider !== null) !== (target.provider === "zai")) throw new Error(t("handoff.changed"));
+    // 후보를 고른 뒤 라우팅 설정이 바뀌면 한도를 확인하지 않은 계정으로 열리므로 멈춘다.
+    if (target.kind === "claude" && CLAUDE_ROUTE_PROVIDERS[prefs.claudeProvider] !== target.provider) throw new Error(t("handoff.changed"));
     const args = target.kind === "codex" ? ["-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"'] : [];
     args.push(...handoffModelArgv(target.provider, target.selection));
     const argv = [...(target.interpreter?.scriptArgvPrefix ?? []),

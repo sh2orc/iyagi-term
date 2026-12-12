@@ -338,7 +338,10 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
       setPlacementNotice(notice);
       controller?.toast(notice);
     } catch {
-      if (active()) setPlacementNotice(failureMessage);
+      if (active()) {
+        setPlacementNotice(failureMessage);
+        controller?.toast(failureMessage);
+      }
     } finally {
       if (placementGeneration.current === generation) {
         placingRef.current = false;
@@ -354,7 +357,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
       {props.hosts ? <HostSelect manager={props.hosts} value={hostId} onChange={(value) => { placementGeneration.current += 1; placingRef.current = false; setPlacing(false); setPlacementNotice(null); setHostId(value); }} allowAuto /> : null}
       {hostId === AUTO_CUSTOM_HOST_ID ? (
         <details className="shell-resource-settings" open>
-          <summary>{t("hosts.customResources")}</summary>
+          <summary aria-label={t("hosts.customResources")} title={t("hosts.customResources")} />
           <div className="shell-resource-fields">
             <label>{t("hosts.resourceCpu")}<input type="text" inputMode="numeric" value={customResources.cpu} onChange={(event) => updateCustom({ cpu: event.target.value })} /></label>
             <label>{t("hosts.resourceMemory")}<input type="text" inputMode="decimal" value={customResources.memory} onChange={(event) => updateCustom({ memory: event.target.value })} /></label>
@@ -378,7 +381,7 @@ export function ShellPicker(props: ShellPickerProps): JSX.Element {
             {display(selected)}
           </>
         ) : (
-          `+ ${t("terminal.newTerminal")}`
+          <>+ <span className="toolbar-label-full">{t("terminal.newTerminal")}</span></>
         )}
       </button>
       {placementNotice ? <span role="status">{placementNotice}</span> : null}

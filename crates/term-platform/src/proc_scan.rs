@@ -134,7 +134,10 @@ fn trees_with_details(
     root_pids: &[u32],
 ) -> HashMap<u32, Vec<ProcessBrief>> {
     trees_with_details_using(cache, snapshot, root_pids, |pid| {
-        (crate::native_proc::exe_path(pid), crate::native_proc::argv(pid))
+        (
+            crate::native_proc::exe_path(pid),
+            crate::native_proc::argv(pid),
+        )
     })
 }
 
@@ -162,8 +165,8 @@ fn trees_with_details_using(
                         Some(details) => details.clone(),
                         None => {
                             let (exe, argv) = read(pid);
-                            let complete = exe.is_some()
-                                && argv.as_ref().is_some_and(|args| !args.is_empty());
+                            let complete =
+                                exe.is_some() && argv.as_ref().is_some_and(|args| !args.is_empty());
                             let details = (exe, argv.unwrap_or_default());
                             // A failed/early read may recover without a PID or
                             // process-name change; do not cache that miss.

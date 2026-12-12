@@ -239,7 +239,9 @@ pub async fn bridge_rpc(
     let wire = |error: RpcError| serde_json::to_value(error).unwrap_or_default();
     validate_rpc_id(&id).map_err(wire)?;
     if !is_allowed_method(&method) {
-        return Err(wire(invalid_argument("method is not allowed through the bridge")));
+        return Err(wire(invalid_argument(
+            "method is not allowed through the bridge",
+        )));
     }
     let conn = {
         let host = state
@@ -248,7 +250,10 @@ pub async fn bridge_rpc(
             .map_err(|error| wire(error.into_rpc()))?;
         let inner = host.lock().await;
         inner.control().ok_or_else(|| {
-            wire(RpcError::new(ErrorCode::DaemonUnavailable, "bridge is not connected"))
+            wire(RpcError::new(
+                ErrorCode::DaemonUnavailable,
+                "bridge is not connected",
+            ))
         })?
     };
     let result = match conn
@@ -295,7 +300,8 @@ pub async fn bridge_subscribe_session(
         inner.subscribe_session_with_guard(&session_id, &view_id, on_output, true)
     } else {
         inner.subscribe_session(&session_id, &view_id, on_output)
-    }.map_err(BridgeError::into_rpc)
+    }
+    .map_err(BridgeError::into_rpc)
 }
 
 /// Release the output channel of one view (pane closed/retried/disposed).
@@ -607,12 +613,10 @@ pub async fn minimax_api_key_status(
     state: State<'_, BridgeState>,
 ) -> Result<crate::bridge::subscriptions::KeyStatus, RpcError> {
     let data_dir = secret_data_dir(&state)?;
-    tokio::task::spawn_blocking(move || {
-        crate::bridge::subscriptions::minimax_key_status(&data_dir)
-    })
-    .await
-    .map_err(|_| invalid_argument("credential_store_error"))?
-    .map_err(invalid_argument)
+    tokio::task::spawn_blocking(move || crate::bridge::subscriptions::minimax_key_status(&data_dir))
+        .await
+        .map_err(|_| invalid_argument("credential_store_error"))?
+        .map_err(invalid_argument)
 }
 
 #[tauri::command]
@@ -759,7 +763,9 @@ mod tests {
         assert!(is_allowed_method("workload.launch_reserved_shell"));
         assert!(is_allowed_method("workload.launch_reserved_shell_arch"));
         assert!(is_allowed_method("workload.launch_reserved_shell_gpu_v1"));
-        assert!(is_allowed_method("workload.launch_reserved_shell_resources_v1"));
+        assert!(is_allowed_method(
+            "workload.launch_reserved_shell_resources_v1"
+        ));
         assert!(is_allowed_method("workload.cancel_queued_v1"));
         assert!(is_allowed_method("gateway.status"));
         assert!(is_allowed_method("gateway.set_policy"));
@@ -1120,7 +1126,13 @@ pub async fn shell_profiles_status(
                 target,
             )
         } else {
-            shell_profiles::status(home.as_deref(), &data_dir, binary.as_deref(), &model, &minimax)
+            shell_profiles::status(
+                home.as_deref(),
+                &data_dir,
+                binary.as_deref(),
+                &model,
+                &minimax,
+            )
         }
     })
     .await
@@ -1190,7 +1202,14 @@ pub async fn shell_profiles_remove(
     tokio::task::spawn_blocking(move || {
         let home = shell_profiles::home_dir().ok_or(ShellProfilesError::NoHome)?;
         if cfg!(windows) {
-            powershell_profiles::remove(&home, &data_dir, binary.as_deref(), &model, &minimax, target)
+            powershell_profiles::remove(
+                &home,
+                &data_dir,
+                binary.as_deref(),
+                &model,
+                &minimax,
+                target,
+            )
         } else {
             shell_profiles::remove(&home, &data_dir, binary.as_deref(), &model, &minimax)
         }

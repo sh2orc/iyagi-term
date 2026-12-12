@@ -273,6 +273,10 @@ fn detection_reports_installed_clis_and_start_gate_roles_without_storing_anythin
                 "suggested_provider_id":"anthropic",
                 "proven_model_id":null,
                 "models":[{"id":"opus","efforts":[]}],
+                // No GLM transcript here, so only the fixed MiniMax route is listed.
+                "alt_models":[{"provider_id":"minimax-m-plan","models":[
+                    {"id":"MiniMax-M4[1m]","efforts":[]},{"id":"MiniMax-M3.1-Flash","efforts":[]}
+                ]}],
                 "verified_roles":["lead","reviewer"],
                 "grade":claude_grade,
                 "experimental_roles":["lead","reviewer"]
@@ -662,16 +666,28 @@ fn claude_row_carries_its_zai_route_candidates_from_its_transcripts() {
         .unwrap();
     assert_eq!(
         claude.alt_models.as_deref().unwrap_or_default(),
-        vec![RuntimeAltModels {
-            provider_id: "zai-coding-plan".into(),
-            models: vec![ProbeModel {
-                id: "glm-5.3".into(),
-                efforts: ["low", "medium", "high", "xhigh", "max"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
-            }],
-        }]
+        vec![
+            RuntimeAltModels {
+                provider_id: "zai-coding-plan".into(),
+                models: vec![ProbeModel {
+                    id: "glm-5.3".into(),
+                    efforts: ["low", "medium", "high", "xhigh", "max"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                }],
+            },
+            RuntimeAltModels {
+                // A fixed set: this route needs no transcript to be offered.
+                provider_id: "minimax-m-plan".into(),
+                models: ["MiniMax-M4[1m]", "MiniMax-M3.1-Flash"]
+                    .map(|id| ProbeModel {
+                        id: id.into(),
+                        efforts: Vec::new()
+                    })
+                    .into(),
+            }
+        ]
     );
     assert!(typed
         .runtimes

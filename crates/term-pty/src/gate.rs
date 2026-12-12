@@ -354,10 +354,7 @@ mod deadline_tests {
 
         let mut slow = SlowStream(Cursor::new(frame));
         assert!(matches!(
-            recv_msg::<_, serde_json::Value>(
-                &mut slow,
-                Instant::now() + Duration::from_millis(2)
-            ),
+            recv_msg::<_, serde_json::Value>(&mut slow, Instant::now() + Duration::from_millis(2)),
             Err(GateError::Timeout)
         ));
     }

@@ -698,7 +698,7 @@ it.each([
 it("열린 패널의 항목 사이를 화살표·Home/End로 옮기고, 수정 키가 붙은 화살표는 두고 간다", () => {
   const store = useNotificationStore.getState();
   store.push({ ...notice, id: "guard:w3:10", title: "셋째", detail: "상세" });
-  // 초안 복사 단추도 항목 바로 아래에 있다 — 항목 단위로 움직여야 한다.
+  // 초안 복사 단추도 항목 안에 있다 — 항목 단위로 움직여야 한다.
   store.push({
     id: "automation:r1:-:ended:2", kind: "automation", title: "둘째", detail: "상세", draftText: "continue",
     at: "2026-12-06T23:00:00.000Z", sessionId: null, acknowledged: false,
@@ -710,7 +710,6 @@ it("열린 패널의 항목 사이를 화살표·Home/End로 옮기고, 수정 �
   const rows = [...el.querySelectorAll<HTMLElement>(".notif-item")];
   const main = rows.map((row) => row.querySelector<HTMLButtonElement>(":scope > button")!);
   expect(rows).toHaveLength(3);
-  expect(rows[1].querySelectorAll(":scope > button").length).toBeGreaterThan(1);
   const key = (target: Element, name: string, init: KeyboardEventInit = {}) => {
     const event = new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true, ...init });
     act(() => { target.dispatchEvent(event); });
@@ -722,7 +721,7 @@ it("열린 패널의 항목 사이를 화살표·Home/End로 옮기고, 수정 �
   key(main[0], "ArrowDown");
   expect(document.activeElement).toBe(main[1]);
   // 같은 항목의 다른 단추(초안 복사·상세)에서도 다음 항목으로 간다.
-  const copy = [...rows[1].querySelectorAll<HTMLButtonElement>(":scope > button")].at(-1)!;
+  const copy = rows[1].querySelector<HTMLButtonElement>(".notif-action")!;
   key(copy, "ArrowDown");
   expect(document.activeElement).toBe(main[2]);
   key(main[2], "ArrowDown");

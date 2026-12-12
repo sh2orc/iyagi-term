@@ -9,6 +9,7 @@
  * - 자동 일시정지 알림 — 가드가 스스로 정지시킨 순간만 한 번, "보호"는 보호 + 재개.
  * - 전송 점검 — 창이 숨은 동안 10초에 한 번, 결과는 공유 소식으로.
  * - 응답 종료 알림 — 보고 있지 않은 터미널의 에이전트가 응답을 마치면(작업 중 → idle) 한 번.
+ * - 질문·승인 대기 알림 — 보고 있지 않은 터미널의 에이전트가 답을 기다리기 시작하면(→ waiting) 한 번.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -688,14 +689,14 @@ describe("응답 종료 알림", () => {
   });
 
   it("보고 있는 pane이면, 그리고 응답 끝이 아닌 전환·다른 프로세스면 알리지 않는다 — 설정 화면은 보고 있는 게 아니다", async () => {
-    vi.stubGlobal("document", { hidden: false });
+    vi.stubGlobal("document", { hidden: false, hasFocus: () => true });
     const { status, turn } = await setup("t1");
     turn();
     expect(stops()).toEqual([]);
 
     useWorkbenchStore.setState({ activeTabId: "t2" });
     status(claude("busy"));
-    status(claude("waiting")); // 확인 대기는 훅 알림(권한·질문)이 따로 알린다
+    status(claude("waiting")); // 확인 대기는 응답 종료가 아니다 — 아래 "질문·승인 대기 알림"이 따로 알린다
     status(claude("busy"));
     status(claude("idle", 99)); // 다른 프로세스(재시작)의 첫 상태
     expect(stops()).toEqual([]);
@@ -724,5 +725,120 @@ describe("응답 종료 알림", () => {
     });
     turn();
     expect(stops()).toEqual([]);
+  });
+});
+
+describe("질문·승인 대기 알림", () => {
+  const claude = (status: string | null, extra: Partial<NonNullable<WorkloadSummary["agent"]>> = {}): WorkloadSummary["agent"] =>
+    ({ agent: "claude", pid: 42, detected_at_ms: 1, session_status: status, ...extra });
+  const items = () => useNotificationStore.getState().items;
+  const questions = () => items().filter((item) => item.interventionKind === "question");
+  const title = () => `${agentDisplayName("claude")} · build`;
+
+  afterEach(() => useAutomationStore.setState({ rules: [] }));
+
+  /** leaf-1(세션 s1, 탭 t1)에 Claude가 돈다. 지금 보는 탭은 activeTabId다. first는 앱이 처음 본 상태. */
+  async function setup(activeTabId: string, first: WorkloadSummary["agent"] = claude("busy")) {
+    const h = harness({ snapshot: () => ({ ...baseSnapshot, workloads: [workload({ agent: first })], queue: [] }) });
+    active = h.controller;
+    useWorkbenchStore.setState({
+      tabs: [
+        { kind: "terminal", id: "t1", title: "a", root: makeLeaf("leaf-1", "view-1", "s1") },
+        { kind: "terminal", id: "t2", title: "b", root: makeLeaf("leaf-2", "view-2", "s2") },
+      ],
+      activeTabId,
+      page: "terminal",
+      panes: { "leaf-1": pane({ terminalTitle: "build" }) },
+    });
+    await h.controller.restoreWorkspace();
+    const status = (agent: WorkloadSummary["agent"]) => h.emit({ kind: "workload.changed", payload: workload({ agent }) });
+    /** Claude의 Notification 훅 — 질문이든 승인이든 창이 뜬 지 약 6초 뒤에 같은 문구로 온다(2.1.346에서 확인). */
+    const hook = (id: string) => h.emit({
+      kind: "intervention.reported",
+      payload: {
+        reported_at: "2026-12-12T00:00:00Z", report_id: id, kind: "permission", title: "Claude needs your permission",
+        notification_type: "permission_prompt", source: "hook", pty_session_id: "s1",
+      },
+    });
+    return { status, hook };
+  }
+
+  it("훅이 없어도 다른 탭의 에이전트가 답을 기다리면 한 번 알리고, 답하면 배지를 끈 뒤 다음 질문을 새로 알린다", async () => {
+    const { status } = await setup("t2");
+    status(claude("waiting"));
+    expect(questions()).toEqual([
+      expect.objectContaining({ kind: "intervention", sessionId: "s1", title: title(), awaitingVisit: true, acknowledged: false }),
+    ]);
+    // 같은 기다림 안의 변화(모델 확인·한 틱 감지 공백)는 다시 알리지도, 배지를 끄지도 않는다.
+    status(claude("waiting", { effort: "high" }));
+    status(null);
+    status(claude("waiting"));
+    expect(questions()).toHaveLength(1);
+    expect(questions()[0].awaitingVisit).toBe(true);
+
+    // 이 탭에 오지 않고도 답이 갔다(휴대폰 등) — 더 확인할 것이 없으니 배지를 끈다.
+    status(claude("busy"));
+    expect(questions()[0].awaitingVisit).toBe(false);
+    status(claude("waiting"));
+    expect(questions().map((item) => item.awaitingVisit)).toEqual([true, false]);
+  });
+
+  it("와 보지 않은 응답 종료가 있어도, 자동 입력이 겨누는 터미널이어도 질문은 알린다", async () => {
+    const { status } = await setup("t2");
+    status(claude("idle"));
+    expect(items().map((item) => item.interventionKind)).toEqual(["stop"]);
+    useAutomationStore.setState({
+      rules: [{ rule_id: "r1", status: "active", targets: [{ session_id: "s1", phase: "watching" }] } as unknown as AutomationRule],
+    });
+    status(claude("waiting"));
+    expect(items().map((item) => item.interventionKind)).toEqual(["question", "stop"]);
+  });
+
+  it("보고 있는 터미널이면 조용하고, 다른 앱을 보고 있으면 활성 탭이어도 알린다", async () => {
+    let focused = true;
+    vi.stubGlobal("document", { hidden: false, hasFocus: () => focused });
+    const { status } = await setup("t1");
+    status(claude("waiting"));
+    expect(items()).toEqual([]);
+    status(claude("busy"));
+    focused = false;
+    status(claude("waiting"));
+    expect(questions()).toHaveLength(1);
+  });
+
+  it("창이 숨어 있으면 데스크톱 알림을 띄운다", async () => {
+    vi.stubGlobal("document", { hidden: true });
+    const shown: Array<{ title: string; body?: string }> = [];
+    vi.stubGlobal("Notification", Object.assign(function (this: unknown, heading: string, options?: NotificationOptions) {
+      shown.push({ title: heading, body: options?.body });
+    }, { permission: "granted" }));
+    const { status, hook } = await setup("t1");
+    status(claude("waiting"));
+    hook("h1");
+    expect(shown).toEqual([{ title: t("notifications.kind.question"), body: title() }]);
+  });
+
+  it("앱을 켰을 때 이미 기다리던 에이전트와 다른 프로세스의 첫 상태는 기준으로만 삼는다", async () => {
+    const { status } = await setup("t2", claude("waiting"));
+    status(claude("waiting", { effort: "high" }));
+    status(claude("busy"));
+    status(claude("waiting", { pid: 99 }));
+    expect(items()).toEqual([]);
+  });
+
+  it("훅 알림과 겹치지 않는다 — 뒤에 온 훅은 더하지 않고, 훅이 먼저면 상태 알림을 더하지 않는다", async () => {
+    const { status, hook } = await setup("t2");
+    status(claude("waiting"));
+    hook("h1");
+    // 와 보고도 답하지 않은 동안 온 훅도 같은 기다림이다.
+    useNotificationStore.getState().visitSessions(["s1"]);
+    hook("h2");
+    expect(items().map((item) => item.interventionKind)).toEqual(["question"]);
+
+    status(claude("busy"));
+    hook("h3"); // 상태로 알린 기다림이 끝났다 — 훅 알림은 예전처럼 오른다
+    expect(items().map((item) => item.id)[0]).toBe("h3");
+    status(claude("waiting"));
+    expect(items()).toHaveLength(2);
   });
 });

@@ -1945,8 +1945,13 @@ pub(crate) mod journal_release_tests {
         let stale = ViewId::generate();
         let conn = ConnectionId::generate();
         let view = |id: &ViewId, epoch: &str, next_seq| ViewEntry {
-            view_id: id.clone(), access: AttachAccess::Writer, client_label: None,
-            conn: conn.clone(), epoch: epoch.to_owned(), next_seq, input_in_flight: false,
+            view_id: id.clone(),
+            access: AttachAccess::Writer,
+            client_label: None,
+            conn: conn.clone(),
+            epoch: epoch.to_owned(),
+            next_seq,
+            input_in_flight: false,
         };
         let mut flow = session.flow.lock().unwrap();
         {
@@ -1965,15 +1970,30 @@ pub(crate) mod journal_release_tests {
         });
         started_rx.recv().unwrap();
         // Simulate the attach while holding the same flow lock as session_attach.
-        session.views.lock().unwrap().insert(id.clone(), view(&id, "new", 5));
+        session
+            .views
+            .lock()
+            .unwrap()
+            .insert(id.clone(), view(&id, "new", 5));
         flow.attach_view(id.clone(), "new");
         drop(flow);
         let removed = worker.join().unwrap();
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].view_id, stale);
-        assert_eq!(session.views.lock().unwrap().get(&id).map(|v| v.epoch.as_str().to_owned()), Some("new".to_owned()));
+        assert_eq!(
+            session
+                .views
+                .lock()
+                .unwrap()
+                .get(&id)
+                .map(|v| v.epoch.as_str().to_owned()),
+            Some("new".to_owned())
+        );
         assert_eq!(*session.owner_view.lock().unwrap(), Some(id.clone()));
-        assert_eq!(session.flow.lock().unwrap().view_epoch(&id).as_deref(), Some("new"));
+        assert_eq!(
+            session.flow.lock().unwrap().view_epoch(&id).as_deref(),
+            Some("new")
+        );
         assert!(session.flow.lock().unwrap().can_send(&id));
     }
 
@@ -2187,7 +2207,9 @@ mod data_queue_tests {
             .lock()
             .unwrap()
             .attach_view(view_id.clone(), "epoch");
-        let records: Vec<_> = (1..=4).map(|seq| JournalRecord::output(seq, b"x")).collect();
+        let records: Vec<_> = (1..=4)
+            .map(|seq| JournalRecord::output(seq, b"x"))
+            .collect();
 
         assert!(!deliver_records(&state, &session, &records[2..], 4));
         assert!(rx.try_recv().is_err(), "nothing past the cursor");

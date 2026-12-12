@@ -5,7 +5,7 @@
     {"id":"S02","entity":"mission","from":"running","to":"completed","allowed":true},
     {"id":"S03","entity":"mission","from":"draft","to":"completed","allowed":false},
     {"id":"S04","entity":"mission","from":"completed","to":"running","allowed":false},
-    {"id":"S05","entity":"mission","from":"running","to":"paused","allowed":false},
+    {"id":"S05","entity":"mission","from":"running","to":"paused","allowed":true},
     {"id":"S06","entity":"mission","from":"pausing","to":"paused","allowed":true},
     {"id":"S07","entity":"mission","from":"stopping","to":"cancelled","allowed":true},
     {"id":"S08","entity":"task","from":"planned","to":"succeeded","allowed":false},
@@ -20,7 +20,7 @@
     {"id":"S17","entity":"run","from":"unknown","to":"running","allowed":false},
     {"id":"S18","entity":"run","from":"running","to":"succeeded","allowed":true},
     {"id":"S19","entity":"run","from":"stopping","to":"succeeded","allowed":false},
-    {"id":"S20","entity":"run","from":"running","to":"cancelled","allowed":false}
+    {"id":"S20","entity":"run","from":"running","to":"cancelled","allowed":true}
   ],
   "plans": [
     {"id":"P01","tasks":[{"id":"a","mission":"m","deps":[]},{"id":"b","mission":"m","deps":["a"]},{"id":"c","mission":"m","deps":["a"]}],"expected":"ok"},

@@ -1606,7 +1606,10 @@ mod tests {
         };
         let direct = resolved.env.clone();
         assert!(!gateway.rewire(&mut resolved, &workload, &session));
-        assert_eq!(resolved.env, direct, "MiniMax never goes through the Z.ai upstream");
+        assert_eq!(
+            resolved.env, direct,
+            "MiniMax never goes through the Z.ai upstream"
+        );
         resolved.provider = ClaudeProvider::ZaiCodingPlan {
             main_model: "glm-5.3[1m]".into(),
         };

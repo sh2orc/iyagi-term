@@ -186,7 +186,7 @@ impl ProtocolPeer for SupervisedPeer {
                             } else {
                                 PeerEvent::ConnectionLost
                             }
-                        })
+                        });
                 }
                 Err(InboxError::Overflow) => return PeerEvent::Overcap,
                 Err(InboxError::Closed) => return PeerEvent::Eof,

@@ -16,10 +16,10 @@ use bridge::commands::{
     claude_usage_apply, claude_usage_remove, claude_usage_status, codex_hooks_apply,
     codex_hooks_remove, codex_hooks_status, kimi_api_key_remove, kimi_api_key_set,
     kimi_api_key_status, minimax_api_key_remove, minimax_api_key_set, minimax_api_key_status,
-    shell_profiles_apply, shell_profiles_remove, shell_profiles_status,
-    subscription_usage_refresh, system_git_branch, system_list_clis, system_list_shells,
-    system_locate_program, system_query_version, zai_api_key_remove, zai_api_key_set,
-    zai_api_key_status, zai_key_pool_add, zai_key_pool_list, zai_key_pool_remove,
+    shell_profiles_apply, shell_profiles_remove, shell_profiles_status, subscription_usage_refresh,
+    system_git_branch, system_list_clis, system_list_shells, system_locate_program,
+    system_query_version, zai_api_key_remove, zai_api_key_set, zai_api_key_status,
+    zai_key_pool_add, zai_key_pool_list, zai_key_pool_remove,
 };
 use bridge::hosts::{hosts_add, hosts_list, hosts_remove, hosts_rename};
 use bridge::ime::{ime_state, ime_toggle};

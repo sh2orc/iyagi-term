@@ -56,6 +56,14 @@ export async function openExternal(raw: string, deps: OpenExternalDeps = {}): Pr
   }
 }
 
+/** 주소에 띄어 쓰지 않고 이어 쓰는 조사와 서술어. */
+const PARTICLE =
+  "(?:에서|에|으로|로|까지|부터)(?:는|도|만|의|부터)?|[은는이가을를와과의도만]|이?나|입니다|이에요|예요|이다|이고|이며|인데|이?라[고는]";
+/** 호스트·포트 바로 뒤의 한글은 주소일 수 없다 — "http://localhost:3000에서"는 링크가 되지도 않았다. */
+const AFTER_HOST = /^(https?:\/\/[^/?#]*[a-z0-9\]])[가-힣]+$/i;
+/** 경로에는 한글이 올 수 있어(…/wiki/서울, …/2024년) 영문·숫자·닫는 괄호나 맨 앞 `/` 뒤에 붙은 조사만 뺀다. */
+const AFTER_PATH = new RegExp(`^(https?://[^/?#]*(?:/|[/?#].*[a-z0-9)\\]]))(?:${PARTICLE})$`, "i");
+
 /** https/http URL 후보 추출(링크 provider용). */
 export function findUrls(text: string): Array<{ start: number; end: number; url: string }> {
   const results: Array<{ start: number; end: number; url: string }> = [];
@@ -87,8 +95,8 @@ export function findUrls(text: string): Array<{ start: number; end: number; url:
         depth--;
       }
     }
-    // 문장 끝 구두점("…/repo." "…/a,")은 주소가 아니다 — 밑줄 범위(end)도 같이 줄인다.
-    const raw = match[0].slice(0, end).replace(/[.,;:!?]+$/, "");
+    // 문장 끝 구두점("…/repo." "…/a,")과 이어 쓴 조사("…/repo를")는 주소가 아니다 — 밑줄 범위(end)도 같이 줄인다.
+    const raw = match[0].slice(0, end).replace(/[.,;:!?]+$/, "").replace(AFTER_HOST, "$1").replace(AFTER_PATH, "$1");
     const url = sanitizeUrl(raw);
     if (url) results.push({ start: match.index, end: match.index + raw.length, url });
   }

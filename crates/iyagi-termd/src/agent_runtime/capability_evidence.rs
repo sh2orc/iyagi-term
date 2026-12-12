@@ -311,6 +311,14 @@ pub fn adapter_supports_route(binding: &Binding) -> bool {
                     AuthRoute::Local | AuthRoute::Custom => false,
                 }
         }
+        // Key store only, and only the models the endpoint accepts.
+        RuntimeKind::Claude
+            if binding.provider_id == crate::claude_provider::MINIMAX_PROVIDER_ID =>
+        {
+            binding.auth_route == AuthRoute::Subscription
+                && refs == (false, false)
+                && term_contracts::launch::is_valid_minimax_main_model(&binding.model_id)
+        }
         RuntimeKind::Claude => matches!(
             (binding.provider_id.as_str(), binding.auth_route, refs),
             ("anthropic", AuthRoute::Subscription, (false, false))
@@ -710,6 +718,45 @@ mod tests {
             caps.structured_result.reason_code.as_deref(),
             Some("experimental_opt_in")
         );
+    }
+
+    #[test]
+    fn minimax_launches_only_from_the_key_store_with_a_documented_model() {
+        let mut binding = crate::agent_runtime::fake::fake_binding();
+        binding.runtime = RuntimeKind::Claude;
+        binding.provider_id = "minimax-m-plan".into();
+        binding.model_id = "MiniMax-M4[1m]".into();
+        binding.auth_route = AuthRoute::Subscription;
+        binding.credential_ref = None;
+        binding.endpoint_ref = None;
+        // The Anthropic route's evidence must not vouch for this one.
+        assert!(
+            !capabilities_for_binding(&binding, OS_MACOS, Some("2.1.276"))
+                .structured_result
+                .supported
+        );
+        binding.experimental_version = Some("2.1.276".into());
+        assert!(experimental_applies(&binding));
+        for broken in [
+            Binding {
+                model_id: "glm-5.3".into(),
+                ..binding.clone()
+            },
+            Binding {
+                auth_route: AuthRoute::ApiKey,
+                ..binding.clone()
+            },
+            Binding {
+                credential_ref: Some("keyring:other".into()),
+                ..binding.clone()
+            },
+            Binding {
+                runtime: RuntimeKind::Opencode,
+                ..binding.clone()
+            },
+        ] {
+            assert!(!adapter_supports_route(&broken), "{broken:?}");
+        }
     }
 
     #[test]

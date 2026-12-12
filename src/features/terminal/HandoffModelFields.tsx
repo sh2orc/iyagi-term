@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
-import { CLI_MODEL_DEFAULT, HANDOFF_PROVIDERS, usePreferences, validHandoffModel, ZAI_MAIN_MODELS, type HandoffModel, type HandoffProvider } from "../../store/preferences";
+import { CLI_MODEL_DEFAULT, HANDOFF_PROVIDERS, MINIMAX_MAIN_MODELS, usePreferences, validHandoffModel, ZAI_MAIN_MODELS, type HandoffModel, type HandoffProvider } from "../../store/preferences";
 import type { DetectedRuntime } from "../../generated/DetectedRuntime";
 import type { RuntimeDetectResult } from "../../generated/RuntimeDetectResult";
 import { getManagedRunDeps } from "../workloads/managedRunDeps";
 import { compactModelLabel } from "./agentModel";
 
-const routeNames = { opencode: "OpenCode", kimi: "Kimi Code", codex: "Codex", claude: "Claude Code", zai: "Claude Code · Z.ai Coding Plan" };
-/** Claude Code, Codex and Z.ai have fixed model sets; OpenCode and Kimi report their own list. */
+export const routeNames = { opencode: "OpenCode", kimi: "Kimi Code", codex: "Codex", claude: "Claude Code", zai: "Claude Code · Z.ai Coding Plan", minimax: "Claude Code · MiniMax M Plan" };
+/** Claude Code, Codex, Z.ai and MiniMax have fixed model sets; OpenCode and Kimi report their own list. */
 // shortcut: copied from Codex 0.174.0's catalog (~/.codex/models_cache.json, 2026-12-08); update when Codex ships new models.
 const GPT_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const CODEX_EFFORTS: Readonly<Record<string, readonly string[]>> = {
@@ -20,6 +20,7 @@ const FIXED_MODELS: Partial<Record<HandoffProvider, readonly string[]>> = {
     "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6"],
   codex: Object.keys(CODEX_EFFORTS),
   zai: ZAI_MAIN_MODELS,
+  minimax: MINIMAX_MAIN_MODELS,
 };
 /** Select value for "type it in"; `<` never appears in a valid model id or effort. */
 const TYPED = "<typed>";

@@ -177,7 +177,12 @@ impl ChunkGuard {
     pub fn claim(&self) -> bool {
         self.0
             .claim
-            .compare_exchange(GUARD_PENDING, GUARD_CLAIMED, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                GUARD_PENDING,
+                GUARD_CLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
     }
 
@@ -186,7 +191,12 @@ impl ChunkGuard {
     pub fn abandon(&self) -> bool {
         self.0
             .claim
-            .compare_exchange(GUARD_PENDING, GUARD_ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                GUARD_PENDING,
+                GUARD_ABANDONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
     }
 }
@@ -914,7 +924,10 @@ mod tests {
         let deadline = Instant::now();
         let claimed = ChunkGuard::new(7, || true, deadline);
         assert!(claimed.claim());
-        assert!(!claimed.abandon(), "a claimed chunk can no longer be abandoned");
+        assert!(
+            !claimed.abandon(),
+            "a claimed chunk can no longer be abandoned"
+        );
         let abandoned = ChunkGuard::new(7, || true, deadline);
         assert!(abandoned.abandon());
         assert!(!abandoned.claim(), "an abandoned chunk is never written");
@@ -927,7 +940,11 @@ mod tests {
             DedupBegin::Replay(InputOutcome::Refused(GuardRefusal::OutputChanged))
         );
         d.refused("never-seen", GuardRefusal::Expired);
-        assert_eq!(d.get("never-seen"), None, "update-only like complete/unknown");
+        assert_eq!(
+            d.get("never-seen"),
+            None,
+            "update-only like complete/unknown"
+        );
     }
 
     // -- resize coalescer ---------------------------------------------------

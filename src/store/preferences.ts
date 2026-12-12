@@ -103,7 +103,7 @@ function acceptZaiMainModel(value: unknown): ZaiMainModel | null {
   return isValidZaiMainModel(model) ? model : null;
 }
 
-export const HANDOFF_PROVIDERS = ["codex", "claude", "zai", "opencode", "kimi"] as const;
+export const HANDOFF_PROVIDERS = ["codex", "claude", "zai", "minimax", "opencode", "kimi"] as const;
 export type HandoffProvider = typeof HANDOFF_PROVIDERS[number];
 export interface HandoffModel {
   model: string;
@@ -114,6 +114,7 @@ export const CLI_MODEL_DEFAULT: HandoffModel = { model: "", effort: "" };
 
 export function validHandoffModel(provider: HandoffProvider, value: HandoffModel): boolean {
   const modelOK = !value.model || (provider === "zai" ? isValidZaiMainModel(value.model)
+    : provider === "minimax" ? MINIMAX_MAIN_MODELS.includes(value.model)
     : /^[a-zA-Z0-9][a-zA-Z0-9._:/[\]-]{0,127}$/.test(value.model));
   if (provider === "opencode" && value.model && !/^[^/]+\/.+/.test(value.model)) return false;
   if (provider === "kimi" && value.effort && !["low", "medium", "high", "xhigh", "max"].includes(value.effort)) return false;

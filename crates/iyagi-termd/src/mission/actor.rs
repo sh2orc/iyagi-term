@@ -653,7 +653,8 @@ impl MissionActor {
                         }
                     }
                 }
-                let waited = live.waited + live.waiting.map_or(Duration::ZERO, |since| since.elapsed());
+                let waited =
+                    live.waited + live.waiting.map_or(Duration::ZERO, |since| since.elapsed());
                 if !remove
                     && live.started.elapsed().saturating_sub(waited) >= live.timeout
                     && live.interrupted.is_none()
@@ -1061,7 +1062,10 @@ impl MissionActor {
         if let Some(mut workspace) = snapshot
             .workspaces
             .iter()
-            .find(|w| Some(&w.id) == run.workspace_id.as_ref() && w.writer_run_id.as_ref() == Some(&run.id))
+            .find(|w| {
+                Some(&w.id) == run.workspace_id.as_ref()
+                    && w.writer_run_id.as_ref() == Some(&run.id)
+            })
             .cloned()
         {
             workspace.writer_run_id = None;

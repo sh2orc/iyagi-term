@@ -151,6 +151,7 @@ pub async fn handoff_usage(provider: &str, hook_dir: &Path, root: &Path) -> Opti
         "codex" | "opencode" => read_codex(true).await,
         "claude" => read_claude(hook_dir, true).await,
         "zai" => read_zai(root).await,
+        "minimax" => read_minimax(root).await,
         "kimi" => crate::kimi::handoff_usage().await,
         _ => return None,
     })
@@ -484,6 +485,7 @@ async fn claude_transaction(program: &str) -> Result<ProviderUsage, &'static str
             "user",
         ])
         .current_dir(std::env::temp_dir())
+        .envs(crate::system::path_env_for(Path::new(program)).map(|path| ("PATH", path)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -698,7 +700,13 @@ async fn fetch_keyed_json(
 ) -> Result<Value, ProviderUsage> {
     let stored = match tokio::task::spawn_blocking(move || store.read()).await {
         Ok(stored) => stored,
-        Err(_) => return Err(ProviderUsage::error(provider, name, "credential_store_error")),
+        Err(_) => {
+            return Err(ProviderUsage::error(
+                provider,
+                name,
+                "credential_store_error",
+            ))
+        }
     };
     let key = match stored {
         Ok(Some(key)) => key,
@@ -707,7 +715,13 @@ async fn fetch_keyed_json(
             out.status = "notConfigured";
             return Err(out);
         }
-        Err(_) => return Err(ProviderUsage::error(provider, name, "credential_store_error")),
+        Err(_) => {
+            return Err(ProviderUsage::error(
+                provider,
+                name,
+                "credential_store_error",
+            ))
+        }
     };
     let header = if bearer { format!("Bearer {key}") } else { key };
     let Ok(mut auth) = HeaderValue::from_str(&header) else {
@@ -740,8 +754,7 @@ async fn fetch_keyed_json(
 /// MiniMax M Plan (formerly Token/Coding Plan) 5-hour and weekly windows.
 /// shortcut: global host only (api.minimax.io); a Mainland China key gets
 /// `auth_failed` — add the minimaxi.com host if someone needs it.
-const MINIMAX_QUOTA_URL: &str =
-    "https://api.minimax.io/backend/account/token_plan/remains_percent";
+const MINIMAX_QUOTA_URL: &str = "https://api.minimax.io/backend/account/token_plan/remains_percent";
 
 async fn read_minimax(secrets_data_dir: &Path) -> ProviderUsage {
     let value = match fetch_keyed_json(
@@ -761,7 +774,10 @@ async fn read_minimax(secrets_data_dir: &Path) -> ProviderUsage {
 
 fn parse_minimax(value: &Value) -> ProviderUsage {
     // 1016 invalid key, 1003 key not allowed / group mismatch (a pay-as-you-go key).
-    match value.pointer("/base_resp/status_code").and_then(Value::as_i64) {
+    match value
+        .pointer("/base_resp/status_code")
+        .and_then(Value::as_i64)
+    {
         None | Some(0) => {}
         Some(1016 | 1003) => return ProviderUsage::error("minimax", "MiniMax", "auth_failed"),
         Some(_) => return ProviderUsage::error("minimax", "MiniMax", "provider_error"),
@@ -775,14 +791,29 @@ fn parse_minimax(value: &Value) -> ProviderUsage {
         ("7d", "current_weekly", "weekly_end_time", 10_080),
     ] {
         // Status 3 = no limit on this window.
-        if entry.get(format!("{prefix}_status")).and_then(Value::as_i64) == Some(3) {
+        if entry
+            .get(format!("{prefix}_status"))
+            .and_then(Value::as_i64)
+            == Some(3)
+        {
             continue;
         }
-        let Some(used) = entry.get(format!("{prefix}_used_percent")).and_then(percent) else {
+        let Some(used) = entry
+            .get(format!("{prefix}_used_percent"))
+            .and_then(percent)
+        else {
             continue;
         };
         let reset = entry.get(end).and_then(Value::as_u64).map(normalize_epoch);
-        windows.push(make_window(id.into(), id.into(), used, Some(duration), reset, None, None));
+        windows.push(make_window(
+            id.into(),
+            id.into(),
+            used,
+            Some(duration),
+            reset,
+            None,
+            None,
+        ));
     }
     if windows.is_empty() {
         return ProviderUsage::unavailable("minimax", "MiniMax", "no_data");
@@ -801,9 +832,15 @@ fn parse_minimax(value: &Value) -> ProviderUsage {
 
 /// `"8%"`, `"8"` or `8`.
 fn percent(value: &Value) -> Option<f64> {
-    value
-        .as_f64()
-        .or_else(|| value.as_str()?.trim().trim_end_matches('%').trim().parse().ok())
+    value.as_f64().or_else(|| {
+        value
+            .as_str()?
+            .trim()
+            .trim_end_matches('%')
+            .trim()
+            .parse()
+            .ok()
+    })
 }
 
 pub fn minimax_key_status(data_dir: &Path) -> Result<KeyStatus, &'static str> {
@@ -1075,6 +1112,20 @@ mod tests {
         let old =
             parse_claude_usage(&json!({"rate_limits":{"five_hour":{"utilization":25}}})).unwrap();
         assert_eq!(old.windows.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_usage_reads_an_npm_install_whose_node_is_not_on_the_inherited_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = json!({"type": "control_response", "response": {
+            "request_id": "iyagi-usage", "subtype": "success",
+            "response": {"rate_limits": {"five_hour": {"utilization": 25}}}
+        }});
+        let body = format!("read request; echo '{reply}'");
+        let claude = crate::system::npm_launcher(dir.path(), "claude", &body);
+        let usage = claude_transaction(&claude).await.unwrap();
+        assert_eq!(usage.windows[0].remaining_percent, 75.0);
     }
 
     #[tokio::test]

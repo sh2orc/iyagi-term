@@ -561,7 +561,9 @@ mod tests {
         json.as_object_mut()
             .unwrap()
             .remove("claude_provider_routing");
-        json.as_object_mut().unwrap().remove("claude_minimax_routing");
+        json.as_object_mut()
+            .unwrap()
+            .remove("claude_minimax_routing");
         let caps: Capabilities = serde_json::from_value(json).unwrap();
         assert!(!caps.claude_provider_routing && !caps.claude_minimax_routing);
 

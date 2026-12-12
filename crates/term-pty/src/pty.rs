@@ -575,7 +575,11 @@ impl PtyHandle {
         // Acquire the fallible writer before creating a child: otherwise a
         // writer error can leave an untracked process after returning Err.
         let (writer, child) = spawn_order::writer_before_spawn(
-            || pair.master.take_writer().map_err(|e| PtyError::Io(e.to_string())),
+            || {
+                pair.master
+                    .take_writer()
+                    .map_err(|e| PtyError::Io(e.to_string()))
+            },
             || pair.slave.spawn_command(cmd).map_err(spawn_error),
         )?;
         // The first child now owns the slave side; keeping our slave open
@@ -1036,13 +1040,20 @@ mod tests {
         let result = ready_rx.recv_timeout(std::time::Duration::from_secs(3));
         let _ = pty.kill();
         pty.close();
-        assert!(matches!(result, Ok(Ok(b'R'))), "unexpected PTY output: {result:?}");
+        assert!(
+            matches!(result, Ok(Ok(b'R'))),
+            "unexpected PTY output: {result:?}"
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn pty_reports_a_shell_exiting_without_input() {
-        let argv = vec!["/bin/sh".to_string(), "-c".to_string(), "exit 0".to_string()];
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "exit 0".to_string(),
+        ];
         let pty = PtyHandle::spawn(80, 24, "/bin/sh", &argv, &BTreeMap::new(), &[], None)
             .expect("spawn shell");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -1090,16 +1101,25 @@ mod tests {
                 if !sent && output.windows(5).any(|part| part == b"READY") {
                     sent = pty.write_input(b"writer-order-test\n").is_ok();
                 }
-                if output.windows(21).any(|part| part == b"ACK:writer-order-test") {
+                if output
+                    .windows(21)
+                    .any(|part| part == b"ACK:writer-order-test")
+                {
                     break;
                 }
             }
         }
         let _ = pty.kill();
         pty.close();
-        assert!(sent, "shell never became ready: {:?}", String::from_utf8_lossy(&output));
         assert!(
-            output.windows(21).any(|part| part == b"ACK:writer-order-test"),
+            sent,
+            "shell never became ready: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(
+            output
+                .windows(21)
+                .any(|part| part == b"ACK:writer-order-test"),
             "shell did not acknowledge input: {:?}",
             String::from_utf8_lossy(&output)
         );

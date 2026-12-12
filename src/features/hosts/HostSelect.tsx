@@ -64,11 +64,14 @@ export function HostSelect({ manager, value, onChange, allowLocal = true, allowA
       : host.name;
   };
   const selectedHost = hosts.find((host) => host.host_id === value);
+  const label = ariaLabel ?? t("hosts.select");
+  const local = value === LOCAL_HOST_ID;
   return (
-    <span className="host-select-control">
+    // 좁은 창의 상단에서는 이 컴퓨터가 아이콘만 남는다(hosts.css) — 무엇인지 툴팁으로 읽을 수 있게 한다.
+    <span className={local ? "host-select-control is-local" : "host-select-control"} title={local ? `${label}: ${t("hosts.local")}` : undefined}>
       <select
         className="host-select"
-        aria-label={ariaLabel ?? t("hosts.select")}
+        aria-label={label}
         aria-describedby={selectedHost ? detailId : undefined}
         title={selectedHost ? hostLabel(selectedHost) : value === AUTO_COMBINED_HOST_ID ? combinedLabel : undefined}
         value={value}
@@ -87,6 +90,12 @@ export function HostSelect({ manager, value, onChange, allowLocal = true, allowA
         {allowAuto ? <option value={AUTO_CUSTOM_HOST_ID}>{t("hosts.customResources")}</option> : null}
         {hosts.map((host) => <option key={host.host_id} value={host.host_id}>{hostLabel(host)}</option>)}
       </select>
+      {local ? (
+        <svg className="host-select-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="12" rx="1.5" />
+          <path d="M12 16v4M8 20h8" />
+        </svg>
+      ) : null}
       {selectedHost ? (
         <span id={detailId} className="host-select-detail">
           {selectedHost.name} · {selectedHost.direct_addr} · {selectedHost.host_id}

@@ -378,6 +378,7 @@ impl ReservationLedger {
     /// Recheck host telemetry after GPU discovery, then read disk headroom
     /// immediately before inserting the combined reservation.
     /// Callbacks run under the ledger lock and must not re-enter it.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_admit_and_reserve_disk_revalidated<F, G, H>(
         &self,
         host: &AdmissionHost,

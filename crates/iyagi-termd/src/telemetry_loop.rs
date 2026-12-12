@@ -376,7 +376,9 @@ fn refresh_workloads(state: &Arc<DaemonState>, now: u64) {
         };
         let Some(usage) = usage else { continue };
 
-        state.ledger.update_resident(&workload_id, admission_resident(&usage));
+        state
+            .ledger
+            .update_resident(&workload_id, admission_resident(&usage));
         state
             .usage_cache
             .lock()
@@ -614,7 +616,9 @@ fn refresh_shells(state: &Arc<DaemonState>, now: u64, observer: &mut ShellObserv
             telemetry.poll_workload(workload_id, now, UsageCoverage::ObservedTree)
         };
         let Some(usage) = usage else { continue };
-        state.ledger.update_resident(workload_id, admission_resident(&usage));
+        state
+            .ledger
+            .update_resident(workload_id, admission_resident(&usage));
         state
             .usage_cache
             .lock()

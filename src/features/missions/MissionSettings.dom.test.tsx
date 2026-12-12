@@ -878,3 +878,31 @@ it("저장소 칸에서 Enter로 확인한 뒤 초점을 그 칸으로 돌려준
     expect(document.activeElement).toBe(repo);
   } finally { handle.unmount(); }
 });
+
+it("MiniMax 모델은 제 그룹에만 나오고, 팀에 넣으려면 실험적 연결 동의를 받는다", async () => {
+  const client=stubDetect(installMockClient(),[
+    {...detectedRuntime("claude",[{id:"opus",efforts:[]}]),version:"2.1.271",grade:"verified",experimental_roles:[...teamRoles],
+      alt_models:[{provider_id:"zai-coding-plan",models:[{id:"glm-5.3",efforts:[]}]},
+        {provider_id:"minimax-m-plan",models:[{id:"MiniMax-M4[1m]",efforts:[]}]}]},
+  ]);
+  const save=vi.spyOn(client,"bindingSave");
+  const handle=renderUi(<MissionSettings client={client}/>);
+  try {
+    await flushAsync();
+    const card=handle.container.querySelector("[data-setting-id=missionTeams]")!;
+    const all=card.querySelector<HTMLSelectElement>(`select[aria-label="${t("missions.settings.allRoles")}"]`)!;
+    expect(roleGroups(all)).toEqual([
+      ["Claude Code",["opus"]],
+      ["Claude Code · Z.ai Coding Plan",["glm-5.3[1m]","glm-5.3-flash[1m]","glm-5.4[1m]","glm-5.3"]],
+      ["Claude Code · MiniMax M Plan",["MiniMax-M4[1m]"]],
+    ]);
+    expect(card.querySelector('[data-testid="team-hint-claude:minimax-m-plan"]')?.textContent).toBe(t("missions.settings.claudeMinimaxTeamHint"));
+    setValue(all,[...all.options].find(option=>option.textContent==="MiniMax-M4[1m]")!.value);
+    click(card.querySelector("[data-testid=team-experimental-consent]")!);
+    setValue(card.querySelector<HTMLInputElement>(`input[aria-label="${t("missions.settings.teamName")}"], input:not([type=checkbox])`)!,"MiniMax team");
+    click(buttonIn(card,"missions.settings.saveTeam"));
+    await flushAsync();
+    expect(save.mock.calls[0][0].binding).toMatchObject({runtime:"claude",provider_id:"minimax-m-plan",model_id:"MiniMax-M4[1m]",
+      auth_route:"subscription",credential_ref:null,endpoint_ref:null,experimental_version:"2.1.271"});
+  } finally { handle.unmount(); }
+});

@@ -278,3 +278,69 @@ fn zai_subscription_without_a_connection_launches_from_the_key_store() {
         Some(timeout_value)
     );
 }
+
+#[test]
+fn minimax_launches_with_its_own_key_endpoint_and_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = dir.path().join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    // Both keys are present: the run must pick its provider's own.
+    term_secrets::LocalSecretStore::new(&secrets)
+        .write("zai-key-fixture")
+        .unwrap();
+    let mut binding = crate::agent_runtime::claude::claude_binding(
+        "/usr/local/bin/claude",
+        AuthRoute::Subscription,
+    );
+    binding.provider_id = "minimax-m-plan".into();
+    binding.model_id = "MiniMax-M4[1m]".into();
+    binding.credential_ref = None;
+    binding.endpoint_ref = None;
+    let mut run = RunStart {
+        task_kind: None,
+        mission_id: Id::generate(),
+        owner_daemon_id: Id::generate(),
+        run_id: Id::generate(),
+        fencing_token: 1,
+        binding,
+        workspace_access: WorkspaceAccess::ReadOnly,
+        allow_network: false,
+        context_path: dir.path().into(),
+        workspace: Some(dir.path().into()),
+        prompt_stdin: "MUST NEVER BE SENT".into(),
+    };
+    let configs = dir.path().join("configs");
+    let start = |run: &RunStart| {
+        let mut plan = super::super::build_launch_plan(run, None, &configs).unwrap();
+        configure(run, &mut plan, None, Some(&secrets), &configs).map(|()| plan)
+    };
+    let refused = |run: &RunStart| start(run).err().expect("refused").to_string();
+    // A stored Z.ai key is no substitute for the missing MiniMax key.
+    assert!(refused(&run).contains("minimax_key_missing"));
+    term_secrets::LocalSecretStore::minimax(&secrets)
+        .write("minimax-key-fixture")
+        .unwrap();
+    let plan = start(&run).unwrap();
+    for (name, value) in [
+        ("ANTHROPIC_AUTH_TOKEN", "minimax-key-fixture"),
+        ("ANTHROPIC_BASE_URL", "https://api.minimax.io/anthropic"),
+        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "MiniMax-M4[1m]"),
+        ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "524288"),
+    ] {
+        assert_eq!(
+            plan.env.get(name).map(String::as_str),
+            Some(value),
+            "{name}"
+        );
+    }
+    assert!(!plan.env.values().any(|value| value.contains("zai")));
+    let mut line = "token=minimax-key-fixture ok".to_owned();
+    plan.redactor.clone().unwrap().redact_plain(&mut line);
+    assert_eq!(line, "token=[redacted] ok");
+    // Another provider's model or a stored connection never reaches MiniMax.
+    run.binding.model_id = "glm-5.3".into();
+    assert!(refused(&run).contains("supported model"));
+    run.binding.model_id = "MiniMax-M4[1m]".into();
+    run.binding.endpoint_ref = Some(Id::generate());
+    assert!(refused(&run).contains("stored M Plan key"));
+}

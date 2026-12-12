@@ -210,7 +210,8 @@ impl<C: Clock> WorkloadQueue<C> {
         request_id: RequestId,
         priority: Priority,
     ) -> Result<(), CoreError> {
-        self.reserve_slot(workload_id, request_id, priority)?.commit();
+        self.reserve_slot(workload_id, request_id, priority)?
+            .commit();
         Ok(())
     }
 
@@ -230,7 +231,9 @@ impl<C: Clock> WorkloadQueue<C> {
                 capacity: self.config.max_entries,
             });
         }
-        if state.pending.contains_key(&workload_id) || state.entries.iter().any(|e| e.workload_id == workload_id) {
+        if state.pending.contains_key(&workload_id)
+            || state.entries.iter().any(|e| e.workload_id == workload_id)
+        {
             return Err(CoreError::DuplicateQueueEntry { workload_id });
         }
         state.pending.insert(workload_id.clone(), false);
@@ -241,7 +244,10 @@ impl<C: Clock> WorkloadQueue<C> {
             queued_at_ms: self.clock.now_ms(),
             wait_reason: None,
         };
-        Ok(QueueSlot { queue: self, entry: Some(entry) })
+        Ok(QueueSlot {
+            queue: self,
+            entry: Some(entry),
+        })
     }
 
     /// Remove a queued workload (cancel/terminate request). Returns whether
@@ -251,7 +257,9 @@ impl<C: Clock> WorkloadQueue<C> {
         let before = state.entries.len();
         state.entries.retain(|e| &e.workload_id != workload_id);
         let picked = state.pending.get(workload_id) == Some(&true);
-        if picked { state.pending.remove(workload_id); }
+        if picked {
+            state.pending.remove(workload_id);
+        }
         before != state.entries.len() || picked
     }
 
@@ -268,15 +276,27 @@ impl<C: Clock> WorkloadQueue<C> {
     /// and follows the same queue -> ledger order used by `pick_next`.
     pub fn when_empty<T>(&self, admit: impl FnOnce() -> T) -> Option<T> {
         let state = self.lock();
-        if state.entries.is_empty() && state.pending.is_empty() { Some(admit()) } else { None }
+        if state.entries.is_empty() && state.pending.is_empty() {
+            Some(admit())
+        } else {
+            None
+        }
     }
 
     /// Run a queued-only mutation atomically with respect to scheduler picks.
     /// The closure must not call this queue; it may lock the workload entry,
     /// following the same queue -> entry order as `pick_next`.
-    pub fn when_queued<T>(&self, workload_id: &WorkloadId, update: impl FnOnce() -> T) -> Option<T> {
+    pub fn when_queued<T>(
+        &self,
+        workload_id: &WorkloadId,
+        update: impl FnOnce() -> T,
+    ) -> Option<T> {
         let state = self.lock();
-        let result = if state.entries.iter().any(|entry| &entry.workload_id == workload_id) {
+        let result = if state
+            .entries
+            .iter()
+            .any(|entry| &entry.workload_id == workload_id)
+        {
             Some(update())
         } else {
             None
@@ -289,7 +309,11 @@ impl<C: Clock> WorkloadQueue<C> {
     /// As with the previous re-insertion path, aging and wait reason reset.
     pub fn reprioritize(&self, workload_id: &WorkloadId, priority: Priority) -> bool {
         let mut state = self.lock();
-        let Some(entry) = state.entries.iter_mut().find(|entry| &entry.workload_id == workload_id) else {
+        let Some(entry) = state
+            .entries
+            .iter_mut()
+            .find(|entry| &entry.workload_id == workload_id)
+        else {
             return false;
         };
         entry.priority = priority;
@@ -359,7 +383,11 @@ impl<C: Clock> WorkloadQueue<C> {
         self.pick_next_inner(&mut decide, true)
     }
 
-    fn pick_next_inner<F>(&self, decide: &mut F, hold_slot: bool) -> (PickOutcome, Option<QueueSlot<'_, C>>)
+    fn pick_next_inner<F>(
+        &self,
+        decide: &mut F,
+        hold_slot: bool,
+    ) -> (PickOutcome, Option<QueueSlot<'_, C>>)
     where
         F: FnMut(&QueueCandidate<'_>) -> QueueReason,
     {
@@ -419,7 +447,10 @@ impl<C: Clock> WorkloadQueue<C> {
                     let removed = state.entries.remove(index);
                     if hold_slot {
                         state.pending.insert(removed.workload_id.clone(), true);
-                        picked_slot = Some(QueueSlot { queue: self, entry: Some(removed.clone()) });
+                        picked_slot = Some(QueueSlot {
+                            queue: self,
+                            entry: Some(removed.clone()),
+                        });
                     }
                     picked = Some(QueueEntry {
                         workload_id: removed.workload_id,
@@ -481,17 +512,29 @@ mod tests {
     #[test]
     fn pending_slot_holds_capacity_and_rolls_back_without_publication() {
         let clock = FakeClock::new();
-        let q = WorkloadQueue::new(QueueConfig { max_entries: 1, ..config() }, clock);
+        let q = WorkloadQueue::new(
+            QueueConfig {
+                max_entries: 1,
+                ..config()
+            },
+            clock,
+        );
         let slot = q.reserve_slot(qid(1), rid(1), Priority(1)).unwrap();
         assert!(q.snapshot().is_empty());
         assert!(q.when_empty(|| ()).is_none());
-        assert!(matches!(q.enqueue(qid(2), rid(2), Priority(1)), Err(CoreError::QueueFull { .. })));
+        assert!(matches!(
+            q.enqueue(qid(2), rid(2), Priority(1)),
+            Err(CoreError::QueueFull { .. })
+        ));
         drop(slot);
         assert!(q.when_empty(|| ()).is_some());
         let slot = q.reserve_slot(qid(2), rid(2), Priority(1)).unwrap();
         slot.commit();
         assert_eq!(ids(&q.snapshot()), vec![qid(2)]);
-        assert!(matches!(q.enqueue(qid(3), rid(3), Priority(1)), Err(CoreError::QueueFull { .. })));
+        assert!(matches!(
+            q.enqueue(qid(3), rid(3), Priority(1)),
+            Err(CoreError::QueueFull { .. })
+        ));
     }
 
     #[test]
@@ -517,7 +560,8 @@ mod tests {
 
         let q = Arc::new(queue(&FakeClock::new()));
         let ledger = Arc::new(ReservationLedger::new(AdmissionConfig::from_defaults(
-            &load_spec_defaults().unwrap(), 8,
+            &load_spec_defaults().unwrap(),
+            8,
         )));
         let (inside_tx, inside_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -525,15 +569,26 @@ mod tests {
         let (enqueued_tx, enqueued_rx) = mpsc::channel();
         let worker_queue = Arc::clone(&q);
         let worker_ledger = Arc::clone(&ledger);
-        let reserve = std::thread::spawn(move || worker_queue.when_empty(|| {
-            inside_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            worker_ledger.try_admit_and_reserve(
-                &AdmissionHost { total_bytes: 16 << 30, available_bytes: Some(12 << 30),
-                    sample_age_ms: 0, reconciliation_required: false, pressure: PressureLevel::Normal },
-                qid(1), AdmissionRequest { reservation_bytes: 2 << 30, cpu_slots: 1 },
-            )
-        }));
+        let reserve = std::thread::spawn(move || {
+            worker_queue.when_empty(|| {
+                inside_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                worker_ledger.try_admit_and_reserve(
+                    &AdmissionHost {
+                        total_bytes: 16 << 30,
+                        available_bytes: Some(12 << 30),
+                        sample_age_ms: 0,
+                        reconciliation_required: false,
+                        pressure: PressureLevel::Normal,
+                    },
+                    qid(1),
+                    AdmissionRequest {
+                        reservation_bytes: 2 << 30,
+                        cpu_slots: 1,
+                    },
+                )
+            })
+        });
         inside_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let enqueue_queue = Arc::clone(&q);
         let enqueue = std::thread::spawn(move || {
@@ -541,15 +596,27 @@ mod tests {
             let result = enqueue_queue.enqueue(qid(2), rid(2), Priority(1));
             enqueued_tx.send(result).unwrap();
         });
-        enqueue_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let blocked = enqueued_rx.recv_timeout(Duration::from_millis(100)).is_err();
+        enqueue_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let blocked = enqueued_rx
+            .recv_timeout(Duration::from_millis(100))
+            .is_err();
         release_tx.send(()).unwrap();
         assert!(reserve.join().unwrap().unwrap().is_ok());
-        assert!(enqueued_rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+        assert!(enqueued_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_ok());
         enqueue.join().unwrap();
-        assert!(blocked, "enqueue must not complete between empty check and reservation");
+        assert!(
+            blocked,
+            "enqueue must not complete between empty check and reservation"
+        );
         assert!(ledger.is_active(&qid(1)));
-        assert!(q.when_empty(|| panic!("queued work must block direct admission")).is_none());
+        assert!(q
+            .when_empty(|| panic!("queued work must block direct admission"))
+            .is_none());
     }
 
     #[test]

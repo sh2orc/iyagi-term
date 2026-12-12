@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { sanitizePreferences } from "../../store/preferences";
-import { handoffModelArgv, handoffQuota, supportsHandoffReservation, withHandoffModel, type HandoffCandidate } from "./handoff";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_PREFERENCES, sanitizePreferences, usePreferences, validHandoffModel } from "../../store/preferences";
+import { handoffCandidates, handoffModelArgv, handoffQuota, supportsHandoffReservation, withHandoffModel, type HandoffCandidate } from "./handoff";
+import * as subscriptions from "../subscriptions/client";
+import { setManagedRunDeps } from "../workloads/managedRunDeps";
+import * as autoDiscovery from "../profiles/autoDiscovery";
 import type { ProviderUsage, UsageWindow } from "../subscriptions/types";
 
 describe("handoff model settings", () => {
@@ -11,6 +14,9 @@ describe("handoff model settings", () => {
       .toEqual(["--model", "opus[1m]", "--effort", "max"]);
     expect(handoffModelArgv("zai", { model: "glm-5.4", effort: "high" }))
       .toEqual(["--model", "sonnet", "--effort", "high"]);
+    expect(handoffModelArgv("minimax", { model: "MiniMax-M4[1m]", effort: "" })).toEqual(["--model", "sonnet"]);
+    expect(() => handoffModelArgv("minimax", { model: "glm-5.4", effort: "" })).toThrow();
+    expect(validHandoffModel("zai", { model: "MiniMax-M4[1m]", effort: "" })).toBe(false);
     expect(handoffModelArgv("opencode", { model: "openai/example", effort: "high" }))
       .toEqual(["run", "--interactive", "--model", "openai/example", "--variant", "high"]);
     expect(handoffModelArgv("kimi", { model: "kimi-code/k3", effort: "high" })).toEqual(["--model", "kimi-code/k3", "--prompt"]);
@@ -65,5 +71,43 @@ describe("handoff model settings", () => {
     expect(handoffQuota(usage, 1000000, "claude-fable-5")).toBe("blocked");
     expect(handoffQuota(usage, 1000000, "sonnet")).toBe("available");
     expect(handoffQuota(usage, 9000000, "sonnet")).toBe("unknown");
+  });
+});
+
+describe("MiniMax as a handoff target", () => {
+  afterEach(() => { vi.restoreAllMocks(); usePreferences.setState({ ...DEFAULT_PREFERENCES }); setManagedRunDeps(null); });
+
+  const window = (id: string, remaining: number): UsageWindow => ({
+    id, label: id, remainingPercent: remaining, usedPercent: 100 - remaining, windowDurationMinutes: null,
+    resetsAt: null, used: null, limit: null,
+  });
+  const usage = (provider: ProviderUsage["provider"], windows: UsageWindow[]): ProviderUsage => ({ provider, displayName: provider,
+    status: "ready", reasonCode: null, detail: null, plan: null, observedAt: Math.floor(Date.now() / 1000), windows });
+
+  it("checks the allowance the selected model draws on", () => {
+    const quota = (fiveHour: number, weekly: number, model: string) =>
+      handoffQuota(usage("minimax", [window("5h", fiveHour), window("7d", weekly)]), Date.now(), model);
+    expect(quota(0, 40, "MiniMax-M4[1m]")).toBe("available");
+    expect(quota(40, 0, "MiniMax-M4[1m]")).toBe("blocked");
+    expect(quota(0, 40, "MiniMax-M3.1-Flash")).toBe("blocked");
+    expect(quota(0, 40, "")).toBe("blocked");
+    expect(handoffQuota(usage("minimax", [window("5h", 40)]), Date.now(), "MiniMax-M4[1m]")).toBe("unknown");
+  });
+
+  it("offers Claude Code on the routed provider with that provider's own quota", async () => {
+    setManagedRunDeps({ probe: {}, client: { handoffRoutes: async () => undefined } } as never);
+    vi.spyOn(autoDiscovery, "discoverAgentPrograms").mockResolvedValue(new Map([["claude", { program: "/bin/claude", interpreter: null }]]) as never);
+    vi.spyOn(subscriptions, "refreshSubscriptionUsage").mockResolvedValue([
+      usage("claude", [window("five_hour", 0)]), usage("zai", [window("tokens_limit", 30)]),
+      usage("minimax", [window("5h", 0), window("7d", 60)]),
+    ]);
+    for (const [claudeProvider, provider, quota] of [["anthropic", "claude", "blocked"], ["zai-coding-plan", "zai", "available"],
+      ["minimax-m-plan", "minimax", "available"]] as const) {
+      usePreferences.setState({ claudeProvider });
+      expect(await handoffCandidates(null)).toMatchObject([{ kind: "claude", provider, quota }]);
+    }
+    // The routing setting picks the model when the handoff itself names none.
+    usePreferences.setState({ minimaxMainModel: "MiniMax-M3.1-Flash" });
+    expect(await handoffCandidates(null)).toMatchObject([{ provider: "minimax", quota: "blocked" }]);
   });
 });

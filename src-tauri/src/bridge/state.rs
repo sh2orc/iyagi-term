@@ -671,7 +671,10 @@ impl BridgeInner {
             .expect("session channel lock")
             .entry(String::from(id))
             .or_default()
-            .insert(String::from(view), Arc::new(SessionChannel { channel, guarded }));
+            .insert(
+                String::from(view),
+                Arc::new(SessionChannel { channel, guarded }),
+            );
         // Drop outside the lock: the Channel's on_drop evals into the webview.
         drop(superseded);
         Ok(())
@@ -691,18 +694,16 @@ impl BridgeInner {
     fn unsubscribe_session_inner(&self, session_id: &str, view_id: &str, channel_id: Option<u32>) {
         let removed = {
             let mut guard = self.session_channels.lock().expect("session channel lock");
-            let removed = guard
-                .get_mut(session_id)
-                .and_then(|views| {
-                    if views.get(view_id).is_some_and(|channel| match channel_id {
-                        Some(id) => channel.id() == id,
-                        None => !channel.guarded,
-                    }) {
-                        views.remove(view_id)
-                    } else {
-                        None
-                    }
-                });
+            let removed = guard.get_mut(session_id).and_then(|views| {
+                if views.get(view_id).is_some_and(|channel| match channel_id {
+                    Some(id) => channel.id() == id,
+                    None => !channel.guarded,
+                }) {
+                    views.remove(view_id)
+                } else {
+                    None
+                }
+            });
             if guard.get(session_id).is_some_and(HashMap::is_empty) {
                 guard.remove(session_id);
             }
@@ -1453,9 +1454,7 @@ mod tests {
         for _ in 0..3 {
             let channel = counting(&dropped);
             channel_a = channel.id();
-            inner
-                .subscribe_session(&session, &view_a, channel)
-                .unwrap();
+            inner.subscribe_session(&session, &view_a, channel).unwrap();
         }
         assert_eq!(inner.session_channel_count(), 1);
         assert_eq!(dropped.load(Ordering::SeqCst), 2);
@@ -1495,11 +1494,15 @@ mod tests {
         let session = uuid::Uuid::new_v4().to_string();
         let view = uuid::Uuid::new_v4().to_string();
 
-        inner.subscribe_session(&session, &view, capture_channel()).unwrap();
+        inner
+            .subscribe_session(&session, &view, capture_channel())
+            .unwrap();
         inner.unsubscribe_legacy_session(&session, &view);
         assert_eq!(inner.session_channel_count(), 0);
 
-        inner.subscribe_session(&session, &view, capture_channel()).unwrap();
+        inner
+            .subscribe_session(&session, &view, capture_channel())
+            .unwrap();
         let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let sink = Arc::clone(&delivered);
         let replacement = Channel::new(move |_body| {
@@ -1507,10 +1510,16 @@ mod tests {
             Ok(())
         });
         let replacement_id = replacement.id();
-        inner.subscribe_session_with_guard(&session, &view, replacement, true).unwrap();
+        inner
+            .subscribe_session_with_guard(&session, &view, replacement, true)
+            .unwrap();
         inner.unsubscribe_legacy_session(&session, &view);
         assert_eq!(inner.session_channel_count(), 1);
-        route_session_output(&inner.session_channels, &session, json!({"event": "session.output"}));
+        route_session_output(
+            &inner.session_channels,
+            &session,
+            json!({"event": "session.output"}),
+        );
         assert_eq!(delivered.load(Ordering::SeqCst), 1);
         inner.unsubscribe_session(&session, &view, replacement_id);
         assert_eq!(inner.session_channel_count(), 0);
@@ -1542,14 +1551,22 @@ mod tests {
         };
         let replacement = channel();
         let replacement_id = replacement.id();
-        inner.subscribe_session(&session, &view, replacement).unwrap();
+        inner
+            .subscribe_session(&session, &view, replacement)
+            .unwrap();
         let other = channel();
         let other_id = other.id();
-        inner.subscribe_session(&session, &other_view, other).unwrap();
+        inner
+            .subscribe_session(&session, &other_view, other)
+            .unwrap();
 
         inner.unsubscribe_session(&session, &view, old_id);
         assert_eq!(inner.session_channel_count(), 2);
-        route_session_output(&inner.session_channels, &session, json!({"event": "session.output"}));
+        route_session_output(
+            &inner.session_channels,
+            &session,
+            json!({"event": "session.output"}),
+        );
         assert_eq!(delivered.load(Ordering::SeqCst), 2);
 
         inner.unsubscribe_session(&session, &view, replacement_id);
@@ -1613,7 +1630,10 @@ mod tests {
             session_id.clone(),
             HashMap::from([
                 (old_view.clone(), test_session_channel(capture_channel())),
-                (retired_view.clone(), test_session_channel(capture_channel())),
+                (
+                    retired_view.clone(),
+                    test_session_channel(capture_channel()),
+                ),
             ]),
         );
         schedule_session_release(
@@ -1644,13 +1664,12 @@ mod tests {
                 .expect("new views must remain registered");
             assert!(views.contains_key(&old_view), "replacement must survive");
             assert!(views.contains_key(&new_view), "new view must survive");
-            assert!(!views.contains_key(&retired_view), "old view must be released");
+            assert!(
+                !views.contains_key(&retired_view),
+                "old view must be released"
+            );
         }
-        route_session_output(
-            &sessions,
-            &session_id,
-            json!({"event": "session.output"}),
-        );
+        route_session_output(&sessions, &session_id, json!({"event": "session.output"}));
         assert_eq!(delivered.load(Ordering::SeqCst), 2);
     }
 
@@ -1664,7 +1683,10 @@ mod tests {
     }
 
     fn test_session_channel(channel: EventChannel) -> Arc<SessionChannel> {
-        Arc::new(SessionChannel { channel, guarded: false })
+        Arc::new(SessionChannel {
+            channel,
+            guarded: false,
+        })
     }
 
     /// A channel whose sends always fail, standing in for a dead webview.
@@ -1695,13 +1717,10 @@ mod tests {
                 }
                 Ok(())
             });
-            sessions
-                .lock()
-                .unwrap()
-                .insert(
-                    session_id.into(),
-                    HashMap::from([("view".into(), test_session_channel(channel))]),
-                );
+            sessions.lock().unwrap().insert(
+                session_id.into(),
+                HashMap::from([("view".into(), test_session_channel(channel))]),
+            );
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let mut expected = HashMap::<String, Vec<Value>>::new();
@@ -1789,14 +1808,20 @@ mod tests {
         let session_id = uuid::Uuid::new_v4().to_string();
         sessions.lock().unwrap().insert(
             session_id.clone(),
-            HashMap::from([(uuid::Uuid::new_v4().to_string(), test_session_channel(channel))]),
+            HashMap::from([(
+                uuid::Uuid::new_v4().to_string(),
+                test_session_channel(channel),
+            )]),
         );
         // A dead channel for another session: pruned once that session gets
         // traffic (send fails → entry removed).
         let dead_session_id = uuid::Uuid::new_v4().to_string();
         sessions.lock().unwrap().insert(
             dead_session_id.clone(),
-            HashMap::from([(uuid::Uuid::new_v4().to_string(), test_session_channel(dead_channel()))]),
+            HashMap::from([(
+                uuid::Uuid::new_v4().to_string(),
+                test_session_channel(dead_channel()),
+            )]),
         );
 
         let (tx, rx) = mpsc::unbounded_channel();

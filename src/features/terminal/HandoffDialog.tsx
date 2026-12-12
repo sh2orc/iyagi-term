@@ -9,7 +9,8 @@ import { agentActivityFromStatus } from "./agentNames";
 import { usePreferences, validHandoffModel } from "../../store/preferences";
 import { currentPlatform } from "./shortcuts";
 import { quoteDropPath } from "./dropPaste";
-import { HandoffModelFields } from "./HandoffModelFields";
+import { HandoffModelFields, routeNames } from "./HandoffModelFields";
+import { handoffTargetName } from "./agentNames";
 import { abbreviateHome } from "./displayPath";
 import { syncHandoffs, useHandoffRules } from "./autoHandoff";
 import { withHandoffModel, handoffCandidates, supportsHandoffReservation, sourceAtLimit, sourceStillOpen, type HandoffCandidate, type HandoffSource } from "./handoff";
@@ -188,7 +189,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
         </label>}
         {data.choices.map(candidate => {
           const choice = withHandoffModel(candidate, drafts[candidate.provider] ?? candidate.selection);
-          const name = choice.provider === "zai" ? "Claude Code · Z.ai Coding Plan" : CLI_KIND_LABELS[choice.kind];
+          const name = choice.kind === "claude" ? routeNames[choice.provider] : CLI_KIND_LABELS[choice.kind];
           const disabled = !validHandoffModel(choice.provider, choice.selection) || stale || submitting || choice.quota === "blocked" || choice.quota === "login";
           // Every target repeats the same arm button; the group name says which target, the quota line why it is off.
           const quotaId = `${choiceId}-${choice.kind}-quota`;
@@ -207,7 +208,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
           </div>;
         })}
       </>}
-      {automationRuleId && armed && <p role="status">{t("automation.handoff.reserved", { name: armed.provider })}</p>}
+      {automationRuleId && armed && <p role="status">{t("automation.handoff.reserved", { name: handoffTargetName(armed.provider) })}</p>}
       {armed && (!automationRuleId || armed.automation_rule_id === automationRuleId) && <button type="button" disabled={submitting || armed.status !== "armed"} onClick={() => void cancelReservation()}>{t("handoff.disarm")}</button>}
       {cancelling && <p role="status">{t("handoff.cancelling")}</p>}
       {stale && <p role="alert">{t("handoff.changed")}</p>}

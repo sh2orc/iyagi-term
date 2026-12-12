@@ -17,6 +17,23 @@
 .host-select { max-width: 132px; min-height: 30px; margin-right: 6px; }
 .host-select-control { display: inline-flex; flex-direction: column; align-items: flex-start; min-width: 0; max-width: min(100%, 22rem); }
 .host-select-detail { max-width: 100%; overflow-wrap: anywhere; color: var(--muted); font-size: 11px; line-height: 1.35; }
+/* 상단 줄(높이 40px)에는 길이가 변하는 글을 두지 않는다 — 탭 막대가 0px까지 눌리고 단추가 창 밖으로 나갔다.
+   고른 원격 호스트의 설명은 선택 칸 아래에 띄워 그 칸을 쓰는 동안(초점·마우스)만 보이고, 자동 배치 결과는
+   화면에 토스트로 알리므로 낭독용으로만 남긴다. */
+.top-actions .host-select-control { position: relative; }
+.top-actions .host-select-detail { position: absolute; top: 100%; right: 0; z-index: 30; width: max-content; max-width: 22rem; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-panel); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); }
+.top-actions .host-select-control:not(:hover, :focus-within) > .host-select-detail { display: none; }
+.top-actions .shell-picker > [role="status"] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* 좁은 창에서는 탭 자리가 먼저다: 이 칸이 들어온 뒤 640px 창의 탭 막대가 119px로 줄어 탭 하나도 다 보이지 않았다.
+   기본값(이 컴퓨터)은 아이콘만 남기고, 다른 값은 어디에 열리는지 알아야 하므로 이름을 남긴다. */
+.host-select-icon { display: none; }
+@media (max-width: 780px) {
+  .top-bar .top-actions { gap: 4px; }
+  .top-actions .host-select { max-width: 96px; margin-right: 2px; }
+  .top-actions .is-local .host-select { flex: 1 0 26px; width: 28px; min-height: 0; padding: 0; appearance: none; border: 1px solid var(--border); border-radius: 4px; }
+  .top-actions .is-local .host-select:hover { border-color: var(--accent); }
+  .top-actions .is-local .host-select-icon { position: absolute; top: 1px; left: 1px; display: block; width: 26px; height: calc(100% - 2px); padding: 4px 5px; border-radius: 3px; background: var(--bg-elevated); pointer-events: none; }
+}
 .host-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 4px; color: var(--fg); background: color-mix(in srgb, var(--host-color) 18%, transparent); font-size: 10px; }
 .host-badge::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--host-color); }
 .pane-owner { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 30px; padding: 4px 8px; border-bottom: 1px solid var(--border); font-size: 12px; }

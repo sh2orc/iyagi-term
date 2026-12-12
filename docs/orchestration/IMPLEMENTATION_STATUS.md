@@ -477,8 +477,48 @@
 ### 51. 오케스트레이터 추가 검토(2026-12-12)
 
 - 어댑터: Codex 명령 승인 질문에 provider가 보낸 `networkApprovalContext`(프로토콜·host), `grantRoot`(세션 동안의 쓰기 범위 확대), `reason`을 붙인다. 전에는 관리 네트워크 승인이 "(unknown command) @ ?"로만 보여 사용자가 어느 host를 허용하는지 알 수 없었다. Claude `close`는 stop ladder(interrupt 10초 + kill 5초)를 별도 스레드에서 돌린다. 첫 호출만 최대 0.25초 기다리고, 이후 재호출은 즉시 답한다. 전에는 interrupt를 무시하는 CLI의 시간 초과·취소 처리에서 모든 미션을 처리하는 actor 스레드가 10~15초 멈췄다(수정 전 실패를 재현하는 시험 포함). daemon 종료 때 0.25초 안에 끝나지 않은 Claude Run은 Codex와 같이 Disconnected로 기록되어 재시작 복구 경로로 간다.
-- 상태 전이표 측정: `states.json`(`states.rs` `can_transition`)은 계약 시험 외에는 어디에서도 강제되지 않는다. 저장 계층에 임시 계측을 넣고 미션 시험 전체를 돌려 엔진이 표에 없는 전이 13종을 쓰는 것을 확인했다. 모두 같은 트랜잭션에서 중간 상태를 생략하는 의도된 단축이다. 예: live run 0인 pause의 running→paused, dispatch의 planned→running, 미전송 실패의 running→ready, 명령 종료 뒤 검증 Run의 running→cancelled. 그중 미션 running→paused와 Run running→cancelled는 cases.json S05·S20이 금지한다. 명세를 단축에 맞출지 엔진을 표에 맞출지는 결정이 필요해 바꾸지 않았다. 종료 상태를 다시 여는 전이는 시험 fixture의 seed에서만 나왔다.
-- 검증(2026-12-12, macOS arm64): mission_actor 206·dispatch 33·rpc 10·workflow 13·e2e 23(+1 ignored)·exec 38(+2 ignored)·workspace 24, lib mission 50·Codex 승인 11 통과. 재호출 대기 제거 뒤 Claude 관련 exec 3·mission_claude 9를 다시 통과했다. cargo fmt·clippy는 실행하지 않았다.
+- 상태 전이표: `states.json`(`states.rs` `can_transition`)은 계약 시험 외에는 어디에서도 강제되지 않았다. 측정해 보니 엔진이 표에 없는 전이를 쓰고 있었고, 하나씩 02 §2·§3의 조건과 대조했다. 모두 한 트랜잭션이 중간 상태에 들어갔다 바로 나오는 의도된 동작이라 명세를 엔진에 맞춰 전이 14개를 추가했다(02 §3 「한 번에 지나는 전이」).
+  - 미션: running→paused(live run 0), pausing→running(재개), running/pausing/paused→cancelled(실행 자리를 잡은 Run 없음).
+  - Task: planned/blocked→running(dispatch·`resume_unsent`), running→ready(통합 충돌 해결 뒤 같은 작업의 이어가기), failed→blocked(자동 재시도·형식 수리 대기), blocked→planned(정책 확대로 한도 사유 해제).
+  - Run: prepared→running(결정적 실행), prepared→failed(준비 실패), awaiting_input→succeeded(승인 대기 중 최종 결과), running→cancelled(종료 확인 뒤 취소 기록).
+  - pausing→cancelled는 시험에서 나오지 않았지만 같은 cancel 경로로 도달할 수 있어 함께 넣었다. 예를 들어 미전송 Run만 남은 pausing 미션을 cancel하는 경우다.
+  - cases.json S05·S20은 허용으로 바꿨다.
+- 회귀 방지:
+  - 모든 미션 커밋이 지나는 `timing.rs` `apply_timed_transition`이 저장된 상태와 커밋할 상태를 표와 대조한다. 한 커밋에서 같은 엔티티를 두 번 upsert하면 마지막 값만 본다.
+  - `MissionService::new`의 기본은 표 밖 전이에서 panic이다(시험과 fixture daemon). 실제 daemon(`lib.rs`)은 `with_lenient_transitions`로 경고 로그만 남기고 커밋한다. 시험이 지나지 않은 경로에서 미션이 멈추지 않게 하기 위해서다.
+  - `fixture.*` method로 넣는 시험 seed는 검사하지 않는다. `mission_dispatch`에서 이름이 관례와 다른 seed 하나를 `fixture.sent`로 바꿨다. 이 seed는 prepared→unknown을 써서 검사에 걸렸었다.
+  - 검사 자체는 `a_commit_outside_the_state_table_panics_but_a_test_seed_does_not`가 확인한다.
+  - 처음 측정에서는 task running→ready가 같은 커밋 안의 중간 upsert일 수도 있다고 봤다. 표에서 빼고 돌리자 통합 충돌 해결 시험 11개가 실패해 실제로 저장되는 전이임을 확인했다(`integration_recovery.rs` `finish_integration_resolver`).
+  - 종료 상태를 다시 여는 전이는 fixture seed에서만 나왔다.
+- 검증(2026-12-12, macOS arm64):
+  - 앞의 두 수정: mission_actor 206·dispatch 33·rpc 10·workflow 13·e2e 23(+1 ignored)·exec 38(+2 ignored)·workspace 24, lib mission 50·Codex 승인 11 통과. 재호출 대기 제거 뒤 Claude 관련 exec 3·mission_claude 9를 다시 통과했다.
+  - 전이표 정리와 `cargo fmt --all`(Rust 75개 파일, 그 뒤 `--check` 통과) 뒤: term-contracts 397(lib 382·mission_contracts 6·roundtrip 9), iyagi-termd lib 821(+3 ignored), 미션 통합 시험 14묶음 433개(mission_actor 207·binding_probe 10·claude 9·codex 19·connections 9·dispatch 33·e2e 23·exec 38·opencode 26·repository 7·rpc 10·runtime_detect 5·workflow 13·workspace 24) 모두 통과. 표 밖 전이 검사가 켜진 상태다. `verify_spec.py` 통과.
+  - `cargo clippy --workspace --all-targets --locked`: 오류 없이 경고 17개. 모두 이번 변경 전부터 있던 것이다(iyagi-termd 16·term-core 1. orchestrator.rs 6, 나머지는 auth·auto_continue·automation·host·lifecycle·mission/engine·remote·state·term-core reservation 각 1, 시험 atomic_shell_placement 2). CI는 `-D warnings`로 돌리므로 이 경고들이 남아 있는 한 CI는 실패한다.
+- clippy 정리(같은 날 오후): orchestrator.rs(다른 작업이 편집 중이라 제외)를 뺀 경고 11개를 동작 변경 없이 고쳤다.
+  - auth `entry(*peer)`, auto_continue `Armed` 타입 별칭, automation `is_none_or`, host `div_ceil`, lifecycle 불필요한 `return`, mission/engine `DiskProbe` 별칭, remote `&Path`, state 시험 필드 축약, term-core reservation `too_many_arguments` 허용.
+  - atomic_shell_placement의 `cmp_owned` 2건은 clippy 제안(`== expected`)을 따르지 않았다. JSON 문자열을 숫자와 비교하게 되어 항상 거짓이 된다. `as_str() == Some(..)`로 바꿨다.
+  - 그 작업이 끝난 뒤 orchestrator.rs의 6곳도 동작 변경 없이 고쳤다.
+    - 인자 과다 3곳(`launch_shell`·`record_intent`·`spawn_reserved_session_watcher`)에는 같은 파일의 `start_session_actor`·`finish_workload`처럼 `#[allow(clippy::too_many_arguments)]`를 붙였다.
+    - `if let Err(e) = start_session_actor(..) { return Err(e); }`는 `start_session_actor(..)?;`로 바꿨다. 오류 형이 같은 `RpcError`라 변환이 없고, 롤백 가드도 그대로 돈다.
+    - `cancel_after_check_for_test(&state, ..)`는 `state`로 바꿨다.
+    - `!starting_recovery_at.is_some_and(|at| at <= now)`는 `is_none_or(|at| at > now)`로 바꿨다. `Instant`는 전순서라 같은 뜻이다.
+  - `cargo fmt --all --check`는 차이 0개다. `cargo clippy --workspace --all-targets -- -D warnings`와 CI 형태(`--locked`)도 경고 0개로 통과한다.
+  - 바뀐 경로를 지나는 시험은 모두 통과했다: lib 822(첫 실행에서 프로세스 시간 제한 시험 3개가 부하로 실패했고, 다시 돌린 두 번은 모두 통과), atomic_shell_placement 34, direct_launch_path 1, gated_launch 4(`--cancel-after-check`).
+  - 전체 워크스페이스 재시험은 하지 못했다. 여유 2.63 GiB에서 시험 빌드만으로 2.2 GiB 보호선 아래로 내려갔다(기능 통합 때문에 iyagi-termd lib 등을 따로 다시 컴파일한다).
+- 전체 시험 `cargo test --workspace --locked --no-fail-fast`(15:51~16:04, 다른 작업의 PATH 변경 포함): 2,556 통과·11 실패·24 ignored.
+- 검증 Seatbelt의 xcrun 우회(mission_e2e 9개 실패의 원인):
+  - 프로필이 `com.apple.system.opendirectoryd.membership` mach-lookup을 막았다. 그러면 xcrun이 사용자 임시 폴더의 공유 캐시를 찾지 못한다. Xcode.app이 선택된 Mac에서는 `/usr/bin/git`·make·clang 같은 xcrun shim이 호출마다 `xcodebuild -find`로 돌아갔다(단독 1~10초, e2e 23개 병렬에서 18초).
+  - 그 결과 검증 명령 `git ls-files`가 25초 마감을 넘겨 미션이 Validating에 멈췄다. 출력 폴더에 생긴 `xcrun_db`의 시각이 증거다(시작 15:59:17.96, 생성 15:59:36).
+  - Apple `system.sb`처럼 libinfo와 함께 membership을 허용했다. 공유 캐시에 도구가 있으면 0.06~0.3초에 끝난다. 데몬은 같은 사용자로 sandbox 밖에서 git을 먼저 부르므로 git 항목은 늘 있다. 캐시에 없는 도구는 전처럼 느리게 실행된다.
+  - 회귀 시험 `an_xcrun_shim_runs_without_falling_back_to_xcodebuild`: 실제 데몬 배치에서 캐시를 예열한 뒤 sandbox 안 `git --version`의 stderr에 xcodebuild가 없는지 본다. 같은 조건의 재현에서 옛 프로필은 4.5~9.6초(xcodebuild), 새 프로필은 0.27~0.30초였다.
+  - 프로필 문자열은 실행 manifest에 고정된다. 업그레이드 순간 진행 중이던 검증 실행은 복구 비교에서 어긋나 실패로 끝난다. 미션은 릴리스 빌드에서 꺼져 있다.
+- 나머지 실패 2개:
+  - mission_exec `supervised_claude_close_does_not_claim_confirmation_during_store_outage`: 비차단 close에서는 원장이 0이 된 직후라도 정지 스레드가 반환 전이면 Accepted가 맞다. 시험이 한 번만 확인해 부하에서 실패했다. 액터처럼 Confirmed가 나올 때까지 다시 묻게 바꿨다.
+  - remote_shared_flood `the_desktop_keeps_streaming_while_a_phone_on_the_same_terminal_sleeps`: 성능 비율 판정이 부하로 넘었다(8.79초, 기준 7.97초). 단독 재실행 두 번 통과(0.86초 대 0.89초, 기준 4.58초). 코드는 바꾸지 않았다.
+- 재검증(16:24 이후):
+  - lib 822(+3 ignored)·mission_exec 38·actor 207·dispatch 33·repository 7·rpc 10·workflow 13·remote_shared_flood 3 통과.
+  - `dropping_adapter_stops_its_owned_running_child`(오늘 들어온 비차단 Drop 시험)는 전체 lib 실행 7번 중 2번 4초 마감을 넘겼다. 단독 3회는 0.02초에 통과했다. 원인은 확인하지 못했다.
+  - mission_e2e: 부하 평균 12에서 23개 모두 통과(22초). 25 전후에서는 5~8개가 마감을 넘겼다. 이때 검증 exec는 0.9~1.9초로 끝났고, 지연은 구현 exec 종료 뒤 후보 기록까지의 데몬 후처리였다(중간값 9~10초, 최대 18~22초). 12-11에 기록한 부하 민감성과 같은 양상이다.
 
 ## 아직 완료되지 않은 경로
 

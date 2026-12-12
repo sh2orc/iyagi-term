@@ -35,6 +35,46 @@ pub(super) fn is_housekeeping(method: &str) -> bool {
     matches!(method, TIME_CHECKPOINT_METHOD | ACTIVITY_METHOD)
 }
 
+/// State changes in one commit that `states.json` does not list, against the
+/// stored entities. Test seeds (`fixture.*`) are left out by the caller.
+fn unlisted_transitions(current: &[Entity], upserts: &[Entity]) -> Vec<String> {
+    fn edge<S: Copy + PartialEq + std::fmt::Debug>(
+        kind: &str,
+        id: &Id,
+        (from, to): (S, S),
+        listed: fn(S, S) -> bool,
+    ) -> Option<String> {
+        (from != to && !listed(from, to)).then(|| format!("{kind} {id} {from:?} -> {to:?}"))
+    }
+    let stored: HashMap<Id, &Entity> = current.iter().map(|e| (e.entity_id(), e)).collect();
+    // An entity upserted twice in one commit is stored as its last upsert.
+    let committed: HashMap<Id, &Entity> = upserts.iter().map(|e| (e.entity_id(), e)).collect();
+    committed
+        .into_iter()
+        .filter_map(|(id, next)| match (*stored.get(&id)?, next) {
+            (Entity::Mission(old), Entity::Mission(new)) => edge(
+                "mission",
+                &new.id,
+                (old.state, new.state),
+                MissionState::can_transition,
+            ),
+            (Entity::Task(old), Entity::Task(new)) => edge(
+                "task",
+                &new.id,
+                (old.state, new.state),
+                TaskState::can_transition,
+            ),
+            (Entity::Run(old), Entity::Run(new)) => edge(
+                "run",
+                &new.id,
+                (old.state, new.state),
+                RunState::can_transition,
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
 /// User RPC mutations whose expected_revision may predate housekeeping-only
 /// commits. Engine/actor commits keep their exact CAS.
 fn tolerates_housekeeping(method: &str) -> bool {
@@ -374,13 +414,35 @@ impl MissionService {
             let body = serde_json::to_vec(&changes).unwrap_or_default();
             if body.len() > CHANGES_INLINE_BYTES {
                 transition.changes_ref = Some(
-                    workflow::store_artifact(&self.artifacts, &transition.mission_id, "application/json", &body)
-                        // Keeps a full disk retryable (StorageUnavailable), like a failed commit.
-                        .map_err(|error| match error.code {
-                            term_contracts::mission::MissionErrorCode::StorageUnavailable => MissionStoreError::WriterClosed,
-                            _ => MissionStoreError::InvalidArgument(format!("change list artifact: {}", error.message)),
-                        })?,
+                    workflow::store_artifact(
+                        &self.artifacts,
+                        &transition.mission_id,
+                        "application/json",
+                        &body,
+                    )
+                    // Keeps a full disk retryable (StorageUnavailable), like a failed commit.
+                    .map_err(|error| match error.code {
+                        term_contracts::mission::MissionErrorCode::StorageUnavailable => {
+                            MissionStoreError::WriterClosed
+                        }
+                        _ => MissionStoreError::InvalidArgument(format!(
+                            "change list artifact: {}",
+                            error.message
+                        )),
+                    })?,
                 );
+            }
+        }
+        if !transition.method.starts_with("fixture.") {
+            let unlisted = unlisted_transitions(&current, &transition.upserts);
+            if !unlisted.is_empty() {
+                let message = format!(
+                    "{} commits state edges outside states.json: {}",
+                    transition.method,
+                    unlisted.join(", ")
+                );
+                assert!(!self.strict_transitions, "{message}");
+                tracing::warn!(mission_id = %transition.mission_id, "{message}");
             }
         }
         let id = transition.mission_id.clone();

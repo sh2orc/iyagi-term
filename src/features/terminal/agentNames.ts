@@ -35,6 +35,11 @@ export function agentDisplayName(id: string, model?: string | null, provider?: s
   return KNOWN_AGENTS.has(id) ? t(`terminal.agent.${id}`) : id;
 }
 
+/** 이어받는 AI 이름. Z.ai와 MiniMax는 Claude Code로 돈다. */
+export function handoffTargetName(provider: string): string {
+  return provider === "zai" ? "Claude Code · Z.ai" : provider === "minimax" ? "Claude Code · MiniMax" : agentDisplayName(provider);
+}
+
 /**
  * 창 제목(W1-3)에 붙는 에이전트 표시: "Kimi Code · K3.1 Pro · high" —
  * provider를 아는 이름(agentDisplayName)과 현재 모델·effort

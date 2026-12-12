@@ -14,7 +14,10 @@ fn dropping_one_session_releases_only_its_unacknowledged_output() {
     let remaining_view = ViewId::generate();
     closing.attach_view(closing_view.clone(), "closing");
     remaining.attach_view(remaining_view.clone(), "remaining");
-    let record = SentRecord { seq: 1, raw_len: chunk as u32 };
+    let record = SentRecord {
+        seq: 1,
+        raw_len: chunk as u32,
+    };
     closing.record_sent(&closing_view, record).unwrap();
     remaining.record_sent(&remaining_view, record).unwrap();
     assert!(!remaining.can_send(&remaining_view));

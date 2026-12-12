@@ -61,6 +61,11 @@ export interface NotificationItem {
    * 벨을 열어 목록만 본 것(acknowledged)으로는 꺼지지 않는다.
    */
   awaitingVisit?: boolean;
+  /**
+   * 에이전트가 답을 기다린다고 스스로 알린 상태(waiting)로 올린 항목 — 답을 받으면 false가 된다. 참인 동안에는
+   * 같은 기다림을 훅이나 자동 입력 보류가 또 알리지 않는다(isAwaitingAnswer).
+   */
+  awaitingAnswer?: boolean;
 }
 
 const MAX_ITEMS = 100;
@@ -75,6 +80,8 @@ interface NotificationState {
   acknowledgeAll(): void;
   /** 이 세션들의 탭에 왔다 — 그 개입 요청의 탭 배지를 끈다. */
   visitSessions(sessionIds: readonly (string | null | undefined)[]): void;
+  /** 이 세션의 에이전트가 답을 받았다 — 탭에 오지 않고 답했어도(휴대폰 등) 그 기다림의 탭 배지를 끈다. */
+  answered(sessionId: string): void;
   clear(): void;
   /**
    * 패널 열기/닫기. 열면 전부 읽음 처리하고 데스크톱 알림 권한을 묻는다 — 벨·메뉴 클릭은 명시적
@@ -111,8 +118,20 @@ export const useNotificationStore = create<NotificationState>((set, get) => ({
     if (!get().items.some(visited)) return;
     set((s) => ({ items: s.items.map((item) => (visited(item) ? { ...item, awaitingVisit: false } : item)) }));
   },
+  answered: (sessionId) => {
+    if (!isAwaitingAnswer(sessionId)) return;
+    set((s) => ({
+      items: s.items.map((item) =>
+        item.sessionId === sessionId && item.awaitingAnswer ? { ...item, awaitingAnswer: false, awaitingVisit: false } : item),
+    }));
+  },
   clear: () => set({ items: [] }),
 }));
+
+/** 이 세션의 에이전트가 답을 기다린다고 이미 알렸고 아직 답을 받지 못했는가. */
+export function isAwaitingAnswer(sessionId: string | null | undefined): boolean {
+  return sessionId != null && useNotificationStore.getState().items.some((item) => item.sessionId === sessionId && item.awaitingAnswer === true);
+}
 
 export function selectUnreadCount(items: NotificationItem[]): number {
   return items.filter((item) => !item.acknowledged).length;

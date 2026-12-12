@@ -842,15 +842,25 @@ export function AutomationPage({ client, handoffController }: {
         return null;
       });
       if (saved === null) return;
+      let handoffNotice: string | undefined;
       if (plan?.length && handoffController) {
         try {
-          flashToast(await armHandoffs(handoffController, plan, saved.rule_id, labelFor));
+          handoffNotice = await armHandoffs(handoffController, plan, saved.rule_id, labelFor);
         } catch (err) {
           // The rule exists. Retry reservations from its card without recreating it.
           const message = messageOf(err);
           setActionError({ key: ruleErrorKey(saved.rule_id), message });
-          flashToast(message);
+          handoffNotice = message;
         }
+      }
+      // 늦은 응답은 새 초안의 저장 확인이 아니다. 목표나 터미널 이름을 노출하지 않고 실제 저장 범위를 알린다.
+      if (!form.editingRuleId && spec.writer && currentForm() !== form) {
+        const target = saved.spec.target;
+        const notice = target.kind === "all" ? t("automation.form.createdEarlierAll")
+          : t("automation.form.createdEarlierSelected", { n: target.session_ids.length });
+        flashToast(handoffNotice ? `${notice} ${handoffNotice}` : notice);
+      } else if (handoffNotice) {
+        flashToast(handoffNotice);
       } else {
         flashToast(t(!form.editingRuleId ? "automation.form.created"
           : saved.status === "paused" ? "automation.form.savedPaused"

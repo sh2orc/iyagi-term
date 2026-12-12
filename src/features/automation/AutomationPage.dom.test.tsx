@@ -3048,7 +3048,7 @@ describe("AutomationPage", () => {
     expect(useAutomationStore.getState().draft).toBeNull();
   });
 
-  it("늦은 생성 응답은 제출 뒤 고쳐 쓴 AI 목표와 기존 규칙을 보존한다", async () => {
+  it.each(["sessions", "all"])("늦은 생성 응답은 제출한 범위를 알리고 새 목표·대상과 기존 규칙을 보존한다 (%s)", async kind => {
     const existing = rule();
     const client = fakeClient({ rules: [existing], history: [] }, { base_url: "http://localhost/v1", model: "local", has_key: false });
     let finish!: () => void;
@@ -3062,15 +3062,28 @@ describe("AutomationPage", () => {
     const el = await render(client);
     await click(buttonByText(el, t("automation.form.aiIntro.action")));
     const goal = el.querySelector<HTMLTextAreaElement>("#automation-goal")!;
+    const target = (value: string) => el.querySelector(`input[name="automation-target"][value="${value}"]`);
+    if (kind === "all") await click(target("all"));
+    else await click(el.querySelectorAll(".automation-picker-item input")[1]);
     setValue(goal, "첫 작업 검토");
     await click(el.querySelector('button[type="submit"]'));
+    if (kind === "all") await click(target("sessions"));
+    else await click(el.querySelectorAll(".automation-picker-item input")[1]);
     setValue(goal, "다음 작업 준비");
     await act(async () => finish());
     expect(el.querySelector<HTMLTextAreaElement>("#automation-goal")?.value).toBe("다음 작업 준비");
-    expect(useAutomationStore.getState().draft?.goal).toBe("다음 작업 준비");
+    expect(useAutomationStore.getState().draft).toMatchObject({
+      goal: "다음 작업 준비", targetKind: "sessions", sessionIds: ["sess-a"],
+    });
+    expect(useWorkbenchStore.getState().toast).toBe(kind === "all"
+      ? t("automation.form.createdEarlierAll") : t("automation.form.createdEarlierSelected", { n: 2 }));
+    expect(client.automationCreate).toHaveBeenCalledTimes(1);
     expect(client.automationUpdate).not.toHaveBeenCalled();
     expect(useAutomationStore.getState().rules.map(r => r.spec)).toEqual([
-      expect.objectContaining({ writer: expect.objectContaining({ goal: "첫 작업 검토" }) }), existing.spec,
+      expect.objectContaining({
+        writer: expect.objectContaining({ goal: "첫 작업 검토" }),
+        target: kind === "all" ? { kind } : { kind, session_ids: ["sess-a", "sess-b"] },
+      }), existing.spec,
     ]);
   });
 

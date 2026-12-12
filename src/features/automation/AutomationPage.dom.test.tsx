@@ -1541,6 +1541,29 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
   });
 
+  it("지금 보내기는 확인한 세션만 지정하고 대상이 바뀌면 자동 재시도하지 않는다", async () => {
+    const active = {
+      ...rule({ targets: [
+        { session_id: "sess-a", phase: "watching", fires: 0 },
+        { session_id: "sess-b", phase: "paused", fires: 0 },
+      ] }),
+      spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
+      rule_revision: "same",
+    };
+    const client = fakeClient({ rules: [active], history: [] });
+    client.automationUpdate.mockRejectedValueOnce(new RpcClientError(
+      "REVISION_CONFLICT", "targets changed", false, { reason_code: "automation_targets_changed" },
+    ));
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.list.fireNow")));
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate.mock.calls[0][0]).toMatchObject({
+      action: "fire_now", expected_rule_revision: "same", expected_session_ids: ["sess-a"],
+    });
+    expect(el.querySelector(".automation-rule [role=alert]")?.textContent)
+      .toContain(t("automation.error.rejected.automation_targets_changed"));
+  });
+
   it.each(["ko", "en"] as const)("목표 변경으로 검색에서 빠진 충돌은 명시적으로 확인한 뒤에만 최신 버전으로 보낸다 (%s)", async language => {
     useI18nStore.setState({ language });
     const ai = {
@@ -1569,7 +1592,7 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
     await click(buttonByText(card!, t("automation.list.fireNow")));
     expect(client.automationUpdate.mock.calls).toEqual(["old", "new"].map(expected_rule_revision => [
-      { rule_id: ai.rule_id, action: "fire_now", expected_rule_revision, request_id: expect.any(String) },
+      { rule_id: ai.rule_id, action: "fire_now", expected_rule_revision, request_id: expect.any(String), expected_session_ids: ["sess-a"] },
     ]));
     const ids = client.automationUpdate.mock.calls.map(([request]) => request.request_id);
     expect(ids[1]).not.toBe(ids[0]);

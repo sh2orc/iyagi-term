@@ -1453,6 +1453,15 @@ export class MockDaemonClient implements DaemonClient {
     }
     rule.targets = this.automationTargets(rule);
     const ready = rule.targets.filter(canFireTargetNow);
+    const ids = params.expected_session_ids;
+    if (ids) {
+      const expected = new Set(ids);
+      if (ids.length !== ready.length || expected.size !== ready.length || ready.some(t => !expected.has(t.session_id))) {
+        throw new RpcClientError("REVISION_CONFLICT", "automation target sessions changed", false, {
+          reason_code: "automation_targets_changed",
+        });
+      }
+    }
     if (ready.length === 0) {
       throw new RpcClientError("INVALID_STATE", "none of this rule's terminals can take input now");
     }

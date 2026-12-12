@@ -75,7 +75,12 @@ for (const timing of ["late", "typed", "submitted"] as const) {
     crossSave({ page, context }, timing));
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "late" | "typed" | "submitted") {
+for (const timing of ["switch", "retarget", "join"] as const) {
+  test(`터미널 전환 중 지연된 AI 요청은 처음 확인한 세션 밖으로 보내지 않는다 (${timing})`, ({ page, context }) =>
+    crossSave({ page, context }, timing));
+}
+
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "late" | "typed" | "submitted" | "switch" | "retarget" | "join") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -83,6 +88,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   let daemon = start();
   let exit = once(daemon, "exit");
   let calls = 0;
+  const switching = recovery === "switch" || recovery === "retarget" || recovery === "join";
   const race = recovery === "late" || recovery === "typed" || recovery === "submitted";
   const stop = recovery === "headers" || recovery === "body";
   let disconnected = false;
@@ -97,6 +103,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     for await (const chunk of req.setEncoding("utf8")) body += chunk;
     prompts.push(body);
     calls++;
+    const sequence = calls;
     if (stop && calls === 1) {
       res.on("close", () => { disconnected = !res.writableEnded; });
       if (recovery === "body") res.write(" ");
@@ -107,13 +114,13 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     if (recovery === "cancelPending" && calls === 1) {
       res.on("close", () => { disconnected = !res.writableEnded; });
     }
-    if ((loseReply || edit || race) && calls === 1) await blocked;
+    if (switching || ((loseReply || edit || race) && calls === 1)) await blocked;
     if (recovery === "failed") {
       res.destroy();
       return;
     }
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: `review-ok-${calls}` } }] }));
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: `review-ok-${sequence}` } }] }));
   });
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -143,14 +150,15 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       (await rpc(dir, "session.search", { session_id, query })).result.matches.length;
     const launch = async () => {
       const launched = await rpc(dir, "workload.launch", {
-        request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: race ? process.execPath : IYAGI_FIXTURE,
-        argv: race ? ["-e", terminal] : ["echo"], env_overrides: {}, mode: "shell", cols: 80, rows: 24, priority: 1,
+        request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: switching || race ? process.execPath : IYAGI_FIXTURE,
+        argv: switching || race ? ["-e", terminal] : ["echo"], env_overrides: {}, mode: "shell", cols: 80, rows: 24, priority: 1,
         policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
       });
       expect(launched.result?.state, JSON.stringify(launched.error)).toBe("RUNNING");
       session_id = launched.result.session_id;
     };
     await launch();
+    const original = session_id;
     const config = { base_url: `http://127.0.0.1:${address.port}/v1`, model: "local" };
     expect((await rpc(dir, "automation.ai.set", config)).error).toBeUndefined();
     const created = await rpc(dir, "automation.create", { spec: {
@@ -166,6 +174,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const outcomes: string[] = [];
     for (const tab of [page, runner]) {
       await prepare(tab);
+      if (switching) await bindFocused(tab, original);
       await tab.exposeFunction("listRules", async () => (await rpc(dir, "automation.list", {})).result);
       await tab.exposeFunction("updateRule", async (params: AutomationRuleUpdate) => {
         if (tab === runner) {
@@ -187,6 +196,17 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         }
         return response;
       });
+    }
+    // 브라우저 셸의 표시용 pane을 공유 데몬에서 실제로 띄운 PTY에 대응시킨다.
+    async function bindFocused(tab: PlaywrightTestArgs["page"], id: string) {
+      await expect(tab.locator('.pane-body[data-phase="live"]').last()).toBeVisible();
+      await tab.evaluate(async sessionId => {
+        const { useWorkbenchStore } = await import("/src/store/workbenchStore.ts");
+        const { panes, focusedLeafId } = useWorkbenchStore.getState();
+        const live = Object.values(panes).find(pane => pane.leafId === focusedLeafId && pane.phase === "live");
+        if (!live) throw new Error("Expected a live terminal before binding the PTY");
+        useWorkbenchStore.setState({ panes: { ...panes, [live.leafId]: { ...live, sessionId } } });
+      }, id);
     }
     async function connect(tab: PlaywrightTestArgs["page"]) {
       await tab.evaluate(async config => {
@@ -213,6 +233,71 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const card = runner.locator(".automation-rule");
     const send = card.getByRole("button", { name: /^지금 보내기/ });
     await expect(card).toContainText("기존 목표");
+    if (switching) {
+      const current = async () => (await rpc(dir, "automation.list", {})).result;
+      const peer = page.locator(".automation-rule");
+      const joinedBeforeAccept = recovery === "join";
+      if (!joinedBeforeAccept) release();
+      await send.press("Enter");
+      await expect.poll(() => requests.length).toBe(1);
+      if (!joinedBeforeAccept) {
+        await expect.poll(() => calls).toBe(1);
+        await expect(peer).toContainText("AI가 다음 지시를 쓰는 중");
+      }
+      await page.bringToFront();
+      await peer.locator(".automation-target-name").click();
+      await launch();
+      expect(session_id).not.toBe(original);
+      await page.getByTestId("new-tab-button").click();
+      await expect(page.getByRole("tab").nth(1)).toHaveAttribute("aria-selected", "true");
+      await page.getByRole("button", { name: "새 터미널", exact: true }).click();
+      await bindFocused(page, session_id);
+      if (recovery === "retarget") {
+        const rule = (await current()).rules[0];
+        await page.evaluate(params => window.__mockDaemon!.client.automationUpdate(params), {
+          rule_id: rule.rule_id, spec: { ...rule.spec, target: { kind: "sessions", session_ids: [session_id] } },
+        });
+      }
+      release();
+      await expect.poll(() => outcomes.length).toBe(1);
+      expect(requests[0].expected_session_ids).toEqual([original]);
+      if (joinedBeforeAccept) {
+        expect(outcomes).toEqual(["REVISION_CONFLICT"]);
+        await expect(card.getByRole("alert")).toContainText("전송 대상이 바뀌어 어느 터미널에도 입력하지 않았습니다");
+        await expect(card.locator(".automation-target")).toHaveCount(2);
+        await expect(send).toBeEnabled();
+      }
+      answer();
+      await expect.poll(async () => (await current()).rules[0].targets.every((t: { in_flight?: boolean }) => !t.in_flight)).toBe(true);
+      // 대상이 교체되면 이전 세션은 목록에서 빠진다. 지연 응답 뒤 다음 엔진 틱까지 관찰한다.
+      if (recovery === "retarget") await runner.waitForTimeout(1000);
+      const snapshot = await current();
+      const events = snapshot.history.filter((e: { change: string }) => e.change === "fired");
+      expect(await matches("LINE[review-ok-")).toBe(0);
+      expect(await matches("SENT[review-ok-")).toBe(0);
+      expect(JSON.stringify(snapshot.rules[0].spec)).not.toContain("review-ok-");
+      expect(snapshot.history.some((e: { session_id?: string; text?: string }) =>
+        e.session_id === session_id && e.text?.includes("review-ok-"))).toBe(false);
+      if (recovery === "switch") {
+        expect(events).toMatchObject([{ session_id: original, text: "review-ok-1" }]);
+        expect((await rpc(dir, "session.search", { session_id: original, query: "SENT[review-ok-1]" })).result.matches).toHaveLength(1);
+      } else {
+        expect(events).toHaveLength(0);
+        expect((await rpc(dir, "session.search", { session_id: original, query: "review-ok-" })).result.matches).toHaveLength(0);
+      }
+      expect(calls).toBe(joinedBeforeAccept ? 0 : 1);
+      if (joinedBeforeAccept) {
+        // 새 목록을 확인한 뒤 다시 누른 별도 요청만 두 세션을 예약한다.
+        await send.press("Enter");
+        await expect.poll(() => requests.length).toBe(2);
+        expect(requests[1].request_id).not.toBe(requests[0].request_id);
+        expect(requests[1].expected_session_ids?.slice().sort()).toEqual([original, session_id].sort());
+        await expect.poll(async () => (await current()).rules[0].targets.map((t: { fires: number }) => t.fires))
+          .toEqual([1, 1]);
+        expect(calls).toBe(2);
+      }
+      return;
+    }
     if (race) {
       release();
       const peer = page.locator(".automation-rule");
@@ -516,7 +601,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       // fire_now는 다음 틱에서 실행된다. 새 터미널까지 확인해야 요청 거절 여부를 검증할 수 있다.
       await new Promise(resolve => setTimeout(resolve, 1500));
       expect({ result, calls, fires: (await target()).fires }).toEqual({ result: "REQUEST_CONFLICT", calls: 1, fires: 0 });
-      expect(await replay({ ...current, request_id: randomUUID() })).toBe("accepted");
+      expect(await replay({ ...current, request_id: randomUUID(), expected_session_ids: [(await target()).session_id] }))
+        .toBe("accepted");
       await expect.poll(async () => (await target()).fires).toBe(1);
       expect(calls).toBe(2);
     }

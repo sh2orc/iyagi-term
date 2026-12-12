@@ -326,6 +326,7 @@ const RULE_REJECTIONS = new Set([
   "automation_rule_missing",
   "automation_rule_not_running",
   "automation_rule_changed",
+  "automation_targets_changed",
   "automation_no_ready_target",
   "automation_target_missing",
   "automation_target_not_retryable",
@@ -1115,7 +1116,9 @@ export function AutomationPage({ client, handoffController }: {
       flashToast(t("automation.list.pausedAll", { n: ids.length }));
     });
 
-  const dispatchRuleAction = useCallback((ruleId: string, action: AutomationAction, revision?: string) =>
+  const dispatchRuleAction = useCallback((
+    ruleId: string, action: AutomationAction, revision?: string, sessions?: string[],
+  ) =>
     run(ruleErrorKey(ruleId), async (c) => {
       if (action === "fire_now") forgetFailureNotices(ruleId);
       const requestId = revision != null ? crypto.randomUUID() : null;
@@ -1123,7 +1126,7 @@ export function AutomationPage({ client, handoffController }: {
       try {
         await c.automationUpdate({
           rule_id: ruleId, action,
-          ...(requestId ? { expected_rule_revision: revision, request_id: requestId } : {}),
+          ...(requestId ? { expected_rule_revision: revision, request_id: requestId, expected_session_ids: sessions } : {}),
         });
         if (requestId) acknowledgeFire(ruleId, requestId);
         if (action === "fire_now") flashToast(t("automation.toast.fireNow"));
@@ -1138,7 +1141,7 @@ export function AutomationPage({ client, handoffController }: {
       }
     }, ruleRequestErrorText), [run, t]);
 
-  const runExecution = useCallback(async (ruleId: string, execute: () => Promise<void>, sessionId?: string, editRevision?: string) => {
+  const runExecution = useCallback(async (ruleId: string, execute: (sessions: string[]) => Promise<void>, sessionId?: string, editRevision?: string) => {
     // 다음 렌더 전에 다른 카드나 기록에서 실행할 수도 있어 클릭 시점에 다시 확인한다.
     const { rules, error } = useAutomationStore.getState();
     const rule = displayedRules.current.get(ruleId);
@@ -1151,7 +1154,7 @@ export function AutomationPage({ client, handoffController }: {
     try {
       const webLocks = rule.spec.writer ? navigator.locks : undefined;
       if (!webLocks) {
-        await execute();
+        await execute(sessions);
         return;
       }
       // 규칙 잠금은 같은 규칙의 재시도까지 묶고, 실제 전송 대상만 탭 간에 공유한다.
@@ -1193,7 +1196,7 @@ export function AutomationPage({ client, handoffController }: {
             flashToast(t("automation.toast.checkRule"));
             return;
           }
-          await execute();
+          await execute(sessions);
         });
       };
       await acquire(0);
@@ -1215,7 +1218,8 @@ export function AutomationPage({ client, handoffController }: {
     // 잠금·조회 도중 새 설정이 도착해도 사용자가 누른 버전을 최신 버전으로 바꾸지 않는다.
     const shown: AutomationRuleSnapshot | undefined = displayedRules.current.get(ruleId);
     const revision = shown?.rule_revision;
-    return runExecution(ruleId, () => dispatchRuleAction(ruleId, action, revision));
+    // 잠금·새로고침 이전, 사용자가 본 세션만 한 번의 실행 범위로 고정한다.
+    return runExecution(ruleId, sessions => dispatchRuleAction(ruleId, action, revision, sessions));
   }, [dispatchRuleAction, runExecution]);
 
   const resolveEdit = useCallback((ruleId: string, sessionId: string, revision: string, apply: boolean) => {

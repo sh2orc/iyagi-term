@@ -438,7 +438,8 @@ impl Engine {
                     ai.config_generation == AI_CONFIG_GENERATION.load(Ordering::Relaxed)
                 })
                 && rt.targets.iter().any(|t| {
-                    t.generation == job.generation
+                    t.session_id == job.session_id
+                        && t.generation == job.generation
                         && t.fire_state == FireState::Running
                         && t.phase != AutomationTargetPhase::Done
                         && t.phase != AutomationTargetPhase::Paused
@@ -2920,6 +2921,7 @@ fn update_rule(
                     now,
                     &mut out,
                     fire_request.as_ref().map(|(id, _)| id),
+                    params.expected_session_ids.as_deref(),
                 )?;
                 if let Some((id, revision)) = fire_request {
                     engine
@@ -3115,6 +3117,7 @@ fn fire_now_targets(
     now: u64,
     out: &mut Outbox,
     request_id: Option<&RequestId>,
+    expected_session_ids: Option<&[SessionId]>,
 ) -> Result<(), RpcError> {
     if rt.rule.status != AutomationStatus::Active {
         return Err(rejected(
@@ -3134,6 +3137,24 @@ fn fire_now_targets(
             && (request_id.is_none() || !target.fire_now)
     };
     let armed = rt.targets.iter().filter(|t| ready(t)).count();
+    // 모든 터미널 규칙은 저장 버전이 같아도 대상이 달라질 수 있다. 하나라도
+    // 다르면 같은 엔진 잠금 안에서 예약·영수증을 만들기 전에 전체를 거절한다.
+    if let Some(ids) = expected_session_ids {
+        let expected: HashSet<_> = ids.iter().collect();
+        if ids.len() != armed
+            || expected.len() != armed
+            || rt
+                .targets
+                .iter()
+                .any(|t| ready(t) && !expected.contains(&t.session_id))
+        {
+            return Err(rejected(
+                ErrorCode::RevisionConflict,
+                "automation target sessions changed",
+                "automation_targets_changed",
+            ));
+        }
+    }
     for target in rt.targets.iter_mut().filter(|t| ready(t)) {
         target.fire_now = true;
         if let Some(id) = request_id {
@@ -4918,6 +4939,34 @@ mod tests {
     }
 
     #[test]
+    fn fire_now_pins_the_exact_ready_sessions_before_arming_any_target() {
+        let a = SessionId::generate();
+        let b = SessionId::generate();
+        let live = vec![terminal(&a, None), terminal(&b, None)];
+        let mut rt = ai_rule(&a);
+        rt.rule.spec.target = AutomationTarget::All;
+        let mut out = Outbox::default();
+        let request = RequestId::generate();
+        for ids in [
+            vec![a.clone()],
+            vec![a.clone(), SessionId::generate()],
+            vec![a.clone(), a.clone()],
+        ] {
+            let err = fire_now_targets(&mut rt, &live, 10, &mut out, Some(&request), Some(&ids))
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::RevisionConflict);
+            assert_eq!(reason_of(&err), "automation_targets_changed");
+            assert!(rt
+                .targets
+                .iter()
+                .all(|t| !t.fire_now && t.manual_fire.is_none()));
+        }
+        fire_now_targets(&mut rt, &live, 11, &mut out, Some(&request), Some(&[b, a])).unwrap();
+        assert_eq!(rt.targets.len(), 2);
+        assert!(rt.targets.iter().all(|t| t.fire_now));
+    }
+
+    #[test]
     fn manual_receipts_follow_only_the_armed_request() {
         let id = SessionId::generate();
         let live = vec![terminal(&id, None)];
@@ -4931,7 +4980,7 @@ mod tests {
             });
             let mut out = Outbox::default();
             let request = RequestId::generate();
-            fire_now_targets(&mut rt, &live, 1_000, &mut out, Some(&request)).unwrap();
+            fire_now_targets(&mut rt, &live, 1_000, &mut out, Some(&request), None).unwrap();
             step_rule(&mut rt, &live, &HashMap::new(), 5_000, &mut out);
             let job = out.fires.pop().unwrap();
             let receipt = rt.targets[0].state(5_000, 0).manual_fire.unwrap();
@@ -4964,14 +5013,14 @@ mod tests {
         assert!(out.fires.is_empty());
 
         rt.rule.status = AutomationStatus::Paused;
-        let paused = fire_now_targets(&mut rt, &live, 1_500, &mut out, None).unwrap_err();
+        let paused = fire_now_targets(&mut rt, &live, 1_500, &mut out, None, None).unwrap_err();
         assert_eq!(
             reason_of(&paused),
             "automation_rule_not_running",
             "멈춘 규칙은 먼저 재개한다"
         );
         rt.rule.status = AutomationStatus::Active;
-        fire_now_targets(&mut rt, &live, 1_500, &mut out, None).unwrap();
+        fire_now_targets(&mut rt, &live, 1_500, &mut out, None, None).unwrap();
         // 터미널 단위 3초 간격은 지킨다(지난 보냄 900 → 5,000이면 지났다).
         rt.targets[0].clock.last_fired = Some(900);
         step_rule(&mut rt, &live, &HashMap::new(), 5_000, &mut out);
@@ -4987,7 +5036,7 @@ mod tests {
         assert!(out.fires.is_empty(), "한 번뿐이다");
 
         // 사람이 치는 중이면 보내지 않고, 곧 풀릴 보류라도 알린다 — 그리고 다시 기다린다.
-        fire_now_targets(&mut rt, &live, 9_000, &mut out, None).unwrap();
+        fire_now_targets(&mut rt, &live, 9_000, &mut out, None, None).unwrap();
         let mut facts = HashMap::new();
         facts.insert(
             id.clone(),
@@ -5984,13 +6033,13 @@ mod tests {
 
         let due = rt.targets[0].clock.next_every_at;
         for _ in 0..2 {
-            fire_now_targets(&mut rt, &live, due, &mut out, None).unwrap();
+            fire_now_targets(&mut rt, &live, due, &mut out, None, None).unwrap();
         }
         step_rule(&mut rt, &live, &HashMap::new(), due, &mut out);
         assert_eq!(out.fires.len(), 1);
         let job = out.fires.pop().unwrap();
         reconnect_rules(std::slice::from_mut(&mut rt), due + 1, &mut out);
-        let writing = fire_now_targets(&mut rt, &live, due + 1, &mut out, None).unwrap_err();
+        let writing = fire_now_targets(&mut rt, &live, due + 1, &mut out, None, None).unwrap_err();
         assert_eq!(reason_of(&writing), "automation_no_ready_target");
         assert!(ai_step(&mut rt, &live, due + 500).is_none());
 

@@ -346,6 +346,10 @@ pub struct AutomationUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub request_id: Option<RequestId>,
+    // fire_now를 누를 때 확인한 전송 가능 세션. 생략한 구 클라이언트는 기존 동작을 유지한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected_session_ids: Option<Vec<SessionId>>,
 }
 
 /// `automation.delete` params.

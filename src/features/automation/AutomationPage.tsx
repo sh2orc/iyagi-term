@@ -2919,6 +2919,7 @@ function RuleCard(props: {
           {props.error}
         </p>
       ) : null}
+      {spec.writer && <AiCompletion targets={rule.targets} name={spec.name} labelFor={props.labelFor} />}
       {scopeHint && <p id={scopeHintId} className="automation-safety-summary" role="status">{scopeHint}</p>}
       <div className="automation-rule-meta">
         {meta.join(" · ")}
@@ -2958,6 +2959,38 @@ function RuleCard(props: {
       )}
     </li>
   );
+}
+
+// 조회 사이에 작성과 입력이 모두 끝나면 단계는 계속 "감시 중"이다.
+// 첫 조회는 기준으로만 쓰고, 대상 목록이 접혀도 규칙에 알림 영역을 유지한다.
+function AiCompletion({ targets, name, labelFor }: {
+  targets: AutomationRule["targets"];
+  name: string;
+  labelFor: (sessionId: string) => string;
+}): JSX.Element {
+  const { t } = useI18n();
+  const previous = useRef(targets);
+  const [notice, setNotice] = useState("");
+  useEffect(() => {
+    if (previous.current === targets) return;
+    const prior = new Map(previous.current.map(target => [target.session_id, target]));
+    previous.current = targets;
+    const messages: string[] = [];
+    let changed = prior.size !== targets.length;
+    for (const target of targets) {
+      const before = prior.get(target.session_id);
+      if (!before || before.fires !== target.fires || before.in_flight !== target.in_flight ||
+        before.reason_code !== target.reason_code) changed = true;
+      // CLI에 초안만 남긴 경우도 횟수에 포함된다.
+      if (!before || target.fires <= before.fires || target.reason_code === "cli-draft") continue;
+      messages.push(t("automation.list.aiComplete", {
+        target: [name.trim(), labelFor(target.session_id)].filter(Boolean).join(" · "),
+        n: target.fires,
+      }));
+    }
+    if (changed) setNotice(messages.join(" "));
+  }, [targets, name, labelFor, t]);
+  return <span className="automation-completion" role="status" aria-live="polite" aria-atomic="true">{notice}</span>;
 }
 
 type StepNotice = { action: "added" | "moved" | "removed" | "cleared"; params?: Record<string, number> };

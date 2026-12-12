@@ -1232,6 +1232,33 @@ describe("AutomationPage", () => {
     expect(retry().disabled).toBe(false);
   });
 
+  it.each(["ko", "en"] as const)("AI 입력 완료는 대상별 횟수가 늘 때만 알린다 (%s)", async language => {
+    useI18nStore.setState({ language });
+    const ai = rule({
+      spec: { ...rule().spec, name: "", target: { kind: "all" }, writer: { goal: "private goal" }, text: "" },
+      targets: [
+        { session_id: "sess-a", phase: "watching", fires: 4 },
+        { session_id: "sess-b", phase: "watching", fires: 1 },
+      ],
+    });
+    const el = await render(fakeClient({ rules: [ai], history: [] }));
+    const live = el.querySelector(".automation-completion")!;
+    const refresh = (...targets: AutomationRule["targets"]) =>
+      act(() => useAutomationStore.setState({ rules: [{ ...ai, targets }] }));
+    const [a, b] = ai.targets;
+    expect(live.textContent).toBe("");
+    refresh(b, a);
+    expect(live.textContent).toBe("");
+    const sent = { ...b, fires: 2 };
+    refresh(sent, a);
+    expect(live.textContent).toBe(language === "ko" ? "zsh-b · AI 입력 완료 · 누적 2회" : "zsh-b · AI input complete · 2 total");
+    const text = live.firstChild;
+    refresh({ ...a }, { ...sent, next_fire_at_ms: Date.now() + 5000 });
+    expect(live.firstChild).toBe(text);
+    refresh({ ...a, phase: "paused", fires: 5, reason_code: "cli-draft" }, sent);
+    expect(live.textContent).toBe("");
+  });
+
   it.each(["ko", "en"] as const)("다른 탭이 실행 중이면 보내기와 재시도를 대기열에 넣지 않는다 (%s)", async language => {
     useI18nStore.setState({ language });
     const request = vi.fn(async (_name: string, _options: LockOptions, callback: LockGrantedCallback<Promise<void>>) => callback(null));

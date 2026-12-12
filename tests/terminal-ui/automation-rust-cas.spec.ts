@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type PlaywrightTestArgs } from "@playwright/test";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -45,7 +45,15 @@ async function rpc(dir: string, method: string, params: unknown) {
   }
 }
 
-test("Rust 데몬은 다른 탭의 저장보다 늦게 도착한 이전 버전의 지금 보내기를 거부한다", async ({ page, context }) => {
+test("Rust 데몬은 다른 탭의 저장보다 늦게 도착한 이전 버전의 지금 보내기를 거부한다", ({ page, context }) =>
+  crossSave({ page, context }, "visible"));
+
+for (const recovery of ["review", "cancel"] as const) {
+  test(`다른 탭의 목표 변경으로 검색에서 사라진 충돌을 초안 손실 없이 복구한다 (${recovery})`, ({ page, context }) =>
+    crossSave({ page, context }, recovery));
+}
+
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -118,6 +126,13 @@ test("Rust 데몬은 다른 탭의 저장보다 늦게 도착한 이전 버전�
     const card = runner.locator(".automation-rule");
     const send = card.getByRole("button", { name: /^지금 보내기/ });
     await expect(card).toContainText("기존 목표");
+    const search = runner.getByRole("searchbox", { name: /규칙 이름/ });
+    const draft = runner.locator("#automation-goal");
+    if (recovery !== "visible") {
+      await runner.getByRole("button", { name: "편집 · 검토" }).click();
+      await draft.fill("아직 저장하지 않은 초안");
+      await search.fill("기존 목표");
+    }
     await page.getByRole("button", { name: "편집 · 검토" }).click();
     const goal = page.locator("#automation-goal");
     await goal.fill("새 목표");
@@ -132,10 +147,39 @@ test("Rust 데몬은 다른 탭의 저장보다 늦게 도착한 이전 버전�
     expect(outcomes).toEqual(["REVISION_CONFLICT"]);
     expect(calls).toBe(0);
     await expect(runner.locator(".toast")).toContainText("실행하지 않았습니다");
+    if (recovery !== "visible") {
+      await expect(card).toHaveCount(0);
+      await expect(draft).toHaveValue("아직 저장하지 않은 초안");
+      await expect(search).toHaveValue("기존 목표");
+      const conflict = runner.locator(".automation-side [role=alert]").filter({ hasText: "실행하지 않았습니다" });
+      if (recovery === "review") await expect(runner.locator(".toast")).toBeHidden({ timeout: 12_000 });
+      await expect(conflict).toBeVisible();
+      if (recovery === "cancel") {
+        await runner.getByRole("button", { name: "재시도 취소" }).press("Enter");
+        await expect(search).toBeFocused();
+        await expect(search).toHaveValue("기존 목표");
+        await search.fill("");
+        await expect(send).toBeEnabled();
+        await expect(conflict).toHaveCount(0);
+        await expect(draft).toHaveValue("아직 저장하지 않은 초안");
+        expect(requests).toHaveLength(1);
+        expect(calls).toBe(0);
+        return;
+      }
+      await runner.getByRole("button", { name: "검색을 지우고 최신 규칙 보기" }).press("Enter");
+      await expect(search).toHaveValue("");
+      await expect(card).toBeFocused();
+      await expect(card).toHaveAccessibleDescription(/실행하지 않았습니다/);
+      await expect(draft).toHaveValue("아직 저장하지 않은 초안");
+      expect(requests).toHaveLength(1);
+      expect(calls).toBe(0);
+    }
     await expect(card).toContainText("새 목표");
     await expect(send).toBeEnabled();
     await send.press("Enter");
     await expect.poll(() => calls).toBe(1);
+    await expect(card.getByRole("alert")).toHaveCount(0);
+    if (recovery === "review") await expect(draft).toHaveValue("아직 저장하지 않은 초안");
     expect(outcomes).toEqual(["REVISION_CONFLICT", "accepted"]);
     expect(saved.rule_revision).not.toBe(created.result.rule.rule_revision);
     expect(requests.map(r => r.expected_rule_revision)).toEqual([created.result.rule.rule_revision, saved.rule_revision]);
@@ -146,4 +190,4 @@ test("Rust 데몬은 다른 탭의 저장보다 늦게 도착한 이전 버전�
     ai.close();
     await rm(dir, { recursive: true, force: true });
   }
-});
+}

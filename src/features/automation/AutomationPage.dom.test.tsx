@@ -1445,6 +1445,38 @@ describe("AutomationPage", () => {
     expect(send.disabled).toBe(false);
   });
 
+  it.each(["ko", "en"] as const)("목표 변경으로 검색에서 빠진 충돌은 명시적으로 확인한 뒤에만 최신 버전으로 보낸다 (%s)", async language => {
+    useI18nStore.setState({ language });
+    const ai = {
+      ...rule({ targets: [{ session_id: "sess-a", phase: "watching", fires: 0 }] }),
+      spec: { ...rule().spec, writer: { goal: "기존 목표" }, text: "" },
+      rule_revision: "old",
+    };
+    const saved = { ...ai, spec: { ...ai.spec, writer: { goal: "새 목표" } }, rule_revision: "new" };
+    const other = rule({ rule_id: "other" });
+    const client = fakeClient({ rules: [other, ai], history: [] });
+    client.automationUpdate.mockImplementationOnce(async () => {
+      client.automationList.mockResolvedValue({ rules: [other, saved], history: [] });
+      throw new RpcClientError("REVISION_CONFLICT", "changed", false, { reason_code: "automation_rule_changed" });
+    });
+    const el = await render(client);
+    const side = el.querySelector<HTMLElement>(".automation-side")!;
+    const search = side.querySelector<HTMLInputElement>('input[type="search"]')!;
+    setValue(search, "기존 목표");
+    await click(buttonByText(side, t("automation.list.fireNow")));
+    expect(side.querySelector(".automation-rule")).toBeNull();
+    expect(side.querySelector('[role="alert"]')?.textContent).toContain(t("automation.list.hiddenConflict", { name: ai.spec.name }));
+    expect(search.value).toBe("기존 목표");
+    await click(buttonByText(side, t("automation.list.showLatest")));
+    const card = document.activeElement?.closest<HTMLElement>(".automation-rule");
+    expect(card?.textContent).toContain("새 목표");
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    await click(buttonByText(card!, t("automation.list.fireNow")));
+    expect(client.automationUpdate.mock.calls).toEqual(["old", "new"].map(expected_rule_revision => [
+      { rule_id: ai.rule_id, action: "fire_now", expected_rule_revision },
+    ]));
+  });
+
   it.each(["fire_now", "retry_target"])("저장 알림이 늦어도 %s 직전에 같은 시각의 다른 설정을 거절한다", async action => {
     const held = new Set<string>();
     vi.stubGlobal("navigator", { locks: {

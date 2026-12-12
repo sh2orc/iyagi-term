@@ -622,7 +622,19 @@ export function AutomationPage({ client, handoffController }: {
   // 규칙 요청(멈춤·다시·지금 보내기·삭제·한 번 취소)의 마지막 실패와 그 대상. 토스트는
   // 4초면 사라진다 — 놓치면 멈춘 줄 알고 AI가 계속 입력하므로, 방금 누른 버튼이 있는 그
   // 카드 안에 남긴다(목록을 스크롤했어도 카드는 누른 바로 그자리에 보인다).
-  const [actionError, setActionError] = useState<{ key: string; message: string } | null>(null);
+  const [actionError, setActionError] = useState<{ key: string; message: string; revisionConflict?: boolean } | null>(null);
+  // 다른 탭의 편집으로 검색 결과에서 빠진 규칙도 충돌 안내를 잃지 않는다.
+  const hiddenConflicts = ruleSearch && actionError?.revisionConflict
+    ? rules.filter(rule => ruleErrorKey(rule.rule_id) === actionError.key && !visibleRules.includes(rule))
+    : [];
+  const revealConflict = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (ruleQuery || !revealConflict.current) return;
+    // Enter가 곧바로 재전송되지 않도록 실행 버튼 앞의 카드에 초점을 둔다.
+    const card = document.getElementById(`automation-rule-${revealConflict.current}`);
+    revealConflict.current = null;
+    (card ?? ruleSearchRef.current)?.focus();
+  }, [ruleQuery]);
   // 사용자가 누른 "다시 시도"가 진행 중인가. 2초마다 도는 배경 조회에는 묶지 않는다 — 그러면
   // 데몬이 죽어 있는 동안 진행 중 안내와 버튼 비활성화가 주기적으로 떴다 사라진다.
   const [retrying, setRetrying] = useState(false);
@@ -1061,13 +1073,16 @@ export function AutomationPage({ client, handoffController }: {
       setActionError((current) => (current?.key === key ? null : current));
       try {
         let errorMessage: string | void;
+        let revisionConflict = false;
         try {
           errorMessage = await work(client);
         } catch (err) {
+          revisionConflict = err instanceof RpcClientError && err.code === "REVISION_CONFLICT"
+            && err.details?.reason_code === "automation_rule_changed";
           errorMessage = errorText ? errorText(err, t) : t("automation.error.request", { message: messageOf(err) });
         }
         if (errorMessage) {
-          setActionError({ key, message: errorMessage });
+          setActionError({ key, message: errorMessage, revisionConflict });
           flashToast(errorMessage);
         }
         await refresh(client);
@@ -2017,6 +2032,22 @@ export function AutomationPage({ client, handoffController }: {
               }}
             />
           )}
+          {hiddenConflicts.map(rule => (
+            <div key={rule.rule_id}>
+              <p className="automation-error" role="alert">
+                {t("automation.list.hiddenConflict", { name: ruleTitle(rule.spec, t) })}
+              </p>
+              <button type="button" onClick={() => {
+                revealConflict.current = rule.rule_id;
+                setConfirmDelete(null);
+                setRuleQuery("");
+              }}>{t("automation.list.showLatest")}</button>{" "}
+              <button type="button" onClick={() => {
+                setActionError(null);
+                ruleSearchRef.current?.focus();
+              }}>{t("automation.list.cancelRetry")}</button>
+            </div>
+          ))}
           {!loaded ? (
             // 불러오는 동안 "규칙이 없습니다"라고 하면 데몬이 늦게 일어나는 동안 규칙이 사라진
             // 것처럼 보인다. 다시 시도 중의 안내는 오류 줄 아래에 있다.
@@ -2945,6 +2976,7 @@ function RuleCard(props: {
   const title = ruleTitle(spec, t);
   const actionLabel = (action: string) => `${action} · ${title}`;
   const scopeHintId = useId();
+  const statusId = useId();
   const overlap = props.blockedSessions && rule.targets.some(target =>
     canFireTargetNow(target) && props.blockedSessions?.has(target.session_id));
   const risk = repeatSendRisk(rule);
@@ -3012,6 +3044,9 @@ function RuleCard(props: {
   return (
     <li
       ref={attachCard}
+      id={`automation-rule-${rule.rule_id}`}
+      tabIndex={props.error ? -1 : undefined}
+      aria-describedby={props.error ? statusId : undefined}
       className={`automation-rule status-${rule.status}${props.editing ? " editing" : ""}${props.current ? " current" : ""}`}
       aria-current={props.current || undefined}
     >
@@ -3073,7 +3108,7 @@ function RuleCard(props: {
         </div>
       </div>
       {props.error ? (
-        <p className="automation-error" role="alert">
+        <p id={statusId} className="automation-error" role="alert">
           {props.error}
         </p>
       ) : null}

@@ -770,6 +770,27 @@ fn read_reply(answer: &Value) -> Result<Reply, Failure> {
             "the AI declined: {refusal}"
         ))));
     }
+    // Some compatible providers put refusals in the content array. Do not
+    // treat neighboring text fragments as a complete instruction or DONE.
+    if let Some(part) = message
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)
+        .and_then(|parts| {
+            parts.iter().find(|part| {
+                part.get("type").and_then(Value::as_str) == Some("refusal")
+            })
+        })
+    {
+        let reason = part
+            .get("refusal")
+            .and_then(Value::as_str)
+            .map(one_line)
+            .filter(|reason| !reason.is_empty());
+        return Err(Failure::transient(clip_detail(&match reason {
+            Some(reason) => format!("the AI declined: {reason}"),
+            None => "the AI declined the request".to_string(),
+        })));
+    }
     if finish == Some("content_filter") {
         return Err(Failure::transient(
             "the AI provider's content filter stopped the answer",
@@ -1293,7 +1314,8 @@ pub(crate) fn parse_reply(raw: &str) -> Result<Reply, String> {
     let first = lines.next().unwrap_or_default();
     if let Some((control, inline)) = control_word(first) {
         let rest = lines.collect::<Vec<_>>().join(" ");
-        let reason = one_line(if inline.is_empty() { &rest } else { inline });
+        // Keep the following lines even when the first line has a summary.
+        let reason = one_line(&format!("{inline} {rest}"));
         let reason = (!reason.is_empty()).then(|| clip_detail(&reason));
         return Ok(match control {
             Control::Done => Reply::Done(reason),
@@ -1457,6 +1479,8 @@ pub(crate) struct Failure {
     pub kind: FailureKind,
     /// 사람이 읽는 한 줄(키는 가렸다).
     pub message: String,
+    /// A temporary service outage can specify when another request is safe.
+    pub retry_after: Option<Duration>,
     /// 같은 부름 안에서 조금 쉬었다 다시 해 볼 만한가(연결 실패·408·409·429·5xx).
     retry: bool,
 }
@@ -1481,6 +1505,7 @@ impl Failure {
         Failure {
             kind,
             message: message.into(),
+            retry_after: None,
             retry: false,
         }
     }
@@ -1551,12 +1576,14 @@ fn chat_with_retries(
         let Some(&delay) = RETRY_DELAYS.get(attempt).filter(|_| failure.retry) else {
             return Err(failure);
         };
-        let wait = match failure.kind {
+        let retry_after = failure.retry_after.or(match failure.kind {
+            FailureKind::RateLimited(after) => after,
+            _ => None,
+        });
+        let wait = match retry_after {
             // 오래 기다리라고 하면 엔진이 그 시각까지 쉰다(쓰기 스레드를 붙잡지 않는다).
-            FailureKind::RateLimited(Some(after)) if after > RETRY_INLINE_MAX => {
-                return Err(failure)
-            }
-            FailureKind::RateLimited(Some(after)) => after.max(delay),
+            Some(after) if after > RETRY_INLINE_MAX => return Err(failure),
+            Some(after) => after.max(delay),
             _ => delay,
         };
         if !keep_going() {
@@ -1664,6 +1691,11 @@ fn status_failure(
         401 | 403 => Failure::new(FailureKind::Auth, message),
         402 | 429 if out_of_credit(body) => Failure::new(FailureKind::QuotaExhausted, message),
         429 => Failure::new(FailureKind::RateLimited(wait), message).retryable(),
+        503 => {
+            let mut failure = Failure::transient(message).retryable();
+            failure.retry_after = wait;
+            failure
+        }
         408 | 409 | 425 => Failure::transient(message).retryable(),
         _ if status.is_server_error() => Failure::transient(message).retryable(),
         _ if status.is_client_error() => Failure::new(FailureKind::Rejected, message),
@@ -2441,6 +2473,29 @@ Tests:  12 passed
     }
 
     #[test]
+    fn service_unavailable_respects_retry_after_without_misreporting_a_rate_limit() {
+        let (base, server) = serve_once("503 Service Unavailable\r\nRetry-After: 120", "{}");
+        let failure = ask(&endpoint_at(&base, None), &input("", &[])).unwrap_err();
+        assert!(server
+            .join()
+            .unwrap()
+            .starts_with("POST /v1/chat/completions "));
+        assert_eq!(failure.kind, FailureKind::Transient);
+        assert_eq!(failure.retry_after, Some(Duration::from_secs(120)));
+        assert!(failure.message.starts_with("HTTP 503"));
+
+        let (base, server) = serve_seq(&[
+            ("503 Service Unavailable\r\nRetry-After: 0", "{}"),
+            ("200 OK", INSTRUCTION_ANSWER),
+        ]);
+        assert_eq!(
+            ask(&endpoint_at(&base, None), &input("", &[])).unwrap(),
+            Next::Instruction("Run the tests.".into())
+        );
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
     fn ai_retry_timeout_leaves_the_retry_to_the_scheduler() {
         // The loopback socket accepts TCP connections but sends no HTTP response.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2481,6 +2536,28 @@ Tests:  12 passed
 
     /// 사람을 기다리자는 답(`HOLD`)은 받지 않는다 — 그러지 말라고 한 번 더 묻고, 그래도
     /// 그러면 잠깐의 실패다(규칙은 멈추지 않고 쉬었다 다시 묻는다). 지시문에도 HOLD가 없다.
+    #[test]
+    fn multiline_control_summaries_reach_the_user_and_the_followup_request() {
+        let done = r#"{"choices":[{"message":{"content":"DONE: Build complete\nTests: 42 passed"},"finish_reason":"stop"}]}"#;
+        let (base, server) = serve_once("200 OK", done);
+        let result = ask(&endpoint_at(&base, None), &input("", &[])).unwrap();
+        server.join().unwrap();
+        assert_eq!(result, Next::Done(Some("Build complete Tests: 42 passed".into())));
+
+        let hold = r#"{"choices":[{"message":{"content":"HOLD: Need a choice\nDatabase has two options"},"finish_reason":"stop"}]}"#;
+        let (base, server) = serve_seq(&[("200 OK", hold), ("200 OK", INSTRUCTION_ANSWER)]);
+        assert_eq!(
+            ask(&endpoint_at(&base, None), &input("", &[])).unwrap(),
+            Next::Instruction("Run the tests.".into())
+        );
+        let requests = server.join().unwrap();
+        let second: Value = serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            second["messages"][2]["content"],
+            "HOLD: Need a choice Database has two options"
+        );
+    }
+
     #[test]
     fn a_hold_answer_is_asked_again_and_never_stops_the_rule() {
         assert!(!SYSTEM_PROMPT.contains("HOLD"));
@@ -2575,6 +2652,27 @@ Tests:  12 passed
         );
         assert_eq!(retry_after(&headers(&[("retry-after", "-3")])), None);
         assert_eq!(retry_after(&headers(&[])), None);
+    }
+
+    #[test]
+    fn content_refusal_cannot_become_a_draft_or_complete_a_rule() {
+        for (text, refusal) in [
+            ("Run the tests.", json!({"type": "refusal", "refusal": "Cannot do that"})),
+            ("DONE: finished", json!({"type": "refusal"})),
+        ] {
+            let answer = json!({"choices": [{"finish_reason": "stop", "message": {
+                "content": [{"type": "text", "text": text}, refusal]
+            }}]}).to_string();
+            let (base, server) = serve_once("200 OK", &answer);
+            let failure = ask(&endpoint_at(&base, None), &input("", &[])).unwrap_err();
+            server.join().unwrap();
+            assert_eq!(failure.kind, FailureKind::Transient);
+            assert!(failure.message.starts_with("the AI declined"));
+        }
+        let answer = json!({"choices": [{"finish_reason": "stop", "message": {
+            "content": [{"type": "text", "text": "Run the "}, {"type": "text", "text": "tests."}]
+        }}]});
+        assert_eq!(read_reply(&answer), Ok(Reply::Instruction("Run the tests.".into())));
     }
 
     #[test]

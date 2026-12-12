@@ -64,6 +64,9 @@ export const useAutomationStore = create<AutomationState>((set) => ({
       refreshClient = client;
       // 클라이언트 교체 전에 시작된 조회는 새 목록을 기다리는 동안에도 반영하지 않는다.
       appliedRefreshSeq = seq - 1;
+      // 이전 데몬의 대상과 재시도 상태를 새 데몬에 대한 결과처럼 표시하지 않는다.
+      // 사용자가 작성 중인 폼 초안은 연결 전환과 별개로 보존한다.
+      set({ rules: [], history: [], loaded: false, unsupported: false, error: null });
     }
     let update: Partial<AutomationState>;
     try {
@@ -104,16 +107,20 @@ function noticeLabel(payload: AutomationChangedPayload): string {
  * 규칙·터미널마다 마지막으로 알린 실패 이유. 데몬은 AI·쓰기 실패를 30분 간격까지 끝없이
  * 다시 하고 매번 `failed`를 보낸다 — 밤새 연결이 끊기면 같은 알림이 수십 번 쌓였다.
  */
-const notifiedFailures = new Map<string, string>();
+const notifiedFailures = new Map<string, { reason: string; detail: string }>();
 
 /** 같은 실패도 다시 알리게 한다 — "지금 보내기"처럼 사람이 직접 다시 시도할 때. */
-export function forgetFailureNotices(ruleId: string): void {
+export function forgetFailureNotices(ruleId: string, sessionId?: string): void {
+  if (sessionId !== undefined) {
+    notifiedFailures.delete(`${ruleId}\n${sessionId}`);
+    return;
+  }
   for (const key of notifiedFailures.keys()) {
     if (key.startsWith(`${ruleId}\n`)) notifiedFailures.delete(key);
   }
 }
 
-/** 이미 알린 실패의 되풀이인가. 실패가 아닌 변화는 그 터미널(규칙 전체의 변화면 규칙)의 기억을 지운다. */
+/** 같은 원인·상세의 실패만 되풀이로 본다. 다른 변화는 해당 기억을 지운다. */
 function repeatsFailure(payload: AutomationChangedPayload): boolean {
   const key = `${payload.rule_id}\n${payload.session_id ?? ""}`;
   if (payload.change !== "failed") {
@@ -122,8 +129,10 @@ function repeatsFailure(payload: AutomationChangedPayload): boolean {
     return false;
   }
   const reason = payload.reason_code ?? "";
-  if (notifiedFailures.get(key) === reason) return true;
-  notifiedFailures.set(key, reason);
+  const detail = payload.detail ?? "";
+  const previous = notifiedFailures.get(key);
+  if (previous?.reason === reason && previous.detail === detail) return true;
+  notifiedFailures.set(key, { reason, detail });
   return false;
 }
 

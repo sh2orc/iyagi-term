@@ -327,6 +327,13 @@ describe("paneAutomationSummary", () => {
     });
     expect(paneAutomationSummary([quota], "s-1").heldReason).toBe("cli-quota");
   });
+
+  it("직접 보내기를 기다리는 대상만 초안 경고로 표시한다", () => {
+    const draft = rule({ targets: [{ session_id: "s-1", phase: "paused", fires: 1, reason_code: "cli-draft" }] });
+    expect(paneAutomationSummary([draft], "s-1")).toEqual({ count: 1, heldReason: "cli-draft", connectionReason: null });
+    expect(paneAutomationSummary([{ ...draft, status: "paused" }], "s-1").count).toBe(0);
+    expect(paneAutomationSummary([{ ...draft, targets: [{ session_id: "s-1", phase: "watching", fires: 1 }] }], "s-1").heldReason).toBeNull();
+  });
 });
 
 // 키 저장·읽기가 키체인에서 거절된 이유. 2026-12-07: 저장이 "자격 증명 저장소를 사용할 수 없음"

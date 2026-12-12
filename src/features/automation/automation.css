@@ -385,6 +385,7 @@
 .automation-ai-intro p,
 .automation-safety-summary,
 .automation-hint,
+.automation-error,
 .automation-empty {
   word-break: keep-all;
   overflow-wrap: anywhere;
@@ -862,22 +863,23 @@
 }
 
 /* 사람이 할 일이 있는 행(멈춤·확인 필요)과 끝난 규칙의 결과는 이유와 원인을 줄이지 않는다 —
-   고칠 방법이 문장 끝에 있다("…API 키를 고치면 다시 시작합니다"). 나머지 행은 한 줄로 둔다. */
+   고칠 방법이 문장 끝에 있다("…API 키를 고치면 다시 시작합니다"). 자동 재시도 중인 실패는
+   경고 색을 유지하되 한 줄로 두고 전체 원인은 툴팁으로 보여 준다. */
 .automation-target-results .automation-target,
 .automation-target.phase-paused,
-.automation-target.attention {
+.automation-target.attention:not(.phase-watching) {
   flex-wrap: wrap;
   row-gap: 2px;
 }
 
 .automation-target.phase-paused .automation-phase,
-.automation-target.attention .automation-phase {
+.automation-target.attention:not(.phase-watching) .automation-phase {
   white-space: normal;
 }
 
 .automation-target-results .automation-target-detail,
 .automation-target.phase-paused .automation-target-detail,
-.automation-target.attention .automation-target-detail {
+.automation-target.attention:not(.phase-watching) .automation-target-detail {
   order: 1;
   flex-basis: 100%;
   white-space: normal;

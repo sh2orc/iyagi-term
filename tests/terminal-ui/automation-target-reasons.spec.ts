@@ -34,6 +34,8 @@ test("사람이 할 일이 있는 터미널 행은 이유와 원인을 끝까지
   }
   expect(await clipped(rows.nth(0).locator(".automation-target-detail"))).toBe(false);
   // 30초 뒤 스스로 다시 하는 행은 한 줄로 두고 전체 원인은 툴팁으로 본다.
+  await expect(rows.nth(2)).toHaveClass(/\battention\b/);
+  await expect(rows.nth(2).locator(".automation-phase")).toHaveClass(/\battention\b/);
   const retrying = rows.nth(2).locator(".automation-target-detail");
   expect(await clipped(retrying)).toBe(true);
   await expect(retrying).toHaveAttribute("title", DETAIL);

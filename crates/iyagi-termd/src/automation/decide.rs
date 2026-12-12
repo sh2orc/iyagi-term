@@ -109,9 +109,10 @@ pub(crate) fn due(trigger: &AutomationTrigger, t: &TargetClock, s: &SessionClock
                 .flatten()
                 .max();
             // Esc·Ctrl-C는 응답이 끝난 뒤에 눌러도 그 차례의 후속 입력을 취소한다.
+            // 밀리초가 같으면 순서를 알 수 없으므로 취소를 우선한다.
             let interrupted = s
                 .last_user_cancel
-                .is_some_and(|cancel| answered.is_none_or(|at| cancel > at));
+                .is_some_and(|cancel| answered.is_none_or(|at| cancel >= at));
             let unanswered = s
                 .turn_ended
                 .filter(|&ended| answered.is_none_or(|at| ended > at) && !interrupted);
@@ -389,6 +390,26 @@ mod tests {
         assert_eq!(due(&trigger, &target, &session, 32_000), Due::NotYet(None));
         session.turn_ended = Some(40_000);
         assert_eq!(due(&trigger, &target, &session, 41_500), Due::Now);
+    }
+
+    #[test]
+    fn same_millisecond_cancel_suppresses_auto_input_until_a_new_turn() {
+        let trigger = AutomationTrigger::AgentDone;
+        let target = clock(1_000);
+        for mut session in [
+            SessionClock { turn_started: Some(2_000), ..SessionClock::default() },
+            SessionClock { last_user_submit: Some(2_000), ..SessionClock::default() },
+            SessionClock { last_delivered: Some(2_000), ..SessionClock::default() },
+        ] {
+            session.last_user_cancel = Some(2_000);
+            session.turn_ended = Some(3_000);
+            session.agent_idle = true;
+            assert_eq!(due(&trigger, &target, &session, 4_500), Due::NotYet(None));
+
+            session.turn_started = Some(5_000);
+            session.turn_ended = Some(6_000);
+            assert_eq!(due(&trigger, &target, &session, 7_500), Due::Now);
+        }
     }
 
     #[test]

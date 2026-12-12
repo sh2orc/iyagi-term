@@ -284,6 +284,8 @@ pub enum AutomationAction {
     FireNow,
     /// 선택한 터미널의 오래된 AI 초안을 최신 맥락으로 다시 작성한다. `session_id`가 필요하다.
     Regenerate,
+    /// AI 작성이 실패한 터미널 하나만 다시 시도한다(안전장치는 유지).
+    RetryTarget,
 }
 
 /// `automation.update` params: 상태 동작 또는 정의 교체(둘 다 주면 정의를
@@ -297,7 +299,7 @@ pub struct AutomationUpdateParams {
     pub action: Option<AutomationAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<AutomationSpec>,
-    /// `regenerate`가 다시 작성할 초안의 터미널.
+    /// `regenerate` 또는 `retry_target`의 대상 터미널.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
 }

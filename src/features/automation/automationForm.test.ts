@@ -409,6 +409,16 @@ describe("terminalLabels", () => {
       s4: "web · claude",
     });
   });
+
+  it("이름이 같은 두 탭에서 제목이 겹쳐도 서로 다른 이름이 된다 — 예전에는 둘 다 'api · claude'였다", () => {
+    const sameName = (sessionId: string, tabId: string): LiveTerminal => ({ ...terminal(sessionId, tabId, "claude"), tabName: "api" });
+    const labels = terminalLabels([sameName("s1", "t1"), sameName("s2", "t3"), terminal("s3", "t2", "claude")]);
+    expect(Object.fromEntries(labels)).toEqual({
+      s1: "api · claude #1",
+      s2: "api · claude #2",
+      s3: "web · claude",
+    });
+  });
 });
 
 describe("withAgentGuard — 맨 셸에 보내지 않게", () => {

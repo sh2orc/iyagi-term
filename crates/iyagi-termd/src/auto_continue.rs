@@ -14,6 +14,7 @@
 //! 사용자가 에러 뒤 직접 입력한 세션은 알리지 않고 걷는다(InputLog 비교).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,8 @@ const RECOVERY_WINDOW: Duration = Duration::from_secs(10);
 struct Detection {
     workload_id: WorkloadId,
     armed: bool,
+    /// Distinguishes a replacement detection even when timestamps coincide.
+    generation: u64,
     /// 감지 시각(데몬 단조 ms) — "사용자가 그 뒤에 입력했는가" 비교용.
     detected_at_mono: u64,
     /// 감지 시각(unix epoch ms) — 이벤트 페이로드용.
@@ -59,6 +62,7 @@ struct Detection {
 }
 
 static DETECTIONS: Mutex<Option<HashMap<SessionId, Detection>>> = Mutex::new(None);
+static NEXT_DETECTION: AtomicU64 = AtomicU64::new(1);
 
 fn detections() -> std::sync::MutexGuard<'static, Option<HashMap<SessionId, Detection>>> {
     DETECTIONS.lock().unwrap_or_else(|p| p.into_inner())
@@ -79,6 +83,7 @@ pub fn scan_output(state: &DaemonState, session: &Arc<SessionEntry>, bytes: &[u8
             .or_insert_with(|| Detection {
                 workload_id: session.workload_id.clone(),
                 armed: false,
+                generation: 0,
                 detected_at_mono: 0,
                 detected_at_ms: 0,
                 cli_pid: None,
@@ -92,6 +97,7 @@ pub fn scan_output(state: &DaemonState, session: &Arc<SessionEntry>, bytes: &[u8
         // 이미 무장했으면 중복 hit은 no-op — 오류 한 번당 continue 한 번.
         if !entry.armed && find_phrase(&entry.tail) {
             entry.armed = true;
+            entry.generation = NEXT_DETECTION.fetch_add(1, Ordering::Relaxed);
             entry.detected_at_mono = state.now_ms();
             entry.detected_at_ms = wall_now_ms();
             // 감지 맵 → 워크로드 순서로만 잠근다(반대 순서로 잠그는 곳이 없다).
@@ -159,7 +165,7 @@ pub fn run(state: Arc<DaemonState>) {
 }
 
 /// 무장 항목 스냅샷(회복 판정은 락 밖에서 한다).
-fn armed_snapshot() -> Vec<(SessionId, WorkloadId, u64, u64, Option<u32>)> {
+fn armed_snapshot() -> Vec<(SessionId, WorkloadId, u64, u64, Option<u32>, u64)> {
     detections()
         .get_or_insert_with(HashMap::new)
         .iter()
@@ -171,6 +177,7 @@ fn armed_snapshot() -> Vec<(SessionId, WorkloadId, u64, u64, Option<u32>)> {
                 entry.detected_at_mono,
                 entry.detected_at_ms,
                 entry.cli_pid,
+                entry.generation,
             )
         })
         .collect()
@@ -207,22 +214,38 @@ fn decide(
 /// 그 프로브가 회복을 증명하지 못한다 — 다음 프로브를 기다린다.
 fn recover_all(
     state: &Arc<DaemonState>,
-    armed: &[(SessionId, WorkloadId, u64, u64, Option<u32>)],
+    armed: &[(SessionId, WorkloadId, u64, u64, Option<u32>, u64)],
     verified_mono: u64,
 ) {
-    for (session_id, workload_id, detected_at_mono, detected_at_ms, cli_pid) in armed {
+    for (session_id, workload_id, detected_at_mono, detected_at_ms, cli_pid, generation) in armed {
         if *detected_at_mono > verified_mono {
             continue;
         }
-        let session_alive = state.session(session_id).is_some();
+        let session_alive = state
+            .session(session_id)
+            .is_some_and(|session| &session.workload_id == workload_id);
         let guard_suspended = state.guard_view(workload_id).0.is_suspended();
         let user_input_since =
             model_watch::last_input_ms(workload_id).is_some_and(|at| at > *detected_at_mono);
         match decide(session_alive, guard_suspended, user_input_since) {
             RecoveryAction::Disarm(reason) => {
-                disarm(state, session_id, workload_id, reason, *detected_at_ms);
+                disarm(
+                    state,
+                    session_id,
+                    workload_id,
+                    reason,
+                    *detected_at_ms,
+                    *generation,
+                );
             }
-            RecoveryAction::Fire => fire(state, session_id, workload_id, *detected_at_ms, *cli_pid),
+            RecoveryAction::Fire => fire(
+                state,
+                session_id,
+                workload_id,
+                *detected_at_ms,
+                *cli_pid,
+                *generation,
+            ),
         }
     }
 }
@@ -236,6 +259,7 @@ fn fire(
     workload_id: &WorkloadId,
     detected_at_ms: u64,
     cli_pid: Option<u32>,
+    generation: u64,
 ) {
     let Some(actor) = actor_for(state, workload_id) else {
         disarm(
@@ -244,13 +268,21 @@ fn fire(
             workload_id,
             "session-gone",
             detected_at_ms,
+            generation,
         );
         return;
     };
     // 오류를 낸 AI CLI가 아직 그 터미널에서 입력을 받고 있을 때만 알린다 — 끝났거나(맨 셸) 멈춤·뒤로
     // 보냄이면 "continue를 입력하세요"는 셸에 칠 명령이 된다.
     if let Some(reason) = crate::automation::cli_input_block(state, &actor, workload_id, cli_pid) {
-        disarm(state, session_id, workload_id, reason, detected_at_ms);
+        disarm(
+            state,
+            session_id,
+            workload_id,
+            reason,
+            detected_at_ms,
+            generation,
+        );
         return;
     }
     // `continue`는 치지 않는다: 어떤 검사를 해도 그 뒤 PTY에 쓰기까지·CLI가 읽기까지 사이에 CLI가 끝나면
@@ -262,6 +294,7 @@ fn fire(
         AutoContinueState::Fired,
         None,
         wall_now_ms(),
+        generation,
     );
 }
 
@@ -272,6 +305,7 @@ fn disarm(
     workload_id: &WorkloadId,
     reason: &str,
     detected_at_ms: u64,
+    generation: u64,
 ) {
     finish(
         state,
@@ -280,6 +314,7 @@ fn disarm(
         AutoContinueState::Disarmed,
         Some(reason),
         detected_at_ms,
+        generation,
     );
 }
 
@@ -291,11 +326,31 @@ fn finish(
     new_state: AutoContinueState,
     reason: Option<&str>,
     at_ms: u64,
+    generation: u64,
 ) {
-    detections()
-        .get_or_insert_with(HashMap::new)
-        .remove(session_id);
-    broadcast(state, session_id, workload_id, new_state, reason, at_ms);
+    let removed = take_detection(
+        detections().get_or_insert_with(HashMap::new),
+        session_id,
+        generation,
+    );
+    if removed {
+        broadcast(state, session_id, workload_id, new_state, reason, at_ms);
+    }
+}
+
+fn take_detection(
+    map: &mut HashMap<SessionId, Detection>,
+    session_id: &SessionId,
+    generation: u64,
+) -> bool {
+    if !map
+        .get(session_id)
+        .is_some_and(|entry| entry.armed && entry.generation == generation)
+    {
+        return false;
+    }
+    map.remove(session_id);
+    true
 }
 
 fn broadcast(
@@ -336,6 +391,36 @@ fn probe_network(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_recovery_cannot_finish_a_replacement_detection() {
+        let session_id = SessionId::generate();
+        let old_workload = WorkloadId::generate();
+        let new_workload = WorkloadId::generate();
+        let old_generation = NEXT_DETECTION.fetch_add(1, Ordering::Relaxed);
+        let new_generation = NEXT_DETECTION.fetch_add(1, Ordering::Relaxed);
+        let detection = |workload_id, generation| Detection {
+            workload_id,
+            armed: true,
+            generation,
+            detected_at_mono: 100,
+            detected_at_ms: 200,
+            cli_pid: None,
+            tail: Vec::new(),
+        };
+        let mut map =
+            HashMap::from([(session_id.clone(), detection(old_workload, old_generation))]);
+        // The old network probe is pending as its session is replaced. Even
+        // identical timestamps must not identify the new workload as the old one.
+        map.insert(
+            session_id.clone(),
+            detection(new_workload.clone(), new_generation),
+        );
+        assert!(!take_detection(&mut map, &session_id, old_generation));
+        assert_eq!(map.get(&session_id).unwrap().workload_id, new_workload);
+        assert!(take_detection(&mut map, &session_id, new_generation));
+        assert!(!take_detection(&mut map, &session_id, new_generation));
+    }
 
     #[test]
     fn phrase_is_found_across_chunk_boundaries_via_the_rolling_tail() {

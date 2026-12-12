@@ -14,7 +14,7 @@ use crate::workspace::git;
 
 /// git 두 번(최상위 경로·상태)을 합친 상한. 넘으면 이번 검사는 "모름".
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
-/// 크기·수정 시각을 볼 바뀐 파일 수 상한(그 너머는 목록만 견준다).
+/// 크기·수정 시각을 볼 바뀐 파일 수 상한(넘으면 불완전한 지문 대신 모름).
 const STAT_MAX: usize = 5_000;
 
 /// 보내기 직전에 쓰기 스레드가 하는 검사(엔진 잠금 밖).
@@ -103,9 +103,14 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// 같은 시간 상한 안에서만 본다 — 느린(네트워크) 파일 시스템에서 바뀐 파일이 많으면
 /// 이번 검사는 모름이다(일부만 본 지문은 다음 지문과 견줄 수 없다).
 fn fingerprint(top: &Path, status: &[u8], deadline: Instant) -> Option<u64> {
+    let paths = changed_paths(status);
+    // 일부 파일만 보면 나머지 파일의 수정은 감지하지 못해 작업 중인 AI를 중단시킬 수 있다.
+    if paths.len() > STAT_MAX {
+        return None;
+    }
     let mut hasher = DefaultHasher::new();
     status.hash(&mut hasher);
-    for (i, path) in changed_paths(status).into_iter().take(STAT_MAX).enumerate() {
+    for (i, path) in paths.into_iter().enumerate() {
         if i % 64 == 63 && Instant::now() >= deadline {
             return None;
         }
@@ -203,6 +208,19 @@ u UU N... 100644 100644 100644 100644 aaaa bbbb cccc conflict.txt\0\
             .map(PathBuf::from)
             .to_vec()
         );
+    }
+
+    #[test]
+    fn too_many_changed_files_cannot_be_mistaken_for_no_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = (0..=STAT_MAX)
+            .map(|i| format!("? file-{i}\0"))
+            .collect::<String>();
+        let observed = fingerprint(dir.path(), status.as_bytes(), Instant::now() + Duration::from_secs(10));
+        assert_eq!(observed, None, "an incomplete scan must remain unknown");
+        let result = probe(Some(7), 1).judge(observed);
+        assert_eq!(result.stalls, 1);
+        assert!(!result.stalled_out, "unknown progress must not stop automation");
     }
 
     fn git(dir: &Path, args: &[&str]) {

@@ -28,6 +28,7 @@ export function scheduleReasonText(
     case "delivery-unconfirmed":
     case "daemon-restart":
     case "program-running":
+    case "invalid-control-character":
       return t(`schedule.reason.${reason}`);
     // 자동 입력과 같은 안전장치로 건너뛴 예약(승인 메뉴·AI CLI의 확인 대기·비밀번호 칸·치다 만 입력).
     case "initializing":
@@ -46,10 +47,13 @@ export function scheduleReasonText(
 /** 카운트다운은 초로 올리고, 설정값은 밀리초까지 보인다. */
 export function formatDuration(ms: number, t: TFunc, precision: "seconds" | "milliseconds" = "seconds"): string {
   const duration = Math.max(0, precision === "milliseconds" ? ms : Math.ceil(ms / 1000) * 1000);
-  const hours = Math.floor(duration / 3_600_000);
+  const days = Math.floor(duration / 86_400_000);
+  const hours = Math.floor((duration % 86_400_000) / 3_600_000);
   const minutes = Math.floor((duration % 3_600_000) / 60_000);
   const seconds = (duration % 60_000) / 1000;
   const parts: string[] = [];
+  // 하루가 넘으면 일로 센다 — 주간 한도 배지가 "131시간"으로 보였다. 문구는 구독 한도 표시의 일 단위를 같이 쓴다.
+  if (days > 0) parts.push(t("monitor.quota.durationDays", { days }));
   if (hours > 0) parts.push(t("schedule.duration.h", { n: hours }));
   if (minutes > 0) parts.push(t("schedule.duration.m", { n: minutes }));
   // 값이 0이면 가장 작은 단위 하나만 남긴다("0초").

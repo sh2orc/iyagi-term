@@ -241,17 +241,17 @@ export function triggerSummary(trigger: AutomationTrigger, t: TFunc): string {
 
 /** 보낼 텍스트 한 줄 미리보기(첫 줄, 40자). 비어 있으면 "(Enter만)". */
 export function textPreview(text: string, t: TFunc): string {
-  const firstLine = text.split(/\r?\n/).find((line) => line.trim() !== "") ?? "";
+  const firstLine = text.split(/\r\n|\r|\n/).find((line) => line.trim() !== "") ?? "";
   if (firstLine === "") return t("automation.list.enterOnly");
   const chars = [...firstLine.trim()];
   const clipped = chars.length > 40 ? `${chars.slice(0, 40).join("")}…` : chars.join("");
-  return text.includes("\n") ? `${clipped} ⏎…` : clipped;
+  return /[\r\n]/.test(text) ? `${clipped} ⏎…` : clipped;
 }
 
 /** 보낼 것 미리보기 — 텍스트 하나, 차례대로면 첫 단계와 남은 단계 수, AI가 쓰면 그 목표. */
 export function outgoingPreview(spec: AutomationSpec, t: TFunc): string {
   if (spec.writer != null) {
-    const goal = [...(spec.writer.goal.split(/\r?\n/).find((line) => line.trim() !== "") ?? "").trim()];
+    const goal = [...(spec.writer.goal.split(/\r\n|\r|\n/).find((line) => line.trim() !== "") ?? "").trim()];
     return t("automation.list.aiGoal", { goal: goal.length > 40 ? `${goal.slice(0, 40).join("")}…` : goal.join("") });
   }
   const steps = spec.steps ?? null;
@@ -268,7 +268,7 @@ export function outgoingPreview(spec: AutomationSpec, t: TFunc): string {
 export function outgoingFullText(spec: AutomationSpec): string | null {
   if (spec.writer != null) {
     const goal = spec.writer.goal.trim();
-    const lines = goal.split(/\r?\n/);
+    const lines = goal.split(/\r\n|\r|\n/);
     const first = lines.findIndex((line) => line.trim() !== "");
     const hidden =
       [...(lines[first] ?? "").trim()].length > 40 || lines.some((line, index) => index !== first && line.trim() !== "");
@@ -280,9 +280,9 @@ export function outgoingFullText(spec: AutomationSpec): string | null {
   // 빈 단계 목록은 텍스트 규칙과 같다(미리보기·폼도 그렇게 읽는다) — `steps[0]`을 그대로
   // 읽으면 undefined.split으로 화면이 죽는다.
   const text = steps != null && steps.length > 0 ? steps[0] : spec.text;
-  const firstLine = text.split(/\r?\n/).find((line) => line.trim() !== "") ?? "";
+  const firstLine = text.split(/\r\n|\r|\n/).find((line) => line.trim() !== "") ?? "";
   // 미리보기(textPreview)와 같은 판정: 첫 줄이 40자를 넘거나 줄이 더 있다(⏎…).
-  return [...firstLine.trim()].length > 40 || text.includes("\n") ? text : null;
+  return [...firstLine.trim()].length > 40 || /[\r\n]/.test(text) ? text : null;
 }
 
 /** 규칙 이름 — 사용자가 붙인 이름, 없으면 "조건 → 텍스트". */
@@ -371,6 +371,13 @@ export function aiConnectionPauseReason(target: AutomationTargetState): "ai-auth
   return target.phase === "paused" && (reason === "ai-auth" || reason === "ai-rejected" || reason === "ai-quota") ? reason : null;
 }
 
+/** 사용자가 직접 확인해야 하는 대상인지(일시적인 자동 대기는 제외). */
+export function targetNeedsAttention(target: AutomationTargetState): boolean {
+  return aiConnectionPauseReason(target) !== null
+    || (target.phase === "held" && holdNeedsAttention(target.reason_code))
+    || (target.phase === "paused" && target.reason_code === "cli-draft");
+}
+
 /**
  * OS 자격 증명 저장소(키체인)가 키 저장·읽기·지우기를 거절한 방식. 데몬이 분류 이름과 OS 상태
  * 코드만 보낸다(iyagi-termd `connections.rs`의 `CredentialFailure`) — OS 진단 문구는 데몬
@@ -437,7 +444,7 @@ export function isLiveRule(rule: AutomationRule): boolean {
 export interface PaneAutomationSummary {
   /** 이 터미널을 겨누는 실행 중인 규칙 수(끝난 대상 제외). */
   count: number;
-  /** 사람이 봐야 하는 보류 이유(있으면 첫 번째). */
+  /** 사람이 봐야 하는 보류·초안 이유(있으면 첫 번째). */
   heldReason: string | null;
   connectionReason: ReturnType<typeof aiConnectionPauseReason>;
 }
@@ -456,7 +463,7 @@ export function paneAutomationSummary(
     if (!target || target.phase === "done") continue;
     summary.count += 1;
     summary.connectionReason ??= aiConnectionPauseReason(target);
-    if (summary.heldReason === null && target.phase === "held" && holdNeedsAttention(target.reason_code)) {
+    if (summary.heldReason === null && targetNeedsAttention(target) && aiConnectionPauseReason(target) === null) {
       summary.heldReason = target.reason_code ?? null;
     }
   }

@@ -16,6 +16,23 @@ import {
 } from "./scheduleText";
 
 describe("formatDuration/countdownText", () => {
+  it("하루가 넘으면 일로 센다 — 주간 한도 배지가 \"131시간 12분 30초\"로 보였다", () => {
+    const ms = (((5 * 24 + 11) * 60 + 12) * 60 + 30) * 1000;
+    expect(formatDuration(ms, t)).toBe(
+      [
+        t("monitor.quota.durationDays", { days: 5 }),
+        t("schedule.duration.h", { n: 11 }),
+        t("schedule.duration.m", { n: 12 }),
+        t("schedule.duration.s", { n: 30 }),
+      ].join(" "),
+    );
+    // 정확히 하루는 일만, 23시간 59분은 그대로 시간.
+    expect(formatDuration(86_400_000, t)).toBe(t("monitor.quota.durationDays", { days: 1 }));
+    expect(formatDuration(86_400_000 - 60_000, t)).toBe(
+      [t("schedule.duration.h", { n: 23 }), t("schedule.duration.m", { n: 59 })].join(" "),
+    );
+  });
+
   it("시·분·초를 i18n 단위로 조립한다", () => {
     expect(formatDuration(0, t)).toBe(t("schedule.duration.s", { n: 0 }));
     expect(formatDuration(45_000, t)).toBe(t("schedule.duration.s", { n: 45 }));

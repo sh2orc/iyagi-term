@@ -44,6 +44,7 @@ export const ko = {
   "schedule.reason.delivery-unconfirmed": "전송 결과를 확인할 수 없습니다. 나중에 전송될 수도 있으니 다시 보내기 전에 터미널을 확인하세요.",
   "schedule.reason.daemon-restart": "실행 관리자가 재시작되어 건너뛰었습니다",
   "schedule.reason.program-running": "셸이 아닌 프로그램(AI CLI 등)이 입력을 받고 있어 치지 않았습니다 — 필요하면 직접 입력하세요",
+  "schedule.reason.invalid-control-character": "명령에 터미널 제어 문자가 있어 입력하지 않았습니다. 해당 문자를 제거하고 다시 예약하세요",
   "schedule.reason.unknown": "알 수 없는 사유",
 
   "schedule.error.past": "실행 시각은 현재보다 미래여야 합니다.",
@@ -100,6 +101,7 @@ export const en = {
   "schedule.reason.delivery-unconfirmed": "Delivery could not be confirmed and may still complete. Check the terminal before sending again.",
   "schedule.reason.daemon-restart": "the daemon restarted before the scheduled time",
   "schedule.reason.program-running": "a program other than the shell (such as an AI CLI) was taking input, so it was not typed — enter it yourself if needed",
+  "schedule.reason.invalid-control-character": "the command contains terminal control characters and was not typed; remove them and schedule it again",
   "schedule.reason.unknown": "unknown reason",
 
   "schedule.error.past": "The run time must be in the future.",

@@ -52,6 +52,10 @@ const MENU_PHRASES: &[&str] = &[
     "[y/n",
     "(yes/no",
     "[yes/no",
+    "(y or n)",
+    "[y or n]",
+    "(yes or no)",
+    "[yes or no]",
     // 한국어 승인 질문.
     "허용하시겠",
     "승인하시겠",
@@ -170,6 +174,20 @@ mod tests {
             screen_block("이 명령을 허용하시겠습니까?"),
             Some("approval-pending")
         );
+    }
+
+    #[test]
+    fn explicit_or_style_confirmations_hold_without_blocking_plain_conversation() {
+        for prompt in [
+            "Remove generated files? (y or n)",
+            "Continue? [Y or N]",
+            "Apply the changes? (yes or no):",
+            "Overwrite the file? [YES OR NO]",
+        ] {
+            assert_eq!(screen_block(prompt), Some("approval-pending"), "{prompt}");
+        }
+        assert_eq!(screen_block("I can answer yes or no after reviewing the code."), None);
+        assert_eq!(screen_block("The options are (yes or nothing)."), None);
     }
 
     #[test]

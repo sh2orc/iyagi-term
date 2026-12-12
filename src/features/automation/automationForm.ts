@@ -13,7 +13,7 @@ import type { PaneMeta, TabState } from "../../store/workbenchStore";
 import { listLeaves } from "../terminal/splitTree";
 import { terminalDisplayTitle } from "../terminal/shellEnvironment";
 import { layoutTabName } from "../terminal/layoutDrag";
-import { COMMAND_MAX_BYTES, fromLocalInputValue, toLocalInputValue, utf8ByteLength } from "../schedule/scheduleText";
+import { COMMAND_MAX_BYTES, MAX_HORIZON_MS, fromLocalInputValue, toLocalInputValue, utf8ByteLength } from "../schedule/scheduleText";
 import { AUTOMATION_LIMITS, automationSpecError, splitDuration, UNIT_MS, type DurationUnit } from "./automationSpec";
 
 /** 처음 열 때 "한 번(시각)"의 기본값: 5분 뒤. */
@@ -308,8 +308,14 @@ export function oncePlan(
   if (utf8ByteLength(form.text) > COMMAND_MAX_BYTES || form.text.includes("\0")) {
     return { error: "automation.error.text" };
   }
+  // 예약 실행의 PTY 쓰기(inject.rs)는 CR/LF를 제외한 ASCII 제어 문자를 거절한다.
+  // 저장 뒤 실행 시각에 실패하는 대신 사용자가 예약하기 전에 고칠 수 있게 한다.
+  if (/[\u0001-\u0009\u000b\u000c\u000e-\u001f\u007f]/.test(form.text)) {
+    return { error: "automation.error.onceControl" };
+  }
   const fireAtMs = fromLocalInputValue(form.onceAt);
   if (!Number.isFinite(fireAtMs) || fireAtMs <= nowMs) return { error: "automation.error.past" };
+  if (fireAtMs - nowMs > MAX_HORIZON_MS) return { error: "schedule.error.tooFar" };
   return { sessionIds, command: form.text, fireAtMs };
 }
 
@@ -342,19 +348,36 @@ export function terminalLabels(live: readonly LiveTerminal[]): Map<string, strin
       labels.set(group[0].sessionId, title);
       continue;
     }
-    const perTab = new Map<string, number>();
-    for (const terminal of group) perTab.set(terminal.tabId, (perTab.get(terminal.tabId) ?? 0) + 1);
+    // 번호는 탭이 아니라 "탭 이름 · 제목"마다 센다 — 이름이 같은 두 탭(같은 프로젝트를 두 번 연 탭)의 터미널이 같은 이름이 됐다.
+    const perBase = new Map<string, number>();
+    const baseOf = (terminal: LiveTerminal): string => `${terminal.tabName} · ${title}`;
+    for (const terminal of group) perBase.set(baseOf(terminal), (perBase.get(baseOf(terminal)) ?? 0) + 1);
     const seen = new Map<string, number>();
     for (const terminal of group) {
-      const base = `${terminal.tabName} · ${title}`;
-      if ((perTab.get(terminal.tabId) ?? 0) < 2) {
+      const base = baseOf(terminal);
+      if ((perBase.get(base) ?? 0) < 2) {
         labels.set(terminal.sessionId, base);
         continue;
       }
-      const n = (seen.get(terminal.tabId) ?? 0) + 1;
-      seen.set(terminal.tabId, n);
+      const n = (seen.get(base) ?? 0) + 1;
+      seen.set(base, n);
       labels.set(terminal.sessionId, `${base} #${n}`);
     }
+  }
+  // 서로 다른 제목 그룹도 조합된 표시 문자열이 같을 수 있다. 기존의 고유한
+  // 이름과 충돌하지 않는 번호를 붙여 대상 선택에서 모든 터미널을 구분한다.
+  const counts = new Map<string, number>();
+  for (const label of labels.values()) counts.set(label, (counts.get(label) ?? 0) + 1);
+  const reserved = new Set(labels.values());
+  const nextNumber = new Map<string, number>();
+  for (const [sessionId, label] of labels) {
+    if ((counts.get(label) ?? 0) < 2) continue;
+    let n = nextNumber.get(label) ?? 1;
+    while (reserved.has(`${label} #${n}`)) n += 1;
+    const unique = `${label} #${n}`;
+    reserved.add(unique);
+    nextNumber.set(label, n + 1);
+    labels.set(sessionId, unique);
   }
   return labels;
 }

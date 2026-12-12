@@ -6,8 +6,9 @@ export function isAutomationDraftStale(
   sessionId: string,
   createdAtMs: number,
   target?: AutomationTargetState,
+  hostId?: string | null,
 ): boolean {
   if (target?.draft_stale === true) return true;
-  const outputAt = sessionLastOutputAt(sessionId);
+  const outputAt = sessionLastOutputAt(sessionId, hostId);
   return outputAt !== null && outputAt > createdAtMs;
 }

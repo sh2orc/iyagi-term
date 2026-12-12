@@ -1,4 +1,12 @@
 import { create } from "zustand";
+import { normalizeHostId } from "../bridge/hostKeys";
+
+/** Preserve ordinary local keys; escape reserved local prefixes and encode remote tuples. */
+export function activitySessionKey(hostId: string | null | undefined, sessionId: string): string {
+  const host = normalizeHostId(hostId);
+  if (host === "local") return sessionId.startsWith("\u0000") ? `\u0000l${sessionId}` : sessionId;
+  return `\u0000r${JSON.stringify([host, sessionId])}`;
+}
 
 export const ACTIVITY_IDLE_MS = 3000;
 export const useTerminalActivity = create<{ sessions: ReadonlySet<string>; unread: ReadonlySet<string> }>(() => ({
@@ -22,14 +30,15 @@ const outputRevision = new Map<string, number>();
 let nextOutputRevision = 0;
 
 /** 화면을 바꾼 live 출력이 적용됐다 — 활동 점과 별개로 마지막 출력 시각을 기억한다. */
-export function recordSessionOutput(sessionId: string): void {
+export function recordSessionOutput(sessionId: string, hostId?: string | null): void {
+  sessionId = activitySessionKey(hostId, sessionId);
   lastOutputAt.set(sessionId, Date.now());
   outputRevision.set(sessionId, ++nextOutputRevision);
   if (visibleOutputSessions.has(sessionId) || useTerminalActivity.getState().unread.has(sessionId)) return;
   useTerminalActivity.setState(s => ({ unread: new Set([...s.unread, sessionId]) }));
 }
 
-/** 보이는 세션이 바뀌었다 — 그동안 쌓인 미확인 출력은 이제 볼 수 있으므로 해제한다. */
+/** 보이는 활동 키가 바뀌었다 — 그동안 쌓인 미확인 출력을 해제한다. */
 export function setVisibleOutputSessions(sessionIds: readonly string[]): void {
   visibleOutputSessions = new Set(sessionIds);
   markSessionsRead(sessionIds);
@@ -45,16 +54,16 @@ export function markSessionsRead(sessionIds: readonly string[]): void {
 }
 
 /** 마지막 live 출력 시각(ms). 아직 출력이 없으면 null. */
-export function sessionLastOutputAt(sessionId: string): number | null {
-  return lastOutputAt.get(sessionId) ?? null;
+export function sessionLastOutputAt(sessionId: string, hostId?: string | null): number | null {
+  return lastOutputAt.get(activitySessionKey(hostId, sessionId)) ?? null;
 }
 
 /** 세션에서 관찰한 화면 출력의 순번. */
-export function sessionOutputRevision(sessionId: string): number {
-  return outputRevision.get(sessionId) ?? 0;
+export function sessionOutputRevision(sessionId: string, hostId?: string | null): number {
+  return outputRevision.get(activitySessionKey(hostId, sessionId)) ?? 0;
 }
 
-/** 세션이 끝났다 — 활동 점과 마지막 출력 시각을 모두 지운다. */
+/** 활동 키의 활동 점과 마지막 출력 시각을 모두 지운다. */
 export function clearTerminalActivity(sessionId: string): void {
   expireTerminalActivity(sessionId);
   lastOutputAt.delete(sessionId);
@@ -84,12 +93,13 @@ function expireTerminalActivity(sessionId: string): void {
   });
 }
 
-/** Only the idle/active transition notifies React, never every output chunk. */
+/** Accepts an activity key; only idle/active transitions notify React. */
 export function markTerminalActivity(sessionId: string): void {
-  latest.set(sessionId, Date.now());
+  // Activity is a duration, so wall-clock corrections must not extend it.
+  latest.set(sessionId, performance.now());
   if (timers.has(sessionId)) return;
   const expire = () => {
-    const remaining = ACTIVITY_IDLE_MS - (Date.now() - (latest.get(sessionId) ?? 0));
+    const remaining = ACTIVITY_IDLE_MS - (performance.now() - (latest.get(sessionId) ?? 0));
     if (remaining > 0) timers.set(sessionId, setTimeout(expire, remaining));
     else expireTerminalActivity(sessionId);
   };

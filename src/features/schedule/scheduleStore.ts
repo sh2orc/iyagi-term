@@ -41,6 +41,10 @@ interface ScheduleState {
 let refreshSequence = 0;
 
 export const useScheduleStore = create<ScheduleState>((set, get) => {
+  // 사용자 페이지 이동을 주기·이벤트 조회가 덮지 않도록 이동 뒤 조회를 합친다.
+  let navigation: { done: Promise<void>; release: () => void } | null = null;
+  let deferredRefresh: Promise<void> | null = null;
+  let deferredClient: ScheduleClient | null = null;
   const loadPage = async (client: ScheduleClient, cursor: string, previous: string[]): Promise<void> => {
     const sequence = ++refreshSequence;
     set({ pageLoading: true });
@@ -63,20 +67,48 @@ export const useScheduleStore = create<ScheduleState>((set, get) => {
       if (sequence === refreshSequence) set({ loaded: true, loadError: true, pageLoading: false });
     }
   };
+  const navigate = (client: ScheduleClient, cursor: string, previous: string[]): Promise<void> => {
+    // 첫 페이지로 돌아가기 등 새 이동이 앞선 이동을 대체하면, 그 응답을 기다리는
+    // 새로고침도 새 이동으로 갈아탄다(이전 요청이 지연돼도 막히지 않게).
+    navigation?.release();
+    let release!: () => void;
+    const token = { done: new Promise<void>((resolve) => { release = resolve; }), release: () => release() };
+    navigation = token;
+    return loadPage(client, cursor, previous).finally(() => {
+      if (navigation === token) navigation = null;
+      token.release();
+    });
+  };
+  const refresh = (client: ScheduleClient): Promise<void> => {
+    if (!navigation) return loadPage(client, get().pageCursor, get().previousCursors);
+    deferredClient = client;
+    if (!deferredRefresh) {
+      deferredRefresh = (async () => {
+        while (navigation) await navigation.done;
+        const latestClient = deferredClient!;
+        deferredClient = null;
+        // 이제 이동 대기가 끝났다. 이 조회 중 새 이동과 이벤트가 생기면 그 이동에도
+        // 별도의 조회를 예약할 수 있어야 한다.
+        deferredRefresh = null;
+        await loadPage(latestClient, get().pageCursor, get().previousCursors);
+      })();
+    }
+    return deferredRefresh;
+  };
   return {
     items: [], loaded: false, loadError: false, paginationSupported: false,
     pageCursor: "", nextCursor: null, previousCursors: [], pageLoading: false,
-    refresh: (client) => loadPage(client, get().pageCursor, get().previousCursors),
-    firstPage: (client) => loadPage(client, "", []),
+    refresh,
+    firstPage: (client) => navigate(client, "", []),
     nextPage: (client) => {
       const state = get();
       if (state.pageLoading || !state.paginationSupported || state.nextCursor === null) return Promise.resolve();
-      return loadPage(client, state.nextCursor, [...state.previousCursors, state.pageCursor]);
+      return navigate(client, state.nextCursor, [...state.previousCursors, state.pageCursor]);
     },
     previousPage: (client) => {
       const state = get();
       if (state.pageLoading || state.previousCursors.length === 0) return Promise.resolve();
-      return loadPage(client, state.previousCursors[state.previousCursors.length - 1], state.previousCursors.slice(0, -1));
+      return navigate(client, state.previousCursors[state.previousCursors.length - 1], state.previousCursors.slice(0, -1));
     },
   };
 });

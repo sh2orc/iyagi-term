@@ -73,6 +73,7 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
   const client = props.client !== undefined ? props.client : (getManagedRunDeps()?.client ?? null);
 
   const [command, setCommand] = useState("");
+  const commandRevision = useRef(0);
   const [time, setTime] = useState<{ value: string; instant: number | null }>(() => quickTime(DEFAULT_LEAD_MS));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -143,13 +144,14 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
       return;
     }
     submittingRef.current = true;
+    const submittedRevision = commandRevision.current;
     setBusy(true);
     setError(null);
     void (async () => {
       try {
         await client.scheduleCreate({ session_id: targetSession, command, fire_at_ms: fireAt });
         await firstPage(client);
-        setCommand("");
+        if (commandRevision.current === submittedRevision) setCommand("");
       } catch (err) {
         setError(t("schedule.error.create", { message: err instanceof Error ? err.message : String(err) }));
         // 응답이 끊겼을 때는 생성 자체는 성공했을 수도 있다. 목록을 다시 읽고
@@ -240,7 +242,10 @@ export function ScheduleDialog(props: ScheduleDialogProps): JSX.Element {
           value={command}
           placeholder={t("schedule.command.placeholder")}
           aria-label={t("schedule.command")}
-          onChange={(e) => setCommand(e.target.value)}
+          onChange={(e) => {
+            commandRevision.current += 1;
+            setCommand(e.target.value);
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter") submit();
           }}

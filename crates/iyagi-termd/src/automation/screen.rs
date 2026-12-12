@@ -1073,6 +1073,22 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_alt_keys_count_as_user_input_but_terminal_reports_do_not() {
+        let mut watch = SessionWatch::new(WorkloadId::generate());
+        watch.on_client_input(10, b"\x1b]11;rgb:aaaa/bbbb/cccc\x07");
+        watch.on_client_input(11, b"\x1bP>|xterm\x1b\\");
+        assert_eq!(watch.last_user_input_ms, None);
+
+        for (index, key) in [b']', b'P', b'_', b'^'].into_iter().enumerate() {
+            let at = 20 + index as u64;
+            watch.on_client_input(at, &[0x1b, key]);
+            assert_eq!(watch.last_user_input_ms, Some(at));
+            assert_eq!(watch.last_user_cancel_ms, None);
+            assert!(!watch.line_dirty);
+        }
+    }
+
+    #[test]
     fn user_input_clears_the_screen_and_tracks_line_state() {
         let mut watch = SessionWatch::new(WorkloadId::generate());
         watch.on_output(

@@ -169,6 +169,11 @@ fn escape(data: &[u8]) -> (usize, Esc) {
         Some(b'[') => csi(data),
         // OSC·DCS 응답은 사람이 칠 수 없다: BEL 또는 ST까지.
         Some(b']') | Some(b'P') | Some(b'_') | Some(b'^') => {
+            // 두 바이트만 있으면 Alt+]·Alt+Shift+P 같은 키와 구분할 수 없다.
+            // 사용자 조작을 놓치지 않도록 이 모호한 입력은 키로 취급한다.
+            if data.len() == 2 {
+                return (2, Esc::Key);
+            }
             let mut j = 2;
             while j < data.len() {
                 if data[j] == 0x07 {

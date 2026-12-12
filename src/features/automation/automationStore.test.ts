@@ -65,8 +65,11 @@ describe("useAutomationStore.refresh", () => {
   });
 
   it("다른 실패는 직전 목록을 남기고 오류만 적는다", async () => {
-    useAutomationStore.setState({ rules: [{ rule_id: "kept" } as never] });
-    const { client } = harness(() => Promise.reject(new Error("socket closed")));
+    const list = vi.fn()
+      .mockResolvedValueOnce({ rules: [{ rule_id: "kept" }], history: [] })
+      .mockRejectedValueOnce(new Error("socket closed"));
+    const { client } = harness(list);
+    await useAutomationStore.getState().refresh(client);
     await useAutomationStore.getState().refresh(client);
     expect(useAutomationStore.getState().rules).toHaveLength(1);
     expect(useAutomationStore.getState().error).toBe("socket closed");
@@ -444,6 +447,51 @@ describe("startAutomationSync", () => {
     }
   });
 
+  it("같은 오류 코드라도 상세 원인이 바뀌면 다시 알리고 같은 상세는 반복해서 알리지 않는다", async () => {
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      const fail = (detail: string, at_ms: number) => h.emit({
+        change: "failed", reason_code: "ai-error", session_id: "sess-1", name: "driver", detail, at_ms,
+      });
+      fail("HTTP 503 Service Unavailable", 1_800_000_000_000);
+      fail("HTTP 503 Service Unavailable", 1_800_000_030_000);
+      expect(useNotificationStore.getState().items).toHaveLength(1);
+
+      fail("HTTP 401 Unauthorized", 1_800_000_060_000);
+      fail("HTTP 401 Unauthorized", 1_800_000_090_000);
+      expect(useNotificationStore.getState().items).toHaveLength(2);
+      expect(useNotificationStore.getState().items[0].detail).toContain("HTTP 401 Unauthorized");
+      expect(useWorkbenchStore.getState().toast).toContain("HTTP 401 Unauthorized");
+    } finally {
+      stop();
+    }
+  });
+
+  it("재연결 기록에서 같은 코드의 달라진 실패 원인도 알린다", async () => {
+    const first: AutomationChangedPayload = {
+      rule_id: "r-1", change: "failed", reason_code: "ai-error", session_id: "sess-1",
+      name: "driver", detail: "HTTP 503", at_ms: 1_800_000_000_000,
+    };
+    const second = { ...first, detail: "HTTP 401", at_ms: first.at_ms + 30_000 };
+    const h = harness();
+    publishTransportStatus({ connected: true, generation: 1 });
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      h.emit(first);
+      await settle();
+      h.automationList.mockResolvedValue({ rules: [], history: [second, first] });
+      publishTransportStatus({ connected: true, generation: 2 });
+      await settle();
+      expect(useNotificationStore.getState().items).toHaveLength(2);
+      expect(useNotificationStore.getState().items[0].detail).toContain("HTTP 401");
+    } finally {
+      stop();
+    }
+  });
+
   it("같은 터미널의 같은 실패가 되풀이되면 처음만 알리고, 보냄·규칙 변화·지금 보내기 뒤에는 다시 알린다", async () => {
     // 연결이 끊긴 밤: 데몬은 30초 → 30분 간격으로 끝없이 다시 하고 매번 failed를 보낸다.
     const h = harness();
@@ -480,6 +528,16 @@ describe("startAutomationSync", () => {
       fail("sess-2");
       await settle();
       expect(notices()).toBe(6);
+
+      fail("sess-1");
+      await settle();
+      expect(notices()).toBe(7);
+      // 한 터미널만 다시 시도하면 그 실패는 다시 알리되 다른 터미널의 중복 억제는 유지한다.
+      forgetFailureNotices("r-1", "sess-1");
+      fail("sess-1");
+      fail("sess-2");
+      await settle();
+      expect(notices()).toBe(8);
     } finally {
       stop();
     }

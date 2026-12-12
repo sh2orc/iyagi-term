@@ -1107,6 +1107,36 @@ describe("AutomationPage", () => {
     expect(writeText).toHaveBeenCalledWith(text);
   });
 
+  it("새 출력이 오면 목록에서 오래된 AI 초안과 재검토 필요를 자동으로 표시한다", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const target = { session_id: "sess-a", phase: "paused" as const, fires: 1, reason_code: "cli-draft" };
+    const aiRule = rule({
+      spec: { ...rule().spec, text: "", writer: { goal: "상태 확인" } },
+      targets: [target],
+    });
+    const client = fakeClient({ rules: [aiRule], history: [{
+      rule_id: "r-1", change: "paused", session_id: "sess-a", reason_code: "cli-draft", text: "continue", at_ms: 10_000,
+    }] });
+    const el = await render(client);
+    const row = el.querySelector<HTMLElement>(".automation-target")!;
+    expect(row.textContent).not.toContain(t("automation.draft.stale"));
+    expect(buttonByText(row, t("automation.draft.regenerate"))).toBeUndefined();
+
+    vi.setSystemTime(10_500);
+    act(() => recordSessionOutput("sess-a"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(row.textContent).toContain(t("automation.draft.stale"));
+    expect(buttonByText(row, t("automation.draft.regenerate"))).toBeTruthy();
+    await click(buttonByText(row, t("automation.draft.reviewStale")));
+    expect(buttonByText(row, t("automation.draft.copyStale"))).toBeTruthy();
+
+    act(() => recordSessionOutput("sess-a"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(buttonByText(row, t("automation.draft.reviewStale"))).toBeTruthy();
+    expect(buttonByText(row, t("automation.draft.copyStale"))).toBeUndefined();
+  });
+
   it("새 맥락이 생긴 AI 초안은 오래됨을 표시하고 그 대상만 재생성한다", async () => {
     const stale = rule({
       spec: { ...rule().spec, text: "", writer: { goal: "최신 상태로 마무리" } },
@@ -3452,6 +3482,90 @@ describe("AutomationPage", () => {
     expect(el.querySelector(".automation-target")?.classList.contains("attention")).toBe(true);
     expect(el.querySelector(".automation-phase")?.classList.contains("attention")).toBe(true);
     expect(el.querySelector(".automation-phase")?.textContent).toContain(t("automation.reason.input-blocked"));
+  });
+
+  it("여러 터미널의 초안 성공과 AI 실패를 구분하고 실패한 대상만 다시 시도한다", async () => {
+    const aiRule = rule({
+      spec: { ...rule().spec, target: { kind: "sessions", session_ids: ["sess-a", "sess-b"] }, text: "", writer: { goal: "검토" } },
+      targets: [
+        { session_id: "sess-a", phase: "paused", fires: 1, reason_code: "cli-draft" },
+        { session_id: "sess-b", phase: "watching", fires: 0, reason_code: "ai-error", detail: "network" },
+      ],
+    });
+    const client = fakeClient({ rules: [aiRule], history: [{
+      rule_id: "r-1", session_id: "sess-a", change: "paused", reason_code: "cli-draft", text: "review", at_ms: 100,
+    }] });
+    let finish!: (value: AutomationRule) => void;
+    client.automationUpdate.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const el = await render(client);
+    const [success, failed] = [...el.querySelectorAll(".automation-target")];
+    expect(success.textContent).toContain(t("automation.target.draftReady"));
+    expect(success.textContent).not.toContain(t("automation.target.aiFailed"));
+    expect(failed.textContent).toContain(t("automation.target.aiFailed"));
+    expect(failed.textContent).toContain(t("automation.reason.ai-error"));
+    expect(success.querySelector(`[aria-label^="${t("automation.target.retry")}"]`)).toBeNull();
+    const retry = failed.querySelector<HTMLButtonElement>(`[aria-label^="${t("automation.target.retry")}"]`)!;
+    act(() => retry.click());
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-1", action: "retry_target", session_id: "sess-b" });
+    expect(retry.disabled).toBe(true);
+    act(() => retry.click());
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    await act(async () => finish(aiRule));
+  });
+
+  it("연결 실패를 따로 재시도할 수 있고 이미 처리 중인 대상에는 재시도를 제공하지 않는다", async () => {
+    const aiRule = rule({
+      spec: { ...rule().spec, target: { kind: "all" }, text: "", writer: { goal: "검토" } },
+      targets: [
+        { session_id: "sess-a", phase: "paused", fires: 0, reason_code: "ai-auth" },
+        { session_id: "sess-b", phase: "watching", fires: 0, reason_code: "ai-error", in_flight: true },
+      ],
+    });
+    const client = fakeClient({ rules: [aiRule], history: [] });
+    const el = await render(client);
+    const retries = el.querySelectorAll(`[aria-label^="${t("automation.target.retry")}"]`);
+    expect(retries).toHaveLength(1);
+    expect(el.querySelector(".automation-target")?.textContent).toContain(t("automation.target.aiFailed"));
+    expect(buttonByText(el, t("automation.list.fixConnection"))).toBeDefined();
+    await click(retries[0]);
+    expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-1", action: "retry_target", session_id: "sess-a" });
+  });
+
+  it("구 데몬이 대상별 재시도를 거절해도 전체 터미널 재실행으로 대체하지 않는다", async () => {
+    const aiRule = rule({
+      spec: { ...rule().spec, text: "", writer: { goal: "검토" } },
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 0, reason_code: "ai-error" }],
+    });
+    const client = fakeClient({ rules: [aiRule], history: [] });
+    client.automationUpdate.mockRejectedValueOnce(new RpcClientError("INVALID_ARGUMENT", "unknown action retry_target"));
+    const el = await render(client);
+    await click(el.querySelector(`[aria-label^="${t("automation.target.retry")}"]`));
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-1", action: "retry_target", session_id: "sess-a" });
+    expect(el.querySelector(".automation-rule [role=alert]")?.textContent).toContain("unknown action retry_target");
+  });
+
+  it.each(["cli-not-reading", "input-blocked", "write-failed"])("초안을 알리지 못한 %s 대상만 재시도한다", async (reason) => {
+    const aiRule = rule({
+      spec: { ...rule().spec, text: "", writer: { goal: "검토" } },
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 0, reason_code: reason }],
+    });
+    const client = fakeClient({ rules: [aiRule], history: [] });
+    const el = await render(client);
+    expect(el.querySelector(".automation-target")?.textContent).toContain(t("automation.target.aiFailed"));
+    await click(el.querySelector(`[aria-label^="${t("automation.target.retry")}"]`));
+    expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-1", action: "retry_target", session_id: "sess-a" });
+  });
+
+  it("입력 줄에 글이 남았을 수 있는 left-unsent는 중복을 막기 위해 재시도하지 않는다", async () => {
+    const aiRule = rule({
+      spec: { ...rule().spec, text: "", writer: { goal: "검토" } },
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 0, reason_code: "left-unsent" }],
+    });
+    const el = await render(fakeClient({ rules: [aiRule], history: [] }));
+    expect(el.querySelector(".automation-target")?.textContent).toContain(t("automation.reason.left-unsent"));
+    expect(el.querySelector(`[aria-label^="${t("automation.target.retry")}"]`)).toBeNull();
   });
 
   it("AI 규칙: 목록에 목표와 AI가 멈춘 이유를 보이고, 멈춘 터미널을 재개한다", async () => {

@@ -253,8 +253,9 @@ pub(crate) fn kimi_code_home() -> Option<PathBuf> {
 
 fn resolve_codex(codex_home: &Path, pid: u32) -> Option<Resolved> {
     let lock_dir = codex_home.join("thread-writer-locks");
-    let session_id = codex_session_from_open_fds(pid, &lock_dir)
-        .or_else(|| codex_session_from_lock_mtime(pid, &lock_dir))?;
+    let session_id = codex_session_with_fallback(codex_session_from_open_fds(pid, &lock_dir), || {
+        codex_session_from_lock_mtime(pid, &lock_dir)
+    })?;
     let title = codex_title(codex_home, &session_id);
     Some(Resolved {
         session_id,
@@ -268,31 +269,61 @@ fn resolve_codex(codex_home: &Path, pid: u32) -> Option<Resolved> {
 
 /// (1순위) 열어 둔 fd에서 직접 읽는다 — 확실한 근거다. 잠금 파일이 먼저고
 /// 없으면 구버전의 rollout 파일이다. 어느 쪽이든 후보가 **한 가지 id일
-/// 때만** 쓴다(아래 [`unique_session_id`]).
-fn codex_session_from_open_fds(pid: u32, lock_dir: &Path) -> Option<String> {
-    let paths = term_platform::proc_fds::open_file_paths(pid)?;
-    unique_session_id(
+/// 때만** 쓴다. 후보가 충돌하면 다른 근거로 추측하지 않는다.
+fn codex_session_from_open_fds(pid: u32, lock_dir: &Path) -> SessionLookup {
+    match term_platform::proc_fds::open_file_paths(pid) {
+        Some(paths) => codex_session_from_open_paths(&paths, lock_dir),
+        None => SessionLookup::Missing,
+    }
+}
+
+fn codex_session_from_open_paths(paths: &[PathBuf], lock_dir: &Path) -> SessionLookup {
+    match classify_session_ids(
         paths
             .iter()
             .filter_map(|path| lock_path_session_id(path, lock_dir)),
-    )
-    .or_else(|| unique_session_id(paths.iter().filter_map(|p| rollout_path_session_id(p))))
+    ) {
+        SessionLookup::Missing => {
+            classify_session_ids(paths.iter().filter_map(|p| rollout_path_session_id(p)))
+        }
+        result => result,
+    }
 }
 
-/// 후보가 **한 가지 id일 때만** 그 id. 서로 다른 id가 둘 이상 열려 있으면
-/// (보조 스레드가 다른 스레드의 잠금을 들고 있거나, 심어 둔 파일이 fd
-/// 테이블에 섞였을 때) 애매하므로 포기한다 — 틀린 대화를 이어 여는 것이
-/// 모르는 것보다 나쁘다. 같은 id가 여러 fd로 열려 있는 것은 한 가지다.
-fn unique_session_id(ids: impl Iterator<Item = String>) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+enum SessionLookup {
+    Missing,
+    Unique(String),
+    Ambiguous,
+}
+
+/// Distinguish no evidence from conflicting evidence before considering a fallback.
+fn classify_session_ids(ids: impl Iterator<Item = String>) -> SessionLookup {
     let mut hit: Option<String> = None;
     for id in ids {
         match &hit {
             Some(seen) if *seen == id => {}
-            Some(_) => return None,
+            Some(_) => return SessionLookup::Ambiguous,
             None => hit = Some(id),
         }
     }
-    hit
+    hit.map_or(SessionLookup::Missing, SessionLookup::Unique)
+}
+
+fn codex_session_with_fallback(
+    lookup: SessionLookup,
+    fallback: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    match lookup {
+        SessionLookup::Missing => fallback(),
+        SessionLookup::Unique(id) => Some(id),
+        SessionLookup::Ambiguous => None,
+    }
+}
+
+#[cfg(test)]
+fn unique_session_id(ids: impl Iterator<Item = String>) -> Option<String> {
+    codex_session_with_fallback(classify_session_ids(ids), || None)
 }
 
 /// (2순위) fd를 못 읽는 환경: 잠금 디렉터리에서 프로세스 시작 시각과
@@ -754,6 +785,51 @@ mod tests {
                     .filter_map(|path| lock_path_session_id(path, lock_dir))
             ),
             Some(CODEX_ID.to_string())
+        );
+    }
+
+    #[test]
+    fn ambiguous_lock_fds_do_not_select_a_rollout_session() {
+        let lock_dir = Path::new("/home/x/.codex/thread-writer-locks");
+        let paths = [
+            lock_dir.join(format!("{CODEX_ID}.lock")),
+            lock_dir.join(format!("{CLAUDE_ID}.lock")),
+            PathBuf::from(format!(
+                "/home/x/.codex/sessions/rollout-x-{CODEX_ID}.jsonl"
+            )),
+        ];
+        let lookup = codex_session_from_open_paths(&paths, lock_dir);
+        assert_eq!(lookup, SessionLookup::Ambiguous);
+        let fallback = std::cell::Cell::new(false);
+        assert_eq!(
+            codex_session_with_fallback(lookup, || {
+                fallback.set(true);
+                Some(CODEX_ID.to_owned())
+            }),
+            None
+        );
+        assert!(
+            !fallback.get(),
+            "conflicting open files must not fall back to timestamps"
+        );
+        assert_eq!(
+            codex_session_with_fallback(SessionLookup::Missing, || Some(CODEX_ID.to_owned())),
+            Some(CODEX_ID.to_owned())
+        );
+        let conflicting_rollouts = [
+            PathBuf::from(format!("/sessions/rollout-x-{CODEX_ID}.jsonl")),
+            PathBuf::from(format!("/sessions/rollout-x-{CLAUDE_ID}.jsonl")),
+        ];
+        assert_eq!(
+            codex_session_from_open_paths(&conflicting_rollouts, lock_dir),
+            SessionLookup::Ambiguous
+        );
+        assert_eq!(
+            codex_session_from_open_paths(
+                &[paths[0].clone(), conflicting_rollouts[1].clone()],
+                lock_dir
+            ),
+            SessionLookup::Unique(CODEX_ID.to_owned())
         );
     }
 

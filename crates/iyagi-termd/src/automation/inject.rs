@@ -97,7 +97,7 @@ pub fn type_text(
         let typed_at = state.now_ms();
         let wrap = super::bracketed_paste(session_id)
             && (has_line_break(text) || pastes_every_text(agent.as_deref()));
-        write_allowed(&text_bytes(text, wrap))?;
+        write_allowed(&checked_text_bytes(text, wrap)?)?;
         if submit && !wait_for_echo(state, session_id, typed_at) {
             super::note_left_unsent(session_id);
             return Err(TypeError::LeftUnsent);
@@ -114,6 +114,15 @@ pub fn type_text(
     }
     super::note_delivered(attempt_ms, session_id, submit, super::Typed::of(text));
     Ok(())
+}
+
+/// 제어 문자는 셸의 편집 키나 괄호 붙여넣기 종료로 해석될 수 있다.
+/// 원문을 조용히 바꾸지 말고, 한 바이트도 쓰기 전에 전체 입력을 거절한다.
+fn checked_text_bytes(text: &str, wrap: bool) -> Result<Vec<u8>, TypeError> {
+    if text.bytes().any(|byte| (byte < 0x20 && byte != b'\r' && byte != b'\n') || byte == 0x7f) {
+        return Err(TypeError::Guarded("invalid-control-character"));
+    }
+    Ok(text_bytes(text, wrap))
 }
 
 /// 텍스트 바이트: 줄바꿈은 CR로(터미널의 Enter). `wrap`이면 괄호 붙여넣기로
@@ -312,6 +321,16 @@ mod tests {
             submit_ready(ms(400), typed_at, 10_400, Some(10_100), Some(9_999)),
             Ready::Submit
         );
+    }
+
+    #[test]
+    fn rejects_terminal_control_characters_before_typing_automated_text() {
+        for wrap in [false, true] {
+            for text in ["echo safe\x1b[201~\recho unsafe", "abc\x03", "abc\t", "abc\x7f"] {
+                assert_eq!(checked_text_bytes(text, wrap), Err(TypeError::Guarded("invalid-control-character")));
+            }
+            assert_eq!(checked_text_bytes("한글\r\nnext", wrap), Ok(text_bytes("한글\r\nnext", wrap)));
+        }
     }
 
     #[test]

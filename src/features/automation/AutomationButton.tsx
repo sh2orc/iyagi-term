@@ -4,7 +4,7 @@
  */
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
-import { aiConnectionPauseReason, holdNeedsAttention } from "./automationSpec";
+import { targetNeedsAttention } from "./automationSpec";
 import { useAutomationStore } from "./automationStore";
 import "./automation.css";
 
@@ -15,8 +15,7 @@ export function AutomationButton(): JSX.Element {
     s.rules.some(
       (rule) =>
         rule.status === "active"
-        && rule.targets.some((target) => aiConnectionPauseReason(target) !== null
-          || (target.phase === "held" && holdNeedsAttention(target.reason_code))),
+        && rule.targets.some(targetNeedsAttention),
     ),
   );
   return (

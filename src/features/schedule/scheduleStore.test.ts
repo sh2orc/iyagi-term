@@ -124,6 +124,100 @@ describe("useScheduleStore.refresh", () => {
 });
 
 describe("예약 페이지 이동", () => {
+  it("다음 페이지를 읽는 동안의 주기·이벤트 조회는 이동 뒤 새 페이지에서 한 번만 수행한다", async () => {
+    let finishNext!: (page: ScheduleListPage) => void;
+    let nextCalls = 0;
+    const client = {
+      scheduleList: vi.fn(),
+      scheduleListPage: vi.fn((params?: { cursor?: string | null }): Promise<ScheduleListPage> => {
+        if (params?.cursor !== "next") return Promise.resolve({
+          items: [command({ schedule_id: "first" })], nextCursor: "next", paginationSupported: true,
+        });
+        nextCalls += 1;
+        return nextCalls === 1 ? new Promise(resolve => { finishNext = resolve; }) : Promise.resolve({
+          items: [command({ schedule_id: "second-updated" })], nextCursor: null, paginationSupported: true,
+        });
+      }),
+    };
+    const store = useScheduleStore.getState();
+    await store.firstPage(client);
+    const moving = store.nextPage(client);
+    const poll = store.refresh(client);
+    const event = store.refresh(client);
+    expect(client.scheduleListPage.mock.calls.map(([params]) => params?.cursor)).toEqual(["", "next"]);
+
+    finishNext({ items: [command({ schedule_id: "second" })], nextCursor: null, paginationSupported: true });
+    await Promise.all([moving, poll, event]);
+    expect(client.scheduleListPage.mock.calls.map(([params]) => params?.cursor)).toEqual(["", "next", "next"]);
+    expect(useScheduleStore.getState()).toMatchObject({
+      items: [{ schedule_id: "second-updated" }], pageCursor: "next", previousCursors: [""], pageLoading: false,
+    });
+  });
+
+  it("대체된 페이지 이동이 늦게 끝나도 대기 중인 조회는 최신 페이지에서 계속된다", async () => {
+    let finishOld!: (page: ScheduleListPage) => void;
+    const client = {
+      scheduleList: vi.fn(),
+      scheduleListPage: vi.fn((params?: { cursor?: string | null }): Promise<ScheduleListPage> =>
+        params?.cursor === "next" ? new Promise(resolve => { finishOld = resolve; }) : Promise.resolve({
+          items: [command({ schedule_id: "first" })], nextCursor: "next", paginationSupported: true,
+        })),
+    };
+    const store = useScheduleStore.getState();
+    await store.firstPage(client);
+    const oldMove = store.nextPage(client);
+    const queued = store.refresh(client);
+    await store.firstPage(client);
+    await queued;
+    expect(client.scheduleListPage.mock.calls.map(([params]) => params?.cursor)).toEqual(["", "next", "", ""]);
+    expect(useScheduleStore.getState()).toMatchObject({ items: [{ schedule_id: "first" }], pageCursor: "" });
+    finishOld({ items: [command({ schedule_id: "old" })], nextCursor: null, paginationSupported: true });
+    await oldMove;
+    expect(useScheduleStore.getState()).toMatchObject({ items: [{ schedule_id: "first" }], pageCursor: "" });
+  });
+
+  it("이동 뒤 조회가 진행 중일 때 새 이동이 시작돼도 그 뒤의 변화는 새 페이지에서 조회한다", async () => {
+    let finishNext!: (page: ScheduleListPage) => void;
+    let finishOldRefresh!: (page: ScheduleListPage) => void;
+    let finishFirst!: (page: ScheduleListPage) => void;
+    let firstCalls = 0;
+    let nextCalls = 0;
+    const page = (id: string, nextCursor: string | null): ScheduleListPage => ({
+      items: [command({ schedule_id: id })], nextCursor, paginationSupported: true,
+    });
+    const client = {
+      scheduleList: vi.fn(),
+      scheduleListPage: vi.fn((params?: { cursor?: string | null }): Promise<ScheduleListPage> => {
+        if (params?.cursor === "next") {
+          nextCalls += 1;
+          return nextCalls === 1
+            ? new Promise(resolve => { finishNext = resolve; })
+            : new Promise(resolve => { finishOldRefresh = resolve; });
+        }
+        firstCalls += 1;
+        return firstCalls === 2
+          ? new Promise(resolve => { finishFirst = resolve; })
+          : Promise.resolve(page(firstCalls === 1 ? "first" : "first-updated", "next"));
+      }),
+    };
+    const store = useScheduleStore.getState();
+    await store.firstPage(client);
+    const next = store.nextPage(client);
+    const oldRefresh = store.refresh(client);
+    finishNext(page("second", null));
+    await next;
+    await Promise.resolve();
+    expect(nextCalls).toBe(2);
+    const first = store.firstPage(client);
+    const newRefresh = store.refresh(client);
+    finishFirst(page("first", "next"));
+    await Promise.all([first, newRefresh]);
+    expect(useScheduleStore.getState()).toMatchObject({ items: [{ schedule_id: "first-updated" }], pageCursor: "" });
+    finishOldRefresh(page("old-second", null));
+    await oldRefresh;
+    expect(useScheduleStore.getState()).toMatchObject({ items: [{ schedule_id: "first-updated" }], pageCursor: "" });
+  });
+
   it("다음·이전 페이지를 이동하고 실패한 요청은 현재 항목을 보존한다", async () => {
     const first = command({ schedule_id: "first" });
     const second = command({ schedule_id: "second" });

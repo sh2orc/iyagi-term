@@ -11,6 +11,6 @@ import type { SessionId } from "./SessionId";
  */
 export type AutomationUpdateParams = { rule_id: AutomationId, action?: AutomationAction | null, spec?: AutomationSpec | null, 
 /**
- * `regenerate`가 다시 작성할 초안의 터미널.
+ * `regenerate` 또는 `retry_target`의 대상 터미널.
  */
 session_id?: SessionId | null, };

@@ -105,6 +105,10 @@ const RETRY_FAILURE_REASONS = new Set([
   "ai-rate-limited",
   "ai-not-configured",
 ]);
+const AI_RETRY_REASONS = new Set([
+  "ai-error", "ai-rate-limited", "ai-not-configured", "cli-not-reading", "input-blocked", "write-failed",
+]);
+const AI_FAILURE_REASONS = new Set([...AI_RETRY_REASONS, "ai-auth", "ai-rejected", "ai-quota"]);
 /** 끝낼 시각 바로 고르기(지금부터). "아침 7시"는 따로. */
 const END_QUICK: ReadonlyArray<readonly [string, number]> = [
   ["schedule.quick.1h", 60 * 60 * 1_000],
@@ -232,6 +236,24 @@ function triggerPhraseFails(form: AutomationFormState): boolean {
   return form.trigger === "output" && phraseError(form.phrase.trim()) !== null;
 }
 
+/** 저장되는 문구(앞뒤 공백을 뺀 값)의 바이트 — 빈 칸이면 null. 한도 검사(phraseError)와 같은 값을 센다. */
+function phraseBytes(phrase: string): number | null {
+  const saved = phrase.trim();
+  return saved === "" ? null : utf8ByteLength(saved);
+}
+
+/** 문구 칸 밑의 지금 크기 — 한도를 넘으면 오류 문구로 바뀐다. */
+function PhraseBytes({ id, phrase, t }: { id: string; phrase: string; t: TFunc }): JSX.Element | null {
+  const bytes = phraseBytes(phrase);
+  if (bytes === null) return null;
+  const max = AUTOMATION_LIMITS.PHRASE_MAX_BYTES;
+  return (
+    <small id={id} className={bytes > max ? "automation-error" : "automation-hint"}>
+      {t(bytes > max ? "automation.form.phrase.tooLong" : "automation.form.phrase.bytes", { bytes, max })}
+    </small>
+  );
+}
+
 /** 오류가 가리키는 칸의 선택자(앞의 것이 없으면 다음 것). */
 function problemSelectors(errorKey: string, form: AutomationFormState): readonly string[] {
   return errorKey === "automation.error.phrase"
@@ -260,6 +282,8 @@ const RULE_REJECTIONS = new Set([
   "automation_rule_missing",
   "automation_rule_not_running",
   "automation_no_ready_target",
+  "automation_target_missing",
+  "automation_target_not_retryable",
 ]);
 
 function ruleRequestErrorText(error: unknown, t: TFunc): string {
@@ -421,6 +445,16 @@ export function AutomationPage({ client, handoffController }: {
   const invalidField = error !== null && problem?.message === error ? problem.fieldId : null;
   const invalidProps = (id: string): Pick<InputHTMLAttributes<HTMLInputElement>, "aria-invalid" | "aria-errormessage"> =>
     invalidField === id ? { "aria-invalid": true, "aria-errormessage": "automation-form-error" } : {};
+  // 문구 칸은 크기 표시를 읽게 하고, 한도를 넘으면 제출 전에도 잘못된 칸으로 표시한다. 한도는 바이트인데 칸(maxLength)은
+  // 글자로 200자까지 받아, 한글 67자·이모지 51개부터는 만들기를 눌러야 넘친 줄 알았다. 저장은 ruleFormError가 막는다.
+  const phraseProps = (id: string, phrase: string) => {
+    const bytes = phraseBytes(phrase);
+    return {
+      ...invalidProps(id),
+      ...(bytes !== null && bytes > AUTOMATION_LIMITS.PHRASE_MAX_BYTES ? { "aria-invalid": true } : {}),
+      "aria-describedby": bytes === null ? undefined : `${id}-bytes`,
+    };
+  };
   // 규칙 요청(멈춤·다시·지금 보내기·삭제·한 번 취소)의 마지막 실패와 그 대상. 토스트는
   // 4초면 사라진다 — 놓치면 멈춘 줄 알고 AI가 계속 입력하므로, 방금 누른 버튼이 있는 그
   // 카드 안에 남긴다(목록을 스크롤했어도 카드는 누른 바로 그자리에 보인다).
@@ -541,14 +575,41 @@ export function AutomationPage({ client, handoffController }: {
       void useAutomationStore.getState().refresh(client);
       void useScheduleStore.getState().refresh(client);
     };
-    load();
-    const timer = setInterval(load, POLL_MS);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const visibilityChanged = () => {
+      if (document.hidden) {
+        if (timer !== null) clearInterval(timer);
+        timer = null;
+      } else if (timer === null) {
+        load();
+        timer = setInterval(load, POLL_MS);
+      }
+    };
+    visibilityChanged();
+    document.addEventListener("visibilitychange", visibilityChanged);
+    return () => {
+      document.removeEventListener("visibilitychange", visibilityChanged);
+      if (timer !== null) clearInterval(timer);
+    };
   }, [client]);
 
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), NOW_TICK_MS);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const visibilityChanged = () => {
+      if (document.hidden) {
+        if (timer !== null) clearInterval(timer);
+        timer = null;
+      } else if (timer === null) {
+        setNow(Date.now());
+        timer = setInterval(() => setNow(Date.now()), NOW_TICK_MS);
+      }
+    };
+    visibilityChanged();
+    document.addEventListener("visibilitychange", visibilityChanged);
+    return () => {
+      document.removeEventListener("visibilitychange", visibilityChanged);
+      if (timer !== null) clearInterval(timer);
+    };
   }, []);
 
   // 고른 터미널이 닫히면 선택에서 뺀다(데몬은 끝난 터미널을 대상으로 받지 않는다).
@@ -777,6 +838,14 @@ export function AutomationPage({ client, handoffController }: {
     void run(ruleErrorKey(ruleId), async (c) => {
       await c.automationUpdate({ rule_id: ruleId, action: "regenerate", session_id: sessionId });
       flashToast(t("automation.draft.regenerateRequested"));
+    }, ruleRequestErrorText);
+  }, [run, t]);
+
+  const retryAiTarget = useCallback((ruleId: string, sessionId: string) => {
+    void run(ruleErrorKey(ruleId), async (c) => {
+      forgetFailureNotices(ruleId, sessionId);
+      await c.automationUpdate({ rule_id: ruleId, action: "retry_target", session_id: sessionId });
+      flashToast(t("automation.target.retryRequested"));
     }, ruleRequestErrorText);
   }, [run, t]);
 
@@ -1082,12 +1151,13 @@ export function AutomationPage({ client, handoffController }: {
                   </label>
                   <input
                     id="automation-phrase"
-                    {...invalidProps("automation-phrase")}
+                    {...phraseProps("automation-phrase", form.phrase)}
                     value={form.phrase}
                     maxLength={AUTOMATION_LIMITS.PHRASE_MAX_BYTES}
                     placeholder={t("automation.form.output.placeholder")}
                     onChange={(event) => update({ phrase: event.target.value })}
                   />
+                  <PhraseBytes id="automation-phrase-bytes" phrase={form.phrase} t={t} />
                   <small className="automation-hint">{t("automation.form.output.hint")}</small>
                 </>
               ) : null}
@@ -1317,12 +1387,13 @@ export function AutomationPage({ client, handoffController }: {
               </label>
               <input
                 id="automation-stop"
-                {...invalidProps("automation-stop")}
+                {...phraseProps("automation-stop", form.stopPhrase)}
                 value={form.stopPhrase}
                 maxLength={AUTOMATION_LIMITS.PHRASE_MAX_BYTES}
                 placeholder={t("automation.form.stopPhrase.placeholder")}
                 onChange={(event) => update({ stopPhrase: event.target.value })}
               />
+              <PhraseBytes id="automation-stop-bytes" phrase={form.stopPhrase} t={t} />
               <small className="automation-hint">{t("automation.form.stopPhrase.hint")}</small>
               <label className="automation-label" htmlFor="automation-max">
                 {t("automation.form.maxFires")}
@@ -1568,6 +1639,7 @@ export function AutomationPage({ client, handoffController }: {
                     }) : undefined}
                   onFireNow={() => void runRuleAction(rule.rule_id, "fire_now")}
                   onRegenerate={regenerateDraft}
+                  onRetryAiTarget={retryAiTarget}
                   onOpenForm={busy || pendingKeys.has(ruleErrorKey(rule.rule_id)) ? undefined : (mode) => openRuleForm(rule, mode)}
                   onFixConnection={busy || pendingKeys.has(ruleErrorKey(rule.rule_id)) ? undefined : () => openRuleForm(rule, "edit", true)}
                   onDelete={() => onDelete(rule)}
@@ -2411,6 +2483,7 @@ function RuleCard(props: {
   onResume: () => void;
   onFireNow: () => void;
   onRegenerate: (ruleId: string, sessionId: string) => void;
+  onRetryAiTarget: (ruleId: string, sessionId: string) => void;
   onQuickHandoff?: () => void;
   onOpenForm?: (mode: "edit" | "copy") => void;
   /** AI가 키·요청을 받지 않아 멈춘 규칙 — 연결을 고치는 칸으로 바로 간다. */
@@ -2468,6 +2541,8 @@ function RuleCard(props: {
           key={state.session_id}
           state={state}
           now={rule.status === "active" && state.phase === "watching" && state.next_fire_at_ms != null ? props.now : 0}
+          outputRevision={state.phase === "paused" && state.reason_code === "cli-draft"
+            ? sessionOutputRevision(state.session_id) : 0}
           ruleStatus={rule.status}
           leafId={props.leafBySession.get(state.session_id)}
           handoffRuleId={spec.writer && rule.status === "active" && state.phase !== "done" ? rule.rule_id : undefined}
@@ -2476,6 +2551,8 @@ function RuleCard(props: {
           ruleId={rule.rule_id}
           busy={props.busy}
           onRegenerate={spec.writer && rule.status === "active" ? props.onRegenerate : undefined}
+          aiWriter={!!spec.writer}
+          onRetryAiTarget={spec.writer && rule.status === "active" ? props.onRetryAiTarget : undefined}
         />
       ))}
     </ul>
@@ -2753,6 +2830,8 @@ const TargetRow = memo(function TargetRow(props: {
   handoffRuleId?: string;
   state: AutomationTargetState;
   now: number;
+  /** 초안이 있는 행만 새 화면 출력 때 다시 그린다. */
+  outputRevision: number;
   ruleStatus: AutomationRule["status"];
   /** 차례대로 보내는 규칙이면 단계 수. */
   steps: number | null;
@@ -2760,6 +2839,8 @@ const TargetRow = memo(function TargetRow(props: {
   ruleId: string;
   busy: boolean;
   onRegenerate?: (ruleId: string, sessionId: string) => void;
+  aiWriter: boolean;
+  onRetryAiTarget?: (ruleId: string, sessionId: string) => void;
 }): JSX.Element {
   const { t, language } = useI18n();
   const { state } = props;
@@ -2771,6 +2852,8 @@ const TargetRow = memo(function TargetRow(props: {
   );
   const draft = draftEvent?.text || null;
   const stale = draftEvent !== null && isAutomationDraftStale(state.session_id, draftEvent.at_ms, state);
+  // 부모의 revision prop은 출력이 바뀐 행만 다시 그리게 한다. 클릭으로 이 행만 다시
+  // 그려지는 경우에는 부모의 값이 아직 낡았을 수 있어 현재 값을 직접 읽는다.
   const revision = sessionOutputRevision(state.session_id);
   const [reviewedDraft, setReviewedDraft] = useState<{ text: string; at: number; stale: boolean; revision: number } | null>(null);
   const reviewed = draftEvent !== null && reviewedDraft?.text === draft
@@ -2799,6 +2882,11 @@ const TargetRow = memo(function TargetRow(props: {
   const reason = automationReasonText(state.reason_code, t);
   const attention = (state.phase === "held" && holdNeedsAttention(state.reason_code))
     || RETRY_FAILURE_REASONS.has(state.reason_code ?? "");
+  const aiFailure = props.aiWriter && AI_FAILURE_REASONS.has(state.reason_code ?? "") && !state.in_flight;
+  const aiDraftReady = props.aiWriter && state.phase === "paused" && state.reason_code === "cli-draft";
+  const canRetryAi = !!props.onRetryAiTarget && AI_FAILURE_REASONS.has(state.reason_code ?? "")
+    && state.phase !== "done" && !(state.in_flight ?? false)
+    && (state.phase !== "paused" || !AI_RETRY_REASONS.has(state.reason_code ?? ""));
   // 규칙을 멈춰 두면 대상 단계는 그대로지만 보내지 않는다 — 다음 차례를 보이지 않는다.
   const next =
     props.ruleStatus !== "active" || state.next_fire_at_ms == null
@@ -2827,6 +2915,8 @@ const TargetRow = memo(function TargetRow(props: {
         {t(`automation.phase.${state.phase}`)}
         {reason ? ` · ${reason}` : ""}
       </span>
+      {aiDraftReady ? <span className="automation-target-detail">{t("automation.target.draftReady")}</span> : null}
+      {aiFailure ? <span className="automation-target-detail">{t("automation.target.aiFailed")}</span> : null}
       {state.detail ? (
         <span className="automation-target-detail" title={state.detail}>
           {state.detail}
@@ -2839,6 +2929,13 @@ const TargetRow = memo(function TargetRow(props: {
       </span>
       {next ? <span className="automation-target-when">{next}</span> : null}
       {last ? <span className="automation-target-when">{last}</span> : null}
+      {canRetryAi ? (
+        <button type="button" disabled={props.busy}
+          aria-label={actionLabel(t("automation.target.retry"))}
+          onClick={() => props.onRetryAiTarget?.(props.ruleId, state.session_id)}>
+          {t("automation.target.retry")}
+        </button>
+      ) : null}
       {draft && stale ? (
         <span className="automation-target-detail" role="status">
           {t("automation.draft.stale")}

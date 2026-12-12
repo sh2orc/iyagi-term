@@ -736,6 +736,78 @@ fn an_ai_writer_rule_drafts_what_the_api_answers_until_it_says_done() {
 }
 
 #[test]
+fn retry_one_failed_ai_target_leaves_the_other_draft_untouched() {
+    let ai = fake_ai(&["first-pane-draft", "HOLD", "HOLD", "second-pane-draft"]);
+    let daemon = spawn("automation-ai-retry-target");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let first = live_echo_shell(&mut control);
+    let second = live_echo_shell(&mut control);
+    control
+        .request("automation.ai.set", json!({ "base_url": ai.base_url, "model": "fake" }))
+        .unwrap();
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [first, second] },
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "text": "", "writer": { "goal": "Review both terminals" }, "submit": true
+        }),
+    )
+    .unwrap();
+    let rule_id = rule["rule_id"].as_str().unwrap();
+    control
+        .request("automation.update", json!({ "rule_id": rule_id, "action": "fire_now" }))
+        .unwrap();
+
+    let deadline = Instant::now() + SETTLE;
+    let (ready, failed) = loop {
+        let list = control.request("automation.list", json!({})).unwrap();
+        let targets = list["rules"][0]["targets"].as_array().unwrap();
+        let ready = targets.iter().find(|target| target["reason_code"] == "cli-draft");
+        let failed = targets.iter().find(|target| target["reason_code"] == "ai-error");
+        if let (Some(ready), Some(failed)) = (ready, failed) {
+            break (
+                ready["session_id"].as_str().unwrap().to_string(),
+                failed["session_id"].as_str().unwrap().to_string(),
+            );
+        }
+        assert!(Instant::now() < deadline, "no partial AI result: {list}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_ne!(ready, failed);
+    assert!(
+        control.request("automation.update", json!({
+            "rule_id": rule_id, "action": "retry_target", "session_id": ready
+        })).is_err(),
+        "an existing draft is not retryable"
+    );
+    control
+        .request("automation.update", json!({
+            "rule_id": rule_id, "action": "retry_target", "session_id": failed
+        }))
+        .expect("retry only the failed terminal");
+
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let list = control.request("automation.list", json!({})).unwrap();
+        let targets = list["rules"][0]["targets"].as_array().unwrap();
+        let retried = targets.iter().find(|target| target["session_id"] == failed.as_str()).unwrap();
+        if retried["reason_code"] == "cli-draft" {
+            let original = targets.iter().find(|target| target["session_id"] == ready.as_str()).unwrap();
+            assert_eq!(original["reason_code"], "cli-draft");
+            assert_eq!(original["fires"], 1);
+            assert_eq!(retried["fires"], 1);
+            break;
+        }
+        assert!(Instant::now() < deadline, "the failed target did not produce a draft: {list}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(ai.requests.lock().unwrap().len(), 4);
+    assert_eq!(records(&mut control, &ready, "first-pane-draft"), 0);
+    assert_eq!(records(&mut control, &failed, "second-pane-draft"), 0);
+}
+
+#[test]
 fn overlapping_turn_rules_wait_for_the_pending_writer_on_its_terminal() {
     let (started, writing) = std::sync::mpsc::channel();
     let (release, response) = std::sync::mpsc::channel();
@@ -842,6 +914,96 @@ fn overlapping_turn_rules_wait_for_the_pending_writer_on_its_terminal() {
         (draft["session_id"].as_str(), draft["text"].as_str()),
         (Some(shared.as_str()), Some("second-rule-input")),
         "{draft}"
+    );
+    assert_eq!(ai.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn ending_a_session_while_ai_is_replying_discards_the_pending_draft() {
+    let (started, request) = std::sync::mpsc::channel();
+    let (release, response) = std::sync::mpsc::channel();
+    let ai = fake_ai_with(move || {
+        started.send(()).unwrap();
+        response.recv_timeout(SETTLE).unwrap();
+        "obsolete-session-instruction".into()
+    });
+    let daemon = spawn("automation-ai-session-ended");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let launch = control
+        .request(
+            "workload.launch",
+            common::launch_request("shell", &["echo"], "1048576"),
+        )
+        .expect("launch shell");
+    let session = launch["session_id"].as_str().unwrap();
+    control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "fake" }),
+        )
+        .unwrap();
+    let rule = create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [session] },
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "text": "", "writer": { "goal": "Review the build" }, "submit": true
+        }),
+    )
+    .unwrap();
+    control
+        .request(
+            "automation.update",
+            json!({ "rule_id": rule["rule_id"], "action": "fire_now" }),
+        )
+        .unwrap();
+    request
+        .recv_timeout(SETTLE)
+        .expect("AI request is in flight");
+    control
+        .request(
+            "workload.cancel",
+            json!({
+                "request_id": uuid_v4(), "workload_id": launch["workload_id"], "force": true
+            }),
+        )
+        .expect("cancel the target workload");
+    common::wait_workload_state(&mut control, &launch["workload_id"], &["CANCELLED"], SETTLE);
+    let waiting = control.request("automation.list", json!({})).unwrap();
+    assert_eq!(
+        waiting["rules"][0]["targets"][0]["in_flight"], true,
+        "the reply must still be pending after session termination: {waiting}"
+    );
+    assert!(
+        ai.requests.lock().unwrap().is_empty(),
+        "the fake server must not have released its response yet"
+    );
+    release.send(()).unwrap();
+
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let list = control.request("automation.list", json!({})).unwrap();
+        let target = &list["rules"][0]["targets"][0];
+        if target["in_flight"] != true {
+            assert_eq!(
+                target["fires"], 0,
+                "stale draft advanced the rule: {target}"
+            );
+            assert!(
+                !list.to_string().contains("obsolete-session-instruction"),
+                "stale draft was published: {list}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pending AI request never drained"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        records(&mut control, session, "obsolete-session-instruction"),
+        0
     );
     assert_eq!(ai.requests.lock().unwrap().len(), 1);
 }
@@ -1181,17 +1343,17 @@ fn an_ai_cli_only_rule_never_types_into_the_bare_shell_left_after_the_cli_exits(
     assert_eq!(target["fires"], 0, "{target}");
 }
 
-/// "가리지 않음"(`agents: null`)도 치지 않는다 — CLI가 끝난 뒤 셸만 입력을 받아도 보낼 글을 초안으로 알린다.
+/// "가리지 않음"(`agents: null`)에서도 CLI가 바뀌면 이전 문맥의 AI 응답을 버린다.
 #[cfg(unix)]
 #[test]
-fn an_any_program_rule_only_drafts_even_for_the_bare_shell() {
+fn an_any_program_rule_discards_the_ai_reply_after_the_cli_exits() {
     let (target, typed) = cli_exits_while_the_ai_writes("automation-any-program", Value::Null);
     assert!(
         !typed,
         "the AI instruction reached the bare shell: {target}"
     );
-    assert_eq!(target["fires"], 1, "{target}");
-    assert_eq!(target["reason_code"], "cli-draft", "{target}");
+    assert_eq!(target["fires"], 0, "{target}");
+    assert_ne!(target["reason_code"], "cli-draft", "{target}");
 }
 
 /// 자동 입력 직전 입력 줄을 지우는 키는 치지 않는다: AI CLI가 끝나는 중이면(프로세스는 있지만 더는

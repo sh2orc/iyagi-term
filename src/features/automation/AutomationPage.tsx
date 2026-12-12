@@ -1037,7 +1037,8 @@ export function AutomationPage({ client, handoffController }: {
         await c.automationDelete({ rule_id: rule.rule_id });
         acknowledged = true;
       }, ruleRequestErrorText, async (c) => {
-        await useAutomationStore.getState().refresh(c);
+        const sameClient = await useAutomationStore.getState().refreshAfterDelete(c, acknowledged ? rule.rule_id : undefined);
+        if (!sameClient) return;
         const draft = currentForm();
         if (draft.editingRuleId !== rule.rule_id) return;
         if (!acknowledged) {

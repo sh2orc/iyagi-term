@@ -39,6 +39,7 @@ interface AutomationState {
    */
   draft: AutomationFormState | null;
   refresh(client: AutomationListClient): Promise<void>;
+  refreshAfterDelete(client: AutomationListClient, confirmedId?: string): Promise<boolean>;
 }
 
 /** 구 데몬의 "모르는 메서드" 응답인가(dispatch의 `unknown method "automation.list"`). */
@@ -58,6 +59,26 @@ export const useAutomationStore = create<AutomationState>((set) => ({
   unsupported: false,
   error: null,
   draft: null,
+  refreshAfterDelete: async (client, confirmedId) => {
+    // 이전 연결의 삭제 응답으로 새 데몬의 같은 ID를 지우거나 조회 연결을 되돌리지 않는다.
+    if (client !== refreshClient) return false;
+    if (confirmedId !== undefined) {
+      // deleted=false도 이미 없는 규칙이다. 삭제 전 조회가 카드를 되살리지 않게 하고
+      // 다음 조회가 늦거나 실패해도 실행 표시와 조작을 즉시 제거한다.
+      appliedRefreshSeq = refreshSeq;
+      set(state => {
+        const rules = state.rules.filter(rule => rule.rule_id !== confirmedId);
+        if ("pauseFailures" in state && state.pauseFailures instanceof Map && state.pauseFailures.has(confirmedId)) {
+          const pauseFailures = new Map(state.pauseFailures);
+          pauseFailures.delete(confirmedId);
+          return { rules, pauseFailures };
+        }
+        return { rules };
+      });
+    }
+    await useAutomationStore.getState().refresh(client);
+    return client === refreshClient;
+  },
   refresh: async (client) => {
     const seq = ++refreshSeq;
     if (client !== refreshClient) {

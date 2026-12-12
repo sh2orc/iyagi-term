@@ -923,6 +923,51 @@ describe("AutomationPage", () => {
     expect(buttonByText(el, t("automation.list.delete"))).toBeDefined();
   });
 
+  it.each([true, false])("삭제 확인 직후 실행 표시를 지우고 이전 조회로 되살리지 않는다 (deleted=%s)", async deleted => {
+    const running = rule({
+      spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
+      targets: [{ session_id: "sess-a", phase: "watching", reason_code: "ai-writing", in_flight: true, fires: 0 }],
+    });
+    const other = rule({ rule_id: "r-2" });
+    const list = { rules: [running, other], history: [] };
+    const client = fakeClient(list);
+    const el = await render(client);
+    let release!: (value: AutomationListResult) => void;
+    let fail!: (reason: Error) => void;
+    client.automationList
+      .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
+      .mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    client.automationDelete.mockResolvedValueOnce({ deleted });
+    const old = useAutomationStore.getState().refresh(client);
+    const card = el.querySelector<HTMLElement>(".automation-rule")!;
+    await click(buttonByText(card, t("automation.list.delete")));
+    await click(buttonByText(card, t("automation.list.deleteConfirm")));
+    const remaining = () => useAutomationStore.getState().rules.map(item => item.rule_id);
+    expect(remaining()).toEqual([other.rule_id]);
+    expect(card.isConnected).toBe(false);
+    await act(async () => { release(list); await old; });
+    expect(remaining()).toEqual([other.rule_id]);
+    await act(async () => fail(new Error("offline")));
+    expect(remaining()).toEqual([other.rule_id]);
+    expect(useAutomationStore.getState().error).toBe("offline");
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("다른 데몬으로 전환한 뒤 도착한 삭제 확인이 같은 ID의 새 규칙을 지우지 않는다", async () => {
+    const client = fakeClient({ rules: [rule()], history: [] });
+    let finish!: (value: { deleted: boolean }) => void;
+    client.automationDelete.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.list.delete")));
+    await click(buttonByText(el, t("automation.list.deleteConfirm")));
+    leave();
+    const replacement = rule({ spec: { ...rule().spec, name: "다른 데몬" } });
+    const next = await render(fakeClient({ rules: [replacement], history: [] }));
+    await act(async () => finish({ deleted: true }));
+    expect(next.querySelector(".automation-rule-title")?.textContent).toBe("다른 데몬");
+    expect(client.automationList).toHaveBeenCalledTimes(1);
+  });
+
   describe("편집 중인 규칙 삭제", () => {
     async function editAndDelete(client: ReturnType<typeof fakeClient>) {
       const el = await render(client);

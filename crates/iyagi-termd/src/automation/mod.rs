@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use term_contracts::automation::AutomationRuleSnapshot;
 use term_contracts::automation::{
     clip_detail, clip_for_event, contains_ignore_ascii_case, limits, AutomationAction,
     AutomationAiConfigResult, AutomationAiSetParams, AutomationChange, AutomationChangedPayload,
@@ -329,6 +330,8 @@ fn output_and_input_times(session_id: &SessionId) -> (Option<u64>, Option<u64>) 
 struct Engine {
     loaded: bool,
     rules: Vec<RuleRt>,
+    // 저장 시각은 상태 갱신에도 바뀐다. 설정 변경만 별도 버전으로 구분한다.
+    rule_revisions: HashMap<AutomationId, String>,
     /// 터미널마다 알린 마지막 초안(알린 규칙·시각) — 사람이 그 터미널에서 보낼 때까지 다른 규칙은 또
     /// 알리지 않는다(한 차례에 초안 하나).
     drafted: HashMap<SessionId, (AutomationId, u64)>,
@@ -344,6 +347,14 @@ static HISTORY_QUEUE: Mutex<Vec<AutomationChangedPayload>> = Mutex::new(Vec::new
 static PERSIST_WRITER: Mutex<()> = Mutex::new(());
 
 impl Engine {
+    fn versioned(&self, rule: AutomationRule) -> AutomationRuleSnapshot {
+        let rule_revision = self.rule_revisions.get(&rule.rule_id).cloned();
+        AutomationRuleSnapshot {
+            rule,
+            rule_revision,
+        }
+    }
+
     fn cancel_session(&mut self, session_id: &SessionId) {
         for target in self
             .rules
@@ -1074,6 +1085,12 @@ fn ensure_loaded(state: &Arc<DaemonState>) -> Result<(), RpcError> {
         if engine.loaded {
             return Ok(());
         }
+        // 재시작 전의 토큰(최초 버전 포함)을 다시 받아들이지 않는다.
+        engine.rule_revisions = rules
+            .iter()
+            .filter(|rt| rt.rule.spec.writer.is_some())
+            .map(|rt| (rt.rule.rule_id.clone(), uuid::Uuid::new_v4().to_string()))
+            .collect();
         engine.rules = rules;
         engine.history = history.into();
         engine.loaded = true;
@@ -2458,7 +2475,10 @@ fn snapshot_with_context(
 }
 
 /// `automation.create`.
-pub fn create(state: &Arc<DaemonState>, spec: AutomationSpec) -> Result<AutomationRule, RpcError> {
+pub fn create(
+    state: &Arc<DaemonState>,
+    spec: AutomationSpec,
+) -> Result<AutomationRuleSnapshot, RpcError> {
     spec.validate().map_err(invalid)?;
     check_end_time(&spec, wall_now_ms())?;
     check_writer(state, &spec)?;
@@ -2505,10 +2525,15 @@ pub fn create(state: &Arc<DaemonState>, spec: AutomationSpec) -> Result<Automati
         sync_targets(&mut rt, &live, now, &mut out);
         out.event(&rt.rule, AutomationChange::Created, None, None, None);
         let created = snapshot_with_context(&rt, now, wall, &context);
+        if rt.rule.spec.writer.is_some() {
+            engine
+                .rule_revisions
+                .insert(rt.rule.rule_id.clone(), "0".into());
+        }
         engine.rules.push(rt);
         prune_memory(engine);
         engine.commit(&mut out);
-        created
+        engine.versioned(created)
     };
     out.flush(state);
     Ok(created)
@@ -2534,6 +2559,7 @@ fn prune_memory(engine: &mut Engine) {
         .map(|(_, id)| id)
         .collect();
     engine.rules.retain(|rt| !drop.contains(&rt.rule.rule_id));
+    engine.rule_revisions.retain(|id, _| !drop.contains(id));
 }
 
 /// `automation.list`.
@@ -2546,13 +2572,18 @@ pub fn list(state: &Arc<DaemonState>) -> Result<AutomationListResult, RpcError> 
     let engine = guard
         .as_ref()
         .ok_or_else(|| unavailable("rules have not been loaded"))?;
-    let mut rules: Vec<AutomationRule> = engine
+    let mut rules: Vec<AutomationRuleSnapshot> = engine
         .rules
         .iter()
-        .map(|rt| snapshot_with_context(rt, now, wall, &context))
+        .map(|rt| engine.versioned(snapshot_with_context(rt, now, wall, &context)))
         .collect();
     // 살아 있는 것 먼저, 그다음 만든 순서.
-    rules.sort_by_key(|rule| (rule.status == AutomationStatus::Ended, rule.created_at_ms));
+    rules.sort_by_key(|s| {
+        (
+            s.rule.status == AutomationStatus::Ended,
+            s.rule.created_at_ms,
+        )
+    });
     // 답은 한 프레임(64 KiB)에 들어가야 한다 — 넘치면 데몬이 연결째 끊었다. 기록은 최신부터
     // 남는 자리만큼만 싣는다(저장은 그대로 1,000건).
     // shortcut: 규칙만으로 자리를 넘기면 기록 없이 보내고 ipc가 이 호출만 실패시킨다 — 규칙이 커지면 쪽 나눔으로.
@@ -2590,11 +2621,26 @@ fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
 }
 
+// 구 클라이언트의 버전 생략은 편집 전("0") 또는 일반 규칙에만 허용한다.
+fn check_fire_revision(current: Option<&str>, expected: Option<&str>) -> Result<(), RpcError> {
+    if expected == current || (expected.is_none() && current == Some("0")) {
+        return Ok(());
+    }
+    Err(
+        RpcError::new(ErrorCode::RevisionConflict, "automation rule changed").with_details(
+            serde_json::json!({
+                "reason_code": "automation_rule_changed",
+                "current_revision": current,
+            }),
+        ),
+    )
+}
+
 /// `automation.update`.
 pub fn update(
     state: &Arc<DaemonState>,
     params: AutomationUpdateParams,
-) -> Result<AutomationRule, RpcError> {
+) -> Result<AutomationRuleSnapshot, RpcError> {
     ensure_loaded(state)?;
     let fire_now = params.action == Some(AutomationAction::FireNow);
     let regenerate = params.action == Some(AutomationAction::Regenerate);
@@ -2638,6 +2684,16 @@ pub fn update(
                 "automation_rule_missing",
             ));
         };
+        // 같은 엔진 잠금 안에서 대상을 동기화하거나 실행을 예약하기 전에 비교한다.
+        if fire_now {
+            check_fire_revision(
+                engine
+                    .rule_revisions
+                    .get(&params.rule_id)
+                    .map(String::as_str),
+                params.expected_rule_revision.as_deref(),
+            )?;
+        }
         let was_ended = rt.rule.status == AutomationStatus::Ended;
         let reviving =
             was_ended && (params.spec.is_some() || params.action == Some(AutomationAction::Resume));
@@ -2648,6 +2704,11 @@ pub fn update(
             check_end_time(&rt.rule.spec, wall)?;
         }
         if let Some(spec) = params.spec {
+            if spec.writer.is_some() || engine.rule_revisions.contains_key(&params.rule_id) {
+                engine
+                    .rule_revisions
+                    .insert(params.rule_id.clone(), uuid::Uuid::new_v4().to_string());
+            }
             rt.edit_spec(spec, now);
         }
         match params.action {
@@ -2683,7 +2744,7 @@ pub fn update(
         }
         let updated = snapshot_with_context(rt, now, wall, &context);
         engine.commit(&mut out);
-        updated
+        engine.versioned(updated)
     };
     out.flush(state);
     Ok(updated)
@@ -2943,6 +3004,7 @@ pub fn delete(state: &Arc<DaemonState>, rule_id: &AutomationId) -> Result<bool, 
             .iter()
             .position(|rt| &rt.rule.rule_id == rule_id);
         let removed = index.map(|i| engine.rules.remove(i));
+        engine.rule_revisions.remove(rule_id);
         if let Some(rt) = &removed {
             out.event(&rt.rule, AutomationChange::Deleted, None, None, None);
         }
@@ -2956,6 +3018,22 @@ pub fn delete(state: &Arc<DaemonState>, rule_id: &AutomationId) -> Result<bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fire_revision_does_not_fall_back_to_the_current_edit() {
+        assert!(check_fire_revision(None, None).is_ok());
+        assert!(check_fire_revision(Some("0"), None).is_ok());
+        assert!(check_fire_revision(Some("new"), Some("new")).is_ok());
+        for stale in [None, Some("0"), Some("old")] {
+            let error = check_fire_revision(Some("new"), stale).unwrap_err();
+            assert_eq!(error.code, ErrorCode::RevisionConflict);
+            assert!(!error.retryable);
+            assert_eq!(
+                error.details.unwrap()["reason_code"],
+                "automation_rule_changed"
+            );
+        }
+    }
 
     #[test]
     fn list_history_fits_one_frame_newest_first() {

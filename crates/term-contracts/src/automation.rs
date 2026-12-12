@@ -253,18 +253,29 @@ pub struct AutomationCreateParams {
     pub spec: AutomationSpec,
 }
 
+/// 규칙과 같은 잠금에서 읽은 설정 버전. 데몬을 다시 시작하면 새 버전을 발급한다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationRuleSnapshot {
+    #[serde(flatten)]
+    pub rule: AutomationRule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rule_revision: Option<String>,
+}
+
 /// `automation.create`·`automation.update` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AutomationRuleResult {
-    pub rule: AutomationRule,
+    pub rule: AutomationRuleSnapshot,
 }
 
 /// `automation.list` result: 규칙 전부(살아 있는 것 먼저) + 최근 변화 기록.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AutomationListResult {
-    pub rules: Vec<AutomationRule>,
+    pub rules: Vec<AutomationRuleSnapshot>,
     /// 최근 변화(최신 먼저, 상한 [`limits::HISTORY_RETAINED`]). 로컬 저장소에 보관한다.
     pub history: Vec<AutomationChangedPayload>,
 }
@@ -295,6 +306,9 @@ pub enum AutomationAction {
 #[ts(export)]
 pub struct AutomationUpdateParams {
     pub rule_id: AutomationId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected_rule_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<AutomationAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

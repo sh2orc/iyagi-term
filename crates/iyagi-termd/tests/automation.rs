@@ -987,6 +987,114 @@ fn ending_a_session_while_ai_is_replying_discards_the_pending_draft() {
 }
 
 #[test]
+fn fire_now_cannot_reuse_a_revision_after_daemon_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Some(common::relaxed_admission(json!({})));
+    let ai = fake_ai(&[]);
+    let rule = {
+        let mut first = DaemonProc::spawn_on(dir.path().into(), "fire-before", config.clone());
+        let (mut editor, _) = Client::control(&first.endpoint, &first.token);
+        editor
+            .request(
+                "automation.ai.set",
+                json!({ "base_url": ai.base_url, "model": "fake" }),
+            )
+            .unwrap();
+        let created = create(
+            &mut editor,
+            json!({
+                "target": { "kind": "all" },
+                "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+                "text": "", "writer": { "goal": "Review" }, "submit": true
+            }),
+        )
+        .unwrap();
+        first.kill();
+        created
+    };
+    let second = DaemonProc::spawn_on(dir.path().into(), "fire-after", config);
+    let (mut runner, _) = Client::control(&second.endpoint, &second.token);
+    let list = runner.request("automation.list", json!({})).unwrap();
+    let restored = &list["rules"][0];
+    assert_eq!(restored["rule_id"], rule["rule_id"]);
+    assert_ne!(restored["rule_revision"], rule["rule_revision"]);
+    let error = runner.request("automation.update", json!({
+        "rule_id": rule["rule_id"], "action": "fire_now", "expected_rule_revision": rule["rule_revision"]
+    })).unwrap_err();
+    assert_eq!(error["code"], "REVISION_CONFLICT");
+}
+
+#[test]
+fn fire_now_rejects_pre_edit_tokens_even_after_returning_to_the_same_goal() {
+    let ai = fake_ai(&["current-instruction"]);
+    let daemon = spawn("automation-fire-revision");
+    let (mut editor, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let (mut runner, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let session = live_echo_shell(&mut editor);
+    editor
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "fake" }),
+        )
+        .unwrap();
+    let original = create(
+        &mut editor,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [session] },
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "text": "", "writer": { "goal": "Review" }, "submit": true
+        }),
+    )
+    .unwrap();
+    let id = &original["rule_id"];
+    let mut spec = original["spec"].clone();
+    let mut revisions = vec![original["rule_revision"].clone()];
+    for goal in ["Other", "Review"] {
+        spec["writer"]["goal"] = json!(goal);
+        let saved = editor
+            .request("automation.update", json!({ "rule_id": id, "spec": spec }))
+            .unwrap();
+        revisions.push(saved["rule"]["rule_revision"].clone());
+    }
+    let current = revisions.pop().unwrap();
+    assert!(current.is_string());
+    let before = runner.request("automation.list", json!({})).unwrap();
+    assert_eq!(before["rules"][0]["rule_revision"], current);
+    let mut send = json!({ "rule_id": id, "action": "fire_now" });
+    for old in [None, Some(&revisions[0]), Some(&revisions[1])] {
+        if let Some(old) = old {
+            send["expected_rule_revision"] = old.clone();
+        }
+        let error = runner
+            .request("automation.update", send.clone())
+            .unwrap_err();
+        assert_eq!(error["code"], "REVISION_CONFLICT");
+        assert_eq!(error["retryable"], false);
+        assert_eq!(error["details"]["reason_code"], "automation_rule_changed");
+        assert_eq!(error["details"]["current_revision"], current);
+    }
+    let after = runner.request("automation.list", json!({})).unwrap();
+    assert_eq!(before["history"], after["history"]);
+    assert_eq!(after["rules"][0]["targets"][0]["fires"], 0);
+    assert!(ai.requests.lock().unwrap().is_empty());
+
+    for action in ["pause", "resume"] {
+        let reply = editor
+            .request(
+                "automation.update",
+                json!({ "rule_id": id, "action": action }),
+            )
+            .unwrap();
+        assert_eq!(reply["rule"]["rule_revision"], current);
+    }
+    send["expected_rule_revision"] = current;
+    runner.request("automation.update", send).unwrap();
+    let fired = wait_fired(&mut runner, &["failed", "held"]);
+    assert_eq!(fired["text"], "current-instruction");
+    assert_eq!(ai.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn pause_then_resume_discards_a_pending_ai_instruction_before_sending_again() {
     let (started, request) = std::sync::mpsc::channel();
     let (release, response) = std::sync::mpsc::channel();

@@ -9,7 +9,7 @@ import type { SessionId } from "./SessionId";
  * 바꾼 뒤 동작을 적용한다). 정의를 바꾸면 대상별 진행 상황은 새로 시작한다 —
  * 멈춘 규칙은 멈춘 채로 남고, 끝난 규칙은 다시 돈다.
  */
-export type AutomationUpdateParams = { rule_id: AutomationId, action?: AutomationAction | null, spec?: AutomationSpec | null, 
+export type AutomationUpdateParams = { rule_id: AutomationId, expected_rule_revision?: string, action?: AutomationAction | null, spec?: AutomationSpec | null, 
 /**
  * `regenerate` 또는 `retry_target`의 대상 터미널.
  */

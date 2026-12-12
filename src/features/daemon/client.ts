@@ -35,7 +35,7 @@ import type { AutomationCreateParams } from "../../generated/AutomationCreatePar
 import type { AutomationDeleteParams } from "../../generated/AutomationDeleteParams";
 import type { AutomationDeleteResult } from "../../generated/AutomationDeleteResult";
 import type { AutomationListResult } from "../../generated/AutomationListResult";
-import type { AutomationRule } from "../../generated/AutomationRule";
+import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
 import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
 import type { ArtifactBeginParams } from "../../generated/ArtifactBeginParams";
 import type { ArtifactBeginResult } from "../../generated/ArtifactBeginResult";
@@ -130,10 +130,7 @@ import type { SummaryListParams } from "../../generated/SummaryListParams";
 import type { SummaryListResult } from "../../generated/SummaryListResult";
 import type { SummaryDraftSendParams } from "../../generated/SummaryDraftSendParams";
 
-// 설정 버전을 제공하는 데몬에서만 즉시 실행에 사용한다. 진행 시각과 별개다.
-export type AutomationRuleSnapshot = AutomationRule & { rule_revision?: string };
-export type AutomationRuleList = Omit<AutomationListResult, "rules"> & { rules: AutomationRuleSnapshot[] };
-export type AutomationRuleUpdate = AutomationUpdateParams & { expected_rule_revision?: string };
+export type { AutomationRuleSnapshot, AutomationListResult as AutomationRuleList, AutomationUpdateParams as AutomationRuleUpdate };
 
 /**
  * Structured error details (01-contracts §7). Every field is optional:
@@ -595,9 +592,9 @@ export interface DaemonClient {
    */
   automationCreate(params: AutomationCreateParams): Promise<AutomationRuleSnapshot>;
   /** 규칙 전부(대상별 진행 상황 포함) + 최근 변화(`automation.list`). */
-  automationList(): Promise<AutomationRuleList>;
+  automationList(): Promise<AutomationListResult>;
   /** 멈춤·재개 또는 정의 교체(`automation.update`). */
-  automationUpdate(params: AutomationRuleUpdate): Promise<AutomationRuleSnapshot>;
+  automationUpdate(params: AutomationUpdateParams): Promise<AutomationRuleSnapshot>;
   /** 규칙 삭제(`automation.delete`). 없던 규칙이면 deleted: false. */
   automationDelete(params: AutomationDeleteParams): Promise<AutomationDeleteResult>;
   /**

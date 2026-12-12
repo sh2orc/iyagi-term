@@ -22,6 +22,8 @@ pub enum ErrorCode {
     SessionLimit,
     #[serde(rename = "REQUEST_CONFLICT")]
     RequestConflict,
+    #[serde(rename = "REVISION_CONFLICT")]
+    RevisionConflict,
     #[serde(rename = "RESOURCE_UNSCHEDULABLE")]
     ResourceUnschedulable,
     #[serde(rename = "SPAWN_FAILED")]

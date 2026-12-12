@@ -352,7 +352,7 @@ function readyAi(result: AutomationAiConfigResult): AiConnectionState {
   return { status: "ready", config: result.config ?? null, supportsContinuous: result.supports_continuous === true };
 }
 
-// 화면을 떠나도 이미 보낸 fire_now는 취소되지 않는다. 응답 대기 중인 규칙 ID만 같은 연결에서 공유한다.
+// 화면을 떠나도 실행 요청은 취소되지 않는다. 같은 연결·규칙의 즉시 실행과 대상 재시도는 함께 잠근다.
 const pendingFires = new WeakMap<AutomationPageClient, StoreApi<readonly string[]>>();
 function firesFor(client: AutomationPageClient | null) {
   const existing = client && pendingFires.get(client);
@@ -912,21 +912,25 @@ export function AutomationPage({ client, handoffController }: {
       if (action === "fire_now") flashToast(t("automation.toast.fireNow"));
     }, ruleRequestErrorText), [run, t]);
 
+  const runExecution = useCallback(async (ruleId: string, execute: () => Promise<void>) => {
+    if (fires.getState().includes(ruleId)) return;
+    fires.setState(ids => [...ids, ruleId], true);
+    try {
+      await execute();
+    } finally {
+      fires.setState(ids => ids.filter(id => id !== ruleId), true);
+    }
+  }, [fires]);
+
   const runRuleAction = useCallback(async (ruleId: string, action: AutomationAction) => {
     if (action !== "fire_now") return dispatchRuleAction(ruleId, action);
-    if (fires.getState().includes(ruleId)) return;
     const { draft, rules } = useAutomationStore.getState();
     if (draft?.editingRuleId === ruleId) {
       const saved = rules.find(rule => rule.rule_id === ruleId);
       if (!saved || hasUnsavedScope(saved, draft)) return;
     }
-    fires.setState(ids => [...ids, ruleId], true);
-    try {
-      await dispatchRuleAction(ruleId, action);
-    } finally {
-      fires.setState(ids => ids.filter(id => id !== ruleId), true);
-    }
-  }, [dispatchRuleAction, fires]);
+    return runExecution(ruleId, () => dispatchRuleAction(ruleId, action));
+  }, [dispatchRuleAction, runExecution]);
 
   const regenerateDraft = useCallback((ruleId: string, sessionId: string) => {
     void run(ruleErrorKey(ruleId), async (c) => {
@@ -935,13 +939,13 @@ export function AutomationPage({ client, handoffController }: {
     }, ruleRequestErrorText);
   }, [run, t]);
 
-  const retryAiTarget = useCallback((ruleId: string, sessionId: string) => {
-    void run(ruleErrorKey(ruleId), async (c) => {
+  const retryAiTarget = useCallback((ruleId: string, sessionId: string) => runExecution(ruleId, () => {
+    return run(ruleErrorKey(ruleId), async (c) => {
       forgetFailureNotices(ruleId, sessionId);
       await c.automationUpdate({ rule_id: ruleId, action: "retry_target", session_id: sessionId });
       flashToast(t("automation.target.retryRequested"));
     }, ruleRequestErrorText);
-  }, [run, t]);
+  }), [run, runExecution, t]);
 
   const onDelete = useCallback(
     (rule: AutomationRule) => {
@@ -1118,11 +1122,12 @@ export function AutomationPage({ client, handoffController }: {
       ruleName={rulesById.has(entry.rule_id) ? historyRules.get(entry.rule_id) : undefined}
       live={entry.session_id != null && liveSessionIds.has(entry.session_id)}
       onEditRule={busy || pendingKeys.has(ruleErrorKey(entry.rule_id)) ? undefined : editHistoryRule}
-      onRetry={client && !busy && !pendingKeys.has(PAUSE_ALL_KEY) && !pendingKeys.has(ruleErrorKey(entry.rule_id))
+      onRetry={client && !busy && !firingIds.includes(entry.rule_id)
+        && !pendingKeys.has(PAUSE_ALL_KEY) && !pendingKeys.has(ruleErrorKey(entry.rule_id))
         ? retryAiTarget : undefined}
       labelFor={labelFor}
     />
-  )), [shownHistory, rulesById, historyRules, liveSessionIds, busy, pendingKeys, editHistoryRule, retryAiTarget, labelFor]);
+  )), [shownHistory, rulesById, historyRules, liveSessionIds, busy, pendingKeys, firingIds, editHistoryRule, retryAiTarget, labelFor]);
   const oncePending = useMemo(
     () =>
       scheduleItems
@@ -1792,6 +1797,7 @@ export function AutomationPage({ client, handoffController }: {
                           || rule.spec.target.session_ids.some((id) => live.some((l) => l.sessionId === id)))))
                   }
                   scopeChanged={rule.rule_id === changedScopeId}
+                  executionPending={firingIds.includes(rule.rule_id)}
                   canFireNow={rule.rule_id !== changedScopeId && !firingIds.includes(rule.rule_id)
                     && rule.targets.some(canFireTargetNow)}
                   busy={busy || pendingKeys.has(PAUSE_ALL_KEY) || pendingKeys.has(ruleErrorKey(rule.rule_id))}
@@ -2644,6 +2650,7 @@ function RuleCard(props: {
   confirmingDelete: boolean;
   canResume: boolean;
   scopeChanged: boolean;
+  executionPending: boolean;
   canFireNow: boolean;
   /** 요청이 진행 중이다 — 멈춤·다시·지금 보내기·삭제는 다시 눌리지 않는다. */
   busy: boolean;
@@ -2724,7 +2731,7 @@ function RuleCard(props: {
           label={props.labelFor(state.session_id)}
           ruleId={rule.rule_id}
           // 검토·복구·초안 동작은 멈춘 대상에만 있다. 나머지는 재시도 버튼이 있을 때만 잠근다.
-          busy={props.busy && (state.phase === "paused" || canRetryAiTarget(state))}
+          busy={(props.busy && state.phase === "paused") || ((props.busy || props.executionPending) && canRetryAiTarget(state))}
           onRegenerate={spec.writer && rule.status === "active" ? props.onRegenerate : undefined}
           aiWriter={!!spec.writer}
           onRetryAiTarget={spec.writer && rule.status === "active" ? props.onRetryAiTarget : undefined}

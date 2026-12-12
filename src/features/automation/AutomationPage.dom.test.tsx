@@ -1021,6 +1021,45 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });
 
+  it.each(["fire_now", "retry_target"])("%s 응답 전에 다시 열어도 같은 규칙의 실행·재시도만 차단한다", async action => {
+    const failed = rule({
+      spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
+      targets: [{ session_id: "sess-a", phase: "watching", reason_code: "ai-error", fires: 0 }],
+    });
+    const event = {
+      rule_id: failed.rule_id, session_id: "sess-a", event_id: "new", change: "failed" as const,
+      reason_code: "ai-error", text: "이전 입력", at_ms: 1000,
+    };
+    const client = fakeClient({ rules: [failed, { ...failed, rule_id: "r-2" }], history: [event] });
+    let fail!: () => void;
+    client.automationUpdate.mockImplementationOnce(() => new Promise((_, reject) => {
+      fail = () => reject(new Error("offline"));
+    }));
+    let el = await render(client);
+    const card = (index = 0) => el.querySelectorAll<HTMLElement>(".automation-rule")[index];
+    const send = () => buttonByText(card(), t("automation.list.fireNow"))!;
+    const retry = (index = 0) => buttonByText(card(index), t("automation.target.retry"))!;
+    await click(action === "fire_now" ? send() : retry());
+    leave();
+    el = await render(client);
+    await openHistory(el);
+    await click(el.querySelector(".automation-history-text summary"));
+    const replay = buttonByText(el, t("automation.history.retry"))!;
+    expect(replay.disabled).toBe(true);
+    expect(send().disabled).toBe(true);
+    expect(retry().disabled).toBe(true);
+    expect(retry(1).disabled).toBe(false);
+    expect(buttonByText(card(), t("automation.list.pause"))!.disabled).toBe(false);
+    await click(retry());
+    await click(send());
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    await act(async () => fail());
+    await flush();
+    expect(replay.disabled).toBe(false);
+    expect(send().disabled).toBe(false);
+    expect(retry().disabled).toBe(false);
+  });
+
   it("지금 보내기: 화면을 다시 열어도 같은 연결의 같은 규칙만 잠그고 실패하면 재시도할 수 있다", async () => {
     const ai = rule({
       spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },

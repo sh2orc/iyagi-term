@@ -103,3 +103,48 @@ for (const [size, room] of [[640, 170], [1280, 500]] as const) {
     expect(await width(page, "nav.tab-bar")).toBeGreaterThan(room);
   });
 }
+
+test("기본 셸의 이름이 길면 모자란 만큼만 말줄임으로 줄어든다 — 도구는 창 안에, 탭은 제자리에 남는다", async ({ page }) => {
+  // 사용자가 지은 이름에는 길이 제한이 없다. 640px 창에서 이 이름이면 ▾와 설정 단추가 창 밖으로 나가고 탭 막대가 0px이 됐다 —
+  // Tab으로 그 단추에 가면 앱 화면 전체가 옆으로 밀려 돌아오지 않았다.
+  const label = "Production bastion (Tokyo) with kube context and audit log";
+  const sizes = [640, 781, 901, 1000];
+  const start = page.locator(shellButton);
+  const cut = () => start.evaluate((el) => el.scrollWidth > el.clientWidth);
+  const others = async () => [await width(page, ".new-mission-button"), await width(page, ".top-actions .host-select-control")];
+
+  await open(page, 640, "en");
+  for (let i = 0; i < 3; i += 1) await page.getByTestId("new-tab-button").click();
+  await expect(page.getByRole("tab")).toHaveCount(4);
+  const natural: number[][] = [];
+  for (const size of sizes) {
+    await page.setViewportSize({ width: size, height: 600 });
+    // 탭이 많아 막대가 넘쳐도 짧은 이름은 줄지 않는다 — 탭이 막대 안에서 말린다.
+    expect(await cut(), `zsh ${size}px`).toBe(false);
+    natural.push(await others());
+  }
+
+  await page.evaluate(async (label) => {
+    const load = (path: string) => import(path);
+    const { customProfile } = await load("/src/features/terminal/shellProfiles.ts");
+    const { useShellProfileStore } = await load("/src/stores/shellProfileStore.ts");
+    useShellProfileStore.getState().addCustom(customProfile(label, "/bin/zsh", []));
+    useShellProfileStore.getState().setDefault(`custom:${label}`);
+  }, label);
+  // 줄인 글자는 화면에서만 줄고, 이름(낭독)과 툴팁에는 전체가 남는다.
+  await expect(start).toHaveAccessibleName(`New terminal (${label})`);
+  await expect(start).toHaveAttribute("title", `New terminal (${label})`);
+  for (const [i, size] of sizes.entries()) {
+    await page.setViewportSize({ width: size, height: 600 });
+    expect(await outsideTopBar(page), `${size}px`).toEqual([]);
+    expect(await width(page, "nav.tab-bar"), `${size}px`).toBeGreaterThanOrEqual(110);
+    expect(await cut(), `${size}px`).toBe(true);
+    // 줄어드는 것은 셸 이름뿐이다 — 다른 글자 단추와 호스트 칸은 그대로다.
+    for (const [j, value] of (await others()).entries()) expect(value, `${size}px`).toBeCloseTo(natural[i][j], 0);
+  }
+  await expect(start).toHaveCSS("text-overflow", "ellipsis");
+
+  // 자리가 있는 창에서는 이름이 다 보인다.
+  await page.setViewportSize({ width: 1440, height: 600 });
+  expect(await cut()).toBe(false);
+});

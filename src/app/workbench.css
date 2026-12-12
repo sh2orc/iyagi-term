@@ -142,8 +142,8 @@ input[type="checkbox"]:focus-visible {
   display: flex;
   align-items: center;
   gap: 2px;
-  flex: 1 1 auto;
-  min-width: 0;
+  flex: 1 1 0;
+  min-width: 110px;
   overflow-x: auto;
 }
 
@@ -504,7 +504,8 @@ input[type="checkbox"]:focus-visible {
   position: relative; /* 알림 패널(.notif-panel)이 자리를 잡는 기준 */
   display: flex;
   gap: 8px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 /* 좁은 창에서는 글자 단추를 줄여(+ 새 AI 작업 → + AI, + 새 터미널 · zsh → + zsh) 탭 자리를 남긴다 — 640px
@@ -1801,6 +1802,21 @@ input[type="checkbox"]:focus-visible {
 .shell-picker {
   position: relative;
   display: inline-flex;
+  min-width: 0;
+}
+
+/* 셸 이름은 사용자가 짓거나 "WSL — <배포판>"이라 길이가 정해져 있지 않다. 길면 도구가 창보다 넓어져 설정 단추가 창 밖으로 나가고
+   탭 막대가 0px이 됐다 — 탭 막대는 짧은 탭 하나와 +의 폭(110px)을 지키고, 모자란 만큼 이 단추의 글자만 말줄임으로 줄어든다.
+   이름 전체는 툴팁과 ▾ 메뉴에 있다. */
+.shell-picker > button:not(.shell-picker-toggle) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.new-mission-button,
+.shell-picker > .host-select-control {
+  flex: none;
 }
 
 .shell-resource-settings { position: relative; align-self: center; font-size: 12px; }

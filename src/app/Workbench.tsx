@@ -650,27 +650,57 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         ? bar.querySelector<HTMLElement>(`[data-tab-id="${CSS.escape(activeTabId)}"]`)
         : null;
     if (!bar || !tab) return;
-    const reveal = () => {
+    // 탭 목록이 그대로여도 폭은 바뀐다: 자원 수치·배지가 붙은 탭은 넓어지며 오른쪽의 활성 탭을 밀어내고, 막대는
+    // 창 크기·호스트 칸·알림 종에 따라 좁아진다. 그때마다 다시 맞추되, 사용자가 다른 탭을 보려고 밀어 둔 막대는
+    // 그대로 둔다 — 활성 탭이 다 보이거나 (아래의 부드러운 스크롤처럼) 그쪽으로 가는 동안만 따라간다.
+    let following = true;
+    let last = bar.scrollLeft;
+    let revealTarget = (): number | null => null;
+    const scrollTo = (left: number) => bar.scrollTo({ left, behavior: "smooth" });
+
+    // 탭을 고르고 첫 몇 프레임 안에 멀어지는 것은 사용자가 민 것이 아니라 앞 탭으로 가던 스크롤의 나머지다 —
+    // 브라우저는 멈추라고 한 뒤에도 한두 프레임 더 간다. 시간이 아니라 프레임으로 세야 화면이 멈췄다 풀려도 맞다.
+    let settling = 5;
+    const settle = () => {
+      settling -= 1;
+      if (settling > 0) requestAnimationFrame(settle);
+    };
+    requestAnimationFrame(settle);
+
+    const onScroll = () => {
+      // 같은 프레임에 탭이 넓어졌어도 넓어지기 전의 배치로 판단한다(새 배치는 바로 뒤에 observer가 잰다).
+      const left = revealTarget();
+      const moved = bar.scrollLeft - last;
+      last = bar.scrollLeft;
+      if (left === null) following = true;
+      else if (moved * (left - last) < 0) {
+        if (settling > 0) scrollTo(left);
+        else following = false;
+      }
+    };
+    // 지켜보기 시작할 때 한 번, 그 뒤로는 폭이 바뀔 때마다 불린다.
+    const observer = browserResizeObserverFactory(() => {
       // offsetLeft의 기준은 offsetParent다 — .tab-bar가 정적 배치라 기준이
       // body가 되어 top-bar의 패딩만큼 어긋난다. rect 차이 + scrollLeft로
       // 막대 콘텐츠 좌표를 직접 잰다(스무스 스크롤 도중에도 불변인 값).
       const tabRect = tab.getBoundingClientRect();
-      const barRect = bar.getBoundingClientRect();
+      const offsetLeft = tabRect.left - bar.getBoundingClientRect().left + bar.scrollLeft;
       // 막대 오른쪽에 붙은 +(sticky)가 가리는 폭은 보이는 자리에서 뺀다 — 활성 탭이 그 밑에 숨지 않게.
-      const addWidth = bar.querySelector(".tab-add")?.getBoundingClientRect().width ?? 0;
-      const target = revealTabScroll(
-        { scrollLeft: bar.scrollLeft, clientWidth: bar.clientWidth - addWidth },
-        { offsetLeft: tabRect.left - barRect.left + bar.scrollLeft, offsetWidth: tabRect.width },
-      );
-      if (target !== null) {
-        bar.scrollTo({ left: target, behavior: "smooth" });
-      }
+      const clientWidth = bar.clientWidth - (bar.querySelector(".tab-add")?.getBoundingClientRect().width ?? 0);
+      revealTarget = () =>
+        revealTabScroll({ scrollLeft: bar.scrollLeft, clientWidth }, { offsetLeft, offsetWidth: tabRect.width });
+      const left = revealTarget();
+      if (left === null) following = true;
+      else if (following) scrollTo(left);
+    });
+    bar.addEventListener("scroll", onScroll);
+    for (const element of [bar, ...bar.querySelectorAll("[data-tab-id]")]) observer.observe(element);
+    return () => {
+      observer.disconnect();
+      bar.removeEventListener("scroll", onScroll);
+      // 이 탭으로 가던 부드러운 스크롤이 남아 다음 탭을 밀어내지 않게 멈춘다.
+      bar.scrollTo({ left: bar.scrollLeft });
     };
-    reveal();
-    // 막대 폭은 창 크기와 상단 호스트 칸의 값으로도 바뀐다 — 좁아진 막대에 활성 탭이 가려진 채 남지 않게 다시 맞춘다.
-    const observer = browserResizeObserverFactory(reveal);
-    observer.observe(bar);
-    return () => observer.disconnect();
   }, [activeTabId, tabs, pageOpen]);
 
   // 활성 탭이 바뀌면 들어오는 탭에 슬라이드+페이드를 건다. 방향은 인덱스

@@ -67,3 +67,140 @@ test("막대가 좁아져도 활성 탭은 가려지지 않는다", async ({ pag
   await expect.poll(barWidth).toBeLessThan(200);
   await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
 });
+
+test("마지막 탭으로 말리는 도중에 이미 보이는 탭을 고르면 막대는 그 자리에 멈춘다", async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 600 });
+  await prepare(page);
+  const tabs = page.getByRole("tab");
+  for (let count = 2; count <= 6; count += 1) {
+    await page.getByTestId("new-tab-button").click();
+    await expect(tabs).toHaveCount(count);
+  }
+  const scrollLeft = () => page.locator("nav.tab-bar").evaluate((el) => el.scrollLeft);
+
+  // 브라우저는 멈추라고 한 뒤에도 조금 더 갈 때가 있다. 때를 맞출 수 없어 마지막 경우에서 extra만큼 흉내 낸다.
+  for (const { index, frames, extra } of [
+    { index: 0, frames: 1, extra: 0 },
+    { index: 1, frames: 3, extra: 0 },
+    { index: 0, frames: 1, extra: 160 },
+  ]) {
+    await tabs.first().click();
+    await expect.poll(scrollLeft).toBe(0);
+    const stoppedAt = await page.evaluate(async ({ index, frames, extra }) => {
+      const frame = () => new Promise(requestAnimationFrame);
+      const bar = document.querySelector("nav.tab-bar")!;
+      const all = document.querySelectorAll<HTMLElement>('[role="tab"]');
+      all[all.length - 1].click();
+      for (let count = 0; count < frames; count += 1) await frame();
+      all[index].click();
+      const left = bar.scrollLeft;
+      await frame();
+      await frame();
+      bar.scrollLeft += extra;
+      return left;
+    }, { index, frames, extra });
+    await page.waitForTimeout(600); // 앞의 스크롤이 남아 있으면 이 안에 더 말린다.
+    const when = `${index + 1}번째 탭, ${frames}프레임 뒤, ${extra}px 더`;
+    expect(await activeCloseIsReachable(page), when).toBe(true);
+    expect(await scrollLeft(), when).toBeLessThan(stoppedAt + 60);
+  }
+});
+
+// 여기부터는 탭 목록이 그대로인데 탭 폭만 바뀌는 경우다. 자원 수치는 세션이 뜬 뒤에, 배지는 아무 때나 붙는다.
+
+test("끝의 빈 탭에서 터미널을 열어 탭이 넓어져도 활성 탭이 + 밑에 숨지 않는다", async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 600 });
+  await prepare(page);
+  const tabs = page.getByRole("tab");
+  for (let count = 2; count <= 5; count += 1) {
+    await page.getByTestId("new-tab-button").click();
+    await expect(tabs).toHaveCount(count);
+  }
+  await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
+
+  await page.getByRole("button", { name: "새 터미널", exact: true }).click();
+  await expect(tabs.last().locator(".tab-usage")).toBeVisible();
+  await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
+});
+
+/** 앞의 세 탭에는 터미널이 있고 맨 끝의 빈 탭이 활성인, 넘친 막대. */
+async function openOverflowingTabs(page: Page): Promise<void> {
+  await page.setViewportSize({ width: 640, height: 600 });
+  await prepare(page);
+  const add = page.getByTestId("new-tab-button");
+  for (let count = 2; count <= 3; count += 1) {
+    await add.click();
+    await page.getByRole("button", { name: "새 터미널", exact: true }).click();
+    await expect(page.locator(".tab-usage")).toHaveCount(count);
+  }
+  await add.click();
+  await expect(page.getByRole("tab")).toHaveCount(4);
+  await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
+}
+
+/**
+ * 이 탭들에 차례로 "확인 필요" 배지를 붙여 넓힌다. 둘째 배지부터는 앞 배지 때문에 막대가 부드럽게 말리기
+ * 시작한 순간에 붙는다.
+ */
+const widenTabs = (page: Page, ...indexes: number[]) => page.evaluate(async (indexes) => {
+  const load = (path: string) => import(path);
+  const [{ useWorkbenchStore }, { listLeaves }, { useNotificationStore }] = await Promise.all(
+    ["/src/store/workbenchStore.ts", "/src/features/terminal/splitTree.ts", "/src/features/notifications/notificationStore.ts"].map(load));
+  const { tabs, panes } = useWorkbenchStore.getState();
+  const next = () => {
+    const index = indexes.shift();
+    if (index === undefined) return;
+    document.querySelector("nav.tab-bar")!.addEventListener("scroll", next, { once: true });
+    useNotificationStore.getState().push({
+      id: `widen-${index}`, kind: "intervention", title: "계속할까요?", detail: null, at: new Date().toISOString(),
+      sessionId: panes[listLeaves(tabs[index].root)[0].id].sessionId, acknowledged: false, awaitingVisit: true,
+    });
+  };
+  next();
+}, indexes);
+
+test("왼쪽 탭이 넓어져 밀려도 활성 탭은 보인다 — 막대가 말리는 중에 또 넓어져도 같다", async ({ page }) => {
+  await openOverflowingTabs(page);
+  const badges = page.locator(".tab-badge-intervention");
+  // 첫 알림은 상단에 종도 만들어 막대를 좁힌다 — 그다음부터는 탭 폭만 바뀐다.
+  await widenTabs(page, 0);
+  await expect(badges).toHaveCount(1);
+  await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
+
+  await widenTabs(page, 1, 2);
+  await expect(badges, "막대가 따라 말려야 마지막 배지가 붙는다").toHaveCount(3);
+  await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
+});
+
+test("사용자가 다른 탭을 보려고 밀어 둔 막대는 폭이 바뀌어도 그대로다", async ({ page }) => {
+  await openOverflowingTabs(page);
+  const bar = page.locator("nav.tab-bar");
+  const hidden = () => bar.evaluate((el) => el.scrollWidth - el.clientWidth);
+  const scrollAway = async () => {
+    await bar.hover();
+    await page.mouse.wheel(-2000, 0);
+    await expect.poll(() => bar.evaluate((el) => el.scrollLeft)).toBe(0);
+  };
+  await scrollAway();
+  const before = await hidden();
+  await widenTabs(page, 0);
+  await expect.poll(hidden).toBeGreaterThan(before + 60); // 종이 막대를 좁히고 배지가 탭을 넓혔다.
+  await page.waitForTimeout(800); // 되감긴다면 이 안에 움직인다.
+  expect(await bar.evaluate((el) => el.scrollLeft)).toBe(0);
+
+  // 활성 탭이 다시 다 보이면 그때부터 또 따라간다 — 사용자가 되돌아왔을 때(바로 이어서 탭이 넓어져도),
+  await page.mouse.wheel(2000, 0);
+  await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
+  await widenTabs(page, 1);
+  await expect(page.locator(".tab-badge-intervention")).toHaveCount(2);
+  await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
+
+  // 그리고 스크롤 없이 창이 넓어져 다 보이게 됐을 때.
+  await scrollAway();
+  await page.setViewportSize({ width: 1600, height: 600 });
+  await expect.poll(hidden).toBe(0);
+  await page.evaluate(() => new Promise((painted) => requestAnimationFrame(() => requestAnimationFrame(painted))));
+  await page.setViewportSize({ width: 640, height: 600 });
+  await expect.poll(hidden).toBeGreaterThan(before);
+  await expect.poll(() => activeCloseIsReachable(page)).toBe(true);
+});

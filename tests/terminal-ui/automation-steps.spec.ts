@@ -4,7 +4,7 @@ import { prepare } from "../mission-ui/helpers";
 test("단계 편집기의 키보드 이동과 낭독 안내가 같은 단계를 가리킨다", async ({ page, browserName }) => {
   await prepare(page);
   await page.getByRole("button", { name: "자동 입력", exact: true }).click();
-  await page.getByRole("radio", { name: "차례대로 알리기" }).press("Space");
+  await page.getByRole("radio", { name: "차례대로 보내기" }).press("Space");
   const editor = page.locator(".automation-steps");
   const field = (n: number) => editor.getByRole("textbox", { name: `${n}단계`, exact: true });
   const button = (name: string) => editor.getByRole("button", { name, exact: true });

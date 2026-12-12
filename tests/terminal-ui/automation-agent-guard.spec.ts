@@ -11,7 +11,7 @@ import { prepare } from "../mission-ui/helpers";
 
 type SpecWindow = Window & { __specs: Array<{ agents: string[] | null; target: unknown }> };
 
-test("맨 셸에서 연 폼에 AI CLI 터미널·모든 터미널을 고르면 'AI CLI가 돌 때만'으로 만들고, 가리지 않음은 초안으로만 알린다고 요약한다", async ({ page }) => {
+test("맨 셸에서 연 폼에 AI CLI 터미널·모든 터미널을 고르면 'AI CLI가 돌 때만'으로 만들고, 가리지 않음은 어느 프로그램에든 바로 보낸다고 요약한다", async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 800 });
   await prepare(page);
   await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
@@ -61,7 +61,7 @@ test("맨 셸에서 연 폼에 AI CLI 터미널·모든 터미널을 고르면 '
   await page.locator(".automation-advanced > summary").click();
   await expect(page.getByRole("radio", { name: "AI CLI가 돌 때만" })).toBeChecked();
   await page.locator('label:has(input[name="automation-agents"][value="any"])').click();
-  await expect(any).toHaveText(/\(AI CLI가 끝난 뒤의 맨 셸 포함\) 터미널에 직접 치지 않고 보낼 글을 알림\(초안\)으로 보여 줍니다/);
+  await expect(any).toHaveText(/\(AI CLI가 끝난 뒤의 맨 셸 포함\) 터미널에 바로 입력하고 전송합니다/);
   await expect(waits).toHaveCount(0);
   await page.locator(".automation-advanced > summary").click();
   await expect(page.locator(".automation-advanced")).not.toHaveAttribute("open", "");

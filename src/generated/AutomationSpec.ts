@@ -57,7 +57,7 @@ stall_limit?: number | null,
 end_at_ms?: number | null, 
 /**
  * 옛 설정 "직접 입력하면 멈춤". 저장된 규칙을 그대로 읽고 돌려주려고 받아 두기만 한다 — 규칙은
- * 초안만 알리므로 아무 효과가 없다.
+ * 현재 위임 전송과 무관한 저장 호환 필드라 아무 효과가 없다.
  */
 pause_on_user_input: boolean, 
 /**

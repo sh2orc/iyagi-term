@@ -117,7 +117,7 @@ pub struct AutomationSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_at_ms: Option<u64>,
     /// 옛 설정 "직접 입력하면 멈춤". 저장된 규칙을 그대로 읽고 돌려주려고 받아 두기만 한다 — 규칙은
-    /// 초안만 알리므로 아무 효과가 없다.
+    /// 현재 위임 전송과 무관한 저장 호환 필드라 아무 효과가 없다.
     #[serde(default)]
     pub pause_on_user_input: bool,
     /// 옛 설정 "다시 시작까지"(ms). 위와 같다 — 어떤 값이든 받고 쓰지 않는다.

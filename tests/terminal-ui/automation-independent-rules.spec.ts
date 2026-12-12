@@ -46,7 +46,7 @@ test("한 규칙의 응답이 늦어져도 다른 규칙은 멈출 수 있다", 
   });
   await page.getByRole("button", { name: "자동 입력", exact: true }).click();
   const cards = page.locator(".automation-rule");
-  await cards.nth(0).getByRole("button", { name: /^지금 알리기(?: ·|$)/ }).click();
+  await cards.nth(0).getByRole("button", { name: /^지금 보내기(?: ·|$)/ }).click();
   await expect(cards.nth(0).getByRole("button", { name: /^멈춤(?: ·|$)/ })).toBeDisabled();
   const secondPause = cards.nth(1).getByRole("button", { name: /^멈춤(?: ·|$)/ });
   await expect(secondPause).toBeEnabled();

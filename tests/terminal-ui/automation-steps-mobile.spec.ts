@@ -11,7 +11,7 @@ test.describe("터치 화면에서 단계 편집", () => {
       await page.setViewportSize({ width, height: 640 });
       await prepare(page);
       await page.getByRole("button", { name: "자동 입력", exact: true }).tap();
-      await page.getByText("차례대로 알리기", { exact: true }).tap();
+      await page.getByText("차례대로 보내기", { exact: true }).tap();
       const editor = page.locator(".automation-steps");
       const first = editor.getByRole("textbox", { name: "1단계", exact: true });
       await first.fill("첫 지시를 검토하고 다음에 수행할 작업을 정리해 주세요.");

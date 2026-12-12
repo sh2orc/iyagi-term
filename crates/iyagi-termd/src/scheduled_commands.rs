@@ -109,7 +109,7 @@ fn fire_one(state: Arc<DaemonState>, record: ScheduledCommand) {
     // 않고 건너뛰어 알린다(알림에 명령이 실린다) — 그 프로그램이 읽기 전에 끝나면 셸이 실행하고, 그 프로그램이
     // 받아도 셸 명령으로 쓴 글이 아니다.
     //
-    // 한계: 이 판정과 PTY 쓰기를 한 번에 묶을 방법은 없다(automation::draft_job). 글자와 Enter를 쓰기 바로 앞에서
+    // 한계: 이 판정과 PTY 쓰기를 한 번에 묶을 방법은 없다(automation::write_job). 글자와 Enter를 쓰기 바로 앞에서
     // 앞 그룹을 다시 보아(`shell_still_in_front`), 대화형 셸이 그새 앞을 넘긴 프로그램이면 글자를 치지 않거나
     // (`program-running`) Enter를 치지 않는다(글자는 그 프로그램 입력 칸에 남을 수 있어 `left-unsent`로 알린다).
     // 마지막 확인과 쓰기 사이 몇 ms 안에 앞이 바뀌거나, 잡 제어 없는 셸(스크립트)이 그 사이 띄운 자식이 읽으면

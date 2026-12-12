@@ -1,4 +1,4 @@
-//! 대신 입력하기 — 예약 명령의 쓰기 경로(규칙·자동 continue는 치지 않고 알린다).
+//! 대신 입력하기 — 예약 명령과 위임된 자동 입력 규칙의 공용 쓰기 경로.
 //!
 //! 글자와 Enter를 한 덩이로 쓰지 않는다. 붙여넣기를 알아보는 AI CLI(Claude Code·
 //! Codex·Gemini …)는 한 번에 읽은 글자 뒤의 Enter를 붙여넣은 줄바꿈으로 받아
@@ -6,7 +6,7 @@
 //! 틈만 두는 것으로도 모자라다: 앱이 바쁜 동안에는 두 쓰기가 PTY에 함께 쌓였다가 한
 //! 번에 읽힌다. 그래서 글자를 먼저 쓰고, 앱이 그 글자를 받아 다시 그린 뒤(쓴 뒤의
 //! 출력이 잠깐 잠잠해질 때, 길어도 `SUBMIT_MAX_WAIT`) Enter를 따로 쓴다. 기다리는
-//! 사이 사람이 치기 시작하면 Enter를 치지 않는다 — 사람의 글자까지 제출하지 않게.
+//! 사이 사람이 치기 시작하면 예약 명령은 Enter를 치지 않는다. 위임 규칙은 멈추지 않는다.
 //!
 //! 그래도 앱이 그리지 않고 멈춰 있으면(상한이 지나 Enter를 쳤거나, 쓴 뒤의 출력이
 //! 이 글자와 무관했으면) 두 쓰기가 함께 읽힐 수 있다. Codex는 그러면 Enter를 줄바꿈으로
@@ -101,6 +101,7 @@ pub(super) fn type_delegated(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn type_text_inner(
     state: &DaemonState,
     actor: &SessionActorHandle,

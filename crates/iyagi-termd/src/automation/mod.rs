@@ -1672,11 +1672,8 @@ fn hold_target(rule: &AutomationRule, t: &mut TargetRt, reason: &'static str, ou
     }
 }
 
-/// 규칙은 터미널에 치지 않고 보낼 글을 알린다(초안). 판정과 PTY 쓰기를 한 번에 묶을 방법이 없다: PTY에 쓴
-/// 바이트는 입력 큐에 쌓이고 누가 받을지는 쓴 뒤 먼저 `read`하는 프로세스가 정한다 — 쓰기 직전에 AI CLI가
-/// 끝나면 남은 셸이, 셸만 읽던 터미널에서 그새 프로그램이 뜨면 그 프로그램이 받는다(조건부 쓰기·앞 그룹 잠금은
-/// 커널에 없고, Windows ConPTY에는 앞 프로세스도 없다). 정한 뒤 멈추거나 지웠으면, CLI가 끝났거나 입력을
-/// 받지 않으면 초안 없이 그렇다고 알린다.
+/// 위임 규칙의 텍스트를 대상 PTY에 쓰고 `submit`이면 Enter를 전송한다.
+/// 규칙 상태와 대상 CLI는 각 쓰기 전에 다시 확인한다.
 fn write_job(state: &Arc<DaemonState>, job: &FireJob, text: &str) -> Result<(), &'static str> {
     if !still_wanted(job, state.now_ms()) || !agent_still_running(state, job) {
         return Err(DEFERRED);
@@ -1953,7 +1950,7 @@ pub(crate) fn cli_input_block(
 /// AI CLI가 있어야 하는 보냄(초안·회복 알림)이면, 그 CLI가 지금 터미널 입력을 받고 있는가: 그 CLI의
 /// 프로세스 그룹이 터미널의 앞(foreground)이고, 키 단위 입력 모드이며(AI CLI는 모두 그렇다), 아직 아무도
 /// 읽지 않은 입력이 없다. 끝나는 중이거나 멈춘(Ctrl-Z)·뒤로 보낸 CLI에 보낼 글을 알리면 사람이 셸에 친다.
-/// 데몬은 AI CLI에 치지 않으므로 이 검사는 알릴지만 가른다(안전장치가 아니다).
+/// 이 검사는 자동 입력을 쓸 대상이 아직 그 CLI인지 확인한다.
 fn cli_reads_input(actor: &term_pty::actor::SessionActorHandle, cli_pid: Option<u32>) -> bool {
     let Some(pid) = cli_pid else {
         return true;
@@ -2017,7 +2014,7 @@ pub(crate) fn shell_still_in_front(
 
 /// 터미널 입력을 그 터미널의 셸만 받는가 — 예약 명령(셸 명령)을 칠 수 있는가. 다른 프로그램(AI CLI·편집기·
 /// ssh …)이 앞에 있으면 명령이 그 프로그램에 들어가므로 치지 않는다. 알 수 없으면 아니다. 판정 뒤 쓰기 전에
-/// 앞이 바뀌는 것은 [`shell_still_in_front`]가 쓰기마다 다시 보아 줄일 뿐 없애지 못한다([`draft_job`]) — 사람이
+/// 앞이 바뀌는 것은 [`shell_still_in_front`]가 쓰기마다 다시 보아 줄일 뿐 없애지 못한다([`write_job`]) — 사람이
 /// 방금 친 입력은 쓰기 차례(`claim_injection`)가 가린다.
 pub(crate) fn only_the_shell_reads(
     state: &DaemonState,
@@ -3502,12 +3499,8 @@ mod tests {
             assert_eq!(rt.targets[0].fires, 1);
 
             step_rule(&mut rt, &live, &facts, 16_000, &mut out);
-            assert!(
-                out.fires.is_empty(),
-                "a blocked one-shot retry must not run later"
-            );
-            retry_ai_target(&mut rt, &live, &failed, 16_000, &mut out).unwrap();
-            step_rule(&mut rt, &live, &facts, 16_001, &mut out);
+            assert_eq!(out.fires.len(), 1, "an in-flight retry must not repeat");
+            assert!(retry_ai_target(&mut rt, &live, &failed, 16_000, &mut out).is_err());
             assert_eq!(out.fires.len(), 1);
             assert_eq!(out.fires[0].session_id, failed);
             assert_eq!(rt.targets[0].reason, Some(CLI_DRAFT));
@@ -5029,7 +5022,7 @@ mod tests {
             session_ids: vec![id.clone()],
         });
         rt.rule.spec.trigger = AutomationTrigger::AgentDone;
-        let mut facts = HashMap::from([(
+        let facts = HashMap::from([(
             id.clone(),
             WatchFacts {
                 turn_signal_seen: true,
@@ -5655,8 +5648,8 @@ mod tests {
         step_rule(&mut rt, &live, &facts, 0, &mut out);
         step_rule(&mut rt, &live, &facts, 61_000, &mut out);
         assert_eq!(rt.targets[0].reason, Some(CLI_QUOTA));
-        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Watching);
-        assert_eq!(out.fires.len(), 1);
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Held);
+        assert!(out.fires.is_empty());
         let held = out
             .events
             .iter()

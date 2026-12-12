@@ -5,6 +5,44 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.31 — 2026-12-12
+
+Auto Input rules type into the terminal and press Enter again. 0.1.30 only showed a draft for you
+to send; a rule now runs unattended, without asking first.
+
+### Auto input
+
+- **Rules type and submit by themselves.** When a rule's turn comes, its text goes into the chosen
+  terminal, followed by Enter when **Press Enter after typing** is on. This covers repeated text,
+  steps in order and text an AI writes. No draft notice appears and nothing waits for approval.
+- **A rule no longer holds back for what is on the screen.** It also types while you are typing,
+  when a half-typed line is in the input, while the AI CLI is working, and while an approval menu or
+  a password prompt is showing. Enter on an approval menu picks the highlighted choice, and a
+  half-typed line is sent together with the rule's text. Pause the rule for
+  terminals where that matters.
+- **What still stops a rule:** with **Only while an AI CLI runs** it waits while that CLI is not
+  running, and sends nothing to one that is exiting, suspended or in the background. The resource
+  guard, the stop phrase, the run count, the unchanged-turn limit and the end time work as before.
+- **Not closed:** the program in front can still change in the moment between the last check and the
+  write, so a shell can receive text meant for an AI CLI that has just exited.
+- **Draft now** is **Send now** again: it types and submits once without waiting for the trigger.
+- One-time scheduled sends are unchanged: they are shell commands, typed only while the shell takes
+  the input. After a network outage the app still only tells you that the connection is back.
+
+### Upgrading
+
+- **Rules you already have start typing once the new daemon runs.** Pause the ones that should not
+  run unattended before you restart it.
+- **Restart the daemon after updating:** Settings › General offers it while the older one runs. Until
+  then rules keep behaving as that daemon does (0.1.30 drafts), although the app already says they
+  type. Restarting ends open terminals; agent conversations can be resumed from each pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- There are no Windows installers for 0.1.31; Windows stays on 0.1.29.
+
+| Platform | File | SHA-256 |
+|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.31_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.31/IYAGI.Term_0.1.31_aarch64.dmg) | `a63056f6b55d9e4c739ef6383319d0efa201753e8e93992d67581052306c7749` |
+
 ## 0.1.30 — 2026-12-12
 
 Auto Input no longer types into terminals: a rule shows its text as a draft and you send it.

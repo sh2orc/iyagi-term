@@ -27,10 +27,9 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.30](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.30)** (2026-12-12) —
-Auto Input rules show a draft for you to send instead of typing it, terminals on other computers
-open next to local ones, an AI summary panel reports on the terminals you choose, and Claude Code
-can run on a MiniMax M Plan. macOS only; Windows stays on
+**Latest: [0.1.31](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.31)** (2026-12-12) —
+Auto Input rules type into the terminal and press Enter by themselves again, without a draft or an
+approval step; pause rules that should not run unattended before you update. macOS only; Windows stays on
 [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29).
 What changed in every version: [RELEASE.md](RELEASE.md).
 
@@ -45,18 +44,18 @@ What changed in every version: [RELEASE.md](RELEASE.md).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.30_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.30/IYAGI.Term_0.1.30_aarch64.dmg) | 27 MB | `58c41bd940321073854331dadd4f8c3ec17793fa62f4a1c05d7c2fdf2383e948` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.31_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.31/IYAGI.Term_0.1.31_aarch64.dmg) | 27 MB | `a63056f6b55d9e4c739ef6383319d0efa201753e8e93992d67581052306c7749` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | 12 MB | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | 17 MB | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
 
 The Windows installers are still 0.1.29 and carry the changes through 0.1.28; the app changes of
-0.1.29 and 0.1.30 are macOS-only until Windows catches up.
+0.1.29 through 0.1.31 are macOS-only until Windows catches up.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.30_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.31_aarch64.dmg
 ```
 
 ```powershell
@@ -194,65 +193,24 @@ level, where the work actually runs:
   tabs; drag tabs to reorder or hold over one to merge. The layout editor (`Cmd+Shift+G`) shows
   every group as a card with a mini-map, and can regroup everything by Git repository after a
   preview — tabs are named after the project, with `-2`, `-3`… for duplicates
-- **Auto input.** Prepares the text to send to chosen terminals (or all of them) when an AI
-  CLI finishes its response, on an interval, after output has been quiet for a while, or when a
-  phrase appears — such as `continue` for an AI CLI that has no loop of its own — and shows it as a
-  draft in a notice for you to send. “When a response finishes” uses Claude Code's session status, the Codex session log
-  (daemon 0.1.23 and later), or the OpenCode plugin's completion signal. It
-  holds and tells you instead of sending while the AI CLI waits for your answer, a permission
-  request is pending (hooks) or an approval or selection menu or a password prompt is on
-  screen; a half-typed line left in the input is never erased — it waits until you send it
-  (Enter) or clear it (Ctrl-U); it waits while you type
-  or while Claude Code is still working. No rule types into the terminal, whatever is in front:
-  a write cannot be tied to the program that reads it, so the program in front can change between
-  any check and the write (an AI CLI exits and the shell runs the text, or a program starts and
-  gets the shell command). When its turn comes a rule shows the text as a draft in a notice and
-  pauses that terminal; once you send it (or anything else) there, the rule waits for the next
-  turn. Until you do, no other rule shows a draft for that terminal either, so overlapping rules
-  give one draft per turn. A daemon restart ends its terminals and the pending draft is not kept:
-  when you continue the conversation in the same pane, a rule may draft there again, and the
-  notification center then replaces the earlier identical draft that pointed at the closed
-  terminal (an AI-written draft can differ and stays). If the AI CLI a rule is limited to (including a CLI that took over at a quota limit) is
-  exiting, suspended (Ctrl-Z) or in the background, you are told instead of getting a draft. A
-  one-time scheduled send is a shell command: it is typed with Enter only while nothing but the
-  shell takes the input, and skipped with a notice while an AI CLI, an editor, ssh or any other
-  program is in front. Right before the text and again before the Enter it checks that the shell
-  still holds the terminal, so a program the shell started in between gets no Enter (you are told
-  the text was left unsent). The check and the write still cannot be made one step: a program
-  that takes the terminal in the last few milliseconds, or a child that a script shell without
-  job control starts in between, can still receive the command. When Claude Code reports its
-  usage limit used up, a rule whose text the AI writes drafts after the reset.
-  Instead of repeating one text, “Steps in order” drafts a list (plan → implement → test …) one
-  step per turn, and a step that could not be drafted is retried shortly rather than skipped.
-  With “AI writes it” the text comes from an AI: write a goal and connect an OpenAI-compatible
-  API (address, model and key — OpenAI, OpenRouter, Ollama, LM Studio and the like), and each
-  draft passes the goal and the terminal's recent output (up to about 12,000 characters) to that
-  API and drafts the instruction it returns; values in that output that look like keys, tokens or
-  passwords are masked before it is sent. By default, the rule ends for that terminal when the AI reports completion.
-  In a new rule, set **When quota runs out** to **Switch to an available AI automatically** or select a CLI.
-  Creating the rule schedules one switch for each currently running target AI terminal. On an existing rule, use
-  **Schedule automatic handoff**. For per-terminal model and effort choices, use **Choose an AI to take over at the limit**.
-  If the CLI exhausts its usage allowance or the writer API reports exhausted quota, the daemon checks the
-  selected CLI’s subscription and passes it the goal and work history in the same directory. The rule keeps
-  its send count and stop conditions. If the writer API ran out of quota, the new CLI works from the goal
-  and further automatic input resumes when you restore the API connection.
-  Select **Continue without a draft limit** to keep drafting instructions after completion until
-  you pause the rule or a configured stop condition is reached. It never pauses to wait for you: when the agent asks something, lacks a key
-  or faces a risky step, the AI decides (the safest way that still moves toward the goal) and
-  keeps it going. Brief API failures (a dropped connection, a 5xx, a
-  rate limit) are retried, waiting as long as the API asks; when the API rejects the key or the
-  request (model, address, credit), the terminal pauses with the reason and resumes by itself once
-  you save a fixed connection. The key stays in the OS keychain and is never shown again; note
-  that terminal output is sent to that API.
-  With an unchanged-turn limit, it stops and tells you when that many turns in a row leave the
-  AI CLI's Git repository without a new commit or a changed file (it looks only at file names,
-  sizes and modification times, never contents). An end time (say 7 AM) stops an overnight rule
-  on schedule, and if it passed while the computer slept the rule ends as soon as it wakes.
-  “Draft now” on a running rule drafts once without waiting for its condition; the same safety
-  checks apply, and if one blocks it you see why.
-  Rules can stop on a phrase or after a number of runs and can be limited to panes running
-  an AI CLI; one-off timed sends live on the same page (top-bar button, pane right-click menu,
-  command palette). The daemon runs the rules, so they keep going with the window closed
+- **Auto input.** When an AI CLI finishes a response, on an interval, after output has been
+  quiet for a while, or when a phrase appears, the rule types directly into the chosen terminals
+  (or all of them) and presses Enter when `submit` is enabled. There is no notification-draft or
+  separate approval step. “When a response finishes” uses Claude Code session state, Codex session
+  records, or the OpenCode plugin signal. With “Only while an AI CLI runs”, it also checks that the
+  selected CLI still takes input; an exiting, suspended, or background CLI is not sent text. One-off
+  scheduled shell commands still run only when the shell alone takes input.
+  Send one text repeatedly or several steps (plan → implement → test …) in order; an unsent step is
+  retried instead of skipped. “Send now” types and submits once without waiting for the trigger.
+  With “AI writes it”, the goal and recent terminal output (up to about 12,000 characters) go to an
+  OpenAI-compatible API and the returned instruction is typed and submitted directly. Values that
+  look like keys, tokens, or passwords are masked, and the API key stays in the OS keychain. API
+  failures are retried or reported by cause. The rule ends when AI reports completion unless
+  **Continue without a send limit** is selected.
+  **When quota runs out** can hand the goal and work history to an available or explicitly selected
+  AI in the same directory when the CLI allowance or writer API quota is exhausted. Send counts and
+  stop conditions carry over. Rules can stop on a phrase, a run count, unchanged turns, or an end
+  time, and can be limited to specific AI CLIs. The daemon runs them with the window closed
 - Trackpad two-finger swipe between tabs (configurable)
 - **Safe clipboard and links.** Pastes over 1 MiB are refused and control sequences stripped,
   bracketed paste is used only when the program enables it, program clipboard writes (OSC 52)
@@ -481,7 +439,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.30** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.31** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

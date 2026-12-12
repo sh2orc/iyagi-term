@@ -96,7 +96,9 @@ pub(super) fn type_delegated(
     submit: bool,
     block: impl Fn() -> Option<&'static str>,
 ) -> Result<(), TypeError> {
-    type_text_inner(state, actor, session_id, attempt_ms, text, submit, true, block)
+    type_text_inner(
+        state, actor, session_id, attempt_ms, text, submit, true, block,
+    )
 }
 
 fn type_text_inner(

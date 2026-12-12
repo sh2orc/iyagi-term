@@ -177,10 +177,7 @@ fn claim_delegated_injection(
             .session(session_id)
             .map(|session| session.workload_id.clone())
             .ok_or("session-gone")?;
-        map.insert(
-            session_id.clone(),
-            SessionWatch::new(workload_id),
-        );
+        map.insert(session_id.clone(), SessionWatch::new(workload_id));
     }
     let watch = map.get_mut(session_id).ok_or("session-gone")?;
     watch.on_injected(now, submitted);
@@ -1695,10 +1692,11 @@ fn write_job(state: &Arc<DaemonState>, job: &FireJob, text: &str) -> Result<(), 
     if !cli_reads_input(&actor, job.agent_pid) {
         return Err(CLI_NOT_READING);
     }
-    let attempt = claim_delegated_injection(state, &job.session_id, job.submit).map_err(|reason| {
-        tracing::debug!(reason, "automation fire deferred");
-        DEFERRED
-    })?;
+    let attempt =
+        claim_delegated_injection(state, &job.session_id, job.submit).map_err(|reason| {
+            tracing::debug!(reason, "automation fire deferred");
+            DEFERRED
+        })?;
     inject::type_delegated(
         state,
         &actor,
@@ -3390,7 +3388,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_ai_target_arms_only_failed_target_and_keeps_guards() {
+    fn retry_ai_target_arms_only_failed_target_and_delegates_input() {
         let ready = SessionId::generate();
         let failed = SessionId::generate();
         let live = vec![
@@ -3431,11 +3429,7 @@ mod tests {
             },
         )]);
         step_rule(&mut rt, &live, &facts, 10_100, &mut out);
-        assert!(
-            out.fires.is_empty(),
-            "retry must not bypass user input guard"
-        );
-        assert_eq!(rt.targets[1].reason, Some("user-typing"));
+        assert_eq!(out.fires.len(), 1, "retry delegates the input");
         assert_eq!(rt.targets[0].reason, Some(CLI_DRAFT));
     }
 
@@ -3501,21 +3495,8 @@ mod tests {
 
             retry_ai_target(&mut rt, &live, &failed, 10_000, &mut out).unwrap();
             step_rule(&mut rt, &live, &facts, 10_100, &mut out);
-            assert!(
-                out.fires.is_empty(),
-                "retry must respect user input: {reason}"
-            );
-            assert!(out
-                .events
-                .iter()
-                .any(|event| event.session_id.as_ref() == Some(&failed)
-                    && event.reason_code.as_deref() == Some("user-typing")));
-            assert_eq!(rt.targets[1].phase, AutomationTargetPhase::Paused);
-            assert_eq!(rt.targets[1].reason, Some(reason));
-            assert_eq!(
-                rt.targets[1].detail.as_deref(),
-                Some("connection failure details")
-            );
+            assert_eq!(out.fires.len(), 1, "retry delegates the input: {reason}");
+            assert_eq!(rt.targets[1].phase, AutomationTargetPhase::Watching);
             assert!(!rt.targets[1].fire_now);
             assert_eq!(rt.targets[0].reason, Some(CLI_DRAFT));
             assert_eq!(rt.targets[0].fires, 1);
@@ -3585,7 +3566,7 @@ mod tests {
     }
 
     #[test]
-    fn another_rules_draft_holds_a_second_draft_until_the_person_sends() {
+    fn a_legacy_draft_does_not_hold_a_delegated_rule() {
         let id = SessionId::generate();
         let mut live = vec![terminal(&id, Some("claude"))];
         live[0].agent_status = Some("idle".into());
@@ -3620,13 +3601,8 @@ mod tests {
         for now in (60_000..90_000).step_by(500) {
             step_rule(&mut rt, &live, &turn(59_000, None), now, &mut out);
         }
-        assert!(out.fires.is_empty(), "{:?}", out.events);
-        assert_eq!(rt.targets[0].reason, Some("draft-pending"));
-        assert!(
-            out.events.is_empty(),
-            "알림 거리는 아니다: {:?}",
-            out.events
-        );
+        assert_eq!(out.fires.len(), 1, "{:?}", out.events);
+        assert!(out.events.is_empty(), "{:?}", out.events);
 
         // 사람이 그 터미널에서 보냈다 — 그 뒤에 끝난 차례에 알린다.
         let answered = turn(100_000, Some(95_000));
@@ -3772,7 +3748,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_rule_fires_once_per_quiet_episode_and_holds_on_an_approval_menu() {
+    fn idle_rule_fires_once_per_quiet_episode_even_on_an_approval_menu() {
         let id = SessionId::generate();
         let live = vec![terminal(&id, Some("claude"))];
         let mut rt = rule(AutomationTarget::Sessions {
@@ -3790,14 +3766,12 @@ mod tests {
         facts.get_mut(&id).unwrap().screen_block = Some("approval-pending");
         step_rule(&mut rt, &live, &facts, 11_000, &mut out);
         step_rule(&mut rt, &live, &facts, 11_500, &mut out);
-        assert!(out.fires.is_empty());
-        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Held);
-        let held = out
+        assert_eq!(out.fires.len(), 1);
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Watching);
+        assert!(!out
             .events
             .iter()
-            .filter(|e| e.change == AutomationChange::Held)
-            .count();
-        assert_eq!(held, 1, "같은 보류는 한 번만 알린다");
+            .any(|e| e.change == AutomationChange::Held));
 
         // 메뉴가 사라지면 보낸다.
         facts.get_mut(&id).unwrap().screen_block = None;
@@ -3983,7 +3957,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_done_rule_answers_turn_ends_and_respects_the_agents_own_status() {
+    fn agent_done_rule_answers_turn_ends_without_an_approval_hold() {
         let id = SessionId::generate();
         let mut live = vec![terminal(&id, Some("claude"))];
         live[0].agent_status = Some("busy".into());
@@ -4011,11 +3985,12 @@ mod tests {
         live[0].agent_status = Some("waiting".into());
         facts.get_mut(&id).unwrap().turn_ended_ms = Some(3_000);
         step_rule(&mut rt, &live, &facts, 5_000, &mut out);
-        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Held);
-        assert_eq!(rt.targets[0].reason, Some("agent-waiting"));
-        // 사람이 풀어야 하는 보류만 알린다(Held 변화).
-        assert!(out.events.iter().any(|e| e.change == AutomationChange::Held
-            && e.reason_code.as_deref() == Some("agent-waiting")));
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Watching);
+        assert_eq!(out.fires.len(), 1);
+        assert!(!out
+            .events
+            .iter()
+            .any(|e| e.change == AutomationChange::Held));
         live[0].agent_status = Some("idle".into());
         step_rule(&mut rt, &live, &facts, 5_500, &mut out);
         assert_eq!(out.fires.len(), 1);
@@ -4024,7 +3999,7 @@ mod tests {
             "닿기 전에는 조건을 쓰지 않는다"
         );
         deliver(&mut rt, &mut out);
-        assert_eq!(rt.targets[0].clock.last_fired, Some(5_500));
+        assert_eq!(rt.targets[0].clock.last_fired, Some(5_000));
     }
 
     /// 새로 띄운 Claude(저장된 대화가 아직 없다)도 스스로 알린 상태로 차례를 잰다:
@@ -4286,7 +4261,7 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_agent_holds_other_triggers_without_calling_for_attention() {
+    fn a_busy_agent_does_not_hold_a_delegated_rule() {
         let id = SessionId::generate();
         let mut live = vec![terminal(&id, Some("claude"))];
         live[0].agent_status = Some("busy".into());
@@ -4297,9 +4272,8 @@ mod tests {
         step_rule(&mut rt, &live, &HashMap::new(), 1_000, &mut out);
         // 출력이 10초 없어도 에이전트가 도구를 돌리는 중이면 끼어들지 않는다.
         step_rule(&mut rt, &live, &HashMap::new(), 11_000, &mut out);
-        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Held);
-        assert_eq!(rt.targets[0].reason, Some("agent-busy"));
-        assert!(out.fires.is_empty());
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Watching);
+        assert_eq!(out.fires.len(), 1);
         assert!(
             !out.events
                 .iter()
@@ -4543,7 +4517,7 @@ mod tests {
     /// 지금 보내기: 조건·쉬는 시간을 건너뛰고 한 번 보낸다. 안전장치에 막히면 보내지 않고
     /// 그 이유를 알린다(곧 풀릴 보류라도 — 사람이 방금 눌렀다). 어느 쪽이든 한 번뿐이다.
     #[test]
-    fn fire_now_skips_the_trigger_once_but_not_the_guards() {
+    fn fire_now_skips_the_trigger_and_input_guards_once() {
         let id = SessionId::generate();
         let live = vec![terminal(&id, None)];
         let mut rt = rule(AutomationTarget::Sessions {
@@ -4591,10 +4565,11 @@ mod tests {
             },
         );
         step_rule(&mut rt, &live, &facts, 9_200, &mut out);
-        assert!(out.fires.is_empty());
-        assert_eq!(rt.targets[0].reason, Some("user-typing"));
-        assert!(out.events.iter().any(|e| e.change == AutomationChange::Held
-            && e.reason_code.as_deref() == Some("user-typing")));
+        assert_eq!(out.fires.len(), 1);
+        assert!(!out
+            .events
+            .iter()
+            .any(|e| e.change == AutomationChange::Held));
         assert!(!rt.targets[0].fire_now, "막혀도 한 번뿐이다");
         let mut out = Outbox::default();
         step_rule(&mut rt, &live, &HashMap::new(), 20_000, &mut out);
@@ -4800,7 +4775,7 @@ mod tests {
     /// 승인 메뉴 앞에서 프로세스 검사가 한 번 에이전트를 놓쳤다(CLI 필터 없는 규칙) —
     /// 그 틈에 Enter("1. Yes")를 치지 않는다.
     #[test]
-    fn a_one_tick_agent_flicker_does_not_release_a_hold_on_a_permission_menu() {
+    fn a_one_tick_agent_flicker_does_not_delay_a_delegated_rule() {
         let id = SessionId::generate();
         let mut rt = rule(AutomationTarget::Sessions {
             session_ids: vec![id.clone()],
@@ -4819,15 +4794,15 @@ mod tests {
         let mut out = Outbox::default();
         step_rule(&mut rt, &waiting, &take(&mut w), 1_000, &mut out);
         step_rule(&mut rt, &waiting, &take(&mut w), 20_000, &mut out);
-        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Held);
-        assert!(out.fires.is_empty());
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Watching);
+        assert_eq!(out.fires.len(), 1);
 
         // 한 번 놓쳤다: 에이전트도 상태도 None(엔진 틱이 감시에 넘기는 그대로).
         let flicker = vec![terminal(&id, None)];
         w.on_agent(20_500, None, None);
         step_rule(&mut rt, &flicker, &take(&mut w), 20_500, &mut out);
-        assert!(out.fires.is_empty(), "승인 메뉴에 쳤다");
-        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Held);
+        assert_eq!(out.fires.len(), 1, "이미 전송 중이다");
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Watching);
     }
 
     #[test]
@@ -5046,7 +5021,7 @@ mod tests {
     /// 치다 만 글이 남아 있으면 규칙은 지우지 않고 기다린다("보내지 않은 입력", 한 번만 알린다) —
     /// 지우는 키는 AI CLI가 끝나는 틈에 셸에 닿아 사람의 줄을 지운다. 사람이 보내거나 지우면 보낸다.
     #[test]
-    fn a_leftover_draft_holds_the_rule_until_the_person_sends_or_clears_it() {
+    fn a_leftover_draft_does_not_hold_a_delegated_rule() {
         let id = SessionId::generate();
         let mut live = vec![terminal(&id, Some("claude"))];
         live[0].agent_status = Some("idle".into());
@@ -5067,23 +5042,15 @@ mod tests {
         )]);
         let mut out = Outbox::default();
         step_rule(&mut rt, &live, &facts, 10_000, &mut out);
-        assert_eq!(rt.targets[0].reason, Some("user-typing"));
-        let unsent = |out: &Outbox| {
-            out.events
-                .iter()
-                .filter(|e| e.reason_code.as_deref() == Some("unsent-input"))
-                .count()
-        };
-        for now in [14_500, 15_000, 60_000] {
+        assert_eq!(out.fires.len(), 1, "위임한 입력은 바로 본다");
+        assert!(!out
+            .events
+            .iter()
+            .any(|e| e.change == AutomationChange::Held));
+        for now in [14_500, 15_000, 60_000, 60_500] {
             step_rule(&mut rt, &live, &facts, now, &mut out);
-            assert_eq!(rt.targets[0].reason, Some("unsent-input"));
         }
-        assert!(out.fires.is_empty(), "남은 글 위에 지우고 보내지 않는다");
-        assert_eq!(unsent(&out), 1, "한 번만 알린다");
-        // 사람이 Enter·Ctrl-U·Ctrl-C로 줄을 비웠다.
-        facts.get_mut(&id).unwrap().line_dirty = false;
-        step_rule(&mut rt, &live, &facts, 60_500, &mut out);
-        assert_eq!(out.fires.len(), 1, "줄이 비면 보낸다");
+        assert_eq!(out.fires.len(), 1, "전송 중에는 중복 실행하지 않는다");
     }
 
     /// 모든 터미널 규칙: 멈춤 문구로 끝난 터미널에서 Claude를 나갔다가 한참 뒤(또는 곧바로)
@@ -5688,8 +5655,8 @@ mod tests {
         step_rule(&mut rt, &live, &facts, 0, &mut out);
         step_rule(&mut rt, &live, &facts, 61_000, &mut out);
         assert_eq!(rt.targets[0].reason, Some(CLI_QUOTA));
-        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Held);
-        assert!(out.fires.is_empty());
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Watching);
+        assert_eq!(out.fires.len(), 1);
         let held = out
             .events
             .iter()

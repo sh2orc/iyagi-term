@@ -32,7 +32,7 @@ use term_contracts::session::{
     SessionFocusResult, SessionReliefParams, SessionReliefResult, SessionSearchParams,
     SessionSearchResult, WorkloadGuardResult, WorkloadSuspendParams,
 };
-use term_contracts::snapshot::{GuardPolicy, QueueEntry, ReliefPolicy, Snapshot, WorkloadSummary};
+use term_contracts::snapshot::{GuardPolicy, QueueEntry, ReliefPolicy, Snapshot};
 use term_contracts::state::WorkloadState;
 use term_contracts::U64String;
 
@@ -123,10 +123,11 @@ pub struct ReprioritizeResult {
     pub queue: Vec<QueueEntry>,
 }
 
-/// `workload.update_policy` 결과(갱신된 workload 요약).
+/// `workload.update_policy` 결과(대기 중 작업과 실제 적용된 정책).
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct UpdatePolicyResult {
-    pub workload: WorkloadSummary,
+    pub workload_id: WorkloadId,
+    pub policy: LaunchPolicy,
 }
 
 /// `workload.processes`의 구성원 한 줄(dispatch 투영 — name은 identity
@@ -153,7 +154,25 @@ pub struct ProcessesPage {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct RetentionLimitResult {
     pub session_id: SessionId,
+    #[serde(deserialize_with = "deserialize_retention_bytes")]
     pub max_bytes: U64String,
+}
+
+fn deserialize_retention_bytes<'de, D>(deserializer: D) -> Result<U64String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum WireBytes {
+        Number(u64),
+        Decimal(U64String),
+    }
+
+    match <WireBytes as serde::Deserialize>::deserialize(deserializer)? {
+        WireBytes::Number(value) => U64String::new(value).map_err(serde::de::Error::custom),
+        WireBytes::Decimal(value) => Ok(value),
+    }
 }
 
 /// 클라이언트가 소비자에게 흘리는 이벤트.
@@ -176,6 +195,20 @@ pub struct Client {
     daemon_outdated: bool,
     revision: Arc<AtomicU64>,
     request_seq: AtomicU64,
+}
+
+fn session_ack_params(
+    session_id: &SessionId,
+    epoch: &str,
+    through_seq: u64,
+) -> Result<SessionAck, BridgeError> {
+    let through_seq = U64String::new(through_seq)
+        .map_err(|_| BridgeError::invalid_argument("ack sequence exceeds the contract range"))?;
+    Ok(SessionAck {
+        session_id: session_id.clone(),
+        epoch: epoch.to_string(),
+        through_seq,
+    })
 }
 
 impl Client {
@@ -553,13 +586,7 @@ impl Client {
         epoch: &str,
         through_seq: u64,
     ) -> Result<(), BridgeError> {
-        let ack = SessionAck {
-            session_id: session_id.clone(),
-            epoch: epoch.to_string(),
-            // 저널 seq는 i64 경계 안이다(계약). 잘못된 값이 섞이면 여기서
-            // 명시적으로 실패하는 편이 조용한 왜곡보다 낫다.
-            through_seq: U64String::new(through_seq).expect("ack seq fits the contract range"),
-        };
+        let ack = session_ack_params(session_id, epoch, through_seq)?;
         let request = RpcRequest::new(
             self.next_request_id("ack"),
             term_contracts::rpc::methods::SESSION_ACK,
@@ -983,6 +1010,36 @@ mod tests {
     use serde_json::json;
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
 
+    #[test]
+    fn ack_sequence_rejects_out_of_range_values_without_panicking() {
+        let session = SessionId::generate();
+        let max = U64String::MAX;
+        let ack = session_ack_params(&session, "epoch", max).unwrap();
+        assert_eq!(ack.session_id, session);
+        assert_eq!(ack.epoch, "epoch");
+        assert_eq!(ack.through_seq.get(), max);
+        for value in [max + 1, u64::MAX] {
+            let error = session_ack_params(&session, "epoch", value).unwrap_err();
+            assert_eq!(error.rpc_status().0, ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn retention_result_accepts_daemon_number_and_decimal_string() {
+        let session = SessionId::generate();
+        for value in [json!(4096), json!("4096")] {
+            let result: RetentionLimitResult = from_result(
+                json!({ "session_id": session, "max_bytes": value }),
+                "retention.set_limit",
+            )
+            .unwrap();
+            assert_eq!(result.session_id, session);
+            assert_eq!(result.max_bytes.get(), 4096);
+        }
+        let oversized = json!({ "session_id": session, "max_bytes": u64::MAX });
+        assert!(from_result::<RetentionLimitResult>(oversized, "retention.set_limit").is_err());
+    }
+
     async fn read_request(peer: &mut DuplexStream) -> Value {
         let mut header = [0_u8; 4];
         peer.read_exact(&mut header).await.unwrap();
@@ -995,6 +1052,63 @@ mod tests {
         peer.write_all(&term_contracts::rpc::encode_frame(&value).unwrap())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn workload_update_policy_accepts_daemon_effective_policy_result() {
+        let workload_id = WorkloadId::generate();
+        let expected_id = workload_id.clone();
+        let (stream, mut peer) = duplex(8192);
+        let server = tokio::spawn(async move {
+            let hello = read_request(&mut peer).await;
+            send(&mut peer, json!({"v": 1, "id": hello["id"], "result": {
+                "daemon_id": "daemon-1", "protocol": 1,
+                "connection_id": Uuid::new_v4().to_string(), "data_token": "data-token",
+                "capabilities": {
+                    "memory_limit_kind": {"support": "unsupported"}, "cpu_quota": {"support": "supported"},
+                    "process_count_limit": {"support": "supported"}, "tree_accounting": {"support": "supported"},
+                    "reattach": {"support": "supported"}, "resume": {"support": "unsupported"}, "platform": "test"
+                }
+            }})).await;
+            let request = read_request(&mut peer).await;
+            assert_eq!(request["method"], "workload.update_policy");
+            assert_eq!(request["params"]["workload_id"], json!(expected_id));
+            assert_eq!(request["params"]["policy"]["cpu_slots"], 4);
+            send(&mut peer, json!({"v": 1, "id": request["id"], "result": {
+                "workload_id": expected_id,
+                "policy": {"reservation_bytes": "2048", "cpu_slots": 2, "enforcement": "observe",
+                    "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null}
+            }})).await;
+        });
+        let (connection, hello, _events) =
+            Connection::open(Box::new(stream), "token", HelloRole::Control)
+                .await
+                .unwrap();
+        let connection = Arc::new(connection);
+        let client = Client {
+            control: Arc::clone(&connection),
+            data: connection,
+            hello: hello.unwrap(),
+            daemon_outdated: false,
+            revision: Arc::new(AtomicU64::new(0)),
+            request_seq: AtomicU64::new(0),
+        };
+        let policy = LaunchPolicy {
+            reservation_bytes: U64String::new(4096).unwrap(),
+            cpu_slots: 4,
+            enforcement: term_contracts::launch::Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
+        };
+        let result = client
+            .workload_update_policy(&workload_id, &policy)
+            .await
+            .unwrap();
+        assert_eq!(result.workload_id, workload_id);
+        assert_eq!(result.policy.cpu_slots, 2);
+        assert_eq!(result.policy.reservation_bytes.get(), 2048);
+        server.await.unwrap();
     }
 
     #[tokio::test]

@@ -45,12 +45,13 @@ fn data_conn_death_sheds_pending_view_with_replay_required() {
     wait_workload_state(&mut control, &launch["workload_id"], &["SUCCEEDED"], SETTLE);
 
     let view = common::uuid_v4();
-    control
+    let attached = control
         .request(
             "session.attach",
             json!({"session_id": session, "view_id": view, "access": "reader"}),
         )
         .expect("attach");
+    let old_epoch = attached["epoch"].as_str().expect("initial epoch").to_owned();
 
     // 재생이 흐름 크레딧에 막혀 끝까지 못 갔다(보낼 레코드가 남아 있다).
     let blocked = control
@@ -70,6 +71,7 @@ fn data_conn_death_sheds_pending_view_with_replay_required() {
         .expect("replay_required after the data connection died");
     assert_eq!(replay["session_id"].as_str(), Some(session.as_str()));
     assert_eq!(replay["view_id"].as_str(), Some(view.as_str()));
+    assert_eq!(replay["epoch"].as_str(), Some(old_epoch.as_str()));
 
     // 뷰는 실제로 레지스트리에서 사라졌다: 같은 뷰의 detach는 이제 실패한다.
     let err = control
@@ -83,6 +85,13 @@ fn data_conn_death_sheds_pending_view_with_replay_required() {
         Some("INVALID_ARGUMENT"),
         "detach of a shed view must fail: {err}"
     );
+    // A notification can be delivered after this same view has already reattached.
+    // Its original epoch must remain distinguishable from the new one.
+    let new_attach = control.request(
+        "session.attach",
+        json!({"session_id": session, "view_id": view, "access": "reader"}),
+    ).expect("reattach same view");
+    assert_ne!(new_attach["epoch"].as_str(), replay["epoch"].as_str());
 }
 
 /// 저널 중간을 손상시킨 뒤 attach: 첫 읽기부터 Corrupt로 실패하고, 5초의

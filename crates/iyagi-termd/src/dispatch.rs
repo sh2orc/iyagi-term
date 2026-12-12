@@ -1702,7 +1702,7 @@ fn validate_client_label(label: Option<&str>) -> Result<(), RpcError> {
 fn owner_changed_payload(
     session_id: &SessionId,
     old_owner: Option<&ViewId>,
-    new_owner: &ViewId,
+    new_owner: Option<&ViewId>,
     epoch: &str,
     new_owner_label: Option<&str>,
 ) -> serde_json::Value {
@@ -1719,6 +1719,34 @@ fn owner_changed_payload(
             .insert("new_owner_label".to_owned(), json!(label));
     }
     payload
+}
+
+/// A retired session may have been reloaded under the same ID while attach
+/// was in flight. Only the exact registered entry can own the new view.
+fn validate_attached_session(
+    state: &Arc<DaemonState>,
+    session: &Arc<SessionEntry>,
+    view_id: &ViewId,
+    epoch: &str,
+) -> Result<(), RpcError> {
+    if state
+        .session(&session.session_id)
+        .is_some_and(|registered| Arc::ptr_eq(&registered, session))
+    {
+        return Ok(());
+    }
+    // Follow the attach lock order; do not remove a newer attach of this view.
+    let mut flow = session.flow.lock().unwrap_or_else(|p| p.into_inner());
+    let mut views = session.views.lock().unwrap_or_else(|p| p.into_inner());
+    let mut owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
+    if views.get(view_id).is_some_and(|view| view.epoch == epoch) {
+        views.remove(view_id);
+        flow.detach_view(view_id);
+        if owner.as_ref() == Some(view_id) {
+            *owner = None;
+        }
+    }
+    Err(RpcError::new(ErrorCode::InvalidArgument, "session not found"))
 }
 
 fn session_attach(
@@ -1799,10 +1827,9 @@ fn session_attach(
                 "view no longer owns the session",
             ));
         }
-        let old_owner = if params.access == AttachAccess::Writer {
-            owner.as_ref().filter(|id| *id != &params.view_id).cloned()
-        } else {
-            None
+        let old_owner = match params.access {
+            AttachAccess::Writer => owner.as_ref().filter(|id| *id != &params.view_id).cloned(),
+            AttachAccess::Reader => owner.as_ref().filter(|id| *id == &params.view_id).cloned(),
         };
         if let Some(old) = &old_owner {
             if let Some(view) = views.get_mut(old) {
@@ -1824,6 +1851,8 @@ fn session_attach(
         );
         if params.access == AttachAccess::Writer {
             *owner = Some(params.view_id.clone());
+        } else if owner.as_ref() == Some(&params.view_id) {
+            *owner = None;
         }
         flow.attach_view(params.view_id.clone(), epoch.clone());
         // 스냅샷 재개: UI는 이미 `replay_from - 1`까지의 화면을 갖고 있어 그
@@ -1836,25 +1865,9 @@ fn session_attach(
     };
     // 회수(retire)와의 경쟁: 보관 링에서 밀려난 종료 세션은 뷰가 0인 동안
     // 레지스트리에서 사라질 수 있다. 뷰를 넣은 뒤 한 번 더 확인한다 —
-    // 이미 사라졌다면 이 항목은 아무도 도달할 수 없는 쓰레기이므로 알 수
-    // 없는 세션과 똑같은 오류로 정직하게 답한다. 방금 넣은 뷰를 도로 빼지
-    // 않으면 이 에폭의 원장 없는 뷰가 세션 뷰 수 상한만 차지하고 남는다.
-    if state.session(&params.session_id).is_none() {
-        session
-            .views
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&params.view_id);
-        session
-            .flow
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .detach_view(&params.view_id);
-        return Err(RpcError::new(
-            ErrorCode::InvalidArgument,
-            "session not found",
-        ));
-    }
+    // 이미 사라졌거나 같은 ID로 다른 객체가 생겼다면 이 항목은 아무도
+    // 도달할 수 없다. 방금 넣은 뷰만 정리하고 세션 없음 오류로 답한다.
+    validate_attached_session(state, &session, &params.view_id, &epoch)?;
     // A late attach to a finished session (all views detached earlier, pump
     // exited) must restart delivery so the journal replay actually streams
     // (spec 02 §5: 종료 세션 재생; B20/B22).
@@ -1871,7 +1884,7 @@ fn session_attach(
             owner_changed_payload(
                 &params.session_id,
                 Some(&old),
-                &params.view_id,
+                (params.access == AttachAccess::Writer).then_some(&params.view_id),
                 &epoch,
                 params.client_label.as_deref(),
             ),
@@ -1914,29 +1927,12 @@ fn session_detach(
     let session = state
         .session(&session_id)
         .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "session not found"))?;
-    let removed = {
-        let mut views = session.views.lock().unwrap_or_else(|p| p.into_inner());
-        match views.get(&view_id) {
-            Some(view) if &view.conn == conn => views.remove(&view_id),
-            _ => {
-                return Err(RpcError::new(
-                    ErrorCode::InvalidArgument,
-                    "view not attached by this connection",
-                ))
-            }
-        }
-    };
-    if removed.is_some_and(|v| v.access == AttachAccess::Writer) {
-        let mut owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
-        if owner.as_ref() == Some(&view_id) {
-            *owner = None;
-        }
+    if detach_collected_views(&session, conn, std::slice::from_ref(&view_id)) == 0 {
+        return Err(RpcError::new(
+            ErrorCode::InvalidArgument,
+            "view not attached by this connection",
+        ));
     }
-    session
-        .flow
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .detach_view(&view_id);
     state.bump_revision();
     if session
         .views
@@ -1970,23 +1966,8 @@ pub fn detach_all_views_of(state: &Arc<DaemonState>, conn: &ConnectionId) {
         if mine.is_empty() {
             continue;
         }
-        {
-            let mut views = session.views.lock().unwrap_or_else(|p| p.into_inner());
-            for id in &mine {
-                views.remove(id);
-            }
-            let mut owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(owner_id) = owner.clone() {
-                if mine.contains(&owner_id) {
-                    *owner = None;
-                }
-            }
-        }
-        {
-            let mut flow = session.flow.lock().unwrap_or_else(|p| p.into_inner());
-            for id in &mine {
-                flow.detach_view(id);
-            }
+        if detach_collected_views(&session, conn, &mine) == 0 {
+            continue;
         }
         state.bump_revision();
         // 연결이 닫히며 마지막 뷰가 사라진 종료 세션도 회수 대상이다.
@@ -1999,6 +1980,28 @@ pub fn detach_all_views_of(state: &Arc<DaemonState>, conn: &ConnectionId) {
             state.retire_session_if_cold(&session.session_id);
         }
     }
+}
+
+/// A view can reattach with the same id after `mine` was collected. Remove
+/// only views still owned by this connection, atomically with their flow and
+/// writer ownership, in the same lock order as session_attach.
+fn detach_collected_views(session: &SessionEntry, conn: &ConnectionId, mine: &[ViewId]) -> usize {
+    let mut flow = session.flow.lock().unwrap_or_else(|p| p.into_inner());
+    let mut views = session.views.lock().unwrap_or_else(|p| p.into_inner());
+    let mut owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
+    let mut removed = 0;
+    for id in mine {
+        if !views.get(id).is_some_and(|view| &view.conn == conn) {
+            continue;
+        }
+        views.remove(id);
+        flow.detach_view(id);
+        if owner.as_ref() == Some(id) {
+            *owner = None;
+        }
+        removed += 1;
+    }
+    removed
 }
 
 /// Locate the (at most one) view on `conn` for `session` matching `epoch`.
@@ -2192,6 +2195,13 @@ fn session_input_finish(
                     "input chunk exceeds 4 KiB",
                 ));
             }
+            Err(ActorError::InputOutcomeUnknown) => {
+                clear_in_flight(&session, &view_id);
+                return Err(RpcError::new(
+                    ErrorCode::InputOutcomeUnknown,
+                    "write outcome unknown; do not auto-retry",
+                ));
+            }
             Err(e) => {
                 clear_in_flight(&session, &view_id);
                 return Err(RpcError::new(ErrorCode::InvalidState, e.to_string()));
@@ -2215,6 +2225,13 @@ fn session_input_finish(
                 ))
             }
             term_pty::input::InputOutcome::InFlight => data.len() as u32,
+            // The id belonged to a refused reviewed draft: nothing was written.
+            term_pty::input::InputOutcome::Refused(_) => {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidState,
+                    "this input_id was already refused; nothing was written",
+                ))
+            }
         },
     };
     // W2의 750 ms Queued는 아직 tty에 쓰지 않은 입력이다 — 클라이언트가
@@ -2983,7 +3000,7 @@ fn session_take_control(
         owner_changed_payload(
             &session_id,
             old_owner.as_ref(),
-            &view_id,
+            Some(&view_id),
             &new_epoch,
             new_owner_label.as_deref(),
         ),
@@ -3110,6 +3127,134 @@ mod tests {
     use super::*;
 
     #[test]
+    fn attach_rejects_retired_entry_replaced_under_same_session_id() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let old_dir = tempfile::tempdir().unwrap();
+        let new_dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(state_dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let id = SessionId::generate();
+        let (old, _old_journal, _) = crate::sessions::journal_release_tests::session_entry(old_dir.path(), &id);
+        let (replacement, _new_journal, _) = crate::sessions::journal_release_tests::session_entry(new_dir.path(), &id);
+        let view_id = ViewId::generate();
+        let attach = |session: &SessionEntry, epoch: &str| {
+            session.flow.lock().unwrap().attach_view(view_id.clone(), epoch);
+            session.views.lock().unwrap().insert(view_id.clone(), ViewEntry {
+                view_id: view_id.clone(), access: AttachAccess::Writer, client_label: None,
+                conn: ConnectionId::generate(), epoch: epoch.into(), next_seq: 1, input_in_flight: false,
+            });
+            *session.owner_view.lock().unwrap() = Some(view_id.clone());
+        };
+
+        state.sessions.lock().unwrap().insert(id.clone(), Arc::clone(&old));
+        // Attach already holds the old Arc, but retirement wins before it
+        // inserts its view. Recovery then registers a fresh entry at the same ID.
+        old.actor_finalized.store(true, Ordering::Release);
+        assert!(Arc::ptr_eq(&state.sessions.lock().unwrap().remove(&id).unwrap(), &old));
+        attach(&old, "old");
+        attach(&replacement, "new");
+        state.sessions.lock().unwrap().insert(id.clone(), Arc::clone(&replacement));
+        assert_eq!(validate_attached_session(&state, &old, &view_id, "old").unwrap_err().code, ErrorCode::InvalidArgument);
+        assert!(!old.views.lock().unwrap().contains_key(&view_id));
+        assert_eq!(*old.owner_view.lock().unwrap(), None);
+        assert!(old.flow.lock().unwrap().view_epoch(&view_id).is_none());
+        assert_eq!(replacement.views.lock().unwrap().get(&view_id).map(|view| view.epoch.as_str().to_owned()), Some("new".to_owned()));
+        assert_eq!(*replacement.owner_view.lock().unwrap(), Some(view_id.clone()));
+        assert_eq!(replacement.flow.lock().unwrap().view_epoch(&view_id).as_deref(), Some("new"));
+        assert!(validate_attached_session(&state, &replacement, &view_id, "new").is_ok());
+
+        // Another in-flight attach of the old object must not lose its newer epoch.
+        attach(&old, "old-newer");
+        assert!(validate_attached_session(&state, &old, &view_id, "old").is_err());
+        assert_eq!(old.views.lock().unwrap().get(&view_id).map(|view| view.epoch.as_str().to_owned()), Some("old-newer".to_owned()));
+        assert_eq!(old.flow.lock().unwrap().view_epoch(&view_id).as_deref(), Some("old-newer"));
+    }
+
+    #[test]
+    fn stale_view_cleanup_keeps_reconnected_and_other_session_flows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old_session, _old_journal, _) = crate::sessions::journal_release_tests::session_entry(dir.path(), &SessionId::generate());
+        let (other_session, _other_journal, _) = crate::sessions::journal_release_tests::session_entry(dir.path(), &SessionId::generate());
+        let old_conn = ConnectionId::generate();
+        let new_conn = ConnectionId::generate();
+        let id = ViewId::generate();
+        let attach = |session: &SessionEntry, conn: &ConnectionId, epoch: &str| {
+            let mut flow = session.flow.lock().unwrap();
+            let mut views = session.views.lock().unwrap();
+            let mut owner = session.owner_view.lock().unwrap();
+            views.insert(id.clone(), ViewEntry {
+                view_id: id.clone(), access: AttachAccess::Writer, client_label: None,
+                conn: conn.clone(), epoch: epoch.to_owned(), next_seq: 1, input_in_flight: false,
+            });
+            *owner = Some(id.clone());
+            flow.attach_view(id.clone(), epoch);
+        };
+        attach(&old_session, &old_conn, "old");
+        let stale_snapshot = DaemonState::views_for_conn(&old_session, &old_conn);
+        attach(&other_session, &new_conn, "other-session");
+        attach(&old_session, &new_conn, "reconnected");
+
+        assert_eq!(detach_collected_views(&old_session, &old_conn, &stale_snapshot), 0);
+        for (session, expected) in [(&old_session, "reconnected"), (&other_session, "other-session")] {
+            assert_eq!(session.views.lock().unwrap().get(&id).map(|v| v.conn.clone()), Some(new_conn.clone()));
+            assert_eq!(*session.owner_view.lock().unwrap(), Some(id.clone()));
+            assert_eq!(session.flow.lock().unwrap().view_epoch(&id).as_deref(), Some(expected));
+            assert!(session.flow.lock().unwrap().can_send(&id));
+        }
+        // An explicit detach of the new connection must remove only its session's view.
+        assert_eq!(detach_collected_views(&old_session, &new_conn, std::slice::from_ref(&id)), 1);
+        assert!(old_session.views.lock().unwrap().is_empty());
+        assert_eq!(old_session.flow.lock().unwrap().view_epoch(&id), None);
+        assert_eq!(other_session.flow.lock().unwrap().view_epoch(&id).as_deref(), Some("other-session"));
+        assert_eq!(*other_session.owner_view.lock().unwrap(), Some(id));
+    }
+
+    #[test]
+    fn disconnect_cleanup_preserves_a_view_reattached_by_another_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = SessionId::generate();
+        let (session, _journal, _) = crate::sessions::journal_release_tests::session_entry(dir.path(), &session_id);
+        let old_conn = ConnectionId::generate();
+        let new_conn = ConnectionId::generate();
+        let reattached = ViewId::generate();
+        let abandoned = ViewId::generate();
+        let view = |id: &ViewId, conn: &ConnectionId, epoch: &str| ViewEntry {
+            view_id: id.clone(), access: AttachAccess::Writer, client_label: None,
+            conn: conn.clone(), epoch: epoch.to_owned(), next_seq: 1, input_in_flight: false,
+        };
+        {
+            let mut views = session.views.lock().unwrap();
+            views.insert(reattached.clone(), view(&reattached, &old_conn, "old"));
+            views.insert(abandoned.clone(), view(&abandoned, &old_conn, "abandoned"));
+        }
+        let stale_snapshot = DaemonState::views_for_conn(&session, &old_conn);
+        assert_eq!(stale_snapshot.len(), 2);
+        // The replacement attach wins between the old connection's snapshot and cleanup.
+        session.views.lock().unwrap().insert(reattached.clone(), view(&reattached, &new_conn, "new"));
+        *session.owner_view.lock().unwrap() = Some(reattached.clone());
+        {
+            let mut flow = session.flow.lock().unwrap();
+            flow.attach_view(reattached.clone(), "new");
+            flow.attach_view(abandoned.clone(), "abandoned");
+        }
+
+        assert_eq!(detach_collected_views(&session, &old_conn, &stale_snapshot), 1);
+        let views = session.views.lock().unwrap();
+        assert_eq!(views.get(&reattached).map(|view| &view.conn), Some(&new_conn));
+        assert!(!views.contains_key(&abandoned));
+        drop(views);
+        assert_eq!(*session.owner_view.lock().unwrap(), Some(reattached.clone()));
+        let flow = session.flow.lock().unwrap();
+        assert_eq!(flow.view_epoch(&reattached).as_deref(), Some("new"));
+        assert_eq!(flow.view_epoch(&abandoned), None);
+    }
+
+    #[test]
     fn client_label_limit_counts_unicode_characters() {
         assert!(validate_client_label(None).is_ok());
         assert!(validate_client_label(Some(&"맥".repeat(64))).is_ok());
@@ -3124,13 +3269,13 @@ mod tests {
         let with_label = owner_changed_payload(
             &session,
             Some(&old_owner),
-            &new_owner,
+            Some(&new_owner),
             "epoch",
             Some("phone"),
         );
         assert_eq!(with_label["new_owner_label"], "phone");
         let without_label =
-            owner_changed_payload(&session, Some(&old_owner), &new_owner, "epoch", None);
+            owner_changed_payload(&session, Some(&old_owner), Some(&new_owner), "epoch", None);
         assert!(without_label.get("new_owner_label").is_none());
     }
 

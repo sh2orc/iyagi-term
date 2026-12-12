@@ -155,3 +155,62 @@ fn input_read_before_take_control_keeps_its_validation_order() {
         json!({ "request_id": "cancel-input-order", "workload_id": outcome["workload_id"] }),
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn input_pending_during_session_cancellation_reports_unknown_outcome() {
+    let daemon = DaemonProc::spawn("input-close-outcome", None);
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let outcome = control
+        .request(
+            "workload.launch",
+            shell_launch("/bin/sh", &["-c", "stty raw -echo; exec sleep 30"]),
+        )
+        .expect("launch non-reading terminal");
+    let session = outcome["session_id"].as_str().unwrap();
+    let (_, epoch) = attach_writer(&mut control, session, "writer");
+    std::thread::sleep(Duration::from_millis(100));
+
+    let mut stalled = false;
+    for i in 0..16 {
+        let reply = control
+            .request(
+                "session.input",
+                json!({
+                    "session_id": session, "epoch": epoch,
+                    "input_id": format!("fill-{i}"), "data_b64": b64(&vec![b'x'; 4096]),
+                }),
+            )
+            .expect("prefill input");
+        if reply["queued"] == true {
+            stalled = true;
+            break;
+        }
+    }
+    assert!(stalled, "PTY must be blocked before probing cancellation");
+
+    let input_id = control.next_request_id();
+    control.fire(
+        "session.input",
+        json!({
+            "session_id": session, "epoch": epoch,
+            "input_id": "pending-close", "data_b64": b64(b"later"),
+        }),
+    );
+    let cancel_id = control.next_request_id();
+    control.fire(
+        "workload.cancel",
+        json!({
+            "request_id": uuid_v4(), "workload_id": outcome["workload_id"],
+        }),
+    );
+    let response = control
+        .wait_fired(&input_id, Duration::from_secs(10))
+        .expect("input response")
+        .expect_err("closed PTY must not claim the input is queued");
+    assert_eq!(response["code"], "INPUT_OUTCOME_UNKNOWN", "{response}");
+    control
+        .wait_fired(&cancel_id, Duration::from_secs(10))
+        .expect("cancel response")
+        .expect("cancel succeeds");
+}

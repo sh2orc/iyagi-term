@@ -25,19 +25,19 @@
 //! their real types land, adapters replace them without touching this loop.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use term_contracts::ids::SessionId;
 use term_contracts::session::limits::OUTPUT_HIGH_BYTES;
 
 use crate::input::{
-    Clock, DedupBegin, InputChunk, InputDedup, InputOutcome, InputQueue, InputQueueError,
-    ResizeCoalescer, SystemClock,
+    ChunkGuard, Clock, DedupBegin, GuardRefusal, InputChunk, InputDedup, InputOutcome,
+    InputQueue, InputQueueError, ResizeCoalescer, SystemClock,
 };
-use crate::pty::{validate_size, PtyHandle};
+use crate::pty::{validate_size, GuardedAttempt, PtyHandle};
 
 /// Control mailbox capacity (spec §2: 128 control slots per actor).
 pub const CONTROL_MAILBOX: usize = 128;
@@ -136,6 +136,7 @@ fn journal_stash_push(
     stash_bytes: &mut usize,
     dropped_bytes: &mut u64,
     item: StashItem,
+    shared: &Shared,
 ) {
     let mut len = stash_item_len(&item);
     *stash_bytes += len;
@@ -146,6 +147,9 @@ fn journal_stash_push(
                 len = stash_item_len(&front);
                 *stash_bytes -= len;
                 *dropped_bytes += len as u64;
+                if let StashItem::Output(bytes) = &front {
+                    shared.note_output_lost(bytes.len());
+                }
             }
             None => break,
         }
@@ -367,13 +371,27 @@ pub enum ActorError {
     Input(#[from] InputQueueError),
     #[error("session is shutting down")]
     ShuttingDown,
+    #[error("terminal input write outcome is unknown; do not automatically retry")]
+    InputOutcomeUnknown,
     /// The foreground program has not read its tty input for `blocked_ms`
     /// (queue full in raw mode: hung, busy or stopped). New input is refused
     /// instead of piling up behind the stalled write (it would otherwise be
     /// acknowledged as queued and land, all at once, much later).
     #[error("terminal input stalled for {blocked_ms} ms: the program is not reading input")]
     InputStalled { blocked_ms: u64 },
+    /// Review-gated input refused; no byte of it was written.
+    #[error("review-gated input refused before any byte was written: {0:?}")]
+    Refused(GuardRefusal),
 }
+
+/// How long the RPC side waits past a guarded chunk's deadline before it
+/// abandons the chunk (the writer may be busy with earlier input).
+const GUARDED_REPLY_GRACE: Duration = Duration::from_millis(250);
+/// Wait for the tail of a guarded chunk whose first bytes are committed.
+const GUARDED_TAIL_WAIT: Duration = Duration::from_secs(2);
+/// Backoff while a guarded chunk waits for room in the tty input queue.
+const GUARDED_RETRY_MIN_MS: u64 = 5;
+const GUARDED_RETRY_MAX_MS: u64 = 50;
 
 /// A write stalled this long (tty input queue full, no progress) makes the
 /// handle refuse new input with [`ActorError::InputStalled`].
@@ -389,6 +407,60 @@ pub enum InputReply {
     Written { bytes: u32 },
     /// Duplicate input_id: nothing new written, remembered outcome returned.
     Replayed { outcome: InputOutcome },
+}
+
+/// Writes a review-gated chunk (writer thread). Nothing is written unless, at
+/// the write itself, every byte the reader took from the PTY carries a journal
+/// seq, none of those records is newer than the reviewed seq, no output waits
+/// in the kernel, and the caller's condition holds. Once the first byte is in,
+/// the rest of the same reviewed input follows like normal input.
+fn write_guarded_chunk(
+    pty: &PtyHandle,
+    shared: &Shared,
+    chunk: &InputChunk,
+    guard: &ChunkGuard,
+) -> InputOutcome {
+    if !guard.claim() {
+        return InputOutcome::Refused(GuardRefusal::Expired);
+    }
+    let mut backoff_ms = GUARDED_RETRY_MIN_MS;
+    loop {
+        let now = Instant::now();
+        if now >= guard.deadline() {
+            return InputOutcome::Refused(GuardRefusal::Expired);
+        }
+        let attempt = pty.try_guarded_write(&chunk.bytes, |intake_bytes| {
+            // `journaled_bytes` is published after `last_output_seq`, so once
+            // it matches the intake count the seq load sees the newest record.
+            if shared.journaled_bytes.load(Ordering::Acquire) != intake_bytes
+                || shared.last_output_seq.load(Ordering::Acquire) > guard.expected_output_seq()
+            {
+                return Err(GuardRefusal::OutputChanged);
+            }
+            if guard.allowed() {
+                Ok(())
+            } else {
+                Err(GuardRefusal::NotAllowed)
+            }
+        });
+        match attempt {
+            GuardedAttempt::Written(n) if n >= chunk.bytes.len() => {
+                return InputOutcome::Accepted(n as u32)
+            }
+            GuardedAttempt::Written(n) => {
+                return match pty.write_input(&chunk.bytes[n..]) {
+                    Ok(rest) => InputOutcome::Accepted((n + rest) as u32),
+                    Err(_) => InputOutcome::Unknown,
+                };
+            }
+            GuardedAttempt::WouldBlock => {
+                let left = guard.deadline().saturating_duration_since(now);
+                std::thread::sleep(Duration::from_millis(backoff_ms).min(left));
+                backoff_ms = (backoff_ms * 2).min(GUARDED_RETRY_MAX_MS);
+            }
+            GuardedAttempt::Refused(refusal) => return InputOutcome::Refused(refusal),
+        }
+    }
 }
 
 /// Runs a queued command as text, a pause, and Enter without allowing another
@@ -501,9 +573,31 @@ struct Shared {
     /// the pty open.
     #[cfg(unix)]
     pty: std::sync::Weak<PtyHandle>,
+    /// Output bytes accounted for in the journal (guarded writes compare this
+    /// with the pty's intake count): journaled, or lost from a degraded
+    /// journal's stash ([`Shared::note_output_lost`]).
+    journaled_bytes: AtomicU64,
+    /// Seq of the newest journaled OUTPUT record (resizes excluded); 0 = none.
+    last_output_seq: AtomicU64,
 }
 
 impl Shared {
+    /// Publish one journaled output record: seq first, byte count second
+    /// (the guarded check reads them in the opposite order).
+    fn note_output_journaled(&self, seq: u64, len: usize) {
+        self.last_output_seq.store(seq, Ordering::Release);
+        self.journaled_bytes.fetch_add(len as u64, Ordering::AcqRel);
+    }
+
+    /// Output dropped from the degraded-journal stash never gets a seq. It
+    /// sits right after the newest assigned seq, so a review at or before that
+    /// seq stays refused, while one that saw a later record can still pass.
+    fn note_output_lost(&self, len: usize) {
+        let next = self.status.lock().unwrap_or_else(|p| p.into_inner()).last_seq + 1;
+        self.last_output_seq.fetch_max(next, Ordering::AcqRel);
+        self.journaled_bytes.fetch_add(len as u64, Ordering::AcqRel);
+    }
+
     fn wake_actor(&self) {
         if let Some(thread) = self.actor_thread.get() {
             thread.unpark();
@@ -570,7 +664,7 @@ impl SessionActorHandle {
     /// `write_input` + 완료 대기(W2: `session.input` 완료 응답 — ADR-5).
     /// enqueue **전에** 대기자를 등록해 완료 경쟁을 없앤다. `timeout` 안에
     /// PTY 쓰기가 끝나면 `Written`(실제 기록 바이트), 못 끝나면 `Queued`
-    /// (정직한 종전 응답), 쓰기 실패는 `Queued`로 표면화된다(입력 경로는
+    /// (정직한 종전 응답), 쓰기 실패는 결과 불명 오류로 표면화한다(입력 경로는
     /// 재전송하지 않는다 — §6).
     pub fn write_input_await(
         &self,
@@ -601,6 +695,68 @@ impl SessionActorHandle {
         data.extend_from_slice(text);
         data.push(b'\r');
         self.write_input_await_inner(input_id, &data, Some(delay), timeout)
+    }
+
+    /// Review-gated input (`summary.draft_send`). `data` (≤ 4 KiB) is written
+    /// only if, at the write itself, no output newer than
+    /// `expected_output_seq` exists — journaled, read but not yet journaled,
+    /// or still pending in the kernel — and `allowed` holds; the writer checks
+    /// both while output intake is fenced, so new output cannot slip between
+    /// the check and the write. `window` bounds how long the program may take
+    /// to accept the first byte. The answer is definite: `Written`,
+    /// [`ActorError::Refused`] or another refusal (nothing written), or
+    /// [`ActorError::InputOutcomeUnknown`] (the tail of a committed chunk
+    /// failed or is still pending). A duplicate id replays its outcome.
+    pub fn write_input_guarded_await(
+        &self,
+        input_id: &str,
+        data: &[u8],
+        expected_output_seq: u64,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+        window: Duration,
+    ) -> Result<InputReply, ActorError> {
+        let mut dedup = self.shared.dedup.lock().unwrap_or_else(|p| p.into_inner());
+        if let DedupBegin::Replay(outcome) = dedup.begin(input_id) {
+            return Ok(InputReply::Replayed { outcome });
+        }
+        if let Err(e) = self.refuse_if_stalled() {
+            dedup.abort(input_id);
+            return Err(e);
+        }
+        let guard = ChunkGuard::new(expected_output_seq, allowed, Instant::now() + window);
+        let rx = self.shared.completions.register(input_id);
+        if let Err(e) = self.input.try_enqueue_guarded(input_id, data, guard.clone()) {
+            self.shared.completions.unregister(input_id);
+            dedup.abort(input_id);
+            return Err(ActorError::Input(e));
+        }
+        drop(dedup);
+        let finish = |outcome| match outcome {
+            InputOutcome::Accepted(bytes) => Ok(InputReply::Written { bytes }),
+            InputOutcome::Refused(refusal) => Err(ActorError::Refused(refusal)),
+            InputOutcome::Unknown | InputOutcome::InFlight => Err(ActorError::InputOutcomeUnknown),
+        };
+        if let Ok(outcome) = rx.recv_timeout(window + GUARDED_REPLY_GRACE) {
+            return finish(outcome);
+        }
+        if guard.abandon() {
+            // The writer never reached the chunk and now never will write it.
+            self.shared.completions.unregister(input_id);
+            self.shared
+                .dedup
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .refused(input_id, GuardRefusal::Expired);
+            return Err(ActorError::Refused(GuardRefusal::Expired));
+        }
+        // Claimed: the first attempt ends by the deadline, so only the tail of
+        // a committed chunk can still be running.
+        let outcome = rx.recv_timeout(GUARDED_TAIL_WAIT);
+        self.shared.completions.unregister(input_id);
+        match outcome {
+            Ok(outcome) => finish(outcome),
+            Err(_) => Err(ActorError::InputOutcomeUnknown),
+        }
     }
 
     fn write_input_await_inner(
@@ -639,9 +795,12 @@ impl SessionActorHandle {
         drop(dedup);
         match rx.recv_timeout(timeout) {
             Ok(InputOutcome::Accepted(n)) => Ok(InputReply::Written { bytes: n }),
-            Ok(_) => Ok(InputReply::Queued {
+            Ok(InputOutcome::Unknown) => Err(ActorError::InputOutcomeUnknown),
+            Ok(InputOutcome::InFlight) => Ok(InputReply::Queued {
                 bytes: data.len() as u32,
             }),
+            // Only review-gated chunks are refused; this chunk had no guard.
+            Ok(InputOutcome::Refused(refusal)) => Err(ActorError::Refused(refusal)),
             Err(_) => {
                 // 타임아웃/송신자 소멸: 큐가 shutdown되면 남은 청크는
                 // 영영 `complete()`에 닿지 않는다 — 대기자를 여기서 거둔다.
@@ -881,6 +1040,8 @@ pub fn start(
             journal_error: None,
         }),
         dedup: Arc::clone(&dedup),
+        journaled_bytes: AtomicU64::new(0),
+        last_output_seq: AtomicU64::new(0),
     });
 
     let input = Arc::new(InputQueue::new());
@@ -946,6 +1107,7 @@ pub fn start(
     let writer_dedup = Arc::clone(&dedup);
     let writer_input = Arc::clone(&input);
     let writer_completions = Arc::clone(&completions);
+    let writer_shared = Arc::clone(&shared);
     let writer_thread = std::thread::Builder::new()
         .name(format!("pty-writer-{session_id}"))
         .spawn(move || {
@@ -955,20 +1117,24 @@ pub fn start(
                 };
                 // One outstanding write at a time: this thread is the only
                 // producer of pty writes, and it writes one whole chunk.
-                let outcome = match write_queued_input(
-                    &chunk,
-                    |bytes| writer_pty.write_input(bytes),
-                    std::thread::sleep,
-                ) {
-                    Ok(n) => InputOutcome::Accepted(n as u32),
-                    // Write failed after (at most partial) bytes went out:
-                    // outcome unknown, bridge never re-sends automatically.
-                    Err(_) => InputOutcome::Unknown,
+                let outcome = match &chunk.guard {
+                    Some(guard) => write_guarded_chunk(&writer_pty, &writer_shared, &chunk, guard),
+                    None => match write_queued_input(
+                        &chunk,
+                        |bytes| writer_pty.write_input(bytes),
+                        std::thread::sleep,
+                    ) {
+                        Ok(n) => InputOutcome::Accepted(n as u32),
+                        // Write failed after (at most partial) bytes went out:
+                        // outcome unknown, bridge never re-sends automatically.
+                        Err(_) => InputOutcome::Unknown,
+                    },
                 };
                 let mut dedup = writer_dedup.lock().unwrap_or_else(|p| p.into_inner());
                 match outcome {
                     InputOutcome::Accepted(n) => dedup.complete(&chunk.input_id, n),
                     InputOutcome::Unknown => dedup.unknown(&chunk.input_id),
+                    InputOutcome::Refused(refusal) => dedup.refused(&chunk.input_id, refusal),
                     InputOutcome::InFlight => unreachable!("writer maps to final outcomes"),
                 }
                 // 쓰기 완료 대기자에게 fan-out(W2: write_input_await).
@@ -1047,6 +1213,7 @@ pub fn start(
                                 cols: initial_cols,
                                 rows: initial_rows,
                             },
+                            &loop_shared,
                         );
                     }
                     journal_err = Some(e.to_string());
@@ -1142,6 +1309,7 @@ pub fn start(
                                 match journal.append_output(&bytes) {
                                     Ok(seq) => {
                                         pending_bytes += bytes.len();
+                                        loop_shared.note_output_journaled(seq, bytes.len());
                                         loop_shared.update_status(|s| s.last_seq = seq);
                                         pending.push_back(ActorEvent {
                                             seq,
@@ -1159,6 +1327,7 @@ pub fn start(
                                                 &mut journal_stash_bytes,
                                                 &mut journal_dropped_bytes,
                                                 StashItem::Output(bytes),
+                                                &loop_shared,
                                             );
                                         }
                                         journal_err =
@@ -1178,6 +1347,7 @@ pub fn start(
                                     &mut journal_stash_bytes,
                                     &mut journal_dropped_bytes,
                                     StashItem::Output(bytes),
+                                    &loop_shared,
                                 );
                             }
                         }
@@ -1214,6 +1384,7 @@ pub fn start(
                                 match item {
                                     StashItem::Output(bytes) => {
                                         pending_bytes += bytes.len();
+                                        loop_shared.note_output_journaled(seq, bytes.len());
                                         pending.push_back(ActorEvent {
                                             seq,
                                             epoch: current_epoch.clone(),
@@ -1282,6 +1453,7 @@ pub fn start(
                                 &mut journal_stash_bytes,
                                 &mut journal_dropped_bytes,
                                 StashItem::Resize { cols, rows },
+                                &loop_shared,
                             );
                         }
                     }
@@ -1519,6 +1691,74 @@ mod completion_tests {
     use std::cell::RefCell;
     use std::time::Duration;
 
+    #[cfg(unix)]
+    #[test]
+    fn closed_pty_reports_waiting_write_as_unknown_instead_of_queued() {
+        use std::collections::BTreeMap;
+        use std::time::Instant;
+
+        struct ReadySink(std::sync::mpsc::Sender<()>);
+        impl OutputSink for ReadySink {
+            fn can_send(&self) -> bool {
+                true
+            }
+            fn emit(&mut self, event: ActorEvent) {
+                if let ActorEventKind::Output(data) = event.kind {
+                    if data.windows(5).any(|part| part == b"READY") {
+                        let _ = self.0.send(());
+                    }
+                }
+            }
+        }
+
+        let args = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "stty raw -echo; echo READY; exec sleep 30".into(),
+        ];
+        let pty = Arc::new(
+            PtyHandle::spawn(80, 24, "/bin/sh", &args, &BTreeMap::new(), &[], None).unwrap(),
+        );
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let mut config = SessionActorConfig::new(SessionId::generate(), 80, 24, Arc::clone(&pty));
+        config.sink = Box::new(ReadySink(ready_tx));
+        let (handle, join) = start(config);
+        let handle = Arc::new(handle);
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("raw terminal ready");
+
+        for i in 0..8 {
+            handle
+                .write_input(&format!("fill-{i}"), &[b'x'; 4096])
+                .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while handle.input_blocked_for().is_none() {
+            assert!(Instant::now() < deadline, "PTY input did not stall");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pending_handle = Arc::clone(&handle);
+        let pending = std::thread::spawn(move || {
+            pending_handle.write_input_await("probe", b"later", Duration::from_secs(5))
+        });
+        while handle.shared.dedup.lock().unwrap().get("probe") != Some(InputOutcome::InFlight) {
+            assert!(Instant::now() < deadline, "probe was not queued");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pty.close();
+        let result = pending.join().unwrap();
+        handle.cancel();
+        let _ = join.join();
+        assert_eq!(result, Err(ActorError::InputOutcomeUnknown));
+        assert_eq!(
+            handle.write_input("probe", b"later").unwrap(),
+            InputReply::Replayed {
+                outcome: InputOutcome::Unknown
+            }
+        );
+    }
+
     #[test]
     fn automated_text_and_enter_are_distinct_ordered_writes() {
         let delay = Duration::from_millis(500);
@@ -1526,6 +1766,7 @@ mod completion_tests {
             input_id: "automatic".into(),
             bytes: b"prompt\r".to_vec(),
             submit_delay: Some(delay),
+            guard: None,
         };
         let events = RefCell::new(Vec::new());
         let count = write_queued_input(
@@ -1560,6 +1801,7 @@ mod completion_tests {
             input_id: "automatic".into(),
             bytes: b"prompt\r".to_vec(),
             submit_delay: Some(Duration::from_millis(500)),
+            guard: None,
         };
         let writes = RefCell::new(0);
         let result = write_queued_input(
@@ -1580,6 +1822,7 @@ mod completion_tests {
             input_id: "manual".into(),
             bytes: b"prompt\r".to_vec(),
             submit_delay: None,
+            guard: None,
         };
         let writes = RefCell::new(Vec::new());
         write_queued_input(
@@ -1650,5 +1893,45 @@ mod completion_tests {
             b.recv_timeout(Duration::from_secs(1)),
             Ok(InputOutcome::Unknown)
         );
+    }
+
+    #[test]
+    fn output_lost_from_the_stash_counts_as_output_right_after_the_newest_seq() {
+        let (control_tx, _control_rx) = std::sync::mpsc::sync_channel(1);
+        let session_id = SessionId::generate();
+        let shared = Shared {
+            session_id: session_id.clone(),
+            control_tx,
+            actor_thread: OnceLock::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            completions: Arc::new(WriteCompletions::new()),
+            input_blocked: Arc::new(AtomicU64::new(0)),
+            #[cfg(unix)]
+            pty: std::sync::Weak::new(),
+            status: Mutex::new(SessionStatus {
+                session_id,
+                lifecycle: SessionLifecycle::Running,
+                epoch: "e".into(),
+                exit_code: None,
+                cancelled: false,
+                descendants_remaining: false,
+                root_exited: false,
+                last_seq: 7,
+                journal_error: None,
+            }),
+            dedup: Arc::new(Mutex::new(InputDedup::new())),
+            journaled_bytes: AtomicU64::new(0),
+            last_output_seq: AtomicU64::new(5),
+        };
+        let (mut stash, mut stash_bytes, mut dropped) = (VecDeque::new(), 0usize, 0u64);
+        let mut push = |item| journal_stash_push(&mut stash, &mut stash_bytes, &mut dropped, item, &shared);
+        push(StashItem::Resize { cols: 80, rows: 24 });
+        push(StashItem::Output(vec![b'x'; 600 * 1024]));
+        assert_eq!(shared.journaled_bytes.load(Ordering::Acquire), 0, "nothing lost yet");
+        // Overflow drops the resize and the first output (oldest first).
+        push(StashItem::Output(vec![b'y'; 600 * 1024]));
+        assert_eq!(dropped, 4 + 600 * 1024);
+        assert_eq!(shared.journaled_bytes.load(Ordering::Acquire), 600 * 1024, "only output bytes were read from the pty");
+        assert_eq!(shared.last_output_seq.load(Ordering::Acquire), 8, "lost output sits after seq 7");
     }
 }

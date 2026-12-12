@@ -2,6 +2,10 @@
 //! 있게 dispatch에서 분리했다. 세그먼트 파일 하나를 핸들 하나로 머리부터
 //! 레코드 단위로(CRC·seq 연속성 검증) 읽고, 디스크 읽기 자체를 남은 바이트
 //! 예산에서 자른다(`JournalReader::stream_bounded`).
+//!
+//! 비교와 발췌는 저장된 바이트가 아니라 화면에 보이는 글자로 한다(`ScreenText`).
+//! 일치는 여전히 출력 레코드 하나에 하나까지다 — 자동 입력·예약 명령의 통합
+//! 시험이 일치 수를 "그 글이 찍힌 레코드 수"로 센다.
 
 use std::path::Path;
 
@@ -77,14 +81,15 @@ fn scan_file(
         return true; // 열 수 없는 파일(회전 중 잠깐 없음 등) — 넘어간다
     };
     let mut match_cap_hit = false;
+    let mut screen = ScreenText::default();
     // 손상(헤더·CRC·seq 틈)을 만나면 이 파일은 거기까지 — 다음 세그먼트는 본다.
     for record in stream.by_ref().map_while(Result::ok) {
         if record.kind != JournalRecordKind::Output {
             continue;
         }
-        let text = String::from_utf8_lossy(&record.payload);
+        let text = screen.record(&record.payload);
         let haystack = if params.case_sensitive {
-            text.clone().into_owned()
+            text.clone()
         } else {
             text.to_lowercase()
         };
@@ -109,6 +114,136 @@ fn scan_file(
         return false;
     }
     true
+}
+
+/// 출력 바이트를 화면에 보이는 글자로 바꾼다(검색·발췌용). 이스케이프 시퀀스(색·모드·
+/// 제목·링크 주소·그림 데이터)와 제어 문자는 버린다. 줄바꿈·CR·세로 이동은 줄을, 가로 이동은
+/// 칸을 띄우고, 뒤로 가기(BS·CUB)는 그 레코드에서 쓴 글자를 지운다 — 줄 편집기가 다시 쓴 줄과
+/// 진행 표시가 화면처럼 남는다. 레코드 경계에서 잘린 시퀀스와 UTF-8 글자는 다음 레코드로 잇는다.
+#[derive(Default)]
+struct ScreenText {
+    state: Escape,
+    /// CSI 첫 매개변수(CUB 칸 수), 둘째 매개변수부터는 세지 않는다.
+    count: u16,
+    counted: bool,
+    /// `?`·`>` 같은 사설 표지나 중간 바이트가 붙은 CSI — 커서 이동이 아니다.
+    private: bool,
+    /// 레코드 끝에서 잘린 UTF-8 글자의 앞 바이트.
+    pending: Vec<u8>,
+}
+
+#[derive(Default, Clone, Copy)]
+enum Escape {
+    #[default]
+    Ground,
+    Esc,
+    Intermediate,
+    Csi,
+    /// OSC·DCS·SOS·PM·APC 본문 — BEL이나 ST(ESC \\)까지 버린다.
+    Text,
+    TextEsc,
+}
+
+impl ScreenText {
+    fn record(&mut self, payload: &[u8]) -> String {
+        let mut out = std::mem::take(&mut self.pending);
+        for &byte in payload {
+            self.byte(byte, &mut out);
+        }
+        let complete = out.len() - incomplete_tail(&out);
+        self.pending = out.split_off(complete);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn byte(&mut self, byte: u8, out: &mut Vec<u8>) {
+        // 시퀀스를 끊은 바이트는 바탕 상태에서 다시 읽는다(xterm처럼 ESC가 문자열을 끝낸다).
+        loop {
+            match (self.state, byte) {
+                (Escape::Ground, 0x1b) => self.state = Escape::Esc,
+                (Escape::Ground, b'\n' | b'\r' | 0x0b | 0x0c) => out.push(b'\n'),
+                (Escape::Ground, b'\t') => out.push(b'\t'),
+                (Escape::Ground, 0x08) => erase(out, 1),
+                (Escape::Ground, 0x00..=0x1f | 0x7f) => {}
+                (Escape::Ground, _) => out.push(byte),
+                (Escape::Esc, b'[') => {
+                    (self.count, self.counted, self.private) = (0, false, false);
+                    self.state = Escape::Csi;
+                }
+                (Escape::Esc, b']' | b'P' | b'X' | b'^' | b'_') => self.state = Escape::Text,
+                (Escape::Esc, 0x20..=0x2f) => self.state = Escape::Intermediate,
+                (Escape::Esc, 0x30..=0x7e) => {
+                    self.state = Escape::Ground;
+                    if matches!(byte, b'D' | b'E' | b'M') {
+                        out.push(b'\n'); // IND·NEL·RI
+                    }
+                }
+                (Escape::Intermediate, 0x20..=0x2f) => {}
+                (Escape::Intermediate, 0x30..=0x7e) => self.state = Escape::Ground,
+                (Escape::Csi, b'0'..=b'9') => {
+                    if !self.counted {
+                        self.count = self
+                            .count
+                            .saturating_mul(10)
+                            .saturating_add(u16::from(byte - b'0'));
+                    }
+                }
+                (Escape::Csi, b';' | b':') => self.counted = true,
+                (Escape::Csi, 0x3c..=0x3f | 0x20..=0x2f) => self.private = true,
+                (Escape::Csi, 0x40..=0x7e) => {
+                    self.state = Escape::Ground;
+                    match byte {
+                        b'A' | b'B' | b'E' | b'F' | b'H' | b'f' | b'd' | b'e' => out.push(b'\n'),
+                        b'C' | b'G' | b'`' | b'a' | b'I' => out.push(b' '),
+                        b'D' if !self.private => erase(out, usize::from(self.count.max(1))),
+                        _ => {}
+                    }
+                }
+                (Escape::Csi, 0x1b) => self.state = Escape::Esc,
+                (Escape::Text, 0x07) => self.state = Escape::Ground,
+                (Escape::Text, 0x1b) => self.state = Escape::TextEsc,
+                (Escape::Text, _) => {}
+                (Escape::TextEsc, b'\\') => self.state = Escape::Ground,
+                (Escape::TextEsc, _) => {
+                    self.state = Escape::Esc;
+                    continue;
+                }
+                (Escape::Esc | Escape::Intermediate | Escape::Csi, _) => {
+                    self.state = Escape::Ground;
+                    continue;
+                }
+            }
+            return;
+        }
+    }
+}
+
+/// 이 레코드에서 쓴 글자를 뒤에서부터 지운다(줄 머리에서 멈춘다).
+fn erase(out: &mut Vec<u8>, chars: usize) {
+    for _ in 0..chars {
+        if matches!(out.last(), None | Some(b'\n')) {
+            return;
+        }
+        // UTF-8 이어지는 바이트를 걷어 내고 첫 바이트까지 지운다.
+        while out.pop().is_some_and(|byte| byte & 0xc0 == 0x80) {}
+    }
+}
+
+/// 끝에 걸린 미완성 UTF-8 글자의 바이트 수(없으면 0).
+fn incomplete_tail(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let byte = bytes[bytes.len() - back];
+        if byte & 0xc0 == 0x80 {
+            continue;
+        }
+        let width = match byte {
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf7 => 4,
+            _ => 1,
+        };
+        return if width > back { back } else { 0 };
+    }
+    0
 }
 
 /// 일치 위치를 포함하는 줄 발췌(상한 240자, char 경계 방어 포함).
@@ -320,5 +455,81 @@ mod tests {
         assert!(outcome.matches.is_empty());
         assert!(!outcome.truncated);
         assert_eq!(outcome.scanned_bytes, 0);
+    }
+
+    /// 출력 레코드들로 저널 하나를 만들어 찾는다(대소문자 무시 — 앱이 보내는 값).
+    fn search_outputs(outputs: &[&[u8]], query: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("screen.mtj");
+        let mut writer = JournalWriter::open(&base, uuid::Uuid::new_v4()).unwrap();
+        writer.append_resize(80, 24).unwrap();
+        for output in outputs {
+            writer.append_output(output).unwrap();
+        }
+        drop(writer);
+        let outcome = scan_journal(&base, &params(), &query.to_lowercase());
+        outcome.matches.into_iter().map(|(_, line)| line).collect()
+    }
+
+    /// 색·굵기 코드 사이의 글도 화면에 보이는 그대로 찾고, 발췌에 이스케이프가 남지 않는다.
+    /// 예전에는 저장된 바이트를 그대로 비교해 색이 바뀌는 곳에 걸친 문구를 못 찾았고,
+    /// 찾더라도 발췌의 절반가량이 `[1m` 같은 찌꺼기였다.
+    #[test]
+    fn styled_output_is_searched_and_quoted_as_it_looks() {
+        let rustc = b"\x1b[0m\x1b[1m\x1b[38;5;9merror[E0308]\x1b[0m\x1b[0m\x1b[1m: mismatched types\x1b[0m\r\n";
+        assert_eq!(
+            search_outputs(&[rustc], "error[E0308]: mismatched"),
+            ["error[E0308]: mismatched types"]
+        );
+        let highlighted = b"$ \x1b[32mcargo\x1b[39m \x1b[4mtest\x1b[24m --all\r\n";
+        assert_eq!(
+            search_outputs(&[highlighted], "cargo test"),
+            ["$ cargo test --all"]
+        );
+    }
+
+    /// 제목·링크 주소처럼 화면에 그려지지 않는 시퀀스 안의 글은 일치가 아니다.
+    #[test]
+    fn text_inside_invisible_sequences_is_not_a_match() {
+        let title = b"\x1b]0;needle in the title\x07plain output\r\n";
+        let link = b"see \x1b]8;;https://example.com/needle\x1b\\the docs\x1b]8;;\x1b\\ here\r\n";
+        let image = b"\x1b_Gf=100;bmVlZGxl-needle\x1b\\done\r\n";
+        assert!(search_outputs(&[title, link, image], "needle").is_empty());
+        assert_eq!(search_outputs(&[link], "the docs"), ["see the docs here"]);
+    }
+
+    /// 레코드 경계에서 잘린 이스케이프 시퀀스와 한글 글자도 이어서 읽는다 — 다음 레코드의
+    /// 발췌가 `1m`이나 `\u{FFFD}`로 시작하지 않는다.
+    #[test]
+    fn sequences_and_characters_split_across_records_are_joined() {
+        let korean = "검색어 needle".as_bytes();
+        let split = 2; // "검"의 세 바이트 가운데 두 바이트만 앞 레코드에 있다.
+        let lines = search_outputs(
+            &[b"prompt\r\n", b"plain \x1b[3", b"1mneedle\x1b[0m\r\n"],
+            "needle",
+        );
+        assert_eq!(lines, ["needle"]);
+        let lines = search_outputs(&[&korean[..split], &korean[split..]], "needle");
+        assert_eq!(lines, ["검색어 needle"]);
+    }
+
+    /// 줄 편집기와 진행 표시는 커서를 뒤로 옮겨 다시 쓴다 — 발췌는 다시 쓴 뒤의 화면이고,
+    /// 커서를 옮긴 자리는 글을 붙이지 않고 띄운다.
+    #[test]
+    fn cursor_moves_leave_the_redrawn_screen_text() {
+        // zsh 구문 강조: 친 글자를 지우고(BS) 색을 바꿔 다시 쓴다.
+        let redraw = b"$ carg\x08\x08\x08\x08\x1b[32mcargo\x1b[39m test\r\n";
+        assert_eq!(search_outputs(&[redraw], "cargo test"), ["$ cargo test"]);
+        // 진행 표시: 세 칸 뒤로(CUB) 가서 숫자만 바꾼다.
+        let progress = b"Downloading 50%\x1b[3D100%\r\n";
+        assert_eq!(
+            search_outputs(&[progress], "downloading"),
+            ["Downloading 100%"]
+        );
+        // 전체 화면 프로그램: 자리 이동(CUP)은 줄을, 앞으로 건너뛰기(CUF)는 칸을 띄운다.
+        let tui = b"\x1b[2;1Hleft pane\x1b[2;40Hright\x1b[5Cpane";
+        assert!(search_outputs(&[tui], "paneright").is_empty());
+        assert_eq!(search_outputs(&[tui], "right pane"), ["right pane"]);
+        assert_eq!(search_outputs(&[tui], "left"), ["left pane"]);
     }
 }

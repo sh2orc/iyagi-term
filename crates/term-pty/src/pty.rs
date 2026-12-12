@@ -24,6 +24,11 @@ use std::sync::{Mutex, MutexGuard};
 use portable_pty::{native_pty_system, Child, CommandBuilder, ExitStatus, MasterPty, PtySize};
 use term_contracts::session::limits::{TERMINAL_MAX_DIM, TERMINAL_MIN_DIM};
 
+use crate::input::GuardRefusal;
+
+#[path = "spawn_order.rs"]
+mod spawn_order;
+
 #[derive(Debug, thiserror::Error)]
 pub enum PtyError {
     #[error("pty open failed: {0}")]
@@ -136,8 +141,9 @@ fn effective_locale_vars(env_overrides: &BTreeMap<String, String>) -> [Option<St
 }
 
 /// The LC_CTYPE default to layer onto the child, if any:
-/// - explicit `LC_ALL`/`LC_CTYPE` anywhere → `None` (a caller who pinned the
-///   charset, UTF-8 or not, is respected — same policy as color overrides);
+/// - nonempty `LC_ALL` or explicit `LC_CTYPE` → `None` (a caller who pinned
+///   the charset, UTF-8 or not, is respected — same policy as color overrides);
+///   An empty `LC_ALL` does not override `LC_CTYPE` in POSIX locale selection.
 /// - `LANG` already UTF-8 → `None`;
 /// - no locale variables at all (GUI launch) or a non-UTF-8 `LANG` such as
 ///   `C`/`ko_KR.EUC-KR` → the platform UTF-8 default (POSIX: LC_CTYPE beats
@@ -148,7 +154,7 @@ pub(crate) fn utf8_ctype_default(
 ) -> Option<String> {
     let platform_default = platform_default?;
     let [lc_all, lc_ctype, lang] = vars;
-    if lc_all.is_some() || lc_ctype.is_some() {
+    if lc_all.as_ref().is_some_and(|value| !value.is_empty()) || lc_ctype.is_some() {
         return None;
     }
     match lang {
@@ -273,6 +279,35 @@ pub struct PtyHandle {
     /// — the foreground program is not reading (hung, busy, stopped). See
     /// [`PtyHandle::input_blocked_marker`].
     input_blocked_since: std::sync::Arc<AtomicU64>,
+    /// Shared with every [`PollingReader`]; see [`PtyHandle::try_guarded_write`].
+    #[cfg(unix)]
+    intake: std::sync::Arc<IntakeFence>,
+    /// The master took O_NONBLOCK, so no write can block while the intake
+    /// fence is held.
+    #[cfg(unix)]
+    nonblocking: bool,
+}
+
+/// One [`PtyHandle::try_guarded_write`] attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardedAttempt {
+    /// `n` (≥ 1) bytes reached the PTY: the input is committed.
+    Written(usize),
+    /// The tty input queue is full; nothing was written.
+    WouldBlock,
+    /// Pending output, a failed check or an unusable PTY; nothing was written.
+    Refused(GuardRefusal),
+}
+
+/// Unix output-intake fence. A [`PollingReader`] holds `lock` around each
+/// non-blocking read of the master and counts what it took; a guarded write
+/// holds it while it proves no output is pending and writes, so the reader
+/// cannot consume output between that proof and the write.
+#[cfg(unix)]
+#[derive(Default)]
+struct IntakeFence {
+    lock: Mutex<()>,
+    bytes_read: AtomicU64,
 }
 
 /// Monotonic millisecond clock shared by the input-stall marker.
@@ -366,6 +401,7 @@ impl ReaderStop {
 struct PollingReader {
     fd: std::os::unix::io::RawFd,
     stop: std::sync::Arc<ReaderStop>,
+    intake: std::sync::Arc<IntakeFence>,
     /// The stop pipe misbehaved (readable without the flag set): poll the
     /// master alone on the bounded step from then on.
     step_fallback: bool,
@@ -437,8 +473,17 @@ impl Read for PollingReader {
             // said readable). Treat it like a poll timeout and go around
             // again; the writer side handles the flag symmetrically with
             // its own bounded WouldBlock retry.
-            // SAFETY: `buf` is a valid writable slice of `buf.len()` bytes.
-            let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+            let n = {
+                // Read and count under the fence: a guarded write must never
+                // see output gone from the kernel but not yet counted.
+                let _fence = self.intake.lock.lock().unwrap_or_else(|p| p.into_inner());
+                // SAFETY: `buf` is a valid writable slice of `buf.len()` bytes.
+                let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    self.intake.bytes_read.fetch_add(n as u64, Ordering::AcqRel);
+                }
+                n
+            };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 if matches!(
@@ -527,15 +572,15 @@ impl PtyHandle {
         if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
             cmd.cwd(dir);
         }
-        let child = pair.slave.spawn_command(cmd).map_err(spawn_error)?;
+        // Acquire the fallible writer before creating a child: otherwise a
+        // writer error can leave an untracked process after returning Err.
+        let (writer, child) = spawn_order::writer_before_spawn(
+            || pair.master.take_writer().map_err(|e| PtyError::Io(e.to_string())),
+            || pair.slave.spawn_command(cmd).map_err(spawn_error),
+        )?;
         // The first child now owns the slave side; keeping our slave open
         // would prevent EOF semantics, so drop it immediately after spawn.
         drop(pair.slave);
-        // Writer acquired ONCE, kept for the session lifetime.
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| PtyError::Io(e.to_string()))?;
         // Unix: the master's open file description goes non-blocking. A
         // blocking write into a full tty input queue (a raw-mode TUI that
         // stopped reading: hung, busy, SIGSTOPped) never returns — it held
@@ -547,19 +592,23 @@ impl PtyHandle {
         // and treats WouldBlock as "poll again". Failure to set it keeps
         // the old blocking behaviour.
         #[cfg(unix)]
-        if let Some(fd) = pair.master.as_raw_fd() {
-            // SAFETY: fcntl on a valid descriptor owned by the master.
-            let ok = unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
-            };
-            if !ok {
-                tracing::warn!(
-                    error = %std::io::Error::last_os_error(),
-                    "pty master could not be made non-blocking; input writes may block"
-                );
+        let nonblocking = match pair.master.as_raw_fd() {
+            Some(fd) => {
+                // SAFETY: fcntl on a valid descriptor owned by the master.
+                let ok = unsafe {
+                    let flags = libc::fcntl(fd, libc::F_GETFL);
+                    flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+                };
+                if !ok {
+                    tracing::warn!(
+                        error = %std::io::Error::last_os_error(),
+                        "pty master could not be made non-blocking; input writes may block"
+                    );
+                }
+                ok
             }
-        }
+            None => false,
+        };
         let pid = child.process_id();
         Ok(Self {
             master: Mutex::new(Some(pair.master)),
@@ -569,6 +618,10 @@ impl PtyHandle {
             input_blocked_since: std::sync::Arc::new(AtomicU64::new(0)),
             #[cfg(unix)]
             reader_stop: std::sync::Arc::new(ReaderStop::new()),
+            #[cfg(unix)]
+            intake: std::sync::Arc::new(IntakeFence::default()),
+            #[cfg(unix)]
+            nonblocking,
         })
     }
 
@@ -641,6 +694,7 @@ impl PtyHandle {
             Ok(Box::new(PollingReader {
                 fd: dup,
                 stop: std::sync::Arc::clone(&self.reader_stop),
+                intake: std::sync::Arc::clone(&self.intake),
                 step_fallback: false,
             }))
         }
@@ -714,6 +768,81 @@ impl PtyHandle {
             }
         }
         Ok(bytes.len())
+    }
+
+    /// One review-gated write attempt (writer thread only). Under the intake
+    /// fence it refuses if the kernel holds unread output, then lets `check`
+    /// judge the count of bytes the reader has taken, then makes a single
+    /// non-blocking write — no output can be consumed between the check and
+    /// the write. Nothing is written unless the result is `Written`.
+    #[cfg(unix)]
+    pub fn try_guarded_write(
+        &self,
+        bytes: &[u8],
+        check: impl FnOnce(u64) -> Result<(), GuardRefusal>,
+    ) -> GuardedAttempt {
+        if !self.nonblocking || bytes.is_empty() || self.reader_stop.is_stopped() {
+            return GuardedAttempt::Refused(GuardRefusal::Unavailable);
+        }
+        let _fence = self.intake.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let revents = {
+            let master = self.master.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(fd) = master.as_ref().and_then(|m| m.as_raw_fd()) else {
+                return GuardedAttempt::Refused(GuardRefusal::Unavailable);
+            };
+            let mut pending = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized pollfd; the master lock keeps `fd` open.
+            if unsafe { libc::poll(&mut pending, 1, 0) } < 0 {
+                return GuardedAttempt::Refused(GuardRefusal::Unavailable);
+            }
+            pending.revents
+        };
+        if revents & libc::POLLIN != 0 {
+            return GuardedAttempt::Refused(GuardRefusal::OutputChanged);
+        }
+        if revents != 0 {
+            // Hang-up or error: the session is ending.
+            return GuardedAttempt::Refused(GuardRefusal::Unavailable);
+        }
+        if let Err(refusal) = check(self.intake.bytes_read.load(Ordering::Acquire)) {
+            return GuardedAttempt::Refused(refusal);
+        }
+        let attempt = {
+            let mut writer = self.lock_writer();
+            match writer.as_mut() {
+                Some(writer) => writer.write(bytes),
+                None => return GuardedAttempt::Refused(GuardRefusal::Unavailable),
+            }
+        };
+        match attempt {
+            Ok(0) => GuardedAttempt::WouldBlock,
+            Ok(n) => GuardedAttempt::Written(n),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                GuardedAttempt::WouldBlock
+            }
+            // write(2) fails only when it transferred nothing.
+            Err(_) => GuardedAttempt::Refused(GuardRefusal::Unavailable),
+        }
+    }
+
+    /// ConPTY readers block inside ReadFile, so output intake cannot be
+    /// fenced against a write: review-gated input is unavailable.
+    #[cfg(not(unix))]
+    pub fn try_guarded_write(
+        &self,
+        _bytes: &[u8],
+        _check: impl FnOnce(u64) -> Result<(), GuardRefusal>,
+    ) -> GuardedAttempt {
+        GuardedAttempt::Refused(GuardRefusal::Unavailable)
     }
 
     /// Shared marker of the current input stall (read it with
@@ -887,6 +1016,95 @@ impl Read for ConPtyQueryResponder {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn writer_obtained_before_spawn_still_starts_pty() {
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf R".to_string(),
+        ];
+        let pty = PtyHandle::spawn(80, 24, "/bin/sh", &argv, &BTreeMap::new(), &[], None)
+            .expect("spawn shell");
+        let mut reader = pty.reader().expect("open reader");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut byte = [0];
+            let result = reader.read_exact(&mut byte).map(|_| byte[0]);
+            let _ = ready_tx.send(result);
+        });
+        let result = ready_rx.recv_timeout(std::time::Duration::from_secs(3));
+        let _ = pty.kill();
+        pty.close();
+        assert!(matches!(result, Ok(Ok(b'R'))), "unexpected PTY output: {result:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_reports_a_shell_exiting_without_input() {
+        let argv = vec!["/bin/sh".to_string(), "-c".to_string(), "exit 0".to_string()];
+        let pty = PtyHandle::spawn(80, 24, "/bin/sh", &argv, &BTreeMap::new(), &[], None)
+            .expect("spawn shell");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(status) = pty.poll_exit().expect("poll shell") {
+                pty.close();
+                assert!(status.success(), "shell exited unsuccessfully: {status:?}");
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = pty.kill();
+                pty.close();
+                panic!("shell exit was not observed");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_obtained_before_spawn_delivers_input_to_ready_shell() {
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "stty -echo; printf READY; IFS= read -r line; printf 'ACK:%s' \"$line\"".to_string(),
+        ];
+        let pty = PtyHandle::spawn(80, 24, "/bin/sh", &argv, &BTreeMap::new(), &[], None)
+            .expect("spawn shell");
+        let mut reader = pty.reader().expect("open reader");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buffer = [0; 128];
+            while let Ok(size) = reader.read(&mut buffer) {
+                if size == 0 || tx.send(buffer[..size].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut output = Vec::new();
+        let mut sent = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(chunk) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                output.extend_from_slice(&chunk);
+                if !sent && output.windows(5).any(|part| part == b"READY") {
+                    sent = pty.write_input(b"writer-order-test\n").is_ok();
+                }
+                if output.windows(21).any(|part| part == b"ACK:writer-order-test") {
+                    break;
+                }
+            }
+        }
+        let _ = pty.kill();
+        pty.close();
+        assert!(sent, "shell never became ready: {:?}", String::from_utf8_lossy(&output));
+        assert!(
+            output.windows(21).any(|part| part == b"ACK:writer-order-test"),
+            "shell did not acknowledge input: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
     /// A pipe standing in for the pty master, plus a [`PollingReader`] over
     /// a dup of its read end (the reader closes the dup on drop).
     #[cfg(unix)]
@@ -901,6 +1119,7 @@ mod tests {
         let reader = PollingReader {
             fd,
             stop: std::sync::Arc::clone(stop),
+            intake: std::sync::Arc::default(),
             step_fallback: false,
         };
         (reader, master_tx, master_rx)
@@ -1025,6 +1244,22 @@ mod tests {
         assert_eq!(
             utf8_ctype_default(&vars(None, None, None), DEFAULT),
             Some("ko_KR.UTF-8".to_string())
+        );
+    }
+
+    #[test]
+    fn empty_lc_all_does_not_block_utf8_ctype_default() {
+        assert_eq!(
+            utf8_ctype_default(&vars(Some(""), None, Some("C")), DEFAULT),
+            Some("ko_KR.UTF-8".to_string())
+        );
+        assert_eq!(
+            utf8_ctype_default(&vars(Some(""), None, Some("C.UTF-8")), DEFAULT),
+            None
+        );
+        assert_eq!(
+            utf8_ctype_default(&vars(Some(""), Some("C"), Some("C.UTF-8")), DEFAULT),
+            None
         );
     }
 

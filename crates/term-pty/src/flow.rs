@@ -18,6 +18,11 @@
 //! consumer blocks only its own view while the journal keeps accepting PTY
 //! output. ACKs advance per epoch: duplicates and old-epoch ACKs are
 //! ignored, future/unsent seqs are protocol errors.
+//!
+//! A view below its low watermark may send even when a global budget is used
+//! up, as `tcp_wmem` guarantees each socket its minimum. Views that stopped
+//! acknowledging can hold a whole budget between them; without this share no
+//! other terminal would get any output until they go away.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -144,6 +149,13 @@ impl GlobalOutputBudget {
         }
     }
 
+    /// Charge a send within the view's guaranteed share, past the limits if
+    /// need be (by at most the low watermark plus one record per view).
+    fn charge(&mut self, raw: u64, transport: u64) {
+        self.raw_used = self.raw_used.saturating_add(raw);
+        self.transport_used = self.transport_used.saturating_add(transport);
+    }
+
     pub fn release_raw(&mut self, bytes: u64) {
         self.raw_used = self.raw_used.saturating_sub(bytes);
     }
@@ -203,6 +215,13 @@ impl ViewCredit {
 
     pub fn is_blocked(&self) -> bool {
         self.blocked
+    }
+
+    /// Still in the part of the window that the global budgets never withhold.
+    /// It spans one client ACK batch, so a view living on it never waits for
+    /// the ACK timer.
+    fn within_share(&self) -> bool {
+        self.unacked < self.low
     }
 
     /// Account `raw_len` newly sent (unacked) bytes. Returns true exactly
@@ -477,6 +496,14 @@ pub struct FlowController {
     budget: Arc<Mutex<GlobalOutputBudget>>,
 }
 
+impl Drop for FlowController {
+    fn drop(&mut self) {
+        for flow in self.views.values() {
+            self.release_view_budget(flow);
+        }
+    }
+}
+
 impl Default for FlowController {
     fn default() -> Self {
         Self::new()
@@ -535,14 +562,17 @@ impl FlowController {
     }
 
     /// Whether a record may be sent to `view`: the view must be below its
-    /// high watermark and both global budgets must have room for a worst
-    /// case output chunk. Unknown views cannot send.
+    /// high watermark and, past its guaranteed share, both global budgets
+    /// must have room for a worst case output chunk. Unknown views cannot send.
     pub fn can_send(&self, view: &ViewId) -> bool {
         let Some(flow) = self.views.get(view) else {
             return false;
         };
         if flow.credit.is_blocked() {
             return false;
+        }
+        if flow.credit.within_share() {
+            return true;
         }
         let budget = self.lock_budget();
         budget.raw_available(OUTPUT_CHUNK_BYTES as u64)
@@ -558,7 +588,7 @@ impl FlowController {
         view: &ViewId,
         record: SentRecord,
     ) -> Result<Option<FlowTransition>, FlowError> {
-        {
+        let within_share = {
             let flow = self
                 .views
                 .get(view)
@@ -579,10 +609,13 @@ impl FlowController {
                     });
                 }
             }
-        }
+            flow.credit.within_share()
+        };
         let raw = record.raw_len as u64;
         let transport = GlobalOutputBudget::base64_len(raw);
-        if raw > 0 {
+        if within_share {
+            self.lock_budget().charge(raw, transport);
+        } else if raw > 0 {
             let mut budget = self.lock_budget();
             budget.reserve_raw(raw)?;
             if let Err(error) = budget.reserve_transport(transport) {

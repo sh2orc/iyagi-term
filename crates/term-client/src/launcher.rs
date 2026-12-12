@@ -63,11 +63,13 @@ pub fn daemon_binary_candidates(explicit: Option<&Path>, data_dir: Option<&Path>
     candidates
 }
 
-/// 첫 번째로 존재하는 후보.
+/// 첫 번째로 실행할 수 있는 후보.
 pub fn locate(explicit: Option<&Path>, data_dir: Option<&Path>) -> Option<PathBuf> {
-    daemon_binary_candidates(explicit, data_dir)
-        .into_iter()
-        .find(|p| p.is_file())
+    first_executable(daemon_binary_candidates(explicit, data_dir))
+}
+
+fn first_executable(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    candidates.into_iter().find(|p| p.is_file() && is_executable(p))
 }
 
 /// `PATH`에서 실행 파일을 찾는다(std는 경로 탐색을 제공하지 않는다).
@@ -245,6 +247,23 @@ mod tests {
         let explicit = PathBuf::from("/opt/termd/iyagi-termd");
         let candidates = daemon_binary_candidates(Some(&explicit), None);
         assert_eq!(candidates[0], explicit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_executable_candidate_does_not_hide_a_working_daemon() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("stale-daemon");
+        let usable = dir.path().join("usable-daemon");
+        std::fs::write(&stale, "stale").unwrap();
+        std::fs::write(&usable, "usable").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&usable, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(first_executable([stale.clone(), usable.clone()]), Some(usable));
+        assert_eq!(first_executable([stale]), None);
     }
 
     #[test]

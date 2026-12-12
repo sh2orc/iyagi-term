@@ -1120,32 +1120,9 @@ fn detach_views_behind(
     session: &Arc<SessionEntry>,
     first_seq: u64,
 ) -> usize {
-    let behind: Vec<ViewEntry> = {
-        let mut views = session.views.lock().unwrap_or_else(|p| p.into_inner());
-        let ids: Vec<ViewId> = views
-            .iter()
-            .filter(|(_, view)| view.next_seq < first_seq)
-            .map(|(id, _)| id.clone())
-            .collect();
-        ids.iter().filter_map(|id| views.remove(id)).collect()
-    };
+    let behind = take_views_behind(session, first_seq);
     if behind.is_empty() {
         return 0;
-    }
-    {
-        let mut owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
-        if owner
-            .as_ref()
-            .is_some_and(|owner| behind.iter().any(|view| &view.view_id == owner))
-        {
-            *owner = None;
-        }
-    }
-    {
-        let mut flow = session.flow.lock().unwrap_or_else(|p| p.into_inner());
-        for view in &behind {
-            flow.detach_view(&view.view_id);
-        }
     }
     for view in &behind {
         tracing::info!(
@@ -1178,6 +1155,29 @@ fn detach_views_behind(
         }
     }
     behind.len()
+}
+
+/// Remove the view and its flow before a same-id reattach can install a new epoch.
+fn take_views_behind(session: &SessionEntry, first_seq: u64) -> Vec<ViewEntry> {
+    let behind: Vec<ViewEntry> = {
+        let mut flow = session.flow.lock().unwrap_or_else(|p| p.into_inner());
+        let mut views = session.views.lock().unwrap_or_else(|p| p.into_inner());
+        let mut owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
+        let ids: Vec<ViewId> = views
+            .iter()
+            .filter(|(_, view)| view.next_seq < first_seq)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let behind: Vec<ViewEntry> = ids.iter().filter_map(|id| views.remove(id)).collect();
+        for view in &behind {
+            flow.detach_view(&view.view_id);
+            if owner.as_ref() == Some(&view.view_id) {
+                *owner = None;
+            }
+        }
+        behind
+    };
+    behind
 }
 
 /// 죽은 데이터 연결이 붙들고 있던 뷰를 떼고 `session.replay_required`로
@@ -1327,6 +1327,11 @@ fn deliver_records(
         for record in records {
             if record.seq < view.next_seq || record.seq > target {
                 continue;
+            }
+            // The window was read for the views that could send then. One left
+            // out (full queue, shut window, just attached) can lie before it.
+            if record.seq > view.next_seq {
+                break;
             }
             if !flow.can_send(&view_id) {
                 break;
@@ -1932,6 +1937,46 @@ mod tests {
 pub(crate) mod journal_release_tests {
     use super::*;
 
+    #[test]
+    fn behind_cleanup_does_not_remove_a_reconnected_view_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _journal, _) = session_entry(dir.path(), &SessionId::generate());
+        let id = ViewId::generate();
+        let stale = ViewId::generate();
+        let conn = ConnectionId::generate();
+        let view = |id: &ViewId, epoch: &str, next_seq| ViewEntry {
+            view_id: id.clone(), access: AttachAccess::Writer, client_label: None,
+            conn: conn.clone(), epoch: epoch.to_owned(), next_seq, input_in_flight: false,
+        };
+        let mut flow = session.flow.lock().unwrap();
+        {
+            let mut views = session.views.lock().unwrap();
+            views.insert(id.clone(), view(&id, "old", 1));
+            views.insert(stale.clone(), view(&stale, "stale", 1));
+        }
+        flow.attach_view(id.clone(), "old");
+        flow.attach_view(stale.clone(), "stale");
+        *session.owner_view.lock().unwrap() = Some(id.clone());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let worker_session = Arc::clone(&session);
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            take_views_behind(&worker_session, 5)
+        });
+        started_rx.recv().unwrap();
+        // Simulate the attach while holding the same flow lock as session_attach.
+        session.views.lock().unwrap().insert(id.clone(), view(&id, "new", 5));
+        flow.attach_view(id.clone(), "new");
+        drop(flow);
+        let removed = worker.join().unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].view_id, stale);
+        assert_eq!(session.views.lock().unwrap().get(&id).map(|v| v.epoch.as_str().to_owned()), Some("new".to_owned()));
+        assert_eq!(*session.owner_view.lock().unwrap(), Some(id.clone()));
+        assert_eq!(session.flow.lock().unwrap().view_epoch(&id).as_deref(), Some("new"));
+        assert!(session.flow.lock().unwrap().can_send(&id));
+    }
+
     /// 레지스트리에 들어가는 것과 같은 모양의 `SessionEntry` + 저널 핸들.
     pub(crate) fn session_entry(
         dir: &std::path::Path,
@@ -2099,6 +2144,56 @@ mod data_queue_tests {
         assert!(!conn.closed.load(std::sync::atomic::Ordering::Acquire));
         rx.try_recv().unwrap();
         assert!(conn.reserve_frame().is_ok());
+    }
+
+    /// A view the pass left out (full queue, shut window, just attached) can lie
+    /// before the window read for the others. Records past its cursor would be a
+    /// gap: the daemon drops the view, or a fresh view silently misses records.
+    #[test]
+    fn a_window_past_a_views_cursor_sends_that_view_nothing() {
+        use super::*;
+        use term_pty::journal::JournalRecord;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (daemon_dir, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = crate::Daemon::start(daemon_dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let (session, _journal, _) =
+            journal_release_tests::session_entry(dir.path(), &SessionId::generate());
+        let control = ConnectionId::generate();
+        let (mut conn, mut rx) = handle(16);
+        conn.linked_control = Some(control.clone());
+        state.register_connection(Arc::new(conn));
+        let view_id = ViewId::generate();
+        session.views.lock().unwrap().insert(
+            view_id.clone(),
+            ViewEntry {
+                view_id: view_id.clone(),
+                access: AttachAccess::Reader,
+                client_label: None,
+                conn: control,
+                epoch: "epoch".to_owned(),
+                next_seq: 1,
+                input_in_flight: false,
+            },
+        );
+        session
+            .flow
+            .lock()
+            .unwrap()
+            .attach_view(view_id.clone(), "epoch");
+        let records: Vec<_> = (1..=4).map(|seq| JournalRecord::output(seq, b"x")).collect();
+
+        assert!(!deliver_records(&state, &session, &records[2..], 4));
+        assert!(rx.try_recv().is_err(), "nothing past the cursor");
+        assert!(deliver_records(&state, &session, &records, 4));
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 4);
+        assert_eq!(session.views.lock().unwrap()[&view_id].next_seq, 5);
     }
 }
 

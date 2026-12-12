@@ -71,7 +71,6 @@ pub struct ReplayRequired {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct QueueChanged {
     pub revision: u64,
-    #[serde(default)]
     pub queue: Vec<QueueEntry>,
 }
 
@@ -285,5 +284,24 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn missing_queue_is_not_interpreted_as_an_empty_queue() {
+        let missing = event_frame(RpcEventKind::QueueChanged, json!({ "revision": 3 }));
+        assert!(matches!(
+            parse_lossy(&missing),
+            Some(DaemonEvent::Unknown { .. })
+        ));
+
+        let empty = event_frame(
+            RpcEventKind::QueueChanged,
+            json!({ "revision": 4, "queue": [] }),
+        );
+        let Some(DaemonEvent::QueueChanged(queue)) = parse_lossy(&empty) else {
+            panic!("valid empty queue must be accepted");
+        };
+        assert_eq!(queue.revision, 4);
+        assert!(queue.queue.is_empty());
     }
 }

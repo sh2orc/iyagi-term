@@ -17,7 +17,7 @@
 //!   wins; identical dimensions are skipped.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -109,6 +109,102 @@ pub struct InputChunk {
     /// Automated command: write the final CR separately after this pause.
     /// Keeping both writes in one queue entry prevents input interleaving.
     pub submit_delay: Option<Duration>,
+    /// Review-gated input: written only if this still holds at the write.
+    pub guard: Option<ChunkGuard>,
+}
+
+/// Why review-gated input was refused. In every case no byte reached the PTY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardRefusal {
+    /// Output newer than the reviewed sequence exists: journaled, read but
+    /// not journaled yet, or still waiting in the kernel for the reader.
+    OutputChanged,
+    /// The caller's condition (input ownership) no longer held at the write.
+    NotAllowed,
+    /// The program did not accept input before the deadline, or the caller
+    /// gave up before the writer reached the chunk.
+    Expired,
+    /// The PTY cannot fence output against the write (non-Unix, a blocking
+    /// master) or is closing.
+    Unavailable,
+}
+
+const GUARD_PENDING: u8 = 0;
+const GUARD_CLAIMED: u8 = 1;
+const GUARD_ABANDONED: u8 = 2;
+
+/// Precondition of a review-gated chunk. The writer thread evaluates it right
+/// before the write while output intake is fenced
+/// ([`crate::pty::PtyHandle::try_guarded_write`]).
+#[derive(Clone)]
+pub struct ChunkGuard(Arc<GuardState>);
+
+struct GuardState {
+    /// Newest output record seq the reviewer saw; any later output refuses.
+    expected_output_seq: u64,
+    allowed: Box<dyn Fn() -> bool + Send + Sync>,
+    deadline: Instant,
+    claim: AtomicU8,
+}
+
+impl ChunkGuard {
+    pub fn new(
+        expected_output_seq: u64,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+        deadline: Instant,
+    ) -> Self {
+        Self(Arc::new(GuardState {
+            expected_output_seq,
+            allowed: Box::new(allowed),
+            deadline,
+            claim: AtomicU8::new(GUARD_PENDING),
+        }))
+    }
+
+    pub fn expected_output_seq(&self) -> u64 {
+        self.0.expected_output_seq
+    }
+
+    pub fn allowed(&self) -> bool {
+        (self.0.allowed)()
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.0.deadline
+    }
+
+    /// Writer side: `false` when the caller already abandoned the chunk.
+    pub fn claim(&self) -> bool {
+        self.0
+            .claim
+            .compare_exchange(GUARD_PENDING, GUARD_CLAIMED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Caller side: `true` when the writer had not started, so the chunk will
+    /// never be written.
+    pub fn abandon(&self) -> bool {
+        self.0
+            .claim
+            .compare_exchange(GUARD_PENDING, GUARD_ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+impl PartialEq for ChunkGuard {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ChunkGuard {}
+
+impl std::fmt::Debug for ChunkGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChunkGuard")
+            .field("expected_output_seq", &self.0.expected_output_seq)
+            .finish_non_exhaustive()
+    }
 }
 
 struct QueueState {
@@ -166,6 +262,26 @@ impl InputQueue {
         bytes: &[u8],
         submit_delay: Option<Duration>,
     ) -> Result<(), InputQueueError> {
+        self.try_enqueue_chunk(input_id, bytes, submit_delay, None)
+    }
+
+    /// Enqueue one review-gated chunk; see [`ChunkGuard`].
+    pub fn try_enqueue_guarded(
+        &self,
+        input_id: &str,
+        bytes: &[u8],
+        guard: ChunkGuard,
+    ) -> Result<(), InputQueueError> {
+        self.try_enqueue_chunk(input_id, bytes, None, Some(guard))
+    }
+
+    fn try_enqueue_chunk(
+        &self,
+        input_id: &str,
+        bytes: &[u8],
+        submit_delay: Option<Duration>,
+        guard: Option<ChunkGuard>,
+    ) -> Result<(), InputQueueError> {
         Self::validate_chunk(bytes)?;
         let mut state = self.lock();
         if self.shutdown.load(Ordering::Acquire) {
@@ -181,6 +297,7 @@ impl InputQueue {
             input_id: input_id.to_string(),
             bytes: bytes.to_vec(),
             submit_delay,
+            guard,
         });
         state.total_bytes += bytes.len();
         drop(state);
@@ -202,6 +319,7 @@ impl InputQueue {
                     input_id: input_id.to_string(),
                     bytes: bytes.to_vec(),
                     submit_delay: None,
+                    guard: None,
                 });
                 state.total_bytes += bytes.len();
                 drop(state);
@@ -365,6 +483,8 @@ pub enum InputOutcome {
     Accepted(u32),
     /// Write failed part-way or the transport died: outcome unknown.
     Unknown,
+    /// Review-gated input refused before any byte was written.
+    Refused(GuardRefusal),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,6 +544,14 @@ impl InputDedup {
     pub fn unknown(&mut self, input_id: &str) {
         if let Some(outcome) = self.map.get_mut(input_id) {
             *outcome = InputOutcome::Unknown;
+        }
+    }
+
+    /// Record a refused review-gated write (nothing written), so a duplicate
+    /// id replays the refusal instead of writing. Update-only.
+    pub fn refused(&mut self, input_id: &str, refusal: GuardRefusal) {
+        if let Some(outcome) = self.map.get_mut(input_id) {
+            *outcome = InputOutcome::Refused(refusal);
         }
     }
 
@@ -779,6 +907,27 @@ mod tests {
         d.abort("x");
         assert_eq!(d.len(), 0);
         assert_eq!(d.begin("x"), DedupBegin::New);
+    }
+
+    #[test]
+    fn chunk_guard_is_either_claimed_by_the_writer_or_abandoned_never_both() {
+        let deadline = Instant::now();
+        let claimed = ChunkGuard::new(7, || true, deadline);
+        assert!(claimed.claim());
+        assert!(!claimed.abandon(), "a claimed chunk can no longer be abandoned");
+        let abandoned = ChunkGuard::new(7, || true, deadline);
+        assert!(abandoned.abandon());
+        assert!(!abandoned.claim(), "an abandoned chunk is never written");
+
+        let mut d = InputDedup::new();
+        d.begin("draft");
+        d.refused("draft", GuardRefusal::OutputChanged);
+        assert_eq!(
+            d.begin("draft"),
+            DedupBegin::Replay(InputOutcome::Refused(GuardRefusal::OutputChanged))
+        );
+        d.refused("never-seen", GuardRefusal::Expired);
+        assert_eq!(d.get("never-seen"), None, "update-only like complete/unknown");
     }
 
     // -- resize coalescer ---------------------------------------------------

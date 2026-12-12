@@ -35,6 +35,95 @@ fn shell_launch_echo() -> serde_json::Value {
 }
 
 #[test]
+fn stale_detach_cannot_break_reattached_views_or_another_session() {
+    let daemon = DaemonProc::spawn("view-reattach-cleanup", None);
+    let (mut old_client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let (mut new_client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let mut data = Client::data(&daemon.endpoint, new_client.data_token.as_deref().unwrap());
+    let first = old_client.request("workload.launch", shell_launch_echo()).unwrap();
+    let second = new_client.request("workload.launch", shell_launch_echo()).unwrap();
+    let first_session = first["session_id"].as_str().unwrap();
+    let second_session = second["session_id"].as_str().unwrap();
+    let view = common::uuid_v4();
+    let attach = |session: &str| json!({ "session_id": session, "view_id": view, "access": "writer" });
+    old_client.request("session.attach", attach(first_session)).unwrap();
+    let reattached = new_client.request("session.attach", attach(first_session)).unwrap();
+    let other = new_client.request("session.attach", attach(second_session)).unwrap();
+    let old_detach = old_client.request("session.detach", json!({
+        "session_id": first_session, "view_id": view
+    })).expect_err("the original connection no longer owns the view");
+    assert_eq!(old_detach["code"], "INVALID_ARGUMENT");
+
+    for (session, epoch, text) in [
+        (first_session, reattached["epoch"].as_str().unwrap(), "first-flow-marker\n"),
+        (second_session, other["epoch"].as_str().unwrap(), "second-flow-marker\n"),
+    ] {
+        new_client.request("session.input", json!({
+            "session_id": session, "epoch": epoch, "input_id": common::uuid_v4(), "data_b64": b64(text.as_bytes())
+        })).expect("new owner can still write");
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut received = [Vec::new(), Vec::new()];
+    while std::time::Instant::now() < deadline {
+        if received[0].windows(b"first-flow-marker".len()).any(|w| w == b"first-flow-marker")
+            && received[1].windows(b"second-flow-marker".len()).any(|w| w == b"second-flow-marker") { break; }
+        if let Some(frame) = data.recv_any(Duration::from_millis(100)) {
+            if frame["event"] != "session.output" || frame["payload"]["kind"] != "output" { continue; }
+            let payload = &frame["payload"];
+            let index = if payload["session_id"] == first_session { 0 } else if payload["session_id"] == second_session { 1 } else { continue; };
+            received[index].extend(common::unb64(payload["data_b64"].as_str().unwrap_or("")));
+            if let Some(seq) = payload["seq"].as_str().and_then(|s| s.parse::<u64>().ok()) {
+                data.send_ack(payload["session_id"].as_str().unwrap(), payload["epoch"].as_str().unwrap(), seq);
+            }
+        }
+    }
+    assert!(received[0].windows(b"first-flow-marker".len()).any(|w| w == b"first-flow-marker"));
+    assert!(received[1].windows(b"second-flow-marker".len()).any(|w| w == b"second-flow-marker"));
+}
+
+#[test]
+fn writer_reattached_as_reader_releases_control() {
+    let daemon = DaemonProc::spawn("reader-reattach", None);
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let launch = client.request("workload.launch", shell_launch_echo()).expect("launch");
+    let session_id = launch["session_id"].as_str().unwrap();
+    let writer = common::uuid_v4();
+    let other = common::uuid_v4();
+    let initial = client.request("session.attach", json!({
+        "session_id": session_id, "view_id": writer, "access": "writer"
+    })).expect("writer attach");
+    let old_epoch = initial["epoch"].as_str().unwrap().to_owned();
+    client.request("session.attach", json!({
+        "session_id": session_id, "view_id": other, "access": "reader"
+    })).expect("other reader attach");
+
+    let reader = client.request("session.attach", json!({
+        "session_id": session_id, "view_id": writer, "access": "reader"
+    })).expect("reader reattach");
+    let epoch = reader["epoch"].as_str().unwrap();
+    assert!(reader["owner_view_id"].is_null(), "reader must release ownership: {reader}");
+    let changed = client.wait_event("session.owner_changed", Duration::from_secs(5)).expect("ownership release");
+    assert_eq!(changed["old_owner"], writer);
+    assert!(changed["new_owner"].is_null());
+    let send = |epoch: &str| json!({
+        "session_id": session_id, "epoch": epoch, "input_id": common::uuid_v4(), "data_b64": b64(b"x")
+    });
+    let stale = client.request("session.input", send(&old_epoch)).expect_err("old epoch rejected");
+    assert_eq!(stale["code"], "STALE_EPOCH");
+    let rejected = client.request("session.input", send(epoch)).expect_err("reader input rejected");
+    assert_eq!(rejected["code"], "NOT_INPUT_OWNER");
+    let resized = client.request("session.resize", json!({
+        "session_id": session_id, "epoch": epoch, "resize_id": common::uuid_v4(), "cols": 90, "rows": 30
+    })).expect_err("reader resize rejected");
+    assert_eq!(resized["code"], "NOT_INPUT_OWNER");
+    let taken = client.request("session.take_control", json!({
+        "session_id": session_id, "view_id": other, "expected_owner": null
+    })).expect("other reader takes control");
+    let new_epoch = taken["epoch"].as_str().unwrap();
+    client.request("session.input", send(new_epoch)).expect("new owner input accepted");
+}
+
+#[test]
 fn epoch_and_owner_rules() {
     let daemon = DaemonProc::spawn("epochs", None);
     let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);

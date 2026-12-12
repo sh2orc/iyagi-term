@@ -477,6 +477,21 @@ fn actor_drain_timeout_forces_finalize_with_descendants_remaining() {
 
 #[test]
 fn actor_cancel_works_even_with_full_control_mailbox() {
+    struct BlockInitialResize {
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+        journal: term_pty::actor::MemJournal,
+    }
+    impl JournalSink for BlockInitialResize {
+        fn append_output(&mut self, data: &[u8]) -> std::io::Result<u64> {
+            self.journal.append_output(data)
+        }
+        fn append_resize(&mut self, cols: u16, rows: u16) -> std::io::Result<u64> {
+            let _ = self.entered.send(());
+            let _ = self.release.recv_timeout(Duration::from_secs(10));
+            self.journal.append_resize(cols, rows)
+        }
+    }
     let Some(fixture) = common::locate_fixture() else {
         eprintln!("SKIP: term-fixture binary not found (cargo build -p term-fixture)");
         return;
@@ -489,11 +504,21 @@ fn actor_cancel_works_even_with_full_control_mailbox() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let blocked = Arc::new(AtomicBool::new(false));
     let mut config = SessionActorConfig::new(SessionId::generate(), 80, 24, pty);
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    config.journal = Box::new(BlockInitialResize {
+        entered: entered_tx,
+        release: release_rx,
+        journal: term_pty::actor::MemJournal::new(),
+    });
     config.sink = Box::new(CollectSink {
         events: Arc::clone(&events),
         blocked: Arc::clone(&blocked),
     });
     let (handle, join) = start(config);
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("actor entered initial journal write");
 
     // Flood the 128-slot control mailbox until the actor is provably
     // saturated (a Busy result is the proof).
@@ -512,6 +537,7 @@ fn actor_cancel_works_even_with_full_control_mailbox() {
 
     // Cancel travels over the independent flag, not the full mailbox.
     handle.cancel();
+    release_tx.send(()).expect("release actor");
     let status = handle
         .wait_finalized(Duration::from_secs(10))
         .expect("cancel must finalize even with a full mailbox");

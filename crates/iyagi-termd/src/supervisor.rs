@@ -69,11 +69,29 @@ where
                 if started.elapsed() >= HEALTHY_RUN {
                     backoff = RESTART_MIN;
                 }
-                std::thread::sleep(backoff);
+                if !wait_for_restart(&shutdown, backoff) {
+                    return;
+                }
                 backoff = (backoff * 2).min(RESTART_MAX);
             }
         })
         .unwrap_or_else(|error| panic!("spawn supervised loop {name}: {error}"));
+}
+
+/// A failed loop must release its daemon state promptly on shutdown, even
+/// when its restart delay has grown to the maximum.
+fn wait_for_restart(shutdown: &tokio::sync::watch::Receiver<bool>, delay: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        if *shutdown.borrow() {
+            return false;
+        }
+        let remaining = delay.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return true;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
 }
 
 fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
@@ -89,6 +107,27 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_interrupts_restart_backoff() {
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            done_tx.send(wait_for_restart(&receiver, Duration::from_secs(5))).unwrap();
+        });
+        ready_rx.recv().unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        shutdown.send(true).unwrap();
+        assert!(!done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown must interrupt backoff"));
+        worker.join().unwrap();
+
+        let (_shutdown, receiver) = tokio::sync::watch::channel(false);
+        assert!(wait_for_restart(&receiver, Duration::from_millis(10)));
+    }
 
     #[test]
     fn panic_message_downcasts_common_payloads() {

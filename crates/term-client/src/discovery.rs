@@ -93,9 +93,10 @@ pub fn read_runtime_file(path: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// endpoint/token이 둘 다 존재하는가(데몬 준비 판정).
+/// endpoint/token이 둘 다 읽을 수 있고 비어 있지 않은가(데몬 준비 판정).
 pub fn runtime_files_present(data_dir: &Path) -> bool {
-    endpoint_file(data_dir).is_file() && token_file(data_dir).is_file()
+    read_runtime_file(&endpoint_file(data_dir)).is_some()
+        && read_runtime_file(&token_file(data_dir)).is_some()
 }
 
 #[cfg(test)]
@@ -117,6 +118,22 @@ mod tests {
         let data = Path::new("/data");
         assert_eq!(endpoint_file(data), Path::new("/data/runtime/endpoint"));
         assert_eq!(token_file(data), Path::new("/data/runtime/token"));
+    }
+
+    #[test]
+    fn runtime_files_are_ready_only_after_both_values_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(runtime_dir(dir.path())).unwrap();
+        std::fs::write(endpoint_file(dir.path()), "\n ").unwrap();
+        std::fs::write(token_file(dir.path()), "token").unwrap();
+        assert!(!runtime_files_present(dir.path()));
+
+        std::fs::write(endpoint_file(dir.path()), "endpoint").unwrap();
+        std::fs::write(token_file(dir.path()), "\n ").unwrap();
+        assert!(!runtime_files_present(dir.path()));
+
+        std::fs::write(token_file(dir.path()), "token").unwrap();
+        assert!(runtime_files_present(dir.path()));
     }
 
     #[test]

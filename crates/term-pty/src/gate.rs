@@ -125,7 +125,18 @@ impl<'a, S: GateStream> DeadlineReader<'a, S> {
 impl<S: GateStream> Read for DeadlineReader<'_, S> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
-            match self.inner.read(buf) {
+            if Instant::now() >= self.deadline {
+                self.hit_deadline = true;
+                return Ok(0);
+            }
+            let result = self.inner.read(buf);
+            // Even successful partial reads must obey the absolute deadline.
+            // A peer that keeps sending bytes cannot extend the gate forever.
+            if Instant::now() >= self.deadline {
+                self.hit_deadline = true;
+                return Ok(0);
+            }
+            match result {
                 Ok(0) => {
                     self.saw_eof = true;
                     return Ok(0);
@@ -302,6 +313,53 @@ impl<S: GateStream> GateServer<S> {
     /// Recover the underlying stream.
     pub fn into_inner(self) -> S {
         self.stream
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use std::io::{self, Cursor};
+
+    struct SlowStream(Cursor<Vec<u8>>);
+
+    impl Read for SlowStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(15));
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for SlowStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn successful_reads_cannot_extend_the_absolute_gate_deadline() {
+        let frame = encode_frame(&serde_json::json!({ "kind": "hello" })).unwrap();
+        let mut expired = Cursor::new(frame.clone());
+        assert!(matches!(
+            recv_msg::<_, serde_json::Value>(
+                &mut expired,
+                Instant::now() - Duration::from_millis(1)
+            ),
+            Err(GateError::Timeout)
+        ));
+
+        let mut slow = SlowStream(Cursor::new(frame));
+        assert!(matches!(
+            recv_msg::<_, serde_json::Value>(
+                &mut slow,
+                Instant::now() + Duration::from_millis(2)
+            ),
+            Err(GateError::Timeout)
+        ));
     }
 }
 

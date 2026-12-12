@@ -23,7 +23,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use crate::journal::{JournalFlowError, JournalReader, JournalRecord, ScanStatus, HEADER_LEN};
 
@@ -54,15 +54,11 @@ impl Default for SegmentSnapshot {
     }
 }
 
-/// Lock-free head/tail summary published by the writer on every rotation
-/// and trim. Readers take a [`SegmentSnapshot`] and act on that.
+/// Head/tail summary published by the writer. Readers must see all fields
+/// from the same update when selecting a segment and its first sequence.
 #[derive(Debug)]
 pub struct SegmentTracker {
-    active_index: AtomicU64,
-    first_index: AtomicU64,
-    first_seq: AtomicU64,
-    dropped_bytes: AtomicU64,
-    retained_bytes: AtomicU64,
+    snapshot: Mutex<SegmentSnapshot>,
 }
 
 impl Default for SegmentTracker {
@@ -74,11 +70,7 @@ impl Default for SegmentTracker {
 impl SegmentTracker {
     pub fn new() -> Self {
         Self {
-            active_index: AtomicU64::new(0),
-            first_index: AtomicU64::new(0),
-            first_seq: AtomicU64::new(1),
-            dropped_bytes: AtomicU64::new(0),
-            retained_bytes: AtomicU64::new(0),
+            snapshot: Mutex::new(SegmentSnapshot::default()),
         }
     }
 
@@ -90,35 +82,20 @@ impl SegmentTracker {
     }
 
     pub fn snapshot(&self) -> SegmentSnapshot {
-        SegmentSnapshot {
-            active_index: self.active_index.load(Ordering::Acquire),
-            first_index: self.first_index.load(Ordering::Acquire),
-            first_seq: self.first_seq.load(Ordering::Acquire),
-            dropped_bytes: self.dropped_bytes.load(Ordering::Acquire),
-            retained_bytes: self.retained_bytes.load(Ordering::Acquire),
-        }
+        *self.snapshot.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn first_seq(&self) -> u64 {
-        self.first_seq.load(Ordering::Acquire)
+        self.snapshot().first_seq
     }
 
     pub fn dropped_bytes(&self) -> u64 {
-        self.dropped_bytes.load(Ordering::Acquire)
+        self.snapshot().dropped_bytes
     }
 
     pub(crate) fn publish(&self, snapshot: SegmentSnapshot) {
-        // Head first: a reader must never see a first_index whose file is
-        // already gone (the writer publishes before it deletes).
-        self.first_index
-            .store(snapshot.first_index, Ordering::Release);
-        self.first_seq.store(snapshot.first_seq, Ordering::Release);
-        self.active_index
-            .store(snapshot.active_index, Ordering::Release);
-        self.dropped_bytes
-            .store(snapshot.dropped_bytes, Ordering::Release);
-        self.retained_bytes
-            .store(snapshot.retained_bytes, Ordering::Release);
+        // The writer publishes the new head before deleting its old segment.
+        *self.snapshot.lock().unwrap_or_else(|p| p.into_inner()) = snapshot;
     }
 }
 
@@ -546,5 +523,45 @@ mod tests {
         tracker.publish(snap);
         assert_eq!(tracker.snapshot(), snap);
         assert_eq!(SegmentTracker::frozen(snap).snapshot(), snap);
+    }
+
+    #[test]
+    fn snapshots_remain_consistent_during_concurrent_updates() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let make_snapshot = |index: u64| SegmentSnapshot {
+            active_index: index + 1,
+            first_index: index,
+            first_seq: index * 10 + 1,
+            dropped_bytes: index * 100,
+            retained_bytes: index * 1000,
+        };
+        let tracker = Arc::new(SegmentTracker::frozen(make_snapshot(0)));
+        let start = Arc::new(Barrier::new(3));
+        thread::scope(|scope| {
+            let writer = Arc::clone(&tracker);
+            let writer_start = Arc::clone(&start);
+            scope.spawn(move || {
+                writer_start.wait();
+                for index in 1..=50_000 {
+                    writer.publish(make_snapshot(index));
+                    if index % 64 == 0 {
+                        thread::yield_now();
+                    }
+                }
+            });
+            for _ in 0..2 {
+                let reader = Arc::clone(&tracker);
+                let reader_start = Arc::clone(&start);
+                scope.spawn(move || {
+                    reader_start.wait();
+                    for _ in 0..50_000 {
+                        let snapshot = reader.snapshot();
+                        assert_eq!(snapshot, make_snapshot(snapshot.first_index));
+                    }
+                });
+            }
+        });
     }
 }

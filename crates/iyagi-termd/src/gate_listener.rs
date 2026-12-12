@@ -119,7 +119,8 @@ impl GateListener {
     pub fn bind(endpoint: &str, _handle: tokio::runtime::Handle) -> std::io::Result<Self> {
         use std::os::unix::net::UnixListener;
         let path = std::path::Path::new(endpoint);
-        let _ = std::fs::remove_file(path);
+        // A matching endpoint may belong to another launch. Leave it intact;
+        // bind will report AddrInUse instead of disconnecting that listener.
         let listener = UnixListener::bind(path)?;
         // 데몬의 소켓 디렉터리에 묶였을 때만(이름이 데몬 형식) 옛 게이트
         // 소켓을 치운다 — 시험처럼 공용 디렉터리에 묶으면 손대지 않는다.
@@ -465,6 +466,29 @@ mod probe_tests {
         }
         assert_eq!(&buf, b"ping", "the accepted stream keeps working");
         drop(client.join().expect("client thread"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflicting_gate_bind_preserves_the_existing_listener() {
+        let rt = current_thread_handle();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = dir.path().join("gate-1234abcd.sock");
+        let ep = endpoint.to_str().expect("utf8");
+        let listener = GateListener::bind(ep, rt.handle().clone()).expect("first bind");
+
+        let error = GateListener::bind(ep, rt.handle().clone())
+            .err()
+            .expect("a second listener must not replace the first");
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(endpoint.exists());
+
+        let mut client = SyncStream::connect(ep).expect("connect to the first listener");
+        client.write_all(b"ok").expect("client write");
+        let mut io = listener.accept(Instant::now() + Duration::from_secs(1)).expect("accept");
+        let mut bytes = [0; 2];
+        io.read_exact(&mut bytes).expect("read from first listener");
+        assert_eq!(&bytes, b"ok");
     }
 
     /// bind는 이전 실행이 남긴 오래된 게이트 소켓만 치운다: 이름이 데몬

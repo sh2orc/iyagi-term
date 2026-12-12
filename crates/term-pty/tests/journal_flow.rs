@@ -604,34 +604,66 @@ fn global_raw_budget_eventually_blocks_every_view() {
     assert!(controller.can_send(&a));
 }
 
+/// Views that stopped acknowledging hold a whole budget between them. A view
+/// that does acknowledge still gets its share, over and over, and no more.
+#[test]
+fn stopped_views_never_withhold_another_views_share() {
+    let record = |seq| SentRecord {
+        seq,
+        raw_len: 16_384,
+    };
+    for (raw_limit, transport_limit) in [(256 * 1024, u64::MAX), (u64::MAX, 256 * 1024)] {
+        let budget = GlobalOutputBudget::shared_with_limits(raw_limit, transport_limit);
+        let mut controller = FlowController::with_budget(budget.clone());
+        let (stopped, live) = (new_view(), new_view());
+        controller.attach_view(stopped.clone(), "stopped");
+        controller.attach_view(live.clone(), "live");
+        let mut seq = 0;
+        while controller.can_send(&stopped) {
+            seq += 1;
+            controller.record_sent(&stopped, record(seq)).unwrap();
+        }
+        let held = |budget: &GlobalOutputBudget| (budget.raw_used(), budget.transport_used());
+        let before = held(&budget.lock().unwrap());
+
+        for round in 0..3 {
+            for n in 1..=4 {
+                assert!(controller.can_send(&live), "round {round}, record {n}");
+                controller
+                    .record_sent(&live, record(round * 4 + n))
+                    .unwrap();
+            }
+            assert!(!controller.can_send(&live), "the share is all it gets");
+            assert!(controller
+                .record_sent(&live, record(round * 4 + 5))
+                .is_err());
+            controller.on_ack(&live, "live", round * 4 + 4).unwrap();
+        }
+        assert_eq!(held(&budget.lock().unwrap()), before);
+    }
+}
+
 #[test]
 fn transport_budget_counts_each_copy_and_blocks_sending() {
     let chunk_transport = GlobalOutputBudget::base64_len(16_384);
-    let budget = GlobalOutputBudget::shared_with_limits(24 * 1024 * 1024, 2 * chunk_transport);
+    let budget = GlobalOutputBudget::shared_with_limits(24 * 1024 * 1024, 4 * chunk_transport);
     let mut controller = FlowController::with_budget(budget.clone());
     let view = new_view();
     controller.attach_view(view.clone(), "e1");
 
-    controller
-        .record_sent(
-            &view,
-            SentRecord {
-                seq: 1,
-                raw_len: 16_384,
-            },
-        )
-        .unwrap();
-    controller
-        .record_sent(
-            &view,
-            SentRecord {
-                seq: 2,
-                raw_len: 16_384,
-            },
-        )
-        .unwrap();
-    assert_eq!(budget.lock().unwrap().transport_used(), 2 * chunk_transport);
-    assert_eq!(budget.lock().unwrap().raw_used(), 32_768);
+    for seq in 1..=4 {
+        controller
+            .record_sent(
+                &view,
+                SentRecord {
+                    seq,
+                    raw_len: 16_384,
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(budget.lock().unwrap().transport_used(), 4 * chunk_transport);
+    assert_eq!(budget.lock().unwrap().raw_used(), 65_536);
     // One more base64 copy would not fit: view below watermark, yet blocked.
     assert!(!controller.view_blocked(&view));
     assert!(!controller.can_send(&view));
@@ -639,7 +671,7 @@ fn transport_budget_counts_each_copy_and_blocks_sending() {
         controller.record_sent(
             &view,
             SentRecord {
-                seq: 3,
+                seq: 5,
                 raw_len: 16_384
             }
         ),
@@ -647,7 +679,7 @@ fn transport_budget_counts_each_copy_and_blocks_sending() {
     ));
     // ACK of one record frees exactly one transport copy.
     controller.on_ack(&view, "e1", 1).unwrap();
-    assert_eq!(budget.lock().unwrap().transport_used(), chunk_transport);
+    assert_eq!(budget.lock().unwrap().transport_used(), 3 * chunk_transport);
     assert!(controller.can_send(&view));
 }
 

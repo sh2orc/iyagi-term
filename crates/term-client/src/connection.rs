@@ -20,7 +20,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, Mutex};
+#[cfg(test)]
+use tokio::sync::Mutex;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -210,7 +212,7 @@ enum RawResponse {
     },
 }
 
-type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<RawResponse>>>>;
+type PendingMap = Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<RawResponse>>>>;
 
 /// 이벤트 전달 경로. bounded에서는 try_send만 쓴다 — reader가 소비 지연에
 /// 영구 대기하며 같은 연결의 RPC 응답을 막는 일이 없게 한다(§9.3).
@@ -450,7 +452,7 @@ impl Connection {
         };
 
         let (out_tx, out_rx) = mpsc::channel::<Value>(WRITER_QUEUE);
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let overflowed = Arc::new(AtomicBool::new(false));
         let (delivery, reader, writer) = match policy {
@@ -538,10 +540,19 @@ impl Connection {
         let request = RpcRequest::new(id, method, params);
         let value = serde_json::to_value(&request).expect("rpc request serializes");
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id.to_string(), tx);
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(BridgeError::daemon_unavailable("connection already closed"));
+            }
+            pending.insert(id.to_string(), tx);
+        }
         let exchange = async {
             if self.outgoing.send(value).await.is_err() {
-                self.pending.lock().await.remove(id);
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(id);
                 return Err(BridgeError::daemon_unavailable("bridge writer closed"));
             }
             rx.await
@@ -567,7 +578,10 @@ impl Connection {
             // retry once without tearing down every session's output route,
             // which a DAEMON_UNAVAILABLE reconnect would do.
             Err(_) => {
-                self.pending.lock().await.remove(id);
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(id);
                 Err(BridgeError::Rpc(RpcError::new(
                     ErrorCode::Busy,
                     "rpc timed out",
@@ -591,6 +605,12 @@ impl Connection {
         self.closed.store(true, Ordering::SeqCst);
         self.reader.abort();
         self.writer.abort();
+        // Aborting the reader skips its normal pending-request cleanup.
+        // Dropping these senders wakes callers with DaemonUnavailable.
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 }
 
@@ -638,7 +658,7 @@ async fn reader_loop<R>(
         };
         match Frame::from_json(frame.clone()) {
             Ok(Frame::Response(resp)) => {
-                let mut map = pending.lock().await;
+                let mut map = pending.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(tx) = map.remove(&resp.id) {
                     let _ = tx.send(RawResponse::Typed(resp));
                 }
@@ -650,7 +670,7 @@ async fn reader_loop<R>(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let mut map = pending.lock().await;
+                let mut map = pending.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(tx) = map.remove(&id) {
                     let _ = tx.send(RawResponse::Lenient {
                         result: frame.get("result").cloned(),
@@ -679,7 +699,7 @@ async fn reader_loop<R>(
         }
     }
     closed.store(true, Ordering::SeqCst);
-    let mut map = pending.lock().await;
+    let mut map = pending.lock().unwrap_or_else(|p| p.into_inner());
     for (_, tx) in map.drain() {
         let _ = tx.send(RawResponse::Typed(RpcResponse::err(
             "connection-closed",
@@ -970,7 +990,7 @@ mod tests {
             .into_rpc();
         assert_eq!(error.code, ErrorCode::Busy);
         assert!(error.retryable);
-        assert!(conn.pending.lock().await.is_empty());
+        assert!(conn.pending.lock().unwrap().is_empty());
         assert!(!conn.is_closed());
 
         drop(slots);
@@ -1015,6 +1035,56 @@ mod tests {
         assert_eq!(err.code, ErrorCode::Busy);
         assert!(err.retryable);
         assert!(!conn.is_closed());
+    }
+
+    #[tokio::test]
+    async fn explicit_close_fails_pending_and_new_calls_without_waiting_for_timeout() {
+        let (client, mut daemon) = duplex(4096);
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let hello = read_request(&mut daemon).await;
+            write_value(
+                &mut daemon,
+                json!({"v": 1, "id": hello["id"], "result": hello_result_json(DATA_TOKEN)}),
+            )
+            .await;
+            let request = read_request(&mut daemon).await;
+            seen_tx.send(request["id"].clone()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (conn, _hello, _events) = Connection::open(Box::new(client), "tok", HelloRole::Control)
+            .await
+            .unwrap();
+        let conn = Arc::new(conn);
+        let pending = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.call_with_timeout(
+                    "pending",
+                    "system.snapshot",
+                    Value::Null,
+                    Duration::from_secs(10),
+                )
+                .await
+            })
+        };
+        assert_eq!(seen_rx.await.unwrap(), "pending");
+        conn.close();
+        let error = timeout(Duration::from_secs(1), pending)
+            .await
+            .expect("close must wake pending calls")
+            .unwrap()
+            .unwrap_err()
+            .into_rpc();
+        assert_eq!(error.code, ErrorCode::DaemonUnavailable);
+        assert!(conn.pending.lock().unwrap().is_empty());
+        let error = conn
+            .call("new", "system.snapshot", Value::Null)
+            .await
+            .unwrap_err()
+            .into_rpc();
+        assert_eq!(error.code, ErrorCode::DaemonUnavailable);
+        peer.abort();
     }
 
     #[tokio::test]

@@ -722,7 +722,8 @@ export function AutomationPage({ client, handoffController }: {
     [setForm],
   );
 
-  // 데몬 이벤트가 한 탭에만 도착해도 다음 폴링까지 중단된 규칙을 다시 실행하지 않는다.
+  // 중단 또는 편집이 확인되면 다른 탭도 다음 폴링 전에 실행 대상을 다시 확인한다.
+  const ruleChanges = useRef<BroadcastChannel | null>(null);
   useEffect(() => {
     if (!client || typeof BroadcastChannel === "undefined") return;
     let channel: BroadcastChannel;
@@ -731,7 +732,9 @@ export function AutomationPage({ client, handoffController }: {
     } catch {
       return; // 채널을 허용하지 않는 웹뷰는 기존 이벤트와 조회를 사용한다.
     }
+    ruleChanges.current = channel;
     const checking = new Set<string>();
+    const changedAgain = new Set<string>();
     const unsubscribe = useAutomationStore.subscribe((state, previous) => {
       if (state.rules === previous.rules || !state.loaded || state.error !== null || state.unsupported) return;
       const current = new Map(state.rules.map(rule => [rule.rule_id, rule.status]));
@@ -746,6 +749,9 @@ export function AutomationPage({ client, handoffController }: {
       // 다른 탭의 메시지는 조회 신호로만 쓴다. 목표·입력·결과는 공유하지 않는다.
       if (!Array.isArray(data)) return;
       const ids = new Set(data);
+      for (const id of ids) {
+        if (checking.has(id)) changedAgain.add(id);
+      }
       const { rules, refresh } = useAutomationStore.getState();
       const checks = rules.filter(rule => rule.spec.writer && rule.status === "active" &&
         ids.has(rule.rule_id) && !checking.has(rule.rule_id))
@@ -753,13 +759,22 @@ export function AutomationPage({ client, handoffController }: {
       if (!checks.length) return;
       for (const check of checks) checking.add(check.ruleId);
       fires.setState(requests => [...requests, ...checks], true);
-      void refresh(client).finally(() => {
+      // 조회 중 편집이 또 끝나면 응답은 이미 과거 설정일 수 있다.
+      // 동시에 도착한 신호는 한 번 더 읽고 나서 실행 잠금을 해제한다.
+      const verify = async () => {
+        do {
+          for (const check of checks) changedAgain.delete(check.ruleId);
+          await refresh(client);
+        } while (ruleChanges.current === channel && checks.some(check => changedAgain.has(check.ruleId)));
+      };
+      void verify().finally(() => {
         for (const check of checks) checking.delete(check.ruleId);
         fires.setState(requests => requests.filter(item => !checks.some(check => check === item)), true);
       });
     };
     return () => {
       unsubscribe();
+      ruleChanges.current = null;
       channel.close();
     };
   }, [client, fires]);
@@ -967,6 +982,10 @@ export function AutomationPage({ client, handoffController }: {
         return null;
       });
       if (saved === null) return;
+      // 편집 탭의 후속 조회가 늦거나 실패해도 실행 탭에 저장 확인을 바로 전달한다.
+      if (editId && saved.rule_id === editId && form.editBase?.writer && editChanged(form.editBase, saved.spec)) {
+        ruleChanges.current?.postMessage([editId]);
+      }
       // 저장 중 계속 편집한 같은 초안만 방금 저장한 설정을 새 기준으로 삼는다.
       if (editId && form.editBase && currentForm() !== form) {
         setForm(current => current.editingRuleId === editId && current.editBase === form.editBase

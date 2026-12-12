@@ -1290,6 +1290,61 @@ describe("AutomationPage", () => {
     expect(live.textContent).toBe("");
   });
 
+  it("AI 규칙 저장이 확인된 때만 실행 탭에 규칙 ID를 알린다", async () => {
+    const postMessage = vi.fn();
+    vi.stubGlobal("BroadcastChannel", class {
+      postMessage = postMessage;
+      close = vi.fn();
+    });
+    const source = rule({ spec: { ...rule().spec, text: "", writer: { goal: "기존 목표" } } });
+    const list = { rules: [source], history: [] };
+    const client = fakeClient(list, { base_url: "http://localhost/v1", model: "local", has_key: false });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.list.edit")));
+    setValue(el.querySelector("#automation-goal"), "공유하지 않을 목표");
+    const save = el.querySelector('.automation-form button[type="submit"]');
+    client.automationUpdate.mockRejectedValueOnce(new Error("rejected"));
+    await click(save);
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // 저장 뒤 편집 탭에서 목록을 못 읽더라도 실행 탭은 자체 조회를 시작해야 한다.
+    client.automationUpdate.mockImplementationOnce(async params => {
+      client.automationList.mockRejectedValueOnce(new Error("offline"));
+      return { ...source, spec: params.spec! };
+    });
+    await click(save);
+    expect(postMessage.mock.calls).toEqual([[[source.rule_id]]]);
+  });
+
+  it("재조회 중 같은 규칙의 변경 알림이 겹쳐도 최신 설정을 확인할 때까지 실행을 막는다", async () => {
+    let receive!: (event: { data: unknown }) => void;
+    vi.stubGlobal("BroadcastChannel", class {
+      postMessage = vi.fn();
+      close = vi.fn();
+      set onmessage(handler: typeof receive) { receive = handler; }
+    });
+    const source = rule({ spec: { ...rule().spec, text: "", writer: { goal: "기존 목표" } } });
+    const client = fakeClient({ rules: [source], history: [] });
+    const el = await render(client);
+    const send = buttonByText(el, t("automation.list.fireNow"))!;
+    let finish!: () => void;
+    const pending = () => new Promise<AutomationListResult>(resolve => {
+      finish = () => resolve({ rules: [source], history: [] });
+    });
+    client.automationList.mockClear().mockImplementationOnce(pending).mockImplementationOnce(pending);
+    const signal = () => act(() => receive({ data: [source.rule_id] }));
+    signal();
+    signal();
+    signal();
+    expect(client.automationList).toHaveBeenCalledTimes(1);
+    await act(async () => finish());
+    expect(client.automationList).toHaveBeenCalledTimes(2);
+    expect(send.disabled).toBe(true);
+    await act(async () => finish());
+    expect(send.disabled).toBe(false);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
   it("다른 탭의 중단 알림은 데몬에서 재확인하고 그동안 해당 규칙의 실행만 막는다", async () => {
     const postMessage = vi.fn();
     const close = vi.fn();

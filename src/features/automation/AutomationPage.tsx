@@ -354,11 +354,13 @@ function readyAi(result: AutomationAiConfigResult): AiConnectionState {
 
 // 화면을 떠나도 실행 요청은 취소되지 않는다. 같은 연결·규칙의 즉시 실행과 대상 재시도는 함께 잠근다.
 const pendingFires = new WeakMap<AutomationPageClient, StoreApi<readonly string[]>>();
-function firesFor(client: AutomationPageClient | null) {
-  const existing = client && pendingFires.get(client);
+// 같은 규칙에 이전 저장이 늦게 적용되어 새 목표를 덮지 않도록 화면을 다시 열어도 저장 순서를 지킨다.
+const pendingSaves = new WeakMap<AutomationPageClient, StoreApi<readonly string[]>>();
+function pendingFor(client: AutomationPageClient | null, requests: typeof pendingFires) {
+  const existing = client && requests.get(client);
   if (existing) return existing;
   const store = createStore<readonly string[]>(() => []);
-  if (client) pendingFires.set(client, store);
+  if (client) requests.set(client, store);
   return store;
 }
 
@@ -478,7 +480,8 @@ export function AutomationPage({ client, handoffController }: {
     }
   }, []);
   const [now, setNow] = useState(() => Date.now());
-  const fires = useMemo(() => firesFor(client), [client]);
+  const fires = useMemo(() => pendingFor(client, pendingFires), [client]);
+  const saves = useMemo(() => pendingFor(client, pendingSaves), [client]);
   const firingIds = useStore(fires);
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const pendingRequests = useRef<Set<string>>(new Set());
@@ -597,6 +600,7 @@ export function AutomationPage({ client, handoffController }: {
   const processing = useMemo(() => processingBySession(rules), [rules]);
   const rulesById = useMemo(() => new Map(rules.map((rule) => [rule.rule_id, rule])), [rules]);
   const editing = form.editingRuleId !== null;
+  const saving = useStore(saves, ids => form.editingRuleId !== null && ids.includes(form.editingRuleId));
   const editedRule = form.editingRuleId === null ? undefined : rulesById.get(form.editingRuleId);
   const editingStatus = editedRule?.status;
   const changedScopeId = editedRule && hasUnsavedScope(editedRule, form) ? editedRule.rule_id : null;
@@ -816,6 +820,11 @@ export function AutomationPage({ client, handoffController }: {
         return;
       }
     }
+    const editId = form.editingRuleId;
+    if (editId !== null) {
+      if (saves.getState().includes(editId)) return;
+      saves.setState(ids => [...ids, editId], true);
+    }
     startRequest(FORM_KEY);
     setError(null);
     try {
@@ -852,9 +861,10 @@ export function AutomationPage({ client, handoffController }: {
     } catch (err) {
       showRequestError(t("automation.error.request", { message: messageOf(err) }));
     } finally {
+      if (editId !== null) saves.setState(ids => ids.filter(id => id !== editId), true);
       finishRequest(FORM_KEY);
     }
-  }, [ai, client, connectionNotice, currentForm, finishRequest, form, goalProblem, handoffBlocked, handoffController, formSources, labelFor, live, onceOutcomes, resetForm, restartsOnSave, setForm, startRequest, t]);
+  }, [ai, client, connectionNotice, saves, currentForm, finishRequest, form, goalProblem, handoffBlocked, handoffController, formSources, labelFor, live, onceOutcomes, resetForm, restartsOnSave, setForm, startRequest, t]);
 
   const run = useCallback(
     async (
@@ -1149,7 +1159,8 @@ export function AutomationPage({ client, handoffController }: {
       : form.agentMode === "any" && (form.targetKind === "all"
         || live.some((terminal) => terminal.agent !== null && form.sessionIds.includes(terminal.sessionId)))
         ? "automation.form.agentsSummary.any" : null;
-  const submitNotice = connectionNotice ?? (editing ? "automation.form.restartHint" : null);
+  const submitNotice = saving ? "automation.form.saving"
+    : connectionNotice ?? (editing ? "automation.form.restartHint" : null);
   const submitLabel = onceOutcomes ? "automation.once.retry" : !editing ? "automation.form.create"
     : restartsOnSave ? "automation.form.saveAndRestart" : "automation.form.save";
 
@@ -1690,7 +1701,7 @@ export function AutomationPage({ client, handoffController }: {
               ) : null}
               <button type="submit" className="primary"
                 aria-describedby={submitNotice ? "automation-submit-notice" : undefined}
-                disabled={pendingKeys.size > 0 || !client || unsupported || connectionNotice !== null || (wantsAi && ai.status !== "ready")
+                disabled={saving || pendingKeys.size > 0 || !client || unsupported || connectionNotice !== null || (wantsAi && ai.status !== "ready")
                   || (onceOutcomes !== null && form.sessionIds.length === 0)}>
                 {t(submitLabel)}
               </button>

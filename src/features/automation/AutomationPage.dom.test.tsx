@@ -2755,6 +2755,38 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });
 
+  it.each(["success", "failure"])("저장 중 화면을 다시 열어 고친 AI 목표는 이전 저장이 끝난 뒤 제출한다 (%s)", async outcome => {
+    const source = rule({ spec: { ...rule().spec, text: "", writer: { goal: "원래 목표" } } });
+    const client = fakeClient({ rules: [source], history: [] }, { base_url: "http://localhost/v1", model: "local", has_key: false });
+    let finish!: () => void;
+    client.automationUpdate.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === "success" ? resolve(source) : reject(new Error("offline"));
+    }));
+    let el = await render(client);
+    const submit = () => el.querySelector<HTMLButtonElement>('.automation-form button[type="submit"]')!;
+    await click(buttonByText(el, t("automation.list.edit")));
+    setValue(el.querySelector("#automation-goal"), "첫 저장");
+    await click(submit());
+    leave();
+    el = await render(client);
+    const goal = el.querySelector<HTMLTextAreaElement>("#automation-goal")!;
+    setValue(goal, "최종 수정");
+    expect(submit().disabled).toBe(true);
+    expect(el.querySelector("#automation-submit-notice")?.textContent).toBe(t("automation.form.saving"));
+    await act(async () => {
+      submit().form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    await act(async () => finish());
+    await flush();
+    expect(goal.value).toBe("최종 수정");
+    expect(submit().disabled).toBe(false);
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    await click(submit());
+    expect(client.automationUpdate).toHaveBeenCalledTimes(2);
+    expect(client.automationUpdate.mock.calls[1][0].spec?.writer?.goal).toBe("최종 수정");
+  });
+
   it.each(["ended", "active"] as const)("AI 규칙 편집에서 저장이 재시작을 뜻하면 누르기 전에 알린다 (편집 시작 상태 %s)", async (status) => {
     const source = rule({ status, spec: { ...rule().spec, text: "", writer: { goal: "변경 사항 검토" } } });
     const client = fakeClient({ rules: [source], history: [] }, { base_url: "http://localhost/v1", model: "local", has_key: false });

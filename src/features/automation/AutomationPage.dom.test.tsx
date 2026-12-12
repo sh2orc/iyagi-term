@@ -844,6 +844,34 @@ describe("AutomationPage", () => {
     expect(useWorkbenchStore.getState().page).toBe("automation");
   });
 
+  it("전송 간격 보류는 같은 터미널에서 처리 중인 규칙만 표시하고 불명확하면 추정하지 않는다", async () => {
+    const held = rule({ targets: [{ session_id: "sess-a", phase: "held", reason_code: "cooldown", fires: 0 }] });
+    const writer = rule({
+      rule_id: "other", spec: { ...rule().spec, name: "검토", text: "", writer: { goal: "숨긴 목표" } },
+      targets: [{ session_id: "sess-a", phase: "watching", reason_code: "ai-writing", fires: 0 }],
+    });
+    const client = fakeClient({ rules: [held, writer], history: [] });
+    const el = await render(client);
+    const reason = () => el.querySelector(".automation-target.phase-held .automation-phase")!.textContent;
+    const refresh = (...others: AutomationRule[]) => act(() => useAutomationStore.setState({ rules: [held, ...others] }));
+    const fallback = t("automation.reason.cooldown");
+    expect(reason()).toContain(t("automation.reason.otherRuleProcessing", { name: "검토" }));
+    refresh({ ...writer, spec: { ...writer.spec, name: "" } });
+    expect(reason()).toContain(t("automation.reason.unnamedRuleProcessing"));
+    expect(reason()).not.toContain("숨긴 목표");
+    refresh({ ...writer, targets: [{ ...writer.targets[0], session_id: "sess-b" }] });
+    expect(reason()).toContain(fallback);
+    refresh({ ...writer, targets: [{ ...writer.targets[0], in_flight: false }] });
+    expect(reason()).toContain(fallback);
+    refresh({ ...writer, status: "paused" });
+    expect(reason()).toContain(fallback);
+    refresh(writer, { ...writer, rule_id: "third" });
+    expect(reason()).toContain(fallback);
+    refresh();
+    expect(reason()).toContain(fallback);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
   it("목록은 대상별 보류 이유를 보이고, 멈춤·삭제(두 번 누르기)를 보낸다", async () => {
     const client = fakeClient({ rules: [rule()], history: [] });
     const el = await render(client);

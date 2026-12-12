@@ -886,10 +886,16 @@
    고칠 방법이 문장 끝에 있다("…API 키를 고치면 다시 시작합니다"). 자동 재시도 중인 실패는
    경고 색을 유지하되 한 줄로 두고 전체 원인은 툴팁으로 보여 준다. */
 .automation-target-results .automation-target,
+.automation-target[data-cooldown],
 .automation-target.phase-paused,
 .automation-target.attention:not(.phase-watching) {
   flex-wrap: wrap;
   row-gap: 2px;
+}
+
+.automation-target[data-cooldown] :is(.automation-target-name, .automation-phase) {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .automation-target.phase-paused .automation-phase,

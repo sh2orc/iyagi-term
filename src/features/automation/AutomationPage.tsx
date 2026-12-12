@@ -362,6 +362,25 @@ function firesFor(client: AutomationPageClient | null) {
   return store;
 }
 
+// 같은 터미널의 현재 처리 상태만 사용한다. 목록 순서나 이전 실행 시각으로 우선순위를 추측하지 않는다.
+function processingBySession(rules: readonly AutomationRule[]) {
+  const processing = new Map<string, AutomationRule | null>();
+  for (const rule of rules) {
+    if (rule.status !== "active") continue;
+    for (const target of rule.targets) {
+      if (target.phase === "done" || !(target.in_flight ?? (target.reason_code === "ai-writing"))) continue;
+      // 중복된 스냅샷에서는 어느 규칙이 먼저인지 알 수 없다.
+      const id = target.session_id;
+      processing.set(id, processing.has(id) ? null : rule);
+    }
+  }
+  return processing;
+}
+
+function isCoolingDown(target: AutomationTargetState): boolean {
+  return target.phase === "held" && target.reason_code === "cooldown";
+}
+
 function sameSelection(saved: readonly string[], selected: readonly string[]): boolean {
   if (saved.length !== selected.length) return false;
   const ids = new Set(selected);
@@ -575,6 +594,7 @@ export function AutomationPage({ client, handoffController }: {
     const kind = automationTextIssue(form.goal, bytes, AUTOMATION_LIMITS.GOAL_MAX_BYTES);
     return kind ? { kind, bytes } : null;
   }, [form.goal, wantsAi]);
+  const processing = useMemo(() => processingBySession(rules), [rules]);
   const rulesById = useMemo(() => new Map(rules.map((rule) => [rule.rule_id, rule])), [rules]);
   const editing = form.editingRuleId !== null;
   const editedRule = form.editingRuleId === null ? undefined : rulesById.get(form.editingRuleId);
@@ -1755,6 +1775,8 @@ export function AutomationPage({ client, handoffController }: {
                   leafBySession={leafBySession}
                   key={rule.rule_id}
                   rule={rule}
+                  processing={rule.status === "active" && rule.targets.some(isCoolingDown)
+                    ? processing : undefined}
                   now={now}
                   editing={form.editingRuleId === rule.rule_id}
                   current={rule.rule_id === contextRuleId}
@@ -2614,6 +2636,7 @@ function RuleCard(props: {
   searchRef: RefObject<HTMLInputElement>;
   leafBySession: ReadonlyMap<string, string>;
   rule: AutomationRule;
+  processing?: ReadonlyMap<string, AutomationRule | null>;
   now: number;
   editing: boolean;
   /** 화면을 연 터미널을 보는 규칙 — 표시하고 처음 한 번 보이는 곳으로 스크롤한다. */
@@ -2690,6 +2713,7 @@ function RuleCard(props: {
         <TargetRow
           key={state.session_id}
           state={state}
+          processingRule={isCoolingDown(state) ? props.processing?.get(state.session_id) : undefined}
           now={rule.status === "active" && state.phase === "watching" && state.next_fire_at_ms != null ? props.now : 0}
           outputRevision={state.phase === "paused" && state.reason_code === "cli-draft"
             ? sessionOutputRevision(state.session_id) : 0}
@@ -2985,6 +3009,7 @@ const TargetRow = memo(function TargetRow(props: {
   now: number;
   /** 초안이 있는 행만 새 화면 출력 때 다시 그린다. */
   outputRevision: number;
+  processingRule?: AutomationRule | null;
   ruleStatus: AutomationRule["status"];
   /** 차례대로 보내는 규칙이면 단계 수. */
   steps: number | null;
@@ -2997,6 +3022,12 @@ const TargetRow = memo(function TargetRow(props: {
 }): JSX.Element {
   const { t, language } = useI18n();
   const { state } = props;
+  const peer = props.processingRule;
+  const targetReason = !peer || peer.rule_id === props.ruleId
+    ? automationReasonText(state.reason_code, t)
+    : peer.spec.name.trim()
+      ? t("automation.reason.otherRuleProcessing", { name: peer.spec.name.trim() })
+      : t("automation.reason.unnamedRuleProcessing");
   // 초안으로 멈춘 터미널: 보낼 글이 든 알림은 이 화면에서 보이지 않는다(벨은 터미널 화면에만 있다) — 여기서 복사한다.
   const draftEvent = useAutomationStore((s) =>
     state.phase === "paused" && state.reason_code === "cli-draft"
@@ -3032,7 +3063,7 @@ const TargetRow = memo(function TargetRow(props: {
   const pane = useWorkbenchStore(s => props.handoffRuleId && props.leafId ? s.panes[props.leafId] : undefined);
   const reservation = useHandoffRules(s => s.rules[state.session_id]);
   const source = pane?.phase === "live" && pane.sessionId === state.session_id ? handoffSource(pane) : null;
-  const reason = automationReasonText(state.reason_code, t);
+  const reason = targetReason;
   const attention = (state.phase === "held" && holdNeedsAttention(state.reason_code))
     || RETRY_FAILURE_REASONS.has(state.reason_code ?? "");
   const aiFailure = props.aiWriter && AI_FAILURE_REASONS.has(state.reason_code ?? "") && !state.in_flight;
@@ -3056,7 +3087,8 @@ const TargetRow = memo(function TargetRow(props: {
       : "notifications.action.copyDraft";
   const actionLabel = (action: string) => t("automation.draft.actionFor", { action, target: props.label });
   return (
-    <li className={`automation-target phase-${state.phase}${attention ? " attention" : ""}`}>
+    <li data-cooldown={isCoolingDown(state) || undefined}
+      className={`automation-target phase-${state.phase}${attention ? " attention" : ""}`}>
       {props.leafId ? (
         <button type="button" className="automation-target-name" onClick={() => revealSession(state.session_id)}>
           {props.label}

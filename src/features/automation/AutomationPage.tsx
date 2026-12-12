@@ -997,20 +997,29 @@ export function AutomationPage({ client, handoffController }: {
         await execute();
         return;
       }
-      // 탭마다 fires가 다르다. 같은 규칙의 전송·재시도가 겹치면 늦게 실행하지 않고 버린다.
-      await webLocks.request(`iyagi:automation:${ruleId}`, { ifAvailable: true }, async lock => {
-        if (!lock) {
-          flashToast(t("automation.toast.otherTab"));
-          return;
-        }
-        // 잠금 콜백은 비동기다. 그 사이 멈추거나 교체된 규칙으로 보내지 않는다.
-        const latest = useAutomationStore.getState();
-        if (latest.error !== null || !latest.rules.includes(rule)) {
-          flashToast(t("automation.toast.checkRule"));
-          return;
-        }
-        await execute();
-      });
+      // 규칙 잠금은 같은 규칙의 재시도까지 묶고, 실제 전송 대상만 탭 간에 공유한다.
+      // 대상 순서가 달라도 같은 순서로 잠근다. 하나라도 바쁘면 대기하지 않고 모두 풀린다.
+      const keys = [
+        `iyagi:automation:${ruleId}`,
+        ...[...new Set(request.sessions)].sort().map(id => `iyagi:automation-session:${id}`),
+      ];
+      const acquire = async (index: number): Promise<void> => {
+        await webLocks.request(keys[index], { ifAvailable: true }, async lock => {
+          if (!lock) {
+            flashToast(t(index === 0 ? "automation.toast.otherTab" : "automation.toast.otherRuleTab"));
+            return;
+          }
+          // 잠금 콜백은 비동기다. 그 사이 멈추거나 교체된 규칙으로 보내지 않는다.
+          const latest = useAutomationStore.getState();
+          if (latest.error !== null || !latest.rules.includes(rule)) {
+            flashToast(t("automation.toast.checkRule"));
+            return;
+          }
+          if (index + 1 < keys.length) return acquire(index + 1);
+          await execute();
+        });
+      };
+      await acquire(0);
     } catch (err) {
       // 잠금 오류나 응답 유실 뒤에는 같은 요청을 잠금 없이 다시 보내지 않는다.
       flashToast(ruleRequestErrorText(err, t));

@@ -1290,6 +1290,44 @@ describe("AutomationPage", () => {
     expect(live.textContent).toBe("");
   });
 
+  it.each(["ko", "en"] as const)("다른 탭과 대상이 겹치면 전체 전송을 버리고 재시도는 지정한 터미널만 잠근다 (%s)", async language => {
+    useI18nStore.setState({ language });
+    const held = new Set(["iyagi:automation-session:sess-b"]);
+    const request = vi.fn(async (name: string, options: LockOptions, callback: LockGrantedCallback<Promise<void>>) => {
+      expect(options.ifAvailable).toBe(true);
+      if (held.has(name)) return callback(null);
+      held.add(name);
+      try {
+        await callback({ name, mode: "exclusive" });
+      } finally {
+        held.delete(name);
+      }
+    });
+    vi.stubGlobal("navigator", { locks: { request } });
+    const ai = rule({
+      spec: { ...rule().spec, target: { kind: "all" }, writer: { goal: "검토" }, text: "" },
+      targets: [
+        { session_id: "sess-b", phase: "watching", reason_code: "ai-error", fires: 0 },
+        { session_id: "sess-a", phase: "watching", reason_code: "ai-error", fires: 0 },
+      ],
+    });
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    const send = buttonByText(el, t("automation.list.fireNow"))!;
+    const [busy, free] = el.querySelectorAll<HTMLElement>(".automation-target");
+    await click(send);
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.otherRuleTab"));
+    expect(send.disabled).toBe(false);
+    await click(buttonByText(busy, t("automation.target.retry")));
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect([...held]).toEqual(["iyagi:automation-session:sess-b"]);
+    await click(buttonByText(free, t("automation.target.retry")));
+    expect(client.automationUpdate.mock.calls).toEqual([
+      [{ rule_id: ai.rule_id, action: "retry_target", session_id: "sess-a" }],
+    ]);
+    expect([...held]).toEqual(["iyagi:automation-session:sess-b"]);
+  });
+
   it.each(["ko", "en"] as const)("다른 탭이 실행 중이면 보내기와 재시도를 대기열에 넣지 않는다 (%s)", async language => {
     useI18nStore.setState({ language });
     const request = vi.fn(async (_name: string, _options: LockOptions, callback: LockGrantedCallback<Promise<void>>) => callback(null));

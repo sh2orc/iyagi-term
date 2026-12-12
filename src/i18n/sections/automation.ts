@@ -420,6 +420,7 @@ export const ko = {
   "automation.change.failed": "실패",
 
   "automation.toast.fireNow": "지금 전송합니다 — 실패하면 그 이유를 보입니다",
+  "automation.toast.otherRuleTab": "다른 탭의 규칙과 대상 터미널이 겹쳐 요청을 보내지 않았습니다. 완료 후 다시 시도하세요.",
   "automation.toast.otherTab": "다른 탭에서 이 규칙을 실행 중입니다. 중복 요청은 보내지 않았습니다.",
   "automation.toast.checkRule": "규칙 상태가 바뀌어 요청을 보내지 않았습니다. 목록을 확인해 주세요.",
   "automation.toast.held": "자동 입력 보류: {rule} — {reason}",
@@ -859,6 +860,7 @@ export const en = {
   "automation.change.failed": "Failed",
 
   "automation.toast.fireNow": "Sending now — failures show the reason",
+  "automation.toast.otherRuleTab": "Another tab is using a shared terminal. No request was sent. Try again when the other rule finishes.",
   "automation.toast.otherTab": "This rule is running in another tab. No duplicate request was sent.",
   "automation.toast.checkRule": "The rule state changed. Check the list before trying again. No request was sent.",
   "automation.toast.held": "Auto input held: {rule} — {reason}",

@@ -11,6 +11,7 @@
  */
 
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type InputHTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
+import { shallow } from "zustand/shallow";
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import { RpcClientError, type DaemonClient } from "../daemon/client";
@@ -628,6 +629,7 @@ export function AutomationPage({ client, handoffController }: {
   }, [confirmDelete]);
 
   const labels = useMemo(() => terminalLabels(live), [live]);
+  const liveSessionIds = useMemo(() => new Set(live.map((terminal) => terminal.sessionId)), [live]);
   const leafBySession = useMemo(() => new Map(live.map(p => [p.sessionId, p.leafId] as const)), [live]);
   const labelFor = useCallback(
     (sessionId: string): string => labels.get(sessionId) ?? t("automation.list.closedPane"),
@@ -898,6 +900,13 @@ export function AutomationPage({ client, handoffController }: {
     [currentForm, live, setForm],
   );
 
+  // 기록에는 표시할 이름만 넘긴다. 대상이 갱신될 때마다 모든 기록에 새 규칙 객체를 넘기지 않고,
+  // 편집할 때는 같은 이름으로 설정이 바뀐 경우까지 포함해 최신 규칙을 연다.
+  const editHistoryRule = useCallback((id: string) => {
+    const rule = useAutomationStore.getState().rules.find(item => item.rule_id === id);
+    if (rule) openRuleForm(rule, "edit");
+  }, [openRuleForm]);
+
   const cancelOnce = useCallback(
     (scheduleId: string) => {
       // 규칙 요청과 같은 길 — 진행 중 다시 누르지 않고, 실패는 페이지에 남는다.
@@ -956,6 +965,17 @@ export function AutomationPage({ client, handoffController }: {
     }
     return rows.reverse();
   }, [history, historyOpen, shownHistoryRule]);
+  // 목표 입력 등 폼만 바뀌면 펼쳐 둔 기록의 행도 다시 만들지 않는다.
+  const visibleHistory = useMemo(() => shownHistory.map(({ entry, key }) => (
+    <HistoryRow
+      key={key}
+      entry={entry}
+      ruleName={rulesById.has(entry.rule_id) ? historyRules.get(entry.rule_id) : undefined}
+      live={entry.session_id != null && liveSessionIds.has(entry.session_id)}
+      onEditRule={busy || pendingKeys.has(ruleErrorKey(entry.rule_id)) ? undefined : editHistoryRule}
+      labelFor={labelFor}
+    />
+  )), [shownHistory, rulesById, historyRules, liveSessionIds, busy, pendingKeys, editHistoryRule, labelFor]);
   const oncePending = useMemo(
     () =>
       scheduleItems
@@ -1712,18 +1732,7 @@ export function AutomationPage({ client, handoffController }: {
                     {t(shownHistoryRule ? "automation.history.emptyFiltered" : "automation.history.empty")}
                   </p>
                 ) : (
-                  <ul className="automation-history">
-                    {shownHistory.map(({ entry, key }) => (
-                      <HistoryRow
-                        key={key}
-                        entry={entry}
-                        rule={rulesById.get(entry.rule_id) ?? null}
-                        live={entry.session_id != null && live.some((terminal) => terminal.sessionId === entry.session_id)}
-                        onEditRule={busy || pendingKeys.has(ruleErrorKey(entry.rule_id)) ? undefined : (target) => openRuleForm(target, "edit")}
-                        labelFor={labelFor}
-                      />
-                    ))}
-                  </ul>
+                  <ul className="automation-history">{visibleHistory}</ul>
                 )}
               </>
             ) : null}
@@ -3014,19 +3023,19 @@ function OnceRow(props: {
   );
 }
 
-function HistoryRow(props: {
+const HistoryRow = memo(function HistoryRow(props: {
   entry: AutomationChangedPayload;
-  rule: AutomationRule | null;
+  ruleName?: string;
   /** 입력이 들어간 터미널이 아직 열려 있는가 — 그러면 이름을 눌러 그곳으로 간다. */
   live: boolean;
   /** 이 기록의 규칙을 편집 폼으로 연다 — 요청이 진행 중이면 없다(이름은 눌리지 않는다). */
-  onEditRule?: (rule: AutomationRule) => void;
+  onEditRule?: (id: string) => void;
   labelFor: (sessionId: string) => string;
 }): JSX.Element {
   const { t, language } = useI18n();
   const { entry } = props;
   const reason = automationReasonText(entry.reason_code, t);
-  const name = entry.name ?? (props.rule ? ruleTitle(props.rule.spec, t) : t("automation.title"));
+  const name = entry.name ?? props.ruleName ?? t("automation.title");
   const sessionId = entry.session_id ?? null;
   // 보낸(보내려던) 텍스트 — 차례대로 보내기에서는 어느 단계였는지가 여기 보인다.
   const text = entry.text != null && entry.text !== "" ? entry.text : null;
@@ -3034,7 +3043,7 @@ function HistoryRow(props: {
     <li className={`automation-history-row change-${entry.change}`}>
       <span className="automation-history-time">{new Date(entry.at_ms).toLocaleString(language)}</span>
       <span className="automation-history-change">{t(changeKey(entry.change))}</span>
-      {props.rule ? (
+      {props.ruleName !== undefined ? (
         // 이 입력을 만든 규칙을 목록에서 찾지 않고 바로 고친다(규칙 카드의 "편집"과 같다).
         // 요청이 진행 중인 동안은 글자로 바꾸지 않고 눌리지 않게만 한다 — 깜빡이지 않게.
         <button
@@ -3042,7 +3051,7 @@ function HistoryRow(props: {
           className="automation-target-name automation-history-rule"
           title={t("automation.form.edit")}
           disabled={!props.onEditRule}
-          onClick={() => props.onEditRule?.(props.rule as AutomationRule)}
+          onClick={() => props.onEditRule?.(entry.rule_id)}
         >
           {name}
         </button>
@@ -3081,7 +3090,9 @@ function HistoryRow(props: {
       ) : null}
     </li>
   );
-}
+}, (prev, next) =>
+  shallow(prev.entry, next.entry) && prev.ruleName === next.ruleName && prev.live === next.live
+  && prev.onEditRule === next.onEditRule && prev.labelFor === next.labelFor);
 
 /** 주소의 서버(scheme·host·port). 주소가 아니면 null. */
 function urlOrigin(raw: string): string | null {

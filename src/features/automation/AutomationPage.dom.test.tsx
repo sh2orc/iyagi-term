@@ -1441,6 +1441,32 @@ describe("AutomationPage", () => {
     expect(name()?.disabled).toBe(false);
   });
 
+  it("대상 상태와 다른 기록이 바뀌어도 기존 기록을 다시 그리지 않고 편집은 최신 규칙을 연다", async () => {
+    const active = rule({ spec: { ...rule().spec, text: "", writer: { goal: "첫 목표" } } });
+    const event = {
+      rule_id: active.rule_id, change: "fired" as const, at_ms: 3_000,
+    };
+    const client = fakeClient({ rules: [active], history: [event] });
+    const el = await render(client);
+    await openHistory(el);
+    const edit = el.querySelector<HTMLButtonElement>("button.automation-history-rule");
+    expect(edit?.textContent).toBe("nudge");
+    const format = vi.spyOn(Date.prototype, "toLocaleString");
+    const updated = {
+      ...active, spec: { ...active.spec, writer: { goal: "새 목표" } },
+      targets: [{ ...active.targets[0], fires: 3 }],
+    };
+    const other = { ...event, at_ms: 4_000 };
+    client.automationList.mockResolvedValue({ rules: [updated], history: [other, structuredClone(event)] });
+    await act(async () => { await useAutomationStore.getState().refresh(client); });
+    expect(el.querySelectorAll(".automation-history-row")).toHaveLength(2);
+    const times = format.mock.contexts.map(date => date instanceof Date ? date.getTime() : null);
+    expect(times).toContain(other.at_ms);
+    expect(times).not.toContain(event.at_ms);
+    await click(edit);
+    expect(el.querySelector<HTMLTextAreaElement>("#automation-goal")?.value).toBe("새 목표");
+  });
+
   it("최근 기록의 규칙 이름을 누르면 그 규칙의 편집 폼이 열린다 — 지워진 규칙은 글자로 남는다", async () => {
     const client = fakeClient({
       rules: [rule()],

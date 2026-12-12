@@ -353,30 +353,45 @@ function readyAi(result: AutomationAiConfigResult): AiConnectionState {
 }
 
 // 화면을 떠나도 실행 요청은 취소되지 않는다. 같은 연결·규칙의 즉시 실행과 대상 재시도는 함께 잠근다.
-const pendingFires = new WeakMap<AutomationPageClient, StoreApi<readonly string[]>>();
+type PendingFire = { ruleId: string; sessions: readonly string[] };
+const pendingFires = new WeakMap<AutomationPageClient, StoreApi<readonly PendingFire[]>>();
 // 같은 규칙에 이전 저장이 늦게 적용되어 새 목표를 덮지 않도록 화면을 다시 열어도 저장 순서를 지킨다.
 const pendingSaves = new WeakMap<AutomationPageClient, StoreApi<readonly string[]>>();
-function pendingFor(client: AutomationPageClient | null, requests: typeof pendingFires) {
+function pendingFor<T>(client: AutomationPageClient | null, requests: WeakMap<AutomationPageClient, StoreApi<readonly T[]>>) {
   const existing = client && requests.get(client);
   if (existing) return existing;
-  const store = createStore<readonly string[]>(() => []);
+  const store = createStore<readonly T[]>(() => []);
   if (client) requests.set(client, store);
   return store;
 }
 
+// 사람이 승인해야 하는 초안 작성은 터미널에 바로 입력하지 않는다.
+// 자동 제출 정책이 있거나 보호 여부를 모르는 경우에는 전송으로 취급한다.
+function draftsOnly({ spec }: AutomationRule): boolean {
+  const writer = spec.writer;
+  return !!writer && "protected" in spec && spec.protected === true && !("policy" in writer && writer.policy != null);
+}
+
 // 같은 터미널의 현재 처리 상태만 사용한다. 목록 순서나 이전 실행 시각으로 우선순위를 추측하지 않는다.
-function processingBySession(rules: readonly AutomationRule[]) {
+function executionLocks(rules: readonly AutomationRule[], pending: readonly PendingFire[]) {
+  const ruleIds = new Set(pending.map(request => request.ruleId));
+  const sessions = new Set(pending.flatMap(request => request.sessions));
   const processing = new Map<string, AutomationRule | null>();
   for (const rule of rules) {
     if (rule.status !== "active") continue;
+    const draft = draftsOnly(rule);
     for (const target of rule.targets) {
-      if (target.phase === "done" || !(target.in_flight ?? (target.reason_code === "ai-writing"))) continue;
+      if (target.phase === "done") continue;
+      // 접수 대기 중에도 겹치는 전송은 막되, 실제 처리 규칙의 이름은 데몬이 확인한 뒤에만 표시한다.
+      if (!draft && "retryQueued" in target && target.retryQueued) sessions.add(target.session_id);
+      if (!(target.in_flight ?? (target.reason_code === "ai-writing"))) continue;
+      if (!draft || target.reason_code !== "ai-writing") sessions.add(target.session_id);
       // 중복된 스냅샷에서는 어느 규칙이 먼저인지 알 수 없다.
       const id = target.session_id;
       processing.set(id, processing.has(id) ? null : rule);
     }
   }
-  return processing;
+  return { ruleIds, sessions, processing };
 }
 
 function isCoolingDown(target: AutomationTargetState): boolean {
@@ -482,8 +497,9 @@ export function AutomationPage({ client, handoffController }: {
   const [now, setNow] = useState(() => Date.now());
   const fires = useMemo(() => pendingFor(client, pendingFires), [client]);
   const saves = useMemo(() => pendingFor(client, pendingSaves), [client]);
-  const firingIds = useStore(fires);
-  const executionBlocked = (ruleId: string) => loadError !== null || firingIds.includes(ruleId);
+  const pending = useStore(fires);
+  const locks = useMemo(() => executionLocks(rules, pending), [rules, pending]);
+  const executionBlocked = (ruleId: string) => loadError !== null || locks.ruleIds.has(ruleId);
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const pendingRequests = useRef<Set<string>>(new Set());
   const startRequest = useCallback((key: string): boolean => {
@@ -600,7 +616,7 @@ export function AutomationPage({ client, handoffController }: {
     const kind = automationTextIssue(form.goal, bytes, AUTOMATION_LIMITS.GOAL_MAX_BYTES);
     return kind ? { kind, bytes } : null;
   }, [form.goal, wantsAi]);
-  const processing = useMemo(() => processingBySession(rules), [rules]);
+  const { processing } = locks;
   const rulesById = useMemo(() => new Map(rules.map((rule) => [rule.rule_id, rule])), [rules]);
   const editing = form.editingRuleId !== null;
   const saving = useStore(saves, ids => form.editingRuleId !== null && ids.includes(form.editingRuleId));
@@ -943,14 +959,21 @@ export function AutomationPage({ client, handoffController }: {
       if (action === "fire_now") flashToast(t("automation.toast.fireNow"));
     }, ruleRequestErrorText), [run, t]);
 
-  const runExecution = useCallback(async (ruleId: string, execute: () => Promise<void>) => {
-    // 전송 접수 뒤 조회가 끊기면 카드에는 아직 실행 전 상태가 남아 있을 수 있다.
-    if (useAutomationStore.getState().error !== null || fires.getState().includes(ruleId)) return;
-    fires.setState(ids => [...ids, ruleId], true);
+  const runExecution = useCallback(async (ruleId: string, execute: () => Promise<void>, sessionId?: string) => {
+    // 다음 렌더 전에 다른 카드나 기록에서 실행할 수도 있어 클릭 시점에 다시 확인한다.
+    const { rules, error } = useAutomationStore.getState();
+    const rule = rules.find(item => item.rule_id === ruleId);
+    if (error !== null || rule?.status !== "active") return;
+    const current = executionLocks(rules, fires.getState());
+    // 전체 전송은 일부 대상만 제외해서 요청할 수 없다. 재시도는 지정한 터미널만 차지한다.
+    const sessions = sessionId ? [sessionId] : rule.targets.filter(canFireTargetNow).map(target => target.session_id);
+    if (current.ruleIds.has(ruleId) || !sessions.length || sessions.some(id => current.sessions.has(id))) return;
+    const request = { ruleId, sessions: draftsOnly(rule) ? [] : sessions };
+    fires.setState(requests => [...requests, request], true);
     try {
       await execute();
     } finally {
-      fires.setState(ids => ids.filter(id => id !== ruleId), true);
+      fires.setState(requests => requests.filter(item => item !== request), true);
     }
   }, [fires]);
 
@@ -977,7 +1000,7 @@ export function AutomationPage({ client, handoffController }: {
       await c.automationUpdate({ rule_id: ruleId, action: "retry_target", session_id: sessionId });
       flashToast(t("automation.target.retryRequested"));
     }, ruleRequestErrorText);
-  }), [run, runExecution, t]);
+  }, sessionId), [run, runExecution, t]);
 
   const onDelete = useCallback(
     (rule: AutomationRule) => {
@@ -1158,12 +1181,13 @@ export function AutomationPage({ client, handoffController }: {
       ruleName={rulesById.has(entry.rule_id) ? historyRules.get(entry.rule_id) : undefined}
       live={entry.session_id != null && liveSessionIds.has(entry.session_id)}
       onEditRule={busy || pendingKeys.has(ruleErrorKey(entry.rule_id)) ? undefined : editHistoryRule}
-      onRetry={client && !busy && !firingIds.includes(entry.rule_id)
+      onRetry={client && !busy && !locks.ruleIds.has(entry.rule_id)
+        && entry.session_id && !locks.sessions.has(entry.session_id)
         && !pendingKeys.has(PAUSE_ALL_KEY) && !pendingKeys.has(ruleErrorKey(entry.rule_id))
         ? retryAiTarget : undefined}
       labelFor={labelFor}
     />
-  )), [shownHistory, rulesById, historyRules, liveSessionIds, busy, pendingKeys, firingIds, editHistoryRule, retryAiTarget, labelFor]);
+  )), [shownHistory, rulesById, historyRules, liveSessionIds, busy, pendingKeys, locks, editHistoryRule, retryAiTarget, labelFor]);
   const oncePending = useMemo(
     () =>
       scheduleItems
@@ -1835,6 +1859,9 @@ export function AutomationPage({ client, handoffController }: {
                   }
                   scopeChanged={rule.rule_id === changedScopeId}
                   executionBlocked={executionBlocked(rule.rule_id)}
+                  blockedSessions={rule.status === "active" && !locks.ruleIds.has(rule.rule_id)
+                    && rule.targets.some(target => locks.sessions.has(target.session_id)
+                      && (canFireTargetNow(target) || canRetryAiTarget(target))) ? locks.sessions : undefined}
                   canFireNow={rule.rule_id !== changedScopeId && !executionBlocked(rule.rule_id)
                     && rule.targets.some(canFireTargetNow)}
                   busy={busy || pendingKeys.has(PAUSE_ALL_KEY) || pendingKeys.has(ruleErrorKey(rule.rule_id))}
@@ -2688,6 +2715,7 @@ function RuleCard(props: {
   canResume: boolean;
   scopeChanged: boolean;
   executionBlocked: boolean;
+  blockedSessions?: ReadonlySet<string>;
   canFireNow: boolean;
   /** 요청이 진행 중이다 — 멈춤·다시·지금 보내기·삭제는 다시 눌리지 않는다. */
   busy: boolean;
@@ -2720,7 +2748,10 @@ function RuleCard(props: {
   const title = ruleTitle(spec, t);
   const actionLabel = (action: string) => `${action} · ${title}`;
   const scopeHintId = useId();
-  const scopeHint = props.scopeChanged && rule.status === "active" ? t("automation.list.unsavedScope") : null;
+  const overlap = props.blockedSessions && rule.targets.some(target =>
+    canFireTargetNow(target) && props.blockedSessions?.has(target.session_id));
+  const scopeHint = overlap ? t("automation.list.overlapWait")
+    : props.scopeChanged && rule.status === "active" ? t("automation.list.unsavedScope") : null;
   const [resultsOpen, setResultsOpen] = useState(false);
   const target =
     spec.target.kind === "all"
@@ -2768,7 +2799,8 @@ function RuleCard(props: {
           label={props.labelFor(state.session_id)}
           ruleId={rule.rule_id}
           // 검토·복구·초안 동작은 멈춘 대상에만 있다. 나머지는 재시도 버튼이 있을 때만 잠근다.
-          busy={(props.busy && state.phase === "paused") || ((props.busy || props.executionBlocked) && canRetryAiTarget(state))}
+          busy={(props.busy && state.phase === "paused") || (canRetryAiTarget(state)
+            && (props.busy || props.executionBlocked || !!props.blockedSessions?.has(state.session_id)))}
           onRegenerate={spec.writer && rule.status === "active" ? props.onRegenerate : undefined}
           aiWriter={!!spec.writer}
           onRetryAiTarget={spec.writer && rule.status === "active" ? props.onRetryAiTarget : undefined}
@@ -2799,7 +2831,7 @@ function RuleCard(props: {
           {rule.status === "active" ? (
             <button
               type="button"
-              disabled={props.busy || !props.canFireNow}
+              disabled={props.busy || !props.canFireNow || overlap}
               aria-describedby={scopeHint ? scopeHintId : undefined}
               title={scopeHint ?? t("automation.list.fireNowHint")}
               onClick={props.onFireNow}

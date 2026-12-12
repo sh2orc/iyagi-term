@@ -1078,7 +1078,45 @@ describe("AutomationPage", () => {
     expect(retry().disabled).toBe(false);
   });
 
-  it.each(["fire_now", "retry_target"])("%s 응답 전에 다시 열어도 같은 규칙의 실행·재시도만 차단한다", async action => {
+  it("다른 규칙이 작성 중인 터미널을 포함한 전체 전송만 막고 별도 대상 재시도는 허용한다", async () => {
+    const spec = { ...rule().spec, target: { kind: "all" as const }, writer: { goal: "검토" }, text: "" };
+    const failed = { session_id: "sess-a", phase: "watching" as const, reason_code: "ai-error", fires: 0 };
+    const both = rule({ spec, targets: [failed, { ...failed, session_id: "sess-b" }] });
+    const active = rule({
+      rule_id: "other", spec,
+      targets: [{ ...failed, reason_code: "ai-writing" }],
+    });
+    const client = fakeClient({ rules: [both, active], history: [] });
+    const el = await render(client);
+    const card = el.querySelector<HTMLElement>(".automation-rule")!;
+    const send = () => buttonByText(card, t("automation.list.fireNow"))!;
+    const retry = (i: number) =>
+      buttonByText(card.querySelectorAll<HTMLElement>(".automation-target")[i], t("automation.target.retry"))!;
+    expect(send().disabled).toBe(true);
+    expect(retry(0).disabled).toBe(true);
+    expect(retry(1).disabled).toBe(false);
+    await click(send());
+    await click(retry(0));
+    await click(retry(1));
+    expect(client.automationUpdate.mock.calls).toEqual([
+      [{ rule_id: both.rule_id, action: "retry_target", session_id: "sess-b" }],
+    ]);
+    // 승인 전 초안 작성은 전송을 차지하지 않지만, 승인 후 입력 중이면 다시 막는다.
+    const draft = { ...active, spec: { ...spec, protected: true } };
+    const refresh = async (...others: AutomationRule[]) => {
+      client.automationList.mockResolvedValue({ rules: [both, ...others], history: [] });
+      await act(async () => useAutomationStore.getState().refresh(client));
+    };
+    await refresh(draft);
+    expect(retry(0).disabled).toBe(false);
+    await refresh({ ...draft, targets: [{ ...failed, reason_code: "approved", in_flight: true }] });
+    expect(retry(0).disabled).toBe(true);
+    await refresh();
+    expect(send().disabled).toBe(false);
+    expect(retry(0).disabled).toBe(false);
+  });
+
+  it.each(["fire_now", "retry_target"])("%s 응답 전에 다시 열어도 같은 터미널의 실행·재시도를 차단한다", async action => {
     const failed = rule({
       spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
       targets: [{ session_id: "sess-a", phase: "watching", reason_code: "ai-error", fires: 0 }],
@@ -1105,7 +1143,7 @@ describe("AutomationPage", () => {
     expect(replay.disabled).toBe(true);
     expect(send().disabled).toBe(true);
     expect(retry().disabled).toBe(true);
-    expect(retry(1).disabled).toBe(false);
+    expect(retry(1).disabled).toBe(true);
     expect(buttonByText(card(), t("automation.list.pause"))!.disabled).toBe(false);
     await click(retry());
     await click(send());
@@ -1113,16 +1151,21 @@ describe("AutomationPage", () => {
     await act(async () => fail());
     await flush();
     expect(replay.disabled).toBe(false);
+    expect(retry(1).disabled).toBe(false);
     expect(send().disabled).toBe(false);
     expect(retry().disabled).toBe(false);
   });
 
-  it("지금 보내기: 화면을 다시 열어도 같은 연결의 같은 규칙만 잠그고 실패하면 재시도할 수 있다", async () => {
+  it("지금 보내기: 화면을 다시 열어도 같은 연결의 같은 터미널만 잠그고 실패하면 재시도할 수 있다", async () => {
     const ai = rule({
       spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
       targets: [{ session_id: "sess-a", phase: "watching", fires: 0 }],
     });
-    const client = fakeClient({ rules: [ai, { ...ai, rule_id: "r-2" }], history: [] });
+    const independent = rule({
+      rule_id: "r-3", spec: { ...ai.spec, target: { kind: "sessions", session_ids: ["sess-b"] } },
+      targets: [{ ...ai.targets[0], session_id: "sess-b" }],
+    });
+    const client = fakeClient({ rules: [ai, { ...ai, rule_id: "r-2" }, independent], history: [] });
     let fail!: () => void;
     client.automationUpdate.mockImplementationOnce(() => new Promise((_, reject) => {
       fail = () => reject(new Error("offline"));
@@ -1137,7 +1180,9 @@ describe("AutomationPage", () => {
     leave();
     el = await render(client);
     expect(send().disabled).toBe(true);
-    expect(send(1).disabled).toBe(false);
+    expect(send(1).disabled).toBe(true);
+    expect(send(2).disabled).toBe(false);
+    await click(send(1));
     await click(send());
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
 

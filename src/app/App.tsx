@@ -19,6 +19,7 @@ import { autoConfigureDetectedProfiles } from "../features/profiles/autoDiscover
 import { installMockDaemonTestHarness } from "../features/missions/devHarness";
 import { installMockHostHarness } from "../features/hosts/devHarness";
 import { useI18n } from "../i18n";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import { Workbench } from "./Workbench";
 import { MobileApp } from "../features/mobile/MobileApp";
 import { currentPlatform } from "../features/terminal/shortcuts";
@@ -63,7 +64,10 @@ export function App(): JSX.Element {
   const [home, setHome] = useState<string | undefined>();
   const [error, setError] = useState<string | null>(null);
   const [width, setWidth] = useState(() => typeof window === "undefined" ? 1024 : window.innerWidth);
-  const mobile = isMobileLayout(width, currentPlatform());
+  const platform = currentPlatform();
+  // 회전 중에도 열어 둔 자동 입력 화면과 대상 세션을 유지한다. Android는 항상 모바일 전용이다.
+  const automationOpen = useWorkbenchStore(state => state.page === "automation");
+  const mobile = isMobileLayout(width, platform) && (platform === "android" || !automationOpen);
   useEffect(() => {
     const onResize = () => setWidth(window.innerWidth);
     window.addEventListener("resize", onResize);

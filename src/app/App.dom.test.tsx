@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { t } from "../i18n";
+import { useWorkbenchStore } from "../store/workbenchStore";
 import { App } from "./App";
 import { Workbench } from "./Workbench";
 
@@ -44,6 +45,34 @@ it("retries a failed native home lookup and opens the workbench with the recover
     expect(homeDir).toHaveBeenCalledTimes(2);
   } finally {
     act(() => root.unmount());
+    container.remove();
+  }
+});
+
+it("keeps the open automation workbench through portrait rotation until the user leaves", async () => {
+  const oldWidth = window.innerWidth;
+  const state = useWorkbenchStore.getState();
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  vi.mocked(homeDir).mockResolvedValue("/home/test");
+  try {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 844 });
+    await act(async () => root.render(<App />));
+    act(() => state.openAutomation());
+    const workbench = container.querySelector("main");
+    expect(workbench?.textContent).toBe("/home/test");
+    await act(async () => {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(container.querySelector("main")).toBe(workbench);
+    await act(async () => state.setPage("terminal"));
+    expect(container.querySelector('[data-testid="mobile-layout"]')).not.toBeNull();
+  } finally {
+    act(() => root.unmount());
+    useWorkbenchStore.setState(state, true);
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: oldWidth });
     container.remove();
   }
 });

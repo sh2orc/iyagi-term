@@ -3078,6 +3078,15 @@ function OnceRow(props: {
   );
 }
 
+// 선택지가 사라져도 적용 중인 조건을 '모든 규칙'이나 '모든 대상'으로 표시하지 않는다.
+export function historyFilterOptions(
+  rules: Map<string, string>, targets: Set<string>, ruleId?: string | null, sessionId?: string,
+) {
+  if (ruleId && !rules.has(ruleId)) rules.set(ruleId, auditText(ruleId));
+  if (sessionId) targets.add(sessionId);
+  return { historyRules: rules, historyTargets: [...targets] };
+}
+
 // 재조회 중에도 버튼을 유지해 키보드 초점이 문서로 빠지지 않게 한다.
 export function HistoryPageReload({ status, onReload, label }: {
   status?: HistoryPageStatus;

@@ -16,3 +16,18 @@ export function historyPageRecovery(options: {
     reloadPage: status === "failed" ? refresh : reload,
   };
 }
+
+// 검색 실패 시 같은 데몬과 기록 버전의 선택지만 재사용한다. 결과 행은 반환하지 않는다.
+export function failedHistoryQuery<R extends { revision?: string }, T>(
+  request: R, previous?: { revision: string; catalog: T },
+) {
+  return { request, catalog: previous?.revision === request.revision ? previous?.catalog : undefined };
+}
+
+export function historyFilterCatalog<T>(
+  client: object | null, revision: string | undefined,
+  result?: { request: { client: object | null; revision?: string }; page?: { revision: string }; catalog?: T },
+): T | undefined {
+  if (!revision || !client || result?.request.client !== client) return;
+  if (result.request.revision === revision || result.page?.revision === revision) return result.catalog;
+}

@@ -33,8 +33,8 @@ import { gridLayout, makeLeaf } from "../terminal/splitTree";
 import { RpcClientError } from "../daemon/client";
 import { useAutomationStore } from "./automationStore";
 import { useScheduleStore } from "../schedule/scheduleStore";
-import { historyPageRecovery } from "./auditPages";
-import { AutomationPage, HistoryPageReload, proposalTimelines, type AutomationPageClient } from "./AutomationPage";
+import { failedHistoryQuery, historyFilterCatalog, historyPageRecovery } from "./auditPages";
+import { AutomationPage, historyFilterOptions, HistoryPageReload, proposalTimelines, type AutomationPageClient } from "./AutomationPage";
 import { endTimeText } from "./automationSpec";
 import { AutomationBadge } from "./AutomationBadge";
 import { AutomationButton } from "./AutomationButton";
@@ -2055,6 +2055,25 @@ describe("AutomationPage", () => {
     expect(el.querySelector(".automation-once [role=alert]")?.textContent)
       .toBe(t("schedule.error.cancel", { message: "rpc timed out" }));
     expect(client.scheduleCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("조회 실패 후 같은 데몬과 기록 버전에서만 필터 선택지를 유지한다", () => {
+    const client = {};
+    const catalog = [["r1", "검토", "s1"]];
+    const previous = { revision: "1", catalog, history: ["old"] };
+    const failed = failedHistoryQuery({ client, revision: "1" }, previous);
+    expect(failed).not.toHaveProperty("history");
+    expect(failedHistoryQuery({ client, revision: "2" }, previous).catalog).toBeUndefined();
+    expect(historyFilterCatalog(client, "1", failed)).toBe(catalog);
+    expect(historyFilterCatalog({}, "1", failed)).toBeUndefined();
+    expect(historyFilterCatalog(client, "2", failed)).toBeUndefined();
+    expect(historyFilterCatalog(client, undefined, failed)).toBeUndefined();
+    const current = historyFilterOptions(new Map([["r1", "검토"]]), new Set(["s1"]), "r1", "s1");
+    expect(current.historyRules.get("r1")).toBe("검토");
+    expect(current.historyTargets).toEqual(["s1"]);
+    const missing = historyFilterOptions(new Map(), new Set(), "r1", "s1");
+    expect(missing.historyRules.get("r1")).toBe("r1");
+    expect(missing.historyTargets).toEqual(["s1"]);
   });
 
   it("실패한 페이지에서 다시 조회할 때 위치와 초점을 유지하고 중복 조회를 차단한다", async () => {

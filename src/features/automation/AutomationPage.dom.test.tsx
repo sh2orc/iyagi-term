@@ -3649,6 +3649,70 @@ describe("AutomationPage", () => {
     await act(async () => finish(aiRule));
   });
 
+  it("기록 재실행은 최신 실패 한 곳만 확인하며 중복 확인이나 접수 직후 재전송을 막는다", async () => {
+    const failed = rule({
+      spec: { ...rule().spec, target: { kind: "all" }, writer: { goal: "검토" }, text: "" },
+      targets: [
+        { session_id: "sess-a", phase: "watching", reason_code: "ai-error", fires: 0 },
+        { session_id: "sess-b", phase: "watching", fires: 1 },
+      ],
+    });
+    const event = {
+      rule_id: failed.rule_id, session_id: "sess-a", event_id: "new", change: "failed" as const,
+      reason_code: "ai-error", text: "이전 입력", at_ms: 1000,
+    };
+    const old = { ...event, event_id: "old", at_ms: 900 };
+    const client = fakeClient({ rules: [failed], history: [event, old] });
+    let finish!: (result: AutomationRule) => void;
+    client.automationUpdate.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const el = await render(client);
+    await openHistory(el);
+    const rows = el.querySelectorAll<HTMLElement>(".automation-history-row");
+    for (const row of rows) await click(row.querySelector("summary"));
+    expect(buttonByText(rows[1], t("automation.history.retry"))).toBeUndefined();
+    const retry = buttonByText(rows[0], t("automation.history.retry"))!;
+    await click(retry);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(el.querySelector("dialog[open]")?.textContent).toContain(t("automation.history.retrySubmit"));
+    const confirm = buttonByText(el, t("automation.history.retryConfirm"))!;
+    act(() => { confirm.click(); confirm.click(); });
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: failed.rule_id, action: "retry_target", session_id: "sess-a" });
+    expect(retry.disabled).toBe(true);
+    const writing = { ...failed, targets: failed.targets.map(target => ({ ...target, in_flight: true })) };
+    client.automationList.mockResolvedValue({ rules: [writing], history: [event, old] });
+    await act(async () => finish(writing));
+    expect(buttonByText(el, t("automation.history.retry"))).toBeUndefined();
+  });
+
+  it.each(["newer", "spec", "paused", "partial", "offline", "inFlight"])(
+    "기록 재실행 확인 중 대상이나 설정이 바뀌면 요청을 취소한다 (%s)", async change => {
+      const target = { session_id: "sess-a", phase: "watching" as const, reason_code: "ai-error", fires: 0 };
+      const spec = { ...rule().spec, text: "", writer: { goal: "검토" }, protected: true };
+      const failed = rule({ spec, targets: [target] });
+      const event = {
+        rule_id: failed.rule_id, session_id: target.session_id, event_id: "failure", at_ms: 1000,
+        change: "failed" as const, reason_code: target.reason_code,
+      };
+      const el = await render(fakeClient({ rules: [failed], history: [event] }));
+      await openHistory(el);
+      await click(el.querySelector(".automation-history-text summary"));
+      await click(buttonByText(el, t("automation.history.retry")));
+      expect(el.querySelector("dialog[open]")?.textContent).toContain(t("automation.history.retryProtected"));
+      act(() => {
+        const { setState } = useAutomationStore;
+        if (change === "newer") setState({ history: [{ ...event, change: "fired" }, event] });
+        if (change === "spec") setState({ rules: [{ ...failed, spec: { ...failed.spec, submit: false } }] });
+        if (change === "paused") setState({ rules: [{ ...failed, status: "paused" }] });
+        if (change === "partial") setState({ rules: [{ ...failed, targets: [{ ...target, reason_code: "left-unsent" }] }] });
+        if (change === "offline") setState({ error: "offline" });
+        if (change === "inFlight") setState({ rules: [{ ...failed, targets: [{ ...target, in_flight: true }] }] });
+      });
+      expect(el.querySelector("dialog[open]")).toBeNull();
+      expect(buttonByText(el, t("automation.history.retryConfirm"))).toBeUndefined();
+    },
+  );
+
   it("연결 실패를 따로 재시도할 수 있고 이미 처리 중인 대상에는 재시도를 제공하지 않는다", async () => {
     const aiRule = rule({
       spec: { ...rule().spec, target: { kind: "all" }, text: "", writer: { goal: "검토" } },

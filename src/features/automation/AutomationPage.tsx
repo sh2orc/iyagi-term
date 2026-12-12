@@ -111,6 +111,15 @@ const AI_RETRY_REASONS = new Set([
   "ai-error", "ai-rate-limited", "ai-not-configured", "cli-not-reading", "input-blocked", "write-failed",
 ]);
 const AI_FAILURE_REASONS = new Set([...AI_RETRY_REASONS, "ai-auth", "ai-rejected", "ai-quota"]);
+
+function canRetryAiTarget(state: AutomationTargetState & { retryQueued?: boolean; review_status?: string | null }): boolean {
+  if (state.phase === "done" || state.in_flight || state.retryQueued
+    || state.review_status === "pending" || state.review_status === "partial") return false;
+  const reason = state.reason_code ?? "";
+  return state.phase === "paused"
+    ? AI_FAILURE_REASONS.has(reason) && !AI_RETRY_REASONS.has(reason)
+    : AI_RETRY_REASONS.has(reason);
+}
 /** 끝낼 시각 바로 고르기(지금부터). "아침 7시"는 따로. */
 const END_QUICK: ReadonlyArray<readonly [string, number]> = [
   ["schedule.quick.1h", 60 * 60 * 1_000],
@@ -1008,9 +1017,11 @@ export function AutomationPage({ client, handoffController }: {
       ruleName={rulesById.has(entry.rule_id) ? historyRules.get(entry.rule_id) : undefined}
       live={entry.session_id != null && liveSessionIds.has(entry.session_id)}
       onEditRule={busy || pendingKeys.has(ruleErrorKey(entry.rule_id)) ? undefined : editHistoryRule}
+      onRetry={client && !busy && !pendingKeys.has(PAUSE_ALL_KEY) && !pendingKeys.has(ruleErrorKey(entry.rule_id))
+        ? retryAiTarget : undefined}
       labelFor={labelFor}
     />
-  )), [shownHistory, rulesById, historyRules, liveSessionIds, busy, pendingKeys, editHistoryRule, labelFor]);
+  )), [shownHistory, rulesById, historyRules, liveSessionIds, busy, pendingKeys, editHistoryRule, retryAiTarget, labelFor]);
   const oncePending = useMemo(
     () =>
       scheduleItems
@@ -2933,9 +2944,7 @@ const TargetRow = memo(function TargetRow(props: {
     || RETRY_FAILURE_REASONS.has(state.reason_code ?? "");
   const aiFailure = props.aiWriter && AI_FAILURE_REASONS.has(state.reason_code ?? "") && !state.in_flight;
   const aiDraftReady = props.aiWriter && state.phase === "paused" && state.reason_code === "cli-draft";
-  const canRetryAi = !!props.onRetryAiTarget && AI_FAILURE_REASONS.has(state.reason_code ?? "")
-    && state.phase !== "done" && !(state.in_flight ?? false)
-    && (state.phase !== "paused" || !AI_RETRY_REASONS.has(state.reason_code ?? ""));
+  const canRetryAi = !!props.onRetryAiTarget && canRetryAiTarget(state);
   // 규칙을 멈춰 두면 대상 단계는 그대로지만 보내지 않는다 — 다음 차례를 보이지 않는다.
   const next =
     props.ruleStatus !== "active" || state.next_fire_at_ms == null
@@ -3106,6 +3115,78 @@ function HistoryResultCopy({ result, useDetail, name, time }: {
   );
 }
 
+// 검색·정렬된 첫 행은 최신 실패가 아닐 수 있다. 데몬이 현재 대상과 함께 보낸
+// 최근 기록에서 같은 규칙·세션의 마지막 이벤트임을 확인할 수 있을 때만 허용한다.
+function historyRetrySpec(store: ReturnType<typeof useAutomationStore.getState>, entry: AutomationChangedPayload & { event_id?: string | null }) {
+  if (store.error !== null || !entry.event_id || !entry.session_id || entry.change !== "failed") return;
+  const rule = store.rules.find(item => item.rule_id === entry.rule_id);
+  if (rule?.status !== "active" || !rule.spec.writer) return;
+  const target = rule.targets.find(item => item.session_id === entry.session_id);
+  if (!target || !canRetryAiTarget(target) || target.reason_code !== entry.reason_code) return;
+  const latest = store.history.find(item => item.rule_id === entry.rule_id && item.session_id === entry.session_id);
+  if (!latest || latest.change !== "failed" || latest.reason_code !== entry.reason_code) return;
+  if ("event_id" in latest && latest.event_id === entry.event_id) return rule.spec;
+}
+
+type RetryAi = (ruleId: string, sessionId: string) => void;
+
+function HistoryRetry({ entry, label, onRetry }: {
+  entry: AutomationChangedPayload; label: string; onRetry?: RetryAi;
+}): JSX.Element | null {
+  const { t } = useI18n();
+  const id = useId();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const spec = useAutomationStore(store => historyRetrySpec(store, entry));
+  const [review, setReview] = useState<{ spec: AutomationRule["spec"] & { protected?: boolean }; retry: RetryAi } | null>(null);
+  useLayoutEffect(() => {
+    if (!review || !dialog.current) return;
+    if (JSON.stringify(review.spec) !== JSON.stringify(spec) || review.retry !== onRetry) {
+      dialog.current.close();
+      setReview(null);
+      flashToast(t("automation.error.rejected.automation_target_not_retryable"));
+    } else if (!dialog.current.open) {
+      dialog.current.showModal();
+    }
+  }, [review, spec, onRetry, t]);
+
+  if (!spec && !review) return null;
+  const confirm = () => {
+    if (!review || !entry.session_id || !dialog.current?.open) return;
+    const summary = dialog.current.closest("details")?.querySelector("summary");
+    dialog.current.close();
+    setReview(null);
+    summary?.focus({ preventScroll: true });
+    if (review.retry !== onRetry || JSON.stringify(review.spec) !== JSON.stringify(historyRetrySpec(useAutomationStore.getState(), entry))) {
+      flashToast(t("automation.error.rejected.automation_target_not_retryable"));
+      return;
+    }
+    // 기록의 텍스트는 잘리거나 가려질 수 있다. 현재 한 대상만 다시 작성하고 fire_now로 대체하지 않는다.
+    review.retry(entry.rule_id, entry.session_id);
+  };
+  return (
+    <>
+      <button type="button" disabled={!spec || !onRetry}
+        aria-label={`${t("automation.history.retry")} · ${label}`}
+        onClick={() => spec && onRetry && setReview({ spec, retry: onRetry })}>
+        {t("automation.history.retry")}
+      </button>
+      {review && (
+        <dialog ref={dialog} className="automation-history-edit" aria-labelledby={id} aria-describedby={id + "-mode"}
+          onKeyDown={event => event.stopPropagation()} onClose={() => setReview(null)}>
+          <h3 id={id}>{t("automation.history.retryTitle", { target: label })}</h3>
+          <p id={id + "-mode"}>
+            {t("automation.history.retryHint", { rule: auditText(ruleTitle(review.spec, t)) })}{" "}
+            {t(review.spec.protected ? "automation.history.retryProtected"
+              : review.spec.submit ? "automation.history.retrySubmit" : "automation.history.retryInsert")}
+          </p>
+          <button type="button" onClick={() => dialog.current?.close()}>{t("automation.form.cancel")}</button>
+          <button type="button" onClick={confirm}>{t("automation.history.retryConfirm")}</button>
+        </dialog>
+      )}
+    </>
+  );
+}
+
 const HistoryRow = memo(function HistoryRow(props: {
   entry: AutomationChangedPayload;
   ruleName?: string;
@@ -3113,6 +3194,7 @@ const HistoryRow = memo(function HistoryRow(props: {
   live: boolean;
   /** 이 기록의 규칙을 편집 폼으로 연다 — 요청이 진행 중이면 없다(이름은 눌리지 않는다). */
   onEditRule?: (id: string) => void;
+  onRetry?: RetryAi;
   labelFor: (sessionId: string) => string;
 }): JSX.Element {
   const { t, language } = useI18n();
@@ -3147,7 +3229,7 @@ const HistoryRow = memo(function HistoryRow(props: {
           {name}
         </span>
       )}
-      {text || entry.detail ? (
+      {text || entry.detail || entry.change === "failed" ? (
         <details className="automation-history-text" onToggle={e => setExpanded(e.currentTarget.open)}>
           <summary>{t("automation.history.details")}</summary>
           {text && <code>{text}</code>}
@@ -3156,6 +3238,9 @@ const HistoryRow = memo(function HistoryRow(props: {
               {useDetail && <span className="automation-history-copy-detail">{entry.detail}</span>}
               {result && entry.reason_code !== "secret-prompt" && (
                 <HistoryResultCopy result={result} useDetail={useDetail} name={name} time={time} />
+              )}
+              {entry.change === "failed" && sessionId && props.live && (
+                <HistoryRetry entry={entry} label={auditText(props.labelFor(sessionId))} onRetry={props.onRetry} />
               )}
             </>
           )}
@@ -3187,7 +3272,7 @@ const HistoryRow = memo(function HistoryRow(props: {
   );
 }, (prev, next) =>
   shallow(prev.entry, next.entry) && prev.ruleName === next.ruleName && prev.live === next.live
-  && prev.onEditRule === next.onEditRule && prev.labelFor === next.labelFor);
+  && prev.onEditRule === next.onEditRule && prev.onRetry === next.onRetry && prev.labelFor === next.labelFor);
 
 /** 주소의 서버(scheme·host·port). 주소가 아니면 null. */
 function urlOrigin(raw: string): string | null {

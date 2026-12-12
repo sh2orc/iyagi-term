@@ -132,6 +132,7 @@ import { agentDisplayName } from "./agentNames";
 import { requestNewMission } from "../missions/entryPoints";
 import { publishTransportStatus } from "../daemon/transportFeed";
 import { AgentStartPool, type AgentStartJob } from "./agentStartPool";
+import { heavyTasks } from "../monitor/heavyTasks";
 import {
   FALLBACK_GUARD_POLICY,
   GUARD_FIELDS,
@@ -1280,7 +1281,7 @@ export class SessionController {
     }
     // 이어서 열 대화는 pane마다 버튼을 누르게 하지 않고 한 번에 모두 띄운다. 기다리지
     // 않는다 — 나머지 복원(고아 탭·출력 재생)이 이 실행들 뒤에 줄 서지 않는다.
-    if (autoResume.length > 0) this.resumeRestoredAgents(autoResume);
+    if (autoResume.length > 0) this.resumeRestoredAgents(autoResume, true);
     const state = useWorkbenchStore.getState();
     const known = new Set(Object.values(state.panes).map(p => p.sessionId));
     const activeTabId = state.activeTabId, focusedLeafId = state.focusedLeafId;
@@ -4005,9 +4006,10 @@ export class SessionController {
    * pane은 "차례를 기다리는 중…"(메모리 부족이면 "메모리 여유를 기다리는 중…")과
    * "지금 시작"을 보인다. 그사이 그 pane을 닫았거나 '새 셸'·'이어서 열기'를 직접
    * 눌렀으면 건너뛴다. 같은 대화를 가리키는 pane이 여럿이면 첫 pane만 열고 나머지는
-   * 버튼으로 남긴다 — 같은 대화를 두 번 띄우지 않는다.
+   * 버튼으로 남긴다 — 같은 대화를 두 번 띄우지 않는다. `automatic`은 사용자가 누르지 않은
+   * 시작(앱 복원)이다 — 같은 호스트에서 빌드·시험이 도는 동안 늦춘다.
    */
-  private resumeRestoredAgents(targets: readonly RestoredResume[]): void {
+  private resumeRestoredAgents(targets: readonly RestoredResume[], automatic = false): void {
     const seen = new Set<string>();
     const order = this.leafOrder();
     const queue = targets
@@ -4037,6 +4039,14 @@ export class SessionController {
           }
         },
         settled: () => this.agentStartSettled(target.leafId, startedViewId),
+        ...(automatic
+          ? {
+              heldByHeavyTask: () => {
+                const state = useWorkbenchStore.getState();
+                return heavyTasks(state.workloads, normalizeHostId(state.panes[target.leafId]?.hostId)).length > 0;
+              },
+            }
+          : {}),
         dropped: () => this.releaseAgentResumeKey(key, target.leafId),
       };
       void this.startPool.enqueue(job)?.catch(() => undefined);

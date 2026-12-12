@@ -9,7 +9,9 @@
  * - 호스트 메모리가 CRITICAL이면 줄 머리가 풀리길 기다린다(START_MEMORY_WAIT_CAP_MS
  *   뒤에는 그냥 시작 — 영원히 안 띄우지 않는다). 메모리 WARNING 이상이거나 CPU
  *   압력이 WARNING 이상이면 한 번에 하나만 띄운다.
- * - "지금 시작"(startNow)은 줄·압력을 건너뛴다 — 사용자가 직접 고른 것이다.
+ * - 앱이 스스로 여는 시작(`heldByHeavyTask`)은 같은 호스트의 셸에서 빌드·시험이 도는 동안
+ *   START_HEAVY_WAIT_CAP_MS까지 기다린다. 사용자가 누른 시작은 기다리지 않고 앞질러 간다.
+ * - "지금 시작"(startNow)은 줄·압력·빌드를 건너뛴다 — 사용자가 직접 고른 것이다.
  *
  * 줄은 시각·타이머·압력을 주입받는 순수 객체다(컨트롤러 밖에서 시험한다).
  */
@@ -27,6 +29,11 @@ export const START_MIN_SPACING_MS = 1500;
 export const START_SETTLE_CAP_MS = 12_000;
 /** 메모리 CRITICAL이 풀리길 기다리는 상한(줄 머리 하나당). */
 export const START_MEMORY_WAIT_CAP_MS = 30_000;
+/**
+ * 스스로 여는 시작이 빌드·시험이 끝나기를 기다리는 상한(항목마다 통틀어 한 번). 빌드가
+ * 이어지거나 감지가 틀려도 에이전트가 영영 안 열리지는 않는다.
+ */
+export const START_HEAVY_WAIT_CAP_MS = 120_000;
 /** 줄이나 슬롯이 남아 있는 동안의 점검 간격. */
 export const START_POLL_MS = 250;
 
@@ -52,6 +59,11 @@ export interface AgentStartJob {
   settled(): boolean;
   /** 기다리는 동안 무효가 됐는가(pane 닫힘·다른 실행 시작). 참이면 시작하지 않고 버린다. */
   cancelled(): boolean;
+  /**
+   * 지금 빌드·시험이 돌아 시작을 늦출 것인가. 앱이 스스로 여는 시작만 준다 —
+   * 없으면(사용자가 누른 시작) 늦추지 않는다.
+   */
+  heldByHeavyTask?(): boolean;
   /** 시작하지 않고 버려질 때(취소·폐기) 한 번 불린다. */
   dropped?(): void;
 }
@@ -72,6 +84,8 @@ interface QueuedStart {
   bypass: boolean;
   /** 줄 머리에서 메모리 CRITICAL로 막히기 시작한 시각(상한 계산). */
   memorySince: number | null;
+  /** 빌드·시험 때문에 처음 막힌 시각(상한 계산 — 빌드가 바뀌어도 다시 재지 않는다). */
+  heavySince: number | null;
   wait: PaneStartWait | null;
 }
 
@@ -106,7 +120,7 @@ export class AgentStartPool {
    */
   enqueue(job: AgentStartJob): Promise<void> | null {
     if (this.disposed) return null;
-    this.queue.push({ job, bypass: false, memorySince: null, wait: null });
+    this.queue.push({ job, bypass: false, memorySince: null, heavySince: null, wait: null });
     this.pump();
     for (const slot of this.slots) if (slot.job === job) return slot.promise;
     return null;
@@ -157,7 +171,10 @@ export class AgentStartPool {
     }
     let blocked: PaneStartWait | null = null;
     while (this.queue.length > 0) {
-      const head = this.queue[0];
+      // 빌드·시험을 기다리는 시작은 그 자리에 두고 뒤의 시작을 먼저 보낸다.
+      const index = this.queue.findIndex((entry) => !this.heldByHeavyTask(entry, now));
+      if (index < 0) break;
+      const head = this.queue[index];
       if (!head.bypass) {
         const pressure = this.options.pressure();
         if (pressure?.memory === "CRITICAL") {
@@ -174,11 +191,11 @@ export class AgentStartPool {
           break;
         }
       }
-      this.queue.shift();
+      this.queue.splice(index, 1);
       this.launch(head, now);
     }
-    if (blocked !== null) {
-      for (const entry of this.queue) this.markWait(entry, blocked);
+    for (const entry of this.queue) {
+      this.markWait(entry, this.heldByHeavyTask(entry, now) ? "heavy" : blocked ?? "turn");
     }
     this.schedule();
   }
@@ -244,6 +261,17 @@ export class AgentStartPool {
     if (entry.wait === wait) return;
     entry.wait = wait;
     this.options.onWait(entry.job.id, wait);
+  }
+
+  private heldByHeavyTask(entry: QueuedStart, now: number): boolean {
+    if (entry.bypass) return false;
+    try {
+      if (!entry.job.heldByHeavyTask?.()) return false;
+    } catch {
+      return false;
+    }
+    entry.heavySince = Math.min(entry.heavySince ?? now, now);
+    return now - entry.heavySince < START_HEAVY_WAIT_CAP_MS;
   }
 
   private safeSettled(job: AgentStartJob): boolean {

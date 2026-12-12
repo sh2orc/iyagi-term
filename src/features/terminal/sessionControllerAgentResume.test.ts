@@ -339,6 +339,78 @@ describe("복원: 기록이 있으면 그 자리에서 이어서 열고, 없으�
     }
   });
 
+  describe("빌드·시험이 도는 동안", () => {
+    /** 다른 터미널에서 도는 빌드(데몬의 `heavy_task`) — 없애려면 null. */
+    const build = (task: string | null, hostId = "local") =>
+      ({ workload_id: "w-build", session_id: "s-build", mode: "shell", state: "RUNNING", title: "zsh", heavy_task: task, hostId }) as never;
+
+    function setup() {
+      const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+      client.seedAgentSessions([record()]);
+      const launches = holdLaunches(client);
+      const snapshot = client.systemSnapshot.bind(client);
+      vi.spyOn(client, "systemSnapshot").mockImplementation(async () => ({ ...(await snapshot()), workloads: [build("cargo")] }));
+      seedWorkspace(
+        savedPane(),
+        savedPane({
+          leafId: "leaf-2", viewId: "view-2", sessionId: null, workloadId: null, phase: "exited",
+          resume: info({ agentSessionId: "agent-session-0002" }),
+        }),
+      );
+      return { launches, controller: new SessionController({ client, registry: registry(), platform: "darwin" }) };
+    }
+    const pending = (leafId: string) => useWorkbenchStore.getState().panes[leafId].pendingStart ?? null;
+
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    it("앱 복원은 이유를 보이며 기다리고, 빌드가 끝났다는 알림에 곧 시작한다", async () => {
+      const { controller, launches } = setup();
+      try {
+        await controller.restoreWorkspace();
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(launches).toHaveLength(0);
+        expect([pending("leaf-1"), pending("leaf-2")]).toEqual(["heavy", "heavy"]);
+        // 빌드가 도는 터미널에는 아무 요청도 보내지 않는다 — 기다리는 쪽은 에이전트뿐이다.
+        expect(useWorkbenchStore.getState().workloads).toMatchObject([{ workload_id: "w-build", state: "RUNNING" }]);
+
+        useWorkbenchStore.getState().upsertWorkload(build(null));
+        await vi.advanceTimersByTimeAsync(300);
+        expect(launches).toHaveLength(1);
+      } finally { controller.dispose(); }
+    });
+
+    it("사용자가 누른 '이어서 열기'·'모두 이어서 열기'는 늦추지 않는다", async () => {
+      const { controller, launches } = setup();
+      useWorkbenchStore.setState((s) => ({
+        workloads: [build("cargo")],
+        panes: { ...s.panes, "leaf-1": { ...s.panes["leaf-1"], sessionId: null, workloadId: null, phase: "exited", resume: info() } },
+      }));
+      try {
+        controller.resumeAllAwaitingAgents();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(launches).toHaveLength(1);
+        expect(pending("leaf-2")).toBe("turn");
+        await vi.advanceTimersByTimeAsync(1600);
+        expect(launches).toHaveLength(2);
+        void controller.resumeAgentSession(info({ agentSessionId: "agent-session-0003" }), { newPane: true });
+        await vi.advanceTimersByTimeAsync(1600);
+        expect(launches).toHaveLength(3);
+      } finally { controller.dispose(); }
+    });
+
+    it("다른 호스트의 빌드는 이 컴퓨터의 시작을 늦추지 않는다", async () => {
+      const { controller, launches } = setup();
+      try {
+        await controller.restoreWorkspace();
+        expect(pending("leaf-1")).toBe("heavy");
+        useWorkbenchStore.setState({ workloads: [build("cargo", "build-box")] });
+        await vi.advanceTimersByTimeAsync(300);
+        expect(launches).toHaveLength(1);
+      } finally { controller.dispose(); }
+    });
+  });
+
   it("같은 대화를 가리키는 pane이 둘이면 한 번만 띄우고 나머지는 버튼으로 남긴다", async () => {
     const client = new MockDaemonClient({ resourceIntervalMs: 0 });
     const launches = holdLaunches(client);

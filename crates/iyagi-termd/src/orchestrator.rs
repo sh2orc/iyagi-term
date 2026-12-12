@@ -2079,6 +2079,7 @@ fn register_workload(
             })
             .cloned(),
         agent: None,
+        heavy_task: None,
         finalized: false,
         // 선택자(비밀 아님)만 남긴다. redactor는 토큰 사본을 쥐므로 곧바로
         // spawn하는 셸 모드만 여기서 넣고, 관리 모드는 대기열에 남을 수 있어

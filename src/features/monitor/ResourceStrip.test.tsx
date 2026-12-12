@@ -356,6 +356,26 @@ describe("resource strip suspended count", () => {
   });
 });
 
+describe("ResourceStrip 빌드·시험", () => {
+  afterEach(() => useWorkbenchStore.setState({ workloads: [] }));
+
+  it("이 컴퓨터의 터미널에서 도는 빌드·시험 이름을 적고, 없거나 다른 호스트의 것이면 적지 않는다", () => {
+    const render = (workloads: unknown[]) => {
+      useWorkbenchStore.setState({ host: sample(10), workloads: workloads as never });
+      return renderToStaticMarkup(<ResourceStrip />);
+    };
+    const shell = { workload_id: "w1", mode: "shell", state: "RUNNING" };
+    const html = render([{ ...shell, heavy_task: "cargo" }, { ...shell, workload_id: "w2", heavy_task: "vitest" }]);
+    const text = t("monitor.strip.heavy", { tasks: "cargo, vitest" });
+    // 보이는 글자와 스크린리더용 요약에 한 번씩.
+    expect(html.split(text)).toHaveLength(3);
+    expect(html).toContain(t("monitor.strip.heavyTitle"));
+    for (const workloads of [[shell], [{ ...shell, heavy_task: "cargo", hostId: "build-box" }]]) {
+      expect(render(workloads)).not.toContain(t("monitor.strip.heavyTitle"));
+    }
+  });
+});
+
 describe("ResourceStrip 에이전트 요약", () => {
   afterEach(() => useWorkbenchStore.setState({ panes: {}, workloads: [], queue: [] }));
 

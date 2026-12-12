@@ -67,6 +67,9 @@ export const ko = {
   "monitor.strip.agentsWorking": "작업 중 {n}",
   "monitor.strip.agentsWaiting": "응답 대기 {n}",
   "monitor.strip.managed": "관리 {running} 실행 · {queued} 대기",
+  // 터미널에서 도는 빌드·시험(cargo·vitest …) — 보기만 하고 건드리지 않는다.
+  "monitor.strip.heavy": "{tasks} 실행 중",
+  "monitor.strip.heavyTitle": "터미널에서 빌드·시험이 돌고 있습니다. 앱을 열 때 스스로 이어서 여는 에이전트만 끝날 때까지(최대 2분) 늦춥니다",
   "monitor.strip.pressure": "· 압력 {level}",
   // 압력 완화(08 §2): 지금 양보 중인 세션 수 — 압력 문구 바로 옆.
   "monitor.strip.yielded": "· 양보 {count}",
@@ -211,6 +214,8 @@ export const en: Record<keyof typeof ko, string> = {
   "monitor.strip.agentsWorking": "{n} working",
   "monitor.strip.agentsWaiting": "{n} waiting for you",
   "monitor.strip.managed": "Managed {running} running · {queued} queued",
+  "monitor.strip.heavy": "{tasks} running",
+  "monitor.strip.heavyTitle": "A build or test is running in a terminal. Only agents the app reopens by itself at startup wait for it (up to 2 minutes)",
   "monitor.strip.pressure": "· pressure {level}",
   "monitor.strip.yielded": "· yielding {count}",
   // Resource guard suspensions (08 §5): the count sits on the queue drawer toggle.

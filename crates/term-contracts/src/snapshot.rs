@@ -441,6 +441,10 @@ pub struct WorkloadSummary {
     /// 셸 세션에서 관찰 중인 AI 코딩 에이전트(없으면 미실행).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentStatus>,
+    /// 셸 세션에서 지금 CPU를 쓰는 빌드·시험 도구("cargo" | "rustc" | "vitest" …).
+    /// 보기 전용 — 데몬은 이 작업을 늦추거나 멈추지 않는다. 구 데몬은 생략한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy_task: Option<String>,
     /// 압력 완화 상태(08 §2). 구 데몬은 보내지 않으며 그때는 `NONE`이다.
     #[serde(default)]
     pub relief: ReliefState,

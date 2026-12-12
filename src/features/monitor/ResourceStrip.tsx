@@ -29,6 +29,7 @@ import { RESOURCE_STRIP_PX } from "../terminal/splitTree";
 import { SubscriptionUsageIndicator } from "../subscriptions/SubscriptionUsageIndicator";
 import { useTerminalActivity } from "../terminal/activity";
 import { summarizeAgents } from "./agentSummary";
+import { heavyTasks } from "./heavyTasks";
 import { networkTotal } from "./networkTotal";
 import "./resourceStrip.css";
 
@@ -63,6 +64,8 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
   const suspended = useWorkbenchStore(
     (s) => s.workloads.filter((w) => w.guard?.kind === "SUSPENDED").length,
   );
+  // 이 컴퓨터의 터미널에서 도는 빌드·시험 — 이름만 이은 글자라 표본마다 다시 그리지 않는다.
+  const heavy = useWorkbenchStore((s) => heavyTasks(s.workloads).join(", "));
   // 대기 사유 상시 노출(W3-3): 그래프가 아니라 이 한 줄이 사용자가 자원
   // 관리를 체감하는 자리다 — QueueDrawer를 열지 않아도 이유가 보인다.
   const waitReason = useWorkbenchStore((s) => {
@@ -92,6 +95,7 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
     agentLabel,
     agents.working > 0 ? t("monitor.strip.agentsWorking", { n: agents.working }) : null,
     agents.waiting > 0 ? t("monitor.strip.agentsWaiting", { n: agents.waiting }) : null,
+    heavy ? t("monitor.strip.heavy", { tasks: heavy }) : null,
     running + queued > 0 ? t("monitor.strip.managed", { running, queued }) : null,
     suspended > 0 ? t("monitor.strip.suspended", { n: suspended }) : null,
     waitReason,
@@ -134,6 +138,7 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
         {agents.total === 0 ? <span className="strip-agents-none">{agentLabel}</span> : agentLabel}
         {agents.working > 0 ? <span className="strip-agents-working"> · {t("monitor.strip.agentsWorking", { n: agents.working })}</span> : null}
         {agents.waiting > 0 ? <span className="strip-agents-waiting"> · {t("monitor.strip.agentsWaiting", { n: agents.waiting })}</span> : null}
+        {heavy ? <span title={t("monitor.strip.heavyTitle")}> · {t("monitor.strip.heavy", { tasks: heavy })}</span> : null}
         {/* 관리 실행은 쓸 때만 보인다 — 늘 "0 실행 · 0 대기"면 읽을 것이 없다. */}
         {running + queued > 0 ? <span> · {t("monitor.strip.managed", { running, queued })}</span> : null}
         {suspended > 0 ? (

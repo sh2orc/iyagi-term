@@ -25,6 +25,7 @@ pub mod gpu_inventory;
 pub mod guard;
 pub mod handoff;
 mod handoff_rules;
+mod heavy_task;
 pub mod helper;
 pub mod hook;
 pub mod host;

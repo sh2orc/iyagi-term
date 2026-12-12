@@ -329,6 +329,8 @@ pub struct WorkloadEntry {
     pub kimi_handoff_effort: Option<String>,
     /// 세션 안에서 관찰 중인 AI 코딩 에이전트(에이전트 감시 루프 소유).
     pub agent: Option<term_contracts::snapshot::AgentStatus>,
+    /// 이 셸에서 도는 무거운 빌드·시험(같은 루프가 [`crate::heavy_task`]로 정한다).
+    pub heavy_task: Option<&'static str>,
     /// Set when the launch pipeline finished; guards a single terminal
     /// transition from racing paths.
     pub finalized: bool,
@@ -1087,6 +1089,10 @@ impl DaemonState {
             connection: entry.connection,
             usage,
             agent: entry.agent.clone(),
+            heavy_task: entry
+                .heavy_task
+                .filter(|_| !entry.state.is_terminal())
+                .map(str::to_string),
             relief,
             protected,
             guard,

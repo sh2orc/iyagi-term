@@ -9,7 +9,7 @@ import { TerminalContextMenu, type PaneMenuAnchor } from "./TerminalContextMenu"
 import { rightClickRouting } from "./paneContextMenu";
 import { reliefMenuItems } from "./reliefMenu";
 import { useI18n } from "../../i18n";
-import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
+import { useWorkbenchStore, type PaneMeta, type PaneStartWait } from "../../store/workbenchStore";
 import { useShallow } from "zustand/react/shallow";
 import { withoutStatusGlyph as stripStatusGlyph } from "./osc";
 import { useController } from "../../app/controllerContext";
@@ -638,6 +638,13 @@ function LastOutputBadge({ sessionId, hostId }: { sessionId: string; hostId?: st
   );
 }
 
+/** 시작 줄에서 기다리는 이유의 문구. */
+const START_WAIT_TEXT: Record<PaneStartWait, string> = {
+  memory: "terminal.resume.waitingMemory",
+  heavy: "terminal.resume.waitingHeavy",
+  turn: "terminal.resume.waitingTurn",
+};
+
 function PaneOverlay(props: {
   pane: PaneMeta;
   /** 이 pane이 초점 pane인가 — 이어서 열기 버튼에 초점을 옮길지 정한다. */
@@ -669,7 +676,7 @@ function PaneOverlay(props: {
         {pane.resume ? (
           <p className="pane-resume-title">{t("terminal.resume.title", { agent: agentDisplayName(pane.resume.agent) })}</p>
         ) : null}
-        <p>{t(pane.pendingStart === "memory" ? "terminal.resume.waitingMemory" : "terminal.resume.waitingTurn")}</p>
+        <p>{t(START_WAIT_TEXT[pane.pendingStart])}</p>
         <div className="overlay-actions">
           <button type="button" className="primary" onClick={onStartNow}>
             {t("terminal.resume.startNow")}

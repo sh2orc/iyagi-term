@@ -153,14 +153,15 @@ export interface PaneMeta {
   protected?: boolean;
   /**
    * 에이전트 시작 줄(P2-5)에서 차례를 기다리는 중이면 그 이유: "memory"는 호스트
-   * 메모리 여유(CRITICAL 해소)를, "turn"은 동시 시작 상한·시작 간격을 기다린다.
+   * 메모리 여유(CRITICAL 해소)를, "heavy"는 셸에서 도는 빌드·시험이 끝나기를, "turn"은
+   * 동시 시작 상한·시작 간격을 기다린다.
    * 저장하지 않는다 — 줄은 컨트롤러 수명이다.
    */
   pendingStart?: PaneStartWait | null;
 }
 
 /** 시작 줄에서 기다리는 이유(PaneMeta.pendingStart). */
-export type PaneStartWait = "memory" | "turn";
+export type PaneStartWait = "memory" | "heavy" | "turn";
 
 /**
  * pane이 보여 주는 완화 상태(08 §2 `ReliefState`의 UI 표현). 계약의

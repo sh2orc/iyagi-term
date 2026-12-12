@@ -347,6 +347,12 @@ describe("시작 줄 대기 표시(P2-5)", () => {
     expect(html).not.toContain(`>${t("terminal.resume.open")}</button>`);
   });
 
+  it("빌드·시험이 끝나기를 기다리면 그 이유와 '지금 시작'을 보인다", () => {
+    const html = renderPaneWith({ phase: "exited", sessionId: null, workloadId: null, resume, pendingStart: "heavy" });
+    expect(html).toContain(t("terminal.resume.waitingHeavy"));
+    expect(html).toContain(t("terminal.resume.startNow"));
+  });
+
   it("차례를 기다리는 새 pane(시작 중)도 같은 표시를 쓴다", () => {
     const html = renderPaneWith({ phase: "starting", sessionId: null, workloadId: null, resume, pendingStart: "turn" });
     expect(html).toContain(t("terminal.resume.waitingTurn"));

@@ -252,6 +252,7 @@ export const ko = {
   // 에이전트 시작 줄(P2-5): 한꺼번에 띄우지 않고 차례로 — 기다리는 pane의 표시.
   "terminal.resume.waitingMemory": "메모리 여유를 기다리는 중…",
   "terminal.resume.waitingTurn": "시작 차례를 기다리는 중…",
+  "terminal.resume.waitingHeavy": "빌드·시험이 끝나기를 기다리는 중…",
   "terminal.resume.startNow": "지금 시작",
   "terminal.resume.openAll": "모두 이어서 열기({n})",
   "terminal.resume.openAll.title": "끝난 에이전트 대화 {n}개를 보고 있는 탭부터 차례로 이어서 엽니다 — 한 번에 띄우는 수와 간격은 앱을 다시 열 때와 같습니다",
@@ -509,6 +510,7 @@ export const en: Record<keyof typeof ko, string> = {
   "terminal.resume.alreadyRunning": "This conversation is already running in another terminal",
   "terminal.resume.waitingMemory": "Waiting for free memory…",
   "terminal.resume.waitingTurn": "Waiting for its turn to start…",
+  "terminal.resume.waitingHeavy": "Waiting for a build or test to finish…",
   "terminal.resume.startNow": "Start now",
   "terminal.resume.openAll": "Resume all ({n})",
   "terminal.resume.openAll.title": "Reopen {n} ended agent conversations one after another, starting with the tab you are on — as many at once, and as far apart, as when the app reopens",

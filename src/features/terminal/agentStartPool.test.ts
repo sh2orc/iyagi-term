@@ -1,13 +1,14 @@
 /**
  * 에이전트 시작 줄(P2-5) 계약: 동시 시작 수(평소 3, 압력 시 1), 시작 간격 1.5초,
  * 기동 확인까지 슬롯 유지(상한 12초), 메모리 CRITICAL 대기(상한 30초), 지금 시작,
- * 취소·무효 항목 정리, 대기 이유 표시.
+ * 취소·무효 항목 정리, 대기 이유 표시, 빌드·시험 대기(스스로 여는 시작만, 상한 2분).
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PaneStartWait } from "../../store/workbenchStore";
 import {
   AgentStartPool,
+  START_HEAVY_WAIT_CAP_MS,
   START_MEMORY_WAIT_CAP_MS,
   START_MIN_SPACING_MS,
   START_SETTLE_CAP_MS,
@@ -159,6 +160,96 @@ describe("AgentStartPool", () => {
     await vi.advanceTimersByTimeAsync(1500);
     expect(started(jobs)).toEqual(["a", "b"]);
     h.pool.dispose();
+  });
+
+  describe("빌드·시험 대기", () => {
+    /** 스스로 여는 시작 — 빌드가 도는 동안 늦출 수 있다. */
+    const automatic = (id: string, held: () => boolean): FakeJob => Object.assign(job(id), { heldByHeavyTask: held });
+
+    it("스스로 여는 시작은 빌드가 끝날 때까지 이유를 보이며 기다리고, 끝나면 평소 간격으로 시작한다", async () => {
+      let building = true;
+      const h = harness();
+      const jobs = ["a", "b"].map((id) => automatic(id, () => building));
+      for (const entry of jobs) expect(h.pool.enqueue(entry)).toBeNull();
+      await vi.advanceTimersByTimeAsync(START_HEAVY_WAIT_CAP_MS - 1000);
+      expect(started(jobs)).toEqual([]);
+      expect([h.waits.get("a"), h.waits.get("b")]).toEqual(["heavy", "heavy"]);
+
+      building = false;
+      await vi.advanceTimersByTimeAsync(300);
+      expect(started(jobs)).toEqual(["a"]);
+      expect([h.waits.get("a"), h.waits.get("b")]).toEqual([null, "turn"]);
+      await vi.advanceTimersByTimeAsync(START_MIN_SPACING_MS);
+      expect(started(jobs)).toEqual(["a", "b"]);
+      h.pool.dispose();
+    });
+
+    it("빌드가 끝나지 않아도 2분이면 모두 시작한다 — 항목마다 다시 2분을 기다리지 않는다", async () => {
+      const h = harness();
+      const jobs = ["a", "b", "c"].map((id) => automatic(id, () => true));
+      for (const entry of jobs) h.pool.enqueue(entry);
+      await vi.advanceTimersByTimeAsync(START_HEAVY_WAIT_CAP_MS - 300);
+      expect(started(jobs)).toEqual([]);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(started(jobs)).toEqual(["a"]);
+      await vi.advanceTimersByTimeAsync(START_MIN_SPACING_MS * 2 + 600);
+      expect(started(jobs)).toEqual(["a", "b", "c"]);
+      h.pool.dispose();
+    });
+
+    it("빌드가 끝났다 다시 시작돼도 기다린 시간은 이어서 센다", async () => {
+      let building = true;
+      const h = harness({ memory: "CRITICAL", cpu: "NORMAL" });
+      const waiting = automatic("a", () => building);
+      h.pool.enqueue(waiting);
+      await vi.advanceTimersByTimeAsync(START_HEAVY_WAIT_CAP_MS / 2);
+      building = false; // 빌드는 끝났지만 메모리를 기다린다.
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(h.waits.get("a")).toBe("memory");
+      building = true;
+      h.setPressure(null);
+      await vi.advanceTimersByTimeAsync(START_HEAVY_WAIT_CAP_MS / 2 - 2000);
+      expect(waiting.started).toBe(false);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(waiting.started).toBe(true);
+      h.pool.dispose();
+    });
+
+    it("사용자가 누른 시작은 기다리지 않고, 기다리는 시작을 앞질러 간다", async () => {
+      const h = harness();
+      const waiting = automatic("auto", () => true);
+      const clicked = ["x", "y"].map(job);
+      h.pool.enqueue(waiting);
+      expect(h.pool.enqueue(clicked[0])).toBeInstanceOf(Promise);
+      h.pool.enqueue(clicked[1]);
+      expect(started(clicked)).toEqual(["x"]);
+      expect([h.waits.get("auto"), h.waits.get("y")]).toEqual(["heavy", "turn"]);
+      await vi.advanceTimersByTimeAsync(START_MIN_SPACING_MS);
+      expect(started(clicked)).toEqual(["x", "y"]);
+      expect(waiting.started).toBe(false);
+      h.pool.dispose();
+    });
+
+    it("빌드 중에도 '지금 시작'은 곧바로, 취소는 시작 없이 줄에서 뺀다", () => {
+      const h = harness();
+      const jobs = ["a", "b"].map((id) => automatic(id, () => true));
+      for (const entry of jobs) h.pool.enqueue(entry);
+      h.pool.startNow("b");
+      expect(started(jobs)).toEqual(["b"]);
+      h.pool.cancel("a");
+      expect([jobs[0].started, jobs[0].droppedCount, h.waits.get("a")]).toEqual([false, 1, null]);
+      h.pool.dispose();
+    });
+
+    it("빌드 여부를 묻다 실패하면 늦추지 않는다", () => {
+      const h = harness();
+      const broken = automatic("a", () => {
+        throw new Error("store exploded");
+      });
+      h.pool.enqueue(broken);
+      expect(broken.started).toBe(true);
+      h.pool.dispose();
+    });
   });
 
   it("지금 시작은 줄·압력·간격을 건너뛴다", async () => {

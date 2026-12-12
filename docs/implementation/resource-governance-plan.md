@@ -757,6 +757,16 @@ T1~T6 완료 뒤 사용자 승인으로 시행했다. 동기: 큰 RAM 호스트�
   이상이면 1개), 시작 사이 간격은 1.5초다.
 - 메모리 CRITICAL이면 줄 머리가 최대 30초 기다린다.
 - "지금 시작"은 줄과 압력 검사를 건너뛴다.
+- 빌드·시험이 도는 동안(`WorkloadSummary.heavy_task`) 앱이 스스로 여는 시작(앱 복원)만 최대 2분
+  기다린다. 사용자가 누른 이어서 열기·모두 이어서 열기는 기다리지 않고, 기다리는 시작을 앞질러 간다.
+
+**무거운 작업 감지** (`iyagi-termd/src/heavy_task.rs`)
+- 에이전트 감시가 1초마다 훑는 셸 트리에서 실행 파일(`cargo`·`rustc`·`xcodebuild`)과 node의 시작
+  파일(`vitest`·`jest`·`tsc`)만 본다. 인수에 든 이름은 세지 않는다.
+- 셸 트리가 CPU를 0.5코어 이상 2틱 이어서 써야 알리고, 15틱 조용하거나 프로세스가 끝나면 내린다 —
+  파일 변경을 기다리는 `vitest --watch`는 작업으로 세지 않는다.
+- 보기 전용이다. 신호·우선순위·예약·동시 실행 수를 바꾸지 않는다. 같은 호스트의 셸 세션만 보며
+  관리 실행·미션·데몬 밖의 터미널은 보지 않는다.
 
 **UI 기타**: 자동 정지 알림, 탭 표식, 경고 칩. 스냅샷 재요청 백오프. 압력에서 WebGL
 렌더러 회수. 구독 사용량 자동 폴링은 5분 주기, 최소 간격 1분이고, 숨김·압력
@@ -810,7 +820,8 @@ T1~T6 완료 뒤 사용자 승인으로 시행했다. 동기: 큰 RAM 호스트�
 - **무거운 자식 실행 게이트.** 프로세스 이름(`cargo`, `rustc`, `tsc`, `vitest`, `jest`, `docker`,
   `xcodebuild`, `gradle`)으로 빌드·테스트 트리를 인식하고, 압력 WARNING 이상에서 호스트 전체
   동시 k개(기본 2, RAM WARNING이면 1)만 허용. 초과분은 생성 직후 SIGSTOP, 하나가 끝나면 해제.
-  같은 cwd의 트리는 한 묶음(빌드 락 때문).
+  같은 cwd의 트리는 한 묶음(빌드 락 때문). 인식·표시·자동 시작 지연만 3.6절에 시행했다 —
+  사용자가 시작한 빌드를 멈추거나 늦추는 게이트는 시행하지 않았다.
 - **Linux/Windows 보강.** Linux 비위임 환경은 `systemd-run --user --scope -p CPUWeight=`로
   사용자 슬라이스 cgroup 검토. Windows는 pid별 `NtSuspendProcess`로 정지 경로 추가.
 
@@ -829,6 +840,6 @@ T1~T6 완료 뒤 사용자 승인으로 시행했다. 동기: 큰 RAM 호스트�
 | 완화 복원 간격 | 3초(압력 재발 시 2배씩 최대 30초, NORMAL 5분이면 복귀) | `defaults.json` `relief_release_interval`, `relief.rs` |
 | 관리 실행 동시 수 / 큐 | 2 / 64 | `defaults.json` `limits` |
 | 우선순위 | 0(높음)~2(낮음), 5분마다 한 단계, NORMAL(1)까지. 크기 대기 10분이면 추월 금지 | `crates/term-core/src/queue.rs` |
-| 에이전트 시작 줄 | 동시 3(압력 시 1), 간격 1.5초, CRITICAL 대기 최대 30초 | `src/features/terminal/agentStartPool.ts` |
+| 에이전트 시작 줄 | 동시 3(압력 시 1), 간격 1.5초, CRITICAL 대기 최대 30초, 빌드·시험 대기 최대 2분(앱 복원만) | `src/features/terminal/agentStartPool.ts` |
 | 정지 재훑기 | 정지 뒤 최대 4번 | `term-platform/src/group/scheduling.rs` |
 | 텔레메트리 주기 / 셸 인벤토리 / 공유 스캔 나이 | 1초 / 2초 / 900ms | `crates/term-platform/src/telemetry.rs`, `defaults.json`, `proc_scan.rs` |

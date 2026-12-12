@@ -102,7 +102,7 @@ fn exe_name(path: &str) -> (&str, bool) {
 
 /// `path`가 실행 파일 `binary`를 가리키는가. Windows 실행 파일(`.exe`)의
 /// 이름은 대소문자를 가리지 않는다(`CLAUDE.EXE`) — 그 밖에는 정확히 같아야 한다.
-fn names_binary(path: &str, binary: &str) -> bool {
+pub(crate) fn names_binary(path: &str, binary: &str) -> bool {
     let (name, exe) = exe_name(path);
     name == binary || (exe && name.eq_ignore_ascii_case(binary))
 }
@@ -274,11 +274,12 @@ pub fn run(state: Arc<DaemonState>) {
     // 새로 만든다 — 캐시는 다음 틱에 다시 채워진다).
     let shutdown = state.shutdown.subscribe();
     let mut watched: HashMap<WorkloadId, Watched> = HashMap::new();
+    let mut heavy = HashMap::new();
     loop {
         if *shutdown.borrow() {
             return;
         }
-        tick(&state, &mut watched);
+        tick(&state, &mut watched, &mut heavy);
         std::thread::sleep(TICK);
     }
 }
@@ -373,7 +374,11 @@ fn agent_status_eq(a: &AgentStatus, b: &AgentStatus) -> bool {
         && a.usage_limits == b.usage_limits
 }
 
-fn tick(state: &Arc<DaemonState>, watched: &mut HashMap<WorkloadId, Watched>) {
+fn tick(
+    state: &Arc<DaemonState>,
+    watched: &mut HashMap<WorkloadId, Watched>,
+    heavy: &mut HashMap<WorkloadId, crate::heavy_task::HeavyWatch>,
+) {
     // 감시 대상: RUNNING 셸 워크로드 + PTY 루트(셸) pid.
     let watchers: Vec<(WorkloadId, u32)> = {
         let registry = state.workloads.lock().unwrap_or_else(|p| p.into_inner());
@@ -409,6 +414,7 @@ fn tick(state: &Arc<DaemonState>, watched: &mut HashMap<WorkloadId, Watched>) {
 
     let roots: Vec<u32> = watchers.iter().map(|(_, pid)| *pid).collect();
     let trees: HashMap<u32, Vec<ProcessBrief>> = scan_process_trees(&roots);
+    crate::heavy_task::observe(state, &watchers, &trees, heavy);
     let now = state.now_ms();
 
     // Codex `/model`은 세션 기록보다 먼저 전역 config.toml에 저장된다 — 바뀌었으면

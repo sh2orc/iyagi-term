@@ -1040,12 +1040,32 @@
   cursor: pointer;
 }
 
-.automation-history-text code {
+.automation-history-text code,
+.automation-history-copy-detail {
   display: block;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
 }
+
+.automation-history-copy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-block: 8px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.automation-history-copy-detail {
+  margin-top: 8px;
+  padding-inline-start: 8px;
+  border-inline-start: 2px solid var(--warn);
+  color: var(--fg);
+}
+
+.automation-history-copy button[aria-disabled="true"] { cursor: progress; }
 
 .automation-once-target,
 .automation-once-when,

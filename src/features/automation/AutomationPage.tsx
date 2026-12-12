@@ -84,6 +84,7 @@ import {
 } from "./automationForm";
 import { HandoffModelSettings } from "../terminal/HandoffModelFields";
 import { forgetFailureNotices, isUnknownMethod, useAutomationStore } from "./automationStore";
+import { auditText, maskEntry } from "./auditMask";
 import { copyText } from "../missions/ResultImport";
 import { isAutomationDraftStale } from "./draftFreshness";
 import { sessionOutputRevision } from "../terminal/activity";
@@ -3067,6 +3068,44 @@ function OnceRow(props: {
   );
 }
 
+// 기록에는 터미널 출력이 없다. 화면에 표시한 입력이나 실패 상세만 그대로 복사한다.
+// 기록을 펼친 동안에만 복사 상태를 두어 다른 행의 갱신과 분리한다.
+function HistoryResultCopy({ result, useDetail, name, time }: {
+  result: string; useDetail: boolean; name: string; time: string;
+}): JSX.Element | null {
+  const { t } = useI18n();
+  const [status, setStatus] = useState<"copying" | "copied" | "copyFailed" | null>(null);
+  const warningId = useId();
+  useEffect(() => {
+    if (status !== "copied") return;
+    const timer = setTimeout(() => setStatus(null), 3000);
+    return () => clearTimeout(timer);
+  }, [status]);
+
+  if (!result.trim() || auditText(result).trim() === "[redacted]") return null;
+  const warning = !useDetail && automationDraftNeedsReview(result);
+  const target = t(useDetail ? "automation.history.copyDetail" : "automation.history.copyInput");
+  const copy = async () => {
+    if (status === "copying") return;
+    setStatus("copying");
+    setStatus(await copyText(result) ? "copied" : "copyFailed");
+  };
+  return (
+    <div className="automation-history-copy">
+      {warning && <span className="automation-review-warning" id={warningId}>{t("notifications.draft.riskWarning")}</span>}
+      <button type="button" onClick={copy} aria-disabled={status === "copying"}
+        aria-label={`${t("automation.history.copy")} · ${target} · ${name} · ${time}`}
+        aria-describedby={warning ? warningId : undefined}>
+        {t("automation.history.copy")}
+      </button>
+      <span aria-hidden="true">{target}</span>
+      <span role="status" aria-atomic="true" className={status === "copyFailed" ? "automation-error" : undefined}>
+        {status && t(`automation.history.${status}`)}
+      </span>
+    </div>
+  );
+}
+
 const HistoryRow = memo(function HistoryRow(props: {
   entry: AutomationChangedPayload;
   ruleName?: string;
@@ -3077,15 +3116,19 @@ const HistoryRow = memo(function HistoryRow(props: {
   labelFor: (sessionId: string) => string;
 }): JSX.Element {
   const { t, language } = useI18n();
-  const { entry } = props;
+  const entry = maskEntry(props.entry);
+  const [expanded, setExpanded] = useState(false);
   const reason = automationReasonText(entry.reason_code, t);
   const name = entry.name ?? props.ruleName ?? t("automation.title");
   const sessionId = entry.session_id ?? null;
+  const time = new Date(entry.at_ms).toLocaleString(language);
   // 보낸(보내려던) 텍스트 — 차례대로 보내기에서는 어느 단계였는지가 여기 보인다.
   const text = entry.text != null && entry.text !== "" ? entry.text : null;
+  const useDetail = expanded && !!entry.detail?.trim() && (entry.change === "failed" || !text?.trim());
+  const result = useDetail ? entry.detail : text;
   return (
     <li className={`automation-history-row change-${entry.change}`}>
-      <span className="automation-history-time">{new Date(entry.at_ms).toLocaleString(language)}</span>
+      <span className="automation-history-time">{time}</span>
       <span className="automation-history-change">{t(changeKey(entry.change))}</span>
       {props.ruleName !== undefined ? (
         // 이 입력을 만든 규칙을 목록에서 찾지 않고 바로 고친다(규칙 카드의 "편집"과 같다).
@@ -3104,10 +3147,18 @@ const HistoryRow = memo(function HistoryRow(props: {
           {name}
         </span>
       )}
-      {text ? (
-        <details className="automation-history-text">
-          <summary>{t("automation.history.showText")}</summary>
-          <code>{text}</code>
+      {text || entry.detail ? (
+        <details className="automation-history-text" onToggle={e => setExpanded(e.currentTarget.open)}>
+          <summary>{t("automation.history.details")}</summary>
+          {text && <code>{text}</code>}
+          {expanded && (
+            <>
+              {useDetail && <span className="automation-history-copy-detail">{entry.detail}</span>}
+              {result && entry.reason_code !== "secret-prompt" && (
+                <HistoryResultCopy result={result} useDetail={useDetail} name={name} time={time} />
+              )}
+            </>
+          )}
         </details>
       ) : null}
       {sessionId ? (
@@ -3127,7 +3178,7 @@ const HistoryRow = memo(function HistoryRow(props: {
         )
       ) : null}
       {reason ? <span className="automation-history-reason">{reason}</span> : null}
-      {entry.detail ? (
+      {entry.detail && !useDetail ? (
         <span className="automation-history-detail" title={entry.detail}>
           {entry.detail}
         </span>

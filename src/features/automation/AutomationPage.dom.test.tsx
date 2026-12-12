@@ -2056,6 +2056,68 @@ describe("AutomationPage", () => {
     expect(client.scheduleCancel).toHaveBeenCalledTimes(1);
   });
 
+  it("기록 결과 복사는 선택한 입력의 공백과 줄바꿈을 보존하고 실패 행은 상세 사유를 복사한다", async () => {
+    const text = "  변경 검토\n다음 단계  ";
+    const writeText = vi.fn(async (_text: string) => undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const client = fakeClient({ rules: [], history: [
+      { rule_id: "old", at_ms: 3, change: "fired", name: "검토", text, detail: "추가 설명" },
+      { rule_id: "old", at_ms: 2, change: "failed", text: "과거 입력", detail: "연결이 끊겼습니다" },
+      { rule_id: "old", at_ms: 1, change: "held", detail: "검토 필요" },
+    ] });
+    const el = await render(client);
+    await openHistory(el);
+    const rows = el.querySelectorAll<HTMLElement>(".automation-history-row");
+    for (const row of rows) {
+      await click(row.querySelector("summary"));
+      await click(buttonByText(row, t("automation.history.copy")));
+      expect(row.querySelector('[role="status"]')?.textContent).toBe(t("automation.history.copied"));
+    }
+    expect(writeText.mock.calls).toEqual([[text], ["연결이 끊겼습니다"], ["검토 필요"]]);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(useWorkbenchStore.getState().page).toBe("automation");
+  });
+
+  it("빈 기록과 가려진 기록은 복사할 수 없고 실패 상세가 가려졌을 때 입력으로 대체하지 않는다", async () => {
+    const el = await render(fakeClient({ rules: [], history: [
+      { rule_id: "r1", at_ms: 5, change: "fired", text: "  " },
+      { rule_id: "r1", at_ms: 4, change: "paused", text: "private", reason_code: "secret-prompt" },
+      { rule_id: "r1", at_ms: 3, change: "fired", text: "API_KEY=private" },
+      { rule_id: "r1", at_ms: 2, change: "failed", detail: "[redacted]", text: "다른 입력" },
+      { rule_id: "r1", at_ms: 1, change: "created" },
+    ] }));
+    await openHistory(el);
+    for (const summary of el.querySelectorAll(".automation-history-text summary")) await click(summary);
+    expect(el.querySelectorAll(".automation-history-text[open]")).toHaveLength(4);
+    expect(buttonByText(el, t("automation.history.copy"))).toBeUndefined();
+    expect(el.querySelector(".automation-history")?.innerHTML).not.toContain("private");
+  });
+
+  it("기록 복사 중 중복 요청을 막고 실패 후 같은 버튼으로 다시 복사한다", async () => {
+    let fail!: () => void;
+    const writeText = vi.fn(() => new Promise<void>((_, reject) => { fail = () => reject(new Error("denied")); }));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const el = await render(fakeClient({ rules: [], history: [
+      { rule_id: "r1", at_ms: 1, change: "fired", text: "확인 완료" },
+    ] }));
+    await openHistory(el);
+    await click(el.querySelector(".automation-history-text summary"));
+    const button = buttonByText(el, t("automation.history.copy"))!;
+    const status = el.querySelector('.automation-history-copy [role="status"]')!;
+    button.focus();
+    await click(button);
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    await click(button);
+    expect(writeText).toHaveBeenCalledTimes(1);
+    await act(async () => fail());
+    expect(status.textContent).toBe(t("automation.history.copyFailed"));
+    expect(document.activeElement).toBe(button);
+    writeText.mockResolvedValueOnce(undefined);
+    await click(button);
+    expect(status.textContent).toBe(t("automation.history.copied"));
+    expect(writeText).toHaveBeenCalledTimes(2);
+  });
+
   it("최근 기록은 규칙으로 거를 수 있고, 보낸 단계(텍스트)를 함께 보인다", async () => {
     const steps = rule({
       rule_id: "r-2",

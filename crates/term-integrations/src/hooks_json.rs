@@ -382,10 +382,20 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 ///   umask 기본 모드로 존재하는 찰나도 없게) 내용 기록 → `sync_all()` →
 ///   (Unix) 원본 권한 보존 → `rename`. 중간에 실패하면 임시 파일을 지운다.
 /// - 전 과정을 프로세스 전역 뮤텍스로 직렬화한다.
+/// - 심볼릭 링크면 가리키는 파일에 쓴다(백업·임시 파일도 그 옆). dotfiles로 관리하는 설정은
+///   링크다 — 링크 자리에 rename하면 링크가 일반 파일로 바뀌어 dotfiles와 끊긴다. 끊긴 링크는
+///   고칠 파일이 없으니 예전처럼 그 자리에 새 파일을 만든다.
 pub fn write_settings_file(path: &Path, content: &str) -> Result<(), HooksError> {
     let _serialized = WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    };
+    let path = target.as_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| HooksError::Write(e.to_string()))?;
     }
@@ -715,5 +725,73 @@ mod tests {
         write_settings_file(&path, "{}\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}\n");
         assert!(!path.with_extension("json.iyagi.bak").exists());
+    }
+
+    /// dotfiles(stow·chezmoi 등)로 관리하는 설정은 심볼릭 링크다. 링크 자리에 임시 파일을 rename하면
+    /// 링크가 일반 파일로 바뀌어, dotfiles 쪽 원본은 낡은 채 남고 앱은 끊긴 사본만 고친다.
+    #[cfg(unix)]
+    #[test]
+    fn write_goes_through_a_symlinked_settings_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        let home = dir.path().join("home");
+        std::fs::create_dir(&dotfiles).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        let real = dotfiles.join("settings.json");
+        std::fs::write(&real, "{\"model\":\"pristine\"}\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // 상대 경로 링크 두 개를 거친다(링크 → 링크 → 파일).
+        let middle = home.join("middle.json");
+        std::os::unix::fs::symlink("../dotfiles/settings.json", &middle).unwrap();
+        let link = home.join("settings.json");
+        std::os::unix::fs::symlink("middle.json", &link).unwrap();
+
+        write_settings_file(&link, "{\"model\":\"first\"}\n").unwrap();
+        write_settings_file(&link, "{\"model\":\"second\"}\n").unwrap();
+
+        for path in [&link, &middle] {
+            let kind = std::fs::symlink_metadata(path).unwrap().file_type();
+            assert!(kind.is_symlink(), "{} is no longer a link", path.display());
+        }
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            "{\"model\":\"second\"}\n"
+        );
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // 최초 원본 백업은 고친 파일 옆에 한 번만 남는다.
+        let backup = std::fs::read_to_string(dotfiles.join("settings.json.iyagi.bak")).unwrap();
+        assert!(backup.contains("pristine"), "backup: {backup}");
+        let names = |dir: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(home.as_path()), ["middle.json", "settings.json"]);
+        assert_eq!(
+            names(dotfiles.as_path()),
+            ["settings.json", "settings.json.iyagi.bak"]
+        );
+    }
+
+    /// 끊긴 링크에는 고칠 파일이 없다 — 링크 자리에 새 파일을 만들고, 링크가 가리키던 곳에
+    /// 디렉터리를 만들지 않는다(셸 rc의 `rc_write_path`와 같은 규칙).
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_replaced_by_the_new_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let link = dir.path().join("settings.json");
+        std::os::unix::fs::symlink("missing/settings.json", &link).unwrap();
+        write_settings_file(&link, "{}\n").unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_file());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "{}\n");
+        assert!(!dir.path().join("missing").exists());
     }
 }

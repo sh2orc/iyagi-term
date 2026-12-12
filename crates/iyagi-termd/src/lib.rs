@@ -21,6 +21,7 @@ pub mod exec;
 pub mod gate_listener;
 pub mod gateway;
 pub mod governance_ledger;
+pub mod gpu_inventory;
 pub mod guard;
 pub mod handoff;
 mod handoff_rules;
@@ -38,6 +39,7 @@ pub mod orchestrator;
 pub mod paths;
 pub mod relief;
 pub mod remote;
+mod reserved_session;
 pub mod retention;
 pub mod scheduled_commands;
 pub mod scheduler;
@@ -237,8 +239,10 @@ impl Daemon {
             logical_cpus,
             revision: AtomicU64::new(1),
             clock,
+            admission_gate: Mutex::new(()),
             queue,
             ledger,
+            gpu_inventory: Mutex::new(gpu_inventory::system_inventory()),
             telemetry: Mutex::new(TelemetrySampler::new(Arc::new(SystemClock::new()))),
             pressure: Mutex::new(pressure),
             cpu_pressure: Mutex::new(cpu_pressure),
@@ -273,6 +277,7 @@ impl Daemon {
             launches_in_flight: std::sync::atomic::AtomicU32::new(0),
             shell_members: Arc::new(Mutex::new(std::collections::HashMap::new())),
             reconciliation_survivors: Mutex::new(None),
+            reconciliation_reserved_roots: Mutex::new(Vec::new()),
             scheduling_yield_supported,
             suspend_resume_supported,
             runtime,
@@ -281,7 +286,10 @@ impl Daemon {
             last_activity: Mutex::new(Instant::now()),
         });
 
-        lifecycle::assess_reconciliation(&state, report);
+        lifecycle::assess_reconciliation(&state, report).map_err(|error| {
+            eprintln!("iyagi-termd: reserved shell reconciliation failed: {error}");
+            1
+        })?;
 
         // Journal space pressure, before IPC can open a session. Earlier
         // daemon generations each started their budget at zero, so the
@@ -395,7 +403,20 @@ impl Daemon {
         let _ = shutdown_rx.wait_for(|stop| *stop).await;
         tracing::info!("shutdown requested");
         ipc_task.abort();
-        remote_task.abort();
+        // An open remote listener closes devices' connections on shutdown
+        // (`ipc::serve_remote`): give it a moment. Otherwise stop it now.
+        let mut remote_task = remote_task;
+        let listening = matches!(
+            state.remote.listener_status(),
+            crate::remote::RemoteListenerStatus::Open(_)
+        );
+        if !listening
+            || tokio::time::timeout(std::time::Duration::from_secs(2), &mut remote_task)
+                .await
+                .is_err()
+        {
+            remote_task.abort();
+        }
         gateway_task.abort();
         if let Some(actor) = mission_actor {
             // Keep storage and the daemon runtime alive until owned mission

@@ -376,15 +376,7 @@ fn refresh_workloads(state: &Arc<DaemonState>, now: u64) {
         };
         let Some(usage) = usage else { continue };
 
-        // Resident estimate for admission math (`M_i`); committed / accounted
-        // values stay workload-usage-only (never summed, spec §2).
-        let resident = usage
-            .resident_bytes
-            .value
-            .as_ref()
-            .map(|v| v.get())
-            .or_else(|| usage.committed_bytes.value.as_ref().map(|v| v.get()));
-        state.ledger.update_resident(&workload_id, resident);
+        state.ledger.update_resident(&workload_id, admission_resident(&usage));
         state
             .usage_cache
             .lock()
@@ -488,11 +480,23 @@ impl ShellObserver {
     }
 }
 
+/// Resident estimate for admission math (`M_i`); committed / accounted
+/// values stay workload-usage-only (never summed, spec §2).
+fn admission_resident(usage: &WorkloadUsage) -> Option<u64> {
+    usage
+        .resident_bytes
+        .value
+        .as_ref()
+        .map(|v| v.get())
+        .or_else(|| usage.committed_bytes.value.as_ref().map(|v| v.get()))
+}
+
 /// Observe direct shell sessions: they have no resource group (02-runner §3),
 /// so their process set is the PTY root pid's tree. Usage lands in the
-/// snapshot's `usage` column exactly like a managed workload's, but it NEVER
-/// feeds the reservation ledger — shell consumption is not part of the
-/// managed reservation sum (spec `03-resources.md` §3).
+/// snapshot's `usage` column exactly like a managed workload's. An ordinary
+/// shell has no ledger slot (spec `03-resources.md` §3); a reserved shell's
+/// measured tree is its slot's `M_i`, and it goes back to unmeasured (the
+/// whole reservation pending) as soon as the shell is no longer observed.
 ///
 /// F1: 관측의 닻은 맨 루트 pid가 아니라 스폰 때 찍어 둔 루트 신원이다.
 ///
@@ -502,12 +506,16 @@ impl ShellObserver {
 /// 같은 프로세스인 것(`cmd &`·nohup으로 부모가 바뀐 자손이 계량·양보·정지에서
 /// 빠지지 않게) ∪ 이 워크로드의 env 태그(`IYAGI_WORKLOAD_ID`)가 붙은 고아.
 fn refresh_shells(state: &Arc<DaemonState>, now: u64, observer: &mut ShellObserver) {
+    let mut reserved_shells: Vec<WorkloadId> = Vec::new();
     let shells: Vec<(WorkloadId, u32)> = {
         let registry = state.workloads.lock().unwrap_or_else(|p| p.into_inner());
         registry
             .values()
             .filter_map(|entry| {
                 let guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.mode == term_contracts::launch::LaunchMode::Shell && guard.reserved {
+                    reserved_shells.push(guard.workload_id.clone());
+                }
                 let is_shell = guard.mode == term_contracts::launch::LaunchMode::Shell
                     && guard.state == term_contracts::state::WorkloadState::Running
                     && guard.group.is_none();
@@ -565,6 +573,14 @@ fn refresh_shells(state: &Arc<DaemonState>, now: u64, observer: &mut ShellObserv
             .remove(&workload_id);
     }
 
+    // A reserved shell without a live anchor this tick (stopping, root gone,
+    // no identity) has no fresh `M_i`: its whole reservation is pending again.
+    for workload_id in &reserved_shells {
+        if !alive.iter().any(|(id, _)| id == workload_id) {
+            state.ledger.update_resident(workload_id, None);
+        }
+    }
+
     let rescan = std::time::Duration::from_millis(state.config.process_inventory_interval_ms());
     // 아직 한 번도 훑지 않은 셸(방금 뜬 셸)이 있으면 주기를 기다리지 않는다 —
     // 멤버가 없는 채로 폴하면 "모름"이 프로세스 0개·0바이트로 보고된다.
@@ -598,6 +614,7 @@ fn refresh_shells(state: &Arc<DaemonState>, now: u64, observer: &mut ShellObserv
             telemetry.poll_workload(workload_id, now, UsageCoverage::ObservedTree)
         };
         let Some(usage) = usage else { continue };
+        state.ledger.update_resident(workload_id, admission_resident(&usage));
         state
             .usage_cache
             .lock()

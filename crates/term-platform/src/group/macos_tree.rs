@@ -195,9 +195,9 @@ fn anchored_tree(
 /// They are not `gone` either: an unreadable probe is not evidence of exit
 /// (`identity::process_identity_checked`), so they keep the group non-empty.
 ///
-/// The recorded map is pruned to the observed set on every call: this runs
-/// twice a second per running managed workload, and a long build that forks
-/// thousands of short-lived children would otherwise grow the map forever.
+/// Prune recorded members only when their identity no longer exists or has
+/// changed. Another observer may have recorded a live descendant after this
+/// call took its snapshot; pruning solely by that snapshot would lose it.
 /// The root row is never pruned: after the root exits it is the only anchor
 /// that lets `anchored_tree` recognise a later reuse of the root pid.
 fn verify_members(
@@ -237,11 +237,27 @@ fn verify_members(
             }
         }
     }
-    // Exited members leave the map with them (reused pids stay recorded so
-    // the mismatch keeps being detected while they are still observed); the
-    // root row stays as the PID-reuse anchor.
+    // An older concurrent snapshot may omit a newly recorded live member.
+    // Keep it as an anchor, including when its identity is unreadable.
     let live: std::collections::BTreeSet<u32> = observed.iter().copied().collect();
-    recorded.retain(|pid, _| live.contains(pid) || *pid == root_pid);
+    recorded.retain(|pid, previous| {
+        if live.contains(pid) || *pid == root_pid {
+            return true;
+        }
+        match identity::process_identity_checked(*pid) {
+            Ok(Some(current)) if current.same_process(previous) => {
+                verified.push(current);
+                true
+            }
+            Ok(Some(_)) => false,
+            Ok(None) => false,
+            Err(error) if error.kind() != io::ErrorKind::InvalidInput => {
+                unverifiable += 1;
+                true
+            }
+            Err(_) => false,
+        }
+    });
     Ok((verified, reused, gone, unverifiable))
 }
 
@@ -527,9 +543,6 @@ impl super::ResourcePlatform for MacosTreePlatform {
         let root = root_of(inner)?;
         let topology = self.topology(Duration::ZERO)?;
         let observed = anchored_tree(&topology, inner, &root)?;
-        if observed.is_empty() {
-            return Ok(true);
-        }
         let (verified, _reused, _gone, unverifiable) = verify_members(inner, root.pid, &observed)?;
         // An unreadable member may still be alive: it is an unverifiable
         // anchor, never proof of exit, so the group is not empty while one
@@ -568,6 +581,17 @@ mod tests {
     use crate::group::ResourcePlatform;
     use std::time::Duration;
     use term_contracts::snapshot::LimitSupport;
+
+    #[test]
+    fn older_observation_keeps_a_newly_recorded_live_member() {
+        let inner = MacGroupInner::default();
+        let member = identity::process_identity(std::process::id()).unwrap();
+        // Another observation recorded this member after the old snapshot.
+        inner.recorded.lock().unwrap().insert(member.pid, member.clone());
+        let (verified, _, _, _) = verify_members(&inner, 0, &[]).unwrap();
+        assert!(verified.iter().any(|item| item.same_process(&member)));
+        assert!(inner.recorded.lock().unwrap().contains_key(&member.pid));
+    }
 
     #[test]
     fn capabilities_observe_only_profile() {

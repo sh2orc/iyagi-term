@@ -35,7 +35,12 @@ pub fn is_allowed_method(method: &str) -> bool {
         method,
         methods::SYSTEM_SNAPSHOT
             | methods::WORKLOAD_LAUNCH
+            | methods::WORKLOAD_LAUNCH_RESERVED_SHELL
+            | methods::WORKLOAD_LAUNCH_RESERVED_SHELL_ARCH
+            | methods::WORKLOAD_LAUNCH_RESERVED_SHELL_GPU
+            | methods::WORKLOAD_LAUNCH_RESERVED_SHELL_RESOURCES
             | methods::WORKLOAD_CANCEL
+            | methods::WORKLOAD_CANCEL_QUEUED
             | methods::WORKLOAD_REPRIORITIZE
             | methods::WORKLOAD_UPDATE_POLICY
             | methods::WORKLOAD_PROCESSES
@@ -71,8 +76,11 @@ pub fn is_allowed_method(method: &str) -> bool {
             | methods::SUMMARY_LIST
             | methods::SUMMARY_SET
             | methods::SUMMARY_RUN_NOW
+            | methods::SUMMARY_DRAFT_SEND
             | methods::SUMMARY_CONFIG_GET
             | methods::SUMMARY_CONFIG_SET
+            | methods::GATEWAY_STATUS
+            | methods::GATEWAY_SET_POLICY
             | methods::REMOTE_STATUS
             | methods::REMOTE_ENABLE
             | methods::REMOTE_DISABLE
@@ -198,9 +206,21 @@ fn rpc_timeout(method: &str) -> Duration {
     match method {
         methods::AUTOMATION_AI_TEST | methods::AUTOMATION_AI_MODELS => Duration::from_secs(50),
         methods::AUTOMATION_AI_SET | methods::AUTOMATION_AI_CLEAR => Duration::from_secs(60),
-        mission_methods::BINDING_PROBE => Duration::from_secs(30),
+        // `runtime.detect`: version probes, a 2 s self-check, then model
+        // listings (Codex up to 8 s), one stage after another.
+        mission_methods::BINDING_PROBE | mission_methods::RUNTIME_DETECT => Duration::from_secs(30),
         methods::SUMMARY_RUN_NOW => Duration::from_secs(55),
         _ => RPC_TIMEOUT,
+    }
+}
+
+/// O1/future error codes (REVISION_CONFLICT, DIRTY_WORKTREE, ...) are not R1
+/// `ErrorCode`s: they go to the webview verbatim so the mission client still
+/// sees code, retryable and `details` (01 §7). Everything else is typed.
+fn rpc_error_to_wire(error: BridgeError) -> Value {
+    match error {
+        BridgeError::RpcRaw(raw) => raw,
+        other => serde_json::to_value(other.into_rpc()).unwrap_or_default(),
     }
 }
 
@@ -214,33 +234,29 @@ pub async fn bridge_rpc(
     method: String,
     params: Value,
     host_id: Option<String>,
-) -> Result<Value, RpcError> {
-    validate_rpc_id(&id)?;
+) -> Result<Value, Value> {
+    // Typed R1 errors and raw O1 errors share one wire shape for the webview.
+    let wire = |error: RpcError| serde_json::to_value(error).unwrap_or_default();
+    validate_rpc_id(&id).map_err(wire)?;
     if !is_allowed_method(&method) {
-        return Err(invalid_argument("method is not allowed through the bridge"));
+        return Err(wire(invalid_argument("method is not allowed through the bridge")));
     }
     let conn = {
         let host = state
             .host(host_id.as_deref())
             .await
-            .map_err(BridgeError::into_rpc)?;
+            .map_err(|error| wire(error.into_rpc()))?;
         let inner = host.lock().await;
-        inner
-            .control()
-            .ok_or_else(|| RpcError::new(ErrorCode::DaemonUnavailable, "bridge is not connected"))?
+        inner.control().ok_or_else(|| {
+            wire(RpcError::new(ErrorCode::DaemonUnavailable, "bridge is not connected"))
+        })?
     };
     let result = match conn
         .call_with_timeout(&id, &method, params, rpc_timeout(&method))
         .await
     {
         Ok(result) => result,
-        // O1/future error codes travel verbatim to the webview (the mission
-        // client parses `details` off them — 01 §7).
-        Err(BridgeError::RpcRaw(raw)) => {
-            return Err(serde_json::from_value(raw)
-                .unwrap_or_else(|_| RpcError::new(ErrorCode::ProtocolMismatch, "raw rpc error")));
-        }
-        Err(other) => return Err(other.into_rpc()),
+        Err(error) => return Err(rpc_error_to_wire(error)),
     };
     if method == methods::SYSTEM_SNAPSHOT {
         if let Some(rev) = result.get("revision").and_then(|v| v.as_u64()) {
@@ -261,6 +277,7 @@ pub async fn bridge_subscribe_session(
     session_id: String,
     view_id: String,
     on_output: Channel<Value>,
+    guarded: Option<bool>,
     host_id: Option<String>,
 ) -> Result<(), RpcError> {
     let host = state
@@ -274,9 +291,11 @@ pub async fn bridge_subscribe_session(
             "data connection is not open",
         ));
     }
-    inner
-        .subscribe_session(&session_id, &view_id, on_output)
-        .map_err(BridgeError::into_rpc)
+    if guarded.unwrap_or(false) {
+        inner.subscribe_session_with_guard(&session_id, &view_id, on_output, true)
+    } else {
+        inner.subscribe_session(&session_id, &view_id, on_output)
+    }.map_err(BridgeError::into_rpc)
 }
 
 /// Release the output channel of one view (pane closed/retried/disposed).
@@ -286,6 +305,7 @@ pub async fn bridge_unsubscribe_session(
     state: State<'_, BridgeState>,
     session_id: String,
     view_id: String,
+    channel_id: Option<u32>,
     host_id: Option<String>,
 ) -> Result<(), RpcError> {
     let host = state
@@ -293,7 +313,11 @@ pub async fn bridge_unsubscribe_session(
         .await
         .map_err(BridgeError::into_rpc)?;
     let inner = host.lock().await;
-    inner.unsubscribe_session(&session_id, &view_id);
+    if let Some(channel_id) = channel_id {
+        inner.unsubscribe_session(&session_id, &view_id, channel_id);
+    } else {
+        inner.unsubscribe_legacy_session(&session_id, &view_id);
+    }
     Ok(())
 }
 
@@ -399,6 +423,8 @@ pub async fn bridge_connection_status(
         // Build/version handshake: the connected daemon predates this app
         // build. Drives the non-blocking "outdated — restart" banner.
         "daemon_outdated": inner.daemon_outdated(),
+        // Binds an automatic placement to this connection (daemon-checked).
+        "connection_id": inner.connection_id(),
     }))
 }
 
@@ -672,13 +698,34 @@ mod tests {
     }
 
     #[test]
+    fn mission_error_codes_reach_the_webview_with_their_details() {
+        let raw = serde_json::json!({"code":"REVISION_CONFLICT","message":"stale","retryable":false,
+            "details":{"current_revision":"7","reason_code":"revision_mismatch"}});
+        assert_eq!(rpc_error_to_wire(BridgeError::RpcRaw(raw.clone())), raw);
+        let typed = rpc_error_to_wire(BridgeError::Rpc(RpcError::new(ErrorCode::Busy, "busy")));
+        assert_eq!(typed["code"], "BUSY");
+        assert_eq!(typed["retryable"], true);
+        assert!(rpc_timeout(mission_methods::RUNTIME_DETECT) >= Duration::from_secs(2 + 2 + 8));
+    }
+
+    #[test]
     fn method_allowlist_excludes_hello_and_session_ack() {
         assert!(!is_allowed_method("hello"));
         assert!(!is_allowed_method("session.ack"));
         assert!(is_allowed_method("system.snapshot"));
         assert!(is_allowed_method("workload.launch"));
+        assert!(is_allowed_method("workload.launch_reserved_shell"));
+        assert!(is_allowed_method("workload.launch_reserved_shell_arch"));
+        assert!(is_allowed_method("workload.launch_reserved_shell_gpu_v1"));
+        assert!(is_allowed_method("workload.launch_reserved_shell_resources_v1"));
+        assert!(is_allowed_method("workload.cancel_queued_v1"));
+        assert!(is_allowed_method("gateway.status"));
+        assert!(is_allowed_method("gateway.set_policy"));
         assert!(is_allowed_method("session.attach"));
         assert!(is_allowed_method("session.input"));
+        // A person's reviewed draft (guarded write); without it the app's
+        // send button fails at the bridge while mocks and daemon tests pass.
+        assert!(is_allowed_method("summary.draft_send"));
         assert!(is_allowed_method("session.resize"));
         assert!(is_allowed_method("session.take_control"));
         // 창이 보고 있는 세션 보고(08 §1): 없으면 압력 완화가 보이는 pane을

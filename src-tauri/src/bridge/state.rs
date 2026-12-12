@@ -35,7 +35,20 @@ type EventChannels = std::sync::Mutex<Vec<EventChannel>>;
 /// the matching JS callback — without that, every re-attach pinned one more
 /// channel on both heaps and every output record was serialized once per
 /// stale channel (the "grows forever while running" leak).
-type SessionChannels = std::sync::Mutex<HashMap<String, HashMap<String, EventChannel>>>;
+struct SessionChannel {
+    channel: EventChannel,
+    guarded: bool,
+}
+
+impl std::ops::Deref for SessionChannel {
+    type Target = EventChannel;
+
+    fn deref(&self) -> &Self::Target {
+        &self.channel
+    }
+}
+
+type SessionChannels = std::sync::Mutex<HashMap<String, HashMap<String, Arc<SessionChannel>>>>;
 
 /// Grace before an exited session's channels are dropped bridge-side. The
 /// data socket may still carry the tail of its output when the control
@@ -72,6 +85,8 @@ pub struct BridgeState {
     pub inner: Arc<AsyncMutex<BridgeInner>>,
     remotes: AsyncMutex<HashMap<String, Arc<AsyncMutex<BridgeInner>>>>,
     remote_endpoint: AsyncMutex<Option<iroh::Endpoint>>,
+    /// Serialize host-list changes, including the network round trip in add.
+    pub(crate) hosts_file: AsyncMutex<()>,
 }
 
 impl BridgeState {
@@ -104,6 +119,7 @@ impl BridgeState {
             inner: Arc::new(AsyncMutex::new(inner)),
             remotes: AsyncMutex::new(HashMap::new()),
             remote_endpoint: AsyncMutex::new(None),
+            hosts_file: AsyncMutex::new(()),
         }
     }
 
@@ -160,13 +176,8 @@ impl BridgeState {
                     secret
                 }
             };
-            let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-                .secret_key(secret)
-                .bind()
-                .await
-                .map_err(|error| {
-                    BridgeError::daemon_unavailable(format!("iroh endpoint bind failed: {error}"))
-                })?;
+            // Its idle timeout (`DEVICE_IDLE_TIMEOUT`) is how soon a crashed host is noticed.
+            let endpoint = term_client::transport::bind_device_endpoint(secret).await?;
             *slot = Some(endpoint);
         }
         Ok(Arc::new(IrohTransport::from_shared_endpoint(
@@ -261,6 +272,8 @@ pub struct BridgeInner {
     host_id: String,
     remote: bool,
     transport: Arc<dyn Transport>,
+    /// A remote host's `transport`, kept to drop its cached QUIC connection.
+    iroh: Option<Arc<IrohTransport>>,
     spawner: Arc<dyn DaemonSpawner>,
     locate: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
     ready_timeout: Duration,
@@ -300,6 +313,7 @@ impl BridgeInner {
             host_id: "local".into(),
             remote: false,
             transport,
+            iroh: None,
             spawner,
             locate,
             ready_timeout: READY_TIMEOUT,
@@ -319,7 +333,7 @@ impl BridgeInner {
 
     fn remote(host_id: String, transport: Arc<IrohTransport>, revision: Arc<AtomicU64>) -> Self {
         let mut inner = Self::new(
-            transport,
+            transport.clone(),
             Arc::new(OsDaemonSpawner),
             Arc::new(|| None),
             Arc::new(EventChannels::default()),
@@ -328,6 +342,7 @@ impl BridgeInner {
         );
         inner.host_id = host_id;
         inner.remote = true;
+        inner.iroh = Some(transport);
         inner
     }
 
@@ -379,6 +394,16 @@ impl BridgeInner {
         self.hello
             .as_ref()
             .map(|hello| hello.daemon_version.clone())
+    }
+
+    /// Daemon-assigned id of the live control connection (from its hello).
+    pub fn connection_id(&self) -> Option<String> {
+        self.control
+            .as_ref()
+            .filter(|connection| !connection.is_closed())?;
+        self.hello
+            .as_ref()
+            .map(|hello| hello.connection_id.as_str().to_string())
     }
 
     /// Establish the control connection. Returns the cached hello while the
@@ -527,6 +552,11 @@ impl BridgeInner {
     }
 
     async fn connect_remote(&mut self) -> Result<HelloResult, BridgeError> {
+        // Dial anew: QUIC keeps a crashed host's connection until its idle
+        // timeout, and a hello on it only times out. Data reuses the new one.
+        if let Some(transport) = &self.iroh {
+            transport.forget_connection().await;
+        }
         let stream = self.transport.connect("iroh").await?;
         let (connection, hello, event_rx) =
             Connection::open(stream, "", HelloRole::Control).await?;
@@ -621,6 +651,16 @@ impl BridgeInner {
         view_id: &str,
         channel: EventChannel,
     ) -> Result<(), BridgeError> {
+        self.subscribe_session_with_guard(session_id, view_id, channel, false)
+    }
+
+    pub fn subscribe_session_with_guard(
+        &self,
+        session_id: &str,
+        view_id: &str,
+        channel: EventChannel,
+        guarded: bool,
+    ) -> Result<(), BridgeError> {
         let id = SessionId::parse(session_id)
             .map_err(|_| BridgeError::invalid_argument("session_id must be a UUID v4 string"))?;
         let view = SessionId::parse(view_id)
@@ -631,7 +671,7 @@ impl BridgeInner {
             .expect("session channel lock")
             .entry(String::from(id))
             .or_default()
-            .insert(String::from(view), channel);
+            .insert(String::from(view), Arc::new(SessionChannel { channel, guarded }));
         // Drop outside the lock: the Channel's on_drop evals into the webview.
         drop(superseded);
         Ok(())
@@ -640,12 +680,29 @@ impl BridgeInner {
     /// Forget one view's channel (pane closed / retried / disposed). Unknown
     /// ids are a no-op — the frontend may unsubscribe after a reconnect
     /// already cleared the map.
-    pub fn unsubscribe_session(&self, session_id: &str, view_id: &str) {
+    pub fn unsubscribe_session(&self, session_id: &str, view_id: &str, channel_id: u32) {
+        self.unsubscribe_session_inner(session_id, view_id, Some(channel_id));
+    }
+
+    pub fn unsubscribe_legacy_session(&self, session_id: &str, view_id: &str) {
+        self.unsubscribe_session_inner(session_id, view_id, None);
+    }
+
+    fn unsubscribe_session_inner(&self, session_id: &str, view_id: &str, channel_id: Option<u32>) {
         let removed = {
             let mut guard = self.session_channels.lock().expect("session channel lock");
             let removed = guard
                 .get_mut(session_id)
-                .and_then(|views| views.remove(view_id));
+                .and_then(|views| {
+                    if views.get(view_id).is_some_and(|channel| match channel_id {
+                        Some(id) => channel.id() == id,
+                        None => !channel.guarded,
+                    }) {
+                        views.remove(view_id)
+                    } else {
+                        None
+                    }
+                });
             if guard.get(session_id).is_some_and(HashMap::is_empty) {
                 guard.remove(session_id);
             }
@@ -741,16 +798,48 @@ fn spawn_control_forwarder(
     });
 }
 
-/// Drop every channel of `session_id` once `grace` has elapsed. A view that
-/// re-subscribes in the meantime (retry → new session id) is unaffected
-/// because the new attach targets a different session id.
+/// Drop only channels present at exit. A newly attached or replaced view
+/// must survive the older session-exit timer, even if its IDs are reused.
 fn schedule_session_release(sessions: Arc<SessionChannels>, session_id: String, grace: Duration) {
+    let exiting: Vec<_> = {
+        let guard = sessions.lock().expect("session channel lock");
+        guard
+            .get(&session_id)
+            .map(|views| {
+                views
+                    .iter()
+                    .map(|(view_id, channel)| (view_id.clone(), Arc::downgrade(channel)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if exiting.is_empty() {
+        return;
+    }
     tokio::spawn(async move {
         tokio::time::sleep(grace).await;
-        let removed = sessions
-            .lock()
-            .expect("session channel lock")
-            .remove(&session_id);
+        let removed = {
+            let mut guard = sessions.lock().expect("session channel lock");
+            let mut removed = Vec::new();
+            if let Some(views) = guard.get_mut(&session_id) {
+                for (view_id, old) in exiting {
+                    let same = old.upgrade().is_some_and(|old| {
+                        views
+                            .get(&view_id)
+                            .is_some_and(|current| Arc::ptr_eq(&old, current))
+                    });
+                    if same {
+                        if let Some(channel) = views.remove(&view_id) {
+                            removed.push(channel);
+                        }
+                    }
+                }
+                if views.is_empty() {
+                    guard.remove(&session_id);
+                }
+            }
+            removed
+        };
         drop(removed);
     });
 }
@@ -1022,6 +1111,43 @@ mod tests {
             spawner,
             Arc::new(|| Some(PathBuf::from("fake-iyagi-termd"))),
         )
+    }
+
+    #[tokio::test]
+    async fn remote_host_map_isolates_hosts_and_shares_device_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = BridgeState::new();
+        *bridge.data_dir.lock().unwrap() = Some(dir.path().to_owned());
+        let first_id = iroh::SecretKey::generate().public().to_string();
+        let second_id = iroh::SecretKey::generate().public().to_string();
+        let address = "127.0.0.1:47391".parse().unwrap();
+        let first = bridge.remote_transport(&first_id, address).await.unwrap();
+        let second = bridge.remote_transport(&second_id, address).await.unwrap();
+        assert_eq!(first.device_id(), second.device_id());
+        bridge.insert_remote(first_id.clone(), first).await.unwrap();
+        bridge
+            .insert_remote(second_id.clone(), second)
+            .await
+            .unwrap();
+
+        let local = bridge.host(None).await.unwrap();
+        let first_host = bridge.host(Some(&first_id)).await.unwrap();
+        let second_host = bridge.host(Some(&second_id)).await.unwrap();
+        assert!(Arc::ptr_eq(&local, &bridge.inner));
+        assert!(!Arc::ptr_eq(&local, &first_host));
+        assert!(!Arc::ptr_eq(&first_host, &second_host));
+        assert!(bridge.remove_remote(&first_id).await);
+        assert!(bridge.host(Some(&first_id)).await.is_err());
+        assert!(Arc::ptr_eq(
+            &second_host,
+            &bridge.host(Some(&second_id)).await.unwrap()
+        ));
+        assert!(Arc::ptr_eq(&local, &bridge.host(None).await.unwrap()));
+        assert!(bridge.remove_remote(&second_id).await);
+        let endpoint = bridge.remote_endpoint.lock().await.take();
+        if let Some(endpoint) = endpoint {
+            endpoint.close().await;
+        }
     }
 
     #[test]
@@ -1323,35 +1449,113 @@ mod tests {
         // Re-attaching the same view three times keeps ONE channel and drops
         // the two superseded ones (Tauri's on_drop is what tells the webview
         // to unregister its callback).
+        let mut channel_a = 0;
         for _ in 0..3 {
+            let channel = counting(&dropped);
+            channel_a = channel.id();
             inner
-                .subscribe_session(&session, &view_a, counting(&dropped))
+                .subscribe_session(&session, &view_a, channel)
                 .unwrap();
         }
         assert_eq!(inner.session_channel_count(), 1);
         assert_eq!(dropped.load(Ordering::SeqCst), 2);
 
         // A second view of the same session is independent.
-        inner
-            .subscribe_session(&session, &view_b, counting(&dropped))
-            .unwrap();
+        let channel = counting(&dropped);
+        let channel_b = channel.id();
+        inner.subscribe_session(&session, &view_b, channel).unwrap();
         assert_eq!(inner.session_channel_count(), 2);
 
-        inner.unsubscribe_session(&session, &view_a);
+        inner.unsubscribe_session(&session, &view_a, channel_a);
         assert_eq!(inner.session_channel_count(), 1);
         assert_eq!(dropped.load(Ordering::SeqCst), 3);
         // Unknown ids are a harmless no-op (post-reconnect unsubscribe).
-        inner.unsubscribe_session(&session, &view_a);
-        inner.unsubscribe_session("nope", &view_b);
+        inner.unsubscribe_session(&session, &view_a, channel_a);
+        inner.unsubscribe_session("nope", &view_b, channel_b);
         assert_eq!(inner.session_channel_count(), 1);
 
-        inner.unsubscribe_session(&session, &view_b);
+        inner.unsubscribe_session(&session, &view_b, channel_b);
         assert_eq!(inner.session_channel_count(), 0);
         assert_eq!(dropped.load(Ordering::SeqCst), 4);
         assert!(
             inner.session_channels.lock().unwrap().is_empty(),
             "empty session entries are removed too"
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_unsubscribe_releases_legacy_channel_but_keeps_guarded_replacement() {
+        let transport = Arc::new(FakeTransport::default());
+        let spawner = Arc::new(FakeDaemonSpawner {
+            transport: Arc::clone(&transport),
+            acks: Arc::new(AsyncMutex::new(Vec::new())),
+        });
+        let state = bridge_with_fake(transport, spawner);
+        let inner = state.inner.lock().await;
+        let session = uuid::Uuid::new_v4().to_string();
+        let view = uuid::Uuid::new_v4().to_string();
+
+        inner.subscribe_session(&session, &view, capture_channel()).unwrap();
+        inner.unsubscribe_legacy_session(&session, &view);
+        assert_eq!(inner.session_channel_count(), 0);
+
+        inner.subscribe_session(&session, &view, capture_channel()).unwrap();
+        let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = Arc::clone(&delivered);
+        let replacement = Channel::new(move |_body| {
+            sink.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let replacement_id = replacement.id();
+        inner.subscribe_session_with_guard(&session, &view, replacement, true).unwrap();
+        inner.unsubscribe_legacy_session(&session, &view);
+        assert_eq!(inner.session_channel_count(), 1);
+        route_session_output(&inner.session_channels, &session, json!({"event": "session.output"}));
+        assert_eq!(delivered.load(Ordering::SeqCst), 1);
+        inner.unsubscribe_session(&session, &view, replacement_id);
+        assert_eq!(inner.session_channel_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_unsubscribe_keeps_replaced_channel_and_output() {
+        let transport = Arc::new(FakeTransport::default());
+        let spawner = Arc::new(FakeDaemonSpawner {
+            transport: Arc::clone(&transport),
+            acks: Arc::new(AsyncMutex::new(Vec::new())),
+        });
+        let state = bridge_with_fake(transport, spawner);
+        let inner = state.inner.lock().await;
+        let session = uuid::Uuid::new_v4().to_string();
+        let view = uuid::Uuid::new_v4().to_string();
+        let other_view = uuid::Uuid::new_v4().to_string();
+        let old = capture_channel();
+        let old_id = old.id();
+        inner.subscribe_session(&session, &view, old).unwrap();
+
+        let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let channel = || {
+            let delivered = Arc::clone(&delivered);
+            Channel::new(move |_body| {
+                delivered.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        };
+        let replacement = channel();
+        let replacement_id = replacement.id();
+        inner.subscribe_session(&session, &view, replacement).unwrap();
+        let other = channel();
+        let other_id = other.id();
+        inner.subscribe_session(&session, &other_view, other).unwrap();
+
+        inner.unsubscribe_session(&session, &view, old_id);
+        assert_eq!(inner.session_channel_count(), 2);
+        route_session_output(&inner.session_channels, &session, json!({"event": "session.output"}));
+        assert_eq!(delivered.load(Ordering::SeqCst), 2);
+
+        inner.unsubscribe_session(&session, &view, replacement_id);
+        assert_eq!(inner.session_channel_count(), 1);
+        inner.unsubscribe_session(&session, &other_view, other_id);
+        assert_eq!(inner.session_channel_count(), 0);
     }
 
     #[tokio::test]
@@ -1364,7 +1568,10 @@ mod tests {
         for id in [&session_id, &other_id] {
             sessions.lock().unwrap().insert(
                 id.clone(),
-                HashMap::from([(uuid::Uuid::new_v4().to_string(), capture_channel())]),
+                HashMap::from([(
+                    uuid::Uuid::new_v4().to_string(),
+                    test_session_channel(capture_channel()),
+                )]),
             );
         }
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1395,6 +1602,58 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn session_exited_cleanup_keeps_replaced_and_new_views_routable() {
+        let sessions = Arc::new(SessionChannels::default());
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let old_view = uuid::Uuid::new_v4().to_string();
+        let retired_view = uuid::Uuid::new_v4().to_string();
+        let new_view = uuid::Uuid::new_v4().to_string();
+        sessions.lock().unwrap().insert(
+            session_id.clone(),
+            HashMap::from([
+                (old_view.clone(), test_session_channel(capture_channel())),
+                (retired_view.clone(), test_session_channel(capture_channel())),
+            ]),
+        );
+        schedule_session_release(
+            Arc::clone(&sessions),
+            session_id.clone(),
+            Duration::from_millis(25),
+        );
+
+        let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fresh_channel = || {
+            let delivered = Arc::clone(&delivered);
+            test_session_channel(Channel::new(move |_body| {
+                delivered.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }))
+        };
+        {
+            let mut guard = sessions.lock().unwrap();
+            let views = guard.get_mut(&session_id).unwrap();
+            views.insert(old_view.clone(), fresh_channel());
+            views.insert(new_view.clone(), fresh_channel());
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let guard = sessions.lock().unwrap();
+            let views = guard
+                .get(&session_id)
+                .expect("new views must remain registered");
+            assert!(views.contains_key(&old_view), "replacement must survive");
+            assert!(views.contains_key(&new_view), "new view must survive");
+            assert!(!views.contains_key(&retired_view), "old view must be released");
+        }
+        route_session_output(
+            &sessions,
+            &session_id,
+            json!({"event": "session.output"}),
+        );
+        assert_eq!(delivered.load(Ordering::SeqCst), 2);
+    }
+
     /// A Channel capturing deliveries into a shared buffer (the tauri
     /// Channel works headless: it just invokes the registered callback).
     fn capture_channel() -> EventChannel {
@@ -1402,6 +1661,10 @@ mod tests {
             let _ = body;
             Ok(())
         })
+    }
+
+    fn test_session_channel(channel: EventChannel) -> Arc<SessionChannel> {
+        Arc::new(SessionChannel { channel, guarded: false })
     }
 
     /// A channel whose sends always fail, standing in for a dead webview.
@@ -1435,7 +1698,10 @@ mod tests {
             sessions
                 .lock()
                 .unwrap()
-                .insert(session_id.into(), HashMap::from([("view".into(), channel)]));
+                .insert(
+                    session_id.into(),
+                    HashMap::from([("view".into(), test_session_channel(channel))]),
+                );
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let mut expected = HashMap::<String, Vec<Value>>::new();
@@ -1523,14 +1789,14 @@ mod tests {
         let session_id = uuid::Uuid::new_v4().to_string();
         sessions.lock().unwrap().insert(
             session_id.clone(),
-            HashMap::from([(uuid::Uuid::new_v4().to_string(), channel)]),
+            HashMap::from([(uuid::Uuid::new_v4().to_string(), test_session_channel(channel))]),
         );
         // A dead channel for another session: pruned once that session gets
         // traffic (send fails → entry removed).
         let dead_session_id = uuid::Uuid::new_v4().to_string();
         sessions.lock().unwrap().insert(
             dead_session_id.clone(),
-            HashMap::from([(uuid::Uuid::new_v4().to_string(), dead_channel())]),
+            HashMap::from([(uuid::Uuid::new_v4().to_string(), test_session_channel(dead_channel()))]),
         );
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1663,5 +1929,92 @@ mod tests {
         let hello = inner.connect(Some(&data_dir)).await.unwrap();
         assert_eq!(hello.data_token, DATA_TOKEN);
         assert_eq!(spawner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A host daemon that crashed leaves its QUIC connection open on this side
+    /// until the idle timeout, and a hello on it only times out. The app's
+    /// reconnect must reach the restarted daemon instead.
+    #[tokio::test]
+    async fn remote_reconnect_after_a_host_crash_dials_anew() {
+        use crate::bridge::codec::{read_frame, write_frame};
+
+        let host = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(iroh::SecretKey::generate())
+            .alpns(vec![term_contracts::rpc::IROH_ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let host_addr = host
+            .bound_sockets()
+            .into_iter()
+            .find(std::net::SocketAddr::is_ipv4)
+            .unwrap();
+        let host_id = host.id();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let daemons = host.clone();
+        let host_task = tokio::spawn(async move {
+            // The first daemon answers the control hello, then crashes: its
+            // connection stays open, but nothing serves it any more.
+            let (mut connections, mut streams) = (Vec::new(), Vec::new());
+            for (daemon_id, hellos) in [("crashed-daemon", 1), ("restarted-daemon", 2)] {
+                let connection = daemons.accept().await.unwrap().await.unwrap();
+                for _ in 0..hellos {
+                    let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                    let request = read_frame(&mut recv).await.unwrap();
+                    let result = if request["params"]["role"] == json!("control") {
+                        let mut hello = hello_result();
+                        hello["daemon_id"] = json!(daemon_id);
+                        hello
+                    } else {
+                        json!({"connection_id": uuid::Uuid::new_v4().to_string(), "role": "data"})
+                    };
+                    let reply = json!({"v": 1, "id": request["id"], "result": result});
+                    write_frame(&mut send, &reply).await.unwrap();
+                    streams.push((send, recv));
+                }
+                connections.push(connection);
+            }
+            done_rx.await.ok();
+        });
+
+        let device = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(iroh::SecretKey::generate())
+            .bind()
+            .await
+            .unwrap();
+        let transport = Arc::new(IrohTransport::from_shared_endpoint(
+            device.clone(),
+            host_id,
+            host_addr,
+        ));
+        let mut inner =
+            BridgeInner::remote(host_id.to_string(), transport, Arc::new(AtomicU64::new(0)));
+        let first = inner.connect(None).await.unwrap();
+        assert_eq!(first.daemon_id, "crashed-daemon");
+
+        // The app's reconnect: bridge_disconnect, then bridge_connect.
+        inner.shutdown();
+        let again = inner
+            .connect(None)
+            .await
+            .expect("the reconnect reaches the restarted daemon");
+        assert_eq!(again.daemon_id, "restarted-daemon");
+        inner
+            .open_data()
+            .await
+            .expect("data shares the new connection");
+        assert_eq!(inner.connection_status(), (true, true));
+
+        done_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), host_task)
+            .await
+            .unwrap()
+            .unwrap();
+        inner.shutdown();
+        device.close().await;
+        host.close().await;
     }
 }

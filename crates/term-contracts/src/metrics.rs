@@ -145,6 +145,10 @@ pub struct HostSample {
     pub cpu_pressure: PressureLevel,
     pub cpu_cores_used: Metric<f64>,
     pub logical_cpu_count: u32,
+    // Time since a successful disk refresh; absent on failure or older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub disk_sample_age_ms: Option<u64>,
     pub disks: Vec<DiskSample>,
     pub interfaces: Vec<InterfaceSample>,
 }
@@ -226,6 +230,7 @@ mod tests {
         let back: HostSample = serde_json::from_value(legacy).expect("legacy sample parses");
         assert_eq!(back.pressure, PressureLevel::Warning);
         assert_eq!(back.cpu_pressure, PressureLevel::Normal);
+        assert_eq!(back.disk_sample_age_ms, None);
     }
 
     #[test]
@@ -240,6 +245,7 @@ mod tests {
             cpu_pressure: PressureLevel::Normal,
             cpu_cores_used: Metric::estimated("sysinfo", 1.2),
             logical_cpu_count: 8,
+            disk_sample_age_ms: None,
             disks: vec![],
             interfaces: vec![],
         };

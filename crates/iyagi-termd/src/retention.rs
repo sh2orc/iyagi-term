@@ -40,6 +40,7 @@ use std::time::{Duration, SystemTime};
 
 use term_contracts::ids::SessionId;
 use term_contracts::intervention::{InterventionKind, InterventionReport};
+use term_contracts::metrics::{DiskSample, HostSample, MetricQuality};
 use term_storage::SessionRecord;
 
 use crate::governance_ledger::GovernanceLedger;
@@ -114,6 +115,10 @@ pub(crate) fn check(state: &Arc<DaemonState>, notices: &mut FailureNotices) -> b
 /// 스스로 데몬을 멈추지 않는다.
 fn sweep(state: &Arc<DaemonState>) {
     sweep_journals(state);
+    // A summary lives as long as the output it describes.
+    state
+        .summary
+        .retain_sessions(|id| !output_is_gone(state, id));
     // lifecycle_events도 같은 틱에 정리한다(W2): 최근 5,000건만 유지.
     if let Err(error) = state.storage.prune_lifecycle_events(LIFECYCLE_KEEP_RECENT) {
         tracing::warn!(%error, "lifecycle_events prune failed");
@@ -201,22 +206,117 @@ fn prune_orchestration(state: &Arc<DaemonState>) {
     }
 }
 
-/// 데이터 디렉터리가 속한 볼륨의 남은 바이트(최신 호스트 표본, 마운트
-/// 접두어 일치). 디스크 용량은 10초 주기로 새로 고친다(sampler).
-fn disk_free_bytes(state: &DaemonState) -> Option<u64> {
-    let sample = state
-        .host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .0
-        .clone()?;
-    let target = state.paths.journals_dir();
-    sample
-        .disks
+/// 저널 경로에 맞는 가장 긴 마운트 경로를 고른다(경로 구성 요소 기준).
+fn journal_disk_for_path<'a>(disks: &'a [DiskSample], target: &Path) -> Option<&'a DiskSample> {
+    disks
         .iter()
         .filter(|disk| target.starts_with(Path::new(&disk.mount)))
         .max_by_key(|disk| disk.mount.len())
+}
+
+/// An observed headroom check, not a disk reservation. The sampler exposes
+/// refresh-attempt age, but its collector may not report refresh failures.
+fn journal_disk_eligible(disks: &[DiskSample], target: &Path, disk_age_ms: Option<u64>) -> bool {
+    let Some(age) = disk_age_ms else {
+        return false;
+    };
+    if age >= term_platform::telemetry::DISK_CAPACITY_INTERVAL_MS {
+        return false;
+    }
+    let Some(disk) = journal_disk_for_path(disks, target) else {
+        return false;
+    };
+    if disks.iter().filter(|candidate| candidate.mount == disk.mount).count() != 1 {
+        return false;
+    }
+    if !matches!(
+        disk.free_bytes.quality,
+        MetricQuality::Measured | MetricQuality::Estimated
+    ) || !matches!(
+        disk.capacity_bytes.quality,
+        MetricQuality::Measured | MetricQuality::Estimated
+    )
+    {
+        return false;
+    }
+    match (&disk.free_bytes.value, &disk.capacity_bytes.value) {
+        (Some(free), Some(capacity)) => {
+            capacity.get() > 0
+                && free.get() <= capacity.get()
+                && free.get() >= DISK_HEADROOM_FLOOR_BYTES
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn placement_journal_disk_ready(state: &DaemonState) -> bool {
+    placement_journal_disk_observation(state).is_some()
+}
+
+pub(crate) fn placement_journal_disk_observation(state: &DaemonState) -> Option<term_core::reservation::DiskObservation> {
+    placement_journal_disk_observation_with_clock(state, || state.now_ms())
+}
+
+fn placement_journal_disk_observation_with_clock(
+    state: &DaemonState,
+    clock: impl FnOnce() -> u64,
+) -> Option<term_core::reservation::DiskObservation> {
+    let host = state.host.lock().unwrap_or_else(|p| p.into_inner());
+    // A caller may wait for the sample mutex long enough for disk data to
+    // expire. Calculate its age only after that wait has completed.
+    let now = clock();
+    let sample = host.0.as_ref()?;
+    placement_journal_disk_from_sample(sample, host.1, now, &state.paths.journals_dir())
+}
+
+pub(crate) fn placement_journal_disk_from_sample(
+    sample: &HostSample,
+    sampled_at: u64,
+    now: u64,
+    journal_dir: &Path,
+) -> Option<term_core::reservation::DiskObservation> {
+    let age = now.checked_sub(sampled_at).and_then(|elapsed| {
+        sample
+            .disk_sample_age_ms
+            .and_then(|disk_age| disk_age.checked_add(elapsed))
+    });
+    if !journal_disk_eligible(&sample.disks, journal_dir, age) {
+        return None;
+    }
+    let disk = journal_disk_for_path(&sample.disks, journal_dir)?;
+    Some(term_core::reservation::DiskObservation {
+        mount: disk.mount.clone(),
+        free_bytes: disk.free_bytes.value.as_ref()?.get(),
+        floor_bytes: DISK_HEADROOM_FLOOR_BYTES,
+    })
+}
+
+/// The matching mount, not the private journal directory, can be shared with clients.
+pub(crate) fn journal_disk_mount(state: &DaemonState) -> Option<String> {
+    let host = state.host.lock().unwrap_or_else(|p| p.into_inner());
+    let sample = host.0.as_ref()?;
+    journal_disk_for_path(&sample.disks, &state.paths.journals_dir()).map(|disk| disk.mount.clone())
+}
+
+fn disk_free_bytes(state: &DaemonState) -> Option<u64> {
+    let host = state.host.lock().unwrap_or_else(|p| p.into_inner());
+    let sample = host.0.as_ref()?;
+    journal_disk_for_path(&sample.disks, &state.paths.journals_dir())
         .and_then(|disk| disk.free_bytes.value.as_ref().map(|v| v.get()))
+}
+
+/// `(free, floor)` when the disk holding `dir` is measured below the floor the
+/// journals use. `None` also when it was not measured: a caller that only
+/// avoids starting work on a full disk must not stall on a missing reading.
+pub(crate) fn disk_headroom_short(state: &DaemonState, dir: &Path) -> Option<(u64, u64)> {
+    let host = state.host.lock().unwrap_or_else(|p| p.into_inner());
+    disk_short_in(&host.0.as_ref()?.disks, dir)
+}
+
+fn disk_short_in(disks: &[DiskSample], dir: &Path) -> Option<(u64, u64)> {
+    let disk = journal_disk_for_path(disks, dir)?;
+    let free = disk.free_bytes.value.as_ref()?.get();
+    (free < DISK_HEADROOM_FLOOR_BYTES).then_some((free, DISK_HEADROOM_FLOOR_BYTES))
 }
 
 /// 실제 디스크 여유가 바닥 이하로 떨어지면 시간당 스윕을 기다리지 않고
@@ -787,19 +887,24 @@ fn orphan_runs<'a>(
         let Ok(session_id) = SessionId::parse(id) else {
             continue;
         };
-        if state.session(&session_id).is_some() {
-            continue;
-        }
-        let orphan = match state.storage.session(&session_id) {
-            Ok(None) => true,
-            Ok(Some(row)) => row.replay_status == "deleted" && !row.pinned,
-            Err(_) => false,
-        };
-        if orphan {
+        if output_is_gone(state, &session_id) {
             orphans.push((id.as_str(), run));
         }
     }
     orphans
+}
+
+/// 이 세션의 출력을 되살릴 길이 없는가: 레지스트리에 없고, DB 행이 없거나
+/// 고정되지 않은 채 'deleted'로 닫혔다. 조회가 실패하면 남겨 둔다.
+fn output_is_gone(state: &DaemonState, session_id: &SessionId) -> bool {
+    if state.session(session_id).is_some() {
+        return false;
+    }
+    match state.storage.session(session_id) {
+        Ok(None) => true,
+        Ok(Some(row)) => row.replay_status == "deleted" && !row.pinned,
+        Err(_) => false,
+    }
 }
 
 /// 전역 저널 예산의 (사용량, 상한).
@@ -990,6 +1095,265 @@ mod tests {
     use super::*;
 
     #[test]
+    fn disk_sample_aging_during_host_lock_wait_cannot_reserve_combined_resources() {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::mpsc;
+        use term_contracts::ids::WorkloadId;
+        use term_contracts::metrics::{Metric, PressureLevel};
+        use term_contracts::U64String;
+        use term_core::reservation::DiskPlacementError;
+        use term_core::{AdmissionHost, AdmissionRequest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let mut sample = state.host.lock().unwrap().0.clone().unwrap();
+        sample.disks = vec![DiskSample {
+            mount: "/".into(),
+            capacity_bytes: Metric::measured("test", U64String::new(20 << 30).unwrap()),
+            free_bytes: Metric::measured("test", U64String::new(10 << 30).unwrap()),
+        }];
+        sample.disk_sample_age_ms = Some(term_platform::telemetry::DISK_CAPACITY_INTERVAL_MS - 1);
+        *state.host.lock().unwrap() = (Some(sample), 100);
+        let host = AdmissionHost {
+            total_bytes: 16 << 30,
+            available_bytes: Some(12 << 30),
+            sample_age_ms: 0,
+            reconciliation_required: false,
+            pressure: PressureLevel::Normal,
+        };
+        let request = AdmissionRequest {
+            reservation_bytes: 1 << 20,
+            cpu_slots: 1,
+        };
+        let id = WorkloadId::generate();
+        let now = Arc::new(AtomicU64::new(100));
+        let held = state.host.lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (clock_tx, clock_rx) = mpsc::channel();
+        let worker_state = Arc::clone(&state);
+        let worker_now = Arc::clone(&now);
+        let worker_id = id.clone();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            worker_state.ledger.try_admit_and_reserve_disk_revalidated(
+                &host,
+                worker_id,
+                request,
+                1 << 30,
+                || {
+                    placement_journal_disk_observation_with_clock(&worker_state, || {
+                        clock_tx.send(()).unwrap();
+                        worker_now.load(Ordering::SeqCst)
+                    })
+                },
+                Some(|| Some(vec!["mock-gpu".to_owned()])),
+                || Some(host),
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let clock_was_early = clock_rx.recv_timeout(Duration::from_millis(150)).is_ok();
+        now.store(101, Ordering::SeqCst);
+        drop(held);
+        let result = worker.join().unwrap();
+        assert!(
+            !clock_was_early,
+            "disk sample age must be read after the host lock"
+        );
+        assert_eq!(result, Err(DiskPlacementError::DiskUnavailable));
+        assert!(!state.ledger.is_active(&id));
+        assert_eq!(state.ledger.disk_for(&id), None);
+        assert_eq!(state.ledger.gpu_device_for(&id), None);
+        assert_eq!(
+            state
+                .ledger
+                .gpu_availability(|| Some(vec!["mock-gpu".to_owned()]))
+                .unwrap()
+                .available,
+            1
+        );
+
+        state
+            .host
+            .lock()
+            .unwrap()
+            .0
+            .as_mut()
+            .unwrap()
+            .disk_sample_age_ms = Some(0);
+        let recovered = state
+            .ledger
+            .try_admit_and_reserve_disk_revalidated(
+                &host,
+                id.clone(),
+                request,
+                1 << 30,
+                || placement_journal_disk_observation_with_clock(&state, || 101),
+                Some(|| Some(vec!["mock-gpu".to_owned()])),
+                || Some(host),
+            )
+            .unwrap();
+        assert_eq!(recovered.gpu_device.as_deref(), Some("mock-gpu"));
+        assert!(state.ledger.release(&id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_disk_refresh_cannot_admit_using_old_headroom() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use term_platform::telemetry::{
+            CpuReading, DiskReading, InterfaceReading, MemoryReading, PlatformSource,
+            ProcessReading, TelemetrySampler,
+        };
+
+        struct Source(Arc<AtomicBool>, Arc<AtomicU64>);
+        impl PlatformSource for Source {
+            fn refresh_host(&mut self) {}
+            fn refresh_disks(&mut self) -> bool {
+                !self.0.load(Ordering::SeqCst)
+            }
+            fn refresh_networks(&mut self) {}
+            fn refresh_processes(&mut self, _: &[u32]) {}
+            fn read_memory(&self) -> MemoryReading {
+                MemoryReading::default()
+            }
+            fn read_cpu(&self) -> CpuReading {
+                CpuReading::default()
+            }
+            fn read_disks(&self) -> Vec<DiskReading> {
+                vec![DiskReading {
+                    mount: "/data".into(),
+                    capacity_bytes: 20 << 30,
+                    free_bytes: self.1.load(Ordering::SeqCst),
+                }]
+            }
+            fn read_interfaces(&self) -> Vec<InterfaceReading> {
+                Vec::new()
+            }
+            fn read_process(&self, _: u32) -> Option<ProcessReading> {
+                None
+            }
+        }
+
+        let failing = Arc::new(AtomicBool::new(false));
+        let free = Arc::new(AtomicU64::new(10 << 30));
+        let clock = Arc::new(term_core::MonotonicClock::new());
+        let mut sampler = TelemetrySampler::with_source(
+            clock,
+            Box::new(Source(Arc::clone(&failing), Arc::clone(&free))),
+        );
+        let path = Path::new("/data/journals");
+        let initial = sampler.poll_host(0);
+        assert!(journal_disk_eligible(
+            &initial.disks,
+            path,
+            initial.disk_sample_age_ms
+        ));
+        failing.store(true, Ordering::SeqCst);
+        let failed = sampler.poll_host(10_000);
+        assert!(!journal_disk_eligible(
+            &failed.disks,
+            path,
+            failed.disk_sample_age_ms
+        ));
+        failing.store(false, Ordering::SeqCst);
+        free.store(1 << 30, Ordering::SeqCst);
+        let recovered_low = sampler.poll_host(20_000);
+        assert!(!journal_disk_eligible(
+            &recovered_low.disks,
+            path,
+            recovered_low.disk_sample_age_ms
+        ));
+        free.store(10 << 30, Ordering::SeqCst);
+        let recovered = sampler.poll_host(30_000);
+        assert!(journal_disk_eligible(
+            &recovered.disks,
+            path,
+            recovered.disk_sample_age_ms
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_placement_requires_fresh_valid_journal_disk_headroom() {
+        use term_contracts::metrics::Metric;
+        use term_contracts::U64String;
+        let disk = |mount: &str, free: u64| DiskSample {
+            mount: mount.into(),
+            capacity_bytes: Metric::measured("test", U64String::new(20 << 30).unwrap()),
+            free_bytes: Metric::measured("test", U64String::new(free).unwrap()),
+        };
+        let path = Path::new("/data/journals");
+        let valid = vec![disk("/", 10 << 30), disk("/data", DISK_HEADROOM_FLOOR_BYTES)];
+        assert!(journal_disk_eligible(&valid, path, Some(9_999)));
+        assert!(!journal_disk_eligible(&valid, path, None));
+        assert!(!journal_disk_eligible(&valid, path, Some(10_000)));
+        let low = vec![disk("/", 10 << 30), disk("/data", DISK_HEADROOM_FLOOR_BYTES - 1)];
+        assert!(!journal_disk_eligible(&low, path, Some(0)));
+        let mut unavailable = valid.clone();
+        unavailable[1].free_bytes = Metric::unavailable("test", "no reading");
+        assert!(!journal_disk_eligible(&unavailable, path, Some(0)));
+        let mut inconsistent = valid.clone();
+        inconsistent[1].free_bytes = Metric::measured("test", U64String::new(21 << 30).unwrap());
+        assert!(!journal_disk_eligible(&inconsistent, path, Some(0)));
+        let duplicate = vec![disk("/data", 4 << 30), disk("/data", 4 << 30)];
+        assert!(!journal_disk_eligible(&duplicate, path, Some(0)));
+        assert!(!journal_disk_eligible(&valid[1..], Path::new("/other"), Some(0)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_short_reports_only_a_measured_reading_below_the_floor() {
+        use term_contracts::metrics::Metric;
+        use term_contracts::U64String;
+        let disk = |free: u64| DiskSample {
+            mount: "/".into(),
+            capacity_bytes: Metric::measured("test", U64String::new(100 << 30).unwrap()),
+            free_bytes: Metric::measured("test", U64String::new(free).unwrap()),
+        };
+        let dir = Path::new("/data/missions");
+        let floor = DISK_HEADROOM_FLOOR_BYTES;
+        let short = disk_short_in(&[disk(floor - 1)], dir);
+        assert_eq!(short, Some((floor - 1, floor)));
+        assert_eq!(disk_short_in(&[disk(floor)], dir), None);
+        let mut unknown = disk(0);
+        unknown.free_bytes = Metric::unavailable("test", "no reading");
+        assert_eq!(disk_short_in(&[unknown], dir), None);
+        assert_eq!(disk_short_in(&[], dir), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_disk_uses_longest_path_component_mount() {
+        use term_contracts::metrics::Metric;
+        use term_contracts::U64String;
+        let disk = |mount: &str| DiskSample {
+            mount: mount.into(),
+            capacity_bytes: Metric::measured("test", U64String::new(100).unwrap()),
+            free_bytes: Metric::measured("test", U64String::new(50).unwrap()),
+        };
+        let disks = vec![disk("/"), disk("/data"), disk("/data2")];
+        assert_eq!(
+            journal_disk_for_path(&disks, Path::new("/data/journals"))
+                .unwrap()
+                .mount,
+            "/data"
+        );
+        assert_eq!(
+            journal_disk_for_path(&disks, Path::new("/database/journals"))
+                .unwrap()
+                .mount,
+            "/"
+        );
+        assert!(journal_disk_for_path(&disks[1..], Path::new("/other/journals")).is_none());
+    }
+
+    #[test]
     fn tick_constants_stay_sane() {
         // 시작 지연이 주기보다 길면 첫 스윕이 영영 미뤄진다.
         assert!(INITIAL_DELAY < TICK);
@@ -1159,6 +1523,14 @@ mod tests {
         let replay = crate::session_recovery::load(&state, &session)
             .expect("retained output must reopen after the directory returns");
         assert_eq!(replay.last_seq.load(Ordering::Acquire), last_seq);
+        // Its summary is kept and removed together with that output.
+        state
+            .summary
+            .set_enabled(&state, session.clone(), true)
+            .unwrap();
+        let summary = dir.path().join(format!("summaries/{session}.json"));
+        sweep(&state);
+        assert!(summary.is_file());
         assert_eq!(
             state
                 .storage
@@ -1181,6 +1553,8 @@ mod tests {
                 .replay_status,
             "deleted"
         );
+        assert!(!summary.exists());
+        assert!(state.summary.list(&state, None).is_empty());
     }
 
     /// 시드와 축출은 데몬이 만드는 저널 이름만 센다: 정규형 UUID v4의

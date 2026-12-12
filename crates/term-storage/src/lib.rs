@@ -29,6 +29,9 @@ pub mod time;
 mod types;
 mod writer;
 
+/// Distinguishes a reserved PTY root from an OS-owned managed group.
+pub const RESERVED_SHELL_OWNERSHIP_MARKER: &str = "reserved-shell-root-v1";
+
 pub use error::{StorageError, StorageResult};
 pub use ids::{AttemptId, TaskId};
 pub use storage::Storage;

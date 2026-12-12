@@ -18,6 +18,7 @@
 //! caller, which pairs it with [`crate::reservation::ReservationLedger`].
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use term_contracts::defaults::Defaults;
@@ -134,6 +135,35 @@ pub struct WorkloadQueue<C: Clock> {
 #[derive(Default)]
 struct QueueState {
     entries: Vec<QueuedWorkload>,
+    // `true` means a scheduler-picked entry whose slot may be cancelled.
+    pending: HashMap<WorkloadId, bool>,
+}
+
+/// Holds capacity while a caller durably records its queue entry.
+pub struct QueueSlot<'a, C: Clock> {
+    queue: &'a WorkloadQueue<C>,
+    entry: Option<QueuedWorkload>,
+}
+
+impl<C: Clock> QueueSlot<'_, C> {
+    /// Publish the already-reserved entry. It cannot fail due to capacity.
+    pub fn commit(mut self) -> bool {
+        let entry = self.entry.take().expect("queue slot is consumed once");
+        let mut state = self.queue.lock();
+        if state.pending.remove(&entry.workload_id).is_none() {
+            return false;
+        }
+        state.entries.push(entry);
+        true
+    }
+}
+
+impl<C: Clock> Drop for QueueSlot<'_, C> {
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            self.queue.lock().pending.remove(&entry.workload_id);
+        }
+    }
 }
 
 fn queue_ordering(
@@ -180,24 +210,38 @@ impl<C: Clock> WorkloadQueue<C> {
         request_id: RequestId,
         priority: Priority,
     ) -> Result<(), CoreError> {
+        self.reserve_slot(workload_id, request_id, priority)?.commit();
+        Ok(())
+    }
+
+    /// Reserve a queue position before performing fallible persistence.
+    /// Dropping the slot returns capacity without publishing an entry.
+    pub fn reserve_slot(
+        &self,
+        workload_id: WorkloadId,
+        request_id: RequestId,
+        priority: Priority,
+    ) -> Result<QueueSlot<'_, C>, CoreError> {
         let mut state = self.lock();
-        if state.entries.len() >= self.config.max_entries as usize {
+        let occupied = state.entries.len() + state.pending.len();
+        if occupied >= self.config.max_entries as usize {
             return Err(CoreError::QueueFull {
-                len: state.entries.len(),
+                len: occupied,
                 capacity: self.config.max_entries,
             });
         }
-        if state.entries.iter().any(|e| e.workload_id == workload_id) {
+        if state.pending.contains_key(&workload_id) || state.entries.iter().any(|e| e.workload_id == workload_id) {
             return Err(CoreError::DuplicateQueueEntry { workload_id });
         }
-        state.entries.push(QueuedWorkload {
+        state.pending.insert(workload_id.clone(), false);
+        let entry = QueuedWorkload {
             workload_id,
             request_id,
             priority,
             queued_at_ms: self.clock.now_ms(),
             wait_reason: None,
-        });
-        Ok(())
+        };
+        Ok(QueueSlot { queue: self, entry: Some(entry) })
     }
 
     /// Remove a queued workload (cancel/terminate request). Returns whether
@@ -206,7 +250,9 @@ impl<C: Clock> WorkloadQueue<C> {
         let mut state = self.lock();
         let before = state.entries.len();
         state.entries.retain(|e| &e.workload_id != workload_id);
-        before != state.entries.len()
+        let picked = state.pending.get(workload_id) == Some(&true);
+        if picked { state.pending.remove(workload_id); }
+        before != state.entries.len() || picked
     }
 
     pub fn len(&self) -> usize {
@@ -215,6 +261,41 @@ impl<C: Clock> WorkloadQueue<C> {
 
     pub fn is_empty(&self) -> bool {
         self.lock().entries.is_empty()
+    }
+
+    /// Run admission while the queue is known to be empty. The closure must
+    /// not call this queue; taking the reservation ledger lock is permitted
+    /// and follows the same queue -> ledger order used by `pick_next`.
+    pub fn when_empty<T>(&self, admit: impl FnOnce() -> T) -> Option<T> {
+        let state = self.lock();
+        if state.entries.is_empty() && state.pending.is_empty() { Some(admit()) } else { None }
+    }
+
+    /// Run a queued-only mutation atomically with respect to scheduler picks.
+    /// The closure must not call this queue; it may lock the workload entry,
+    /// following the same queue -> entry order as `pick_next`.
+    pub fn when_queued<T>(&self, workload_id: &WorkloadId, update: impl FnOnce() -> T) -> Option<T> {
+        let state = self.lock();
+        let result = if state.entries.iter().any(|entry| &entry.workload_id == workload_id) {
+            Some(update())
+        } else {
+            None
+        };
+        drop(state);
+        result
+    }
+
+    /// Change priority without exposing an empty queue between remove/insert.
+    /// As with the previous re-insertion path, aging and wait reason reset.
+    pub fn reprioritize(&self, workload_id: &WorkloadId, priority: Priority) -> bool {
+        let mut state = self.lock();
+        let Some(entry) = state.entries.iter_mut().find(|entry| &entry.workload_id == workload_id) else {
+            return false;
+        };
+        entry.priority = priority;
+        entry.queued_at_ms = self.clock.now_ms();
+        entry.wait_reason = None;
+        true
     }
 
     /// Current queue in scheduler order (effective priority → queued_at →
@@ -266,6 +347,22 @@ impl<C: Clock> WorkloadQueue<C> {
     where
         F: FnMut(&QueueCandidate<'_>) -> QueueReason,
     {
+        self.pick_next_inner(&mut decide, false).0
+    }
+
+    /// Keep the selected item's capacity until the launch worker is spawned.
+    /// Dropping the slot commits the pick; committing it restores the entry.
+    pub fn pick_next_with_slot<F>(&self, mut decide: F) -> (PickOutcome, Option<QueueSlot<'_, C>>)
+    where
+        F: FnMut(&QueueCandidate<'_>) -> QueueReason,
+    {
+        self.pick_next_inner(&mut decide, true)
+    }
+
+    fn pick_next_inner<F>(&self, decide: &mut F, hold_slot: bool) -> (PickOutcome, Option<QueueSlot<'_, C>>)
+    where
+        F: FnMut(&QueueCandidate<'_>) -> QueueReason,
+    {
         let now = self.clock.now_ms();
         let mut state = self.lock();
         let mut ranked: Vec<(Priority, u64, usize)> = state
@@ -293,6 +390,7 @@ impl<C: Clock> WorkloadQueue<C> {
 
         let mut skipped: Vec<SkippedEntry> = Vec::new();
         let mut picked: Option<QueueEntry> = None;
+        let mut picked_slot = None;
         // 오래 굶은 머리 항목이 있으면 그 뒤는 평가하지 않고 같은 사유로 기다린다.
         let mut held_by: Option<QueueReason> = None;
         for &(effective, queued_at, index) in &ranked {
@@ -319,6 +417,10 @@ impl<C: Clock> WorkloadQueue<C> {
             match decide(&candidate) {
                 QueueReason::Admit => {
                     let removed = state.entries.remove(index);
+                    if hold_slot {
+                        state.pending.insert(removed.workload_id.clone(), true);
+                        picked_slot = Some(QueueSlot { queue: self, entry: Some(removed.clone()) });
+                    }
                     picked = Some(QueueEntry {
                         workload_id: removed.workload_id,
                         request_id: removed.request_id,
@@ -346,7 +448,7 @@ impl<C: Clock> WorkloadQueue<C> {
                 }
             }
         }
-        PickOutcome { picked, skipped }
+        (PickOutcome { picked, skipped }, picked_slot)
     }
 }
 
@@ -374,6 +476,95 @@ mod tests {
 
     fn ids(snapshot: &[QueueEntry]) -> Vec<WorkloadId> {
         snapshot.iter().map(|e| e.workload_id.clone()).collect()
+    }
+
+    #[test]
+    fn pending_slot_holds_capacity_and_rolls_back_without_publication() {
+        let clock = FakeClock::new();
+        let q = WorkloadQueue::new(QueueConfig { max_entries: 1, ..config() }, clock);
+        let slot = q.reserve_slot(qid(1), rid(1), Priority(1)).unwrap();
+        assert!(q.snapshot().is_empty());
+        assert!(q.when_empty(|| ()).is_none());
+        assert!(matches!(q.enqueue(qid(2), rid(2), Priority(1)), Err(CoreError::QueueFull { .. })));
+        drop(slot);
+        assert!(q.when_empty(|| ()).is_some());
+        let slot = q.reserve_slot(qid(2), rid(2), Priority(1)).unwrap();
+        slot.commit();
+        assert_eq!(ids(&q.snapshot()), vec![qid(2)]);
+        assert!(matches!(q.enqueue(qid(3), rid(3), Priority(1)), Err(CoreError::QueueFull { .. })));
+    }
+
+    #[test]
+    fn cancelling_a_picked_slot_prevents_restoration() {
+        let clock = FakeClock::new();
+        let q = queue(&clock);
+        q.enqueue(qid(1), rid(1), Priority(1)).unwrap();
+        let (outcome, slot) = q.pick_next_with_slot(|_| QueueReason::Admit);
+        assert_eq!(outcome.picked.unwrap().workload_id, qid(1));
+        assert!(q.cancel(&qid(1)));
+        assert!(!slot.unwrap().commit());
+        assert!(q.snapshot().is_empty());
+        assert!(q.when_empty(|| ()).is_some());
+    }
+
+    #[test]
+    fn empty_queue_admission_serializes_enqueue_and_ledger_reservation() {
+        use crate::admission::{AdmissionConfig, AdmissionHost, AdmissionRequest};
+        use crate::reservation::ReservationLedger;
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        use term_contracts::metrics::PressureLevel;
+
+        let q = Arc::new(queue(&FakeClock::new()));
+        let ledger = Arc::new(ReservationLedger::new(AdmissionConfig::from_defaults(
+            &load_spec_defaults().unwrap(), 8,
+        )));
+        let (inside_tx, inside_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (enqueue_started_tx, enqueue_started_rx) = mpsc::channel();
+        let (enqueued_tx, enqueued_rx) = mpsc::channel();
+        let worker_queue = Arc::clone(&q);
+        let worker_ledger = Arc::clone(&ledger);
+        let reserve = std::thread::spawn(move || worker_queue.when_empty(|| {
+            inside_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            worker_ledger.try_admit_and_reserve(
+                &AdmissionHost { total_bytes: 16 << 30, available_bytes: Some(12 << 30),
+                    sample_age_ms: 0, reconciliation_required: false, pressure: PressureLevel::Normal },
+                qid(1), AdmissionRequest { reservation_bytes: 2 << 30, cpu_slots: 1 },
+            )
+        }));
+        inside_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let enqueue_queue = Arc::clone(&q);
+        let enqueue = std::thread::spawn(move || {
+            enqueue_started_tx.send(()).unwrap();
+            let result = enqueue_queue.enqueue(qid(2), rid(2), Priority(1));
+            enqueued_tx.send(result).unwrap();
+        });
+        enqueue_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let blocked = enqueued_rx.recv_timeout(Duration::from_millis(100)).is_err();
+        release_tx.send(()).unwrap();
+        assert!(reserve.join().unwrap().unwrap().is_ok());
+        assert!(enqueued_rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+        enqueue.join().unwrap();
+        assert!(blocked, "enqueue must not complete between empty check and reservation");
+        assert!(ledger.is_active(&qid(1)));
+        assert!(q.when_empty(|| panic!("queued work must block direct admission")).is_none());
+    }
+
+    #[test]
+    fn reprioritize_keeps_queued_work_present_and_restarts_aging() {
+        let clock = FakeClock::new();
+        let q = queue(&clock);
+        q.enqueue(qid(1), rid(1), Priority(2)).unwrap();
+        clock.advance(1234);
+        assert!(q.reprioritize(&qid(1), Priority(0)));
+        let entries = q.snapshot();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].priority, Priority(0));
+        assert_eq!(entries[0].queued_at_ms, 1234);
+        assert!(!q.reprioritize(&qid(2), Priority(1)));
+        assert!(q.when_empty(|| ()).is_none());
     }
 
     #[test]

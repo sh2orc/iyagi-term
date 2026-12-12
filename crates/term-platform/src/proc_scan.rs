@@ -113,7 +113,7 @@ pub fn scan_tree_identities(
 }
 
 /// 트리 멤버의 실행 경로·argv 캐시((pid, 시작 토큰, 이름) → 값). 프로세스마다
-/// 한 번만 읽고, 스냅샷에서 사라진 항목은 버린다. 이름이 키에 드는 이유: exec는
+/// 완전히 읽은 값만 캐시하고, 스냅샷에서 사라진 항목은 버린다. 이름이 키에 드는 이유: exec는
 /// 시작 시각을 바꾸지 않는다 — fork 직후 exec 전에 한 번 읽히면(셸의 argv) 그
 /// 값이 프로세스 수명 내내 남아 에이전트 감지가 영영 놓친다. exec는 이름을
 /// 바꾸므로(`zsh` → `node`) 그때 다시 읽는다.
@@ -133,6 +133,17 @@ fn trees_with_details(
     snapshot: &crate::native_proc::Snapshot,
     root_pids: &[u32],
 ) -> HashMap<u32, Vec<ProcessBrief>> {
+    trees_with_details_using(cache, snapshot, root_pids, |pid| {
+        (crate::native_proc::exe_path(pid), crate::native_proc::argv(pid))
+    })
+}
+
+fn trees_with_details_using(
+    cache: &mut DetailCache,
+    snapshot: &crate::native_proc::Snapshot,
+    root_pids: &[u32],
+    mut read: impl FnMut(u32) -> (Option<String>, Option<Vec<String>>),
+) -> HashMap<u32, Vec<ProcessBrief>> {
     cache.retain(|(pid, token, name), _| {
         snapshot
             .get(*pid)
@@ -146,15 +157,22 @@ fn trees_with_details(
                 .into_iter()
                 .filter_map(|pid| {
                     let entry = snapshot.get(pid)?;
-                    let (exe, cmd) = cache
-                        .entry((pid, entry.start_token.clone(), entry.name.clone()))
-                        .or_insert_with(|| {
-                            (
-                                crate::native_proc::exe_path(pid),
-                                crate::native_proc::argv(pid).unwrap_or_default(),
-                            )
-                        })
-                        .clone();
+                    let key = (pid, entry.start_token.clone(), entry.name.clone());
+                    let (exe, cmd) = match cache.get(&key) {
+                        Some(details) => details.clone(),
+                        None => {
+                            let (exe, argv) = read(pid);
+                            let complete = exe.is_some()
+                                && argv.as_ref().is_some_and(|args| !args.is_empty());
+                            let details = (exe, argv.unwrap_or_default());
+                            // A failed/early read may recover without a PID or
+                            // process-name change; do not cache that miss.
+                            if complete {
+                                cache.insert(key, details.clone());
+                            }
+                            details
+                        }
+                    };
                     Some(ProcessBrief {
                         pid,
                         ppid: entry.ppid,
@@ -340,6 +358,47 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::process::Command;
+
+    #[test]
+    fn transient_process_detail_failure_is_retried_before_caching() {
+        use crate::native_proc::{ProcEntry, Snapshot};
+
+        let pid = 1234;
+        let snapshot = Snapshot::from_entries(vec![ProcEntry {
+            pid,
+            ppid: 1,
+            start_token: "same-process".into(),
+            start_epoch_ms: 0,
+            uid: 0,
+            name: "node".into(),
+        }]);
+        for missing_exe in [false, true] {
+            let mut cache = DetailCache::new();
+            let mut calls = 0;
+            let mut read = |_: u32| {
+                calls += 1;
+                if calls == 1 {
+                    if missing_exe {
+                        (None, Some(vec!["node".into()]))
+                    } else {
+                        (Some("/usr/bin/node".into()), None)
+                    }
+                } else {
+                    (
+                        Some("/usr/bin/node".into()),
+                        Some(vec!["node".into(), "/pkg/codex/cli.js".into()]),
+                    )
+                }
+            };
+            trees_with_details_using(&mut cache, &snapshot, &[pid], &mut read);
+            assert!(cache.is_empty());
+            let recovered = trees_with_details_using(&mut cache, &snapshot, &[pid], &mut read);
+            assert_eq!(recovered[&pid][0].cmd[1], "/pkg/codex/cli.js");
+            let cached = trees_with_details_using(&mut cache, &snapshot, &[pid], &mut read);
+            assert_eq!(cached[&pid][0], recovered[&pid][0]);
+            assert_eq!(calls, 2, "complete details should be reused");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

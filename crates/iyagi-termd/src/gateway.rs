@@ -56,6 +56,7 @@ use term_contracts::ids::{SessionId, WorkloadId};
 use term_secrets::KeyPoolStore;
 
 use crate::connections::{SecretRedactor, CLAUDE_ZAI_BASE_URL};
+use term_contracts::launch::ClaudeProvider;
 
 /// 인증을 게이트웨이 토큰으로 받아들이는 헤더. Claude Code는
 /// `ANTHROPIC_AUTH_TOKEN` 경로에서 `Authorization: Bearer`를 쓰고
@@ -292,6 +293,10 @@ impl Gateway {
         {
             let mut sessions = self.lock_sessions();
             sessions.retain(|_, entry| entry.workload_id != *workload_id);
+            // Make room before publishing the new token. If timestamps tie or
+            // the wall clock moves backwards, evicting afterwards can discard
+            // the route we are about to hand to the caller.
+            evict_stale(&mut sessions);
             sessions.insert(
                 token.clone(),
                 GwSession {
@@ -304,7 +309,6 @@ impl Gateway {
                     last_seen_epoch_ms: now,
                 },
             );
-            evict_stale(&mut sessions);
         }
         Some(GatewayRoute {
             base_url: format!("http://127.0.0.1:{}", self.port()),
@@ -322,6 +326,10 @@ impl Gateway {
         workload_id: &WorkloadId,
         session_id: &SessionId,
     ) -> bool {
+        // 업스트림은 Z.ai 하나뿐이다 — 다른 제공자를 감싸면 Z.ai로 나간다.
+        if !matches!(resolved.provider, ClaudeProvider::ZaiCodingPlan { .. }) {
+            return false;
+        }
         let Some(route) = self.issue_route(workload_id, session_id) else {
             return false;
         };
@@ -613,6 +621,22 @@ impl Gateway {
 // ---------------------------------------------------------------------------
 // 서버
 
+/// Clear this listener's advertised port on normal exit or task cancellation.
+struct ListeningPort {
+    gateway: Arc<Gateway>,
+    port: u16,
+}
+
+impl Drop for ListeningPort {
+    fn drop(&mut self) {
+        // A replacement listener may already have published another port.
+        let _ =
+            self.gateway
+                .port
+                .compare_exchange(self.port, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
 /// 게이트웨이 수신 루프. 바인드에 실패하면 경고만 남기고 돌아간다(게이트웨이
 /// 없는 데몬 = 관측 없는 데몬 — 기능은 죽어도 데몬은 살아 있어야 한다).
 pub async fn serve(gateway: Arc<Gateway>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
@@ -628,6 +652,10 @@ pub async fn serve(gateway: Arc<Gateway>, mut shutdown: tokio::sync::watch::Rece
         .map(|addr| addr.port())
         .unwrap_or_default();
     gateway.set_listening(port);
+    let _listening = ListeningPort {
+        gateway: Arc::clone(&gateway),
+        port,
+    };
     tracing::info!(port, "gateway listening on 127.0.0.1");
     loop {
         tokio::select! {
@@ -1343,9 +1371,9 @@ fn random_token() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// 세션 맵 상한 초과 시 가장 오래 쉰 항목부터 버긴다.
+/// 새 항목을 넣을 자리가 날 때까지 가장 오래 쉰 항목부터 버린다.
 fn evict_stale(sessions: &mut HashMap<String, GwSession>) {
-    while sessions.len() > MAX_TRACKED_SESSIONS {
+    while sessions.len() >= MAX_TRACKED_SESSIONS {
         let Some(oldest) = sessions
             .iter()
             .min_by_key(|(_, entry)| entry.last_seen_epoch_ms)
@@ -1368,6 +1396,39 @@ mod tests {
     use term_contracts::gateway::{PoolKeyStatus, PoolKeyViewState};
 
     const REAL_KEY: &str = "real-zai-key-0123456789abcdef";
+
+    #[tokio::test]
+    async fn listener_exit_clears_the_route_for_new_terminals() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Arc::new(Gateway::new(dir.path().to_path_buf()));
+        gateway.enabled.store(true, Ordering::Release);
+
+        for abort in [false, true] {
+            let (shutdown, receiver) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(serve(Arc::clone(&gateway), receiver));
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while gateway.port() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("listener must start");
+            assert!(gateway.is_routable());
+
+            if abort {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                shutdown.send(true).unwrap();
+                task.await.unwrap();
+            }
+            assert_eq!(gateway.port(), 0);
+            assert!(!gateway.is_routable());
+            assert!(gateway
+                .issue_route(&WorkloadId::generate(), &SessionId::generate())
+                .is_none());
+        }
+    }
 
     fn gateway_with_key(dir: &std::path::Path) -> Gateway {
         term_secrets::LocalSecretStore::new(dir)
@@ -1482,6 +1543,47 @@ mod tests {
         assert!(gateway.issue_route(&workload, &session).is_none());
         gateway.set_listening(8080);
         assert!(gateway.issue_route(&workload, &session).is_some());
+    }
+
+    #[test]
+    fn full_route_registry_keeps_new_token_when_clock_moves_backwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::new(dir.path().to_path_buf());
+        gateway.enabled.store(true, Ordering::Release);
+        gateway.set_listening(47112);
+        {
+            let mut sessions = gateway.lock_sessions();
+            for index in 0..MAX_TRACKED_SESSIONS {
+                let (workload_id, session_id) = ids();
+                sessions.insert(
+                    format!("existing-{index}"),
+                    GwSession {
+                        workload_id,
+                        session_id,
+                        usage: GatewayUsage::default(),
+                        model: None,
+                        key_id: None,
+                        started_epoch_ms: u64::MAX,
+                        last_seen_epoch_ms: u64::MAX,
+                    },
+                );
+            }
+        }
+        let (workload, session) = ids();
+        let route = gateway.issue_route(&workload, &session).expect("new route");
+        {
+            let sessions = gateway.lock_sessions();
+            assert_eq!(sessions.len(), MAX_TRACKED_SESSIONS);
+            assert!(sessions.contains_key(route.token.as_str()));
+        }
+
+        let replacement = gateway
+            .issue_route(&workload, &session)
+            .expect("replacement route");
+        let sessions = gateway.lock_sessions();
+        assert_eq!(sessions.len(), MAX_TRACKED_SESSIONS);
+        assert!(!sessions.contains_key(route.token.as_str()));
+        assert!(sessions.contains_key(replacement.token.as_str()));
     }
 
     #[test]

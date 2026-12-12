@@ -171,6 +171,7 @@ pub(crate) fn transition_workload(
     to: WorkloadState,
     exit_code: Option<i32>,
     reason_code: Option<&str>,
+    expected_from: Option<WorkloadState>,
 ) -> StorageResult<()> {
     let now = now_iso8601();
     let tx = conn.transaction()?;
@@ -192,7 +193,7 @@ pub(crate) fn transition_workload(
             ))
         })?;
 
-    if !from.can_transition(to) {
+    if expected_from.is_some_and(|expected| expected != from) || !from.can_transition(to) {
         return Err(StorageError::InvalidState {
             workload_id: workload_id.to_string(),
             from,
@@ -254,6 +255,21 @@ pub(crate) fn transition_workload(
 
 /// Insert or refresh the process_ownership row for a workload (spec §1: pid +
 /// start_token + boot_id, all three compared before any signal).
+pub(crate) fn set_reserved_descendants(
+    conn: &mut Connection,
+    workload_id: &term_contracts::ids::WorkloadId,
+    identities: &[term_contracts::ids::ProcessIdentity],
+) -> StorageResult<()> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM reserved_shell_descendants WHERE workload_id = ?1", [workload_id.as_str()])?;
+    for identity in identities {
+        tx.execute("INSERT INTO reserved_shell_descendants(workload_id, pid, start_token, boot_id) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![workload_id.as_str(), identity.pid, identity.start_token, identity.boot_id])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn save_group_identity(
     conn: &mut Connection,
     ownership: &ProcessOwnership,

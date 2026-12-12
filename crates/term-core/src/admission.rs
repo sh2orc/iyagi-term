@@ -28,11 +28,6 @@ use term_contracts::snapshot::QueueReason;
 ///
 /// `logical_cpus` lives in the config (not the per-request input) because it
 /// is host state: `C = max(1, logical_cpus / 2)` (spec `03-resources.md` §3).
-/// Sustained staleness threshold after which admission fails open (10× the
-/// 3 s freshness window): a telemetry loop the supervisor cannot bring back
-/// must not freeze every launch behind WAIT_TELEMETRY forever.
-const TELEMETRY_FAIL_OPEN_MS: u64 = 30_000;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdmissionConfig {
     /// Logical cores of the host; drives the CPU slot capacity `C`.
@@ -87,38 +82,28 @@ impl AdmissionConfig {
         //     A missing available value is telemetry staleness, not zero.
         let stale = input.reconciliation_required
             || input.sample_age_ms > self.telemetry_stale_ms
-            || input.available_bytes.is_none();
-        // Sustained staleness fails OPEN instead of blocking forever: the
-        // supervisor restarts a panicked telemetry loop within seconds, but
-        // a wedge it cannot recover from must not freeze every future
-        // launch behind WAIT_TELEMETRY. Host-derived checks (pressure,
-        // memory headroom) are skipped — their inputs are exactly what is
-        // unknown — while policy checks that need no host data still apply.
-        let fail_open = stale
-            && input.sample_age_ms >= TELEMETRY_FAIL_OPEN_MS
-            && !input.reconciliation_required;
-        if stale && !fail_open {
+            || input.available_bytes.is_none()
+            || input.total_bytes == 0
+            || input
+                .available_bytes
+                .is_some_and(|available| available > input.total_bytes);
+        // Do not start work without a current memory budget and headroom,
+        // even when telemetry remains unavailable for an extended period.
+        if stale {
             return QueueReason::WaitTelemetry;
         }
 
-        // An unknown host total (no sample yet under fail-open, or the metric
-        // is unavailable) is an unknown budget, not a zero one: judging it as
-        // 0 bytes would refuse every managed launch as unschedulable. Only the
-        // byte checks that need it are skipped; CPU slots still apply.
-        let budget = (input.total_bytes > 0).then(|| self.managed_budget_bytes(input.total_bytes));
+        let budget = self.managed_budget_bytes(input.total_bytes);
         let slot_capacity = self.cpu_slot_capacity();
         let request = &input.request;
 
         // (3) The request alone exceeds policy: only a config change helps.
-        if budget.is_some_and(|b| request.reservation_bytes > b)
-            || request.cpu_slots > slot_capacity
-        {
+        if request.reservation_bytes > budget || request.cpu_slots > slot_capacity {
             return QueueReason::ResourceUnschedulable;
         }
 
-        // (4) CRITICAL pressure blocks every new managed start — skipped
-        //     under fail-open (the sample behind it is the stale part).
-        if !fail_open && input.pressure == PressureLevel::Critical {
+        // (4) CRITICAL pressure blocks every new managed start.
+        if input.pressure == PressureLevel::Critical {
             return QueueReason::WaitHostPressure;
         }
 
@@ -143,14 +128,9 @@ impl AdmissionConfig {
             .iter()
             .try_fold(0u64, |acc, w| acc.checked_add(w.reservation_bytes))
             .unwrap_or(u64::MAX);
-        let within_budget = match (
-            budget,
-            active_reserved.checked_add(request.reservation_bytes),
-        ) {
-            (None, _) => true, // unknown total: nothing to compare against
-            (Some(budget), Some(sum)) => sum <= budget,
-            (Some(_), None) => false, // overflow: certainly over budget, deny
-        };
+        let within_budget = active_reserved
+            .checked_add(request.reservation_bytes)
+            .is_some_and(|sum| sum <= budget);
         if !within_budget {
             return QueueReason::WaitReservationBudget;
         }
@@ -158,11 +138,6 @@ impl AdmissionConfig {
         // (8) A - S - P >= R_new. Checked subtraction: an underflowed
         //     difference counts as "less than R_new", exactly like the
         //     Python reference where the difference may go negative.
-        // (8) Under fail-open the headroom math is exactly the unknown, so
-        //     it cannot gate; everything else above already ran.
-        if fail_open {
-            return QueueReason::Admit;
-        }
         let reserve = self.host_reserve_bytes(input.total_bytes);
         let pending = pending_reservation(&input.active);
         let headroom = input
@@ -369,6 +344,15 @@ mod tests {
         let mut reconciling = input(T, Some(10 * GIB), 0, vec![]);
         reconciling.reconciliation_required = true;
         assert_eq!(config().decide(&reconciling), QueueReason::WaitTelemetry);
+        // A contradictory sample cannot safely determine memory headroom.
+        assert_eq!(
+            config().decide(&input(T, Some(T + 1), 0, vec![])),
+            QueueReason::WaitTelemetry
+        );
+        assert_eq!(
+            config().decide(&input(T, Some(T), 0, vec![])),
+            QueueReason::Admit
+        );
     }
 
     #[test]
@@ -496,21 +480,50 @@ mod tests {
     }
 
     #[test]
-    fn sustained_telemetry_staleness_fails_open_but_policy_checks_still_apply() {
-        // 31 s stale, no availability: past the fail-open threshold.
-        let wedged = input(T, None, 31_000, Vec::new());
-        assert_eq!(config().decide(&wedged), QueueReason::Admit);
+    fn telemetry_never_admits_when_missing_stale_or_unreconciled() {
+        let cfg = config();
+        for age in [3_001, 29_999, 30_000, 31_000, 120_000, u64::MAX] {
+            for available in [None, Some(10 * GIB)] {
+                let mut sample = input(T, available, age, Vec::new());
+                sample.pressure = PressureLevel::Critical;
+                assert_eq!(
+                    cfg.decide(&sample),
+                    QueueReason::WaitTelemetry,
+                    "age={age}, available={available:?}"
+                );
+            }
+        }
+        assert_eq!(
+            cfg.decide(&input(0, None, 0, Vec::new())),
+            QueueReason::WaitTelemetry
+        );
+        assert_eq!(
+            cfg.decide(&input(0, Some(10 * GIB), 0, Vec::new())),
+            QueueReason::WaitTelemetry
+        );
+        let mut unreconciled = input(T, Some(10 * GIB), 0, Vec::new());
+        unreconciled.reconciliation_required = true;
+        assert_eq!(cfg.decide(&unreconciled), QueueReason::WaitTelemetry);
+        assert_eq!(
+            cfg.decide(&input(T, Some(10 * GIB), 0, Vec::new())),
+            QueueReason::Admit
+        );
+    }
 
-        // Non-host policy checks still gate: concurrency full.
+    #[test]
+    fn sustained_telemetry_staleness_waits_until_sample_recovers() {
+        let wedged = input(T, None, 31_000, Vec::new());
+        assert_eq!(config().decide(&wedged), QueueReason::WaitTelemetry);
+
+        // Unknown telemetry is reported before other admission reasons.
         let full = input(
             T,
             None,
             31_000,
             vec![active(2 * GIB, None, 1), active(2 * GIB, None, 1)],
         );
-        assert_eq!(config().decide(&full), QueueReason::WaitConcurrency);
+        assert_eq!(config().decide(&full), QueueReason::WaitTelemetry);
 
-        // Below the threshold the old fail-closed behavior holds.
         let fresh_stale = input(T, None, 5_000, Vec::new());
         assert_eq!(config().decide(&fresh_stale), QueueReason::WaitTelemetry);
 
@@ -518,25 +531,20 @@ mod tests {
         let mut reconciling = input(T, Some(10 * GIB), 120_000, Vec::new());
         reconciling.reconciliation_required = true;
         assert_eq!(config().decide(&reconciling), QueueReason::WaitTelemetry);
+        let recovered = input(T, Some(10 * GIB), 0, Vec::new());
+        assert_eq!(config().decide(&recovered), QueueReason::Admit);
     }
 
-    /// No host sample ever arrived (total unknown = 0): the budget is
-    /// unknown, not zero. Fail-open must admit instead of declaring every
-    /// request RESOURCE_UNSCHEDULABLE; CPU slots, which need no host sample,
-    /// still gate.
+    /// No host total means the budget cannot be calculated.
     #[test]
-    fn unknown_host_total_is_not_a_zero_budget() {
+    fn unknown_host_total_waits_for_telemetry() {
         let never_sampled = input(0, None, 31_000, Vec::new());
-        assert_eq!(config().decide(&never_sampled), QueueReason::Admit);
+        assert_eq!(config().decide(&never_sampled), QueueReason::WaitTelemetry);
 
         let mut too_many_slots = input(0, None, 31_000, Vec::new());
         too_many_slots.request.cpu_slots = 5;
-        assert_eq!(
-            config().decide(&too_many_slots),
-            QueueReason::ResourceUnschedulable
-        );
+        assert_eq!(config().decide(&too_many_slots), QueueReason::WaitTelemetry);
 
-        // Before the fail-open threshold it is an ordinary telemetry wait.
         let starting_up = input(0, None, 800, Vec::new());
         assert_eq!(config().decide(&starting_up), QueueReason::WaitTelemetry);
     }

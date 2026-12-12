@@ -19,7 +19,9 @@ use crate::state::DaemonState;
 pub fn assess_reconciliation(
     state: &Arc<DaemonState>,
     report: Vec<term_storage::ReconciledWorkload>,
-) {
+) -> Result<(), term_storage::StorageError> {
+    let mut reserved_roots = state.storage.interrupted_reserved_shell_identities()?;
+    reserved_roots.retain(reserved_root_may_be_alive);
     let mut survivors = 0;
     let mut survivor_identities = Vec::new();
     let mut interrupted = Vec::new();
@@ -78,6 +80,7 @@ pub fn assess_reconciliation(
                 .unwrap_or(term_contracts::launch::Priority(1)),
             descriptor: None,
             queue_reason: None,
+            starting_recovery_at: None,
             cancel_requested: record.as_ref().is_some_and(|r| r.cancel_requested),
             root_exited: record.as_ref().is_some_and(|r| r.root_exited),
             exit_code: record.as_ref().and_then(|r| r.exit_code),
@@ -122,11 +125,18 @@ pub fn assess_reconciliation(
     for workload_id in &interrupted {
         state.note_workload_terminal(workload_id);
     }
+    let reserved_count = reserved_roots.len();
+    *state
+        .reconciliation_reserved_roots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = reserved_roots;
     if survivors > 0 {
         *state
             .reconciliation_survivors
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), survivor_identities));
+    }
+    if survivors > 0 || reserved_count > 0 {
         state
             .reconciliation_required
             .store(true, std::sync::atomic::Ordering::Release);
@@ -138,6 +148,7 @@ pub fn assess_reconciliation(
             "crash reconciliation applied (no auto-respawn)"
         );
     }
+    Ok(())
 }
 
 fn should_idle_exit(
@@ -254,6 +265,28 @@ fn prune_survivors(
     survivors.is_empty() || grace_expired
 }
 
+/// An unreadable but still existing PID remains uncertain. Never signal it;
+/// keep admission blocked until identity or process absence is established.
+fn reserved_root_may_be_alive(recorded: &term_contracts::ids::ProcessIdentity) -> bool {
+    if let Some(current) = identity::process_identity(recorded.pid) {
+        return current.same_process(recorded);
+    }
+    #[cfg(unix)]
+    {
+        if identity::boot_id() != recorded.boot_id {
+            return false;
+        }
+        if !identity::boot_id_reliable() {
+            return true;
+        }
+        // A PTY session can outlive its leader. Unknown inventory keeps the
+        // reconciliation gate closed rather than releasing on root exit.
+        return crate::reserved_session::live_session_members(recorded) != Some(0);
+    }
+    #[cfg(not(unix))]
+    true
+}
+
 /// 생존자가 남아 있어도 이만큼 지나면 재조정을 끝낸다. 그 프로세스들의
 /// 메모리는 이미 호스트 가용량에 반영돼 있다 — 관리 예약 장부에만 없을
 /// 뿐이라, 영원히 막을 이유는 없다(유예는 사용자가 정리할 시간).
@@ -285,11 +318,19 @@ pub fn recheck_reconciliation(state: &DaemonState) {
         // 생존자 목록 없이 켜진 플래그(예전 경로) — 더 기다릴 근거가 없다.
         None => (true, 0, false),
     };
-    if !cleared {
+    if cleared {
+        *survivors = None;
+    }
+    drop(survivors);
+    let mut reserved = state
+        .reconciliation_reserved_roots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    reserved.retain(reserved_root_may_be_alive);
+    if !cleared || !reserved.is_empty() {
         return;
     }
-    *survivors = None;
-    drop(survivors);
+    drop(reserved);
     state
         .reconciliation_required
         .store(false, std::sync::atomic::Ordering::Release);
@@ -355,5 +396,56 @@ mod tests {
             "모두 사라지면 놓는다"
         );
         assert!(survivors.is_empty());
+    }
+
+    #[test]
+    fn reserved_shell_root_remains_blocked_after_grace_until_it_exits() {
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = ChildGuard(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let identity = identity::process_identity(child.0.id()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        *state.reconciliation_survivors.lock().unwrap() = Some((
+            Instant::now() - RECONCILIATION_GRACE - Duration::from_secs(1),
+            vec![identity.clone()],
+        ));
+        *state.reconciliation_reserved_roots.lock().unwrap() = vec![identity];
+        state
+            .reconciliation_required
+            .store(true, std::sync::atomic::Ordering::Release);
+        recheck_reconciliation(&state);
+        assert!(state
+            .reconciliation_required
+            .load(std::sync::atomic::Ordering::Acquire));
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        recheck_reconciliation(&state);
+        assert!(!state
+            .reconciliation_required
+            .load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn reused_pid_does_not_keep_a_reserved_shell_blocked() {
+        let mut stale = identity::process_identity(std::process::id()).unwrap();
+        stale.start_token.push_str("-stale");
+        assert!(!reserved_root_may_be_alive(&stale));
     }
 }

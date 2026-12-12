@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 use term_contracts::error::{ErrorCode, RpcError};
 
-use super::connection::{BridgeError, Transport};
+use super::connection::BridgeError;
 use super::state::BridgeState;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,7 +64,9 @@ fn validate(entry: &HostEntry) -> Result<(), RpcError> {
         return Err(invalid("direct_addr must be an IP socket address"));
     };
     if !allowed_direct_addr(&address) {
-        return Err(invalid("direct_addr must be a Tailscale or loopback address"));
+        return Err(invalid(
+            "direct_addr must be a Tailscale or loopback address",
+        ));
     }
     if entry.color.len() != 7
         || !entry.color.starts_with('#')
@@ -147,6 +149,30 @@ fn write_entries(path: &Path, entries: &[HostEntry]) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// Validate everything under local control before a one-use code is redeemed.
+fn prepare_entry(
+    path: &Path,
+    host_id: String,
+    direct_addr: String,
+    name: Option<String>,
+) -> Result<(HostEntry, Vec<HostEntry>, bool), RpcError> {
+    let supplied = name.filter(|value| !value.trim().is_empty());
+    let has_name = supplied.is_some();
+    let entry = HostEntry {
+        color: default_color(&host_id),
+        name: supplied.unwrap_or_else(|| host_id.clone()),
+        host_id,
+        direct_addr,
+    };
+    validate(&entry)?;
+    let mut entries = read_entries(path)?;
+    entries.retain(|current| current.host_id != entry.host_id);
+    if entries.len() >= 64 {
+        return Err(invalid("host limit reached"));
+    }
+    Ok((entry, entries, has_name))
+}
+
 async fn view(state: &BridgeState, host: HostEntry) -> HostView {
     let connection = state.host(Some(&host.host_id)).await.ok();
     let inner = connection.map(|inner| {
@@ -170,6 +196,7 @@ async fn view(state: &BridgeState, host: HostEntry) -> HostView {
 
 #[tauri::command]
 pub async fn hosts_list(state: State<'_, BridgeState>) -> Result<Vec<HostView>, RpcError> {
+    let _guard = state.hosts_file.lock().await;
     let entries = read_entries(&hosts_path(&state)?)?;
     let mut result = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -200,39 +227,40 @@ pub async fn hosts_add(
     pairing_code: String,
     name: Option<String>,
 ) -> Result<HostView, RpcError> {
-    let addr = direct_addr
+    let _guard = state.hosts_file.lock().await;
+    let path = hosts_path(&state)?;
+    let (mut entry, mut entries, has_name) = prepare_entry(&path, host_id, direct_addr, name)?;
+    let addr = entry
+        .direct_addr
         .parse::<std::net::SocketAddr>()
         .map_err(|_| invalid("direct_addr must be an IP socket address"))?;
     if !allowed_direct_addr(&addr) {
-        return Err(invalid("direct_addr must be a Tailscale or loopback address"));
+        return Err(invalid(
+            "direct_addr must be a Tailscale or loopback address",
+        ));
     }
     let transport = state
-        .remote_transport(&host_id, addr)
+        .remote_transport(&entry.host_id, addr)
         .await
         .map_err(unavailable)?;
-    let stream = Transport::connect(transport.as_ref(), "iroh")
-        .await
-        .map_err(unavailable)?;
-    let paired = term_client::pair(stream, &pairing_code, "IYAGI app")
-        .await
-        .map_err(unavailable)?;
-    if paired.host_id != host_id || paired.device_id != transport.device_id().to_string() {
-        return Err(invalid("pairing identity mismatch"));
-    }
-    let entry = HostEntry {
-        color: default_color(&host_id),
-        name: name
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or(paired.host_name),
-        host_id,
-        direct_addr,
-    };
-    validate(&entry)?;
-    let path = hosts_path(&state)?;
-    let mut entries = read_entries(&path)?;
-    entries.retain(|current| current.host_id != entry.host_id);
-    if entries.len() >= 64 {
-        return Err(invalid("host limit reached"));
+    let remote_name = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        term_client::remote::authorize_or_pair(
+            transport.as_ref(),
+            &entry.host_id,
+            &pairing_code,
+            "IYAGI app",
+        ),
+    )
+    .await
+    .map_err(|_| unavailable(BridgeError::daemon_unavailable("host connection timed out")))?
+    .map_err(unavailable)?;
+    if !has_name {
+        if let Some(name) =
+            remote_name.filter(|value| !value.trim().is_empty() && value.chars().count() <= 64)
+        {
+            entry.name = name;
+        }
     }
     entries.push(entry.clone());
     write_entries(&path, &entries)?;
@@ -248,6 +276,7 @@ pub async fn hosts_remove(
     state: State<'_, BridgeState>,
     host_id: String,
 ) -> Result<bool, RpcError> {
+    let _guard = state.hosts_file.lock().await;
     let path = hosts_path(&state)?;
     let mut entries = read_entries(&path)?;
     let before = entries.len();
@@ -266,6 +295,7 @@ pub async fn hosts_rename(
     host_id: String,
     name: String,
 ) -> Result<HostView, RpcError> {
+    let _guard = state.hosts_file.lock().await;
     let path = hosts_path(&state)?;
     let mut entries = read_entries(&path)?;
     let entry = entries
@@ -312,6 +342,60 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn local_preflight_rejects_invalid_names_and_full_registry_before_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        let host = entry();
+        assert!(prepare_entry(
+            &path,
+            host.host_id.clone(),
+            host.direct_addr.clone(),
+            Some("x".repeat(65))
+        )
+        .is_err());
+        let entries: Vec<_> = (0..64).map(|_| entry()).collect();
+        write_entries(&path, &entries).unwrap();
+        assert!(
+            prepare_entry(&path, host.host_id.clone(), host.direct_addr.clone(), None).is_err()
+        );
+        let existing = &entries[0];
+        assert!(prepare_entry(
+            &path,
+            existing.host_id.clone(),
+            existing.direct_addr.clone(),
+            None
+        )
+        .is_ok());
+        assert_eq!(read_entries(&path).unwrap(), entries);
+    }
+
+    #[test]
+    fn local_save_failure_can_be_retried_without_corrupting_other_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        let existing = entry();
+        write_entries(&path, std::slice::from_ref(&existing)).unwrap();
+        let next = entry();
+        let (prepared, mut entries, _) =
+            prepare_entry(&path, next.host_id.clone(), next.direct_addr.clone(), None).unwrap();
+        entries.push(prepared);
+        // Simulate the destination changing after preflight and remote pairing.
+        let backup = dir.path().join("hosts.backup");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_entries(&path, &entries).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        assert_eq!(read_entries(&path).unwrap(), vec![existing.clone()]);
+        let (prepared, mut entries, _) =
+            prepare_entry(&path, next.host_id, next.direct_addr, None).unwrap();
+        entries.push(prepared);
+        write_entries(&path, &entries).unwrap();
+        assert_eq!(read_entries(&path).unwrap().len(), 2);
+        assert!(read_entries(&path).unwrap().contains(&existing));
     }
 
     #[test]

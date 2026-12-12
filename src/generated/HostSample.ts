@@ -27,4 +27,4 @@ physical_used_bytes?: Metric<U64String>, swap_used_bytes: Metric<U64String>, pre
  * CPU saturation level with hysteresis (spec `08-pressure-relief.md`
  * §1); older daemons omit it → NORMAL.
  */
-cpu_pressure: PressureLevel, cpu_cores_used: Metric<number>, logical_cpu_count: number, disks: Array<DiskSample>, interfaces: Array<InterfaceSample>, };
+cpu_pressure: PressureLevel, cpu_cores_used: Metric<number>, logical_cpu_count: number, disk_sample_age_ms?: number, disks: Array<DiskSample>, interfaces: Array<InterfaceSample>, };

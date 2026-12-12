@@ -2,7 +2,7 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
-pub const UNIT_CONTENT: &str = "[Unit]\nDescription=IYAGI terminal daemon\nAfter=network-online.target\n\n[Service]\nExecStart=%h/.local/bin/iyagi-termd\nRestart=on-failure\nDelegate=yes\n\n[Install]\nWantedBy=default.target\n";
+pub const UNIT_CONTENT: &str = "[Unit]\nDescription=IYAGI terminal daemon\nAfter=network-online.target\n\n[Service]\nExecStart=%h/.local/bin/iyagi-termd\nRestart=always\nDelegate=yes\n\n[Install]\nWantedBy=default.target\n";
 
 pub fn install_at(path: &Path) -> std::io::Result<bool> {
     if std::fs::read_to_string(path).is_ok_and(|current| current == UNIT_CONTENT) {
@@ -88,6 +88,9 @@ mod tests {
         assert!(content.contains("ExecStart=%h/.local/bin/iyagi-termd"));
         assert!(content.contains("Delegate=yes"));
         assert!(content.contains("WantedBy=default.target"));
+        // With remote access off an idle daemon ends itself with status 0
+        // (tests/idle_exit.rs); `on-failure` would leave the host down.
+        assert!(content.contains("\nRestart=always\n"));
         assert!(!install_at(&path).expect("second install"));
         assert!(!temp
             .path()

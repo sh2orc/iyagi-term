@@ -129,8 +129,35 @@ fn write_json<T: Serialize + ?Sized>(path: &PathBuf, value: &T) -> io::Result<()
 pub enum RemoteListenerStatus {
     Disabled,
     Open(SocketAddr),
+    Stopped,
     AddressRejected(String),
     BindFailed(String),
+}
+
+struct ListenerStatusState {
+    status: RemoteListenerStatus,
+    generation: u64,
+}
+
+pub(crate) struct RemoteListenerGuard<'a> {
+    service: &'a RemoteService,
+    generation: u64,
+}
+
+impl Drop for RemoteListenerGuard<'_> {
+    fn drop(&mut self) {
+        let mut current = self
+            .service
+            .listener_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if current.generation == self.generation
+            && matches!(current.status, RemoteListenerStatus::Open(_))
+        {
+            current.status = RemoteListenerStatus::Stopped;
+            current.generation = current.generation.wrapping_add(1);
+        }
+    }
 }
 
 struct RemoteInner {
@@ -143,7 +170,7 @@ pub struct RemoteService {
     store: RemoteStore,
     secret_key: SecretKey,
     inner: Mutex<RemoteInner>,
-    listener_status: Mutex<RemoteListenerStatus>,
+    listener_status: Mutex<ListenerStatusState>,
     auth_limiter: RemoteAuthLimiter,
     config_watch: tokio::sync::watch::Sender<RemoteConfig>,
 }
@@ -163,7 +190,10 @@ impl RemoteService {
                 devices,
                 pairing: None,
             }),
-            listener_status: Mutex::new(RemoteListenerStatus::Disabled),
+            listener_status: Mutex::new(ListenerStatusState {
+                status: RemoteListenerStatus::Disabled,
+                generation: 0,
+            }),
             auth_limiter: RemoteAuthLimiter::default(),
             config_watch,
         })
@@ -234,14 +264,40 @@ impl RemoteService {
         self.listener_status
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .status
             .clone()
     }
 
     pub(crate) fn set_listener_status(&self, status: RemoteListenerStatus) {
-        *self
+        let mut current = self
             .listener_status
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = status;
+            .unwrap_or_else(|p| p.into_inner());
+        current.status = status;
+        current.generation = current.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn listener_opened(
+        &self,
+        addr: SocketAddr,
+        expected: &RemoteConfig,
+    ) -> Option<RemoteListenerGuard<'_>> {
+        // Serialize registration with configuration changes. A bind that
+        // completed after disable or reconfiguration must not publish Open.
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !inner.config.enabled || inner.config != *expected {
+            return None;
+        }
+        let mut current = self
+            .listener_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        current.status = RemoteListenerStatus::Open(addr);
+        current.generation = current.generation.wrapping_add(1);
+        Some(RemoteListenerGuard {
+            service: self,
+            generation: current.generation,
+        })
     }
 
     pub fn begin_pairing(&self, now_ms: u64) -> (String, u64) {
@@ -307,11 +363,11 @@ impl RemoteService {
         else {
             return false;
         };
-        let previous_last_seen = inner.devices[index].last_seen_ms;
         inner.devices[index].last_seen_ms = now_ms;
-        if self.store.save_devices(&inner.devices).is_err() {
-            inner.devices[index].last_seen_ms = previous_last_seen;
-            return false;
+        // Only the last-seen time is lost: a full disk must not lock out a
+        // paired device.
+        if let Err(error) = self.store.save_devices(&inner.devices) {
+            tracing::warn!(%error, "could not store a remote device's last-seen time");
         }
         true
     }
@@ -692,6 +748,49 @@ mod tests {
     }
 
     #[test]
+    fn listener_guard_only_clears_its_own_registration() {
+        let (_temp, service) = remote_service();
+        let addr: SocketAddr = "127.0.0.1:47391".parse().unwrap();
+        let config = service.set_enabled(true, Some(addr.to_string())).unwrap();
+        let old = service.listener_opened(addr, &config).unwrap();
+        let replacement = service.listener_opened(addr, &config).unwrap();
+        drop(old);
+        assert_eq!(service.listener_status(), RemoteListenerStatus::Open(addr));
+        drop(replacement);
+        assert_eq!(service.listener_status(), RemoteListenerStatus::Stopped);
+
+        let disabled = service.listener_opened(addr, &config).unwrap();
+        service.set_listener_status(RemoteListenerStatus::Disabled);
+        drop(disabled);
+        assert_eq!(service.listener_status(), RemoteListenerStatus::Disabled);
+    }
+
+    #[test]
+    fn stale_bind_cannot_publish_after_disable_or_reconfigure() {
+        let (_temp, service) = remote_service();
+        let addr: SocketAddr = "127.0.0.1:47391".parse().unwrap();
+        let old = service.set_enabled(true, Some(addr.to_string())).unwrap();
+        service.set_enabled(false, None).unwrap();
+        service.set_listener_status(RemoteListenerStatus::Disabled);
+        assert!(service.listener_opened(addr, &old).is_none());
+        assert_eq!(service.listener_status(), RemoteListenerStatus::Disabled);
+
+        let replacement = service
+            .set_enabled(true, Some("127.0.0.1:47392".to_string()))
+            .unwrap();
+        assert!(service.listener_opened(addr, &old).is_none());
+        let replacement_addr = "127.0.0.1:47392".parse().unwrap();
+        let guard = service
+            .listener_opened(replacement_addr, &replacement)
+            .unwrap();
+        assert_eq!(
+            service.listener_status(),
+            RemoteListenerStatus::Open(replacement_addr)
+        );
+        drop(guard);
+    }
+
+    #[test]
     fn pairing_is_single_use_and_registers_the_transport_endpoint_id() {
         let (temp, service) = remote_service();
         let device_id = SecretKey::generate().public();
@@ -727,6 +826,26 @@ mod tests {
         let reopened = RemoteService::open(&paths).expect("reopen service");
         assert_eq!(reopened.host_id(), service.host_id());
         assert!(reopened.authenticate_at(&device_id, 2_002));
+    }
+
+    #[test]
+    fn a_paired_device_connects_when_its_last_seen_time_cannot_be_saved() {
+        let (temp, service) = remote_service();
+        let device_id = SecretKey::generate().public();
+        let (code, _) = service.begin_pairing(1_000);
+        service
+            .pair_at(&device_id, &code, "phone", 1_001)
+            .expect("pairing write")
+            .expect("paired");
+        // A directory in the file's place makes every save fail.
+        let path = Paths::init(temp.path())
+            .expect("paths")
+            .remote_dir()
+            .join("devices.json");
+        fs::remove_file(&path).expect("remove the device list");
+        fs::create_dir(&path).expect("block the device list");
+        assert!(service.store.save_devices(&service.devices()).is_err());
+        assert!(service.authenticate_at(&device_id, 2_000));
     }
 
     #[test]

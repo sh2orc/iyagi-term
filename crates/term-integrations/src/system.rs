@@ -1029,6 +1029,21 @@ mod tests {
         assert_eq!(version, None);
     }
 
+    /// The app repairs a built-in profile whose program was deleted only on this exact refusal
+    /// (`PROGRAM_MISSING` in src/features/profiles/autoDiscovery.ts) — change both together.
+    #[tokio::test]
+    async fn query_version_refuses_a_deleted_program_with_the_message_the_app_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("opencode");
+        let refusal = query_version(&gone.to_string_lossy(), "--version")
+            .await
+            .unwrap_err()
+            .into_rpc();
+        let wire = serde_json::to_value(&refusal).unwrap();
+        assert_eq!(wire["code"], "INVALID_ARGUMENT");
+        assert_eq!(wire["message"], "program does not exist");
+    }
+
     #[test]
     fn cli_candidate_serializes_camel_case() {
         let candidate = CliCandidate {

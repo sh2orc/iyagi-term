@@ -261,8 +261,13 @@ pub async fn serve(state: Arc<DaemonState>) -> std::io::Result<()> {
     }
 }
 
+/// How often a listener that could not open tries again. After a reboot the
+/// daemon can start before Tailscale has its address.
+const REMOTE_LISTEN_RETRY: Duration = Duration::from_secs(5);
+
 pub async fn serve_remote(state: Arc<DaemonState>) -> std::io::Result<()> {
     let mut configs = state.remote.subscribe_config();
+    let mut shutdown = state.shutdown.subscribe();
     loop {
         let config = configs.borrow_and_update().clone();
         if !config.enabled {
@@ -275,39 +280,41 @@ pub async fn serve_remote(state: Arc<DaemonState>) -> std::io::Result<()> {
             }
             continue;
         }
-        let addr = match crate::remote::resolve_listen_addr(&config.listen) {
-            Ok(addr) => addr,
-            Err(error) => {
-                tracing::warn!(error = %error, "remote listen address rejected");
-                state.remote.set_listener_status(
-                    crate::remote::RemoteListenerStatus::AddressRejected(error.to_string()),
-                );
-                if configs.changed().await.is_err() {
-                    return Ok(());
+        let (endpoint, bound_addr) = match open_remote_endpoint(&state, &config.listen).await {
+            Ok(opened) => opened,
+            Err(status) => {
+                // Report a failure once, not at every retry.
+                if state.remote.listener_status() != status {
+                    tracing::warn!(?status, "remote listener did not open; retrying");
+                    state.remote.set_listener_status(status);
+                }
+                tokio::select! {
+                    changed = configs.changed() => {
+                        if changed.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    _ = tokio::time::sleep(REMOTE_LISTEN_RETRY) => {}
                 }
                 continue;
             }
         };
-        let endpoint =
-            match bind_remote_endpoint(&state, addr).await {
-                Ok(endpoint) => endpoint,
-                Err(error) => {
-                    tracing::warn!(error = %error, "remote iroh endpoint bind failed");
-                    state.remote.set_listener_status(
-                        crate::remote::RemoteListenerStatus::BindFailed(format!("{addr}: {error}")),
-                    );
-                    if configs.changed().await.is_err() {
-                        return Ok(());
-                    }
-                    continue;
-                }
-            };
-        state
-            .remote
-            .set_listener_status(crate::remote::RemoteListenerStatus::Open(addr));
-        tracing::info!(%addr, host_id = %state.remote.host_id(), "ipc listening (iroh quic)");
+        let Some(_listener_guard) = state.remote.listener_opened(bound_addr, &config) else {
+            endpoint.close().await;
+            continue;
+        };
+        tracing::info!(addr = %bound_addr, host_id = %state.remote.host_id(), "ipc listening (iroh quic)");
         loop {
             tokio::select! {
+                // Close devices' connections now, or they notice only at QUIC's
+                // idle timeout (15 s for the app). `wait_for` also sees a shutdown
+                // sent before this task subscribed; the block drops its
+                // non-`Send` guard.
+                _ = async { shutdown.wait_for(|stop| *stop).await.map(drop) } => {
+                    state.close_remote_connections();
+                    endpoint.close().await;
+                    return Ok(());
+                }
                 changed = configs.changed() => {
                     state.close_remote_connections();
                     endpoint.close().await;
@@ -338,6 +345,35 @@ pub async fn serve_remote(state: Arc<DaemonState>) -> std::io::Result<()> {
             }
         }
     }
+}
+
+/// Resolve the listen address and bind it, or say why the listener is not open.
+async fn open_remote_endpoint(
+    state: &DaemonState,
+    listen: &str,
+) -> Result<(iroh::Endpoint, std::net::SocketAddr), crate::remote::RemoteListenerStatus> {
+    use crate::remote::RemoteListenerStatus::{AddressRejected, BindFailed};
+    let addr = crate::remote::resolve_listen_addr(listen)
+        .map_err(|error| AddressRejected(error.to_string()))?;
+    let endpoint = bind_remote_endpoint(state, addr)
+        .await
+        .map_err(|error| BindFailed(format!("{addr}: {error}")))?;
+    let Some(bound_addr) = matching_bound_remote_addr(addr, endpoint.bound_sockets()) else {
+        endpoint.close().await;
+        return Err(BindFailed(format!("{addr}: no matching bound socket")));
+    };
+    Ok((endpoint, bound_addr))
+}
+
+fn matching_bound_remote_addr(
+    requested: std::net::SocketAddr,
+    bound: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> Option<std::net::SocketAddr> {
+    bound.into_iter().find(|address| {
+        address.ip() == requested.ip()
+            && address.port() != 0
+            && (requested.port() == 0 || address.port() == requested.port())
+    })
 }
 
 async fn bind_remote_endpoint(
@@ -504,15 +540,13 @@ where
                     let expected = state.paths.read_token();
                     !expected.is_empty() && constant_time_eq(&hello.token, &expected)
                 }
-                Origin::Remote { device_id } => {
-                    let authenticated = state
-                        .remote
-                        .authenticate_at(device_id, crate::remote::wall_now_ms());
-                    if !authenticated {
-                        state.remote.record_auth_failure(device_id, Instant::now());
-                    }
-                    authenticated
-                }
+                // Not counted as an auth failure: the transport already proved
+                // this key, so an unpaired one guesses no secret here. The app
+                // asks this before every pairing code it sends, and counting it
+                // would block the right code after three typos.
+                Origin::Remote { device_id } => state
+                    .remote
+                    .authenticate_at(device_id, crate::remote::wall_now_ms()),
             };
             if !authenticated {
                 let err = RpcResponse::err(
@@ -747,7 +781,8 @@ where
                             term_contracts::rpc::methods::SESSION_RESIZE => {
                                 pending_resizes.load(Ordering::Acquire) >= max_pending_resizes
                             }
-                            term_contracts::rpc::methods::SESSION_INPUT => {
+                            term_contracts::rpc::methods::SESSION_INPUT
+                            | term_contracts::rpc::methods::SUMMARY_DRAFT_SEND => {
                                 pending_inputs.load(Ordering::Acquire) >= max_pending_inputs
                             }
                             _ => false,
@@ -817,7 +852,8 @@ where
                             // budgets for as long as they run, so the gates
                             // above see live pressure, not total spawn count.
                             match req.method.as_str() {
-                                term_contracts::rpc::methods::SESSION_INPUT => {
+                                term_contracts::rpc::methods::SESSION_INPUT
+                                | term_contracts::rpc::methods::SUMMARY_DRAFT_SEND => {
                                     pending_inputs.fetch_add(1, Ordering::AcqRel);
                                     let counter = Arc::clone(&pending_inputs);
                                     completions.spawn(async move {
@@ -1001,6 +1037,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn aborted_remote_listener_does_not_remain_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), tokio::runtime::Handle::current())
+            .unwrap()
+            .state;
+        state
+            .remote
+            .set_enabled(true, Some("127.0.0.1:0".to_owned()))
+            .unwrap();
+        let task = tokio::spawn(serve_remote(Arc::clone(&state)));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                state.remote.listener_status(),
+                crate::remote::RemoteListenerStatus::Open(_)
+            ) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("remote listener opened");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            state.remote.listener_status(),
+            crate::remote::RemoteListenerStatus::Stopped
+        );
+    }
+
+    /// After a reboot the daemon can start before the listen address is usable.
+    #[tokio::test]
+    async fn remote_listener_opens_once_its_address_becomes_usable() {
+        use crate::remote::RemoteListenerStatus::{BindFailed, Open};
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), tokio::runtime::Handle::current())
+            .unwrap()
+            .state;
+        let holder = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = holder.local_addr().unwrap();
+        state
+            .remote
+            .set_enabled(true, Some(addr.to_string()))
+            .unwrap();
+        let task = tokio::spawn(serve_remote(Arc::clone(&state)));
+        let wait_for = |expected: fn(&crate::remote::RemoteListenerStatus) -> bool| {
+            let state = Arc::clone(&state);
+            tokio::time::timeout(REMOTE_LISTEN_RETRY * 3, async move {
+                while !expected(&state.remote.listener_status()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        wait_for(|status| matches!(status, BindFailed(_)))
+            .await
+            .expect("the taken port is reported");
+        drop(holder);
+        wait_for(|status| matches!(status, Open(_)))
+            .await
+            .expect("the listener opens without a settings change");
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn direct_only_remote_endpoint_binds_loopback() {
         let key = iroh::SecretKey::generate();
         let addr = "127.0.0.1:0".parse().expect("loopback address");
@@ -1010,6 +1108,29 @@ mod tests {
             .await
             .expect("bind with configured crypto provider");
         assert_eq!(endpoint.id(), key.public());
+        let bound = matching_bound_remote_addr(addr, endpoint.bound_sockets())
+            .expect("allocated loopback address");
+        assert_eq!(bound.ip(), addr.ip());
+        assert_ne!(bound.port(), 0);
         endpoint.close().await;
+    }
+
+    #[test]
+    fn remote_bound_address_requires_matching_ip_and_allocated_port() {
+        let ephemeral = "127.0.0.1:0".parse().unwrap();
+        let wrong_ip = "127.0.0.2:47391".parse().unwrap();
+        let not_allocated = "127.0.0.1:0".parse().unwrap();
+        let allocated = "127.0.0.1:47391".parse().unwrap();
+        assert_eq!(
+            matching_bound_remote_addr(ephemeral, [wrong_ip, not_allocated]),
+            None
+        );
+        assert_eq!(
+            matching_bound_remote_addr(ephemeral, [wrong_ip, allocated]),
+            Some(allocated)
+        );
+        let fixed = "127.0.0.1:47392".parse().unwrap();
+        assert_eq!(matching_bound_remote_addr(fixed, [allocated]), None);
+        assert_eq!(matching_bound_remote_addr(fixed, [fixed]), Some(fixed));
     }
 }

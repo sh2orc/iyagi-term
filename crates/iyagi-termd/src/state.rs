@@ -16,7 +16,7 @@ use term_contracts::ids::{
 };
 use term_contracts::intervention::{InterventionNotice, InterventionReport};
 use term_contracts::launch::{ClaudeProvider, LaunchMode, LaunchPolicy, Priority};
-use term_contracts::metrics::{HostSample, PressureLevel, WorkloadUsage};
+use term_contracts::metrics::{HostSample, MetricQuality, PressureLevel, WorkloadUsage};
 use term_contracts::rpc::RpcEventKind;
 use term_contracts::snapshot::{Capabilities, QueueEntry, QueueReason, ReliefPolicy, ReliefState};
 use term_contracts::state::{TerminalConnection, WorkloadState};
@@ -300,6 +300,8 @@ pub struct WorkloadEntry {
     /// taken when the scheduler starts the launch).
     pub descriptor: Option<WorkloadDescriptor>,
     pub queue_reason: Option<QueueReason>,
+    /// Retry a failed durable interruption of an admitted, unstarted job.
+    pub starting_recovery_at: Option<Instant>,
     pub cancel_requested: bool,
     pub root_exited: bool,
     pub exit_code: Option<i32>,
@@ -456,8 +458,13 @@ pub struct DaemonState {
     pub revision: AtomicU64,
     pub clock: MonotonicClock,
 
+    /// Serializes direct admission with publication of a managed queue entry.
+    pub(crate) admission_gate: Mutex<()>,
     pub queue: WorkloadQueue<MonotonicClock>,
     pub ledger: ReservationLedger,
+    /// Optional GPU inventory provider. No platform provider is enabled by
+    /// default; callers must supply verified, stable device identifiers.
+    pub gpu_inventory: Mutex<Option<Arc<dyn GpuInventory>>>,
     pub telemetry: Mutex<TelemetrySampler>,
     pub pressure: Mutex<PressureTracker<MonotonicClock>>,
     /// CPU 포화도 히스테리시스(08 §1) — 메모리 압력과 같은 규칙, 다른 축.
@@ -475,6 +482,8 @@ pub struct DaemonState {
     /// 내내 관리 실행이 WAIT_TELEMETRY에 머물렀다).
     pub reconciliation_survivors:
         Mutex<Option<(Instant, Vec<term_contracts::ids::ProcessIdentity>)>>,
+    /// Reserved shell roots survive ordinary reconciliation grace periods.
+    pub reconciliation_reserved_roots: Mutex<Vec<term_contracts::ids::ProcessIdentity>>,
 
     pub connections: Mutex<HashMap<ConnectionId, Arc<ConnHandle>>>,
     pub workloads: Mutex<HashMap<WorkloadId, Arc<Mutex<WorkloadEntry>>>>,
@@ -546,6 +555,17 @@ pub struct DaemonState {
     pub db_vacuumed: AtomicBool,
     /// Last client/workload activity for the idle-exit policy.
     pub last_activity: Mutex<Instant>,
+}
+
+/// Supplies fresh device identifiers for cooperative GPU admission.
+/// `None` means unavailable; an empty vector means no devices.
+pub trait GpuInventory: Send + Sync {
+    fn devices(&self) -> Option<Vec<String>>;
+
+    /// CUDA-visible device identifier for an admitted device.
+    fn cuda_visible_device(&self, _device_id: &str) -> Option<String> {
+        None
+    }
 }
 
 impl DaemonState {
@@ -1197,15 +1217,21 @@ impl DaemonState {
         let reconciliation = self.reconciliation_required.load(Ordering::Acquire);
         match sample {
             Some(host) => term_core::AdmissionHost {
-                total_bytes: host.total_bytes().unwrap_or(0),
+                total_bytes: if matches!(
+                    host.physical_total_bytes.quality,
+                    MetricQuality::Measured | MetricQuality::Estimated
+                ) {
+                    host.total_bytes().unwrap_or(0)
+                } else {
+                    0
+                },
                 available_bytes: host.available_bytes(),
                 sample_age_ms: now.saturating_sub(at),
                 reconciliation_required: reconciliation,
                 pressure,
             },
-            // 첫 표본 전: 표본의 나이는 데몬이 뜬 뒤 흐른 시간이다. u64::MAX로
-            // 두면 기동 직후의 관리 실행이 곧장 fail-open으로 넘어가 "전체 0
-            // 바이트" 호스트로 판정됐다 — 잠깐 WAIT_TELEMETRY로 기다리면 된다.
+            // 표본이 없으면 총량과 가용량은 모두 미확인이다. 표본이 도착할
+            // 때까지 관리 실행은 WAIT_TELEMETRY에서 기다린다.
             None => term_core::AdmissionHost {
                 total_bytes: 0,
                 available_bytes: None,
@@ -1243,6 +1269,7 @@ fn empty_host_sample() -> HostSample {
         cpu_pressure: PressureLevel::Normal,
         cpu_cores_used: Metric::unavailable("sysinfo", "no sample yet"),
         logical_cpu_count: 0,
+        disk_sample_age_ms: None,
         disks: Vec::new(),
         interfaces: Vec::new(),
     }

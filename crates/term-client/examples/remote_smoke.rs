@@ -45,7 +45,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
     let epoch = attached["epoch"].as_str().expect("attach epoch");
-    let input = format!("echo {MARKER}\n");
+    // The terminal echoes the typed line back as output. Quote part of the
+    // marker so that only the shell's answer can contain it.
+    let input = "echo iyagi-remote-'o'k\n";
     call(
         &remote.control,
         "session.input",
@@ -57,9 +59,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     )
     .await?;
-    wait_for_output(&mut remote.data_events, MARKER, Duration::from_secs(15)).await?;
-    println!("remote smoke ok: {MARKER}");
+    let seen = wait_for_output(&mut remote.data_events, MARKER, Duration::from_secs(15)).await;
 
+    // Close the smoke shell even when the check failed, so the host keeps no stray terminal.
     let _ = call(
         &remote.control,
         "workload.cancel",
@@ -67,6 +69,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await;
     remote.close();
+    seen?;
+    println!("remote smoke ok: {MARKER}");
     Ok(())
 }
 
@@ -90,7 +94,8 @@ async fn wait_for_output(
     let mut output = String::new();
     while tokio::time::Instant::now() < deadline {
         let frame = tokio::time::timeout_at(deadline, events.recv())
-            .await?
+            .await
+            .map_err(|_| format!("no {marker} within {timeout:?}; the terminal sent {output:?}"))?
             .ok_or("remote data connection closed")?;
         let Frame::Event(event) = frame else {
             continue;

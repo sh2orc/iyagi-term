@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -8,11 +8,17 @@ use std::time::{Duration, SystemTime};
 use base64::Engine;
 use term_contracts::error::{ErrorCode, RpcError};
 
-pub const MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
+/// The app's paste limit (`PASTE_IMAGE_MAX_BYTES`): the app checks it before
+/// uploading and says "too large", so a lower limit here would turn a paste
+/// that works on a local pane into a generic failure on a remote one.
+pub const MAX_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_UPLOAD_CHUNK_BYTES: usize = 32 * 1024;
 const MAX_ENCODED_CHUNK_BYTES: usize = 4 * ((MAX_UPLOAD_CHUNK_BYTES + 2) / 3);
 const UPLOAD_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 const FILE_PREFIX: &str = "iyagi-upload-";
+/// Unfinished uploads kept at once. The app sends one image at a time per
+/// paste, so this bounds only abandoned ones (see [`UploadStore::begin`]).
+const MAX_OPEN_UPLOADS: usize = 8;
 
 struct Upload {
     file: fs::File,
@@ -21,12 +27,18 @@ struct Upload {
     expected_size: u64,
     received: u64,
     next_seq: u64,
+    /// So a resent chunk whose answer was lost is recognized, not rejected.
+    last_chunk: Vec<u8>,
     created_at: SystemTime,
 }
 
+/// The app resends a chunk or `end` once after a lost answer or a failed
+/// write (`realClient` retries retryable errors), so both must be repeatable.
 pub struct UploadStore {
     root: PathBuf,
     uploads: Mutex<HashMap<String, Upload>>,
+    /// Finished uploads, so a resent `end` reports the same file.
+    finished: Mutex<HashMap<String, (String, SystemTime)>>,
 }
 
 impl UploadStore {
@@ -34,13 +46,17 @@ impl UploadStore {
         Self {
             root,
             uploads: Mutex::new(HashMap::new()),
+            finished: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn begin(&self, name: &str, size: u64) -> Result<String, RpcError> {
         validate_file_name(name)?;
         if size == 0 || size > MAX_UPLOAD_BYTES {
-            return Err(invalid("upload size must be between 1 byte and 20 MiB"));
+            return Err(invalid(format!(
+                "upload size must be between 1 byte and {} MiB",
+                MAX_UPLOAD_BYTES >> 20
+            )));
         }
         self.prepare_root()?;
         let now = SystemTime::now();
@@ -48,6 +64,10 @@ impl UploadStore {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|_, upload| !is_stale(upload.created_at, now));
+        self.finished
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, (_, finished_at)| !is_stale(*finished_at, now));
         prune_expired(&self.root, now);
 
         let upload_id = uuid::Uuid::new_v4().simple().to_string();
@@ -55,21 +75,38 @@ impl UploadStore {
         let final_path = self.root.join(&file_name);
         let temp_path = self.root.join(format!("{file_name}.part"));
         let file = create_private_new(&temp_path).map_err(io_error)?;
-        self.uploads
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(
-                upload_id.clone(),
-                Upload {
-                    file,
-                    temp_path,
-                    final_path,
-                    expected_size: size,
-                    received: 0,
-                    next_seq: 0,
-                    created_at: now,
-                },
-            );
+        let mut uploads = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
+        // An unfinished upload keeps its file open, its `.part` and its last
+        // chunk until it ends or turns stale a day later. Ones whose sender
+        // went away (a dropped connection, or a resent `begin` whose answer was
+        // lost) must not pile up until the daemon runs out of file handles.
+        while uploads.len() >= MAX_OPEN_UPLOADS {
+            let oldest = uploads
+                .iter()
+                .min_by_key(|(_, upload)| upload.created_at)
+                .map(|(id, _)| id.clone());
+            let Some(Upload {
+                file, temp_path, ..
+            }) = oldest.and_then(|id| uploads.remove(&id))
+            else {
+                break;
+            };
+            drop(file); // Windows cannot remove a file that is still open.
+            let _ = fs::remove_file(temp_path);
+        }
+        uploads.insert(
+            upload_id.clone(),
+            Upload {
+                file,
+                temp_path,
+                final_path,
+                expected_size: size,
+                received: 0,
+                next_seq: 0,
+                last_chunk: Vec::new(),
+                created_at: now,
+            },
+        );
         Ok(upload_id)
     }
 
@@ -82,30 +119,54 @@ impl UploadStore {
                 "upload not found or already completed",
             )
         })?;
+        if upload.next_seq.checked_sub(1) == Some(seq) {
+            return if bytes == upload.last_chunk {
+                Ok(upload.received)
+            } else {
+                Err(RpcError::new(
+                    ErrorCode::RequestConflict,
+                    "upload chunk was already written with different bytes",
+                ))
+            };
+        }
         if seq != upload.next_seq {
             return Err(invalid("upload chunk sequence is out of order"));
         }
         let received = upload.received.saturating_add(bytes.len() as u64);
         if received > upload.expected_size || received > MAX_UPLOAD_BYTES {
-            return Err(invalid(
-                "upload exceeds its declared size or the 20 MiB limit",
-            ));
+            return Err(invalid(format!(
+                "upload exceeds its declared size or the {} MiB limit",
+                MAX_UPLOAD_BYTES >> 20
+            )));
         }
-        upload.file.write_all(&bytes).map_err(io_error)?;
+        // Write at the accepted length: a failed write (a full disk) may have
+        // left part of this chunk behind, and the resent chunk must replace it.
+        upload
+            .file
+            .seek(SeekFrom::Start(upload.received))
+            .and_then(|_| upload.file.write_all(&bytes))
+            .map_err(io_error)?;
         upload.received = received;
         upload.next_seq = upload.next_seq.saturating_add(1);
+        upload.last_chunk = bytes;
         Ok(received)
     }
 
     pub fn end(&self, upload_id: &str) -> Result<String, RpcError> {
         let mut uploads = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
         let (temp_path, final_path) = {
-            let upload = uploads.get_mut(upload_id).ok_or_else(|| {
-                RpcError::new(
-                    ErrorCode::InvalidState,
-                    "upload not found or already completed",
-                )
-            })?;
+            let Some(upload) = uploads.get_mut(upload_id) else {
+                let finished = self.finished.lock().unwrap_or_else(|p| p.into_inner());
+                return finished
+                    .get(upload_id)
+                    .map(|(path, _)| path.clone())
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            ErrorCode::InvalidState,
+                            "upload not found or already completed",
+                        )
+                    });
+            };
             if upload.received != upload.expected_size {
                 return Err(RpcError::new(
                     ErrorCode::InvalidState,
@@ -117,7 +178,12 @@ impl UploadStore {
         };
         fs::rename(&temp_path, &final_path).map_err(io_error)?;
         uploads.remove(upload_id);
-        Ok(final_path.to_string_lossy().into_owned())
+        let path = final_path.to_string_lossy().into_owned();
+        self.finished
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(upload_id.to_owned(), (path.clone(), SystemTime::now()));
+        Ok(path)
     }
 
     fn prepare_root(&self) -> Result<(), RpcError> {
@@ -236,7 +302,7 @@ mod tests {
         let mut expected = first;
         expected.extend(second);
         assert_eq!(fs::read(&path).expect("uploaded bytes"), expected);
-        assert!(store.end(&upload_id).is_err());
+        assert_eq!(store.end(&upload_id), Ok(path.clone()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -287,6 +353,79 @@ mod tests {
     }
 
     #[test]
+    fn a_resent_chunk_replaces_what_a_failed_write_left_behind() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = UploadStore::new(temp.path().join("uploads"));
+        let first = vec![1u8; MAX_UPLOAD_CHUNK_BYTES];
+        let second = vec![2u8; 20_000];
+        let upload_id = store
+            .begin("shot.png", (first.len() + second.len()) as u64)
+            .expect("begin");
+        store
+            .chunk(&upload_id, 0, &STANDARD.encode(&first))
+            .expect("first");
+        // A write that fails part-way (a full disk) leaves bytes past the
+        // accepted length; the app then resends the same chunk.
+        let mut uploads = store.uploads.lock().unwrap();
+        let file = &mut uploads.get_mut(&upload_id).unwrap().file;
+        file.write_all(&second[..5_000]).expect("partial write");
+        drop(uploads);
+        store
+            .chunk(&upload_id, 1, &STANDARD.encode(&second))
+            .expect("resent chunk");
+        let bytes = fs::read(store.end(&upload_id).expect("finish")).expect("uploaded bytes");
+        assert_eq!(bytes.len(), first.len() + second.len());
+        assert!(bytes[..first.len()] == first[..] && bytes[first.len()..] == second[..]);
+    }
+
+    #[test]
+    fn resending_a_step_whose_answer_was_lost_repeats_the_answer() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = UploadStore::new(temp.path().join("uploads"));
+        let upload_id = store.begin("shot.png", 4).expect("begin");
+        assert_eq!(store.chunk(&upload_id, 0, &STANDARD.encode([1, 2])), Ok(2));
+        assert_eq!(store.chunk(&upload_id, 0, &STANDARD.encode([1, 2])), Ok(2));
+        assert_eq!(
+            store
+                .chunk(&upload_id, 0, &STANDARD.encode([9, 9]))
+                .map_err(|error| error.code),
+            Err(ErrorCode::RequestConflict)
+        );
+        assert_eq!(store.chunk(&upload_id, 1, &STANDARD.encode([3, 4])), Ok(4));
+        assert!(
+            store
+                .chunk(&upload_id, 0, &STANDARD.encode([1, 2]))
+                .is_err(),
+            "only the last chunk can be resent"
+        );
+        let path = store.end(&upload_id).expect("finish");
+        assert_eq!(store.end(&upload_id), Ok(path.clone()));
+        assert_eq!(fs::read(&path).expect("uploaded bytes"), [1, 2, 3, 4]);
+        assert!(store.end("missing").is_err());
+    }
+
+    #[test]
+    fn an_image_at_the_apps_paste_limit_can_be_uploaded() {
+        let app_source = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../src/features/terminal/clipboardImage.ts"),
+        )
+        .expect("the app's paste limit");
+        let app_limit: u64 = app_source
+            .split("export const PASTE_IMAGE_MAX_BYTES = ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .expect("PASTE_IMAGE_MAX_BYTES")
+            .split('*')
+            .map(|factor| factor.trim().parse::<u64>().expect("integer factor"))
+            .product();
+        assert_eq!(MAX_UPLOAD_BYTES, app_limit);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = UploadStore::new(temp.path().join("uploads"));
+        assert!(store.begin("shot.png", app_limit).is_ok());
+    }
+
+    #[test]
     fn maximum_chunk_fits_one_rpc_frame() {
         let value = json!({
             "v": 1,
@@ -300,6 +439,44 @@ mod tests {
         });
         let frame = term_contracts::rpc::encode_frame(&value).expect("frame");
         assert!(frame.len() <= term_contracts::rpc::MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn abandoned_uploads_give_way_instead_of_holding_files_for_a_day() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("uploads");
+        let store = UploadStore::new(root.clone());
+        let oldest = store.begin("a.png", 8).expect("begin");
+        store
+            .chunk(&oldest, 0, &STANDARD.encode([1u8; 4]))
+            .expect("chunk");
+        // Begins whose answers were lost, or whose senders went away.
+        let mut newest = String::new();
+        for _ in 0..4 * MAX_OPEN_UPLOADS {
+            newest = store.begin("b.png", 8).expect("begin");
+        }
+        assert_eq!(store.uploads.lock().unwrap().len(), MAX_OPEN_UPLOADS);
+        let parts = fs::read_dir(&root)
+            .expect("upload dir")
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            })
+            .count();
+        assert_eq!(parts, MAX_OPEN_UPLOADS, "given-way uploads leave no .part");
+        // The oldest gave way: its sender learns so on its next chunk.
+        assert_eq!(
+            store
+                .chunk(&oldest, 1, &STANDARD.encode([1u8; 4]))
+                .map_err(|error| error.code),
+            Err(ErrorCode::InvalidState)
+        );
+        store
+            .chunk(&newest, 0, &STANDARD.encode([2u8; 8]))
+            .expect("chunk");
+        let path = store.end(&newest).expect("end");
+        assert_eq!(fs::read(path).expect("uploaded bytes"), vec![2u8; 8]);
     }
 
     #[test]

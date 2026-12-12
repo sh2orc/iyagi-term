@@ -43,6 +43,44 @@ pub enum Outcome {
     Close(Option<serde_json::Value>),
 }
 
+// Closed object fields mirror LaunchRequest, LaunchPolicy, ExecutorChoice and
+// ClaudeProvider. env_overrides is an open string map; argv is a string array.
+// Values and shapes are validated by LaunchRequest deserialization below.
+fn launch_has_unknown_fields(params: &serde_json::Value) -> bool {
+    fn unknown(value: &serde_json::Value, allowed: &[&str]) -> bool {
+        value.as_object().is_some_and(|fields| {
+            fields.keys().any(|key| !allowed.contains(&key.as_str()))
+        })
+    }
+    const REQUEST_FIELDS: &[&str] = &[
+        "request_id", "profile_id", "cwd", "program", "argv", "env_overrides", "mode",
+        "executor", "cols", "rows", "priority", "policy", "claude_provider",
+        "required_architecture", "atomic_placement", "required_disk_bytes", "require_gpu",
+        "expected_connection_id",
+    ];
+    const POLICY_FIELDS: &[&str] = &[
+        "reservation_bytes", "cpu_slots", "enforcement", "memory_max_bytes", "cpu_max_cores",
+        "pids_max",
+    ];
+    if unknown(params, REQUEST_FIELDS) {
+        return true;
+    }
+    if params.get("policy").is_some_and(|value| unknown(value, POLICY_FIELDS)) {
+        return true;
+    }
+    if let Some(executor) = params.get("executor") {
+        let allowed = if executor.get("kind").and_then(|kind| kind.as_str()) == Some("remote") {
+            &["kind", "host_id"][..]
+        } else {
+            &["kind"][..]
+        };
+        if unknown(executor, allowed) {
+            return true;
+        }
+    }
+    params.get("claude_provider").is_some_and(|provider| unknown(provider, &["kind", "main_model"]))
+}
+
 /// Route one RPC request. `linked_control` is set for data connections;
 /// `violations` tracks this connection's data-role violations.
 pub async fn route(
@@ -85,10 +123,84 @@ pub async fn route(
             "hello is only valid as the first message",
         )),
         methods::SYSTEM_SNAPSHOT => system_snapshot(&state).map(Some),
-        methods::WORKLOAD_LAUNCH => {
+        methods::WORKLOAD_LAUNCH
+        | methods::WORKLOAD_LAUNCH_RESERVED_SHELL
+        | methods::WORKLOAD_LAUNCH_RESERVED_SHELL_ARCH
+        | methods::WORKLOAD_LAUNCH_RESERVED_SHELL_GPU
+        | methods::WORKLOAD_LAUNCH_RESERVED_SHELL_RESOURCES => {
             let state = Arc::clone(&state);
             let params = request.params.clone();
+            let resources = request.method == methods::WORKLOAD_LAUNCH_RESERVED_SHELL_RESOURCES;
+            let gpu = request.method == methods::WORKLOAD_LAUNCH_RESERVED_SHELL_GPU || (resources && params.get("require_gpu") == Some(&json!(true)));
+            let guarded_arch = request.method == methods::WORKLOAD_LAUNCH_RESERVED_SHELL_ARCH
+                || ((gpu || resources) && params.get("required_architecture").is_some());
+            let reserved_shell = request.method != methods::WORKLOAD_LAUNCH;
+            let conn = conn.clone();
             run_blocking(move || {
+                // An automatic placement names the control connection it was
+                // decided on. Checking it in the request that executes closes
+                // the reconnect race a client-side check leaves open.
+                match params.get("expected_connection_id") {
+                    None => {}
+                    Some(_) if !reserved_shell => {
+                        return Err(RpcError::new(ErrorCode::InvalidArgument, "expected_connection_id requires a reserved shell launch"));
+                    }
+                    Some(serde_json::Value::String(expected)) if expected == conn.as_str() => {}
+                    Some(serde_json::Value::String(_)) => {
+                        return Err(RpcError::new(ErrorCode::InvalidState, "the connection changed since placement")
+                            .with_details(json!({ "reason_code": "connection_changed" })));
+                    }
+                    Some(_) => {
+                        return Err(RpcError::new(ErrorCode::InvalidArgument, "expected_connection_id must be a string"));
+                    }
+                }
+                // Unknown resource requirements cannot be silently ignored.
+                if launch_has_unknown_fields(&params) {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidArgument,
+                        "launch request contains unsupported fields",
+                    ));
+                }
+                let disk_bytes = if resources {
+                    if params.get("require_gpu").is_some_and(|value| !value.is_boolean()) {
+                        return Err(RpcError::new(ErrorCode::InvalidArgument, "require_gpu must be a boolean"));
+                    }
+                    Some(params.get("required_disk_bytes").and_then(|value| value.as_str())
+                        .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|value| value.parse::<u64>().ok()).filter(|value| *value > 0)
+                        .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "required_disk_bytes must be a positive decimal string"))?)
+                } else {
+                    if params.get("required_disk_bytes").is_some() || params.get("require_gpu").is_some() {
+                        return Err(RpcError::new(ErrorCode::InvalidArgument, "use workload.launch_reserved_shell_resources_v1 for disk requirements"));
+                    }
+                    None
+                };
+                if params.get("atomic_placement").is_some() {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidArgument,
+                        "use workload.launch_reserved_shell for atomic shell placement",
+                    ));
+                }
+                if guarded_arch {
+                    let architecture = params.get("required_architecture").and_then(|v| v.as_str());
+                    if !matches!(architecture, Some("aarch64" | "x86_64")) {
+                        return Err(RpcError::new(
+                            ErrorCode::InvalidArgument,
+                            "required_architecture must be aarch64 or x86_64",
+                        ));
+                    }
+                    if architecture != Some(std::env::consts::ARCH) {
+                        return Err(RpcError::new(
+                            ErrorCode::CapabilityUnavailable,
+                            "daemon architecture does not match the required architecture",
+                        ));
+                    }
+                } else if params.get("required_architecture").is_some() {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidArgument,
+                        "use workload.launch_reserved_shell_arch for architecture requirements",
+                    ));
+                }
                 let req: LaunchRequest = serde_json::from_value(params)
                     .map_err(|e| RpcError::new(ErrorCode::InvalidArgument, e.to_string()))?;
                 // R2 remote execution is not implemented. Running a remote
@@ -102,9 +214,42 @@ pub async fn route(
                         "remote executor is not supported; executor must be local",
                     ));
                 }
-                orchestrator::launch(state, req).map(|o| Some(launch_result(o)))
+                let outcome = if let Some(bytes) = disk_bytes {
+                    orchestrator::launch_reserved_shell_resources(Arc::clone(&state), req, guarded_arch, gpu, bytes)
+                } else if gpu {
+                    orchestrator::launch_reserved_shell_gpu(Arc::clone(&state), req, guarded_arch)
+                } else if guarded_arch {
+                    orchestrator::launch_reserved_shell_arch(Arc::clone(&state), req)
+                } else if reserved_shell {
+                    orchestrator::launch_reserved_shell(Arc::clone(&state), req)
+                } else {
+                    orchestrator::launch(Arc::clone(&state), req)
+                };
+                outcome.map(|o| {
+                    let device = gpu
+                        .then(|| state.ledger.gpu_device_for(&o.workload_id))
+                        .flatten();
+                    let disk = resources.then(|| state.ledger.disk_for(&o.workload_id)).flatten();
+                    let mut result = launch_result(o);
+                    if gpu {
+                        result["gpu_device_id"] = json!(device);
+                    }
+                    if resources {
+                        result["disk_reservation"] = json!(disk.map(|d| json!({"mount": d.mount, "bytes": d.bytes.to_string()})));
+                    }
+                    Some(result)
+                })
             })
             .await
+        }
+        methods::WORKLOAD_CANCEL_QUEUED => {
+            let state = Arc::clone(&state);
+            let params = request.params.clone();
+            run_blocking(move || {
+                let workload_id: WorkloadId = parse_id(&params, "workload_id")?;
+                let state = orchestrator::cancel_queued_workload(state, &workload_id)?;
+                Ok(Some(json!({ "state": state })))
+            }).await
         }
         methods::WORKLOAD_CANCEL => {
             let state = Arc::clone(&state);
@@ -370,7 +515,10 @@ pub async fn route(
         methods::REMOTE_PAIR_BEGIN => remote_pair_begin(&state, &request.params).map(Some),
         methods::REMOTE_DEVICES => Ok(Some(json!({ "devices": state.remote.devices() }))),
         methods::REMOTE_REVOKE => remote_revoke(&state, &request.params).map(Some),
-        methods::HOST_INFO => Ok(Some(host_info(&state))),
+        methods::HOST_INFO => {
+            let state = Arc::clone(&state);
+            run_blocking(move || Ok(Some(host_info(&state)))).await
+        }
         methods::HOST_LIST_CLIS => {
             run_blocking(|| encode(&term_integrations::system::scan_clis()).map(Some)).await
         }
@@ -1546,9 +1694,9 @@ fn workload_reprioritize(
     let entry = state
         .workload_entry(&workload_id)
         .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "workload not found"))?;
-    let (current_state, request_id) = {
+    let current_state = {
         let guard = entry.lock().unwrap_or_else(|p| p.into_inner());
-        (guard.state, guard.request_id.clone())
+        guard.state
     };
     // 실행 중 작업에는 적용하지 않음 (spec §4).
     if current_state != WorkloadState::Queued {
@@ -1557,17 +1705,13 @@ fn workload_reprioritize(
             "only QUEUED workloads can be reprioritized",
         ));
     }
+    // Keep the item queued throughout the change; aging restarts as before.
+    if !state.queue.reprioritize(&workload_id, priority) {
+        return Err(RpcError::new(ErrorCode::InvalidState, "workload is no longer queued"));
+    }
     {
         let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
         guard.priority = priority;
-    }
-    // Queue re-insert under the new priority (the queue API has no mutate;
-    // documented deviation: aging restarts).
-    state.queue.cancel(&workload_id);
-    if let Some(request_id) = request_id {
-        let _ = state
-            .queue
-            .enqueue(workload_id.clone(), request_id, priority);
     }
     state.broadcast_queue_changed();
     let queue = state.queue.snapshot();
@@ -1637,16 +1781,31 @@ fn workload_update_policy(
     // 않고 맞춰 받는다. 원래 요청은 남겨 두어 스케줄러가 호스트 사정에 따라 다시
     // 맞춘다(`orchestrator::fit_policy_to_host`). 응답은 유효 정책이다.
     let effective = orchestrator::fit_policy_to_host(state, &state.admission_host(), &policy);
-    {
-        let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
-        guard.requested_policy = policy;
-        guard.policy = effective.clone();
-        if let Some(descriptor) = guard.descriptor.as_mut() {
-            descriptor.policy = effective.clone();
-        }
-    }
+    apply_queued_policy(state, &workload_id, &entry, policy, effective.clone())?;
     state.workload_state_changed(&workload_id);
     Ok(json!({ "workload_id": workload_id, "policy": effective }))
+}
+
+pub(crate) fn apply_queued_policy(
+    state: &Arc<DaemonState>,
+    workload_id: &WorkloadId,
+    entry: &Arc<std::sync::Mutex<crate::state::WorkloadEntry>>,
+    requested: LaunchPolicy,
+    effective: LaunchPolicy,
+) -> Result<(), RpcError> {
+    let invalid = || RpcError::new(ErrorCode::InvalidState, "policy changes are QUEUED-only");
+    state.queue.when_queued(workload_id, || {
+        let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.state != WorkloadState::Queued || guard.cancel_requested {
+            return Err(invalid());
+        }
+        guard.requested_policy = requested;
+        guard.policy = effective.clone();
+        if let Some(descriptor) = guard.descriptor.as_mut() {
+            descriptor.policy = effective;
+        }
+        Ok(())
+    }).unwrap_or_else(|| Err(invalid()))
 }
 
 fn workload_processes(
@@ -2811,14 +2970,53 @@ fn session_relief(
 
 fn host_info(state: &Arc<DaemonState>) -> serde_json::Value {
     let config = state.remote.config();
-    json!({
+    let mut info = json!({
         "host_name": config.host_name,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "home_dir": term_integrations::shell_profiles::home_dir()
             .map(|path| path.to_string_lossy().into_owned()),
         "daemon_build": crate::ipc::build_version(),
-    })
+        "journal_disk_mount": crate::retention::journal_disk_mount(state),
+    });
+    // Reservations can outlive a shell's root and terminal workload state.
+    let active = state.ledger.active_workloads();
+    let totals = active.iter().try_fold(
+        (0u64, 0u64),
+        |(bytes, slots), workload| {
+            Some((
+                bytes.checked_add(workload.reservation_bytes)?,
+                slots.checked_add(u64::from(workload.cpu_slots))?,
+            ))
+        },
+    );
+    if let Some((bytes, slots)) = totals {
+        info["reservation_placement_v1"] = json!({
+            "reservation_bytes": bytes.to_string(),
+            "cpu_slots": slots,
+            // Admission refuses a reservation while `active >= concurrency`.
+            "active": active.len(),
+            "concurrency": state.config.managed_concurrency(),
+            // Counted from the CPUs this daemon may use (affinity, cgroup
+            // quota), which the sample's `logical_cpu_count` does not see.
+            "cpu_slot_capacity": state.ledger.config().cpu_slot_capacity(),
+        });
+    }
+    let provider = state.gpu_inventory.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if let Some(provider) = provider {
+        let mut bindings = std::collections::HashMap::new();
+        if let Ok(capacity) = state.ledger.gpu_availability(|| {
+            crate::orchestrator::bound_gpu_inventory(provider.as_ref(), &mut bindings)
+        }) {
+            info["gpu_placement_v1"] = json!({"total": capacity.total, "available": capacity.available});
+        }
+    }
+    if let Some((mount, available)) = state.ledger.disk_availability_with(|| {
+        crate::retention::placement_journal_disk_observation(state)
+    }) {
+        info["journal_disk_placement_v1"] = json!({"mount": mount, "available_bytes": available.to_string()});
+    }
+    info
 }
 
 fn required_host_str<'a>(params: &'a serde_json::Value, field: &str) -> Result<&'a str, RpcError> {
@@ -2898,6 +3096,9 @@ fn remote_status(state: &Arc<DaemonState>) -> Result<serde_json::Value, RpcError
         crate::remote::RemoteListenerStatus::Disabled => json!({ "state": "disabled" }),
         crate::remote::RemoteListenerStatus::Open(address) => {
             json!({ "state": "open", "address": address.to_string() })
+        }
+        crate::remote::RemoteListenerStatus::Stopped => {
+            json!({ "state": "stopped", "reason": "remote listener stopped" })
         }
         crate::remote::RemoteListenerStatus::AddressRejected(reason) => {
             json!({ "state": "address_rejected", "reason": reason })
@@ -3323,6 +3524,210 @@ mod tests {
     use super::*;
 
     #[test]
+    fn host_gpu_capacity_and_reservation_require_valid_unique_bindings() {
+        use term_contracts::metrics::PressureLevel;
+        use term_core::admission::{AdmissionHost, AdmissionRequest};
+        use term_core::reservation::GpuReservationError;
+
+        struct MockGpu {
+            devices: Vec<String>,
+            binding: Option<&'static str>,
+        }
+        impl crate::state::GpuInventory for MockGpu {
+            fn devices(&self) -> Option<Vec<String>> {
+                Some(self.devices.clone())
+            }
+            fn cuda_visible_device(&self, _: &str) -> Option<String> {
+                self.binding.map(str::to_owned)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let host = AdmissionHost {
+            total_bytes: 16 << 30,
+            available_bytes: Some(12 << 30),
+            sample_age_ms: 0,
+            reconciliation_required: false,
+            pressure: PressureLevel::Normal,
+        };
+        let request = AdmissionRequest {
+            reservation_bytes: 1 << 20,
+            cpu_slots: 1,
+        };
+        for (devices, binding) in [
+            (vec!["gpu-0".into()], None),
+            (vec!["gpu-0".into()], Some("")),
+            (vec!["gpu-0".into()], Some("0\0")),
+            (vec!["gpu-0".into()], Some("0,1")),
+            (vec!["gpu-0".into()], Some("-1")),
+            (vec!["gpu-0".into()], Some("0 1")),
+            (vec!["gpu-0".into(), "gpu-1".into()], Some("0")),
+        ] {
+            let provider = Arc::new(MockGpu { devices, binding });
+            *state.gpu_inventory.lock().unwrap() = Some(provider.clone());
+            assert!(host_info(&state).get("gpu_placement_v1").is_none());
+            let result = state.ledger.try_admit_and_reserve_gpu(
+                &host,
+                WorkloadId::generate(),
+                request,
+                || {
+                    crate::orchestrator::bound_gpu_inventory(
+                        provider.as_ref(),
+                        &mut std::collections::HashMap::new(),
+                    )
+                },
+            );
+            assert_eq!(result, Err(GpuReservationError::InventoryUnavailable));
+            assert_eq!(state.ledger.active_count(), 0);
+        }
+        let empty = Arc::new(MockGpu {
+            devices: vec![],
+            binding: None,
+        });
+        *state.gpu_inventory.lock().unwrap() = Some(empty.clone());
+        assert_eq!(
+            host_info(&state)["gpu_placement_v1"],
+            json!({"total": 0, "available": 0})
+        );
+        let result =
+            state
+                .ledger
+                .try_admit_and_reserve_gpu(&host, WorkloadId::generate(), request, || {
+                    crate::orchestrator::bound_gpu_inventory(
+                        empty.as_ref(),
+                        &mut std::collections::HashMap::new(),
+                    )
+                });
+        assert_eq!(result, Err(GpuReservationError::InsufficientDevices));
+        let provider = Arc::new(MockGpu {
+            devices: vec!["gpu-0".into()],
+            binding: Some("0"),
+        });
+        *state.gpu_inventory.lock().unwrap() = Some(provider.clone());
+        assert_eq!(
+            host_info(&state)["gpu_placement_v1"],
+            json!({"total": 1, "available": 1})
+        );
+        let id = WorkloadId::generate();
+        state
+            .ledger
+            .try_admit_and_reserve_gpu(&host, id.clone(), request, || {
+                crate::orchestrator::bound_gpu_inventory(
+                    provider.as_ref(),
+                    &mut std::collections::HashMap::new(),
+                )
+            })
+            .unwrap();
+        assert_eq!(host_info(&state)["gpu_placement_v1"]["available"], 0);
+        assert!(state.ledger.release(&id));
+        assert_eq!(host_info(&state)["gpu_placement_v1"]["available"], 1);
+    }
+
+    #[test]
+    fn host_info_reports_reservations_even_without_a_live_workload() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        *state.gpu_inventory.lock().unwrap() = None;
+        let id = WorkloadId::generate();
+        state.ledger.reserve(id.clone(), 7 << 30, 3).unwrap();
+        // Half of the daemon's own CPU count, as admission enforces it.
+        let capacity = (state.logical_cpus / 2).max(1);
+        assert_eq!(
+            host_info(&state)["reservation_placement_v1"],
+            json!({
+                "reservation_bytes": (7u64 << 30).to_string(), "cpu_slots": 3,
+                "active": 1, "concurrency": state.config.managed_concurrency(),
+                "cpu_slot_capacity": capacity,
+            })
+        );
+        assert!(state.ledger.release(&id));
+        assert_eq!(
+            host_info(&state)["reservation_placement_v1"],
+            json!({
+                "reservation_bytes": "0", "cpu_slots": 0,
+                "active": 0, "concurrency": state.config.managed_concurrency(),
+                "cpu_slot_capacity": capacity,
+            })
+        );
+    }
+
+    #[test]
+    fn host_info_disk_capacity_tracks_reserved_and_released_bytes() {
+        use term_contracts::ids::U64String;
+        use term_contracts::metrics::{DiskSample, Metric, PressureLevel};
+        use term_core::admission::{AdmissionHost, AdmissionRequest};
+        use term_core::reservation::DiskObservation;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        *state.gpu_inventory.lock().unwrap() = None;
+        let mount = state.paths.journals_dir().to_string_lossy().into_owned();
+        let mut sample = state.host.lock().unwrap().0.clone().unwrap();
+        sample.disk_sample_age_ms = Some(0);
+        sample.disks = vec![DiskSample {
+            mount: mount.clone(),
+            capacity_bytes: Metric::measured("test", U64String::new(20 << 30).unwrap()),
+            free_bytes: Metric::measured("test", U64String::new(10 << 30).unwrap()),
+        }];
+        *state.host.lock().unwrap() = (Some(sample), state.now_ms());
+        let host = AdmissionHost {
+            total_bytes: 16 << 30,
+            available_bytes: Some(12 << 30),
+            sample_age_ms: 0,
+            reconciliation_required: false,
+            pressure: PressureLevel::Normal,
+        };
+        let id = WorkloadId::generate();
+        state
+            .ledger
+            .try_admit_and_reserve_disk(
+                &host,
+                id.clone(),
+                AdmissionRequest {
+                    reservation_bytes: 1 << 20,
+                    cpu_slots: 1,
+                },
+                2 << 30,
+                || {
+                    Some(DiskObservation {
+                        mount: mount.clone(),
+                        free_bytes: 10 << 30,
+                        floor_bytes: 2 << 30,
+                    })
+                },
+                None::<fn() -> Option<Vec<String>>>,
+            )
+            .unwrap();
+        assert_eq!(
+            host_info(&state)["journal_disk_placement_v1"]["available_bytes"],
+            (6u64 << 30).to_string()
+        );
+        assert!(state.ledger.release(&id));
+        assert_eq!(
+            host_info(&state)["journal_disk_placement_v1"]["available_bytes"],
+            (8u64 << 30).to_string()
+        );
+    }
+
+    #[test]
     fn attach_rejects_retired_entry_replaced_under_same_session_id() {
         let state_dir = tempfile::tempdir().unwrap();
         let old_dir = tempfile::tempdir().unwrap();
@@ -3369,6 +3774,30 @@ mod tests {
         assert!(validate_attached_session(&state, &old, &view_id, "old").is_err());
         assert_eq!(old.views.lock().unwrap().get(&view_id).map(|view| view.epoch.as_str().to_owned()), Some("old-newer".to_owned()));
         assert_eq!(old.flow.lock().unwrap().view_epoch(&view_id).as_deref(), Some("old-newer"));
+    }
+
+    #[test]
+    fn reviewed_draft_owner_check_follows_take_control_detach_and_reattach() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _journal, _) =
+            crate::sessions::journal_release_tests::session_entry(dir.path(), &SessionId::generate());
+        let (view, other) = (ViewId::generate(), ViewId::generate());
+        let attach = |id: &ViewId, epoch: &str| {
+            session.views.lock().unwrap().insert(id.clone(), ViewEntry {
+                view_id: id.clone(), access: AttachAccess::Writer, client_label: None,
+                conn: ConnectionId::generate(), epoch: epoch.into(), next_seq: 1, input_in_flight: false,
+            });
+            *session.owner_view.lock().unwrap() = Some(id.clone());
+        };
+        attach(&view, "e1");
+        assert!(view_owns_input(&session, &view, "e1"));
+        attach(&other, "e2");
+        assert!(!view_owns_input(&session, &view, "e1"), "another writer took control");
+        attach(&view, "e3");
+        assert!(!view_owns_input(&session, &view, "e1"), "re-attached under a new epoch");
+        assert!(view_owns_input(&session, &view, "e3"));
+        session.views.lock().unwrap().remove(&view);
+        assert!(!view_owns_input(&session, &view, "e3"), "detached");
     }
 
     #[test]
@@ -3451,27 +3880,25 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_draft_owner_check_follows_take_control_detach_and_reattach() {
-        let dir = tempfile::tempdir().unwrap();
-        let (session, _journal, _) =
-            crate::sessions::journal_release_tests::session_entry(dir.path(), &SessionId::generate());
-        let (view, other) = (ViewId::generate(), ViewId::generate());
-        let attach = |id: &ViewId, epoch: &str| {
-            session.views.lock().unwrap().insert(id.clone(), ViewEntry {
-                view_id: id.clone(), access: AttachAccess::Writer, client_label: None,
-                conn: ConnectionId::generate(), epoch: epoch.into(), next_seq: 1, input_in_flight: false,
-            });
-            *session.owner_view.lock().unwrap() = Some(id.clone());
-        };
-        attach(&view, "e1");
-        assert!(view_owns_input(&session, &view, "e1"));
-        attach(&other, "e2");
-        assert!(!view_owns_input(&session, &view, "e1"), "another writer took control");
-        attach(&view, "e3");
-        assert!(!view_owns_input(&session, &view, "e1"), "re-attached under a new epoch");
-        assert!(view_owns_input(&session, &view, "e3"));
-        session.views.lock().unwrap().remove(&view);
-        assert!(!view_owns_input(&session, &view, "e3"), "detached");
+    fn launch_field_schema_accepts_contract_fields_and_open_string_data() {
+        let request = json!({
+            "request_id": "b1d2cb04-1b87-4d24-9f07-31f86e827819",
+            "profile_id": "gpu profile", "cwd": "/tmp", "program": "/bin/sh",
+            "argv": ["--gpu"], "env_overrides": {"GPU_MODE": "gpu"}, "mode": "shell",
+            "executor": {"kind": "local"}, "cols": 80, "rows": 24, "priority": 1,
+            "policy": {"reservation_bytes": "1", "cpu_slots": 1, "enforcement": "observe",
+                "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null},
+            "claude_provider": {"kind": "zai_coding_plan", "main_model": "glmgpu"}
+        });
+        assert!(!launch_has_unknown_fields(&request));
+        assert!(serde_json::from_value::<LaunchRequest>(request.clone()).is_ok());
+        let mut remote = request.clone();
+        remote["executor"] = json!({"kind": "remote", "host_id": "gpu-host"});
+        assert!(!launch_has_unknown_fields(&remote));
+        assert!(serde_json::from_value::<LaunchRequest>(remote).is_ok());
+        let mut invalid = request;
+        invalid["claude_provider"]["resources"] = json!({"accelerators": [1]});
+        assert!(launch_has_unknown_fields(&invalid));
     }
 
     #[test]

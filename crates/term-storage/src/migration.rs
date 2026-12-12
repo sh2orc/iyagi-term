@@ -45,6 +45,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (8, SCHEMA_0008),
     (9, SCHEMA_0009),
     (10, SCHEMA_0010),
+    (11, SCHEMA_0011),
 ];
 
 const SCHEMA_0001: &str = include_str!("../../../docs/implementation/schema.sql");
@@ -59,6 +60,7 @@ const SCHEMA_0008: &str = include_str!("../migrations/0008_automation_rules.sql"
 
 const SCHEMA_0009: &str = include_str!("../migrations/0009_automation_history.sql");
 const SCHEMA_0010: &str = include_str!("../migrations/0010_scheduled_command_retries.sql");
+const SCHEMA_0011: &str = include_str!("../migrations/0011_reserved_shell_descendants.sql");
 
 /// Check the on-disk version before changing SQLite settings or recovering workloads.
 pub(super) fn check_supported_version(conn: &Connection) -> StorageResult<()> {
@@ -269,6 +271,7 @@ mod tests {
             "workloads",
             "sessions",
             "process_ownership",
+            "reserved_shell_descendants",
             "requests",
             "lifecycle_events",
             "layouts",
@@ -278,7 +281,7 @@ mod tests {
         ] {
             assert!(object_exists(&conn, table), "table {table} missing");
         }
-        assert_eq!(versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     #[test]
@@ -286,7 +289,7 @@ mod tests {
         let mut conn = memory();
         migrate(&mut conn).unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     #[test]
@@ -296,7 +299,7 @@ mod tests {
         let sql = "CREATE INDEX fixture_rate_index ON orch_runs(state); INSERT INTO missing_table VALUES (1);";
         assert!(apply(&mut conn, 6, sql).is_err());
         assert!(!object_exists(&conn, "fixture_rate_index"));
-        assert_eq!(versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         assert!(object_exists(&conn, "orch_run_rate_limit_reset"));
         assert!(object_exists(&conn, "orch_execs_pending"));
     }
@@ -342,7 +345,7 @@ mod tests {
             "table created before the fault must roll back"
         );
         // The connection stays usable and previously applied versions survive.
-        assert_eq!(versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     #[test]

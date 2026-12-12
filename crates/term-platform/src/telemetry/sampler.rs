@@ -123,8 +123,8 @@ const NEW_PROCESS_SLACK_MS: u64 = 3_000;
 pub trait PlatformSource: Send {
     /// Refresh host memory and per-core CPU usage deltas.
     fn refresh_host(&mut self);
-    /// Refresh disk capacity/free counters.
-    fn refresh_disks(&mut self);
+    /// Refresh disk capacity/free counters; false means the readings are unverified.
+    fn refresh_disks(&mut self) -> bool;
     /// Refresh network interface counters.
     fn refresh_networks(&mut self);
     /// Refresh only the exact pid list given (cpu/memory/io refresh kinds).
@@ -160,6 +160,7 @@ pub fn workload_refresh_kind() -> sysinfo::ProcessRefreshKind {
 pub struct SysinfoSource {
     system: sysinfo::System,
     disks: sysinfo::Disks,
+    disk_readings: Vec<DiskReading>,
     networks: sysinfo::Networks,
     /// sysinfo reports 0% usage until it has two refreshes to difference.
     cpu_refresh_count: u64,
@@ -181,6 +182,7 @@ impl SysinfoSource {
         Self {
             system,
             disks: sysinfo::Disks::new_with_refreshed_list(),
+            disk_readings: Vec::new(),
             networks: sysinfo::Networks::new_with_refreshed_list(),
             cpu_refresh_count: 1,
             native: HashMap::new(),
@@ -195,6 +197,59 @@ impl Default for SysinfoSource {
     }
 }
 
+#[cfg(unix)]
+fn native_disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: path is NUL-terminated and stats points to writable storage.
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: statvfs succeeded and initialized stats.
+    let stats = unsafe { stats.assume_init() };
+    let block_size = if stats.f_frsize != 0 {
+        stats.f_frsize
+    } else {
+        stats.f_bsize
+    } as u128;
+    if block_size == 0 {
+        return None;
+    }
+    let total = u64::try_from(block_size.checked_mul(stats.f_blocks as u128)?).ok()?;
+    let available = u64::try_from(block_size.checked_mul(stats.f_bavail as u128)?).ok()?;
+    (available <= total).then_some((total, available))
+}
+
+#[cfg(windows)]
+fn native_disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if path.contains(&0) {
+        return None;
+    }
+    path.push(0);
+    let (mut available, mut total) = (0, 0);
+    // SAFETY: path is NUL-terminated and output pointers are valid.
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(path.as_ptr()),
+            Some(&mut available),
+            Some(&mut total),
+            None,
+        )
+    }
+    .ok()?;
+    (available <= total).then_some((total, available))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn native_disk_space(_path: &std::path::Path) -> Option<(u64, u64)> {
+    None
+}
+
 impl PlatformSource for SysinfoSource {
     fn refresh_host(&mut self) {
         self.system.refresh_memory();
@@ -202,11 +257,34 @@ impl PlatformSource for SysinfoSource {
         self.cpu_refresh_count += 1;
     }
 
-    fn refresh_disks(&mut self) {
-        // Storage only; io_usage stays unrefreshed (host disk throughput is
-        // unavailable in R1 pending a validated native collector).
+    fn refresh_disks(&mut self) -> bool {
+        // sysinfo's per-disk refresh returns true even when its OS query
+        // fails on supported platforms. Read each mount with an OS API that
+        // reports failure; never publish a partly refreshed collection as fresh.
+        // Refresh the mount list too, so an unmounted directory is not read
+        // as though it still belonged to its previous filesystem.
         self.disks
-            .refresh_specifics(false, sysinfo::DiskRefreshKind::nothing().with_storage());
+            .refresh_specifics(true, sysinfo::DiskRefreshKind::nothing());
+        let readings: Option<Vec<_>> = self
+            .disks
+            .list()
+            .iter()
+            .map(|disk| {
+                let (capacity_bytes, free_bytes) = native_disk_space(disk.mount_point())?;
+                Some(DiskReading {
+                    mount: disk.mount_point().to_string_lossy().into_owned(),
+                    capacity_bytes,
+                    free_bytes,
+                })
+            })
+            .collect();
+        match readings {
+            Some(readings) if !readings.is_empty() => {
+                self.disk_readings = readings;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn refresh_networks(&mut self) {
@@ -274,15 +352,7 @@ impl PlatformSource for SysinfoSource {
     }
 
     fn read_disks(&self) -> Vec<DiskReading> {
-        self.disks
-            .list()
-            .iter()
-            .map(|disk| DiskReading {
-                mount: disk.mount_point().to_string_lossy().into_owned(),
-                capacity_bytes: disk.total_space(),
-                free_bytes: disk.available_space(),
-            })
-            .collect()
+        self.disk_readings.clone()
     }
 
     fn read_interfaces(&self) -> Vec<InterfaceReading> {
@@ -475,6 +545,7 @@ pub struct TelemetrySampler {
     source: Box<dyn PlatformSource>,
     host_gate: CadenceGate,
     disk_gate: CadenceGate,
+    disk_sample_ms: Option<u64>,
     last_host: Option<HostSample>,
     host_ring: SampleRing<HostSample>,
     host_prev_ms: Option<u64>,
@@ -496,6 +567,7 @@ impl TelemetrySampler {
             source,
             host_gate: CadenceGate::new(HOST_TELEMETRY_INTERVAL_MS),
             disk_gate: CadenceGate::new(DISK_CAPACITY_INTERVAL_MS),
+            disk_sample_ms: None,
             last_host: None,
             host_ring: SampleRing::new(GRAPH_SAMPLE_CAPACITY),
             host_prev_ms: None,
@@ -518,7 +590,7 @@ impl TelemetrySampler {
         self.source.refresh_host();
         self.source.refresh_networks();
         if self.disk_gate.due(now_ms) {
-            self.source.refresh_disks();
+            self.disk_sample_ms = self.source.refresh_disks().then_some(now_ms);
         }
         let sample = self.build_host_sample(now_ms);
         self.last_host = Some(sample.clone());
@@ -576,14 +648,21 @@ impl TelemetrySampler {
             .source
             .read_disks()
             .into_iter()
-            .map(|disk| DiskSample {
-                mount: disk.mount,
-                capacity_bytes: bytes_metric(
-                    disk.capacity_bytes as u128,
-                    MetricQuality::Measured,
-                    None,
-                ),
-                free_bytes: bytes_metric(disk.free_bytes as u128, MetricQuality::Measured, None),
+            .map(|disk| {
+                let measured = |value| {
+                    if self.disk_sample_ms.is_some() {
+                        let mut metric = bytes_metric(value, MetricQuality::Measured, None);
+                        metric.source = "native_disk".to_string();
+                        metric
+                    } else {
+                        Metric::unavailable("native_disk", "disk refresh failed")
+                    }
+                };
+                DiskSample {
+                    mount: disk.mount,
+                    capacity_bytes: measured(disk.capacity_bytes as u128),
+                    free_bytes: measured(disk.free_bytes as u128),
+                }
             })
             .collect::<Vec<_>>();
 
@@ -617,6 +696,7 @@ impl TelemetrySampler {
             cpu_pressure: PressureLevel::Normal,
             cpu_cores_used,
             logical_cpu_count: cpu.logical_count,
+            disk_sample_age_ms: self.disk_sample_ms.and_then(|at| now_ms.checked_sub(at)),
             disks,
             interfaces,
         }
@@ -980,6 +1060,7 @@ mod tests {
         epoch_ms: u64,
         host_refreshes: u64,
         disk_refreshes: u64,
+        fail_disk_refresh: bool,
         network_refreshes: u64,
         process_refresh_calls: Vec<Vec<u32>>,
         mem: MemoryReading,
@@ -1004,8 +1085,10 @@ mod tests {
         fn refresh_host(&mut self) {
             self.core.lock().unwrap().host_refreshes += 1;
         }
-        fn refresh_disks(&mut self) {
-            self.core.lock().unwrap().disk_refreshes += 1;
+        fn refresh_disks(&mut self) -> bool {
+            let mut core = self.core.lock().unwrap();
+            core.disk_refreshes += 1;
+            !core.fail_disk_refresh
         }
         fn refresh_networks(&mut self) {
             self.core.lock().unwrap().network_refreshes += 1;
@@ -1210,16 +1293,53 @@ mod tests {
     #[test]
     fn disks_refresh_on_ten_second_cadence_only() {
         let (mut sampler, core, _clock) = sampler_with_host_core();
-        sampler.poll_host(0);
+        assert_eq!(sampler.poll_host(0).disk_sample_age_ms, Some(0));
         assert_eq!(core.lock().unwrap().disk_refreshes, 1);
         for t in (1_000..9_000).step_by(1_000) {
             sampler.poll_host(t);
         }
         assert_eq!(core.lock().unwrap().disk_refreshes, 1, "no disk churn <10s");
-        sampler.poll_host(10_000);
+        assert_eq!(sampler.poll_host(9_000).disk_sample_age_ms, Some(9_000));
+        assert_eq!(sampler.poll_host(10_000).disk_sample_age_ms, Some(0));
         assert_eq!(core.lock().unwrap().disk_refreshes, 2);
         // Disk data still surfaces on every host sample.
-        assert_eq!(sampler.poll_host(11_000).disks.len(), 1);
+        let later = sampler.poll_host(11_000);
+        assert_eq!(later.disks.len(), 1);
+        assert_eq!(later.disk_sample_age_ms, Some(1_000));
+    }
+
+    #[test]
+    fn failed_disk_refresh_does_not_make_old_headroom_fresh() {
+        let (mut sampler, core, _clock) = sampler_with_host_core();
+        let initial = sampler.poll_host(0);
+        assert_eq!(initial.disk_sample_age_ms, Some(0));
+        core.lock().unwrap().fail_disk_refresh = true;
+        let failed = sampler.poll_host(10_000);
+        assert_eq!(failed.disk_sample_age_ms, None);
+        assert_eq!(failed.disks.len(), 1);
+        assert!(failed
+            .disks
+            .iter()
+            .all(|disk| disk.free_bytes.value.is_none()));
+        let still_failed = sampler.poll_host(19_000);
+        assert_eq!(still_failed.disk_sample_age_ms, None);
+        {
+            let mut source = core.lock().unwrap();
+            source.fail_disk_refresh = false;
+            source.disks[0].free_bytes = 1 << 30;
+        }
+        let recovered = sampler.poll_host(20_000);
+        assert_eq!(recovered.disk_sample_age_ms, Some(0));
+        assert_eq!(recovered.disks[0].free_bytes.value.as_ref().unwrap().get(), 1 << 30);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn native_disk_query_reports_success_and_missing_path_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (total, free) = native_disk_space(dir.path()).expect("temporary directory filesystem");
+        assert!(total > 0 && free <= total);
+        assert!(native_disk_space(&dir.path().join("missing-directory")).is_none());
     }
 
     #[test]

@@ -1,0 +1,151 @@
+{
+  "about": "Wire contract of automatic placement. For every shell picker choice, `params` is exactly what the app sends through the bridge (checked by src/features/terminal/reservedLaunchContract.dom.test.tsx), and `response` is exactly what the daemon answers to it (checked against a real daemon by atomic_shell_placement.rs). Values in angle brackets differ per launch.",
+  "cases": [
+    {
+      "choice": "__auto__",
+      "method": "workload.launch_reserved_shell",
+      "params": {
+        "request_id": "<request_id>", "profile_id": "shell", "cwd": "<cwd>", "program": "<program>", "argv": "<argv>",
+        "env_overrides": {}, "mode": "shell", "executor": { "kind": "local" }, "cols": 80, "rows": 24, "priority": 1,
+        "policy": { "reservation_bytes": "2147483648", "cpu_slots": 1, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "expected_connection_id": "<connection_id>"
+      },
+      "response": {
+        "workload_id": "<workload_id>", "session_id": "<session_id>", "state": "RUNNING",
+        "effective_policy": { "reservation_bytes": "2147483648", "cpu_slots": 1, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "missing_capabilities": []
+      }
+    },
+    {
+      "choice": "__auto_two_cpu__",
+      "method": "workload.launch_reserved_shell",
+      "params": {
+        "request_id": "<request_id>", "profile_id": "shell", "cwd": "<cwd>", "program": "<program>", "argv": "<argv>",
+        "env_overrides": {}, "mode": "shell", "executor": { "kind": "local" }, "cols": 80, "rows": 24, "priority": 1,
+        "policy": { "reservation_bytes": "2147483648", "cpu_slots": 2, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "expected_connection_id": "<connection_id>"
+      },
+      "response": {
+        "workload_id": "<workload_id>", "session_id": "<session_id>", "state": "RUNNING",
+        "effective_policy": { "reservation_bytes": "2147483648", "cpu_slots": 2, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "missing_capabilities": []
+      }
+    },
+    {
+      "choice": "__auto_four_gib__",
+      "method": "workload.launch_reserved_shell",
+      "params": {
+        "request_id": "<request_id>", "profile_id": "shell", "cwd": "<cwd>", "program": "<program>", "argv": "<argv>",
+        "env_overrides": {}, "mode": "shell", "executor": { "kind": "local" }, "cols": 80, "rows": 24, "priority": 1,
+        "policy": { "reservation_bytes": "4294967296", "cpu_slots": 1, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "expected_connection_id": "<connection_id>"
+      },
+      "response": {
+        "workload_id": "<workload_id>", "session_id": "<session_id>", "state": "RUNNING",
+        "effective_policy": { "reservation_bytes": "4294967296", "cpu_slots": 1, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "missing_capabilities": []
+      }
+    },
+    {
+      "choice": "__auto_aarch64__",
+      "method": "workload.launch_reserved_shell_arch",
+      "params": {
+        "request_id": "<request_id>", "profile_id": "shell", "cwd": "<cwd>", "program": "<program>", "argv": "<argv>",
+        "env_overrides": {}, "mode": "shell", "executor": { "kind": "local" }, "cols": 80, "rows": 24, "priority": 1,
+        "policy": { "reservation_bytes": "2147483648", "cpu_slots": 1, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "required_architecture": "aarch64",
+        "expected_connection_id": "<connection_id>"
+      },
+      "response": {
+        "workload_id": "<workload_id>", "session_id": "<session_id>", "state": "RUNNING",
+        "effective_policy": { "reservation_bytes": "2147483648", "cpu_slots": 1, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "missing_capabilities": []
+      }
+    },
+    {
+      "choice": "__auto_x86_64__",
+      "method": "workload.launch_reserved_shell_arch",
+      "params": {
+        "request_id": "<request_id>", "profile_id": "shell", "cwd": "<cwd>", "program": "<program>", "argv": "<argv>",
+        "env_overrides": {}, "mode": "shell", "executor": { "kind": "local" }, "cols": 80, "rows": 24, "priority": 1,
+        "policy": { "reservation_bytes": "2147483648", "cpu_slots": 1, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "required_architecture": "x86_64",
+        "expected_connection_id": "<connection_id>"
+      },
+      "response": {
+        "workload_id": "<workload_id>", "session_id": "<session_id>", "state": "RUNNING",
+        "effective_policy": { "reservation_bytes": "2147483648", "cpu_slots": 1, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "missing_capabilities": []
+      }
+    },
+    {
+      "choice": "__auto_gpu_v1__",
+      "method": "workload.launch_reserved_shell_gpu_v1",
+      "params": {
+        "request_id": "<request_id>", "profile_id": "shell", "cwd": "<cwd>", "program": "<program>", "argv": "<argv>",
+        "env_overrides": {}, "mode": "shell", "executor": { "kind": "local" }, "cols": 80, "rows": 24, "priority": 1,
+        "policy": { "reservation_bytes": "2147483648", "cpu_slots": 1, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "expected_connection_id": "<connection_id>"
+      },
+      "response": {
+        "workload_id": "<workload_id>", "session_id": "<session_id>", "state": "RUNNING",
+        "effective_policy": { "reservation_bytes": "2147483648", "cpu_slots": 1, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "missing_capabilities": [],
+        "gpu_device_id": "<gpu_device_id>"
+      }
+    },
+    {
+      "choice": "__auto_journal_gib__",
+      "method": "workload.launch_reserved_shell_resources_v1",
+      "params": {
+        "request_id": "<request_id>", "profile_id": "shell", "cwd": "<cwd>", "program": "<program>", "argv": "<argv>",
+        "env_overrides": {}, "mode": "shell", "executor": { "kind": "local" }, "cols": 80, "rows": 24, "priority": 1,
+        "policy": { "reservation_bytes": "2147483648", "cpu_slots": 1, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "required_disk_bytes": "1073741824", "require_gpu": false,
+        "expected_connection_id": "<connection_id>"
+      },
+      "response": {
+        "workload_id": "<workload_id>", "session_id": "<session_id>", "state": "RUNNING",
+        "effective_policy": { "reservation_bytes": "2147483648", "cpu_slots": 1, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "missing_capabilities": [],
+        "disk_reservation": { "mount": "<mount>", "bytes": "1073741824" }
+      }
+    },
+    {
+      "choice": "__auto_gpu_cpu_memory_journal_v1__",
+      "method": "workload.launch_reserved_shell_resources_v1",
+      "params": {
+        "request_id": "<request_id>", "profile_id": "shell", "cwd": "<cwd>", "program": "<program>", "argv": "<argv>",
+        "env_overrides": {}, "mode": "shell", "executor": { "kind": "local" }, "cols": 80, "rows": 24, "priority": 1,
+        "policy": { "reservation_bytes": "4294967296", "cpu_slots": 2, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "required_disk_bytes": "1073741824", "require_gpu": true,
+        "expected_connection_id": "<connection_id>"
+      },
+      "response": {
+        "workload_id": "<workload_id>", "session_id": "<session_id>", "state": "RUNNING",
+        "effective_policy": { "reservation_bytes": "4294967296", "cpu_slots": 2, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "missing_capabilities": [],
+        "gpu_device_id": "<gpu_device_id>",
+        "disk_reservation": { "mount": "<mount>", "bytes": "1073741824" }
+      }
+    },
+    {
+      "choice": "__auto_custom_resources__",
+      "inputs": { "cpu": "3", "memory": "1.5", "disk": "0.5", "gpu": false },
+      "method": "workload.launch_reserved_shell_resources_v1",
+      "params": {
+        "request_id": "<request_id>", "profile_id": "shell", "cwd": "<cwd>", "program": "<program>", "argv": "<argv>",
+        "env_overrides": {}, "mode": "shell", "executor": { "kind": "local" }, "cols": 80, "rows": 24, "priority": 1,
+        "policy": { "reservation_bytes": "1610612736", "cpu_slots": 3, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "required_disk_bytes": "536870912", "require_gpu": false,
+        "expected_connection_id": "<connection_id>"
+      },
+      "response": {
+        "workload_id": "<workload_id>", "session_id": "<session_id>", "state": "RUNNING",
+        "effective_policy": { "reservation_bytes": "1610612736", "cpu_slots": 3, "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        "missing_capabilities": [],
+        "disk_reservation": { "mount": "<mount>", "bytes": "536870912" }
+      }
+    }
+  ]
+}

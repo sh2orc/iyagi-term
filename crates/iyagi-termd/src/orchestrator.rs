@@ -11,12 +11,13 @@ use std::time::{Duration, Instant};
 
 use term_contracts::error::ErrorCode;
 use term_contracts::gate::GateTarget;
-use term_contracts::ids::{RequestId, SessionId, WorkloadId};
+use term_contracts::ids::{SessionId, WorkloadId};
+#[cfg(test)]
+use term_contracts::{ids::RequestId, launch::Priority};
 use term_contracts::launch::{
     launch_fingerprint, Enforcement, LaunchMode, LaunchPolicy, LaunchRequest, LaunchValidation,
-    Priority,
 };
-use term_contracts::metrics::UsageCoverage;
+use term_contracts::metrics::{Metric, MetricQuality, PressureLevel, UsageCoverage};
 use term_contracts::session::{ExitReason, SessionExit};
 use term_contracts::snapshot::QueueReason;
 use term_contracts::state::{TerminalConnection, WorkloadState};
@@ -60,11 +61,101 @@ enum RecordOutcome {
 /// `workload.launch` entry point: ordered validation (spec `01-contracts.md`
 /// §2 ordering), duplicate resolution, then mode-specific admission.
 pub fn launch(state: Arc<DaemonState>, request: LaunchRequest) -> Result<LaunchOutcome, RpcError> {
+    launch_inner(state, request, false, false, false, None)
+}
+
+/// Opt-in shell admission. A separate RPC method makes older daemons reject
+/// the request instead of silently ignoring an unknown reservation field.
+pub fn launch_reserved_shell(
+    state: Arc<DaemonState>,
+    request: LaunchRequest,
+) -> Result<LaunchOutcome, RpcError> {
+    if request.mode != LaunchMode::Shell {
+        return Err(RpcError::new(
+            ErrorCode::InvalidArgument,
+            "reserved launch requires shell mode",
+        ));
+    }
+    launch_inner(state, request, true, false, false, None)
+}
+
+/// The dispatcher validates the architecture before entering this path.
+pub(crate) fn launch_reserved_shell_arch(
+    state: Arc<DaemonState>,
+    request: LaunchRequest,
+) -> Result<LaunchOutcome, RpcError> {
+    if request.mode != LaunchMode::Shell {
+        return Err(RpcError::new(
+            ErrorCode::InvalidArgument,
+            "reserved launch requires shell mode",
+        ));
+    }
+    launch_inner(state, request, true, true, false, None)
+}
+
+pub(crate) fn launch_reserved_shell_gpu(
+    state: Arc<DaemonState>,
+    request: LaunchRequest,
+    guarded_arch: bool,
+) -> Result<LaunchOutcome, RpcError> {
+    if request.mode != LaunchMode::Shell {
+        return Err(RpcError::new(
+            ErrorCode::InvalidArgument,
+            "reserved launch requires shell mode",
+        ));
+    }
+    launch_inner(state, request, true, guarded_arch, true, None)
+}
+
+pub(crate) fn launch_reserved_shell_resources(
+    state: Arc<DaemonState>, request: LaunchRequest, guarded_arch: bool, gpu: bool, disk_bytes: u64,
+) -> Result<LaunchOutcome, RpcError> {
+    if request.mode != LaunchMode::Shell || disk_bytes == 0 {
+        return Err(RpcError::new(ErrorCode::InvalidArgument, "disk reservation requires shell mode and positive bytes"));
+    }
+    launch_inner(state, request, true, guarded_arch, gpu, Some(disk_bytes))
+}
+
+fn launch_request_fingerprint(
+    request: &LaunchRequest,
+    reserved_shell: bool,
+    guarded_arch: bool,
+    gpu: bool,
+    disk_bytes: Option<u64>,
+) -> String {
+    let original = launch_fingerprint(request);
+    if !reserved_shell {
+        return original;
+    }
+    use sha2::{Digest, Sha256};
+    let source = if let Some(bytes) = disk_bytes {
+        format!("reserved-shell-resources-v1:{}:{guarded_arch}:{gpu}:{bytes}:{original}", std::env::consts::ARCH)
+    } else if gpu {
+        format!(
+            "reserved-shell-gpu-v1:{}:{guarded_arch}:{original}",
+            std::env::consts::ARCH
+        )
+    } else if guarded_arch {
+        format!("reserved-shell-arch-v1:{}:{original}", std::env::consts::ARCH)
+    } else {
+        format!("reserved-shell-v1:{original}")
+    };
+    format!("{:x}", Sha256::digest(source.as_bytes()))
+}
+
+fn launch_inner(
+    state: Arc<DaemonState>,
+    request: LaunchRequest,
+    reserved_shell: bool,
+    guarded_arch: bool,
+    gpu: bool,
+    disk_bytes: Option<u64>,
+) -> Result<LaunchOutcome, RpcError> {
     // (1) Protocol/length/shape validation (pure).
     if let LaunchValidation::Invalid(reason) = request.validate() {
         return Err(RpcError::new(ErrorCode::InvalidArgument, reason));
     }
-    let fingerprint = launch_fingerprint(&request);
+    let fingerprint = launch_request_fingerprint(&request, reserved_shell, guarded_arch, gpu, disk_bytes);
 
     // (2) Duplicate request check BEFORE any filesystem access (spec §2:
     // 중복 요청은 실행 파일이 이후 삭제되었어도 기존 실행 결과를 반환).
@@ -160,7 +251,18 @@ pub fn launch(state: Arc<DaemonState>, request: LaunchRequest) -> Result<LaunchO
         crate::claude_provider::resolve(state.paths.root(), &request, gateway_pool)?;
 
     match request.mode {
-        LaunchMode::Shell => launch_shell(&state, &request, canonical_cwd, claude_provider),
+        LaunchMode::Shell => {
+            launch_shell(
+                &state,
+                &request,
+                canonical_cwd,
+                claude_provider,
+                reserved_shell,
+                guarded_arch,
+                gpu,
+                disk_bytes,
+            )
+        }
         LaunchMode::Managed => launch_managed(&state, &request, canonical_cwd, claude_provider),
     }
 }
@@ -229,9 +331,14 @@ fn launch_shell(
     request: &LaunchRequest,
     canonical_cwd: std::path::PathBuf,
     mut claude_provider: Option<ResolvedClaudeProvider>,
+    reserved_shell: bool,
+    guarded_arch: bool,
+    gpu: bool,
+    disk_bytes: Option<u64>,
 ) -> Result<LaunchOutcome, RpcError> {
-    // Admission: session limit only (spec: shells spawn directly; no queue,
-    // no resource group). Host memory pressure never blocks a shell launch:
+    // Ordinary shells use the session limit only (no queue or resource
+    // group); explicitly reserved shells also use the admission ledger.
+    // Host memory pressure never blocks an ordinary shell launch:
     // a shell itself costs a few MB, and a host under pressure is exactly
     // when the user needs a terminal (to find and stop the offender). What
     // pressure does govern is the managed queue (WAIT_HOST_PRESSURE) and the
@@ -244,6 +351,34 @@ fn launch_shell(
     };
 
     let (workload_id, session_id) = (WorkloadId::generate(), SessionId::generate());
+    // A failed or duplicate launch must return its slot even before the
+    // workload is registered. Once running, lifecycle teardown owns it.
+    let mut rollback = ShellReservationRollback {
+        state,
+        workload_id: None,
+    };
+    let mut cuda_visible_device = None;
+    if reserved_shell {
+        if let Some(bytes) = disk_bytes {
+            cuda_visible_device = reserve_resources_shell_placement(state, &request.policy, &workload_id, bytes, gpu)?;
+        } else if gpu {
+            cuda_visible_device = Some(reserve_gpu_shell_placement(state, &request.policy, &workload_id)?);
+        } else {
+            reserve_shell_placement(state, &request.policy, &workload_id)?;
+        }
+        rollback.workload_id = Some(workload_id.clone());
+    }
+    if gpu
+        && !cuda_visible_device
+            .as_deref()
+            .is_some_and(|binding| reserved_gpu_binding_is_current(state, &workload_id, binding))
+    {
+        return Err(placement_error(
+            ErrorCode::CapabilityUnavailable,
+            "reserved GPU is unavailable or its execution binding changed",
+            "PLACEMENT_GPU_INVENTORY_UNAVAILABLE",
+        ));
+    }
     // 관측 게이트웨이가 열려 있으면 라우팅을 감싼다 — base URL은 지금
     // 포트로, 토큰은 1회용 게이트웨이 토큰으로 바뀐다(실제 키는 자식
     // 환경에 아예 실리지 않는다). `register_workload`가 redactor를 복사해
@@ -255,7 +390,17 @@ fn launch_shell(
     }
     // 여기부터 실패하면 감싸면서 발급한 게이트웨이 세션도 거둔다(종료 훅
     // `note_workload_terminal`까지 가지 않는 경로다).
-    match record_intent(state, request, &request.policy, &workload_id, &session_id) {
+    match record_intent(
+        state,
+        request,
+        &request.policy,
+        &workload_id,
+        &session_id,
+        reserved_shell,
+        guarded_arch,
+        gpu,
+        disk_bytes,
+    ) {
         Ok(RecordOutcome::Created) => {}
         Ok(RecordOutcome::Existing {
             workload_id: existing,
@@ -278,6 +423,9 @@ fn launch_shell(
         None,
         claude_provider.as_ref(),
     );
+    if reserved_shell {
+        entry.lock().unwrap_or_else(|p| p.into_inner()).reserved = true;
+    }
 
     // STARTING commit, then direct PTY spawn (no gate/group).
     if let Err(error) = state
@@ -285,7 +433,32 @@ fn launch_shell(
         .mark_starting(&workload_id)
         .map_err(storage_error)
     {
-        state.gateway.forget_workload(&workload_id);
+        // No PTY exists yet. QUEUED (and STARTING if the write outcome was
+        // ambiguous) can both transition to INTERRUPTED. Only mirror the
+        // terminal state after storage accepts it; otherwise leave the entry
+        // conservatively queued for recovery instead of inventing a result.
+        // There will be no actor that needs the provider redactor.
+        entry.lock().unwrap_or_else(|p| p.into_inner()).redactor = None;
+        match state.storage.mark_terminal(
+            &workload_id,
+            WorkloadState::Interrupted,
+            None,
+            Some("STARTING_WRITE_FAILED".to_string()),
+        ) {
+            Ok(()) => {
+                {
+                    let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.state = WorkloadState::Interrupted;
+                    guard.last_error_code = Some("STARTING_WRITE_FAILED".to_string());
+                }
+                state.workload_state_changed(&workload_id);
+                state.note_workload_terminal(&workload_id);
+            }
+            Err(cleanup_error) => {
+                tracing::warn!(workload = %workload_id, error = %cleanup_error, "could not record interrupted launch");
+                state.gateway.forget_workload(&workload_id);
+            }
+        }
         return Err(error);
     }
     set_entry_state(state, &workload_id, WorkloadState::Starting);
@@ -299,6 +472,10 @@ fn launch_shell(
         routed.apply(&mut env);
     }
     crate::opencode_integration::configure(state.paths.root(), &mut env);
+    if let Some(device) = cuda_visible_device {
+        // Override inherited and caller-provided values with the admitted GPU.
+        env.insert("CUDA_VISIBLE_DEVICES".to_string(), device);
+    }
     let env_remove = claude_provider
         .as_ref()
         .map(|routed| routed.env_remove.clone())
@@ -331,29 +508,49 @@ fn launch_shell(
     // 기록하지 않는다: 신원 없는 pid는 절대 닻이 되지 않으며 그 셸은 관측·
     // 완화 대상에서 빠질 뿐이다. RUNNING 커밋보다 먼저 끝내야 첫 관측 틱이
     // 닻 없는 셸을 보지 않는다.
-    if let Some(root_pid) = pty.pid().filter(|pid| *pid > 0) {
-        match term_platform::identity::process_identity(root_pid) {
-            Some(identity) => state.record_shell_identity(&workload_id, identity),
-            None => tracing::debug!(
-                workload = %workload_id,
-                pid = root_pid,
-                "shell root identity unavailable; shell observation stays off"
-            ),
+    let root_identity = pty.pid().filter(|pid| *pid > 0)
+        .and_then(term_platform::identity::process_identity);
+    if reserved_shell {
+        let Some(identity) = root_identity.as_ref() else {
+            kill_and_reap_shell(state, &workload_id, &pty);
+            fail_workload(state, &workload_id, ErrorCode::CapabilityUnavailable, "reserved shell identity unavailable");
+            return Err(RpcError::new(ErrorCode::CapabilityUnavailable, "reserved shell identity unavailable"));
+        };
+        #[cfg(unix)]
+        if !term_platform::native_proc::supported() || !crate::reserved_session::is_session_leader(identity) {
+            kill_and_reap_shell(state, &workload_id, &pty);
+            fail_workload(state, &workload_id, ErrorCode::CapabilityUnavailable, "reserved PTY session cannot be observed");
+            return Err(RpcError::new(ErrorCode::CapabilityUnavailable, "reserved PTY session cannot be observed"));
         }
+        let ownership = ProcessOwnership {
+            workload_id: workload_id.clone(),
+            identity: identity.clone(),
+            group_kind: term_contracts::workload::GroupKind::ObservedTree,
+            group_reference: Some(term_storage::RESERVED_SHELL_OWNERSHIP_MARKER.into()),
+            coverage: UsageCoverage::Partial,
+        };
+        if let Err(error) = state.storage.save_group_identity(ownership) {
+            kill_and_reap_shell(state, &workload_id, &pty);
+            fail_workload(state, &workload_id, ErrorCode::DaemonUnavailable, "reserved shell identity persistence failed");
+            return Err(storage_error(error));
+        }
+    }
+    if let Some(identity) = root_identity {
+        state.record_shell_identity(&workload_id, identity);
+    } else {
+        tracing::debug!(workload = %workload_id, "shell root identity unavailable; shell observation stays off");
     }
 
     if let Err(e) = state.storage.mark_running(&workload_id) {
-        // The shell is already spawned and its root identity recorded. Fail
-        // the workload first (terminal write + `note_workload_terminal`,
-        // which forgets the identity), then kill and reap the child so it is
-        // never left orphaned and unsupervised — as the managed path does.
+        // Stop the unsupervised child before failing the workload, which
+        // releases any admission slot and forgets the recorded identity.
+        kill_and_reap_shell(state, &workload_id, &pty);
         fail_workload(
             state,
             &workload_id,
             ErrorCode::DaemonUnavailable,
             "running commit failed",
         );
-        kill_and_reap_shell(state, &workload_id, &pty);
         return Err(storage_error(e));
     }
     set_entry_state(state, &workload_id, WorkloadState::Running);
@@ -371,12 +568,10 @@ fn launch_shell(
             .as_ref()
             .map(|routed| Arc::clone(&routed.redactor)),
     ) {
-        // Journal-open failure already failed the workload inside
-        // `start_session_actor`; the shell never got its supervisor, so kill
-        // and reap it instead of answering RUNNING for a FAILED workload.
-        kill_and_reap_shell(state, &workload_id, &pty);
+        // The failed journal path kills the shell before releasing its slot.
         return Err(e);
     }
+    rollback.workload_id = None;
     state.touch_activity();
 
     let policy = entry
@@ -393,8 +588,560 @@ fn launch_shell(
     })
 }
 
-/// Kill a spawned shell whose launch failed after `PtyHandle::spawn` (the
-/// workload is already FAILED), then reap it. The group step of `cleanup_pty`
+fn reserve_shell_placement(
+    state: &DaemonState,
+    policy: &LaunchPolicy,
+    workload_id: &WorkloadId,
+) -> Result<(), RpcError> {
+    reserve_shell_placement_inner(state, policy, workload_id, false).map(|_| ())
+}
+
+fn placement_error(code: ErrorCode, message: &str, reason: &str) -> RpcError {
+    RpcError::new(code, message).with_details(serde_json::json!({"reason_code": reason}))
+}
+
+fn placement_admission_error(error: CoreError) -> RpcError {
+    let code = error.rpc_code();
+    let message = error.to_string();
+    match error {
+        CoreError::AdmissionDenied { reason } => RpcError::new(code, message)
+            .with_details(serde_json::json!({"reason": reason, "reason_code": reason})),
+        _ => RpcError::new(code, message),
+    }
+}
+
+fn reserve_gpu_shell_placement(
+    state: &DaemonState,
+    policy: &LaunchPolicy,
+    workload_id: &WorkloadId,
+) -> Result<String, RpcError> {
+    reserve_shell_placement_inner(state, policy, workload_id, true)?.ok_or_else(|| {
+        placement_error(
+            ErrorCode::CapabilityUnavailable,
+            "GPU binding is unavailable",
+            "PLACEMENT_GPU_INVENTORY_UNAVAILABLE",
+        )
+    })
+}
+
+fn reserve_resources_shell_placement(
+    state: &DaemonState,
+    policy: &LaunchPolicy,
+    workload_id: &WorkloadId,
+    disk_bytes: u64,
+    gpu: bool,
+) -> Result<Option<String>, RpcError> {
+    use term_core::reservation::{DiskPlacementError, GpuReservationError};
+    let _admission = state
+        .admission_gate
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    state
+        .queue
+        .when_empty(|| {
+            let host = placement_admission_host(state).ok_or_else(|| {
+                placement_error(
+                    ErrorCode::Busy,
+                    "fresh host memory telemetry is required",
+                    "WAIT_TELEMETRY",
+                )
+            })?;
+            if host.reconciliation_required
+                || host.total_bytes == 0
+                || host.available_bytes.is_none()
+                || host.sample_age_ms > state.ledger.config().telemetry_stale_ms
+            {
+                return Err(placement_error(
+                    ErrorCode::Busy,
+                    "fresh host telemetry is required",
+                    "WAIT_TELEMETRY",
+                ));
+            }
+            if !placement_cpu_ready(state, policy.cpu_slots) {
+                return Err(placement_error(
+                    ErrorCode::Busy,
+                    "current CPU headroom is required",
+                    "PLACEMENT_CPU_HEADROOM",
+                ));
+            }
+            let provider = if gpu {
+                Some(
+                    state
+                        .gpu_inventory
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                        .ok_or_else(|| {
+                            placement_error(
+                                ErrorCode::CapabilityUnavailable,
+                                "GPU inventory is unavailable",
+                                "PLACEMENT_GPU_INVENTORY_UNAVAILABLE",
+                            )
+                        })?,
+                )
+            } else {
+                None
+            };
+            let mut bindings = std::collections::HashMap::new();
+            let gpu_inventory = provider
+                .as_ref()
+                .map(|provider| || bound_gpu_inventory(provider.as_ref(), &mut bindings));
+            let admission = AdmissionRequest {
+                reservation_bytes: policy.reservation_bytes.get(),
+                cpu_slots: policy.cpu_slots,
+            };
+            let result = reserve_combined_from_snapshot(
+                state,
+                &host,
+                workload_id,
+                admission,
+                disk_bytes,
+                gpu_inventory,
+                || fresh_combined_placement(state, policy.cpu_slots),
+            );
+            let guard = match result {
+                Ok(guard) => guard,
+                Err(DiskPlacementError::DiskUnavailable) => {
+                    return Err(placement_error(
+                        ErrorCode::Busy,
+                        "fresh journal disk headroom is required",
+                        "PLACEMENT_DISK_HEADROOM",
+                    ))
+                }
+                Err(DiskPlacementError::InsufficientDisk) => {
+                    return Err(placement_error(
+                        ErrorCode::Busy,
+                        "insufficient journal disk reservation capacity",
+                        "PLACEMENT_DISK_INSUFFICIENT",
+                    ))
+                }
+                Err(DiskPlacementError::Gpu(GpuReservationError::InventoryUnavailable)) => {
+                    return Err(placement_error(
+                        ErrorCode::CapabilityUnavailable,
+                        "GPU inventory is unavailable",
+                        "PLACEMENT_GPU_INVENTORY_UNAVAILABLE",
+                    ))
+                }
+                Err(DiskPlacementError::Gpu(GpuReservationError::InsufficientDevices)) => {
+                    return Err(placement_error(
+                        ErrorCode::Busy,
+                        "no GPU is available",
+                        "PLACEMENT_GPU_INSUFFICIENT",
+                    ))
+                }
+                Err(
+                    DiskPlacementError::Gpu(GpuReservationError::Admission(error))
+                    | DiskPlacementError::Admission(error),
+                ) => return Err(placement_admission_error(error)),
+            };
+            if let Some(device) = guard.gpu_device.as_ref() {
+                match bindings.remove(device) {
+                    Some(value) => Ok(Some(value)),
+                    None => {
+                        state.ledger.release(workload_id);
+                        Err(placement_error(
+                            ErrorCode::CapabilityUnavailable,
+                            "GPU binding is unavailable",
+                            "PLACEMENT_GPU_INVENTORY_UNAVAILABLE",
+                        ))
+                    }
+                }
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap_or_else(|| {
+            Err(placement_error(
+                ErrorCode::Busy,
+                "managed queue is not empty",
+                "PLACEMENT_QUEUE_BUSY",
+            ))
+        })
+}
+
+/// Feed both final checks from the same captured host sample. The ledger
+/// evaluates memory first; its later disk callback consumes the paired value.
+fn reserve_combined_from_snapshot<G, H>(
+    state: &DaemonState,
+    host: &term_core::AdmissionHost,
+    workload_id: &WorkloadId,
+    admission: AdmissionRequest,
+    disk_bytes: u64,
+    gpu_inventory: Option<G>,
+    observe: H,
+) -> Result<term_core::reservation::DiskPlacementGuard, term_core::reservation::DiskPlacementError>
+where
+    G: FnOnce() -> Option<Vec<String>>,
+    H: FnOnce() -> Option<(
+        term_core::AdmissionHost,
+        Option<term_core::reservation::DiskObservation>,
+    )>,
+{
+    let paired_disk = std::cell::RefCell::new(None);
+    state.ledger.try_admit_and_reserve_disk_revalidated(
+        host,
+        workload_id.clone(),
+        admission,
+        disk_bytes,
+        || paired_disk.borrow_mut().take().flatten(),
+        gpu_inventory,
+        || {
+            let (host, disk) = observe()?;
+            *paired_disk.borrow_mut() = Some(disk);
+            Some(host)
+        },
+    )
+}
+
+// Validate execution bindings while inventory is read under the ledger lock,
+// before the CPU, memory, disk and GPU slot is inserted. A failing or
+// panicking provider cannot strand a partially accepted launch.
+pub(crate) fn bound_gpu_inventory(
+    provider: &dyn crate::state::GpuInventory,
+    bindings: &mut std::collections::HashMap<String, String>,
+) -> Option<Vec<String>> {
+    let devices = provider.devices()?;
+    let mut seen_bindings = std::collections::HashSet::new();
+    for device in &devices {
+        let binding = provider.cuda_visible_device(device)?;
+        if binding.is_empty()
+            || binding == "-1"
+            || binding.contains(',')
+            || binding.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !seen_bindings.insert(binding.clone())
+        {
+            return None;
+        }
+        bindings.insert(device.clone(), binding);
+    }
+    Some(devices)
+}
+
+/// A reservation is cooperative; recheck the selected device and its CUDA
+/// binding before publishing a launch or starting a process.
+fn reserved_gpu_binding_is_current(
+    state: &DaemonState,
+    workload_id: &WorkloadId,
+    expected: &str,
+) -> bool {
+    let Some(device) = state.ledger.gpu_device_for(workload_id) else {
+        return false;
+    };
+    let Some(provider) = state
+        .gpu_inventory
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    else {
+        return false;
+    };
+    let mut bindings = std::collections::HashMap::new();
+    bound_gpu_inventory(provider.as_ref(), &mut bindings)
+        .is_some_and(|devices| devices.iter().any(|candidate| candidate == &device))
+        && bindings
+            .get(&device)
+            .is_some_and(|binding| binding == expected)
+}
+
+fn reserve_shell_placement_inner(
+    state: &DaemonState,
+    policy: &LaunchPolicy,
+    workload_id: &WorkloadId,
+    gpu: bool,
+) -> Result<Option<String>, RpcError> {
+    // Obtain the observations after waiting for the queue lock; otherwise a
+    // sample can age out or become unavailable while admission is blocked.
+    let _admission = state
+        .admission_gate
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    state
+        .queue
+        .when_empty(|| {
+            let host = placement_admission_host(state).ok_or_else(|| {
+                placement_error(
+                    ErrorCode::Busy,
+                    "fresh host memory telemetry is required",
+                    "WAIT_TELEMETRY",
+                )
+            })?;
+            if host.reconciliation_required
+                || host.total_bytes == 0
+                || host.available_bytes.is_none()
+                || host.sample_age_ms > state.ledger.config().telemetry_stale_ms
+            {
+                return Err(placement_error(
+                    ErrorCode::Busy,
+                    "fresh host telemetry is required",
+                    "WAIT_TELEMETRY",
+                ));
+            }
+            if !placement_cpu_ready(state, policy.cpu_slots) {
+                return Err(placement_error(
+                    ErrorCode::Busy,
+                    "current CPU headroom is required",
+                    "PLACEMENT_CPU_HEADROOM",
+                ));
+            }
+            if !crate::retention::placement_journal_disk_ready(state) {
+                return Err(placement_error(
+                    ErrorCode::Busy,
+                    "fresh journal disk headroom is required",
+                    "PLACEMENT_DISK_HEADROOM",
+                ));
+            }
+            let admission = AdmissionRequest {
+                reservation_bytes: policy.reservation_bytes.get(),
+                cpu_slots: policy.cpu_slots,
+            };
+            if gpu {
+                use term_core::reservation::GpuReservationError;
+                let provider = state
+                    .gpu_inventory
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .ok_or_else(|| {
+                        placement_error(
+                            ErrorCode::CapabilityUnavailable,
+                            "GPU inventory is unavailable",
+                            "PLACEMENT_GPU_INVENTORY_UNAVAILABLE",
+                        )
+                    })?;
+                let mut bindings = std::collections::HashMap::new();
+                return match state.ledger.try_admit_and_reserve_gpu_revalidated(
+                    &host,
+                    workload_id.clone(),
+                    admission,
+                    || bound_gpu_inventory(provider.as_ref(), &mut bindings),
+                    || fresh_placement_host(state, policy.cpu_slots, true),
+                ) {
+                    Ok(guard) => match bindings.remove(&guard.device_id) {
+                        Some(device) => Ok(Some(device)),
+                        _ => {
+                            state.ledger.release(workload_id);
+                            Err(placement_error(
+                                ErrorCode::CapabilityUnavailable,
+                                "GPU binding is unavailable",
+                                "PLACEMENT_GPU_INVENTORY_UNAVAILABLE",
+                            ))
+                        }
+                    },
+                    Err(GpuReservationError::InventoryUnavailable) => Err(placement_error(
+                        ErrorCode::CapabilityUnavailable,
+                        "GPU inventory is unavailable",
+                        "PLACEMENT_GPU_INVENTORY_UNAVAILABLE",
+                    )),
+                    Err(GpuReservationError::InsufficientDevices) => Err(placement_error(
+                        ErrorCode::Busy,
+                        "no GPU is available",
+                        "PLACEMENT_GPU_INSUFFICIENT",
+                    )),
+                    Err(GpuReservationError::Admission(error)) => {
+                        Err(placement_admission_error(error))
+                    }
+                };
+            }
+            match state.ledger.try_admit_and_reserve_revalidated(
+                workload_id.clone(),
+                admission,
+                || fresh_placement_host(state, policy.cpu_slots, true),
+            ) {
+                Ok(_) => Ok(None),
+                Err(CoreError::AdmissionDenied {
+                    reason: QueueReason::ResourceUnschedulable,
+                }) => Err(placement_error(
+                    ErrorCode::ResourceUnschedulable,
+                    "request exceeds the managed budget or CPU slot capacity",
+                    "RESOURCE_UNSCHEDULABLE",
+                )),
+                Err(CoreError::AdmissionDenied { reason }) => Err(RpcError::new(
+                    ErrorCode::Busy,
+                    "host cannot currently reserve this shell",
+                )
+                .with_details(serde_json::json!({"reason": reason, "reason_code": reason}))),
+                Err(error) => Err(placement_admission_error(error)),
+            }
+        })
+        .unwrap_or_else(|| {
+            Err(placement_error(
+                ErrorCode::Busy,
+                "managed queue is not empty",
+                "PLACEMENT_QUEUE_BUSY",
+            ))
+        })
+}
+
+/// The CPU reading is advisory and may change immediately after this check;
+/// admission slots themselves are accounted for by the reservation ledger.
+fn cpu_observation_eligible(
+    usage: &Metric<f64>,
+    logical_cpus: u32,
+    pressure: PressureLevel,
+    age_ms: Option<u64>,
+    max_age_ms: u64,
+    required_slots: u32,
+) -> bool {
+    if age_ms.is_none_or(|age| age > max_age_ms)
+        || pressure != PressureLevel::Normal
+        || logical_cpus == 0
+        || required_slots == 0
+        || !matches!(usage.quality, MetricQuality::Measured | MetricQuality::Estimated)
+    {
+        return false;
+    }
+    let Some(used) = usage.value else {
+        return false;
+    };
+    used.is_finite()
+        && used >= 0.0
+        && used <= f64::from(logical_cpus)
+        && f64::from(logical_cpus) - used >= f64::from(required_slots)
+}
+
+fn placement_cpu_ready(state: &DaemonState, required_slots: u32) -> bool {
+    let host = state.host.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(sample) = host.0.as_ref() else {
+        return false;
+    };
+    let age = state.now_ms().checked_sub(host.1);
+    cpu_observation_eligible(
+        &sample.cpu_cores_used,
+        sample.logical_cpu_count,
+        sample.cpu_pressure,
+        age,
+        state.ledger.config().telemetry_stale_ms,
+        required_slots,
+    )
+}
+
+fn placement_memory_values(
+    total: &Metric<term_contracts::ids::U64String>,
+    available: &Metric<term_contracts::ids::U64String>,
+) -> Option<(u64, u64)> {
+    if !matches!(total.quality, MetricQuality::Measured | MetricQuality::Estimated)
+        || !matches!(available.quality, MetricQuality::Measured | MetricQuality::Estimated)
+    {
+        return None;
+    }
+    let total = total.value.as_ref()?.get();
+    let available = available.value.as_ref()?.get();
+    (total > 0 && available <= total).then_some((total, available))
+}
+
+fn placement_admission_host(state: &DaemonState) -> Option<term_core::AdmissionHost> {
+    // Validate and consume the same sample, rather than checking one sample
+    // and letting admission read a newer, possibly invalid one.
+    let (sample, at) = state.host.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let sample = sample?;
+    let (total_bytes, available_bytes) = placement_memory_values(
+        &sample.physical_total_bytes,
+        &sample.physical_available_bytes,
+    )?;
+    Some(term_core::AdmissionHost {
+        total_bytes,
+        available_bytes: Some(available_bytes),
+        sample_age_ms: state.now_ms().checked_sub(at)?,
+        reconciliation_required: state.reconciliation_required.load(AtomicOrdering::Acquire),
+        pressure: *state.pressure_level.lock().unwrap_or_else(|p| p.into_inner()),
+    })
+}
+
+fn fresh_placement_host(state: &DaemonState, cpu_slots: u32, check_disk: bool) -> Option<term_core::AdmissionHost> {
+    let (sample, at) = state.host.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let sample = sample?;
+    let age = state.now_ms().checked_sub(at)?;
+    let (total_bytes, available_bytes) = placement_memory_values(&sample.physical_total_bytes, &sample.physical_available_bytes)?;
+    if state.reconciliation_required.load(AtomicOrdering::Acquire)
+        || !cpu_observation_eligible(&sample.cpu_cores_used, sample.logical_cpu_count, sample.cpu_pressure, Some(age), state.ledger.config().telemetry_stale_ms, cpu_slots)
+        || (check_disk && !crate::retention::placement_journal_disk_ready(state))
+    {
+        return None;
+    }
+    Some(term_core::AdmissionHost {
+        total_bytes, available_bytes: Some(available_bytes), sample_age_ms: age,
+        reconciliation_required: false,
+        pressure: *state.pressure_level.lock().unwrap_or_else(|p| p.into_inner()),
+    })
+}
+
+fn fresh_combined_placement(
+    state: &DaemonState,
+    cpu_slots: u32,
+) -> Option<(
+    term_core::AdmissionHost,
+    Option<term_core::reservation::DiskObservation>,
+)> {
+    fresh_combined_placement_with_clock(state, cpu_slots, || state.now_ms())
+}
+
+fn fresh_combined_placement_with_clock(
+    state: &DaemonState,
+    cpu_slots: u32,
+    clock: impl FnOnce() -> u64,
+) -> Option<(
+    term_core::AdmissionHost,
+    Option<term_core::reservation::DiskObservation>,
+)> {
+    // Use one sample for CPU, memory and disk, and measure its age after
+    // waiting for both the sample and pressure locks.
+    let (sample, at) = {
+        let host = state.host.lock().unwrap_or_else(|p| p.into_inner());
+        (host.0.clone()?, host.1)
+    };
+    let pressure = *state
+        .pressure_level
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let now = clock();
+    let age = now.checked_sub(at)?;
+    let (total_bytes, available_bytes) = placement_memory_values(
+        &sample.physical_total_bytes,
+        &sample.physical_available_bytes,
+    )?;
+    if state.reconciliation_required.load(AtomicOrdering::Acquire)
+        || !cpu_observation_eligible(
+            &sample.cpu_cores_used,
+            sample.logical_cpu_count,
+            sample.cpu_pressure,
+            Some(age),
+            state.ledger.config().telemetry_stale_ms,
+            cpu_slots,
+        )
+    {
+        return None;
+    }
+    let disk = crate::retention::placement_journal_disk_from_sample(
+        &sample,
+        at,
+        now,
+        &state.paths.journals_dir(),
+    );
+    let host = term_core::AdmissionHost {
+        total_bytes,
+        available_bytes: Some(available_bytes),
+        sample_age_ms: age,
+        reconciliation_required: false,
+        pressure,
+    };
+    Some((host, disk))
+}
+
+struct ShellReservationRollback<'a> {
+    state: &'a Arc<DaemonState>,
+    workload_id: Option<WorkloadId>,
+}
+
+impl Drop for ShellReservationRollback<'_> {
+    fn drop(&mut self) {
+        if let Some(workload_id) = &self.workload_id {
+            release_reservation(self.state, workload_id);
+        }
+    }
+}
+
+/// Kill a spawned shell whose launch failed after `PtyHandle::spawn`, then
+/// reap it. The group step of `cleanup_pty`
 /// is a no-op for shells. The reap is bounded: a stuck child must not block
 /// the launch reply, but an unreaped one lingers as a zombie.
 fn kill_and_reap_shell(
@@ -475,22 +1222,22 @@ fn launch_managed(
     // 대기열에 먼저 온 요청이 있으면 직접 승인으로 새치기하지 않는다 —
     // 대기열로 보내 스케줄러의 순서(우선순위·대기 시간·추월 규칙)에 맡긴다
     // (높은 우선순위면 다음 틱에 바로 시작한다).
-    let host = state.admission_host();
+    // Keep a denied managed request ahead of later direct reservations until
+    // its queue entry is published (or its persistence fails).
+    let admission_guard = state.admission_gate.lock().unwrap_or_else(|p| p.into_inner());
+    // A concurrent copy may have recorded the request while this one waited
+    // for the gate. Resolve it before checking queue capacity.
+    match state.storage.resolve_request(&request.request_id, &launch_request_fingerprint(request, false, false, false, None)) {
+        Ok(RequestResolution::Existing { workload_id, state: ws, .. }) => return existing_outcome(state, &workload_id, ws),
+        Ok(RequestResolution::Conflict) => return Err(RpcError::new(ErrorCode::RequestConflict, "request id already recorded with a different fingerprint")),
+        Ok(RequestResolution::New) => {}
+        Err(error) => return Err(storage_error(error)),
+    }
     let admission = AdmissionRequest {
         reservation_bytes: policy.reservation_bytes.get(),
         cpu_slots: policy.cpu_slots,
     };
-    let queued_ahead = state.queue.snapshot().first().map(|head| {
-        head.wait_reason
-            .filter(|reason| *reason != QueueReason::Admit)
-            .unwrap_or(QueueReason::WaitConcurrency)
-    });
-    let admitted = match queued_ahead {
-        Some(reason) => Err(CoreError::AdmissionDenied { reason }),
-        None => state
-            .ledger
-            .try_admit_and_reserve(&host, workload_id.clone(), admission),
-    };
+    let admitted = admit_direct_managed(state, &workload_id, admission);
     match admitted {
         Ok(_) => {}
         Err(CoreError::AdmissionDenied {
@@ -503,12 +1250,17 @@ fn launch_managed(
                 "request exceeds the managed budget or CPU slot capacity",
             ));
         }
-        Err(CoreError::AdmissionDenied { reason }) => {
+        Err(CoreError::AdmissionDenied { reason: _ }) => {
             // Wait state: create the workload QUEUED + queue entry; launch
             // returns the queue result immediately (spec §4). A concurrent
             // duplicate may have recorded this request in between — resolve
             // to the existing workload instead of a phantom queue entry.
-            match record_intent(state, request, &policy, &workload_id, &session_id) {
+            // A held queue slot prevents a concurrent requeue from consuming
+            // capacity after the intent has been persisted.
+            let queue_slot = state.queue.reserve_slot(
+                workload_id.clone(), request.request_id.clone(), request.priority,
+            ).map_err(core_error)?;
+            match record_intent(state, request, &policy, &workload_id, &session_id, false, false, false, None) {
                 Ok(RecordOutcome::Created) => {}
                 Ok(RecordOutcome::Existing {
                     workload_id: existing,
@@ -527,13 +1279,8 @@ fn launch_managed(
                 Some(descriptor),
                 claude_provider.as_ref(),
             );
-            enqueue_workload(
-                state,
-                &workload_id,
-                &request.request_id,
-                request.priority,
-                reason,
-            );
+            queue_slot.commit();
+            state.broadcast_queue_changed();
             return Ok(LaunchOutcome {
                 workload_id,
                 session_id,
@@ -544,10 +1291,11 @@ fn launch_managed(
         }
         Err(e) => return Err(core_error(e)),
     }
+    drop(admission_guard);
 
     // Admitted: persist intent FIRST (§7.1 invariant: intent commit before
     // STARTING commit before any child exists).
-    match record_intent(state, request, &policy, &workload_id, &session_id) {
+    match record_intent(state, request, &policy, &workload_id, &session_id, false, false, false, None) {
         Ok(RecordOutcome::Created) => {}
         Ok(RecordOutcome::Existing {
             workload_id: existing,
@@ -591,6 +1339,24 @@ fn launch_managed(
     })
 }
 
+fn admit_direct_managed(
+    state: &DaemonState,
+    workload_id: &WorkloadId,
+    admission: AdmissionRequest,
+) -> Result<term_core::ReservationGuard, CoreError> {
+    state.queue.when_empty(|| {
+        // Re-read after both queue and ledger locks have been acquired.
+        state.ledger.try_admit_and_reserve_revalidated(workload_id.clone(), admission, || {
+            Some(state.admission_host())
+        })
+    }).unwrap_or_else(|| {
+        let reason = state.queue.snapshot().first().and_then(|head| head.wait_reason)
+            .filter(|reason| *reason != QueueReason::Admit)
+            .unwrap_or(QueueReason::WaitConcurrency);
+        Err(CoreError::AdmissionDenied { reason })
+    })
+}
+
 /// The gated launch sequence (spec `02-runner.md` §3, normative order).
 /// Runs on a blocking thread; every failure path cleans group + helper and
 /// releases the reservation exactly once.
@@ -598,13 +1364,39 @@ fn start_managed_admitted(
     state: &Arc<DaemonState>,
     workload_id: &WorkloadId,
 ) -> Result<WorkloadState, RpcError> {
+    start_managed_admitted_after_starting(state, workload_id, || {})
+}
+
+fn start_managed_admitted_after_starting(
+    state: &Arc<DaemonState>,
+    workload_id: &WorkloadId,
+    after_starting: impl FnOnce(),
+) -> Result<WorkloadState, RpcError> {
+    start_managed_admitted_with_hooks(state, workload_id, || {}, after_starting)
+}
+
+fn start_managed_admitted_with_hooks(
+    state: &Arc<DaemonState>,
+    workload_id: &WorkloadId,
+    before_starting_publish: impl FnOnce(),
+    after_starting: impl FnOnce(),
+) -> Result<WorkloadState, RpcError> {
     // (1) Storage: STARTING commit (the intent row already exists QUEUED).
     state.storage.mark_starting(workload_id).map_err(|e| {
-        release_reservation(state, workload_id);
+        interrupt_queued_after_starting_failure(state, workload_id);
         storage_error(e)
     })?;
-    set_entry_state(state, workload_id, WorkloadState::Starting);
+    before_starting_publish();
+    if let Some(entry) = state.workload_entry(workload_id) {
+        let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+        // A cancellation may publish STOPPING after the durable STARTING
+        // transition but before this in-memory update.
+        if guard.state == WorkloadState::Queued {
+            guard.state = WorkloadState::Starting;
+        }
+    }
     state.workload_state_changed(workload_id);
+    after_starting();
 
     // 라우팅 여부도 같은 잠금에서 읽는다: 대기열에서 깨어난 실행은
     // `ResolvedClaudeProvider`를 더는 갖고 있지 않고 엔트리만 남아 있다.
@@ -614,6 +1406,7 @@ fn start_managed_admitted(
             (guard.descriptor.clone(), guard.claude_provider.is_some())
         }
         None => {
+            fail_unstarted_managed(state, workload_id, "workload vanished");
             return Err(RpcError::new(
                 ErrorCode::InvalidArgument,
                 "workload vanished",
@@ -621,7 +1414,7 @@ fn start_managed_admitted(
         }
     };
     let Some(descriptor) = descriptor else {
-        release_reservation(state, workload_id);
+        fail_unstarted_managed(state, workload_id, "descriptor missing");
         return Err(RpcError::new(
             ErrorCode::InvalidArgument,
             "descriptor missing",
@@ -918,7 +1711,17 @@ fn start_managed_admitted(
         },
     };
     if let Err(e) = state.storage.save_group_identity(ownership) {
-        tracing::warn!(workload = %workload_id, error = %e, "saving ownership row failed");
+        // The helper has not been released yet. Do not start a target whose
+        // ownership cannot be recovered after a daemon restart.
+        let _ = gate.abort();
+        cleanup_pty(state, workload_id, &pty);
+        fail_workload(
+            state,
+            workload_id,
+            ErrorCode::DaemonUnavailable,
+            "saving ownership row failed",
+        );
+        return Err(storage_error(e));
     }
 
     // (9) Single-use RELEASE.
@@ -1182,6 +1985,10 @@ fn record_intent(
     policy: &LaunchPolicy,
     workload_id: &WorkloadId,
     session_id: &SessionId,
+    reserved_shell: bool,
+    guarded_arch: bool,
+    gpu: bool,
+    disk_bytes: Option<u64>,
 ) -> Result<RecordOutcome, RpcError> {
     let (task_id, attempt_id) = if request.mode == LaunchMode::Managed {
         (Some(TaskId::generate()), Some(AttemptId::generate()))
@@ -1191,7 +1998,7 @@ fn record_intent(
     let intent = LaunchIntent {
         request_id: request.request_id.clone(),
         method: RequestMethod::Launch,
-        fingerprint: launch_fingerprint(request),
+        fingerprint: launch_request_fingerprint(request, reserved_shell, guarded_arch, gpu, disk_bytes),
         title: title_of(request),
         task_id,
         attempt_id,
@@ -1247,6 +2054,7 @@ fn register_workload(
         priority: request.priority,
         descriptor,
         queue_reason: None,
+        starting_recovery_at: None,
         cancel_requested: false,
         root_exited: false,
         exit_code: None,
@@ -1284,25 +2092,6 @@ fn register_workload(
         .insert(workload_id, Arc::clone(&entry));
     state.bump_revision();
     entry
-}
-
-fn enqueue_workload(
-    state: &Arc<DaemonState>,
-    workload_id: &WorkloadId,
-    request_id: &RequestId,
-    priority: Priority,
-    _reason: QueueReason,
-) {
-    if let Err(e) = state
-        .queue
-        .enqueue(workload_id.clone(), request_id.clone(), priority)
-    {
-        tracing::error!(workload = %workload_id, error = %e, "queue enqueue failed");
-    }
-    // The wait reason is NOT stamped here: the scheduler owns it (03 §3
-    // "Last computed wait reason, when the scheduler evaluated it") and its
-    // first pass broadcasts queue.changed with the reason attached.
-    state.broadcast_queue_changed();
 }
 
 /// SPAWN_FAILED carrying what the UI needs to decide whether another shell
@@ -1406,7 +2195,7 @@ fn fail_workload(
 ) {
     cleanup_group(state, workload_id);
     release_reservation(state, workload_id);
-    let _ = state.storage.mark_terminal(
+    let recorded = state.storage.mark_terminal(
         workload_id,
         WorkloadState::Failed,
         None,
@@ -1414,8 +2203,10 @@ fn fail_workload(
     );
     if let Some(entry) = state.workload_entry(workload_id) {
         let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
-        guard.state = WorkloadState::Failed;
-        guard.last_error_code = Some(code_as_str(code));
+        if recorded.is_ok() && !guard.state.is_terminal() {
+            guard.state = WorkloadState::Failed;
+            guard.last_error_code = Some(code_as_str(code));
+        }
         // 실패한 런치는 argv/env 원문을 더 붙들 이유가 없다. redactor(토큰
         // 사본)도 같이 놓는다 — 액터가 자기 Arc를 따로 쥐고 있다.
         guard.descriptor = None;
@@ -1424,7 +2215,108 @@ fn fail_workload(
     close_agent_sessions(state, workload_id);
     tracing::warn!(workload = %workload_id, code = code_as_str(code), message, "launch failed");
     state.workload_state_changed(workload_id);
-    state.note_workload_terminal(workload_id);
+    match recorded {
+        Ok(()) => state.note_workload_terminal(workload_id),
+        Err(error) => {
+            state.gateway.forget_workload(workload_id);
+            tracing::warn!(workload = %workload_id, %error, "could not record launch failure");
+        }
+    }
+}
+
+/// No group or child exists yet, so return the reservation even if the
+/// durable failure transition cannot be written. Only mirror a committed
+/// terminal state; an existing terminal result must never be overwritten.
+fn fail_unstarted_managed(state: &Arc<DaemonState>, workload_id: &WorkloadId, reason: &str) {
+    release_reservation(state, workload_id);
+    let failure = state.storage.mark_terminal(
+        workload_id,
+        WorkloadState::Failed,
+        None,
+        Some(code_as_str(ErrorCode::InvalidArgument)),
+    );
+    let terminal = match failure {
+        Ok(()) => Ok(WorkloadState::Failed),
+        Err(term_storage::StorageError::InvalidState { from: WorkloadState::Stopping, .. }) => {
+            state.storage.interrupt_unstarted_stopping(workload_id, code_as_str(ErrorCode::InvalidArgument))
+                .map(|()| WorkloadState::Interrupted)
+        }
+        Err(error) => Err(error),
+    };
+    match terminal {
+        Ok(terminal) => {
+            if let Some(entry) = state.workload_entry(workload_id) {
+                let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+                if !guard.state.is_terminal() {
+                    guard.state = terminal;
+                    guard.last_error_code = Some(code_as_str(ErrorCode::InvalidArgument));
+                    guard.descriptor = None;
+                    guard.redactor = None;
+                }
+            }
+            close_agent_sessions(state, workload_id);
+            state.workload_state_changed(workload_id);
+            state.note_workload_terminal(workload_id);
+        }
+        Err(error) => tracing::warn!(workload = %workload_id, %error, reason, "could not record unstarted managed failure"),
+    }
+}
+
+/// If STARTING cannot be recorded after admission, the queue entry has
+/// already been picked. Interrupt only a still-queued durable intent; a
+/// failed or ambiguous recovery write must not invent a terminal result.
+fn interrupt_queued_after_starting_failure(state: &Arc<DaemonState>, workload_id: &WorkloadId) {
+    let _gate = state.admission_gate.lock().unwrap_or_else(|p| p.into_inner());
+    release_reservation(state, workload_id);
+    attempt_queued_starting_interruption(state, workload_id, Instant::now());
+}
+
+/// Called by the scheduler only for marked jobs; never re-launches them.
+pub(crate) fn retry_queued_starting_failure(state: &Arc<DaemonState>, workload_id: &WorkloadId, now: Instant) {
+    let _gate = state.admission_gate.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(entry) = state.workload_entry(workload_id) else { return };
+    {
+        let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.state != WorkloadState::Queued || guard.cancel_requested {
+            guard.starting_recovery_at = None;
+            return;
+        }
+        if !guard.starting_recovery_at.is_some_and(|at| at <= now) { return; }
+    }
+    attempt_queued_starting_interruption(state, workload_id, now);
+}
+
+fn attempt_queued_starting_interruption(state: &Arc<DaemonState>, workload_id: &WorkloadId, now: Instant) {
+    match state.storage.interrupt_unstarted_queued(workload_id, "STARTING_WRITE_FAILED".into()) {
+        Ok(()) => {
+            if let Some(entry) = state.workload_entry(workload_id) {
+                let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+                guard.starting_recovery_at = None;
+                if !guard.state.is_terminal() {
+                    guard.state = WorkloadState::Interrupted;
+                    guard.last_error_code = Some("STARTING_WRITE_FAILED".into());
+                    guard.descriptor = None;
+                    guard.redactor = None;
+                }
+            }
+            close_agent_sessions(state, workload_id);
+            state.workload_state_changed(workload_id);
+            state.note_workload_terminal(workload_id);
+        }
+        Err(error) => {
+            if let Some(entry) = state.workload_entry(workload_id) {
+                let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+                guard.starting_recovery_at = if !matches!(error, term_storage::StorageError::InvalidState { .. })
+                    && guard.state == WorkloadState::Queued && !guard.cancel_requested
+                {
+                    Some(now + Duration::from_secs(5))
+                } else {
+                    None
+                };
+            }
+            tracing::warn!(workload = %workload_id, %error, "could not interrupt queued workload after starting write failure");
+        }
+    }
 }
 
 /// 이 pane에서 아직 열려 있는 에이전트 세션 행을 모두 닫는다(spec §8의
@@ -1503,9 +2395,8 @@ pub fn journal_error_code(error: &str) -> Option<&'static str> {
 
 /// Build the registry `SessionEntry`, then start the actor with daemon-side
 /// adapters (the delivery pump starts with the first attach). A journal-open
-/// failure fails the workload here (group teardown + reservation release)
-/// and returns `Err` so the caller kills the already-spawned PTY child
-/// instead of leaving it unsupervised.
+/// failure kills an unsupervised shell before failing the workload. Managed
+/// groups follow their existing group teardown and helper cleanup path.
 #[allow(clippy::too_many_arguments)]
 fn start_session_actor(
     state: &Arc<DaemonState>,
@@ -1542,6 +2433,9 @@ fn start_session_actor(
         Ok(pair) => pair,
         Err(e) => {
             tracing::error!(session = %session_id, error = %e, "journal open failed; session cannot start");
+            if group.is_none() {
+                kill_and_reap_shell(state, workload_id, &pty);
+            }
             fail_workload(
                 state,
                 workload_id,
@@ -1593,12 +2487,30 @@ fn start_session_actor(
     // 스레드가 없다), 배달 펌프는 첫 attach가 `ensure_pump`로 띄운다 — 뷰가
     // 없는 세션에는 펌프 스레드도 없다.
 
+    #[cfg(unix)]
+    let reserved_direct_shell = state.workload_entry(workload_id).is_some_and(|entry| {
+        let entry = entry.lock().unwrap_or_else(|p| p.into_inner());
+        entry.reserved && entry.mode == LaunchMode::Shell
+    });
+    #[cfg(unix)]
+    let reserved_watch = if reserved_direct_shell && group.is_none() {
+        state.shell_identity(workload_id).map(|root| crate::reserved_session::ReservedSessionWatch::new(
+            root, workload_id.clone(), Arc::clone(&state.storage),
+        ))
+    } else { None };
     let cleanup = Arc::new(SessionFinalizer {
         state: Arc::clone(state),
         workload_id: workload_id.clone(),
+        #[cfg(unix)]
+        reserved_watch: reserved_watch.clone(),
     });
     let descendants: Arc<dyn term_pty::actor::DescendantWatch> = match group {
         Some(group) => Arc::new(GroupWatch::new(Arc::clone(&state.platform), group)),
+        #[cfg(unix)]
+        None if reserved_direct_shell => match reserved_watch {
+            Some(watcher) => watcher,
+            None => Arc::new(crate::reserved_session::UnknownReservedSession),
+        },
         None => Arc::new(term_pty::actor::NoDescendants),
     };
 
@@ -1639,14 +2551,18 @@ fn start_session_actor(
 struct SessionFinalizer {
     state: Arc<DaemonState>,
     workload_id: WorkloadId,
+    #[cfg(unix)]
+    reserved_watch: Option<Arc<crate::reserved_session::ReservedSessionWatch>>,
 }
 
 impl term_pty::actor::SessionCleanup for SessionFinalizer {
     fn teardown(&self, info: &TeardownInfo) {
-        finalize_session(
+        finalize_session_inner(
             Arc::clone(&self.state),
             self.workload_id.clone(),
             info.clone(),
+            #[cfg(unix)]
+            self.reserved_watch.clone(),
         );
     }
 }
@@ -1654,6 +2570,13 @@ impl term_pty::actor::SessionCleanup for SessionFinalizer {
 /// Terminal finalization: root-exit bookkeeping, DRAINING → terminal,
 /// reservation release, sampler untrack, group teardown, events.
 pub fn finalize_session(state: Arc<DaemonState>, workload_id: WorkloadId, info: TeardownInfo) {
+    finalize_session_inner(state, workload_id, info, #[cfg(unix)] None);
+}
+
+fn finalize_session_inner(
+    state: Arc<DaemonState>, workload_id: WorkloadId, info: TeardownInfo,
+    #[cfg(unix)] reserved_watch: Option<Arc<crate::reserved_session::ReservedSessionWatch>>,
+) {
     // 세션이 끝났다: 이 세션을 향한 pending 예약은 이제 발사할 수 없다.
     // 지금 건너뛰지 않으면 다음 만료 시각까지 목록에 pending으로 남는다.
     // 클레임 중(`firing`)인 행은 건드리지 않는다 — 그 시도는 죽는 PTY에
@@ -1771,6 +2694,17 @@ pub fn finalize_session(state: Arc<DaemonState>, workload_id: WorkloadId, info: 
         .and_then(|e| e.lock().unwrap_or_else(|p| p.into_inner()).group.clone())
         .and_then(|group| state.platform.oom_kill_count(&group));
 
+    #[cfg(unix)]
+    if mode == LaunchMode::Shell && reserved && info.descendants_remaining {
+        // Cancellation can close the actor while descendants still exist.
+        // Keep the reservation until the PTY session is observed empty.
+        spawn_reserved_session_watcher(
+            Arc::clone(&state), workload_id, session_id, info.cancelled,
+            exit_code, journal_stop_code.map(str::to_string), oom_kill_count, reserved_watch,
+        );
+        return;
+    }
+
     if info.descendants_remaining && !info.cancelled {
         // Root gone, owned descendants alive: keep RUNNING, flag
         // root_exited, watch the group until it empties (spec §5).
@@ -1800,6 +2734,44 @@ pub fn finalize_session(state: Arc<DaemonState>, workload_id: WorkloadId, info: 
         journal_stop_code.map(str::to_string),
         oom_kill_count,
     );
+}
+
+#[cfg(unix)]
+fn spawn_reserved_session_watcher(
+    state: Arc<DaemonState>,
+    workload_id: WorkloadId,
+    session_id: SessionId,
+    cancelled: bool,
+    exit_code: Option<i32>,
+    journal_stop_code: Option<String>,
+    oom_kill_count: Option<u64>,
+    reserved_watch: Option<Arc<crate::reserved_session::ReservedSessionWatch>>,
+) {
+    let Some(root) = state.shell_identity(&workload_id) else {
+        tracing::warn!(workload = %workload_id, "reserved session identity unavailable; keeping reservation");
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name(format!("reserved-session-{workload_id}"))
+        .spawn(move || {
+            let shutdown = state.shutdown.subscribe();
+            loop {
+                // Keep the storage row non-terminal for crash reconciliation.
+                if *shutdown.borrow() { return; }
+                let empty = reserved_watch.as_ref().map_or_else(
+                    || crate::reserved_session::live_session_members(&root) == Some(0),
+                    |watch| watch.is_empty(),
+                );
+                if empty {
+                    finish_workload(&state, &workload_id, &session_id, cancelled, exit_code, false, true, journal_stop_code, oom_kill_count);
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not start reserved session watcher; keeping reservation");
+    }
 }
 
 fn preferred_exit_code(
@@ -2196,6 +3168,42 @@ pub fn cancel_workload(
     cancel_workload_with_force(state, workload_id, false)
 }
 
+/// Cancel only a workload whose durable state is still QUEUED. A scheduler
+/// that committed STARTING first wins; this path must never stop that process.
+pub fn cancel_queued_workload(
+    state: Arc<DaemonState>,
+    workload_id: &WorkloadId,
+) -> Result<WorkloadState, RpcError> {
+    let _gate = state.admission_gate.lock().unwrap_or_else(|p| p.into_inner());
+    let entry = state.workload_entry(workload_id)
+        .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "workload not found"))?;
+    let current = entry.lock().unwrap_or_else(|p| p.into_inner()).state;
+    if current == WorkloadState::Cancelled {
+        return Ok(current);
+    }
+    if current != WorkloadState::Queued {
+        return Err(RpcError::new(ErrorCode::InvalidState, "workload is no longer queued"));
+    }
+    // The storage writer serializes this compare-and-transition with STARTING.
+    // Do not remove the queue entry or release resources when it fails.
+    state.storage.cancel_queued(workload_id).map_err(storage_error)?;
+    {
+        let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+        guard.state = WorkloadState::Cancelled;
+        guard.cancel_requested = true;
+        guard.descriptor = None;
+        guard.redactor = None;
+    }
+    state.queue.cancel(workload_id);
+    let _ = state.storage.set_cancel_requested(workload_id, true);
+    release_reservation(&state, workload_id);
+    close_agent_sessions(&state, workload_id);
+    state.broadcast_queue_changed();
+    state.workload_state_changed(workload_id);
+    state.note_workload_terminal(workload_id);
+    Ok(WorkloadState::Cancelled)
+}
+
 /// Force cancellation skips the grace period and signals the entire owned group.
 pub fn cancel_workload_with_force(
     state: Arc<DaemonState>,
@@ -2214,9 +3222,18 @@ pub fn cancel_workload_with_force(
         return Ok(state_now);
     }
     let mut state_now = state_now;
+    // Publication holds the same gate until the persisted queued workload is
+    // in the queue. Do not cancel the registry entry halfway through it.
+    let queued_gate = if state_now == WorkloadState::Queued {
+        Some(state.admission_gate.lock().unwrap_or_else(|p| p.into_inner()))
+    } else {
+        None
+    };
+    if queued_gate.is_some() {
+        state_now = entry_arc.lock().unwrap_or_else(|p| p.into_inner()).state;
+        if state_now.is_terminal() { return Ok(state_now); }
+    }
     if state_now == WorkloadState::Queued {
-        state.queue.cancel(workload_id);
-        let _ = state.storage.set_cancel_requested(workload_id, true);
         // 스토리지의 종료 기록이 먼저다. 스케줄러가 방금 STARTING으로
         // 올렸으면(INVALID_STATE) 이 취소는 활성 경로로 넘어간다 — 예전엔
         // 레지스트리만 CANCELLED가 되고 진행 중인 런치의 예약을 풀어
@@ -2226,6 +3243,8 @@ pub fn cancel_workload_with_force(
             .mark_terminal(workload_id, WorkloadState::Cancelled, None, None)
         {
             Ok(()) => {
+                state.queue.cancel(workload_id);
+                let _ = state.storage.set_cancel_requested(workload_id, true);
                 {
                     let mut guard = entry_arc.lock().unwrap_or_else(|p| p.into_inner());
                     guard.state = WorkloadState::Cancelled;
@@ -2241,6 +3260,7 @@ pub fn cancel_workload_with_force(
                 return Ok(WorkloadState::Cancelled);
             }
             Err(term_storage::StorageError::InvalidState { .. }) => {
+                state.queue.cancel(workload_id);
                 tracing::debug!(
                     workload = %workload_id,
                     "cancel raced the scheduler admit; stopping the starting workload"
@@ -2259,6 +3279,7 @@ pub fn cancel_workload_with_force(
             Err(e) => return Err(storage_error(e)),
         }
     }
+    drop(queued_gate);
 
     // Active (STARTING/RUNNING/STOPPING/DRAINING).
     let _ = state.storage.set_cancel_requested(workload_id, true);
@@ -2394,13 +3415,19 @@ pub fn request_stop(state: &Arc<DaemonState>, workload_id: &WorkloadId) {
             // Surviving processes are orphaned to the OS — nothing running as
             // this daemon can kill them — but the workload itself stops
             // occupying a stop/admission slot forever.
-            let (session_id, reserved) = match state.workload_entry(&workload_id) {
+            let (session_id, reserved, mode) = match state.workload_entry(&workload_id) {
                 Some(entry) => {
                     let guard = entry.lock().unwrap_or_else(|p| p.into_inner());
-                    (guard.session_id.clone(), guard.reserved)
+                    (guard.session_id.clone(), guard.reserved, guard.mode)
                 }
                 None => return,
             };
+            if mode == LaunchMode::Shell && reserved {
+                // The reserved-session watcher owns release. A timeout is
+                // not evidence that its observed descendants have exited.
+                tracing::warn!(workload = %workload_id, "reserved shell still has unconfirmed descendants; retaining reservation");
+                return;
+            }
             tracing::warn!(
                 workload = %workload_id,
                 "workload did not reach terminal after force stop; finalizing with stranded members"
@@ -2474,6 +3501,7 @@ pub fn stop_all_workloads(state: &Arc<DaemonState>) {
 pub fn start_admitted(state: Arc<DaemonState>, workload_id: WorkloadId) {
     {
         let Some(entry) = state.workload_entry(&workload_id) else {
+            release_reservation(&state, &workload_id);
             return;
         };
         let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2514,6 +3542,1111 @@ pub fn storage_error(e: term_storage::StorageError) -> RpcError {
 
 pub fn core_error(e: CoreError) -> RpcError {
     RpcError::new(e.rpc_code(), e.to_string())
+}
+
+#[cfg(test)]
+mod placement_cpu_tests {
+    use super::*;
+    use term_contracts::metrics::{Metric, PressureLevel};
+
+    #[test]
+    fn launch_failure_storage_outage_does_not_invent_terminal_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let policy = LaunchPolicy { reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(), cpu_slots: 1,
+            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+            "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
+            "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
+            "cols": 80, "rows": 24, "priority": 1, "policy": policy,
+        })).unwrap();
+        let id = WorkloadId::generate();
+        let session = SessionId::generate();
+        record_intent(&state, &request, &policy, &id, &session, false, false, false, None).unwrap();
+        let entry = register_workload(&state, &request, policy, id.clone(), session, None, None);
+        state.storage.mark_starting(&id).unwrap();
+        entry.lock().unwrap().state = WorkloadState::Starting;
+        state.ledger.reserve(id.clone(), 1024, 1).unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("data/iyagi.db")).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_launch_failure BEFORE UPDATE OF state ON workloads WHEN NEW.state = 'FAILED' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+
+        fail_workload(&state, &id, ErrorCode::SpawnFailed, "injected launch failure");
+        assert!(!state.ledger.is_active(&id));
+        assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Starting);
+        assert_eq!(entry.lock().unwrap().state, WorkloadState::Starting);
+        assert!(!state.finished_workloads.lock().unwrap().contains(&id));
+        db.execute_batch("DROP TRIGGER reject_launch_failure;").unwrap();
+        fail_workload(&state, &id, ErrorCode::SpawnFailed, "retry after storage recovery");
+        assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Failed);
+        assert_eq!(entry.lock().unwrap().state, WorkloadState::Failed);
+        assert!(state.finished_workloads.lock().unwrap().contains(&id));
+    }
+
+    #[test]
+    fn admitted_queued_workload_starting_write_failure_is_not_stranded() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let policy = LaunchPolicy { reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(), cpu_slots: 1,
+            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let db = rusqlite::Connection::open(dir.path().join("data/iyagi.db")).unwrap();
+        for (reject_recovery, cancel_before_retry) in [(false, false), (true, false), (true, true)] {
+            let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+                "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
+                "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
+                "cols": 80, "rows": 24, "priority": 1, "policy": policy,
+            })).unwrap();
+            let id = WorkloadId::generate();
+            let session = SessionId::generate();
+            record_intent(&state, &request, &policy, &id, &session, false, false, false, None).unwrap();
+            let descriptor = WorkloadDescriptor { workload_id: id.clone(), session_id: session.clone(),
+                cwd: request.cwd.clone(), program: request.program.clone(), argv: vec![], env_overrides: BTreeMap::new(),
+                cols: 80, rows: 24, policy: policy.clone() };
+            let entry = register_workload(&state, &request, policy.clone(), id.clone(), session, Some(descriptor), None);
+            state.queue.enqueue(id.clone(), request.request_id.clone(), Priority(1)).unwrap();
+            state.ledger.reserve(id.clone(), 1024, 1).unwrap();
+            assert_eq!(state.queue.pick_next(|_| QueueReason::Admit).picked.unwrap().workload_id, id);
+            let sql = if reject_recovery {
+                "CREATE TRIGGER reject_starting_test BEFORE UPDATE OF state ON workloads WHEN NEW.state IN ('STARTING', 'INTERRUPTED') BEGIN SELECT RAISE(ABORT, 'injected state failure'); END;"
+            } else {
+                "CREATE TRIGGER reject_starting_test BEFORE UPDATE OF state ON workloads WHEN NEW.state = 'STARTING' BEGIN SELECT RAISE(ABORT, 'injected starting failure'); END;"
+            };
+            db.execute_batch(sql).unwrap();
+            start_admitted(Arc::clone(&state), id.clone());
+            let expected = if reject_recovery { WorkloadState::Queued } else { WorkloadState::Interrupted };
+            assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, expected);
+            assert_eq!(entry.lock().unwrap().state, expected);
+            assert!(!state.ledger.is_active(&id));
+            assert!(!state.queue.snapshot().iter().any(|item| item.workload_id == id));
+            if !reject_recovery { assert!(entry.lock().unwrap().descriptor.is_none()); }
+            if reject_recovery {
+                {
+                    let mut guard = entry.lock().unwrap();
+                    assert!(guard.starting_recovery_at.is_some());
+                    guard.starting_recovery_at = Some(Instant::now());
+                }
+                crate::scheduler::tick(&state);
+                assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Queued);
+                assert!(!state.ledger.is_active(&id));
+            }
+            db.execute_batch("DROP TRIGGER reject_starting_test;").unwrap();
+            if reject_recovery {
+                if cancel_before_retry {
+                    assert_eq!(cancel_queued_workload(Arc::clone(&state), &id).unwrap(), WorkloadState::Cancelled);
+                }
+                {
+                    let mut guard = entry.lock().unwrap();
+                    assert!(guard.starting_recovery_at.is_some());
+                    guard.starting_recovery_at = Some(Instant::now());
+                }
+                crate::scheduler::tick(&state);
+                let recovered = if cancel_before_retry { WorkloadState::Cancelled } else { WorkloadState::Interrupted };
+                assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, recovered);
+                assert_eq!(entry.lock().unwrap().state, recovered);
+                assert!(!state.ledger.is_active(&id));
+                assert!(!state.queue.snapshot().iter().any(|item| item.workload_id == id));
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_before_starting_publish_keeps_stopping_when_recovery_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let policy = LaunchPolicy { reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(), cpu_slots: 1,
+            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+            "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
+            "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
+            "cols": 80, "rows": 24, "priority": 1, "policy": policy,
+        })).unwrap();
+        let id = WorkloadId::generate();
+        let session = SessionId::generate();
+        record_intent(&state, &request, &policy, &id, &session, false, false, false, None).unwrap();
+        let entry = register_workload(&state, &request, policy, id.clone(), session, None, None);
+        state.ledger.reserve(id.clone(), 1024, 1).unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("data/iyagi.db")).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_cancel_recovery BEFORE UPDATE OF state ON workloads WHEN NEW.state = 'INTERRUPTED' BEGIN SELECT RAISE(ABORT, 'injected recovery failure'); END;").unwrap();
+        let error = start_managed_admitted_with_hooks(&state, &id, || {
+            assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Starting);
+            assert_eq!(entry.lock().unwrap().state, WorkloadState::Queued);
+            assert_eq!(cancel_workload(Arc::clone(&state), &id).unwrap(), WorkloadState::Stopping);
+            assert_eq!(entry.lock().unwrap().state, WorkloadState::Stopping);
+        }, || {}).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        let stored = state.storage.workload_record(&id).unwrap().unwrap();
+        assert_eq!(stored.state, WorkloadState::Stopping);
+        assert!(stored.cancel_requested);
+        assert_eq!(entry.lock().unwrap().state, WorkloadState::Stopping);
+        assert!(!state.ledger.is_active(&id));
+        db.execute_batch("DROP TRIGGER reject_cancel_recovery;").unwrap();
+        fail_unstarted_managed(&state, &id, "retry after storage recovery");
+        assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Interrupted);
+        assert_eq!(entry.lock().unwrap().state, WorkloadState::Interrupted);
+    }
+
+    #[test]
+    fn missing_descriptor_cancelled_after_starting_recovers_without_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let policy = LaunchPolicy { reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(), cpu_slots: 1,
+            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let db = rusqlite::Connection::open(dir.path().join("data/iyagi.db")).unwrap();
+        for fail_interrupted_write in [false, true] {
+            let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+                "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
+                "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
+                "cols": 80, "rows": 24, "priority": 1, "policy": policy,
+            })).unwrap();
+            let id = WorkloadId::generate();
+            let session = SessionId::generate();
+            record_intent(&state, &request, &policy, &id, &session, false, false, false, None).unwrap();
+            let entry = register_workload(&state, &request, policy.clone(), id.clone(), session, None, None);
+            state.ledger.reserve(id.clone(), 1024, 1).unwrap();
+            if fail_interrupted_write {
+                db.execute_batch("CREATE TRIGGER reject_unstarted_interrupted BEFORE UPDATE OF state ON workloads WHEN NEW.state = 'INTERRUPTED' BEGIN SELECT RAISE(ABORT, 'injected interruption failure'); END;").unwrap();
+            }
+            let error = start_managed_admitted_after_starting(&state, &id, || {
+                assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Starting);
+                assert_eq!(cancel_workload(Arc::clone(&state), &id).unwrap(), WorkloadState::Stopping);
+                assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Stopping);
+            }).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            let expected = if fail_interrupted_write { WorkloadState::Stopping } else { WorkloadState::Interrupted };
+            let stored = state.storage.workload_record(&id).unwrap().unwrap();
+            assert_eq!(stored.state, expected);
+            assert!(stored.cancel_requested);
+            assert_eq!(entry.lock().unwrap().state, expected);
+            assert!(!state.ledger.is_active(&id));
+            if fail_interrupted_write {
+                db.execute_batch("DROP TRIGGER reject_unstarted_interrupted;").unwrap();
+                fail_unstarted_managed(&state, &id, "retry after storage recovery");
+                assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Interrupted);
+                assert_eq!(entry.lock().unwrap().state, WorkloadState::Interrupted);
+            }
+            fail_unstarted_managed(&state, &id, "duplicate cleanup");
+            assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Interrupted);
+            assert_eq!(entry.lock().unwrap().state, WorkloadState::Interrupted);
+        }
+    }
+
+    #[test]
+    fn managed_start_missing_entry_or_descriptor_releases_reservation_and_records_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let policy = LaunchPolicy { reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(), cpu_slots: 1,
+            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let db = rusqlite::Connection::open(dir.path().join("data/iyagi.db")).unwrap();
+        for (missing_entry, fail_terminal_write) in [(true, false), (false, false), (true, true), (false, true)] {
+            let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+                "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
+                "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
+                "cols": 80, "rows": 24, "priority": 1, "policy": policy,
+            })).unwrap();
+            let id = WorkloadId::generate();
+            let session = SessionId::generate();
+            record_intent(&state, &request, &policy, &id, &session, false, false, false, None).unwrap();
+            let entry = if missing_entry { None } else {
+                Some(register_workload(&state, &request, policy.clone(), id.clone(), session, None, None))
+            };
+            state.ledger.reserve(id.clone(), 1024, 1).unwrap();
+            if fail_terminal_write {
+                db.execute_batch("CREATE TRIGGER reject_missing_descriptor_failure BEFORE UPDATE OF state ON workloads WHEN NEW.state = 'FAILED' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+            }
+            assert_eq!(start_managed_admitted(&state, &id).unwrap_err().code, ErrorCode::InvalidArgument);
+            assert!(!state.ledger.is_active(&id), "missing_entry={missing_entry}, failed_write={fail_terminal_write}");
+            let expected = if fail_terminal_write { WorkloadState::Starting } else { WorkloadState::Failed };
+            let stored = state.storage.workload_record(&id).unwrap().unwrap();
+            assert_eq!(stored.state, expected);
+            if let Some(entry) = entry { assert_eq!(entry.lock().unwrap().state, expected); }
+            if fail_terminal_write { db.execute_batch("DROP TRIGGER reject_missing_descriptor_failure;").unwrap(); }
+        }
+    }
+
+    #[test]
+    fn combined_reservation_rechecks_sample_age_after_pressure_lock_wait() {
+        use std::sync::{atomic::AtomicU64, mpsc};
+        use term_contracts::metrics::DiskSample;
+        use term_contracts::U64String;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let mut sample = state.host.lock().unwrap().0.clone().unwrap();
+        sample.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
+        sample.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+        sample.cpu_cores_used = Metric::measured("test", 0.0);
+        sample.logical_cpu_count = 8;
+        sample.cpu_pressure = PressureLevel::Normal;
+        sample.disk_sample_age_ms = Some(0);
+        sample.disks = vec![DiskSample {
+            mount: "/".into(),
+            capacity_bytes: Metric::measured("test", U64String::new(20 << 30).unwrap()),
+            free_bytes: Metric::measured("test", U64String::new(10 << 30).unwrap()),
+        }];
+        let at = state.now_ms();
+        *state.host.lock().unwrap() = (Some(sample), at);
+        let initial = term_core::AdmissionHost {
+            total_bytes: 16 << 30, available_bytes: Some(12 << 30), sample_age_ms: 0,
+            reconciliation_required: false, pressure: PressureLevel::Normal,
+        };
+        let request = AdmissionRequest { reservation_bytes: 1 << 20, cpu_slots: 1 };
+        let id = WorkloadId::generate();
+        let pressure = state.pressure_level.lock().unwrap();
+        let now = Arc::new(AtomicU64::new(at));
+        let worker_now = Arc::clone(&now);
+        let worker_state = Arc::clone(&state);
+        let worker_id = id.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (clock_tx, clock_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            reserve_combined_from_snapshot(
+                &worker_state, &initial, &worker_id, request, 1 << 30,
+                Some(|| Some(vec!["mock-gpu".to_string()])),
+                || fresh_combined_placement_with_clock(&worker_state, 1, || {
+                    clock_tx.send(()).unwrap();
+                    worker_now.load(AtomicOrdering::SeqCst)
+                }),
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let called_while_blocked = clock_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+        now.store(at + state.ledger.config().telemetry_stale_ms + 1, AtomicOrdering::SeqCst);
+        drop(pressure);
+        let result = worker.join().unwrap();
+        assert!(!called_while_blocked, "sample age must be measured after waiting for pressure");
+        assert!(matches!(result, Err(term_core::reservation::DiskPlacementError::Admission(
+            CoreError::AdmissionDenied { reason: QueueReason::WaitTelemetry }
+        ))));
+        assert!(!state.ledger.is_active(&id));
+        assert_eq!(state.ledger.active_count(), 0);
+    }
+
+    #[test]
+    fn combined_reservation_never_mixes_memory_and_disk_from_different_samples() {
+        use term_contracts::metrics::DiskSample;
+        use term_contracts::U64String;
+        use term_core::reservation::DiskPlacementError;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let mut healthy = state.host.lock().unwrap().0.clone().unwrap();
+        healthy.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
+        healthy.physical_available_bytes =
+            Metric::measured("test", U64String::new(12 << 30).unwrap());
+        healthy.cpu_cores_used = Metric::measured("test", 0.0);
+        healthy.logical_cpu_count = 8;
+        healthy.cpu_pressure = PressureLevel::Normal;
+        healthy.disk_sample_age_ms = Some(0);
+        healthy.disks = vec![DiskSample {
+            mount: "/".into(),
+            capacity_bytes: Metric::measured("test", U64String::new(20 << 30).unwrap()),
+            free_bytes: Metric::measured("test", U64String::new(10 << 30).unwrap()),
+        }];
+        *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
+        let initial = term_core::AdmissionHost {
+            total_bytes: 16 << 30,
+            available_bytes: Some(12 << 30),
+            sample_age_ms: 0,
+            reconciliation_required: false,
+            pressure: PressureLevel::Normal,
+        };
+        let request = AdmissionRequest {
+            reservation_bytes: 1 << 20,
+            cpu_slots: 1,
+        };
+        let id = WorkloadId::generate();
+        let gpu = || Some(vec!["mock-gpu".to_string()]);
+        let mut disk_bad = healthy.clone();
+        disk_bad.disks[0].free_bytes = Metric::measured("test", U64String::new(1 << 30).unwrap());
+        let mut memory_bad = healthy.clone();
+        memory_bad.physical_available_bytes = Metric::unavailable("test", "lost");
+        for (first, second, expected) in [
+            (
+                disk_bad.clone(),
+                memory_bad.clone(),
+                DiskPlacementError::DiskUnavailable,
+            ),
+            (
+                memory_bad.clone(),
+                disk_bad.clone(),
+                DiskPlacementError::Admission(CoreError::AdmissionDenied {
+                    reason: QueueReason::WaitTelemetry,
+                }),
+            ),
+        ] {
+            *state.host.lock().unwrap() = (Some(first), state.now_ms());
+            let result = reserve_combined_from_snapshot(
+                &state,
+                &initial,
+                &id,
+                request,
+                1 << 30,
+                Some(gpu),
+                || {
+                    let observed = fresh_combined_placement(&state, 1);
+                    // Replace the source after capture, before the ledger consumes
+                    // its disk callback: each individual sample is unsuitable.
+                    *state.host.lock().unwrap() = (Some(second), state.now_ms());
+                    observed
+                },
+            );
+            assert_eq!(result, Err(expected));
+            assert!(!state.ledger.is_active(&id));
+            assert_eq!(state.ledger.gpu_availability(gpu).unwrap().available, 1);
+        }
+        *state.host.lock().unwrap() = (Some(healthy), state.now_ms());
+        let accepted = reserve_combined_from_snapshot(
+            &state,
+            &initial,
+            &id,
+            request,
+            1 << 30,
+            Some(gpu),
+            || fresh_combined_placement(&state, 1),
+        )
+        .unwrap();
+        assert_eq!(accepted.gpu_device.as_deref(), Some("mock-gpu"));
+        assert_eq!(accepted.disk.bytes, 1 << 30);
+        assert!(state.ledger.release(&id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gpu_change_after_reservation_stops_before_pty_and_releases_all_resources() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use term_contracts::metrics::DiskSample;
+        use term_contracts::U64String;
+
+        struct ChangingGpu {
+            calls: AtomicUsize,
+            change_binding: bool,
+        }
+        impl crate::state::GpuInventory for ChangingGpu {
+            fn devices(&self) -> Option<Vec<String>> {
+                let count = self.calls.fetch_add(1, Ordering::SeqCst);
+                if count > 0 && !self.change_binding {
+                    None
+                } else {
+                    Some(vec!["mock-gpu".into()])
+                }
+            }
+            fn cuda_visible_device(&self, _: &str) -> Option<String> {
+                Some(
+                    if self.change_binding && self.calls.load(Ordering::SeqCst) > 1 {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                    .into(),
+                )
+            }
+        }
+        struct StableGpu;
+        impl crate::state::GpuInventory for StableGpu {
+            fn devices(&self) -> Option<Vec<String>> {
+                Some(vec!["mock-gpu".into()])
+            }
+            fn cuda_visible_device(&self, _: &str) -> Option<String> {
+                Some("0".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let mut sample = state.host.lock().unwrap().0.clone().unwrap();
+        sample.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
+        sample.physical_available_bytes =
+            Metric::measured("test", U64String::new(12 << 30).unwrap());
+        sample.cpu_cores_used = Metric::measured("test", 0.0);
+        sample.logical_cpu_count = 8;
+        sample.cpu_pressure = PressureLevel::Normal;
+        sample.disk_sample_age_ms = Some(0);
+        sample.disks = vec![DiskSample {
+            mount: "/".into(),
+            capacity_bytes: Metric::measured("test", U64String::new(20 << 30).unwrap()),
+            free_bytes: Metric::measured("test", U64String::new(10 << 30).unwrap()),
+        }];
+        *state.host.lock().unwrap() = (Some(sample), state.now_ms());
+        *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
+        for disk in [None, Some(1 << 30)] {
+            for change_binding in [false, true] {
+                let provider = Arc::new(ChangingGpu {
+                    calls: AtomicUsize::new(0),
+                    change_binding,
+                });
+                *state.gpu_inventory.lock().unwrap() = Some(provider.clone());
+                let existing_sessions = state.storage.sessions().unwrap().len();
+                let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+                    "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/no-such-shell-for-gpu-test",
+                    "argv": [], "env_overrides": {}, "mode": "shell", "executor": {"kind":"local"},
+                    "cols": 80, "rows": 24, "priority": 1, "policy": { "reservation_bytes": "1048576", "cpu_slots": 1,
+                        "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+                })).unwrap();
+                let error = launch_shell(
+                    &state,
+                    &request,
+                    std::path::PathBuf::from("/tmp"),
+                    None,
+                    true,
+                    false,
+                    true,
+                    disk,
+                )
+                .unwrap_err();
+                assert_eq!(
+                    error.code,
+                    ErrorCode::CapabilityUnavailable,
+                    "disk={disk:?}, binding={change_binding}"
+                );
+                assert_eq!(
+                    error.details.unwrap()["reason_code"],
+                    "PLACEMENT_GPU_INVENTORY_UNAVAILABLE"
+                );
+                assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+                assert_eq!(state.ledger.active_count(), 0);
+                assert_eq!(state.storage.sessions().unwrap().len(), existing_sessions);
+            }
+            *state.gpu_inventory.lock().unwrap() = Some(Arc::new(StableGpu));
+            let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+                "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/no-such-shell-for-gpu-test",
+                "argv": [], "env_overrides": {}, "mode": "shell", "executor": {"kind":"local"},
+                "cols": 80, "rows": 24, "priority": 1, "policy": { "reservation_bytes": "1048576", "cpu_slots": 1,
+                    "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+            })).unwrap();
+            // A stable inventory is allowed past validation and reaches the
+            // deliberately missing executable without keeping the reservation.
+            let error = launch_shell(
+                &state,
+                &request,
+                std::path::PathBuf::from("/tmp"),
+                None,
+                true,
+                false,
+                true,
+                disk,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::SpawnFailed);
+            assert_eq!(state.ledger.active_count(), 0);
+        }
+    }
+
+    #[test]
+    fn direct_managed_admission_waits_for_trustworthy_total_memory() {
+        use term_contracts::metrics::MetricQuality;
+        use term_contracts::U64String;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let mut sample = state.host.lock().unwrap().0.clone().unwrap();
+        sample.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
+        sample.physical_total_bytes.quality = MetricQuality::Unavailable;
+        sample.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+        *state.host.lock().unwrap() = (Some(sample), state.now_ms());
+        *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
+        let id = WorkloadId::generate();
+        let request = AdmissionRequest { reservation_bytes: 1 << 20, cpu_slots: 1 };
+        assert!(matches!(admit_direct_managed(&state, &id, request),
+            Err(CoreError::AdmissionDenied { reason: QueueReason::WaitTelemetry })));
+        assert!(!state.ledger.is_active(&id));
+        state.host.lock().unwrap().0.as_mut().unwrap().physical_total_bytes.quality = MetricQuality::Estimated;
+        assert!(admit_direct_managed(&state, &id, request).is_ok());
+        assert!(state.ledger.release(&id));
+    }
+
+    #[test]
+    fn direct_managed_admission_rechecks_telemetry_after_ledger_wait() {
+        use std::sync::mpsc;
+        use term_contracts::U64String;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let mut sample = state.host.lock().unwrap().0.clone().unwrap();
+        sample.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
+        sample.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+        *state.host.lock().unwrap() = (Some(sample), state.now_ms());
+        *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
+        let admission = AdmissionRequest { reservation_bytes: 1 << 20, cpu_slots: 1 };
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let blocker_state = Arc::clone(&state);
+        let blocker = std::thread::spawn(move || blocker_state.ledger.try_admit_and_reserve_revalidated(
+            WorkloadId::generate(), AdmissionRequest { reservation_bytes: 0, cpu_slots: 0 }, || {
+                locked_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                None
+            },
+        ));
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let id = WorkloadId::generate();
+        let worker_id = id.clone();
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::spawn(move || admit_direct_managed(&worker_state, &worker_id, admission));
+        *state.pressure_level.lock().unwrap() = PressureLevel::Critical;
+        release_tx.send(()).unwrap();
+        blocker.join().unwrap().unwrap_err();
+        assert!(matches!(worker.join().unwrap(), Err(CoreError::AdmissionDenied { reason: QueueReason::WaitHostPressure })));
+        assert!(!state.ledger.is_active(&id));
+
+        let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+            "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
+            "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
+            "cols": 80, "rows": 24, "priority": 1, "policy": { "reservation_bytes": "1048576", "cpu_slots": 1,
+                "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null },
+        })).unwrap();
+        let queued = launch_managed(&state, &request, std::path::PathBuf::from("/tmp"), None).unwrap();
+        assert_eq!(queued.state, WorkloadState::Queued);
+        assert!(state.queue.snapshot().iter().any(|entry| entry.workload_id == queued.workload_id));
+        assert!(!state.ledger.is_active(&queued.workload_id));
+        assert!(matches!(admit_direct_managed(&state, &id, admission),
+            Err(CoreError::AdmissionDenied { reason: QueueReason::WaitConcurrency })));
+        assert!(!state.ledger.is_active(&id));
+        cancel_queued_workload(Arc::clone(&state), &queued.workload_id).unwrap();
+        *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
+        {
+            let mut host = state.host.lock().unwrap();
+            host.0.as_mut().unwrap().physical_available_bytes = Metric::measured("test", U64String::new(1 << 30).unwrap());
+            host.1 = state.now_ms();
+        }
+        assert!(matches!(admit_direct_managed(&state, &id, admission),
+            Err(CoreError::AdmissionDenied { reason: QueueReason::WaitMemoryHeadroom })));
+        assert!(!state.ledger.is_active(&id));
+        {
+            let mut host = state.host.lock().unwrap();
+            host.0.as_mut().unwrap().physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+            host.1 = state.now_ms();
+        }
+        state.reconciliation_required.store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(admit_direct_managed(&state, &id, admission),
+            Err(CoreError::AdmissionDenied { reason: QueueReason::WaitTelemetry })));
+        assert!(!state.ledger.is_active(&id));
+        state.reconciliation_required.store(false, std::sync::atomic::Ordering::Release);
+        assert!(admit_direct_managed(&state, &id, admission).is_ok());
+        assert!(state.ledger.release(&id));
+    }
+
+    #[test]
+    fn queued_cancel_storage_failure_preserves_queue_and_reservation_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let policy = LaunchPolicy { reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(), cpu_slots: 1,
+            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+            "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
+            "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
+            "cols": 80, "rows": 24, "priority": 1, "policy": policy,
+        })).unwrap();
+        let id = WorkloadId::generate();
+        let session = SessionId::generate();
+        record_intent(&state, &request, &policy, &id, &session, false, false, false, None).unwrap();
+        let entry = register_workload(&state, &request, policy, id.clone(), session, None, None);
+        state.queue.enqueue(id.clone(), request.request_id.clone(), Priority(1)).unwrap();
+        state.ledger.reserve(id.clone(), 1024, 1).unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("data/iyagi.db")).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_cancel BEFORE UPDATE OF state ON workloads WHEN NEW.state = 'CANCELLED' BEGIN SELECT RAISE(ABORT, 'injected cancel failure'); END;").unwrap();
+
+        assert!(cancel_workload(Arc::clone(&state), &id).is_err());
+        let stored = state.storage.workload_record(&id).unwrap().unwrap();
+        assert_eq!(stored.state, WorkloadState::Queued);
+        assert!(!stored.cancel_requested);
+        assert_eq!(entry.lock().unwrap().state, WorkloadState::Queued);
+        assert!(!entry.lock().unwrap().cancel_requested);
+        assert!(state.queue.snapshot().iter().any(|item| item.workload_id == id));
+        assert!(state.ledger.is_active(&id));
+
+        db.execute_batch("DROP TRIGGER reject_cancel;").unwrap();
+        assert_eq!(cancel_workload(Arc::clone(&state), &id).unwrap(), WorkloadState::Cancelled);
+        assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Cancelled);
+        assert!(!state.queue.snapshot().iter().any(|item| item.workload_id == id));
+        assert!(!state.ledger.is_active(&id));
+    }
+
+    #[test]
+    fn queued_cancel_is_atomic_against_start_and_preserves_reservations_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let policy = LaunchPolicy { reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(), cpu_slots: 1,
+            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        for durable in [WorkloadState::Queued, WorkloadState::Starting, WorkloadState::Draining] {
+            let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+                "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
+                "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
+                "cols": 80, "rows": 24, "priority": 1, "policy": policy,
+            })).unwrap();
+            let id = WorkloadId::generate();
+            let session = SessionId::generate();
+            record_intent(&state, &request, &policy, &id, &session, false, false, false, None).unwrap();
+            let entry = register_workload(&state, &request, policy.clone(), id.clone(), session, None, None);
+            state.queue.enqueue(id.clone(), request.request_id.clone(), Priority(1)).unwrap();
+            state.ledger.reserve(id.clone(), 1024, 1).unwrap();
+            // Simulate the window after the writer advanced but before the
+            // scheduler published the new state to the in-memory registry.
+            if durable != WorkloadState::Queued { state.storage.mark_starting(&id).unwrap(); }
+            if durable == WorkloadState::Draining {
+                state.storage.mark_running(&id).unwrap();
+                state.storage.transition_to(&id, WorkloadState::Draining).unwrap();
+            }
+            let request = term_contracts::rpc::RpcRequest::new("cancel", term_contracts::rpc::methods::WORKLOAD_CANCEL_QUEUED, serde_json::json!({ "workload_id": id }));
+            let response = runtime.block_on(crate::dispatch::route(
+                Arc::clone(&state), &term_contracts::ids::ConnectionId::generate(),
+                crate::state::ConnRole::Control, None, &request, &mut 0,
+            ));
+            let crate::dispatch::Outcome::Reply(response) = response else { panic!("expected cancellation response") };
+            if durable == WorkloadState::Queued {
+                assert_eq!(response["result"]["state"], "CANCELLED");
+                assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, WorkloadState::Cancelled);
+                assert!(!state.ledger.is_active(&id));
+                assert!(!state.queue.snapshot().iter().any(|item| item.workload_id == id));
+                assert_eq!(cancel_queued_workload(Arc::clone(&state), &id).unwrap(), WorkloadState::Cancelled);
+            } else {
+                assert_eq!(response["error"]["code"], "INVALID_STATE");
+                assert_eq!(state.storage.workload_record(&id).unwrap().unwrap().state, durable);
+                assert!(state.ledger.is_active(&id));
+                assert!(state.queue.snapshot().iter().any(|item| item.workload_id == id));
+                assert!(!entry.lock().unwrap().cancel_requested);
+                state.queue.cancel(&id);
+                state.ledger.release(&id);
+            }
+        }
+    }
+
+    #[test]
+    fn placement_admission_errors_preserve_scheduler_reasons() {
+        for (reason, expected, code) in [
+            (QueueReason::WaitCpuSlots, "WAIT_CPU_SLOTS", ErrorCode::Busy),
+            (
+                QueueReason::WaitMemoryHeadroom,
+                "WAIT_MEMORY_HEADROOM",
+                ErrorCode::Busy,
+            ),
+            (
+                QueueReason::ResourceUnschedulable,
+                "RESOURCE_UNSCHEDULABLE",
+                ErrorCode::ResourceUnschedulable,
+            ),
+        ] {
+            let error = placement_admission_error(CoreError::AdmissionDenied { reason });
+            assert_eq!(error.code, code);
+            let details = error.details.expect("scheduler reason");
+            assert_eq!(details["reason"], expected);
+            assert_eq!(details["reason_code"], expected);
+        }
+    }
+
+    #[test]
+    fn gpu_inventory_delay_cannot_commit_with_changed_cpu_or_memory() {
+        use term_contracts::ids::U64String;
+        use term_contracts::metrics::DiskSample;
+
+        struct ChangingGpu { state: std::sync::Weak<DaemonState>, resource: &'static str }
+        impl crate::state::GpuInventory for ChangingGpu {
+            fn devices(&self) -> Option<Vec<String>> {
+                let state = self.state.upgrade().unwrap();
+                let mut host = state.host.lock().unwrap();
+                let sample = host.0.as_mut().unwrap();
+                match self.resource {
+                    "cpu" => sample.cpu_cores_used = Metric::unavailable("test", "lost"),
+                    "cpu_full" => sample.cpu_cores_used = Metric::measured("test", 8.0),
+                    "memory" => sample.physical_available_bytes = Metric::unavailable("test", "lost"),
+                    "memory_full" => sample.physical_available_bytes = Metric::measured("test", U64String::new(1 << 20).unwrap()),
+                    "disk" => sample.disks[0].free_bytes = Metric::unavailable("test", "lost"),
+                    "age" => host.1 = state.now_ms().saturating_add(1_000),
+                    _ => unreachable!(),
+                }
+                Some(vec!["mock-gpu".into()])
+            }
+            fn cuda_visible_device(&self, id: &str) -> Option<String> { Some(id.into()) }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let mut healthy = state.host.lock().unwrap().0.clone().unwrap();
+        healthy.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
+        healthy.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+        healthy.cpu_cores_used = Metric::measured("test", 0.0);
+        healthy.logical_cpu_count = 8;
+        healthy.cpu_pressure = PressureLevel::Normal;
+        healthy.disk_sample_age_ms = Some(0);
+        healthy.disks = vec![DiskSample {
+            mount: "/".into(),
+            capacity_bytes: Metric::measured("test", U64String::new(20 << 30).unwrap()),
+            free_bytes: Metric::measured("test", U64String::new(10 << 30).unwrap()),
+        }];
+        *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
+        let policy = LaunchPolicy { reservation_bytes: U64String::new(1 << 20).unwrap(), cpu_slots: 1,
+            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        for resource in ["cpu", "cpu_full", "memory", "memory_full", "disk", "age"] {
+            for disk in [false, true] {
+                *state.host.lock().unwrap() = (Some(healthy.clone()), state.now_ms());
+                *state.gpu_inventory.lock().unwrap() = Some(Arc::new(ChangingGpu { state: Arc::downgrade(&state), resource }));
+                let id = WorkloadId::generate();
+                let result = if disk {
+                    reserve_resources_shell_placement(&state, &policy, &id, 1 << 30, true).map(|_| ())
+                } else {
+                    reserve_gpu_shell_placement(&state, &policy, &id).map(|_| ())
+                };
+                let active = state.ledger.is_active(&id);
+                state.ledger.release(&id);
+                assert_eq!(result.unwrap_err().code, ErrorCode::Busy, "{resource}, disk={disk}");
+                assert!(!active, "{resource}, disk={disk}: no partial reservation");
+            }
+        }
+        struct StableGpu;
+        impl crate::state::GpuInventory for StableGpu {
+            fn devices(&self) -> Option<Vec<String>> { Some(vec!["mock-gpu".into()]) }
+            fn cuda_visible_device(&self, id: &str) -> Option<String> { Some(id.into()) }
+        }
+        for disk in [false, true] {
+            *state.host.lock().unwrap() = (Some(healthy.clone()), state.now_ms());
+            *state.gpu_inventory.lock().unwrap() = Some(Arc::new(StableGpu));
+            let id = WorkloadId::generate();
+            let device = if disk {
+                reserve_resources_shell_placement(&state, &policy, &id, 1 << 30, true).unwrap().unwrap()
+            } else {
+                reserve_gpu_shell_placement(&state, &policy, &id).unwrap()
+            };
+            assert_eq!(device, "mock-gpu");
+            assert!(state.ledger.release(&id));
+        }
+    }
+
+    #[test]
+    fn queued_policy_update_cannot_race_scheduler_reservation() {
+        use std::sync::mpsc;
+        use term_contracts::ids::U64String;
+        use term_core::admission::AdmissionHost;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let old = LaunchPolicy { reservation_bytes: U64String::new(1 << 30).unwrap(), cpu_slots: 1,
+            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None };
+        let mut changed = old.clone();
+        changed.reservation_bytes = U64String::new(3 << 30).unwrap();
+        let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+            "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
+            "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
+            "cols": 80, "rows": 24, "priority": 1, "policy": old,
+        })).unwrap();
+        let id = WorkloadId::generate();
+        let session_id = SessionId::generate();
+        let descriptor = WorkloadDescriptor { workload_id: id.clone(), session_id: session_id.clone(),
+            cwd: request.cwd.clone(), program: request.program.clone(), argv: vec![], env_overrides: BTreeMap::new(),
+            cols: 80, rows: 24, policy: old.clone() };
+        let entry = register_workload(&state, &request, old.clone(), id.clone(), session_id, Some(descriptor), None);
+        state.queue.enqueue(id.clone(), request.request_id.clone(), Priority(1)).unwrap();
+        crate::dispatch::apply_queued_policy(&state, &id, &entry, changed.clone(), changed.clone()).unwrap();
+        assert_eq!(entry.lock().unwrap().descriptor.as_ref().unwrap().policy, changed);
+        crate::dispatch::apply_queued_policy(&state, &id, &entry, old.clone(), old.clone()).unwrap();
+
+        let (reserved_tx, reserved_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let scheduler_state = Arc::clone(&state);
+        let scheduler_entry = Arc::clone(&entry);
+        let scheduler = std::thread::spawn(move || scheduler_state.queue.pick_next(|candidate| {
+            let policy = scheduler_entry.lock().unwrap().requested_policy.clone();
+            scheduler_state.ledger.try_admit_and_reserve(
+                &AdmissionHost { total_bytes: 16 << 30, available_bytes: Some(12 << 30),
+                    sample_age_ms: 0, reconciliation_required: false, pressure: PressureLevel::Normal },
+                candidate.workload_id.clone(), AdmissionRequest { reservation_bytes: policy.reservation_bytes.get(), cpu_slots: policy.cpu_slots },
+            ).unwrap();
+            reserved_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            QueueReason::Admit
+        }));
+        reserved_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let update_state = Arc::clone(&state);
+        let update_entry = Arc::clone(&entry);
+        let update_id = id.clone();
+        let updater = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = crate::dispatch::apply_queued_policy(&update_state, &update_id, &update_entry, changed.clone(), changed);
+            done_tx.send(result.is_ok()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = done_rx.recv_timeout(Duration::from_millis(150));
+        release_tx.send(()).unwrap();
+        assert_eq!(scheduler.join().unwrap().picked.unwrap().workload_id, id);
+        let accepted = match early { Ok(value) => value, Err(mpsc::RecvTimeoutError::Timeout) => done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Err(error) => panic!("update failed: {error}") };
+        updater.join().unwrap();
+        assert!(!accepted, "a selected workload must reject a late queued-only policy update");
+        let guard = entry.lock().unwrap();
+        assert_eq!(guard.policy, old);
+        assert_eq!(guard.descriptor.as_ref().unwrap().policy, old);
+        let reservations = state.ledger.reservations();
+        let (_, reserved) = reservations.iter().find(|(workload, _)| workload == &id).unwrap();
+        assert_eq!(reserved.reservation_bytes, guard.descriptor.as_ref().unwrap().policy.reservation_bytes.get());
+        assert_eq!(reserved.cpu_slots, guard.descriptor.as_ref().unwrap().policy.cpu_slots);
+        drop(guard);
+        state.ledger.release(&id);
+    }
+
+    #[test]
+    fn combined_reservation_cannot_bypass_a_pending_queue_publication() {
+        use std::sync::mpsc;
+        use term_contracts::ids::U64String;
+        use term_contracts::metrics::DiskSample;
+
+        struct MockGpu;
+        impl crate::state::GpuInventory for MockGpu {
+            fn devices(&self) -> Option<Vec<String>> { Some(vec!["mock-gpu".into()]) }
+            fn cuda_visible_device(&self, id: &str) -> Option<String> { Some(id.into()) }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let mut host = state.host.lock().unwrap().0.clone().unwrap();
+        host.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
+        host.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+        host.cpu_cores_used = Metric::measured("test", 0.0);
+        host.logical_cpu_count = 8;
+        host.cpu_pressure = PressureLevel::Normal;
+        host.disk_sample_age_ms = Some(0);
+        host.disks = vec![DiskSample {
+            mount: "/".into(),
+            capacity_bytes: Metric::measured("test", U64String::new(20 << 30).unwrap()),
+            free_bytes: Metric::measured("test", U64String::new(10 << 30).unwrap()),
+        }];
+        *state.host.lock().unwrap() = (Some(host), state.now_ms());
+        *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
+        *state.gpu_inventory.lock().unwrap() = Some(Arc::new(MockGpu));
+        let policy = LaunchPolicy {
+            reservation_bytes: U64String::new(1 << 20).unwrap(), cpu_slots: 1,
+            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None,
+        };
+
+        // Model the managed request after denial but before its queue entry is published.
+        let pending = state.admission_gate.lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_state = Arc::clone(&state);
+        let id = WorkloadId::generate();
+        let worker_id = id.clone();
+        let retry_policy = policy.clone();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            done_tx.send(reserve_resources_shell_placement(&worker_state, &policy, &worker_id, 1 << 30, true)).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = done_rx.recv_timeout(Duration::from_millis(150));
+        let queued = WorkloadId::generate();
+        state.queue.enqueue(queued.clone(), RequestId::generate(), Priority(1)).unwrap();
+        drop(pending);
+        let result = match early {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(error) => panic!("reservation worker failed: {error}"),
+        };
+        worker.join().unwrap();
+        state.ledger.release(&id);
+        assert_eq!(result.unwrap_err().code, ErrorCode::Busy, "queued work must precede a new combined reservation");
+        assert_eq!(state.queue.snapshot()[0].workload_id, queued);
+        assert!(state.queue.cancel(&queued));
+        assert_eq!(reserve_resources_shell_placement(&state, &retry_policy, &id, 1 << 30, true).unwrap().as_deref(), Some("mock-gpu"));
+        assert!(state.ledger.release(&id));
+    }
+
+    #[test]
+    fn combined_reservation_does_not_leak_when_gpu_binding_panics() {
+        use term_contracts::ids::U64String;
+        use term_contracts::metrics::DiskSample;
+
+        struct PanickingBinding;
+        impl crate::state::GpuInventory for PanickingBinding {
+            fn devices(&self) -> Option<Vec<String>> { Some(vec!["mock-gpu".into()]) }
+            fn cuda_visible_device(&self, _: &str) -> Option<String> { panic!("mock binding failure") }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let mut host = state.host.lock().unwrap().0.clone().unwrap();
+        host.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
+        host.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+        host.cpu_cores_used = Metric::measured("test", 0.0);
+        host.logical_cpu_count = 8;
+        host.cpu_pressure = PressureLevel::Normal;
+        host.disk_sample_age_ms = Some(0);
+        host.disks = vec![DiskSample {
+            mount: "/".into(),
+            capacity_bytes: Metric::measured("test", U64String::new(20 << 30).unwrap()),
+            free_bytes: Metric::measured("test", U64String::new(10 << 30).unwrap()),
+        }];
+        *state.host.lock().unwrap() = (Some(host), state.now_ms());
+        *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
+        *state.gpu_inventory.lock().unwrap() = Some(Arc::new(PanickingBinding));
+        let policy = LaunchPolicy {
+            reservation_bytes: U64String::new(1 << 20).unwrap(), cpu_slots: 1,
+            enforcement: Enforcement::Observe, memory_max_bytes: None, cpu_max_cores: None, pids_max: None,
+        };
+        let id = WorkloadId::generate();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reserve_resources_shell_placement(&state, &policy, &id, 1 << 30, true)
+        }));
+        assert!(result.is_err());
+        assert!(!state.ledger.is_active(&id), "a failed binding must leave no reservation");
+        assert_eq!(state.ledger.active_count(), 0);
+        struct ValidBinding;
+        impl crate::state::GpuInventory for ValidBinding {
+            fn devices(&self) -> Option<Vec<String>> { Some(vec!["mock-gpu".into()]) }
+            fn cuda_visible_device(&self, id: &str) -> Option<String> { Some(id.into()) }
+        }
+        *state.gpu_inventory.lock().unwrap() = Some(Arc::new(ValidBinding));
+        assert_eq!(reserve_resources_shell_placement(&state, &policy, &id, 1 << 30, true).unwrap().as_deref(), Some("mock-gpu"));
+        assert_eq!(state.ledger.disk_for(&id).unwrap().bytes, 1 << 30);
+        assert!(state.ledger.release(&id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reserved_shell_rechecks_resources_after_waiting_for_queue_lock() {
+        use std::sync::mpsc;
+        use term_contracts::ids::U64String;
+        use term_contracts::metrics::DiskSample;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone()).unwrap().state;
+        let mut healthy = state.host.lock().unwrap().0.clone().unwrap();
+        healthy.physical_total_bytes = Metric::measured("test", U64String::new(16 << 30).unwrap());
+        healthy.physical_available_bytes = Metric::measured("test", U64String::new(12 << 30).unwrap());
+        healthy.cpu_cores_used = Metric::measured("test", 0.0);
+        healthy.logical_cpu_count = 8;
+        healthy.cpu_pressure = PressureLevel::Normal;
+        healthy.disk_sample_age_ms = Some(0);
+        healthy.disks = vec![DiskSample {
+            mount: "/".into(),
+            capacity_bytes: Metric::measured("test", U64String::new(20 << 30).unwrap()),
+            free_bytes: Metric::measured("test", U64String::new(10 << 30).unwrap()),
+        }];
+        *state.pressure_level.lock().unwrap() = PressureLevel::Normal;
+        let policy = LaunchPolicy {
+            reservation_bytes: U64String::new(1 << 20).unwrap(),
+            cpu_slots: 1,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
+        };
+        for resource in ["memory", "cpu", "disk"] {
+            *state.host.lock().unwrap() = (Some(healthy.clone()), state.now_ms());
+            let (held_tx, held_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let holder = Arc::clone(&state);
+            let lock = std::thread::spawn(move || holder.queue.when_empty(|| {
+                held_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }));
+            held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let id = WorkloadId::generate();
+            let worker_id = id.clone();
+            let worker_state = Arc::clone(&state);
+            let worker_policy = policy.clone();
+            let (started_tx, started_rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                reserve_shell_placement(&worker_state, &worker_policy, &worker_id)
+            });
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            {
+                let mut host = state.host.lock().unwrap();
+                let sample = host.0.as_mut().unwrap();
+                match resource {
+                    "memory" => sample.physical_available_bytes = Metric::unavailable("test", "lost"),
+                    "cpu" => sample.cpu_cores_used = Metric::unavailable("test", "lost"),
+                    _ => sample.disk_sample_age_ms = None,
+                }
+            }
+            release_tx.send(()).unwrap();
+            lock.join().unwrap();
+            assert_eq!(worker.join().unwrap().unwrap_err().code, ErrorCode::Busy, "{resource}");
+            assert!(!state.ledger.is_active(&id));
+        }
+        *state.host.lock().unwrap() = (Some(healthy), state.now_ms());
+        let id = WorkloadId::generate();
+        reserve_shell_placement(&state, &policy, &id).unwrap();
+        assert!(state.ledger.release(&id));
+
+        struct MissingBinding;
+        impl crate::state::GpuInventory for MissingBinding {
+            fn devices(&self) -> Option<Vec<String>> {
+                Some(vec!["mock-gpu".into()])
+            }
+        }
+        *state.gpu_inventory.lock().unwrap() = Some(Arc::new(MissingBinding));
+        let id = WorkloadId::generate();
+        assert_eq!(
+            reserve_gpu_shell_placement(&state, &policy, &id).unwrap_err().code,
+            ErrorCode::CapabilityUnavailable
+        );
+        assert!(!state.ledger.is_active(&id));
+    }
+
+    #[test]
+    fn placement_memory_rejects_unknown_or_inconsistent_metrics() {
+        use term_contracts::ids::U64String;
+        let measured = |value| Metric::measured("test", U64String::new(value).unwrap());
+        let total = measured(16);
+        let available = measured(8);
+        assert_eq!(placement_memory_values(&total, &available), Some((16, 8)));
+        let mut estimated = total.clone();
+        estimated.quality = MetricQuality::Estimated;
+        assert_eq!(placement_memory_values(&estimated, &available), Some((16, 8)));
+        let mut unknown_total = total.clone();
+        unknown_total.quality = MetricQuality::Unavailable;
+        assert_eq!(placement_memory_values(&unknown_total, &available), None);
+        let mut unknown_available = available.clone();
+        unknown_available.quality = MetricQuality::Unavailable;
+        assert_eq!(placement_memory_values(&total, &unknown_available), None);
+        assert_eq!(placement_memory_values(&total, &measured(17)), None);
+        assert_eq!(placement_memory_values(&measured(0), &measured(0)), None);
+        assert_eq!(placement_memory_values(&total, &Metric::unavailable("test", "missing")), None);
+    }
+
+    #[test]
+    fn cpu_observation_fails_closed_without_current_headroom() {
+        let measured = |used| Metric::measured("test", used);
+        let eligible = |metric: &Metric<f64>, cores, pressure, age, slots| {
+            cpu_observation_eligible(metric, cores, pressure, age, 3_000, slots)
+        };
+        assert!(eligible(&measured(7.0), 8, PressureLevel::Normal, Some(2_999), 1));
+        assert!(eligible(&Metric::estimated("test", 1.0), 8, PressureLevel::Normal, Some(3_000), 1));
+        assert!(!eligible(&measured(7.01), 8, PressureLevel::Normal, Some(0), 1));
+        assert!(!eligible(&measured(1.0), 8, PressureLevel::Warning, Some(0), 1));
+        assert!(!eligible(&measured(1.0), 8, PressureLevel::Critical, Some(0), 1));
+        assert!(!eligible(&measured(1.0), 8, PressureLevel::Normal, None, 1));
+        assert!(!eligible(&measured(1.0), 8, PressureLevel::Normal, Some(3_001), 1));
+        assert!(!eligible(&Metric::unavailable("test", "unknown"), 8, PressureLevel::Normal, Some(0), 1));
+        let mut invalid_quality = measured(1.0);
+        invalid_quality.quality = term_contracts::metrics::MetricQuality::Unavailable;
+        assert!(!eligible(&invalid_quality, 8, PressureLevel::Normal, Some(0), 1));
+        for value in [f64::NAN, f64::INFINITY, -1.0, 9.0] {
+            assert!(!eligible(&measured(value), 8, PressureLevel::Normal, Some(0), 1));
+        }
+        assert!(!eligible(&measured(0.0), 0, PressureLevel::Normal, Some(0), 1));
+        assert!(!eligible(&measured(6.5), 8, PressureLevel::Normal, Some(0), 2));
+    }
 }
 
 #[cfg(test)]

@@ -44,6 +44,7 @@ pub struct ProcEntry {
 #[derive(Debug)]
 pub struct Snapshot {
     pub taken_at: Instant,
+    boot_id: String,
     entries: HashMap<u32, ProcEntry>,
     children: HashMap<u32, Vec<u32>>,
 }
@@ -63,6 +64,7 @@ impl Snapshot {
         }
         Self {
             taken_at: Instant::now(),
+            boot_id: crate::identity::boot_id(),
             entries: entries.into_iter().map(|e| (e.pid, e)).collect(),
             children,
         }
@@ -114,15 +116,16 @@ impl Snapshot {
         self.entries.get(&pid).map(|entry| ProcessIdentity {
             pid,
             start_token: entry.start_token.clone(),
-            boot_id: crate::identity::boot_id(),
+            boot_id: self.boot_id.clone(),
         })
     }
 
     /// 기록된 신원이 스냅샷 시점에도 같은 프로세스인가.
     pub fn is_alive(&self, recorded: &ProcessIdentity) -> bool {
-        self.entries
-            .get(&recorded.pid)
-            .is_some_and(|entry| entry.start_token == recorded.start_token)
+        recorded.boot_id == self.boot_id
+            && self.entries
+                .get(&recorded.pid)
+                .is_some_and(|entry| entry.start_token == recorded.start_token)
     }
 }
 
@@ -612,6 +615,25 @@ mod tests {
             uid: 501,
             name: format!("p{pid}"),
         }
+    }
+
+    #[test]
+    fn snapshot_rejects_matching_pid_and_start_token_from_another_boot() {
+        let snapshot = Snapshot::from_entries(vec![entry(10, 1), entry(11, 1)]);
+        let current = snapshot.identity(10).unwrap();
+        let other = snapshot.identity(11).unwrap();
+        let stale_boot = ProcessIdentity {
+            boot_id: format!("{}-previous", current.boot_id),
+            ..current.clone()
+        };
+        let stale_start = ProcessIdentity {
+            start_token: format!("{}-previous", current.start_token),
+            ..current.clone()
+        };
+        assert!(snapshot.is_alive(&current));
+        assert!(!snapshot.is_alive(&stale_boot));
+        assert!(!snapshot.is_alive(&stale_start));
+        assert!(snapshot.is_alive(&other));
     }
 
     #[test]

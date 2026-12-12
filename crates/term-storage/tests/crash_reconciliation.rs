@@ -27,6 +27,34 @@ fn ownership_for(workload_id: &WorkloadId) -> ProcessOwnership {
 }
 
 #[test]
+fn reserved_descendant_write_rolls_back_and_survives_repeated_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("meta.db3");
+    let intent = common::shell_intent("reserved-descendants");
+    let root = ProcessIdentity { pid: 123, start_token: "root".into(), boot_id: "boot".into() };
+    let child = ProcessIdentity { pid: 124, start_token: "child".into(), boot_id: "boot".into() };
+    {
+        let storage = open(&path).unwrap();
+        storage.record_launch_intent(intent.clone()).unwrap();
+        storage.mark_starting(&intent.workload_id).unwrap();
+        storage.save_group_identity(ProcessOwnership {
+            workload_id: intent.workload_id.clone(), identity: root.clone(),
+            group_kind: GroupKind::ObservedTree,
+            group_reference: Some(term_storage::RESERVED_SHELL_OWNERSHIP_MARKER.into()),
+            coverage: UsageCoverage::Partial,
+        }).unwrap();
+        storage.set_reserved_descendants(&intent.workload_id, vec![child.clone()]).unwrap();
+        assert!(storage.set_reserved_descendants(&intent.workload_id, vec![child.clone(), child.clone()]).is_err());
+    }
+    for _ in 0..2 {
+        let storage = open(&path).unwrap();
+        let recovered = storage.interrupted_reserved_shell_identities().unwrap();
+        assert!(recovered.contains(&root));
+        assert!(recovered.contains(&child), "failed update must not erase the durable child");
+    }
+}
+
+#[test]
 fn opening_a_newer_database_preserves_running_work() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("meta.db3");

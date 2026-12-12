@@ -85,10 +85,16 @@ pub(crate) enum WriterCommand {
         to: WorkloadState,
         exit_code: Option<i32>,
         reason_code: Option<String>,
+        expected_from: Option<WorkloadState>,
         reply: ReplySender<()>,
     },
     SaveGroupIdentity {
         ownership: ProcessOwnership,
+        reply: ReplySender<()>,
+    },
+    SetReservedDescendants {
+        workload_id: WorkloadId,
+        identities: Vec<term_contracts::ids::ProcessIdentity>,
         reply: ReplySender<()>,
     },
     SetQueueReason {
@@ -314,6 +320,7 @@ fn writer_loop(mut conn: Connection, commands: Receiver<WriterCommand>) {
                 to,
                 exit_code,
                 reason_code,
+                expected_from,
                 reply,
             } => {
                 let _ = reply.send(ops::transition_workload(
@@ -322,10 +329,14 @@ fn writer_loop(mut conn: Connection, commands: Receiver<WriterCommand>) {
                     to,
                     exit_code,
                     reason_code.as_deref(),
+                    expected_from,
                 ));
             }
             WriterCommand::SaveGroupIdentity { ownership, reply } => {
                 let _ = reply.send(ops::save_group_identity(&mut conn, &ownership));
+            }
+            WriterCommand::SetReservedDescendants { workload_id, identities, reply } => {
+                let _ = reply.send(ops::set_reserved_descendants(&mut conn, &workload_id, &identities));
             }
             WriterCommand::SetQueueReason {
                 workload_id,

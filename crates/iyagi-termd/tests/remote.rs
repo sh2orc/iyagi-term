@@ -10,6 +10,43 @@ use term_client::{remote, BridgeError, Connection, IrohTransport, Transport};
 use term_contracts::rpc::{Frame, PairHelloResult, RpcEventKind};
 use uuid::Uuid;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_listener_reports_a_usable_allocated_port() {
+    let mut daemon = DaemonProc::spawn("remote-ephemeral", None);
+    let (mut local, _) = LocalClient::control(&daemon.endpoint, &daemon.token);
+    let enabled = local
+        .request("remote.enable", json!({"listen": "127.0.0.1:0"}))
+        .expect("enable remote");
+    let host_id = enabled["host_id"].as_str().expect("host id").to_owned();
+    let mut bound = None;
+    for _ in 0..100 {
+        let status = local.request("remote.status", json!({})).expect("status");
+        if status["listener"]["state"] == "open" {
+            bound = Some(
+                status["listener"]["address"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap(),
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let bound = bound.expect("remote listener opened");
+    assert!(bound.ip().is_loopback());
+    assert_ne!(bound.port(), 0);
+    let (transport, _) = paired_transport(&mut local, &host_id, bound, "ephemeral").await;
+    let connection = remote::connect(&transport)
+        .await
+        .expect("connect using reported address");
+    call(&connection.control, "system.snapshot", json!({}))
+        .await
+        .expect("remote snapshot");
+    connection.close();
+    daemon.kill();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn loopback_iroh_pair_control_data_shell_takeover_and_revoke() {
     let mut daemon = DaemonProc::spawn("remote-iroh", Some(common::relaxed_admission(json!({}))));
@@ -32,6 +69,11 @@ async fn loopback_iroh_pair_control_data_shell_takeover_and_revoke() {
     assert_ne!(paired_one.device_id, paired_two.device_id);
     let mut one = remote::connect(&transport_one).await.expect("remote one");
     let mut two = remote::connect(&transport_two).await.expect("remote two");
+
+    let info = call(&one.control, "host.info", json!({}))
+        .await
+        .expect("host info");
+    assert!(info.get("journal_disk_mount").is_some());
 
     let launch = call(&one.control, "workload.launch", launch_request())
         .await
@@ -91,7 +133,10 @@ async fn loopback_iroh_pair_control_data_shell_takeover_and_revoke() {
     )
     .await
     .expect_err("a demoted view cannot reclaim control by reattaching");
-    assert_eq!(reattach_error.into_rpc().code, term_contracts::ErrorCode::InvalidState);
+    assert_eq!(
+        reattach_error.into_rpc().code,
+        term_contracts::ErrorCode::InvalidState
+    );
     let error = send_input(
         &one.control,
         &session_id,
@@ -142,6 +187,105 @@ async fn loopback_iroh_pair_control_data_shell_takeover_and_revoke() {
     let _ = local.request("remote.revoke", json!({"device_id": paired_two.device_id}));
     one.close();
     two.close();
+    drop(local);
+    daemon.kill();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authorized_device_recovers_without_repairing_or_consuming_a_code() {
+    let mut daemon = DaemonProc::spawn(
+        "remote-recover-host",
+        Some(common::relaxed_admission(json!({}))),
+    );
+    let (mut local, _) = LocalClient::control(&daemon.endpoint, &daemon.token);
+    let listen = free_udp_addr();
+    let enabled = local
+        .request("remote.enable", json!({"listen": listen.to_string()}))
+        .unwrap();
+    let host_id = enabled["host_id"].as_str().unwrap().to_owned();
+    for _ in 0..100 {
+        if local.request("remote.status", json!({})).unwrap()["listener"]["state"] == "open" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let host_key = host_id.parse().unwrap();
+    let transport = IrohTransport::new(iroh::SecretKey::generate(), host_key, listen)
+        .await
+        .unwrap();
+
+    // An unknown key cannot gain access merely by leaving the code empty.
+    assert!(
+        remote::authorize_or_pair(&transport, &host_id, "", "macbook")
+            .await
+            .is_err()
+    );
+    assert!(
+        local.request("remote.devices", json!({})).unwrap()["devices"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let first = local.request("remote.pair_begin", json!({})).unwrap();
+    assert!(
+        remote::authorize_or_pair(&transport, &host_id, "BADCODE", "macbook")
+            .await
+            .is_err()
+    );
+    let code = first["code"].as_str().unwrap();
+    assert!(
+        remote::authorize_or_pair(&transport, &host_id, code, "macbook")
+            .await
+            .is_ok()
+    );
+
+    // Model a lost local hosts.json or removal after the server accepted pairing.
+    let second = local.request("remote.pair_begin", json!({})).unwrap();
+    let recovered_name = remote::authorize_or_pair(&transport, &host_id, "", "macbook")
+        .await
+        .unwrap();
+    assert!(recovered_name.is_some());
+    assert_eq!(
+        local.request("remote.devices", json!({})).unwrap()["devices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let other = IrohTransport::new(iroh::SecretKey::generate(), host_key, listen)
+        .await
+        .unwrap();
+    let paired = term_client::pair(
+        other.connect("iroh").await.unwrap(),
+        second["code"].as_str().unwrap(),
+        "second",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        paired.device_id,
+        other.device_id().to_string(),
+        "recovery must not spend a pending pairing code"
+    );
+
+    let wrong_host = iroh::SecretKey::generate().public().to_string();
+    assert!(
+        remote::authorize_or_pair(&transport, &wrong_host, "", "macbook")
+            .await
+            .is_err()
+    );
+    local
+        .request(
+            "remote.revoke",
+            json!({"device_id": transport.device_id().to_string()}),
+        )
+        .unwrap();
+    assert!(
+        remote::authorize_or_pair(&transport, &host_id, "", "macbook")
+            .await
+            .is_err(),
+        "revoked device must not recover without a fresh pairing code"
+    );
     drop(local);
     daemon.kill();
 }

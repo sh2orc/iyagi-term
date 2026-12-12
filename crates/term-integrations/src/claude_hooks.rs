@@ -382,4 +382,41 @@ mod tests {
         assert_eq!(applied.managed_entries, EXPECTED_ENTRIES);
         assert!(applied.proposed.is_none());
     }
+
+    /// ~/.claude/settings.json이 dotfiles를 가리키는 링크여도 훅은 그 원본에 들어가고 빠지며,
+    /// 링크는 링크로 남는다.
+    #[cfg(unix)]
+    #[test]
+    fn apply_and_remove_keep_a_symlinked_settings_json_linked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("dotfiles")).unwrap();
+        let real = dir.path().join("dotfiles").join("settings.json");
+        std::fs::write(&real, "{\"model\":\"sonnet\"}\n").unwrap();
+        let link = dir.path().join("settings.json");
+        std::os::unix::fs::symlink("dotfiles/settings.json", &link).unwrap();
+        let linked = || {
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        };
+
+        let applied = apply(&link, "iyagi-termd hook").unwrap();
+        assert_eq!(applied.managed_entries, EXPECTED_ENTRIES);
+        assert!(linked());
+        let written = std::fs::read_to_string(&real).unwrap();
+        assert!(
+            written.contains("iyagi-termd hook") && written.contains("sonnet"),
+            "{written}"
+        );
+
+        let removed = remove(&link, "iyagi-termd hook").unwrap();
+        assert_eq!(removed.managed_entries, 0);
+        assert!(linked());
+        let written = std::fs::read_to_string(&real).unwrap();
+        assert!(
+            !written.contains("iyagi-termd hook") && written.contains("sonnet"),
+            "{written}"
+        );
+    }
 }

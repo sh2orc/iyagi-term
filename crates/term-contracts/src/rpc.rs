@@ -297,7 +297,12 @@ pub mod methods {
     pub const HELLO: &str = "hello";
     pub const SYSTEM_SNAPSHOT: &str = "system.snapshot";
     pub const WORKLOAD_LAUNCH: &str = "workload.launch";
+    pub const WORKLOAD_LAUNCH_RESERVED_SHELL: &str = "workload.launch_reserved_shell";
+    pub const WORKLOAD_LAUNCH_RESERVED_SHELL_ARCH: &str = "workload.launch_reserved_shell_arch";
+    pub const WORKLOAD_LAUNCH_RESERVED_SHELL_GPU: &str = "workload.launch_reserved_shell_gpu_v1";
+    pub const WORKLOAD_LAUNCH_RESERVED_SHELL_RESOURCES: &str = "workload.launch_reserved_shell_resources_v1";
     pub const WORKLOAD_CANCEL: &str = "workload.cancel";
+    pub const WORKLOAD_CANCEL_QUEUED: &str = "workload.cancel_queued_v1";
     pub const WORKLOAD_REPRIORITIZE: &str = "workload.reprioritize";
     pub const WORKLOAD_UPDATE_POLICY: &str = "workload.update_policy";
     pub const WORKLOAD_PROCESSES: &str = "workload.processes";

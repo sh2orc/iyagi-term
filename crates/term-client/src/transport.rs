@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -79,6 +80,38 @@ impl Transport for OsTransport {
     }
 }
 
+/// How long a device's connection may hear nothing from its host before QUIC
+/// closes it. A crashed host tells no one, so this is how long a device takes
+/// to notice (QUIC's default is 30 s). QUIC uses the smaller of both sides'
+/// values, so the host also lets a silent device go after it. iroh's
+/// keep-alive (every 5 s) keeps an idle but healthy connection open, and iroh
+/// itself gives up a path silent for 15 s.
+pub const DEVICE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// QUIC settings of a device's endpoint: iroh's, with [`DEVICE_IDLE_TIMEOUT`].
+pub fn device_transport_config() -> iroh::endpoint::QuicTransportConfig {
+    let idle: iroh::endpoint::IdleTimeout = DEVICE_IDLE_TIMEOUT
+        .try_into()
+        .expect("DEVICE_IDLE_TIMEOUT is a valid QUIC idle timeout");
+    iroh::endpoint::QuicTransportConfig::builder()
+        .max_idle_timeout(Some(idle))
+        .build()
+}
+
+/// Binds a device's endpoint: the app's (one for all its hosts) or a phone's.
+pub async fn bind_device_endpoint(
+    secret_key: iroh::SecretKey,
+) -> Result<iroh::Endpoint, BridgeError> {
+    iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(secret_key)
+        .transport_config(device_transport_config())
+        .bind()
+        .await
+        .map_err(|error| {
+            BridgeError::daemon_unavailable(format!("iroh endpoint bind failed: {error}"))
+        })
+}
+
 pub struct IrohTransport {
     endpoint: iroh::Endpoint,
     remote: iroh::EndpointAddr,
@@ -91,18 +124,8 @@ impl IrohTransport {
         host_id: iroh::EndpointId,
         direct_addr: std::net::SocketAddr,
     ) -> Result<Self, BridgeError> {
-        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-            .secret_key(secret_key)
-            .bind()
-            .await
-            .map_err(|error| {
-                BridgeError::daemon_unavailable(format!("iroh endpoint bind failed: {error}"))
-            })?;
-        Ok(Self {
-            endpoint,
-            remote: iroh::EndpointAddr::new(host_id).with_ip_addr(direct_addr),
-            connection: tokio::sync::Mutex::new(None),
-        })
+        let endpoint = bind_device_endpoint(secret_key).await?;
+        Ok(Self::from_shared_endpoint(endpoint, host_id, direct_addr))
     }
 
     pub fn from_shared_endpoint(
@@ -117,8 +140,20 @@ impl IrohTransport {
         }
     }
 
+    /// Drops the cached QUIC connection, so the next `connect` dials again.
+    /// A host that restarted no longer knows the old connection, and QUIC
+    /// keeps it until its idle timeout ([`DEVICE_IDLE_TIMEOUT`]).
+    pub async fn forget_connection(&self) {
+        self.connection.lock().await.take();
+    }
+
     pub fn device_id(&self) -> iroh::EndpointId {
         self.endpoint.id()
+    }
+
+    /// Expected peer identity pinned by QUIC, independent of its IP address.
+    pub fn host_id(&self) -> iroh::EndpointId {
+        self.remote.id
     }
 
     async fn shared_connection(&self) -> Result<iroh::endpoint::Connection, BridgeError> {

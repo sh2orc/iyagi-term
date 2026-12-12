@@ -287,7 +287,67 @@ impl DaemonProc {
             config_overrides,
             env,
             Command::new(daemon_bin()),
+            false,
         )
+    }
+
+    /// Re-enter the current integration test executable as a daemon fixture.
+    /// Only that executable can opt into its test-only telemetry source.
+    pub fn spawn_placement_fixture(tag: &str, config_overrides: Option<Value>) -> DaemonProc {
+        Self::spawn_placement_fixture_impl(tag, config_overrides, false, None)
+    }
+
+    pub fn spawn_placement_gpu_fixture(tag: &str, config_overrides: Option<Value>) -> DaemonProc {
+        Self::spawn_placement_fixture_impl(tag, config_overrides, true, None)
+    }
+
+    pub fn spawn_placement_nvidia_fixture(
+        tag: &str,
+        config_overrides: Option<Value>,
+        executable: &std::path::Path,
+    ) -> DaemonProc {
+        Self::spawn_placement_fixture_impl(tag, config_overrides, false, Some(executable))
+    }
+
+    fn spawn_placement_fixture_impl(
+        tag: &str,
+        config_overrides: Option<Value>,
+        gpu: bool,
+        nvidia: Option<&std::path::Path>,
+    ) -> DaemonProc {
+        let data_dir = tempfile::tempdir().expect("temp data dir").keep();
+        Self::spawn_placement_fixture_on_impl(data_dir, tag, config_overrides, gpu, nvidia)
+    }
+
+    pub fn spawn_placement_fixture_on(
+        data_dir: std::path::PathBuf,
+        tag: &str,
+        config_overrides: Option<Value>,
+    ) -> DaemonProc {
+        Self::spawn_placement_fixture_on_impl(data_dir, tag, config_overrides, false, None)
+    }
+
+    fn spawn_placement_fixture_on_impl(
+        data_dir: std::path::PathBuf,
+        tag: &str,
+        config_overrides: Option<Value>,
+        gpu: bool,
+        nvidia: Option<&std::path::Path>,
+    ) -> DaemonProc {
+        let mut command = Command::new(std::env::current_exe().expect("integration test binary"));
+        command.args([
+            "--exact",
+            "placement_fixture_daemon",
+            "--ignored",
+            "--nocapture",
+        ]);
+        if gpu {
+            command.env("IYAGI_FIXTURE_GPU", "1");
+        }
+        if let Some(path) = nvidia {
+            command.env("IYAGI_FIXTURE_NVIDIA_SMI", path);
+        }
+        Self::spawn_command(data_dir, tag, config_overrides, &[], command, true)
     }
 
     pub fn spawn_fixture(tag: &str) -> DaemonProc {
@@ -310,7 +370,7 @@ impl DaemonProc {
         );
         let mut command = Command::new(path);
         command.arg("--protocol-fixture").arg(fixture_bin());
-        Self::spawn_command(data_dir, tag, None, &[], command)
+        Self::spawn_command(data_dir, tag, None, &[], command, false)
     }
 
     fn spawn_command(
@@ -319,15 +379,22 @@ impl DaemonProc {
         config_overrides: Option<Value>,
         env: &[(&str, &str)],
         mut cmd: Command,
+        fixture_data_env: bool,
     ) -> DaemonProc {
+        remove_at_exit(&data_dir);
+        // Test shells must not add their commands to the developer's history.
+        cmd.env("HISTFILE", "/dev/null");
         for (key, value) in env {
             cmd.env(key, value);
         }
         let stderr_path = data_dir.join("daemon-stderr.log");
         let stderr_file = std::fs::File::create(&stderr_path).expect("daemon stderr file");
-        cmd.arg("--data-dir")
-            .arg(&data_dir)
-            .stdout(Stdio::null())
+        if fixture_data_env {
+            cmd.env("IYAGI_PLACEMENT_FIXTURE_DIR", &data_dir);
+        } else {
+            cmd.arg("--data-dir").arg(&data_dir);
+        }
+        cmd.stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file))
             .env(
                 "RUST_LOG",
@@ -399,6 +466,41 @@ impl DaemonProc {
 impl Drop for DaemonProc {
     fn drop(&mut self) {
         self.kill();
+        if std::thread::panicking() {
+            FINISHED_DIRS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|dir| *dir != self.data_dir);
+        }
+    }
+}
+
+/// Data dirs to remove when the test process exits. Not earlier: a test may
+/// restart its daemon on the same dir. A failing test keeps its dir, whose
+/// `daemon-stderr.log` and `data/` explain the failure.
+static FINISHED_DIRS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+fn remove_at_exit(data_dir: &std::path::Path) {
+    extern "C" {
+        fn atexit(callback: extern "C" fn()) -> i32;
+    }
+    extern "C" fn remove_finished() {
+        let mut dirs = FINISHED_DIRS.lock().unwrap_or_else(|p| p.into_inner());
+        for dir in dirs.drain(..) {
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_file(dir.with_extension("test-config.json"));
+        }
+    }
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        // SAFETY: the C runtime's own hook, given a callback that cannot unwind.
+        unsafe { atexit(remove_finished) };
+    });
+    if data_dir.starts_with(std::env::temp_dir()) {
+        FINISHED_DIRS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(data_dir.to_owned());
     }
 }
 
@@ -845,6 +947,32 @@ pub fn ensure_running(client: &mut Client, launch: &Value, timeout: Duration) ->
         "launch must answer RUNNING or QUEUED, got {launch}"
     );
     wait_workload_state(client, &launch["workload_id"], &["RUNNING"], timeout)
+}
+
+/// Reserved-shell tests need the first usable differential CPU sample;
+/// startup intentionally reports it as unavailable until the next tick.
+pub fn wait_for_cpu_headroom(client: &mut Client, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let snapshot = client
+            .request("system.snapshot", json!({}))
+            .expect("host snapshot");
+        let host = &snapshot["host"];
+        let used = host["cpu_cores_used"]["value"].as_f64();
+        let cores = host["logical_cpu_count"].as_u64();
+        let quality = host["cpu_cores_used"]["quality"].as_str();
+        if host["cpu_pressure"] == "NORMAL"
+            && matches!(quality, Some("measured" | "estimated"))
+            && matches!((used, cores), (Some(value), Some(count)) if value.is_finite() && value >= 0.0 && count > 0 && (count as f64) - value >= 1.0)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "CPU headroom unavailable in test: {host}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Kill like `kill -9` (taskkill /F /T on Windows — no graceful teardown,

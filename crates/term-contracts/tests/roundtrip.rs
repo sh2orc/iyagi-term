@@ -175,6 +175,7 @@ fn snapshot_round_trips() {
         revision: 42,
         host: HostSample {
             monotonic_ms: 12_345,
+            disk_sample_age_ms: Some(250),
             physical_total_bytes: Metric::measured(
                 "sysinfo",
                 U64String::new(17_179_869_184).unwrap(),

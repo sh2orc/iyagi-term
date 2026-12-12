@@ -108,13 +108,44 @@ impl PeerAuthFailures {
 
 #[derive(Default)]
 pub struct RemoteAuthLimiter {
-    peers: Mutex<HashMap<EndpointId, PeerAuthFailures>>,
+    peers: Mutex<Peers>,
+}
+
+/// Failure records by device key. Any device that reaches the listener can
+/// make new keys for free, so records must not outlive their window and block.
+#[derive(Default)]
+struct Peers {
+    failures: HashMap<EndpointId, PeerAuthFailures>,
+    swept_at: Option<Instant>,
+}
+
+impl Peers {
+    /// Drops records whose window and block have both lapsed. Runs at most once
+    /// a minute, so a failure never pays for a pass over every recorded key.
+    fn sweep(&mut self, now: Instant) {
+        if self
+            .swept_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(60))
+        {
+            return;
+        }
+        self.swept_at = Some(now);
+        self.failures.retain(|_, entry| {
+            entry.prune(now);
+            !entry.attempts.is_empty() || entry.blocked_until.is_some()
+        });
+        // A burst of new keys grew the table; give that memory back too.
+        self.failures.shrink_to_fit();
+    }
 }
 
 impl RemoteAuthLimiter {
     pub fn is_blocked(&self, peer: &EndpointId, now: Instant) -> bool {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = peers.get_mut(peer) else {
+        // Every remote connection asks first, so a burst that stopped failing
+        // is still cleared without waiting for the next failure.
+        peers.sweep(now);
+        let Some(entry) = peers.failures.get_mut(peer) else {
             return false;
         };
         entry.prune(now);
@@ -123,7 +154,8 @@ impl RemoteAuthLimiter {
 
     pub fn record_failure(&self, peer: &EndpointId, now: Instant) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = peers.entry(peer.clone()).or_default();
+        peers.sweep(now);
+        let entry = peers.failures.entry(peer.clone()).or_default();
         entry.prune(now);
         if entry.blocked_until.is_some_and(|until| until > now) {
             return;
@@ -133,6 +165,18 @@ impl RemoteAuthLimiter {
             entry.attempts.clear();
             entry.blocked_until = Some(now + Duration::from_secs(60));
         }
+    }
+
+    #[cfg(test)]
+    fn tracked_peers(&self) -> usize {
+        let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        peers.failures.len()
+    }
+
+    #[cfg(test)]
+    fn tracked_capacity(&self) -> usize {
+        let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        peers.failures.capacity()
     }
 }
 
@@ -271,5 +315,61 @@ mod tests {
         assert!(!limiter.is_blocked(&peer, now + Duration::from_secs(66)));
         let other = iroh::SecretKey::generate().public();
         assert!(!limiter.is_blocked(&other, now + Duration::from_secs(6)));
+    }
+
+    #[test]
+    fn lapsed_failure_records_are_dropped_at_most_once_a_minute() {
+        let limiter = RemoteAuthLimiter::default();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let key = || iroh::SecretKey::generate().public();
+        for _ in 0..100 {
+            limiter.record_failure(&key(), at(0));
+        }
+        let blocked = key();
+        for _ in 0..6 {
+            limiter.record_failure(&blocked, at(30));
+        }
+        assert_eq!(limiter.tracked_peers(), 101);
+
+        // A minute on, the one-off records are gone and the block still holds.
+        limiter.record_failure(&key(), at(60));
+        assert_eq!(limiter.tracked_peers(), 2);
+        assert!(limiter.is_blocked(&blocked, at(60)));
+
+        // No second pass within that minute: the lapsed block stays recorded,
+        // without blocking, until the pass at 120 s.
+        limiter.record_failure(&key(), at(100));
+        assert!(!limiter.is_blocked(&blocked, at(100)));
+        assert_eq!(limiter.tracked_peers(), 3);
+        limiter.record_failure(&key(), at(120));
+        assert_eq!(limiter.tracked_peers(), 2);
+    }
+
+    #[test]
+    fn a_burst_of_new_keys_gives_its_memory_back_once_lapsed() {
+        let limiter = RemoteAuthLimiter::default();
+        let start = Instant::now();
+        let key = || iroh::SecretKey::generate().public();
+        for _ in 0..1_000 {
+            limiter.record_failure(&key(), start);
+        }
+        let grown = limiter.tracked_capacity();
+
+        // The burst stops failing. Two minutes on, the next connection's block
+        // check alone sweeps its records and gives the table back.
+        assert!(!limiter.is_blocked(&key(), start + Duration::from_secs(120)));
+        let after = limiter.tracked_capacity();
+        eprintln!(
+            "auth limiter: 1000 new keys grew the table to {grown} slots of {} bytes, \
+             {after} after the sweep",
+            std::mem::size_of::<(EndpointId, PeerAuthFailures)>()
+        );
+        assert!(grown >= 1_000);
+        assert_eq!(limiter.tracked_peers(), 0);
+        assert!(
+            after < 16,
+            "the table kept {after} slots after its records lapsed"
+        );
     }
 }

@@ -98,6 +98,49 @@ impl Storage {
         )?))
     }
 
+    /// Recorded roots of interrupted reserved shells, including workloads
+    /// reconciled by an earlier daemon restart. Callers must recheck native
+    /// identity before treating any row as live.
+    pub fn interrupted_reserved_shell_identities(
+        &self,
+    ) -> StorageResult<Vec<term_contracts::ids::ProcessIdentity>> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT p.pid, p.start_token, p.boot_id FROM process_ownership p \
+                 JOIN workloads w ON w.id = p.workload_id \
+                 WHERE w.mode = 'shell' AND w.state = 'INTERRUPTED' \
+                 AND w.last_error_code = ?1 AND p.group_reference = ?2",
+            )?;
+            let rows = statement.query_map(
+                rusqlite::params![
+                    ops::REASON_DAEMON_RESTART,
+                    crate::RESERVED_SHELL_OWNERSHIP_MARKER
+                ],
+                |row| {
+                    Ok(term_contracts::ids::ProcessIdentity {
+                        pid: row.get(0)?,
+                        start_token: row.get(1)?,
+                        boot_id: row.get(2)?,
+                    })
+                },
+            )?;
+            let mut identities = rows.collect::<Result<Vec<_>, _>>()?;
+            let mut children = conn.prepare(
+                "SELECT d.pid, d.start_token, d.boot_id FROM reserved_shell_descendants d \
+                 JOIN workloads w ON w.id = d.workload_id \
+                 WHERE w.mode = 'shell' AND w.state = 'INTERRUPTED' AND w.last_error_code = ?1"
+            )?;
+            identities.extend(children.query_map([ops::REASON_DAEMON_RESTART], |row| {
+                Ok(term_contracts::ids::ProcessIdentity { pid: row.get(0)?, start_token: row.get(1)?, boot_id: row.get(2)? })
+            })?.collect::<Result<Vec<_>, _>>()?);
+            Ok(identities)
+        })
+    }
+
+    pub fn set_reserved_descendants(&self, workload_id: &WorkloadId, identities: Vec<term_contracts::ids::ProcessIdentity>) -> StorageResult<()> {
+        self.exec(|reply| WriterCommand::SetReservedDescendants { workload_id: workload_id.clone(), identities, reply })
+    }
+
     /// QUEUED -> STARTING. Stamps `started_at`.
     pub fn mark_starting(&self, workload_id: &WorkloadId) -> StorageResult<()> {
         self.transition(workload_id.clone(), WorkloadState::Starting)
@@ -141,6 +184,53 @@ impl Storage {
             to,
             exit_code,
             reason_code,
+            expected_from: None,
+            reply,
+        })
+    }
+
+    /// Cancel only if the persisted state is still QUEUED. The writer checks
+    /// the precondition in the same transaction as the terminal transition.
+    pub fn cancel_queued(&self, workload_id: &WorkloadId) -> StorageResult<()> {
+        self.exec(|reply| WriterCommand::Transition {
+            workload_id: workload_id.clone(),
+            to: WorkloadState::Cancelled,
+            exit_code: None,
+            reason_code: None,
+            expected_from: Some(WorkloadState::Queued),
+            reply,
+        })
+    }
+
+    /// Interrupt an unstarted intent only while it remains durably queued.
+    pub fn interrupt_unstarted_queued(
+        &self,
+        workload_id: &WorkloadId,
+        reason_code: String,
+    ) -> StorageResult<()> {
+        self.exec(|reply| WriterCommand::Transition {
+            workload_id: workload_id.clone(),
+            to: WorkloadState::Interrupted,
+            exit_code: None,
+            reason_code: Some(reason_code),
+            expected_from: Some(WorkloadState::Queued),
+            reply,
+        })
+    }
+
+    /// Record an unstarted cancelled workload as interrupted only while the
+    /// durable state is still STOPPING. Preserve any competing terminal state.
+    pub fn interrupt_unstarted_stopping(
+        &self,
+        workload_id: &WorkloadId,
+        reason_code: String,
+    ) -> StorageResult<()> {
+        self.exec(|reply| WriterCommand::Transition {
+            workload_id: workload_id.clone(),
+            to: WorkloadState::Interrupted,
+            exit_code: None,
+            reason_code: Some(reason_code),
+            expected_from: Some(WorkloadState::Stopping),
             reply,
         })
     }
@@ -849,6 +939,7 @@ impl Storage {
             to,
             exit_code: None,
             reason_code: None,
+            expected_from: None,
             reply,
         })
     }

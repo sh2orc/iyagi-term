@@ -2603,12 +2603,13 @@ input[type="checkbox"]:focus-visible {
 }
 
 /* Service colors, with readable light-theme variants for small title text. */
-:root { --agent-claude: #d97757; --agent-codex: #ffffff; --agent-opencode: #f1ecec; --agent-zai: #60a5fa; }
-:root[data-theme="light"] { --agent-claude: #a84427; --agent-codex: #000000; --agent-opencode: #211e1e; --agent-zai: #1d4ed8; }
+:root { --agent-claude: #d97757; --agent-codex: #ffffff; --agent-opencode: #f1ecec; --agent-zai: #60a5fa; --agent-minimax: #f472b6; }
+:root[data-theme="light"] { --agent-claude: #a84427; --agent-codex: #000000; --agent-opencode: #211e1e; --agent-zai: #1d4ed8; --agent-minimax: #be185d; }
 .agent-claude { --agent-color: var(--agent-claude); }
 .agent-codex { --agent-color: var(--agent-codex); }
 .agent-opencode { --agent-color: var(--agent-opencode); }
 .agent-zai { --agent-color: var(--agent-zai); }
+.agent-minimax { --agent-color: var(--agent-minimax); }
 .tab-title { color: var(--agent-color, inherit); }
 .agent-icon { display: inline-block; width: 12px; height: 12px; margin-right: 5px; margin-top: 1px; position: relative; top: 1px; vertical-align: -1px; flex-shrink: 0; }
 .agent-icon svg { display: block; width: 100%; height: 100%; fill: currentColor; }

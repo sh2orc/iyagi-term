@@ -9,10 +9,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { useI18nStore } from "../../i18n";
 import { ControllerContext } from "../../app/controllerContext";
 import { DEFAULT_PREFERENCES, usePreferences } from "../../store/preferences";
+import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { SessionController } from "../terminal/sessionController";
 import { IntegrationPanel } from "./IntegrationPanel";
 
-const keys = vi.hoisted(() => ({ zai: vi.fn(), kimi: vi.fn(), pool: vi.fn() }));
+const keys = vi.hoisted(() => ({ zai: vi.fn(), kimi: vi.fn(), pool: vi.fn(), minimax: vi.fn(), removeMinimax: vi.fn(), removeZai: vi.fn() }));
 
 vi.mock("../bridge/ipc", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../bridge/ipc")>();
@@ -26,6 +27,10 @@ vi.mock("../subscriptions/client", async (importOriginal) => {
     ...actual,
     getZaiKeyStatus: async () => ({ configured: false }),
     getKimiKeyStatus: async () => ({ configured: false }),
+    getMinimaxKeyStatus: async () => ({ configured: false }),
+    saveMinimaxKey: keys.minimax,
+    removeMinimaxKey: keys.removeMinimax,
+    removeZaiKey: keys.removeZai,
     saveZaiKey: keys.zai,
     saveKimiKey: keys.kimi,
     listZaiKeyPool: async () => [],
@@ -41,6 +46,9 @@ beforeEach(async () => {
   useI18nStore.setState({ language: "ko" });
   keys.zai.mockResolvedValue({ configured: true });
   keys.kimi.mockResolvedValue({ configured: true });
+  keys.minimax.mockResolvedValue({ configured: true });
+  keys.removeMinimax.mockResolvedValue({ configured: false });
+  keys.removeZai.mockResolvedValue({ configured: false });
   keys.pool.mockResolvedValue([]);
   host = document.createElement("div");
   document.body.appendChild(host);
@@ -62,6 +70,8 @@ afterEach(() => {
   keys.zai.mockReset();
   keys.kimi.mockReset();
   keys.pool.mockReset();
+  keys.minimax.mockReset();
+  useWorkbenchStore.setState({ claudeMinimaxRouting: false });
   usePreferences.setState({ ...DEFAULT_PREFERENCES });
   vi.unstubAllGlobals();
 });
@@ -80,6 +90,7 @@ async function typeAndEnter(card: string, value: string): Promise<void> {
 it.each([
   ["zaiCodingPlan", keys.zai, ["abcdefgh-1234"]],
   ["kimi", keys.kimi, ["abcdefgh-1234"]],
+  ["minimax", keys.minimax, ["abcdefgh-1234"]],
   ["apiKeyPool", keys.pool, ["", "abcdefgh-1234"]],
 ] as const)("%s: Enter로 저장하고, 8자 미만이면 저장하지 않는다", async (card, save, args) => {
   await typeAndEnter(card, "short");
@@ -87,4 +98,23 @@ it.each([
   await typeAndEnter(card, "abcdefgh-1234");
   expect(save).toHaveBeenCalledTimes(1);
   expect(save).toHaveBeenCalledWith(...args);
+});
+
+it("MiniMax 라우팅은 키와 데몬 지원이 있어야 켜지고, 제 키를 지울 때만 꺼진다", async () => {
+  const card = (id: string) => host.querySelector<HTMLElement>(`[data-setting-id='${id}']`)!;
+  const route = () => card("minimax").querySelector<HTMLInputElement>("input[role='switch']")!;
+  const remove = (id: string, label: string) => act(async () => {
+    [...card(id).querySelectorAll("button")].find((button) => button.textContent === label)!.click();
+  });
+  expect(route().disabled).toBe(true);
+  await typeAndEnter("zaiCodingPlan", "abcdefgh-1234");
+  await typeAndEnter("minimax", "abcdefgh-1234");
+  expect(route().disabled).toBe(true); // 구 데몬
+  act(() => useWorkbenchStore.setState({ claudeMinimaxRouting: true }));
+  act(() => route().click());
+  expect(usePreferences.getState().claudeProvider).toBe("minimax-m-plan");
+  await remove("zaiCodingPlan", "키 삭제");
+  expect(usePreferences.getState().claudeProvider).toBe("minimax-m-plan");
+  await remove("minimax", "키 삭제");
+  expect(usePreferences.getState().claudeProvider).toBe("anthropic");
 });

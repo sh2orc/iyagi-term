@@ -603,6 +603,48 @@ pub async fn kimi_api_key_remove(
 }
 
 #[tauri::command]
+pub async fn minimax_api_key_status(
+    state: State<'_, BridgeState>,
+) -> Result<crate::bridge::subscriptions::KeyStatus, RpcError> {
+    let data_dir = secret_data_dir(&state)?;
+    tokio::task::spawn_blocking(move || {
+        crate::bridge::subscriptions::minimax_key_status(&data_dir)
+    })
+    .await
+    .map_err(|_| invalid_argument("credential_store_error"))?
+    .map_err(invalid_argument)
+}
+
+#[tauri::command]
+pub async fn minimax_api_key_set(
+    state: State<'_, BridgeState>,
+    api_key: String,
+) -> Result<crate::bridge::subscriptions::KeyStatus, RpcError> {
+    let data_dir = secret_data_dir(&state)?;
+    tokio::task::spawn_blocking(move || {
+        crate::bridge::subscriptions::set_minimax_key(&data_dir, &api_key)
+    })
+    .await
+    .map_err(|_| invalid_argument("credential_store_error"))?
+    .map_err(invalid_argument)?;
+    Ok(crate::bridge::subscriptions::KeyStatus { configured: true })
+}
+
+#[tauri::command]
+pub async fn minimax_api_key_remove(
+    state: State<'_, BridgeState>,
+) -> Result<crate::bridge::subscriptions::KeyStatus, RpcError> {
+    let data_dir = secret_data_dir(&state)?;
+    tokio::task::spawn_blocking(move || {
+        crate::bridge::subscriptions::remove_minimax_key(&data_dir)
+    })
+    .await
+    .map_err(|_| invalid_argument("credential_store_error"))?
+    .map_err(invalid_argument)?;
+    Ok(crate::bridge::subscriptions::KeyStatus { configured: false })
+}
+
+#[tauri::command]
 pub async fn zai_key_pool_list(
     state: State<'_, BridgeState>,
 ) -> Result<Vec<crate::bridge::subscriptions::PoolKeyView>, RpcError> {
@@ -1058,10 +1100,12 @@ fn hooks_rpc_error(e: &crate::bridge::hooks_json::HooksError) -> RpcError {
 pub async fn shell_profiles_status(
     state: State<'_, BridgeState>,
     main_model: Option<String>,
+    minimax_model: Option<String>,
     target: Option<ShellProfileTarget>,
 ) -> Result<shell_profiles::ShellProfilesStatus, RpcError> {
     let data_dir = state.effective_data_dir().map_err(BridgeError::into_rpc)?;
     let binary = shell_profiles_binary();
+    let minimax = shell_profiles::sanitize_minimax_model(minimax_model);
     let model = shell_profiles::sanitize_main_model(main_model);
     // 프로필 스캔과 셸 탐지는 최대 수 초까지 막힐 수 있다 — 워커 스레드로.
     tokio::task::spawn_blocking(move || {
@@ -1072,10 +1116,11 @@ pub async fn shell_profiles_status(
                 &data_dir,
                 binary.as_deref(),
                 &model,
+                &minimax,
                 target,
             )
         } else {
-            shell_profiles::status(home.as_deref(), &data_dir, binary.as_deref(), &model)
+            shell_profiles::status(home.as_deref(), &data_dir, binary.as_deref(), &model, &minimax)
         }
     })
     .await
@@ -1089,12 +1134,14 @@ pub async fn shell_profiles_status(
 pub async fn shell_profiles_apply(
     state: State<'_, BridgeState>,
     main_model: String,
+    minimax_model: Option<String>,
     replace_existing: Option<bool>,
     target: Option<ShellProfileTarget>,
 ) -> Result<shell_profiles::ShellProfilesStatus, RpcError> {
     let replace_existing = replace_existing.unwrap_or(false);
     let data_dir = state.effective_data_dir().map_err(BridgeError::into_rpc)?;
     let binary = shell_profiles_binary();
+    let minimax = shell_profiles::sanitize_minimax_model(minimax_model);
     tokio::task::spawn_blocking(move || {
         let home = shell_profiles::home_dir().ok_or(ShellProfilesError::NoHome)?;
         if cfg!(windows) {
@@ -1103,6 +1150,7 @@ pub async fn shell_profiles_apply(
                 &data_dir,
                 binary.as_deref(),
                 &main_model,
+                &minimax,
                 replace_existing,
                 target,
             )
@@ -1112,6 +1160,7 @@ pub async fn shell_profiles_apply(
                 &data_dir,
                 binary.as_deref(),
                 &main_model,
+                &minimax,
                 replace_existing,
             )
         }
@@ -1131,17 +1180,19 @@ pub async fn shell_profiles_apply(
 pub async fn shell_profiles_remove(
     state: State<'_, BridgeState>,
     main_model: Option<String>,
+    minimax_model: Option<String>,
     target: Option<ShellProfileTarget>,
 ) -> Result<shell_profiles::ShellProfilesStatus, RpcError> {
     let data_dir = state.effective_data_dir().map_err(BridgeError::into_rpc)?;
     let binary = shell_profiles_binary();
+    let minimax = shell_profiles::sanitize_minimax_model(minimax_model);
     let model = shell_profiles::sanitize_main_model(main_model);
     tokio::task::spawn_blocking(move || {
         let home = shell_profiles::home_dir().ok_or(ShellProfilesError::NoHome)?;
         if cfg!(windows) {
-            powershell_profiles::remove(&home, &data_dir, binary.as_deref(), &model, target)
+            powershell_profiles::remove(&home, &data_dir, binary.as_deref(), &model, &minimax, target)
         } else {
-            shell_profiles::remove(&home, &data_dir, binary.as_deref(), &model)
+            shell_profiles::remove(&home, &data_dir, binary.as_deref(), &model, &minimax)
         }
     })
     .await

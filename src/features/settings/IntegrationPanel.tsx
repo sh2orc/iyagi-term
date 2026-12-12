@@ -5,6 +5,7 @@ import { isTauri, tauriIpcAdapter } from "../bridge/ipc";
 import { useI18n } from "../../i18n";
 import {
   isValidZaiMainModel,
+  MINIMAX_MAIN_MODELS,
   normalizeZaiMainModel,
   usePreferences,
   ZAI_HAIKU_MODEL,
@@ -23,15 +24,18 @@ import {
   applyClaudeUsage,
   getClaudeUsageStatus,
   getKimiKeyStatus,
+  getMinimaxKeyStatus,
   getZaiKeyStatus,
   refreshUsageSoon,
   removeClaudeUsage,
   removeKimiKey,
+  removeMinimaxKey,
   removeZaiKey,
   saveKimiKey,
+  saveMinimaxKey,
   saveZaiKey,
 } from "../subscriptions/client";
-import type { ClaudeUsageStatus } from "../subscriptions/types";
+import type { ApiKeyStatus, ClaudeUsageStatus } from "../subscriptions/types";
 
 import { AutonomyToggle } from "../workloads/AutonomyToggle";
 import { ControllerContext } from "../../app/controllerContext";
@@ -66,7 +70,15 @@ export function IntegrationPanel(): JSX.Element {
       </section>
       <ClaudeUsagePanel />
       <ZaiPanel />
-      <KimiPanel />
+      <ApiKeyPanel id="kimi" getStatus={getKimiKeyStatus} saveKey={saveKimiKey} removeKey={removeKimiKey} />
+      <ApiKeyPanel id="minimax" getStatus={getMinimaxKeyStatus} saveKey={saveMinimaxKey} removeKey={removeMinimaxKey}
+        onRemoved={() => {
+          // 키가 없으면 라우팅도 끈다(데몬이 minimax_key_missing으로 거절하기 전에).
+          const prefs = usePreferences.getState();
+          if (prefs.claudeProvider === "minimax-m-plan") prefs.setClaudeProvider("anthropic");
+        }}>
+        {(key) => <MinimaxRoute {...key} />}
+      </ApiKeyPanel>
       <GatewayPanel controller={controller} gateway={gateway} />
       <KeyPoolPanel controller={controller} gateway={gateway} />
       <HooksPanel
@@ -260,8 +272,8 @@ function ZaiPanel(): JSX.Element {
     try {
       const status = await removeZaiKey();
       setConfigured(status.configured);
-      // 키가 없으면 라우팅도 끈다(데몬이 zai_key_missing으로 거절하기 전에).
-      setClaudeProvider("anthropic");
+      // 키가 없으면 라우팅도 끈다(데몬이 zai_key_missing으로 거절하기 전에). MiniMax 라우팅은 그대로 둔다.
+      if (usePreferences.getState().claudeProvider === "zai-coding-plan") setClaudeProvider("anthropic");
       setKeyLoaded(true);
       setApiKey("");
       setEditing(false);
@@ -429,7 +441,67 @@ function ZaiPanel(): JSX.Element {
   );
 }
 
-function KimiPanel(): JSX.Element {
+/** Single subscription-key card (Kimi Code, MiniMax M Plan); copy lives under `settings.<id>.*`. */
+interface ApiKeyPanelProps {
+  id: "kimi" | "minimax";
+  getStatus: () => Promise<ApiKeyStatus>;
+  saveKey: (apiKey: string) => Promise<ApiKeyStatus>;
+  removeKey: () => Promise<ApiKeyStatus>;
+  onRemoved?: () => void;
+  children?: (key: KeyState) => JSX.Element;
+}
+
+interface KeyState {
+  configured: boolean;
+  keyLoaded: boolean;
+  busy: boolean;
+}
+
+/** MiniMax 카드의 Claude Code 라우팅 스위치·모델. Z.ai 스위치와 같은 값(claudeProvider)을 써서 하나만 켜진다. */
+function MinimaxRoute({ configured, keyLoaded, busy }: KeyState): JSX.Element {
+  const { t } = useI18n();
+  const id = useId();
+  const routed = usePreferences((s) => s.claudeProvider) === "minimax-m-plan";
+  const model = usePreferences((s) => s.minimaxMainModel);
+  const setClaudeProvider = usePreferences((s) => s.setClaudeProvider);
+  const setModel = usePreferences((s) => s.setMinimaxMainModel);
+  const capable = useWorkbenchStore((s) => s.claudeMinimaxRouting);
+  // 켜는 쪽만 잠근다 — 실행 거절 안내가 여기서 끄라고 한다.
+  const locked = !keyLoaded || !configured || !capable;
+  return (
+    <div className="zai-route">
+      <label className="zai-route-switch" htmlFor={id}>
+        <input
+          id={id}
+          type="checkbox"
+          role="switch"
+          aria-checked={routed}
+          checked={routed}
+          disabled={busy || (locked && !routed)}
+          aria-describedby={`${id}-description`}
+          onChange={(event) => setClaudeProvider(event.target.checked ? "minimax-m-plan" : "anthropic")}
+        />
+        <span>{t("settings.minimax.route.label")}</span>
+      </label>
+      <p id={`${id}-description`} className="muted">{t("settings.minimax.route.description")}</p>
+      {!keyLoaded ? null : !configured ? (
+        <p className="muted zai-route-hint">{t("settings.minimax.route.needsKey")}</p>
+      ) : !capable ? (
+        <p className="muted zai-route-hint">{t("settings.minimax.route.daemonOutdated")}</p>
+      ) : null}
+      <label className="zai-route-model" htmlFor={`${id}-model`}>
+        <span>{t("settings.minimax.route.model")}</span>
+        {/* 라우팅과 무관하게 ccm도 이 값을 쓰므로 잠그지 않는다. */}
+        <select id={`${id}-model`} className="setting-select" value={model} onChange={(event) => setModel(event.target.value)}>
+          {MINIMAX_MAIN_MODELS.map((value) => <option key={value} value={value}>{value}</option>)}
+        </select>
+      </label>
+      <p className="muted">{t("settings.minimax.route.modelNote")}</p>
+    </div>
+  );
+}
+
+function ApiKeyPanel({ id, getStatus, saveKey, removeKey, onRemoved, children }: ApiKeyPanelProps): JSX.Element {
   const { t } = useI18n();
   const available = isTauri();
   const [configured, setConfigured] = useState(false);
@@ -448,7 +520,7 @@ function KimiPanel(): JSX.Element {
     setEditing(false);
     setApiKey("");
     setError(null);
-    void getKimiKeyStatus().then(
+    void getStatus().then(
       (status) => {
         if (active) {
           setConfigured(status.configured);
@@ -463,14 +535,14 @@ function KimiPanel(): JSX.Element {
       },
     );
     return () => { active = false; };
-  }, [available]);
+  }, [available, getStatus]);
 
   const save = async () => {
     setBusy(true);
     setError(null);
     setSaved(false);
     try {
-      const status = await saveKimiKey(apiKey);
+      const status = await saveKey(apiKey);
       setConfigured(status.configured);
       setKeyLoaded(true);
       setApiKey("");
@@ -486,7 +558,8 @@ function KimiPanel(): JSX.Element {
     setError(null);
     setSaved(false);
     try {
-      const status = await removeKimiKey();
+      const status = await removeKey();
+      onRemoved?.();
       setConfigured(status.configured);
       setKeyLoaded(true);
       setApiKey("");
@@ -497,27 +570,27 @@ function KimiPanel(): JSX.Element {
   };
 
   return (
-    <section className="integration-block" data-setting-id="kimi">
-      <h2>{t("settings.item.kimi.label")}</h2>
-      <p>{t("settings.item.kimi.description")}</p>
+    <section className="integration-block" data-setting-id={id}>
+      <h2>{t(`settings.item.${id}.label`)}</h2>
+      <p>{t(`settings.item.${id}.description`)}</p>
       {!available ? <p className="muted">{t("settings.usage.desktopOnly")}</p> : (
         <>
-          <p className="muted">{t("settings.kimi.loginHint")}</p>
-          {!keyLoaded ? <p role="status">{t("settings.kimi.checking")}</p> : configured && !editing ? (
+          <p className="muted">{t(`settings.${id}.loginHint`)}</p>
+          {!keyLoaded ? <p role="status">{t(`settings.${id}.checking`)}</p> : configured && !editing ? (
             <>
-              <p role="status">{saved ? t("settings.kimi.saved") : t("settings.kimi.configured")}</p>
+              <p role="status">{saved ? t(`settings.${id}.saved`) : t(`settings.${id}.configured`)}</p>
               <div className="integration-actions">
                 <button type="button" disabled={busy} onClick={() => {
                   setSaved(false);
                   setError(null);
                   setEditing(true);
-                }}>{t("settings.kimi.edit")}</button>
-                <button type="button" disabled={busy} onClick={() => void remove()}>{t("settings.kimi.remove")}</button>
+                }}>{t(`settings.${id}.edit`)}</button>
+                <button type="button" disabled={busy} onClick={() => void remove()}>{t(`settings.${id}.remove`)}</button>
               </div>
             </>
           ) : (
             <>
-              <p role="status">{configured ? t("settings.kimi.editing") : t("settings.kimi.notConfigured")}</p>
+              <p role="status">{configured ? t(`settings.${id}.editing`) : t(`settings.${id}.notConfigured`)}</p>
               <div className="integration-actions">
                 <input
                   className="integration-key-field"
@@ -525,15 +598,15 @@ function KimiPanel(): JSX.Element {
                   value={apiKey}
                   autoComplete="off"
                   spellCheck={false}
-                  aria-label={t("settings.kimi.apiKey")}
-                  placeholder={configured ? t("settings.kimi.replacePlaceholder") : t("settings.kimi.placeholder")}
+                  aria-label={t(`settings.${id}.apiKey`)}
+                  placeholder={configured ? t(`settings.${id}.replacePlaceholder`) : t(`settings.${id}.placeholder`)}
                   onChange={(event) => setApiKey(event.target.value)}
                   onKeyDown={(event) => {
                     if (event.key === "Enter" && !event.nativeEvent.isComposing && !busy && apiKey.trim().length >= 8) void save();
                   }}
                 />
                 <button type="button" className="primary" disabled={busy || apiKey.trim().length < 8} onClick={() => void save()}>
-                  {t("settings.kimi.save")}
+                  {t(`settings.${id}.save`)}
                 </button>
                 {configured ? (
                   <button type="button" disabled={busy} onClick={() => {
@@ -545,7 +618,8 @@ function KimiPanel(): JSX.Element {
               </div>
             </>
           )}
-          <p className="muted">{t("settings.kimi.security")}</p>
+          <p className="muted">{t(`settings.${id}.security`)}</p>
+          {children?.({ configured, keyLoaded, busy })}
         </>
       )}
       {error ? <p className="setting-error" role="alert">{t("settings.usage.error", { message: error })}</p> : null}

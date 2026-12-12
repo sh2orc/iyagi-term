@@ -83,6 +83,20 @@ pub fn is_valid_zai_main_model(value: &str) -> bool {
 /// Z.ai 라우팅 시 `ANTHROPIC_DEFAULT_HAIKU_MODEL`에 고정으로 들어가는 모델.
 pub const ZAI_CLAUDE_HAIKU_MODEL: &str = "glm-5.3-flash[1m]";
 
+/// MiniMax M Plan 라우팅의 모델 프리셋(첫 항목이 기본값). 안내 문서가 Claude
+/// Code용으로 적은 것은 M4뿐이다 — M3.1 Flash는 M Plan에 들어 있지만 확인되지 않았다.
+pub const MINIMAX_CLAUDE_MAIN_MODELS: [&str; 2] = ["MiniMax-M4[1m]", "MiniMax-M3.1-Flash"];
+
+/// MiniMax 라우팅의 모델로 받아들이는 id인가. [`is_valid_zai_main_model`]과 같은
+/// 이유로 형식만 본다: `MiniMax`로 시작하고 영숫자·`. - _ [ ]`만.
+pub fn is_valid_minimax_main_model(value: &str) -> bool {
+    value.len() <= ZAI_CLAUDE_MAIN_MODEL_MAX_LEN
+        && value.starts_with("MiniMax")
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'[' | b']')
+        })
+}
+
 /// Host-selected model provider for a Claude Code launch. This is a
 /// non-secret *selector*: the UI never sends the credential, the daemon
 /// resolves it from its own secret store at launch time. Absent (`null`)
@@ -95,6 +109,9 @@ pub enum ClaudeProvider {
     /// `main_model` in the opus/sonnet slots (any id accepted by
     /// [`is_valid_zai_main_model`]; [`ZAI_CLAUDE_MAIN_MODELS`] are presets).
     ZaiCodingPlan { main_model: String },
+    /// Route through the MiniMax M Plan Anthropic-compatible endpoint with
+    /// `main_model` in every slot (see [`is_valid_minimax_main_model`]).
+    MinimaxMPlan { main_model: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -181,10 +198,18 @@ impl LaunchRequest {
         // the daemon can place into the Claude Code model slots (and a shell
         // script) verbatim. The credential itself is resolved daemon-side and
         // is never part of this request.
-        if let Some(ClaudeProvider::ZaiCodingPlan { main_model }) = &self.claude_provider {
-            if !is_valid_zai_main_model(main_model) {
+        match &self.claude_provider {
+            Some(ClaudeProvider::ZaiCodingPlan { main_model })
+                if !is_valid_zai_main_model(main_model) =>
+            {
                 return Invalid("claude_provider.main_model is not a valid Z.ai model id");
             }
+            Some(ClaudeProvider::MinimaxMPlan { main_model })
+                if !is_valid_minimax_main_model(main_model) =>
+            {
+                return Invalid("claude_provider.main_model is not a valid MiniMax model id");
+            }
+            _ => {}
         }
         if !self.cwd.chars().all(|c| !c.is_control()) || self.cwd.is_empty() {
             return Invalid("cwd must be a non-empty control-free path");
@@ -361,6 +386,26 @@ mod tests {
         json["claude_provider"] = serde_json::Value::Null;
         let back: LaunchRequest = serde_json::from_value(json).unwrap();
         assert_eq!(back.claude_provider, None);
+    }
+
+    #[test]
+    fn minimax_provider_round_trips_and_validates_its_own_model_ids() {
+        let mut req = base_request();
+        for model in MINIMAX_CLAUDE_MAIN_MODELS {
+            req.claude_provider = Some(ClaudeProvider::MinimaxMPlan {
+                main_model: model.into(),
+            });
+            assert_eq!(req.validate(), LaunchValidation::Valid, "{model}");
+        }
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["claude_provider"]["kind"], "minimax_m_plan");
+        assert_eq!(serde_json::from_value::<LaunchRequest>(json).unwrap(), req);
+        for bad in ["", "glm-5.3", "minimax-m4", "MiniMax M4", "MiniMax-M4;x"] {
+            req.claude_provider = Some(ClaudeProvider::MinimaxMPlan {
+                main_model: bad.into(),
+            });
+            assert!(matches!(req.validate(), LaunchValidation::Invalid(_)), "{bad}");
+        }
     }
 
     #[test]

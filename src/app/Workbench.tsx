@@ -830,12 +830,13 @@ function EmptyProject(): JSX.Element {
     const { kind } = candidate;
     const state = useWorkbenchStore.getState();
     if (state.pendingQuickstarts.includes(kind)) return;
-    // Claude 빠른 실행만 제공자 라우팅(Z.ai) 대상 — 구 데몬이면 실행하지 않고 알린다
+    // Claude 빠른 실행만 제공자 라우팅(Z.ai·MiniMax) 대상 — 구 데몬이면 실행하지 않고 알린다
     // (조용히 Anthropic으로 떨어지지 않는다).
     const routing = claudeProviderFor(
       candidate.kind,
       usePreferences.getState(),
       state.claudeProviderRouting,
+      state.claudeMinimaxRouting,
     );
     if (!routing.ok) {
       controller.toast(t(CLAUDE_PROVIDER_DAEMON_OUTDATED_KEY));

@@ -29,6 +29,7 @@ it("Mac의 현재 실행 행과 안내 문구는 macOS로 쓴다", () => {
     suspend_resume: { support: "supported" },
     platform: "macos-observed-tree",
     claude_provider_routing: false,
+    claude_minimax_routing: false,
   } as Capabilities;
   const live = buildCompatRows(capabilities)[3];
   expect(live.platform).toBe("현재 실행 · macOS");

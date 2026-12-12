@@ -114,6 +114,21 @@ it("선택하면 바로 복사는 모든 OS에 있고 기본은 꺼져 있다 �
   expect(usePreferences.getState().copyOnSelect).toBe(false);
 });
 
+it("Kimi pane의 색조를 다른 에이전트와 따로 고를 수 있다", () => {
+  const previous = usePreferences.getState().agentBackgroundColors;
+  try {
+    const row = host.querySelector('[data-setting-id="agentBackgroundColors"]')!;
+    const input = Array.from(row.querySelectorAll<HTMLInputElement>('input[type="color"]'))
+      .find((candidate) => candidate.getAttribute("aria-label")?.endsWith(" — Kimi"));
+    expect(input).toBeDefined();
+    enter(input!, "#ff00ff");
+    expect(usePreferences.getState().agentBackgroundColors.kimi).toBe("#ff00ff");
+    expect(usePreferences.getState().agentBackgroundColors.codex).toBe(previous.codex);
+  } finally {
+    act(() => usePreferences.setState({ agentBackgroundColors: previous }));
+  }
+});
+
 it("행은 묶음 설명·schema 순서대로 글꼴 크기부터 보인다", () => {
   // 글꼴 크기가 개입 배지 아래 12번째 줄에 있어 "글꼴 크기, 기본 셸…"을 보고 들어와도 창 아래로 스크롤해야 찾았다.
   const shown = Array.from(host.querySelectorAll<HTMLElement>("[data-setting-id]"), (row) => row.dataset.settingId);

@@ -153,8 +153,10 @@ export const SETTINGS_ITEMS: readonly SettingsItemDef[] = [
     "agent",
     "claude",
     "zai",
+    "minimax",
     "codex",
     "opencode",
+    "kimi",
     "구분",
   ]),
   item("agentBackgroundColors", "terminal", [
@@ -168,8 +170,10 @@ export const SETTINGS_ITEMS: readonly SettingsItemDef[] = [
     "agent",
     "claude",
     "zai",
+    "minimax",
     "codex",
     "opencode",
+    "kimi",
     "사용자 지정",
   ]),
   item("interventionTextBadge", "terminal", ["intervention", "개입", "승인", "badge", "패턴", "감지"]),
@@ -278,6 +282,7 @@ export const SETTINGS_ITEMS: readonly SettingsItemDef[] = [
     "usage",
     "사용량",
   ]),
+  item("minimax", "integrations", ["minimax", "미니맥스", "m plan", "token plan", "ccm", "route", "라우팅", "claude", "model", "모델", "api key", "usage", "사용량"]),
   // 두 hook 카드. id는 IntegrationPanel의 `data-setting-id`와 같아야
   // 검색 결과에서 그 카드로 스크롤된다(HooksPanel의 settingId props).
   item("claudeHooks", "integrations", [
@@ -303,7 +308,7 @@ export const SETTINGS_ITEMS: readonly SettingsItemDef[] = [
     "hooks.json",
   ]),
   // 실행 프로필 패널 맨 아래의 ShellProfilesCard(data-setting-id와 같은 id).
-  item("shellProfiles", "profiles", ["ccd", "ccg", "zsh", "zshrc", "alias", "shell", "셸", "함수", "z.ai", "glm"]),
+  item("shellProfiles", "profiles", ["ccd", "ccg", "ccm", "minimax", "zsh", "zshrc", "alias", "shell", "셸", "함수", "z.ai", "glm"]),
 ];
 
 export function itemsInGroup(id: SettingsGroupId): SettingsItemDef[] {

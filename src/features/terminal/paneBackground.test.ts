@@ -98,8 +98,10 @@ describe("agentTintKey", () => {
   it("감지된 에이전트마다 키를 내고 GLM 모델의 Claude는 zai로 구분한다", () => {
     expect(agentTintKey(agent("claude"))).toBe("claude");
     expect(agentTintKey(agent("claude", "glm-5.3[1m]"))).toBe("zai");
+    expect(agentTintKey(agent("claude", "MiniMax-M4"))).toBe("minimax");
     expect(agentTintKey(agent("codex", "gpt-5.6-sol"))).toBe("codex");
     expect(agentTintKey(agent("opencode"))).toBe("opencode");
+    expect(agentTintKey(agent("kimi"))).toBe("kimi");
   });
   it("모르는 에이전트와 미감지는 null", () => {
     expect(agentTintKey(agent("cursor"))).toBeNull();
@@ -133,6 +135,14 @@ describe("paneBackgroundColor", () => {
     const zai = paneBackgroundColor(prefs(), { custom: null, agent: agent("claude", "glm-5.3[1m]") }, DARK);
     const claude = paneBackgroundColor(prefs(), { custom: null, agent: agent("claude") }, DARK);
     expect(zai).not.toBe(claude);
+  });
+  it("Kimi도 pane마다 구분되는 색조를 쓰고 사용자 지정 색을 따른다", () => {
+    const kimi = agent("kimi");
+    const colors = { ...DEFAULT_AGENT_TINTS, kimi: "#ff00ff" };
+    expect(paneBackgroundColor(prefs(), { custom: null, agent: kimi }, DARK))
+      .toBe(tintedSurface(DARK, DEFAULT_AGENT_TINTS.kimi));
+    expect(paneBackgroundColor(prefs({ agentBackgroundColors: colors }), { custom: null, agent: kimi }, DARK))
+      .toBe(tintedSurface(DARK, "#ff00ff"));
   });
 });
 

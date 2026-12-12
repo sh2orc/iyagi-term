@@ -30,6 +30,11 @@ describe("표시줄 할당량 — 보이지 않는 창이 다 찼을 때", () =>
     expect(quotaGauges([codex], NOW)).toEqual([{ provider: "codex", name: "Codex", remaining: 0 }]);
   });
 
+  it("MiniMax는 주간 창을 보인다 — M4는 5시간 한도를 쓰지 않으므로 그 창이 차도 막힘이 아니다", () => {
+    const minimax = (weekly: number) => usage("minimax", "MiniMax", [usageWindow("5h", 0, 300), usageWindow("7d", weekly, 10_080)]);
+    expect(quotaGauges([minimax(81)], NOW)).toEqual([{ provider: "minimax", name: "MiniMax", remaining: 81 }]);
+    expect(quotaGauges([minimax(0)], NOW)).toEqual([{ provider: "minimax", name: "MiniMax", remaining: 0 }]);
+  });
 
   it("다 찬 창이 이미 초기화 시각을 지났으면 대표 창 값을 그대로 보인다", () => {
     const claude = usage("claude", "Claude", [usageWindow("five_hour", 57, 300), usageWindow("seven_day", 0, 10_080, AN_HOUR_AGO)]);

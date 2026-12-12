@@ -9,10 +9,10 @@ import type { PaneMeta } from "../../store/workbenchStore";
 import { agentDisplayId, agentDisplayName, resolveAgentActivity } from "../terminal/agentNames";
 
 /** 표시 순서. 모르는 에이전트는 이 뒤에 이름순으로 붙는다. */
-const ORDER = ["claude", "zai", "codex", "opencode", "kimi"];
+const ORDER = ["claude", "zai", "minimax", "codex", "opencode", "kimi"];
 
 export interface AgentKindCount {
-  /** 표시 id(agentDisplayId) — GLM 모델 Claude는 "zai". */
+  /** 표시 id(agentDisplayId) — GLM 모델 Claude는 "zai", MiniMax 모델은 "minimax". */
   id: string;
   name: string;
   count: number;

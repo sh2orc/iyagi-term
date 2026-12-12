@@ -208,7 +208,10 @@ pub fn claude_models(claude_dir: Option<&Path>, provider_id: Option<&str>) -> Ve
     for observed in claude_dir.map(observed_claude_models).unwrap_or_default() {
         // Named provider: keep the ids that read as its own — the Anthropic
         // route wants exactly what the other routes do not.
-        let keep = provider_id.is_none() || anthropic_route == anthropic_model_id(&observed.id);
+        // MiniMax ids come from `ccm` and routed panes; no mission route serves them.
+        let keep = provider_id.is_none()
+            || (anthropic_route == anthropic_model_id(&observed.id)
+                && !observed.id.starts_with("MiniMax"));
         if !keep || models.iter().any(|known| known.id == observed.id) {
             continue;
         }
@@ -446,6 +449,7 @@ mod tests {
             "s1",
             &[
                 &assistant("claude-opus-5"),
+                &assistant("MiniMax-M4"),
                 &assistant("glm-5.3"),
                 &assistant("opus"),
             ],
@@ -462,7 +466,7 @@ mod tests {
         );
         assert_eq!(
             ids(&claude_models(Some(dir.path()), None)),
-            ["opus", "sonnet", "haiku", "glm-5.3", "claude-opus-5"],
+            ["opus", "sonnet", "haiku", "glm-5.3", "MiniMax-M4", "claude-opus-5"],
             "a caller without a provider still sees everything observed"
         );
         assert!(

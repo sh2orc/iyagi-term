@@ -3611,6 +3611,7 @@ export class SessionController {
         "claude",
         usePreferences.getState(),
         useWorkbenchStore.getState().claudeProviderRouting,
+        useWorkbenchStore.getState().claudeMinimaxRouting,
       );
       if (!routing.ok) {
         // 구 데몬은 claude_provider를 모른다 — Anthropic으로 조용히 떨어지지
@@ -6494,7 +6495,9 @@ export class SessionController {
   }
 
   private handoffRequest(target: HandoffCandidate, cwd: string, requestId: string): LaunchRequest {
-    const prefs = usePreferences.getState();
+    const stored = usePreferences.getState();
+    // MiniMax는 전환 대상이 아니다 — "Claude" 후보는 Anthropic 한도로 고른 것이므로 그 계정으로 연다.
+    const prefs = stored.claudeProvider === "minimax-m-plan" ? { ...stored, claudeProvider: "anthropic" as const } : stored;
     const providerPrefs = target.provider === "zai" && target.selection.model
       ? { ...prefs, zaiMainModel: target.selection.model } : prefs;
     const routing = claudeProviderFor(target.kind, providerPrefs, useWorkbenchStore.getState().claudeProviderRouting);

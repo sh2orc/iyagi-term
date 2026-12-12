@@ -1,4 +1,4 @@
-export type ProviderId = "codex" | "claude" | "zai" | "kimi-code";
+export type ProviderId = "codex" | "claude" | "zai" | "kimi-code" | "minimax";
 export type ProviderStatus = "ready" | "unavailable" | "notConfigured" | "error";
 
 export interface UsageWindow {

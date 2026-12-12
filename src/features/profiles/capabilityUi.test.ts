@@ -21,6 +21,7 @@ function caps(overrides: Partial<Capabilities> = {}): Capabilities {
     suspend_resume: { support: "supported" },
     platform: "windows",
     claude_provider_routing: false,
+    claude_minimax_routing: false,
     ...overrides,
   };
 }

@@ -55,8 +55,10 @@ const agentBackgroundColorsItem = items.find((i) => i.id === "agentBackgroundCol
 const AGENT_TINT_LABELS: Record<AgentTintKey, string> = {
   claude: "Claude",
   zai: "Z.ai",
+  minimax: "MiniMax",
   codex: "Codex",
   opencode: "OpenCode",
+  kimi: "Kimi",
 };
 const badgeItem = items.find((i) => i.id === "interventionTextBadge")!;
 const defaultShellItem = items.find((i) => i.id === "defaultShell")!;

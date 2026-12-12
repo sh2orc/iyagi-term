@@ -44,6 +44,19 @@ export function removeKimiKey(): Promise<ApiKeyStatus> {
   return tauriIpcAdapter.invoke<ApiKeyStatus>("kimi_api_key_remove");
 }
 
+/** MiniMax M Plan key (usage gauge and the `ccm` launch profile). */
+export function getMinimaxKeyStatus(): Promise<ApiKeyStatus> {
+  return tauriIpcAdapter.invoke<ApiKeyStatus>("minimax_api_key_status");
+}
+
+export function saveMinimaxKey(apiKey: string): Promise<ApiKeyStatus> {
+  return tauriIpcAdapter.invoke<ApiKeyStatus>("minimax_api_key_set", { apiKey });
+}
+
+export function removeMinimaxKey(): Promise<ApiKeyStatus> {
+  return tauriIpcAdapter.invoke<ApiKeyStatus>("minimax_api_key_remove");
+}
+
 /** 풀 키 요약(비밀 없음) — 09-key-pool-rotation. */
 export interface PoolKeyView {
   id: string;

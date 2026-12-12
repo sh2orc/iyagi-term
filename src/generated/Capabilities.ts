@@ -50,4 +50,8 @@ mission_protocol?: number | null,
 /**
  * Whether this daemon can resolve LaunchRequest.claude_provider (Z.ai routing for Claude Code panes). Older daemons omit it -> false; the UI must then refuse routed launches instead of silently falling back.
  */
-claude_provider_routing: boolean, };
+claude_provider_routing: boolean, 
+/**
+ * Whether `claude_provider` also accepts the MiniMax M Plan. Separate from `claude_provider_routing` because daemons that only know Z.ai reject the selector.
+ */
+claude_minimax_routing: boolean, };

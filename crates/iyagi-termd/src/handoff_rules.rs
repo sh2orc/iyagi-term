@@ -16,7 +16,7 @@ use std::{
 use term_contracts::{
     error::ErrorCode,
     ids::{AutomationId, ProcessIdentity, RequestId, SessionId, WorkloadId},
-    launch::{launch_fingerprint, LaunchMode, LaunchRequest, LaunchValidation},
+    launch::{launch_fingerprint, ClaudeProvider, LaunchMode, LaunchRequest, LaunchValidation},
     snapshot::AgentUsageLimits,
     RpcError, U64String,
 };
@@ -325,7 +325,11 @@ pub(crate) fn rpc(state: &DaemonState, params: Value) -> Result<Value, RpcError>
                 || r.request.mode != LaunchMode::Shell
                 || r.request.validate() != LaunchValidation::Valid
                 || r.request.profile_id != format!("iyagi-handoff-{kind}")
-                || r.request.claude_provider.is_some() != (r.provider == "zai")
+                || match &r.request.claude_provider {
+                    None => r.provider == "zai",
+                    Some(ClaudeProvider::ZaiCodingPlan { .. }) => r.provider != "zai",
+                    Some(ClaudeProvider::MinimaxMPlan { .. }) => true,
+                }
                 || r.prompt_header.len() > 8192
                 || r.switch_at_percent > 100
                 || !r.request.env_overrides.iter().all(|(k, v)| {

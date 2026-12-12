@@ -1,4 +1,5 @@
-//! Subscription allowance readers for Codex, Claude Code and Z.ai Coding Plan.
+//! Subscription allowance readers for Codex, Claude Code, Z.ai Coding Plan
+//! and MiniMax M Plan.
 //! The Kimi Code reader lives in `kimi` because it reads the Kimi CLI login.
 //! Results are normalized and never include account identities or credentials.
 
@@ -128,13 +129,19 @@ pub async fn refresh(
     secrets_data_dir: &Path,
     force: bool,
 ) -> Vec<ProviderUsage> {
-    let (codex, claude, zai, kimi) = tokio::join!(
+    let (codex, claude, zai, kimi, minimax) = tokio::join!(
         read_codex(force),
         read_claude(hook_data_dir, force),
         read_zai(secrets_data_dir),
-        crate::kimi::refresh(secrets_data_dir)
+        crate::kimi::refresh(secrets_data_dir),
+        read_minimax(secrets_data_dir)
     );
-    vec![codex, claude, zai, kimi]
+    let mut rows = vec![codex, claude, zai, kimi];
+    // MiniMax is opt-in: no row (and no "needs setup" chip) until a key is saved.
+    if minimax.status != "notConfigured" {
+        rows.push(minimax);
+    }
+    rows
 }
 
 /// A background handoff checks only the selected CLI account. Never use a
@@ -665,53 +672,156 @@ fn zai_client() -> Option<reqwest::Client> {
 }
 
 async fn read_zai(secrets_data_dir: &Path) -> ProviderUsage {
-    let store = secret_store(secrets_data_dir);
+    let value = match fetch_keyed_json(
+        secret_store(secrets_data_dir),
+        ZAI_QUOTA_URL,
+        false,
+        "zai",
+        "Z.ai",
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(out) => return out,
+    };
+    parse_zai(&value).unwrap_or_else(|| ProviderUsage::unavailable("zai", "Z.ai", "no_data"))
+}
+
+/// Reads the key from `store` and GETs `url` with it. Every failure is
+/// already the provider row to show (reason code only, never the key).
+async fn fetch_keyed_json(
+    store: LocalSecretStore,
+    url: &str,
+    bearer: bool,
+    provider: &'static str,
+    name: &'static str,
+) -> Result<Value, ProviderUsage> {
     let stored = match tokio::task::spawn_blocking(move || store.read()).await {
         Ok(stored) => stored,
-        Err(_) => return ProviderUsage::error("zai", "Z.ai", "credential_store_error"),
+        Err(_) => return Err(ProviderUsage::error(provider, name, "credential_store_error")),
     };
     let key = match stored {
         Ok(Some(key)) => key,
         Ok(None) => {
-            let mut out = ProviderUsage::unavailable("zai", "Z.ai", "not_configured");
+            let mut out = ProviderUsage::unavailable(provider, name, "not_configured");
             out.status = "notConfigured";
-            return out;
+            return Err(out);
         }
-        Err(_) => return ProviderUsage::error("zai", "Z.ai", "credential_store_error"),
+        Err(_) => return Err(ProviderUsage::error(provider, name, "credential_store_error")),
     };
-    let Ok(mut auth) = HeaderValue::from_str(&key) else {
-        return ProviderUsage::error("zai", "Z.ai", "api_key_invalid");
+    let header = if bearer { format!("Bearer {key}") } else { key };
+    let Ok(mut auth) = HeaderValue::from_str(&header) else {
+        return Err(ProviderUsage::error(provider, name, "api_key_invalid"));
     };
     auth.set_sensitive(true);
     let Some(client) = zai_client() else {
-        return ProviderUsage::error("zai", "Z.ai", "client_error");
+        return Err(ProviderUsage::error(provider, name, "client_error"));
     };
-    let response = match client
-        .get(ZAI_QUOTA_URL)
-        .header(AUTHORIZATION, auth)
-        .send()
-        .await
-    {
+    let response = match client.get(url).header(AUTHORIZATION, auth).send().await {
         Ok(response) => response,
-        Err(_) => return ProviderUsage::error("zai", "Z.ai", "network_error"),
+        Err(_) => return Err(ProviderUsage::error(provider, name, "network_error")),
     };
     if response.status() == reqwest::StatusCode::UNAUTHORIZED
         || response.status() == reqwest::StatusCode::FORBIDDEN
     {
-        return ProviderUsage::error("zai", "Z.ai", "auth_failed");
+        return Err(ProviderUsage::error(provider, name, "auth_failed"));
     }
     if !response.status().is_success() {
-        return ProviderUsage::error("zai", "Z.ai", "provider_error");
+        return Err(ProviderUsage::error(provider, name, "provider_error"));
     }
     let bytes = match read_body_capped(response).await {
         Ok(bytes) => bytes,
-        _ => return ProviderUsage::error("zai", "Z.ai", "response_invalid"),
+        _ => return Err(ProviderUsage::error(provider, name, "response_invalid")),
     };
-    let value: Value = match serde_json::from_slice(&bytes) {
+    serde_json::from_slice(&bytes)
+        .map_err(|_| ProviderUsage::error(provider, name, "response_invalid"))
+}
+
+/// MiniMax M Plan (formerly Token/Coding Plan) 5-hour and weekly windows.
+/// shortcut: global host only (api.minimax.io); a Mainland China key gets
+/// `auth_failed` — add the minimaxi.com host if someone needs it.
+const MINIMAX_QUOTA_URL: &str =
+    "https://api.minimax.io/backend/account/token_plan/remains_percent";
+
+async fn read_minimax(secrets_data_dir: &Path) -> ProviderUsage {
+    let value = match fetch_keyed_json(
+        LocalSecretStore::minimax(secrets_data_dir),
+        MINIMAX_QUOTA_URL,
+        true,
+        "minimax",
+        "MiniMax",
+    )
+    .await
+    {
         Ok(value) => value,
-        Err(_) => return ProviderUsage::error("zai", "Z.ai", "response_invalid"),
+        Err(out) => return out,
     };
-    parse_zai(&value).unwrap_or_else(|| ProviderUsage::unavailable("zai", "Z.ai", "no_data"))
+    parse_minimax(&value)
+}
+
+fn parse_minimax(value: &Value) -> ProviderUsage {
+    // 1016 invalid key, 1003 key not allowed / group mismatch (a pay-as-you-go key).
+    match value.pointer("/base_resp/status_code").and_then(Value::as_i64) {
+        None | Some(0) => {}
+        Some(1016 | 1003) => return ProviderUsage::error("minimax", "MiniMax", "auth_failed"),
+        Some(_) => return ProviderUsage::error("minimax", "MiniMax", "provider_error"),
+    }
+    let Some(entry) = value.pointer("/model_remains/0") else {
+        return ProviderUsage::unavailable("minimax", "MiniMax", "no_data");
+    };
+    let mut windows = Vec::new();
+    for (id, prefix, end, duration) in [
+        ("5h", "current_interval", "end_time", 300),
+        ("7d", "current_weekly", "weekly_end_time", 10_080),
+    ] {
+        // Status 3 = no limit on this window.
+        if entry.get(format!("{prefix}_status")).and_then(Value::as_i64) == Some(3) {
+            continue;
+        }
+        let Some(used) = entry.get(format!("{prefix}_used_percent")).and_then(percent) else {
+            continue;
+        };
+        let reset = entry.get(end).and_then(Value::as_u64).map(normalize_epoch);
+        windows.push(make_window(id.into(), id.into(), used, Some(duration), reset, None, None));
+    }
+    if windows.is_empty() {
+        return ProviderUsage::unavailable("minimax", "MiniMax", "no_data");
+    }
+    ProviderUsage {
+        provider: "minimax",
+        display_name: "MiniMax",
+        status: "ready",
+        reason_code: None,
+        detail: None,
+        plan: None,
+        windows,
+        observed_at: Some(unix_now()),
+    }
+}
+
+/// `"8%"`, `"8"` or `8`.
+fn percent(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().trim_end_matches('%').trim().parse().ok())
+}
+
+pub fn minimax_key_status(data_dir: &Path) -> Result<KeyStatus, &'static str> {
+    LocalSecretStore::minimax(data_dir)
+        .read()
+        .map(|key| KeyStatus {
+            configured: key.is_some(),
+        })
+        .map_err(|_| "credential_store_error")
+}
+
+pub fn set_minimax_key(data_dir: &Path, key: &str) -> Result<(), &'static str> {
+    validate_key(key)?;
+    LocalSecretStore::minimax(data_dir).write(key.trim())
+}
+
+pub fn remove_minimax_key(data_dir: &Path) -> Result<(), &'static str> {
+    LocalSecretStore::minimax(data_dir).remove()
 }
 
 async fn read_body_capped(mut response: reqwest::Response) -> Result<Vec<u8>, ()> {
@@ -1082,6 +1192,36 @@ mod tests {
         assert!(validate_key("tiny").is_err());
         assert!(validate_key("valid-key\nsecond").is_err());
         assert!(validate_key("valid-key-123").is_ok());
+    }
+
+    #[test]
+    fn parses_minimax_percent_windows_and_error_codes() {
+        let value = json!({
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_used_percent": "8%", "current_interval_status": 1,
+                "end_time": 2_000_000_000_000u64,
+                "current_weekly_used_percent": 41.5, "current_weekly_status": 1,
+                "weekly_end_time": 2_000_500_000_000u64
+            }],
+            "base_resp": { "status_code": 0, "status_msg": "success" }
+        });
+        let usage = parse_minimax(&value);
+        assert_eq!(usage.status, "ready");
+        assert_eq!(usage.windows.len(), 2);
+        assert_eq!(usage.windows[0].used_percent, 8.0);
+        assert_eq!(usage.windows[0].resets_at, Some(2_000_000_000));
+        assert_eq!(usage.windows[1].label, "7d");
+        assert_eq!(usage.windows[1].remaining_percent, 58.5);
+
+        let unlimited = json!({ "model_remains": [{
+            "current_interval_used_percent": "0%", "current_interval_status": 3,
+            "current_weekly_used_percent": "12%", "current_weekly_status": 1 }] });
+        assert_eq!(parse_minimax(&unlimited).windows.len(), 1);
+
+        let rejected = json!({ "base_resp": { "status_code": 1016 } });
+        assert_eq!(parse_minimax(&rejected).reason_code, Some("auth_failed"));
+        assert_eq!(parse_minimax(&json!({})).reason_code, Some("no_data"));
     }
 
     #[test]

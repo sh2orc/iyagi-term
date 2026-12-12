@@ -16,6 +16,7 @@ import type { AgentResumeInfo } from "../agentSessions/types";
 import type { DaemonClient } from "../daemon/client";
 import { RpcClientError } from "../daemon/client";
 import { t } from "../../i18n";
+import { usePreferences } from "../../store/preferences";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { SessionController } from "./sessionController";
 import { makeLeaf } from "./splitTree";
@@ -340,6 +341,27 @@ describe("handoff to a different coding CLI", () => {
       expect(launch.argv.at(-1)).toContain(context.recent);
       expect(launch.env_overrides).toEqual(kind === "kimi" ? { KIMI_MODEL_THINKING_EFFORT: "high" } : {});
     } finally { controller.dispose(); }
+  });
+  it("hands off to Claude on the Anthropic account even while Claude launches are routed to MiniMax", async () => {
+    const { client } = probe();
+    const meta = exitedPane({ phase: "live", agent: { agent: "codex", pid: 42, detected_at_ms: 1, session_status: "idle" } });
+    seed(meta);
+    const previous = usePreferences.getState().claudeProvider;
+    usePreferences.setState({ claudeProvider: "minimax-m-plan" });
+    const controller = controllerFor(client);
+    try {
+      client.sessionHandoff = vi.fn().mockResolvedValue({ source_pid: 42, children: [], cwd: LAST_CWD, first_seq: "6", last_seq: "8",
+        recent: "", reader_argv: [] });
+      client.handoffRules = vi.fn().mockResolvedValue([]);
+      await controller.reserveHandoff(handoffSource(meta)!, { kind: "claude", program: "/tools/claude", interpreter: null,
+        provider: "claude", quota: "available", selection: { model: "", effort: "" } }, "reserved-id", false);
+      const action = vi.mocked(client.handoffRules).mock.calls[0][0];
+      if (action.action !== "arm") throw Error("missing reservation");
+      expect(action.request.claude_provider).toBeUndefined();
+    } finally {
+      controller.dispose();
+      usePreferences.setState({ claudeProvider: previous });
+    }
   });
   it("opens a new tab with the selected model, effort, same folder and journal excerpt", async () => {
     const { client, launches } = probe();

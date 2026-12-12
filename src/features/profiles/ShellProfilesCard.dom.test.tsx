@@ -14,7 +14,7 @@ function preview(target: "pwsh" | "powershell"): profiles.ShellProfilesStatus {
     shell: target, rcPath: `C:/Documents/${folder}/profile.ps1`, rcExists: true,
     installed: true, upToDate: true, scriptPath: "C:/Iyagi/profile.ps1", scriptExists: true,
     daemonBinary: "C:/Iyagi/iyagi-termd.exe", proposedBlock: null, scriptPreview: "",
-    conflicts: [], overriding: false, mainModel: "glm-5.3[1m]",
+    conflicts: [], overriding: false, mainModel: "glm-5.3[1m]", minimaxModel: "MiniMax-M4[1m]",
   };
 }
 
@@ -63,11 +63,11 @@ it("대상 조회 실패 후에는 이전 미리보기로 제거할 수 없고, 
   expect(host.textContent).not.toContain(first.rcPath);
 
   await act(async () => button("settings.shellProfiles.refresh")!.click());
-  expect(read).toHaveBeenLastCalledWith(second.mainModel, second.target);
+  expect(read).toHaveBeenLastCalledWith(second.mainModel, second.target, second.minimaxModel);
   expect(host.textContent).toContain(second.rcPath);
   await act(async () => button("settings.shellProfiles.remove")!.click());
   expect(remove).toHaveBeenCalledTimes(1);
-  expect(remove).toHaveBeenCalledWith(second.mainModel, second.target);
+  expect(remove).toHaveBeenCalledWith(second.mainModel, second.target, second.minimaxModel);
 });
 
 it("첫 조회에 실패해도 다시 확인할 수 있고 늦게 도착한 이전 모델의 응답은 무시한다", async () => {
@@ -87,7 +87,7 @@ it("첫 조회에 실패해도 다시 확인할 수 있고 늦게 도착한 이�
     expect(read).toHaveBeenCalledTimes(2);
 
     await act(async () => usePreferences.getState().setZaiMainModel(next.mainModel));
-    expect(read).toHaveBeenLastCalledWith(next.mainModel, undefined);
+    expect(read).toHaveBeenLastCalledWith(next.mainModel, undefined, next.minimaxModel);
     expect(host.textContent).toContain(next.rcPath);
     await act(async () => finishOldRead(first));
     expect(host.textContent).toContain(next.rcPath);

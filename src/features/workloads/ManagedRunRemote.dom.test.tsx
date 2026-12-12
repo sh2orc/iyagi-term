@@ -20,7 +20,7 @@ const profile: LaunchProfile = {
 const capabilities = {
   memory_limit_kind: { support: "supported" }, cpu_quota: { support: "supported" }, process_count_limit: { support: "supported" },
   tree_accounting: { support: "supported" }, reattach: { support: "supported" }, resume: { support: "supported" },
-  scheduling_yield: { support: "supported" }, suspend_resume: { support: "supported" }, platform: "linux", claude_provider_routing: true,
+  scheduling_yield: { support: "supported" }, suspend_resume: { support: "supported" }, platform: "linux", claude_provider_routing: true, claude_minimax_routing: true,
 } as Capabilities;
 
 it("prevents another managed launch after an ambiguous remote response", async () => {

@@ -75,6 +75,8 @@ export interface ShellProfilesStatus {
   overriding: boolean;
   /** ccg가 쓸 주 모델(설정의 zaiMainModel을 그대로 넘긴 값). */
   mainModel: string;
+  /** ccm이 쓸 모델(설정의 minimaxMainModel). */
+  minimaxModel: string;
 }
 
 export type ShellProfilesAvailability =
@@ -245,10 +247,12 @@ export function isConflictError(value: unknown): boolean {
 export function getShellProfilesStatus(
   mainModel?: string,
   target?: ShellProfileTarget,
+  minimaxModel?: string,
 ): Promise<ShellProfilesStatus> {
   return tauriIpcAdapter.invoke<ShellProfilesStatus>("shell_profiles_status", {
     ...(mainModel === undefined ? {} : { mainModel }),
     ...(target === undefined ? {} : { target }),
+    ...(minimaxModel === undefined ? {} : { minimaxModel }),
   });
 }
 
@@ -260,20 +264,24 @@ export function applyShellProfiles(
   mainModel: string,
   replaceExisting = false,
   target?: ShellProfileTarget,
+  minimaxModel?: string,
 ): Promise<ShellProfilesStatus> {
   return tauriIpcAdapter.invoke<ShellProfilesStatus>("shell_profiles_apply", {
     mainModel,
     replaceExisting,
     ...(target === undefined ? {} : { target }),
+    ...(minimaxModel === undefined ? {} : { minimaxModel }),
   });
 }
 
 export function removeShellProfiles(
   mainModel?: string,
   target?: ShellProfileTarget,
+  minimaxModel?: string,
 ): Promise<ShellProfilesStatus> {
   return tauriIpcAdapter.invoke<ShellProfilesStatus>("shell_profiles_remove", {
     ...(mainModel === undefined ? {} : { mainModel }),
     ...(target === undefined ? {} : { target }),
+    ...(minimaxModel === undefined ? {} : { minimaxModel }),
   });
 }

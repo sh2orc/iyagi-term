@@ -25,6 +25,7 @@ function liveCaps(overrides: Partial<Capabilities> = {}): Capabilities {
     suspend_resume: { support: "supported" },
     platform: "mock",
     claude_provider_routing: false,
+    claude_minimax_routing: false,
     ...overrides,
   };
 }

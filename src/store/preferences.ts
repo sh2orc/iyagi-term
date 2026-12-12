@@ -61,11 +61,15 @@ export const IME_TOGGLE_MODES: readonly ImeToggleMode[] = ["auto", "on", "off"];
  * Z.ai 키로 Anthropic 호환 엔드포인트에 라우팅(LaunchRequest.claude_provider).
  * 값은 선택자일 뿐이다 — 키 자체는 프론트에 오지 않는다.
  */
-export type ClaudeProviderPreference = "anthropic" | "zai-coding-plan";
+export type ClaudeProviderPreference = "anthropic" | "zai-coding-plan" | "minimax-m-plan";
 export const CLAUDE_PROVIDER_PREFERENCES: readonly ClaudeProviderPreference[] = [
   "anthropic",
   "zai-coding-plan",
+  "minimax-m-plan",
 ];
+
+/** MiniMax 라우팅과 ccm이 쓸 모델. term-contracts `MINIMAX_CLAUDE_MAIN_MODELS`의 미러(첫 항목이 기본값). */
+export const MINIMAX_MAIN_MODELS: readonly string[] = ["MiniMax-M4[1m]", "MiniMax-M3.1-Flash"];
 
 /**
  * Z.ai 라우팅 시 opus/sonnet 슬롯에 들어갈 주 모델 id. 프리셋 밖의 id도 형식만
@@ -151,6 +155,8 @@ export interface PreferenceValues {
   claudeProvider: ClaudeProviderPreference;
   /** Z.ai 라우팅 시 주 모델(opus·sonnet 슬롯). claudeProvider가 zai-coding-plan일 때만 쓰인다. */
   zaiMainModel: ZaiMainModel;
+  /** MiniMax 라우팅과 ccm이 쓸 모델([`MINIMAX_MAIN_MODELS`] 중 하나). */
+  minimaxMainModel: string;
   handoffModels: HandoffModels;
   /** 남은 한도가 이 비율(%) 이하가 되면 예약된 AI 전환을 한다(0이면 한도에 닿았을 때). */
   handoffSwitchPercent: number;
@@ -241,6 +247,7 @@ export const DEFAULT_PREFERENCES: PreferenceValues = {
   codexFullAutonomy: true,
   claudeProvider: "anthropic",
   zaiMainModel: ZAI_MAIN_MODELS[0],
+  minimaxMainModel: MINIMAX_MAIN_MODELS[0],
   handoffModels: {},
   handoffSwitchPercent: 5,
   gatewayObservability: false,
@@ -301,6 +308,7 @@ export const SETTINGS_KEPT_KEYS = [
   "codexFullAutonomy",
   "claudeProvider",
   "zaiMainModel",
+  "minimaxMainModel",
   "handoffModels",
   "handoffSwitchPercent",
   "gatewayObservability",
@@ -370,6 +378,9 @@ export function sanitizePreferences(raw: unknown): PreferenceValues {
     handoffModels: sanitizeHandoffModels(value.handoffModels),
     handoffSwitchPercent: acceptSwitchPercent(value.handoffSwitchPercent) ?? DEFAULT_PREFERENCES.handoffSwitchPercent,
     zaiMainModel: acceptZaiMainModel(value.zaiMainModel) ?? DEFAULT_PREFERENCES.zaiMainModel,
+    minimaxMainModel: MINIMAX_MAIN_MODELS.includes(value.minimaxMainModel as string)
+      ? (value.minimaxMainModel as string)
+      : DEFAULT_PREFERENCES.minimaxMainModel,
     gatewayObservability:
       typeof value.gatewayObservability === "boolean"
         ? value.gatewayObservability
@@ -507,6 +518,7 @@ export interface PreferencesState extends PreferenceValues {
   setClaudeProvider(provider: ClaudeProviderPreference): void;
   /** Z.ai 라우팅 주 모델 — 목록 밖 값은 기본 모델로 되돌린다. */
   setZaiMainModel(model: ZaiMainModel): void;
+  setMinimaxMainModel(model: string): void;
   setHandoffModel(provider: HandoffProvider, value: HandoffModel): void;
   /** 0..100 정수만 받는다. */
   setHandoffSwitchPercent(percent: number): void;
@@ -597,6 +609,9 @@ export const usePreferences = create<PreferencesState>()(
       },
       setZaiMainModel: (model) =>
         set({ zaiMainModel: acceptZaiMainModel(model) ?? DEFAULT_PREFERENCES.zaiMainModel }),
+      setMinimaxMainModel: (model) => {
+        if (MINIMAX_MAIN_MODELS.includes(model)) set({ minimaxMainModel: model });
+      },
       setGatewayObservability: (gatewayObservability) => set({ gatewayObservability }),
       setGatewayBlocked: (gatewayBlocked) => set({ gatewayBlocked }),
       setGatewayPoolStrategy: (strategy) =>
@@ -658,6 +673,7 @@ export const usePreferences = create<PreferencesState>()(
         resourceGuardOverrides: state.resourceGuardOverrides,
         reliefAutoYield: state.reliefAutoYield,
         zaiMainModel: state.zaiMainModel,
+        minimaxMainModel: state.minimaxMainModel,
         handoffModels: state.handoffModels,
         handoffSwitchPercent: state.handoffSwitchPercent,
         baseFontSize: state.baseFontSize,

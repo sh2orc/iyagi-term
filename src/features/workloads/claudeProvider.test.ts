@@ -14,8 +14,8 @@ import {
   profileEnvClaudeProviderConflicts,
 } from "./claudeProvider";
 
-const zai = { claudeProvider: "zai-coding-plan", zaiMainModel: "glm-5.3[1m]" } as const;
-const anthropic = { claudeProvider: "anthropic", zaiMainModel: "glm-5.3[1m]" } as const;
+const zai = { claudeProvider: "zai-coding-plan", zaiMainModel: "glm-5.3[1m]", minimaxMainModel: "MiniMax-M4[1m]" } as const;
+const anthropic = { claudeProvider: "anthropic", zaiMainModel: "glm-5.3[1m]", minimaxMainModel: "MiniMax-M4[1m]" } as const;
 
 describe("claudeProviderFor", () => {
   it("Claude + Z.ai 설정 + 데몬 지원이면 선택자를 만든다(주 모델 그대로)", () => {
@@ -41,6 +41,22 @@ describe("claudeProviderFor", () => {
 
   it("Z.ai 설정인데 데몬이 라우팅을 모르면 거절한다(조용한 폴백 금지)", () => {
     expect(claudeProviderFor("claude", zai, false)).toEqual({ ok: false, reason: "daemon_outdated" });
+  });
+});
+
+describe("MiniMax 라우팅", () => {
+  const minimax = { ...zai, claudeProvider: "minimax-m-plan" } as const;
+
+  it("MiniMax 모델로 선택자를 만들고 Claude가 아닌 실행에는 붙지 않는다", () => {
+    expect(claudeProviderFor("claude", minimax, true, true)).toEqual({
+      ok: true,
+      provider: { kind: "minimax_m_plan", main_model: "MiniMax-M4[1m]" },
+    });
+    expect(claudeProviderFor("codex", minimax, true, true)).toEqual({ ok: true, provider: null });
+  });
+
+  it("Z.ai만 아는 데몬이면 거절한다", () => {
+    expect(claudeProviderFor("claude", minimax, true, false)).toEqual({ ok: false, reason: "daemon_outdated" });
   });
 });
 

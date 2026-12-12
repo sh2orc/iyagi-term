@@ -1601,6 +1601,15 @@ mod tests {
                 main_model: "glm-5.3[1m]".to_string(),
             },
         };
+        resolved.provider = ClaudeProvider::MinimaxMPlan {
+            main_model: "MiniMax-M4[1m]".into(),
+        };
+        let direct = resolved.env.clone();
+        assert!(!gateway.rewire(&mut resolved, &workload, &session));
+        assert_eq!(resolved.env, direct, "MiniMax never goes through the Z.ai upstream");
+        resolved.provider = ClaudeProvider::ZaiCodingPlan {
+            main_model: "glm-5.3[1m]".into(),
+        };
         assert!(gateway.rewire(&mut resolved, &workload, &session));
         assert_eq!(
             resolved.env.get("ANTHROPIC_BASE_URL").map(String::as_str),

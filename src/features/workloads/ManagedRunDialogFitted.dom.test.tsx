@@ -55,6 +55,7 @@ const capabilities: Capabilities = {
   suspend_resume: { support: "supported" },
   platform: "macos",
   claude_provider_routing: true,
+  claude_minimax_routing: true,
 };
 
 async function submitWith(fittedBytes: (asked: string) => string): Promise<LaunchRequest | null> {

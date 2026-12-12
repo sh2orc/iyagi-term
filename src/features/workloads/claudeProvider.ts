@@ -1,5 +1,5 @@
 /**
- * Claude Code 제공자 라우팅(설정 → 연동 → Z.ai Coding Plan)의 순수 판정.
+ * Claude Code 제공자 라우팅(설정 → 연동 → Z.ai Coding Plan·MiniMax)의 순수 판정.
  *
  * - 프론트는 `LaunchRequest.claude_provider`에 비밀 아닌 선택자만 싣는다.
  *   키는 데몬이 실행 시점에 자기 비밀 저장소에서 꺼내 환경에 넣는다.
@@ -21,25 +21,35 @@ export type ClaudeProviderResolution =
   | { ok: false; reason: "daemon_outdated" };
 
 /** 판정에 필요한 설정 값만(스토어 전체를 요구하지 않는다 — 시험·셀렉터용). */
-export type ClaudeProviderPrefs = Pick<PreferenceValues, "claudeProvider" | "zaiMainModel">;
+export type ClaudeProviderPrefs = Pick<PreferenceValues, "claudeProvider" | "zaiMainModel" | "minimaxMainModel">;
 
 /**
  * 이 실행에 붙일 제공자 선택자.
  *
  * - Claude가 아니거나 설정이 Anthropic이면 `provider: null`(라우팅 없음).
- * - 설정이 Z.ai인데 데몬이 라우팅을 광고하지 않으면 `ok: false` — 호출자는
+ * - 설정이 Z.ai·MiniMax인데 데몬이 그 라우팅을 광고하지 않으면 `ok: false` — 호출자는
  *   반드시 토스트로 거절하고 실행하지 않는다.
  */
 export function claudeProviderFor(
   kind: CliKind,
   prefs: ClaudeProviderPrefs,
   routingCapability: boolean,
+  minimaxCapability = false,
 ): ClaudeProviderResolution {
-  if (kind !== "claude" || prefs.claudeProvider !== "zai-coding-plan") {
+  if (kind !== "claude" || prefs.claudeProvider === "anthropic") {
     return { ok: true, provider: null };
+  }
+  if (prefs.claudeProvider === "minimax-m-plan") {
+    if (!minimaxCapability) return { ok: false, reason: "daemon_outdated" };
+    return { ok: true, provider: { kind: "minimax_m_plan", main_model: prefs.minimaxMainModel } };
   }
   if (!routingCapability) return { ok: false, reason: "daemon_outdated" };
   return { ok: true, provider: { kind: "zai_coding_plan", main_model: prefs.zaiMainModel } };
+}
+
+/** 안내 문구용 제품 이름(번역하지 않는다). */
+export function claudeProviderName(provider: ClaudeProvider): string {
+  return provider.kind === "minimax_m_plan" ? "MiniMax M Plan" : "Z.ai Coding Plan";
 }
 
 /**
@@ -77,6 +87,8 @@ export function profileEnvClaudeProviderConflicts(entries: readonly ProfileEnvEn
 const REASON_MESSAGE_KEYS: Readonly<Record<string, string>> = {
   zai_key_missing: "settings.zai.launch.keyMissing",
   zai_key_unreadable: "settings.zai.launch.keyUnreadable",
+  minimax_key_missing: "settings.minimax.launch.keyMissing",
+  minimax_key_unreadable: "settings.minimax.launch.keyUnreadable",
   claude_provider_program_mismatch: "settings.zai.launch.programMismatch",
   claude_provider_env_conflict: "settings.zai.launch.envConflict",
 };

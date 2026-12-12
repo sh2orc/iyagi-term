@@ -41,6 +41,7 @@ describe("sanitizePreferences", () => {
         codexFullAutonomy: true,
         claudeProvider: "zai-coding-plan",
         zaiMainModel: "glm-5.3-flash[1m]",
+        minimaxMainModel: "MiniMax-M3.1-Flash",
         handoffSwitchPercent: 0,
         gatewayObservability: true,
         gatewayBlocked: true,
@@ -70,6 +71,7 @@ describe("sanitizePreferences", () => {
       codexFullAutonomy: true,
       claudeProvider: "zai-coding-plan",
       zaiMainModel: "glm-5.3-flash[1m]",
+      minimaxMainModel: "MiniMax-M3.1-Flash",
       handoffModels: {},
       handoffSwitchPercent: 0,
       gatewayObservability: true,
@@ -160,6 +162,9 @@ describe("sanitizePreferences", () => {
     expect(agentBackgroundColors.codex).toBe("#0000ff");
     // 빠진 항목도 기본값.
     expect(agentBackgroundColors.opencode).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.opencode);
+    expect(agentBackgroundColors.kimi).toBe(DEFAULT_PREFERENCES.agentBackgroundColors.kimi);
+    expect(sanitizePreferences({ agentBackgroundColors: { kimi: "#FF00FF", codex: "#0000ff" } }).agentBackgroundColors)
+      .toMatchObject({ kimi: "#ff00ff", codex: "#0000ff" });
   });
 });
 
@@ -230,6 +235,7 @@ describe("preferences store", () => {
     usePreferences.getState().setCliAutonomy("codex", false);
     usePreferences.getState().setClaudeProvider("zai-coding-plan");
     usePreferences.getState().setZaiMainModel("glm-5.3-flash[1m]");
+    usePreferences.getState().setMinimaxMainModel("MiniMax-M3.1-Flash");
     usePreferences.getState().setGatewayObservability(true);
     usePreferences.getState().setGatewayBlocked(true);
     usePreferences.getState().setGatewayPoolStrategy("fill_first");
@@ -243,6 +249,7 @@ describe("preferences store", () => {
       codexFullAutonomy: false,
       claudeProvider: "zai-coding-plan",
       zaiMainModel: "glm-5.3-flash[1m]",
+      minimaxMainModel: "MiniMax-M3.1-Flash",
       handoffModels: {},
       handoffSwitchPercent: 12,
       gatewayObservability: true,
@@ -255,7 +262,9 @@ describe("preferences store", () => {
         claude: "#e0521f",
         codex: "#06a86b",
         opencode: "#1f6fe8",
+        kimi: "#d9aa26",
         zai: "#6d3df5",
+        minimax: "#e0277a",
       },
       theme: "light",
       baseFontSize: 18,
@@ -378,6 +387,12 @@ describe("autonomy preference defaults", () => {
 
 
 describe("Claude 제공자 라우팅(claudeProvider · zaiMainModel)", () => {
+  it("MiniMax 제공자와 모델을 받아들이고, 목록 밖 모델은 기본값으로 되돌린다", () => {
+    expect(sanitizePreferences({ claudeProvider: "minimax-m-plan", minimaxMainModel: "MiniMax-M3.1-Flash" }))
+      .toMatchObject({ claudeProvider: "minimax-m-plan", minimaxMainModel: "MiniMax-M3.1-Flash" });
+    expect(sanitizePreferences({ minimaxMainModel: "glm-5.3" }).minimaxMainModel).toBe("MiniMax-M4[1m]");
+  });
+
   afterEach(() => usePreferences.setState({ ...DEFAULT_PREFERENCES }));
 
   it("기본은 Claude Code 자체 인증 + GLM-5.3 — 이 설정이 없던 저장값도 그렇다", () => {

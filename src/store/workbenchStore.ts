@@ -281,6 +281,8 @@ export interface WorkbenchState {
    * 떨어지지 않고 실행을 거절한다(features/workloads/claudeProvider.ts).
    */
   claudeProviderRouting: boolean;
+  /** capabilities.claude_minimax_routing 미러 — Z.ai만 아는 데몬은 MiniMax 선택자를 거부한다. */
+  claudeMinimaxRouting: boolean;
   /**
    * capabilities.scheduling_yield 미러(08 §2). 되돌릴 수 없는 플랫폼은
    * unsupported이고 그때 완화 메뉴·정책 토글은 사유를 달아 잠근다.
@@ -498,6 +500,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   homeDir: null,
   missionProtocol: null,
   claudeProviderRouting: false,
+  claudeMinimaxRouting: false,
   schedulingYield: null,
   // 데몬 기본값(defaults.json relief.auto_yield)과 같게 시작한다 — 첫
   // snapshot이 도착하면 그 값이 정본이다.
@@ -1309,6 +1312,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       daemonPlatform: snapshot.capabilities.platform,
       missionProtocol: missionProtocolVersion(snapshot.capabilities) ?? null,
       claudeProviderRouting: snapshot.capabilities.claude_provider_routing === true,
+      claudeMinimaxRouting: snapshot.capabilities.claude_minimax_routing === true,
       // 구 데몬은 두 필드를 보내지 않는다 — 그때는 "양보 불가"와 기본 정책이다.
       schedulingYield: snapshot.capabilities.scheduling_yield ?? null,
       reliefPolicy: snapshot.relief_policy ?? s.reliefPolicy,

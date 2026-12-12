@@ -3111,6 +3111,7 @@ function mockCapabilities(): Capabilities {
     // LaunchRequest.claude_provider(Claude Code의 Z.ai 라우팅)를 받아들인다는
     // 광고 — 키 해석은 실제 데몬만 하지만, 없으면 UI가 라우팅 실행을 거절한다.
     claude_provider_routing: true,
+    claude_minimax_routing: true,
     notes: ["MockDaemonClient — dev/test 전용"],
   };
 }

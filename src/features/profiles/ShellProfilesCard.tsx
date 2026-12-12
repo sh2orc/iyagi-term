@@ -72,6 +72,7 @@ export function ShellProfilesCard(): JSX.Element {
   // ccg가 쓸 주 모델 = Z.ai 라우팅 설정과 같은 값. 바뀌면 다시 조회해
   // "다시 적용" 여부(upToDate)를 데몬이 판정하게 한다.
   const mainModel = usePreferences((s) => s.zaiMainModel);
+  const minimaxModel = usePreferences((s) => s.minimaxMainModel);
   const [target, setTarget] = useState<ShellProfileTarget | null>(null);
   const [targets, setTargets] = useState<ShellProfileTarget[]>([]);
   const [status, setStatus] = useState<ShellProfilesStatus | null>(null);
@@ -105,7 +106,7 @@ export function ShellProfilesCard(): JSX.Element {
       // 모델 설정이 쓰기 도중 바뀌면 파일 작업이 끝난 뒤 새 미리보기를 읽는다.
       if (pendingWrite.current) await pendingWrite.current.catch(() => {});
       if (request !== revision.current) return;
-      const next = await getShellProfilesStatus(mainModel, target ?? undefined);
+      const next = await getShellProfilesStatus(mainModel, target ?? undefined, minimaxModel);
       if (request === revision.current) {
         setTargets(next.availableTargets);
         setStatus(next);
@@ -119,7 +120,7 @@ export function ShellProfilesCard(): JSX.Element {
     } finally {
       if (request === revision.current) setBusy(false);
     }
-  }, [available, mainModel, target]);
+  }, [available, mainModel, minimaxModel, target]);
 
   useEffect(() => {
     void refresh();
@@ -137,8 +138,8 @@ export function ShellProfilesCard(): JSX.Element {
     setError(null);
     try {
       pendingWrite.current = action === "remove"
-        ? removeShellProfiles(preview.mainModel, preview.target)
-        : applyShellProfiles(preview.mainModel, action === "replace", preview.target);
+        ? removeShellProfiles(preview.mainModel, preview.target, preview.minimaxModel)
+        : applyShellProfiles(preview.mainModel, action === "replace", preview.target, preview.minimaxModel);
       const next = await pendingWrite.current.finally(() => { pendingWrite.current = null; });
       if (request === revision.current) setStatus(next);
     } catch (value) {
@@ -148,7 +149,7 @@ export function ShellProfilesCard(): JSX.Element {
       // 충돌로 거절됐다면 어떤 줄이 걸렸는지 보여 주려고 상태를 다시 읽는다.
       if (isConflictError(value)) {
         try {
-          const next = await getShellProfilesStatus(preview.mainModel, preview.target);
+          const next = await getShellProfilesStatus(preview.mainModel, preview.target, preview.minimaxModel);
           if (request === revision.current) setStatus(next);
         } catch { /* 위에서 담은 오류 문구를 그대로 둔다. */ }
       }
@@ -209,7 +210,7 @@ export function ShellProfilesCard(): JSX.Element {
           <p className="muted">
             {t("settings.shellProfiles.daemonBinary")}: <code className="hooks-path">{view.status.daemonBinary ?? "—"}</code>
           </p>
-          <p className="muted">{t("settings.shellProfiles.model", { model: view.status.mainModel })}</p>
+          <p className="muted">{t("settings.shellProfiles.model", { model: view.status.mainModel, minimax: view.status.minimaxModel })}</p>
 
           {(view.kind === "installed" || view.kind === "outdated") && view.status.overriding ? (
             <>

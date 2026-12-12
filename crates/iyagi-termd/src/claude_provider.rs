@@ -1,5 +1,5 @@
 //! `LaunchRequest.claude_provider` 해석 — Claude Code pane을 Z.ai Coding Plan
-//! (Anthropic 호환 엔드포인트)으로 라우팅한다.
+//! 이나 MiniMax M Plan(Anthropic 호환 엔드포인트)으로 라우팅한다.
 //!
 //! 요청은 **선택자**만 나른다(어느 provider, 어느 주 모델). 자격증명은 이
 //! 데몬이 자기 데이터 루트의 로컬 암호화 저장소(`term_secrets`, Settings →
@@ -40,6 +40,8 @@ use crate::connections::{SecretRedactor, CLAUDE_ZAI_BASE_URL};
 /// 같은 문자열로 토스트를 고르므로 바꾸면 양쪽을 함께 바꿔야 한다.
 pub const REASON_KEY_MISSING: &str = "zai_key_missing";
 pub const REASON_KEY_UNREADABLE: &str = "zai_key_unreadable";
+pub const REASON_MINIMAX_KEY_MISSING: &str = "minimax_key_missing";
+pub const REASON_MINIMAX_KEY_UNREADABLE: &str = "minimax_key_unreadable";
 pub const REASON_PROGRAM_MISMATCH: &str = "claude_provider_program_mismatch";
 pub const REASON_ENV_CONFLICT: &str = "claude_provider_env_conflict";
 
@@ -142,6 +144,36 @@ pub fn zai_env(main_model: &str) -> BTreeMap<String, String> {
     env
 }
 
+/// MiniMax M Plan의 Claude Code 엔드포인트. 이 URL과 아래 압축 창은 안내
+/// 문서(platform.minimax.io/docs/m-plan/claude-code)의 값이다.
+pub const CLAUDE_MINIMAX_BASE_URL: &str = "https://api.minimax.io/anthropic";
+/// 1M(`[1m]`) 모델의 자동 압축 창 — Z.ai와 달리 512K를 권한다.
+pub const MINIMAX_AUTO_COMPACT_WINDOW: (&str, &str) =
+    ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "524288");
+
+/// MiniMax 라우팅의 비밀 아닌 변수 표. [`zai_env`]처럼 pane과 `claude-exec`(`ccm`)가
+/// 함께 쓴다. 모든 슬롯이 같은 모델이다.
+pub fn minimax_env(main_model: &str) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = [
+        ("ANTHROPIC_BASE_URL", CLAUDE_MINIMAX_BASE_URL),
+        ("ANTHROPIC_MODEL", main_model),
+        ("ANTHROPIC_DEFAULT_OPUS_MODEL", main_model),
+        ("ANTHROPIC_DEFAULT_SONNET_MODEL", main_model),
+        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", main_model),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"),
+        ZAI_API_TIMEOUT_MS,
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .collect();
+    if main_model.ends_with("[1m]") {
+        let (name, value) = MINIMAX_AUTO_COMPACT_WINDOW;
+        env.insert(name.to_string(), value.to_string());
+    }
+    env
+}
+
 /// 이 모듈이 만든 `RpcError`의 `details.reason_code`. 다른 오류는 `None`.
 pub fn reason_code(error: &RpcError) -> Option<&str> {
     error
@@ -173,22 +205,45 @@ pub struct StartToken {
 }
 
 impl StartToken {
-    /// 데몬 데이터 루트의 로컬 암호화 저장소에서 읽는다. OS/IO 오류 내용은
+    /// 선택자가 가리키는 제공자의 키를 읽는다. 키와 엔드포인트가 엇갈리면 한
+    /// 제공자의 키가 다른 제공자로 나가므로, 선택자가 있으면 항상 이쪽을 쓴다.
+    pub fn read_for(root: &Path, provider: &ClaudeProvider) -> Result<Self, RpcError> {
+        match provider {
+            ClaudeProvider::ZaiCodingPlan { .. } => Self::read(root),
+            ClaudeProvider::MinimaxMPlan { .. } => Self::read_slot(
+                term_secrets::LocalSecretStore::minimax(root),
+                "MiniMax M Plan",
+                REASON_MINIMAX_KEY_MISSING,
+                REASON_MINIMAX_KEY_UNREADABLE,
+            ),
+        }
+    }
+
+    /// Z.ai Coding Plan 키. 데몬 데이터 루트의 로컬 암호화 저장소에서 읽는다. OS/IO 오류 내용은
     /// 절대 응답이나 로그에 싣지 않는다 — reason code 하나로 충분하다. 빈
     /// 키(손으로 만든 `zai.enc`에서만 가능)는 없는 것으로 친다.
     pub fn read(root: &Path) -> Result<Self, RpcError> {
-        let token = match term_secrets::LocalSecretStore::new(root).read_zeroizing() {
+        Self::read_slot(
+            term_secrets::LocalSecretStore::new(root),
+            "Z.ai Coding Plan",
+            REASON_KEY_MISSING,
+            REASON_KEY_UNREADABLE,
+        )
+    }
+
+    fn read_slot(
+        store: term_secrets::LocalSecretStore,
+        name: &str,
+        missing: &'static str,
+        unreadable: &'static str,
+    ) -> Result<Self, RpcError> {
+        let token = match store.read_zeroizing() {
             Ok(Some(token)) if !token.is_empty() => token,
-            Ok(_) => {
-                return Err(rejected(
-                    REASON_KEY_MISSING,
-                    "Z.ai Coding Plan API key is not configured",
-                ))
-            }
+            Ok(_) => return Err(rejected(missing, format!("{name} API key is not configured"))),
             Err(_) => {
                 return Err(rejected(
-                    REASON_KEY_UNREADABLE,
-                    "Z.ai Coding Plan API key could not be read",
+                    unreadable,
+                    format!("{name} API key could not be read"),
                 ))
             }
         };
@@ -289,7 +344,6 @@ pub fn resolve(
     let Some(provider) = request.claude_provider.as_ref() else {
         return Ok(None);
     };
-    let ClaudeProvider::ZaiCodingPlan { main_model } = provider;
 
     // (1) 프로그램 판정: 터미널 UI의 `/usr/bin/env -u ... <claude>` 런처를
     // 벗긴 뒤 에이전트 서명이 claude여야 한다. 일반 셸·codex·opencode는
@@ -318,7 +372,7 @@ pub fn resolve(
     // (3) 키: 런치 시점에 있어야 한다(실패는 workload 행이 생기기 전에
     // 끝난다). 셸 모드는 이 토큰을 그대로 쓰고, 관리 모드는 시작 시점에
     // 다시 읽는다.
-    let StartToken { token, redactor } = match StartToken::read(root) {
+    let StartToken { token, redactor } = match StartToken::read_for(root, provider) {
         Ok(start) => start,
         Err(error) if gateway_pool && reason_code(&error) == Some(REASON_KEY_MISSING) => {
             StartToken {
@@ -329,9 +383,13 @@ pub fn resolve(
         Err(error) => return Err(error),
     };
 
-    tracing::debug!(main_model = %main_model, "claude_provider resolved: Z.ai Coding Plan routing");
+    let env = match provider {
+        ClaudeProvider::ZaiCodingPlan { main_model } => zai_env(main_model),
+        ClaudeProvider::MinimaxMPlan { main_model } => minimax_env(main_model),
+    };
+    tracing::debug!(?provider, "claude_provider resolved");
     Ok(Some(ResolvedClaudeProvider {
-        env: zai_env(main_model),
+        env,
         token,
         env_remove: routed_env_remove(),
         redactor,
@@ -404,6 +462,38 @@ mod tests {
         assert!(resolve(&dir.path().join("missing"), &req, false)
             .unwrap()
             .is_none());
+    }
+
+    /// 키와 엔드포인트는 같은 제공자의 것이어야 한다 — 한쪽 키만 있으면
+    /// 다른 쪽 실행은 (게이트웨이 풀이 있어도) 거절되고 그 키를 쓰지 않는다.
+    #[test]
+    fn minimax_resolves_its_own_key_and_endpoint_only() {
+        let minimax = || {
+            Some(ClaudeProvider::MinimaxMPlan {
+                main_model: "MiniMax-M4[1m]".into(),
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        store_with_key(dir.path());
+        let err =
+            resolve(dir.path(), &request("/x/claude", &[], minimax()), true).unwrap_err();
+        assert_eq!(reason_code(&err), Some(REASON_MINIMAX_KEY_MISSING));
+
+        term_secrets::LocalSecretStore::minimax(dir.path())
+            .write("minimax-test-key-0123456789")
+            .unwrap();
+        let routed = resolve(dir.path(), &request("/x/claude", &[], minimax()), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(*routed.token, "minimax-test-key-0123456789");
+        assert_eq!(routed.env["ANTHROPIC_BASE_URL"], CLAUDE_MINIMAX_BASE_URL);
+        assert_eq!(routed.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "524288");
+        let zai = resolve(dir.path(), &request("/x/claude", &[], zai("glm-5.3[1m]")), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(*zai.token, KEY);
+        assert_eq!(zai.env["ANTHROPIC_BASE_URL"], CLAUDE_ZAI_BASE_URL);
+        assert!(!minimax_env("MiniMax-M3.1-Flash").contains_key("CLAUDE_CODE_AUTO_COMPACT_WINDOW"));
     }
 
     #[test]

@@ -344,6 +344,7 @@ impl ResourcePlatform for UnsupportedPlatform {
             notes: vec!["no resource group backend compiled for this OS".into()],
             mission_protocol: None,
             claude_provider_routing: false,
+            claude_minimax_routing: false,
         }
     }
 

@@ -18,7 +18,9 @@ export function isKnownAgent(id: string): boolean {
 
 /** 표시 이름과 색상에만 쓰는 공급자 id. 실행·복구용 에이전트 id는 유지한다. */
 export function agentDisplayId(id: string, model?: string | null): string {
-  return id === "claude" && model?.trim().toLowerCase().startsWith("glm") ? "zai" : id;
+  if (id !== "claude") return id;
+  const name = model?.trim().toLowerCase() ?? "";
+  return name.startsWith("glm") ? "zai" : name.startsWith("minimax") ? "minimax" : id;
 }
 
 export function agentDisplayName(id: string, model?: string | null, provider?: string | null): string {
@@ -27,7 +29,9 @@ export function agentDisplayName(id: string, model?: string | null, provider?: s
     if (actual === "Kimi Code") return "Kimi Code";
     return actual ? `${t("terminal.agent.kimi")} · ${actual}` : t("terminal.agent.kimi");
   }
-  if (agentDisplayId(id, model) === "zai") return "Z.ai";
+  const display = agentDisplayId(id, model);
+  if (display === "zai") return "Z.ai";
+  if (display === "minimax") return "MiniMax";
   return KNOWN_AGENTS.has(id) ? t(`terminal.agent.${id}`) : id;
 }
 

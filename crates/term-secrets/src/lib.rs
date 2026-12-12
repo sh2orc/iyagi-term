@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 pub(crate) const FORMAT: &[u8] = b"IYAGI-SECRET-1\0";
 const CONTEXT: &[u8] = b"iyagi:zai-coding-plan-api-key:v1";
 const KIMI_CODE_CONTEXT: &[u8] = b"iyagi:kimi-code-api-key:v1";
+const MINIMAX_CONTEXT: &[u8] = b"iyagi:minimax-m-plan-api-key:v1";
 const IROH_ENDPOINT_CONTEXT: &[u8] = b"iyagi:iroh-endpoint-key:v1";
 const AUTOMATION_AI_CONTEXT: &[u8] = b"iyagi:automation-ai-api-key:v1";
 pub(crate) const LIMIT: u64 = 4096;
@@ -39,6 +40,11 @@ impl LocalSecretStore {
 
     pub fn kimi_code(data_dir: &Path) -> Self {
         Self::slot(data_dir, "kimi-code.enc", KIMI_CODE_CONTEXT)
+    }
+
+    /// MiniMax M Plan subscription key (usage gauge and `ccm`).
+    pub fn minimax(data_dir: &Path) -> Self {
+        Self::slot(data_dir, "minimax.enc", MINIMAX_CONTEXT)
     }
 
     pub fn automation_ai(data_dir: &Path) -> Self {
@@ -143,10 +149,11 @@ impl LocalSecretStore {
 }
 
 /// master.key로 암호화하는 저장소 파일(단일 키, 키 풀).
-const MASTER_KEY_USERS: [&str; 5] = [
+const MASTER_KEY_USERS: [&str; 6] = [
     "zai.enc",
     "keys.enc",
     "kimi-code.enc",
+    "minimax.enc",
     "iroh-endpoint.enc",
     "automation-ai.enc",
 ];

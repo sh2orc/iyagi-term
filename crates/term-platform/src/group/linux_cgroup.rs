@@ -644,6 +644,7 @@ impl super::ResourcePlatform for LinuxCgroupPlatform {
                     notes: vec![format!("delegated root: {}", d.root.display())],
                     mission_protocol: None,
                     claude_provider_routing: false,
+                    claude_minimax_routing: false,
                 }
             }
             Err(why) => {
@@ -705,6 +706,7 @@ impl super::ResourcePlatform for LinuxCgroupPlatform {
                     ],
                     mission_protocol: None,
                     claude_provider_routing: false,
+                    claude_minimax_routing: false,
                 }
             }
         }

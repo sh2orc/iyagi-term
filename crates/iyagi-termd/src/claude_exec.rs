@@ -7,7 +7,7 @@
 //! 사용자는 평소처럼 `claude`를 쓰면서 Z.ai Coding Plan으로 돌 수 있다.
 //!
 //! ```text
-//! iyagi-termd [--data-dir DIR] claude-exec --provider zai|anthropic
+//! iyagi-termd [--data-dir DIR] claude-exec --provider zai|minimax|anthropic
 //!            [--main-model <id>] [--program <path>] [--] <claude args...>
 //! ```
 //!
@@ -34,10 +34,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use iyagi_termd_lib::claude_provider::{self, StartToken, REASON_KEY_UNREADABLE, TOKEN_ENV};
-use term_contracts::launch::{is_valid_zai_main_model, ZAI_CLAUDE_MAIN_MODELS};
+use term_contracts::launch::{
+    is_valid_minimax_main_model, is_valid_zai_main_model, MINIMAX_CLAUDE_MAIN_MODELS,
+    ZAI_CLAUDE_MAIN_MODELS,
+};
 
 /// `--main-model`을 주지 않았을 때의 Z.ai 주 모델(pane 기본값과 같다).
 pub const DEFAULT_ZAI_MAIN_MODEL: &str = ZAI_CLAUDE_MAIN_MODELS[0];
+
+/// `--provider minimax`(`ccm`)의 기본 모델.
+pub const DEFAULT_MINIMAX_MAIN_MODEL: &str = MINIMAX_CLAUDE_MAIN_MODELS[0];
 
 /// `--provider anthropic`에서 조건 없이 지우는 변수: 호스트(iyagi)가
 /// 넣어 둔 라우팅 흔적이다. 남아 있으면 Anthropic 구독으로 못 돌아간다.
@@ -63,8 +69,9 @@ const ANTHROPIC_MODEL_VARS: [&str; 4] = [
 /// [`claude_provider::zai_env`](iyagi_termd_lib::claude_provider::zai_env)가
 /// 넣는 것과 같아야 한다(`routed_tuning_values_match_what_zai_routing_injects`
 /// 테스트가 어긋남을 잡는다).
-const ANTHROPIC_ROUTED_TUNING: [(&str, &str); 3] = [
+const ANTHROPIC_ROUTED_TUNING: [(&str, &str); 4] = [
     claude_provider::ZAI_AUTO_COMPACT_WINDOW,
+    claude_provider::MINIMAX_AUTO_COMPACT_WINDOW,
     claude_provider::ZAI_API_TIMEOUT_MS,
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
 ];
@@ -74,6 +81,7 @@ const ANTHROPIC_ROUTED_TUNING: [(&str, &str); 3] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Provider {
     Zai,
+    Minimax,
     Anthropic,
 }
 
@@ -81,6 +89,7 @@ impl Provider {
     fn parse(raw: &str) -> Result<Self, ExecError> {
         match raw {
             "zai" => Ok(Self::Zai),
+            "minimax" => Ok(Self::Minimax),
             "anthropic" => Ok(Self::Anthropic),
             // 0.1.8이 설치한 `cck`의 provider들. 그 스크립트가 다시 적용될
             // 때까지 셸에 남아 있으므로 어떻게 정리하는지 알려 준다.
@@ -109,6 +118,8 @@ pub enum ExecError {
     ProgramNotFound,
     KeyMissing,
     KeyUnreadable,
+    MinimaxKeyMissing,
+    MinimaxKeyUnreadable,
     CckRetired,
 }
 
@@ -118,15 +129,18 @@ impl ExecError {
     pub fn message(&self) -> String {
         match self {
             Self::UnknownProvider(value) => {
-                format!("claude-exec: unknown --provider `{value}` (expected `zai` or `anthropic`)")
+                format!("claude-exec: unknown --provider `{value}` (expected `zai`, `minimax` or `anthropic`)")
             }
             Self::UnsupportedMainModel(value) => format!(
-                "claude-exec: invalid --main-model `{value}` (expected a lowercase Z.ai model id starting with `glm`, e.g. {})",
-                ZAI_CLAUDE_MAIN_MODELS.join(", ")
+                "claude-exec: invalid --main-model `{value}` (expected a lowercase Z.ai model id starting with `glm`, e.g. {}; for minimax an id starting with `MiniMax`, e.g. {})",
+                ZAI_CLAUDE_MAIN_MODELS.join(", "),
+                MINIMAX_CLAUDE_MAIN_MODELS.join(", ")
             ),
             Self::ProgramNotFound => "claude-exec: `claude` was not found on PATH".to_string(),
             Self::KeyMissing => "ccg: Z.ai Coding Plan API key is not registered. Open iyagi → Settings → Z.ai Coding Plan and save your key.".to_string(),
             Self::KeyUnreadable => "ccg: the iyagi key store could not be read (Settings → Z.ai Coding Plan).".to_string(),
+            Self::MinimaxKeyMissing => "ccm: MiniMax M Plan API key is not registered. Open iyagi → Settings → MiniMax and save your key.".to_string(),
+            Self::MinimaxKeyUnreadable => "ccm: the iyagi key store could not be read (Settings → MiniMax).".to_string(),
             Self::CckRetired => "cck: iyagi no longer provides cck. Re-apply Settings → Launch profiles → ccd / ccg to remove it, and run Kimi with the kimi CLI.".to_string(),
         }
     }
@@ -163,6 +177,16 @@ pub fn plan(
                 remove: claude_provider::routed_env_remove(),
             })
         }
+        Provider::Minimax => {
+            let main_model = main_model.unwrap_or(DEFAULT_MINIMAX_MAIN_MODEL);
+            if !is_valid_minimax_main_model(main_model) {
+                return Err(ExecError::UnsupportedMainModel(main_model.to_string()));
+            }
+            Ok(ExecPlan {
+                set: claude_provider::minimax_env(main_model),
+                remove: claude_provider::routed_env_remove(),
+            })
+        }
         // Anthropic으로 돌아갈 때는 아무것도 얹지 않는다: Claude Code가
         // 자기 설정(`~/.claude`)과 구독 자격증명을 그대로 쓰게 둔다.
         Provider::Anthropic => Ok(ExecPlan {
@@ -193,13 +217,10 @@ fn anthropic_remove(current_env: impl Iterator<Item = (String, String)>) -> Vec<
             }
             continue;
         }
-        if let Some((var, injected)) = ANTHROPIC_ROUTED_TUNING
-            .iter()
-            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(&name))
-        {
-            if value.as_str() == *injected {
-                routed.insert(*var);
-            }
+        if let Some((var, _)) = ANTHROPIC_ROUTED_TUNING.iter().find(|(candidate, injected)| {
+            candidate.eq_ignore_ascii_case(&name) && value == *injected
+        }) {
+            routed.insert(*var);
         }
     }
     ANTHROPIC_ALWAYS_REMOVE
@@ -210,12 +231,11 @@ fn anthropic_remove(current_env: impl Iterator<Item = (String, String)>) -> Vec<
         .collect()
 }
 
-/// 값이 Z.ai 모델 id인가(대소문자 무시 `glm` 접두사).
+/// 값이 우리가 라우팅하는 모델 id인가(대소문자 무시 `glm`·`minimax` 접두사).
 fn is_zai_model(value: &str) -> bool {
-    value
-        .as_bytes()
-        .get(..3)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"glm"))
+    let bytes = value.as_bytes();
+    bytes.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"glm"))
+        || bytes.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"minimax"))
 }
 
 /// PATH에서 찾는 실행 파일 이름. npm shim(`claude.cmd`)은 Windows에서만
@@ -329,6 +349,13 @@ pub fn run(
                 return fail(&error);
             }
         },
+        Ok(Provider::Minimax) => {
+            match term_secrets::LocalSecretStore::minimax(data_dir).read_zeroizing() {
+                Ok(Some(token)) if !token.is_empty() => Some(token),
+                Ok(_) => return fail(&ExecError::MinimaxKeyMissing),
+                Err(_) => return fail(&ExecError::MinimaxKeyUnreadable),
+            }
+        }
         // provider 문자열은 (1)에서 이미 통과했다.
         _ => None,
     };
@@ -597,17 +624,26 @@ mod tests {
         assert_eq!(removed, ANTHROPIC_ALWAYS_REMOVE.to_vec());
     }
 
-    /// 튜닝 표의 값은 `zai_env`가 실제로 넣는 값과 같아야 한다 — 한쪽만 바뀌면
+    /// 튜닝 표의 값은 `zai_env`·`minimax_env`가 실제로 넣는 값과 같아야 한다 — 한쪽만 바뀌면
     /// `--provider anthropic`이 우리 흔적을 못 알아보고 남긴다.
     #[test]
     fn routed_tuning_values_match_what_zai_routing_injects() {
-        let injected = claude_provider::zai_env(DEFAULT_ZAI_MAIN_MODEL);
+        let tables = [
+            claude_provider::zai_env(DEFAULT_ZAI_MAIN_MODEL),
+            claude_provider::minimax_env(DEFAULT_MINIMAX_MAIN_MODEL),
+        ];
         for (name, value) in ANTHROPIC_ROUTED_TUNING {
-            assert_eq!(
-                injected.get(name).map(String::as_str),
-                Some(value),
-                "{name}"
+            assert!(
+                tables.iter().any(|env| env.get(name).is_some_and(|v| v == value)),
+                "{name}={value}"
             );
+        }
+        // 반대로, 우리가 넣는 압축 창은 모두 표에 있어야 지워진다.
+        for env in &tables {
+            let window = &env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"];
+            assert!(ANTHROPIC_ROUTED_TUNING
+                .iter()
+                .any(|(name, value)| *name == "CLAUDE_CODE_AUTO_COMPACT_WINDOW" && value == window));
         }
     }
 
@@ -617,6 +653,25 @@ mod tests {
         let removed: Vec<&str> = planned.remove.iter().map(String::as_str).collect();
         assert_eq!(removed, ANTHROPIC_ALWAYS_REMOVE.to_vec());
         assert!(planned.set.is_empty());
+    }
+
+    #[test]
+    fn minimax_plan_routes_every_slot_to_the_m_plan_model() {
+        let planned = plan("minimax", None, env(&[])).unwrap();
+        assert_eq!(planned.set["ANTHROPIC_BASE_URL"], claude_provider::CLAUDE_MINIMAX_BASE_URL);
+        for slot in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"] {
+            assert_eq!(planned.set[slot], DEFAULT_MINIMAX_MAIN_MODEL);
+        }
+        assert_eq!(planned.set["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "524288");
+        assert!(!planned.set.contains_key(TOKEN_ENV));
+        assert!(planned.remove.iter().any(|name| name == "ANTHROPIC_API_KEY"));
+        assert!(plan("minimax", Some("MiniMax-M3.1-Flash"), env(&[])).is_ok());
+        for bad in ["glm-5.3", "MiniMax-M4; rm -rf", "MiniMax M4"] {
+            assert!(plan("minimax", Some(bad), env(&[])).is_err(), "{bad}");
+        }
+        // `ccd` inside a ccm-started shell drops the MiniMax pin.
+        let back = plan("anthropic", None, env(&[("ANTHROPIC_MODEL", "MiniMax-M4[1m]")])).unwrap();
+        assert!(back.remove.iter().any(|name| name == "ANTHROPIC_MODEL"));
     }
 
     #[test]

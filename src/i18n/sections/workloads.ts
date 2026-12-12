@@ -125,13 +125,13 @@ export const ko = {
     "실행 불가: 요청한 상한을 이 실행에서 적용할 수 없습니다(CAPABILITY_UNAVAILABLE). {message}",
   "managed.errorLaunchFailed": "실행 등록 실패({code}): {message}",
   "managed.errorGeneric": "실행 등록에 실패했습니다.",
-  "managed.claudeProviderRouted": "이 Claude Code 실행은 Z.ai Coding Plan(GLM)으로 라우팅됩니다 — 주 모델 {model}. 설정 → 연동에서 바꿀 수 있습니다.",
+  "managed.claudeProviderRouted": "이 Claude Code 실행은 {provider} 경로로 라우팅됩니다 — 주 모델 {model}. 설정 → 연동에서 바꿀 수 있습니다.",
 
   // launchComposer — 검증 문구
   "launch.cwdRequired": "작업 디렉터리를 입력하세요(절대 경로).",
   "launch.reservationMin": "예약 메모리는 최소 256 MiB({minBytes}바이트)여야 합니다.",
   "launch.cpuSlotsMin": "cpu_slots는 1 이상의 정수여야 합니다.",
-  "launch.claudeProviderEnvConflict": "프로필 환경 변수 {keys}은(는) Z.ai 라우팅과 충돌합니다 — 항목을 지우거나 설정 → Z.ai Coding Plan에서 라우팅을 끄세요.",
+  "launch.claudeProviderEnvConflict": "프로필 환경 변수 {keys}은(는) 제공자 라우팅과 충돌합니다 — 항목을 지우거나 설정 → 연동에서 라우팅을 끄세요.",
   "queue.finished.section": "최근 종료",
 
 } satisfies Record<string, string>;
@@ -258,13 +258,13 @@ export const en: Record<keyof typeof ko, string> = {
     "Cannot launch: the requested limits cannot be enforced in this session (CAPABILITY_UNAVAILABLE). {message}",
   "managed.errorLaunchFailed": "Launch registration failed ({code}): {message}",
   "managed.errorGeneric": "Failed to register the launch.",
-  "managed.claudeProviderRouted": "This Claude Code run is routed through the Z.ai Coding Plan (GLM) — main model {model}. Change it under Settings → Integrations.",
+  "managed.claudeProviderRouted": "This Claude Code run is routed through {provider} — main model {model}. Change it under Settings → Integrations.",
 
   // launchComposer — validation messages
   "launch.cwdRequired": "Enter a working directory (absolute path).",
   "launch.reservationMin": "Reserved memory must be at least 256 MiB ({minBytes} bytes).",
   "launch.cpuSlotsMin": "cpu_slots must be an integer of 1 or greater.",
-  "launch.claudeProviderEnvConflict": "Profile environment variable(s) {keys} conflict with Z.ai routing — remove them or turn routing off under Settings → Z.ai Coding Plan.",
+  "launch.claudeProviderEnvConflict": "Profile environment variable(s) {keys} conflict with provider routing — remove them or turn routing off under Settings → Integrations.",
   "queue.finished.section": "Recently finished",
 
 };

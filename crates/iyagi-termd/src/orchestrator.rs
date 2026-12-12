@@ -15,6 +15,7 @@ use term_contracts::ids::{SessionId, WorkloadId};
 #[cfg(test)]
 use term_contracts::{ids::RequestId, launch::Priority};
 use term_contracts::launch::{
+    ClaudeProvider,
     launch_fingerprint, Enforcement, LaunchMode, LaunchPolicy, LaunchRequest, LaunchValidation,
 };
 use term_contracts::metrics::{Metric, MetricQuality, PressureLevel, UsageCoverage};
@@ -1403,7 +1404,7 @@ fn start_managed_admitted_with_hooks(
     let (descriptor, routed) = match state.workload_entry(workload_id) {
         Some(entry) => {
             let guard = entry.lock().unwrap_or_else(|p| p.into_inner());
-            (guard.descriptor.clone(), guard.claude_provider.is_some())
+            (guard.descriptor.clone(), guard.claude_provider.clone())
         }
         None => {
             fail_unstarted_managed(state, workload_id, "workload vanished");
@@ -1430,16 +1431,18 @@ fn start_managed_admitted_with_hooks(
     // 없어도 시작은 되고 첫 요청에서 502로 드러난다). 판정은 이 한 곳에서
     // 내려 아래 프레임 env의 base URL과 어긋나지 않는다.
     let mut via_gateway = false;
-    let start_token = if routed {
-        match state
-            .gateway
-            .start_route(workload_id, &descriptor.session_id)
+    // 게이트웨이 업스트림은 Z.ai뿐이다. 다른 제공자는 descriptor의 base URL로 직접 간다.
+    let zai_routed = matches!(routed, Some(ClaudeProvider::ZaiCodingPlan { .. }));
+    let start_token = if let Some(provider) = &routed {
+        match zai_routed
+            .then(|| state.gateway.start_route(workload_id, &descriptor.session_id))
+            .flatten()
         {
             Some(token) => {
                 via_gateway = true;
                 Some(token)
             }
-            None => match crate::claude_provider::StartToken::read(state.paths.root()) {
+            None => match crate::claude_provider::StartToken::read_for(state.paths.root(), provider) {
                 Ok(token) => Some(token),
                 Err(error) => {
                     fail_workload(
@@ -1628,7 +1631,7 @@ fn start_managed_admitted_with_hooks(
     // 게이트웨이 토큰을 발급받았으면 base URL도 지금 포트로 확정한다(대기
     // 중 데몬 재시작 등으로 descriptor의 값이 옛 것일 수 있다). 발급받지
     // 않았으면 직접 경로로 되돌린다 — 토큰과 URL은 한 판정으로 묶여 있다.
-    if routed {
+    if zai_routed {
         state.gateway.frame_env(&mut frame_env, via_gateway);
     }
     let mut target = GateTarget {
@@ -1640,7 +1643,7 @@ fn start_managed_admitted_with_hooks(
         env_clear: false,
         // 라우팅된 Claude pane만 상속 provider/auth 변수를 지운다(helper가
         // env_overrides를 얹기 **전에** 적용). 비라우팅은 빈 목록.
-        env_remove: if routed {
+        env_remove: if routed.is_some() {
             crate::claude_provider::routed_env_remove()
         } else {
             Vec::new()

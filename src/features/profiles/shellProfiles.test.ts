@@ -43,6 +43,7 @@ const status = (overrides: Partial<ShellProfilesStatus> = {}): ShellProfilesStat
   conflicts: [],
   overriding: false,
   mainModel: "glm-5.3[1m]",
+  minimaxModel: "MiniMax-M4[1m]",
   ...overrides,
 });
 

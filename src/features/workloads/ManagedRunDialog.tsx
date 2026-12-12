@@ -36,7 +36,7 @@ import { CompatibilityMatrix } from "../profiles/CompatibilityMatrix";
 import { ProfileForm } from "../profiles/ProfileForm";
 import { getManagedRunDeps } from "./managedRunDeps";
 import { composeLaunchRequest } from "./launchComposer";
-import { CLAUDE_PROVIDER_DAEMON_OUTDATED_KEY, claudeProviderFor } from "./claudeProvider";
+import { CLAUDE_PROVIDER_DAEMON_OUTDATED_KEY, claudeProviderFor, claudeProviderName } from "./claudeProvider";
 import { formatLaunchError } from "./managedRunErrors";
 import { formatGiB } from "../monitor/format";
 import { usePreferences } from "../../store/preferences";
@@ -174,19 +174,23 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
   // 우선이고, 아직 없으면 snapshot 미러(workbenchStore)를 쓴다. 구 데몬이면
   // 실행 버튼을 잠근다 — 조용히 Anthropic으로 떨어지지 않는다.
   const storeRouting = useWorkbenchStore((s) => s.claudeProviderRouting);
+  const storeMinimax = useWorkbenchStore((s) => s.claudeMinimaxRouting);
   const claudeProviderPref = usePreferences((s) => s.claudeProvider);
   const zaiMainModel = usePreferences((s) => s.zaiMainModel);
+  const minimaxMainModel = usePreferences((s) => s.minimaxMainModel);
   const routingCapability = capabilities ? capabilities.claude_provider_routing === true : storeRouting;
+  const minimaxCapability = capabilities ? capabilities.claude_minimax_routing === true : storeMinimax;
   const routing = useMemo(
     () =>
       profile
         ? claudeProviderFor(
             profile.descriptor.kind,
-            { claudeProvider: claudeProviderPref, zaiMainModel },
+            { claudeProvider: claudeProviderPref, zaiMainModel, minimaxMainModel },
             routingCapability,
+            minimaxCapability,
           )
         : null,
-    [profile, claudeProviderPref, zaiMainModel, routingCapability],
+    [profile, claudeProviderPref, zaiMainModel, minimaxMainModel, routingCapability, minimaxCapability],
   );
   const routingRefused = routing !== null && !routing.ok;
   const claudeProvider = routing?.ok ? routing.provider : null;
@@ -284,7 +288,8 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
         if (!mounted.current || generation !== requestGeneration.current || targetRef.current !== hostId || composeRef.current !== compose) return;
         if (currentRemoteClient() !== client) throw new Error(t("managed.remoteChanged"));
         if (latest.capabilities.platform !== capabilities?.platform || capabilityGate(numericPolicy, latest.capabilities).blocked ||
-            (!!compose.request.claude_provider && !latest.capabilities.claude_provider_routing)) throw new Error(t("managed.remoteChanged"));
+            (!!compose.request.claude_provider && !(compose.request.claude_provider.kind === "minimax_m_plan"
+              ? latest.capabilities.claude_minimax_routing : latest.capabilities.claude_provider_routing))) throw new Error(t("managed.remoteChanged"));
       }
       awaitingLaunch = true;
       const outcome = await client.workloadLaunch(compose.request);
@@ -377,7 +382,7 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
           <pre>{t(CLAUDE_PROVIDER_DAEMON_OUTDATED_KEY)}</pre>
         </div>
       ) : claudeProvider ? (
-        <p className="muted">{t("managed.claudeProviderRouted", { model: claudeProvider.main_model })}</p>
+        <p className="muted">{t("managed.claudeProviderRouted", { provider: claudeProviderName(claudeProvider), model: claudeProvider.main_model })}</p>
       ) : null}
 
       <details className="direct-shell-guide">

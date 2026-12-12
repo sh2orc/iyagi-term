@@ -327,6 +327,9 @@ pub struct Capabilities {
     /// Whether this daemon can resolve LaunchRequest.claude_provider (Z.ai routing for Claude Code panes). Older daemons omit it -> false; the UI must then refuse routed launches instead of silently falling back.
     #[serde(default)]
     pub claude_provider_routing: bool,
+    /// Whether `claude_provider` also accepts the MiniMax M Plan. Separate from `claude_provider_routing` because daemons that only know Z.ai reject the selector.
+    #[serde(default)]
+    pub claude_minimax_routing: bool,
 }
 
 impl Capabilities {
@@ -373,6 +376,7 @@ impl Capabilities {
             notes: Vec::new(),
             mission_protocol: None,
             claude_provider_routing: false,
+            claude_minimax_routing: false,
         }
     }
 
@@ -387,6 +391,7 @@ impl Capabilities {
     /// feature, not an OS capability).
     pub fn with_claude_provider_routing(mut self, enabled: bool) -> Self {
         self.claude_provider_routing = enabled;
+        self.claude_minimax_routing = enabled;
         self
     }
 }
@@ -552,8 +557,9 @@ mod tests {
         json.as_object_mut()
             .unwrap()
             .remove("claude_provider_routing");
+        json.as_object_mut().unwrap().remove("claude_minimax_routing");
         let caps: Capabilities = serde_json::from_value(json).unwrap();
-        assert!(!caps.claude_provider_routing);
+        assert!(!caps.claude_provider_routing && !caps.claude_minimax_routing);
 
         assert!(!Capabilities::observe_only("macos").claude_provider_routing);
         let stamped = Capabilities::observe_only("macos").with_claude_provider_routing(true);

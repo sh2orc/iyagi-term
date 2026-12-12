@@ -6,4 +6,4 @@
  * resolves it from its own secret store at launch time. Absent (`null`)
  * means "Claude Code's own auth", i.e. no routing at all.
  */
-export type ClaudeProvider = { "kind": "zai_coding_plan", main_model: string, };
+export type ClaudeProvider = { "kind": "zai_coding_plan", main_model: string, } | { "kind": "minimax_m_plan", main_model: string, };

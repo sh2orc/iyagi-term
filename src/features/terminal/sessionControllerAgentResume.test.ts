@@ -827,6 +827,21 @@ describe("resumeAgentSession: 프로그램·인자·cwd", () => {
       controller.dispose();
     });
 
+    it("MiniMax도 선택자만 붙고, Z.ai만 아는 데몬이면 실행하지 않는다", async () => {
+      usePreferences.setState({ claudeProvider: "minimax-m-plan" });
+      for (const supported of [false, true]) {
+        useWorkbenchStore.setState({ claudeProviderRouting: true, claudeMinimaxRouting: supported });
+        const probe = launchProbe();
+        const controller = new SessionController({ client: probe.client, registry: registry(), platform: "windows" });
+        await controller.resumeAgentSession(info(), { newPane: true });
+        await new Promise((done) => setTimeout(done, 0));
+        expect(probe.launches.map((launch) => launch.claude_provider))
+          .toEqual(supported ? [{ kind: "minimax_m_plan", main_model: "MiniMax-M4[1m]" }] : []);
+        controller.dispose();
+      }
+      useWorkbenchStore.setState({ claudeMinimaxRouting: false });
+    });
+
     it("Anthropic 설정이면 claude_provider 키 자체가 없다(구 데몬과 같은 요청)", async () => {
       useWorkbenchStore.setState({ claudeProviderRouting: true });
       const probe = launchProbe();

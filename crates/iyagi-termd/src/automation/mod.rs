@@ -412,6 +412,18 @@ impl Engine {
             .collect()
     }
 
+    // 수동 실행은 예약부터 결과 정리까지 해당 세션을 차지한다. 실행 틱만
+    // 기다리면 그 사이 사용자 입력으로 앞선 작성이 취소돼도 후속 요청이 살아남는다.
+    fn other_writers(&self, rule_id: &AutomationId) -> HashSet<SessionId> {
+        self.rules
+            .iter()
+            .filter(|rt| &rt.rule.rule_id != rule_id)
+            .flat_map(|rt| rt.targets.iter().chain(&rt.parked))
+            .filter(|t| t.in_flight() || (t.fire_now && t.phase != AutomationTargetPhase::Done))
+            .map(|t| t.session_id.clone())
+            .collect()
+    }
+
     fn check_unsent_lines(&mut self, facts: &HashMap<SessionId, WatchFacts>, out: &mut Outbox) {
         self.unsent_lines.retain(|session, at| {
             // 이번 틱이 읽은 화면이 쓰기 완료보다 앞설 수도 있다. 단순히 줄이
@@ -2850,6 +2862,15 @@ fn update_rule(
         let mut guard = engine();
         let engine = guard.get_or_insert_with(Engine::default);
         let live_count = engine.live_rules();
+        // 버전·요청 ID 확인과 실제 예약까지 같은 엔진 잠금을 유지한다.
+        let single_write = regenerate
+            || matches!(
+                params.action,
+                Some(AutomationAction::RetryTarget | AutomationAction::RecomposeEdited)
+            );
+        if fire_now || single_write {
+            out.writing_sessions = engine.other_writers(&params.rule_id);
+        }
         let Some(rt) = engine
             .rules
             .iter_mut()
@@ -2893,6 +2914,15 @@ fn update_rule(
                     "fire_now request id already claimed",
                 ));
             }
+        }
+        if single_write
+            && rt.rule.spec.writer.is_some()
+            && params
+                .session_id
+                .as_ref()
+                .is_some_and(|id| out.writing_sessions.contains(id))
+        {
+            return Err(session_busy());
         }
         let was_ended = rt.rule.status == AutomationStatus::Ended;
         let reviving =
@@ -3109,6 +3139,14 @@ fn retry_ai_target(
     Ok(())
 }
 
+fn session_busy() -> RpcError {
+    rejected(
+        ErrorCode::InvalidState,
+        "another rule is already writing to this terminal",
+        "automation_session_busy",
+    )
+}
+
 /// "지금 보내기": 보낼 수 있는 대상(끝나지도, 초안·AI 연결 문제로 멈추지도, 쓰는 중도
 /// 아닌)마다 다음 틱에 한 번 보내도록 표시한다.
 fn fire_now_targets(
@@ -3154,6 +3192,15 @@ fn fire_now_targets(
                 "automation_targets_changed",
             ));
         }
+    }
+    // 일부만 예약하지 않는다. 거절한 요청은 소유자가 끝난 뒤에도 실행되지 않는다.
+    if rt.rule.spec.writer.is_some()
+        && rt
+            .targets
+            .iter()
+            .any(|t| ready(t) && out.writing_sessions.contains(&t.session_id))
+    {
+        return Err(session_busy());
     }
     for target in rt.targets.iter_mut().filter(|t| ready(t)) {
         target.fire_now = true;
@@ -4936,6 +4983,47 @@ mod tests {
         let limit = too_many_rules();
         assert_eq!(limit.code, ErrorCode::InvalidState);
         assert_eq!(reason_of(&limit), "automation_rule_limit");
+    }
+
+    #[test]
+    fn overlapping_ai_request_cannot_outlive_the_session_owner() {
+        let shared = SessionId::generate();
+        let free = SessionId::generate();
+        let live = vec![terminal(&free, None), terminal(&shared, None)];
+        let mut owner = ai_rule(&shared);
+        let mut out = Outbox::default();
+        fire_now_targets(&mut owner, &live, 1, &mut out, None, None).unwrap();
+        let mut engine = Engine {
+            rules: vec![owner],
+            ..Engine::default()
+        };
+        let mut next = ai_rule(&free);
+        next.rule.spec.target = AutomationTarget::All;
+        for state in [FireState::Idle, FireState::Running, FireState::Cancelled] {
+            let t = &mut engine.rules[0].targets[0];
+            t.fire_now = state == FireState::Idle;
+            t.fire_state = state;
+            out.writing_sessions = engine.other_writers(&next.rule.rule_id);
+            let request = RequestId::generate();
+            let err = fire_now_targets(&mut next, &live, 2, &mut out, Some(&request), None)
+                .unwrap_err();
+            assert_eq!(reason_of(&err), "automation_session_busy");
+            assert!(next
+                .targets
+                .iter()
+                .all(|t| !t.fire_now && t.manual_fire.is_none()));
+        }
+        let prior = &mut engine.rules[0].targets[0];
+        prior.fire_state = FireState::Idle;
+        // 실행 직전 멈춤 문구로 끝난 예약은 다음 요청을 막지 않는다.
+        prior.fire_now = true;
+        prior.finish("stop-phrase");
+        out.writing_sessions = engine.other_writers(&next.rule.rule_id);
+        assert!(out.writing_sessions.is_empty());
+        step_rule(&mut next, &live, &HashMap::new(), 3, &mut out);
+        assert!(out.fires.is_empty());
+        fire_now_targets(&mut next, &live, 4, &mut out, None, None).unwrap();
+        assert!(next.targets.iter().all(|t| t.fire_now));
     }
 
     #[test]

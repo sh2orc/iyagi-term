@@ -1541,7 +1541,7 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
   });
 
-  it("지금 보내기는 확인한 세션만 지정하고 대상이 바뀌면 자동 재시도하지 않는다", async () => {
+  it.each(["automation_targets_changed", "automation_session_busy"] as const)("지금 보내기는 확인한 세션만 지정하고 충돌 시 자동 재시도하지 않는다 (%s)", async reason => {
     const active = {
       ...rule({ targets: [
         { session_id: "sess-a", phase: "watching", fires: 0 },
@@ -1552,7 +1552,7 @@ describe("AutomationPage", () => {
     };
     const client = fakeClient({ rules: [active], history: [] });
     client.automationUpdate.mockRejectedValueOnce(new RpcClientError(
-      "REVISION_CONFLICT", "targets changed", false, { reason_code: "automation_targets_changed" },
+      reason === "automation_session_busy" ? "INVALID_STATE" : "REVISION_CONFLICT", "conflict", false, { reason_code: reason },
     ));
     const el = await render(client);
     await click(buttonByText(el, t("automation.list.fireNow")));
@@ -1561,7 +1561,7 @@ describe("AutomationPage", () => {
       action: "fire_now", expected_rule_revision: "same", expected_session_ids: ["sess-a"],
     });
     expect(el.querySelector(".automation-rule [role=alert]")?.textContent)
-      .toContain(t("automation.error.rejected.automation_targets_changed"));
+      .toContain(t(`automation.error.rejected.${reason}`));
   });
 
   it.each(["ko", "en"] as const)("목표 변경으로 검색에서 빠진 충돌은 명시적으로 확인한 뒤에만 최신 버전으로 보낸다 (%s)", async language => {

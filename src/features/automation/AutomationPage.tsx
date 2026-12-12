@@ -327,6 +327,7 @@ const RULE_REJECTIONS = new Set([
   "automation_rule_not_running",
   "automation_rule_changed",
   "automation_targets_changed",
+  "automation_session_busy",
   "automation_no_ready_target",
   "automation_target_missing",
   "automation_target_not_retryable",

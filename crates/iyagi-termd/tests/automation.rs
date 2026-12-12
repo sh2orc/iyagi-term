@@ -1251,6 +1251,62 @@ fn fire_now_rejects_pre_edit_tokens_even_after_returning_to_the_same_goal() {
 }
 
 #[test]
+fn overlapping_ai_request_never_submits_the_users_unfinished_line() {
+    let (started, writing) = std::sync::mpsc::channel();
+    let (release, response) = std::sync::mpsc::channel();
+    let ai = fake_ai_with(move || {
+        started.send(()).unwrap();
+        response.recv_timeout(SETTLE).unwrap();
+        "obsolete-instruction".into()
+    });
+    let daemon = spawn("automation-ai-session-owner");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let (mut peer, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let session = live_echo_shell(&mut control);
+    let (view, epoch) = attach_writer(&mut control, &session);
+    control
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "fake" }),
+        )
+        .unwrap();
+    let rule = |client: &mut Client, goal: &str| {
+        let saved = create(
+            client,
+            json!({
+                "target": { "kind": "sessions", "session_ids": [session] },
+                "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+                "text": "", "writer": { "goal": goal }, "submit": true
+            }),
+        )
+        .unwrap();
+        json!({
+            "action": "fire_now", "rule_id": saved["rule_id"], "request_id": uuid_v4(),
+            "expected_rule_revision": saved["rule_revision"], "expected_session_ids": [session]
+        })
+    };
+    let first = rule(&mut control, "First");
+    let second = rule(&mut peer, "Second");
+    control.request("automation.update", first.clone()).unwrap();
+    writing.recv_timeout(SETTLE).unwrap();
+    // 같은 요청의 재전달은 조회만 한다. 다른 요청은 소유자가 끝나도 대기열에 남지 않는다.
+    peer.request("automation.update", first).unwrap();
+    let err = peer.request("automation.update", second).unwrap_err();
+    assert_eq!(err["details"]["reason_code"], "automation_session_busy");
+    send_input(&mut control, &session, &epoch, &view, "my-edits");
+    release.send(()).unwrap();
+    wait_journal(&mut control, &session, "my-edits");
+    assert!(writing.recv_timeout(Duration::from_millis(1200)).is_err());
+    let list = control.request("automation.list", json!({})).unwrap();
+    for rule in list["rules"].as_array().unwrap() {
+        let target = &rule["targets"][0];
+        assert_ne!(target["in_flight"], true);
+        assert_eq!(target["fires"], 0);
+    }
+    assert_eq!(records(&mut control, &session, "obsolete-instruction"), 0);
+}
+
+#[test]
 fn pause_then_resume_discards_a_pending_ai_instruction_before_sending_again() {
     let (started, request) = std::sync::mpsc::channel();
     let (release, response) = std::sync::mpsc::channel();

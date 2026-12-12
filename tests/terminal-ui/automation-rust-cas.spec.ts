@@ -80,7 +80,12 @@ for (const timing of ["switch", "retarget", "join"] as const) {
     crossSave({ page, context }, timing));
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "late" | "typed" | "submitted" | "switch" | "retarget" | "join") {
+for (const scenario of ["owner", "ownerPause"] as const) {
+  test(`같은 세션의 AI 작성 중 다른 탭의 늦은 요청을 예약하지 않는다 (${scenario})`, ({ page, context }) =>
+    crossSave({ page, context }, scenario));
+}
+
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "late" | "typed" | "submitted" | "switch" | "retarget" | "join" | "owner" | "ownerPause") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -88,6 +93,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   let daemon = start();
   let exit = once(daemon, "exit");
   let calls = 0;
+  const overlap = recovery === "owner" || recovery === "ownerPause";
   const switching = recovery === "switch" || recovery === "retarget" || recovery === "join";
   const race = recovery === "late" || recovery === "typed" || recovery === "submitted";
   const stop = recovery === "headers" || recovery === "body";
@@ -114,7 +120,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     if (recovery === "cancelPending" && calls === 1) {
       res.on("close", () => { disconnected = !res.writableEnded; });
     }
-    if (switching || ((loseReply || edit || race) && calls === 1)) await blocked;
+    if (switching || ((loseReply || edit || race || overlap) && calls === 1)) await blocked;
     if (recovery === "failed") {
       res.destroy();
       return;
@@ -150,8 +156,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       (await rpc(dir, "session.search", { session_id, query })).result.matches.length;
     const launch = async () => {
       const launched = await rpc(dir, "workload.launch", {
-        request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: switching || race ? process.execPath : IYAGI_FIXTURE,
-        argv: switching || race ? ["-e", terminal] : ["echo"], env_overrides: {}, mode: "shell", cols: 80, rows: 24, priority: 1,
+        request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: switching || race || overlap ? process.execPath : IYAGI_FIXTURE,
+        argv: switching || race || overlap ? ["-e", terminal] : ["echo"], env_overrides: {}, mode: "shell", cols: 80, rows: 24, priority: 1,
         policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
       });
       expect(launched.result?.state, JSON.stringify(launched.error)).toBe("RUNNING");
@@ -166,16 +172,26 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       text: "", writer: { goal: "기존 목표" }, submit: true, pause_on_user_input: true,
     } });
     expect(created.error).toBeUndefined();
+    if (overlap) {
+      const other = await rpc(dir, "automation.create", { spec: {
+        ...created.result.rule.spec, name: "후속", writer: { goal: "두 번째 목표" },
+      } });
+      expect(other.error).toBeUndefined();
+    }
 
     // 잠금을 공유하지 않는 편집기와, 브라우저의 사전 검사를 마친 실행 탭.
     if (!loseReply && !edit && !stop && !race) await page.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
     const runner = await context.newPage();
     const requests: AutomationRuleUpdate[] = [];
+    let peerResult: string | undefined;
+    const prior = overlap ? (await rpc(dir, "automation.list", {})).result : null;
     const outcomes: string[] = [];
     for (const tab of [page, runner]) {
       await prepare(tab);
       if (switching) await bindFocused(tab, original);
-      await tab.exposeFunction("listRules", async () => (await rpc(dir, "automation.list", {})).result);
+      // 잠금 공유가 안 되고 두 번째 탭의 상태 조회도 늦는 동안 서버가 최종 판정한다.
+      await tab.exposeFunction("listRules", async () => prior && tab === page && !peerResult
+        ? prior : (await rpc(dir, "automation.list", {})).result);
       await tab.exposeFunction("updateRule", async (params: AutomationRuleUpdate) => {
         if (tab === runner) {
           requests.push(params);
@@ -189,6 +205,9 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         const response = await rpc(dir, "automation.update", params);
         if (recovery === "late" && params.action === "pause") answer();
         if (tab === runner) outcomes.push(response.error?.code ?? "accepted");
+        if (overlap && tab === page) {
+          peerResult = response.error?.details?.reason_code ?? "accepted";
+        }
         if (loseReply && tab === runner && requests.length === 1 && !response.error) {
           // 실제 접수 후 AI 서버까지 도달한 것을 확인하고 브라우저로 가는 응답만 잃는다.
           await expect.poll(() => calls).toBe(1);
@@ -230,6 +249,56 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     }
     await connect(page);
     await connect(runner);
+    if (overlap) {
+      release();
+      const first = runner.locator(".automation-rule").filter({ hasText: "기존 목표" });
+      const second = page.locator(".automation-rule").filter({ hasText: "두 번째 목표" });
+      const fire = (card: typeof first) => card.getByRole("button", { name: /^지금 보내기/ });
+      await page.getByRole("button", { name: "편집 · 검토" }).click();
+      const draft = page.locator("#automation-goal");
+      await draft.fill("보존할 사용자 편집");
+      await expect(fire(second)).toBeEnabled();
+      await fire(first).press("Enter");
+      await expect.poll(() => calls).toBe(1);
+      await fire(second).press("Enter");
+      await expect.poll(() => peerResult).toBe("automation_session_busy");
+      const alert = second.getByRole("alert");
+      await expect(alert).toContainText("이번 요청은 예약되지 않았습니다");
+      if (recovery === "ownerPause") {
+        await first.getByRole("button", { name: /^멈춤/ }).press("Enter");
+        await expect(first.getByRole("button", { name: /^재개/ })).toBeVisible();
+      } else {
+        answer();
+      }
+      const read = async () => (await rpc(dir, "automation.list", {})).result;
+      await expect.poll(async () => (await read()).rules.every((r: { targets: { in_flight?: boolean }[] }) =>
+        !r.targets[0].in_flight)).toBe(true);
+      // 소유자가 끝나도 충돌한 요청은 다음 실행 틱에 되살아나지 않는다.
+      await runner.waitForTimeout(1100);
+      const { rules, history } = await read();
+      const refused = rules.find((r: { spec: { name: string } }) => r.spec.name === "후속");
+      expect(refused.targets[0].manual_fire).toBeUndefined();
+      expect(refused.targets[0].fires).toBe(0);
+      expect(history.filter((e: { change: string }) => e.change === "fired"))
+        .toHaveLength(recovery === "owner" ? 1 : 0);
+      expect(await matches("SENT[review-ok-1]")).toBe(recovery === "owner" ? 1 : 0);
+      expect(await matches("review-ok-2")).toBe(0);
+      expect(calls).toBe(1);
+      if (recovery === "ownerPause") {
+        // 명시적으로 새 요청을 완료한 뒤 첫 응답이 돌아와도 최신 기록만 남는다.
+        await expect(fire(second)).toBeEnabled();
+        await fire(second).press("Enter");
+        await expect.poll(() => matches("SENT[review-ok-2]")).toBe(1);
+        answer();
+        await runner.waitForTimeout(1100);
+        expect(calls).toBe(2);
+        expect(await matches("SENT[")).toBe(1);
+        const completed = (await read()).history.filter((e: { change: string }) => e.change === "fired");
+        expect(completed).toMatchObject([{ session_id, text: "review-ok-2" }]);
+      }
+      await expect(draft).toHaveValue("보존할 사용자 편집");
+      return;
+    }
     const card = runner.locator(".automation-rule");
     const send = card.getByRole("button", { name: /^지금 보내기/ });
     await expect(card).toContainText("기존 목표");

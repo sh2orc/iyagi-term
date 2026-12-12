@@ -1445,6 +1445,37 @@ describe("AutomationPage", () => {
     expect(send.disabled).toBe(false);
   });
 
+  it("응답 유실 시 같은 요청의 모든 대상이 확인되기 전에는 완료나 새 실행으로 넘어가지 않는다", async () => {
+    const target = { session_id: "sess-a", phase: "watching" as const, fires: 3 };
+    const ai = {
+      ...rule({ targets: [target] }),
+      spec: { ...rule().spec, writer: { goal: "목표" }, text: "" },
+      rule_revision: "rev",
+    };
+    const client = fakeClient({ rules: [ai], history: [] });
+    client.automationUpdate.mockRejectedValueOnce(new RpcClientError("BUSY", "rpc timed out", true));
+    const el = await render(client);
+    const send = () => buttonByText(el, t("automation.list.fireNow"))!;
+    await click(send());
+    const request = client.automationUpdate.mock.calls[0][0].request_id!;
+    expect(send().disabled).toBe(true);
+    const check = async (id: string, count: number) => {
+      const manual_fire = { request_id: id, status: "completed" as const, target_count: count };
+      client.automationList.mockResolvedValue({ rules: [{ ...ai, targets: [{ ...target, manual_fire }] }], history: [] });
+      await click(buttonByText(el, t("automation.recovery.check")));
+    };
+    await check("other", 1);
+    expect(el.textContent).toContain(t("automation.recovery.unconfirmed"));
+    await check(request, 2);
+    expect(el.textContent).toContain(t("automation.recovery.unconfirmed"));
+    await check(request, 1);
+    expect(el.textContent).toContain(t("automation.recovery.completed"));
+    await click(send());
+    await click(buttonByText(el, t("automation.recovery.dismiss")));
+    expect(send().disabled).toBe(false);
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["ko", "en"] as const)("목표 변경으로 검색에서 빠진 충돌은 명시적으로 확인한 뒤에만 최신 버전으로 보낸다 (%s)", async language => {
     useI18nStore.setState({ language });
     const ai = {

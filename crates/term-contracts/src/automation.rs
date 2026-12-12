@@ -153,6 +153,25 @@ pub enum AutomationTargetPhase {
     Done,
 }
 
+/// 마지막 수동 실행의 대상별 결과. 규칙의 누적 횟수와 구분한다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationFireReceipt {
+    pub request_id: RequestId,
+    pub target_count: u32,
+    pub status: AutomationFireStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationFireStatus {
+    Pending,
+    Completed,
+    Failed,
+    Unconfirmed,
+}
+
 /// 대상 터미널 하나의 진행 상황.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -181,6 +200,9 @@ pub struct AutomationTargetState {
     /// 초안을 만든 뒤 같은 터미널에 새 출력이나 대화 변화가 있었다. 이전 데몬·초안이 아닌 대상은 생략한다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_stale: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub manual_fire: Option<AutomationFireReceipt>,
 }
 
 /// 규칙 한 건(정의 + 상태 + 대상별 진행 상황).

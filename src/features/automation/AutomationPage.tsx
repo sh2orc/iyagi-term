@@ -16,6 +16,7 @@ import { shallow } from "zustand/shallow";
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import { RpcClientError, type AutomationRuleSnapshot, type DaemonClient } from "../daemon/client";
+import { acknowledgeFire, beginFire, fireOutcome, recoverFire, useFireRecoveries } from "./fireRecovery";
 import type { AutomationAction } from "../../generated/AutomationAction";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiConfig } from "../../generated/AutomationAiConfig";
@@ -565,6 +566,10 @@ export function AutomationPage({ client, handoffController }: {
     }
   }, []);
   const [now, setNow] = useState(() => Date.now());
+  const recoveries = useFireRecoveries();
+  const checkFire = useCallback(async () => {
+    if (client) await useAutomationStore.getState().refresh(client);
+  }, [client]);
   const fires = useMemo(() => pendingFor(client, pendingFires), [client]);
   const saves = useMemo(() => pendingFor(client, pendingSaves), [client]);
   const pending = useStore(fires);
@@ -1107,14 +1112,25 @@ export function AutomationPage({ client, handoffController }: {
 
   const dispatchRuleAction = useCallback((ruleId: string, action: AutomationAction, revision?: string) =>
     run(ruleErrorKey(ruleId), async (c) => {
-      // 직접 다시 보낸 것이 같은 이유로 실패해도 그 이유를 알린다(토스트가 그렇게 약속한다).
       if (action === "fire_now") forgetFailureNotices(ruleId);
-      await c.automationUpdate({
-        rule_id: ruleId, action,
-        // 새로 누를 때만 새 ID를 발급한다. 같은 요청을 재전달할 때는 버전과 ID가 함께 간다.
-        ...(revision != null ? { expected_rule_revision: revision, request_id: crypto.randomUUID() } : {}),
-      });
-      if (action === "fire_now") flashToast(t("automation.toast.fireNow"));
+      const requestId = revision != null ? crypto.randomUUID() : null;
+      if (requestId && !beginFire(ruleId, requestId)) return;
+      try {
+        await c.automationUpdate({
+          rule_id: ruleId, action,
+          ...(requestId ? { expected_rule_revision: revision, request_id: requestId } : {}),
+        });
+        if (requestId) acknowledgeFire(ruleId, requestId);
+        if (action === "fire_now") flashToast(t("automation.toast.fireNow"));
+      } catch (err) {
+        // 응답 유실은 거절이 아니다. run의 읽기 전용 목록 갱신에서 같은 ID를 확인한다.
+        if (requestId && requestOutcomeUnknown(err)) {
+          recoverFire(ruleId, requestId);
+          return;
+        }
+        if (requestId) acknowledgeFire(ruleId, requestId);
+        throw err;
+      }
     }, ruleRequestErrorText), [run, t]);
 
   const runExecution = useCallback(async (ruleId: string, execute: () => Promise<void>, sessionId?: string) => {
@@ -2067,6 +2083,8 @@ export function AutomationPage({ client, handoffController }: {
             <ul className="automation-rules">
               {visibleRules.map((rule) => (
                 <RuleCard
+                  recoveryId={pendingKeys.has(ruleErrorKey(rule.rule_id)) ? undefined : recoveries.get(rule.rule_id)}
+                  onCheckFire={checkFire}
                   searchRef={ruleSearchRef}
                   leafBySession={leafBySession}
                   key={rule.rule_id}
@@ -2947,6 +2965,8 @@ function RuleCard(props: {
   executionBlocked: boolean;
   blockedSessions?: ReadonlySet<string>;
   canFireNow: boolean;
+  recoveryId?: string;
+  onCheckFire: () => Promise<void>;
   /** 요청이 진행 중이다 — 멈춤·다시·지금 보내기·삭제는 다시 눌리지 않는다. */
   busy: boolean;
   /** 이 규칙의 마지막 요청이 실패한 까닭 — 누른 버튼 바로 아래에 보인다(보조 기술은 alert로 읽는다). */
@@ -2977,6 +2997,10 @@ function RuleCard(props: {
   const spec = rule.spec;
   const title = ruleTitle(spec, t);
   const actionLabel = (action: string) => `${action} · ${title}`;
+  const recoveryHintId = useId();
+  const [checkingFire, setCheckingFire] = useState(false);
+  const recoveryId = props.recoveryId;
+  const outcome = recoveryId ? fireOutcome(rule.targets, recoveryId) : null;
   const scopeHintId = useId();
   const statusId = useId();
   const overlap = props.blockedSessions && rule.targets.some(target =>
@@ -3047,7 +3071,7 @@ function RuleCard(props: {
     <li
       ref={attachCard}
       id={`automation-rule-${rule.rule_id}`}
-      tabIndex={props.error ? -1 : undefined}
+      tabIndex={props.error || recoveryId ? -1 : undefined}
       aria-describedby={props.error ? statusId : undefined}
       className={`automation-rule status-${rule.status}${props.editing ? " editing" : ""}${props.current ? " current" : ""}`}
       aria-current={props.current || undefined}
@@ -3069,8 +3093,8 @@ function RuleCard(props: {
           {rule.status === "active" ? (
             <button
               type="button"
-              disabled={props.busy || !props.canFireNow || overlap || risk !== null}
-              aria-describedby={scopeHint ? scopeHintId : undefined}
+              disabled={!!recoveryId || props.busy || !props.canFireNow || overlap || risk !== null}
+              aria-describedby={recoveryId ? recoveryHintId : scopeHint ? scopeHintId : undefined}
               title={scopeHint ?? t("automation.list.fireNowHint")}
               onClick={props.onFireNow}
               aria-label={actionLabel(t("automation.list.fireNow"))}
@@ -3115,6 +3139,21 @@ function RuleCard(props: {
         </p>
       ) : null}
       {spec.writer && <AiCompletion targets={rule.targets} name={spec.name} labelFor={props.labelFor} />}
+      {recoveryId && outcome && (
+        <div className="automation-safety-summary">
+          <p id={recoveryHintId} role="status" aria-atomic="true">{t(`automation.recovery.${outcome}`)}</p>
+          <button type="button" aria-describedby={recoveryHintId} disabled={checkingFire} onClick={() => {
+            setCheckingFire(true);
+            void props.onCheckFire().finally(() => setCheckingFire(false));
+          }}>{t("automation.recovery.check")}</button>
+          {outcome !== "pending" && !props.busy && (
+            <button type="button" aria-describedby={recoveryHintId} onClick={() => {
+              acknowledgeFire(rule.rule_id, recoveryId);
+              cardRef.current?.focus();
+            }}>{t("automation.recovery.dismiss")}</button>
+          )}
+        </div>
+      )}
       {scopeHint && <p id={scopeHintId} className="automation-safety-summary" role="status">{scopeHint}</p>}
       <div className="automation-rule-meta">
         {meta.join(" · ")}

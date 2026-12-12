@@ -51,12 +51,17 @@ test("Rust 데몬은 다른 탭의 저장보다 늦게 도착한 이전 버전�
 test("Rust 데몬 재시작 후 새 터미널에 완료된 요청 ID를 재전달해도 다시 보내지 않는다", ({ page, context }) =>
   crossSave({ page, context }, "restart"));
 
+for (const outcome of ["lost", "failed"] as const) {
+  test(`Rust 데몬 응답 유실 뒤 두 탭과 새로고침에서 전송 없이 실행 상태를 확인한다 (${outcome})`, ({ page, context }) =>
+    crossSave({ page, context }, outcome));
+}
+
 for (const recovery of ["review", "cancel"] as const) {
   test(`다른 탭의 목표 변경으로 검색에서 사라진 충돌을 초안 손실 없이 복구한다 (${recovery})`, ({ page, context }) =>
     crossSave({ page, context }, recovery));
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -64,8 +69,19 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   let daemon = start();
   let exit = once(daemon, "exit");
   let calls = 0;
-  const ai = createServer((_req, res) => {
+  const loseReply = recovery === "lost" || recovery === "failed";
+  let answer!: () => void;
+  const blocked = new Promise<void>(resolve => { answer = resolve; });
+  const ai = createServer(async (req, res) => {
+    // 요청 본문이 서버에 도달한 뒤에만 응답을 지연하거나 연결을 끊는다.
+    req.resume();
+    await once(req, "end");
     calls++;
+    if (loseReply && calls === 1) await blocked;
+    if (recovery === "failed") {
+      res.destroy();
+      return;
+    }
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: `review-ok-${calls}` } }] }));
   });
@@ -95,7 +111,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     expect(created.error).toBeUndefined();
 
     // 잠금을 공유하지 않는 편집기와, 브라우저의 사전 검사를 마친 실행 탭.
-    await page.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
+    if (!loseReply) await page.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
     const runner = await context.newPage();
     const requests: AutomationRuleUpdate[] = [];
     const outcomes: string[] = [];
@@ -109,8 +125,15 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         }
         const response = await rpc(dir, "automation.update", params);
         if (tab === runner) outcomes.push(response.error?.code ?? "accepted");
+        if (loseReply && tab === runner && requests.length === 1 && !response.error) {
+          // 실제 접수 후 AI 서버까지 도달한 것을 확인하고 브라우저로 가는 응답만 잃는다.
+          await expect.poll(() => calls).toBe(1);
+          return { error: { code: "BUSY", message: "rpc timed out", retryable: true } };
+        }
         return response;
       });
+    }
+    async function connect(tab: PlaywrightTestArgs["page"]) {
       await tab.evaluate(async config => {
         const { RpcClientError } = await import("/src/features/daemon/client.ts");
         const bridge = window as unknown as {
@@ -130,9 +153,66 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       }, config);
       await tab.locator(".automation-button").click();
     }
+    await connect(page);
+    await connect(runner);
     const card = runner.locator(".automation-rule");
     const send = card.getByRole("button", { name: /^지금 보내기/ });
     await expect(card).toContainText("기존 목표");
+    if (loseReply) {
+      release();
+      await send.press("Enter");
+      await expect.poll(() => calls).toBe(1);
+      const target = async () => (await rpc(dir, "automation.list", {})).result.rules[0].targets[0];
+      const replay = () => page.evaluate(request => window.__mockDaemon!.client.automationUpdate(request), requests[0]);
+      await replay();
+      await expect.poll(async () => (await target()).in_flight).toBe(true);
+      const check = card.getByRole("button", { name: "전송 없이 상태 확인" });
+      await expect(card).toContainText("이전 요청을 처리 중입니다");
+      await expect(send).toBeDisabled();
+      const peer = page.locator(".automation-rule");
+      await peer.getByRole("button", { name: "전송 없이 상태 확인" }).click();
+      await expect(peer).toContainText("이전 요청을 처리 중입니다");
+      await expect(peer.getByRole("button", { name: /^지금 보내기/ })).toBeDisabled();
+      await check.click();
+      expect(calls).toBe(1);
+      const reopen = async () => {
+        await runner.reload();
+        await expect(runner.getByTestId("new-tab-button")).toBeVisible();
+        await connect(runner);
+        await expect(card).toContainText("기존 목표");
+      };
+      await reopen();
+      await expect(card).toContainText("이전 요청을 처리 중입니다");
+      await expect(send).toBeDisabled();
+      answer();
+      await expect.poll(async () => (await target()).in_flight, { timeout: 15_000 }).toBeFalsy();
+      // 공급자 연결이 끊기면 한 실행 안에서 데몬이 자동 재시도할 수 있다.
+      // 이후 조회·동일 ID 재전달은 그 횟수를 늘리지 않아야 한다.
+      const attempts = recovery === "failed" ? calls : 1;
+      await reopen();
+      await new Promise(resolve => setTimeout(resolve, 3200));
+      await replay();
+      await new Promise(resolve => setTimeout(resolve, 1100));
+      const fires = recovery === "failed" ? 0 : 1;
+      expect({ calls, fires: (await target()).fires }).toEqual({ calls: attempts, fires });
+      const message = recovery === "failed" ? "이전 요청이 실패했습니다" : "이전 요청 처리가 완료됐습니다";
+      await expect(card.getByRole("status").filter({ hasText: message })).toBeVisible();
+      await expect(send).toBeDisabled();
+      await check.press("Enter");
+      await expect(card).toContainText(message);
+      await expect(send).toBeDisabled();
+      expect(requests).toHaveLength(1);
+      expect(calls).toBe(attempts);
+      await card.getByRole("button", { name: "안내 닫기" }).click();
+      await expect(card).not.toContainText(message);
+      expect(calls).toBe(attempts);
+      if (recovery === "failed") return;
+      await send.press("Enter");
+      await expect.poll(async () => (await target()).fires).toBe(2);
+      expect(calls).toBe(2);
+      expect(requests[1].request_id).not.toBe(requests[0].request_id);
+      return;
+    }
     const search = runner.getByRole("searchbox", { name: /규칙 이름/ });
     const draft = runner.locator("#automation-goal");
     if (recovery === "review" || recovery === "cancel") {
@@ -245,6 +325,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       expect(await executions()).toEqual(once);
     }
   } finally {
+    answer();
     release();
     daemon.kill();
     await exit;

@@ -43,6 +43,7 @@ use term_contracts::automation::{
     AutomationListResult, AutomationRule, AutomationSpec, AutomationStatus, AutomationTarget,
     AutomationTargetPhase, AutomationTargetState, AutomationTrigger, AutomationUpdateParams,
 };
+use term_contracts::automation::{AutomationFireReceipt, AutomationFireStatus};
 use term_contracts::error::{ErrorCode, RpcError};
 use term_contracts::ids::{AutomationId, ProcessIdentity, RequestId, SessionId, WorkloadId};
 use term_contracts::launch::LaunchMode;
@@ -467,6 +468,7 @@ impl RuleRt {
         }
         self.rule.status = AutomationStatus::Paused;
         for target in self.targets.iter_mut().chain(&mut self.parked) {
+            target.settle_manual_fire(AutomationFireStatus::Unconfirmed);
             target.fire_now = false;
             if target.fire_state == FireState::Running {
                 target.fire_state = FireState::Cancelled;
@@ -533,6 +535,7 @@ struct TargetRt {
     stalls: u32,
     /// "지금 보내기": 다음 틱에 조건·쉬는 시간을 건너뛰고 한 번 보낸다(안전장치는 그대로).
     fire_now: bool,
+    manual_fire: Option<AutomationFireReceipt>,
     /// 이 대상을 세운 차례(규칙을 고쳐 대상을 새로 세우면 바뀐다) — 그 전에 떠난 보냄의
     /// 결과를 새 대상의 것으로 세지 않는다.
     generation: u64,
@@ -562,6 +565,15 @@ fn next_generation() -> u64 {
 const PARK_TTL_MS: u64 = 30_000;
 
 impl TargetRt {
+    // 한 번 확정한 수동 실행을 다음 자동 실행이나 재시도로 덮어쓰지 않는다.
+    fn settle_manual_fire(&mut self, status: AutomationFireStatus) {
+        if let Some(receipt) = &mut self.manual_fire {
+            if receipt.status == AutomationFireStatus::Pending {
+                receipt.status = status;
+            }
+        }
+    }
+
     fn in_flight(&self) -> bool {
         self.fire_state != FireState::Idle
     }
@@ -587,6 +599,7 @@ impl TargetRt {
             tree_fingerprint: None,
             stalls: 0,
             fire_now: false,
+            manual_fire: None,
             generation: next_generation(),
             agent_pid: None,
             parked_at: 0,
@@ -621,6 +634,7 @@ impl TargetRt {
             tree_fingerprint: None,
             stalls: 0,
             fire_now: false,
+            manual_fire: None,
             generation: next_generation(),
             agent_pid: None,
             parked_at: 0,
@@ -632,6 +646,9 @@ impl TargetRt {
     }
 
     fn finish(&mut self, reason: &'static str) {
+        if !self.in_flight() {
+            self.settle_manual_fire(AutomationFireStatus::Unconfirmed);
+        }
         self.phase = AutomationTargetPhase::Done;
         self.reason = Some(reason);
         self.next_fire_mono = None;
@@ -659,6 +676,7 @@ impl TargetRt {
         // 진행 없음도 처음부터 — 사람이 손본 뒤 다시 돌린 것이다.
         self.tree_fingerprint = None;
         self.stalls = 0;
+        self.settle_manual_fire(AutomationFireStatus::Unconfirmed);
         self.fire_now = false;
         self.last_failure = None;
         self.detail = None;
@@ -712,6 +730,7 @@ impl TargetRt {
                 .filter(|reason| reason.starts_with("ai-") && *reason != AI_WRITING)
                 .and(self.detail.clone()),
             in_flight: self.in_flight().then_some(true),
+            manual_fire: self.manual_fire.clone(),
             draft_stale: (self.reason == Some(CLI_DRAFT)
                 && context
                     .get(&self.session_id)
@@ -1683,6 +1702,7 @@ fn hold_target(rule: &AutomationRule, t: &mut TargetRt, reason: &'static str, ou
     if attention {
         t.held_notified = Some(reason);
     }
+    t.settle_manual_fire(AutomationFireStatus::Unconfirmed);
     t.fire_now = false;
     if let Some(failure) = retry_failure {
         t.phase = AutomationTargetPhase::Paused;
@@ -2219,6 +2239,12 @@ fn apply_outcome(
         retry_at,
     } = outcome;
     let cancelled = std::mem::replace(&mut t.fire_state, FireState::Idle) == FireState::Cancelled;
+    t.settle_manual_fire(match result {
+        Ok(()) | Err(CLI_DRAFT | AI_DONE) => AutomationFireStatus::Completed,
+        Err(DEFERRED | "left-unsent" | "submit-timeout") => AutomationFireStatus::Unconfirmed,
+        Err(_) if cancelled => AutomationFireStatus::Unconfirmed,
+        Err(_) => AutomationFireStatus::Failed,
+    });
     if t.reason == Some(AI_WRITING) {
         t.reason = None;
     }
@@ -2808,7 +2834,13 @@ fn update_rule(
             Some(AutomationAction::Pause) => rt.pause()?,
             Some(AutomationAction::Resume) => resume(rt, now),
             Some(AutomationAction::FireNow) => {
-                fire_now_targets(rt, &live, now, &mut out)?;
+                fire_now_targets(
+                    rt,
+                    &live,
+                    now,
+                    &mut out,
+                    fire_request.as_ref().map(|(id, _)| id),
+                )?;
                 if let Some((id, revision)) = fire_request {
                     engine
                         .fire_requests
@@ -2919,6 +2951,7 @@ fn fire_now_targets(
     live: &[Live],
     now: u64,
     out: &mut Outbox,
+    request_id: Option<&RequestId>,
 ) -> Result<(), RpcError> {
     if rt.rule.status != AutomationStatus::Active {
         return Err(rejected(
@@ -2928,14 +2961,24 @@ fn fire_now_targets(
         ));
     }
     sync_targets(rt, live, now, out);
-    let mut armed = 0;
-    for target in &mut rt.targets {
-        if target.phase != AutomationTargetPhase::Done
+    // 같은 잠금에서 이번 요청이 예약한 대상만 기록한다. 일부가 사라져도
+    // 남은 대상의 성공을 전체 완료로 표시하지 않도록 원래 개수도 보낸다.
+    let ready = |target: &TargetRt| {
+        target.phase != AutomationTargetPhase::Done
             && target.phase != AutomationTargetPhase::Paused
             && !target.in_flight()
-        {
-            target.fire_now = true;
-            armed += 1;
+            // ID가 없는 구 클라이언트의 연속 누름은 기존처럼 한 예약으로 합친다.
+            && (request_id.is_none() || !target.fire_now)
+    };
+    let armed = rt.targets.iter().filter(|t| ready(t)).count();
+    for target in rt.targets.iter_mut().filter(|t| ready(t)) {
+        target.fire_now = true;
+        if let Some(id) = request_id {
+            target.manual_fire = Some(AutomationFireReceipt {
+                request_id: id.clone(),
+                target_count: armed as u32,
+                status: AutomationFireStatus::Pending,
+            });
         }
     }
     if armed == 0 {
@@ -4709,6 +4752,35 @@ mod tests {
         assert_eq!(reason_of(&limit), "automation_rule_limit");
     }
 
+    #[test]
+    fn manual_receipts_follow_only_the_armed_request() {
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, None)];
+        for (result, expected) in [
+            (Ok(()), AutomationFireStatus::Completed),
+            (Err(AI_ERROR), AutomationFireStatus::Failed),
+            (Err("left-unsent"), AutomationFireStatus::Unconfirmed),
+        ] {
+            let mut rt = rule(AutomationTarget::Sessions {
+                session_ids: vec![id.clone()],
+            });
+            let mut out = Outbox::default();
+            let request = RequestId::generate();
+            fire_now_targets(&mut rt, &live, 1_000, &mut out, Some(&request)).unwrap();
+            step_rule(&mut rt, &live, &HashMap::new(), 5_000, &mut out);
+            let job = out.fires.pop().unwrap();
+            let receipt = rt.targets[0].state(5_000, 0).manual_fire.unwrap();
+            assert_eq!(receipt.request_id, request);
+            assert_eq!(receipt.status, AutomationFireStatus::Pending);
+            apply_fire_result(&rt.rule, &mut rt.targets[0], &job, result, None, &mut out);
+            rt.targets[0].settle_manual_fire(AutomationFireStatus::Failed);
+            assert_eq!(
+                rt.targets[0].state(6_000, 0).manual_fire.unwrap().status,
+                expected
+            );
+        }
+    }
+
     /// 지금 보내기: 조건·쉬는 시간을 건너뛰고 한 번 보낸다. 안전장치에 막히면 보내지 않고
     /// 그 이유를 알린다(곧 풀릴 보류라도 — 사람이 방금 눌렀다). 어느 쪽이든 한 번뿐이다.
     #[test]
@@ -4727,14 +4799,14 @@ mod tests {
         assert!(out.fires.is_empty());
 
         rt.rule.status = AutomationStatus::Paused;
-        let paused = fire_now_targets(&mut rt, &live, 1_500, &mut out).unwrap_err();
+        let paused = fire_now_targets(&mut rt, &live, 1_500, &mut out, None).unwrap_err();
         assert_eq!(
             reason_of(&paused),
             "automation_rule_not_running",
             "멈춘 규칙은 먼저 재개한다"
         );
         rt.rule.status = AutomationStatus::Active;
-        fire_now_targets(&mut rt, &live, 1_500, &mut out).unwrap();
+        fire_now_targets(&mut rt, &live, 1_500, &mut out, None).unwrap();
         // 터미널 단위 3초 간격은 지킨다(지난 보냄 900 → 5,000이면 지났다).
         rt.targets[0].clock.last_fired = Some(900);
         step_rule(&mut rt, &live, &HashMap::new(), 5_000, &mut out);
@@ -4750,7 +4822,7 @@ mod tests {
         assert!(out.fires.is_empty(), "한 번뿐이다");
 
         // 사람이 치는 중이면 보내지 않고, 곧 풀릴 보류라도 알린다 — 그리고 다시 기다린다.
-        fire_now_targets(&mut rt, &live, 9_000, &mut out).unwrap();
+        fire_now_targets(&mut rt, &live, 9_000, &mut out, None).unwrap();
         let mut facts = HashMap::new();
         facts.insert(
             id.clone(),
@@ -5712,13 +5784,13 @@ mod tests {
 
         let due = rt.targets[0].clock.next_every_at;
         for _ in 0..2 {
-            fire_now_targets(&mut rt, &live, due, &mut out).unwrap();
+            fire_now_targets(&mut rt, &live, due, &mut out, None).unwrap();
         }
         step_rule(&mut rt, &live, &HashMap::new(), due, &mut out);
         assert_eq!(out.fires.len(), 1);
         let job = out.fires.pop().unwrap();
         reconnect_rules(std::slice::from_mut(&mut rt), due + 1, &mut out);
-        let writing = fire_now_targets(&mut rt, &live, due + 1, &mut out).unwrap_err();
+        let writing = fire_now_targets(&mut rt, &live, due + 1, &mut out, None).unwrap_err();
         assert_eq!(reason_of(&writing), "automation_no_ready_target");
         assert!(ai_step(&mut rt, &live, due + 500).is_none());
 

@@ -482,7 +482,7 @@ export function buildNativeMenu(s: NativeMenuSnapshot): NativeMenuSubmenuSpec[] 
       command("paste-terminal", "pasteTerminal", { enabled: pane !== null && (pane.phase === "live" || pane.phase === "replaying") }),
       command("select-all-terminal", "selectAllTerminal", { enabled: pane !== null }),
       separator(),
-      command("find", "find", { shortcut: "search" }),
+      command("find", "find", { enabled: pane !== null, shortcut: "search" }),
       command("clear-terminal", "clearTerminal", { enabled: clearable, shortcut: "clear-terminal" }),
       separator(),
       command("copy-cwd", "copyCwd", { enabled: Boolean(pane?.cwd) }),

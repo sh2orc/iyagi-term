@@ -1,5 +1,6 @@
 import { useI18n } from "../i18n";
 import { nativeAboutMetadata } from "./nativeAbout";
+import "./aboutDialog.css";
 
 export function AboutDialog({ version, onClose }: { version: string; onClose: () => void }): JSX.Element {
   const { t, language } = useI18n();

@@ -68,6 +68,20 @@ describe("테마 팔레트(04-ui.md §4: dark/light 두 가지)", () => {
     expect([...dark].sort()).toEqual([...light].sort());
   });
 
+  it("라이트 설정 화면의 경고색은 화면 바탕(--bg) 위에서 AA(4.5)를 넘는다", () => {
+    const light = /:root\[data-theme="light"\]\s*\{([^}]*)\}/.exec(workbenchCss)?.[1] ?? "";
+    const token = (body: string, name: string) => new RegExp(`--${name}:\\s*(#[0-9a-f]{6})`, "i").exec(body)?.[1];
+    const pageOverride = /:root\[data-theme="light"\]\s*\.settings-page\s*\{([^}]*)\}/.exec(settingsCss)?.[1] ?? "";
+    const luminance = (hex: string) => {
+      const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+        .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const warn = token(pageOverride, "warn") ?? token(light, "warn")!;
+    const bg = token(light, "bg")!;
+    expect((luminance(bg) + 0.05) / (luminance(warn) + 0.05)).toBeGreaterThanOrEqual(4.5);
+  });
+
   it("네이티브 컨트롤이 테마를 따르도록 color-scheme을 선언한다", () => {
     expect(workbenchCss.includes("color-scheme: dark")).toBe(true);
     expect(workbenchCss.includes("color-scheme: light")).toBe(true);

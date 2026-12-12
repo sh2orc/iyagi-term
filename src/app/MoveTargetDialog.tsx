@@ -68,11 +68,12 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
           tabIndex={0}
           aria-activedescendant={selectedIndex >= 0 ? `move-target-option-${selectedIndex}` : undefined}
           onKeyDown={(event) => {
-            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
               event.preventDefault();
-              const next = event.key === "ArrowDown"
-                ? rows.slice(selectedIndex + 1).find((row) => !row.disabled)
-                : rows.slice(0, selectedIndex < 0 ? rows.length : selectedIndex).reverse().find((row) => !row.disabled);
+              const next = event.key === "Home" ? rows.find((row) => !row.disabled)
+                : event.key === "End" ? [...rows].reverse().find((row) => !row.disabled)
+                  : event.key === "ArrowDown" ? rows.slice(selectedIndex + 1).find((row) => !row.disabled)
+                    : rows.slice(0, selectedIndex < 0 ? rows.length : selectedIndex).reverse().find((row) => !row.disabled);
               if (next) {
                 keyboardSelection.current = true;
                 setSelectedTabId(next.tabId);

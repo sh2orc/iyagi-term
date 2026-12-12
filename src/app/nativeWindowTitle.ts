@@ -23,8 +23,13 @@ export function syncNativeWindowTitle(title: string): void {
       while (pending !== null) {
         const next = pending;
         pending = null;
-        // 권한이 없거나 창이 닫히는 중이어도 문서 제목은 이미 바뀌었다 — 다음 제목은 계속 보낸다.
-        await getCurrentWindow().setTitle(next).catch(() => undefined);
+        try {
+          await getCurrentWindow().setTitle(next);
+        } catch {
+          // 문서 제목은 이미 바뀌었으므로 일시적인 IPC 실패 뒤에는 한 번 더 보낸다.
+          // 기다리는 새 제목이 있으면 낡은 제목은 재시도하지 않는다.
+          if (pending === null) await getCurrentWindow().setTitle(next).catch(() => undefined);
+        }
       }
     } catch {
       // API를 불러오지 못했다(시험 환경 등) — 다음 호출이 다시 시도한다.

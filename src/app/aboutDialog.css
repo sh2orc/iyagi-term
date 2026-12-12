@@ -1,0 +1,23 @@
+/*
+ * 정보(About) 대화상자의 아래 줄(확인 단추)을 대화상자 아래 끝에 붙여 둔다(workbench.css의 .about-*에 보탠다).
+ * 가장 작은 창(640×400)에서는 내용이 넘치는데, 열 때 자동 초점을 받은 단추가 보이도록 내용이 끝까지 내려가
+ * 앱 이름과 버전이 가려졌다. 단추가 늘 보이면 초점이 스크롤을 움직이지 않아 맨 위에서 열린다.
+ * 넘칠 때는 내용이 이 줄 밑으로 지나가므로 배경을 칠한다(내용은 양옆 여백 안쪽에만 있어 이 줄 너비로 가려진다).
+ * 대화상자 아래 여백은 이 줄 안으로 옮겨 붙은 단추 밑에도 남긴다 — 넘치지 않으면 예전과 같다.
+ */
+.modal.about-modal .about-dialog {
+  padding-bottom: 0;
+}
+
+.modal.about-modal .about-footer {
+  position: sticky;
+  bottom: 0;
+  padding-bottom: 36px;
+  background: var(--bg-panel);
+}
+
+@media (max-width: 520px) {
+  .modal.about-modal .about-footer {
+    padding-bottom: 24px;
+  }
+}

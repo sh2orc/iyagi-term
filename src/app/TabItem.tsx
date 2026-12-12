@@ -14,11 +14,13 @@ import { useI18n } from "../i18n";
 import { ActionMenu, actionMenuPosition, type ActionMenuItem } from "./ActionMenu";
 import { ControllerContext } from "./controllerContext";
 import { refocusActiveTerminal } from "./focusTerminal";
-import { flashToast, useWorkbenchStore, type TabState } from "../store/workbenchStore";
+import { flashToast, useWorkbenchStore, type PaneMeta, type TabState } from "../store/workbenchStore";
+import { workloadHostId } from "../store/workloadMemory";
+import type { WorkloadSummary } from "../generated/WorkloadSummary";
 import type { SplitNode } from "../features/terminal/splitTree";
 import { listLeaves } from "../features/terminal/splitTree";
 import { isFinishedWorkload } from "../store/workloadState";
-import { useTerminalActivity } from "../features/terminal/activity";
+import { activitySessionKey, useTerminalActivity } from "../features/terminal/activity";
 import { useNotificationStore } from "../features/notifications/notificationStore";
 import { terminalDisplayTitle } from "../features/terminal/shellEnvironment";
 import { agentActivityLabel, resolveAgentActivity, type AgentActivity } from "../features/terminal/agentNames";
@@ -107,19 +109,30 @@ type TerminalTab = TabState & { kind: "terminal" };
 /** 탭의 자동 개입 표식 종류. */
 export type TabAutoRelief = "suspended" | "yielded";
 
+function paneWorkload(workloads: readonly WorkloadSummary[], pane: PaneMeta): WorkloadSummary | undefined {
+  if (!pane.workloadId) return undefined;
+  let match: WorkloadSummary | undefined;
+  for (const workload of workloads) {
+    if (workload.workload_id !== pane.workloadId || workloadHostId(workload) !== workloadHostId(pane)) continue;
+    if (match) return undefined;
+    match = workload;
+  }
+  return match;
+}
+
 /**
  * 이 탭의 창 중 자원 가드가 스스로(manual=false) 일시정지했거나 자동 양보 중인 것이
  * 있는가 — 정지가 먼저다. 사용자가 직접 한 정지·양보는 표시하지 않는다(본인이 안다).
  */
 export function tabAutoRelief(
-  s: Pick<WorkbenchSnapshot, "panes" | "workloadById">,
+  s: Pick<WorkbenchSnapshot, "panes" | "workloads">,
   root: SplitNode | null,
 ): TabAutoRelief | null {
   let yielded = false;
   for (const leaf of listLeaves(root)) {
     const pane = s.panes[leaf.id];
     if (!pane?.workloadId) continue;
-    const workload = s.workloadById.get(pane.workloadId);
+    const workload = paneWorkload(s.workloads, pane);
     if (workload && !isFinishedWorkload(workload.state) && workload.guard?.kind === "SUSPENDED" && !workload.guard.manual) {
       return "suspended";
     }
@@ -166,7 +179,7 @@ function tabAgentActivity(
     if (!agent || pane.phase !== "live") continue;
     const activity = resolveAgentActivity(
       agent,
-      typeof pane.sessionId === "string" && activeSessions.has(pane.sessionId),
+      typeof pane.sessionId === "string" && activeSessions.has(activitySessionKey(pane.hostId, pane.sessionId)),
     );
     const candidate = { activity, agent: agent.agent };
     if (activity === "waiting") return candidate;
@@ -191,22 +204,26 @@ function TerminalTabItem(props: Omit<TabItemProps, "tab"> & { tab: TerminalTab }
   const root = props.tab.root;
   const leaves = useMemo(() => listLeaves(root), [root]);
   const sessionIds = useWorkbenchStore(useShallow(s => leaves.map(leaf => s.panes[leaf.id]?.sessionId)));
+  const activityKeys = useWorkbenchStore(useShallow(s => leaves.map(leaf => {
+    const pane = s.panes[leaf.id];
+    return pane?.sessionId ? activitySessionKey(pane.hostId, pane.sessionId) : null;
+  })));
   // 이 탭에서 출력 중인 세션이 바뀔 때만 활동 표시를 갱신한다.
   const activeSessions = useTerminalActivity(useShallow(s => {
     const active = new Set<string>();
-    for (const id of sessionIds) {
+    for (const id of activityKeys) {
       if (id && s.sessions.has(id)) active.add(id);
     }
     return active;
   }));
-  const unreadOutput = useTerminalActivity(s => sessionIds.some(id => id !== null && id !== undefined && s.unread.has(id)));
+  const unreadOutput = useTerminalActivity(s => activityKeys.some(id => id !== null && s.unread.has(id)));
   const running = useWorkbenchStore(s => leaves.some(leaf => {
     const pane = s.panes[leaf.id];
     if (!pane?.sessionId || pane.phase === "exited") return false;
-    const workload = pane.workloadId === null ? undefined : s.workloadById.get(pane.workloadId);
+    const workload = paneWorkload(s.workloads, pane);
     if (workload && (isFinishedWorkload(workload.state) || workload.state === "QUEUED")) return false;
     if (pane.phase !== "live") return false;
-    return activeSessions.has(pane.sessionId);
+    return activeSessions.has(activitySessionKey(pane.hostId, pane.sessionId));
   }));
   const finished = useWorkbenchStore(s => leaves.some(leaf => {
     const pane = s.panes[leaf.id];
@@ -225,20 +242,22 @@ function TerminalTabItem(props: Omit<TabItemProps, "tab"> & { tab: TerminalTab }
   const queued = useWorkbenchStore(s => leaves.some(leaf => {
     const pane = s.panes[leaf.id];
     if (!pane?.workloadId) return false;
-    return s.workloadById.get(pane.workloadId)?.state === "QUEUED";
+    return paneWorkload(s.workloads, pane)?.state === "QUEUED";
   }));
   // 자동 개입 표식(정지·양보) — 원시 문자열로 구독해 바뀔 때만 다시 그린다.
   const relief = useWorkbenchStore((s) => tabAutoRelief(s, root));
   // 자원 배지(W2): 이 탭의 살아 있는 pane 중 최대 CPU·RAM — 자원 관리가
   // "살아 있는 에이전트"에 상시 보이는 최소 증명이다.
   // usage·활동 요약도 결과가 같으면 다시 그리지 않게 얕게 비교한다.
-  const { cpu: usageCpu, ram: usageRam, activitySummary } = useWorkbenchStore(useShallow((s) => ({
-    ...maxPaneUsage(s.panes, root),
-    activitySummary: tabAgentActivity(s.panes, root, activeSessions),
-  })));
+  const { cpu: usageCpu, ram: usageRam, activity, activityAgent } = useWorkbenchStore(useShallow((s) => {
+    const activitySummary = tabAgentActivity(s.panes, root, activeSessions);
+    return {
+      ...maxPaneUsage(s.panes, root),
+      activity: activitySummary?.activity ?? null,
+      activityAgent: activitySummary?.agent ?? null,
+    };
+  }));
   const usage = usageCpu === null && usageRam === null ? null : { cpuCores: usageCpu, residentBytes: usageRam };
-  const activity = activitySummary?.activity ?? null;
-  const activityAgent = activitySummary?.agent ?? null;
   // 사용량 한도 리셋(막힌 pane 중 최소 — undefined=없음, null=시각 모름).
   // 카운트다운 갱신은 배지 컴포넌트의 공유 티커가 담당한다(탭 전체 재렌더 없음).
   const usageLimitResetsAt = useWorkbenchStore((s) => tabUsageLimitResetsAt(s.panes, root));

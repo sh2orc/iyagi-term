@@ -146,4 +146,27 @@ describe("배치 편집의 블록·배치됨 항목을 키보드로 연다", () 
     act(() => root.render(<LayoutBlockView leafId="a" pane={null} focused={false} highlighted={false} />));
     expect(host.querySelector('[data-layout-leaf-id="a"]')!.hasAttribute("tabindex")).toBe(false);
   });
+
+  it.each([
+    ["roster", "Enter"], ["roster", " "], ["block", "Enter"], ["block", " "],
+  ])("%s는 %s 조합 입력과 키 반복으로 여러 번 열지 않는다", (kind, keyName) => {
+    const open = vi.fn();
+    act(() => root.render(kind === "roster"
+      ? <LayoutRosterView roster={roster} onOpenPlaced={open} />
+      : <LayoutBlockView leafId="a" pane={null} focused={false} highlighted={false} onOpen={open} />));
+    const target = host.querySelector<HTMLElement>(kind === "roster" ? '[data-layout-roster-leaf="p1"]' : '[data-layout-leaf-id="a"]')!;
+    const press = (options: KeyboardEventInit) => {
+      const event = new KeyboardEvent("keydown", { key: keyName, bubbles: true, cancelable: true, ...options });
+      act(() => target.dispatchEvent(event));
+      return event.defaultPrevented;
+    };
+    expect(press({ isComposing: true })).toBe(false);
+    expect(press({ ctrlKey: true })).toBe(false);
+    expect(press({ altKey: true })).toBe(false);
+    expect(press({ metaKey: true })).toBe(false);
+    expect(open).not.toHaveBeenCalled();
+    expect(press({})).toBe(true);
+    expect(press({ repeat: true })).toBe(true);
+    expect(open).toHaveBeenCalledTimes(1);
+  });
 });

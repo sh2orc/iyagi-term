@@ -55,3 +55,32 @@ it("한 번 거절돼도(권한·창 닫힘) 그동안 바뀐 제목은 계속 �
   reject(new Error("not allowed"));
   await vi.waitFor(() => expect(setTitle).toHaveBeenLastCalledWith("second"));
 });
+
+it("새 제목이 없을 때 일시적인 전송 실패를 한 번 재시도한다", async () => {
+  setTitle.mockRejectedValueOnce(new Error("temporary IPC failure")).mockResolvedValue(undefined);
+  syncNativeWindowTitle("active terminal");
+  await vi.waitFor(() => expect(setTitle).toHaveBeenCalledTimes(2));
+  expect(setTitle.mock.calls.map(([title]) => title)).toEqual(["active terminal", "active terminal"]);
+});
+
+it("재시도 중 새 제목이 오면 재시도 완료 뒤 최신 제목을 보낸다", async () => {
+  let finishRetry!: () => void;
+  setTitle.mockRejectedValueOnce(new Error("temporary IPC failure"))
+    .mockImplementationOnce(() => new Promise<void>((resolve) => { finishRetry = resolve; }))
+    .mockResolvedValue(undefined);
+  syncNativeWindowTitle("old terminal");
+  await vi.waitFor(() => expect(setTitle).toHaveBeenCalledTimes(2));
+  syncNativeWindowTitle("new terminal");
+  expect(setTitle).toHaveBeenCalledTimes(2);
+  finishRetry();
+  await vi.waitFor(() => expect(setTitle).toHaveBeenLastCalledWith("new terminal"));
+  expect(setTitle).toHaveBeenCalledTimes(3);
+});
+
+it("계속 실패해도 재시도는 한 번으로 제한한다", async () => {
+  setTitle.mockRejectedValue(new Error("unavailable"));
+  syncNativeWindowTitle("active terminal");
+  await vi.waitFor(() => expect(setTitle).toHaveBeenCalledTimes(2));
+  await settle();
+  expect(setTitle).toHaveBeenCalledTimes(2);
+});

@@ -268,7 +268,9 @@ function openPlacedTerminal(tabId: string, leafId: string): void {
 function openOnActivationKey(open: () => void) {
   return (event: ReactKeyboardEvent<HTMLElement>) => {
     if (event.key !== "Enter" && event.key !== " ") return;
+    if (event.nativeEvent.isComposing || event.ctrlKey || event.altKey || event.metaKey) return;
     event.preventDefault();
+    if (event.repeat) return;
     open();
   };
 }

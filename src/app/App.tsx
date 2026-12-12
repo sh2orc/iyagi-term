@@ -17,10 +17,12 @@ import { setManagedRunDeps } from "../features/workloads/managedRunDeps";
 import { setShellProbe } from "../features/terminal/shellDeps";
 import { autoConfigureDetectedProfiles } from "../features/profiles/autoDiscovery";
 import { installMockDaemonTestHarness } from "../features/missions/devHarness";
+import { installMockHostHarness } from "../features/hosts/devHarness";
 import { useI18n } from "../i18n";
 import { Workbench } from "./Workbench";
 import { MobileApp } from "../features/mobile/MobileApp";
 import { currentPlatform } from "../features/terminal/shortcuts";
+import { isMobileLayout } from "../features/mobile/mobileInput";
 
 const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
 
@@ -53,13 +55,20 @@ if (isTauri() && currentPlatform() !== "android") {
   // 브라우저 미리보기 전용 시나리오 패드(O16): window.__mockDaemon 노출.
   // production build에서는 이 분기가 사라진다.
   installMockDaemonTestHarness(client);
+  if (!isTauri()) installMockHostHarness(hosts);
 }
 
 export function App(): JSX.Element {
   const { language, t } = useI18n();
   const [home, setHome] = useState<string | undefined>();
   const [error, setError] = useState<string | null>(null);
-  const mobile = currentPlatform() === "android";
+  const [width, setWidth] = useState(() => typeof window === "undefined" ? 1024 : window.innerWidth);
+  const mobile = isMobileLayout(width, currentPlatform());
+  useEffect(() => {
+    const onResize = () => setWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
   usePrePaintEffect(() => {
     document.documentElement.lang = language;
   }, [language]);

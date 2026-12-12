@@ -66,26 +66,47 @@ const MODAL_TAB_STOPS = [
   "[tabindex]:not([tabindex='-1'])",
 ].join(",");
 
-/** 모달의 양 끝에서는 Tab이 뒤의 터미널로 빠지지 않고 안의 컨트롤을 순환한다. */
-function keepTabInModal(event: KeyboardEvent<HTMLDivElement>): void {
+type TabKeyEvent = Pick<globalThis.KeyboardEvent, "key" | "shiftKey" | "defaultPrevented" | "preventDefault">;
+
+/**
+ * 모달의 양 끝에서는 Tab이 뒤의 터미널로 빠지지 않고 안의 컨트롤을 순환한다. 초점이 밖(body 포함)이면
+ * 마지막으로 누른 컨트롤(`pointed`)의 다음 — Shift면 앞 — 으로 들어오고, 누른 곳이 컨트롤이 아니면 첫·끝으로 온다.
+ */
+function keepTabInModal(event: TabKeyEvent, dialog: HTMLElement, pointed: Element | null = null): void {
   if (event.key !== "Tab" || event.defaultPrevented) return;
-  const dialog = event.currentTarget;
   const controls = Array.from(dialog.querySelectorAll<HTMLElement>(MODAL_TAB_STOPS))
     .filter(control => control.tabIndex >= 0 && !control.hidden && control.getAttribute("aria-hidden") !== "true");
   if (controls.length === 0) {
     event.preventDefault();
     return;
   }
+  const count = controls.length;
   const first = controls[0];
-  const last = controls[controls.length - 1];
+  const last = controls[count - 1];
   const active = document.activeElement;
-  if (event.shiftKey && (active === first || !dialog.contains(active))) {
+  // Tab을 대신하는 이동이라 링을 보인다 — WebKit은 그냥 focus()면 직전 마우스 조작을 따라 링을 감췄다.
+  // lib.dom(TS 5.9)에는 아직 focusVisible이 없다.
+  const asKeyboard = { focusVisible: true } as FocusOptions;
+  if (!active || !dialog.contains(active)) {
+    const at = controls.indexOf(pointed as HTMLElement);
     event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && (active === last || !dialog.contains(active))) {
+    controls[at < 0 ? (event.shiftKey ? count - 1 : 0) : (at + (event.shiftKey ? count - 1 : 1)) % count].focus(asKeyboard);
+  } else if (event.shiftKey && active === first) {
     event.preventDefault();
-    first.focus();
+    last.focus(asKeyboard);
+  } else if (!event.shiftKey && active === last) {
+    event.preventDefault();
+    first.focus(asKeyboard);
   }
+}
+
+/**
+ * Esc는 어느 대화상자든 닫는다 — 닫기 단추가 없는 검색·시작 셸 선택도 키보드로 빠져나올 수 있게. 자기 Esc를 둔
+ * 대화상자(팔레트는 전파를 끊고, 나머지는 같은 닫기를 한 번 더 부를 뿐)는 그대로 둔다. 한글 후보 창의 Esc(조합
+ * 취소)는 입력기의 것이다. WebKit은 조합 확정 때 keyCode 229만 보내기도 한다.
+ */
+function escapeCloses(key: string, prevented: boolean, native: globalThis.KeyboardEvent): boolean {
+  return key === "Escape" && !prevented && !native.isComposing && native.keyCode !== 229;
 }
 
 export function ModalHost(props: { platform: Platform }): JSX.Element | null {
@@ -101,12 +122,30 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
       dialog.querySelector<HTMLElement>("input:not(:disabled), button:not(:disabled), [tabindex]")?.focus();
     }
   }, [modal]);
-  if (!modal) return null;
   // 종료 확인은 Rust 쪽 대기 상태와 짝이라, 바깥 클릭으로 닫아도 취소를 알린다.
   const dismiss =
-    modal.kind === "quit"
+    modal?.kind === "quit"
       ? () => { if (!controller.quitPending) controller.cancelQuit(); }
       : closeModal;
+  // WebKit은 단추·체크박스를 눌러도 초점을 주지 않아 body에 남는다(빈 곳을 누르면 어느 엔진이든) — 그때의 키는
+  // 대화상자의 onKeyDown을 거치지 않아 Tab은 뒤의 화면(상태 막대 단추)이나 body로 빠지고 Esc는 닫지 못했다.
+  // 대화상자 밖에서 눌린 Tab·Esc도 여기서 같은 규칙으로 다룬다.
+  const pointedRef = useRef<Element | null>(null);
+  useEffect(() => {
+    if (!modal) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      const dialog = dialogRef.current;
+      if (!dialog || dialog.contains(event.target as Node)) return;
+      keepTabInModal(event, dialog, pointedRef.current);
+      // 종료 확인도 여기서 닫는다 — 안의 Esc를 받는 QuitDialog에 오지 않았고, dismiss가 진행 중이면 취소하지 않는다.
+      if (!escapeCloses(event.key, event.defaultPrevented, event)) return;
+      event.preventDefault();
+      dismiss();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [modal, dismiss]);
+  if (!modal) return null;
   return (
     <div className={`modal-backdrop${modal.kind === "quit" || modal.kind === "about" ? " quit-backdrop" : ""}`} role="presentation" onMouseDown={dismiss}>
       <div
@@ -115,19 +154,17 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
         className={`modal${modal.kind === "quit" ? " quit-modal" : modal.kind === "about" ? " about-modal" : ""}`}
         role="dialog"
         aria-labelledby={modal.kind === "memory-diagnostics" ? "memory-diagnostics-title" :
-          modal.kind === "handoff" ? "handoff-title" : modal.kind === "quit" ? "quit-title" : modal.kind === "about" ? "about-title" : modal.kind === "mission-list" ? "mission-list-title" : undefined}
-        aria-describedby={modal.kind === "quit" ? "quit-description" : undefined}
+          modal.kind === "handoff" ? "handoff-title" : modal.kind === "quit" ? "quit-title" : modal.kind === "about" ? "about-title" : modal.kind === "mission-list" ? "mission-list-title" : modal.kind === "regroup" ? "regroup-title" : modal.kind === "search" ? "search-title" : undefined}
+        aria-describedby={modal.kind === "quit" ? "quit-description" : modal.kind === "regroup" ? "regroup-description" : undefined}
         aria-modal="true"
-        onMouseDown={(e) => e.stopPropagation()}
-        // Esc는 어느 대화상자든 닫는다 — 닫기 단추가 없는 검색·시작 셸 선택도 키보드로
-        // 빠져나올 수 있게. 자기 Esc를 둔 대화상자(팔레트는 전파를 끊고, 나머지는 같은
-        // 닫기를 한 번 더 부를 뿐)와 종료 확인(진행 중에는 Esc를 무시한다)은 그대로 둔다.
+        onMouseDown={(e) => {
+          e.stopPropagation();
+          pointedRef.current = (e.target as Element).closest(MODAL_TAB_STOPS);
+        }}
         onKeyDown={(event) => {
-          keepTabInModal(event);
-          if (event.key === "Tab") return;
-          if (modal.kind === "quit" || event.key !== "Escape" || event.defaultPrevented) return;
-          // 한글 후보 창의 Esc(조합 취소)는 입력기의 것이다. WebKit은 조합 확정 때 keyCode 229만 보내기도 한다.
-          if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+          keepTabInModal(event, event.currentTarget);
+          // 종료 확인은 QuitDialog가 자기 Esc(진행 중에는 무시)를 둔다.
+          if (modal.kind === "quit" || !escapeCloses(event.key, event.defaultPrevented, event.nativeEvent)) return;
           event.preventDefault();
           dismiss();
         }}
@@ -198,8 +235,10 @@ function Palette(): JSX.Element {
 
   const commands = useMemo<PaletteCommand[]>(
     () => [
-      { label: t("palette.splitRow"), run: () => controller.dispatchShortcut("split-row") },
-      { label: t("palette.splitColumn"), run: () => controller.dispatchShortcut("split-column") },
+      { label: t("palette.splitRow"), run: () => controller.dispatchShortcut("split-row"),
+        keywords: ["split", "pane", "terminal", "분할", "터미널", "좌우", "side", "left", "right", "vertical"] },
+      { label: t("palette.splitColumn"), run: () => controller.dispatchShortcut("split-column"),
+        keywords: ["split", "pane", "terminal", "분할", "터미널", "상하", "stacked", "top", "bottom", "horizontal"] },
       { label: t("palette.closePane"), run: () => controller.dispatchShortcut("close-pane") },
       { label: t("palette.paste"), run: runOnTerminalPage(() => controller.dispatchShortcut("paste")) },
       { label: t("palette.search"), run: runOnTerminalPage(() => openModal({ kind: "search" })) },
@@ -407,6 +446,7 @@ function SearchDialog(): JSX.Element {
   // 지금 일치가 대화상자 밑에 깔리면 화면 반대쪽(위↔아래)으로 비켜 선다 — 그대로면 "1개 중 1번째"만 보이고 일치는 가려졌다.
   const [below, setBelow] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const journalRequest = useRef<object | null>(null);
   const journalResults = feedback?.kind === "results" ? feedback.result : null;
   const status = feedback?.kind === "pending" ? t("search.journal.searching")
     : feedback?.kind === "message" ? t(feedback.key)
@@ -414,6 +454,7 @@ function SearchDialog(): JSX.Element {
   // 닫으면 스크롤백에 남긴 일치 항목 강조를 지운다.
   useEffect(() => () => controller.clearSearchHighlights(), [controller]);
   const changeScope = (next: typeof scope) => {
+    journalRequest.current = null;
     setScope(next);
     setFeedback(null);
     controller.clearSearchHighlights();
@@ -439,8 +480,9 @@ function SearchDialog(): JSX.Element {
   };
   const runJournal = async () => {
     const term = query.trim();
-    if (!term || feedback?.kind === "pending") return;
+    if (!term || journalRequest.current || feedback?.kind === "pending") return;
     const request = { kind: "pending" } as const;
+    journalRequest.current = request;
     setFeedback(request);
     let next: SearchFeedback;
     try {
@@ -450,10 +492,11 @@ function SearchDialog(): JSX.Element {
     }
     // 같은 검색어로 돌아왔더라도 지금 화면이 기다리는 요청에만 응답한다.
     setFeedback((current) => current === request ? next : current);
+    if (journalRequest.current === request) journalRequest.current = null;
   };
   return (
     <div ref={dialogRef} className={`search-dialog${below ? " below" : ""}`}>
-      <h2>{t("search.title")}</h2>
+      <h2 id="search-title">{t("search.title")}</h2>
       <p className="muted">{t(scope === "journal" ? "search.journal.hint" : "search.hint")}</p>
       <input
         autoFocus
@@ -463,6 +506,7 @@ function SearchDialog(): JSX.Element {
         aria-label={t("search.aria")}
         aria-invalid={feedback?.kind === "message" && feedback.key === "search.invalidRegex" ? true : undefined}
         onChange={(e) => {
+          journalRequest.current = null;
           setQuery(e.target.value);
           setFeedback(null);
           // 바뀐 검색어에 지난 검색어의 강조가 남지 않게 한다.
@@ -532,6 +576,7 @@ function SearchDialog(): JSX.Element {
 function JournalSearchResults({ result }: { result: SessionSearchResult }): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
+  const closeModal = useWorkbenchStore((s) => s.closeModal);
   const id = useId();
   const openSessions = useWorkbenchStore(useShallow((s) => new Set(Object.values(s.panes).map((pane) => pane.sessionId))));
   return (
@@ -550,7 +595,7 @@ function JournalSearchResults({ result }: { result: SessionSearchResult }): JSX.
               <li key={`${match.session_id}:${match.seq}`}>
                 {openSessions.has(match.session_id) ? (
                   <button type="button" className="search-journal-excerpt" title={t("search.journal.goto")}
-                    tabIndex={0} onClick={() => controller.focusSessionPane(match.session_id)}>
+                    tabIndex={0} onClick={() => { if (controller.focusSessionPane(match.session_id)) closeModal(); }}>
                     {excerpt}
                   </button>
                 ) : <div className="search-journal-excerpt">{excerpt}</div>}

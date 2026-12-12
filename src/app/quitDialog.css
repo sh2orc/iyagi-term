@@ -1,0 +1,15 @@
+/* 종료 확인(Modals.tsx의 QuitDialog)은 기본 모양이 한국어 449px·영어 509px 높이라 창 높이 560px 이하
+   (최소 창 640×400 포함)에서 넘쳐 실행 개수·제목이나 초점 간 "취소"가 잘린다. 낮은 창에서는 장식 아이콘을
+   빼고 세로 여백을 줄여 두 언어 모두 스크롤 없이 들어가게 한다. */
+@media (max-height: 560px) {
+  .modal.quit-modal .quit-dialog { padding: 16px 24px; }
+  .modal.quit-modal .quit-header { margin-bottom: 6px; }
+  .modal.quit-modal .quit-icon { display: none; }
+  .modal.quit-modal .quit-dialog h2 { font-size: 20px; }
+  .modal.quit-modal .quit-description { margin: 4px 0 12px; line-height: 1.5; }
+  .modal.quit-modal .quit-choices { gap: 8px; }
+  .modal.quit-modal .quit-choice { padding: 9px 14px; }
+  .modal.quit-modal .quit-choice-copy { gap: 2px; }
+  .modal.quit-modal .quit-choice-copy > span { line-height: 1.45; }
+  .modal.quit-modal .quit-footer { margin-top: 12px; padding-top: 10px; }
+}

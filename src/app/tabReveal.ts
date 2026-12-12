@@ -24,10 +24,16 @@ export interface TabBox {
  * 밀려 나갔으면 왼쪽 끝에 여백을 두고 맞춘다(0 미만은 0으로).
  */
 export function revealTabScroll(bar: ScrollBox, tab: TabBox): number | null {
+  // 아직 그려지지 않은 막대는 표시할 수 있는 영역이 없다.
+  if (bar.clientWidth <= 0) return null;
   const left = tab.offsetLeft;
   const right = left + tab.offsetWidth;
   const viewLeft = bar.scrollLeft;
   const viewRight = viewLeft + bar.clientWidth;
+  // 넓은 탭은 양 끝을 동시에 보일 수 없다. 이미 가운데나 오른쪽 끝을
+  // 보고 있으면 다음 갱신에서 다시 왼쪽 끝으로 당기지 않는다.
+  if (tab.offsetWidth > bar.clientWidth && left < viewLeft && right > viewLeft &&
+    right >= viewRight - Math.min(REVEAL_MARGIN_PX, bar.clientWidth)) return null;
   if (right > viewRight) {
     return right - bar.clientWidth + REVEAL_MARGIN_PX;
   }

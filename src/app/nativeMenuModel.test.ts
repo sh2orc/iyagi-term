@@ -142,6 +142,17 @@ describe("native menu bar model", () => {
     expect(ids.every((id) => id.startsWith("iyagi-"))).toBe(true);
   });
 
+  it("enables terminal search only for a focused pane in the active terminal tab", () => {
+    expect(item(menu(), "find").enabled).toBe(false);
+    const tabs: TabState[] = [terminalTab("t1", ["a"]), terminalTab("empty", []),
+      { kind: "mission", id: "m1", title: "mission", missionId: "mission-1" }];
+    const panes = { a: pane("a") };
+    expect(item(menu({ tabs, panes, activeTabId: "t1", focusedLeafId: "a" }), "find").enabled).toBe(true);
+    for (const activeTabId of ["empty", "m1"]) {
+      expect(item(menu({ tabs, panes, activeTabId, focusedLeafId: "a" }), "find").enabled).toBe(false);
+    }
+  });
+
   it("orders the menus like a macOS app, in the UI language", () => {
     expect(menu().map((submenu) => submenu.label)).toEqual(["IYAGI Term", "파일", "편집", "보기", "터미널", "탭", "창", "도움말"]);
     const english = menu({}, { language: "en" });
@@ -222,6 +233,7 @@ describe("native menu bar model", () => {
       "copy-selection",
       "paste-terminal",
       "select-all-terminal",
+      "find",
       "clear-terminal",
       "copy-cwd",
       "copy-resume",

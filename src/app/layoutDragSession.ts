@@ -158,11 +158,14 @@ class DragSession {
     window.addEventListener("pointercancel", this.onPointerCancel, true);
     window.addEventListener("keydown", this.onKeyDown, true);
     window.addEventListener("blur", this.onBlur);
+    document.addEventListener("visibilitychange", this.onVisibilityChange);
     // 아이콘·글자에서 웹뷰 기본 끌기(이미지 드래그)가 시작되면 pointercancel로 끊긴다.
     window.addEventListener("dragstart", preventDefault, true);
   }
 
-  private readonly onPointerDown = (): void => {
+  private readonly onPointerDown = (event: PointerEvent): void => {
+    // 두 번째 손가락은 기존 누름의 종료를 뜻하지 않는다.
+    if (!event.isPrimary || event.button !== 0) return;
     // 새 누름이 왔다 = 앞선 누름의 뗌을 놓쳤다(창 밖에서 뗌·시스템 제스처). 그 세션을 살려 두면
     // 다음 누름(터미널 글자 선택 등)의 움직임이 엉뚱한 탭·pane을 끌게 된다 — 여기서 끝낸다.
     this.cancel(false);
@@ -244,6 +247,10 @@ class DragSession {
 
   private readonly onBlur = (): void => {
     this.cancel(false);
+  };
+
+  private readonly onVisibilityChange = (): void => {
+    if (document.hidden) this.cancel(true, false);
   };
 
   // 끄는 동안 휠로 보드·탭 바가 스크롤되면 포인터는 그대로여도 그 아래 자리가 바뀐다.
@@ -376,7 +383,7 @@ class DragSession {
   }
 
   /** 놓지 않고 끝낸다. 머물러 열었던 탭은 되돌린다. */
-  private cancel(swallowRelease: boolean): void {
+  private cancel(swallowRelease: boolean, restoreFocus = true): void {
     if (this.disposed) return;
     const started = this.started;
     const origin = this.origin;
@@ -385,7 +392,7 @@ class DragSession {
     // Esc로 끝내도 버튼은 아직 눌려 있다 — 곧 올 뗌의 click이 탭을 고르지 않게 한다.
     if (swallowRelease) swallowReleaseEventsAfter(this.down.pointerId);
     restoreOrigin(origin);
-    refocusTerminal(this.controller);
+    if (restoreFocus) refocusTerminal(this.controller);
   }
 
   private releaseCapture(): void {
@@ -405,6 +412,7 @@ class DragSession {
     window.removeEventListener("pointercancel", this.onPointerCancel, true);
     window.removeEventListener("keydown", this.onKeyDown, true);
     window.removeEventListener("blur", this.onBlur);
+    document.removeEventListener("visibilitychange", this.onVisibilityChange);
     window.removeEventListener("dragstart", preventDefault, true);
     window.removeEventListener("mousemove", stopPropagation, true);
     window.removeEventListener("scroll", this.onScroll, true);
@@ -472,7 +480,10 @@ function tabBarPreview(bar: TabBarGeometry, target: LayoutDropTarget): LayoutDra
     return rect ? { kind: "tab", tabId: target.tabId, rect } : null;
   }
   if (target.kind !== "tab-gap") return null;
-  return { kind: "insert", x: tabGapX(bar.slots, target.index) ?? bar.left + 4, top: bar.tabTop, height: bar.tabHeight };
+  // A partially scrolled tab can have its actual gap outside the viewport.
+  // Keep the marker visible at the edge without changing the drop target.
+  const x = tabGapX(bar.slots, target.index) ?? bar.left + 4;
+  return { kind: "insert", x: Math.max(bar.left, Math.min(bar.right, x)), top: bar.tabTop, height: bar.tabHeight };
 }
 
 /** 포인터 아래의 pane과, 그 pane이 보이는 영역(넘치면 스크롤되는 분할 영역). */

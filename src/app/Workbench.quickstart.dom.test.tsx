@@ -29,6 +29,11 @@ it("submits a quick start once while pending and allows another launch after fai
     await act(async () => root.render(<Workbench client={client} platform="darwin" home="/home/test" />));
     const codex = host.querySelector<HTMLButtonElement>('button[title="/tools/codex"]')!;
     const opencode = host.querySelector<HTMLButtonElement>('button[title="/tools/opencode"]')!;
+    const entry = codex.closest(".empty-cli-entry")!;
+    const autonomy = entry.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const note = document.getElementById(autonomy.getAttribute("aria-describedby") ?? "");
+    expect(note?.textContent).toBe(t("settings.item.codexFullAutonomy.description"));
+    expect(note?.hidden).toBe(false);
     act(() => { codex.click(); codex.click(); });
     expect(launch.mock.calls.map(([request]) => request.program)).toEqual(["/tools/codex"]);
     expect(codex.disabled).toBe(true);

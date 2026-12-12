@@ -771,6 +771,18 @@ input[type="checkbox"]:focus-visible {
   color: var(--fg-muted);
 }
 
+.pane-detached-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .pane-state.state-live {
   color: var(--ok);
 }
@@ -1707,10 +1719,26 @@ input[type="checkbox"]:focus-visible {
   background: var(--bg-elevated);
   border: 1px solid var(--warn);
   border-radius: 4px;
-  padding: 8px 12px;
+  padding: 0;
   z-index: 30;
   max-width: 380px;
+}
+
+.toast-dismiss {
+  display: block;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   cursor: pointer;
+}
+
+.toast-dismiss:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
 }
 
 .workspace-save-warning {
@@ -1773,6 +1801,25 @@ input[type="checkbox"]:focus-visible {
   position: relative;
   display: inline-flex;
 }
+
+.shell-resource-settings { position: relative; align-self: center; font-size: 12px; }
+.shell-resource-settings summary { cursor: pointer; padding: 4px; }
+.shell-resource-fields {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 31;
+  display: grid;
+  gap: 8px;
+  width: min(280px, 85vw);
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.shell-resource-fields label { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.shell-resource-fields input[type="text"] { width: 7em; min-width: 0; }
 
 /* 상단 언어 토글 — 지구본 아이콘(예전 KO/EN 텍스트). 규격은 .icon-button이 정한다. */
 
@@ -2146,6 +2193,8 @@ input[type="checkbox"]:focus-visible {
   width: 340px;
   max-height: 380px;
   overflow-y: auto;
+  /* 화살표·Tab으로 옮긴 초점이 경계에 붙으면 바깥에 그려지는 초점 링이 잘렸다 — 링(아래 4px)보다 넉넉히 띄워 스크롤한다. */
+  scroll-padding-block: 6px;
   z-index: 60;
   display: flex;
   flex-direction: column;
@@ -2196,6 +2245,12 @@ input[type="checkbox"]:focus-visible {
   background: rgba(97, 175, 239, 0.12);
 }
 
+/* 패널 안 키보드 초점: WebKit 기본 링은 배경과의 대비가 2:1 남짓(다크 2.5, 라이트 2.2)이었다 — 체크박스처럼 강조색 2px를 띄워 그린다. */
+.notif-panel button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 /* quota 재개 포기(stale) 알림의 행: 본문 버튼 + "재개" 액션 버튼. */
 .notif-item.has-action {
   display: grid;
@@ -2206,6 +2261,12 @@ input[type="checkbox"]:focus-visible {
 
 .notif-item.has-action > button:first-child {
   min-width: 0;
+}
+
+/* 알림 행의 종류 이름은 행 폭의 35%까지만 쓰고 넘으면 줄을 바꾼다 — 영어 "AI mission awaiting confirmation"(171px)이
+   제목에 56px만 남겼다. 들어가는 이름(한국어 전부, "Workload finished")은 한 줄 그대로다. 액션 단추의 격자는 건드리지 않는다. */
+.notif-item > button:first-child {
+  grid-template-columns: fit-content(35%) 1fr auto;
 }
 
 .notif-detail {
@@ -2258,13 +2319,16 @@ input[type="checkbox"]:focus-visible {
 
 .notif-kind {
   color: #8fb4f0;
-  white-space: nowrap;
 }
 
+/* 제목은 두 줄까지 접는다 — 한 줄로 자르면 다른 날 알림의 날짜("Dec 10 at 1:02 AM")가 시각 칸을 30px쯤 더 가져가
+   영어 제목 끝이 잘렸다. 두 줄을 넘는 제목만 말줄임표로 끝난다. */
 .notif-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .notif-at {

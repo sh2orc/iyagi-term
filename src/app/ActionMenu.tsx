@@ -198,7 +198,8 @@ export function ActionMenu({ x, y, label, items, onClose }: ActionMenuProps): JS
       className="tab-context-menu"
       role="menu"
       aria-label={label}
-      style={{ left: x, top: y }}
+      // 작은 창에서 항목이 화면 밖으로 잘리지 않게 메뉴 자체를 스크롤한다.
+      style={{ left: x, top: y, maxHeight: `calc(100vh - ${VIEWPORT_MARGIN_PX * 2}px)`, overflowY: "auto", boxSizing: "border-box" }}
       // 메뉴 안의 mousedown이 window까지 올라가면 자기 자신을 닫는다.
       onMouseDown={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
@@ -233,6 +234,7 @@ export function ActionMenu({ x, y, label, items, onClose }: ActionMenuProps): JS
           type="button"
           role="menuitem"
           className={item.danger ? "danger" : undefined}
+          style={{ flexShrink: 0 }}
           title={item.title}
           // 흐린 표시는 :disabled가 맡는다 — aria-disabled는 보조기술용 중복 선언.
           disabled={item.disabled}

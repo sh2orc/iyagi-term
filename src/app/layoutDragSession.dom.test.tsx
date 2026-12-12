@@ -1,7 +1,7 @@
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useWorkbenchStore } from "../store/workbenchStore";
-import { startLayoutDrag, type LayoutDragController } from "./layoutDragSession";
+import { startLayoutDrag, useLayoutDragStore, type LayoutDragController } from "./layoutDragSession";
 
 let frames: FrameRequestCallback[] = [];
 const flushFrame = () => {
@@ -57,6 +57,39 @@ afterEach(() => {
   document.body.replaceChildren();
   Reflect.deleteProperty(document, "elementFromPoint");
   vi.unstubAllGlobals();
+});
+
+it("화면이 숨겨지면 진행 중인 끌기를 취소하고 다시 돌아온 뒤 놓아도 배치를 바꾸지 않는다", () => {
+  const { tab } = mountTabBar();
+  const applyLayoutDrop = vi.fn(() => true);
+  const focusPaneTerminal = vi.fn();
+  const controller = { applyLayoutDrop, toast: vi.fn(), focusPaneTerminal } satisfies LayoutDragController;
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  try {
+    startLayoutDrag({
+      button: 0, isPrimary: true, target: tab, currentTarget: tab, nativeEvent: pointer("pointerdown", 150, 20),
+    } as unknown as ReactPointerEvent<HTMLElement>, { kind: "tab", tabId: "t1" }, controller);
+    window.dispatchEvent(pointer("pointermove", 300, 20));
+    flushFrame();
+    expect(document.body.classList.contains("layout-dragging")).toBe(true);
+    expect(useLayoutDragStore.getState().view).not.toBeNull();
+
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(document.body.classList.contains("layout-dragging")).toBe(false);
+    expect(useLayoutDragStore.getState().view).toBeNull();
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(pointer("pointerup", 455, 20));
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+    tab.dispatchEvent(click);
+    flushFrame();
+    expect(applyLayoutDrop).not.toHaveBeenCalled();
+    expect(click.defaultPrevented).toBe(true);
+    expect(focusPaneTerminal).not.toHaveBeenCalled();
+  } finally {
+    hidden.mockRestore();
+  }
 });
 
 it("넘친 탭 바를 오른쪽으로 끌면 + 단추에 가린 끝 근처와 그 너머에서도 저절로 스크롤한다", () => {

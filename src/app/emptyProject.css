@@ -1,0 +1,17 @@
+/* 빈 탭 화면(Workbench EmptyProject)의 단추 키보드 초점.
+   빈 탭은 열리면서 "새 터미널" 단추에 초점을 준다(focusTerminal.ts) — Enter로 바로 셸을 연다. 엔진 기본 링은 단추 채움색
+   위에 얇게 그려져 초점 전후 대비가 3:1에 못 미쳤다(WebKit 밝은 테마 2.0:1·어두운 테마 2.65:1, Chrome 어두운 테마 2.9:1).
+   설정·종료·정보 대화상자처럼 강조색 2px를 단추에서 띄워 그린다 — 링 양옆이 화면(또는 카드) 배경이라 3:1을 넘는다.
+   체크 상자는 앱 공통 규칙(workbench.css)을 따른다. */
+.empty-project button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+/* 내용이 창보다 길면(낮은 창, 감지된 CLI가 많을 때) 화면이 내용만큼 늘어나 위에서부터 놓인다. 높이를 창에 묶은 채
+   가운데 정렬하면 넘친 위쪽(제목·설명 첫 줄)이 스크롤로도 닿지 않는 곳으로 밀려났다. 짧으면 전처럼 가운데다.
+   workbench.css의 `.empty-project`를 불러오는 순서와 상관없이 이기도록 div를 붙인다. */
+div.empty-project {
+  height: auto;
+  min-height: 100%;
+}

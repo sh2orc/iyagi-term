@@ -5,6 +5,12 @@
   background: var(--bg);
 }
 
+/* 라이트 설정 화면은 바탕이 --bg(#e9e7e1)라 공용 --warn(#8f6008)의 경고 글(스크롤백·글꼴 안내, 관리 실행 경로 안내)이
+   대비 4.42로 AA(4.5)에 못 미친다 — 이 화면에서만 같은 색조로 한 단계 진하게(4.95). */
+:root[data-theme="light"] .settings-page {
+  --warn: #855907;
+}
+
 .settings-header {
   display: flex;
   align-items: center;

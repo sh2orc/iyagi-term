@@ -21,6 +21,8 @@ import { useEffect, useRef, type RefObject } from "react";
 import type { SessionController } from "../features/terminal/sessionController";
 import { findLeaf } from "../features/terminal/splitTree";
 import { useWorkbenchStore } from "../store/workbenchStore";
+// 빈 탭에서 주는 초점이 보이도록 그 화면 단추의 초점 링(workbench.css에는 없다).
+import "./emptyProject.css";
 
 export function refocusActiveTerminal(
   controller: Pick<SessionController, "focusPaneTerminal">,

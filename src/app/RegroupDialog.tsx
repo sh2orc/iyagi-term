@@ -52,8 +52,8 @@ export function RegroupDialog({ plan }: { plan: RegroupPlan }): JSX.Element {
         if (event.key === "Escape") closeModal();
       }}
     >
-      <h2>{t("regroup.title")}</h2>
-      <p className="muted">{t("regroup.description")}</p>
+      <h2 id="regroup-title">{t("regroup.title")}</h2>
+      <p id="regroup-description" className="muted">{t("regroup.description")}</p>
       {!plan.changed ? (
         // 방어적 경로 — 보통은 컨트롤러가 이 대화상자를 열지 않고 토스트만 띄운다.
         <>

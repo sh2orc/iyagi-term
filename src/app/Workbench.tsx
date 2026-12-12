@@ -32,7 +32,7 @@ import { usePreferences } from "../store/preferences";
 import { currentPlatform, detectPlatform, mapShortcut, shortcutHint, tabIndexForKey, type Platform, type ShortcutContext } from "../features/terminal/shortcuts";
 import { isNativePasteKey, terminalLeafIdOf } from "../features/terminal/nativePaste";
 import { attachTabSwipe } from "../features/terminal/tabSwipeDom";
-import { tabSwitchDirection } from "../features/terminal/tabSwitchEffect";
+import { tabSwitchDirectionForOrder } from "../features/terminal/tabSwitchEffect";
 import { imageFileOf, pastedText } from "../features/terminal/clipboardImage";
 import { leafIdAtPoint, markDropTarget, toCssPoint } from "../features/terminal/dropPaste";
 import { tauriPasteImagePort } from "../features/terminal/pasteImage";
@@ -71,7 +71,7 @@ import { discoverAgentPrograms, discoverResumeProgram, type DetectedAgentProgram
 import type { CliKind } from "../features/profiles/types";
 import { terminalDisplayTitle } from "../features/terminal/shellEnvironment";
 import { agentTitleLabel, resolveAgentActivity } from "../features/terminal/agentNames";
-import { useTerminalActivity } from "../features/terminal/activity";
+import { activitySessionKey, useTerminalActivity } from "../features/terminal/activity";
 import { NotificationBell } from "../features/notifications/NotificationBell";
 import { autonomyArgv, autonomyEnabled } from "../features/workloads/autonomy";
 import { CLAUDE_PROVIDER_DAEMON_OUTDATED_KEY, claudeProviderFor } from "../features/workloads/claudeProvider";
@@ -85,6 +85,7 @@ import { startAutoContinueSync } from "../features/terminal/autoContinueSync";
 import { setMissionClient } from "../features/missions/clientAccess";
 import { openMissionList, useMissionEntryState } from "../features/missions/entryPoints";
 import { focusedRepositoryHint, openMissionCreate } from "../features/missions/entry";
+import { SettingsButton } from "./SettingsButton";
 import "./workbench.css";
 
 const SettingsPage = lazy(() => import("./SettingsPage").then((m) => ({ default: m.SettingsPage })));
@@ -121,10 +122,10 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   // 트랙패드 제스처를 붙일 워크벤치 루트(설정·배치 편집 화면에서는 떼어 둔다).
   const workbenchRef = useRef<HTMLDivElement>(null);
   // 탭 전환 효과(features/terminal/tabSwitchEffect.ts): 들어오는 탭이 진행
-  // 방향에서 살짝 밀려 들어온다. 애니메이션은 .split-scroll에 걸고, 직전 탭
-  // 인덱스로 방향을 정한다.
+  // 방향에서 살짝 밀려 들어온다. 애니메이션은 .split-scroll에 걸고, 직전
+  // 탭 순서로 방향을 정한다.
   const splitScrollRef = useRef<HTMLDivElement>(null);
-  const prevTabIndexRef = useRef<number | null>(null);
+  const prevTabOrderRef = useRef<{ activeId: string; ids: string[] } | null>(null);
   // 상단 탭 막대(nav.tab-bar). 활성 탭이 가려져 있으면 최소한으로 말아서
   // 화면 안에 들어오게 한다(아래 useEffect).
   const tabBarRef = useRef<HTMLElement | null>(null);
@@ -395,7 +396,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         pane?.agent && pane.phase === "live"
           ? resolveAgentActivity(
               pane.agent,
-              typeof pane.sessionId === "string" && useTerminalActivity.getState().sessions.has(pane.sessionId),
+              typeof pane.sessionId === "string" && useTerminalActivity.getState().sessions.has(activitySessionKey(pane.hostId, pane.sessionId)),
             )
           : null;
       const prefix = activity === "working" ? "● " : activity === "waiting" ? "◌ " : "";
@@ -568,6 +569,25 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   const renameTab = useWorkbenchStore((s) => s.renameTab);
   const toast = useWorkbenchStore((s) => s.toast);
   const setToast = useWorkbenchStore((s) => s.setToast);
+  useEffect(() => {
+    if (!toast) return;
+    let modalAtKeydown = false;
+    const capture = (): void => {
+      modalAtKeydown = useWorkbenchStore.getState().modal !== null;
+    };
+    const dismiss = (event: KeyboardEvent): void => {
+      if (event.key !== "Escape" || event.defaultPrevented || imeRef.current || event.isComposing || event.keyCode === 229 ||
+          event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || modalAtKeydown) return;
+      const state = useWorkbenchStore.getState();
+      if (state.toast === toast && state.renamingTabId === null) state.setToast(null);
+    };
+    window.addEventListener("keydown", capture, true);
+    window.addEventListener("keydown", dismiss);
+    return () => {
+      window.removeEventListener("keydown", capture, true);
+      window.removeEventListener("keydown", dismiss);
+    };
+  }, [toast]);
   const workspaceSaveIssue = useSyncExternalStore(subscribeWorkspaceSaveIssue, getWorkspaceSaveIssue, () => null);
   const page = useWorkbenchStore((s) => s.page);
   const modal = useWorkbenchStore((s) => s.modal);
@@ -651,16 +671,16 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   // 요소에서 애니메이션을 재시작한다(none → 리플로 → 원복).
   useEffect(() => {
     const el = splitScrollRef.current;
-    const nextIndex = useWorkbenchStore.getState().tabs.findIndex((tab) => tab.id === activeTabId);
-    const dir = tabSwitchDirection(prevTabIndexRef.current, nextIndex);
-    if (nextIndex >= 0) prevTabIndexRef.current = nextIndex;
+    const ids = tabs.map((tab) => tab.id);
+    const dir = tabSwitchDirectionForOrder(prevTabOrderRef.current, activeTabId, ids);
+    prevTabOrderRef.current = activeTabId && ids.includes(activeTabId) ? { activeId: activeTabId, ids } : null;
     if (!el || pageOpen || dir === null) return;
     if (!usePreferences.getState().tabSwitchEffect) return;
     el.style.animation = "none";
     el.dataset.tabDir = dir;
     void el.offsetWidth; // 리플로로 애니메이션 재시작을 강제한다
     el.style.animation = "";
-  }, [activeTabId, pageOpen]);
+  }, [activeTabId, tabs, pageOpen]);
 
   // 탭 × · 탭 메뉴 · 메뉴 막대가 같은 닫기 규칙을 쓴다(mission 계열 탭은 로컬 숨김 — 05 §8).
   const closeTab = (tabId: string) => requestCloseTab(controller, tabId);
@@ -712,24 +732,15 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
             <ShellPicker
               platform={platform}
               hosts={props.hosts}
-              onNewTerminal={(shell, hostId) => {
+              onNewTerminal={(shell, hostId, reserved, architecture, cpuSlots, requireGpu, memoryBytes, diskBytes, transportGeneration) => {
                 // 이 단추가 초점을 가진 채(마우스·Enter) 새 pane을 만들었다 — 단추에 머물지 않고
                 // 그 pane이 바로 입력을 받게 한다(focusTerminal.ts).
-                if (controller.newTerminal(shell, hostId)) refocusActiveTerminal(controller, ".shell-picker");
+                const started = controller.newTerminal(shell, hostId, reserved, architecture, cpuSlots, requireGpu, memoryBytes, diskBytes, transportGeneration);
+                if (started) refocusActiveTerminal(controller, ".shell-picker");
+                return started;
               }}
             />
-            <button
-              type="button"
-              className="icon-button"
-              aria-label={i18n.t("settings.title")}
-              title={i18n.t("settings.title")}
-              onClick={() => openModal({ kind: "managed-run" })}
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="3" />
-                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-              </svg>
-            </button>
+            <SettingsButton />
           </div>
         </header>
         {props.hosts ? <HostStatusBar manager={props.hosts} /> : null}
@@ -768,8 +779,10 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
       {page === "automation" ? <Suspense fallback={loading}><AutomationPage client={props.client} handoffController={controller} /></Suspense> : null}
       {/* 토스트는 워크벤치 밖에 둔다 — 설정·배치 편집 화면이 떠 있어도(워크벤치 숨김) 막힌 이유·삭제 안내가 보여야 한다. */}
       {toast ? (
-        <div className="toast" role="status" onClick={() => setToast(null)}>
-          {toast}
+        <div className="toast" role="status">
+          <button type="button" className="toast-dismiss" aria-label={i18n.t("app.toast.dismiss")} onClick={() => setToast(null)}>
+            {toast}
+          </button>
         </div>
       ) : null}
       {/* 워크벤치가 숨겨진(설정 페이지) 동안에도 종료 확인 등 모달은 보여야 한다. */}
@@ -786,6 +799,8 @@ function EmptyProject(): JSX.Element {
   const pendingQuickstarts = useWorkbenchStore((s) => s.pendingQuickstarts);
   const { t } = useI18n();
   const [programs, setPrograms] = useState<Map<CliKind, DetectedAgentProgram> | null>(null);
+  const [discoveryFailed, setDiscoveryFailed] = useState(false);
+  const [discoveryAttempt, setDiscoveryAttempt] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -796,10 +811,10 @@ function EmptyProject(): JSX.Element {
     }
     void discoverAgentPrograms(probe).then(
       (found) => { if (active) setPrograms(found); },
-      () => { if (active) setPrograms(new Map()); },
+      () => { if (active) { setDiscoveryFailed(true); setPrograms(new Map()); } },
     );
     return () => { active = false; };
-  }, []);
+  }, [discoveryAttempt]);
 
   const quickstart = useMemo(() => {
     if (!programs) return null;
@@ -859,35 +874,44 @@ function EmptyProject(): JSX.Element {
         </button>
       </div>
       <EmptyMissionCard />
-      {quickstart ? (
-        <div className="empty-quickstart">
-          <h3>{t("app.empty.cliSection")}</h3>
-          <p className="muted">{t("app.empty.cliHint")}</p>
-          {quickstart.length === 0 ? (
-            <p className="muted">{t("app.empty.cliNone")}</p>
-          ) : (
-            <div className="empty-cli-list">
-              {quickstart.map((candidate) => (
-                <div className="empty-cli-entry" key={`${candidate.kind}:${candidate.program}`}>
-                  <button
-                    type="button"
-                    className="empty-cli-card"
-                    title={candidate.program}
-                    disabled={pendingQuickstarts.includes(candidate.kind)}
-                    onClick={() => void runQuickstart(candidate)}
-                  >
-                    <span className="empty-cli-name">{candidate.kind}</span>
-                    <span className="empty-cli-path">
-                      {pendingQuickstarts.includes(candidate.kind) ? t("app.empty.cliPending") : candidate.program}
-                    </span>
-                  </button>
-                  <AutonomyToggle kind={candidate.kind} />
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      ) : null}
+      <div className="empty-quickstart">
+        <h3>{t("app.empty.cliSection")}</h3>
+        <p className="muted">{t("app.empty.cliHint")}</p>
+        {!quickstart ? (
+          <p className="muted" role="status">{t("app.empty.cliDetecting")}</p>
+        ) : discoveryFailed ? (
+          <div>
+            <p className="muted" role="status">{t("app.empty.cliDetectionFailed")}</p>
+            <button type="button" onClick={() => {
+              setDiscoveryFailed(false);
+              setPrograms(null);
+              setDiscoveryAttempt((attempt) => attempt + 1);
+            }}>{t("app.empty.cliRetry")}</button>
+          </div>
+        ) : quickstart.length === 0 ? (
+          <p className="muted" role="status">{t("app.empty.cliNone")}</p>
+        ) : (
+          <div className="empty-cli-list">
+            {quickstart.map((candidate) => (
+              <div className="empty-cli-entry" key={`${candidate.kind}:${candidate.program}`}>
+                <button
+                  type="button"
+                  className="empty-cli-card"
+                  title={candidate.program}
+                  disabled={pendingQuickstarts.includes(candidate.kind)}
+                  onClick={() => void runQuickstart(candidate)}
+                >
+                  <span className="empty-cli-name">{candidate.kind}</span>
+                  <span className="empty-cli-path">
+                    {pendingQuickstarts.includes(candidate.kind) ? t("app.empty.cliPending") : candidate.program}
+                  </span>
+                </button>
+                <AutonomyToggle kind={candidate.kind} />
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -1059,7 +1083,7 @@ export function LanguageToggle(): JSX.Element {
     <button
       type="button"
       className="lang-toggle icon-button"
-      aria-label={t("app.lang.toggle")}
+      aria-label={t(next === "en" ? "app.lang.switchToEnglish" : "app.lang.switchToKorean")}
       // 지구본 아이콘에는 현재 언어가 안 보이므로 title에 전환 방향을 함께 적는다.
       title={`${t("app.lang.toggle")} (${language.toUpperCase()} → ${next.toUpperCase()})`}
       onClick={() => setLanguage(next)}

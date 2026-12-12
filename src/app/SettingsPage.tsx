@@ -245,7 +245,7 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
           {panel("resources", <ResourcePanel />)}
           {panel("trackpad", <TrackpadPanel />)}
           {panel("run", (
-            <ManagedRunDialog client={client} probe={probe} platform={platform} capabilities={capabilities}
+            <ManagedRunDialog client={client} hosts={hosts} probe={probe} platform={platform} capabilities={capabilities}
               onClose={returnToTerminal} onOpenProfiles={() => setGroup("profiles")} onOpenCompatibility={() => setGroup("compatibility")} />
           ))}
           {panel("profiles", (

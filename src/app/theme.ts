@@ -10,6 +10,8 @@
  */
 
 import { usePreferences, type ThemePreference } from "../store/preferences";
+// 팔레트를 고르는 테마 모듈이 OS의 "대비 증가"에 맞춘 테두리 색도 함께 싣는다.
+import "./increaseContrast.css";
 
 export type ResolvedTheme = "dark" | "light";
 

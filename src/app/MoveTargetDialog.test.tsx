@@ -91,6 +91,16 @@ describe("moveTargets — pane 이동", () => {
     expect(rows).toEqual([]);
   });
 
+  it("이름이 같은 탭이 여럿이면 탭 막대 순서대로 #번호를 붙여 구별한다", () => {
+    // 두 탭을 모두 "api"로 바꾸면 "api · 창 1개" 행이 똑같이 두 개 떠서 어느 쪽으로 옮길지 알 수 없었다.
+    const named = [tab("src", "출발", 2), tab("a", "api", 1), tab("b", "api", 1), tab("c", "web", 1)];
+    const rows = moveTargets({ tabs: named }, { kind: "move-pane", leafId: "src-leaf-0" });
+    expect(rows.filter((row) => row.kind === "tab").map((row) => row.title)).toEqual(["api #1", "api #2", "web"]);
+    // 출발 탭도 세므로 번호는 어느 탭에서 열든 같다.
+    const merge = moveTargets({ tabs: named }, { kind: "merge-tab", tabId: "a" });
+    expect(merge.map((row) => row.title)).toEqual(["출발", "api #2", "web"]);
+  });
+
   it("탭 이름은 내부 런처(env …)를 벗겨 낸 표시 이름이다", () => {
     const launcher = tab("tab-9", "/usr/bin/env -u NO_COLOR -u FORCE_COLOR -u CLICOLOR -u CLICOLOR_FORCE /bin/zsh -l", 1);
     const rows = moveTargets({ tabs: [tab("src", "출발", 2), launcher] }, { kind: "move-pane", leafId: "src-leaf-0" });

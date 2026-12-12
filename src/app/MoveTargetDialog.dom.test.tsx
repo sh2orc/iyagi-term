@@ -80,4 +80,40 @@ describe("이동·합치기 대상 선택", () => {
     expect(movePaneToTab).not.toHaveBeenCalled();
     expect(detachPaneToNewTab).not.toHaveBeenCalled();
   });
+
+  it("Home·End로 비활성 행을 건너뛰어 처음과 마지막 대상으로 이동하고 선택한다", () => {
+    const tabs = [tab("src"), tab("full-first", MAX_PANES_PER_TAB), tab("first"), tab("last"), tab("full-last", MAX_PANES_PER_TAB)];
+    render({ kind: "merge-tab", tabId: "src" }, tabs);
+    const list = host.querySelector<HTMLElement>('[role="listbox"]')!;
+    expect(document.activeElement).toBe(list);
+    expect(host.querySelector('[aria-selected="true"]')?.textContent).toContain("first");
+    press("End");
+    expect(host.querySelector('[aria-selected="true"]')?.id).toBe("move-target-option-2");
+    expect(list.getAttribute("aria-activedescendant")).toBe(host.querySelector('[aria-selected="true"]')?.id);
+    press("Home");
+    expect(host.querySelector('[aria-selected="true"]')?.id).toBe("move-target-option-1");
+    press("End");
+    press("Enter");
+    expect(mergeTabs).toHaveBeenCalledOnce();
+    expect(mergeTabs).toHaveBeenCalledWith("src", "last");
+  });
+
+  it("창 이동에서도 Home으로 새 탭을 선택할 수 있다", () => {
+    render({ kind: "move-pane", leafId: "src-0" }, [tab("src", 2), tab("other")]);
+    press("End");
+    expect(host.querySelector('[aria-selected="true"]')?.id).toBe("move-target-option-1");
+    press("Home");
+    expect(host.querySelector('[aria-selected="true"]')?.id).toBe("move-target-option-0");
+    press("Enter");
+    expect(detachPaneToNewTab).toHaveBeenCalledWith("src-0");
+  });
+
+  it("선택 가능한 대상이 없으면 Home·End·Enter로 작업을 실행하지 않는다", () => {
+    render({ kind: "merge-tab", tabId: "src" }, [tab("src"), tab("full", MAX_PANES_PER_TAB)]);
+    press("End");
+    press("Home");
+    press("Enter");
+    expect(host.querySelector('[aria-selected="true"]')).toBeNull();
+    expect(mergeTabs).not.toHaveBeenCalled();
+  });
 });

@@ -1,10 +1,14 @@
 import { act, Profiler } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
-import { ACTIVITY_IDLE_MS, clearTerminalActivity, markTerminalActivity, recordSessionOutput, setVisibleOutputSessions, useTerminalActivity } from "../features/terminal/activity";
+import { ACTIVITY_IDLE_MS, activitySessionKey, clearTerminalActivity, markTerminalActivity, recordSessionOutput, setVisibleOutputSessions, useTerminalActivity } from "../features/terminal/activity";
 import { makeLeaf } from "../features/terminal/splitTree";
 import { useWorkbenchStore, type PaneMeta, type TabState } from "../store/workbenchStore";
 import { LiveTabItem } from "./TabItem";
+import type { WorkloadSummary } from "../generated/WorkloadSummary";
+import { SessionController } from "../features/terminal/sessionController";
+import type { TerminalRegistry } from "../features/terminal/registry";
+import type { DaemonClient } from "../features/daemon/client";
 
 const initial = useWorkbenchStore.getState();
 const noop = () => {};
@@ -50,7 +54,7 @@ afterEach(() => {
 });
 
 it("24개 탭에서 출력 시작과 유휴 전환은 각각 해당 탭 하나만 다시 그린다", () => {
-  vi.useFakeTimers();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
   const panes = Array.from({ length: 24 }, (_, i) => pane(`tab-${i}`));
   const { host, updates } = mount(panes.map(tab), panes);
   const expected: string[] = [];
@@ -63,6 +67,99 @@ it("24개 탭에서 출력 시작과 유휴 전환은 각각 해당 탭 하나�
   }
   expect(updates).toHaveLength(12);
   expect(updates).toEqual(expected);
+});
+
+it("only marks the event host's tab active when workload IDs collide", () => {
+  const local = { ...pane("local"), workloadId: "same", hostId: "local" };
+  const remote = { ...pane("remote"), workloadId: "same", hostId: "remote" };
+  const registry = { setVisibilityListener: vi.fn(), themeBackground: () => "#000", setBackgroundOverride: vi.fn(), get: () => undefined, disposeAll: vi.fn() } as unknown as TerminalRegistry;
+  const controller = new SessionController({ client: {} as DaemonClient, registry, platform: "darwin" });
+  const internal = controller as unknown as { pipelines: Map<string, unknown>; handleEventForHost(event: unknown, hostId: string): void };
+  const metric = <T,>(value: T) => ({ value, quality: "measured" as const, source: "test", reason: null });
+  const workload = (hostId: string) => ({ workload_id: "same", session_id: `session-${hostId}`, hostId, mode: "shell", state: "RUNNING", title: hostId, usage: { cpu_cores: metric(0.5), resident_bytes: metric("1024") } }) as unknown as WorkloadSummary;
+  useWorkbenchStore.setState({ workloads: [], workloadById: new Map(), workloadBySession: new Map() });
+  useWorkbenchStore.getState().upsertWorkload(workload("local"));
+  useWorkbenchStore.getState().upsertWorkload(workload("remote"));
+  const { host } = mount([tab(local), tab(remote)], [local, remote]);
+  internal.pipelines.set(local.viewId, {});
+  internal.pipelines.set(remote.viewId, {});
+  try {
+    act(() => internal.handleEventForHost({ kind: "workload.changed", payload: workload("remote") }, "remote"));
+    expect(host.querySelector('[data-tab-id="remote"] .tab-running-dot')).not.toBeNull();
+    expect(host.querySelector('[data-tab-id="local"] .tab-running-dot')).toBeNull();
+    act(() => clearTerminalActivity(activitySessionKey(remote.hostId, remote.sessionId!)));
+    act(() => internal.handleEventForHost({ kind: "workload.changed", payload: workload("local") }, "local"));
+    expect(host.querySelector('[data-tab-id="local"] .tab-running-dot')).not.toBeNull();
+    expect(host.querySelector('[data-tab-id="remote"] .tab-running-dot')).toBeNull();
+  } finally {
+    internal.pipelines.clear();
+    controller.dispose();
+  }
+});
+
+it("keeps CPU activity separate when hosts share a session ID", () => {
+  const local = { ...pane("local"), sessionId: "shared", workloadId: "local-job", hostId: "local" };
+  const remote = { ...pane("remote"), sessionId: "shared", workloadId: "remote-job", hostId: "remote" };
+  const registry = { setVisibilityListener: vi.fn(), themeBackground: () => "#000", setBackgroundOverride: vi.fn(), get: () => undefined, disposeAll: vi.fn() } as unknown as TerminalRegistry;
+  const controller = new SessionController({ client: {} as DaemonClient, registry, platform: "darwin" });
+  const internal = controller as unknown as { pipelines: Map<string, unknown>; handleEventForHost(event: unknown, hostId: string): void };
+  const metric = <T,>(value: T) => ({ value, quality: "measured" as const, source: "test", reason: null });
+  const workload = { workload_id: "remote-job", session_id: "shared", mode: "shell", state: "RUNNING", usage: { cpu_cores: metric(0.5), resident_bytes: metric("1024") } };
+  const { host } = mount([tab(local), tab(remote)], [local, remote]);
+  internal.pipelines.set(local.viewId, {});
+  internal.pipelines.set(remote.viewId, {});
+  try {
+    act(() => internal.handleEventForHost({ kind: "workload.changed", payload: workload }, "remote"));
+    expect(host.querySelector('[data-tab-id="remote"] .tab-running-dot')).not.toBeNull();
+    expect(host.querySelector('[data-tab-id="local"] .tab-running-dot')).toBeNull();
+    act(() => internal.handleEventForHost({ kind: "workload.changed", payload: { ...workload, workload_id: "local-job" } }, "local"));
+    expect(host.querySelector('[data-tab-id="local"] .tab-running-dot')).not.toBeNull();
+    act(() => clearTerminalActivity(activitySessionKey("remote", "shared")));
+    expect(host.querySelector('[data-tab-id="remote"] .tab-running-dot')).toBeNull();
+    expect(host.querySelector('[data-tab-id="local"] .tab-running-dot')).not.toBeNull();
+  } finally {
+    internal.pipelines.clear();
+    controller.dispose();
+    act(() => clearTerminalActivity(activitySessionKey("remote", "shared")));
+  }
+});
+
+it("shows unread output only on the host that produced it", () => {
+  const local = { ...pane("local"), sessionId: "shared", hostId: "local" };
+  const remote = { ...pane("remote"), sessionId: "shared", hostId: "remote" };
+  const { host } = mount([tab(local), tab(remote)], [local, remote]);
+  act(() => recordSessionOutput("shared", "remote"));
+  expect(host.querySelector('[data-tab-id="remote"] .tab-unread-output')).not.toBeNull();
+  expect(host.querySelector('[data-tab-id="local"] .tab-unread-output')).toBeNull();
+});
+
+it("does not confuse a local session containing a colon with remote output", () => {
+  const local = { ...pane("local"), sessionId: "remote:shared", hostId: "local" };
+  const remote = { ...pane("remote"), sessionId: "shared", hostId: "remote" };
+  const { host } = mount([tab(local), tab(remote)], [local, remote]);
+  act(() => recordSessionOutput("shared", "remote"));
+  expect(host.querySelector('[data-tab-id="remote"] .tab-unread-output')).not.toBeNull();
+  expect(host.querySelector('[data-tab-id="local"] .tab-unread-output')).toBeNull();
+});
+
+it("keeps queued, running and guard indicators scoped to the pane's host", () => {
+  const local = { ...pane("local"), workloadId: "same", hostId: "local" };
+  const remote = { ...pane("remote"), workloadId: "same", hostId: "remote" };
+  const suspended = { kind: "SUSPENDED", since_ms: "1", reason: "memory_limit", manual: false, partial: false };
+  const workload = (hostId: string, state: string, guard: object) => ({ workload_id: "same", hostId, mode: "shell", state, guard }) as unknown as WorkloadSummary;
+  useWorkbenchStore.setState({ workloads: [], workloadById: new Map(), workloadBySession: new Map() });
+  useWorkbenchStore.getState().upsertWorkload(workload("local", "QUEUED", suspended));
+  useWorkbenchStore.getState().upsertWorkload(workload("remote", "RUNNING", { kind: "NONE" }));
+  const { host } = mount([tab(local), tab(remote)], [local, remote]);
+  act(() => markTerminalActivity(activitySessionKey(remote.hostId, remote.sessionId!)));
+  const remoteTab = host.querySelector('[data-tab-id="remote"]')!;
+  expect(remoteTab.querySelector(".tab-running-dot")).not.toBeNull();
+  expect(remoteTab.querySelector(".tab-badge-queued")).toBeNull();
+  expect(remoteTab.querySelector(".tab-badge-relief")).toBeNull();
+  act(() => useWorkbenchStore.getState().upsertWorkload(workload("remote", "QUEUED", suspended)));
+  expect(remoteTab.querySelector(".tab-running-dot")).toBeNull();
+  expect(remoteTab.querySelector(".tab-badge-queued")).not.toBeNull();
+  expect(remoteTab.querySelector(".tab-badge-relief-suspended")).not.toBeNull();
 });
 
 it("분할 탭은 세션 교체 직후에도 각 에이전트의 출력 활동을 따라간다", () => {
@@ -105,9 +202,28 @@ it("자원·활동 요약의 중복 읽기를 기존 17회에서 7회 이하로 
   expect(reads).toBeLessThanOrEqual(7);
 });
 
+it("여러 에이전트 탭에서 다른 창의 자원 갱신은 관련 탭만 다시 그린다", () => {
+  const panes = Array.from({ length: 24 }, (_, i) => ({
+    ...pane(`agent-${i}`), agent: { agent: "codex", pid: i + 1, detected_at_ms: 1 },
+  }));
+  const { host, updates } = mount(panes.map(tab), panes);
+
+  act(() => useWorkbenchStore.getState().paneUsage("agent-0", { cpuCores: 1, residentBytes: 2 }));
+  expect(updates).toEqual(["agent-0"]);
+  updates.length = 0;
+  act(() => useWorkbenchStore.getState().paneUsage("agent-0", { cpuCores: 1, residentBytes: 2 }));
+  expect(updates).toEqual([]);
+
+  act(() => useWorkbenchStore.getState().paneAgent("agent-1", {
+    ...panes[1].agent, session_status: "waiting",
+  }));
+  expect(updates).toEqual(["agent-1"]);
+  expect(host.querySelector('[data-tab-id="agent-1"] .tab-agent-marker.waiting')).not.toBeNull();
+});
+
 
 it("다른 탭의 새 출력은 활동 점이 꺼져도 남고, 그 탭을 열면 확인한 것으로 지운다", () => {
-  vi.useFakeTimers();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
   const a = pane("a"), b = pane("b");
   const { host } = mount([tab(a), tab(b)], [a, b]);
   const unread = (id: string) => host.querySelector(`[data-tab-id="${id}"] .tab-unread-output`);

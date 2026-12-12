@@ -1,0 +1,65 @@
+import { expect, test, type Page } from "@playwright/test";
+import { prepare } from "../mission-ui/helpers";
+
+/**
+ * 정보(About) 대화상자를 앱의 가장 작은 창(640×400, tauri.conf.json의 minWidth·minHeight)에서 열면, 자동 초점을 받은
+ * 확인 단추가 보이도록 내용이 끝까지 내려가 앱 이름과 버전이 위로 가려졌다(WebKit에서 scrollTop 209/209).
+ * 아래 줄(확인 단추)을 대화상자 아래 끝에 붙여 두어, 열면 맨 위가 보이고 단추도 늘 보인다. 내용은 여전히
+ * 키보드(End·Home)로 넘길 수 있다. 넉넉한 창에서는 예전처럼 넘칠 것이 없다.
+ */
+
+type View = { scrollTop: number; scrollMax: number; title: boolean; version: boolean; ok: boolean; focused: boolean };
+
+/** 대화상자의 스크롤 위치와, 이름·버전·확인 단추가 대화상자 보이는 영역 안에 다 들어 있는지. */
+function view(page: Page): Promise<View> {
+  return page.evaluate(`(() => {
+    const modal = document.querySelector(".modal.about-modal");
+    const box = modal.getBoundingClientRect();
+    const seen = (selector) => {
+      const r = document.querySelector(selector).getBoundingClientRect();
+      return r.top >= box.top - 0.5 && r.bottom <= box.bottom + 0.5;
+    };
+    const ok = document.querySelector(".about-footer button");
+    return {
+      scrollTop: Math.round(modal.scrollTop),
+      scrollMax: modal.scrollHeight - modal.clientHeight,
+      title: seen("#about-title"),
+      version: seen(".about-version"),
+      ok: seen(".about-footer button"),
+      focused: document.activeElement === ok,
+    };
+  })()`);
+}
+
+async function openAbout(page: Page, width: number, height: number): Promise<void> {
+  await page.setViewportSize({ width, height });
+  await prepare(page);
+  await page.evaluate(`import("/src/store/workbenchStore.ts").then((m) =>
+    m.useWorkbenchStore.getState().openModal({ kind: "about", version: "0.1.28" }))`);
+  await expect(page.locator(".about-dialog")).toBeVisible();
+}
+
+test("가장 작은 창: 열면 이름·버전과 확인 단추가 함께 보이고, 키보드로 내용을 넘겨도 단추는 남는다", async ({ page }) => {
+  await openAbout(page, 640, 400);
+  const opened = await view(page);
+  // 이 크기에서는 내용이 넘친다 — 이 시험의 전제.
+  expect(opened.scrollMax).toBeGreaterThan(0);
+  expect(opened).toMatchObject({ scrollTop: 0, title: true, version: true, ok: true, focused: true });
+
+  await page.keyboard.press("End");
+  await expect.poll(async () => (await view(page)).scrollTop).toBe(opened.scrollMax);
+  expect(await view(page)).toMatchObject({ ok: true, focused: true });
+
+  await page.keyboard.press("Home");
+  await expect.poll(async () => (await view(page)).scrollTop).toBe(0);
+  expect(await view(page)).toMatchObject({ title: true, version: true, ok: true });
+
+  // 초점은 그대로 확인 단추에 있어 Enter로 닫힌다.
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".about-dialog")).toHaveCount(0);
+});
+
+test("기본 창(1280×800): 넘칠 것이 없고 모두 보인다", async ({ page }) => {
+  await openAbout(page, 1280, 800);
+  expect(await view(page)).toMatchObject({ scrollTop: 0, scrollMax: 0, title: true, version: true, ok: true, focused: true });
+});

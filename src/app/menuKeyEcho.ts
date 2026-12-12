@@ -26,8 +26,8 @@ import type { KeyBinding } from "../features/terminal/shortcuts";
  */
 export const KEY_ECHO_WINDOW_MS = 1000;
 
-/** 기록 상한(길게 누름 반복을 담기에 충분하다). */
-const MAX_RECORDS = 32;
+/** 1초 창 동안 빠른 키 반복과 지연된 메뉴 이벤트를 담되 메모리는 제한한다. */
+const MAX_RECORDS = 256;
 
 export interface EchoKeyEvent {
   code: string;

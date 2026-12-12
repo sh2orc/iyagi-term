@@ -1,0 +1,75 @@
+import { expect, test, type Page } from "@playwright/test";
+import { prepare } from "../mission-ui/helpers";
+
+/**
+ * 빈 탭 화면(Workbench EmptyProject)은 내용을 세로 가운데에 놓는다. 화면 높이를 창에 묶은 채 가운데 정렬해서, 창이 낮아
+ * 내용이 더 길면 넘친 만큼이 위아래로 똑같이 밀려났다. 위로 밀린 제목("빈 프로젝트")과 설명 첫 줄은 스크롤로도 닿지 않았다
+ * (가장 작은 창 640×400에서 제목 66px, 영어 80px. 감지된 CLI가 많을수록 더 큰 창에서도 생긴다).
+ * 이제 내용이 길면 화면이 내용만큼 늘어나 위에서부터 놓이고, 짧으면 전처럼 가운데에 놓인다(emptyProject.css).
+ */
+
+type Fit = { titleCut: number; endCut: number; topGap: number; bottomGap: number };
+
+/**
+ * 스크롤을 맨 위로 올렸을 때 제목이 위로 잘린 높이, 맨 아래로 내렸을 때 마지막 묶음이 아래로 잘린 높이(둘 다 0 이하여야
+ * 다 보인다), 그리고 스크롤하지 않은 화면에서 내용(바깥 여백 포함) 위·아래에 남은 높이.
+ */
+function fit(page: Page): Promise<Fit> {
+  return page.evaluate(() => {
+    const empty = document.querySelector(".empty-project") as HTMLElement;
+    const scroller = empty.closest(".split-scroll") as HTMLElement;
+    const title = empty.querySelector("h2") as HTMLElement;
+    const last = empty.lastElementChild as HTMLElement;
+    scroller.scrollTop = 0;
+    const view = scroller.getBoundingClientRect();
+    const titleTop = title.getBoundingClientRect().top;
+    const contentTop = titleTop - parseFloat(getComputedStyle(title).marginTop);
+    const contentBottom = last.getBoundingClientRect().bottom + parseFloat(getComputedStyle(last).marginBottom);
+    scroller.scrollTop = scroller.scrollHeight;
+    const endCut = last.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom;
+    scroller.scrollTop = 0;
+    return {
+      titleCut: Math.round(view.top - titleTop),
+      endCut: Math.round(endCut),
+      topGap: Math.round(contentTop - view.top),
+      bottomGap: Math.round(view.bottom - contentBottom),
+    };
+  });
+}
+
+/** Cmd+T(macOS 밖은 Ctrl+Shift+T)로 빈 탭을 열고, 감지된 CLI 목록과 탭 전환 애니메이션이 끝나기를 기다린다. */
+async function openEmptyTab(page: Page): Promise<void> {
+  await prepare(page);
+  const darwin: boolean = await page.evaluate(async () => (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");
+  await page.locator(".xterm-helper-textarea").first().focus();
+  await page.keyboard.press(darwin ? "Meta+t" : "Control+Shift+t");
+  await expect(page.locator(".empty-project h2")).toBeVisible();
+  await expect(page.locator(".empty-cli-card").first()).toBeVisible();
+  // 끝이 없는(무한 반복) 애니메이션은 기다리지 않는다.
+  await page.locator(".split-scroll").evaluate((el) =>
+    Promise.all(el.getAnimations({ subtree: true }).filter((a) => a.effect?.getComputedTiming().endTime !== Infinity).map((a) => a.finished)).then(() => undefined),
+  );
+}
+
+test("가장 작은 창(640×400)에서도 빈 탭의 제목부터 끝까지 스크롤해 볼 수 있다", async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 400 });
+  await openEmptyTab(page);
+  for (const language of ["ko", "en"] as const) {
+    await page.evaluate((value) => import("/src/i18n/index.ts").then((m) => m.useI18nStore.getState().setLanguage(value)), language);
+    await expect(page.locator(".empty-project h2")).toHaveText(language === "ko" ? "빈 프로젝트" : /\w/);
+    for (const [width, height] of [[640, 400], [800, 500]] as const) {
+      await page.setViewportSize({ width, height });
+      const { titleCut, endCut } = await fit(page);
+      expect.soft(titleCut, `${language} ${width}×${height}: 맨 위로 올리면 제목이 다 보인다`).toBeLessThanOrEqual(0);
+      expect.soft(endCut, `${language} ${width}×${height}: 맨 아래로 내리면 마지막 묶음이 다 보인다`).toBeLessThanOrEqual(0);
+    }
+  }
+});
+
+test("내용이 창보다 짧으면 빈 탭은 전처럼 세로 가운데에 놓인다", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openEmptyTab(page);
+  const { topGap, bottomGap } = await fit(page);
+  expect(topGap).toBeGreaterThan(40);
+  expect(Math.abs(topGap - bottomGap)).toBeLessThanOrEqual(1);
+});

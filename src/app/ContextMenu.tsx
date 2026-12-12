@@ -150,6 +150,12 @@ export function ContextMenuList(props: ContextMenuListProps): JSX.Element {
   };
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    // App shortcuts also use arrow and navigation keys, so check modifiers before
+    // treating those keys as menu navigation.
+    if ((event.ctrlKey || event.metaKey) && !MODIFIER_KEYS.has(event.key)) {
+      onClose("outside");
+      return;
+    }
     const navigate = (id: string | null) => {
       onActiveChange?.(id);
       if (id !== null && event.currentTarget.scrollHeight > event.currentTarget.clientHeight) {
@@ -190,9 +196,6 @@ export function ContextMenuList(props: ContextMenuListProps): JSX.Element {
           if (id) navigate(id);
         } else {
           handled = false;
-          // 앱 단축키(Cmd+D·Cmd+C 등)는 그대로 흘려보내되 메뉴는 닫는다 — 메뉴 뒤에서
-          // 분할·붙여넣기가 일어나면 메뉴가 보여 주던 상태는 이미 낡았다.
-          if ((event.ctrlKey || event.metaKey) && !MODIFIER_KEYS.has(event.key)) onClose("outside");
         }
     }
     if (handled) {

@@ -106,6 +106,20 @@ describe("startDockBadgeSync", () => {
     expect(setBadge).not.toHaveBeenCalled();
   });
 
+  it("일하는 AI pane들의 제목 프레임이 300 ms보다 자주 와도 배지를 그린다 — 예전에는 바뀔 때마다 다시 미뤄 영영 그리지 않았다", async () => {
+    useNotificationStore.getState().push(request("busy", "s1", { awaitingVisit: true }));
+    // 스피너 프레임 하나하나가 pane 메타를 바꾼다(제목) — 다섯 pane이면 약 200 ms마다.
+    for (let frame = 0; frame < 10; frame++) {
+      await act(async () => {
+        vi.advanceTimersByTime(200);
+        useWorkbenchStore.setState((state) => ({ panes: { ...state.panes } }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    }
+    expect(setBadge.mock.calls).toEqual([[1]]);
+  });
+
   it("배지를 그리지 못해도(미지원 플랫폼) 앱은 그대로이고, 멈추면 배지를 지운다", async () => {
     setBadge.mockRejectedValue(new Error("unsupported"));
     useNotificationStore.getState().push(request("r1", "s1", { awaitingVisit: true }));

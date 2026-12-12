@@ -1,6 +1,8 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { App } from "./app/App";
+// shortcut: QuitDialog가 있는 Modals.tsx 대신 여기서 불러온다 — Modals.tsx를 다음에 고칠 때 그 옆으로 옮긴다.
+import "./app/quitDialog.css";
 
 // 내장 한글 코딩 폰트(Nanum Gothic Coding, OFL)를 xterm이 셀 메트릭을
 // 재기 전에 준비시킨다 — 이 폰트의 "한글 = 라틴×2" 계약이 커서 정렬의

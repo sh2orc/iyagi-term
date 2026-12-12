@@ -9,14 +9,17 @@
 import type { MissionState } from "../generated/MissionState";
 import { t } from "../i18n";
 import { useMissionStore } from "../features/missions/store";
-import { isFinishedMissionState } from "../features/missions/missionStatus";
 import type { SessionController } from "../features/terminal/sessionController";
 import { listLeaves } from "../features/terminal/splitTree";
 import { flashToast, useWorkbenchStore } from "../store/workbenchStore";
 
-/** mission 탭을 닫을 때의 안내 문구 키 — 끝난 작업에는 "계속 실행됩니다"라고 하지 않는다. */
+/**
+ * mission 탭을 닫을 때의 안내 문구 키 — "계속 실행됩니다"는 실행 중인 작업에만 쓴다. 끝났거나 초안·일시정지·
+ * 멈추는 중인 작업에 그렇게 말하면 방금 멈춘 작업이 다시 도는 것처럼 읽힌다.
+ * 요약을 아직 모르면(null) 실행 중으로 안내한다 — 닫는다고 취소되지 않는다는 사실이 더 중요하다.
+ */
 export function missionTabClosedNoticeKey(state: MissionState | null): string {
-  return state !== null && isFinishedMissionState(state) ? "missions.tabClosed.finished" : "missions.tabClosed.running";
+  return state === null || state === "running" ? "missions.tabClosed.running" : "missions.tabClosed.finished";
 }
 
 export function requestCloseTab(controller: Pick<SessionController, "requestClosePanes">, tabId: string): void {

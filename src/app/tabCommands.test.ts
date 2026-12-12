@@ -60,6 +60,16 @@ describe("requestCloseTab", () => {
     expect(useWorkbenchStore.getState().toast).toBe("더 중요한 안내");
   });
 
+  it("일시정지했거나 멈추는 중이거나 아직 시작 전인 작업에도 '계속 실행됩니다'라고 하지 않는다", () => {
+    for (const state of ["paused", "pausing", "stopping", "draft"] as const) {
+      expect(missionTabClosedNoticeKey(state)).toBe("missions.tabClosed.finished");
+    }
+    // 일시정지한 작업 탭을 닫으면 멈춤이 풀린 것처럼 "계속 실행됩니다"가 떴다.
+    useMissionStore.setState({ missions: { "m-1": { id: "m-1", state: "paused" } as Mission } });
+    requestCloseTab({ requestClosePanes: vi.fn() }, "tab-m");
+    expect(useWorkbenchStore.getState().toast).toBe(t("missions.tabClosed.finished"));
+  });
+
   it("terminal 탭은 pane 닫기 확인으로 보내고 안내 토스트를 띄우지 않는다", () => {
     const controller = { requestClosePanes: vi.fn() };
     requestCloseTab(controller, "tab-t");

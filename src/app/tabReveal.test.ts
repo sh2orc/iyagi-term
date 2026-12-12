@@ -31,4 +31,17 @@ describe("tabReveal", () => {
     // 창 [0,300], 탭 [0,400] → 400-300+6 = 106
     expect(revealTabScroll(bar(0), tab(0, 400))).toBe(106);
   });
+
+  it("넓은 활성 탭을 맞춘 뒤 다시 계산해도 좌우로 흔들리지 않는다", () => {
+    const wide = tab(0, 400);
+    const target = revealTabScroll(bar(0), wide)!;
+    expect(revealTabScroll(bar(target), wide)).toBeNull();
+    // 긴 탭의 가운데를 보고 있어도 양 끝을 보이려고 위치를 바꾸지 않는다.
+    expect(revealTabScroll(bar(50), wide)).toBeNull();
+  });
+
+  it("막대의 표시 영역이 없으면 스크롤하지 않는다", () => {
+    expect(revealTabScroll(bar(0, 0), tab(100))).toBeNull();
+    expect(revealTabScroll(bar(0, -10), tab(100))).toBeNull();
+  });
 });

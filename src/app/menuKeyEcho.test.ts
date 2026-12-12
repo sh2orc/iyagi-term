@@ -117,6 +117,18 @@ describe("menu key echo filter", () => {
     expect(results).toEqual([true, true, true, false]);
   });
 
+  it("absorbs delayed echoes of a fast held shortcut without executing extra menu actions", () => {
+    let now = 0;
+    const filter = createKeyEchoFilter(() => now);
+    for (let i = 0; i < 80; i += 1) {
+      filter.record(keydown());
+      now += 10;
+    }
+    for (let i = 0; i < 80; i += 1) expect(filter.consumeEcho(cmdD)).toBe(true);
+    // With no keydown left, an actual menu selection is still allowed.
+    expect(filter.consumeEcho(cmdD)).toBe(false);
+  });
+
   it("does not record plain typing", () => {
     const filter = createKeyEchoFilter(() => 0);
     filter.record(keydown({ metaKey: false }));

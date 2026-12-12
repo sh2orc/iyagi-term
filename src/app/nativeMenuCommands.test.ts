@@ -183,6 +183,7 @@ describe("runNativeMenuCommand", () => {
       "paste-terminal",
       "select-all-terminal",
       "move-pane",
+      "find",
     ] as const) {
       run(command);
     }
@@ -196,6 +197,23 @@ describe("runNativeMenuCommand", () => {
     expect(controller.pasteFromClipboard).not.toHaveBeenCalled();
     expect(controller.selectAllInPane).not.toHaveBeenCalled();
     expect(useWorkbenchStore.getState().modal).toBeNull();
+  });
+
+  it("does not open search or change pages if the active tab no longer has a terminal", () => {
+    const { controller, run } = setup();
+    useWorkbenchStore.setState((state) => ({
+      page: "settings",
+      tabs: [...state.tabs, { kind: "mission", id: "m1", title: "mission", missionId: "mission-1" }],
+      activeTabId: "m1",
+    }));
+    run("find");
+    expect(controller.dispatchShortcut).not.toHaveBeenCalled();
+    expect(useWorkbenchStore.getState().page).toBe("settings");
+
+    useWorkbenchStore.setState({ activeTabId: "t1", focusedLeafId: "a" });
+    run("find");
+    expect(useWorkbenchStore.getState().page).toBe("terminal");
+    expect(controller.dispatchShortcut).toHaveBeenCalledWith("search");
   });
 
   it("returns to the terminal page first for commands whose result only shows there", () => {

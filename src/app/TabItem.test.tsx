@@ -255,7 +255,7 @@ describe("TabItem 자동 개입 표식(정지·양보)", () => {
     const yielded = { kind: "YIELDED" as const, sinceMs: 1, manual: false, partial: false };
     const state = (guardA: WorkloadSummary["guard"], reliefB: PaneMeta["relief"]) => ({
       panes: { a: paneOf("a", "wa"), b: paneOf("b", "wb", { relief: reliefB }) },
-      workloadById: new Map([["wa", workloadOf("wa", guardA)], ["wb", workloadOf("wb", { kind: "NONE" })]]),
+      workloads: [workloadOf("wa", guardA), workloadOf("wb", { kind: "NONE" })],
     });
     expect(tabAutoRelief(state({ kind: "NONE" }, { kind: "NONE" }), root)).toBeNull();
     expect(tabAutoRelief(state({ kind: "NONE" }, yielded), root)).toBe("yielded");

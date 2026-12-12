@@ -61,11 +61,13 @@ export function startDockBadgeSync(setBadge: BadgeSetter, isAway: () => boolean 
   const arrivedWhileAway = new Set<string>();
   let known = new Set(useNotificationStore.getState().items.map((item) => item.id));
   let shown = 0;
+  let badgeWrite: Promise<void> = Promise.resolve();
   const show = (count: number): void => {
     if (count === shown) return;
     shown = count;
-    // 권한이 없거나(배지 미지원 플랫폼) 창이 사라져도 앱 동작에는 영향이 없다.
-    void Promise.resolve()
+    // 비동기 OS 호출이 역순으로 끝나 이전 숫자가 지우기를 덮지 않게 한다.
+    // 권한이 없거나 창이 사라져도 다음 갱신은 계속 시도한다.
+    badgeWrite = badgeWrite
       .then(() => setBadge(count > 0 ? count : undefined))
       .catch(() => {});
   };
@@ -77,9 +79,15 @@ export function startDockBadgeSync(setBadge: BadgeSetter, isAway: () => boolean 
     show(waitingTerminalCount(useNotificationStore.getState().items, openSessions, arrivedWhileAway));
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const schedule = (): void => {
+  // 터미널 쪽 변화는 이미 잡힌 맞춤을 미루지 않는다 — 일하는 AI pane마다 제목 스피너가 약 1초에 한 번 바뀌어,
+  // 여럿이면 300 ms보다 자주 와 배지가 영영 그려지지 않았다. 알림 변화는 그대로 미룬다(깜빡임 방지).
+  const schedule = (restart = true): void => {
+    if (timer !== undefined && !restart) return;
     clearTimeout(timer);
-    timer = setTimeout(render, BADGE_SETTLE_MS);
+    timer = setTimeout(() => {
+      timer = undefined;
+      render();
+    }, BADGE_SETTLE_MS);
   };
   const stopItems = useNotificationStore.subscribe((state, previous) => {
     if (state.items !== previous.items) {
@@ -94,7 +102,7 @@ export function startDockBadgeSync(setBadge: BadgeSetter, isAway: () => boolean 
     schedule();
   });
   const stopPanes = useWorkbenchStore.subscribe((state, previous) => {
-    if (state.panes !== previous.panes) schedule();
+    if (state.panes !== previous.panes) schedule(false);
   });
   const back = (): void => {
     if (isAway() || arrivedWhileAway.size === 0) return;

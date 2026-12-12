@@ -15,6 +15,7 @@ vi.mock("../features/profiles/autoDiscovery", () => ({ autoConfigureDetectedProf
 vi.mock("./Workbench", () => ({
   Workbench: vi.fn(({ home }: { home?: string }) => <main>{home}</main>),
 }));
+vi.mock("../features/mobile/MobileApp", () => ({ MobileApp: () => <main data-testid="mobile-layout" /> }));
 
 it("retries a failed native home lookup and opens the workbench with the recovered path", async () => {
   let finishLookup!: (home: string) => void;
@@ -43,6 +44,29 @@ it("retries a failed native home lookup and opens the workbench with the recover
     expect(homeDir).toHaveBeenCalledTimes(2);
   } finally {
     act(() => root.unmount());
+    container.remove();
+  }
+});
+
+it("switches between mobile and desktop layouts at 600px", async () => {
+  const oldWidth = window.innerWidth;
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  vi.mocked(homeDir).mockResolvedValue("/home/test");
+  try {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 600 });
+    await act(async () => root.render(<App />));
+    expect(container.querySelector('[data-testid="mobile-layout"]')).not.toBeNull();
+    await act(async () => {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 601 });
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(container.querySelector('[data-testid="mobile-layout"]')).toBeNull();
+    expect(container.querySelector("main")?.textContent).toBe("/home/test");
+  } finally {
+    act(() => root.unmount());
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: oldWidth });
     container.remove();
   }
 });

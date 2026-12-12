@@ -1,0 +1,36 @@
+/* macOS 손쉬운 사용 → 디스플레이 → "대비 증가"를 켜면 WebKit은 `prefers-contrast: more`를 낸다.
+   기본 테두리 색(--border)은 바깥 배경과 1.2~1.5:1이라 입력 칸·선택 상자·단추의 경계가 거의 보이지 않는다(WCAG 1.4.11은 3:1).
+   그 설정에서는 컨트롤에서만 --border를 흐린 글자색(--fg-muted, 두 테마 모두 배경과 4.5:1 이상)으로 바꾼다.
+   팔레트(:root)째 올리지 않는 까닭: 고정색을 쓰는 포커스된 pane 테두리 등이 둘레보다 흐려져 포커스가 뒤집혀 보인다. */
+@media (prefers-contrast: more) {
+  button,
+  input,
+  select,
+  textarea,
+  [role="tab"],
+  .automation-segmented label {
+    --border: var(--fg-muted);
+  }
+
+  /* 밝아진 테두리는 강조색·위험 색 테두리와 명도가 거의 같다(1.1~1.2:1). 상태를 테두리 색으로만 보이던 컨트롤은 굵기로도
+     구별한다: 눌린 단추(목록 필터 등)와 자동 입력 화면의 오류 칸은 같은 색을 한 겹 더 두르고, 그 화면에서 초점인 칸은
+     automation.css가 지운 초점 링을 되살린다(WebKit은 선택 상자의 그림자를 그리지 않아 외곽선이어야 한다). */
+  button[aria-pressed="true"] {
+    box-shadow: 0 0 0 1px var(--accent);
+  }
+  .automation-page :is(input, textarea)[aria-invalid="true"] {
+    box-shadow: 0 0 0 1px var(--danger);
+  }
+  /* html과 :not() 둘은 automation.css의 `outline: none`보다 명시도를 높인다(그 파일이 나중에 실린다). */
+  html .automation-page :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea):focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  /* 상태 표시줄 잔여량 막대는 사용량 단추 안에서 --border를 물려받아 바탕을 칠한다. 밝아진 바탕은 채움(강조색)과
+     구별되지 않으므로 바탕을 비우고 테두리만 그린다(안쪽 그림자라 크기는 그대로다). */
+  span.strip-quota-bar {
+    background: transparent;
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+}

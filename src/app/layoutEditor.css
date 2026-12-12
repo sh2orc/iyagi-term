@@ -138,12 +138,13 @@
   user-select: text;
 }
 
-/* ✎: 평소에는 흐리게, 카드 머리에 손을 올리거나 키보드로 오면 또렷하게. */
+/* ✎: 평소에는 흐리게, 카드 머리에 손을 올리거나 키보드로 오면 또렷하게. 흐린 정도는 손잡이(.layout-group-grip)와
+   같다 — 0.55는 대비 2.4(라이트)·2.7(다크)로 3:1에 못 미쳐, 마우스를 올릴 수 없는 터치 화면에서는 거의 안 보였다. */
 .layout-group-rename {
   border-color: transparent;
   background: transparent;
   color: var(--fg-muted);
-  opacity: 0.55;
+  opacity: 0.7;
 }
 
 .layout-group-head:hover .layout-group-rename,

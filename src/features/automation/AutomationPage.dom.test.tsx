@@ -33,7 +33,8 @@ import { gridLayout, makeLeaf } from "../terminal/splitTree";
 import { RpcClientError } from "../daemon/client";
 import { useAutomationStore } from "./automationStore";
 import { useScheduleStore } from "../schedule/scheduleStore";
-import { AutomationPage, proposalTimelines, type AutomationPageClient } from "./AutomationPage";
+import { historyPageRecovery } from "./auditPages";
+import { AutomationPage, HistoryPageReload, proposalTimelines, type AutomationPageClient } from "./AutomationPage";
 import { endTimeText } from "./automationSpec";
 import { AutomationBadge } from "./AutomationBadge";
 import { AutomationButton } from "./AutomationButton";
@@ -2054,6 +2055,35 @@ describe("AutomationPage", () => {
     expect(el.querySelector(".automation-once [role=alert]")?.textContent)
       .toBe(t("schedule.error.cancel", { message: "rpc timed out" }));
     expect(client.scheduleCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("실패한 페이지에서 다시 조회할 때 위치와 초점을 유지하고 중복 조회를 차단한다", async () => {
+    const reset = vi.fn(), refresh = vi.fn();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const show = async (status: "failed" | "loading" | "ready") => {
+      const recovery = historyPageRecovery({ status, previous: true, hasPage: status === "ready", reset, refresh });
+      await act(async () => root?.render(
+        <HistoryPageReload status={status} label="Reload" onReload={recovery.reloadPage} />,
+      ));
+      return recovery;
+    };
+    expect((await show("failed")).canGoBack).toBe(true);
+    const button = container.querySelector("button")!;
+    expect(button.getAttribute("aria-describedby")).toBe(container.querySelector('[role="status"]')?.id);
+    button.focus();
+    await click(button);
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(reset).not.toHaveBeenCalled();
+    expect((await show("loading")).canGoBack).toBe(false);
+    await click(button);
+    expect(refresh).toHaveBeenCalledOnce();
+    await show("ready");
+    expect(document.activeElement).toBe(button);
+    expect(button.hasAttribute("aria-describedby")).toBe(false);
+    await click(button);
+    expect(reset).toHaveBeenCalledOnce();
   });
 
   it.each(["fired", "failed"])("같은 시각에 기록된 승인과 %s 결과를 제안별로 발생 순서대로 묶는다", change => {

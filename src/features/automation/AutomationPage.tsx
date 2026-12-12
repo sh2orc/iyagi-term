@@ -28,6 +28,7 @@ import { handoffCandidates, handoffSource, supportsHandoffReservation, type Hand
 import { useHandoffRules } from "../terminal/autoHandoff";
 import { agentDisplayName, handoffTargetName } from "../terminal/agentNames";
 import { abbreviateHome } from "../terminal/displayPath";
+import type { HistoryPageStatus } from "./auditPages";
 import { useScheduleStore } from "../schedule/scheduleStore";
 import { usePreferences } from "../../store/preferences";
 import {
@@ -3074,6 +3075,30 @@ function OnceRow(props: {
         </button>
       ) : null}
     </li>
+  );
+}
+
+// 재조회 중에도 버튼을 유지해 키보드 초점이 문서로 빠지지 않게 한다.
+export function HistoryPageReload({ status, onReload, label }: {
+  status?: HistoryPageStatus;
+  onReload: () => void;
+  label: string;
+}): JSX.Element {
+  const { t } = useI18n();
+  const noticeId = useId();
+  const loading = status === "loading";
+  return (
+    <>
+      <button type="button" aria-disabled={loading} aria-describedby={status === "failed" ? noticeId : undefined}
+        onClick={() => { if (!loading) onReload(); }}>
+        {label}
+      </button>
+      {status === "failed" && (
+        <span className="automation-history-notice" role="status" id={noticeId}>
+          {t("automation.history.archive.pageFailed")}
+        </span>
+      )}
+    </>
   );
 }
 

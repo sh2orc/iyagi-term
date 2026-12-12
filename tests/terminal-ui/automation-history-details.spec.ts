@@ -47,7 +47,8 @@ test("오래된순에서도 상세 조회 대기·실패·복구 중 승인 이�
   await expect(reason).toContainText("터미널에 입력을 보냈습니다");
   await expect(summary).toBeFocused();
   await summary.press("Space");
-  await expect(steps).toHaveCount(0);
+  // 닫힌 details는 toggle 처리 전에도 접근성 트리에서 숨겨진다. 실제 상세 DOM 제거를 기다린다.
+  await expect(approval.locator(".automation-history-text dl")).toHaveCount(0);
   await summary.press("Enter");
   await expect(steps).toHaveCount(3);
   await expect(status).toHaveCount(0);

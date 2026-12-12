@@ -1077,6 +1077,77 @@ fn fire_now_deduplicates_across_connections_without_consuming_rejected_ids() {
 }
 
 #[test]
+fn fire_now_claim_survives_restart_and_storage_failure_never_arms_a_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Some(common::relaxed_admission(json!({})));
+    let ai = fake_ai(&["before-restart", "after-restart"]);
+    let mut first = DaemonProc::spawn_on(dir.path().into(), "fire-id", config.clone());
+    let (mut client, _) = Client::control(&first.endpoint, &first.token);
+    live_echo_shell(&mut client);
+    client
+        .request(
+            "automation.ai.set",
+            json!({ "base_url": ai.base_url, "model": "fake" }),
+        )
+        .unwrap();
+    let rule = create(
+        &mut client,
+        json!({
+            "target": { "kind": "all" },
+            "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+            "text": "", "writer": { "goal": "Review" }, "submit": true
+        }),
+    )
+    .unwrap();
+    let mut fire = json!({
+        "rule_id": rule["rule_id"], "action": "fire_now",
+        "expected_rule_revision": rule["rule_revision"], "request_id": uuid_v4()
+    });
+    let db = rusqlite::Connection::open(dir.path().join("data/iyagi.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_claim BEFORE INSERT ON automation_fire_requests
+        BEGIN SELECT RAISE(ABORT, 'claim storage unavailable'); END;",
+    )
+    .unwrap();
+    let error = client
+        .request("automation.update", fire.clone())
+        .unwrap_err();
+    assert_eq!(error["code"], "DAEMON_UNAVAILABLE");
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(ai.requests.lock().unwrap().is_empty());
+    db.execute_batch("DROP TRIGGER reject_claim").unwrap();
+    drop(db);
+    client.request("automation.update", fire.clone()).unwrap();
+    assert_eq!(
+        wait_fired(&mut client, &["failed", "held"])["text"],
+        "before-restart"
+    );
+    first.kill();
+
+    let second = DaemonProc::spawn_on(dir.path().into(), "fire-id-restored", config);
+    let (mut peer, _) = Client::control(&second.endpoint, &second.token);
+    let fresh = live_echo_shell(&mut peer);
+    let restored = peer.request("automation.list", json!({})).unwrap();
+    let send = |c: &mut Client, p: &Value| c.request("automation.update", p.clone());
+    assert_eq!(
+        send(&mut peer, &fire).unwrap_err()["code"],
+        "REVISION_CONFLICT"
+    );
+    fire["expected_rule_revision"] = restored["rules"][0]["rule_revision"].clone();
+    assert_eq!(
+        send(&mut peer, &fire).unwrap_err()["code"],
+        "REQUEST_CONFLICT"
+    );
+    assert_eq!(ai.requests.lock().unwrap().len(), 1);
+    fire["request_id"] = json!(uuid_v4());
+    send(&mut peer, &fire).unwrap();
+    let fired = wait_fired(&mut peer, &["failed", "held"]);
+    assert_eq!(fired["session_id"], fresh);
+    assert_eq!(fired["text"], "after-restart");
+    assert_eq!(ai.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn fire_now_cannot_reuse_a_revision_after_daemon_restart() {
     let dir = tempfile::tempdir().unwrap();
     let config = Some(common::relaxed_admission(json!({})));

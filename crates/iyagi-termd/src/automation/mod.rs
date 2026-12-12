@@ -2677,19 +2677,43 @@ pub fn update(
     params: AutomationUpdateParams,
 ) -> Result<AutomationRuleSnapshot, RpcError> {
     ensure_loaded(state)?;
-    let fire_request = match &params.request_id {
-        Some(id) => {
-            if params.action != Some(AutomationAction::FireNow) {
-                return Err(invalid("request_id requires fire_now"));
-            }
-            let revision = params
-                .expected_rule_revision
-                .as_deref()
-                .ok_or_else(|| invalid("fire_now request_id requires a rule revision"))?;
-            Some((id.clone(), revision))
-        }
-        None => None,
+    let Some(id) = params.request_id.clone() else {
+        return update_rule(state, params, false);
     };
+    if params.action != Some(AutomationAction::FireNow) || params.expected_rule_revision.is_none() {
+        return Err(invalid("request_id requires a versioned fire_now"));
+    }
+
+    // DB 대기 중에는 ENGINE을 잡지 않는다. 같은 ID의 다음 연결은 선점한 요청이
+    // 실행 예약 또는 거절 처리를 마친 뒤에만 메모리의 접수 결과를 확인한다.
+    static FIRE_ADMISSION: Mutex<()> = Mutex::new(());
+    let _admission = FIRE_ADMISSION.lock().unwrap_or_else(|p| p.into_inner());
+    let rule = params.rule_id.clone();
+    let claimed = state
+        .storage
+        .claim_automation_fire(&id, &rule)
+        .map_err(unavailable)?;
+    let result = update_rule(state, params, !claimed);
+    // 이 호출이 새로 선점했고 예약 전에 거절된 경우에만 돌려준다. 응답 유실,
+    // 재시작 또는 저장 실패로 실행 여부가 불명확하면 재전송하지 않는다.
+    if claimed && result.is_err() {
+        state
+            .storage
+            .release_automation_fire(&id, &rule)
+            .map_err(unavailable)?;
+    }
+    result
+}
+
+fn update_rule(
+    state: &Arc<DaemonState>,
+    params: AutomationUpdateParams,
+    already_claimed: bool,
+) -> Result<AutomationRuleSnapshot, RpcError> {
+    let fire_request = params
+        .request_id
+        .clone()
+        .zip(params.expected_rule_revision.as_deref());
     let fire_now = params.action == Some(AutomationAction::FireNow);
     let regenerate = params.action == Some(AutomationAction::Regenerate);
     let retry_target = params.action == Some(AutomationAction::RetryTarget);
@@ -2753,6 +2777,14 @@ pub fn update(
                     let current = snapshot_with_context(rt, now, wall, &context);
                     return Ok(engine.versioned(current));
                 }
+            }
+            // 같은 프로세스의 재전달은 위에서 현재 상태를 돌려줬다. 이전
+            // 프로세스의 ID에 새 버전을 붙여도 새 터미널로 보내면 안 된다.
+            if already_claimed {
+                return Err(RpcError::new(
+                    ErrorCode::RequestConflict,
+                    "fire_now request id already claimed",
+                ));
             }
         }
         let was_ended = rt.rule.status == AutomationStatus::Ended;

@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use rusqlite::Connection;
 use term_contracts::agent_session::AgentSessionRecord;
 use term_contracts::automation::{AutomationChangedPayload, AutomationRule};
-use term_contracts::ids::{AutomationId, ScheduleId, SessionId, WorkloadId};
+use term_contracts::ids::{AutomationId, RequestId, ScheduleId, SessionId, WorkloadId};
 use term_contracts::schedule::{ScheduledCommand, ScheduledCommandStatus};
 use term_contracts::snapshot::QueueReason;
 use term_contracts::state::WorkloadState;
@@ -183,6 +183,16 @@ pub(crate) enum WriterCommand {
         created_before_ms: u64,
         now_ms: u64,
         reply: ReplySender<usize>,
+    },
+    ClaimAutomationFire {
+        request: RequestId,
+        rule: AutomationId,
+        reply: ReplySender<bool>,
+    },
+    ReleaseAutomationFire {
+        request: RequestId,
+        rule: AutomationId,
+        reply: ReplySender<()>,
     },
     InsertAutomationRule {
         rule: Box<AutomationRule>,
@@ -489,6 +499,20 @@ fn writer_loop(mut conn: Connection, commands: Receiver<WriterCommand>) {
                     created_before_ms,
                     now_ms,
                 ));
+            }
+            WriterCommand::ClaimAutomationFire {
+                request,
+                rule,
+                reply,
+            } => {
+                let _ = reply.send(ops::claim_automation_fire(&conn, &request, &rule));
+            }
+            WriterCommand::ReleaseAutomationFire {
+                request,
+                rule,
+                reply,
+            } => {
+                let _ = reply.send(ops::release_automation_fire(&conn, &request, &rule));
             }
             WriterCommand::InsertAutomationRule { rule, reply } => {
                 let _ = reply.send(ops::insert_automation_rule(&mut conn, &rule));

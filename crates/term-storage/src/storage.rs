@@ -546,6 +546,32 @@ impl Storage {
 
     // -- automation rules -----------------------------------------------------
 
+    /// True only for the first claim of this ID against an existing rule.
+    pub fn claim_automation_fire(
+        &self,
+        request: &RequestId,
+        rule: &AutomationId,
+    ) -> StorageResult<bool> {
+        self.exec(|reply| WriterCommand::ClaimAutomationFire {
+            request: request.clone(),
+            rule: rule.clone(),
+            reply,
+        })
+    }
+
+    /// Release only a newly claimed request rejected before it was armed.
+    pub fn release_automation_fire(
+        &self,
+        request: &RequestId,
+        rule: &AutomationId,
+    ) -> StorageResult<()> {
+        self.exec(|reply| WriterCommand::ReleaseAutomationFire {
+            request: request.clone(),
+            rule: rule.clone(),
+            reply,
+        })
+    }
+
     /// 새 자동 입력 규칙을 저장한다(대상별 진행 상황은 저장하지 않는다).
     pub fn insert_automation_rule(&self, rule: AutomationRule) -> StorageResult<()> {
         self.exec(|reply| WriterCommand::InsertAutomationRule {

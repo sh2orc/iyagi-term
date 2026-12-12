@@ -40,6 +40,37 @@ fn rule(created_at_ms: u64, status: AutomationStatus) -> AutomationRule {
 }
 
 #[test]
+fn fire_claim_is_unique_across_writers_and_lives_with_its_rule() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("automation.db3");
+    let storage = open(&path).unwrap();
+    let peer = open(&path).unwrap();
+    let id = term_contracts::ids::RequestId::generate();
+    let active = rule(1000, AutomationStatus::Active);
+    let other = rule(2000, AutomationStatus::Active);
+    let owner = active.rule_id.clone();
+    storage.insert_automation_rule(active).unwrap();
+    storage.insert_automation_rule(other.clone()).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let remote = scope.spawn(|| {
+            barrier.wait();
+            peer.claim_automation_fire(&id, &owner).unwrap()
+        });
+        barrier.wait();
+        let local = storage.claim_automation_fire(&id, &owner).unwrap();
+        assert_ne!(remote.join().unwrap(), local);
+    });
+    drop(storage);
+    drop(peer);
+    let reopened = open(&path).unwrap();
+    assert!(!reopened.claim_automation_fire(&id, &owner).unwrap());
+    assert!(!reopened.claim_automation_fire(&id, &other.rule_id).unwrap());
+    assert!(reopened.delete_automation_rule(&owner).unwrap());
+    assert!(reopened.claim_automation_fire(&id, &other.rule_id).unwrap());
+}
+
+#[test]
 fn insert_list_round_trips_the_definition_and_orders_live_rules_first() {
     let dir = tempfile::TempDir::new().unwrap();
     let storage = open(&dir.path().join("automation.db3")).unwrap();

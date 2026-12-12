@@ -7,7 +7,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use term_contracts::agent_session::AgentSessionRecord;
 use term_contracts::automation::{AutomationChangedPayload, AutomationRule};
-use term_contracts::ids::{AutomationId, ScheduleId, SessionId, WorkloadId};
+use term_contracts::ids::{AutomationId, RequestId, ScheduleId, SessionId, WorkloadId};
 use term_contracts::schedule::{ScheduledCommand, ScheduledCommandStatus};
 use term_contracts::state::WorkloadState;
 use term_contracts::workload::ProcessOwnership;
@@ -930,6 +930,33 @@ fn automation_spec_json(rule: &AutomationRule) -> StorageResult<String> {
     serde_json::to_string(&rule.spec).map_err(|_| {
         crate::error::StorageError::InvalidArgument("automation spec is not serializable")
     })
+}
+
+/// A single autocommit statement on the FULL synchronous writer. A duplicate
+/// must never replace a claim, even if the caller supplies a new rule version.
+pub(crate) fn claim_automation_fire(
+    conn: &Connection,
+    request: &RequestId,
+    rule: &AutomationId,
+) -> StorageResult<bool> {
+    Ok(conn.execute(
+        "INSERT INTO automation_fire_requests(request_id, rule_id)
+         SELECT ?1, id FROM automation_rules WHERE id = ?2
+         ON CONFLICT(request_id) DO NOTHING",
+        params![request.as_str(), rule.as_str()],
+    )? == 1)
+}
+
+pub(crate) fn release_automation_fire(
+    conn: &Connection,
+    request: &RequestId,
+    rule: &AutomationId,
+) -> StorageResult<()> {
+    conn.execute(
+        "DELETE FROM automation_fire_requests WHERE request_id = ?1 AND rule_id = ?2",
+        params![request.as_str(), rule.as_str()],
+    )?;
+    Ok(())
 }
 
 /// 새 규칙을 저장한다(대상별 진행 상황은 저장하지 않는다).

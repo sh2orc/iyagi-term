@@ -48,17 +48,21 @@ async function rpc(dir: string, method: string, params: unknown) {
 test("Rust 데몬은 다른 탭의 저장보다 늦게 도착한 이전 버전의 지금 보내기를 거부한다", ({ page, context }) =>
   crossSave({ page, context }, "visible"));
 
+test("Rust 데몬 재시작 후 새 터미널에 완료된 요청 ID를 재전달해도 다시 보내지 않는다", ({ page, context }) =>
+  crossSave({ page, context }, "restart"));
+
 for (const recovery of ["review", "cancel"] as const) {
   test(`다른 탭의 목표 변경으로 검색에서 사라진 충돌을 초안 손실 없이 복구한다 (${recovery})`, ({ page, context }) =>
     crossSave({ page, context }, recovery));
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
-  const daemon = spawn(IYAGI_TEST_DAEMON!, ["--data-dir", dir], { stdio: "ignore" });
-  const exit = once(daemon, "exit");
+  const start = () => spawn(IYAGI_TEST_DAEMON!, ["--data-dir", dir], { stdio: "ignore" });
+  let daemon = start();
+  let exit = once(daemon, "exit");
   let calls = 0;
   const ai = createServer((_req, res) => {
     calls++;
@@ -73,12 +77,15 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const address = ai.address();
     if (!address || typeof address === "string") throw new Error("missing test endpoint");
     await expect.poll(async () => (await rpc(dir, "automation.list", {}).catch(() => null))?.result?.rules).toEqual([]);
-    const launched = await rpc(dir, "workload.launch", {
-      request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: IYAGI_FIXTURE,
-      argv: ["echo"], env_overrides: {}, mode: "shell", cols: 80, rows: 24, priority: 1,
-      policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
-    });
-    expect(launched.result?.state, JSON.stringify(launched.error)).toBe("RUNNING");
+    const launch = async () => {
+      const launched = await rpc(dir, "workload.launch", {
+        request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: IYAGI_FIXTURE,
+        argv: ["echo"], env_overrides: {}, mode: "shell", cols: 80, rows: 24, priority: 1,
+        policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
+      });
+      expect(launched.result?.state, JSON.stringify(launched.error)).toBe("RUNNING");
+    };
+    await launch();
     const config = { base_url: `http://127.0.0.1:${address.port}/v1`, model: "local" };
     expect((await rpc(dir, "automation.ai.set", config)).error).toBeUndefined();
     const created = await rpc(dir, "automation.create", { spec: {
@@ -128,7 +135,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     await expect(card).toContainText("기존 목표");
     const search = runner.getByRole("searchbox", { name: /규칙 이름/ });
     const draft = runner.locator("#automation-goal");
-    if (recovery !== "visible") {
+    if (recovery === "review" || recovery === "cancel") {
       await runner.getByRole("button", { name: "편집 · 검토" }).click();
       await draft.fill("아직 저장하지 않은 초안");
       await search.fill("기존 목표");
@@ -147,7 +154,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     expect(outcomes).toEqual(["REVISION_CONFLICT"]);
     expect(calls).toBe(0);
     await expect(runner.locator(".toast")).toContainText("실행하지 않았습니다");
-    if (recovery !== "visible") {
+    if (recovery === "review" || recovery === "cancel") {
       await expect(card).toHaveCount(0);
       await expect(draft).toHaveValue("아직 저장하지 않은 초안");
       await expect(search).toHaveValue("기존 목표");
@@ -184,6 +191,41 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     expect(saved.rule_revision).not.toBe(created.result.rule.rule_revision);
     expect(requests.map(r => r.expected_rule_revision)).toEqual([created.result.rule.rule_revision, saved.rule_revision]);
 
+    if (recovery === "restart") {
+      const sent = requests[1];
+      expect(sent.request_id).toBeTruthy();
+      const target = async () => (await rpc(dir, "automation.list", {})).result.rules[0].targets[0];
+      await expect.poll(async () => (await target()).fires).toBe(1);
+      const previous = await target();
+      daemon.kill("SIGKILL");
+      await exit;
+      daemon = start();
+      exit = once(daemon, "exit");
+      await expect.poll(async () => (await rpc(dir, "automation.list", {}).catch(() => null))?.result?.rules[0]?.rule_id)
+        .toBe(sent.rule_id);
+      await launch();
+      await expect.poll(async () => (await target())?.fires).toBe(0);
+      expect((await target()).session_id).not.toBe(previous.session_id);
+      const latest = (await rpc(dir, "automation.list", {})).result.rules[0].rule_revision;
+      expect(latest).not.toBe(sent.expected_rule_revision);
+      const replay = (request: AutomationRuleUpdate) => page.evaluate(async params => {
+        try {
+          await window.__mockDaemon!.client.automationUpdate(params);
+          return "accepted";
+        } catch (error) {
+          return (error as RpcClientError).code;
+        }
+      }, request);
+      expect(await replay(sent)).toBe("REVISION_CONFLICT");
+      const current = { ...sent, expected_rule_revision: latest };
+      const result = await replay(current);
+      // fire_now는 다음 틱에서 실행된다. 새 터미널까지 확인해야 요청 거절 여부를 검증할 수 있다.
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      expect({ result, calls, fires: (await target()).fires }).toEqual({ result: "REQUEST_CONFLICT", calls: 1, fires: 0 });
+      expect(await replay({ ...current, request_id: randomUUID() })).toBe("accepted");
+      await expect.poll(async () => (await target()).fires).toBe(1);
+      expect(calls).toBe(2);
+    }
     if (recovery === "review") {
       const executions = async () => {
         const { rules, history } = (await rpc(dir, "automation.list", {})).result;

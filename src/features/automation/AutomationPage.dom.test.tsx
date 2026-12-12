@@ -1078,6 +1078,37 @@ describe("AutomationPage", () => {
     expect(retry().disabled).toBe(false);
   });
 
+  it.each(["ko", "en"] as const)("일부 AI 대상 실패·재시도 중 이미 보낸 대상의 중복 전송을 막고 복구 후 해제한다 (%s)", async language => {
+    useI18nStore.setState({ language });
+    const sent = { session_id: "sess-a", phase: "watching" as const, fires: 1 };
+    const failed = { session_id: "sess-b", phase: "watching" as const, fires: 0, reason_code: "ai-error" };
+    const ai = rule({
+      spec: { ...rule().spec, target: { kind: "all" }, text: "", writer: { goal: "검토" } },
+      targets: [sent, failed],
+    });
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    const send = buttonByText(el, t("automation.list.fireNow"))!;
+    const hint = () => document.getElementById(send.getAttribute("aria-describedby") ?? "")?.textContent;
+    expect(send.disabled).toBe(true);
+    expect(hint()).toContain(t("automation.target.retry"));
+    await click(send);
+    await click(buttonByText(el, t("automation.target.retry")));
+    expect(client.automationUpdate.mock.calls).toEqual([
+      [{ rule_id: ai.rule_id, action: "retry_target", session_id: failed.session_id }],
+    ]);
+
+    const refresh = (next: AutomationRule) => act(() => useAutomationStore.setState({ rules: [next] }));
+    refresh({ ...ai, targets: [sent, { ...failed, reason_code: "ai-writing" }] });
+    expect(send.disabled).toBe(true);
+    expect(hint()).toBe(t("automation.list.waitForTargets"));
+    refresh({ ...ai, targets: [sent, { ...sent, session_id: failed.session_id }] });
+    expect(send.disabled).toBe(false);
+    expect(send.hasAttribute("aria-describedby")).toBe(false);
+    await click(send);
+    expect(client.automationUpdate).toHaveBeenLastCalledWith({ rule_id: ai.rule_id, action: "fire_now" });
+  });
+
   it("다른 규칙이 작성 중인 터미널을 포함한 전체 전송만 막고 별도 대상 재시도는 허용한다", async () => {
     const spec = { ...rule().spec, target: { kind: "all" as const }, writer: { goal: "검토" }, text: "" };
     const failed = { session_id: "sess-a", phase: "watching" as const, reason_code: "ai-error", fires: 0 };

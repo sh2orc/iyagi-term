@@ -122,6 +122,20 @@ function canRetryAiTarget(state: AutomationTargetState & { retryQueued?: boolean
     ? AI_FAILURE_REASONS.has(reason) && !AI_RETRY_REASONS.has(reason)
     : AI_RETRY_REASONS.has(reason);
 }
+
+// fire_now는 실패한 대상만 고를 수 없다. 인증 오류 등으로 멈춘 대상은 건너뛰고
+// 이미 성공한 터미널에만 다시 보낼 수도 있으므로 대상별 복구와 구분한다.
+function repeatSendRisk(rule: AutomationRule) {
+  if (!rule.spec.writer || rule.status !== "active" || rule.targets.length < 2) return null;
+  const wouldRepeat = rule.targets.some(target =>
+    target.fires > 0 && canFireTargetNow(target) && !canRetryAiTarget(target));
+  if (!wouldRepeat) return null;
+  if (rule.targets.some(canRetryAiTarget)) return "failed";
+  const processing = rule.targets.some(target => target.phase !== "done" &&
+    (("retryQueued" in target && target.retryQueued) || (target.in_flight ?? (target.reason_code === "ai-writing"))));
+  return processing ? "processing" : null;
+}
+
 /** 끝낼 시각 바로 고르기(지금부터). "아침 7시"는 따로. */
 const END_QUICK: ReadonlyArray<readonly [string, number]> = [
   ["schedule.quick.1h", 60 * 60 * 1_000],
@@ -964,9 +978,13 @@ export function AutomationPage({ client, handoffController }: {
     const { rules, error } = useAutomationStore.getState();
     const rule = rules.find(item => item.rule_id === ruleId);
     if (error !== null || rule?.status !== "active") return;
+    if (sessionId != null) {
+      const target = rule.targets.find(item => item.session_id === sessionId);
+      if (!rule.spec.writer || !target || !canRetryAiTarget(target)) return;
+    } else if (repeatSendRisk(rule)) return;
     const current = executionLocks(rules, fires.getState());
     // 전체 전송은 일부 대상만 제외해서 요청할 수 없다. 재시도는 지정한 터미널만 차지한다.
-    const sessions = sessionId ? [sessionId] : rule.targets.filter(canFireTargetNow).map(target => target.session_id);
+    const sessions = sessionId != null ? [sessionId] : rule.targets.filter(canFireTargetNow).map(target => target.session_id);
     if (current.ruleIds.has(ruleId) || !sessions.length || sessions.some(id => current.sessions.has(id))) return;
     const request = { ruleId, sessions: draftsOnly(rule) ? [] : sessions };
     fires.setState(requests => [...requests, request], true);
@@ -2750,7 +2768,10 @@ function RuleCard(props: {
   const scopeHintId = useId();
   const overlap = props.blockedSessions && rule.targets.some(target =>
     canFireTargetNow(target) && props.blockedSessions?.has(target.session_id));
+  const risk = repeatSendRisk(rule);
   const scopeHint = overlap ? t("automation.list.overlapWait")
+    : risk === "failed" ? t("automation.list.retryOnly", { retry: t("automation.target.retry") })
+    : risk === "processing" ? t("automation.list.waitForTargets")
     : props.scopeChanged && rule.status === "active" ? t("automation.list.unsavedScope") : null;
   const [resultsOpen, setResultsOpen] = useState(false);
   const target =
@@ -2831,7 +2852,7 @@ function RuleCard(props: {
           {rule.status === "active" ? (
             <button
               type="button"
-              disabled={props.busy || !props.canFireNow || overlap}
+              disabled={props.busy || !props.canFireNow || overlap || risk !== null}
               aria-describedby={scopeHint ? scopeHintId : undefined}
               title={scopeHint ?? t("automation.list.fireNowHint")}
               onClick={props.onFireNow}

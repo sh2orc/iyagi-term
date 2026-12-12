@@ -456,10 +456,24 @@ impl MissionService {
                 }) {
                     return Err(integrity("integrator process has not ended"));
                 }
-                input
-                    .resume
-                    .resolution_run_ids
-                    .push(resolution_run_id.clone());
+                // Every earlier integrator attempt edited this same tree, so the
+                // record names them all, not only the one whose result is adopted.
+                let mut writers: Vec<_> = snapshot
+                    .runs
+                    .iter()
+                    .filter(|r| {
+                        r.task_id == task.id
+                            && r.binding_snapshot.is_some()
+                            && r.ended_at.is_some()
+                            && r.workspace_id.as_ref() == Some(&input.workspace.id)
+                    })
+                    .collect();
+                writers.sort_by_key(|r| r.attempt);
+                for writer in writers {
+                    if !input.resume.resolution_run_ids.contains(&writer.id) {
+                        input.resume.resolution_run_ids.push(writer.id.clone());
+                    }
+                }
                 Some(input)
             }
             _ => None,
@@ -592,7 +606,8 @@ impl Job {
             sink: Arc::new(|_, _| {}),
             validate_path: None,
         };
-        let raw = executor.run(spawn, launch.timeout_ms, cancel)?;
+        // No early stop here: git may leave a detached `gc` in the user's repository.
+        let raw = executor.run(service, spawn, launch.timeout_ms, None, cancel)?;
         if raw.cancelled || raw.timed_out {
             return Err(error(
                 MissionErrorCode::BudgetExceeded,

@@ -61,6 +61,7 @@ fn mission(binding: &Id) -> Mission {
         semantic_revision: None,
         follow_up_of: None,
         base_snapshot: None,
+        role_instructions: Vec::new(),
         state: MissionState::Running,
         phase: Phase::Planning,
         title: "로그인 기능".into(),
@@ -534,6 +535,7 @@ fn e07_round_robin_prevents_one_mission_from_starving_another() {
             live_runs: Vec::new(),
             open_blocking_decisions: Vec::new(),
             fairness_cursor: 0,
+            runs: &[],
         },
         MissionSlice {
             mission_id: Id::generate(),
@@ -543,6 +545,7 @@ fn e07_round_robin_prevents_one_mission_from_starving_another() {
             live_runs: Vec::new(),
             open_blocking_decisions: Vec::new(),
             fairness_cursor: 0,
+            runs: &[],
         },
     ];
     let results = select_dispatches(&mut slices, CapLimits::default());
@@ -619,6 +622,7 @@ fn e08_binding_cap_gives_queue_reasons_and_others_proceed() {
         live_runs: Vec::new(),
         open_blocking_decisions: Vec::new(),
         fairness_cursor: 0,
+        runs: &[],
     };
     let mut slices = [slice];
     let results = select_dispatches(&mut slices, CapLimits::default());
@@ -637,6 +641,73 @@ fn e08_binding_cap_gives_queue_reasons_and_others_proceed() {
             .any(|reason| matches!(reason, SkipReason::BindingCapFull { .. })),
         "{skips:?}"
     );
+}
+
+/// 02 §9: only global/binding caps are fixed; a mission whose policy raised
+/// `max_parallel_runs` above the default 4 gets that many runs.
+#[test]
+fn a_raised_mission_parallel_limit_is_honoured_up_to_the_global_cap() {
+    let binding = Id::generate();
+    let mut policy = policy(&binding);
+    policy.max_parallel_runs = 6;
+    let tasks: Vec<Task> = (0..7)
+        .map(|n| Task {
+            id: Id::generate(),
+            mission_id: Id::generate(),
+            title: format!("t{n}"),
+            kind: TaskKind::Implement,
+            role: Some(Role::Builder),
+            state: TaskState::Ready,
+            required: true,
+            parent_task_id: None,
+            depends_on: Vec::new(),
+            contract: term_contracts::mission::types::TaskContract {
+                objective_ref: artifact(),
+                requirement_ids: Vec::new(),
+                input_artifact_ids: Vec::new(),
+                allowed_paths: vec![format!("t{n}.txt")],
+                expected_outputs: vec![term_contracts::mission::types::ExpectedOutput::Patch],
+                verification_ids: Vec::new(),
+                specialty: None,
+            },
+            // One binding each, so the per-binding cap never decides.
+            binding_id: Some(Id::generate()),
+            active_run_id: None,
+            ordinal: n,
+            attempt_count: 0,
+            repair_cycle: 0,
+            failure_repair_run_ids: vec![],
+            integration: None,
+            replacement_of: None,
+            blocked_code: None,
+            dispatch_after_unix_ms: None,
+            workspace_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .collect();
+    let mut slices = [MissionSlice {
+        mission_id: Id::generate(),
+        state: MissionState::Running,
+        policy: &policy,
+        ready_tasks: tasks.iter().collect(),
+        live_runs: Vec::new(),
+        open_blocking_decisions: Vec::new(),
+        fairness_cursor: 0,
+        runs: &[],
+    }];
+    let results = select_dispatches(&mut slices, CapLimits::default());
+    let dispatched = results
+        .iter()
+        .filter(|(_, verdict)| {
+            matches!(verdict, term_core::mission::scheduler::DispatchVerdict::Dispatch(_))
+        })
+        .count();
+    assert_eq!(dispatched, 6);
+    assert!(results.iter().any(|(_, verdict)| matches!(
+        verdict,
+        term_core::mission::scheduler::DispatchVerdict::Skip(SkipReason::MissionCapFull)
+    )));
 }
 
 #[test]
@@ -683,6 +754,7 @@ fn automatic_integration_reserves_global_capacity_without_using_its_assigned_mod
             ],
             open_blocking_decisions: vec![],
             fairness_cursor: 0,
+            runs: &[],
         }];
         select_dispatches(&mut slices, CapLimits::default())
     };

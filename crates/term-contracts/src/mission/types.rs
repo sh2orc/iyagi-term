@@ -408,6 +408,17 @@ pub struct BaseSnapshot {
     pub entry_count: u32,
 }
 
+/// Repository role instruction pinned at start (10 §3): the text of
+/// `source_path` at the mission base commit, stored as a mission artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RoleInstruction {
+    pub role: Role,
+    pub source_path: String,
+    pub blob_oid: GitOid,
+    pub artifact: ArtifactRef,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Mission {
@@ -446,6 +457,10 @@ pub struct Mission {
     // Absent in documents written before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_snapshot: Option<BaseSnapshot>,
+    // Fixed at start, never re-read (10 §3). Empty for drafts and for
+    // missions started before this field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_instructions: Vec<RoleInstruction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -1455,6 +1470,7 @@ mod tests {
             failure_code: None,
             follow_up_of: None,
             base_snapshot: None,
+            role_instructions: Vec::new(),
         };
         let entity = Entity::Mission(Box::new(mission));
         let json = serde_json::to_value(&entity).unwrap();

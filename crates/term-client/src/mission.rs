@@ -32,6 +32,56 @@ use term_contracts::mission::types::{ArtifactRef, Id, Mission};
 
 use crate::client::from_result;
 use crate::connection::BridgeError;
+use std::collections::HashSet;
+use std::future::Future;
+
+async fn collect_open_findings<F, Fut>(
+    mission_id: &Id,
+    mut fetch: F,
+) -> Result<Vec<term_contracts::mission::types::Finding>, BridgeError>
+where
+    F: FnMut(term_contracts::mission::rpc::MissionSnapshotParams) -> Fut,
+    Fut: Future<Output = Result<term_contracts::mission::types::SnapshotPage, BridgeError>>,
+{
+    use term_contracts::mission::types::{Entity, FindingResolution};
+    let mut snapshot_id = None;
+    let mut cursor = None;
+    let mut seen = HashSet::new();
+    let mut findings = Vec::new();
+    loop {
+        let page = fetch(term_contracts::mission::rpc::MissionSnapshotParams {
+            mission_id: mission_id.clone(),
+            snapshot_id: snapshot_id.clone(),
+            cursor,
+        })
+        .await?;
+        if page.mission_id != *mission_id
+            || snapshot_id
+                .as_ref()
+                .is_some_and(|id| id != &page.snapshot_id)
+        {
+            return Err(BridgeError::invalid_argument(
+                "mission snapshot identity changed",
+            ));
+        }
+        snapshot_id = Some(page.snapshot_id);
+        findings.extend(page.entities.into_iter().filter_map(|entity| match entity {
+            Entity::Finding(finding) if finding.resolution == FindingResolution::Open => {
+                Some(*finding)
+            }
+            _ => None,
+        }));
+        match page.next_cursor {
+            None => return Ok(findings),
+            Some(next) if seen.insert(next.clone()) => cursor = Some(next),
+            Some(_) => {
+                return Err(BridgeError::invalid_argument(
+                    "mission snapshot cursor repeated",
+                ))
+            }
+        }
+    }
+}
 
 /// 목록에서 쓰는 Mission의 필드 투영(전체 타입은 계약 그대로 재사용).
 pub type MissionSummary = Mission;
@@ -93,27 +143,25 @@ impl crate::client::Client {
             .collect())
     }
 
-    /// `mission.snapshot`에서 열린 찾음(finding)만 뽑는다(상세 화면 표시·
-    /// 기각 경로 — mission_open_decisions와 같은 한 페이지 정책).
+    /// `mission.snapshot`의 모든 페이지에서 열린 지적만 뽑는다.
     pub async fn mission_open_findings(
         &self,
         mission_id: &str,
     ) -> Result<Vec<term_contracts::mission::types::Finding>, BridgeError> {
-        use term_contracts::mission::types::{Entity, FindingResolution};
-        let value = self.mission_snapshot(mission_id).await?;
-        let page: term_contracts::mission::types::SnapshotPage = serde_json::from_value(value)
-            .map_err(|e| {
-                BridgeError::invalid_argument(format!("mission snapshot decode failed: {e}"))
-            })?;
-        Ok(page
-            .entities
-            .into_iter()
-            .filter_map(|entity| match entity {
-                Entity::Finding(finding) => Some(*finding),
-                _ => None,
-            })
-            .filter(|finding| finding.resolution == FindingResolution::Open)
-            .collect())
+        let id: Id = mission_id.parse().map_err(|_| {
+            BridgeError::invalid_argument("mission_id must be the mission Id string")
+        })?;
+        collect_open_findings(&id, |params| async move {
+            let value = self
+                .call(
+                    "msnap",
+                    methods::MISSION_SNAPSHOT,
+                    serde_json::to_value(params).expect("mission snapshot params serialize"),
+                )
+                .await?;
+            from_result(value, "mission.snapshot")
+        })
+        .await
     }
 
     /// `mission.events`(활동 꼬리 — GUI와 동일 정책: after_seq부터 오름차순,
@@ -876,5 +924,92 @@ impl crate::client::Client {
         })
         .expect("template save params serialize");
         self.call("tsav", methods::TEMPLATE_SAVE, params).await
+    }
+}
+
+#[cfg(test)]
+mod snapshot_findings_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use term_contracts::mission::types::{
+        ArtifactRef, Entity, Finding, FindingResolution, FindingSeverity, SnapshotPage,
+    };
+    use term_contracts::U64String;
+
+    fn page(
+        mission_id: &Id,
+        snapshot_id: &Id,
+        entities: Vec<Entity>,
+        next: Option<&str>,
+    ) -> SnapshotPage {
+        SnapshotPage {
+            snapshot_id: snapshot_id.clone(),
+            mission_id: mission_id.clone(),
+            at_seq: U64String::new(1).unwrap(),
+            revision: U64String::new(1).unwrap(),
+            entities,
+            next_cursor: next.map(str::to_string),
+            expires_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn finds_open_items_on_later_snapshot_pages() {
+        let mission = Id::generate();
+        let snapshot = Id::generate();
+        let finding = Finding {
+            id: Id::generate(),
+            mission_id: mission.clone(),
+            candidate_id: Id::generate(),
+            reviewer_run_id: Id::generate(),
+            severity: FindingSeverity::Major,
+            path: None,
+            line: None,
+            evidence_ref: ArtifactRef {
+                id: Id::generate(),
+                sha256: "0".repeat(64),
+                bytes: U64String::new(0).unwrap(),
+                media_type: "text/plain".into(),
+            },
+            requirement_id: None,
+            resolution: FindingResolution::Open,
+            resolution_ref: None,
+        };
+        let mut pages = VecDeque::from([
+            page(&mission, &snapshot, vec![], Some("50")),
+            page(
+                &mission,
+                &snapshot,
+                vec![Entity::Finding(Box::new(finding.clone()))],
+                None,
+            ),
+        ]);
+        let mut calls = Vec::new();
+        let result = collect_open_findings(&mission, |params| {
+            calls.push(params);
+            std::future::ready(Ok(pages.pop_front().unwrap()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, vec![finding]);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].snapshot_id, None);
+        assert_eq!(calls[1].snapshot_id, Some(snapshot));
+        assert_eq!(calls[1].cursor.as_deref(), Some("50"));
+    }
+
+    #[tokio::test]
+    async fn rejects_a_repeated_cursor_without_returning_partial_findings() {
+        let mission = Id::generate();
+        let snapshot = Id::generate();
+        let mut pages = VecDeque::from([
+            page(&mission, &snapshot, vec![], Some("0")),
+            page(&mission, &snapshot, vec![], Some("0")),
+        ]);
+        let result = collect_open_findings(&mission, |_| {
+            std::future::ready(Ok(pages.pop_front().unwrap()))
+        })
+        .await;
+        assert!(result.is_err());
     }
 }

@@ -8,10 +8,12 @@
 use std::collections::HashMap;
 
 use term_contracts::mission::types::{
-    DecisionState, Id, MissionState, Policy, RunState, Task, TaskState,
+    DecisionState, Id, MissionState, Policy, Run, RunState, Task, TaskState,
 };
 
-/// defaults.json caps (08 §2 table): global 8 / mission 4 / binding 2.
+/// defaults.json caps (08 §2 table): global 8 / binding 2. The per-mission
+/// default of 4 is `policy.max_parallel_runs`, which a user may raise up to
+/// `policy_ceiling.max_parallel_runs` (8, 02 §9); this bound is that ceiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapLimits {
     pub global_runs: usize,
@@ -23,7 +25,7 @@ impl Default for CapLimits {
     fn default() -> Self {
         CapLimits {
             global_runs: 8,
-            per_mission_runs: 4,
+            per_mission_runs: 8,
             per_binding_runs: 2,
         }
     }
@@ -67,6 +69,8 @@ pub struct MissionSlice<'a> {
     pub state: MissionState,
     pub policy: &'a Policy,
     pub ready_tasks: Vec<&'a Task>,
+    /// Every Run of the mission, for [`super::retry::attempts_spent`].
+    pub runs: &'a [Run],
     pub live_runs: Vec<(Id, Option<Id>)>, // (run_id, binding_id)
     pub open_blocking_decisions: Vec<Id>,
     /// Round-robin position bookkeeping key (updated by the daemon).
@@ -157,7 +161,7 @@ fn evaluate(
             decision_id: decision_id.clone(),
         });
     }
-    if task.attempt_count >= slice.policy.max_attempts_per_task {
+    if super::retry::attempts_spent(task, slice.runs) >= slice.policy.max_attempts_per_task {
         return Some(SkipReason::AttemptLimit);
     }
     if task.binding_id.is_none()

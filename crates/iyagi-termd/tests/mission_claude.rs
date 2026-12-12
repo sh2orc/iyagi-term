@@ -161,6 +161,15 @@ async fn success_stream_normalizes_started_activity_usage_result() {
         }
         other => panic!("expected Started, got {other:?}"),
     }
+    // 03 §2: the model system/init reports is recorded next to the request.
+    match stream
+        .next_timeout(Duration::from_secs(10))
+        .await
+        .expect("model")
+    {
+        AdapterEvent::ModelObserved { model, .. } => assert_eq!(model, "claude-test-model"),
+        other => panic!("expected ModelObserved, got {other:?}"),
+    }
     // Print mode cannot steer the active turn: the receipt says so with a
     // reason, queued semantics stay engine-side.
     assert_eq!(
@@ -268,7 +277,7 @@ async fn exit_zero_without_final_envelope_is_result_invalid() {
                 assert!(message.contains("exit 0"), "E19 wording: {message}");
                 return;
             }
-            AdapterEvent::Activity { .. } => {}
+            AdapterEvent::Activity { .. } | AdapterEvent::ModelObserved { .. } => {}
             other => panic!("expected Failed, got {other:?}"),
         }
     }
@@ -297,7 +306,7 @@ async fn structured_auth_retry_failure_maps_to_auth_required() {
                 );
                 return;
             }
-            AdapterEvent::Started { .. } | AdapterEvent::Activity { .. } => {}
+            AdapterEvent::Started { .. } | AdapterEvent::ModelObserved { .. } | AdapterEvent::Activity { .. } => {}
             other => panic!("unexpected event {other:?}"),
         }
     }
@@ -318,7 +327,7 @@ async fn mid_stream_disconnect_without_exit_is_disconnected_not_success() {
             .expect("event");
         match event {
             AdapterEvent::Disconnected { .. } => return,
-            AdapterEvent::Started { .. } | AdapterEvent::Activity { .. } => {}
+            AdapterEvent::Started { .. } | AdapterEvent::ModelObserved { .. } | AdapterEvent::Activity { .. } => {}
             other => panic!("transport disconnect must not be a result: {other:?}"),
         }
     }
@@ -350,7 +359,7 @@ async fn unknown_event_kinds_and_malformed_lines_are_counted_not_fatal() {
                     term_contracts::mission::types::ProviderResult::Report { .. }
                 ));
             }
-            AdapterEvent::Usage { .. } | AdapterEvent::Started { .. } => {}
+            AdapterEvent::Usage { .. } | AdapterEvent::Started { .. } | AdapterEvent::ModelObserved { .. } => {}
             other => panic!("unexpected event {other:?}"),
         }
     }
@@ -380,6 +389,10 @@ async fn interrupted_run_never_emits_result_and_close_confirms() {
         AdapterEvent::Started { .. } => {}
         other => panic!("expected Started, got {other:?}"),
     }
+    assert!(matches!(
+        stream.next_timeout(Duration::from_secs(10)).await,
+        Some(AdapterEvent::ModelObserved { .. })
+    ));
     // First delta observed → the recording still holds several paced
     // lines, so the interrupt deterministically lands mid-stream.
     match stream
@@ -457,7 +470,7 @@ async fn usage_null_is_preserved_as_none_never_zero() {
                 ..
             } => usage = Some((input_tokens, output_tokens, cost_usd_micros)),
             AdapterEvent::Result { .. } => result_seen = true,
-            AdapterEvent::Started { .. } => {}
+            AdapterEvent::Started { .. } | AdapterEvent::ModelObserved { .. } => {}
             other => panic!("unexpected event {other:?}"),
         }
     }

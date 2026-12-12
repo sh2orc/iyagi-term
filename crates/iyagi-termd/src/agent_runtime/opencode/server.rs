@@ -212,7 +212,9 @@ fn spawn_inner(
             },
             runtime,
         )
-        .map_err(|_| std::io::Error::other("OpenCode server launch was rejected"))?;
+        .map_err(|e| {
+            crate::agent_runtime::retry::launch_error(&e, "OpenCode server launch was rejected")
+        })?;
     let connected = connect(
         &exec,
         &port_rx,

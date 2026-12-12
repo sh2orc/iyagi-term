@@ -452,12 +452,28 @@ impl MissionService {
                         .filter(|r| r.verification_ids.contains(&id))
                         .map(|r| r.id.clone())
                         .collect();
-                    self.commit_actor(
-                        mission.clone(),
-                        "engine.verify_task",
-                        vec![Entity::Task(Box::new(new))],
-                        vec![],
-                    )?;
+                    // The same command failed on an earlier candidate (no
+                    // `existing` matched): this task supersedes it, else the
+                    // never-terminal Failed task blocks Reviewing and acceptance.
+                    // Its run, logs and verification record stay as history.
+                    let mut upserts: Vec<Entity> = snapshot
+                        .tasks
+                        .iter()
+                        .filter(|t| {
+                            t.kind == TaskKind::Verify
+                                && t.state == TaskState::Failed
+                                && t.active_run_id.is_none()
+                                && t.contract.verification_ids.contains(&id)
+                        })
+                        .map(|t| {
+                            let mut stale = t.clone();
+                            stale.state = TaskState::Superseded;
+                            stale.updated_at = new.created_at.clone();
+                            Entity::Task(Box::new(stale))
+                        })
+                        .collect();
+                    upserts.push(Entity::Task(Box::new(new)));
+                    self.commit_actor(mission.clone(), "engine.verify_task", upserts, vec![])?;
                     return Ok(()); // Recompute after the committed revision.
                 }
                 if all_passed
@@ -604,7 +620,71 @@ impl MissionService {
                     "Lead binding is missing",
                 )
             })?;
-        let objective=workflow::store_artifact(&self.artifacts,&mission.id,"application/json",json!({"instruction":reason,"candidate_id":mission.candidate_id,"findings":snapshot.findings,"verifications":snapshot.verifications,"repair_cycle":cycle}).to_string().as_bytes())?;
+        // A failed check of this candidate is what a verification repair is about.
+        let failed = |v: &Verification| {
+            v.status == VerificationStatus::Failed
+                && Some(&v.candidate_id) == mission.candidate_id.as_ref()
+        };
+        let logs = snapshot.verifications.iter().filter(|v| failed(v)).count();
+        // A finding only points at its evidence and agents have no artifact
+        // reader (08 §3): give the repair planner the reviewer's words.
+        let share =
+            super::provider_blocks::MAX_EMBEDDED_BYTES / (snapshot.findings.len() + logs).max(1);
+        let findings: Vec<_> = snapshot
+            .findings
+            .iter()
+            .map(|finding| {
+                let mut value = json!(finding);
+                let limit = self.limits.max_context_bytes;
+                let evidence = self
+                    .artifacts
+                    .read_mission_body(&mission.id, &finding.evidence_ref, limit)
+                    .ok()
+                    .and_then(|body| String::from_utf8(body).ok());
+                if let Some(text) = evidence {
+                    let (text, _) = super::provider_blocks::bounded_text(&text, share);
+                    value["evidence_text"] = json!(text);
+                }
+                value
+            })
+            .collect();
+        // Likewise a Verification carries the exit code and a pointer to its log.
+        // The command's own words are what tells the planner what to fix.
+        let verifications: Vec<_> = snapshot
+            .verifications
+            .iter()
+            .map(|verification| {
+                let mut value = json!(verification);
+                if failed(verification) {
+                    // Both retained streams plus the header (workflow.rs `log_body`).
+                    let limit = 2 * crate::exec::DEFAULT_SPOOL_BYTES + 4096;
+                    let reference = &verification.log_ref;
+                    let log = self
+                        .artifacts
+                        .read_mission_body(&mission.id, reference, limit);
+                    if let Ok(body) = log {
+                        let text = String::from_utf8_lossy(&body);
+                        value["log_tail"] = json!(tail(&text, share));
+                    }
+                }
+                value
+            })
+            .collect();
+        let compose = |verifications: serde_json::Value| {
+            json!({"instruction":reason,"candidate_id":mission.candidate_id,"findings":findings,"verifications":verifications,"repair_cycle":cycle}).to_string()
+        };
+        let mut body = compose(json!(verifications));
+        // Output that escapes badly (binary, walls of quotes) must not cost the repair
+        // plan itself: without the logs the objective is what it was before.
+        if !fits_prompt(&body, self.limits.max_context_bytes) {
+            body = compose(json!(snapshot.verifications));
+        }
+        let objective = workflow::store_artifact(
+            &self.artifacts,
+            &mission.id,
+            "application/json",
+            body.as_bytes(),
+        )?;
         let mut new = task(
             mission,
             &snapshot.tasks,
@@ -623,5 +703,41 @@ impl MissionService {
             vec![Entity::Task(Box::new(new))],
             vec![],
         )
+    }
+}
+
+/// The last `max` bytes on a UTF-8 boundary: a command reports its failure at the end.
+fn tail(text: &str, max: usize) -> &str {
+    let mut start = text.len().saturating_sub(max);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+/// The planner's prompt quotes the objective once more and is refused above
+/// `max_context_bytes` (execution.rs `run_context`); half is left for the rest.
+fn fits_prompt(objective: &str, max_context_bytes: usize) -> bool {
+    json!(objective).to_string().len() <= max_context_bytes / 2
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_log_that_escapes_badly_does_not_fit_but_a_plain_one_does() {
+        let budget = super::super::provider_blocks::MAX_EMBEDDED_BYTES;
+        let plain = "line of output\n".repeat(budget / 15);
+        assert!(super::fits_prompt(&plain, 262_144));
+        let quotes = "\"".repeat(2 * budget);
+        assert!(!super::fits_prompt(&quotes, 262_144));
+    }
+
+    #[test]
+    fn tail_keeps_the_end_and_never_splits_a_character() {
+        assert_eq!(super::tail("short", 64), "short");
+        assert_eq!(super::tail("build ok\nerror: boom", 11), "error: boom");
+        // "가" is three bytes: a cut inside it moves forward to the next character.
+        assert_eq!(super::tail("가나다", 4), "다");
+        assert_eq!(super::tail("가나다", 0), "");
     }
 }

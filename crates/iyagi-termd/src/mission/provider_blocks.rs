@@ -174,7 +174,8 @@ pub(super) enum ProviderBlockAnswer {
 impl MissionService {
     fn provider_block_options(snapshot: &MissionEntities, task: &Task) -> Vec<DecisionOption> {
         let mut options = Vec::new();
-        if task.attempt_count < snapshot.mission.policy.max_attempts_per_task {
+        let spent = term_core::mission::retry::attempts_spent(task, &snapshot.runs);
+        if spent < snapshot.mission.policy.max_attempts_per_task {
             options.push(DecisionOption {
                 id: RETRY_WITH_INSTRUCTION.into(),
                 label: "Retry with an instruction".into(),

@@ -8,6 +8,46 @@ use iyagi_termd_lib::{
 };
 use std::{path::PathBuf, sync::Arc};
 use term_contracts::mission::types::{AuthRoute, Id, RuntimeKind};
+use term_platform::telemetry::{
+    CpuReading, DiskReading, InterfaceReading, MemoryReading, PlatformSource, ProcessReading,
+    SysinfoSource, SystemClock, TelemetrySampler,
+};
+
+/// Host memory fixed by a test; CPU, disks, network and processes stay measured.
+struct PinnedMemory {
+    inner: SysinfoSource,
+    memory: MemoryReading,
+}
+
+impl PlatformSource for PinnedMemory {
+    fn refresh_host(&mut self) {
+        self.inner.refresh_host();
+    }
+    fn refresh_disks(&mut self) -> bool {
+        self.inner.refresh_disks()
+    }
+    fn refresh_networks(&mut self) {
+        self.inner.refresh_networks();
+    }
+    fn refresh_processes(&mut self, pids: &[u32]) {
+        self.inner.refresh_processes(pids);
+    }
+    fn read_memory(&self) -> MemoryReading {
+        self.memory
+    }
+    fn read_cpu(&self) -> CpuReading {
+        self.inner.read_cpu()
+    }
+    fn read_disks(&self) -> Vec<DiskReading> {
+        self.inner.read_disks()
+    }
+    fn read_interfaces(&self) -> Vec<InterfaceReading> {
+        self.inner.read_interfaces()
+    }
+    fn read_process(&self, pid: u32) -> Option<ProcessReading> {
+        self.inner.read_process(pid)
+    }
+}
 
 #[derive(Parser)]
 struct Cli {
@@ -104,6 +144,29 @@ fn main() {
             },
         ),
     ));
+    // `<data_dir>/fixed-memory` holds "<total> <available>" in bytes: a test whose
+    // subject is admission math must not depend on the machine it runs on.
+    if let Ok(text) = std::fs::read_to_string(state.paths.root().join("fixed-memory")) {
+        let bytes: Vec<u64> = text
+            .split_whitespace()
+            .map(|value| value.parse().expect("fixed memory bytes"))
+            .collect();
+        let source = PinnedMemory {
+            inner: SysinfoSource::new(),
+            memory: MemoryReading {
+                total_bytes: bytes[0],
+                available_bytes: bytes[1],
+                used_bytes: bytes[0] - bytes[1],
+                swap_used_bytes: 0,
+            },
+        };
+        let mut sampler =
+            TelemetrySampler::with_source(Arc::new(SystemClock::new()), Box::new(source));
+        let now = state.now_ms();
+        let sample = sampler.poll_host(now);
+        *state.host.lock().unwrap() = (Some(sample), now);
+        *state.telemetry.lock().unwrap() = sampler;
+    }
     let code = runtime.block_on(daemon.run());
     runtime.shutdown_background();
     std::process::exit(code);

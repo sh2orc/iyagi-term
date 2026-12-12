@@ -458,6 +458,27 @@
 - OpenCode: `OPENCODE_DISABLE_CLAUDE_CODE`와 `OPENCODE_DISABLE_EXTERNAL_SKILLS`를 추가했다. 설치 버전 1.18.30 번들에서 두 설정 이름과, 기존 `OPENCODE_DISABLE_PROJECT_CONFIG`가 프로젝트 지시 파일·설정 탐색을 끄는 조건을 확인했다.
 - 연결 보류: 같은 시각 다른 작업이 Mission 계약·service·execution·Git helper를 변경 중이어서 `RoleInstruction` wire 타입, `Mission.role_instructions`, start 고정, Run 문맥 전달, TS 생성 타입은 넣지 않았다. 따라서 현재 제품에서 역할 지시문은 아직 적용되지 않는다.
 - 검증: 사용자 요청에 따라 cargo 빌드·시험과 명세 검사 스크립트를 실행하지 않았다. 추가한 단위 시험(role_files 7개, Codex instructionSources 1개)과 parity 시험은 미실행이다.
+- Mission 연결(2026-12-11): `RoleInstruction` wire 타입과 `Mission.role_instructions`(비어 있으면 생략, TS optional)를 추가했다. `mission.control(start)`가 binding 검사 뒤 `policy.allowed_roles ∪ role_bindings[].role`의 파일을 base commit에서 읽어 `text/markdown` 미션 artifact로 저장하고 첫 Lead task와 같은 트랜잭션에 기록한다. 잘못된 항목은 `INVALID_ARGUMENT`+`role_instruction_invalid`로 거절하며 미션·작업을 바꾸지 않는다. Run 문맥 JSON의 `role_instructions`에는 그 task 역할의 항목 하나만 artifact 검사 경로로 읽어 넣고, 고정 prompt에 우선순위 문장을 추가했다. 검증: role_files 단위 7개, 실제 actor로 고정·자기 역할만 전달·시작 후 checkout 변경 무시와 symlink 거절을 확인하는 시험 2개, ts-rs 재생성 결과와 `src/generated` 일치. UI 표시·시작 전 미리보기(10 §6.1)는 남아 있다.
+
+### 50. 오케스트레이터 검토 수정(2026-12-11)
+
+명세와 코드를 대조한 검토에서 확인된 결함만 고쳤다. 항목마다 수정 전 실패를 재현하는 시험을 함께 넣었다.
+
+- 엔진: 승인 요청·product 질문 결정을 blocking=false로 만든다. 묻는 task만 awaiting_input으로 기다리고 독립 task는 계속 dispatch된다(02 §3). 취소된 task에 늦게 온 승인 요청·연결 끊김이 task를 되살리지 않는다. 결정 답변으로 중단하면 다른 열린 결정은 같은 트랜잭션에서 obsolete가 되고, 끝난 미션의 결정 답변은 `mission_not_active`로 거절한다. 한도 확대는 한도별로 해당 Budget 결정만 obsolete로 만든다. 실패한 검증은 수정된 후보의 새 검증이 만들어질 때 superseded가 되어 미션이 Validating에 멈추지 않는다.
+- 시간·동시 실행: 사용자의 승인 답변을 기다린 시간은 Run 시간 한도에 들어가지 않는다(`run_active`와 같은 규칙). 미션당 동시 실행은 policy가 허용하는 상한(ceiling 8)까지 적용하며 기본값 4에 묶이지 않는다(02 §9).
+- 저장: 변경 목록이 16 KiB event 예산을 넘는 트랜잭션은 목록을 `application/json` artifact로 저장하고 changes_ref로 기록한다(01 §2). 전에는 entity 약 170개를 넘는 취소·계획 적용이 영원히 커밋되지 않았다.
+- 작업 공간: `git apply --3way`가 색인 충돌 없이 전체를 거절하면 실패한 경로만 충돌로 남기고 나머지 파일을 다시 적용한다. 전에는 해결 뒤 그 후보가 적용된 것으로 기록되면서 나머지 파일이 빠졌다. capture는 변경된 symlink가 작업 공간뿐 아니라 task의 허용 경로 안을 가리키는지도 검사한다(04 §3 2단계). 데몬의 Git 명령은 `GIT_OPTIONAL_LOCKS=0`으로 사용자 index lock을 잡지 않는다.
+- 어댑터: 1 MiB를 넘는 출력 줄은 잘린 앞부분이 전달되기 전에 잘림으로 기록되어 Codex Run이 연결 끊김 대신 RESULT_INVALID로 끝난다(수정 전에는 시험이 끝나지 않았다). Claude 자가 진단은 실제 인증 실행 argv가 넘기는 플래그 14개를 검사하고(쓰지 않는 `--allowedTools`/`--disallowedTools` 제거, `--tools`·`--permission-prompts` 등 추가) argv와의 일치를 시험으로 묶었다(11 §6). Claude는 system/init의 모델을 ModelObserved로 보고해 Run에 관측 모델이 남는다. OpenCode의 decline 선택지는 permission reject로 전달된다. 이 기계의 자가 진단 실패(`local_probe_failed`)는 출시 증거 외의 다른 증거 층으로 다시 열리지 않는다(11 §4).
+- 계약·브리지: Tauri `bridge_rpc`가 O1 오류 코드와 details를 그대로 webview에 전달하고 binding.probe·runtime.detect 시간 제한을 30초로 늘렸다. plan.apply의 멱등 지문은 정규화한 params로 계산해 같은 요청의 재전송이 충돌로 거절되지 않는다. 준비 중 실패한 Run은 작업 공간 writer 점유를 풀어 준다.
+- 명세 정합: 02 §4 dispatch 단계의 "mission 4"를 `policy.max_parallel_runs`(기본 4, ceiling 8)로 고쳐 §9와 맞췄다. 최초 import부터 있던 `mission_cap_remains_four…` 시험은 ceiling 규칙(정책 20 → 8)으로 바꿨다.
+- 검증(2026-12-11, macOS arm64): iyagi-termd 통합 시험 mission_actor 184·dispatch 28·rpc 10·workflow 13·e2e 19(+1 ignored)·opencode 26·codex 19·claude 9·exec 37·workspace 24, term-core mission_engine_core 18·term-storage mission_storage 12·term-contracts mission_contracts 6 모두 통과. iyagi-termd lib 786개 중 783 통과, 실패 3개는 같은 시각 다른 작업이 새로 추가한 `gpu_inventory.rs`(미추적 파일)의 시험으로 단독 실행 시 6/6 통과한다. `verify_spec.py` 통과. cargo fmt·clippy는 실행하지 않았다.
+- 남은 것: 명세 08 §3의 내부 도구, 전이표의 사소한 차이, Claude 종료가 actor 스레드를 잠시 막는 문제, Codex 승인 질문에서 이유·호스트 문맥이 빠지는 문제는 고치지 않았다.
+
+### 51. 오케스트레이터 추가 검토(2026-12-12)
+
+- 어댑터: Codex 명령 승인 질문에 provider가 보낸 `networkApprovalContext`(프로토콜·host), `grantRoot`(세션 동안의 쓰기 범위 확대), `reason`을 붙인다. 전에는 관리 네트워크 승인이 "(unknown command) @ ?"로만 보여 사용자가 어느 host를 허용하는지 알 수 없었다. Claude `close`는 stop ladder(interrupt 10초 + kill 5초)를 별도 스레드에서 돌린다. 첫 호출만 최대 0.25초 기다리고, 이후 재호출은 즉시 답한다. 전에는 interrupt를 무시하는 CLI의 시간 초과·취소 처리에서 모든 미션을 처리하는 actor 스레드가 10~15초 멈췄다(수정 전 실패를 재현하는 시험 포함). daemon 종료 때 0.25초 안에 끝나지 않은 Claude Run은 Codex와 같이 Disconnected로 기록되어 재시작 복구 경로로 간다.
+- 상태 전이표 측정: `states.json`(`states.rs` `can_transition`)은 계약 시험 외에는 어디에서도 강제되지 않는다. 저장 계층에 임시 계측을 넣고 미션 시험 전체를 돌려 엔진이 표에 없는 전이 13종을 쓰는 것을 확인했다. 모두 같은 트랜잭션에서 중간 상태를 생략하는 의도된 단축이다. 예: live run 0인 pause의 running→paused, dispatch의 planned→running, 미전송 실패의 running→ready, 명령 종료 뒤 검증 Run의 running→cancelled. 그중 미션 running→paused와 Run running→cancelled는 cases.json S05·S20이 금지한다. 명세를 단축에 맞출지 엔진을 표에 맞출지는 결정이 필요해 바꾸지 않았다. 종료 상태를 다시 여는 전이는 시험 fixture의 seed에서만 나왔다.
+- 검증(2026-12-12, macOS arm64): mission_actor 206·dispatch 33·rpc 10·workflow 13·e2e 23(+1 ignored)·exec 38(+2 ignored)·workspace 24, lib mission 50·Codex 승인 11 통과. 재호출 대기 제거 뒤 Claude 관련 exec 3·mission_claude 9를 다시 통과했다. cargo fmt·clippy는 실행하지 않았다.
 
 ## 아직 완료되지 않은 경로
 
@@ -468,7 +489,7 @@
 5. 확인된 작업/계획/인증 실패의 사용자 재시도·실패 종료 결정, 의존 작업 차단, 작업 요청 미전송이 증명된 transient failure의 지연 재시도와 잘못된 계획의 제한된 형식 수리, 필수 작업 실패의 Lead 대체 계획과 복구 소진 후 종료 확인을 연결했다. 충돌 후보 제외와 필수 대체 계획은 위 37절에서 연결했다. 그 밖의 이미 접수된 실행의 외부 영향 평가를 통한 자동 재시도, 임의 통합 입력 변경과 나머지 phase 전이의 완결성은 남아 있다. 선택 작업 대기/취소와 필수 취소의 명시적 재시도·대체 계획은 위 36절에서 연결했다. 통합의 불명 workspace는 명세에 따라 재사용하지 않으며 위 35절의 새 workspace 재구성과 명시적 영향 확인을 연결했다. 여러 필수 리뷰의 완료를 기다리는 조건과 기존 검증/리뷰의 수정 사이클은 유지한다.
 6. 검증 명령과 통합 subprocess는 영속 Exec에 연결했다. macOS verifier의 환경·네트워크·입력 쓰기 차단은 47절에서 연결했다. 신규 저장소 identity 중복 등록은 48절에서 막았다. 모호한 legacy ID의 명시적 병합, LFS/특수 파일 지원, 대용량 출력/patch의 전체 자원 상한, 다른 OS의 격리 실행기와 검증 준비 Git·출력 디스크의 전체 강제 한도는 남아 있다. 통합 helper의 결과 byte 제한은 Git patch와 manifest 생성 중 전체 메모리 상한을 보장하지 않는다.
 7. 설정 편집/오류 복구의 나머지 UX, 활동 로그의 장기 artifact 보존 비용, OS·CLI·인증 조합별 실제 호환성과 릴리스 검증.
-8. 역할 지시문(49절, 10 명세): Mission 연결(wire 타입·start 고정·Run 문맥·TS 생성 타입·UI 표시), Codex 구독 경로의 사용자 지시·skill 관측 기록, OpenCode 작업 공간 skill 탐색 확인, 세 runtime의 실제 격리 증거가 남아 있다.
+8. 역할 지시문(49절, 10 명세): Mission 연결은 2026-12-11에 완료했다. UI 표시·시작 전 미리보기, Codex 구독 경로의 사용자 지시·skill 관측 기록, OpenCode 작업 공간 skill 탐색 확인, 세 runtime의 실제 격리 증거가 남아 있다.
 
 위 항목이 남아 있으므로 전체 기능을 완료 또는 production-ready로 판정하지 않는다. 자동 시험 통과와 실제 provider 호환성 검증은 별도 증거다.
 

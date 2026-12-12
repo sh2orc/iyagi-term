@@ -6,16 +6,20 @@
 //! share the same transaction discipline.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use term_contracts::ids::U64String;
 use term_contracts::mission::error::{MissionErrorCode, MissionErrorDetails, MissionRpcError};
 use term_contracts::mission::types::{
-    Decision, DecisionKind, DecisionOption, DecisionState, Entity, Id, Message, MessageDelivery,
-    MessageRole, Mission, MissionEventType, Run, RunDispatchState, RunState, Task, TaskState,
+    Binding, Decision, DecisionKind, DecisionOption, DecisionState, Entity, Id, Message,
+    MessageDelivery, MessageRole, Mission, MissionEventType, Run, RunDispatchState, RunState, Task,
+    TaskState,
 };
+use term_contracts::snapshot::QueueReason;
 use term_core::mission::scheduler::{self, CapLimits, MissionSlice, SkipReason};
+use term_core::AdmissionRequest;
 use term_storage::mission::types::OutboxOperation;
 use term_storage::mission::types::{ApplyMissionTransition, ApplyMode, OutboxIntent};
 
@@ -24,6 +28,142 @@ use super::service::MissionService;
 /// Budget-decision option that only routes the UI to the policy editor.
 /// Answering it would change nothing, so decision.answer rejects it.
 pub(super) const ADJUST_LIMITS: &str = "adjust_limits";
+
+/// Host admission asked before a Run is created (02 §6 step 5). The exec
+/// ledger still reserves at spawn; asking first keeps a task `ready` instead
+/// of spending an attempt on a launch the host would refuse (02 §3).
+pub struct HostAdmission {
+    supervisor: Arc<crate::exec::ExecSupervisor>,
+    disk: Option<Box<dyn Fn() -> Option<(u64, u64)> + Send + Sync>>,
+    waiting: Option<WaitReason>,
+}
+
+impl HostAdmission {
+    pub fn new(supervisor: Arc<crate::exec::ExecSupervisor>) -> Self {
+        Self {
+            supervisor,
+            disk: None,
+            waiting: None,
+        }
+    }
+
+    /// Also hold dispatch while `probe` reports the disk under the workspaces
+    /// below its floor as `(free, floor)` bytes. A worktree that cannot be
+    /// written fails its Run in preparation, which spends the attempt and asks
+    /// the user. `None` (room, or no reading) admits.
+    pub fn with_disk(
+        mut self,
+        probe: impl Fn() -> Option<(u64, u64)> + Send + Sync + 'static,
+    ) -> Self {
+        self.disk = Some(Box::new(probe));
+        self
+    }
+
+    /// Why the last pass left ready work undispatched, when the host was the reason.
+    pub fn waiting(&self) -> Option<WaitReason> {
+        self.waiting
+    }
+}
+
+/// Why dispatch held a launch: the exec ledger's verdict, or the workspace
+/// disk below the daemon's floor, which no `QueueReason` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitReason {
+    Exec(QueueReason),
+    Disk { free_bytes: u64 },
+}
+
+/// The first launch a dispatch pass held off the host, with the numbers the
+/// queue wording needs (04-ui §7). A host wait is no mission event, so
+/// `host.info` carries it as `mission_wait_v1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostWait {
+    pub reason: WaitReason,
+    /// Launches the verdict counted: reserved execs plus committed, unspawned Runs.
+    pub active: usize,
+    /// The held launch's reservation; for a disk wait, the floor.
+    pub need_bytes: u64,
+}
+
+impl HostWait {
+    pub fn wire(&self) -> serde_json::Value {
+        let mut wire = json!({"active": self.active, "need_bytes": self.need_bytes.to_string()});
+        match self.reason {
+            WaitReason::Exec(reason) => wire["reason"] = json!(reason),
+            WaitReason::Disk { free_bytes } => {
+                wire["reason"] = json!("WAIT_DISK_HEADROOM");
+                wire["free_bytes"] = json!(free_bytes.to_string());
+            }
+        }
+        wire
+    }
+}
+
+/// One dispatch pass's view of the host: the ledger plus launches committed
+/// but not spawned yet, which the ledger only learns of at spawn.
+struct HostGate {
+    supervisor: Arc<crate::exec::ExecSupervisor>,
+    pending: Vec<AdmissionRequest>,
+    /// `(free, floor)` read once per pass; see [`HostAdmission::with_disk`].
+    disk_short: Option<(u64, u64)>,
+    held: Option<HostWait>,
+}
+
+impl HostGate {
+    fn admit(&mut self, request: AdmissionRequest) -> bool {
+        let (reason, need_bytes) = match self.disk_short {
+            Some((free_bytes, floor)) => (WaitReason::Disk { free_bytes }, floor),
+            None => match self.supervisor.admission_preview(request, &self.pending) {
+                // Waiting never clears an unschedulable request: let its start fail visibly.
+                QueueReason::Admit | QueueReason::ResourceUnschedulable => {
+                    self.pending.push(request);
+                    return true;
+                }
+                reason => (WaitReason::Exec(reason), request.reservation_bytes),
+            },
+        };
+        self.held.get_or_insert(HostWait {
+            reason,
+            active: self.supervisor.ledger().active_count() + self.pending.len(),
+            need_bytes,
+        });
+        false
+    }
+}
+
+/// A committed launch the exec ledger has not seen yet and that will spawn
+/// without the user. A paused mission's or a recovery-held unsent Run waits
+/// for a person, so it must not keep other missions off the host meanwhile.
+fn unspawned(snapshot: &super::workflow::MissionEntities, run: &Run) -> bool {
+    use term_contracts::mission::types::MissionState;
+    run.exec_id.is_none()
+        && match run.state {
+            RunState::Starting => true,
+            RunState::Prepared => {
+                snapshot.mission.state == MissionState::Running
+                    && snapshot
+                        .tasks
+                        .iter()
+                        .any(|task| task.id == run.task_id && task.state == TaskState::Running)
+            }
+            _ => false,
+        }
+}
+
+/// What a Run asks of the exec ledger: its binding's policy, or the fixed
+/// estimate deterministic commands reserve (verification_exec, integration_exec).
+fn admission_request(binding: Option<&Binding>) -> AdmissionRequest {
+    binding.map_or(
+        AdmissionRequest {
+            reservation_bytes: 512 << 20,
+            cpu_slots: 1,
+        },
+        |binding| AdmissionRequest {
+            reservation_bytes: binding.resource_policy.reservation_bytes.get(),
+            cpu_slots: binding.resource_policy.cpu_slots,
+        },
+    )
+}
 
 pub(super) fn phase_allows(mission: &Mission, task: &Task) -> bool {
     use term_contracts::mission::types::{Phase, TaskKind};
@@ -43,6 +183,14 @@ impl MissionService {
     /// stopping missions. The guard prevents two daemon ticks reserving the
     /// same global capacity from independent snapshots.
     pub fn dispatch_tick(&self) -> Result<usize, MissionRpcError> {
+        self.dispatch_tick_with(None)
+    }
+
+    /// [`Self::dispatch_tick`] that also asks the host before each start.
+    pub fn dispatch_tick_with(
+        &self,
+        host: Option<&mut HostAdmission>,
+    ) -> Result<usize, MissionRpcError> {
         self.checkpoint_time()?;
         self.reconcile_unknown_runs()?;
         self.reconcile_cost_blocks()?;
@@ -117,6 +265,7 @@ impl MissionService {
                 state: snapshot.mission.state,
                 policy: &snapshot.mission.policy,
                 ready_tasks: ready,
+                runs: &snapshot.runs,
                 live_runs: snapshot
                     .runs
                     .iter()
@@ -151,10 +300,25 @@ impl MissionService {
                 || (s.state == M::Running && !s.ready_tasks.is_empty())
         });
         self.idle.record_dispatch_pass(waiting, next_deadline);
+        let mut gate = host.as_ref().map(|host| HostGate {
+            supervisor: host.supervisor.clone(),
+            pending: snapshots
+                .iter()
+                .flat_map(|snapshot| {
+                    let runs = snapshot.runs.iter();
+                    runs.filter(move |run| unspawned(snapshot, run))
+                })
+                .map(|run| admission_request(run.binding_snapshot.as_ref()))
+                .collect(),
+            disk_short: host.disk.as_ref().and_then(|probe| probe()),
+            held: None,
+        });
         let mut dispatched = 0;
         for (choice, verdict) in scheduler::select_dispatches(&mut slices, CapLimits::default()) {
             let result = match verdict {
-                scheduler::DispatchVerdict::Dispatch(_) => self.commit_dispatch(&choice),
+                scheduler::DispatchVerdict::Dispatch(_) => {
+                    self.commit_dispatch(&choice, gate.as_mut())
+                }
                 scheduler::DispatchVerdict::Skip(SkipReason::MissingBinding) => self
                     .block_task(&choice.mission_id, &choice.task_id, "binding_missing")
                     .map(|_| false),
@@ -174,12 +338,39 @@ impl MissionService {
                 Err(error) => return Err(error),
             }
         }
+        if let Some(host) = host {
+            let wait = gate.and_then(|gate| gate.held);
+            *self.host_wait.lock().unwrap_or_else(|p| p.into_inner()) = wait;
+            // A host wait is no mission event: log each change of reason once.
+            let held = wait.map(|wait| wait.reason);
+            if host.waiting != held {
+                match held {
+                    Some(reason) => {
+                        tracing::info!(?reason, "mission dispatch is waiting for host admission")
+                    }
+                    None => tracing::info!("mission dispatch no longer waits for host admission"),
+                }
+                host.waiting = held;
+            }
+        }
         Ok(dispatched)
+    }
+
+    /// Why mission work is held off the host, if it is: what the last dispatch pass
+    /// held, or else a deterministic command the host refused at spawn.
+    pub fn host_wait(&self) -> Option<HostWait> {
+        let dispatch = *self.host_wait.lock().unwrap_or_else(|p| p.into_inner());
+        let launches = self.launch_waits.lock().unwrap_or_else(|p| p.into_inner());
+        dispatch.or_else(|| launches.values().next().copied())
     }
 
     /// Re-read after every prior dispatch, then commit the complete binding,
     /// task, Run, counter, and start intent atomically.
-    fn commit_dispatch(&self, choice: &scheduler::DispatchChoice) -> Result<bool, MissionRpcError> {
+    fn commit_dispatch(
+        &self,
+        choice: &scheduler::DispatchChoice,
+        host: Option<&mut HostGate>,
+    ) -> Result<bool, MissionRpcError> {
         let snapshot = super::workflow::load_entities(&self.storage, &choice.mission_id)?;
         let mission = &snapshot.mission;
         if mission.state != term_contracts::mission::types::MissionState::Running {
@@ -262,6 +453,12 @@ impl MissionService {
             binding.as_ref(),
         ) {
             self.block_cost(&snapshot, task, reason)?;
+            return Ok(false);
+        }
+        // Last, so a rate-limit or cost block keeps its own reason. A host that cannot take
+        // the launch yet leaves the task ready with no Run, attempt or event (02 §3); the
+        // actor keeps ticking while ready work exists.
+        if host.is_some_and(|gate| !gate.admit(admission_request(binding.as_ref()))) {
             return Ok(false);
         }
         let run_id = Id::generate();
@@ -587,6 +784,21 @@ impl MissionService {
             })?;
         let snapshot = super::workflow::load_entities(&self.storage, &params.mission_id)?;
         let mission = snapshot.mission.clone();
+        // A finished mission takes no answers: a late "revise" would add work to it.
+        if matches!(
+            mission.state,
+            term_contracts::mission::types::MissionState::Completed
+                | term_contracts::mission::types::MissionState::Failed
+                | term_contracts::mission::types::MissionState::Cancelled
+        ) {
+            return Err(super::service::MissionService::with_reason(
+                MissionRpcError::new(
+                    MissionErrorCode::InvalidState,
+                    "the mission has ended; its decisions can no longer be answered",
+                ),
+                "mission_not_active",
+            ));
+        }
         let decision = snapshot
             .decisions
             .iter()
@@ -820,8 +1032,19 @@ impl MissionService {
             || (failure
                 && params.option_id.as_deref() == Some(super::failures::STOP_FAILED_MISSION))
         {
+            // Stopping retires every other open question too (as mission cancel does).
+            for other in snapshot
+                .decisions
+                .iter()
+                .filter(|d| d.state == DecisionState::Open && d.id != decision.id)
+            {
+                let mut other = other.clone();
+                other.state = DecisionState::Obsolete;
+                transition.upserts.push(Entity::Decision(Box::new(other)));
+            }
             for entity in &mut transition.upserts {
                 if let Entity::Mission(m) = entity {
+                    m.open_decision_count = 0;
                     m.state = term_contracts::mission::types::MissionState::Stopping;
                     if failure {
                         m.failure_code = snapshot

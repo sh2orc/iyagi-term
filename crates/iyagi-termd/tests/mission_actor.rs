@@ -78,6 +78,12 @@ mod mission_exec_recovery;
 #[path = "support/mission_capability_gate.rs"]
 mod mission_capability_gate;
 
+#[path = "support/mission_host_wait.rs"]
+mod mission_host_wait;
+
+#[path = "support/mission_report_handoff.rs"]
+mod mission_report_handoff;
+
 #[path = "support/mission_provider_blocks.rs"]
 mod mission_provider_blocks;
 
@@ -160,12 +166,30 @@ impl Rig {
         recover_unsent: bool,
         clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
     ) -> Self {
+        Self::build(automatic, command_argv, recover_unsent, clock, &[])
+    }
+    /// Extra repository files committed into the base before start.
+    fn with_base_files(automatic: bool, command_argv: &[&str], files: &[(&str, &[u8])]) -> Self {
+        Self::build(automatic, command_argv, true, None, files)
+    }
+    fn build(
+        automatic: bool,
+        command_argv: &[&str],
+        recover_unsent: bool,
+        clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
+        base_files: &[(&str, &[u8])],
+    ) -> Self {
         // 모든 생성 경로가 지나는 깔때기이므로 여기서 동시 허가를 얻는다.
         let _permit = acquire_rig_permit();
         let dir = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         git(repo.path(), &["init", "-q"]);
         std::fs::write(repo.path().join("base.txt"), "original\n").unwrap();
+        for (path, body) in base_files {
+            let path = repo.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
         git(repo.path(), &["add", "."]);
         git(repo.path(), &["commit", "-qm", "base"]);
         let base = git(repo.path(), &["rev-parse", "HEAD"]);
@@ -535,7 +559,9 @@ fn manual_plan_stays_blocked_until_a_user_adopts_the_proposal() {
         actor.tick().unwrap();
     }
     assert_eq!(seen.lock().unwrap().len(), 1);
-    let proposal = snapshot.decisions[0].question_ref.clone();
+    let mut proposal = serde_json::to_value(&snapshot.decisions[0].question_ref).unwrap();
+    // A field the typed params drop must not make the identical retry a conflict.
+    proposal["client_note"] = json!("ignored by the daemon");
     let params = json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":snapshot.mission.revision,"proposal_ref":proposal});
     let result = rpc(
         &rig.service,
@@ -614,6 +640,9 @@ fn review_repair_creates_a_new_candidate_and_repeats_verification_and_review() {
             })));
         }
         if kind == "plan" && ctx["plan_revision"] == 1 {
+            // The repair planner cannot open the finding's evidence artifact (08 §3).
+            let objective = ctx["objective"].as_str().unwrap();
+            assert!(objective.contains("Expected corrected API content."));
             let spec=serde_json::from_value(json!({"local_key":"repair_api","title":"Repair API","kind":"implement","role":"builder","required":true,"parent_key":null,"depends_on_keys":[],"objective_text":"Correct api.txt on the reviewed candidate","requirement_ids":[ctx["requirements"][0]["id"]],"input_artifact_ids":[],"allowed_paths":["api.txt"],"expected_outputs":["patch"],"verification_ids":[],"specialty":null,"binding_id":null,"replacement_of":null})).unwrap();
             return Ok(scripted(script(ProviderResult::Plan {
                 based_on_plan_revision: 1,
@@ -696,6 +725,124 @@ fn review_repair_creates_a_new_candidate_and_repeats_verification_and_review() {
     assert_eq!(git(rig.repo.path(), &["rev-parse", "HEAD"]), rig.base);
 }
 
+/// 02 §3: a task waiting for an approval holds only itself; a task that
+/// becomes ready meanwhile still runs.
+#[test]
+fn an_open_approval_does_not_stop_independent_work() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let normal = factory(Arc::new(Mutex::new(vec![])));
+    let waiting: AdapterFactory = Arc::new(move |run| {
+        let ctx = context(run);
+        let kind = ctx["task_kind"].as_str().unwrap();
+        if kind == "plan" {
+            let tasks = [("api", vec![]), ("ui", vec![]), ("docs", vec!["ui"])]
+                .iter()
+                .map(|(key, after)| serde_json::from_value(json!({"local_key":key,"title":format!("Write {key}"),"kind":"implement","role":"builder","required":true,"parent_key":null,"depends_on_keys":after,"objective_text":format!("Create {key}.txt"),"requirement_ids":[ctx["requirements"][0]["id"]],"input_artifact_ids":[],"allowed_paths":[format!("{key}.txt")],"expected_outputs":["patch"],"verification_ids":[],"specialty":null,"binding_id":null,"replacement_of":null})).unwrap())
+                .collect();
+            return Ok(scripted(script(ProviderResult::Plan {
+                based_on_plan_revision: ctx["plan_revision"].as_u64().unwrap() as u32,
+                tasks,
+                retire_task_ids: vec![],
+                rationale_text: "docs follows ui.".into(),
+            })));
+        }
+        if kind == "implement" && ctx["task_contract"]["allowed_paths"][0] == "api.txt" {
+            return Ok(scripted(FakeScript {
+                steps: vec![
+                    FakeStep::Started {
+                        session_id: Some("fixture".into()),
+                        turn_id: None,
+                    },
+                    FakeStep::Approval {
+                        request_id: "api-approval".into(),
+                        question: "Write api.txt?".into(),
+                    },
+                ],
+                ..Default::default()
+            }));
+        }
+        normal(run)
+    });
+    let mut actor = rig.actor(waiting);
+    rig.tick_until(&mut actor, |s| {
+        s.decisions
+            .iter()
+            .any(|d| d.kind == DecisionKind::Approval && d.state == DecisionState::Open)
+            && s.tasks
+                .iter()
+                .any(|t| t.title == "Write docs" && t.state == TaskState::Succeeded)
+    });
+    assert!(rig.snapshot().decisions.iter().all(|d| !d.blocking));
+    actor.shutdown();
+}
+
+/// A verification that failed on the first candidate must not hold the
+/// repaired candidate in Validating, nor block acceptance, when the Lead's
+/// repair plan adds the fix without retiring the failed task.
+#[test]
+fn a_failed_verification_is_superseded_by_the_repaired_candidates_check() {
+    let rig = Rig::new(
+        true,
+        &["ls-files", "--error-unmatch", "api.txt", "ui.txt", "fix.txt"],
+    );
+    let normal = factory(Arc::new(Mutex::new(vec![])));
+    let repairing: AdapterFactory = Arc::new(move |run| {
+        let ctx = context(run);
+        if ctx["task_kind"] == "plan" && ctx["plan_revision"] == 1 {
+            // The planner cannot open the check's log (08 §3): it must see the command's
+            // own output, here Git naming the missing file on stderr.
+            let objective: Value =
+                serde_json::from_str(ctx["objective"].as_str().unwrap()).unwrap();
+            let logs: Vec<_> = objective["verifications"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v["log_tail"].as_str())
+                .collect();
+            assert_eq!(logs.len(), 1, "one failed check: {objective}");
+            let stderr = logs[0].split("--- stderr").nth(1).expect("stderr section");
+            assert!(stderr.contains("fix.txt"), "{stderr}");
+            let spec=serde_json::from_value(json!({"local_key":"fix","title":"Add fix","kind":"implement","role":"builder","required":true,"parent_key":null,"depends_on_keys":[],"objective_text":"Create fix.txt","requirement_ids":[ctx["requirements"][0]["id"]],"input_artifact_ids":[],"allowed_paths":["fix.txt"],"expected_outputs":["patch"],"verification_ids":[],"specialty":null,"binding_id":null,"replacement_of":null})).unwrap();
+            return Ok(scripted(script(ProviderResult::Plan {
+                based_on_plan_revision: 1,
+                tasks: vec![spec],
+                retire_task_ids: vec![],
+                rationale_text: "Add the file the verification expects.".into(),
+            })));
+        }
+        normal(run)
+    });
+    let mut actor = rig.actor(repairing);
+    rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+    actor.shutdown();
+    let snapshot = rig.snapshot();
+    let mut checks: Vec<_> = snapshot
+        .tasks
+        .iter()
+        .filter(|t| t.kind == TaskKind::Verify)
+        .map(|t| (t.ordinal, t.state))
+        .collect();
+    checks.sort_by_key(|(ordinal, _)| *ordinal);
+    assert_eq!(
+        checks.iter().map(|(_, state)| *state).collect::<Vec<_>>(),
+        [TaskState::Superseded, TaskState::Succeeded]
+    );
+    assert_eq!(snapshot.verifications.len(), 2, "the failed run stays as history");
+    let current: Vec<_> = snapshot
+        .verifications
+        .iter()
+        .filter(|v| Some(&v.candidate_id) == snapshot.mission.candidate_id.as_ref())
+        .map(|v| v.id.clone())
+        .collect();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.accept",
+        json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":snapshot.mission.revision,"candidate_id":snapshot.mission.candidate_id,"acknowledged_verification_ids":current,"human_requirement_ids":[]}),
+    );
+    assert_eq!(rig.snapshot().mission.state, MissionState::Completed);
+}
+
 #[test]
 #[cfg(unix)]
 fn pause_during_verification_preserves_the_new_revision_and_waits_for_completion() {
@@ -757,6 +904,65 @@ fn decision_answer_applies_a_manual_plan_atomically_and_replays_the_response() {
         first
     );
     rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+}
+
+/// Waiting for the user's approval is not run time: a slow answer must
+/// still reach the provider instead of the run being killed as over time.
+#[test]
+fn time_spent_waiting_for_an_approval_answer_is_not_run_time() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let before = rig.snapshot();
+    let mut policy = before.mission.policy.clone();
+    policy.run_time_limit_ms = term_contracts::ids::U64String::new(2_000).unwrap();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.policy.update",
+        json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":before.mission.revision,"policy":policy,"role_bindings":before.mission.role_bindings}),
+    );
+    let factory: AdapterFactory = Arc::new(|_| {
+        Ok(scripted(FakeScript {
+            steps: vec![
+                FakeStep::Started {
+                    session_id: Some("slow-answer".into()),
+                    turn_id: None,
+                },
+                FakeStep::Approval {
+                    request_id: "request-slow".into(),
+                    question: "Read the permitted file?".into(),
+                },
+                FakeStep::Result {
+                    value: ProviderResult::Blocked {
+                        code: "fixture_finished".into(),
+                        report_text: "Approval received.".into(),
+                    },
+                },
+            ],
+            ..Default::default()
+        }))
+    });
+    let mut actor = rig.actor(factory);
+    rig.tick_until(&mut actor, |s| {
+        s.runs.iter().any(|r| r.state == RunState::AwaitingInput)
+    });
+    // The user reads for longer than the whole run limit.
+    let until = Instant::now() + Duration::from_millis(3_000);
+    while Instant::now() < until {
+        actor.tick().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let snapshot = rig.snapshot();
+    assert_eq!(snapshot.runs[0].state, RunState::AwaitingInput);
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.decision.answer",
+        json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":snapshot.mission.revision,"decision_id":snapshot.decisions[0].id,"option_id":"accept","answer_ref":null}),
+    );
+    rig.tick_until(&mut actor, |s| {
+        s.runs.iter().all(|r| r.state == RunState::Succeeded)
+    });
+    actor.shutdown();
 }
 
 #[test]
@@ -906,6 +1112,105 @@ fn recovery_fences_sent_and_acknowledged_runs_without_resending() {
                 "a send parked by recovery stays unknown for good and must not disable the backoff"
             );
         }
+    }
+}
+
+#[test]
+fn unsent_answer_is_closed_once_its_run_ended_or_a_restart_fenced_it() {
+    use iyagi_termd_lib::agent_runtime::AdapterEvent;
+    use term_storage::mission::types::{OutboxOperation, OutboxState};
+    for restart in [false, true] {
+        let rig = Rig::new(true, &["status", "--short"]);
+        rig.service.dispatch_tick().unwrap();
+        let intent = rig
+            .storage
+            .mission_outbox()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let prepared = rig
+            .service
+            .prepare_run(&intent, &rig.dir.path().join("missions"))
+            .unwrap()
+            .unwrap();
+        let (run_id, token) = (prepared.start.run_id.clone(), prepared.start.fencing_token);
+        for event in [
+            AdapterEvent::Started {
+                run_id: run_id.clone(),
+                fencing_token: token,
+                provider_session_id: None,
+                provider_turn_id: None,
+            },
+            AdapterEvent::ApprovalRequested {
+                run_id: run_id.clone(),
+                fencing_token: token,
+                provider_request_id: "request-before-exit".into(),
+                question: "Run the tests?".into(),
+            },
+        ] {
+            rig.service
+                .apply_adapter_event(&rig.id, &event, Some(&prepared.workspace))
+                .unwrap();
+        }
+        let snapshot = rig.snapshot();
+        rpc(
+            &rig.service,
+            &rig.conn,
+            "mission.decision.answer",
+            json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":snapshot.mission.revision,"decision_id":snapshot.decisions[0].id,"option_id":"accept","answer_ref":null}),
+        );
+        let answer = |rig: &Rig| {
+            rig.storage
+                .mission_outbox()
+                .unwrap()
+                .into_iter()
+                .find(|i| i.operation == OutboxOperation::Answer)
+        };
+        assert_eq!(answer(&rig).unwrap().state, OutboxState::Prepared);
+        // The provider turn is gone before the actor claims the answer.
+        if restart {
+            rig.service.recover_on_startup().unwrap();
+        } else {
+            rig.service
+                .apply_adapter_event(
+                    &rig.id,
+                    &AdapterEvent::Failed {
+                        run_id: run_id.clone(),
+                        fencing_token: token,
+                        code: term_contracts::mission::MissionErrorCode::ModelUnavailable,
+                        message: "provider exited".into(),
+                    },
+                    Some(&prepared.workspace),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            answer(&rig).unwrap().state,
+            OutboxState::Prepared,
+            "run end and recovery leave an unsent answer alone"
+        );
+        let mut actor = rig.actor(Arc::new(|_| panic!("a closed answer is never sent")));
+        actor.tick().unwrap();
+        assert!(
+            answer(&rig).is_none(),
+            "an undeliverable answer stays pending (restart: {restart})"
+        );
+        // The UI badges exactly this: the System message the answered decision points at.
+        let stored = rig.storage.mission_snapshot(&rig.id).unwrap().unwrap();
+        let answered = stored.entities.iter().find_map(|e| match e {
+            Entity::Decision(d) if d.state == DecisionState::Answered => {
+                d.answer_message_id.clone()
+            }
+            _ => None,
+        });
+        assert!(stored
+            .entities
+            .iter()
+            .any(|e| matches!(e, Entity::Message(m)
+            if Some(&m.id) == answered.as_ref()
+                && m.role == MessageRole::System
+                && m.delivery == MessageDelivery::Rejected)));
     }
 }
 
@@ -1532,18 +1837,114 @@ fn idle_turns_back_off_on_an_unknown_outbox_row_but_never_on_prepared_or_sending
     );
     // Real Prepared/Sending rows come with a live run; parking this row isolates the outbox
     // rule. A fresh backoff stands in for the wake of the commit that leaves such a row.
-    for state in [OutboxState::Sending, OutboxState::Prepared] {
+    let park = |state| {
         rig.storage
             .set_mission_outbox_state(parked[0].id.clone(), state, parked[0].updated_at.clone())
-            .unwrap();
-        let mut woken = IdleBackoff::default();
-        let ran: Vec<bool> = (0..16).map(|_| actor.turn(&mut woken, gate, 0)).collect();
-        assert!(
-            ran.iter().all(|ran| *ran),
-            "a {state:?} row waited behind the backoff: {ran:?}"
-        );
-    }
+            .unwrap()
+    };
+    park(OutboxState::Sending);
+    let mut woken = IdleBackoff::default();
+    let ran: Vec<bool> = (0..16).map(|_| actor.turn(&mut woken, gate, 0)).collect();
+    assert!(
+        ran.iter().all(|ran| *ran),
+        "a Sending row waited behind the backoff: {ran:?}"
+    );
+    // A Prepared answer whose run already ended is closed unsent by the very next pass.
+    park(OutboxState::Prepared);
+    let mut woken = IdleBackoff::default();
+    assert!(actor.turn(&mut woken, gate, 0));
+    assert!(rig.storage.mission_outbox().unwrap().is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 1, "no turn resent the answer");
+}
+
+#[test]
+fn queued_message_waits_for_the_next_run_without_keeping_the_idle_actor_busy() {
+    use iyagi_termd_lib::mission::actor::IdleBackoff;
+    use term_storage::mission::types::{OutboxOperation, OutboxState};
+    let rig = Rig::new(true, &["ls-files", "--error-unmatch", "api.txt", "ui.txt"]);
+    let control = |action: &str| {
+        rpc(
+            &rig.service,
+            &rig.conn,
+            "mission.control",
+            json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":rig.snapshot().mission.revision,"action":action}),
+        )
+    };
+    control("pause");
+    let mut actor = rig.actor(factory(Arc::new(Mutex::new(vec![]))));
+    rig.tick_until(&mut actor, |s| s.mission.state == MissionState::Paused);
+    assert!(
+        rig.snapshot().runs.is_empty(),
+        "paused before the first run"
+    );
+    let body = b"Also keep a changelog.";
+    let upload = rpc(
+        &rig.service,
+        &rig.conn,
+        "artifact.begin",
+        json!({"request_id":Id::generate(),"mission_id":rig.id,"media_type":"text/plain","bytes":body.len().to_string(),"sha256":format!("{:x}", Sha256::digest(body))}),
+    );
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "artifact.write",
+        json!({"upload_id":upload["upload_id"],"offset":"0","data_b64":base64::engine::general_purpose::STANDARD.encode(body)}),
+    );
+    let body_ref = rpc(
+        &rig.service,
+        &rig.conn,
+        "artifact.commit",
+        json!({"upload_id":upload["upload_id"]}),
+    );
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.message",
+        json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":rig.snapshot().mission.revision,"target_task_id":null,"body_ref":body_ref}),
+    );
+    let queued = |rig: &Rig| {
+        rig.storage
+            .mission_outbox()
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.operation == OutboxOperation::Message)
+            .collect::<Vec<_>>()
+    };
+    let route = queued(&rig);
+    assert_eq!(route.len(), 1);
+    assert_eq!(route[0].state, OutboxState::Prepared);
+    assert_eq!(route[0].payload["mode"], "route");
+    // Only the run-less route row may wait for a wake: a steer bound to a run still needs a pass.
+    let mut steer = route[0].clone();
+    steer.payload["mode"] = json!("steer");
+    assert!(outbox_settled(&route) && !outbox_settled(&[steer]));
+    // Nothing can take the message until the mission resumes: the loop backs off meanwhile.
+    let gate = (true, false, Some(0));
+    let mut backoff = IdleBackoff::default();
+    let mut settling = 0;
+    while actor.turn(&mut backoff, gate, 0) {
+        settling += 1;
+        assert!(settling < 5, "a queued message kept the idle actor busy");
+    }
+    let ran: Vec<bool> = (0..15).map(|_| actor.turn(&mut backoff, gate, 0)).collect();
+    let expected = [vec![false; 6], vec![true], vec![false; 7], vec![true]].concat();
+    assert_eq!(ran, expected, "one full pass per eight turns");
+    assert_eq!(
+        queued(&rig)[0].state,
+        OutboxState::Prepared,
+        "still waiting"
+    );
+    // Resuming is an RPC: it wakes the loop at once, and the message rides the next run.
+    control("resume");
+    assert!(actor.turn(&mut backoff, gate, 0), "the resume waited");
+    let delivered = |rig: &Rig| {
+        let stored = rig.storage.mission_snapshot(&rig.id).unwrap().unwrap();
+        stored.entities.iter().any(|e| {
+            matches!(e, Entity::Message(m)
+                if m.role == MessageRole::User && m.delivery == MessageDelivery::Delivered)
+        })
+    };
+    rig.tick_until(&mut actor, |_| delivered(&rig));
 }
 
 #[test]

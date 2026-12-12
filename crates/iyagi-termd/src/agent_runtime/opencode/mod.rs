@@ -695,7 +695,7 @@ impl OpencodeAdapter {
     pub fn answer(&self, run_id: &Id, request_id: &str, answer: &str) -> DeliveryReceipt {
         let reply = match answer {
             "approve" | "accept" | "once" => "once",
-            "reject" | "deny" => "reject",
+            "reject" | "deny" | "decline" => "reject",
             _ => {
                 return DeliveryReceipt::Rejected {
                     reason: "unsupported permission answer",

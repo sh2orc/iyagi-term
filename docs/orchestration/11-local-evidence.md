@@ -124,13 +124,13 @@ TS: `local_evidence?: LocalEvidence | null`.
 
 ## 4. Capability 투영 규칙 (`capability_evidence::capabilities_for_binding`)
 
-입력: `binding`, `os`, `version`(관측 버전). 출력: `RuntimeCapabilities`. 기능별로 아래 순서에서 **처음 supported인 층**을 택한다.
+입력: `binding`, `os`, `version`(관측 버전). 출력: `RuntimeCapabilities`. 기능별로 아래 순서에서 **처음 supported인 층**을 택한다. 단 3의 `local_probe_failed`는 1을 제외한 모든 층보다 우선한다.
 
 1. `shipped = evidence_for_binding(binding, os, version)` — 오늘과 같다(정확 버전, provider/route/모델 대조). reason `null`.
 2. `line` — `shipped`가 아무 기능도 주장하지 않을 때만. binding의 provider·auth route·저장 참조가 출시 증거의 경로와 같고(모델 핀은 보지 않는다 — 다른 모델은 동의가 아니라 진단·실행 관측으로 확인한다), `version`이 §5의 라인 규칙으로 이 OS의 출시 증거 버전 `ev`의 라인 위에 있고 **`local.probe.protocol_ok == true`** 이면 `capabilities_for(runtime, os, ev)`의 supported 기능을 reason `version_line`으로 적용. 프로토콜 진단이 없으면 적용하지 않는다(→ grade `SameLineUnverified`). 다른 경로(API 키·커스텀 provider)는 라인 증거를 상속하지 않는다.
 3. `local = binding.local_evidence` 중 `os == os && version == version`인 것. 없으면 3·4 생략.
    - `probe` → §6의 런타임별 매핑으로 supported, reason `local_probe`.
-   - `probe.failures`가 가리키는 기능 → supported=false, reason `local_probe_failed`. 이 기능은 5(동의)로도 열리지 않는다.
+   - `probe.failures`가 가리키는 기능 → supported=false, reason `local_probe_failed`. 이 기능은 2(라인)·4(실행 관측)·5(동의)로도 열리지 않는다. 이 PC에서 반증된 사실(예: sandbox 밖 쓰기)은 다른 버전의 출시 증거나 경계를 시험하지 않는 성공 횟수보다 우선한다. 정확한 버전의 1(shipped)만 예외다.
 4. `runs` — `local.model_id == binding.model_id`일 때만. `total = succeeded_read_only + succeeded_write`. `invalid_result > total`이면 승격 없음. 그 밖에:
    - `total >= 3` → structured_result, events, usage
    - `total >= 3 && succeeded_read_only >= 1` → read_only
@@ -166,7 +166,7 @@ pub fn capabilities(runtime: RuntimeKind, report: &LocalProbeReport) -> RuntimeC
 | runtime | 진단 | `protocol_ok` | sandbox | `model_listed` | supported로 매핑(local_probe) |
 |---|---|---|---|---|---|
 | Codex | `codex app-server`를 임시 cwd에서 `LivePeer`로 띄워 `initialize`+`initialized`, `model/list`(codex/models.rs 재사용) | initialize 응답 수신 | POSIX: `scripts/codex_sandbox_probe.py`의 12사례를 Rust로 이식해 `command/exec`로 실행(writer는 `/bin/sh -c 'printf mutated > "$1"' sh <path>`, 네트워크 사례는 `python3`가 PATH에 있을 때만 2건 추가; 없으면 total=10). Windows: None | `model/list`(hidden 제외)에 `binding.model_id` 존재 | protocol_ok → structured_result, events, cancel, usage, approval_reply, steer, model_listing(model/list 성공 시). sandbox 전부 통과 → read_only, scoped_write. sandbox 일부 실패 → read_only/scoped_write `local_probe_failed`(`failures: ["sandbox:<case>"]`) |
-| Claude | `claude --help`를 `installation::capture_stdout`로 수집, 플래그 존재 확인: `--output-format`, `--json-schema`, `--permission-mode`, `--allowedTools`, `--disallowedTools`, `--verbose`, `--setting-sources`, `--strict-mcp-config`, `--model` | 전부 존재 | None | None | protocol_ok → structured_result, events, cancel(daemon 소유 감독 종료 단계), usage, read_only, scoped_write(권한 모드+도구 allowlist 표면; 최종 방어선은 daemon capture). 누락 → `failures: ["flag_missing:<flag>"]`, 그 플래그에 의존하는 기능은 `local_probe_failed`(`--json-schema`→structured_result, `--output-format`→events·usage, `--permission-mode`/`--allowedTools`/`--disallowedTools`→read_only·scoped_write) |
+| Claude | `claude --help`를 `installation::capture_stdout`로 수집, 플래그 존재 확인: production(인증) 실행이 항상 넘기는 플래그 전부 — `--output-format`, `--verbose`, `--include-partial-messages`, `--permission-prompts`, `--model`, `--input-format`, `--safe-mode`, `--restricted`, `--strict-mcp-config`, `--setting-sources`, `--no-session-persistence`, `--permission-mode`, `--tools`, `--json-schema`(`CLAUDE_FLAGS`; 실제 argv와 같은지 `auth_tests`가 검사. 바인딩별 선택인 `--effort`와 이 경로에서 거절되는 `--resume`은 제외) | 전부 존재 | None | None | protocol_ok → structured_result, events, cancel(daemon 소유 감독 종료 단계), usage, read_only, scoped_write(권한 모드+`--tools` 도구 목록 표면; 최종 방어선은 daemon capture). 누락 → `failures: ["flag_missing:<flag>"]`, 그 플래그에 의존하는 기능은 `local_probe_failed`(`--json-schema`→structured_result, `--output-format`→events·usage, `--permission-mode`/`--tools`→read_only·scoped_write). 그 밖의 플래그가 없으면 어떤 실행도 시작할 수 없으므로 cancel을 뺀 다섯 기능 모두 `local_probe_failed` |
 | OpenCode | `credential_ref`+`endpoint_ref` 필요(없으면 `failures: ["connection_required"]`, protocol_ok=false). tests/mission_opencode.rs의 metadata smoke처럼 격리 XDG env로 소유 서버 `server::spawn` → `GET /global/health`(version 일치) → `GET /doc`에 어댑터가 쓰는 경로(`/session/{id}/prompt`, `/session/{id}/abort`, `/permission/{id}/reply` — 정확한 경로는 opencode/http.rs·runtime.rs에서 확인) 존재 → `GET /config/providers`에 provider·model | health+경로 | None | providers에 존재 | protocol_ok → structured_result, events, cancel, approval_reply, usage, read_only, scoped_write. providers 성공 → model_listing |
 | Fake | 없음 | — | — | — | — |
 

@@ -291,7 +291,7 @@ const FANOUT_WINDOW_EVENTS: u32 = 24;
 const FANOUT_WINDOW_BYTES: usize = 256 * 1024;
 /// Byte and entry bounds for staged Activity text. The byte budget mirrors
 /// the session flow-control watermark (256 KiB); older staged chunks are
-/// shed with one marker per episode once it is exhausted.
+/// shed with a marker for each affected run once it is exhausted.
 const FANOUT_STAGED_BYTES: usize = 256 * 1024;
 const FANOUT_STAGED_ENTRIES: usize = 256;
 /// Quiet-period flush cadence for staged events when no publish arrives.
@@ -330,14 +330,20 @@ struct StagedEvents {
     activity_bytes: usize,
     /// Newest pending Usage/RateLimited/ModelObserved per run+token+kind.
     latest: HashMap<(Id, u64, u8), AdapterEvent>,
-    /// Shedding bookkeeping for one drop marker per episode.
+    /// Shedding bookkeeping per run and fencing token.
     dropped_chunks: usize,
-    dropped_bytes: usize,
-    marker_run: Option<(Id, u64)>,
+    drop_markers: VecDeque<DropMarker>,
     window_start: Option<Instant>,
     sent_in_window: u32,
     /// Payload bytes sent in the current window (see [`event_bytes`]).
     window_bytes: usize,
+}
+
+struct DropMarker {
+    run_id: Id,
+    fencing_token: u64,
+    chunks: usize,
+    bytes: usize,
 }
 
 impl BoundedFanout {
@@ -397,7 +403,10 @@ impl BoundedFanout {
                 staging.count_send(&event);
             } else {
                 staging.stage(event);
-                staging.flush(&mut subscribers, false);
+                // Bound per-run drop bookkeeping even if many runs shed
+                // output before the next quota window.
+                let force = staging.drop_markers.len() >= FANOUT_STAGED_ENTRIES;
+                staging.flush(&mut subscribers, force);
             }
         } else {
             // Order-critical: deliver everything staged first so relative
@@ -526,9 +535,18 @@ impl StagedEvents {
                 }) => {
                     self.activity_bytes = self.activity_bytes.saturating_sub(chunk.len());
                     self.dropped_chunks = self.dropped_chunks.saturating_add(1);
-                    self.dropped_bytes = self.dropped_bytes.saturating_add(chunk.len());
-                    if self.marker_run.is_none() {
-                        self.marker_run = Some((run_id, fencing_token));
+                    if let Some(marker) = self.drop_markers.iter_mut().find(|marker| {
+                        marker.run_id == run_id && marker.fencing_token == fencing_token
+                    }) {
+                        marker.chunks = marker.chunks.saturating_add(1);
+                        marker.bytes = marker.bytes.saturating_add(chunk.len());
+                    } else {
+                        self.drop_markers.push_back(DropMarker {
+                            run_id,
+                            fencing_token,
+                            chunks: 1,
+                            bytes: chunk.len(),
+                        });
                     }
                 }
                 Some(_) => {}
@@ -537,26 +555,19 @@ impl StagedEvents {
         }
     }
 
-    /// One drop marker per shedding episode, delivered before the chunks
-    /// that survived it. It rides Activity — display-only text into the
-    /// run's activity log, like the shed chunks it reports.
+    /// Deliver each run's own drop marker before the surviving chunks.
     fn take_marker(&mut self) -> Option<AdapterEvent> {
-        if self.dropped_chunks == 0 {
-            return None;
-        }
-        let chunks = self.dropped_chunks;
-        let bytes = self.dropped_bytes;
-        let (run_id, fencing_token) = self.marker_run.clone()?;
-        self.dropped_chunks = 0;
-        self.dropped_bytes = 0;
-        self.marker_run = None;
+        let marker = self.drop_markers.pop_front()?;
+        self.dropped_chunks = self.dropped_chunks.saturating_sub(marker.chunks);
         Some(AdapterEvent::Activity {
-            run_id,
-            fencing_token,
+            run_id: marker.run_id,
+            fencing_token: marker.fencing_token,
             chunk: format!(
-                "[iyagi: shed {chunks} activity chunk(s) ({bytes} bytes) above the \
+                "[iyagi: shed {} activity chunk(s) ({} bytes) above the \
                  {} KiB adapter event budget; display text only, the run result is \
                  unaffected]",
+                marker.chunks,
+                marker.bytes,
                 FANOUT_STAGED_BYTES / 1024,
             ),
         })
@@ -2182,8 +2193,29 @@ fn workspace_instruction_source(sources: &Value, workspace: &Path) -> Option<Str
 }
 
 /// Human question for an approval request, built only from schema-guaranteed
-/// params fields.
+/// params fields, plus the optional context the provider sends with it
+/// (reason, managed-network host, session-wide write root) so the user sees
+/// what the approval would actually allow.
 fn approval_question(method: &str, params: &Value) -> String {
+    let mut question = approval_subject(method, params);
+    if let Some(network) = params.get("networkApprovalContext").filter(|v| !v.is_null()) {
+        let field = |name| network.get(name).and_then(Value::as_str).unwrap_or("?");
+        question.push_str(&format!(
+            "; network access: {} {}",
+            field("protocol"),
+            field("host")
+        ));
+    }
+    if let Some(root) = params.get("grantRoot").and_then(Value::as_str) {
+        question.push_str(&format!("; write access for the rest of the session under: {root}"));
+    }
+    if let Some(reason) = params.get("reason").and_then(Value::as_str) {
+        question.push_str(&format!("; reason: {reason}"));
+    }
+    question
+}
+
+fn approval_subject(method: &str, params: &Value) -> String {
     match method {
         "item/commandExecution/requestApproval" => {
             let command = params
@@ -2196,13 +2228,6 @@ fn approval_question(method: &str, params: &Value) -> String {
                 .and_then(Value::as_str)
                 .unwrap_or("command");
             format!("command approval ({kind}): {command} @ {cwd}")
-        }
-        "item/fileChange/requestApproval" => {
-            let reason = params
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("file change");
-            format!("file change approval: {reason}")
         }
         "execCommandApproval" => {
             let command = params
@@ -2446,6 +2471,31 @@ mod tests {
         );
     }
 
+    /// A managed-network approval carries no command of its own: without the
+    /// host, protocol and reason the user was asked to allow "(unknown
+    /// command) @ ?" blind.
+    #[test]
+    fn approval_questions_name_the_network_host_write_root_and_reason() {
+        let network = approval_question(
+            "item/commandExecution/requestApproval",
+            &json!({
+                "threadId":"t", "turnId":"u", "itemId":"i", "startedAtMs":1,
+                "command":null, "cwd":null,
+                "networkApprovalContext":{"host":"registry.npmjs.org", "protocol":"https"},
+                "reason":"install dependencies",
+            }),
+        );
+        assert!(network.contains("network access: https registry.npmjs.org"), "{network}");
+        assert!(network.contains("reason: install dependencies"), "{network}");
+        let patch = approval_question(
+            "applyPatchApproval",
+            &json!({"fileChanges":{"a.txt":{}}, "grantRoot":"/outside", "reason":null, "networkApprovalContext":null}),
+        );
+        assert!(patch.contains("1 file change(s)"), "{patch}");
+        assert!(patch.contains("under: /outside"), "{patch}");
+        assert!(!patch.contains("reason") && !patch.contains("network"), "{patch}");
+    }
+
     /// Regression: a 4 KiB question cap auto-rejected nearly every real
     /// `item/fileChange/requestApproval` (the question embeds the retained
     /// diff evidence), so writer runs under `approvalPolicy: untrusted`
@@ -2537,6 +2587,53 @@ mod tests {
         let mut staging = fanout.staging.lock().unwrap_or_else(|p| p.into_inner());
         staging.window_start = Some(Instant::now() + Duration::from_secs(3_600));
         staging.sent_in_window = FANOUT_WINDOW_EVENTS;
+    }
+
+    #[test]
+    fn fanout_attributes_shed_output_to_each_run() {
+        let fanout = BoundedFanout::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        fanout.add_subscriber(tx);
+        pin_exhausted_window(&fanout);
+        let first = Id::generate();
+        let second = Id::generate();
+        let last = Id::generate();
+        let bytes = 150 * 1024;
+        for (id, token) in [(&first, 1), (&second, 2), (&last, 3)] {
+            fanout.publish(AdapterEvent::Activity {
+                run_id: id.clone(),
+                fencing_token: token,
+                chunk: "x".repeat(bytes),
+            });
+        }
+        fanout.publish(AdapterEvent::Disconnected {
+            run_id: last.clone(),
+            fencing_token: 3,
+        });
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(events.len(), 4);
+        for (event, expected, token) in [(&events[0], &first, 1), (&events[1], &second, 2)] {
+            match event {
+                AdapterEvent::Activity {
+                    run_id,
+                    fencing_token,
+                    chunk,
+                } => {
+                    assert_eq!(run_id, expected);
+                    assert_eq!(*fencing_token, token);
+                    assert!(chunk.contains(&format!("shed 1 activity chunk(s) ({bytes} bytes)")));
+                }
+                _ => panic!("expected a run-specific loss marker"),
+            }
+        }
+        assert!(matches!(
+            &events[2],
+            AdapterEvent::Activity { run_id, chunk, .. } if run_id == &last && chunk.len() == bytes
+        ));
+        assert!(matches!(
+            &events[3],
+            AdapterEvent::Disconnected { run_id, .. } if run_id == &last
+        ));
     }
 
     #[test]

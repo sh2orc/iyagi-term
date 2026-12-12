@@ -24,8 +24,8 @@ use term_contracts::mission::rpc::{
 };
 use term_contracts::mission::types::{
     BaseSnapshot, Binding, DecisionState, Entity, ExpectedOutput, Id, Mission, MissionEventType,
-    MissionState, Phase, Role, RunState, RuntimeKind, Task, TaskContract, TaskKind, TaskState,
-    VerificationCommand,
+    MissionState, Phase, Role, RoleInstruction, RunState, RuntimeKind, Task, TaskContract,
+    TaskKind, TaskState, VerificationCommand,
 };
 use term_contracts::mission::validation::{
     validate_artifact_ref, validate_git_oid, validate_policy, validate_requirements,
@@ -124,6 +124,12 @@ pub struct MissionService {
     /// Idle-backoff hints for the actor loop (actor.rs `IdleBackoff`): bumped after every RPC
     /// and every meaningful commit, plus what the last dispatch pass saw.
     pub(super) idle: super::actor::IdleHints,
+    /// What the last gated dispatch pass held off the host (engine.rs `host_wait`).
+    pub(crate) host_wait: std::sync::Mutex<Option<super::engine::HostWait>>,
+    /// Deterministic commands the host refused at spawn, waiting inside their Run,
+    /// by Exec id (verification_exec.rs `admitted`). No dispatch pass sees these.
+    pub(crate) launch_waits:
+        std::sync::Mutex<std::collections::HashMap<Id, super::engine::HostWait>>,
     pub(super) artifacts: ArtifactStore,
     snapshots: SnapshotCache,
     pub(super) limits: MissionLimits,
@@ -157,6 +163,8 @@ impl MissionService {
             dispatch_guard: std::sync::Mutex::new(()),
             dispatch_cursor: std::sync::atomic::AtomicUsize::new(0),
             idle: Default::default(),
+            host_wait: Default::default(),
+            launch_waits: Default::default(),
             artifacts,
             snapshots: SnapshotCache::new(),
             limits: MissionLimits::load(),
@@ -640,6 +648,7 @@ impl MissionService {
             failure_code: None,
             follow_up_of: params.follow_up_of.clone(),
             base_snapshot: base_snapshot.clone(),
+            role_instructions: Vec::new(),
         };
         let created_id = mission_id.clone();
         let applied = self.apply(ApplyPlan {
@@ -1248,6 +1257,10 @@ impl MissionService {
                     ));
                 }
             }
+            let mut roles = mission.policy.allowed_roles.clone();
+            roles.extend(mission.role_bindings.iter().map(|binding| binding.role));
+            let role_instructions =
+                self.pin_role_instructions(&repository, &mission.id, &mission.base_oid, &roles)?;
             let ordinal = snapshot
                 .tasks
                 .iter()
@@ -1287,6 +1300,7 @@ impl MissionService {
                 created_at: now.clone(),
                 updated_at: now.clone(),
             })));
+            mission.role_instructions = role_instructions;
         }
         if action == MissionAction::Cancel {
             let mut stopping = false;
@@ -1349,6 +1363,51 @@ impl MissionService {
             adopt: vec![],
         })?;
         Ok(Self::mutation_handled(&applied))
+    }
+
+    /// 10 §2–§3: read `.iyagi/roles/<role>.md` from the base commit tree and
+    /// pin each non-empty file as a mission artifact. An invalid entry
+    /// rejects the start instead of being skipped.
+    fn pin_role_instructions(
+        &self,
+        repository: &std::path::Path,
+        mission_id: &Id,
+        base_oid: &str,
+        roles: &[Role],
+    ) -> Result<Vec<RoleInstruction>, MissionRpcError> {
+        use crate::workspace::role_files::{read_role_files, RoleFileError};
+        let files = read_role_files(
+            repository,
+            base_oid,
+            roles,
+            self.limits.max_role_instruction_bytes,
+        )
+        .map_err(|error| match error {
+            RoleFileError::Invalid { .. } => Self::with_reason(
+                MissionRpcError::new(
+                    MissionErrorCode::InvalidArgument,
+                    format!("role instruction {error}"),
+                ),
+                "role_instruction_invalid",
+            ),
+            RoleFileError::Git(error) => Self::git_user_error(error),
+        })?;
+        files
+            .into_iter()
+            .map(|file| {
+                Ok(RoleInstruction {
+                    artifact: super::workflow::store_artifact(
+                        &self.artifacts,
+                        mission_id,
+                        "text/markdown",
+                        file.text.as_bytes(),
+                    )?,
+                    role: file.role,
+                    source_path: file.path,
+                    blob_oid: file.blob_oid,
+                })
+            })
+            .collect()
     }
 
     fn archive(

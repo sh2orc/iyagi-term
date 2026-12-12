@@ -146,6 +146,7 @@ archive는 목록 분류다. 삭제나 cancel이 아니다. 활성 작업 archiv
 | `lead_not_allowed` | INVALID_ARGUMENT | start | Lead 연결을 허용 목록에 추가 |
 | `builder_missing` | INVALID_ARGUMENT | start | Builder 역할 연결(모든 미션에 필수) |
 | `reviewer_missing` | INVALID_ARGUMENT | start | `require_independent_review=true`인데 Reviewer 연결 없음. Reviewer 지정 또는 리뷰 생략 |
+| `role_instruction_invalid` | INVALID_ARGUMENT | start | base commit의 `.iyagi/roles/<role>.md`가 일반 파일이 아님·상한 초과·비 UTF-8([10 §2](10-role-instructions.md#2-원본-파일)). 메시지에 경로와 사유. 고쳐 커밋한 뒤 새 작업 생성 |
 | `follow_up_not_accepted` | INVALID_ARGUMENT(create), INVALID_STATE(start) | mission.create, start | 같은 저장소의 확정 완료 미션을 선택 |
 | `follow_up_base_mismatch` | INVALID_ARGUMENT(create), INVALID_STATE(start) | mission.create, start | base를 이전 미션의 확정 결과 commit으로 다시 지정. commit에 도달할 수 없으면 일반 새 작업 생성 |
 | `model_unavailable` | MODEL_UNAVAILABLE | start | 역할별 활성 연결·모델 지정 |

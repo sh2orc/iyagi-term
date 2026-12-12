@@ -16,6 +16,9 @@ use term_storage::mission::types::{
 use super::{service::MissionService, workflow};
 
 const CHECKPOINT: Duration = Duration::from_secs(1);
+/// Inline change-list budget: the storage event cap (16 KiB) minus room for
+/// the event's other fields.
+const CHANGES_INLINE_BYTES: usize = 15 * 1024;
 /// A quiet mission — no run clock and no meaningful commit for this window —
 /// persists its wall clock at [`IDLE_CHECKPOINT`] instead of [`CHECKPOINT`].
 /// The in-memory anchor keeps `effective_active_time` exact for admission, so
@@ -353,6 +356,31 @@ impl MissionService {
         for entity in &mut transition.upserts {
             if let Entity::Mission(mission) = entity {
                 mission.semantic_revision = Some(semantic.clone());
+            }
+        }
+        // 01 §2: a change list too big for the 16 KiB event (a cancel or plan
+        // over ~170 entities) goes to an artifact, or the commit never fits.
+        if transition.changes_ref.is_none() && matches!(transition.mode, ApplyMode::Mutate { .. }) {
+            let changes: Vec<Change> = transition
+                .upserts
+                .iter()
+                .map(|entity| Change {
+                    entity_kind: entity.kind(),
+                    entity_id: entity.entity_id(),
+                    operation: ChangeOperation::Upsert,
+                })
+                .chain(transition.deletes.iter().cloned())
+                .collect();
+            let body = serde_json::to_vec(&changes).unwrap_or_default();
+            if body.len() > CHANGES_INLINE_BYTES {
+                transition.changes_ref = Some(
+                    workflow::store_artifact(&self.artifacts, &transition.mission_id, "application/json", &body)
+                        // Keeps a full disk retryable (StorageUnavailable), like a failed commit.
+                        .map_err(|error| match error.code {
+                            term_contracts::mission::MissionErrorCode::StorageUnavailable => MissionStoreError::WriterClosed,
+                            _ => MissionStoreError::InvalidArgument(format!("change list artifact: {}", error.message)),
+                        })?,
+                );
             }
         }
         let id = transition.mission_id.clone();

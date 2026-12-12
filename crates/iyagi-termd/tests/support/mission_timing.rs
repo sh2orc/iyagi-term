@@ -235,6 +235,9 @@ fn subsecond_limit_blocks_dispatch_once_and_policy_expansion_releases_it() {
     let snapshot = rig.snapshot();
     let mut policy = snapshot.mission.policy.clone();
     policy.active_time_limit_ms = U64String::new(100).unwrap();
+    // Repair cycles sit at their limit; raising only the time limit must
+    // still close the time-limit decision.
+    policy.max_repair_cycles = 0;
     rpc(
         &rig.service,
         &rig.conn,

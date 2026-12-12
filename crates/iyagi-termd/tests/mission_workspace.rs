@@ -673,6 +673,28 @@ fn capture_rejects_symlink_chains_that_escape_the_workspace() {
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
 }
 
+/// 04 §3 step 2: a link inside the scope that points at a file outside it
+/// (still inside the workspace) is a scope violation too.
+#[cfg(unix)]
+#[test]
+fn capture_rejects_a_symlink_to_a_path_outside_the_allowed_scope() {
+    use std::os::unix::fs::symlink;
+    let (dir, head) = base_repo();
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("writer");
+    add_detached_worktree(dir.path(), &head, &path).unwrap();
+    std::fs::create_dir(path.join("src")).unwrap();
+    symlink("../base.txt", path.join("src/link")).unwrap();
+    let error = capture(&path, &Id::generate(), vec![], &["src/".into()], &head).unwrap_err();
+    assert!(error.to_string().contains("outside the allowed paths"), "{error}");
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
+    // Pointing inside the scope stays allowed.
+    std::fs::remove_file(path.join("src/link")).unwrap();
+    std::fs::write(path.join("src/real.txt"), "real\n").unwrap();
+    symlink("real.txt", path.join("src/link")).unwrap();
+    capture(&path, &Id::generate(), vec![], &["src/".into()], &head).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn capture_does_not_invoke_repository_commit_hooks() {

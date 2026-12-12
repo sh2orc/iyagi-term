@@ -211,6 +211,18 @@ fn zai_subscription_without_a_connection_launches_from_the_key_store() {
     // the same source the `ccg` launch profile reads.
     let mut plan = super::super::build_launch_plan(&run, None, &configs).unwrap();
     configure(&run, &mut plan, None, Some(&secrets), &configs).unwrap();
+    // The local probe (11 §6) must require exactly the flags this launch
+    // passes, or it proves a CLI that cannot run it.
+    let mut passed: Vec<&str> = plan
+        .argv
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| arg.starts_with("--"))
+        .collect();
+    passed.sort();
+    let mut probed = crate::agent_runtime::local_probe::CLAUDE_FLAGS.to_vec();
+    probed.sort();
+    assert_eq!(passed, probed);
     assert_eq!(
         plan.env.get("ANTHROPIC_AUTH_TOKEN").map(String::as_str),
         Some("zai-key-fixture")

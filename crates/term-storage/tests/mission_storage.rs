@@ -55,6 +55,7 @@ fn mission(id: &Id, revision: u64) -> Mission {
         semantic_revision: None,
         follow_up_of: None,
         base_snapshot: None,
+        role_instructions: Vec::new(),
         state: MissionState::Running,
         phase: Phase::Implementing,
         title: "로그인 기능".into(),

@@ -74,18 +74,22 @@ pub fn path_allowed(path: &str, allowed: &[String]) -> bool {
     })
 }
 
-fn symlink_target_escapes(root: &Path, link_path: &Path) -> bool {
-    // canonicalize follows the whole chain, including symlinks in parents.
-    // A dangling target cannot provide containment evidence.
-    let Ok(meta) = std::fs::symlink_metadata(link_path) else {
-        return false;
-    };
+/// 04 §3 step 2: a changed symlink must resolve inside the workspace and
+/// inside the task's allowed paths. canonicalize follows the whole chain,
+/// including symlinks in parents; a dangling target cannot provide
+/// containment evidence.
+fn symlink_violation(root: &Path, link_path: &Path, allowed: &[String]) -> Option<&'static str> {
+    let meta = std::fs::symlink_metadata(link_path).ok()?;
     if !meta.file_type().is_symlink() {
-        return false;
+        return None;
     }
     match (root.canonicalize(), link_path.canonicalize()) {
-        (Ok(root), Ok(target)) => !target.starts_with(root),
-        _ => true,
+        (Ok(root), Ok(target)) => match target.strip_prefix(&root) {
+            Err(_) => Some("resolves outside the workspace"),
+            Ok(relative) if relative.to_str().is_some_and(|r| path_allowed(r, allowed)) => None,
+            Ok(_) => Some("resolves outside the allowed paths"),
+        },
+        _ => Some("resolves outside the workspace"),
     }
 }
 
@@ -130,9 +134,9 @@ pub fn capture(
                 "submodule or directory change: {normalized:?}"
             )));
         }
-        if symlink_target_escapes(worktree, &absolute) {
+        if let Some(reason) = symlink_violation(worktree, &absolute, allowed_paths) {
             return Err(CaptureError::ScopeViolation(format!(
-                "symlink {normalized:?} resolves outside the workspace"
+                "symlink {normalized:?} {reason}"
             )));
         }
     }

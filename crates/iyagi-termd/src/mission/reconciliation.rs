@@ -171,8 +171,9 @@ impl MissionService {
             });
             if actionable
                 && current.is_some_and(|t| {
+                    let spent = term_core::mission::retry::attempts_spent(t, &snapshot.runs);
                     decision.options.iter().any(|o| o.id == RETRY_RECONCILED)
-                        == (t.attempt_count < mission.policy.max_attempts_per_task)
+                        == (spent < mission.policy.max_attempts_per_task)
                 })
                 && is_reconciled_decision(decision)
                 && decision.plan_revision == mission.plan_revision
@@ -206,7 +207,8 @@ impl MissionService {
                     text.as_bytes(),
                 )?;
                 let mut options = vec![];
-                if task.attempt_count < mission.policy.max_attempts_per_task {
+                let spent = term_core::mission::retry::attempts_spent(task, &snapshot.runs);
+                if spent < mission.policy.max_attempts_per_task {
                     options.push(DecisionOption {
                         id: RETRY_RECONCILED.into(),
                         label: if task.is_internal_integration() {

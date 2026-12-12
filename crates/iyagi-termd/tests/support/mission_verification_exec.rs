@@ -319,6 +319,27 @@ fn verification_timeout_confirms_exec_cleanup_before_recording_failure() {
     actor.shutdown();
 }
 
+/// A command whose root exits but leaves a child behind is judged by the root's
+/// exit code about a second later, not held until its time limit and failed.
+#[test]
+fn a_command_that_leaves_a_child_is_judged_by_its_root_exit() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    command(
+        &rig,
+        "/bin/sh",
+        vec!["-c".into(), "/bin/sleep 20 & /bin/sleep 1".into()],
+        15_000,
+    );
+    let (_runtime, supervisor, mut actor) = actor(&rig);
+    rig.tick_until(&mut actor, |s| !s.verifications.is_empty());
+    let after = rig.snapshot();
+    assert_eq!(after.verifications[0].status, VerificationStatus::Passed);
+    assert_eq!(after.verifications[0].exit_code, Some(0));
+    assert_eq!(after.execs[0].state, ExecState::Exited);
+    assert_eq!(supervisor.ledger().active_count(), 0);
+    actor.shutdown();
+}
+
 #[test]
 fn stopping_a_verifier_cancels_its_owned_process_before_settlement() {
     let rig = Rig::new(true, &["status", "--porcelain"]);
@@ -655,5 +676,142 @@ fn verification_cannot_execute_before_its_frozen_contract_is_durable() {
     assert!(rig.snapshot().execs.is_empty());
     assert_eq!(supervisor.ledger().active_count(), 0);
     fault(&rig, "DROP TRIGGER hold_verifier_contract;");
+    actor.shutdown();
+}
+
+fn host(total_bytes: u64, available: u64) -> term_core::AdmissionHost {
+    term_core::AdmissionHost {
+        total_bytes,
+        available_bytes: Some(available),
+        sample_age_ms: 0,
+        reconciliation_required: false,
+        pressure: term_contracts::metrics::PressureLevel::Normal,
+    }
+}
+
+/// The verifier Run that failed without starting a process, with its stored reason.
+fn refused_launch(rig: &Rig) -> (Run, String) {
+    let snapshot = rig.snapshot();
+    assert!(snapshot.execs.is_empty(), "no process was started");
+    assert!(snapshot.verifications.is_empty(), "no verdict was recorded");
+    let failed = |run: &&Run| run.binding_snapshot.is_none() && run.state == RunState::Failed;
+    let run = snapshot.runs.iter().find(failed).unwrap().clone();
+    let reason = ArtifactStore::new(rig.storage.clone(), rig.dir.path().join("missions"))
+        .read_mission_body(&rig.id, run.result_ref.as_ref().unwrap(), 4096)
+        .unwrap();
+    (run, String::from_utf8(reason).unwrap())
+}
+
+/// Dispatch asks the ledger before it creates the Run, but the host can fill up
+/// before the spawn. The verifier then waits inside its Run: the reason must be
+/// readable, and the command must run once there is room.
+#[test]
+fn a_verifier_the_host_refuses_at_spawn_waits_visibly_then_runs() {
+    use iyagi_termd_lib::mission::engine::WaitReason;
+    use term_contracts::snapshot::QueueReason::WaitMemoryHeadroom;
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let (_runtime, supervisor, mut actor) = actor(&rig);
+    // 2 GiB free is below the fixture's 2.4 GiB host reserve.
+    supervisor.update_host(host(16 << 30, 2 << 30));
+    rig.tick_until(&mut actor, |_| rig.service.host_wait().is_some());
+    let wait = rig.service.host_wait().unwrap();
+    assert_eq!(wait.reason, WaitReason::Exec(WaitMemoryHeadroom));
+    assert_eq!(wait.need_bytes, 512 << 20);
+    let held = rig.snapshot();
+    assert!(held.execs.is_empty() && held.verifications.is_empty());
+    supervisor.update_host(host(16 << 30, 12 << 30));
+    rig.tick_until(&mut actor, |s| !s.verifications.is_empty());
+    let after = rig.snapshot();
+    assert_eq!(after.verifications[0].status, VerificationStatus::Passed);
+    assert_eq!(rig.service.host_wait(), None, "the launch ended the wait");
+    actor.shutdown();
+}
+
+/// Waiting never clears a request larger than the whole managed budget, so the
+/// Run would be held forever. It fails at once and says why; only a config change
+/// helps, so it asks a person instead of retrying.
+#[test]
+fn a_launch_the_host_can_never_admit_fails_at_once() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let (_runtime, supervisor, mut actor) = actor(&rig);
+    // A 512 MiB host has no managed budget for the verifier's 512 MiB estimate.
+    supervisor.update_host(host(512 << 20, 256 << 20));
+    let asks = |d: &Decision| d.kind == DecisionKind::Recovery && d.state == DecisionState::Open;
+    rig.tick_until(&mut actor, |s| s.decisions.iter().any(asks));
+    let (run, reason) = refused_launch(&rig);
+    assert!(reason.contains("can never admit"), "{reason}");
+    assert!(reason.contains("ResourceUnschedulable"), "{reason}");
+    assert!(run.retry_evidence.is_none());
+    assert_eq!(rig.service.host_wait(), None);
+    actor.shutdown();
+}
+
+/// A host that stays full is no race any more: once the wait has lasted the
+/// command's own time limit the launch ends, with no verdict on a candidate that
+/// was not checked. No process existed, so the check retries by itself, like a
+/// refused agent launch, and runs once the host has room.
+#[test]
+fn a_launch_the_host_keeps_refusing_ends_at_the_time_limit_and_retries() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    command(&rig, "/bin/sleep", vec!["0".into()], 300);
+    let (_runtime, supervisor, mut actor) = actor(&rig);
+    supervisor.update_host(host(16 << 30, 2 << 30));
+    let retry = Some("transient_retry");
+    rig.tick_until(&mut actor, |s| {
+        s.tasks.iter().any(|t| t.blocked_code.as_deref() == retry)
+    });
+    let (run, reason) = refused_launch(&rig);
+    assert!(reason.contains("still refused after"), "{reason}");
+    assert!(reason.contains("WaitMemoryHeadroom"), "{reason}");
+    assert!(run.retry_evidence.is_some(), "nothing was submitted");
+    let snapshot = rig.snapshot();
+    let open = |d: &Decision| d.state == DecisionState::Open;
+    assert!(!snapshot.decisions.iter().any(open));
+    // The checkout made for that launch ran nothing; every retry makes its own.
+    let unused = |w: &&Workspace| Some(&w.id) == run.workspace_id.as_ref();
+    let unused = snapshot.workspaces.iter().find(unused).unwrap();
+    let output = format!("{}.verification-output", unused.path);
+    assert!(!Path::new(&unused.path).exists() && !Path::new(&output).exists());
+    supervisor.update_host(host(16 << 30, 12 << 30));
+    rig.tick_until(&mut actor, |s| !s.verifications.is_empty());
+    assert_eq!(rig.snapshot().execs.len(), 1, "the retry ran the command");
+    actor.shutdown();
+}
+
+/// Three launches the host never let start are the first try and its two automatic
+/// retries: they spend no attempt. The person is then asked, with a retry on offer,
+/// and the Lead is not asked to repair work that never ran.
+#[test]
+fn a_verifier_that_never_started_three_times_offers_a_retry_not_a_repair() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let mut rig = Rig::new(true, &["status", "--porcelain"]);
+    let time = Arc::new(AtomicU64::new(1_000));
+    rig.service = super::mission_transient_retry::service(&rig, time.clone());
+    command(&rig, "/bin/sleep", vec!["0".into()], 300);
+    let (_runtime, supervisor, mut actor) = actor(&rig);
+    supervisor.update_host(host(16 << 30, 2 << 30));
+    let retry = Some("transient_retry");
+    for attempt in 1..=2 {
+        rig.tick_until(&mut actor, |s| {
+            let waits = |t: &Task| t.attempt_count == attempt && t.blocked_code.as_deref() == retry;
+            s.tasks.iter().any(waits)
+        });
+        // Jump to the stored deadline instead of waiting 2 s, then 10 s.
+        let after = |t: &Task| t.dispatch_after_unix_ms.as_ref().map(|at| at.get());
+        let after = rig.snapshot().tasks.iter().find_map(after).unwrap();
+        time.store(after, Ordering::SeqCst);
+    }
+    let open = |d: &Decision| d.state == DecisionState::Open;
+    rig.tick_until(&mut actor, |s| s.decisions.iter().any(open));
+    let snapshot = rig.snapshot();
+    assert!(snapshot.execs.is_empty(), "no process was started");
+    let verify = |t: &&Task| t.kind == TaskKind::Verify;
+    let task = snapshot.tasks.iter().find(verify).unwrap();
+    assert_eq!((task.attempt_count, task.state), (3, TaskState::Failed));
+    assert!(task.failure_repair_run_ids.is_empty(), "nothing ran");
+    let asked = snapshot.decisions.iter().find(|d| open(d)).unwrap();
+    assert_eq!(asked.kind, DecisionKind::Recovery);
+    let retry = |o: &DecisionOption| o.id == "retry_failed_task";
+    assert!(asked.options.iter().any(retry), "no attempt was spent");
     actor.shutdown();
 }

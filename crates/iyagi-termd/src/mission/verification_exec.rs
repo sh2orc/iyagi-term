@@ -1,10 +1,11 @@
 //! Frozen deterministic-command contracts on the shared durable supervisor.
 use super::{
+    engine::{HostWait, WaitReason},
     service::MissionService,
     workflow::{self, MissionEntities, VerificationRequest},
 };
 use crate::exec::{
-    ExecError, ExecProbe, ExecSupervisor, SpawnRequest, StreamKind, DEFAULT_SPOOL_BYTES,
+    ExecError, ExecHandle, ExecProbe, ExecSupervisor, SpawnRequest, StreamKind, DEFAULT_SPOOL_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,6 +20,7 @@ use term_contracts::{
     ids::U64String,
     launch::{Enforcement, LaunchPolicy},
     mission::{types::*, MissionErrorCode, MissionRpcError},
+    snapshot::QueueReason,
 };
 
 #[derive(Clone)]
@@ -332,6 +334,34 @@ fn freeze(
     Ok(launch)
 }
 
+/// A launch error raised while no process existed: cancelled before the launch, or
+/// refused by the host for the whole time limit.
+pub(super) fn never_launched(error: &MissionRpcError) -> bool {
+    matches!(
+        error.details.reason_code.as_deref(),
+        Some("deterministic_cancelled_before_launch" | "deterministic_refused_before_launch")
+    )
+}
+
+/// Drops a launch's wait record however its wait ends, a panic included.
+struct WaitRecord<'a>(&'a MissionService, &'a Id);
+
+impl Drop for WaitRecord<'_> {
+    fn drop(&mut self) {
+        launch_waits(self.0).remove(self.1);
+    }
+}
+
+/// The launches waiting at spawn right now (`MissionService::launch_waits`).
+fn launch_waits(
+    service: &MissionService,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<Id, HostWait>> {
+    service
+        .launch_waits
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
 impl Executor {
     pub(super) fn execute(
         &self,
@@ -369,7 +399,23 @@ impl Executor {
             sink: Arc::new(|_, _| {}),
             validate_path: None,
         };
-        let raw = self.run(spawn, launch.timeout_ms, cancel)?;
+        let raw = self
+            .run(
+                service,
+                spawn,
+                launch.timeout_ms,
+                Some(Duration::from_secs(1)),
+                cancel,
+            )
+            .inspect_err(|error| {
+                // No command ran in this checkout: nothing to inspect, and a retry makes
+                // its own. Git removes it only while it is still clean.
+                if never_launched(error) {
+                    let (repository, checkout) = (request.repository, request.worktree);
+                    let _ = crate::workspace::git::remove_clean_worktree(repository, checkout);
+                    let _ = std::fs::remove_dir(&isolation.output);
+                }
+            })?;
         // sandbox-exec returns success only after applying its profile and
         // successfully executing the command. Failed starts are not proof.
         let input_check = crate::workspace::verification::validate(
@@ -400,13 +446,20 @@ impl Executor {
         })
     }
 
-    pub(super) fn run(
+    /// Spawn once the host admits the launch. Dispatch asked the ledger before it
+    /// created this Run, so a refusal here is a race or a host that filled up since.
+    /// The wait is readable (`MissionService::host_wait`) and lasts at most `limit`,
+    /// the command's own time limit; the command still gets all of it once it runs.
+    fn admitted(
         &self,
-        spawn: SpawnRequest,
-        timeout_ms: u64,
+        service: &MissionService,
+        spawn: &SpawnRequest,
+        limit: Duration,
         cancel: &AtomicBool,
-    ) -> Result<workflow::RawRun, MissionRpcError> {
-        let handle = loop {
+    ) -> Result<ExecHandle, MissionRpcError> {
+        let waiting = Instant::now();
+        let mut logged = None;
+        loop {
             if cancel.load(Ordering::Acquire) {
                 let mut cancelled = error(
                     MissionErrorCode::InvalidState,
@@ -416,30 +469,85 @@ impl Executor {
                     Some("deterministic_cancelled_before_launch".into());
                 return Err(cancelled);
             }
-            match self.supervisor.spawn_on(spawn.clone(), &self.runtime) {
-                Ok(handle) => break handle,
-                Err(ExecError::AdmissionDenied { .. }) => {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
+            let reason = match self.supervisor.spawn_on(spawn.clone(), &self.runtime) {
+                Ok(handle) => return Ok(handle),
+                Err(ExecError::AdmissionDenied { reason }) => reason,
                 Err(e) => {
                     return Err(MissionRpcError::new(
                         MissionErrorCode::ProviderUnavailable,
                         format!("deterministic command launch: {e}"),
                     ))
                 }
+            };
+            // Waiting never clears an unschedulable request, and a host that stays
+            // full for the whole limit is no race: end the Run and store the reason.
+            let hopeless = reason == QueueReason::ResourceUnschedulable;
+            if hopeless || waiting.elapsed() >= limit {
+                let message = if hopeless {
+                    format!("the host can never admit this request ({reason:?})")
+                } else {
+                    let waited = waiting.elapsed().as_millis();
+                    format!("host admission still refused after {waited} ms ({reason:?})")
+                };
+                let mut refused = MissionRpcError::new(
+                    MissionErrorCode::ProviderUnavailable,
+                    format!("deterministic command launch: {message}"),
+                );
+                // A full host passes and nothing was started, so that launch retries by
+                // itself ([`never_launched`]). An unschedulable one asks a person.
+                if !hopeless {
+                    refused.details.reason_code =
+                        Some("deterministic_refused_before_launch".into());
+                }
+                return Err(refused);
             }
+            if logged != Some(reason) {
+                let run_id = &spawn.run_id;
+                tracing::info!(%run_id, ?reason, "deterministic command waits for host admission");
+                logged = Some(reason);
+            }
+            let wait = HostWait {
+                reason: WaitReason::Exec(reason),
+                active: self.supervisor.ledger().active_count(),
+                need_bytes: spawn.resource_policy.reservation_bytes.get(),
+            };
+            launch_waits(service).insert(spawn.exec_id.clone(), wait);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// `leftover_grace`: how long after the root exits the children it left behind
+    /// are stopped, so the root's exit code is the verdict; `None` waits for them.
+    pub(super) fn run(
+        &self,
+        service: &MissionService,
+        spawn: SpawnRequest,
+        timeout_ms: u64,
+        leftover_grace: Option<Duration>,
+        cancel: &AtomicBool,
+    ) -> Result<workflow::RawRun, MissionRpcError> {
+        let timeout = Duration::from_millis(timeout_ms);
+        let handle = {
+            let _wait = WaitRecord(service, &spawn.exec_id);
+            self.admitted(service, &spawn, timeout, cancel)?
         };
         let started = Instant::now();
-        let timeout = Duration::from_millis(timeout_ms);
         let mut timed_out = false;
         let mut cancelled = false;
+        let mut root_gone: Option<Instant> = None;
         let exit_code = loop {
             if let ExecProbe::Finished { exit } = handle.inspect() {
                 break exit;
             }
             cancelled |= cancel.load(Ordering::Acquire);
             timed_out |= started.elapsed() >= timeout;
-            if cancelled || timed_out {
+            if handle.root_exited() {
+                root_gone.get_or_insert_with(Instant::now);
+            }
+            let leftover = leftover_grace
+                .zip(root_gone)
+                .is_some_and(|(grace, gone)| gone.elapsed() >= grace);
+            if cancelled || timed_out || leftover {
                 // Keep the worker/lease until the final Exec commit succeeds.
                 match handle.stop_blocking(Duration::from_secs(10), Duration::from_secs(5)) {
                     Ok(_) => {}
@@ -460,5 +568,35 @@ impl Executor {
             stdout_tail: handle.take_output(),
             stderr_tail: handle.take_diagnostics(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mission::artifacts::ArtifactStore;
+
+    /// A worker that panics while its launch waits must not leave the host looking
+    /// held for ever: nothing else removes that record.
+    #[test]
+    fn a_wait_that_ends_in_a_panic_drops_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(term_storage::Storage::open(dir.path().join("state.db")).unwrap());
+        let artifacts = ArtifactStore::new(storage.clone(), dir.path().join("artifacts"));
+        let service = MissionService::new(storage, artifacts);
+        let exec_id = Id::generate();
+        let wait = HostWait {
+            reason: WaitReason::Exec(QueueReason::WaitMemoryHeadroom),
+            active: 0,
+            need_bytes: 512 << 20,
+        };
+        let worker = std::panic::AssertUnwindSafe(|| {
+            let _wait = WaitRecord(&service, &exec_id);
+            launch_waits(&service).insert(exec_id.clone(), wait);
+            assert_eq!(service.host_wait(), Some(wait));
+            panic!("the worker panics while it waits");
+        });
+        assert!(std::panic::catch_unwind(worker).is_err());
+        assert_eq!(service.host_wait(), None);
     }
 }

@@ -37,7 +37,7 @@ impl AgentAdapter for Counted {
     }
 }
 
-fn configure(
+pub(super) fn configure(
     rig: &mut Rig,
     version: Arc<Mutex<Result<String, ProbeFailure>>>,
     support: Arc<AtomicBool>,
@@ -75,7 +75,7 @@ fn configure(
     );
     id
 }
-fn counted(starts: Arc<AtomicUsize>) -> AdapterFactory {
+pub(super) fn counted(starts: Arc<AtomicUsize>) -> AdapterFactory {
     Arc::new(move |_| {
         Ok(Arc::new(Counted {
             starts: starts.clone(),

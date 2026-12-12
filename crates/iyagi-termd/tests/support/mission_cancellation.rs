@@ -83,6 +83,154 @@ fn dispatched_cancellation_requires_persisted_exec_exit_before_retry() {
     assert_eq!(after.tasks[0].attempt_count, 1);
 }
 
+/// 02 §2: an approval the provider queued before the cancel, or a lost
+/// connection after it, never revives the cancelled task.
+#[test]
+fn late_approval_or_disconnect_does_not_revive_a_cancelled_task() {
+    for last in ["failed", "disconnected"] {
+        let rig = Rig::new(true, &["status", "--porcelain"]);
+        let (mut exec, body) = prepared_exec(&rig);
+        exec.launch_manifest_ref = rig
+            .service
+            .exec_persistence()
+            .prepare(exec.clone(), &body)
+            .unwrap();
+        rig.service
+            .exec_persistence()
+            .update(observed_spawn(exec))
+            .unwrap();
+        let task = rig.snapshot().tasks[0].clone();
+        cancel(&rig, &task);
+        let run = rig.snapshot().runs[0].clone();
+        let (run_id, fencing_token) = (run.id.clone(), run.fencing_token.get());
+        rig.service
+            .apply_adapter_event(
+                &rig.id,
+                &AdapterEvent::ApprovalRequested {
+                    run_id: run_id.clone(),
+                    fencing_token,
+                    provider_request_id: "queued-before-cancel".into(),
+                    question: "Run a command?".into(),
+                },
+                None,
+            )
+            .unwrap();
+        let snapshot = rig.snapshot();
+        assert_eq!(snapshot.tasks[0].state, TaskState::Cancelled);
+        assert_eq!(snapshot.runs[0].state, RunState::Stopping);
+        assert!(snapshot.decisions.is_empty());
+        assert_eq!(snapshot.mission.open_decision_count, 0);
+        let event = if last == "failed" {
+            AdapterEvent::Failed {
+                run_id,
+                fencing_token,
+                code: MissionErrorCode::ProviderUnavailable,
+                message: "interrupted".into(),
+            }
+        } else {
+            AdapterEvent::Disconnected {
+                run_id,
+                fencing_token,
+            }
+        };
+        rig.service.apply_adapter_event(&rig.id, &event, None).unwrap();
+        let snapshot = rig.snapshot();
+        assert_eq!(snapshot.tasks[0].state, TaskState::Cancelled, "{last}");
+        let expected = if last == "failed" { RunState::Cancelled } else { RunState::Unknown };
+        assert_eq!(snapshot.runs[0].state, expected, "{last}");
+    }
+}
+
+/// Stopping through one decision retires the others, and a finished mission
+/// takes no late answers (a "revise" would otherwise add work to it).
+#[test]
+fn stopping_through_a_decision_retires_the_other_open_decisions() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let snapshot = rig.snapshot();
+    let question = snapshot.mission.goal_ref.clone();
+    let open = |options: &[&str]| Decision {
+        id: Id::generate(),
+        mission_id: rig.id.clone(),
+        requesting_run_id: None,
+        kind: DecisionKind::Budget,
+        state: DecisionState::Open,
+        question_ref: question.clone(),
+        options: options
+            .iter()
+            .map(|id| DecisionOption {
+                id: (*id).into(),
+                label: (*id).into(),
+            })
+            .collect(),
+        affected_task_ids: vec![],
+        blocking: true,
+        plan_revision: snapshot.mission.plan_revision,
+        candidate_id: None,
+        answer_ref: None,
+        selected_option_id: None,
+        answer_message_id: None,
+        created_at: term_storage::time::now_iso8601(),
+        answered_at: None,
+    };
+    let (stop, other) = (open(&["stop_mission"]), open(&["stop_mission"]));
+    let mut mission = snapshot.mission.clone();
+    mission.open_decision_count = 2;
+    save(
+        &rig,
+        mission,
+        vec![
+            Entity::Decision(Box::new(stop.clone())),
+            Entity::Decision(Box::new(other.clone())),
+        ],
+    );
+    let answer = |decision: &Decision| {
+        json!({"request_id":Id::generate(),"mission_id":rig.id,"expected_revision":rig.snapshot().mission.revision,
+            "decision_id":decision.id,"option_id":"stop_mission","answer_ref":null})
+    };
+    rpc(&rig.service, &rig.conn, "mission.decision.answer", answer(&stop));
+    let stopped = rig.snapshot();
+    assert_eq!(stopped.mission.open_decision_count, 0);
+    let state = |id: &Id| stopped.decisions.iter().find(|d| &d.id == id).unwrap().state;
+    assert_eq!(state(&stop.id), DecisionState::Answered);
+    assert_eq!(state(&other.id), DecisionState::Obsolete);
+    assert!(rig
+        .service
+        .handle(&rig.conn, "mission.decision.answer", &answer(&other))
+        .is_err());
+}
+
+/// 01 §2: a transaction whose change list is over the 16 KiB event budget
+/// (here 220 tasks, then their cancellation) stores the list as an artifact
+/// instead of failing the commit forever.
+#[test]
+fn a_change_list_over_the_event_budget_is_committed_through_an_artifact() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let snapshot = rig.snapshot();
+    let lead = snapshot.tasks[0].clone();
+    let tasks = (0..220)
+        .map(|n| {
+            let mut task = lead.clone();
+            task.id = Id::generate();
+            task.title = format!("task {n}");
+            task.state = TaskState::Planned;
+            task.ordinal = n + 1;
+            Entity::Task(Box::new(task))
+        })
+        .collect();
+    save(&rig, snapshot.mission.clone(), tasks);
+    control(&rig, "cancel");
+    let (events, _) = rig.storage.mission_events(&rig.id, 0, 100).unwrap();
+    let last = &events.last().unwrap().event;
+    assert!(last.changes.is_none());
+    let reference = last.changes_ref.as_ref().unwrap();
+    assert_eq!(reference.media_type, "application/json");
+    let cancelled = rig.snapshot();
+    assert!(cancelled
+        .tasks
+        .iter()
+        .all(|t| t.state == TaskState::Cancelled));
+}
+
 fn control(rig: &Rig, action: &str) {
     rpc(
         &rig.service,

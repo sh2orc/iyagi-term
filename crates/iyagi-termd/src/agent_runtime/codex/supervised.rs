@@ -29,6 +29,7 @@ impl SupervisedPeer {
         runtime: &tokio::runtime::Handle,
     ) -> Result<Arc<Self>, PeerError> {
         Self::spawn_launch(run, supervisor, runtime, None)
+            .map_err(|_| PeerError("supervised app-server launch failed".into()))
     }
 
     pub fn spawn_authenticated(
@@ -40,7 +41,6 @@ impl SupervisedPeer {
     ) -> std::io::Result<Arc<Self>> {
         let launch = super::auth::AuthLaunch::prepare(run, connections, config_root)?;
         Self::spawn_launch(run, supervisor, runtime, Some(launch))
-            .map_err(|_| std::io::Error::other("Codex app-server launch failed"))
     }
 
     fn spawn_launch(
@@ -48,7 +48,7 @@ impl SupervisedPeer {
         supervisor: &ExecSupervisor,
         runtime: &tokio::runtime::Handle,
         launch: Option<super::auth::AuthLaunch>,
-    ) -> Result<Arc<Self>, PeerError> {
+    ) -> std::io::Result<Arc<Self>> {
         let (raw_sink, inbox) = bounded_stdout_inbox();
         let private = launch.as_ref().and_then(|l| l.private.clone());
         let sink_private = private.clone();
@@ -92,7 +92,9 @@ impl SupervisedPeer {
                 },
                 runtime,
             )
-            .map_err(|_| PeerError("supervised app-server launch failed".into()))?;
+            .map_err(|e| {
+                crate::agent_runtime::retry::launch_error(&e, "Codex app-server launch failed")
+            })?;
         let input = exec.input().expect("interactive exec owns stdin");
         let (auth_scope, api_key) = launch
             .map(|l| (Some(l.scope), l.key))
@@ -173,7 +175,18 @@ impl ProtocolPeer for SupervisedPeer {
                 Ok(line) => {
                     return serde_json::from_slice(&line)
                         .map(PeerEvent::Message)
-                        .unwrap_or(PeerEvent::ConnectionLost)
+                        .unwrap_or_else(|_| {
+                            // The cut prefix of an oversized line (counted
+                            // before delivery) is a cap breach, not a lost peer.
+                            if matches!(
+                                self.exec.output_verdict(),
+                                crate::exec::OutputVerdict::Invalid { .. }
+                            ) {
+                                PeerEvent::Overcap
+                            } else {
+                                PeerEvent::ConnectionLost
+                            }
+                        })
                 }
                 Err(InboxError::Overflow) => return PeerEvent::Overcap,
                 Err(InboxError::Closed) => return PeerEvent::Eof,

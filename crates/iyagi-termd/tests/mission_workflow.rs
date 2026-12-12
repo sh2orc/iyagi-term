@@ -1210,6 +1210,7 @@ fn gate_mission() -> Mission {
         semantic_revision: None,
         follow_up_of: None,
         base_snapshot: None,
+        role_instructions: Vec::new(),
         state: MissionState::Running,
         phase: Phase::AwaitingAcceptance,
         title: "gate".into(),

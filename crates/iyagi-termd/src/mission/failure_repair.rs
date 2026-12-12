@@ -85,7 +85,8 @@ impl MissionService {
                     && !t.is_internal_integration()
                     && t.kind != TaskKind::Plan
                     && t.state == TaskState::Failed
-                    && t.attempt_count >= snapshot.mission.policy.max_attempts_per_task
+                    && term_core::mission::retry::attempts_spent(t, &snapshot.runs)
+                        >= snapshot.mission.policy.max_attempts_per_task
             })
             .filter_map(|t| failures::ended_failure(snapshot, t).map(|r| (t, r)))
             .filter(|(_, r)| r.failure_code != Some(MissionErrorCode::OutcomeUnknown))

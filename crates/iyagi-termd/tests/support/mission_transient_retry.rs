@@ -23,7 +23,7 @@ fn setup() -> (Rig, Arc<AtomicU64>, Arc<AtomicUsize>, AdapterFactory) {
     });
     (rig, time, calls, factory)
 }
-fn service(rig: &Rig, time: Arc<AtomicU64>) -> Arc<MissionService> {
+pub(super) fn service(rig: &Rig, time: Arc<AtomicU64>) -> Arc<MissionService> {
     let instant = Instant::now();
     Arc::new(
         MissionService::new(
@@ -125,6 +125,38 @@ fn automatic_retries_keep_deadlines_across_restart_and_stop_after_two_new_attemp
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(rig.snapshot().tasks[0].attempt_count, 3);
     assert_eq!(rig.snapshot().tasks[0].state, TaskState::Failed);
+    actor.shutdown();
+}
+
+/// Dispatch asks the host first, but the host can fill before the spawn. The
+/// refused launch started no process, so it retries instead of failing the task.
+#[test]
+fn a_launch_the_host_refuses_at_spawn_waits_for_a_retry_instead_of_failing() {
+    use iyagi_termd_lib::agent_runtime::opencode::{server, LiveServerPlan};
+    let mut rig = Rig::new(true, &["status", "--porcelain"]);
+    rig.service = service(&rig, Arc::new(AtomicU64::new(1_000)));
+    let (supervisor, _held) = super::mission_host_wait::full_host();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let handle = runtime.handle().clone();
+    let factory: AdapterFactory = Arc::new(move |_| {
+        let (supervisor, handle) = (supervisor.clone(), handle.clone());
+        Ok(OpenCodeRuntimeAdapter::with_factory(Arc::new(
+            move |run, cancel| {
+                let workdir = run.workspace.clone().unwrap();
+                let mut plan = LiveServerPlan::for_binding(&run.binding, workdir);
+                // Never runs: admission refuses first. Spawn only checks the path shape.
+                plan.program = env!("CARGO_BIN_EXE_iyagi-termd").into();
+                server::spawn(run, &plan, &supervisor, &handle, Default::default(), cancel)
+            },
+        )))
+    });
+    let mut actor = rig.actor(factory);
+    let (run, _) = waiting(&rig, &mut actor, 1);
+    let unavailable = Some(MissionErrorCode::ProviderUnavailable);
+    assert_eq!(run.failure_code, unavailable);
+    assert!(run.exec_id.is_none(), "a refused launch owns no process");
+    let open = |d: &Decision| d.state == DecisionState::Open;
+    assert!(!rig.snapshot().decisions.iter().any(open));
     actor.shutdown();
 }
 

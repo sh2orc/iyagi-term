@@ -1,6 +1,30 @@
 //! A transient code alone is not evidence that replaying a task is safe.
 use term_contracts::mission::{types::*, MissionErrorCode};
 
+/// Never-started launches a task gets for free: the first try and its two automatic
+/// retries. Later ones spend attempts, so a host that never has room cannot be retried
+/// for ever: a task has at most `max_attempts_per_task` plus this many Runs.
+pub const FREE_UNSTARTED_ATTEMPTS: u32 = 3;
+
+/// Attempts of `task` that count against `max_attempts_per_task`. A deterministic
+/// command the host never let start (no binding, nothing submitted) ran nothing, so
+/// like a launch held at dispatch it spent none, up to [`FREE_UNSTARTED_ATTEMPTS`].
+/// Agent launches keep counting: their evidence cannot tell a full host from a
+/// failing provider.
+pub fn attempts_spent(task: &Task, runs: &[Run]) -> u32 {
+    let unstarted = |r: &&Run| {
+        r.task_id == task.id
+            && r.binding_snapshot.is_none()
+            && matches!(
+                r.retry_evidence,
+                Some(RetryEvidence::RequestNotSubmitted { .. })
+            )
+    };
+    let unstarted = runs.iter().filter(unstarted).count() as u32;
+    let free = unstarted.min(FREE_UNSTARTED_ATTEMPTS);
+    task.attempt_count.saturating_sub(free)
+}
+
 /// Two automatic retries at 2s/10s plus 0..20% jitter. Run identity supplies
 /// a stable seed, so persistence retries and restarts never move the deadline.
 pub fn retry_deadline(run: &Run) -> Option<u64> {

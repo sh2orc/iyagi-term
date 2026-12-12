@@ -343,6 +343,8 @@ impl MissionService {
 
     pub(super) fn plan_apply(&self, raw: &Value) -> Result<Handled, MissionRpcError> {
         let params: MissionPlanApplyParams = Self::parse(raw)?;
+        // The replay check fingerprints the typed form; so must the commit.
+        let canonical = serde_json::to_value(&params).unwrap_or(Value::Null);
         let snapshot = load_entities(&self.storage, &params.mission_id)?;
         let bytes = self
             .artifacts
@@ -362,7 +364,7 @@ impl MissionService {
         let applied = self.apply(ApplyPlan {
             request_id: params.request_id,
             method: methods::MISSION_PLAN_APPLY.into(),
-            params: raw.clone(),
+            params: canonical,
             mission_id: params.mission_id,
             mode: ApplyMode::Mutate {
                 expected_revision: params.expected_revision.get(),

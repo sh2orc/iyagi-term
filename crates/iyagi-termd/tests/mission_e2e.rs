@@ -554,6 +554,673 @@ fn exhausted_required_repair_cleans_all_provider_execs_before_failure_over_real_
     run_protocol_pipeline(PipelineScenario::RequiredExhausted);
 }
 
+/// Short enough to cross twice in a test, long enough to connect after startup.
+const IDLE_EXIT_MS: u64 = 3000;
+
+/// The mission fixture daemon with a test config. `DaemonProc::spawn_fixture` takes no
+/// configuration, so this hands the daemon the same test-config file itself.
+/// `fixed_memory` pins the host's memory as "<total> <available>" bytes.
+fn fixture_daemon_with(settings: Value, fixed_memory: Option<&str>) -> DaemonProc {
+    fixture_daemon_on(tempfile::tempdir().unwrap().keep(), settings, fixed_memory)
+}
+
+/// The same on a data directory, also one an earlier daemon of this test left.
+fn fixture_daemon_on(
+    data_dir: std::path::PathBuf,
+    settings: Value,
+    fixed_memory: Option<&str>,
+) -> DaemonProc {
+    // A dead daemon's token and endpoint must not pass for this one's.
+    for stale in ["token", "endpoint"] {
+        let _ = std::fs::remove_file(data_dir.join("runtime").join(stale));
+    }
+    let config = data_dir.with_extension("test-config.json");
+    std::fs::write(&config, settings.to_string()).unwrap();
+    if let Some(memory) = fixed_memory {
+        std::fs::write(data_dir.join("fixed-memory"), memory).unwrap();
+    }
+    let program =
+        std::path::Path::new(common::daemon_bin()).with_file_name("mission-fixture-daemon");
+    let stderr = std::fs::File::create(data_dir.join("daemon-stderr.log")).unwrap();
+    let child = std::process::Command::new(program)
+        .arg("--protocol-fixture")
+        .arg(common::fixture_bin())
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .env("IYAGI_TEST_CONFIG", &config)
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .expect("mission fixture daemon");
+    let runtime = data_dir.join("runtime");
+    let read = |name: &str| {
+        let text = std::fs::read_to_string(runtime.join(name)).ok()?;
+        (!text.trim().is_empty()).then(|| text.trim().to_string())
+    };
+    let ready = || read("token").zip(read("endpoint"));
+    let (token, endpoint) = eventually(ready, Duration::from_secs(60)).expect("daemon is ready");
+    DaemonProc {
+        child,
+        data_dir,
+        token,
+        endpoint,
+    }
+}
+
+/// The last client leaves while the verifier still runs and no terminal workload
+/// exists. Before the mission actor reported its live work, the idle watcher shut
+/// the daemon down here and the verifier's Run was closed as failed. Then the
+/// user cancels: the verifier must be gone and its Exec closed before the daemon
+/// may leave by the idle rule, or the exit would strand a live process.
+fn assert_live_mission_work_holds_the_daemon(
+    mut daemon: DaemonProc,
+    mut client: Client,
+    mission_id: &str,
+    run_id: &term_contracts::mission::types::Id,
+    exec: &term_contracts::mission::types::ExecRecord,
+) {
+    use term_contracts::mission::types::{Entity, ExecState, MissionState, RunState};
+    let snapshot = |client: &mut Client| -> Vec<Entity> {
+        let params = json!({"mission_id":mission_id,"snapshot_id":null,"cursor":null});
+        let page = client.request("mission.snapshot", params).unwrap();
+        serde_json::from_value(page["entities"].clone()).unwrap()
+    };
+    let identity = exec.identity.as_ref().unwrap();
+    let verifier_alive =
+        || term_platform::identity::process_identity(identity.pid).as_ref() == Some(identity);
+    client.kill();
+    drop(client);
+    std::thread::sleep(Duration::from_millis(IDLE_EXIT_MS * 5 / 2));
+    let exited = daemon.child.try_wait().unwrap();
+    assert!(exited.is_none(), "live mission work holds the daemon");
+    assert!(verifier_alive(), "the verifier process kept running");
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let entities = snapshot(&mut client);
+    let state = entities.iter().find_map(|e| match e {
+        Entity::Run(r) if &r.id == run_id => Some(r.state),
+        _ => None,
+    });
+    assert_eq!(state, Some(RunState::Running), "the Run was not failed");
+    let revision = entities.iter().find_map(|e| match e {
+        Entity::Mission(m) => Some(m.revision.clone()),
+        _ => None,
+    });
+    let mut cancel = json!({"request_id":uuid(),"mission_id":mission_id,"action":"cancel"});
+    cancel["expected_revision"] = json!(revision.unwrap());
+    client.request("mission.control", cancel).unwrap();
+    let cancelled =
+        |e: &Entity| matches!(e, Entity::Mission(m) if m.state == MissionState::Cancelled);
+    let settled = || {
+        let entities = snapshot(&mut client);
+        entities.iter().any(cancelled).then_some(entities)
+    };
+    let ended = eventually(settled, Duration::from_secs(20)).expect("the cancel settles");
+    // What the user sees as cancelled matches the host: the Run and its Exec are
+    // closed with an end time, and the process itself is gone.
+    let closed = |e: &Entity| match e {
+        Entity::Exec(e) => e.id == exec.id && e.state == ExecState::Exited && e.ended_at.is_some(),
+        Entity::Run(r) => &r.id == run_id && r.state != RunState::Running && r.ended_at.is_some(),
+        _ => false,
+    };
+    assert_eq!(ended.iter().filter(|e| closed(e)).count(), 2);
+    assert!(!verifier_alive(), "cancel stopped the verifier");
+    // Nothing runs any more: the same daemon now leaves by the idle rule.
+    client.kill();
+    drop(client);
+    let left = eventually(|| daemon.child.try_wait().unwrap(), Duration::from_secs(20));
+    assert!(
+        left.is_some(),
+        "an idle daemon exits once mission work ended"
+    );
+    assert!(!verifier_alive(), "the exit strands no mission process");
+}
+
+/// B31 covers terminal workloads; mission executions are no workloads, so the
+/// idle watcher alone would shut the daemon down under them (02-runner §1.5).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_live_mission_execution_holds_the_daemon_past_the_idle_window() {
+    if cfg!(target_os = "linux")
+        && term_platform::group::select_backend()
+            .capabilities()
+            .memory_limit_kind
+            .support
+            != term_contracts::snapshot::LimitSupport::Supported
+    {
+        return;
+    }
+    run_protocol_pipeline(PipelineScenario::IdleExit);
+}
+
+/// What each provider Run of the terminal-memory scenario reserves.
+const RUN_RESERVATION: u64 = 4 << 30;
+
+/// A managed terminal workload that reserves 8 of the pinned host's 10 free GiB and
+/// touches almost none of it.
+fn reserve_terminal_memory(client: &mut Client) -> Value {
+    let hold = ["exit", "--code", "0", "--delay-ms", "120000"];
+    let request = common::launch_request("managed", &hold, "8589934592");
+    let launch = client
+        .request("workload.launch", request)
+        .expect("managed launch");
+    let id = launch["workload_id"].clone();
+    common::wait_workload_state(client, &id, &["RUNNING"], Duration::from_secs(15));
+    id
+}
+
+/// The mission's first Run asks for 4 GiB on a host with 10 GiB free, so the Exec
+/// ledger alone admits it. The terminal ledger has promised 8 of those 10: dispatch
+/// must hold the Run, name memory as the reason, and start it once the terminal
+/// workload is gone.
+fn assert_mission_waits_for_terminal_memory(
+    client: &mut Client,
+    mission_id: &str,
+    workload: &Value,
+) {
+    use term_contracts::mission::types::Entity;
+    let runs = |client: &mut Client| {
+        let query = json!({"mission_id": mission_id, "snapshot_id": null, "cursor": null});
+        let page = client.request("mission.snapshot", query).unwrap();
+        let entities: Vec<Entity> = serde_json::from_value(page["entities"].clone()).unwrap();
+        let run = |entity: &&Entity| matches!(entity, Entity::Run(_));
+        entities.iter().filter(run).count()
+    };
+    let held = || {
+        let info = client.request("host.info", json!({})).unwrap();
+        info.get("mission_wait_v1").cloned()
+    };
+    let wait = eventually(held, Duration::from_secs(15)).expect("dispatch reports its wait");
+    assert_eq!(wait["reason"], "WAIT_MEMORY_HEADROOM", "{wait}");
+    assert_eq!(wait["need_bytes"], RUN_RESERVATION.to_string(), "{wait}");
+    assert_eq!(runs(client), 0, "nothing started on the promised memory");
+    let cancel = json!({"request_id": uuid(), "workload_id": workload});
+    client.request("workload.cancel", cancel).expect("cancel");
+    let started = || (runs(client) > 0).then_some(());
+    eventually(started, Duration::from_secs(20)).expect("the Run starts once memory is free");
+}
+
+/// Terminal workloads reserve in their own ledger (00-product: one resource ledger).
+/// Free memory promised there must not be promised again to a mission Run.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_mission_run_waits_for_memory_promised_to_a_terminal_workload() {
+    run_protocol_pipeline(PipelineScenario::TerminalMemory);
+}
+
+#[cfg(unix)]
+fn mission_entities(
+    client: &mut Client,
+    mission_id: &str,
+) -> Vec<term_contracts::mission::types::Entity> {
+    let page = client
+        .request(
+            "mission.snapshot",
+            json!({"mission_id":mission_id,"snapshot_id":null,"cursor":null}),
+        )
+        .unwrap();
+    serde_json::from_value(page["entities"].clone()).unwrap()
+}
+
+/// A request guarded by the mission revision, repeated while engine commits race it.
+#[cfg(unix)]
+fn at_current_revision(
+    client: &mut Client,
+    mission_id: &str,
+    method: &str,
+    mut params: Value,
+) -> Value {
+    use term_contracts::mission::types::Entity;
+    let mut refusal = Value::Null;
+    eventually(
+        || {
+            let revision = mission_entities(client, mission_id)
+                .iter()
+                .find_map(|e| match e {
+                    Entity::Mission(m) => Some(m.revision.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            params["request_id"] = json!(uuid());
+            params["expected_revision"] = json!(revision);
+            client
+                .request(method, params.clone())
+                .map_err(|error| refusal = error)
+                .ok()
+        },
+        Duration::from_secs(10),
+    )
+    .unwrap_or_else(|| panic!("{method} was refused: {refusal}"))
+}
+
+/// Cancels, then waits until nothing of the mission runs: its daemon may be killed after.
+#[cfg(unix)]
+fn cancel_and_settle(client: &mut Client, mission_id: &str) {
+    use term_contracts::mission::types::{Entity, ExecState, MissionState};
+    at_current_revision(
+        client,
+        mission_id,
+        "mission.control",
+        json!({"mission_id":mission_id,"action":"cancel"}),
+    );
+    eventually(
+        || {
+            let entities = mission_entities(client, mission_id);
+            (entities
+                .iter()
+                .any(|e| matches!(e, Entity::Mission(m) if m.state == MissionState::Cancelled))
+                && entities
+                    .iter()
+                    .all(|e| !matches!(e, Entity::Exec(e) if e.state != ExecState::Exited)))
+            .then_some(())
+        },
+        Duration::from_secs(30),
+    )
+    .expect("the mission settles as cancelled with every execution closed");
+}
+
+/// The Exec row as storage holds it, whether or not a daemon is alive.
+#[cfg(unix)]
+fn stored_exec(
+    db: &rusqlite::Connection,
+    id: &term_contracts::mission::types::Id,
+) -> (String, term_contracts::mission::types::ExecRecord) {
+    let (state, document): (String, String) = db
+        .query_row(
+            "SELECT state, document_json FROM orch_execs WHERE id = ?1",
+            [id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    (state, serde_json::from_str(&document).unwrap())
+}
+
+/// Ends what this test's daemons left behind and nothing else: only processes
+/// whose command line carries `marker`, a path or id that exists for this test alone.
+#[cfg(unix)]
+fn end_processes_naming(marker: &str) -> Vec<String> {
+    // Never panics: this also runs while a failed assertion unwinds.
+    let run = |program: &str, args: &[&str]| {
+        std::process::Command::new(program)
+            .args(args)
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    let mut ended = vec![];
+    for pid in run("pgrep", &["-f", marker]).lines() {
+        let command = run("ps", &["-o", "args=", "-p", pid]);
+        if command.contains(marker) {
+            run("kill", &["-KILL", pid]);
+            ended.push(command.trim().to_owned());
+        }
+    }
+    eventually(
+        || {
+            run("pgrep", &["-f", marker])
+                .trim()
+                .is_empty()
+                .then_some(())
+        },
+        Duration::from_secs(10),
+    );
+    ended
+}
+
+/// Runs the sweep on every exit from the test, a failed assertion included.
+#[cfg(unix)]
+struct OwnProcesses(String);
+#[cfg(unix)]
+impl Drop for OwnProcesses {
+    fn drop(&mut self) {
+        // A guardian retired a moment ago is still leaving (its observer thread
+        // ends within 250 ms): only what stays after that was left behind.
+        let leaving = || {
+            std::process::Command::new("pgrep")
+                .args(["-f", &self.0])
+                .output()
+                .is_ok_and(|found| !found.stdout.is_empty())
+        };
+        eventually(|| (!leaving()).then_some(()), Duration::from_secs(1));
+        let ended = end_processes_naming(&self.0);
+        eprintln!("left by this test's daemons and ended at its end: {ended:?}");
+    }
+}
+
+/// A restart truncates the daemon's log; keep what the dead one wrote.
+#[cfg(unix)]
+fn keep_log_of_dead_daemon(data_dir: &std::path::Path) {
+    let log = data_dir.join("daemon-stderr.log");
+    let _ = std::fs::copy(&log, log.with_extension("before-restart.log"));
+}
+
+fn one_execution_at_a_time() -> Value {
+    json!({"limits": {"managed_concurrency": 1}})
+}
+
+/// Storage refuses every Exec row that is not `prepared`. A launch then stores
+/// its preparation, aborts the target because "spawned" cannot be stored, and
+/// cannot record that abort either: exactly what a daemon leaves behind when
+/// it dies between those two commits.
+#[cfg(unix)]
+fn refuse_exec_observations(data_dir: &std::path::Path) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(data_dir.join("data/iyagi.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_exec_insert BEFORE INSERT ON orch_execs WHEN NEW.state <> 'prepared'
+           BEGIN SELECT RAISE(FAIL,'fixture: exec observation refused'); END;
+         CREATE TRIGGER refuse_exec_update BEFORE UPDATE ON orch_execs WHEN NEW.state <> 'prepared'
+           BEGIN SELECT RAISE(FAIL,'fixture: exec observation refused'); END;",
+    )
+    .unwrap();
+    db
+}
+
+/// A daemon dies with an execution prepared and nothing started. The next
+/// daemon closes that record by itself, the reservation it held is free again
+/// (one execution at a time: the new attempt could not start otherwise), and
+/// what happens next is still the user's decision.
+#[cfg(unix)]
+fn assert_a_never_started_execution_is_closed_after_the_restart(
+    mut daemon: DaemonProc,
+    mut client: Client,
+    mission_id: &str,
+    db: rusqlite::Connection,
+) {
+    use term_contracts::mission::types::{
+        DecisionState, Entity, ExecRecord, ExecState, ReconciliationKind, Run, RunState,
+    };
+    let _own = OwnProcesses(daemon.data_dir.to_string_lossy().into_owned());
+    eprintln!("data dir: {}", daemon.data_dir.display());
+    let execs = |entities: &[Entity]| -> Vec<ExecRecord> {
+        entities
+            .iter()
+            .filter_map(|e| match e {
+                Entity::Exec(exec) => Some(exec.as_ref().clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let runs = |entities: &[Entity]| -> Vec<Run> {
+        entities
+            .iter()
+            .filter_map(|e| match e {
+                Entity::Run(run) => Some(run.as_ref().clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    eventually(
+        || (!execs(&mission_entities(&mut client, mission_id)).is_empty()).then_some(()),
+        Duration::from_secs(30),
+    )
+    .expect("the first launch is prepared");
+    // Long past a launch's own duration: it is not merely on its way to "spawned".
+    std::thread::sleep(Duration::from_millis(1500));
+    let before = mission_entities(&mut client, mission_id);
+    let exec = match execs(&before).as_slice() {
+        [exec] => exec.clone(),
+        other => panic!("one prepared execution expected: {other:?}"),
+    };
+    assert_eq!(exec.state, ExecState::Prepared);
+    assert!(
+        exec.identity.is_none()
+            && exec.started_at.is_none()
+            && exec.group_kind.is_none()
+            && exec.group_reference.is_none()
+            && exec.group_identity.is_none()
+            && exec.ended_at.is_none()
+    );
+    let run = match runs(&before).as_slice() {
+        [run] => run.clone(),
+        other => panic!("one run expected: {other:?}"),
+    };
+    assert_eq!(run.exec_id.as_ref(), Some(&exec.id));
+
+    daemon.kill();
+    drop(client);
+    keep_log_of_dead_daemon(&daemon.data_dir);
+    assert_eq!(
+        stored_exec(&db, &exec.id),
+        ("prepared".into(), exec.clone())
+    );
+    db.execute_batch("DROP TRIGGER refuse_exec_insert; DROP TRIGGER refuse_exec_update;")
+        .unwrap();
+    // The aborted launch's guardian outlives its daemon; no record names it.
+    let guardian_of_aborted_launch = || {
+        std::process::Command::new("pgrep")
+            .args(["-f", exec.id.as_str()])
+            .output()
+            .is_ok_and(|found| !found.stdout.is_empty())
+    };
+    assert!(
+        guardian_of_aborted_launch(),
+        "nothing to retire: the test proves nothing"
+    );
+
+    let mut recovered = fixture_daemon_on(daemon.data_dir.clone(), one_execution_at_a_time(), None);
+    let (mut client, _) = Client::control(&recovered.endpoint, &recovered.token);
+    let offered = |entities: &[Entity], option: &str| {
+        entities.iter().find_map(|e| match e {
+            Entity::Decision(d)
+                if d.state == DecisionState::Open && d.options.iter().any(|o| o.id == option) =>
+            {
+                Some(d.id.clone())
+            }
+            _ => None,
+        })
+    };
+    let (closed, decision) = eventually(
+        || {
+            let entities = mission_entities(&mut client, mission_id);
+            let decision = offered(&entities, "retry_reconciled_task")?;
+            Some((entities, decision))
+        },
+        Duration::from_secs(30),
+    )
+    .expect("the restarted daemon closes the execution that never started and asks the user");
+    let mut ended = exec.clone();
+    ended.state = ExecState::Exited;
+    ended.ended_at = execs(&closed)[0].ended_at.clone();
+    assert!(ended.ended_at.is_some());
+    assert_eq!(execs(&closed), vec![ended.clone()]);
+    assert_eq!(stored_exec(&db, &exec.id), ("exited".into(), ended));
+    let unknown = match runs(&closed).as_slice() {
+        [unknown] => unknown.clone(),
+        other => panic!("no run is started without the user: {other:?}"),
+    };
+    assert!(matches!(
+        unknown.state,
+        RunState::Unknown | RunState::Interrupted
+    ));
+    assert_eq!(
+        unknown.reconciliation_kind,
+        Some(ReconciliationKind::ExecExited)
+    );
+    assert!(offered(&closed, "stop_reconciled_mission").is_some());
+    eventually(
+        || (!guardian_of_aborted_launch()).then_some(()),
+        Duration::from_secs(10),
+    )
+    .expect("the restarted daemon retires the guardian of the launch that never started");
+
+    at_current_revision(
+        &mut client,
+        mission_id,
+        "mission.decision.answer",
+        json!({"mission_id":mission_id,"decision_id":decision,
+            "option_id":"retry_reconciled_task","answer_ref":null}),
+    );
+    eventually(
+        || {
+            execs(&mission_entities(&mut client, mission_id))
+                .iter()
+                .any(|next| next.run_id != run.id && next.started_at.is_some())
+                .then_some(())
+        },
+        Duration::from_secs(30),
+    )
+    .expect("the new attempt starts: the only execution slot is free again");
+    cancel_and_settle(&mut client, mission_id);
+    recovered.kill();
+}
+
+/// A daemon dies; then the guardian of its running verifier and the verifier
+/// itself are gone too. No daemon can observe that group any more, and none
+/// may conclude that nothing of it is left: the next daemon keeps the
+/// execution open and its reservation held, stops claiming the group, and
+/// releases only on the user's exit confirmation.
+#[cfg(unix)]
+fn assert_a_lost_guardian_leaves_the_exit_to_the_user(
+    daemon: DaemonProc,
+    mission_id: &str,
+    run: &term_contracts::mission::types::Run,
+    exec: &term_contracts::mission::types::ExecRecord,
+) {
+    use term_contracts::mission::types::{
+        DecisionState, Entity, ExecRecord, ExecState, ReconciliationKind, Run, RunState,
+    };
+    use term_contracts::workload::GroupRecoveryIdentity;
+    let _own = OwnProcesses(daemon.data_dir.to_string_lossy().into_owned());
+    eprintln!("data dir: {}", daemon.data_dir.display());
+    keep_log_of_dead_daemon(&daemon.data_dir);
+    let Some(GroupRecoveryIdentity::MacosGuardian { guardian, .. }) = &exec.group_identity else {
+        panic!("the verifier runs under a guardian: {exec:?}");
+    };
+    let db = rusqlite::Connection::open(daemon.data_dir.join("data/iyagi.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(stored_exec(&db, &exec.id), ("spawned".into(), exec.clone()));
+    // Both are named by this test's own Exec record and still are those processes.
+    for recorded in [guardian, exec.identity.as_ref().unwrap()] {
+        assert_eq!(
+            term_platform::identity::process_identity(recorded.pid).as_ref(),
+            Some(recorded)
+        );
+        let killed = std::process::Command::new("kill")
+            .args(["-KILL", &recorded.pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        eventually(
+            || {
+                (term_platform::identity::process_identity(recorded.pid).as_ref() != Some(recorded))
+                    .then_some(())
+            },
+            Duration::from_secs(10),
+        )
+        .expect("the recorded process is gone");
+    }
+
+    let mut recovered =
+        DaemonProc::spawn_fixture_on(daemon.data_dir.clone(), "guardian-lost-restart");
+    let (mut client, _) = Client::control(&recovered.endpoint, &recovered.token);
+    let find = |entities: &[Entity]| -> (ExecRecord, Run) {
+        let stored = entities
+            .iter()
+            .find_map(|e| match e {
+                Entity::Exec(e) if e.id == exec.id => Some(e.as_ref().clone()),
+                _ => None,
+            })
+            .unwrap();
+        let owner = entities
+            .iter()
+            .find_map(|e| match e {
+                Entity::Run(r) if r.id == run.id => Some(r.as_ref().clone()),
+                _ => None,
+            })
+            .unwrap();
+        (stored, owner)
+    };
+    eventually(
+        || {
+            find(&mission_entities(&mut client, mission_id))
+                .0
+                .group_identity
+                .is_none()
+                .then_some(())
+        },
+        Duration::from_secs(30),
+    )
+    .expect("the restarted daemon stops claiming a group nothing can observe");
+    // It has had many recovery passes by now and must still not have closed it.
+    std::thread::sleep(Duration::from_secs(2));
+    let waiting = mission_entities(&mut client, mission_id);
+    let mut handed_over = exec.clone();
+    handed_over.group_identity = None;
+    let (stored, owner) = find(&waiting);
+    assert_eq!(stored, handed_over);
+    assert_eq!(
+        stored_exec(&db, &exec.id),
+        ("spawned".into(), handed_over.clone())
+    );
+    assert!(matches!(
+        owner.state,
+        RunState::Unknown | RunState::Interrupted
+    ));
+    assert!(owner.reconciliation_ref.is_none());
+    let run_count = waiting
+        .iter()
+        .filter(|e| matches!(e, Entity::Run(_)))
+        .count();
+
+    at_current_revision(
+        &mut client,
+        mission_id,
+        "mission.run.attest_exited",
+        json!({"mission_id":mission_id,"run_id":run.id,
+            "attestation":"process_absent_confirmed"}),
+    );
+    let released = eventually(
+        || {
+            let entities = mission_entities(&mut client, mission_id);
+            entities
+                .iter()
+                .any(|e| {
+                    matches!(e, Entity::Decision(d) if d.state == DecisionState::Open
+                    && d.options.iter().any(|o| o.id == "stop_reconciled_mission"))
+                })
+                .then_some(entities)
+        },
+        Duration::from_secs(30),
+    )
+    .expect("the user's confirmation releases the run and the next step is asked");
+    let (stored, owner) = find(&released);
+    let mut ended = handed_over;
+    ended.state = ExecState::Exited;
+    ended.ended_at = stored.ended_at.clone();
+    assert!(ended.ended_at.is_some());
+    assert_eq!(stored, ended);
+    assert_eq!(stored_exec(&db, &exec.id), ("exited".into(), ended));
+    assert_eq!(
+        owner.reconciliation_kind,
+        Some(ReconciliationKind::UserAttested)
+    );
+    assert!(!released
+        .iter()
+        .any(|e| matches!(e, Entity::Verification(_))));
+    assert_eq!(
+        released
+            .iter()
+            .filter(|e| matches!(e, Entity::Run(_)))
+            .count(),
+        run_count,
+        "no run is started without the user"
+    );
+    cancel_and_settle(&mut client, mission_id);
+    recovered.kill();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_never_started_execution_is_closed_and_its_slot_freed_after_a_daemon_restart() {
+    run_protocol_pipeline(PipelineScenario::PreparedCrash);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_lost_guardian_leaves_the_exit_to_the_user_after_a_daemon_restart() {
+    run_protocol_pipeline(PipelineScenario::GuardianLost);
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn verifier_survives_daemon_crash_and_is_stopped_by_recovered_ownership() {
@@ -609,6 +1276,10 @@ enum PipelineScenario {
     IntegrationConflict,
     IntegrationResolutionRestart,
     IntegrationContinuationRestart,
+    IdleExit,
+    TerminalMemory,
+    PreparedCrash,
+    GuardianLost,
 }
 
 #[test]
@@ -647,7 +1318,13 @@ fn run_protocol_pipeline(scenario: PipelineScenario) {
     let resolution_restart = matches!(scenario, PipelineScenario::IntegrationResolutionRestart);
     let continuation_restart = matches!(scenario, PipelineScenario::IntegrationContinuationRestart);
     let conflict_restart = resolution_restart || continuation_restart;
-    let verification_restart = matches!(scenario, PipelineScenario::VerificationRestart);
+    let idle_exit = matches!(scenario, PipelineScenario::IdleExit);
+    let terminal_memory = matches!(scenario, PipelineScenario::TerminalMemory);
+    // The idle-exit scenario needs the same long-running verifier, then leaves it running.
+    let guardian_lost = matches!(scenario, PipelineScenario::GuardianLost);
+    let prepared_crash = matches!(scenario, PipelineScenario::PreparedCrash);
+    let verification_restart =
+        idle_exit || guardian_lost || matches!(scenario, PipelineScenario::VerificationRestart);
     let integration_restart = matches!(scenario, PipelineScenario::IntegrationRestart);
     let recover_first_plan = matches!(scenario, PipelineScenario::FailedPlan);
     let cost_hold = matches!(scenario, PipelineScenario::CostHold);
@@ -665,8 +1342,21 @@ fn run_protocol_pipeline(scenario: PipelineScenario) {
     if integration_restart || continuation_restart {
         git_barrier::install();
     }
-    let mut daemon = DaemonProc::spawn_fixture("actor-protocol-pipeline");
+    let mut daemon = if idle_exit {
+        let idle = json!({"timing_ms": {"idle_daemon_exit": IDLE_EXIT_MS}});
+        fixture_daemon_with(idle, None)
+    } else if terminal_memory {
+        // A 16 GiB host with 10 GiB free and no host reserve: the sums below are exact.
+        let relaxed = common::relaxed_admission(json!({}));
+        fixture_daemon_with(relaxed, Some("17179869184 10737418240"))
+    } else if prepared_crash {
+        fixture_daemon_with(one_execution_at_a_time(), None)
+    } else {
+        DaemonProc::spawn_fixture("actor-protocol-pipeline")
+    };
     let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    // Long before the mission starts, so no actor turn still holds an older host view.
+    let terminal = terminal_memory.then(|| reserve_terminal_memory(&mut client));
     let repo = tempfile::tempdir().unwrap();
     run_git(repo.path(), &["init", "-q"]);
     run_git(
@@ -703,6 +1393,10 @@ fn run_protocol_pipeline(scenario: PipelineScenario) {
     if cost_hold {
         binding.estimated_run_cost_usd_micros =
             Some(term_contracts::ids::U64String::new(1_000_000).unwrap());
+    }
+    if terminal_memory {
+        binding.resource_policy.reservation_bytes =
+            term_contracts::ids::U64String::new(RUN_RESERVATION).unwrap();
     }
     let binding_id = binding.id.to_string();
     client
@@ -798,7 +1492,18 @@ fn run_protocol_pipeline(scenario: PipelineScenario) {
         )
     };
     client.request("verification.save",json!({"request_id":uuid(),"expected_revision":"0","command":{"id":command_id,"revision":"0","title":"Verify both files","repository_id":repository_id,"program":verify_program,"argv":verify_argv,"cwd_relative":"","timeout_ms":if verification_restart { 180000 } else { 30000 },"env_profile_ref":null,"allowed_network":false}})).unwrap();
+    #[cfg(unix)]
+    let refused = prepared_crash.then(|| refuse_exec_observations(&daemon.data_dir));
     client.request("mission.control",json!({"request_id":uuid(),"mission_id":mission_id,"expected_revision":"1","action":"start"})).unwrap();
+    if let Some(workload) = &terminal {
+        assert_mission_waits_for_terminal_memory(&mut client, mission_id, workload);
+    }
+    #[cfg(unix)]
+    if let Some(db) = refused {
+        return assert_a_never_started_execution_is_closed_after_the_restart(
+            daemon, client, mission_id, db,
+        );
+    }
     if verification_restart || integration_restart {
         use term_contracts::mission::types::{ExecState, MissionState, RunState};
         let active = eventually(|| {
@@ -837,6 +1542,12 @@ fn run_protocol_pipeline(scenario: PipelineScenario) {
             .iter()
             .filter(|e| matches!(e, Entity::Run(_)))
             .count();
+        if idle_exit {
+            let id = &run.id;
+            return assert_live_mission_work_holds_the_daemon(
+                daemon, client, mission_id, id, &exec,
+            );
+        }
         daemon.kill();
         drop(client);
         assert_eq!(
@@ -844,6 +1555,12 @@ fn run_protocol_pipeline(scenario: PipelineScenario) {
             Some(identity),
             "daemon death does not end the verifier"
         );
+        #[cfg(unix)]
+        if guardian_lost {
+            return assert_a_lost_guardian_leaves_the_exit_to_the_user(
+                daemon, mission_id, &run, &exec,
+            );
+        }
         let mut recovered =
             DaemonProc::spawn_fixture_on(daemon.data_dir.clone(), "verification-restart");
         let (mut client, _) = Client::control(&recovered.endpoint, &recovered.token);

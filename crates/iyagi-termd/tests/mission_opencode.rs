@@ -614,6 +614,45 @@ fn approval_answers_are_owned_single_use_and_never_always() {
     ));
 }
 
+/// The engine's approval options are `accept`/`decline` (execution.rs);
+/// "Deny" must reach OpenCode as a reject, not leave the request unanswered.
+#[test]
+fn the_engines_decline_option_rejects_the_permission() {
+    let start = run_start();
+    let t = Arc::new(RecordedTransport::new(
+        vec![
+            connected(),
+            update(assistant("msg_final", None)),
+            event(
+                "permission.asked",
+                json!({"id":"per_owned","sessionID":"ses_owned","permission":"edit","patterns":["a.rs"],"metadata":{},"always":[],"tool":{"messageID":"msg_final","callID":"call_1"}}),
+            ),
+            update(assistant("msg_final", Some("stop"))),
+            idle(),
+        ],
+        saved(),
+    ));
+    let a = OpencodeAdapter::with_transport(start.binding.clone(), t.clone());
+    a.start(&start, |_| {}).unwrap();
+    a.drive_turn(&start.run_id, "prompt", |e| {
+        if let AdapterEvent::ApprovalRequested {
+            provider_request_id,
+            ..
+        } = e
+        {
+            assert!(matches!(
+                a.answer(&start.run_id, &provider_request_id, "decline"),
+                DeliveryReceipt::Delivered { .. }
+            ));
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        t.posted("/permission/per_owned/reply").unwrap(),
+        json!({"reply":"reject"})
+    );
+}
+
 #[test]
 fn provider_errors_are_normalized_and_raw_secrets_never_enter_events() {
     for (name, status, code) in [

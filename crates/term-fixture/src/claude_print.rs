@@ -101,6 +101,20 @@ pub fn run(argv: &[String]) -> i32 {
         json!({"type":"system","subtype":"init","session_id":"fixture-print-owned","model":model,"tools":[],"mcp_servers":[]})
     );
     let _ = std::io::stdout().flush();
+    if prompt == "hold-ignoring-interrupt" {
+        // A stuck CLI: only the stop ladder's terminate/kill step ends it.
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn signal(signum: i32, handler: isize) -> isize;
+            }
+            // SIGINT = 2, SIG_IGN = 1 (same libc-by-hand style as modes.rs).
+            unsafe {
+                signal(2, 1);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
     if prompt == "hold" {
         std::thread::sleep(std::time::Duration::from_secs(30));
     }

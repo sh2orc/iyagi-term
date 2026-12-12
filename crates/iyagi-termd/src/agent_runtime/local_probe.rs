@@ -71,19 +71,30 @@ pub const SANDBOX_CASE: &str = "sandbox:";
 /// `route_missing:<name>` — the served OpenAPI document lacks an adapter route.
 pub const ROUTE_MISSING: &str = "route_missing:";
 
-/// Flags the Claude print adapter passes or depends on; all of them must be
-/// advertised by the installed CLI (03 §4, 11 §6).
-pub const CLAUDE_FLAGS: [&str; 9] = [
+/// Flags every production (authenticated) Claude launch passes; all of them
+/// must be advertised by the installed CLI (03 §4, 11 §6). `auth_tests`
+/// checks this list against the real argv. `--effort` is optional per
+/// binding and `--resume` is refused on that route, so neither is required.
+pub const CLAUDE_FLAGS: [&str; 14] = [
     "--output-format",
-    "--json-schema",
-    "--permission-mode",
-    "--allowedTools",
-    "--disallowedTools",
     "--verbose",
-    "--setting-sources",
-    "--strict-mcp-config",
+    "--include-partial-messages",
+    "--permission-prompts",
     "--model",
+    "--input-format",
+    "--safe-mode",
+    "--restricted",
+    "--strict-mcp-config",
+    "--setting-sources",
+    "--no-session-persistence",
+    "--permission-mode",
+    "--tools",
+    "--json-schema",
 ];
+/// Flags a single capability depends on; any other missing flag breaks
+/// every launch, so it disproves every launch-dependent capability.
+const CLAUDE_CAPABILITY_FLAGS: [&str; 4] =
+    ["--json-schema", "--output-format", "--permission-mode", "--tools"];
 
 /// Routes the OpenCode adapter posts to, with the short slug a missing one
 /// reports. The path templates are the served OpenAPI ones (`opencode/mod.rs`).
@@ -196,7 +207,10 @@ pub fn capabilities(runtime: RuntimeKind, report: &LocalProbeReport) -> RuntimeC
             if !report.protocol_ok && missing.is_empty() {
                 return capabilities;
             }
-            let advertised = |flag: &str| !missing.contains(&flag);
+            let launches = missing
+                .iter()
+                .all(|flag| CLAUDE_CAPABILITY_FLAGS.contains(flag));
+            let advertised = |flag: &str| launches && !missing.contains(&flag);
             let from = |ok: bool| if ok { proven() } else { disproven() };
             capabilities.structured_result = from(advertised("--json-schema"));
             capabilities.events = from(advertised("--output-format"));
@@ -204,9 +218,7 @@ pub fn capabilities(runtime: RuntimeKind, report: &LocalProbeReport) -> RuntimeC
             // Cancellation is the daemon's supervised stop ladder, not a CLI
             // flag: an installed print-mode CLI always has it.
             capabilities.cancel = proven();
-            let permissions = advertised("--permission-mode")
-                && advertised("--allowedTools")
-                && advertised("--disallowedTools");
+            let permissions = advertised("--permission-mode") && advertised("--tools");
             capabilities.read_only = from(permissions);
             capabilities.scoped_write = from(permissions);
         }
@@ -1146,6 +1158,24 @@ mod tests {
         assert_eq!(caps.read_only, disproven());
         assert_eq!(caps.scoped_write, disproven());
         assert_eq!(caps.structured_result, proven());
+
+        // The tool allowlist the adapter passes is `--tools`; the unrelated
+        // `--allowedTools` is not required.
+        let no_tools = FIXTURE_HELP.replace("--tools", "--tools-removed");
+        let caps = capabilities(RuntimeKind::Claude, &claude_help_report(&no_tools));
+        assert_eq!(caps.scoped_write, disproven());
+        assert_eq!(caps.events, proven());
+        let no_allowed = FIXTURE_HELP.replace("--allowedTools", "--allowed-removed");
+        assert!(claude_help_report(&no_allowed).protocol_ok);
+
+        // A flag every launch passes (here `--safe-mode`) breaks every run.
+        let no_launch = FIXTURE_HELP.replace("--safe-mode", "--safe-mode-removed");
+        let report = claude_help_report(&no_launch);
+        assert_eq!(report.failures, vec!["flag_missing:--safe-mode"]);
+        let caps = capabilities(RuntimeKind::Claude, &report);
+        for support in [&caps.structured_result, &caps.events, &caps.usage, &caps.read_only, &caps.scoped_write] {
+            assert_eq!(support, &disproven());
+        }
 
         // An unreadable help text proves nothing at all — it must not look
         // like a disproof, which consent could never recover from.

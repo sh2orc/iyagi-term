@@ -35,6 +35,19 @@ pub(crate) fn has_submission_proof(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<BeforeSubmission>())
 }
 
+/// A launch the exec ledger refused started no process, so nothing was
+/// submitted: the task can retry once the host has room (02 §3). A request
+/// no wait can satisfy is not retried.
+pub(crate) fn launch_error(error: &crate::exec::ExecError, message: &'static str) -> io::Error {
+    use term_contracts::snapshot::QueueReason::ResourceUnschedulable;
+    match error {
+        crate::exec::ExecError::AdmissionDenied { reason } if *reason != ResourceUnschedulable => {
+            mark_before_submission(io::Error::new(io::ErrorKind::WouldBlock, message))
+        }
+        _ => io::Error::other(message),
+    }
+}
+
 pub(crate) fn failure(
     run_id: Id,
     fencing_token: u64,
@@ -48,5 +61,28 @@ pub(crate) fn failure(
         message,
         observed_at_unix_ms: super::rate_limits::unix_millis(),
         retry_after_unix_ms: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::ExecError;
+    use term_contracts::snapshot::QueueReason;
+
+    #[test]
+    fn only_a_refused_admission_proves_nothing_was_submitted() {
+        let denied = ExecError::AdmissionDenied {
+            reason: QueueReason::WaitMemoryHeadroom,
+        };
+        let waiting = launch_error(&denied, "launch failed");
+        assert!(has_submission_proof(&waiting));
+        assert_eq!(waiting.to_string(), "launch failed");
+        let broken = launch_error(&ExecError::InvalidSpawn("bad argv".into()), "x");
+        assert!(!has_submission_proof(&broken));
+        let never = ExecError::AdmissionDenied {
+            reason: QueueReason::ResourceUnschedulable,
+        };
+        assert!(!has_submission_proof(&launch_error(&never, "x")));
     }
 }

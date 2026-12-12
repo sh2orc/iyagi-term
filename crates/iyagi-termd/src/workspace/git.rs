@@ -90,6 +90,9 @@ fn git_command() -> Command {
     ] {
         command.env_remove(name);
     }
+    // Read-only commands (`status`) on the user's checkout must not refresh
+    // and lock the user's index (04 §1); required locks are unaffected.
+    command.env("GIT_OPTIONAL_LOCKS", "0");
     command
         .arg("-c")
         .arg(hooks_path_config())
@@ -805,7 +808,47 @@ pub struct ApplyOutcome {
     pub conflict_paths: Vec<String>,
 }
 
+/// A failure git reports without unmerged entries (editing a file the
+/// target deleted, a hunk that cannot 3-way merge) aborts the whole patch.
+/// Those paths become conflicts and the rest of the patch is applied again
+/// without them; otherwise resolving the named paths would mark the source
+/// applied while its other files never landed.
 pub fn apply_three_way(cwd: &Path, patch: &[u8]) -> GitResult<ApplyOutcome> {
+    let mut excluded: Vec<String> = Vec::new();
+    loop {
+        let outcome = apply_three_way_once(cwd, patch, &excluded)?;
+        if outcome.ok && excluded.is_empty() {
+            return Ok(outcome);
+        }
+        let unmerged = !outcome.ok && !run_git_bytes(cwd, &["ls-files", "--unmerged", "-z"])?.is_empty();
+        let new: Vec<String> = outcome
+            .conflict_paths
+            .iter()
+            .filter(|path| !excluded.contains(path))
+            .cloned()
+            .collect();
+        if outcome.ok || unmerged {
+            excluded.extend(outcome.conflict_paths);
+            excluded.sort();
+            excluded.dedup();
+            return Ok(ApplyOutcome {
+                ok: false,
+                conflict_paths: excluded,
+            });
+        }
+        if new.is_empty() {
+            // Nothing applied and no path to blame: never report a conflict
+            // whose resolution would count this source as applied.
+            return Err(GitError::Git {
+                args: vec!["apply".into(), "--3way".into()],
+                stderr: "patch could not be applied and git named no conflicting path".into(),
+            });
+        }
+        excluded.extend(new);
+    }
+}
+
+fn apply_three_way_once(cwd: &Path, patch: &[u8], excluded: &[String]) -> GitResult<ApplyOutcome> {
     use std::io::Write;
     let mut child = git_command()
         .env("GIT_NO_REPLACE_OBJECTS", "1")
@@ -813,7 +856,19 @@ pub fn apply_three_way(cwd: &Path, patch: &[u8]) -> GitResult<ApplyOutcome> {
         .arg("core.autocrlf=false")
         .current_dir(cwd)
         // Apply captured bytes verbatim, including meaningful trailing spaces.
-        .args(["apply", "--3way", "--index", "--whitespace=nowarn", "-"])
+        .args(["apply", "--3way", "--index", "--whitespace=nowarn"])
+        // Literal paths: `--exclude` takes a wildmatch pattern.
+        .args(excluded.iter().map(|path| {
+            let mut pattern = String::from("--exclude=");
+            for c in path.chars() {
+                if matches!(c, '*' | '?' | '[' | '\\') {
+                    pattern.push('\\');
+                }
+                pattern.push(c);
+            }
+            pattern
+        }))
+        .arg("-")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1035,6 +1090,9 @@ mod tests {
         let outcome = apply_three_way(repo, &patch).unwrap();
         assert!(!outcome.ok);
         assert_eq!(outcome.conflict_paths, vec!["x.txt".to_string()]);
+        // The rest of the source still lands for the resolver to keep.
+        assert_eq!(std::fs::read_to_string(repo.join("y.txt")).unwrap(), "y2\n");
+        assert_eq!(staged_paths(repo).trim(), "y.txt");
     }
 
     #[test]

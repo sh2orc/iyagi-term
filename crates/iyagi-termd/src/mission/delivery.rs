@@ -16,6 +16,19 @@ impl MissionActor {
             let receipt = worker.handle.join().unwrap_or(DeliveryReceipt::Unknown {
                 reason: "delivery worker ended without a receipt",
             });
+            // The answer left: the provider runs again, so its clock resumes.
+            if worker.intent.operation == OutboxOperation::Answer {
+                if let Some(live) = worker
+                    .intent
+                    .run_id
+                    .as_ref()
+                    .and_then(|run_id| self.live.get_mut(run_id))
+                {
+                    if let Some(since) = live.waiting.take() {
+                        live.waited += since.elapsed();
+                    }
+                }
+            }
             self.deliveries.insert(id, (worker.intent, receipt));
         }
     }
@@ -73,6 +86,17 @@ impl MissionActor {
                     }))
             {
                 self.service.defer_message(&intent)?;
+                continue;
+            }
+            // An unsent answer whose run ended or was fenced off (a restart) can never reach the
+            // provider: ended runs never go live again and fences only grow. Close it unsent.
+            if !message && run.is_none_or(|r| r.state.is_terminal()) {
+                self.service.record_delivery(
+                    &intent,
+                    &DeliveryReceipt::Rejected {
+                        reason: "approval run ended before delivery",
+                    },
+                )?;
                 continue;
             }
             let Some(run) =

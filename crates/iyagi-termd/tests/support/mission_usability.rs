@@ -917,3 +917,138 @@ fn a_follow_up_cannot_extend_uncommitted_work_and_a_clean_tree_records_nothing()
     assert_eq!(mission.base_oid, rig.base);
     assert!(mission.base_snapshot.is_none());
 }
+
+// ---- F: repository role instructions (10) ---------------------------------
+
+/// 10 §3–§4: start pins only the mission's roles from the base commit, and
+/// each run receives its own role's text, read from the pinned artifact.
+#[test]
+fn start_pins_target_role_files_and_each_run_sees_only_its_own() {
+    let rig = Rig::with_base_files(
+        true,
+        &["ls-files", "--error-unmatch", "api.txt", "ui.txt"],
+        &[
+            (".iyagi/roles/lead.md", b"Plan in small steps.\n"),
+            (".iyagi/roles/reviewer.md", b"Check tests first.\n"),
+            (".iyagi/roles/builder.md", b" \n\t\n"),
+            (".iyagi/roles/documenter.md", b"Not a role of this mission.\n"),
+            (".iyagi/roles/README.md", b"Not a role file.\n"),
+        ],
+    );
+    let pinned = rig.snapshot().mission.role_instructions;
+    assert_eq!(
+        pinned
+            .iter()
+            .map(|p| (p.role, p.source_path.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (Role::Lead, ".iyagi/roles/lead.md"),
+            (Role::Reviewer, ".iyagi/roles/reviewer.md")
+        ]
+    );
+    for (pin, text) in pinned
+        .iter()
+        .zip(["Plan in small steps.\n", "Check tests first.\n"])
+    {
+        let spec = format!("HEAD:{}", pin.source_path);
+        assert_eq!(pin.blob_oid, git(rig.repo.path(), &["rev-parse", &spec]));
+        assert_eq!(pin.artifact.media_type, "text/markdown");
+        assert_eq!(pin.artifact.sha256, format!("{:x}", Sha256::digest(text)));
+    }
+    // Pinned means pinned: the checkout changing later never reaches a run.
+    std::fs::write(
+        rig.repo.path().join(".iyagi/roles/reviewer.md"),
+        "Changed after start.\n",
+    )
+    .unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let inner = factory(Arc::new(Mutex::new(vec![])));
+    let wrapped: AdapterFactory = Arc::new(move |run| {
+        assert!(run.prompt_stdin.contains("role_instructions, when present"));
+        let ctx = context(run);
+        let text = ctx["role_instructions"]["text"].as_str().map(str::to_owned);
+        recorded
+            .lock()
+            .unwrap()
+            .push((ctx["task_kind"].as_str().unwrap().to_owned(), text));
+        inner(run)
+    });
+    let mut actor = rig.actor(wrapped);
+    rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+    actor.shutdown();
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(
+        seen,
+        vec![
+            ("implement".to_owned(), None),
+            ("implement".to_owned(), None),
+            ("plan".to_owned(), Some("Plan in small steps.\n".to_owned())),
+            ("review".to_owned(), Some("Check tests first.\n".to_owned())),
+        ]
+    );
+}
+
+/// 10 §2: an entry that exists but is not a regular file rejects the start
+/// with its path, and the draft stays exactly as it was.
+#[cfg(unix)]
+#[test]
+fn an_invalid_role_file_rejects_start_and_leaves_the_draft_unchanged() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let roles = rig.repo.path().join(".iyagi/roles");
+    std::fs::create_dir_all(&roles).unwrap();
+    std::os::unix::fs::symlink("../../base.txt", roles.join("reviewer.md")).unwrap();
+    git(rig.repo.path(), &["add", "."]);
+    git(rig.repo.path(), &["commit", "-qm", "roles"]);
+    let base = git(rig.repo.path(), &["rev-parse", "HEAD"]);
+    let id = draft(&rig, &base, true, &["lead", "builder", "reviewer"], None).unwrap();
+    let error = start(&rig, &id).unwrap_err();
+    assert_eq!(error.code, MissionErrorCode::InvalidArgument);
+    assert_eq!(reason(&error), Some("role_instruction_invalid"));
+    assert!(
+        error.message.contains(".iyagi/roles/reviewer.md"),
+        "{}",
+        error.message
+    );
+    let after = workflow::load_entities(&rig.storage, &id).unwrap();
+    assert_eq!(after.mission.state, MissionState::Draft);
+    assert_eq!(after.mission.revision.get(), 1);
+    assert!(after.tasks.is_empty());
+    assert!(after.mission.role_instructions.is_empty());
+}
+
+// ---- G: preparation failures release their workspace (04 §2, §8) ----------
+
+#[test]
+fn a_run_that_fails_while_preparing_releases_its_workspace() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    // The workspace row is committed before its directory exists; a file in
+    // the directory's place makes the preparation fail after that commit.
+    let blocker = rig
+        .dir
+        .path()
+        .join("missions")
+        .join(rig.id.as_str())
+        .join("workspaces");
+    std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    std::fs::write(&blocker, "not a directory").unwrap();
+    let mut actor = rig.actor(factory(Arc::new(Mutex::new(vec![]))));
+    rig.tick_until(&mut actor, |s| {
+        s.runs.iter().any(|r| r.state == RunState::Failed)
+    });
+    actor.shutdown();
+    let snapshot = rig.snapshot();
+    assert!(!snapshot.workspaces.is_empty());
+    for workspace in &snapshot.workspaces {
+        let writer = workspace
+            .writer_run_id
+            .as_ref()
+            .and_then(|id| snapshot.runs.iter().find(|r| &r.id == id));
+        assert!(
+            writer.is_none_or(|run| !run.state.is_terminal()),
+            "a failed run still holds {workspace:?}"
+        );
+    }
+}

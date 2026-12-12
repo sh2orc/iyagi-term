@@ -270,6 +270,15 @@ impl AgentAdapter for OpenCodeRuntimeAdapter {
             };
         };
         if slot.done.load(Ordering::Acquire) {
+            let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+            // Another close may already have removed this run and a new
+            // worker may now own the same ID. Never remove that newer slot.
+            if runs
+                .get(id)
+                .is_some_and(|current| Arc::ptr_eq(current, &slot))
+            {
+                runs.remove(id);
+            }
             return CancelReceipt::Confirmed { exit: None };
         }
         slot.cancelled.store(true, Ordering::Release);
@@ -303,5 +312,72 @@ impl Drop for OpenCodeRuntimeAdapter {
                 transport.close();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct DroppedTransport(Arc<AtomicUsize>);
+
+    impl Drop for DroppedTransport {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl OpencodeTransport for DroppedTransport {
+        fn post(&self, _: &str, _: &serde_json::Value) -> Result<serde_json::Value, String> {
+            unreachable!()
+        }
+        fn get(&self, _: &str) -> Result<serde_json::Value, String> {
+            unreachable!()
+        }
+        fn event_stream(
+            &self,
+            _: &str,
+            _: &mut dyn FnMut(serde_json::Value) -> bool,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+        fn close(&self) {}
+    }
+
+    #[test]
+    fn close_releases_finished_run_without_removing_running_run() {
+        let adapter = OpenCodeRuntimeAdapter::with_factory(Arc::new(|_, _| unreachable!()));
+        let finished_id = Id::generate();
+        let running_id = Id::generate();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(RunSlot {
+            cancelled: AtomicBool::new(false),
+            done: AtomicBool::new(true),
+            core: Mutex::new(None),
+            transport: Mutex::new(Some(Arc::new(DroppedTransport(Arc::clone(&dropped))))),
+        });
+        let weak = Arc::downgrade(&finished);
+        let running = Arc::new(RunSlot {
+            cancelled: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            core: Mutex::new(None),
+            transport: Mutex::new(None),
+        });
+        {
+            let mut runs = adapter.runs.lock().unwrap();
+            runs.insert(finished_id.clone(), finished);
+            runs.insert(running_id.clone(), running);
+        }
+
+        assert!(matches!(
+            adapter.close(&finished_id),
+            CancelReceipt::Confirmed { .. }
+        ));
+        assert!(weak.upgrade().is_none());
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(matches!(adapter.inspect(&finished_id), RunProbe::Absent));
+        assert!(matches!(adapter.close(&running_id), CancelReceipt::Accepted));
+        assert!(matches!(adapter.inspect(&running_id), RunProbe::Running));
     }
 }

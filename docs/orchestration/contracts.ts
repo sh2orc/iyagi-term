@@ -123,7 +123,10 @@ export interface Mission {
   created_at: Timestamp; updated_at: Timestamp; archived_at: Timestamp | null;
   accepted_at: Timestamp | null; failure_code: ErrorCode | null;
   follow_up_of?: Id | null; // accepted mission whose candidate commit is base_oid
+  role_instructions?: RoleInstruction[]; // pinned at start (10 §3); absent = none
 }
+// `.iyagi/roles/<role>.md` at base_oid, stored as a text/markdown mission artifact (10 §3).
+export interface RoleInstruction { role: Role; source_path: string; blob_oid: GitOid; artifact: ArtifactRef }
 export interface TaskContract {
   objective_ref: ArtifactRef;
   requirement_ids: Id[];

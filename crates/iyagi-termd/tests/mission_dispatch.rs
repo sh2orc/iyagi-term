@@ -11,6 +11,8 @@ use term_storage::Storage;
 
 #[path = "support/mission_costs.rs"]
 mod mission_costs;
+#[path = "support/mission_host_admission.rs"]
+mod mission_host_admission;
 #[path = "support/mission_rate_limits.rs"]
 mod mission_rate_limits;
 
@@ -404,12 +406,14 @@ fn global_and_hard_mission_caps_cover_bindingless_verification_work() {
         ));
 }
 
+/// 02 §9: a policy may raise the mission cap only up to the ceiling (8),
+/// which is also the global cap; a stored value above it (20) changes nothing.
 #[test]
-fn mission_cap_remains_four_when_policy_requests_more() {
+fn mission_cap_stops_at_the_policy_ceiling_when_policy_requests_more() {
     let rig = Rig::new();
     let id = rig.seed(MissionState::Running, 10, 64);
     make_verifications(&rig, &id);
-    assert_eq!(rig.service.dispatch_tick().unwrap(), 4);
+    assert_eq!(rig.service.dispatch_tick().unwrap(), 8);
     assert_eq!(rig.service.dispatch_tick().unwrap(), 0);
 }
 

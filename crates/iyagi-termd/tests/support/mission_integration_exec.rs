@@ -80,6 +80,10 @@ fn resolving_factory(mode: &'static str) -> AdapterFactory {
                 std::fs::write(run.workspace.as_ref().unwrap().join(name), ctx["task_id"].as_str().unwrap()).unwrap();
                 ProviderResult::Patch { report_text: "Writer result".into(), verification_claims: vec![] }
             }
+            "integrate" if mode == "blocked" => ProviderResult::Blocked {
+                code: "registry_unreachable".into(),
+                report_text: "The Integrator could not reach the registry.".into(),
+            },
             "integrate" => {
                 assert_eq!(ctx["role"], "integrator");
                 let objective: Value = serde_json::from_str(ctx["objective"].as_str().unwrap()).unwrap();
@@ -627,6 +631,77 @@ fn admission_wait_keeps_one_integration_attempt_and_cancel_never_creates_worktre
     actor.shutdown();
 }
 
+/// The integration helper waits for the host inside its Run, through the same
+/// runner as a verifier: the reason is readable while it waits and gone once the
+/// launch is cancelled.
+#[test]
+fn an_integration_the_host_refuses_at_spawn_reports_its_wait() {
+    use iyagi_termd_lib::mission::engine::WaitReason;
+    use term_contracts::snapshot::QueueReason::WaitMemoryHeadroom;
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let (_runtime, _supervisor, mut actor) = actor(&rig, 0);
+    prepared(&rig, &mut actor);
+    rig.tick_until(&mut actor, |_| rig.service.host_wait().is_some());
+    let wait = rig.service.host_wait().unwrap();
+    assert_eq!(wait.reason, WaitReason::Exec(WaitMemoryHeadroom));
+    assert_eq!(wait.need_bytes, 512 << 20);
+    control(&rig, "cancel");
+    rig.tick_until(&mut actor, |s| s.mission.state == MissionState::Cancelled);
+    assert_eq!(rig.service.host_wait(), None);
+    actor.shutdown();
+}
+
+/// A host that refuses the integration helper for its whole time limit ends that
+/// launch with no process and no worktree. Nothing was started, so the task retries
+/// by itself, like a refused agent launch: the first workspace is released, and a
+/// new Run in a new workspace starts once the host has room.
+#[test]
+fn an_integration_the_host_keeps_refusing_retries_in_a_new_run_and_workspace() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let mission = rig.snapshot().mission;
+    let mut policy = mission.policy.clone();
+    // The limit also bounds the wait for the host; 3 s leaves the earlier Runs room.
+    policy.run_time_limit_ms = term_contracts::ids::U64String::new(3_000).unwrap();
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.policy.update",
+        json!({"request_id": Id::generate(),
+        "mission_id": rig.id, "expected_revision": mission.revision,
+        "policy": policy, "role_bindings": mission.role_bindings}),
+    );
+    let (_runtime, supervisor, mut actor) = actor(&rig, 0);
+    let (old_run, workspace) = prepared(&rig, &mut actor);
+    let retry = Some("transient_retry");
+    rig.tick_until(&mut actor, |s| {
+        s.tasks.iter().any(|t| t.blocked_code.as_deref() == retry)
+    });
+    let snapshot = rig.snapshot();
+    let refused = internal_run(&snapshot).unwrap();
+    assert_eq!(refused.id, old_run.id);
+    assert_eq!(refused.state, RunState::Failed);
+    assert!(matches!(
+        refused.retry_evidence,
+        Some(RetryEvidence::RequestNotSubmitted { .. })
+    ));
+    assert!(snapshot.execs.is_empty() && !Path::new(&workspace.path).exists());
+    let open = |d: &Decision| d.state == DecisionState::Open;
+    assert!(!snapshot.decisions.iter().any(open), "no one is asked");
+    let released = snapshot.workspaces.iter().find(|w| w.id == workspace.id);
+    let released = released.unwrap();
+    assert_eq!(released.state, WorkspaceState::Retained);
+    assert!(released.writer_run_id.is_none());
+    supervisor.update_host(host(12 << 30));
+    rig.tick_until(&mut actor, |s| {
+        internal_run(s).is_some_and(|r| r.attempt == 2 && r.exec_id.is_some())
+    });
+    let snapshot = rig.snapshot();
+    let next = internal_run(&snapshot).unwrap();
+    assert_ne!(next.id, old_run.id);
+    assert_ne!(next.workspace_id, old_run.workspace_id);
+    actor.shutdown();
+}
+
 #[test]
 fn rejected_resolution_retries_the_integrator_before_another_capture() {
     let rig = Rig::new(
@@ -708,12 +783,388 @@ fn rejected_resolution_retries_the_integrator_before_another_capture() {
         .iter()
         .find(|c| Some(&c.id) == snapshot.mission.candidate_id.as_ref())
         .unwrap();
+    // The rejected first resolution edited the same tree: the record names both.
+    let rejected = snapshot
+        .runs
+        .iter()
+        .find(|r| r.task_id == failed.task_id && r.attempt == 2)
+        .unwrap();
+    assert!(rejected.binding_snapshot.is_some());
     assert_eq!(
         body(&rig, &candidate.manifest_ref)["resolution_run_ids"],
-        json!([run.id])
+        json!([rejected.id, run.id])
     );
     assert_eq!(supervisor.ledger().active_count(), 0);
     retry.shutdown();
+}
+
+/// Runs a conflict to its continuation on a full host under the default limit of
+/// three attempts, lets `end` finish that wait without a launch, and retries it. A
+/// launch that never happened spent no attempt and was not rejected: the retry is
+/// offered, and it runs the same step with the Integrator's finished resolution.
+fn retry_a_continuation_that_never_launched(
+    limit_ms: Option<u64>,
+    end: impl Fn(&Rig, &mut MissionActor, &Id),
+) {
+    let rig = Rig::new(
+        true,
+        &["ls-files", "--error-unmatch", "shared.txt", "tail.txt"],
+    );
+    let (runtime, supervisor, _) = actor(&rig, 12 << 30);
+    let mut actor = rig
+        .actor(resolving_factory("resolve"))
+        .with_deterministic_exec(supervisor.clone(), runtime.handle().clone());
+    rig.tick_until(&mut actor, |s| {
+        s.decisions
+            .iter()
+            .any(|d| d.kind == DecisionKind::Conflict && d.state == DecisionState::Open)
+    });
+    let policy = rig.snapshot().mission.policy;
+    assert_eq!(policy.max_attempts_per_task, 3);
+    // The limit also bounds the wait for the host; only the continuation waits.
+    let set_limit = |ms: term_contracts::ids::U64String| {
+        let mission = rig.snapshot().mission;
+        let mut next = policy.clone();
+        next.run_time_limit_ms = ms;
+        rpc(
+            &rig.service,
+            &rig.conn,
+            "mission.policy.update",
+            json!({"request_id": Id::generate(), "mission_id": rig.id,
+            "expected_revision": mission.revision, "policy": next,
+            "role_bindings": mission.role_bindings}),
+        );
+    };
+    if let Some(ms) = limit_ms {
+        set_limit(term_contracts::ids::U64String::new(ms).unwrap());
+    }
+    let before = rig.snapshot();
+    let task_id = internal_run(&before).unwrap().task_id.clone();
+    let decision = before
+        .decisions
+        .iter()
+        .find(|d| d.kind == DecisionKind::Conflict)
+        .unwrap();
+    // The Integrator is an agent and takes no exec slot; its continuation does.
+    supervisor.update_host(host(0));
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.decision.answer",
+        json!({"request_id": Id::generate(),
+        "mission_id": rig.id, "expected_revision": before.mission.revision,
+        "decision_id": decision.id, "option_id": "resolve_and_reintegrate", "answer_ref": null}),
+    );
+    end(&rig, &mut actor, &task_id);
+    let open = |d: &Decision| d.state == DecisionState::Open;
+    rig.tick_until(&mut actor, |s| s.decisions.iter().any(open));
+    let snapshot = rig.snapshot();
+    let unstarted = internal_run(&snapshot).unwrap();
+    assert_eq!(unstarted.attempt, 3);
+    assert!(unstarted.exec_id.is_none() && unstarted.binding_snapshot.is_none());
+    assert!(matches!(
+        unstarted.retry_evidence,
+        Some(RetryEvidence::RequestNotSubmitted { .. })
+    ));
+    let asked = snapshot.decisions.iter().find(|d| open(d)).unwrap();
+    assert!(
+        asked.options.iter().any(|o| o.id == "retry_failed_task"),
+        "it spent no attempt"
+    );
+    if limit_ms.is_some() {
+        set_limit(policy.run_time_limit_ms.clone());
+    }
+    task_control(&rig, &task_id, "retry");
+    let snapshot = rig.snapshot();
+    let task = snapshot.tasks.iter().find(|t| t.id == task_id).unwrap();
+    assert!(task.is_deterministic_integration(), "it was not rejected");
+    supervisor.update_host(host(12 << 30));
+    rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+    let snapshot = rig.snapshot();
+    let agents: Vec<_> = snapshot
+        .runs
+        .iter()
+        .filter(|r| r.task_id == task_id && r.binding_snapshot.is_some())
+        .collect();
+    assert_eq!(agents.len(), 1, "the Integrator ran once");
+    let next = internal_run(&snapshot).unwrap();
+    assert_eq!(next.attempt, 4);
+    assert!(next.binding_snapshot.is_none());
+    let candidate = snapshot
+        .candidates
+        .iter()
+        .find(|c| Some(&c.id) == snapshot.mission.candidate_id.as_ref())
+        .unwrap();
+    assert_eq!(
+        body(&rig, &candidate.manifest_ref)["resolution_run_ids"],
+        json!([agents[0].id])
+    );
+    assert_eq!(supervisor.ledger().active_count(), 0);
+    actor.shutdown();
+}
+
+fn task_control(rig: &Rig, task_id: &Id, action: &str) {
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.task.control",
+        json!({"request_id": Id::generate(), "mission_id": rig.id,
+        "expected_revision": rig.snapshot().mission.revision, "task_id": task_id,
+        "action": action, "binding_id": null}),
+    );
+}
+
+#[test]
+fn a_continuation_cancelled_before_launch_retries_without_the_integrator() {
+    retry_a_continuation_that_never_launched(None, |rig, actor, task_id| {
+        rig.tick_until(actor, |s| {
+            internal_run(s).is_some_and(|r| r.attempt == 3 && r.state == RunState::Starting)
+        });
+        task_control(rig, task_id, "cancel");
+        rig.tick_until(actor, |s| {
+            internal_run(s).is_some_and(|r| r.state == RunState::Cancelled)
+        });
+    });
+}
+
+#[test]
+fn a_continuation_refused_for_its_time_limit_retries_without_the_integrator() {
+    retry_a_continuation_that_never_launched(Some(3_000), |rig, actor, _| {
+        rig.tick_until(actor, |s| {
+            internal_run(s).is_some_and(|r| r.attempt == 3 && r.state == RunState::Failed)
+        });
+    });
+}
+
+/// A launch that never starts is free three times for a task; after that each one
+/// spends an attempt, so a host that never has room cannot be retried for ever. Every
+/// reader of the limit counts the same way: the retry on offer, the explicit retry,
+/// dispatch, a policy update over a live Run, and the release of a task held at the
+/// limit. Raising the limit stays the way on.
+#[test]
+fn a_continuation_that_never_launches_runs_out_of_free_retries() {
+    let rig = Rig::new(
+        true,
+        &["ls-files", "--error-unmatch", "shared.txt", "tail.txt"],
+    );
+    let (runtime, supervisor, _) = actor(&rig, 12 << 30);
+    let mut actor = rig
+        .actor(resolving_factory("resolve"))
+        .with_deterministic_exec(supervisor.clone(), runtime.handle().clone());
+    rig.tick_until(&mut actor, |s| {
+        s.decisions
+            .iter()
+            .any(|d| d.kind == DecisionKind::Conflict && d.state == DecisionState::Open)
+    });
+    let before = rig.snapshot();
+    assert_eq!(before.mission.policy.max_attempts_per_task, 3);
+    let task_id = internal_run(&before).unwrap().task_id.clone();
+    let decision = before
+        .decisions
+        .iter()
+        .find(|d| d.kind == DecisionKind::Conflict)
+        .unwrap();
+    supervisor.update_host(host(0));
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.decision.answer",
+        json!({"request_id": Id::generate(),
+        "mission_id": rig.id, "expected_revision": before.mission.revision,
+        "decision_id": decision.id, "option_id": "resolve_and_reintegrate", "answer_ref": null}),
+    );
+    let set_policy = |edit: fn(&mut Policy)| {
+        let mission = rig.snapshot().mission;
+        let mut policy = mission.policy.clone();
+        edit(&mut policy);
+        rpc(
+            &rig.service,
+            &rig.conn,
+            "mission.policy.update",
+            json!({"request_id": Id::generate(), "mission_id": rig.id,
+            "expected_revision": mission.revision, "policy": policy,
+            "role_bindings": mission.role_bindings}),
+        );
+    };
+    let waits = |s: &workflow::MissionEntities, attempt: u32| {
+        internal_run(s).is_some_and(|r| r.attempt == attempt && r.state == RunState::Starting)
+    };
+    let open = |d: &Decision| d.state == DecisionState::Open;
+    let offers_retry =
+        |d: &Decision| open(d) && d.options.iter().any(|o| o.id == "retry_failed_task");
+    // Cancels the continuation that waits as `attempt`; whether a retry is then offered.
+    let cancel_unstarted = |actor: &mut MissionActor, attempt: u32| {
+        rig.tick_until(actor, |s| waits(s, attempt));
+        task_control(&rig, &task_id, "cancel");
+        rig.tick_until(actor, |s| {
+            internal_run(s).is_some_and(|r| r.state == RunState::Cancelled)
+                && s.decisions.iter().any(open)
+        });
+        rig.snapshot().decisions.iter().any(offers_retry)
+    };
+    assert!(cancel_unstarted(&mut actor, 3), "the first is free");
+    task_control(&rig, &task_id, "retry");
+    // Two attempts ran: a policy update over the live fourth Run reduces nothing.
+    rig.tick_until(&mut actor, |s| waits(s, 4));
+    set_policy(|p| p.max_automatic_starts += 1);
+    assert!(cancel_unstarted(&mut actor, 4), "the second is free");
+    task_control(&rig, &task_id, "retry");
+    assert!(cancel_unstarted(&mut actor, 5), "the third is free");
+    task_control(&rig, &task_id, "retry");
+    // Held at a lowered limit, then released by one its two spent attempts fit under.
+    set_policy(|p| p.max_attempts_per_task = 2);
+    let held = Some("attempt_limit");
+    rig.tick_until(&mut actor, |s| {
+        let held = |t: &Task| t.id == task_id && t.blocked_code.as_deref() == held;
+        s.tasks.iter().any(held)
+    });
+    set_policy(|p| p.max_attempts_per_task = 3);
+    // The fourth that never starts spends the third attempt.
+    assert!(!cancel_unstarted(&mut actor, 6), "no retry is left");
+    let retry = json!({"request_id": Id::generate(), "mission_id": rig.id,
+        "expected_revision": rig.snapshot().mission.revision, "task_id": task_id,
+        "action": "retry", "binding_id": null});
+    let denied = rig
+        .service
+        .handle(&rig.conn, "mission.task.control", &retry);
+    assert_eq!(
+        denied.err().map(|e| e.code),
+        Some(term_contracts::mission::MissionErrorCode::PolicyDenied)
+    );
+    set_policy(|p| p.max_attempts_per_task = 4);
+    rig.tick_until(&mut actor, |s| s.decisions.iter().any(offers_retry));
+    task_control(&rig, &task_id, "retry");
+    supervisor.update_host(host(12 << 30));
+    rig.tick_until(&mut actor, |s| s.mission.phase == Phase::AwaitingAcceptance);
+    let snapshot = rig.snapshot();
+    let last = internal_run(&snapshot).unwrap();
+    assert_eq!(last.attempt, 7);
+    assert!(last.binding_snapshot.is_none());
+    let agent = |r: &&Run| r.task_id == task_id && r.binding_snapshot.is_some();
+    assert_eq!(snapshot.runs.iter().filter(agent).count(), 1);
+    actor.shutdown();
+}
+
+/// The options of a provider-blocked decision count attempts like every other limit
+/// check: a launch the host never started is not one, a blocked Integrator is.
+#[test]
+fn a_blocked_integrator_keeps_its_retry_after_an_unstarted_integration() {
+    let rig = Rig::new(
+        true,
+        &["ls-files", "--error-unmatch", "shared.txt", "tail.txt"],
+    );
+    let (runtime, supervisor, _) = actor(&rig, 0);
+    let mut actor = rig
+        .actor(resolving_factory("blocked"))
+        .with_deterministic_exec(supervisor.clone(), runtime.handle().clone());
+    assert_eq!(rig.snapshot().mission.policy.max_attempts_per_task, 3);
+    // Attempt 1 is cancelled while the host has no room for it.
+    let task_id = prepared(&rig, &mut actor).0.task_id;
+    task_control(&rig, &task_id, "cancel");
+    let open = |d: &Decision| d.state == DecisionState::Open;
+    rig.tick_until(&mut actor, |s| s.decisions.iter().any(open));
+    task_control(&rig, &task_id, "retry");
+    supervisor.update_host(host(12 << 30));
+    let answer = |decision: &Decision, option: &str| {
+        rpc(
+            &rig.service,
+            &rig.conn,
+            "mission.decision.answer",
+            json!({"request_id": Id::generate(), "mission_id": rig.id,
+            "expected_revision": rig.snapshot().mission.revision,
+            "decision_id": decision.id, "option_id": option, "answer_ref": null}),
+        );
+    };
+    // Attempt 2 conflicts; attempt 3 is the Integrator, which reports a block.
+    let conflict = |d: &Decision| open(d) && d.kind == DecisionKind::Conflict;
+    rig.tick_until(&mut actor, |s| s.decisions.iter().any(conflict));
+    let snapshot = rig.snapshot();
+    answer(
+        snapshot.decisions.iter().find(|d| conflict(d)).unwrap(),
+        "resolve_and_reintegrate",
+    );
+    // The open decision about the Run that is `attempt`.
+    let blocked = |s: &workflow::MissionEntities, attempt: u32| {
+        let run = internal_run(s).filter(|r| r.attempt == attempt)?;
+        let asked = |d: &&Decision| open(d) && d.requesting_run_id.as_ref() == Some(&run.id);
+        s.decisions.iter().find(asked).cloned()
+    };
+    let retry = |d: &Decision| d.options.iter().any(|o| o.id == "retry_with_instruction");
+    rig.tick_until(&mut actor, |s| blocked(s, 3).is_some());
+    let asked = blocked(&rig.snapshot(), 3).unwrap();
+    assert!(retry(&asked), "two of three attempts are spent");
+    answer(&asked, "retry_with_instruction");
+    rig.tick_until(&mut actor, |s| blocked(s, 4).is_some());
+    let asked = blocked(&rig.snapshot(), 4).unwrap();
+    assert!(!retry(&asked), "the blocked Integrator spent the third");
+    actor.shutdown();
+}
+
+/// The same count decides whether an integration whose outcome is unknown may be
+/// rebuilt: the launch the host never started leaves it an attempt.
+#[test]
+fn an_unknown_integration_outcome_keeps_its_retry_after_an_unstarted_launch() {
+    let rig = Rig::new(true, &["status", "--porcelain"]);
+    let mission = rig.snapshot().mission;
+    let mut policy = mission.policy.clone();
+    policy.max_attempts_per_task = 2;
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.policy.update",
+        json!({"request_id": Id::generate(), "mission_id": rig.id,
+        "expected_revision": mission.revision, "policy": policy,
+        "role_bindings": mission.role_bindings}),
+    );
+    let (_runtime, supervisor, mut actor) = actor(&rig, 0);
+    // Attempt 1 is cancelled while the host has no room for it.
+    let task_id = prepared(&rig, &mut actor).0.task_id;
+    task_control(&rig, &task_id, "cancel");
+    let open = |d: &Decision| d.state == DecisionState::Open;
+    rig.tick_until(&mut actor, |s| s.decisions.iter().any(open));
+    task_control(&rig, &task_id, "retry");
+    // Attempt 2 launches and is held inside its first Git command.
+    let (_, workspace) = prepared(&rig, &mut actor);
+    let (marker, release) = install_barrier(&rig, Path::new(&workspace.path));
+    supervisor.update_host(host(12 << 30));
+    rig.tick_until(&mut actor, |_| marker.exists());
+    let run = internal_run(&rig.snapshot()).unwrap().clone();
+    assert_eq!(run.attempt, 2);
+    // What a worker that died reports; the helper itself then runs to its end.
+    let lost = iyagi_termd_lib::agent_runtime::AdapterEvent::Disconnected {
+        run_id: run.id.clone(),
+        fencing_token: run.fencing_token.get(),
+    };
+    rig.service
+        .apply_adapter_event(&rig.id, &lost, None)
+        .unwrap();
+    std::fs::write(release, b"release").unwrap();
+    let ended = |d: &Decision| {
+        open(d)
+            && d.requesting_run_id.as_ref() == Some(&run.id)
+            && d.options.iter().any(|o| o.id == "stop_reconciled_mission")
+    };
+    rig.tick_until(&mut actor, |s| s.decisions.iter().any(ended));
+    let snapshot = rig.snapshot();
+    let task = snapshot.tasks.iter().find(|t| t.id == task_id).unwrap();
+    assert_eq!(task.attempt_count, 2, "the limit, by the plain count");
+    let asked = snapshot.decisions.iter().find(|d| ended(d)).unwrap();
+    let retry = "retry_reconciled_task";
+    assert!(asked.options.iter().any(|o| o.id == retry), "one is spent");
+    rpc(
+        &rig.service,
+        &rig.conn,
+        "mission.decision.answer",
+        json!({"request_id": Id::generate(), "mission_id": rig.id,
+        "expected_revision": snapshot.mission.revision, "decision_id": asked.id,
+        "option_id": retry, "answer_ref": null}),
+    );
+    rig.tick_until(&mut actor, |s| {
+        internal_run(s).is_some_and(|r| r.attempt == 3 && r.exec_id.is_some())
+    });
+    let rebuilt = rig.snapshot();
+    assert!(internal_run(&rebuilt).unwrap().binding_snapshot.is_none());
+    actor.shutdown();
 }
 
 #[test]

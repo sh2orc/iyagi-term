@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use term_contracts::mission::{types::*, MissionErrorCode, MissionRpcError};
+use term_core::mission::retry::attempts_spent;
 
 use super::{
     service::MissionService,
@@ -223,8 +224,9 @@ impl MissionService {
                 .iter()
                 .find(|t| decision.affected_task_ids == [t.id.clone()]);
             let current = task.and_then(|t| latest_failure(snapshot, t));
-            let retry_allowed =
-                task.is_some_and(|t| t.attempt_count < mission.policy.max_attempts_per_task);
+            let retry_allowed = task.is_some_and(|t| {
+                attempts_spent(t, &snapshot.runs) < mission.policy.max_attempts_per_task
+            });
             if actionable
                 && !current
                     .is_some_and(|r| super::failure_repair::has_repair_owner(snapshot, &r.id))
@@ -258,7 +260,7 @@ impl MissionService {
                 let question = workflow::store_artifact(&self.artifacts, &mission.id, "text/plain",
                     format!("Task '{}' failed ({:?}). The previous execution has ended. Inspect its retained result and fix configuration or input before retrying. Retrying creates a new Run within the task attempt budget; unknown messages are not replayed. Independent tasks can continue.", task.title, run.failure_code).as_bytes())?;
                 let mut options = vec![];
-                if task.attempt_count < mission.policy.max_attempts_per_task {
+                if attempts_spent(task, &snapshot.runs) < mission.policy.max_attempts_per_task {
                     options.push(DecisionOption {
                         id: RETRY_FAILED_TASK.into(),
                         label: "Retry after fixing the cause".into(),
@@ -397,7 +399,8 @@ impl MissionService {
         task: &Task,
         binding_id: Option<&Id>,
     ) -> Result<Task, MissionRpcError> {
-        if task.attempt_count >= snapshot.mission.policy.max_attempts_per_task {
+        let spent = attempts_spent(task, &snapshot.runs);
+        if spent >= snapshot.mission.policy.max_attempts_per_task {
             return Err(MissionRpcError::new(
                 MissionErrorCode::PolicyDenied,
                 "attempt budget exhausted; adjust the policy before retrying",
@@ -415,7 +418,16 @@ impl MissionService {
         let mut next = task.clone();
         // A rejected continuation returns to the integrator for inspection;
         // repeating the same invalid helper input cannot resolve the files.
-        if let Some(IntegrationTask { step, .. }) = next.integration.as_mut() {
+        // One that never launched was not rejected: it runs again as it is.
+        let runs = snapshot.runs.iter().filter(|r| r.task_id == task.id);
+        let unsent = runs.max_by_key(|r| r.attempt).is_some_and(|r| {
+            matches!(
+                r.retry_evidence,
+                Some(RetryEvidence::RequestNotSubmitted { .. })
+            )
+        });
+        let integration = next.integration.as_mut().filter(|_| !unsent);
+        if let Some(IntegrationTask { step, .. }) = integration {
             if let IntegrationStep::Continuing {
                 conflict_run_id, ..
             } = step

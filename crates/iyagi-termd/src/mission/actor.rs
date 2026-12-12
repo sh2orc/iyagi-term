@@ -40,6 +40,10 @@ struct LiveRun {
     pending: Option<AdapterEvent>,
     closed: bool,
     started: Instant,
+    /// Time spent waiting for the user's approval answer is not run time
+    /// (timing.rs `run_active`): it never counts toward `timeout`.
+    waiting: Option<Instant>,
+    waited: Duration,
     interrupted: Option<Instant>,
     token: u64,
     timeout: Duration,
@@ -144,7 +148,7 @@ struct IntegrationWorker {
 }
 
 fn deterministic_failure(id: Id, token: u64, error: MissionRpcError) -> AdapterEvent {
-    if error.details.reason_code.as_deref() == Some("deterministic_cancelled_before_launch") {
+    if super::verification_exec::never_launched(&error) {
         AdapterEvent::FailedBeforeSubmission {
             run_id: id,
             fencing_token: token,
@@ -200,6 +204,7 @@ pub struct MissionActor {
     delivering: HashMap<Id, DeliveryWorker>,
     completions: HashMap<Id, PendingCompletion>,
     dispatch_permitted: bool,
+    host_admission: Option<super::engine::HostAdmission>,
     verification_executor: Option<super::verification_exec::Executor>,
     integration_executor: Option<super::verification_exec::Executor>,
 }
@@ -275,12 +280,16 @@ impl IdleBackoff {
 }
 
 /// True when no pending outbox row is owed a pass. Restart recovery parks an interrupted send
-/// as `unknown` for good (it is never resent and nothing moves it on), so only prepared and
-/// sending rows keep an idle actor ticking.
+/// as `unknown` for good (it is never resent and nothing moves it on), and a queued message's
+/// `route` row waits for a run that only a commit or an RPC can give it (both wake the actor).
+/// Every other prepared or sending row keeps an idle actor ticking.
 pub fn outbox_settled(pending: &[term_storage::mission::types::StoredOutbox]) -> bool {
-    pending
-        .iter()
-        .all(|intent| intent.state == OutboxState::Unknown)
+    pending.iter().all(|intent| {
+        intent.state == OutboxState::Unknown
+            || (intent.state == OutboxState::Prepared
+                && intent.operation == OutboxOperation::Message
+                && intent.payload["mode"] == "route")
+    })
 }
 
 impl MissionActor {
@@ -332,9 +341,28 @@ impl MissionActor {
             delivering: HashMap::new(),
             completions: HashMap::new(),
             dispatch_permitted: true,
+            host_admission: None,
             verification_executor: None,
             integration_executor: None,
         }
+    }
+
+    /// Production wiring: ask the shared exec ledger before each start, so work
+    /// the host cannot take yet waits as ready instead of failing at spawn. Rigs
+    /// whose scripted providers never reserve an exec leave this off.
+    pub fn with_host_admission(mut self, supervisor: Arc<crate::exec::ExecSupervisor>) -> Self {
+        self.host_admission = Some(super::engine::HostAdmission::new(supervisor));
+        self
+    }
+
+    /// With host admission on, also wait while the workspace disk is short
+    /// ([`super::engine::HostAdmission::with_disk`]).
+    pub fn with_workspace_disk(
+        mut self,
+        probe: impl Fn() -> Option<(u64, u64)> + Send + Sync + 'static,
+    ) -> Self {
+        self.host_admission = self.host_admission.map(|host| host.with_disk(probe));
+        self
     }
 
     pub fn with_verification_exec(
@@ -563,6 +591,9 @@ impl MissionActor {
                         Some(&live.workspace),
                     ) {
                         Ok(outcome) => {
+                            if matches!(event, AdapterEvent::ApprovalRequested { .. }) {
+                                live.waiting.get_or_insert_with(Instant::now);
+                            }
                             // What this Run proved about the installed CLI,
                             // recorded outside the transaction that just
                             // committed and never able to fail it (11 §7).
@@ -622,7 +653,11 @@ impl MissionActor {
                         }
                     }
                 }
-                if !remove && live.started.elapsed() >= live.timeout && live.interrupted.is_none() {
+                let waited = live.waited + live.waiting.map_or(Duration::ZERO, |since| since.elapsed());
+                if !remove
+                    && live.started.elapsed().saturating_sub(waited) >= live.timeout
+                    && live.interrupted.is_none()
+                {
                     let _ = live.adapter.interrupt(&id);
                     live.interrupted = Some(Instant::now());
                 }
@@ -754,7 +789,8 @@ impl MissionActor {
         }
         self.service
             .advance_workflows(&self.root, self.integration_executor.is_some())?;
-        self.service.dispatch_tick()?;
+        self.service
+            .dispatch_tick_with(self.host_admission.as_mut())?;
         let intents = self
             .service
             .storage
@@ -939,6 +975,8 @@ impl MissionActor {
                     pending,
                     closed,
                     started: Instant::now(),
+                    waiting: None,
+                    waited: Duration::ZERO,
                     interrupted: None,
                     token,
                     timeout,
@@ -1017,10 +1055,25 @@ impl MissionActor {
         task.state = TaskState::Failed;
         task.active_run_id = None;
         task.blocked_code = Some(format!("{:?}", error.code));
+        let mut entities = Vec::new();
+        // Nothing was launched, so the lease is released without exit evidence;
+        // otherwise cleanup reports the workspace busy forever (04 §2, §8).
+        if let Some(mut workspace) = snapshot
+            .workspaces
+            .iter()
+            .find(|w| Some(&w.id) == run.workspace_id.as_ref() && w.writer_run_id.as_ref() == Some(&run.id))
+            .cloned()
+        {
+            workspace.writer_run_id = None;
+            workspace.state = WorkspaceState::Retained;
+            entities.push(Entity::Workspace(Box::new(workspace)));
+        }
+        entities.insert(0, Entity::Task(Box::new(task)));
+        entities.insert(0, Entity::Run(Box::new(run)));
         self.service.commit_actor(
             snapshot.mission,
             "engine.prepare_failed",
-            vec![Entity::Run(Box::new(run)), Entity::Task(Box::new(task))],
+            entities,
             vec![OutboxUpdate {
                 id: intent.id.clone(),
                 expected_state: OutboxState::Prepared,
@@ -1272,7 +1325,10 @@ pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinH
         }
     });
     Some(std::thread::Builder::new().name("mission-actor".into()).spawn(move || {
-        let mut actor=MissionActor::new(service.clone(),state.paths.missions_dir(),factory).with_deterministic_exec(supervisor.clone(), state.runtime.clone());
+        let mut actor=MissionActor::new(service.clone(),state.paths.missions_dir(),factory).with_deterministic_exec(supervisor.clone(), state.runtime.clone()).with_host_admission(supervisor.clone()).with_workspace_disk({
+            let state = state.clone();
+            move || crate::retention::disk_headroom_short(&state, &state.paths.missions_dir())
+        });
         let shutdown=state.shutdown.subscribe();
         // Git preparation/integration can occupy this actor for longer than a
         // checkpoint interval. Keep time persistence independent of that work.
@@ -1309,7 +1365,11 @@ pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinH
         let mut recovered_count = None;
         let mut backoff = IdleBackoff::default();
         while !*shutdown.borrow() {
-            supervisor.update_host(state.admission_host());
+            // Terminal workloads reserve in their own ledger: what it promised them is
+            // not free for a mission Exec.
+            let terminals = state.ledger.active_workloads();
+            let host = crate::exec::host_less_promised(state.admission_host(), &terminals);
+            supervisor.update_host(host);
             match supervisor.refresh_recovery() {
                 Ok(count) => {
                     if recovery_failed || recovered_count != Some(count) {
@@ -1330,6 +1390,11 @@ pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinH
             let gate = (permitted, recovery_failed, recovered_count);
             let now_ms = crate::agent_runtime::rate_limits::unix_millis();
             actor.turn(&mut backoff, gate, now_ms);
+            // The idle watcher (lifecycle.rs) counts terminal workloads only. Live mission work
+            // must hold the daemon too: an idle exit would close these Runs as failed.
+            if !actor.is_idle() {
+                state.touch_activity();
+            }
             // Notifications carry only a revision hint, never result bodies.
             let mut cursor=None;
             loop {

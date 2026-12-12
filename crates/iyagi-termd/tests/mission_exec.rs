@@ -974,6 +974,67 @@ async fn supervised_claude_detects_eof_and_delays_result_until_durable_completio
     ));
     assert_eq!(supervisor.ledger().active_count(), 0);
 }
+/// The mission actor thread serves every mission, so closing a Claude run
+/// whose CLI ignores the interrupt must not hold it for the stop ladder's
+/// grace periods; a later close confirms the kill.
+#[cfg(unix)]
+#[tokio::test]
+async fn supervised_claude_close_does_not_block_while_the_cli_ignores_interrupt() {
+    use iyagi_termd_lib::agent_runtime::claude::{claude_binding, ClaudePrintAdapter};
+    use iyagi_termd_lib::agent_runtime::CancelReceipt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FaultStore::default());
+    let supervisor = Arc::new(gated_supervisor(store.clone(), dir.path()));
+    let adapter = ClaudePrintAdapter::supervised(
+        supervisor.clone(),
+        tokio::runtime::Handle::current(),
+        dir.path().join("configs"),
+    );
+    let mut run = run_start();
+    run.binding = claude_binding(
+        fixture_bin().to_str().unwrap(),
+        term_contracts::mission::types::AuthRoute::ApiKey,
+    );
+    run.prompt_stdin = "hold-ignoring-interrupt".into();
+    let id = run.run_id.clone();
+    let mut stream = adapter.subscribe();
+    adapter.start(run).unwrap();
+    assert!(matches!(
+        stream.next_timeout(Duration::from_secs(10)).await,
+        Some(AdapterEvent::Started { .. })
+    ));
+    let close = || {
+        let closing = adapter.clone();
+        let closing_id = id.clone();
+        tokio::task::spawn_blocking(move || closing.close(&closing_id))
+    };
+    let asked = Instant::now();
+    assert_eq!(close().await.unwrap(), CancelReceipt::Accepted);
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "close held its caller for {:?}",
+        asked.elapsed()
+    );
+    // The actor retries close on every pass: a stop still under way must
+    // answer at once, not wait again.
+    let asked = Instant::now();
+    assert_eq!(close().await.unwrap(), CancelReceipt::Accepted);
+    assert!(
+        asked.elapsed() < Duration::from_millis(150),
+        "a retried close waited {:?}",
+        asked.elapsed()
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if matches!(close().await.unwrap(), CancelReceipt::Confirmed { .. }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the kill was never confirmed");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(supervisor.ledger().active_count(), 0);
+}
+
 #[tokio::test]
 async fn supervised_claude_close_does_not_claim_confirmation_during_store_outage() {
     use iyagi_termd_lib::agent_runtime::claude::{claude_binding, ClaudePrintAdapter};
@@ -1424,6 +1485,14 @@ async fn supervised_codex_interrupt_and_corrupt_output_always_clean_up() {
                 !matches!(result, AdapterEvent::Result { .. }),
                 "invalid success: {result:?}"
             );
+            // A line over the 1 MiB cap is invalid output, never a lost peer
+            // whose outcome would need reconciliation (03 §2).
+            if mode == "fixture-overcap" {
+                assert!(
+                    matches!(&result, AdapterEvent::Failed { code, .. } if *code == MissionErrorCode::ResultInvalid),
+                    "overcap: {result:?}"
+                );
+            }
         }
         eventually(|| supervisor.ledger().active_count() == 0).await;
         assert!(matches!(

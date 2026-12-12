@@ -441,13 +441,21 @@ impl ProtocolPeer for LivePeer {
             )));
         }
         let mut stdin = self.stdin.lock().unwrap_or_else(|p| p.into_inner());
-        match stdin.as_mut() {
+        if self.closed.load(Ordering::Acquire) {
+            *stdin = None;
+            return Err(PeerError("app-server peer already closed".into()));
+        }
+        let result = match stdin.as_mut() {
             Some(pipe) => pipe
                 .write_all(line.as_bytes())
                 .and_then(|_| pipe.flush())
                 .map_err(|e| PeerError(format!("app-server stdin write: {e}"))),
             None => Err(PeerError("app-server stdin already closed".into())),
+        };
+        if self.closed.load(Ordering::Acquire) {
+            *stdin = None;
         }
+        result
     }
 
     fn recv(&self) -> PeerEvent {
@@ -464,9 +472,13 @@ impl ProtocolPeer for LivePeer {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        // Drop stdin so a well-behaved app-server winds down, then reap.
-        *self.stdin.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        // A concurrent write can hold stdin's mutex while the child is not
+        // reading. Stop the owned process first so that write can unblock;
+        // never wait for that mutex during cancellation.
         *self.exit_code.lock().unwrap_or_else(|p| p.into_inner()) = self.kill_and_reap();
+        if let Ok(mut stdin) = self.stdin.try_lock() {
+            *stdin = None;
+        }
     }
 
     fn cleanup_confirmed(&self) -> bool {
@@ -584,6 +596,50 @@ fn spool_stderr<R: Read>(mut stderr: R, tail: &Mutex<BoundedSpool>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn close_unblocks_a_writer_when_the_child_stops_reading() {
+        use std::sync::mpsc;
+
+        let peer = LivePeer::spawn(
+            Path::new("/bin/sh"),
+            &["-c".into(), "exec sleep 30".into()],
+            &std::env::temp_dir(),
+        )
+        .unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (sent_tx, sent_rx) = mpsc::channel();
+        let writer_peer = Arc::clone(&peer);
+        let writer = std::thread::spawn(move || {
+            let message = json!({"input": "x".repeat(MAX_LINE_BYTES / 2)});
+            started_tx.send(()).unwrap();
+            sent_tx.send(writer_peer.send(&message)).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(sent_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(matches!(
+            peer.stdin.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let closing_peer = Arc::clone(&peer);
+        let closer = std::thread::spawn(move || {
+            closing_peer.close();
+            closed_tx.send(()).unwrap();
+        });
+        closed_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("close must not wait for blocked stdin");
+        assert!(sent_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .is_err());
+        closer.join().unwrap();
+        writer.join().unwrap();
+        assert!(peer.closed.load(Ordering::Acquire));
+    }
 
     fn capture_stderr(input: &[u8]) -> String {
         let tail = Mutex::new(BoundedSpool::new(STDERR_SPOOL_BYTES));

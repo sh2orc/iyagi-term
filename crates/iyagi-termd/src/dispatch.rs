@@ -3002,6 +3002,10 @@ fn host_info(state: &Arc<DaemonState>) -> serde_json::Value {
             "cpu_slot_capacity": state.ledger.config().cpu_slot_capacity(),
         });
     }
+    // Mission dispatch holding ready work off the host is no mission event (02 §3).
+    if let Some(wait) = state.missions.as_ref().and_then(|missions| missions.host_wait()) {
+        info["mission_wait_v1"] = wait.wire();
+    }
     let provider = state.gpu_inventory.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if let Some(provider) = provider {
         let mut bindings = std::collections::HashMap::new();
@@ -3627,6 +3631,33 @@ mod tests {
         assert_eq!(host_info(&state)["gpu_placement_v1"]["available"], 0);
         assert!(state.ledger.release(&id));
         assert_eq!(host_info(&state)["gpu_placement_v1"]["available"], 1);
+    }
+
+    #[test]
+    fn host_info_names_why_mission_dispatch_holds_work_off_the_host() {
+        use crate::mission::engine::{HostWait, WaitReason};
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        // Release builds gate the mission service off.
+        let Some(missions) = state.missions.clone() else {
+            return;
+        };
+        assert!(host_info(&state).get("mission_wait_v1").is_none());
+        *missions.host_wait.lock().unwrap() = Some(HostWait {
+            reason: WaitReason::Exec(term_contracts::snapshot::QueueReason::WaitMemoryHeadroom),
+            active: 0,
+            need_bytes: 2 << 30,
+        });
+        // The mission team list reads exactly this (src/features/missions/hostWait.ts).
+        let expected =
+            json!({"reason": "WAIT_MEMORY_HEADROOM", "active": 0, "need_bytes": "2147483648"});
+        assert_eq!(host_info(&state)["mission_wait_v1"], expected);
     }
 
     #[test]

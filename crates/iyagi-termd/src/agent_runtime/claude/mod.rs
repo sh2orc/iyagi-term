@@ -518,7 +518,8 @@ impl PrintRunDriver {
                         .and_then(Value::as_str)
                         .map(str::to_string);
                 }
-                if self.stats.observed_model.is_none() {
+                let first_model = self.stats.observed_model.is_none();
+                if first_model {
                     self.stats.observed_model = value
                         .get("model")
                         .and_then(Value::as_str)
@@ -526,6 +527,14 @@ impl PrintRunDriver {
                 }
                 if !self.started_emitted {
                     self.emit_started();
+                }
+                // 03 §2: the run records the observed model next to the requested one.
+                if let Some(model) = self.stats.observed_model.clone().filter(|_| first_model) {
+                    self.emit(AdapterEvent::ModelObserved {
+                        run_id: self.run_id.clone(),
+                        fencing_token: self.fencing_token,
+                        model,
+                    });
                 }
             }
             "api_retry" => {
@@ -938,7 +947,7 @@ fn spawn_exec_child(
     } else {
         supervisor.spawn_on(request, runtime)
     }
-    .map_err(|_| std::io::Error::other("Claude process launch failed"))?;
+    .map_err(|e| super::retry::launch_error(&e, "Claude process launch failed"))?;
     let inner = ExecChildSource {
         handle: handle.clone(),
         lines,
@@ -1020,6 +1029,10 @@ struct RunSlot {
     exec: Option<ExecHandle>,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
     stats: Mutex<Option<StreamStats>>,
+    /// The stop ladder can take up to 15 s. It runs off the caller, the
+    /// mission actor thread that serves every mission; a later close
+    /// collects it.
+    stop: Mutex<Option<std::thread::JoinHandle<bool>>>,
 }
 
 struct Inner {
@@ -1053,6 +1066,18 @@ impl Drop for ClaudePrintAdapter {
             .values()
         {
             slot.cancel.store(true, Ordering::Release);
+            if let Some(exec) = slot.exec.clone() {
+                // Dropping the reader alone does not stop the owned child.
+                // Keep shutdown nonblocking while the exec layer confirms it.
+                if let Err(error) = std::thread::Builder::new()
+                    .name("claude-drop-stop".into())
+                    .spawn(move || {
+                        let _ = exec.stop_blocking(Duration::from_secs(10), Duration::from_secs(5));
+                    })
+                {
+                    tracing::warn!(%error, "could not start Claude drop cleanup");
+                }
+            }
         }
     }
 }
@@ -1225,6 +1250,7 @@ impl ClaudePrintAdapter {
             exec: process.exec.clone(),
             join: Mutex::new(None),
             stats: Mutex::new(None),
+            stop: Mutex::new(None),
         });
         self.inner
             .runs
@@ -1503,10 +1529,36 @@ impl AgentAdapter for ClaudePrintAdapter {
         };
         slot.cancel.store(true, Ordering::Release);
         let exit = if let Some(exec) = &slot.exec {
-            if exec
-                .stop_blocking(Duration::from_secs(10), Duration::from_secs(5))
-                .is_err()
-            {
+            let mut stop = slot.stop.lock().unwrap_or_else(|p| p.into_inner());
+            let handle = match stop.take() {
+                Some(running) if !running.is_finished() => running,
+                // A finished stop is redone: at once when it confirmed the
+                // exit, otherwise as a retry of the durable Exited commit.
+                finished => {
+                    if let Some(done) = finished {
+                        let _ = done.join();
+                    }
+                    let exec = exec.clone();
+                    let fresh = std::thread::spawn(move || {
+                        exec.stop_blocking(Duration::from_secs(10), Duration::from_secs(5))
+                            .is_ok()
+                    });
+                    // A run that already exited stops at once: confirm it in
+                    // this call. Later calls never wait for a running stop.
+                    let started = std::time::Instant::now();
+                    while !fresh.is_finished() && started.elapsed() < Duration::from_millis(250)
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    fresh
+                }
+            };
+            if !handle.is_finished() {
+                *stop = Some(handle);
+                return CancelReceipt::Accepted;
+            }
+            drop(stop);
+            if !handle.join().unwrap_or(false) {
                 // Keep the slot: the owner still retries its durable Exited
                 // commit and the actor must not release the Run early.
                 return CancelReceipt::Accepted;
@@ -1605,6 +1657,60 @@ pub fn claude_binding(program: &str, auth_route: AuthRoute) -> Binding {
 #[cfg(test)]
 mod driver_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_adapter_stops_its_owned_running_child() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("claude-fixture");
+        std::fs::write(&executable, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let supervisor = Arc::new(ExecSupervisor::new(
+            default_admission_config(),
+            noop_persist(),
+            healthy_host(),
+        ));
+        let adapter = ClaudePrintAdapter::supervised(
+            supervisor,
+            runtime.handle().clone(),
+            dir.path().join("config"),
+        );
+        let run = RunStart {
+            task_kind: None,
+            mission_id: Id::generate(),
+            owner_daemon_id: Id::generate(),
+            workspace_access: crate::agent_runtime::WorkspaceAccess::ReadOnly,
+            allow_network: false,
+            run_id: Id::generate(),
+            fencing_token: 1,
+            binding: claude_binding(executable.to_str().unwrap(), AuthRoute::ApiKey),
+            context_path: dir.path().to_path_buf(),
+            workspace: None,
+            prompt_stdin: "test".into(),
+        };
+        let run_id = run.run_id.clone();
+        adapter.start(run).unwrap();
+        let exec = adapter.slot(&run_id).unwrap().exec.clone().unwrap();
+        assert!(matches!(exec.inspect(), ExecProbe::Running));
+        drop(adapter);
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !matches!(exec.inspect(), ExecProbe::Finished { .. }) {
+            if Instant::now() >= deadline {
+                let _ = exec.stop_blocking(Duration::ZERO, Duration::ZERO);
+                panic!("dropping the adapter left its child running");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     const INIT: &str =
         r#"{"type":"system","subtype":"init","session_id":"s-1","model":"claude-sonnet-4-5"}"#;

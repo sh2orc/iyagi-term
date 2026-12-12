@@ -239,10 +239,16 @@ pub(crate) fn pipe_pump<R: tokio::io::AsyncRead + Unpin + Send>(
             if n == 0 {
                 break;
             }
-            let cuts = cutter.feed(&chunk[..n], |line| tap.line(line));
-            for _ in 0..cuts {
-                tap.note_cut();
-            }
+            cutter.feed(&chunk[..n], |line| {
+                // A cut prefix never ends in '\n'. Count the cut before any
+                // reader sees it, so a protocol peer that fails to parse the
+                // prefix already finds the stream invalid (RESULT_INVALID),
+                // not a lost connection.
+                if line.len() >= MAX_LINE_BYTES && line.last() != Some(&b'\n') {
+                    tap.note_cut();
+                }
+                tap.line(line)
+            });
         }
         if let Some(fragment) = cutter.finish() {
             tap.line(&fragment);

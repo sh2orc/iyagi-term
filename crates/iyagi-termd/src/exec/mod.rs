@@ -38,7 +38,7 @@ use term_contracts::mission::types::{
     ArtifactRef, ExecGroupKind, ExecRecord, ExecState, Id, Timestamp,
 };
 use term_contracts::snapshot::QueueReason;
-use term_core::{AdmissionConfig, AdmissionHost, AdmissionInput, AdmissionRequest};
+use term_core::{AdmissionConfig, AdmissionHost, AdmissionRequest};
 use tokio::process::Command;
 
 pub use output::{
@@ -205,6 +205,17 @@ impl ExecSupervisor {
 
     pub fn ledger(&self) -> &ExecLedger {
         &self.inner.ledger
+    }
+
+    /// Admission verdict for a launch not committed yet, against the host
+    /// facts a spawn would see now. Reserves nothing (02 §6 step 5).
+    pub fn admission_preview(
+        &self,
+        request: AdmissionRequest,
+        pending: &[AdmissionRequest],
+    ) -> QueueReason {
+        let host = *self.inner.host.lock().unwrap_or_else(|p| p.into_inner());
+        self.inner.ledger.would_admit(&host, request, pending)
     }
 
     pub(crate) fn helper_program(&self) -> Option<PathBuf> {
@@ -549,6 +560,11 @@ impl ExecHandle {
     /// Running|Finished probe (03 §1). Never blocks.
     pub fn inspect(&self) -> ExecProbe {
         self.inner.inspect()
+    }
+
+    /// The root process has exited; members of its group may still be running.
+    pub fn root_exited(&self) -> bool {
+        self.inner.slot.poll_exit().is_some()
     }
 
     /// EOF/error is independent of the retained sink's lifetime. Channel
@@ -1089,25 +1105,7 @@ impl ExecLedger {
                 exec_id: exec_id.clone(),
             });
         }
-        let active: Vec<term_core::ActiveWorkload> = state
-            .reservations
-            .values()
-            .map(|slot| term_core::ActiveWorkload {
-                reservation_bytes: slot.reservation_bytes,
-                resident_bytes: None,
-                cpu_slots: slot.cpu_slots,
-            })
-            .collect();
-        let input = AdmissionInput {
-            total_bytes: host.total_bytes,
-            available_bytes: host.available_bytes,
-            sample_age_ms: host.sample_age_ms,
-            reconciliation_required: host.reconciliation_required,
-            pressure: host.pressure,
-            active,
-            request,
-        };
-        match self.config.decide(&input) {
+        match self.decide(&state, host, request, &[]) {
             term_contracts::snapshot::QueueReason::Admit => {
                 state.reservations.insert(
                     exec_id.clone(),
@@ -1124,6 +1122,45 @@ impl ExecLedger {
             }
             reason => Err(ExecError::AdmissionDenied { reason }),
         }
+    }
+
+    /// The verdict [`Self::try_admit_and_reserve`] would give now, reserving
+    /// nothing. `pending` are launches already committed that have not reached
+    /// their spawn yet, so one free slot is not promised twice.
+    pub fn would_admit(
+        &self,
+        host: &AdmissionHost,
+        request: AdmissionRequest,
+        pending: &[AdmissionRequest],
+    ) -> QueueReason {
+        let state = self.lock();
+        if !state.recovery_ready {
+            return QueueReason::WaitTelemetry;
+        }
+        self.decide(&state, host, request, pending)
+    }
+
+    fn decide(
+        &self,
+        state: &LedgerState,
+        host: &AdmissionHost,
+        request: AdmissionRequest,
+        pending: &[AdmissionRequest],
+    ) -> QueueReason {
+        let reserved = state
+            .reservations
+            .values()
+            .map(|slot| (slot.reservation_bytes, slot.cpu_slots));
+        let pending = pending.iter().map(|p| (p.reservation_bytes, p.cpu_slots));
+        let active = reserved
+            .chain(pending)
+            .map(|(reservation_bytes, cpu_slots)| term_core::ActiveWorkload {
+                reservation_bytes,
+                resident_bytes: None,
+                cpu_slots,
+            })
+            .collect();
+        self.config.decide(&host.into_input(active, request))
     }
 
     /// Release exactly once per reservation (finalized guard, 09 §3).
@@ -1253,6 +1290,21 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// Host facts for Exec admission, with memory already promised to workloads of
+/// another ledger taken off the free bytes. Terminal workloads reserve in their
+/// own ledger; without this the same free memory is promised to one of them and
+/// to an Exec. Concurrency, CPU slots and the budget stay per ledger.
+pub fn host_less_promised(
+    mut host: AdmissionHost,
+    others: &[term_core::ActiveWorkload],
+) -> AdmissionHost {
+    let promised = term_core::pending_reservation(others);
+    host.available_bytes = host
+        .available_bytes
+        .map(|free| free.saturating_sub(promised));
+    host
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1321,6 +1373,38 @@ mod tests {
     }
 
     #[test]
+    fn memory_promised_to_a_terminal_workload_is_not_promised_again() {
+        let ledger = ExecLedger::new(config());
+        let request = AdmissionRequest {
+            reservation_bytes: 4 << 30,
+            cpu_slots: 1,
+        };
+        let verdict = |host| ledger.would_admit(&host, request, &[]);
+        let terminal = |resident_bytes| term_core::ActiveWorkload {
+            reservation_bytes: 6 << 30,
+            resident_bytes,
+            cpu_slots: 1,
+        };
+        assert_eq!(verdict(healthy_host()), QueueReason::Admit);
+        // 10 GiB free, 2.4 GiB host reserve, 5 GiB the terminal has yet to touch.
+        let promised = host_less_promised(healthy_host(), &[terminal(Some(1 << 30))]);
+        assert_eq!(verdict(promised), QueueReason::WaitMemoryHeadroom);
+        // Memory it already uses shows in the free sample, so it is not taken off twice.
+        let used = host_less_promised(healthy_host(), &[terminal(Some(6 << 30))]);
+        assert_eq!(verdict(used), QueueReason::Admit);
+        // It counts for memory only: a full terminal ledger does not fill the Exec ledger.
+        let many = [terminal(Some(6 << 30)), terminal(Some(6 << 30))];
+        let crowded = host_less_promised(healthy_host(), &many);
+        assert_eq!(verdict(crowded), QueueReason::Admit);
+        // An unmeasured host stays unmeasured instead of reading as zero free.
+        let mut blind = healthy_host();
+        blind.available_bytes = None;
+        let blind = host_less_promised(blind, &[terminal(None)]);
+        assert_eq!(blind.available_bytes, None);
+        assert_eq!(verdict(blind), QueueReason::WaitTelemetry);
+    }
+
+    #[test]
     fn ledger_denial_carries_the_first_failing_reason() {
         let ledger = ExecLedger::new(config());
         let err = ledger
@@ -1340,6 +1424,30 @@ mod tests {
             }
         ));
         assert_eq!(ledger.active_count(), 0, "denial reserves nothing");
+    }
+
+    #[test]
+    fn ledger_waits_for_telemetry_recovery_without_reserving() {
+        let ledger = ExecLedger::new(config());
+        let id = Id::generate();
+        let request = AdmissionRequest {
+            reservation_bytes: 2 << 30,
+            cpu_slots: 1,
+        };
+        let mut stale = healthy_host();
+        stale.sample_age_ms = 30_000;
+        stale.available_bytes = None;
+        assert!(matches!(
+            ledger.try_admit_and_reserve(&stale, &id, request),
+            Err(ExecError::AdmissionDenied {
+                reason: QueueReason::WaitTelemetry
+            })
+        ));
+        assert_eq!(ledger.active_count(), 0);
+        assert!(ledger
+            .try_admit_and_reserve(&healthy_host(), &id, request)
+            .is_ok());
+        assert!(ledger.release(&id));
     }
 
     /// Hand-built owned-group handle over the mock platform: the root is a

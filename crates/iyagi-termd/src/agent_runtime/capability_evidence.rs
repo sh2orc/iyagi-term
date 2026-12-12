@@ -184,6 +184,11 @@ fn pick(
     if shipped.supported {
         return yes();
     }
+    // This machine disproved it: inherited line evidence and run counters
+    // (which never test the write boundary) cannot re-open it either.
+    if probe_failed {
+        return no_reason(LOCAL_PROBE_FAILED);
+    }
     if line.is_some_and(|support| support.supported) {
         return yes_reason(VERSION_LINE);
     }
@@ -193,13 +198,10 @@ fn pick(
     if runs.is_some_and(|support| support.supported) {
         return yes_reason(OBSERVED_RUNS);
     }
-    if !probe_failed && experimental.is_some_and(|support| support.supported) {
+    if experimental.is_some_and(|support| support.supported) {
         return yes_reason(EXPERIMENTAL_OPT_IN);
     }
     // Nothing granted it: the most specific "why not" wins.
-    if probe_failed {
-        return no_reason(LOCAL_PROBE_FAILED);
-    }
     if experimental.is_some() {
         return no_reason(ADAPTER_NOT_IMPLEMENTED);
     }
@@ -1187,6 +1189,25 @@ mod tests {
             yes_reason(VERSION_LINE),
             "the line wins over the local probe's own proof"
         );
+        // A sandbox case this machine failed outranks the inherited line,
+        // and successful runs (which never test the boundary) do not re-open it.
+        let escaped = local(
+            &binding,
+            OS_LINUX,
+            "0.155.0",
+            Some(report(true, &["sandbox:workspace_write_sibling"])),
+            LocalRunEvidence {
+                succeeded_read_only: 3,
+                succeeded_write: 3,
+                ..LocalRunEvidence::default()
+            },
+        );
+        let mut sandbox_failed = binding.clone();
+        sandbox_failed.local_evidence = Some(escaped);
+        let caps = capabilities_for_binding(&sandbox_failed, OS_LINUX, Some("0.155.0"));
+        assert_eq!(caps.scoped_write, no_reason(LOCAL_PROBE_FAILED));
+        assert_eq!(caps.read_only, no_reason(LOCAL_PROBE_FAILED));
+        assert_eq!(caps.structured_result, yes_reason(VERSION_LINE));
         // Evidence for a version this local evidence does not describe is
         // ignored: a different observed version resets the machine layer.
         assert_eq!(

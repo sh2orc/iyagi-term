@@ -299,10 +299,9 @@ impl FencingGate {
 
     /// Declare the starting actor's token for a run.
     pub fn register(&self, run_id: &Id, token: u64) {
-        self.tokens
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(run_id.clone(), token);
+        let mut tokens = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
+        let current = tokens.entry(run_id.clone()).or_insert(token);
+        *current = (*current).max(token);
     }
 
     /// The token currently entitled to mutate the run (`None` = unknown
@@ -464,6 +463,31 @@ mod tests {
         assert_eq!(gate.advance(&run, 5), Some(5));
         assert_eq!(gate.advance(&run, 4), Some(5), "token never moves backward");
         assert_eq!(gate.current(&run), Some(5));
+    }
+
+    #[test]
+    fn late_registration_cannot_restore_a_fenced_actor() {
+        let gate = FencingGate::new();
+        let run = Id::generate();
+        let other = Id::generate();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut stream = EventStream::new(rx, Arc::clone(&gate));
+        gate.register(&run, 7);
+        gate.register(&other, 3);
+        gate.advance(&run, 8);
+        // A delayed start registers after the next actor took ownership.
+        gate.register(&run, 7);
+        assert_eq!(gate.current(&run), Some(8));
+        tx.send(ev_for(&run, 7)).unwrap();
+        tx.send(ev_for(&run, 8)).unwrap();
+        tx.send(ev_for(&other, 3)).unwrap();
+        assert_eq!(stream.try_next().unwrap().fencing_token(), 8);
+        assert_eq!(stream.try_next().unwrap().run_id(), &other);
+        assert!(stream.try_next().is_none());
+        assert_eq!(gate.dropped_stale(), 1);
+
+        gate.register(&run, 9);
+        assert_eq!(gate.current(&run), Some(9));
     }
 
     #[tokio::test]

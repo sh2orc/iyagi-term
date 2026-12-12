@@ -54,7 +54,7 @@ The top of the result screen shows the state, the **Before you accept** checklis
 - **Accepting** cannot be undone. It records the verification and your confirmations and makes this result final, but it does not update your original branch.
 - **Bring the result in**: the result is stored as a commit on a private ref in your repository. The screen inspects your current branch to recommend a command; copy it or use **Open in terminal** (opens a terminal tab at the repository and copies the command without running it).
   - Merge into current branch: `git merge --ff-only <result commit>` — succeeds only while your branch is still at the mission's base commit.
-  - Bring in on a new branch: `git switch -c ai/<name from title> <result commit>` — recommended when your branch has moved.
+  - Bring in on a new branch: `git switch -c ai/<name from title>-<first 7 of the commit> <result commit>` — recommended when your branch has moved.
   - View the changes: `git diff <base commit> <result commit>`.
 - **Follow-up missions**: a completed mission offers **Start a follow-up mission from this result** in place of the composer. If the previous mission was accepted and the repository is the same, the new mission starts on top of the accepted result commit (the dialog shows `Starts on top of the previously accepted result · commit …`). Otherwise it starts from the current HEAD. Failed or stopped missions offer **New mission with the same goal**.
 - **Request changes** moves to the Lead composer. **Discard this result** stops the mission and archives it once it has ended (files and workspaces are not deleted).

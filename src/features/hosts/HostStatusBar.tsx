@@ -9,7 +9,18 @@ export function HostStatusBar({ manager }: { manager: HostClientManager }): JSX.
   const [statuses, setStatuses] = useState<HostTransportStatus[]>([]);
   useEffect(() => {
     let active = true;
-    const refresh = () => void manager.statuses().then((next) => { if (active) setStatuses(next); });
+    let requested = 0;
+    let applied = 0;
+    const refresh = () => {
+      const request = ++requested;
+      void manager.statuses().then((next) => {
+        if (!active || request <= applied) return;
+        applied = request;
+        setStatuses(next);
+      }).catch(() => {
+        // Keep the last known status until the next successful poll.
+      });
+    };
     refresh();
     const timer = setInterval(refresh, 2000);
     return () => { active = false; clearInterval(timer); };
@@ -18,13 +29,14 @@ export function HostStatusBar({ manager }: { manager: HostClientManager }): JSX.
   if (remote.length === 0) return null;
   return (
     <div className="hosts-status" aria-label={t("settings.hosts")}>
-      {remote.map((status) => {
+      {statuses.map((status) => {
         const host = hosts.find((candidate) => candidate.host_id === status.hostId);
         const connected = status.controlAlive && status.dataAlive;
+        const label = status.hostId === "local" ? t("hosts.local") : host?.name ?? status.hostId.slice(0, 8);
         return (
-          <span key={status.hostId} className={connected ? "host-connected" : "host-disconnected"}
-            title={status.error ?? (connected ? status.hostId : t("hosts.notConnected"))}>
-            {host?.name ?? status.hostId.slice(0, 8)} · {connected ? "●" : "○"}
+          <span key={status.hostId} className={connected && !status.daemonOutdated ? "host-connected" : "host-disconnected"}
+            title={status.error ?? (status.daemonOutdated ? t("hosts.updateRequired") : connected ? status.hostId : t("hosts.notConnected"))}>
+            {label} · {t(connected ? "hosts.connected" : "hosts.notConnected")}{status.daemonOutdated ? ` · ${t("hosts.updateRequired")}` : ""}
           </span>
         );
       })}

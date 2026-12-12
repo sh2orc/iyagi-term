@@ -2,6 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { useI18n } from "../../i18n";
 import type { HostClientManager, HostDescriptor } from "../bridge/hostClients";
 import type { DaemonClient, PairingOffer, RemoteAccessStatus, RemoteDevice } from "../daemon/client";
+import { hostErrorText } from "./hostErrors";
 import "./hosts.css";
 
 export function HostsPanel({ manager, client, allowLocalRemote = true }: { manager: HostClientManager; client: DaemonClient; allowLocalRemote?: boolean }): JSX.Element {
@@ -26,7 +27,7 @@ export function HostsPanel({ manager, client, allowLocalRemote = true }: { manag
       setRemote(await client.remoteStatus());
       setDevices(await client.remoteDevices?.() ?? []);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(hostErrorText(cause));
     }
   };
 
@@ -51,7 +52,7 @@ export function HostsPanel({ manager, client, allowLocalRemote = true }: { manag
     try {
       await action();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(hostErrorText(cause));
     } finally {
       setBusy(false);
     }
@@ -84,7 +85,7 @@ export function HostsPanel({ manager, client, allowLocalRemote = true }: { manag
         <label>{t("hosts.directAddress")}<input value={address} onChange={(event) => setAddress(event.target.value)} placeholder="100.x.y.z:47391" autoComplete="off" /></label>
         <label>{t("hosts.pairingCode")}<input value={code} onChange={(event) => setCode(event.target.value)} maxLength={8} autoComplete="off" /></label>
         <label>{t("hosts.optionalName")}<input value={name} onChange={(event) => setName(event.target.value)} maxLength={64} /></label>
-        <button type="button" className="primary" disabled={busy || !hostId.trim() || !address.trim() || !code.trim()} onClick={() => void add()}>
+        <button type="button" className="primary" disabled={busy || !hostId.trim() || !address.trim()} onClick={() => void add()}>
           {t("hosts.add")}
         </button>
       </section>
@@ -98,20 +99,22 @@ export function HostsPanel({ manager, client, allowLocalRemote = true }: { manag
             <div className="host-row-main">
               <HostNameInput
                 host={host}
+                disabled={busy}
                 onRename={(next) => void run(() => manager.rename(host.host_id, next))}
               />
               <small title={host.host_id}>{host.direct_addr} · {host.daemon_version || t("hosts.notConnected")}</small>
             </div>
             {confirmRemove === host.host_id ? (
               <>
-                <button type="button" onClick={() => setConfirmRemove(null)}>{t("settings.cancel")}</button>
-                <button type="button" className="danger" onClick={() => void run(async () => {
+                <small>{t("hosts.removeLocalNotice")}</small>
+                <button type="button" aria-label={`${t("settings.cancel")}: ${host.name} — ${host.direct_addr}`} onClick={() => setConfirmRemove(null)}>{t("settings.cancel")}</button>
+                <button type="button" className="danger" aria-label={`${t("hosts.confirmRemove")}: ${host.name} — ${host.direct_addr}`} onClick={() => void run(async () => {
                   await manager.remove(host.host_id);
                   setConfirmRemove(null);
                 })}>{t("hosts.confirmRemove")}</button>
               </>
             ) : (
-              <button type="button" onClick={() => setConfirmRemove(host.host_id)}>{t("hosts.remove")}</button>
+              <button type="button" aria-label={`${t("hosts.remove")}: ${host.name} — ${host.direct_addr}`} onClick={() => setConfirmRemove(host.host_id)}>{t("hosts.remove")}</button>
             )}
           </div>
         ))}
@@ -156,7 +159,7 @@ export function HostsPanel({ manager, client, allowLocalRemote = true }: { manag
 }
 
 
-function HostNameInput({ host, onRename }: { host: HostDescriptor; onRename(name: string): void }): JSX.Element {
+function HostNameInput({ host, disabled, onRename }: { host: HostDescriptor; disabled: boolean; onRename(name: string): void }): JSX.Element {
   const { t } = useI18n();
   const [value, setValue] = useState(host.name);
   useEffect(() => setValue(host.name), [host.name]);
@@ -172,6 +175,7 @@ function HostNameInput({ host, onRename }: { host: HostDescriptor; onRename(name
     <input
       aria-label={t("hosts.nameFor", { name: host.name })}
       value={value}
+      disabled={disabled}
       maxLength={64}
       onChange={(event) => setValue(event.target.value)}
       onBlur={commit}

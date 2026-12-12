@@ -10,10 +10,13 @@
 .device-row span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .pairing-offer { display: grid; gap: 6px; overflow-wrap: anywhere; padding: 12px; border-radius: 8px; background: var(--surface-muted, rgba(128,128,128,.1)); }
 .pairing-offer strong { font: 700 24px/1.2 var(--mono); letter-spacing: .12em; }
-.hosts-status { display: flex; gap: 12px; padding: 2px 12px; color: var(--muted); font-size: 10px; }
+.hosts-status { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 2px 12px; color: var(--muted); font-size: 10px; }
+.hosts-status > span { min-width: 0; overflow-wrap: anywhere; }
 .host-connected { color: var(--success, #3aa981); }
 .host-disconnected { color: var(--warning, #d98e32); }
 .host-select { max-width: 132px; min-height: 30px; margin-right: 6px; }
+.host-select-control { display: inline-flex; flex-direction: column; align-items: flex-start; min-width: 0; max-width: min(100%, 22rem); }
+.host-select-detail { max-width: 100%; overflow-wrap: anywhere; color: var(--muted); font-size: 11px; line-height: 1.35; }
 .host-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 4px; color: var(--fg); background: color-mix(in srgb, var(--host-color) 18%, transparent); font-size: 10px; }
 .host-badge::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--host-color); }
 .pane-owner { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 30px; padding: 4px 8px; border-bottom: 1px solid var(--border); font-size: 12px; }

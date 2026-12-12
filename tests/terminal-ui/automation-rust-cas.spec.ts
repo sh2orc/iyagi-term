@@ -70,7 +70,12 @@ for (const stage of ["headers", "body"] as const) {
     crossSave({ page, context }, stage));
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body") {
+for (const timing of ["late", "typed", "submitted"] as const) {
+  test(`AI 응답과 취소가 교차해도 취소한 입력을 다음 실행에 제출하지 않는다 (${timing})`, ({ page, context }) =>
+    crossSave({ page, context }, timing));
+}
+
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "late" | "typed" | "submitted") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -78,6 +83,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   let daemon = start();
   let exit = once(daemon, "exit");
   let calls = 0;
+  const race = recovery === "late" || recovery === "typed" || recovery === "submitted";
   const stop = recovery === "headers" || recovery === "body";
   let disconnected = false;
   const prompts: string[] = [];
@@ -101,7 +107,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     if (recovery === "cancelPending" && calls === 1) {
       res.on("close", () => { disconnected = !res.writableEnded; });
     }
-    if ((loseReply || edit) && calls === 1) await blocked;
+    if ((loseReply || edit || race) && calls === 1) await blocked;
     if (recovery === "failed") {
       res.destroy();
       return;
@@ -117,13 +123,32 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const address = ai.address();
     if (!address || typeof address === "string") throw new Error("missing test endpoint");
     await expect.poll(async () => (await rpc(dir, "automation.list", {}).catch(() => null))?.result?.rules).toEqual([]);
+    // 실제 PTY에서 글자 입력과 Enter로 확정된 줄을 분리해 관찰한다.
+    const terminal = `
+      process.stdin.setRawMode(true);
+      let line = "";
+      process.stdin.on("data", bytes => {
+        for (const char of bytes.toString()) {
+          if (char === "\\r" || char === "\\n") {
+            console.log("SENT[" + line + "]");
+            line = "";
+          } else if (char === "\\x15") line = "";
+          else line += char;
+        }
+        if (line) console.log("LINE[" + line + "]");
+      });
+    `;
+    let session_id = "";
+    const matches = async (query: string) =>
+      (await rpc(dir, "session.search", { session_id, query })).result.matches.length;
     const launch = async () => {
       const launched = await rpc(dir, "workload.launch", {
-        request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: IYAGI_FIXTURE,
-        argv: ["echo"], env_overrides: {}, mode: "shell", cols: 80, rows: 24, priority: 1,
+        request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: race ? process.execPath : IYAGI_FIXTURE,
+        argv: race ? ["-e", terminal] : ["echo"], env_overrides: {}, mode: "shell", cols: 80, rows: 24, priority: 1,
         policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
       });
       expect(launched.result?.state, JSON.stringify(launched.error)).toBe("RUNNING");
+      session_id = launched.result.session_id;
     };
     await launch();
     const config = { base_url: `http://127.0.0.1:${address.port}/v1`, model: "local" };
@@ -135,7 +160,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     expect(created.error).toBeUndefined();
 
     // 잠금을 공유하지 않는 편집기와, 브라우저의 사전 검사를 마친 실행 탭.
-    if (!loseReply && !edit && !stop) await page.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
+    if (!loseReply && !edit && !stop && !race) await page.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
     const runner = await context.newPage();
     const requests: AutomationRuleUpdate[] = [];
     const outcomes: string[] = [];
@@ -147,7 +172,13 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           requests.push(params);
           await gate;
         }
+        if (race && params.action === "pause" && recovery !== "late") {
+          answer();
+          const marker = recovery === "typed" ? "LINE[review-ok-1]" : "SENT[review-ok-1]";
+          await expect.poll(() => matches(marker), { intervals: [5, 10, 10] }).toBeGreaterThan(0);
+        }
         const response = await rpc(dir, "automation.update", params);
+        if (recovery === "late" && params.action === "pause") answer();
         if (tab === runner) outcomes.push(response.error?.code ?? "accepted");
         if (loseReply && tab === runner && requests.length === 1 && !response.error) {
           // 실제 접수 후 AI 서버까지 도달한 것을 확인하고 브라우저로 가는 응답만 잃는다.
@@ -182,6 +213,55 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const card = runner.locator(".automation-rule");
     const send = card.getByRole("button", { name: /^지금 보내기/ });
     await expect(card).toContainText("기존 목표");
+    if (race) {
+      release();
+      const peer = page.locator(".automation-rule");
+      const current = async () => (await rpc(dir, "automation.list", {})).result;
+      await send.press("Enter");
+      await expect.poll(() => calls).toBe(1);
+      await expect(peer).toContainText("AI가 다음 지시를 쓰는 중");
+      await peer.getByRole("button", { name: /^멈춤/ }).press("Enter");
+      await expect.poll(async () => (await current()).rules[0].status).toBe("paused");
+      await expect.poll(async () => (await current()).rules[0].targets[0].in_flight).toBeFalsy();
+      await expect(card.getByRole("button", { name: /^재개/ })).toBeVisible();
+      const snapshot = await current();
+      const rule = snapshot.rules[0];
+      const target = rule.targets[0];
+      const submitted = recovery === "submitted" ? 1 : 0;
+      expect(target.fires).toBe(submitted);
+      expect(await matches("SENT[review-ok-1]")).toBe(submitted);
+      expect(snapshot.history.filter((entry: { change: string }) => entry.change === "fired")).toHaveLength(submitted);
+      if (recovery === "typed") {
+        expect(target).toMatchObject({ phase: "paused", reason_code: "left-unsent" });
+        for (const view of [peer, card]) {
+          await expect(view.getByRole("alert").filter({ hasText: "Enter를 누르면 남은 글자도 전송됩니다" })).toBeVisible();
+          await expect(view).not.toContainText("입력하지 않았습니다");
+        }
+        await card.getByRole("button", { name: /^재개/ }).press("Enter");
+        await expect(send).toBeVisible();
+        // 터미널의 3초 전송 간격을 넘긴 뒤에도 이전 글자에 새 지시를 덧붙일 수 없다.
+        await runner.waitForTimeout(3200);
+        await expect(send).toBeDisabled();
+        await expect(peer.getByRole("button", { name: /^지금 보내기/ })).toBeDisabled();
+        const retry = await rpc(dir, "automation.update", {
+          rule_id: rule.rule_id, expected_rule_revision: rule.rule_revision,
+          action: "fire_now", request_id: randomUUID(),
+        });
+        expect(retry.error?.code).toBe("INVALID_STATE");
+        expect(await matches("SENT[review-ok-1review-ok-2]")).toBe(0);
+      } else if (recovery === "late") {
+        expect(await matches("LINE[review-ok-1]")).toBe(0);
+        expect(JSON.stringify(snapshot.history)).not.toContain("review-ok-1");
+        for (const view of [peer, card]) await expect(view).toContainText("AI 작성 취소됨");
+      } else {
+        for (const view of [peer, card]) {
+          await expect(view).toContainText("AI 입력 완료");
+          await expect(view).not.toContainText("AI 작성 취소됨");
+        }
+      }
+      expect(calls).toBe(1);
+      return;
+    }
     if (stop) {
       release();
       const peer = page.locator(".automation-rule");

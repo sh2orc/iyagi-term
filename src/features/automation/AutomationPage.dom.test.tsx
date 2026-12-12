@@ -1445,6 +1445,27 @@ describe("AutomationPage", () => {
     expect(send.disabled).toBe(false);
   });
 
+  it("취소 직전 입력한 글자가 남으면 재개한 규칙도 다시 보내지 않고 입력 줄 정리를 안내한다", async () => {
+    const target = { session_id: "sess-a", phase: "paused" as const, reason_code: "left-unsent", fires: 0 };
+    const active = rule({
+      spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
+      targets: [target],
+    });
+    const client = fakeClient({ rules: [active], history: [] });
+    const el = await render(client);
+    const warning = () => el.querySelector('.automation-target [role="alert"]');
+    expect(warning()?.textContent).toContain("Enter를 누르면 남은 글자도 전송됩니다");
+    expect(buttonByText(el, t("automation.list.resume"))).toBeUndefined();
+    const send = () => buttonByText(el, t("automation.list.fireNow"))!;
+    expect(send().disabled).toBe(true);
+    act(() => useAutomationStore.setState({
+      rules: [{ ...active, targets: [{ session_id: "sess-a", phase: "watching", fires: 0 }] }],
+    }));
+    expect(warning()).toBeNull();
+    expect(send().disabled).toBe(false);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
   it("멈춘 대상은 AI 작성 취소 중과 미전송 확정을 구분하고 재개하면 안내를 지운다", async () => {
     const target = { session_id: "sess-a", phase: "watching" as const, fires: 0 };
     const paused = rule({

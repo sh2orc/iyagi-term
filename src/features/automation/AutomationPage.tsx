@@ -2116,7 +2116,7 @@ export function AutomationPage({ client, handoffController }: {
                     (rule.spec.end_at_ms == null || rule.spec.end_at_ms > now)
                     && (rule.status === "paused"
                       // 도는 규칙도 멈춘 터미널(직접 입력·AI가 사람을 부름)이 있으면 다시 돌린다.
-                      || (rule.status === "active" && rule.targets.some((target) => target.reason_code !== "edit-review" && target.phase === "paused"))
+                      || (rule.status === "active" && rule.targets.some((target) => target.reason_code !== "edit-review" && target.reason_code !== "left-unsent" && target.phase === "paused"))
                       || (rule.status === "ended"
                         && (rule.spec.target.kind === "all"
                           || rule.spec.target.session_ids.some((id) => live.some((l) => l.sessionId === id)))))
@@ -3534,6 +3534,11 @@ const TargetRow = memo(function TargetRow(props: {
         {cancellation ? t("automation.status.paused") : t(`automation.phase.${state.phase}`)}
         {!cancellation && reason ? ` · ${reason}` : ""}
       </span>
+      {state.phase === "paused" && state.reason_code === "left-unsent" && (
+        <span className="automation-target-detail" role="alert">
+          {t("automation.target.unsentLine", { target: props.label })}
+        </span>
+      )}
       {cancellation && (
         <span className="automation-target-detail" role="status" aria-atomic="true">
           {props.label} · {cancellation}

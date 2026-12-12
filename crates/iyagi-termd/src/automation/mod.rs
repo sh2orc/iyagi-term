@@ -329,6 +329,9 @@ fn output_and_input_times(session_id: &SessionId) -> (Option<u64>, Option<u64>) 
 
 #[derive(Default)]
 struct Engine {
+    // AI가 글자만 쓰고 Enter 전에 중단한 줄. 규칙을 바꾸거나 지워도 같은
+    // 터미널의 다른 자동 입력이 그 글자까지 제출해서는 안 된다.
+    unsent_lines: HashMap<SessionId, u64>,
     loaded: bool,
     rules: Vec<RuleRt>,
     // 저장 시각은 상태 갱신에도 바뀐다. 설정 변경만 별도 버전으로 구분한다.
@@ -359,6 +362,7 @@ impl Engine {
     }
 
     fn cancel_session(&mut self, session_id: &SessionId) {
+        self.unsent_lines.remove(session_id);
         for target in self
             .rules
             .iter_mut()
@@ -408,7 +412,24 @@ impl Engine {
             .collect()
     }
 
+    fn check_unsent_lines(&mut self, facts: &HashMap<SessionId, WatchFacts>, out: &mut Outbox) {
+        self.unsent_lines.retain(|session, at| {
+            // 이번 틱이 읽은 화면이 쓰기 완료보다 앞설 수도 있다. 단순히 줄이
+            // 깨끗해 보이거나 시간이 지났다는 이유로 차단을 풀지 않는다.
+            !facts.get(session).is_some_and(|f| {
+                !f.line_dirty
+                    && f.last_user_input_ms
+                        .max(f.last_injected_ms)
+                        .is_some_and(|input| input > *at)
+            })
+        });
+        out.unsent_lines.extend(self.unsent_lines.keys().cloned());
+    }
+
     fn wants_fire(&self, job: &FireJob, now: u64, wall: u64) -> bool {
+        if self.unsent_lines.contains_key(&job.session_id) {
+            return false;
+        }
         self.rules.iter().any(|rt| {
             rt.rule.rule_id == job.rule_id
                 && rt.rule.status == AutomationStatus::Active
@@ -655,6 +676,14 @@ impl TargetRt {
         self.held_notified = None;
     }
 
+    fn pause_unsent(&mut self) {
+        self.settle_manual_fire(AutomationFireStatus::Unconfirmed);
+        self.fire_now = false;
+        self.next_fire_mono = None;
+        self.phase = AutomationTargetPhase::Paused;
+        self.reason = Some("left-unsent");
+    }
+
     /// 재개: 멈춤·보류를 풀고 시계를 지금부터 다시 센다.
     fn rearm(&mut self, now: u64, trigger: &AutomationTrigger) {
         if self.phase == AutomationTargetPhase::Done {
@@ -851,6 +880,7 @@ fn agent_matches(filter: &Option<Vec<String>>, agent: Option<&str>) -> bool {
 /// 잠금 밖에서 할 일: 저장·방송·쓰기 스레드.
 #[derive(Default)]
 struct Outbox {
+    unsent_lines: HashSet<SessionId>,
     persist: Vec<AutomationRule>,
     events: Vec<AutomationChangedPayload>,
     fires: Vec<FireJob>,
@@ -1157,6 +1187,7 @@ fn tick(state: &Arc<DaemonState>) {
                 .is_some_and(|f| f.last_user_submit_ms.is_none_or(|sent| sent <= *at))
         });
         out.drafted = engine.drafted.clone();
+        engine.check_unsent_lines(&facts, &mut out);
         for rt in &mut engine.rules {
             end_if_past(rt, wall, &mut out);
             step_rule(rt, &live, &facts, now, &mut out);
@@ -1240,6 +1271,18 @@ fn step_rule(
     let empty = WatchFacts::default();
     for target in targets.iter_mut() {
         let f = facts.get(&target.session_id).unwrap_or(&empty);
+        if !target.in_flight() && target.phase != AutomationTargetPhase::Done {
+            if out.unsent_lines.contains(&target.session_id) {
+                if target.phase != AutomationTargetPhase::Paused {
+                    target.pause_unsent();
+                }
+                stop_phrase_hit(rule, target, f, out);
+                continue;
+            }
+            if target.reason == Some("left-unsent") {
+                target.rearm(now, &rule.spec.trigger);
+            }
+        }
         if rule.status == AutomationStatus::Active {
             step_target(rule, target, live, f, now, out);
         } else {
@@ -2132,6 +2175,13 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, outcome: FireOutcome) 
     {
         let mut guard = engine();
         let engine = guard.get_or_insert_with(Engine::default);
+        // in_flight를 내리는 전이와 같은 엔진 잠금에서 먼저 줄을 보호한다.
+        // 도중에 대상이 교체돼도 PTY에 이미 쓴 글자는 사라지지 않는다.
+        if job.writer.is_some() && outcome.result == Err("left-unsent") {
+            engine
+                .unsent_lines
+                .insert(job.session_id.clone(), completed_at);
+        }
         if let Some(rt) = engine
             .rules
             .iter_mut()
@@ -2257,6 +2307,12 @@ fn apply_outcome(
             Err(reason @ ("left-unsent" | "submit-timeout")) => t.reason = Some(reason),
             _ => {}
         }
+    }
+    if job.writer.is_some()
+        && result == Err("left-unsent")
+        && t.phase != AutomationTargetPhase::Done
+    {
+        t.pause_unsent();
     }
     if t.reason == Some(AI_WRITING) {
         // 멈춘 뒤 쓰지 않고 돌아온 요청만 취소로 표시한다. 이미 보낸 입력이나
@@ -3171,7 +3227,7 @@ fn resume(rt: &mut RuleRt, now: u64) {
         let trigger = &rt.rule.spec.trigger;
         // 맡아 둔(잠깐 조건을 벗어난) 터미널도 함께 — 돌아왔을 때 멈춘 채면 재개가 안 먹은 것이다.
         for target in rt.targets.iter_mut().chain(rt.parked.iter_mut()) {
-            if target.reason != Some(EDIT_REVIEW)
+            if !matches!(target.reason, Some(EDIT_REVIEW | "left-unsent"))
                 && (resume_all || target.phase == AutomationTargetPhase::Paused)
             {
                 target.rearm(now, trigger);
@@ -5945,6 +6001,45 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_ai_input_blocks_other_rules_until_the_line_is_cleared() {
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, Some("codex"))];
+        let mut rt = ai_rule(&id);
+        assert!(ai_step(&mut rt, &live, 0).is_none());
+        let job = ai_step(&mut rt, &live, 60_000).unwrap();
+        let mut engine = Engine {
+            rules: vec![rt],
+            ..Engine::default()
+        };
+        engine.unsent_lines.insert(id.clone(), 60_001);
+        assert!(!engine.wants_fire(&job, 60_002, 0));
+
+        let mut other = ai_rule(&id);
+        assert!(ai_step(&mut other, &live, 0).is_none());
+        for (input, dirty, blocked) in [
+            (60_000, false, true),
+            (60_003, true, true),
+            (60_004, false, false),
+        ] {
+            let mut out = Outbox::default();
+            let facts = HashMap::from([(
+                id.clone(),
+                WatchFacts {
+                    last_user_input_ms: Some(input),
+                    line_dirty: dirty,
+                    ..WatchFacts::default()
+                },
+            )]);
+            engine.check_unsent_lines(&facts, &mut out);
+            step_rule(&mut other, &live, &facts, 70_000, &mut out);
+            assert!(out.fires.is_empty());
+            assert_eq!(other.targets[0].reason == Some("left-unsent"), blocked);
+            assert_eq!(engine.unsent_lines.contains_key(&id), blocked);
+        }
+        assert!(ai_step(&mut other, &live, 130_000).is_some());
+    }
+
+    #[test]
     fn pausing_an_ai_rule_discards_unwritten_results_but_counts_delivered_input() {
         let id = SessionId::generate();
         let live = vec![terminal(&id, Some("codex"))];
@@ -5959,8 +6054,15 @@ mod tests {
                 }
                 let events = complete(&mut rt, &job, result).events;
                 let target = &rt.targets[0];
-                assert_eq!(target.phase, AutomationTargetPhase::Watching);
-                assert_eq!(target.fires, u32::from(result.is_ok()));
+                if result == Err("left-unsent") {
+                    assert_eq!(target.phase, AutomationTargetPhase::Paused);
+                    assert_eq!(target.reason, Some("left-unsent"));
+                    resume(&mut rt, 60_002);
+                    assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Paused);
+                } else {
+                    assert_eq!(target.phase, AutomationTargetPhase::Watching);
+                }
+                assert_eq!(rt.targets[0].fires, u32::from(result.is_ok()));
                 match result {
                     Ok(()) => {
                         assert_eq!(events.len(), 1);

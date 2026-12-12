@@ -2742,6 +2742,37 @@ describe("AutomationPage", () => {
     expect(el.querySelector<HTMLTextAreaElement>("#automation-text")?.value).toBe("");
   });
 
+  it("Esc는 초점이 있는 실행 기록 상세만 닫고 그 행으로 돌아간다", async () => {
+    const client = fakeClient({ rules: [], history: [
+      { rule_id: "a", change: "fired", text: "first", at_ms: 2 },
+      { rule_id: "b", change: "failed", detail: "second", at_ms: 1 },
+    ] });
+    const el = await render(client);
+    await openHistory(el);
+    const [first, second] = el.querySelectorAll<HTMLDetailsElement>(".automation-history-text");
+    await click(first.querySelector("summary"));
+    const summary = second.querySelector("summary")!;
+    await click(summary);
+    const copy = second.querySelector<HTMLButtonElement>(".automation-history-copy button")!;
+    copy.focus();
+    const escape = (options: KeyboardEventInit = {}) => {
+      const key = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, ...options });
+      act(() => { document.activeElement!.dispatchEvent(key); });
+      return key;
+    };
+    escape({ isComposing: true });
+    expect(second.open).toBe(true);
+    expect(escape().defaultPrevented).toBe(true);
+    expect(second.open).toBe(false);
+    expect(first.open).toBe(true);
+    expect(document.activeElement).toBe(summary);
+    escape({ repeat: true });
+    expect(useWorkbenchStore.getState().page).toBe("automation");
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    escape();
+    expect(useWorkbenchStore.getState().page).toBe("terminal");
+  });
+
   it("Esc: 입력 칸에서는 빠져나오기만, 그 밖에서는 터미널로 돌아간다", async () => {
     const el = await render(fakeClient());
     const text = el.querySelector<HTMLTextAreaElement>("#automation-text")!;

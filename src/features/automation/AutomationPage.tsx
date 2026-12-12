@@ -273,6 +273,19 @@ function problemSelectors(errorKey: string, form: AutomationFormState): readonly
     : PROBLEM_FIELDS[errorKey] ?? [];
 }
 
+// 실행 기록이 놓인 열이나 좁은 화면의 본문만 스크롤한다.
+function scrollInAutomation(element: HTMLElement, mode: "center" | "if-needed" = "center"): void {
+  const column = element.closest<HTMLElement>(".automation-side");
+  if (!column) return;
+  const viewport = getComputedStyle(column).overflowY === "visible" ? column.closest<HTMLElement>(".automation-body") : column;
+  if (!viewport) return;
+  const bounds = viewport.getBoundingClientRect();
+  const height = bounds.height;
+  const target = element.getBoundingClientRect();
+  if (mode === "if-needed" && target.top >= bounds.top && target.bottom <= bounds.top + height) return;
+  viewport.scrollTop += target.top - bounds.top - Math.max(12, (height - target.height) / 2);
+}
+
 /**
  * 폼 오류는 아래 막대에만 뜬다 — 문제가 화면 위쪽(터미널 고르기)이나 방금 펼친 고급 설정에 있으면
  * 어디를 고칠지 찾아야 했다. 그 칸으로 초점을 옮기고 화면 가운데로 끌어온다(펼친 칸이 그려진 뒤).
@@ -979,6 +992,17 @@ export function AutomationPage({ client, handoffController }: {
     if (target.matches("input, textarea, select")) {
       target.blur();
       headingRef.current?.focus();
+      return;
+    }
+    // 열린 기록 안에서 누른 Esc는 해당 행만 닫는다. 이미 보이는 제목은 움직이지 않는다.
+    const detail = target.closest<HTMLDetailsElement>("details.automation-history-text[open]");
+    if (detail) {
+      const summary = detail.querySelector("summary");
+      detail.open = false;
+      if (summary) {
+        summary.focus({ preventScroll: true });
+        scrollInAutomation(summary, "if-needed");
+      }
       return;
     }
     useWorkbenchStore.getState().setPage("terminal");

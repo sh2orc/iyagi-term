@@ -2699,7 +2699,8 @@ function RuleCard(props: {
           steps={spec.steps?.length ?? null}
           label={props.labelFor(state.session_id)}
           ruleId={rule.rule_id}
-          busy={props.busy}
+          // 검토·복구·초안 동작은 멈춘 대상에만 있다. 나머지는 재시도 버튼이 있을 때만 잠근다.
+          busy={props.busy && (state.phase === "paused" || canRetryAiTarget(state))}
           onRegenerate={spec.writer && rule.status === "active" ? props.onRegenerate : undefined}
           aiWriter={!!spec.writer}
           onRetryAiTarget={spec.writer && rule.status === "active" ? props.onRetryAiTarget : undefined}

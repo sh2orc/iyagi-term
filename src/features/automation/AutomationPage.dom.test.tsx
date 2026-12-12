@@ -1199,6 +1199,42 @@ describe("AutomationPage", () => {
     expect(buttonByText(row, t("automation.draft.copyStale"))).toBeUndefined();
   });
 
+  it("저장 중 감시 행을 다시 그리지 않고 재시도·재생성과 새로 실패한 대상은 잠근다", async () => {
+    const spec = { ...rule().spec, text: "", writer: { goal: "검토" } };
+    const watched = rule({ spec, targets: [
+      { session_id: "sess-a", phase: "watching", fires: 1, last_fired_at_ms: 12345 },
+      { session_id: "sess-b", phase: "watching", fires: 0, reason_code: "ai-error" },
+    ] });
+    const stale = rule({ rule_id: "r-2", spec, targets: [
+      { session_id: "sess-a", phase: "paused", fires: 0, reason_code: "cli-draft", draft_stale: true },
+    ] });
+    const client = fakeClient({
+      rules: [watched, stale],
+      history: [{ rule_id: "r-2", change: "paused", session_id: "sess-a", reason_code: "cli-draft", text: "초안", at_ms: 3000 }],
+    }, { base_url: "http://localhost/v1", model: "local", has_key: false });
+    let finish!: () => void;
+    client.automationUpdate.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(watched); }));
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.list.edit")));
+    setValue(el.querySelector("#automation-goal"), "수정한 목표");
+    const retry = () => [...el.querySelectorAll<HTMLButtonElement>(`[aria-label^="${t("automation.target.retry")}"]`)];
+    const regenerate = () => buttonByText(el, t("automation.draft.regenerate"))!;
+    expect(retry()[0].disabled).toBe(false);
+    expect(regenerate().disabled).toBe(false);
+    const format = vi.spyOn(Date.prototype, "toLocaleTimeString");
+    await click(el.querySelector('.automation-form button[type="submit"]'));
+    expect(format.mock.contexts.some(date => date instanceof Date && date.getTime() === 12345)).toBe(false);
+    expect(retry()[0].disabled).toBe(true);
+    expect(regenerate().disabled).toBe(true);
+
+    const failed = { ...watched, targets: watched.targets.map(target => ({ ...target, reason_code: "ai-error" })) };
+    act(() => useAutomationStore.setState({ rules: [failed, stale] }));
+    expect(retry().map(button => button.disabled)).toEqual([true, true]);
+    await act(async () => finish());
+    expect(retry()[0].disabled).toBe(false);
+    expect(regenerate().disabled).toBe(false);
+  });
+
   it("새 맥락이 생긴 AI 초안은 오래됨을 표시하고 그 대상만 재생성한다", async () => {
     const stale = rule({
       spec: { ...rule().spec, text: "", writer: { goal: "최신 상태로 마무리" } },

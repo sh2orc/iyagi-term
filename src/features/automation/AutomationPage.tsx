@@ -329,6 +329,45 @@ const RULE_REJECTIONS = new Set([
   "automation_target_not_retryable",
 ]);
 
+// 실행 횟수와 상태만 달라져도 updated_at_ms가 바뀐다. 편집 대상인 설정만 비교한다.
+function editChanged(base: AutomationRule["spec"], latest: AutomationRule["spec"]): boolean {
+  return JSON.stringify(base) !== JSON.stringify(latest);
+}
+
+async function saveRuleEdit(
+  client: AutomationPageClient, ruleId: string, base: AutomationFormState["editBase"],
+  spec: AutomationRule["spec"], warn: (key: string) => void,
+): Promise<AutomationRule | null> {
+  const write = () => client.automationUpdate({ rule_id: ruleId, spec });
+  if (!base?.writer && !spec.writer) return write();
+
+  const checkAndWrite = async () => {
+    let latest: AutomationRule | undefined;
+    try {
+      latest = (await client.automationList()).rules.find(rule => rule.rule_id === ruleId);
+    } catch {
+      warn("automation.form.editCheckFailed");
+      return null;
+    }
+    if (!latest) {
+      warn("automation.error.rejected.automation_rule_missing");
+      return null;
+    }
+    if (!base || editChanged(base, latest.spec)) {
+      warn("automation.form.editConflict");
+      return null;
+    }
+    return write();
+  };
+  // 조회와 저장을 같은 잠금 안에서 수행한다. 대기시킨 초안이 나중에 저장되지 않게 한다.
+  if (!navigator.locks) return checkAndWrite();
+  return navigator.locks.request(`iyagi:automation-edit:${ruleId}`, { ifAvailable: true }, lock => {
+    if (lock) return checkAndWrite();
+    warn("automation.form.editBusy");
+    return null;
+  });
+}
+
 function ruleRequestErrorText(error: unknown, t: TFunc): string {
   const params = { message: messageOf(error) };
   if (requestOutcomeUnknown(error)) return t("automation.error.ruleUnconfirmed", params);
@@ -921,13 +960,18 @@ export function AutomationPage({ client, handoffController }: {
         ? await planHandoffs(handoffController, formSources, choice, labelFor, form.editingRuleId ?? undefined)
         : null;
       const saved = await (form.editingRuleId
-        ? client.automationUpdate({ rule_id: form.editingRuleId, spec })
+        ? saveRuleEdit(client, form.editingRuleId, form.editBase, spec, key => showRequestError(t(key)))
         : client.automationCreate({ spec })).catch(async (err: unknown) => {
         showRequestError(ruleRequestErrorText(err, t));
         if (requestOutcomeUnknown(err)) await useAutomationStore.getState().refresh(client);
         return null;
       });
       if (saved === null) return;
+      // 저장 중 계속 편집한 같은 초안만 방금 저장한 설정을 새 기준으로 삼는다.
+      if (editId && form.editBase && currentForm() !== form) {
+        setForm(current => current.editingRuleId === editId && current.editBase === form.editBase
+          ? { ...current, editBase: saved.spec } : current);
+      }
       let handoffNotice: string | undefined;
       if (plan?.length && handoffController) {
         try {
@@ -1304,7 +1348,10 @@ export function AutomationPage({ client, handoffController }: {
       : form.agentMode === "any" && (form.targetKind === "all"
         || live.some((terminal) => terminal.agent !== null && form.sessionIds.includes(terminal.sessionId)))
         ? "automation.form.agentsSummary.any" : null;
+  const staleEdit = useMemo(() => editedRule && form.editBase && (form.editBase.writer || editedRule.spec.writer)
+    && editChanged(form.editBase, editedRule.spec), [editedRule, form.editBase]);
   const submitNotice = saving ? "automation.form.saving"
+    : staleEdit ? "automation.form.editChanged"
     : connectionNotice ?? (editing ? "automation.form.restartHint" : null);
   const submitLabel = onceOutcomes ? "automation.once.retry" : !editing ? "automation.form.create"
     : restartsOnSave ? "automation.form.saveAndRestart" : "automation.form.save";

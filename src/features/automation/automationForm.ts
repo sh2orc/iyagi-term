@@ -45,6 +45,8 @@ export type TextMode = "same" | "steps" | "ai";
 export interface AutomationFormState {
   /** 고치는 중인 규칙(없으면 새 규칙). */
   editingRuleId: string | null;
+  /** 편집을 시작했을 때의 설정. 새 목록이 와도 초안과 함께 유지한다. */
+  editBase?: AutomationSpec;
   /** "복사해서 만들기"의 원래 규칙 — 끝난 터미널 안내가 초안과 함께 남는다(화면을 닫았다 열어도). */
   copiedFromRuleId?: string;
   name: string;
@@ -178,6 +180,7 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
   const form: AutomationFormState = {
     ...base,
     editingRuleId: rule.rule_id,
+    editBase: structuredClone(spec),
     name: spec.name,
     targetKind: spec.target.kind,
     sessionIds: spec.target.kind === "sessions" ? spec.target.session_ids.filter((id) => liveIds.has(id)) : [],

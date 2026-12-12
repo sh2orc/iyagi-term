@@ -3106,6 +3106,35 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });
 
+  it.each(["ko", "en"] as const)("AI 규칙 편집 충돌은 폴링 전에도 감지하고 초안을 지우지 않는다 (%s)", async language => {
+    useI18nStore.setState({ language });
+    const source = rule({ spec: { ...rule().spec, text: "", writer: { goal: "원래 목표" } } });
+    const client = fakeClient({ rules: [source], history: [] }, { base_url: "http://localhost/v1", model: "local", has_key: false });
+    let el = await render(client);
+    await click(buttonByText(el, t("automation.list.edit")));
+    setValue(el.querySelector("#automation-goal"), "내 수정");
+    leave();
+    el = await render(client);
+    const save = el.querySelector('.automation-form button[type="submit"]');
+    // 시각이 같아도 설정이 달라졌으면 이전 편집본으로 덮지 않는다.
+    const changed = { ...source, spec: { ...source.spec, name: "다른 탭" } };
+    client.automationList.mockResolvedValue({ rules: [changed], history: [] });
+    await click(save);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(el.querySelector(".automation-form-actions [role=alert]")?.textContent).toBe(t("automation.form.editConflict"));
+    expect(el.querySelector<HTMLTextAreaElement>("#automation-goal")?.value).toBe("내 수정");
+
+    client.automationList.mockRejectedValueOnce(new Error("offline"));
+    await click(save);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(el.querySelector(".automation-form-actions [role=alert]")?.textContent).toBe(t("automation.form.editCheckFailed"));
+    // 실행 상태나 갱신 시각만 달라진 경우에는 정상 저장한다.
+    client.automationList.mockResolvedValue({ rules: [{ ...source, status: "paused", updated_at_ms: 2 }], history: [] });
+    await click(save);
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate.mock.calls[0][0].spec?.writer?.goal).toBe("내 수정");
+  });
+
   it.each(["success", "failure"])("저장 중 화면을 다시 열어 고친 AI 목표는 이전 저장이 끝난 뒤 제출한다 (%s)", async outcome => {
     const source = rule({ spec: { ...rule().spec, text: "", writer: { goal: "원래 목표" } } });
     const client = fakeClient({ rules: [source], history: [] }, { base_url: "http://localhost/v1", model: "local", has_key: false });

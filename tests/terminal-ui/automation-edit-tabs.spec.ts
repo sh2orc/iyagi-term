@@ -1,0 +1,94 @@
+import { expect, test, type Page } from "@playwright/test";
+import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
+import type { AutomationRule } from "../../src/generated/AutomationRule";
+import type { AutomationUpdateParams } from "../../src/generated/AutomationUpdateParams";
+import { prepare } from "../mission-ui/helpers";
+
+test("두 탭의 AI 규칙 편집이 겹쳐도 먼저 저장한 목표와 다른 탭의 초안을 모두 보존한다", async ({ page, context }) => {
+  const rule: AutomationRule = {
+    rule_id: "shared", status: "active", created_at_ms: 1, updated_at_ms: 1,
+    spec: {
+      name: "검토", target: { kind: "all" }, trigger: { kind: "idle", quiet_ms: 300_000 },
+      text: "", writer: { goal: "원래 목표" }, submit: true, pause_on_user_input: true,
+    },
+    targets: [],
+  };
+  const writes: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await context.exposeFunction("readRules", () => ({ rules: [rule], history: [] }));
+  await context.exposeFunction("saveRule", async (params: AutomationUpdateParams) => {
+    if (!params.spec) throw new Error("expected edit");
+    writes.push(params.spec.name);
+    if (writes.length === 1) await gate;
+    rule.spec = params.spec;
+    rule.updated_at_ms++;
+    return rule;
+  });
+  await context.addInitScript(() => {
+    const bridge = window as unknown as {
+      readRules: MockDaemonClient["automationList"];
+      saveRule: MockDaemonClient["automationUpdate"];
+    };
+    let harness: { client: MockDaemonClient };
+    Object.defineProperty(window, "__mockDaemon", {
+      configurable: true,
+      get: () => harness,
+      set(value) {
+        harness = value;
+        harness.client.automationList = () => bridge.readRules();
+        harness.client.automationUpdate = params => bridge.saveRule(params);
+      },
+    });
+  });
+  async function edit(tab: Page) {
+    await prepare(tab);
+    await tab.evaluate(() => window.__mockDaemon!.client.automationAiSet({
+      base_url: "http://localhost:11434/v1", model: "local",
+    }));
+    await tab.locator(".automation-button").click();
+    await tab.getByRole("button", { name: "편집 · 검토" }).click();
+    const goal = tab.locator("#automation-goal");
+    await expect(goal).toHaveValue("원래 목표");
+    return {
+      goal, name: tab.locator("#automation-name"),
+      save: tab.locator('.automation-form button[type="submit"]'),
+    };
+  }
+  const other = await context.newPage();
+  const first = await edit(page);
+  const second = await edit(other);
+  await first.goal.fill("변경 파일만 검토");
+  await second.name.fill("최종 확인");
+  await first.save.click();
+  await expect.poll(() => writes).toEqual(["검토"]);
+  await second.save.click();
+  const alert = other.locator(".automation-form-actions [role=alert]");
+  await expect(alert).toContainText("다른 탭에서 이 규칙을 저장 중");
+  await expect(second.name).toHaveValue("최종 확인");
+  expect(writes).toEqual(["검토"]);
+  release();
+  await expect(first.goal).toHaveCount(0);
+
+  // 최신 목록이 도착해도 열어 둔 초안의 편집 기준은 바뀌지 않는다.
+  await other.evaluate(async () => {
+    const { useAutomationStore } = await import("/src/features/automation/automationStore.ts");
+    await useAutomationStore.getState().refresh(window.__mockDaemon!.client);
+  });
+  await expect(second.save).toHaveAccessibleDescription(/편집을 시작한 뒤/);
+  await second.save.click();
+  await expect(alert).toContainText("저장하지 않았습니다");
+  await expect(second.name).toHaveValue("최종 확인");
+  await expect(second.goal).toHaveValue("원래 목표");
+  expect(writes).toEqual(["검토"]);
+  expect(rule.spec.writer?.goal).toBe("변경 파일만 검토");
+
+  await other.locator(".automation-form-actions").getByRole("button", { name: "취소" }).click();
+  await other.getByRole("button", { name: "편집 · 검토" }).click();
+  await expect(second.goal).toHaveValue("변경 파일만 검토");
+  await second.name.fill("최종 확인");
+  await second.save.click();
+  await expect(second.goal).toHaveCount(0);
+  expect(writes).toEqual(["검토", "최종 확인"]);
+  expect(rule.spec).toMatchObject({ name: "최종 확인", writer: { goal: "변경 파일만 검토" } });
+});

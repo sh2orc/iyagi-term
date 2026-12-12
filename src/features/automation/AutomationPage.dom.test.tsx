@@ -33,7 +33,7 @@ import { gridLayout, makeLeaf } from "../terminal/splitTree";
 import { RpcClientError } from "../daemon/client";
 import { useAutomationStore } from "./automationStore";
 import { useScheduleStore } from "../schedule/scheduleStore";
-import { AutomationPage, type AutomationPageClient } from "./AutomationPage";
+import { AutomationPage, proposalTimelines, type AutomationPageClient } from "./AutomationPage";
 import { endTimeText } from "./automationSpec";
 import { AutomationBadge } from "./AutomationBadge";
 import { AutomationButton } from "./AutomationButton";
@@ -2054,6 +2054,17 @@ describe("AutomationPage", () => {
     expect(el.querySelector(".automation-once [role=alert]")?.textContent)
       .toBe(t("schedule.error.cancel", { message: "rpc timed out" }));
     expect(client.scheduleCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["fired", "failed"])("같은 시각에 기록된 승인과 %s 결과를 제안별로 발생 순서대로 묶는다", change => {
+    const common = { at_ms: 1000, audit: { proposal_id: "p" } };
+    const approval = { ...common, change: "updated", reason_code: "approved" };
+    const other = { ...common, change: "fired", audit: { proposal_id: "other" } };
+    const outcome = { ...common, change };
+    const entries = [approval, other, outcome];
+    expect(proposalTimelines(entries, true).get("p")).toEqual([approval, outcome]);
+    expect(proposalTimelines([...entries].reverse(), false).get("p")).toEqual([approval, outcome]);
+    expect(entries).toEqual([approval, other, outcome]);
   });
 
   it("기록 결과 복사는 선택한 입력의 공백과 줄바꿈을 보존하고 실패 행은 상세 사유를 복사한다", async () => {

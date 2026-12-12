@@ -3077,6 +3077,23 @@ function OnceRow(props: {
   );
 }
 
+// 제안별 이력은 항상 발생 순서로 읽는다. 승인과 전송이 같은 밀리초여도
+// 시각으로 다시 정렬하지 않고 데몬이 정한 순서를 보존한다.
+export function proposalTimelines<T extends { audit?: { proposal_id: string } | null }>(
+  history: readonly T[], oldestFirst: boolean,
+): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (let i = 0; i < history.length; i++) {
+    const entry = history[oldestFirst ? i : history.length - 1 - i];
+    const id = entry.audit?.proposal_id;
+    if (!id) continue;
+    const group = groups.get(id) ?? [];
+    group.push(entry);
+    groups.set(id, group);
+  }
+  return groups;
+}
+
 // 기록에는 터미널 출력이 없다. 화면에 표시한 입력이나 실패 상세만 그대로 복사한다.
 // 기록을 펼친 동안에만 복사 상태를 두어 다른 행의 갱신과 분리한다.
 function HistoryResultCopy({ result, useDetail, name, time }: {

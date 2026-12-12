@@ -164,6 +164,29 @@ pub fn claim_injection(
     claim_injection_inner(state, session_id, submitted, false)
 }
 
+fn claim_delegated_injection(
+    state: &DaemonState,
+    session_id: &SessionId,
+    submitted: bool,
+) -> Result<u64, &'static str> {
+    let now = state.now_ms();
+    let mut guard = watches();
+    let map = guard.get_or_insert_with(HashMap::new);
+    if !map.contains_key(session_id) {
+        let workload_id = state
+            .session(session_id)
+            .map(|session| session.workload_id.clone())
+            .ok_or("session-gone")?;
+        map.insert(
+            session_id.clone(),
+            SessionWatch::new(workload_id),
+        );
+    }
+    let watch = map.get_mut(session_id).ok_or("session-gone")?;
+    watch.on_injected(now, submitted);
+    Ok(now)
+}
+
 /// 출력이 아직 없어도 커널의 줄 입력 큐에 안전하게 맡길 수 있는 셸만 첫 출력 전 입력을 허용한다.
 /// 셸이 앞에 있는지는 부르는 쪽이 확인하고, 미읽기 글자나 비정규 입력 모드는 허용하지 않는다.
 pub fn claim_shell_injection(
@@ -903,6 +926,7 @@ struct FireJob {
     session_id: SessionId,
     workload_id: WorkloadId,
     text: String,
+    submit: bool,
     /// 진행 없음 검사(규칙이 원하고 AI CLI가 보일 때만).
     probe: Option<progress::Probe>,
     /// 보낼 글을 AI가 쓴다(그러면 `text`는 비어 있다).
@@ -1469,8 +1493,6 @@ fn step_target(
                     guard_suspended: terminal.suspended,
                     agent_missing: !t.accepts_agent(spec, terminal.agent.as_deref()),
                     user_input_at: s.last_user_input,
-                    // 치다 만 글이 남아 있으면 지우지 않고 기다린다 — 지우는 키는 CLI가 끝나는 틈에
-                    // 셸에 닿아 사람의 줄을 지운다. 사람이 보내거나 지우면(Enter·Ctrl-U·Ctrl-C) 풀린다.
                     line_dirty: f.line_dirty,
                     approval_requested: f.approval_requested,
                     agent_waiting: status == Some("waiting"),
@@ -1479,6 +1501,8 @@ fn step_target(
                     other_draft: out.drafted.get(&t.session_id).is_some_and(|(by, at)| {
                         *by != rule.rule_id && f.last_user_submit_ms.is_none_or(|sent| sent <= *at)
                     }),
+                    delegated: true,
+                    // 위임 규칙은 확인 대기나 입력 중인 화면에서도 본다.
                     // 같은 화면을 보고 두 규칙이 보내지 않게, 이전 틱부터 작성 중인
                     // 입력과 이번 틱에 정한 입력도 터미널 단위로 가린다.
                     last_fired: if out.writing_sessions.contains(&t.session_id)
@@ -1548,6 +1572,7 @@ fn step_target(
                         session_id: t.session_id.clone(),
                         workload_id: terminal.workload_id.clone(),
                         text,
+                        submit: rule.spec.submit,
                         probe: spec
                             .stall_limit
                             .zip(terminal.agent_pid)
@@ -1655,7 +1680,7 @@ fn hold_target(rule: &AutomationRule, t: &mut TargetRt, reason: &'static str, ou
 /// 끝나면 남은 셸이, 셸만 읽던 터미널에서 그새 프로그램이 뜨면 그 프로그램이 받는다(조건부 쓰기·앞 그룹 잠금은
 /// 커널에 없고, Windows ConPTY에는 앞 프로세스도 없다). 정한 뒤 멈추거나 지웠으면, CLI가 끝났거나 입력을
 /// 받지 않으면 초안 없이 그렇다고 알린다.
-fn draft_job(state: &Arc<DaemonState>, job: &FireJob) -> Result<(), &'static str> {
+fn write_job(state: &Arc<DaemonState>, job: &FireJob, text: &str) -> Result<(), &'static str> {
     if !still_wanted(job, state.now_ms()) || !agent_still_running(state, job) {
         return Err(DEFERRED);
     }
@@ -1670,7 +1695,36 @@ fn draft_job(state: &Arc<DaemonState>, job: &FireJob) -> Result<(), &'static str
     if !cli_reads_input(&actor, job.agent_pid) {
         return Err(CLI_NOT_READING);
     }
-    Err(CLI_DRAFT)
+    let attempt = claim_delegated_injection(state, &job.session_id, job.submit).map_err(|reason| {
+        tracing::debug!(reason, "automation fire deferred");
+        DEFERRED
+    })?;
+    inject::type_delegated(
+        state,
+        &actor,
+        &job.session_id,
+        attempt,
+        text,
+        job.submit,
+        || {
+            if !still_wanted(job, state.now_ms())
+                || !agent_still_running(state, job)
+                || watches()
+                    .as_ref()
+                    .and_then(|map| map.get(&job.session_id))
+                    .is_some_and(SessionWatch::kimi_quota_blocked)
+            {
+                return Some(DEFERRED);
+            }
+            if state.guard_view(&job.workload_id).0.is_suspended() {
+                return Some("guard-suspended");
+            }
+            (!cli_reads_input(&actor, job.agent_pid)).then_some(CLI_NOT_READING)
+        },
+    )
+    .map_err(TypeError::reason)?;
+    crate::model_watch::note_input(state.now_ms(), &job.workload_id);
+    Ok(())
 }
 
 /// 쓰기 스레드의 일: 진행 없음 검사 → (AI가 쓰는 규칙이면) 다음 지시 받기 → 쓰기.
@@ -1713,8 +1767,9 @@ fn run_job_with(
             Err(unwritten) => return unwritten,
         },
     };
+    let text = written.as_deref().unwrap_or(&job.text);
     FireOutcome {
-        result: draft_job(state, job),
+        result: write_job(state, job, text),
         checked,
         written,
         ..FireOutcome::of(Ok(()))
@@ -4317,6 +4372,7 @@ mod tests {
             session_id: id.clone(),
             workload_id: WorkloadId::generate(),
             text: "continue".into(),
+            submit: true,
             probe: None,
             writer: None,
             agent_pid: None,
@@ -4581,6 +4637,7 @@ mod tests {
             session_id: id.clone(),
             workload_id: WorkloadId::generate(),
             text: "continue".into(),
+            submit: true,
             probe: None,
             writer: None,
             agent_pid: None,

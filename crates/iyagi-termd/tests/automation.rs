@@ -118,13 +118,8 @@ fn wait_journal(control: &mut Client, session: &str, needle: &str) {
 }
 
 /// 규칙이 치지 않고 알린 초안(`paused`/`cli-draft`)을 기다린다 — 손으로 멈춘 `paused`는 건너뛴다.
-fn wait_draft(control: &mut Client, forbid: &[&str]) -> Value {
-    loop {
-        let paused = wait_change(control, "paused", forbid);
-        if paused["reason_code"] == "cli-draft" {
-            return paused;
-        }
-    }
+fn wait_fired(control: &mut Client, forbid: &[&str]) -> Value {
+    wait_change(control, "fired", forbid)
 }
 
 fn create(control: &mut Client, spec: Value) -> Result<Value, Value> {
@@ -134,7 +129,7 @@ fn create(control: &mut Client, spec: Value) -> Result<Value, Value> {
 }
 
 #[test]
-fn output_phrase_rule_drafts_after_the_typing_grace_and_completes_at_max_runs() {
+fn output_phrase_rule_fires_without_an_input_approval_delay_and_completes_at_max_runs() {
     let daemon = spawn("automation-fire");
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
     let session = live_echo_shell(&mut control);
@@ -161,26 +156,20 @@ fn output_phrase_rule_drafts_after_the_typing_grace_and_completes_at_max_runs() 
 
     // 에코 픽스처가 입력을 출력으로 돌려준다 — 문구가 화면에 나타난다. 이
     // 입력은 사람이 친 것이므로 유예가 지나기 전에는 알리지 않는다.
-    let typed_at = Instant::now();
     send_input(&mut control, &session, &epoch, &view, "READY-FOR-NEXT\r");
-    let draft = wait_draft(&mut control, &["held", "failed", "fired"]);
-    assert!(
-        typed_at.elapsed() >= Duration::from_millis(4_500),
-        "drafted {:?} after the person typed — inside the typing grace",
-        typed_at.elapsed()
-    );
-    assert_eq!(draft["rule_id"], json!(rule_id));
-    assert_eq!(draft["session_id"], json!(session));
-    assert_eq!(draft["text"], "ping-from-rule");
-    assert_eq!(draft["name"], "next step");
+    let fired = wait_change(&mut control, "fired", &["held", "failed", "paused"]);
+    assert_eq!(fired["rule_id"], json!(rule_id));
+    assert_eq!(fired["session_id"], json!(session));
+    assert_eq!(fired["text"], "ping-from-rule");
+    assert_eq!(fired["name"], "next step");
 
-    let done = wait_change(&mut control, "target_done", &["fired"]);
+    let done = wait_change(&mut control, "target_done", &["failed", "paused"]);
     assert_eq!(done["reason_code"], "max-fires", "{done}");
-    let ended = wait_change(&mut control, "ended", &["fired"]);
+    let ended = wait_change(&mut control, "ended", &["failed", "paused"]);
     assert_eq!(ended["reason_code"], "completed", "{ended}");
 
     // 보낼 글은 PTY에 들어가지 않았다(에코가 돌려주지 않았다).
-    assert_eq!(records(&mut control, &session, "ping-from-rule"), 0);
+    assert_eq!(records(&mut control, &session, "ping-from-rule"), 1);
 
     let list = control
         .request("automation.list", json!({}))
@@ -199,11 +188,11 @@ fn output_phrase_rule_drafts_after_the_typing_grace_and_completes_at_max_runs() 
     assert_eq!(history[0]["change"], "ended", "newest first: {list}");
     assert!(history
         .iter()
-        .any(|event| event["change"] == "paused" && event["reason_code"] == "cli-draft"));
+        .any(|event| event["change"] == "fired" && event["text"] == "ping-from-rule"));
 }
 
 #[test]
-fn a_hook_approval_request_holds_the_rule_until_the_person_answers() {
+fn a_hook_approval_request_does_not_hold_a_delegated_rule() {
     let daemon = spawn("automation-held");
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
     let session = live_echo_shell(&mut control);
@@ -237,23 +226,12 @@ fn a_hook_approval_request_holds_the_rule_until_the_person_answers() {
         )
         .expect("intervention.report");
 
-    let held = wait_change(&mut control, "held", &["fired", "paused"]);
-    assert_eq!(held["reason_code"], "approval-pending", "{held}");
-    assert_eq!(held["session_id"], json!(session));
-    assert_eq!(held["text"], "go on");
-    let list = control
-        .request("automation.list", json!({}))
-        .expect("automation.list");
-    let target = &list["rules"][0]["targets"][0];
-    assert_eq!(target["phase"], "held", "{list}");
-    assert_eq!(target["reason_code"], "approval-pending", "{list}");
-    assert_eq!(target["fires"], 0, "{list}");
+    let fired = wait_change(&mut control, "fired", &["held", "failed", "paused"]);
+    assert_eq!(fired["session_id"], json!(session));
+    assert_eq!(fired["text"], "go on");
+    assert_eq!(records(&mut control, &session, "go on"), 1);
 
     // 사람이 메뉴에 답했다 — 보류가 풀리고, 유예가 지나면 보낼 글을 알린다.
-    send_input(&mut control, &session, &epoch, &view, "y\r");
-    let draft = wait_draft(&mut control, &["failed", "fired"]);
-    assert_eq!(draft["text"], "go on");
-    assert_eq!(records(&mut control, &session, "go on"), 0);
 }
 
 #[test]
@@ -303,11 +281,11 @@ fn an_agent_done_rule_answers_the_turn_end_a_cli_hook_reports() {
         .expect("agent_session.report");
     assert_eq!(report["recorded"], true, "{report}");
 
-    let draft = wait_draft(&mut control, &["held", "failed", "fired"]);
+    let draft = wait_fired(&mut control, &["held", "failed", "paused"]);
     assert_eq!(draft["text"], "next-turn-please");
     let done = wait_change(&mut control, "target_done", &["fired"]);
     assert_eq!(done["reason_code"], "max-fires", "{done}");
-    assert_eq!(records(&mut control, &session, "next-turn-please"), 0);
+    assert_eq!(records(&mut control, &session, "next-turn-please"), 1);
 }
 
 #[test]
@@ -398,7 +376,7 @@ fn a_failed_rule_restore_recovers_the_original_schedule_once() {
                     json!({ "rule_id": rule["rule_id"], "action": "fire_now" }),
                 )
                 .unwrap();
-            let draft = wait_draft(&mut control, &["failed", "fired"]);
+            let draft = wait_fired(&mut control, &["failed", "paused"]);
             assert_eq!(draft["session_id"], session);
             first.kill();
             (rule["rule_id"].clone(), session)
@@ -428,11 +406,11 @@ fn a_failed_rule_restore_recovers_the_original_schedule_once() {
     // No automation RPC should be needed to restart the schedule.
     let started = Instant::now();
     let session = live_echo_shell(&mut control);
-    let draft = wait_draft(&mut control, &["failed", "fired"]);
+    let draft = wait_fired(&mut control, &["failed", "paused"]);
     assert_eq!(draft["rule_id"], rule_id);
     assert_eq!(draft["session_id"], session);
     assert!(started.elapsed() >= Duration::from_secs(10));
-    assert_eq!(records(&mut control, &session, "restored-rule-input"), 0);
+    assert_eq!(records(&mut control, &session, "restored-rule-input"), 1);
     let list = control.request("automation.list", json!({})).unwrap();
     assert_eq!(list["rules"].as_array().unwrap().len(), 1);
     let target = &list["rules"][0]["targets"][0];
@@ -443,7 +421,7 @@ fn a_failed_rule_restore_recovers_the_original_schedule_once() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|event| event["rule_id"] == rule_id && event["reason_code"] == "cli-draft")
+        .filter(|event| event["rule_id"] == rule_id && event["change"] == "fired")
         .map(|event| event["session_id"].as_str().unwrap())
         .collect();
     assert_eq!(drafted_sessions, [session, previous_session]);
@@ -677,9 +655,9 @@ fn an_ai_writer_rule_drafts_what_the_api_answers_until_it_says_done() {
     let rule = create(&mut control, spec).expect("automation.create");
     assert_eq!(rule["spec"]["writer"]["goal"], "Finish the CSV importer");
 
-    let draft = wait_draft(&mut control, &["failed", "held", "fired"]);
+    let draft = wait_fired(&mut control, &["failed", "held", "paused"]);
     assert_eq!(draft["text"], "ai-step-one", "{draft}");
-    assert_eq!(records(&mut control, &session, "ai-step-one"), 0);
+    assert_eq!(records(&mut control, &session, "ai-step-one"), 1);
     // 사람이 그 터미널에서 보내야 다음 차례에 다시 묻는다.
     send_input(&mut control, &session, &epoch, &view, "by-hand\r");
     let done = wait_change(&mut control, "target_done", &["fired", "failed", "paused"]);
@@ -736,7 +714,7 @@ fn an_ai_writer_rule_drafts_what_the_api_answers_until_it_says_done() {
 }
 
 #[test]
-fn retry_one_failed_ai_target_leaves_the_other_draft_untouched() {
+fn retry_one_failed_ai_target_leaves_the_other_sent_target_untouched() {
     let ai = fake_ai(&["first-pane-draft", "HOLD", "HOLD", "second-pane-draft"]);
     let daemon = spawn("automation-ai-retry-target");
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
@@ -830,8 +808,8 @@ fn retry_one_failed_ai_target_leaves_the_other_draft_untouched() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(ai.requests.lock().unwrap().len(), 4);
-    assert_eq!(records(&mut control, &ready, "first-pane-draft"), 0);
-    assert_eq!(records(&mut control, &failed, "second-pane-draft"), 0);
+    assert_eq!(records(&mut control, &ready, "first-pane-draft"), 1);
+    assert_eq!(records(&mut control, &failed, "second-pane-draft"), 1);
 }
 
 #[test]
@@ -889,14 +867,14 @@ fn overlapping_turn_rules_wait_for_the_pending_writer_on_its_terminal() {
     )
     .unwrap();
     report_stop(&mut control, &independent);
-    let draft = wait_draft(&mut control, &["fired", "failed"]);
+    let draft = wait_fired(&mut control, &["paused", "failed"]);
     assert_eq!(
         (draft["session_id"].as_str(), draft["text"].as_str()),
         (Some(independent.as_str()), Some("second-rule-input")),
         "another rule answered the same turn while the AI writer was composing: {draft}"
     );
     release.send(()).unwrap();
-    let draft = wait_draft(&mut control, &["fired", "failed"]);
+    let draft = wait_fired(&mut control, &["paused", "failed"]);
     assert_eq!(
         (draft["session_id"].as_str(), draft["text"].as_str()),
         (Some(shared.as_str()), Some("first-rule-input")),
@@ -936,7 +914,7 @@ fn overlapping_turn_rules_wait_for_the_pending_writer_on_its_terminal() {
     let (view, epoch) = attach_writer(&mut control, &shared);
     send_input(&mut control, &shared, &epoch, &view, "by-hand\r");
     report_stop(&mut control, &shared);
-    let draft = wait_draft(&mut control, &["fired", "failed"]);
+    let draft = wait_fired(&mut control, &["paused", "failed"]);
     assert_eq!(
         (draft["session_id"].as_str(), draft["text"].as_str()),
         (Some(shared.as_str()), Some("second-rule-input")),
@@ -1096,7 +1074,7 @@ fn pause_then_resume_discards_a_pending_ai_instruction_before_sending_again() {
     }
     action(&mut control, "fire_now").unwrap();
     // 취소한 지시는 알리지도 않는다 — 처음 오는 초안이 새 지시다.
-    let draft = wait_draft(&mut control, &["failed", "ended", "fired"]);
+    let draft = wait_fired(&mut control, &["failed", "ended", "paused"]);
     assert_eq!(draft["text"], "fresh-instruction");
     assert_eq!(records(&mut control, &session, "fresh-instruction"), 0);
     assert_eq!(records(&mut control, &session, "obsolete-instruction"), 0);
@@ -1169,7 +1147,7 @@ fn changing_ai_connection_discards_a_pending_reply_from_the_previous_server() {
     }
 
     action(&mut control, "fire_now").expect("retry with the current connection");
-    let draft = wait_draft(&mut control, &["failed", "ended", "fired"]);
+    let draft = wait_fired(&mut control, &["failed", "ended", "paused"]);
     assert_eq!(draft["text"], "current-server-instruction");
     assert_eq!(
         records(&mut control, &session, "current-server-instruction"),
@@ -1211,13 +1189,13 @@ fn continuous_ai_keeps_drafting_after_done_and_a_stored_cap_until_paused_or_stop
     .expect("create continuous rule");
 
     let unexpected = ["fired", "failed", "target_done", "ended"];
-    let first = wait_draft(&mut control, &unexpected);
+    let first = wait_fired(&mut control, &unexpected);
     let instruction = first["text"].as_str().expect("continuation instruction");
     assert!(!instruction.is_empty() && !instruction.contains("DONE"));
     assert_eq!(records(&mut control, &session, instruction), 0);
     // 사람이 그 터미널에서 보내야 다음 차례로 간다.
     send_input(&mut control, &session, &epoch, &view, "by-hand\r");
-    let second = wait_draft(&mut control, &unexpected);
+    let second = wait_fired(&mut control, &unexpected);
     assert_eq!(second["text"], "next-milestone");
     assert_eq!(records(&mut control, &session, "next-milestone"), 0);
 
@@ -1443,7 +1421,7 @@ fn a_half_typed_line_is_never_erased_into_the_shell_when_the_cli_exits() {
             json!({ "rule_id": rule["rule_id"], "action": "fire_now" }),
         )
         .unwrap();
-    let held = wait_change(&mut control, "held", &["fired", "failed"]);
+    let held = wait_change(&mut control, "held", &["paused", "failed"]);
     assert_eq!(held["reason_code"], "unsent-input", "{held}");
 
     // CLI가 끝나고 셸이 사람의 줄을 받는다.
@@ -1650,7 +1628,7 @@ fn a_cli_exiting_right_after_the_check_leaves_the_shell_untouched() {
         "/bin/sleep",
         &format!("stty -icanon -echo; {{claude}} 600; {LINE_SHELL}"),
     );
-    let draft = wait_change(&mut cli.control, "paused", &["fired", "failed"]);
+    let draft = wait_change(&mut cli.control, "paused", &["paused", "failed"]);
     assert_eq!(draft["reason_code"], "cli-draft", "{draft}");
     assert!(std::process::Command::new("kill")
         .arg(cli.pid.to_string())

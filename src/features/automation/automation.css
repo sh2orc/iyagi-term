@@ -276,6 +276,25 @@
   margin-right: auto;
 }
 
+.automation-history-edit {
+  box-sizing: border-box;
+  width: min(440px, 90vw);
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 20px;
+  font-size: 14px;
+  justify-content: flex-end;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.automation-history-edit button { min-height: 36px; }
+.automation-history-edit :is(h3, p) { width: 100%; margin: 0 0 10px; }
+.automation-history-edit::backdrop { background: rgb(0 0 0 / 55%); }
+
+.automation-history-edit[open] { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
 /* 최근 기록 머리: 제목과 규칙 거르기. */
 .automation-history-head {
   display: flex;
@@ -778,7 +797,8 @@
   font-size: 12px;
 }
 
-.automation-rule-actions button.danger {
+.automation-rule-actions button.danger,
+.automation-history-edit button.danger {
   border-color: var(--danger);
   color: var(--danger);
 }

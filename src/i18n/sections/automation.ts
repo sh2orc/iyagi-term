@@ -370,6 +370,10 @@ export const ko = {
   "automation.once.empty": "대기 중인 예약이 없습니다.",
 
   "automation.history.title": "최근 기록",
+  "automation.history.openRule": "‘{name}’ 규칙을 편집할까요?",
+  "automation.history.replaceWarning": "지금 작성 중인 초안을 버리고 현재 저장된 규칙을 엽니다. 기록의 입력을 다시 보내지는 않습니다.",
+  "automation.history.keepDraft": "초안 유지",
+  "automation.history.replaceDraft": "초안 버리고 규칙 열기",
   "automation.history.empty": "아직 기록이 없습니다.",
   "automation.history.emptyFiltered": "이 규칙의 기록이 아직 없습니다.",
   "automation.history.filterLabel": "규칙으로 거르기",
@@ -774,6 +778,10 @@ export const en = {
   "automation.once.empty": "No pending schedules.",
 
   "automation.history.title": "Recent activity",
+  "automation.history.openRule": "Edit “{name}”?",
+  "automation.history.replaceWarning": "Opening the saved rule will discard your current draft. This won’t resend the recorded input.",
+  "automation.history.keepDraft": "Keep draft",
+  "automation.history.replaceDraft": "Discard draft and open rule",
   "automation.history.empty": "No activity yet.",
   "automation.history.emptyFiltered": "No activity for this rule yet.",
   "automation.history.filterLabel": "Filter by rule",

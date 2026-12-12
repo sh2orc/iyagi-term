@@ -10,7 +10,7 @@
  * 여기서는 켜고 끄는 것이 아니라 무엇이 지켜지는지 알린다.
  */
 
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type InputHTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type InputHTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
 import { shallow } from "zustand/shallow";
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
@@ -900,12 +900,46 @@ export function AutomationPage({ client, handoffController }: {
     [currentForm, live, setForm],
   );
 
+  const historyEditDialog = useRef<HTMLDialogElement>(null);
+  const [historyEdit, setHistoryEdit] = useState<{
+    id: string; draft: AutomationFormState; client: AutomationPageClient | null;
+  } | null>(null);
   // 기록에는 표시할 이름만 넘긴다. 대상이 갱신될 때마다 모든 기록에 새 규칙 객체를 넘기지 않고,
   // 편집할 때는 같은 이름으로 설정이 바뀐 경우까지 포함해 최신 규칙을 연다.
   const editHistoryRule = useCallback((id: string) => {
-    const rule = useAutomationStore.getState().rules.find(item => item.rule_id === id);
-    if (rule) openRuleForm(rule, "edit");
-  }, [openRuleForm]);
+    const { rules, draft } = useAutomationStore.getState();
+    const rule = rules.find(item => item.rule_id === id);
+    if (!rule) return;
+    if (draft && draft.editingRuleId !== id) {
+      setHistoryEdit({ id, draft, client });
+      return;
+    }
+    openRuleForm(rule, "edit");
+  }, [client, openRuleForm]);
+
+  // 기록 목록이 폴링으로 교체되어도 확인 대상은 규칙 ID와 당시 초안에 묶어 둔다.
+  useLayoutEffect(() => {
+    const dialog = historyEditDialog.current;
+    if (!historyEdit || !dialog) return;
+    if (historyEdit.client !== client || historyEdit.draft !== form || !rulesById.has(historyEdit.id)) {
+      dialog.close();
+      setHistoryEdit(null);
+      formHeadingRef.current?.focus();
+    } else if (!dialog.open) {
+      dialog.showModal();
+    }
+  }, [historyEdit, client, form, rulesById]);
+
+  const confirmHistoryEdit = () => {
+    if (!historyEdit || historyEdit.client !== client) return;
+    const { rules, draft } = useAutomationStore.getState();
+    const rule = rules.find(item => item.rule_id === historyEdit.id);
+    historyEditDialog.current?.close();
+    setHistoryEdit(null);
+    if (rule && draft === historyEdit.draft && !busy && !pendingKeys.has(ruleErrorKey(rule.rule_id))) {
+      openRuleForm(rule, "edit");
+    }
+  };
 
   const cancelOnce = useCallback(
     (scheduleId: string) => {
@@ -1739,6 +1773,16 @@ export function AutomationPage({ client, handoffController }: {
           </details>
         </section>
       </div>
+      {historyEdit && (
+        <dialog ref={historyEditDialog} className="automation-history-edit"
+          aria-labelledby="history-edit-title" aria-describedby="history-edit-warning"
+          onKeyDown={event => event.stopPropagation()} onClose={() => setHistoryEdit(null)}>
+          <h3 id="history-edit-title">{t("automation.history.openRule", { name: historyRules.get(historyEdit.id) ?? "" })}</h3>
+          <p id="history-edit-warning">{t("automation.history.replaceWarning")}</p>
+          <button type="button" onClick={() => historyEditDialog.current?.close()}>{t("automation.history.keepDraft")}</button>
+          <button type="button" className="danger" onClick={confirmHistoryEdit}>{t("automation.history.replaceDraft")}</button>
+        </dialog>
+      )}
     </main>
   );
 }

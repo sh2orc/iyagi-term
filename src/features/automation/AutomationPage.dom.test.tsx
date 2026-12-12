@@ -1467,6 +1467,53 @@ describe("AutomationPage", () => {
     expect(el.querySelector<HTMLTextAreaElement>("#automation-goal")?.value).toBe("새 목표");
   });
 
+  it("기록에서 초안 교체를 취소하면 입력을 유지하고 확인하면 최신 규칙만 연다", async () => {
+    const saved = rule({ spec: { ...rule().spec, text: "", writer: { goal: "기존 목표" } } });
+    const client = fakeClient({
+      rules: [saved],
+      history: [{ rule_id: saved.rule_id, change: "fired", at_ms: 3000, text: "과거 입력" }],
+    });
+    const el = await render(client);
+    await click(el.querySelector(".automation-ai-intro button"));
+    const goal = () => el.querySelector<HTMLTextAreaElement>("#automation-goal")!;
+    setValue(goal(), "작성 중");
+    await openHistory(el);
+    const edit = () => el.querySelector("button.automation-history-rule");
+    await click(edit());
+    await click(buttonByText(el, t("automation.history.keepDraft")));
+    expect(goal().value).toBe("작성 중");
+    await click(edit());
+    act(() => useAutomationStore.setState({
+      rules: [{ ...saved, spec: { ...saved.spec, writer: { goal: "최신 목표" } } }],
+    }));
+    await click(buttonByText(el, t("automation.history.replaceDraft")));
+    expect(goal().value).toBe("최신 목표");
+    setValue(goal(), "편집 중");
+    await click(edit());
+    expect(el.querySelector("dialog[open]")).toBeNull();
+    expect(goal().value).toBe("편집 중");
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(client.automationCreate).not.toHaveBeenCalled();
+  });
+
+  it.each(["draft", "rule"])("기록 편집 확인 중 초안이 바뀌거나 규칙이 사라지면 교체를 취소한다 (%s)", async change => {
+    const client = fakeClient({
+      rules: [rule()],
+      history: [{ rule_id: "r-1", change: "fired", at_ms: 3000 }],
+    });
+    const el = await render(client);
+    await click(el.querySelector(".automation-ai-intro button"));
+    setValue(el.querySelector("#automation-goal"), "초안");
+    await openHistory(el);
+    await click(el.querySelector("button.automation-history-rule"));
+    expect(el.querySelector("dialog[open]")).toBeTruthy();
+    const draft = useAutomationStore.getState().draft!;
+    act(() => useAutomationStore.setState(change === "draft" ? { draft: { ...draft, goal: "새 초안" } } : { rules: [] }));
+    expect(el.querySelector("dialog[open]")).toBeNull();
+    expect(el.querySelector<HTMLTextAreaElement>("#automation-goal")?.value).toBe(change === "draft" ? "새 초안" : "초안");
+    expect(useAutomationStore.getState().draft?.editingRuleId).toBeNull();
+  });
+
   it("최근 기록의 규칙 이름을 누르면 그 규칙의 편집 폼이 열린다 — 지워진 규칙은 글자로 남는다", async () => {
     const client = fakeClient({
       rules: [rule()],

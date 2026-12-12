@@ -989,11 +989,32 @@ export function AutomationPage({ client, handoffController }: {
     const request = { ruleId, sessions: draftsOnly(rule) ? [] : sessions };
     fires.setState(requests => [...requests, request], true);
     try {
-      await execute();
+      const webLocks = rule.spec.writer ? navigator.locks : undefined;
+      if (!webLocks) {
+        await execute();
+        return;
+      }
+      // 탭마다 fires가 다르다. 같은 규칙의 전송·재시도가 겹치면 늦게 실행하지 않고 버린다.
+      await webLocks.request(`iyagi:automation:${ruleId}`, { ifAvailable: true }, async lock => {
+        if (!lock) {
+          flashToast(t("automation.toast.otherTab"));
+          return;
+        }
+        // 잠금 콜백은 비동기다. 그 사이 멈추거나 교체된 규칙으로 보내지 않는다.
+        const latest = useAutomationStore.getState();
+        if (latest.error !== null || !latest.rules.includes(rule)) {
+          flashToast(t("automation.toast.checkRule"));
+          return;
+        }
+        await execute();
+      });
+    } catch (err) {
+      // 잠금 오류나 응답 유실 뒤에는 같은 요청을 잠금 없이 다시 보내지 않는다.
+      flashToast(ruleRequestErrorText(err, t));
     } finally {
       fires.setState(requests => requests.filter(item => item !== request), true);
     }
-  }, [fires]);
+  }, [fires, t]);
 
   const runRuleAction = useCallback(async (ruleId: string, action: AutomationAction) => {
     if (action !== "fire_now") return dispatchRuleAction(ruleId, action);

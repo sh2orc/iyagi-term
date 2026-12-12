@@ -1232,6 +1232,44 @@ describe("AutomationPage", () => {
     expect(retry().disabled).toBe(false);
   });
 
+  it.each(["ko", "en"] as const)("다른 탭이 실행 중이면 보내기와 재시도를 대기열에 넣지 않는다 (%s)", async language => {
+    useI18nStore.setState({ language });
+    const request = vi.fn(async (_name: string, _options: LockOptions, callback: LockGrantedCallback<Promise<void>>) => callback(null));
+    vi.stubGlobal("navigator", { locks: { request } });
+    const ai = rule({
+      spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
+      targets: [{ session_id: "sess-a", phase: "watching", reason_code: "ai-error", fires: 0 }],
+    });
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    const send = buttonByText(el, t("automation.list.fireNow"))!;
+    await click(send);
+    await click(buttonByText(el, t("automation.target.retry")));
+    expect(request).toHaveBeenCalledTimes(2);
+    for (const [name, options] of request.mock.calls) {
+      expect(name).toBe(`iyagi:automation:${ai.rule_id}`);
+      expect(options.ifAvailable).toBe(true);
+    }
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.otherTab"));
+    expect(send.disabled).toBe(false);
+  });
+
+  it("탭 간 잠금을 얻기 전에 규칙이 멈추면 이전 요청을 실행하지 않는다", async () => {
+    const ai = rule({ spec: { ...rule().spec, writer: { goal: "검토" }, text: "" } });
+    const client = fakeClient({ rules: [ai], history: [] });
+    let grant!: () => void;
+    vi.stubGlobal("navigator", { locks: {
+      request: (_name: string, _options: LockOptions, callback: LockGrantedCallback<Promise<void>>) =>
+        new Promise(resolve => { grant = () => resolve(callback({ name: "test", mode: "exclusive" })); }),
+    } });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.list.fireNow")));
+    act(() => useAutomationStore.setState({ rules: [{ ...ai, status: "paused" }] }));
+    await act(async () => grant());
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
   it("지금 보내기: 화면을 다시 열어도 같은 연결의 같은 터미널만 잠그고 실패하면 재시도할 수 있다", async () => {
     const ai = rule({
       spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },

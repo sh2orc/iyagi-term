@@ -1123,6 +1123,37 @@ describe("AutomationPage", () => {
     expect(retry().disabled).toBe(false);
   });
 
+  it.each(["ko", "en"] as const)("미전송 입력을 복원하면 성공한 AI 대상의 재전송을 막고 해결 후 해제한다 (%s)", async language => {
+    useI18nStore.setState({ language });
+    const sent = { session_id: "sess-a", phase: "watching" as const, fires: 1 };
+    const partial = { session_id: "sess-b", phase: "paused" as const, fires: 0, reason_code: "left-unsent" };
+    const ai = rule({
+      spec: { ...rule().spec, target: { kind: "all" }, text: "", writer: { goal: "검토" } },
+      targets: [sent, partial],
+    });
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    const send = buttonByText(el, t("automation.list.fireNow"))!;
+    const hint = () => document.getElementById(send.getAttribute("aria-describedby") ?? "")?.textContent;
+    expect(send.disabled).toBe(true);
+    expect(hint()).toBe(t("automation.list.checkPartial"));
+    expect(buttonByText(el, t("automation.target.retry"))).toBeUndefined();
+    expect(buttonByText(el, t("automation.list.pause"))!.disabled).toBe(false);
+    await click(send);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+
+    const refresh = (target: AutomationRule["targets"][number]) =>
+      act(() => useAutomationStore.setState({ rules: [{ ...ai, targets: [target, sent] }] }));
+    // 이전 데몬은 부분 입력 뒤에도 감시 중일 수 있다.
+    refresh({ ...partial, phase: "watching" });
+    expect(send.disabled).toBe(true);
+    refresh({ ...partial, reason_code: "submit-timeout" });
+    expect(send.disabled).toBe(true);
+    refresh({ ...partial, reason_code: "user-input" });
+    expect(send.disabled).toBe(false);
+    expect(hint()).toBeUndefined();
+  });
+
   it.each(["ko", "en"] as const)("일부 AI 대상 실패·재시도 중 이미 보낸 대상의 중복 전송을 막고 복구 후 해제한다 (%s)", async language => {
     useI18nStore.setState({ language });
     const sent = { session_id: "sess-a", phase: "watching" as const, fires: 1 };

@@ -130,6 +130,9 @@ function repeatSendRisk(rule: AutomationRule) {
   const wouldRepeat = rule.targets.some(target =>
     target.fires > 0 && canFireTargetNow(target) && !canRetryAiTarget(target));
   if (!wouldRepeat) return null;
+  // 일부 입력은 이미 터미널에 남아 재시도할 수 없다. 전체 실행은 성공한 대상에만 다시 보낼 수 있다.
+  if (rule.targets.some(target => target.phase !== "done" &&
+    (target.reason_code === "left-unsent" || target.reason_code === "submit-timeout"))) return "partial";
   if (rule.targets.some(canRetryAiTarget)) return "failed";
   const processing = rule.targets.some(target => target.phase !== "done" &&
     (("retryQueued" in target && target.retryQueued) || (target.in_flight ?? (target.reason_code === "ai-writing"))));
@@ -2792,6 +2795,7 @@ function RuleCard(props: {
     canFireTargetNow(target) && props.blockedSessions?.has(target.session_id));
   const risk = repeatSendRisk(rule);
   const scopeHint = overlap ? t("automation.list.overlapWait")
+    : risk === "partial" ? t("automation.list.checkPartial")
     : risk === "failed" ? t("automation.list.retryOnly", { retry: t("automation.target.retry") })
     : risk === "processing" ? t("automation.list.waitForTargets")
     : props.scopeChanged && rule.status === "active" ? t("automation.list.unsavedScope") : null;

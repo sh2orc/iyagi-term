@@ -539,7 +539,9 @@ export function AutomationPage({ client, handoffController }: {
   // 사용자가 누른 "다시 시도"가 진행 중인가. 2초마다 도는 배경 조회에는 묶지 않는다 — 그러면
   // 데몬이 죽어 있는 동안 진행 중 안내와 버튼 비활성화가 주기적으로 떴다 사라진다.
   const [retrying, setRetrying] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<{
+    client: AutomationPageClient; id: string; spec: string;
+  } | null>(null);
   // 최근 기록을 한 규칙으로 거른다(규칙이 여럿 돌 때 한 규칙이 한 일을 따라가게).
   const [historyRuleId, setHistoryRuleId] = useState<string | null>(null);
   /**
@@ -701,6 +703,14 @@ export function AutomationPage({ client, handoffController }: {
       return ids.length === current.sessionIds.length ? current : { ...current, sessionIds: ids };
     });
   }, [busy, form.trigger, live, setForm]);
+
+  // 진행 횟수만 바뀌는 조회에서는 확인을 유지한다. 설정이 바뀌거나 사라지면 이전 확인은 만료한다.
+  useLayoutEffect(() => {
+    if (confirmDelete && (confirmDelete.client !== client
+      || JSON.stringify(rulesById.get(confirmDelete.id)?.spec) !== confirmDelete.spec)) {
+      setConfirmDelete(null);
+    }
+  }, [client, confirmDelete, rulesById]);
 
   useEffect(() => {
     if (confirmDelete === null) return;
@@ -969,11 +979,15 @@ export function AutomationPage({ client, handoffController }: {
 
   const onDelete = useCallback(
     (rule: AutomationRule) => {
-      if (confirmDelete !== rule.rule_id) {
-        setConfirmDelete(rule.rule_id);
+      if (!client) return;
+      if (confirmDelete?.id !== rule.rule_id) {
+        setConfirmDelete({ client, id: rule.rule_id, spec: JSON.stringify(rule.spec) });
         return;
       }
       setConfirmDelete(null);
+      // 목록 응답과 React의 다음 렌더 사이에 두 번째 클릭이 들어올 수도 있다.
+      const latest = useAutomationStore.getState().rules.find(item => item.rule_id === rule.rule_id);
+      if (confirmDelete.client !== client || JSON.stringify(latest?.spec) !== confirmDelete.spec) return;
       const draftAtConfirmation = currentForm();
       let acknowledged = false;
       void run(ruleErrorKey(rule.rule_id), async (c) => {
@@ -995,7 +1009,7 @@ export function AutomationPage({ client, handoffController }: {
         }
       });
     },
-    [confirmDelete, currentForm, resetForm, run, setForm, t],
+    [client, confirmDelete, currentForm, resetForm, run, setForm, t],
   );
 
   const loadRuleForm = useCallback(
@@ -1806,7 +1820,7 @@ export function AutomationPage({ client, handoffController }: {
                   now={now}
                   editing={form.editingRuleId === rule.rule_id}
                   current={rule.rule_id === contextRuleId}
-                  confirmingDelete={confirmDelete === rule.rule_id}
+                  confirmingDelete={confirmDelete?.id === rule.rule_id}
                   canResume={
                     // 끝낼 시각이 지났으면 데몬이 다시 돌리지 않는다 — 편집으로 시각을 고친다.
                     (rule.spec.end_at_ms == null || rule.spec.end_at_ms > now)

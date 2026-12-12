@@ -889,6 +889,40 @@ describe("AutomationPage", () => {
     expect(client.automationDelete).toHaveBeenCalledWith({ rule_id: "r-1" });
   });
 
+  it("삭제 확인 중 설정이 바뀌면 같은 ID와 이름이어도 확인을 취소하고 진행 갱신은 허용한다", async () => {
+    const source = rule({ spec: { ...rule().spec, text: "", writer: { goal: "원래 목표" } } });
+    const client = fakeClient({ rules: [source], history: [] });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.list.delete")));
+    const changed = { ...source, spec: { ...source.spec, writer: { goal: "새 목표" } } };
+    act(() => useAutomationStore.setState({ rules: [changed] }));
+    expect(buttonByText(el, t("automation.list.deleteConfirm"))).toBeUndefined();
+    await click(buttonByText(el, t("automation.list.delete")));
+    expect(client.automationDelete).not.toHaveBeenCalled();
+    act(() => useAutomationStore.setState({ rules: [{
+      ...changed, spec: structuredClone(changed.spec), updated_at_ms: 20,
+      targets: changed.targets.map(target => ({ ...target, fires: target.fires + 1 })),
+    }] }));
+    await click(buttonByText(el, t("automation.list.deleteConfirm")));
+    expect(client.automationDelete).toHaveBeenCalledTimes(1);
+    expect(client.automationDelete).toHaveBeenCalledWith({ rule_id: source.rule_id });
+  });
+
+  it("삭제 확인을 누르기 직전에 대상이 갱신되면 화면이 바뀌기 전에도 삭제하지 않는다", async () => {
+    const source = rule();
+    const client = fakeClient({ rules: [source], history: [] });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.list.delete")));
+    const confirm = buttonByText(el, t("automation.list.deleteConfirm"))!;
+    act(() => {
+      useAutomationStore.setState({ rules: [{ ...source, spec: { ...source.spec, target: { kind: "all" } } }] });
+      confirm.click();
+    });
+    await flush();
+    expect(client.automationDelete).not.toHaveBeenCalled();
+    expect(buttonByText(el, t("automation.list.delete"))).toBeDefined();
+  });
+
   describe("편집 중인 규칙 삭제", () => {
     async function editAndDelete(client: ReturnType<typeof fakeClient>) {
       const el = await render(client);

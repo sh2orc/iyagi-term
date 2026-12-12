@@ -964,6 +964,38 @@ describe("AutomationPage", () => {
     });
   });
 
+  it("지금 보내기: 화면을 다시 열어도 같은 연결의 같은 규칙만 잠그고 실패하면 재시도할 수 있다", async () => {
+    const ai = rule({
+      spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 0 }],
+    });
+    const client = fakeClient({ rules: [ai, { ...ai, rule_id: "r-2" }], history: [] });
+    let fail!: () => void;
+    client.automationUpdate.mockImplementationOnce(() => new Promise((_, reject) => {
+      fail = () => reject(new Error("offline"));
+    }));
+    let el = await render(client);
+    const send = (index = 0) =>
+      buttonByText(el.querySelectorAll<HTMLElement>(".automation-rule")[index], t("automation.list.fireNow"))!;
+    await click(send());
+    leave();
+    el = await render(fakeClient({ rules: [ai], history: [] }));
+    expect(send().disabled).toBe(false);
+    leave();
+    el = await render(client);
+    expect(send().disabled).toBe(true);
+    expect(send(1).disabled).toBe(false);
+    await click(send());
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+
+    await act(async () => fail());
+    await flush();
+    expect(send().disabled).toBe(false);
+    await click(send());
+    expect(client.automationUpdate).toHaveBeenCalledTimes(2);
+    expect(client.automationUpdate).toHaveBeenLastCalledWith({ rule_id: ai.rule_id, action: "fire_now" });
+  });
+
   it("지금 보내기: 실행 중인 규칙은 fire_now를 보내고, 보낼 터미널이 없거나 멈춘 규칙에서는 못 누른다", async () => {
     const client = fakeClient({
       rules: [

@@ -11,6 +11,7 @@
  */
 
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type InputHTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
+import { createStore, useStore, type StoreApi } from "zustand";
 import { shallow } from "zustand/shallow";
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
@@ -351,6 +352,16 @@ function readyAi(result: AutomationAiConfigResult): AiConnectionState {
   return { status: "ready", config: result.config ?? null, supportsContinuous: result.supports_continuous === true };
 }
 
+// 화면을 떠나도 이미 보낸 fire_now는 취소되지 않는다. 응답 대기 중인 규칙 ID만 같은 연결에서 공유한다.
+const pendingFires = new WeakMap<AutomationPageClient, StoreApi<readonly string[]>>();
+function firesFor(client: AutomationPageClient | null) {
+  const existing = client && pendingFires.get(client);
+  if (existing) return existing;
+  const store = createStore<readonly string[]>(() => []);
+  if (client) pendingFires.set(client, store);
+  return store;
+}
+
 /** 요청 실패가 어느 규칙·"한 번" 항목의 것인지 — 오류는 그 항목 바로 옆에 보인다. */
 const ruleErrorKey = (ruleId: string) => `rule:${ruleId}`;
 const PAUSE_ALL_KEY = "pause-all";
@@ -431,6 +442,8 @@ export function AutomationPage({ client, handoffController }: {
     }
   }, []);
   const [now, setNow] = useState(() => Date.now());
+  const fires = useMemo(() => firesFor(client), [client]);
+  const firingIds = useStore(fires);
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const pendingRequests = useRef<Set<string>>(new Set());
   const startRequest = useCallback((key: string): boolean => {
@@ -852,13 +865,24 @@ export function AutomationPage({ client, handoffController }: {
       flashToast(t("automation.list.pausedAll", { n: ids.length }));
     });
 
-  const runRuleAction = (ruleId: string, action: AutomationAction) =>
+  const dispatchRuleAction = useCallback((ruleId: string, action: AutomationAction) =>
     run(ruleErrorKey(ruleId), async (c) => {
       // 직접 다시 보낸 것이 같은 이유로 실패해도 그 이유를 알린다(토스트가 그렇게 약속한다).
       if (action === "fire_now") forgetFailureNotices(ruleId);
       await c.automationUpdate({ rule_id: ruleId, action });
       if (action === "fire_now") flashToast(t("automation.toast.fireNow"));
-    }, ruleRequestErrorText);
+    }, ruleRequestErrorText), [run, t]);
+
+  const runRuleAction = useCallback(async (ruleId: string, action: AutomationAction) => {
+    if (action !== "fire_now") return dispatchRuleAction(ruleId, action);
+    if (fires.getState().includes(ruleId)) return;
+    fires.setState(ids => [...ids, ruleId], true);
+    try {
+      await dispatchRuleAction(ruleId, action);
+    } finally {
+      fires.setState(ids => ids.filter(id => id !== ruleId), true);
+    }
+  }, [dispatchRuleAction, fires]);
 
   const regenerateDraft = useCallback((ruleId: string, sessionId: string) => {
     void run(ruleErrorKey(ruleId), async (c) => {
@@ -1713,7 +1737,7 @@ export function AutomationPage({ client, handoffController }: {
                         && (rule.spec.target.kind === "all"
                           || rule.spec.target.session_ids.some((id) => live.some((l) => l.sessionId === id)))))
                   }
-                  canFireNow={rule.targets.some(canFireTargetNow)}
+                  canFireNow={!firingIds.includes(rule.rule_id) && rule.targets.some(canFireTargetNow)}
                   busy={busy || pendingKeys.has(PAUSE_ALL_KEY) || pendingKeys.has(ruleErrorKey(rule.rule_id))}
                   error={actionError?.key === ruleErrorKey(rule.rule_id) ? actionError.message : null}
                   labelFor={labelFor}

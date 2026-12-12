@@ -99,3 +99,22 @@ pub struct SummaryRunNowParams {
 pub struct SummaryUpdatedPayload {
     pub record: SummaryRecord,
 }
+
+/// `summary.draft_send`: a person's reviewed draft, written only if the
+/// terminal produced no output after `expected_output_seq` by the time of the
+/// write itself (and the view still owns input). Every error except
+/// `INPUT_OUTCOME_UNKNOWN` means nothing was written. Answered with
+/// `InputResult`; a repeated `input_id` replays the first outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SummaryDraftSendParams {
+    pub session_id: SessionId,
+    /// Epoch of the sending writer view (as for `session.input`).
+    pub epoch: String,
+    pub input_id: String,
+    /// At most 4 KiB once decoded.
+    pub data_b64: String,
+    /// Newest journal seq the person saw on screen; any output record with a
+    /// higher seq refuses the draft (`details.reason_code` `OUTPUT_CHANGED`).
+    pub expected_output_seq: U64String,
+}

@@ -40,13 +40,18 @@ impl StoredSummary {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct CallBudget {
     calls: VecDeque<u64>,
 }
 
 impl CallBudget {
     fn allow(&mut self, now_ms: u64, maximum: u32) -> bool {
+        // After the clock moves back, a call stamped "later" still counts, but
+        // only for an hour from now; otherwise the stored budget blocks until then.
+        for at in self.calls.iter_mut() {
+            *at = (*at).min(now_ms);
+        }
         while self
             .calls
             .front()
@@ -62,11 +67,18 @@ impl CallBudget {
     }
 }
 
+struct StaleCursor {
+    source_seq: u64,
+    checked_seq: u64,
+    stale: bool,
+}
+
 pub struct SummaryService {
     root: PathBuf,
     config: Mutex<SummaryConfig>,
     records: Mutex<HashMap<SessionId, StoredSummary>>,
-    budget: Mutex<CallBudget>,
+    stale_cursors: Mutex<HashMap<SessionId, StaleCursor>>,
+    budget: Mutex<Option<CallBudget>>,
     in_flight: Mutex<HashSet<SessionId>>,
     caller: Arc<Caller>,
 }
@@ -98,11 +110,18 @@ impl SummaryService {
                 }
             }
         }
+        let budget_path = root.join("summary-budget.json");
+        let budget = match std::fs::metadata(&budget_path) {
+            Ok(_) => read_json(&budget_path, 64 * 1024),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(CallBudget::default()),
+            Err(_) => None,
+        };
         Self {
             root,
             config: Mutex::new(config),
             records: Mutex::new(records),
-            budget: Mutex::new(CallBudget::default()),
+            stale_cursors: Mutex::new(HashMap::new()),
+            budget: Mutex::new(budget),
             in_flight: Mutex::new(HashSet::new()),
             caller: Arc::new(caller),
         }
@@ -110,6 +129,15 @@ impl SummaryService {
 
     fn config_path(&self) -> PathBuf {
         self.root.join("summary.json")
+    }
+
+    /// Reserve durably before the HTTP request; unavailable or corrupt state fails closed.
+    fn reserve_call(&self, now_ms: u64, maximum: u32) -> Result<bool, RpcError> {
+        let mut slot = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        let budget = slot.as_mut().ok_or_else(|| invalid("summary call budget is unavailable"))?;
+        if !budget.allow(now_ms, maximum) { return Ok(false); }
+        save_json(&self.root.join("summary-budget.json"), budget)?;
+        Ok(true)
     }
 
     fn record_path(&self, session_id: &SessionId) -> PathBuf {
@@ -157,28 +185,103 @@ impl SummaryService {
         Ok(stored.record.clone())
     }
 
+    /// Delete the summaries of the sessions `keep` refuses.
+    pub fn retain_sessions(&self, keep: impl Fn(&SessionId) -> bool) {
+        let mut records = self.records.lock().unwrap_or_else(|p| p.into_inner());
+        records.retain(|id, _| {
+            keep(id)
+                || match std::fs::remove_file(self.record_path(id)) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        // Kept in the list, so the next sweep tries again.
+                        tracing::warn!(session = %id, %error, "summary delete failed");
+                        true
+                    }
+                    _ => false,
+                }
+        });
+        self.stale_cursors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|id, _| records.contains_key(id));
+    }
+
     pub fn list(
         &self,
         state: &DaemonState,
         session_ids: Option<Vec<SessionId>>,
     ) -> Vec<SummaryRecord> {
-        let mut records = self.records.lock().unwrap_or_else(|p| p.into_inner());
+        let records = self.records.lock().unwrap_or_else(|p| p.into_inner());
         let ids = session_ids.unwrap_or_else(|| records.keys().cloned().collect());
         let mut result = Vec::new();
         for id in ids {
-            let stored = records
-                .entry(id.clone())
-                .or_insert_with(|| StoredSummary::new(id.clone()));
-            let mut record = stored.record.clone();
+            let mut record = match records.get(&id) {
+                Some(stored) => stored.record.clone(),
+                None => StoredSummary::new(id.clone()).record,
+            };
             if record.updated_at_ms > 0 {
                 record.stale = state.session(&id).is_some_and(|session| {
-                    session.last_seq.load(Ordering::Acquire) > record.source_seq.get()
+                    self.has_new_output(&session, record.source_seq.get())
                 });
             }
             result.push(record);
         }
         result.sort_by(|a, b| a.session_id.as_str().cmp(b.session_id.as_str()));
         result
+    }
+
+    // Resize records share the journal sequence with output, but do not make
+    // a suggestion stale. Incremental checks avoid rescanning old records.
+    fn has_new_output(&self, session: &crate::sessions::SessionEntry, source_seq: u64) -> bool {
+        let through = session.last_seq.load(Ordering::Acquire);
+        if through <= source_seq {
+            return false;
+        }
+        let mut cursors = self.stale_cursors.lock().unwrap_or_else(|p| p.into_inner());
+        let cursor = cursors.entry(session.session_id.clone()).or_insert(StaleCursor {
+            source_seq,
+            checked_seq: source_seq,
+            stale: false,
+        });
+        if cursor.source_seq != source_seq {
+            *cursor = StaleCursor { source_seq, checked_seq: source_seq, stale: false };
+        }
+        if cursor.stale {
+            return true;
+        }
+        if through <= cursor.checked_seq {
+            return false;
+        }
+        let writer = session.journal_inner.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(writer) = writer {
+            writer.lock().unwrap_or_else(|p| p.into_inner()).flush_now();
+        }
+        let head = session.journal_segments.snapshot();
+        let mut next = cursor.checked_seq.saturating_add(1);
+        while next <= through {
+            let records = match crate::sessions::read_journal_range(
+                &session.journal_path, &head, next, through, &session.journal_offsets,
+            ) {
+                Ok(records) if !records.is_empty() => records,
+                // Missing, trimmed or unreadable records cannot prove freshness;
+                // retry on the next check instead of caching a transient error.
+                _ => return true,
+            };
+            for record in records {
+                if record.seq != next {
+                    return true;
+                }
+                cursor.checked_seq = record.seq;
+                if record.output_bytes().is_some_and(|bytes| !bytes.is_empty()) {
+                    cursor.stale = true;
+                    return true;
+                }
+                if record.seq == through {
+                    return false;
+                }
+                next = next.saturating_add(1);
+            }
+        }
+        false
     }
 
     pub fn run_now(
@@ -276,25 +379,26 @@ impl SummaryService {
             return Ok(previous);
         }
         let now = wall_now_ms();
-        if !self
-            .budget
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .allow(now, self.config().max_calls_per_hour)
-        {
+        let reserved = match self.reserve_call(now, self.config().max_calls_per_hour) {
+            Ok(reserved) => reserved,
+            // Shown on the record too: a scheduled round has no caller to report to.
+            Err(error) => return self.commit_error(state, session_id, error.message),
+        };
+        if !reserved {
             return self.commit_error(
                 state,
                 session_id,
                 "hourly summary call limit reached".into(),
             );
         }
+        let user_content = mask_summary_fields(json!({
+            "new_terminal_output": terminal,
+            "agent_sessions": agent,
+            "previous_summary": previous.summary,
+        }));
         let messages = json!([
             {"role": "system", "content": SUMMARY_PROMPT},
-            {"role": "user", "content": serde_json::to_string_pretty(&json!({
-                "new_terminal_output": terminal,
-                "agent_sessions": agent,
-                "previous_summary": previous.summary,
-            })).unwrap_or_default()}
+            {"role": "user", "content": serde_json::to_string_pretty(&user_content).unwrap_or_default()}
         ]);
         let answer = match (self.caller)(state, &messages) {
             Ok(answer) => answer,
@@ -319,7 +423,7 @@ impl SummaryService {
         record.source_seq =
             U64String::parse(&source_seq).map_err(|_| invalid("invalid source sequence"))?;
         record.updated_at_ms = wall_now_ms();
-        record.stale = session.last_seq.load(Ordering::Acquire) > record.source_seq.get();
+        record.stale = self.has_new_output(&session, record.source_seq.get());
 
         let mut records = self.records.lock().unwrap_or_else(|p| p.into_inner());
         let stored = records
@@ -369,6 +473,19 @@ impl SummaryService {
             .map(|stored| stored.record.session_id.clone())
             .collect()
     }
+
+    /// One scheduled round: only the terminals turned on, and nothing while
+    /// summaries are off. `stopped` is checked between terminals.
+    pub fn run_round(&self, state: &DaemonState, stopped: impl Fn() -> bool) {
+        for session_id in self.enabled_sessions() {
+            if stopped() {
+                return;
+            }
+            if let Err(error) = self.run(state, session_id.clone(), false) {
+                tracing::debug!(session = %session_id, %error, "summary round skipped");
+            }
+        }
+    }
 }
 
 pub fn run(state: Arc<DaemonState>) {
@@ -382,14 +499,7 @@ pub fn run(state: Arc<DaemonState>) {
         if config.enabled
             && last_run.elapsed() >= Duration::from_secs(config.interval_min as u64 * 60)
         {
-            for session_id in state.summary.enabled_sessions() {
-                if *shutdown.borrow() {
-                    return;
-                }
-                if let Err(error) = state.summary.run(&state, session_id.clone(), false) {
-                    tracing::debug!(session = %session_id, %error, "summary round skipped");
-                }
-            }
+            state.summary.run_round(&state, || *shutdown.borrow());
             last_run = Instant::now();
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -520,6 +630,16 @@ fn wall_now_ms() -> u64 {
 
 const SUMMARY_PROMPT: &str = "Summarize the terminal in at most three lines. Reply only with JSON: {status: working|waiting_input|done|error|idle, summary: string, needs_attention: boolean, suggested_input?: string}. Never execute or ask to execute secrets. suggested_input is only a draft for a human, never an automatic instruction.";
 
+/// Scrub every string before serialization, including session metadata and older summaries.
+fn mask_summary_fields(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(mask_secrets(&text)),
+        Value::Array(values) => Value::Array(values.into_iter().map(mask_summary_fields).collect()),
+        Value::Object(values) => Value::Object(values.into_iter().map(|(key, value)| (key, mask_summary_fields(value))).collect()),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,6 +681,32 @@ mod tests {
     }
 
     #[test]
+    fn call_budget_keeps_its_limit_but_recovers_after_the_clock_moves_back() {
+        let mut budget = CallBudget::default();
+        let day = 86_400_000;
+        assert!(budget.allow(10 * day, 2));
+        assert!(budget.allow(10 * day + 1_000, 2));
+        // The clock moved back a day: both calls still count...
+        assert!(!budget.allow(9 * day, 2));
+        // ...for an hour from now, not until the clock reaches day 10 again.
+        assert!(budget.allow(9 * day + 3_600_000, 2));
+    }
+
+    #[test]
+    fn call_budget_survives_restart_and_corruption_fails_closed() {
+        let (_dir, paths) = paths();
+        let service = SummaryService::open(&paths);
+        assert!(service.reserve_call(1_000, 1).unwrap());
+        drop(service);
+        let restarted = SummaryService::open(&paths);
+        assert!(!restarted.reserve_call(2_000, 1).unwrap());
+        assert!(restarted.reserve_call(3_601_000, 1).unwrap());
+        drop(restarted);
+        std::fs::write(paths.root().join("summary-budget.json"), "invalid").unwrap();
+        assert!(SummaryService::open(&paths).reserve_call(4_000_000, 1).is_err());
+    }
+
+    #[test]
     fn parses_bounded_json_and_masks_secrets_in_summary_and_draft() {
         let record = parse_answer("```json\n{\"status\":\"waiting_input\",\"summary\":\"one\\ntwo\\nthree\\nfour\",\"needs_attention\":true,\"suggested_input\":\"API_KEY=sk-12345678901234567890\"}\n```").unwrap();
         assert_eq!(record.status, SummaryStatus::WaitingInput);
@@ -586,5 +732,18 @@ mod tests {
         });
         let content = answer_content(&answer).unwrap();
         assert_eq!(parse_answer(&content).unwrap().summary, "quiet");
+    }
+
+    #[test]
+    fn masks_all_summary_request_fields_before_serialization() {
+        let secret = "sk-12345678901234567890";
+        let request = mask_summary_fields(json!({
+            "new_terminal_output": format!("API_KEY={secret}"),
+            "agent_sessions": [{"title": format!("token={secret}"), "cwd": format!("/work/{secret}"), "end_reason": format!("Bearer {secret}")}],
+            "previous_summary": format!("password={secret}"),
+        }));
+        let serialized = serde_json::to_string(&request).unwrap();
+        assert!(!serialized.contains(secret));
+        assert!(serialized.contains("[redacted]"));
     }
 }

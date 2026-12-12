@@ -359,6 +359,8 @@ pub mod methods {
     pub const SUMMARY_LIST: &str = "summary.list";
     pub const SUMMARY_SET: &str = "summary.set";
     pub const SUMMARY_RUN_NOW: &str = "summary.run_now";
+    /// Guarded draft submission: written only if no output came after the review.
+    pub const SUMMARY_DRAFT_SEND: &str = "summary.draft_send";
     pub const SUMMARY_CONFIG_GET: &str = "summary.config_get";
     pub const SUMMARY_CONFIG_SET: &str = "summary.config_set";
     pub const GATEWAY_STATUS: &str = "gateway.status";

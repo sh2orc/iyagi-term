@@ -336,6 +336,28 @@ pub async fn route(
         methods::SUMMARY_CONFIG_GET => encode(&state.summary.config()).map(Some),
         methods::SUMMARY_CONFIG_SET => summary_config_set(&state, &request.params).map(Some),
         methods::SUMMARY_LIST => summary_list(&state, &request.params).map(Some),
+        // A person's reviewed draft: validated in wire order like
+        // `session.input`, then written only if the PTY writer — with output
+        // intake fenced — still sees no output past the reviewed seq.
+        methods::SUMMARY_DRAFT_SEND => match draft_send_begin(&state, conn, &request.params) {
+            Ok((pending, expected_output_seq)) => {
+                let state = Arc::clone(&state);
+                let id = request.id.clone();
+                return Outcome::Deferred(Box::pin(async move {
+                    let result = run_blocking(move || {
+                        draft_send_finish(&state, pending, expected_output_seq).map(Some)
+                    })
+                    .await
+                    .map(Option::unwrap_or_default);
+                    let response = match result {
+                        Ok(value) => RpcResponse::ok(id, value),
+                        Err(error) => RpcResponse::err(id, error),
+                    };
+                    serde_json::to_value(response).unwrap_or_default()
+                }));
+            }
+            Err(error) => Err(error),
+        },
         methods::SUMMARY_SET => summary_set(&state, &request.params).map(Some),
         methods::SUMMARY_RUN_NOW => {
             let state = Arc::clone(&state);
@@ -2030,6 +2052,7 @@ fn find_view(
 struct PendingInput {
     session: Arc<SessionEntry>,
     view_id: ViewId,
+    epoch: String,
     workload_id: WorkloadId,
     input_id: String,
     data: Vec<u8>,
@@ -2046,6 +2069,15 @@ fn session_input_begin(
 ) -> Result<PendingInput, RpcError> {
     let params: InputParams = serde_json::from_value(params.clone())
         .map_err(|e| RpcError::new(ErrorCode::InvalidArgument, e.to_string()))?;
+    begin_input(state, conn, params)
+}
+
+/// The validation half shared by `session.input` and `summary.draft_send`.
+fn begin_input(
+    state: &Arc<DaemonState>,
+    conn: &ConnectionId,
+    params: InputParams,
+) -> Result<PendingInput, RpcError> {
     let session = state
         .session(&params.session_id)
         .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "session not found"))?;
@@ -2132,10 +2164,173 @@ fn session_input_begin(
         workload_id: session.workload_id.clone(),
         session,
         view_id,
+        epoch: params.epoch,
         input_id: params.input_id,
         data,
         actor,
     })
+}
+
+/// `summary.draft_send`'s validation half: everything `session.input` checks,
+/// plus a reviewed seq that the journal has actually reached.
+fn draft_send_begin(
+    state: &Arc<DaemonState>,
+    conn: &ConnectionId,
+    params: &serde_json::Value,
+) -> Result<(PendingInput, u64), RpcError> {
+    let params: term_contracts::summary::SummaryDraftSendParams =
+        serde_json::from_value(params.clone())
+            .map_err(|e| RpcError::new(ErrorCode::InvalidArgument, e.to_string()))?;
+    let expected = params.expected_output_seq.get();
+    let pending = begin_input(
+        state,
+        conn,
+        InputParams {
+            session_id: params.session_id,
+            epoch: params.epoch,
+            input_id: params.input_id,
+            data_b64: params.data_b64,
+        },
+    )?;
+    // A seq the journal never reached cannot be what the person saw — a
+    // client bug that would otherwise turn the guard off.
+    if expected > pending.session.last_seq.load(Ordering::Acquire) {
+        clear_in_flight(&pending.session, &pending.view_id);
+        return Err(RpcError::new(
+            ErrorCode::InvalidArgument,
+            "expected_output_seq is ahead of the session journal",
+        ));
+    }
+    Ok((pending, expected))
+}
+
+/// `details.reason_code` of a `summary.draft_send` refused because the
+/// terminal produced output after the reviewed seq (code `INVALID_STATE`).
+pub const REASON_OUTPUT_CHANGED: &str = "OUTPUT_CHANGED";
+
+/// How long a reviewed draft may wait for the program to accept its first
+/// byte; past it the draft is refused, never left queued (the same budget as
+/// `session.input`'s honest-Queued cutoff).
+const DRAFT_SEND_WINDOW: Duration = Duration::from_millis(750);
+
+/// `summary.draft_send`'s write half (blocking worker). Every answer is
+/// definite except `INPUT_OUTCOME_UNKNOWN`: errors mean nothing was written.
+fn draft_send_finish(
+    state: &Arc<DaemonState>,
+    pending: PendingInput,
+    expected_output_seq: u64,
+) -> Result<serde_json::Value, RpcError> {
+    let PendingInput {
+        session,
+        view_id,
+        epoch,
+        workload_id,
+        input_id,
+        data,
+        actor,
+    } = pending;
+    let owner_session = Arc::clone(&session);
+    let owner_view = view_id.clone();
+    // Evaluated by the PTY writer at the write itself.
+    let still_owner = move || view_owns_input(&owner_session, &owner_view, &epoch);
+    let reply = actor.write_input_guarded_await(
+        &input_id,
+        &data,
+        expected_output_seq,
+        still_owner,
+        DRAFT_SEND_WINDOW,
+    );
+    clear_in_flight(&session, &view_id);
+    let outcome = match reply {
+        Ok(InputReply::Written { bytes }) => Ok(bytes),
+        Ok(InputReply::Replayed { outcome }) => match outcome {
+            term_pty::input::InputOutcome::Accepted(bytes) => Ok(bytes),
+            term_pty::input::InputOutcome::Refused(refusal) => Err(ActorError::Refused(refusal)),
+            // A request with this id is still running, or its write broke
+            // part-way: either way this answer cannot say what happened.
+            term_pty::input::InputOutcome::InFlight | term_pty::input::InputOutcome::Unknown => {
+                Err(ActorError::InputOutcomeUnknown)
+            }
+        },
+        Ok(InputReply::Queued { .. }) => Err(ActorError::InputOutcomeUnknown),
+        Err(error) => Err(error),
+    };
+    let bytes = match outcome {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(draft_send_error(&session, &actor, error)),
+    };
+    crate::model_watch::note_input(state.now_ms(), &workload_id);
+    crate::automation::note_client_input(state, &session, &data);
+    serde_json::to_value(InputResult {
+        input_id,
+        accepted_bytes: bytes,
+        queued: Some(false),
+    })
+    .map_err(|e| RpcError::new(ErrorCode::DaemonUnavailable, e.to_string()))
+}
+
+/// Still the same attach of the same view, and still the writer:
+/// take_control, detach and re-attach (new epoch) all make this false.
+fn view_owns_input(session: &SessionEntry, view_id: &ViewId, epoch: &str) -> bool {
+    let views = session.views.lock().unwrap_or_else(|p| p.into_inner());
+    let owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
+    owner.as_ref() == Some(view_id) && views.get(view_id).is_some_and(|view| view.epoch == epoch)
+}
+
+fn draft_send_error(
+    session: &SessionEntry,
+    actor: &term_pty::actor::SessionActorHandle,
+    error: ActorError,
+) -> RpcError {
+    use term_pty::input::GuardRefusal;
+    match error {
+        ActorError::Refused(GuardRefusal::OutputChanged) => RpcError::new(
+            ErrorCode::InvalidState,
+            "the terminal printed new output after the draft was reviewed; nothing was sent",
+        )
+        .with_details(json!({
+            "reason_code": REASON_OUTPUT_CHANGED,
+            "last_seq": session.last_seq.load(Ordering::Acquire).to_string(),
+        })),
+        ActorError::Refused(GuardRefusal::NotAllowed) => RpcError::new(
+            ErrorCode::NotInputOwner,
+            "this view no longer owns input; nothing was sent",
+        ),
+        ActorError::Refused(GuardRefusal::Expired) => RpcError::new(
+            ErrorCode::Busy,
+            "the program did not accept input in time; nothing was sent",
+        )
+        .with_details(json!({
+            "reason_code": REASON_INPUT_STALLED,
+            "blocked_ms": actor.input_blocked_for().map_or(0, |b| b.as_millis() as u64),
+        })),
+        ActorError::Refused(GuardRefusal::Unavailable) => RpcError::new(
+            ErrorCode::CapabilityUnavailable,
+            "this terminal cannot check output and write atomically; nothing was sent",
+        ),
+        ActorError::InputStalled { blocked_ms } => RpcError::new(
+            ErrorCode::Busy,
+            "the program in this terminal is not reading input; nothing was sent",
+        )
+        .with_details(json!({
+            "reason_code": REASON_INPUT_STALLED,
+            "retry_after_ms": 1_000,
+            "blocked_ms": blocked_ms,
+        })),
+        ActorError::Input(term_pty::input::InputQueueError::ChunkTooLarge { .. }) => {
+            RpcError::new(ErrorCode::InvalidArgument, "input chunk exceeds 4 KiB")
+        }
+        ActorError::Input(term_pty::input::InputQueueError::QueueFull { .. }) => RpcError::new(
+            ErrorCode::Busy,
+            "input queue is full; nothing was sent",
+        )
+        .with_details(json!({ "reason_code": REASON_INPUT_QUEUE_FULL })),
+        ActorError::InputOutcomeUnknown => RpcError::new(
+            ErrorCode::InputOutcomeUnknown,
+            "draft write outcome unknown; check the terminal and do not resend automatically",
+        ),
+        other => RpcError::new(ErrorCode::InvalidState, other.to_string()),
+    }
 }
 
 /// `session.input`의 쓰기 절반 — blocking worker 전용. 입력은 이미 검증을
@@ -2147,6 +2342,7 @@ fn session_input_finish(
     let PendingInput {
         session,
         view_id,
+        epoch: _,
         workload_id,
         input_id,
         data,
@@ -3252,6 +3448,30 @@ mod tests {
         let flow = session.flow.lock().unwrap();
         assert_eq!(flow.view_epoch(&reattached).as_deref(), Some("new"));
         assert_eq!(flow.view_epoch(&abandoned), None);
+    }
+
+    #[test]
+    fn reviewed_draft_owner_check_follows_take_control_detach_and_reattach() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _journal, _) =
+            crate::sessions::journal_release_tests::session_entry(dir.path(), &SessionId::generate());
+        let (view, other) = (ViewId::generate(), ViewId::generate());
+        let attach = |id: &ViewId, epoch: &str| {
+            session.views.lock().unwrap().insert(id.clone(), ViewEntry {
+                view_id: id.clone(), access: AttachAccess::Writer, client_label: None,
+                conn: ConnectionId::generate(), epoch: epoch.into(), next_seq: 1, input_in_flight: false,
+            });
+            *session.owner_view.lock().unwrap() = Some(id.clone());
+        };
+        attach(&view, "e1");
+        assert!(view_owns_input(&session, &view, "e1"));
+        attach(&other, "e2");
+        assert!(!view_owns_input(&session, &view, "e1"), "another writer took control");
+        attach(&view, "e3");
+        assert!(!view_owns_input(&session, &view, "e1"), "re-attached under a new epoch");
+        assert!(view_owns_input(&session, &view, "e3"));
+        session.views.lock().unwrap().remove(&view);
+        assert!(!view_owns_input(&session, &view, "e3"), "detached");
     }
 
     #[test]

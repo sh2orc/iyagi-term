@@ -604,6 +604,48 @@ describe("startAutomationSync", () => {
     }
   });
 
+  it("같은 탭을 복원해도 지운 완료를 실시간 방송과 재연결 기록으로 다시 알리지 않는다", async () => {
+    let saved = "";
+    vi.stubGlobal("sessionStorage", {
+      getItem: () => saved || null,
+      setItem: (_key: string, value: string) => { saved = value; },
+    });
+    const event = {
+      change: "ended" as const, rule_id: "r-1", at_ms: 41, event_id: "completed-1",
+      name: "private title", text: "private result",
+    };
+    const first = harness();
+    let stop = startAutomationSync(first.client);
+    try {
+      await settle();
+      first.emit(event);
+      expect(useNotificationStore.getState().items).toHaveLength(1);
+      expect(saved).not.toContain("private");
+      useNotificationStore.getState().clear();
+      useWorkbenchStore.setState({ toast: null });
+      stop();
+
+      const restored = harness();
+      stop = startAutomationSync(restored.client);
+      await settle();
+      publishTransportStatus({ connected: false, generation: 1 });
+      restored.automationList.mockResolvedValue({ rules: [], history: [event] });
+      publishTransportStatus({ connected: true, generation: 2 });
+      await settle();
+      expect(useAutomationStore.getState().history).toHaveLength(1);
+      restored.emit({ ...event, name: "다시 읽은 이름", at_ms: 42 });
+      expect(useWorkbenchStore.getState().toast).toBeNull();
+      expect(useNotificationStore.getState().items).toHaveLength(0);
+
+      const next = { ...event, at_ms: 43, event_id: "completed-2" };
+      restored.emit(next);
+      expect(useNotificationStore.getState().items).toHaveLength(1);
+    } finally {
+      stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("실시간과 조회 복구가 같은 OS 알림을 공유하되 새 결과와 탭별 알림 센터는 유지한다", async () => {
     const doc = { hidden: true, addEventListener() {}, removeEventListener() {} };
     vi.stubGlobal("document", doc);

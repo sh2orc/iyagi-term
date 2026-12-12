@@ -666,6 +666,26 @@ fn an_ai_writer_rule_sends_what_the_api_answers_until_it_says_done() {
     let ended = wait_change(&mut control, "ended", &["fired"]);
     assert_eq!(ended["reason_code"], "completed", "{ended}");
 
+    // 재연결한 제어 클라이언트가 같은 결과를 여러 번 읽어도 방송과 동일한 이벤트만
+    // 남아야 한다. 조회로 실행·입력이나 AI 호출이 다시 시작되지 않는다.
+    // PTY와 echo 프로그램이 같은 글을 돌려줄 수 있으므로 재접속 직전과 비교한다.
+    let before_replay = records(&mut control, &session, "ai-step-one");
+    assert!(before_replay > 0);
+    for _ in 0..2 {
+        let (mut peer, _) = Client::control(&daemon.endpoint, &daemon.token);
+        let replay = peer.request("automation.list", json!({})).unwrap();
+        let history = replay["history"].as_array().unwrap();
+        for original in [&draft, &ended] {
+            let matching: Vec<_> = history
+                .iter()
+                .filter(|event| event["change"] == original["change"])
+                .collect();
+            assert_eq!(matching, vec![original]);
+        }
+        assert_eq!(replay["rules"][0]["targets"][0]["fires"], 1);
+        assert_eq!(records(&mut peer, &session, "ai-step-one"), before_replay);
+    }
+
     let requests = ai.requests.lock().unwrap().clone();
     let calls: Vec<&(String, Value)> = requests
         .iter()

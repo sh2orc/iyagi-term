@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { WebSocketServer } from "ws";
 import type { AutomationRuleUpdate, DaemonClient, RpcClientError } from "../../src/features/daemon/client";
 import { prepare } from "../mission-ui/helpers";
 
@@ -85,7 +86,7 @@ for (const scenario of ["owner", "ownerPause"] as const) {
     crossSave({ page, context }, scenario));
 }
 
-test("두 탭에 같은 AI 결과가 방송돼도 입력·제출·데스크톱 완료 알림은 한 번뿐이다", ({ page, context }) =>
+test("두 탭에 같은 AI 결과가 방송되고 WebSocket 재연결로 반복 수신돼도 입력·제출·데스크톱 완료 알림은 한 번뿐이다", ({ page, context }) =>
   crossSave({ page, context }, "broadcast"));
 
 // 탭마다 별도 제어 연결로 같은 실행의 실제 데몬 방송을 받는다. 인증 정보는 Node에만 둔다.
@@ -305,15 +306,18 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       const tabs = [page, runner];
       await runner.locator(".automation-rule").getByRole("button", { name: /^지금 보내기/ }).press("Enter");
       await expect.poll(() => calls).toBe(1);
+      const trackInput = (tab: PlaywrightTestArgs["page"]) => tab.evaluate(() => {
+        const client = window.__mockDaemon!.client;
+        const input = client.sessionInput.bind(client);
+        client.sessionInput = params => {
+          performance.mark("tab-input");
+          return input(params);
+        };
+      });
       // 두 창이 뒤에 있을 때의 OS 알림 요청만 계측한다. 탭 간 잠금·저장소는 실제 Chromium을 쓴다.
       for (const tab of tabs) {
+        await trackInput(tab);
         await tab.evaluate(() => {
-          const client = window.__mockDaemon!.client;
-          const input = client.sessionInput.bind(client);
-          client.sessionInput = params => {
-            performance.mark("tab-input");
-            return input(params);
-          };
           Object.defineProperty(document, "hidden", { value: true, configurable: true });
           Object.defineProperty(window, "Notification", { configurable: true, value: class {
             static permission = "granted";
@@ -326,11 +330,35 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       const batches = await Promise.all(subscribers.map(read => read()));
       expect(batches[0]).toEqual(batches[1]);
       expect(batches[0].filter(e => e.change === "fired")).toMatchObject([{ session_id, text: "review-ok-1" }]);
-      await Promise.all(tabs.map((tab, i) => tab.evaluate(events => {
-        const client = window.__mockDaemon!.client as unknown as { emit(event: unknown): void };
-        // 실시간 방송 뒤 동일 프레임까지 재전달한다.
-        for (const payload of [...events, ...events]) client.emit({ kind: "automation.changed", payload });
-      }, batches[i])));
+      // 데몬 제어 채널을 로컬 WebSocket으로 중계한다. 매 연결마다 같은 방송을 두 번 내린다.
+      const relay = new WebSocketServer({ server: ai, path: "/replay" });
+      relay.on("connection", socket => {
+        for (const payload of [...batches[0], ...batches[0]]) {
+          socket.send(JSON.stringify({ kind: "automation.changed", payload }));
+        }
+        socket.close();
+      });
+      const replay = (tab: PlaywrightTestArgs["page"]) => tab.evaluate(async url => {
+        const { publishTransportStatus } = await import("/src/features/daemon/transportFeed.ts");
+        const client = window.__mockDaemon!.client as unknown as { emit(event: unknown): void; flush(): void };
+        return new Promise<number>((resolve, reject) => {
+          const socket = new WebSocket(url);
+          let ended = 0;
+          socket.onopen = () => publishTransportStatus({ connected: true, generation: null });
+          socket.onmessage = message => {
+            const event = JSON.parse(message.data);
+            if (event.payload.change === "ended") ended++;
+            client.emit(event);
+            client.flush();
+          };
+          socket.onerror = () => reject(new Error("WebSocket replay failed"));
+          socket.onclose = () => {
+            publishTransportStatus({ connected: false, generation: null });
+            resolve(ended);
+          };
+        });
+      }, `ws://127.0.0.1:${address.port}/replay`);
+      expect(await Promise.all(tabs.map(replay))).toEqual([2, 2]);
       for (const tab of tabs) {
         await expect(tab.locator(".automation-status.status-ended")).toHaveText("끝남");
         await expect.poll(() => tab.evaluate(async () => {
@@ -356,6 +384,30 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       const counts = await Promise.all(tabs.map(tab => tab.evaluate(() =>
         performance.getEntriesByName("desktop-notice").length)));
       expect(counts.sort()).toEqual([0, 1]);
+      // 같은 탭에서 지운 알림이 재연결이나 문서 복원 뒤 미확인 완료로 되살아나면 안 된다.
+      await runner.evaluate(async () => {
+        const { useNotificationStore } = await import("/src/features/notifications/notificationStore.ts");
+        useNotificationStore.getState().clear();
+      });
+      const unread = () => runner.evaluate(async () => {
+        const { useNotificationStore } = await import("/src/features/notifications/notificationStore.ts");
+        return useNotificationStore.getState().items.filter(item => item.kind === "automation" && !item.acknowledged).length;
+      });
+      expect(await replay(runner)).toBe(2);
+      expect(await unread()).toBe(0);
+      await runner.reload();
+      await expect(runner.getByTestId("new-tab-button")).toBeVisible();
+      await connect(runner);
+      await trackInput(runner);
+      expect(await replay(runner)).toBe(2);
+      relay.close();
+      await expect(runner.locator(".automation-status.status-ended")).toHaveText("끝남");
+      expect(await matches("SENT[")).toBe(1);
+      expect(await matches("LINE[review-ok-1]")).toBe(1);
+      expect(calls).toBe(1);
+      expect(requests).toHaveLength(1);
+      expect(await runner.evaluate(() => performance.getEntriesByName("tab-input").length)).toBe(0);
+      expect(await unread()).toBe(0);
       return;
     }
     if (overlap) {

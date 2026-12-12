@@ -186,8 +186,32 @@ function draftText(payload: AutomationChangedPayload): string | null {
   return text === "" ? t("automation.draft.enterOnly") : t("automation.draft.enter", { text });
 }
 
+// 문서를 다시 열면 구독의 seenChanges도 사라진다. 이미 알린 완료만 이 탭에
+// 남긴다. 다른 탭의 첫 안내와 데몬 목록·실행 기록 갱신은 막지 않는다.
+const ANNOUNCED_COMPLETIONS = "iyagi.automation.announced-completions.v1";
+
+function claimCompletion(payload: AutomationChangedPayload & { event_id?: string | null }): boolean {
+  // 이벤트 ID가 없는 데몬은 실시간 방송과 기록에 공통인 알림 ID를 쓴다.
+  const id = payload.event_id || changeId(payload);
+  let recent: string[] = [];
+  try {
+    const saved: unknown = JSON.parse(sessionStorage.getItem(ANNOUNCED_COMPLETIONS) ?? "[]");
+    if (Array.isArray(saved)) recent = saved.filter(entry => typeof entry === "string");
+  } catch {
+    // 손상된 목록은 다음 완료부터 다시 만든다.
+  }
+  if (recent.includes(id)) return false;
+  try {
+    // 데몬 기록 상한만큼의 ID만 보관한다. 알림 문구와 AI 응답은 저장하지 않는다.
+    sessionStorage.setItem(ANNOUNCED_COMPLETIONS, JSON.stringify([...recent.slice(-999), id]));
+  } catch {
+    // 저장소가 막혀도 현재 구독의 메모리 중복 방지와 첫 안내는 유지한다.
+  }
+  return true;
+}
+
 /** 토스트·알림으로 흘릴 변화인가, 흘린다면 그 문구 키. */
-function noticeKey(payload: AutomationChangedPayload): string | null {
+function claimNoticeKey(payload: AutomationChangedPayload): string | null {
   switch (payload.change) {
     case "held":
       return holdNeedsAttention(payload.reason_code) ? "automation.toast.held" : null;
@@ -200,7 +224,8 @@ function noticeKey(payload: AutomationChangedPayload): string | null {
       return payload.reason_code === "no-progress" ? "automation.toast.stalled" : null;
     case "ended":
       // 진행 없음으로 끝난 규칙은 터미널마다 이미 알렸다.
-      return payload.reason_code === "no-progress" ? null : "automation.toast.ended";
+      if (payload.reason_code === "no-progress") return null;
+      return claimCompletion(payload) ? "automation.toast.ended" : null;
     default:
       return null;
   }
@@ -251,7 +276,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
   };
   const presentChange = (payload: AutomationChangedPayload): void => {
     if (stopped || !rememberChange(payload)) return;
-    const key = repeatsFailure(payload) ? null : noticeKey(payload);
+    const key = repeatsFailure(payload) ? null : claimNoticeKey(payload);
     if (key === null || waitAlreadyNoticed(payload)) return;
     const reasonText = automationReasonText(payload.reason_code, t) ?? "";
     const detail = payload.detail ?? (payload.reason_code === "cli-draft" ? draftText(payload) : null) ?? "";
@@ -321,7 +346,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
     const payload = event.payload;
     refresh();
     if (stopped || !rememberChange(payload)) return;
-    const key = repeatsFailure(payload) ? null : noticeKey(payload);
+    const key = repeatsFailure(payload) ? null : claimNoticeKey(payload);
     if (key === null) return;
     // AI가 멈춘 이유·부르지 못한 원인처럼 풀어 쓴 한 줄이 있으면 함께 보인다.
     const reasonText = automationReasonText(payload.reason_code, t) ?? "";

@@ -947,18 +947,12 @@ fn ending_a_session_while_ai_is_replying_discards_the_pending_draft() {
         )
         .expect("cancel the target workload");
     common::wait_workload_state(&mut control, &launch["workload_id"], &["CANCELLED"], SETTLE);
-    let waiting = control.request("automation.list", json!({})).unwrap();
-    assert_eq!(
-        waiting["rules"][0]["targets"][0]["in_flight"], true,
-        "the reply must still be pending after session termination: {waiting}"
-    );
     assert!(
         ai.requests.lock().unwrap().is_empty(),
         "the fake server must not have released its response yet"
     );
-    release.send(()).unwrap();
-
-    let deadline = Instant::now() + SETTLE;
+    // 응답을 보류한 채 데몬이 먼저 취소를 마치는지 확인한다.
+    let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let list = control.request("automation.list", json!({})).unwrap();
         let target = &list["rules"][0]["targets"][0];
@@ -979,6 +973,7 @@ fn ending_a_session_while_ai_is_replying_discards_the_pending_draft() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    release.send(()).unwrap();
     assert_eq!(
         records(&mut control, session, "obsolete-session-instruction"),
         0
@@ -1299,11 +1294,8 @@ fn pause_then_resume_discards_a_pending_ai_instruction_before_sending_again() {
         .expect("first AI call in progress");
     action(&mut control, "pause").unwrap();
     action(&mut control, "resume").unwrap();
-    let busy = action(&mut control, "fire_now").unwrap_err();
-    assert_eq!(busy["code"], "INVALID_STATE");
-    release.send(()).unwrap();
-
-    let deadline = Instant::now() + SETTLE;
+    // 이전 HTTP 응답이 도착하지 않아도 재개한 규칙의 입력 잠금은 풀려야 한다.
+    let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let list = control.request("automation.list", json!({})).unwrap();
         let target = &list["rules"][0]["targets"][0];
@@ -1314,6 +1306,7 @@ fn pause_then_resume_discards_a_pending_ai_instruction_before_sending_again() {
         assert!(Instant::now() < deadline, "cancelled call never drained");
         std::thread::sleep(Duration::from_millis(50));
     }
+    release.send(()).unwrap();
     action(&mut control, "fire_now").unwrap();
     // 취소한 지시는 알리지도 않는다 — 처음 오는 초안이 새 지시다.
     let draft = wait_fired(&mut control, &["failed", "ended", "paused"]);

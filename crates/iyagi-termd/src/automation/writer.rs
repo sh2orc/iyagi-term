@@ -5,8 +5,8 @@
 //! * 연결(주소·모델)은 데이터 디렉터리의 `automation-ai.json`(0600)에, 키는 OS 자격 증명
 //!   저장소 또는 사용할 수 없을 때 암호화된 로컬 대체 저장소에 둔다. 키는 RPC 응답·이벤트·로그에 싣지 않고, 오류 문구에 섞여 나오면
 //!   가린다.
-//! * 부르기는 쓰기 스레드가 한다(blocking — 엔진 틱을 막지 않는다). reqwest의 blocking
-//!   클라이언트는 비동기 실행기 밖의 스레드에서만 쓴다.
+//! * 쓰기 스레드에서 응답과 취소를 함께 기다린다. 취소하면 헤더·본문을 기다리는
+//!   HTTP 작업 자체를 버리고 엔진에 제어를 돌려준다.
 //! * 답은 지시 글이나 `DONE`(목표를 이뤘다)이다. 사람을 기다리는 답은 없다 — 규칙을
 //!   정했으면 사람이 자리를 비워도 일이 이어져야 한다. 사람이 끼어들 자리(물음·없는
 //!   비밀번호·위험한 다음 단계)는 AI가 대신 정해 지시한다. 모델이 그래도 `HOLD`로 답하면
@@ -1542,7 +1542,17 @@ pub(crate) fn post_chat(
     messages: &Value,
     timeout: Duration,
 ) -> Result<Value, Failure> {
-    let client = http_client()?;
+    send_chat(endpoint, messages, timeout, None)
+}
+
+fn send_chat(
+    endpoint: &Endpoint,
+    messages: &Value,
+    timeout: Duration,
+    keep_going: Option<&dyn Fn() -> bool>,
+) -> Result<Value, Failure> {
+    let http = http_client()?;
+    let client = &http.client;
     let url = format!("{}/chat/completions", endpoint.base_url);
     let mut request = client
         .post(&url)
@@ -1551,10 +1561,32 @@ pub(crate) fn post_chat(
     if let Some(key) = endpoint.key.as_ref().filter(|key| !key.is_empty()) {
         request = request.bearer_auth(key.as_str());
     }
-    let response = request
-        .send()
-        .map_err(|error| send_failure(&error, endpoint, timeout))?;
-    let body = read_body(response, endpoint, RESPONSE_MAX)?;
+    // send()는 헤더만 기다린다. 본문을 다 읽을 때까지 같은 취소 범위에 둔다.
+    // HTTP 미래를 별도 작업으로 spawn하지 않아 취소 뒤에도 남는 요청이 없다.
+    let body = http.runtime.block_on(async {
+        let receive = async {
+            let response = request
+                .send()
+                .await
+                .map_err(|error| send_failure(&error, endpoint, timeout))?;
+            read_body(response, endpoint, RESPONSE_MAX).await
+        };
+        let Some(wanted) = keep_going else {
+            return receive.await;
+        };
+        tokio::select! {
+            biased;
+            _ = async {
+                loop {
+                    tokio::time::sleep(CANCEL_CHECK).await;
+                    if !wanted() {
+                        break;
+                    }
+                }
+            } => Err(Failure::transient("the automation target changed")),
+            result = receive => result,
+        }
+    })?;
     serde_json::from_slice(&body)
         .map_err(|_| Failure::transient("the API answered with something other than JSON"))
 }
@@ -1569,7 +1601,7 @@ fn chat_with_retries(
 ) -> Result<Value, Failure> {
     let mut attempt = 0usize;
     loop {
-        let failure = match post_chat(endpoint, messages, timeout) {
+        let failure = match send_chat(endpoint, messages, timeout, Some(keep_going)) {
             Ok(answer) => return Ok(answer),
             Err(failure) => failure,
         };
@@ -1589,27 +1621,48 @@ fn chat_with_retries(
         if !keep_going() {
             return Err(failure);
         }
-        std::thread::sleep(wait);
-        if !keep_going() {
-            return Err(failure);
+        let until = Instant::now() + wait;
+        loop {
+            std::thread::sleep(
+                until
+                    .saturating_duration_since(Instant::now())
+                    .min(CANCEL_CHECK),
+            );
+            if !keep_going() {
+                return Err(failure);
+            }
+            if Instant::now() >= until {
+                break;
+            }
         }
         attempt += 1;
         tracing::debug!(attempt, kind = ?failure.kind, "automation AI call retried");
     }
 }
 
-/// 데몬에 하나 두는 HTTP 클라이언트. 부를 때마다 만들면 TLS 연결을 다시 맺고, blocking
-/// 클라이언트가 띄우는 내부 스레드도 그때마다 새로 뜬다. 한 번 만든 것은 버리지 않는다
-/// (blocking 클라이언트는 비동기 실행기 안에서 떨어뜨리면 안 된다 — 여기서는 떨어뜨릴 일이
-/// 없다). 처음 만드는 것도 쓰기 스레드(비동기 실행기 밖)에서다.
-static CLIENT: Mutex<Option<reqwest::blocking::Client>> = Mutex::new(None);
+const CANCEL_CHECK: Duration = Duration::from_millis(100);
 
-fn http_client() -> Result<reqwest::blocking::Client, Failure> {
+/// 기존 blocking 클라이언트의 내부 스레드 대신 한 실행기와 연결 풀을 공유한다.
+/// block_on은 쓰기 스레드에서만 호출하고 HTTP 연결은 요청이 끝나도 계속 구동한다.
+struct Http {
+    runtime: tokio::runtime::Runtime,
+    client: reqwest::Client,
+}
+
+static CLIENT: Mutex<Option<Arc<Http>>> = Mutex::new(None);
+
+fn http_client() -> Result<Arc<Http>, Failure> {
     let mut slot = CLIENT.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(client) = slot.as_ref() {
-        return Ok(client.clone());
+    if let Some(http) = slot.as_ref() {
+        return Ok(Arc::clone(http));
     }
-    let client = reqwest::blocking::Client::builder()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("automation-http")
+        .enable_all()
+        .build()
+        .map_err(|_| Failure::transient("could not prepare the HTTP runtime"))?;
+    let client = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         // 부를 때마다 제 상한을 준다(`RequestBuilder::timeout`) — 이것은 빠뜨렸을 때의 상한.
         .timeout(COMPOSE_TIMEOUT)
@@ -1620,14 +1673,15 @@ fn http_client() -> Result<reqwest::blocking::Client, Failure> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| Failure::transient("could not prepare the HTTP client"))?;
-    *slot = Some(client.clone());
-    Ok(client)
+    let http = Arc::new(Http { runtime, client });
+    *slot = Some(Arc::clone(&http));
+    Ok(http)
 }
 
 /// 응답을 읽는다: 3xx·상한 초과·오류 상태는 사람이 읽는 한 줄과 그 갈래로 알린다(키는
 /// 가린다).
-fn read_body(
-    response: reqwest::blocking::Response,
+async fn read_body(
+    mut response: reqwest::Response,
     endpoint: &Endpoint,
     max: u64,
 ) -> Result<Vec<u8>, Failure> {
@@ -1651,26 +1705,24 @@ fn read_body(
     }
     let wait = retry_after(response.headers());
     let mut body = Vec::new();
-    response
-        .take(max + 1)
-        .read_to_end(&mut body)
-        .map_err(|error| {
-            let failure = Failure::transient(scrub(format!(
-                "reading the answer failed: {}",
-                root_cause(&error)
-            )));
-            // 끊긴 연결은 다시 해 볼 만하다 — 시간 초과는 이미 오래 기다렸다.
-            if error.kind() == std::io::ErrorKind::TimedOut {
-                failure
-            } else {
-                failure.retryable()
-            }
-        })?;
-    if body.len() as u64 > max {
-        return Err(Failure::transient(format!(
-            "the API answer exceeds {} MiB",
-            max / (1024 * 1024)
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        let failure = Failure::transient(scrub(format!(
+            "reading the answer failed: {}",
+            root_cause(&error)
         )));
+        if error.is_timeout() {
+            failure
+        } else {
+            failure.retryable()
+        }
+    })? {
+        if body.len().saturating_add(chunk.len()) as u64 > max {
+            return Err(Failure::transient(format!(
+                "the API answer exceeds {} MiB",
+                max / (1024 * 1024)
+            )));
+        }
+        body.extend_from_slice(&chunk);
     }
     if !status.is_success() {
         let message = scrub(format!("HTTP {status}: {}", api_error(&body)));
@@ -1741,18 +1793,23 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 
 /// `GET {base}/models`에서 모델 id를 모은다.
 fn list_models(endpoint: &Endpoint) -> Result<Vec<String>, String> {
-    let client = http_client().map_err(|failure| failure.message)?;
-    let mut request = client
+    let http = http_client().map_err(|failure| failure.message)?;
+    let mut request = http
+        .client
         .get(format!("{}/models", endpoint.base_url))
         .timeout(MODELS_TIMEOUT);
     if let Some(key) = endpoint.key.as_ref().filter(|key| !key.is_empty()) {
         request = request.bearer_auth(key.as_str());
     }
-    let response = request
-        .send()
-        .map_err(|error| send_failure(&error, endpoint, MODELS_TIMEOUT).message)?;
-    let body =
-        read_body(response, endpoint, MODELS_RESPONSE_MAX).map_err(|failure| failure.message)?;
+    let body = http.runtime.block_on(async {
+        let response = request
+            .send()
+            .await
+            .map_err(|error| send_failure(&error, endpoint, MODELS_TIMEOUT).message)?;
+        read_body(response, endpoint, MODELS_RESPONSE_MAX)
+            .await
+            .map_err(|failure| failure.message)
+    })?;
     let value: Value = serde_json::from_slice(&body)
         .map_err(|_| "the API answered with something other than JSON".to_string())?;
     let models = model_ids(&value);
@@ -2493,6 +2550,51 @@ Tests:  12 passed
             Next::Instruction("Run the tests.".into())
         );
         assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cancel_drops_the_http_exchange_without_an_answer_or_retry() {
+        use std::io::ErrorKind;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for started_body in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let cancel = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut bytes = [0; 1024];
+                    assert!(socket.read(&mut bytes).unwrap() > 0);
+                    if started_body {
+                        socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{")
+                            .unwrap();
+                    }
+                    cancel.store(true, Ordering::Release);
+                    loop {
+                        match socket.read(&mut bytes) {
+                            Ok(0) => break,
+                            Ok(_) => continue,
+                            Err(e) if e.kind() == ErrorKind::ConnectionReset => break,
+                            Err(e) => panic!("cancel did not close the connection: {e}"),
+                        }
+                    }
+                });
+                let error =
+                    chat_with_retries(&endpoint_at(&base, None), &json!([]), TEST_TIMEOUT, &|| {
+                        !cancel.load(Ordering::Acquire)
+                    })
+                    .unwrap_err();
+                assert!(!error.retry);
+                assert!(error.message.contains("target changed"));
+            });
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
     }
 
     #[test]

@@ -1445,6 +1445,27 @@ describe("AutomationPage", () => {
     expect(send.disabled).toBe(false);
   });
 
+  it("멈춘 대상은 AI 작성 취소 중과 미전송 확정을 구분하고 재개하면 안내를 지운다", async () => {
+    const target = { session_id: "sess-a", phase: "watching" as const, fires: 0 };
+    const paused = rule({
+      status: "paused",
+      spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
+      targets: [{ ...target, reason_code: "ai-writing", in_flight: true }],
+    });
+    const el = await render(fakeClient({ rules: [paused], history: [] }));
+    const status = () => el.querySelector('.automation-target [role="status"]')?.textContent;
+    expect(status()).toContain(t("automation.target.cancelling"));
+    expect(el.textContent).not.toContain(t("automation.reason.ai-writing"));
+    const refresh = (next: AutomationRule) => act(() => useAutomationStore.setState({ rules: [next] }));
+    refresh({ ...paused, targets: [{ ...target, reason_code: "ai-cancelled" }] });
+    expect(status()).toContain(t("automation.target.cancelled"));
+    refresh({ ...paused, targets: [{ ...target, reason_code: "left-unsent" }] });
+    expect(el.textContent).not.toContain(t("automation.target.cancelled"));
+    expect(el.textContent).toContain(t("automation.reason.left-unsent"));
+    refresh({ ...paused, status: "active", targets: [target] });
+    expect(status()).toBeUndefined();
+  });
+
   it("검토 중 다시 저장되면 적용 선택을 닫고 새로 검토한 대상과 버전만 요청한다", async () => {
     const ai = {
       ...rule({ targets: [{ session_id: "sess-a", phase: "paused", reason_code: "edit-review", fires: 0 }] }),

@@ -3455,6 +3455,10 @@ const TargetRow = memo(function TargetRow(props: {
   const { t, language } = useI18n();
   const { state } = props;
   const peer = props.processingRule;
+  const cancellation = props.ruleStatus === "paused" && state.phase !== "done" && props.aiWriter
+    ? state.reason_code === "ai-cancelled" ? t("automation.target.cancelled")
+      : state.reason_code === "ai-writing" && state.in_flight ? t("automation.target.cancelling") : null
+    : null;
   const targetReason = !peer || peer.rule_id === props.ruleId
     ? automationReasonText(state.reason_code, t)
     : peer.spec.name.trim()
@@ -3527,9 +3531,14 @@ const TargetRow = memo(function TargetRow(props: {
         </button>
       ) : <span className="automation-target-name">{props.label}</span>}
       <span className={`automation-phase phase-${state.phase}${attention ? " attention" : ""}`}>
-        {t(`automation.phase.${state.phase}`)}
-        {reason ? ` · ${reason}` : ""}
+        {cancellation ? t("automation.status.paused") : t(`automation.phase.${state.phase}`)}
+        {!cancellation && reason ? ` · ${reason}` : ""}
       </span>
+      {cancellation && (
+        <span className="automation-target-detail" role="status" aria-atomic="true">
+          {props.label} · {cancellation}
+        </span>
+      )}
       {aiDraftReady ? <span className="automation-target-detail">{t("automation.target.draftReady")}</span> : null}
       {aiFailure ? <span className="automation-target-detail">{t("automation.target.aiFailed")}</span> : null}
       {state.detail ? (

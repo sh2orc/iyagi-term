@@ -2259,7 +2259,11 @@ fn apply_outcome(
         }
     }
     if t.reason == Some(AI_WRITING) {
-        t.reason = None;
+        // 멈춘 뒤 쓰지 않고 돌아온 요청만 취소로 표시한다. 이미 보낸 입력이나
+        // Enter 전 남은 글, 재개한 규칙의 새 상태를 취소로 바꾸지 않는다.
+        t.reason =
+            (cancelled && rule.status == AutomationStatus::Paused && result == Err(DEFERRED))
+                .then_some("ai-cancelled");
     }
     // 이미 전송한 입력과 Enter 없이 줄에 남은 글자는 기록한다.
     // 그 밖의 늦은 결과로 재개한 규칙을 끝내거나 다시 멈추지 않는다.

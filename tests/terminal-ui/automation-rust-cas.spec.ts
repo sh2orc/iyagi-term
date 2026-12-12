@@ -65,7 +65,12 @@ for (const edit of ["rename", "cancelPending", "goal"] as const) {
   test(`다른 탭이 AI 작성 중 저장하면 이전 적용을 막고 검토·취소 전까지 초안을 보존한다 (${edit})`, ({ page, context }) => crossSave({ page, context }, edit));
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed" | "rename" | "cancelPending" | "goal") {
+for (const stage of ["headers", "body"] as const) {
+  test(`AI 작성 중 멈추면 응답 전에 연결을 끊고 두 탭이 취소를 확인한다 (${stage})`, ({ page, context }) =>
+    crossSave({ page, context }, stage));
+}
+
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -73,6 +78,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   let daemon = start();
   let exit = once(daemon, "exit");
   let calls = 0;
+  const stop = recovery === "headers" || recovery === "body";
+  let disconnected = false;
   const prompts: string[] = [];
   const edit = recovery === "rename" || recovery === "cancelPending" || recovery === "goal";
   const loseReply = recovery === "lost" || recovery === "failed";
@@ -84,6 +91,16 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     for await (const chunk of req.setEncoding("utf8")) body += chunk;
     prompts.push(body);
     calls++;
+    if (stop && calls === 1) {
+      res.on("close", () => { disconnected = !res.writableEnded; });
+      if (recovery === "body") res.write(" ");
+      await blocked;
+      res.end(JSON.stringify({ choices: [{ message: { content: "cancelled-first" } }] }));
+      return;
+    }
+    if (recovery === "cancelPending" && calls === 1) {
+      res.on("close", () => { disconnected = !res.writableEnded; });
+    }
     if ((loseReply || edit) && calls === 1) await blocked;
     if (recovery === "failed") {
       res.destroy();
@@ -118,7 +135,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     expect(created.error).toBeUndefined();
 
     // 잠금을 공유하지 않는 편집기와, 브라우저의 사전 검사를 마친 실행 탭.
-    if (!loseReply && !edit) await page.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
+    if (!loseReply && !edit && !stop) await page.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
     const runner = await context.newPage();
     const requests: AutomationRuleUpdate[] = [];
     const outcomes: string[] = [];
@@ -165,6 +182,40 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const card = runner.locator(".automation-rule");
     const send = card.getByRole("button", { name: /^지금 보내기/ });
     await expect(card).toContainText("기존 목표");
+    if (stop) {
+      release();
+      const peer = page.locator(".automation-rule");
+      const current = async () => (await rpc(dir, "automation.list", {})).result;
+      await send.press("Enter");
+      await expect.poll(() => calls).toBe(1);
+      await expect(peer).toContainText("AI가 다음 지시를 쓰는 중");
+      const cancellingTab = recovery === "headers" ? peer : card;
+      await cancellingTab.getByRole("button", { name: /^멈춤/ }).press("Enter");
+      // 공급자는 아직 답하지 않는다. 뒤늦은 응답만 무시하는 구현은 여기서 실패한다.
+      await expect.poll(() => disconnected, { timeout: 2000 }).toBe(true);
+      for (const view of [peer, card]) {
+        await expect(view.getByRole("status").filter({ hasText: "AI 작성 취소됨" })).toBeVisible();
+        await expect(view).not.toContainText("AI가 다음 지시를 쓰는 중");
+        await expect(view.getByRole("button", { name: /^재개/ })).toBeEnabled();
+      }
+      const paused = (await current()).rules[0];
+      expect(paused.status).toBe("paused");
+      expect(paused.targets[0].in_flight).toBeFalsy();
+      expect(paused.targets[0].fires).toBe(0);
+      expect(calls).toBe(1);
+      await card.getByRole("button", { name: /^재개/ }).press("Enter");
+      await expect(send).toBeEnabled();
+      await send.press("Enter");
+      await expect.poll(async () => (await current()).rules[0].targets[0].fires).toBe(1);
+      answer();
+      await expect(peer).toContainText("AI 입력 완료");
+      await expect(peer).not.toContainText("AI 작성 취소됨");
+      const events = (await current()).history.filter((event: { change: string }) => event.change === "fired");
+      expect(events).toHaveLength(1);
+      expect(events[0].text).toBe("review-ok-2");
+      expect(calls).toBe(2);
+      return;
+    }
     if (edit) {
       release();
       const current = async () => (await rpc(dir, "automation.list", {})).result.rules[0];
@@ -208,7 +259,11 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       await expect(card.locator("details[open]")).toContainText(saved.spec.writer.goal);
       expect(calls).toBe(1);
       if (recovery !== "goal") {
-        if (recovery === "cancelPending") await expect(apply).toBeDisabled();
+        if (recovery === "cancelPending") {
+          // 저장으로 취소된 호출도 공급자 응답을 기다리지 않고 정리된다.
+          await expect.poll(() => disconnected).toBe(true);
+          await expect.poll(async () => (await current()).targets[0].in_flight).toBeFalsy();
+        }
         const cancel = card.getByRole("button", { name: "적용 취소" });
         await expect(cancel).toBeEnabled();
         await cancel.press("Enter");

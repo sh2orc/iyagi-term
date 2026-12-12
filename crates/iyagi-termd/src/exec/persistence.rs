@@ -2,7 +2,7 @@
 //! immutable manifest reference; later transitions can fail and callers must
 //! retain ownership/reservations until persistence succeeds.
 
-use term_contracts::mission::types::{ArtifactRef, ExecRecord, Id};
+use term_contracts::mission::types::{ArtifactRef, ExecRecord, ExecState, Id};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveredAction {
@@ -47,6 +47,35 @@ pub trait ExecPersistence: Send + Sync {
             "native recovery persistence unavailable",
         ))
     }
+    /// A daemon on this machine prepared an execution here in boot `boot_id`.
+    /// Only then does a different current boot prove that boot's processes are
+    /// gone: a data directory shared with or copied from another machine holds
+    /// boot ids of processes that may still be running there.
+    fn ran_on_this_machine(&self, _boot_id: &str) -> bool {
+        false
+    }
+    /// No daemon can observe `expected`'s group again: the guardian that
+    /// watched it and its root are both gone. Drop the group identity, so the
+    /// user's exit confirmation -- the only proof left that no descendant
+    /// runs -- is no longer refused. This is not an exit observation.
+    fn withdraw_native_recovery(&self, _expected: &ExecRecord) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "native recovery persistence unavailable",
+        ))
+    }
+}
+
+/// Still `Prepared`, without process evidence. The launch gate stores
+/// `Spawned` before it releases the target and a stored exit refuses that
+/// transition, so nothing of such an execution ran or can still start.
+pub(crate) fn never_started(record: &ExecRecord) -> bool {
+    record.state == ExecState::Prepared
+        && record.identity.is_none()
+        && record.started_at.is_none()
+        && record.group_kind.is_none()
+        && record.group_reference.is_none()
+        && record.group_identity.is_none()
 }
 
 pub(crate) fn same_launch(a: &ExecRecord, b: &ExecRecord) -> bool {

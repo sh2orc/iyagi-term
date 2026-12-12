@@ -3,7 +3,7 @@
 //! hash-verified artifact and the Run link/Exec row commit atomically.
 
 use super::{workflow, MissionService};
-use crate::exec::persistence::{same_launch, ExecPersistence};
+use crate::exec::persistence::{never_started, same_launch, ExecPersistence};
 use std::sync::Arc;
 use term_contracts::mission::{types::*, MissionErrorCode, MissionRpcError};
 
@@ -24,6 +24,43 @@ fn failed(code: MissionErrorCode, message: &str) -> MissionRpcError {
 }
 fn io_error(error: MissionRpcError) -> std::io::Error {
     std::io::Error::other(format!("{:?}: {}", error.code, error.message))
+}
+
+/// This machine as the boot registry names it, where boot ids change on every
+/// boot. Hashed: the registry needs equality, not the hardware identifier.
+fn this_machine() -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let id = term_platform::identity::boot_id_reliable()
+        .then(term_platform::identity::machine_id)
+        .flatten()?;
+    Some(format!("{:x}", Sha256::digest(id)))
+}
+
+/// The registry holds one `<machine>\t<boot id>` line per boot in which a
+/// daemon on that machine prepared an execution in this data directory.
+fn boot_registered(registry: &std::path::Path, machine: &str, boot: &str) -> bool {
+    std::fs::read_to_string(registry).is_ok_and(|text| {
+        text.lines()
+            .any(|line| line.split_once('\t') == Some((machine, boot)))
+    })
+}
+
+// shortcut: never pruned (one short line per boot that had a launch); prune if it ever grows.
+fn register_boot(registry: &std::path::Path, machine: &str, boot: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if boot_registered(registry, machine, boot) {
+        return Ok(());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(registry)?;
+    writeln!(file, "{machine}\t{boot}")?;
+    file.sync_all()
 }
 
 enum DeterministicLaunch {
@@ -89,7 +126,7 @@ impl MissionExecStore {
     ) -> Result<&'a Run, MissionRpcError> {
         if record.owner_daemon_id == self.service.owner_daemon_id
             || record.mission_id != snapshot.mission.id
-            || !has_recoverable_group(record)
+            || !(has_recoverable_group(record) || never_started(record))
         {
             return Err(failed(
                 MissionErrorCode::PolicyDenied,
@@ -213,7 +250,13 @@ impl MissionExecStore {
                         "recovered execution disappeared",
                     )
                 })?;
-            if stored == &ended {
+            // A never-started record has no observation to repeat: its
+            // stored exit, whenever it was written, is this one.
+            if stored == &ended
+                || never_started(expected)
+                    && stored.state == ExecState::Exited
+                    && same_launch(stored, expected)
+            {
                 return Ok(());
             }
             if stored != expected {
@@ -235,6 +278,55 @@ impl MissionExecStore {
         Err(failed(
             MissionErrorCode::RevisionConflict,
             "recovered exit exhausted concurrent revision retries",
+        ))
+    }
+
+    fn withdraw_recovery_record(&self, expected: &ExecRecord) -> Result<(), MissionRpcError> {
+        let mut handed_over = expected.clone();
+        handed_over.group_identity = None;
+        for _ in 0..32 {
+            let snapshot = workflow::load_entities(&self.service.storage, &expected.mission_id)?;
+            let stored = snapshot
+                .execs
+                .iter()
+                .find(|e| e.id == expected.id)
+                .ok_or_else(|| {
+                    failed(
+                        MissionErrorCode::NotFound,
+                        "recovered execution disappeared",
+                    )
+                })?;
+            if stored == &handed_over {
+                return Ok(());
+            }
+            if stored != expected
+                || expected.owner_daemon_id == self.service.owner_daemon_id
+                || !has_recoverable_group(expected)
+            {
+                return Err(failed(
+                    MissionErrorCode::IntegrityFailed,
+                    "recovered execution changed before its recovery was withdrawn",
+                ));
+            }
+            match self.service.commit_actor(
+                snapshot.mission,
+                "engine.exec_recovery_withdrawn",
+                vec![Entity::Exec(Box::new(handed_over.clone()))],
+                vec![],
+            ) {
+                Err(error) if error.code == MissionErrorCode::RevisionConflict => continue,
+                Ok(()) => {
+                    // The record no longer names the guardian; the log does.
+                    tracing::warn!(exec_id = %expected.id, group_identity = ?expected.group_identity,
+                        "guardian and root are gone; this execution now waits for the user's exit confirmation");
+                    return Ok(());
+                }
+                other => return other,
+            }
+        }
+        Err(failed(
+            MissionErrorCode::RevisionConflict,
+            "recovery withdrawal exhausted concurrent revision retries",
         ))
     }
 
@@ -606,9 +698,55 @@ impl ExecPersistence for MissionExecStore {
             .map_err(io_error)
     }
     fn prepare(&self, record: ExecRecord, manifest: &[u8]) -> std::io::Result<ArtifactRef> {
-        self.prepare_record(record, manifest).map_err(io_error)
+        let reference = self.prepare_record(record, manifest).map_err(io_error)?;
+        // Still before the launch: only a boot on record can later be told
+        // from another machine's.
+        if let Some(machine) = this_machine() {
+            let registry = self.service.artifacts.host_boots_path();
+            let boot = term_platform::identity::boot_id();
+            if let Err(error) = register_boot(&registry, &machine, &boot) {
+                tracing::warn!(%error, "boot registry not written; a reboot will not release this execution by itself");
+            }
+        }
+        Ok(reference)
+    }
+    fn withdraw_native_recovery(&self, expected: &ExecRecord) -> std::io::Result<()> {
+        self.withdraw_recovery_record(expected).map_err(io_error)
+    }
+    fn ran_on_this_machine(&self, boot_id: &str) -> bool {
+        this_machine().is_some_and(|machine| {
+            boot_registered(&self.service.artifacts.host_boots_path(), &machine, boot_id)
+        })
     }
     fn update(&self, record: ExecRecord) -> std::io::Result<()> {
         self.update_record(record).map_err(io_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{boot_registered, register_boot};
+
+    #[test]
+    fn a_boot_is_registered_once_and_only_for_its_own_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("host-boots");
+        assert!(!boot_registered(&registry, "machine-a", "boot-1"));
+        register_boot(&registry, "machine-a", "boot-1").unwrap();
+        register_boot(&registry, "machine-a", "boot-1").unwrap();
+        register_boot(&registry, "machine-b", "boot-2").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&registry).unwrap(),
+            "machine-a\tboot-1\nmachine-b\tboot-2\n"
+        );
+        assert!(boot_registered(&registry, "machine-a", "boot-1"));
+        assert!(!boot_registered(&registry, "machine-a", "boot-2"));
+        assert!(!boot_registered(&registry, "machine-b", "boot-1"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&registry).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }

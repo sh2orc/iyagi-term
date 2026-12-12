@@ -145,6 +145,10 @@ On Linux, executions with a kernel group identity saved before launch can reconn
 
 New macOS executions use an independent observer that keeps tracking through a daemon restart. The new daemon verifies that observer and its original target before reconnecting or cancelling. Losing the observer itself does not confirm target termination. macOS recovery covers observed processes; descendants that escaped observation may remain. This limit appears in run details and the retry decision.
 
+A reboot of this machine leaves no process of an earlier execution. On Linux and macOS the restarted daemon records such executions as ended, releases their reservations, and asks whether to start a new attempt. It does so only when its records show that this same machine prepared the execution. If the data folder is shared with another machine or was copied from one, the process may still be running there, so the execution stays unconfirmed; so do executions started before this record existed.
+
+An execution that had only been prepared when the daemon stopped never started; the restarted daemon records it as ended by itself and asks whether to start a new attempt. On macOS, when both the watcher process of an execution and the execution's own process are gone, the daemon cannot tell whether that execution left other processes behind. It does not close such an execution: it asks you to confirm the exit. While the execution's own process is still running, it keeps waiting and does not ask.
+
 Older records without recovery identity, process trees without an independent observer, Windows native adoption, and provider result retrieval remain unsupported. Local termination does not settle unknown provider cost.
 
 After restart, executions without confirmed termination still count against their original memory, CPU, and concurrency reservations. Archiving or ending a mission does not erase these reservations. If recovery records cannot be read or validated, new execution starts wait until a valid read succeeds. Completion and cancellation of processes already supervised by the current daemon continue during this hold.

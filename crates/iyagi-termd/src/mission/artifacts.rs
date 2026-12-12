@@ -66,6 +66,11 @@ impl ArtifactStore {
             .join(format!("{run}.json"))
     }
 
+    /// The boot registry of `exec_store`.
+    pub(super) fn host_boots_path(&self) -> PathBuf {
+        self.root.join("host-boots")
+    }
+
     fn artifacts_root(&self) -> PathBuf {
         self.root.join("artifacts")
     }

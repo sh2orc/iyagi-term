@@ -14,7 +14,9 @@ fn compatible(previous: &ExecRecord, current: &ExecRecord) -> bool {
             || (previous.identity == current.identity
                 && previous.group_kind == current.group_kind
                 && previous.group_reference == current.group_reference
-                && previous.group_identity == current.group_identity
+                // Recovery may withdraw a group identity it can no longer use.
+                && (previous.group_identity == current.group_identity
+                    || current.group_identity.is_none())
                 && previous.started_at == current.started_at))
         && (previous.state == current.state
             || matches!(

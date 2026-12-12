@@ -11,9 +11,36 @@ use term_contracts::{
 };
 use term_platform::{GroupHandle, StopPhase};
 
+/// The guardian that alone could prove this group empty is gone, and so is the
+/// root it watched: both confirmed absent in this boot (an unreadable process
+/// is not an absence). Its descendants are then beyond any daemon's sight.
+#[cfg(target_os = "macos")]
+fn guardian_and_root_gone(record: &ExecRecord) -> bool {
+    use term_contracts::workload::GroupRecoveryIdentity::MacosGuardian;
+    use term_platform::identity::{boot_id, boot_id_reliable, process_identity_checked};
+    let (Some(root), Some(MacosGuardian { guardian, .. })) =
+        (&record.identity, &record.group_identity)
+    else {
+        return false;
+    };
+    boot_id_reliable()
+        && [guardian, root].into_iter().all(|recorded| {
+            recorded.boot_id == boot_id()
+                && matches!(
+                    process_identity_checked(recorded.pid),
+                    Ok(now) if now.as_ref().is_none_or(|now| !now.same_process(recorded))
+                )
+        })
+}
+
 /// Pinned-handle budget shared by recovered and stranded entries so the
 /// reconciliation worker cannot exhaust FDs on pinned native objects.
 const MAX_PINNED_GROUPS: usize = 64;
+
+/// Passes (250 ms apart) a left-over guardian is asked before it is given up:
+/// its 4 Hz observer may not have seen the group empty yet.
+#[cfg(target_os = "macos")]
+const LEFT_GUARDIAN_TRIES: u8 = 40;
 
 #[derive(Default)]
 pub(super) struct NativeRecovery {
@@ -21,6 +48,36 @@ pub(super) struct NativeRecovery {
     cleanup_cursor: usize,
     stranded_cursor: usize,
     groups: HashMap<Id, RecoveredGroup>,
+    /// Guardian endpoints (and the passes spent on each) that were already
+    /// in the gate directory when this daemon started. A daemon that dies
+    /// between attaching a launch helper and storing `Spawned`, or between
+    /// storing `Exited` and retiring, leaves a guardian no record names.
+    #[cfg(target_os = "macos")]
+    left_guardians: Vec<(String, u8)>,
+}
+impl NativeRecovery {
+    /// Before this daemon launches anything: what it creates later is never listed.
+    pub(super) fn starting(_gate: &GateConfig) -> Self {
+        #[cfg(target_os = "macos")]
+        // shortcut: at most 64 endpoints per start, the rest wait for the next one.
+        let left_guardians = std::fs::read_dir(&_gate.directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                _gate.platform.needs_observer_guardian()
+                    && entry.file_name().as_encoded_bytes().starts_with(b"o")
+                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            })
+            .filter_map(|entry| Some((entry.path().join("g").to_str()?.to_owned(), 0)))
+            .take(MAX_PINNED_GROUPS)
+            .collect();
+        Self {
+            #[cfg(target_os = "macos")]
+            left_guardians,
+            ..Default::default()
+        }
+    }
 }
 struct RecoveredGroup {
     handle: GroupHandle,
@@ -243,6 +300,79 @@ impl ExecSupervisor {
         }
     }
 
+    /// Ask a guardian an earlier daemon left behind to leave. `Ok(true)`:
+    /// nothing more to do here. Only a guardian that itself reports an attached
+    /// root and an empty group is asked, and only when the stored record of its
+    /// execution is closed or never started; an open record keeps its guardian
+    /// for recovery, and a missing one fails the read. Nothing is signalled.
+    #[cfg(target_os = "macos")]
+    fn retire_left_guardian(&self, config: &GateConfig, endpoint: &str) -> io::Result<bool> {
+        let group = match term_platform::group::macos_guardian::discover(endpoint) {
+            Ok(group) => group,
+            // Nobody listens there any more.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(true)
+            }
+            Err(error) => return Err(error),
+        };
+        let Ok(id) = Id::parse(group.workload_id.as_str()) else {
+            return Ok(true);
+        };
+        let records = self
+            .inner
+            .persistence
+            .recovery_records(std::slice::from_ref(&id))?;
+        let closed = records.iter().any(|record| {
+            record.id == id
+                && (record.state == ExecState::Exited || super::persistence::never_started(record))
+        });
+        if !closed {
+            return Ok(true);
+        }
+        if !config.platform.is_empty(&group)? {
+            return Ok(false);
+        }
+        config.platform.retire_recovered_group(&group)?;
+        tracing::info!(exec_id=%id, "retired a guardian an earlier daemon left behind");
+        Ok(true)
+    }
+
+    /// One turn through the guardians earlier daemons left behind.
+    #[cfg(target_os = "macos")]
+    fn retire_left_guardians(&self, config: &GateConfig) {
+        // Only once the stored executions were read: an unreadable record is
+        // not a closed one.
+        if !self.inner.ledger.recovery_ready() {
+            return;
+        }
+        let native = || {
+            self.inner
+                .native_recovery
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+        };
+        // Not under the recovery lock: a silent socket costs seconds per call.
+        let mut left = std::mem::take(&mut native().left_guardians);
+        let turn = left.len().min(8);
+        for (endpoint, tries) in left.iter_mut().take(turn) {
+            *tries += 1;
+            let settled = self.retire_left_guardian(config, endpoint);
+            if matches!(settled, Ok(true)) {
+                *tries = LEFT_GUARDIAN_TRIES;
+            } else if *tries >= LEFT_GUARDIAN_TRIES {
+                tracing::warn!(%endpoint, outcome=?settled, "a guardian an earlier daemon left behind stays");
+            }
+        }
+        left.rotate_left(turn);
+        left.retain(|(_, tries)| *tries < LEFT_GUARDIAN_TRIES);
+        native().left_guardians.extend(left);
+    }
+
     /// Inspect at most eight previous executions per call, rotating fairly.
     /// A stored cancellation is the only authority to signal. Legacy records
     /// without native proof remain reserved. Failures retain handles and do
@@ -255,6 +385,8 @@ impl ExecSupervisor {
         let Some(config) = &self.inner.gate else {
             return vec![];
         };
+        #[cfg(target_os = "macos")]
+        self.retire_left_guardians(config);
         // A launch pin settled here hands its retirement to the confirmed
         // cleanup pass below in the same call.
         let mut errors = self.reconcile_stranded_pins(config);
@@ -310,13 +442,42 @@ impl ExecSupervisor {
         native.cursor = (start + count) % records.len();
         for offset in 0..count {
             let record = &records[(start + offset) % records.len()];
+            if super::persistence::never_started(record) {
+                if let Err(error) = self
+                    .inner
+                    .persistence
+                    .confirm_recovered_exit(record, &super::now_iso8601())
+                {
+                    errors.push((record.id.clone(), error));
+                }
+                continue;
+            }
             let (Some(expected), Some(reference)) =
                 (&record.group_identity, &record.group_reference)
             else {
                 continue;
             };
             let result = (|| -> io::Result<bool> {
+                // Asking for this group would fail for ever, and nothing here
+                // can prove its descendants gone: that is left to the user.
+                #[cfg(target_os = "macos")]
+                if guardian_and_root_gone(record) {
+                    self.inner.persistence.withdraw_native_recovery(record)?;
+                    return Ok(true);
+                }
                 let action = self.inner.persistence.recovered_action(record)?;
+                // A reboot of this machine took the root together with the guardian
+                // or cgroup that could prove its exit; asking for that group would
+                // fail for ever. Another machine's boot id proves nothing.
+                if record.identity.as_ref().is_some_and(|root| {
+                    root.boot_id != term_platform::identity::boot_id()
+                        && self.inner.persistence.ran_on_this_machine(&root.boot_id)
+                }) {
+                    self.inner
+                        .persistence
+                        .confirm_recovered_exit(record, &super::now_iso8601())?;
+                    return Ok(true);
+                }
                 if !native.groups.contains_key(&record.id) {
                     if native.groups.len() >= MAX_PINNED_GROUPS {
                         return Err(io::Error::new(

@@ -154,8 +154,9 @@ fn previous_native_exec() -> Option<(Rig, ExecRecord, NativeChild)> {
     #[cfg(target_os = "macos")]
     let (group, guardian) = {
         use std::os::unix::fs::DirBuilderExt;
-        let directory = rig.dir.path().join("observer");
+        let directory = rig.dir.path().join("gates/observer");
         std::fs::DirBuilder::new()
+            .recursive(true)
             .mode(0o700)
             .create(&directory)
             .unwrap();
@@ -385,6 +386,501 @@ fn native_recovery_observes_exit_only_with_valid_manifest_and_keeps_retry_explic
         .any(|d| d.state == DecisionState::Open
             && d.options.iter().any(|o| o.id == "retry_reconciled_task")));
     assert!(Path::new(&snapshot.workspaces[0].path).exists());
+}
+
+/// A reboot of this machine ends an inherited execution together with the
+/// guardian or cgroup that could have proved its exit, so a boot this machine
+/// put on record and has since left is the proof. A boot id of another machine
+/// (a shared or copied data directory), one nobody registered, and an
+/// unreachable guardian in the current boot prove nothing: the process may
+/// still be running.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn only_this_machines_reboot_closes_an_inherited_execution_whose_native_group_is_gone() {
+    // `boot`: the boot the record was made in, and what the registry then holds
+    // (`{machine}` = this machine; `None` = no registry). `None` = the current boot.
+    let inherited = |boot: Option<(&str, Option<&str>)>| {
+        let (rig, mut exec) = previous_exec();
+        let registry = rig.dir.path().join("missions/host-boots");
+        // Preparing the launch put this machine's current boot on record,
+        // unless this platform cannot vouch for a boot at all.
+        let recorded = std::fs::read_to_string(&registry).ok()?;
+        let (machine, current) = recorded.trim_end().split_once('\t').unwrap();
+        assert_eq!(current, term_platform::identity::boot_id());
+        let mut root = term_platform::current_process_identity().unwrap();
+        if let Some((boot, lines)) = boot {
+            root.boot_id = boot.into();
+            match lines {
+                Some(lines) => {
+                    std::fs::write(&registry, lines.replace("{machine}", machine)).unwrap()
+                }
+                None => std::fs::remove_file(&registry).unwrap(),
+            }
+        }
+        // The guardian's private directory outlives it; its socket does not answer.
+        use std::os::unix::fs::DirBuilderExt;
+        let directory = rig.dir.path().join("observer");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let endpoint = directory.join("g").to_str().unwrap().to_owned();
+        exec.state = ExecState::Spawned;
+        exec.identity = Some(root.clone());
+        exec.group_kind = Some(ExecGroupKind::ObservedTree);
+        exec.group_reference = Some(endpoint.clone());
+        exec.group_identity = Some(
+            term_contracts::workload::GroupRecoveryIdentity::MacosGuardian {
+                guardian: root,
+                endpoint,
+            },
+        );
+        exec.started_at = Some(term_storage::time::now_iso8601());
+        rig.service.exec_persistence().update(exec).unwrap();
+        let fresh = restarted(&rig);
+        fresh.recover_on_startup().unwrap();
+        let replacement = supervisor(&rig, &fresh);
+        assert_eq!(replacement.refresh_recovery().unwrap(), 1);
+        Some((rig, fresh, replacement))
+    };
+    let Some(same_boot) = inherited(None) else {
+        return;
+    };
+    for (rig, _fresh, replacement) in [
+        same_boot,
+        // Another machine's boot: the directory is shared with it or came from it.
+        inherited(Some((
+            "boot-elsewhere",
+            Some("another-machine\tboot-elsewhere\n"),
+        )))
+        .unwrap(),
+        // This machine is on record, but not for that boot.
+        inherited(Some((
+            "boot-unregistered",
+            Some("{machine}\tsome-other-boot\n"),
+        )))
+        .unwrap(),
+        // No registry: a record older than it, or copied without it.
+        inherited(Some(("boot-unregistered", None))).unwrap(),
+    ] {
+        assert!(!replacement.reconcile_native_recovery().is_empty());
+        assert_eq!(rig.snapshot().execs[0].state, ExecState::Spawned);
+        assert_eq!(replacement.refresh_recovery().unwrap(), 1);
+        denial(&replacement, QueueReason::WaitConcurrency);
+    }
+
+    let (rig, fresh, replacement) = inherited(Some((
+        "boot-before-the-restart",
+        Some("{machine}\tboot-before-the-restart\n"),
+    )))
+    .unwrap();
+    let errors = replacement.reconcile_native_recovery();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(rig.snapshot().execs[0].state, ExecState::Exited);
+    assert_eq!(replacement.refresh_recovery().unwrap(), 0);
+    assert_eq!(replacement.ledger().active_count(), 0);
+    assert_eq!(fresh.dispatch_tick().unwrap(), 0);
+    let snapshot = rig.snapshot();
+    assert_eq!(snapshot.runs[0].state, RunState::Unknown);
+    assert!(snapshot.runs[0].reconciliation_ref.is_some());
+    assert!(snapshot
+        .decisions
+        .iter()
+        .any(|d| d.state == DecisionState::Open
+            && d.options.iter().any(|o| o.id == "retry_reconciled_task")));
+}
+
+/// The launch gate stores `Spawned` before it releases the target, so an
+/// inherited record that is still `Prepared` never ran anything: recovery
+/// closes it itself, and the stored exit refuses the launcher's own `Spawned`
+/// commit. A record that did start, with no group a later daemon could
+/// observe, stays with the user.
+#[test]
+fn recovery_closes_an_inherited_execution_that_never_started_and_no_started_one() {
+    let (rig, exec) = previous_exec();
+    let fresh = restarted(&rig);
+    fresh.recover_on_startup().unwrap();
+    let replacement = supervisor(&rig, &fresh);
+    assert_eq!(replacement.refresh_recovery().unwrap(), 1);
+    // The second pass still sees the record as it was restored.
+    for _ in 0..2 {
+        let errors = replacement.reconcile_native_recovery();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    let ended = rig.snapshot().execs[0].clone();
+    assert_eq!(ended.state, ExecState::Exited);
+    assert!(ended.ended_at.is_some());
+    assert!(ended.identity.is_none() && ended.exit_code.is_none());
+    assert_eq!(ended.owner_daemon_id, exec.owner_daemon_id);
+    assert!(rig
+        .service
+        .exec_persistence()
+        .update(observed_spawn(exec))
+        .is_err());
+    assert_eq!(replacement.refresh_recovery().unwrap(), 0);
+    assert_eq!(replacement.ledger().active_count(), 0);
+    assert_eq!(fresh.dispatch_tick().unwrap(), 0);
+    let snapshot = rig.snapshot();
+    assert_eq!(snapshot.runs[0].state, RunState::Unknown);
+    assert_eq!(
+        snapshot.runs[0].reconciliation_kind,
+        Some(ReconciliationKind::ExecExited)
+    );
+    assert!(snapshot
+        .decisions
+        .iter()
+        .any(|d| d.state == DecisionState::Open
+            && d.options.iter().any(|o| o.id == "retry_reconciled_task")));
+
+    let (rig, exec) = previous_exec();
+    let spawned = observed_spawn(exec);
+    rig.service
+        .exec_persistence()
+        .update(spawned.clone())
+        .unwrap();
+    let fresh = restarted(&rig);
+    fresh.recover_on_startup().unwrap();
+    let replacement = supervisor(&rig, &fresh);
+    assert_eq!(replacement.refresh_recovery().unwrap(), 1);
+    assert!(replacement.reconcile_native_recovery().is_empty());
+    assert_eq!(rig.snapshot().execs[0], spawned);
+    assert_eq!(replacement.refresh_recovery().unwrap(), 1);
+    denial(&replacement, QueueReason::WaitConcurrency);
+}
+
+/// Killing the daemon by name also kills its guardians (same binary), not the
+/// processes they watched. Without the guardian no daemon can ever observe
+/// that group again, so recovery hands the record to the user's exit
+/// confirmation -- but only once the root is provably gone as well, and it
+/// never closes the record or frees the reservation by itself.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_lost_guardian_opens_the_users_exit_confirmation_only_after_the_root_is_gone() {
+    let Some((rig, exec, mut child)) = previous_native_exec() else {
+        return;
+    };
+    let fresh = restarted(&rig);
+    fresh.recover_on_startup().unwrap();
+    let replacement = supervisor(&rig, &fresh);
+    assert_eq!(replacement.refresh_recovery().unwrap(), 1);
+    assert!(replacement.reconcile_native_recovery().is_empty());
+    let run_id = rig.snapshot().runs[0].id.clone();
+    let attest = || {
+        fresh.handle(
+            &rig.conn,
+            "mission.run.attest_exited",
+            &json!({"request_id":Id::generate(),"mission_id":rig.id,
+                "expected_revision":rig.snapshot().mission.revision,
+                "run_id":run_id,"attestation":"process_absent_confirmed"}),
+        )
+    };
+
+    let guardian = child.1.as_mut().unwrap();
+    guardian.kill().unwrap();
+    guardian.wait().unwrap();
+    assert!(!replacement.reconcile_native_recovery().is_empty());
+    assert!(child.0.try_wait().unwrap().is_none());
+    assert_eq!(rig.snapshot().execs[0], exec);
+    assert!(attest().is_err());
+
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    for _ in 0..2 {
+        let errors = replacement.reconcile_native_recovery();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    let mut handed_over = exec.clone();
+    handed_over.group_identity = None;
+    assert_eq!(rig.snapshot().execs[0], handed_over);
+    assert_eq!(replacement.refresh_recovery().unwrap(), 1);
+    denial(&replacement, QueueReason::WaitConcurrency);
+    assert!(rig.snapshot().runs[0].reconciliation_ref.is_none());
+
+    attest().unwrap();
+    let snapshot = rig.snapshot();
+    assert_eq!(snapshot.execs[0].state, ExecState::Exited);
+    assert_eq!(
+        snapshot.runs[0].reconciliation_kind,
+        Some(ReconciliationKind::UserAttested)
+    );
+    assert_eq!(replacement.refresh_recovery().unwrap(), 0);
+    assert_eq!(replacement.ledger().active_count(), 0);
+}
+
+/// Ends this test's own guardian or watched process on every exit from the test.
+#[cfg(target_os = "macos")]
+struct Own(std::process::Child);
+#[cfg(target_os = "macos")]
+impl Drop for Own {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+#[cfg(target_os = "macos")]
+fn sleeper() -> Own {
+    Own(std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .spawn()
+        .unwrap())
+}
+
+/// A real guardian for `exec_id` in the gate directory, as an earlier daemon
+/// left it. `root`: the process it watches, and whether that process is ended
+/// here so that the guardian reports "attached and empty".
+#[cfg(target_os = "macos")]
+fn left_guardian(rig: &Rig, name: &str, exec_id: &Id, root: Option<(&mut Own, bool)>) -> Own {
+    use std::os::unix::fs::DirBuilderExt;
+    let directory = rig.dir.path().join("gates").join(name);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let endpoint = directory.join("g");
+    let endpoint = endpoint.to_str().unwrap();
+    let guardian = Own(
+        std::process::Command::new(env!("CARGO_BIN_EXE_iyagi-termd"))
+            .args(["--exec-guardian", endpoint, exec_id.as_str()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let identity = term_platform::process_identity(guardian.0.id()).unwrap();
+    let workload = term_contracts::ids::WorkloadId::parse(exec_id.as_str()).unwrap();
+    let platform = term_platform::group::select_backend();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let group = loop {
+        if let Ok(group) =
+            term_platform::group::macos_guardian::connect_group(&workload, endpoint, &identity)
+        {
+            break group;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if let Some((root, ends)) = root {
+        platform
+            .attach_pid(
+                &group,
+                &term_platform::process_identity(root.0.id()).unwrap(),
+            )
+            .unwrap();
+        if ends {
+            root.0.kill().unwrap();
+            root.0.wait().unwrap();
+            while !platform.is_empty(&group).unwrap() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    guardian
+}
+
+/// Whether the guardian ends within `wait`. Retired, it needs up to 250 ms.
+#[cfg(target_os = "macos")]
+fn leaves(guardian: &mut Own, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        if guardian.0.try_wait().unwrap().is_some() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+#[cfg(target_os = "macos")]
+const SOON: Duration = Duration::from_secs(3);
+#[cfg(target_os = "macos")]
+const A_WHILE: Duration = Duration::from_millis(600);
+
+/// A daemon that dies between attaching a launch helper and storing `Spawned`
+/// leaves a guardian no record names; nothing but a daemon can end it. The
+/// next daemon asks it to leave -- only if it was there when that daemon
+/// started, the stored executions were read, its own execution is closed or
+/// never started, and it says itself that its root was attached and its group
+/// is empty. What comes next for the run is still the user's decision.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_restarted_daemon_retires_only_the_left_guardians_of_closed_executions() {
+    let (rig, exec) = previous_exec();
+    let mut helper = sleeper();
+    let mut aborted = left_guardian(&rig, "o-aborted", &exec.id, Some((&mut helper, true)));
+    let mut gone = sleeper();
+    let mut unrecorded = left_guardian(
+        &rig,
+        "o-unrecorded",
+        &Id::generate(),
+        Some((&mut gone, true)),
+    );
+    let mut unattached = left_guardian(&rig, "o-unattached", &exec.id, None);
+
+    let fresh = restarted(&rig);
+    fresh.recover_on_startup().unwrap();
+    let replacement = supervisor(&rig, &fresh);
+    let mut later = sleeper();
+    let mut late = left_guardian(&rig, "o-late", &exec.id, Some((&mut later, true)));
+
+    // The stored executions have not been read: none may be taken for closed.
+    assert!(replacement.reconcile_native_recovery().is_empty());
+    assert!(!leaves(&mut aborted, A_WHILE));
+    let db = rusqlite::Connection::open(rig.dir.path().join("state.db")).unwrap();
+    db.execute_batch("ALTER TABLE orch_execs RENAME TO fixture_unavailable_execs;")
+        .unwrap();
+    assert!(replacement.refresh_recovery().is_err());
+    assert!(replacement.reconcile_native_recovery().is_empty());
+    assert!(!leaves(&mut aborted, A_WHILE));
+    db.execute_batch("ALTER TABLE fixture_unavailable_execs RENAME TO orch_execs;")
+        .unwrap();
+
+    assert_eq!(replacement.refresh_recovery().unwrap(), 1);
+    for _ in 0..3 {
+        assert!(replacement.reconcile_native_recovery().is_empty());
+    }
+    assert!(leaves(&mut aborted, SOON));
+    // Looked at now: with no root attached it ends by itself after 30 s.
+    assert!(!leaves(&mut unattached, A_WHILE), "never said attached");
+    // More passes than a left guardian is ever asked.
+    for _ in 0..45 {
+        let errors = replacement.reconcile_native_recovery();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    assert!(!leaves(&mut unrecorded, A_WHILE), "no record: not closed");
+    assert!(!leaves(&mut late, A_WHILE), "appeared after the start");
+    assert_eq!(rig.snapshot().execs[0].state, ExecState::Exited);
+    assert_eq!(replacement.refresh_recovery().unwrap(), 0);
+    assert_eq!(fresh.dispatch_tick().unwrap(), 0);
+    let snapshot = rig.snapshot();
+    assert_eq!(snapshot.runs.len(), 1);
+    assert_eq!(snapshot.runs[0].state, RunState::Unknown);
+    assert!(snapshot
+        .decisions
+        .iter()
+        .any(|d| d.state == DecisionState::Open
+            && d.options.iter().any(|o| o.id == "retry_reconciled_task")));
+
+    // To the daemon after that one, the late guardian was there at the start
+    // and its execution is stored as exited.
+    let third = restarted(&rig);
+    third.recover_on_startup().unwrap();
+    let next = supervisor(&rig, &third);
+    assert_eq!(next.refresh_recovery().unwrap(), 0);
+    assert!(next.reconcile_native_recovery().is_empty());
+    assert!(leaves(&mut late, SOON));
+    assert!(!leaves(&mut unrecorded, A_WHILE));
+}
+
+/// The cleanup only ever asks a guardian to leave. One that still watches a
+/// live process stays, and that process is not touched; once the process has
+/// ended by itself the guardian is asked again. The guardian of an execution
+/// whose record is open stays even when it reports an empty group: that
+/// record's recovery, or the user's exit confirmation, still needs it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_left_guardian_is_only_asked_to_leave_and_an_open_execution_keeps_its_own() {
+    let (rig, exec) = previous_exec();
+    let mut root = sleeper();
+    let watched = term_platform::process_identity(root.0.id()).unwrap();
+    let mut watching = left_guardian(&rig, "o-watching", &exec.id, Some((&mut root, false)));
+    let fresh = restarted(&rig);
+    fresh.recover_on_startup().unwrap();
+    let replacement = supervisor(&rig, &fresh);
+    assert_eq!(replacement.refresh_recovery().unwrap(), 1);
+    for _ in 0..3 {
+        assert!(replacement.reconcile_native_recovery().is_empty());
+    }
+    assert!(!leaves(&mut watching, A_WHILE));
+    assert!(root.0.try_wait().unwrap().is_none());
+    assert_eq!(term_platform::process_identity(root.0.id()), Some(watched));
+    root.0.kill().unwrap();
+    root.0.wait().unwrap();
+    let deadline = Instant::now() + SOON;
+    while !leaves(&mut watching, Duration::from_millis(100)) {
+        assert!(
+            Instant::now() < deadline,
+            "asked again once its group is empty"
+        );
+        assert!(replacement.reconcile_native_recovery().is_empty());
+    }
+
+    let (rig, exec) = previous_exec();
+    let spawned = observed_spawn(exec);
+    rig.service
+        .exec_persistence()
+        .update(spawned.clone())
+        .unwrap();
+    let mut ended = sleeper();
+    let mut needed = left_guardian(&rig, "o-open", &spawned.id, Some((&mut ended, true)));
+    let fresh = restarted(&rig);
+    fresh.recover_on_startup().unwrap();
+    let replacement = supervisor(&rig, &fresh);
+    assert_eq!(replacement.refresh_recovery().unwrap(), 1);
+    for _ in 0..3 {
+        assert!(replacement.reconcile_native_recovery().is_empty());
+    }
+    assert!(!leaves(&mut needed, A_WHILE));
+    assert_eq!(rig.snapshot().execs[0], spawned);
+}
+
+/// A guardian whose socket is gone can never be asked anything again: the
+/// Retire that would end it cannot arrive. Once its group is empty as well it
+/// has nothing left to watch or to prove and leaves by itself -- the only way
+/// out for one whose daemon lost the path (a deleted runtime directory, a
+/// test's temp dir). While a process of its group lives it stays and that
+/// process is not touched; one that never had a root keeps its own 30 s rule;
+/// and one that can still be asked keeps its proof until it is asked to go.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_guardian_leaves_by_itself_only_when_unreachable_and_its_group_is_empty() {
+    let (rig, _) = previous_exec();
+    let socket = |name: &str| rig.dir.path().join("gates").join(name).join("g");
+    let mut ended = [sleeper(), sleeper(), sleeper()];
+    let [first, second, third] = &mut ended;
+    let mut done = left_guardian(&rig, "o-done", &Id::generate(), Some((first, true)));
+    let mut replaced = left_guardian(&rig, "o-replaced", &Id::generate(), Some((second, true)));
+    let mut reachable = left_guardian(&rig, "o-reachable", &Id::generate(), Some((third, true)));
+    let mut root = sleeper();
+    let watched = term_platform::process_identity(root.0.id()).unwrap();
+    let mut busy = left_guardian(&rig, "o-busy", &Id::generate(), Some((&mut root, false)));
+    let mut unattached = left_guardian(&rig, "o-unattached", &Id::generate(), None);
+
+    for name in ["o-done", "o-busy", "o-unattached"] {
+        std::fs::remove_file(socket(name)).unwrap();
+    }
+    // Never absent, only no longer the guardian's: another file takes the name.
+    let stranger = rig.dir.path().join("gates/o-replaced/stranger");
+    std::fs::write(&stranger, b"not the guardian").unwrap();
+    std::fs::rename(&stranger, socket("o-replaced")).unwrap();
+
+    assert!(leaves(&mut done, SOON));
+    assert!(leaves(&mut replaced, SOON));
+    assert_eq!(
+        std::fs::read(socket("o-replaced")).unwrap(),
+        b"not the guardian",
+        "a leaving guardian removes only its own socket"
+    );
+    assert!(!leaves(&mut busy, A_WHILE), "its group is alive");
+    assert!(!leaves(&mut unattached, A_WHILE), "never had a root");
+    assert!(!leaves(&mut reachable, A_WHILE), "can still be asked");
+
+    assert!(root.0.try_wait().unwrap().is_none());
+    assert_eq!(term_platform::process_identity(root.0.id()), Some(watched));
+    root.0.kill().unwrap();
+    root.0.wait().unwrap();
+    assert!(leaves(&mut busy, SOON), "its group is empty now");
+
+    let platform = term_platform::group::select_backend();
+    let group =
+        term_platform::group::macos_guardian::discover(socket("o-reachable").to_str().unwrap())
+            .unwrap();
+    assert!(platform.is_empty(&group).unwrap(), "the proof was kept");
+    platform.retire_recovered_group(&group).unwrap();
+    assert!(leaves(&mut reachable, SOON));
 }
 
 #[test]

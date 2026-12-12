@@ -220,6 +220,30 @@ pub fn connect_group(
     })
 }
 
+/// A guardian known only by its endpoint: its daemon died before a durable
+/// record named it. The kernel says who listens there and the guardian names
+/// its own workload; both are then verified as for a recorded guardian.
+pub fn discover(endpoint: &str) -> io::Result<GroupHandle> {
+    use std::io::Write;
+    private_parent(Path::new(endpoint))?;
+    let mut stream = UnixStream::connect(endpoint)?;
+    configure(&stream)?;
+    let identity = crate::identity::process_identity(peer(&stream)?)
+        .ok_or_else(|| invalid("guardian identity unavailable"))?;
+    stream.write_all(
+        &encode_frame(
+            &serde_json::to_value(Request::Inspect)
+                .map_err(|_| invalid("guardian request encoding"))?,
+        )
+        .map_err(|_| invalid("guardian request size"))?,
+    )?;
+    let reply: Reply = decode_frame(&mut stream)
+        .ok()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .ok_or_else(|| invalid("guardian response unavailable or malformed"))?;
+    connect_group(&reply.workload_id, endpoint, &identity)
+}
+
 pub(super) fn recovery_identity(group: &GroupHandle) -> Option<GroupRecoveryIdentity> {
     let GroupInner::Guardian(inner) = &group.inner else {
         return None;
@@ -384,6 +408,10 @@ impl Observer {
     fn snapshot(&self) -> Observation {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
+    /// True only after a root was attached and its whole tree was seen gone.
+    fn empty(&self) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).empty
+    }
 }
 impl Drop for Observer {
     fn drop(&mut self) {
@@ -398,6 +426,19 @@ struct SocketCleanup {
     path: std::path::PathBuf,
     device: u64,
     inode: u64,
+}
+impl SocketCleanup {
+    /// The path no longer leads to this guardian's socket, so no request can
+    /// ever arrive again. A path that cannot be read proves nothing.
+    fn gone(&self) -> bool {
+        match fs::symlink_metadata(&self.path) {
+            Ok(m) => m.dev() != self.device || m.ino() != self.inode,
+            Err(error) => matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ),
+        }
+    }
 }
 impl Drop for SocketCleanup {
     fn drop(&mut self) {
@@ -419,7 +460,7 @@ pub fn serve(endpoint: &str, workload: &WorkloadId) -> io::Result<()> {
     private_parent(Path::new(endpoint))?;
     let listener = UnixListener::bind(endpoint)?; // Never unlink/adopt an existing socket.
     let metadata = fs::symlink_metadata(endpoint)?;
-    let _cleanup = SocketCleanup {
+    let socket = SocketCleanup {
         path: endpoint.into(),
         device: metadata.dev(),
         inode: metadata.ino(),
@@ -447,12 +488,21 @@ pub fn serve(endpoint: &str, workload: &WorkloadId) -> io::Result<()> {
         let mut stream = match listener.accept() {
             Ok((stream, _)) => stream,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // Nobody can ask this guardian anything again and nothing is
+                // left to watch: the Retire that would end it cannot arrive
+                // (its daemon lost the path, e.g. a deleted runtime directory).
+                // With live members it stays; reachable, it keeps its proof.
+                if observer.empty() && socket.gone() {
+                    return Ok(());
+                }
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
             Err(error) => return Err(error),
         };
-        if configure(&stream).is_err() {
+        // The polling listener hands out non-blocking connections on macOS;
+        // a request is read with the call timeout instead.
+        if stream.set_nonblocking(false).is_err() || configure(&stream).is_err() {
             continue;
         }
         let peer_pid = match peer(&stream) {
@@ -598,5 +648,77 @@ mod tests {
         assert!(!peer_is_parent(std::process::id(), &stale));
         assert!(parent_gone(&stale));
         assert!(!parent_gone(&me));
+    }
+
+    /// The listener polls, so an accepted connection starts out non-blocking
+    /// on macOS. A caller that is slow to send (a loaded machine, or one that
+    /// has only just been answered and connects again) must still be read with
+    /// the call timeout, not dropped because its bytes are not there yet.
+    #[test]
+    fn a_request_that_arrives_after_its_connection_is_still_answered() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let endpoint = dir.path().join("g").to_str().unwrap().to_owned();
+        let workload = WorkloadId::generate();
+        let (serving, served) = (endpoint.clone(), workload.clone());
+        std::thread::spawn(move || serve(&serving, &served));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match UnixStream::connect(&endpoint) {
+                Ok(stream) => break stream,
+                Err(error) => assert!(Instant::now() < deadline, "{error}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        configure(&stream).unwrap();
+        // Longer than the accept poll: the guardian holds the connection first.
+        std::thread::sleep(Duration::from_millis(200));
+        stream
+            .write_all(&encode_frame(&serde_json::to_value(Request::Inspect).unwrap()).unwrap())
+            .unwrap();
+        let reply: Reply = serde_json::from_value(decode_frame(&mut stream).unwrap()).unwrap();
+        assert_eq!(reply.workload_id, workload);
+        // This process is not the guardian's parent: refused, but answered.
+        assert!(reply.error.is_some());
+    }
+
+    #[test]
+    fn a_socket_is_gone_only_when_its_path_no_longer_leads_to_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("o").join("g");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"").unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let socket = SocketCleanup {
+            path: path.clone(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        assert!(!socket.gone());
+        // Unreadable is not gone.
+        let locked = fs::Permissions::from_mode(0o000);
+        fs::set_permissions(path.parent().unwrap(), locked).unwrap();
+        let unreadable = fs::symlink_metadata(&path).is_err();
+        let gone_while_unreadable = socket.gone();
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(unreadable, "this check needs a user the mode bits apply to");
+        assert!(!gone_while_unreadable);
+        // Another file under the same name is not this socket.
+        let stranger = dir.path().join("stranger");
+        fs::write(&stranger, b"").unwrap();
+        fs::rename(&stranger, &path).unwrap();
+        assert!(socket.gone());
+        fs::remove_file(&path).unwrap();
+        assert!(socket.gone());
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+        assert!(socket.gone());
+        fs::write(path.parent().unwrap(), b"").unwrap();
+        assert!(socket.gone(), "a file where the directory was");
+        // Its own cleanup must not remove what is not its socket.
+        drop(socket);
+        assert!(path.parent().unwrap().is_file());
     }
 }

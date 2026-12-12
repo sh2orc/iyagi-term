@@ -183,6 +183,7 @@ impl ExecSupervisor {
     ) -> Self {
         let ledger = ExecLedger::new(config);
         ledger.require_recovery();
+        let native_recovery = native_recovery::NativeRecovery::starting(&gate);
         Self {
             inner: Arc::new(SupervisorInner {
                 ledger,
@@ -191,7 +192,7 @@ impl ExecSupervisor {
                 host: Mutex::new(host),
                 live: Mutex::new(HashMap::new()),
                 recovery_guard: Mutex::new(()),
-                native_recovery: Mutex::new(Default::default()),
+                native_recovery: Mutex::new(native_recovery),
             }),
         }
     }

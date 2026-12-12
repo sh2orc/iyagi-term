@@ -230,7 +230,7 @@ mod imp {
         }))
     }
 
-    fn sysctl_string(name: &[u8]) -> Option<String> {
+    pub fn sysctl_string(name: &[u8]) -> Option<String> {
         let mut len = 0usize;
         let r = unsafe {
             libc::sysctlbyname(
@@ -299,6 +299,21 @@ pub fn boot_id() -> String {
 /// post-restart ownership restore there (spec `01-contracts.md` §1).
 pub fn boot_id_reliable() -> bool {
     boot_cached().1
+}
+
+/// An identifier of this machine that survives reboots (Linux
+/// `/etc/machine-id`, macOS hardware UUID), or `None` where none can be read.
+/// A boot id alone cannot tell this machine's reboot from another machine.
+pub fn machine_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let raw = std::fs::read_to_string("/etc/machine-id").ok();
+    #[cfg(target_os = "macos")]
+    let raw = imp::sysctl_string(b"kern.uuid\0");
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let raw: Option<String> = None;
+    let id = raw?;
+    let id = id.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 /// A macOS identity query that distinguishes confirmed absence from unreadable

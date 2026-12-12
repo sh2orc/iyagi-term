@@ -121,10 +121,10 @@ impl MissionService {
             }
             // A durable native group identity lets this daemon's recovery
             // reclaim, observe and (on cancellation) stop the older daemon's
-            // group, and only that observation may close the Exec. Nothing
-            // records a permanent recovery failure, so the user can only
-            // stand in for Execs without such an identity (or Runs without
-            // any Exec).
+            // group, and only that observation may close the Exec. Recovery
+            // withdraws the identity once its guardian and root are provably
+            // gone, so the user stands in only for Execs without one (or
+            // Runs without any Exec).
             if has_recoverable_group(exec) {
                 return Err(not_applicable(
                     "native recovery can still observe this process group; wait for its \

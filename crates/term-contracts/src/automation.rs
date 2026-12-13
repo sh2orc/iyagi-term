@@ -204,6 +204,10 @@ pub struct AutomationTargetState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub manual_fire: Option<AutomationFireReceipt>,
+    // 마지막 AI 쓰기에서 PTY에 Enter까지 전달했는지. 초안·진행 중·미확인은 생략한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_pty_submitted: Option<bool>,
 }
 
 /// 규칙 한 건(정의 + 상태 + 대상별 진행 상황).

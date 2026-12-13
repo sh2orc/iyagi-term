@@ -1,0 +1,57 @@
+.automation-delivery,
+.automation-delivery-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.automation-delivery {
+  flex: none;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.automation-delivery > div,
+.automation-delivery-row > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.automation-delivery > div {
+  max-height: 25vh;
+  overflow: auto;
+}
+
+.automation-delivery-row + .automation-delivery-row {
+  border-top: 1px solid var(--border);
+}
+
+.automation-delivery-row span {
+  display: block;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.automation-delivery button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.automation-target:has(.automation-delivery-last) {
+  flex-wrap: wrap;
+}
+
+.automation-delivery-last {
+  flex-basis: 100%;
+  font-weight: 600;
+}
+
+.automation-delivery-row strong {
+  display: block;
+  color: var(--accent);
+}

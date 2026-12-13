@@ -92,6 +92,7 @@ import { copyText } from "../missions/ResultImport";
 import { isAutomationDraftStale } from "./draftFreshness";
 import { sessionOutputRevision } from "../terminal/activity";
 import { AutomationRunBar } from "./AutomationRunBar";
+import { AutomationDelivery, deliveryLabel } from "./AutomationDelivery";
 import "./automation.css";
 
 /** 화면이 떠 있는 동안 목록을 다시 읽는 주기. */
@@ -1502,6 +1503,8 @@ export function AutomationPage({ client, handoffController }: {
         onStop={id => void runRuleAction(id, "pause")}
         headingRef={headingRef}
       />
+      <AutomationDelivery rules={rules} labelFor={labelFor} live={liveSessionIds}
+        onOpen={revealSession} headingRef={headingRef} />
       {unsupported || daemonOutdated ? (
         <p className="automation-notice" role="status">
           {t(unsupported ? "automation.unsupported" : "automation.daemonOutdated")}{" "}
@@ -3295,6 +3298,8 @@ function AiCompletion({ targets, name, labelFor }: {
         before.reason_code !== target.reason_code) changed = true;
       // CLI에 초안만 남긴 경우도 횟수에 포함된다.
       if (!before || target.fires <= before.fires || target.reason_code === "cli-draft") continue;
+      // 확인된 PTY 결과는 상단에서 Enter 여부와 함께 알린다.
+      if (typeof target.last_pty_submitted === "boolean") continue;
       messages.push(t("automation.list.aiComplete", {
         target: [name.trim(), labelFor(target.session_id)].filter(Boolean).join(" · "),
         n: target.fires,
@@ -3548,6 +3553,7 @@ const TargetRow = memo(function TargetRow(props: {
       : state.phase === "watching"
         ? t("automation.list.next", { time: formatDuration(Math.max(0, state.next_fire_at_ms - props.now), t) })
         : null;
+  const delivery = props.aiWriter && deliveryLabel(state, language);
   const last =
     state.last_fired_at_ms != null
       ? t("automation.list.last", { time: new Date(state.last_fired_at_ms).toLocaleTimeString(language) })
@@ -3603,6 +3609,7 @@ const TargetRow = memo(function TargetRow(props: {
       </span>
       {next ? <span className="automation-target-when">{next}</span> : null}
       {last ? <span className="automation-target-when">{last}</span> : null}
+      {delivery && <span className="automation-delivery-last">{delivery}</span>}
       {canRetryAi ? (
         <button type="button" disabled={props.busy}
           aria-label={actionLabel(t("automation.target.retry"))}

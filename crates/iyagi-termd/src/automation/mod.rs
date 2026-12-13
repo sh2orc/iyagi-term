@@ -645,6 +645,7 @@ struct TargetRt {
     fires: u32,
     clock: TargetClock,
     last_fired_wall: Option<u64>,
+    last_pty_submitted: Option<bool>,
     next_fire_mono: Option<u64>,
     /// 이미 알린 보류 이유(같은 보류를 두 번 알리지 않는다).
     held_notified: Option<&'static str>,
@@ -734,6 +735,7 @@ impl TargetRt {
                 ..TargetClock::default()
             },
             last_fired_wall: None,
+            last_pty_submitted: None,
             next_fire_mono: None,
             held_notified: None,
             fire_state: FireState::Idle,
@@ -772,6 +774,7 @@ impl TargetRt {
             fires: 0,
             clock: TargetClock::default(),
             last_fired_wall: None,
+            last_pty_submitted: None,
             next_fire_mono: None,
             held_notified: None,
             fire_state: FireState::Idle,
@@ -882,6 +885,7 @@ impl TargetRt {
             phase: self.phase,
             fires: self.fires,
             last_fired_at_ms: self.last_fired_wall,
+            last_pty_submitted: self.last_pty_submitted,
             next_fire_at_ms: self
                 .next_fire_mono
                 .map(|at| now_wall.saturating_add(at.saturating_sub(now_mono))),
@@ -1826,6 +1830,7 @@ fn step_target(
                     // 조건(문구·다음 차례·조용한 시간)은 터미널에 닿았을 때 쓴 것으로 친다 —
                     // 쓰지 못했거나 미룬 보냄은 다시 해야 한다.
                     t.fire_state = FireState::Running;
+                    t.last_pty_submitted = None;
                     out.fires.push(FireJob {
                         rule_id: rule.rule_id.clone(),
                         generation: t.generation,
@@ -2877,6 +2882,8 @@ fn apply_outcome(
                 }
             }
             t.last_fired_wall = Some(wall_now_ms());
+            // 초안도 횟수에는 포함된다. PTY 쓰기가 끝난 AI 작업만 실행 당시의 Enter 여부를 남긴다.
+            t.last_pty_submitted = (!drafted && job.writer.is_some()).then_some(job.submit);
             out.event(
                 rule,
                 if drafted {
@@ -7361,6 +7368,32 @@ mod tests {
             apply_outcome(rule, &mut targets[0], job, outcome, completed_at, &mut out);
         }
         out.events
+    }
+
+    #[test]
+    fn ai_delivery_reports_enter_only_for_confirmed_pty_writes() {
+        for (submit, result, expected) in [
+            (false, Ok(()), Some(false)),
+            (true, Ok(()), Some(true)),
+            (true, Err(CLI_DRAFT), None),
+            (true, Err("left-unsent"), None),
+            (true, Err("submit-timeout"), None),
+        ] {
+            let id = SessionId::generate();
+            let live = vec![terminal(&id, Some("codex"))];
+            let mut rt = ai_rule(&id);
+            rt.rule.spec.submit = submit;
+            assert!(ai_step(&mut rt, &live, 0).is_none());
+            let job = ai_step(&mut rt, &live, 60_000).unwrap();
+            rt.rule.spec.submit = !submit;
+            ai_finish(&mut rt, &job, FireOutcome::of(result), 60_100);
+            let state = rt.targets[0].state(60_100, 0);
+            assert_eq!(state.last_pty_submitted, expected);
+            if result.is_ok() {
+                assert!(ai_step(&mut rt, &live, 120_000).is_some());
+                assert_eq!(rt.targets[0].state(120_000, 0).last_pty_submitted, None);
+            }
+        }
     }
 
     /// AI API가 키·요청을 받지 않으면(다시 불러도 같다) 쉬었다 두드리지 않고 그 터미널을

@@ -57,6 +57,11 @@ for (const timing of ["prompt", "beforeEnter"] as const) {
     crossSave({ page, context }, timing));
 }
 
+for (const mode of ["insertOnly", "sendEnter"] as const) {
+  test(`두 탭의 AI 입력 결과가 실제 PTY의 Enter 전달 여부와 일치한다 (${mode})`, ({ page, context }) =>
+    crossSave({ page, context }, mode));
+}
+
 test("다른 탭에서 자동 입력을 끄면 작성 중이던 답은 검토용 초안으로만 남는다", ({ page, context }) =>
   crossSave({ page, context }, "manualOnly"));
 
@@ -209,7 +214,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -227,7 +232,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   const escape = recovery === "queuedEscape" || recovery === "escape" || recovery === "escapeOutput";
   const manualCommand = recovery === "userInstruction" || recovery === "userDone" || recovery === "userError";
   const promptChange = recovery === "queuedSubmit" || manualCommand || recovery === "keyboardRepl" || escape || recovery === "prompt" || recovery === "beforeEnter";
-  const race = promptChange || recovery === "manualOnly" || recovery === "late" || recovery === "typed" || recovery === "submitted";
+  const delivery = recovery === "insertOnly" || recovery === "sendEnter";
+  const race = delivery || promptChange || recovery === "manualOnly" || recovery === "late" || recovery === "typed" || recovery === "submitted";
   const stop = recovery === "headers" || recovery === "body";
   let disconnected = false;
   let replyAttempted = false;
@@ -366,7 +372,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       ...(broadcast ? { target: { kind: "sessions", session_ids: [session_id] }, max_fires: 1 } : { target: { kind: "all" } }),
       trigger: manualCommand || recovery === "escapeOutput"
         ? { kind: "output", phrase: "TRIGGER_AI" } : { kind: "idle", quiet_ms: 300_000 },
-      text: "", writer: { goal: "기존 목표" }, submit: true, pause_on_user_input: true,
+      text: "", writer: { goal: "기존 목표" }, submit: recovery !== "insertOnly", pause_on_user_input: true,
     } });
     expect(created.error).toBeUndefined();
     if (overlap) {
@@ -385,7 +391,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const outcomes: string[] = [];
     for (const tab of [page, runner]) {
       await prepare(tab);
-      if (switching) await bindFocused(tab, original);
+      if (switching || delivery) await bindFocused(tab, original);
       // 잠금 공유가 안 되고 두 번째 탭의 상태 조회도 늦는 동안 서버가 최종 판정한다.
       await tab.exposeFunction("listRules", async () => prior && tab === page && !peerResult
         ? prior : (await rpc(dir, "automation.list", {})).result);
@@ -1102,6 +1108,30 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       await send.press("Enter");
       await expect.poll(() => calls).toBe(1);
       await expect(peer).toContainText("AI가 다음 지시를 쓰는 중");
+      if (delivery) {
+        await runner.setViewportSize({ width: 390, height: 844 });
+        await expect(runner.locator(".automation-run-bar")).toBeVisible();
+        const submitted = recovery === "sendEnter";
+        answer();
+        await expect.poll(() => matches(submitted ? "SENT[review-ok-1]" : "LINE[review-ok-1]")).toBe(1);
+        for (const tab of [runner, page]) {
+          const banner = tab.locator(".automation-delivery");
+          await expect(banner).toBeInViewport({ ratio: 1 });
+          await expect(banner).toContainText(submitted ? "Enter 전송됨" : "Enter 미전송");
+          await expect(banner).not.toContainText("review-ok-1");
+          await expect(tab.locator(".automation-delivery-last")).toContainText(submitted ? "Enter 전송됨" : "Enter 미전송");
+        }
+        await runner.locator(".automation-delivery").getByRole("button", { name: "입력 결과 닫기" }).press("Enter");
+        await expect(runner.locator("#automation-title")).toBeFocused();
+        await page.locator(".automation-delivery").getByRole("button", { name: /^터미널 보기/ }).click();
+        await expect(page.locator(".automation-page")).toHaveCount(0);
+        expect((await current()).rules[0].targets[0]).toMatchObject({
+          session_id: original, fires: 1, last_pty_submitted: submitted,
+        });
+        expect(await matches("SENT[")).toBe(submitted ? 1 : 0);
+        expect(calls).toBe(1);
+        return;
+      }
       if (recovery === "manualOnly") {
         const stale = await rpc(dir, "automation.update", {
           rule_id: created.result.rule.rule_id, action: "pause_for_review", expected_rule_revision: "outdated",
@@ -1127,6 +1157,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       if (recovery === "manualOnly") {
         expect(await matches("LINE[review-ok-1]")).toBe(0);
         expect(target).toMatchObject({ session_id: original, phase: "paused", reason_code: "cli-draft" });
+        expect(target.last_pty_submitted).toBeUndefined();
+        for (const tab of [runner, page]) await expect(tab.locator(".automation-delivery")).toHaveCount(0);
         expect(snapshot.history.filter((e: { reason_code: string }) => e.reason_code === "cli-draft")).toMatchObject([
           { session_id: original, text: "review-ok-1" },
         ]);

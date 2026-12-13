@@ -90,3 +90,62 @@ it("적용 응답 유실 시 재전송 없이 편집 내용을 남기고 터미�
   expect(host.querySelector("textarea")?.value).toBe("original");
   expect(button("입력줄에 적용")).toBeUndefined();
 });
+
+function pressTab(shiftKey = false) {
+  const event = new KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true, cancelable: true });
+  act(() => { document.activeElement!.dispatchEvent(event); });
+  expect(event.defaultPrevented).toBe(true);
+}
+
+it("적용 버튼에 초점이 있을 때 입력줄이 바뀌면 상태 안내를 거쳐 편집 칸으로 돌아온다", () => {
+  const { host, button, update, render, rule, target } = setup();
+  const dialog = host.querySelector("dialog")!;
+  // The DOM stub for showModal does not set the native open attribute.
+  dialog.open = true;
+  const editor = host.querySelector("textarea")!;
+  const status = host.querySelector('[role="status"]')!;
+  expect(dialog.getAttribute("aria-modal")).toBe("true");
+  expect(editor.getAttribute("aria-describedby")).toBe(status.id);
+  expect(status.getAttribute("aria-live")).toBe("polite");
+  editor.focus();
+  pressTab(true);
+  expect(document.activeElement).toBe(button("입력줄에 적용"));
+  render({ ...rule, targets: [{ ...target, draft_stale: true }] });
+  expect(document.activeElement).toBe(status);
+  expect(status.textContent).toContain("바뀌어");
+  pressTab();
+  expect(document.activeElement).toBe(editor);
+  pressTab(true);
+  expect(document.activeElement).toBe(button("초안 버리기"));
+  pressTab();
+  expect(document.activeElement).toBe(editor);
+  pressTab(true);
+  render({ ...rule, targets: [{ ...target, draft_id: "next" }] });
+  expect(document.activeElement).toBe(status);
+  pressTab();
+  expect(document.activeElement).toBe(editor);
+  expect(update).not.toHaveBeenCalled();
+});
+
+it("처리 중에는 Tab으로 벗어나지 않고 완료 후에는 닫기 한 곳에서 양방향으로 순환한다", async () => {
+  const { host, button, update } = setup();
+  let finish!: () => void;
+  update.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+  const dialog = host.querySelector("dialog")!;
+  const status = host.querySelector('[role="status"]')!;
+  act(() => { button("초안 버리기").click(); });
+  expect(status.textContent).toContain("처리 중");
+  dialog.tabIndex = -1;
+  dialog.focus();
+  pressTab();
+  pressTab(true);
+  expect(dialog.contains(document.activeElement)).toBe(true);
+  await act(async () => { finish(); });
+  expect(status.textContent).toContain("버렸습니다");
+  const close = button("닫기");
+  close.focus();
+  pressTab();
+  pressTab(true);
+  expect(document.activeElement).toBe(close);
+  expect(update).toHaveBeenCalledTimes(1);
+});

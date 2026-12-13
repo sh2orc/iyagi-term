@@ -7,6 +7,7 @@ import { sessionOutputRevision } from "../terminal/activity";
 import type { TerminalRegistry } from "../terminal/registry";
 import type { AutomationPageClient } from "./AutomationPage";
 import { useAutomationStore } from "./automationStore";
+import { containDraftTab, useDraftFocusRecovery } from "./draftReviewFocus";
 import "./automationDraftReview.css";
 
 const labels = {
@@ -100,6 +101,8 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
     if (result) dialog.current?.focus();
   }, [result]);
 
+  useDraftFocusRecovery(dialog, result === null && !!stale, !!current);
+
   function close() {
     dialog.current?.close();
     onClose();
@@ -129,7 +132,8 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
   }
 
   return (
-    <dialog ref={dialog} className="automation-draft-review" aria-labelledby={title}
+    <dialog aria-modal="true" onKeyDownCapture={containDraftTab}
+      ref={dialog} className="automation-draft-review" aria-labelledby={title}
       onKeyDown={e => e.stopPropagation()} onCancel={e => { e.preventDefault(); if (!busy) close(); }}>
       <h2 id={title}>{copy.title} · {label}</h2>
       {!settled && <>
@@ -144,7 +148,7 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
         {text !== draft.original && <div>{copy.changed} <button type="button" disabled={busy}
           onClick={() => { setText(draft.original); editor.current?.focus(); }}>{copy.restore}</button></div>}
       </>}
-      <p id={title + "-status"} role="status">{result ? copy[result] : stale ? copy.stale : !valid ? copy.invalid : copy.hint}</p>
+      <p id={title + "-status"} role="status" aria-live="polite">{result ? copy[result] : stale ? copy.stale : !valid ? copy.invalid : copy.hint}</p>
       <footer>
         <button type="button" disabled={busy} onClick={close}>{settled ? copy.close : copy.back}</button>
         {!settled && result !== "unknown" && <>

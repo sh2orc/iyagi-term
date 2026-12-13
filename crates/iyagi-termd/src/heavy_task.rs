@@ -84,6 +84,19 @@ pub(crate) struct HeavyWatch {
 }
 
 impl HeavyWatch {
+    // 첫 CPU 표본에는 차분값이 없다. 같은 미측정 표본을 연속으로 봐도 새 작업을
+    // 알리지 않는다. 이미 확인한 작업은 계측이 잠시 끊겨도 그대로 둔다.
+    fn observe_cpu(
+        &mut self,
+        found: Option<&'static str>,
+        cores: Option<f64>,
+    ) -> Option<&'static str> {
+        self.step(
+            found,
+            cores.map_or(self.active, |value| value >= BUSY_CORES),
+        )
+    }
+
     /// 이번 틱의 관찰을 더하고, 지금 알릴 작업을 돌려준다.
     fn step(&mut self, found: Option<&'static str>, busy: bool) -> Option<&'static str> {
         let Some(tool) = found else {
@@ -103,9 +116,8 @@ impl HeavyWatch {
     }
 }
 
-/// 이 셸이 지금 CPU를 쓰는가. 재지 못했으면 바쁜 것으로 본다 — 작업이 있는 것은
-/// 이미 확인했고, 시작을 늦추는 쪽에 상한이 있다.
-fn is_busy(state: &DaemonState, workload_id: &WorkloadId) -> bool {
+/// 셸의 유효한 CPU 사용량. 첫 표본과 측정 실패를 실제 부하와 구분한다.
+fn cpu_cores(state: &DaemonState, workload_id: &WorkloadId) -> Option<f64> {
     let usage = state.usage_cache.lock().unwrap_or_else(|p| p.into_inner());
     usage
         .get(workload_id)
@@ -117,7 +129,6 @@ fn is_busy(state: &DaemonState, workload_id: &WorkloadId) -> bool {
             )
         })
         .and_then(|cpu| cpu.value)
-        .is_none_or(|cores| cores >= BUSY_CORES)
 }
 
 /// 셸마다 무거운 작업을 다시 보고, 바뀐 셸만 `workload.changed`로 알린다.
@@ -132,11 +143,11 @@ pub(crate) fn observe(
         let found = trees
             .get(root)
             .and_then(|tree| tree.iter().find_map(heavy_tool));
-        let busy = found.is_some() && is_busy(state, workload_id);
+        let cores = found.and_then(|_| cpu_cores(state, workload_id));
         let task = watched
             .entry(workload_id.clone())
             .or_default()
-            .step(found, busy);
+            .observe_cpu(found, cores);
         let Some(entry) = state.workload_entry(workload_id) else {
             continue;
         };
@@ -257,6 +268,23 @@ mod tests {
         assert_eq!(watch.step(Some("cargo"), true), Some("cargo"));
         assert_eq!(watch.step(None, false), None);
         assert_eq!(watch.step(Some("vitest"), true), None);
+    }
+
+    #[test]
+    fn missing_cpu_samples_do_not_start_or_interrupt_a_build() {
+        let mut watch = HeavyWatch::default();
+        let tool = Some("cargo");
+        for _ in 0..=BUSY_TICKS {
+            assert_eq!(watch.observe_cpu(tool, None), None);
+        }
+        assert_eq!(watch.observe_cpu(tool, Some(1.0)), None);
+        assert_eq!(watch.observe_cpu(tool, None), None);
+        assert_eq!(watch.observe_cpu(tool, Some(1.0)), None);
+        assert_eq!(watch.observe_cpu(tool, Some(1.0)), tool);
+        for _ in 0..=QUIET_TICKS {
+            assert_eq!(watch.observe_cpu(tool, None), tool);
+        }
+        assert_eq!(watch.observe_cpu(None, None), None);
     }
 
     #[test]

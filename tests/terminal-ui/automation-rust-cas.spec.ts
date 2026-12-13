@@ -113,6 +113,9 @@ for (const mode of ["newShell", "execShell"] as const) {
     crossSave({ page, context }, mode));
 }
 
+test("AI 실행 접수 직후 같은 터미널로 재접속해도 이전 예약을 제출하지 않는다", ({ page, context }) =>
+  crossSave({ page, context }, "reconnect"));
+
 for (const timing of ["switch", "retarget", "join", "takeover", "takeoverEnter", "reattach"] as const) {
   test(`터미널 전환 중 지연된 AI 요청은 처음 확인한 세션 밖으로 보내지 않는다 (${timing})`, ({ page, context }) =>
     crossSave({ page, context }, timing));
@@ -203,7 +206,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -217,7 +220,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   const overlap = recovery === "lateRequest" || recovery === "owner" || recovery === "ownerPause";
   const takeover = recovery === "takeover" || recovery === "takeoverEnter" || recovery === "reattach";
   const endingSession = recovery === "expired" || recovery === "closing";
-  const switching = takeover || recovery === "switch" || recovery === "retarget" || recovery === "join" || endingSession;
+  const switching = recovery === "reconnect" || takeover || recovery === "switch" || recovery === "retarget" || recovery === "join" || endingSession;
   const escape = recovery === "queuedEscape" || recovery === "escape" || recovery === "escapeOutput";
   const manualCommand = recovery === "userInstruction" || recovery === "userDone" || recovery === "userError";
   const promptChange = manualCommand || recovery === "keyboardRepl" || escape || recovery === "prompt" || recovery === "beforeEnter";
@@ -699,6 +702,36 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       const peer = page.locator(".automation-rule");
       const joinedBeforeAccept = recovery === "join";
       const writer = randomUUID();
+      if (recovery === "reconnect") {
+        const attach = { session_id: original, view_id: writer, access: "writer" };
+        const first = await sessionControl(dir);
+        const next = await sessionControl(dir);
+        connections.push(first, next);
+        await runner.exposeFunction("controlSession", first.request);
+        await page.exposeFunction("controlSession", next.request);
+        await controlInTab(runner, "session.attach", attach);
+        release();
+        await send.press("Enter");
+        await expect.poll(() => outcomes[0], { intervals: [5, 10] }).toBe("accepted");
+        // 작성 시작을 기다리지 않는다. 같은 view_id로 복원해도 새 연결의 epoch다.
+        first.socket.destroy();
+        await runner.close();
+        await controlInTab(page, "session.attach", attach);
+        answer();
+        await expect.poll(async () => (await current()).rules[0].targets[0].manual_fire?.status).toBe("cancelled");
+        await page.evaluate(p => window.__mockDaemon!.client.automationUpdate(p), requests[0]);
+        const snapshot = await current();
+        expect(snapshot.rules[0].targets[0]).toMatchObject({
+          session_id: original, phase: "paused", fires: 0, reason_code: "ai-owner-changed",
+          manual_fire: { request_id: requests[0].request_id, status: "cancelled" },
+        });
+        expect(JSON.stringify(snapshot)).not.toContain("review-ok-");
+        expect(await matches("LINE[")).toBe(0);
+        expect(await matches("SENT[")).toBe(0);
+        await expect(peer.getByRole("alert")).toContainText("입력 권한이 바뀌어");
+        await expect(peer.getByRole("button", { name: /^재개/ })).toBeEnabled();
+        return;
+      }
       const reader = randomUUID();
       if (takeover) {
         // 실행 탭이 쓰던 A 세션을 다른 탭은 아직 읽기만 한다.

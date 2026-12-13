@@ -662,6 +662,7 @@ struct TargetRt {
     /// "지금 보내기": 다음 틱에 조건·쉬는 시간을 건너뛰고 한 번 보낸다(안전장치는 그대로).
     fire_now: bool,
     armed_generation: Option<u64>,
+    armed_owner: Option<WriterLease>,
     manual_fire: Option<AutomationFireReceipt>,
     /// 이 대상을 세운 차례(규칙을 고쳐 대상을 새로 세우면 바뀐다) — 그 전에 떠난 보냄의
     /// 결과를 새 대상의 것으로 세지 않는다.
@@ -712,6 +713,7 @@ impl TargetRt {
         // 다음 틱까지의 취소도 받는다. 같은 예약에 합쳐진 연속 누름은 취소를 되돌리지 않는다.
         if !self.fire_now {
             self.armed_generation = Some(next_generation());
+            self.armed_owner = None;
             self.fire_now = true;
         }
     }
@@ -742,6 +744,7 @@ impl TargetRt {
             stalls: 0,
             fire_now: false,
             armed_generation: None,
+            armed_owner: None,
             manual_fire: None,
             generation: next_generation(),
             agent_pid: None,
@@ -779,6 +782,7 @@ impl TargetRt {
             stalls: 0,
             fire_now: false,
             armed_generation: None,
+            armed_owner: None,
             manual_fire: None,
             generation: next_generation(),
             agent_pid: None,
@@ -1163,6 +1167,7 @@ impl AiRequest {
 }
 
 struct WriterJob {
+    armed_owner: Option<WriterLease>,
     request: AiRequest,
     /// 작성을 시작한 AI 연결 세대 — 설정을 바꾸거나 지우면 이전 호출의 답을 버린다.
     config_generation: u64,
@@ -1788,6 +1793,7 @@ fn step_target(
                         text.to_string()
                     };
                     let writer = spec.writer.as_ref().map(|writer| WriterJob {
+                        armed_owner: t.armed_owner.take(),
                         request: AiRequest {
                             generation: 0, // 실행 확정 시 엔진 잠금 안에서 발급한다.
                             armed_generation: if forced { t.armed_generation.take() } else { None },
@@ -1934,6 +1940,38 @@ fn hold_target(rule: &AutomationRule, t: &mut TargetRt, reason: &'static str, ou
         t.phase = AutomationTargetPhase::Paused;
         t.reason = Some(failure);
         t.held_notified = None;
+    }
+}
+
+// 수동 예약과 실제 작성 사이에 writer가 다시 붙으면 같은 view_id라도 새 권한이다.
+#[derive(Clone)]
+struct WriterLease {
+    session: std::sync::Weak<SessionEntry>,
+    view: Option<ViewId>,
+    epoch: String,
+}
+
+impl WriterLease {
+    fn capture(session: &Arc<SessionEntry>) -> Self {
+        let owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
+        Self {
+            session: Arc::downgrade(session),
+            view: owner.clone(),
+            epoch: session.current_epoch(),
+        }
+    }
+
+    fn matches(&self, turn: &AiTurn) -> bool {
+        self.session.ptr_eq(&Arc::downgrade(&turn.session))
+            && self.view == turn.owner
+            && self.epoch == turn.epoch
+    }
+}
+
+impl WriterJob {
+    fn owns_turn(&self, turn: &AiTurn) -> bool {
+        self.request.armed_generation.is_none()
+            || self.armed_owner.as_ref().is_some_and(|lease| lease.matches(turn))
     }
 }
 
@@ -2092,7 +2130,12 @@ fn run_job_with(
         let Some(shell) = shell::Incarnation::capture(&actor) else {
             return FireOutcome::of(Err(AI_SHELL_CHANGED));
         };
-        Some(AiTurn::capture(&session, ai.request.clone(), shell, || actor.input_revision()))
+        let turn = AiTurn::capture(&session, ai.request.clone(), shell, || actor.input_revision());
+        // 이후 본문과 Enter 큐 등록은 이 turn의 권한과 실행 세대를 다시 검사한다.
+        if !ai.owns_turn(&turn) {
+            return FireOutcome::of(Err(AI_OWNER_CHANGED));
+        }
+        Some(turn)
     } else {
         None
     };
@@ -3435,6 +3478,14 @@ fn update_rule(
                 &mut out,
             )?,
             None => {}
+        }
+        // 접수를 알리기 전에 예약에 권한을 묶는다. 기존 예약에 합쳐진 요청은 갱신하지 않는다.
+        if (fire_now || single_write) && rt.rule.spec.writer.is_some() {
+            for t in &mut rt.targets {
+                if t.fire_now && t.armed_owner.is_none() {
+                    t.armed_owner = state.session(&t.session_id).as_ref().map(WriterLease::capture);
+                }
+            }
         }
         // "지금 보내기"는 정의도 상태도 바꾸지 않는다 — 저장·변경 알림 없이 다음 틱에 맡긴다.
         // 재생성도 정의와 저장 상태를 바꾸지 않고 다음 틱의 작성만 예약한다.
@@ -6685,6 +6736,37 @@ mod tests {
         let error = check_fire_generation(&engine.latest_ai, &[other.clone(), id], &shown).unwrap_err();
         assert_eq!(reason_of(&error), "automation_request_superseded");
         assert!(check_fire_generation(&engine.latest_ai, &[other], "0").is_ok());
+    }
+
+    #[test]
+    fn queued_ai_send_does_not_inherit_a_reconnected_writers_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = SessionId::generate();
+        let (session, _journal, _) = crate::sessions::journal_release_tests::session_entry(
+            dir.path(), &id,
+        );
+        let live = [terminal(&id, None)];
+        let mut rt = ai_rule(&id);
+        let mut out = Outbox::default();
+        let writer = ViewId::generate();
+        *session.owner_view.lock().unwrap() = Some(writer.clone());
+        fire_now_targets(&mut rt, &live, 1_000, &mut out, None, None).unwrap();
+        rt.targets[0].armed_owner = Some(WriterLease::capture(&session));
+        let capture = || AiTurn::capture(
+            &session, AiRequest::default(), shell::Incarnation::default(), || 0,
+        );
+        let original = capture();
+        *session.owner_view.lock().unwrap() = None;
+        let detached = capture();
+        *session.epoch.lock().unwrap() = "reconnected".into();
+        *session.owner_view.lock().unwrap() = Some(writer);
+        // ID 없는 중복 요청도 예약을 새 writer에게 넘기지 않는다.
+        fire_now_targets(&mut rt, &live, 1_001, &mut out, None, None).unwrap();
+        let job = ai_step(&mut rt, &live, 5_000).unwrap();
+        let ai = job.writer.unwrap();
+        assert!(ai.owns_turn(&original));
+        assert!(!ai.owns_turn(&detached));
+        assert!(!ai.owns_turn(&capture()));
     }
 
     #[test]

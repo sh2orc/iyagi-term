@@ -377,6 +377,7 @@ impl Engine {
             rule,
             rule_revision,
             fire_generation,
+            applied_draft_key: None,
         }
     }
 
@@ -3302,12 +3303,12 @@ pub fn update(
     params: AutomationUpdateParams,
 ) -> Result<AutomationRuleSnapshot, RpcError> {
     ensure_loaded(state)?;
-    if matches!(params.action, Some(AutomationAction::ApplyDraft | AutomationAction::DiscardDraft))
+    if matches!(params.action, Some(AutomationAction::ApplyDraft | AutomationAction::DraftStatus | AutomationAction::DiscardDraft))
         || (params.action == Some(AutomationAction::Regenerate) && params.draft_id.is_some())
     {
         return draft::resolve(state, params);
     }
-    if params.draft_id.is_some() || params.draft_text.is_some() || params.draft_confirmation_sha256.is_some() {
+    if params.draft_id.is_some() || params.draft_apply_key.is_some() || params.draft_text.is_some() || params.draft_confirmation_sha256.is_some() {
         return Err(invalid("draft fields require a draft action"));
     }
     let Some(id) = params.request_id.clone() else {
@@ -3472,7 +3473,7 @@ fn update_rule(
             edit_with_fence(rt, spec, &live, now, &mut out);
         }
         match params.action {
-            Some(AutomationAction::ApplyDraft | AutomationAction::DiscardDraft) => unreachable!(),
+            Some(AutomationAction::ApplyDraft | AutomationAction::DraftStatus | AutomationAction::DiscardDraft) => unreachable!(),
             Some(AutomationAction::Pause) => rt.pause()?,
             Some(AutomationAction::PauseForReview) => rt.pause_writes(true)?,
             Some(AutomationAction::Resume) => resume(rt, now),

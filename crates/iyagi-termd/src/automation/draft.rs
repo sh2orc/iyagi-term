@@ -1,5 +1,6 @@
 //! One-shot, explicit insertion of a paused AI draft. No paste wrappers or Enter.
 use super::*;
+use term_storage::draft_receipts::DraftReceipt;
 use term_pty::actor::{ActorError, InputReply};
 
 pub(super) struct Draft {
@@ -120,34 +121,165 @@ fn ready(id: &SessionId, now: u64) -> bool {
     .is_none()
 }
 
+fn unknown() -> RpcError {
+    RpcError::new(
+        ErrorCode::InputOutcomeUnknown,
+        "check terminal before typing",
+    )
+}
+
+// Coalesce concurrent callers without holding ENGINE or a session lock over
+// disk IO. The unique row, not this process-local set, fences restarted daemons.
+struct Applying(String);
+static APPLYING: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+impl Applying {
+    fn begin(token: &str) -> Result<Self, RpcError> {
+        if !APPLYING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(token.to_owned())
+        {
+            return Err(RpcError::new(ErrorCode::Busy, "draft insert pending"));
+        }
+        Ok(Self(token.to_owned()))
+    }
+}
+impl Drop for Applying {
+    fn drop(&mut self) {
+        APPLYING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
+    }
+}
+
 pub(super) fn resolve(
     state: &Arc<DaemonState>,
     params: AutomationUpdateParams,
 ) -> Result<AutomationRuleSnapshot, RpcError> {
+    use sha2::{Digest, Sha256};
+    use term_storage::draft_receipts::Outcome;
+
     let apply = params.action == Some(AutomationAction::ApplyDraft);
+    let lookup = params.action == Some(AutomationAction::DraftStatus);
     let id = params.session_id.as_ref().ok_or_else(changed)?;
     let token = params.draft_id.as_ref().ok_or_else(changed)?;
+    let revision = params
+        .expected_rule_revision
+        .as_deref()
+        .ok_or_else(changed)?;
     if params.spec.is_some()
         || params.request_id.is_some()
         || params.expected_session_ids.is_some()
         || params.expected_fire_generation.is_some()
-        || params.expected_rule_revision.is_none()
         || apply != params.draft_text.is_some()
+        || lookup != params.draft_apply_key.is_some()
         || (!apply && params.draft_confirmation_sha256.is_some())
         || params.draft_text.as_deref().is_some_and(|s| !valid_line(s))
     {
         return Err(invalid("invalid draft action or single-line input"));
     }
-    if let Some(text) = params.draft_text.as_deref() {
+    let key = if let Some(text) = params.draft_text.as_deref() {
         check_confirmation(token, text, params.draft_confirmation_sha256.as_deref())?;
+        apply_key(token, text)
+    } else if let Some(key) = &params.draft_apply_key {
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid("invalid draft receipt key"));
+        }
+        key.clone()
+    } else {
+        return resolve_live(state, params, None);
+    };
+    if uuid::Uuid::parse_str(token).is_err() {
+        return Err(changed());
     }
+    let _applying = Applying::begin(token)?;
+    let binding = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&(&params.rule_id, id, revision, &key)).map_err(unavailable)?
+        )
+    );
+    let path = state.paths.db().with_file_name("draft-receipts.db");
+    let receipt = DraftReceipt::open(&path, token, &binding).map_err(unavailable)?;
+    match receipt.outcome().map_err(unavailable)? {
+        Outcome::Conflict => return Err(changed()),
+        Outcome::Uncertain => return Err(unknown()),
+        Outcome::Applied => {
+            // Return the historical receipt separately. A restart rotates the
+            // revision and can replace every target of the current rule.
+            let context = draft_context_times();
+            let lock = engine();
+            let e = lock.as_ref().ok_or_else(changed)?;
+            let rt = e
+                .rules
+                .iter()
+                .find(|r| r.rule.rule_id == params.rule_id)
+                .ok_or_else(changed)?;
+            let rule = snapshot_with_context(rt, state.now_ms(), wall_now_ms(), &context);
+            let mut result = e.versioned(rule);
+            result.applied_draft_key = Some(key);
+            return Ok(result);
+        }
+        Outcome::Missing if lookup => return Err(unknown()),
+        Outcome::Missing => {}
+    }
+    // Reject invented tokens before allocating durable rows. Revalidate all
+    // live guards after commit, before handing ownership to the PTY actor.
+    {
+        let lock = engine();
+        let e = lock.as_ref().ok_or_else(changed)?;
+        check_fire_revision(
+            e.rule_revisions.get(&params.rule_id).map(String::as_str),
+            Some(revision),
+        )?;
+        let live = e
+            .rules
+            .iter()
+            .find(|r| r.rule.rule_id == params.rule_id)
+            .and_then(|r| r.targets.iter().find(|t| t.session_id == *id))
+            .and_then(|t| t.review_draft.as_ref());
+        if !live.is_some_and(|draft| draft.id == *token) {
+            return Err(changed());
+        }
+    }
+    if !receipt.claim().map_err(unavailable)? {
+        return Err(unknown());
+    }
+    let mut insert = Insert {
+        receipt,
+        key,
+        queued: false,
+    };
+    let result = resolve_live(state, params, Some(&mut insert));
+    if !insert.queued && !matches!(insert.receipt.release_unqueued(), Ok(true)) {
+        return Err(unknown());
+    }
+    result
+}
+
+struct Insert {
+    receipt: DraftReceipt,
+    key: String,
+    queued: bool,
+}
+
+fn resolve_live(
+    state: &Arc<DaemonState>,
+    params: AutomationUpdateParams,
+    insert: Option<&mut Insert>,
+) -> Result<AutomationRuleSnapshot, RpcError> {
+    let apply = insert.is_some();
+    let id = params.session_id.as_ref().ok_or_else(changed)?;
+    let token = params.draft_id.as_ref().ok_or_else(changed)?;
     let now = state.now_ms();
     let context = draft_context_times();
     let session = state.session(id);
     let actor = session
         .as_ref()
         .and_then(|s| actor_for(state, &s.workload_id));
-    let key = params.draft_text.as_deref().map(|text| apply_key(token, text));
     let blocked = apply
         && (!ready(id, now)
             || session
@@ -171,31 +303,6 @@ pub(super) fn resolve(
         e.rule_revisions.get(&params.rule_id).map(String::as_str),
         params.expected_rule_revision.as_deref(),
     )?;
-    // A completed write itself makes the input line dirty. Resolve duplicates
-    // before the live write guards, under the same lock as the claim below.
-    if let Some(key) = &key {
-        if let Some(rt) = e.rules.iter().find(|r| r.rule.rule_id == params.rule_id) {
-            let prior = rt.targets.iter().find(|t| {
-                t.session_id == *id && t.draft_apply_key.as_ref() == Some(key)
-            });
-            match prior.and_then(|t| t.reason) {
-                Some("ai-draft-applied") => {
-                    let rule = snapshot_with_context(rt, now, wall_now_ms(), &context);
-                    return Ok(e.versioned(rule));
-                }
-                Some("ai-draft-applying") => {
-                    return Err(RpcError::new(ErrorCode::Busy, "draft insert pending"));
-                }
-                Some("ai-draft-unknown") => {
-                    return Err(RpcError::new(
-                        ErrorCode::InputOutcomeUnknown,
-                        "check terminal before typing",
-                    ));
-                }
-                _ => {}
-            }
-        }
-    }
     if blocked {
         return Err(changed());
     }
@@ -289,7 +396,9 @@ pub(super) fn resolve(
     let shell = d.shell.clone();
     let request = d.request.clone();
     let weak = Arc::downgrade(&actor);
-    t.draft_apply_key = key;
+    let insert = insert.ok_or_else(changed)?;
+    insert.queued = true;
+    t.draft_apply_key = Some(insert.key.clone());
     t.reason = Some("ai-draft-applying");
     let reply = actor.write_reviewed_input_await(
         &format!("draft-{token}"),
@@ -306,13 +415,20 @@ pub(super) fn resolve(
         },
     );
     let written = matches!(reply, Ok(InputReply::Written {bytes}) if bytes as usize == text.len());
-    let uncertain = !written && matches!(reply, Ok(_) | Err(ActorError::InputOutcomeUnknown));
+    // Only a full write followed by a durable completion is confirmed.
+    // Leave the original reservation intact on any ambiguous outcome.
+    let confirmed = written && matches!(insert.receipt.complete(), Ok(true));
+    let uncertain = (written && !confirmed)
+        || (!written && matches!(reply, Ok(_) | Err(ActorError::InputOutcomeUnknown)));
     // These failures abort dedup admission before the chunk reaches the PTY.
     let retryable = matches!(
         reply,
         Err(ActorError::InputStalled { .. }
             | ActorError::Input(term_pty::input::InputQueueError::QueueFull { .. }))
     );
+    if retryable {
+        insert.queued = false;
+    }
     if written {
         note_client_input(state, &session, text.as_bytes());
     }
@@ -333,8 +449,8 @@ pub(super) fn resolve(
     {
         if written || uncertain {
             t.review_draft = None;
-            t.last_pty_submitted = written.then_some(false);
-            t.reason = Some(if written {
+            t.last_pty_submitted = confirmed.then_some(false);
+            t.reason = Some(if confirmed {
                 "ai-draft-applied"
             } else {
                 "ai-draft-unknown"
@@ -358,7 +474,9 @@ pub(super) fn resolve(
         return Err(changed());
     }
     let rule = snapshot_with_context(rt, state.now_ms(), wall_now_ms(), &context);
-    Ok(e.versioned(rule))
+    let mut result = e.versioned(rule);
+    result.applied_draft_key = Some(insert.key.clone());
+    Ok(result)
 }
 
 #[cfg(test)]

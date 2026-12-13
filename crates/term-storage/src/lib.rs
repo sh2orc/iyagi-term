@@ -17,6 +17,7 @@
 //! Sensitive launch inputs (argv/env) are never persisted; only the request
 //! fingerprint, policy, and lifecycle metadata are stored (spec §6).
 
+pub mod draft_receipts;
 mod enums;
 pub mod error;
 mod ids;

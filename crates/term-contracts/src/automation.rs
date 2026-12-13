@@ -303,6 +303,10 @@ pub struct AutomationRuleSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub fire_generation: Option<String>,
+    // Receipt for this RPC only. The current targets may belong to a new daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub applied_draft_key: Option<String>,
 }
 
 /// `automation.create`·`automation.update` result.
@@ -346,6 +350,8 @@ pub enum AutomationAction {
     CancelEdited,
     /// 멈춘 규칙의 검토용 초안을 한 줄만 입력한다. Enter는 보내지 않는다.
     ApplyDraft,
+    /// 이전 적용 기록만 조회한다. 초안 원문이나 PTY 쓰기 권한은 받지 않는다.
+    DraftStatus,
     /// 해당 초안만 버린다. 규칙은 계속 멈춰 둔다.
     DiscardDraft,
 }
@@ -389,6 +395,10 @@ pub struct AutomationUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub draft_confirmation_sha256: Option<String>,
+    // Digest of the exact reviewed edit for draft_status only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub draft_apply_key: Option<String>,
 }
 
 /// `automation.delete` params.

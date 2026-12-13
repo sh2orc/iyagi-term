@@ -215,6 +215,21 @@ fn exercise_writer(rate_limited: bool, transfer: bool) {
         .unwrap();
     assert_eq!(found["matches"], json!([]));
 
+    // Fail the write-ahead commit. Even an otherwise valid edit must not
+    // reach the PTY or consume the review while durability is unavailable.
+    let db = rusqlite::Connection::open(daemon.data_dir.join("data/draft-receipts.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_claim BEFORE INSERT ON receipts
+         BEGIN SELECT RAISE(ABORT, 'claim failed'); END;",
+    ).unwrap();
+    let mut refused = action.clone();
+    refused["draft_text"] = json!("must-not-arrive");
+    let error = pane.request("automation.update", refused).unwrap_err();
+    assert_eq!(error["code"], "DAEMON_UNAVAILABLE");
+    db.execute_batch("DROP TRIGGER fail_claim").unwrap();
+    let unchanged = control.request("automation.list", json!({})).unwrap();
+    assert_eq!(unchanged["rules"][0]["targets"][0]["draft_id"], target["draft_id"]);
+
     // Lose the first reply, then replay over a different connection. The
     // terminal is now dirty, but a receipt lookup needs no new write.
     let applied = pane.request("automation.update", action.clone()).unwrap();
@@ -226,6 +241,20 @@ fn exercise_writer(rate_limited: bool, transfer: bool) {
     assert_eq!(first["applied_draft_key"], repeated["applied_draft_key"]);
     assert_eq!(first["applied_draft_key"].as_str().unwrap().len(), 64);
     assert!(!replay.to_string().contains("edited line"));
+    assert_eq!(replay["rule"]["applied_draft_key"], first["applied_draft_key"]);
+    let mut lookup = action.clone();
+    lookup["action"] = json!("draft_status");
+    lookup["draft_apply_key"] = first["applied_draft_key"].clone();
+    assert!(control.request("automation.update", lookup.clone()).is_err());
+    lookup.as_object_mut().unwrap().remove("draft_text");
+    let status = control.request("automation.update", lookup.clone()).unwrap();
+    assert_eq!(status["rule"]["applied_draft_key"], first["applied_draft_key"]);
+    lookup["session_id"] = json!(uuid_v4());
+    assert!(control.request("automation.update", lookup).is_err());
+    let found = control.request(
+        "session.search", json!({"session_id":session,"query":"must-not-arrive"}),
+    ).unwrap();
+    assert_eq!(found["matches"], json!([]));
     for (key, value) in [
         ("draft_id", "other"),
         ("draft_text", "edited line "),

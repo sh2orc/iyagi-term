@@ -326,3 +326,38 @@ it("위험한 편집값은 재시도할 때도 다시 확인한다", async () =>
   await act(async () => { button("위험을 확인하고 입력").click(); });
   expect(update.mock.calls[1]).toEqual(update.mock.calls[0]);
 });
+
+it("데몬 재시작 후 이전 편집의 해시만 조회하고 원래 터미널의 완료 기록을 구분한다", async () => {
+  const { host, button, update, render, rule } = setup();
+  const edit = "edited command";
+  setDraft(host, edit);
+  update.mockRejectedValueOnce({ code: "DAEMON_UNAVAILABLE" });
+  await act(async () => { button("입력줄에 적용").click(); });
+  render({ ...rule, rule_revision: "after-restart", targets: [] });
+  expect(button("같은 초안 적용 재시도")).toBeUndefined();
+  const key = sha256Hex(new TextEncoder().encode("apply_draft\0one\0" + edit));
+  update.mockResolvedValueOnce({ rule_id: "r", applied_draft_key: key });
+  const check = button("적용 기록만 확인");
+  await act(async () => { check.click(); check.click(); });
+  expect(update.mock.calls.slice(1)).toEqual([[{
+    action: "draft_status", draft_apply_key: key, draft_id: "one",
+    rule_id: "r", session_id: "s", expected_rule_revision: "v",
+  }]]);
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("원래 터미널에 적용한 기록");
+  expect(button("입력줄에 적용")).toBeUndefined();
+});
+
+it("불확정 기록과 다른 편집의 영수증은 성공으로 표시하거나 재전송하지 않는다", async () => {
+  const { host, button, update } = setup();
+  update.mockRejectedValueOnce({ code: "INPUT_OUTCOME_UNKNOWN" })
+    .mockRejectedValueOnce({ code: "INPUT_OUTCOME_UNKNOWN" })
+    .mockResolvedValueOnce({ rule_id: "r", applied_draft_key: "another" });
+  await act(async () => { button("입력줄에 적용").click(); });
+  for (let i = 0; i < 2; i++) {
+    await act(async () => { button("적용 기록만 확인").click(); });
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("재전송하지 않습니다");
+    expect(host.querySelector("textarea")?.value).toBe("original");
+    expect(button("같은 초안 적용 재시도")).toBeUndefined();
+  }
+  expect(update.mock.calls.map(([params]) => params.action)).toEqual(["apply_draft", "draft_status", "draft_status"]);
+});

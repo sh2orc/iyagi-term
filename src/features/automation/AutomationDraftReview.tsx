@@ -25,6 +25,10 @@ const labels = {
     requested: "새 초안을 요청했습니다. 이 창을 닫고 새 초안이 준비되면 다시 검토하세요. 자동 입력은 꺼져 있습니다.",
     retry: "처리 결과를 확인하지 못했습니다. 터미널을 확인한 뒤 같은 내용으로 다시 시도할 수 있습니다.",
     retryApply: "같은 초안 적용 재시도",
+    uncertain: "처리 결과를 확인하지 못했습니다. 일부만 입력됐을 수 있어 재전송하지 않습니다. 원래 터미널을 확인하세요.",
+    check: "적용 기록만 확인",
+    checking: "적용 기록을 확인하는 중…",
+    recorded: "원래 터미널에 적용한 기록이 있습니다. Enter를 보내지 않았습니다. 다시 입력하지 않았습니다.",
     unknown: "처리 결과를 확인하지 못했습니다. 다시 입력하기 전에 터미널을 확인하세요.",
     apply: "입력줄에 적용", discard: "초안 버리기", close: "닫기", back: "편집 취소", busy: "처리 중…",
     applied: "입력줄에 적용했습니다. Enter를 보내지 않았습니다. 터미널에서 확인하세요.",
@@ -42,6 +46,10 @@ const labels = {
     requested: "New draft requested. Close this dialog and review the new draft when ready. Automatic input stays off.",
     retry: "Insert unconfirmed. Check the terminal before retrying the exact same draft.",
     retryApply: "Retry the same draft",
+    uncertain: "Insert unconfirmed. Some text may have reached the original terminal. Check it before typing. Resending is blocked.",
+    check: "Check insert receipt only",
+    checking: "Checking insert receipt…",
+    recorded: "Inserted into the original terminal without Enter. Nothing was sent again.",
     unknown: "Result unconfirmed. Check the terminal before typing again.",
     apply: "Insert into input line", discard: "Discard draft", close: "Close", back: "Cancel edits", busy: "Working…",
     applied: "Inserted without sending Enter. Check the terminal.", discarded: "Draft discarded. Nothing was inserted.",
@@ -93,10 +101,11 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
   const dialog = useRef<HTMLDialogElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
   const locked = useRef(false);
+  const checking = useRef(false);
   const title = useId();
   const [text, setText] = useState(draft.original);
   const [confirmation, setConfirmation] = useState<DraftConfirmation | null>(null);
-  const [outcome, setResult] = useState<"busy" | "retry" | "unknown" | "applied" | "discarded" | "requested" | "refused" | "stale" | null>(null);
+  const [outcome, setResult] = useState<"busy" | "checking" | "recorded" | "uncertain" | "retry" | "unknown" | "applied" | "discarded" | "requested" | "refused" | "stale" | null>(null);
   const { rule_id, session_id, expected_rule_revision, draft_id } = draft;
   const rule = rules.find(r => r.rule_id === rule_id);
   const target = rule?.targets.find(t => t.session_id === session_id);
@@ -104,15 +113,16 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
     && target?.draft_id === draft_id && target.reason_code === "cli-draft";
   // Only a receipt for our exact edit can resolve a lost reply. Another tab
   // may have applied different text using the same one-shot draft ID.
+  const editKey = () => sha256Hex(new TextEncoder().encode("apply_draft\0" + draft_id + "\0" + text));
   const recovered = outcome === "retry" && rule?.rule_revision === expected_rule_revision
     && target?.reason_code === "ai-draft-applied"
-    && target.applied_draft_key === sha256Hex(new TextEncoder().encode("apply_draft\0" + draft_id + "\0" + text));
+    && target.applied_draft_key === editKey();
   const stale = !current || target?.draft_stale || sessionOutputRevision(session_id) !== draft.output || outcome === "stale" || outcome === "refused";
-  const result = recovered ? "applied" : outcome === "retry" && stale ? "unknown" : outcome;
+  const result = recovered ? "applied" : outcome === "retry" && stale ? "uncertain" : outcome;
   const valid = validLine(text);
-  const settled = result === "applied" || result === "discarded" || result === "requested";
-  const busy = result === "busy";
-  const unconfirmed = result === "unknown" || result === "retry";
+  const settled = result === "recorded" || result === "applied" || result === "discarded" || result === "requested";
+  const busy = result === "busy" || result === "checking";
+  const unconfirmed = result === "uncertain" || result === "checking" || result === "unknown" || result === "retry";
   const canRetry = result === "retry" && !stale && valid;
   const canRenew = stale && current && !busy && !settled && !unconfirmed;
   useEffect(() => {
@@ -134,6 +144,27 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
 
   // A confirmation belongs only to the exact review that opened it.
   if (confirmation && (stale || confirmation.text !== text)) setConfirmation(null);
+
+  // Status is read-only even if a restart replaced every live target.
+  // Never send the edited line or an acknowledgement on this path.
+  async function checkReceipt() {
+    if (!client || checking.current || result !== "uncertain") return;
+    checking.current = true;
+    locked.current = true;
+    setResult("checking");
+    try {
+      const key = editKey();
+      const receipt = await client.automationUpdate({
+        rule_id, session_id, expected_rule_revision, draft_id,
+        action: "draft_status", draft_apply_key: key,
+      });
+      setResult(receipt.rule_id === rule_id && receipt.applied_draft_key === key ? "recorded" : "uncertain");
+    } catch {
+      setResult("uncertain");
+    } finally {
+      checking.current = false;
+    }
+  }
 
   async function resolve(action: "apply_draft" | "discard_draft" | "regenerate", confirmed?: string) {
     if (locked.current || !current || !client || (action === "regenerate" && !stale)) return;
@@ -168,6 +199,7 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
       const retry = apply && (!code || code === "BUSY" || code === "DAEMON_UNAVAILABLE" || code === "TIMEOUT");
       locked.current = !refused && !retry;
       if (retry) setResult("retry");
+      else if (apply && !refused) setResult("uncertain");
       else setResult(!refused ? "unknown" : action === "regenerate" ? "refused" : "stale");
     } finally {
       void useAutomationStore.getState().refresh(client);
@@ -195,6 +227,8 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
       {canRenew && <p id={title + "-renew"}>{copy.renewHint}</p>}
       <footer>
         <button type="button" disabled={busy} onClick={close}>{settled || unconfirmed ? copy.close : copy.back}</button>
+        {result === "uncertain" && <button type="button" disabled={!client}
+          aria-describedby={title + "-status"} onClick={() => void checkReceipt()}>{copy.check}</button>}
         {canRetry && <button type="button" aria-describedby={title + "-status"}
           onClick={() => void resolve("apply_draft")}>{copy.retryApply}</button>}
         {!settled && !unconfirmed && <>

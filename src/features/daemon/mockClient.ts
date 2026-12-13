@@ -1371,6 +1371,9 @@ export class MockDaemonClient implements DaemonClient {
   }
 
   async automationUpdate(params: AutomationRuleUpdate): Promise<AutomationRuleSnapshot> {
+    if (params.action === "draft_status") {
+      throw new RpcClientError("INPUT_OUTCOME_UNKNOWN", "no durable PTY receipt");
+    }
     const rule = this.automationRules.find((candidate) => candidate.rule_id === params.rule_id);
     if (!rule) throw new RpcClientError("INVALID_ARGUMENT", "automation rule not found");
     if (params.action === "fire_now") {

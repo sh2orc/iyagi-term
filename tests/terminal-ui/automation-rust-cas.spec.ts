@@ -70,6 +70,11 @@ test("다른 탭에서 자동 입력을 끄면 검토 중인 초안을 버려도
 test("초안 생성 뒤 다른 탭으로 입력 권한을 옮기면 새 초안 요청과 재검토 전까지 PTY 입력을 막는다", ({ page, context }) =>
   crossSave({ page, context }, "manualOnly", "renew"));
 
+for (const phase of ["restartApplied", "restartUncertain"] as const) {
+  test(`초안 적용 응답 유실과 데몬 재시작 후 새 PTY에는 재전송하지 않는다 (${phase})`, ({ page, context }) =>
+    crossSave({ page, context }, "manualOnly", phase));
+}
+
 for (const failure of ["lostApply", "missedApply"] as const) {
   test(`초안 적용 연타와 요청·응답 유실에도 실제 PTY에 한 번만 입력한다 (${failure})`, ({ page, context }) =>
     crossSave({ page, context }, "manualOnly", failure));
@@ -229,7 +234,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError", draftAction: "apply" | "discard" | "renew" | "risk" | "lostApply" | "missedApply" = "apply") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError", draftAction: "apply" | "discard" | "renew" | "risk" | "lostApply" | "missedApply" | "restartApplied" | "restartUncertain" = "apply") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -423,6 +428,38 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           await expect.poll(() => matches(marker), { intervals: [5, 10, 10] }).toBeGreaterThan(0);
         }
         if (tab === runner && params.action === "apply_draft") {
+          if (draftAction === "restartApplied" || draftAction === "restartUncertain") {
+            const uncertain = draftAction === "restartUncertain";
+            if (uncertain) {
+              // Force the interval between successful PTY IO and a durable
+              // acknowledgement without a production fault-injection hook.
+              const lookup = await rpc(dir, "automation.update", {
+                ...params, action: "draft_status", draft_text: undefined, draft_apply_key: "0".repeat(64),
+              });
+              expect(lookup.error?.code).toBe("INPUT_OUTCOME_UNKNOWN");
+              const { DatabaseSync } = await import("node:sqlite");
+              const db = new DatabaseSync(join(dir, "data", "draft-receipts.db"));
+              try {
+                db.exec("CREATE TRIGGER fail_ack BEFORE UPDATE ON receipts BEGIN SELECT RAISE(ABORT, 'lost ack'); END;");
+              } finally {
+                db.close();
+              }
+            }
+            const reply = await rpc(dir, "automation.update", params);
+            expect(reply.error?.code).toBe(uncertain ? "INPUT_OUTCOME_UNKNOWN" : undefined);
+            await expect.poll(() => matches("LINE[edited-draft]")).toBe(1);
+            expect(await matches("LINE[")).toBe(1);
+            expect(await matches("SENT[")).toBe(0);
+            daemon.kill("SIGKILL");
+            await exit;
+            daemon = start();
+            exit = once(daemon, "exit");
+            await expect.poll(async () => (await rpc(dir, "automation.list", {}).catch(() => null))?.result?.rules[0]?.rule_id)
+              .toBe(params.rule_id);
+            await launch();
+            expect(session_id).not.toBe(original);
+            return { error: { code: "DAEMON_UNAVAILABLE", message: "reply lost", retryable: true } };
+          }
           if (draftAction === "missedApply" && requests.filter(p => p.action === "apply_draft").length === 1) {
             return { error: { code: "DAEMON_UNAVAILABLE", message: "not delivered", retryable: true } };
           }
@@ -1260,6 +1297,35 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         await expect(dialog.getByText("review-ok-1", { exact: true })).toBeVisible();
         expect(await matches("LINE[edited-draft]")).toBe(0);
         await expect(insert).toBeInViewport({ ratio: 1 });
+        if (draftAction === "restartApplied" || draftAction === "restartUncertain") {
+          await insert.press("Enter");
+          const check = dialog.getByRole("button", { name: "적용 기록만 확인" });
+          await expect(check).toBeVisible({ timeout: 12000 });
+          await expect(editor).toHaveValue("edited-draft");
+          await expect(dialog.getByRole("button", { name: "같은 초안 적용 재시도" })).toHaveCount(0);
+          await check.press("Enter");
+          const uncertain = draftAction === "restartUncertain";
+          await expect(dialog.getByRole("status")).toContainText(uncertain ? "재전송하지 않습니다" : "원래 터미널에 적용한 기록");
+          await expect.poll(() => requests.filter(p => p.action === "draft_status").length).toBe(1);
+          const lookup = requests.find(p => p.action === "draft_status")!;
+          expect(lookup.draft_text).toBeUndefined();
+          const attempts = requests.filter(p => p.action === "apply_draft");
+          expect(attempts).toHaveLength(1);
+          const originalRequest = attempts[0];
+          for (let i = 0; i < 2; i++) {
+            const replay = await rpc(dir, "automation.update", originalRequest);
+            if (uncertain) expect(replay.error?.code).toBe("INPUT_OUTCOME_UNKNOWN");
+            else expect(replay.result.rule.applied_draft_key).toBe(lookup.draft_apply_key);
+          }
+          for (const patch of [{ session_id }, { draft_text: "replacement" }]) {
+            const swapped = await rpc(dir, "automation.update", { ...originalRequest, ...patch });
+            expect(swapped.error?.code).toBe("REVISION_CONFLICT");
+          }
+          expect(await matches("LINE[")).toBe(0);
+          expect(await matches("SENT[")).toBe(0);
+          expect(calls).toBe(1);
+          return;
+        }
         if (draftAction === "lostApply" || draftAction === "missedApply") {
           const attempts = () => requests.filter(p => p.action === "apply_draft");
           const retry = dialog.getByRole("button", { name: "같은 초안 적용 재시도" });

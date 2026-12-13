@@ -14,4 +14,4 @@ export type AutomationUpdateParams = { rule_id: AutomationId, expected_rule_revi
 /**
  * `regenerate` 또는 `retry_target`의 대상 터미널.
  */
-session_id?: SessionId | null, request_id?: RequestId, expected_session_ids?: Array<SessionId>, expected_fire_generation?: string, draft_id?: string, draft_text?: string, draft_confirmation_sha256?: string, };
+session_id?: SessionId | null, request_id?: RequestId, expected_session_ids?: Array<SessionId>, expected_fire_generation?: string, draft_id?: string, draft_text?: string, draft_confirmation_sha256?: string, draft_apply_key?: string, };

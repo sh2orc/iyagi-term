@@ -70,6 +70,11 @@ test("다른 탭에서 자동 입력을 끄면 검토 중인 초안을 버려도
 test("초안 생성 뒤 다른 탭으로 입력 권한을 옮기면 새 초안 요청과 재검토 전까지 PTY 입력을 막는다", ({ page, context }) =>
   crossSave({ page, context }, "manualOnly", "renew"));
 
+for (const failure of ["lostApply", "missedApply"] as const) {
+  test(`초안 적용 연타와 요청·응답 유실에도 실제 PTY에 한 번만 입력한다 (${failure})`, ({ page, context }) =>
+    crossSave({ page, context }, "manualOnly", failure));
+}
+
 // The raw Node PTY below only records bytes. Never execute these fixture strings in a shell.
 const riskyLine = "mkfs.ext4 fixture-sample";
 test("위험한 AI 초안은 확인 전 PTY에 쓰지 않고 취소·재편집 뒤 확인한 줄만 삽입한다", ({ page, context }) =>
@@ -224,7 +229,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError", draftAction: "apply" | "discard" | "renew" | "risk" = "apply") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError", draftAction: "apply" | "discard" | "renew" | "risk" | "lostApply" | "missedApply" = "apply") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -397,6 +402,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     if (!broadcast && !loseReply && !edit && !stop && !race) await page.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
     const runner = await context.newPage();
     const requests: AutomationRuleUpdate[] = [];
+    const duplicates: string[] = [];
     let peerResult: string | undefined;
     const prior = overlap ? (await rpc(dir, "automation.list", {})).result : null;
     const outcomes: string[] = [];
@@ -415,6 +421,18 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           answer();
           const marker = recovery === "typed" ? "LINE[review-ok-1]" : "SENT[review-ok-1]";
           await expect.poll(() => matches(marker), { intervals: [5, 10, 10] }).toBeGreaterThan(0);
+        }
+        if (tab === runner && params.action === "apply_draft") {
+          if (draftAction === "missedApply" && requests.filter(p => p.action === "apply_draft").length === 1) {
+            return { error: { code: "DAEMON_UNAVAILABLE", message: "not delivered", retryable: true } };
+          }
+          if (draftAction === "lostApply") {
+            const replies = await Promise.all([
+              rpc(dir, "automation.update", params), rpc(dir, "automation.update", params),
+            ]);
+            duplicates.push(...replies.map(r => r.error?.code ?? "accepted"));
+            return { error: { code: "BUSY", message: "lost response", retryable: true } };
+          }
         }
         const response = await rpc(dir, "automation.update", params);
         if ((recovery === "late" || recovery === "lostCancel") && params.action === "pause" && !response.error) answer();
@@ -1242,6 +1260,40 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         await expect(dialog.getByText("review-ok-1", { exact: true })).toBeVisible();
         expect(await matches("LINE[edited-draft]")).toBe(0);
         await expect(insert).toBeInViewport({ ratio: 1 });
+        if (draftAction === "lostApply" || draftAction === "missedApply") {
+          const attempts = () => requests.filter(p => p.action === "apply_draft");
+          const retry = dialog.getByRole("button", { name: "같은 초안 적용 재시도" });
+          await insert.evaluate(button => { (button as HTMLElement).click(); (button as HTMLElement).click(); });
+          if (draftAction === "missedApply") {
+            await expect(retry).toBeVisible();
+            await expect(editor).toHaveValue("edited-draft");
+            await expect(editor).toHaveJSProperty("readOnly", true);
+            expect(attempts()).toHaveLength(1);
+            expect(await matches("LINE[")).toBe(0);
+            await retry.press("Enter");
+          }
+          await expect(dialog.getByRole("status")).toContainText("Enter를 보내지 않았습니다");
+          await expect(retry).toHaveCount(0);
+          if (draftAction === "lostApply") {
+            expect(attempts()).toHaveLength(1);
+            expect(duplicates).toContain("accepted");
+            expect(duplicates).toHaveLength(2);
+            expect(duplicates.every(status => status === "accepted" || status === "BUSY")).toBe(true);
+          } else {
+            expect(attempts()).toHaveLength(2);
+            expect(attempts()[1]).toEqual(attempts()[0]);
+          }
+          // Replay again after completion, then try to swap the edit on the same draft.
+          const replay = await rpc(dir, "automation.update", attempts()[0]);
+          expect(replay.result.rule.targets[0].reason_code).toBe("ai-draft-applied");
+          const changed = await rpc(dir, "automation.update", { ...attempts()[0], draft_text: "other edit" });
+          expect(changed.error?.code).toBe("REVISION_CONFLICT");
+          await expect.poll(() => matches("LINE[edited-draft]")).toBe(1);
+          expect(await matches("LINE[")).toBe(1);
+          expect(await matches("SENT[")).toBe(0);
+          expect(calls).toBe(1);
+          return;
+        }
         if (draftAction === "renew") {
           const ctl = await sessionControl(dir);
           connections.push(ctl);
@@ -1319,7 +1371,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           rule_id: rule.rule_id, expected_rule_revision: rule.rule_revision, action: "apply_draft",
           draft_id: target.draft_id, session_id: original, draft_text: "edited-draft",
         });
-        expect(replay.error?.code).toBe("REVISION_CONFLICT");
+        expect(replay.result.rule.targets[0].reason_code).toBe("ai-draft-applied");
+        expect(await matches("LINE[edited-draft]")).toBe(1);
         expect(await matches("SENT[edited-draft]")).toBe(0);
         expect(await matches("LINE[abandoned]")).toBe(0);
         expect((await current()).rules[0].status).toBe("paused");

@@ -87,6 +87,19 @@ fn check_confirmation(token: &str, text: &str, confirmation: Option<&str>) -> Re
     Ok(())
 }
 
+// The server-issued draft ID is the single-use PTY idempotency key. Bind the
+// receipt to the exact edit too, separately from any risk acknowledgement.
+fn apply_key(token: &str, text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::new()
+        .chain_update(b"apply_draft\0")
+        .chain_update(token)
+        .chain_update([0])
+        .chain_update(text)
+        .finalize();
+    format!("{hash:x}")
+}
+
 fn changed() -> RpcError {
     RpcError::new(ErrorCode::RevisionConflict, "draft or terminal changed")
 }
@@ -134,14 +147,12 @@ pub(super) fn resolve(
     let actor = session
         .as_ref()
         .and_then(|s| actor_for(state, &s.workload_id));
-    if apply
+    let key = params.draft_text.as_deref().map(|text| apply_key(token, text));
+    let blocked = apply
         && (!ready(id, now)
             || session
                 .as_ref()
-                .is_none_or(|s| state.guard_view(&s.workload_id).0.is_suspended()))
-    {
-        return Err(changed());
-    }
+                .is_none_or(|s| state.guard_view(&s.workload_id).0.is_suspended()));
     let refresh = if params.action == Some(AutomationAction::Regenerate) {
         let mut live = live_terminals(state);
         mark_suspended(state, &mut live);
@@ -160,6 +171,34 @@ pub(super) fn resolve(
         e.rule_revisions.get(&params.rule_id).map(String::as_str),
         params.expected_rule_revision.as_deref(),
     )?;
+    // A completed write itself makes the input line dirty. Resolve duplicates
+    // before the live write guards, under the same lock as the claim below.
+    if let Some(key) = &key {
+        if let Some(rt) = e.rules.iter().find(|r| r.rule.rule_id == params.rule_id) {
+            let prior = rt.targets.iter().find(|t| {
+                t.session_id == *id && t.draft_apply_key.as_ref() == Some(key)
+            });
+            match prior.and_then(|t| t.reason) {
+                Some("ai-draft-applied") => {
+                    let rule = snapshot_with_context(rt, now, wall_now_ms(), &context);
+                    return Ok(e.versioned(rule));
+                }
+                Some("ai-draft-applying") => {
+                    return Err(RpcError::new(ErrorCode::Busy, "draft insert pending"));
+                }
+                Some("ai-draft-unknown") => {
+                    return Err(RpcError::new(
+                        ErrorCode::InputOutcomeUnknown,
+                        "check terminal before typing",
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    if blocked {
+        return Err(changed());
+    }
     if (apply || refresh.is_some())
         && (e.other_writers(&params.rule_id).contains(id) || e.unsent_lines.contains_key(id))
     {
@@ -250,6 +289,7 @@ pub(super) fn resolve(
     let shell = d.shell.clone();
     let request = d.request.clone();
     let weak = Arc::downgrade(&actor);
+    t.draft_apply_key = key;
     t.reason = Some("ai-draft-applying");
     let reply = actor.write_reviewed_input_await(
         &format!("draft-{token}"),
@@ -267,6 +307,12 @@ pub(super) fn resolve(
     );
     let written = matches!(reply, Ok(InputReply::Written {bytes}) if bytes as usize == text.len());
     let uncertain = !written && matches!(reply, Ok(_) | Err(ActorError::InputOutcomeUnknown));
+    // These failures abort dedup admission before the chunk reaches the PTY.
+    let retryable = matches!(
+        reply,
+        Err(ActorError::InputStalled { .. }
+            | ActorError::Input(term_pty::input::InputQueueError::QueueFull { .. }))
+    );
     if written {
         note_client_input(state, &session, text.as_bytes());
     }
@@ -294,8 +340,9 @@ pub(super) fn resolve(
                 "ai-draft-unknown"
             });
         } else {
+            t.draft_apply_key = None;
             t.reason = Some(CLI_DRAFT);
-            t.prompt_changed = true;
+            t.prompt_changed = !retryable;
         }
     }
     if uncertain {
@@ -303,6 +350,9 @@ pub(super) fn resolve(
             ErrorCode::InputOutcomeUnknown,
             "check terminal before typing",
         ));
+    }
+    if retryable {
+        return Err(RpcError::new(ErrorCode::Busy, "draft insert not queued"));
     }
     if !written {
         return Err(changed());

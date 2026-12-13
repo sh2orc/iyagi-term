@@ -1174,7 +1174,7 @@ describe.each(["DAEMON_UNAVAILABLE", "BUSY"])("RealDaemonClient automation mutat
     name: "continue", target: { kind: "all" }, trigger: { kind: "agent_done" },
     text: "continue", submit: true, pause_on_user_input: true,
   };
-  it.each(["create", "edit", "resume", "fire_now"] as const)("%s is sent once when its reply is lost", async (action) => {
+  it.each(["create", "edit", "resume", "fire_now", "apply_draft"] as const)("%s is sent once when its reply is lost", async (action) => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);
     ipc.handle("bridge_rpc", async () => {

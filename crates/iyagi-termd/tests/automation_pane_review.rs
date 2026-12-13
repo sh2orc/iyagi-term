@@ -215,8 +215,27 @@ fn exercise_writer(rate_limited: bool, transfer: bool) {
         .unwrap();
     assert_eq!(found["matches"], json!([]));
 
-    pane.request("automation.update", action.clone()).unwrap();
-    assert!(control.request("automation.update", action).is_err());
+    // Lose the first reply, then replay over a different connection. The
+    // terminal is now dirty, but a receipt lookup needs no new write.
+    let applied = pane.request("automation.update", action.clone()).unwrap();
+    let replay = control.request("automation.update", action.clone()).unwrap();
+    let first = &applied["rule"]["targets"][0];
+    let repeated = &replay["rule"]["targets"][0];
+    assert_eq!(repeated["reason_code"], "ai-draft-applied");
+    assert_eq!(repeated["last_pty_submitted"], false);
+    assert_eq!(first["applied_draft_key"], repeated["applied_draft_key"]);
+    assert_eq!(first["applied_draft_key"].as_str().unwrap().len(), 64);
+    assert!(!replay.to_string().contains("edited line"));
+    for (key, value) in [
+        ("draft_id", "other"),
+        ("draft_text", "edited line "),
+        ("expected_rule_revision", "old"),
+    ] {
+        let mut changed = action.clone();
+        changed[key] = json!(value);
+        let error = control.request("automation.update", changed).unwrap_err();
+        assert_eq!(error["code"], "REVISION_CONFLICT");
+    }
     let after = control.request("automation.list", json!({})).unwrap();
     let resolved = &after["rules"][0]["targets"][0];
     assert_eq!(resolved["reason_code"], "ai-draft-applied");

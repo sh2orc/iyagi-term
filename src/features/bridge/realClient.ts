@@ -737,7 +737,9 @@ export class RealDaemonClient implements DaemonClient {
   async automationUpdate(params: AutomationUpdateParams): Promise<AutomationRule> {
     // Editing or resuming an ended rule restarts it. A replay can also fire a
     // second time if the first send finished before the connection recovered.
-    const canStartWork = params.spec != null || params.action === "resume" || params.action === "fire_now";
+    // An unconfirmed PTY insert is retried explicitly from the same review.
+    const canStartWork = params.spec != null || params.action === "resume"
+      || params.action === "fire_now" || params.action === "apply_draft";
     const result = await this.rpc<AutomationRuleResult>("automation.update", params, {}, !canStartWork);
     return result.rule;
   }

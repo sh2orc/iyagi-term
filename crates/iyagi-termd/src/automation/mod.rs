@@ -666,6 +666,8 @@ struct TargetRt {
     armed_generation: Option<u64>,
     armed_owner: Option<WriterLease>,
     manual_fire: Option<AutomationFireReceipt>,
+    // One pending or completed reviewed write per target. Never retain the edited text.
+    draft_apply_key: Option<String>,
     /// 이 대상을 세운 차례(규칙을 고쳐 대상을 새로 세우면 바뀐다) — 그 전에 떠난 보냄의
     /// 결과를 새 대상의 것으로 세지 않는다.
     generation: u64,
@@ -750,6 +752,7 @@ impl TargetRt {
             armed_generation: None,
             armed_owner: None,
             manual_fire: None,
+            draft_apply_key: None,
             generation: next_generation(),
             agent_pid: None,
             parked_at: 0,
@@ -790,6 +793,7 @@ impl TargetRt {
             armed_generation: None,
             armed_owner: None,
             manual_fire: None,
+            draft_apply_key: None,
             generation: next_generation(),
             agent_pid: None,
             parked_at: 0,
@@ -908,6 +912,9 @@ impl TargetRt {
                 .and(self.detail.clone()),
             in_flight: self.in_flight().then_some(true),
             manual_fire: self.manual_fire.clone(),
+            applied_draft_key: self.draft_apply_key.as_ref()
+                .filter(|_| self.reason == Some("ai-draft-applied"))
+                .cloned(),
             draft_preview: self.review_draft.as_ref()
                 .filter(|_| self.reason == Some(CLI_DRAFT))
                 .and_then(|draft| draft.preview.clone()),

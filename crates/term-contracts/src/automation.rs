@@ -211,6 +211,10 @@ pub struct AutomationTargetState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub draft_preview: Option<String>,
+    // Successful reviewed insert only. SHA-256("apply_draft" + NUL + draft_id + NUL + UTF-8 text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub applied_draft_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub draft_id: Option<String>,

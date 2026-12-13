@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
+import { sha256Hex } from "../daemon/sha256";
 import { useI18nStore } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { TerminalRegistry } from "../terminal/registry";
@@ -266,4 +267,62 @@ it("안전하게 수정한 초안에는 이전 위험 확인값을 붙이지 않
     rule_id: "r", session_id: "s", expected_rule_revision: "v", draft_id: "one",
     action: "apply_draft", draft_text: "git status",
   }]]);
+});
+
+it("전달 실패 시 편집값을 고정하고 같은 초안을 명시적으로 한 번만 재시도한다", async () => {
+  const { host, button, update } = setup();
+  const editor = setDraft(host, "edited command");
+  update.mockRejectedValueOnce({ code: "DAEMON_UNAVAILABLE" });
+  const apply = button("입력줄에 적용");
+  await act(async () => { apply.click(); apply.click(); });
+  expect(update).toHaveBeenCalledTimes(1);
+  expect(editor.value).toBe("edited command");
+  expect(editor.readOnly).toBe(true);
+  expect(button("원본으로 되돌리기")).toBeUndefined();
+  const retry = button("같은 초안 적용 재시도");
+  await act(async () => { retry.click(); retry.click(); });
+  expect(update).toHaveBeenCalledTimes(2);
+  expect(update.mock.calls[1]).toEqual(update.mock.calls[0]);
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("Enter를 보내지 않았습니다");
+});
+
+it("응답 유실 후 같은 초안과 편집값의 성공 기록만 인정하고 재전송하지 않는다", async () => {
+  const { host, button, update, render, rule, target } = setup();
+  setDraft(host, "edited command");
+  update.mockRejectedValueOnce(new Error("reply lost"));
+  await act(async () => { button("입력줄에 적용").click(); });
+  const receipt = (text: string) => ({
+    ...rule, targets: [{
+      ...target, draft_id: undefined, reason_code: "ai-draft-applied",
+      applied_draft_key: sha256Hex(new TextEncoder().encode("apply_draft\0one\0" + text)),
+    }],
+  });
+  render(receipt("another edit"));
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("확인하지 못했습니다");
+  expect(button("같은 초안 적용 재시도")).toBeUndefined();
+  render(receipt("edited command"));
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("Enter를 보내지 않았습니다");
+  expect(update).toHaveBeenCalledTimes(1);
+});
+
+it("부분 입력 가능성이 있거나 대상이 바뀌면 적용을 재시도할 수 없다", async () => {
+  const { host, button, update } = setup();
+  update.mockRejectedValueOnce({ code: "INPUT_OUTCOME_UNKNOWN" });
+  await act(async () => { button("입력줄에 적용").click(); });
+  expect(button("같은 초안 적용 재시도")).toBeUndefined();
+  expect(host.querySelector("textarea")?.value).toBe("original");
+  expect(update).toHaveBeenCalledTimes(1);
+});
+
+it("위험한 편집값은 재시도할 때도 다시 확인한다", async () => {
+  const { host, button, update } = setup();
+  setDraft(host, "rm -rf ./fixture-sample");
+  update.mockRejectedValueOnce({ code: "BUSY" });
+  act(() => { button("입력줄에 적용").click(); });
+  await act(async () => { button("위험을 확인하고 입력").click(); });
+  act(() => { button("같은 초안 적용 재시도").click(); });
+  expect(button("취소하고 편집")).toBeTruthy();
+  expect(update).toHaveBeenCalledTimes(1);
+  await act(async () => { button("위험을 확인하고 입력").click(); });
+  expect(update.mock.calls[1]).toEqual(update.mock.calls[0]);
 });

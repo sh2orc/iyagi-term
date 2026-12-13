@@ -5,6 +5,66 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.33 — 2026-12-14
+
+Auto input can ask before it types: a rule can now wait for your approval of the exact text. The
+command palette saves and runs your own commands, layouts can be kept as named projects, and another
+computer can be paired with an invitation code or a QR image.
+
+### Auto input
+
+- **Protected mode, off by default.** Turn it on in the rule editor. The rule then waits at password
+  prompts and unsent input, and text written by an AI is sent only after you approve it. You can
+  accept, edit or reject it line by line. Some commands that delete, overwrite or deploy ask for a
+  second confirmation; no warning does not mean a command is safe. **Rules you already have keep
+  typing directly until you turn it on.**
+- **Review before sending.** This trigger shows what the AI would receive (the goal and, if you add
+  them, recent output and project files, with detected secrets masked) and an estimated cost. Nothing
+  is sent to the AI until you approve.
+- **AI configuration versions.** Save, compare, approve and publish a new goal, model or address, go
+  back to an earlier version, or try one on one to three terminals first.
+- **Better instructions.** The AI sees what was already tried, is asked once to replace a vague or
+  repeated instruction, and waits when it has no concrete next step.
+- **Pause all automation** stops every rule at once, stays on after a daemon restart, and is also in
+  the phone layout.
+- **Recent activity** keeps up to 1,000 events with search, filters, CSV and JSON export and a
+  retention period. New pages show provider status, proposal quality and diagnostics.
+
+### Command palette
+
+- **`Cmd+K` (macOS) or `Ctrl+K` opens it**; `Cmd/Ctrl+Shift+P` still works. One search covers app
+  commands, open tabs, saved commands and recent runs.
+- **Save your own one-line commands,** with variables such as `cd {{folder}} && git status`. You see
+  the target and the full command before it is sent, and it goes only to an idle shell.
+
+### Projects, other computers and agents
+
+- **Project workspaces** save tabs, splits, folders and scroll position under a name (up to 16).
+  Switching reloads the window and reconnects the terminals that are still running.
+- **Pair with an invitation.** The host shows a code and a QR image valid for five minutes; paste or
+  open it on the other device and check the address and host ID. **Check connection** shows the
+  response time and both channels. A host without a screen can use `iyagi-termd remote pair --qr`.
+  Still not tried between real computers.
+- **Kimi Code and MiniMax Code (`mcode`) conversations can be resumed,** like Claude Code and Codex.
+  MiniMax Code is now detected in a pane. Conversations that ended before this update have no
+  recorded ID; open those with `kimi --session` or `mcode --session`. The automatic tests cover this;
+  it has not been tried with the real CLIs.
+
+### Upgrading
+
+- **`Cmd+K` no longer clears the screen.** That is `Cmd+Shift+K` now (`Ctrl+Shift+K` on Windows and
+  Linux, as before). In a shell on Windows or Linux, `Ctrl+K` now opens the palette instead of
+  deleting to the end of the line. Both can be changed under Settings › Shortcuts.
+- **Restart the daemon after updating:** Settings › General offers it while the older one runs. The
+  new features need the new daemon. Restarting ends open terminals; agent conversations can be
+  resumed from each pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- There are no Windows installers for 0.1.33; Windows stays on 0.1.29.
+
+| Platform | File | Size | SHA-256 |
+|---|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.33_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.33/IYAGI.Term_0.1.33_aarch64.dmg) | 30 MB (31,044,291 bytes) | `a1edfd15ce0fdb11dd699db76b392c9c4fafbc0bf46c2ecdb76100e494894915` |
+
 ## 0.1.32 — 2026-12-13
 
 AI-written auto input stops when the terminal changes under it, shows what it is doing and can be

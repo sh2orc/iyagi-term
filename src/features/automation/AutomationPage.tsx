@@ -326,6 +326,7 @@ const RULE_REJECTIONS = new Set([
   "automation_rule_missing",
   "automation_rule_not_running",
   "automation_rule_changed",
+  "automation_request_superseded",
   "automation_targets_changed",
   "automation_session_busy",
   "automation_no_ready_target",
@@ -1118,7 +1119,7 @@ export function AutomationPage({ client, handoffController }: {
     });
 
   const dispatchRuleAction = useCallback((
-    ruleId: string, action: AutomationAction, revision?: string, sessions?: string[],
+    ruleId: string, action: AutomationAction, revision?: string, sessions?: string[], fireGeneration?: string,
   ) =>
     run(ruleErrorKey(ruleId), async (c) => {
       if (action === "fire_now") forgetFailureNotices(ruleId);
@@ -1128,6 +1129,7 @@ export function AutomationPage({ client, handoffController }: {
         await c.automationUpdate({
           rule_id: ruleId, action,
           ...(requestId ? { expected_rule_revision: revision, request_id: requestId, expected_session_ids: sessions } : {}),
+          ...(requestId && fireGeneration != null ? { expected_fire_generation: fireGeneration } : {}),
         });
         if (requestId) acknowledgeFire(ruleId, requestId);
         if (action === "fire_now") flashToast(t("automation.toast.fireNow"));
@@ -1220,7 +1222,8 @@ export function AutomationPage({ client, handoffController }: {
     const shown: AutomationRuleSnapshot | undefined = displayedRules.current.get(ruleId);
     const revision = shown?.rule_revision;
     // 잠금·새로고침 이전, 사용자가 본 세션만 한 번의 실행 범위로 고정한다.
-    return runExecution(ruleId, sessions => dispatchRuleAction(ruleId, action, revision, sessions));
+    const fireGeneration = shown?.fire_generation;
+    return runExecution(ruleId, sessions => dispatchRuleAction(ruleId, action, revision, sessions, fireGeneration));
   }, [dispatchRuleAction, runExecution]);
 
   const pauseForReview = useCallback((ruleId: string, revision: string) => {

@@ -1590,14 +1590,14 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["automation_targets_changed", "automation_session_busy"] as const)("지금 보내기는 확인한 세션만 지정하고 충돌 시 자동 재시도하지 않는다 (%s)", async reason => {
+  it.each(["automation_targets_changed", "automation_session_busy", "automation_request_superseded"] as const)("지금 보내기는 확인한 세션만 지정하고 충돌 시 자동 재시도하지 않는다 (%s)", async reason => {
     const active = {
       ...rule({ targets: [
         { session_id: "sess-a", phase: "watching", fires: 0 },
         { session_id: "sess-b", phase: "paused", fires: 0 },
       ] }),
       spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
-      rule_revision: "same",
+      rule_revision: "same", fire_generation: "9007199254740993",
     };
     const client = fakeClient({ rules: [active], history: [] });
     client.automationUpdate.mockRejectedValueOnce(new RpcClientError(
@@ -1608,6 +1608,7 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
     expect(client.automationUpdate.mock.calls[0][0]).toMatchObject({
       action: "fire_now", expected_rule_revision: "same", expected_session_ids: ["sess-a"],
+      expected_fire_generation: active.fire_generation,
     });
     expect(el.querySelector(".automation-rule [role=alert]")?.textContent)
       .toContain(t(`automation.error.rejected.${reason}`));

@@ -302,6 +302,8 @@ export function canFireTargetNow(target: AutomationTargetState): boolean {
 export function automationReasonText(reason: string | null | undefined, t: TFunc): string | null {
   if (reason == null || reason === "") return null;
   switch (reason) {
+    case "ai-request-superseded":
+      return t("automation.error.rejected.automation_request_superseded");
     case "approval-pending":
     case "agent-waiting":
     case "secret-prompt":
@@ -360,6 +362,7 @@ export function holdNeedsAttention(reason: string | null | undefined): boolean {
     reason === "approval-pending"
     || reason === "agent-waiting"
     || reason === "secret-prompt"
+    || reason === "ai-request-superseded"
     || reason === "unsent-input"
     || reason === "cli-quota"
   );

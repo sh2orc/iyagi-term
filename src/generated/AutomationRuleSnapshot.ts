@@ -7,7 +7,7 @@ import type { AutomationTargetState } from "./AutomationTargetState";
 /**
  * 규칙과 같은 잠금에서 읽은 설정 버전. 데몬을 다시 시작하면 새 버전을 발급한다.
  */
-export type AutomationRuleSnapshot = { rule_revision?: string, rule_id: AutomationId, spec: AutomationSpec, status: AutomationStatus, created_at_ms: number, updated_at_ms: number, 
+export type AutomationRuleSnapshot = { rule_revision?: string, fire_generation?: string, rule_id: AutomationId, spec: AutomationSpec, status: AutomationStatus, created_at_ms: number, updated_at_ms: number,
 /**
  * ended의 이유(`completed`·`sessions-exited`·`daemon-restart`).
  */

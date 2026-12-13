@@ -234,8 +234,9 @@ fn write(
     // 끝나지 않은 것(나중에 완료됨)이지 실패가 아니다(`session.input`와 같은 계약).
     match turn {
         Some(turn) => {
+            let request = turn.lock_request().map_err(TypeError::Guarded)?;
             let owner = turn.lock_owner().map_err(TypeError::Guarded)?;
-            actor.write_owned_input_await(&input_id, data, turn.revision, WRITE_TIMEOUT, owner)
+            actor.write_owned_input_await(&input_id, data, turn.revision, WRITE_TIMEOUT, (owner, request))
         }
         None => actor.write_input_await(&input_id, data, WRITE_TIMEOUT),
     }

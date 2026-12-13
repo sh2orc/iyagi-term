@@ -285,6 +285,10 @@ pub struct AutomationRuleSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub rule_revision: Option<String>,
+    // 수동 실행 대상들의 최신 AI 요청 세대. 설정 버전과 별도로 비교한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fire_generation: Option<String>,
 }
 
 /// `automation.create`·`automation.update` result.
@@ -353,6 +357,10 @@ pub struct AutomationUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub expected_session_ids: Option<Vec<SessionId>>,
+    // 수동 실행 대상들의 최신 AI 요청 세대. 설정 버전과 별도로 비교한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected_fire_generation: Option<String>,
 }
 
 /// `automation.delete` params.

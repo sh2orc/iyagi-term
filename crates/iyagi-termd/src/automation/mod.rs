@@ -338,6 +338,8 @@ struct Engine {
     rule_revisions: HashMap<AutomationId, String>,
     // 실행을 예약한 요청만 기록한다. 데몬 재시작 시에는 규칙 버전도 새로 발급한다.
     fire_requests: HashMap<RequestId, (AutomationId, String)>,
+    // 설정·대상 수명과 별도로, 다른 규칙도 공유하는 터미널별 마지막 AI 실행 세대.
+    latest_ai: HashMap<SessionId, u64>,
     /// 터미널마다 알린 마지막 초안(알린 규칙·시각) — 사람이 그 터미널에서 보낼 때까지 다른 규칙은 또
     /// 알리지 않는다(한 차례에 초안 하나).
     drafted: HashMap<SessionId, (AutomationId, u64)>,
@@ -355,13 +357,22 @@ static PERSIST_WRITER: Mutex<()> = Mutex::new(());
 impl Engine {
     fn versioned(&self, rule: AutomationRule) -> AutomationRuleSnapshot {
         let rule_revision = self.rule_revisions.get(&rule.rule_id).cloned();
+        let fire_generation = rule.spec.writer.as_ref().map(|_| {
+            let ready = rule.targets.iter().filter(|t| {
+                !matches!(t.phase, AutomationTargetPhase::Paused | AutomationTargetPhase::Done)
+                    && t.in_flight != Some(true)
+            });
+            latest_generation(&self.latest_ai, ready.map(|t| &t.session_id))
+        });
         AutomationRuleSnapshot {
             rule,
             rule_revision,
+            fire_generation,
         }
     }
 
     fn cancel_session(&mut self, session_id: &SessionId) {
+        self.latest_ai.remove(session_id);
         self.unsent_lines.remove(session_id);
         for target in self
             .rules
@@ -387,6 +398,13 @@ impl Engine {
 
     /// 엔진 잠금 안에서: 변화를 기록하고 저장할 상태를 바뀐 순서대로 줄 세운다.
     fn commit(&mut self, out: &mut Outbox) {
+        // 스레드를 띄우기 전, 대상의 실행 중 전이와 같은 잠금에서 소유권을 정한다.
+        for job in &mut out.fires {
+            if let Some(ai) = &mut job.writer {
+                ai.request_generation = next_generation();
+                self.latest_ai.insert(job.session_id.clone(), ai.request_generation);
+            }
+        }
         self.record(&out.events);
         HISTORY_QUEUE
             .lock()
@@ -449,12 +467,32 @@ impl Engine {
         out.unsent_lines.extend(self.unsent_lines.keys().cloned());
     }
 
+    fn superseded(&self, job: &FireJob) -> bool {
+        job.writer.as_ref().is_some_and(|ai| {
+            self.latest_ai.get(&job.session_id).is_some_and(|&current| current != ai.request_generation)
+        })
+    }
+
+    // 같은 대상 세대에서 새 작업이 시작됐을 수 있다. 이전 응답은 대상 상태를
+    // 건드리지 않고 검토 안내만 남긴다. 삭제된 규칙에는 알림도 만들지 않는다.
+    fn notify_superseded(&self, job: &FireJob, out: &mut Outbox) {
+        if let Some(rt) = self.rules.iter().find(|rt| rt.rule.rule_id == job.rule_id) {
+            out.event(
+                &rt.rule,
+                AutomationChange::Held,
+                Some(&job.session_id),
+                Some("ai-request-superseded"),
+                None,
+            );
+        }
+    }
+
     fn wants_fire(&self, job: &FireJob, now: u64, wall: u64) -> bool {
         self.wants_job(job, now, wall, false)
     }
 
     fn wants_job(&self, job: &FireJob, now: u64, wall: u64, composing: bool) -> bool {
-        if self.unsent_lines.contains_key(&job.session_id) {
+        if self.superseded(job) || self.unsent_lines.contains_key(&job.session_id) {
             return false;
         }
         self.rules.iter().any(|rt| {
@@ -1078,6 +1116,7 @@ struct FireJob {
 static AI_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 struct WriterJob {
+    request_generation: u64,
     /// 작성을 시작한 AI 연결 세대 — 설정을 바꾸거나 지우면 이전 호출의 답을 버린다.
     config_generation: u64,
     goal: String,
@@ -1699,6 +1738,7 @@ fn step_target(
                         text.to_string()
                     };
                     let writer = spec.writer.as_ref().map(|writer| WriterJob {
+                        request_generation: 0,
                         config_generation: AI_CONFIG_GENERATION.load(Ordering::Relaxed),
                         goal: writer.goal.clone(),
                         continuous: writer.continuous.unwrap_or(false),
@@ -1845,6 +1885,7 @@ fn hold_target(rule: &AutomationRule, t: &mut TargetRt, reason: &'static str, ou
 /// 포커스와 무관하게 AI 요청을 시작한 세션과 입력 권한을 고정한다.
 /// writer가 없는 백그라운드 세션도 중간에 권한이 넘어갔다 돌아오면 epoch가 다르다.
 struct AiTurn {
+    request_generation: u64,
     session: Arc<SessionEntry>,
     owner: Option<ViewId>,
     epoch: String,
@@ -1852,14 +1893,26 @@ struct AiTurn {
 }
 
 impl AiTurn {
-    fn capture(session: &Arc<SessionEntry>, revision: impl FnOnce() -> u64) -> Self {
+    fn capture(session: &Arc<SessionEntry>, request_generation: u64, revision: impl FnOnce() -> u64) -> Self {
         let owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
         Self {
             session: Arc::clone(session),
+            request_generation,
             owner: owner.clone(),
             epoch: session.current_epoch(),
             revision: revision(),
         }
+    }
+
+    // 본문과 Enter 각각의 큐 등록까지 엔진 잠금을 넘긴다. PTY 완료 대기 전 해제한다.
+    fn lock_request(&self) -> Result<MutexGuard<'static, Option<Engine>>, &'static str> {
+        let guard = engine();
+        if guard.as_ref().and_then(|e| e.latest_ai.get(&self.session.session_id))
+            != Some(&self.request_generation)
+        {
+            return Err(DEFERRED);
+        }
+        Ok(guard)
     }
 
     // attach와 take_control도 owner_view를 잡은 채 epoch를 갱신한다.
@@ -1962,14 +2015,14 @@ fn run_job_with(
     if !cli_reads_input(&actor, job.agent_pid) {
         return FireOutcome::of(Err(CLI_NOT_READING));
     }
-    let turn = if job.writer.is_some() {
+    let turn = if let Some(ai) = &job.writer {
         let Some(session) = state.session(&job.session_id) else {
             return FireOutcome::of(Err("session-gone"));
         };
         if session.workload_id != job.workload_id || actor.session_id() != job.session_id {
             return FireOutcome::of(Err(DEFERRED));
         }
-        Some(AiTurn::capture(&session, || actor.input_revision()))
+        Some(AiTurn::capture(&session, ai.request_generation, || actor.input_revision()))
     } else {
         None
     };
@@ -2347,6 +2400,16 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, outcome: FireOutcome) 
             engine
                 .unsent_lines
                 .insert(job.session_id.clone(), completed_at);
+        }
+        // 일부 입력 또는 이미 제출된 결과에는 미전송 안내를 붙이지 않는다.
+        if engine.superseded(job) {
+            if !matches!(outcome.result, Ok(()) | Err("left-unsent" | "submit-timeout")) {
+                engine.notify_superseded(job, &mut out);
+                engine.commit(&mut out);
+                drop(guard);
+                out.flush(state);
+            }
+            return;
         }
         if let Some(rt) = engine
             .rules
@@ -2983,6 +3046,30 @@ fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
 }
 
+// 세대는 모든 발급에서 증가하므로 같은 대상 집합에서 하나라도 새로 실행되면
+// 최댓값도 증가한다. JS 정수 정밀도나 터미널 나열 순서에 의존하지 않는다.
+fn latest_generation<'a>(
+    latest: &HashMap<SessionId, u64>,
+    ids: impl Iterator<Item = &'a SessionId>,
+) -> String {
+    ids.filter_map(|id| latest.get(id)).copied().max().unwrap_or(0).to_string()
+}
+
+fn check_fire_generation(
+    latest: &HashMap<SessionId, u64>,
+    ids: &[SessionId],
+    expected: &str,
+) -> Result<(), RpcError> {
+    if latest_generation(latest, ids.iter()) != expected {
+        return Err(rejected(
+            ErrorCode::RevisionConflict,
+            "a newer AI request owns this terminal",
+            "automation_request_superseded",
+        ));
+    }
+    Ok(())
+}
+
 // 구 클라이언트의 버전 생략은 편집 전("0") 또는 일반 규칙에만 허용한다.
 fn check_fire_revision(current: Option<&str>, expected: Option<&str>) -> Result<(), RpcError> {
     if expected == current || (expected.is_none() && current == Some("0")) {
@@ -3203,6 +3290,14 @@ fn update_rule(
             Some(AutomationAction::PauseForReview) => rt.pause_writes(true)?,
             Some(AutomationAction::Resume) => resume(rt, now),
             Some(AutomationAction::FireNow) => {
+                // 같은 ID의 재전달은 위에서 처리했다. 기존 실행 중 거절과 구 클라이언트는 유지한다.
+                if let Some(expected) = params.expected_fire_generation.as_deref() {
+                    let ids = params.expected_session_ids.as_deref()
+                        .ok_or_else(|| invalid("expected_fire_generation requires expected_session_ids"))?;
+                    if !ids.iter().any(|id| out.writing_sessions.contains(id)) {
+                        check_fire_generation(&engine.latest_ai, ids, expected)?;
+                    }
+                }
                 fire_now_targets(
                     rt,
                     &live,
@@ -6452,6 +6547,39 @@ mod tests {
     }
 
     #[test]
+    fn latest_ai_request_owns_the_session_even_when_the_target_generation_is_reused() {
+        let id = SessionId::generate();
+        let other = SessionId::generate();
+        let live = [terminal(&id, None)];
+        let mut rt = ai_rule(&id);
+        assert!(ai_step(&mut rt, &live, 0).is_none());
+        let mut engine = Engine::default();
+        let mut out = Outbox::default();
+        step_rule(&mut rt, &live, &HashMap::new(), 60_000, &mut out);
+        engine.commit(&mut out);
+        let first = out.fires.pop().unwrap();
+        let shown = latest_generation(&engine.latest_ai, [&other, &id].into_iter());
+        assert!(check_fire_generation(&engine.latest_ai, &[id.clone(), other.clone()], &shown).is_ok());
+        complete(&mut rt, &first, Ok(()));
+        step_rule(&mut rt, &live, &HashMap::new(), 130_000, &mut out);
+        engine.commit(&mut out);
+        let second = out.fires.pop().unwrap();
+        engine.rules.push(rt);
+        assert_eq!(first.generation, second.generation);
+        assert!(engine.superseded(&first));
+        let mut notice = Outbox::default();
+        engine.notify_superseded(&first, &mut notice);
+        assert_eq!(notice.events.len(), 1);
+        assert_eq!(notice.events[0].reason_code.as_deref(), Some("ai-request-superseded"));
+        assert!(notice.events[0].text.is_none() && notice.events[0].detail.is_none());
+        assert!(!engine.wants_fire(&first, 130_001, 0));
+        assert!(engine.wants_fire(&second, 130_001, 0));
+        let error = check_fire_generation(&engine.latest_ai, &[other.clone(), id], &shown).unwrap_err();
+        assert_eq!(reason_of(&error), "automation_request_superseded");
+        assert!(check_fire_generation(&engine.latest_ai, &[other], "0").is_ok());
+    }
+
+    #[test]
     fn ai_turn_requires_the_original_writer_even_after_reattach() {
         let dir = tempfile::tempdir().unwrap();
         let (session, _journal, _) = crate::sessions::journal_release_tests::session_entry(
@@ -6459,10 +6587,10 @@ mod tests {
             &SessionId::generate(),
         );
         let writer = ViewId::generate();
-        let background = AiTurn::capture(&session, || 0);
+        let background = AiTurn::capture(&session, 1, || 0);
         *session.owner_view.lock().unwrap() = Some(writer.clone());
         assert_eq!(background.lock_owner().unwrap_err(), AI_OWNER_CHANGED);
-        let turn = AiTurn::capture(&session, || 1);
+        let turn = AiTurn::capture(&session, 2, || 1);
         let guard = turn.lock_owner().unwrap();
         assert!(session.owner_view.try_lock().is_err());
         drop(guard);

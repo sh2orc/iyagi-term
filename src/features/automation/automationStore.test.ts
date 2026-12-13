@@ -272,6 +272,29 @@ describe("startAutomationSync", () => {
     }
   });
 
+  it("뒤늦은 AI 응답은 기존 초안을 바꾸지 않고 검토 안내만 한 번 남긴다", async () => {
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      const event: AutomationChangedPayload = {
+        change: "held", reason_code: "ai-request-superseded", rule_id: "r-1",
+        session_id: "sess-a", name: "loop", at_ms: 42,
+      };
+      h.emit({ ...event, change: "paused", reason_code: "cli-draft", text: "latest", at_ms: 41 });
+      h.emit(event);
+      h.emit(event);
+      await settle();
+      const items = useNotificationStore.getState().items;
+      expect(items).toHaveLength(2);
+      expect(items[0].detail).toBe(t("automation.error.rejected.automation_request_superseded"));
+      expect(items[0].draftText).toBeUndefined();
+      expect(items[1].draftText).toBe("latest");
+    } finally {
+      stop();
+    }
+  });
+
   it("작성 중 종료된 터미널은 규칙에만 연결해 한 번 알리고 복구 기록도 중복하지 않는다", async () => {
     const h = harness();
     publishTransportStatus({ connected: true, generation: 1 });

@@ -95,6 +95,9 @@ for (const timing of ["switch", "retarget", "join", "takeover", "takeoverEnter",
     crossSave({ page, context }, timing));
 }
 
+test("같은 터미널에 먼저 누른 요청이 최신 AI 제출 뒤 도착해도 이전 지시를 제출하지 않는다", ({ page, context }) =>
+  crossSave({ page, context }, "lateRequest"));
+
 for (const scenario of ["owner", "ownerPause"] as const) {
   test(`같은 세션의 AI 작성 중 다른 탭의 늦은 요청을 예약하지 않는다 (${scenario})`, ({ page, context }) =>
     crossSave({ page, context }, scenario));
@@ -177,7 +180,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "switch" | "retarget" | "join" | "owner" | "ownerPause" | "broadcast" | "expired") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -186,7 +189,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   let exit = once(daemon, "exit");
   let calls = 0;
   const broadcast = recovery === "broadcast";
-  const overlap = recovery === "owner" || recovery === "ownerPause";
+  const overlap = recovery === "lateRequest" || recovery === "owner" || recovery === "ownerPause";
   const takeover = recovery === "takeover" || recovery === "takeoverEnter" || recovery === "reattach";
   const switching = takeover || recovery === "switch" || recovery === "retarget" || recovery === "join" || recovery === "expired";
   const promptChange = recovery === "prompt" || recovery === "beforeEnter";
@@ -462,7 +465,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       return;
     }
     if (overlap) {
-      release();
+      if (recovery !== "lateRequest") release();
       const first = runner.locator(".automation-rule").filter({ hasText: "기존 목표" });
       const second = page.locator(".automation-rule").filter({ hasText: "두 번째 목표" });
       const fire = (card: typeof first) => card.getByRole("button", { name: /^지금 보내기/ });
@@ -471,6 +474,31 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       await draft.fill("보존할 사용자 편집");
       await expect(fire(second)).toBeEnabled();
       await fire(first).press("Enter");
+      if (recovery === "lateRequest") {
+        // 첫 탭의 잠금·목록 검사는 끝났지만 update 전송이 지연된다.
+        // 후속 요청이 AI에서 돌아와 실행되고 세션 쿨다운까지 지나면 첫 요청을 전달한다.
+        await expect.poll(() => requests.length).toBe(1);
+        await fire(second).press("Enter");
+        await expect.poll(() => peerResult).toBe("accepted");
+        await expect.poll(() => calls).toBe(1);
+        expect(prompts[0]).toContain("두 번째 목표");
+        answer();
+        await expect.poll(() => matches("SENT[review-ok-1]")).toBe(1);
+        await runner.waitForTimeout(3200);
+        release();
+        await expect.poll(() => outcomes.length).toBe(1);
+        await runner.waitForTimeout(1100);
+        const snapshot = (await rpc(dir, "automation.list", {})).result;
+        const sent = await matches("SENT[");
+        const stale = await matches("review-ok-2");
+        expect(requests[0].expected_fire_generation).toBe("0");
+        expect({ outcomes, calls, sent, stale }).toEqual({ outcomes: ["REVISION_CONFLICT"], calls: 1, sent: 1, stale: 0 });
+        expect(snapshot.history.filter((event: { change: string }) => event.change === "fired"))
+          .toMatchObject([{ session_id, text: "review-ok-1" }]);
+        await expect(first.getByRole("alert")).toContainText("더 최근 요청");
+        await expect(draft).toHaveValue("보존할 사용자 편집");
+        return;
+      }
       await expect.poll(() => calls).toBe(1);
       await fire(second).press("Enter");
       await expect.poll(() => peerResult).toBe("automation_session_busy");

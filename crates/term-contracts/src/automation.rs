@@ -310,6 +310,8 @@ pub struct AutomationListResult {
 pub enum AutomationAction {
     /// 규칙 전체를 멈춘다.
     Pause,
+    /// 규칙을 멈추되 이미 작성 중인 AI 지시는 수동 검토용 초안으로만 받는다.
+    PauseForReview,
     /// 다시 돌린다. 사용자 입력으로 멈춘 터미널도 풀린다.
     Resume,
     /// 조건을 기다리지 않고 다음 틱에 한 번 보낸다(쉬는 시간도 건너뛴다). 안전장치는

@@ -1223,6 +1223,12 @@ export function AutomationPage({ client, handoffController }: {
     return runExecution(ruleId, sessions => dispatchRuleAction(ruleId, action, revision, sessions));
   }, [dispatchRuleAction, runExecution]);
 
+  const pauseForReview = useCallback((ruleId: string, revision: string) => {
+    void run(ruleErrorKey(ruleId), async c => {
+      await c.automationUpdate({ rule_id: ruleId, action: "pause_for_review", expected_rule_revision: revision });
+    }, ruleRequestErrorText);
+  }, [run]);
+
   const resolveEdit = useCallback((ruleId: string, sessionId: string, revision: string, apply: boolean) => {
     const decide = () => run(ruleErrorKey(ruleId), async c => {
       await c.automationUpdate({
@@ -2106,6 +2112,7 @@ export function AutomationPage({ client, handoffController }: {
                   recoveryId={pendingKeys.has(ruleErrorKey(rule.rule_id)) ? undefined : recoveries.get(rule.rule_id)}
                   onCheckFire={checkFire}
                   onResolveEdit={resolveEdit}
+                  onPauseForReview={pauseForReview}
                   searchRef={ruleSearchRef}
                   leafBySession={leafBySession}
                   key={rule.rule_id}
@@ -2988,6 +2995,7 @@ function RuleCard(props: {
   canFireNow: boolean;
   recoveryId?: string;
   onCheckFire: () => Promise<void>;
+  onPauseForReview: (ruleId: string, revision: string) => void;
   onResolveEdit: (ruleId: string, sessionId: string, revision: string, apply: boolean) => Promise<void>;
   /** 요청이 진행 중이다 — 멈춤·다시·지금 보내기·삭제는 다시 눌리지 않는다. */
   busy: boolean;
@@ -3129,6 +3137,13 @@ function RuleCard(props: {
           {rule.status === "active" && props.canResume ? (
             <button type="button" title={t("automation.list.resumePausedHint")} disabled={props.busy} onClick={props.onResume} aria-label={actionLabel(t("automation.list.resume"))}>
               {t("automation.list.resume")}
+            </button>
+          ) : null}
+          {revision && rule.status === "active" && spec.writer && !draftsOnly(rule)
+            && rule.targets.some(target => target.in_flight && target.reason_code === "ai-writing") ? (
+            <button type="button" disabled={props.busy} aria-label={actionLabel(t("automation.list.pauseForReview"))}
+              onClick={() => props.onPauseForReview(rule.rule_id, revision)}>
+              {t("automation.list.pauseForReview")}
             </button>
           ) : null}
           {rule.status === "active" ? (
@@ -3462,6 +3477,7 @@ const TargetRow = memo(function TargetRow(props: {
   const peer = props.processingRule;
   const cancellation = props.ruleStatus === "paused" && state.phase !== "done" && props.aiWriter
     ? state.reason_code === "ai-cancelled" ? t("automation.target.cancelled")
+      : state.reason_code === "ai-review-writing" && state.in_flight ? t("automation.target.reviewWriting")
       : state.reason_code === "ai-writing" && state.in_flight ? t("automation.target.cancelling") : null
     : null;
   const targetReason = !peer || peer.rule_id === props.ruleId
@@ -3549,7 +3565,7 @@ const TargetRow = memo(function TargetRow(props: {
           {props.label} · {cancellation}
         </span>
       )}
-      {aiDraftReady ? <span className="automation-target-detail">{t("automation.target.draftReady")}</span> : null}
+      {aiDraftReady ? <span className="automation-target-detail" role="status">{t("automation.target.draftReady")}</span> : null}
       {aiFailure ? <span className="automation-target-detail">{t("automation.target.aiFailed")}</span> : null}
       {state.detail ? (
         <span className="automation-target-detail" title={state.detail}>

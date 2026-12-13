@@ -1466,6 +1466,33 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });
 
+  it("자동 입력 끄기는 표시한 버전만 멈추고 취소와 구별해 초안 준비를 안내한다", async () => {
+    const target = { session_id: "sess-a", phase: "watching" as const, fires: 0 };
+    const ai = {
+      ...rule({ targets: [{ ...target, reason_code: "ai-writing", in_flight: true }] }),
+      spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
+      rule_revision: "rev1",
+    };
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    const paused = { ...ai, status: "paused" as const,
+      targets: [{ ...target, reason_code: "ai-review-writing", in_flight: true }] };
+    client.automationList.mockResolvedValue({ rules: [paused], history: [] });
+    await click(buttonByText(el, t("automation.list.pauseForReview")));
+    expect(client.automationUpdate.mock.calls).toEqual([[
+      { rule_id: ai.rule_id, action: "pause_for_review", expected_rule_revision: "rev1" },
+    ]]);
+    const status = () => el.querySelector('.automation-target [role="status"]')?.textContent;
+    expect(status()).toContain(t("automation.target.reviewWriting"));
+    expect(el.textContent).not.toContain(t("automation.target.cancelling"));
+    act(() => useAutomationStore.setState({ rules: [{
+      ...paused, targets: [{ ...target, phase: "paused", reason_code: "cli-draft" }],
+    }] }));
+    expect(status()).toContain(t("automation.target.draftReady"));
+    expect(buttonByText(el, t("automation.list.fireNow"))).toBeUndefined();
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+  });
+
   it("멈춘 대상은 AI 작성 취소 중과 미전송 확정을 구분하고 재개하면 안내를 지운다", async () => {
     const target = { session_id: "sess-a", phase: "watching" as const, fires: 0 };
     const paused = rule({

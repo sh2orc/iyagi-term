@@ -368,7 +368,12 @@ impl Engine {
             .iter_mut()
             .flat_map(|rt| rt.targets.iter_mut().chain(&mut rt.parked))
         {
-            if &target.session_id == session_id && target.fire_state == FireState::Running {
+            if &target.session_id == session_id
+                && matches!(
+                    target.fire_state,
+                    FireState::Running | FireState::ReviewOnly
+                )
+            {
                 // 실행 소유권을 거두는 순간에 원인을 고정한다. 다음 틱의 대상 목록은
                 // 이미 새 터미널로 바뀌었을 수 있다.
                 target.fire_state = if target.reason == Some(AI_WRITING) {
@@ -445,12 +450,22 @@ impl Engine {
     }
 
     fn wants_fire(&self, job: &FireJob, now: u64, wall: u64) -> bool {
+        self.wants_job(job, now, wall, false)
+    }
+
+    fn wants_job(&self, job: &FireJob, now: u64, wall: u64, composing: bool) -> bool {
         if self.unsent_lines.contains_key(&job.session_id) {
             return false;
         }
         self.rules.iter().any(|rt| {
+            let required = match rt.rule.status {
+                AutomationStatus::Active => FireState::Running,
+                AutomationStatus::Paused if composing && job.writer.is_some() => {
+                    FireState::ReviewOnly
+                }
+                _ => return false,
+            };
             rt.rule.rule_id == job.rule_id
-                && rt.rule.status == AutomationStatus::Active
                 && !end_time_reached(&rt.rule.spec, wall)
                 && job.writer.as_ref().is_none_or(|ai| {
                     ai.config_generation == AI_CONFIG_GENERATION.load(Ordering::Relaxed)
@@ -458,7 +473,7 @@ impl Engine {
                 && rt.targets.iter().any(|t| {
                     t.session_id == job.session_id
                         && t.generation == job.generation
-                        && t.fire_state == FireState::Running
+                        && t.fire_state == required
                         && t.phase != AutomationTargetPhase::Done
                         && t.phase != AutomationTargetPhase::Paused
                         && (t.quota_hold_until <= now
@@ -500,6 +515,10 @@ fn target_settings(spec: &AutomationSpec) -> AutomationSpec {
 
 impl RuleRt {
     fn pause(&mut self) -> Result<(), RpcError> {
+        self.pause_writes(false)
+    }
+
+    fn pause_writes(&mut self, keep_drafts: bool) -> Result<(), RpcError> {
         if self.rule.status == AutomationStatus::Ended {
             return Err(RpcError::new(
                 ErrorCode::InvalidState,
@@ -510,8 +529,16 @@ impl RuleRt {
         for target in self.targets.iter_mut().chain(&mut self.parked) {
             // 입력 직전까지 검사하는 실행 권한을 여기서 회수한다. 쓰기 결과가
             // 돌아오기 전에는 이미 입력됐는지 알 수 없어 영수증을 확정하지 않는다.
-            if target.fire_state == FireState::Running && target.reason == Some(AI_WRITING) {
-                target.fire_state = FireState::Stopping;
+            if matches!(
+                target.fire_state,
+                FireState::Running | FireState::ReviewOnly
+            ) && target.reason == Some(AI_WRITING)
+            {
+                target.fire_state = if keep_drafts {
+                    FireState::ReviewOnly
+                } else {
+                    FireState::Stopping
+                };
             }
             target.settle_manual_fire(AutomationFireStatus::Unconfirmed);
             target.fire_now = false;
@@ -559,6 +586,8 @@ enum FireState {
     SessionEnded,
     /// 사용자가 작성을 중단했다. 결과 정리 전에는 재개해도 이 요청을 다시 허용하지 않는다.
     Stopping,
+    /// 이미 시작한 작성만 계속한다. 재개해도 이 작업에는 PTY 쓰기 권한을 돌려주지 않는다.
+    ReviewOnly,
 }
 
 struct TargetRt {
@@ -618,7 +647,7 @@ impl TargetRt {
     fn settle_manual_fire(&mut self, status: AutomationFireStatus) {
         // 반복 중단·재개는 진행 중인 요청의 영수증을 덮지 않는다. apply_outcome이
         // 같은 세션·세대의 작업을 Idle로 돌리면서 최종 결과를 함께 확정한다.
-        if self.fire_state == FireState::Stopping {
+        if matches!(self.fire_state, FireState::Stopping | FireState::ReviewOnly) {
             return;
         }
         if let Some(receipt) = &mut self.manual_fire {
@@ -719,6 +748,9 @@ impl TargetRt {
 
     /// 재개: 멈춤·보류를 풀고 시계를 지금부터 다시 센다.
     fn rearm(&mut self, now: u64, trigger: &AutomationTrigger) {
+        if self.fire_state == FireState::ReviewOnly {
+            self.fire_state = FireState::Stopping;
+        }
         if self.phase == AutomationTargetPhase::Done {
             return;
         }
@@ -785,7 +817,13 @@ impl TargetRt {
             next_fire_at_ms: self
                 .next_fire_mono
                 .map(|at| now_wall.saturating_add(at.saturating_sub(now_mono))),
-            reason_code: self.reason.map(str::to_string),
+            reason_code: if self.fire_state == FireState::ReviewOnly
+                && self.reason == Some(AI_WRITING)
+            {
+                Some("ai-review-writing".into())
+            } else {
+                self.reason.map(str::to_string)
+            },
             // 풀어 쓴 한 줄은 AI 이유에만 붙는다(다른 이유로 바뀐 뒤 남은 것은 싣지 않는다).
             detail: self
                 .reason
@@ -1799,7 +1837,7 @@ fn hold_target(rule: &AutomationRule, t: &mut TargetRt, reason: &'static str, ou
 /// 위임 규칙의 텍스트를 대상 PTY에 쓰고 `submit`이면 Enter를 전송한다.
 /// 규칙 상태와 대상 CLI는 각 쓰기 전에 다시 확인한다.
 fn write_job(state: &Arc<DaemonState>, job: &FireJob, text: &str) -> Result<(), &'static str> {
-    if !still_wanted(job, state.now_ms()) || !agent_still_running(state, job) {
+    if !still_writable(job, state.now_ms()) || !agent_still_running(state, job) {
         return Err(DEFERRED);
     }
     // The user may have started typing after the AI reply was composed.
@@ -1826,7 +1864,7 @@ fn write_job(state: &Arc<DaemonState>, job: &FireJob, text: &str) -> Result<(), 
         text,
         job.submit,
         || {
-            if !still_wanted(job, state.now_ms())
+            if !still_writable(job, state.now_ms())
                 || !agent_still_running(state, job)
                 || watches()
                     .as_ref()
@@ -2206,6 +2244,13 @@ fn recorded_agent_alive(recorded: Option<u32>, current: impl FnOnce() -> Option<
 fn still_wanted(job: &FireJob, now: u64) -> bool {
     engine()
         .as_ref()
+        .is_some_and(|engine| engine.wants_job(job, now, wall_now_ms(), true))
+}
+
+// 작성 허용과 PTY 쓰기 권한은 다르다. 본문과 Enter 직전 모두 최신 상태를 본다.
+fn still_writable(job: &FireJob, now: u64) -> bool {
+    engine()
+        .as_ref()
         .is_some_and(|engine| engine.wants_fire(job, now, wall_now_ms()))
 }
 
@@ -2331,6 +2376,32 @@ fn apply_outcome(
         retry_at,
     } = outcome;
     let state = std::mem::replace(&mut t.fire_state, FireState::Idle);
+    // 작성에 성공했지만 쓰기 전에 권한을 거둔 경우만 초안으로 남긴다.
+    // 부분 입력이나 이미 제출한 결과를 초안으로 바꾸면 다시 보낼 위험이 있다.
+    if state == FireState::ReviewOnly
+        && rule.status == AutomationStatus::Paused
+        && t.reason == Some(AI_WRITING)
+        && result == Err(DEFERRED)
+        && written.is_some()
+        && job
+            .writer
+            .as_ref()
+            .is_some_and(|ai| ai.config_generation == AI_CONFIG_GENERATION.load(Ordering::Relaxed))
+    {
+        t.settle_manual_fire(AutomationFireStatus::Completed);
+        t.phase = AutomationTargetPhase::Paused;
+        t.reason = Some(CLI_DRAFT);
+        t.paused_at = completed_at;
+        t.next_fire_mono = None;
+        out.event(
+            rule,
+            AutomationChange::Paused,
+            Some(&t.session_id),
+            Some(CLI_DRAFT),
+            written.as_deref(),
+        );
+        return;
+    }
     // 실제 전송·부분 입력·제출 여부가 불확실한 결과는 기존 경로에서 보존한다.
     // 종료된 세션의 늦은 초안·완료·오류는 본문 없이 한 번만 기록한다.
     if state == FireState::SessionEnded
@@ -2351,10 +2422,11 @@ fn apply_outcome(
     let cancelled = matches!(
         state,
         FireState::Cancelled | FireState::SessionEnded | FireState::Stopping
-    );
+    ) || (state == FireState::ReviewOnly && result == Err(DEFERRED));
     // PTY에 입력하지 않은 경우만 취소로 확정한다. 이미 보냈거나 일부 입력된
     // 결과와 제출 여부가 불명확한 결과에는 취소 안내를 붙이지 않는다.
-    let stopped = state == FireState::Stopping
+    let stopped = cancelled
+        && matches!(state, FireState::Stopping | FireState::ReviewOnly)
         && matches!(
             result,
             Err(DEFERRED
@@ -2891,6 +2963,12 @@ fn update_rule(
         .clone()
         .zip(params.expected_rule_revision.as_deref());
     let fire_now = params.action == Some(AutomationAction::FireNow);
+    let review_only = params.action == Some(AutomationAction::PauseForReview);
+    if review_only && (params.spec.is_some() || params.expected_rule_revision.is_none()) {
+        return Err(invalid(
+            "pause_for_review requires the displayed AI rule revision and no edit",
+        ));
+    }
     let regenerate = params.action == Some(AutomationAction::Regenerate);
     let resolve_edit = matches!(
         params.action,
@@ -2947,7 +3025,10 @@ fn update_rule(
             ));
         };
         // 같은 엔진 잠금 안에서 대상을 동기화하거나 실행을 예약하기 전에 비교한다.
-        if fire_now || resolve_edit {
+        if review_only && rt.rule.spec.writer.is_none() {
+            return Err(invalid("pause_for_review requires an AI rule"));
+        }
+        if fire_now || resolve_edit || review_only {
             check_fire_revision(
                 engine
                     .rule_revisions
@@ -3007,6 +3088,7 @@ fn update_rule(
         }
         match params.action {
             Some(AutomationAction::Pause) => rt.pause()?,
+            Some(AutomationAction::PauseForReview) => rt.pause_writes(true)?,
             Some(AutomationAction::Resume) => resume(rt, now),
             Some(AutomationAction::FireNow) => {
                 fire_now_targets(
@@ -3080,7 +3162,8 @@ fn edit_with_fence(
     if rt.rule.spec.writer.is_some() && spec.writer.is_some() {
         for t in rt.targets.iter().chain(&rt.parked) {
             if t.fire_now
-                || (t.fire_state == FireState::Running && t.reason == Some(AI_WRITING))
+                || (matches!(t.fire_state, FireState::Running | FireState::ReviewOnly)
+                    && t.reason == Some(AI_WRITING))
                 || t.reason == Some(EDIT_REVIEW)
             {
                 interrupted.insert(t.session_id.clone());
@@ -3097,7 +3180,7 @@ fn edit_with_fence(
         if !interrupted.contains(&t.session_id) || t.phase == AutomationTargetPhase::Done {
             continue;
         }
-        if t.fire_state == FireState::Running {
+        if matches!(t.fire_state, FireState::Running | FireState::ReviewOnly) {
             t.fire_state = FireState::Cancelled;
         } else if t.fire_now {
             t.settle_manual_fire(AutomationFireStatus::Unconfirmed);
@@ -6253,6 +6336,81 @@ mod tests {
             assert_eq!(engine.unsent_lines.contains_key(&id), blocked);
         }
         assert!(ai_step(&mut other, &live, 130_000).is_some());
+    }
+
+    #[test]
+    fn pause_for_review_only_keeps_the_owning_unwritten_answer() {
+        for change in [
+            "none", "resume", "cancel", "close", "edit", "typed", "sent", "failed",
+        ] {
+            let id = SessionId::generate();
+            let live = vec![terminal(&id, None)];
+            let mut rt = ai_rule(&id);
+            let mut out = Outbox::default();
+            let request = RequestId::generate();
+            fire_now_targets(&mut rt, &live, 1_000, &mut out, Some(&request), None).unwrap();
+            let job = ai_step(&mut rt, &live, 5_000).unwrap();
+            let mut engine = Engine {
+                rules: vec![rt],
+                ..Engine::default()
+            };
+            assert!(engine.wants_fire(&job, 5_001, 0));
+            engine.rules[0].pause_writes(true).unwrap();
+            assert!(engine.wants_job(&job, 5_002, 0, true));
+            assert!(!engine.wants_fire(&job, 5_002, 0));
+            let result = match change {
+                "sent" => Ok(()),
+                "typed" => Err("left-unsent"),
+                "failed" => Err(AI_ERROR),
+                _ => Err(DEFERRED),
+            };
+            match change {
+                "resume" => resume(&mut engine.rules[0], 5_003),
+                "cancel" => engine.rules[0].pause().unwrap(),
+                "close" => engine.cancel_session(&id),
+                "edit" => {
+                    let mut spec = engine.rules[0].rule.spec.clone();
+                    spec.name.push('2');
+                    edit_with_fence(&mut engine.rules[0], spec, &live, 5_003, &mut out);
+                }
+                _ => {}
+            }
+            assert!(!engine.wants_fire(&job, 5_004, 0));
+            let rt = &mut engine.rules[0];
+            let t = &mut rt.targets[0];
+            let mut out = Outbox::default();
+            apply_outcome(
+                &rt.rule,
+                t,
+                &job,
+                FireOutcome {
+                    written: (change != "failed").then(|| "review only".into()),
+                    ..FireOutcome::of(result)
+                },
+                5_005,
+                &mut out,
+            );
+            assert!(!t.in_flight());
+            assert_eq!(t.fires, u32::from(change == "sent"));
+            assert_eq!(t.reason == Some(CLI_DRAFT), change == "none", "{change}");
+            if change == "failed" {
+                assert_eq!(
+                    t.manual_fire.as_ref().unwrap().status,
+                    AutomationFireStatus::Failed
+                );
+            }
+            if change == "none" {
+                assert_eq!(out.events.len(), 1);
+                assert_eq!(out.events[0].text.as_deref(), Some("review only"));
+                assert_eq!(t.phase, AutomationTargetPhase::Paused);
+                assert_eq!(t.manual_fire.as_ref().unwrap().request_id, request);
+            } else {
+                assert!(out
+                    .events
+                    .iter()
+                    .all(|e| e.reason_code.as_deref() != Some(CLI_DRAFT)));
+            }
+        }
     }
 
     #[test]

@@ -52,6 +52,9 @@ test("Rust 데몬은 다른 탭의 저장보다 늦게 도착한 이전 버전�
 test("Rust 데몬 재시작 후 새 터미널에 완료된 요청 ID를 재전달해도 다시 보내지 않는다", ({ page, context }) =>
   crossSave({ page, context }, "restart"));
 
+test("다른 탭에서 자동 입력을 끄면 작성 중이던 답은 검토용 초안으로만 남는다", ({ page, context }) =>
+  crossSave({ page, context }, "manualOnly"));
+
 test("접수 응답 유실 후 다른 탭에서 취소하면 늦은 AI 답을 두 PTY에 보내지 않고 취소를 확인한다", ({ page, context }) =>
   crossSave({ page, context }, "lostCancel"));
 
@@ -140,7 +143,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "late" | "typed" | "submitted" | "switch" | "retarget" | "join" | "owner" | "ownerPause" | "broadcast" | "expired") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "manualOnly" | "late" | "typed" | "submitted" | "switch" | "retarget" | "join" | "owner" | "ownerPause" | "broadcast" | "expired") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -151,7 +154,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   const broadcast = recovery === "broadcast";
   const overlap = recovery === "owner" || recovery === "ownerPause";
   const switching = recovery === "switch" || recovery === "retarget" || recovery === "join" || recovery === "expired";
-  const race = recovery === "late" || recovery === "typed" || recovery === "submitted";
+  const race = recovery === "manualOnly" || recovery === "late" || recovery === "typed" || recovery === "submitted";
   const stop = recovery === "headers" || recovery === "body";
   let disconnected = false;
   let replyAttempted = false;
@@ -259,7 +262,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           requests.push(params);
           await gate;
         }
-        if (race && params.action === "pause" && recovery !== "late") {
+        if ((recovery === "typed" || recovery === "submitted") && params.action === "pause") {
           answer();
           const marker = recovery === "typed" ? "LINE[review-ok-1]" : "SENT[review-ok-1]";
           await expect.poll(() => matches(marker), { intervals: [5, 10, 10] }).toBeGreaterThan(0);
@@ -597,7 +600,18 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       await send.press("Enter");
       await expect.poll(() => calls).toBe(1);
       await expect(peer).toContainText("AI가 다음 지시를 쓰는 중");
-      await peer.getByRole("button", { name: /^멈춤/ }).press("Enter");
+      if (recovery === "manualOnly") {
+        const stale = await rpc(dir, "automation.update", {
+          rule_id: created.result.rule.rule_id, action: "pause_for_review", expected_rule_revision: "outdated",
+        });
+        expect(stale.error?.code).toBe("REVISION_CONFLICT");
+        expect((await current()).rules[0].status).toBe("active");
+        await peer.getByRole("button", { name: /^자동 입력 끄기/ }).press("Enter");
+        for (const view of [peer, card]) await expect(view).toContainText("자동 입력 꺼짐 · 검토용 초안 작성 중");
+        answer();
+      } else {
+        await peer.getByRole("button", { name: /^멈춤/ }).press("Enter");
+      }
       await expect.poll(async () => (await current()).rules[0].status).toBe("paused");
       await expect.poll(async () => (await current()).rules[0].targets[0].in_flight).toBeFalsy();
       await expect(card.getByRole("button", { name: /^재개/ })).toBeVisible();
@@ -608,7 +622,18 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       expect(target.fires).toBe(submitted);
       expect(await matches("SENT[review-ok-1]")).toBe(submitted);
       expect(snapshot.history.filter((entry: { change: string }) => entry.change === "fired")).toHaveLength(submitted);
-      if (recovery === "typed") {
+      if (recovery === "manualOnly") {
+        expect(await matches("LINE[review-ok-1]")).toBe(0);
+        expect(target).toMatchObject({ session_id: original, phase: "paused", reason_code: "cli-draft" });
+        expect(snapshot.history.filter((e: { reason_code: string }) => e.reason_code === "cli-draft")).toMatchObject([
+          { session_id: original, text: "review-ok-1" },
+        ]);
+        for (const view of [peer, card]) {
+          await expect(view.getByRole("status").filter({ hasText: "초안 준비됨" })).toBeVisible();
+          await expect(view).not.toContainText("AI 입력 완료");
+          await expect(view.getByRole("button", { name: /초안 복사/ })).toBeVisible();
+        }
+      } else if (recovery === "typed") {
         expect(target).toMatchObject({ phase: "paused", reason_code: "left-unsent" });
         for (const view of [peer, card]) {
           await expect(view.getByRole("alert").filter({ hasText: "Enter를 누르면 남은 글자도 전송됩니다" })).toBeVisible();

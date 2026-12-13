@@ -90,6 +90,11 @@ for (const timing of ["late", "typed", "submitted"] as const) {
 test("AI 작성 중 다른 탭이 터미널을 삭제하면 새 터미널로 보내지 않고 두 탭에 중단을 알린다", ({ page, context }) =>
   crossSave({ page, context }, "expired"));
 
+for (const mode of ["newShell", "execShell"] as const) {
+  test(`같은 PTY에서 셸 재시작 후 이전 AI 응답은 입력·제출하지 않는다 (${mode})`, ({ page, context }) =>
+    crossSave({ page, context }, mode));
+}
+
 for (const timing of ["switch", "retarget", "join", "takeover", "takeoverEnter", "reattach"] as const) {
   test(`터미널 전환 중 지연된 AI 요청은 처음 확인한 세션 밖으로 보내지 않는다 (${timing})`, ({ page, context }) =>
     crossSave({ page, context }, timing));
@@ -180,7 +185,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "newShell" | "execShell") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -188,6 +193,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   let daemon = start();
   let exit = once(daemon, "exit");
   let calls = 0;
+  const restartShell = recovery === "newShell" || recovery === "execShell";
   const broadcast = recovery === "broadcast";
   const overlap = recovery === "lateRequest" || recovery === "owner" || recovery === "ownerPause";
   const takeover = recovery === "takeover" || recovery === "takeoverEnter" || recovery === "reattach";
@@ -220,7 +226,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     if ((recovery === "cancelPending" || recovery === "expired") && calls === 1) {
       res.on("close", () => { disconnected = !res.writableEnded; });
     }
-    if (switching || ((loseReply || edit || race || overlap || broadcast) && calls === 1)) await blocked;
+    if (switching || ((restartShell || loseReply || edit || race || overlap || broadcast) && calls === 1)) await blocked;
     if (recovery === "failed") {
       res.destroy();
       return;
@@ -256,10 +262,26 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     let workloadId = "";
     const matches = async (query: string) =>
       (await rpc(dir, "session.search", { session_id, query })).result.matches.length;
+    if (restartShell) {
+      const files = await import("node:fs/promises");
+      // PTY와 세션은 그대로 둔다. 키 입력 없이 교체해 입력줄 버전 검사가 가리지 않게 한다.
+      await files.writeFile(join(dir, "first.sh"), `
+        echo $$ > first.pid
+        while [ ! -f restart ]; do sleep 0.05; done
+        ${recovery === "execShell" ? "exec /bin/sh next.sh" : ""}
+      `);
+      await files.writeFile(join(dir, "next.sh"), `
+        echo $$ > next.pid
+        echo NEXT_READY
+        while IFS= read -r line; do echo "NEW_SENT[$line]"; done
+      `);
+    }
     const launch = async () => {
       const launched = await rpc(dir, "workload.launch", {
         request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: switching || race || overlap || broadcast || recovery === "lostCancel" ? process.execPath : IYAGI_FIXTURE,
         argv: switching || race || overlap || broadcast || recovery === "lostCancel" ? ["-e", terminal] : ["echo"], env_overrides: {}, mode: "shell", cols: 80, rows: 24, priority: 1,
+        ...(restartShell ? { program: "/bin/sh", argv: recovery === "execShell"
+          ? ["first.sh"] : ["-m", "-c", "/bin/sh first.sh; /bin/sh next.sh; :"] } : {}),
         ...(recovery === "prompt" ? { program: "/bin/sh", argv: ["-i"] } : {}),
         policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
       });
@@ -542,6 +564,35 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const card = runner.locator(".automation-rule");
     const send = card.getByRole("button", { name: /^지금 보내기/ });
     await expect(card).toContainText("기존 목표");
+    if (restartShell) {
+      const files = await import("node:fs/promises");
+      release();
+      const pid = async (name: string) => (await files.readFile(join(dir, name), "utf8")).trim();
+      await expect.poll(() => pid("first.pid").catch(() => "")).toMatch(/^[1-9]\d*$/);
+      const first = await pid("first.pid");
+      await send.press("Enter");
+      await expect.poll(() => calls).toBe(1);
+      await files.writeFile(join(dir, "restart"), "");
+      await expect.poll(() => matches("NEXT_READY")).toBe(1);
+      const next = await pid("next.pid");
+      expect(next === first).toBe(recovery === "execShell");
+      answer();
+      const current = async () => (await rpc(dir, "automation.list", {})).result;
+      await expect.poll(async () => (await current()).rules[0].targets[0].in_flight).toBeFalsy();
+      const snapshot = await current();
+      const target = snapshot.rules[0].targets[0];
+      const typed = await matches("review-ok-1");
+      const sent = await matches("NEW_SENT[");
+      expect({ calls, typed, sent }).toEqual({ calls: 1, typed: 0, sent: 0 });
+      expect(target).toMatchObject({ session_id: original, phase: "paused", fires: 0,
+        reason_code: "ai-shell-changed", manual_fire: { request_id: requests[0].request_id, status: "cancelled" } });
+      expect(JSON.stringify(snapshot)).not.toContain("review-ok-1");
+      for (const view of [card, page.locator(".automation-rule")]) {
+        await expect(view.getByRole("alert")).toContainText("셸");
+        await expect(view).not.toContainText("AI가 다음 지시를 쓰는 중");
+      }
+      return;
+    }
     if (switching) {
       const current = async () => (await rpc(dir, "automation.list", {})).result;
       const peer = page.locator(".automation-rule");

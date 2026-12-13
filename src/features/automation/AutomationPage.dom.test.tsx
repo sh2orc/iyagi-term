@@ -1466,7 +1466,7 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });
 
-  it("작성 중 입력 권한이 바뀌면 원래 대상에만 미전송을 알리고 자동으로 재시도하지 않는다", async () => {
+  it.each(["ai-owner-changed", "ai-shell-changed"] as const)("작성 중 소유권이 바뀌면 원래 대상에만 미전송을 알리고 자동으로 재시도하지 않는다 (%s)", async reason => {
     const target = { session_id: "sess-a", phase: "watching" as const, fires: 0 };
     const other = { ...target, session_id: "sess-b" };
     const ai = rule({
@@ -1476,10 +1476,10 @@ describe("AutomationPage", () => {
     const client = fakeClient({ rules: [ai], history: [] });
     const el = await render(client);
     const refresh = (next: AutomationRule) => act(() => useAutomationStore.setState({ rules: [next] }));
-    refresh({ ...ai, targets: [other, { ...target, phase: "paused", reason_code: "ai-owner-changed" }] });
+    refresh({ ...ai, targets: [other, { ...target, phase: "paused", reason_code: reason }] });
     const rows = el.querySelectorAll(".automation-target");
     expect(rows[0].querySelector('[role="alert"]')).toBeNull();
-    expect(rows[1].querySelector('[role="alert"]')?.textContent).toContain(t("automation.reason.ai-owner-changed"));
+    expect(rows[1].querySelector('[role="alert"]')?.textContent).toContain(t(`automation.reason.${reason}`));
     expect(el.textContent).not.toContain(t("automation.reason.ai-writing"));
     expect(buttonByText(el, t("notifications.action.copyDraft"))).toBeUndefined();
     refresh({ ...ai, targets: [other, target] });

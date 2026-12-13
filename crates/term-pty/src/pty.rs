@@ -714,14 +714,31 @@ impl PtyHandle {
     /// is never blocked behind it; the stall is published through
     /// [`PtyHandle::input_blocked_marker`] and `close()` aborts the chunk.
     pub fn write_input(&self, bytes: &[u8]) -> Result<usize, PtyError> {
-        let result = self.write_input_inner(bytes);
+        self.write_input_while(bytes, || true)
+    }
+
+    /// A short count means ownership was lost. Check again on every retry,
+    /// including after backpressure and between partial writes.
+    pub(crate) fn write_input_while(
+        &self,
+        bytes: &[u8],
+        allowed: impl Fn() -> bool,
+    ) -> Result<usize, PtyError> {
+        let result = self.write_input_inner(bytes, allowed);
         self.input_blocked_since.store(0, Ordering::Release);
         result
     }
 
     #[cfg(not(unix))]
-    fn write_input_inner(&self, bytes: &[u8]) -> Result<usize, PtyError> {
+    fn write_input_inner(
+        &self,
+        bytes: &[u8],
+        allowed: impl Fn() -> bool,
+    ) -> Result<usize, PtyError> {
         let mut writer = self.lock_writer();
+        if !allowed() {
+            return Ok(0);
+        }
         writer
             .as_mut()
             .ok_or_else(|| PtyError::Io("pty closed".into()))?
@@ -731,7 +748,11 @@ impl PtyHandle {
     }
 
     #[cfg(unix)]
-    fn write_input_inner(&self, bytes: &[u8]) -> Result<usize, PtyError> {
+    fn write_input_inner(
+        &self,
+        bytes: &[u8],
+        allowed: impl Fn() -> bool,
+    ) -> Result<usize, PtyError> {
         let mut written = 0usize;
         let mut backoff_ms = INPUT_RETRY_MIN_MS;
         while written < bytes.len() {
@@ -740,6 +761,9 @@ impl PtyHandle {
             }
             let attempt = {
                 let mut writer = self.lock_writer();
+                if !allowed() {
+                    return Ok(written);
+                }
                 match writer.as_mut() {
                     Some(w) => w.write(&bytes[written..]),
                     None => return Err(PtyError::Io("pty closed".into())),
@@ -908,6 +932,21 @@ impl PtyHandle {
     /// Pid of the first child, if the platform reports one.
     pub fn pid(&self) -> Option<u32> {
         self.pid
+    }
+
+    /// Foreground group leader on Unix, root process on ConPTY.
+    pub(crate) fn input_process(&self) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            let master = self.master.lock().unwrap_or_else(|p| p.into_inner());
+            u32::try_from(master.as_ref()?.process_group_leader()?)
+                .ok()
+                .filter(|p| *p != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            self.pid()
+        }
     }
 
     /// Who takes the terminal's input right now, for a writer that must not

@@ -27,6 +27,7 @@ mod inject;
 mod keys;
 mod progress;
 mod screen;
+mod shell;
 pub(crate) use screen::Stripper;
 pub(crate) use writer::{mask_secrets, screen_digest};
 pub(crate) mod writer;
@@ -1179,6 +1180,7 @@ const AI_NOT_CONFIGURED: &str = "ai-not-configured";
 /// AI가 다음 지시를 쓰는 중(쓰기 스레드가 도는 동안).
 const AI_WRITING: &str = "ai-writing";
 const AI_OWNER_CHANGED: &str = "ai-owner-changed";
+const AI_SHELL_CHANGED: &str = "ai-shell-changed";
 const PROMPT_CHANGED: &str = "prompt-changed";
 const AI_SESSION_ENDED: &str = "ai-session-ended";
 const EDIT_REVIEW: &str = "edit-review";
@@ -1885,6 +1887,7 @@ fn hold_target(rule: &AutomationRule, t: &mut TargetRt, reason: &'static str, ou
 /// 포커스와 무관하게 AI 요청을 시작한 세션과 입력 권한을 고정한다.
 /// writer가 없는 백그라운드 세션도 중간에 권한이 넘어갔다 돌아오면 epoch가 다르다.
 struct AiTurn {
+    shell: Arc<shell::Incarnation>,
     request_generation: u64,
     session: Arc<SessionEntry>,
     owner: Option<ViewId>,
@@ -1893,9 +1896,15 @@ struct AiTurn {
 }
 
 impl AiTurn {
-    fn capture(session: &Arc<SessionEntry>, request_generation: u64, revision: impl FnOnce() -> u64) -> Self {
+    fn capture(
+        session: &Arc<SessionEntry>,
+        request_generation: u64,
+        shell: shell::Incarnation,
+        revision: impl FnOnce() -> u64,
+    ) -> Self {
         let owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
         Self {
+            shell: Arc::new(shell),
             session: Arc::clone(session),
             request_generation,
             owner: owner.clone(),
@@ -1945,6 +1954,9 @@ fn write_job(
             return Err(DEFERRED);
         }
         drop(expected.lock_owner()?);
+        if !actor.input_process().is_some_and(|pid| expected.shell.owns(pid)) {
+            return Err(AI_SHELL_CHANGED);
+        }
         if composition_invalidated(&job.session_id, job.decided_at) {
             return Err(DEFERRED);
         }
@@ -2022,7 +2034,10 @@ fn run_job_with(
         if session.workload_id != job.workload_id || actor.session_id() != job.session_id {
             return FireOutcome::of(Err(DEFERRED));
         }
-        Some(AiTurn::capture(&session, ai.request_generation, || actor.input_revision()))
+        let Some(shell) = actor.input_process().and_then(shell::Incarnation::capture) else {
+            return FireOutcome::of(Err(AI_SHELL_CHANGED));
+        };
+        Some(AiTurn::capture(&session, ai.request_generation, shell, || actor.input_revision()))
     } else {
         None
     };
@@ -2437,7 +2452,7 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, outcome: FireOutcome) 
                         // 대상이 바뀐 뒤 돌아온 AI 요청의 실패는 현재 규칙의 오류가 아니다.
                         // 실제로 닿은 입력이나 전송되지 않은 잔여 글은 아래에서 계속 기록한다.
                         Err(
-                            DEFERRED | PROMPT_CHANGED | AI_OWNER_CHANGED | NO_PROGRESS | AI_DONE | CLI_DRAFT
+                            DEFERRED | PROMPT_CHANGED | AI_OWNER_CHANGED | AI_SHELL_CHANGED | NO_PROGRESS | AI_DONE | CLI_DRAFT
                             | AI_ERROR | AI_RATE_LIMITED | AI_NOT_CONFIGURED | AI_AUTH
                             | AI_REJECTED | AI_QUOTA,
                         ) => {}
@@ -2521,21 +2536,22 @@ fn apply_outcome(
     } = outcome;
     let state = std::mem::replace(&mut t.fire_state, FireState::Idle);
     // 새 소유자에게 이전 응답을 노출하거나 다음 틱에 자동 재시도하지 않는다.
-    if result == Err(AI_OWNER_CHANGED)
+    let lost_owner = matches!(result, Err(AI_OWNER_CHANGED | AI_SHELL_CHANGED));
+    if lost_owner
         && state == FireState::Running
         && rule.status == AutomationStatus::Active
         && t.reason == Some(AI_WRITING)
     {
         t.settle_manual_fire(AutomationFireStatus::Cancelled);
         t.phase = AutomationTargetPhase::Paused;
-        t.reason = Some(AI_OWNER_CHANGED);
+        t.reason = result.err();
         t.next_fire_mono = None;
         t.detail = None;
         out.event(
             rule,
             AutomationChange::Paused,
             Some(&t.session_id),
-            Some(AI_OWNER_CHANGED),
+            t.reason,
             None,
         );
         return;
@@ -2572,7 +2588,7 @@ fn apply_outcome(
         return;
     }
     // 검토 소유권까지 사라진 응답은 본문 없이 기존 취소 경로에서 정리한다.
-    let result = if prompt_changed || result == Err(AI_OWNER_CHANGED) {
+    let result = if prompt_changed || lost_owner {
         Err(DEFERRED)
     } else {
         result
@@ -6587,10 +6603,11 @@ mod tests {
             &SessionId::generate(),
         );
         let writer = ViewId::generate();
-        let background = AiTurn::capture(&session, 1, || 0);
+        let shell = || shell::Incarnation::capture(std::process::id()).unwrap();
+        let background = AiTurn::capture(&session, 1, shell(), || 0);
         *session.owner_view.lock().unwrap() = Some(writer.clone());
         assert_eq!(background.lock_owner().unwrap_err(), AI_OWNER_CHANGED);
-        let turn = AiTurn::capture(&session, 2, || 1);
+        let turn = AiTurn::capture(&session, 2, shell(), || 1);
         let guard = turn.lock_owner().unwrap();
         assert!(session.owner_view.try_lock().is_err());
         drop(guard);
@@ -6604,6 +6621,15 @@ mod tests {
 
     #[test]
     fn writer_transfer_pauses_only_the_pending_ai_send_without_leaking_text() {
+        assert_ownership_loss(AI_OWNER_CHANGED);
+    }
+
+    #[test]
+    fn shell_restart_invalidates_the_response_without_a_draft_or_retry() {
+        assert_ownership_loss(AI_SHELL_CHANGED);
+    }
+
+    fn assert_ownership_loss(reason: &'static str) {
         let id = SessionId::generate();
         let live = [terminal(&id, None)];
         let mut rt = ai_rule(&id);
@@ -6618,7 +6644,7 @@ mod tests {
             &job,
             FireOutcome {
                 written: Some("private".into()),
-                ..FireOutcome::of(Err(AI_OWNER_CHANGED))
+                ..FireOutcome::of(Err(reason))
             },
             6_000,
             &mut out,
@@ -6628,7 +6654,7 @@ mod tests {
         assert_eq!(t.manual_fire.as_ref().unwrap().status, AutomationFireStatus::Cancelled);
         assert_eq!(t.phase, AutomationTargetPhase::Paused);
         assert_eq!(out.events.len(), 1);
-        assert_eq!(out.events[0].reason_code.as_deref(), Some(AI_OWNER_CHANGED));
+        assert_eq!(out.events[0].reason_code.as_deref(), Some(reason));
         assert!(out.events[0].text.is_none());
         assert!(ai_step(&mut rt, &live, 180_000).is_none());
     }

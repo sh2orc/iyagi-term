@@ -236,7 +236,11 @@ fn write(
         Some(turn) => {
             let request = turn.lock_request().map_err(TypeError::Guarded)?;
             let owner = turn.lock_owner().map_err(TypeError::Guarded)?;
-            actor.write_owned_input_await(&input_id, data, turn.revision, WRITE_TIMEOUT, (owner, request))
+            let shell = turn.shell.clone();
+            actor.write_process_input_await(
+                &input_id, data, turn.revision, WRITE_TIMEOUT, (owner, request),
+                move |pid| shell.owns(pid),
+            )
         }
         None => actor.write_input_await(&input_id, data, WRITE_TIMEOUT),
     }
@@ -248,6 +252,9 @@ fn write(
 /// 큐가 꽉 찼거나(try_enqueue 거부) PTY가 너무 오래 멈춰 있어 새 입력을 거부당했다.
 fn classify(error: &ActorError) -> TypeError {
     match error {
+        ActorError::Refused(term_pty::input::GuardRefusal::NotAllowed) => {
+            TypeError::Guarded(super::AI_SHELL_CHANGED)
+        }
         ActorError::Input(InputQueueError::InputChanged) => {
             TypeError::Guarded(super::PROMPT_CHANGED)
         }

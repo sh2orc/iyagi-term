@@ -423,6 +423,20 @@ fn write_guarded_chunk(
     if !guard.claim() {
         return InputOutcome::Refused(GuardRefusal::Expired);
     }
+    // Process ownership does not require quiet output. Recheck on the
+    // writer thread, not just before placing the chunk on the queue.
+    if guard.process_only() {
+        return match pty.write_input_while(&chunk.bytes, || {
+            Instant::now() < guard.deadline() && guard.allowed()
+        }) {
+            Ok(n) if n == chunk.bytes.len() => InputOutcome::Accepted(n as u32),
+            Ok(0) if Instant::now() >= guard.deadline() => {
+                InputOutcome::Refused(GuardRefusal::Expired)
+            }
+            Ok(0) => InputOutcome::Refused(GuardRefusal::NotAllowed),
+            _ => InputOutcome::Unknown,
+        };
+    }
     let mut backoff_ms = GUARDED_RETRY_MIN_MS;
     loop {
         let now = Instant::now();
@@ -571,7 +585,6 @@ struct Shared {
     input_blocked: Arc<std::sync::atomic::AtomicU64>,
     /// For [`SessionActorHandle::input_side`] — weak, so a handle never keeps
     /// the pty open.
-    #[cfg(unix)]
     pty: std::sync::Weak<PtyHandle>,
     /// Output bytes accounted for in the journal (guarded writes compare this
     /// with the pty's intake count): journaled, or lost from a degraded
@@ -731,6 +744,34 @@ impl SessionActorHandle {
         self.write_input_await_inner(input_id, &data, Some(delay), None, timeout, ())
     }
 
+    /// Capture the current terminal input process before starting an AI request.
+    pub fn input_process(&self) -> Option<u32> {
+        self.shared.pty.upgrade()?.input_process()
+    }
+
+    /// Check revision and enqueue under the caller's ownership locks. Even
+    /// queued bytes are conditional on the process still owning the PTY.
+    pub fn write_process_input_await<G>(
+        &self,
+        input_id: &str,
+        data: &[u8],
+        expected: u64,
+        window: Duration,
+        ownership: G,
+        owns_process: impl Fn(u32) -> bool + Send + Sync + 'static,
+    ) -> Result<InputReply, ActorError> {
+        let pty = self.shared.pty.clone();
+        let allowed = move || {
+            let Some(pty) = pty.upgrade() else {
+                return false;
+            };
+            pty.input_process()
+                .is_some_and(|pid| owns_process(pid) && pty.input_process() == Some(pid))
+        };
+        let guard = ChunkGuard::with_condition(None, allowed, Instant::now() + window);
+        self.enqueue_checked(input_id, data, guard, Some(expected), window, ownership)
+    }
+
     /// Review-gated input (`summary.draft_send`). `data` (≤ 4 KiB) is written
     /// only if, at the write itself, no output newer than
     /// `expected_output_seq` exists — journaled, read but not yet journaled,
@@ -749,6 +790,19 @@ impl SessionActorHandle {
         allowed: impl Fn() -> bool + Send + Sync + 'static,
         window: Duration,
     ) -> Result<InputReply, ActorError> {
+        let guard = ChunkGuard::new(expected_output_seq, allowed, Instant::now() + window);
+        self.enqueue_checked(input_id, data, guard, None, window, ())
+    }
+
+    fn enqueue_checked<G>(
+        &self,
+        input_id: &str,
+        data: &[u8],
+        guard: ChunkGuard,
+        revision: Option<u64>,
+        window: Duration,
+        ownership: G,
+    ) -> Result<InputReply, ActorError> {
         let mut dedup = self.shared.dedup.lock().unwrap_or_else(|p| p.into_inner());
         if let DedupBegin::Replay(outcome) = dedup.begin(input_id) {
             return Ok(InputReply::Replayed { outcome });
@@ -757,17 +811,17 @@ impl SessionActorHandle {
             dedup.abort(input_id);
             return Err(e);
         }
-        let guard = ChunkGuard::new(expected_output_seq, allowed, Instant::now() + window);
         let rx = self.shared.completions.register(input_id);
-        if let Err(e) = self
-            .input
-            .try_enqueue_guarded(input_id, data, guard.clone())
+        if let Err(e) =
+            self.input
+                .try_enqueue_chunk(input_id, data, None, Some(guard.clone()), revision)
         {
             self.shared.completions.unregister(input_id);
             dedup.abort(input_id);
             return Err(ActorError::Input(e));
         }
         drop(dedup);
+        drop(ownership);
         let finish = |outcome| match outcome {
             InputOutcome::Accepted(bytes) => Ok(InputReply::Written { bytes }),
             InputOutcome::Refused(refusal) => Err(ActorError::Refused(refusal)),
@@ -1066,7 +1120,6 @@ pub fn start(
         cancel: Arc::clone(&cancel),
         completions: Arc::clone(&completions),
         input_blocked: pty.input_blocked_marker(),
-        #[cfg(unix)]
         pty: Arc::downgrade(&pty),
         status: Mutex::new(SessionStatus {
             session_id: session_id.clone(),
@@ -1797,6 +1850,42 @@ mod completion_tests {
                 outcome: InputOutcome::Unknown
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_guard_checks_enter_on_the_writer_after_the_body() {
+        let args = vec!["/bin/sh".into(), "-c".into(), "read line".into()];
+        let pty = Arc::new(
+            PtyHandle::spawn(80, 24, "/bin/sh", &args, &Default::default(), &[], None).unwrap(),
+        );
+        let (handle, join) = start(SessionActorConfig::new(SessionId::generate(), 80, 24, pty));
+        let pid = handle.input_process().unwrap();
+        let timeout = Duration::from_secs(2);
+        let result = handle.write_process_input_await(
+            "body",
+            b"draft",
+            handle.input_revision(),
+            timeout,
+            (),
+            move |actual| actual == pid,
+        );
+        assert_eq!(result, Ok(InputReply::Written { bytes: 5 }));
+        let caller = std::thread::current().id();
+        let result = handle.write_process_input_await(
+            "enter",
+            b"\r",
+            handle.input_revision(),
+            timeout,
+            (),
+            move |_| {
+                // A caller-only check would still permit the submission.
+                std::thread::current().id() == caller
+            },
+        );
+        handle.cancel();
+        let _ = join.join();
+        assert_eq!(result, Err(ActorError::Refused(GuardRefusal::NotAllowed)));
     }
 
     #[test]

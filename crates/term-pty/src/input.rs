@@ -144,6 +144,7 @@ pub struct ChunkGuard(Arc<GuardState>);
 struct GuardState {
     /// Newest output record seq the reviewer saw; any later output refuses.
     expected_output_seq: u64,
+    process_only: bool,
     allowed: Box<dyn Fn() -> bool + Send + Sync>,
     deadline: Instant,
     claim: AtomicU8,
@@ -155,8 +156,17 @@ impl ChunkGuard {
         allowed: impl Fn() -> bool + Send + Sync + 'static,
         deadline: Instant,
     ) -> Self {
+        Self::with_condition(Some(expected_output_seq), allowed, deadline)
+    }
+
+    pub(crate) fn with_condition(
+        reviewed: Option<u64>,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+        deadline: Instant,
+    ) -> Self {
         Self(Arc::new(GuardState {
-            expected_output_seq,
+            expected_output_seq: reviewed.unwrap_or_default(),
+            process_only: reviewed.is_none(),
             allowed: Box::new(allowed),
             deadline,
             claim: AtomicU8::new(GUARD_PENDING),
@@ -165,6 +175,10 @@ impl ChunkGuard {
 
     pub fn expected_output_seq(&self) -> u64 {
         self.0.expected_output_seq
+    }
+
+    pub(crate) fn process_only(&self) -> bool {
+        self.0.process_only
     }
 
     pub fn allowed(&self) -> bool {

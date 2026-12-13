@@ -423,7 +423,8 @@ function readyAi(result: AutomationAiConfigResult): AiConnectionState {
 }
 
 // 화면을 떠나도 실행 요청은 취소되지 않는다. 같은 연결·규칙의 즉시 실행과 대상 재시도는 함께 잠근다.
-type PendingFire = { ruleId: string; sessions: readonly string[] };
+// 중단하면 abort가 아직 보내지 않은 요청을 막고 늦은 성공·거절 안내를 버린다. 접수된 작성은 데몬의 pause가 끊는다.
+type PendingFire = { ruleId: string; sessions: readonly string[]; abort?: AbortController };
 const pendingFires = new WeakMap<AutomationPageClient, StoreApi<readonly PendingFire[]>>();
 // 같은 규칙에 이전 저장이 늦게 적용되어 새 목표를 덮지 않도록 화면을 다시 열어도 저장 순서를 지킨다.
 const pendingSaves = new WeakMap<AutomationPageClient, StoreApi<readonly string[]>>();
@@ -502,6 +503,11 @@ function hasUnsavedScope(rule: AutomationRule, draft: AutomationFormState | null
 /** 요청 실패가 어느 규칙·"한 번" 항목의 것인지 — 오류는 그 항목 바로 옆에 보인다. */
 const ruleErrorKey = (ruleId: string) => `rule:${ruleId}`;
 const PAUSE_ALL_KEY = "pause-all";
+// 실행 요청의 응답을 기다리는 동안 보낸 중단. 그 요청과 따로 잠근다.
+const stopKey = (key: string) => `stop:${key}`;
+// 응답을 기다리는 실행 요청의 취소 신호. 저장 확인용 잠금에는 없다.
+const fireAbort = (pending: readonly PendingFire[], key: string) =>
+  pending.find(item => item.abort && ruleErrorKey(item.ruleId) === key)?.abort;
 const FORM_KEY = "form";
 const onceErrorKey = (scheduleId: string) => `once:${scheduleId}`;
 
@@ -603,6 +609,12 @@ export function AutomationPage({ client, handoffController }: {
   }, []);
   // 폼 요청은 기존처럼 전체를 잠그고, 개별 규칙은 그 규칙만 잠근다.
   const busy = pendingKeys.has(FORM_KEY);
+  // 실행 응답이 늦거나 유실돼도 중단할 수 있다. 저장·재개·삭제 중에는 순서가 바뀌지 않게 기다린다.
+  const stopBusy = (ruleId: string) => {
+    const key = ruleErrorKey(ruleId);
+    return busy || pendingKeys.has(PAUSE_ALL_KEY) || pendingKeys.has(stopKey(key)) ||
+      (pendingKeys.has(key) && !fireAbort(pending, key));
+  };
   const [onceOutcomes, setOnceOutcomes] = useState<Map<string, OnceOutcome> | null>(null);
   // 예약 결과를 확인하는 동안에는 직전의 빈 목록도 오래된 값이다. 정기 조회 때는 현재 목록을 유지한다.
   const scheduleListLoading = useScheduleStore((s) => !s.loaded || (busy && onceOutcomes !== null && s.pageLoading));
@@ -1087,14 +1099,15 @@ export function AutomationPage({ client, handoffController }: {
       work: (c: AutomationPageClient) => Promise<void | string>,
       errorText?: (err: unknown, t: TFunc) => string,
       refresh: (c: AutomationPageClient) => Promise<void> = useAutomationStore.getState().refresh,
+      pendingKey = key,
     ) => {
       // 요청이 진행 중인 동안의 두 번째 누름은 무시한다(만들기·저장과 같다). "지금 보내기"가
       // 두 번 가면 입력이 두 번 들어갈 수 있고, 멈춤 뒤의 재요청은 거절로 에러로 보인다.
       // 같은 규칙의 두 번째 누름만 무시한다. 다른 규칙의 응답이 늦어져도
       // 나머지 규칙은 멈추거나 재개할 수 있어야 한다.
       if (!client || pendingRequests.current.has(FORM_KEY) || pendingRequests.current.has(PAUSE_ALL_KEY)) return;
-      if (key === PAUSE_ALL_KEY && pendingRequests.current.size > 0) return;
-      if (!startRequest(key)) return;
+      if (key === PAUSE_ALL_KEY && [...pendingRequests.current].some(item => !fireAbort(fires.getState(), item))) return;
+      if (pendingRequests.current.has(stopKey(key)) || !startRequest(pendingKey)) return;
       // 같은 대상의 앞선 실패는 다시 시도하는 순간 치운다 — 같은 문구로 또 실패해도 글자가
       // 그대로여서 보조 기술이 다시 읽지 않는 일이 없게.
       setActionError((current) => (current?.key === key ? null : current));
@@ -1108,21 +1121,24 @@ export function AutomationPage({ client, handoffController }: {
             && err.details?.reason_code === "automation_rule_changed";
           errorMessage = errorText ? errorText(err, t) : t("automation.error.request", { message: messageOf(err) });
         }
-        if (errorMessage) {
+        // 중단이 먼저 처리돼 거절된 실행은 사용자가 요청한 결과다. 중단 자체의 실패는 알린다.
+        const stopped = pendingKey === key && fireAbort(fires.getState(), key)?.signal.aborted;
+        if (errorMessage && !stopped) {
           setActionError({ key, message: errorMessage, revisionConflict });
           flashToast(errorMessage);
         }
         await refresh(client);
       } finally {
-        finishRequest(key);
+        finishRequest(pendingKey);
       }
     },
-    [client, finishRequest, startRequest, t],
+    [client, finishRequest, fires, startRequest, t],
   );
 
   // 여러 규칙이 여러 터미널에 입력하고 있을 때 한 번에 세운다 — 카드마다 누르는 사이에도 AI가 보낸다.
   const pauseAll = () =>
     run(PAUSE_ALL_KEY, async (c) => {
+      for (const { abort } of fires.getState()) abort?.abort();
       const ids = useAutomationStore.getState().rules.filter((item) => item.status === "active").map((item) => item.rule_id);
       const results = await Promise.allSettled(ids.map((rule_id) => c.automationUpdate({ rule_id, action: "pause" })));
       const failed = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
@@ -1134,8 +1150,11 @@ export function AutomationPage({ client, handoffController }: {
 
   const dispatchRuleAction = useCallback((
     ruleId: string, action: AutomationAction, revision?: string, sessions?: string[], fireGeneration?: string,
-  ) =>
-    run(ruleErrorKey(ruleId), async (c) => {
+  ) => {
+    const key = ruleErrorKey(ruleId);
+    const abort = action === "pause" ? fireAbort(fires.getState(), key) : undefined;
+    return run(key, async (c) => {
+      abort?.abort();
       if (action === "fire_now") forgetFailureNotices(ruleId);
       const requestId = revision != null ? crypto.randomUUID() : null;
       if (requestId && !beginFire(ruleId, requestId)) return;
@@ -1146,7 +1165,7 @@ export function AutomationPage({ client, handoffController }: {
           ...(requestId && fireGeneration != null ? { expected_fire_generation: fireGeneration } : {}),
         });
         if (requestId) acknowledgeFire(ruleId, requestId);
-        if (action === "fire_now") flashToast(t("automation.toast.fireNow"));
+        if (action === "fire_now" && !fireAbort(fires.getState(), key)?.signal.aborted) flashToast(t("automation.toast.fireNow"));
       } catch (err) {
         // 응답 유실은 거절이 아니다. run의 읽기 전용 목록 갱신에서 같은 ID를 확인한다.
         if (requestId && requestOutcomeUnknown(err)) {
@@ -1156,7 +1175,8 @@ export function AutomationPage({ client, handoffController }: {
         if (requestId) acknowledgeFire(ruleId, requestId);
         throw err;
       }
-    }, ruleRequestErrorText), [run, t]);
+    }, ruleRequestErrorText, undefined, abort ? stopKey(key) : key);
+  }, [fires, run, t]);
 
   const runExecution = useCallback(async (ruleId: string, execute: (sessions: string[]) => Promise<void>, sessionId?: string, editRevision?: string) => {
     // 다음 렌더 전에 다른 카드나 기록에서 실행할 수도 있어 클릭 시점에 다시 확인한다.
@@ -1166,7 +1186,8 @@ export function AutomationPage({ client, handoffController }: {
     const current = executionLocks(rules, fires.getState());
     const sessions = executionSessions(rule, sessionId, editRevision);
     if (current.ruleIds.has(ruleId) || !sessions.length || sessions.some(id => current.sessions.has(id))) return;
-    const request = { ruleId, sessions: draftsOnly(rule) ? [] : sessions };
+    const abort = new AbortController();
+    const request = { ruleId, sessions: draftsOnly(rule) ? [] : sessions, abort };
     fires.setState(requests => [...requests, request], true);
     try {
       const webLocks = rule.spec.writer ? navigator.locks : undefined;
@@ -1204,6 +1225,8 @@ export function AutomationPage({ client, handoffController }: {
           // 저장 응답·탭 알림보다 먼저 누를 수 있다. 저장과 같은 잠금 안에서
           // 화면에 보였던 설정과 전송 범위를 다시 확인하고 제출까지 잠금을 유지한다.
           await latest.refresh(client);
+          // 확인하는 동안 중단했으면 보내지 않는다.
+          if (abort.signal.aborted) return;
           const verified = useAutomationStore.getState();
           const saved = verified.rules.find(item => item.rule_id === ruleId);
           const otherLocks = executionLocks(verified.rules, fires.getState().filter(item => item !== request));
@@ -1267,9 +1290,9 @@ export function AutomationPage({ client, handoffController }: {
     return run(ruleErrorKey(ruleId), async (c) => {
       forgetFailureNotices(ruleId, sessionId);
       await c.automationUpdate({ rule_id: ruleId, action: "retry_target", session_id: sessionId });
-      flashToast(t("automation.target.retryRequested"));
+      if (!fireAbort(fires.getState(), ruleErrorKey(ruleId))?.signal.aborted) flashToast(t("automation.target.retryRequested"));
     }, ruleRequestErrorText);
-  }, sessionId), [run, runExecution, t]);
+  }, sessionId), [fires, run, runExecution, t]);
 
   const onDelete = useCallback(
     (rule: AutomationRule) => {
@@ -1511,6 +1534,7 @@ export function AutomationPage({ client, handoffController }: {
         rules={rules}
         draftsOnly={draftsOnly}
         disabled={id => !client || busy || pendingKeys.has(PAUSE_ALL_KEY) || pendingKeys.has(ruleErrorKey(id))}
+        stopDisabled={id => !client || stopBusy(id)}
         onReview={pauseForReview}
         onStop={id => void runRuleAction(id, "pause")}
         headingRef={headingRef}
@@ -2095,7 +2119,7 @@ export function AutomationPage({ client, handoffController }: {
               <button
                 type="button"
                 title={t("automation.list.pauseAllHint", { n: activeCount })}
-                disabled={pendingKeys.size > 0 || !client}
+                disabled={[...pendingKeys].some(key => !fireAbort(pending, key)) || !client}
                 onClick={() => void pauseAll()}
               >
                 {t("automation.list.pauseAll", { n: activeCount })}
@@ -2189,6 +2213,7 @@ export function AutomationPage({ client, handoffController }: {
                   canFireNow={rule.rule_id !== changedScopeId && !executionBlocked(rule.rule_id)
                     && rule.targets.some(canFireTargetNow)}
                   busy={busy || pendingKeys.has(PAUSE_ALL_KEY) || pendingKeys.has(ruleErrorKey(rule.rule_id))}
+                  stopBusy={stopBusy(rule.rule_id)}
                   error={actionError?.key === ruleErrorKey(rule.rule_id) ? actionError.message : null}
                   labelFor={labelFor}
                   onPause={() => void runRuleAction(rule.rule_id, "pause")}
@@ -3045,8 +3070,10 @@ function RuleCard(props: {
   onCheckFire: () => Promise<void>;
   onPauseForReview: (ruleId: string, revision: string) => void;
   onResolveEdit: (ruleId: string, sessionId: string, revision: string, apply: boolean) => Promise<void>;
-  /** 요청이 진행 중이다 — 멈춤·다시·지금 보내기·삭제는 다시 눌리지 않는다. */
+  /** 요청이 진행 중이다 — 다시·지금 보내기·삭제는 다시 눌리지 않는다. */
   busy: boolean;
+  /** 멈춤은 실행 응답을 기다리지 않는다. */
+  stopBusy: boolean;
   /** 이 규칙의 마지막 요청이 실패한 까닭 — 누른 버튼 바로 아래에 보인다(보조 기술은 alert로 읽는다). */
   error: string | null;
   labelFor: (sessionId: string) => string;
@@ -3195,7 +3222,7 @@ function RuleCard(props: {
             </button>
           ) : null}
           {rule.status === "active" ? (
-            <button type="button" disabled={props.busy} onClick={props.onPause} aria-label={actionLabel(t("automation.list.pause"))}>
+            <button type="button" disabled={props.stopBusy} onClick={props.onPause} aria-label={actionLabel(t("automation.list.pause"))}>
               {t("automation.list.pause")}
             </button>
           ) : props.canResume ? (

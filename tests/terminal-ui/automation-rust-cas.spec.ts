@@ -102,7 +102,7 @@ for (const edit of ["rename", "cancelPending", "goal"] as const) {
   test(`다른 탭이 AI 작성 중 저장하면 이전 적용을 막고 검토·취소 전까지 초안을 보존한다 (${edit})`, ({ page, context }) => crossSave({ page, context }, edit));
 }
 
-for (const stage of ["headers", "body"] as const) {
+for (const stage of ["headers", "body", "unanswered"] as const) {
   test(`AI 작성 중 멈추면 응답 전에 연결을 끊고 두 탭이 취소를 확인한다 (${stage})`, ({ page, context }) =>
     crossSave({ page, context }, stage));
 }
@@ -234,7 +234,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError", draftAction: "apply" | "discard" | "renew" | "risk" | "lostApply" | "missedApply" | "restartApplied" | "restartUncertain" = "apply") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "unanswered" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError", draftAction: "apply" | "discard" | "renew" | "risk" | "lostApply" | "missedApply" | "restartApplied" | "restartUncertain" = "apply") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -254,7 +254,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   const promptChange = recovery === "queuedSubmit" || manualCommand || recovery === "keyboardRepl" || escape || recovery === "prompt" || recovery === "beforeEnter";
   const delivery = recovery === "insertOnly" || recovery === "sendEnter";
   const race = delivery || promptChange || recovery === "manualOnly" || recovery === "late" || recovery === "typed" || recovery === "submitted";
-  const stop = recovery === "headers" || recovery === "body";
+  const stop = recovery === "headers" || recovery === "body" || recovery === "unanswered";
   let disconnected = false;
   let replyAttempted = false;
   const connections: Awaited<ReturnType<typeof sessionControl>>[] = [];
@@ -298,6 +298,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   });
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
+  let acknowledge!: () => void;
+  const acknowledged = new Promise<void>(resolve => { acknowledge = resolve; });
   try {
     ai.listen(0, "127.0.0.1");
     await once(ai, "listening");
@@ -473,6 +475,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         }
         const response = await rpc(dir, "automation.update", params);
         if ((recovery === "late" || recovery === "lostCancel") && params.action === "pause" && !response.error) answer();
+        // 데몬은 접수했지만, 실행한 탭은 중단이 끝날 때까지 그 응답을 받지 못한다.
+        if (recovery === "unanswered" && requests.length === 1) await acknowledged;
         if (tab === runner) outcomes.push(response.error?.code ?? "accepted");
         if (overlap && tab === page) {
           peerResult = response.error?.details?.reason_code ?? "accepted";
@@ -1484,6 +1488,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       await cancellingTab.getByRole("button", { name: /^멈춤/ }).press("Enter");
       // 공급자는 아직 답하지 않는다. 뒤늦은 응답만 무시하는 구현은 여기서 실패한다.
       await expect.poll(() => disconnected, { timeout: 2000 }).toBe(true);
+      acknowledge();
       for (const view of [peer, card]) {
         await expect(view.getByRole("status").filter({ hasText: "AI 작성 취소됨" })).toBeVisible();
         await expect(view).not.toContainText("AI가 다음 지시를 쓰는 중");

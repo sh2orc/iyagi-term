@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { prepare } from "../mission-ui/helpers";
 
-test("한 규칙의 응답이 늦어져도 다른 규칙은 멈출 수 있다", async ({ page }) => {
+test("한 규칙의 응답이 늦어져도 그 규칙과 다른 규칙을 모두 멈출 수 있다", async ({ page }) => {
   await prepare(page);
   await page.evaluate(() => {
     const makeRule = (id: string, sessionId: string) => ({
@@ -47,14 +47,14 @@ test("한 규칙의 응답이 늦어져도 다른 규칙은 멈출 수 있다", 
   await page.getByRole("button", { name: "자동 입력", exact: true }).click();
   const cards = page.locator(".automation-rule");
   await cards.nth(0).getByRole("button", { name: /^지금 보내기(?: ·|$)/ }).click();
-  await expect(cards.nth(0).getByRole("button", { name: /^멈춤(?: ·|$)/ })).toBeDisabled();
   const secondPause = cards.nth(1).getByRole("button", { name: /^멈춤(?: ·|$)/ });
   await expect(secondPause).toBeEnabled();
   await secondPause.click();
+  await cards.nth(0).getByRole("button", { name: /^멈춤(?: ·|$)/ }).press("Enter");
   await expect.poll(() => page.evaluate(() => {
     const calls = (window as unknown as { __ruleCalls: Array<{ rule_id: string; action: string }> }).__ruleCalls;
     return calls.map((call) => `${call.rule_id}:${call.action}`);
-  })).toEqual(["r-1:fire_now", "r-2:pause"]);
+  })).toEqual(["r-1:fire_now", "r-2:pause", "r-1:pause"]);
   await page.evaluate(() => {
     (window as unknown as { __releaseFirstRule?: () => void }).__releaseFirstRule?.();
   });

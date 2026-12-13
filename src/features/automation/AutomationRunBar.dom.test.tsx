@@ -24,7 +24,7 @@ function mount() {
   const onReview = vi.fn();
   const render = (rules: AutomationRuleSnapshot[], pending = "") => {
     act(() => root.render(<AutomationRunBar rules={rules} draftsOnly={r => r.rule_id === "protected"}
-      disabled={id => pending === id} onReview={onReview} onStop={onStop} headingRef={{ current: heading }} />));
+      disabled={id => pending === id} stopDisabled={id => pending === id} onReview={onReview} onStop={onStop} headingRef={{ current: heading }} />));
   };
   onTestFinished(() => {
     act(() => root.unmount());

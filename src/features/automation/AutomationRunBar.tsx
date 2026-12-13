@@ -13,13 +13,15 @@ interface Props {
   rules: readonly AutomationRuleSnapshot[];
   draftsOnly: (rule: AutomationRuleSnapshot) => boolean;
   disabled: (ruleId: string) => boolean;
+  /** 중단은 실행 응답을 기다리는 동안에도 누를 수 있다. */
+  stopDisabled: (ruleId: string) => boolean;
   onReview: (ruleId: string, revision: string) => void;
   onStop: (ruleId: string) => void;
   headingRef: RefObject<HTMLHeadingElement>;
 }
 
 // 규칙 검색이나 목록 순서가 달라져도 선택한 규칙의 ID와 화면에 표시된 버전으로만 조작한다.
-export function AutomationRunBar({ rules, draftsOnly, disabled, onReview, onStop, headingRef }: Props) {
+export function AutomationRunBar({ rules, draftsOnly, disabled, stopDisabled, onReview, onStop, headingRef }: Props) {
   const { t, language } = useI18n();
   const copy = labels[language];
   const [selected, setSelected] = useState<string>();
@@ -70,7 +72,7 @@ export function AutomationRunBar({ rules, draftsOnly, disabled, onReview, onStop
               {copy.review}
             </button>
           )}
-          <button type="button" disabled={busy} className="automation-run-stop"
+          <button type="button" disabled={stopDisabled(id)} className="automation-run-stop"
             aria-label={`${copy.stop} · ${title}`} onClick={() => act(() => onStop(id))}>
             {copy.stop}
           </button>

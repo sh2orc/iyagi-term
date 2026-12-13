@@ -6,7 +6,7 @@
  * 터미널마다 schedule.create로 가는지, Esc가 칸에서는 빠져나오기만 하는지를 고정한다.
  */
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { t, useI18nStore } from "../../i18n";
@@ -2689,10 +2689,10 @@ describe("AutomationPage", () => {
     await click(byText(t("automation.list.fireNow")));
     // 첫 요청이 아직 끝나지 않았다 — 규칙의 버튼들이 그동안 멈춰 있다.
     expect(byText(t("automation.list.fireNow"))?.disabled).toBe(true);
-    expect(byText(t("automation.list.pause"))?.disabled).toBe(true);
+    // 멈춤만은 응답을 기다리지 않는다(아래 "중단" 시험).
+    expect(byText(t("automation.list.pause"))?.disabled).toBe(false);
     expect(byText(t("automation.list.delete"))?.disabled).toBe(true);
     await click(byText(t("automation.list.fireNow")));
-    await click(byText(t("automation.list.pause")));
     await click(byText(t("automation.list.delete")));
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
     expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-1", action: "fire_now" });
@@ -2703,6 +2703,86 @@ describe("AutomationPage", () => {
     for (let i = 0; i < 6; i += 1) await flush();
     expect(byText(t("automation.list.pause"))?.disabled).toBe(false);
     expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.fireNow"));
+  });
+
+  it.each(["성공", "거절", "유실"])("중단은 실행 응답을 기다리지 않고, 늦은 응답(%s)은 중단을 덮거나 알리지 않는다", async (late) => {
+    const ai = { spec: { ...rule().spec, text: "", writer: { goal: "결과 검토" } } };
+    const client = fakeClient({ rules: [rule(ai)], history: [] });
+    const stopped = rule({ ...ai, status: "paused" });
+    let answer!: (value: AutomationRule) => void;
+    let fail!: (error: Error) => void;
+    let stop!: () => void;
+    client.automationUpdate.mockImplementation((params: AutomationUpdateParams) => params.action === "pause"
+      ? new Promise<AutomationRule>(resolve => { stop = () => {
+        client.automationList.mockResolvedValue({ rules: [stopped], history: [] });
+        resolve(stopped);
+      }; })
+      : new Promise<AutomationRule>((resolve, reject) => { answer = resolve; fail = reject; }));
+    const el = await render(client);
+    const button = (key: Parameters<typeof t>[0]) => buttonByText(el.querySelector(".automation-rule") as HTMLElement, t(key));
+    const actions = () => client.automationUpdate.mock.calls.map(([params]) => params.action);
+
+    await click(button("automation.list.fireNow"));
+    // 데몬은 작성을 시작했지만 접수 응답은 아직 오지 않았다.
+    client.automationList.mockResolvedValue({ rules: [rule({ ...ai,
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 0, in_flight: true, reason_code: "ai-writing" }] })], history: [] });
+    await act(async () => { await useAutomationStore.getState().refresh(client); });
+    const bar = () => el.querySelector<HTMLButtonElement>(".automation-run-stop")!;
+    await click(bar());
+    expect(actions()).toEqual(["fire_now", "pause"]);
+    // 중단 응답을 기다리는 동안에는 두 번 누를 수 없다.
+    expect([bar().disabled, button("automation.list.pause")?.disabled]).toEqual([true, true]);
+    await click(bar());
+    expect(actions()).toHaveLength(2);
+
+    await act(async () => stop());
+    for (let i = 0; i < 6; i += 1) await flush();
+    useWorkbenchStore.setState({ toast: null });
+    await act(async () => {
+      if (late === "성공") answer(rule(ai));
+      else fail(new RpcClientError(late === "거절" ? "INVALID_STATE" : "BUSY", late === "거절" ? "the rule is paused" : "rpc timed out", late !== "거절"));
+    });
+    for (let i = 0; i < 6; i += 1) await flush();
+    expect(button("automation.list.resume")?.disabled).toBe(false);
+    expect(el.querySelector(".automation-rule [role=alert]")).toBeNull();
+    expect(useWorkbenchStore.getState().toast).toBeNull();
+    expect(actions()).toEqual(["fire_now", "pause"]);
+  });
+
+  it("보내기 전 확인 중에 중단하면 실행 요청을 보내지 않는다", async () => {
+    const ai = rule({ spec: { ...rule().spec, text: "", writer: { goal: "결과 검토" } } });
+    const client = fakeClient({ rules: [ai], history: [] });
+    const original = Object.getOwnPropertyDescriptor(navigator, "locks");
+    Object.defineProperty(navigator, "locks", { configurable: true, value: {
+      request: (_key: string, _options: unknown, work: (lock: object) => unknown) => Promise.resolve(work({})),
+    } });
+    onTestFinished(() => {
+      if (original) Object.defineProperty(navigator, "locks", original);
+      else Reflect.deleteProperty(navigator, "locks");
+    });
+    const el = await render(client);
+    let listed!: (value: { rules: AutomationRule[]; history: [] }) => void;
+    client.automationList.mockImplementationOnce(() => new Promise(resolve => { listed = resolve; }));
+    await click(buttonByText(el, t("automation.list.fireNow")));
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    await click(buttonByText(el, t("automation.list.pause")));
+    await act(async () => listed({ rules: [ai], history: [] }));
+    for (let i = 0; i < 6; i += 1) await flush();
+    expect(client.automationUpdate.mock.calls.map(([params]) => params.action)).toEqual(["pause"]);
+  });
+
+  it("모두 멈춤도 실행 응답을 기다리지 않는다", async () => {
+    const client = fakeClient({ rules: [rule(), rule({ rule_id: "r-2" })], history: [] });
+    client.automationUpdate.mockImplementation((params: AutomationUpdateParams) => params.action === "fire_now"
+      ? new Promise<AutomationRule>(() => undefined)
+      : Promise.resolve(rule({ rule_id: params.rule_id, status: "paused" })));
+    const el = await render(client);
+    const pauseAll = buttonByText(el, t("automation.list.pauseAll", { n: 2 }))!;
+    await click(buttonByText(el.querySelector(".automation-rule") as HTMLElement, t("automation.list.fireNow")));
+    expect(pauseAll.disabled).toBe(false);
+    await click(pauseAll);
+    expect(client.automationUpdate.mock.calls.map(([params]) => `${params.rule_id}:${params.action}`))
+      .toEqual(["r-1:fire_now", "r-1:pause", "r-2:pause"]);
   });
 
   it("한 규칙의 요청이 늦어져도 다른 규칙은 멈출 수 있다", async () => {
@@ -2725,7 +2805,7 @@ describe("AutomationPage", () => {
     const secondPause = buttonByText(cards[1] as HTMLElement, t("automation.list.pause"));
 
     await click(buttonByText(cards[0] as HTMLElement, t("automation.list.fireNow")));
-    expect(firstPause?.disabled).toBe(true);
+    expect(firstPause?.disabled).toBe(false);
     expect(secondPause?.disabled).toBe(false);
     await click(secondPause);
     expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-2", action: "pause" });

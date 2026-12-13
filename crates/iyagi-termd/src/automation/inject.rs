@@ -237,9 +237,10 @@ fn write(
             let request = turn.lock_request().map_err(TypeError::Guarded)?;
             let owner = turn.lock_owner().map_err(TypeError::Guarded)?;
             let shell = turn.shell.clone();
+            let pending = turn.request.clone();
             actor.write_process_input_await(
                 &input_id, data, turn.revision, WRITE_TIMEOUT, (owner, request),
-                move |pid| shell.owns(pid),
+                move |pid| shell.owns(pid) && !pending.cancelled(),
             )
         }
         None => actor.write_input_await(&input_id, data, WRITE_TIMEOUT),

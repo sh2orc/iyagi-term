@@ -402,8 +402,8 @@ impl Engine {
         // 스레드를 띄우기 전, 대상의 실행 중 전이와 같은 잠금에서 소유권을 정한다.
         for job in &mut out.fires {
             if let Some(ai) = &mut job.writer {
-                ai.request_generation = next_generation();
-                self.latest_ai.insert(job.session_id.clone(), ai.request_generation);
+                ai.request.generation = next_generation();
+                self.latest_ai.insert(job.session_id.clone(), ai.request.generation);
             }
         }
         self.record(&out.events);
@@ -470,7 +470,7 @@ impl Engine {
 
     fn superseded(&self, job: &FireJob) -> bool {
         job.writer.as_ref().is_some_and(|ai| {
-            self.latest_ai.get(&job.session_id).is_some_and(|&current| current != ai.request_generation)
+            self.latest_ai.get(&job.session_id).is_some_and(|&current| current != ai.request.generation)
         })
     }
 
@@ -493,7 +493,10 @@ impl Engine {
     }
 
     fn wants_job(&self, job: &FireJob, now: u64, wall: u64, composing: bool) -> bool {
-        if self.superseded(job) || self.unsent_lines.contains_key(&job.session_id) {
+        if self.superseded(job)
+            || job.writer.as_ref().is_some_and(|ai| ai.request.cancelled())
+            || self.unsent_lines.contains_key(&job.session_id)
+        {
             return false;
         }
         self.rules.iter().any(|rt| {
@@ -1116,8 +1119,24 @@ struct FireJob {
 /// AI가 보낼 글을 쓰는 보냄의 재료(정할 때의 것).
 static AI_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+// 취소와 실행에 같은 단조 증가 번호를 쓴다. 같은 밀리초에 재개해도
+// 취소 뒤 발급된 새 요청과 그 전에 시작한 요청을 구별한다.
+#[derive(Clone, Default)]
+struct AiRequest {
+    generation: u64,
+    input_cancel: Option<Arc<AtomicU64>>,
+}
+
+impl AiRequest {
+    fn cancelled(&self) -> bool {
+        self.input_cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire) > self.generation)
+    }
+}
+
 struct WriterJob {
-    request_generation: u64,
+    request: AiRequest,
     /// 작성을 시작한 AI 연결 세대 — 설정을 바꾸거나 지우면 이전 호출의 답을 버린다.
     config_generation: u64,
     goal: String,
@@ -1181,6 +1200,7 @@ const AI_NOT_CONFIGURED: &str = "ai-not-configured";
 const AI_WRITING: &str = "ai-writing";
 const AI_OWNER_CHANGED: &str = "ai-owner-changed";
 const AI_SHELL_CHANGED: &str = "ai-shell-changed";
+const AI_INPUT_CANCELLED: &str = "ai-input-cancelled";
 const PROMPT_CHANGED: &str = "prompt-changed";
 const AI_SESSION_ENDED: &str = "ai-session-ended";
 const EDIT_REVIEW: &str = "edit-review";
@@ -1740,7 +1760,10 @@ fn step_target(
                         text.to_string()
                     };
                     let writer = spec.writer.as_ref().map(|writer| WriterJob {
-                        request_generation: 0,
+                        request: AiRequest {
+                            generation: 0, // 실행 확정 시 엔진 잠금 안에서 발급한다.
+                            input_cancel: f.input_cancel.clone(),
+                        },
                         config_generation: AI_CONFIG_GENERATION.load(Ordering::Relaxed),
                         goal: writer.goal.clone(),
                         continuous: writer.continuous.unwrap_or(false),
@@ -1888,7 +1911,7 @@ fn hold_target(rule: &AutomationRule, t: &mut TargetRt, reason: &'static str, ou
 /// writer가 없는 백그라운드 세션도 중간에 권한이 넘어갔다 돌아오면 epoch가 다르다.
 struct AiTurn {
     shell: Arc<shell::Incarnation>,
-    request_generation: u64,
+    request: AiRequest,
     session: Arc<SessionEntry>,
     owner: Option<ViewId>,
     epoch: String,
@@ -1898,7 +1921,7 @@ struct AiTurn {
 impl AiTurn {
     fn capture(
         session: &Arc<SessionEntry>,
-        request_generation: u64,
+        request: AiRequest,
         shell: shell::Incarnation,
         revision: impl FnOnce() -> u64,
     ) -> Self {
@@ -1906,7 +1929,7 @@ impl AiTurn {
         Self {
             shell: Arc::new(shell),
             session: Arc::clone(session),
-            request_generation,
+            request,
             owner: owner.clone(),
             epoch: session.current_epoch(),
             revision: revision(),
@@ -1917,7 +1940,8 @@ impl AiTurn {
     fn lock_request(&self) -> Result<MutexGuard<'static, Option<Engine>>, &'static str> {
         let guard = engine();
         if guard.as_ref().and_then(|e| e.latest_ai.get(&self.session.session_id))
-            != Some(&self.request_generation)
+            != Some(&self.request.generation)
+            || self.request.cancelled()
         {
             return Err(DEFERRED);
         }
@@ -2037,7 +2061,7 @@ fn run_job_with(
         let Some(shell) = actor.input_process().and_then(shell::Incarnation::capture) else {
             return FireOutcome::of(Err(AI_SHELL_CHANGED));
         };
-        Some(AiTurn::capture(&session, ai.request_generation, shell, || actor.input_revision()))
+        Some(AiTurn::capture(&session, ai.request.clone(), shell, || actor.input_revision()))
     } else {
         None
     };
@@ -2536,7 +2560,19 @@ fn apply_outcome(
     } = outcome;
     let state = std::mem::replace(&mut t.fire_state, FireState::Idle);
     // 새 소유자에게 이전 응답을 노출하거나 다음 틱에 자동 재시도하지 않는다.
-    let lost_owner = matches!(result, Err(AI_OWNER_CHANGED | AI_SHELL_CHANGED));
+    // Esc로 중단한 작성은 단순 보류가 아니다. 같은 출력 문구로 다시 호출하거나
+    // 취소 직전의 초안을 노출하지 않는다. 이미 쓴 바이트와 불확실한 쓰기는 보존한다.
+    let result = if matches!(
+        result,
+        Err(DEFERRED | PROMPT_CHANGED | AI_SHELL_CHANGED | AI_DONE | CLI_DRAFT
+            | AI_ERROR | AI_RATE_LIMITED | AI_NOT_CONFIGURED | AI_AUTH | AI_REJECTED | AI_QUOTA)
+    ) && job.writer.as_ref().is_some_and(|ai| ai.request.cancelled())
+    {
+        Err(AI_INPUT_CANCELLED)
+    } else {
+        result
+    };
+    let lost_owner = matches!(result, Err(AI_OWNER_CHANGED | AI_SHELL_CHANGED | AI_INPUT_CANCELLED));
     if lost_owner
         && state == FireState::Running
         && rule.status == AutomationStatus::Active
@@ -6604,10 +6640,10 @@ mod tests {
         );
         let writer = ViewId::generate();
         let shell = || shell::Incarnation::capture(std::process::id()).unwrap();
-        let background = AiTurn::capture(&session, 1, shell(), || 0);
+        let background = AiTurn::capture(&session, AiRequest::default(), shell(), || 0);
         *session.owner_view.lock().unwrap() = Some(writer.clone());
         assert_eq!(background.lock_owner().unwrap_err(), AI_OWNER_CHANGED);
-        let turn = AiTurn::capture(&session, 2, shell(), || 1);
+        let turn = AiTurn::capture(&session, AiRequest::default(), shell(), || 1);
         let guard = turn.lock_owner().unwrap();
         assert!(session.owner_view.try_lock().is_err());
         drop(guard);
@@ -6622,6 +6658,54 @@ mod tests {
     #[test]
     fn writer_transfer_pauses_only_the_pending_ai_send_without_leaking_text() {
         assert_ownership_loss(AI_OWNER_CHANGED);
+    }
+
+    #[test]
+    fn terminal_escape_cancels_only_the_older_request_and_preserves_write_evidence() {
+        for result in [Err(DEFERRED), Err(PROMPT_CHANGED), Err("left-unsent"), Ok(())] {
+            let id = SessionId::generate();
+            let live = [terminal(&id, None)];
+            let mut rt = ai_rule(&id);
+            let mut watch = SessionWatch::new(WorkloadId::generate());
+            let mut engine = Engine::default();
+            let mut out = Outbox::default();
+            let request = RequestId::generate();
+            fire_now_targets(&mut rt, &live, 1_000, &mut out, Some(&request), None).unwrap();
+            let facts = HashMap::from([(id.clone(), watch.take_facts(true))]);
+            step_rule(&mut rt, &live, &facts, 5_000, &mut out);
+            engine.commit(&mut out);
+            let job = out.fires.pop().unwrap();
+            engine.rules.push(rt);
+            watch.on_client_input(5_000, b"\x1b[A");
+            assert!(engine.wants_fire(&job, 5_000, 0));
+            watch.on_client_input(5_000, b"\x1b");
+            assert!(!engine.wants_fire(&job, 5_000, 0));
+            let mut rt = engine.rules.pop().unwrap();
+            let t = &mut rt.targets[0];
+            apply_outcome(
+                &rt.rule, t, &job,
+                FireOutcome { written: Some("late".into()), ..FireOutcome::of(result) },
+                5_001, &mut out,
+            );
+            if result == Ok(()) {
+                assert_eq!(t.fires, 1);
+            } else if result == Err("left-unsent") {
+                assert_eq!(t.reason, Some("left-unsent"));
+            } else {
+                assert_eq!(t.phase, AutomationTargetPhase::Paused);
+                assert_eq!(t.reason, Some(AI_INPUT_CANCELLED));
+                assert_eq!(t.manual_fire.as_ref().unwrap().status, AutomationFireStatus::Cancelled);
+                assert_eq!(out.events.len(), 1);
+                assert!(out.events[0].text.is_none() && out.events[0].detail.is_none());
+                assert!(ai_step(&mut rt, &live, 90_000).is_none());
+                resume(&mut rt, 90_001);
+                step_rule(&mut rt, &live, &facts, 160_001, &mut out);
+                engine.commit(&mut out);
+                let fresh = out.fires.pop().unwrap();
+                assert!(!fresh.writer.unwrap().request.cancelled());
+                assert!(job.writer.unwrap().request.cancelled());
+            }
+        }
     }
 
     #[test]

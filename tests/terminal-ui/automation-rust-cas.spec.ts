@@ -82,6 +82,11 @@ for (const stage of ["headers", "body"] as const) {
     crossSave({ page, context }, stage));
 }
 
+for (const mode of ["escape", "escapeOutput"] as const) {
+  test(`터미널 Esc로 취소한 AI 요청은 늦게 완료돼도 같은 조건으로 재전송하지 않는다 (${mode})`, ({ page, context }) =>
+    crossSave({ page, context }, mode));
+}
+
 for (const timing of ["late", "typed", "submitted"] as const) {
   test(`AI 응답과 취소가 교차해도 취소한 입력을 다음 실행에 제출하지 않는다 (${timing})`, ({ page, context }) =>
     crossSave({ page, context }, timing));
@@ -185,7 +190,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "newShell" | "execShell") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "newShell" | "execShell" | "escape" | "escapeOutput") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -198,7 +203,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   const overlap = recovery === "lateRequest" || recovery === "owner" || recovery === "ownerPause";
   const takeover = recovery === "takeover" || recovery === "takeoverEnter" || recovery === "reattach";
   const switching = takeover || recovery === "switch" || recovery === "retarget" || recovery === "join" || recovery === "expired";
-  const promptChange = recovery === "prompt" || recovery === "beforeEnter";
+  const escape = recovery === "escape" || recovery === "escapeOutput";
+  const promptChange = escape || recovery === "prompt" || recovery === "beforeEnter";
   const race = promptChange || recovery === "manualOnly" || recovery === "late" || recovery === "typed" || recovery === "submitted";
   const stop = recovery === "headers" || recovery === "body";
   let disconnected = false;
@@ -231,7 +237,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       res.destroy();
       return;
     }
-    if (recovery === "expired" || recovery === "lostCancel") replyAttempted = true;
+    if (escape || recovery === "expired" || recovery === "lostCancel") replyAttempted = true;
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: `review-ok-${sequence}` } }] }));
   });
@@ -249,6 +255,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       let line = "";
       process.stdin.on("data", bytes => {
         for (const char of bytes.toString()) {
+          if (${escape} && char === "\\x1b") { console.log("CANCEL_KEY"); continue; }
+          if (${escape} && char === "a") { console.log("TRIGGER_AI"); continue; }
           if (char === "\\r" || char === "\\n") {
             console.log("SENT[" + line + "]");
             line = "";
@@ -296,7 +304,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const created = await rpc(dir, "automation.create", { spec: {
       name: "검토",
       ...(broadcast ? { target: { kind: "sessions", session_ids: [session_id] }, max_fires: 1 } : { target: { kind: "all" } }),
-      trigger: { kind: "idle", quiet_ms: 300_000 },
+      trigger: recovery === "escapeOutput"
+        ? { kind: "output", phrase: "TRIGGER_AI" } : { kind: "idle", quiet_ms: 300_000 },
       text: "", writer: { goal: "기존 목표" }, submit: true, pause_on_user_input: true,
     } });
     expect(created.error).toBeUndefined();
@@ -773,6 +782,43 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           window.__mockDaemon!.client.sessionInput = params => bridge.writeTerminal(params.data_b64);
         });
         await page.locator(".terminal-view").first().click();
+        if (escape) {
+          if (recovery === "escapeOutput") await page.keyboard.press("a");
+          else await send.press("Enter");
+          await expect.poll(() => calls, { timeout: 10_000 }).toBe(1);
+          await page.keyboard.press("Escape");
+          await expect.poll(() => matches("CANCEL_KEY")).toBe(1);
+          answer();
+          const current = async () => (await rpc(dir, "automation.list", {})).result;
+          await expect.poll(async () => (await current()).rules[0].targets[0].in_flight).toBeFalsy();
+          // 출력 안정화(1.5초)와 다음 틱이 지나도 같은 문구가 다시 발동하면 안 된다.
+          if (recovery === "escapeOutput") await runner.waitForTimeout(3200);
+          const snapshot = await current();
+          const target = snapshot.rules[0].targets[0];
+          const typed = await matches("LINE[review-ok-");
+          const sent = await matches("SENT[review-ok-");
+          expect(replyAttempted).toBe(true);
+          expect({ calls, typed, sent }).toEqual({ calls: 1, typed: 0, sent: 0 });
+          expect(target).toMatchObject({ session_id, phase: "paused", fires: 0, reason_code: "ai-input-cancelled" });
+          if (recovery === "escape") {
+            expect(target.manual_fire).toMatchObject({ request_id: requests[0].request_id, status: "cancelled" });
+          }
+          expect(JSON.stringify(snapshot)).not.toContain("review-ok-");
+          await connect(page);
+          for (const view of [page.locator(".automation-rule"), card]) {
+            await expect(view.getByRole("alert")).toContainText("터미널에서 AI 작성을 취소");
+            await expect(view.getByRole("button", { name: /^재개/ })).toBeEnabled();
+          }
+          if (recovery === "escape") {
+            await card.getByRole("button", { name: /^재개/ }).press("Enter");
+            await expect(send).toBeEnabled();
+            await send.press("Enter");
+            await expect.poll(() => matches("SENT[review-ok-2]")).toBe(1);
+            expect(await matches("review-ok-1")).toBe(0);
+            expect(calls).toBe(2);
+          }
+          return;
+        }
         await send.press("Enter");
         await expect.poll(() => calls).toBe(1);
         if (recovery === "prompt") {

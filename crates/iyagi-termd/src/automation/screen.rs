@@ -10,6 +10,8 @@
 //! * 크기 변경 직후의 다시 그리기는 출력으로 세지 않는다(문구 매칭에도 넣지
 //!   않는다). 화면 끝 근사에는 넣는다 — 지금 화면이 무엇인지가 그 정보다.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use term_contracts::ids::WorkloadId;
@@ -347,6 +349,8 @@ pub(crate) struct SessionWatch {
     pub last_delivered_ms: Option<u64>,
     /// 사람이 Esc·Ctrl-C로 멈추라고 한 마지막 시각.
     pub last_user_cancel_ms: Option<u64>,
+    // 감시 잠금을 잡지 않는 쓰기 스레드도 같은 취소 경계를 본다.
+    input_cancel: Arc<AtomicU64>,
     /// 에이전트가 스스로 알린 활동 상태(Claude 레지스트리 `status`) — 엔진 틱이 채운다.
     pub agent_status: Option<String>,
     /// 에이전트 차례가 시작된 마지막 시각(작업 중으로 바뀜·`UserPromptSubmit` hook).
@@ -396,6 +400,7 @@ pub(crate) struct WatchFacts {
     pub last_injected_ms: Option<u64>,
     pub last_delivered_ms: Option<u64>,
     pub last_user_cancel_ms: Option<u64>,
+    pub input_cancel: Option<Arc<AtomicU64>>,
     pub turn_started_ms: Option<u64>,
     pub turn_ended_ms: Option<u64>,
     pub turn_signal_seen: bool,
@@ -430,6 +435,7 @@ impl SessionWatch {
             last_injected_ms: None,
             last_delivered_ms: None,
             last_user_cancel_ms: None,
+            input_cancel: Arc::default(),
             agent_status: None,
             turn_started_ms: None,
             turn_ended_ms: None,
@@ -547,6 +553,7 @@ impl SessionWatch {
             self.last_user_submit_ms = Some(now_ms);
         }
         if scan.cancel {
+            self.input_cancel.store(super::next_generation(), Ordering::Release);
             self.last_user_cancel_ms = Some(now_ms);
         }
         if scan.submitted || scan.cancel {
@@ -760,6 +767,7 @@ impl SessionWatch {
             last_injected_ms: self.last_injected_ms,
             last_delivered_ms: self.last_delivered_ms,
             last_user_cancel_ms: self.last_user_cancel_ms,
+            input_cancel: Some(Arc::clone(&self.input_cancel)),
             turn_started_ms: self.turn_started_ms,
             turn_ended_ms: self.turn_ended_ms,
             turn_signal_seen: self.turn_signal_seen,

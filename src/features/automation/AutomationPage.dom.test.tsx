@@ -1466,7 +1466,7 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });
 
-  it.each(["ai-owner-changed", "ai-shell-changed"] as const)("작성 중 소유권이 바뀌면 원래 대상에만 미전송을 알리고 자동으로 재시도하지 않는다 (%s)", async reason => {
+  it.each(["ai-owner-changed", "ai-shell-changed", "ai-input-cancelled"] as const)("작성 중 소유권이 바뀌면 원래 대상에만 미전송을 알리고 자동으로 재시도하지 않는다 (%s)", async reason => {
     const target = { session_id: "sess-a", phase: "watching" as const, fires: 0 };
     const other = { ...target, session_id: "sess-b" };
     const ai = rule({

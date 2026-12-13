@@ -623,6 +623,8 @@ struct TargetRt {
     parked_at: u64,
     /// 멈춘 시각 — 초안으로 멈췄으면 이보다 뒤에 그 터미널에서 보낸 것이 있어야 다시 돈다.
     paused_at: u64,
+    // 답이 오기 전에 입력줄이 바뀐 초안은 이후 출력이 없어도 검토가 필요하다.
+    prompt_changed: bool,
     /// 이 터미널에 AI가 써 보낸 최근 지시(다음 부름에 준다 — 오래된 것이 앞).
     ai_sent: Vec<String>,
     /// 마지막 보냄이 실패한 이유(성공하면 지운다) — 쉬는 동안 실패를 그대로 보인다.
@@ -687,6 +689,7 @@ impl TargetRt {
             agent_pid: None,
             parked_at: 0,
             paused_at: 0,
+            prompt_changed: false,
             ai_sent: Vec::new(),
             last_failure: None,
             detail: None,
@@ -722,6 +725,7 @@ impl TargetRt {
             agent_pid: None,
             parked_at: 0,
             paused_at: 0,
+            prompt_changed: false,
             ai_sent: Vec::new(),
             last_failure: None,
             detail: None,
@@ -748,6 +752,7 @@ impl TargetRt {
 
     /// 재개: 멈춤·보류를 풀고 시계를 지금부터 다시 센다.
     fn rearm(&mut self, now: u64, trigger: &AutomationTrigger) {
+        self.prompt_changed = false;
         if self.fire_state == FireState::ReviewOnly {
             self.fire_state = FireState::Stopping;
         }
@@ -832,9 +837,10 @@ impl TargetRt {
             in_flight: self.in_flight().then_some(true),
             manual_fire: self.manual_fire.clone(),
             draft_stale: (self.reason == Some(CLI_DRAFT)
-                && context
-                    .get(&self.session_id)
-                    .is_some_and(|&changed_at| changed_at > self.paused_at))
+                && (self.prompt_changed
+                    || context
+                        .get(&self.session_id)
+                        .is_some_and(|&changed_at| changed_at > self.paused_at)))
             .then_some(true),
         }
     }
@@ -1133,6 +1139,7 @@ const AI_RECONNECTED: &str = "ai-reconnected";
 const AI_NOT_CONFIGURED: &str = "ai-not-configured";
 /// AI가 다음 지시를 쓰는 중(쓰기 스레드가 도는 동안).
 const AI_WRITING: &str = "ai-writing";
+const PROMPT_CHANGED: &str = "prompt-changed";
 const AI_SESSION_ENDED: &str = "ai-session-ended";
 const EDIT_REVIEW: &str = "edit-review";
 const EDIT_CANCELLED: &str = "edit-cancelled";
@@ -1836,15 +1843,29 @@ fn hold_target(rule: &AutomationRule, t: &mut TargetRt, reason: &'static str, ou
 
 /// 위임 규칙의 텍스트를 대상 PTY에 쓰고 `submit`이면 Enter를 전송한다.
 /// 규칙 상태와 대상 CLI는 각 쓰기 전에 다시 확인한다.
-fn write_job(state: &Arc<DaemonState>, job: &FireJob, text: &str) -> Result<(), &'static str> {
+fn write_job(
+    state: &Arc<DaemonState>,
+    job: &FireJob,
+    text: &str,
+    revision: Option<u64>,
+) -> Result<(), &'static str> {
     if !still_writable(job, state.now_ms()) || !agent_still_running(state, job) {
         return Err(DEFERRED);
     }
-    // The user may have started typing after the AI reply was composed.
-    if job.writer.is_some() && session_moved_since(&job.session_id, job.decided_at) {
+    let actor = actor_for(state, &job.workload_id).ok_or("session-gone")?;
+    if actor.session_id() != job.session_id {
         return Err(DEFERRED);
     }
-    let actor = actor_for(state, &job.workload_id).ok_or("session-gone")?;
+    if let Some(expected) = revision {
+        if composition_invalidated(&job.session_id, job.decided_at) {
+            return Err(DEFERRED);
+        }
+        if actor.input_revision() != expected
+            || session_moved_since(&job.session_id, job.decided_at)
+        {
+            return Err(PROMPT_CHANGED);
+        }
+    }
     if state.guard_view(&job.workload_id).0.is_suspended() {
         return Err("guard-suspended");
     }
@@ -1863,6 +1884,7 @@ fn write_job(state: &Arc<DaemonState>, job: &FireJob, text: &str) -> Result<(), 
         attempt,
         text,
         job.submit,
+        revision,
         || {
             if !still_writable(job, state.now_ms())
                 || !agent_still_running(state, job)
@@ -1905,6 +1927,8 @@ fn run_job_with(
     if !cli_reads_input(&actor, job.agent_pid) {
         return FireOutcome::of(Err(CLI_NOT_READING));
     }
+    // 같은 PTY의 요청 직전 순서를 고정한다. 본문과 Enter는 이 버전으로만 큐에 넣는다.
+    let revision = job.writer.as_ref().map(|_| actor.input_revision());
     drop(actor);
     // 진행 없음: 보내기 직전의 작업 트리를 지난번과 견준다.
     let checked = job.probe.map(progress::Probe::check);
@@ -1926,7 +1950,7 @@ fn run_job_with(
     };
     let text = written.as_deref().unwrap_or(&job.text);
     FireOutcome {
-        result: write_job(state, job, text),
+        result: write_job(state, job, text, revision),
         checked,
         written,
         ..FireOutcome::of(Ok(()))
@@ -1944,8 +1968,8 @@ fn compose_for(
         detail,
         ..FireOutcome::of(Err(reason))
     };
-    // 정한 뒤 멈추거나 지웠으면 부르지 않는다.
-    if !still_wanted(job, state.now_ms()) {
+    // 시작 전 이미 바뀐 입력줄의 문맥으로는 요청하지 않는다.
+    if !still_wanted(job, state.now_ms()) || session_moved_since(&job.session_id, job.decided_at) {
         return Err(unwritten(DEFERRED, None));
     }
     let endpoint = match writer::endpoint(state) {
@@ -1954,11 +1978,11 @@ fn compose_for(
         Err(detail) => return Err(unwritten(AI_ERROR, Some(detail))),
     };
     let screen = session_context(&job.session_id);
-    // 잠깐의 실패를 다시 해 보기 전에 본다 — 그사이 멈췄거나 터미널이 움직였으면 그만둔다.
+    // 요청 중 사용자 입력은 수동 검토로 돌린다. 취소·세션 종료 등은 작성 자체를 중단한다.
     let keep_going = || {
         still_wanted(job, state.now_ms())
             && writer_agent_matches(ai, current_agent_pid(state, &job.workload_id))
-            && !session_moved_since(&job.session_id, job.decided_at)
+            && !composition_invalidated(&job.session_id, job.decided_at)
     };
     if !keep_going() {
         return Err(unwritten(DEFERRED, None));
@@ -1977,9 +2001,15 @@ fn compose_for(
         },
         &keep_going,
     );
-    // 부르는 사이 터미널이 움직였으면(새 차례·사람의 제출·다른 쓰기) 그 전 화면을 보고 쓴
+    // 부르는 사이 터미널이 움직였으면(새 차례·사람의 취소·다른 쓰기) 그 전 화면을 보고 쓴
     // 답은 버린다 — 다음 틱이 다시 가린다.
     if !keep_going() {
+        return Err(unwritten(DEFERRED, None));
+    }
+    // 이전 프롬프트의 완료 판정이나 오류로 새 차례를 끝내지 않는다.
+    if !matches!(reply, Ok(writer::Next::Instruction(_)))
+        && session_moved_since(&job.session_id, job.decided_at)
+    {
         return Err(unwritten(DEFERRED, None));
     }
     match reply {
@@ -2037,13 +2067,20 @@ fn session_context(session_id: &SessionId) -> String {
 /// `at` 뒤로 터미널이 움직였는가 — 새 차례가 시작됐거나 사람이 입력·제출·취소했거나 다른 쓰기가
 /// 쳤거나, 에이전트가 지금 일하거나 확인을 기다린다.
 fn session_moved_since(session_id: &SessionId, at: u64) -> bool {
+    context_changed(session_id, at, true)
+}
+
+fn composition_invalidated(session_id: &SessionId, at: u64) -> bool {
+    context_changed(session_id, at, false)
+}
+
+fn context_changed(session_id: &SessionId, at: u64, include_input: bool) -> bool {
     watches()
         .as_ref()
         .and_then(|map| map.get(session_id))
         .is_none_or(|watch| {
             let last_action = [
                 watch.turn_started_ms,
-                watch.last_user_submit_ms,
                 watch.last_injected_ms,
                 watch.last_delivered_ms,
             ]
@@ -2051,7 +2088,7 @@ fn session_moved_since(session_id: &SessionId, at: u64) -> bool {
             .flatten()
             .max();
             watch.kimi_quota_blocked()
-                || watch.last_user_input_ms.is_some_and(|time| time >= at)
+                || (include_input && watch.last_user_input_ms.is_some_and(|time| time >= at))
                 || watch.last_user_cancel_ms.is_some_and(|time| time >= at)
                 || last_action.is_some_and(|time| time > at)
                 || watch
@@ -2293,9 +2330,9 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, outcome: FireOutcome) 
                         // 대상이 바뀐 뒤 돌아온 AI 요청의 실패는 현재 규칙의 오류가 아니다.
                         // 실제로 닿은 입력이나 전송되지 않은 잔여 글은 아래에서 계속 기록한다.
                         Err(
-                            DEFERRED | NO_PROGRESS | AI_DONE | CLI_DRAFT | AI_ERROR
-                            | AI_RATE_LIMITED | AI_NOT_CONFIGURED | AI_AUTH | AI_REJECTED
-                            | AI_QUOTA,
+                            DEFERRED | PROMPT_CHANGED | NO_PROGRESS | AI_DONE | CLI_DRAFT
+                            | AI_ERROR | AI_RATE_LIMITED | AI_NOT_CONFIGURED | AI_AUTH
+                            | AI_REJECTED | AI_QUOTA,
                         ) => {}
                         Err(reason) => out.event_with_detail(
                             rule,
@@ -2378,10 +2415,14 @@ fn apply_outcome(
     let state = std::mem::replace(&mut t.fire_state, FireState::Idle);
     // 작성에 성공했지만 쓰기 전에 권한을 거둔 경우만 초안으로 남긴다.
     // 부분 입력이나 이미 제출한 결과를 초안으로 바꾸면 다시 보낼 위험이 있다.
-    if state == FireState::ReviewOnly
-        && rule.status == AutomationStatus::Paused
+    let prompt_changed = result == Err(PROMPT_CHANGED);
+    let review = match (state, rule.status) {
+        (FireState::ReviewOnly, AutomationStatus::Paused) => prompt_changed || result == Err(DEFERRED),
+        (FireState::Running, AutomationStatus::Active) => prompt_changed,
+        _ => false,
+    };
+    if review
         && t.reason == Some(AI_WRITING)
-        && result == Err(DEFERRED)
         && written.is_some()
         && job
             .writer
@@ -2391,6 +2432,7 @@ fn apply_outcome(
         t.settle_manual_fire(AutomationFireStatus::Completed);
         t.phase = AutomationTargetPhase::Paused;
         t.reason = Some(CLI_DRAFT);
+        t.prompt_changed = prompt_changed;
         t.paused_at = completed_at;
         t.next_fire_mono = None;
         out.event(
@@ -2402,6 +2444,12 @@ fn apply_outcome(
         );
         return;
     }
+    // 검토 소유권까지 사라진 응답은 본문 없이 기존 취소 경로에서 정리한다.
+    let result = if prompt_changed {
+        Err(DEFERRED)
+    } else {
+        result
+    };
     // 실제 전송·부분 입력·제출 여부가 불확실한 결과는 기존 경로에서 보존한다.
     // 종료된 세션의 늦은 초안·완료·오류는 본문 없이 한 번만 기록한다.
     if state == FireState::SessionEnded
@@ -3416,9 +3464,10 @@ fn regenerate_draft(
             "automation_draft_changed",
         ));
     }
-    if context
-        .get(session_id)
-        .is_none_or(|&changed_at| changed_at <= target.paused_at)
+    if !target.prompt_changed
+        && context
+            .get(session_id)
+            .is_none_or(|&changed_at| changed_at <= target.paused_at)
     {
         return Err(rejected(
             ErrorCode::InvalidState,
@@ -6336,6 +6385,46 @@ mod tests {
             assert_eq!(engine.unsent_lines.contains_key(&id), blocked);
         }
         assert!(ai_step(&mut other, &live, 130_000).is_some());
+    }
+
+    #[test]
+    fn changed_prompt_keeps_only_the_owned_draft_and_never_counts_a_send() {
+        for cancel in [false, true] {
+            let id = SessionId::generate();
+            let live = vec![terminal(&id, None)];
+            let mut rt = ai_rule(&id);
+            assert!(ai_step(&mut rt, &live, 0).is_none());
+            let job = ai_step(&mut rt, &live, 60_000).unwrap();
+            let mut out = Outbox::default();
+            if cancel {
+                rt.pause().unwrap();
+            }
+            let t = &mut rt.targets[0];
+            apply_outcome(
+                &rt.rule,
+                t,
+                &job,
+                FireOutcome {
+                    written: Some("previous prompt".into()),
+                    ..FireOutcome::of(Err(PROMPT_CHANGED))
+                },
+                61_000,
+                &mut out,
+            );
+            assert!(!t.in_flight());
+            assert_eq!(t.fires, 0);
+            if cancel {
+                assert!(out.events.is_empty());
+                assert_eq!(t.reason, Some("ai-cancelled"));
+            } else {
+                assert_eq!(t.phase, AutomationTargetPhase::Paused);
+                assert_eq!(t.state(61_000, 0).draft_stale, Some(true));
+                assert_eq!(out.events.len(), 1);
+                assert_eq!(out.events[0].reason_code.as_deref(), Some(CLI_DRAFT));
+                assert_eq!(out.events[0].text.as_deref(), Some("previous prompt"));
+                assert!(ai_step(&mut rt, &live, 180_000).is_none());
+            }
+        }
     }
 
     #[test]

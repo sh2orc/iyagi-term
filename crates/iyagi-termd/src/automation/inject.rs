@@ -6,7 +6,7 @@
 //! 틈만 두는 것으로도 모자라다: 앱이 바쁜 동안에는 두 쓰기가 PTY에 함께 쌓였다가 한
 //! 번에 읽힌다. 그래서 글자를 먼저 쓰고, 앱이 그 글자를 받아 다시 그린 뒤(쓴 뒤의
 //! 출력이 잠깐 잠잠해질 때, 길어도 `SUBMIT_MAX_WAIT`) Enter를 따로 쓴다. 기다리는
-//! 사이 사람이 치기 시작하면 예약 명령은 Enter를 치지 않는다. 위임 규칙은 멈추지 않는다.
+//! 사이 다른 입력이 들어오면 AI 작성 규칙은 입력 큐에서 Enter를 거부한다.
 //!
 //! 그래도 앱이 그리지 않고 멈춰 있으면(상한이 지나 Enter를 쳤거나, 쓴 뒤의 출력이
 //! 이 글자와 무관했으면) 두 쓰기가 함께 읽힐 수 있다. Codex는 그러면 Enter를 줄바꿈으로
@@ -83,10 +83,11 @@ pub fn type_text(
     block: impl Fn() -> Option<&'static str>,
 ) -> Result<(), TypeError> {
     type_text_inner(
-        state, actor, session_id, attempt_ms, text, submit, false, block,
+        state, actor, session_id, attempt_ms, text, submit, false, None, block,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn type_delegated(
     state: &DaemonState,
     actor: &SessionActorHandle,
@@ -94,10 +95,11 @@ pub(super) fn type_delegated(
     attempt_ms: u64,
     text: &str,
     submit: bool,
+    revision: Option<u64>,
     block: impl Fn() -> Option<&'static str>,
 ) -> Result<(), TypeError> {
     type_text_inner(
-        state, actor, session_id, attempt_ms, text, submit, true, block,
+        state, actor, session_id, attempt_ms, text, submit, true, revision, block,
     )
 }
 
@@ -110,10 +112,11 @@ fn type_text_inner(
     text: &str,
     submit: bool,
     delegated: bool,
+    mut revision: Option<u64>,
     block: impl Fn() -> Option<&'static str>,
 ) -> Result<(), TypeError> {
     let agent = pane_agent(state, session_id);
-    let write_allowed = |bytes: &[u8]| {
+    let mut write_allowed = |bytes: &[u8]| {
         if !delegated {
             if let Some(reason) = super::block_after_claim(session_id, attempt_ms, state.now_ms()) {
                 return Err(TypeError::Guarded(reason));
@@ -122,7 +125,11 @@ fn type_text_inner(
         if let Some(reason) = block() {
             return Err(TypeError::Guarded(reason));
         }
-        write(actor, bytes)
+        write(actor, bytes, revision)?;
+        // 방금 넣은 본문 한 건만 건너뛴다. 현재 값을 다시 읽으면 그새
+        // 사용자가 바꾼 줄을 우리 줄로 잘못 인정하게 된다.
+        revision = revision.map(|value| value.wrapping_add(1));
+        Ok(())
     };
     let typed = !text.is_empty();
     if typed {
@@ -211,7 +218,7 @@ fn pane_agent(state: &DaemonState, session_id: &SessionId) -> Option<String> {
     })
 }
 
-fn write(actor: &SessionActorHandle, data: &[u8]) -> Result<(), TypeError> {
+fn write(actor: &SessionActorHandle, data: &[u8], revision: Option<u64>) -> Result<(), TypeError> {
     let input_id = format!(
         "inject-{}-{}",
         std::process::id(),
@@ -219,16 +226,23 @@ fn write(actor: &SessionActorHandle, data: &[u8]) -> Result<(), TypeError> {
     );
     // Written·Queued·Replayed 모두 "입력이 받아들여졌다"다. Queued는 상한 안에 쓰기가
     // 끝나지 않은 것(나중에 완료됨)이지 실패가 아니다(`session.input`와 같은 계약).
-    actor
-        .write_input_await(&input_id, data, WRITE_TIMEOUT)
-        .map(|_| ())
-        .map_err(|error| classify(&error))
+    match revision {
+        Some(expected) => {
+            actor.write_input_at_revision_await(&input_id, data, expected, WRITE_TIMEOUT)
+        }
+        None => actor.write_input_await(&input_id, data, WRITE_TIMEOUT),
+    }
+    .map(|_| ())
+    .map_err(|error| classify(&error))
 }
 
 /// 쓰기 오류의 갈래. 다시 해 볼 수 있는 것은 "아무것도 writer에 닿지 않은" 실패뿐이다 —
 /// 큐가 꽉 찼거나(try_enqueue 거부) PTY가 너무 오래 멈춰 있어 새 입력을 거부당했다.
 fn classify(error: &ActorError) -> TypeError {
     match error {
+        ActorError::Input(InputQueueError::InputChanged) => {
+            TypeError::Guarded(super::PROMPT_CHANGED)
+        }
         ActorError::Input(InputQueueError::QueueFull { .. }) | ActorError::InputStalled { .. } => {
             TypeError::Blocked
         }

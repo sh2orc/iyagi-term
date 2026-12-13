@@ -1845,6 +1845,24 @@ describe("AutomationPage", () => {
     expect(useWorkbenchStore.getState().page).toBe("terminal");
   });
 
+  it("입력줄이 바뀐 뒤 도착한 AI 초안은 미입력을 알리고 먼저 검토만 한다", async () => {
+    const target = { session_id: "sess-a", phase: "paused" as const, fires: 0, reason_code: "cli-draft", draft_stale: true };
+    const ai = rule({ spec: { ...rule().spec, writer: { goal: "검토" }, text: "" }, targets: [target] });
+    const event = { rule_id: ai.rule_id, change: "paused" as const, session_id: target.session_id,
+      reason_code: "cli-draft", text: "previous prompt", at_ms: 3_000 };
+    const client = fakeClient({ rules: [ai], history: [event] });
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const el = await render(client);
+    const row = el.querySelector<HTMLElement>(".automation-target")!;
+    expect(row.querySelector('[role="status"]')?.textContent).toContain(t("automation.target.promptChanged"));
+    expect(buttonByText(row, t("notifications.action.copyDraft"))).toBeUndefined();
+    await click(buttonByText(row, t("automation.draft.reviewStale")));
+    expect(row.querySelector('[role="note"]')?.textContent).toContain(event.text);
+    expect(writeText).not.toHaveBeenCalled();
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
   it("검토 후 초안이 오래되거나 같은 내용으로 다시 만들어지면 다시 검토한다", async () => {
     const text = "rm -rf build";
     const target = { session_id: "sess-a", phase: "paused" as const, fires: 1, reason_code: "cli-draft" };

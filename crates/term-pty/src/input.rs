@@ -91,6 +91,8 @@ pub const BRACKETED_PASTE_CLOSE: &[u8] = b"\x1b[201~";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InputQueueError {
+    #[error("another input was queued after the prompt was read")]
+    InputChanged,
     #[error("input chunk of {len} bytes exceeds the {max} byte single-write limit")]
     ChunkTooLarge { len: usize, max: usize },
     #[error("input queue full ({used}/{max} bytes); writer must drain first")]
@@ -218,6 +220,8 @@ impl std::fmt::Debug for ChunkGuard {
 }
 
 struct QueueState {
+    // Monotonic across drains, including edits that restore the same visible line.
+    revision: u64,
     chunks: VecDeque<InputChunk>,
     total_bytes: usize,
 }
@@ -237,6 +241,7 @@ impl InputQueue {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(QueueState {
+                revision: 0,
                 chunks: VecDeque::new(),
                 total_bytes: 0,
             }),
@@ -272,7 +277,7 @@ impl InputQueue {
         bytes: &[u8],
         submit_delay: Option<Duration>,
     ) -> Result<(), InputQueueError> {
-        self.try_enqueue_chunk(input_id, bytes, submit_delay, None)
+        self.try_enqueue_chunk(input_id, bytes, submit_delay, None, None)
     }
 
     /// Enqueue one review-gated chunk; see [`ChunkGuard`].
@@ -282,20 +287,30 @@ impl InputQueue {
         bytes: &[u8],
         guard: ChunkGuard,
     ) -> Result<(), InputQueueError> {
-        self.try_enqueue_chunk(input_id, bytes, None, Some(guard))
+        self.try_enqueue_chunk(input_id, bytes, None, Some(guard), None)
     }
 
-    fn try_enqueue_chunk(
+    pub(crate) fn revision(&self) -> u64 {
+        self.lock().revision
+    }
+
+    pub(crate) fn try_enqueue_chunk(
         &self,
         input_id: &str,
         bytes: &[u8],
         submit_delay: Option<Duration>,
         guard: Option<ChunkGuard>,
+        expected_revision: Option<u64>,
     ) -> Result<(), InputQueueError> {
         Self::validate_chunk(bytes)?;
         let mut state = self.lock();
         if self.shutdown.load(Ordering::Acquire) {
             return Err(InputQueueError::ShuttingDown);
+        }
+        // Compare and enqueue under one lock. A competing producer must land
+        // entirely before this check or after this chunk in FIFO order.
+        if expected_revision.is_some_and(|expected| expected != state.revision) {
+            return Err(InputQueueError::InputChanged);
         }
         if state.total_bytes + bytes.len() > MAX_QUEUE_BYTES {
             return Err(InputQueueError::QueueFull {
@@ -309,6 +324,7 @@ impl InputQueue {
             submit_delay,
             guard,
         });
+        state.revision = state.revision.wrapping_add(1);
         state.total_bytes += bytes.len();
         drop(state);
         self.items.notify_all();
@@ -331,6 +347,7 @@ impl InputQueue {
                     submit_delay: None,
                     guard: None,
                 });
+                state.revision = state.revision.wrapping_add(1);
                 state.total_bytes += bytes.len();
                 drop(state);
                 self.items.notify_all();
@@ -755,6 +772,29 @@ mod tests {
         assert!(!blocked.is_finished(), "must still be waiting for space");
         q.pop(); // open 4 KiB
         assert!(blocked.join().expect("thread"));
+    }
+
+    #[test]
+    fn input_revision_guards_both_the_reply_and_the_later_enter() {
+        let q = InputQueue::new();
+        let prompt = q.revision();
+        q.try_enqueue("user", b"next\r").unwrap();
+        q.pop().unwrap();
+        assert_eq!(
+            q.try_enqueue_chunk("old", b"old", None, None, Some(prompt)),
+            Err(InputQueueError::InputChanged)
+        );
+        let next = q.revision();
+        q.try_enqueue_chunk("ai", b"reply", None, None, Some(next))
+            .unwrap();
+        q.enqueue_blocking("edit", b"\x15my draft").unwrap();
+        assert_eq!(
+            q.try_enqueue_chunk("enter", b"\r", None, None, Some(next + 1)),
+            Err(InputQueueError::InputChanged)
+        );
+        assert_eq!(q.pop().unwrap().bytes, b"reply");
+        assert_eq!(q.pop().unwrap().bytes, b"\x15my draft");
+        assert!(q.pop().is_none());
     }
 
     #[test]

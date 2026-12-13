@@ -52,6 +52,11 @@ test("Rust 데몬은 다른 탭의 저장보다 늦게 도착한 이전 버전�
 test("Rust 데몬 재시작 후 새 터미널에 완료된 요청 ID를 재전달해도 다시 보내지 않는다", ({ page, context }) =>
   crossSave({ page, context }, "restart"));
 
+for (const timing of ["prompt", "beforeEnter"] as const) {
+  test(`다른 탭에서 입력줄이 바뀌면 이전 AI 지시로 새 명령을 제출하지 않는다 (${timing})`, ({ page, context }) =>
+    crossSave({ page, context }, timing));
+}
+
 test("다른 탭에서 자동 입력을 끄면 작성 중이던 답은 검토용 초안으로만 남는다", ({ page, context }) =>
   crossSave({ page, context }, "manualOnly"));
 
@@ -99,7 +104,7 @@ test("두 탭에 같은 AI 결과가 방송되고 WebSocket 재연결로 반복 
   crossSave({ page, context }, "broadcast"));
 
 // 탭마다 별도 제어 연결로 같은 실행의 실제 데몬 방송을 받는다. 인증 정보는 Node에만 둔다.
-async function completionStream(dir: string) {
+async function controlStream(dir: string) {
   const { readFile } = await import("node:fs/promises");
   const { createConnection } = await import("node:net");
   const runtime = (name: string) => readFile(join(dir, "runtime", name), "utf8").then(s => s.trim());
@@ -128,6 +133,11 @@ async function completionStream(dir: string) {
   const reply = (await stream.next()).value;
   expect(reply.id).toBe("hello");
   expect(reply.error).toBeUndefined();
+  return { stream, socket };
+}
+
+async function completionStream(dir: string) {
+  const { stream, socket } = await controlStream(dir);
   return async () => {
     const events = [];
     try {
@@ -143,7 +153,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "manualOnly" | "late" | "typed" | "submitted" | "switch" | "retarget" | "join" | "owner" | "ownerPause" | "broadcast" | "expired") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "switch" | "retarget" | "join" | "owner" | "ownerPause" | "broadcast" | "expired") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -154,7 +164,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   const broadcast = recovery === "broadcast";
   const overlap = recovery === "owner" || recovery === "ownerPause";
   const switching = recovery === "switch" || recovery === "retarget" || recovery === "join" || recovery === "expired";
-  const race = recovery === "manualOnly" || recovery === "late" || recovery === "typed" || recovery === "submitted";
+  const promptChange = recovery === "prompt" || recovery === "beforeEnter";
+  const race = promptChange || recovery === "manualOnly" || recovery === "late" || recovery === "typed" || recovery === "submitted";
   const stop = recovery === "headers" || recovery === "body";
   let disconnected = false;
   let replyAttempted = false;
@@ -220,6 +231,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       const launched = await rpc(dir, "workload.launch", {
         request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: switching || race || overlap || broadcast || recovery === "lostCancel" ? process.execPath : IYAGI_FIXTURE,
         argv: switching || race || overlap || broadcast || recovery === "lostCancel" ? ["-e", terminal] : ["echo"], env_overrides: {}, mode: "shell", cols: 80, rows: 24, priority: 1,
+        ...(recovery === "prompt" ? { program: "/bin/sh", argv: ["-i"] } : {}),
         policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
       });
       expect(launched.result?.state, JSON.stringify(launched.error)).toBe("RUNNING");
@@ -312,7 +324,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       }, config);
       await tab.locator(".automation-button").click();
     }
-    await connect(page);
+    if (!promptChange) await connect(page);
     await connect(runner);
     if (broadcast) {
       release();
@@ -590,6 +602,75 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         await expect.poll(async () => (await current()).rules[0].targets.map((t: { fires: number }) => t.fires))
           .toEqual([1, 1]);
         expect(calls).toBe(2);
+      }
+      return;
+    }
+    if (promptChange) {
+      release();
+      // 실제 Chromium 입력 파이프라인의 바이트를 같은 writer 연결로 전달한다.
+      const { stream, socket } = await controlStream(dir);
+      const request = async (method: string, params: unknown) => {
+        const id = randomUUID();
+        const body = Buffer.from(JSON.stringify({ v: 1, id, method, params }));
+        const header = Buffer.alloc(4);
+        header.writeUInt32LE(body.length);
+        socket.write(Buffer.concat([header, body]));
+        for (;;) {
+          const frame = (await stream.next()).value;
+          if (frame.id !== id) continue;
+          expect(frame.error).toBeUndefined();
+          return frame.result;
+        }
+      };
+      try {
+        const { epoch } = await request("session.attach", { session_id, view_id: randomUUID(), access: "writer" });
+        await page.exposeFunction("writeTerminal", (data_b64: string) =>
+          request("session.input", { session_id, epoch, input_id: randomUUID(), data_b64 }));
+        await page.evaluate(() => {
+          const bridge = window as unknown as { writeTerminal: (data: string) => ReturnType<DaemonClient["sessionInput"]> };
+          window.__mockDaemon!.client.sessionInput = params => bridge.writeTerminal(params.data_b64);
+        });
+        await page.locator(".terminal-view").first().click();
+        await send.press("Enter");
+        await expect.poll(() => calls).toBe(1);
+        if (recovery === "prompt") {
+          await page.keyboard.insertText("PS1='NEXT> '; printf 'new-%s\\n' prompt");
+          await page.keyboard.press("Enter");
+          await expect.poll(() => matches("new-prompt")).toBeGreaterThan(0);
+          answer();
+        } else {
+          answer();
+          await expect.poll(() => matches("LINE[review-ok-1]"), { intervals: [5, 10] }).toBeGreaterThan(0);
+          await page.keyboard.press("Control+u");
+          await page.keyboard.insertText("my-draft");
+          await expect.poll(() => matches("LINE[my-draft]")).toBeGreaterThan(0);
+        }
+        const current = async () => (await rpc(dir, "automation.list", {})).result;
+        await expect.poll(async () => (await current()).rules[0].targets[0].in_flight).toBeFalsy();
+        const { rules, history } = await current();
+        const target = rules[0].targets[0];
+        expect(calls).toBe(1);
+        expect(target.fires).toBe(0);
+        expect(history.some((e: { change: string }) => e.change === "fired")).toBe(false);
+        if (recovery === "prompt") {
+          expect(await matches("review-ok-1")).toBe(0);
+          expect(target).toMatchObject({ phase: "paused", reason_code: "cli-draft", draft_stale: true });
+          expect(history.filter((e: { reason_code: string }) => e.reason_code === "cli-draft"))
+            .toMatchObject([{ session_id, text: "review-ok-1" }]);
+          await connect(page);
+          for (const view of [page.locator(".automation-rule"), card]) {
+            await expect(view.getByRole("status").filter({ hasText: "입력줄이 바뀌어" })).toBeVisible();
+            await view.getByRole("button", { name: /오래된 초안 검토/ }).press("Enter");
+            await expect(view.getByRole("note")).toContainText("review-ok-1");
+          }
+          expect(await matches("review-ok-1")).toBe(0);
+        } else {
+          expect(await matches("SENT[")).toBe(0);
+          expect(target.reason_code).toBe("left-unsent");
+          await expect(card.getByRole("alert")).toContainText("터미널에서 입력 줄을 확인");
+        }
+      } finally {
+        socket.destroy();
       }
       return;
     }

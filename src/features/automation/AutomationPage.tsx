@@ -3565,7 +3565,11 @@ const TargetRow = memo(function TargetRow(props: {
           {props.label} · {cancellation}
         </span>
       )}
-      {aiDraftReady ? <span className="automation-target-detail" role="status">{t("automation.target.draftReady")}</span> : null}
+      {aiDraftReady ? (
+        <span className="automation-target-detail" role="status" aria-atomic="true">
+          {state.draft_stale ? t("automation.target.promptChanged") : t("automation.target.draftReady")}
+        </span>
+      ) : null}
       {aiFailure ? <span className="automation-target-detail">{t("automation.target.aiFailed")}</span> : null}
       {state.detail ? (
         <span className="automation-target-detail" title={state.detail}>

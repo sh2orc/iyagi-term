@@ -184,7 +184,7 @@ fn claim_delegated_injection(
         map.insert(session_id.clone(), SessionWatch::new(workload_id));
     }
     let watch = map.get_mut(session_id).ok_or("session-gone")?;
-    watch.on_injected(now, submitted);
+    watch.claim_delegated(now, submitted)?;
     Ok(now)
 }
 
@@ -278,10 +278,10 @@ fn block_after_claim(session_id: &SessionId, attempt_ms: u64, now: u64) -> Optio
 }
 
 /// 대신 친 글자는 들어갔는데 Enter를 치지 못했다 — 보내지 않은 글자가 줄에 남았다.
-/// 끝난 차례에 대한 답은 아니다(자동 입력 규칙의 다음 보냄은 그 글을 지우고 다시 친다).
+/// 끝난 차례에 대한 답은 아니다. 다음 대신 입력은 사람이 그 줄을 보내거나 지울 때까지 기다린다.
 fn note_left_unsent(session_id: &SessionId) {
     if let Some(watch) = watches().as_mut().and_then(|map| map.get_mut(session_id)) {
-        watch.line_dirty = true;
+        watch.on_left_unsent();
     }
 }
 
@@ -1766,6 +1766,12 @@ fn step_target(
                 t.reason = Some(reason);
                 t.held_notified = None;
                 t.next_fire_mono = Some(until);
+                return;
+            }
+            // 규칙이 남긴 글자가 줄에 아직 있으면 그 아래에 또 쓰지 않는다 — 사람의 줄과 달리 화면
+            // 상태를 보지 않는 위임 규칙도 기다린다.
+            if f.typed_unsent {
+                hold_target(rule, t, "unsent-input", out);
                 return;
             }
             let blocked = decide::guard(
@@ -4673,6 +4679,77 @@ mod tests {
         step_rule(&mut own, &live, &turn(1_000, None), 500, &mut out);
         step_rule(&mut own, &live, &turn(1_000, None), 3_000, &mut out);
         assert_eq!(out.fires.len(), 1, "{:?}", out.events);
+    }
+
+    /// 규칙이 남긴 글자가 줄에 남아 있는 동안은 보낼 차례가 와도 기다린다("치다 만 입력") — 그 아래에 또
+    /// 쓰지 않는다. 사람이 그 줄을 처리하면 다시 쓴다. 사람이 치다 만 글만으로는 기다리지 않는다(위임
+    /// 규칙은 화면 상태를 보지 않는다).
+    #[test]
+    fn a_target_waits_while_the_rule_s_own_text_is_still_on_the_line() {
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, Some("claude"))];
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![id.clone()],
+        });
+        rt.rule.spec.trigger = AutomationTrigger::Every {
+            interval_ms: 60_000,
+        };
+        rt.rule.spec.max_fires = None;
+        let mut out = Outbox::default();
+        step_rule(&mut rt, &live, &HashMap::new(), 0, &mut out);
+        step_rule(&mut rt, &live, &HashMap::new(), 60_000, &mut out);
+        assert_eq!(out.fires.len(), 1, "the first send finds nothing of ours");
+        deliver(&mut rt, &mut out);
+
+        // The text was typed but Enter could not be written: the rule's own text is still on the line.
+        let left = HashMap::from([(
+            id.clone(),
+            WatchFacts {
+                typed_unsent: true,
+                line_dirty: true,
+                ..WatchFacts::default()
+            },
+        )]);
+        let mut out = Outbox::default();
+        step_rule(&mut rt, &live, &left, 120_000, &mut out);
+        assert!(out.fires.is_empty(), "must not type under its own text");
+        assert_eq!(rt.targets[0].phase, AutomationTargetPhase::Held);
+        assert_eq!(rt.targets[0].reason, Some("unsent-input"));
+        assert!(out.events.iter().any(|event| {
+            event.change == AutomationChange::Held
+                && event.reason_code.as_deref() == Some("unsent-input")
+        }));
+
+        // "지금 보내기"도 뚫지 못한다 — 막힌 이유만 보인다.
+        rt.targets[0].fire_now = true;
+        let mut out = Outbox::default();
+        step_rule(&mut rt, &live, &left, 121_000, &mut out);
+        assert!(out.fires.is_empty());
+        assert!(!rt.targets[0].fire_now);
+        assert_eq!(rt.targets[0].reason, Some("unsent-input"));
+
+        // 사람이 그 줄을 처리했다(Enter·Ctrl-U) — 다음 차례에 다시 쓴다.
+        let mut out = Outbox::default();
+        step_rule(&mut rt, &live, &HashMap::new(), 180_000, &mut out);
+        assert_eq!(out.fires.len(), 1);
+        assert_eq!(rt.targets[0].reason, None);
+        deliver(&mut rt, &mut out);
+
+        // 사람이 치다 만 글만 있으면 기다리지 않는다.
+        let human = HashMap::from([(
+            id.clone(),
+            WatchFacts {
+                line_dirty: true,
+                ..WatchFacts::default()
+            },
+        )]);
+        let mut out = Outbox::default();
+        step_rule(&mut rt, &live, &human, 240_000, &mut out);
+        assert_eq!(
+            out.fires.len(),
+            1,
+            "a person's line does not hold a delegated rule"
+        );
     }
 
     /// 살아 있는 CLI라도 터미널 입력을 받고 있어야 친다: 앞(foreground) 그룹이 그 CLI이고, 키 단위 모드이고,

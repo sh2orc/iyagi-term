@@ -372,6 +372,9 @@ pub(crate) struct SessionWatch {
     keys: KeyState,
     /// 사람이 치다 만 줄이 남아 있을 수 있다(Enter·Ctrl-C·Ctrl-U 전).
     pub line_dirty: bool,
+    /// 대신 입력한 글자가 Enter 없이 입력 줄에 남아 있다 — 쓴 뒤 Enter를 보내지 못했거나 보내지 않기로
+    /// 했다. 규칙은 그 아래에 또 쓰지 않는다(사람의 줄과 달리 화면을 보지 않는 위임 규칙도 기다린다).
+    pub typed_unsent: bool,
     /// CLI hook이 승인 요청을 알린 시각(사용자가 입력하면 지운다).
     pub approval_requested_ms: Option<u64>,
     /// 앱이 괄호 붙여넣기 모드를 켜 두었다.
@@ -429,6 +432,8 @@ pub(crate) struct WatchFacts {
     pub kimi_quota_blocked: bool,
     /// 입력 줄에 치다 만 글이 남아 있다(사람의 초안·Enter가 먹히지 않은 지난 보냄).
     pub line_dirty: bool,
+    /// 그 가운데 대신 입력한 글자다 — 규칙의 다음 보냄은 이것 때문에 기다린다.
+    pub typed_unsent: bool,
     /// 지난 틱 뒤에 보인 새 글자(앞에 `carry_len` 바이트의 지난 끝부분이 붙어 있다).
     pub scan_text: String,
     pub carry_len: usize,
@@ -464,6 +469,7 @@ impl SessionWatch {
             submit_into_idle_pending: false,
             keys: KeyState::default(),
             line_dirty: false,
+            typed_unsent: false,
             approval_requested_ms: None,
             bracketed_paste: false,
             alt_screen: false,
@@ -500,7 +506,8 @@ impl SessionWatch {
                 self.line_before_alt = Some(self.line_dirty);
                 self.line_dirty = false;
             } else if let Some(saved) = self.line_before_alt.take() {
-                self.line_dirty = saved;
+                // 대신 입력한 글자가 아직 남아 있으면(읽히지 않은 채 터미널 버퍼에 있을 수 있다) 같이 둔다.
+                self.line_dirty = saved || self.typed_unsent;
             }
             self.alt_screen = on;
         }
@@ -563,7 +570,11 @@ impl SessionWatch {
         if !answering {
             match scan.line {
                 LineEffect::Dirty => self.line_dirty = true,
-                LineEffect::Clean => self.line_dirty = false,
+                // Enter·Ctrl-C·Ctrl-U: 사람이 그 줄을 보냈거나 지웠다 — 대신 입력한 글자도 그 줄에 있었다.
+                LineEffect::Clean => {
+                    self.line_dirty = false;
+                    self.typed_unsent = false;
+                }
                 LineEffect::Unchanged => {}
             }
         }
@@ -604,6 +615,20 @@ impl SessionWatch {
         }
     }
 
+    /// 위임 규칙(화면 상태를 보지 않는 규칙)의 차례를 잡는다. 규칙이 남긴 글자가 줄에 아직 있으면
+    /// 잡지 않는다 — 그 아래에 또 쓰지 않게, 틱이 "치다 만 입력"으로 보류한다.
+    pub(crate) fn claim_delegated(
+        &mut self,
+        now_ms: u64,
+        submitted: bool,
+    ) -> Result<(), &'static str> {
+        if self.typed_unsent {
+            return Err("unsent-input");
+        }
+        self.on_injected(now_ms, submitted);
+        Ok(())
+    }
+
     /// 대신 입력한 것이 터미널에 닿았다(`attempt_ms`는 그 시도를 시작한 시각).
     /// Enter 없이 글자만 남겼으면 입력 줄에 보내지 않은 글자가 있다.
     pub(crate) fn on_delivered(&mut self, attempt_ms: u64, submitted: bool, typed: Typed) {
@@ -613,12 +638,22 @@ impl SessionWatch {
         );
         if submitted {
             self.line_dirty = false;
+            self.typed_unsent = false;
             self.injected_submit_ms = Some(attempt_ms);
             self.injected_into_idle_agent = self.submit_into_idle_pending;
             self.injected_submit_opens_turn = typed == Typed::Text;
         } else if typed != Typed::Nothing {
             self.line_dirty = true;
+            // Enter 없이 글자만 남겼다(규칙이 "입력 후 Enter 누르기"를 끈 경우) — 다음 보냄은 사람이
+            // 그 줄을 처리할 때까지 기다린다.
+            self.typed_unsent = true;
         }
+    }
+
+    /// 대신 친 글자는 들어갔는데 Enter를 치지 못했다 — 보내지 않은 글자가 입력 줄에 남았다.
+    pub(crate) fn on_left_unsent(&mut self) {
+        self.line_dirty = true;
+        self.typed_unsent = true;
     }
 
     pub(crate) fn on_approval_request(&mut self, now_ms: u64) {
@@ -808,6 +843,7 @@ impl SessionWatch {
             approval_requested: self.approval_requested_ms.is_some(),
             kimi_quota_blocked: self.kimi_quota_blocked(),
             line_dirty: self.line_dirty,
+            typed_unsent: self.typed_unsent,
             agent_status: self.agent_status.clone(),
             screen_block: if with_screen {
                 self.screen_block()
@@ -1430,5 +1466,78 @@ mod tests {
         let mut text = "가나다라".to_string(); // 12 bytes
         trim_front(&mut text, 7);
         assert_eq!(text, "다라");
+    }
+
+    /// 대신 입력한 글자가 Enter 없이 줄에 남으면 다음 대신 입력이 기다린다 — 사람이 그 줄을 보내거나
+    /// 지울 때까지. 사람이 치다 만 글과는 구분된다(화면을 보지 않는 위임 규칙은 사람의 글 아래에 쓴다).
+    #[test]
+    fn text_left_by_an_injected_write_waits_until_the_person_handles_the_line() {
+        let mut w = watch();
+        assert!(!w.take_facts(false).typed_unsent);
+        // 사람이 치다 만 글은 규칙이 남긴 것이 아니다.
+        w.on_client_input(1_000, b"draf");
+        assert!(w.line_dirty);
+        assert!(!w.take_facts(false).typed_unsent);
+
+        w.on_left_unsent();
+        assert!(w.line_dirty && w.typed_unsent);
+        assert!(w.take_facts(false).typed_unsent);
+        // 사람이 글을 더 쳐도(아직 보내기 전) 남아 있고, 지우지 않는 키로는 풀리지 않는다.
+        w.on_client_input(2_000, b"t");
+        w.on_client_input(3_000, b"\x7f");
+        w.on_client_input(4_000, b"\x1b[A");
+        w.on_client_input(5_000, b"\x1b");
+        assert!(w.typed_unsent);
+        // Enter로 보내거나 Ctrl-U·Ctrl-C로 지우면 풀린다.
+        w.on_client_input(6_000, b"\r");
+        assert!(!w.typed_unsent && !w.line_dirty);
+        w.on_left_unsent();
+        w.on_client_input(7_000, b"\x15");
+        assert!(!w.typed_unsent);
+        w.on_left_unsent();
+        w.on_client_input(8_000, b"\x03");
+        assert!(!w.typed_unsent);
+        // 대신 입력한 것이 Enter까지 닿으면 풀린다.
+        w.on_left_unsent();
+        w.on_delivered(9_000, true, Typed::Text);
+        assert!(!w.typed_unsent && !w.line_dirty);
+        // 위임 규칙은 그 동안 차례를 잡지 않고, 풀린 뒤에 잡는다.
+        w.on_left_unsent();
+        assert_eq!(w.claim_delegated(10_000, true), Err("unsent-input"));
+        assert_eq!(
+            w.last_injected_ms, None,
+            "막힌 차례는 시작한 것으로 세지 않는다"
+        );
+        w.on_client_input(10_500, b"\r");
+        assert_eq!(w.claim_delegated(11_000, true), Ok(()));
+        assert_eq!(w.last_injected_ms, Some(11_000));
+    }
+
+    /// "입력 후 Enter 누르기"를 끈 규칙이 글자만 남겼다 — 사람이 그 줄을 처리하기 전에는 또 쓰지 않는다.
+    #[test]
+    fn text_typed_without_enter_is_the_rule_s_own_unsent_text() {
+        let mut w = watch();
+        w.on_injected(1_000, false);
+        w.on_delivered(1_000, false, Typed::Text);
+        assert!(w.typed_unsent);
+        assert!(w.take_facts(false).typed_unsent);
+        w.on_client_input(2_000, b"\r");
+        assert!(!w.typed_unsent);
+        // Enter만 대신 쳤으면 남는 글자가 없다.
+        w.on_injected(3_000, true);
+        w.on_delivered(3_000, true, Typed::Nothing);
+        assert!(!w.typed_unsent);
+    }
+
+    /// 전체 화면 앱이 끝나도 규칙이 남긴 글자는 처리된 것이 아니다(읽히지 않은 채 버퍼에 있을 수 있다).
+    #[test]
+    fn leaving_the_alt_screen_keeps_the_text_the_rule_left_unsent() {
+        let mut w = watch();
+        w.on_left_unsent();
+        w.on_output(1_000, b"\x1b[?1049h");
+        w.on_output(2_000, b"\x1b[?1049l");
+        assert!(w.typed_unsent && w.line_dirty);
+        w.on_client_input(3_000, b"\x15");
+        assert!(!w.typed_unsent && !w.line_dirty);
     }
 }

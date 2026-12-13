@@ -22,6 +22,25 @@ pub fn open_file_paths(pid: u32) -> Option<Vec<PathBuf>> {
     imp::open_file_paths(pid)
 }
 
+/// 전경 그룹 안에서 표준 입력을 터미널로부터 받는 프로세스를 구별한다.
+/// 조회 실패는 리다이렉션으로 단정하지 않는다.
+#[cfg(unix)]
+pub fn terminal_stdin(pid: u32) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    let path = imp::vnode_path(pid, 0);
+    #[cfg(not(target_os = "macos"))]
+    let path = std::fs::read_link(format!("/proc/{pid}/fd/0")).ok();
+    match path {
+        Some(path) => Some(
+            path.starts_with("/dev/pts")
+                || path.as_os_str().as_encoded_bytes().starts_with(b"/dev/tty"),
+        ),
+        #[cfg(target_os = "macos")]
+        None if imp::stdin_is_non_vnode(pid) => Some(false),
+        None => None,
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     //! `<sys/proc_info.h>`의 구조체를 그대로 옮긴다. 레이아웃이 어긋나면
@@ -128,6 +147,13 @@ mod imp {
         Some(out)
     }
 
+    pub(super) fn stdin_is_non_vnode(pid: u32) -> bool {
+        list_fds(pid).is_some_and(|fds| {
+            fds.iter()
+                .any(|fd| fd.proc_fd == 0 && fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32)
+        })
+    }
+
     /// `PROC_PIDLISTFDS`: 필요한 크기를 물어보고(버퍼 NULL) 여유분을 더해
     /// 한 번에 받는다.
     fn list_fds(pid: u32) -> Option<Vec<ProcFdInfo>> {
@@ -174,7 +200,7 @@ mod imp {
 
     /// `PROC_PIDFDVNODEPATHINFO`: 구조체 꼬리의 `vip_path`를 읽는다.
     /// 커널이 구조체를 다 채우지 못했으면(짧은 반환) 그 fd는 버린다.
-    fn vnode_path(pid: u32, fd: i32) -> Option<PathBuf> {
+    pub(super) fn vnode_path(pid: u32, fd: i32) -> Option<PathBuf> {
         let mut info: VnodeFdInfoWithPath = unsafe { mem::zeroed() };
         let size = mem::size_of::<VnodeFdInfoWithPath>() as libc::c_int;
         let r = unsafe {

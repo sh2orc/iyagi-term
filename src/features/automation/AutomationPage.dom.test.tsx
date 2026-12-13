@@ -1479,7 +1479,9 @@ describe("AutomationPage", () => {
     refresh({ ...ai, targets: [other, { ...target, phase: "paused", reason_code: reason }] });
     const rows = el.querySelectorAll(".automation-target");
     expect(rows[0].querySelector('[role="alert"]')).toBeNull();
-    expect(rows[1].querySelector('[role="alert"]')?.textContent).toContain(t(`automation.reason.${reason}`));
+    const notice = rows[1].querySelector('[role="alert"]')?.textContent;
+    expect(notice).toContain(t(`automation.reason.${reason}`));
+    if (reason === "ai-shell-changed") expect(notice).toContain("입력 모드");
     expect(el.textContent).not.toContain(t("automation.reason.ai-writing"));
     expect(buttonByText(el, t("notifications.action.copyDraft"))).toBeUndefined();
     refresh({ ...ai, targets: [other, target] });

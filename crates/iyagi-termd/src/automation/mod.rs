@@ -2058,7 +2058,7 @@ fn run_job_with(
         if session.workload_id != job.workload_id || actor.session_id() != job.session_id {
             return FireOutcome::of(Err(DEFERRED));
         }
-        let Some(shell) = actor.input_process().and_then(shell::Incarnation::capture) else {
+        let Some(shell) = shell::Incarnation::capture(&actor) else {
             return FireOutcome::of(Err(AI_SHELL_CHANGED));
         };
         Some(AiTurn::capture(&session, ai.request.clone(), shell, || actor.input_revision()))
@@ -6639,7 +6639,7 @@ mod tests {
             &SessionId::generate(),
         );
         let writer = ViewId::generate();
-        let shell = || shell::Incarnation::capture(std::process::id()).unwrap();
+        let shell = shell::Incarnation::default;
         let background = AiTurn::capture(&session, AiRequest::default(), shell(), || 0);
         *session.owner_view.lock().unwrap() = Some(writer.clone());
         assert_eq!(background.lock_owner().unwrap_err(), AI_OWNER_CHANGED);

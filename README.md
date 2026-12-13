@@ -27,12 +27,10 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**[0.1.32 release notes](RELEASE.md#0132--unreleased)** · The macOS installer is in preparation. The downloads and checksums below cover published versions.
-
-**Latest: [0.1.31](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.31)** (2026-12-12) —
-Auto Input rules type into the terminal and press Enter by themselves again, without a draft or an
-approval step; pause rules that should not run unattended before you update. macOS only; Windows stays on
-[v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29).
+**Latest: [0.1.32](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.32)** (2026-12-13) —
+AI-written auto input stops when you type or the terminal changes while the AI is writing, can be
+turned into a draft to review, and the terminal screen uses less GPU memory on macOS 26. macOS only;
+Windows stays on [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29).
 What changed in every version: [RELEASE.md](RELEASE.md).
 
 <p align="center">
@@ -46,18 +44,18 @@ What changed in every version: [RELEASE.md](RELEASE.md).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.31_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.31/IYAGI.Term_0.1.31_aarch64.dmg) | 27 MB | `a63056f6b55d9e4c739ef6383319d0efa201753e8e93992d67581052306c7749` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.32_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.32/IYAGI.Term_0.1.32_aarch64.dmg) | 27 MB | `c1f6a58360c8171607da2e1d1b6d980e70e5c640f3cb6d31ee4875db4345d8bf` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | 12 MB | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | 17 MB | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
 
 The Windows installers are still 0.1.29 and carry the changes through 0.1.28; the app changes of
-0.1.29 through 0.1.31 are macOS-only until Windows catches up.
+0.1.29 through 0.1.32 are macOS-only until Windows catches up.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.31_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.32_aarch64.dmg
 ```
 
 ```powershell
@@ -441,7 +439,7 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.31** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.32** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 

@@ -5,24 +5,59 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
-## 0.1.32 — Unreleased
+## 0.1.32 — 2026-12-13
 
-- A newly opened terminal waits for CPU activity before reporting a build as running. An idle
-  build waiting for a lock no longer delays automatic agent startup. A brief gap in CPU readings
-  keeps a confirmed build visible.
-- AI Auto Input pauses if you type, cancel, switch foreground programs or restart the terminal
-  while the AI is writing. The daemon checks again before sending Enter. Fixed text and step
-  rules can still type while you work.
-- Choose **Draft only** to review and edit an AI response. Inserting the reviewed line leaves
-  Enter to you. Commands flagged as risky require a second confirmation.
-- **Stop** and **Pause all** remain available while **Send now** is pending. If a reply is lost,
-  check the result without sending the same input again.
-- Rules wait for you to submit or clear their previous unsent text before typing again.
-  Recent activity lets you copy masked results and retry only the terminal that failed.
-- On macOS 26 the terminal releases unused glyph textures to reduce GPU memory use.
+AI-written auto input stops when the terminal changes under it, shows what it is doing and can be
+turned into a draft at any time. On macOS 26 the terminal screen no longer keeps GPU memory it has
+stopped using.
 
-After updating, restart the daemon in **Settings › General** to enable the new checks.
-Restarting closes open terminals. Save your work first.
+### Auto input with AI-written text
+
+- **The AI's answer is typed only into the terminal state it was written for.** If you type, press
+  Esc or Ctrl+C, another program comes to the front, input control moves, or the terminal restarts
+  while the AI is writing, the answer is not sent. The terminal pauses with the reason, and **Enter**
+  has the same checks as the text. 0.1.31 typed regardless. Rules with fixed text or steps still type
+  while you are typing.
+- **You can see it working.** The pane shows **AI writing**, the Auto input page has a bar with
+  **Draft only** and **Stop**, and a finished input says whether Enter was pressed.
+- **Draft only** turns auto input off and keeps the answer as a draft. **Review draft** lets you
+  edit it and insert one line at the cursor, without Enter. Lines that match a list of risky
+  commands (deleting, overwriting, publishing and similar) ask for a second confirmation; a line
+  without a warning is not proof that it is safe.
+- **Stop and Pause all work right away,** also while **Send now** is still waiting for an answer,
+  and they cancel the request to the AI.
+- **Fewer double sends.** A run is accepted once, even after a lost reply or a daemon restart. Two
+  rules, or two windows, cannot write to the same terminal at once. After a lost reply,
+  **Check status without resending** shows what happened.
+- **Saving a rule while its AI is writing** stops that request and asks, for each terminal, whether
+  to write again with the new goal. Edits made in two windows no longer overwrite each other.
+
+### All auto input rules
+
+- **A rule no longer types on top of its own leftover.** When its text was typed but Enter was not
+  sent, it waits until you press Enter or clear the line. With **Press Enter after typing** off, the
+  rule used to add another copy at every interval.
+- **Recent activity:** copy a result with keys, tokens and passwords masked, rerun an AI rule in just
+  the terminal that failed, and open a rule without losing an unsaved draft.
+
+### Terminal
+
+- **Less GPU memory on macOS 26.** The glyph textures never gave their memory back, and the app had
+  been seen at 8.9 GB. In our measurement, six panes with colourful output now peak at 866 MB.
+- **A build that is only waiting no longer shows as running in a terminal you just opened.** That
+  could delay the automatic start of an agent.
+
+### Upgrading
+
+- **Restart the daemon after updating:** Settings › General offers it while the older one runs. The
+  new checks run in the daemon, so until then rules behave as in 0.1.31. Restarting ends open
+  terminals; agent conversations can be resumed from each pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- There are no Windows installers for 0.1.32; Windows stays on 0.1.29.
+
+| Platform | File | Size | SHA-256 |
+|---|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.32_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.32/IYAGI.Term_0.1.32_aarch64.dmg) | 27 MB (28,611,669 bytes) | `c1f6a58360c8171607da2e1d1b6d980e70e5c640f3cb6d31ee4875db4345d8bf` |
 
 ## 0.1.31 — 2026-12-12
 

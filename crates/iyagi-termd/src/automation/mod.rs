@@ -661,6 +661,7 @@ struct TargetRt {
     stalls: u32,
     /// "지금 보내기": 다음 틱에 조건·쉬는 시간을 건너뛰고 한 번 보낸다(안전장치는 그대로).
     fire_now: bool,
+    armed_generation: Option<u64>,
     manual_fire: Option<AutomationFireReceipt>,
     /// 이 대상을 세운 차례(규칙을 고쳐 대상을 새로 세우면 바뀐다) — 그 전에 떠난 보냄의
     /// 결과를 새 대상의 것으로 세지 않는다.
@@ -707,6 +708,14 @@ impl TargetRt {
         }
     }
 
+    fn arm_now(&mut self) {
+        // 다음 틱까지의 취소도 받는다. 같은 예약에 합쳐진 연속 누름은 취소를 되돌리지 않는다.
+        if !self.fire_now {
+            self.armed_generation = Some(next_generation());
+            self.fire_now = true;
+        }
+    }
+
     fn in_flight(&self) -> bool {
         self.fire_state != FireState::Idle
     }
@@ -732,6 +741,7 @@ impl TargetRt {
             tree_fingerprint: None,
             stalls: 0,
             fire_now: false,
+            armed_generation: None,
             manual_fire: None,
             generation: next_generation(),
             agent_pid: None,
@@ -768,6 +778,7 @@ impl TargetRt {
             tree_fingerprint: None,
             stalls: 0,
             fire_now: false,
+            armed_generation: None,
             manual_fire: None,
             generation: next_generation(),
             agent_pid: None,
@@ -1130,6 +1141,8 @@ static AI_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Default)]
 struct AiRequest {
     generation: u64,
+    // 취소 기준은 수동 예약 시점이다. 세션의 실행 소유권은 계속 commit 순서로 정한다.
+    armed_generation: Option<u64>,
     input_cancel: Option<Arc<AtomicU64>>,
     user_input: Option<screen::UserInputEpoch>,
 }
@@ -1142,9 +1155,10 @@ impl AiRequest {
     }
 
     fn cancelled(&self) -> bool {
+        let start = self.armed_generation.unwrap_or(self.generation);
         self.input_cancel
             .as_ref()
-            .is_some_and(|cancel| cancel.load(Ordering::Acquire) > self.generation)
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire) > start)
     }
 }
 
@@ -1776,6 +1790,7 @@ fn step_target(
                     let writer = spec.writer.as_ref().map(|writer| WriterJob {
                         request: AiRequest {
                             generation: 0, // 실행 확정 시 엔진 잠금 안에서 발급한다.
+                            armed_generation: if forced { t.armed_generation.take() } else { None },
                             input_cancel: f.input_cancel.clone(),
                             user_input: f.user_input.clone(),
                         },
@@ -3507,7 +3522,7 @@ fn resolve_edited_target(
     };
     if action == AutomationAction::RecomposeEdited {
         t.rearm(now, &rt.rule.spec.trigger);
-        t.fire_now = true;
+        t.arm_now();
     } else {
         t.reason = Some(EDIT_CANCELLED);
     }
@@ -3572,7 +3587,7 @@ fn retry_ai_target(
         target.next_fire_mono = None;
         target.held_notified = None;
     }
-    target.fire_now = true;
+    target.arm_now();
     Ok(())
 }
 
@@ -3640,7 +3655,7 @@ fn fire_now_targets(
         return Err(session_busy());
     }
     for target in rt.targets.iter_mut().filter(|t| ready(t)) {
-        target.fire_now = true;
+        target.arm_now();
         if let Some(id) = request_id {
             target.manual_fire = Some(AutomationFireReceipt {
                 request_id: id.clone(),
@@ -3718,7 +3733,7 @@ fn regenerate_draft(
         ));
     }
     target.rearm(now, &trigger);
-    target.fire_now = true;
+    target.arm_now();
     Ok(())
 }
 
@@ -6753,6 +6768,47 @@ mod tests {
             let fresh = out.fires.pop().unwrap();
             assert!(!fresh.writer.unwrap().request.input_changed());
             assert!(request.input_changed());
+        }
+    }
+
+    #[test]
+    fn terminal_cancel_after_reservation_prevents_dispatch_but_allows_a_fresh_request() {
+        for key in [b"\x1b", b"\x03"] {
+            let id = SessionId::generate();
+            let live = [terminal(&id, None)];
+            let mut rt = ai_rule(&id);
+            let mut watch = SessionWatch::new(WorkloadId::generate());
+            let mut engine = Engine::default();
+            let mut out = Outbox::default();
+            let now = 5_000;
+            let request = RequestId::generate();
+            fire_now_targets(&mut rt, &live, now, &mut out, Some(&request), None).unwrap();
+            watch.on_client_input(now, key);
+            // ID 없는 구 클라이언트의 중복 요청도 취소된 예약에 합쳐진다.
+            fire_now_targets(&mut rt, &live, now, &mut out, None, None).unwrap();
+            let facts = HashMap::from([(id.clone(), watch.take_facts(true))]);
+            step_rule(&mut rt, &live, &facts, now, &mut out);
+            engine.commit(&mut out);
+            let job = out.fires.pop().unwrap();
+            engine.rules.push(rt);
+            assert!(!engine.wants_job(&job, now, 0, true));
+            assert!(!engine.wants_fire(&job, now, 0));
+            let mut rt = engine.rules.pop().unwrap();
+            let t = &mut rt.targets[0];
+            apply_outcome(&rt.rule, t, &job, FireOutcome::of(Err(DEFERRED)), now, &mut out);
+            assert_eq!(t.reason, Some(AI_INPUT_CANCELLED));
+            assert_eq!(t.manual_fire.as_ref().unwrap().status, AutomationFireStatus::Cancelled);
+            assert_eq!(t.fires, 0);
+
+            resume(&mut rt, now);
+            let mut out = Outbox::default();
+            let fresh = RequestId::generate();
+            fire_now_targets(&mut rt, &live, now, &mut out, Some(&fresh), None).unwrap();
+            step_rule(&mut rt, &live, &facts, now, &mut out);
+            engine.commit(&mut out);
+            engine.rules.push(rt);
+            assert!(engine.wants_job(&out.fires[0], now, 0, true));
+            assert!(job.writer.unwrap().request.cancelled());
         }
     }
 

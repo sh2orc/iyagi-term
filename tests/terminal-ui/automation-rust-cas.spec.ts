@@ -87,7 +87,7 @@ for (const mode of ["userInstruction", "userDone", "userError"] as const) {
     crossSave({ page, context }, mode));
 }
 
-for (const mode of ["escape", "escapeOutput"] as const) {
+for (const mode of ["queuedEscape", "escape", "escapeOutput"] as const) {
   test(`터미널 Esc로 취소한 AI 요청은 늦게 완료돼도 같은 조건으로 재전송하지 않는다 (${mode})`, ({ page, context }) =>
     crossSave({ page, context }, mode));
 }
@@ -203,7 +203,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -218,7 +218,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   const takeover = recovery === "takeover" || recovery === "takeoverEnter" || recovery === "reattach";
   const endingSession = recovery === "expired" || recovery === "closing";
   const switching = takeover || recovery === "switch" || recovery === "retarget" || recovery === "join" || endingSession;
-  const escape = recovery === "escape" || recovery === "escapeOutput";
+  const escape = recovery === "queuedEscape" || recovery === "escape" || recovery === "escapeOutput";
   const manualCommand = recovery === "userInstruction" || recovery === "userDone" || recovery === "userError";
   const promptChange = manualCommand || recovery === "keyboardRepl" || escape || recovery === "prompt" || recovery === "beforeEnter";
   const race = promptChange || recovery === "manualOnly" || recovery === "late" || recovery === "typed" || recovery === "submitted";
@@ -934,22 +934,34 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         if (escape) {
           if (recovery === "escapeOutput") await page.keyboard.press("a");
           else await send.press("Enter");
-          await expect.poll(() => calls, { timeout: 10_000 }).toBe(1);
+          if (recovery === "queuedEscape") {
+            // 요청을 접수한 직후, AI 서버 호출을 기다리지 않고 다른 탭에서 취소한다.
+            await expect.poll(() => outcomes[0], { intervals: [5, 10] }).toBe("accepted");
+          } else {
+            await expect.poll(() => calls, { timeout: 10_000 }).toBe(1);
+          }
           await page.keyboard.press("Escape");
           await expect.poll(() => matches("CANCEL_KEY")).toBe(1);
           answer();
           const current = async () => (await rpc(dir, "automation.list", {})).result;
           await expect.poll(async () => (await current()).rules[0].targets[0].in_flight).toBeFalsy();
+          // 틱 이전에도 in_flight는 false다. 예약이 실제로 종결될 때까지 기다린다.
+          if (recovery === "queuedEscape") {
+            await expect.poll(async () => (await current()).rules[0].targets[0].manual_fire?.status).toBe("cancelled");
+          }
           // 출력 안정화(1.5초)와 다음 틱이 지나도 같은 문구가 다시 발동하면 안 된다.
           if (recovery === "escapeOutput") await runner.waitForTimeout(3200);
           const snapshot = await current();
           const target = snapshot.rules[0].targets[0];
           const typed = await matches("LINE[review-ok-");
           const sent = await matches("SENT[review-ok-");
-          expect(replyAttempted).toBe(true);
-          expect({ calls, typed, sent }).toEqual({ calls: 1, typed: 0, sent: 0 });
+          if (recovery !== "queuedEscape") {
+            expect(replyAttempted).toBe(true);
+            expect(calls).toBe(1);
+          }
+          expect({ typed, sent }).toEqual({ typed: 0, sent: 0 });
           expect(target).toMatchObject({ session_id, phase: "paused", fires: 0, reason_code: "ai-input-cancelled" });
-          if (recovery === "escape") {
+          if (recovery !== "escapeOutput") {
             expect(target.manual_fire).toMatchObject({ request_id: requests[0].request_id, status: "cancelled" });
           }
           expect(JSON.stringify(snapshot)).not.toContain("review-ok-");

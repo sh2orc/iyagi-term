@@ -47,7 +47,26 @@ export function acknowledgeFire(ruleId: string, requestId: string): void {
   } catch {
     // 저장소를 사용할 수 없는 창에서도 메모리의 확인 상태는 갱신한다.
   }
-  window.dispatchEvent(new Event(changed));
+  window.dispatchEvent(new CustomEvent(changed, { detail: ruleId }));
+}
+
+// fire_now 예약에는 automation.changed가 없다. 같은 창과 다른 탭에서 접수 응답을
+// 본 뒤 다음 엔진 틱(500ms)을 한 번 기다린다. 실행 여부는 데몬 목록으로만 확인한다.
+export function watchFireReceipts(refresh: (ruleId: string) => void): () => void {
+  const local = (event: Event) => {
+    if (event instanceof CustomEvent && typeof event.detail === "string") refresh(event.detail);
+  };
+  const remote = (event: StorageEvent) => {
+    if (event.key?.startsWith(prefix) && event.oldValue?.startsWith("pending:") && !event.newValue) {
+      refresh(event.key.slice(prefix.length));
+    }
+  };
+  window.addEventListener(changed, local);
+  window.addEventListener("storage", remote);
+  return () => {
+    window.removeEventListener(changed, local);
+    window.removeEventListener("storage", remote);
+  };
 }
 
 function readRecoveries() {

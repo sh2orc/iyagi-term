@@ -1,0 +1,121 @@
+//! A terminal can switch its active writer to review without forwarding the reply.
+mod common;
+
+use common::{uuid_v4, Client, DaemonProc};
+use serde_json::json;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::time::Duration;
+
+#[test]
+fn pane_review_preserves_the_draft_and_never_types_it() {
+    let ai = TcpListener::bind("127.0.0.1:0").unwrap();
+    let daemon = DaemonProc::spawn("pane-review", Some(common::relaxed_admission(json!({}))));
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let (mut pane, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let session = control
+        .request(
+            "workload.launch",
+            common::launch_request("shell", &["echo"], "1048576"),
+        )
+        .unwrap()["session_id"]
+        .clone();
+    control
+        .request(
+            "automation.ai.set",
+            json!({
+                "base_url": format!("http://{}/v1", ai.local_addr().unwrap()), "model": "local"
+            }),
+        )
+        .unwrap();
+    let created = control
+        .request(
+            "automation.create",
+            json!({"spec": {
+                "target": {"kind": "sessions", "session_ids": [session]},
+                "trigger": {"kind": "idle", "quiet_ms": 300_000},
+                "text": "", "writer": {"goal": "review the build"}, "submit": true
+            }}),
+        )
+        .unwrap();
+    let rule = &created["rule"];
+    control
+        .request(
+            "automation.update",
+            json!({
+                "rule_id": rule["rule_id"], "action": "fire_now", "request_id": uuid_v4(),
+                "expected_rule_revision": rule["rule_revision"]
+            }),
+        )
+        .unwrap();
+
+    // Hold the real HTTP response until the second connection has taken control.
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (stream, _) = ai.accept().unwrap();
+        let _ = send.send(stream);
+    });
+    let timeout = Duration::from_secs(10);
+    let mut stream = receive.recv_timeout(timeout).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let mut reader = BufReader::new(&stream);
+    let mut size = 0;
+    for line in reader.by_ref().lines() {
+        let line = line.unwrap();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            size = value.trim().parse().unwrap();
+        }
+    }
+    reader.read_exact(&mut vec![0; size]).unwrap();
+    let list = pane.request("automation.list", json!({})).unwrap();
+    let active = &list["rules"][0];
+    assert_eq!(active["targets"][0]["reason_code"], "ai-writing");
+    assert_eq!(active["targets"][0]["in_flight"], true);
+    let mut action = json!({"action": "pause_for_review", "rule_id": active["rule_id"],
+        "expected_rule_revision": "stale"});
+    let stale = pane
+        .request("automation.update", action.clone())
+        .unwrap_err();
+    assert_eq!(stale["code"], "REVISION_CONFLICT");
+    action["expected_rule_revision"] = active["rule_revision"].clone();
+    let paused = pane.request("automation.update", action).unwrap();
+    assert_eq!(paused["rule"]["status"], "paused");
+    assert_eq!(
+        paused["rule"]["targets"][0]["reason_code"],
+        "ai-review-writing"
+    );
+
+    let draft = "pane-review-only";
+    let body = json!({"choices":[{"message":{"role":"assistant","content":draft}}]}).to_string();
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let event = control
+            .wait_event(
+                "automation.changed",
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            )
+            .unwrap();
+        assert_ne!(event["change"], "fired");
+        if event["reason_code"] == "cli-draft" {
+            assert_eq!(event["text"], draft);
+            assert_eq!(event["session_id"], session);
+            break;
+        }
+    }
+    let list = pane.request("automation.list", json!({})).unwrap();
+    let target = &list["rules"][0]["targets"][0];
+    assert_eq!(target["reason_code"], "cli-draft");
+    assert_eq!(target["fires"], 0);
+    assert_ne!(target["in_flight"], true);
+    let found = control
+        .request(
+            "session.search",
+            json!({"session_id":session,"query":draft}),
+        )
+        .unwrap();
+    assert_eq!(found["matches"], json!([]));
+}

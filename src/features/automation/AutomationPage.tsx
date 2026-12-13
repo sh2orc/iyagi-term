@@ -91,6 +91,7 @@ import { auditText, maskEntry } from "./auditMask";
 import { copyText } from "../missions/ResultImport";
 import { isAutomationDraftStale } from "./draftFreshness";
 import { sessionOutputRevision } from "../terminal/activity";
+import { AutomationRecovery } from "./AutomationRecovery";
 import { AutomationRunBar } from "./AutomationRunBar";
 import { AutomationDelivery, deliveryLabel } from "./AutomationDelivery";
 import "./automation.css";
@@ -642,6 +643,14 @@ export function AutomationPage({ client, handoffController }: {
   const hiddenConflicts = ruleSearch && actionError?.revisionConflict
     ? rules.filter(rule => ruleErrorKey(rule.rule_id) === actionError.key && !visibleRules.includes(rule))
     : [];
+  const [recoveryTarget, setRecoveryTarget] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (!recoveryTarget) return;
+    const row = document.getElementById(recoveryTarget);
+    (row ?? ruleSearchRef.current)?.focus({ preventScroll: true });
+    if (row) scrollInAutomation(row);
+    setRecoveryTarget(null);
+  }, [recoveryTarget]);
   const revealConflict = useRef<string | null>(null);
   useLayoutEffect(() => {
     if (ruleQuery || !revealConflict.current) return;
@@ -1503,6 +1512,15 @@ export function AutomationPage({ client, handoffController }: {
         onStop={id => void runRuleAction(id, "pause")}
         headingRef={headingRef}
       />
+      <AutomationRecovery rules={loadError === null ? rules : []} visibleRules={visibleRules} live={liveSessionIds}
+        requests={recoveries} pending={locks.ruleIds}
+        labelFor={labelFor} onOpen={revealSession} onLocate={(ruleId, sessionId, clearSearch) => {
+          if (clearSearch) {
+            setConfirmDelete(null);
+            setRuleQuery("");
+          }
+          setRecoveryTarget(sessionId ? `automation-target-${ruleId}-${sessionId}` : `automation-rule-${ruleId}`);
+        }} />
       <AutomationDelivery rules={rules} labelFor={labelFor} live={liveSessionIds}
         onOpen={revealSession} headingRef={headingRef} />
       {unsupported || daemonOutdated ? (
@@ -3566,6 +3584,7 @@ const TargetRow = memo(function TargetRow(props: {
   const actionLabel = (action: string) => t("automation.draft.actionFor", { action, target: props.label });
   return (
     <li data-cooldown={isCoolingDown(state) || undefined}
+      id={`automation-target-${props.ruleId}-${state.session_id}`} tabIndex={-1}
       className={`automation-target phase-${state.phase}${attention ? " attention" : ""}`}>
       {props.leafId ? (
         <button type="button" className="automation-target-name" onClick={() => revealSession(state.session_id)}>

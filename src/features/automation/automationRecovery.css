@@ -1,0 +1,58 @@
+.automation-recovery {
+  flex: none;
+  max-height: 24vh;
+  overflow: auto;
+  background: var(--bg-panel);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.automation-recovery-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.automation-recovery-row > div {
+  flex: 1 1 300px;
+  min-width: 0;
+}
+
+.automation-recovery-row > div > span:first-child {
+  display: block;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.automation-recovery-row strong {
+  margin-inline-end: 4px;
+}
+
+.automation-recovery-next {
+  display: inline-block;
+}
+
+.automation-recovery-row button {
+  min-height: 44px;
+  max-width: 100%;
+}
+
+/* 모바일 홈에서는 사용자가 목록에서 터미널을 직접 고른다. */
+.automation-recovery-list {
+  display: none;
+}
+
+@media (max-width: 600px) {
+  .automation-recovery-direct {
+    display: none;
+  }
+
+  .automation-recovery-list {
+    display: inline;
+  }
+}

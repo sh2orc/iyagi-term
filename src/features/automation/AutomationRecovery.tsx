@@ -1,0 +1,125 @@
+import { useId } from "react";
+import type { AutomationRule } from "../../generated/AutomationRule";
+import type { AutomationTargetState } from "../../generated/AutomationTargetState";
+import { useI18n } from "../../i18n";
+import { fireOutcome } from "./fireRecovery";
+import "./automationRecovery.css";
+
+const labels = {
+  ko: {
+    retry: "재시도 옵션", review: "초안 검토로", manual: "터미널에서 직접 입력", view: "터미널 보기",
+    check: "확인 방법 보기", unnamed: "이름 없는 규칙",
+    choose: "직접 입력할 터미널 선택", list: "터미널 목록",
+    clear: "검색 해제 후 ", waiting: "자동 재시도 대기", failed: "AI 작성 실패", queued: "재시도 접수 · 처리 확인 중",
+    limit: "AI 요청이 너무 잦습니다.", error: "AI 요청을 처리하지 못했습니다.", next: "다음 시도 예상", trigger: "다음 실행 조건을 기다립니다.",
+  },
+  en: {
+    retry: "Retry options", review: "Go to draft", manual: "Type in terminal", view: "View terminal",
+    check: "Show status options", unnamed: "Unnamed rule",
+    choose: "Choose terminal to type in", list: "Terminal list",
+    clear: "Clear search · ", waiting: "Waiting for automatic retry", failed: "AI writing failed", queued: "Retry accepted · Checking progress",
+    limit: "AI rate limit reached.", error: "AI request failed.", next: "Estimated retry", trigger: "Waiting for the next trigger.",
+  },
+};
+
+function recovery(rule: AutomationRule, target: AutomationTargetState & { retryQueued?: boolean }) {
+  if (target.phase === "done" || target.in_flight) return null;
+  if (target.reason_code === "ai-cancelled" && rule.status === "paused") return "cancelled";
+  if (target.reason_code === "cli-draft" && target.phase === "paused") return "draft";
+  if (rule.status !== "active") return null;
+  if (target.retryQueued) return "queued";
+  switch (target.reason_code) {
+    case "ai-rate-limited":
+    case "ai-error":
+      return target.phase === "watching" ? "waiting" : null;
+    case "ai-not-configured":
+    case "ai-auth":
+    case "ai-quota":
+    case "ai-rejected":
+      return "failed";
+    default:
+      return null;
+  }
+}
+
+interface Props {
+  rules: readonly AutomationRule[];
+  visibleRules: readonly AutomationRule[];
+  requests: ReadonlyMap<string, string>;
+  pending: ReadonlySet<string>;
+  labelFor: (sessionId: string) => string;
+  live: ReadonlySet<string>;
+  onOpen: (sessionId: string) => void;
+  onLocate: (ruleId: string, sessionId: string | null, clearSearch: boolean) => void;
+}
+
+// 이동만 제공한다. 재시도와 초안 복사는 대상 행의 기존 검사와 확인 절차를 거친다.
+export function AutomationRecovery({ rules, visibleRules, requests, pending, live, labelFor, onOpen, onLocate }: Props) {
+  const { language, t } = useI18n();
+  const copy = labels[language];
+  const prefix = useId();
+  const failures: JSX.Element[] = [];
+  const paused: JSX.Element[] = [];
+  for (const rule of rules) {
+    if (!rule.spec.writer || rule.status === "ended") continue;
+    if (pending.has(rule.rule_id)) continue;
+    const hidden = !visibleRules.includes(rule);
+    // 응답을 잃은 새 요청보다 앞선 실패를 재시도 대상으로 제시하지 않는다.
+    const request = requests.get(rule.rule_id);
+    const outcome = request && fireOutcome(rule.targets, request);
+    if (outcome === "unconfirmed" || outcome === "pending") {
+      const description = prefix + "-" + rule.rule_id;
+      failures.push(
+        <div className="automation-recovery-row" key={description}>
+          <div id={description} aria-atomic="true">
+            <span>{rule.spec.name.trim() || copy.unnamed}</span>
+            {t(`automation.recovery.${outcome}`)}
+          </div>
+          <button type="button" aria-describedby={description}
+            onClick={() => onLocate(rule.rule_id, null, hidden)}>{hidden && copy.clear}{copy.check}</button>
+        </div>,
+      );
+      continue;
+    }
+    for (const target of rule.targets) {
+      const kind = recovery(rule, target);
+      if (!kind) continue;
+      const id = target.session_id;
+      const name = [rule.spec.name.trim(), labelFor(id)].filter(Boolean).join(" · ");
+      const description = prefix + "-" + rule.rule_id + "-" + id;
+      const manual = kind === "draft" || kind === "cancelled";
+      const status = kind === "draft"
+        ? t(target.draft_stale ? "automation.target.promptChanged" : "automation.target.draftReady")
+        : kind === "cancelled" ? t("automation.target.cancelled") : copy[kind];
+      const reason = kind === "waiting"
+        ? target.reason_code === "ai-rate-limited" ? copy.limit : copy.error
+        : kind === "failed" ? t(`automation.reason.${target.reason_code}`) : "";
+      const next = kind === "waiting" && (target.next_fire_at_ms == null
+        ? copy.trigger : `${copy.next} ${new Date(target.next_fire_at_ms).toLocaleTimeString(language)}`);
+      const option = kind === "draft" ? copy.review : kind === "cancelled" || kind === "queued" ? null : copy.retry;
+      const rows = manual ? paused : failures;
+      rows.push(
+        <div className="automation-recovery-row" key={description}>
+          <div id={description} aria-atomic="true">
+            <span title={name}>{name}</span>
+            <strong>{status}</strong>
+            {" "}{reason} {next && <span className="automation-recovery-next">{next}</span>}
+          </div>
+          {option && <button type="button" aria-describedby={description}
+            onClick={() => onLocate(rule.rule_id, id, hidden)}>{hidden && copy.clear}{option}</button>}
+          {live.has(id) && <button type="button" aria-describedby={description} onClick={() => onOpen(id)}>
+            <span className="automation-recovery-direct">{manual ? copy.manual : copy.view}</span>
+            <span className="automation-recovery-list">{manual ? copy.choose : copy.list}</span>
+          </button>}
+        </div>,
+      );
+    }
+  }
+  return (
+    <div className="automation-recovery">
+      <div aria-live="polite">{failures}</div>
+      {/* 취소와 초안 완료는 AutomationDelivery에서 이미 알린다. */}
+      {paused}
+    </div>
+  );
+}

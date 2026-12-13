@@ -1,4 +1,4 @@
-//! A terminal can switch its active writer to review without forwarding the reply.
+//! Recovery states must distinguish a draft from a failed request awaiting retry.
 mod common;
 
 use common::{uuid_v4, Client, DaemonProc};
@@ -9,6 +9,15 @@ use std::time::Duration;
 
 #[test]
 fn pane_review_preserves_the_draft_and_never_types_it() {
+    exercise_writer(false);
+}
+
+#[test]
+fn pane_review_rate_limit_reports_failed_attempt_and_waits_without_typing() {
+    exercise_writer(true);
+}
+
+fn exercise_writer(rate_limited: bool) {
     let ai = TcpListener::bind("127.0.0.1:0").unwrap();
     let daemon = DaemonProc::spawn("pane-review", Some(common::relaxed_admission(json!({}))));
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
@@ -74,6 +83,27 @@ fn pane_review_preserves_the_draft_and_never_types_it() {
     let active = &list["rules"][0];
     assert_eq!(active["targets"][0]["reason_code"], "ai-writing");
     assert_eq!(active["targets"][0]["in_flight"], true);
+    if rate_limited {
+        write!(stream, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let snapshot = pane.request("automation.list", json!({})).unwrap();
+            let rule = &snapshot["rules"][0];
+            let target = &rule["targets"][0];
+            assert_eq!(target["fires"], 0);
+            if target["reason_code"] == "ai-rate-limited" {
+                assert_eq!(rule["status"], "active");
+                assert_eq!(target["phase"], "watching");
+                assert_eq!(target["manual_fire"]["status"], "failed");
+                assert_ne!(target["in_flight"], true);
+                assert!(target["last_pty_submitted"].is_null());
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{target}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return;
+    }
     let mut action = json!({"action": "pause_for_review", "rule_id": active["rule_id"],
         "expected_rule_revision": "stale"});
     let stale = pane

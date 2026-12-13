@@ -1,0 +1,81 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, onTestFinished, vi } from "vitest";
+import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
+import { useI18nStore } from "../../i18n";
+import { AutomationRunBar } from "./AutomationRunBar";
+
+const rule = (id: string): AutomationRuleSnapshot => ({
+  rule_id: id, rule_revision: "v-" + id, status: "active", created_at_ms: 1, updated_at_ms: 1,
+  spec: { name: id, target: { kind: "all" }, trigger: { kind: "idle", quiet_ms: 300_000 },
+    writer: { goal: "verify" }, text: "", submit: true, pause_on_user_input: true },
+  targets: [{ session_id: "session-" + id, phase: "watching", in_flight: true, reason_code: "ai-writing", fires: 0 }],
+});
+
+function mount() {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const { language } = useI18nStore.getState();
+  useI18nStore.setState({ language: "ko" });
+  const heading = document.body.appendChild(document.createElement("h1"));
+  heading.tabIndex = -1;
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const onStop = vi.fn();
+  const onReview = vi.fn();
+  const render = (rules: AutomationRuleSnapshot[], pending = "") => {
+    act(() => root.render(<AutomationRunBar rules={rules} draftsOnly={r => r.rule_id === "protected"}
+      disabled={id => pending === id} onReview={onReview} onStop={onStop} headingRef={{ current: heading }} />));
+  };
+  onTestFinished(() => {
+    act(() => root.unmount());
+    host.remove();
+    heading.remove();
+    useI18nStore.setState({ language });
+    vi.unstubAllGlobals();
+  });
+  return { host, render, heading, onStop, onReview };
+}
+
+it("선택한 규칙을 목록 순서와 무관하게 유지하고 표시된 버전으로만 검토 전환한다", () => {
+  const { host, render, heading, onStop, onReview } = mount();
+  const a = rule("first");
+  const b = rule("second");
+  render([a, b]);
+  const select = host.querySelector("select")!;
+  render([b, a]);
+  expect(select.value).toBe(a.rule_id);
+  act(() => { select.value = b.rule_id; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  render([b, a], b.rule_id);
+  expect(select.value).toBe(b.rule_id);
+  expect([...host.querySelectorAll("button")].every(button => button.disabled)).toBe(true);
+  render([b, a]);
+  const review = host.querySelector("button")!;
+  review.focus();
+  act(() => review.click());
+  expect(document.activeElement).toBe(heading);
+  expect(onReview).toHaveBeenCalledWith("second", "v-second");
+  expect(onStop).not.toHaveBeenCalled();
+  render([a]);
+  expect(host.querySelector("select")).toBeNull();
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("first");
+});
+
+it("보호된 작성·버전 없는 규칙·검토 중에는 중단만 가능하고 종료·완료 후에는 제어를 없앤다", () => {
+  const { host, render, onStop } = mount();
+  const current = rule("current");
+  const target = current.targets[0];
+  const paused = { ...current, status: "paused" as const };
+  for (const item of [rule("protected"), { ...current, rule_revision: undefined },
+    { ...paused, targets: [{ ...target, reason_code: "ai-review-writing" }] }]) {
+    render([item]);
+    expect(host.querySelectorAll("button")).toHaveLength(1);
+    expect(host.querySelector(".automation-run-stop")).not.toBeNull();
+  }
+  act(() => host.querySelector<HTMLButtonElement>("button")!.click());
+  expect(onStop).toHaveBeenCalledWith(current.rule_id);
+  render([paused]);
+  expect(host.textContent).toContain("취소 중");
+  expect(host.querySelector("button")).toBeNull();
+  render([{ ...current, status: "ended" }, { ...current, targets: [{ ...target, in_flight: false }] }]);
+  expect(host.childElementCount).toBe(0);
+});

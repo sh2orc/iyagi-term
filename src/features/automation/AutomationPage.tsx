@@ -91,6 +91,7 @@ import { auditText, maskEntry } from "./auditMask";
 import { copyText } from "../missions/ResultImport";
 import { isAutomationDraftStale } from "./draftFreshness";
 import { sessionOutputRevision } from "../terminal/activity";
+import { AutomationRunBar } from "./AutomationRunBar";
 import "./automation.css";
 
 /** 화면이 떠 있는 동안 목록을 다시 읽는 주기. */
@@ -1493,6 +1494,14 @@ export function AutomationPage({ client, handoffController }: {
           </button>
         </div>
       </header>
+      <AutomationRunBar
+        rules={rules}
+        draftsOnly={draftsOnly}
+        disabled={id => !client || busy || pendingKeys.has(PAUSE_ALL_KEY) || pendingKeys.has(ruleErrorKey(id))}
+        onReview={pauseForReview}
+        onStop={id => void runRuleAction(id, "pause")}
+        headingRef={headingRef}
+      />
       {unsupported || daemonOutdated ? (
         <p className="automation-notice" role="status">
           {t(unsupported ? "automation.unsupported" : "automation.daemonOutdated")}{" "}

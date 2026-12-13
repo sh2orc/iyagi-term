@@ -5,6 +5,25 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.32 — Unreleased
+
+- A newly opened terminal waits for CPU activity before reporting a build as running. An idle
+  build waiting for a lock no longer delays automatic agent startup. A brief gap in CPU readings
+  keeps a confirmed build visible.
+- AI Auto Input pauses if you type, cancel, switch foreground programs or restart the terminal
+  while the AI is writing. The daemon checks again before sending Enter. Fixed text and step
+  rules can still type while you work.
+- Choose **Draft only** to review and edit an AI response. Inserting the reviewed line leaves
+  Enter to you. Commands flagged as risky require a second confirmation.
+- **Stop** and **Pause all** remain available while **Send now** is pending. If a reply is lost,
+  check the result without sending the same input again.
+- Rules wait for you to submit or clear their previous unsent text before typing again.
+  Recent activity lets you copy masked results and retry only the terminal that failed.
+- On macOS 26 the terminal releases unused glyph textures to reduce GPU memory use.
+
+After updating, restart the daemon in **Settings › General** to enable the new checks.
+Restarting closes open terminals. Save your work first.
+
 ## 0.1.31 — 2026-12-12
 
 Auto Input rules type into the terminal and press Enter again. 0.1.30 only showed a draft for you

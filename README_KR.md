@@ -26,6 +26,8 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
+**[0.1.32 릴리스 노트](RELEASE_KR.md#0132--출시-준비-중)** · macOS 설치 파일은 준비 중입니다. 아래 다운로드 링크와 체크섬은 이미 배포된 버전 기준입니다.
+
 **최신: [0.1.31](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.31)** (2026-12-12) —
 자동 입력 규칙이 초안이나 승인 단계 없이 다시 터미널에 직접 입력하고 Enter까지 보냅니다. 사람 없이 돌면
 안 되는 규칙은 업데이트하기 전에 멈춰 두세요. macOS 전용이며 Windows는 [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)에 머뭅니다.

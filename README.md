@@ -27,6 +27,8 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
+**[0.1.32 release notes](RELEASE.md#0132--unreleased)** · The macOS installer is in preparation. The downloads and checksums below cover published versions.
+
 **Latest: [0.1.31](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.31)** (2026-12-12) —
 Auto Input rules type into the terminal and press Enter by themselves again, without a draft or an
 approval step; pause rules that should not run unattended before you update. macOS only; Windows stays on

@@ -12,10 +12,11 @@ import { t } from "../../i18n";
 import { normalizeHostId } from "../bridge/hostKeys";
 
 /** 이어서 열기 인자가 계약으로 확정된 에이전트만 재개할 수 있다. */
-export type ResumableAgent = "claude" | "codex" | "opencode" | "kimi";
+const RESUMABLE_AGENTS = ["claude", "codex", "opencode", "kimi", "mcode"] as const;
+export type ResumableAgent = typeof RESUMABLE_AGENTS[number];
 
 export function isResumableAgent(agent: string): agent is ResumableAgent {
-  return agent === "claude" || agent === "codex" || agent === "opencode" || agent === "kimi";
+  return RESUMABLE_AGENTS.some(kind => kind === agent);
 }
 
 /** pane이 기억하는 "이 자리에서 이어서 열 수 있는 세션" 정보. */
@@ -82,7 +83,8 @@ export function decodeResumeInfo(value: unknown): AgentResumeInfo | null {
 
 /** 표시용 축약 id — 전체 id는 툴팁에 그대로 남긴다. */
 export function shortSessionId(id: string): string {
-  return id.slice(0, 8);
+  // Kimi Code의 공통 접두사만으로는 서로 다른 대화를 구분할 수 없다.
+  return id.replace(/^session_(?=.)/, "").slice(0, 8);
 }
 
 /** 행/배지 표시 이름: 에이전트가 붙인 제목 → 없으면 짧은 id. */
@@ -112,11 +114,9 @@ export function panesAwaitingResume<P extends { phase: string; resume?: AgentRes
 
 /** CLI가 문서화한 재개 명령 — 복사해 셸에 넣어도 안전한 ID만 표시한다. */
 export function resumeCommand(agent: string, sessionId: string): string | null {
-  if (!isSafeSessionId(sessionId)) return null;
-  if (agent === "claude") return `claude --resume ${sessionId}`;
-  if (agent === "codex") return `codex resume ${sessionId}`;
-  if (agent === "opencode" || agent === "kimi") return `${agent} --session ${sessionId}`;
-  return null;
+  if (!isResumableAgent(agent)) return null;
+  const argv = resumeArgv(agent, sessionId, false);
+  return argv && [agent, ...argv].join(" ");
 }
 
 /**
@@ -145,11 +145,10 @@ export function resumeArgv(
   autonomy: boolean,
 ): string[] | null {
   if (!isSafeSessionId(sessionId)) return null;
-  // OpenCode의 기존 권한 설정을 그대로 사용한다.
-  if (agent === "opencode" || agent === "kimi") return ["--session", sessionId];
-  return agent === "codex"
-    ? ["resume", sessionId, ...autonomyArgv("codex", [], autonomy)]
-    : autonomyArgv("claude", ["--resume", sessionId], autonomy);
+  if (agent === "codex") return ["resume", sessionId, ...autonomyArgv("codex", [], autonomy)];
+  if (agent === "claude") return autonomyArgv("claude", ["--resume", sessionId], autonomy);
+  // OpenCode, Kimi Code, MiniMax Code는 CLI의 기존 권한 설정을 유지한다.
+  return ["--session", sessionId];
 }
 
 const MINUTE_MS = 60_000;

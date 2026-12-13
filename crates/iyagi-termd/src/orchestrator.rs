@@ -733,10 +733,7 @@ fn reserve_resources_shell_placement(
             let gpu_inventory = provider
                 .as_ref()
                 .map(|provider| || bound_gpu_inventory(provider.as_ref(), &mut bindings));
-            let admission = AdmissionRequest {
-                reservation_bytes: policy.reservation_bytes.get(),
-                cpu_slots: policy.cpu_slots,
-            };
+            let admission = AdmissionRequest::from(policy);
             let result = reserve_combined_from_snapshot(
                 state,
                 &host,
@@ -937,10 +934,7 @@ fn reserve_shell_placement_inner(
                     "PLACEMENT_DISK_HEADROOM",
                 ));
             }
-            let admission = AdmissionRequest {
-                reservation_bytes: policy.reservation_bytes.get(),
-                cpu_slots: policy.cpu_slots,
-            };
+            let admission = AdmissionRequest::from(policy);
             if gpu {
                 use term_core::reservation::GpuReservationError;
                 let provider = state
@@ -1324,11 +1318,8 @@ fn launch_managed(
         Ok(RequestResolution::New) => {}
         Err(error) => return Err(storage_error(error)),
     }
-    let admission = AdmissionRequest {
-        reservation_bytes: policy.reservation_bytes.get(),
-        cpu_slots: policy.cpu_slots,
-    };
-    let admitted = admit_direct_managed(state, &workload_id, admission);
+    let admission = AdmissionRequest::from(&policy);
+    let admitted = admit_direct_at_priority(state, &workload_id, admission, request.priority);
     match admitted {
         Ok(_) => {}
         Err(CoreError::AdmissionDenied {
@@ -1455,10 +1446,20 @@ fn launch_managed(
     })
 }
 
+#[cfg(test)]
 fn admit_direct_managed(
     state: &DaemonState,
     workload_id: &WorkloadId,
     admission: AdmissionRequest,
+) -> Result<term_core::ReservationGuard, CoreError> {
+    admit_direct_at_priority(state, workload_id, admission, Priority(1))
+}
+
+fn admit_direct_at_priority(
+    state: &DaemonState,
+    workload_id: &WorkloadId,
+    admission: AdmissionRequest,
+    priority: term_contracts::launch::Priority,
 ) -> Result<term_core::ReservationGuard, CoreError> {
     state
         .queue
@@ -1466,9 +1467,12 @@ fn admit_direct_managed(
             // Re-read after both queue and ledger locks have been acquired.
             state
                 .ledger
-                .try_admit_and_reserve_revalidated(workload_id.clone(), admission, || {
-                    Some(state.admission_host())
+                .waiter()
+                .with_options(term_core::reservation::ReservationOptions {
+                    priority,
+                    ..Default::default()
                 })
+                .acquire_terminal(workload_id.clone(), admission, || state.admission_host())
         })
         .unwrap_or_else(|| {
             let reason = state
@@ -2218,6 +2222,10 @@ fn register_workload(
         policy,
         requested_policy: request.policy.clone(),
         priority: request.priority,
+        max_duration: request
+            .max_duration_ms
+            .map(|ms| std::time::Duration::from_millis(ms.into())),
+        shell_deadline: None,
         descriptor,
         queue_reason: None,
         starting_recovery_at: None,
@@ -2346,6 +2354,20 @@ fn set_entry_state(state: &Arc<DaemonState>, workload_id: &WorkloadId, to: Workl
         let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
         // Never overwrite a terminal state from a stale path.
         if guard.state.is_terminal() && !to.is_terminal() {
+            return;
+        }
+        if to == WorkloadState::Running && guard.state != to {
+            let max_duration = guard.max_duration;
+            let priority = guard.priority;
+            guard.state = to;
+            // Ordinary shells deliberately have no admission slot.
+            if guard.mode == LaunchMode::Shell && !guard.reserved {
+                guard.shell_deadline = max_duration.map(|d| std::time::Instant::now() + d);
+            }
+            drop(guard);
+            state
+                .ledger
+                .start_terminal(workload_id, priority, max_duration);
             return;
         }
         guard.state = to;

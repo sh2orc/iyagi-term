@@ -8,7 +8,40 @@
 //! [`ReservationLedger::release`] explicitly (exit, cancel, interrupt).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+mod canary;
+pub use canary::{Canary, CanaryCounts, CanaryPolicy, CanaryReport, CanarySnapshot};
+mod heap;
+mod lease;
+mod meter;
+mod policy;
+mod profile;
+mod quality;
+pub use quality::{OutcomeLabels, QualityScore};
+mod signals;
+pub use heap::{HeapCounters, HeapUsage, COLD_CALL_BYTES};
+pub use lease::{ResourceLease, ResourceWaiter};
+use meter::Meter;
+pub use meter::{PredictionStats, ReservationOptions, ResourceClass, UsageSample, UsageSnapshot};
+pub use policy::{
+    p90, DispatchPolicy, DispatchSlo, Offer, Preference, ProofGate, Quote, SloViolation,
+};
+pub use profile::{
+    ModelHistory, ModelKey, ModelRevision, ReplayMetrics, ReplayReport, MODEL_TTL_MS,
+};
+pub use signals::cohort::{
+    Analysis, Calibration, Cohort, Distribution, Exposure, Metrics as ReplayOutcomes, Shadow,
+    Thresholds, ANALYSIS_VERSION,
+};
+pub use signals::propensity::{
+    Assignment, Bootstrap, Coverage, Evidence, Interval, Propensity, SessionEstimate, StudySample,
+    QUALITY_POLICY,
+};
+use signals::RouteDecision;
+pub use signals::{
+    CallOutcome, ModelQuality, ProviderReport, ProviderStats, Ranking, RoutingReport,
+};
 
 use term_contracts::ids::WorkloadId;
 use term_contracts::snapshot::QueueReason;
@@ -18,24 +51,36 @@ use crate::error::CoreError;
 
 /// Live reservations for the active (STARTING/RUNNING/STOPPING/DRAINING)
 /// managed set. All methods take `&self`; the state hides behind one mutex.
+#[derive(Clone)]
 pub struct ReservationLedger {
     config: AdmissionConfig,
-    state: Mutex<LedgerState>,
+    policy: Arc<DispatchPolicy>,
+    state: Arc<Mutex<LedgerState>>,
+    model_time: Arc<dyn Fn() -> u64 + Send + Sync + std::panic::RefUnwindSafe>,
 }
 
 #[derive(Default)]
 struct LedgerState {
     slots: HashMap<WorkloadId, ReservedSlot>,
+    resources: lease::Resources,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 struct ReservedSlot {
+    meter: Meter,
     reservation_bytes: u64,
     cpu_slots: u32,
     gpu_device: Option<String>,
     disk: Option<DiskReservation>,
-    /// Last observed resident estimate `M_i`; `None` until first sample.
-    resident_bytes: Option<u64>,
+}
+
+impl ReservedSlot {
+    fn active(&self) -> ActiveWorkload {
+        self.meter.active(AdmissionRequest {
+            reservation_bytes: self.reservation_bytes,
+            cpu_slots: self.cpu_slots,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,9 +179,25 @@ fn disk_available(state: &LedgerState, disk: &DiskObservation) -> u64 {
 
 impl ReservationLedger {
     pub fn new(config: AdmissionConfig) -> Self {
+        Self::with_model_time(config, || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        })
+    }
+
+    /// Unix milliseconds for persisted observations only. Execution deadlines
+    /// keep using the monotonic meter, independent of wall-clock adjustments.
+    pub fn with_model_time(
+        config: AdmissionConfig,
+        now: impl Fn() -> u64 + Send + Sync + std::panic::RefUnwindSafe + 'static,
+    ) -> Self {
         Self {
             config,
-            state: Mutex::new(LedgerState::default()),
+            policy: Arc::default(),
+            model_time: Arc::new(now),
+            state: Arc::default(),
         }
     }
 
@@ -216,6 +277,16 @@ impl ReservationLedger {
     where
         F: FnOnce() -> Option<AdmissionHost>,
     {
+        self.acquire_terminal(workload_id, request, revalidate, None)
+    }
+
+    fn acquire_terminal(
+        &self,
+        workload_id: WorkloadId,
+        request: AdmissionRequest,
+        revalidate: impl FnOnce() -> Option<AdmissionHost>,
+        ticket: Option<(u64, ReservationOptions)>,
+    ) -> Result<ReservationGuard, CoreError> {
         let mut state = self.lock();
         if state.slots.contains_key(&workload_id) {
             return Err(CoreError::DuplicateReservation { workload_id });
@@ -223,37 +294,27 @@ impl ReservationLedger {
         let host = revalidate().ok_or(CoreError::AdmissionDenied {
             reason: QueueReason::WaitTelemetry,
         })?;
-        let active: Vec<ActiveWorkload> = state
-            .slots
-            .values()
-            .map(|slot| ActiveWorkload {
-                reservation_bytes: slot.reservation_bytes,
-                resident_bytes: slot.resident_bytes,
-                cpu_slots: slot.cpu_slots,
-            })
-            .collect();
-        let input = host.into_input(active, request);
-        match self.config.decide(&input) {
-            QueueReason::Admit => {
-                let guard = ReservationGuard {
-                    reservation_bytes: input.request.reservation_bytes,
-                    cpu_slots: input.request.cpu_slots,
-                    workload_id: workload_id.clone(),
-                };
-                state.slots.insert(
-                    workload_id,
-                    ReservedSlot {
-                        reservation_bytes: guard.reservation_bytes,
-                        cpu_slots: guard.cpu_slots,
-                        gpu_device: None,
-                        disk: None,
-                        resident_bytes: None,
-                    },
-                );
-                Ok(guard)
-            }
-            reason => Err(CoreError::AdmissionDenied { reason }),
+        let input = host.into_input(state.active(None), request);
+        let reason = self.verdict(&state, &input, ticket);
+        state.update_wait(ticket, request, reason);
+        if reason != QueueReason::Admit {
+            return Err(CoreError::AdmissionDenied { reason });
         }
+        state.slots.insert(
+            workload_id.clone(),
+            ReservedSlot {
+                meter: Meter::terminal(ticket.map(|(_, opts)| opts).unwrap_or_default()),
+                reservation_bytes: request.reservation_bytes,
+                cpu_slots: request.cpu_slots,
+                gpu_device: None,
+                disk: None,
+            },
+        );
+        Ok(ReservationGuard {
+            workload_id,
+            reservation_bytes: request.reservation_bytes,
+            cpu_slots: request.cpu_slots,
+        })
     }
 
     /// Reserve one GPU together with CPU and memory under the same ledger
@@ -296,17 +357,9 @@ impl ReservationLedger {
                 CoreError::DuplicateReservation { workload_id },
             ));
         }
-        let active = state
-            .slots
-            .values()
-            .map(|slot| ActiveWorkload {
-                reservation_bytes: slot.reservation_bytes,
-                resident_bytes: slot.resident_bytes,
-                cpu_slots: slot.cpu_slots,
-            })
-            .collect();
+        let active = state.active(None);
         let input = host.into_input(active, request);
-        let reason = self.config.decide(&input);
+        let reason = self.verdict(&state, &input, None);
         if reason != QueueReason::Admit {
             return Err(GpuReservationError::Admission(CoreError::AdmissionDenied {
                 reason,
@@ -322,7 +375,7 @@ impl ReservationLedger {
                 reason: QueueReason::WaitTelemetry,
             }))?;
         let fresh_input = fresh.into_input(input.active.clone(), request);
-        let reason = self.config.decide(&fresh_input);
+        let reason = self.verdict(&state, &fresh_input, None);
         if reason != QueueReason::Admit {
             return Err(GpuReservationError::Admission(CoreError::AdmissionDenied {
                 reason,
@@ -336,11 +389,11 @@ impl ReservationLedger {
         state.slots.insert(
             workload_id,
             ReservedSlot {
+                meter: Meter::terminal(Default::default()),
                 reservation_bytes: reservation.reservation_bytes,
                 cpu_slots: reservation.cpu_slots,
                 gpu_device: Some(device_id.clone()),
                 disk: None,
-                resident_bytes: None,
             },
         );
         Ok(GpuReservationGuard {
@@ -400,17 +453,9 @@ impl ReservationLedger {
                 CoreError::DuplicateReservation { workload_id },
             ));
         }
-        let active = state
-            .slots
-            .values()
-            .map(|slot| ActiveWorkload {
-                reservation_bytes: slot.reservation_bytes,
-                resident_bytes: slot.resident_bytes,
-                cpu_slots: slot.cpu_slots,
-            })
-            .collect();
+        let active = state.active(None);
         let input = host.into_input(active, request);
-        let reason = self.config.decide(&input);
+        let reason = self.verdict(&state, &input, None);
         if reason != QueueReason::Admit {
             return Err(DiskPlacementError::Admission(CoreError::AdmissionDenied {
                 reason,
@@ -433,7 +478,7 @@ impl ReservationLedger {
                 reason: QueueReason::WaitTelemetry,
             }))?;
         let fresh_input = fresh.into_input(input.active.clone(), request);
-        let reason = self.config.decide(&fresh_input);
+        let reason = self.verdict(&state, &fresh_input, None);
         if reason != QueueReason::Admit {
             return Err(DiskPlacementError::Admission(CoreError::AdmissionDenied {
                 reason,
@@ -459,11 +504,11 @@ impl ReservationLedger {
         state.slots.insert(
             workload_id,
             ReservedSlot {
+                meter: Meter::terminal(Default::default()),
                 reservation_bytes: reservation.reservation_bytes,
                 cpu_slots: reservation.cpu_slots,
                 gpu_device: gpu_device.clone(),
                 disk: Some(disk.clone()),
-                resident_bytes: None,
             },
         );
         Ok(DiskPlacementGuard {
@@ -489,11 +534,11 @@ impl ReservationLedger {
         state.slots.insert(
             workload_id.clone(),
             ReservedSlot {
+                meter: Meter::terminal(Default::default()),
                 reservation_bytes,
                 cpu_slots,
                 gpu_device: None,
                 disk: None,
-                resident_bytes: None,
             },
         );
         Ok(ReservationGuard {
@@ -506,7 +551,17 @@ impl ReservationLedger {
     /// Explicit release. Returns `true` exactly once per reservation:
     /// a double release returns `false` and reserves nothing.
     pub fn release(&self, workload_id: &WorkloadId) -> bool {
-        self.lock().slots.remove(workload_id).is_some()
+        let mut state = self.lock();
+        let Some(slot) = state.slots.remove(workload_id) else {
+            return false;
+        };
+        state.resources.history.finish(
+            slot.meter,
+            slot.reservation_bytes,
+            0,
+            DispatchSlo::default(),
+        );
+        true
     }
 
     /// Update the last observed resident estimate `M_i` for a live
@@ -514,14 +569,7 @@ impl ReservationLedger {
     /// whole reservation stays pending in `P`). Returns `false` for an
     /// unknown workload id.
     pub fn update_resident(&self, workload_id: &WorkloadId, resident_bytes: Option<u64>) -> bool {
-        let mut state = self.lock();
-        match state.slots.get_mut(workload_id) {
-            Some(slot) => {
-                slot.resident_bytes = resident_bytes;
-                true
-            }
-            None => false,
-        }
+        self.record_terminal(workload_id, resident_bytes, None)
     }
 
     pub fn is_active(&self, workload_id: &WorkloadId) -> bool {
@@ -538,20 +586,13 @@ impl ReservationLedger {
 
     /// Number of live reservations (STARTING included).
     pub fn active_count(&self) -> usize {
-        self.lock().slots.len()
+        let state = self.lock();
+        state.slots.len() + state.resources.live.len()
     }
 
-    /// Active set exactly as admission math sees it (order unspecified).
+    /// All owners, including unspawned mission runs and in-flight model calls.
     pub fn active_workloads(&self) -> Vec<ActiveWorkload> {
-        self.lock()
-            .slots
-            .values()
-            .map(|slot| ActiveWorkload {
-                reservation_bytes: slot.reservation_bytes,
-                resident_bytes: slot.resident_bytes,
-                cpu_slots: slot.cpu_slots,
-            })
-            .collect()
+        self.lock().active(None)
     }
 
     /// Live reservations with ids, for snapshots/UI.
@@ -559,16 +600,7 @@ impl ReservationLedger {
         self.lock()
             .slots
             .iter()
-            .map(|(id, slot)| {
-                (
-                    id.clone(),
-                    ActiveWorkload {
-                        reservation_bytes: slot.reservation_bytes,
-                        resident_bytes: slot.resident_bytes,
-                        cpu_slots: slot.cpu_slots,
-                    },
-                )
-            })
+            .map(|(id, slot)| (id.clone(), slot.active()))
             .collect()
     }
 }
@@ -610,6 +642,517 @@ mod tests {
         WorkloadId::parse(&format!("00000000-0000-4000-8000-{n:012x}")).expect("valid v4 id")
     }
 
+    #[test]
+    fn priority_then_fifo_and_cancellation_even_if_tickets_were_created_in_reverse() {
+        use term_contracts::launch::Priority;
+        let ledger = ReservationLedger::new(AdmissionConfig {
+            managed_concurrency: 1,
+            ..config(8)
+        });
+        let host = || healthy_host(16 * GIB, 10 * GIB);
+        let ticket = |priority| {
+            ledger.waiter().with_options(ReservationOptions {
+                priority: Priority(priority),
+                ..Default::default()
+            })
+        };
+        let mut last = ticket(0);
+        let mut first = ticket(0);
+        let mut normal = ticket(1);
+        let mut low = ticket(2);
+        let running = ticket(1).acquire(request(), host).unwrap();
+        for w in [&mut low, &mut normal, &mut first, &mut last] {
+            assert_eq!(
+                w.acquire(request(), host).err(),
+                Some(QueueReason::WaitConcurrency)
+            );
+        }
+        drop(running);
+        assert!(normal.acquire(request(), host).is_err());
+        assert!(last.acquire(request(), host).is_err());
+        let winner = first.acquire(request(), host).unwrap();
+        assert_eq!(winner.usage().options.priority, Priority(0));
+        drop(winner);
+        assert!(low.acquire(request(), host).is_err());
+        drop(last);
+        assert!(normal.acquire(request(), host).is_ok());
+        assert!(low.acquire(request(), host).is_ok());
+    }
+
+    #[test]
+    fn measured_residency_reopens_headroom_and_lost_sample_revokes_credit() {
+        let ledger = ReservationLedger::new(config(8));
+        let host = || healthy_host(16 * GIB, 5 * GIB);
+        let owner = ledger.waiter().acquire(request(), host).unwrap();
+        let mut other = ledger.waiter();
+        assert_eq!(
+            other.acquire(request(), host).err(),
+            Some(QueueReason::WaitMemoryHeadroom)
+        );
+        owner.record(Some(UsageSample {
+            cpu_ms: 2,
+            resident_bytes: 2 * GIB,
+        }));
+        assert!(other.acquire(request(), host).is_ok());
+        owner.record(None);
+        assert_eq!(
+            other.acquire(request(), host).err(),
+            Some(QueueReason::WaitMemoryHeadroom)
+        );
+        drop(owner);
+        assert!(other.acquire(request(), host).is_ok());
+        assert_eq!(ledger.active_count(), 0);
+    }
+
+    #[test]
+    fn observations_train_only_their_class_and_errors_always_release() {
+        let ledger = ReservationLedger::new(config(8));
+        let host = || healthy_host(16 * GIB, 10 * GIB);
+        let class = ResourceClass::Writer;
+        let baseline = ledger.estimate(class);
+        let options = ReservationOptions {
+            class,
+            ..Default::default()
+        };
+        let acquire = || {
+            ledger
+                .waiter()
+                .with_options(options)
+                .acquire(ledger.estimate(class), host)
+                .unwrap()
+        };
+        let owner = acquire();
+        owner.record(Some(UsageSample {
+            cpu_ms: 12,
+            resident_bytes: 64 << 20,
+        }));
+        assert_eq!(owner.usage().last.unwrap().cpu_ms, 12);
+        drop(owner);
+        assert_eq!(ledger.estimate(class).reservation_bytes, 80 << 20);
+        assert_eq!(ledger.estimate(ResourceClass::Gateway), baseline);
+        let owner = acquire();
+        owner.record(None);
+        drop(owner);
+        let failed = std::panic::catch_unwind(|| {
+            let _lease = acquire();
+            panic!("sampling worker failed");
+        });
+        assert!(failed.is_err());
+        assert_eq!(ledger.estimate(class).reservation_bytes, 80 << 20);
+        assert_eq!(ledger.active_count(), 0);
+    }
+
+    #[test]
+    fn restored_time_survives_spawn_and_never_renews_or_double_charges() {
+        use std::time::Duration;
+        let ledger = ReservationLedger::new(config(8));
+        let owner = ledger
+            .waiter()
+            .with_options(ReservationOptions {
+                max_duration: Some(Duration::from_secs(10)),
+                ..Default::default()
+            })
+            .acquire(request(), || healthy_host(16 * GIB, 10 * GIB))
+            .unwrap();
+        for _ in 0..2 {
+            owner.restore_elapsed(Duration::from_secs(8));
+        }
+        owner.begin_execution(Some(Duration::from_secs(4)));
+        let usage = owner.usage();
+        assert_eq!(usage.options.max_duration, Some(Duration::from_secs(10)));
+        assert!(usage.wall_time >= Duration::from_secs(8) && !usage.expired);
+        owner.restore_elapsed(Duration::from_secs(10));
+        assert!(owner.usage().expired);
+        drop(owner);
+        assert_eq!(ledger.active_count(), 0);
+    }
+
+    #[test]
+    fn model_history_replays_only_matching_calls_and_keeps_sparse_estimates_conservative() {
+        let ledger = ReservationLedger::new(config(8));
+        let class = ResourceClass::Writer;
+        let key = ModelKey::new([1; 32], 1024);
+        let estimate = |l: &ReservationLedger| l.estimate_model(class, key).reservation_bytes;
+        let finish = |l: &ReservationLedger, bytes| {
+            let lease = l
+                .waiter()
+                .with_options(ReservationOptions {
+                    class,
+                    ..Default::default()
+                })
+                .acquire_model(key, true, || healthy_host(16 * GIB, 10 * GIB))
+                .unwrap();
+            lease.record(Some(UsageSample {
+                cpu_ms: 1,
+                resident_bytes: bytes,
+            }));
+        };
+        assert_eq!(estimate(&ledger), COLD_CALL_BYTES);
+        for _ in 0..2 {
+            finish(&ledger, 6 << 20);
+            assert!((12 << 20..=16 << 20).contains(&estimate(&ledger)));
+        }
+        let restored = ReservationLedger::new(config(8));
+        assert!(restored.restore_model_history(ledger.model_history()));
+        finish(&restored, 6 << 20);
+        assert!(estimate(&restored) < COLD_CALL_BYTES);
+        assert!(!restored.restore_model_history(ledger.model_history()));
+        for other in [ModelKey::new([2; 32], 1024), ModelKey::new([1; 32], 1025)] {
+            assert_eq!(
+                restored.estimate_model(class, other).reservation_bytes,
+                COLD_CALL_BYTES
+            );
+        }
+        assert_eq!(
+            restored
+                .estimate_model(ResourceClass::Summary, key)
+                .reservation_bytes,
+            COLD_CALL_BYTES
+        );
+        finish(&restored, 80 << 20);
+        assert!(estimate(&restored) > 80 << 20);
+        let sparse = ReservationLedger::new(config(8));
+        finish(&sparse, 80 << 20);
+        finish(&sparse, 4 << 20);
+        assert_eq!(estimate(&sparse), 100 << 20);
+    }
+
+    #[test]
+    fn model_history_excludes_invalid_calls_and_failed_gateway_resize() {
+        let ledger = ReservationLedger::new(config(8));
+        let class = ResourceClass::Gateway;
+        let key = ModelKey::new([3; 32], 10);
+        let host = || healthy_host(16 * GIB, 10 * GIB);
+        let mut waiter = ledger.waiter().with_options(ReservationOptions {
+            class,
+            ..Default::default()
+        });
+        let lease = waiter.acquire(ledger.estimate(class), host).unwrap();
+        lease.record(Some(UsageSample {
+            cpu_ms: 1,
+            resident_bytes: 8 << 20,
+        }));
+        assert!(lease.revalidate_model(key, 16 * GIB, host).is_err());
+        assert_eq!(ledger.active_count(), 1);
+        drop(lease);
+        let lease = waiter.acquire_model(key, true, host).unwrap();
+        lease.record(None);
+        drop(lease);
+        let lease = waiter.acquire_model(key, true, host).unwrap();
+        lease.track_heap(Arc::new(HeapCounters::default()), None);
+        lease.record(Some(UsageSample {
+            cpu_ms: 2,
+            resident_bytes: 6 << 20,
+        }));
+        drop(lease);
+        assert_eq!(ledger.model_history().generation(), 2);
+        assert_eq!(ledger.routing_report().providers[0].stats.reservations, 2);
+        assert_eq!(
+            ledger.estimate_model(class, key).reservation_bytes,
+            COLD_CALL_BYTES
+        );
+        assert_eq!(ledger.active_count(), 0);
+    }
+
+    fn measured_call(
+        ledger: &ReservationLedger,
+        rss: Option<u64>,
+    ) -> (ResourceLease, Arc<HeapCounters>) {
+        let class = ResourceClass::Writer;
+        let lease = ledger
+            .waiter()
+            .with_options(ReservationOptions {
+                class,
+                ..Default::default()
+            })
+            .acquire(ledger.estimate(class), || healthy_host(16 * GIB, 10 * GIB))
+            .unwrap();
+        let counters = Arc::new(HeapCounters::default());
+        lease.track_heap(counters.clone(), rss);
+        lease.record(Some(UsageSample {
+            cpu_ms: 1,
+            resident_bytes: 1024,
+        }));
+        (lease, counters)
+    }
+
+    #[test]
+    fn peak_survives_free_and_rss_credit_is_exclusive_and_bounded() {
+        let ledger = ReservationLedger::new(config(8));
+        let (one, heap) = measured_call(&ledger, Some(GIB));
+        heap.allocated(64 << 20);
+        one.observe_rss(Some(GIB + (48 << 20)));
+        let active = ledger.active_workloads()[0];
+        assert_eq!(active.reservation_bytes, 64 << 20);
+        assert_eq!(active.resident_bytes, Some(48 << 20));
+        heap.freed(60 << 20);
+        assert_eq!(ledger.active_workloads()[0].resident_bytes, Some(4 << 20));
+        let (two, other) = measured_call(&ledger, Some(GIB));
+        other.allocated(5 << 20);
+        ledger.sample_call_rss(|| Some(GIB + (16 << 20)));
+        assert!(ledger
+            .active_workloads()
+            .iter()
+            .all(|w| w.resident_bytes.is_none()));
+        let usage = one.usage().heap.unwrap();
+        assert_eq!(usage.current_bytes, Some(4 << 20));
+        assert_eq!(usage.peak_bytes, Some(64 << 20));
+        assert_eq!(usage.peak_process_rss_bytes, Some(GIB + (48 << 20)));
+        assert_eq!(two.usage().heap.unwrap().peak_bytes, Some(5 << 20));
+        drop(one);
+        drop(two);
+        let stats = ledger.prediction_stats(ResourceClass::Writer);
+        assert_eq!(stats.samples, 2);
+        assert_eq!(stats.last_reserved_bytes, COLD_CALL_BYTES);
+        assert_eq!(stats.underestimates, 1);
+        assert_eq!(stats.mean_absolute_error_bytes, (32 + 27) << 19);
+        assert_eq!(ledger.active_count(), 0);
+    }
+
+    #[test]
+    fn steady_heap_prediction_beats_buffer_only_and_fixed_margin() {
+        let ledger = ReservationLedger::new(config(8));
+        let class = ResourceClass::Writer;
+        let actual = 48_u64 << 20;
+        for _ in 0..12 {
+            let (lease, heap) = measured_call(&ledger, Some(GIB));
+            heap.allocated(actual as usize);
+            heap.freed(actual as usize);
+            drop(lease);
+        }
+        let stats = ledger.prediction_stats(class);
+        assert_eq!(stats.samples, 12);
+        assert_eq!(stats.underestimates, 1);
+        assert_eq!(stats.last_observed_bytes, actual);
+        assert!(stats.mean_absolute_error_bytes < actual / 4);
+        assert!(stats.mean_absolute_error_bytes < actual.abs_diff(4 << 20));
+        assert!(stats.last_reserved_bytes >= actual);
+        assert!(stats.last_reserved_bytes <= actual + actual / 8);
+        assert_eq!(
+            ledger.estimate(ResourceClass::Gateway).reservation_bytes,
+            COLD_CALL_BYTES
+        );
+    }
+
+    #[test]
+    fn missing_rss_or_invalid_allocator_keeps_the_conservative_floor_and_releases() {
+        let ledger = ReservationLedger::new(config(8));
+        let class = ResourceClass::Writer;
+        let (lease, heap) = measured_call(&ledger, Some(GIB));
+        heap.allocated(8 << 20);
+        drop(lease);
+        assert_eq!(ledger.estimate(class).reservation_bytes, 10 << 20);
+        for missing_rss in [true, false] {
+            let (lease, heap) = measured_call(&ledger, Some(GIB));
+            if missing_rss {
+                lease.observe_rss(None);
+            } else {
+                heap.invalidate();
+            }
+            let usage = lease.usage().heap.unwrap();
+            assert!(usage.fallback);
+            assert_eq!(usage.resident_credit, None);
+            assert!(ledger.active_workloads()[0].reservation_bytes >= COLD_CALL_BYTES);
+            drop(lease);
+            assert_eq!(ledger.estimate(class).reservation_bytes, COLD_CALL_BYTES);
+            assert_eq!(ledger.prediction_stats(class).samples, 1);
+            assert_eq!(ledger.active_count(), 0);
+        }
+    }
+
+    #[test]
+    fn concurrent_calls_record_and_release_independent_usage() {
+        let ledger = ReservationLedger::new(config(8));
+        let class = ResourceClass::Writer;
+        let acquire = || {
+            ledger
+                .waiter()
+                .with_options(ReservationOptions {
+                    class,
+                    ..Default::default()
+                })
+                .acquire(ledger.estimate(class), || healthy_host(16 * GIB, 10 * GIB))
+                .unwrap()
+        };
+        let first = acquire();
+        let second = acquire();
+        first.record(Some(UsageSample {
+            cpu_ms: 10,
+            resident_bytes: 64 << 20,
+        }));
+        second.record(Some(UsageSample {
+            cpu_ms: 25,
+            resident_bytes: 8 << 20,
+        }));
+        assert_eq!(ledger.active_count(), 2);
+        assert_eq!(
+            ledger
+                .active_workloads()
+                .iter()
+                .map(|w| w.cpu_slots)
+                .sum::<u32>(),
+            2
+        );
+        assert_eq!(first.usage().last.unwrap().cpu_ms, 10);
+        assert_eq!(second.usage().peak_bytes, 8 << 20);
+        first.record(None);
+        drop(first);
+        assert_eq!(ledger.active_count(), 1);
+        assert_eq!(second.usage().last.unwrap().cpu_ms, 25);
+        drop(second);
+        assert_eq!(ledger.estimate(class).reservation_bytes, 10 << 20);
+        assert_eq!(ledger.active_count(), 0);
+    }
+
+    #[test]
+    fn invalid_deadline_cannot_take_capacity_or_block_the_queue() {
+        let ledger = ReservationLedger::new(config(8));
+        let host = || healthy_host(16 * GIB, 10 * GIB);
+        let options = ReservationOptions {
+            max_duration: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        };
+        let mut waiter = ledger.waiter().with_options(options);
+        assert_eq!(
+            waiter.acquire(request(), host).err(),
+            Some(QueueReason::ResourceUnschedulable)
+        );
+        assert!(ledger.waiter().acquire(request(), host).is_ok());
+    }
+    #[test]
+    fn competing_exec_and_terminal_cannot_both_take_the_last_slot() {
+        use std::sync::Barrier;
+        let ledger = ReservationLedger::new(AdmissionConfig {
+            managed_concurrency: 1,
+            ..config(8)
+        });
+        let host = healthy_host(16 * GIB, 10 * GIB);
+        let start = Barrier::new(2);
+        let (terminal, model) = thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                let mut ticket = ledger.waiter();
+                start.wait();
+                ticket.acquire(request(), || host)
+            });
+            start.wait();
+            let terminal = ledger.try_admit_and_reserve(&host, id(1), request());
+            (terminal, other.join().unwrap())
+        });
+        assert_ne!(terminal.is_ok(), model.is_ok());
+        assert_eq!(ledger.active_count(), 1);
+        drop(model);
+        if terminal.is_ok() {
+            assert!(ledger.release(&id(1)));
+        }
+        assert_eq!(ledger.active_count(), 0);
+    }
+
+    #[test]
+    fn eligible_waiters_keep_fifo_against_direct_arrivals_and_cancel_on_drop() {
+        let ledger = ReservationLedger::new(AdmissionConfig {
+            managed_concurrency: 1,
+            ..config(8)
+        });
+        let host = healthy_host(16 * GIB, 10 * GIB);
+        let mut first = ledger.waiter();
+        let mut next = ledger.waiter();
+        let mut last = ledger.waiter();
+        let running = ledger.waiter().acquire(request(), || host).unwrap();
+        assert!(first.acquire(request(), || host).is_err());
+        assert!(next.acquire_terminal(id(1), request(), || host).is_err());
+        assert!(last.acquire(request(), || host).is_err());
+        drop(running);
+        assert!(ledger
+            .try_admit_and_reserve(&host, id(2), request())
+            .is_err());
+        assert!(next.acquire_terminal(id(1), request(), || host).is_err());
+        drop(first);
+        assert!(last.acquire(request(), || host).is_err());
+        next.acquire_terminal(id(1), request(), || host).unwrap();
+        assert!(ledger.release(&id(1)));
+        assert!(last.acquire(request(), || host).is_ok());
+        assert_eq!(ledger.active_count(), 0);
+    }
+
+    #[test]
+    fn memory_and_cpu_are_shared_with_gpu_and_disk_placement() {
+        let ledger = ReservationLedger::new(config(4));
+        let host = healthy_host(16 * GIB, 10 * GIB);
+        let running = ledger
+            .waiter()
+            .acquire(
+                AdmissionRequest {
+                    reservation_bytes: 7 * GIB,
+                    cpu_slots: 1,
+                },
+                || host,
+            )
+            .unwrap();
+        let reason = ledger
+            .try_admit_and_reserve_gpu(&host, id(1), request(), || Some(vec!["gpu".into()]))
+            .unwrap_err();
+        assert_eq!(
+            reason,
+            GpuReservationError::Admission(CoreError::AdmissionDenied {
+                reason: QueueReason::WaitReservationBudget
+            })
+        );
+        let cpu = AdmissionRequest {
+            reservation_bytes: 1,
+            cpu_slots: 2,
+        };
+        let reason = ledger
+            .try_admit_and_reserve_disk(
+                &host,
+                id(2),
+                cpu,
+                1,
+                || None,
+                None::<fn() -> Option<Vec<String>>>,
+            )
+            .unwrap_err();
+        assert_eq!(
+            reason,
+            DiskPlacementError::Admission(CoreError::AdmissionDenied {
+                reason: QueueReason::WaitCpuSlots
+            })
+        );
+        assert_eq!(ledger.active_count(), 1);
+        drop(running);
+        assert!(ledger
+            .try_admit_and_reserve_gpu(&host, id(1), request(), || Some(vec!["gpu".into()]))
+            .is_ok());
+    }
+
+    #[test]
+    fn a_large_waiter_does_not_block_a_fit_or_lose_its_place() {
+        let ledger = ReservationLedger::new(config(8));
+        let low = healthy_host(16 * GIB, 3 * GIB);
+        let mut head = ledger.waiter();
+        assert_eq!(
+            head.acquire(request(), || low).err(),
+            Some(QueueReason::WaitMemoryHeadroom)
+        );
+        let small = AdmissionRequest {
+            reservation_bytes: 1,
+            cpu_slots: 1,
+        };
+        let mut other = ledger.waiter();
+        assert!(other.acquire(small, || low).is_ok());
+        let good = healthy_host(16 * GIB, 10 * GIB);
+        assert_eq!(
+            other.acquire(small, || good).err(),
+            Some(QueueReason::WaitConcurrency)
+        );
+        let mut lease = head.acquire(request(), || good).unwrap();
+        assert_eq!(
+            lease.revalidate(request(), || low),
+            Err(QueueReason::WaitMemoryHeadroom)
+        );
+        assert_eq!(ledger.active_count(), 1);
+        drop(lease);
+        assert!(other.acquire(small, || low).is_ok());
+    }
     #[test]
     fn admit_reserves_counts_and_reports_guard_info() {
         let ledger = ReservationLedger::new(config(8));

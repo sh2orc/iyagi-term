@@ -2,7 +2,7 @@
  * 단축키 계약 (04-ui.md §3, design §10).
  *
  * - macOS Cmd+D / Cmd+Shift+D; Windows/Linux Ctrl+Shift+D / Ctrl+Shift+E.
- * - pane 닫기 Cmd+W / Ctrl+Shift+W, palette Ctrl/Cmd+Shift+P,
+ * - pane 닫기 Cmd+W / Ctrl+Shift+W, palette Ctrl/Cmd+K (or Ctrl/Cmd+Shift+P),
  *   copy Cmd+C(mac, selection 없으면 no-op) / Ctrl+Shift+C,
  *   paste Cmd+V / Ctrl+Shift+V.
  * - 동기 입력 토글 Cmd+Shift+B / Ctrl+Shift+B(04 §3). Alt 조합은 터미널의
@@ -48,7 +48,7 @@ export type ShortcutAction =
   | "zoom-reset" // 기본 글꼴로 되돌리기(Ctrl/Cmd+0)
   | "new-tab" // 새 탭(Cmd+T / Ctrl+Shift+T)
   | "maximize-pane" // 초점 창 최대화 ↔ 모든 창 보기(Cmd+Shift+Enter / Ctrl+Shift+Enter)
-  | "clear-terminal" // 초점 창 화면·스크롤백 지우기(Cmd+K / Ctrl+Shift+K)
+  | "clear-terminal" // 초점 창 화면·스크롤백 지우기(Cmd+Shift+K / Ctrl+Shift+K)
   | "select-tab" // 탭 1–8번째·마지막(9)으로 이동(macOS Cmd+1…9 — 재정의 대상 아님)
   | "next-tab" // 다음 탭(Cmd+Shift+] / Ctrl+PageDown)
   | "prev-tab" // 이전 탭(Cmd+Shift+[ / Ctrl+PageUp)
@@ -151,8 +151,8 @@ const FOCUS_PANE_DIRECTIONS = {
 /** 바인딩이 터미널 통과키(예약)인가 — 재정의 대상으로 금지(조건 ②). */
 export function isReservedForTerminal(binding: KeyBinding): boolean {
   // 맨 Ctrl 조합(Ctrl+C interrupt, Ctrl+D EOF, Ctrl+F forward-char…)은
-  // 셸 입력이다. 관리 실행 패널에 할당한 Ctrl+B만 예외다.
-  if (binding.ctrl && !binding.meta && !binding.shift && binding.code !== "KeyB") return true;
+  // 셸 입력이다. Ctrl+B와 Ctrl+K는 기본 앱 동작에 할당한다.
+  if (binding.ctrl && !binding.meta && !binding.shift && binding.code !== "KeyB" && binding.code !== "KeyK") return true;
   // 수정키 없는 맨 키도 터미널 입력이다.
   if (!binding.ctrl && !binding.meta) return true;
   return false;
@@ -234,7 +234,7 @@ function candidateCodes(action: ShortcutAction, platform: Platform): string[] {
     case "close-pane":
       return ["KeyW"];
     case "palette":
-      return ["KeyP"];
+      return ["KeyK", "KeyP"];
     case "queue-toggle":
     case "broadcast-toggle":
       return ["KeyB"];
@@ -297,7 +297,7 @@ function defaultBindingFor(
     case "close-pane":
       return { code: "KeyW", ctrl: !mac, meta: mac, shift: !mac };
     case "palette":
-      return { code: "KeyP", ctrl: !mac, meta: mac, shift: true };
+      return { code, ctrl: !mac, meta: mac, shift: code === "KeyP" };
     case "queue-toggle":
       return { code: "KeyB", ctrl: !mac, meta: mac, shift: false };
     case "broadcast-toggle":
@@ -333,7 +333,7 @@ function defaultBindingFor(
     case "maximize-pane":
       return { code: "Enter", ctrl: !mac, meta: mac, shift: true };
     case "clear-terminal":
-      return { code: "KeyK", ctrl: !mac, meta: mac, shift: !mac };
+      return { code: "KeyK", ctrl: !mac, meta: mac, shift: true };
     case "select-tab":
       // Windows/Linux에는 없다: Ctrl+숫자·Ctrl+Shift+숫자는 셸 입력(Ctrl+^·NUL)이고 Alt는 Meta다.
       return mac && TAB_DIGIT_CODES.includes(code) ? { code, ctrl: false, meta: true, shift: false } : null;
@@ -539,8 +539,7 @@ function defaultShortcut(event: KeyEventLike, ctx: ShortcutContext): ShortcutAct
         // Cmd+Shift+Enter — 창 최대화(iTerm2와 같다). 맨 Cmd+Enter는 앱이 가져가지 않는다.
         return event.shiftKey ? "maximize-pane" : null;
       case "KeyK":
-        // Cmd+K — 화면 지우기(Terminal.app·iTerm2와 같다). Cmd+Shift+K는 앱이 가져가지 않는다.
-        return event.shiftKey ? null : "clear-terminal";
+        return event.shiftKey ? "clear-terminal" : "palette";
       case "Digit1":
       case "Digit2":
       case "Digit3":
@@ -580,6 +579,7 @@ function defaultShortcut(event: KeyEventLike, ctx: ShortcutContext): ShortcutAct
     }
   }
 
+  if (event.code === "KeyK" && event.ctrlKey && !event.metaKey && !event.shiftKey) return "palette";
   if (event.code === "KeyB" && event.ctrlKey && !event.metaKey && !event.shiftKey) {
     return "queue-toggle";
   }
@@ -623,7 +623,6 @@ function defaultShortcut(event: KeyEventLike, ctx: ShortcutContext): ShortcutAct
     case "Enter":
       return "maximize-pane";
     case "KeyK":
-      // 맨 Ctrl+K는 셸의 줄 끝까지 지우기(readline kill-line)라 Shift와 함께만 가져간다.
       return "clear-terminal";
     case "KeyM":
       return "new-mission";

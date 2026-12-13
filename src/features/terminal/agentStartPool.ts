@@ -158,7 +158,7 @@ export class AgentStartPool {
     // 벽시계가 뒤로 바뀌면(수동 조정·시간 동기화) 저장한 시각이 지금보다 뒤다 — 그대로 두면 시계가 따라잡을
     // 때까지 다음 시작이 "차례 대기"에 묶인다. 지금으로 당겨 간격·상한을 한 번만 다시 잰다.
     this.lastStartAt = Math.min(this.lastStartAt, now);
-    for (const slot of [...this.slots]) {
+    for (const slot of Array.from(this.slots)) {
       slot.startedAt = Math.min(slot.startedAt, now);
       if (now - slot.startedAt >= START_SETTLE_CAP_MS || (slot.launched && this.safeSettled(slot.job))) {
         this.slots.delete(slot);

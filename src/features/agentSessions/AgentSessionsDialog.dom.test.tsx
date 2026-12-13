@@ -2,12 +2,15 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ControllerContext } from "../../app/controllerContext";
+import { useModalFocusReturn } from "../../app/focusTerminal";
+import { ModalHost } from "../../app/Modals";
 import type { AgentSessionRecord } from "../../generated/AgentSessionRecord";
 import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { MockDaemonClient } from "../daemon/mockClient";
 import type { SessionController } from "../terminal/sessionController";
 import { makeLeaf } from "../terminal/splitTree";
+import { setManagedRunDeps } from "../workloads/managedRunDeps";
 import { AgentSessionsDialog } from "./AgentSessionsDialog";
 
 const home = "/home/dev";
@@ -48,6 +51,8 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   client.dispose();
+  setManagedRunDeps(null);
+  useWorkbenchStore.getState().closeModal();
   useWorkbenchStore.setState(previous);
   vi.unstubAllGlobals();
 });
@@ -64,6 +69,83 @@ const toggle = () => host.querySelector<HTMLInputElement>('input[type="checkbox"
 const titles = () => Array.from(host.querySelectorAll(".agent-session-label"), (el) => el.textContent);
 const button = (key: string) => Array.from(host.querySelectorAll("button")).find(el => el.textContent === t(key));
 
+function SessionModals() {
+  const modal = useWorkbenchStore(s => s.modal);
+  useModalFocusReturn(modal);
+  return modal ? <ModalHost platform="darwin" /> : null;
+}
+
+async function openModal(controller: Partial<SessionController> = {}) {
+  setManagedRunDeps({ client, probe: null });
+  const opener = host.parentElement!.appendChild(document.createElement("button"));
+  act(() => root.render(
+    <ControllerContext.Provider value={controller as SessionController}><SessionModals /></ControllerContext.Provider>,
+  ));
+  opener.focus();
+  await act(async () => { useWorkbenchStore.getState().openModal({ kind: "agent-sessions" }); });
+  return opener;
+}
+
+function press(key: string, init: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
+  act(() => { document.activeElement!.dispatchEvent(event); });
+  return event.defaultPrevented;
+}
+
+it.each(["Escape", "button"])("최근 세션에서 초점을 순환하고 %s로 닫으면 호출 단추로 돌아간다", async method => {
+  client.seedAgentSessions([record(1, other)]);
+  const opener = await openModal();
+  try {
+    const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
+    const close = button("agentSessions.close")!;
+    expect(document.activeElement).toBe(close);
+    expect(close.getAttribute("aria-keyshortcuts")).toBe("Escape");
+    expect(document.getElementById(dialog.getAttribute("aria-describedby")!)?.textContent).toBe(t("agentSessions.hint"));
+    expect(toggle().closest("label")!.htmlFor).toBe(toggle().id);
+    expect(document.getElementById(toggle().getAttribute("aria-controls")!)).toBe(host.querySelector("ul"));
+    expect(press("Tab")).toBe(true);
+    expect(document.activeElement).toBe(toggle());
+    expect(press("Tab", { shiftKey: true })).toBe(true);
+    expect(document.activeElement).toBe(close);
+    await act(async () => toggle().click());
+    expect(toggle().hasAttribute("aria-controls")).toBe(false);
+    toggle().focus();
+    press("Tab");
+    expect(document.activeElement).toBe(button("agentSessions.refresh"));
+    opener.focus();
+    expect(document.activeElement).toBe(button("agentSessions.refresh"));
+    for (const options of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+      press("Escape", options);
+      expect(dialog.isConnected).toBe(true);
+    }
+    if (method === "Escape") expect(press("Escape")).toBe(true);
+    else act(() => close.click());
+    expect(dialog.isConnected).toBe(false);
+    expect(document.activeElement).toBe(opener);
+  } finally {
+    opener.remove();
+  }
+});
+
+it("이전 창의 늦은 재개 응답은 새로 연 창과 초점을 그대로 둔다", async () => {
+  client.seedAgentSessions([record(1, folder)]);
+  let finish!: () => void;
+  const opener = await openModal({ resumeAgentSession: () => new Promise<void>(resolve => { finish = resolve; }) });
+  try {
+    await act(async () => button("agentSessions.resume")!.click());
+    press("Escape");
+    expect(document.activeElement).toBe(opener);
+    await act(async () => { useWorkbenchStore.getState().openModal({ kind: "agent-sessions" }); });
+    const filter = toggle();
+    filter.focus();
+    await act(async () => finish());
+    expect(filter.isConnected).toBe(true);
+    expect(document.activeElement).toBe(filter);
+  } finally {
+    opener.remove();
+  }
+});
+
 it("첫 조회 실패 뒤 같은 창에서 목록을 새로 고치고, 응답 대기 중에는 재요청하지 않는다", async () => {
   useWorkbenchStore.setState({ focusedLeafId: null });
   let finish!: (records: AgentSessionRecord[]) => void;
@@ -73,6 +155,7 @@ it("첫 조회 실패 뒤 같은 창에서 목록을 새로 고치고, 응답 �
   expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("agentSessions.error"));
   const refresh = button("agentSessions.refresh");
   expect(refresh).toBeDefined();
+  expect(document.getElementById(refresh!.getAttribute("aria-describedby")!)).toBe(host.querySelector('[role="alert"]'));
   refresh!.focus();
   await act(async () => refresh!.click());
   expect(host.querySelector('[role="status"]')?.textContent).toBe(t("agentSessions.loading"));
@@ -81,6 +164,7 @@ it("첫 조회 실패 뒤 같은 창에서 목록을 새로 고치고, 응답 �
   await act(async () => finish([record(1, folder)]));
   expect(titles()).toEqual(["Session 1"]);
   expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(refresh!.hasAttribute("aria-describedby")).toBe(false);
   expect(document.activeElement).toBe(refresh);
 });
 

@@ -10,9 +10,8 @@
 //! `orch_execs`-shaped [`ExecRecord`] transition is handed to the injected
 //! fallible [`persistence::ExecPersistence`] store. Production launches wait
 //! behind a helper gate until prepared ownership and native identity commit.
-//! Admission runs on a private [`ExecLedger`] with `term-core` admission
-//! semantics: the same process is counted exactly once because the R1
-//! workload ledger and this ledger are separate instances (00 §4).
+//! ExecLedger tracks execution identities. The daemon shares physical
+//! reservations with managed terminals, model calls and pending Runs.
 
 pub mod gated;
 #[cfg(target_os = "macos")]
@@ -38,7 +37,11 @@ use term_contracts::mission::types::{
     ArtifactRef, ExecGroupKind, ExecRecord, ExecState, Id, Timestamp,
 };
 use term_contracts::snapshot::QueueReason;
-use term_core::{AdmissionConfig, AdmissionHost, AdmissionRequest};
+use term_core::reservation::{ReservationOptions, UsageSample, UsageSnapshot};
+use term_core::{
+    reservation::{ResourceLease, ResourceWaiter},
+    AdmissionConfig, AdmissionHost, AdmissionRequest, ReservationLedger,
+};
 use tokio::process::Command;
 
 pub use output::{
@@ -144,13 +147,13 @@ struct SupervisorInner {
     persistence: Arc<dyn persistence::ExecPersistence>,
     gate: Option<gated::GateConfig>,
     host: Mutex<AdmissionHost>,
+    source: Option<Weak<crate::state::DaemonState>>,
     live: Mutex<HashMap<Id, Weak<ExecHandleInner>>>,
     recovery_guard: Mutex<()>,
     native_recovery: Mutex<native_recovery::NativeRecovery>,
 }
 
-/// Supervisor owning pipe children + their admission ledger (09 §3: the
-/// exec admission instance is separate from the R1 workload ledger).
+/// Supervisor owning pipe children and their resource leases.
 #[derive(Clone)]
 pub struct ExecSupervisor {
     inner: Arc<SupervisorInner>,
@@ -158,9 +161,18 @@ pub struct ExecSupervisor {
 
 impl ExecSupervisor {
     pub fn new(config: AdmissionConfig, persist: PersistExec, host: AdmissionHost) -> Self {
+        Self::with_resources(ReservationLedger::new(config), persist, host)
+    }
+
+    pub fn with_resources(
+        resources: ReservationLedger,
+        persist: PersistExec,
+        host: AdmissionHost,
+    ) -> Self {
         ExecSupervisor {
             inner: Arc::new(SupervisorInner {
-                ledger: ExecLedger::new(config),
+                ledger: ExecLedger::shared(resources),
+                source: None,
                 persistence: Arc::new(persistence::Observer(persist)),
                 gate: None,
                 host: Mutex::new(host),
@@ -181,12 +193,29 @@ impl ExecSupervisor {
         host: AdmissionHost,
         gate: gated::GateConfig,
     ) -> Self {
-        let ledger = ExecLedger::new(config);
+        Self::persistent_shared(
+            ReservationLedger::new(config),
+            persistence,
+            host,
+            gate,
+            None,
+        )
+    }
+
+    pub(crate) fn persistent_shared(
+        resources: ReservationLedger,
+        persistence: Arc<dyn persistence::ExecPersistence>,
+        host: AdmissionHost,
+        gate: gated::GateConfig,
+        source: Option<Weak<crate::state::DaemonState>>,
+    ) -> Self {
+        let ledger = ExecLedger::shared(resources);
         ledger.require_recovery();
         let native_recovery = native_recovery::NativeRecovery::starting(&gate);
         Self {
             inner: Arc::new(SupervisorInner {
                 ledger,
+                source,
                 persistence,
                 gate: Some(gate),
                 host: Mutex::new(host),
@@ -203,8 +232,31 @@ impl ExecSupervisor {
         *self.inner.host.lock().unwrap_or_else(|p| p.into_inner()) = host;
     }
 
+    pub(crate) fn pause_run_clock(&self, run: &Id, paused: bool) {
+        let exec = self
+            .inner
+            .live
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter_map(Weak::upgrade)
+            .find(|live| &live.ownership_record.run_id == run);
+        if let Some(exec) = exec {
+            if let Some(lease) = self.ledger().lock().reservations.get(&exec.exec_id) {
+                lease.pause_deadline(paused);
+            }
+        }
+    }
+
     pub fn ledger(&self) -> &ExecLedger {
         &self.inner.ledger
+    }
+
+    pub(crate) fn current_host(&self) -> AdmissionHost {
+        if let Some(state) = self.inner.source.as_ref().and_then(Weak::upgrade) {
+            return state.admission_host();
+        }
+        *self.inner.host.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Admission verdict for a launch not committed yet, against the host
@@ -214,7 +266,7 @@ impl ExecSupervisor {
         request: AdmissionRequest,
         pending: &[AdmissionRequest],
     ) -> QueueReason {
-        let host = *self.inner.host.lock().unwrap_or_else(|p| p.into_inner());
+        let host = self.current_host();
         self.inner.ledger.would_admit(&host, request, pending)
     }
 
@@ -244,11 +296,24 @@ impl ExecSupervisor {
     /// native group and identity commit → release. Blocking gate/storage
     /// work runs off the async executor; pipes use the current runtime.
     pub async fn spawn(&self, request: SpawnRequest) -> Result<ExecHandle, ExecError> {
+        self.spawn_with_options(request, ReservationOptions::default())
+            .await
+    }
+
+    /// A bound on execution time, independent of the client polling wait().
+    pub async fn spawn_with_options(
+        &self,
+        request: SpawnRequest,
+        options: ReservationOptions,
+    ) -> Result<ExecHandle, ExecError> {
         let owner = self.clone();
         let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || owner.spawn_on(request, &runtime))
-            .await
-            .map_err(|e| ExecError::StopWorker(e.to_string()))?
+        tokio::task::spawn_blocking(move || {
+            let mut waiter = owner.ledger().resources().waiter().with_options(options);
+            owner.spawn_mode(request, &runtime, false, &mut waiter)
+        })
+        .await
+        .map_err(|e| ExecError::StopWorker(e.to_string()))?
     }
 
     /// Sync core of [`Self::spawn`] with an explicit runtime handle — used
@@ -258,7 +323,12 @@ impl ExecSupervisor {
         request: SpawnRequest,
         handle: &tokio::runtime::Handle,
     ) -> Result<ExecHandle, ExecError> {
-        self.spawn_mode(request, handle, false)
+        self.spawn_mode(
+            request,
+            handle,
+            false,
+            &mut self.ledger().resources.waiter(),
+        )
     }
 
     /// Retain stdin for an ordered bidirectional protocol. The same
@@ -268,15 +338,18 @@ impl ExecSupervisor {
         request: SpawnRequest,
         handle: &tokio::runtime::Handle,
     ) -> Result<ExecHandle, ExecError> {
-        self.spawn_mode(request, handle, true)
+        self.spawn_mode(request, handle, true, &mut self.ledger().resources.waiter())
     }
 
-    fn spawn_mode(
+    pub(crate) fn spawn_mode(
         &self,
         request: SpawnRequest,
         handle: &tokio::runtime::Handle,
         interactive: bool,
+        waiter: &mut ResourceWaiter,
     ) -> Result<ExecHandle, ExecError> {
+        // Keep ownership during validation. Any preflight error drops it.
+        let claim = self.ledger().take_pending(&request.run_id);
         if interactive && request.stdin.is_some() {
             return Err(ExecError::InvalidSpawn(
                 "interactive stdin cannot also have a one-shot payload".into(),
@@ -300,15 +373,15 @@ impl ExecSupervisor {
         }
 
         // (1) Admission against the current host facts.
-        let host = *self.inner.host.lock().unwrap_or_else(|p| p.into_inner());
         let exec_id = request.exec_id.clone();
-        let admission = AdmissionRequest {
-            reservation_bytes: request.resource_policy.reservation_bytes.get(),
-            cpu_slots: request.resource_policy.cpu_slots,
-        };
-        self.inner
-            .ledger
-            .try_admit_and_reserve(&host, &exec_id, admission)?;
+        let admission = AdmissionRequest::from(&request.resource_policy);
+        self.inner.ledger.acquire_exec(
+            claim,
+            &exec_id,
+            admission,
+            || self.current_host(),
+            waiter,
+        )?;
 
         // (2) Prepared commit with the sanitized launch manifest (no env
         // values — 09 §3).
@@ -399,6 +472,9 @@ impl ExecSupervisor {
                     .map_err(|e| ExecError::Persistence(e.to_string()))?;
                 (child, identity, None, record)
             };
+        let bounded = self
+            .ledger()
+            .start_clock(&exec_id, waiter.options().max_duration);
         let mut stdin_pipe = child.stdin.take();
         let input = if interactive {
             stdin_pipe
@@ -440,6 +516,7 @@ impl ExecSupervisor {
             finalize_guard: Mutex::new(()),
             finalized: std::sync::atomic::AtomicBool::new(false),
             stranded_registered: std::sync::atomic::AtomicBool::new(false),
+            deadline_hit: std::sync::atomic::AtomicBool::new(false),
             stop_escalated: std::sync::atomic::AtomicBool::new(false),
             streams_pending: std::sync::atomic::AtomicBool::new(false),
             input,
@@ -476,7 +553,7 @@ impl ExecSupervisor {
             .insert(exec_id, Arc::downgrade(&inner));
 
         let exec = ExecHandle { inner };
-        if exec.inner.owned_group.is_some() {
+        if bounded || exec.inner.owned_group.is_some() {
             let owner = exec.clone();
             handle.spawn_blocking(move || owner.watch_owned_group());
         }
@@ -522,6 +599,7 @@ struct ExecHandleInner {
     /// A stop had to escalate (terminate/kill, remaining members, or a
     /// stranded drain): every later stop reports [`ConfirmedExit::Killed`].
     stop_escalated: std::sync::atomic::AtomicBool,
+    deadline_hit: std::sync::atomic::AtomicBool,
     /// A stop's bounded wait for the output pipes expired after the group
     /// was observed empty; later stops re-check the pipes without waiting.
     streams_pending: std::sync::atomic::AtomicBool,
@@ -549,6 +627,12 @@ impl ExecHandle {
     pub fn input(&self) -> Option<input::ExecInput> {
         self.inner.input.clone()
     }
+    pub fn timed_out(&self) -> bool {
+        self.inner
+            .deadline_hit
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn exec_id(&self) -> &Id {
         &self.inner.exec_id
     }
@@ -938,6 +1022,7 @@ impl ExecHandle {
     }
 
     fn watch_owned_group(self) {
+        let mut last_sample: Option<std::time::Instant> = None;
         loop {
             if self
                 .inner
@@ -946,24 +1031,52 @@ impl ExecHandle {
             {
                 return;
             }
-            let group = self
-                .inner
-                .owned_group
-                .as_ref()
-                .expect("owned group watcher");
-            // Refresh verified descendant identities before polling/reaping
-            // the root. Native backends own the group's membership.
-            let _ = group.config.platform.member_identities(&group.handle);
-            if Arc::strong_count(&self.inner) == 1 {
-                // Last external owner was dropped: the watcher still owns
-                // cleanup and must not orphan the process tree.
-                let _ = self.stop_blocking(Duration::from_millis(100), Duration::from_millis(100));
-            } else if let Some(info) = self.inner.slot.poll_exit() {
+            // Keep native descendant ownership fresh even between samples.
+            let members = match &self.inner.owned_group {
+                Some(group) => group.config.platform.member_identities(&group.handle).ok(),
+                None => self.inner.identity.clone().map(|id| vec![id]),
+            };
+            let ledger = &self.inner.supervisor.ledger;
+            let id = &self.inner.exec_id;
+            if last_sample.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {
+                let sample = members.as_deref().and_then(sample_members);
+                ledger.record_usage(id, sample);
+                last_sample = Some(std::time::Instant::now());
+            }
+            let Some(usage) = ledger.usage(id) else {
+                return;
+            };
+            // Storage retries for a completed process are not execution timeouts.
+            let exit = self.inner.slot.poll_exit();
+            if let Some(info) = exit {
                 if self.streams_done() && self.finalize(info).is_ok() {
                     return;
                 }
             }
-            std::thread::sleep(Duration::from_millis(50));
+            if usage.expired
+                && (exit.is_none()
+                    || self
+                        .inner
+                        .owned_group
+                        .as_ref()
+                        .is_some_and(|group| !group.is_empty().unwrap_or(false)))
+            {
+                self.inner
+                    .deadline_hit
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            if self.timed_out() || Arc::strong_count(&self.inner) == 1 {
+                // Timeout and last-owner cleanup both reap before releasing.
+                // Failure to read counters never disables cancellation.
+                let _ = self.stop_blocking(Duration::from_millis(100), Duration::from_millis(100));
+            }
+            let delay = usage
+                .options
+                .max_duration
+                .map(|max| max.saturating_sub(usage.active_time))
+                .filter(|left| !left.is_zero())
+                .unwrap_or(Duration::from_millis(50));
+            std::thread::sleep(delay.min(Duration::from_millis(50)));
         }
     }
 
@@ -1035,28 +1148,42 @@ impl ExecHandle {
 
 // ---- admission -----------------------------------------------------------
 
-/// One live exec reservation as admission math sees it. `resident_bytes`
-/// stays `None` in O07 (no per-exec telemetry yet) so the whole reservation
-/// remains pending headroom — conservative, like an unsampled workload.
-#[derive(Debug, Clone, Copy)]
-struct ReservedExec {
-    reservation_bytes: u64,
-    cpu_slots: u32,
+/// Sample only verified identities. A partial process group must not
+/// receive headroom credit for a stale or recycled PID.
+fn sample_members(members: &[ProcessIdentity]) -> Option<UsageSample> {
+    if members.is_empty() {
+        return None;
+    }
+    let mut sample = UsageSample {
+        cpu_ms: 0,
+        resident_bytes: 0,
+    };
+    for identity in members {
+        let usage = term_platform::native_proc::pid_usage(identity.pid)?;
+        if usage.start_token != identity.start_token {
+            return None;
+        }
+        sample.cpu_ms = sample
+            .cpu_ms
+            .saturating_add(usage.cpu_ms)
+            .saturating_add(usage.child_cpu_ms);
+        sample.resident_bytes = sample
+            .resident_bytes
+            .saturating_add(usage.footprint_bytes.unwrap_or(usage.resident_bytes));
+    }
+    Some(sample)
 }
 
-/// Exec admission ledger: decide + reserve atomically (term-core admission
-/// semantics, `AdmissionConfig::decide` inside the same critical section as
-/// the insert). Deliberately a *separate instance* from the R1 workload
-/// ledger — an exec process is counted here exactly once and never twice
-/// (00 §4).
+/// Identity index only. All capacity accounting happens inside resources.
 pub struct ExecLedger {
-    config: AdmissionConfig,
+    resources: ReservationLedger,
     state: Mutex<LedgerState>,
 }
 
 #[derive(Default)]
 struct LedgerState {
-    reservations: HashMap<Id, ReservedExec>,
+    pending: HashMap<Id, ResourceLease>,
+    reservations: HashMap<Id, ResourceLease>,
     recovered: HashMap<Id, ExecRecord>,
     recovery_ready: bool,
 }
@@ -1071,8 +1198,12 @@ pub struct ExecReservation {
 
 impl ExecLedger {
     pub fn new(config: AdmissionConfig) -> Self {
+        Self::shared(ReservationLedger::new(config))
+    }
+
+    pub fn shared(resources: ReservationLedger) -> Self {
         ExecLedger {
-            config,
+            resources,
             state: Mutex::new(LedgerState {
                 recovery_ready: true,
                 ..Default::default()
@@ -1094,6 +1225,64 @@ impl ExecLedger {
         exec_id: &Id,
         request: AdmissionRequest,
     ) -> Result<ExecReservation, ExecError> {
+        self.acquire_exec(
+            None,
+            exec_id,
+            request,
+            || *host,
+            &mut self.resources.waiter(),
+        )
+    }
+
+    fn start_clock(&self, id: &Id, limit: Option<Duration>) -> bool {
+        let state = self.lock();
+        let Some(lease) = state.reservations.get(id) else {
+            return false;
+        };
+        lease.begin_execution(limit);
+        lease.usage().options.max_duration.is_some()
+    }
+    pub fn usage(&self, id: &Id) -> Option<UsageSnapshot> {
+        self.lock().reservations.get(id).map(ResourceLease::usage)
+    }
+    fn record_usage(&self, id: &Id, sample: Option<UsageSample>) {
+        if let Some(lease) = self.lock().reservations.get(id) {
+            lease.record(sample);
+        }
+    }
+
+    pub fn resources(&self) -> &ReservationLedger {
+        &self.resources
+    }
+
+    pub(crate) fn commit_run(&self, run: Id, lease: ResourceLease) {
+        self.lock().pending.insert(run, lease);
+    }
+
+    pub(crate) fn retain_pending(&self, keep: impl Fn(&Id) -> bool) {
+        self.lock().pending.retain(|id, _| keep(id));
+    }
+
+    pub fn pending_usage(&self, run: &Id) -> Option<UsageSnapshot> {
+        self.lock().pending.get(run).map(ResourceLease::usage)
+    }
+
+    pub(crate) fn pending(&self, run: &Id) -> bool {
+        self.lock().pending.contains_key(run)
+    }
+
+    pub(crate) fn take_pending(&self, run: &Id) -> Option<ResourceLease> {
+        self.lock().pending.remove(run)
+    }
+
+    fn acquire_exec(
+        &self,
+        claim: Option<ResourceLease>,
+        exec_id: &Id,
+        request: AdmissionRequest,
+        sample: impl FnOnce() -> AdmissionHost,
+        waiter: &mut ResourceWaiter,
+    ) -> Result<ExecReservation, ExecError> {
         let mut state = self.lock();
         if !state.recovery_ready {
             return Err(ExecError::AdmissionDenied {
@@ -1105,62 +1294,28 @@ impl ExecLedger {
                 exec_id: exec_id.clone(),
             });
         }
-        match self.decide(&state, host, request, &[]) {
-            term_contracts::snapshot::QueueReason::Admit => {
-                state.reservations.insert(
-                    exec_id.clone(),
-                    ReservedExec {
-                        reservation_bytes: request.reservation_bytes,
-                        cpu_slots: request.cpu_slots,
-                    },
-                );
-                Ok(ExecReservation {
-                    exec_id: exec_id.clone(),
-                    reservation_bytes: request.reservation_bytes,
-                    cpu_slots: request.cpu_slots,
-                })
-            }
-            reason => Err(ExecError::AdmissionDenied { reason }),
-        }
+        let deny = |reason| ExecError::AdmissionDenied { reason };
+        let lease = if let Some(mut lease) = claim {
+            lease.revalidate(request, sample).map_err(deny)?;
+            lease
+        } else {
+            waiter.acquire(request, sample).map_err(deny)?
+        };
+        state.reservations.insert(exec_id.clone(), lease);
+        Ok(ExecReservation {
+            exec_id: exec_id.clone(),
+            reservation_bytes: request.reservation_bytes,
+            cpu_slots: request.cpu_slots,
+        })
     }
 
-    /// The verdict [`Self::try_admit_and_reserve`] would give now, reserving
-    /// nothing. `pending` are launches already committed that have not reached
-    /// their spawn yet, so one free slot is not promised twice.
     pub fn would_admit(
         &self,
         host: &AdmissionHost,
         request: AdmissionRequest,
         pending: &[AdmissionRequest],
     ) -> QueueReason {
-        let state = self.lock();
-        if !state.recovery_ready {
-            return QueueReason::WaitTelemetry;
-        }
-        self.decide(&state, host, request, pending)
-    }
-
-    fn decide(
-        &self,
-        state: &LedgerState,
-        host: &AdmissionHost,
-        request: AdmissionRequest,
-        pending: &[AdmissionRequest],
-    ) -> QueueReason {
-        let reserved = state
-            .reservations
-            .values()
-            .map(|slot| (slot.reservation_bytes, slot.cpu_slots));
-        let pending = pending.iter().map(|p| (p.reservation_bytes, p.cpu_slots));
-        let active = reserved
-            .chain(pending)
-            .map(|(reservation_bytes, cpu_slots)| term_core::ActiveWorkload {
-                reservation_bytes,
-                resident_bytes: None,
-                cpu_slots,
-            })
-            .collect();
-        self.config.decide(&host.into_input(active, request))
+        self.resources.preview(*host, request, pending)
     }
 
     /// Release exactly once per reservation (finalized guard, 09 §3).
@@ -1290,21 +1445,6 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Host facts for Exec admission, with memory already promised to workloads of
-/// another ledger taken off the free bytes. Terminal workloads reserve in their
-/// own ledger; without this the same free memory is promised to one of them and
-/// to an Exec. Concurrency, CPU slots and the budget stay per ledger.
-pub fn host_less_promised(
-    mut host: AdmissionHost,
-    others: &[term_core::ActiveWorkload],
-) -> AdmissionHost {
-    let promised = term_core::pending_reservation(others);
-    host.available_bytes = host
-        .available_bytes
-        .map(|free| free.saturating_sub(promised));
-    host
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1373,35 +1513,41 @@ mod tests {
     }
 
     #[test]
-    fn memory_promised_to_a_terminal_workload_is_not_promised_again() {
-        let ledger = ExecLedger::new(config());
+    fn a_prepared_run_keeps_its_slot_across_the_spawn_boundary() {
+        let resources = ReservationLedger::new(AdmissionConfig {
+            managed_concurrency: 1,
+            ..config()
+        });
+        let ledger = ExecLedger::shared(resources.clone());
         let request = AdmissionRequest {
-            reservation_bytes: 4 << 30,
+            reservation_bytes: 1 << 30,
             cpu_slots: 1,
         };
-        let verdict = |host| ledger.would_admit(&host, request, &[]);
-        let terminal = |resident_bytes| term_core::ActiveWorkload {
-            reservation_bytes: 6 << 30,
-            resident_bytes,
-            cpu_slots: 1,
-        };
-        assert_eq!(verdict(healthy_host()), QueueReason::Admit);
-        // 10 GiB free, 2.4 GiB host reserve, 5 GiB the terminal has yet to touch.
-        let promised = host_less_promised(healthy_host(), &[terminal(Some(1 << 30))]);
-        assert_eq!(verdict(promised), QueueReason::WaitMemoryHeadroom);
-        // Memory it already uses shows in the free sample, so it is not taken off twice.
-        let used = host_less_promised(healthy_host(), &[terminal(Some(6 << 30))]);
-        assert_eq!(verdict(used), QueueReason::Admit);
-        // It counts for memory only: a full terminal ledger does not fill the Exec ledger.
-        let many = [terminal(Some(6 << 30)), terminal(Some(6 << 30))];
-        let crowded = host_less_promised(healthy_host(), &many);
-        assert_eq!(verdict(crowded), QueueReason::Admit);
-        // An unmeasured host stays unmeasured instead of reading as zero free.
-        let mut blind = healthy_host();
-        blind.available_bytes = None;
-        let blind = host_less_promised(blind, &[terminal(None)]);
-        assert_eq!(blind.available_bytes, None);
-        assert_eq!(verdict(blind), QueueReason::WaitTelemetry);
+        let run = Id::generate();
+        let exec = Id::generate();
+        let lease = resources.waiter().acquire(request, healthy_host).unwrap();
+        ledger.commit_run(run.clone(), lease);
+        let mut contender = resources.waiter();
+        assert_eq!(
+            contender.acquire(request, healthy_host).err(),
+            Some(QueueReason::WaitConcurrency)
+        );
+        let handed_off = ledger.take_pending(&run);
+        assert_eq!(resources.active_count(), 1);
+        ledger
+            .acquire_exec(
+                handed_off,
+                &exec,
+                request,
+                healthy_host,
+                &mut resources.waiter(),
+            )
+            .unwrap();
+        assert_eq!(resources.active_count(), 1);
+        assert!(!ledger.pending(&run));
+        assert!(ledger.release(&exec));
+        assert!(contender.acquire(request, healthy_host).is_ok());
+        assert_eq!(resources.active_count(), 0);
     }
 
     #[test]
@@ -1538,6 +1684,7 @@ mod tests {
                 finalize_guard: Mutex::new(()),
                 finalized: std::sync::atomic::AtomicBool::new(false),
                 stranded_registered: std::sync::atomic::AtomicBool::new(false),
+                deadline_hit: std::sync::atomic::AtomicBool::new(false),
                 stop_escalated: std::sync::atomic::AtomicBool::new(false),
                 streams_pending: std::sync::atomic::AtomicBool::new(false),
                 input: None,

@@ -13,6 +13,7 @@ function firstSession(page: Page): Promise<string | null> {
   return page.evaluate(`Promise.all([import("/src/store/workbenchStore.ts"), import("/src/features/terminal/splitTree.ts")])
     .then(([store, tree]) => {
       const s = store.useWorkbenchStore.getState();
+      if (!s.tabs[0]) return null; // The project may still be loading.
       const leaf = tree.listLeaves(s.tabs[0].root).find((leaf) => s.panes[leaf.id]?.sessionId);
       return leaf ? s.panes[leaf.id].sessionId : null;
     })`);

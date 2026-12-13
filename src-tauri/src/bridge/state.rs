@@ -1170,6 +1170,8 @@ mod tests {
         use std::process::{Child, Command, Stdio};
         use tauri::ipc::InvokeResponseBody;
 
+        const OUTPUT: &str = "iyagi-smoke-ok";
+
         struct DaemonProcess(Child);
         impl Drop for DaemonProcess {
             fn drop(&mut self) {
@@ -1211,7 +1213,7 @@ mod tests {
                     "request_id": uuid::Uuid::new_v4().to_string(),
                     "profile_id": "shell", "mode": "shell", "executor": {"kind": "local"},
                     "cwd": dir.path(), "program": "/bin/sh",
-                    "argv": ["-c", "printf iyagi-smoke-ok"], "env_overrides": {},
+                    "argv": ["-c", "printf '%s' \"$1\"", "sh", OUTPUT], "env_overrides": {},
                     "cols": 80, "rows": 24, "priority": 1,
                     "policy": {
                         "reservation_bytes": "2147483648", "cpu_slots": 1,
@@ -1250,8 +1252,26 @@ mod tests {
             .unwrap();
         assert!(attached["epoch"].is_string());
         tokio::time::timeout(Duration::from_secs(5), async {
+            let mut received = Vec::new();
             while let Some(event) = rx.recv().await {
-                if event["payload"]["data_b64"] == "bW9haS1zbW9rZS1vaw==" {
+                let payload = &event["payload"];
+                let records = match event["event"].as_str() {
+                    Some("session.output") => std::slice::from_ref(payload),
+                    Some("session.output.batch") => payload.as_array().unwrap().as_slice(),
+                    _ => panic!("unexpected event on session channel"),
+                };
+                for record in records {
+                    assert_eq!(record["session_id"], session_id);
+                    if record["kind"] == "output" {
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(record["data_b64"].as_str().unwrap())
+                            .unwrap();
+                        assert_eq!(record["raw_len"], bytes.len());
+                        received.extend(bytes);
+                    }
+                }
+                assert!(OUTPUT.as_bytes().starts_with(&received));
+                if received == OUTPUT.as_bytes() {
                     return;
                 }
             }

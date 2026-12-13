@@ -17,9 +17,11 @@ export function inspectPaste(text: string): PasteDecision {
   return { kind: "allow", bytes };
 }
 
+// eslint-disable-next-line no-control-regex -- Match PTY paste boundaries and unsafe control bytes.
 const PASTE_END_MARK = /\x1b\[201~/g;
 // 탭·CR·LF를 뺀 C0 제어 문자와 DEL. ESC가 포함되므로 클립보드에 실린
 // 어떤 이스케이프 시퀀스도 셸에 "타이핑"되지 않는다.
+// eslint-disable-next-line no-control-regex -- Match PTY paste boundaries and unsafe control bytes.
 const CONTROL_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 
 /**

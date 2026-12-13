@@ -7,9 +7,11 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionController } from "../features/terminal/sessionController";
+import { makeLeaf } from "../features/terminal/splitTree";
 import { usePreferences } from "../store/preferences";
 import { useWorkbenchStore, type ModalState } from "../store/workbenchStore";
 import { ControllerContext } from "./controllerContext";
+import { useModalFocusReturn } from "./focusTerminal";
 import { ModalHost } from "./Modals";
 
 let host: HTMLDivElement;
@@ -31,10 +33,16 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function TestModals() {
+  const modal = useWorkbenchStore(s => s.modal);
+  useModalFocusReturn(modal);
+  return modal ? <ModalHost platform="darwin" /> : null;
+}
+
 function render(controller: Partial<SessionController> = { cancelQuit, quitPending: false, clearSearchHighlights: vi.fn() }): void {
   act(() => root.render(
     <ControllerContext.Provider value={controller as SessionController}>
-      <ModalHost platform="darwin" />
+      <TestModals />
     </ControllerContext.Provider>,
   ));
 }
@@ -44,6 +52,266 @@ function key(target: Element, init: KeyboardEventInit): void {
 }
 
 describe("ModalHost", () => {
+  it.each(["merge-tab", "move-pane"] as const)("%s 목록과 취소 사이에서 초점을 순환하고 Esc로 호출 위치에 돌아간다", kind => {
+    const { tabs } = useWorkbenchStore.getState();
+    const opener = document.body.appendChild(document.createElement("button"));
+    const move = vi.fn();
+    try {
+      const source = { kind: "terminal", id: "src", title: "src", root: makeLeaf("a", "va") } as const;
+      useWorkbenchStore.setState({ tabs: [source, { kind: "terminal", id: "dst", title: "dst", root: makeLeaf("b", "vb") }] });
+      render({ mergeTabs: move, movePaneToTab: move });
+      opener.focus();
+      act(() => useWorkbenchStore.getState().openModal(kind === "merge-tab" ? { kind, tabId: "src" } : { kind, leafId: "a" }));
+      const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
+      const list = dialog.querySelector<HTMLElement>('[role="listbox"]')!;
+      const cancel = dialog.querySelector<HTMLElement>('[aria-keyshortcuts="Escape"]')!;
+      const hint = document.getElementById(dialog.getAttribute("aria-describedby")!)!;
+      expect(hint.textContent).toContain("Enter");
+      expect(list.getAttribute("aria-describedby")).toBe(hint.id);
+      expect(document.activeElement).toBe(list);
+      for (const shiftKey of [false, true]) {
+        key(list, { key: "Tab", shiftKey });
+        expect(document.activeElement).toBe(cancel);
+        key(cancel, { key: "Tab", shiftKey });
+        expect(document.activeElement).toBe(list);
+      }
+      for (const keyName of ["Enter", "Escape"]) {
+        key(list, { key: keyName, isComposing: true });
+        key(list, { key: keyName, repeat: true });
+        expect(dialog.isConnected).toBe(true);
+      }
+      act(() => useWorkbenchStore.setState({ tabs: [source] }));
+      expect(document.activeElement).toBe(cancel);
+      expect(cancel.getAttribute("aria-describedby")).toBe(hint.id);
+      expect(hint.textContent).not.toContain("Enter");
+      key(cancel, { key: "Escape" });
+      expect(document.activeElement).toBe(opener);
+      expect(move).not.toHaveBeenCalled();
+    } finally {
+      opener.remove();
+      act(() => useWorkbenchStore.setState({ tabs }));
+    }
+  });
+
+  it.each(["Escape", "button"])("시작 셸 선택은 라벨과 안내를 연결하고 %s로 닫으면 실행 없이 호출 위치로 돌아간다", async method => {
+    const newTerminal = vi.fn();
+    render({ newTerminal });
+    const opener = document.body.appendChild(document.createElement("button"));
+    try {
+      opener.focus();
+      await act(async () => { useWorkbenchStore.getState().openModal({ kind: "shell-select" }); });
+      const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
+      const hint = dialog.getAttribute("aria-describedby")!;
+      expect(document.getElementById(hint)?.textContent).toBeTruthy();
+      const save = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      expect(save.closest("label")?.htmlFor).toBe(save.id);
+      expect(save.getAttribute("aria-describedby")).toBe(hint);
+      const cancel = dialog.querySelector<HTMLButtonElement>('[aria-keyshortcuts="Escape"]')!;
+      save.focus();
+      key(save, { key: "Tab" });
+      expect(document.activeElement).toBe(cancel);
+      key(cancel, { key: "Tab" });
+      const first = dialog.querySelector<HTMLElement>(".shell-select-item") ?? save;
+      expect(document.activeElement).toBe(first);
+      key(first, { key: "Tab", shiftKey: true });
+      expect(document.activeElement).toBe(cancel);
+      key(cancel, { key: "Escape", isComposing: true });
+      expect(dialog.isConnected).toBe(true);
+      if (method === "Escape") key(cancel, { key: "Escape" });
+      else act(() => cancel.click());
+      expect(document.activeElement).toBe(opener);
+      expect(dialog.isConnected).toBe(false);
+      expect(newTerminal).not.toHaveBeenCalled();
+    } finally {
+      opener.remove();
+    }
+  });
+
+  it.each(["restore", "delete"] as const)("프로젝트 %s 확인에서 초점을 순환하고 Esc로 한 단계씩 돌아간다", async action => {
+    const { panes, focusedLeafId } = useWorkbenchStore.getState();
+    const projects = {
+      id: "default", name: "Default", failed: () => false, subscribe: () => () => undefined,
+      list: async () => [{ id: "work", name: "Work", revision: "1", tabs: 2, bytes: 1024, updated_ms: 0 }],
+      open: vi.fn(), remove: vi.fn(),
+    };
+    const opener = document.body.appendChild(document.createElement("button"));
+    try {
+      useWorkbenchStore.setState({ focusedLeafId: "a", panes: { a: {
+        leafId: "a", viewId: "v", sessionId: "s", workloadId: null, title: "sh",
+        cwd: null, phase: "live", error: null, usage: null, flowBlocked: false,
+      } } });
+      render({ projects: projects as unknown as SessionController["projects"] });
+      opener.focus();
+      await act(async () => { useWorkbenchStore.getState().openModal({ kind: "projects" }); });
+      const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
+      expect(document.getElementById(dialog.getAttribute("aria-describedby")!)?.textContent).toBeTruthy();
+      const name = dialog.querySelector("input")!;
+      expect(document.activeElement).toBe(name);
+      for (const field of [name, dialog.querySelector("select")!]) {
+        expect(field.closest("label")!.htmlFor).toBe(field.id);
+      }
+      const buttons = dialog.querySelectorAll<HTMLButtonElement>("li button");
+      const trigger = buttons[action === "restore" ? 0 : 1];
+      act(() => { trigger.click(); });
+      const group = dialog.querySelector<HTMLElement>('[role="group"]')!;
+      const [cancel, confirm] = group.querySelectorAll("button");
+      expect(document.activeElement).toBe(cancel);
+      expect(cancel.getAttribute("aria-keyshortcuts")).toBe("Escape");
+      for (const button of [cancel, confirm]) {
+        expect(document.getElementById(button.getAttribute("aria-describedby")!)?.textContent).toContain("Work");
+      }
+      for (const shiftKey of [false, true]) {
+        key(cancel, { key: "Tab", shiftKey });
+        expect(document.activeElement).toBe(confirm);
+        key(confirm, { key: "Tab", shiftKey });
+        expect(document.activeElement).toBe(cancel);
+      }
+      key(cancel, { key: "Escape", keyCode: 229 });
+      expect(group.isConnected).toBe(true);
+      key(cancel, { key: "Escape" });
+      expect(document.activeElement).toBe(trigger);
+      key(trigger, { key: "Escape", repeat: true });
+      expect(dialog.isConnected).toBe(true);
+      key(trigger, { key: "Escape" });
+      expect(dialog.isConnected).toBe(false);
+      expect(document.activeElement).toBe(opener);
+      expect(projects.open).not.toHaveBeenCalled();
+      expect(projects.remove).not.toHaveBeenCalled();
+    } finally {
+      opener.remove();
+      act(() => useWorkbenchStore.setState({ panes, focusedLeafId }));
+    }
+  });
+
+  it.each<[ModalState]>([
+    [{ kind: "memory-diagnostics", report: "memory report" }],
+    [{ kind: "close-panes", leafIds: ["a"] }],
+    [{ kind: "quit", sessions: 1 }],
+  ])("%j 확인창은 입력 라벨과 설명을 연결하고 Tab 순환 뒤 Esc로 호출 위치에 돌아간다", modal => {
+    cancelQuit.mockImplementationOnce(() => useWorkbenchStore.getState().closeModal());
+    render();
+    const opener = document.body.appendChild(document.createElement("button"));
+    try {
+      opener.focus();
+      act(() => useWorkbenchStore.getState().openModal(modal));
+      const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
+      const field = dialog.querySelector<HTMLElement>("input, textarea")!;
+      expect(dialog.querySelector<HTMLLabelElement>("label")!.htmlFor).toBe(field.id);
+      expect(field.getAttribute("aria-describedby")).toBe(dialog.getAttribute("aria-describedby"));
+      for (const attr of ["aria-labelledby", "aria-describedby"]) {
+        expect(document.getElementById(dialog.getAttribute(attr)!)?.textContent).toBeTruthy();
+      }
+      const cancel = dialog.querySelector<HTMLButtonElement>('button[aria-keyshortcuts="Escape"]')!;
+      expect(document.activeElement).toBe(modal.kind === "memory-diagnostics" ? field : cancel);
+      if (modal.kind === "close-panes") act(() => field.click());
+      const stops = Array.from(dialog.querySelectorAll<HTMLElement>("input, textarea, button:not(:disabled)"));
+      stops[0].focus();
+      for (const shiftKey of [false, true]) {
+        const order = shiftKey ? stops.slice(1).reverse() : stops.slice(1);
+        for (const next of [...order, stops[0]]) {
+          key(document.activeElement!, { key: "Tab", shiftKey });
+          expect(document.activeElement).toBe(next);
+        }
+      }
+      key(field, { key: "Escape" });
+      expect(host.querySelector('[role="dialog"]')).toBeNull();
+      expect(document.activeElement).toBe(opener);
+      expect(cancelQuit).toHaveBeenCalledTimes(modal.kind === "quit" ? 1 : 0);
+    } finally {
+      opener.remove();
+    }
+  });
+
+  it("팔레트에서 ?로 도움말을 열고 닫으면 팔레트를 처음 호출한 버튼으로 돌아간다", () => {
+    render();
+    const trigger = document.body.appendChild(document.createElement("button"));
+    try {
+      trigger.focus();
+      act(() => useWorkbenchStore.getState().openModal({ kind: "palette" }));
+      const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "?");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      key(input, { key: "Enter" });
+      const close = host.querySelector<HTMLButtonElement>('[data-kind="shortcut-help"] button')!;
+      expect(document.activeElement).toBe(close);
+      key(close, { key: "Escape" });
+      expect(useWorkbenchStore.getState().modal).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      trigger.remove();
+    }
+  });
+
+  it.each(["Escape", "button", "backdrop"])("단축키 도움말은 제목·안내를 연결하고 초점을 가둔 뒤 %s로 닫으면 호출 단추로 돌린다", (method) => {
+    render();
+    const trigger = document.body.appendChild(document.createElement("button"));
+    try {
+      trigger.focus();
+      act(() => useWorkbenchStore.getState().openModal({ kind: "shortcut-help" }));
+      const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
+      const close = dialog.querySelector("button")!;
+      const list = dialog.querySelector<HTMLElement>('[role="region"]')!;
+      const title = document.getElementById(dialog.getAttribute("aria-labelledby")!)!;
+      expect(title.textContent).toBeTruthy();
+      expect(list.getAttribute("aria-labelledby")).toBe(title.id);
+      expect(list.querySelector("table")!.getAttribute("aria-label")).toBe(title.textContent);
+      expect([...list.querySelectorAll("kbd")].some(key => key.textContent === "?")).toBe(true);
+      expect(document.getElementById(dialog.getAttribute("aria-describedby")!)!.textContent).toContain("Esc");
+      expect(close.getAttribute("aria-keyshortcuts")).toBe("Escape");
+      expect(document.activeElement).toBe(close);
+      const disabled = dialog.appendChild(document.createElement("button"));
+      disabled.disabled = true;
+      const token = dialog.appendChild(document.createElement("input"));
+      token.type = "hidden";
+      token.tabIndex = 0;
+      const hidden = dialog.appendChild(document.createElement("div"));
+      hidden.setAttribute("inert", "");
+      hidden.appendChild(document.createElement("button"));
+      for (const shiftKey of [false, true]) {
+        key(close, { key: "Tab", shiftKey });
+        expect(document.activeElement).toBe(list);
+        trigger.focus();
+        expect(document.activeElement).toBe(list);
+        key(list, { key: "Tab", shiftKey });
+        expect(document.activeElement).toBe(close);
+      }
+      trigger.focus();
+      expect(document.activeElement).toBe(close);
+      if (method === "button") act(() => close.click());
+      else if (method === "backdrop") act(() => {
+        dialog.parentElement!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      });
+      else key(close, { key: "Escape" });
+      expect(useWorkbenchStore.getState().modal).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      trigger.remove();
+    }
+  });
+
+  it("모달 밖으로 초점이 이동했을 때 마지막 컨트롤이 비활성화됐으면 첫 유효한 단추로 돌아간다", () => {
+    render();
+    const outside = document.body.appendChild(document.createElement("button"));
+    try {
+      outside.focus();
+      act(() => useWorkbenchStore.getState().openModal({ kind: "shortcut-help" }));
+      const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
+      const first = dialog.querySelector("button")!;
+      const temporary = dialog.appendChild(document.createElement("button"));
+      temporary.focus();
+      expect(document.activeElement).toBe(temporary);
+      temporary.disabled = true;
+      outside.focus();
+      expect(document.activeElement).toBe(first);
+      key(first, { key: "Escape" });
+      expect(document.activeElement).toBe(outside);
+    } finally {
+      outside.remove();
+    }
+  });
+
   it("초점이 밖(터미널 입력 칸)에 남은 채 열리면 안으로 옮기고, Esc로 닫는다", () => {
     const terminal = document.createElement("textarea");
     document.body.appendChild(terminal);

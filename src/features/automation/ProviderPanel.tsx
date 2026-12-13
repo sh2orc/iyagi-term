@@ -1,0 +1,129 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { AutomationProviderMetrics as Metrics } from "../../generated/AutomationProviderMetrics";
+import type { AutomationProviderOutcome as Outcome } from "../../generated/AutomationProviderOutcome";
+import type { AutomationProviderReport as Report } from "../../generated/AutomationProviderReport";
+import type { AutomationProviderRequest as Request } from "../../generated/AutomationProviderRequest";
+import { useI18n } from "../../i18n";
+import type { DaemonClient } from "../daemon/client";
+import { auditText } from "./auditMask";
+
+const outcomes: Outcome[] = ["started", "success", "timeout", "unavailable", "rate_limit", "authentication",
+  "rejected", "invalid_response", "circuit_open", "cancelled", "paused", "resumed"];
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+const providerId = (id: string | null) => id && /^[a-f0-9]{16}$/.test(id) ? id : "—";
+const number = (n: number) => Number.isSafeInteger(n) && n >= 0 ? n : 0;
+const outcomeKey = (value: Outcome | null) =>
+  "automation.provider." + (value && outcomes.includes(value) ? value : "unknown");
+
+function Provider({ row }: { row: Metrics }) {
+  const { t, language } = useI18n();
+  const until = number(row.open_until_ms ?? 0);
+  const open = until > Date.now();
+  const label = typeof row.label === "string" && !/[@?#\r\n]/.test(row.label) ? auditText(row.label) : "[redacted]";
+  const state = open ? "circuit_open" : until ? "probe" : row.in_flight ? "busy" : row.last_outcome;
+  const noData = t("automation.quality.noData");
+  const count = number(row.requests);
+  const values = {
+    requests: count, errors: number(row.errors),
+    latency: count ? Math.round(number(row.elapsed_ms) / count) + " ms" : noData,
+    tokens: row.token_samples ? number(row.input_tokens) + " / " + number(row.output_tokens) : noData,
+    cost: row.cost_samples ? "$" + (number(row.cost_microusd) / 1e6).toFixed(6) : noData,
+  };
+  return <article>
+    <h4>{label} · <code>{providerId(row.provider_id)}</code></h4>
+    <p className={open ? "ops-warning" : undefined}>
+      <strong>{t(state === "probe" || state === "busy" ? "automation.provider." + state : outcomeKey(state))}</strong>
+      {open && " · " + t("automation.provider.until", { time: new Date(until).toLocaleString(language) })}
+    </p>
+    {row.last_outcome && row.last_outcome !== "success" && !open &&
+      <p>{t("automation.ops.action." + (["authentication", "rate_limit"].includes(row.last_outcome) ? row.last_outcome : "provider"))}</p>}
+    <dl>{Object.entries(values).map(([key, value]) => <div key={key}>
+      <dt>{t("automation.provider." + key)}</dt><dd>{value}</dd>
+    </div>)}</dl>
+    <p>{t("automation.provider.samples", { tokens: number(row.token_samples), cost: number(row.cost_samples) })}</p>
+  </article>;
+}
+
+export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string) => void; client: Pick<DaemonClient, "automationProviders">; onPause: (paused: boolean) => void }) {
+  const { t, language } = useI18n();
+  const [view, setView] = useState<{ client: typeof client; report?: Report; error?: boolean }>();
+  const [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState(false);
+  const sequence = useRef(0);
+  const pending = useRef(false);
+  const load = useCallback(async (request: Request) => {
+    if (pending.current || !client.automationProviders) return;
+    const id = ++sequence.current;
+    pending.current = true;
+    setBusy(true);
+    try {
+      const report = await client.automationProviders(request);
+      if (sequence.current === id) {
+        setView({ client, report });
+        onPause(report.paused);
+      }
+    } catch {
+      if (sequence.current === id) setView({ client, error: true });
+    } finally {
+      if (sequence.current === id) {
+        pending.current = false;
+        setBusy(false);
+      }
+    }
+  }, [client, onPause]);
+  useEffect(() => {
+    onPause(false);
+    void load({ action: "read" });
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void load({ action: "read" });
+    }, 10000);
+    return () => {
+      sequence.current++;
+      pending.current = false;
+      window.clearInterval(timer);
+    };
+  }, [load, onPause]);
+  const current = view?.client === client ? view : undefined;
+  const report = current?.report;
+  return <section className="automation-providers" aria-label={t("automation.provider.title")}>
+    <div className="provider-controls">
+      <span aria-live="polite" aria-atomic="true">
+        {report ? t(report.paused ? "automation.provider.paused" : "automation.provider.running")
+          : !current?.error && t("automation.ops.loading")}
+      </span>
+      <button type="button" onKeyDown={e => { if (e.repeat && e.key === "Enter") e.preventDefault(); }}
+        aria-disabled={busy || !report} aria-describedby="provider-control-hint"
+        onClick={() => report && void load({ action: report.paused ? "resume" : "pause", revision: report.revision })}>
+        {t(report?.paused ? "automation.provider.resume" : "automation.provider.pause")}
+      </button>
+    </div>
+    <p id="provider-control-hint">{t("automation.provider.hint")}</p>
+    {current?.error && <p role="alert">{t("automation.provider.error")}</p>}
+    <details open={open} onToggle={e => setOpen(e.currentTarget.open)}>
+      <summary>{t("automation.provider.title")}</summary>
+      {open && <button type="button" aria-disabled={busy} onClick={() => void load({ action: "read" })}>
+        {t("automation.provider.refresh")}
+      </button>}
+      {open && report && <>
+        <p>{t("automation.provider.policy")}</p>
+        {!report.providers.length && <p>{t("automation.provider.empty")}</p>}
+        {report.providers.map(row => <Provider key={row.provider_id} row={row} />)}
+        <h3>{t("automation.provider.history")}</h3>
+        <ol role="list" tabIndex={0} aria-label={t("automation.provider.history")}>
+          {report.recent.slice(0, 100).map((event, i) => <li key={i}>
+            <strong>{t(outcomeKey(event.outcome))}</strong> · {new Date(number(event.at_ms)).toLocaleString(language)}
+            {event.provider_id && <>
+              <div>{t(event.fallback ? "automation.provider.secondary" : "automation.provider.primary")}
+                {" · "}{providerId(event.provider_id)} · #{number(event.attempt)} · {number(event.elapsed_ms)} ms</div>
+              {uuid.test(event.request_id) && <div>{t("automation.provider.id")} <code>{event.request_id}</code></div>}
+            </>}
+            {uuid.test(event.correlation_id) && <div>{t("automation.ops.id")} <code>{event.correlation_id}</code></div>}
+            {trace && event.provider_id && uuid.test(event.correlation_id) && <button type="button"
+              aria-label={t("automation.ops.trace") + " · " + event.correlation_id}
+              onClick={() => trace(event.correlation_id)}>{t("automation.ops.trace")}</button>}
+          </li>)}
+        </ol>
+      </>}
+    </details>
+  </section>;
+}

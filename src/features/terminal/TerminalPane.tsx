@@ -28,6 +28,7 @@ import {
   agentDisplayName,
   agentDisplayId,
   agentSessionBadgeLabel,
+  paneStatusLabel,
   resolveAgentActivity,
 } from "./agentNames";
 import { activitySessionKey, useTerminalActivity, sessionLastOutputAt } from "./activity";
@@ -232,6 +233,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
         ) : null}
         <span className="pane-title" title={pane.cwd ?? undefined}>
           <span className="pane-title-text"><PaneTitleText leafId={leafId} /></span>
+          <PaneStatusLabel leafId={leafId} />
           {pane.cwd ? <PaneCwd path={abbreviateHome(pane.cwd, pane.hostId && pane.hostId !== "local" ? pane.homeDir ?? null : homeDir)} /> : null}
         </span>
         <GitBranchBadge leafId={leafId} cwd={pane.cwd} />
@@ -402,6 +404,19 @@ function PaneTitleText({ leafId }: PaneProps): JSX.Element {
 }
 
 /**
+ * 제목 뒤에 붙는 프로그램·모델·effort — mcode만(화면 상태줄에서 읽은 값이 정본,
+ * 없으면 데몬이 mcode 기록에서 읽은 값). 문자열로 구독해 값이 바뀔 때만 다시
+ * 그린다(상태줄은 프레임마다 다시 그려진다).
+ */
+function PaneStatusLabel({ leafId }: PaneProps): JSX.Element | null {
+  const label = useWorkbenchStore((s) => {
+    const pane = s.panes[leafId];
+    return pane ? paneStatusLabel(pane) : null;
+  });
+  return label ? <span className="pane-status-label" title={label}>{label}</span> : null;
+}
+
+/**
  * 완화 배지(08-pressure-relief §2): 양보 중이면 "양보 중", 사용자가 자동
  * 완화에서 빼 두었으면 "보호". 배지는 상태를 알릴 뿐이고 해제는 pane 메뉴에
  * 있다. 툴팁이 자동/수동·경과·부분 적용을 한 줄로 설명한다.
@@ -484,7 +499,7 @@ function InputHealthBadges({ pane }: { pane: PaneMeta }): JSX.Element | null {
       })()
     : null;
   const suspended = guard !== null || issue === "suspended";
-  if (!suspended && issue !== "stalled") return null;
+  if (!suspended && !issue) return null;
 
   const suspendedTitle = [
     guard !== null ? t(`queue.guard.reason.${guard.reason}`) : null,
@@ -506,6 +521,11 @@ function InputHealthBadges({ pane }: { pane: PaneMeta }): JSX.Element | null {
               {t("queue.guard.resume")}
             </button>
           ) : null}
+        </span>
+      ) : null}
+      {issue === "unknown" ? (
+        <span className="pane-input-stalled" role="alert" title={t("terminal.input.unknown", { title: pane.title })}>
+          {t("terminal.pane.inputUnknown")}
         </span>
       ) : null}
       {!suspended && issue === "stalled" ? (
@@ -594,7 +614,9 @@ function AgentActivityMarker({ agent, outputActive }: { agent: AgentStatus; outp
 function AgentBadge({ agent }: { agent: AgentStatus }): JSX.Element {
   const session = agentSessionBadgeLabel(agent);
   // 현재 모델·effort(/model·/effort 즉시 반영). 잠정값은 흐리게 구분한다.
-  const model = agentModelLabel(agent);
+  // mcode는 pane·탭 제목 라벨(paneStatusLabel)이 모델·effort를 싣는다 — 화면 상태줄이
+  // 정본이고 데몬 값은 그 폴백이므로, 배지에서 같은 값을 또 붙이지 않는다(툴팁에는 남는다).
+  const model = agent.agent === "mcode" ? null : agentModelLabel(agent);
   return (
     <span
       className={`pane-agent-badge agent-${agentDisplayId(agent.agent, agent.model)}`}
@@ -711,14 +733,17 @@ function PaneOverlay(props: {
     );
   }
   if (pane.phase === "failed") {
+    const error = pane.error?.includes("session journal is unavailable")
+      ? `${t("terminal.session.attachFailed")}. ${t("terminal.session.journalUnavailable")}`
+      : pane.error;
     return (
       <div className="pane-overlay pane-overlay-error" role="alert">
-        <p>{pane.error ?? t("terminal.overlay.failed")}</p>
+        <p title={error !== pane.error ? pane.error ?? undefined : undefined}>{error ?? t("terminal.overlay.failed")}</p>
         <div className="overlay-actions">
           <button type="button" ref={actionRef} onClick={onRetry}>
             {t("terminal.overlay.retry")}
           </button>
-          {pane.resume ? (
+          {pane.resume || (pane.sessionId && !pane.reservedLaunchUncertain) ? (
             <button type="button" onClick={onNewShell}>
               {t("terminal.resume.newShell")}
             </button>

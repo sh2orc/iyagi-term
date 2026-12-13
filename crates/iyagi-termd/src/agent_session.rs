@@ -19,6 +19,8 @@
 //!   sqlite 데이터베이스는 절대 열지 않는다.
 //! * OpenCode — PTY에 주입한 공식 플러그인이 hook으로 보고한다.
 //!   이 관찰 함수는 `None`이고, 감시 루프는 hook이 얻은 ID를 보존한다.
+//! * Kimi Code — `locks/sessions/<id>.lock`의 소유 pid와 생성 시각을 대조한다.
+//! * MiniMax Code — 모델 감시가 찾은 열린 세션 로그와 저장 디렉터리를 공유한다.
 //!
 //! 개인정보 원칙(01 §7): 여기서 만들어 내는 값은 세션 id·cwd·표시용
 //! 제목·상태 라벨뿐이다. 대화 내용·프롬프트 원문·argv·env는 읽지도
@@ -67,6 +69,13 @@ pub fn resolve(agent: &str, pid: u32, brief: &ProcessBrief) -> Option<Resolved> 
     match agent {
         "claude" => resolve_claude(&claude_home()?, pid),
         "codex" => resolve_codex(&codex_home()?, pid),
+        "kimi" => {
+            let home = kimi_code_home()?;
+            let start = term_platform::proc_scan::process_start_time_secs(pid)?;
+            let id = kimi_session_id(&home, pid, start)?;
+            Some(file_session(id, pid, AgentSessionSource::LockFile))
+        }
+        "mcode" => resolve_mcode(&crate::mcode_model::locate(pid)?, pid),
         // OpenCode는 공식 플러그인의 hook 보고를 사용한다.
         _ => None,
     }
@@ -97,8 +106,7 @@ fn claude_live_status(claude_home: &Path, pid: u32) -> Option<String> {
 /// `node cli.js`를 그대로 되살리면 우리가 모르는 인수가 빠진다).
 pub fn observed_program(brief: &ProcessBrief, agent: &str) -> Option<String> {
     let exe = brief.exe.as_deref()?;
-    let name = Path::new(exe).file_name()?.to_str()?;
-    (name == agent).then(|| exe.to_string())
+    (crate::agent_watch::binary_agent(exe) == Some(agent)).then(|| exe.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -236,12 +244,7 @@ fn parse_claude_registry(text: &str, pid: u32) -> Option<Resolved> {
 }
 
 // ---------------------------------------------------------------------------
-// Codex — 열어 둔 잠금 파일
-
-/// `$CODEX_HOME` 우선, 없으면 `$HOME/.codex`.
-pub(crate) fn codex_home() -> Option<PathBuf> {
-    home_dir_from_env("CODEX_HOME", ".codex")
-}
+// Kimi Code / MiniMax Code
 
 pub(crate) fn kimi_home() -> Option<PathBuf> {
     home_dir_from_env("KIMI_SHARE_DIR", ".kimi")
@@ -251,6 +254,95 @@ pub(crate) fn kimi_code_home() -> Option<PathBuf> {
     home_dir_from_env("KIMI_CODE_HOME", ".kimi-code")
 }
 
+fn file_session(session_id: String, pid: u32, source: AgentSessionSource) -> Resolved {
+    Resolved {
+        session_id,
+        name: None,
+        status: None,
+        cwd: term_platform::proc_scan::process_cwd(pid),
+        title: None,
+        source,
+    }
+}
+
+fn saved_history(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+/// 종료 후 남은 잠금과 같은 폴더의 다른 터미널을 제외한다. `/new`나
+/// `/resume`으로 프로세스가 시작된 한참 뒤에 새 잠금을 잡을 수도 있다.
+fn kimi_session_id(home: &Path, pid: u32, process_start_secs: u64) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct KimiLock {
+        pid: u32,
+        started_at: u64,
+    }
+
+    let locks = home.join("locks/sessions");
+    let mut found = None;
+    for (index, entry) in std::fs::read_dir(&locks).ok()?.enumerate() {
+        // 도중에 탐색을 끊으면 후보가 유일한지 알 수 없다.
+        if index >= 1024 {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let path = entry.path();
+        let Some(id) = lock_path_session_id(&path, &locks) else {
+            continue;
+        };
+        if !entry.file_type().ok()?.is_file() {
+            continue;
+        }
+        let Some(lock) = read_bounded(&path, REGISTRY_READ_MAX)
+            .and_then(|text| serde_json::from_str::<KimiLock>(&text).ok())
+        else {
+            continue;
+        };
+        if lock.pid != pid || lock.started_at / 1000 < process_start_secs {
+            continue;
+        }
+        if found.replace(id).is_some() {
+            return None;
+        }
+    }
+
+    let id = found?;
+    // state.json에는 마지막 프롬프트도 들어 있어 본문을 열지 않는다.
+    let projects = std::fs::read_dir(home.join("sessions")).ok()?;
+    let saved = projects.take(4096).flatten().any(|entry| {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            return false;
+        }
+        let dir = entry.path().join(&id);
+        saved_history(&dir.join("state.json")) && saved_history(&dir.join("agents/main/wire.jsonl"))
+    });
+    saved.then_some(id)
+}
+
+/// 감시 루프에서는 모델 표시와 같은 fd 관찰 결과를 사용한다.
+pub(crate) fn resolve_mcode(
+    session: &crate::mcode_model::McodeSession,
+    pid: u32,
+) -> Option<Resolved> {
+    if !valid_session_id(&session.session_id) || !saved_history(&session.dir.join("messages.jsonl")) {
+        return None;
+    }
+    Some(file_session(
+        session.session_id.clone(),
+        pid,
+        AgentSessionSource::Registry,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Codex — 열어 둔 잠금 파일
+
+/// `$CODEX_HOME` 우선, 없으면 `$HOME/.codex`.
+pub(crate) fn codex_home() -> Option<PathBuf> {
+    home_dir_from_env("CODEX_HOME", ".codex")
+}
+
 fn resolve_codex(codex_home: &Path, pid: u32) -> Option<Resolved> {
     let lock_dir = codex_home.join("thread-writer-locks");
     let session_id =
@@ -258,14 +350,9 @@ fn resolve_codex(codex_home: &Path, pid: u32) -> Option<Resolved> {
             codex_session_from_lock_mtime(pid, &lock_dir)
         })?;
     let title = codex_title(codex_home, &session_id);
-    Some(Resolved {
-        session_id,
-        name: None,
-        status: None,
-        cwd: term_platform::proc_scan::process_cwd(pid),
-        title,
-        source: AgentSessionSource::LockFile,
-    })
+    let mut resolved = file_session(session_id, pid, AgentSessionSource::LockFile);
+    resolved.title = title;
+    Some(resolved)
 }
 
 /// (1순위) 열어 둔 fd에서 직접 읽는다 — 확실한 근거다. 잠금 파일이 먼저고
@@ -513,6 +600,44 @@ mod tests {
              "kind":"interactive","entrypoint":"cli","name":"iyagi-7d","nameSource":"derived",
              "status":"idle","updatedAt":1789142700000}}"#
         )
+    }
+
+    #[test]
+    fn kimi_uses_only_a_unique_current_lock_with_saved_history() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let locks = home.join("locks/sessions");
+        fs::create_dir_all(&locks).unwrap();
+        let lock = |id: &str, pid: u32, started_at: u64| {
+            fs::write(
+                locks.join(format!("{id}.lock")),
+                format!(r#"{{"pid":{pid},"startedAt":{started_at}}}"#),
+            )
+            .unwrap();
+        };
+        let saved = |id: &str| {
+            let dir = home.join("sessions/wd_work").join(id);
+            fs::create_dir_all(dir.join("agents/main")).unwrap();
+            fs::write(dir.join("state.json"), b"{}").unwrap();
+            fs::write(dir.join("agents/main/wire.jsonl"), b"{}\n").unwrap();
+        };
+
+        lock("session_old", 42, 999_999);
+        saved("session_old");
+        lock("session_other", 43, 1_002_000);
+        saved("session_other");
+        lock("--unsafe", 42, 1_005_000);
+        lock("session_first", 42, 1_100_000);
+        assert_eq!(kimi_session_id(home, 42, 1000), None);
+        saved("session_first");
+        assert_eq!(kimi_session_id(home, 42, 1000).as_deref(), Some("session_first"));
+        assert_eq!(kimi_session_id(home, 43, 1000).as_deref(), Some("session_other"));
+
+        lock("session_next", 42, 1_200_000);
+        saved("session_next");
+        assert_eq!(kimi_session_id(home, 42, 1000), None);
+        fs::remove_file(locks.join("session_first.lock")).unwrap();
+        assert_eq!(kimi_session_id(home, 42, 1000).as_deref(), Some("session_next"));
     }
 
     // -- Claude 레지스트리 ---------------------------------------------------
@@ -949,6 +1074,11 @@ mod tests {
             None
         );
         assert_eq!(observed_program(&brief(1, None), "claude"), None);
+        assert_eq!(
+            observed_program(&brief(1, Some("/opt/bin/kimi-code")), "kimi").as_deref(),
+            Some("/opt/bin/kimi-code")
+        );
+        assert!(observed_program(&brief(1, Some("/opt/bin/node")), "mcode").is_none());
     }
 
     #[test]

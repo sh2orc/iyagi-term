@@ -22,6 +22,8 @@ import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
 import type { AutomationDeleteParams } from "../../generated/AutomationDeleteParams";
 import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
+import type { AutomationFieldRequest } from "../../generated/AutomationFieldRequest";
+import { mockFieldReport } from "../daemon/mockFields";
 import type { ScheduleCancelParams } from "../../generated/ScheduleCancelParams";
 import type { ScheduleCreateParams } from "../../generated/ScheduleCreateParams";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
@@ -32,12 +34,14 @@ import type { HandoffController } from "./quickHandoff";
 import { gridLayout, makeLeaf } from "../terminal/splitTree";
 import { RpcClientError } from "../daemon/client";
 import { useAutomationStore } from "./automationStore";
+import { specFromForm } from "./automationForm";
 import { useScheduleStore } from "../schedule/scheduleStore";
 import { failedHistoryQuery, historyFilterCatalog, historyPageRecovery } from "./auditPages";
 import { AutomationPage, historyFilterOptions, HistoryFilterReset, HistoryPageReload, proposalTimelines, type AutomationPageClient } from "./AutomationPage";
 import { endTimeText } from "./automationSpec";
 import { AutomationBadge } from "./AutomationBadge";
 import { AutomationButton } from "./AutomationButton";
+import { AuditTools } from "./AuditTools";
 import { clearTerminalActivity, recordSessionOutput } from "../terminal/activity";
 
 let root: Root | null = null;
@@ -118,7 +122,17 @@ function fakeClient(list: AutomationListResult = { rules: [], history: [] }, ai:
     ),
     automationCreate: vi.fn(async ({ spec }: AutomationCreateParams) => ({ ...rule(), spec, targets: [] })),
     automationList: vi.fn(async () => list),
-    automationUpdate: vi.fn(async (_params: AutomationUpdateParams) => rule()),
+    automationUpdate: vi.fn(async (params: AutomationUpdateParams) => {
+      if (params.action !== "fire_now" || !params.request_id) return { ...rule(), rule_id: params.rule_id };
+      const ids = params.expected_session_ids ?? ["sess-a"];
+      return {
+        ...rule(), rule_id: params.rule_id,
+        targets: ids.map(session_id => ({
+          session_id, phase: "watching" as const, fires: 0,
+          manual_fire: { request_id: params.request_id!, status: "pending" as const, target_count: ids.length },
+        })),
+      };
+    }),
     automationDelete: vi.fn(async (_params: AutomationDeleteParams) => ({ deleted: true })),
     scheduleCreate: vi.fn(async (_params: ScheduleCreateParams) => ({ schedule_id: "sch-1" })),
     scheduleList: vi.fn(async (): Promise<ScheduledCommand[]> => []),
@@ -184,6 +198,15 @@ function buttonByText(el: HTMLElement, text: string): HTMLButtonElement | undefi
   return [...el.querySelectorAll("button")].find((button) => button.textContent?.trim() === text);
 }
 
+function linkedDescriptions(control: Element): string[] {
+  const ids = control.getAttribute("aria-describedby")?.split(/\s+/) ?? [];
+  return ids.map(id => {
+    const description = document.getElementById(id);
+    expect(description, id).not.toBeNull();
+    return description!.textContent ?? "";
+  });
+}
+
 /** 화면을 떠난다 — 다른 화면으로 가면 AutomationPage가 사라진다. */
 function leave(): void {
   act(() => root?.unmount());
@@ -226,12 +249,64 @@ afterEach(() => {
   root = null;
   container?.remove();
   container = null;
-  useAutomationStore.setState({ rules: [], history: [], loaded: false, unsupported: false, error: null, draft: null });
+  useAutomationStore.setState({ rules: [], reviewRequests: [], history: [], loaded: false, unsupported: false, error: null, draft: null });
   useScheduleStore.setState({ items: [], loaded: false, loadError: false });
   useHandoffRules.setState({ rules: {} });
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+function confirmationKey(key: string, options: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options });
+  act(() => { document.activeElement!.dispatchEvent(event); });
+  return event.defaultPrevented;
+}
+
+describe("기록 관리 확인창", () => {
+  it.each(["clear", "apply"] as const)("%s 확인창은 취소에서 시작하고 두 방향을 순환한 뒤 호출 단추로 돌아간다", async action => {
+    const manage = vi.fn(async () => 1);
+    const client = { ...fakeClient(), automationHistoryManage: manage };
+    const host = document.body.appendChild(document.createElement("div"));
+    container = host;
+    root = createRoot(host);
+    act(() => root!.render(<AuditTools client={client} filter={{}} reload={vi.fn()} page={{
+      history: [], total: 2, matched: 2, pending_save: false, retention_days: 0, revision: "test",
+      next_before: null, catalog: [], catalog_next: null,
+    }} />));
+    const period = host.querySelector("select")!;
+    expect(host.querySelector("label")!.htmlFor).toBe(period.id);
+    act(() => {
+      period.value = "7";
+      period.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const opener = buttonByText(host, t(`automation.history.${action}`))!;
+    expect(opener.getAttribute("aria-haspopup")).toBe("dialog");
+    await click(opener);
+    const dialog = host.querySelector<HTMLDialogElement>("dialog[open]")!;
+    const [cancel, confirm] = dialog.querySelectorAll("button");
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    expect(document.getElementById(dialog.getAttribute("aria-labelledby")!)?.textContent).toBe(opener.textContent);
+    expect(linkedDescriptions(confirm)).toEqual([dialog.querySelector("p")!.textContent]);
+    expect(linkedDescriptions(dialog)).toEqual(linkedDescriptions(confirm));
+    expect(document.activeElement).toBe(cancel);
+    for (const shiftKey of [false, true]) {
+      expect(confirmationKey("Tab", { shiftKey })).toBe(true);
+      expect(document.activeElement).toBe(confirm);
+      expect(confirmationKey("Tab", { shiftKey })).toBe(true);
+      expect(document.activeElement).toBe(cancel);
+    }
+    confirmationKey("Escape", { isComposing: true });
+    expect(dialog.open).toBe(true);
+    expect(confirmationKey("Escape")).toBe(true);
+    expect(dialog.open).toBe(false);
+    expect(document.activeElement).toBe(opener);
+    await click(opener);
+    act(() => { dialog.dispatchEvent(new Event("cancel", { cancelable: true })); });
+    expect(dialog.open).toBe(false);
+    expect(document.activeElement).toBe(opener);
+    expect(manage).not.toHaveBeenCalled();
+  });
 });
 
 describe("터미널 자동 입력 배지", () => {
@@ -272,6 +347,31 @@ describe("터미널 자동 입력 배지", () => {
 });
 
 describe("AutomationPage", () => {
+  it("대상별 작업 요약과 최근 지시의 추정 결과를 펼쳐 본다", async () => {
+    const ai = rule({
+      spec: { ...rule().spec, writer: { goal: "파서 복구" }, text: "" },
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 2, progress: {
+        completed: "원인 확인", remaining: "빈 줄 처리", blocker: "누락된 분기",
+        basis: "빈 줄에서 중단", strategy_change: true, steps: [
+          { instruction: "실패 위치 확인", submitted: true, outcome: "success" },
+          { instruction: "빈 줄 분기 추가", submitted: false, outcome: "unknown" },
+        ],
+      } }],
+    });
+    const el = await render(fakeClient({ rules: [ai], history: [] }));
+    const panel = el.querySelector<HTMLDetailsElement>(".automation-work-progress")!;
+    expect(panel.open).toBe(false);
+    expect(panel.querySelector("dl, ol")).toBeNull();
+    expect(panel.textContent).not.toContain("실패 위치 확인");
+    await click(panel.querySelector("summary")!);
+    expect(panel.open).toBe(true);
+    for (const text of ["파서 복구", "원인 확인", "빈 줄 처리", "누락된 분기", "빈 줄에서 중단",
+      t("automation.progress.strategy"), t("automation.progress.success"),
+      t("automation.progress.typed"), "빈 줄 분기 추가"]) {
+      expect(panel.textContent).toContain(text);
+    }
+  });
+
   it.each([
     ["2026-03-08T01:59:55-05:00", "2026-03-08T03:00:05.625-04:00"],
     ["2026-11-01T01:59:55-04:00", "2026-11-01T01:00:05.625-05:00"],
@@ -289,6 +389,28 @@ describe("AutomationPage", () => {
     expect(card.querySelector(".automation-rule-meta")?.textContent).toContain(
       t("automation.trigger.every", { time: t("schedule.duration.s", { n: 10.625 }) }),
     );
+  });
+
+  it("예약된 한도 재연결은 멈춘 대상에도 카운트다운을 보이고 승인 대기에는 보이지 않는다", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    const retryAt = 1_005_000;
+    const quota = rule({
+      spec: { ...rule().spec, text: "", writer: { goal: "한도 복구" } },
+      targets: [
+        { session_id: "sess-a", phase: "paused", reason_code: "ai-quota", fires: 0, next_fire_at_ms: retryAt },
+        { session_id: "sess-b", phase: "held", reason_code: "cli-quota", fires: 0, next_fire_at_ms: retryAt },
+        { session_id: "sess-c", phase: "paused", reason_code: "ai-approval", review_status: "pending", fires: 0, next_fire_at_ms: retryAt },
+      ],
+    });
+    const el = await render(fakeClient({ rules: [quota], history: [] }));
+    const rows = el.querySelectorAll(".automation-target");
+    const countdown = t("automation.list.next", { time: t("schedule.duration.s", { n: 5 }) });
+    expect(rows[0].querySelector(".automation-target-when")?.textContent).toBe(countdown);
+    expect(rows[1].querySelector(".automation-target-when")?.textContent).toBe(countdown);
+    expect(rows[2].querySelector(".automation-target-when")).toBeNull();
+
+    act(() => useAutomationStore.setState({ rules: [{ ...quota, status: "paused" }] }));
+    expect(el.querySelector(".automation-target-when")).toBeNull();
   });
 
   it("AI 규칙의 한도 전환 선택을 해당 규칙과 터미널에 연결한다", async () => {
@@ -312,11 +434,14 @@ describe("AutomationPage", () => {
     expect(el.querySelector<HTMLInputElement>('input[name="automation-agents"][value="anyAi"]')?.checked).toBe(true);
     expect(el.querySelector<HTMLInputElement>('input[name="automation-trigger"][value="agent_done"]')?.checked).toBe(true);
     expect(el.textContent).toContain(t("automation.form.agentDone.hint"));
+    expect(el.querySelector<HTMLInputElement>("#automation-protected")?.checked).toBe(false);
     expect(el.querySelector("#automation-idle")).toBeNull();
 
     await click(el.querySelector('input[name="automation-trigger"][value="idle"]'));
     await click(buttonByText(el, t("automation.form.preset.continue")));
     setValue(el.querySelector("#automation-idle"), "3");
+    expect(linkedDescriptions(el.querySelector("#automation-idle")!)).toContain(t("automation.form.idle.hint"));
+    expect(linkedDescriptions(el.querySelector("#automation-stall")!)).toContain(t("automation.form.stallLimit.hint"));
     setValue(el.querySelector("#automation-stop"), "ALL DONE");
     await click(el.querySelector('button[type="submit"]'));
 
@@ -330,6 +455,7 @@ describe("AutomationPage", () => {
         text: "continue",
         steps: null,
         writer: null,
+        protected: false,
         submit: true,
         stop_phrase: "ALL DONE",
         max_fires: null,
@@ -467,6 +593,22 @@ describe("AutomationPage", () => {
     expect(client.automationCreate.mock.calls[1]).toEqual(client.automationCreate.mock.calls[0]);
   });
 
+  it("구 데몬이 보호 규칙 저장을 거절하면 직접 전송으로 재시도하지 않고 초안을 남긴다", async () => {
+    const client = fakeClient();
+    client.automationCreate.mockRejectedValueOnce(
+      new RpcClientError("INVALID_ARGUMENT", 'unknown method "automation.create_protected"'),
+    );
+    const el = await render(client);
+    await click(el.querySelector("#automation-protected"));
+    await click(buttonByText(el, t("automation.form.preset.continue")));
+    await click(el.querySelector('button[type="submit"]'));
+    expect(client.automationCreate).toHaveBeenCalledTimes(1);
+    expect(client.automationCreate.mock.calls[0][0].spec.protected).toBe(true);
+    expect(el.querySelector(".automation-form-actions [role=alert]")?.textContent)
+      .toContain(t("automation.error.protectionUnsupported"));
+    expect(useAutomationStore.getState().draft?.protected).toBe(true);
+  });
+
   it("생성 응답이 끊기면 초안을 유지하고 새로 읽은 규칙 목록에서 처리 결과를 확인하도록 안내한다", async () => {
     const client = fakeClient();
     const el = await render(client);
@@ -481,6 +623,32 @@ describe("AutomationPage", () => {
     expect(el.querySelector(".automation-rule")?.textContent).toContain(saved.spec.name);
     expect(useAutomationStore.getState().draft?.text).toBeTruthy();
     expect(client.automationCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("반복·Enter 설정만 바꿔도 화면을 나갔다 돌아오면 이어 쓰고 취소로 지운다", async () => {
+    const client = fakeClient();
+    let el = await render(client);
+    expect(useAutomationStore.getState().draft).toBeNull();
+    expect(buttonByText(el.querySelector<HTMLElement>(".automation-form")!, t("automation.form.cancel"))).toBeUndefined();
+    await click(el.querySelector('input[name="automation-trigger"][value="every"]'));
+    setValue(el.querySelector("#automation-every"), "3");
+    const submit = [...el.querySelectorAll<HTMLLabelElement>("label")]
+      .find((label) => label.textContent === t("automation.form.submit"))!
+      .querySelector<HTMLInputElement>("input")!;
+    await click(submit);
+    expect(useAutomationStore.getState().draft).toMatchObject({ trigger: "every", everyValue: "3", submit: false });
+
+    leave();
+    el = await render(client);
+    expect(el.querySelector<HTMLInputElement>('input[name="automation-trigger"][value="every"]')?.checked).toBe(true);
+    expect(el.querySelector<HTMLInputElement>("#automation-every")?.value).toBe("3");
+    const restoredSubmit = [...el.querySelectorAll<HTMLLabelElement>("label")]
+      .find((label) => label.textContent === t("automation.form.submit"))!
+      .querySelector<HTMLInputElement>("input")!;
+    expect(restoredSubmit.checked).toBe(false);
+    await click(buttonByText(el.querySelector<HTMLElement>(".automation-form")!, t("automation.form.cancel")));
+    expect(useAutomationStore.getState().draft).toBeNull();
+    expect(el.querySelector<HTMLInputElement>('input[name="automation-trigger"][value="agent_done"]')?.checked).toBe(true);
   });
 
   it("Codex 터미널에서 AI 작성을 고르면 그 세션의 응답 완료를 조건으로 규칙을 만든다", async () => {
@@ -837,6 +1005,11 @@ describe("AutomationPage", () => {
     expect(search.value).toBe("build");
     expect(side.querySelector(".automation-rule-title")).toBeNull();
     expect(side.textContent).toContain(t("automation.list.noMatches"));
+    const imeEscape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    Object.defineProperty(imeEscape, "keyCode", { value: 229 });
+    act(() => { search.dispatchEvent(imeEscape); });
+    expect(search.value).toBe("build");
+    expect(document.activeElement).toBe(search);
     act(() => { search.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
     expect(search.value).toBe("");
     expect(document.activeElement).toBe(search);
@@ -1316,6 +1489,81 @@ describe("AutomationPage", () => {
     expect(postMessage.mock.calls).toEqual([[[source.rule_id]]]);
   });
 
+  it.each(["expired", "unconfirmed", "submitted", "inserted", "rejected"] as const)(
+    "재시작한 규칙의 %s 결과를 읽을 수 있고 옛 승인과 입력은 복원하지 않는다", async outcome => {
+      const ended = { ...rule({ status: "ended", ended_reason: "daemon-restart", targets: [] }),
+        execution_revision: "36893488147419103232", recovered_approval: outcome };
+      const client = fakeClient({ rules: [ended], history: [] });
+      const el = await render(client);
+      const notice = [...el.querySelectorAll('.automation-rule [role="status"]')]
+        .find(item => item.textContent === t(`automation.recovered.${outcome}`));
+      expect(notice?.getAttribute("aria-atomic")).toBe("true");
+      expect(buttonByText(el, t("automation.review.approve"))).toBeUndefined();
+      expect(client.automationUpdate).not.toHaveBeenCalled();
+    },
+  );
+
+  it("중단·재개·승인·취소의 실행 버전이 바뀔 때만 탭에 규칙 ID를 보낸다", async () => {
+    const postMessage = vi.fn();
+    vi.stubGlobal("BroadcastChannel", class { postMessage = postMessage; close = vi.fn(); });
+    const ai = {
+      ...rule({ spec: { ...rule().spec, writer: { goal: "private" }, text: "" } }),
+      status: "paused" as const, execution_revision: "paused-1",
+    };
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    const resumed = { ...ai, status: "active" as const, execution_revision: "resumed-1" };
+    client.automationList.mockResolvedValue({ rules: [resumed], history: [] });
+    client.automationUpdate.mockResolvedValueOnce(resumed);
+    await click(buttonByText(el, t("automation.list.resume")));
+    expect(client.automationUpdate.mock.calls).toEqual([[
+      { rule_id: ai.rule_id, action: "resume", expected_execution_revision: "paused-1" },
+    ]]);
+    const publish = (execution_revision: string, reason_code: string, review_id?: string) => {
+      const next = { ...resumed, execution_revision, targets: [{ ...ai.targets[0], reason_code, review_id }] };
+      act(() => useAutomationStore.setState({ rules: [next] }));
+    };
+    publish("approved", "approved");
+    publish("interrupted", "ai-focus-changed", "private-token");
+    publish("cancelled", "ai-turn-cancelled");
+    publish("cancelled", "ai-turn-cancelled");
+    expect(postMessage.mock.calls).toEqual(Array.from({ length: 4 }, () => [[ai.rule_id]]));
+  });
+
+  it("다른 탭의 재개를 확인하는 중에 도착한 이전 조회는 새 상태나 입력을 덮지 않는다", async () => {
+    let receive!: (event: { data: string[] }) => void;
+    vi.stubGlobal("BroadcastChannel", class {
+      postMessage = vi.fn();
+      close = vi.fn();
+      set onmessage(handler: typeof receive) { receive = handler; }
+    });
+    const ai = { ...rule({ status: "paused", spec: { ...rule().spec, writer: { goal: "review" }, text: "" } }),
+      execution_revision: "v1" };
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    const resume = buttonByText(el, t("automation.list.resume"))!;
+    const search = el.querySelector<HTMLInputElement>('.automation-side input[type="search"]')!;
+    setValue(search, "nudge");
+    let old!: () => void;
+    let latest!: () => void;
+    client.automationList.mockImplementationOnce(() => new Promise(resolve => {
+      old = () => resolve({ rules: [{ ...ai, status: "ended", execution_revision: "stale" }], history: [] });
+    })).mockImplementationOnce(() => new Promise(resolve => {
+      latest = () => resolve({ rules: [{ ...ai, status: "active", execution_revision: "v2" }], history: [] });
+    }));
+    const pending = useAutomationStore.getState().refresh(client);
+    act(() => receive({ data: [ai.rule_id] }));
+    expect(resume.disabled).toBe(true);
+    await click(resume);
+    await act(async () => { old(); await pending; });
+    expect(useAutomationStore.getState().rules[0]).toMatchObject({ status: "paused", execution_revision: "v1" });
+    await act(async () => latest());
+    expect(useAutomationStore.getState().rules[0]).toMatchObject({ status: "active", execution_revision: "v2" });
+    expect(buttonByText(el, t("automation.list.resume"))).toBeUndefined();
+    expect(search.value).toBe("nudge");
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
   it("재조회 중 같은 규칙의 변경 알림이 겹쳐도 최신 설정을 확인할 때까지 실행을 막는다", async () => {
     let receive!: (event: { data: unknown }) => void;
     vi.stubGlobal("BroadcastChannel", class {
@@ -1466,7 +1714,74 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });
 
-  it.each(["ai-owner-changed", "ai-shell-changed", "ai-input-cancelled", "ai-input-changed"] as const)("작성 중 소유권이 바뀌면 원래 대상에만 미전송을 알리고 자동으로 재시도하지 않는다 (%s)", async reason => {
+  it.each(["resume", "cancel"] as const)("터미널 전환 후 중단한 대상과 해당 실행에만 결정을 보낸다 (%s)", async choice => {
+    const ai = {
+      ...rule({ targets: [
+        { session_id: "sess-a", phase: "paused", reason_code: "ai-focus-changed", review_id: "turn-1", fires: 0 },
+        { session_id: "sess-b", phase: "watching", fires: 0 },
+      ] }),
+      spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
+      rule_revision: "rev2",
+    };
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    const rows = el.querySelectorAll<HTMLElement>(".automation-target");
+    const label = t(`automation.interruption.${choice}`);
+    const action = buttonByText(rows[0], label)!;
+    expect(action.getAttribute("aria-label")).toContain(label);
+    expect(linkedDescriptions(action)).toEqual([
+      t("automation.reason.ai-focus-changed"), t("automation.interruption.hint"),
+    ]);
+    expect(buttonByText(rows[1], label)).toBeUndefined();
+    expect(buttonByText(el, t("automation.list.resume"))).toBeUndefined();
+    await click(action);
+    expect(client.automationUpdate.mock.calls).toEqual([[
+      { rule_id: ai.rule_id, session_id: "sess-a", expected_rule_revision: "rev2",
+        review_id: "turn-1", action: `${choice}_interrupted` },
+    ]]);
+  });
+
+  it.each(["resume", "cancel"] as const)("다른 창에서 중단 상태가 바뀌면 사라진 %s 버튼의 초점만 해당 터미널 상태로 돌린다", async choice => {
+    const target = { session_id: "sess-b", phase: "paused" as const, reason_code: "ai-focus-changed", review_id: "turn-1", fires: 0 };
+    const other = { session_id: "sess-a", phase: "watching" as const, fires: 0 };
+    const ai = {
+      ...rule({ targets: [other, target] }),
+      spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
+      rule_revision: "rev2",
+    };
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    const refresh = (next: AutomationRule["targets"][number]) =>
+      act(() => useAutomationStore.setState({ rules: [{ ...ai, targets: [other, next] }] }));
+    const action = () => buttonByText(el, t(`automation.interruption.${choice}`))!;
+    const phase = el.querySelectorAll<HTMLElement>(".automation-target .automation-phase")[1];
+    const original = action();
+    original.focus();
+    refresh({ ...target });
+    expect(document.activeElement).toBe(original);
+    // 같은 위치의 새 실행을 연속 Enter로 재개하거나 취소할 수 없어야 한다.
+    const next = { ...target, reason_code: "ai-input-changed", review_id: "turn-2" };
+    refresh(next);
+    expect(document.activeElement).toBe(phase);
+    expect(linkedDescriptions(phase)).toEqual([t("automation.reason.ai-input-changed")]);
+    expect(linkedDescriptions(action())).toEqual([t("automation.reason.ai-input-changed"), t("automation.interruption.hint")]);
+    action().focus();
+    const watching = { ...other, session_id: target.session_id };
+    refresh(watching);
+    expect(document.activeElement).toBe(phase);
+    expect(phase.getAttribute("aria-live")).toBe("polite");
+    expect(phase.getAttribute("aria-label")).toContain(t("automation.phase.watching"));
+    expect(phase.hasAttribute("aria-describedby")).toBe(false);
+    refresh(target);
+    action().focus();
+    const pause = buttonByText(el, t("automation.list.pause"))!;
+    pause.focus();
+    refresh(watching);
+    expect(document.activeElement).toBe(pause);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each(["ai-owner-changed", "ai-shell-changed", "ai-input-cancelled", "ai-input-changed", "ai-focus-changed"] as const)("작성 중 소유권이 바뀌면 원래 대상에만 미전송을 알리고 자동으로 재시도하지 않는다 (%s)", async reason => {
     const target = { session_id: "sess-a", phase: "watching" as const, fires: 0 };
     const other = { ...target, session_id: "sess-b" };
     const ai = rule({
@@ -1487,6 +1802,42 @@ describe("AutomationPage", () => {
     expect(buttonByText(el, t("notifications.action.copyDraft"))).toBeUndefined();
     refresh({ ...ai, targets: [other, target] });
     expect(el.querySelector('.automation-target [role="alert"]')).toBeNull();
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("복귀 단추에서 실행 줄의 검토·중단을 양방향으로 탐색하고 양 끝에서는 Tab을 가두지 않는다", async () => {
+    const ai = {
+      ...rule({ targets: [{ session_id: "sess-a", phase: "watching", fires: 0, reason_code: "ai-writing", in_flight: true }] }),
+      spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
+      rule_revision: "rev1",
+    };
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    const back = el.querySelector<HTMLButtonElement>(".automation-return")!;
+    const bar = el.querySelector<HTMLElement>(".automation-run-bar")!;
+    const [review, stop] = bar.querySelectorAll("button");
+    const tab = (shiftKey = false) => {
+      const event = new KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true, cancelable: true });
+      act(() => { document.activeElement!.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    back.focus();
+    expect(tab(true)).toBe(false);
+    expect(tab()).toBe(true);
+    expect(document.activeElement).toBe(review);
+    expect(tab()).toBe(true);
+    expect(document.activeElement).toBe(stop);
+    expect(tab()).toBe(false);
+    expect(tab(true)).toBe(true);
+    expect(document.activeElement).toBe(review);
+    expect(tab(true)).toBe(true);
+    expect(document.activeElement).toBe(back);
+    review.disabled = true;
+    expect(tab()).toBe(true);
+    expect(document.activeElement).toBe(stop);
+    back.focus();
+    bar.style.display = "none";
+    expect(tab()).toBe(false);
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });
 
@@ -1582,6 +1933,13 @@ describe("AutomationPage", () => {
     };
     await check("other", 1);
     expect(el.textContent).toContain(t("automation.recovery.unconfirmed"));
+    await click(el.querySelector(".automation-recovery-row button"));
+    const card = el.querySelector(".automation-rule")!;
+    expect(document.activeElement).toBe(card);
+    expect(card.getAttribute("aria-label")).toBe(ai.spec.name);
+    const descriptions = card.getAttribute("aria-describedby")!.split(" ").map(id => document.getElementById(id)!.textContent);
+    expect(descriptions).toContain(t("automation.recovery.unconfirmed"));
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
     await check(request, 2);
     expect(el.textContent).toContain(t("automation.recovery.unconfirmed"));
     await check(request, 1);
@@ -1590,6 +1948,34 @@ describe("AutomationPage", () => {
     await click(send());
     await click(buttonByText(el, t("automation.recovery.dismiss")));
     expect(send().disabled).toBe(false);
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("영수증 없는 접수 응답도 미해결 요청을 유지하고 복원 뒤 결과를 확인해야 새 실행을 허용한다", async () => {
+    const target = { session_id: "sess-a", phase: "watching" as const, fires: 0 };
+    const ai = {
+      ...rule({ targets: [target] }),
+      spec: { ...rule().spec, writer: { goal: "목표" }, text: "" }, rule_revision: "rev",
+    };
+    const client = fakeClient({ rules: [ai], history: [] });
+    client.automationUpdate.mockResolvedValueOnce(ai);
+    let el = await render(client);
+    await click(buttonByText(el, t("automation.list.fireNow")));
+    const request = client.automationUpdate.mock.calls[0][0].request_id!;
+    expect(localStorage.getItem(`iyagi.automation.unconfirmed.${ai.rule_id}`)).toBe(request);
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.recovery.unconfirmed"));
+    expect(buttonByText(el, t("automation.list.fireNow"))?.disabled).toBe(true);
+
+    leave();
+    el = await render(client);
+    expect(el.textContent).toContain(t("automation.recovery.unconfirmed"));
+    client.automationList.mockResolvedValue({ rules: [{ ...ai, targets: [{
+      ...target, fires: 1, manual_fire: { request_id: request, status: "completed", target_count: 1 },
+    }] }], history: [] });
+    await click(buttonByText(el, t("automation.recovery.check")));
+    expect(el.textContent).toContain(t("automation.recovery.completed"));
+    await click(buttonByText(el, t("automation.recovery.dismiss")));
+    expect(buttonByText(el, t("automation.list.fireNow"))?.disabled).toBe(false);
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
   });
 
@@ -1881,9 +2267,28 @@ describe("AutomationPage", () => {
     const el = await render(client);
     const row = el.querySelector<HTMLElement>(".automation-target")!;
     expect(row.querySelector('[role="status"]')?.textContent).toContain(t("automation.target.promptChanged"));
+    await click(el.querySelector(".automation-recovery-row button"));
+    expect(document.activeElement).toBe(row);
+    const phase = document.getElementById(row.getAttribute("aria-labelledby")!)!;
+    expect(phase.getAttribute("aria-label")).toContain(ai.spec.name);
+    expect(phase.getAttribute("aria-label")).toContain(row.querySelector(".automation-target-name")!.textContent);
+    const draft = document.getElementById(row.getAttribute("aria-describedby")!)!;
+    expect(draft.textContent).toContain(t("automation.target.promptChanged"));
+    expect(draft.textContent).not.toContain(event.text);
+    expect(row.querySelector('[role="note"]')).toBeNull();
+    expect(writeText).not.toHaveBeenCalled();
+    expect(client.automationUpdate).not.toHaveBeenCalled();
     expect(buttonByText(row, t("notifications.action.copyDraft"))).toBeUndefined();
     await click(buttonByText(row, t("automation.draft.reviewStale")));
-    expect(row.querySelector('[role="note"]')?.textContent).toContain(event.text);
+    const note = row.querySelector('[role="note"]')!;
+    expect(note.textContent).toContain(event.text);
+    expect(document.activeElement).toBe(note);
+    expect(buttonByText(row, t("automation.draft.copyStale"))?.getAttribute("aria-describedby")).toBe(note.id);
+    act(() => { note.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+    expect(useWorkbenchStore.getState().page).toBe("automation");
+    expect(row.querySelector('[role="note"]')).toBeNull();
+    expect(document.activeElement).toBe(buttonByText(row, t("automation.draft.reviewStale")));
+    expect(buttonByText(row, t("automation.draft.copyStale"))).toBeUndefined();
     expect(writeText).not.toHaveBeenCalled();
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });
@@ -1899,8 +2304,22 @@ describe("AutomationPage", () => {
     const row = el.querySelector<HTMLElement>(".automation-target")!;
 
     await click(buttonByText(row, t("notifications.action.reviewDraft")));
+    const close = buttonByText(row, t("automation.draft.closeReview"))!;
+    expect(close.getAttribute("aria-keyshortcuts")).toBe("Escape");
+    close.focus();
+    await click(close);
+    expect(document.activeElement).toBe(buttonByText(row, t("notifications.action.reviewDraft")));
+    expect(row.querySelector('[role="note"]')).toBeNull();
+    expect(writeText).not.toHaveBeenCalled();
+    await click(buttonByText(row, t("notifications.action.reviewDraft")));
     act(() => useAutomationStore.setState({ rules: [rule({ targets: [{ ...target, draft_stale: true }] })] }));
     expect(buttonByText(row, t("automation.draft.reviewStale"))).toBeTruthy();
+    expect(document.activeElement).toBe(row.querySelector(".automation-phase"));
+    act(() => useAutomationStore.setState({ rules: [rule({ targets: [target] })] }));
+    expect(row.querySelector('[role="note"]')).toBeNull();
+    expect(buttonByText(row, t("notifications.action.reviewDraft"))).toBeTruthy();
+    expect(buttonByText(row, t("notifications.action.copyReviewedDraft"))).toBeUndefined();
+    act(() => useAutomationStore.setState({ rules: [rule({ targets: [{ ...target, draft_stale: true }] })] }));
     await click(buttonByText(row, t("automation.draft.reviewStale")));
     expect(writeText).not.toHaveBeenCalled();
 
@@ -2119,18 +2538,21 @@ describe("AutomationPage", () => {
     const picked = (id: string) => el.querySelector(`#${id}`)?.textContent;
 
     const endInput = el.querySelector("#automation-end");
-    expect(endInput?.getAttribute("aria-describedby")).toBe("automation-end-picked");
+    expect(endInput?.hasAttribute("aria-describedby")).toBe(false);
     expect(picked("automation-end-picked")).toBeUndefined();
     setValue(endInput, "2026-12-09T07:00:30");
     await flush();
+    expect(endInput?.getAttribute("aria-describedby")).toBe("automation-end-picked");
     expect(picked("automation-end-picked")).toMatch(end);
     setValue(endInput, "");
     await flush();
+    expect(endInput?.hasAttribute("aria-describedby")).toBe(false);
     expect(picked("automation-end-picked")).toBeUndefined();
 
     await click(el.querySelector('input[name="automation-trigger"][value="once"]'));
     setValue(el.querySelector("#automation-once"), "2026-12-08T15:45");
     await flush();
+    expect(el.querySelector("#automation-once")?.getAttribute("aria-describedby")).toBe("automation-once-picked");
     expect(picked("automation-once-picked")).toBe(
       new Date(2026, 11, 8, 15, 45).toLocaleString(language, { dateStyle: "full", timeStyle: "short" }));
     expect(picked("automation-once-picked")).toMatch(once);
@@ -2147,6 +2569,29 @@ describe("AutomationPage", () => {
     const meta = el.querySelector(".automation-rule")?.textContent ?? "";
     expect(meta).toContain(t("automation.list.endAt", { time: endTimeText(end, Date.now(), language) }));
     expect(meta).toMatch(until);
+  });
+
+  it.each(["covered", "visible", "footer"])("한 열 폼에서 만들기 막대에 가려진 초점만 본문 안으로 옮긴다 (%s)", async state => {
+    const el = await render(fakeClient());
+    const body = el.querySelector<HTMLElement>(".automation-body")!;
+    const form = el.querySelector<HTMLFormElement>(".automation-form")!;
+    const footer = form.querySelector<HTMLElement>(".automation-form-actions")!;
+    const button = form.querySelector<HTMLButtonElement>(state === "footer"
+      ? '.automation-form-actions button[type="submit"]' : ".automation-ai-intro button")!;
+    form.style.overflowY = "visible";
+    body.getBoundingClientRect = () => new DOMRect(0, 150, 375, 660);
+    Object.defineProperty(footer, "offsetHeight", { value: 90 });
+    button.getBoundingClientRect = () => new DOMRect(30, (state === "visible" ? 640 : 740) - body.scrollTop, 180, 36);
+    act(() => button.focus());
+    expect(document.activeElement).toBe(button);
+    expect(form.scrollTop).toBe(0);
+    if (state === "covered") {
+      const bounds = button.getBoundingClientRect();
+      expect(bounds.top).toBeGreaterThanOrEqual(body.getBoundingClientRect().top);
+      expect(bounds.bottom).toBeLessThanOrEqual(body.getBoundingClientRect().bottom - footer.offsetHeight);
+    } else {
+      expect(body.scrollTop).toBe(0);
+    }
   });
 
   it("폼 오류가 나면 아래 막대에 알리는 데서 그치지 않고 고칠 칸으로 초점을 옮겨 보이게 한다 — 고급 설정 안이면 펼친 뒤에", async () => {
@@ -2209,10 +2654,17 @@ describe("AutomationPage", () => {
     expect(alert()?.textContent).toBe(t("automation.error.interval"));
     expect(marked()).toEqual(["automation-every"]);
     expect(el.querySelector("#automation-every")?.getAttribute("aria-errormessage")).toBe(alert()?.id);
+    expect(el.querySelector("#automation-every")?.getAttribute("aria-describedby")).toBe(alert()?.id);
+    const unit = el.querySelector<HTMLSelectElement>("#automation-every-unit")!;
+    const unitLabel = el.querySelector<HTMLLabelElement>('label[for="automation-every-unit"]')!;
+    expect(unitLabel.htmlFor).toBe(unit.id);
+    expect(unitLabel.textContent).toContain(t("automation.form.every.label"));
+    expect(unitLabel.textContent).toContain(t("automation.form.unit"));
     // 칸을 고치면 오류와 함께 표시도 지워진다.
     setValue(el.querySelector("#automation-every"), "5");
     expect(alert()).toBeNull();
     expect(marked()).toEqual([]);
+    expect(el.querySelector("#automation-every")?.hasAttribute("aria-describedby")).toBe(false);
 
     // 같은 문구 오류라도 조건 문구가 멀쩡하면 고급 설정의 멈출 문구 칸이 표시된다.
     await click(el.querySelector('input[name="automation-trigger"][value="output"]'));
@@ -2220,6 +2672,8 @@ describe("AutomationPage", () => {
     setValue(el.querySelector("#automation-stop"), "ab");
     await click(el.querySelector('button[type="submit"]'));
     expect(marked()).toEqual(["automation-stop"]);
+    expect(el.querySelector("#automation-stop")?.getAttribute("aria-describedby")?.split(" "))
+      .toEqual([alert()?.id, "automation-stop-bytes"]);
     setValue(el.querySelector("#automation-stop"), "");
 
     // 칸 하나가 아닌 오류(터미널 목록)는 표시할 칸이 없다 — 앞 표시도 남지 않는다.
@@ -2302,10 +2756,11 @@ describe("AutomationPage", () => {
     expect(name()?.disabled).toBe(false);
   });
 
-  it("대상 상태와 다른 기록이 바뀌어도 기존 기록을 다시 그리지 않고 편집은 최신 규칙을 연다", async () => {
+  it("대상 상태와 다른 제안이 바뀌어도 기존 기록을 다시 그리지 않고 편집은 최신 규칙을 연다", async () => {
     const active = rule({ spec: { ...rule().spec, text: "", writer: { goal: "첫 목표" } } });
     const event = {
-      rule_id: active.rule_id, change: "fired" as const, at_ms: 3_000,
+      rule_id: active.rule_id, event_id: "first", change: "fired" as const, at_ms: 3_000,
+      audit: { proposal_id: "a", submit: true, trigger: "manual" },
     };
     const client = fakeClient({ rules: [active], history: [event] });
     const el = await render(client);
@@ -2317,7 +2772,7 @@ describe("AutomationPage", () => {
       ...active, spec: { ...active.spec, writer: { goal: "새 목표" } },
       targets: [{ ...active.targets[0], fires: 3 }],
     };
-    const other = { ...event, at_ms: 4_000 };
+    const other = { ...event, event_id: "second", at_ms: 4_000, audit: { ...event.audit, proposal_id: "b" } };
     client.automationList.mockResolvedValue({ rules: [updated], history: [other, structuredClone(event)] });
     await act(async () => { await useAutomationStore.getState().refresh(client); });
     expect(el.querySelectorAll(".automation-history-row")).toHaveLength(2);
@@ -2368,7 +2823,15 @@ describe("AutomationPage", () => {
     await openHistory(el);
     const edit = () => el.querySelector("button.automation-history-rule");
     await click(edit());
+    expect(document.activeElement).toBe(buttonByText(el, t("automation.history.keepDraft")));
+    expect(confirmationKey("Tab", { shiftKey: true })).toBe(true);
+    expect(document.activeElement).toBe(buttonByText(el, t("automation.history.replaceDraft")));
+    expect(confirmationKey("Escape")).toBe(true);
+    expect(document.activeElement).toBe(edit());
+    expect(goal().value).toBe("작성 중");
+    await click(edit());
     await click(buttonByText(el, t("automation.history.keepDraft")));
+    expect(document.activeElement).toBe(edit());
     expect(goal().value).toBe("작성 중");
     await click(edit());
     act(() => useAutomationStore.setState({
@@ -2496,7 +2959,7 @@ describe("AutomationPage", () => {
     expect(side.textContent).toContain(t("automation.list.count", { n: 1 }));
   });
 
-  it("32개 대상에서 다음 실행 시각이 없는 행은 초당 다시 계산하지 않고 카운트다울만 갱신한다", async () => {
+  it("32개 대상 중 카운트다운 한 곳만 갱신하고 해당 행의 전환 정보도 다시 계산하지 않는다", async () => {
     vi.useFakeTimers();
     try {
       const ids = Array.from({ length: 32 }, (_, index) => `p${index}`);
@@ -2536,7 +2999,8 @@ describe("AutomationPage", () => {
       const before = el.querySelector(".automation-target-when")?.textContent;
       source.mockClear();
       await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
-      expect(source).toHaveBeenCalledTimes(1);
+      expect(source).not.toHaveBeenCalled();
+      expect(before).toBeTruthy();
       expect(el.querySelector(".automation-target-when")?.textContent).not.toBe(before);
     } finally {
       leave();
@@ -2866,7 +3330,59 @@ describe("AutomationPage", () => {
     expect(el.querySelector('.automation-form [role="alert"]')?.textContent).toBe(limit);
   });
 
-  it("실행 중인 규칙이 둘 이상이면 모두 멈춤으로 한 번에 세우고, 일부가 실패하면 몇 개가 왜 남았는지 알린다", async () => {
+  it("모두 재개는 멈춘 규칙마다 한 번만 요청하고 키보드 초점을 목록으로 옮긴다", async () => {
+    const list = { rules: [rule({ status: "paused" }), rule({ rule_id: "r-2", status: "paused" })], history: [] };
+    const client = fakeClient(list);
+    client.automationUpdate.mockImplementation(async ({ rule_id }) => {
+      const resumed = rule({ rule_id });
+      list.rules = list.rules.map(current => current.rule_id === rule_id ? resumed : current);
+      return resumed;
+    });
+    const el = await render(client);
+    const resume = el.querySelector<HTMLButtonElement>(".automation-resume-all")!;
+    resume.focus();
+    await act(async () => {
+      resume.click();
+      resume.click();
+    });
+    await flush();
+    expect(client.automationUpdate.mock.calls).toEqual([
+      [{ rule_id: "r-1", action: "resume" }],
+      [{ rule_id: "r-2", action: "resume" }],
+    ]);
+    expect(el.querySelector(".automation-resume-all")).toBeNull();
+    expect(el.querySelector(".automation-stop-all")).not.toBeNull();
+    expect(document.activeElement).toBe(el.querySelector('.automation-side input[type="search"]'));
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.list.resumedAll", { n: 2 }));
+  });
+
+  it("상단에서 모두 멈춤을 탭하면 검색 칸을 열지 않고 응답을 기다리는 동안 중복 요청을 막는다", async () => {
+    const active = rule();
+    const list = { rules: [active], history: [] };
+    const client = fakeClient(list);
+    let finish!: (value: AutomationRule) => void;
+    client.automationUpdate.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const el = await render(client);
+    const buttons = el.querySelectorAll<HTMLButtonElement>(".automation-stop-all");
+    expect(buttons).toHaveLength(1);
+    const pause = buttons[0];
+    expect(pause.closest(".automation-header")).not.toBeNull();
+    pause.focus();
+    act(() => {
+      pause.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+      pause.click();
+    });
+    expect(pause.disabled).toBe(true);
+    expect(document.activeElement).toBe(el.querySelector("#automation-title"));
+    expect(client.automationUpdate.mock.calls).toEqual([[{ rule_id: active.rule_id, action: "pause" }]]);
+    list.rules = [{ ...active, status: "paused" }];
+    await act(async () => { finish(list.rules[0]); });
+    await flush();
+    expect(el.querySelector(".automation-stop-all")).toBeNull();
+    expect(document.activeElement).toBe(el.querySelector("#automation-title"));
+  });
+
+  it("실행 중인 규칙을 모두 멈춤으로 한 번에 세우고, 일부가 실패하면 몇 개가 왜 남았는지 알린다", async () => {
     // AI가 여러 터미널에 잘못 보내는 동안 카드마다 멈춤을 눌러야 했다.
     const rules = [
       rule(),
@@ -2877,7 +3393,9 @@ describe("AutomationPage", () => {
     const client = fakeClient({ rules, history: [] });
     const el = await render(client);
     const pauseAll = () => buttonByText(el, t("automation.list.pauseAll", { n: 2 }));
+    pauseAll()?.focus();
     await click(pauseAll());
+    expect(document.activeElement).toBe(el.querySelector('.automation-side input[type="search"]'));
     expect(client.automationUpdate.mock.calls).toEqual([
       [{ rule_id: "r-1", action: "pause" }],
       [{ rule_id: "r-2", action: "pause" }],
@@ -2900,7 +3418,43 @@ describe("AutomationPage", () => {
     container?.remove();
     const single = await render(fakeClient({ rules: [rule(), rules[2]], history: [] }));
     expect([...single.querySelectorAll("button")].some((button) => button.textContent?.startsWith(
-      t("automation.list.pauseAll", { n: 1 }).split(" (")[0])), "실행 중인 규칙이 하나면 카드의 멈춤으로 충분하다").toBe(false);
+      t("automation.list.pauseAll", { n: 1 }).split(" (")[0])), "실행 중인 규칙이 하나여도 터미널 화면과 같은 전체 정지를 제공한다").toBe(true);
+  });
+
+  it("두 규칙의 실패를 따로 유지하고 다시 시도한 규칙만 지운다", async () => {
+    const client = fakeClient({ rules: [rule(), rule({ rule_id: "r-2" })], history: [] });
+    client.automationUpdate.mockRejectedValueOnce(new Error("first failure")).mockRejectedValueOnce(new Error("second failure"));
+    const el = await render(client);
+    const cards = el.querySelectorAll<HTMLElement>(".automation-rule");
+    const fire = (i: number) => click(buttonByText(cards[i], t("automation.list.fireNow")));
+    await fire(0);
+    await fire(1);
+    expect(cards[0].querySelector("[role=alert]")?.textContent).toContain("first failure");
+    expect(cards[1].querySelector("[role=alert]")?.textContent).toContain("second failure");
+    await fire(0);
+    expect(cards[0].querySelector("[role=alert]")).toBeNull();
+    expect(cards[1].querySelector("[role=alert]")?.textContent).toContain("second failure");
+  });
+
+  it("멈춘 규칙은 남아 있는 작성·재시도 이유를 현재 상태로 읽지 않고 미전송 입력은 알린다", async () => {
+    const paused = rule({
+      status: "paused",
+      spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
+      targets: [
+        { session_id: "sess-a", phase: "watching", fires: 0, reason_code: "ai-writing", in_flight: true },
+        { session_id: "sess-b", phase: "watching", fires: 1, reason_code: "ai-error", next_fire_at_ms: Date.now() + 5000 },
+        { session_id: "sess-c", phase: "paused", fires: 0, reason_code: "left-unsent" },
+        { session_id: "sess-d", phase: "paused", fires: 0, reason_code: "ai-approval", review_status: "pending", pending_text: "review" },
+      ],
+    });
+    const el = await render(fakeClient({ rules: [paused], history: [] }));
+    const phases = [...el.querySelectorAll(".automation-phase")].map(el => el.textContent);
+    expect(phases[0]).toContain(t("automation.target.rulePaused"));
+    expect(phases[1]).toContain(t("automation.target.rulePaused"));
+    expect(phases[2]).toContain(t("automation.reason.left-unsent"));
+    expect(phases[3]).toContain(t("automation.target.reviewPaused"));
+    expect(el.querySelector(".automation-target-when, [data-pending-review]")).toBeNull();
+    expect(buttonByText(el, t("automation.target.retry"))).toBeUndefined();
   });
 
   it("요청이 실패하면 방금 누른 규칙 카드 안에 alert로 남는다 — 목록을 스크롤해도 보이고 다시 실패하면 다시 읽힌다", async () => {
@@ -3022,6 +3576,228 @@ describe("AutomationPage", () => {
     expect(el.querySelector(".automation-once [role=alert]")?.textContent)
       .toBe(t("schedule.error.cancel", { message: "rpc timed out" }));
     expect(client.scheduleCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("최근 기록은 100건씩 펼쳐 대량 DOM을 한 번에 만들지 않고, 다시 열면 최신 100건부터 보인다", async () => {
+    const history = Array.from({ length: 250 }, (_, index) => ({
+      rule_id: "r-1", change: "fired" as const, session_id: "sess-a", name: "nudge", text: `step ${index}`, at_ms: 10_000 - index,
+    }));
+    const el = await render(fakeClient({ rules: [rule()], history }));
+    const rows = () => el.querySelectorAll(".automation-history-row");
+    await openHistory(el);
+    expect(rows()).toHaveLength(100);
+    expect(rows()[0].textContent).toContain("step 0");
+    const more = buttonByText(el, t("automation.history.more", { n: 100 }));
+    expect(more).toBeTruthy();
+    await click(more);
+    expect(rows()).toHaveLength(200);
+    await click(buttonByText(el, t("automation.history.more", { n: 50 })));
+    expect(rows()).toHaveLength(250);
+    expect(buttonByText(el, t("automation.history.more", { n: 50 }))).toBeUndefined();
+
+    const details = el.querySelector<HTMLDetailsElement>(".automation-history-disclosure")!;
+    act(() => {
+      details.open = false;
+      details.dispatchEvent(new Event("toggle"));
+    });
+    await flush();
+    await openHistory(el);
+    expect(rows()).toHaveLength(100);
+  });
+
+  it("카운트다운과 내용이 같은 조회는 최근 기록 행의 날짜 서식을 다시 계산하지 않는다", async () => {
+    vi.useFakeTimers();
+    const list = {
+      rules: [rule()],
+      history: [{ rule_id: "r-1", change: "fired" as const, session_id: "sess-a", name: "nudge", text: "continue", at_ms: 3_000 }],
+    };
+    const client = fakeClient(list);
+    const el = await render(client);
+    await openHistory(el);
+    const format = vi.spyOn(Date.prototype, "toLocaleString");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(format).not.toHaveBeenCalled();
+
+    client.automationList.mockResolvedValue(structuredClone(list));
+    await act(async () => { await useAutomationStore.getState().refresh(client); });
+    expect(format).not.toHaveBeenCalled();
+    expect(el.querySelectorAll(".automation-history-row")).toHaveLength(1);
+  });
+
+  it.each([true, false])("기록 필터 초기화 후 키보드 초점은 검색 칸이나 상태 선택란에 남는다 (페이지 조회 %s)", async paged => {
+    const client = fakeClient({ rules: [], history: [], history_revision: paged ? "1" : undefined });
+    const el = await render(paged ? {
+      ...client,
+      automationHistoryQuery: async () => ({
+        history: [], next_before: null, revision: "1", total: 0, matched: 0,
+        retention_days: 0, pending_save: false, catalog: [], catalog_next: null,
+      }),
+    } : client);
+    await openHistory(el);
+    const panel = el.querySelector<HTMLElement>(".automation-history-disclosure")!;
+    const status = panel.querySelector<HTMLSelectElement>(`select[aria-label="${t("automation.history.status")}"]`)!;
+    await act(async () => {
+      status.value = "failed";
+      status.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const reset = buttonByText(panel, t("automation.history.reset"))!;
+    reset.focus();
+    await click(reset);
+    expect(reset.isConnected).toBe(false);
+    expect(status.value).toBe("");
+    expect(document.activeElement).toBe(paged ? panel.querySelector("input[type=search]") : status);
+  });
+
+  it("필터 조회 실패 시 같은 버전의 선택지만 유지하고 다른 버전의 규칙 이름과 결과는 남기지 않는다", async () => {
+    const entry = { rule_id: "r1", session_id: "s1", event_id: "one", change: "fired" as const, at_ms: 1, text: "old" };
+    const page = {
+      history: [entry], next_before: null, revision: "1", total: 1, matched: 1,
+      retention_days: 0, pending_save: false, catalog_next: null,
+      catalog: [["r1", "첫 규칙", "s1"], ["r2", "둘째 규칙", "s2"]],
+    };
+    const read = vi.fn().mockResolvedValueOnce(page).mockResolvedValueOnce(page).mockRejectedValue(new Error("offline"));
+    const el = await render({
+      ...fakeClient({ rules: [], history: [entry], history_revision: "1", history_total: 1 }),
+      automationHistoryQuery: read,
+    });
+    await openHistory(el);
+    const panel = el.querySelector<HTMLElement>(".automation-history-disclosure")!;
+    const rule = panel.querySelector<HTMLSelectElement>(".automation-history-head select")!;
+    const target = panel.querySelector<HTMLSelectElement>(`select[aria-label="${t("automation.history.target")}"]`)!;
+    const choose = async (field: HTMLSelectElement, value: string) => {
+      await act(async () => {
+        field.value = value;
+        field.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    };
+    await choose(rule, "r1");
+    await choose(target, "s1");
+    expect(panel.querySelector(".automation-history-row")).toBeNull();
+    expect(rule.value).toBe("r1");
+    expect(rule.selectedOptions[0].textContent).toBe("첫 규칙");
+    expect(target.value).toBe("s1");
+    expect(target.options).toHaveLength(3);
+    await act(async () => useAutomationStore.setState({ historyRevision: "2" }));
+    expect(rule.textContent).not.toContain("첫 규칙");
+    expect(rule.textContent).not.toContain("둘째 규칙");
+    expect(target.options).toHaveLength(2);
+    expect(rule.value).toBe("r1");
+    expect(target.value).toBe("s1");
+    expect(panel.querySelector(".automation-history-row")).toBeNull();
+  });
+
+  it("페이지 조회 실패 후 같은 위치에서 재시도하고 만료된 위치에서는 이전 페이지로 돌아갈 수 있다", async () => {
+    const first = { rule_id: "r", event_id: "first", change: "fired" as const, text: "first", at_ms: 2 };
+    const last = { ...first, event_id: "last", text: "last", at_ms: 1 };
+    const page = {
+      history: [first], next_before: "first", revision: "1", total: 2, matched: 2,
+      retention_days: 0, pending_save: false, catalog: [], catalog_next: null,
+    };
+    const read = vi.fn().mockResolvedValueOnce(page)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ ...page, history: [last], next_before: null })
+      .mockResolvedValueOnce(page)
+      .mockRejectedValueOnce(new Error("expired cursor"))
+      .mockResolvedValueOnce(page);
+    const el = await render({
+      ...fakeClient({ rules: [], history: [first], history_revision: "1", history_total: 2 }),
+      automationHistoryQuery: read,
+    });
+    await openHistory(el);
+    const panel = el.querySelector<HTMLElement>(".automation-history-disclosure")!;
+    const next = buttonByText(panel, t("automation.history.next"));
+    const prev = buttonByText(panel, t("automation.history.prev"));
+    await click(next);
+    expect(panel.querySelector(".automation-empty")).toBeNull();
+    expect(panel.querySelector(".automation-history-row")).toBeNull();
+    await click(buttonByText(panel, t("automation.history.reload")));
+    expect(read.mock.calls[2][0]).toEqual(read.mock.calls[1][0]);
+    expect(panel.querySelector("code")?.textContent).toBe("last");
+    await click(prev);
+    await click(next);
+    expect(prev?.getAttribute("aria-disabled")).toBe("false");
+    await click(prev);
+    expect(panel.querySelector("code")?.textContent).toBe("first");
+    expect(read.mock.calls.map(([q]) => q.before)).toEqual([undefined, "first", "first", undefined, "first", undefined]);
+  });
+
+  it.each(["fired", "failed"] as const)("같은 시각의 승인과 %s 결과는 목록 정렬을 바꿔도 순서가 유지된다", async change => {
+    const common = {
+      rule_id: "r", session_id: "s", at_ms: 1000,
+      audit: { proposal_id: "proposal", submit: true, trigger: "manual" },
+    };
+    const history = [
+      { ...common, event_id: "result", change, reason_code: change === "failed" ? "write-failed" : null },
+      { ...common, event_id: "approval", change: "updated" as const, reason_code: "approved" },
+      { ...common, event_id: "request", change: "paused" as const, reason_code: "ai-approval" },
+    ];
+    const el = await render({
+      ...fakeClient({ rules: [], history, history_revision: "1", history_total: 3 }),
+      automationHistoryQuery: async query => ({
+        history: query.oldest_first ? [...history].reverse() : history,
+        revision: "1", total: 3, matched: 3, pending_save: false, next_before: null,
+        retention_days: 0, catalog: [], catalog_next: null,
+      }),
+    });
+    await openHistory(el);
+    const reason = () => el.querySelectorAll(".automation-history-row")[1].querySelector(".automation-history-reason")?.textContent;
+    const original = reason();
+    if (change === "fired") expect(original).toBe(t("automation.history.sent"));
+    else expect(original).toContain(t("automation.history.failed", { reason: "" }));
+    const order = el.querySelector<HTMLSelectElement>(`select[aria-label="${t("automation.history.order")}"]`)!;
+    await act(async () => {
+      order.value = "asc";
+      order.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(el.querySelector(".automation-history-change")?.textContent).toBe(t("automation.history.state.pending"));
+    expect(reason()).toBe(original);
+  });
+
+  it("승인만 남은 기록은 전송으로 간주하지 않고, 새 결과가 오면 겹치는 페이지에서 조회를 멈춘다", async () => {
+    const approval = {
+      rule_id: "r", session_id: "s", event_id: "a", at_ms: 5, change: "updated" as const, reason_code: "approved",
+      audit: { proposal_id: "proposal", submit: true, trigger: "manual" },
+    };
+    const proposal = { ...approval, change: "paused" as const, reason_code: "ai-approval", event_id: "p" };
+    const sent = { ...approval, change: "fired" as const, reason_code: null, event_id: "f" };
+    const read = vi.fn()
+      .mockResolvedValueOnce({ history: [approval], next_before: "a", pending_save: false })
+      .mockResolvedValueOnce({ history: [proposal], pending_save: false })
+      .mockResolvedValueOnce({ history: [sent, approval], next_before: "a", pending_save: false });
+    const el = await render({ ...fakeClient({ rules: [], history: [approval] }), automationHistoryPage: read });
+    await openHistory(el);
+    const panel = el.querySelector(".automation-history-disclosure")!;
+    expect(panel.textContent).toContain(t("automation.history.unconfirmed"));
+    act(() => useAutomationStore.setState({ history: [sent] }));
+    await flush();
+    expect(read.mock.calls).toEqual([[undefined], ["a"], [undefined]]);
+    expect(panel.querySelectorAll(".automation-history-row")).toHaveLength(3);
+    expect(panel.textContent).toContain(t("automation.history.sent"));
+    expect(panel.textContent).not.toContain(t("automation.history.unconfirmed"));
+  });
+
+  it("이력을 펼칠 때만 페이지를 조회하고, 실패 시 일부 기록을 가린 채 유지한 뒤 재조회한다", async () => {
+    const head = { rule_id: "r", event_id: "new", change: "failed" as const, at_ms: 3, detail: "Authorization: Bearer hidden" };
+    const older = { ...head, event_id: "old", text: "curl --token hidden", name: "password=hidden" };
+    const read = vi.fn()
+      .mockResolvedValueOnce({ history: [head], next_before: "new", pending_save: false })
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({ history: [head, older], pending_save: true });
+    const client = { ...fakeClient({ rules: [], history: [head] }), automationHistoryPage: read };
+    const el = await render(client);
+    expect(read).not.toHaveBeenCalled();
+    await openHistory(el);
+    expect(read.mock.calls).toEqual([[undefined], ["new"]]);
+    const panel = el.querySelector<HTMLElement>(".automation-history-disclosure")!;
+    expect(panel.textContent).toContain(t("automation.history.archive.failed"));
+    expect(panel.querySelectorAll(".automation-history-row")).toHaveLength(1);
+    await click(buttonByText(panel, t("automation.history.reload")));
+    expect(panel.textContent).toContain(t("automation.history.archive.pending"));
+    expect(panel.querySelectorAll(".automation-history-row")).toHaveLength(2);
+    expect(panel.innerHTML).not.toContain("Bearer hidden");
+    expect(panel.innerHTML).not.toContain("token hidden");
+    expect(panel.innerHTML).not.toContain("password=hidden");
+    expect(panel.querySelector("code")?.textContent).toBe("[redacted]");
   });
 
   it.each([true, false])("기록 필터 초기화는 키보드로 실행할 때만 초점을 돌린다 (검색 지원 %s)", async searchable => {
@@ -3160,7 +3936,7 @@ describe("AutomationPage", () => {
     ] }));
     await openHistory(el);
     for (const summary of el.querySelectorAll(".automation-history-text summary")) await click(summary);
-    expect(el.querySelectorAll(".automation-history-text[open]")).toHaveLength(4);
+    expect(el.querySelectorAll(".automation-history-text[open]")).toHaveLength(5);
     expect(buttonByText(el, t("automation.history.copy"))).toBeUndefined();
     expect(el.querySelector(".automation-history")?.innerHTML).not.toContain("private");
   });
@@ -3560,6 +4336,39 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate.mock.calls[0][0].spec?.writer?.goal).toBe("내 수정");
   });
 
+  it("같은 텍스트 규칙을 다시 입력하면 생성하지 않고 기존 규칙으로 이동한다", async () => {
+    const source = rule({ spec: { ...rule().spec, name: "", agents: [], trigger: { kind: "agent_done" } } });
+    const client = fakeClient({ rules: [source], history: [] });
+    const el = await render(client);
+    setValue(el.querySelector("#automation-text"), source.spec.text);
+    const submit = buttonByText(el, t("automation.form.showExisting"));
+    expect(submit).toBeTruthy();
+    await click(submit);
+    expect(client.automationCreate).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(el.querySelector("[data-rule-status]"));
+    expect(el.querySelectorAll(".automation-rule")).toHaveLength(1);
+  });
+
+  it("텍스트 규칙도 다른 탭의 최신 편집을 덮지 않고 현재 입력으로 다시 시도할 수 있다", async () => {
+    const source = rule();
+    const client = fakeClient({ rules: [source], history: [] });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.list.edit")));
+    setValue(el.querySelector("#automation-text"), "내가 고친 지시");
+    const changed = { ...source, spec: { ...source.spec, text: "다른 탭에서 저장한 지시" } };
+    client.automationList.mockResolvedValue({ rules: [changed], history: [] });
+    await click(buttonByText(el, t("automation.form.save")));
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(el.querySelector(".automation-form-actions [role=alert]")?.textContent).toBe(t("automation.form.editConflict"));
+    expect(el.querySelector<HTMLTextAreaElement>("#automation-text")?.value).toBe("내가 고친 지시");
+    expect(useAutomationStore.getState().rules[0].spec.text).toBe("다른 탭에서 저장한 지시");
+
+    client.automationList.mockResolvedValue({ rules: [source], history: [] });
+    await click(buttonByText(el, t("automation.form.save")));
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate.mock.calls[0][0].spec?.text).toBe("내가 고친 지시");
+  });
+
   it.each(["success", "failure"])("저장 중 화면을 다시 열어 고친 AI 목표는 이전 저장이 끝난 뒤 제출한다 (%s)", async outcome => {
     const source = rule({ spec: { ...rule().spec, text: "", writer: { goal: "원래 목표" } } });
     const client = fakeClient({ rules: [source], history: [] }, { base_url: "http://localhost/v1", model: "local", has_key: false });
@@ -3838,12 +4647,16 @@ describe("AutomationPage", () => {
     expect(buttonByText(el, t("automation.form.cancel"))).toBeUndefined();
   });
 
-  it("아무것도 쓰지 않은 폼과 다 만든 규칙은 초안으로 남지 않는다", async () => {
+  it("손대지 않은 폼과 다 만든 규칙은 초안으로 남지 않는다", async () => {
     const client = fakeClient();
     let el = await render(client);
-    await click(el.querySelector('input[name="automation-trigger"][value="every"]'));
     leave();
     expect(useAutomationStore.getState().draft).toBeNull();
+
+    el = await render(client);
+    await click(el.querySelector('input[name="automation-trigger"][value="every"]'));
+    leave();
+    expect(useAutomationStore.getState().draft).toMatchObject({ trigger: "every" });
 
     el = await render(client);
     setValue(el.querySelector("#automation-text"), "continue");
@@ -3851,6 +4664,91 @@ describe("AutomationPage", () => {
     expect(client.automationCreate).toHaveBeenCalledTimes(1);
     leave();
     expect(useAutomationStore.getState().draft).toBeNull();
+  });
+
+  it("복구 직후 빈 캐시에서 제출해도 최신 목록에 같은 멈춘 AI 규칙이 있으면 만들거나 재개하지 않는다", async () => {
+    const client = fakeClient(undefined, { base_url: "http://localhost/v1", model: "local", has_key: false });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+    setValue(el.querySelector("#automation-goal"), "결과 검토");
+    const saved = rule({ status: "paused", spec: specFromForm(useAutomationStore.getState().draft!) });
+    client.automationList.mockResolvedValue({ rules: [saved], history: [] });
+    const submit = el.querySelector('button[type="submit"]')!;
+    await click(submit);
+    expect(submit.textContent).toBe(t("automation.form.showExisting"));
+    expect(el.querySelector("#automation-submit-notice")?.textContent).toBe(t("automation.form.existingPaused"));
+    await click(submit);
+    expect(client.automationCreate).not.toHaveBeenCalled();
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(useAutomationStore.getState().draft?.goal).toBe("결과 검토");
+    setValue(el.querySelector("#automation-name"), "별도 검토");
+    await click(submit);
+    expect(client.automationCreate).toHaveBeenCalledTimes(1);
+    expect(client.automationCreate.mock.calls[0][0].spec.name).toBe("별도 검토");
+  });
+
+  it("저장 여부를 확인하지 못하면 AI 목표를 보존하고 조회 성공 후에만 만든다", async () => {
+    const client = fakeClient(undefined, { base_url: "http://localhost/v1", model: "local", has_key: false });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+    setValue(el.querySelector("#automation-goal"), "결과 검토");
+    client.automationList.mockRejectedValueOnce(new Error("offline"));
+    const submit = el.querySelector('button[type="submit"]')!;
+    await click(submit);
+    expect(client.automationCreate).not.toHaveBeenCalled();
+    expect(el.querySelector(".automation-form-actions [role=alert]")?.textContent).toBe(t("automation.form.checkRulesFailed"));
+    expect(useAutomationStore.getState().draft?.goal).toBe("결과 검토");
+    await click(submit);
+    expect(client.automationCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("다시 연 화면에서 같은 AI 규칙의 생성만 막고 실패하면 원래 목표로 재시도할 수 있다", async () => {
+    const client = fakeClient(undefined, { base_url: "http://localhost/v1", model: "local", has_key: false });
+    let fail!: () => void;
+    client.automationCreate.mockImplementationOnce(() => new Promise((_, reject) => {
+      fail = () => reject(new Error("rejected"));
+    }));
+    let el = await render(client);
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+    setValue(el.querySelector("#automation-goal"), "결과 검토");
+    const submit = () => el.querySelector<HTMLButtonElement>('.automation-form button[type="submit"]')!;
+    await click(submit());
+    leave();
+    el = await render(client);
+    expect(submit().disabled).toBe(true);
+    expect(el.querySelector("#automation-submit-notice")?.textContent).toBe(t("automation.form.creating"));
+    const goal = el.querySelector<HTMLTextAreaElement>("#automation-goal")!;
+    setValue(goal, "다른 목표");
+    expect(submit().disabled).toBe(false);
+    setValue(goal, "결과 검토");
+    expect(submit().disabled).toBe(true);
+    await act(async () => {
+      submit().form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(client.automationCreate).toHaveBeenCalledTimes(1);
+    await act(async () => fail());
+    expect(goal.value).toBe("결과 검토");
+    expect(submit().disabled).toBe(false);
+    await click(submit());
+    expect(client.automationCreate).toHaveBeenCalledTimes(2);
+    expect(client.automationCreate.mock.calls[1]).toEqual(client.automationCreate.mock.calls[0]);
+  });
+
+  it("한 연결에서 응답을 기다려도 다른 연결의 동일한 폼을 잠그지 않는다", async () => {
+    const client = fakeClient();
+    let finish!: () => void;
+    client.automationCreate.mockImplementationOnce(({ spec }) => new Promise(resolve => {
+      finish = () => resolve({ ...rule(), spec, targets: [] });
+    }));
+    let el = await render(client);
+    setValue(el.querySelector("#automation-text"), "continue");
+    await click(el.querySelector('button[type="submit"]'));
+    leave();
+    el = await render(fakeClient());
+    expect(el.querySelector<HTMLButtonElement>('.automation-form button[type="submit"]')!.disabled).toBe(false);
+    setValue(el.querySelector("#automation-text"), "다른 세션에서 편집");
+    await act(async () => finish());
+    expect(useAutomationStore.getState().draft?.text).toBe("다른 세션에서 편집");
   });
 
   it.each(["sessions", "all"])("늦은 생성 응답은 제출한 범위를 알리고 새 목표·대상과 기존 규칙을 보존한다 (%s)", async kind => {
@@ -4020,6 +4918,7 @@ describe("AutomationPage", () => {
     expect(goal.value).toBe(tooLong);
     expect(document.activeElement?.id).toBe(goal.id);
     expect(goal.getAttribute("aria-invalid")).toBe("true");
+    expect(document.getElementById(goal.getAttribute("aria-errormessage")!)).toBe(el.querySelector("#automation-goal-error"));
     expect(describedBy()).toMatch(language === "ko" ? /4002바이트.*4000바이트/ : /4002 bytes.*4000 bytes/);
 
     setValue(goal, "첫 단계\0다음 단계");
@@ -4033,6 +4932,7 @@ describe("AutomationPage", () => {
     const atLimit = "가".repeat(1333) + "a";
     setValue(goal, atLimit);
     expect(goal.getAttribute("aria-invalid")).not.toBe("true");
+    expect(goal.hasAttribute("aria-errormessage")).toBe(false);
     expect(describedBy()).not.toMatch(/NUL|4002/);
     await click(submit);
     expect(client.automationCreate).toHaveBeenCalledTimes(1);
@@ -4067,11 +4967,10 @@ describe("AutomationPage", () => {
 
     setValue(el.querySelector("#automation-goal"), "Finish the CSV importer");
     await click(el.querySelector('button[type="submit"]'));
-    expect(el.querySelector(".automation-error")?.textContent).toBe(t("automation.error.aiConnection"));
-    // 막힌 이유는 늘 보이는 만들기 버튼 옆에 뜬다(폼 위쪽에 묻히지 않게).
-    expect(el.querySelector(".automation-form-actions .automation-error")?.textContent).toBe(
-      t("automation.error.aiConnection"),
-    );
+    expect(el.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+    expect(el.querySelector("#automation-submit-notice")?.textContent).toBe(t("automation.error.aiConnection"));
+    await click(buttonByText(el, t("automation.ai.jump")));
+    expect(document.activeElement?.id).toBe("automation-ai-url");
     expect(client.automationCreate).not.toHaveBeenCalled();
 
     // 연결: 잘못된 주소는 보내기 전에 막고, 저장하면 곧바로 불러 본다.
@@ -4079,8 +4978,11 @@ describe("AutomationPage", () => {
     setValue(el.querySelector("#automation-ai-model"), "gpt-test");
     await click(buttonByText(el, t("automation.ai.save")));
     expect(el.querySelector(".automation-ai-note")?.textContent).toBe(t("automation.ai.error.url"));
+    const address = el.querySelector("#automation-ai-url")!;
+    expect(document.getElementById(address.getAttribute("aria-errormessage")!)?.textContent).toBe(t("automation.ai.error.url"));
     expect(client.automationAiSet).not.toHaveBeenCalled();
     setValue(el.querySelector("#automation-ai-url"), "https://api.example.com/v1/chat/completions");
+    expect(address.hasAttribute("aria-errormessage")).toBe(false);
     setValue(el.querySelector("#automation-ai-key"), "  sk-test  ");
     await click(buttonByText(el, t("automation.ai.save")));
     expect(client.automationAiSet.mock.calls[0][0]).toEqual({
@@ -4106,8 +5008,12 @@ describe("AutomationPage", () => {
     expect(el.textContent).not.toContain(t("automation.ai.key.moved"));
     setValue(el.querySelector("#automation-ai-url"), "http://127.0.0.1:11434/v1");
     expect(el.textContent).toContain(t("automation.ai.key.moved"));
+    const saveConnection = buttonByText(el, t("automation.ai.save"))!;
+    expect(linkedDescriptions(saveConnection)).toEqual([t("automation.ai.key.moved"), t("automation.ai.privacy")]);
+    expect(linkedDescriptions(el.querySelector("#automation-ai-key")!)).toContain(t("automation.ai.key.moved"));
     setValue(el.querySelector("#automation-ai-key"), "sk-other");
     expect(el.textContent).not.toContain(t("automation.ai.key.moved"));
+    expect(linkedDescriptions(saveConnection)).toEqual([t("automation.ai.privacy")]);
     await click(buttonByText(el, t("automation.form.cancel")));
 
     await click(el.querySelector('button[type="submit"]'));
@@ -4120,7 +5026,7 @@ describe("AutomationPage", () => {
     expect(spec.agents).toEqual([]);
   });
 
-  it("AI 규칙을 만들 때 현재 CLI를 제외하고 잔여량이 확인된 AI를 함께 예약한다", async () => {
+  it("AI 규칙을 만들 때 현재 CLI를 제외한 잔여량 있는 AI를 기본으로 자동 예약한다", async () => {
     const client = fakeClient(undefined, { base_url: "http://localhost/v1", model: "local", has_key: false });
     useWorkbenchStore.setState(({ panes }) => ({ panes: { ...panes, a: { ...panes.a, cwd: "/work" } } }));
     const candidate: handoff.HandoffCandidate = {
@@ -4134,16 +5040,27 @@ describe("AutomationPage", () => {
     await click(buttonByText(el, t("automation.form.aiIntro.action")));
     setValue(el.querySelector("#automation-goal"), "Finish the parser");
     const select = el.querySelector<HTMLSelectElement>("#automation-handoff")!;
-    expect(select.value).toBe("");
-    act(() => {
-      select.value = "auto";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    expect(select.value).toBe("auto");
     await click(el.querySelector('button[type="submit"]'));
     expect(client.automationCreate).toHaveBeenCalledTimes(1);
     expect(controller.reserveHandoff).toHaveBeenCalledWith(
       expect.objectContaining({ sessionId: "sess-a", agent: "claude" }), codex, expect.any(String), false, "r-1",
     );
+  });
+
+  it("자동 전환 후보가 없어도 AI 규칙은 저장하고 예약이 없음을 알린다", async () => {
+    const client = fakeClient(undefined, { base_url: "http://localhost/v1", model: "local", has_key: false });
+    useWorkbenchStore.setState(({ panes }) => ({ panes: { ...panes, a: { ...panes.a, cwd: "/work" } } }));
+    vi.spyOn(handoff, "handoffCandidates").mockResolvedValue([]);
+    const controller = { handoffRules: vi.fn().mockResolvedValue([]), reserveHandoff: vi.fn().mockResolvedValue([]) };
+    const el = await render(client, controller);
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+    setValue(el.querySelector("#automation-goal"), "Finish the parser");
+    expect(el.querySelector<HTMLSelectElement>("#automation-handoff")?.value).toBe("auto");
+    await click(el.querySelector('button[type="submit"]'));
+    expect(client.automationCreate).toHaveBeenCalledTimes(1);
+    expect(controller.reserveHandoff).not.toHaveBeenCalled();
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.handoff.noQuotaYet", { n: 1 }));
   });
 
   it("한도 전환은 4번 묶음에 모여 있고, 모델 기본값은 펼쳐 고르면 바로 저장되며 Enter로 규칙을 만들지 않는다", async () => {
@@ -4158,9 +5075,11 @@ describe("AutomationPage", () => {
     // AI가 쓰지 않는 규칙은 고를 수 없고 까닭을 보인다.
     expect(select.disabled).toBe(true);
     expect(section.textContent).toContain(t("automation.handoff.needsAi"));
+    expect(section.querySelector<HTMLDetailsElement>(".automation-handoff-details")?.open).toBe(false);
     await click(buttonByText(el, t("automation.form.aiIntro.action")));
     expect(select.disabled).toBe(false);
     expect(section.textContent).not.toContain(t("automation.handoff.needsAi"));
+    expect(section.querySelector<HTMLDetailsElement>(".automation-handoff-details")?.open).toBe(true);
 
     // 모델 칸은 펼칠 때 그린다(칸마다 설치된 CLI를 조회한다).
     const models = section.querySelector<HTMLDetailsElement>(".handoff-model-settings")!;
@@ -4318,6 +5237,7 @@ describe("AutomationPage", () => {
     await click(buttonByText(el, t("automation.form.aiIntro.action")));
     expect(el.querySelector<HTMLInputElement>("#automation-continuous")?.disabled).toBe(true);
     expect(el.textContent).toContain(t("automation.form.continuous.unsupported"));
+    expect(linkedDescriptions(el.querySelector("#automation-continuous")!)).toContain(t("automation.form.continuous.unsupported"));
   });
 
   it("저장된 무제한 규칙을 다시 열면 예전 횟수 상한을 표시하거나 적용하지 않는다", async () => {
@@ -4336,6 +5256,39 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate.mock.calls).toEqual([[
       { rule_id: saved.rule_id, spec: expect.objectContaining({ writer: saved.spec.writer, max_fires: null }) },
     ]]);
+  });
+
+  it("저장 후 검증 중·실패 상태는 폼 재진입과 직접 제출에도 유지하고 재확인만으로 복구한다", async () => {
+    const client = fakeClient();
+    let reject!: (err: Error) => void;
+    client.automationAiTest.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+    setValue(el.querySelector("#automation-goal"), "검토할 지시");
+    setValue(el.querySelector("#automation-ai-url"), "http://localhost:11434/v1");
+    setValue(el.querySelector("#automation-ai-model"), "local");
+    await click(buttonByText(el, t("automation.ai.save")));
+    const submit = el.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    const forceSubmit = () => act(() => {
+      submit.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(submit.disabled).toBe(true);
+    expect(el.querySelector("#automation-submit-notice")?.textContent).toBe(t("automation.ai.checkingSaved"));
+    forceSubmit();
+    await click(el.querySelector('input[name="automation-text-mode"][value="same"]'));
+    await act(async () => reject(new Error("timeout")));
+    await click(el.querySelector('input[name="automation-text-mode"][value="ai"]'));
+    expect(el.querySelector(".automation-ai [role=alert]")?.textContent).toContain("timeout");
+    expect(submit.disabled).toBe(true);
+    forceSubmit();
+    expect(client.automationCreate).not.toHaveBeenCalled();
+    await click(buttonByText(el, t("automation.ai.test")));
+    expect(submit.disabled).toBe(false);
+    expect(el.querySelector(".automation-ai [role=alert]")).toBeNull();
+    expect(client.automationAiSet).toHaveBeenCalledTimes(1);
+    expect(client.automationAiTest).toHaveBeenCalledTimes(2);
+    await click(submit);
+    expect(client.automationCreate.mock.calls[0][0].spec.writer?.goal).toBe("검토할 지시");
   });
 
   it("서버 주소를 바꾼 AI 규칙은 연결을 저장한 뒤에만 생성한다", async () => {
@@ -4370,6 +5323,39 @@ describe("AutomationPage", () => {
     await click(create);
     expect(client.automationCreate).toHaveBeenCalledTimes(1);
     expect(client.automationCreate.mock.calls[0][0].spec.writer?.goal).toBe("수집 결과 검토");
+  });
+
+  it("AI 연결 저장 응답을 기다리는 동안 주소·키·모델과 빠른 선택을 잠근다", async () => {
+    const saved = { base_url: "http://localhost:8000/v1", model: "local", has_key: true };
+    const client = fakeClient(undefined, saved);
+    const persist = client.automationAiSet.getMockImplementation()!;
+    let finishSave!: () => void;
+    client.automationAiSet.mockImplementationOnce(async (params) => {
+      await new Promise<void>((resolve) => { finishSave = resolve; });
+      return persist(params);
+    });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+    setValue(el.querySelector("#automation-goal"), "수집 결과 검토");
+    await click(buttonByText(el, t("automation.ai.edit")));
+    setValue(el.querySelector("#automation-ai-url"), "http://localhost:9000/v1");
+    await click(buttonByText(el, t("automation.ai.save")));
+
+    const panel = el.querySelector<HTMLElement>(".automation-ai")!;
+    expect(panel.getAttribute("aria-busy")).toBe("true");
+    const edit = panel.querySelector<HTMLFieldSetElement>(".automation-ai-edit")!;
+    expect(edit.disabled).toBe(true);
+    for (const id of ["url", "key", "model"]) {
+      expect(edit.contains(panel.querySelector(`#automation-ai-${id}`))).toBe(true);
+    }
+    expect(edit.contains(buttonByText(panel, "Ollama")!)).toBe(true);
+    expect(edit.contains(buttonByText(panel, t("automation.ai.models.load"))!)).toBe(true);
+    expect(buttonByText(panel, t("automation.form.cancel"))?.disabled).toBe(true);
+
+    await act(async () => finishSave());
+    await flush();
+    expect(panel.getAttribute("aria-busy")).toBe("false");
+    expect(panel.querySelector(".automation-ai-summary")?.textContent).toContain("localhost:9000");
   });
 
   it("AI 연결 키 변경을 취소하면 기존 연결로 편집하던 규칙을 저장할 수 있다", async () => {
@@ -4451,18 +5437,19 @@ describe("AutomationPage", () => {
     setValue(el.querySelector("#automation-ai-url"), "https://api.example.com/v1");
     setValue(el.querySelector("#automation-ai-key"), "sk-test");
     setValue(el.querySelector("#automation-ai-model"), "gpt-test");
-    const enter = (field: Element | null, isComposing = false): boolean => {
+    const enter = (field: Element | null, isComposing = false, keyCode = 13): boolean => {
       // true면 브라우저 기본 동작(규칙 폼 제출)을 막지 않은 것이다.
       let allowed = true;
       act(() => {
-        allowed = field!.dispatchEvent(
-          new KeyboardEvent("keydown", { key: "Enter", isComposing, bubbles: true, cancelable: true }),
-        );
+        const event = new KeyboardEvent("keydown", { key: "Enter", isComposing, bubbles: true, cancelable: true });
+        Object.defineProperty(event, "keyCode", { value: keyCode });
+        allowed = field!.dispatchEvent(event);
       });
       return allowed;
     };
     // 조합 중인 Enter(한글 글자 확정)은 저장이 아니다.
     expect(enter(el.querySelector("#automation-ai-key"), true)).toBe(true);
+    expect(enter(el.querySelector("#automation-ai-model"), false, 229)).toBe(true);
     expect(client.automationAiSet).not.toHaveBeenCalled();
     expect(enter(el.querySelector("#automation-ai-key"))).toBe(false);
     await flush();
@@ -4695,7 +5682,15 @@ describe("AutomationPage", () => {
     expect(client.automationAiSet).not.toHaveBeenCalled();
     expect(client.automationAiTest).not.toHaveBeenCalled();
     expect(el.textContent).toContain(t("automation.ai.models.keyElsewhere"));
+    const load = buttonByText(el, t("automation.ai.models.load"))!;
+    for (const control of [url!, el.querySelector("#automation-ai-key")!, load, save]) {
+      const descriptions = linkedDescriptions(control);
+      expect(descriptions).toContain(t("automation.ai.models.keyElsewhere"));
+      expect(descriptions.join(" ")).not.toContain("example-key");
+    }
     setValue(url, "https://api.example.com:443/v2");
+    expect(linkedDescriptions(load)).toEqual([]);
+    expect(linkedDescriptions(save)).toEqual([t("automation.ai.privacy")]);
     await click(save);
     expect(client.automationAiSet).toHaveBeenCalledWith({
       base_url: "https://api.example.com:443/v2", api_key: "example-key", model: "example-model",
@@ -4826,9 +5821,133 @@ describe("AutomationPage", () => {
     await act(async () => finish(aiRule));
   });
 
+  it.each(["ko", "en"] as const)("재시도 접수 뒤 늦은 목록과 조회 오류를 거쳐 같은 실패가 다시 오면 재시도를 복원한다 (%s)", async language => {
+    useI18nStore.setState({ language });
+    const failed = rule({
+      spec: { ...rule().spec, text: "", writer: { goal: "검토" } },
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 0, reason_code: "ai-error", detail: "AI timeout",
+        next_fire_at_ms: Date.now() + 60_000 }],
+    });
+    const list = { rules: [failed], history: [] };
+    const client = fakeClient(list);
+    client.automationUpdate.mockResolvedValueOnce(failed);
+    const el = await render(client);
+    const retry = () => buttonByText(el, t("automation.target.retry"));
+    const phase = () => el.querySelector(".automation-phase");
+    let finish!: (result: AutomationListResult) => void;
+    client.automationList.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const { refresh } = useAutomationStore.getState();
+    const old = refresh(client);
+    await click(retry());
+    await act(async () => { finish(list); await old; });
+    client.automationList.mockRejectedValueOnce(new Error("offline"));
+    await act(async () => refresh(client));
+    expect(phase()?.textContent).toBe(t("automation.target.retryQueued"));
+    expect(phase()?.getAttribute("aria-live")).toBe("polite");
+    expect(el.querySelector(".automation-target-when, .automation-failure-detail")).toBeNull();
+    expect(retry()).toBeUndefined();
+    expect(buttonByText(el, t("automation.list.pause"))?.disabled).toBe(false);
+    expect(buttonByText(el, t("automation.list.fireNow"))?.disabled).toBe(true);
+    await act(async () => refresh(client));
+    expect(phase()?.textContent).toContain(t("automation.reason.ai-error"));
+    expect(el.querySelector(".automation-target")?.textContent).toContain("AI timeout");
+    expect(retry()?.disabled).toBe(false);
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])("늦은 재시도 응답은 먼저 도착한 터미널 결과를 덮어쓰지 않는다 (같은 대상 %s)", async sameTarget => {
+    const failed = rule({
+      spec: { ...rule().spec, target: { kind: "all" }, text: "", writer: { goal: "검토" } },
+      targets: [
+        { session_id: "sess-a", phase: "watching", fires: 0, reason_code: "ai-error" },
+        { session_id: "sess-b", phase: "watching", fires: 0 },
+      ],
+    });
+    const client = fakeClient({ rules: [failed], history: [] });
+    const el = await render(client);
+    let finish!: (result: AutomationRule) => void;
+    client.automationUpdate.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await click(buttonByText(el, t("automation.target.retry")));
+    const fresh = structuredClone(failed);
+    Object.assign(fresh.targets[sameTarget ? 0 : 1], { fires: 1, reason_code: null });
+    client.automationList.mockResolvedValueOnce({ rules: [fresh], history: [] });
+    await act(async () => useAutomationStore.getState().refresh(client));
+    await act(async () => { finish(failed); });
+    const [first, second] = el.querySelectorAll(".automation-target");
+    expect((sameTarget ? first : second).querySelector(".automation-target-fires")?.textContent)
+      .toBe(t("automation.list.fires", { n: 1 }));
+    expect(first.textContent?.includes(t("automation.target.retryQueued"))).toBe(!sameTarget);
+    expect(second.textContent).not.toContain(t("automation.target.retryQueued"));
+  });
+
+  it("다른 규칙의 재시도 응답은 접수로 알리지 않고 현재 대상에서 다시 시도할 수 있다", async () => {
+    const failed = rule({
+      spec: { ...rule().spec, text: "", writer: { goal: "검토" } },
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 0, reason_code: "ai-error" }],
+    });
+    const client = fakeClient({ rules: [failed], history: [] });
+    client.automationUpdate.mockResolvedValueOnce({ ...failed, rule_id: "unrelated" }).mockResolvedValueOnce(failed);
+    const el = await render(client);
+    const retry = () => buttonByText(el, t("automation.target.retry"));
+    await click(retry());
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.target.retryUnconfirmed"));
+    expect(retry()?.disabled).toBe(false);
+    expect(el.querySelector(".automation-phase")?.textContent).toContain(t("automation.reason.ai-error"));
+
+    await click(retry());
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.target.retryRequested"));
+    expect(el.querySelector(".automation-phase")?.textContent).toBe(t("automation.target.retryQueued"));
+    expect(client.automationUpdate).toHaveBeenCalledTimes(2);
+  });
+
+  it("연결 교체 뒤 늦은 재시도 실패는 이전 데몬의 목록을 복원하지 않는다", async () => {
+    const failed = rule({
+      spec: { ...rule().spec, name: "이전 연결", text: "", writer: { goal: "검토" } },
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 0, reason_code: "ai-error" }],
+    });
+    const currentRule = rule({
+      spec: { ...rule().spec, name: "새 연결", text: "", writer: { goal: "검토" } },
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 0 }],
+    });
+    const previous = fakeClient({ rules: [failed], history: [] });
+    const current = fakeClient({ rules: [currentRule], history: [] });
+    const el = await render(previous);
+    let fail!: (error: Error) => void;
+    previous.automationUpdate.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    await click(buttonByText(el, t("automation.target.retry")));
+    await act(async () => { root!.render(<AutomationPage client={current} />); });
+    expect(el.querySelector(".automation-rule-title")?.textContent).toBe("새 연결");
+    const reads = previous.automationList.mock.calls.length;
+    await act(async () => { fail(new Error("offline")); await flush(); });
+    expect(previous.automationList).toHaveBeenCalledTimes(reads);
+    expect(el.querySelector(".automation-rule-title")?.textContent).toBe("새 연결");
+  });
+
+  it("수동 검토 규칙의 생성 실패는 자동 재시도를 예고하거나 기록에서 바로 재실행하지 않는다", async () => {
+    const failed = rule({
+      spec: { ...rule().spec, trigger: { kind: "manual_context" }, text: "", writer: { goal: "검토" }, protected: true },
+      targets: [{ session_id: "sess-a", phase: "watching", reason_code: "ai-rate-limited", fires: 0 }],
+    });
+    const client = fakeClient({ rules: [failed], history: [{
+      rule_id: failed.rule_id, session_id: "sess-a", event_id: "latest", change: "failed",
+      reason_code: "ai-rate-limited", at_ms: 1000,
+    }] });
+    const el = await render(client);
+    const recovery = el.querySelector(".automation-recovery")!;
+    expect(recovery.textContent).toContain(t("context.rateLimited"));
+    expect(recovery.textContent).not.toContain("자동 재시도 대기");
+    expect(el.querySelector(".automation-phase")?.textContent).toContain(t("context.rateLimited"));
+    await openHistory(el);
+    const row = el.querySelector<HTMLElement>(".automation-history-row")!;
+    await click(row.querySelector("summary"));
+    expect(row.textContent).toContain(t("context.rateLimited"));
+    expect(buttonByText(row, t("automation.history.retry"))).toBeUndefined();
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
   it("기록 재실행은 최신 실패 한 곳만 확인하며 중복 확인이나 접수 직후 재전송을 막는다", async () => {
     const failed = rule({
-      spec: { ...rule().spec, target: { kind: "all" }, writer: { goal: "검토" }, text: "" },
+      spec: { ...rule().spec, target: { kind: "all" }, writer: { goal: "검토" }, text: "", protected: false },
       targets: [
         { session_id: "sess-a", phase: "watching", reason_code: "ai-error", fires: 0 },
         { session_id: "sess-b", phase: "watching", fires: 1 },
@@ -4838,8 +5957,7 @@ describe("AutomationPage", () => {
       rule_id: failed.rule_id, session_id: "sess-a", event_id: "new", change: "failed" as const,
       reason_code: "ai-error", text: "이전 입력", at_ms: 1000,
     };
-    const old = { ...event, event_id: "old", at_ms: 900 };
-    const client = fakeClient({ rules: [failed], history: [event, old] });
+    const client = fakeClient({ rules: [failed], history: [event, { ...event, event_id: "old" }] });
     let finish!: (result: AutomationRule) => void;
     client.automationUpdate.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     const el = await render(client);
@@ -4849,24 +5967,31 @@ describe("AutomationPage", () => {
     expect(buttonByText(rows[1], t("automation.history.retry"))).toBeUndefined();
     const retry = buttonByText(rows[0], t("automation.history.retry"))!;
     await click(retry);
+    const prompt = el.querySelector<HTMLDialogElement>("dialog[open]")!;
+    expect(document.activeElement).toBe(prompt.querySelector("button"));
+    expect(confirmationKey("Tab")).toBe(true);
+    expect(document.activeElement).toBe(buttonByText(el, t("automation.history.retryConfirm")));
+    expect(linkedDescriptions(document.activeElement!)).toEqual(linkedDescriptions(prompt));
+    expect(confirmationKey("Escape")).toBe(true);
+    expect(document.activeElement).toBe(retry);
+    expect(prompt.isConnected).toBe(false);
+    await click(retry);
     expect(client.automationUpdate).not.toHaveBeenCalled();
-    expect(el.querySelector("dialog[open]")?.textContent).toContain(t("automation.history.retrySubmit"));
+    expect(el.querySelector("dialog[open]")?.textContent).toContain(t("automation.ai.directMode"));
     const confirm = buttonByText(el, t("automation.history.retryConfirm"))!;
     act(() => { confirm.click(); confirm.click(); });
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
     expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: failed.rule_id, action: "retry_target", session_id: "sess-a" });
     expect(retry.disabled).toBe(true);
-    const writing = { ...failed, targets: failed.targets.map(target => ({ ...target, in_flight: true })) };
-    client.automationList.mockResolvedValue({ rules: [writing], history: [event, old] });
-    await act(async () => finish(writing));
+    await act(async () => finish(failed));
     expect(buttonByText(el, t("automation.history.retry"))).toBeUndefined();
+    expect(el.querySelector(".automation-phase")?.textContent).toBe(t("automation.target.retryQueued"));
   });
 
   it.each(["newer", "spec", "paused", "partial", "offline", "inFlight", "closed"])(
     "기록 재실행 확인 중 대상이나 설정이 바뀌면 요청을 취소한다 (%s)", async change => {
       const target = { session_id: "sess-a", phase: "watching" as const, reason_code: "ai-error", fires: 0 };
-      const spec = { ...rule().spec, text: "", writer: { goal: "검토" }, protected: true };
-      const failed = rule({ spec, targets: [target] });
+      const failed = rule({ spec: { ...rule().spec, text: "", writer: { goal: "검토" }, protected: true }, targets: [target] });
       const event = {
         rule_id: failed.rule_id, session_id: target.session_id, event_id: "failure", at_ms: 1000,
         change: "failed" as const, reason_code: target.reason_code,
@@ -4876,15 +6001,15 @@ describe("AutomationPage", () => {
       const summary = el.querySelector<HTMLElement>(".automation-history-text summary")!;
       await click(summary);
       await click(buttonByText(el, t("automation.history.retry")));
-      expect(el.querySelector("dialog[open]")?.textContent).toContain(t("automation.history.retryProtected"));
+      expect(el.querySelector("dialog[open]")?.textContent).toContain(t("automation.ai.approvalMode"));
       buttonByText(el, t("automation.history.retryConfirm"))!.focus();
       act(() => {
         const { setState } = useAutomationStore;
         if (change === "closed") useWorkbenchStore.setState({ panes: {} });
-        if (change === "newer") setState({ history: [{ ...event, change: "fired" }, event] });
-        if (change === "spec") setState({ rules: [{ ...failed, spec: { ...failed.spec, submit: false } }] });
+        if (change === "newer") setState({ history: [{ ...event, event_id: "new", change: "fired" }, event] });
+        if (change === "spec") setState({ rules: [{ ...failed, spec: { ...failed.spec, protected: false } }] });
         if (change === "paused") setState({ rules: [{ ...failed, status: "paused" }] });
-        if (change === "partial") setState({ rules: [{ ...failed, targets: [{ ...target, reason_code: "left-unsent" }] }] });
+        if (change === "partial") setState({ rules: [{ ...failed, targets: [{ ...target, review_status: "partial" }] }] });
         if (change === "offline") setState({ error: "offline" });
         if (change === "inFlight") setState({ rules: [{ ...failed, targets: [{ ...target, in_flight: true }] }] });
       });
@@ -4938,14 +6063,40 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).toHaveBeenCalledWith({ rule_id: "r-1", action: "retry_target", session_id: "sess-a" });
   });
 
-  it("입력 줄에 글이 남았을 수 있는 left-unsent는 중복을 막기 위해 재시도하지 않는다", async () => {
+  it("left-unsent는 재시도 대신 검토 ID로 한 단계 되돌리고 undone 상태를 보인다", async () => {
     const aiRule = rule({
       spec: { ...rule().spec, text: "", writer: { goal: "검토" } },
-      targets: [{ session_id: "sess-a", phase: "watching", fires: 0, reason_code: "left-unsent" }],
+      targets: [{
+        session_id: "sess-a", phase: "paused" as const, fires: 0, reason_code: "left-unsent",
+        pending_text: "partially entered", review_id: "review-partial-1", review_status: "partial" as const,
+      }],
     });
-    const el = await render(fakeClient({ rules: [aiRule], history: [] }));
+    const client = fakeClient({ rules: [aiRule], history: [] });
+    const el = await render(client);
     expect(el.querySelector(".automation-target")?.textContent).toContain(t("automation.reason.left-unsent"));
     expect(el.querySelector(`[aria-label^="${t("automation.target.retry")}"]`)).toBeNull();
+    const undo = el.querySelector(`[aria-label^="${t("automation.recovery.undo")}"]`);
+    expect(undo).toBeTruthy();
+    expect(linkedDescriptions(undo!)).toEqual([
+      "partially entered", t("automation.recovery.hint"), t("automation.recovery.undoHint"),
+    ]);
+
+    const undone = rule({
+      ...aiRule,
+      targets: [{
+        ...aiRule.targets[0], phase: "watching" as const, reason_code: "undone", review_status: "undone" as const,
+      }],
+    });
+    client.automationUpdate.mockImplementationOnce(async () => {
+      client.automationList.mockResolvedValue({ rules: [undone], history: [] });
+      return undone;
+    });
+    await click(undo);
+    expect(client.automationUpdate).toHaveBeenCalledWith({
+      rule_id: "r-1", action: "undo", session_id: "sess-a", review_id: "review-partial-1",
+    });
+    expect(el.querySelector(`[aria-label^="${t("automation.recovery.undo")}"]`)).toBeNull();
+    expect(el.querySelector(".automation-review-status")?.textContent).toBe(t("automation.review.undone"));
   });
 
   it("AI 규칙: 목록에 목표와 AI가 멈춘 이유를 보이고, 멈춘 터미널을 재개한다", async () => {
@@ -5159,7 +6310,7 @@ describe("AI CLI가 끝난 뒤 맨 셸에 보내지 않기", () => {
     expect(el.querySelector<HTMLDetailsElement>(".automation-advanced")?.open).toBe(false);
     expect(summaries(el)).toContain(t("automation.form.agentsSummary.waits"));
 
-    // 사람이 "가리지 않음"을 고르면 따르고, 그래도 치지 않고 초안으로 알린다고 보인다.
+    // 사람이 "가리지 않음"을 고르면 따르고, 선택한 CLI 제한과 보호 모드 안내를 함께 보인다.
     await click(el.querySelector('input[name="automation-agents"][value="any"]'));
     expect(summaries(el)).toContain(t("automation.form.agentsSummary.any"));
     await click(el.querySelector('input[name="automation-trigger"][value="idle"]'));
@@ -5179,12 +6330,2030 @@ describe("AI CLI가 끝난 뒤 맨 셸에 보내지 않기", () => {
     expect(agentMode(el)).toBe("anyAi");
     // "한 번"은 이 설정을 쓰지 않는다 — 요약도 없다.
     await click(el.querySelector('input[name="automation-trigger"][value="once"]'));
-    expect(summaries(el)).toEqual([t("automation.form.safetySummary")]);
+    expect(summaries(el)).toEqual([]);
+    expect(el.querySelector("#automation-protected")).toBeNull();
 
     await click(buttonByText(el, t("automation.list.edit")));
     expect(agentMode(el)).toBe("any");
     await click(el.querySelectorAll<HTMLInputElement>(".automation-picker-item input")[0]);
     expect(agentMode(el)).toBe("any");
     expect(summaries(el)).toContain(t("automation.form.agentsSummary.any"));
+  });
+});
+
+
+describe("보호 모드 검토", () => {
+  const pendingRule = (): AutomationRule => rule({
+    spec: {
+      ...rule().spec,
+      text: "",
+      writer: { goal: "review safely" },
+      protected: true,
+    },
+    targets: [{
+      session_id: "sess-a",
+      phase: "paused",
+      fires: 0,
+      reason_code: "ai-approval",
+      pending_text: "run the tests",
+      review_id: "proposal-1",
+      review_status: "pending",
+    }],
+  });
+
+  it("재생성 중 화면을 다시 열어도 중복 요청을 막고 최신 실패만 안내한 뒤 재시도한다", async () => {
+    const stale = pendingRule();
+    stale.targets[0].draft_stale = true;
+    const list = { rules: [stale], history: [] };
+    const client = fakeClient(list);
+    let fail!: () => void;
+    const gate = new Promise<void>(resolve => { fail = resolve; });
+    client.automationUpdate.mockImplementationOnce(async () => {
+      await gate;
+      throw new Error("private provider detail");
+    }).mockImplementationOnce(async () => {
+      const fresh = pendingRule();
+      Object.assign(fresh.targets[0], { review_id: "new", pending_text: "latest" });
+      list.rules = [fresh];
+      return fresh;
+    });
+    let el = await render(client);
+    const regenerate = () => buttonByText(el, t("automation.draft.regenerate"))!;
+    await click(regenerate());
+    leave();
+    el = await render(client);
+    expect(regenerate().disabled).toBe(true);
+    expect(regenerate().getAttribute("aria-busy")).toBe("true");
+    expect(el.querySelector(".automation-review-status")?.textContent).toBe(t("automation.review.regenerating"));
+    await click(regenerate());
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    await act(async () => { fail(); });
+    expect(regenerate().disabled).toBe(false);
+    expect(regenerate().getAttribute("aria-busy")).toBe("false");
+    expect(linkedDescriptions(regenerate())).toContain(t("automation.review.regenerationFailed"));
+    expect(el.textContent).not.toContain("private provider detail");
+    expect(el.querySelector(".automation-review-text")?.textContent).toBe("run the tests");
+    await click(regenerate());
+    expect(client.automationUpdate).toHaveBeenCalledTimes(2);
+    expect(el.querySelector(".automation-review-text")?.textContent).toBe("latest");
+    expect(el.textContent).not.toContain(t("automation.review.regenerationFailed"));
+  });
+
+  it("승인·거절 단추는 입력 내용과 함께 실행 범위와 안전 절차를 낭독한다", async () => {
+    const el = await render(fakeClient({ rules: [pendingRule()], history: [] }));
+    const approve = buttonByText(el, t("automation.review.approve"))!;
+    const reject = buttonByText(el, t("automation.review.reject"))!;
+    expect(linkedDescriptions(approve)).toEqual([
+      "run the tests", t("automation.review.approveHint"),
+    ]);
+    expect(linkedDescriptions(reject)).toEqual([
+      "run the tests", t("automation.review.rejectHint"),
+    ]);
+  });
+
+  function fieldClient(text = "first\nsecond") {
+    const original = pendingRule();
+    original.targets[0].pending_text = text;
+    const list = { rules: [original], history: [] };
+    let revision = 1;
+    const automationFields = vi.fn(async (request: AutomationFieldRequest) => {
+      const source = request.action === "undo" ? original : useAutomationStore.getState().rules[0];
+      const { report } = mockFieldReport(source.spec, source.targets[0], request, []);
+      if (request.action !== "preview" && !report.issue) {
+        const next = structuredClone(original);
+        Object.assign(next.targets[0], {
+          review_id: "proposal-" + ++revision, pending_text: report.text, pending_submit: report.submit,
+          fields_applied: request.action === "apply",
+        });
+        list.rules = [next];
+      }
+      return report;
+    });
+    return { ...fakeClient(list), automationFields };
+  }
+
+  function decide(select: HTMLSelectElement, value: "edit" | "reject") {
+    act(() => {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+
+  it("32줄 중 편집하는 줄의 선택 칸만 갱신하고 다른 줄의 조작에도 최신 입력과 Undo를 유지한다", async () => {
+    const lines = Array.from({ length: 32 }, (_, i) => `line ${i + 1}`);
+    const client = fieldClient(lines.join("\n"));
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const selects = [...fields.querySelectorAll("select")];
+    expect(selects).toHaveLength(32);
+    decide(selects[15], "edit");
+    const reads = selects.map(select => vi.spyOn(select, "options", "get"));
+    const input = fields.querySelector("textarea")!;
+    setValue(input, "rev");
+    setValue(input, "revised");
+    expect(reads.flatMap((read, i) => read.mock.calls.length ? [i + 1] : [])).toEqual([16]);
+    expect(client.automationFields).toHaveBeenCalledTimes(1);
+
+    decide(selects[31], "reject");
+    expect(input.value).toBe("revised");
+    await click(buttonByText(fields, t("automation.fields.undoLine", { n: 16 })));
+    expect(input.value).toBe("line 16");
+    expect(selects[31].value).toBe("reject");
+    await click(buttonByText(fields, t("automation.fields.preview")));
+    expect(fields.querySelector("pre")?.textContent).toBe(lines.slice(0, 31).join("\n"));
+  });
+
+  it.each(["apply", "preview"])("검증 뒤 이벤트 없이 바뀐 입력과 Enter 설정을 보존하고 오래된 %s 요청을 막는다", async action => {
+    const client = fieldClient("first\nsecond\nthird");
+    const el = await render(client);
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    await click(buttonByText(fields, t("automation.fields.open")));
+    const [first, second, third] = fields.querySelectorAll("select");
+    decide(first, "edit");
+    decide(third, "edit");
+    const [one, three] = fields.querySelectorAll("textarea");
+    setValue(one, "draft A");
+    setValue(three, "keep");
+    const enter = fields.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const preview = buttonByText(fields, t("automation.fields.preview"))!;
+    const apply = buttonByText(fields, t("automation.fields.apply"))!;
+    await click(preview);
+    expect(fields.querySelector("pre")?.textContent).toBe("draft A\nsecond\nkeep");
+    // 같은 바이트 길이의 교체도 내용이 다르면 이전 검증을 사용할 수 없다.
+    one.value = "draft B";
+    second.value = "reject";
+    enter.checked = false;
+    await click(action === "apply" ? apply : preview);
+    expect(client.automationFields).toHaveBeenCalledTimes(2);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(fields.querySelector("pre, .automation-field-diff")).toBeNull();
+    expect(apply.disabled).toBe(true);
+    expect(document.activeElement).toBe(preview);
+    expect(linkedDescriptions(preview)).toContain(t("automation.fields.editConflict"));
+    expect(linkedDescriptions(enter)).toContain(t("automation.fields.editConflict"));
+    expect(enter.checked).toBe(false);
+    expect(one.value).toBe("draft B");
+    expect(second.value).toBe("reject");
+    for (const control of [one, second]) {
+      expect(document.getElementById(control.getAttribute("aria-errormessage")!)?.textContent)
+        .toBe(t("automation.fields.changedInput"));
+    }
+    expect(three.value).toBe("keep");
+    expect(three.hasAttribute("aria-errormessage")).toBe(false);
+    await click(preview);
+    expect(fields.querySelector('[role="alert"]')).toBeNull();
+    expect(fields.querySelector("pre")?.textContent).toBe("draft B\nkeep");
+    expect(apply.disabled).toBe(false);
+    await click(buttonByText(fields, t("automation.fields.undoLine", { n: 1 })));
+    expect(one.value).toBe("draft A");
+    expect(second.value).toBe("reject");
+    expect(three.value).toBe("keep");
+    expect(enter.checked).toBe(false);
+    expect(apply.disabled).toBe(true);
+  });
+
+  it("검증 뒤 직접 교체된 민감값은 전송·복원하지 않고 다른 줄의 편집은 보존한다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    await click(buttonByText(fields, t("automation.fields.open")));
+    for (const select of fields.querySelectorAll("select")) decide(select, "edit");
+    await click(buttonByText(fields, t("automation.fields.preview")));
+    const [one, two] = fields.querySelectorAll("textarea");
+    one.value = "token=private-example";
+    two.value = "safe revision";
+    await click(buttonByText(fields, t("automation.fields.apply")));
+    expect(one.value).toBe("");
+    expect(one.readOnly).toBe(true);
+    expect(two.value).toBe("safe revision");
+    expect(fields.querySelector('[role="alert"]')?.textContent).toBe(t("automation.fields.sensitive"));
+    expect(fields.innerHTML).not.toContain("private-example");
+    expect(buttonByText(fields, t("automation.fields.undoLine", { n: 1 }))).toBeUndefined();
+    expect(client.automationFields).toHaveBeenCalledTimes(2);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("줄마다 마지막 변경을 되돌리고 편집 취소를 복구해도 다시 검증하기 전에는 적용하지 않는다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    const badge = () => el.querySelector(".automation-review-status")!.textContent;
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const mode = () => fields.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const undoKey = (target: HTMLElement, init: KeyboardEventInit) => {
+      const event = new KeyboardEvent("keydown", { key: "z", bubbles: true, cancelable: true, ...init });
+      act(() => { target.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    await click(buttonByText(fields, t("automation.fields.open")));
+    expect(badge()).toBe(t("automation.review.editing"));
+    const [first, second] = fields.querySelectorAll("select");
+    decide(first, "edit");
+    const input = fields.querySelector("textarea")!;
+    setValue(input, "rev");
+    setValue(input, "revised");
+    expect(undoKey(input, { metaKey: true })).toBe(false);
+    decide(first, "reject");
+    decide(second, "reject");
+    await click(mode());
+    await click(buttonByText(fields, t("automation.fields.undoLine", { n: 1 })));
+    expect(document.activeElement).toBe(first);
+    expect(fields.querySelector("textarea")?.value).toBe("revised");
+    expect(second.value).toBe("reject");
+    expect(mode().checked).toBe(false);
+    await click(buttonByText(fields, t("automation.fields.preview")));
+    expect(fields.querySelector("pre")?.textContent).toBe("revised");
+    await click(buttonByText(fields, t("automation.fields.close")));
+    expect(badge()).toBe(t("automation.review.pending"));
+    const restore = buttonByText(fields, t("automation.fields.undoCancel"))!;
+    expect(restore.getAttribute("aria-keyshortcuts")).toContain("Meta+Z");
+    await click(restore);
+    const [restored, rejected] = fields.querySelectorAll("select");
+    expect(document.activeElement).toBe(restored);
+    expect(fields.querySelector("textarea")?.value).toBe("revised");
+    expect(mode().checked).toBe(false);
+    expect(fields.querySelector("pre")).toBeNull();
+    expect(buttonByText(fields, t("automation.fields.apply"))!.disabled).toBe(true);
+    expect(buttonByText(el, t("automation.review.approve"))!.disabled).toBe(true);
+    expect(undoKey(restored, { ctrlKey: true, isComposing: true })).toBe(false);
+    expect(undoKey(restored, { metaKey: true })).toBe(true);
+    expect(document.activeElement).toBe(mode());
+    expect(mode().checked).toBe(true);
+    expect(undoKey(mode(), { ctrlKey: true })).toBe(true);
+    expect(rejected.value).toBe("accept");
+    await click(buttonByText(fields, t("automation.fields.undoEdit", { n: 2 })));
+    expect(fields.querySelector("textarea")?.value).toBe("first");
+    await click(buttonByText(fields, t("automation.fields.undoEdit", { n: 1 })));
+    expect(restored.value).toBe("accept");
+    expect(fields.querySelector("[aria-keyshortcuts*='Control+Z']")).toBeNull();
+    expect(client.automationFields.mock.calls.map(([req]) => req.action)).toEqual(["preview", "preview"]);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("편집 칸에서 입력을 원상 복구하면 빈 단계 없이 해당 줄과 다른 줄의 Undo를 유지한다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const [first, second] = fields.querySelectorAll("select");
+    decide(second, "reject");
+    decide(first, "edit");
+    const input = fields.querySelector("textarea")!;
+    input.focus();
+    setValue(input, "draft");
+    setValue(input, "first");
+    expect(buttonByText(fields, t("automation.fields.undoEdit", { n: 2 }))).toBeTruthy();
+    setValue(input, "another draft");
+    await click(buttonByText(fields, t("automation.fields.undoLine", { n: 1 })));
+    expect(input.value).toBe("first");
+    await click(buttonByText(fields, t("automation.fields.undoLine", { n: 1 })));
+    expect(first.value).toBe("accept");
+    expect(second.value).toBe("reject");
+    await click(buttonByText(fields, t("automation.fields.undoEdit", { n: 1 })));
+    expect(second.value).toBe("accept");
+    expect(client.automationFields).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("32단계가 가득 차도 입력을 원상 복구하면 가장 오래된 줄별 변경이 남는다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const [first, second] = fields.querySelectorAll("select");
+    decide(second, "reject");
+    const mode = fields.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    for (let i = 0; i < 30; i++) act(() => mode.click());
+    decide(first, "edit");
+    const input = fields.querySelector("textarea")!;
+    input.focus();
+    setValue(input, "temporary");
+    setValue(input, "first");
+    expect(buttonByText(fields, t("automation.fields.undoEdit", { n: 32 }))).toBeTruthy();
+    await click(buttonByText(fields, t("automation.fields.undoLine", { n: 2 })));
+    expect(second.value).toBe("accept");
+    expect(input.value).toBe("first");
+    expect(mode.checked).toBe(true);
+    expect(client.automationFields).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("원안을 다시 열어도 취소한 편집의 32단계를 복구하고 새 편집과 섞지 않는다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const open = () => click(buttonByText(fields, t("automation.fields.open")));
+    const close = () => click(buttonByText(fields, t("automation.fields.close")));
+    const recover = () => buttonByText(fields, t("automation.fields.undoCancel"));
+    const mode = () => fields.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await open();
+    decide(fields.querySelector("select")!, "reject");
+    for (let i = 0; i < 31; i++) act(() => mode().click());
+    await close();
+    await open();
+    expect(mode().checked).toBe(true);
+    expect(fields.querySelector("select")!.value).toBe("accept");
+    expect(buttonByText(fields, t("automation.fields.undoLine", { n: 1 }))).toBeUndefined();
+    await click(recover());
+    expect(mode().checked).toBe(false);
+    expect(fields.querySelector("select")!.value).toBe("reject");
+    expect(buttonByText(fields, t("automation.fields.undoEdit", { n: 32 }))).toBeTruthy();
+    expect(buttonByText(fields, t("automation.fields.apply"))!.disabled).toBe(true);
+    await close();
+    await open();
+    decide(fields.querySelectorAll("select")[1], "reject");
+    expect(recover()).toBeUndefined();
+    await click(buttonByText(fields, t("automation.fields.undoEdit", { n: 1 })));
+    expect([...fields.querySelectorAll("select")].map(control => control.value)).toEqual(["accept", "accept"]);
+    expect(client.automationFields.mock.calls.every(([request]) => request.action === "preview")).toBe(true);
+  });
+
+  it("최근 32단계만 보관하고 적용 후에는 새 검토 ID의 서버 되돌리기만 제공한다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const mode = el.querySelector<HTMLInputElement>('.automation-fields input[type="checkbox"]')!;
+    for (let i = 0; i < 33; i++) act(() => mode.click());
+    expect(buttonByText(el, t("automation.fields.undoEdit", { n: 32 }))).toBeTruthy();
+    await click(buttonByText(el, t("automation.fields.preview")));
+    await click(buttonByText(el, t("automation.fields.apply")));
+    expect(el.querySelector(".automation-fields [aria-keyshortcuts*='Control+Z']")).toBeNull();
+    await click(buttonByText(el, t("automation.fields.undo")));
+    expect(client.automationFields).toHaveBeenLastCalledWith(expect.objectContaining({
+      action: "undo", review_id: "proposal-2", choices: [],
+    }));
+    expect(el.querySelector(".automation-review-status")?.textContent).toBe(t("automation.review.pending"));
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("한 줄이 가려져도 다른 줄과 Enter를 독립적으로 되돌리고 가려진 값은 복원하지 않는다", async () => {
+    const client = fieldClient("first\nsecond\nthird");
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const [first, second, third] = fields.querySelectorAll("select");
+    const mode = fields.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const undo = (n: number) => buttonByText(fields, t("automation.fields.undoLine", { n }));
+    decide(first, "edit");
+    const edit = fields.querySelector("textarea")!;
+    setValue(edit, "revised");
+    decide(second, "reject");
+    await click(mode);
+    decide(third, "edit");
+    const secret = fields.querySelectorAll("textarea")[1];
+    setValue(secret, "token=private-example");
+    expect(undo(3)).toBeUndefined();
+    expect(undo(1)!.getAttribute("aria-controls")!.split(" ")).toEqual([first.id, edit.id]);
+    expect(linkedDescriptions(undo(1)!)).toContain("first");
+    await click(undo(1));
+    expect(edit.value).toBe("first");
+    expect(second.value).toBe("reject");
+    expect(mode.checked).toBe(false);
+    expect(secret.value).toBe("");
+    expect(secret.readOnly).toBe(true);
+    expect(buttonByText(fields, t("automation.fields.preview"))!.disabled).toBe(true);
+    await click(buttonByText(fields, t("automation.fields.reset")));
+    expect(undo(3)).toBeUndefined();
+    await click(buttonByText(fields, t("automation.fields.undoEdit", { n: 3 })));
+    expect(mode.checked).toBe(true);
+    await click(undo(2));
+    expect(second.value).toBe("accept");
+    setValue(secret, "safe");
+    await click(buttonByText(fields, t("automation.fields.preview")));
+    expect(fields.querySelector("pre")?.textContent).toBe("first\nsecond\nsafe");
+    expect(JSON.stringify(client.automationFields.mock.calls)).not.toContain("private-example");
+  });
+
+  it.each(["superseded", "replacement"] as const)("조회 도중 직접 수정하면 늦은 제안을 구별한다 (%s)", async outcome => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const next = pendingRule();
+    Object.assign(next.targets[0], { review_id: "other", pending_text: "different suggestion" });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    client.automationList.mockImplementationOnce(async () => {
+      await gate;
+      return { rules: [next], history: [] };
+    });
+    const refresh = () => useAutomationStore.getState().refresh(client);
+    const pending = refresh();
+    decide(el.querySelector<HTMLSelectElement>(".automation-fields select")!, "edit");
+    const edit = el.querySelector<HTMLTextAreaElement>(".automation-fields textarea")!;
+    edit.focus();
+    setValue(edit, "my manual edit");
+    if (outcome === "superseded") await act(refresh);
+    await act(async () => { release(); await pending; });
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(client.automationFields).toHaveBeenCalledTimes(1);
+    const notice = t("automation.review.editConflict");
+    if (outcome === "superseded") {
+      expect(document.activeElement).toBe(edit);
+      expect(edit.value).toBe("my manual edit");
+      expect(el.textContent).not.toContain(notice);
+      expect(el.textContent).not.toContain("different suggestion");
+      return;
+    }
+    const draft = el.querySelector(".automation-review-text")!;
+    expect(draft.textContent).toBe("different suggestion");
+    expect(linkedDescriptions(draft)).toContain(notice);
+    expect(linkedDescriptions(buttonByText(el, t("automation.review.approve"))!)).toContain(notice);
+    expect(el.querySelector(".automation-target [role=alert]")?.textContent).toBe(notice);
+    await click(buttonByText(el, t("automation.fields.open")));
+    expect(el.textContent).not.toContain(notice);
+    expect(el.querySelector(".automation-fields pre")?.textContent).toBe("different suggestion");
+    expect(client.automationFields).toHaveBeenLastCalledWith(expect.objectContaining({
+      action: "preview", review_id: "other", choices: [{ kind: "accept" }],
+    }));
+  });
+
+  it.each(["untouched", "restored", "cancelled"])("남은 수정이 없으면 제안 교체를 충돌로 알리지 않는다 (%s)", async mode => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    if (mode !== "untouched") {
+      decide(el.querySelector<HTMLSelectElement>(".automation-fields select")!, "reject");
+      await click(buttonByText(el, mode === "cancelled" ? t("automation.fields.close") : t("automation.fields.undoLine", { n: 1 })));
+    }
+    const next = pendingRule();
+    next.targets[0].review_id = "replacement";
+    act(() => useAutomationStore.setState({ rules: [next] }));
+    expect(el.querySelector(".automation-review-text")?.textContent).toBe("run the tests");
+    expect(el.textContent).not.toContain(t("automation.review.editConflict"));
+  });
+
+  it("민감한 수정이나 검토 ID 교체 뒤에는 이전 변경을 복원할 수 없다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    decide(el.querySelector<HTMLSelectElement>(".automation-fields select")!, "edit");
+    const input = el.querySelector<HTMLTextAreaElement>(".automation-fields textarea")!;
+    setValue(input, "earlier edit");
+    setValue(input, "token=private-example");
+    expect(el.querySelector(".automation-fields [aria-keyshortcuts*='Control+Z']")).toBeNull();
+    await click(buttonByText(el, t("automation.fields.close")));
+    expect(buttonByText(el, t("automation.fields.undoCancel"))).toBeUndefined();
+    await click(buttonByText(el, t("automation.fields.open")));
+    decide(el.querySelector<HTMLSelectElement>(".automation-fields select")!, "reject");
+    await click(buttonByText(el, t("automation.fields.close")));
+    expect(buttonByText(el, t("automation.fields.undoCancel"))).toBeTruthy();
+    const next = structuredClone(useAutomationStore.getState().rules[0]);
+    next.targets[0].review_id = "replacement";
+    act(() => useAutomationStore.setState({ rules: [next] }));
+    expect(buttonByText(el, t("automation.fields.undoCancel"))).toBeUndefined();
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each(["success", "failure", "sensitive"])("검증 중 바뀐 입력과 Enter 설정은 늦은 %s 응답보다 우선한다", async outcome => {
+    const client = fieldClient();
+    const el = await render(client);
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    await click(buttonByText(fields, t("automation.fields.open")));
+    const [first, second] = fields.querySelectorAll("select");
+    decide(first, "edit");
+    const edit = fields.querySelector("textarea")!;
+    const enter = fields.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const preview = buttonByText(fields, t("automation.fields.preview"))!;
+    const apply = buttonByText(fields, t("automation.fields.apply"))!;
+    setValue(edit, "draft A");
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const send = client.automationFields.getMockImplementation()!;
+    client.automationFields.mockImplementationOnce(async request => {
+      const report = await send(request);
+      await gate;
+      if (outcome === "failure") throw new Error("private provider detail");
+      if (outcome === "sensitive") {
+        report.rows[0].issue = "sensitive";
+        report.issue = "sensitive";
+        report.text = null;
+      }
+      return report;
+    });
+    await click(preview);
+    expect(edit.disabled).toBe(true);
+    const help = fields.querySelector<HTMLButtonElement>('[aria-keyshortcuts="?"]')!;
+    help.focus();
+    edit.value = "draft B";
+    second.value = "reject";
+    enter.checked = false;
+    await act(async () => { release(); });
+    expect(document.activeElement).toBe(help);
+    expect(edit.value).toBe("draft B");
+    expect(edit.disabled).toBe(false);
+    expect(second.value).toBe("reject");
+    expect(enter.checked).toBe(false);
+    expect(fields.querySelector('[role="alert"]')?.textContent).toBe(t("automation.fields.previewConflict"));
+    expect(linkedDescriptions(preview)).toContain(t("automation.fields.previewConflict"));
+    expect(fields.querySelector("pre, .automation-field-diff")).toBeNull();
+    expect(apply.disabled).toBe(true);
+    await click(apply);
+    expect(client.automationFields).toHaveBeenCalledTimes(2);
+    await click(preview);
+    expect(fields.querySelector("pre")?.textContent).toBe("draft B");
+    expect(apply.disabled).toBe(false);
+    await click(buttonByText(fields, t("automation.fields.undoLine", { n: 1 })));
+    expect(edit.value).toBe("draft A");
+    expect(second.value).toBe("reject");
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("검증 중 입력 이벤트가 오면 바로 재검증할 수 있고 이전 응답이 새 미리보기를 바꾸지 않는다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    await click(buttonByText(fields, t("automation.fields.open")));
+    decide(fields.querySelector("select")!, "edit");
+    const edit = fields.querySelector("textarea")!;
+    const preview = buttonByText(fields, t("automation.fields.preview"))!;
+    const apply = buttonByText(fields, t("automation.fields.apply"))!;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const send = client.automationFields.getMockImplementation()!;
+    client.automationFields.mockImplementationOnce(async request => {
+      const report = await send(request);
+      await gate;
+      return report;
+    });
+    await click(preview);
+    setValue(edit, "new input");
+    expect(edit.disabled).toBe(false);
+    expect(apply.disabled).toBe(true);
+    expect(fields.querySelector('[role="alert"]')?.textContent).toBe(t("automation.fields.previewConflict"));
+    await click(preview);
+    expect(fields.querySelector("pre")?.textContent).toBe("new input\nsecond");
+    await act(async () => { release(); });
+    expect(fields.querySelector("pre")?.textContent).toBe("new input\nsecond");
+    expect(fields.querySelector('[role="alert"]')).toBeNull();
+    expect(apply.disabled).toBe(false);
+    expect(client.automationFields.mock.calls.map(([req]) => req.action)).toEqual(["preview", "preview", "preview"]);
+  });
+
+  it.each(["line", "shortcut"])("검증 중 %s 되돌리기는 해당 변경만 복원하고 뒤늦은 결과를 무시한다", async method => {
+    const client = fieldClient();
+    const el = await render(client);
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    await click(buttonByText(fields, t("automation.fields.open")));
+    const [first, second] = fields.querySelectorAll("select");
+    decide(first, "edit");
+    const edit = fields.querySelector("textarea")!;
+    setValue(edit, "keep");
+    decide(second, "reject");
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    client.automationFields.mockImplementationOnce(async request => {
+      const source = useAutomationStore.getState().rules[0];
+      const { report } = mockFieldReport(source.spec, source.targets[0], request, []);
+      await gate;
+      return report;
+    });
+    const preview = buttonByText(fields, t("automation.fields.preview"))!;
+    const apply = buttonByText(fields, t("automation.fields.apply"))!;
+    await click(preview);
+    expect(second.disabled).toBe(true);
+    expect(edit.disabled).toBe(true);
+    if (method === "line") {
+      await click(buttonByText(fields, t("automation.fields.undoLine", { n: 2 })));
+    } else {
+      const key = new KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true, cancelable: true });
+      act(() => { preview.dispatchEvent(key); });
+      expect(key.defaultPrevented).toBe(true);
+    }
+    expect(document.activeElement).toBe(second);
+    expect(second.value).toBe("accept");
+    expect(edit.value).toBe("keep");
+    expect(apply.disabled).toBe(true);
+    await click(preview);
+    await act(async () => { release(); });
+    expect(fields.querySelector("pre")?.textContent).toBe("keep\nsecond");
+    expect(apply.disabled).toBe(false);
+    expect(client.automationFields.mock.calls.map(([request]) => request.action)).toEqual(["preview", "preview", "preview"]);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("취소한 검증이 나중에 도착해도 다시 연 검토본을 덮어쓰지 않는다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    const open = () => click(buttonByText(el, t("automation.fields.open")));
+    await open();
+    decide(el.querySelector<HTMLSelectElement>(".automation-fields select")!, "reject");
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    client.automationFields.mockImplementationOnce(async request => {
+      const source = useAutomationStore.getState().rules[0];
+      const { report } = mockFieldReport(source.spec, source.targets[0], request, []);
+      await gate;
+      return report;
+    });
+    await click(buttonByText(el, t("automation.fields.preview")));
+    await click(buttonByText(el, t("automation.fields.close")));
+    expect(document.activeElement).toBe(buttonByText(el, t("automation.fields.open")));
+    await open();
+    await act(async () => { release(); });
+    expect(el.querySelector(".automation-fields pre")?.textContent).toBe("first\nsecond");
+    expect(el.querySelector(".automation-field-diff")).toBeNull();
+    expect(client.automationFields.mock.calls.map(([req]) => req.action)).toEqual(["preview", "preview", "preview"]);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each(["preview", "apply"])("불완전한 민감값 %s 응답은 수정과 줄별 되돌리기를 지우지 않는다", async action => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const [first, second] = fields.querySelectorAll("select");
+    decide(first, "edit");
+    decide(second, "edit");
+    const [one, two] = fields.querySelectorAll("textarea");
+    setValue(one, "keep");
+    setValue(two, "revised");
+    const preview = buttonByText(fields, t("automation.fields.preview"))!;
+    const apply = buttonByText(fields, t("automation.fields.apply"))!;
+    if (action === "apply") await click(preview);
+    client.automationFields.mockImplementationOnce(async request => {
+      const source = useAutomationStore.getState().rules[0];
+      const { report } = mockFieldReport(source.spec, source.targets[0], request, []);
+      report.issue = "sensitive";
+      report.text = null;
+      Object.assign(report.rows[1], { issue: "sensitive", bytes: "private-response" });
+      return report;
+    });
+    await click(action === "apply" ? apply : preview);
+    expect(fields.querySelector('[role="alert"]')?.textContent).toBe(t("automation.fields.mismatch"));
+    expect(fields.innerHTML).not.toContain("private-response");
+    expect(fields.querySelector("pre, .automation-field-diff")).toBeNull();
+    expect(apply.disabled).toBe(true);
+    expect(one.value).toBe("keep");
+    expect(one.getAttribute("aria-invalid")).toBe("false");
+    expect(two.value).toBe("revised");
+    expect(two.readOnly).toBe(false);
+    expect(document.getElementById(two.getAttribute("aria-errormessage")!)?.textContent)
+      .toBe(t("automation.fields.invalidResult"));
+    await click(buttonByText(fields, t("automation.fields.undoLine", { n: 2 })));
+    expect(two.value).toBe("second");
+    expect(two.hasAttribute("aria-errormessage")).toBe(false);
+    await click(preview);
+    expect(fields.querySelector("pre")?.textContent).toBe("keep\nsecond");
+    expect(apply.disabled).toBe(false);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("구조가 유효한 서버 민감값 판정은 수정값과 복원 이력을 숨긴다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    decide(fields.querySelector("select")!, "edit");
+    const input = fields.querySelector("textarea")!;
+    setValue(input, "server flagged");
+    client.automationFields.mockImplementationOnce(async request => {
+      const source = useAutomationStore.getState().rules[0];
+      const { report } = mockFieldReport(source.spec, source.targets[0], request, []);
+      report.rows[0].issue = "sensitive";
+      report.issue = "sensitive";
+      report.text = null;
+      return report;
+    });
+    await click(buttonByText(fields, t("automation.fields.preview")));
+    expect(fields.querySelector('[role="alert"]')?.textContent).toBe(t("automation.fields.sensitive"));
+    expect(input.value).toBe("");
+    expect(input.readOnly).toBe(true);
+    expect(buttonByText(fields, t("automation.fields.undoLine", { n: 1 }))).toBeUndefined();
+    expect(buttonByText(fields, t("automation.fields.apply"))!.disabled).toBe(true);
+  });
+
+  it("빈 수정값을 정상으로 보고해도 다른 줄과 합쳐 적용하지 않는다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    decide(fields.querySelector("select")!, "edit");
+    const input = fields.querySelector("textarea")!;
+    setValue(input, "  ");
+    client.automationFields.mockImplementationOnce(async request => {
+      const source = useAutomationStore.getState().rules[0];
+      const { report } = mockFieldReport(source.spec, source.targets[0], request, []);
+      report.rows[0].issue = null;
+      report.issue = null;
+      report.text = "  \nsecond";
+      return report;
+    });
+    await click(buttonByText(fields, t("automation.fields.preview")));
+    expect(input.value).toBe("  ");
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(fields.querySelector("pre")).toBeNull();
+    expect(buttonByText(fields, t("automation.fields.apply"))!.disabled).toBe(true);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "text", "submit", "rows", "confidence", "accepted", "misses", "rowBytes", "bytes", "limit",
+    "missingRowIssue", "rowIssueType", "missingIssue", "issueType", "unknownIssue", "conflictingIssues",
+  ])("미리보기의 %s가 잘못되면 적용을 막고 같은 선택으로 재검증한다", async mismatch => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const [first, second] = fields.querySelectorAll("select");
+    decide(first, "edit");
+    setValue(fields.querySelector("textarea"), "revised");
+    decide(second, "reject");
+    client.automationFields.mockImplementationOnce(async request => {
+      const source = useAutomationStore.getState().rules[0];
+      const { report } = mockFieldReport(source.spec, source.targets[0], request, []);
+      if (mismatch === "text") report.text = "unexpected replacement";
+      if (mismatch === "submit") report.submit = !report.submit;
+      if (mismatch === "rows") report.rows.pop();
+      if (mismatch === "confidence") report.rows[0].confidence = 101;
+      if (mismatch === "accepted") report.rows[0].accepted = -1;
+      if (mismatch === "misses") report.rows[0].misses = 0.5;
+      if (mismatch === "rowBytes") report.rows[1].bytes = 1;
+      if (mismatch === "bytes") report.bytes++;
+      if (mismatch === "limit") report.limit = report.bytes - 1;
+      if (mismatch === "missingRowIssue") Reflect.deleteProperty(report.rows[0], "issue");
+      if (mismatch === "rowIssueType") Object.assign(report.rows[0], { issue: false });
+      if (mismatch === "missingIssue") Reflect.deleteProperty(report, "issue");
+      if (mismatch === "issueType") Object.assign(report, { issue: 0 });
+      if (mismatch === "unknownIssue") Object.assign(report, { issue: "unknown", text: null });
+      if (mismatch === "conflictingIssues") {
+        report.rows[0].issue = "format";
+        report.issue = "length";
+        report.text = null;
+      }
+      return report;
+    });
+    const validate = buttonByText(fields, t("automation.fields.preview"))!;
+    const apply = buttonByText(fields, t("automation.fields.apply"))!;
+    await click(validate);
+    const alert = fields.querySelector('[role="alert"]')!;
+    expect(alert.textContent).toBe(t("automation.fields.mismatch"));
+    expect(validate.getAttribute("aria-describedby")!.split(" ")).toContain(alert.id);
+    expect(fields.querySelector("pre, .automation-field-diff")).toBeNull();
+    expect(fields.textContent).not.toContain("unexpected replacement");
+    expect(apply.disabled).toBe(true);
+    expect(buttonByText(el, t("automation.review.approve"))!.disabled).toBe(true);
+    expect(second.value).toBe("reject");
+    expect(fields.querySelector("textarea")!.value).toBe("revised");
+    await click(validate);
+    expect(fields.querySelector('[role="alert"]')).toBeNull();
+    expect(validate.getAttribute("aria-describedby")!.split(" ")).not.toContain(alert.id);
+    expect(fields.querySelector("pre")?.textContent).toBe("revised");
+    expect(fields.querySelector("ins")?.textContent).toBe("revised");
+    expect(apply.disabled).toBe(false);
+    expect(client.automationFields.mock.calls.map(([req]) => req.action)).toEqual(["preview", "preview", "preview"]);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("거부한 줄을 뺀 뒤 키와 값이 이어지면 검증 전 두 칸만 숨기고 안전하게 다시 입력한다", async () => {
+    const client = fieldClient("first\nsecond\nthird\nfourth");
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const [first, key, skip, value] = fields.querySelectorAll("select");
+    decide(first, "edit");
+    decide(key, "edit");
+    decide(skip, "reject");
+    decide(value, "edit");
+    const [kept, marker, input] = fields.querySelectorAll("textarea");
+    setValue(kept, "keep this edit");
+    setValue(input, "private-example");
+    setValue(marker, "api_key");
+    expect(kept.value).toBe("keep this edit");
+    expect(fields.innerHTML).not.toContain("private-example");
+    const preview = buttonByText(fields, t("automation.fields.preview"))!;
+    const apply = buttonByText(fields, t("automation.fields.apply"))!;
+    expect(preview.disabled).toBe(true);
+    expect(apply.disabled).toBe(true);
+    await click(preview);
+    expect(client.automationFields).toHaveBeenCalledTimes(1);
+    for (const field of [marker, input]) {
+      expect(field.value).toBe("");
+      expect(field.readOnly).toBe(true);
+      expect(document.getElementById(field.getAttribute("aria-errormessage")!)?.textContent)
+        .toBe(t("automation.fields.sensitive"));
+      await click(buttonByText(field.closest("fieldset")!, t("automation.fields.reset")));
+      expect(document.activeElement).toBe(field);
+      setValue(field, field === marker ? "safe" : "replacement");
+    }
+    expect(apply.disabled).toBe(true);
+    await click(preview);
+    expect(fields.querySelector("pre")?.textContent).toBe("keep this edit\nsafe\nreplacement");
+    expect(apply.disabled).toBe(false);
+    expect(JSON.stringify(client.automationFields.mock.calls)).not.toContain("private-example");
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("마지막 줄로 단독 선택한 키 이름은 허용하고 뒤에 줄을 다시 선택하면 재검증을 막는다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const [first, second] = fields.querySelectorAll("select");
+    decide(second, "reject");
+    decide(first, "edit");
+    const input = fields.querySelector("textarea")!;
+    setValue(input, "password");
+    expect(input.value).toBe("password");
+    decide(second, "edit");
+    expect(input.value).toBe("");
+    expect(buttonByText(fields, t("automation.fields.preview"))!.disabled).toBe(true);
+    expect(client.automationFields).toHaveBeenCalledTimes(1);
+  });
+
+  it("한글과 줄 구분자를 포함해 UTF-8 바이트 수가 맞는 검토본만 적용할 수 있다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    decide(fields.querySelector("select")!, "edit");
+    setValue(fields.querySelector("textarea"), "검토");
+    await click(buttonByText(fields, t("automation.fields.preview")));
+    expect(fields.querySelector("pre")?.textContent).toBe("검토\nsecond");
+    expect(fields.textContent).toContain(t("automation.fields.result", { bytes: 13, limit: 4000 }));
+    expect(buttonByText(fields, t("automation.fields.apply"))!.disabled).toBe(false);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("합계 한도를 처음 넘긴 원안으로 이동하고 제외한 줄을 빼고 정확히 4000바이트면 적용을 허용한다", async () => {
+    const client = fieldClient("first\nomit\nlast\n!");
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const [first, second, third, fourth] = fields.querySelectorAll("select");
+    decide(first, "edit");
+    decide(second, "reject");
+    const edit = fields.querySelector("textarea")!;
+    const preview = buttonByText(fields, t("automation.fields.preview"))!;
+    const apply = buttonByText(fields, t("automation.fields.apply"))!;
+    setValue(edit, "가".repeat(1332));
+    await click(preview);
+    const message = t("automation.fields.totalLength", { n: 3, bytes: 4003, limit: 4000, excess: 3 });
+    expect(fields.querySelector('[role="alert"]')?.textContent).toBe(message);
+    expect(document.getElementById(third.getAttribute("aria-errormessage")!)?.textContent).toBe(message);
+    expect([...fields.querySelectorAll('[aria-invalid="true"]')]).toEqual([third]);
+    expect(apply.disabled).toBe(true);
+    await click(buttonByText(fields, t("automation.fields.goTo", { n: 3 })));
+    expect(document.activeElement).toBe(third);
+    expect(second.value).toBe("reject");
+    expect(fourth.value).toBe("accept");
+    setValue(edit, "가".repeat(1331));
+    expect(third.hasAttribute("aria-errormessage")).toBe(false);
+    expect(fields.querySelector('[role="alert"]')).toBeNull();
+    expect(apply.disabled).toBe(true);
+    await click(preview);
+    expect(fields.textContent).toContain(t("automation.fields.result", { bytes: 4000, limit: 4000 }));
+    expect(apply.disabled).toBe(false);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("오류 안내에서 문제가 있는 수정 칸으로 돌아가고 전체 제외 시 첫 선택 칸으로 이동한다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const [first, second] = fields.querySelectorAll("select");
+    decide(second, "edit");
+    const edit = fields.querySelector("textarea")!;
+    setValue(edit, "line\nbreak");
+    const preview = () => click(buttonByText(fields, t("automation.fields.preview")));
+    const jump = (n: number) => buttonByText(fields, t("automation.fields.goTo", { n }));
+    await preview();
+    expect(edit.getAttribute("aria-invalid")).toBe("true");
+    expect(document.getElementById(edit.getAttribute("aria-errormessage")!)?.textContent).toBe(t("automation.fields.format"));
+    const validate = buttonByText(fields, t("automation.fields.preview"))!;
+    const problem = fields.querySelector('[role="alert"]')!;
+    expect(validate.getAttribute("aria-describedby")!.split(" ")).toContain(problem.id);
+    expect(document.getElementById(jump(2)!.getAttribute("aria-describedby")!)?.textContent).toBe(t("automation.fields.format"));
+    await click(jump(2));
+    expect(document.activeElement).toBe(edit);
+    setValue(edit, "fixed");
+    expect(edit.hasAttribute("aria-errormessage")).toBe(false);
+    expect(validate.getAttribute("aria-describedby")!.split(" ")).not.toContain(problem.id);
+    expect(jump(2)).toBeUndefined();
+    expect(buttonByText(fields, t("automation.fields.apply"))!.disabled).toBe(true);
+    decide(second, "reject");
+    decide(first, "reject");
+    await preview();
+    expect(fields.querySelector('[role="alert"]')?.textContent).toBe(t("automation.fields.empty"));
+    await click(jump(1));
+    expect(document.activeElement).toBe(first);
+    expect(client.automationFields.mock.calls.every(([req]) => req.action === "preview")).toBe(true);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each(["clipped", "visible", "moved"])("한 열 전환 시 초점이 남은 검토 칸만 보이게 하고 선택 영역을 유지한다 (%s)", async scenario => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    decide(fields.querySelector("select")!, "edit");
+    const edit = fields.querySelector("textarea")!;
+    setValue(edit, "draft A");
+    edit.focus();
+    edit.setSelectionRange(6, 7);
+    const outside = el.querySelector<HTMLButtonElement>(".automation-return")!;
+    if (scenario === "moved") outside.focus();
+
+    const body = fields.closest<HTMLElement>(".automation-body")!;
+    const side = fields.closest<HTMLElement>(".automation-side")!;
+    side.style.overflowY = "visible";
+    body.getBoundingClientRect = () => new DOMRect(0, 190, 375, 560);
+    fields.closest<HTMLElement>(".automation-target")!.getBoundingClientRect = () => new DOMRect(0, 190, 375, 1600);
+    edit.getBoundingClientRect = () => new DOMRect(50, (scenario === "visible" ? 320 : 1200) - body.scrollTop, 250, 54);
+    act(() => { window.dispatchEvent(new Event("resize")); });
+    expect(document.activeElement).toBe(scenario === "moved" ? outside : edit);
+    expect(edit.value).toBe("draft A");
+    expect([edit.selectionStart, edit.selectionEnd]).toEqual([6, 7]);
+    expect(side.scrollTop).toBe(0);
+    if (scenario === "clipped") {
+      expect(edit.getBoundingClientRect().top).toBeGreaterThanOrEqual(body.getBoundingClientRect().top);
+      expect(edit.getBoundingClientRect().bottom).toBeLessThanOrEqual(body.getBoundingClientRect().bottom);
+    } else {
+      expect(body.scrollTop).toBe(0);
+    }
+    expect(client.automationFields).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["clipped", "visible", "moved"])("변경 목록이 펼쳐져도 검증 단추에 초점이 남고 가려진 경우만 스크롤한다 (%s)", async scenario => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    decide(fields.querySelectorAll("select")[1], "reject");
+    const validate = buttonByText(fields, t("automation.fields.preview"))!;
+    const close = buttonByText(fields, t("automation.fields.close"))!;
+    const side = fields.closest<HTMLElement>(".automation-side")!;
+    side.style.overflowY = "auto";
+    side.getBoundingClientRect = () => new DOMRect(0, 100, 400, 500);
+    fields.closest<HTMLElement>(".automation-target")!.getBoundingClientRect = () => new DOMRect(0, 100, 400, 1200);
+    validate.getBoundingClientRect = () => {
+      const expanded = scenario !== "visible" && fields.querySelector(".automation-field-diff");
+      return new DOMRect(0, (expanded ? 800 : 550) - side.scrollTop, 100, 32);
+    };
+    const send = client.automationFields.getMockImplementation()!;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    client.automationFields.mockImplementationOnce(async request => {
+      await gate;
+      return send(request);
+    });
+    validate.focus();
+    await click(validate);
+    if (scenario === "moved") close.focus();
+    await act(async () => { release(); });
+    expect(fields.querySelector(".automation-field-diff")).not.toBeNull();
+    expect(document.activeElement).toBe(scenario === "moved" ? close : validate);
+    if (scenario === "clipped") {
+      expect(validate.getBoundingClientRect().top).toBeGreaterThanOrEqual(100);
+      expect(validate.getBoundingClientRect().bottom).toBeLessThanOrEqual(600);
+    } else {
+      expect(side.scrollTop).toBe(0);
+    }
+  });
+
+  it.each([
+    { state: "clipped", top: 168, height: 194 },
+    { state: "visible", top: 230, height: 194 },
+    { state: "oversized", top: 200, height: 400 },
+  ])("검토 도움말은 안내 전체가 들어가면 첫 줄부터, 아니면 닫기 단추를 보인다 ($state)", async ({ state, top, height }) => {
+    const el = await render(fieldClient());
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const body = fields.closest<HTMLElement>(".automation-body")!;
+    fields.closest<HTMLElement>(".automation-side")!.style.overflowY = "visible";
+    body.getBoundingClientRect = () => new DOMRect(0, 189, 375, 309);
+    const initialScroll = 800;
+    body.scrollTop = initialScroll;
+    const original = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const y = top + initialScroll - body.scrollTop;
+      if (this.matches('[role="note"]')) return new DOMRect(52, y, 270, height);
+      if (this.matches('[role="note"] button')) return new DOMRect(52, y + height - 33, 44, 28);
+      return original.call(this);
+    });
+    const origin = fields.querySelector("select")!;
+    origin.focus();
+    act(() => { origin.dispatchEvent(new KeyboardEvent("keydown", { key: "?", bubbles: true })); });
+    const note = fields.querySelector<HTMLElement>('[role="note"]')!;
+    const close = note.querySelector("button")!;
+    expect(document.activeElement).toBe(close);
+    const viewport = body.getBoundingClientRect();
+    expect(close.getBoundingClientRect().top).toBeGreaterThanOrEqual(viewport.top);
+    expect(close.getBoundingClientRect().bottom).toBeLessThanOrEqual(viewport.bottom);
+    if (state !== "oversized") {
+      expect(note.getBoundingClientRect().top).toBeGreaterThanOrEqual(viewport.top);
+      expect(note.getBoundingClientRect().bottom).toBeLessThanOrEqual(viewport.bottom);
+    }
+    if (state === "visible") expect(body.scrollTop).toBe(initialScroll);
+  });
+
+  it("? 도움말은 입력과 조합을 가로채지 않고 Esc로 닫아도 검증한 선택과 초점을 유지한다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const [first, second] = fields.querySelectorAll("select");
+    decide(first, "edit");
+    decide(second, "reject");
+    const editor = fields.querySelector("textarea")!;
+    setValue(editor, "변경할까요?");
+    const key = (key: string, init: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
+      act(() => { document.activeElement!.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    const help = fields.querySelector<HTMLButtonElement>('[aria-keyshortcuts="?"]')!;
+    editor.focus();
+    expect(key("?")).toBe(false);
+    await click(buttonByText(fields, t("automation.fields.preview")));
+    const apply = buttonByText(fields, t("automation.fields.apply"))!;
+    const diff = fields.querySelector(".automation-field-diff")!;
+    expect(apply.disabled).toBe(false);
+    apply.focus();
+    expect(key("?", { isComposing: true })).toBe(false);
+    expect(key("?", { ctrlKey: true })).toBe(false);
+    expect(help.getAttribute("aria-expanded")).toBe("false");
+    expect(key("?", { shiftKey: true })).toBe(true);
+    const note = document.getElementById(help.getAttribute("aria-controls")!)!;
+    expect(note.textContent).toContain(t("automation.fields.prior"));
+    expect(document.activeElement).toBe(note.querySelector("button"));
+    expect(key("Escape")).toBe(true);
+    expect(document.activeElement).toBe(apply);
+    expect(note.isConnected).toBe(false);
+    expect(help.hasAttribute("aria-controls")).toBe(false);
+    await click(help);
+    await click(fields.querySelector('[role="note"] button'));
+    expect(document.activeElement).toBe(help);
+    expect(diff.querySelector("ins")?.textContent).toBe("변경할까요?");
+    expect(second.value).toBe("reject");
+    expect(apply.disabled).toBe(false);
+    expect(client.automationFields.mock.calls.map(([req]) => req.action)).toEqual(["preview", "preview"]);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("한글 조합 중 Esc는 수정 칸에 남고 조합이 끝난 뒤에만 편집 취소 단추로 이동한다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    decide(el.querySelector<HTMLSelectElement>(".automation-fields select")!, "edit");
+    const edit = el.querySelector<HTMLTextAreaElement>(".automation-fields textarea")!;
+    setValue(edit, "수정 중");
+    edit.focus();
+    const escape = () => {
+      const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+      act(() => { edit.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    act(() => { edit.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })); });
+    expect(escape()).toBe(false);
+    expect(document.activeElement).toBe(edit);
+    act(() => { edit.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })); });
+    expect(escape()).toBe(true);
+    expect(document.activeElement).toBe(buttonByText(el, t("automation.fields.close")));
+    expect(edit.value).toBe("수정 중");
+    expect(client.automationFields).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("Enter를 해제하면 원안의 전송 안내를 읽지 않고 Esc로 편집을 취소하면 원래 설정을 복원한다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    const open = buttonByText(el, t("automation.fields.open"))!;
+    await click(open);
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const mode = fields.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const apply = buttonByText(fields, t("automation.fields.apply"))!;
+    const description = () => apply.getAttribute("aria-describedby")!.split(" ")
+      .map(id => document.getElementById(id)!.textContent).join(" ");
+    expect(mode.checked).toBe(true);
+    await click(mode);
+    expect(description()).toContain(t("automation.history.type"));
+    expect(description()).not.toContain(t("automation.history.enter"));
+    expect(apply.disabled).toBe(true);
+    await click(buttonByText(fields, t("automation.fields.preview")));
+    expect(apply.disabled).toBe(false);
+    expect(description()).not.toContain(t("automation.history.enter"));
+    const escape = (target: HTMLElement) => act(() => {
+      target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    mode.focus();
+    escape(mode);
+    expect(document.activeElement).toBe(open);
+    expect(mode.checked).toBe(false);
+    escape(open);
+    expect(open.getAttribute("aria-expanded")).toBe("false");
+    expect(fields.getAttribute("aria-label")).toContain(t("automation.history.enter"));
+    await click(open);
+    expect(fields.querySelector<HTMLInputElement>('input[type="checkbox"]')!.checked).toBe(true);
+    expect(client.automationFields.mock.calls.every(([req]) => req.action === "preview")).toBe(true);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("선택 적용과 되돌리기는 전송하지 않고 마지막 검토본만 별도로 승인한다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    const approve = () => buttonByText(el, t("automation.review.approve"))!;
+    const apply = () => buttonByText(el, t("automation.fields.apply"))!;
+    const open = buttonByText(el, t("automation.fields.open"))!;
+    const context = el.querySelector(".automation-review-text")!.getAttribute("aria-labelledby")!;
+    expect(open.getAttribute("aria-describedby")).toBe(context);
+    await click(open);
+    expect(apply().getAttribute("aria-describedby")!.split(" ")).toContain(context);
+    expect(approve().disabled).toBe(true);
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const [first, second] = fields.querySelectorAll("select");
+    expect(first.closest("label")?.htmlFor).toBe(first.id);
+    expect(first.closest("fieldset")?.textContent).toContain(t("automation.fields.score", { score: 50, yes: 0, no: 0 }));
+    decide(first, "edit");
+    const edit = fields.querySelector("textarea")!;
+    expect(edit.closest("label")?.htmlFor).toBe(edit.id);
+    setValue(edit, "revised");
+    decide(second, "reject");
+    expect(apply().disabled).toBe(true);
+    await click(buttonByText(fields, t("automation.fields.preview")));
+    expect([...fields.querySelectorAll("del")].map(node => node.textContent)).toEqual(["first", "second"]);
+    expect(fields.querySelector("ins")?.textContent).toBe("revised");
+    expect(document.getElementById(apply().getAttribute("aria-details")!)).toBe(fields.querySelector(".automation-field-diff"));
+    expect(apply().getAttribute("aria-describedby")!.split(" ")).toContain(fields.querySelector("pre")!.id);
+    await click(buttonByText(fields, t("automation.fields.restoreLine", { n: 2 })));
+    expect(apply().hasAttribute("aria-details")).toBe(false);
+    expect(document.activeElement).toBe(second);
+    expect(edit.value).toBe("revised");
+    expect(apply().disabled).toBe(true);
+    decide(second, "reject");
+    await click(buttonByText(fields, t("automation.fields.preview")));
+    await click(apply());
+    expect(client.automationFields).toHaveBeenLastCalledWith(expect.objectContaining({
+      action: "apply", review_id: "proposal-1", choices: [{ kind: "edit", text: "revised" }, { kind: "reject" }],
+    }));
+    expect(el.querySelector(".automation-review-text")?.textContent).toBe("revised");
+    expect(el.querySelector(".automation-review-status")?.textContent).toBe(t("automation.review.ready"));
+    expect(el.textContent).not.toContain(t("automation.review.editConflict"));
+    const undo = buttonByText(el, t("automation.fields.undo"))!;
+    const current = el.querySelector(".automation-review-text")!;
+    // 좁은 화면에서 승인 대기 중인 동안만 알림을 검토 영역 밖으로 배치한다.
+    expect(current.hasAttribute("data-pending-review")).toBe(true);
+    expect(undo.disabled).toBe(false);
+    expect(undo.getAttribute("aria-describedby")!.split(" ")).toEqual(expect.arrayContaining([
+      current.getAttribute("aria-labelledby"), current.querySelector("code")!.id,
+    ]));
+    await click(undo);
+    expect(client.automationFields).toHaveBeenLastCalledWith(expect.objectContaining({
+      action: "undo", review_id: "proposal-2", choices: [], submit: false,
+    }));
+    expect(el.querySelector(".automation-review-text[data-pending-review]")?.textContent).toBe("first\nsecond");
+    expect(buttonByText(el, t("automation.fields.undo"))).toBeUndefined();
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    await click(approve());
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate).toHaveBeenCalledWith(expect.objectContaining({ action: "approve", review_id: "proposal-3" }));
+  });
+
+  it.each(["apply", "undo"] as const)("화면을 다시 열어도 %s 도중과 성공 후 이전 ID로 재요청하지 않는다", async action => {
+    const client = fieldClient();
+    let el = await render(client);
+    const button = (key: string) => buttonByText(el, t(key))!;
+    await click(button("automation.fields.open"));
+    decide(el.querySelectorAll<HTMLSelectElement>(".automation-fields select")[1], "reject");
+    await click(button("automation.fields.preview"));
+    if (action === "undo") await click(button("automation.fields.apply"));
+    const old = structuredClone(useAutomationStore.getState().rules[0]);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const send = client.automationFields.getMockImplementation()!;
+    client.automationFields.mockImplementationOnce(async request => {
+      await gate;
+      return send(request);
+    });
+    await click(button(action === "apply" ? "automation.fields.apply" : "automation.fields.undo"));
+    leave();
+    el = await render(client);
+    const badge = () => el.querySelector(".automation-review-status")?.textContent;
+    expect(badge()).toBe(t(action === "apply" ? "automation.review.applying" : "automation.review.undoing"));
+    const retry = button(action === "apply" ? "automation.fields.open" : "automation.fields.undo");
+    expect(retry.disabled).toBe(true);
+    await click(retry);
+    expect(button("automation.review.approve").disabled).toBe(true);
+    expect(button("automation.review.reject").disabled).toBe(true);
+
+    // 응답이 성공해도 목록에는 아직 처리 전 검토 ID가 남아 있다.
+    client.automationList.mockResolvedValueOnce({ rules: [old], history: [] });
+    await act(async () => { release(); });
+    const search = el.querySelector<HTMLInputElement>('.automation-side input[type="search"]')!;
+    setValue(search, "no such rule");
+    expect(el.querySelector(".automation-fields")).toBeNull();
+    setValue(search, "");
+    expect(badge()).toBe(t("automation.review.refreshRequired"));
+    expect(button("automation.review.approve").disabled).toBe(true);
+    await click(button("automation.fields.reload"));
+    expect(el.querySelector(".automation-review-text")?.textContent).toBe(action === "apply" ? "first" : "first\nsecond");
+    expect(button("automation.review.approve").disabled).toBe(false);
+    expect(client.automationFields.mock.calls.map(([req]) => req.action)).toEqual(
+      action === "apply" ? ["preview", "preview", "apply"] : ["preview", "preview", "apply", "undo"]);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("적용 응답 뒤 같은 검토본이 남아도 기존 검증으로 재적용하지 않는다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    decide(el.querySelector<HTMLSelectElement>(".automation-fields select")!, "reject");
+    await click(buttonByText(el, t("automation.fields.preview")));
+    const apply = buttonByText(el, t("automation.fields.apply"))!;
+    const original = structuredClone(useAutomationStore.getState().rules[0]);
+    client.automationList.mockResolvedValueOnce({ rules: [original], history: [] });
+    await click(apply);
+    expect(apply.isConnected).toBe(true);
+    expect(apply.disabled).toBe(true);
+    expect(el.querySelector(".automation-fields pre")).toBeNull();
+    await click(apply);
+    const reload = buttonByText(el, t("automation.fields.reload"))!;
+    expect(linkedDescriptions(reload)).toContain(t("automation.fields.awaitingApply"));
+    expect(buttonByText(el, t("automation.review.reject"))!.disabled).toBe(true);
+    await click(reload);
+    expect(el.querySelector(".automation-review-text")?.textContent).toBe("second");
+    expect(el.querySelector(".automation-review-status")?.textContent).toBe(t("automation.review.ready"));
+    expect(buttonByText(el, t("automation.fields.reload"))).toBeUndefined();
+    expect(client.automationFields.mock.calls.map(([req]) => req.action)).toEqual(["preview", "preview", "apply"]);
+  });
+
+  it("되돌린 뒤 목록이 이전 ID를 반환하면 재실행과 결정을 막고 최신 검토본만 다시 읽는다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    decide(el.querySelector<HTMLSelectElement>(".automation-fields select")!, "reject");
+    await click(buttonByText(el, t("automation.fields.preview")));
+    await click(buttonByText(el, t("automation.fields.apply")));
+    const old = structuredClone(useAutomationStore.getState().rules[0]);
+    client.automationList.mockResolvedValueOnce({ rules: [old], history: [] });
+    await click(buttonByText(el, t("automation.fields.undo")));
+    const reload = buttonByText(el, t("automation.fields.reload"))!;
+    expect(linkedDescriptions(reload)).toEqual([
+      t("automation.review.refreshRequired"), t("automation.fields.awaitingUndo"),
+    ]);
+    for (const name of ["automation.fields.undo", "automation.review.approve", "automation.review.reject"]) {
+      const disabled = buttonByText(el, t(name))!;
+      expect(disabled.disabled).toBe(true);
+      await click(disabled);
+    }
+    const read = client.automationList.getMockImplementation()!;
+    const calls = client.automationList.mock.calls.length;
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    client.automationList.mockImplementationOnce(async () => {
+      await gate;
+      return read();
+    });
+    reload.focus();
+    await click(reload);
+    expect(reload.getAttribute("aria-busy")).toBe("true");
+    await click(reload);
+    expect(client.automationList).toHaveBeenCalledTimes(calls + 1);
+    await act(async () => { finish(); });
+    expect(document.activeElement).toBe(el.querySelector(".automation-review-text"));
+    expect(el.querySelector(".automation-review-text")?.textContent).toBe("first\nsecond");
+    expect(buttonByText(el, t("automation.fields.reload"))).toBeUndefined();
+    expect(buttonByText(el, t("automation.review.approve"))!.disabled).toBe(false);
+    expect(buttonByText(el, t("automation.review.reject"))!.disabled).toBe(false);
+    expect(client.automationFields.mock.calls.map(([req]) => req.action)).toEqual(["preview", "preview", "apply", "undo"]);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each(["approve", "reject"] as const)("되돌린 뒤 재적용하면 %s는 최신 내용과 검토 ID에만 연결된다", async action => {
+    const client = fieldClient();
+    const el = await render(client);
+    for (const version of ["prior", "latest"]) {
+      await click(buttonByText(el, t("automation.fields.open")));
+      const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+      expect(fields.querySelector("[aria-keyshortcuts*='Control+Z']")).toBeNull();
+      const [first, second] = fields.querySelectorAll("select");
+      decide(first, "edit");
+      setValue(fields.querySelector("textarea"), version);
+      decide(second, "reject");
+      if (version === "prior") await click(fields.querySelector('input[type="checkbox"]'));
+      await click(buttonByText(fields, t("automation.fields.preview")));
+      await click(buttonByText(fields, t("automation.fields.apply")));
+      if (version === "prior") {
+        expect(buttonByText(el, t("automation.review.insert"))).toBeTruthy();
+        await click(buttonByText(el, t("automation.fields.undo")));
+      }
+    }
+    const approve = buttonByText(el, t("automation.review.approve"))!;
+    const reject = buttonByText(el, t("automation.review.reject"))!;
+    const badge = el.querySelector(".automation-review-status")!;
+    expect(badge.getAttribute("aria-label")).toBeTruthy();
+    for (const control of [approve, reject]) {
+      expect(badge.contains(document.getElementById(control.getAttribute("aria-details")!))).toBe(true);
+      expect(linkedDescriptions(control)).toEqual(expect.arrayContaining(["latest", t("automation.fields.applied")]));
+      expect(linkedDescriptions(control)).not.toContain("prior");
+    }
+    const resolved = pendingRule();
+    resolved.targets[0] = { session_id: "sess-a", phase: "watching", fires: 0,
+      review_status: action === "approve" ? "approved" : "rejected" };
+    client.automationUpdate.mockResolvedValueOnce(resolved);
+    client.automationList.mockResolvedValueOnce({ rules: [resolved], history: [] });
+    await click(action === "approve" ? approve : reject);
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate).toHaveBeenCalledWith({
+      rule_id: "r-1", session_id: "sess-a", review_id: "proposal-4", action,
+    });
+    expect(el.querySelector(".automation-review-status")?.textContent)
+      .toBe(t(action === "approve" ? "automation.review.approved" : "automation.review.rejected"));
+    expect(el.querySelector(".automation-fields")).toBeNull();
+  });
+
+  it.each(["apply", "undo"] as const)("연결 교체 뒤 늦게 끝난 %s 요청이 이전 데몬의 목록을 복원하지 않는다", async action => {
+    const previous = fieldClient();
+    const current = fieldClient("new connection");
+    const el = await render(previous);
+    await click(buttonByText(el, t("automation.fields.open")));
+    decide(el.querySelectorAll<HTMLSelectElement>(".automation-fields select")[1], "reject");
+    await click(buttonByText(el, t("automation.fields.preview")));
+    if (action === "undo") await click(buttonByText(el, t("automation.fields.apply")));
+
+    const send = previous.automationFields.getMockImplementation()!;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    previous.automationFields.mockImplementationOnce(async request => {
+      const report = await send(request);
+      await gate;
+      if (action === "apply") throw new Error("lost response");
+      return report;
+    });
+    await click(buttonByText(el, t(action === "apply" ? "automation.fields.apply" : "automation.fields.undo")));
+    expect(previous.automationFields.mock.calls.at(-1)?.[0].action).toBe(action);
+    await act(async () => { root!.render(<AutomationPage client={current} />); });
+    const review = () => el.querySelector(".automation-review-text")?.textContent;
+    expect(review()).toBe("new connection");
+    const reads = previous.automationList.mock.calls.length;
+    await act(async () => { release(); });
+    expect(previous.automationList).toHaveBeenCalledTimes(reads);
+    expect(review()).toBe("new connection");
+  });
+
+  it("적용·되돌리기 중에는 결정을 잠그고 목록 복구 뒤 새 검토 ID로만 거절한다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    const badge = () => el.querySelector(".automation-review-status")!.textContent;
+    const approve = () => buttonByText(el, t("automation.review.approve"))!;
+    const reject = () => buttonByText(el, t("automation.review.reject"))!;
+    const send = client.automationFields.getMockImplementation()!;
+    await click(buttonByText(el, t("automation.fields.open")));
+    decide(el.querySelectorAll<HTMLSelectElement>(".automation-fields select")[1], "reject");
+    await click(buttonByText(el, t("automation.fields.preview")));
+    for (const action of ["apply", "undo"] as const) {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      client.automationFields.mockImplementationOnce(async request => {
+        await gate;
+        return send(request);
+      });
+      await click(buttonByText(el, t(action === "apply" ? "automation.fields.apply" : "automation.fields.undo")));
+      expect(badge()).toBe(t(action === "apply" ? "automation.review.applying" : "automation.review.undoing"));
+      expect(approve().disabled).toBe(true);
+      expect(reject().disabled).toBe(true);
+      if (action === "undo") client.automationList.mockRejectedValueOnce(new Error("offline"));
+      await act(async () => { release(); });
+    }
+    expect(badge()).toBe(t("automation.review.refreshRequired"));
+    const undo = buttonByText(el, t("automation.fields.undo"))!;
+    expect(undo.disabled).toBe(true);
+    expect(approve().disabled).toBe(true);
+    expect(reject().disabled).toBe(true);
+    await click(undo);
+    await click(reject());
+    expect(client.automationFields.mock.calls.map(([request]) => request.action)).toEqual(["preview", "preview", "apply", "undo"]);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    await click(el.querySelector(".automation-side > .automation-error button"));
+    expect(badge()).toBe(t("automation.review.pending"));
+    expect(approve().disabled).toBe(false);
+    expect(reject().disabled).toBe(false);
+    const rejected = pendingRule();
+    rejected.targets[0] = { session_id: "sess-a", phase: "watching", fires: 0, review_status: "rejected" };
+    client.automationUpdate.mockResolvedValueOnce(rejected);
+    client.automationList.mockResolvedValueOnce({ rules: [rejected], history: [] });
+    await click(reject());
+    expect(client.automationUpdate).toHaveBeenCalledWith(expect.objectContaining({ action: "reject", review_id: "proposal-3" }));
+    expect(badge()).toBe(t("automation.review.rejected"));
+  });
+
+  it("되돌리기 실패 시 적용본을 유지하고 오류를 단추에 연결한 뒤 사용자가 다시 요청할 때만 복원한다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    decide(el.querySelectorAll<HTMLSelectElement>(".automation-fields select")[1], "reject");
+    await click(buttonByText(el, t("automation.fields.preview")));
+    await click(buttonByText(el, t("automation.fields.apply")));
+    const undo = () => buttonByText(el, t("automation.fields.undo"))!;
+    client.automationFields.mockRejectedValueOnce(new Error("private transport detail"));
+    await click(undo());
+    const alert = el.querySelector('.automation-fields [role="alert"]')!;
+    expect(alert.textContent).toBe(t("automation.fields.failure"));
+    expect(undo().getAttribute("aria-describedby")!.split(" ")).toContain(alert.id);
+    expect(el.querySelector(".automation-review-text")?.textContent).toBe("first");
+    expect(client.automationFields.mock.calls.map(([req]) => req.action)).toEqual(["preview", "preview", "apply", "undo"]);
+    await click(undo());
+    expect(el.querySelector('.automation-fields [role="alert"]')).toBeNull();
+    expect(el.querySelector(".automation-review-text")?.textContent).toBe("first\nsecond");
+    expect(client.automationFields).toHaveBeenCalledTimes(5);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each(["text", "submit"])("같은 검토 ID의 %s 변경은 편집과 검증을 폐기하고 새 지시문으로 초점을 옮긴다", async change => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const select = el.querySelector<HTMLSelectElement>(".automation-fields select")!;
+    decide(select, "reject");
+    await click(buttonByText(el, t("automation.fields.preview")));
+    const apply = buttonByText(el, t("automation.fields.apply"))!;
+    expect(apply.disabled).toBe(false);
+    apply.focus();
+    const next = structuredClone(useAutomationStore.getState().rules[0]);
+    if (change === "text") next.targets[0].pending_text = "new\ncontent\nonly";
+    else next.spec.submit = false;
+    act(() => useAutomationStore.setState({ rules: [next] }));
+    expect(document.activeElement).toBe(el.querySelector(".automation-review-text"));
+    expect(apply.isConnected).toBe(false);
+    await click(buttonByText(el, t("automation.fields.open")));
+    expect(el.querySelector(".automation-fields pre")?.textContent).toBe(next.targets[0].pending_text);
+    expect(client.automationFields.mock.calls.every(([req]) => req.action === "preview")).toBe(true);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each(["승인", "거절", "위험 확인", "되돌리기", "Enter 설정"])("%s에 초점을 둔 채 검토가 바뀌면 지시문부터 다시 읽는다", async kind => {
+    const pending = pendingRule();
+    if (kind === "위험 확인") pending.targets[0].pending_text = "git push origin main";
+    if (kind === "되돌리기") Object.assign(pending.targets[0], { reason_code: "left-unsent", review_status: "partial" });
+    const client = fakeClient({ rules: [pending], history: [] });
+    const el = await render(client);
+    const control = kind === "위험 확인" ? el.querySelector<HTMLInputElement>(".automation-review-warning input")
+      : buttonByText(el, t(kind === "거절" ? "automation.review.reject"
+        : kind === "되돌리기" ? "automation.recovery.undo" : "automation.review.approve"));
+    control!.focus();
+    expect(document.activeElement).toBe(control);
+    const next = structuredClone(pending);
+    if (kind === "Enter 설정") next.spec.submit = false;
+    else next.targets[0].review_id = "new-review";
+    act(() => useAutomationStore.setState({ rules: [next] }));
+    expect(document.activeElement).toBe(el.querySelector(".automation-review-text"));
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("검토가 사라질 때 그 버튼에 있던 초점만 같은 터미널의 전송 상태로 옮긴다", async () => {
+    const pending = pendingRule();
+    const el = await render(fakeClient({ rules: [pending], history: [] }));
+    const approve = buttonByText(el, t("automation.review.approve"))!;
+    const pause = buttonByText(el, t("automation.list.pause"))!;
+    approve.focus();
+    pause.focus();
+    const changed = structuredClone(pending);
+    changed.targets[0].draft_stale = true;
+    act(() => useAutomationStore.setState({ rules: [changed] }));
+    expect(document.activeElement).toBe(pause);
+    buttonByText(el, t("automation.review.reject"))!.focus();
+    const sending = pendingRule();
+    sending.targets[0] = {
+      session_id: "sess-a", phase: "watching", fires: 0, reason_code: "approved", in_flight: true,
+      review_status: "approved",
+    };
+    act(() => useAutomationStore.setState({ rules: [sending] }));
+    const phase = el.querySelector(".automation-phase")!;
+    expect(document.activeElement).toBe(phase);
+    expect(document.getElementById(phase.getAttribute("aria-describedby")!)?.textContent)
+      .toBe(t("automation.review.sending"));
+  });
+
+  it.each(["revision", "field"] as const)("늦은 승인 성공은 변경된 %s 검토본에 잠시도 적용되지 않는다", async change => {
+    const original = { ...pendingRule(), rule_revision: "old" };
+    const list = { rules: [original], history: [] };
+    const client = fakeClient(list);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    client.automationUpdate.mockImplementationOnce(async () => {
+      await gate;
+      const approved = structuredClone(original);
+      approved.targets[0] = { session_id: "sess-a", phase: "watching", review_status: "approved", fires: 1 };
+      return approved;
+    });
+    const el = await render(client);
+    const approve = () => buttonByText(el, t("automation.review.approve"))!;
+    await click(approve());
+    expect(client.automationUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      action: "approve", expected_rule_revision: "old", review_id: "proposal-1",
+    }));
+    const latest = structuredClone(original);
+    // 이름·대상 변경은 검토 ID를 유지한다. 버전만 바뀐 경우와 본문만 바뀐 경우 모두 방어한다.
+    if (change === "revision") latest.rule_revision = "new";
+    else latest.targets[0].pending_text = "manual edit";
+    list.rules = [latest];
+    await act(async () => { await useAutomationStore.getState().refresh(client); });
+    const observed: string[] = [];
+    const unsubscribe = useAutomationStore.subscribe(s => observed.push(s.rules[0].targets[0].review_status!));
+    try {
+      await act(async () => { release(); });
+    } finally {
+      unsubscribe();
+    }
+    expect(observed).not.toContain("approved");
+    expect(useAutomationStore.getState().rules[0]).toMatchObject(latest);
+    expect(el.querySelector(".automation-review-text")?.textContent).toBe(latest.targets[0].pending_text);
+    const warning = el.querySelector(".automation-review-warning[role=alert]")!;
+    expect(warning.textContent).toBe(t("automation.review.planChanged"));
+    expect(approve().getAttribute("aria-describedby")?.split(" ")).toContain(warning.id);
+    expect(approve().disabled).toBe(false);
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("화면 복귀 후에도 이전 승인 요청을 잠그고 결과 조회 실패 시에는 목록 복구 뒤에만 결정을 허용한다", async () => {
+    const client = fakeClient({ rules: [pendingRule()], history: [] });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    client.automationUpdate.mockImplementationOnce(async () => { await gate; throw Error("offline"); });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.review.approve")));
+    await act(async () => { root!.render(null); });
+    await act(async () => { root!.render(<AutomationPage client={client} />); });
+    const approve = buttonByText(el, t("automation.review.approve"))!;
+    const reject = buttonByText(el, t("automation.review.reject"))!;
+    expect(approve.getAttribute("aria-busy")).toBe("true");
+    expect(approve.disabled).toBe(true);
+    expect(reject.disabled).toBe(true);
+    await click(approve);
+    await click(reject);
+    client.automationList.mockRejectedValueOnce(Error("offline"));
+    await act(async () => { release(); });
+    expect(approve.getAttribute("aria-busy")).toBe("false");
+    const warning = el.querySelector(".automation-review-warning[role=alert]")!;
+    expect(warning.textContent).toBe(t("automation.review.unconfirmed"));
+    expect(approve.getAttribute("aria-describedby")?.split(" ")).toContain(warning.id);
+    expect(approve.disabled).toBe(true);
+    expect(reject.disabled).toBe(true);
+    await act(async () => { await useAutomationStore.getState().refresh(client); });
+    expect(approve.disabled).toBe(false);
+    expect(reject.disabled).toBe(false);
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["approve", "reject"] as const)("%s 처리 중 두 결정을 잠그고 서버가 확인한 배지만 표시한다", async action => {
+    const pending = pendingRule();
+    pending.targets[0].pending_submit = false;
+    const list = { rules: [pending], history: [] };
+    const client = fakeClient(list);
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    client.automationUpdate.mockImplementationOnce(async () => {
+      await gate;
+      const updated = structuredClone(pending);
+      Object.assign(updated.targets[0], {
+        phase: "watching", review_status: action === "approve" ? "approved" : "rejected", pending_text: null,
+      });
+      list.rules = [updated];
+      return updated;
+    });
+    const el = await render(client);
+    const badge = () => el.querySelector(".automation-review-status")!;
+    expect(badge().getAttribute("aria-live")).toBe("polite");
+    expect(badge().textContent).toBe(t("automation.review.pending"));
+    const approve = buttonByText(el, t("automation.review.insert"))!;
+    const reject = buttonByText(el, t("automation.review.reject"))!;
+    await click(action === "approve" ? approve : reject);
+    expect(badge().textContent).toBe(t(action === "approve" ? "automation.review.approving" : "automation.review.rejecting"));
+    expect(approve.getAttribute("aria-busy")).toBe(String(action === "approve"));
+    expect(reject.getAttribute("aria-busy")).toBe(String(action === "reject"));
+    expect(approve.disabled).toBe(true);
+    expect(reject.disabled).toBe(true);
+    await click(approve);
+    await click(reject);
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate).toHaveBeenCalledWith({
+      action, rule_id: "r-1", session_id: "sess-a", review_id: "proposal-1",
+    });
+    await act(async () => { finish(); });
+    expect(badge().textContent).toBe(t(action === "approve" ? "automation.review.approved" : "automation.review.rejected"));
+    expect(useWorkbenchStore.getState().toast).toBe(t(action === "approve" ? "automation.review.insertToast" : "automation.review.rejectedToast"));
+    expect(approve.isConnected).toBe(false);
+    expect(reject.isConnected).toBe(false);
+  });
+
+  it.each(["confirmed", "wrong-id", "replaced"] as const)("부분 입력 복구 뒤 조회 실패 시 검토 ID와 최신 편집을 보존한다 (%s)", async outcome => {
+    const pending = pendingRule();
+    pending.spec.target = { kind: "sessions", session_ids: ["sess-a", "sess-b"] };
+    pending.targets.push({
+      session_id: "sess-b", phase: "paused", fires: 0, reason_code: "left-unsent",
+      pending_text: "selected line", review_id: "partial-1", review_status: "partial",
+    });
+    const client = fieldClient();
+    client.automationList.mockResolvedValue({ rules: [pending], history: [] });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    decide(el.querySelector<HTMLSelectElement>(".automation-fields select")!, "edit");
+    const input = el.querySelector<HTMLTextAreaElement>(".automation-fields textarea")!;
+    setValue(input, "manual changes");
+    const updated = structuredClone(pending);
+    Object.assign(updated.targets[1], {
+      phase: "watching", reason_code: "undone", review_status: "undone",
+      review_id: outcome === "wrong-id" ? "another" : "partial-1",
+    });
+    // 복구와 무관한 터미널의 이전 스냅샷은 현재 편집본을 교체하면 안 된다.
+    updated.targets[0].review_id = "obsolete";
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    client.automationUpdate.mockImplementationOnce(async () => { await gate; return updated; });
+    client.automationList.mockRejectedValue(new Error("offline"));
+    const undo = buttonByText(el, t("automation.recovery.undo"))!;
+    await click(undo);
+    if (outcome === "replaced") {
+      const latest = structuredClone(pending);
+      Object.assign(latest.targets[1], { review_id: "partial-2", pending_text: "new input" });
+      act(() => useAutomationStore.setState({ rules: [latest] }));
+    }
+    await act(async () => { release(); });
+    expect(useAutomationStore.getState().error).toBe("offline");
+    expect(el.querySelector(".automation-fields textarea")).toBe(input);
+    expect(input.value).toBe("manual changes");
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    const target = useAutomationStore.getState().rules[0].targets[1];
+    if (outcome === "confirmed") {
+      expect(target.review_status).toBe("undone");
+      expect(buttonByText(el, t("automation.recovery.undo"))).toBeUndefined();
+    } else {
+      expect(target.review_status).toBe("partial");
+      expect(target.review_id).toBe(outcome === "replaced" ? "partial-2" : "partial-1");
+      if (outcome === "wrong-id") expect(useWorkbenchStore.getState().toast).toBe(t("automation.review.unconfirmed"));
+    }
+  });
+
+  it.each(["approve", "reject"] as const)("%s 확인 뒤 목록 조회가 실패해도 기존 제안의 결정 버튼이 다시 나타나지 않는다", async action => {
+    const pending = pendingRule();
+    const client = fakeClient({ rules: [pending], history: [] });
+    const el = await render(client);
+    const updated = structuredClone(pending);
+    updated.targets[0] = {
+      session_id: "sess-a", phase: "watching", fires: 0, in_flight: action === "approve",
+      review_status: action === "approve" ? "approved" : "rejected",
+    };
+    client.automationUpdate.mockResolvedValueOnce(updated);
+    client.automationList.mockRejectedValue(new Error("offline"));
+    await click(buttonByText(el, t(action === "approve" ? "automation.review.approve" : "automation.review.reject")));
+    expect(useAutomationStore.getState().error).toBeTruthy();
+    expect(el.querySelector(".automation-review-status")?.textContent)
+      .toBe(t(action === "approve" ? "automation.review.sending" : "automation.review.rejected"));
+    expect(buttonByText(el, t("automation.review.approve"))).toBeUndefined();
+    expect(buttonByText(el, t("automation.review.reject"))).toBeUndefined();
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["approve", "reject"] as const)("%s 응답의 검토 ID가 다르면 성공으로 알리지 않는다", async action => {
+    const pending = pendingRule();
+    const client = fakeClient({ rules: [pending], history: [] });
+    const el = await render(client);
+    const wrong = pendingRule();
+    wrong.targets[0] = {
+      session_id: "sess-a", phase: "watching", fires: 0, review_id: "unrelated",
+      review_status: action === "approve" ? "approved" : "rejected",
+    };
+    client.automationUpdate.mockResolvedValueOnce(wrong);
+    client.automationList.mockRejectedValueOnce(new Error("offline"));
+    await click(buttonByText(el, t(action === "approve" ? "automation.review.approve" : "automation.review.reject")));
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.review.unconfirmed"));
+    expect(el.querySelector(".automation-review-status")?.textContent).toBe(t("automation.review.pending"));
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("이전 제안의 늦은 거절 응답으로 새 제안의 배지와 본문을 덮어쓰지 않는다", async () => {
+    const pending = pendingRule();
+    const client = fakeClient({ rules: [pending], history: [] });
+    const el = await render(client);
+    let finish!: (updated: AutomationRule) => void;
+    client.automationUpdate.mockImplementationOnce(() => new Promise<AutomationRule>(resolve => { finish = resolve; }));
+    client.automationList.mockRejectedValue(new Error("offline"));
+    await click(buttonByText(el, t("automation.review.reject")));
+    const next = pendingRule();
+    Object.assign(next.targets[0], { review_id: "proposal-2", pending_text: "new instruction" });
+    act(() => useAutomationStore.setState({ rules: [next] }));
+    const old = pendingRule();
+    old.targets[0] = { session_id: "sess-a", phase: "watching", fires: 0, review_status: "rejected" };
+    const previousToast = useWorkbenchStore.getState().toast;
+    await act(async () => { finish(old); });
+    expect(useWorkbenchStore.getState().toast).toBe(previousToast);
+    expect(el.querySelector(".automation-review-status")?.textContent).toBe(t("automation.review.pending"));
+    expect(el.querySelector(".automation-review-text")?.textContent).toBe("new instruction");
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("거절 요청이 실패하면 승인 대기 상태를 유지하고 명시적 재시도만 허용한다", async () => {
+    const client = fakeClient({ rules: [pendingRule()], history: [] });
+    client.automationUpdate.mockRejectedValueOnce(new Error("offline"));
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.review.reject")));
+    expect(el.querySelector(".automation-review-status")?.textContent).toBe(t("automation.review.pending"));
+    expect(buttonByText(el, t("automation.review.reject"))!.disabled).toBe(false);
+    expect(buttonByText(el, t("automation.review.approve"))!.disabled).toBe(false);
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("AI 입력을 승인하면 그 대상만 승인하고 상태와 실행 횟수를 보인다", async () => {
+    const list = { rules: [pendingRule()], history: [] };
+    const client = fakeClient(list);
+    client.automationUpdate.mockImplementation(async (_params: AutomationUpdateParams) => {
+      const updated = pendingRule();
+      updated.targets[0] = {
+        ...updated.targets[0],
+        phase: "watching",
+        reason_code: "approved",
+        review_status: "approved",
+        fires: 1,
+      };
+      list.rules = [updated];
+      return updated;
+    });
+    const el = await render(client);
+    expect(el.textContent).toContain(t("automation.review.pending"));
+    expect(el.textContent).toContain("run the tests");
+    expect(el.textContent).toContain(t("automation.list.fires", { n: 0 }));
+
+    const approve = buttonByText(el, t("automation.review.approve"))!;
+    expect(linkedDescriptions(approve)).toEqual(["run the tests", t("automation.review.approveHint")]);
+    approve.focus();
+    await click(approve);
+    expect(document.activeElement).toBe(el.querySelector(".automation-phase"));
+    expect(client.automationUpdate).toHaveBeenCalledWith({
+      rule_id: "r-1", action: "approve", session_id: "sess-a", review_id: "proposal-1",
+    });
+    expect(el.textContent).toContain(t("automation.review.approved"));
+    expect(el.textContent).toContain(t("automation.list.fires", { n: 1 }));
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.review.approvedToast"));
+  });
+
+  it("위험한 제안의 확인은 한 번만 유효하고 새 ID·문구·Enter 설정에 이어지지 않는다", async () => {
+    const pending = pendingRule();
+    pending.targets[0].pending_text = "git push origin main";
+    const client = fakeClient({ rules: [pending], history: [] });
+    const el = await render(client);
+    const checkbox = () => el.querySelector<HTMLInputElement>(".automation-review-warning input")!;
+    const approve = () => el.querySelector<HTMLButtonElement>(".automation-target button.primary")!;
+    for (const change of ["id", "text", "submit"]) {
+      expect(approve().disabled).toBe(true);
+      expect(buttonByText(el, t("automation.review.reject"))!.disabled).toBe(false);
+      await click(checkbox());
+      expect(approve().disabled).toBe(false);
+      const next = structuredClone(useAutomationStore.getState().rules[0]);
+      if (change === "id") next.targets[0].review_id = "proposal-2";
+      if (change === "text") next.targets[0].pending_text = "git push origin topic";
+      if (change === "submit") next.spec.submit = false;
+      act(() => useAutomationStore.setState({ rules: [next] }));
+    }
+    expect(approve().disabled).toBe(true);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("같은 제안도 위험 판정이 달라지면 기존 확인으로 전송하지 않고 새 판정을 확인해야 한다", async () => {
+    const pending = pendingRule();
+    const target = pending.targets[0];
+    target.pending_text = "git push origin main";
+    target.config_version = 1;
+    target.safety = { risk: "high", action: "approve", reason: "high_risk", confidence: 85, min_confidence: 80, successes: 4 };
+    const client = fakeClient({ rules: [pending], history: [] });
+    const el = await render(client);
+    const checkbox = () => el.querySelector<HTMLInputElement>(".automation-review-warning input")!;
+    const approve = () => buttonByText(el, t("automation.review.approve"))!;
+    const refresh = () => act(() => useAutomationStore.setState({ rules: [structuredClone(pending)] }));
+    for (const change of ["required", "confidence", "threshold", "version", "duplicate"]) {
+      await click(checkbox());
+      const previous = approve();
+      previous.focus();
+      refresh();
+      expect(checkbox().checked).toBe(true);
+      expect(approve()).toBe(previous);
+      expect(previous.disabled).toBe(false);
+      if (change === "required") target.risk_confirmation_required = true;
+      if (change === "confidence") target.safety.confidence = 72;
+      if (change === "threshold") target.safety.min_confidence = 90;
+      if (change === "version") target.config_version = 2;
+      if (change === "duplicate") target.duplicate_proposal = true;
+      refresh();
+      expect(document.activeElement).toBe(el.querySelector(".automation-review-text"));
+      expect(checkbox().checked).toBe(false);
+      expect(approve().disabled).toBe(true);
+      await click(approve());
+      expect(client.automationUpdate).not.toHaveBeenCalled();
+    }
+    await click(checkbox());
+    await click(approve());
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      action: "approve", review_id: "proposal-1", risk_confirmed: true,
+    }));
+  });
+
+  it("같은 검토 ID에서 정책 버전이 바뀌면 기존 검증만 폐기하고 줄별 Undo와 Enter 선택을 보존한다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const [first, second] = fields.querySelectorAll("select");
+    decide(first, "edit");
+    const edit = fields.querySelector("textarea")!;
+    setValue(edit, "revised");
+    decide(second, "reject");
+    const mode = fields.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await click(mode);
+    const preview = buttonByText(fields, t("automation.fields.preview"))!;
+    const apply = buttonByText(fields, t("automation.fields.apply"))!;
+    await click(preview);
+    apply.focus();
+    const next = structuredClone(useAutomationStore.getState().rules[0]);
+    act(() => useAutomationStore.setState({ rules: [structuredClone(next)] }));
+    expect(apply.disabled).toBe(false);
+    expect(document.activeElement).toBe(apply);
+    next.targets[0].config_version = 2;
+    act(() => useAutomationStore.setState({ rules: [next] }));
+    expect(document.activeElement).toBe(preview);
+    expect(linkedDescriptions(preview)).toContain(t("automation.fields.policyChanged"));
+    expect(fields.querySelector(".automation-field-diff, pre")).toBeNull();
+    expect(apply.disabled).toBe(true);
+    await click(apply);
+    expect(client.automationFields.mock.calls.every(([req]) => req.action === "preview")).toBe(true);
+    expect(edit.value).toBe("revised");
+    expect(mode.checked).toBe(false);
+    await click(buttonByText(fields, t("automation.fields.undoLine", { n: 2 })));
+    expect(second.value).toBe("accept");
+    await click(preview);
+    expect(fields.querySelector("pre")?.textContent).toBe("revised\nsecond");
+    expect(apply.disabled).toBe(false);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("위험 확인 요건 변경 전의 늦은 검증 결과는 새 검토 결과를 덮어쓰지 않는다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    const fields = el.querySelector<HTMLElement>(".automation-fields")!;
+    const [first, second] = fields.querySelectorAll("select");
+    const preview = buttonByText(fields, t("automation.fields.preview"))!;
+    const apply = buttonByText(fields, t("automation.fields.apply"))!;
+    decide(first, "reject");
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const send = client.automationFields.getMockImplementation()!;
+    client.automationFields.mockImplementationOnce(async request => {
+      const old = await send(request);
+      await gate;
+      return old;
+    });
+    await click(preview);
+    const next = structuredClone(useAutomationStore.getState().rules[0]);
+    next.targets[0].risk_confirmation_required = true;
+    act(() => useAutomationStore.setState({ rules: [next] }));
+    expect(first.disabled).toBe(false);
+    expect(apply.disabled).toBe(true);
+    expect(linkedDescriptions(preview)).toContain(t("automation.fields.policyChanged"));
+    decide(second, "edit");
+    setValue(fields.querySelector("textarea"), "new choice");
+    await click(preview);
+    await act(async () => { release(); });
+    expect(fields.querySelector("pre")?.textContent).toBe("new choice");
+    expect(linkedDescriptions(apply)).toContain(t("automation.fields.confirm"));
+    expect(apply.disabled).toBe(false);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("위험 판정이 바뀌어도 진행 중인 줄별 수정은 유지한다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    decide(el.querySelector<HTMLSelectElement>(".automation-fields select")!, "edit");
+    const edit = el.querySelector<HTMLTextAreaElement>(".automation-fields textarea")!;
+    setValue(edit, "revised");
+    edit.focus();
+    const next = structuredClone(useAutomationStore.getState().rules[0]);
+    next.targets[0].risk_confirmation_required = true;
+    act(() => useAutomationStore.setState({ rules: [next] }));
+    expect(document.activeElement).toBe(edit);
+    expect(edit.value).toBe("revised");
+    await click(buttonByText(el, t("automation.fields.close")));
+    expect(buttonByText(el, t("automation.review.approve"))!.disabled).toBe(true);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("여러 줄 부분 입력은 Ctrl-U로 지우거나 다시 승인할 수 없다", async () => {
+    const pending = pendingRule();
+    Object.assign(pending.targets[0], { reason_code: "left-unsent", review_status: "partial", pending_text: "first\nsecond" });
+    const el = await render(fakeClient({ rules: [pending], history: [
+      { rule_id: "r-1", session_id: "sess-a", at_ms: 10, change: "failed", reason_code: "submit-timeout" },
+    ] }));
+    expect(el.textContent).toContain(t("automation.reason.submit-timeout"));
+    expect(el.textContent).toContain(t("automation.recovery.multiline"));
+    expect(buttonByText(el, t("automation.recovery.undo"))).toBeUndefined();
+    expect(buttonByText(el, t("automation.review.approve"))).toBeUndefined();
+  });
+
+  it("검토 ID가 없는 구 데몬에서는 대상을 확인할 수 없는 승인·거절을 막는다", async () => {
+    const pending = pendingRule();
+    delete pending.targets[0].review_id;
+    const el = await render(fakeClient({ rules: [pending], history: [] }));
+    expect(el.textContent).toContain(t("automation.review.unavailable"));
+    expect(buttonByText(el, t("automation.review.approve"))).toBeUndefined();
+    expect(buttonByText(el, t("automation.review.reject"))).toBeUndefined();
+  });
+
+  it.each([true, false])("거절 사유 선택은 결정 전으로 표시하고 화면에 남은 사유만 전송한다 (표시 %s)", async visible => {
+    const client = fieldClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.fields.open")));
+    decide(el.querySelector<HTMLSelectElement>(".automation-fields select")!, "reject");
+    await click(buttonByText(el, t("automation.fields.close")));
+    const recover = () => buttonByText(el, t("automation.fields.undoCancel"))!;
+    const pending = structuredClone(useAutomationStore.getState().rules[0]);
+    pending.targets[0].duplicate_proposal = false;
+    act(() => useAutomationStore.setState({ rules: [pending] }));
+    const approve = () => buttonByText(el, t("automation.review.approve"))!;
+    const reject = () => buttonByText(el, t("automation.review.reject"))!;
+    const badge = () => el.querySelector(".automation-review-status")!.textContent;
+    const reason = el.querySelector<HTMLSelectElement>(".automation-feedback select")!;
+    act(() => {
+      reason.value = "wrong_context";
+      reason.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(badge()).toBe(t("automation.review.reasonSelected"));
+    expect(approve().disabled).toBe(true);
+    expect(recover().disabled).toBe(true);
+    expect(reject().disabled).toBe(false);
+    for (const control of [approve(), reject()]) {
+      expect(linkedDescriptions(control).join(" ")).toContain(t("automation.feedback.wrong_context"));
+    }
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    if (!visible) {
+      const next = structuredClone(pending);
+      delete next.targets[0].duplicate_proposal;
+      act(() => useAutomationStore.setState({ rules: [next] }));
+      expect(reason.isConnected).toBe(false);
+      expect(badge()).toBe(t("automation.review.pending"));
+      expect(approve().disabled).toBe(false);
+      expect(recover().disabled).toBe(false);
+      expect(linkedDescriptions(reject()).join(" ")).not.toContain(t("automation.feedback.wrong_context"));
+      act(() => useAutomationStore.setState({ rules: [pending] }));
+      expect(el.querySelector<HTMLSelectElement>(".automation-feedback select")!.value).toBe("");
+    }
+    const rejected = pendingRule();
+    rejected.targets[0] = { session_id: "sess-a", phase: "watching", fires: 0, review_status: "rejected" };
+    client.automationUpdate.mockResolvedValueOnce(rejected);
+    client.automationList.mockResolvedValueOnce({ rules: [rejected], history: [] });
+    await click(reject());
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate).toHaveBeenCalledWith({
+      rule_id: "r-1", session_id: "sess-a", review_id: "proposal-1", action: "reject",
+      ...(visible ? { feedback: "wrong_context" } : {}),
+    });
+    expect(badge()).toBe(t("automation.review.rejected"));
+  });
+
+  it("AI 입력을 거절하면 전송 횟수를 늘리지 않고 거절 상태를 보인다", async () => {
+    const list = { rules: [pendingRule()], history: [] };
+    const client = fakeClient(list);
+    client.automationUpdate.mockImplementation(async (_params: AutomationUpdateParams) => {
+      const updated = pendingRule();
+      updated.targets[0] = {
+        ...updated.targets[0],
+        phase: "watching",
+        reason_code: "rejected",
+        review_status: "rejected",
+        pending_text: null,
+      };
+      list.rules = [updated];
+      return updated;
+    });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.review.reject")));
+    expect(client.automationUpdate).toHaveBeenCalledWith({
+      rule_id: "r-1", action: "reject", session_id: "sess-a", review_id: "proposal-1",
+    });
+    expect(el.textContent).toContain(t("automation.review.rejected"));
+    expect(el.textContent).toContain(t("automation.list.fires", { n: 0 }));
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.review.rejectedToast"));
+  });
+
+  it("비밀번호·미전송 줄은 승인 버튼 없이 보류하고, 해제를 기록에서 보인다", async () => {
+    const protectedRule = rule({
+      spec: { ...rule().spec, protected: true },
+      targets: [
+        { session_id: "sess-a", phase: "held", fires: 0, reason_code: "secret-prompt" },
+        { session_id: "sess-b", phase: "held", fires: 0, reason_code: "unsent-input" },
+      ],
+    });
+    const list = {
+      rules: [protectedRule],
+      history: [{
+        rule_id: "r-1", change: "updated" as const, session_id: "sess-a", reason_code: "released", at_ms: 10,
+      }],
+    };
+    const el = await render(fakeClient(list));
+    expect(el.textContent).toContain(t("automation.protection.on"));
+    expect(el.textContent).toContain(t("automation.reason.secret-prompt"));
+    expect(el.textContent).toContain(t("automation.reason.unsent-input"));
+    expect(buttonByText(el, t("automation.review.approve"))).toBeUndefined();
+    await openHistory(el);
+    expect(el.textContent).toContain(t("automation.reason.released"));
   });
 });

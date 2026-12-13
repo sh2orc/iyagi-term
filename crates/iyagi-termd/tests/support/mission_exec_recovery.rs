@@ -95,6 +95,11 @@ impl Drop for NativeChild {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn previous_native_exec() -> Option<(Rig, ExecRecord, NativeChild)> {
+    native_exec_started_at(None)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn native_exec_started_at(started: Option<String>) -> Option<(Rig, ExecRecord, NativeChild)> {
     use term_contracts::{
         ids::{SessionId, WorkloadId},
         workload::{GroupKind, WorkloadDescriptor},
@@ -207,7 +212,7 @@ fn previous_native_exec() -> Option<(Rig, ExecRecord, NativeChild)> {
     exec.group_identity = platform.recovery_identity(&group).unwrap();
     assert!(exec.group_identity.is_some());
     exec.state = ExecState::Spawned;
-    exec.started_at = Some(term_storage::time::now_iso8601());
+    exec.started_at = Some(started.unwrap_or_else(term_storage::time::now_iso8601));
     rig.service.exec_persistence().update(exec.clone()).unwrap();
     // No old supervisor or native handle remains to observe/terminate this
     // child. The replacement must recover using only the persisted proof.
@@ -297,6 +302,9 @@ fn native_recovery_stops_only_after_cancel_and_retries_failed_exit_commit_before
     );
     rig.tick_until(&mut actor, |s| s.mission.state == MissionState::Cancelled);
     let mut expected = old_run;
+    let observed = rig.snapshot().runs[0].active_time_ms.clone();
+    assert!(observed > expected.active_time_ms);
+    expected.active_time_ms = observed;
     expected.reconciliation_ref = rig.snapshot().runs[0].reconciliation_ref.clone();
     expected.reconciliation_kind = Some(ReconciliationKind::ExecExited);
     assert!(expected.reconciliation_ref.is_some());
@@ -1150,4 +1158,39 @@ async fn replacement_supervisor_accounts_for_a_real_surviving_native_process_unt
     assert_eq!(replacement.ledger().active_count(), 0);
     assert_eq!(fresh.dispatch_tick().unwrap(), 0);
     assert!(rig.snapshot().runs[0].reconciliation_ref.is_some());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn inherited_deadline_stops_a_verified_child_without_a_cancel_rpc() {
+    let Some((rig, exec, mut child)) =
+        native_exec_started_at(Some("2020-01-01T00:00:00.000Z".into()))
+    else {
+        return;
+    };
+    let fresh = restarted(&rig);
+    fresh.recover_on_startup().unwrap();
+    let replacement = supervisor(&rig, &fresh);
+    replacement.refresh_recovery().unwrap();
+    let usage = replacement.ledger().usage(&exec.id).unwrap();
+    assert!(usage.expired && usage.active_time >= usage.options.max_duration.unwrap());
+    denial(&replacement, QueueReason::WaitConcurrency);
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(replacement.reconcile_native_recovery().is_empty());
+        let _ = child.0.try_wait().unwrap();
+        if rig.snapshot().execs[0].state == ExecState::Exited {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "expired recovered child remained live"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    child.0.wait().unwrap();
+    assert_eq!(replacement.refresh_recovery().unwrap(), 0);
+    assert_eq!(replacement.ledger().resources().active_count(), 0);
+    let snapshot = rig.snapshot();
+    assert!(snapshot.runs[0].active_time_ms >= snapshot.mission.policy.run_time_limit_ms);
 }

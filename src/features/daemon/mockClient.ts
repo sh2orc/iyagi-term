@@ -41,6 +41,32 @@ import type { AutomationAiTestResult } from "../../generated/AutomationAiTestRes
 import type { AutomationAiModelsParams } from "../../generated/AutomationAiModelsParams";
 import type { AutomationAiModelsResult } from "../../generated/AutomationAiModelsResult";
 import type { AutomationChange } from "../../generated/AutomationChange";
+import { mockProject } from "./mockProject";
+import { MockPalette } from "./mockPalette";
+import { mockFieldReport } from "./mockFields";
+import { mockSafety } from "./mockSafety";
+import { maskEntry } from "../automation/auditMask";
+import type { AutomationHistoryQuery } from "../../generated/AutomationHistoryQuery";
+import type { AutomationHistorySlice } from "../../generated/AutomationHistorySlice";
+import { metadataText } from "../../store/metadata";
+import type { ContextStatus } from "../../generated/ContextStatus";
+import type { AutomationContextRequest } from "../../generated/AutomationContextRequest";
+import type { AutomationContextResult } from "../../generated/AutomationContextResult";
+import type { AutomationProviderReport } from "../../generated/AutomationProviderReport";
+import type { TerminalProjectRequest } from "../../generated/TerminalProjectRequest";
+import type { TerminalProjectResult } from "../../generated/TerminalProjectResult";
+import type { PaletteRequest } from "../../generated/PaletteRequest";
+import type { PaletteResult } from "../../generated/PaletteResult";
+import type { AutomationFieldRequest } from "../../generated/AutomationFieldRequest";
+import type { AutomationFieldReport } from "../../generated/AutomationFieldReport";
+import type { AutomationProviderRequest } from "../../generated/AutomationProviderRequest";
+import type { AutomationDiagnostics } from "../../generated/AutomationDiagnostics";
+import type { AutomationHealth } from "../../generated/AutomationHealth";
+import type { AutomationVersions } from "../../generated/AutomationVersions";
+import type { AutomationVersionRequest } from "../../generated/AutomationVersionRequest";
+import type { AutomationQualityPage } from "../../generated/AutomationQualityPage";
+import type { AutomationHistoryManage } from "../../generated/AutomationHistoryManage";
+import type { AutomationHistoryPage } from "../../generated/AutomationHistoryPage";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
 import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
 import type { AutomationDeleteParams } from "../../generated/AutomationDeleteParams";
@@ -253,6 +279,8 @@ interface MockSession {
   cwd: string;
   epoch: string;
   records: MockRecord[];
+  lastOutputSeq?: number;
+  previewOutput?: { text: string; masked: boolean; truncated: boolean };
   views: Map<string, MockView>;
   writerViewId: string | null;
   cols: number;
@@ -264,6 +292,33 @@ interface MockSession {
   unackedBytes: number;
   blocked: boolean;
   retentionMaxBytes: string;
+}
+
+// Read backwards by bytes as well as records. A single UTF-8 decode keeps
+// characters split between journal records intact.
+function previewOutput(session: MockSession) {
+  if (session.previewOutput) return session.previewOutput;
+  const bytes = new Uint8Array(16 * 1024);
+  let start = bytes.length;
+  let index = session.lastOutputSeq ?? 0;
+  const floor = Math.max(0, index - 512);
+  let clipped = false;
+  while (index > floor && start > 0) {
+    const chunk = session.records[--index].bytes;
+    if (!chunk) continue;
+    const size = Math.min(start, chunk.length);
+    start -= size;
+    bytes.set(chunk.subarray(chunk.length - size), start);
+    clipped = size < chunk.length;
+  }
+  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
+  const raw = new TextDecoder().decode(bytes.subarray(start));
+  // Check the entire window before clipping so that a secret's name is not lost.
+  const masked = metadataText(raw.replace(/[\r\n\t]/g, " ")) === "[redacted]";
+  let cut = Math.max(0, raw.length - 3000);
+  if (cut && raw.charCodeAt(cut) >= 0xdc00 && raw.charCodeAt(cut) <= 0xdfff) cut++;
+  session.previewOutput = { text: masked ? "[redacted]" : raw.slice(cut), masked, truncated: clipped || index > 0 || cut > 0 };
+  return session.previewOutput;
 }
 
 interface MockWorkload {
@@ -619,6 +674,7 @@ export class MockDaemonClient implements DaemonClient {
     }
     if (this.isLive(w.state)) {
       w.state = "STOPPING";
+      if (w.sessionId) this.invalidateSessionReviews(w.sessionId, true);
       this.revision++;
       this.emit({ kind: "workload.changed", payload: this.workloadSummary(w) });
       this.scheduleFlush();
@@ -691,6 +747,7 @@ export class MockDaemonClient implements DaemonClient {
     else if (released) session.writerViewId = null;
     // attach마다 새 epoch; replay record에도 현재 epoch가 붙는다(02 §4).
     session.epoch = this.opts.uuid();
+    if (access === "writer" || released) this.invalidateSessionReviews(session.id, false);
     if (access === "writer" && oldWriter && oldWriter !== params.view_id) {
       this.emit({ kind: "session.owner_changed", payload: { session_id: session.id, epoch: session.epoch, owner_view_id: params.view_id } });
     } else if (released) {
@@ -720,7 +777,10 @@ export class MockDaemonClient implements DaemonClient {
   async sessionDetach(params: { session_id: string; view_id: string }): Promise<{ detached: true }> {
     const session = this.requireSession(params.session_id);
     session.views.delete(params.view_id);
-    if (session.writerViewId === params.view_id) session.writerViewId = null;
+    if (session.writerViewId === params.view_id) {
+      session.writerViewId = null;
+      this.invalidateSessionReviews(session.id, false);
+    }
     const w = this.workloads.get(session.workloadId);
     if (w) this.emit({ kind: "workload.changed", payload: this.workloadSummary(w) });
     this.scheduleFlush();
@@ -841,6 +901,7 @@ export class MockDaemonClient implements DaemonClient {
     }
     session.views.set(params.view_id, { viewId: params.view_id, access: "writer" });
     session.epoch = this.opts.uuid();
+    this.invalidateSessionReviews(session.id, false);
     session.ackedSeq = 0;
     session.lastDeliveredSeq = 0;
     session.unackedBytes = 0;
@@ -1279,20 +1340,54 @@ export class MockDaemonClient implements DaemonClient {
   // ---- 자동 입력 규칙(automation.*): 메모리 표. 모의는 조건을 돌리지 않는다 — 정의·상태·대상
   // 목록·기록만 데몬과 같은 모양으로 돌려준다(화면 개발·시험용).
   private automationRules: AutomationRuleSnapshot[] = [];
+  private acceptedFires = new WeakMap<AutomationRule, Set<string>>();
+
+  automationFireAccepted(ruleId: string, requestId: string): boolean | undefined {
+    const rule = this.automationRules.find(r => r.rule_id === ruleId);
+    if (!rule) return undefined;
+    return this.acceptedFires.get(rule)?.has(requestId) === true;
+  }
+
+  mockNextInstruction = "AI가 작성한 다음 지시";
+  private historyVersion = 0;
+  private retentionDays = 0;
   private automationHistory: AutomationChangedPayload[] = [];
   /** AI 작성기 연결(모의는 부르지 않는다 — 연결 확인은 늘 성공한다). */
   private automationAi: AutomationAiConfig | null = null;
 
   /** 시험용: 규칙을 심는다(대상 진행 상황 포함 — 데몬 메모리를 흉내 낸다). */
-  seedAutomationRules(rules: readonly AutomationRule[]): void {
+  seedAutomationRules(
+    rules: readonly AutomationRule[],
+    history: readonly AutomationChangedPayload[] = [],
+  ): void {
     this.automationRules = rules.map(rule => ({
       ...(rule.spec.writer ? { rule_revision: "0" } : {}),
       ...structuredClone(rule),
     }));
+    this.historyVersion++;
+    this.automationHistory = structuredClone(history.slice(0, 1000)).map(entry =>
+      maskEntry({ ...entry, event_id: entry.event_id ?? this.opts.uuid() }));
   }
 
   private liveSessionIds(): string[] {
     return [...this.sessions.values()].filter((session) => !session.exited).map((session) => session.id);
+  }
+
+  private invalidateSessionReviews(sessionId: string, exited: boolean) {
+    for (const rule of this.automationRules) {
+      const target = rule.targets.find(item => item.session_id === sessionId);
+      if (target?.review_status !== "pending") continue;
+      if (exited) {
+        this.fieldOriginals.delete(target);
+        rule.targets[rule.targets.indexOf(target)] = {
+          session_id: sessionId, phase: "done", reason_code: "session-exited",
+          fires: target.fires, last_fired_at_ms: target.last_fired_at_ms,
+        };
+      } else {
+        target.draft_stale = true;
+      }
+      this.automationChanged(rule, "updated");
+    }
   }
 
   private automationTargets(rule: AutomationRule): AutomationRule["targets"] {
@@ -1308,16 +1403,116 @@ export class MockDaemonClient implements DaemonClient {
     });
   }
 
-  private automationChanged(rule: AutomationRule, change: AutomationChange): void {
-    const payload: AutomationChangedPayload = {
+  private versionFor(rule: AutomationRule, session: string) {
+    const book = this.versionBooks.get(rule.rule_id);
+    const pilot = book?.rollout;
+    return pilot && (pilot.phase === "observing" || pilot.phase === "stopped") && pilot.plan.sessions.includes(session)
+      ? pilot.candidate : book?.active_version;
+  }
+
+  private automationChanged(
+    rule: AutomationRuleSnapshot,
+    change: AutomationChange,
+    target?: AutomationRule["targets"][number],
+    feedback?: AutomationUpdateParams["feedback"],
+    fieldAudit?: AutomationChangedPayload["audit"],
+  ): void {
+    const book = this.versionBooks.get(rule.rule_id);
+    const version = target ? this.versionFor(rule, target.session_id) : undefined;
+    const metric = book?.metrics.find(m => m.version === version);
+    const live = book?.rollout?.phase === "observing" ? book.history[0]?.decision : undefined;
+    const cohort = live && (version === live.candidate.version ? live.candidate : version === live.control.version ? live.control : undefined);
+    for (const metric of [book?.metrics.find(m => m.version === version), cohort]) {
+      if (!metric || !target) continue;
+      if (change === "fired") metric.executed++;
+      if (change === "failed") metric.errors++;
+      if (change === "updated" && target.reason_code === "approved") metric.approved++;
+      if (change === "updated" && target.reason_code === "rejected") metric.rejected++;
+    }
+    if (metric && target) {
+      const pilot = book?.rollout;
+      if (pilot?.phase === "observing" && !pilot.plan.auto && version === pilot.candidate &&
+        (metric.errors >= pilot.plan.max_errors || metric.rejected >= pilot.plan.max_rejections)) {
+        pilot.phase = "stopped";
+        pilot.stop_reason = metric.errors >= pilot.plan.max_errors ? "errors" : "rejections";
+        pilot.ready = false;
+        pilot.changed_at_ms = Date.now();
+        for (const other of rule.targets) {
+          if (!pilot.plan.sessions.includes(other.session_id) || other === target ||
+            other.phase === "done" || other.review_status === "partial") continue;
+          other.phase = "held";
+          other.reason_code = "rollout-stopped";
+          delete other.review_id;
+          delete other.review_status;
+          delete other.pending_text;
+        }
+      }
+    }
+    const proposal = change === "paused" && target?.reason_code === "ai-approval";
+    const decision = change === "updated" && (target?.reason_code === "approved" || target?.reason_code === "rejected");
+    if (proposal && target) {
+      delete target.fields_applied;
+      delete target.pending_submit;
+      this.fieldOriginals.delete(target);
+      const policy = (version != null ? book?.snapshots[version] : rule.spec)?.writer?.policy;
+      const threshold = policy?.threshold;
+      target.risk_confirmation_required = threshold === "always" || (threshold === "submit" && rule.spec.submit) || undefined;
+      const previous = this.automationHistory.find(e => e.rule_id === rule.rule_id && e.session_id === target.session_id
+        && e.text === target.pending_text && e.audit?.submit === rule.spec.submit && e.change === "updated");
+      target.duplicate_proposal = previous?.reason_code === "rejected";
+      const d = mockSafety(target.pending_text ?? "", policy, rule.spec.submit,
+        this.automationHistory.filter(e => e.rule_id === rule.rule_id && e.session_id === target.session_id && e.config_version === version),
+        target.duplicate_proposal);
+      target.safety = d;
+      if (d) {
+        target.risk_confirmation_required = d.action === "approve" && d.reason !== "policy";
+        if (d.action === "block" || d.action === "auto") {
+          delete target.review_id;
+          delete target.review_status;
+          delete target.duplicate_proposal;
+          delete target.risk_confirmation_required;
+          if (d.action === "block") {
+            target.reason_code = d.risk === "sensitive" ? "ai-sensitive" : "ai-policy-blocked";
+            delete target.pending_text;
+          } else {
+            target.phase = "watching";
+            target.reason_code = "auto-authorized";
+            change = "updated";
+          }
+        }
+      }
+    }
+    const audit = fieldAudit ?? (proposal ? { safety: target?.safety, proposal_id: this.opts.uuid(), trigger: "manual", submit: rule.spec.submit,
+      duplicate: target?.duplicate_proposal || undefined }
+      : target && (decision || change === "fired")
+        ? this.automationHistory.find(e => e.rule_id === rule.rule_id && e.session_id === target.session_id)?.audit
+        : undefined);
+    const payload = maskEntry({
+      ...(version != null ? {config_version: version} : {}),
+      event_id: this.opts.uuid(),
+      audit: feedback && audit ? { ...audit, feedback } : audit,
       rule_id: rule.rule_id,
       change,
+      session_id: target?.session_id ?? null,
+      reason_code: target?.reason_code ?? null,
+      text: fieldAudit ? null : target?.pending_text ?? null,
       name: rule.spec.name === "" ? null : rule.spec.name,
       at_ms: this.opts.monotonicNow(),
-    };
+    });
+    if (rule.spec.writer && ["created", "updated", "paused", "ended"].includes(change)) {
+      rule.execution_revision = payload.event_id ?? this.opts.uuid();
+    }
+    this.historyVersion++;
     this.automationHistory.unshift(payload);
-    this.automationHistory.length = Math.min(this.automationHistory.length, 100);
+    this.automationHistory.length = Math.min(this.automationHistory.length, 1000);
     this.emit({ kind: "automation.changed", payload });
+    if (proposal && target?.safety?.action === "auto") {
+      delete target.reason_code;
+      target.fires++;
+      target.last_fired_at_ms = this.opts.monotonicNow();
+      this.automationChanged(rule, "fired", target);
+      delete target.pending_text;
+    }
   }
 
   private checkAutomationWriter(spec: AutomationCreateParams["spec"]): void {
@@ -1340,6 +1535,7 @@ export class MockDaemonClient implements DaemonClient {
   }
 
   async automationCreate(params: AutomationCreateParams): Promise<AutomationRuleSnapshot> {
+    if (params.spec.writer?.policy) throw new RpcClientError("INVALID_STATE", "Managed rule");
     this.checkAutomationTargets(params.spec);
     this.checkAutomationWriter(params.spec);
     if (this.automationRules.filter((rule) => rule.status !== "ended").length >= 32) {
@@ -1363,30 +1559,304 @@ export class MockDaemonClient implements DaemonClient {
   }
 
   async automationList(): Promise<AutomationRuleList> {
-    for (const rule of this.automationRules) rule.targets = this.automationTargets(rule);
+    for (const rule of this.automationRules) {
+      rule.targets = this.automationTargets(rule);
+      for (const target of rule.targets) {
+        const version = this.versionFor(rule, target.session_id);
+        if (version != null) target.config_version = version;
+        const pilot = this.versionBooks.get(rule.rule_id)?.rollout;
+        if (pilot?.phase === "stopped" && version === pilot.candidate &&
+          target.phase !== "done" && target.review_status !== "partial") {
+          target.phase = "held";
+          target.reason_code = "rollout-stopped";
+        }
+      }
+    }
     const rules = [...this.automationRules].sort(
-      (a, b) => Number(a.status === "ended") - Number(b.status === "ended") || a.created_at_ms - b.created_at_ms,
+      (a, b) => Number(a.status === "ended") - Number(b.status === "ended")
+        || (a.spec.priority ?? 0) - (b.spec.priority ?? 0) || a.created_at_ms - b.created_at_ms
+        || a.rule_id.localeCompare(b.rule_id),
     );
-    return { rules: structuredClone(rules), history: structuredClone(this.automationHistory) };
+    return { rules: structuredClone(rules), history: structuredClone(this.automationHistory.slice(0, 50)),
+      history_total: this.automationHistory.length, history_revision: String(this.historyVersion) };
+  }
+
+  async automationHealth(): Promise<AutomationHealth> {
+    return { live: true, ready: true, condition: "ready", last_tick_age_ms: 0, history_pending: false };
+  }
+
+  private providers: AutomationProviderReport = { revision: 0, paused: false, providers: [], recent: [] };
+
+  private fieldOriginals = new WeakMap<AutomationRule["targets"][number], AutomationRule["targets"][number]>();
+
+  async terminalProject(request: TerminalProjectRequest): Promise<TerminalProjectResult> {
+    return mockProject(request);
+  }
+
+  readonly palette = new MockPalette();
+
+  async terminalPalette(request: PaletteRequest): Promise<PaletteResult> {
+    return this.palette.request(request, () => this.opts.uuid());
+  }
+
+  async automationFields(req: AutomationFieldRequest): Promise<AutomationFieldReport> {
+    const rule = this.automationRules.find(r => r.rule_id === req.rule_id);
+    const target = rule?.targets.find(t => t.session_id === req.session_id);
+    const undo = req.action === "undo";
+    if (rule?.status !== "active" || !target?.pending_text || target.in_flight || target.reason_code !== "ai-approval"
+      || req.review_id !== target.review_id || undo !== this.fieldOriginals.has(target)
+      || (!undo && target.draft_stale) || (req.action === "apply" && this.providers.paused)) {
+      throw new RpcClientError("INVALID_STATE", "Refresh review");
+    }
+    const source = this.fieldOriginals.get(target) ?? target;
+    const events = this.automationHistory.filter(e => e.rule_id === req.rule_id && e.session_id === req.session_id);
+    const { report, safety, fields } = mockFieldReport(rule.spec, source, req, events);
+    if (req.action === "preview" || report.issue) return report;
+    if (undo) {
+      Object.assign(target, source);
+      this.fieldOriginals.delete(target);
+      delete target.fields_applied;
+      delete target.pending_submit;
+    } else {
+      this.fieldOriginals.set(target, structuredClone(target));
+      target.pending_text = report.text;
+      target.pending_submit = req.submit;
+      target.fields_applied = true;
+    }
+    target.review_id = this.opts.uuid();
+    target.safety = safety;
+    target.risk_confirmation_required = report.confirmation;
+    const audit = { proposal_id: events[0]?.audit?.proposal_id ?? this.opts.uuid(), trigger: "manual",
+      submit: report.submit, safety, fields: undo ? undefined : fields };
+    this.automationChanged(rule, "updated", { ...target, reason_code: undo ? "fields-undone" : "fields-applied" }, undefined, audit);
+    return report;
+  }
+
+  // The browser demo has no local filesystem. Never substitute made-up file contents.
+  private previews = new Map<string, { rule: AutomationRuleSnapshot; revision: string; session: string;
+    order?: [string, number];
+    status: ContextStatus; config: AutomationAiConfig; expires: number; outputSeq?: number }>();
+
+  async automationContext(request: AutomationContextRequest): Promise<AutomationContextResult> {
+    const stale = () => new RpcClientError("INVALID_STATE", "preview expired", false, { reason_code: "context_stale" });
+    if (request.action === "preview") {
+      // Yield before reading live state. Recheck order and eligibility after the yield.
+      const session = request.output ? this.requireSession(request.session_id) : undefined;
+      if (session && !session.previewOutput) await new Promise<void>(resolve => setTimeout(resolve, 0));
+      const rule = this.automationRules.find(r => r.rule_id === request.rule_id);
+      const config = this.automationAi;
+      if (!rule || !config || !rule.spec.writer || rule.spec.trigger.kind !== "manual_context" ||
+          !rule.spec.protected || rule.rule_revision !== request.revision || this.providers.paused ||
+          !rule.targets.some(t => t.session_id === request.session_id)) throw stale();
+      if (request.documents.length || request.files.length) {
+        throw new RpcClientError("INVALID_ARGUMENT", "local files require the daemon", false, { reason_code: "context_source" });
+      }
+      for (const [id, old] of this.previews) {
+        if (old.expires < Date.now()) {
+          this.previews.delete(id);
+          continue;
+        }
+        if (old.rule === rule && old.session === request.session_id && old.order && request.request_order &&
+            old.order[0] === request.request_order[0] && old.order[1] >= request.request_order[1]) throw stale();
+      }
+      const ticket = this.opts.uuid();
+      const output = session && previewOutput(session);
+      for (const old of this.previews.values()) {
+        if (old.rule === rule && old.session === request.session_id && old.status === "ready") old.status = "expired";
+      }
+      this.previews.set(ticket, { rule, session: request.session_id, status: "ready", config, order: request.request_order,
+        revision: request.revision, expires: Date.now() + 120000, outputSeq: session ? session.lastOutputSeq ?? 0 : undefined });
+      const system = "Browser demo. No data leaves this browser.";
+      const user = metadataText(rule.spec.writer.goal) + (output ? "\n" + output.text : "");
+      const tokens = Math.ceil(new TextEncoder().encode(system + user).length / 3);
+      return { kind: "preview", ticket, provider: metadataText(config.base_url), model: metadataText(config.model),
+        system, user, expires_in_seconds: 120, input_tokens: tokens, output_tokens: 512,
+        cost_usd: (tokens * request.input_rate + 512 * request.output_rate) / 1e6,
+        sources: output ? [{ label: "session", bytes: new TextEncoder().encode(output.text).length,
+          masked: output.masked, truncated: output.truncated }] : [] };
+    }
+    const item = this.previews.get(request.ticket);
+    if (!item) throw stale();
+    const { rule, session } = item;
+    if (item.status === "ready") {
+      if (request.action === "cancel") item.status = "cancelled";
+      else if (item.expires < Date.now() || item.config !== this.automationAi || rule.rule_revision !== item.revision ||
+        !this.automationRules.includes(rule) || this.providers.paused || rule.status !== "active" ||
+        (item.outputSeq !== undefined && (this.requireSession(session).lastOutputSeq ?? 0) !== item.outputSeq)) item.status = "expired";
+      else if (request.action === "approve") {
+        const target = rule.targets.find(t => t.session_id === session && canFireTargetNow(t));
+        if (!target) throw stale();
+        item.status = "completed";
+        Object.assign(target, { phase: "paused", reason_code: "ai-approval", pending_text: this.mockNextInstruction,
+          review_status: "pending", review_id: this.opts.uuid() });
+        this.automationChanged(rule, "paused", target);
+      }
+    }
+    return { kind: "status", status: item.status };
+  }
+
+  async automationProviders(request: AutomationProviderRequest): Promise<AutomationProviderReport> {
+    const status = this.providers;
+    if (request.action !== "read" && status.paused !== (request.action === "pause")) {
+      if (request.revision !== status.revision) throw new RpcClientError("INVALID_STATE", "refresh provider status");
+      status.paused = request.action === "pause";
+      status.revision++;
+      const id = this.opts.uuid();
+      status.recent.unshift({ request_id: id, correlation_id: id, at_ms: Date.now(),
+        attempt: 0, fallback: false, elapsed_ms: 0, provider_id: null, outcome: status.paused ? "paused" : "resumed" });
+      status.recent.length = Math.min(status.recent.length, 100);
+    }
+    return structuredClone(status);
+  }
+
+  async automationDiagnostics(): Promise<AutomationDiagnostics> {
+    const failed = this.automationHistory.filter(e => e.change === "failed");
+    const sent = this.automationHistory.filter(e => e.change === "fired").length;
+    return {
+      health: await this.automationHealth(), uptime_ms: 0,
+      metrics: {
+        attempts: sent + failed.length, sent, failed: failed.length, in_flight: 0,
+        held: this.automationHistory.filter(e => e.change === "held").length,
+        rejected: this.automationHistory.filter(e => e.reason_code === "rejected").length,
+        rpc_calls: 0, rpc_rejected: 0, rpc_failed: 0, job_p95_ms: null, rpc_p95_ms: null,
+      },
+      recent: failed.slice(0, 20).map(e => ({
+        at_ms: e.at_ms, correlation_id: e.audit?.proposal_id ?? e.event_id!, elapsed_ms: 0,
+        operation: e.audit ? "delivery" : "input",
+        fault: e.reason_code === "submit-timeout" ? "timeout" : e.reason_code === "left-unsent" ? "partial" : "terminal",
+      })),
+    };
+  }
+
+  private versionBooks = new Map<string, import("./mockVersions").MockBook>();
+  async automationVersions(request: AutomationVersionRequest): Promise<AutomationVersions> {
+    const { mockVersions } = await import("./mockVersions");
+    return mockVersions(this.versionBooks, request, this.automationRules, this.automationAi,
+      () => this.opts.uuid(), (rule, change) => this.automationChanged(rule, change));
+  }
+
+  async automationQuality(offset = 0, expected?: string): Promise<AutomationQualityPage> {
+    const { mockQuality } = await import("./mockQuality");
+    const revision = String(this.historyVersion);
+    if (expected && expected !== revision) throw new RpcClientError("INVALID_ARGUMENT", "history changed");
+    const rows = mockQuality(this.automationHistory);
+    return { revision, rows: rows.slice(offset, offset + 20), total: rows.length, pending_save: false };
+  }
+
+  async automationHistoryQuery(query: Partial<AutomationHistoryQuery>): Promise<AutomationHistorySlice> {
+    const revision = String(this.historyVersion);
+    if (query.revision && query.revision !== revision) throw new RpcClientError("INVALID_ARGUMENT", "history changed");
+    const needle = query.search?.trim().toLowerCase();
+    const entries = this.automationHistory.filter(e => {
+      const status = e.reason_code === "ai-approval" ? "pending"
+        : e.change === "updated" && ["approved","rejected","undone"].includes(e.reason_code ?? "") ? e.reason_code : e.change;
+      return (!query.status || query.status === status) && (!query.rule_id || e.rule_id === query.rule_id)
+        && (!query.session_id || e.session_id === query.session_id)
+        && (!query.proposal_id || e.audit?.proposal_id === query.proposal_id)
+        && (!needle || [e.text,e.name,e.detail,e.rule_id,e.session_id,e.reason_code,e.event_id,e.audit?.proposal_id,status]
+          .some(v => v?.toLowerCase().includes(needle)));
+    }).sort((a,b) => b.at_ms - a.at_ms);
+    if (query.oldest_first) entries.reverse();
+    const start = query.before ? entries.findIndex(e => e.event_id === query.before) + 1 : 0;
+    if (query.before && !start) throw new RpcClientError("INVALID_ARGUMENT", "history cursor expired");
+    const history = entries.slice(start, start + 50);
+    return {
+      revision, history: structuredClone(history), total: this.automationHistory.length, matched: entries.length,
+      next_before: start + history.length < entries.length ? history.at(-1)!.event_id! : null,
+      pending_save: false, retention_days: this.retentionDays, catalog_next: null,
+      catalog: query.catalog_offset == null ? [] : this.automationHistory.map(e => [e.rule_id, e.name ?? "", e.session_id ?? ""]),
+    };
+  }
+
+  async automationHistoryManage(params: AutomationHistoryManage): Promise<number> {
+    if (!params.confirm || params.revision !== String(this.historyVersion)) throw new RpcClientError("INVALID_ARGUMENT", "confirm again");
+    const total = this.automationHistory.length;
+    if (params.action === "clear" && params.days === null) this.automationHistory = [];
+    else if (params.action === "retention" && params.days != null && Number.isInteger(params.days) && params.days >= 0 && params.days <= 3650) {
+      this.retentionDays = params.days;
+      if (params.days) this.automationHistory = this.automationHistory.filter(e => e.at_ms >= Date.now() - this.retentionDays * 86400000);
+    } else throw new RpcClientError("INVALID_ARGUMENT", "invalid history operation");
+    this.historyVersion++;
+    return total - this.automationHistory.length;
+  }
+
+  async automationHistoryPage(before?: string): Promise<AutomationHistoryPage> {
+    const start = before ? this.automationHistory.findIndex(entry => entry.event_id === before) + 1 : 0;
+    if (before && !start) throw new RpcClientError("INVALID_ARGUMENT", "history cursor expired");
+    const history = structuredClone(this.automationHistory.slice(start, start + 100));
+    const next_before = start + history.length < this.automationHistory.length ? history.at(-1)?.event_id : null;
+    return { history, next_before, pending_save: false };
   }
 
   async automationUpdate(params: AutomationRuleUpdate): Promise<AutomationRuleSnapshot> {
     if (params.action === "draft_status") {
       throw new RpcClientError("INPUT_OUTCOME_UNKNOWN", "no durable PTY receipt");
     }
+    if (this.providers.paused && ["approve", "fire_now", "regenerate", "retry_target", "resume_interrupted"].includes(params.action ?? "")) {
+      throw new RpcClientError("INVALID_STATE", "resume automation first");
+    }
+    if (params.feedback && params.action !== "reject") throw new RpcClientError("INVALID_ARGUMENT", "feedback requires rejection");
     const rule = this.automationRules.find((candidate) => candidate.rule_id === params.rule_id);
     if (!rule) throw new RpcClientError("INVALID_ARGUMENT", "automation rule not found");
-    if (params.action === "fire_now") {
+    if (params.expected_execution_revision != null && params.expected_execution_revision !== rule.execution_revision) {
+      throw new RpcClientError("REVISION_CONFLICT", "automation execution changed", false, {
+        reason_code: "automation_execution_changed",
+      });
+    }
+    if (rule.spec.trigger.kind === "manual_context" && ["fire_now", "regenerate", "retry_target"].includes(params.action ?? "")) {
+      throw new RpcClientError("INVALID_STATE", "preview context first");
+    }
+    if (params.spec && (rule.spec.writer?.policy || params.spec.writer?.policy)) throw new RpcClientError("INVALID_STATE", "Managed rule");
+    if (params.action === "resume_interrupted" || params.action === "cancel_interrupted") {
+      const target = rule.targets.find(item => item.session_id === params.session_id);
+      if (params.spec || params.expected_rule_revision == null || params.expected_rule_revision !== rule.rule_revision ||
+          !params.review_id || target?.review_id !== params.review_id || target.in_flight || target.phase !== "paused" ||
+          rule.status !== "active" || !["ai-input-changed", "ai-input-cancelled", "ai-focus-changed"].includes(target.reason_code ?? "")) {
+        throw new RpcClientError("INVALID_STATE", "interrupted turn changed", false, { reason_code: "automation_review_changed" });
+      }
+      delete target.review_id;
+      if (params.action === "resume_interrupted") {
+        target.phase = "watching";
+        delete target.reason_code;
+      } else {
+        target.reason_code = "ai-turn-cancelled";
+      }
+      this.automationChanged(rule, "updated", target);
+      return structuredClone(rule);
+    }
+    if (params.action === "fire_now" || params.action === "approve") {
       // 이전 클라이언트의 버전 생략은 최초 설정에서만 허용한다. 검사와 실행 사이에 양보하지 않는다.
       if ((params.expected_rule_revision ?? "0") !== (rule.rule_revision ?? "0")) {
         throw new RpcClientError("REVISION_CONFLICT", "automation rule changed", false, {
           reason_code: "automation_rule_changed", current_revision: rule.rule_revision,
         });
       }
-      return this.automationFireNow(rule, params);
+      if (params.action === "fire_now") return this.automationFireNow(rule, params);
+    }
+    if (params.action === "approve" || params.action === "reject") {
+      return this.automationReview(rule, params);
     }
     if (params.action === "regenerate") return this.automationRegenerateDraft(rule, params);
     if (params.action === "retry_target") return this.automationRetryTarget(rule, params);
+    if (params.action === "undo") {
+      const target = rule.targets.find(item => item.session_id === params.session_id);
+      if (params.spec || !params.review_id || !target || target.in_flight || rule.status === "ended"
+        || target.phase !== "paused" || target.reason_code !== "left-unsent" || target.review_status !== "partial") {
+        throw new RpcClientError("INVALID_STATE", "no partial input", false, { reason_code: "automation_undo_missing" });
+      }
+      if (params.review_id !== target.review_id) {
+        throw new RpcClientError("INVALID_STATE", "partial input changed", false, { reason_code: "automation_undo_changed" });
+      }
+      if (target.draft_stale || /[\r\n]/.test(target.pending_text ?? "")) {
+        throw new RpcClientError("INVALID_STATE", "terminal changed", false, { reason_code: "automation_undo_unsafe" });
+      }
+      target.phase = "watching";
+      target.reason_code = "undone";
+      target.review_status = "undone";
+      delete target.next_fire_at_ms;
+      this.automationChanged(rule, "updated", target);
+      return structuredClone(rule);
+    }
     if (params.spec) {
       this.checkAutomationTargets(params.spec);
       this.checkAutomationWriter(params.spec);
@@ -1409,13 +1879,22 @@ export class MockDaemonClient implements DaemonClient {
     if (params.action === "pause") {
       if (rule.status === "ended") throw new RpcClientError("INVALID_STATE", "the rule has ended");
       rule.status = "paused";
+      for (const target of rule.targets) {
+        if (target.review_status === "pending") target.review_id = this.opts.uuid();
+        if (target.reason_code === "ai-writing") {
+          delete target.in_flight;
+          delete target.reason_code;
+        }
+      }
     } else if (params.action === "resume") {
       if (rule.status === "ended") {
         rule.targets = [];
       } else {
         for (const target of rule.targets) {
-          if (target.phase === "done" || (rule.status === "active" && target.phase !== "paused")) continue;
+          if (target.phase === "done" || target.review_status === "pending" || target.review_status === "partial"
+            || (rule.status === "active" && target.phase !== "paused")) continue;
           target.phase = "watching";
+          delete target.safety;
           delete target.reason_code;
           delete target.detail;
           delete target.next_fire_at_ms;
@@ -1427,6 +1906,54 @@ export class MockDaemonClient implements DaemonClient {
     rule.updated_at_ms = this.opts.monotonicNow();
     rule.targets = this.automationTargets(rule);
     this.automationChanged(rule, "updated");
+    return structuredClone(rule);
+  }
+
+  private automationReview(rule: AutomationRule, params: AutomationUpdateParams): AutomationRule {
+    const target = rule.targets.find((candidate) => candidate.session_id === params.session_id);
+    if (params.action === "approve" && params.request_id != null &&
+        (params.expected_execution_revision == null || target?.manual_fire?.request_id !== params.request_id)) {
+      throw new RpcClientError("REVISION_CONFLICT", "automation fire receipt changed", false, {
+        reason_code: "automation_execution_changed",
+      });
+    }
+    if (rule.status !== "active" || !target || target.in_flight || target.phase !== "paused" || target.reason_code !== "ai-approval"
+      || target.review_status !== "pending" || target.pending_text == null) {
+      throw new RpcClientError("INVALID_STATE", "there is no AI input waiting for review");
+    }
+    if (!params.review_id || params.review_id !== target.review_id) {
+      throw new RpcClientError("INVALID_STATE", "the AI input awaiting review has changed", false, {
+        reason_code: "automation_review_changed",
+      });
+    }
+    const approved = params.action === "approve";
+    if (approved && target.safety && target.safety.action !== "approve") {
+      throw new RpcClientError("INVALID_STATE", "Preview only", false, { reason_code: "automation_preview_only" });
+    }
+    if (approved && target.risk_confirmation_required && !params.risk_confirmed) throw new RpcClientError("INVALID_STATE", "Risk confirmation required");
+    if (approved && target.draft_stale) {
+      throw new RpcClientError("INVALID_STATE", "terminal context changed", false, {
+        reason_code: "automation_review_stale",
+      });
+    }
+    delete target.review_id;
+    delete target.draft_stale;
+    target.phase = "watching";
+    target.reason_code = approved ? "approved" : "rejected";
+    target.review_status = approved ? "approved" : "rejected";
+    delete target.risk_confirmation_required;
+    delete target.duplicate_proposal;
+    this.automationChanged(rule, "updated", target, params.feedback);
+    if (approved) {
+      target.fires += 1;
+      target.last_fired_at_ms = this.opts.monotonicNow();
+      delete target.reason_code;
+      this.automationChanged(rule, "fired", target);
+    }
+    target.pending_text = null;
+    delete target.fields_applied;
+    delete target.pending_submit;
+    this.fieldOriginals.delete(target);
     return structuredClone(rule);
   }
 
@@ -1445,17 +1972,20 @@ export class MockDaemonClient implements DaemonClient {
     target.phase = "watching";
     target.in_flight = true;
     target.reason_code = "ai-writing";
+    delete target.detail;
     return structuredClone(rule);
   }
 
   /** 데몬과 같은 거절을 하고, 목업에는 안전장치가 없으니 곧바로 보낸 것으로 친다. */
   private automationFireNow(rule: AutomationRule, params: AutomationUpdateParams): AutomationRule {
     if (params.spec) throw new RpcClientError("INVALID_ARGUMENT", "fire_now cannot be combined with an edit");
+    if (params.request_id && this.acceptedFires.get(rule)?.has(params.request_id)) return structuredClone(rule);
     if (rule.status !== "active") {
       throw new RpcClientError("INVALID_STATE", "only a running rule can send now — resume it first");
     }
     rule.targets = this.automationTargets(rule);
-    const ready = rule.targets.filter(canFireTargetNow);
+    const pilot = this.versionBooks.get(rule.rule_id)?.rollout;
+    const ready = rule.targets.filter(t => canFireTargetNow(t) && !(pilot?.phase === "stopped" && pilot.plan.sessions.includes(t.session_id)));
     const ids = params.expected_session_ids;
     if (ids) {
       const expected = new Set(ids);
@@ -1467,6 +1997,26 @@ export class MockDaemonClient implements DaemonClient {
     }
     if (ready.length === 0) {
       throw new RpcClientError("INVALID_STATE", "none of this rule's terminals can take input now");
+    }
+    if (params.request_id) {
+      const accepted = this.acceptedFires.get(rule) ?? new Set<string>();
+      accepted.add(params.request_id);
+      this.acceptedFires.set(rule, accepted);
+      for (const target of ready) {
+        target.manual_fire = { request_id: params.request_id, target_count: ready.length, status: "completed" };
+      }
+    }
+    if (rule.spec.protected === true && rule.spec.writer) {
+      for (const target of ready) {
+        target.phase = "paused";
+        target.reason_code = "ai-approval";
+        target.pending_text = this.mockNextInstruction;
+        target.review_status = "pending";
+        target.review_id = this.opts.uuid();
+        delete target.in_flight;
+        this.automationChanged(rule, "paused", target);
+      }
+      return structuredClone(rule);
     }
     const at = this.opts.monotonicNow();
     for (const target of ready) {
@@ -1484,7 +2034,15 @@ export class MockDaemonClient implements DaemonClient {
     }
     rule.targets = this.automationTargets(rule);
     const target = rule.targets.find((candidate) => candidate.session_id === params.session_id);
-    if (target?.phase !== "paused" || target.reason_code !== "cli-draft") {
+    if (target?.phase === "paused" && target.reason_code === "ai-approval" && !target.in_flight
+      && target.review_id && target.review_id === params.review_id && target.draft_stale) {
+      target.review_id = this.opts.uuid();
+      target.pending_text = "최신 내용을 반영한 다음 지시";
+      delete target.draft_stale;
+      this.automationChanged(rule, "paused", target);
+      return structuredClone(rule);
+    }
+    if (target?.phase !== "paused" || target.reason_code !== "cli-draft" || params.review_id != null) {
       throw new RpcClientError("INVALID_STATE", "the selected draft has already changed");
     }
     if (target.draft_stale !== true) throw new RpcClientError("INVALID_STATE", "the selected draft is still current");
@@ -1501,6 +2059,14 @@ export class MockDaemonClient implements DaemonClient {
     return { supports_continuous: true, config: this.automationAi ? { ...this.automationAi } : null };
   }
 
+  private invalidatePendingReviews(): void {
+    for (const rule of this.automationRules) {
+      for (const target of rule.targets) {
+        if (target.review_status === "pending") target.draft_stale = true;
+      }
+    }
+  }
+
   async automationAiSet(params: AutomationAiSetParams): Promise<AutomationAiConfigResult> {
     const problem = aiConnectionError(params);
     if (problem) throw new RpcClientError("INVALID_ARGUMENT", problem);
@@ -1510,11 +2076,13 @@ export class MockDaemonClient implements DaemonClient {
     const moved = this.automationAi != null && new URL(this.automationAi.base_url).origin !== new URL(baseUrl).origin;
     const hasKey = key == null ? !moved && (this.automationAi?.has_key ?? false) : key !== "";
     this.automationAi = { base_url: baseUrl, model: params.model.trim(), has_key: hasKey };
+    this.invalidatePendingReviews();
     return { supports_continuous: true, config: { ...this.automationAi } };
   }
 
   async automationAiClear(): Promise<AutomationAiConfigResult> {
     this.automationAi = null;
+    this.invalidatePendingReviews();
     return { supports_continuous: true, config: null };
   }
 
@@ -1534,6 +2102,7 @@ export class MockDaemonClient implements DaemonClient {
     const index = this.automationRules.findIndex((rule) => rule.rule_id === params.rule_id);
     if (index < 0) return { deleted: false };
     const [rule] = this.automationRules.splice(index, 1);
+    this.versionBooks.delete(rule.rule_id);
     this.automationChanged(rule, "deleted");
     return { deleted: true };
   }
@@ -2655,6 +3224,7 @@ export class MockDaemonClient implements DaemonClient {
   killSession(sessionId: string, exitCode = 0): void {
     const session = this.requireSession(sessionId);
     session.exited = true;
+    this.invalidateSessionReviews(sessionId, true);
     const w = this.workloads.get(session.workloadId);
     this.emit({ kind: "session.exited", payload: { session_id: sessionId, exit_code: exitCode, descendants_remaining: false, reason: "process_exit" } });
     if (w && this.isLive(w.state)) {
@@ -2742,6 +3312,10 @@ export class MockDaemonClient implements DaemonClient {
   private appendRecord(session: MockSession, rec: Omit<MockRecord, "seq">): number {
     const seq = session.records.length + 1;
     session.records.push({ ...rec, seq });
+    if (rec.kind === "output") {
+      session.lastOutputSeq = seq;
+      session.previewOutput = undefined;
+    }
     return seq;
   }
 
@@ -2786,6 +3360,8 @@ export class MockDaemonClient implements DaemonClient {
 
   private emit(event: DaemonEvent): void {
     this.pendingEvents.push(event);
+    // Writer events can arrive independently of a client RPC.
+    if (event.kind === "automation.changed") this.scheduleFlush();
   }
 
   private schedule(fn: () => void): void {
@@ -2807,8 +3383,8 @@ export class MockDaemonClient implements DaemonClient {
 
   private flush(): void {
     if (this.disposed) return;
-    let guard = 0;
-    do {
+    // Process the initial batch and at most 100 rounds of follow-up events.
+    for (let round = 0; round <= 100; round++) {
       // Pump first so newly appended records join this flush.
       let pumped = false;
       for (const session of this.sessions.values()) {
@@ -2820,8 +3396,7 @@ export class MockDaemonClient implements DaemonClient {
         for (const listener of this.listeners) listener(ev);
       }
       if (!pumped && this.pendingEvents.length === 0) break;
-      if (++guard > 100) break; // safety valve
-    } while (true);
+    }
   }
 
   private requireSession(id: string): MockSession {

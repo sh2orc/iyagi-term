@@ -546,6 +546,51 @@ impl Storage {
 
     // -- automation rules -----------------------------------------------------
 
+    /// Reserve a durable generation before accepting any automation requests.
+    pub fn begin_automation_epoch(&self) -> StorageResult<u64> {
+        self.exec(|reply| WriterCommand::BeginAutomationEpoch { reply })
+    }
+
+    pub fn recovered_approvals(
+        &self,
+    ) -> StorageResult<
+        std::collections::HashMap<AutomationId, term_contracts::automation::AutomationRecovery>,
+    > {
+        use term_contracts::automation::AutomationRecovery;
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT rule_id, outcome FROM automation_recovery")?;
+            let mut rows = stmt.query([])?;
+            let mut outcomes = std::collections::HashMap::new();
+            while let Some(row) = rows.next()? {
+                let id = AutomationId::parse(&row.get::<_, String>(0)?)
+                    .map_err(|_| StorageError::InvalidArgument("invalid recovery rule"))?;
+                let outcome = match row.get::<_, String>(1)?.as_str() {
+                    "expired" => AutomationRecovery::Expired,
+                    "rejected" => AutomationRecovery::Rejected,
+                    "submitted" => AutomationRecovery::Submitted,
+                    "inserted" => AutomationRecovery::Inserted,
+                    "unconfirmed" => AutomationRecovery::Unconfirmed,
+                    _ => return Err(StorageError::InvalidArgument("invalid recovery outcome")),
+                };
+                outcomes.insert(id, outcome);
+            }
+            Ok(outcomes)
+        })
+    }
+
+    /// An approved delivery has a separate namespace from client-issued fire_now IDs.
+    pub fn claim_automation_delivery(
+        &self,
+        proposal: &RequestId,
+        rule: &AutomationId,
+    ) -> StorageResult<bool> {
+        self.exec(|reply| WriterCommand::ClaimAutomationFire {
+            request: format!("delivery:{}", proposal.as_str()),
+            rule: rule.clone(),
+            reply,
+        })
+    }
+
     /// True only for the first claim of this ID against an existing rule.
     pub fn claim_automation_fire(
         &self,
@@ -553,7 +598,7 @@ impl Storage {
         rule: &AutomationId,
     ) -> StorageResult<bool> {
         self.exec(|reply| WriterCommand::ClaimAutomationFire {
-            request: request.clone(),
+            request: request.as_str().to_owned(),
             rule: rule.clone(),
             reply,
         })
@@ -604,6 +649,70 @@ impl Storage {
     /// 저장된 규칙 전부(살아 있는 것 먼저). 읽지 못하는 행은 건너뛴다.
     pub fn list_automation_rules(&self) -> StorageResult<Vec<AutomationRule>> {
         self.read(queries::list_automation_rules)
+    }
+
+    pub fn automation_versions(&self, id: Option<&AutomationId>) -> StorageResult<Option<String>> {
+        use rusqlite::OptionalExtension;
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT book FROM automation_versions WHERE slot=?1",
+                    [id.map_or("new", AutomationId::as_str)],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    pub fn save_automation_versions(
+        &self,
+        id: Option<AutomationId>,
+        book: String,
+        publish: Option<AutomationRule>,
+    ) -> StorageResult<()> {
+        self.exec(|reply| WriterCommand::SaveAutomationVersions {
+            id,
+            book,
+            publish: publish.map(Box::new),
+            reply,
+        })
+    }
+
+    pub fn automation_history_days(&self) -> StorageResult<u32> {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT days FROM automation_history_policy WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    pub fn manage_automation_history(
+        &self,
+        days: Option<u32>,
+        cutoff: u64,
+        clear: bool,
+    ) -> StorageResult<usize> {
+        self.exec(|reply| WriterCommand::ManageAutomationHistory {
+            days,
+            cutoff,
+            clear,
+            reply,
+        })
+    }
+
+    /// Normalize legacy audit rows in place, preserving insertion order and row IDs.
+    pub fn restore_automation_history(
+        &self,
+        limit: usize,
+        upgrade: fn(&mut AutomationChangedPayload),
+    ) -> StorageResult<Vec<AutomationChangedPayload>> {
+        self.exec(|reply| WriterCommand::RestoreAutomationHistory {
+            limit,
+            upgrade,
+            reply,
+        })
     }
 
     pub fn append_automation_history(

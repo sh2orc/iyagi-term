@@ -226,23 +226,6 @@
 .custom-shell-name { font-weight: 600; }
 .custom-shell-list code { color: var(--fg-muted); overflow-wrap: anywhere; flex: 1; }
 
-/* ---- 단축키 안내표 --------------------------------------------------- */
-
-.shortcut-table { border-collapse: collapse; width: 100%; max-width: 560px; }
-.shortcut-table th, .shortcut-table td { text-align: left; padding: 9px 4px; border-bottom: 1px solid var(--border); }
-.shortcut-table thead th { color: var(--fg-muted); font-size: 12px; }
-.shortcut-table tbody th { font-weight: 400; }
-.shortcut-table kbd {
-  display: inline-block;
-  margin-right: 4px;
-  padding: 2px 7px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  font-family: inherit;
-  font-size: 12px;
-}
-
 @media (max-width: 760px) {
   .setting-row-inline { flex-direction: column; gap: 10px; }
   .setting-control { width: 100%; }

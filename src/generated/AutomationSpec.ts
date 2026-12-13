@@ -5,62 +5,31 @@ import type { AutomationWriter } from "./AutomationWriter";
 
 /**
  * 사용자가 맡기는 규칙 정의(저장되는 부분).
+ *
+ * - `name` — 사용자가 붙인 이름. 비어 있으면 UI가 조건·텍스트로 이름을 만든다.
+ * - `priority` — 같은 터미널의 규칙이 동시에 맞을 때 작은 값이 먼저다. 기본값은 0이며,
+ *   같은 값이면 만든 시각과 ID 순으로 정한다. 변경하면 기존 순서의 검토·응답은 폐기한다.
+ * - `agents` — AI CLI 필터. 없으면 모든 터미널, 빈 목록이면 AI CLI가 감지된 터미널만,
+ *   목록이면 그 CLI(`claude`·`codex`·`opencode`·`kimi` …)가 돌 때만 보낸다.
+ * - `text` — 입력할 텍스트. 비어 있으면 `submit`이 켜져 있어야 한다(Enter만 누르기).
+ *   `steps`를 쓰면 비워 둔다.
+ * - `steps` — 차례대로 보낼 텍스트들. 있으면 보낼 때마다(터미널마다) 다음 것을 보내고,
+ *   마지막 것을 보내면 그 터미널에서는 끝난다(`steps-done`). 없으면 `text`를
+ *   되풀이한다.
+ * - `writer` — 보낼 글을 AI가 쓴다([`AutomationWriter`]). 쓰면 `text`는 비우고 `steps`는 두지
+ *   않는다.
+ * - `submit` — 텍스트 뒤에 Enter를 누른다.
+ * - `stop_phrase` — 출력에 이 문구가 나타나면 그 터미널에서는 끝낸다(ASCII 대소문자 무시).
+ * - `max_fires` — 터미널마다 최대 실행 횟수. 다 쓰면 그 터미널에서는 끝난다.
+ * - `stall_limit` — 보낸 뒤 이 횟수만큼 연속으로 작업 트리가 그대로면(커밋·추적 파일·새 파일의
+ *   변화가 없으면) 다음 것을 보내지 않고 그 터미널에서는 끝낸다(`no-progress`).
+ *   AI CLI가 Git 저장소에서 돌 때만 본다 — 파일 내용은 읽지 않는다.
+ * - `end_at_ms` — 이 시각(Unix ms)이 되면 규칙을 끝낸다(`end-time`) — 멈춰 둔 규칙도. 만들거나
+ *   고칠 때 이미 지난 시각이면 거절한다.
+ * - `protected` — 보호 모드: 화면·입력 보호를 적용하고, AI가 쓴 입력은 사람이 승인하기 전까지 본다.
+ *   없으면 기존 규칙의 직접 전송 동작을 유지한다.
+ * - `pause_on_user_input` — 옛 설정 "직접 입력하면 멈춤". 저장된 규칙을 그대로 읽고 돌려주려고 받아 두기만 한다 — 규칙은
+ *   현재 위임 전송과 무관한 저장 호환 필드라 아무 효과가 없다.
+ * - `resume_after_input_ms` — 옛 설정 "다시 시작까지"(ms). 위와 같다 — 어떤 값이든 받고 쓰지 않는다.
  */
-export type AutomationSpec = { 
-/**
- * 사용자가 붙인 이름. 비어 있으면 UI가 조건·텍스트로 이름을 만든다.
- */
-name: string, target: AutomationTarget, 
-/**
- * AI CLI 필터. 없으면 모든 터미널, 빈 목록이면 AI CLI가 감지된 터미널만,
- * 목록이면 그 CLI(`claude`·`codex`·`opencode`·`kimi` …)가 돌 때만 보낸다.
- */
-agents?: Array<string> | null, trigger: AutomationTrigger, 
-/**
- * 입력할 텍스트. 비어 있으면 `submit`이 켜져 있어야 한다(Enter만 누르기).
- * `steps`를 쓰면 비워 둔다.
- */
-text: string, 
-/**
- * 차례대로 보낼 텍스트들. 있으면 보낼 때마다(터미널마다) 다음 것을 보내고,
- * 마지막 것을 보내면 그 터미널에서는 끝난다(`steps-done`). 없으면 `text`를
- * 되풀이한다.
- */
-steps?: Array<string> | null, 
-/**
- * 보낼 글을 AI가 쓴다([`AutomationWriter`]). 쓰면 `text`는 비우고 `steps`는 두지
- * 않는다.
- */
-writer?: AutomationWriter | null, 
-/**
- * 텍스트 뒤에 Enter를 누른다.
- */
-submit: boolean, 
-/**
- * 출력에 이 문구가 나타나면 그 터미널에서는 끝낸다(ASCII 대소문자 무시).
- */
-stop_phrase?: string | null, 
-/**
- * 터미널마다 최대 실행 횟수. 다 쓰면 그 터미널에서는 끝난다.
- */
-max_fires?: number | null, 
-/**
- * 보낸 뒤 이 횟수만큼 연속으로 작업 트리가 그대로면(커밋·추적 파일·새 파일의
- * 변화가 없으면) 다음 것을 보내지 않고 그 터미널에서는 끝낸다(`no-progress`).
- * AI CLI가 Git 저장소에서 돌 때만 본다 — 파일 내용은 읽지 않는다.
- */
-stall_limit?: number | null, 
-/**
- * 이 시각(Unix ms)이 되면 규칙을 끝낸다(`end-time`) — 멈춰 둔 규칙도. 만들거나
- * 고칠 때 이미 지난 시각이면 거절한다.
- */
-end_at_ms?: number | null, 
-/**
- * 옛 설정 "직접 입력하면 멈춤". 저장된 규칙을 그대로 읽고 돌려주려고 받아 두기만 한다 — 규칙은
- * 현재 위임 전송과 무관한 저장 호환 필드라 아무 효과가 없다.
- */
-pause_on_user_input: boolean, 
-/**
- * 옛 설정 "다시 시작까지"(ms). 위와 같다 — 어떤 값이든 받고 쓰지 않는다.
- */
-resume_after_input_ms?: number | null, };
+export type AutomationSpec = { name: string, priority?: number | null, target: AutomationTarget, agents?: Array<string> | null, trigger: AutomationTrigger, text: string, steps?: Array<string> | null, writer?: AutomationWriter | null, submit: boolean, stop_phrase?: string | null, max_fires?: number | null, stall_limit?: number | null, end_at_ms?: number | null, protected?: boolean | null, pause_on_user_input: boolean, resume_after_input_ms?: number | null, };

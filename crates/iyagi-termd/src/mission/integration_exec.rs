@@ -19,8 +19,7 @@ use std::{
     time::Duration,
 };
 use term_contracts::{
-    ids::U64String,
-    launch::{Enforcement, LaunchPolicy},
+    launch::LaunchPolicy,
     mission::{types::*, MissionErrorCode, MissionRpcError},
 };
 use term_storage::mission::types::{OutboxOperation, OutboxState, OutboxUpdate, StoredOutbox};
@@ -94,7 +93,7 @@ pub(super) struct Launch {
     input_ref: ArtifactRef,
     input_path: String,
     program: String,
-    timeout_ms: u64,
+    pub(super) timeout_ms: u64,
     resource_policy: LaunchPolicy,
 }
 impl Launch {
@@ -397,6 +396,7 @@ impl MissionService {
         {
             return Ok(None);
         }
+        super::engine::require_remaining(&snapshot, &run)?;
         let plan: Plan = serde_json::from_slice(
             &self
                 .artifacts
@@ -517,15 +517,8 @@ impl MissionService {
             input_ref,
             input_path: input_path.to_string_lossy().into_owned(),
             program: program.to_string_lossy().into_owned(),
-            timeout_ms: snapshot.mission.policy.run_time_limit_ms.get(),
-            resource_policy: LaunchPolicy {
-                reservation_bytes: U64String::new(512 << 20).unwrap(),
-                cpu_slots: 1,
-                enforcement: Enforcement::Observe,
-                memory_max_bytes: None,
-                cpu_max_cores: None,
-                pids_max: None,
-            },
+            timeout_ms: super::engine::remaining_ms(&snapshot, &run.task_id),
+            resource_policy: super::engine::deterministic_policy(),
         };
         run.context_ref = workflow::store_artifact(
             &self.artifacts,

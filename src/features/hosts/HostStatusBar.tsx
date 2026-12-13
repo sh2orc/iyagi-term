@@ -1,30 +1,13 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 import { useI18n } from "../../i18n";
-import type { HostClientManager, HostTransportStatus } from "../bridge/hostClients";
+import type { HostClientManager } from "../bridge/hostClients";
+import { useHostStatuses } from "./useHostStatuses";
 import "./hosts.css";
 
 export function HostStatusBar({ manager }: { manager: HostClientManager }): JSX.Element | null {
   const { t } = useI18n();
   const hosts = useSyncExternalStore((listener) => manager.subscribe(listener), () => manager.hosts(), () => manager.hosts());
-  const [statuses, setStatuses] = useState<HostTransportStatus[]>([]);
-  useEffect(() => {
-    let active = true;
-    let requested = 0;
-    let applied = 0;
-    const refresh = () => {
-      const request = ++requested;
-      void manager.statuses().then((next) => {
-        if (!active || request <= applied) return;
-        applied = request;
-        setStatuses(next);
-      }).catch(() => {
-        // Keep the last known status until the next successful poll.
-      });
-    };
-    refresh();
-    const timer = setInterval(refresh, 2000);
-    return () => { active = false; clearInterval(timer); };
-  }, [manager]);
+  const statuses = useHostStatuses(manager);
   const remote = statuses.filter((status) => status.hostId !== "local");
   if (remote.length === 0) return null;
   return (

@@ -98,6 +98,37 @@ test("arrow keys move through a scrolled notification panel with a visible, uncl
   await expect(bell).toBeFocused();
 });
 
+test("알림 패널과 벨 사이에서 Tab을 순환하고 도움말을 닫으면 원래 동작으로 돌아온다", async ({ page }) => {
+  await page.evaluate(async () => {
+    const path = "/src/features/notifications/notificationStore.ts";
+    const { useNotificationStore } = await import(path);
+    useNotificationStore.getState().push({
+      id: "cycle", kind: "workload-finished", title: "completed", detail: null,
+      at: new Date().toISOString(), sessionId: null, acknowledged: false,
+    });
+  });
+  const bell = page.locator(".notif-bell");
+  await bell.press("Enter");
+  const panel = page.locator(".notif-panel");
+  await expect(panel).toHaveAccessibleName(/알림 센터|Notification center/i);
+  await expect(bell).toHaveAttribute("aria-controls", (await panel.getAttribute("id"))!);
+  const item = panel.locator(".notif-item > button");
+  await page.keyboard.press("Shift+Tab");
+  await expect(item).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(bell).toBeFocused();
+  await page.keyboard.press("Tab");
+  const clear = panel.locator(".notif-clear");
+  await expect(clear).toBeFocused();
+  await page.keyboard.press("Shift+Slash");
+  await expect(page.locator('[data-kind="shortcut-help"]')).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(clear).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await expect(bell).toBeFocused();
+});
+
 test("Escape closes a mouse-opened panel after a click inside it left focus nowhere", async ({ page }) => {
   // WebKit never focuses a clicked button, and a click on plain text clears focus in every engine — focus fell to <body>,
   // outside the panel's own key handler, and Escape no longer closed it. With focus on the terminal, Escape stays the shell's.

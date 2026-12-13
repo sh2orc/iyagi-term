@@ -7,7 +7,7 @@
  * behind the same DaemonClient interface — no component changes required.
  */
 
-import { useEffect, useLayoutEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useState } from "react";
 import { homeDir } from "@tauri-apps/api/path";
 import { createDaemonClient } from "../features/bridge/realClient";
 import { HostClientManager } from "../features/bridge/hostClients";
@@ -21,10 +21,10 @@ import { installMockHostHarness } from "../features/hosts/devHarness";
 import { useI18n } from "../i18n";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { Workbench } from "./Workbench";
-import { MobileApp } from "../features/mobile/MobileApp";
 import { currentPlatform } from "../features/terminal/shortcuts";
 import { isMobileLayout } from "../features/mobile/mobileInput";
 
+const MobileApp = lazy(() => import("../features/mobile/MobileApp").then(m => ({ default: m.MobileApp })));
 const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
 
 /**
@@ -65,9 +65,9 @@ export function App(): JSX.Element {
   const [error, setError] = useState<string | null>(null);
   const [width, setWidth] = useState(() => typeof window === "undefined" ? 1024 : window.innerWidth);
   const platform = currentPlatform();
-  // 회전 중에도 열어 둔 자동 입력 화면과 대상 세션을 유지한다. Android는 항상 모바일 전용이다.
-  const automationOpen = useWorkbenchStore(state => state.page === "automation");
-  const mobile = isMobileLayout(width, platform) && (platform === "android" || !automationOpen);
+  // 회전 중에도 열어 둔 팔레트·자동 입력 화면과 대상 세션을 유지한다. Android는 항상 모바일 전용이다.
+  const keepWorkbench = useWorkbenchStore(state => state.page === "automation" || state.modal?.kind === "palette");
+  const mobile = isMobileLayout(width, platform) && (platform === "android" || !keepWorkbench);
   useEffect(() => {
     const onResize = () => setWidth(window.innerWidth);
     window.addEventListener("resize", onResize);
@@ -86,7 +86,11 @@ export function App(): JSX.Element {
     );
     return () => { active = false; };
   }, [home, error, mobile]);
-  if (mobile) return <MobileApp manager={hosts} />;
+  if (mobile) return (
+    <Suspense fallback={<main className="app-startup" role="status">{t("agentSessions.loading")}</main>}>
+      <MobileApp manager={hosts} />
+    </Suspense>
+  );
   // Resolve the native home before Workbench can launch its first session.
   if (isTauri() && home === undefined) {
     return (

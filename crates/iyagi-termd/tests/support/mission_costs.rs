@@ -165,6 +165,8 @@ fn an_expensive_binding_does_not_block_an_affordable_independent_task() {
     policy(&rig, &id, Some(1000), UnknownCostPolicy::Block);
     let mut s = snapshot(&rig, &id);
     s.mission.policy.allowed_binding_ids.push(cheap.id.clone());
+    // A rejected cost estimate must leave even the last scheduling slot free.
+    s.mission.policy.max_parallel_runs = 1;
     let mut task = s.tasks.iter().find(|t| t.ordinal == 1).unwrap().clone();
     task.binding_id = Some(cheap.id.clone());
     workflow::commit_upserts(

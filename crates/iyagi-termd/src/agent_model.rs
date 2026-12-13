@@ -84,7 +84,7 @@ pub(crate) fn strip_ansi(text: &str) -> String {
 }
 
 /// 표시 라벨: 앞뒤 공백·백틱 제거, 제어문자·과도한 길이는 거절.
-fn clean_label(raw: &str) -> Option<String> {
+pub(crate) fn clean_label(raw: &str) -> Option<String> {
     let stripped = strip_ansi(raw);
     let trimmed = stripped.trim().trim_matches('`').trim();
     if trimmed.is_empty()
@@ -97,7 +97,7 @@ fn clean_label(raw: &str) -> Option<String> {
 }
 
 /// effort 단어: 영숫자·`-`·`_`만, 소문자로. 문장이 붙어 있으면 첫 단어만 쓴다.
-fn effort_word(raw: &str) -> Option<String> {
+pub(crate) fn effort_word(raw: &str) -> Option<String> {
     let word: String = raw
         .trim()
         .trim_matches(|c| c == '"' || c == '\'' || c == '`')
@@ -993,6 +993,15 @@ pub fn launch_model(agent: &str, argv: &[String]) -> LaunchModel {
                     step
                 } else if let Some((value, step)) = flag_value(argv, i, &["--variant"]) {
                     out.observation.effort = effort_word(value);
+                    step
+                } else {
+                    1
+                }
+            }
+            "mcode" => {
+                // `-m/--model <provider/model>` — 이 세션에만 쓰는 모델.
+                if let Some((value, step)) = flag_value(argv, i, &["--model", "-m"]) {
+                    out.observation.model = clean_label(value);
                     step
                 } else {
                     1

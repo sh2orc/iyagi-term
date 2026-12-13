@@ -36,7 +36,7 @@ async function settleWithConcurrency<T, R>(
   limit: number,
   run: (item: T) => Promise<R>,
 ): Promise<PromiseSettledResult<R>[]> {
-  const results = new Array<PromiseSettledResult<R>>(items.length);
+  const results: PromiseSettledResult<R>[] = [];
   let next = 0;
   const worker = async (): Promise<void> => {
     while (next < items.length) {

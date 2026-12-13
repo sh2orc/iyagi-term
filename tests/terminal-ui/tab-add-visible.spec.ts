@@ -22,6 +22,9 @@ test("탭이 막대를 넘쳐도 새 탭 +는 늘 보이고 활성 탭을 가리
   const add = page.getByTestId("new-tab-button");
   const tabs = page.getByRole("tab");
   const bar = page.locator("nav.tab-bar");
+  // 준비 함수는 +가 보일 때 반환한다. 작업 공간 복원과 첫 탭 생성까지 확인한다.
+  await expect(bar).toHaveAttribute("aria-busy", "false");
+  await expect(tabs).toHaveCount(1);
   // WebKit은 막대 끝에서 소수점 픽셀(0.07px 남짓)을 잘라 비율이 0.997쯤 나온다 — 눈에 띄지 않는 반올림이다.
   const whole = { ratio: 0.99 };
 
@@ -49,7 +52,9 @@ test("탭이 막대를 넘쳐도 새 탭 +는 늘 보이고 활성 탭을 가리
 test("막대가 좁아져도 활성 탭은 가려지지 않는다", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 600 });
   await prepare(page);
+  await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await page.evaluate(() => window.__mockHosts!.add("host-a", "Mac mini"));
+  await expect(page.locator(".top-actions .host-select option[value='host-a']")).toHaveCount(1);
   const tabs = page.getByRole("tab");
   const barWidth = () => page.locator("nav.tab-bar").evaluate((el) => el.clientWidth);
   for (let count = 2; count <= 6; count += 1) {

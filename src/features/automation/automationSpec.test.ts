@@ -18,10 +18,14 @@ import {
   credentialStoreFailureOf,
   credentialStoreFailureInMessage,
   endTimeText,
+  globalAutomationSummary,
+  matchingAiRule,
+  matchingRule,
   outgoingFullText,
   outgoingPreview,
   paneAutomationSummary,
   ruleTitle,
+  scheduledQuotaRetryAt,
   splitDuration,
   textPreview,
   triggerSummary,
@@ -55,7 +59,57 @@ function rule(overrides: Partial<AutomationRule> = {}): AutomationRule {
   };
 }
 
+describe("복구한 AI 규칙과 생성 요청 비교", () => {
+  const ai = spec({
+    target: { kind: "sessions", session_ids: ["a", "b"] }, agents: ["codex", "claude"],
+    text: "", writer: { goal: "검토" }, protected: false, max_fires: 20,
+  });
+
+  it.each(["active", "paused"] as const)("대상·필터 순서와 생략한 기본값이 달라도 %s 규칙을 찾는다", status => {
+    const saved = rule({ status, spec: {
+      ...ai, target: { kind: "sessions", session_ids: ["b", "a"] }, agents: ["claude", "codex"],
+      trigger: { quiet_ms: 300_000, kind: "idle" }, writer: { continuous: false, goal: "검토" },
+      protected: undefined, stall_limit: null, end_at_ms: null, pause_on_user_input: false, resume_after_input_ms: 123,
+    } });
+    expect(matchingAiRule([saved], ai)).toBe(saved);
+    expect(saved.spec.agents).toEqual(["claude", "codex"]);
+  });
+
+  it("끝난 규칙과 일반 문구는 건너뛰고 대상·조건·보호·목표가 다르면 새 규칙으로 본다", () => {
+    expect(matchingAiRule([rule({ status: "ended", spec: ai })], ai)).toBeUndefined();
+    expect(matchingAiRule([rule()], spec())).toBeUndefined();
+    const changes: Partial<AutomationSpec>[] = [
+      { target: { kind: "all" } }, { target: { kind: "sessions", session_ids: ["b"] } },
+      { agents: null }, { agents: [] }, { trigger: { kind: "every", interval_ms: 300_000 } },
+      { name: "별도" }, { protected: true }, { submit: false }, { writer: { goal: "다른 목표" } },
+      { writer: { goal: "검토", continuous: true } }, { max_fires: 1 }, { stop_phrase: "STOP" },
+      { stall_limit: 2 }, { end_at_ms: 1_900_000_000_000 },
+    ];
+    for (const change of changes) {
+      expect(matchingAiRule([rule({ spec: ai })], { ...ai, ...change }), JSON.stringify(change)).toBeUndefined();
+    }
+    expect(matchingAiRule([rule({ spec: { ...ai, agents: null } })], { ...ai, agents: [] })).toBeUndefined();
+  });
+  it("텍스트 규칙도 생략된 기본값과 대상 순서를 정규화해 중복을 찾고 끝난 규칙은 제외한다", () => {
+    const requested = spec({ name: "same", target: { kind: "sessions", session_ids: ["a", "b"] } });
+    const saved = rule({ spec: {
+      ...requested, target: { kind: "sessions", session_ids: ["b", "a"] },
+      protected: false, steps: null, writer: null, stall_limit: null, end_at_ms: null,
+    } });
+    expect(matchingRule([saved], requested)).toBe(saved);
+    expect(matchingRule([rule({ status: "ended", spec: requested })], requested)).toBeUndefined();
+    expect(matchingRule([saved], { ...requested, text: "different" })).toBeUndefined();
+  });
+});
+
 describe("automationSpecError", () => {
+  it("규칙 이름에서 C0와 C1 제어 문자만 경계까지 거절한다", () => {
+    for (const code of [0, 31, 127, 128, 159]) {
+      expect(automationSpecError(spec({ name: "a" + String.fromCharCode(code) + "b" }))).toBe("automation.error.name");
+    }
+    expect(automationSpecError(spec({ name: "a ~\u00a0한글🌱" }))).toBeNull();
+  });
+
   it("정상 정의는 통과한다", () => {
     expect(automationSpecError(spec())).toBeNull();
     expect(automationSpecError(spec({ target: { kind: "all" }, agents: [] }))).toBeNull();
@@ -261,6 +315,7 @@ describe("표시 문구", () => {
       "ai-error",
       "ai-hold",
       "ai-done",
+      "ai-no-step",
       "ai-not-configured",
       "ai-rate-limited",
       "ai-auth",
@@ -425,3 +480,54 @@ describe("자동 입력 초안의 위험 행동 검토", () => {
   });
 });
 
+
+
+describe("전역 자동 입력 상태", () => {
+  it("실행·승인·보류·멈춤·미확인의 우선순위와 수를 구분한다", () => {
+    expect(globalAutomationSummary([])).toMatchObject({ kind: "none", n: 0 });
+    expect(globalAutomationSummary([rule()])).toMatchObject({ kind: "running", n: 1, running: 1 });
+
+    const pending = rule({
+      targets: [{ session_id: "s-1", phase: "paused", fires: 0, reason_code: "ai-approval", review_status: "pending" }],
+    });
+    expect(globalAutomationSummary([pending])).toMatchObject({ kind: "review", n: 1, review: 1, attention: 1 });
+    expect(globalAutomationSummary([{ ...pending, status: "paused" }])).toMatchObject({ kind: "paused", n: 1 });
+
+    const held = rule({
+      targets: [{ session_id: "s-1", phase: "held", fires: 0, reason_code: "secret-prompt" }],
+    });
+    expect(globalAutomationSummary([held])).toMatchObject({ kind: "held", n: 1, attention: 1 });
+    expect(globalAutomationSummary([pending, held], 2)).toMatchObject({ kind: "unconfirmed", n: 2, unconfirmed: 2 });
+  });
+
+  it("종료된 규칙과 완료된 대상은 전역 배지에서 제외한다", () => {
+    const ended = rule({ status: "ended" });
+    const completedReview = rule({
+      targets: [{
+        session_id: "s-1", phase: "done", fires: 1, reason_code: "ai-approval", review_status: "pending",
+      }],
+    });
+    expect(globalAutomationSummary([ended, completedReview])).toEqual({
+      kind: "none", n: 0, running: 0, paused: 0, review: 0, attention: 0, unconfirmed: 0,
+    });
+  });
+});
+
+describe("한도 복구 시각", () => {
+  it("실제 예약만 반환하고 다른 멈춤이나 시각 없는 한도는 제외한다", () => {
+    expect(scheduledQuotaRetryAt({
+      session_id: "s-1", phase: "paused", fires: 0, reason_code: "ai-quota", next_fire_at_ms: 1234,
+    })).toBe(1234);
+    expect(scheduledQuotaRetryAt({
+      session_id: "s-1", phase: "held", fires: 0, reason_code: "cli-quota", next_fire_at_ms: 5678,
+    })).toBe(5678);
+    for (const target of [
+      { phase: "paused", reason_code: "ai-quota" },
+      { phase: "paused", reason_code: "ai-approval", next_fire_at_ms: 1234 },
+      { phase: "paused", reason_code: "ai-quota", next_fire_at_ms: 1234, review_status: "pending" },
+      { phase: "watching", reason_code: "ai-error", next_fire_at_ms: 1234 },
+    ] as const) {
+      expect(scheduledQuotaRetryAt({ session_id: "s-1", fires: 0, ...target })).toBeNull();
+    }
+  });
+});

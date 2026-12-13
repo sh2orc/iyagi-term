@@ -116,7 +116,7 @@ as release assets.
 2. Run `claude`, `codex` or `opencode` in any pane as you always do. IYAGI detects them by
    process and shows the agent, model and working/waiting state in the pane header.
 3. Split with `Cmd+D` / `Cmd+Shift+D` and move between split panes with `Cmd`+arrow keys. Open
-   the command palette with `Cmd+Shift+P`, settings with `Cmd+,` and the managed-run queue with
+   the command palette with `Cmd+K`, settings with `Cmd+,` and the managed-run queue with
    `Cmd+B`.
 4. Close the window — terminals keep running in the daemon. Reopen the app and they reattach
    with their history.
@@ -169,12 +169,17 @@ level, where the work actually runs:
   stays put at an edge. iTerm2's and VS Code's `Cmd+Option+arrows` are not used, because `Option`
   stays the terminal's Meta. The combos can be changed under Settings → Shortcuts
 - Maximize a pane (`Cmd+Shift+Enter` / `Ctrl+Shift+Enter`), open a tab (`Cmd+T` / `Ctrl+Shift+T`) or
-  go to one by number (macOS `Cmd+1`–`9`), and clear the screen (`Cmd+K` / `Ctrl+Shift+K`)
+  go to one by number (macOS `Cmd+1`–`9`), and clear the screen (`Cmd+Shift+K` / `Ctrl+Shift+K`)
 - **Terminals on other computers.** Pair another computer's daemon under **Settings › Hosts** and its
   terminals open, show and take input here, in the same tabs and splits as local ones. A new
   terminal opens on the host you choose, or on one with enough free CPU, memory, GPU and journal
   disk. Remote access is off by default; the daemon accepts only paired devices, on a Tailscale or
-  loopback address. Not yet tried between real computers
+  loopback address. On the host, enable remote access under **Invite to this computer** and
+  choose **Create invitation**. On the other device, paste the code or open the QR image within
+  five minutes, check the address and host ID, then connect. On a headless host, use
+  `iyagi-termd remote pair --qr` or `iyagi-termd remote pair --invite` to issue an invitation.
+  **Registered hosts › Check connection** shows the daemon response time and the state of
+  both control and data channels, with an option to reconnect. Not yet tried between real computers
   ([design](docs/implementation/10-remote-multi-host.md), Korean)
 - Shell picker with detected shells and a default shell
 - Per-pane zoom (`Cmd/Ctrl` `=` `-` `0`), input broadcast to every pane in the tab
@@ -184,8 +189,19 @@ level, where the work actually runs:
 - On macOS, **Settings → General → Start the daemon at macOS login** registers a per-user LaunchAgent for the next login. It starts the daemon without opening a window, so reserved handoffs can resume before you open the app. Disabling it keeps current terminals running. If macOS blocks the login item, allow background activity in System Settings → General → Login Items.
 - After the daemon and source CLI exit or the machine reboots, the next daemon startup recovers the reservation. A recorded limit authorizes delivery from the verified source journal. To continue automatically even if the source exits before a limit is observed, enable that option when scheduling. Otherwise, choose whether to continue or cancel in the queue. Delivery ends at the last verified source record. If the target CLI may already have started, its terminal remains available for inspection in the queue.
 - Kimi receives the task with `--prompt`. Its handoff dialog provides the `config.toml` hook entries for detecting limits and recording conversation IDs. A recorded conversation reopens interactively with `kimi --session <id>`.
-- Command palette (`Cmd/Ctrl+Shift+P`), rebindable shortcuts, and a macOS menu bar that exposes
-  every feature with live check marks and your shortcut overrides
+- **Command palette** opens with `Cmd+K` on macOS or `Ctrl+K` on Windows and Linux.
+  `Cmd/Ctrl+Shift+P` also works. Rebind the palette or pass the shortcut through to keep shell
+  line editing on Ctrl+K. The macOS menu reflects your shortcut overrides.
+- Search app commands, open terminal tabs, templates and recent runs together. Use **New command**
+  to save and pin a one-line shell workflow such as `cd {{folder}} && git status`. Supply up to
+  12 variables without whitespace or shell operators. Preview the target and expanded command
+  before approving delivery with Enter to an idle shell. High-risk commands require an extra
+  confirmation. A sent receipt records delivery only. Check the terminal for the exit result.
+- Each host keeps up to 500 templates and the latest 10,000 palette runs in `data/palette.db`.
+  The library excludes variable values and blocks detected secrets. Omit credentials since shell
+  history and terminal output may retain inputs. Check the terminal before repeating an uncertain
+  delivery. The `terminal.palette` RPC issues a 90-second session-bound ticket on `preview`.
+  `execute` consumes it once. Unused tickets expire on daemon restart.
 - Right-click menu for links, clipboard, find, font size, split, broadcast, moving panes,
   copying the path or the agent resume command, restart and close. It also opens over TUIs that
   capture the mouse; `Shift`+right-click sends the click to the app instead
@@ -195,15 +211,189 @@ level, where the work actually runs:
   preview — tabs are named after the project, with `-2`, `-3`… for duplicates
 - **Auto input.** When an AI CLI finishes a response, on an interval, after output has been
   quiet for a while, or when a phrase appears, the rule types directly into the chosen terminals
-  (or all of them) and presses Enter when `submit` is enabled. There is no notification-draft or
-  separate approval step. “When a response finishes” uses Claude Code session state, Codex session
+  (or all of them) and presses Enter when `submit` is enabled. **Protected mode is opt-in** in the
+  rule editor: password prompts and unsent input hold the rule, and AI-written text waits for
+  approval. You can approve the exact text, reject that turn, see when a hold clears, or turn
+  protection off again. Legacy delegated rules send directly except for high-risk and sensitive inputs. “When a response finishes” uses Claude Code session state, Codex session
   records, or the OpenCode plugin signal. With “Only while an AI CLI runs”, it also checks that the
   selected CLI still takes input; an exiting, suspended, or background CLI is not sent text. One-off
   scheduled shell commands still run only when the shell alone takes input.
   Send one text repeatedly or several steps (plan → implement → test …) in order; an unsent step is
   retried instead of skipped. “Send now” types and submits once without waiting for the trigger.
-  With “AI writes it”, the goal and recent terminal output (up to about 12,000 characters) go to an
-  OpenAI-compatible API and the returned instruction is typed and submitted directly. Values that
+  Choose **Review before sending** as the trigger to require approval before every AI request.
+  In **Select context and preview**, choose one target. Start with the goal alone, then optionally
+  include its recent output (up to 3,000 characters), project documents and individual files.
+  Paths are relative to the session launch directory recorded by the daemon. Only allowed UTF-8
+  files in that directory or its `src`, `docs`, `tests` and `lib` trees are eligible. Links, hidden
+  files and secret configuration are excluded. Select up to four files including docs, 8 KiB each,
+  with a 16 KiB total source budget including output.
+  Input tokens are estimated from serialized bytes. The estimate uses adjustable sample prices
+  and assumes 512 output tokens. Check the masked prompt for any remaining private data.
+  **Approve and send once to AI** authorizes only the shown provider, model and masked messages.
+  Changed sources require a new preview. There are no automatic retries or fallbacks. Cancellation
+  discards late replies but cannot recall data or charges. Review and approve terminal input separately.
+  The control RPC `automation.context` returns a two-minute, single-use ticket from `preview` for
+  `approve`, `status` and `cancel`. Check status after a lost reply. Tickets expire on daemon restart.
+  File selections and prompt bodies are never persisted.
+
+  For other triggers with “AI writes it”, the OpenAI-compatible API receives the goal, up to about
+  12,000 characters of terminal output, up to 24 recent inputs for this rule and target
+  (about 3,000 characters of excerpts), a work summary and estimated results. The writer
+  separates output since the last input from older observations. Three consecutive instances
+  of the same failure prompt a change of approach. New results during drafting invalidate the draft.
+
+  Expand **AI work progress** to see the goal, completed work, remaining requirements, blockers,
+  the reason for the selected step and the last five inputs. Only inputs submitted with Enter
+  receive an estimated result on the next request. You can still edit or discard typed-only input.
+  Models that reply in plain text may leave some fields blank.
+  The working summary and comparison history stay in daemon memory until you clear all recent
+  history or restart the daemon.
+
+  The writer requests one revision for repeated or vague instructions such as “keep going”.
+  If there is still no concrete step, or continuous mode gets two completion replies, it waits
+  without counting a send. Echoes and recognized status updates alone skip the next API call.
+  After a wait, earlier logs remain available as background and only fresh output counts as
+  new evidence. Fresh output and a matching trigger allow another attempt. **Draft now** requests one manually.
+
+  In protected mode, **Draft now** requests review by default.
+  Select **Awaiting approval** to jump to the next suggestion. If the terminal or AI connection
+  changes, regenerate the instruction or reject it. Neither action counts as a send.
+  Open **Review and edit lines** to accept, edit or reject lines and optionally turn off Enter.
+  Instructions over 32 lines stay together. Each edit must fit on one line and the combined input
+  must fit in 4,000 UTF-8 bytes. **Validate selection** shows the expected input and any issues.
+  **Apply selection** updates only the draft. **Undo selection** restores the original text and
+  Enter setting before final approval. It cannot reverse commands sent to the terminal. Restarting
+  the daemon clears pending input and preserves the audit history.
+  Confidence uses final human decisions on the same line position and text for the same rule,
+  version, terminal and Enter setting. It adds one observation each to acceptances and misses
+  (edits or rejections) before computing the acceptance rate. It cannot authorize automatic delivery.
+  Call `automation.fields` with `rule_id`, `session_id`, the latest `review_id`, `submit`, `action`
+  and ordered `choices`. For `preview` and `apply`, send one of `{"kind":"accept"}`,
+  `{"kind":"edit","text":"replacement"}` or `{"kind":"reject"}` per line. A non-null `issue`
+  prevents application. For `undo`, use `choices: []` and `submit: false`. After applying, undoing
+  or losing a reply, refresh the draft and review ID with `automation.list`.
+  Protected mode asks for extra confirmation on some commands that delete, overwrite, or deploy.
+  Check the full instruction and target even when no warning appears. Each approval works once.
+  In **AI configuration versions**, choose a new or existing AI rule. Import targets and advanced
+  conditions from the rule form. Save, validate, compare, approve and publish. Validation checks
+  settings and targets locally without contacting a provider. New rules start paused. Publication
+  preserves an existing rule’s status and resets per-terminal progress. Finish pending reviews,
+  deliveries and partial inputs first. Versioned instructions require approval by default. Choose additional
+  confirmation for risky commands, also Enter and multiline inputs, or every instruction.
+  A version pins the endpoint and model. An AI connection is required. Only the same configured
+  address receives the saved key. Other addresses receive the goal and recent terminal output
+  without credentials. Detected secrets are refused before saving. Keep sensitive text out of prompts.
+  The daemon keeps one new-rule draft plus one draft and up to 20 versions per rule. For an existing
+  protected rule, v0 captures its original settings. Rollback prepares a draft for the same checks and
+  publishes a new version. Deleting a rule removes its version book. Reload after an uncertain reply.
+  Call the control RPC `automation.versions` with `action: "read"`. Supply `rule_id` for an existing rule
+  and the latest response's `revision` for every mutation. Send `save` with `spec` or `rollback` with
+  `version`, then `validate`, `compare`, `approve` and `publish` in order. Use `discard` to remove just the draft.
+  Approval records local confirmation without authenticating a separate reviewer.
+
+  **AI input execution policy** is part of the versioned `spec.writer.policy.safety`. Omit it to keep
+  the existing approval flow. Set `low`, `medium` and `high` to `approve`, `preview` or `block`. Only
+  `low` accepts `auto`. Low risk requires an exact match for `pwd`, `git status`, `git status --short`,
+  `git diff --stat` or `git diff --name-only`. High risk includes deletions, deployments and multiline
+  input. Other instructions are medium risk. Classification uses text patterns. Check the target
+  because terminal settings and the active program can change the meaning of an instruction.
+
+  Set `min_confidence` to an integer from 70 to 95 (UI default 80). For the same rule, version,
+  terminal, exact text and Enter setting, S counts manually approved successful deliveries and F
+  counts rejected or failed proposals in retained history. Count each proposal ID once per category.
+  The score is `floor(100 × (S + 1) / (S + F + 2))`. Automatic successes never increase it.
+  Fewer than two manual successes, low confidence, high risk, duplicates and stricter confirmation
+  thresholds require explicit acknowledgement before delivery. Clearing history or changing versions
+  requires fresh evidence. **Draft and apply policy** may immediately deliver qualifying inputs.
+
+  Reject a preview to dismiss it. Approval requests cannot send it. Detected sensitive input is blocked
+  without exposing its text or issuing a review ID. Resolve the cause, then pause and resume the rule.
+  Inspect `targets[].safety` and `audit.safety` for the decision, score and reason. Audit storage failure
+  prevents delivery. Check the terminal before retrying uncertain delivery. Pending approvals are
+  never replayed on restart.
+
+  **Staged rollout** supports prompt, provider, model and risk threshold changes on published rules.
+  Use full publication for schedule or targeting changes. After approval, select **Start with selected
+  terminals** and choose 1–3 terminals, leaving at least one on the baseline. This preserves send
+  counts and rule status. Resume a paused rule to start collecting results. Promotion defaults to manual
+  and requires at least one successful delivery and the minimum observation time (1–86,400 seconds).
+  Reaching either the error or rejection limit (1–20 each) or restarting the daemon stops the pilot.
+  Stopping invalidates pending pilot approvals. Immediate rollback restores the previously approved
+  version. It cannot undo delivered input. After promotion, resolve in-flight or partial deliveries first.
+  The table counts successful deliveries, drafting and delivery errors, and approvals divided by all
+  decisions in retained activity. Clearing activity leaves the live safety counters intact.
+  Use `canary` with a `plan` containing `sessions`, `observe_seconds`, `max_errors` and `max_rejections`.
+  Use `stop`, `promote` or `revert` to control the rollout. An identical retry of the last transition
+  does not repeat it. After an uncertain response use `read` to check the rollout and active version.
+
+  **Automatic assessment** runs in the daemon even with the panel closed. Opt in by adding
+  `plan.auto` to the `automation.versions` canary request. The UI defaults are listed below.
+  Percentages and percentage-point limits accept integers from 0 to 100.
+  - `min_samples` requires 10 approvals plus rejections per cohort since rollout start (range 1–1,000).
+  - `min_approval_pct`, `max_error_pct` and `max_rejection_pct` default to 90%, 5% and 10%.
+    Approval and rejection rates use total review decisions. Error rate uses errors plus successful deliveries.
+  - `max_approval_drop_pp`, `max_error_increase_pp` and `max_rejection_increase_pp` allow deterioration
+    of 5, 3 and 5 percentage points respectively against the concurrent baseline.
+
+  Once time and sample requirements are met and work has settled, the daemon compares unrounded
+  rates. Exceeding a limit stops the pilot and restores the baseline. The absolute error and rejection
+  count caps trigger rollback even during observation. Promotion requires outcomes in both cohorts
+  and a successful pilot delivery. Insufficient samples hold the rollout. Manual promotion is disabled
+  in this mode. Each input follows the policy of its assigned version. The candidate's `history[].decision` keeps
+  the reason, timing, thresholds and aggregate counts for the lifetime of the version, even after
+  activity is cleared.
+
+  **Pause all automation** preserves each rule's status and pending reviews. It cannot retract
+  delivered input. Resuming lets previously active rules check their triggers again. Call
+  `automation.providers` with `{"action":"read"}`, then send `pause` or `resume` with the returned
+  `revision`. Read again after a lost reply. The switch survives daemon restarts.
+
+  Review, approve and publish a per-request timeout (1–120 seconds, default 120) and optional fallback
+  in the AI settings version editor. An approved fallback receives the masked goal and terminal context.
+  Only an exact match with the primary URL can reuse its key. Other destinations receive no key.
+  Temporary failures retry after 2 and 4 seconds. Three consecutive failures or a server delay above
+  20 seconds open the circuit for at least 60 seconds before a single recovery probe. Timeouts
+  can switch immediately. Authentication errors and refusals never trigger fallback. The retry
+  loop only covers generation, leaving approvals and terminal delivery single-use.
+
+  **Provider status and requests** keeps totals for up to 64 URL/model pairs and the latest 100
+  requests and control changes. Latency averages completed HTTP attempts. Only reported `usage`
+  counts toward token and cost totals (`cost_usd` or USD `cost`). These amounts may differ from billing.
+  Each attempt has an `X-Request-ID` and shares the proposal's `X-Correlation-ID` for audit lookup.
+  Connection tests and AI summaries are excluded.
+
+  **Automation diagnostics** shows totals since startup and recovery steps for recent issues.
+  **Find related activity** uses a correlation ID to find retained proposals or job outcomes.
+  After a delivery timeout, inspect the terminal for pending or executed input before approving again.
+  The control RPC `automation.health` reports readiness after a successful loop check within five
+  seconds, with no pending audit writes, restore failure or shutdown. `automation.diagnostics`
+  also returns p95 latency for the last 128 jobs and RPC calls separately. Drafting and approved
+  delivery count as separate jobs. The in-memory incident list retains up to 20 issues for 24 hours.
+  Daemon logs rotate daily with a limit of 14 files. Automation diagnostics omit terminal text,
+  credentials, and single-use review IDs.
+  Choose an optional reason and reject to flag a false positive. **AI proposal quality** ranks
+  rules using retained proposals, final decisions, confirmed delivery attempts, reported false
+  positives and repeats. The score never grants approval. Feedback stays local and expires with history.
+  For the same rule, terminal and Enter setting, a repeat is held for 10 minutes after
+  rejection, 1 hour for wrong context or 24 hours for other reports. Some wording variations
+  such as “check” and “please verify” count as repeats. Masked and clipped inputs are excluded.
+  Once a repeat is detected, automatic requests wait for new output or the end of the hold.
+  Fresh output lets the writer propose a different action during the hold.
+  **Draft now** lets you review a repeat. Approving it clears the hold.
+  **Recent activity** keeps up to 1,000 automation events on this computer. Search inputs, rules,
+  reasons and IDs across all pages. Each page shows up to 50 entries. Sort by time or
+  filter by rule, status, and terminal. Expand an entry to see the proposal, decision, and delivery
+  timeline, available for new proposals only. Fields containing detected credentials are masked.
+  CSV and JSON exports include all matching pages in the selected order. Check commands and
+  identifiers before sharing a file. The default has no age limit. Choose 1, 7, 30, 90 or 365 days
+  and confirm to remove expired entries immediately. **Clear all history** also removes entries
+  outside the current filters. Rules, terminal output and previously exported files remain.
+  The daemon blocks delivery if it cannot save the approval. **Sent** confirms delivery to the
+  terminal. Check the terminal for the command result or before retrying an unconfirmed delivery.
+  Multiline instructions require bracketed paste.
+  If the terminal display has not responded and settled within two seconds of typing, the app
+  withholds Enter. Inspect the remaining input before continuing. Clear or submit multiple lines
+  manually. Values that
   look like keys, tokens, or passwords are masked, and the API key stays in the OS keychain. API
   failures are retried or reported by cause. The rule ends when AI reports completion unless
   **Continue without a send limit** is selected.
@@ -226,14 +416,35 @@ level, where the work actually runs:
   quitting asks whether to keep the terminals running; the tray icon keeps them alive in the
   background
 
+**Project workspaces**
+
+- Search for **Project workspaces** with Ctrl/Cmd+K. Name and save the current layout or open
+  an empty project. Switching projects reloads the window.
+- Tab order, splits, focus, host, session references, last working directory and scroll distance
+  from the bottom persist. With more than 32 terminals, hidden views attach on demand.
+- Live PTYs reconnect. After a daemon restart, ordinary shells reopen retained output. Choose
+  **New shell** to start a fresh PTY without resending commands. Agent conversations follow the
+  existing resume settings.
+- Only terminal type, color and locale overrides are eligible for storage. Set `LANG` for the
+  selected pane’s next shell. Changes made inside a running shell are not collected.
+  Existing PTY journals have separate retention rules. Avoid printing secrets in the terminal.
+- The local daemon keeps up to 16 layouts of 512,000 bytes each. A failed or interrupted
+  save preserves the last checkpoint. For conflicting edits, save a recovery copy under
+  a new name or confirm restoration. Only inactive, non-default layouts can be deleted.
+  Deleting a layout leaves running PTYs and output journals intact.
+
 **AI agent awareness**
 
-- Detects Claude Code, Codex, OpenCode and Kimi CLI (`kimi` or `kimi-code`) in any pane by
-  observing processes, not by scanning output. The pane header shows agent, session, provider,
+- Detects Claude Code, Codex, OpenCode, Kimi CLI (`kimi` or `kimi-code`) and MiniMax Code (`mcode`)
+  by observing processes in each pane. The pane header shows agent, session, provider,
   model and effort, and panes, tabs and the window title carry working/waiting markers
 - Ended sessions offer **Resume** in place, and the recent agent sessions dialog jumps to,
   resumes or forgets a session. On relaunch, restored panes resume their conversation — at most
   three at a time, and not while host memory is critical
+- Kimi Code and MiniMax Code reopen in the original working directory with `--session <ID>`.
+  IYAGI identifies the conversation from Kimi Code's session lock or, on macOS and Linux, from
+  the log file MiniMax Code keeps open. If no ID was recorded, run `kimi --session` or
+  `mcode --session` in that directory to choose a saved conversation.
 - Notification center for permission requests, questions, finished responses and finished
   managed runs, with desktop notifications while the window is hidden. Claude's questions
   and permission requests and Claude/Codex finished responses need no setup; the rest works

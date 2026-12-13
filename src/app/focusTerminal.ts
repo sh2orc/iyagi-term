@@ -17,11 +17,13 @@
  * "새 터미널" 단추에 초점을 준다 — Enter로 바로 셸을 연다. 예전에는 초점이 body에 남아 Cmd+T
  * 뒤에 마우스로 단추를 눌러야 했다.
  */
-import { useEffect, useRef, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
 import type { SessionController } from "../features/terminal/sessionController";
 import { findLeaf } from "../features/terminal/splitTree";
-import { useWorkbenchStore } from "../store/workbenchStore";
+import { useWorkbenchStore, type ModalState, type WorkbenchPage } from "../store/workbenchStore";
 // 빈 탭에서 주는 초점이 보이도록 그 화면 단추의 초점 링(workbench.css에는 없다).
+
+const usePrePaintEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
 import "./emptyProject.css";
 
 export function refocusActiveTerminal(
@@ -60,6 +62,38 @@ export function refocusActiveTerminal(
 function focusIsLost(): boolean {
   const active = document.activeElement;
   return !active || active === document.body || !active.isConnected;
+}
+
+/** 지연 로딩이나 autoFocus 이전에 호출 위치를 기억한다. 팔레트에서 도움말로 이어져도 최초 호출 위치를 유지한다. */
+export function useModalFocusReturn(modal: ModalState | null) {
+  const origin = useRef<{ element: HTMLElement; page: WorkbenchPage; tab: string | null; leaf: string | null; help: boolean } | null>(null);
+  const restored = useRef<HTMLElement | null>(null);
+  usePrePaintEffect(() => useWorkbenchStore.subscribe((next, prev) => {
+    if (prev.modal || !next.modal) return;
+    const element = document.activeElement;
+    if (!(element instanceof HTMLElement) || element.closest(".modal-backdrop")) return;
+    origin.current = element === document.body || element.closest(".xterm") ? null
+      : { element, page: prev.page, tab: prev.activeTabId, leaf: prev.focusedLeafId, help: false };
+  }), []);
+  usePrePaintEffect(() => {
+    restored.current = null;
+    if (modal) {
+      if (origin.current) origin.current.help = modal.kind === "shortcut-help";
+      return;
+    }
+    const target = origin.current;
+    origin.current = null;
+    if (!target || !focusIsLost()) return;
+    const { element, page, tab, leaf } = target;
+    const state = useWorkbenchStore.getState();
+    if (state.page !== page || state.activeTabId !== tab || state.focusedLeafId !== leaf ||
+      state.missionCreate || state.renamingTabId || !element.isConnected || element.matches(":disabled") ||
+      element.closest('[hidden], [inert], [aria-hidden="true"]')) return;
+    element.focus({ preventScroll: true });
+    // 일반 탭 닫기 취소는 활성 터미널로 돌아간다. 도움말에서만 탭 막대의 호출 단추를 지킨다.
+    if (target.help && document.activeElement === element) restored.current = element;
+  }, [modal]);
+  return restored;
 }
 
 function firstFocusable(surface: HTMLElement): HTMLElement | null {

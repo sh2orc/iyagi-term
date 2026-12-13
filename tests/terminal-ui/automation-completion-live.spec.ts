@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { prepare } from "../mission-ui/helpers";
 
-test("AI 자동 입력 완료를 초점 이동 없이 알린다", async ({ page }) => {
+test("AI 자동 입력 완료를 초점 이동 없이 알린다", async ({ page, browserName }) => {
   await prepare(page);
   await expect(page.locator('.pane-body[data-phase="live"]')).toHaveCount(1);
   const finish = await page.evaluateHandle(async () => {
@@ -17,7 +17,12 @@ test("AI 자동 입력 완료를 초점 이동 없이 알린다", async ({ page 
     const update = client.automationUpdate.bind(client);
     client.automationUpdate = async params => {
       if (params.action !== "fire_now") return update(params);
-      Object.assign(target, { reason_code: "ai-writing", in_flight: true });
+      Object.assign(target, {
+        reason_code: "ai-writing", in_flight: true,
+        manual_fire: params.request_id ? {
+          request_id: params.request_id, target_count: 1, status: "pending" as const,
+        } : undefined,
+      });
       client.seedAutomationRules([structuredClone(rule)]);
       return structuredClone(rule);
     };
@@ -41,8 +46,12 @@ test("AI 자동 입력 완료를 초점 이동 없이 알린다", async ({ page 
   const live = card.locator(".automation-completion");
   await send.press("Enter");
   await expect(phase).toContainText("AI가 다음 지시를 쓰는 중");
-  await page.keyboard.press("Tab");
-  const focused = await page.locator("button:focus").elementHandle();
+  // WebKit on macOS uses Option+Tab to include buttons in keyboard navigation.
+  const nextAction = card.getByRole("button", { name: /^한도 전환 자동 예약/ });
+  await expect(nextAction).toBeEnabled();
+  await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+  await expect(nextAction).toBeFocused();
+  const focused = await card.locator("button:focus").elementHandle();
   await finish.evaluate(run => run("ok"));
   await expect(card.locator(".automation-target-fires")).toHaveText("1회");
   await expect(live).toHaveText("검토 · zsh · AI 입력 완료 · 누적 1회");

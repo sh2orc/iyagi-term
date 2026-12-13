@@ -175,7 +175,7 @@ describe("composeLaunchRequest — 실행 직전 차단", () => {
   });
 
   it("argv 개수 상한 초과(프로필 prefix 포함 전체)", () => {
-    const many = new Array(300).fill("x");
+    const many = Array.from({ length: 300 }, () => "x");
     const result = composeLaunchRequest(nativeProfile(), form({ profileId: "p-codex", extraArgv: many }), {
       uuid,
       platform: "windows",
@@ -250,7 +250,7 @@ describe("composeLaunchRequest — 실행 직전 차단", () => {
   it("모든 오류를 모아서 돌려준다", () => {
     const result = composeLaunchRequest(
       { ...interpreterProfile(), interpreter: null, cwd: "" },
-      form({ cwd: "nope", extraArgv: new Array(300).fill("x") }),
+      form({ cwd: "nope", extraArgv: Array.from({ length: 300 }, () => "x") }),
       { uuid, platform: "windows" },
     );
     expect(result.ok).toBe(false);

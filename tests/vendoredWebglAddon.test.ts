@@ -60,7 +60,9 @@ describe("vendored WebGL addon (vendor/xterm-addon-webgl)", () => {
 
   it("is what the terminal setup loads (not the npm package)", () => {
     const setup = readFileSync(new URL("../src/features/terminal/xtermSetup.ts", import.meta.url), "utf8");
-    expect(setup).toContain('from "../../vendor/xterm-addon-webgl/addon-webgl"');
-    expect(setup).not.toContain('from "@xterm/addon-webgl"');
+    const renderer = readFileSync(new URL("../src/features/terminal/webglRenderer.ts", import.meta.url), "utf8");
+    expect(setup).toContain('import("./webglRenderer")');
+    expect(renderer).toContain('from "../../vendor/xterm-addon-webgl/addon-webgl"');
+    expect(setup + renderer).not.toContain('from "@xterm/addon-webgl"');
   });
 });

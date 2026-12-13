@@ -39,6 +39,9 @@ fn hosts_path(state: &BridgeState) -> Result<PathBuf, RpcError> {
 }
 
 fn allowed_direct_addr(address: &std::net::SocketAddr) -> bool {
+    if address.port() == 0 {
+        return false;
+    }
     match address.ip() {
         std::net::IpAddr::V4(ip) if ip.is_loopback() => true,
         std::net::IpAddr::V4(ip) => {
@@ -156,16 +159,19 @@ fn prepare_entry(
     direct_addr: String,
     name: Option<String>,
 ) -> Result<(HostEntry, Vec<HostEntry>, bool), RpcError> {
-    let supplied = name.filter(|value| !value.trim().is_empty());
+    let mut entries = read_entries(path)?;
+    let existing = entries.iter().find(|item| item.host_id == host_id);
+    let supplied = name
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| existing.map(|item| item.name.clone()));
     let has_name = supplied.is_some();
     let entry = HostEntry {
-        color: default_color(&host_id),
+        color: existing.map_or_else(|| default_color(&host_id), |item| item.color.clone()),
         name: supplied.unwrap_or_else(|| host_id.clone()),
         host_id,
         direct_addr,
     };
     validate(&entry)?;
-    let mut entries = read_entries(path)?;
     entries.retain(|current| current.host_id != entry.host_id);
     if entries.len() >= 64 {
         return Err(invalid("host limit reached"));
@@ -249,7 +255,7 @@ pub async fn hosts_add(
             transport.as_ref(),
             &entry.host_id,
             &pairing_code,
-            "IYAGI app",
+            &format!("IYAGI · {}", std::env::consts::OS),
         ),
     )
     .await
@@ -396,6 +402,25 @@ mod tests {
         write_entries(&path, &entries).unwrap();
         assert_eq!(read_entries(&path).unwrap().len(), 2);
         assert!(read_entries(&path).unwrap().contains(&existing));
+    }
+
+    #[test]
+    fn invitation_updates_the_address_without_losing_local_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        let original = entry();
+        write_entries(&path, std::slice::from_ref(&original)).unwrap();
+        let (next, others, keep_name) = prepare_entry(
+            &path,
+            original.host_id,
+            "100.64.1.2:47391".into(),
+            None,
+        )
+        .unwrap();
+        assert!(keep_name && others.is_empty());
+        assert_eq!(next.name, original.name);
+        assert_eq!(next.color, original.color);
+        assert_eq!(next.direct_addr, "100.64.1.2:47391");
     }
 
     #[test]

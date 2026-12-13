@@ -9,7 +9,10 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-const settingsCss = readFileSync(fileURLToPath(new URL("./settings.css", import.meta.url)), "utf8");
+const settingsCss = [
+  "./settings.css",
+  "../features/settings/shortcutTable.css",
+].map(path => readFileSync(fileURLToPath(new URL(path, import.meta.url)), "utf8")).join("\n");
 const workbenchCss = readFileSync(fileURLToPath(new URL("./workbench.css", import.meta.url)), "utf8");
 
 const classes = [

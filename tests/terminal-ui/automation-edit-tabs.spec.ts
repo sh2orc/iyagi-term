@@ -92,3 +92,69 @@ test("두 탭의 AI 규칙 편집이 겹쳐도 먼저 저장한 목표와 다른
   expect(writes).toEqual(["검토", "최종 확인"]);
   expect(rule.spec).toMatchObject({ name: "최종 확인", writer: { goal: "변경 파일만 검토" } });
 });
+
+
+test("두 탭의 텍스트 규칙 편집이 겹치면 최신 저장을 덮지 않고 다른 탭의 초안을 유지한다", async ({ page, context }) => {
+  const rule: AutomationRule = {
+    rule_id: "shared-text", status: "active", created_at_ms: 1, updated_at_ms: 1,
+    spec: {
+      name: "반복 지시", target: { kind: "all" }, trigger: { kind: "idle", quiet_ms: 300_000 },
+      text: "원래 지시", writer: null, submit: true, pause_on_user_input: true,
+    },
+    targets: [],
+  };
+  const writes: string[] = [];
+  await context.exposeFunction("readTextRule", () => ({ rules: [rule], history: [] }));
+  await context.exposeFunction("saveTextRule", (params: AutomationUpdateParams) => {
+    if (!params.spec) throw new Error("expected edit");
+    writes.push(params.spec.text);
+    rule.spec = params.spec;
+    rule.updated_at_ms++;
+    return rule;
+  });
+  await context.addInitScript(() => {
+    const bridge = window as unknown as {
+      readTextRule: MockDaemonClient["automationList"];
+      saveTextRule: MockDaemonClient["automationUpdate"];
+    };
+    let harness: { client: MockDaemonClient };
+    Object.defineProperty(window, "__mockDaemon", {
+      configurable: true,
+      get: () => harness,
+      set(value) {
+        harness = value;
+        harness.client.automationList = () => bridge.readTextRule();
+        harness.client.automationUpdate = params => bridge.saveTextRule(params);
+      },
+    });
+  });
+  async function edit(tab: Page) {
+    await prepare(tab);
+    await tab.locator(".automation-button").click();
+    await tab.getByRole("button", { name: "편집 · 반복 지시" }).click();
+    const text = tab.locator("#automation-text");
+    await expect(text).toHaveValue("원래 지시");
+    return { text, save: tab.locator('.automation-form button[type="submit"]') };
+  }
+  const other = await context.newPage();
+  const first = await edit(page);
+  const second = await edit(other);
+  await first.text.fill("첫 탭에서 저장한 지시");
+  await second.text.fill("두 번째 탭에서 고친 지시");
+  await first.save.click();
+  await expect(first.text).toHaveValue("");
+  await second.save.click();
+  const alert = other.locator(".automation-form-actions [role=alert]");
+  await expect(alert).toContainText("설정이 바뀌어 저장하지 않았습니다");
+  await expect(second.text).toHaveValue("두 번째 탭에서 고친 지시");
+  expect(writes).toEqual(["첫 탭에서 저장한 지시"]);
+  expect(rule.spec.text).toBe("첫 탭에서 저장한 지시");
+
+  await other.locator(".automation-form-actions").getByRole("button", { name: "취소" }).click();
+  await other.getByRole("button", { name: "편집 · 반복 지시" }).click();
+  await expect(second.text).toHaveValue("첫 탭에서 저장한 지시");
+  await second.text.fill("최신 규칙에 다시 쓴 지시");
+  await second.save.click();
+  await expect(second.text).toHaveValue("");
+  expect(writes).toEqual(["첫 탭에서 저장한 지시", "최신 규칙에 다시 쓴 지시"]);
+});

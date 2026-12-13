@@ -56,6 +56,22 @@ describe("built-in profile auto discovery", () => {
     });
   });
 
+  it("fills the mcode built-in from a discovered mcode CLI", async () => {
+    const store = testStore();
+    const mcodeProbe: SystemProbe = {
+      async listClis() {
+        return [{ program: "/home/dev/.minimax-code/bin/mcode", kind: "mcode", resolvedTarget: null, installForm: "native" }];
+      },
+      async queryVersion() { return "0.8.8"; },
+    };
+    expect(await autoConfigureDetectedProfiles(mcodeProbe, store)).toBe(1);
+    expect(store.getState().profileByLabel("mcode")?.descriptor).toMatchObject({
+      kind: "mcode",
+      program: "/home/dev/.minimax-code/bin/mcode",
+      detected_version: "0.8.8",
+    });
+  });
+
   it("never overwrites a user-selected program", async () => {
     const store = testStore();
     const codex = store.getState().profileByLabel("codex")!;

@@ -36,7 +36,7 @@ function cellTerminal(width: number, height = 15.4): CellTerminal {
     },
     renderListeners,
     emitRender: () => {
-      for (const listener of [...renderListeners]) listener();
+      for (const listener of Array.from(renderListeners)) listener();
     },
     _core: { _renderService: { dimensions: { css: { cell: { width, height } } } } },
   };

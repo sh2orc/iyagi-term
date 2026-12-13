@@ -1,14 +1,55 @@
+import type { AutomationRule } from "../../generated/AutomationRule";
+import { validDecision } from "./executionSafety";
+import type { AutomationFeedback } from "../../generated/AutomationFeedback";
 import type { AutomationChangedPayload as Entry } from "../../generated/AutomationChangedPayload";
+
+export const feedbackOptions = ["wrong_context", "already_done", "duplicate", "unsafe"] as const satisfies readonly AutomationFeedback[];
 
 // Older daemons can still provide unmasked list entries. Scrub before rendering,
 // including fields used by tooltips and filter options.
-export function auditText(value: string): string {
-  return /(?:password|passwd|passphrase|token|secret|api key(?! provided: \*\*\*\s*$)|api[-_]?key|(?:private|secret|access)[-_ ]?key|authorization|credentials?|cookie|bearer|basic|비밀번호|암호|토큰|api 키)["']?[\s:=]|-----BEGIN .*PRIVATE KEY|:\/\/[^/\s]+:[^/\s]+@|(?:sk-|[sr]k_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|xapp-|AKIA|ASIA|AIza|hf_|npm_|pypi-|gsk_|dop_v1_)[\w-]{8,}|\beyJ[\w-]+\.[\w-]+\./i.test(value)
-    ? "[redacted]" : value;
-}
+import { auditText } from "../../store/metadata";
+export { auditText };
 
 export function maskEntry(entry: Entry): Entry {
+  if (entry.audit && ((entry.audit.feedback != null && !feedbackOptions.some(reason => reason === entry.audit?.feedback))
+    || (entry.audit.duplicate != null && typeof entry.audit.duplicate !== "boolean"))) {
+    entry = { ...entry, audit: { ...entry.audit, feedback: undefined, duplicate: undefined } };
+  }
+  const fields = entry.audit?.fields;
+  if (entry.audit && fields != null && (!Array.isArray(fields) || fields.length > 32 ||
+    fields.some(value => !["accepted", "edited", "rejected"].includes(value)))) {
+    entry = { ...entry, audit: { ...entry.audit, fields: undefined } };
+  }
+  const hidden = entry.reason_code === "ai-sensitive" || entry.audit?.safety?.risk === "sensitive"
+    || entry.audit?.safety?.action === "block";
+  if (entry.audit?.safety && !validDecision(entry.audit.safety)) {
+    entry = { ...entry, audit: { ...entry.audit, safety: undefined } };
+  }
+  if (hidden) entry = { ...entry, text: null, detail: null };
   const mask = (value?: string | null) => value && (entry.reason_code === "secret-prompt" ? "[redacted]" : auditText(value));
   const name = mask(entry.name), text = mask(entry.text), detail = mask(entry.detail);
   return name === entry.name && text === entry.text && detail === entry.detail ? entry : { ...entry, name, text, detail };
+}
+
+// A legacy daemon can return a raw pending value. Never offer blind approval.
+export function maskReview(rule: AutomationRule): AutomationRule {
+  if (!rule.targets?.length) return rule;
+  let changed = false;
+  const targets = rule.targets.map(target => {
+    if (target.pending_text != null && (auditText(target.pending_text) === "[redacted]" ||
+        target.safety?.risk === "sensitive" || target.safety?.action === "block" ||
+        (target.safety && !validDecision(target.safety)))) {
+      changed = true;
+      return { ...target, pending_text: null, review_id: null, review_status: null,
+        reason_code: "ai-sensitive", detail: null, safety: undefined };
+    }
+    // The provider's explanation can mention a key without including a value.
+    // Inspect the remaining diagnostic as well, including any trailing fields.
+    if (target.detail && auditText(target.detail.replace(/invalid api key provided for this organization/gi, "")) === "[redacted]") {
+      changed = true;
+      return { ...target, detail: "[redacted]" };
+    }
+    return target;
+  });
+  return changed ? { ...rule, targets } : rule;
 }

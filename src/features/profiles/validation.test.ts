@@ -136,10 +136,10 @@ describe("normalizeProgramPath — 실행될 경로 그대로 표시", () => {
 
 describe("argv 예산 (01 §4 계약 미러: 256개 / 64 KiB)", () => {
   it("255/256개는 통과, 257개는 거부", () => {
-    expect(validateArgvBudget(new Array(255).fill("a")).ok).toBe(true);
-    expect(validateArgvBudget(new Array(MAX_ARGV_COUNT).fill("a")).ok).toBe(true);
-    expect(validateArgvBudget(new Array(MAX_ARGV_COUNT + 1).fill("a")).countOverflow).toBe(true);
-    expect(validateArgvBudget(new Array(MAX_ARGV_COUNT + 1).fill("a")).ok).toBe(false);
+    expect(validateArgvBudget(Array.from({ length: 255 }, () => "a")).ok).toBe(true);
+    expect(validateArgvBudget(Array.from({ length: MAX_ARGV_COUNT }, () => "a")).ok).toBe(true);
+    expect(validateArgvBudget(Array.from({ length: MAX_ARGV_COUNT + 1 }, () => "a")).countOverflow).toBe(true);
+    expect(validateArgvBudget(Array.from({ length: MAX_ARGV_COUNT + 1 }, () => "a")).ok).toBe(false);
   });
 
   it("정확히 64 KiB는 통과, 1바이트 초과는 거부(UTF-8 바이트 기준)", () => {

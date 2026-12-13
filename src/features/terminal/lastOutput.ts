@@ -8,6 +8,7 @@
  */
 
 import { useEffect, useState } from "react";
+import { createVisibleTicker } from "../visibleTicker";
 
 /**
  * 마지막 출력이 이보다 가까우면 배지를 띄우지 않는다 — 방금 출력한 터미널은
@@ -58,64 +59,7 @@ export function staleClass(elapsedMs: number): string {
 }
 
 export const NOW_TICK_MS = 5000;
-const nowListeners = new Set<() => void>();
-let ticker: ReturnType<typeof setInterval> | null = null;
-/** 모듈 하나가 거는 표시 관찰자(첫 구독자가 걸고 마지막 구독자가 뗀다). */
-let visibilityWatched = false;
-
-function documentHidden(): boolean {
-  return typeof document !== "undefined" && document.hidden;
-}
-
-function notifyNow(): void {
-  for (const listener of nowListeners) listener();
-}
-
-/** 구독자가 있고 창이 보일 때만 돈다 — 숨은 창의 배지를 5초마다 다시 그릴 이유가 없다. */
-function startTicker(): void {
-  if (ticker !== null || nowListeners.size === 0 || documentHidden()) return;
-  ticker = setInterval(notifyNow, NOW_TICK_MS);
-}
-
-function stopTicker(): void {
-  if (ticker === null) return;
-  clearInterval(ticker);
-  ticker = null;
-}
-
-/** 숨으면 티커를 멈추고, 다시 보이면 곧바로 한 번 맞춘 뒤 다시 돌린다. */
-function onVisibilityChange(): void {
-  if (documentHidden()) {
-    stopTicker();
-    return;
-  }
-  notifyNow();
-  startTicker();
-}
-
-/**
- * 공유 티커 구독(useNow의 바탕 — 시험도 이 경로를 쓴다). 첫 구독자가 티커와
- * 표시 관찰자를 함께 켜고, 돌려준 해제 함수로 마지막 구독자가 빠지면 둘 다 끈다.
- */
-export function subscribeNow(listener: () => void): () => void {
-  // 같은 콜백을 여러 소비자가 써도 각 구독을 독립적으로 해제한다.
-  const subscription = () => listener();
-  nowListeners.add(subscription);
-  if (!visibilityWatched && typeof document !== "undefined") {
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    visibilityWatched = true;
-  }
-  startTicker();
-  return () => {
-    nowListeners.delete(subscription);
-    if (nowListeners.size > 0) return;
-    stopTicker();
-    if (visibilityWatched && typeof document !== "undefined") {
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    }
-    visibilityWatched = false;
-  };
-}
+export const subscribeNow = createVisibleTicker(NOW_TICK_MS);
 
 /**
  * 지금 시각. 경과 배지는 시간 자체에 따라 바뀌므로 주기적 재계산이

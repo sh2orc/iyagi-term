@@ -42,8 +42,16 @@ const ACK_COALESCE_MS = 16;
 /** 잘린 헤드 재생 뒤 크기 흔들기(rows-1 → rows)의 간격. */
 const RESIZE_NUDGE_MS = 120;
 const ACK_BATCH_BYTES = 65536;
+/** 출력 흐름 제어의 재개점(64 KiB)에서 상한(256 KiB)까지 다시 들어오는 양. */
+const OUTPUT_BACKLOG_BYTES = 3 * ACK_BATCH_BYTES;
+/** sessionController의 기본 창에서만 단축한다. ConPTY와 별도 설정은 유지한다. */
+const KEY_ECHO_DEFAULT_WINDOW_MS = 16;
+/** 에코도 바로 그리면 스트리밍 출력과 따로 렌더링된다. 짧게 모아 같은 프레임에 싣는다. */
+const KEY_ECHO_COALESCE_MS = 4;
+const KEY_ECHO_WINDOW_MS = 50;
 const INPUT_CHUNK_BYTES = 4096;
 const INPUT_QUEUE_BYTES = 65536;
+const inputEncoder = new TextEncoder();
 /** 재생·attach 동안 모아 두는 typeahead 상한(UTF-16 글자) — 넘친 입력은 버리고 알린다. */
 const TYPEAHEAD_MAX_CHARS = 65536;
 /**
@@ -217,6 +225,11 @@ export interface PipelineCallbacks {
    */
   onOutputText?(text: string): void;
   /**
+   * 재생(재접속·앱 재시작) 출력 텍스트. 과거 배지 같은 부작용은 싣지 않고,
+   * 화면에 그려진 상태를 되살리는 용도(mcode 상태줄)로만 쓴다.
+   */
+  onReplayText?(text: string): void;
+  /**
    * 화면 지우기가 레코드 `afterSeq`를 적용한 뒤에 일어났다. controller가
    * 세션별로 기억해 두면 앱을 다시 켠 뒤의 재생에서도 같은 자리에서 지운다.
    * 재생이 기억된 지점을 다시 지울 때는 부르지 않는다.
@@ -296,6 +309,8 @@ export class SessionPipeline {
   private received = new Map<bigint, AppliedRecord>();
   private pending: AppliedRecord[] = [];
   private pendingHead = 0;
+  /** 순서가 확정돼 대기 중인 출력만 센다. 이미 xterm에 넘긴 바이트는 제외한다. */
+  private pendingOutputBytes = 0;
   /**
    * `pending`에 남은 크기 레코드 수. 크기 레코드는 FIFO 장벽이라 앞선 출력이
    * 열어 둔 묶음 창 뒤에서 기다리면 격자 변경이 그만큼 늦는다 — 매번 큐를
@@ -312,6 +327,8 @@ export class SessionPipeline {
   private resizeHoldStep = 0;
   private applying = false;
   private outputTimer: unknown = null;
+  private keyEcho: { data: string; timer: unknown } | null = null;
+  private lastLargeWriteAt = -Infinity;
   /** 지금 묶음 창이 열린 시각 — 프레임 붙잡기 상한(FRAME_HOLD_MAX_MS)의 기준. */
   private batchStartedAt = 0;
   private resizeRedrawPending = false;
@@ -432,6 +449,7 @@ export class SessionPipeline {
     const options = (this.terminal as { options?: { disableStdin?: boolean } }).options;
     if (syncTerminalInput && options) options.disableStdin = readOnly;
     if (readOnly) {
+      this.clearKeyEcho();
       const hadPending = this.typeahead.length > 0 || this.input.pendingBytes > 0;
       this.input.discardPending();
       if (this.typeahead.length > 0) this.callbacks.onInputHeld?.(false);
@@ -507,6 +525,7 @@ export class SessionPipeline {
   setHidden(hidden: boolean): void {
     if (this.disposed || this.hidden === hidden) return;
     this.hidden = hidden;
+    if (hidden) this.clearKeyEcho();
     if (!hidden) {
       // 다시 보임: 넓은 창의 대기 타이머를 접고 밀린 출력을 즉시 적용한다.
       // 마침 쓰기가 진행 중이면 그 완료 콜백이 이제 좁은 창으로 이어 받는다.
@@ -576,6 +595,7 @@ export class SessionPipeline {
     options: AttachOptions,
   ): Promise<AttachResult> {
     this.attaching = true;
+    this.clearKeyEcho();
     this.stopStallWatch();
     if (this.epoch !== null) {
       // 전송 전 입력이 재생을 건너뛰거나 새 epoch로 흘러가지 않게 한다.
@@ -768,6 +788,7 @@ export class SessionPipeline {
     this.received.clear();
     this.pending = [];
     this.pendingHead = 0;
+    this.pendingOutputBytes = 0;
     this.pendingResizes = 0;
     this.clearOutputTimer();
     this.clearResizeRedraw();
@@ -900,6 +921,12 @@ export class SessionPipeline {
       rows: event.rows ?? undefined,
       consumed: false,
     };
+    // 앞선 출력이 없고 데몬의 첫 레코드가 직접 친 글자와 정확히 같을 때만
+    // 대기를 줄인다. 화면에는 항상 데몬이 돌려준 바이트만 쓴다.
+    const keyEcho = this.keyEcho !== null && event.kind === "output" &&
+      event.data_b64 === this.keyEcho.data && seq === this.nextSeq &&
+      this.received.size === 0 && this.pendingHead === this.pending.length;
+    this.clearKeyEcho();
     this.received.set(seq, record);
     // Activity is advisory: a failing UI subscriber must not lose the output
     // record and leave every later sequence waiting for a gap that never fills.
@@ -912,10 +939,11 @@ export class SessionPipeline {
     }
     zoomPreviewFor(this.terminal)?.outputPending();
     this.drainReceived();
-    // 크기 레코드는 FIFO 장벽이다. 앞선 조각이 열어 둔 묶음 창(16ms, Windows
-    // 32ms) 뒤에서 기다리면 격자 변경이 딱 그만큼 늦는다 — 출력 중인 pane을
-    // 줌하거나 창을 끌 때의 체감 지연이라 장벽이 들어오면 창을 곧바로 닫는다.
-    if (this.outputTimer !== null && this.pendingResizes > 0) {
+    // 크기 레코드는 FIFO 장벽이라 앞선 출력의 묶음 창(16ms, Windows 32ms)을 닫는다.
+    // 보이는 탭에 출력이 다시 쌓였을 때도 창을 닫아 흐름 제어가 풀릴 때마다 한
+    // 프레임씩 잃지 않는다. 작은 갱신과 크기 변경 직후의 다시 그리기는 계속 묶는다.
+    const backlog = this.pendingOutputBytes >= OUTPUT_BACKLOG_BYTES && !this.hidden && !this.resizeRedrawPending;
+    if (backlog || (this.outputTimer !== null && this.pendingResizes > 0)) {
       this.clearOutputTimer();
       this.pump(true);
       return;
@@ -924,7 +952,7 @@ export class SessionPipeline {
       // Wait for the burst to go quiet, with a fixed maximum below.
       this.clearOutputTimer();
     }
-    this.pump();
+    this.pump(false, keyEcho);
   }
 
   /** Control-side notification that a resize record landed (same FIFO). */
@@ -993,6 +1021,7 @@ export class SessionPipeline {
           this.renewResizeHold();
         }
       }
+      this.pendingOutputBytes += rec.bytes?.length ?? 0;
       this.pending.push(rec);
     }
   }
@@ -1044,6 +1073,7 @@ export class SessionPipeline {
   private shiftPending(): AppliedRecord | undefined {
     const record = this.pending[this.pendingHead];
     if (!record) return undefined;
+    this.pendingOutputBytes -= record.bytes?.length ?? 0;
     this.pendingHead += 1;
     if (this.pendingHead === this.pending.length) {
       this.pending = [];
@@ -1056,7 +1086,7 @@ export class SessionPipeline {
     return record;
   }
 
-  private pump(coalesced = false): void {
+  private pump(coalesced = false, keyEcho = false): void {
     if (this.attaching || this.applying || this.disposed || this.outputTimer !== null) return;
     // 드래그 홀드 중에는 선두 resize(과 그 뒤 전부)를 붙잡는다 — 시한이 지나면
     // flushResizeHold가 이 pump를 다시 돌린다.
@@ -1106,7 +1136,7 @@ export class SessionPipeline {
       this.outputTimer = this.timers.setTimeout(() => {
         this.outputTimer = null;
         this.pump(true);
-      }, coalesceMs);
+      }, keyEcho && !waitForRedraw && !this.hidden ? KEY_ECHO_COALESCE_MS : coalesceMs);
       return;
     }
     // 묶음 창이 끝났는데 프레임이 열린 채(커서 숨김으로 끝남)면 상한 안에서 다음
@@ -1171,9 +1201,10 @@ export class SessionPipeline {
       }
       this.applying = true;
       const live = this.mode === "live" && record.seq > this.replayTargetSeq;
-      if (this.callbacks.onOutputText && live) {
+      const onText = live ? this.callbacks.onOutputText : this.callbacks.onReplayText;
+      if (onText) {
         try {
-          this.callbacks.onOutputText(this.decoder.decode(bytes, { stream: true }));
+          onText(this.decoder.decode(bytes, { stream: true }));
         } catch {
           // 디코딩 실패는 패턴 감지 누락으로 충분하다.
         }
@@ -1182,6 +1213,8 @@ export class SessionPipeline {
       zoomPreviewFor(this.terminal)?.outputPending();
       this.inflightWrites += 1;
       if (live) this.liveWrites += 1;
+      // 레코드 경계에서 쓰기가 나뉘므로 아직 FIFO에 남은 바이트도 센다.
+      if (live && length + this.pendingOutputBytes >= ACK_BATCH_BYTES) this.lastLargeWriteAt = Date.now();
       this.terminal.write(bytes, () => {
         this.inflightWrites -= 1;
         if (live) this.liveWrites -= 1;
@@ -1367,6 +1400,12 @@ export class SessionPipeline {
     }
   }
 
+  private clearKeyEcho(): void {
+    if (!this.keyEcho) return;
+    this.timers.clearTimeout(this.keyEcho.timer);
+    this.keyEcho = null;
+  }
+
   private clearResizeRedraw(): void {
     this.resizeRedrawPending = false;
     if (this.resizeRedrawTimer !== null) {
@@ -1383,6 +1422,7 @@ export class SessionPipeline {
     if (this.disposed) return;
     const user = this.userInputNext;
     this.userInputNext = false;
+    this.clearKeyEcho();
     if (this.readOnly) return;
     if (this.attaching || this.mode !== "live" || this.epoch === null) {
       // 재생이 화면을 따라잡는 동안 친 키는 버리지 않고 live에서 보낸다 — PTY는 그동안에도
@@ -1407,15 +1447,26 @@ export class SessionPipeline {
       return;
     }
     try {
+      // 큰 출력 직후에는 렌더링이 한 번 더 생기면 오히려 느려진다.
+      if (user && !this.hidden && this.outputCoalesceMs === KEY_ECHO_DEFAULT_WINDOW_MS &&
+        Date.now() - this.lastLargeWriteAt >= KEY_ECHO_WINDOW_MS &&
+        /^[\p{L}\p{N}\p{P}\p{S} ]$/u.test(data)) {
+        this.keyEcho = {
+          data: bytesToBase64(inputEncoder.encode(data)),
+          timer: this.timers.setTimeout(() => { this.keyEcho = null; }, KEY_ECHO_WINDOW_MS),
+        };
+      }
       this.input.enqueue(data);
       dispatch();
     } catch (error) {
+      this.clearKeyEcho();
       this.callbacks.onInputError?.(error as Error);
     }
   }
 
   /** Direct input path (paste). Same live-mode gate as keystrokes. */
   sendInput(data: string): boolean {
+    this.clearKeyEcho();
     if (this.readOnly) return false;
     if (this.disposed || this.attaching || this.mode !== "live" || this.epoch === null) {
       this.callbacks.onInputBlocked?.();
@@ -1443,6 +1494,7 @@ export class SessionPipeline {
    * 보낸다(1 MiB paste 허용 상한과 64 KiB 큐 상한의 정합성 — W1-8).
    */
   async sendLargeInput(data: string, options: LargeInputOptions = {}): Promise<boolean> {
+    this.clearKeyEcho();
     if (this.readOnly) return false;
     if (this.disposed || this.attaching || this.mode !== "live" || this.epoch === null) {
       if (options.waitForAcceptance) return false;
@@ -1601,6 +1653,7 @@ export class SessionPipeline {
     this.disposed = true;
     this.notifyWriteDrained();
     cancelZoomPreview(this.terminal);
+    this.clearKeyEcho();
     this.clearOutputTimer();
     this.clearResizeRedraw();
     this.stopStallWatch();
@@ -1616,6 +1669,7 @@ export class SessionPipeline {
     this.earlyEvents = [];
     this.pending = [];
     this.pendingHead = 0;
+    this.pendingOutputBytes = 0;
     this.pendingResizes = 0;
     this.clearResizeHold();
     this.received.clear();
@@ -1722,7 +1776,9 @@ export class InputQueue {
     if (this.disposed || this.largeInputActive) return false;
     // 전체 길이로 판정한다 — 첫 청크만 보면 중간 크기 입력이 동기 경로에서
     // 도중에 넘쳐 꼬리를 잃는다(대용량 경로는 용량을 기다린다).
-    return this.canFit(new TextEncoder().encode(text).length);
+    // UTF-16 코드 단위당 UTF-8은 최대 3바이트다. 평소 키 입력은 크기 확인용 인코딩을 생략한다.
+    if (this.canFit(text.length * 3)) return true;
+    return this.canFit(text.length) && this.canFit(inputEncoder.encode(text).length);
   }
 
   enqueue(text: string): void {
@@ -1731,18 +1787,16 @@ export class InputQueue {
       void this.enqueueLarge(text).catch((error) => this.onError?.(error));
       return;
     }
-    const bytes = new TextEncoder().encode(text);
-    try {
-      let offset = 0;
-      while (offset < bytes.length) {
-        const slice = bytes.subarray(offset, Math.min(offset + INPUT_CHUNK_BYTES, bytes.length));
-        this.pushChunk(slice);
-        offset += slice.length;
-      }
-    } finally {
-      // 도중 상한 초과로 throw해도 이미 들어간 청크는 흘려보낸다.
-      void this.drain();
+    const bytes = inputEncoder.encode(text);
+    // 동기 입력을 거절할 때 명령 앞부분만 PTY로 나가지 않게 전체 용량을 먼저 확보한다.
+    if (!this.canFit(bytes.length)) {
+      this.overflowed = true;
+      throw new Error("입력 대기열이 가득 찼습니다(64 KiB)");
     }
+    for (let offset = 0; offset < bytes.length; offset += INPUT_CHUNK_BYTES) {
+      this.pushChunk(bytes.subarray(offset, offset + INPUT_CHUNK_BYTES));
+    }
+    void this.drain();
   }
 
   /**
@@ -1758,7 +1812,7 @@ export class InputQueue {
       this.largeInputActive = true;
     }
     try {
-      const bytes = new TextEncoder().encode(text);
+      const bytes = inputEncoder.encode(text);
       let offset = 0;
       while (!this.disposed && this.discardCount === discardCount) {
         if (offset === bytes.length) return true;
@@ -1787,10 +1841,6 @@ export class InputQueue {
   }
 
   private pushChunk(chunk: Uint8Array): void {
-    if (!this.canFit(chunk.length)) {
-      this.overflowed = true;
-      throw new Error("입력 대기열이 가득 찼습니다(64 KiB)");
-    }
     this.chunks.push({ data: chunk, retries: 0 });
     this.queuedBytes += chunk.length;
   }

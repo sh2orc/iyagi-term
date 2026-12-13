@@ -594,11 +594,14 @@ describe("mapShortcut — 창 최대화", () => {
 });
 
 describe("mapShortcut — 화면 지우기", () => {
-  it("darwin Cmd+K, windows/linux Ctrl+Shift+K — 맨 Ctrl+K(셸의 kill-line)와 Cmd+Shift+K는 터미널에 남긴다", () => {
-    expect(mapShortcut(keyEvent({ code: "KeyK", key: "k", metaKey: true }), macCtx)).toBe("clear-terminal");
-    expect(mapShortcut(keyEvent({ code: "KeyK", key: "K", metaKey: true, shiftKey: true }), macCtx)).toBeNull();
-    for (const ctx of [macCtx, winCtx, linuxCtx]) {
-      expect(mapShortcut(keyEvent({ code: "KeyK", key: "k", ctrlKey: true }), ctx)).toBeNull();
+  it("Ctrl/Cmd+K opens the palette, Shift+K clears and macOS Ctrl+K stays in the shell", () => {
+    expect(mapShortcut(keyEvent({ code: "KeyK", key: "k", metaKey: true }), macCtx)).toBe("palette");
+    expect(mapShortcut(keyEvent({ code: "KeyK", key: "K", metaKey: true, shiftKey: true }), macCtx)).toBe("clear-terminal");
+    expect(mapShortcut(keyEvent({ code: "KeyK", ctrlKey: true }), macCtx)).toBeNull();
+    for (const ctx of [winCtx, linuxCtx]) {
+      const k = keyEvent({ code: "KeyK", key: "k", ctrlKey: true });
+      expect(mapShortcut(k, ctx)).toBe("palette");
+      expect(mapShortcut(k, { ...ctx, overrides: { palette: "pass" } })).toBeNull();
     }
     for (const ctx of [winCtx, linuxCtx]) {
       expect(mapShortcut(keyEvent({ code: "KeyK", key: "K", ctrlKey: true, shiftKey: true }), ctx)).toBe("clear-terminal");

@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState, type RefObject } from "react";
+import { useEffect, useId, useMemo, useState, type RefObject } from "react";
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
 import { useI18n } from "../../i18n";
 import { ruleTitle } from "./automationSpec";
+import { useAutomationFocusRecovery } from "./useAutomationFocusRecovery";
 import "./automationRunBar.css";
 
 const labels = {
@@ -24,6 +25,9 @@ interface Props {
 export function AutomationRunBar({ rules, draftsOnly, disabled, stopDisabled, onReview, onStop, headingRef }: Props) {
   const { t, language } = useI18n();
   const copy = labels[language];
+  const controlId = useId();
+  const statusId = controlId + "-status";
+  const focusRecovery = useAutomationFocusRecovery(headingRef);
   const [selected, setSelected] = useState<string>();
   const running = useMemo(() => rules.flatMap(rule => {
     if (!rule.spec.writer || rule.status === "ended") return [];
@@ -52,27 +56,28 @@ export function AutomationRunBar({ rules, draftsOnly, disabled, stopDisabled, on
   };
 
   return (
-    <section className="automation-run-bar" aria-label={copy.select}>
-      <span className="automation-run-status" role="status" aria-atomic="true" aria-live="off">
+    <section className="automation-run-bar" aria-label={copy.select} {...focusRecovery}>
+      <span id={statusId} className="automation-run-status" role="status" aria-atomic="true" aria-live="off">
         <strong>{status}</strong>
         <span title={title}>{title}</span>
       </span>
-      {running.length > 1 && (
-        <select aria-label={copy.select} value={id} onChange={event => setSelected(event.target.value)}>
+      {running.length > 1 && <div className="automation-run-picker">
+        <label className="automation-run-label" htmlFor={controlId}>{copy.select}</label>
+        <select id={controlId} aria-describedby={statusId} value={id} onChange={event => setSelected(event.target.value)}>
           {running.map(({ rule: item, title: name }, index) => (
             <option key={item.rule_id} value={item.rule_id}>{index + 1}/{running.length} · {name}</option>
           ))}
         </select>
-      )}
+      </div>}
       {!stopping && (
         <div className="automation-run-actions" key={id}>
           {!draft && revision && (
-            <button type="button" disabled={busy} title={t("automation.list.pauseForReview")}
+            <button type="button" disabled={busy} title={t("automation.list.pauseForReview")} aria-describedby={statusId}
               aria-label={`${copy.review} · ${title}`} onClick={() => act(() => onReview(id, revision))}>
               {copy.review}
             </button>
           )}
-          <button type="button" disabled={stopDisabled(id)} className="automation-run-stop"
+          <button type="button" disabled={stopDisabled(id)} className="automation-run-stop" aria-describedby={statusId}
             aria-label={`${copy.stop} · ${title}`} onClick={() => act(() => onStop(id))}>
             {copy.stop}
           </button>

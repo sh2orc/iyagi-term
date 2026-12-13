@@ -29,7 +29,7 @@ test("같은 터미널에서는 목록 순서와 무관하게 먼저 누른 AI �
       release,
       async counts() {
         const { rules } = await client.automationList();
-        return { requests, fires: rules.map(rule => rule.targets[0].fires) };
+        return { requests, fires: [older, newer].map(({ rule_id }) => rules.find(rule => rule.rule_id === rule_id)!.targets[0].fires) };
       },
     };
   });

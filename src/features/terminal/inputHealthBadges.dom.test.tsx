@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { t } from "../../i18n";
 import { ControllerContext } from "../../app/controllerContext";
 import { TerminalRegistry } from "./registry";
 import { TerminalPane } from "./TerminalPane";
@@ -199,4 +200,16 @@ describe("InputHealthBadges — suspended 표시 걷기", () => {
     });
     expect(resume).toHaveBeenCalledWith("workload-1");
   });
+});
+
+
+it("확인되지 않은 입력은 터미널에 경고하고 전달이 확인되면 걷는다", async () => {
+  useWorkbenchStore.setState({ panes: { "leaf-1": pane() }, focusedLeafId: null });
+  const html = await renderPane();
+  act(() => setInputIssue("session-1", "unknown"));
+  const alert = html.querySelector('.pane-input-stalled[role="alert"]');
+  expect(alert?.textContent).toBe(t("terminal.pane.inputUnknown"));
+  expect(alert?.getAttribute("title")).toBe(t("terminal.input.unknown", { title: "zsh" }));
+  act(() => setInputIssue("session-1", null));
+  expect(html.querySelector(".pane-input-stalled")).toBeNull();
 });

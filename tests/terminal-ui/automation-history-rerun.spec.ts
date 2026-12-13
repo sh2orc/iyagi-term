@@ -23,9 +23,7 @@ test("실패 기록에서 재실행해도 같은 규칙의 다른 터미널이�
       rule_id: rule.rule_id, session_id: target.session_id, name: rule.spec.name, change: "failed" as const,
       reason_code: "ai-error", detail: "timeout", text: "최근 입력", event_id: "new", at_ms: Date.now(),
     };
-    client.seedAutomationRules([rule]);
-    const list = client.automationList.bind(client);
-    client.automationList = async () => ({ ...await list(), history: [event, { ...event, text: "과거 입력", event_id: "old", at_ms: event.at_ms - 1000 }] });
+    client.seedAutomationRules([rule], [event, { ...event, text: "과거 입력", event_id: "old", at_ms: event.at_ms - 1000 }]);
     const calls: AutomationUpdateParams[] = [];
     const update = client.automationUpdate.bind(client);
     client.automationUpdate = params => { calls.push(params); return update(params); };
@@ -41,12 +39,17 @@ test("실패 기록에서 재실행해도 같은 규칙의 다른 터미널이�
   await page.locator("#automation-goal").fill("작성 중인 새 규칙");
   const panel = page.locator(".automation-history-disclosure");
   await panel.locator(":scope > summary").press("Enter");
+  const search = panel.getByRole("searchbox");
   const rows = panel.locator(".automation-history-row");
-  await expect(rows).toHaveCount(2);
   const retry = panel.getByRole("button", { name: /^이 터미널에서 재실행/ });
-  await rows.last().locator("summary").press("Enter");
+  await search.fill("과거 입력");
+  await expect(rows.locator("code")).toHaveText(["과거 입력"]);
+  await rows.locator("summary").press("Enter");
+  await expect(rows.locator("dl")).toBeVisible();
   await expect(retry).toHaveCount(0);
-  const summary = rows.first().locator("summary");
+  await search.fill("최근 입력");
+  await expect(rows.locator("code")).toHaveText(["최근 입력"]);
+  const summary = rows.locator("summary");
   await summary.press("Enter");
   await retry.press("Enter");
   const dialog = page.getByRole("dialog", { name: /에서만 다시 시도할까요/ });
@@ -60,9 +63,11 @@ test("실패 기록에서 재실행해도 같은 규칙의 다른 터미널이�
   await dialog.getByRole("button", { name: "이 터미널만 재실행" }).press("Enter");
   await expect(summary).toBeFocused();
   await expect(retry).toHaveCount(0);
-  await expect(page.locator(".automation-phase").first()).toContainText("AI가 다음 지시를 쓰는 중");
+  await expect(page.locator(".automation-phase").first()).toHaveAccessibleName(/AI가 다음 지시를 쓰는 중/);
   await expect(page.locator(".automation-phase").nth(1)).toHaveText("감시 중");
+  await expect(page.locator("[data-pending-review]")).toHaveCount(0);
   await expect(page.locator("#automation-goal")).toHaveValue("작성 중인 새 규칙");
+  await expect(search).toHaveValue("최근 입력");
   const { calls, writes, ruleId, sessionId } = await probe.jsonValue();
   expect(calls).toEqual([{ rule_id: ruleId, action: "retry_target", session_id: sessionId }]);
   expect(writes).toEqual([]);

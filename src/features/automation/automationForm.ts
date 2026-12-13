@@ -19,8 +19,8 @@ import { AUTOMATION_LIMITS, automationSpecError, splitDuration, UNIT_MS, type Du
 /** 처음 열 때 "한 번(시각)"의 기본값: 5분 뒤. */
 export const DEFAULT_ONCE_LEAD_MS = 5 * 60 * 1_000;
 
-export type TriggerChoice = "agent_done" | "every" | "idle" | "output" | "once";
-export const TRIGGER_CHOICES: readonly TriggerChoice[] = ["agent_done", "idle", "every", "output", "once"];
+export type TriggerChoice = "manual_context" | "agent_done" | "every" | "idle" | "output" | "once";
+export const TRIGGER_CHOICES: readonly TriggerChoice[] = ["agent_done", "idle", "every", "output", "once", "manual_context"];
 
 /**
  * 데몬이 응답 완료를 감지하는 CLI. Claude Code는 세션 상태, Codex는 세션 기록,
@@ -69,6 +69,7 @@ export interface AutomationFormState {
   /** AI가 작성할 때 맡기는 목표·지침. */
   goal: string;
   continuous: boolean;
+  protected: boolean;
   handoffChoice: "" | "auto" | HandoffTarget;
   submit: boolean;
   stopPhrase: string;
@@ -77,7 +78,7 @@ export interface AutomationFormState {
   stallLimit: string;
   /** 끝낼 시각(`datetime-local` 값, ""면 없음). */
   endAt: string;
-  /** 화면에 없는 옛 설정 — 초안만 알리는 지금은 효과가 없다. 저장된 값을 그대로 돌려보내 옛 규칙의 설정
+  /** 화면에 없는 옛 설정 — 저장 호환 필드다. 저장된 값을 그대로 돌려보내 옛 규칙의 설정
    *  비교(고치면 다시 시작하는지)와 이전 데몬이 바뀌지 않게 한다. */
   pauseOnUserInput: boolean;
   /** 위와 같은 옛 설정(ms 문자열, "0"이면 다시 돌지 않음). */
@@ -144,6 +145,7 @@ export function defaultForm(preselect: LiveTerminal | null, nowMs: number): Auto
     steps: ["", ""],
     goal: "",
     continuous: false,
+    protected: false,
     handoffChoice: "",
     submit: true,
     stopPhrase: "",
@@ -192,6 +194,7 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
     steps: spec.steps != null && spec.steps.length > 0 ? [...spec.steps] : base.steps,
     goal: spec.writer?.goal ?? "",
     continuous: spec.writer?.continuous === true,
+    protected: spec.protected === true,
     submit: spec.submit,
     stopPhrase: spec.stop_phrase ?? "",
     maxFires: spec.max_fires != null ? String(spec.max_fires) : "",
@@ -238,7 +241,9 @@ function durationMs(value: string, unit: DurationUnit): number {
 /** 폼 → 계약의 규칙 정의("한 번" 말고). 문구·이름의 앞뒤 공백은 보이지 않으므로 걷는다. */
 export function specFromForm(form: AutomationFormState): AutomationSpec {
   let trigger: AutomationTrigger;
-  if (form.trigger === "every") {
+  if (form.trigger === "manual_context") {
+    trigger = { kind: "manual_context" };
+  } else if (form.trigger === "every") {
     trigger = { kind: "every", interval_ms: durationMs(form.everyValue, form.everyUnit) };
   } else if (form.trigger === "idle") {
     trigger = { kind: "idle", quiet_ms: durationMs(form.idleValue, form.idleUnit) };
@@ -256,12 +261,14 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
   const writer = form.textMode === "ai" ? { goal: form.goal, ...(continuous ? { continuous: true } : {}) } : null;
   return {
     name: form.name.trim(),
+    ...(form.editBase?.priority != null ? { priority: form.editBase.priority } : {}),
     target: form.targetKind === "all" ? { kind: "all" } : { kind: "sessions", session_ids: [...form.sessionIds] },
     agents: form.agentMode === "any" ? null : form.agentMode === "anyAi" ? [] : [...form.agents],
     trigger,
     text: steps === null && writer === null ? form.text : "",
     steps,
     writer,
+    protected: form.trigger === "manual_context" || form.protected,
     submit: form.submit,
     stop_phrase: stopPhrase === "" ? null : stopPhrase,
     max_fires: continuous || maxFires === "" ? null : Number(maxFires),
@@ -313,8 +320,11 @@ export function oncePlan(
   }
   // 예약 실행의 PTY 쓰기(inject.rs)는 CR/LF를 제외한 ASCII 제어 문자를 거절한다.
   // 저장 뒤 실행 시각에 실패하는 대신 사용자가 예약하기 전에 고칠 수 있게 한다.
-  if (/[\u0001-\u0009\u000b\u000c\u000e-\u001f\u007f]/.test(form.text)) {
-    return { error: "automation.error.onceControl" };
+  for (const char of form.text) {
+    const code = char.charCodeAt(0);
+    if ((code < 0x20 && char !== "\r" && char !== "\n") || code === 0x7f) {
+      return { error: "automation.error.onceControl" };
+    }
   }
   const fireAtMs = fromLocalInputValue(form.onceAt);
   if (!Number.isFinite(fireAtMs) || fireAtMs <= nowMs) return { error: "automation.error.past" };

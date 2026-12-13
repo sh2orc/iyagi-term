@@ -2,12 +2,13 @@
   "name": "iyagi",
   "private": true,
   "license": "Apache-2.0",
-  "version": "0.1.32",
+  "version": "0.1.33",
   "type": "module",
   "description": "iyagi — terminal platform managing resources of existing AI coding CLIs",
   "scripts": {
     "dev:frontend": "vite",
     "build:frontend": "tsc --noEmit && vite build",
+    "check:bundle": "node scripts/check-bundle.mjs",
     "typecheck": "tsc --noEmit",
     "build:webgl-addon": "node scripts/build-webgl-addon.mjs",
     "test:unit": "vitest run",
@@ -28,6 +29,8 @@
     "@xterm/addon-unicode11": "0.9.0",
     "@xterm/addon-webgl": "0.19.0",
     "@xterm/xterm": "6.0.0",
+    "jsqr": "1.4.0",
+    "qrcode.react": "4.2.0",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "zustand": "4.5.7"

@@ -9,10 +9,13 @@ import {
   createI18nStore,
   detectLanguage,
   formatMessage,
+  messagesSnapshot,
   resolveLanguage,
   translate,
   useI18nStore,
 } from "./core";
+import { mobileSection } from "./sections/mobile";
+import { summarySection } from "./sections/summary";
 import { appSection } from "./sections/app";
 import { settingsSection } from "./sections/settings";
 import { terminalSection } from "./sections/terminal";
@@ -82,9 +85,10 @@ describe("translate", () => {
   });
 
   it("translates registered keys per language", () => {
-    // index.ts 등록 전에는 섹션 함수로 직접 검증한다(테스트는 core만 import).
-    expect(appSection.ko["app.empty.title"]).toBe("빈 프로젝트");
-    expect(appSection.en["app.empty.title"]).toBe("Empty project");
+    expect(translate("ko", "app.empty.title")).toBe("빈 프로젝트");
+    expect(translate("en", "app.empty.title")).toBe("Empty project");
+    expect(translate("ko", "automation.title")).toBe("자동 입력");
+    expect(translate("en", "automation.title")).toBe("Auto input");
   });
 });
 
@@ -136,7 +140,14 @@ describe("ko/en key parity (번역 누락 방지)", () => {
     schedule: scheduleSection,
     autoContinue: autoContinueSection,
     automation: automationSection,
+    mobile: mobileSection,
+    summary: summarySection,
   };
+
+  it.each(["ko", "en"] as const)("%s 사전의 모든 키와 값이 섹션 병합 결과와 일치한다", lang => {
+    const expected = Object.assign({}, ...Object.values(sections).map(section => section[lang]));
+    expect(messagesSnapshot(lang)).toEqual(expected);
+  });
 
   it.each(Object.keys(sections))("%s 섹션의 ko/en 키 집합이 동일하다", (name) => {
     const { ko, en } = sections[name];

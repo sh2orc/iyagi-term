@@ -6,7 +6,8 @@
 //! 틈만 두는 것으로도 모자라다: 앱이 바쁜 동안에는 두 쓰기가 PTY에 함께 쌓였다가 한
 //! 번에 읽힌다. 그래서 글자를 먼저 쓰고, 앱이 그 글자를 받아 다시 그린 뒤(쓴 뒤의
 //! 출력이 잠깐 잠잠해질 때, 길어도 `SUBMIT_MAX_WAIT`) Enter를 따로 쓴다. 기다리는
-//! 사이 다른 입력이 들어오면 AI 작성 규칙은 입력 큐에서 Enter를 거부한다.
+//! 사이 사람이 치기 시작하면 예약 명령은 Enter를 치지 않는다. 위임 규칙은 멈추지 않는다.
+//! 사람이 검토한 AI 입력은 상한까지 화면 반응을 확인하지 못해도 Enter를 보내지 않는다.
 //!
 //! 그래도 앱이 그리지 않고 멈춰 있으면(상한이 지나 Enter를 쳤거나, 쓴 뒤의 출력이
 //! 이 글자와 무관했으면) 두 쓰기가 함께 읽힐 수 있다. Codex는 그러면 Enter를 줄바꿈으로
@@ -55,6 +56,8 @@ pub enum TypeError {
     /// 못했다) — 보내지 않은 글자가 입력 줄에 남았다. 다시 치면 그 아래에 쌓이므로
     /// 다시 하지 않는다.
     LeftUnsent,
+    /// 승인한 글자는 썼지만 화면 응답을 확인하지 못해 Enter는 보내지 않았다.
+    SubmitTimeout,
     /// 차례를 잡은 뒤 화면·입력 상태가 바뀌어 보낼 글을 쓰기 전에 막혔다.
     Guarded(&'static str),
 }
@@ -66,6 +69,7 @@ impl TypeError {
             TypeError::Blocked => "input-blocked",
             TypeError::Failed => "write-failed",
             TypeError::LeftUnsent => "left-unsent",
+            TypeError::SubmitTimeout => "submit-timeout",
             TypeError::Guarded(reason) => reason,
         }
     }
@@ -83,41 +87,55 @@ pub fn type_text(
     block: impl Fn() -> Option<&'static str>,
 ) -> Result<(), TypeError> {
     type_text_inner(
-        state, actor, session_id, attempt_ms, text, submit, false, None, block,
+        state,
+        actor,
+        session_id,
+        attempt_ms,
+        text,
+        submit,
+        InputMode::Guarded,
+        block,
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InputMode {
+    Guarded,
+    Reviewed,
+    Delegated,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn type_delegated(
+pub(super) fn type_text_inner(
     state: &DaemonState,
     actor: &SessionActorHandle,
     session_id: &SessionId,
     attempt_ms: u64,
     text: &str,
     submit: bool,
-    turn: Option<super::AiTurn>,
+    mode: InputMode,
     block: impl Fn() -> Option<&'static str>,
 ) -> Result<(), TypeError> {
-    type_text_inner(
-        state, actor, session_id, attempt_ms, text, submit, true, turn, block,
+    type_versioned(
+        state, actor, session_id, attempt_ms, text, submit, mode, None, block,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn type_text_inner(
+pub(super) fn type_versioned(
     state: &DaemonState,
     actor: &SessionActorHandle,
     session_id: &SessionId,
     attempt_ms: u64,
     text: &str,
     submit: bool,
-    delegated: bool,
+    mode: InputMode,
     mut turn: Option<super::AiTurn>,
     block: impl Fn() -> Option<&'static str>,
 ) -> Result<(), TypeError> {
     let agent = pane_agent(state, session_id);
     let mut write_allowed = |bytes: &[u8]| {
-        if !delegated {
+        if mode != InputMode::Delegated {
             if let Some(reason) = super::block_after_claim(session_id, attempt_ms, state.now_ms()) {
                 return Err(TypeError::Guarded(reason));
             }
@@ -130,6 +148,8 @@ fn type_text_inner(
         // 사용자가 바꾼 줄을 우리 줄로 잘못 인정하게 된다.
         if let Some(turn) = &mut turn {
             turn.revision = turn.revision.wrapping_add(1);
+            // The next write is Enter. The body itself will already have echoed.
+            turn.request.output = None;
         }
         Ok(())
     };
@@ -138,10 +158,16 @@ fn type_text_inner(
         let typed_at = state.now_ms();
         let wrap = super::bracketed_paste(session_id)
             && (has_line_break(text) || pastes_every_text(agent.as_deref()));
+        // 줄바꿈을 CR로 보내면 '입력만 승인'도 명령을 실행할 수 있다.
+        if mode == InputMode::Reviewed && has_line_break(text) && !wrap {
+            return Err(TypeError::Guarded("multiline-unprotected"));
+        }
         write_allowed(&checked_text_bytes(text, wrap)?)?;
-        if submit && !wait_for_echo(state, session_id, typed_at, delegated) {
-            super::note_left_unsent(session_id);
-            return Err(TypeError::LeftUnsent);
+        if submit {
+            if let Err(error) = wait_for_echo(state, session_id, typed_at, mode) {
+                super::note_left_unsent(session_id);
+                return Err(error);
+            }
         }
     }
     if submit {
@@ -220,6 +246,24 @@ fn pane_agent(state: &DaemonState, session_id: &SessionId) -> Option<String> {
     })
 }
 
+/// Enter 없이 남은 한 줄 AI 입력을 Ctrl-U 한 번으로 지운다. 안전 검사와 검토 ID 확인은
+/// 호출자가 엔진 잠금 안에서 마친 뒤에만 부른다.
+pub fn undo_unsent(
+    state: &DaemonState,
+    actor: &SessionActorHandle,
+    session_id: &SessionId,
+) -> Result<(), TypeError> {
+    let now = state.now_ms();
+    write(actor, b"\x15", None)?;
+    if let Some(watch) = super::watches()
+        .as_mut()
+        .and_then(|map| map.get_mut(session_id))
+    {
+        watch.on_unsent_undone(now);
+    }
+    Ok(())
+}
+
 fn write(
     actor: &SessionActorHandle,
     data: &[u8],
@@ -239,8 +283,17 @@ fn write(
             let shell = turn.shell.clone();
             let pending = turn.request.clone();
             actor.write_process_input_await(
-                &input_id, data, turn.revision, WRITE_TIMEOUT, (owner, request),
-                move |pid| shell.owns(pid) && !pending.cancelled() && !pending.input_changed(),
+                &input_id,
+                data,
+                turn.revision,
+                WRITE_TIMEOUT,
+                (owner, request),
+                move |pid| {
+                    shell.owns(pid)
+                        && !pending.cancelled()
+                        && !pending.input_changed()
+                        && !pending.output_changed()
+                },
             )
         }
         None => actor.write_input_await(&input_id, data, WRITE_TIMEOUT),
@@ -248,7 +301,9 @@ fn write(
     .map(|_| ())
     .map_err(|error| match error {
         ActorError::Refused(term_pty::input::GuardRefusal::NotAllowed)
-            if turn.is_some_and(|turn| turn.request.input_changed()) =>
+            if turn.is_some_and(|turn| {
+                turn.request.input_changed() || turn.request.output_changed()
+            }) =>
         {
             TypeError::Guarded(super::DEFERRED)
         }
@@ -278,8 +333,8 @@ fn wait_for_echo(
     state: &DaemonState,
     session_id: &SessionId,
     typed_at: u64,
-    delegated: bool,
-) -> bool {
+    mode: InputMode,
+) -> Result<(), TypeError> {
     let started = Instant::now();
     loop {
         std::thread::sleep(POLL);
@@ -289,11 +344,16 @@ fn wait_for_echo(
             typed_at,
             state.now_ms(),
             last_output,
-            if delegated { None } else { last_user_input },
+            if mode == InputMode::Delegated {
+                None
+            } else {
+                last_user_input
+            },
         ) {
             Ready::Wait => {}
-            Ready::Submit => return true,
-            Ready::Interrupted => return false,
+            Ready::Timeout if mode == InputMode::Reviewed => return Err(TypeError::SubmitTimeout),
+            Ready::Submit | Ready::Timeout => return Ok(()),
+            Ready::Interrupted => return Err(TypeError::LeftUnsent),
         }
     }
 }
@@ -304,6 +364,7 @@ enum Ready {
     Wait,
     /// Enter를 친다.
     Submit,
+    Timeout,
     /// 그새 사람이 치기 시작했다 — Enter를 치지 않는다.
     Interrupted,
 }
@@ -326,8 +387,10 @@ fn submit_ready(
     // 쓴 뒤에 화면이 바뀌었고(앱이 글자를 받아 그렸다) 잠깐 잠잠하다.
     let settled =
         last_output.is_some_and(|at| at >= typed_at && now.saturating_sub(at) >= ECHO_QUIET_MS);
-    if settled || waited >= SUBMIT_MAX_WAIT {
+    if settled {
         Ready::Submit
+    } else if waited >= SUBMIT_MAX_WAIT {
+        Ready::Timeout
     } else {
         Ready::Wait
     }
@@ -370,14 +433,14 @@ mod tests {
             submit_ready(ms(400), typed_at, 10_400, Some(10_250), None),
             Ready::Submit
         );
-        // 끝내 그리지 않거나 쉬지 않고 출력해도 상한에서는 친다.
+        // 상한 만료는 정상 응답과 구별한다. 검토한 AI 입력은 이때 Enter를 누르지 않는다.
         assert_eq!(
             submit_ready(SUBMIT_MAX_WAIT, typed_at, 12_000, None, None),
-            Ready::Submit
+            Ready::Timeout
         );
         assert_eq!(
             submit_ready(SUBMIT_MAX_WAIT, typed_at, 12_000, Some(11_999), None),
-            Ready::Submit
+            Ready::Timeout
         );
     }
 

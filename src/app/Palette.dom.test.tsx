@@ -2,14 +2,18 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionController } from "../features/terminal/sessionController";
+import type { AutomationRule } from "../generated/AutomationRule";
+import { useAutomationStore } from "../features/automation/automationStore";
 import { t } from "../i18n";
 import { useWorkbenchStore } from "../store/workbenchStore";
 import { ControllerContext } from "./controllerContext";
+import { CommandEditor } from "./CommandLibrary";
 import { ModalHost } from "./Modals";
 
 let host: HTMLDivElement;
 let root: Root;
 const dispatchShortcut = vi.fn();
+const pauseAllAutomation = vi.fn();
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -18,7 +22,7 @@ beforeEach(() => {
   document.body.appendChild(host);
   root = createRoot(host);
   act(() => root.render(
-    <ControllerContext.Provider value={{ dispatchShortcut } as unknown as SessionController}>
+    <ControllerContext.Provider value={{ dispatchShortcut, pauseAllAutomation } as unknown as SessionController}>
       <ModalHost platform="darwin" />
     </ControllerContext.Provider>,
   ));
@@ -29,6 +33,8 @@ afterEach(() => {
   host.remove();
   useWorkbenchStore.getState().closeModal();
   dispatchShortcut.mockClear();
+  pauseAllAutomation.mockClear();
+  useAutomationStore.setState({ rules: [] });
   vi.unstubAllGlobals();
 });
 
@@ -38,14 +44,158 @@ function press(target: Element, key: string, init: KeyboardEventInit = {}): Keyb
   return event;
 }
 
-function edit(input: HTMLInputElement, value: string): void {
+function edit(input: HTMLInputElement | HTMLTextAreaElement, value: string): void {
   act(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(input, value);
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
 
 describe("명령 팔레트 키보드", () => {
+  it("조합 표시 없는 키도 조합 종료 전에는 선택·실행·닫기를 하지 않는다", () => {
+    const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    const selected = input.getAttribute("aria-activedescendant");
+    act(() => { input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })); });
+    for (const key of ["ArrowDown", "Enter", "Escape"]) {
+      expect(press(input, key).defaultPrevented).toBe(false);
+      expect(input.getAttribute("aria-activedescendant")).toBe(selected);
+      expect(useWorkbenchStore.getState().modal?.kind).toBe("palette");
+    }
+    expect(dispatchShortcut).not.toHaveBeenCalled();
+    act(() => { input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })); });
+    press(input, "Enter");
+    expect(dispatchShortcut).toHaveBeenCalledTimes(1);
+    expect(useWorkbenchStore.getState().modal).toBeNull();
+  });
+
+  it("템플릿 검색 입력을 라벨과 연결하고 민감값을 지우면 해당 오류 연결도 제거한다", () => {
+    const templates = Array.from(host.querySelectorAll(".library-nav button"))
+      .find(button => button.textContent === t("library.templates")) as HTMLButtonElement;
+    act(() => templates.click());
+    const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    const label = host.querySelector<HTMLLabelElement>("label.palette-query-label")!;
+    expect(label.htmlFor).toBe(input.id);
+    expect(label.textContent).toBe(t("library.search"));
+    edit(input, "token=hidden-example");
+    expect(input.value).toBe("[redacted]");
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    const message = () => document.getElementById(input.getAttribute("aria-describedby")!)!;
+    expect(message().textContent).toBe(t("library.palette_sensitive"));
+    expect(input.getAttribute("aria-errormessage")).toBe(message().id);
+    edit(input, "");
+    expect(input.hasAttribute("aria-invalid")).toBe(false);
+    expect(input.hasAttribute("aria-errormessage")).toBe(false);
+    expect(message().textContent).not.toBe(t("library.palette_sensitive"));
+  });
+
+  it("새 명령의 라벨과 오류를 각 입력에 연결하고 수정 후에는 오류 참조를 제거한다", () => {
+    act(() => host.querySelector<HTMLButtonElement>(".library-nav .library-add")!.click());
+    const fields = host.querySelector("fieldset")!;
+    expect(document.getElementById(fields.getAttribute("aria-labelledby")!)?.textContent).toBe(t("library.new"));
+    expect(document.getElementById(fields.getAttribute("aria-describedby")!)?.textContent).toBeTruthy();
+    const name = fields.querySelector("input")!;
+    const pattern = fields.querySelector("textarea")!;
+    const error = (field: HTMLElement) => document.getElementById(field.getAttribute("aria-errormessage")!)?.textContent;
+    edit(name, "token=hidden-example");
+    expect(error(name)).toBe(t("library.palette_sensitive"));
+    edit(name, "작업");
+    expect(name.hasAttribute("aria-errormessage")).toBe(false);
+    edit(pattern, "echo {{unfinished");
+    expect(error(pattern)).toBe(t("library.palette_variables"));
+    edit(pattern, "echo {{folder}}");
+    expect(pattern.hasAttribute("aria-errormessage")).toBe(false);
+    const variable = fields.querySelector<HTMLInputElement>('input[id$="-variable-0"]')!;
+    for (const field of [name, pattern, variable, fields.querySelector('input[type="checkbox"]')!]) {
+      expect(field.id).toBeTruthy();
+      expect(field.closest("label")?.htmlFor).toBe(field.id);
+    }
+    edit(variable, "token=hidden-example");
+    expect(error(variable)).toBe(t("library.palette_sensitive"));
+    expect(host.innerHTML).not.toContain("hidden-example");
+    edit(variable, "workspace");
+    expect(variable.hasAttribute("aria-errormessage")).toBe(false);
+    expect(fields.querySelector('[role="alert"]')).toBeNull();
+    name.focus();
+    press(name, "Tab");
+    expect(document.activeElement).toBe(pattern);
+    press(pattern, "Tab", { shiftKey: true });
+    expect(document.activeElement).toBe(name);
+  });
+
+  it("위험 확인란이 실제 전송 대상과 명령을 설명하고 명시적 확인 전에는 실행을 막는다", async () => {
+    const terminalPalette = vi.fn().mockResolvedValue({
+      kind: "preview", ticket: "one", command: "echo example", high_risk: true,
+    });
+    act(() => root.render(<CommandEditor client={{ terminalPalette }} target="host" session="s"
+      navigate={vi.fn()} view={{ scope: "templates", edit: "new" }} />));
+    edit(host.querySelector("textarea")!, "echo example");
+    await act(async () => { host.querySelector<HTMLButtonElement>("fieldset .library-add")!.click(); });
+    const preview = host.querySelector<HTMLElement>(".library-preview")!;
+    expect(document.activeElement).toBe(preview);
+    expect(preview.tabIndex).toBe(0);
+    const check = preview.querySelector("input")!;
+    expect(check.closest("label")?.htmlFor).toBe(check.id);
+    const [target, command] = check.getAttribute("aria-describedby")!.split(" ").map(id => document.getElementById(id)!.textContent);
+    expect(target).toContain("host");
+    expect(command).toBe("echo example");
+    expect(preview.querySelector("button")!.disabled).toBe(true);
+    expect(terminalPalette).toHaveBeenCalledTimes(1);
+  });
+
+  it("템플릿 삭제 확인은 취소에 초점을 두고 Tab을 순환하며 Esc로 삭제 단추에 돌아간다", () => {
+    const terminalPalette = vi.fn();
+    const entry = { id: "one", name: "작업", pattern: "pwd", at_ms: 1, pinned: false, outcome: null };
+    act(() => root.render(<CommandEditor client={{ terminalPalette }} target="host" session="s"
+      navigate={vi.fn()} view={{ scope: "templates", edit: entry }} />));
+    const trigger = host.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!;
+    act(() => trigger.click());
+    const group = document.getElementById(trigger.getAttribute("aria-controls")!)!;
+    const [cancel, confirm] = group.querySelectorAll("button");
+    expect(document.activeElement).toBe(cancel);
+    expect(cancel.getAttribute("aria-keyshortcuts")).toBe("Escape");
+    expect(document.getElementById(confirm.getAttribute("aria-describedby")!)?.textContent).toBe(entry.name);
+    for (const shiftKey of [true, false]) {
+      press(cancel, "Tab", { shiftKey });
+      expect(document.activeElement).toBe(confirm);
+      press(confirm, "Tab", { shiftKey });
+      expect(document.activeElement).toBe(cancel);
+    }
+    expect(press(cancel, "Escape", { isComposing: true }).defaultPrevented).toBe(false);
+    expect(group.isConnected).toBe(true);
+    expect(press(cancel, "Escape").defaultPrevented).toBe(true);
+    expect(group.isConnected).toBe(false);
+    expect(trigger.hasAttribute("aria-controls")).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+    expect(terminalPalette).not.toHaveBeenCalled();
+  });
+
+  it("입력 라벨과 민감값 안내를 연결하고 값을 지우면 오류와 실행 차단을 해제한다", () => {
+    const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    const label = host.querySelector<HTMLLabelElement>('label[for="palette-query"]')!;
+    expect(label.htmlFor).toBe(input.id);
+    expect(label.textContent).toBe(t("palette.aria"));
+    expect(document.getElementById(input.getAttribute("aria-controls")!)).toBe(host.querySelector('[role="listbox"]'));
+    edit(input, "token=hidden-example");
+    expect(input.value).toBe("[redacted]");
+    expect(host.innerHTML).not.toContain("hidden-example");
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    const alert = host.querySelector('[role="alert"]')!;
+    expect(alert.textContent).toBe(t("library.palette_sensitive"));
+    expect(input.getAttribute("aria-describedby")).toBe(alert.id);
+    expect(input.getAttribute("aria-errormessage")).toBe(alert.id);
+    expect(input.hasAttribute("aria-activedescendant")).toBe(false);
+    press(input, "Enter");
+    expect(dispatchShortcut).not.toHaveBeenCalled();
+    expect(useWorkbenchStore.getState().modal?.kind).toBe("palette");
+    edit(input, "");
+    expect(input.hasAttribute("aria-invalid")).toBe(false);
+    expect(input.hasAttribute("aria-describedby")).toBe(false);
+    expect(input.hasAttribute("aria-errormessage")).toBe(false);
+    expect(alert.isConnected).toBe(false);
+    expect(input.hasAttribute("aria-activedescendant")).toBe(true);
+  });
+
   it("비활성 명령을 건너뛰고 검색 결과의 첫 실행 가능한 항목을 선택한다", () => {
     const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
     const selected = () => document.getElementById(input.getAttribute("aria-activedescendant") ?? "")?.textContent;
@@ -117,5 +267,21 @@ describe("명령 팔레트 키보드", () => {
     press(target, "Escape");
     expect(useWorkbenchStore.getState().modal).toBeNull();
     expect(dispatchShortcut).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("자동 입력 전체 정지", () => {
+  it("활성 규칙이 있을 때만 명령을 보여주고 Enter로 실행한다", () => {
+    const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    expect(host.textContent).not.toContain(t("palette.pauseAllAutomation"));
+    act(() => useAutomationStore.setState({ rules: [{ status: "active" } as AutomationRule] }));
+    expect(host.textContent).toContain(t("palette.pauseAllAutomation"));
+    edit(input, t("palette.pauseAllAutomation"));
+    press(input, "Enter");
+    expect(pauseAllAutomation).toHaveBeenCalledTimes(1);
+    expect(useWorkbenchStore.getState().modal).toBeNull();
+    act(() => useAutomationStore.setState({ rules: [] }));
+    expect(host.textContent).not.toContain(t("palette.pauseAllAutomation"));
   });
 });

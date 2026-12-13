@@ -10,6 +10,9 @@
 //!   rollout 기록이 더 새로우면 그 기록이 이긴다. 같은 꼬리에서 차례 기록
 //!   (`task_started`·`task_complete`)도 읽어 Codex의 작업 상태로 쓴다
 //!   ([`ModelWatch::codex_turn_status`]).
+//! * mcode: 세션이 남긴 **마지막 LLM 호출 인자**(`llm-call.json`)를 읽는다
+//!   ([`crate::mcode_model`]) — pane이 좁아 화면 상태줄이 effort를 그리지 못할
+//!   때의 폴백이다. 세션 위치는 프로세스가 열어 둔 세션 로그에서 알아낸다.
 //! * 세션 기록이 아직 없으면 실행 인수·(pane 시작 시점의) 설정 기본값을
 //!   잠정값(`Defaults`)으로 쓴다.
 
@@ -39,6 +42,9 @@ const PROJECT_SCAN_MAX: usize = 4_000;
 const ROLLOUT_DAY_SCAN_MAX: usize = 60;
 /// 못 찾은 로그 경로를 다시 찾는 간격(틱).
 const SEARCH_RETRY_TICKS: u32 = 5;
+/// mcode 세션 위치를 다시 찾는 간격(틱) — 같은 프로세스에서 세션이 바뀌면
+/// (재개·새 세션) 이전 세션의 호출 기록을 읽지 않게 따라간다.
+const MCODE_RELOCATE_EVERY: u32 = 5;
 
 fn wall_ms() -> u64 {
     SystemTime::now()
@@ -328,6 +334,13 @@ pub struct ModelWatch {
     /// Codex `/model`의 즉시 저장값을 이 pane에 귀속한 것(벽시계 ms, 값).
     config_change: Option<(u64, ModelObservation)>,
     kimi_config: Option<Cached<Option<agent_model::KimiConfigObservation>>>,
+    /// mcode 세션 위치(열린 fd → 세션 id → 세션 디렉터리).
+    mcode_session: Option<crate::mcode_model::McodeSession>,
+    mcode_session_tick: Option<u32>,
+    /// mcode `llm-call.json` — 마지막 LLM 호출의 모델·effort.
+    mcode_call: Option<Cached<Option<crate::mcode_model::McodeCall>>>,
+    /// mcode `config.yaml` — 표시 이름·기본값.
+    mcode_config: Option<Cached<Option<crate::mcode_model::McodeConfig>>>,
     provider: Option<String>,
     current: Option<(ModelObservation, AgentModelSource)>,
 }
@@ -359,6 +372,10 @@ impl ModelWatch {
             codex_turn: None,
             config_change: None,
             kimi_config: None,
+            mcode_session: None,
+            mcode_session_tick: None,
+            mcode_call: None,
+            mcode_config: None,
             provider: None,
             current: None,
         }
@@ -371,6 +388,11 @@ impl ModelWatch {
 
     pub fn provider(&self) -> Option<&str> {
         self.provider.as_deref()
+    }
+
+    /// 복구 대상도 같은 세션이다. fd 열거와 날짜 디렉터리 탐색을 반복하지 않는다.
+    pub(crate) fn mcode_session(&self) -> Option<&crate::mcode_model::McodeSession> {
+        self.mcode_session.as_ref()
     }
 
     /// Codex가 rollout에 남긴 차례 기록으로 정한 지금 상태 — Claude 레지스트리의
@@ -458,6 +480,10 @@ pub fn refresh(
                 None
             }
         },
+        "mcode" => {
+            watch.provider = None;
+            mcode_current(brief.map(|b| b.pid), watch)
+        }
         _ => {
             watch.provider = None;
             None
@@ -641,6 +667,100 @@ fn kimi_current(
     Some((parsed.observation, source, parsed.provider))
 }
 
+/// mcode의 모델·effort — 세션 위치는 프로세스가 열어 둔 세션 로그에서 찾는다.
+fn mcode_current(
+    pid: Option<u32>,
+    watch: &mut ModelWatch,
+) -> Option<(ModelObservation, AgentModelSource)> {
+    let pid = pid?;
+    mcode_current_from(|| crate::mcode_model::locate(pid), watch)
+}
+
+/// 세션 위치 찾기를 주입할 수 있는 mcode 갱신(시험용).
+///
+/// 값의 우선순위: **마지막 LLM 호출** > 실행 인수(`-m`) > 설정 기본값. 모델
+/// 이름은 설정의 표시 이름(`M4`)이 있으면 그것, 없으면 id 그대로다. effort는
+/// 호출 기록에 없으면 설정 기본값을 쓰되, 그 모델이 thinking을 지원하지
+/// 않으면 붙이지 않는다. 아무 근거도 없으면 `None` — 추측하지 않는다.
+fn mcode_current_from(
+    locate: impl FnOnce() -> Option<crate::mcode_model::McodeSession>,
+    watch: &mut ModelWatch,
+) -> Option<(ModelObservation, AgentModelSource)> {
+    let tick = watch.tick;
+    let due = watch.mcode_session.is_none()
+        || watch
+            .mcode_session_tick
+            .is_none_or(|last| tick.wrapping_sub(last) >= MCODE_RELOCATE_EVERY);
+    if due {
+        watch.mcode_session_tick = Some(tick);
+        let found = locate();
+        if found != watch.mcode_session {
+            // 다른 세션이다 — 이전 세션의 호출 기록·설정을 버린다.
+            watch.mcode_call = None;
+            watch.mcode_config = None;
+            watch.mcode_session = found;
+        }
+    }
+    let session = watch.mcode_session.clone()?;
+
+    let config_path = session.home.join("config.yaml");
+    refresh_cached(
+        &mut watch.mcode_config,
+        &config_path,
+        crate::mcode_model::McodeConfig::read,
+    );
+    let config = watch
+        .mcode_config
+        .as_ref()
+        .and_then(|cached| cached.value.clone())
+        .unwrap_or_default();
+
+    let call_path = session.dir.join("llm-call.json");
+    refresh_cached(
+        &mut watch.mcode_call,
+        &call_path,
+        crate::mcode_model::read_llm_call,
+    );
+    let call = watch
+        .mcode_call
+        .as_ref()
+        .and_then(|cached| cached.value.clone());
+
+    let model_id = call
+        .as_ref()
+        .and_then(|call| call.model.clone())
+        .or_else(|| {
+            watch
+                .launch
+                .as_ref()
+                .and_then(|launch| launch.observation.model.clone())
+                .map(|id| crate::mcode_model::model_id(&id))
+        })
+        .or_else(|| config.default_model().map(str::to_string));
+    let model = model_id
+        .as_deref()
+        .map(|id| config.display_name(id).unwrap_or_else(|| id.to_string()));
+    let effort = call
+        .as_ref()
+        .and_then(|call| call.effort.clone())
+        .or_else(|| {
+            model_id
+                .as_deref()
+                .and_then(|id| config.model_default_effort(id))
+        });
+    let observation = ModelObservation { model, effort };
+    if observation.is_empty() {
+        return None;
+    }
+    // 호출 기록은 세션이 스스로 남긴 기록이라 `Transcript`로 싣는다(잠정값 아님).
+    let source = if call.is_some() {
+        AgentModelSource::Transcript
+    } else {
+        AgentModelSource::Defaults
+    };
+    Some((observation, source))
+}
+
 fn codex_current(
     ctx: &ModelContext<'_>,
     resolved: Option<&Resolved>,
@@ -739,7 +859,7 @@ fn find_codex_rollout(codex_home: &Path, session_id: &str, pid: Option<u32>) -> 
 }
 
 /// 하위 디렉터리를 이름 역순으로(날짜 디렉터리 = 최신 먼저).
-fn dirs_desc(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn dirs_desc(dir: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|entries| {
             entries
@@ -757,6 +877,7 @@ fn dirs_desc(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcode_model::McodeSession;
     use term_contracts::agent_session::AgentSessionSource;
 
     const SESSION: &str = "6d0d2c32-3575-4e13-a11d-c9dad4cb85e1";
@@ -1212,5 +1333,229 @@ mod tests {
         assert_eq!(log.last(&id), Some(9));
         log.forget(&id);
         assert_eq!(log.last(&id), None);
+    }
+
+    // ---------------------------------------------------------------- mcode
+
+    const MCODE_CONFIG: &str = r#"
+defaultModel: minimax/MiniMax-M4
+provider:
+  minimax:
+    models:
+      MiniMax-M4:
+        name: M4
+        thinking:
+          defaultEffort: max
+      MiniMax-M3.1-Flash:
+        name: M3.1-Flash
+        thinking:
+          defaultEffort: default
+      MiniMax-M3:
+        name: M3
+defaultModelThinking:
+  effort: high
+"#;
+
+    impl Env {
+        /// mcode 세션 디렉터리(`<home>/v2/sessions/<Y>/<M>/<D>/…-session_<base64url(id)>`).
+        fn mcode_session(&self, session_id: &str) -> McodeSession {
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            use base64::Engine as _;
+            let encoded = URL_SAFE_NO_PAD.encode(session_id.as_bytes());
+            let home = self.root.join("minimax");
+            let dir = home
+                .join("v2/sessions/2026/12/13")
+                .join(format!("10-00-00-000-session_{encoded}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("manifest.json"),
+                format!(r#"{{"sessionId":"{session_id}"}}"#),
+            )
+            .unwrap();
+            McodeSession {
+                home,
+                session_id: session_id.to_string(),
+                dir,
+            }
+        }
+    }
+
+    fn mcode_launch(argv: &[&str]) -> Option<agent_model::LaunchModel> {
+        Some(agent_model::launch_model(
+            "mcode",
+            &argv.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
+        ))
+    }
+
+    fn mcode_value(
+        current: Option<(ModelObservation, AgentModelSource)>,
+    ) -> (Option<String>, Option<String>, Option<AgentModelSource>) {
+        current
+            .map(|(observation, source)| (observation.model, observation.effort, Some(source)))
+            .unwrap_or((None, None, None))
+    }
+
+    #[test]
+    fn mcode_call_record_beats_launch_arguments_and_config() {
+        let env = Env::new("mcode-call");
+        env.write("minimax/config.yaml", MCODE_CONFIG);
+        let session = env.mcode_session("mvs_call");
+        std::fs::write(
+            session.dir.join("llm-call.json"),
+            r#"{"model":"MiniMax-M3.1-Flash","thinkingLevel":"default","systemPrompt":"x"}"#,
+        )
+        .unwrap();
+
+        let mut watch = ModelWatch::started_at(1_000);
+        watch.launch = mcode_launch(&["mcode", "-m", "minimax/MiniMax-M4"]);
+        let current = mcode_current_from(|| Some(session.clone()), &mut watch);
+        assert_eq!(
+            mcode_value(current),
+            (
+                Some("M3.1-Flash".to_string()),
+                Some("default".to_string()),
+                Some(AgentModelSource::Transcript)
+            ),
+            "마지막 호출의 실제 인자가 가장 정확하다"
+        );
+    }
+
+    #[test]
+    fn mcode_without_a_call_record_is_provisional() {
+        let env = Env::new("mcode-provisional");
+        env.write("minimax/config.yaml", MCODE_CONFIG);
+        let session = env.mcode_session("mvs_new");
+
+        // 설정 기본값.
+        let mut watch = ModelWatch::started_at(1_000);
+        let current = mcode_current_from(|| Some(session.clone()), &mut watch);
+        assert_eq!(
+            mcode_value(current),
+            (
+                Some("M4".to_string()),
+                Some("max".to_string()),
+                Some(AgentModelSource::Defaults)
+            )
+        );
+
+        // 실행 인수가 설정 기본값을 덮는다.
+        let mut watch = ModelWatch::started_at(1_000);
+        watch.launch = mcode_launch(&["mcode", "-m", "minimax/MiniMax-M3.1-Flash"]);
+        let current = mcode_current_from(|| Some(session.clone()), &mut watch);
+        assert_eq!(
+            mcode_value(current),
+            (
+                Some("M3.1-Flash".to_string()),
+                Some("default".to_string()),
+                Some(AgentModelSource::Defaults)
+            )
+        );
+
+        // thinking을 지원하지 않는 모델에는 effort를 붙이지 않는다.
+        let mut watch = ModelWatch::started_at(1_000);
+        watch.launch = mcode_launch(&["mcode", "-m", "minimax/MiniMax-M3"]);
+        let current = mcode_current_from(|| Some(session.clone()), &mut watch);
+        assert_eq!(
+            mcode_value(current),
+            (
+                Some("M3".to_string()),
+                None,
+                Some(AgentModelSource::Defaults)
+            )
+        );
+    }
+
+    #[test]
+    fn mcode_value_follows_the_call_record_file() {
+        let env = Env::new("mcode-follow");
+        env.write("minimax/config.yaml", MCODE_CONFIG);
+        let session = env.mcode_session("mvs_follow");
+        let record = session.dir.join("llm-call.json");
+        std::fs::write(&record, r#"{"model":"MiniMax-M4","thinkingLevel":"max"}"#).unwrap();
+
+        let mut watch = ModelWatch::started_at(1_000);
+        assert_eq!(
+            mcode_value(mcode_current_from(|| Some(session.clone()), &mut watch)),
+            (
+                Some("M4".to_string()),
+                Some("max".to_string()),
+                Some(AgentModelSource::Transcript)
+            )
+        );
+
+        // /model·/effort 뒤 다음 호출에서 기록이 바뀌면 따라간다.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::fs::write(
+            &record,
+            r#"{"model":"MiniMax-M3.1-Flash","thinkingLevel":"default"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mcode_value(mcode_current_from(|| Some(session.clone()), &mut watch)),
+            (
+                Some("M3.1-Flash".to_string()),
+                Some("default".to_string()),
+                Some(AgentModelSource::Transcript)
+            )
+        );
+
+        // 기록이 사라지면 잠정값으로 물러난다.
+        std::fs::remove_file(&record).unwrap();
+        assert_eq!(
+            mcode_value(mcode_current_from(|| Some(session.clone()), &mut watch)),
+            (
+                Some("M4".to_string()),
+                Some("max".to_string()),
+                Some(AgentModelSource::Defaults)
+            )
+        );
+    }
+
+    #[test]
+    fn mcode_session_change_drops_the_previous_call_record() {
+        let env = Env::new("mcode-resume");
+        env.write("minimax/config.yaml", MCODE_CONFIG);
+        let first = env.mcode_session("mvs_first");
+        let second = env.mcode_session("mvs_second");
+        std::fs::write(
+            first.dir.join("llm-call.json"),
+            r#"{"model":"MiniMax-M3.1-Flash","thinkingLevel":"default"}"#,
+        )
+        .unwrap();
+
+        let mut watch = ModelWatch::started_at(1_000);
+        watch.tick = 1;
+        assert_eq!(
+            mcode_value(mcode_current_from(|| Some(first.clone()), &mut watch)),
+            (
+                Some("M3.1-Flash".to_string()),
+                Some("default".to_string()),
+                Some(AgentModelSource::Transcript)
+            )
+        );
+
+        // 같은 프로세스에서 세션이 바뀌면(재개·새 세션) 이전 세션의 기록을 읽지 않는다.
+        watch.tick = 1 + MCODE_RELOCATE_EVERY;
+        assert_eq!(
+            mcode_value(mcode_current_from(|| Some(second.clone()), &mut watch)),
+            (
+                Some("M4".to_string()),
+                Some("max".to_string()),
+                Some(AgentModelSource::Defaults)
+            )
+        );
+    }
+
+    #[test]
+    fn mcode_without_a_session_reports_nothing() {
+        let mut watch = ModelWatch::started_at(1_000);
+        assert_eq!(
+            mcode_value(mcode_current_from(|| None, &mut watch)),
+            (None, None, None)
+        );
+        assert_eq!(
+            mcode_value(mcode_current(None, &mut watch)),
+            (None, None, None)
+        );
     }
 }

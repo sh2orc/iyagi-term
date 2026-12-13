@@ -10,6 +10,7 @@ import { base64ToBytes } from "../daemon/base64";
 import { MockDaemonClient } from "../daemon/mockClient";
 import type { SessionOutput } from "../../generated/SessionOutput";
 import { SessionController } from "./sessionController";
+import { inputIssueOf, setInputIssue } from "./inputHealth";
 import { SessionPipeline } from "./pipeline";
 import { TerminalRegistry, type TerminalLike } from "./registry";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
@@ -125,6 +126,34 @@ afterEach(() => {
 });
 
 describe("SessionController paste", () => {
+  it("부분 전달 가능성을 한 번만 알리고 교체된 화면의 늦은 오류는 무시한다", () => {
+    const { controller, pipelines } = setup();
+    const internal = controller as unknown as {
+      sessionIndex: Map<string, { viewId: string; leafId: string }>;
+      recoverFromInputFailure(view: string, session: string, error: Error): void;
+    };
+    const session = "session-1";
+    const target = { ...pane("leaf-1", "view-1"), sessionId: session };
+    useWorkbenchStore.setState({ panes: { "leaf-1": target } });
+    internal.sessionIndex.set(session, target);
+    const toast = vi.spyOn(controller, "toast");
+    const fail = (view: string) => internal.recoverFromInputFailure(view, session,
+      Object.assign(new Error("write error"), { code: "INPUT_OUTCOME_UNKNOWN" }));
+    try {
+      fail("old-view");
+      expect(toast).not.toHaveBeenCalled();
+      fail("view-1");
+      fail("view-1");
+      expect(inputIssueOf(session)).toBe("unknown");
+      expect(toast).toHaveBeenCalledTimes(1);
+      expect(toast).toHaveBeenCalledWith(t("terminal.input.unknown", { title: target.title }));
+    } finally {
+      setInputIssue(session, null);
+      pipelines.clear();
+      controller.dispose();
+    }
+  });
+
   it("pasteText sends to the pane that received the paste, in that pane's paste mode", () => {
     const { controller, sent } = setup();
     controller.pasteText("echo hi\nls", "leaf-2");
@@ -158,6 +187,29 @@ describe("SessionController paste", () => {
     vi.stubGlobal("navigator", { clipboard: { readText: vi.fn(async () => "pwd") } });
     await controller.pasteFromClipboard();
     expect(sent["view-1"]).toEqual(["pwd"]);
+  });
+
+  it("does not send a pending clipboard read to newly enabled broadcast recipients", async () => {
+    const { controller, sent } = setup();
+    vi.stubGlobal("navigator", { clipboard: { readText: async () => {
+      useWorkbenchStore.setState({ broadcastInput: true });
+      return "pwd";
+    } } });
+    await controller.pasteFromClipboard();
+    expect(sent).toEqual({ "view-1": [], "view-2": [] });
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.clipboard.targetChanged"));
+  });
+
+  it("explains why a read-only pane cannot paste before reading the clipboard", async () => {
+    const { controller, sent } = setup();
+    const readText = vi.fn(async () => "pwd");
+    vi.stubGlobal("navigator", { clipboard: { readText } });
+    useWorkbenchStore.setState({ panes: { "leaf-1": { ...pane("leaf-1", "view-1"), readOnly: true } } });
+    await controller.pasteFromClipboard();
+    expect(readText).not.toHaveBeenCalled();
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.paste.readOnly"));
+    controller.pasteText("pwd", "leaf-1");
+    expect(sent["view-1"]).toEqual([]);
   });
 
   it("cancels a pending clipboard read when the user selects another pane", async () => {

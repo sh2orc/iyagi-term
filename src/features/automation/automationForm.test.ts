@@ -133,6 +133,11 @@ describe("specFromForm", () => {
     ...patch,
   });
 
+  it("다른 설정을 편집할 때 저장된 우선순위를 유지한다", () => {
+    expect(specFromForm(base({})).priority).toBeUndefined();
+    expect(specFromForm(base({ editBase: { ...specFromForm(base({})), priority: -2 } })).priority).toBe(-2);
+  });
+
   it("값·단위를 ms로, 문구·이름의 앞뒤 공백을 걷어 계약 모양으로 바꾼다", () => {
     const spec = specFromForm(
       base({ name: "  nudge ", idleValue: "2.5", idleUnit: "m", stopPhrase: "  ALL DONE ", maxFires: "20" }),
@@ -145,6 +150,7 @@ describe("specFromForm", () => {
       text: "continue",
       steps: null,
       writer: null,
+      protected: false,
       submit: true,
       stop_phrase: "ALL DONE",
       max_fires: 20,
@@ -281,6 +287,7 @@ describe("formFromRule", () => {
       writer: null,
       stall_limit: null,
       end_at_ms: null,
+      protected: false,
       target: { kind: "sessions", session_ids: ["sess-a"] },
     });
   });
@@ -448,4 +455,41 @@ describe("withAgentGuard — 맨 셸에 보내지 않게", () => {
     const all = { ...before, targetKind: "all" as const };
     expect(withAgentGuard(all, { ...all, name: "x" }, live).agentMode).toBe("any");
   });
+});
+
+
+describe("보호 모드", () => {
+  it("새 규칙은 꺼져 있고, 사용자가 켠 값과 값이 없는 기존 규칙을 구분해 읽는다", () => {
+    const [claude] = liveTerminals(tabs, panes);
+    const form = defaultForm(claude, NOW);
+    expect(form.protected).toBe(false);
+    expect(specFromForm(form).protected).toBe(false);
+    expect(specFromForm({ ...form, protected: true }).protected).toBe(true);
+
+    const spec = { ...specFromForm(form), protected: false };
+    const stored = {
+      rule_id: "protected-rule",
+      spec,
+      status: "active",
+      created_at_ms: 0,
+      updated_at_ms: 0,
+      ended_reason: null,
+      targets: [],
+    } as AutomationRule;
+    expect(formFromRule(stored, liveTerminals(tabs, panes), NOW).protected).toBe(false);
+    const legacy = { ...stored, spec: { ...spec, protected: undefined } };
+    expect(formFromRule(legacy, liveTerminals(tabs, panes), NOW).protected).toBe(false);
+  });
+});
+
+it("round-trips manual context without permitting direct terminal delivery", () => {
+  const form = defaultForm(null, NOW);
+  const spec = specFromForm({ ...form, targetKind: "all", trigger: "manual_context", textMode: "ai", goal: "Check", protected: false });
+  expect(spec.protected).toBe(true);
+  expect(spec.trigger.kind).toBe("manual_context");
+  const rule: AutomationRule = { rule_id: "review", status: "active", targets: [], created_at_ms: NOW, updated_at_ms: NOW, spec };
+  const restored = formFromRule(rule, [], NOW);
+  expect(restored.trigger).toBe("manual_context");
+  expect(restored.protected).toBe(true);
+  expect(specFromForm(restored).trigger).toEqual(spec.trigger);
 });

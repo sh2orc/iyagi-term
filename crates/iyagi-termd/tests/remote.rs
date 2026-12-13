@@ -303,15 +303,26 @@ async fn paired_transport(
     let challenge = local
         .request("remote.pair_begin", json!({"device_name": name}))
         .expect("pair begin");
+    let code = challenge["code"].as_str().unwrap();
+    let expiry = challenge["expires_at_ms"].as_u64().unwrap();
+    assert_eq!(challenge["listen"], listen.to_string());
+    assert_eq!(
+        challenge["invite"],
+        format!("IYAGI1/{host_id}/{listen}/{code}/{expiry}").to_ascii_uppercase()
+    );
+    let status = local.request("remote.status", json!({})).unwrap();
+    assert_eq!(status["pairing_expires_at_ms"], expiry);
+    assert!(status.get("invite").is_none() && status.get("code").is_none());
     let paired = term_client::pair(
         transport.connect("iroh").await.expect("pair stream"),
-        challenge["code"].as_str().expect("pair code"),
+        code,
         name,
     )
     .await
     .expect("pair");
     assert_eq!(paired.host_id, host_id.to_string());
     assert_eq!(paired.device_id, transport.device_id().to_string());
+    assert!(local.request("remote.status", json!({})).unwrap()["pairing_expires_at_ms"].is_null());
     (transport, paired)
 }
 

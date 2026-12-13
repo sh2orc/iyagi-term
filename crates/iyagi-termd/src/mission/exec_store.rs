@@ -7,6 +7,42 @@ use crate::exec::persistence::{never_started, same_launch, ExecPersistence};
 use std::sync::Arc;
 use term_contracts::mission::{types::*, MissionErrorCode, MissionRpcError};
 
+// Only recovery bridges wall clocks. Live execution always uses Instant.
+// Clamp clock regressions to the durable checkpoint, and subtract the union
+// of approval intervals so concurrent questions cannot grant time twice.
+fn recovered_ms(record: &ExecRecord, run: &Run, decisions: &[Decision], now: &str) -> u64 {
+    use crate::agent_model::iso8601_utc_ms as parse;
+    let checkpoint = run.active_time_ms.get();
+    let (Some(start), Some(end)) = (record.started_at.as_deref().and_then(parse), parse(now))
+    else {
+        return checkpoint;
+    };
+    let mut pauses: Vec<_> = decisions
+        .iter()
+        .filter(|d| {
+            d.kind == DecisionKind::Approval && d.requesting_run_id.as_ref() == Some(&run.id)
+        })
+        .filter_map(|d| {
+            let until = d
+                .answered_at
+                .as_deref()
+                .and_then(parse)
+                .or_else(|| (d.state == DecisionState::Open).then_some(end))?;
+            Some((parse(&d.created_at)?.max(start), until.min(end)))
+        })
+        .collect();
+    pauses.sort_unstable();
+    let mut cursor = start;
+    let mut elapsed = 0u64;
+    for (from, to) in pauses {
+        if to > from {
+            elapsed = elapsed.saturating_add(from.saturating_sub(cursor));
+            cursor = cursor.max(to);
+        }
+    }
+    checkpoint.max(elapsed.saturating_add(end.saturating_sub(cursor)))
+}
+
 struct MissionExecStore {
     service: Arc<MissionService>,
 }
@@ -239,7 +275,7 @@ impl MissionExecStore {
         ended.exit_code = None;
         for _ in 0..32 {
             let snapshot = workflow::load_entities(&self.service.storage, &expected.mission_id)?;
-            self.validate_recovered(expected, &snapshot)?;
+            let mut run = self.validate_recovered(expected, &snapshot)?.clone();
             let stored = snapshot
                 .execs
                 .iter()
@@ -265,10 +301,22 @@ impl MissionExecStore {
                     "recovered execution changed before exit commit",
                 ));
             }
+            let mut changes = vec![Entity::Exec(Box::new(ended.clone()))];
+            let elapsed = recovered_ms(expected, &run, &snapshot.decisions, ended_at);
+            if elapsed > run.active_time_ms.get() {
+                run.active_time_ms =
+                    term_contracts::ids::U64String::new(elapsed).map_err(|_| {
+                        failed(
+                            MissionErrorCode::IntegrityFailed,
+                            "invalid recovered run clock",
+                        )
+                    })?;
+                changes.push(Entity::Run(Box::new(run)));
+            }
             match self.service.commit_actor(
                 snapshot.mission,
                 "engine.exec_recovered_exit",
-                vec![Entity::Exec(Box::new(ended.clone()))],
+                changes,
                 vec![],
             ) {
                 Err(error) if error.code == MissionErrorCode::RevisionConflict => continue,
@@ -689,6 +737,42 @@ impl ExecPersistence for MissionExecStore {
     fn confirm_recovered_exit(&self, expected: &ExecRecord, ended_at: &str) -> std::io::Result<()> {
         self.confirm_recovered_record(expected, ended_at)
             .map_err(io_error)
+    }
+    fn recovery_clock(
+        &self,
+        record: &ExecRecord,
+    ) -> std::io::Result<Option<crate::exec::persistence::RecoveryClock>> {
+        if record.started_at.is_none() {
+            return Ok(None);
+        }
+        let snapshot =
+            workflow::load_entities(&self.service.storage, &record.mission_id).map_err(io_error)?;
+        let run = snapshot
+            .runs
+            .iter()
+            .find(|run| run.id == record.run_id && run.exec_id.as_ref() == Some(&record.id))
+            .ok_or_else(|| std::io::Error::other("missing recovered run clock"))?;
+        let prior = super::engine::spent_ms(&snapshot.runs, &run.task_id)
+            .saturating_sub(run.active_time_ms.get());
+        let current = recovered_ms(
+            record,
+            run,
+            &snapshot.decisions,
+            &term_storage::time::now_iso8601(),
+        );
+        let mut limit = snapshot.mission.policy.run_time_limit_ms.get();
+        if run.binding_snapshot.is_none() && has_recoverable_group(record) {
+            let frozen =
+                match deterministic_launch(&self.service, &snapshot, run).map_err(io_error)? {
+                    DeterministicLaunch::Verification(launch) => launch.timeout_ms,
+                    DeterministicLaunch::Integration(launch) => launch.timeout_ms,
+                };
+            limit = limit.min(prior.saturating_add(frozen));
+        }
+        Ok(Some(crate::exec::persistence::RecoveryClock {
+            limit_ms: limit,
+            spent_ms: prior.saturating_add(current),
+        }))
     }
     fn recovery_records(&self, previous: &[Id]) -> std::io::Result<Vec<ExecRecord>> {
         self.service

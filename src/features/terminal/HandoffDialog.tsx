@@ -165,7 +165,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
     <div className="handoff-dialog">
       <h2 id="handoff-title">{t(automationRuleId ? "automation.handoff.choose" : "handoff.title")}</h2>
       {automationRuleId && <p>{t("automation.handoff.help")}</p>}
-      <p title={cwd}>{t("handoff.folder", { cwd: abbreviateHome(cwd, homeDir) })}</p>
+      <p id="handoff-folder" title={cwd}>{t("handoff.folder", { cwd: abbreviateHome(cwd, homeDir) })}</p>
       {!data && !error && <p role="status">{t("handoff.loading")}</p>}
       {data && <>
         <details>
@@ -183,8 +183,8 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
           </details>}
         {automationRuleId && !canArm && <p role="status">{t("automation.handoff.sourceHook")}</p>}
         {data.choices.length === 0 && <p>{t("handoff.noTargets")}</p>}
-        {!automationRuleId && canArm && !armed && data.choices.length > 0 && <label>
-          <input type="checkbox" checked={resumeOnExit} disabled={submitting} onChange={event => setResumeOnExit(event.target.checked)} />
+        {!automationRuleId && canArm && !armed && data.choices.length > 0 && <label htmlFor={choiceId + "-resume"}>
+          <input id={choiceId + "-resume"} type="checkbox" checked={resumeOnExit} disabled={submitting} onChange={event => setResumeOnExit(event.target.checked)} />
           {t("handoff.resumeOnExit")}
         </label>}
         {data.choices.map(candidate => {
@@ -215,7 +215,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
       {error && <p role="alert">{error}</p>}
       <div className="modal-actions">
         <button type="button" disabled={submitting || stale} onClick={() => setReload(n => n + 1)}>{t("handoff.refresh")}</button>
-        <button type="button" onClick={close}>{t("handoff.close")}</button>
+        <button type="button" aria-keyshortcuts="Escape" onClick={close}>{t("handoff.close")}</button>
       </div>
     </div>
   );

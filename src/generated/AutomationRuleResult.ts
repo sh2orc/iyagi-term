@@ -4,4 +4,4 @@ import type { AutomationRuleSnapshot } from "./AutomationRuleSnapshot";
 /**
  * `automation.create`·`automation.update` result.
  */
-export type AutomationRuleResult = { rule: AutomationRuleSnapshot, };
+export type AutomationRuleResult = { rule: AutomationRuleSnapshot, correlation_id?: string | null, };

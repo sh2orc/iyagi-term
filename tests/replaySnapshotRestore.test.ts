@@ -88,6 +88,23 @@ function reload(controller: SessionController, extra: Partial<ControllerDeps>, m
 
 const encode = (text: string) => new TextEncoder().encode(text);
 
+const ACCENT = "\x1b[38;2;104;192;255m";
+const MUTED = "\x1b[38;2;102;102;102m";
+const TEXT = "\x1b[38;2;173;173;173m";
+const RESET = "\x1b[39m";
+
+/** 실제 pane 저널에서 본 상태줄 한 줄: `⎇ main │ Auto │ ✦ M4 · Effort max │ Context 59% left`. */
+function statusLine(model: string, effort: string): string {
+  const dim = (text: string): string => `${MUTED}${text}${RESET}`;
+  const accent = (text: string): string => `${ACCENT}${text}${RESET}`;
+  return [
+    `${accent("⎇")} ${TEXT}main${RESET}`,
+    `\x1b[1m${ACCENT}Auto${RESET}\x1b[22m`,
+    `${accent("✦")} ${accent(model)}${dim(" · ")}${TEXT}Effort ${effort}${RESET}`,
+    `${TEXT}Context 59% left${RESET}`,
+  ].join(dim(" │ "));
+}
+
 describe("replay snapshot restore", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -194,5 +211,97 @@ describe("replay snapshot restore", () => {
     expect(decodeReplaySnapshot({ ...good, data: 42 }, "s1")).toBeNull();
     expect(decodeReplaySnapshot({ ...good, clearMark: -3 }, "s1")?.clearMark).toBe(0);
     expect(decodeReplaySnapshot(null, "s1")).toBeNull();
+  });
+
+  it("스냅샷에 실린 mcode 상태줄 값을 되살린다 — 뒤에 그릴 프레임이 없어도", async () => {
+    const mock = makeMock();
+    const store = createMemorySnapshotStore();
+    const serializeTerminal = () => ({ data: "[saved screen]", cols: 80, rows: 24 });
+    const controller = new SessionController({
+      client: mock, registry: makeRegistry([]), platform: "windows", replaySnapshots: store, serializeTerminal,
+    });
+    controller.start();
+    controller.newTerminal();
+    await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
+    const pane = Object.values(useWorkbenchStore.getState().panes)[0];
+    mock.emitProgramOutput(pane.sessionId!, encode(statusLine("M4", "max")));
+    await vi.waitFor(() =>
+      expect(useWorkbenchStore.getState().panes[pane.leafId]?.mcodeStatus).toEqual({ model: "M4", effort: "max" }));
+
+    // 터미널을 남겨 두고 끝낸다 → 화면과 함께 상태줄 값도 저장한다.
+    await controller.confirmQuit(false);
+    expect(store.entries.get(pane.sessionId!)?.mcodeStatus).toEqual({ model: "M4", effort: "max" });
+
+    const { restored } = reload(controller, { replaySnapshots: store, serializeTerminal }, mock);
+    // 작업 공간 저장에는 실리지 않는다 — 스냅샷이 되살리는 값이다.
+    expect(useWorkbenchStore.getState().panes[pane.leafId]?.mcodeStatus).toBeUndefined();
+    restored.start();
+    await restored.restoreWorkspace();
+    await vi.waitFor(() => expect(useWorkbenchStore.getState().panes[pane.leafId]?.phase).toBe("live"));
+    // 바로는 싣지 않는다 — 스냅샷이 뜬 뒤 mcode가 강제 종료됐을 수 있다.
+    expect(useWorkbenchStore.getState().panes[pane.leafId]?.mcodeStatus).toBeUndefined();
+    // 상태 보고로 mcode가 확인되면 그때 되살린다.
+    mock.emitProgramOutput(pane.sessionId!, encode("\x1b]7501;state=idle:app=mcode\x1b\\"));
+    await vi.waitFor(() =>
+      expect(useWorkbenchStore.getState().panes[pane.leafId]?.mcodeStatus).toEqual({ model: "M4", effort: "max" }));
+    restored.dispose();
+    mock.dispose();
+  });
+
+  it("스냅샷 뒤 mcode가 제목 비움 없이 강제 종료됐으면 지난 값을 되살리지 않는다", async () => {
+    const mock = makeMock();
+    const store = createMemorySnapshotStore();
+    const serializeTerminal = () => ({ data: "[saved screen]", cols: 80, rows: 24 });
+    const controller = new SessionController({
+      client: mock, registry: makeRegistry([]), platform: "windows", replaySnapshots: store, serializeTerminal,
+    });
+    controller.start();
+    controller.newTerminal();
+    await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
+    const pane = Object.values(useWorkbenchStore.getState().panes)[0];
+    mock.emitProgramOutput(pane.sessionId!, encode(statusLine("M4", "max")));
+    await vi.waitFor(() =>
+      expect(useWorkbenchStore.getState().panes[pane.leafId]?.mcodeStatus).toEqual({ model: "M4", effort: "max" }));
+    await controller.confirmQuit(false);
+    expect(store.entries.get(pane.sessionId!)?.mcodeStatus).toEqual({ model: "M4", effort: "max" });
+
+    // 스냅샷 뒤에 mcode가 kill -9 됐다 — 제목 비움도, 새 상태줄도, 상태 보고도 없다.
+    const { restored, terminals } = reload(controller, { replaySnapshots: store, serializeTerminal }, mock);
+    restored.start();
+    await restored.restoreWorkspace();
+    await vi.waitFor(() => expect(useWorkbenchStore.getState().panes[pane.leafId]?.phase).toBe("live"));
+    mock.emitProgramOutput(pane.sessionId!, encode("sh2orc@host ~ % "));
+    await vi.waitFor(() => expect(terminals[0].text()).toContain("sh2orc@host"));
+    expect(useWorkbenchStore.getState().panes[pane.leafId]?.mcodeStatus).toBeUndefined();
+    restored.dispose();
+    mock.dispose();
+  });
+
+  it("스냅샷 뒤 레코드의 새 상태줄로 값을 갱신한다(재생 추적)", async () => {
+    const mock = makeMock();
+    const store = createMemorySnapshotStore();
+    const serializeTerminal = () => ({ data: "[saved screen]", cols: 80, rows: 24 });
+    const controller = new SessionController({
+      client: mock, registry: makeRegistry([]), platform: "windows", replaySnapshots: store, serializeTerminal,
+    });
+    controller.start();
+    controller.newTerminal();
+    await vi.waitFor(() => expect(Object.values(useWorkbenchStore.getState().panes)[0]?.phase).toBe("live"));
+    const pane = Object.values(useWorkbenchStore.getState().panes)[0];
+    mock.emitProgramOutput(pane.sessionId!, encode(statusLine("M4", "max")));
+    await vi.waitFor(() =>
+      expect(useWorkbenchStore.getState().panes[pane.leafId]?.mcodeStatus).toEqual({ model: "M4", effort: "max" }));
+    await controller.confirmQuit(false);
+
+    // 스냅샷 뒤에 모델이 바뀌었다 — 복원 뒤 재생이 그 값으로 갱신해야 한다.
+    mock.emitProgramOutput(pane.sessionId!, encode(statusLine("M5", "high")));
+    const { restored } = reload(controller, { replaySnapshots: store, serializeTerminal }, mock);
+    restored.start();
+    await restored.restoreWorkspace();
+    await vi.waitFor(() => expect(useWorkbenchStore.getState().panes[pane.leafId]?.phase).toBe("live"));
+    await vi.waitFor(() =>
+      expect(useWorkbenchStore.getState().panes[pane.leafId]?.mcodeStatus).toEqual({ model: "M5", effort: "high" }));
+    restored.dispose();
+    mock.dispose();
   });
 });

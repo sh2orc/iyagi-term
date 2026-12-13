@@ -239,7 +239,14 @@ fn api_error_phrase_arms_and_recovery_notifies_without_typing() {
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
 
     // AI CLI처럼 키 단위로 입력을 읽어 출력으로 되돌리는 가짜 `claude`.
-    let (_cli, session) = FakeCli::launch(&mut control, "{claude}", &["echo", "--raw"]);
+    let (_cli, session) = FakeCli::launch(&mut control, "{claude}", &["echo", "--raw", "--ready"]);
+    // 프로세스 발견은 raw 모드 진입보다 빠를 수 있다. 그 사이에 입력하면 커널이 오류 문구를
+    // 먼저 에코해 CLI가 아직 입력을 읽지 못하는 시점에 회복 판정이 실행된다.
+    let deadline = Instant::now() + SETTLE;
+    while journal_count(&mut control, &session, "fixture-echo-ready") == 0 {
+        assert!(Instant::now() < deadline, "fake CLI did not become ready");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let (view, epoch) = attach_writer(&mut control, &session);
     send_input(
         &mut control,
@@ -357,10 +364,14 @@ fn a_stopped_cli_gets_nothing_typed() {
 
 /// 저널에서 `continue`가 보이는 줄 수.
 fn continue_count(control: &mut Client, session: &str) -> usize {
+    journal_count(control, session, "continue")
+}
+
+fn journal_count(control: &mut Client, session: &str, query: &str) -> usize {
     control
         .request(
             "session.search",
-            json!({ "query": "continue", "session_id": session }),
+            json!({ "query": query, "session_id": session }),
         )
         .expect("session.search")["matches"]
         .as_array()

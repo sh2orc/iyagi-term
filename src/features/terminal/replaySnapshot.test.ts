@@ -54,7 +54,7 @@ function fakeIndexedDb(first: "normal" | "blocked" | "stalled" = "normal") {
 
 const snapshot: ReplaySnapshot = {
   sessionId: "s1", seq: 7, cols: 80, rows: 24, data: "hello", clearMark: 0,
-  terminalTitle: null, historyRebuilder: false, savedAt: 1,
+  terminalTitle: null, mcodeStatus: null, historyRebuilder: false, savedAt: 1,
 };
 
 it("엔진이 연결을 끊으면 다음 호출이 다시 열어 스냅샷을 계속 읽고 쓴다", async () => {
@@ -125,4 +125,31 @@ it("저장소 열기가 동기적으로 실패해도 다음 복구에서 다시 
   await store.save(snapshot);
   expect(await store.load("s1")).toEqual(snapshot);
   expect(attempts).toBe(2);
+});
+
+it("does not persist credentials split across ANSI runs or reuse an earlier stale frame", async () => {
+  const { createMemorySnapshotStore } = await import("./replaySnapshot");
+  const memory = createMemorySnapshotStore();
+  await memory.save({ ...snapshot, terminalTitle: "TOKEN=example" });
+  expect(memory.entries.get("s1")?.terminalTitle).toBe("[redacted]");
+  const sensitive = { ...snapshot, data: "x".repeat(8190) + "api_\x1b[31mkey=example" };
+  await memory.save(sensitive);
+  expect(memory.entries.size).toBe(0);
+  memory.entries.set("s1", sensitive);
+  expect(await memory.load("s1")).toBeNull();
+});
+
+it("mcode 상태줄 값은 모양이 맞을 때만 되살린다", async () => {
+  const { createMemorySnapshotStore } = await import("./replaySnapshot");
+  const memory = createMemorySnapshotStore();
+  await memory.save({ ...snapshot, mcodeStatus: { model: "M4", effort: "max" } });
+  expect((await memory.load("s1"))?.mcodeStatus).toEqual({ model: "M4", effort: "max" });
+  // 값 하나가 어긋나면 그 값만 없음으로 되살린다.
+  await memory.save({ ...snapshot, mcodeStatus: { model: "M4", effort: 42 } as unknown as ReplaySnapshot["mcodeStatus"] });
+  expect((await memory.load("s1"))?.mcodeStatus).toEqual({ model: "M4", effort: null });
+  // 표시할 값이 없는 상태줄(`✦ no model`)과 모양이 다른 값은 없음이다.
+  await memory.save({ ...snapshot, mcodeStatus: { model: null, effort: null } });
+  expect((await memory.load("s1"))?.mcodeStatus).toBeNull();
+  await memory.save({ ...snapshot, mcodeStatus: "M4" as unknown as ReplaySnapshot["mcodeStatus"] });
+  expect((await memory.load("s1"))?.mcodeStatus).toBeNull();
 });

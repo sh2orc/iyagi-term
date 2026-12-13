@@ -10,6 +10,7 @@
  * — 출력·환경 변수는 넣지 않는다.
  */
 
+import { metadataText } from "./metadata";
 import type { WorkloadSummary } from "../generated/WorkloadSummary";
 import { isKnownAgent } from "../features/terminal/agentNames";
 import { isSpinnerFrame, persistedTitle, sanitizeOscTitle } from "../features/terminal/osc";
@@ -167,8 +168,8 @@ export function encodeWorkloadMemory(memory: WorkloadMemory): string {
     .slice(-WORKLOAD_MEMORY_RETAINED)
     .map(([workloadId, remembered]): StoredEntry =>
       remembered.recoveredBy
-        ? [workloadId, persistedTitle(remembered.title), remembered.agent, remembered.recoveredBy]
-        : [workloadId, persistedTitle(remembered.title), remembered.agent],
+        ? [workloadId, remembered.title && metadataText(persistedTitle(remembered.title)), remembered.agent, remembered.recoveredBy]
+        : [workloadId, remembered.title && metadataText(persistedTitle(remembered.title)), remembered.agent],
     );
   return JSON.stringify(entries);
 }
@@ -184,7 +185,8 @@ export function decodeWorkloadMemory(raw: string | null): Record<string, Remembe
       if (!Array.isArray(entry)) continue;
       const [workloadId, rawTitle, rawAgent, rawRecoveredBy] = entry as unknown[];
       if (!isWorkloadId(workloadId)) continue;
-      const title = typeof rawTitle === "string" ? sanitizeOscTitle(rawTitle) : null;
+      const clean = typeof rawTitle === "string" ? sanitizeOscTitle(rawTitle) : null;
+      const title = clean && metadataText(clean);
       const agent = typeof rawAgent === "string" && isKnownAgent(rawAgent) ? rawAgent : null;
       const recoveredBy = isWorkloadId(rawRecoveredBy) && rawRecoveredBy !== workloadId ? rawRecoveredBy : null;
       if (recoveredBy !== null) entries.push([workloadId, { title, agent, recoveredBy }]);

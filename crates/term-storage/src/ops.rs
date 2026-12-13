@@ -925,6 +925,38 @@ pub(crate) fn skip_stale_scheduled_commands(
 
 // -- automation rules --------------------------------------------------------
 
+// Publish the rule and its provenance together. A failed journal write must
+// roll back the definition, including the first insert of a new rule.
+pub(crate) fn save_automation_versions(
+    conn: &mut Connection,
+    id: Option<&AutomationId>,
+    book: &str,
+    publish: Option<&AutomationRule>,
+) -> StorageResult<()> {
+    let tx = conn.transaction()?;
+    let mut key = id.map(AutomationId::as_str);
+    if let Some(rule) = publish {
+        if let Some(existing) = id {
+            if existing != &rule.rule_id || !update_automation_rule(&tx, rule)? {
+                return Err(StorageError::InvalidArgument(
+                    "automation version target changed",
+                ));
+            }
+        } else {
+            insert_automation_rule(&tx, rule)?;
+            tx.execute("DELETE FROM automation_versions WHERE slot='new'", [])?;
+            key = Some(rule.rule_id.as_str());
+        }
+    }
+    tx.execute(
+        "INSERT INTO automation_versions(slot,rule_id,book) VALUES(?1,?2,?3)
+        ON CONFLICT(slot) DO UPDATE SET book=excluded.book",
+        params![key.unwrap_or("new"), key, book],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn automation_spec_json(rule: &AutomationRule) -> StorageResult<String> {
     // 순수 데이터 구조체라 실패하지 않지만, 실패해도 패닉 대신 거절한다.
     serde_json::to_string(&rule.spec).map_err(|_| {
@@ -936,14 +968,14 @@ fn automation_spec_json(rule: &AutomationRule) -> StorageResult<String> {
 /// must never replace a claim, even if the caller supplies a new rule version.
 pub(crate) fn claim_automation_fire(
     conn: &Connection,
-    request: &RequestId,
+    request: &str,
     rule: &AutomationId,
 ) -> StorageResult<bool> {
     Ok(conn.execute(
         "INSERT INTO automation_fire_requests(request_id, rule_id)
          SELECT ?1, id FROM automation_rules WHERE id = ?2
          ON CONFLICT(request_id) DO NOTHING",
-        params![request.as_str(), rule.as_str()],
+        params![request, rule.as_str()],
     )? == 1)
 }
 
@@ -961,7 +993,7 @@ pub(crate) fn release_automation_fire(
 
 /// 새 규칙을 저장한다(대상별 진행 상황은 저장하지 않는다).
 pub(crate) fn insert_automation_rule(
-    conn: &mut Connection,
+    conn: &Connection,
     rule: &AutomationRule,
 ) -> StorageResult<()> {
     conn.execute(
@@ -982,7 +1014,7 @@ pub(crate) fn insert_automation_rule(
 
 /// 정의·상태를 통째로 덮어쓴다. 없는 규칙이면 false(에러가 아니다).
 pub(crate) fn update_automation_rule(
-    conn: &mut Connection,
+    conn: &Connection,
     rule: &AutomationRule,
 ) -> StorageResult<bool> {
     let changed = conn.execute(
@@ -1031,7 +1063,77 @@ pub(crate) fn prune_ended_automation_rules(
     Ok(changed)
 }
 
-/// ?? ??? ?? ?? ??? ? ?????? ????.
+/// Keep policy changes and their immediate removal of expired rows atomic.
+pub(crate) fn manage_automation_history(
+    conn: &mut Connection,
+    days: Option<u32>,
+    cutoff: u64,
+    clear: bool,
+) -> StorageResult<usize> {
+    let tx = conn.transaction()?;
+    if let Some(days) = days {
+        tx.execute(
+            "UPDATE automation_history_policy SET days = ?1 WHERE id = 1",
+            [days],
+        )?;
+    }
+    let removed = if clear {
+        tx.execute("DELETE FROM automation_history", [])?
+    } else if cutoff > 0 {
+        tx.execute(
+            "DELETE FROM automation_history WHERE CASE WHEN json_valid(event_json)
+                    THEN json_extract(event_json, '$.at_ms') < ?1 ELSE 1 END",
+            [cutoff],
+        )?
+    } else {
+        0
+    };
+    tx.commit()?;
+    Ok(removed)
+}
+
+/// Backfill legacy JSON without deleting and reinserting the retained history.
+pub(crate) fn restore_automation_history(
+    conn: &mut Connection,
+    limit: usize,
+    upgrade: fn(&mut AutomationChangedPayload),
+) -> StorageResult<Vec<AutomationChangedPayload>> {
+    let tx = conn.transaction()?;
+    // Also enforce the count limit for upgraded or imported databases.
+    tx.execute("DELETE FROM automation_history WHERE id NOT IN (SELECT id FROM automation_history ORDER BY id DESC LIMIT ?1)", params![limit as i64])?;
+    let mut events = Vec::new();
+    let mut changes = Vec::new();
+    {
+        let mut query =
+            tx.prepare("SELECT id, event_json FROM automation_history ORDER BY id DESC LIMIT ?1")?;
+        let mut rows = query.query(params![limit as i64])?;
+        while let Some(row) = rows.next()? {
+            let json: String = row.get(1)?;
+            let Ok(mut event) = serde_json::from_str::<AutomationChangedPayload>(&json) else {
+                continue;
+            };
+            // Masking rules can evolve even after IDs were introduced.
+            let original = event.clone();
+            upgrade(&mut event);
+            if event != original {
+                let masked = serde_json::to_string(&event)
+                    .map_err(|_| StorageError::InvalidArgument("invalid automation event"))?;
+                changes.push((row.get::<_, i64>(0)?, masked));
+            }
+            events.push(event);
+        }
+    }
+    for (id, json) in changes {
+        tx.execute(
+            "UPDATE automation_history SET event_json = ?1 WHERE id = ?2",
+            params![json, id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(events)
+}
+
+/// Append in commit order and enforce retention in the same transaction.
 pub(crate) fn append_automation_history(
     conn: &mut Connection,
     events: &[AutomationChangedPayload],
@@ -1044,6 +1146,41 @@ pub(crate) fn append_automation_history(
         tx.execute(
             "INSERT INTO automation_history (event_json) VALUES (?1)",
             params![json],
+        )?;
+        // The audit and its compact recovery state commit together. A result
+        // arriving after another proposal cannot overwrite its decision.
+        let Some(audit) = &event.audit else { continue };
+        use term_contracts::automation::AutomationChange;
+        let outcome = match (event.change, event.reason_code.as_deref()) {
+            (AutomationChange::Paused, Some("ai-approval")) => "expired",
+            (AutomationChange::Updated, Some("approved" | "auto-authorized")) => "unconfirmed",
+            (AutomationChange::Updated, Some("rejected")) => "rejected",
+            (AutomationChange::Fired, _) => {
+                tx.execute(
+                    "UPDATE automation_recovery SET outcome=?3
+                     WHERE rule_id=?1 AND proposal_id=?2 AND outcome='unconfirmed'",
+                    params![
+                        event.rule_id.as_str(),
+                        audit.proposal_id,
+                        if audit.submit {
+                            "submitted"
+                        } else {
+                            "inserted"
+                        }
+                    ],
+                )?;
+                continue;
+            }
+            _ => continue,
+        };
+        tx.execute(
+            "INSERT INTO automation_recovery(rule_id, proposal_id, outcome)
+             SELECT id, ?2, ?3 FROM automation_rules WHERE id=?1
+             ON CONFLICT(rule_id) DO UPDATE SET
+               proposal_id=excluded.proposal_id, outcome=excluded.outcome
+             WHERE automation_recovery.proposal_id<>excluded.proposal_id
+                OR automation_recovery.outcome='expired'",
+            params![event.rule_id.as_str(), audit.proposal_id, outcome],
         )?;
     }
     tx.execute("DELETE FROM automation_history WHERE id NOT IN (SELECT id FROM automation_history ORDER BY id DESC LIMIT ?1)", params![keep as i64])?;

@@ -184,8 +184,17 @@ pub(crate) enum WriterCommand {
         now_ms: u64,
         reply: ReplySender<usize>,
     },
+    SaveAutomationVersions {
+        id: Option<AutomationId>,
+        book: String,
+        publish: Option<Box<AutomationRule>>,
+        reply: ReplySender<()>,
+    },
+    BeginAutomationEpoch {
+        reply: ReplySender<u64>,
+    },
     ClaimAutomationFire {
-        request: RequestId,
+        request: String,
         rule: AutomationId,
         reply: ReplySender<bool>,
     },
@@ -209,6 +218,17 @@ pub(crate) enum WriterCommand {
     PruneEndedAutomationRules {
         keep: usize,
         reply: ReplySender<usize>,
+    },
+    ManageAutomationHistory {
+        days: Option<u32>,
+        cutoff: u64,
+        clear: bool,
+        reply: ReplySender<usize>,
+    },
+    RestoreAutomationHistory {
+        limit: usize,
+        upgrade: fn(&mut AutomationChangedPayload),
+        reply: ReplySender<Vec<AutomationChangedPayload>>,
     },
     AppendAutomationHistory {
         events: Vec<AutomationChangedPayload>,
@@ -500,6 +520,26 @@ fn writer_loop(mut conn: Connection, commands: Receiver<WriterCommand>) {
                     now_ms,
                 ));
             }
+            WriterCommand::SaveAutomationVersions {
+                id,
+                book,
+                publish,
+                reply,
+            } => {
+                let _ = reply.send(ops::save_automation_versions(
+                    &mut conn,
+                    id.as_ref(),
+                    &book,
+                    publish.as_deref(),
+                ));
+            }
+            WriterCommand::BeginAutomationEpoch { reply } => {
+                let _ = reply.send(conn.query_row(
+                    "UPDATE automation_epoch SET generation=generation+1 WHERE singleton=1 RETURNING generation",
+                    [],
+                    |row| row.get(0),
+                ).map_err(Into::into));
+            }
             WriterCommand::ClaimAutomationFire {
                 request,
                 rule,
@@ -515,16 +555,33 @@ fn writer_loop(mut conn: Connection, commands: Receiver<WriterCommand>) {
                 let _ = reply.send(ops::release_automation_fire(&conn, &request, &rule));
             }
             WriterCommand::InsertAutomationRule { rule, reply } => {
-                let _ = reply.send(ops::insert_automation_rule(&mut conn, &rule));
+                let _ = reply.send(ops::insert_automation_rule(&conn, &rule));
             }
             WriterCommand::UpdateAutomationRule { rule, reply } => {
-                let _ = reply.send(ops::update_automation_rule(&mut conn, &rule));
+                let _ = reply.send(ops::update_automation_rule(&conn, &rule));
             }
             WriterCommand::DeleteAutomationRule { id, reply } => {
                 let _ = reply.send(ops::delete_automation_rule(&mut conn, &id));
             }
             WriterCommand::PruneEndedAutomationRules { keep, reply } => {
                 let _ = reply.send(ops::prune_ended_automation_rules(&mut conn, keep));
+            }
+            WriterCommand::ManageAutomationHistory {
+                days,
+                cutoff,
+                clear,
+                reply,
+            } => {
+                let _ = reply.send(ops::manage_automation_history(
+                    &mut conn, days, cutoff, clear,
+                ));
+            }
+            WriterCommand::RestoreAutomationHistory {
+                limit,
+                upgrade,
+                reply,
+            } => {
+                let _ = reply.send(ops::restore_automation_history(&mut conn, limit, upgrade));
             }
             WriterCommand::AppendAutomationHistory {
                 events,

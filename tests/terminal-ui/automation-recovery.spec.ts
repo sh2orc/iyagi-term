@@ -23,9 +23,10 @@ test("좁은 화면에서 검색 밖의 실패·대기·초안·취소를 확인
     return { calls, update: async (reason: string) => {
       rule.status = reason === "cli-draft" || reason === "ai-cancelled" ? "paused" : "active";
       Object.assign(first, {
-        phase: reason === "ai-auth" || reason === "cli-draft" ? "paused" : "watching",
+        phase: ["ai-auth", "ai-quota", "cli-draft"].includes(reason) ? "paused"
+          : reason === "cli-quota" ? "held" : "watching",
         reason_code: reason, in_flight: reason === "ai-writing", detail: "private",
-        next_fire_at_ms: reason === "ai-rate-limited" ? Date.now() + 120_000 : null,
+        next_fire_at_ms: ["ai-rate-limited", "ai-quota", "cli-quota"].includes(reason) ? Date.now() + 120_000 : null,
       });
       await useAutomationStore.getState().refresh(client);
     } };
@@ -55,6 +56,13 @@ test("좁은 화면에서 검색 밖의 실패·대기·초안·취소를 확인
   await expect(recovery).toContainText("API 키");
   await expect(recovery).not.toContainText("자동 재시도");
   await search.fill("점검");
+  for (const reason of ["ai-quota", "cli-quota"]) {
+    await update(reason);
+    await expect(recovery).toContainText("자동 재시도 대기");
+    await expect(recovery).toContainText("다음 시도 예상");
+    await expect(recovery).not.toContainText("AI 작성 실패");
+    await expect(target.locator(".automation-target-when")).toContainText("다음");
+  }
   await update("cli-draft");
   await recovery.getByRole("button", { name: "초안 검토로" }).press("Space");
   await expect(target).toBeFocused();

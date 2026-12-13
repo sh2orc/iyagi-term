@@ -8,10 +8,9 @@ import { useWorkbenchStore } from "../../store/workbenchStore";
  *   멈추거나 바쁜 TUI). 데몬이 `BUSY` + `reason_code: INPUT_STALLED`로 거절한다.
  * - `suspended`: 자원 가드가 일시정지했다(SIGSTOP). `INVALID_STATE` +
  *   `reason_code: GUARD_SUSPENDED`. 포커스가 오면 데몬이 자동 정지를 푼다.
- *
- * 둘 다 예전에는 pane이 live로 보이면서 키가 조용히 버려졌다.
+ * - `unknown`: PTY가 일부만 받았을 수 있다. 재입력 전에 화면을 확인하도록 알린다.
  */
-export type InputIssue = "stalled" | "suspended";
+export type InputIssue = "stalled" | "suspended" | "unknown";
 
 /** 입력 거절의 분류: 다시 붙어야 하는 경우(detached)와 pane에 알릴 원인. */
 export type InputRejection = "detached" | InputIssue | "other";
@@ -39,6 +38,7 @@ export function classifyInputRejection(error: Error): InputRejection {
   if (typeof code === "string" && DETACHED_CODES.has(code)) {
     return "detached";
   }
+  if (code === "INPUT_OUTCOME_UNKNOWN") return "unknown";
   const reason = details?.reason_code;
   if (reason === INPUT_REJECTION_REASONS.stalled) return "stalled";
   if (reason === INPUT_REJECTION_REASONS.guardSuspended) return "suspended";
@@ -62,8 +62,14 @@ const stallTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 /** 세션의 입력 문제를 기록하거나(issue) 걷는다(null). 바뀔 때만 상태를 갈아 끼운다. */
 export function setInputIssue(sessionId: string, issue: InputIssue | null): void {
-  clearTimeout(stallTimers.get(sessionId));
-  stallTimers.delete(sessionId);
+  // 정상 입력이 전달될 때마다 호출된다. 지울 배지가 없으면 타이머도 건드리지 않는다.
+  const current = useInputHealth.getState().issues;
+  if (issue === null && !current.has(sessionId)) return;
+  const timer = stallTimers.get(sessionId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    stallTimers.delete(sessionId);
+  }
   if (issue === "stalled") {
     stallTimers.set(
       sessionId,
@@ -73,7 +79,6 @@ export function setInputIssue(sessionId: string, issue: InputIssue | null): void
       }, INPUT_STALL_BADGE_MS),
     );
   }
-  const current = useInputHealth.getState().issues;
   if ((current.get(sessionId) ?? null) === issue) return;
   const next = new Map(current);
   if (issue === null) next.delete(sessionId);

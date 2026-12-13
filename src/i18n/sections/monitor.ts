@@ -15,6 +15,10 @@ export const ko = {
   "monitor.queue.cpuSlots": "대기: 사용 가능한 CPU 슬롯이 없습니다.",
   "monitor.queue.reservationBudget": "대기: 관리 실행 메모리 예산이 부족합니다.",
   "monitor.queue.unschedulable": "실행 불가: 요청 자원이 관리 예산보다 큽니다. 실행 조건을 조정해 주세요.",
+  "monitor.queue.sloCost": "예상 비용이 실행당 한도를 넘거나 단가를 알 수 없어 대기 중입니다.",
+  "monitor.queue.sloThroughput": "예상 처리량이 목표에 못 미치거나 실행시간 정보가 부족해 대기 중입니다.",
+  "monitor.queue.sloMemory": "필요한 메모리가 실행당 예약 한도를 넘어 대기 중입니다.",
+  "monitor.queue.sloQuality": "평가 표본이 부족하거나 품질 점수가 기준에 미달해 대기 중입니다.",
   "monitor.queue.diskHeadroom": "대기: 디스크 여유 공간이 {floor} 아래입니다({free}). 공간이 확보되면 시작합니다.",
   "monitor.queue.unknown": "대기: 사유를 확인하는 중입니다.",
 
@@ -162,6 +166,10 @@ export const en: Record<keyof typeof ko, string> = {
   "monitor.queue.reservationBudget": "Queued: the managed-run memory budget is exhausted.",
   "monitor.queue.unschedulable":
     "Unschedulable: the requested resources exceed the managed budget. Please adjust the run requirements.",
+  "monitor.queue.sloCost": "Waiting because the estimated cost exceeds the per-run limit or the price is unknown.",
+  "monitor.queue.sloThroughput": "Waiting because expected throughput is below target or execution time is unknown.",
+  "monitor.queue.sloMemory": "Waiting because the required memory exceeds the per-run reservation limit.",
+  "monitor.queue.sloQuality": "Waiting for enough evaluations or a score that meets the quality threshold.",
   "monitor.queue.diskHeadroom": "Queued: free disk space is below {floor} ({free}). It will start once space is freed.",
   "monitor.queue.unknown": "Queued: determining the reason.",
 

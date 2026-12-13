@@ -20,8 +20,6 @@ const RECORD_MAX: u64 = 512 * 1024;
 const HISTORY_MAX: usize = 20;
 const CALL_TIMEOUT: Duration = Duration::from_secs(45);
 
-type Caller = dyn Fn(&DaemonState, &Value) -> Result<Value, String> + Send + Sync;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredSummary {
     record: SummaryRecord,
@@ -80,22 +78,10 @@ pub struct SummaryService {
     stale_cursors: Mutex<HashMap<SessionId, StaleCursor>>,
     budget: Mutex<Option<CallBudget>>,
     in_flight: Mutex<HashSet<SessionId>>,
-    caller: Arc<Caller>,
 }
 
 impl SummaryService {
     pub fn open(paths: &Paths) -> Self {
-        Self::with_caller(paths, |state, messages| {
-            let endpoint =
-                writer::endpoint(state)?.ok_or_else(|| "no AI connection is saved".to_owned())?;
-            writer::post_chat(&endpoint, messages, CALL_TIMEOUT).map_err(|error| error.message)
-        })
-    }
-
-    fn with_caller<F>(paths: &Paths, caller: F) -> Self
-    where
-        F: Fn(&DaemonState, &Value) -> Result<Value, String> + Send + Sync + 'static,
-    {
         let root = paths.root().to_path_buf();
         let config = read_json(&root.join("summary.json"), CONFIG_MAX).unwrap_or_default();
         let mut records = HashMap::new();
@@ -125,7 +111,6 @@ impl SummaryService {
             stale_cursors: Mutex::new(HashMap::new()),
             budget: Mutex::new(budget),
             in_flight: Mutex::new(HashSet::new()),
-            caller: Arc::new(caller),
         }
     }
 
@@ -399,6 +384,31 @@ impl SummaryService {
             return Ok(previous);
         }
         let now = wall_now_ms();
+        let endpoint = match writer::endpoint(state) {
+            Ok(Some(endpoint)) => endpoint,
+            Ok(None) => {
+                return self.commit_error(state, session_id, "no AI connection is saved".to_owned())
+            }
+            Err(reason) => return self.commit_error(state, session_id, mask_secrets(&reason)),
+        };
+        let user_content = mask_summary_fields(json!({
+            "new_terminal_output": terminal,
+            "agent_sessions": agent,
+            "previous_summary": previous.summary,
+        }));
+        let messages = json!([
+            {"role": "system", "content": SUMMARY_PROMPT},
+            {"role": "user", "content": serde_json::to_string_pretty(&user_content).unwrap_or_default()}
+        ]);
+        let lease = match state.acquire_call(
+            &mut state.ledger.waiter(),
+            term_core::reservation::ResourceClass::Summary,
+            Some(endpoint.profile(&messages)),
+            Some(CALL_TIMEOUT),
+        ) {
+            Ok(lease) => lease,
+            Err(reason) => return self.commit_error(state, session_id, reason),
+        };
         let reserved = match self.reserve_call(now, self.config().max_calls_per_hour) {
             Ok(reserved) => reserved,
             // Shown on the record too: a scheduled round has no caller to report to.
@@ -411,32 +421,34 @@ impl SummaryService {
                 "hourly summary call limit reached".into(),
             );
         }
-        let user_content = mask_summary_fields(json!({
-            "new_terminal_output": terminal,
-            "agent_sessions": agent,
-            "previous_summary": previous.summary,
-        }));
-        let messages = json!([
-            {"role": "system", "content": SUMMARY_PROMPT},
-            {"role": "user", "content": serde_json::to_string_pretty(&user_content).unwrap_or_default()}
-        ]);
-        let answer = match (self.caller)(state, &messages) {
-            Ok(answer) => answer,
-            Err(error) => return self.commit_error(state, session_id, mask_secrets(&error)),
-        };
-        let content = match answer_content(&answer) {
-            Some(content) => content,
-            None => {
-                return self.commit_error(
-                    state,
-                    session_id,
-                    "summary response has no message content".into(),
-                )
-            }
-        };
-        let mut record = match parse_answer(&content) {
+        let response = writer::post_chat(
+            &endpoint,
+            &messages,
+            lease.remaining().unwrap_or(CALL_TIMEOUT),
+            Some(&lease),
+        )
+        .map_err(|error| error.message);
+        let received = response.is_ok();
+        let result = response
+            .and_then(|answer| {
+                answer_content(&answer)
+                    .ok_or_else(|| "summary response has no message content".to_owned())
+            })
+            .and_then(|content| parse_answer(&content));
+        if received {
+            lease.outcome(if result.is_ok() {
+                term_core::reservation::CallOutcome::Valid
+            } else {
+                term_core::reservation::CallOutcome::Invalid
+            });
+        }
+        if result.is_err() {
+            lease.discard_sample();
+        }
+        drop(lease);
+        let mut record = match result {
             Ok(record) => record,
-            Err(error) => return self.commit_error(state, session_id, error),
+            Err(error) => return self.commit_error(state, session_id, mask_secrets(&error)),
         };
         record.session_id = session_id.clone();
         record.enabled = true;

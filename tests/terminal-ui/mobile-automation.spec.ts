@@ -1,0 +1,96 @@
+import { expect, test } from "@playwright/test";
+import type { AutomationProviderRequest } from "../../src/generated/AutomationProviderRequest";
+
+test.use({ isMobile: true, hasTouch: true });
+
+async function openMobileHome(page: import("@playwright/test").Page) {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    localStorage.setItem("iyagi.language.v1", JSON.stringify({ state: { language: "ko" }, version: 0 }));
+  });
+  await page.goto("/");
+  const card = page.locator(".mobile-host-card").first();
+  await expect(card.locator(".mobile-automation")).toBeVisible();
+  return card;
+}
+
+test("phone: pauses and resumes all auto input once without duplicate taps", async ({ page }) => {
+  const card = await openMobileHome(page);
+  const requests = await page.evaluateHandle(() => {
+    const client = window.__mockDaemon!.client;
+    const original = client.automationProviders!.bind(client);
+    const calls: AutomationProviderRequest[] = [];
+    client.automationProviders = async request => {
+      calls.push(request);
+      if (request.action === "pause") {
+        await new Promise<void>(resolve => {
+          (window as unknown as { __releaseAutomation: () => void }).__releaseAutomation = resolve;
+        });
+      }
+      return original(request);
+    };
+    return calls;
+  });
+  try {
+    const pause = card.getByRole("button", { name: "자동 입력 모두 일시정지 · 이 컴퓨터" });
+    await expect(pause).toBeEnabled();
+    await pause.tap();
+    await expect(card.locator(".mobile-automation")).toHaveAttribute("aria-busy", "true");
+    await expect.poll(() => page.evaluate(() =>
+      typeof (window as unknown as { __releaseAutomation?: () => void }).__releaseAutomation)).toBe("function");
+    await pause.evaluate(button => { button.click(); button.click(); });
+    await page.evaluate(() => (window as unknown as { __releaseAutomation: () => void }).__releaseAutomation());
+    await expect(card.getByRole("status")).toContainText("모든 자동 전송 일시정지됨");
+    const resume = card.getByRole("button", { name: "자동 입력 모두 재개 · 이 컴퓨터" });
+    await expect(resume).toBeEnabled();
+    await resume.tap();
+    await expect(card.getByRole("status")).toContainText("자동 전송 허용 중");
+    expect((await requests.jsonValue()).filter(request => request.action !== "read")).toEqual([
+      { action: "pause", revision: 0 },
+      { action: "resume", revision: 1 },
+    ]);
+    const buttons = page.locator(".mobile-home button:visible");
+    for (let index = 0; index < await buttons.count(); index++) {
+      const bounds = await buttons.nth(index).boundingBox();
+      expect(bounds?.height, await buttons.nth(index).textContent()).toBeGreaterThanOrEqual(44);
+    }
+  } finally {
+    await requests.dispose();
+  }
+});
+
+test("phone: keeps the person's pause intent when another device paused first", async ({ page }) => {
+  const card = await openMobileHome(page);
+  const pause = card.getByRole("button", { name: "자동 입력 모두 일시정지 · 이 컴퓨터" });
+  await expect(pause).toBeEnabled();
+  await page.evaluate(() => window.__mockDaemon!.client.automationProviders!({ action: "pause", revision: 0 }));
+  await expect(card.getByRole("status")).toContainText("자동 전송 허용 중");
+  await pause.tap();
+  await expect(card.getByRole("status")).toContainText("모든 자동 전송 일시정지됨");
+  expect(await page.evaluate(() => window.__mockDaemon!.client.automationProviders!({ action: "read" }))).toMatchObject({
+    paused: true, revision: 1,
+  });
+});
+
+test("phone: offers an in-place retry when auto-input status cannot be read", async ({ page }) => {
+  await page.addInitScript(() => {
+    window.addEventListener("DOMContentLoaded", () => {
+      const client = window.__mockDaemon!.client;
+      const original = client.automationProviders!.bind(client);
+      let fail = true;
+      client.automationProviders = async request => {
+        if (fail && request.action === "read") throw new Error("offline");
+        return original(request);
+      };
+      (window as unknown as { __repairAutomation: () => void }).__repairAutomation = () => { fail = false; };
+    }, { once: true });
+  });
+  const card = await openMobileHome(page);
+  await expect(card.locator(".mobile-automation [role=alert]")).toContainText("offline");
+  const retry = card.getByRole("button", { name: "재시도 · 이 컴퓨터" });
+  await expect(retry).toBeEnabled();
+  await page.evaluate(() => (window as unknown as { __repairAutomation: () => void }).__repairAutomation());
+  await retry.tap();
+  await expect(card.getByRole("status")).toContainText("자동 전송 허용 중");
+  await expect(card.getByRole("button", { name: "자동 입력 모두 일시정지 · 이 컴퓨터" })).toBeEnabled();
+});

@@ -327,6 +327,7 @@ pub mod methods {
     pub const REMOTE_ENABLE: &str = "remote.enable";
     pub const REMOTE_DISABLE: &str = "remote.disable";
     pub const REMOTE_PAIR_BEGIN: &str = "remote.pair_begin";
+    pub const REMOTE_PAIR_CANCEL: &str = "remote.pair_cancel";
     pub const REMOTE_DEVICES: &str = "remote.devices";
     pub const REMOTE_REVOKE: &str = "remote.revoke";
     pub const HOST_INFO: &str = "host.info";
@@ -354,6 +355,21 @@ pub mod methods {
     pub const SCHEDULE_LIST: &str = "schedule.list";
     pub const SCHEDULE_CANCEL: &str = "schedule.cancel";
     pub const AUTOMATION_CREATE: &str = "automation.create";
+    // 구 데몬은 모르는 spec 필드를 무시한다. 보호 모드 저장은 구 데몬이 거절할 이름으로 보낸다.
+    pub const AUTOMATION_CREATE_PROTECTED: &str = "automation.create_protected";
+    pub const AUTOMATION_UPDATE_PROTECTED: &str = "automation.update_protected";
+    pub const AUTOMATION_VERSIONS: &str = "automation.versions";
+    pub const AUTOMATION_HEALTH: &str = "automation.health";
+    pub const TERMINAL_PROJECT: &str = "terminal.project";
+    pub const TERMINAL_PALETTE: &str = "terminal.palette";
+    pub const AUTOMATION_FIELDS: &str = "automation.fields";
+    pub const AUTOMATION_CONTEXT: &str = "automation.context";
+    pub const AUTOMATION_PROVIDERS: &str = "automation.providers";
+    pub const AUTOMATION_DIAGNOSTICS: &str = "automation.diagnostics";
+    pub const AUTOMATION_QUALITY: &str = "automation.quality";
+    pub const AUTOMATION_HISTORY_QUERY: &str = "automation.history_query";
+    pub const AUTOMATION_HISTORY_MANAGE: &str = "automation.history_manage";
+    pub const AUTOMATION_HISTORY: &str = "automation.history";
     pub const AUTOMATION_LIST: &str = "automation.list";
     pub const AUTOMATION_UPDATE: &str = "automation.update";
     pub const AUTOMATION_DELETE: &str = "automation.delete";

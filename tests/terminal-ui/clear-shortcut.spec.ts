@@ -3,8 +3,7 @@ import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { prepare } from "../mission-ui/helpers";
 
 /**
- * Cmd+K(Windows/Linux Ctrl+Shift+K)로 초점 창의 화면과 스크롤백을 지운다 — Terminal.app·iTerm2와 같다. 예전에는
- * "화면 지우기"가 메뉴에만 있어 Cmd+K가 아무 일도 하지 않았다. 조합은 셸에 가지 않고, 지운 뒤의 출력은 그대로 쌓인다.
+ * Cmd+Shift+K(Windows/Linux Ctrl+Shift+K)로 초점 창의 화면과 스크롤백을 지운다. 조합은 셸에 가지 않고, 지운 뒤의 출력은 그대로 쌓인다.
  * 지우기 전에 찾아 본 뒤 곧바로 다시 찾아도 지운 줄은 나오지 않는다(검색 addon의 15초 줄 캐시를 버린다).
  */
 
@@ -23,7 +22,7 @@ async function emit(page: Page, sessionId: string, text: string): Promise<void> 
   }, { sessionId, text });
 }
 
-test("Cmd+K는 초점 창의 스크롤백을 지우고 셸에는 아무것도 보내지 않는다", async ({ page }) => {
+test("Cmd+Shift+K는 초점 창의 스크롤백을 지우고 셸에는 아무것도 보내지 않는다", async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 700 });
   await prepare(page);
   await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
@@ -60,7 +59,7 @@ test("Cmd+K는 초점 창의 스크롤백을 지우고 셸에는 아무것도 �
   await searchAlpha(/^80개 중 \d+번째$/);
 
   await page.locator(".terminal-view").first().click();
-  await page.keyboard.press(darwin ? "Meta+k" : "Control+Shift+k");
+  await page.keyboard.press(darwin ? "Meta+Shift+k" : "Control+Shift+k");
   await searchAlpha("일치 항목이 없습니다.");
   expect(await page.evaluate(() => (window as unknown as TypedWindow).__typed)).toEqual([]);
 

@@ -10,6 +10,9 @@ fn history_survives_reopening_and_keeps_the_newest_full_entries() {
     let path = dir.path().join("history.db3");
     let rule_id = AutomationId::generate();
     let event = |at_ms, text: String| AutomationChangedPayload {
+        config_version: None,
+        event_id: None,
+        audit: None,
         rule_id: rule_id.clone(),
         change: AutomationChange::Fired,
         session_id: None,

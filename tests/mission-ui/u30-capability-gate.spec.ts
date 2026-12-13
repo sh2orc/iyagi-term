@@ -4,7 +4,7 @@ import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { prepare, seedAndOpen } from "./helpers";
 
 for (const layout of ["700", "zoom200"] as const) {
-  test(`호환성 대기에서 ${layout} 화면의 목록 조회를 재시도하고 키보드로 검증된 모델을 고른다`, async ({page}, testInfo) => {
+  test(`호환성 대기에서 ${layout} 화면의 목록 조회를 재시도하고 키보드로 검증된 모델을 고른다`, async ({page, browserName}, testInfo) => {
     await page.setViewportSize({width:layout === "700" ? 700 : 1440, height:1000});
     await prepare(page);
     const id = await seedAndOpen(page, {agents:1});
@@ -47,7 +47,7 @@ for (const layout of ["700", "zoom200"] as const) {
     await expect(picker.getByRole("button",{name:/미검증 모델/})).toBeDisabled();
     const supported = picker.getByRole("button",{name:/검증된 모델/});
     await expect(supported).toBeEnabled();
-    await page.keyboard.press("Tab");
+    await page.keyboard.press(browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab");
     await expect(supported).toBeFocused();
     await supported.scrollIntoViewIfNeeded();
     expect(await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth)).toBeLessThanOrEqual(1);

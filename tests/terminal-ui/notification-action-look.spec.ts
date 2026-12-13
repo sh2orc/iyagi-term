@@ -54,7 +54,7 @@ for (const theme of ["dark", "light"] as const) {
     await openPanel(page, theme, "ko");
     const plain = await page.locator(ACTIONS).evaluateAll((buttons) => buttons.filter((button) => {
       const { backgroundColor, borderTopColor } = getComputedStyle(button);
-      return [backgroundColor, borderTopColor].some((color) => color === "transparent" || /, 0\)$/.test(color));
+      return [backgroundColor, borderTopColor].some((color) => color === "transparent" || color.endsWith(", 0)"));
     }).map((button) => button.textContent));
     expect(plain).toEqual([]);
   });

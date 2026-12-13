@@ -59,7 +59,7 @@ class FakeMissionClient {
   }
 
   emit(event: unknown): void {
-    for (const listener of [...this.listeners]) listener(event);
+    for (const listener of Array.from(this.listeners)) listener(event);
   }
 
   readonly events = {
@@ -315,6 +315,23 @@ describe("missionStore — applyEventHint / startMissionSync", () => {
     // 동기화한 적 없는 mission에는 hint 상태를 만들지 않는다.
     useMissionStore.getState().applyEventHint("m-9", "5");
     expect(useMissionStore.getState().sync["m-9"]).toBeUndefined();
+  });
+
+  it("데이터 초기화 뒤에도 변경 알림을 받고 초기화 전 요청의 늦은 응답을 무시한다", async () => {
+    const old = defer<SnapshotPage>();
+    fake.script = () => old.promise;
+    const previous = useMissionStore.getState().syncMission("m-1");
+    resetMissionStoreForTests();
+    const mission = missionEntity("m-1", "새 작업");
+    fake.script = () => Promise.resolve(page([mission], null));
+    await useMissionStore.getState().syncMission("m-1");
+    fake.script = () => Promise.resolve(page([mission, decisionEntity("d-1", "open")], null, "new", "11"));
+    fake.emit({ kind: "mission.changed", payload: { mission_id: "m-1", latest_seq: "11" } });
+    await vi.waitFor(() => expect(useMissionStore.getState().sync["m-1"]?.atSeq).toBe("11"));
+    old.resolve(page([missionEntity("m-1", "이전 작업")], null, "old", "20"));
+    await previous;
+    expect(useMissionStore.getState().missions["m-1"]?.title).toBe("새 작업");
+    expect(selectMissionTabBadge(useMissionStore.getState(), "m-1")).toEqual({ kind: "decision", count: 1 });
   });
 
   it("재동기화하면 dirty가 풀린다", async () => {

@@ -533,20 +533,25 @@ fn subscription_below(usage: &ProviderUsage, switch_at_percent: u8, now: u64) ->
         })
 }
 
-/// The MiniMax model a Claude Code source last answered with. Claude Code reports
-/// no limits on that route, for a routed pane and for `ccm` alike.
-fn minimax_source_model(state: &DaemonState, r: &Reservation) -> Option<String> {
+/// Claude Code 안의 z.ai·MiniMax는 실제 실행 경로로 식별한다. Claude가 이 경로의
+/// 한도를 직접 보고하지 않으므로 해당 계정의 사용량을 읽는다.
+fn external_source(state: &DaemonState, r: &Reservation) -> Option<(&'static str, Option<String>)> {
+    if r.agent == "kimi" {
+        return Some(("kimi", None));
+    }
     if r.agent != "claude" {
         return None;
     }
     let session = state.session(&r.source_id)?;
     let entry = state.workload_entry(&session.workload_id)?;
     let entry = entry.lock().unwrap_or_else(|p| p.into_inner());
-    let agent = entry.agent.as_ref().filter(|a| a.pid == r.pid)?;
-    agent
-        .model
-        .clone()
-        .filter(|model| model.to_ascii_lowercase().starts_with("minimax"))
+    if entry.agent.as_ref().is_none_or(|agent| agent.pid != r.pid) {
+        return None;
+    }
+    match entry.claude_provider.as_ref()? {
+        ClaudeProvider::ZaiCodingPlan { .. } => Some(("zai", None)),
+        ClaudeProvider::MinimaxMPlan { main_model } => Some(("minimax", Some(main_model.clone()))),
+    }
 }
 
 /// The source reports its own limits (Claude's status line) at or past the threshold.
@@ -1150,9 +1155,8 @@ fn tick(
 pub(crate) fn run(state: Arc<DaemonState>) {
     let shutdown = state.shutdown.subscribe();
     let mut retry_after = HashMap::new();
-    // These reservations share the local CLI account, but can use different thresholds.
-    let mut kimi_usage = SourceUsageCache::default();
-    let mut minimax_usage = SourceUsageCache::default();
+    // Reservations can share a provider while using different thresholds and models.
+    let mut source_usage_cache = HashMap::<&'static str, SourceUsageCache>::new();
     while !*shutdown.borrow() {
         let rules: Vec<_> = state
             .handoffs
@@ -1199,13 +1203,13 @@ pub(crate) fn run(state: Arc<DaemonState>) {
                             state.paths.root(),
                         ))
                 };
-                if r.agent == "kimi" {
-                    source_usage = kimi_usage.read(|| probe("kimi")).cloned();
-                } else if let Some(model) = minimax_source_model(&state, r) {
-                    source_usage = minimax_usage
-                        .read(|| probe("minimax"))
+                if let Some((provider, model)) = external_source(&state, r) {
+                    source_usage = source_usage_cache
+                        .entry(provider)
+                        .or_default()
+                        .read(|| probe(provider))
                         .cloned()
-                        .map(|usage| for_model(usage, &model));
+                        .map(|usage| for_model(usage, model.as_deref().unwrap_or("")));
                 }
                 // Only the destination probe backs off. The source writer must
                 // stay held between attempts while its allowance is low.
@@ -1213,7 +1217,10 @@ pub(crate) fn run(state: Arc<DaemonState>) {
                     let low = source_usage.as_ref().is_some_and(|usage| {
                         subscription_below(usage, r.switch_at_percent, wall_now_ms() / 1000)
                     });
-                    if low || reported_low(&state, &rule) {
+                    if low
+                        || reported_low(&state, &rule)
+                        || binding.writer_exhausted(&state, &r.source_id)
+                    {
                         binding.hold(&state, &r.source_id);
                     }
                 }
@@ -1544,6 +1551,21 @@ mod tests {
         request["claude_provider"] =
             json!({"kind": "minimax_m_plan", "main_model": "MiniMax-M4[1m]"});
         rpc(state, arm(&request)).unwrap();
+        let mut source_rule = state.handoffs.lock().unwrap().load().unwrap()[&source.session_id]
+            .reservation
+            .clone();
+        source_rule.agent = "claude".into();
+        entry.lock().unwrap().claude_provider = Some(ClaudeProvider::ZaiCodingPlan {
+            main_model: "glm-5.3".into(),
+        });
+        assert_eq!(external_source(state, &source_rule), Some(("zai", None)));
+        entry.lock().unwrap().claude_provider = Some(ClaudeProvider::MinimaxMPlan {
+            main_model: "MiniMax-M4[1m]".into(),
+        });
+        assert_eq!(
+            external_source(state, &source_rule),
+            Some(("minimax", Some("MiniMax-M4[1m]".into())))
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         while !seen.is_file() {
             assert!(Instant::now() < deadline, "the switch did not launch");

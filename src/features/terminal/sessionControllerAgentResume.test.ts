@@ -472,6 +472,33 @@ describe("복원: 기록이 있으면 그 자리에서 이어서 열고, 없으�
   });
 
   it.each([
+    ["kimi", "session_aaaabbbb-0000-4000-8111-222233334444", "lock_file"],
+    ["mcode", "mvs_12345678123456781234567812345678", "registry"],
+  ] as const)("%s는 같은 폴더의 다른 기록이 더 최신이어도 종료된 PTY의 대화만 재개한다", async (agent, id, source) => {
+    const client = new MockDaemonClient({ resourceIntervalMs: 0 });
+    client.seedAgentSessions([
+      record({ agent, source, program: null, agent_session_id: id }),
+      record({
+        id: "rec-2", workload_id: "w-other", pty_session_id: "s-other",
+        agent, source, program: null, agent_session_id: "wrong", last_seen_at: "2026-09-13T00:00:00Z",
+      }),
+    ]);
+    const launches = holdLaunches(client);
+    seedWorkspace(savedPane({ cwd: "/elsewhere" }));
+    const controller = new SessionController({
+      client, registry: registry(), platform: "darwin",
+      resolveAgentCommand: async kind => ({ program: `/tools/${kind}`, argv: [] }),
+    });
+    try {
+      await controller.restoreWorkspace();
+      await vi.waitFor(() => expect(launches).toHaveLength(1));
+      expect(launches[0].cwd).toBe("/work/iyagi");
+      expect(commandLine(launches[0])).toContain(`/tools/${agent} --session ${id}`);
+      expect(useWorkbenchStore.getState().panes["leaf-1"].resume?.agentSessionId).toBe(id);
+    } finally { controller.dispose(); }
+  });
+
+  it.each([
     ["기록이 없으면", [] as AgentSessionRecord[]],
     ["그 세션이 아직 살아 있으면", [record({ active: true })]],
     ["재개 인자가 없는 에이전트면", [record({ agent: "unknown-agent" })]],
@@ -1724,7 +1751,8 @@ describe("대기열 터미널 연결에서 종료된 에이전트 복구", () =>
 
 
 describe("비정상 종료 복구 회귀", () => {
-  it.each(["claude", "codex", "opencode"] as const)("%s: 프로세스 마킹은 저장·재시작 뒤 정확한 ID로 한 번만 복구한다", async agent => {
+  const agents = ["claude", "codex", "opencode", "kimi", "mcode"] as const;
+  it.each(agents)("%s: 프로세스 마킹은 저장·재시작 뒤 정확한 ID로 한 번만 복구한다", async agent => {
     seedWorkspace(savedPane({ phase: "live" }));
     useWorkbenchStore.getState().paneAgent("leaf-1", {
       agent, pid: 1234, detected_at_ms: 1, session_id: "marked-conversation",
@@ -1762,7 +1790,7 @@ describe("비정상 종료 복구 회귀", () => {
     } finally { controller.dispose(); }
   });
 
-  it.each(["claude", "codex", "opencode"] as const)("%s: 종료 pane의 재실행도 새 셸 대신 대화를 한 번 재개한다", async agent => {
+  it.each(agents)("%s: 종료 pane의 재실행도 새 셸 대신 대화를 한 번 재개한다", async agent => {
     const probe = launchProbe();
     probe.client.agentSessionList = vi.fn().mockResolvedValue([]);
     seedWorkspace(savedPane({ phase: "exited", resume: info({ agent, program: `C:/tools/${agent}.exe` }) }));

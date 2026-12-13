@@ -1,5 +1,5 @@
 //! System probe for execution profiles (`04-ui.md` §5): PATH/install-dir
-//! scan for the three supported CLIs plus a hardened `--version` query.
+//! scan for the supported CLIs plus a hardened `--version` query.
 //!
 //! The version query never accepts user argv: `arg` is a fixed per-CLI
 //! constant supplied by the bridge, validated against a strict whitelist,
@@ -62,7 +62,7 @@ pub fn hide_console_std(command: &mut std::process::Command) -> &mut std::proces
 pub struct CliCandidate {
     /// Absolute executable path as discovered.
     pub program: String,
-    /// `codex` | `claude` | `opencode` | `kimi` (only these four are scanned).
+    /// `codex` | `claude` | `opencode` | `kimi` | `mcode` (only these five are scanned).
     pub kind: &'static str,
     /// Symlink-resolved canonical target (verbatim `\\?\` prefix stripped).
     pub resolved_target: Option<String>,
@@ -289,11 +289,12 @@ async fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
     Some(value.to_string())
 }
 
-const CLI_NAMES: [(&str, &str); 4] = [
+const CLI_NAMES: [(&str, &str); 5] = [
     ("codex", "codex"),
     ("claude", "claude"),
     ("opencode", "opencode"),
     ("kimi", "kimi"),
+    ("mcode", "mcode"),
 ];
 
 /// Windows lookup order: a real `.exe`, then the `cmd.exe`-runnable shims,
@@ -630,6 +631,7 @@ pub fn extra_install_dirs() -> Vec<PathBuf> {
             for suffix in [
                 r".local\bin",
                 r".kimi-code\bin",
+                r".minimax-code\bin",
                 r".opencode\bin",
                 r".bun\bin",
                 r"scoop\shims",
@@ -678,6 +680,8 @@ fn unix_user_install_dirs(home: &Path) -> Vec<PathBuf> {
         home.join(".opencode/bin"),
         // Kimi Code's installer puts `kimi` here (outside a dock-launched PATH).
         home.join(".kimi-code/bin"),
+        // MiniMax Code's installer puts `mcode` here (outside a dock-launched PATH).
+        home.join(".minimax-code/bin"),
         home.join(".volta/bin"),
         home.join(".asdf/shims"),
         home.join(".bun/bin"),
@@ -981,6 +985,7 @@ mod tests {
         let dirs = unix_user_install_dirs(home.path());
         assert!(dirs.contains(&home.path().join(".opencode/bin")));
         assert!(dirs.contains(&home.path().join(".kimi-code/bin")));
+        assert!(dirs.contains(&home.path().join(".minimax-code/bin")));
         assert!(dirs.contains(&home.path().join(".volta/bin")));
         assert!(dirs.contains(&home.path().join(".npm-global/bin")));
         assert!(dirs.contains(&home.path().join(".local/share/pnpm")));

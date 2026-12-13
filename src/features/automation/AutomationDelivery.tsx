@@ -1,7 +1,8 @@
-import { memo, useEffect, useRef, useState, type RefObject } from "react";
+import { memo, useEffect, useId, useRef, useState, type RefObject } from "react";
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
 import { useI18n } from "../../i18n";
+import { useAutomationFocusRecovery } from "./useAutomationFocusRecovery";
 import "./automationDelivery.css";
 
 const labels = {
@@ -51,6 +52,8 @@ interface Props {
 export const AutomationDelivery = memo(function AutomationDelivery({ rules, labelFor, live, onOpen, headingRef }: Props) {
   const { language, t } = useI18n();
   const copy = labels[language];
+  const deliveryId = useId();
+  const focusRecovery = useAutomationFocusRecovery(headingRef);
   const previous = useRef<readonly AutomationRuleSnapshot[]>([]);
   const [notice, setNotice] = useState("");
   const [visible, setVisible] = useState<Set<string>>(() => new Set());
@@ -98,22 +101,26 @@ export const AutomationDelivery = memo(function AutomationDelivery({ rules, labe
       if (!visible.has(key)) continue;
       const id = target.session_id;
       const name = [rule.spec.name.trim(), labelFor(id)].filter(Boolean).join(" · ");
+      const descriptionId = deliveryId + "-" + rows.length;
       rows.push(
         <div key={key} className="automation-delivery-row">
           <div aria-atomic="true">
             <span title={name}>{name}</span>
-            <strong>{status}</strong>
-            {target.last_pty_submitted ? copy.checkResult : copy.checkLine}
+            <div id={descriptionId}>
+              <strong>{status}</strong>
+              {target.last_pty_submitted ? copy.checkResult : copy.checkLine}
+            </div>
           </div>
           {live.has(id) && (
-            <button type="button" aria-label={`${copy.open} · ${name}`} onClick={() => onOpen(id)}>{copy.open}</button>
+            <button type="button" aria-label={`${copy.open} · ${name}`} aria-describedby={descriptionId}
+              onClick={() => onOpen(id)}>{copy.open}</button>
           )}
         </div>
       );
     }
   }
   return (
-    <div className={rows.length ? "automation-delivery" : undefined}>
+    <div className={rows.length ? "automation-delivery" : undefined} {...focusRecovery}>
       <div aria-live="polite" aria-relevant="additions">{rows}</div>
       {rows.length > 0 && <button type="button" aria-label={copy.close} title={copy.close} onClick={() => {
         headingRef.current?.focus({ preventScroll: true });

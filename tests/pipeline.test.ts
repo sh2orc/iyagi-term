@@ -519,6 +519,59 @@ describe("SessionPipeline", () => {
     pipeline.dispose();
   });
 
+  it("starts a full flow-control refill without waiting another frame, preserving order and ACK boundaries", async () => {
+    const term = new FakeTerm();
+    const client = new FakeClient();
+    client.attachResults.push({ epoch: "e1", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 });
+    const pipeline = new SessionPipeline({
+      client, sessionId: "s1", viewId: "v1", terminal: term, uuid, outputCoalesceMs: 32,
+    });
+    await pipeline.attach();
+    const chunk = (seq: number) => outputEvent("s1", "e1", seq, String.fromCharCode(64 + seq).repeat(16 * 1024));
+    for (let seq = 1; seq <= 10; seq++) pipeline.handleOutput(chunk(seq));
+    pipeline.handleOutput(chunk(12)); // A gap and a duplicate must not count towards the threshold.
+    pipeline.handleOutput(chunk(10));
+    expect(term.pendingWrites).toHaveLength(0);
+    pipeline.handleOutput(chunk(11));
+    expect(term.pendingWrites.map(w => w.data.length)).toEqual([65536]);
+    expect(client.acks).toEqual([]);
+    term.drain();
+    expect(client.acks.map(ack => ack.through_seq)).toEqual(["4", "8", "12"]);
+    expect(term.order.map(write => write.slice(6)).join("")).toBe(
+      Array.from("ABCDEFGHIJKL", letter => letter.repeat(16 * 1024)).join(""),
+    );
+    // The cancelled timer must not flush the next small frame early.
+    vi.advanceTimersByTime(10);
+    pipeline.handleOutput(outputEvent("s1", "e1", 13, "echo"));
+    vi.advanceTimersByTime(31);
+    expect(term.pendingWrites).toHaveLength(0);
+    vi.advanceTimersByTime(1);
+    expect(term.order.at(-1)).toBe("write:echo");
+    term.drain();
+    pipeline.dispose();
+  });
+
+  it.each(["hidden", "redraw"])("keeps the %s delay even for a full flow-control refill", async (mode) => {
+    const term = new FakeTerm();
+    const client = new FakeClient();
+    client.attachResults.push({ epoch: "e1", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 });
+    const pipeline = new SessionPipeline({
+      client, sessionId: "s1", viewId: "v1", terminal: term, uuid, outputCoalesceMs: 16,
+    });
+    await pipeline.attach();
+    let seq = 0;
+    if (mode === "hidden") pipeline.setHidden(true);
+    else pipeline.handleOutput(resizeEvent("s1", "e1", ++seq, 90, 30));
+    const chunk = "a".repeat(16 * 1024);
+    for (let i = 0; i < 12; i++) pipeline.handleOutput(outputEvent("s1", "e1", ++seq, chunk));
+    vi.advanceTimersByTime(mode === "hidden" ? 299 : 15);
+    expect(term.pendingWrites).toHaveLength(0);
+    vi.advanceTimersByTime(1);
+    term.drain();
+    expect(pipeline.ackedThrough).toBe(seq);
+    pipeline.dispose();
+  });
+
   it("drains a live backlog in bounded writes and ACKs only consumed bytes", async () => {
     const term = new FakeTerm();
     const client = new FakeClient();
@@ -972,9 +1025,18 @@ describe("InputQueue — 4 KiB chunks, one in-flight", () => {
     }
   });
 
-  it("rejects beyond the 64 KiB queue cap", () => {
-    const queue = new InputQueue(async () => undefined);
-    expect(() => queue.enqueue("y".repeat(70000))).toThrow();
+  it("rejects a whole input beyond the 64 KiB cap without sending a prefix", async () => {
+    const send = vi.fn(async (_bytes: Uint8Array) => undefined);
+    const queue = new InputQueue(send);
+    expect(() => queue.enqueue("가".repeat(22000))).toThrow();
+    expect(send).not.toHaveBeenCalled();
+    expect(queue.didOverflow).toBe(true);
+    queue.enqueue("a".repeat(60_000));
+    expect(queue.fitsNow("가".repeat(1845))).toBe(true);
+    expect(queue.fitsNow("가".repeat(1846))).toBe(false);
+    expect(() => queue.enqueue("가".repeat(1846))).toThrow();
+    await queue.waitForIdle(queue.discardGeneration);
+    expect(send.mock.calls.reduce((sum, [bytes]) => sum + bytes.length, 0)).toBe(60_000);
     queue.dispose();
   });
 

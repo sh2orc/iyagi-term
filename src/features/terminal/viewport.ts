@@ -14,7 +14,7 @@ export interface ViewportTerminal {
   scrollToLine?(line: number): void;
 }
 
-function scrollToAnchor(terminal: ViewportTerminal, line: number): void {
+export function scrollToAnchor(terminal: ViewportTerminal, line: number): void {
   // xterm 6's public scrollToLine adds a row delta to the OLD pixel offset.
   // Immediately after font/reflow changes those units no longer agree, and
   // queueSync can also retain _latestYDisp from before the resize. Synchronize

@@ -21,6 +21,7 @@ import {
 } from "./workloadMemory";
 import { t } from "../i18n";
 import type { AgentStatus } from "../generated/AgentStatus";
+import { sameMcodeStatus, type McodeStatus } from "../features/terminal/mcodeStatus";
 import type { GuardPolicy } from "../generated/GuardPolicy";
 import type { HostSample } from "../generated/HostSample";
 import type { Metric } from "../generated/Metric";
@@ -103,6 +104,8 @@ export interface PaneMeta {
   terminalTitle?: string | null;
   /** 이 pane이 사용한 시작 경로(04-ui §2-4 header 표시용). OSC 7로 갱신. */
   cwd: string | null;
+  environment?: Record<string, string>;
+  scrollOffset?: number;
   /**
    * cwd가 속한 git 최상위 경로. 헤더의 브랜치 배지가 조회하며 채우고,
    * 저장소 밖이면 null. mission의 저장소 경로(repositoryPath)로 쓰인다 —
@@ -117,6 +120,12 @@ export interface PaneMeta {
   flowBlocked: boolean;
   /** 세션 안에서 자동 감지된 AI 코딩 에이전트(claude/codex/opencode). */
   agent?: AgentStatus | null;
+  /**
+   * 화면 상태줄에서 읽은 mcode의 모델·effort. 데몬이 mcode의 모델을 알려 주지
+   * 않으므로 live 출력에서만 채운다. 저장하지 않는다 — 새 세션이 배정되거나
+   * mcode가 아닌 에이전트가 감지되면 지운다.
+   */
+  mcodeStatus?: McodeStatus | null;
   /**
    * 이 pane에 사용자가 직접 고른 배경색("#rrggbb"). null이면 테마/에이전트
    * tint를 따른다(paneBackground.ts). leafId 단위로 작업 공간 저장소에
@@ -205,6 +214,8 @@ export type ModalState =
   | { kind: "about"; version: string }
   | { kind: "memory-diagnostics"; report: string }
   | { kind: "palette" }
+  | { kind: "shortcut-help" }
+  | { kind: "projects" }
   | { kind: "search" }
   | { kind: "handoff"; automationRuleId?: string; source: import("../features/terminal/handoff").HandoffSource }
   | { kind: "managed-run" }
@@ -416,6 +427,8 @@ export interface WorkbenchState {
   paneUsage(leafId: string, usage: PaneMeta["usage"]): void;
   /** 감지된 에이전트 갱신(자동 감지 베이스 — WorkloadSummary.agent 반영). */
   paneAgent(leafId: string, agent: AgentStatus | null): void;
+  /** 화면 상태줄에서 읽은 mcode 모델·effort(타이틀 표시용). 같은 값이면 상태를 바꾸지 않는다. */
+  paneMcodeStatus(leafId: string, status: McodeStatus | null): void;
   /** pane 전용 배경색 지정/해제(null이면 테마·에이전트 tint). */
   paneBackgroundColor(leafId: string, color: string | null): void;
   paneFlowBlocked(leafId: string, blocked: boolean): void;
@@ -1031,6 +1044,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set((s) => {
       const pane = s.panes[leafId];
       if (!pane) return s;
+      if (pane.sessionId === sessionId && pane.workloadId === workloadId && pane.phase === "replaying") return s;
       // SplitNode leaf의 session_id도 함께 갱신(트리가 정본이다 — 04 §2).
       const tabs = s.tabs.map((t) =>
         t.kind === "terminal" && t.root ? { ...t, root: patchLeafIn(t.root, leafId, { session_id: sessionId }) } : t,
@@ -1046,6 +1060,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             phase: "replaying",
             // 새 세션은 이전 세션이 보고한 제목을 이름으로 물려받지 않는다.
             terminalTitle: pane.sessionId === sessionId ? pane.terminalTitle : null,
+            // 상태줄에서 읽은 모델·effort도 이전 세션의 값이다.
+            mcodeStatus: pane.sessionId === sessionId ? pane.mcodeStatus ?? null : null,
             // An exit reason belongs to the old session, not its replacement.
             exit: pane.sessionId === sessionId ? pane.exit : null,
             ownerViewId: pane.sessionId === sessionId ? pane.ownerViewId : null,
@@ -1081,7 +1097,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   paneAgent: (leafId, agent) =>
     set((s) => {
       const pane = s.panes[leafId];
-      if (!pane || pane.agent === agent) return s;
+      if (!pane) return s;
+      // 상태줄에서 읽은 mcode 값은 mcode가 감지된 동안만 정본이다 — 감지가
+      // 사라지거나 다른 에이전트가 잡히면 지운다(끝난 mcode의 값이 남지 않게).
+      const mcodeStatus = agent?.agent === "mcode" ? pane.mcodeStatus ?? null : null;
+      if (pane.agent === agent && (pane.mcodeStatus ?? null) === mcodeStatus) return s;
       const sameSession = agent?.agent === pane.resume?.agent && agent?.session_id === pane.resume?.agentSessionId;
       const resume = sameSession ? pane.resume : decodeResumeInfo({
         agent: agent?.agent,
@@ -1089,7 +1109,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         cwd: pane.cwd,
         title: agent?.session_name,
       }) ?? pane.resume;
-      return { panes: { ...s.panes, [leafId]: { ...pane, agent, resume } } };
+      return { panes: { ...s.panes, [leafId]: { ...pane, agent, resume, mcodeStatus } } };
+    }),
+
+  paneMcodeStatus: (leafId, status) =>
+    set((s) => {
+      const pane = s.panes[leafId];
+      // TUI는 프레임마다 상태줄을 다시 그리므로, 값이 같으면 구독자를 깨우지 않는다.
+      if (!pane || sameMcodeStatus(pane.mcodeStatus, status)) return s;
+      return { panes: { ...s.panes, [leafId]: { ...pane, mcodeStatus: status } } };
     }),
 
   paneBackgroundColor: (leafId, color) =>

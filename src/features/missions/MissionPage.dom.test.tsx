@@ -410,6 +410,14 @@ describe("실행 제어 메뉴(05 §8)", () => {
     const confirm = query(handle.container, confirmId)!;
     const cancel = [...confirm.querySelectorAll("button")].find((b) => b.textContent === t("missions.common.cancel"))!;
     expect(document.activeElement).toBe(cancel);
+    expect(document.getElementById(confirm.getAttribute("aria-describedby")!)?.textContent).toBeTruthy();
+    const tab = (shiftKey: boolean) => act(() => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true, cancelable: true }));
+    });
+    tab(false);
+    expect(document.activeElement).toBe(confirm.querySelector("button"));
+    tab(true);
+    expect(document.activeElement).toBe(cancel);
     click(cancel);
     expect(query(handle.container, confirmId)).toBeNull();
     expect(document.activeElement).toBe(query(handle.container, opener));

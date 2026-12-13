@@ -43,8 +43,20 @@ test("저장 실패 뒤 AI 규칙 복사를 취소하면 수정한 목표와 오
   await expect(goal).toHaveCount(0);
   expect(await edits.jsonValue()).toEqual([id, id]);
 
+  // 편집기가 열리자마자 목표 칸으로 이동하면 다음 프레임에도 초점이 남아야 한다.
+  await page.locator(".automation-form").evaluate(form => {
+    const observer = new MutationObserver(() => {
+      const field = form.querySelector<HTMLTextAreaElement>("#automation-goal");
+      if (!field) return;
+      observer.disconnect();
+      field.focus();
+    });
+    observer.observe(form, { childList: true, subtree: true });
+  });
   await card.getByRole("button", { name: /^편집/ }).click();
   await expect(goal).toHaveValue("검토 후 수정한 목표");
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+  await expect(goal).toBeFocused();
   await goal.fill("버릴 수정");
   await copy.click();
   await dialog.getByRole("button", { name: "초안 버리고 복사하기" }).click();

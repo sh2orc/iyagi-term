@@ -1,3 +1,4 @@
+import { beginComposition } from "../compose";
 import { expect, test, type Page } from "@playwright/test";
 
 /**
@@ -12,7 +13,7 @@ import { expect, test, type Page } from "@playwright/test";
  * The same must hold for Korean composed right after those actions, and Esc pressed while an
  * input method is composing must not close the dialog that owns the input. Composition is
  * created with CDP Input.imeSetComposition (the browser's real IME state), which only
- * Chromium exposes — those checks are skipped on WebKit.
+ * Chromium exposes — WebKit receives DOM composition events.
  */
 
 type Received = { session: string; data: string };
@@ -115,6 +116,28 @@ test.beforeEach(async ({ page }) => {
   await page.getByRole("dialog").getByRole("button", { name: /^zsh/ }).click();
   await expect(page.locator('.pane-body[data-phase="live"]')).toBeVisible();
   await recordInput(page);
+});
+
+test("터미널에서 물음표는 도움말을 열지 않고 셸에 한 번 입력된다", async ({ page }) => {
+  await expectTyped(page, "?", () => page.keyboard.press("Shift+Slash"));
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+});
+
+test("returning from automation respects a toolbar focus change before the next frame", async ({ page }) => {
+  const open = page.locator(".automation-button");
+  await open.click();
+  const back = page.locator(".automation-return");
+  await back.evaluate(async (button: HTMLButtonElement) => {
+    button.click();
+    // Move before the workbench's deferred refit, even on a fast machine.
+    await Promise.resolve();
+    document.querySelector<HTMLButtonElement>(".automation-button")!.focus();
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  });
+  await expect(open).toBeFocused();
+  await open.press("Enter");
+  await back.click();
+  await expectTyped(page, "back");
 });
 
 test("typing reaches the focused pane right after a split, by shortcut and by the top-bar button", async ({ page }) => {
@@ -414,7 +437,16 @@ test("strip panels keep the terminal's focus; the quota popover and the shell me
   await page.keyboard.press("Enter");
   await expect(popover).toBeVisible();
   await expect(quota).toBeFocused();
+  await expect(quota).toHaveAttribute("aria-controls", (await popover.getAttribute("id"))!);
   await page.keyboard.press("Tab");
+  await expect(refresh).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(quota).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(refresh).toBeFocused();
+  await page.keyboard.press("Shift+Slash");
+  await expect(page.locator('[data-kind="shortcut-help"]')).toBeVisible();
+  await page.keyboard.press("Escape");
   await expect(refresh).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(popover).toHaveCount(0);
@@ -444,27 +476,23 @@ test("strip panels keep the terminal's focus; the quota popover and the shell me
 });
 
 test("Esc during a Korean composition does not close the search dialog; it closes once the composition is done", async ({ page, browserName }) => {
-  test.skip(browserName !== "chromium", "Input.imeSetComposition exists only in Chromium");
   const keys = await shortcuts(page);
   await page.keyboard.press(keys.search);
-  const cdp = await page.context().newCDPSession(page);
-  await cdp.send("Input.imeSetComposition", { text: "한글", selectionStart: 2, selectionEnd: 2 });
+  const commit = await beginComposition(page, browserName, "한글");
   await page.keyboard.press("Escape");
   await expect(page.locator(".search-dialog")).toBeVisible();
 
-  await cdp.send("Input.insertText", { text: "한글" });
+  await commit();
   await page.keyboard.press("Escape");
   await expect(page.locator(".search-dialog")).toHaveCount(0);
   await expectTyped(page, "after dialog");
 });
 
 test("Korean composed right after a split or a tab switch reaches the focused pane intact", async ({ page, browserName }) => {
-  test.skip(browserName !== "chromium", "Input.imeSetComposition exists only in Chromium");
   const keys = await shortcuts(page);
-  const cdp = await page.context().newCDPSession(page);
   const compose = (text: string) => async () => {
-    await cdp.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
-    await cdp.send("Input.insertText", { text });
+    const commit = await beginComposition(page, browserName, text);
+    await commit();
   };
 
   await expectTyped(page, "한글", compose("한글"));

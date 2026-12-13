@@ -72,3 +72,24 @@ for (const mode of ["success", "reopen", "failure"]) {
     expect(await probe.evaluate(p => p.saved())).toEqual([...earlier, ["수정한 목표", 1]]);
   });
 }
+
+
+test("완전히 같은 텍스트 규칙은 다시 만들지 않고 기존 규칙을 보여 준다", async ({ page }) => {
+  await prepare(page);
+  await page.locator(".automation-button").click();
+  const text = page.locator("#automation-text");
+  const submit = page.locator('.automation-form button[type="submit"]');
+  await text.fill("continue");
+  await submit.click();
+  await expect(page.locator(".automation-rule")).toHaveCount(1);
+
+  await text.fill("continue");
+  await expect(submit).toHaveAccessibleName("기존 규칙 보기");
+  await expect(submit).toHaveAccessibleDescription(/같은 규칙이 이미 실행 중/);
+  await submit.click();
+  await expect(page.locator(".automation-status")).toBeFocused();
+  await expect(page.locator(".automation-rule")).toHaveCount(1);
+  expect(await page.evaluate(async () =>
+    (await window.__mockDaemon!.client.automationList()).rules.length,
+  )).toBe(1);
+});

@@ -1,0 +1,35 @@
+.modal[data-kind="projects"] {
+  box-sizing: border-box;
+  width: min(570px, calc(100vw - 24px));
+  min-width: 0;
+  max-height: 85dvh;
+  overflow-y: auto;
+}
+.projects { overflow-wrap: anywhere; }
+.projects :is(header, label, li), .project-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-block: 10px;
+}
+.projects header, .projects label { justify-content: space-between; }
+.projects h2, .projects ul { padding: 0; margin: 0; }
+.projects li { border-top: 1px solid var(--border); padding-top: 10px; }
+.projects li > div { flex: 1 1 180px; min-width: 0; }
+.projects small { display: block; }
+.projects :is(input, select, button) {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 10px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.projects :is(input, select) { flex: 1; }
+.projects :is(input, select, button):focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.projects button:disabled { opacity: .6; }
+.projects button:not(:disabled):hover { text-decoration: underline; }

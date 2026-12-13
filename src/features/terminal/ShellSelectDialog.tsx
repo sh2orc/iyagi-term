@@ -17,6 +17,7 @@ import { useShellProfileStore } from "../../stores/shellProfileStore";
 
 export interface ShellSelectDialogProps {
   platform: Platform;
+  onCancel?: () => void;
   /** 프로필 선택 시: (선택한 프로필, 기본 저장 여부) */
   onPick: (profile: ShellProfile, saveDefault: boolean) => void;
 }
@@ -43,16 +44,20 @@ export function ShellSelectDialog(props: ShellSelectDialogProps): JSX.Element {
 
   return (
     <div className="shell-select">
-      <h2>{t("terminal.select.title")}</h2>
-      <p className="muted">{t("terminal.select.body")}</p>
+      <h2 id="shell-select-title">{t("terminal.select.title")}</h2>
+      <p className="muted" id="shell-select-hint">{t("terminal.select.body")}</p>
       {profiles.length === 0 ? (
-        <p className="shell-select-empty">{t("terminal.select.empty")}</p>
+        <p className="shell-select-empty" role="status">{t("terminal.select.empty")}</p>
       ) : (
         <div
           className="shell-select-list"
+          role="group"
           aria-label={t("terminal.menu")}
+          aria-describedby="shell-select-hint"
           // 다른 탭으로 이동 목록처럼 위·아래 화살표로 셸 사이를 옮겨 다니고(끝에서는 멈춘다) Home·End로 처음·끝에 간다.
           onKeyDown={(event) => {
+            if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+                event.altKey || event.ctrlKey || event.metaKey) return;
             if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
             const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(".shell-select-item"));
             const next = event.key === "Home" ? items[0]
@@ -78,14 +83,19 @@ export function ShellSelectDialog(props: ShellSelectDialogProps): JSX.Element {
           ))}
         </div>
       )}
-      <label className="shell-select-save">
+      <label className="shell-select-save" htmlFor="shell-select-default">
         <input
+          id="shell-select-default"
+          aria-describedby="shell-select-hint"
           type="checkbox"
           checked={saveDefault}
           onChange={(e) => setSaveDefault(e.target.checked)}
         />
         {t("terminal.select.save")}
       </label>
+      {props.onCancel && <div className="modal-actions">
+        <button type="button" aria-keyshortcuts="Escape" onClick={props.onCancel}>{t("terminal.close.cancel")}</button>
+      </div>}
     </div>
   );
 }

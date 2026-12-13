@@ -49,6 +49,15 @@ describe("ShellSelectDialog 화살표 이동", () => {
     });
     container.querySelector<HTMLButtonElement>(".shell-select-item")?.focus();
     expect(focused()).toBe("/bin/zsh -l -i");
+    const group = container.querySelector('[role="group"]')!;
+    expect(group.getAttribute("aria-label")).toBeTruthy();
+    expect(document.getElementById(group.getAttribute("aria-describedby")!)?.textContent).toBeTruthy();
+    for (const options of [{ isComposing: true }, { keyCode: 229 }, { ctrlKey: true }]) {
+      const event = new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true, ...options });
+      act(() => { document.activeElement!.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(false);
+      expect(focused()).toBe("/bin/zsh -l -i");
+    }
 
     press("ArrowDown");
     expect(focused()).toBe("/bin/bash -l -i");

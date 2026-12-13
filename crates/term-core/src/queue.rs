@@ -2,8 +2,7 @@
 //!
 //! * capacity `limits.queued_workloads` (64) — the 65th enqueue is
 //!   `QUEUE_FULL`;
-//! * ordering: effective priority → queued_at → workload id (string
-//!   compare) — all deterministic;
+//! * ordering: effective priority → queued_at → FIFO — all deterministic;
 //! * aging: one priority level up per full `timing_ms.priority_aging`
 //!   interval (5 min), but never above NORMAL(1) — 낮은 우선순위(2)가 오래
 //!   기다리면 보통 요청과 같은 줄에 서지만, 높은 우선순위(0)를 앞지르지는
@@ -17,7 +16,6 @@
 //! `pick_next` does **not** reserve anything: it hands the winner to the
 //! caller, which pairs it with [`crate::reservation::ReservationLedger`].
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
@@ -166,21 +164,6 @@ impl<C: Clock> Drop for QueueSlot<'_, C> {
     }
 }
 
-fn queue_ordering(
-    a_eff: Priority,
-    a_at: u64,
-    a_id: &str,
-    b_eff: Priority,
-    b_at: u64,
-    b_id: &str,
-) -> Ordering {
-    a_eff
-        .0
-        .cmp(&b_eff.0)
-        .then_with(|| a_at.cmp(&b_at))
-        .then_with(|| a_id.cmp(b_id))
-}
-
 impl<C: Clock> WorkloadQueue<C> {
     pub fn new(config: QueueConfig, clock: C) -> Self {
         Self {
@@ -323,7 +306,7 @@ impl<C: Clock> WorkloadQueue<C> {
     }
 
     /// Current queue in scheduler order (effective priority → queued_at →
-    /// id), each entry carrying its aging-adjusted priority and the wait
+    /// FIFO), each entry carrying its aging-adjusted priority and the wait
     /// reason recorded by the last scheduler pass.
     pub fn snapshot(&self) -> Vec<QueueEntry> {
         let now = self.clock.now_ms();
@@ -345,16 +328,7 @@ impl<C: Clock> WorkloadQueue<C> {
                 wait_reason: e.wait_reason,
             })
             .collect();
-        out.sort_unstable_by(|a, b| {
-            queue_ordering(
-                a.effective_priority,
-                a.queued_at_ms,
-                a.workload_id.as_str(),
-                b.effective_priority,
-                b.queued_at_ms,
-                b.workload_id.as_str(),
-            )
-        });
+        out.sort_by_key(|entry| (entry.effective_priority, entry.queued_at_ms));
         out
     }
 
@@ -405,16 +379,7 @@ impl<C: Clock> WorkloadQueue<C> {
                 )
             })
             .collect();
-        ranked.sort_unstable_by(|a, b| {
-            queue_ordering(
-                a.0,
-                a.1,
-                state.entries[a.2].workload_id.as_str(),
-                b.0,
-                b.1,
-                state.entries[b.2].workload_id.as_str(),
-            )
-        });
+        ranked.sort_unstable(); // insertion index breaks equal-millisecond ties
 
         let mut skipped: Vec<SkippedEntry> = Vec::new();
         let mut picked: Option<QueueEntry> = None;
@@ -681,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn order_is_effective_priority_then_queued_at_then_id() {
+    fn order_is_effective_priority_then_queued_at_then_fifo() {
         let clock = FakeClock::new();
         let q = queue(&clock);
         // Same instant: pure priority order (0 = highest first).
@@ -697,12 +662,19 @@ mod tests {
             vec![qid(2), qid(3), qid(1), qid(4)],
             "older entry first within equal priority"
         );
-        // ...and a lexicographic id tiebreak when both coincide.
+        // ...and insertion order when both coincide.
         let tie = FakeClock::new();
         let tied = queue(&tie);
         tied.enqueue(qid(9), rid(9), Priority(1)).unwrap();
         tied.enqueue(qid(2), rid(2), Priority(1)).unwrap();
-        assert_eq!(ids(&tied.snapshot()), vec![qid(2), qid(9)]);
+        assert_eq!(ids(&tied.snapshot()), vec![qid(9), qid(2)]);
+        assert_eq!(
+            tied.pick_next(|_| QueueReason::Admit)
+                .picked
+                .unwrap()
+                .workload_id,
+            qid(9)
+        );
     }
 
     #[test]

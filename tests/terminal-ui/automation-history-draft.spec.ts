@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { prepare } from "../mission-ui/helpers";
 
-test("필터로 고른 기록에서 규칙을 열 때 AI 초안을 보호하고 과거 입력을 재전송하지 않는다", async ({ page }) => {
+test("검색한 기록에서 규칙을 열 때 AI 초안을 보호하고 과거 입력을 재전송하지 않는다", async ({ page }) => {
   await page.setViewportSize({ width: 640, height: 420 });
   await prepare(page);
   const writes = await page.evaluateHandle(() => {
@@ -15,11 +15,10 @@ test("필터로 고른 기록에서 규칙을 열 때 AI 초안을 보호하고 
       },
       targets: [],
     };
-    const history = Array.from({ length: 65 }, (_, i) => ({
-      rule_id: i === 64 ? rule.rule_id : "old", session_id: "session-a", change: i === 64 ? "failed" : "fired",
+    client.seedAutomationRules([rule], Array.from({ length: 65 }, (_, i) => ({
+      rule_id: rule.rule_id, session_id: "session-a", change: i === 64 ? "failed" : "fired",
       at_ms: 10_000 - i, text: i === 64 ? "과거 입력" : "작업 " + i,
-    }));
-    Object.assign(client, { automationList: async () => structuredClone({ rules: [rule], history }) });
+    })));
     const calls: string[] = [];
     for (const method of ["automationCreate", "automationUpdate", "sessionInput", "scheduleCreate"] satisfies (keyof MockDaemonClient)[]) {
       Object.assign(client, { [method]: async () => { calls.push(method); throw new Error(method); } });
@@ -32,9 +31,11 @@ test("필터로 고른 기록에서 규칙을 열 때 AI 초안을 보호하고 
   await goal.fill("작성 중인 목표");
   const panel = page.locator(".automation-history-disclosure");
   await panel.locator(":scope > summary").press("Enter");
-  const filter = panel.getByRole("combobox", { name: "규칙으로 거르기" });
-  await filter.selectOption("review");
+  const search = panel.getByRole("searchbox");
+  await search.fill("과거 입력");
   const inputs = panel.locator(".automation-history-row code");
+  await expect(inputs).toHaveText(["과거 입력"]);
+  await panel.getByRole("combobox", { name: "상태", exact: true }).selectOption("failed");
   const edit = panel.getByRole("button", { name: "저장된 검토", exact: true });
   await expect(inputs).toHaveText(["과거 입력"]);
   await edit.press("Enter");
@@ -44,7 +45,7 @@ test("필터로 고른 기록에서 규칙을 열 때 AI 초안을 보호하고 
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(edit).toBeFocused();
-  await expect(filter).toHaveValue("review");
+  await expect(search).toHaveValue("과거 입력");
   await expect(goal).toHaveValue("작성 중인 목표");
   await edit.click();
   await dialog.getByRole("button", { name: "초안 버리고 규칙 열기" }).click();

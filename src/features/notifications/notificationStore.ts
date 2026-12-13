@@ -185,18 +185,52 @@ export function requestDesktopPermission(): void {
 // 한 데몬의 방송을 탭마다 받는다. 각 탭의 알림 센터는 유지하고 OS 알림만 공유한다.
 const DESKTOP_CLAIMS = "iyagi.desktop-notices.v1";
 
-function notifyOnce(id: string, show: () => boolean): void {
-  let recent: string[] = [];
+function previousClaims(): string[] {
   try {
     const saved: unknown = JSON.parse(localStorage.getItem(DESKTOP_CLAIMS) ?? "[]");
-    if (Array.isArray(saved)) recent = saved.filter(entry => typeof entry === "string");
+    if (Array.isArray(saved)) return saved.filter(entry => typeof entry === "string");
   } catch {
-    // 저장소가 차단된 창에서도 같은 tag의 알림은 브라우저가 대체할 수 있다.
+    // 저장소가 차단된 창에서는 브라우저의 알림 tag로 대체한다.
   }
-  if (recent.includes(id) || !show()) return;
+  return [];
+}
+
+// WebKit에서는 잠금을 넘겨받은 탭이 아직 이전 localStorage 값을 볼 수 있다.
+// 같은 읽기/쓰기 트랜잭션에서 중복을 확인하고 표시한 ID만 기록한다.
+async function notifyOnce(id: string, show: () => boolean): Promise<void> {
+  let db: IDBDatabase | undefined;
+  let displayed: string[] | undefined;
+  function claim(recent: string[]) {
+    if (recent.includes(id) || !show()) return;
+    displayed = [...recent.slice(-999), id];
+  }
   try {
-    // 데몬의 최근 기록 범위만 유지한다. 제목·본문이나 AI 응답은 저장하지 않는다.
-    localStorage.setItem(DESKTOP_CLAIMS, JSON.stringify([...recent.slice(-999), id]));
+    db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open(DESKTOP_CLAIMS, 1);
+      open.onupgradeneeded = () => open.result.createObjectStore("claims");
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const tx = db.transaction("claims", "readwrite");
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+      const store = tx.objectStore("claims");
+      const read = store.get("recent");
+      read.onsuccess = () => {
+        claim(Array.isArray(read.result) ? read.result : previousClaims());
+        if (displayed) store.put(displayed, "recent");
+      };
+    });
+    return;
+  } catch {
+    // 저장 실패 후 같은 요청에서 OS 알림을 두 번 띄우지 않는다.
+    if (!displayed) claim(previousClaims());
+  } finally {
+    db?.close();
+  }
+  try {
+    if (displayed) localStorage.setItem(DESKTOP_CLAIMS, JSON.stringify(displayed));
   } catch {
     // 이미 표시한 알림을 다시 보내지 않는다.
   }
@@ -210,8 +244,12 @@ export function maybeDesktopNotify(title: string, body: string, eventId?: string
     const show = () => {
       // 잠금을 기다리는 동안 창이 보이게 되면 다른 숨은 탭이 알릴 수 있게 한다.
       if (!eligible()) return false;
-      new ctor(title, { body, silent: true, ...(eventId && { tag: eventId }) });
-      return true;
+      try {
+        new ctor(title, { body, silent: true, ...(eventId && { tag: eventId }) });
+        return true;
+      } catch {
+        return false;
+      }
     };
     if (eventId && typeof navigator !== "undefined" && navigator.locks) {
       // 조회·표시·기록을 같은 배타 잠금 안에서 끝낸다. 표시 실패는 다음 탭을 막지 않는다.

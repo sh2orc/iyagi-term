@@ -11,7 +11,7 @@
 //! 계약 원칙:
 //! * 데몬이 규칙을 소유한다 — 창을 닫아도 돈다. 규칙 정의는 저장되고,
 //!   대상별 진행 상황(`targets`)은 데몬 메모리에만 있다(재시작하면 비어 있다).
-//! * 안전장치는 끌 수 없다: 화면 끝이 승인·선택 메뉴(Enter가 기본 선택지를
+//! * 보호 모드(`protected`)에서는 승인·선택 메뉴(Enter가 기본 선택지를
 //!   고른다)나 비밀번호 입력처럼 보이면 보내지 않고 `held`로 알린다. 사용자가
 //!   방금 입력 중이었거나 입력하다 만 줄이 남아 있어도 보내지 않는다.
 //! * 텍스트·문구는 사용자가 직접 입력한 값이다 — 상한을 넘으면 잘라 쓰지 않고
@@ -43,6 +43,8 @@ pub enum AutomationTarget {
 #[ts(export)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AutomationTrigger {
+    /// Only a reviewed, single-use context ticket can request a proposal.
+    ManualContext,
     /// `interval_ms`마다. 첫 실행은 감시를 시작한 때 + 간격이다.
     Every { interval_ms: u64 },
     /// 화면을 바꾸는 출력과 입력이 `quiet_ms` 동안 없으면 한 번. 그 뒤로는 다시
@@ -72,55 +74,66 @@ pub struct AutomationWriter {
     // true면 완료 판단 뒤에도 목표 범위에서 다음 지시를 보낸다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuous: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<AutomationPolicy>,
 }
 
 /// 사용자가 맡기는 규칙 정의(저장되는 부분).
+///
+/// - `name` — 사용자가 붙인 이름. 비어 있으면 UI가 조건·텍스트로 이름을 만든다.
+/// - `priority` — 같은 터미널의 규칙이 동시에 맞을 때 작은 값이 먼저다. 기본값은 0이며,
+///   같은 값이면 만든 시각과 ID 순으로 정한다. 변경하면 기존 순서의 검토·응답은 폐기한다.
+/// - `agents` — AI CLI 필터. 없으면 모든 터미널, 빈 목록이면 AI CLI가 감지된 터미널만,
+///   목록이면 그 CLI(`claude`·`codex`·`opencode`·`kimi` …)가 돌 때만 보낸다.
+/// - `text` — 입력할 텍스트. 비어 있으면 `submit`이 켜져 있어야 한다(Enter만 누르기).
+///   `steps`를 쓰면 비워 둔다.
+/// - `steps` — 차례대로 보낼 텍스트들. 있으면 보낼 때마다(터미널마다) 다음 것을 보내고,
+///   마지막 것을 보내면 그 터미널에서는 끝난다(`steps-done`). 없으면 `text`를
+///   되풀이한다.
+/// - `writer` — 보낼 글을 AI가 쓴다([`AutomationWriter`]). 쓰면 `text`는 비우고 `steps`는 두지
+///   않는다.
+/// - `submit` — 텍스트 뒤에 Enter를 누른다.
+/// - `stop_phrase` — 출력에 이 문구가 나타나면 그 터미널에서는 끝낸다(ASCII 대소문자 무시).
+/// - `max_fires` — 터미널마다 최대 실행 횟수. 다 쓰면 그 터미널에서는 끝난다.
+/// - `stall_limit` — 보낸 뒤 이 횟수만큼 연속으로 작업 트리가 그대로면(커밋·추적 파일·새 파일의
+///   변화가 없으면) 다음 것을 보내지 않고 그 터미널에서는 끝낸다(`no-progress`).
+///   AI CLI가 Git 저장소에서 돌 때만 본다 — 파일 내용은 읽지 않는다.
+/// - `end_at_ms` — 이 시각(Unix ms)이 되면 규칙을 끝낸다(`end-time`) — 멈춰 둔 규칙도. 만들거나
+///   고칠 때 이미 지난 시각이면 거절한다.
+/// - `protected` — 보호 모드: 화면·입력 보호를 적용하고, AI가 쓴 입력은 사람이 승인하기 전까지 본다.
+///   없으면 기존 규칙의 직접 전송 동작을 유지한다.
+/// - `pause_on_user_input` — 옛 설정 "직접 입력하면 멈춤". 저장된 규칙을 그대로 읽고 돌려주려고 받아 두기만 한다 — 규칙은
+///   현재 위임 전송과 무관한 저장 호환 필드라 아무 효과가 없다.
+/// - `resume_after_input_ms` — 옛 설정 "다시 시작까지"(ms). 위와 같다 — 어떤 값이든 받고 쓰지 않는다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AutomationSpec {
-    /// 사용자가 붙인 이름. 비어 있으면 UI가 조건·텍스트로 이름을 만든다.
     #[serde(default)]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
     pub target: AutomationTarget,
-    /// AI CLI 필터. 없으면 모든 터미널, 빈 목록이면 AI CLI가 감지된 터미널만,
-    /// 목록이면 그 CLI(`claude`·`codex`·`opencode`·`kimi` …)가 돌 때만 보낸다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<Vec<String>>,
     pub trigger: AutomationTrigger,
-    /// 입력할 텍스트. 비어 있으면 `submit`이 켜져 있어야 한다(Enter만 누르기).
-    /// `steps`를 쓰면 비워 둔다.
     pub text: String,
-    /// 차례대로 보낼 텍스트들. 있으면 보낼 때마다(터미널마다) 다음 것을 보내고,
-    /// 마지막 것을 보내면 그 터미널에서는 끝난다(`steps-done`). 없으면 `text`를
-    /// 되풀이한다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<String>>,
-    /// 보낼 글을 AI가 쓴다([`AutomationWriter`]). 쓰면 `text`는 비우고 `steps`는 두지
-    /// 않는다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer: Option<AutomationWriter>,
-    /// 텍스트 뒤에 Enter를 누른다.
     pub submit: bool,
-    /// 출력에 이 문구가 나타나면 그 터미널에서는 끝낸다(ASCII 대소문자 무시).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_phrase: Option<String>,
-    /// 터미널마다 최대 실행 횟수. 다 쓰면 그 터미널에서는 끝난다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_fires: Option<u32>,
-    /// 보낸 뒤 이 횟수만큼 연속으로 작업 트리가 그대로면(커밋·추적 파일·새 파일의
-    /// 변화가 없으면) 다음 것을 보내지 않고 그 터미널에서는 끝낸다(`no-progress`).
-    /// AI CLI가 Git 저장소에서 돌 때만 본다 — 파일 내용은 읽지 않는다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall_limit: Option<u32>,
-    /// 이 시각(Unix ms)이 되면 규칙을 끝낸다(`end-time`) — 멈춰 둔 규칙도. 만들거나
-    /// 고칠 때 이미 지난 시각이면 거절한다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_at_ms: Option<u64>,
-    /// 옛 설정 "직접 입력하면 멈춤". 저장된 규칙을 그대로 읽고 돌려주려고 받아 두기만 한다 — 규칙은
-    /// 현재 위임 전송과 무관한 저장 호환 필드라 아무 효과가 없다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected: Option<bool>,
     #[serde(default)]
     pub pause_on_user_input: bool,
-    /// 옛 설정 "다시 시작까지"(ms). 위와 같다 — 어떤 값이든 받고 쓰지 않는다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_after_input_ms: Option<u64>,
 }
@@ -153,6 +166,20 @@ pub enum AutomationTargetPhase {
     Done,
 }
 
+/// 보호 모드의 AI 입력 검토 상태.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationReviewStatus {
+    Pending,
+    Approved,
+    Rejected,
+    /// AI 입력이 글자까지만 적용되고 Enter는 적용되지 않았다.
+    Partial,
+    /// 부분 입력을 한 단계 되돌려 입력 줄에서 지웠다.
+    Undone,
+}
+
 /// 마지막 수동 실행의 대상별 결과. 규칙의 누적 횟수와 구분한다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -173,32 +200,69 @@ pub enum AutomationFireStatus {
     Unconfirmed,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationWorkOutcome {
+    #[default]
+    Unknown,
+    Success,
+    Partial,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationWorkStep {
+    pub instruction: String,
+    #[serde(default)]
+    pub submitted: bool,
+    pub outcome: AutomationWorkOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationWorkProgress {
+    pub completed: String,
+    pub remaining: String,
+    pub blocker: String,
+    pub basis: String,
+    pub strategy_change: bool,
+    pub steps: Vec<AutomationWorkStep>,
+}
+
 /// 대상 터미널 하나의 진행 상황.
+///
+/// - `fires` — 이 터미널에 보낸 횟수.
+/// - `next_fire_at_ms` — 지금 상태대로라면 다음에 보낼 시각(예상 — 출력이 오면 미뤄진다).
+/// - `reason_code` — held·paused·done의 이유(`approval-pending`·`secret-prompt`·
+///   `unsent-input`·`user-typing`·`agent-missing`·`guard-suspended`·
+///   `cli-draft`·`stop-phrase`·`max-fires`·`session-exited`·`ai-done`·`ai-hold`·
+///   `ai-error`·`ai-rate-limited`·`ai-auth`·`ai-rejected` …).
+/// - `detail` — 이유를 풀어 쓴 한 줄(AI 호출이 실패한 원인 등 — 상한 [`limits::DETAIL_MAX`]).
+/// - `draft_stale` — 초안을 만든 뒤 같은 터미널에 새 출력이나 대화 변화가 있었다. 이전 데몬·초안이 아닌 대상은 생략한다.
+/// - `pending_text` — 승인을 기다리는 AI 입력. 기록이 밀려나도 목록에서 그대로 검토할 수 있다.
+/// - `review_id` — 검토·복구 차례 식별자. 승인·거절·되돌리기 또는 승인 대기 중인 입력을 재생성할 때 목록에서 본 값을 보낸다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AutomationTargetState {
     pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub progress: Option<AutomationWorkProgress>,
     pub phase: AutomationTargetPhase,
-    /// 이 터미널에 보낸 횟수.
     pub fires: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fired_at_ms: Option<u64>,
-    /// 지금 상태대로라면 다음에 보낼 시각(예상 — 출력이 오면 미뤄진다).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_fire_at_ms: Option<u64>,
-    /// held·paused·done의 이유(`approval-pending`·`secret-prompt`·
-    /// `unsent-input`·`user-typing`·`agent-missing`·`guard-suspended`·
-    /// `cli-draft`·`stop-phrase`·`max-fires`·`session-exited`·`ai-done`·`ai-hold`·
-    /// `ai-error`·`ai-rate-limited`·`ai-auth`·`ai-rejected` …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
-    /// 이유를 풀어 쓴 한 줄(AI 호출이 실패한 원인 등 — 상한 [`limits::DETAIL_MAX`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     // AI 작성이나 터미널 쓰기가 진행 중이면 true. 이전 데몬과 유휴 대상은 생략한다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_flight: Option<bool>,
-    /// 초안을 만든 뒤 같은 터미널에 새 출력이나 대화 변화가 있었다. 이전 데몬·초안이 아닌 대상은 생략한다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_stale: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,6 +282,24 @@ pub struct AutomationTargetState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub draft_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_submit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields_applied: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_status: Option<AutomationReviewStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_proposal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_confirmation_required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety: Option<AutomationSafetyDecision>,
 }
 
 /// 규칙 한 건(정의 + 상태 + 대상별 진행 상황).
@@ -260,6 +342,71 @@ pub enum AutomationChange {
     Failed,
 }
 
+/// Explicit false-positive feedback. Never an arbitrary terminal excerpt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationFeedback {
+    WrongContext,
+    AlreadyDone,
+    Duplicate,
+    Unsafe,
+}
+
+/// Counts are derived from retained linked proposals. Rates are percentages.
+#[derive(Debug, Clone, Default, Serialize, TS)]
+#[ts(export)]
+pub struct AutomationQuality {
+    pub rule_id: String,
+    pub name: Option<String>,
+    pub proposed: u32,
+    pub approved: u32,
+    pub rejected: u32,
+    pub sent: u32,
+    pub failed: u32,
+    pub delivered: u32,
+    pub unresolved: u32,
+    pub duplicates: u32,
+    pub suppressed: u32,
+    pub false_positives: u32,
+    pub wrong_context: u32,
+    pub already_done: u32,
+    pub duplicate_reports: u32,
+    pub unsafe_reports: u32,
+    pub approval_rate: Option<u32>,
+    pub rejection_rate: Option<u32>,
+    pub failure_rate: Option<u32>,
+    pub false_positive_rate: Option<u32>,
+    pub score: Option<u32>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct AutomationQualityPage {
+    pub rows: Vec<AutomationQuality>,
+    pub total: u32,
+    pub revision: String,
+    pub pending_save: bool,
+}
+
+/// 승인 권한을 부여하는 review_id와 별개인 감사용 식별자와 제안 당시의 전송 조건.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationAudit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<AutomationFieldDecision>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety: Option<AutomationSafetyDecision>,
+    pub proposal_id: String,
+    pub submit: bool,
+    // manual, every, idle, output, agent_done. 출력 조건의 원문은 기록하지 않는다.
+    pub trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<AutomationFeedback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate: Option<bool>,
+}
+
 /// `automation.changed` 페이로드. UI는 목록을 다시 읽고, 사람이 볼 일이 있는
 /// 변화(held·paused·ended·failed)는 토스트·알림 센터로 흘린다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -281,6 +428,72 @@ pub struct AutomationChangedPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AutomationAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_version: Option<u32>,
+}
+
+/// `automation.history` returns one bounded page in reverse commit order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationHistoryPage {
+    pub history: Vec<AutomationChangedPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<String>,
+    pub pending_save: bool,
+}
+
+/// A cursor is scoped to the selected filters and sort direction.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, TS)]
+#[serde(default, deny_unknown_fields)]
+#[ts(export)]
+pub struct AutomationHistoryQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_first: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_offset: Option<u32>,
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationHistorySlice {
+    pub history: Vec<AutomationChangedPayload>,
+    pub next_before: Option<String>,
+    pub pending_save: bool,
+    pub total: u32,
+    pub matched: u32,
+    pub retention_days: u32,
+    pub revision: String,
+    // Unique rule IDs, masked names and session IDs independent of the filters.
+    pub catalog: Vec<(String, String, String)>,
+    pub catalog_next: Option<u32>,
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct AutomationHistoryManage {
+    pub confirm: bool,
+    pub revision: String,
+    pub action: String,
+    pub days: Option<u32>,
 }
 
 /// `automation.create` params.
@@ -290,7 +503,19 @@ pub struct AutomationCreateParams {
     pub spec: AutomationSpec,
 }
 
-/// 규칙과 같은 잠금에서 읽은 설정 버전. 데몬을 다시 시작하면 새 버전을 발급한다.
+/// 이전 데몬의 마지막 검토 결과. 재전송 권한이나 원문을 포함하지 않는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationRecovery {
+    Expired,
+    Rejected,
+    Unconfirmed,
+    Submitted,
+    Inserted,
+}
+
+/// 규칙과 같은 잠금에서 읽은 버전. execution_revision은 재시작 후에도 증가하는 십진 문자열이다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AutomationRuleSnapshot {
@@ -299,6 +524,13 @@ pub struct AutomationRuleSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub rule_revision: Option<String>,
+    // 같은 잠금에서 확정한 실행 상태의 버전. 중단·재개 시 화면에서 본 값을 돌려준다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub execution_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub recovered_approval: Option<AutomationRecovery>,
     // 수동 실행 대상들의 최신 AI 요청 세대. 설정 버전과 별도로 비교한다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -314,6 +546,8 @@ pub struct AutomationRuleSnapshot {
 #[ts(export)]
 pub struct AutomationRuleResult {
     pub rule: AutomationRuleSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
 }
 
 /// `automation.list` result: 규칙 전부(살아 있는 것 먼저) + 최근 변화 기록.
@@ -323,6 +557,10 @@ pub struct AutomationListResult {
     pub rules: Vec<AutomationRuleSnapshot>,
     /// 최근 변화(최신 먼저, 상한 [`limits::HISTORY_RETAINED`]). 로컬 저장소에 보관한다.
     pub history: Vec<AutomationChangedPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_total: Option<u32>,
 }
 
 /// `automation.update`의 상태 동작.
@@ -348,17 +586,30 @@ pub enum AutomationAction {
     RecomposeEdited,
     /// 같은 버전의 검토를 취소하고 해당 터미널은 멈춰 둔다.
     CancelEdited,
+    /// 중단된 대상 하나의 조건 감시만 재개한다. 이전 응답을 전송하지 않는다.
+    ResumeInterrupted,
+    /// 중단된 차례를 폐기하고 해당 대상은 멈춰 둔다.
+    CancelInterrupted,
     /// 멈춘 규칙의 검토용 초안을 한 줄만 입력한다. Enter는 보내지 않는다.
     ApplyDraft,
     /// 이전 적용 기록만 조회한다. 초안 원문이나 PTY 쓰기 권한은 받지 않는다.
     DraftStatus,
     /// 해당 초안만 버린다. 규칙은 계속 멈춰 둔다.
     DiscardDraft,
+    /// 선택한 터미널에서 승인 대기 중인 AI 입력을 그대로 본다. `session_id`가 필요하다.
+    Approve,
+    /// 선택한 터미널의 승인 대기 입력을 버리고 그 차례를 마무리한다. `session_id`가 필요하다.
+    Reject,
+    /// Enter 없이 남은 AI 부분 입력 한 단계를 입력 줄에서 지운다. `session_id`와 `review_id`가 필요하다.
+    Undo,
 }
 
 /// `automation.update` params: 상태 동작 또는 정의 교체(둘 다 주면 정의를
 /// 바꾼 뒤 동작을 적용한다). 정의를 바꾸면 대상별 진행 상황은 새로 시작한다 —
 /// 멈춘 규칙은 멈춘 채로 남고, 끝난 규칙은 다시 돈다.
+///
+/// - `session_id` — `regenerate`·`retry_target`·`approve`·`reject`·`undo`의 대상 터미널.
+/// - `review_id` — 검토·복구 차례 식별자. 승인·거절·되돌리기 또는 승인 대기 중인 입력을 재생성할 때 목록에서 본 값을 보낸다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AutomationUpdateParams {
@@ -367,13 +618,22 @@ pub struct AutomationUpdateParams {
     #[ts(optional)]
     pub expected_rule_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected_execution_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<AutomationAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<AutomationSpec>,
-    /// `regenerate` 또는 `retry_target`의 대상 터미널.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
-    // 버전이 있는 fire_now 한 번의 UUID. 같은 요청을 재전달할 때는 그대로 보낸다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<AutomationFeedback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_confirmed: Option<bool>,
+    // 버전이 있는 fire_now 한 번의 UUID. 재전달할 때도, 그 결과를 승인할 때도
+    // 같은 키를 보낸다. approve에서는 대상의 기존 영수증과 대조만 한다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub request_id: Option<RequestId>,
@@ -710,6 +970,11 @@ impl AutomationSpec {
                     );
                 }
             }
+            AutomationTrigger::ManualContext => {
+                if self.writer.is_none() || self.protected != Some(true) {
+                    return Err("manual context requires a protected AI writer");
+                }
+            }
             AutomationTrigger::AgentDone => {}
         }
         if self.text.len() > TEXT_MAX_BYTES {
@@ -824,9 +1089,62 @@ fn clip_to(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn field_choices_are_explicit_and_do_not_accept_client_verdicts() {
+        use serde_json::{from_value, json};
+        let mut req = json!({
+            "rule_id": AutomationId::generate(), "session_id": SessionId::generate(), "review_id":"one",
+            "action":"apply", "submit":false, "choices":[{"kind":"accept"},{"kind":"edit","text":"ok"},{"kind":"reject"}]
+        });
+        assert!(from_value::<AutomationFieldRequest>(req.clone()).is_ok());
+        req["choices"][2]["text"] = json!("extra");
+        assert!(from_value::<AutomationFieldRequest>(req.clone()).is_err());
+        req["choices"] = json!([]);
+        req["approved"] = json!(true);
+        assert!(from_value::<AutomationFieldRequest>(req).is_err());
+    }
+
+    #[test]
+    fn provider_controls_require_a_revision_and_reject_credential_fields() {
+        use serde_json::{from_value, json};
+        for action in ["pause", "resume"] {
+            assert!(from_value::<AutomationProviderRequest>(json!({"action":action})).is_err());
+            assert!(
+                from_value::<AutomationProviderRequest>(json!({"action":action,"revision":0}))
+                    .is_ok()
+            );
+        }
+        assert!(from_value::<AutomationFallback>(
+            json!({"model":"local","base_url":"http://localhost","api_key":"ignored"})
+        )
+        .is_err());
+        let original = json!({"model":"local","base_url":"http://localhost","threshold":"risky"});
+        let legacy: AutomationPolicy = from_value(original.clone()).unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap(), original);
+    }
+
+    #[test]
+    fn generated_automation_types_have_no_trailing_whitespace() {
+        // ts-rs 12는 필드 문서 앞의 줄바꿈에 공백을 붙인다. 필드 설명은 타입 문서에 둔다.
+        let cfg = ts_rs::Config::from_env();
+        for source in [
+            AutomationSpec::export_to_string(&cfg),
+            AutomationTargetState::export_to_string(&cfg),
+            AutomationWorkProgress::export_to_string(&cfg),
+            AutomationWorkStep::export_to_string(&cfg),
+            AutomationWorkOutcome::export_to_string(&cfg),
+            AutomationUpdateParams::export_to_string(&cfg),
+        ] {
+            for line in source.unwrap().lines() {
+                assert_eq!(line, line.trim_end(), "trailing whitespace in {line:?}");
+            }
+        }
+    }
+
     fn spec(trigger: AutomationTrigger, text: &str) -> AutomationSpec {
         AutomationSpec {
             name: String::new(),
+            priority: None,
             target: AutomationTarget::Sessions {
                 session_ids: vec![SessionId::generate()],
             },
@@ -840,6 +1158,7 @@ mod tests {
             max_fires: None,
             stall_limit: None,
             end_at_ms: None,
+            protected: None,
             pause_on_user_input: true,
             resume_after_input_ms: None,
         }
@@ -925,6 +1244,7 @@ mod tests {
     fn an_ai_writer_replaces_the_text_and_needs_a_goal() {
         let mut s = spec(AutomationTrigger::AgentDone, "");
         s.writer = Some(AutomationWriter {
+            policy: None,
             goal: "Finish the parser and make the tests pass".into(),
             continuous: None,
         });
@@ -942,6 +1262,7 @@ mod tests {
         let invalid = |edit: &dyn Fn(&mut AutomationSpec)| {
             let mut s = spec(AutomationTrigger::AgentDone, "");
             s.writer = Some(AutomationWriter {
+                policy: None,
                 goal: "Keep going".into(),
                 continuous: None,
             });
@@ -1079,6 +1400,7 @@ mod tests {
         let s: AutomationSpec = serde_json::from_str(&json).unwrap();
         assert_eq!(s.name, "");
         assert_eq!(s.agents, None);
+        assert_eq!(s.protected, None, "기존 규칙은 직접 전송을 유지한다");
         assert!(!s.pause_on_user_input);
         assert!(s.validate().is_ok());
     }
@@ -1236,7 +1558,33 @@ mod tests {
     }
 
     #[test]
+    fn safety_policy_does_not_accept_untrusted_scores_or_unsafe_auto() {
+        let old =
+            serde_json::json!({"base_url":"http://localhost","model":"local","threshold":"risky"});
+        let policy: AutomationPolicy = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(policy).unwrap(), old);
+        let mut raw = serde_json::json!({"low":"auto","medium":"preview","high":"approve","min_confidence":80});
+        let read = |p| serde_json::from_value::<AutomationSafetyPolicy>(p);
+        assert!(read(raw.clone()).unwrap().valid());
+        raw["high"] = "auto".into();
+        assert!(!read(raw.clone()).unwrap().valid());
+        raw["high"] = "block".into();
+        raw["min_confidence"] = 69.into();
+        assert!(!read(raw.clone()).unwrap().valid());
+        raw["confidence"] = 100.into();
+        assert!(read(raw).is_err());
+    }
+
+    #[test]
     fn enums_serialize_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&AutomationAction::ResumeInterrupted).unwrap(),
+            "\"resume_interrupted\""
+        );
+        assert_eq!(
+            serde_json::to_string(&AutomationAction::CancelInterrupted).unwrap(),
+            "\"cancel_interrupted\""
+        );
         assert_eq!(
             serde_json::to_string(&AutomationChange::TargetDone).unwrap(),
             "\"target_done\""
@@ -1250,4 +1598,482 @@ mod tests {
             "\"ended\""
         );
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationCondition {
+    Starting,
+    Ready,
+    RestoreFailed,
+    Stalled,
+    AuditBlocked,
+    Stopping,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct AutomationHealth {
+    pub live: bool,
+    pub ready: bool,
+    pub condition: AutomationCondition,
+    pub last_tick_age_ms: Option<u64>,
+    pub history_pending: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationFault {
+    Request,
+    Conflict,
+    Storage,
+    Authentication,
+    Provider,
+    RateLimit,
+    Timeout,
+    Partial,
+    Terminal,
+    Internal,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct AutomationIncident {
+    pub at_ms: u64,
+    pub correlation_id: String,
+    pub operation: String,
+    pub fault: AutomationFault,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, TS)]
+#[ts(export)]
+pub struct AutomationMetrics {
+    pub attempts: u64,
+    pub sent: u64,
+    pub rejected: u64,
+    pub failed: u64,
+    pub held: u64,
+    pub in_flight: u32,
+    pub job_p95_ms: Option<u64>,
+    pub rpc_calls: u64,
+    pub rpc_rejected: u64,
+    pub rpc_failed: u64,
+    pub rpc_p95_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct AutomationDiagnostics {
+    pub health: AutomationHealth,
+    pub metrics: AutomationMetrics,
+    pub recent: Vec<AutomationIncident>,
+    pub uptime_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationThreshold {
+    Risky,
+    Submit,
+    Always,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct AutomationPolicy {
+    pub base_url: String,
+    pub model: String,
+    pub threshold: AutomationThreshold,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety: Option<AutomationSafetyPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<AutomationFallback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct AutomationFallback {
+    pub base_url: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+#[ts(export)]
+pub enum AutomationProviderRequest {
+    Read {},
+    Pause { revision: u32 },
+    Resume { revision: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationProviderOutcome {
+    Started,
+    Success,
+    Timeout,
+    Unavailable,
+    RateLimit,
+    Authentication,
+    Rejected,
+    InvalidResponse,
+    CircuitOpen,
+    Cancelled,
+    Paused,
+    Resumed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationProviderEvent {
+    pub at_ms: u64,
+    pub correlation_id: String,
+    pub request_id: String,
+    pub provider_id: Option<String>,
+    pub fallback: bool,
+    pub attempt: u8,
+    pub elapsed_ms: u64,
+    pub outcome: AutomationProviderOutcome,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationProviderMetrics {
+    pub provider_id: String,
+    pub label: String,
+    pub requests: u64,
+    pub errors: u64,
+    pub elapsed_ms: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub token_samples: u64,
+    pub cost_microusd: u64,
+    pub cost_samples: u64,
+    pub consecutive_failures: u32,
+    pub open_until_ms: Option<u64>,
+    pub last_outcome: Option<AutomationProviderOutcome>,
+    pub in_flight: u32,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationProviderReport {
+    pub revision: u32,
+    pub paused: bool,
+    pub providers: Vec<AutomationProviderMetrics>,
+    pub recent: Vec<AutomationProviderEvent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct AutomationSafetyPolicy {
+    pub min_confidence: u8,
+    pub low: AutomationDisposition,
+    pub medium: AutomationDisposition,
+    pub high: AutomationDisposition,
+}
+
+impl AutomationSafetyPolicy {
+    pub fn valid(self) -> bool {
+        (70..=95).contains(&self.min_confidence)
+            && self.medium != AutomationDisposition::Auto
+            && self.high != AutomationDisposition::Auto
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationDisposition {
+    Auto,
+    Preview,
+    Approve,
+    Block,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationFieldRisk {
+    Low,
+    Medium,
+    High,
+    Sensitive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationSafetyReason {
+    Policy,
+    Sensitive,
+    HighRisk,
+    LowConfidence,
+    Threshold,
+    Duplicate,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationSafetyDecision {
+    pub risk: AutomationFieldRisk,
+    pub action: AutomationDisposition,
+    pub reason: AutomationSafetyReason,
+    pub confidence: u8,
+    pub min_confidence: u8,
+    pub successes: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationVersionStage {
+    Draft,
+    Validated,
+    Compared,
+    Approved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationVersionAction {
+    Read,
+    Save,
+    Validate,
+    Compare,
+    Approve,
+    Publish,
+    Rollback,
+    Discard,
+    Canary,
+    Stop,
+    Promote,
+    Revert,
+}
+
+#[derive(Debug, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct AutomationVersionRequest {
+    pub action: AutomationVersionAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<AutomationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<AutomationSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<AutomationRolloutPlan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationPublication {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<AutomationRolloutDecision>,
+    pub version: u32,
+    pub published_at_ms: u64,
+    pub approved_at_ms: Option<u64>,
+    pub rollback_from: Option<u32>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct AutomationVersions {
+    pub rule_id: Option<AutomationId>,
+    pub revision: String,
+    pub current: Option<AutomationSpec>,
+    pub draft: Option<AutomationSpec>,
+    pub stage: Option<AutomationVersionStage>,
+    pub rollback_from: Option<u32>,
+    pub stale: bool,
+    pub history: Vec<AutomationPublication>,
+    pub active_version: Option<u32>,
+    pub rollout: Option<AutomationRollout>,
+    pub candidate_policy: Option<AutomationPolicy>,
+    pub metrics: Vec<AutomationVersionMetrics>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct AutomationRolloutPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<AutomationRolloutPolicy>,
+    pub sessions: Vec<SessionId>,
+    pub observe_seconds: u32,
+    pub max_errors: u32,
+    pub max_rejections: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationRolloutPhase {
+    Observing,
+    Stopped,
+    Promoted,
+    RolledBack,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationRollout {
+    pub plan: AutomationRolloutPlan,
+    pub stable: u32,
+    pub candidate: u32,
+    pub phase: AutomationRolloutPhase,
+    pub started_at_ms: u64,
+    pub changed_at_ms: u64,
+    pub stop_reason: Option<String>,
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationVersionMetrics {
+    pub version: u32,
+    pub executed: u32,
+    pub errors: u32,
+    pub approved: u32,
+    pub rejected: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct AutomationRolloutPolicy {
+    pub min_samples: u32,
+    pub min_approval_pct: u32,
+    pub max_error_pct: u32,
+    pub max_rejection_pct: u32,
+    pub max_approval_drop_pp: u32,
+    pub max_error_increase_pp: u32,
+    pub max_rejection_increase_pp: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationRolloutReason {
+    Observing,
+    Samples,
+    Outcomes,
+    Pending,
+    Paused,
+    Retry,
+    Passed,
+    Approval,
+    Error,
+    Rejection,
+    ControlApproval,
+    ControlError,
+    ControlRejection,
+    Errors,
+    Rejections,
+    Manual,
+    Restart,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationRolloutDecision {
+    pub policy: AutomationRolloutPolicy,
+    pub observe_seconds: u32,
+    pub elapsed_seconds: u32,
+    pub max_errors: u32,
+    pub max_rejections: u32,
+    pub candidate: AutomationVersionMetrics,
+    pub control: AutomationVersionMetrics,
+    pub reason: AutomationRolloutReason,
+    pub phase: AutomationRolloutPhase,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationFieldAction {
+    Preview,
+    Apply,
+    Undo,
+}
+
+#[derive(Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[ts(export)]
+pub enum AutomationFieldChoice {
+    Accept {},
+    Edit { text: String },
+    Reject {},
+}
+
+#[derive(Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct AutomationFieldRequest {
+    pub rule_id: AutomationId,
+    pub session_id: SessionId,
+    pub review_id: String,
+    pub action: AutomationFieldAction,
+    pub choices: Vec<AutomationFieldChoice>,
+    pub submit: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationFieldDecision {
+    Accepted,
+    Edited,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AutomationFieldIssue {
+    Empty,
+    Format,
+    Length,
+    Sensitive,
+    Trigger,
+    Submit,
+    Policy,
+}
+
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct AutomationFieldResult {
+    pub bytes: u32,
+    pub issue: Option<AutomationFieldIssue>,
+    pub confidence: u8,
+    pub accepted: u32,
+    pub misses: u32,
+}
+
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct AutomationFieldReport {
+    pub rows: Vec<AutomationFieldResult>,
+    pub text: Option<String>,
+    pub bytes: u32,
+    pub limit: u32,
+    pub submit: bool,
+    pub issue: Option<AutomationFieldIssue>,
+    pub confirmation: bool,
 }

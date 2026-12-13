@@ -25,7 +25,7 @@ test.beforeEach(async ({ page }) => {
   await expect(settings.locator("[data-setting-id=missionTeams] li").first()).toContainText(QUICK_TEAM);
   await settings.getByTestId("mission-guide").locator(":scope > summary").click();
   await expect(settings.getByTestId("mission-guide")).toContainText("Lead가 할 일을 나누고");
-  await page.screenshot({path:"tests/mission-ui/__results/mission-settings.png",fullPage:true});
+  await page.screenshot({path: test.info().outputPath("mission-settings.png"),fullPage:true});
   await page.getByRole("button",{name:"터미널로 이동",exact:true}).click();
 });
 
@@ -105,7 +105,7 @@ for (const [label, width, zoom] of [["700", 700, 1], ["zoom200", 1440, 2]] as co
     await settings.getByTestId("mission-guide").locator(":scope > summary").click();
     const overflow = await settings.evaluate((node) => ({ width: node.clientWidth, scroll: node.scrollWidth }));
     expect(overflow.scroll).toBeLessThanOrEqual(overflow.width + 1);
-    await page.screenshot({ path: `tests/mission-ui/__results/mission-settings-${label}.png`, fullPage: false });
+    await page.screenshot({ path: test.info().outputPath(`mission-settings-${label}.png`), fullPage: false });
     await settings.getByRole("button", { name: "팀 저장", exact: true }).scrollIntoViewIfNeeded();
     await expect(settings.getByRole("button", { name: "팀 저장", exact: true })).toBeVisible();
   });

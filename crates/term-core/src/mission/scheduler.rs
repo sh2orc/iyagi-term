@@ -77,37 +77,72 @@ pub struct MissionSlice<'a> {
     pub fairness_cursor: usize,
 }
 
-/// Global live-run count across all missions.
+/// Preview with no external gates. Production uses `try_dispatch_with` so
+/// resource waits cannot claim slots that another task could use.
 pub fn select_dispatches(
     slices: &mut [MissionSlice<'_>],
     caps: CapLimits,
 ) -> Vec<(DispatchChoice, DispatchVerdict)> {
     let mut results = Vec::new();
+    try_dispatch_with(slices, caps, |choice, skip| {
+        let verdict = match skip {
+            Some(reason) => DispatchVerdict::Skip(reason),
+            None => DispatchVerdict::Dispatch(choice.clone()),
+        };
+        results.push((choice.clone(), verdict));
+        Ok::<_, std::convert::Infallible>(DispatchOutcome::Committed)
+    })
+    .unwrap();
+    results
+}
+
+/// The caller owns the transaction. Only a committed Run and start intent
+/// consume capacity. All other outcomes expire at the end of this pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchOutcome {
+    Committed,
+    /// The candidate alone was blocked, e.g. by its cost or provider quota.
+    Deferred,
+    /// The host cannot currently take this kind of work on this binding.
+    /// Avoid reloading the same mission for every identical request.
+    ResourceWait,
+    /// A concurrent mutation invalidated this mission's projection.
+    RefreshMission,
+}
+
+/// Visit each candidate at most once in rotating order. A refusal leaves
+/// room for a different candidate in the same round. A skip is informational:
+/// the visitor may persist a hard block but cannot convert it into a start.
+pub fn try_dispatch_with<E>(
+    slices: &mut [MissionSlice<'_>],
+    caps: CapLimits,
+    mut visit: impl FnMut(&DispatchChoice, Option<SkipReason>) -> Result<DispatchOutcome, E>,
+) -> Result<usize, E> {
     let mut global_live = 0;
     let mut binding_live: HashMap<Id, usize> = HashMap::new();
-    // Pausing/stopping/unknown runs still own slots, even though their
-    // missions cannot dispatch. Binding caps span every mission.
+    let mut cursors = Vec::with_capacity(slices.len());
     for slice in slices.iter() {
+        // Pausing, stopping and unknown runs still own their slots.
         global_live += slice.live_runs.len();
         for (_, binding) in &slice.live_runs {
             if let Some(binding) = binding {
                 *binding_live.entry(binding.clone()).or_default() += 1;
             }
         }
+        cursors.push((slice.fairness_cursor, slice.ready_tasks.len()));
     }
-    let mut reported_skips = std::collections::HashSet::new();
+    let mut held = std::collections::HashSet::new();
+    let mut committed = 0;
     loop {
-        let mut progressed = false;
-        // The caller rotates mission order between ticks. In one pass
-        // each mission gets at most one slot before the next mission.
-        for slice in slices.iter_mut() {
-            if slice.state != MissionState::Running || slice.ready_tasks.is_empty() {
+        let before = committed;
+        for (slice, (cursor, remaining)) in slices.iter_mut().zip(&mut cursors) {
+            if slice.state != MissionState::Running {
                 continue;
             }
-            let len = slice.ready_tasks.len();
-            let mut picked = None;
-            for offset in 0..len {
-                let index = (slice.fairness_cursor + offset) % len;
+            while *remaining > 0 {
+                *remaining -= 1;
+                let index = *cursor % slice.ready_tasks.len();
+                *cursor = index + 1;
                 let task = slice.ready_tasks[index];
                 let choice = DispatchChoice {
                     mission_id: slice.mission_id.clone(),
@@ -115,38 +150,45 @@ pub fn select_dispatches(
                     binding_id: task.execution_binding_id().cloned(),
                     attempt: task.attempt_count.saturating_add(1),
                 };
-                match evaluate(task, slice, global_live, &binding_live, caps) {
-                    None => {
-                        picked = Some((index, choice));
+                let skip = evaluate(task, slice, global_live, &binding_live, caps);
+                let key = (
+                    slice.mission_id.clone(),
+                    task.kind,
+                    choice.binding_id.clone(),
+                );
+                if skip.is_none() && held.contains(&key) {
+                    continue;
+                }
+                let eligible = skip.is_none();
+                match visit(&choice, skip)? {
+                    DispatchOutcome::RefreshMission => {
+                        *remaining = 0;
                         break;
                     }
-                    Some(reason) => {
-                        if reported_skips.insert(task.id.clone()) {
-                            results.push((choice, DispatchVerdict::Skip(reason)));
-                        }
+                    DispatchOutcome::ResourceWait if eligible => {
+                        held.insert(key);
+                        continue;
                     }
+                    DispatchOutcome::Committed if eligible => {}
+                    _ => continue,
                 }
-            }
-            if let Some((index, choice)) = picked {
+                // Removing the winner shifts its successor into the same index.
                 slice.ready_tasks.remove(index);
-                // A scheduling reservation, not a minted provider Run.
-                slice
-                    .live_runs
-                    .push((choice.task_id.clone(), choice.binding_id.clone()));
+                *cursor = index;
+                slice.fairness_cursor = index % slice.ready_tasks.len().max(1);
                 if let Some(binding) = &choice.binding_id {
                     *binding_live.entry(binding.clone()).or_default() += 1;
                 }
-                slice.fairness_cursor = index % slice.ready_tasks.len().max(1);
+                slice.live_runs.push((choice.task_id, choice.binding_id));
                 global_live += 1;
-                results.push((choice.clone(), DispatchVerdict::Dispatch(choice)));
-                progressed = true;
+                committed += 1;
+                break;
             }
         }
-        if !progressed || global_live >= caps.global_runs {
-            break;
+        if committed == before || global_live >= caps.global_runs {
+            return Ok(committed);
         }
     }
-    results
 }
 
 fn evaluate(

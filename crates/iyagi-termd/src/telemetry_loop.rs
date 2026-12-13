@@ -83,6 +83,7 @@ fn tick(state: &Arc<DaemonState>, shell_providers: &mut ShellObserver) {
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = cpu_level;
 
+    state.ledger.sample_call_rss(crate::heap_accounting::rss);
     refresh_workloads(state, now);
     refresh_shells(state, now, shell_providers);
     // 압력 완화(08 §2)는 관측이 끝난 뒤에 돈다: 방금 갱신한 셸 트리와
@@ -374,11 +375,16 @@ fn refresh_workloads(state: &Arc<DaemonState>, now: u64) {
             (Some(per_pid), Some(group)) => Some(merge_group_accounting(per_pid, group)),
             (per_pid, group) => per_pid.or(group),
         };
-        let Some(usage) = usage else { continue };
+        let Some(usage) = usage else {
+            state.ledger.update_resident(&workload_id, None);
+            continue;
+        };
 
-        state
-            .ledger
-            .update_resident(&workload_id, admission_resident(&usage));
+        state.ledger.record_terminal(
+            &workload_id,
+            admission_resident(&usage),
+            usage.cpu_cores.value,
+        );
         state
             .usage_cache
             .lock()
@@ -615,10 +621,15 @@ fn refresh_shells(state: &Arc<DaemonState>, now: u64, observer: &mut ShellObserv
             telemetry.track_workload(workload_id.clone(), provider);
             telemetry.poll_workload(workload_id, now, UsageCoverage::ObservedTree)
         };
-        let Some(usage) = usage else { continue };
-        state
-            .ledger
-            .update_resident(workload_id, admission_resident(&usage));
+        let Some(usage) = usage else {
+            state.ledger.update_resident(workload_id, None);
+            continue;
+        };
+        state.ledger.record_terminal(
+            workload_id,
+            admission_resident(&usage),
+            usage.cpu_cores.value,
+        );
         state
             .usage_cache
             .lock()

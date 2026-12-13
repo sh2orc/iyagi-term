@@ -125,6 +125,18 @@ it("글리프가 사라진 제목은 다시 그린다 — 목록에 남을 이�
   expect(shownTitle()).toBe(TASK);
 });
 
+it("상태줄에서 읽은 mcode의 프로그램·모델·effort를 제목 뒤에 붙인다", () => {
+  expect(host!.querySelector(".pane-status-label")).toBeNull();
+  act(() => { useWorkbenchStore.getState().paneMcodeStatus("a", { model: "M4", effort: "max" }); });
+  expect(host!.querySelector(".pane-status-label")?.textContent).toBe("MiniMax Code · M4 · max");
+  // 제목 글자는 그대로다 — 표시는 제목 뒤에 덧붙는다.
+  expect(shownTitle()).toBe(`${FRAME_A} ${TASK}`);
+  act(() => { useWorkbenchStore.getState().paneMcodeStatus("a", { model: "M4", effort: "low" }); });
+  expect(host!.querySelector(".pane-status-label")?.textContent).toBe("MiniMax Code · M4 · low");
+  act(() => { useWorkbenchStore.getState().paneMcodeStatus("a", null); });
+  expect(host!.querySelector(".pane-status-label")).toBeNull();
+});
+
 it("제목이 아닌 pane 값이 바뀌면 여전히 다시 그린다", () => {
   const renders = probe.renders;
   act(() => { useWorkbenchStore.getState().paneCwd("a", "/other"); });

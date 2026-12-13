@@ -56,10 +56,15 @@ for (const language of ["ko", "en"] as const) {
         await expect(bar).toBeInViewport({ ratio: 1 });
         expect(await bar.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
         for (const control of [review, stop, bar.getByRole("combobox")]) {
-          expect(await control.evaluate(el => {
+          const touch = await control.evaluate(el => {
             const r = el.getBoundingClientRect();
-            return r.width >= 44 && r.height >= 44 && el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
-          })).toBe(true);
+            const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+            return { tag: el.tagName, width: r.width, height: r.height, center: el.contains(hit), hit: hit?.tagName };
+          });
+          const info = `${width}x${height} scroll=${fraction} ${JSON.stringify(touch)}`;
+          expect(touch.width, info).toBeGreaterThanOrEqual(44);
+          expect(touch.height, info).toBeGreaterThanOrEqual(44);
+          expect(touch.center, info).toBe(true);
         }
       }
     }

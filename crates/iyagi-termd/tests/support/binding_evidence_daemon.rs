@@ -36,46 +36,14 @@ impl EvidenceDaemon {
             .enable_all()
             .build()
             .unwrap();
-        let mut daemon = Daemon::start(directory.path().into(), runtime.handle().clone()).unwrap();
-        let state = Arc::get_mut(&mut daemon.state).expect("daemon has not started workers");
-        let fixture = super::common::fixture_bin();
-        let probe_program = fixture.clone();
-        let service = Arc::new(
-            MissionService::new(
-                state.storage.clone(),
-                ArtifactStore::new(state.storage.clone(), state.paths.missions_dir()),
-            )
-            .with_daemon_id(Id::parse(&state.daemon_id).unwrap())
-            .with_binding_evidence(
-                move |program, kind| {
-                    if program == probe_program && kind == RuntimeKind::Codex {
-                        Ok("protocol-fixture-v1".into())
-                    } else {
-                        Err(ProbeFailure::NotFound)
-                    }
-                },
-                move |binding, _, version| {
-                    if binding.program == fixture
-                        && binding.runtime == RuntimeKind::Codex
-                        && binding.provider_id == "openai"
-                        && binding.auth_route == AuthRoute::Subscription
-                        && binding.credential_ref.is_none()
-                        && binding.endpoint_ref.is_none()
-                        && version == Some("protocol-fixture-v1")
-                    {
-                        let mut caps = fake_binding().capabilities;
-                        caps.steer.supported = true;
-                        caps.steer.reason_code = None;
-                        caps
-                    } else {
-                        capability_evidence::unclaimed()
-                    }
-                },
-            ),
-        );
-        service.recover_on_startup().unwrap();
-        state.missions = Some(service.clone());
+        let daemon = Daemon::start_with_setup(
+            directory.path().into(),
+            runtime.handle().clone(),
+            Self::install_mission_fixture,
+        )
+        .unwrap();
         let state = daemon.state;
+        let service = state.missions.as_ref().unwrap().clone();
         let supervisor = Arc::new(ExecSupervisor::persistent(
             state.config.admission_config(state.logical_cpus),
             service.exec_persistence(),
@@ -147,5 +115,47 @@ impl EvidenceDaemon {
 impl Drop for EvidenceDaemon {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+impl EvidenceDaemon {
+    fn install_mission_fixture(state: &mut iyagi_termd_lib::state::DaemonState) {
+        let fixture = super::common::fixture_bin();
+        let probe_program = fixture.clone();
+        let service = Arc::new(
+            MissionService::new(
+                state.storage.clone(),
+                ArtifactStore::new(state.storage.clone(), state.paths.missions_dir()),
+            )
+            .with_daemon_id(Id::parse(&state.daemon_id).unwrap())
+            .with_binding_evidence(
+                move |program, kind| {
+                    if program == probe_program && kind == RuntimeKind::Codex {
+                        Ok("protocol-fixture-v1".into())
+                    } else {
+                        Err(ProbeFailure::NotFound)
+                    }
+                },
+                move |binding, _, version| {
+                    if binding.program == fixture
+                        && binding.runtime == RuntimeKind::Codex
+                        && binding.provider_id == "openai"
+                        && binding.auth_route == AuthRoute::Subscription
+                        && binding.credential_ref.is_none()
+                        && binding.endpoint_ref.is_none()
+                        && version == Some("protocol-fixture-v1")
+                    {
+                        let mut caps = fake_binding().capabilities;
+                        caps.steer.supported = true;
+                        caps.steer.reason_code = None;
+                        caps
+                    } else {
+                        capability_evidence::unclaimed()
+                    }
+                },
+            ),
+        );
+        service.recover_on_startup().unwrap();
+        state.missions = Some(service);
     }
 }

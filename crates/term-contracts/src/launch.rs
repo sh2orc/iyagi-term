@@ -132,6 +132,9 @@ pub struct LaunchRequest {
     pub cols: u16,
     pub rows: u16,
     pub priority: Priority,
+    // Execution budget in milliseconds, starting at RUNNING.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_ms: Option<u32>,
     pub policy: LaunchPolicy,
     /// Host-selected model provider for Claude Code launches (non-secret selector; the daemon resolves the credential).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,6 +232,9 @@ impl LaunchRequest {
         if self.rows < limits::TERMINAL_MIN_DIM || self.rows > limits::TERMINAL_MAX_DIM {
             return Invalid("rows out of 2..=1000");
         }
+        if self.max_duration_ms == Some(0) {
+            return Invalid("max_duration_ms must be positive");
+        }
         if self.priority.0 > limits::PRIORITY_MAX {
             return Invalid("priority out of 0..=2");
         }
@@ -274,6 +280,7 @@ impl LaunchRequest {
             cols: self.cols,
             rows: self.rows,
             priority: self.priority,
+            max_duration_ms: self.max_duration_ms,
             policy: &self.policy,
             claude_provider: self.claude_provider.as_ref(),
         };
@@ -307,6 +314,8 @@ struct CanonicalLaunch<'a> {
     cols: u16,
     rows: u16,
     priority: Priority,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_duration_ms: Option<u32>,
     policy: &'a LaunchPolicy,
     /// Omitted when absent so fingerprints of unrouted requests stay
     /// byte-identical to the ones minted before this field existed
@@ -341,6 +350,7 @@ mod tests {
                 cpu_max_cores: None,
                 pids_max: None,
             },
+            max_duration_ms: None,
             claude_provider: None,
         }
     }
@@ -349,6 +359,19 @@ mod tests {
         Some(ClaudeProvider::ZaiCodingPlan {
             main_model: main_model.into(),
         })
+    }
+
+    #[test]
+    fn terminal_deadline_is_optional_positive_and_part_of_replay_identity() {
+        let mut request = base_request();
+        let original = request.fingerprint_source();
+        assert!(!String::from_utf8(original.clone())
+            .unwrap()
+            .contains("max_duration_ms"));
+        request.max_duration_ms = Some(0);
+        assert!(matches!(request.validate(), LaunchValidation::Invalid(_)));
+        request.max_duration_ms = Some(300);
+        assert_ne!(request.fingerprint_source(), original);
     }
 
     #[test]

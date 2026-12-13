@@ -100,17 +100,47 @@ fn main() {
         .expect("explicit protocol fixture required");
     assert!(fixture.is_absolute() && fixture.is_file());
     let fixture = fixture.to_string_lossy().into_owned();
-    let probe_program = fixture.clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
-    let mut daemon = Daemon::start(
+    let daemon = Daemon::start_with_setup(
         cli.data_dir.expect("test data directory required"),
         runtime.handle().clone(),
+        |state| install_mission_fixture(state, fixture),
     )
     .unwrap();
-    let state = Arc::get_mut(&mut daemon.state).unwrap();
+    let state = &daemon.state;
+    // `<data_dir>/fixed-memory` holds "<total> <available>" in bytes: a test whose
+    // subject is admission math must not depend on the machine it runs on.
+    if let Ok(text) = std::fs::read_to_string(state.paths.root().join("fixed-memory")) {
+        let bytes: Vec<u64> = text
+            .split_whitespace()
+            .map(|value| value.parse().expect("fixed memory bytes"))
+            .collect();
+        let source = PinnedMemory {
+            inner: SysinfoSource::new(),
+            memory: MemoryReading {
+                total_bytes: bytes[0],
+                available_bytes: bytes[1],
+                used_bytes: bytes[0] - bytes[1],
+                swap_used_bytes: 0,
+            },
+        };
+        let mut sampler =
+            TelemetrySampler::with_source(Arc::new(SystemClock::new()), Box::new(source));
+        let now = state.now_ms();
+        let sample = sampler.poll_host(now);
+        *state.host.lock().unwrap() = (Some(sample), now);
+        *state.telemetry.lock().unwrap() = sampler;
+    }
+    let code = runtime.block_on(daemon.run());
+    runtime.shutdown_background();
+    std::process::exit(code);
+}
+
+fn install_mission_fixture(state: &mut iyagi_termd_lib::state::DaemonState, fixture: String) {
+    let probe_program = fixture.clone();
     state.missions = Some(Arc::new(
         MissionService::new(
             state.storage.clone(),
@@ -144,30 +174,4 @@ fn main() {
             },
         ),
     ));
-    // `<data_dir>/fixed-memory` holds "<total> <available>" in bytes: a test whose
-    // subject is admission math must not depend on the machine it runs on.
-    if let Ok(text) = std::fs::read_to_string(state.paths.root().join("fixed-memory")) {
-        let bytes: Vec<u64> = text
-            .split_whitespace()
-            .map(|value| value.parse().expect("fixed memory bytes"))
-            .collect();
-        let source = PinnedMemory {
-            inner: SysinfoSource::new(),
-            memory: MemoryReading {
-                total_bytes: bytes[0],
-                available_bytes: bytes[1],
-                used_bytes: bytes[0] - bytes[1],
-                swap_used_bytes: 0,
-            },
-        };
-        let mut sampler =
-            TelemetrySampler::with_source(Arc::new(SystemClock::new()), Box::new(source));
-        let now = state.now_ms();
-        let sample = sampler.poll_host(now);
-        *state.host.lock().unwrap() = (Some(sample), now);
-        *state.telemetry.lock().unwrap() = sampler;
-    }
-    let code = runtime.block_on(daemon.run());
-    runtime.shutdown_background();
-    std::process::exit(code);
 }

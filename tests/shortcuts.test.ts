@@ -41,7 +41,9 @@ describe("platform table — 04-ui.md §3", () => {
     expect(mapShortcut(keyEvent({ code: "KeyW", key: "W", ctrlKey: true, shiftKey: true }), ctx())).toBe("close-pane");
   });
 
-  it("palette: Cmd+Shift+P / Ctrl+Shift+P", () => {
+  it("opens the palette with Cmd/Ctrl+K and keeps Cmd/Ctrl+Shift+P", () => {
+    expect(mapShortcut(keyEvent({ code: "KeyK", key: "k", metaKey: true }), ctx({ platform: "darwin" }))).toBe("palette");
+    expect(mapShortcut(keyEvent({ code: "KeyK", key: "k", ctrlKey: true }), ctx())).toBe("palette");
     expect(
       mapShortcut(keyEvent({ code: "KeyP", key: "P", metaKey: true, shiftKey: true }), ctx({ platform: "darwin" })),
     ).toBe("palette");

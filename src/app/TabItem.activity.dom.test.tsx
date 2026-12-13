@@ -6,6 +6,7 @@ import { makeLeaf } from "../features/terminal/splitTree";
 import { useWorkbenchStore, type PaneMeta, type TabState } from "../store/workbenchStore";
 import { LiveTabItem } from "./TabItem";
 import type { WorkloadSummary } from "../generated/WorkloadSummary";
+import type { AgentStatus } from "../generated/AgentStatus";
 import { SessionController } from "../features/terminal/sessionController";
 import type { TerminalRegistry } from "../features/terminal/registry";
 import type { DaemonClient } from "../features/daemon/client";
@@ -187,7 +188,9 @@ it("분할 탭은 세션 교체 직후에도 각 에이전트의 출력 활동�
   expect(host.querySelector(".tab-agent-marker.working")).toBeNull();
 });
 
-it("자원·활동 요약의 중복 읽기를 기존 17회에서 7회 이하로 줄인다", () => {
+// 탭의 mcode 표시 선택자가 pane.agent를 한 번 더 읽는다 — 상태줄에 값이 없는 좁은
+// pane에서 데몬이 mcode 기록에서 읽은 값으로 대신하기 때문이다. 늘어난 것은 그 한 번뿐이다.
+it("자원·활동 요약의 중복 읽기를 기존 17회에서 8회 이하로 줄인다", () => {
   let reads = 0;
   const tracked = new Proxy(pane("a"), {
     get(target, key, receiver) {
@@ -199,7 +202,7 @@ it("자원·활동 요약의 중복 읽기를 기존 17회에서 7회 이하로 
   tracked.agent = { agent: "codex", pid: 1, detected_at_ms: 1 };
 
   mount([tab(tracked)], [tracked]);
-  expect(reads).toBeLessThanOrEqual(7);
+  expect(reads).toBeLessThanOrEqual(8);
 });
 
 it("여러 에이전트 탭에서 다른 창의 자원 갱신은 관련 탭만 다시 그린다", () => {
@@ -221,6 +224,28 @@ it("여러 에이전트 탭에서 다른 창의 자원 갱신은 관련 탭만 �
   expect(host.querySelector('[data-tab-id="agent-1"] .tab-agent-marker.waiting')).not.toBeNull();
 });
 
+
+it("탭 제목 뒤에 mcode의 프로그램·모델·effort를 붙인다", () => {
+  const a = { ...pane("a"), mcodeStatus: { model: "M4", effort: "max" } };
+  const { host } = mount([tab(a)], [a]);
+  expect(host.querySelector('[data-tab-id="a"] .tab-status-label')?.textContent).toBe("MiniMax Code · M4 · max");
+});
+
+it("상태줄에 값이 없는 좁은 pane은 데몬이 mcode 기록에서 읽은 값으로 대신한다", () => {
+  const agent = {
+    agent: "mcode", pid: 1, detected_at_ms: 1, model: "M4", effort: "max", model_source: "transcript",
+  } as AgentStatus;
+  const a = { ...pane("a"), agent };
+  const { host } = mount([tab(a)], [a]);
+  expect(host.querySelector('[data-tab-id="a"] .tab-status-label')?.textContent).toBe("MiniMax Code · M4 · max");
+});
+
+it("다른 에이전트 탭에는 mcode 표시를 붙이지 않는다", () => {
+  const agent = { agent: "codex", pid: 1, detected_at_ms: 1, model: "gpt-5.6-sol", effort: "high" } as AgentStatus;
+  const a = { ...pane("a"), agent };
+  const { host } = mount([tab(a)], [a]);
+  expect(host.querySelector('[data-tab-id="a"] .tab-status-label')).toBeNull();
+});
 
 it("다른 탭의 새 출력은 활동 점이 꺼져도 남고, 그 탭을 열면 확인한 것으로 지운다", () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });

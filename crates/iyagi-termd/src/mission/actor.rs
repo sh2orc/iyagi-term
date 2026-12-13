@@ -593,6 +593,9 @@ impl MissionActor {
                         Ok(outcome) => {
                             if matches!(event, AdapterEvent::ApprovalRequested { .. }) {
                                 live.waiting.get_or_insert_with(Instant::now);
+                                if let Some(host) = &self.host_admission {
+                                    host.supervisor.pause_run_clock(&id, true);
+                                }
                             }
                             // What this Run proved about the installed CLI,
                             // recorded outside the transaction that just
@@ -801,6 +804,17 @@ impl MissionActor {
             if intent.state != OutboxState::Prepared {
                 continue;
             }
+            if self.host_admission.as_ref().is_some_and(|host| {
+                intent
+                    .run_id
+                    .as_ref()
+                    .is_some_and(|run| host.deferred_runs.contains(run))
+            }) && matches!(
+                intent.operation,
+                OutboxOperation::Verify | OutboxOperation::Start
+            ) {
+                continue;
+            }
             if intent.operation == OutboxOperation::Verify {
                 let job = match self.service.prepare_verification(
                     &intent,
@@ -919,7 +933,15 @@ impl MissionActor {
             };
             let id = prepared.start.run_id.clone();
             let snapshot = workflow::load_entities(&self.service.storage, &prepared.mission_id)?;
-            let timeout = Duration::from_millis(snapshot.mission.policy.run_time_limit_ms.get());
+            let run = snapshot
+                .runs
+                .iter()
+                .find(|run| run.id == id)
+                .ok_or_else(|| {
+                    MissionRpcError::new(MissionErrorCode::NotFound, "prepared Run disappeared")
+                })?;
+            let timeout =
+                Duration::from_millis(super::engine::remaining_ms(&snapshot, &run.task_id));
             let adapter = match (self.factory)(&prepared.start) {
                 Ok(adapter) => adapter,
                 Err(error) => {
@@ -1263,8 +1285,8 @@ impl MissionActor {
 /// its own thread, separate from terminal admission and telemetry.
 pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinHandle<()>> {
     let service = state.missions.clone()?;
-    let supervisor = Arc::new(crate::exec::ExecSupervisor::persistent(
-        state.config.admission_config(state.logical_cpus),
+    let supervisor = Arc::new(crate::exec::ExecSupervisor::persistent_shared(
+        state.ledger.clone(),
         service.exec_persistence(),
         state.admission_host(),
         crate::exec::gated::GateConfig {
@@ -1273,6 +1295,7 @@ pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinH
             platform: state.platform.clone(),
             timeout: state.config.gate_timeout(),
         },
+        Some(Arc::downgrade(&state)),
     ));
     let shared_exec = supervisor.clone();
     let runtime = state.runtime.clone();
@@ -1369,11 +1392,6 @@ pub fn spawn(state: Arc<crate::state::DaemonState>) -> Option<std::thread::JoinH
         let mut recovered_count = None;
         let mut backoff = IdleBackoff::default();
         while !*shutdown.borrow() {
-            // Terminal workloads reserve in their own ledger: what it promised them is
-            // not free for a mission Exec.
-            let terminals = state.ledger.active_workloads();
-            let host = crate::exec::host_less_promised(state.admission_host(), &terminals);
-            supervisor.update_host(host);
             match supervisor.refresh_recovery() {
                 Ok(count) => {
                     if recovery_failed || recovered_count != Some(count) {

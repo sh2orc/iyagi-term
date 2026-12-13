@@ -183,7 +183,7 @@ describe("native menu bar model", () => {
     expect(item(bar, "split-column").accelerator).toBe("Cmd+Shift+KeyD");
     expect(item(bar, "close-pane").accelerator).toBe("Cmd+KeyW");
     expect(item(bar, "find")).toMatchObject({ accelerator: "Cmd+KeyF", shortcut: "search" });
-    expect(item(bar, "palette").accelerator).toBe("Cmd+Shift+KeyP");
+    expect(item(bar, "palette").accelerator).toBe("Cmd+KeyK");
     expect(item(bar, "queue").accelerator).toBe("Cmd+KeyB");
     expect(item(bar, "broadcast").accelerator).toBe("Cmd+Shift+KeyB");
     expect(item(bar, "layout-editor").accelerator).toBe("Cmd+Shift+KeyG");
@@ -195,7 +195,7 @@ describe("native menu bar model", () => {
     expect(item(bar, "resume-all")).toMatchObject({ accelerator: "Cmd+Shift+KeyR", shortcut: "resume-all" });
     expect(item(bar, "new-tab")).toMatchObject({ accelerator: "Cmd+KeyT", shortcut: "new-tab" });
     expect(item(menu({}, { platform: "windows" }), "new-tab").accelerator).toBe("Ctrl+Shift+KeyT");
-    expect(item(bar, "clear-terminal")).toMatchObject({ accelerator: "Cmd+KeyK", shortcut: "clear-terminal" });
+    expect(item(bar, "clear-terminal")).toMatchObject({ accelerator: "Cmd+Shift+KeyK", shortcut: "clear-terminal" });
     expect(item(menu({}, { platform: "windows" }), "clear-terminal").accelerator).toBe("Ctrl+Shift+KeyK");
     // 메뉴만 가진 조합은 페이지 단축키가 아니다(되울림 거르기 대상이 아니다).
     expect(item(bar, "settings")).toMatchObject({ accelerator: "CmdOrCtrl+,", shortcut: null });

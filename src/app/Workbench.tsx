@@ -17,7 +17,7 @@ import {
   attachWebKitImeBridge,
   createDefaultFitAddon,
   createDefaultTerminalFactory,
-  createWebglRenderer,
+  loadWebglRenderer,
   getSearchAddon,
   serializeTerminalState,
   setOsc52Enabled,
@@ -38,17 +38,15 @@ import { leafIdAtPoint, markDropTarget, toCssPoint } from "../features/terminal/
 import { tauriPasteImagePort } from "../features/terminal/pasteImage";
 import { listenFileDrop } from "../features/app/fileDrop";
 import { useWorkbenchStore } from "../store/workbenchStore";
+import { TerminalProjects } from "../store/terminalProjects";
 import { getWorkspaceSaveIssue, retryWorkspaceSave, subscribeWorkspaceSaveIssue } from "../store/workspaceStorage";
 import { ControllerContext, useController } from "./controllerContext";
 import { SplitContainer } from "../features/terminal/SplitContainer";
 import { ResourceStrip } from "../features/monitor/ResourceStrip";
-import { GraphDrawer } from "../features/monitor/GraphDrawer";
-import { QueueDrawer } from "../features/workloads/QueueDrawer";
-import { ModalHost } from "./Modals";
 import { isTauri } from "../features/bridge/ipc";
 import { installNativeMenu } from "./nativeMenu";
 import { requestCloseTab } from "./tabCommands";
-import { refocusActiveTerminal } from "./focusTerminal";
+import { refocusActiveTerminal, useModalFocusReturn } from "./focusTerminal";
 import { syncNativeWindowTitle } from "./nativeWindowTitle";
 import { fontFamilyToApply } from "../features/terminal/defaultFont";
 import { LiveTabItem } from "./TabItem";
@@ -70,7 +68,7 @@ import { getLastQuickstart, rememberQuickstart } from "../features/workloads/qui
 import { discoverAgentPrograms, discoverResumeProgram, type DetectedAgentProgram } from "../features/profiles/autoDiscovery";
 import type { CliKind } from "../features/profiles/types";
 import { terminalDisplayTitle } from "../features/terminal/shellEnvironment";
-import { agentTitleLabel, resolveAgentActivity } from "../features/terminal/agentNames";
+import { paneAgentLabel, resolveAgentActivity } from "../features/terminal/agentNames";
 import { activitySessionKey, useTerminalActivity } from "../features/terminal/activity";
 import { NotificationBell } from "../features/notifications/NotificationBell";
 import { autonomyArgv, autonomyEnabled } from "../features/workloads/autonomy";
@@ -88,6 +86,9 @@ import { focusedRepositoryHint, openMissionCreate } from "../features/missions/e
 import { SettingsButton } from "./SettingsButton";
 import "./workbench.css";
 
+const GraphDrawer = lazy(() => import("../features/monitor/GraphDrawer").then(m => ({ default: m.GraphDrawer })));
+const QueueDrawer = lazy(() => import("../features/workloads/QueueDrawer").then(m => ({ default: m.QueueDrawer })));
+const ModalHost = lazy(() => import("./Modals").then(m => ({ default: m.ModalHost })));
 const SettingsPage = lazy(() => import("./SettingsPage").then((m) => ({ default: m.SettingsPage })));
 const LayoutEditorPage = lazy(() => import("./LayoutEditorPage").then((m) => ({ default: m.LayoutEditorPage })));
 const AutomationPage = lazy(() => import("../features/automation/AutomationPage").then((m) => ({ default: m.AutomationPage })));
@@ -160,6 +161,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     () =>
       new SessionController({
         client: props.client,
+        projects: new TerminalProjects(props.client),
         hosts: props.hosts,
         resolveShell: () => {
           const state = useShellProfileStore.getState();
@@ -185,7 +187,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
           createFitAddon: createDefaultFitAddon,
           createResizeObserver: browserResizeObserverFactory,
           // WebGL 렌더러(설정 `gpuRenderer`, 기본 켬): 보이는 pane에 붙고, 숨은 pane은 최근 것만 유지한다.
-          createRenderer: createWebglRenderer,
+          loadRenderer: loadWebglRenderer,
           rendererEnabled: usePreferences.getState().gpuRenderer,
           // WebKit(WKWebView)의 조합 이벤트 없는 IME 전달을 xterm에 맞게
           // 조정한다(imeBridge.ts — Chromium 계열에선 자동 무장 해제).
@@ -294,7 +296,9 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     };
   }, [controller]);
 
+  const [restoring, setRestoring] = useState(true);
   useEffect(() => {
+    setRestoring(true);
     controller.start();
     let active = true;
     let stopHandoffs: (() => void) | undefined;
@@ -303,7 +307,8 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
       if (!active || useWorkbenchStore.getState().tabs.length !== 0) return;
       await detectShellProfiles(platform);
       if (active) startFirstTerminal();
-    }).catch(() => { /* Controller reports discovery errors; never launch on failure. */ });
+    }).catch(() => { /* Controller reports discovery errors; never launch on failure. */ })
+      .finally(() => { if (active) setRestoring(false); });
     return () => { active = false; stopHandoffs?.(); controller.scheduleDispose(); };
     // startFirstTerminal은 StrictMode 2회 스케줄에 멱등이다(tabs 가드).
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -389,8 +394,9 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
       const title = pane ? terminalDisplayTitle(pane.title) : "";
       // 에이전트가 떠 있으면 provider 이름과 현재 모델·effort를 붙인다
       // (/model·/effort 즉시 반영. Kimi는 provider로 어떤 계정·모델인지도
-      // 읽힌다 — "Kimi Code · K3.1 Pro · high").
-      const agent = pane?.agent ? agentTitleLabel(pane.agent) : null;
+      // 읽힌다 — "Kimi Code · K3.1 Pro · high"). mcode는 데몬이 모델을
+      // 모으지 않으므로 화면 상태줄에서 읽은 값이 붙는다.
+      const agent = pane ? paneAgentLabel(pane) : null;
       const parts = [title, agent].filter((part): part is string => Boolean(part));
       const activity =
         pane?.agent && pane.phase === "live"
@@ -439,9 +445,9 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     };
     const onKeyDown = (event: KeyboardEvent) => {
       const store = useWorkbenchStore.getState();
-      // 설정·자동 입력 화면은 입력 칸이 키보드 주인이다 — 숨은 터미널을 겨냥하는 앱 단축키(붙여넣기 등)를
-      // 보내지 않는다. 그 화면의 Esc는 화면이 스스로 다룬다.
-      if (store.page === "settings" || store.page === "automation") return;
+      // Keep editor hotkeys local, except for the global palette.
+      const editingPage = store.page === "settings" || store.page === "automation";
+      if (editingPage && event.defaultPrevented) return;
       // 배치 편집 화면: Esc는 터미널로 돌아가기. 대화상자를 닫는 Esc·조합 중인 Esc는 아니다(끄는 중의
       // Esc는 끌기 세션이, 이름 칸의 Esc는 그 칸이 먼저 가져간다).
       if (
@@ -456,6 +462,16 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
       }
       // 탭 이름 인라인 편집 중에는 키보드 주인이 input이다.
       if (store.renamingTabId !== null) return;
+      if (event.key === "?" && !event.defaultPrevented && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey
+        && !event.isComposing && !imeRef.current && event.keyCode !== 229 && !modalOpenAtKeydown && !store.modal && !store.missionCreate) {
+        const target = event.target;
+        // 물음표는 셸·입력기에서 그대로 입력할 수 있어야 한다.
+        if (target instanceof HTMLElement && (target.isContentEditable ||
+          target.closest('input, textarea, select, [role="textbox"], [role="combobox"], .xterm, dialog, [aria-modal="true"], [role="menu"]'))) return;
+        event.preventDefault();
+        store.openModal({ kind: "shortcut-help" });
+        return;
+      }
       const ctx: ShortcutContext = {
         platform,
         imeComposing: imeRef.current || event.isComposing === true,
@@ -475,7 +491,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         },
         ctx,
       );
-      if (action === null) return; // 터미널 입력 등 — 가로채지 않는다
+      if (action === null || (editingPage && action !== "palette")) return; // 터미널 입력 등 — 가로채지 않는다
       // 배치 편집 화면에서는 터미널이 숨어 있다 — 화면 전환·팔레트 말고는 터미널 단축키를 쓰지 않는다.
       if (store.page === "layout" && !layoutPageAllowsAction(action)) return;
       // 기본 붙여넣기 조합은 막지 않는다: 웹뷰가 스스로 붙여넣기를 실행해 아래
@@ -588,9 +604,13 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
       window.removeEventListener("keydown", dismiss);
     };
   }, [toast]);
+  const projectIssue = useSyncExternalStore(controller.projects!.subscribe, controller.projects!.failed, () => false);
   const workspaceSaveIssue = useSyncExternalStore(subscribeWorkspaceSaveIssue, getWorkspaceSaveIssue, () => null);
   const page = useWorkbenchStore((s) => s.page);
   const modal = useWorkbenchStore((s) => s.modal);
+  const restoredFocus = useModalFocusReturn(modal);
+  const queueOpen = useWorkbenchStore((s) => s.queueDrawerOpen);
+  const graphOpen = useWorkbenchStore((s) => s.graphDrawerOpen);
   const focusedLeafId = useWorkbenchStore((s) => s.focusedLeafId);
   const missionCreate = useWorkbenchStore((s) => s.missionCreate);
   const loading = <div role="status">{i18n.t("agentSessions.loading")}</div>;
@@ -605,9 +625,8 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
       if (state.modal || state.renamingTabId !== null) return;
       const pane = state.focusedLeafId ? state.panes[state.focusedLeafId] : null;
       if (!pane) return;
-      const entry = controller.registry.get(pane.viewId);
-      entry?.refit();
-      (entry?.terminal.element as HTMLElement | null)?.querySelector<HTMLTextAreaElement>("textarea")?.focus();
+      // 화면 복귀 직후 사용자가 상단 도구로 이동했을 수 있다. 초점은 아래 refocusActiveTerminal에서만 복원한다.
+      controller.registry.get(pane.viewId)?.refit();
     });
     return () => cancelAnimationFrame(frame);
   }, [pageOpen, controller]);
@@ -616,9 +635,12 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   // 입력 칸이 DOM에서 빠졌거나 대화상자가 닫혔기 때문이다. 초점이 아무 데도 없을 때만
   // 보고 있는 pane의 터미널로 돌려준다(focusTerminal.ts).
   useEffect(() => {
-    if (pageOpen || modal !== null || renamingTabId !== null) return;
+    // 단축키 안내를 탭 막대에서 열었다면 일반 탭 전환의 초점 이동을 한 번 건너뛴다.
+    const restored = restoredFocus.current;
+    restoredFocus.current = null;
+    if (pageOpen || modal !== null || renamingTabId !== null || (restored && restored === document.activeElement)) return;
     refocusActiveTerminal(controller);
-  }, [pageOpen, modal, renamingTabId, activeTabId, focusedLeafId, controller]);
+  }, [pageOpen, modal, renamingTabId, activeTabId, focusedLeafId, controller, restoredFocus]);
 
   // 트랙패드 두 손가락 가로 스와이프로 탭 전환(features/terminal/tabSwipe.ts).
   // 다른 탭으로 이동할 수 있을 때만 휠을 가로챈다. 탭 하나에서는 가로 스크롤도 터미널 몫이다.
@@ -726,7 +748,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
     <ControllerContext.Provider value={controller}>
       <div className="workbench" ref={workbenchRef} style={{ display: pageOpen ? "none" : undefined }}>
         <header className="top-bar">
-          <nav className="tab-bar" ref={tabBarRef} aria-label={i18n.t("app.aria.tabs")}>
+          <nav className="tab-bar" aria-busy={restoring} ref={tabBarRef} aria-label={i18n.t("app.aria.tabs")}>
             {tabs.map((tab, index) => (
               <LiveTabItem
                 key={tab.id}
@@ -757,6 +779,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
                 onRenameCancel={() => startTabRename(null)}
               />
             ))}
+            {restoring && !tabs.length ? <span role="status" className="project-loading">{i18n.t("project.loading")}</span> : null}
             <NewTabButton onNewTerminal={() => controller.newTab()} />
           </nav>
           <div className="top-actions">
@@ -796,15 +819,23 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
               )}
             </Suspense>
           </div>
-          <QueueDrawer />
+          {queueOpen && <Suspense fallback={loading}><QueueDrawer /></Suspense>}
         </div>
-        <GraphDrawer />
+        {graphOpen && <Suspense fallback={loading}><GraphDrawer /></Suspense>}
         <SummaryPanel manager={props.hosts} />
         {/* 데몬이 오래됐을 때의 재시작 안내는 배너 대신 스트립의 작은 항목으로 — 배치를 흔들지 않는다. */}
         <ResourceStrip />
       </div>
       {settingsOpen ? <Suspense fallback={loading}><SettingsPage client={props.client} platform={platform} hosts={props.hosts} /></Suspense> : null}
       {page === "layout" ? <Suspense fallback={loading}><LayoutEditorPage platform={platform} /></Suspense> : null}
+      {projectIssue && !workspaceSaveIssue ? (
+        <div className="workspace-save-warning">
+          <span role="alert">{i18n.t("project.failed")}</span>
+          <button type="button" onClick={() => useWorkbenchStore.getState().openModal({ kind: "projects" })}>
+            {i18n.t("project.title")}
+          </button>
+        </div>
+      ) : null}
       {workspaceSaveIssue ? (
         <div className="workspace-save-warning">
           <span role="alert">{i18n.t(workspaceSaveIssue === "too-large" ? "app.workspaceSave.tooLarge" : "app.workspaceSave.unavailable")}</span>
@@ -823,10 +854,35 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         </div>
       ) : null}
       {/* 워크벤치가 숨겨진(설정 페이지) 동안에도 종료 확인 등 모달은 보여야 한다. */}
-      <ModalHost platform={platform} />
+      {modal && (
+        <Suspense fallback={<ModalLoading />}>
+          <ModalHost platform={platform} />
+        </Suspense>
+      )}
       {/* 끌어 놓기 미리보기(04-ui §2-5) — 포털로 body 위에 그린다. */}
       <LayoutDragLayer />
     </ControllerContext.Provider>
+  );
+}
+
+/** 첫 대화상자를 읽는 중에도 키 입력을 뒤의 셸로 보내지 않는다. */
+function ModalLoading() {
+  const controller = useController();
+  const { t } = useI18n();
+  return (
+    <div className="modal-backdrop">
+      <div ref={node => node?.focus()} className="modal" role="status" tabIndex={-1}
+        onKeyDown={event => {
+          if (event.key === "Tab") event.preventDefault();
+          if (event.key !== "Escape" || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+          event.preventDefault();
+          const { modal, closeModal } = useWorkbenchStore.getState();
+          if (modal?.kind !== "quit") closeModal();
+          else if (!controller.quitPending) controller.cancelQuit();
+        }}>
+        {t("agentSessions.loading")}
+      </div>
+    </div>
   );
 }
 

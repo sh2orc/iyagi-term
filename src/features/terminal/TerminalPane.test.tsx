@@ -102,6 +102,20 @@ describe("TerminalPane replay visibility", () => {
     expect(renderPane("exited")).toContain('class="pane-overlay pane-overlay-exited" role="status"');
   });
 
+  it.each(["ko", "en"] as const)("저널이 없는 복원 실패는 원인과 다음 행동을 앱 언어로 안내한다 (%s)", (language) => {
+    useI18nStore.setState({ language });
+    try {
+      const raw = "세션에 연결하지 못했습니다 (INVALID_ARGUMENT): session journal is unavailable";
+      const html = renderPaneWith({ phase: "failed", error: raw });
+      const expected = `${t("terminal.session.attachFailed")}. ${t("terminal.session.journalUnavailable")}`.replaceAll("'", "&#x27;");
+      expect(html).toContain(expected);
+      expect(html).toContain(`title="${raw}"`);
+      expect(html).toContain(t("terminal.resume.newShell"));
+    } finally {
+      useI18nStore.setState({ language: initialLanguage });
+    }
+  });
+
   it("live 전환 뒤에는 busy 표시를 제거한다", () => {
     const html = renderPane("live");
 
@@ -473,6 +487,55 @@ describe("에이전트 배지의 현재 모델·effort(/model·/effort 즉시 �
   it("모델·effort를 모르면 모델 표시를 붙이지 않는다", () => {
     const html = renderPaneWith({ phase: "live", agent: { ...base } });
     expect(html).not.toContain("pane-agent-model");
+  });
+});
+
+describe("pane 제목의 mcode 표시(프로그램·모델·effort)", () => {
+  const mcode = {
+    agent: "mcode",
+    pid: 77,
+    detected_at_ms: 1,
+    session_id: "0123456789abcdef",
+    session_name: null,
+    session_source: null,
+    session_status: "idle",
+  };
+
+  it("화면 상태줄에서 읽은 모델·effort를 제목 뒤에 붙인다", () => {
+    const html = renderPaneWith({ phase: "live", mcodeStatus: { model: "M4", effort: "max" } });
+    expect(html).toContain('class="pane-status-label"');
+    expect(html).toContain("MiniMax Code · M4 · max");
+  });
+
+  it("좁아서 상태줄에 값이 없으면 데몬이 mcode 기록에서 읽은 값으로 대신한다", () => {
+    const html = renderPaneWith({
+      phase: "live",
+      agent: { ...mcode, model: "M4", effort: "max", model_source: "transcript" },
+    });
+    expect(html).toContain('class="pane-status-label"');
+    expect(html).toContain("MiniMax Code · M4 · max");
+    // 배지에는 모델을 또 붙이지 않는다 — 제목 라벨이 정본이다(툴팁에는 남는다).
+    expect(html).not.toContain("pane-agent-model");
+    expect(html).toContain(t("terminal.agent.model", { model: "M4" }));
+  });
+
+  it("화면 값이 데몬 값과 다르면 화면에 보이는 값을 제목에 쓴다", () => {
+    const html = renderPaneWith({
+      phase: "live",
+      agent: { ...mcode, model: "M4", effort: "max", model_source: "transcript" },
+      mcodeStatus: { model: "M4", effort: "high" },
+    });
+    expect(html).toContain("MiniMax Code · M4 · high");
+    expect(html).not.toContain("MiniMax Code · M4 · max");
+  });
+
+  it("다른 에이전트는 제목 라벨을 붙이지 않고 배지에 모델을 보여 준다", () => {
+    const html = renderPaneWith({
+      phase: "live",
+      agent: { ...mcode, agent: "codex", model: "gpt-5.6-sol", effort: "high" },
+    });
+    expect(html).not.toContain("pane-status-label");
+    expect(html).toContain('<span class="pane-agent-model"> · gpt-5.6-sol · high</span>');
   });
 });
 

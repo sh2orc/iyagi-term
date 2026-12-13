@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { prepare } from "../mission-ui/helpers";
 
-test("긴 기록을 읽으며 AI 목표를 입력해도 새 전송 결과를 반영하고 초점을 유지한다", async ({ page }) => {
+test("긴 기록을 읽으며 AI 목표를 입력해도 관련 제안의 전송 결과만 갱신하고 초점을 유지한다", async ({ page }) => {
   await prepare(page);
   await page.evaluate(() => {
     const rule = {
@@ -12,30 +12,32 @@ test("긴 기록을 읽으며 AI 목표를 입력해도 새 전송 결과를 반
       },
       targets: [{ session_id: "s1", phase: "watching", fires: 0 }],
     };
-    const request = {
-      rule_id: rule.rule_id, session_id: "s1", at_ms: 5000,
-      change: "updated", text: "검토 요청", reason_code: null,
+    const approval = {
+      rule_id: rule.rule_id, session_id: "s1", event_id: "approved", at_ms: 5000,
+      change: "updated", reason_code: "approved", audit: { proposal_id: "current", submit: true, trigger: "manual" },
     };
-    const history = [request, ...Array.from({ length: 199 }, (_, i) => ({
-      ...request, at_ms: 4000 - i,
+    const history = [approval, ...Array.from({ length: 199 }, (_, i) => ({
+      ...approval, at_ms: 4000 - i, event_id: "old-" + i, audit: { ...approval.audit, proposal_id: "p" + i },
     }))];
     Object.assign(window.__mockDaemon!.client, {
       automationList: async () => structuredClone({ rules: [rule], history }),
+      automationHistoryPage: async () => structuredClone({ history, pending_save: false }),
     });
     document.addEventListener("input", event => {
       if ((event.target as HTMLElement).id !== "automation-goal") return;
       const fires = ++rule.targets[0].fires;
-      if (fires === 3) history.unshift({ ...request, change: "fired", text: "검토 완료", at_ms: 6000 });
+      if (fires === 3) history.unshift({ ...approval, change: "fired", reason_code: "", event_id: "sent", at_ms: 6000 });
     });
   });
   await page.locator(".automation-button").click();
   await page.locator(".automation-ai-intro button").click();
   await page.locator(".automation-history-disclosure > summary").click();
+  await page.locator(".automation-history-more").click();
   const rows = page.locator(".automation-history-row");
   await expect(rows).toHaveCount(200);
   await rows.first().locator("summary").click();
   const expanded = rows.filter({ has: page.locator("details[open]") });
-  await expect(expanded).toContainText("검토 요청");
+  await expect(expanded).toContainText("전송 결과가 확인되지 않았습니다");
   const goal = page.locator("#automation-goal");
   await goal.focus();
   // 매 입력마다 새 데몬 스냅샷을 적용한다. 처리 시간 대신 무관한 기록의 시각을 다시 그렸는지 센다.
@@ -70,7 +72,7 @@ test("긴 기록을 읽으며 AI 목표를 입력해도 새 전송 결과를 반
   }
   await expect(goal).toBeFocused();
   await expect(goal).toHaveValue("review");
-  await expect(expanded).toContainText("검토 요청");
-  await expect(rows.first().locator("code")).toHaveText("검토 완료");
+  await expect(expanded).toContainText("터미널에 입력을 보냈습니다");
+  await expect(expanded.locator("ol li")).toHaveCount(2);
   expect(redraws).toBe(0);
 });

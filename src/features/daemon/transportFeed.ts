@@ -22,7 +22,7 @@ let last: TransportObservation | null = null;
 /** 새 관찰을 알린다(제어기 전용). */
 export function publishTransportStatus(observation: TransportObservation): void {
   last = observation;
-  for (const listener of [...listeners]) {
+  for (const listener of Array.from(listeners)) {
     try {
       listener(observation);
     } catch {

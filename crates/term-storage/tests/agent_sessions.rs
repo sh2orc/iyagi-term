@@ -43,14 +43,12 @@ fn workload(storage: &Storage, tag: &str) -> WorkloadId {
 #[test]
 fn migration_0002_applies_on_a_fresh_db_and_on_an_existing_version_1_db() {
     let dir = tempfile::TempDir::new().unwrap();
+    let expected_versions: Vec<i64> = (1..=15).collect();
     let fresh = dir.path().join("fresh.db3");
     {
         let _storage = open(&fresh).unwrap();
     }
-    assert_eq!(
-        versions(&fresh),
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14]
-    );
+    assert_eq!(versions(&fresh), expected_versions);
 
     // 이미 버전 1만 기록된 DB(0001 파일만 적용된 상태)를 만들어 두 번째
     // 열기에서 0002가 얹히는지 확인한다.
@@ -71,10 +69,7 @@ fn migration_0002_applies_on_a_fresh_db_and_on_an_existing_version_1_db() {
     {
         let _storage = open(&upgraded).unwrap();
     }
-    assert_eq!(
-        versions(&upgraded),
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14]
-    );
+    assert_eq!(versions(&upgraded), expected_versions);
     let conn = raw_conn(&upgraded);
     let indexes: i64 = conn
         .query_row(
@@ -90,10 +85,7 @@ fn migration_0002_applies_on_a_fresh_db_and_on_an_existing_version_1_db() {
     {
         let _storage = open(&upgraded).unwrap();
     }
-    assert_eq!(
-        versions(&upgraded),
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14]
-    );
+    assert_eq!(versions(&upgraded), expected_versions);
 }
 
 #[test]

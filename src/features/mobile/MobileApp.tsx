@@ -5,10 +5,12 @@ import { scopedSessionKey } from "../bridge/hostKeys";
 import type { LaunchRequest } from "../../generated/LaunchRequest";
 import type { HostSample } from "../../generated/HostSample";
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
+import type { AutomationProviderReport } from "../../generated/AutomationProviderReport";
+import type { DaemonClient } from "../daemon/client";
 import { HostsPanel } from "../hosts/HostsPanel";
 import { loadHostSummaries, refreshSummary, startSummarySync, summaryErrorText, useSummaryStore } from "../summary/summaryStore";
 import { MobileTerminal } from "./MobileTerminal";
-import { browserResizeObserverFactory, createDefaultFitAddon, createDefaultTerminalFactory, createWebglRenderer } from "../terminal/xtermSetup";
+import { browserResizeObserverFactory, createDefaultFitAddon, createDefaultTerminalFactory, loadWebglRenderer } from "../terminal/xtermSetup";
 import { TerminalRegistry } from "../terminal/registry";
 import { builtinProfiles, hostPlatform, resolveProfile } from "../terminal/shellProfiles";
 import { currentPlatform } from "../terminal/shortcuts";
@@ -45,7 +47,7 @@ export function MobileApp({ manager }: { manager: HostClientManager }): JSX.Elem
     createFitAddon: createDefaultFitAddon,
     // The keyboard, rotation and the notice above the terminal all change its space.
     createResizeObserver: browserResizeObserverFactory,
-    createRenderer: createWebglRenderer,
+    loadRenderer: loadWebglRenderer,
     rendererEnabled: true,
   }), []);
   useEffect(() => () => registry.disposeAll(), [registry]);
@@ -145,6 +147,87 @@ function MobileHostWait({ entry }: { entry: { wait: HostWait | null; host: HostS
   return reason ? <p className="muted" role="status" data-testid="mobile-host-wait">{t("mobile.missionWait", { reason })}</p> : null;
 }
 
+function MobileAutomationControl({ client, hostName, foregroundRevision }: {
+  client: DaemonClient;
+  hostName: string;
+  foregroundRevision: number;
+}): JSX.Element | null {
+  const { t } = useI18n();
+  const [report, setReport] = useState<AutomationProviderReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const generation = useRef(0);
+  const pendingRef = useRef(false);
+
+  useEffect(() => {
+    const api = client.automationProviders;
+    if (!api) return;
+    const id = ++generation.current;
+    pendingRef.current = false;
+    setReport(null);
+    setPending(false);
+    setError(null);
+    void api.call(client, { action: "read" }).then(next => {
+      if (generation.current === id) setReport(next);
+    }).catch(cause => {
+      if (generation.current === id) setError(hostErrorText(cause));
+    });
+    return () => {
+      generation.current++;
+      pendingRef.current = false;
+    };
+  }, [client, foregroundRevision, retry]);
+
+  if (!client.automationProviders) return null;
+  const action = !report && error ? t("terminal.overlay.retry")
+    : report?.paused ? t("mobile.automation.resume") : t("mobile.automation.pause");
+  const change = async () => {
+    const api = client.automationProviders;
+    if (!api || pendingRef.current) return;
+    if (report) {
+      pendingRef.current = true;
+      setPending(true);
+      setError(null);
+      const id = ++generation.current;
+      try {
+        const latest = await api.call(client, { action: "read" });
+        if (generation.current !== id) return;
+        const next = await api.call(client, {
+          action: report.paused ? "resume" : "pause", revision: latest.revision,
+        });
+        if (generation.current === id) setReport(next);
+      } catch (cause) {
+        if (generation.current === id) setError(hostErrorText(cause));
+      } finally {
+        if (generation.current === id) {
+          pendingRef.current = false;
+          setPending(false);
+        }
+      }
+    } else if (error) {
+      setRetry(value => value + 1);
+    }
+  };
+
+  return (
+    <div className="mobile-automation" role="group" aria-label={t("mobile.automation.title")} aria-busy={pending}>
+      <div>
+        <strong>{t("mobile.automation.title")}</strong>
+        <small role="status" aria-live="polite">
+          {report ? t(report.paused ? "mobile.automation.paused" : "mobile.automation.running")
+            : error ? t("mobile.automation.unknown") : t("automation.ops.loading")}
+        </small>
+      </div>
+      <button type="button" disabled={pending || (!report && !error)} aria-label={`${action} · ${hostName}`}
+        title={t("automation.provider.hint")} onClick={() => void change()}>
+        {pending ? t("mobile.automation.changing") : action}
+      </button>
+      {error ? <p role="alert">{t("mobile.automation.failed", { reason: error })}</p> : null}
+    </div>
+  );
+}
+
 function MobileHome({ manager, hosts, onOpen, foregroundRevision }: {
   manager: HostClientManager;
   hosts: HostDescriptor[];
@@ -229,6 +312,7 @@ function MobileHome({ manager, hosts, onOpen, foregroundRevision }: {
             setSnapshotErrors((current) => ({ ...current, [host.host_id]: "" }));
             setSnapshotRetry((revision) => revision + 1);
           }}>{t("terminal.overlay.retry")}</button> : null}
+          <MobileAutomationControl client={manager.get(host.host_id)} hostName={host.name} foregroundRevision={foregroundRevision} />
           <div className="mobile-session-list">
             {(sessions[host.host_id] ?? []).map((workload) => {
               const sessionId = workload.session_id!;

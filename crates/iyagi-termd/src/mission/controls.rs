@@ -217,6 +217,9 @@ impl MissionService {
                 Some("automatic_start_limit") => {
                     mission.automatic_start_count < new.max_automatic_starts
                 }
+                Some("run_time_limit") => {
+                    super::engine::spent_ms(&snapshot.runs, &task.id) < new.run_time_limit_ms.get()
+                }
                 Some("active_time_limit") => mission.active_time_ms < new.active_time_limit_ms,
                 Some("binding_missing") => task.binding_id.as_ref().is_some_and(|id| {
                     new.allowed_binding_ids.contains(id)

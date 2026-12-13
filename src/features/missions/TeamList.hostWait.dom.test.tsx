@@ -124,6 +124,18 @@ describe("hostWaitOf", () => {
     });
   });
 
+  it("미션 승인 정책별 대기 이유를 구분한다", () => {
+    for (const [reason, key] of [
+      ["WAIT_SLO_COST", "monitor.queue.sloCost"],
+      ["WAIT_SLO_THROUGHPUT", "monitor.queue.sloThroughput"],
+      ["WAIT_SLO_MEMORY", "monitor.queue.sloMemory"],
+      ["WAIT_SLO_QUALITY", "monitor.queue.sloQuality"],
+    ] as const) {
+      const wait = hostWaitOf({ mission_wait_v1: { reason } });
+      expect(hostWaitText(wait, null)).toBe(t(key));
+    }
+  });
+
   it("디스크 바닥 대기는 남은 공간과 바닥을 말한다", () => {
     const wait = hostWaitOf({
       mission_wait_v1: { reason: "WAIT_DISK_HEADROOM", active: 0, need_bytes: "2147483648", free_bytes: "1073741824" },

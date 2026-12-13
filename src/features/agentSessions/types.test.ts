@@ -9,7 +9,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { AgentSessionRecord } from "../../generated/AgentSessionRecord";
-import { decodeResumeInfo, isSafeSessionId, paneResumeCommand, panesAwaitingResume, resumeArgv, resumeCommand, resumeInfoFrom } from "./types";
+import { decodeResumeInfo, isSafeSessionId, paneResumeCommand, panesAwaitingResume, resumeArgv, resumeCommand, resumeInfoFrom, sessionDisplayLabel } from "./types";
 
 function record(overrides: Partial<AgentSessionRecord> = {}): AgentSessionRecord {
   return {
@@ -91,28 +91,36 @@ describe("resumeArgv", () => {
     expect(resumeArgv("claude", id, true)).toBeNull();
     expect(resumeArgv("opencode", id, true)).toBeNull();
     expect(resumeArgv("kimi", id, true)).toBeNull();
+    expect(resumeArgv("mcode", id, true)).toBeNull();
   });
 
   it("안전한 id는 CLI가 문서화한 순서대로 만든다", () => {
     expect(resumeArgv("codex", "sess-1", false)).toEqual(["resume", "sess-1"]);
-    expect(resumeArgv("kimi", "sess-1", false)).toEqual(["--session", "sess-1"]);
-    expect(resumeCommand("kimi", "sess-1")).toBe("kimi --session sess-1");
     expect(resumeArgv("claude", "sess-1", false)).toEqual(["--resume", "sess-1"]);
   });
 
-  it("OpenCode는 저장된 정확한 ID로 재개하며 권한 플래그를 추가하지 않는다", () => {
-    const id = "ses_123abc";
-    const info = resumeInfoFrom(record({ agent: "opencode", agent_session_id: id }));
+  it.each([
+    ["opencode", "ses_123abc"],
+    ["kimi", "session_12345678-abcd-4abc-9aaa-000000000000"],
+    ["mcode", "mvs_12345678123456781234567812345678"],
+  ] as const)("%s는 저장된 정확한 ID로 재개하며 권한 플래그를 추가하지 않는다", (agent, id) => {
+    const info = resumeInfoFrom(record({ agent, agent_session_id: id, program: null }));
+    expect(info?.agentSessionId).toBe(id);
     expect(decodeResumeInfo(info)).toEqual(info);
-    expect(resumeCommand("opencode", id)).toBe(`opencode --session ${id}`);
+    expect(paneResumeCommand({ resume: info })).toBe(`${agent} --session ${id}`);
+    expect(paneResumeCommand({ agent: { agent, session_id: id } })).toBe(`${agent} --session ${id}`);
     for (const autonomy of [false, true]) {
-      expect(resumeArgv("opencode", id, autonomy)).toEqual(["--session", id]);
+      expect(resumeArgv(agent, id, autonomy)).toEqual(["--session", id]);
     }
+  });
+
+  it("Kimi 대화는 공통 접두사 다음의 ID로 구분한다", () => {
+    expect(sessionDisplayLabel(null, "session_12345678-abcd")).toBe("12345678");
   });
 });
 
 describe("복사 가능한 재개 명령", () => {
-  it.each(["claude", "codex", "opencode", "kimi"])("%s는 안전하지 않은 ID로 명령을 만들지 않는다", (agent) => {
+  it.each(["claude", "codex", "opencode", "kimi", "mcode"])("%s는 안전하지 않은 ID로 명령을 만들지 않는다", (agent) => {
     for (const id of ["--yolo", "a b", "abc;echo injected", "a$(echo injected)", "", "x".repeat(129)]) {
       expect(resumeCommand(agent, id)).toBeNull();
     }

@@ -71,3 +71,81 @@ it("allows an already paired host to be added without another code", async () =>
     vi.unstubAllGlobals();
   }
 });
+
+it("previews one invitation and sends only the connection fields on confirmation", async () => {
+  const add = vi.fn().mockResolvedValue(undefined);
+  const hosts: HostDescriptor[] = [];
+  const manager = { hosts: () => hosts, subscribe: () => () => {}, refresh: async () => {}, add } as unknown as HostClientManager;
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  try {
+    await act(async () => root.render(<HostsPanel manager={manager} client={{} as DaemonClient} allowLocalRemote={false} />));
+    const input = host.querySelector<HTMLInputElement>(".host-invite-field input")!;
+    const hostId = "AB".repeat(32);
+    const enter = (end: number) => act(() => {
+      const value = `IYAGI1/${hostId}/100.64.4.5:47391/ABCDEF23/${end}`;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    enter(Date.now() - 1);
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("hosts.expired"));
+    expect(host.querySelector(".host-preview")).toBeNull();
+    enter(Date.now() + 60000);
+    expect(host.querySelector(".host-preview")?.textContent).toContain("100.64.4.5:47391");
+    expect(add).not.toHaveBeenCalled();
+    const connect = [...host.querySelectorAll("button")].find((button) => button.textContent === t("hosts.connect"))!;
+    await act(async () => connect.click());
+    expect(add.mock.calls).toEqual([[{ host_id: hostId.toLowerCase(), direct_addr: "100.64.4.5:47391", pairing_code: "ABCDEF23" }]]);
+    expect(input.value).toBe("");
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("copies the invitation for the bound port and clears it on cancellation", async () => {
+  const hosts: HostDescriptor[] = [];
+  const manager = { hosts: () => hosts, subscribe: () => () => {}, refresh: async () => {} } as unknown as HostClientManager;
+  const expires = Date.now() + 300000;
+  const host_id = "ab".repeat(32);
+  const address = "100.100.10.8:48100";
+  const invite = `IYAGI1/${host_id.toUpperCase()}/${address}/ABCDE234/${expires}`;
+  let pending: number | null = null;
+  const remotePairCancel = vi.fn(async () => { pending = null; });
+  const client = {
+    events: { subscribe: () => ({ dispose() {} }) },
+    remoteStatus: async () => ({
+      enabled: true, host_id, host_name: "server", listen: "100.100.10.8:0",
+      listener: { state: "open", address }, pairing_expires_at_ms: pending, connected_devices: [],
+    }),
+    remotePairBegin: async () => {
+      pending = expires;
+      return { code: "ABCDE234", host_id, host_name: "server", expires_at_ms: expires, listen: address, invite };
+    },
+    remotePairCancel,
+  } as unknown as DaemonClient;
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  try {
+    const press = async (key: string) => {
+      const button = [...host.querySelectorAll("button")].find((item) => item.textContent === t(key))!;
+      await act(async () => button.click());
+    };
+    await act(async () => root.render(<HostsPanel manager={manager} client={client} />));
+    await press("hosts.newPairing");
+    await press("hosts.copyInvite");
+    expect(writeText).toHaveBeenCalledWith(invite);
+    await press("hosts.cancelInvite");
+    expect(remotePairCancel).toHaveBeenCalledWith(expires);
+    expect(host.querySelector(".pairing-offer")).toBeNull();
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

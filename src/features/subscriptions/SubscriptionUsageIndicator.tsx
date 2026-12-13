@@ -1,6 +1,7 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useI18n, type Language } from "../../i18n";
 import { ControllerContext } from "../../app/controllerContext";
+import { cyclePanelTab } from "../../app/dialogFocus";
 import { useSurfaceFocus } from "../../app/focusTerminal";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { isTauri } from "../bridge/ipc";
@@ -34,6 +35,7 @@ export function QuotaGauges({ gauges }: { gauges: QuotaGauge[] }): JSX.Element {
 export function SubscriptionUsageIndicator(): JSX.Element {
   const { language, t } = useI18n();
   const [providers, setProviders] = useState<ProviderUsage[]>([]);
+  const panelId = useId();
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -104,7 +106,10 @@ export function SubscriptionUsageIndicator(): JSX.Element {
       if (!root.current?.contains(event.target as Node)) setOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        useWorkbenchStore.getState().modal) return;
+      event.preventDefault();
+      setOpen(false);
     };
     document.addEventListener("mousedown", onPointer);
     document.addEventListener("keydown", onKey);
@@ -127,7 +132,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
   ].join(" · ");
 
   return (
-    <div className="strip-subscriptions" ref={root}>
+    <div className="strip-subscriptions" ref={root} onKeyDown={open ? cyclePanelTab : undefined}>
       <button
         ref={button}
         type="button"
@@ -135,6 +140,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
         className="strip-subscription-button"
         aria-haspopup="dialog"
         aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
         aria-label={summary || undefined}
         onClick={() => setOpen((value) => !value)}
         // 마우스로 눌러도 초점을 가져가지 않는다(표시줄의 다른 단추·벨과 같은 규칙).
@@ -154,9 +160,9 @@ export function SubscriptionUsageIndicator(): JSX.Element {
         ) : t(loading ? "monitor.quota.loading" : "monitor.quota.empty")}
       </button>
       {open ? (
-        <section ref={popover} className="subscription-popover" role="dialog" aria-label={t("monitor.quota.title")}>
+        <section ref={popover} id={panelId} className="subscription-popover" role="dialog" aria-labelledby={panelId + "-title"} aria-keyshortcuts="Escape">
           <header>
-            <strong>{t("monitor.quota.title")}</strong>
+            <strong id={panelId + "-title"}>{t("monitor.quota.title")}</strong>
             {/* aria-disabled, not disabled: opened by mouse mid-refresh, a disabled first button leaves focus in the terminal (Esc goes to xterm). */}
             <button type="button" tabIndex={0} aria-disabled={loading || undefined} onClick={() => { if (!loading) void refresh(true); }}>
               {loading ? t("monitor.quota.loading") : t("monitor.quota.refresh")}

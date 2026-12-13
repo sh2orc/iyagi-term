@@ -8,13 +8,12 @@ test("기록에서 키보드로 결과를 복사하고 권한 오류 뒤 초점�
   const writes = await page.evaluateHandle(() => {
     const client = window.__mockDaemon!.client as MockDaemonClient;
     const base = { rule_id: "old", name: "변경 검토", session_id: "closed" };
-    const history = [
+    client.seedAutomationRules([], [
       { ...base, change: "fired", text: "첫 줄\n  둘째 줄", at_ms: 4000 },
       { ...base, change: "failed", text: "보내려던 입력", detail: "연결 종료", at_ms: 3000 },
       { ...base, change: "fired", text: "API_KEY=private", at_ms: 2000 },
       { ...base, change: "created", at_ms: 1000 },
-    ];
-    Object.assign(client, { automationList: async () => structuredClone({ rules: [], history }) });
+    ]);
     // 사용자의 클립보드를 건드리지 않고 첫 쓰기만 거부한다.
     const calls: string[] = [];
     Object.defineProperty(navigator, "clipboard", { value: {
@@ -58,9 +57,9 @@ test("기록에서 키보드로 결과를 복사하고 권한 오류 뒤 초점�
   await rows.nth(1).locator("summary").click();
   await rows.nth(1).getByRole("button", { name: /^결과 복사 · 상세 사유/ }).click();
   await expect(rows.nth(1).getByRole("status")).toHaveText("결과를 복사했습니다.");
-  await rows.nth(2).locator("summary").click();
-  await expect(rows.nth(2).locator("details")).toHaveAttribute("open", "");
   for (const i of [2, 3]) {
+    await rows.nth(i).locator("summary").click();
+    await expect(rows.nth(i).locator("dl")).toBeVisible();
     await expect(rows.nth(i).getByRole("button", { name: /결과 복사/ })).toHaveCount(0);
   }
   expect(await writes.jsonValue()).toEqual(["첫 줄\n  둘째 줄", "첫 줄\n  둘째 줄", "연결 종료"]);

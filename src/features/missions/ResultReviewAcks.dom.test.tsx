@@ -73,7 +73,7 @@ it("확정 확인창은 열리면 취소에 초점을 두고, 취소하면 확�
     expect(q("accept-confirm")).toBeNull();
     expect(document.activeElement).toBe(accept);
 
-    let fail = (_: unknown) => {};
+    let fail!: (value: unknown) => void;
     vi.spyOn(client, "missionAccept").mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
     click(accept);
     const ok = q("accept-confirm-ok")!;

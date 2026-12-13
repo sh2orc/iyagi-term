@@ -1,7 +1,7 @@
 //! One-shot, explicit insertion of a paused AI draft. No paste wrappers or Enter.
 use super::*;
-use term_storage::draft_receipts::DraftReceipt;
 use term_pty::actor::{ActorError, InputReply};
+use term_storage::draft_receipts::DraftReceipt;
 
 pub(super) struct Draft {
     pub(super) id: String,
@@ -16,6 +16,14 @@ pub(super) struct Draft {
 }
 
 impl Draft {
+    pub(super) fn writer_lease(&self) -> WriterLease {
+        WriterLease {
+            session: self.session.clone(),
+            view: self.owner.clone(),
+            epoch: self.epoch.clone(),
+        }
+    }
+
     // Snapshot hint only. The actual insert still checks ownership under both locks
     // and validates the PTY sequence and process again at the actor.
     pub(super) fn is_stale(&self) -> bool {
@@ -241,7 +249,7 @@ pub(super) fn resolve(
             .find(|r| r.rule.rule_id == params.rule_id)
             .and_then(|r| r.targets.iter().find(|t| t.session_id == *id))
             .and_then(|t| t.review_draft.as_ref());
-        if !live.is_some_and(|draft| draft.id == *token) {
+        if live.is_none_or(|draft| draft.id != *token) {
             return Err(changed());
         }
     }
@@ -345,6 +353,7 @@ fn resolve_live(
         let mut candidate = TargetRt::attached(id.clone(), now, &rt.rule.spec.trigger);
         candidate.fires = t.fires;
         candidate.ai_sent.clone_from(&t.ai_sent);
+        candidate.report.clone_from(&t.report);
         candidate.handoff_agent.clone_from(&t.handoff_agent);
         candidate.arm_now();
         candidate.armed_owner = Some(WriterLease::capture(session));
@@ -496,14 +505,25 @@ mod tests {
             "echo $(killall worker)",
             "sh -c 'r\"m\" -fr tmp'",
         ] {
-            assert!(super::check_confirmation("draft", line, None).is_err(), "{line}");
+            assert!(
+                super::check_confirmation("draft", line, None).is_err(),
+                "{line}"
+            );
             let hash = format!("{:x}", Sha256::digest(format!("draft\0{line}")));
             assert!(super::check_confirmation("draft", line, Some(&hash)).is_ok());
             assert!(super::check_confirmation("other", line, Some(&hash)).is_err());
             assert!(super::check_confirmation("draft", &format!("{line} "), Some(&hash)).is_err());
         }
-        for line in ["git status", "git reset --soft HEAD", "address", "curl -I example.invalid"] {
-            assert!(super::check_confirmation("draft", line, None).is_ok(), "{line}");
+        for line in [
+            "git status",
+            "git reset --soft HEAD",
+            "address",
+            "curl -I example.invalid",
+        ] {
+            assert!(
+                super::check_confirmation("draft", line, None).is_ok(),
+                "{line}"
+            );
         }
     }
 

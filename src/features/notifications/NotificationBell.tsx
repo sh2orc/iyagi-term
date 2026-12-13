@@ -9,13 +9,14 @@
  *   패널 하단에 붙여넣기용 등록 조각을 제공한다.
  */
 
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { workloadHostId } from "../../store/workloadMemory";
 import { normalizeHostId } from "../bridge/hostKeys";
 import { ControllerContext } from "../../app/controllerContext";
+import { cyclePanelTab } from "../../app/dialogFocus";
 import { useSurfaceFocus } from "../../app/focusTerminal";
 import { interventionKindKey, selectUnreadCount, useNotificationStore, type NotificationItem } from "./notificationStore";
 import { listLeaves } from "../terminal/splitTree";
@@ -40,6 +41,7 @@ export function NotificationBell(): JSX.Element | null {
   const setPanelOpen = useNotificationStore((s) => s.setPanelOpen);
   const items = useNotificationStore((s) => s.items);
   const controller = useController();
+  const panelId = useId();
   const bellRef = useRef<HTMLButtonElement>(null);
   const unread = selectUnreadCount(items);
   // 상단의 다른 아이콘 단추처럼 툴팁을 띄우고, aria-label이 가리던 배지 숫자를 이름에 담는다(AutomationBadge의 "이름 · 덧말").
@@ -60,7 +62,7 @@ export function NotificationBell(): JSX.Element | null {
     // 초점이 풀린다) — 그러면 위의 Esc 처리에 닿지 않아 패널이 닫히지 않았다. 아무도 키를 갖지 않을 때의 Esc만 닫는다
     // (터미널의 Esc는 셸의 것, 대화상자가 떠 있으면 그쪽 것).
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || event.target !== document.body) return;
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.target !== document.body) return;
       if (useWorkbenchStore.getState().modal !== null) return;
       setPanelOpen(false);
     };
@@ -85,8 +87,10 @@ export function NotificationBell(): JSX.Element | null {
       className="notif"
       // Esc는 벨·패널에 초점이 있을 때만 닫는다 — 터미널의 Esc는 셸(에이전트 중단 등)의 것이다.
       onKeyDown={(event) => {
-        if (!open) return;
+        if (!open || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+        if (event.key === "Tab") return cyclePanelTab(event);
         if (event.key === "Escape") {
+          event.preventDefault();
           event.stopPropagation();
           setPanelOpen(false);
           return;
@@ -115,6 +119,8 @@ export function NotificationBell(): JSX.Element | null {
         className="notif-bell icon-button"
         aria-label={label}
         title={label}
+        aria-haspopup="dialog"
+        aria-controls={open ? panelId : undefined}
         aria-expanded={open}
         // 열면 전부 읽음 처리하고 데스크톱 알림 권한을 묻는다(setPanelOpen) — 벨 클릭은 명시적 상호작용이다.
         onClick={() => setPanelOpen(!open)}
@@ -130,7 +136,7 @@ export function NotificationBell(): JSX.Element | null {
         {/* 배지는 99+까지 — 저장소가 100개에서 잘라 100은 "그 이상"이다. 정확한 수는 이름·툴팁(label)에 있어 배지는 읽지 않는다. */}
         {unread > 0 ? <span className="notif-count" aria-hidden="true">{unread > 99 ? "99+" : unread}</span> : null}
       </button>
-      {open ? <NotificationPanel fresh={fresh} onClose={() => setPanelOpen(false)} /> : null}
+      {open ? <NotificationPanel id={panelId} fresh={fresh} onClose={() => setPanelOpen(false)} /> : null}
     </div>
   );
 }
@@ -159,7 +165,7 @@ function revealDetail(el: HTMLElement | null): void {
   el?.scrollIntoView?.({ block: "nearest" });
 }
 
-function NotificationPanel(props: { fresh: ReadonlySet<string>; onClose: () => void }): JSX.Element {
+function NotificationPanel(props: { id: string; fresh: ReadonlySet<string>; onClose: () => void }): JSX.Element {
   const { t, language } = useI18n();
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [reviewedDraft, setReviewedDraft] = useState<{ id: string; text: string | undefined; stale: boolean; revision: number } | null>(null);
@@ -325,9 +331,9 @@ function NotificationPanel(props: { fresh: ReadonlySet<string>; onClose: () => v
   };
 
   return (
-    <div className="notif-panel" role="dialog" aria-label={t("notifications.panel")}>
+    <div id={props.id} className="notif-panel" role="dialog" aria-labelledby={props.id + "-title"} aria-keyshortcuts="Escape">
       <div className="notif-header">
-        <strong>{t("notifications.panel")}</strong>
+        <strong id={props.id + "-title"}>{t("notifications.panel")}</strong>
         <button
           type="button"
           className="notif-clear"
@@ -417,12 +423,13 @@ function NotificationPanel(props: { fresh: ReadonlySet<string>; onClose: () => v
                   <button
                     type="button"
                     aria-expanded={expandedId === item.id}
+                    aria-controls={expandedId === item.id ? props.id + "-detail" : undefined}
                     aria-label={t("notifications.detailsFor", { title: item.title })}
                     onClick={() => setExpandedId((id) => id === item.id ? null : item.id)}
                   >
                     {t("notifications.details")}
                   </button>
-                  {expandedId === item.id ? <p ref={revealDetail}>{item.detail}</p> : null}
+                  {expandedId === item.id ? <p id={props.id + "-detail"} ref={revealDetail}>{item.detail}</p> : null}
                 </div>
               ) : null}
             </li>

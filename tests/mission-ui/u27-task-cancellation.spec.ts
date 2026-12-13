@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { prepare, seedAndOpen } from "./helpers";
 
-test("할 일 중단 확인에서 키보드로 돌아오면 상세 화면과 실행 중인 할 일을 유지한다", async ({ page }) => {
+test("할 일 중단 확인에서 키보드로 돌아오면 상세 화면과 실행 중인 할 일을 유지한다", async ({ page, browserName }) => {
   await page.setViewportSize({ width: 700, height: 900 });
   await prepare(page);
   const id = await seedAndOpen(page, { agents: 1 });
@@ -19,7 +19,7 @@ test("할 일 중단 확인에서 키보드로 돌아오면 상세 화면과 실
   await expect(dialog).toHaveAccessibleName(/이 할 일 실행 중단.*작업 1/);
   await expect(dialog).toHaveAccessibleDescription(/계속할까요\? 필수 할 일을 취소해도 완료 조건은 그대로입니다/);
 
-  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press(browserName === "webkit" && process.platform === "darwin" ? "Alt+Shift+Tab" : "Shift+Tab");
   await expect(dialog.getByRole("button", { name: "확인", exact: true })).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
@@ -38,7 +38,7 @@ test("할 일 중단 확인에서 키보드로 돌아오면 상세 화면과 실
 
   await page.keyboard.press("Enter");
   await expect(dismiss).toBeFocused();
-  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press(browserName === "webkit" && process.platform === "darwin" ? "Alt+Shift+Tab" : "Shift+Tab");
   await page.keyboard.press("Enter");
   await expect(page.getByTestId("required-cancelled-notice")).toBeVisible();
   await expect(page.getByRole("heading", { name: "작업 1", exact: true })).toBeFocused();

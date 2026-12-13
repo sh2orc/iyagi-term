@@ -4,6 +4,7 @@
  * Enter가 보내지 않는지(전송 횟수 0) 확인 후 명시적 전송 1회만 단언한다.
  */
 
+import { beginComposition } from "../compose";
 import { expect, test } from "@playwright/test";
 import { instrumentMissionSend, prepare, seedAndOpen, sendCount } from "./helpers";
 
@@ -11,7 +12,7 @@ test.beforeEach(async ({ page }) => {
   await prepare(page);
 });
 
-test("U04: 조합 중 Enter는 전송하지 않고, 조합 확정 뒤 Enter만 전송한다", async ({ page }) => {
+test("U04: 조합 중 Enter는 전송하지 않고, 조합 확정 뒤 Enter만 전송한다", async ({ page, browserName }) => {
   await seedAndOpen(page, { agents: 1 });
   await instrumentMissionSend(page);
 
@@ -19,20 +20,14 @@ test("U04: 조합 중 Enter는 전송하지 않고, 조합 확정 뒤 Enter만 �
   const composer = page.getByTestId("lead-composer");
   await composer.click();
 
-  // 실제 IME 조합 시작(Chromium CDP).
-  const cdp = await page.context().newCDPSession(page);
-  await cdp.send("Input.imeSetComposition", { text: "안녕하세요", selectionStart: 5, selectionEnd: 5 });
+  const commit = await beginComposition(page, browserName, "안녕하세요");
 
   // 조합 확정 Enter — 전송 금지(05 §4).
   await page.keyboard.press("Enter");
   expect(await sendCount(page)).toBe(0);
 
   // 조합 종료 후 draft를 확정된 텍스트로 두고 Enter → 1회 전송.
-  await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
-  await page.evaluate(() => {
-    const el = document.querySelector("[data-testid='lead-composer']") as HTMLTextAreaElement | null;
-    el?.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
-  });
+  await commit();
   await composer.fill("안녕하세요");
   await page.keyboard.press("Enter");
   await expect.poll(() => sendCount(page), { timeout: 10_000 }).toBe(1);

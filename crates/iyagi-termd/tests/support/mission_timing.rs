@@ -499,3 +499,35 @@ fn a_commit_outside_the_state_table_panics_but_a_test_seed_does_not() {
         "nothing was committed"
     );
 }
+
+#[test]
+fn approval_resume_restarts_the_checkpoint_from_the_consumed_balance() {
+    let (rig, clock) = rig();
+    let mut actor = rig.actor(hold());
+    rig.tick_until(&mut actor, |s| {
+        s.runs.iter().any(|r| r.state == RunState::Running)
+    });
+    let transition = |state| {
+        let snapshot = rig.snapshot();
+        let mut run = snapshot.runs[0].clone();
+        run.state = state;
+        workflow::commit_upserts(
+            &rig.service,
+            snapshot.mission,
+            "fixture.clock",
+            "clock",
+            MissionEventType::Changed,
+            vec![Entity::Run(Box::new(run))],
+        )
+        .unwrap();
+    };
+    advance(&clock, Duration::from_millis(400));
+    transition(RunState::AwaitingInput);
+    assert_eq!(rig.snapshot().runs[0].active_time_ms.get(), 400);
+    advance(&clock, Duration::from_secs(10));
+    transition(RunState::Running);
+    advance(&clock, Duration::from_millis(1500));
+    rig.service.dispatch_tick().unwrap();
+    assert_eq!(rig.snapshot().runs[0].active_time_ms.get(), 1900);
+    actor.shutdown();
+}

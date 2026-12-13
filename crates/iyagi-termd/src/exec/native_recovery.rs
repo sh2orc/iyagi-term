@@ -523,7 +523,15 @@ impl ExecSupervisor {
                         )
                     })?,
                 )?;
-                if !config.platform.is_empty(&group.handle)? && action == RecoveredAction::Stop {
+                // Expiry never bypasses persistence, native identity or root verification.
+                let expired = self
+                    .inner
+                    .ledger
+                    .usage(&record.id)
+                    .is_some_and(|usage| usage.expired);
+                if !config.platform.is_empty(&group.handle)?
+                    && (action == RecoveredAction::Stop || expired)
+                {
                     match group.grace_at {
                         None => {
                             // Force remains available when this kernel cannot send
@@ -746,10 +754,13 @@ mod tests {
             let mut ledger = supervisor.inner.ledger.lock();
             ledger.reservations.insert(
                 exec_id.clone(),
-                crate::exec::ReservedExec {
-                    reservation_bytes: 1 << 30,
-                    cpu_slots: 1,
-                },
+                supervisor
+                    .ledger()
+                    .resources()
+                    .restore_lease(term_core::AdmissionRequest {
+                        reservation_bytes: 1 << 30,
+                        cpu_slots: 1,
+                    }),
             );
         }
         let owner = launch_cleanup_record(&exec_id);

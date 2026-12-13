@@ -17,6 +17,8 @@ pub mod claude_usage;
 pub mod config;
 pub mod connections;
 pub mod dispatch;
+mod dispatch_policy;
+pub use dispatch_policy::replay_canaries;
 pub mod exec;
 pub mod gate_listener;
 pub mod gateway;
@@ -25,6 +27,7 @@ pub mod gpu_inventory;
 pub mod guard;
 pub mod handoff;
 mod handoff_rules;
+mod heap_accounting;
 mod heavy_task;
 pub mod helper;
 pub mod hook;
@@ -33,7 +36,19 @@ pub mod integrations;
 pub mod ipc;
 pub mod key_pool;
 pub mod lifecycle;
+mod mcode_model;
 pub mod mission;
+mod model_history;
+pub use model_history::capture::study::{
+    certify_registry, collect_capture, monitor_witnesses, prove_freshness, publish_revocations,
+    recover_witness, sign_capture, sign_from_journal, validate_batches, validate_pinned_study,
+    validate_study, validate_witnessed_study, witness_registry, BatchPair, StudyReport,
+};
+pub use model_history::capture::{
+    export_capture, export_mission_capture, import_capture, CaptureReport, CaptureSource,
+    ImportedCapture, Provenance,
+};
+pub use model_history::replay_model_history;
 pub mod model_watch;
 mod opencode_integration;
 pub mod orchestrator;
@@ -53,6 +68,7 @@ pub mod state;
 pub mod summary;
 pub mod supervisor;
 pub mod telemetry_loop;
+mod terminal_project;
 pub mod workspace;
 
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -83,6 +99,16 @@ impl Daemon {
     pub fn start(
         data_dir: std::path::PathBuf,
         runtime: tokio::runtime::Handle,
+    ) -> Result<Daemon, i32> {
+        Self::start_with_setup(data_dir, runtime, |_| {})
+    }
+
+    /// Let an embedded daemon install its services before any shared or weak
+    /// references exist. Both scheduler clients need their weak links at startup.
+    pub fn start_with_setup(
+        data_dir: std::path::PathBuf,
+        runtime: tokio::runtime::Handle,
+        setup: impl FnOnce(&mut DaemonState),
     ) -> Result<Daemon, i32> {
         let config = DaemonConfig::load();
         let paths = Paths::init(&data_dir).map_err(|e| {
@@ -153,7 +179,13 @@ impl Daemon {
 
         let clock = MonotonicClock::new();
         let queue = WorkloadQueue::new(config.queue_config(), MonotonicClock::new());
-        let ledger = ReservationLedger::new(config.admission_config(logical_cpus));
+        let (policy, watches) = dispatch_policy::load(paths.root()).map_err(|error| {
+            eprintln!("iyagi-termd: config/dispatch-slo.json: {error}");
+            1
+        })?;
+        let ledger = ReservationLedger::new(config.admission_config(logical_cpus))
+            .with_dispatch_policy(policy);
+        let model_history = model_history::Store::open_watched(paths.root(), &ledger, watches);
         let pressure = PressureTracker::new(config.pressure_config(), MonotonicClock::new());
         let cpu_pressure =
             CpuPressureTracker::new(config.cpu_pressure_config(), MonotonicClock::new());
@@ -229,7 +261,12 @@ impl Daemon {
         })?;
         let uploads = crate::host::UploadStore::new(paths.uploads_dir());
         let summary = Arc::new(crate::summary::SummaryService::open(&paths));
-        let state = Arc::new(DaemonState {
+        let mut state = DaemonState {
+            project_uploads: Default::default(),
+            palette: Default::default(),
+            providers: automation::providers::Store::open(paths.root()),
+            ai_store: Mutex::new(None),
+            automation_monitor: Default::default(),
             daemon_id: daemon_id.clone(),
             config,
             handoffs: Mutex::new(handoff_rules::Store::new(paths.root())),
@@ -244,6 +281,7 @@ impl Daemon {
             clock,
             admission_gate: Mutex::new(()),
             queue,
+            model_history,
             ledger,
             gpu_inventory: Mutex::new(gpu_inventory::system_inventory()),
             telemetry: Mutex::new(TelemetrySampler::new(Arc::new(SystemClock::new()))),
@@ -269,6 +307,7 @@ impl Daemon {
             gateway,
             usage_cache: Mutex::new(std::collections::HashMap::new()),
             focused_sessions: Mutex::new(std::collections::HashMap::new()),
+            last_terminal: Mutex::new(std::collections::HashMap::new()),
             relief: Mutex::new(crate::relief::ReliefController::new(
                 relief_config.policy,
                 relief_config.release_interval_ms,
@@ -287,8 +326,12 @@ impl Daemon {
             shutdown: shutdown_tx,
             stop_workloads_on_shutdown: AtomicBool::new(false),
             last_activity: Mutex::new(Instant::now()),
-        });
+        };
+        setup(&mut state);
+        let state = Arc::new(state);
 
+        let _ = state.providers.daemon.set(Arc::downgrade(&state));
+        let _ = state.gateway.daemon.set(Arc::downgrade(&state));
         lifecycle::assess_reconciliation(&state, report).map_err(|error| {
             eprintln!("iyagi-termd: reserved shell reconciliation failed: {error}");
             1
@@ -354,6 +397,9 @@ impl Daemon {
         // wait below hanging: a zombie holding the singleton lock with no
         // endpoint. `wait_for` also checks the current value first.
         let mut shutdown_rx = state.shutdown.subscribe();
+        if state.missions.is_some() {
+            state.ledger.set_recovering(true);
+        }
         supervisor::spawn_supervised(&state, "scheduler", scheduler::run);
         supervisor::spawn_supervised(&state, "telemetry", telemetry_loop::run);
         supervisor::spawn_supervised(&state, "agent-watch", agent_watch::run);
@@ -442,6 +488,7 @@ impl Daemon {
             lifecycle::wait_for_winding_down(&state, std::time::Duration::from_secs(3));
         }
         stop_session_pumps(&state);
+        state.model_history.close();
         eprintln!("iyagi-termd: exiting");
         if ipc_failed.load(std::sync::atomic::Ordering::Acquire) {
             // The IPC endpoint never came up; distinguish it from a clean

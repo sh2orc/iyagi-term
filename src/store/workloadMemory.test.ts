@@ -81,6 +81,12 @@ describe("workload memory codec", () => {
     expect(Object.keys(decoded)).toHaveLength(WORKLOAD_MEMORY_RETAINED);
   });
 
+  it("redacts sensitive titles even when controls separate the key from its value", () => {
+    const serialized = JSON.stringify([["w", "tok\u0007en=private", null]]);
+    expect(decodeWorkloadMemory(serialized).w.title).toBe("[redacted]");
+    expect(encodeWorkloadMemory({ w: { title: "token=private", agent: null } })).not.toContain("private");
+  });
+
   it("drops corrupt entries one by one and re-sanitizes stored values", () => {
     const raw = JSON.stringify([
       "junk",

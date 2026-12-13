@@ -159,7 +159,7 @@ async function stalledHarness(options: { hangFrom?: number; lastSeq?: string } =
     },
     pendingAttachCount: () => pendingReplies.length,
     emit: (event) => {
-      for (const listener of [...listeners]) listener(event);
+      for (const listener of Array.from(listeners)) listener(event);
     },
   };
 }
@@ -573,4 +573,62 @@ describe("SessionController forced re-attach backoff", () => {
       h.controller.dispose();
     }
   });
+});
+
+it("대량 탭은 활성 뷰만 붙이고 표시된 뷰에서 재생이 끝난 뒤 스크롤 위치를 복원한다", async () => {
+  vi.useFakeTimers();
+  const mock = new MockDaemonClient({ resourceIntervalMs: 0 });
+  const snapshot = await mock.systemSnapshot();
+  const ids = Array.from({ length: 160 }, (_, i) => String(i));
+  const attach = vi.fn(async () => ({ epoch: "e", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 }));
+  const client = {
+    systemSnapshot: async () => ({
+      ...snapshot,
+      workloads: ids.map(id => ({ workload_id: "w" + id, session_id: "s" + id, state: "RUNNING", cwd: "/here", title: "zsh" })),
+    }),
+    interventionList: async () => [],
+    sessionAttach: attach, sessionAck: vi.fn(), sessionUnsubscribe: vi.fn(),
+    sessionFocus: async () => ({ focused_session_ids: [] }),
+  } as unknown as DaemonClient;
+  const buffer = { type: "normal" as const, baseY: 100, viewportY: 100, cursorY: 0, getLine: () => undefined };
+  const restore = vi.fn((line: number) => { buffer.viewportY = line; });
+  const stop = vi.fn();
+  let scroll = () => {};
+  const registry = new TerminalRegistry({
+    createDom: fakeDom,
+    createTerminal: () => ({ ...fakeTerminal(), buffer: { active: buffer }, scrollToLine: restore,
+      onScroll(fn) { scroll = fn; return { dispose: stop }; } }),
+  });
+  useWorkbenchStore.setState({
+    activeTabId: "t159", focusedLeafId: "l159",
+    tabs: ids.map(id => ({ id: "t" + id, kind: "terminal", title: id,
+      root: { kind: "leaf", id: "l" + id, view_id: "v" + id, session_id: "s" + id } })),
+    panes: Object.fromEntries(ids.map(id => ["l" + id, {
+      leafId: "l" + id, viewId: "v" + id, sessionId: "s" + id, workloadId: "w" + id, title: "zsh",
+      cwd: "/here", scrollOffset: 35, phase: "replaying", usage: null, error: null, flowBlocked: false,
+    }])),
+  });
+  const controller = new SessionController({ client, registry, platform: "darwin" });
+  try {
+    await controller.restoreWorkspace();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(attach).toHaveBeenCalledOnce();
+    expect(attach).toHaveBeenCalledWith(expect.objectContaining({ session_id: "s159", view_id: "v159" }));
+    expect(registry.liveCount).toBe(1);
+    expect(restore).toHaveBeenCalledWith(65);
+    buffer.viewportY = 30;
+    scroll();
+    expect(useWorkbenchStore.getState().panes.l159.scrollOffset).toBe(70);
+    const view = registry.acquire("v10");
+    view.mount({ appendChild: vi.fn() });
+    await flush();
+    expect(attach).toHaveBeenCalledTimes(2);
+    expect(attach).toHaveBeenLastCalledWith(expect.objectContaining({ session_id: "s10", view_id: "v10" }));
+    expect(registry.liveCount).toBe(2);
+  } finally {
+    controller.dispose();
+    registry.disposeAll();
+    mock.dispose();
+  }
+  expect(stop).toHaveBeenCalledTimes(2);
 });

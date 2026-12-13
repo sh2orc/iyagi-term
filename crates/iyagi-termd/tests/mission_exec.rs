@@ -25,7 +25,7 @@ use term_contracts::launch::{Enforcement, LaunchPolicy};
 use term_contracts::metrics::PressureLevel;
 use term_contracts::mission::types::{ExecRecord, ExecState, Id};
 use term_contracts::mission::MissionErrorCode;
-use term_core::{AdmissionConfig, AdmissionHost, ReservationLedger};
+use term_core::{AdmissionConfig, AdmissionHost};
 
 #[path = "support/claude_auth.rs"]
 mod claude_auth;
@@ -198,12 +198,12 @@ async fn exec_record_lifecycle_happy_path_and_ledger_counted_once() {
     let exec_id = request.exec_id.clone();
     let handle = supervisor.spawn(request).await.expect("spawn");
 
-    // Reservation held while running; the R1 workload ledger (a separate
-    // instance) never sees this process (00 §4: counted exactly once).
+    // One physical reservation and an execution identity, without a fake PTY.
     assert!(supervisor.ledger().is_active(&exec_id));
     assert_eq!(supervisor.ledger().active_count(), 1);
-    let workload_ledger = ReservationLedger::new(admission_config());
-    assert_eq!(workload_ledger.active_count(), 0);
+    let workload_ledger = supervisor.ledger().resources();
+    assert_eq!(workload_ledger.active_count(), 1);
+    assert!(workload_ledger.reservations().is_empty());
     assert_eq!(handle.inspect(), ExecProbe::Running);
     assert_eq!(supervisor.inspect(&exec_id), ExecProbe::Running);
     assert_eq!(
@@ -238,6 +238,7 @@ async fn exec_record_lifecycle_happy_path_and_ledger_counted_once() {
     // longer tracks the exec.
     assert!(!supervisor.ledger().is_active(&exec_id));
     assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(supervisor.ledger().resources().active_count(), 0);
     assert_eq!(supervisor.inspect(&exec_id), ExecProbe::Absent);
 
     // Bounded output captured the protocol stream; stderr diagnostics tail
@@ -655,6 +656,7 @@ async fn admission_denial_blocks_spawn_without_touching_the_child() {
         "no ExecRecord before admission"
     );
     assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(supervisor.ledger().resources().active_count(), 0);
 }
 
 // Real private launch gate with injectable durable-store failures.
@@ -775,6 +777,7 @@ async fn gated_target_starts_only_after_owned_identity_commit() {
     }
     assert_eq!(records[1].started_at, records[2].started_at);
     assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(supervisor.ledger().resources().active_count(), 0);
 }
 #[tokio::test]
 async fn gated_prepare_failure_cannot_start_target() {
@@ -789,6 +792,7 @@ async fn gated_prepare_failure_cannot_start_target() {
     assert!(!marker.exists());
     assert!(store.log.lock().unwrap().is_empty());
     assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(supervisor.ledger().resources().active_count(), 0);
 }
 #[tokio::test]
 async fn gated_ownership_failure_aborts_helper_and_confirms_cleanup() {
@@ -810,6 +814,7 @@ async fn gated_ownership_failure_aborts_helper_and_confirms_cleanup() {
     let identity = records.last().unwrap().identity.as_ref().unwrap();
     assert!(term_platform::process_identity(identity.pid).is_none_or(|p| !p.same_process(identity)));
     assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(supervisor.ledger().resources().active_count(), 0);
 }
 #[tokio::test]
 async fn gated_completion_outage_retains_reservation_until_retry_commits() {
@@ -847,6 +852,7 @@ async fn gated_completion_outage_retains_reservation_until_retry_commits() {
         eventually(|| !path.exists()).await;
     }
     assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(supervisor.ledger().resources().active_count(), 0);
     assert_eq!(
         states_of(&store.log)
             .iter()
@@ -916,6 +922,7 @@ async fn gated_native_group_keeps_descendants_owned_after_root_exit() {
     bystander.kill().unwrap();
     bystander.wait().unwrap();
     assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(supervisor.ledger().resources().active_count(), 0);
 }
 
 #[tokio::test]
@@ -973,6 +980,7 @@ async fn supervised_claude_detects_eof_and_delays_result_until_durable_completio
         iyagi_termd_lib::agent_runtime::CancelReceipt::Confirmed { .. }
     ));
     assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(supervisor.ledger().resources().active_count(), 0);
 }
 /// The mission actor thread serves every mission, so closing a Claude run
 /// whose CLI ignores the interrupt must not hold it for the stop ladder's
@@ -1033,6 +1041,7 @@ async fn supervised_claude_close_does_not_block_while_the_cli_ignores_interrupt(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(supervisor.ledger().resources().active_count(), 0);
 }
 
 #[tokio::test]
@@ -1088,6 +1097,140 @@ async fn supervised_claude_close_does_not_claim_confirmation_during_store_outage
 }
 
 #[tokio::test]
+async fn deadline_reaps_uncooperative_child_without_a_waiter_and_releases_after_commit() {
+    use term_core::reservation::{ReservationOptions, ResourceClass};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FaultStore::default());
+    let supervisor = gated_supervisor(store.clone(), dir.path());
+    let script = FakeScript {
+        steps: vec![FakeStep::Started {
+            session_id: None,
+            turn_id: None,
+        }],
+        ignore_interrupt: true,
+        exit_late_ms: 30_000,
+    };
+    let request = spawn_request(&fixture_bin(), &script, RequestOpts::default());
+    let id = request.exec_id.clone();
+    let limit = Duration::from_millis(900);
+    let handle = supervisor
+        .spawn_with_options(
+            request,
+            ReservationOptions {
+                max_duration: Some(limit),
+                priority: term_contracts::launch::Priority(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let identity = handle.identity().unwrap().clone();
+    let observed = supervisor.ledger().usage(&id).unwrap();
+    assert_eq!(observed.options.max_duration, Some(limit));
+    assert_eq!(observed.options.priority.0, 0);
+    if term_platform::native_proc::supported() {
+        eventually(|| {
+            supervisor
+                .ledger()
+                .usage(&id)
+                .is_some_and(|usage| usage.last.is_some_and(|s| s.resident_bytes > 0))
+        })
+        .await;
+    }
+    // Do not call wait/stop. The owner must enforce its deadline independently.
+    eventually(|| supervisor.ledger().resources().active_count() == 0).await;
+    assert!(handle.timed_out());
+    assert!(
+        term_platform::process_identity(identity.pid).is_none_or(|p| !p.same_process(&identity))
+    );
+    assert_eq!(states_of(&store.log).last(), Some(&ExecState::Exited));
+    let last = supervisor
+        .ledger()
+        .resources()
+        .last_usage(ResourceClass::Exec)
+        .unwrap();
+    assert!(last.expired && last.active_time >= limit);
+    assert!(last.wall_time >= last.active_time);
+    assert!(!supervisor.ledger().release(&id));
+}
+
+#[test]
+fn urgent_gateway_passes_a_terminal_and_its_measured_cost_changes_admission() {
+    use term_contracts::{ids::WorkloadId, launch::Priority};
+    use term_core::reservation::{ReservationOptions, ResourceClass, UsageSample};
+    let ledger = term_core::ReservationLedger::new(AdmissionConfig {
+        managed_concurrency: 1,
+        ..admission_config()
+    });
+    let class = ResourceClass::Gateway;
+    let initial = ledger.estimate(class);
+    let running = ledger.waiter().acquire(initial, healthy_host).unwrap();
+    let id = WorkloadId::generate();
+    let mut terminal = ledger.waiter();
+    let mut gateway = ledger.waiter().with_options(ReservationOptions {
+        class,
+        priority: Priority(0),
+        ..Default::default()
+    });
+    assert!(terminal
+        .acquire_terminal(id.clone(), initial, healthy_host)
+        .is_err());
+    assert!(gateway.acquire(initial, healthy_host).is_err());
+    drop(running);
+    assert!(terminal
+        .acquire_terminal(id.clone(), initial, healthy_host)
+        .is_err());
+    let call = gateway.acquire(initial, healthy_host).unwrap();
+    call.record(Some(UsageSample {
+        cpu_ms: 5,
+        resident_bytes: 96 << 20,
+    }));
+    drop(call);
+    terminal
+        .acquire_terminal(id.clone(), initial, healthy_host)
+        .unwrap();
+    assert!(ledger.release(&id));
+    let constrained = || AdmissionHost {
+        available_bytes: Some((2 << 30) + (500 << 20)),
+        ..healthy_host()
+    };
+    let learned = ledger.estimate(class);
+    assert_eq!(learned.reservation_bytes, 120 << 20);
+    assert!(ledger.waiter().acquire(initial, constrained).is_ok());
+    assert!(gateway.acquire(learned, constrained).is_err());
+    assert_eq!(ledger.active_count(), 0);
+}
+
+#[tokio::test]
+async fn cancelled_sampler_with_missing_counters_does_not_keep_capacity_or_train_zero() {
+    use term_core::reservation::{ReservationOptions, ResourceClass};
+    let ledger = term_core::ReservationLedger::new(admission_config());
+    let class = ResourceClass::Writer;
+    let original = ledger.estimate(class);
+    let active = ledger.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let lease = active
+            .waiter()
+            .with_options(ReservationOptions {
+                class,
+                ..Default::default()
+            })
+            .acquire(original, healthy_host)
+            .unwrap();
+        lease.record(None);
+        tx.send(()).unwrap();
+        std::future::pending::<()>().await;
+        drop(lease);
+    });
+    rx.await.unwrap();
+    assert_eq!(ledger.active_count(), 1);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(ledger.active_count(), 0);
+    assert_eq!(ledger.estimate(class), original);
+}
+#[tokio::test]
 async fn gated_stop_honors_interrupt_grace_before_native_termination() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(FaultStore::default());
@@ -1120,6 +1263,7 @@ async fn gated_stop_honors_interrupt_grace_before_native_termination() {
     );
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(supervisor.ledger().resources().active_count(), 0);
 }
 
 fn codex_start(prompt: &str) -> RunStart {
@@ -1602,6 +1746,7 @@ async fn interactive_write_timeout_is_unknown_and_cannot_be_retried_on_that_chan
         .await
         .unwrap();
     assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(supervisor.ledger().resources().active_count(), 0);
 }
 
 #[test]
@@ -1631,6 +1776,7 @@ fn interactive_cleanup_survives_runtime_shutdown_before_pumps_are_polled() {
         .expect("cleanup waited forever for an unpolled pump")
         .unwrap();
     assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(supervisor.ledger().resources().active_count(), 0);
     assert!(
         matches!(handle.output_verdict(), OutputVerdict::Invalid { .. }),
         "dropped output cannot be complete evidence"
@@ -1698,4 +1844,5 @@ async fn native_gate_clears_inherited_environment_before_applying_explicit_value
         "IYAGI_EXPLICIT_ONLY=isolated-value\n"
     );
     assert_eq!(supervisor.ledger().active_count(), 0);
+    assert_eq!(supervisor.ledger().resources().active_count(), 0);
 }

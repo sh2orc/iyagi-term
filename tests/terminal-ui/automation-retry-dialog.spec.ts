@@ -2,7 +2,8 @@ import { expect, test } from "@playwright/test";
 import { prepare } from "../mission-ui/helpers";
 
 for (const change of ["inFlight", "closed"] as const) {
-  test(`재실행 확인 중 대상이 바뀌면 같은 기록으로 키보드 초점을 돌린다 (${change})`, async ({ page }) => {
+  test(`재실행 확인 중 대상이 바뀌면 같은 기록으로 키보드 초점을 돌린다 (${change})`, async ({ page, browserName }) => {
+    const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
     await prepare(page);
     await expect(page.locator('.pane-body[data-phase="live"]')).toHaveCount(1);
     const probe = await page.evaluateHandle(async () => {
@@ -51,9 +52,9 @@ for (const change of ["inFlight", "closed"] as const) {
     await retry.press("Enter");
     await expect(dialog).toHaveAccessibleDescription(/변경 검토.*과거 입력은 다시 보내지 않습니다/);
     await expect(cancel).toBeFocused();
-    await page.keyboard.press("Tab");
+    await page.keyboard.press(tab);
     await expect(confirm).toBeFocused();
-    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press(`Shift+${tab}`);
     await expect(cancel).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(panel.locator("dialog.automation-history-edit")).toHaveCount(0);
@@ -61,7 +62,7 @@ for (const change of ["inFlight", "closed"] as const) {
 
     await page.keyboard.press("Space");
     await expect(cancel).toBeFocused();
-    await page.keyboard.press("Tab");
+    await page.keyboard.press(tab);
     await expect(confirm).toBeFocused();
     await probe.evaluate((p, reason) => p.invalidate(reason), change);
     await expect(dialog).toHaveCount(0);
@@ -69,7 +70,7 @@ for (const change of ["inFlight", "closed"] as const) {
     await expect(summary).toBeFocused();
     await expect(summary).toBeInViewport({ ratio: 1 });
     await expect(page.locator('.toast[role="status"]')).toContainText("터미널의 상태가 바뀌었습니다");
-    await page.keyboard.press("Tab");
+    await page.keyboard.press(tab);
     await expect(panel.getByRole("button", { name: /^결과 복사/ })).toBeFocused();
     expect(await probe.evaluate(p => p.writes)).toEqual([]);
   });

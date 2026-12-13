@@ -21,6 +21,10 @@ use term_contracts::rpc::RpcEventKind;
 use term_contracts::snapshot::{Capabilities, QueueEntry, QueueReason, ReliefPolicy, ReliefState};
 use term_contracts::state::{TerminalConnection, WorkloadState};
 use term_contracts::workload::WorkloadDescriptor;
+use term_core::reservation::{
+    CallOutcome, HeapCounters, ReservationOptions, ResourceClass, ResourceLease, ResourceWaiter,
+    UsageSample, COLD_CALL_BYTES,
+};
 use term_core::{
     Clock as _, CpuPressureTracker, MonotonicClock, PressureTracker, ReservationLedger,
     WorkloadQueue,
@@ -296,6 +300,8 @@ pub struct WorkloadEntry {
     pub requested_policy: LaunchPolicy,
     /// Priority at launch; updated by `workload.reprioritize`.
     pub priority: Priority,
+    pub max_duration: Option<std::time::Duration>,
+    pub shell_deadline: Option<Instant>,
     /// Full launch descriptor for QUEUED managed workloads (queue input;
     /// taken when the scheduler starts the launch).
     pub descriptor: Option<WorkloadDescriptor>,
@@ -459,6 +465,11 @@ fn forget_session_in_reports(
 }
 
 pub struct DaemonState {
+    pub(crate) project_uploads: crate::terminal_project::Uploads,
+    pub(crate) palette: crate::automation::palette::Previews,
+    pub(crate) providers: crate::automation::providers::Store,
+    pub(crate) ai_store: Mutex<Option<crate::automation::writer::AiStore>>,
+    pub(crate) automation_monitor: crate::automation::diagnostics::Monitor,
     pub(crate) handoffs: Mutex<crate::handoff_rules::Store>,
     pub daemon_id: String,
     pub config: DaemonConfig,
@@ -481,6 +492,7 @@ pub struct DaemonState {
     pub(crate) admission_gate: Mutex<()>,
     pub queue: WorkloadQueue<MonotonicClock>,
     pub ledger: ReservationLedger,
+    pub(crate) model_history: crate::model_history::Store,
     /// Optional GPU inventory provider. No platform provider is enabled by
     /// default; callers must supply verified, stable device identifiers.
     pub gpu_inventory: Mutex<Option<Arc<dyn GpuInventory>>>,
@@ -537,6 +549,9 @@ pub struct DaemonState {
     /// 보고 하나(포커스 하나 + 보이는 세션들) — 연결이 닫히면
     /// [`DaemonState::remove_connection`]이 지운다.
     pub focused_sessions: Mutex<HashMap<ConnectionId, FocusReport>>,
+    // An automation/settings page reports no visible terminals. Remember the
+    // last real terminal until this window actually selects another one.
+    pub last_terminal: Mutex<HashMap<ConnectionId, SessionId>>,
     /// 압력 완화(08 §2)의 결정 코어. 텔레메트리 틱과 `session.relief`가
     /// 공유하며, 락을 쥔 채로 플랫폼을 부르지 않는다(계획 → 락 해제 →
     /// 적용 → 락 → 기록).
@@ -587,6 +602,184 @@ pub trait GpuInventory: Send + Sync {
     }
 }
 
+/// Only this object owns capacity. Allocation tags can outlive it and
+/// retain the detached counters, never the lease or its daemon.
+pub(crate) struct ModelLease {
+    lease: ResourceLease,
+    heap: Arc<HeapCounters>,
+    cpu_ns: AtomicU64,
+    bytes: AtomicU64,
+    unavailable: AtomicBool,
+    polling: AtomicBool,
+    failed: AtomicBool,
+}
+
+fn thread_cpu_ns() -> Option<u64> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: ts points to a writable timespec for this synchronous call.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
+            return (ts.tv_sec as u64)
+                .checked_mul(1_000_000_000)?
+                .checked_add(ts.tv_nsec as u64);
+        }
+    }
+    None
+}
+
+impl ModelLease {
+    pub(crate) fn new(lease: ResourceLease, rss: Option<u64>) -> Self {
+        let heap = Arc::new(HeapCounters::default());
+        lease.track_heap(heap.clone(), rss);
+        Self {
+            lease,
+            heap,
+            cpu_ns: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            unavailable: AtomicBool::new(false),
+            polling: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn remaining(&self) -> Option<std::time::Duration> {
+        let usage = self.lease.usage();
+        usage
+            .options
+            .max_duration
+            .map(|max| max.saturating_sub(usage.active_time))
+    }
+
+    pub(crate) fn outcome(&self, outcome: CallOutcome) {
+        self.lease.call_outcome(outcome);
+    }
+
+    pub(crate) fn bind_proposal(&self, id: &str, session: Option<[u8; 16]>) {
+        if let Some(session) = session {
+            self.lease.bind_session(session);
+        }
+        self.lease
+            .bind_proposal(crate::model_history::proposal_token(id));
+    }
+
+    pub(crate) fn backup(&self, backup: bool) {
+        self.lease.mark_backup(backup);
+    }
+
+    pub(crate) fn model_cost(&self, micros: u64) {
+        self.lease.model_cost(micros);
+    }
+
+    pub(crate) fn model_response(
+        &self,
+        revision: term_core::reservation::ModelRevision,
+        streaming: bool,
+    ) {
+        self.lease.model_response(revision, streaming);
+    }
+
+    pub(crate) fn note_peer(&self, response: &reqwest::Response) {
+        let external = response.url().scheme() == "https"
+            && response
+                .remote_addr()
+                .is_some_and(|a| crate::model_history::capture::study::transport::external(a.ip()));
+        self.lease.note_external_peer(external);
+    }
+
+    pub(crate) fn proof_allows_send(&self, retry: bool) -> bool {
+        self.lease.proof_allows_send(retry)
+    }
+
+    pub(crate) fn refine_gateway(
+        &self,
+        state: &DaemonState,
+        key: term_core::reservation::ModelKey,
+        bytes: usize,
+    ) -> bool {
+        self.lease
+            .revalidate_model(key, bytes as u64, || state.admission_host())
+            .is_ok()
+    }
+
+    pub(crate) fn buffers(&self, bytes: usize) {
+        self.bytes.store(bytes as u64, Ordering::Relaxed);
+        self.publish();
+    }
+
+    fn publish(&self) {
+        let resident_bytes = self.bytes.load(Ordering::Relaxed);
+        let valid = !self.unavailable.load(Ordering::Relaxed);
+        self.lease.record(valid.then(|| UsageSample {
+            cpu_ms: self.cpu_ns.load(Ordering::Relaxed).div_ceil(1_000_000),
+            resident_bytes,
+        }));
+    }
+
+    pub(crate) fn discard_sample(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn measure_result<T, E>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let result = self.measure(f);
+        if result.is_err() {
+            self.discard_sample();
+        }
+        result
+    }
+
+    /// Never span an await with a thread counter. The relay measures
+    /// each poll on whichever runtime worker is actually executing it.
+    pub(crate) fn measure<T>(&self, f: impl FnOnce() -> T) -> T {
+        let before = thread_cpu_ns();
+        let output = crate::heap_accounting::scope(&self.heap, f);
+        match before.and_then(|start| thread_cpu_ns()?.checked_sub(start)) {
+            Some(ns) => {
+                self.cpu_ns.fetch_add(ns, Ordering::Relaxed);
+            }
+            None => self.unavailable.store(true, Ordering::Relaxed),
+        }
+        self.publish();
+        output
+    }
+
+    pub(crate) async fn drive<F: std::future::Future>(
+        lease: Option<&Self>,
+        future: F,
+    ) -> F::Output {
+        let Some(call) = lease else {
+            return future.await;
+        };
+        let mut future = std::pin::pin!(future);
+        call.polling.store(true, Ordering::Relaxed);
+        let output = std::future::poll_fn(|cx| call.measure(|| future.as_mut().poll(cx))).await;
+        call.polling.store(false, Ordering::Relaxed);
+        output
+    }
+}
+
+impl Drop for ModelLease {
+    fn drop(&mut self) {
+        // A cancelled or failed future can leave a partial sample. Never
+        // learn from an unwinding stack or an unfinished timed-out request.
+        if self.polling.load(Ordering::Relaxed) || std::thread::panicking() {
+            self.outcome(CallOutcome::Cancelled);
+        }
+        if self.polling.load(Ordering::Relaxed)
+            || self.failed.load(Ordering::Relaxed)
+            || std::thread::panicking()
+            || self.lease.usage().expired
+        {
+            self.lease.record(None);
+        } else {
+            self.lease.observe_rss(crate::heap_accounting::rss());
+        }
+    }
+}
+
 impl DaemonState {
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
@@ -607,23 +800,34 @@ impl DaemonState {
     // -- connections ---------------------------------------------------------
 
     pub fn register_connection(&self, handle: Arc<ConnHandle>) {
+        let remote = handle.role == ConnRole::Control && remote_origin_matches(&handle.origin, None);
         self.connections
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(handle.conn_id.clone(), handle);
+        if remote {
+            self.notify_remote_changed();
+        }
         self.touch_activity();
     }
 
     pub fn remove_connection(&self, conn_id: &ConnectionId) {
-        self.connections
+        let removed = self.connections
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(conn_id);
+        if removed.is_some_and(|h| h.role == ConnRole::Control && remote_origin_matches(&h.origin, None)) {
+            self.notify_remote_changed();
+        }
         if let Some(missions) = &self.missions {
             missions.drop_connection(conn_id);
         }
         // 닫힌 창은 아무것도 보고 있지 않다(08 §1): 그 연결의 포커스만
         // 지운다 — 다른 창의 포커스는 그대로다.
+        self.last_terminal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(conn_id);
         let had_focus = self
             .focused_sessions
             .lock()
@@ -676,6 +880,26 @@ impl DaemonState {
         focused: Option<SessionId>,
         visible: Vec<SessionId>,
     ) -> bool {
+        if let Some(next) = &focused {
+            let previous = self
+                .last_terminal
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(conn.clone(), next.clone());
+            if let Some(old) = previous.filter(|old| old != next) {
+                if let Some(session) = self.session(&old) {
+                    // A read-only observer switching tabs cannot stop the writer.
+                    let owner = session
+                        .owner_view
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if owner.is_none_or(|id| Self::views_for_conn(&session, conn).contains(&id)) {
+                        crate::automation::note_focus_left(&session);
+                    }
+                }
+            }
+        }
         let mut reports = self
             .focused_sessions
             .lock()
@@ -687,6 +911,10 @@ impl DaemonState {
     /// 포커스·보이는 목록에서 지운다 — 스냅샷이 죽은 세션을 포커스로
     /// 광고하면 안 된다.
     pub fn clear_focus_for_session(&self, session_id: &SessionId) {
+        self.last_terminal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, id| id != session_id);
         let mut reports = self
             .focused_sessions
             .lock()
@@ -818,6 +1046,19 @@ impl DaemonState {
         for handle in conns.values() {
             if handle.role == ConnRole::Data && handle.linked_control.as_ref() == Some(control) {
                 handle.close();
+            }
+        }
+    }
+
+    /// Local settings clients re-read status. Never put an invitation on the event bus.
+    pub(crate) fn notify_remote_changed(&self) {
+        let Ok(frame) = encode_event(RpcEventKind::RemoteStateChanged, serde_json::json!({})) else {
+            return;
+        };
+        let conns = self.connections.lock().unwrap_or_else(|p| p.into_inner());
+        for handle in conns.values() {
+            if handle.role == ConnRole::Control && matches!(&handle.origin, crate::ipc::Origin::Local) {
+                handle.send_coalesced(3, frame.clone());
             }
         }
     }
@@ -1221,6 +1462,53 @@ impl DaemonState {
         self.broadcast_control(RpcEventKind::QueueChanged, payload);
     }
 
+    pub(crate) fn acquire_call(
+        &self,
+        waiter: &mut ResourceWaiter,
+        class: ResourceClass,
+        model: Option<term_core::reservation::ModelKey>,
+        max_duration: Option<std::time::Duration>,
+    ) -> Result<ModelLease, String> {
+        let priority = match class {
+            ResourceClass::Summary => Priority(2),
+            ResourceClass::Gateway => Priority(0),
+            _ => Priority(1),
+        };
+        waiter.set_options(ReservationOptions {
+            priority,
+            max_duration,
+            class,
+        });
+        let rss = crate::heap_accounting::rss();
+        let lease = if let Some(key) = model {
+            waiter.acquire_model(key, rss.is_some(), || self.admission_host())
+        } else {
+            // Gateway model selection happens after reading the body.
+            let request = if class == ResourceClass::Gateway {
+                term_core::AdmissionRequest {
+                    reservation_bytes: COLD_CALL_BYTES,
+                    cpu_slots: 1,
+                }
+            } else {
+                let mut request = self.ledger.estimate(class);
+                if rss.is_none() {
+                    request.reservation_bytes = request.reservation_bytes.max(COLD_CALL_BYTES);
+                }
+                request
+            };
+            waiter.acquire(request, || self.admission_host())
+        }
+        .map_err(|reason| format!("model call deferred ({reason:?})"))?;
+        if model.is_some() {
+            lease.call_outcome(CallOutcome::NotSent);
+        }
+        Ok(ModelLease::new(lease, rss))
+    }
+
+    pub(crate) fn model_lease(&self) -> Result<ModelLease, String> {
+        self.acquire_call(&mut self.ledger.waiter(), ResourceClass::Probe, None, None)
+    }
+
     /// Current admission host facts from the live telemetry sample.
     pub fn admission_host(&self) -> term_core::AdmissionHost {
         let (sample, at) = self.host.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -1333,6 +1621,166 @@ fn coalesce_entity_field(kind: RpcEventKind) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call_ledger() -> ReservationLedger {
+        ReservationLedger::new(term_core::AdmissionConfig {
+            managed_concurrency: 2,
+            logical_cpus: 8,
+            telemetry_stale_ms: 3000,
+            host_reserve_min_bytes: 1 << 30,
+            host_reserve_percent: 15,
+            managed_budget_percent: 50,
+        })
+    }
+
+    fn reserve_call(
+        ledger: &ReservationLedger,
+        max_duration: Option<std::time::Duration>,
+    ) -> ModelLease {
+        let class = ResourceClass::Gateway;
+        ModelLease::new(
+            ledger
+                .waiter()
+                .with_options(ReservationOptions {
+                    class,
+                    max_duration,
+                    ..Default::default()
+                })
+                .acquire(ledger.estimate(class), || term_core::AdmissionHost {
+                    total_bytes: 16 << 30,
+                    available_bytes: Some(12 << 30),
+                    sample_age_ms: 0,
+                    reconciliation_required: false,
+                    pressure: PressureLevel::Normal,
+                })
+                .unwrap(),
+            crate::heap_accounting::rss(),
+        )
+    }
+
+    #[tokio::test]
+    async fn heap_telemetry_failure_releases_on_success_error_abort_and_expiry() {
+        use std::time::Duration;
+        let ledger = call_ledger();
+        let fail = |call: &ModelLease| {
+            call.heap.invalidate();
+            call.lease.observe_rss(crate::heap_accounting::read_rss(|| {
+                panic!("RSS read failed")
+            }));
+        };
+        for result in [Ok(()), Err("request failure")] {
+            let call = reserve_call(&ledger, None);
+            fail(&call);
+            assert_eq!(call.measure_result(|| result), result);
+            assert!(call.lease.usage().heap.unwrap().fallback);
+            drop(call);
+            assert_eq!(ledger.active_count(), 0);
+        }
+        let call = reserve_call(&ledger, None);
+        fail(&call);
+        let task = tokio::spawn(async move {
+            ModelLease::drive(Some(&call), std::future::pending::<()>()).await;
+        });
+        tokio::task::yield_now().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(ledger.active_count(), 0);
+
+        let limit = Duration::from_millis(10);
+        let call = reserve_call(&ledger, Some(limit));
+        fail(&call);
+        let timeout = tokio::time::timeout(
+            limit,
+            ModelLease::drive(Some(&call), std::future::pending::<()>()),
+        )
+        .await;
+        assert!(timeout.is_err() && call.lease.usage().expired);
+        drop(call);
+        assert_eq!(ledger.active_count(), 0);
+        assert_eq!(ledger.prediction_stats(ResourceClass::Gateway).samples, 0);
+        assert_eq!(
+            ledger.estimate(ResourceClass::Gateway).reservation_bytes,
+            COLD_CALL_BYTES
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn transient_heap_peak_without_buffer_reports_drives_the_next_reservation() {
+        let ledger = call_ledger();
+        let call = reserve_call(&ledger, None);
+        let block = call.measure(|| {
+            let data = vec![17u8; 6 << 20];
+            std::hint::black_box(&data);
+            assert_eq!(
+                call.lease.usage().heap.unwrap().current_bytes,
+                Some(6 << 20)
+            );
+            data
+        });
+        drop(block);
+        let usage = call.lease.usage().heap.unwrap();
+        assert_eq!(usage.current_bytes, Some(0));
+        assert!(usage.process_rss_bytes.is_some_and(|n| n > 0));
+        drop(call);
+        assert_eq!(
+            ledger
+                .prediction_stats(ResourceClass::Gateway)
+                .last_observed_bytes,
+            6 << 20
+        );
+        assert_eq!(
+            ledger.estimate(ResourceClass::Gateway).reservation_bytes,
+            (6 << 20) * 5 / 4
+        );
+        assert_eq!(ledger.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_calls_account_separately_and_abort_releases_only_its_owner() {
+        let ledger = call_ledger();
+        let class = ResourceClass::Gateway;
+        let reserve = || reserve_call(&ledger, None);
+        let first = reserve();
+        let second = reserve();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let job = tokio::spawn(async move {
+            ModelLease::drive(Some(&first), async {
+                first.buffers(96 << 20);
+                tx.send(()).unwrap();
+                std::future::pending::<()>().await
+            })
+            .await;
+        });
+        rx.await.unwrap();
+        ModelLease::drive(Some(&second), async {
+            second.buffers(8 << 20);
+            tokio::task::yield_now().await;
+        })
+        .await;
+        assert_eq!(ledger.active_count(), 2);
+        if thread_cpu_ns().is_some() {
+            let mut sizes: Vec<_> = ledger
+                .active_workloads()
+                .iter()
+                .map(|w| {
+                    assert_eq!(w.resident_bytes, None, "shared RSS must not grant headroom");
+                    w.reservation_bytes
+                })
+                .collect();
+            sizes.sort_unstable();
+            assert_eq!(sizes, [32 << 20, 96 << 20]);
+        }
+        job.abort();
+        assert!(job.await.unwrap_err().is_cancelled());
+        assert_eq!(ledger.active_count(), 1);
+        assert_eq!(ledger.estimate(class).reservation_bytes, 32 << 20);
+        drop(second);
+        assert_eq!(ledger.active_count(), 0);
+        if thread_cpu_ns().is_some() {
+            assert_eq!(ledger.estimate(class).reservation_bytes, 10 << 20);
+        }
+    }
 
     #[test]
     fn revision_counter_is_monotonic() {

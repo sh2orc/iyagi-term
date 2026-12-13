@@ -8,6 +8,7 @@
  * tab entry quarantines only that tab; the others still restore.
  */
 
+import { metadataText, safeEnvironment, safePath, scrollOffset } from "./metadata";
 import type { PaneMeta, TabState } from "./workbenchStore";
 import { RESERVED_LAUNCH_UNCERTAIN_MESSAGE } from "../features/terminal/reservedLaunchSafety";
 import { validPlacementCpuSlots, validPlacementMemoryBytes } from "../features/terminal/hostPlacement";
@@ -19,7 +20,7 @@ export const WORKSPACE_STORAGE_KEY = "iyagi.workspace.v1";
 export const WORKSPACE_STORAGE_KEY_V2 = "iyagi.workspace.v2";
 export const WORKSPACE_STORAGE_KEY_V3 = "iyagi.workspace.v3";
 /** 저장과 복원에 같은 한도를 써서 읽을 수 없는 데이터로 이전 저장을 덮지 않는다. */
-const MAX_WORKSPACE_LENGTH = 512_000;
+export const MAX_WORKSPACE_LENGTH = 512_000;
 // Older readers reject non-boolean placement modes instead of silently
 // restoring a CPU-constrained pane with the default reservation.
 const CPU_SLOTS_PLACEMENT = "cpu-slots-v1";
@@ -37,7 +38,7 @@ export interface SavedWorkspace {
 }
 // User-entered titles are bounded by the workspace size when saved and read.
 const nonEmptyText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
-const validId = (value: unknown): value is string => nonEmptyText(value) && value.length <= 4096;
+const validId = (value: unknown): value is string => nonEmptyText(value) && value.length <= 4096 && metadataText(value) === value;
 
 /**
  * 저장되는 탭 표현(05 §2): terminal은 id/title/root(직접 바꾼 이름이면
@@ -50,22 +51,39 @@ export type PersistedTab =
   | { kind: "mission"; id: string; missionId: string }
   | { kind: "agent-view"; id: string; missionId: string; taskId: string };
 
-/** Only layout and session references are stored: never terminal output or env. */
+function safeResume(value: unknown) {
+  const info = decodeResumeInfo(value);
+  if (!info || !safePath(info.cwd) || !safePath(info.agentSessionId)) return null;
+  // A checkpoint is data, never authority to execute a saved binary.
+  // Resolve the CLI again from daemon records or trusted discovery.
+  return { ...info, title: info.title && metadataText(info.title), program: null, recordId: safePath(info.recordId) };
+}
+
+/** Only explicit metadata. No terminal contents, arbitrary env or command arguments. */
 export function encodeWorkspace(state: SavedWorkspace): string {
+  const requireId = (id: string) => {
+    if (metadataText(id) !== id) throw Error("Unsafe workspace reference");
+  };
   const panes: Record<string, Omit<PaneMeta, "reservedPlacement"> & { reservedPlacement?: boolean | typeof CPU_SLOTS_PLACEMENT | typeof GPU_PLACEMENT | typeof MEMORY_PLACEMENT | typeof DISK_PLACEMENT | typeof GPU_MEMORY_PLACEMENT | typeof GPU_DISK_PLACEMENT }> = Object.create(null);
   const prune = (node: SplitNode): SplitNode | null => {
+    requireId(node.id);
     if (node.kind === "leaf") {
       const pane = state.panes[node.id];
       if (!pane) return null;
-      const resume = decodeResumeInfo(pane.resume);
+      const resume = safeResume(pane.resume);
       const hasSession = Boolean(pane.sessionId && pane.workloadId);
       const uncertain = pane.reservedPlacement === true && pane.reservedLaunchUncertain === true;
       if (!hasSession && !resume && !uncertain) return null;
+      requireId(pane.viewId);
+      if (pane.hostId) requireId(pane.hostId);
+      if (hasSession) { requireId(pane.sessionId!); requireId(pane.workloadId!); }
       panes[node.id] = {
-        leafId: pane.leafId, viewId: pane.viewId, ...(pane.hostId && pane.hostId !== "local" ? { hostId: pane.hostId } : {}),
+        leafId: node.id, viewId: pane.viewId, ...(pane.hostId && pane.hostId !== "local" ? { hostId: pane.hostId } : {}),
         sessionId: hasSession ? pane.sessionId : null,
         workloadId: hasSession ? pane.workloadId : null,
-        title: persistedTitle(pane.title), cwd: pane.cwd, resume,
+        title: metadataText(persistedTitle(pane.title)), cwd: safePath(pane.cwd), resume,
+        ...(pane.environment ? { environment: safeEnvironment(pane.environment) } : {}),
+        ...(scrollOffset(pane.scrollOffset) ? { scrollOffset: pane.scrollOffset } : {}),
         ...(pane.reservedPlacement ? { reservedPlacement: pane.reservedDiskBytes !== undefined ? (pane.reservedGpu ? GPU_DISK_PLACEMENT : DISK_PLACEMENT) : pane.reservedMemoryBytes !== undefined ? (pane.reservedGpu ? GPU_MEMORY_PLACEMENT : MEMORY_PLACEMENT) : pane.reservedGpu ? GPU_PLACEMENT : pane.reservedCpuSlots !== undefined ? CPU_SLOTS_PLACEMENT : true } : {}),
         ...(pane.reservedArchitecture ? { reservedArchitecture: pane.reservedArchitecture } : {}),
         ...(pane.reservedCpuSlots !== undefined ? { reservedCpuSlots: pane.reservedCpuSlots } : {}),
@@ -77,22 +95,25 @@ export function encodeWorkspace(state: SavedWorkspace): string {
         backgroundColor: pane.backgroundColor ?? null,
         usage: null, error: uncertain ? RESERVED_LAUNCH_UNCERTAIN_MESSAGE : null, flowBlocked: false, phase: uncertain ? "failed" : hasSession ? "replaying" : "exited",
       };
-      return { ...node, session_id: pane.sessionId, ...(pane.hostId && pane.hostId !== "local" ? { host_id: pane.hostId } : {}) };
+      return { kind: "leaf", id: node.id, view_id: pane.viewId, session_id: hasSession ? pane.sessionId : null, ...(pane.hostId && pane.hostId !== "local" ? { host_id: pane.hostId } : {}) };
     }
     const first = prune(node.first), second = prune(node.second);
-    return first && second ? { ...node, first, second } : first ?? second;
+    return first && second ? { kind: "split", id: node.id, axis: node.axis, ratio: node.ratio, first, second } : first ?? second;
   };
   const tabs = state.tabs.flatMap((tab): PersistedTab[] => {
+    requireId(tab.id);
+    if (tab.kind !== "terminal") requireId(tab.missionId);
+    if (tab.kind === "agent-view") requireId(tab.taskId);
     if (tab.kind === "mission") return [{ kind: "mission", id: tab.id, missionId: tab.missionId }];
     if (tab.kind === "agent-view") return [{ kind: "agent-view", id: tab.id, missionId: tab.missionId, taskId: tab.taskId }];
     const root = tab.root ? prune(tab.root) : null;
     // A group made empty on purpose ("+ 새 그룹") has no tree and is kept; a tree with nothing left to restore is not.
     if (tab.root && !root) return [];
-    return [{ kind: "terminal", id: tab.id, title: tab.title, root, ...(tab.titleEdited ? { titleEdited: true as const } : {}) }];
+    return [{ kind: "terminal", id: tab.id, title: metadataText(tab.title), root, ...(tab.titleEdited ? { titleEdited: true as const } : {}) }];
   });
-  const activeTab = state.tabs.find(tab => tab.id === state.activeTabId) ?? null;
-  const focusedLeafId = activeTab?.kind === "terminal" ? state.focusedLeafId : null;
-  return JSON.stringify({ version: 3, tabs, panes, activeTabId: state.activeTabId, focusedLeafId });
+  const activeTab = tabs.find(tab => tab.id === state.activeTabId) ?? tabs[0];
+  const focusedLeafId = activeTab?.kind === "terminal" && activeTab.root && state.focusedLeafId && leaves(activeTab.root).includes(state.focusedLeafId) ? state.focusedLeafId : null;
+  return JSON.stringify({ version: 3, tabs, panes, activeTabId: activeTab?.id ?? null, focusedLeafId });
 }
 
 /**
@@ -102,7 +123,7 @@ export function encodeWorkspace(state: SavedWorkspace): string {
  * exceed the daemon's concurrent-session limit.
  */
 function makeDecoder(value: {
-  panes: Record<string, { sessionId: unknown; workloadId: unknown; viewId: unknown; hostId?: unknown; title: unknown; cwd: unknown; resume?: unknown; backgroundColor?: unknown; reservedPlacement?: unknown; reservedArchitecture?: unknown; reservedCpuSlots?: unknown; reservedGpu?: unknown; reservedMemoryBytes?: unknown; reservedDiskBytes?: unknown; reservedLaunchUncertain?: unknown }>;
+  panes: Record<string, { sessionId: unknown; workloadId: unknown; viewId: unknown; hostId?: unknown; title: unknown; cwd: unknown; environment?: unknown; scrollOffset?: unknown; resume?: unknown; backgroundColor?: unknown; reservedPlacement?: unknown; reservedArchitecture?: unknown; reservedCpuSlots?: unknown; reservedGpu?: unknown; reservedMemoryBytes?: unknown; reservedDiskBytes?: unknown; reservedLaunchUncertain?: unknown }>;
 }) {
   const panes: Record<string, PaneMeta> = Object.create(null);
   const ids = new Set<string>(), sessions = new Set<string>(), views = new Set<string>();
@@ -123,7 +144,7 @@ function makeDecoder(value: {
       if (n.kind === "leaf") {
         if (++leafCount > MAX_PANES_PER_TAB) throw new Error("too many panes");
         const p = Object.prototype.hasOwnProperty.call(value.panes, n.id) ? value.panes[n.id] : undefined;
-        const resume = decodeResumeInfo(p?.resume);
+        const resume = safeResume(p?.resume);
         if (p?.hostId != null && !validId(p.hostId)) throw new Error("invalid host");
         const memoryPlacement = p?.reservedPlacement === MEMORY_PLACEMENT || p?.reservedPlacement === GPU_MEMORY_PLACEMENT;
         const diskPlacement = p?.reservedPlacement === DISK_PLACEMENT || p?.reservedPlacement === GPU_DISK_PLACEMENT;
@@ -151,7 +172,9 @@ function makeDecoder(value: {
           sessionIds.push(scopedSession);
         }
         // 완화 상태(08 §2)는 저장하지 않는다 — 데몬 상태라 첫 snapshot이 정한다.
-        panes[n.id] = { leafId: n.id, viewId: p.viewId, ...(p.hostId != null ? { hostId } : {}), ...(reservedPlacement ? { reservedPlacement: true } : {}), ...(p.reservedArchitecture === "aarch64" || p.reservedArchitecture === "x86_64" ? { reservedArchitecture: p.reservedArchitecture } : {}), ...(validPlacementCpuSlots(p.reservedCpuSlots) ? { reservedCpuSlots: p.reservedCpuSlots } : {}), ...(p.reservedGpu === true ? { reservedGpu: true } : {}), ...(validPlacementMemoryBytes(p.reservedMemoryBytes) ? { reservedMemoryBytes: p.reservedMemoryBytes } : {}), ...(validPlacementMemoryBytes(p.reservedDiskBytes) ? { reservedDiskBytes: p.reservedDiskBytes } : {}), ...(p.reservedLaunchUncertain === true ? { reservedLaunchUncertain: true } : {}), sessionId, workloadId, title: p.title, cwd: typeof p.cwd === "string" ? p.cwd : null, resume, phase: p.reservedLaunchUncertain === true ? "failed" : sessionId ? "replaying" : "exited", error: p.reservedLaunchUncertain === true ? RESERVED_LAUNCH_UNCERTAIN_MESSAGE : null, usage: null, flowBlocked: false, relief: { kind: "NONE" }, protected: false, backgroundColor: /^#[0-9a-fA-F]{6}$/.test(String(p.backgroundColor)) ? String(p.backgroundColor).toLowerCase() : null };
+        panes[n.id] = { leafId: n.id, viewId: p.viewId, ...(p.hostId != null ? { hostId } : {}), ...(reservedPlacement ? { reservedPlacement: true } : {}), ...(p.reservedArchitecture === "aarch64" || p.reservedArchitecture === "x86_64" ? { reservedArchitecture: p.reservedArchitecture } : {}), ...(validPlacementCpuSlots(p.reservedCpuSlots) ? { reservedCpuSlots: p.reservedCpuSlots } : {}), ...(p.reservedGpu === true ? { reservedGpu: true } : {}), ...(validPlacementMemoryBytes(p.reservedMemoryBytes) ? { reservedMemoryBytes: p.reservedMemoryBytes } : {}), ...(validPlacementMemoryBytes(p.reservedDiskBytes) ? { reservedDiskBytes: p.reservedDiskBytes } : {}), ...(p.reservedLaunchUncertain === true ? { reservedLaunchUncertain: true } : {}), sessionId, workloadId, title: metadataText(p.title), cwd: safePath(p.cwd), resume,
+          ...(p.environment ? { environment: safeEnvironment(p.environment) } : {}),
+          ...(scrollOffset(p.scrollOffset) ? { scrollOffset: scrollOffset(p.scrollOffset) } : {}), phase: p.reservedLaunchUncertain === true ? "failed" : sessionId ? "replaying" : "exited", error: p.reservedLaunchUncertain === true ? RESERVED_LAUNCH_UNCERTAIN_MESSAGE : null, usage: null, flowBlocked: false, relief: { kind: "NONE" }, protected: false, backgroundColor: /^#[0-9a-fA-F]{6}$/.test(String(p.backgroundColor)) ? String(p.backgroundColor).toLowerCase() : null };
         paneIds.push(n.id);
         return { kind: "leaf", id: n.id, view_id: p.viewId, session_id: sessionId, ...(p.hostId != null ? { host_id: hostId } : {}) };
       }
@@ -178,7 +201,7 @@ export function decodeWorkspaceV1(raw: string | null): SavedWorkspace | null {
       tabIds.add(tab.id);
       const root = tab.root === null ? null : node(tab.root);
       // v1에는 kind가 없다 — 전부 terminal로 migration한다(id/title/root/pane 보존).
-      return { kind: "terminal", id: tab.id, title: tab.title, root };
+      return { kind: "terminal", id: tab.id, title: metadataText(tab.title), root };
     });
     const activeTab = tabs.find((tab: TabState) => tab.id === value.activeTabId) ?? tabs[0];
     const root = activeTab?.kind === "terminal" ? activeTab.root : null;
@@ -221,7 +244,7 @@ export function decodeWorkspace(raw: string | null): SavedWorkspace | null {
         if (entry?.kind !== "terminal" || !validId(entry.id) || tabIds.has(entry.id) || !nonEmptyText(entry.title)) throw new Error("invalid tab");
         const root = entry.root === null ? null : node(entry.root);
         tabIds.add(entry.id);
-        tabs.push({ kind: "terminal", id: entry.id, title: entry.title, root, ...(entry.titleEdited === true ? { titleEdited: true } : {}) });
+        tabs.push({ kind: "terminal", id: entry.id, title: metadataText(entry.title), root, ...(entry.titleEdited === true ? { titleEdited: true } : {}) });
       } catch {
         // 격리(05 §2): 잘못된 탭 하나만 버리고 나머지는 복원한다.
         rollback(mark);
@@ -234,9 +257,24 @@ export function decodeWorkspace(raw: string | null): SavedWorkspace | null {
   } catch { return null; }
 }
 
-/** Read order: v3 → v2 → valid v1 → empty. Older keys are never auto-deleted. */
+export const PROJECT_POINTER = "iyagi.project.active";
+export function currentProject(): { id: string; revision: string | null; fingerprint?: string } {
+  let pointer;
+  try { pointer = JSON.parse(localStorage.getItem(PROJECT_POINTER) ?? "null"); }
+  catch { return { id: "default", revision: null }; }
+  if (pointer && (pointer.id === "default" || (typeof pointer.id === "string" &&
+    /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(pointer.id))) &&
+    typeof pointer.revision === "string") return pointer;
+  return { id: "default", revision: null };
+}
+
+export const projectKey = (id: string) => id === "default" ? WORKSPACE_STORAGE_KEY_V3 : WORKSPACE_STORAGE_KEY_V3 + "." + id;
+let activeId = "default";
+/** Read order for the default project: v3 → v2 → valid v1 → empty. */
 export function readWorkspace(): SavedWorkspace | null {
   try {
+    activeId = currentProject().id;
+    if (activeId !== "default") return decodeWorkspace(localStorage.getItem(projectKey(activeId)));
     return decodeWorkspace(localStorage.getItem(WORKSPACE_STORAGE_KEY_V3))
       ?? decodeWorkspace(localStorage.getItem(WORKSPACE_STORAGE_KEY_V2))
       ?? decodeWorkspaceV1(localStorage.getItem(WORKSPACE_STORAGE_KEY));
@@ -268,19 +306,39 @@ function reportSaveIssue(issue: WorkspaceSaveIssue | null): void {
   }
 }
 
+let switching = false;
+const listeners = new Set<(raw: string) => void>();
+export function onWorkspaceSaved(listener: (raw: string) => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+// The old page may still receive PTY events while the browser navigates.
+export function switchWorkspace(raw: string, id: string, revision: string, fingerprint?: string): void {
+  localStorage.setItem(projectKey(id), raw);
+  localStorage.setItem(PROJECT_POINTER, JSON.stringify({ id, revision, fingerprint }));
+  switching = true;
+}
+
 export function saveWorkspace(state: SavedWorkspace): void {
   try {
+    if (switching) return;
+    if (state.tabs.length > 1024 || Object.keys(state.panes).length > 1024 || Object.values(state.panes).some(p => (p.cwd?.length ?? 0) > 4096)) {
+      reportSaveIssue("too-large");
+      return;
+    }
     const encoded = encodeWorkspace(state);
     // 지나치게 큰 현재 상태를 쓰면 다음 실행 때 복원기가 통째로 거절한다.
     // 마지막으로 복원 가능한 저장본을 보존한다(저장소 용량 오류와 같은 처리).
-    if (encoded.length > MAX_WORKSPACE_LENGTH) {
+    if (encoded.length > MAX_WORKSPACE_LENGTH || (encoded.length > MAX_WORKSPACE_LENGTH / 3 && new TextEncoder().encode(encoded).length > MAX_WORKSPACE_LENGTH)) {
       reportSaveIssue("too-large");
       return;
     }
     // 실패 후에는 같은 상태라도 실제로 다시 써 저장소 복구를 확인한다.
     if (encoded !== lastSaved || saveIssue !== null) {
-      localStorage.setItem(WORKSPACE_STORAGE_KEY_V3, encoded);
+      localStorage.setItem(projectKey(activeId), encoded);
       lastSaved = encoded;
+      for (const notify of listeners) notify(encoded);
     }
     const { tabs, panes, activeTabId, focusedLeafId } = state;
     lastSavedInputs = { tabs, panes, activeTabId, focusedLeafId };
@@ -300,7 +358,7 @@ let lastWriteAt = 0;
 
 // encodeWorkspace가 pane에서 읽는 원본 필드. 자원 표본은 이 값들을 바꾸지 않는다.
 const savedPaneFields = [
-  "leafId", "viewId", "hostId", "sessionId", "workloadId", "title", "cwd", "resume", "backgroundColor", "reservedPlacement", "reservedArchitecture", "reservedCpuSlots", "reservedGpu", "reservedMemoryBytes", "reservedDiskBytes", "reservedLaunchUncertain",
+  "leafId", "viewId", "hostId", "sessionId", "workloadId", "title", "cwd", "resume", "environment", "scrollOffset", "backgroundColor", "reservedPlacement", "reservedArchitecture", "reservedCpuSlots", "reservedGpu", "reservedMemoryBytes", "reservedDiskBytes", "reservedLaunchUncertain",
 ] as const satisfies readonly (keyof PaneMeta)[];
 
 /**

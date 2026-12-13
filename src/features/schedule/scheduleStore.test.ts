@@ -91,6 +91,20 @@ describe("useScheduleStore.refresh", () => {
     expect(useScheduleStore.getState().loadError).toBe(false);
   });
 
+  it("동일한 목록은 재사용하고 시도 횟수만 바뀌어도 반영한다", async () => {
+    const previous = [command()];
+    useScheduleStore.setState({ items: previous });
+    let attempts = 0;
+    const { refresh } = useScheduleStore.getState();
+    const client = { scheduleList: async () => [command({ attempts })] };
+    await refresh(client);
+    expect(useScheduleStore.getState().items).toBe(previous);
+    attempts = 1;
+    await refresh(client);
+    expect(useScheduleStore.getState().items[0].attempts).toBe(1);
+    expect(previous[0].attempts).toBe(0);
+  });
+
   it("조회에 실패하면 기존 예약을 보존하고 오류 상태를 알린다", async () => {
     const previous = [command()];
     useScheduleStore.setState({ items: previous });

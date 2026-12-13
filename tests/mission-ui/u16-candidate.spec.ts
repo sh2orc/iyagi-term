@@ -22,7 +22,7 @@ async function checkAll(section: Locator): Promise<void> {
   }
 }
 
-test("결과 검토에서 키보드로 첫 20개 밖의 삭제 파일을 찾고 새 후보의 전체 목록으로 돌아간다", async ({ page }) => {
+test("결과 검토에서 키보드로 첫 20개 밖의 삭제 파일을 찾고 새 후보의 전체 목록으로 돌아간다", async ({ page, browserName }) => {
   const missionId = await seedAndOpen(page, { agents: 1 });
   const { candidateId } = await harnessStageForAcceptance(page, missionId);
   await page.evaluate(async ({ missionId, candidateId }) => {
@@ -43,7 +43,7 @@ test("결과 검토에서 키보드로 첫 20개 밖의 삭제 파일을 찾고 
   const files = page.getByTestId("result-file");
   await expect(filter).toBeVisible();
   await expect(files).toHaveCount(20);
-  await filter.getByRole("button", { name: "수정 (20)" }).press("Tab");
+  await filter.getByRole("button", { name: "수정 (20)" }).press(browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab");
   await expect(deleted).toBeFocused();
   await page.keyboard.press("Space");
   await expect(deleted).toHaveAttribute("aria-pressed", "true");

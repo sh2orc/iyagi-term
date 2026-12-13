@@ -55,7 +55,7 @@ it("retains large snapshot and clear sequences through storage and reconnect", a
   const store = createMemorySnapshotStore();
   const snapshot = {
     sessionId: "session", seq: "9007199254740993", clearMark: "9007199254740992",
-    cols: 80, rows: 24, data: "screen", terminalTitle: null, historyRebuilder: false, savedAt: 1,
+    cols: 80, rows: 24, data: "screen", terminalTitle: null, mcodeStatus: null, historyRebuilder: false, savedAt: 1,
   };
   const pending: Array<() => void> = [];
   const writes: string[] = [];

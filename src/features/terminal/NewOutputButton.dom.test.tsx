@@ -34,7 +34,7 @@ describe("NewOutputButton", () => {
     active.viewportY = active.baseY;
     for (const listener of scroll) listener();
   });
-  const fire = (listeners: Listener[]) => act(() => { for (const listener of [...listeners]) listener(); });
+  const fire = (listeners: Listener[]) => act(() => { for (const listener of Array.from(listeners)) listener(); });
   const subscribe = (list: Listener[]) => (listener: Listener) => {
     list.push(listener);
     return { dispose: () => list.splice(list.indexOf(listener), 1) };

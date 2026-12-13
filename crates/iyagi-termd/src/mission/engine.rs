@@ -5,12 +5,13 @@
 //! adapter terminal outcomes back onto tasks. Messages and decisions (O12)
 //! share the same transaction discipline.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use term_contracts::ids::U64String;
+use term_contracts::launch::{Enforcement, LaunchPolicy};
 use term_contracts::mission::error::{MissionErrorCode, MissionErrorDetails, MissionRpcError};
 use term_contracts::mission::types::{
     Binding, Decision, DecisionKind, DecisionOption, DecisionState, Entity, Id, Message,
@@ -18,8 +19,11 @@ use term_contracts::mission::types::{
     TaskState,
 };
 use term_contracts::snapshot::QueueReason;
-use term_core::mission::scheduler::{self, CapLimits, MissionSlice, SkipReason};
-use term_core::AdmissionRequest;
+use term_core::mission::scheduler::{self, CapLimits, DispatchOutcome, MissionSlice, SkipReason};
+use term_core::{
+    reservation::{DispatchPolicy, Offer, ResourceLease, ResourceWaiter, SloViolation},
+    AdmissionRequest,
+};
 use term_storage::mission::types::OutboxOperation;
 use term_storage::mission::types::{ApplyMissionTransition, ApplyMode, OutboxIntent};
 
@@ -32,13 +36,14 @@ pub(super) const ADJUST_LIMITS: &str = "adjust_limits";
 /// `(free, floor)` bytes of the disk under the workspaces; see [`HostAdmission::with_disk`].
 type DiskProbe = Box<dyn Fn() -> Option<(u64, u64)> + Send + Sync>;
 
-/// Host admission asked before a Run is created (02 §6 step 5). The exec
-/// ledger still reserves at spawn; asking first keeps a task `ready` instead
-/// of spending an attempt on a launch the host would refuse (02 §3).
+/// Pending leases move to the execution ledger after durable dispatch.
+/// Only tasks still waiting for resources keep a place in the shared queue.
 pub struct HostAdmission {
-    supervisor: Arc<crate::exec::ExecSupervisor>,
+    pub(super) supervisor: Arc<crate::exec::ExecSupervisor>,
     disk: Option<DiskProbe>,
     waiting: Option<WaitReason>,
+    waiters: HashMap<Id, ResourceWaiter>,
+    pub(super) deferred_runs: HashSet<Id>,
 }
 
 impl HostAdmission {
@@ -47,6 +52,8 @@ impl HostAdmission {
             supervisor,
             disk: None,
             waiting: None,
+            waiters: HashMap::new(),
+            deferred_runs: HashSet::new(),
         }
     }
 
@@ -73,6 +80,7 @@ impl HostAdmission {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitReason {
     Exec(QueueReason),
+    Slo(SloViolation),
     Disk { free_bytes: u64 },
 }
 
@@ -93,6 +101,14 @@ impl HostWait {
         let mut wire = json!({"active": self.active, "need_bytes": self.need_bytes.to_string()});
         match self.reason {
             WaitReason::Exec(reason) => wire["reason"] = json!(reason),
+            WaitReason::Slo(reason) => {
+                wire["reason"] = json!(match reason {
+                    SloViolation::Cost => "WAIT_SLO_COST",
+                    SloViolation::Throughput => "WAIT_SLO_THROUGHPUT",
+                    SloViolation::Quality => "WAIT_SLO_QUALITY",
+                    SloViolation::Memory => "WAIT_SLO_MEMORY",
+                })
+            }
             WaitReason::Disk { free_bytes } => {
                 wire["reason"] = json!("WAIT_DISK_HEADROOM");
                 wire["free_bytes"] = json!(free_bytes.to_string());
@@ -102,41 +118,91 @@ impl HostWait {
     }
 }
 
-/// One dispatch pass's view of the host: the ledger plus launches committed
-/// but not spawned yet, which the ledger only learns of at spawn.
 struct HostGate {
     supervisor: Arc<crate::exec::ExecSupervisor>,
-    pending: Vec<AdmissionRequest>,
-    /// `(free, floor)` read once per pass; see [`HostAdmission::with_disk`].
+    previous: HashMap<Id, ResourceWaiter>,
+    waiting: HashMap<Id, ResourceWaiter>,
     disk_short: Option<(u64, u64)>,
     held: Option<HostWait>,
 }
 
+/// Runs store per-attempt wall time with approval waits removed. Never
+/// write the carried balance back into a new Run or it will be counted twice.
+pub(super) fn spent_ms(runs: &[Run], task: &Id) -> u64 {
+    runs.iter()
+        .filter(|run| &run.task_id == task)
+        .fold(0_u64, |sum, run| {
+            sum.saturating_add(run.active_time_ms.get())
+        })
+}
+
+pub(super) fn remaining_ms(snapshot: &super::workflow::MissionEntities, task: &Id) -> u64 {
+    snapshot
+        .mission
+        .policy
+        .run_time_limit_ms
+        .get()
+        .saturating_sub(spent_ms(&snapshot.runs, task))
+}
+
+pub(super) fn require_remaining(
+    snapshot: &super::workflow::MissionEntities,
+    run: &Run,
+) -> Result<(), MissionRpcError> {
+    if remaining_ms(snapshot, &run.task_id) == 0 {
+        return Err(MissionRpcError::new(
+            MissionErrorCode::BudgetExceeded,
+            "task execution deadline exhausted",
+        ));
+    }
+    Ok(())
+}
+
 impl HostGate {
-    fn admit(&mut self, request: AdmissionRequest) -> bool {
+    // An impossible request still reaches the existing
+    // visible failure path at spawn, where no lease can be granted either.
+    fn acquire(
+        &mut self,
+        task: &Id,
+        request: AdmissionRequest,
+        max_duration_ms: u64,
+        consumed_ms: u64,
+    ) -> Result<Option<ResourceLease>, ()> {
+        let resources = self.supervisor.ledger().resources();
         let (reason, need_bytes) = match self.disk_short {
             Some((free_bytes, floor)) => (WaitReason::Disk { free_bytes }, floor),
-            None => match self.supervisor.admission_preview(request, &self.pending) {
-                // Waiting never clears an unschedulable request: let its start fail visibly.
-                QueueReason::Admit | QueueReason::ResourceUnschedulable => {
-                    self.pending.push(request);
-                    return true;
+            None => {
+                let mut waiter = self
+                    .previous
+                    .remove(task)
+                    .unwrap_or_else(|| resources.waiter());
+                waiter.set_options(term_core::reservation::ReservationOptions {
+                    max_duration: Some(std::time::Duration::from_millis(max_duration_ms)),
+                    ..Default::default()
+                });
+                match waiter.acquire(request, || self.supervisor.current_host()) {
+                    Ok(lease) => {
+                        lease.restore_elapsed(std::time::Duration::from_millis(consumed_ms));
+                        return Ok(Some(lease));
+                    }
+                    Err(QueueReason::ResourceUnschedulable) => return Ok(None),
+                    Err(reason) => {
+                        self.waiting.insert(task.clone(), waiter);
+                        (WaitReason::Exec(reason), request.reservation_bytes)
+                    }
                 }
-                reason => (WaitReason::Exec(reason), request.reservation_bytes),
-            },
+            }
         };
         self.held.get_or_insert(HostWait {
             reason,
-            active: self.supervisor.ledger().active_count() + self.pending.len(),
+            active: resources.active_count(),
             need_bytes,
         });
-        false
+        Err(())
     }
 }
 
-/// A committed launch the exec ledger has not seen yet and that will spawn
-/// without the user. A paused mission's or a recovery-held unsent Run waits
-/// for a person, so it must not keep other missions off the host meanwhile.
+/// A pause, cancellation or failed preparation releases an unclaimed lease.
 fn unspawned(snapshot: &super::workflow::MissionEntities, run: &Run) -> bool {
     use term_contracts::mission::types::MissionState;
     run.exec_id.is_none()
@@ -153,19 +219,169 @@ fn unspawned(snapshot: &super::workflow::MissionEntities, run: &Run) -> bool {
         }
 }
 
-/// What a Run asks of the exec ledger: its binding's policy, or the fixed
-/// estimate deterministic commands reserve (verification_exec, integration_exec).
+/// The dispatch preview and both deterministic launch manifests share this
+/// estimate. It is not an OS-enforced memory limit.
+pub(super) fn deterministic_policy() -> LaunchPolicy {
+    LaunchPolicy {
+        reservation_bytes: U64String::new(512 << 20).unwrap(),
+        cpu_slots: 1,
+        enforcement: Enforcement::Observe,
+        memory_max_bytes: None,
+        cpu_max_cores: None,
+        pids_max: None,
+    }
+}
+
 fn admission_request(binding: Option<&Binding>) -> AdmissionRequest {
-    binding.map_or(
-        AdmissionRequest {
-            reservation_bytes: 512 << 20,
-            cpu_slots: 1,
+    match binding {
+        Some(binding) => AdmissionRequest::from(&binding.resource_policy),
+        None => AdmissionRequest::from(&deterministic_policy()),
+    }
+}
+
+/// Compare only already-eligible tasks. No rebinding, command changes,
+/// capability escalation or reduction of the launch policy's resource floor.
+fn mission_offer(
+    snapshot: &super::workflow::MissionEntities,
+    task: &Task,
+    binding: Option<&Binding>,
+    policy: &DispatchPolicy,
+) -> Offer {
+    let peers: HashSet<_> = snapshot
+        .tasks
+        .iter()
+        .filter(|t| {
+            t.kind == task.kind
+                && t.is_internal_integration() == task.is_internal_integration()
+                && t.contract.verification_ids == task.contract.verification_ids
+        })
+        .map(|t| &t.id)
+        .collect();
+    use term_contracts::mission::types::{InputIntegrity, VerificationStatus};
+    use term_core::reservation::{CallOutcome, OutcomeLabels, ProviderStats, QualityScore};
+    let mut labels = Vec::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let cutoff =
+        term_storage::time::iso8601_from_unix(now.as_secs() as i64 - 86400, now.subsec_millis());
+    let current = term_storage::time::iso8601_from_unix(now.as_secs() as i64, now.subsec_millis());
+    let mut attempts = Vec::new();
+    let mut durations = Vec::new();
+    let mut prices = Vec::new();
+    for run in snapshot.runs.iter().rev().filter(|r| {
+        matches!(
+            r.state,
+            RunState::Succeeded | RunState::Failed | RunState::Cancelled | RunState::Interrupted
+        )
+    }) {
+        let same_route = match (binding, run.binding_snapshot.as_ref()) {
+            (Some(a), Some(b)) => {
+                a.id == b.id
+                    && a.revision == b.revision
+                    && a.model_id == b.model_id
+                    && a.runtime_version == b.runtime_version
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_route || !peers.contains(&run.task_id) {
+            continue;
+        }
+        if binding.is_some() && run.dispatch_state == RunDispatchState::Unsent {
+            continue;
+        }
+        let outcome = match run.state {
+            RunState::Succeeded if run.result_ref.is_some() => CallOutcome::Valid,
+            RunState::Succeeded => CallOutcome::Unrated,
+            RunState::Failed => CallOutcome::Failed,
+            _ => CallOutcome::Cancelled,
+        };
+        let cost = if binding.is_none() {
+            Some(0)
+        } else {
+            run.usage
+                .cost_usd_micros
+                .as_ref()
+                .filter(|_| {
+                    run.usage.cost_source
+                        != term_contracts::mission::types::UsageCostSource::Unknown
+                })
+                .map(|v| v.get())
+        };
+        // Match verification evidence to the exact verifier or the sole
+        // producer. Do not credit each contributor for a shared result.
+        if run
+            .ended_at
+            .as_ref()
+            .is_some_and(|t| t > &cutoff && t <= &current)
+            && matches!(run.state, RunState::Succeeded | RunState::Failed)
+        {
+            let candidates: HashSet<_> = snapshot
+                .candidates
+                .iter()
+                .filter(|c| c.source_run_ids.as_slice() == std::slice::from_ref(&run.id))
+                .map(|c| &c.id)
+                .collect();
+            let verified = snapshot
+                .verifications
+                .iter()
+                .filter(|v| v.run_id == run.id || candidates.contains(&v.candidate_id))
+                .filter(|v| v.input_integrity != InputIntegrity::Unknown)
+                .filter_map(|v| match v.status {
+                    VerificationStatus::Passed => Some(true),
+                    VerificationStatus::Failed => Some(false),
+                    _ => None,
+                })
+                .reduce(|a, b| a && b);
+            let accepted = snapshot.mission.accepted_at.is_some()
+                && snapshot
+                    .mission
+                    .candidate_id
+                    .as_ref()
+                    .is_some_and(|id| candidates.contains(id));
+            let rework = run.state == RunState::Succeeded
+                && snapshot.runs.iter().any(|r| {
+                    r.task_id == run.task_id
+                        && r.attempt > run.attempt
+                        && r.dispatch_state != RunDispatchState::Unsent
+                });
+            labels.push(OutcomeLabels {
+                adopted: accepted.then_some(true),
+                reworked: rework.then_some(true),
+                verified,
+            });
+        }
+        attempts.push((outcome, run.active_time_ms.get(), cost));
+        if run.state == RunState::Succeeded && durations.len() < 32 {
+            if run.active_time_ms.get() > 0 {
+                durations.push(run.active_time_ms.get());
+            }
+            prices.extend(cost);
+        }
+        if attempts.len() == 64 {
+            break;
+        }
+    }
+    let estimate = match binding {
+        Some(binding) => binding
+            .estimated_run_cost_usd_micros
+            .as_ref()
+            .map(|v| v.get()),
+        None => Some(0),
+    };
+    Offer {
+        stats: ProviderStats {
+            evidence: Some(term_core::reservation::Evidence::fixed(
+                labels.iter().copied(),
+            )),
+            quality: QualityScore::from_labels(labels),
+            ..ProviderStats::from_executions(policy.mission, attempts)
         },
-        |binding| AdmissionRequest {
-            reservation_bytes: binding.resource_policy.reservation_bytes.get(),
-            cpu_slots: binding.resource_policy.cpu_slots,
-        },
-    )
+        demand: admission_request(binding),
+        cost_usd_micros: estimate.max(term_core::reservation::p90(&mut prices)),
+        duration_ms: term_core::reservation::p90(&mut durations).or(policy.mission_bootstrap_ms),
+    }
 }
 
 pub(super) fn phase_allows(mission: &Mission, task: &Task) -> bool {
@@ -192,7 +408,7 @@ impl MissionService {
     /// [`Self::dispatch_tick`] that also asks the host before each start.
     pub fn dispatch_tick_with(
         &self,
-        host: Option<&mut HostAdmission>,
+        mut host: Option<&mut HostAdmission>,
     ) -> Result<usize, MissionRpcError> {
         self.checkpoint_time()?;
         self.reconcile_unknown_runs()?;
@@ -230,6 +446,20 @@ impl MissionService {
                 % len;
             snapshots.rotate_left(start);
         }
+        let policy = host
+            .as_ref()
+            .map(|host| host.supervisor.ledger().resources().dispatch_policy())
+            .filter(|p| p.mission.configured());
+        let bindings = if policy.is_some() {
+            self.storage
+                .mission_bindings()
+                .map_err(Self::store_error)?
+                .into_iter()
+                .map(|doc| self.observed_binding(&doc).map(|b| (b.id.clone(), b)))
+                .collect::<Result<HashMap<_, _>, _>>()?
+        } else {
+            HashMap::new()
+        };
         let mut slices = Vec::new();
         let mut next_deadline = u64::MAX;
         for snapshot in &snapshots {
@@ -263,6 +493,15 @@ impl MissionService {
                 })
                 .collect();
             ready.sort_by_key(|task| task.ordinal);
+            if let Some(policy) = policy {
+                ready.sort_by_cached_key(|task| {
+                    let binding = task.execution_binding_id().and_then(|id| bindings.get(id));
+                    let rank = policy
+                        .mission
+                        .rank(mission_offer(snapshot, task, binding, policy));
+                    (rank.is_err(), rank.ok())
+                });
+            }
             slices.push(MissionSlice {
                 mission_id: snapshot.mission.id.clone(),
                 state: snapshot.mission.state,
@@ -303,46 +542,86 @@ impl MissionService {
                 || (s.state == M::Running && !s.ready_tasks.is_empty())
         });
         self.idle.record_dispatch_pass(waiting, next_deadline);
-        let mut gate = host.as_ref().map(|host| HostGate {
-            supervisor: host.supervisor.clone(),
-            pending: snapshots
+        let mut gate = host.as_mut().map(|host| {
+            let mut gate = HostGate {
+                supervisor: host.supervisor.clone(),
+                previous: std::mem::take(&mut host.waiters),
+                waiting: HashMap::new(),
+                disk_short: host.disk.as_ref().and_then(|probe| probe()),
+                held: None,
+            };
+            let eligible: Vec<_> = snapshots
                 .iter()
                 .flat_map(|snapshot| {
-                    let runs = snapshot.runs.iter();
-                    runs.filter(move |run| unspawned(snapshot, run))
+                    snapshot
+                        .runs
+                        .iter()
+                        .filter(move |run| unspawned(snapshot, run))
+                        .map(move |run| {
+                            (
+                                run,
+                                snapshot.mission.policy.run_time_limit_ms.get(),
+                                spent_ms(&snapshot.runs, &run.task_id),
+                            )
+                        })
                 })
-                .map(|run| admission_request(run.binding_snapshot.as_ref()))
-                .collect(),
-            disk_short: host.disk.as_ref().and_then(|probe| probe()),
-            held: None,
-        });
-        let mut dispatched = 0;
-        for (choice, verdict) in scheduler::select_dispatches(&mut slices, CapLimits::default()) {
-            let result = match verdict {
-                scheduler::DispatchVerdict::Dispatch(_) => {
-                    self.commit_dispatch(&choice, gate.as_mut())
+                .collect();
+            let ids: HashSet<_> = eligible
+                .iter()
+                .filter(|(_, limit, spent)| spent < limit)
+                .map(|(run, _, _)| &run.id)
+                .collect();
+            let ledger = host.supervisor.ledger();
+            ledger.retain_pending(|id| ids.contains(id));
+            // A resumed or restored outbox entry must acquire before its
+            // worker is started. Starting workers already own their handoff.
+            host.deferred_runs.clear();
+            for (run, limit, spent) in eligible {
+                if spent >= limit || run.state != RunState::Prepared || ledger.pending(&run.id) {
+                    continue;
                 }
-                scheduler::DispatchVerdict::Skip(SkipReason::MissingBinding) => self
-                    .block_task(&choice.mission_id, &choice.task_id, "binding_missing")
-                    .map(|_| false),
-                scheduler::DispatchVerdict::Skip(SkipReason::AttemptLimit) => self
-                    .block_task(&choice.mission_id, &choice.task_id, "attempt_limit")
-                    .map(|_| false),
-                // Capacity shortages leave tasks ready; do not generate a
-                // persisted no-op event on every 250 ms tick.
-                scheduler::DispatchVerdict::Skip(_) => Ok(false),
-            };
-            match result {
-                Ok(true) => dispatched += 1,
-                Ok(false) => {}
-                // A user mutation won the CAS. Recompute on the next tick;
-                // never replay a scheduling choice against a newer contract.
-                Err(error) if error.code == MissionErrorCode::RevisionConflict => {}
-                Err(error) => return Err(error),
+                match gate.acquire(
+                    &run.task_id,
+                    admission_request(run.binding_snapshot.as_ref()),
+                    limit,
+                    spent,
+                ) {
+                    Ok(Some(lease)) => ledger.commit_run(run.id.clone(), lease),
+                    Ok(None) => {}
+                    Err(()) => {
+                        host.deferred_runs.insert(run.id.clone());
+                    }
+                }
             }
-        }
+            gate
+        });
+        let dispatched =
+            scheduler::try_dispatch_with(&mut slices, CapLimits::default(), |choice, skip| {
+                let result = match skip {
+                    None => self.commit_dispatch(choice, gate.as_mut()),
+                    Some(SkipReason::MissingBinding) => self
+                        .block_task(&choice.mission_id, &choice.task_id, "binding_missing")
+                        .map(|_| DispatchOutcome::Deferred),
+                    Some(SkipReason::AttemptLimit) => self
+                        .block_task(&choice.mission_id, &choice.task_id, "attempt_limit")
+                        .map(|_| DispatchOutcome::Deferred),
+                    // No persisted no-op events on capacity waits.
+                    Some(_) => Ok(DispatchOutcome::Deferred),
+                };
+                match result {
+                    // A user mutation won the CAS. Re-read this mission next
+                    // tick. Other missions can use the unspent capacity now.
+                    Err(error) if error.code == MissionErrorCode::RevisionConflict => {
+                        Ok(DispatchOutcome::RefreshMission)
+                    }
+                    other => other,
+                }
+            })?;
         if let Some(host) = host {
-            let wait = gate.and_then(|gate| gate.held);
+            let wait = gate.and_then(|gate| {
+                host.waiters = gate.waiting;
+                gate.held
+            });
             *self.host_wait.lock().unwrap_or_else(|p| p.into_inner()) = wait;
             // A host wait is no mission event: log each change of reason once.
             let held = wait.map(|wait| wait.reason);
@@ -373,14 +652,14 @@ impl MissionService {
         &self,
         choice: &scheduler::DispatchChoice,
         host: Option<&mut HostGate>,
-    ) -> Result<bool, MissionRpcError> {
+    ) -> Result<DispatchOutcome, MissionRpcError> {
         let snapshot = super::workflow::load_entities(&self.storage, &choice.mission_id)?;
         let mission = &snapshot.mission;
         if mission.state != term_contracts::mission::types::MissionState::Running {
-            return Ok(false);
+            return Ok(DispatchOutcome::RefreshMission);
         }
         let Some(task) = snapshot.tasks.iter().find(|task| task.id == choice.task_id) else {
-            return Ok(false);
+            return Ok(DispatchOutcome::RefreshMission);
         };
         let states = snapshot
             .tasks
@@ -400,9 +679,20 @@ impl MissionService {
             || snapshot
                 .runs
                 .iter()
+                .filter(|r| r.holds_execution_slot())
+                .count()
+                >= mission.policy.max_parallel_runs as usize
+            || snapshot
+                .runs
+                .iter()
                 .any(|run| run.task_id == task.id && run.holds_execution_slot())
         {
-            return Ok(false);
+            return Ok(DispatchOutcome::RefreshMission);
+        }
+        let spent = spent_ms(&snapshot.runs, &task.id);
+        if spent >= mission.policy.run_time_limit_ms.get() {
+            self.block_task(&mission.id, &task.id, "run_time_limit")?;
+            return Ok(DispatchOutcome::Deferred);
         }
         let blocked = if mission.automatic_start_count >= mission.policy.max_automatic_starts {
             Some("automatic_start_limit")
@@ -413,7 +703,7 @@ impl MissionService {
         };
         if let Some(code) = blocked {
             self.block_task(&mission.id, &task.id, code)?;
-            return Ok(false);
+            return Ok(DispatchOutcome::RefreshMission);
         }
         let binding = if let Some(binding_id) = &choice.binding_id {
             let binding = self
@@ -434,7 +724,7 @@ impl MissionService {
                 }
                 _ => {
                     self.block_task(&mission.id, &task.id, "binding_unavailable")?;
-                    return Ok(false);
+                    return Ok(DispatchOutcome::Deferred);
                 }
             }
         } else {
@@ -443,11 +733,11 @@ impl MissionService {
         if let Some(binding) = binding.as_ref() {
             if let Some(missing) = Self::missing_binding_capability(binding, task.kind) {
                 self.block_task(&mission.id, &task.id, &format!("capability_{missing}"))?;
-                return Ok(false);
+                return Ok(DispatchOutcome::Deferred);
             }
             if let Some(until) = self.rate_limit_deadline(binding)? {
                 self.hold_for_rate_limit(&snapshot, task, until)?;
-                return Ok(false);
+                return Ok(DispatchOutcome::Deferred);
             }
         }
         if let Err(reason) = term_core::mission::budget::cost_admission(
@@ -456,14 +746,39 @@ impl MissionService {
             binding.as_ref(),
         ) {
             self.block_cost(&snapshot, task, reason)?;
-            return Ok(false);
+            return Ok(DispatchOutcome::Deferred);
         }
         // Last, so a rate-limit or cost block keeps its own reason. A host that cannot take
         // the launch yet leaves the task ready with no Run, attempt or event (02 §3); the
         // actor keeps ticking while ready work exists.
-        if host.is_some_and(|gate| !gate.admit(admission_request(binding.as_ref()))) {
-            return Ok(false);
-        }
+        let demand = admission_request(binding.as_ref());
+        let claim = match host {
+            Some(gate) => {
+                let resources = gate.supervisor.ledger().resources();
+                let policy = resources.dispatch_policy();
+                if policy.mission.configured() {
+                    let offer = mission_offer(&snapshot, task, binding.as_ref(), policy);
+                    if let Err(reason) = policy.mission.rank(offer) {
+                        gate.held.get_or_insert(HostWait {
+                            reason: WaitReason::Slo(reason),
+                            active: resources.active_count(),
+                            need_bytes: demand.reservation_bytes,
+                        });
+                        return Ok(DispatchOutcome::Deferred);
+                    }
+                }
+                match gate.acquire(
+                    &task.id,
+                    demand,
+                    mission.policy.run_time_limit_ms.get(),
+                    spent,
+                ) {
+                    Ok(lease) => lease.map(|lease| (gate, lease)),
+                    Err(()) => return Ok(DispatchOutcome::ResourceWait),
+                }
+            }
+            None => None,
+        };
         let run_id = Id::generate();
         let now = self.now_iso();
         let mut next_task = task.clone();
@@ -530,7 +845,7 @@ impl MissionService {
             outbox: vec![OutboxIntent {
                 id: Id::generate(),
                 mission_id: mission.id.clone(),
-                run_id: Some(run_id),
+                run_id: Some(run_id.clone()),
                 operation: if task.kind == term_contracts::mission::types::TaskKind::Verify {
                     OutboxOperation::Verify
                 } else {
@@ -546,7 +861,12 @@ impl MissionService {
             created_at: now,
         })
         .map_err(Self::store_error)?;
-        Ok(true)
+        // The durable Run now owns the pending claim. A lost CAS or a
+        // failed outbox insert must leave the entire resource vector free.
+        if let Some((gate, lease)) = claim {
+            gate.supervisor.ledger().commit_run(run_id, lease);
+        }
+        Ok(DispatchOutcome::Committed)
     }
 
     fn block_task(&self, mission_id: &Id, task_id: &Id, code: &str) -> Result<(), MissionRpcError> {

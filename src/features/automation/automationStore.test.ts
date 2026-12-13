@@ -3,7 +3,7 @@
  * 사람이 볼 변화만 토스트·알림 센터로.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DaemonEvent } from "../daemon/client";
+import { RpcClientError, type DaemonEvent } from "../daemon/client";
 import type { AutomationChangedPayload } from "../../generated/AutomationChangedPayload";
 import type { AutomationListResult } from "../../generated/AutomationListResult";
 import type { AutomationRule } from "../../generated/AutomationRule";
@@ -12,7 +12,8 @@ import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 import { makeLeaf } from "../terminal/splitTree";
 import { t } from "../../i18n";
 import { publishTransportStatus, resetTransportFeedForTests } from "../daemon/transportFeed";
-import { BACKGROUND_REFRESH_MS, forgetFailureNotices, startAutomationSync, useAutomationStore } from "./automationStore";
+import { defaultForm } from "./automationForm";
+import { BACKGROUND_REFRESH_MS, beginFieldMutation, changeRuleStatus, forgetFailureNotices, pauseAllActiveRules, pollAutomation, regenerateReview, resumeAllPausedRules, startAutomationSync, submitReview, useAutomationStore } from "./automationStore";
 
 const EMPTY: AutomationListResult = { rules: [], history: [] };
 
@@ -32,6 +33,7 @@ function harness(list: () => Promise<AutomationListResult> = () => Promise.resol
   return {
     client,
     automationList,
+    emitEvent: (event: DaemonEvent) => listener?.(event),
     emit: (payload: Partial<AutomationChangedPayload>) =>
       listener?.({
         kind: "automation.changed",
@@ -49,7 +51,7 @@ async function settle(): Promise<void> {
 const initialTabs = useWorkbenchStore.getState().tabs;
 
 afterEach(() => {
-  useAutomationStore.setState({ rules: [], history: [], loaded: false, unsupported: false, error: null });
+  useAutomationStore.setState({ rules: [], reviewSyncRequired: false, reviewRequests: [], fieldMutations: [], regenerations: [], pauseFailures: new Map(), history: [], loaded: false, unsupported: false, error: null });
   useNotificationStore.setState({ items: [], panelOpen: false });
   useWorkbenchStore.setState({ toast: null, panes: {}, tabs: initialTabs });
   vi.useRealTimers();
@@ -58,6 +60,248 @@ afterEach(() => {
 });
 
 describe("useAutomationStore.refresh", () => {
+  it("입력 수정 뒤 늦은 승인이 거부되면 이전 목록으로 재승인할 수 없다", async () => {
+    const original = {
+      rule_id: "r", rule_revision: "spec", execution_revision: "36893488147419103231",
+      status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+        text: "", writer: { goal: "review" }, protected: true, submit: true, pause_on_user_input: true },
+      targets: [{ session_id: "a", phase: "paused", fires: 0, review_id: "old", reason_code: "ai-approval",
+        review_status: "pending", pending_text: "original",
+        manual_fire: { request_id: "fire", status: "completed", target_count: 1 } }],
+    } satisfies AutomationListResult["rules"][number];
+    const edited = { ...original, execution_revision: "36893488147419103232", targets: [{
+      ...original.targets[0], review_id: "new", pending_text: "edited", fields_applied: true,
+    }] };
+    const h = harness(async () => ({ rules: [original], history: [] }));
+    const state = useAutomationStore.getState;
+    await state().refresh(h.client);
+    let reject!: (reason: RpcClientError) => void;
+    h.client.automationUpdate = vi.fn(() => new Promise<AutomationRule>((_, fail) => { reject = fail; }));
+    const request = { rule_id: "r", session_id: "a", review_id: "old", action: "approve" } as const;
+    const late = submitReview(h.client, request, original);
+    expect(h.client.automationUpdate).toHaveBeenCalledWith({ ...request, request_id: "fire",
+      expected_rule_revision: "spec", expected_execution_revision: original.execution_revision });
+    reject(new RpcClientError("REVISION_CONFLICT", "changed", false, { reason_code: "automation_execution_changed" }));
+    expect(await late).toBe("conflict");
+    expect(state().reviewRequests[0]?.blockedExecution).toBe(original.execution_revision);
+    expect(await submitReview(h.client, request)).toBe("conflict");
+    expect(beginFieldMutation(h.client, "r", "a", "old")).toBeUndefined();
+    h.automationList.mockResolvedValueOnce({ rules: [edited], history: [] });
+    await state().refresh(h.client);
+    expect(state().reviewRequests).toEqual([]);
+    expect(await submitReview(h.client, request)).toBe("changed");
+    const next = { ...request, review_id: "new" };
+    expect(await submitReview(h.client, { ...next, request_id: "other" })).toBe("changed");
+    expect(await submitReview(h.client, { ...next, expected_execution_revision: original.execution_revision })).toBe("changed");
+    expect(await submitReview(h.client, next, { ...edited, targets: [{ ...edited.targets[0],
+      manual_fire: { ...original.targets[0].manual_fire, request_id: "other" } }] })).toBe("conflict");
+    expect(state().rules).toEqual([edited]);
+    expect(h.client.automationUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("승인 RPC와 응답 유실 후 결과 조회 중에는 같은 검토본의 중복 승인·거절·수정을 막는다", async () => {
+    const rule: AutomationRule = {
+      rule_id: "r", status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+        text: "", writer: { goal: "review" }, protected: true, submit: true, pause_on_user_input: true },
+      targets: ["a", "b"].map(session_id => ({ session_id, phase: "paused", fires: 0, reason_code: "ai-approval",
+        review_status: "pending", review_id: "same", pending_text: "original" })),
+    };
+    const { client, automationList } = harness(async () => ({ rules: [rule], history: [] }));
+    const { refresh } = useAutomationStore.getState();
+    await refresh(client);
+    let loseReply!: () => void, reading!: () => void, finishRead!: () => void;
+    const reply = new Promise<void>(resolve => { loseReply = resolve; });
+    const started = new Promise<void>(resolve => { reading = resolve; });
+    const read = new Promise<void>(resolve => { finishRead = resolve; });
+    client.automationUpdate = vi.fn(async () => { await reply; throw Error("lost"); });
+    automationList.mockImplementationOnce(async () => {
+      reading();
+      await read;
+      const updated = structuredClone(rule);
+      updated.targets[0] = { session_id: "a", phase: "watching", fires: 1, review_status: "approved" };
+      return { rules: [updated], history: [] };
+    });
+    const request = { rule_id: "r", session_id: "a", review_id: "same", action: "approve" } as const;
+    const first = submitReview(client, request);
+    expect(await submitReview(client, request)).toBe("busy");
+    expect(await submitReview(client, { ...request, action: "reject" })).toBe("busy");
+    expect(beginFieldMutation(client, "r", "a", "same")).toBeUndefined();
+    const independent = beginFieldMutation(client, "r", "b", "same")!;
+    independent(false);
+    loseReply();
+    await started;
+    expect(await submitReview(client, request)).toBe("busy");
+    finishRead();
+    expect(await first).toBe("superseded");
+    expect(useAutomationStore.getState().reviewRequests).toEqual([]);
+    expect(await submitReview(client, request)).toBe("changed");
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(automationList).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["success", "failure"])("이전 재생성의 늦은 %s는 최신 요청의 잠금·접수 상태를 바꾸지 않는다", async outcome => {
+    const draft = (id: string, stale = true): AutomationRule => ({
+      rule_id: "r", status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+        text: "", writer: { goal: "review" }, protected: true, submit: false, pause_on_user_input: true },
+      targets: [{ session_id: "s", phase: "paused", fires: 0, reason_code: "ai-approval",
+        review_status: "pending", review_id: id, pending_text: id, draft_stale: stale }],
+    });
+    let current = draft("first");
+    const { client, automationList } = harness(async () => ({ rules: [current], history: [] }));
+    let releaseOld!: () => void;
+    let releaseNew!: () => void;
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+    const newGate = new Promise<void>(resolve => { releaseNew = resolve; });
+    client.automationUpdate = vi.fn()
+      .mockImplementationOnce(async () => {
+        await oldGate;
+        if (outcome === "failure") throw new Error("late");
+        return draft("obsolete", false);
+      })
+      .mockImplementationOnce(async () => { await newGate; return draft("latest", false); });
+    const { refresh } = useAutomationStore.getState();
+    await refresh(client);
+    const first = regenerateReview(client, "r", "s", "first");
+    await regenerateReview(client, "r", "s", "first");
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    current = draft("second");
+    await refresh(client);
+    const second = regenerateReview(client, "r", "s", "second");
+    releaseOld();
+    await first;
+    expect(automationList).toHaveBeenCalledTimes(2);
+    expect(useAutomationStore.getState().regenerations).toMatchObject([{ reviewId: "second", phase: "requesting" }]);
+    releaseNew();
+    await second;
+    expect(useAutomationStore.getState().regenerations).toMatchObject([{ reviewId: "second", phase: "accepted" }]);
+    await regenerateReview(client, "r", "s", "second");
+    expect(await submitReview(client, { rule_id: "r", session_id: "s", review_id: "second", action: "reject" })).toBe("changed");
+    expect(client.automationUpdate).toHaveBeenCalledTimes(2);
+    current = draft("latest", false);
+    await refresh(client);
+    expect(useAutomationStore.getState().regenerations).toHaveLength(0);
+    expect(useAutomationStore.getState().rules[0].targets[0].pending_text).toBe("latest");
+  });
+
+  it("같은 검토본의 동시 적용과 결정을 막고 이전 요청 완료가 다른 연결의 잠금을 풀지 않는다", async () => {
+    const rule: AutomationRule = {
+      rule_id: "r", status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+        text: "", writer: { goal: "review" }, protected: true, submit: false, pause_on_user_input: true },
+      targets: ["a", "b"].map(session_id => ({ session_id, phase: "paused", fires: 0, reason_code: "ai-approval",
+        review_status: "pending", review_id: "same", pending_text: "original" })),
+    };
+    const list = async () => ({ rules: [rule], history: [] });
+    const { client } = harness(list);
+    client.automationUpdate = vi.fn();
+    const { refresh } = useAutomationStore.getState();
+    await refresh(client);
+    const first = beginFieldMutation(client, "r", "a", "same")!;
+    expect(beginFieldMutation(client, "r", "a", "same")).toBeUndefined();
+    const other = beginFieldMutation(client, "r", "b", "same")!;
+    other(false);
+    expect(await submitReview(client, { rule_id: "r", session_id: "a", review_id: "same", action: "approve" })).toBe("changed");
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    const next = harness(list).client;
+    await refresh(next);
+    const retry = beginFieldMutation(next, "r", "a", "same")!;
+    first(false);
+    expect(beginFieldMutation(next, "r", "a", "same")).toBeUndefined();
+    retry(false);
+    expect(useAutomationStore.getState().fieldMutations).toHaveLength(0);
+  });
+
+  it("재개 전 조회가 늦게 도착해도 확인된 규칙은 유지하고 다른 규칙과 기록은 갱신한다", async () => {
+    const paused = { rule_id: "a", updated_at_ms: 1, status: "paused", targets: [] } as unknown as AutomationRule;
+    const other = { ...paused, rule_id: "b" };
+    const resumed: AutomationRule = { ...paused, updated_at_ms: 2, status: "active",
+      targets: [{ session_id: "s", phase: "watching", fires: 1 }] };
+    const { client, automationList } = harness(async () => ({ rules: [paused, other], history: [] }));
+    client.automationUpdate = vi.fn().mockResolvedValue(resumed);
+    const { refresh } = useAutomationStore.getState();
+    await refresh(client);
+    let finish!: (result: AutomationListResult) => void;
+    automationList.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const oldRequest = refresh(client);
+    await changeRuleStatus(client, "a", "resume");
+    expect(useAutomationStore.getState().rules[0]).toEqual(resumed);
+    const history: AutomationChangedPayload[] = [{ rule_id: "b", change: "ended", at_ms: 3 }];
+    finish({ rules: [paused, { ...other, status: "ended" }], history });
+    await oldRequest;
+    expect(useAutomationStore.getState()).toMatchObject({ rules: [resumed, { status: "ended" }], history });
+    automationList.mockRejectedValueOnce(new Error("offline"));
+    await refresh(client);
+    expect(useAutomationStore.getState()).toMatchObject({ error: "offline", rules: [resumed, { status: "ended" }] });
+    await refresh(client);
+    expect(useAutomationStore.getState()).toMatchObject({ error: null, rules: [paused, other] });
+  });
+
+  it("전체 재개 중 성공한 규칙만 반영하고 실패한 규칙은 멈춘 채로 남긴다", async () => {
+    const rules = ["a", "b"].map(rule_id => ({ rule_id, status: "paused", targets: [] } as unknown as AutomationRule));
+    const { client } = harness(async () => ({ rules, history: [] }));
+    const lost = new Error("timeout");
+    client.automationUpdate = vi.fn().mockResolvedValueOnce({ ...rules[0], status: "active" }).mockRejectedValueOnce(lost);
+    await useAutomationStore.getState().refresh(client);
+    const { failed } = await resumeAllPausedRules(client);
+    expect(failed).toEqual([{ status: "rejected", reason: lost }]);
+    expect(useAutomationStore.getState().rules.map(rule => rule.status)).toEqual(["active", "paused"]);
+  });
+
+  it.each(["새 상태", "데몬 교체", "규칙 삭제"])("%s 뒤에 도착한 옛 멈춤 응답은 반영하지 않는다", async kind => {
+    const active = { rule_id: "a", status: "active", updated_at_ms: 1, targets: [] } as unknown as AutomationRule;
+    const { client, automationList } = harness(async () => ({ rules: [active], history: [] }));
+    const { refresh } = useAutomationStore.getState();
+    await refresh(client);
+    let finish!: (rule: AutomationRule) => void;
+    client.automationUpdate = () => new Promise(resolve => { finish = resolve; });
+    const pending = pauseAllActiveRules(client);
+    const rules = kind === "규칙 삭제" ? [] : [{ ...active, updated_at_ms: kind === "새 상태" ? 3 : 1 }];
+    const result = { rules, history: [] };
+    automationList.mockResolvedValueOnce(result);
+    await refresh(kind === "데몬 교체" ? harness(async () => result).client : client);
+    finish({ ...active, updated_at_ms: 2, status: "paused" });
+    await pending;
+    expect(useAutomationStore.getState().rules).toEqual(rules);
+  });
+
+  it("멈춤 응답이 유실된 규칙만 추적하고 조회 실패 뒤에도 멈춤이 확인될 때까지 유지한다", async () => {
+    const rules = ["first", "second"].map(rule_id => ({ rule_id, status: "active", targets: [] } as unknown as AutomationRule));
+    const { client, automationList } = harness(async () => ({ rules, history: [] }));
+    const lost = new Error("socket closed");
+    client.automationUpdate = vi.fn().mockResolvedValueOnce({ ...rules[0], status: "paused" }).mockRejectedValueOnce(lost);
+    const { refresh } = useAutomationStore.getState();
+    await refresh(client);
+    await pauseAllActiveRules(client);
+    const failures = () => [...useAutomationStore.getState().pauseFailures.entries()];
+    expect(failures()).toEqual([["second", lost]]);
+    automationList.mockRejectedValueOnce(new Error("offline"));
+    await refresh(client);
+    expect(useAutomationStore.getState().rules.map(rule => rule.status)).toEqual(["paused", "active"]);
+    await refresh(client);
+    expect(failures()).toEqual([["second", lost]]);
+    automationList.mockResolvedValueOnce({ rules: rules.map(rule => ({ ...rule, status: "paused" })), history: [] });
+    await refresh(client);
+    expect(failures()).toEqual([]);
+  });
+
+  it("같은 규칙 ID를 쓰는 다른 데몬으로 전환하면 이전 멈춤 실패를 무시한다", async () => {
+    const rules = [{ rule_id: "r", status: "active", targets: [] } as unknown as AutomationRule];
+    const { client } = harness(async () => ({ rules, history: [] }));
+    const other = harness(async () => ({ rules, history: [] }));
+    let reject!: (error: Error) => void;
+    client.automationUpdate = () => new Promise((_, fail) => { reject = fail; });
+    const { refresh } = useAutomationStore.getState();
+    await refresh(client);
+    const request = pauseAllActiveRules(client);
+    await refresh(other.client);
+    reject(new Error("late error"));
+    await request;
+    expect(useAutomationStore.getState().pauseFailures.size).toBe(0);
+  });
+
   it("구 데몬의 '모르는 메서드'는 unsupported로 표시한다", async () => {
     const { client } = harness(() => Promise.reject(new Error('unknown method "automation.list"')));
     await useAutomationStore.getState().refresh(client);
@@ -105,9 +349,458 @@ describe("useAutomationStore.refresh", () => {
     await newRequest;
     expect(useAutomationStore.getState()).toMatchObject({ loaded: true, history: [] });
   });
+
+  it("같은 조회 결과는 기존 규칙·대상·기록 객체를 재사용하고 바뀐 대상만 새로 만든다", async () => {
+    const original = {
+      rules: [{
+        rule_id: "r-1", status: "active", created_at_ms: 1, updated_at_ms: 1, ended_reason: null,
+        spec: { name: "driver", target: { kind: "all" }, agents: [], trigger: { kind: "agent_done" }, text: "continue", submit: true, pause_on_user_input: true },
+        targets: [
+          { session_id: "sess-a", phase: "watching", fires: 1 },
+          { session_id: "sess-b", phase: "watching", fires: 2 },
+        ],
+      }],
+      history: [{ rule_id: "r-1", change: "fired", session_id: "sess-b", text: "continue", at_ms: 10 }],
+    } as AutomationListResult;
+    let result = original;
+    const firstClient = harness(() => Promise.resolve(result)).client;
+    await useAutomationStore.getState().refresh(firstClient);
+    const first = useAutomationStore.getState();
+
+    const received = structuredClone(original);
+    received.rules[0].targets[0].fires = 2;
+    result = received;
+    await useAutomationStore.getState().refresh(firstClient);
+    const second = useAutomationStore.getState();
+    expect(second.rules[0]).not.toBe(first.rules[0]);
+    expect(second.rules[0].spec).toBe(first.rules[0].spec);
+    expect(second.rules[0].targets[0]).not.toBe(first.rules[0].targets[0]);
+    expect(second.rules[0].targets[1]).toBe(first.rules[0].targets[1]);
+    expect(second.history[0]).toBe(first.history[0]);
+
+    result = structuredClone(received);
+    await useAutomationStore.getState().refresh(firstClient);
+    expect(useAutomationStore.getState()).toBe(second);
+    expect(useAutomationStore.getState().rules[0]).toBe(second.rules[0]);
+    expect(useAutomationStore.getState().history[0]).toBe(second.history[0]);
+  });
+
 });
 
 describe("startAutomationSync", () => {
+  it.each(["draft", "sensitive"] as const)(
+    "승인 응답 후 전송 확인 중 새로고침은 과거 승인을 차단하고 안전한 입력만 복구한다 (%s)", async scenario => {
+      const tab = new EventTarget();
+      const storage = new Map<string, string>();
+      vi.stubGlobal("window", tab);
+      vi.stubGlobal("sessionStorage", {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+        removeItem: (key: string) => storage.delete(key),
+      });
+      const receipt = { request_id: "fire-1", target_count: 1, status: "completed" } as const;
+      const pending = {
+        rule_id: "r", rule_revision: "spec", execution_revision: "36893488147419103231",
+        status: "active", created_at_ms: 1, updated_at_ms: 1,
+        spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+          text: "", writer: { goal: "server goal" }, protected: true, submit: true, pause_on_user_input: true },
+        targets: [{ session_id: "a", phase: "paused", fires: 0, manual_fire: receipt,
+          review_id: "single-use", review_status: "pending", reason_code: "ai-approval", pending_text: "private proposal" }],
+      } satisfies AutomationListResult["rules"][number];
+      const sending = { ...pending, execution_revision: "36893488147419103232", targets: [{
+        session_id: "a", phase: "watching" as const, fires: 0, manual_fire: receipt,
+        review_status: "approved" as const, reason_code: "approved", in_flight: true,
+      }] };
+      const waiting = { rules: [pending], history: [] };
+      const old = harness(async () => waiting);
+      old.client.automationUpdate = vi.fn(async () => sending);
+      const state = useAutomationStore.getState;
+      const priorDraft = state().draft;
+      let stop = startAutomationSync(old.client);
+      try {
+        await settle();
+        old.automationList.mockRejectedValueOnce(Error("delivery status unavailable"));
+        const command = { rule_id: "r", session_id: "a", review_id: "single-use", action: "approve" } as const;
+        expect(await submitReview(old.client, command)).toBe("confirmed");
+        expect(state().reviewRequests).toEqual([]);
+        expect(state().rules).toEqual([sending]);
+        const draft = { ...defaultForm(null, 0), text: scenario === "draft" ? "next input" : "token=hidden-value" };
+        useAutomationStore.setState({ draft });
+        tab.dispatchEvent(new Event("pagehide"));
+        const saved = [...storage.values()].join("");
+        expect(saved).toContain(sending.execution_revision);
+        expect(saved).not.toMatch(/single-use|private proposal|server goal|hidden-value/);
+        stop();
+        useAutomationStore.setState({ rules: [], draft: null, loaded: false, history: [] });
+        const delivered = { ...sending, execution_revision: "36893488147419103233", targets: [{
+          session_id: "a", phase: "watching" as const, fires: 1, last_pty_submitted: true, manual_fire: receipt,
+        }] };
+        const fresh = harness(async () => ({ rules: [delivered], history: [] }));
+        fresh.automationList.mockResolvedValueOnce(waiting);
+        fresh.client.automationUpdate = vi.fn(async () => delivered);
+        stop = startAutomationSync(fresh.client);
+        await settle();
+        expect(state()).toMatchObject({ reviewSyncRequired: true, rules: [], draft: null });
+        expect(await submitReview(fresh.client, command)).toBe("superseded");
+        await state().refresh(fresh.client);
+        expect(state()).toMatchObject({ reviewSyncRequired: false, rules: [delivered],
+          draft: scenario === "draft" ? draft : null });
+        expect(await submitReview(fresh.client, command)).toBe("changed");
+        expect(fresh.client.automationUpdate).not.toHaveBeenCalled();
+        expect(old.client.automationUpdate).toHaveBeenCalledTimes(1);
+        tab.dispatchEvent(new Event("pagehide"));
+        expect(storage.size).toBe(0);
+      } finally {
+        stop();
+        useAutomationStore.setState({ draft: priorDraft });
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each(["stale-first", "completion-first"] as const)(
+    "승인 처리 후 응답 전 새로고침은 실행 영수증과 최신 입력만 복원한다 (%s)", async order => {
+      const tab = new EventTarget();
+      const storage = new Map<string, string>();
+      vi.stubGlobal("window", tab);
+      vi.stubGlobal("sessionStorage", {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+        removeItem: (key: string) => storage.delete(key),
+      });
+      const receipt = { request_id: "fire-1", target_count: 1, status: "completed" } as const;
+      const rule = {
+        rule_id: "r", rule_revision: "spec", execution_revision: "36893488147419103231",
+        status: "active", created_at_ms: 1, updated_at_ms: 1,
+        spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+          text: "", writer: { goal: "goal" }, protected: true, submit: true, pause_on_user_input: true },
+        targets: [{ session_id: "a", phase: "paused", fires: 0, review_id: "single-use", manual_fire: receipt,
+          reason_code: "ai-approval", review_status: "pending", pending_text: "private proposal" }],
+      } satisfies AutomationListResult["rules"][number];
+      const waiting = { rules: [rule], history: [] };
+      const delivered = { ...rule, execution_revision: "36893488147419103233",
+        targets: [{ session_id: "a", phase: "watching" as const, fires: 1, last_pty_submitted: true, manual_fire: receipt }] };
+      const committed: AutomationListResult = { rules: [delivered], history: [{
+        rule_id: "r", session_id: "a", change: "fired", at_ms: 2,
+        audit: { proposal_id: "audit-1", submit: true, trigger: "every" },
+      }] };
+      const old = harness(async () => waiting);
+      let release!: () => void;
+      const delayed = new Promise<typeof delivered>(resolve => { release = () => resolve(delivered); });
+      old.client.automationUpdate = vi.fn(() => delayed);
+      const state = useAutomationStore.getState;
+      const priorDraft = state().draft;
+      let stop = startAutomationSync(old.client);
+      try {
+        await settle();
+        const approve = { rule_id: "r", session_id: "a", review_id: "single-use", action: "approve" } as const;
+        const late = submitReview(old.client, approve);
+        if (order === "completion-first") {
+          old.automationList.mockResolvedValueOnce(committed);
+          await state().refresh(old.client);
+          expect(state().rules).toEqual([delivered]);
+        }
+        const draft = { ...defaultForm(null, 0), text: "after click" };
+        useAutomationStore.setState({ draft });
+        tab.dispatchEvent(new Event("pagehide"));
+        expect([...storage.values()].join("")).not.toMatch(/single-use|private proposal/);
+        stop();
+        useAutomationStore.setState({ rules: [], draft: null, loaded: false, history: [] });
+        const fresh = harness(async () => committed);
+        fresh.client.automationUpdate = vi.fn(async () => delivered);
+        fresh.automationList.mockResolvedValueOnce(waiting);
+        const commits: unknown[] = [];
+        const unsubscribe = useAutomationStore.subscribe(s => {
+          if (!s.reviewSyncRequired) commits.push([s.rules, s.history, s.draft]);
+        });
+        try {
+          stop = startAutomationSync(fresh.client);
+          await settle();
+          if (order === "completion-first") {
+            expect(state().reviewSyncRequired).toBe(true);
+            await state().refresh(fresh.client);
+          }
+          release();
+          expect(await late).toBe("superseded");
+          expect(fresh.automationList).toHaveBeenCalledTimes(2);
+          fresh.automationList.mockResolvedValueOnce(waiting);
+          await state().refresh(fresh.client);
+          expect(await submitReview(fresh.client, approve)).toBe("changed");
+          expect(commits).toEqual([[[delivered], committed.history, draft]]);
+          expect(fresh.client.automationUpdate).not.toHaveBeenCalled();
+          expect(old.client.automationUpdate).toHaveBeenCalledTimes(1);
+        } finally {
+          unsubscribe();
+        }
+      } finally {
+        release();
+        stop();
+        useAutomationStore.setState({ draft: priorDraft });
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each(["pending", "delivered", "typing", "cleared", "sensitive"] as const)(
+    "승인 대기 중 새로고침은 데몬 확인 후에만 최신 폼과 실행을 복원한다 (%s)", async scenario => {
+      const tab = new EventTarget();
+      const storage = new Map<string, string>();
+      vi.stubGlobal("window", tab);
+      vi.stubGlobal("sessionStorage", {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+        removeItem: (key: string) => storage.delete(key),
+      });
+      const target = { session_id: "a", phase: "paused", fires: 0, review_id: "approval-token",
+        reason_code: "ai-approval", review_status: "pending", pending_text: "daemon proposal",
+        manual_fire: { request_id: "fire", target_count: 1, status: "completed" } } as const;
+      const pending = {
+        rule_id: "r", rule_revision: "spec", execution_revision: "36893488147419103231",
+        status: "active", created_at_ms: 1, updated_at_ms: 1,
+        spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+          text: "", writer: { goal: "server goal" }, protected: true, submit: true, pause_on_user_input: true },
+        targets: [target],
+      } satisfies AutomationListResult["rules"][number];
+      const done = { ...pending, execution_revision: "36893488147419103232",
+        targets: [{ session_id: "a", phase: "watching" as const, fires: 1, last_pty_submitted: true }] };
+      const command = { rule_id: "r", session_id: "a", review_id: target.review_id, action: "approve" } as const;
+      const old = harness(async () => ({ rules: [pending], history: [] }));
+      let release!: () => void;
+      const delayed = new Promise<typeof done>(resolve => { release = () => resolve(done); });
+      old.client.automationUpdate = vi.fn(() => delayed);
+      const state = useAutomationStore.getState;
+      const previousDraft = state().draft;
+      let stop = startAutomationSync(old.client);
+      try {
+        await settle();
+        const form = { ...defaultForm(null, 0), text: scenario === "sensitive" ? "token=hidden-value" : "local edit" };
+        useAutomationStore.setState({ draft: form });
+        const late = submitReview(old.client, command);
+        tab.dispatchEvent(new Event("pagehide"));
+        const saved = [...storage.values()].join("");
+        for (const value of ["hidden-value", "server goal", target.pending_text, target.review_id]) {
+          expect(saved).not.toContain(value);
+        }
+        stop();
+        useAutomationStore.setState({ rules: [], draft: null, loaded: false, reviewSyncRequired: false });
+        const fresh = scenario === "delivered" ? done : pending;
+        const next = harness(async () => ({ rules: [fresh], history: [] }));
+        next.client.automationUpdate = vi.fn(async () => done);
+        next.automationList.mockResolvedValueOnce({ rules: [{ ...pending, execution_revision: "36893488147419103230" }], history: [] });
+        next.automationList.mockResolvedValueOnce({ rules: [{ ...pending, targets: [{
+          ...target, manual_fire: { ...target.manual_fire, request_id: "wrong" },
+        }] }], history: [] });
+        stop = startAutomationSync(next.client);
+        await settle();
+        expect(state()).toMatchObject({ rules: [], reviewSyncRequired: true, draft: null });
+        await state().refresh(next.client);
+        expect(state()).toMatchObject({ rules: [], reviewSyncRequired: true, draft: null });
+        expect(await submitReview(next.client, command)).toBe("superseded");
+        const newer = { ...form, text: "edited in the new document" };
+        const loading = state().refresh(next.client);
+        if (scenario === "typing" || scenario === "cleared") useAutomationStore.setState({ draft: newer });
+        if (scenario === "cleared") useAutomationStore.setState({ draft: null });
+        const commits: unknown[] = [];
+        const unsubscribe = useAutomationStore.subscribe(s => commits.push([s.rules, s.draft, s.reviewSyncRequired]));
+        await loading;
+        release();
+        expect(await late).toBe("superseded");
+        unsubscribe();
+        const expected = scenario === "typing" ? newer : scenario === "sensitive" || scenario === "cleared" ? null : form;
+        expect(commits).toEqual([[[fresh], expected, false]]);
+        expect(storage.size).toBe(0);
+        expect(next.client.automationUpdate).not.toHaveBeenCalled();
+        expect(old.client.automationUpdate).toHaveBeenCalledTimes(1);
+      } finally {
+        release();
+        stop();
+        useAutomationStore.setState({ draft: previousDraft });
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it("재연결 조회는 끊긴 요청을 기다리지 않고 승인·진행·버전을 한 번에 복원한다", async () => {
+    const pending = {
+      rule_id: "r", rule_revision: "spec", execution_revision: "36893488147419103231",
+      status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+        text: "", writer: { goal: "review" }, protected: true, submit: true, pause_on_user_input: true },
+      targets: [{ session_id: "a", phase: "paused", fires: 0, review_id: "review",
+        reason_code: "ai-approval", review_status: "pending", pending_text: "original" }],
+    } satisfies AutomationListResult["rules"][number];
+    const completed = { ...pending, execution_revision: "36893488147419103232",
+      targets: [{ session_id: "a", phase: "watching" as const, fires: 1, last_pty_submitted: true }] };
+    const initial = { rules: [pending], history: [], history_revision: "first" };
+    const h = harness(async () => initial);
+    const state = useAutomationStore.getState;
+    const priorDraft = state().draft;
+    const request = { rule_id: "r", session_id: "a", action: "approve", review_id: "review" } as const;
+    let releaseOld!: () => void, releaseNew!: () => void, releaseApproval!: () => void;
+    const approval = new Promise<void>(resolve => { releaseApproval = resolve; });
+    h.client.automationUpdate = vi.fn(async () => { await approval; return completed; });
+    publishTransportStatus({ connected: true, generation: 1 });
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      h.automationList.mockImplementationOnce(() => new Promise(resolve => {
+        releaseOld = () => resolve(initial);
+      }));
+      pollAutomation(h.client);
+      const decision = submitReview(h.client, request);
+      expect(h.client.automationUpdate).toHaveBeenCalledWith({ ...request,
+        expected_rule_revision: "spec", expected_execution_revision: pending.execution_revision });
+      publishTransportStatus({ connected: false, generation: 1 });
+      const draft = { ...defaultForm(null, 0), name: "latest local edit" };
+      useAutomationStore.setState({ draft });
+      h.automationList.mockResolvedValueOnce({ ...initial, history_revision: "stale",
+        rules: [{ ...pending, execution_revision: "36893488147419103230" }] });
+      publishTransportStatus({ connected: true, generation: 2 });
+      await settle();
+      expect(h.automationList).toHaveBeenCalledTimes(3);
+      expect(state()).toMatchObject({ reviewSyncRequired: true, historyRevision: "first" });
+      expect(await submitReview(h.client, request)).toBe("superseded");
+      h.automationList.mockImplementationOnce(() => new Promise(resolve => {
+        releaseNew = () => resolve({ rules: [completed], history: [], history_revision: "final" });
+      }));
+      pollAutomation(h.client);
+      releaseOld();
+      releaseApproval();
+      expect(await decision).toBe("superseded");
+      await settle();
+      pollAutomation(h.client);
+      expect(h.automationList).toHaveBeenCalledTimes(4);
+      const commits: unknown[] = [];
+      const unsubscribe = useAutomationStore.subscribe(s => {
+        commits.push([s.reviewSyncRequired, s.historyRevision, s.rules, s.reviewRequests]);
+      });
+      releaseNew();
+      await settle();
+      unsubscribe();
+      expect(commits).toEqual([[false, "final", [completed], []]]);
+      expect(state().draft).toBe(draft);
+      expect(await submitReview(h.client, request)).toBe("changed");
+      expect(h.client.automationUpdate).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+      useAutomationStore.setState({ draft: priorDraft });
+    }
+  });
+
+  it("재접속 후 더 늦게 조회된 과거 실행은 만료된 승인 버튼을 되살리지 않는다", async () => {
+    const pending = {
+      rule_id: "r", status: "active", created_at_ms: 1, updated_at_ms: 1,
+      execution_revision: "36893488147419103231",
+      spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+        text: "", writer: { goal: "review" }, protected: true, submit: true, pause_on_user_input: true },
+      targets: [{ session_id: "a", phase: "paused", fires: 0, review_id: "old",
+        reason_code: "ai-approval", review_status: "pending", pending_text: "old input" }],
+    } satisfies AutomationListResult["rules"][number];
+    const recovered = { ...pending, status: "ended" as const, targets: [], ended_reason: "daemon-restart",
+      execution_revision: "36893488147419103232", recovered_approval: "submitted" as const };
+    const h = harness(async () => ({ rules: [pending], history: [] }));
+    h.client.automationUpdate = vi.fn(async () => pending);
+    publishTransportStatus({ connected: true, generation: 1 });
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      publishTransportStatus({ connected: false, generation: 1 });
+      h.automationList.mockResolvedValueOnce({ rules: [recovered], history: [] });
+      publishTransportStatus({ connected: true, generation: 2 });
+      await settle();
+      expect(useAutomationStore.getState().rules).toEqual([recovered]);
+      await useAutomationStore.getState().refresh(h.client);
+      expect(useAutomationStore.getState().rules).toEqual([recovered]);
+      expect(await submitReview(h.client, {
+        rule_id: "r", session_id: "a", action: "approve", review_id: "old",
+      })).toBe("changed");
+      expect(h.client.automationUpdate).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
+  });
+
+  it.each(["exit", "reconnect"] as const)("%s 후 도착한 이전 연결의 승인 성공은 현재 검토를 덮어쓰지 않는다", async event => {
+    const rule: AutomationRule = {
+      rule_id: "r", status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+        text: "", writer: { goal: "review" }, protected: true, submit: true, pause_on_user_input: true },
+      targets: [{ session_id: "a", phase: "paused", fires: 0, reason_code: "ai-approval",
+        review_status: "pending", review_id: "old", pending_text: "original" }],
+    };
+    let current = rule;
+    const h = harness(async () => ({ rules: [current], history: [] }));
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    h.client.automationUpdate = vi.fn(async (): Promise<AutomationRule> => {
+      await gate;
+      return { ...rule, targets: [{ session_id: "a", phase: "watching", fires: 1, review_status: "approved" }] };
+    });
+    publishTransportStatus({ connected: true, generation: 1 });
+    const stop = startAutomationSync(h.client);
+    const state = useAutomationStore.getState;
+    try {
+      await settle();
+      const request = { rule_id: "r", session_id: "a", review_id: "old", action: "approve" } as const;
+      const late = submitReview(h.client, request);
+      expect(state().reviewRequests).toHaveLength(1);
+      if (event === "exit") {
+        current = { ...rule, targets: [{ session_id: "a", phase: "done", fires: 0, reason_code: "session-exited" }] };
+        h.emitEvent({ kind: "session.exited", payload: {
+          session_id: "a", exit_code: 0, descendants_remaining: false, reason: "process_exit",
+        } });
+        expect(state().rules[0].targets[0].pending_text).toBeUndefined();
+      } else {
+        publishTransportStatus({ connected: false, generation: 1 });
+        expect(state().reviewSyncRequired).toBe(true);
+        expect(await submitReview(h.client, request)).toBe("superseded");
+        current = { ...rule, targets: [{ ...rule.targets[0], review_id: "fresh", pending_text: "new" }] };
+        publishTransportStatus({ connected: true, generation: 2 });
+        expect(state().reviewSyncRequired).toBe(true);
+      }
+      await settle();
+      expect(state().reviewRequests).toEqual([]);
+      expect(state().reviewSyncRequired).toBe(false);
+      const reads = h.automationList.mock.calls.length;
+      release();
+      expect(await late).toBe("superseded");
+      expect(h.automationList).toHaveBeenCalledTimes(reads);
+      expect(h.client.automationUpdate).toHaveBeenCalledTimes(1);
+      expect(state().rules[0].targets).toEqual(current.targets);
+    } finally {
+      release();
+      stop();
+    }
+  });
+
+  it("화면 조회와 배경 조회는 진행 중인 요청을 공유하고 실제 변경만 한 번 더 읽는다", async () => {
+    vi.useFakeTimers();
+    const page = useWorkbenchStore.getState().page;
+    useWorkbenchStore.setState({ page: "automation" });
+    const result = { rules: [{ rule_id: "r", status: "active" } as AutomationRule], history: [] };
+    let release!: () => void;
+    const h = harness(async () => result);
+    h.automationList.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(result); }));
+    const stop = startAutomationSync(h.client);
+    try {
+      pollAutomation(h.client);
+      pollAutomation(h.client);
+      expect(h.automationList).toHaveBeenCalledTimes(1);
+      h.emit({ change: "updated" });
+      release();
+      await settle();
+      expect(h.automationList).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(BACKGROUND_REFRESH_MS);
+      expect(h.automationList).toHaveBeenCalledTimes(2);
+      useWorkbenchStore.setState({ page: "terminal" });
+      await vi.advanceTimersByTimeAsync(BACKGROUND_REFRESH_MS);
+      expect(h.automationList).toHaveBeenCalledTimes(3);
+    } finally {
+      stop();
+      useWorkbenchStore.setState({ page });
+    }
+  });
+
   it("연결이 끊겨 실패한 조회는 다시 붙으면 다시 읽어 오류를 지운다", async () => {
     const calls = [
       () => Promise.reject(new Error("daemon connection closed")),
@@ -380,6 +1073,23 @@ describe("startAutomationSync", () => {
     }
   });
 
+  it("구 데몬의 민감한 초안은 알림·토스트에서 가리고 복사 대상으로 남기지 않는다", async () => {
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      h.emit({ change: "paused", reason_code: "cli-draft", text: "curl --token hide-this", name: "API_KEY=hide-this" });
+      await settle();
+      const notice = useNotificationStore.getState().items[0];
+      expect(notice.title).toBe("[redacted]");
+      expect(notice.draftText).toBeUndefined();
+      expect(notice.detail).not.toContain("hide-this");
+      expect(useWorkbenchStore.getState().toast).not.toContain("hide-this");
+    } finally {
+      stop();
+    }
+  });
+
   it("AI CLI에 보낼 글은 초안으로 알린다 — 토스트와 알림에 그 글을 싣는다", async () => {
     const h = harness();
     const stop = startAutomationSync(h.client);
@@ -523,6 +1233,22 @@ describe("startAutomationSync", () => {
       draft("sess-2", "", 6);
       await settle();
       expect(items()).not.toContain("sess-2:run the tests");
+    } finally {
+      stop();
+    }
+  });
+
+  it("독립 이벤트 ID를 가진 새 초안 뒤에 늦게 도착한 이전 응답을 복구하지 않는다", async () => {
+    const h = harness();
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      for (const at_ms of [1, 3, 2]) {
+        h.emit({ change: "paused", event_id: "event-" + at_ms, reason_code: "cli-draft",
+          session_id: "sess-1", text: "draft-" + at_ms, at_ms });
+      }
+      await settle();
+      expect(useNotificationStore.getState().items.map(item => item.draftText)).toEqual(["draft-3"]);
     } finally {
       stop();
     }

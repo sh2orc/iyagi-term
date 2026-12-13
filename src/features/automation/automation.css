@@ -8,6 +8,10 @@
   background: var(--bg);
 }
 
+:root[data-theme="light"] .automation-page {
+  --warn: #855907;
+}
+
 .automation-header {
   display: flex;
   align-items: center;
@@ -276,25 +280,6 @@
   margin-right: auto;
 }
 
-.automation-history-edit {
-  box-sizing: border-box;
-  width: min(440px, 90vw);
-  color: var(--fg);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 20px;
-  font-size: 14px;
-  justify-content: flex-end;
-  overflow-wrap: anywhere;
-  line-height: 1.5;
-}
-.automation-history-edit button { min-height: 36px; }
-.automation-history-edit :is(h3, p) { width: 100%; margin: 0 0 10px; }
-.automation-history-edit::backdrop { background: rgb(0 0 0 / 55%); }
-
-.automation-history-edit[open] { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-
 /* 최근 기록 머리: 제목과 규칙 거르기. */
 .automation-history-head {
   display: flex;
@@ -312,6 +297,64 @@
   min-width: 0;
   max-width: 60%;
   font-size: 12px;
+}
+
+.automation-history-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 115px), 1fr));
+  gap: 8px;
+  margin: 10px 0;
+}
+
+.automation-history-filters label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.automation-history-filters select {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  text-overflow: ellipsis;
+}
+
+.automation-history-stats,
+.automation-history-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-block: 6px;
+  font-size: 12px;
+}
+
+.automation-history-notice {
+  color: var(--warn);
+}
+
+.automation-history-text dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 12px;
+  user-select: text;
+}
+
+.automation-history-text dd {
+  margin: 0;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.automation-history-text ol {
+  border-inline-start: 2px solid var(--accent);
+  margin: 8px 0;
+  padding-inline-start: 24px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
 }
 
 .automation-field {
@@ -508,6 +551,8 @@
 }
 
 .automation-completion,
+.automation-run-label,
+.automation-unit-label,
 .automation-step-status {
   position: absolute;
   width: 1px;
@@ -618,6 +663,7 @@
   box-shadow: 0 -8px 12px -12px rgba(0, 0, 0, 0.35);
 }
 
+.automation-form-actions .automation-hint,
 .automation-form-actions .automation-error {
   flex: 1 1 220px;
   min-width: 0;
@@ -632,6 +678,19 @@
 
 .automation-form-actions button {
   padding: 6px 14px;
+}
+
+.automation-page button:disabled {
+  cursor: not-allowed;
+  background: var(--bg);
+  border-color: var(--border);
+  color: var(--fg-muted);
+}
+
+.automation-form-actions .automation-link {
+  color: var(--accent);
+  font-weight: 600;
+  padding-inline: 8px;
 }
 
 /* 대상 터미널 고르기: 탭별 묶음. */
@@ -768,7 +827,7 @@
 }
 
 .automation-rule.status-ended {
-  opacity: 0.75;
+  border-style: dashed;
 }
 
 .automation-rule-head {
@@ -883,16 +942,39 @@
   font-size: 12px;
 }
 
-/* 사람이 할 일이 있는 행(멈춤·확인 필요)과 끝난 규칙의 결과는 이유와 원인을 줄이지 않는다 —
-   고칠 방법이 문장 끝에 있다("…API 키를 고치면 다시 시작합니다"). 자동 재시도 중인 실패는
-   경고 색을 유지하되 한 줄로 두고 전체 원인은 툴팁으로 보여 준다. */
+/* 멈춤·확인 필요·종료 상태는 이유를 모두 보인다. 자동 재시도 중에는 원인을 펼쳐서 볼 수 있다. */
 .automation-target-results .automation-target,
+.automation-target:has(.automation-work-progress),
+.automation-target:has(.automation-review-status),
+.automation-target.repeat-held,
 .automation-target[data-cooldown],
 .automation-target.phase-paused,
 .automation-target.attention:not(.phase-watching) {
   flex-wrap: wrap;
   row-gap: 2px;
 }
+
+.automation-work-progress {
+  order: 2;
+  flex: 1 1 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  padding-block: 4px;
+}
+.automation-work-progress summary { cursor: pointer; }
+.automation-work-progress summary:focus-visible { outline: 2px solid currentColor; }
+.automation-work-progress :is(dl, ol, p) { margin: 6px 0; }
+.automation-work-progress dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+}
+.automation-work-progress dt { flex: 0 1 10em; font-weight: 600; }
+.automation-work-progress dd { flex: 1 1 16em; margin: 0; }
+.automation-work-progress ol { padding-inline-start: 1.75em; }
+.automation-work-progress li + li { margin-top: 3px; }
 
 .automation-target[data-cooldown] :is(.automation-target-name, .automation-phase) {
   white-space: normal;
@@ -921,8 +1003,59 @@
   row-gap: 2px;
 }
 
-.automation-target.attention.phase-watching .automation-target-detail[title] {
-  flex-basis: 12em;
+.automation-failure-detail {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.automation-failure-detail summary {
+  cursor: pointer;
+  color: var(--accent);
+  line-height: 26px;
+}
+
+.automation-failure-detail summary .automation-target-detail {
+  display: inline-block;
+  max-width: 60%;
+  margin-inline-start: 8px;
+  vertical-align: bottom;
+}
+
+.automation-failure-detail[open] .automation-target-detail {
+  display: none;
+}
+
+.automation-failure-detail p {
+  overflow-wrap: anywhere;
+  margin: 0 0 6px;
+  user-select: text;
+}
+
+.automation-pause-issues {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.automation-pause-issues button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--warn);
+  border-color: currentColor;
+}
+
+.automation-rule-actions button,
+.automation-target.attention button {
+  min-height: 28px;
+}
+
+@media (any-pointer: coarse) {
+  .automation-rule-actions button,
+  .automation-target.attention button,
+  .automation-pause-issues button,
+  .automation-failure-detail summary {
+    min-height: 44px;
+  }
 }
 
 .automation-targets {
@@ -953,6 +1086,41 @@
 
 .automation-target-name:hover {
   text-decoration: underline;
+}
+
+.automation-review-status {
+  flex: 0 1 auto;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid currentColor;
+  border-radius: 12px;
+  background: var(--bg);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.automation-review-status.review-rejected,
+.automation-review-status.review-undone {
+  color: var(--fg);
+}
+
+.automation-review-status.review-approved {
+  color: var(--ok);
+}
+
+.automation-review-text {
+  flex: 1 1 100%;
+  margin: 0;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .automation-phase {
@@ -1002,6 +1170,12 @@
   border-radius: 0;
 }
 
+.automation-history-more {
+  width: 100%;
+  margin-top: 8px;
+  padding: 7px 10px;
+}
+
 .automation-once-status,
 .automation-history-change {
   flex: 0 0 auto;
@@ -1045,6 +1219,8 @@
 
 .automation-history-text summary {
   cursor: pointer;
+  color: var(--fg);
+  padding-block: 5px;
 }
 
 .automation-history-text code,
@@ -1092,6 +1268,20 @@
   white-space: nowrap;
 }
 
+.automation-target-detail[role="note"] code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.automation-ai-note:focus,
+.automation-rule:focus,
+.automation-target:focus,
+.automation-target-detail[role="note"]:focus,
+.automation-status:focus,
+.automation-page summary:focus-visible,
+.automation-phase:focus-visible,
+.automation-controls button:focus-visible,
 .automation-page button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -1116,31 +1306,38 @@
   font-weight: 600;
 }
 
-/* 상단 바 버튼: 실행 중인 규칙 수, 사람이 봐야 하는 보류가 있으면 경고색. */
+/* 상단 바에는 확인이 필요한 상태만 표시한다. */
+.automation-controls {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
 .automation-button {
   position: relative;
 }
 
-.automation-button-count {
-  position: absolute;
-  top: -3px;
-  right: -4px;
-  min-width: 14px;
-  height: 14px;
-  padding: 0 3px;
-  box-sizing: border-box;
-  border-radius: 7px;
-  background: var(--accent-strong);
-  color: #fff;
-  font-size: 9px;
-  line-height: 14px;
-  text-align: center;
-  pointer-events: none;
+.automation-resume-all {
+  color: var(--ok);
 }
 
-.automation-button.attention .automation-button-count {
-  background: var(--warn);
-  color: #000;
+.automation-global-badge {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--fg-muted);
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.automation-global-badge.state-review,
+.automation-global-badge.state-held,
+.automation-global-badge.state-unconfirmed {
+  border-color: var(--warn);
+  color: var(--warn);
 }
 
 /* AI 연결: 폼 안의 작은 상자(데몬에 하나 — 모든 "AI가 작성" 규칙이 쓴다). */
@@ -1153,6 +1350,16 @@
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 6px;
+}
+
+.automation-ai-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
 
 /* 주소(와 빠른 선택)·키: 상자가 넓으면 나란히. */
@@ -1260,3 +1467,591 @@
   border-color: var(--danger);
   color: var(--danger);
 }
+
+.automation-jump {
+  display: none;
+}
+
+.automation-header-actions :is(.automation-review-jump, .automation-stop-all, .automation-resume-all) {
+  border-color: currentColor;
+  font-weight: 600;
+}
+
+.automation-review-jump {
+  color: var(--warn);
+}
+
+.automation-stop-all {
+  color: var(--danger);
+}
+
+.automation-target.repeat-held .automation-phase,
+.automation-target:has(.automation-review-status) :is(.automation-target-name, .automation-phase),
+.automation-review-context {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.automation-target:has(.automation-review-status) button {
+  min-height: 28px;
+  min-width: 28px;
+}
+
+@media (any-pointer: coarse) {
+  .automation-header-actions button,
+  .automation-target:has(.automation-review-status) button {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+.automation-review-context {
+  flex-basis: 100%;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.automation-target:has([data-pending-review], [data-partial-recovery]) {
+  margin-block: 5px;
+  padding: 10px;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warn);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.automation-target .automation-review-text {
+  padding: 10px;
+  background: var(--bg-panel);
+  font-size: 13px;
+  line-height: 1.55;
+  scroll-margin-block: 12px;
+  user-select: text;
+}
+
+.automation-review-text:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.automation-review-multiline {
+  flex-basis: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.automation-review-warning {
+  flex: 1 0 100%;
+  min-width: 0;
+  color: var(--fg);
+  border-inline-start: 3px solid var(--warn);
+  padding-inline-start: 8px;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  white-space: normal;
+}
+
+.automation-review-warning .automation-check {
+  padding-block: 8px;
+}
+
+.automation-review-stale {
+  flex-basis: 100%;
+  color: var(--warn);
+}
+
+@media (max-width: 900px) {
+  .automation-header {
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 12px 20px;
+  }
+
+  .automation-header-actions {
+    flex-wrap: wrap;
+    flex: 1 1 auto;
+    gap: 6px;
+  }
+
+  .automation-header-actions button {
+    padding-inline: 8px;
+  }
+
+  .automation-jump {
+    display: inline-block;
+  }
+
+  /* 검토 건수가 바뀌어도 멈춤과 터미널 복귀는 오른쪽 같은 자리에 둔다. */
+  .automation-stop-all,
+  .automation-header-actions:not(:has(.automation-stop-all)) .automation-return {
+    margin-left: auto;
+  }
+}
+
+@media (max-width: 680px) and (any-pointer: coarse) {
+  .automation-return kbd {
+    display: none;
+  }
+}
+
+.automation-handoff-details > summary {
+  padding: 6px 0;
+  cursor: pointer;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.automation-handoff-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+}
+
+.automation-protection {
+  display: grid;
+  gap: 6px;
+}
+
+/* 두 열에서는 승인 알림을 왼쪽 폼의 만들기 줄 위에 둔다. 오른쪽의 다음 검토 단추가
+   가려지면 그 자리를 눌러도 알림만 닫힌다. */
+@media (width > 900px) {
+  .automation-page:has([data-pending-review], [data-partial-recovery]) ~ .toast {
+    left: 16px;
+    right: auto;
+    bottom: 76px;
+  }
+}
+
+@media (max-width: 900px) {
+  body:has(.automation-page) .toast {
+    bottom: 76px;
+  }
+
+  /* 한 열에서는 알림을 옮겨도 검토 버튼을 덮는다. 알림 높이만큼 본문을 줄여
+     선택 적용 되돌리기와 부분 입력 복구를 바로 누를 수 있게 한다. */
+  #root:has(> .automation-page :is([data-pending-review], [data-partial-recovery])) {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .automation-page:has([data-pending-review], [data-partial-recovery]) {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .automation-page:has([data-pending-review], [data-partial-recovery]) ~ .toast {
+    position: static;
+    flex: none;
+    margin: 6px 16px;
+    max-width: none;
+    max-height: 20vh;
+    overflow: auto;
+    overflow-wrap: anywhere;
+  }
+}
+
+.automation-audit-search {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 10px;
+  min-height: 36px;
+}
+
+.automation-audit-tools {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  margin-block: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.automation-audit-tools :is([role="group"], dialog[open]),
+.automation-history-edit[open],
+.automation-audit-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.automation-audit-tools :is(small, [role="status"]) {
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.automation-audit-tools [role="alert"] { color: var(--warn); }
+.automation-audit-tools [role="status"]:empty { display: none; }
+.automation-audit-tools dialog,
+.automation-history-edit {
+  box-sizing: border-box;
+  width: min(440px, 90vw);
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 20px;
+  font-size: 14px;
+  justify-content: flex-end;
+}
+
+.automation-history-edit { overflow-wrap: anywhere; line-height: 1.5; }
+.automation-history-edit button { min-height: 36px; }
+:is(.automation-audit-tools dialog, .automation-history-edit) :is(h3, p) { width: 100%; margin: 0 0 10px; }
+:is(.automation-audit-tools dialog, .automation-history-edit)::backdrop { background: rgb(0 0 0 / 55%); }
+.automation-audit-nav { justify-content: space-between; }
+.automation-audit-nav [aria-disabled="true"] { opacity: .6; cursor: default; }
+.automation-history-disclosure :is(button, select) { min-height: 34px; }
+.automation-history-disclosure :is(button, select, input, summary):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (any-pointer: coarse) {
+  .automation-history-disclosure :is(button, select, input) { min-height: 44px; }
+}
+
+.automation-feedback {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 6px;
+  color: var(--fg);
+}
+
+.automation-feedback small {
+  flex: 1 1 180px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.automation-feedback select,
+:is(.automation-quality, .automation-diagnostics, .automation-versions, .automation-providers) button {
+  min-height: 34px;
+  max-width: 100%;
+  padding: 6px 10px;
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  cursor: pointer;
+}
+
+.automation-feedback select:focus-visible,
+:is(.automation-quality, .automation-diagnostics, .automation-versions, .automation-providers) :is(summary, button):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+:is(.automation-quality, .automation-diagnostics, .automation-versions, .automation-providers) {
+  margin-block: 14px;
+  padding-inline: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+:is(.automation-quality, .automation-diagnostics, .automation-versions, .automation-providers) summary {
+  cursor: pointer;
+  padding-block: 11px;
+  font-weight: 600;
+}
+
+:is(.automation-quality, .automation-diagnostics, .automation-versions, .automation-providers) p { margin: 5px 0; }
+:is(.automation-quality, .automation-diagnostics, .automation-versions, .automation-providers) [role="status"] { margin-block: 8px; }
+:is(.automation-quality, .automation-diagnostics, .automation-versions, .automation-providers) button[aria-disabled="true"] { opacity: .6; cursor: default; }
+:is(.automation-quality, .automation-diagnostics, .automation-versions, .automation-providers) ol {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  gap: 12px;
+}
+
+.automation-quality-row {
+  min-width: 0;
+  background: var(--bg-panel);
+  padding: 12px;
+  border-radius: 6px;
+}
+
+.automation-quality nav,
+.automation-quality-row header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: space-between;
+}
+
+.automation-quality-row dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 115px), 1fr));
+  gap: 8px;
+  border-block: 1px solid var(--border);
+  padding-block: 8px;
+  margin: 10px 0;
+}
+
+.automation-quality-row dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.automation-quality-row small { font-size: 12px; }
+@media (pointer: coarse) {
+  .automation-feedback select,
+  :is(.automation-quality, .automation-diagnostics, .automation-versions, .automation-providers) button { min-height: 44px; }
+}
+
+.automation-providers .provider-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 10px;
+  font-weight: 600;
+}
+.automation-providers details { padding-block-end: 8px; }
+.automation-providers ol { max-height: 22rem; overflow: auto; padding-inline-start: 20px; }
+.automation-providers li { margin-block: 8px; }
+.automation-providers h4 { margin-bottom: 4px; }
+:is(.automation-diagnostics, .automation-providers) dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr));
+  gap: 10px;
+  padding-block: 10px;
+  border-block: 1px solid var(--border);
+}
+
+:is(.automation-diagnostics, .automation-providers) dd {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+:is(.automation-diagnostics, .automation-providers) li {
+  background: var(--bg-panel);
+  border-radius: 6px;
+  padding: 12px;
+}
+
+:is(.automation-diagnostics, .automation-providers) code { user-select: all; }
+:is(.automation-diagnostics, .automation-providers) .ops-warning {
+  border-inline-start: 3px solid var(--warn);
+  padding-inline-start: 10px;
+}
+
+.automation-versions {
+  min-width: 0;
+}
+
+.automation-versions fieldset {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  margin: 10px 0;
+}
+
+.automation-versions label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  margin: 9px 0;
+}
+
+.automation-versions :is(input:not([type="checkbox"]), textarea, select) {
+  padding: 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  color: var(--fg);
+  background: var(--bg-panel);
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  font: inherit;
+}
+
+.automation-versions label:has(input[type="checkbox"]) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.automation-versions :is(input, textarea, select, [tabindex="-1"]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.automation-versions :is(button, .version-confirm) {
+  margin: 4px 6px 6px 0;
+}
+
+.automation-versions button:disabled { cursor: default; opacity: .55; }
+.automation-versions button.primary { border-color: var(--accent); font-weight: 600; }
+.automation-versions li,
+.automation-versions .version-diff dl > div {
+  padding: 10px;
+  background: var(--bg-panel);
+  border-radius: 6px;
+  margin-block: 6px;
+}
+
+.automation-versions .version-diff dd { margin: 3px 0; white-space: pre-wrap; }
+.automation-versions .version-diff dt { font-weight: 700; }
+.automation-versions [role="alert"] { border-inline-start: 3px solid var(--warn); padding-inline-start: 8px; }
+.automation-versions .version-confirm { font-weight: 600; }
+.automation-form .version-import { margin-block: 10px; min-height: 36px; }
+
+.automation-rollout {
+  padding: 10px;
+  margin-block: 12px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+.automation-versions .version-metrics {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+  margin-block-start: 16px;
+}
+
+.automation-versions .version-metrics caption { text-align: start; font-weight: 700; }
+.automation-versions .version-metrics :is(th, td) {
+  text-align: end;
+  padding: 6px 3px;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.automation-versions .version-metrics th:first-child { text-align: start; }
+
+.automation-versions .rollout-decision {
+  margin-block: 12px;
+  padding-block: 6px;
+  overflow-wrap: anywhere;
+}
+.automation-versions .rollout-decision .version-metrics { table-layout: fixed; }
+.automation-versions .rollout-decision .version-metrics th:first-child { width: 23%; }
+.automation-versions .rollout-decision caption { margin-block-end: 6px; }
+
+.automation-safety-decision {
+  flex: 1 1 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 1.5;
+}
+
+.automation-fields {
+  flex: 1 1 100%;
+  min-width: 0;
+  color: var(--fg);
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.automation-fields fieldset {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 10px;
+  min-inline-size: 0;
+  margin: 8px 0;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.automation-fields fieldset :is(div, .automation-field-edit) { grid-column: 1 / -1; }
+.automation-fields fieldset > button { grid-column: 1 / -1; justify-self: start; }
+.automation-fields :is(pre, code) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 14em;
+  overflow: auto;
+}
+.automation-fields :is(select, textarea, pre) {
+  box-sizing: border-box;
+  color: var(--fg);
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  min-width: 0;
+}
+.automation-fields textarea { width: 100%; resize: vertical; }
+.automation-fields small { display: block; font-size: 12px; }
+.automation-field-diff {
+  margin-block: 10px;
+  padding: 10px;
+  border-inline-start: 3px solid var(--accent);
+  background: var(--bg-panel);
+}
+.automation-field-diff ul { margin: 0; padding: 0; list-style: none; }
+.automation-field-diff li { margin-top: 6px; }
+.automation-field-diff :is(del, ins) { white-space: pre-wrap; font-family: monospace; }
+.automation-fields button { margin: 5px 6px 5px 0; }
+.automation-fields :is(button, select, label) { min-height: 34px; }
+.automation-fields label { display: flex; align-items: center; gap: 6px; }
+.automation-fields fieldset label { flex-direction: column; align-items: stretch; font-size: 12px; }
+.automation-fields :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.context-review {
+  margin-block: 10px;
+  padding: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.context-review summary { cursor: pointer; font-weight: 600; }
+.context-review fieldset, .context-review section {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  margin: 10px 0;
+  padding: 10px;
+  border: 1px solid var(--border);
+  grid-template-columns: minmax(0, 1fr);
+}
+.context-review :is(select, textarea, input[type=number]) {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 4px;
+  color: inherit;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  padding: 6px;
+}
+.context-docs { display: flex; flex-wrap: wrap; gap: 8px 14px; }
+.context-review pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 36vh;
+  overflow: auto;
+  background: var(--bg-panel);
+  padding: 10px;
+  margin: 0;
+  user-select: text;
+}
+.context-review :is(h4, p, ul) { margin-block: 5px; }
+.context-review :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

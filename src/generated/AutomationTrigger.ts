@@ -3,4 +3,4 @@
 /**
  * 언제 입력하는가.
  */
-export type AutomationTrigger = { "kind": "every", interval_ms: number, } | { "kind": "idle", quiet_ms: number, } | { "kind": "output", phrase: string, } | { "kind": "agent_done" };
+export type AutomationTrigger = { "kind": "manual_context" } | { "kind": "every", interval_ms: number, } | { "kind": "idle", quiet_ms: number, } | { "kind": "output", phrase: string, } | { "kind": "agent_done" };

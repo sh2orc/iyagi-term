@@ -7,7 +7,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Binding } from "../../generated/Binding";
 import type { Candidate } from "../../generated/Candidate";
 import type { Decision } from "../../generated/Decision";
@@ -831,6 +831,113 @@ function shellLaunch(requestId: string): LaunchRequest {
 }
 
 describe("MockDaemonClient automation.update", () => {
+  it("decodes one bounded UTF-8 tail and reuses it until the next output", async () => {
+    const { client } = newMock();
+    await client.workloadLaunch(shellLaunch("scrollback"));
+    await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
+    const rule = await client.automationCreate({ spec: {
+      name: "Review", target: { kind: "all" }, trigger: { kind: "manual_context" },
+      text: "", writer: { goal: "Review" }, protected: true, submit: true, pause_on_user_input: true,
+    } });
+    const session_id = rule.targets[0].session_id;
+    const preview = async () => {
+      const result = await client.automationContext({
+        action: "preview", rule_id: rule.rule_id, revision: rule.rule_revision!, session_id,
+        documents: [], files: [], input_rate: 1, output_rate: 4, output: true,
+      });
+      if (result.kind !== "preview") throw Error("missing preview");
+      return result;
+    };
+    client.emitProgramOutput(session_id, utf8("old header\n" + "x".repeat(1024 * 1024)));
+    const latest = utf8("최신 결과\nline two");
+    client.emitProgramOutput(session_id, latest.slice(0, 1));
+    client.emitProgramOutput(session_id, latest.slice(1));
+    const decode = vi.spyOn(TextDecoder.prototype, "decode");
+    try {
+      const first = await preview();
+      expect(first.user).toContain("최신 결과\nline two");
+      expect(first.user).not.toContain("old header");
+      expect(first.sources[0]).toMatchObject({ truncated: true, masked: false });
+      const next = await preview();
+      expect(next.user).toBe(first.user);
+      expect(next.ticket).not.toBe(first.ticket);
+      expect(decode).toHaveBeenCalledTimes(1);
+      expect(decode.mock.calls[0][0]?.byteLength).toBeLessThanOrEqual(16 * 1024);
+      client.emitProgramOutput(session_id, utf8("\nAPI_KEY=do-not-copy"));
+      expect(await client.automationContext({ action: "approve", ticket: next.ticket })).toEqual({
+        kind: "status", status: "expired",
+      });
+      const updated = await preview();
+      expect(updated.sources[0].masked).toBe(true);
+      expect(updated.user).not.toContain("do-not-copy");
+      expect(decode).toHaveBeenCalledTimes(2);
+    } finally {
+      decode.mockRestore();
+    }
+  });
+
+  it("keeps B approvable after an out-of-order preview A", async () => {
+    const { client } = newMock();
+    await client.workloadLaunch(shellLaunch("preview"));
+    await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
+    const rule = await client.automationCreate({ spec: {
+      name: "Review", target: { kind: "all" }, trigger: { kind: "manual_context" },
+      text: "", writer: { goal: "Review" }, protected: true, submit: true, pause_on_user_input: true,
+    } });
+    const preview = (sequence: number) => client.automationContext({
+      action: "preview", request_order: ["55486666-0fb2-4ee8-b55d-cf4eda27b285", sequence],
+      rule_id: rule.rule_id, revision: rule.rule_revision!, session_id: rule.targets[0].session_id,
+      documents: [], files: [], input_rate: 1, output_rate: 4, output: false,
+    });
+    const b = await preview(2);
+    if (b.kind !== "preview") throw Error("missing ticket");
+    await expect(preview(1)).rejects.toMatchObject({ details: { reason_code: "context_stale" } });
+    await expect(preview(2)).rejects.toMatchObject({ details: { reason_code: "context_stale" } });
+    expect(await client.automationContext({ action: "approve", ticket: b.ticket })).toEqual({
+      kind: "status", status: "completed",
+    });
+  });
+
+  it("distinguishes local pre-dispatch failures from lost replies and deduplicates accepted requests", async () => {
+    const { client } = newMock();
+    await client.workloadLaunch(shellLaunch("dispatch"));
+    await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
+    const rule = await client.automationCreate({ spec: {
+      name: "Review", target: { kind: "all" }, trigger: { kind: "idle", quiet_ms: 300_000 },
+      text: "", writer: { goal: "Review" }, submit: true, pause_on_user_input: true,
+    } });
+    const request = { rule_id: rule.rule_id, action: "fire_now" as const, request_id: "dispatch-1",
+      expected_rule_revision: rule.rule_revision };
+    expect(client.automationFireAccepted("remote", request.request_id)).toBeUndefined();
+    expect(client.automationFireAccepted(rule.rule_id, request.request_id)).toBe(false);
+    await client.automationUpdate(request);
+    expect(client.automationFireAccepted(rule.rule_id, request.request_id)).toBe(true);
+    const replay = await client.automationUpdate(request);
+    expect(replay.targets[0]).toMatchObject({
+      fires: 1, manual_fire: { request_id: request.request_id, status: "completed", target_count: 1 },
+    });
+  });
+
+  it("rejects a delayed resume after a second pause without changing state or history", async () => {
+    const { client } = newMock();
+    await client.workloadLaunch(shellLaunch("resume"));
+    await client.automationAiSet({ base_url: "http://localhost:11434/v1", model: "local" });
+    const { rule_id } = await client.automationCreate({ spec: {
+      name: "Review", target: { kind: "all" }, trigger: { kind: "idle", quiet_ms: 300_000 },
+      text: "", writer: { goal: "Review" }, submit: true, pause_on_user_input: true,
+    } });
+    const first = await client.automationUpdate({ rule_id, action: "pause" });
+    const resume = { rule_id, action: "resume" as const, expected_execution_revision: first.execution_revision };
+    await client.automationUpdate(resume);
+    const second = await client.automationUpdate({ rule_id, action: "pause" });
+    expect(second.execution_revision).not.toBe(first.execution_revision);
+    const before = await client.automationList();
+    await expect(client.automationUpdate(resume)).rejects.toMatchObject({
+      code: "REVISION_CONFLICT", details: { reason_code: "automation_execution_changed" },
+    });
+    expect(await client.automationList()).toEqual(before);
+  });
+
   it("rejects stale immediate sends across edits, even when the original AI settings return", async () => {
     const { client } = newMock();
     await client.workloadLaunch(shellLaunch("review"));
@@ -948,6 +1055,28 @@ describe("MockDaemonClient automation.update", () => {
     await expect(client.automationUpdate({ rule_id: "rule", action: "regenerate", session_id: "second" })).rejects.toThrow("still current");
   });
 
+  it("keeps partial input on resume and only undoes the matching review once", async () => {
+    const { client } = newMock();
+    client.seedAutomationRules([{
+      rule_id: "rule", status: "paused", created_at_ms: 0, updated_at_ms: 0,
+      spec: {
+        name: "Review", target: { kind: "sessions", session_ids: ["first"] },
+        trigger: { kind: "agent_done" }, text: "", writer: { goal: "Review" },
+        protected: true, submit: true, pause_on_user_input: true,
+      },
+      targets: [{ session_id: "first", phase: "paused", fires: 0, reason_code: "left-unsent",
+        review_status: "partial", pending_text: "review", review_id: "current" }],
+    }]);
+    const resumed = await client.automationUpdate({ rule_id: "rule", action: "resume" });
+    expect(resumed.targets[0]).toMatchObject({ phase: "paused", review_status: "partial" });
+    const undo = (review_id: string) => client.automationUpdate({
+      rule_id: "rule", action: "undo", session_id: "first", review_id,
+    });
+    await expect(undo("old")).rejects.toMatchObject({ details: { reason_code: "automation_undo_changed" } });
+    expect((await undo("current")).targets[0]).toMatchObject({ review_status: "undone", fires: 0 });
+    await expect(undo("current")).rejects.toMatchObject({ details: { reason_code: "automation_undo_missing" } });
+  });
+
   it("retries only a failed AI target and leaves an existing draft alone", async () => {
     const { client } = newMock();
     client.seedAutomationRules([{
@@ -967,6 +1096,12 @@ describe("MockDaemonClient automation.update", () => {
     expect(result.targets[1]).toMatchObject({ session_id: "second", fires: 0, reason_code: "ai-writing", in_flight: true });
     await expect(client.automationUpdate({ rule_id: "rule", action: "retry_target", session_id: "second" })).rejects.toThrow();
     await expect(client.automationUpdate({ rule_id: "rule", action: "retry_target", session_id: "first" })).rejects.toThrow();
+    const paused = await client.automationUpdate({ rule_id: "rule", action: "pause" });
+    expect(paused.targets[1].in_flight).toBeFalsy();
+    const resumed = await client.automationUpdate({ rule_id: "rule", action: "resume" });
+    expect(resumed.targets[1].reason_code).toBeUndefined();
+    expect(resumed.targets[1].in_flight).toBeFalsy();
+    expect(resumed.targets[1].fires).toBe(0);
   });
 });
 
@@ -1424,4 +1559,33 @@ describe("MockDaemonClient usability contracts (W1b)", () => {
     expect(await client.workspaceCleanup({ request_id: "clean-1", mission_id: id })).toEqual(cleaned);
     expect((await client.workspaceUsage({ mission_id: id })).missions[0]).toMatchObject({ workspaces: 2, bytes: String(2 * 1048576) });
   });
+});
+
+it("requires a fresh comparison if the provider changes while adopting a legacy AI rule", async () => {
+  const { client } = newMock();
+  const base_url = "http://localhost:11434/v1";
+  await client.automationAiSet({ base_url, model: "original", api_key: "never-serialize" });
+  const { rule_id } = await client.automationCreate({ spec: {
+    name: "review", text: "", target: { kind: "all" }, trigger: { kind: "idle", quiet_ms: 300000 },
+    writer: { goal: "Check progress" }, protected: true, submit: false, pause_on_user_input: true,
+  } });
+  const read = () => client.automationVersions({ rule_id, action: "read" });
+  let book = await read();
+  const spec = book.current!;
+  const save = () => client.automationVersions({ rule_id, action: "save", revision: book.revision, spec });
+  book = await save();
+  for (const action of ["validate", "compare", "approve"] as const) {
+    book = await client.automationVersions({ rule_id, action, revision: book.revision });
+  }
+  await client.automationAiSet({ base_url, model: "changed" });
+  const publish = () => client.automationVersions({ rule_id, action: "publish", revision: book.revision });
+  await expect(publish()).rejects.toMatchObject({ details: { reason_code: "version_conflict" } });
+  book = await read();
+  expect(book.stale).toBe(true);
+  expect(book.current?.writer?.policy?.model).toBe("changed");
+  expect(book.draft?.writer?.policy?.model).toBe("original");
+  await expect(publish()).rejects.toMatchObject({ details: { reason_code: "version_conflict" } });
+  book = await save();
+  expect(book).toMatchObject({ stage: "draft", stale: false, history: [] });
+  expect(JSON.stringify(book)).not.toContain("never-serialize");
 });

@@ -2,6 +2,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ControllerContext } from "../../app/controllerContext";
+import { useModalFocusReturn } from "../../app/focusTerminal";
+import { ModalHost } from "../../app/Modals";
 import { t } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { HandoffContext, HandoffRule } from "../daemon/client";
@@ -43,6 +45,58 @@ afterEach(() => {
 });
 
 describe("HandoffDialog", () => {
+  it("전환 창의 직접 입력 칸도 Tab 순서에 포함하고 Esc로 닫으면 호출 위치로 돌아간다", async () => {
+    function Host() {
+      const modal = useWorkbenchStore(s => s.modal);
+      useModalFocusReturn(modal);
+      return modal ? <ModalHost platform="darwin" /> : null;
+    }
+    const opener = document.body.appendChild(document.createElement("button"));
+    const key = (key: string, options: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options });
+      act(() => { document.activeElement!.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    try {
+      act(() => root.render(<ControllerContext.Provider value={controller}><Host /></ControllerContext.Provider>));
+      opener.focus();
+      await act(async () => { useWorkbenchStore.getState().openModal({ kind: "handoff", source }); });
+      const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
+      expect(document.getElementById(dialog.getAttribute("aria-describedby")!)?.textContent).toContain("/work");
+      const resume = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      expect(resume.closest("label")?.htmlFor).toBe(resume.id);
+      const model = dialog.querySelector("select")!;
+      model.focus();
+      act(() => {
+        model.value = "<typed>";
+        model.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      const editor = document.getElementById(model.getAttribute("aria-controls")!)!;
+      expect(key("Tab")).toBe(true);
+      expect(document.activeElement).toBe(editor);
+      opener.focus();
+      expect(document.activeElement).toBe(editor);
+      expect(key("Tab", { shiftKey: true })).toBe(true);
+      expect(document.activeElement).toBe(model);
+      const close = dialog.querySelector<HTMLButtonElement>('[aria-keyshortcuts="Escape"]')!;
+      close.focus();
+      expect(key("Tab")).toBe(true);
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).not.toBe(close);
+      key("Tab", { shiftKey: true });
+      expect(document.activeElement).toBe(close);
+      editor.focus();
+      expect(key("Escape", { isComposing: true })).toBe(false);
+      expect(dialog.isConnected).toBe(true);
+      expect(key("Escape")).toBe(true);
+      expect(dialog.isConnected).toBe(false);
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      act(() => useWorkbenchStore.getState().closeModal());
+      opener.remove();
+    }
+  });
+
   it("prevents repeated cancellation while pending and allows retry after an error", async () => {
     const armed: HandoffRule = { source_id: "s-1", request_id: "reserve-1", status: "armed", provider: "codex" };
     useHandoffRules.setState({ rules: { "s-1": armed } });

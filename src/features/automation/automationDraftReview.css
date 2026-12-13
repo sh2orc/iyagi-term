@@ -32,3 +32,7 @@
 }
 .automation-draft-review footer { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 .automation-draft-review button { min-height: 44px; }
+.automation-draft-review [role="status"]:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

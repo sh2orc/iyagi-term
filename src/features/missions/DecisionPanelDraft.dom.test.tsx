@@ -50,7 +50,7 @@ it("Ctrl+Enter로 보내는 동안 답변 칸은 읽기 전용일 뿐 비활성�
   client.artifactBegin = vi.fn(async () => ({ upload_id: "upload-1", chunk_bytes: 4096 }));
   client.artifactWrite = vi.fn(async () => ({ next_offset: "12" }));
   client.artifactCommit = vi.fn(async () => ({ id: "artifact-answer", sha256: "0".repeat(64), bytes: "12", media_type: "text/plain; charset=utf-8" }));
-  let fail = (_: Error) => {};
+  let fail!: (value: Error) => void;
   const answer = vi.spyOn(client, "missionDecisionAnswer").mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
   const ui = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => undefined} />);
   await flushAsync();
@@ -80,7 +80,7 @@ it("보내기·선택지 단추로 보낸 뒤 실패하면 그 단추로 초점�
   client.artifactBegin = vi.fn(async () => ({ upload_id: "upload-1", chunk_bytes: 4096 }));
   client.artifactWrite = vi.fn(async () => ({ next_offset: "12" }));
   client.artifactCommit = vi.fn(async () => ({ id: "artifact-answer", sha256: "0".repeat(64), bytes: "12", media_type: "text/plain; charset=utf-8" }));
-  let fail = (_: Error) => {};
+  let fail!: (value: Error) => void;
   vi.spyOn(client, "missionDecisionAnswer").mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
   const press = async (button: HTMLButtonElement) => {
     button.focus();

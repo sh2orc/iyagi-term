@@ -33,20 +33,36 @@ export function handoffAvailability(sources: readonly HandoffSource[], rows: rea
   return { conflict, pending: sources.filter(source => !bySource.has(source.sessionId)) };
 }
 
-/** Discover installations and read subscriptions once for the whole selection. */
-export async function planHandoffs(controller: HandoffController, sources: HandoffSource[], choice: Choice, labelFor: (id: string) => string, ruleId?: string) {
-  if (!sources.length) throw new Error(t("automation.handoff.noSources"));
+async function planHandoffSwitches(controller: HandoffController, sources: HandoffSource[], choice: Choice, labelFor: (id: string) => string, ruleId?: string) {
+  if (!sources.length) return { switches: [], unavailable: [] };
   const rows = await syncHandoffs(() => controller.handoffRules({ action: "list" }));
   const { conflict, pending } = handoffAvailability(sources, rows, ruleId);
   if (conflict) throw new Error(t("automation.handoff.conflict", { terminal: labelFor(conflict.sessionId) }));
   // Every terminal already has this rule's reservation: nothing to add.
-  if (!pending.length) return [];
+  if (!pending.length) return { switches: [], unavailable: [] };
   const candidates = await handoffCandidates(null);
-  return pending.map(source => {
+  const switches: PlannedSwitch[] = [];
+  const unavailable: HandoffSource[] = [];
+  for (const source of pending) {
     const target = chooseHandoff(candidates, source, choice);
-    if (!target) throw new Error(t("automation.handoff.noChoice", { terminal: labelFor(source.sessionId) }));
-    return { source, target };
-  });
+    if (target) switches.push({ source, target });
+    else unavailable.push(source);
+  }
+  return { switches, unavailable };
+}
+
+/** Discover installations and read subscriptions once for the whole selection. */
+export async function planHandoffs(controller: HandoffController, sources: HandoffSource[], choice: Choice, labelFor: (id: string) => string, ruleId?: string) {
+  if (!sources.length) throw new Error(t("automation.handoff.noSources"));
+  const { switches, unavailable } = await planHandoffSwitches(controller, sources, choice, labelFor, ruleId);
+  const missing = unavailable[0];
+  if (missing) throw new Error(t("automation.handoff.noChoice", { terminal: labelFor(missing.sessionId) }));
+  return switches;
+}
+
+/** Automatic mode keeps an otherwise valid rule usable when no target currently has quota. */
+export function planAutomaticHandoffs(controller: HandoffController, sources: HandoffSource[], labelFor: (id: string) => string, ruleId?: string) {
+  return planHandoffSwitches(controller, sources, "auto", labelFor, ruleId);
 }
 
 /** Each daemon reservation is independent. Keep successes when another terminal closes. */

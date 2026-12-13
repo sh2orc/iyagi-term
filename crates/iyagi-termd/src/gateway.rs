@@ -84,13 +84,11 @@ const FORWARD_RESPONSE_HEADERS: [&str; 5] = [
     "x-should-retry",
 ];
 
-/// 업스트림 연결 수립 상한. 응답 대기·본문은 끊지 않는다(긴 생성은 정상이고
-/// CLI가 `API_TIMEOUT_MS`로 스스로 끊는다) — 연결조차 안 되는 경우만 자른다.
-/// 읽기 타임아웃도 일부러 두지 않는다: 비스트리밍 응답은 생성이 끝날 때까지
-/// 몇 분씩 아무 바이트도 오지 않을 수 있어, 안전한 값은 CLI 자신의 타임아웃
-/// (기본 600 s, 사용자 설정 가능)보다 길어야 하고 그러면 쓸모가 없다.
-/// 죽은 연결은 아래 TCP keepalive가 잡는다.
+/// 연결 수립은 따로 제한한다. 비스트리밍 생성 중에는 응답이 오래
+/// 없을 수 있어 읽기마다 짧은 제한을 두지 않고 전체 중계 시간을 제한한다.
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Mirrors the routed CLI API_TIMEOUT_MS. Includes body, retries and streaming.
+const GATEWAY_LIMIT: Duration = Duration::from_millis(3_000_000);
 
 /// 업스트림 TCP keepalive. 맥이 잠든 사이 NAT·공유기가 버린 연결은 깨어난
 /// 뒤에도 아무 신호가 없는 half-open이 되어, 풀에 남은 연결로 보낸 요청이나
@@ -121,6 +119,7 @@ const MAX_SSE_LINE: usize = 1024 * 1024;
 /// 공유 상태. `DaemonState.gateway`로 살고, 서버 태스크와 런치 파이프라인이
 /// 같은 인스턴스를 본다.
 pub struct Gateway {
+    pub(crate) daemon: std::sync::OnceLock<std::sync::Weak<crate::state::DaemonState>>,
     /// 관측 라우팅 on/off(`gateway.set_policy`). 꺼져 있으면 새 라우팅을
     /// 감싸지 않는다(이미 감싸인 세션은 계속 흐른다).
     enabled: AtomicBool,
@@ -136,8 +135,7 @@ pub struct Gateway {
     secrets_root: PathBuf,
     /// 업스트림 기본 URL. Z.ai Anthropic 호환 엔드포인트(테스트가 바꾼다).
     upstream_base: String,
-    /// 업스트림 호출용 비동기 클라이언트(스트리밍, 타임아웃 없음 —
-    /// CLI가 `API_TIMEOUT_MS`로 스스로 끊는다).
+    /// 전체 시간 제한은 스트리밍과 재시도를 포함해 중계 루프에서 적용한다.
     client: reqwest::Client,
     /// API 키 회전 엔진(09 §3). 상태(쿨다운·격리·커서)는 여기 산다.
     pool: std::sync::Mutex<crate::key_pool::KeyPool>,
@@ -192,6 +190,7 @@ impl Gateway {
             .build()
             .unwrap_or_default();
         Gateway {
+            daemon: Default::default(),
             enabled: AtomicBool::new(false),
             blocked: AtomicBool::new(false),
             port: AtomicU16::new(0),
@@ -751,235 +750,392 @@ async fn handle_conn(gateway: Arc<Gateway>, stream: tokio::net::TcpStream) {
         return;
     }
 
-    // 본문: Content-Length 필수(청크 요청은 411 — Claude Code는 고정 길이
-    // JSON만 보낸다).
-    let body = match read_body(&mut reader, &headers, &buf[head_len..]).await {
-        Ok(body) => body,
-        Err(code) => {
-            let _ = write_error(&mut writer, code, "request body could not be read").await;
+    // Hold through upload, failover and the last streaming byte. A dropped
+    // connection task cancels its waiter or releases its live lease.
+    let _lease = if let Some(source) = gateway.daemon.get() {
+        let Some(state) = source.upgrade() else {
             return;
-        }
-    };
-
-    // 업스트림 키 선택(풀 우선, 단일 키 폴백 — 09 §3.3) + 사전 스트림
-    // 1회 페일오버. 시도는 최대 2회: 사전 스트림 401/429/402나 연결 수립
-    // 실패이고 보낼 다른 키가 있으면, 결과를 회전 엔진에 기록하고 실패한
-    // 키를 빼고 **한 번** 다시 보낸다. 5xx는 기록만 한다(요청이 처리됐을
-    // 수 있다). SSE가 흐르기 시작한 뒤의 오류는 재시도하지 않는다.
-    let body = bytes::Bytes::from(body);
-    let session_bound = gateway.session_key(&token);
-    let mut failed: Option<String> = None;
-    let mut response: Option<(reqwest::Response, Option<String>)> = None;
-    for attempt in 0..2 {
-        let (key_id, key) = match gateway.select_key(session_bound.as_deref(), failed.as_deref()) {
-            KeySelection::Key { id, secret } => (id, secret),
-            KeySelection::Exhausted { retry_after_ms } => {
-                let _ = write_pool_exhausted(&mut writer, retry_after_ms).await;
+        };
+        let mut waiter = state.ledger.waiter();
+        let start = std::time::Instant::now();
+        loop {
+            if gateway.is_blocked() {
+                let _ = write_error(&mut writer, 403, "blocked by gateway policy").await;
                 return;
             }
-            KeySelection::Missing => {
-                let _ =
-                    write_error(&mut writer, 502, "upstream credential is not configured").await;
+            match state.acquire_call(
+                &mut waiter,
+                term_core::reservation::ResourceClass::Gateway,
+                None,
+                Some(GATEWAY_LIMIT),
+            ) {
+                Ok(lease) => break Some(lease),
+                Err(_) if start.elapsed() < Duration::from_secs(2) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(_) => {
+                    let _ = write_error(&mut writer, 503, "local resources busy").await;
+                    return;
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    let remaining = _lease
+        .as_ref()
+        .and_then(|lease| lease.remaining())
+        .unwrap_or(GATEWAY_LIMIT);
+    // Dropping the relay future closes a partial stream; never append a
+    // second response once the upstream headers have been forwarded.
+    let mut completed = false;
+    let relay = async {
+        // 본문: Content-Length 필수(청크 요청은 411 — Claude Code는 고정 길이
+        // JSON만 보낸다).
+        let body = match read_body(&mut reader, &headers, &buf[head_len..]).await {
+            Ok(body) => body,
+            Err(code) => {
+                let _ = write_error(&mut writer, code, "request body could not be read").await;
                 return;
             }
         };
-        let url = format!("{}{}", gateway.upstream_base, target);
-        let mut request = gateway.client.request(method.clone(), &url);
-        for name in FORWARD_REQUEST_HEADERS {
-            for (_, value) in headers.iter().filter(|(key, _)| key == name) {
-                request = request.header(name, value.clone());
+
+        // 업스트림 키 선택(풀 우선, 단일 키 폴백 — 09 §3.3) + 사전 스트림
+        // 1회 페일오버. 시도는 최대 2회: 사전 스트림 401/429/402나 연결 수립
+        // 실패이고 보낼 다른 키가 있으면, 결과를 회전 엔진에 기록하고 실패한
+        // 키를 빼고 **한 번** 다시 보낸다. 5xx는 기록만 한다(요청이 처리됐을
+        // 수 있다). SSE가 흐르기 시작한 뒤의 오류는 재시도하지 않는다.
+        let request_bytes = body.len();
+        if let Some(call) = &_lease {
+            call.buffers(request_bytes);
+            #[derive(serde::Deserialize)]
+            struct Selector {
+                model: String,
+                #[serde(default)]
+                stream: bool,
             }
-        }
-        if !headers.iter().any(|(key, _)| key == "content-type") {
-            request = request.header("content-type", "application/json");
-        }
-        let request = request
-            .header("authorization", format!("Bearer {}", key.as_str()))
-            .header("x-api-key", key.as_str())
-            .body(body.clone());
-        let can_fail_over = |key_id: &Option<String>| {
-            attempt == 0
-                && key_id
-                    .as_deref()
-                    .is_some_and(|id| gateway.has_failover_key(id))
-        };
-        match request.send().await {
-            Ok(upstream) => {
-                let status = upstream.status().as_u16();
-                // 키는 쓰였다 — 장부(요청 수)와 세션 친화성 갱신.
-                gateway.note_key_attempt(key_id.as_deref());
-                gateway.rebind_session_key(&token, key_id.as_deref());
-                let outcome = key_outcome(status, &upstream);
-                gateway.record_key_outcome(key_id.as_deref(), outcome, epoch_ms());
-                let retryable =
-                    matches!(outcome, KeyOutcome::Auth | KeyOutcome::RateLimited { .. });
-                if retryable && can_fail_over(&key_id) {
-                    tracing::info!(path = %target, status, "gateway pre-stream failure; failing over");
-                    failed = key_id;
-                    continue;
+            let Some(state) = gateway.daemon.get().and_then(std::sync::Weak::upgrade) else {
+                return;
+            };
+            if let Some(selector) = serde_json::from_slice::<Selector>(&body)
+                .ok()
+                .filter(|s| !s.model.trim().is_empty())
+            {
+                let key = crate::model_history::gateway_key(
+                    &gateway.upstream_base,
+                    &target,
+                    &selector.model,
+                    selector.stream,
+                    request_bytes,
+                );
+                call.outcome(term_core::reservation::CallOutcome::NotSent);
+                if !call.refine_gateway(&state, key, request_bytes) {
+                    let _ = write_error(&mut writer, 503, "local resources busy").await;
+                    return;
                 }
-                response = Some((upstream, key_id));
-                break;
-            }
-            Err(error) => {
-                tracing::warn!(path = %target, %error, "gateway upstream request failed");
-                gateway.record_key_outcome(key_id.as_deref(), KeyOutcome::Transport, epoch_ms());
-                // 연결 수립 실패만 다시 보낸다 — 그 밖의 오류는 본문이 이미
-                // 업스트림에 닿았을 수 있다(두 번 실행·과금 위험).
-                if error.is_connect() && can_fail_over(&key_id) {
-                    failed = key_id;
-                    continue;
-                }
-                let _ = write_error(&mut writer, 502, "upstream request failed").await;
+            } else if (state.ledger.dispatch_policy().http.has_limits()
+                || state.ledger.dispatch_policy().has_protected_routes())
+                && method == reqwest::Method::POST
+            {
+                // A malformed selector must not bypass an explicit price or rate limit.
+                let _ = write_error(&mut writer, 400, "model required for admission").await;
                 return;
             }
         }
-    }
-    let Some((response, used_key)) = response else {
-        let _ = write_error(&mut writer, 502, "upstream request failed").await;
-        return;
-    };
-
-    let status = response.status().as_u16();
-    let forward: Vec<(String, String)> = FORWARD_RESPONSE_HEADERS
-        .iter()
-        .filter_map(|name| {
-            response
-                .headers()
-                .get(*name)
-                .and_then(|value| value.to_str().ok())
-                .map(|value| ((*name).to_string(), value.to_string()))
-        })
-        .collect();
-    let is_sse = response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"));
-    let counts_usage = target.split('?').next() == Some("/v1/messages");
-
-    if is_sse {
-        let mut scan = SseUsageScan::default();
-        if write_stream_head(&mut writer, status, &forward)
-            .await
-            .is_err()
-        {
-            return;
+        let body = bytes::Bytes::from(body);
+        let session_bound = gateway.session_key(&token);
+        let mut failed: Option<String> = None;
+        let mut response: Option<(reqwest::Response, Option<String>)> = None;
+        for attempt in 0..2 {
+            let (key_id, key) = match gateway
+                .select_key(session_bound.as_deref(), failed.as_deref())
+            {
+                KeySelection::Key { id, secret } => (id, secret),
+                KeySelection::Exhausted { retry_after_ms } => {
+                    let _ = write_pool_exhausted(&mut writer, retry_after_ms).await;
+                    return;
+                }
+                KeySelection::Missing => {
+                    let _ = write_error(&mut writer, 502, "upstream credential is not configured")
+                        .await;
+                    return;
+                }
+            };
+            let url = format!("{}{}", gateway.upstream_base, target);
+            let mut request = gateway.client.request(method.clone(), &url);
+            for name in FORWARD_REQUEST_HEADERS {
+                for (_, value) in headers.iter().filter(|(key, _)| key == name) {
+                    request = request.header(name, value.clone());
+                }
+            }
+            if !headers.iter().any(|(key, _)| key == "content-type") {
+                request = request.header("content-type", "application/json");
+            }
+            let request = request
+                .header("authorization", format!("Bearer {}", key.as_str()))
+                .header("x-api-key", key.as_str())
+                .body(body.clone());
+            let can_fail_over = |key_id: &Option<String>| {
+                attempt == 0
+                    && key_id
+                        .as_deref()
+                        .is_some_and(|id| gateway.has_failover_key(id))
+            };
+            if let Some(call) = &_lease {
+                if !call.proof_allows_send(attempt > 0) {
+                    let _ = write_error(&mut writer, 503, "dispatch proof unavailable").await;
+                    return;
+                }
+                call.outcome(term_core::reservation::CallOutcome::Failed);
+            }
+            match request.send().await {
+                Ok(upstream) => {
+                    if let Some(call) = &_lease {
+                        call.note_peer(&upstream);
+                    }
+                    let status = upstream.status().as_u16();
+                    // 키는 쓰였다 — 장부(요청 수)와 세션 친화성 갱신.
+                    gateway.note_key_attempt(key_id.as_deref());
+                    gateway.rebind_session_key(&token, key_id.as_deref());
+                    let outcome = key_outcome(status, &upstream);
+                    gateway.record_key_outcome(key_id.as_deref(), outcome, epoch_ms());
+                    let retryable =
+                        matches!(outcome, KeyOutcome::Auth | KeyOutcome::RateLimited { .. });
+                    if retryable && can_fail_over(&key_id) {
+                        tracing::info!(path = %target, status, "gateway pre-stream failure; failing over");
+                        failed = key_id;
+                        continue;
+                    }
+                    response = Some((upstream, key_id));
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(path = %target, %error, "gateway upstream request failed");
+                    gateway.record_key_outcome(
+                        key_id.as_deref(),
+                        KeyOutcome::Transport,
+                        epoch_ms(),
+                    );
+                    // 연결 수립 실패만 다시 보낸다 — 그 밖의 오류는 본문이 이미
+                    // 업스트림에 닿았을 수 있다(두 번 실행·과금 위험).
+                    if error.is_connect() && can_fail_over(&key_id) {
+                        failed = key_id;
+                        continue;
+                    }
+                    let _ = write_error(&mut writer, 502, "upstream request failed").await;
+                    return;
+                }
+            }
         }
-        let mut transport_ok = true;
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            match chunk {
-                Ok(bytes) => {
-                    scan.feed(&bytes);
-                    if write_chunk(&mut writer, &bytes).await.is_err() {
-                        // 클라이언트가 떠났다 — 키 탓이 아니다.
+        let Some((response, used_key)) = response else {
+            let _ = write_error(&mut writer, 502, "upstream request failed").await;
+            return;
+        };
+
+        let status = response.status().as_u16();
+        let forward: Vec<(String, String)> = FORWARD_RESPONSE_HEADERS
+            .iter()
+            .filter_map(|name| {
+                response
+                    .headers()
+                    .get(*name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(|value| ((*name).to_string(), value.to_string()))
+            })
+            .collect();
+        let is_sse = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"));
+        let mut revision = crate::model_history::headers(response.headers());
+        let counts_usage = target.split('?').next() == Some("/v1/messages");
+
+        if is_sse {
+            let mut scan = SseUsageScan {
+                revision,
+                ..Default::default()
+            };
+            if let Some(call) = &_lease {
+                call.outcome(term_core::reservation::CallOutcome::Cancelled);
+            }
+            if write_stream_head(&mut writer, status, &forward)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut transport_ok = true;
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        scan.feed(&bytes);
+                        if let Some(call) = &_lease {
+                            call.buffers(request_bytes.saturating_add(bytes.len()));
+                        }
+                        if write_chunk(&mut writer, &bytes).await.is_err() {
+                            // 클라이언트가 떠났다 — 키 탓이 아니다.
+                            transport_ok = false;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        // 업스트림이 중간에 끊겼다. 종결 청크를 쓰지 않고 닫아
+                        // 클라이언트가 잘린 본문을 완결된 응답으로 믿지 않게
+                        // 한다(네트워크 오류로 보고 스스로 재시도한다).
                         transport_ok = false;
+                        if let Some(call) = &_lease {
+                            call.outcome(term_core::reservation::CallOutcome::Failed);
+                        }
+                        gateway.record_key_outcome(
+                            used_key.as_deref(),
+                            KeyOutcome::Transport,
+                            epoch_ms(),
+                        );
                         break;
                     }
                 }
-                Err(_) => {
-                    // 업스트림이 중간에 끊겼다. 종결 청크를 쓰지 않고 닫아
-                    // 클라이언트가 잘린 본문을 완결된 응답으로 믿지 않게
-                    // 한다(네트워크 오류로 보고 스스로 재시도한다).
-                    transport_ok = false;
-                    gateway.record_key_outcome(
-                        used_key.as_deref(),
-                        KeyOutcome::Transport,
-                        epoch_ms(),
-                    );
-                    break;
+            }
+            if transport_ok {
+                transport_ok =
+                    writer.write_all(b"0\r\n\r\n").await.is_ok() && writer.flush().await.is_ok();
+                completed = transport_ok && status < 400;
+                if transport_ok && status >= 400 {
+                    if let Some(call) = &_lease {
+                        call.outcome(term_core::reservation::CallOutcome::Failed);
+                    }
+                }
+            } else {
+                let _ = writer.shutdown().await;
+            }
+            if let Some(call) = &_lease {
+                call.model_response(scan.revision, true);
+                if let Some(cost) = scan.cost_micros {
+                    call.model_cost(cost);
                 }
             }
-        }
-        if transport_ok {
-            let _ = writer.write_all(b"0\r\n\r\n").await;
-            let _ = writer.flush().await;
-        } else {
-            let _ = writer.shutdown().await;
-        }
-        if counts_usage {
-            gateway.record(
-                &token,
-                &scan.usage(),
-                scan.model(),
-                transport_ok && status < 400,
-            );
-        }
-    } else {
-        let mut payload: Vec<u8> = Vec::new();
-        let mut stream = response.bytes_stream();
-        let mut relay_error = None;
-        while let Some(chunk) = stream.next().await {
-            match chunk {
-                Ok(bytes) if payload.len() + bytes.len() <= MAX_RESPONSE_BUFFER => {
-                    payload.extend_from_slice(&bytes);
-                }
-                Ok(_) => {
-                    relay_error = Some("upstream response exceeded the gateway buffer");
-                    break;
-                }
-                Err(_) => {
-                    gateway.record_key_outcome(
-                        used_key.as_deref(),
-                        KeyOutcome::Transport,
-                        epoch_ms(),
-                    );
-                    relay_error = Some("upstream response was interrupted");
-                    break;
-                }
-            }
-        }
-        // 잘린 본문을 원래 상태 코드로 넘기지 않는다(중간이 빠진 JSON이
-        // 맞는 content-length를 달고 나가면 클라이언트는 성공으로 믿는다).
-        if let Some(message) = relay_error {
-            tracing::warn!(path = %target, message, "gateway could not relay upstream body");
-            let _ = write_error(&mut writer, 502, message).await;
             if counts_usage {
-                gateway.record(&token, &GatewayUsage::default(), None, false);
+                gateway.record(
+                    &token,
+                    &scan.usage(),
+                    scan.model(),
+                    transport_ok && status < 400,
+                );
             }
-            return;
-        }
-        let mut usage = GatewayUsage::default();
-        let mut model = None;
-        if counts_usage {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&payload) {
-                model = value
-                    .get("model")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string);
-                if let Some(u) = value.get("usage") {
-                    usage.input_tokens = u
-                        .get("input_tokens")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    usage.output_tokens = u
-                        .get("output_tokens")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    usage.cache_read_tokens = u
-                        .get("cache_read_input_tokens")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    usage.cache_write_tokens = u
-                        .get("cache_creation_input_tokens")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
+        } else {
+            let mut payload: Vec<u8> = Vec::new();
+            let mut stream = response.bytes_stream();
+            let mut relay_error = None;
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(bytes) if payload.len() + bytes.len() <= MAX_RESPONSE_BUFFER => {
+                        payload.extend_from_slice(&bytes);
+                        if let Some(call) = &_lease {
+                            call.buffers(request_bytes.saturating_add(payload.capacity()));
+                        }
+                    }
+                    Ok(_) => {
+                        relay_error = Some("upstream response exceeded the gateway buffer");
+                        break;
+                    }
+                    Err(_) => {
+                        gateway.record_key_outcome(
+                            used_key.as_deref(),
+                            KeyOutcome::Transport,
+                            epoch_ms(),
+                        );
+                        relay_error = Some("upstream response was interrupted");
+                        break;
+                    }
                 }
             }
+            // 잘린 본문을 원래 상태 코드로 넘기지 않는다(중간이 빠진 JSON이
+            // 맞는 content-length를 달고 나가면 클라이언트는 성공으로 믿는다).
+            if let Some(message) = relay_error {
+                tracing::warn!(path = %target, message, "gateway could not relay upstream body");
+                let _ = write_error(&mut writer, 502, message).await;
+                if counts_usage {
+                    gateway.record(&token, &GatewayUsage::default(), None, false);
+                }
+                return;
+            }
+            let mut usage = GatewayUsage::default();
+            let mut model = None;
+            if counts_usage {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    revision = crate::model_history::response(revision, &value);
+                    if let (Some(call), Some(cost)) = (
+                        &_lease,
+                        value
+                            .get("usage")
+                            .and_then(crate::model_history::cost_micros),
+                    ) {
+                        call.model_cost(cost);
+                    }
+                    model = value
+                        .get("model")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                    if let Some(u) = value.get("usage") {
+                        usage.input_tokens = u
+                            .get("input_tokens")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        usage.output_tokens = u
+                            .get("output_tokens")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        usage.cache_read_tokens = u
+                            .get("cache_read_input_tokens")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        usage.cache_write_tokens = u
+                            .get("cache_creation_input_tokens")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                    }
+                }
+            }
+            let mut headers_out = forward;
+            headers_out.push(("content-length".to_string(), payload.len().to_string()));
+            let borrowed: Vec<(&str, &str)> = headers_out
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            let wrote = write_response(&mut writer, status, &borrowed, &payload)
+                .await
+                .is_ok();
+            completed = wrote && status < 400;
+            if !wrote {
+                if let Some(call) = &_lease {
+                    call.outcome(term_core::reservation::CallOutcome::Cancelled);
+                }
+            }
+            if let Some(call) = &_lease {
+                call.model_response(revision, false);
+            }
+            if counts_usage {
+                gateway.record(&token, &usage, model.as_deref(), completed);
+            }
         }
-        let mut headers_out = forward;
-        headers_out.push(("content-length".to_string(), payload.len().to_string()));
-        let borrowed: Vec<(&str, &str)> = headers_out
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-            .collect();
-        let wrote = write_response(&mut writer, status, &borrowed, &payload)
-            .await
-            .is_ok();
-        if counts_usage {
-            gateway.record(&token, &usage, model.as_deref(), wrote && status < 400);
+    };
+    if tokio::time::timeout(
+        remaining,
+        crate::state::ModelLease::drive(_lease.as_ref(), relay),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!("gateway call deadline exceeded");
+    }
+    if !completed {
+        if let Some(call) = &_lease {
+            call.discard_sample();
         }
+    } else if let Some(call) = &_lease {
+        call.outcome(term_core::reservation::CallOutcome::Unrated);
     }
 }
 
@@ -1267,6 +1423,8 @@ fn reason_phrase(status: u16) -> &'static str {
 /// 절대 저장하지 않는다 — 파싱에 필요한 값만 꺼낸다.
 #[derive(Default)]
 struct SseUsageScan {
+    revision: term_core::reservation::ModelRevision,
+    cost_micros: Option<u64>,
     line: Vec<u8>,
     input_tokens: u64,
     cache_read_tokens: u64,
@@ -1298,9 +1456,19 @@ impl SseUsageScan {
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
             return;
         };
+        if let Some(cost) = value
+            .get("usage")
+            .or_else(|| value.pointer("/message/usage"))
+            .and_then(crate::model_history::cost_micros)
+        {
+            self.cost_micros = Some(cost);
+        }
         match value.get("type").and_then(serde_json::Value::as_str) {
             Some("message_start") => {
                 if self.model.is_none() {
+                    if let Some(message) = value.get("message") {
+                        self.revision = crate::model_history::response(self.revision, message);
+                    }
                     self.model = value
                         .pointer("/message/model")
                         .and_then(serde_json::Value::as_str)
@@ -1696,6 +1864,7 @@ mod tests {
         // 누적 출력의 최종값.
         assert_eq!(usage.output_tokens, 87);
         assert_eq!(scan.model(), Some("glm-5.3[1m]"));
+        assert!(scan.revision.model.is_some());
     }
 
     #[test]

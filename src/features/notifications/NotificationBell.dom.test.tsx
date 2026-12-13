@@ -715,7 +715,13 @@ it("열린 패널의 항목 사이를 화살표·Home/End로 옮기고, 수정 �
     act(() => { target.dispatchEvent(event); });
     return event;
   };
+  expect(bellButton.getAttribute("aria-controls")).toBe(el.querySelector(".notif-panel")!.id);
+  const last = rows[2].querySelector<HTMLButtonElement>(".notif-detail button")!;
   bellButton.focus();
+  expect(key(bellButton, "Tab", { shiftKey: true }).defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(last);
+  expect(key(last, "Tab").defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(bellButton);
   expect(key(bellButton, "ArrowDown").defaultPrevented).toBe(true);
   expect(document.activeElement).toBe(main[0]);
   key(main[0], "ArrowDown");
@@ -798,7 +804,9 @@ it("알림의 상세 내용을 제자리에서 읽고 접으며 새 알림이 �
   expect(el.querySelectorAll(".notif-detail button")).toHaveLength(1);
   expect(toggle.getAttribute("aria-expanded")).toBe("true");
   expect(el.querySelector(".notif-detail p")?.textContent).toBe(item.detail);
+  expect(document.getElementById(toggle.getAttribute("aria-controls")!)).toBe(el.querySelector(".notif-detail p"));
   act(() => toggle.click());
+  expect(toggle.hasAttribute("aria-controls")).toBe(false);
   expect(el.querySelector(".notif-detail p")).toBeNull();
   expect(focusAgentToResume).not.toHaveBeenCalled();
   expect(useNotificationStore.getState().panelOpen).toBe(true);

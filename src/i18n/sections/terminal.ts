@@ -106,6 +106,8 @@ export const ko = {
   // 입력이 닿지 않는 이유(좀비 pane 진단): 자원 가드 일시정지·입력 막힘.
   "terminal.pane.suspended": "일시정지됨",
   "terminal.pane.suspendedAutoHint": "이 창에 포커스하면 자동으로 재개됩니다",
+  "terminal.pane.inputUnknown": "입력 확인 필요",
+  "terminal.input.unknown": "{title}에 입력이 일부만 전달됐을 수 있습니다. 다시 입력하거나 Enter를 누르기 전에 터미널을 확인하세요.",
   "terminal.pane.inputStalled": "입력 막힘",
   "terminal.pane.inputStalledDetail": "터미널 안 프로그램이 입력을 읽지 않아 키 입력이 전달되지 않았습니다. 프로그램이 멈췄다면 Ctrl+C가 닿지 않을 수 있으니 창을 닫아 종료하세요.",
   // 압력 완화(08-pressure-relief §2): 배지는 상태만 알리고 해제는 창 메뉴에 있다.
@@ -150,6 +152,7 @@ export const ko = {
   "terminal.session.restoreFailed": "기존 세션을 복원하지 못했습니다",
   "terminal.session.restoreUnavailable": "실행 중인 세션은 있지만 연결 정보를 찾지 못했습니다. 새 세션은 시작하지 않았습니다.",
   "terminal.session.attachFailed": "세션에 연결하지 못했습니다",
+  "terminal.session.journalUnavailable": "저장된 터미널 기록을 찾을 수 없어 이 세션을 복원할 수 없습니다. 다시 시도하거나 새 셸을 여세요.",
   "terminal.session.replayStalled": "기록 재생이 끊겼습니다(다시 붙어도 이어받지 못했습니다)",
   "terminal.session.replayLooping": "백엔드가 이 터미널의 재생을 계속 다시 요구해 재생을 멈췄습니다 — 다시 시도하거나 백엔드를 재시작하세요",
   "terminal.session.daemonRestarted": "백엔드가 재시작되어 이 터미널이 종료됐습니다. 새 터미널을 열거나 에이전트 대화를 이어서 실행하세요.",
@@ -172,6 +175,7 @@ export const ko = {
   "terminal.input.discardedOnExit": "터미널이 종료되어 대기 중인 입력을 보내지 못했습니다.",
   "terminal.input.discardedOnReconnect": "터미널이 다시 연결되어 대기 중인 입력을 보내지 않았습니다. 화면을 확인한 뒤 다시 입력해 주세요.",
   "terminal.input.broadcastUnavailable": "동시 입력을 {n}개 창에 보내지 못했습니다. 해당 창의 입력 권한과 연결 상태를 확인하세요.",
+  "terminal.paste.readOnly": "읽기 전용 터미널입니다. 입력 권한을 가져온 뒤 다시 붙여넣으세요.",
   "terminal.paste.ended": "끝난 터미널이라 붙여넣은 내용을 보내지 못했습니다",
   "terminal.workload.cancelFailed": "작업 취소에 실패했습니다",
   "terminal.workload.suspendFailed": "일시정지에 실패했습니다",
@@ -261,6 +265,7 @@ export const ko = {
   "terminal.agent.codex": "Codex",
   "terminal.agent.opencode": "OpenCode",
   "terminal.agent.kimi": "Kimi CLI",
+  "terminal.agent.mcode": "MiniMax Code",
 } satisfies Record<string, string>;
 
 export const en: Record<keyof typeof ko, string> = {
@@ -366,6 +371,8 @@ export const en: Record<keyof typeof ko, string> = {
   // Why input is not reaching the pane (zombie-pane diagnosis).
   "terminal.pane.suspended": "Suspended",
   "terminal.pane.suspendedAutoHint": "Focusing this pane resumes it automatically",
+  "terminal.pane.inputUnknown": "Check input",
+  "terminal.input.unknown": "{title} may have received only part of your input. Check the terminal before retyping or pressing Enter.",
   "terminal.pane.inputStalled": "Input stalled",
   "terminal.pane.inputStalledDetail": "The program in this terminal is not reading input, so keystrokes were not delivered. If it is hung, Ctrl+C may not reach it — close the pane to end it.",
   // Pressure relief (08-pressure-relief §2): the badge reports, the pane menu acts.
@@ -409,6 +416,7 @@ export const en: Record<keyof typeof ko, string> = {
   "terminal.session.restoreFailed": "Could not restore existing sessions",
   "terminal.session.restoreUnavailable": "Sessions are running but their connection details are unavailable. No new session was started.",
   "terminal.session.attachFailed": "Could not attach to the session",
+  "terminal.session.journalUnavailable": "This session's saved terminal history is unavailable, so it cannot be restored. Try again or open a new shell.",
   "terminal.session.replayStalled": "History replay stalled (reattaching did not resume it)",
   "terminal.session.replayLooping": "The backend kept forcing this terminal to replay, so replay was stopped — retry, or restart the backend",
   "terminal.session.daemonRestarted": "The backend restarted and this terminal ended. Open a new terminal or resume the agent conversation.",
@@ -431,6 +439,7 @@ export const en: Record<keyof typeof ko, string> = {
   "terminal.input.discardedOnExit": "Pending input was not sent because the terminal ended.",
   "terminal.input.discardedOnReconnect": "Pending input was not sent because the terminal reconnected. Check the screen and enter it again.",
   "terminal.input.broadcastUnavailable": "Broadcast input was not sent to {n} pane(s). Check their input control and connection.",
+  "terminal.paste.readOnly": "This terminal is read-only. Take control before pasting.",
   "terminal.paste.ended": "This terminal has ended, so the paste was not sent",
   "terminal.workload.cancelFailed": "Failed to cancel the workload",
   "terminal.workload.suspendFailed": "Failed to suspend the workload",
@@ -519,6 +528,7 @@ export const en: Record<keyof typeof ko, string> = {
   "terminal.agent.codex": "Codex",
   "terminal.agent.opencode": "OpenCode",
   "terminal.agent.kimi": "Kimi CLI",
+  "terminal.agent.mcode": "MiniMax Code",
 };
 
 export const terminalSection: SectionMessages = { ko, en };

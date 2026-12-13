@@ -7,6 +7,7 @@
  * 저널/스크롤백에 있다).
  */
 import { create } from "zustand";
+import { shallow } from "zustand/vanilla/shallow";
 import type { DaemonClient, ScheduleListPage } from "../daemon/client";
 import { lastTransportStatus, subscribeTransportStatus } from "../daemon/transportFeed";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
@@ -56,8 +57,12 @@ export const useScheduleStore = create<ScheduleState>((set, get) => {
         if (cursor) throw new Error("Schedule pagination is unavailable");
         page = { items: await client.scheduleList(), nextCursor: null, paginationSupported: false };
       }
-      if (sequence === refreshSequence) set({
-        items: page.items, loaded: true, loadError: false, pageLoading: false,
+      if (sequence !== refreshSequence) return;
+      // 자동 입력 화면은 2초마다 이 페이지도 읽는다. 값과 순서가 같으면 목록 구독자를 깨우지 않는다.
+      const current = get().items;
+      const unchanged = current.length === page.items.length && page.items.every((item, i) => shallow(item, current[i]));
+      set({
+        items: unchanged ? current : page.items, loaded: true, loadError: false, pageLoading: false,
         paginationSupported: page.paginationSupported, pageCursor: cursor,
         nextCursor: page.nextCursor, previousCursors: previous,
       });

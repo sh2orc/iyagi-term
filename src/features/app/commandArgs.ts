@@ -20,7 +20,7 @@ export function parseCommandArgs(text: string): string[] {
     } catch {
       // A malformed JSON array is a typo, while a tag such as [slow] is literal. A Python-style
       // ['a', 'b'] or a pasted curly-quoted list would otherwise split into "[a," and "b]".
-      if (/^\[\s*["'\u201c\u2018\[\]]/.test(source)) throw new Error("invalid_args");
+      if (/^\[\s*["'\u201c\u2018[\]]/.test(source)) throw new Error("invalid_args");
     }
     if (parsed !== undefined) {
       if (!Array.isArray(parsed) || parsed.some((arg) => typeof arg !== "string")) {

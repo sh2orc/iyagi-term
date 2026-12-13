@@ -10,6 +10,12 @@ pub enum RecoveredAction {
     Stop,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RecoveryClock {
+    pub limit_ms: u64,
+    pub spent_ms: u64,
+}
+
 pub trait ExecPersistence: Send + Sync {
     /// Store the sanitized manifest and Prepared ownership before launch.
     /// Repeating the same exec id returns its original manifest reference.
@@ -25,6 +31,10 @@ pub trait ExecPersistence: Send + Sync {
             std::io::ErrorKind::Unsupported,
             "this persistence provider cannot restore execution reservations",
         ))
+    }
+    /// First observation only. Further refreshes retain the monotonic clock.
+    fn recovery_clock(&self, _record: &ExecRecord) -> std::io::Result<Option<RecoveryClock>> {
+        Ok(None)
     }
     /// Revalidate the immutable launch and durable cancellation intent before
     /// touching the recovered native group. No public RPC accepts this proof.

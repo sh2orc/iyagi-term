@@ -78,6 +78,8 @@ pub fn assess_reconciliation(
                 .as_ref()
                 .map(|r| r.priority)
                 .unwrap_or(term_contracts::launch::Priority(1)),
+            max_duration: None,
+            shell_deadline: None,
             descriptor: None,
             queue_reason: None,
             starting_recovery_at: None,

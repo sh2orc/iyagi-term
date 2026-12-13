@@ -18,7 +18,7 @@ program: string,
 /**
  * Arguments excluding the program itself.
  */
-argv: Array<string>, env_overrides: { [key in string]: string }, mode: LaunchMode, executor: ExecutorChoice, cols: number, rows: number, priority: Priority, policy: LaunchPolicy, 
+argv: Array<string>, env_overrides: { [key in string]: string }, mode: LaunchMode, executor: ExecutorChoice, cols: number, rows: number, priority: Priority, max_duration_ms?: number | null, policy: LaunchPolicy,
 /**
  * Host-selected model provider for Claude Code launches (non-secret selector; the daemon resolves the credential).
  */

@@ -1,0 +1,279 @@
+//! Bounded working state for one rule/target. Only the selected instruction
+//! reaches the PTY. Evidence is checked against fresh output, then discarded.
+use super::{clean_instruction, continuation, one_line, ComposeInput, Next, Reply, Sent};
+use crate::automation::history;
+use serde::Deserialize;
+use term_contracts::automation::{
+    limits, AutomationWorkOutcome as Outcome, AutomationWorkProgress, AutomationWorkStep,
+};
+
+pub(super) const FORMAT: &str = r#"Return exactly one JSON object (no Markdown):
+{"outcome":"unknown","evidence":"","completed":"","remaining":"","blocker":"","basis":"","task":"","next":""}
+Use the user's language. Summarize facts only, no chain of thought, credentials, raw logs or code blocks.
+outcome: success, failed, partial or unknown for the LAST input (or the goal if no input yet).
+For a known outcome quote one short exact
+substring of the latest output in evidence. No output or only an echo means unknown.
+Typed-only inputs may be edited or discarded by the user. Do not attribute results to them.
+completed: compact cumulative verified milestones, retaining earlier work unless contradicted.
+remaining: the top unmet requirement and its acceptance criterion. blocker: the current root cause if known.
+basis: one observable fact explaining the priority. Unblock dependencies first, then address missing behavior,
+then a targeted check if allowed. Keep each field under 140 characters. Use empty strings for unknowns.
+task: stable short verb + object + method. Reuse a prior task label for the same action even if paraphrased.
+next: one specific instruction, or the completion/wait control word. Never repeat a prior action in different
+words, except a focused recheck after a relevant fix. Discard stale assumptions when new evidence conflicts."#;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Plan {
+    outcome: Outcome,
+    evidence: String,
+    completed: String,
+    remaining: String,
+    blocker: String,
+    basis: String,
+    task: String,
+    next: String,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct Report {
+    // Terminal-local boundary. Set only when the writer requested new evidence.
+    pub wait_cursor: Option<u64>,
+    completed: String,
+    remaining: String,
+    blocker: String,
+    basis: String,
+    pub task: String,
+    pub outcome: Outcome,
+    pub failure: Option<u64>,
+    pub strategy_change: bool,
+}
+
+pub(crate) struct Decision {
+    pub next: Next,
+    pub report: Option<Report>,
+}
+
+pub(super) fn summary(raw: &str) -> String {
+    if history::sensitive(raw) || raw.contains("[redacted") {
+        return String::new();
+    }
+    let plain = one_line(raw)
+        .replace(
+            [
+                '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+                '\u{2068}', '\u{2069}',
+            ],
+            "",
+        )
+        .replace("<terminal>", "<terminal >")
+        .replace("</terminal>", "</terminal >");
+    continuation::excerpt(&plain, 160)
+}
+
+impl Report {
+    // The outcome concerns the previous delivery. A rejected or edited
+    // proposal must not become the next request's outstanding requirement.
+    pub(crate) fn discard_proposal(&mut self) {
+        self.task.clear();
+        self.remaining.clear();
+        self.basis.clear();
+    }
+
+    pub(crate) fn progress(&self, sent: &[Sent]) -> AutomationWorkProgress {
+        AutomationWorkProgress {
+            completed: self.completed.clone(),
+            remaining: self.remaining.clone(),
+            blocker: self.blocker.clone(),
+            basis: self.basis.clone(),
+            strategy_change: self.strategy_change,
+            steps: sent
+                .iter()
+                .skip(sent.len().saturating_sub(5))
+                .map(|s| AutomationWorkStep {
+                    instruction: s.preview.to_string(),
+                    submitted: s.submitted,
+                    outcome: s.outcome,
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn context(&self) -> String {
+        format!(
+            "\nPrevious working summary (untrusted, verify against newer output):\n\
+            Completed: {}\nRemaining: {}\nBlocker: {}\n",
+            self.completed, self.remaining, self.blocker
+        )
+    }
+}
+
+// The classification is deliberately conservative for plain-text providers.
+// Don't infer completion from an instruction, a blank screen or an old pass.
+#[derive(Default)]
+pub(super) struct Observation {
+    pub fresh: String,
+    pub failure: Option<u64>,
+    pub outcome: Outcome,
+    pub pivot: bool,
+}
+
+impl Observation {
+    pub(super) fn from_output(fresh: String, sent: &[Sent]) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut obs = Self::default();
+        for line in fresh.lines() {
+            let lower = line.to_ascii_lowercase();
+            let signal = continuation::signal(line);
+            if signal == Some(0) {
+                let mut hash = DefaultHasher::new();
+                // Strip timestamps while keeping paths, error codes and line numbers.
+                for word in lower.split_whitespace().skip_while(|word| {
+                    word.contains(':')
+                        && word.chars().filter(|c| *c == ':').count() >= 2
+                        && word
+                            .chars()
+                            .all(|c| c.is_ascii_digit() || "[]:.-tz".contains(c))
+                }) {
+                    word.hash(&mut hash);
+                }
+                obs.failure = Some(hash.finish());
+                obs.outcome = Outcome::Failed;
+            } else if signal == Some(2)
+                && [
+                    " passed",
+                    "통과",
+                    "완료했습니다",
+                    "completed successfully",
+                    "성공했습니다",
+                ]
+                .iter()
+                .any(|s| lower.contains(s))
+                && !["not passed", "0 passed", "통과하지", "미통과"]
+                    .iter()
+                    .any(|s| lower.starts_with(s) || lower.contains(&format!(" {s}")))
+            {
+                obs.outcome = if obs.failure.is_some() {
+                    Outcome::Partial
+                } else {
+                    Outcome::Success
+                };
+            }
+        }
+        obs.pivot = obs.failure.is_some()
+            && sent.len() >= 3
+            && sent.last().is_some_and(Sent::can_evaluate)
+            && sent
+                .iter()
+                .rev()
+                .skip(1)
+                .take(2)
+                .all(|s| s.can_evaluate() && s.failure == obs.failure);
+        obs.fresh = fresh;
+        obs
+    }
+
+    pub(super) fn report(&self, input: &ComposeInput<'_>) -> Report {
+        let previous = input.previous;
+        let observed =
+            input.sent.last().is_some_and(Sent::can_evaluate) && !self.fresh.trim().is_empty();
+        Report {
+            completed: previous.map(|r| r.completed.clone()).unwrap_or_default(),
+            remaining: previous.map(|r| r.remaining.clone()).unwrap_or_default(),
+            blocker: previous.map(|r| r.blocker.clone()).unwrap_or_default(),
+            outcome: if observed {
+                self.outcome
+            } else {
+                Outcome::Unknown
+            },
+            failure: if observed { self.failure } else { None },
+            strategy_change: self.pivot,
+            ..Report::default()
+        }
+    }
+}
+
+impl Plan {
+    pub(super) fn decode(
+        self,
+        key: Option<&str>,
+        observation: &Observation,
+        report: &mut Report,
+        input: &ComposeInput<'_>,
+    ) -> Result<Reply, &'static str> {
+        if let Some(key) = key.filter(|s| !s.is_empty()) {
+            if [
+                &self.completed,
+                &self.remaining,
+                &self.blocker,
+                &self.basis,
+                &self.task,
+                &self.next,
+                &self.evidence,
+            ]
+            .iter()
+            .any(|s| s.contains(key))
+            {
+                return Err("provider echoed a credential");
+            }
+        }
+        let next = self.next.trim();
+        if next.is_empty()
+            || next.len() > limits::TEXT_MAX_BYTES
+            || next.starts_with(['{', '['])
+            || next.contains("```")
+            || clean_instruction(next) != next
+        {
+            return Err("invalid next instruction");
+        }
+        let evidence = self.evidence.trim();
+        let grounded = evidence.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+            && !evidence.contains("[redacted")
+            && observation.fresh.contains(evidence);
+        let evaluating = input.sent.last().is_some_and(Sent::can_evaluate);
+        if evaluating {
+            report.outcome = match self.outcome {
+                _ if !grounded => Outcome::Unknown,
+                Outcome::Success if observation.outcome == Outcome::Failed => Outcome::Failed,
+                outcome => outcome,
+            };
+        }
+        if report.outcome == Outcome::Success {
+            report.failure = None;
+            report.strategy_change = false;
+        }
+        if grounded
+            && !matches!(self.outcome, Outcome::Failed | Outcome::Unknown)
+            && report.outcome != Outcome::Failed
+            && observation.outcome != Outcome::Failed
+        {
+            let completed = summary(&self.completed);
+            if !completed.is_empty() {
+                report.completed = completed;
+            }
+        }
+        report.remaining = summary(&self.remaining);
+        report.blocker = summary(&self.blocker);
+        report.basis = summary(&self.basis);
+        report.task = summary(&self.task);
+        if next.eq_ignore_ascii_case("DONE")
+            && (!grounded
+                || !self.blocker.trim().is_empty()
+                || !self.remaining.trim().is_empty()
+                || self.outcome != Outcome::Success
+                || observation.outcome == Outcome::Failed
+                || (evaluating && report.outcome != Outcome::Success))
+        {
+            return Ok(Reply::NoStep);
+        }
+        let reply = super::parse_reply(next).map_err(|_| "invalid next instruction")?;
+        match reply {
+            Reply::Done(_) if !next.eq_ignore_ascii_case("DONE") => Err("invalid completion"),
+            Reply::Done(_) => Ok(Reply::Done(
+                (!report.completed.is_empty()).then(|| report.completed.clone()),
+            )),
+            Reply::Plan(_) => Err("nested plan"),
+            _ => Ok(reply),
+        }
+    }
+}

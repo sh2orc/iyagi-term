@@ -106,16 +106,31 @@
 
 | RPC | 설명 |
 |---|---|
-| `remote.status` | enabled, listen, 수신 상태(열림/주소 거부/바인드 실패), host_id, 연결된 기기 |
+| `remote.status` | enabled, listen, 수신 상태, host_id, 연결된 기기, 데몬 빌드, 로컬 인터페이스 조회 결과 `interface_scan_ok`와 수신 주소 후보 `listen_candidates`, 활성 초대의 `pairing_expires_at_ms` 또는 null |
 | `remote.enable {listen?}` / `remote.disable` | 파일을 쓰고 수신기를 열거나 닫는다. disable하면 원격 연결을 모두 끊는다 |
-| `remote.pair_begin {device_name?}` | 짝짓기 코드 발급: base32 8자(40 bit), 5분 유효, 한 번 쓰면 끝, 틀린 시도 5회면 폐기. 결과 `{code, expires_at_ms, listen, host_id, host_name}` |
+| `remote.pair_begin {device_name?}` | 수신기가 열려 있을 때만 발급한다. base32 8자(40 bit), 5분 유효, 한 번 쓰면 끝, 틀린 시도 5회면 폐기. 결과 `{code, expires_at_ms, listen, host_id, host_name, invite}`의 listen은 실제로 열린 주소와 포트다. |
+| `remote.pair_cancel {expires_at_ms}` | 발급 시 받은 만료 시각이 현재 초대와 일치하면 폐기한다. 기존 기기는 연결을 유지한다. |
 | `remote.devices` | 짝지은 기기 목록 |
 | `remote.revoke {device_id}` | 목록에서 지우고 그 기기의 살아 있는 연결을 즉시 끊는다 |
 
 원격 출처에서 `remote.*`를 부르면 거절한다. 그래서 폰을 잃어버려도 그 폰으로 새 기기를 짝짓거나 해제를 되돌릴 수 없다.
 
-화면 없는 호스트를 위해 같은 RPC를 부르는 CLI를 둔다:
-`iyagi-termd remote enable [--listen ADDR] | disable | status | pair [--name N] | devices | revoke ID`.
+QR과 복사 버튼은 같은 문자열 `IYAGI1/<host_id>/<listen>/<code>/<expires_at_ms>`을 사용한다. 발급 시 영문자는 대문자로 통일한다. 수신 앱은 주소와 ID를 표시하고 사용자가 확인한 뒤 기존 `hosts_add`를 호출한다. 초대에는 인증 코드가 들어 있으므로 신뢰하는 기기에만 전달한다. 새 초대 발급, 수신 주소 재설정, 원격 접속 끄기로 기존 초대가 무효가 된다. 로컬 앱은 내용이 빈 `remote.state_changed` 이벤트를 받으면 상태와 기기 목록을 다시 읽는다.
+
+화면이 없는 호스트에서도 CLI로 같은 RPC를 호출할 수 있다.
+
+```text
+iyagi-termd remote enable [--listen ADDR]
+iyagi-termd remote status
+iyagi-termd remote pair [--name N] [--invite | --qr]
+iyagi-termd remote cancel EXPIRES_AT_MS
+iyagi-termd remote devices
+iyagi-termd remote revoke ID
+iyagi-termd remote disable
+```
+
+`pair`는 기본으로 JSON을 출력한다. 한 줄 초대 코드는 `--invite`, 터미널에서 스캔할 QR은 `--qr`을 쓴다. 실행할 때마다 기존 초대가 만료된다. 초대를 취소할 때는 `status`에 표시되는 `pairing_expires_at_ms`를 사용한다.
+
 CLI는 로컬 소켓과 런타임 토큰으로 붙는다. 기존 `hook` CLI와 같은 방식이다(`hook.rs:274-277`).
 
 ### 4.4 유휴 종료
@@ -196,7 +211,7 @@ Hooks 설치(Claude/Codex)는 화면 없는 호스트용 CLI로만 제공한다:
   ~/.local/bin/iyagi-termd remote pair --name macbook
   ```
 
-  `remote status`의 `host_id`·열린 주소와 `remote pair`의 8자 코드를 맥북에서 사용한다. 코드는 5분·일회성이다.
+  `remote status`에 수신 상태가 `open`으로 표시되면 `remote pair`를 실행한다. 맥북의 **설정 → 호스트 → 다른 컴퓨터에 연결**에 결과 JSON 전체 또는 `invite` 값만 붙여넣고 주소와 호스트 ID를 확인한 뒤 연결한다. 아래 수동 시험에는 별도 코드를 발급한다.
 
   ```sh
   cargo run -p term-client --example remote_smoke -- <host_id> <addr> <code>
@@ -231,8 +246,8 @@ Hooks 설치(Claude/Codex)는 화면 없는 호스트용 CLI로만 제공한다:
   - 새 터미널 대화상자에 호스트 선택. 기본값은 지금 초점 창의 호스트다.
   - 창 머리에 호스트 배지(이름 + 색).
   - 상태 표시줄에 호스트별 연결 상태.
-  - 설정에 "호스트" 패널: 추가(host EndpointId + 직접 주소, 최초 짝짓기에는 코드 필요), 이름 바꾸기, 로컬 목록에서 제거, 상태, 데몬 버전.
-  - 그 호스트 자신이면 "원격 접속" 패널: 켜기/끄기, 짝짓기 코드 발급, 기기 목록/해제. `remote.*` RPC를 쓴다.
+  - 설정의 “호스트”에서 초대 코드 붙여넣기, QR 이미지 불러오기, 안드로이드 QR 촬영을 지원한다. “직접 입력”을 펼치면 기존 방식으로도 등록할 수 있다. 목록에서 이름 변경, 제거, 상태 및 데몬 버전 확인이 가능하다. ‘연결 진단’은 `host.info` 응답 시간과 제어·데이터 채널을 따로 표시한다. 오류가 있으면 다시 연결하거나 진단 결과를 복사할 수 있다. 복사본에는 초대 코드, 홈 경로, 원본 오류를 넣지 않는다.
+  - “이 컴퓨터로 초대”에서 원격 접속 켜기/끄기, QR과 초대 코드 발급·취소, 기기 목록 확인·해제를 지원한다. 수신 주소 후보는 이 컴퓨터의 Tailscale 인터페이스에서만 찾는다. 다른 기기를 스캔하지 않는다. `remote.*` RPC를 쓴다.
 - 입력 권한: reader 창에 "〈기기〉에서 입력 중 · 입력 가져오기"를 띄우고, 누르면 `session.take_control`.
 - 동시 입력(broadcast): 지금처럼 같은 탭의 다른 창 pipeline으로 보낸다. pipeline마다 자기 호스트의 클라이언트를 쓰므로 호스트를 넘나든다.
 - 원격 창에서 로컬 전용 기능:

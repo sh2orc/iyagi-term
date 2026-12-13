@@ -33,7 +33,9 @@ function tabSession(page: Page, index: number): Promise<string | null> {
   return page.evaluate(`Promise.all([import("/src/store/workbenchStore.ts"), import("/src/features/terminal/splitTree.ts")])
     .then(([store, tree]) => {
       const s = store.useWorkbenchStore.getState();
-      const leaf = tree.listLeaves(s.tabs[${index}].root).find((leaf) => s.panes[leaf.id]?.sessionId);
+      const tab = s.tabs[${index}];
+      if (!tab) return null; // The project may still be loading.
+      const leaf = tree.listLeaves(tab.root).find((leaf) => s.panes[leaf.id]?.sessionId);
       return leaf ? s.panes[leaf.id].sessionId : null;
     })`);
 }

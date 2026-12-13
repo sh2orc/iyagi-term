@@ -26,6 +26,7 @@ use term_contracts::RpcError;
 use term_contracts::U64String;
 use term_pty::actor::{ActorError, InputReply};
 
+use crate::automation::diagnostics::observed;
 use crate::orchestrator::{self, LaunchOutcome};
 use crate::sessions::{self, SessionEntry, ViewEntry};
 use crate::state::{ConnRole, DaemonState};
@@ -64,6 +65,7 @@ fn launch_has_unknown_fields(params: &serde_json::Value) -> bool {
         "cols",
         "rows",
         "priority",
+        "max_duration_ms",
         "policy",
         "claude_provider",
         "required_architecture",
@@ -489,60 +491,239 @@ pub async fn route(
             run_blocking(move || schedule_cancel(&state, &params).map(Some)).await
         }
         // 자동 입력 규칙: 스토리지를 건드린다 — blocking worker 패턴.
-        methods::AUTOMATION_CREATE => {
-            let state = Arc::clone(&state);
+        methods::TERMINAL_PROJECT => {
             let params = request.params.clone();
-            run_blocking(move || automation_create(&state, &params).map(Some)).await
+            run_blocking(move || {
+                let input = serde_json::from_value(params).map_err(|_| {
+                    RpcError::new(ErrorCode::InvalidArgument, "invalid project request")
+                })?;
+                encode(&crate::terminal_project::request(&state, input)?).map(Some)
+            })
+            .await
+        }
+        methods::TERMINAL_PALETTE => {
+            let params = request.params.clone();
+            run_blocking(move || {
+                let input = serde_json::from_value(params).map_err(|_| {
+                    RpcError::new(ErrorCode::InvalidArgument, "invalid palette request")
+                })?;
+                encode(&crate::automation::palette::request(&state, input)?).map(Some)
+            })
+            .await
+        }
+        methods::AUTOMATION_FIELDS => {
+            let params = request.params.clone();
+            run_blocking(observed(
+                Arc::clone(&state),
+                &request.method,
+                move |state| {
+                    let input = serde_json::from_value(params).map_err(|_| {
+                        RpcError::new(ErrorCode::InvalidArgument, "invalid field request")
+                    })?;
+                    encode(&crate::automation::fields::request(state, input)?).map(Some)
+                },
+            ))
+            .await
+        }
+        methods::AUTOMATION_CONTEXT => {
+            let params = request.params.clone();
+            run_blocking(observed(
+                Arc::clone(&state),
+                &request.method,
+                move |state| {
+                    let input = serde_json::from_value(params).map_err(|_| {
+                        RpcError::new(
+                            ErrorCode::InvalidArgument,
+                            "context request requires a compatible daemon; update and reconnect",
+                        )
+                        .with_details(json!({ "reason_code": "context_incompatible" }))
+                    })?;
+                    encode(&crate::automation::context::request(state, input)?).map(Some)
+                },
+            ))
+            .await
+        }
+        methods::AUTOMATION_PROVIDERS => {
+            let params = request.params.clone();
+            run_blocking(observed(
+                Arc::clone(&state),
+                &request.method,
+                move |state| {
+                    let input = serde_json::from_value(params).map_err(|_| {
+                        RpcError::new(ErrorCode::InvalidArgument, "invalid provider request")
+                    })?;
+                    encode(&crate::automation::providers::request(state, input)?).map(Some)
+                },
+            ))
+            .await
+        }
+        methods::AUTOMATION_VERSIONS => {
+            let params = request.params.clone();
+            run_blocking(observed(
+                Arc::clone(&state),
+                &request.method,
+                move |state| {
+                    let input = serde_json::from_value(params).map_err(|_| {
+                        RpcError::new(
+                            ErrorCode::InvalidArgument,
+                            "invalid automation version request",
+                        )
+                    })?;
+                    encode(&crate::automation::versions::request(state, input)?).map(Some)
+                },
+            ))
+            .await
+        }
+        methods::AUTOMATION_HEALTH => encode(&state.automation_monitor.health(&state)).map(Some),
+        methods::AUTOMATION_DIAGNOSTICS => {
+            encode(&state.automation_monitor.snapshot(&state)).map(Some)
+        }
+        methods::AUTOMATION_CREATE | methods::AUTOMATION_CREATE_PROTECTED => {
+            let protected = request.method == methods::AUTOMATION_CREATE_PROTECTED;
+            let params = request.params.clone();
+            run_blocking(observed(
+                Arc::clone(&state),
+                &request.method,
+                move |state| automation_create(state, &params, protected).map(Some),
+            ))
+            .await
+        }
+        methods::AUTOMATION_QUALITY => {
+            let params = request.params.clone();
+            return defer_blocking(
+                &request.id,
+                observed(Arc::clone(&state), &request.method, move |state| {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct QualityQuery {
+                        #[serde(default)]
+                        offset: u32,
+                        revision: Option<String>,
+                    }
+                    let request: QualityQuery = serde_json::from_value(params).map_err(|_| {
+                        RpcError::new(ErrorCode::InvalidArgument, "invalid quality query")
+                    })?;
+                    encode(&crate::automation::quality_page(
+                        state,
+                        request.offset,
+                        request.revision.as_deref(),
+                    )?)
+                    .map(Some)
+                }),
+            );
+        }
+        methods::AUTOMATION_HISTORY_QUERY => {
+            let params = request.params.clone();
+            return defer_blocking(
+                &request.id,
+                observed(Arc::clone(&state), &request.method, move |state| {
+                    let query = serde_json::from_value(params).map_err(|_| {
+                        RpcError::new(ErrorCode::InvalidArgument, "invalid history query")
+                    })?;
+                    encode(&crate::automation::query_history(state, query)?).map(Some)
+                }),
+            );
+        }
+        methods::AUTOMATION_HISTORY_MANAGE => {
+            let params = request.params.clone();
+            run_blocking(observed(
+                Arc::clone(&state),
+                &request.method,
+                move |state| {
+                    let action = serde_json::from_value(params).map_err(|_| {
+                        RpcError::new(ErrorCode::InvalidArgument, "invalid history operation")
+                    })?;
+                    encode(&crate::automation::manage_history(state, action)?).map(Some)
+                },
+            ))
+            .await
+        }
+        methods::AUTOMATION_HISTORY => {
+            let params = request.params.clone();
+            return defer_blocking(
+                &request.id,
+                observed(Arc::clone(&state), &request.method, move |state| {
+                    #[derive(serde::Deserialize)]
+                    struct Page {
+                        before: Option<String>,
+                    }
+                    let page: Page = serde_json::from_value(params).map_err(|_| {
+                        RpcError::new(ErrorCode::InvalidArgument, "invalid history cursor")
+                    })?;
+                    encode(&crate::automation::history(state, page.before.as_deref())?).map(Some)
+                }),
+            );
         }
         methods::AUTOMATION_LIST => {
-            let state = Arc::clone(&state);
             // 읽기 전용 조회 — 엔진 잠금·저장소를 기다리는 동안 같은 연결의 attach·입력을 막지 않는다.
-            return defer_blocking(&request.id, move || {
-                encode(&crate::automation::list(&state)?).map(Some)
-            });
+            return defer_blocking(
+                &request.id,
+                observed(Arc::clone(&state), &request.method, move |state| {
+                    encode(&crate::automation::list(state)?).map(Some)
+                }),
+            );
         }
-        methods::AUTOMATION_UPDATE => {
-            let state = Arc::clone(&state);
+        methods::AUTOMATION_UPDATE | methods::AUTOMATION_UPDATE_PROTECTED => {
+            let protected = request.method == methods::AUTOMATION_UPDATE_PROTECTED;
             let params = request.params.clone();
-            run_blocking(move || automation_update(&state, &params).map(Some)).await
+            run_blocking(observed(
+                Arc::clone(&state),
+                &request.method,
+                move |state| automation_update(state, &params, protected).map(Some),
+            ))
+            .await
         }
         methods::AUTOMATION_DELETE => {
-            let state = Arc::clone(&state);
             let params = request.params.clone();
-            run_blocking(move || automation_delete(&state, &params).map(Some)).await
+            run_blocking(observed(
+                Arc::clone(&state),
+                &request.method,
+                move |state| automation_delete(state, &params).map(Some),
+            ))
+            .await
         }
         // AI 작성기 연결: 설정 파일·OS 자격 증명 저장소·외부 API를 건드린다 — blocking.
         methods::AUTOMATION_AI_GET => {
-            let state = Arc::clone(&state);
-            return defer_blocking(&request.id, move || {
-                encode(&crate::automation::ai_get(&state)).map(Some)
-            });
+            return defer_blocking(
+                &request.id,
+                observed(Arc::clone(&state), &request.method, move |state| {
+                    encode(&crate::automation::ai_get(state)).map(Some)
+                }),
+            );
         }
         methods::AUTOMATION_AI_SET => {
-            let state = Arc::clone(&state);
             let params = request.params.clone();
-            return defer_blocking(&request.id, move || {
-                automation_ai_set(&state, &params).map(Some)
-            });
+            return defer_blocking(
+                &request.id,
+                observed(Arc::clone(&state), &request.method, move |state| {
+                    automation_ai_set(state, &params).map(Some)
+                }),
+            );
         }
         methods::AUTOMATION_AI_CLEAR => {
-            let state = Arc::clone(&state);
-            return defer_blocking(&request.id, move || {
-                crate::automation::ai_clear(&state).and_then(|result| encode(&result).map(Some))
-            });
+            return defer_blocking(
+                &request.id,
+                observed(Arc::clone(&state), &request.method, move |state| {
+                    crate::automation::ai_clear(state).and_then(|result| encode(&result).map(Some))
+                }),
+            );
         }
         methods::AUTOMATION_AI_TEST => {
-            let state = Arc::clone(&state);
-            return defer_blocking(&request.id, move || {
-                encode(&crate::automation::ai_test(&state)).map(Some)
-            });
+            return defer_blocking(
+                &request.id,
+                observed(Arc::clone(&state), &request.method, move |state| {
+                    encode(&crate::automation::ai_test(state)).map(Some)
+                }),
+            );
         }
         methods::AUTOMATION_AI_MODELS => {
-            let state = Arc::clone(&state);
             let params = request.params.clone();
-            return defer_blocking(&request.id, move || {
-                automation_ai_models(&state, &params).map(Some)
-            });
+            return defer_blocking(
+                &request.id,
+                observed(Arc::clone(&state), &request.method, move |state| {
+                    automation_ai_models(state, &params).map(Some)
+                }),
+            );
         }
         methods::RETENTION_SET_LIMIT => retention_set_limit(&state, &request.params).map(Some),
         methods::SUMMARY_CONFIG_GET => encode(&state.summary.config()).map(Some),
@@ -580,6 +761,7 @@ pub async fn route(
         methods::REMOTE_ENABLE => remote_enable(&state, &request.params).map(Some),
         methods::REMOTE_DISABLE => remote_disable(&state).map(Some),
         methods::REMOTE_PAIR_BEGIN => remote_pair_begin(&state, &request.params).map(Some),
+        methods::REMOTE_PAIR_CANCEL => remote_pair_cancel(&state, &request.params).map(Some),
         methods::REMOTE_DEVICES => Ok(Some(json!({ "devices": state.remote.devices() }))),
         methods::REMOTE_REVOKE => remote_revoke(&state, &request.params).map(Some),
         methods::HOST_INFO => {
@@ -1565,32 +1747,52 @@ fn automation_ai_models(
 fn automation_create(
     state: &Arc<DaemonState>,
     params: &serde_json::Value,
+    protected: bool,
 ) -> Result<serde_json::Value, RpcError> {
     use term_contracts::automation::{AutomationCreateParams, AutomationRuleResult};
-    let params: AutomationCreateParams = serde_json::from_value(params.clone()).map_err(|e| {
+    let params: AutomationCreateParams = serde_json::from_value(params.clone()).map_err(|_| {
         RpcError::new(
             ErrorCode::InvalidArgument,
-            format!("automation create payload: {e}"),
+            "invalid automation create payload",
         )
     })?;
+    if protected && params.spec.protected != Some(true) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidArgument,
+            "protected automation requires spec.protected = true",
+        ));
+    }
     let rule = crate::automation::create(state, params.spec)?;
-    encode(&AutomationRuleResult { rule })
+    encode(&AutomationRuleResult {
+        rule,
+        correlation_id: None,
+    })
 }
 
 /// `automation.update`: 멈춤·재개 또는 정의 교체.
 fn automation_update(
     state: &Arc<DaemonState>,
     params: &serde_json::Value,
+    protected: bool,
 ) -> Result<serde_json::Value, RpcError> {
     use term_contracts::automation::{AutomationRuleResult, AutomationUpdateParams};
-    let params: AutomationUpdateParams = serde_json::from_value(params.clone()).map_err(|e| {
+    let params: AutomationUpdateParams = serde_json::from_value(params.clone()).map_err(|_| {
         RpcError::new(
             ErrorCode::InvalidArgument,
-            format!("automation update payload: {e}"),
+            "invalid automation update payload",
         )
     })?;
-    let rule = crate::automation::update(state, params)?;
-    encode(&AutomationRuleResult { rule })
+    if protected && params.spec.as_ref().and_then(|spec| spec.protected) != Some(true) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidArgument,
+            "protected automation requires spec.protected = true",
+        ));
+    }
+    let (rule, correlation_id) = crate::automation::update(state, params)?;
+    encode(&AutomationRuleResult {
+        rule,
+        correlation_id,
+    })
 }
 
 /// `automation.delete`: 없던 규칙이면 `deleted: false`(에러가 아니다).
@@ -1599,10 +1801,10 @@ fn automation_delete(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
     use term_contracts::automation::{AutomationDeleteParams, AutomationDeleteResult};
-    let params: AutomationDeleteParams = serde_json::from_value(params.clone()).map_err(|e| {
+    let params: AutomationDeleteParams = serde_json::from_value(params.clone()).map_err(|_| {
         RpcError::new(
             ErrorCode::InvalidArgument,
-            format!("automation delete payload: {e}"),
+            "invalid automation delete payload",
         )
     })?;
     let deleted = crate::automation::delete(state, &params.rule_id)?;
@@ -1836,6 +2038,7 @@ fn workload_update_policy(
         rows: 24,
         priority: Priority(1),
         policy: policy.clone(),
+        max_duration_ms: None,
         claude_provider: None,
     };
     let missing = orchestrator::missing_capabilities(state, &request_like);
@@ -3187,6 +3390,13 @@ fn host_upload_end(
 
 fn remote_status(state: &Arc<DaemonState>) -> Result<serde_json::Value, RpcError> {
     let config = state.remote.config();
+    // Only inspect local interfaces. No probes are sent to peers.
+    let interfaces = crate::remote::tailscale_interface_addresses();
+    let candidates: std::collections::BTreeSet<_> = interfaces
+        .iter()
+        .flatten()
+        .map(|entry| std::net::SocketAddr::new(entry.ip, crate::remote::DEFAULT_REMOTE_PORT))
+        .collect();
     let listener = match state.remote.listener_status() {
         crate::remote::RemoteListenerStatus::Disabled => json!({ "state": "disabled" }),
         crate::remote::RemoteListenerStatus::Open(address) => {
@@ -3208,6 +3418,10 @@ fn remote_status(state: &Arc<DaemonState>) -> Result<serde_json::Value, RpcError
         "host_id": state.remote.host_id().to_string(),
         "host_name": config.host_name,
         "listener": listener,
+        "listen_candidates": candidates,
+        "interface_scan_ok": interfaces.is_ok(),
+        "daemon_build": crate::ipc::build_version(),
+        "pairing_expires_at_ms": state.remote.pairing_expiry(crate::remote::wall_now_ms()),
         "connected_devices": state.connected_remote_devices(),
     }))
 }
@@ -3239,9 +3453,7 @@ fn remote_disable(state: &Arc<DaemonState>) -> Result<serde_json::Value, RpcErro
         .set_enabled(false, None)
         .map_err(|_| RpcError::new(ErrorCode::DaemonUnavailable, "could not save remote config"))?;
     state.close_remote_connections();
-    state
-        .remote
-        .set_listener_status(crate::remote::RemoteListenerStatus::Disabled);
+    state.notify_remote_changed();
     remote_status(state)
 }
 
@@ -3258,15 +3470,37 @@ fn remote_pair_begin(
             "device_name must be a string",
         ));
     }
-    let (code, expires_at_ms) = state.remote.begin_pairing(crate::remote::wall_now_ms());
+    let (code, expires_at_ms, address) = state
+        .remote
+        .begin_pairing(crate::remote::wall_now_ms())
+        .ok_or_else(|| RpcError::new(ErrorCode::DaemonUnavailable, "remote listener is not open"))?;
     let config = state.remote.config();
+    let host_id = state.remote.host_id().to_string();
+    let invite = format!("IYAGI1/{host_id}/{address}/{code}/{expires_at_ms}").to_ascii_uppercase();
+    state.notify_remote_changed();
     Ok(json!({
         "code": code,
         "expires_at_ms": expires_at_ms,
-        "listen": config.listen,
-        "host_id": state.remote.host_id().to_string(),
+        "listen": address.to_string(),
+        "invite": invite,
+        "host_id": host_id,
         "host_name": config.host_name,
     }))
+}
+
+fn remote_pair_cancel(
+    state: &Arc<DaemonState>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let expires_at_ms = params
+        .get("expires_at_ms")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "expires_at_ms missing"))?;
+    let cancelled = state.remote.cancel_pairing(expires_at_ms);
+    if cancelled {
+        state.notify_remote_changed();
+    }
+    Ok(json!({ "cancelled": cancelled }))
 }
 
 fn remote_revoke(
@@ -3291,6 +3525,7 @@ fn remote_revoke(
     })?;
     if revoked {
         state.close_remote_device(&device_id);
+        state.notify_remote_changed();
     }
     Ok(json!({ "revoked": revoked }))
 }
@@ -4326,8 +4561,22 @@ mod tests {
             methods::SCHEDULE_LIST,
             methods::SCHEDULE_CANCEL,
             methods::AUTOMATION_CREATE,
+            methods::AUTOMATION_CREATE_PROTECTED,
             methods::AUTOMATION_LIST,
+            methods::AUTOMATION_HISTORY,
+            methods::AUTOMATION_VERSIONS,
+            methods::AUTOMATION_HEALTH,
+            methods::TERMINAL_PALETTE,
+            methods::TERMINAL_PROJECT,
+            methods::AUTOMATION_FIELDS,
+            methods::AUTOMATION_CONTEXT,
+            methods::AUTOMATION_PROVIDERS,
+            methods::AUTOMATION_DIAGNOSTICS,
+            methods::AUTOMATION_QUALITY,
+            methods::AUTOMATION_HISTORY_QUERY,
+            methods::AUTOMATION_HISTORY_MANAGE,
             methods::AUTOMATION_UPDATE,
+            methods::AUTOMATION_UPDATE_PROTECTED,
             methods::AUTOMATION_DELETE,
             methods::AUTOMATION_AI_GET,
             methods::AUTOMATION_AI_SET,
@@ -4336,7 +4585,7 @@ mod tests {
             methods::AUTOMATION_AI_MODELS,
             methods::DAEMON_SHUTDOWN,
         ];
-        assert_eq!(all.len(), 33, "every spec method is routed");
+        assert_eq!(all.len(), 47, "every spec method is routed");
     }
 }
 
@@ -4396,14 +4645,34 @@ async fn dispatch_mission(
     };
     let params = request.params.clone();
     let method = request.method.clone();
-    let handled = tokio::task::spawn_blocking(move || service.handle(&conn, &method, &params))
-        .await
-        .unwrap_or_else(|join| {
-            Err(MissionRpcError::new(
-                MissionErrorCode::Internal,
-                format!("mission handler panicked: {join}"),
-            ))
-        });
+    let admission = state.clone();
+    let handled = tokio::task::spawn_blocking(move || {
+        use term_contracts::mission::rpc::methods;
+        // These RPCs can start provider CLIs even without a mission Run.
+        // Control, cancellation and recovery must remain available at capacity.
+        let _lease = if matches!(
+            method.as_str(),
+            methods::BINDING_PROBE | methods::RUNTIME_DETECT
+        ) {
+            Some(admission.model_lease().map_err(|message| {
+                MissionRpcError::new(MissionErrorCode::ProviderUnavailable, message)
+            })?)
+        } else {
+            None
+        };
+        let handle = || service.handle(&conn, &method, &params);
+        match &_lease {
+            Some(call) => call.measure_result(handle),
+            None => handle(),
+        }
+    })
+    .await
+    .unwrap_or_else(|join| {
+        Err(MissionRpcError::new(
+            MissionErrorCode::Internal,
+            format!("mission handler panicked: {join}"),
+        ))
+    });
     match handled {
         Ok(handled) => {
             if let Some((mission_id, latest_seq)) = handled.notify {

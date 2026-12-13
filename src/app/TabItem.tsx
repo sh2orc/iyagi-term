@@ -23,7 +23,7 @@ import { isFinishedWorkload } from "../store/workloadState";
 import { activitySessionKey, useTerminalActivity } from "../features/terminal/activity";
 import { useNotificationStore } from "../features/notifications/notificationStore";
 import { terminalDisplayTitle } from "../features/terminal/shellEnvironment";
-import { agentActivityLabel, resolveAgentActivity, type AgentActivity } from "../features/terminal/agentNames";
+import { agentActivityLabel, paneStatusLabel, resolveAgentActivity, type AgentActivity } from "../features/terminal/agentNames";
 import { tabUsageLimitResetsAt, type TabUsageLimitResetsAt } from "../features/terminal/agentUsage";
 import { UsageLimitBadge } from "../features/terminal/UsageLimitBadge";
 import { formatCores, formatGiB } from "../features/monitor/format";
@@ -68,6 +68,11 @@ export interface TabItemProps {
   agentActivity?: AgentActivity | null;
   /** 그 에이전트 id(마커 문구용). */
   agentId?: string | null;
+  /**
+   * 제목 뒤에 붙는 상태줄 기반 표시(mcode의 프로그램·모델·effort). 없으면 null.
+   * 이름 편집 값에는 넣지 않는다 — 탭 이름은 사용자가 지은 그대로다.
+   */
+  agentLabel?: string | null;
   /**
    * 사용량 한도 배지 값(terminal 탭): 막힌 pane의 가장 이른 리셋 ms.
    * null=막혔는데 리셋 시각 모름(정적 배지), undefined=막힌 pane 없음.
@@ -261,6 +266,23 @@ function TerminalTabItem(props: Omit<TabItemProps, "tab"> & { tab: TerminalTab }
   // 사용량 한도 리셋(막힌 pane 중 최소 — undefined=없음, null=시각 모름).
   // 카운트다운 갱신은 배지 컴포넌트의 공유 티커가 담당한다(탭 전체 재렌더 없음).
   const usageLimitResetsAt = useWorkbenchStore((s) => tabUsageLimitResetsAt(s.panes, root));
+  // 이 탭의 mcode 표시(프로그램·모델·effort) — 초점 pane이 우선, 없으면 표시가 있는
+  // 첫 pane. 화면 상태줄에서 읽은 값이 정본이고, 좁아서 상태줄에 값이 없으면 데몬이
+  // mcode 기록에서 읽은 값으로 대신한다. 문자열로 구독해 값이 바뀔 때만 다시 그린다.
+  const statusLabel = useWorkbenchStore((s) => {
+    const focused = s.focusedLeafId ? s.panes[s.focusedLeafId] : null;
+    const focusedInTab = focused && leaves.some((leaf) => leaf.id === focused.leafId) ? focused : null;
+    const focusedLabel = focusedInTab ? paneStatusLabel(focusedInTab) : null;
+    if (focusedLabel) return focusedLabel;
+    for (const leaf of leaves) {
+      // 초점 pane은 이미 평가했다 — 같은 pane를 두 번 읽지 않는다.
+      if (focusedInTab && leaf.id === focusedInTab.leafId) continue;
+      const candidate = s.panes[leaf.id];
+      const label = candidate ? paneStatusLabel(candidate) : null;
+      if (label) return label;
+    }
+    return null;
+  });
   return (
     <TabItem
       {...props}
@@ -273,6 +295,7 @@ function TerminalTabItem(props: Omit<TabItemProps, "tab"> & { tab: TerminalTab }
       usage={usage}
       agentActivity={activity}
       agentId={activityAgent}
+      agentLabel={statusLabel}
       usageLimitResetsAt={usageLimitResetsAt === undefined ? undefined : now => tabUsageLimitResetsAt(useWorkbenchStore.getState().panes, root, now)}
     />
   );
@@ -359,6 +382,7 @@ export function TabItem({
   usage = null,
   agentActivity = null,
   agentId = null,
+  agentLabel = null,
   usageLimitResetsAt = undefined,
   missionBadge = null,
   titleText = null,
@@ -484,6 +508,9 @@ export function TabItem({
               {agentId ? <AgentIcon agent={agentId} /> : null}
               {title}
             </span>
+            {agentLabel ? (
+              <span className="tab-status-label" title={agentLabel}>{agentLabel}</span>
+            ) : null}
             {!active && unreadOutput ? (
               <span
                 className="tab-unread-output"

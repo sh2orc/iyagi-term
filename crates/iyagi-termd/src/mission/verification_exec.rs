@@ -17,8 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 use term_contracts::{
-    ids::U64String,
-    launch::{Enforcement, LaunchPolicy},
+    launch::LaunchPolicy,
     mission::{types::*, MissionErrorCode, MissionRpcError},
     snapshot::QueueReason,
 };
@@ -41,7 +40,7 @@ pub(super) struct Launch {
     #[serde(default)]
     candidate_commit_oid: Option<String>,
     command: VerificationCommand,
-    timeout_ms: u64,
+    pub(super) timeout_ms: u64,
     program: String,
     cwd: String,
     pub resource_policy: LaunchPolicy,
@@ -295,19 +294,11 @@ fn freeze(
         timeout_ms: request
             .command
             .timeout_ms
-            .min(snapshot.mission.policy.run_time_limit_ms.get()),
+            .min(super::engine::remaining_ms(&snapshot, &run.task_id)),
         program: program.to_string_lossy().into_owned(),
         cwd: cwd.to_string_lossy().into_owned(),
         isolation: isolation.clone(),
-        // A transparent admission estimate, with no new implicit hard cap.
-        resource_policy: LaunchPolicy {
-            reservation_bytes: U64String::new(512 << 20).unwrap(),
-            cpu_slots: 1,
-            enforcement: Enforcement::Observe,
-            memory_max_bytes: None,
-            cpu_max_cores: None,
-            pids_max: None,
-        },
+        resource_policy: super::engine::deterministic_policy(),
     };
     if !launch.permits_release(&snapshot) {
         return Err(error(
@@ -446,8 +437,7 @@ impl Executor {
         })
     }
 
-    /// Spawn once the host admits the launch. Dispatch asked the ledger before it
-    /// created this Run, so a refusal here is a race or a host that filled up since.
+    /// Preserve a retry ticket if fresh telemetry invalidates a prepared lease.
     /// The wait is readable (`MissionService::host_wait`) and lasts at most `limit`,
     /// the command's own time limit; the command still gets all of it once it runs.
     fn admitted(
@@ -458,9 +448,16 @@ impl Executor {
         cancel: &AtomicBool,
     ) -> Result<ExecHandle, MissionRpcError> {
         let waiting = Instant::now();
+        let mut waiter = self.supervisor.ledger().resources().waiter().with_options(
+            term_core::reservation::ReservationOptions {
+                max_duration: Some(limit),
+                ..Default::default()
+            },
+        );
         let mut logged = None;
         loop {
             if cancel.load(Ordering::Acquire) {
+                drop(self.supervisor.ledger().take_pending(&spawn.run_id));
                 let mut cancelled = error(
                     MissionErrorCode::InvalidState,
                     "deterministic command was cancelled before launch",
@@ -469,16 +466,20 @@ impl Executor {
                     Some("deterministic_cancelled_before_launch".into());
                 return Err(cancelled);
             }
-            let reason = match self.supervisor.spawn_on(spawn.clone(), &self.runtime) {
-                Ok(handle) => return Ok(handle),
-                Err(ExecError::AdmissionDenied { reason }) => reason,
-                Err(e) => {
-                    return Err(MissionRpcError::new(
-                        MissionErrorCode::ProviderUnavailable,
-                        format!("deterministic command launch: {e}"),
-                    ))
-                }
-            };
+            let reason =
+                match self
+                    .supervisor
+                    .spawn_mode(spawn.clone(), &self.runtime, false, &mut waiter)
+                {
+                    Ok(handle) => return Ok(handle),
+                    Err(ExecError::AdmissionDenied { reason }) => reason,
+                    Err(e) => {
+                        return Err(MissionRpcError::new(
+                            MissionErrorCode::ProviderUnavailable,
+                            format!("deterministic command launch: {e}"),
+                        ))
+                    }
+                };
             // Waiting never clears an unschedulable request, and a host that stays
             // full for the whole limit is no race: end the Run and store the reason.
             let hopeless = reason == QueueReason::ResourceUnschedulable;
@@ -508,7 +509,7 @@ impl Executor {
             }
             let wait = HostWait {
                 reason: WaitReason::Exec(reason),
-                active: self.supervisor.ledger().active_count(),
+                active: self.supervisor.ledger().resources().active_count(),
                 need_bytes: spawn.resource_policy.reservation_bytes.get(),
             };
             launch_waits(service).insert(spawn.exec_id.clone(), wait);
@@ -537,6 +538,7 @@ impl Executor {
         let mut root_gone: Option<Instant> = None;
         let exit_code = loop {
             if let ExecProbe::Finished { exit } = handle.inspect() {
+                timed_out |= handle.timed_out();
                 break exit;
             }
             cancelled |= cancel.load(Ordering::Acquire);

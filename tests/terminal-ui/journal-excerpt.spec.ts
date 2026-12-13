@@ -48,5 +48,9 @@ test("read and copy a journal excerpt after its terminal has closed", async ({ p
   const live = dialog.getByRole("listitem").filter({ hasText: "failed in open terminal" });
   await live.getByRole("button", { name: /failed in open terminal/ }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(page.locator(".terminal-pane.focused textarea.xterm-helper-textarea")).toBeFocused();
+  const focused = page.locator(".terminal-pane.focused");
+  await expect(focused).toHaveCount(1);
+  // Only the live xterm helper owns input. A renderer transition may
+  // temporarily retain an inert copy of the previous screen.
+  await expect(focused.getByRole("textbox", { name: "Terminal input" })).toBeFocused();
 });

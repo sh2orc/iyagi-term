@@ -3,7 +3,8 @@ import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { prepare } from "../mission-ui/helpers";
 
 for (const width of [640, 1200]) {
-  test(`긴 기록의 Escape는 현재 행으로 초점을 돌리고 검색과 페이지를 유지한다 (${width}px)`, async ({ page }) => {
+  test(`긴 기록의 Escape는 현재 행으로 초점을 돌리고 검색과 페이지를 유지한다 (${width}px)`, async ({ page, browserName }) => {
+    const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
     await prepare(page);
     await page.setViewportSize({ width, height: 480 });
     test.skip(await page.evaluate(() => !("automationHistoryQuery" in window.__mockDaemon!.client)),
@@ -38,7 +39,7 @@ for (const width of [640, 1200]) {
     await page.keyboard.press("Space");
     const copy = row.getByRole("button", { name: /^결과 복사/ });
     await expect(copy).toBeVisible();
-    await page.keyboard.press("Tab");
+    await page.keyboard.press(tab);
     await expect(copy).toBeFocused();
     await expect(summary).not.toBeInViewport();
     await page.keyboard.down("Escape");
@@ -50,7 +51,7 @@ for (const width of [640, 1200]) {
     await expect(page.locator("#automation-title")).toBeInViewport();
     await expect(search).toHaveValue("build");
     await expect(panel).toContainText("51–100건 표시");
-    await page.keyboard.press("Tab");
+    await page.keyboard.press(tab);
     await expect(rows.nth(11).locator("summary")).toBeFocused();
   });
 }

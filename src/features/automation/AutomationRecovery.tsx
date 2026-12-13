@@ -1,8 +1,10 @@
-import { useId } from "react";
+import { useId, type RefObject } from "react";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
 import { useI18n } from "../../i18n";
 import { fireOutcome } from "./fireRecovery";
+import { contextFailureText, scheduledQuotaRetryAt } from "./automationSpec";
+import { useAutomationFocusRecovery } from "./useAutomationFocusRecovery";
 import "./automationRecovery.css";
 
 const labels = {
@@ -28,6 +30,7 @@ function recovery(rule: AutomationRule, target: AutomationTargetState & { retryQ
   if (target.reason_code === "cli-draft" && target.phase === "paused") return "draft";
   if (rule.status !== "active") return null;
   if (target.retryQueued) return "queued";
+  if (scheduledQuotaRetryAt(target) !== null) return "waiting";
   switch (target.reason_code) {
     case "ai-rate-limited":
     case "ai-error":
@@ -43,6 +46,7 @@ function recovery(rule: AutomationRule, target: AutomationTargetState & { retryQ
 }
 
 interface Props {
+  headingRef: RefObject<HTMLHeadingElement>;
   rules: readonly AutomationRule[];
   visibleRules: readonly AutomationRule[];
   requests: ReadonlyMap<string, string>;
@@ -54,10 +58,11 @@ interface Props {
 }
 
 // 이동만 제공한다. 재시도와 초안 복사는 대상 행의 기존 검사와 확인 절차를 거친다.
-export function AutomationRecovery({ rules, visibleRules, requests, pending, live, labelFor, onOpen, onLocate }: Props) {
+export function AutomationRecovery({ headingRef, rules, visibleRules, requests, pending, live, labelFor, onOpen, onLocate }: Props) {
   const { language, t } = useI18n();
   const copy = labels[language];
   const prefix = useId();
+  const focusRecovery = useAutomationFocusRecovery(headingRef);
   const failures: JSX.Element[] = [];
   const paused: JSX.Element[] = [];
   for (const rule of rules) {
@@ -82,8 +87,11 @@ export function AutomationRecovery({ rules, visibleRules, requests, pending, liv
       continue;
     }
     for (const target of rule.targets) {
-      const kind = recovery(rule, target);
-      if (!kind) continue;
+      const recoveryKind = recovery(rule, target);
+      if (!recoveryKind) continue;
+      const contextFailure = rule.spec.trigger.kind === "manual_context"
+        ? contextFailureText(target.reason_code, t) : null;
+      const kind = contextFailure ? "failed" : recoveryKind;
       const id = target.session_id;
       const name = [rule.spec.name.trim(), labelFor(id)].filter(Boolean).join(" · ");
       const description = prefix + "-" + rule.rule_id + "-" + id;
@@ -92,11 +100,13 @@ export function AutomationRecovery({ rules, visibleRules, requests, pending, liv
         ? t(target.draft_stale ? "automation.target.promptChanged" : "automation.target.draftReady")
         : kind === "cancelled" ? t("automation.target.cancelled") : copy[kind];
       const reason = kind === "waiting"
-        ? target.reason_code === "ai-rate-limited" ? copy.limit : copy.error
-        : kind === "failed" ? t(`automation.reason.${target.reason_code}`) : "";
+        ? target.reason_code === "ai-rate-limited" ? copy.limit
+          : target.reason_code === "ai-error" ? copy.error : t(`automation.reason.${target.reason_code}`)
+        : kind === "failed" ? contextFailure ?? t(`automation.reason.${target.reason_code}`) : "";
       const next = kind === "waiting" && (target.next_fire_at_ms == null
         ? copy.trigger : `${copy.next} ${new Date(target.next_fire_at_ms).toLocaleTimeString(language)}`);
-      const option = kind === "draft" ? copy.review : kind === "cancelled" || kind === "queued" ? null : copy.retry;
+      const option = kind === "draft" ? copy.review : kind === "cancelled" || kind === "queued" ? null
+        : contextFailure ? copy.check : copy.retry;
       const rows = manual ? paused : failures;
       rows.push(
         <div className="automation-recovery-row" key={description}>
@@ -106,7 +116,11 @@ export function AutomationRecovery({ rules, visibleRules, requests, pending, liv
             {" "}{reason} {next && <span className="automation-recovery-next">{next}</span>}
           </div>
           {option && <button type="button" aria-describedby={description}
-            onClick={() => onLocate(rule.rule_id, id, hidden)}>{hidden && copy.clear}{option}</button>}
+            onClick={event => {
+              // WebKit에서 포인터로 열어도 네이티브 대화상자가 호출 단추로 복귀할 수 있게 한다.
+              if (kind === "draft") event.currentTarget.focus({ preventScroll: true });
+              onLocate(rule.rule_id, id, hidden);
+            }}>{hidden && copy.clear}{option}</button>}
           {live.has(id) && <button type="button" aria-describedby={description} onClick={() => onOpen(id)}>
             <span className="automation-recovery-direct">{manual ? copy.manual : copy.view}</span>
             <span className="automation-recovery-list">{manual ? copy.choose : copy.list}</span>
@@ -116,7 +130,7 @@ export function AutomationRecovery({ rules, visibleRules, requests, pending, liv
     }
   }
   return (
-    <div className="automation-recovery">
+    <div className="automation-recovery" {...focusRecovery}>
       <div aria-live="polite">{failures}</div>
       {/* 취소와 초안 완료는 AutomationDelivery에서 이미 알린다. */}
       {paused}

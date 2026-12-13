@@ -26,6 +26,11 @@ impl MissionActor {
                 {
                     if let Some(since) = live.waiting.take() {
                         live.waited += since.elapsed();
+                        if let (Some(host), Some(run)) =
+                            (&self.host_admission, &worker.intent.run_id)
+                        {
+                            host.supervisor.pause_run_clock(run, false);
+                        }
                     }
                 }
             }

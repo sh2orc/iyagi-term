@@ -25,6 +25,13 @@ impl Binding {
         agent: &str,
     ) -> Result<Self, RpcError> {
         let guard = engine();
+        if guard
+            .as_ref()
+            .and_then(|e| e.routes.get(&id))
+            .is_some_and(versions::rollout::Route::has_pilot)
+        {
+            return Err(invalid("finish the rollout before handing off"));
+        }
         let rt = guard
             .as_ref()
             .and_then(|e| e.rules.iter().find(|rt| rt.rule.rule_id == id))
@@ -49,7 +56,13 @@ impl Binding {
     }
 
     fn rule<'a>(&self, state: &DaemonState, engine: &'a mut Engine) -> Option<&'a mut RuleRt> {
-        if state.daemon_id != self.daemon_id {
+        if state.daemon_id != self.daemon_id
+            || engine.publishing.as_ref() == Some(&self.rule_id)
+            || engine
+                .routes
+                .get(&self.rule_id)
+                .is_some_and(versions::rollout::Route::has_pilot)
+        {
             return None;
         }
         engine
@@ -98,6 +111,16 @@ impl Binding {
             goal: writer.goal.clone(),
             writer_exhausted,
         }))
+    }
+
+    pub fn writer_exhausted(&self, state: &DaemonState, source: &SessionId) -> bool {
+        engine()
+            .as_mut()
+            .and_then(|e| self.rule(state, e))
+            .and_then(|rt| bound_target(rt, self.generation, source))
+            .is_some_and(|(_, target)| {
+                target.phase == AutomationTargetPhase::Paused && target.reason == Some(AI_QUOTA)
+            })
     }
 
     /// The source is at or below the switch threshold: keep the writer from
@@ -184,7 +207,15 @@ pub(super) fn move_target(
     next.handoff_agent = Some(agent.to_owned());
     next.fires = old.fires;
     next.last_fired_wall = old.last_fired_wall;
+    next.report = old.report.take();
+    if let Some(report) = &mut next.report {
+        report.wait_cursor = None;
+    }
     next.ai_sent = std::mem::take(&mut old.ai_sent);
+    // The destination has its own output stream.
+    for sent in &mut next.ai_sent {
+        sent.cursor = None;
+    }
     next.stalls = old.stalls;
     next.tree_fingerprint = old.tree_fingerprint;
     // The CLI has the goal and can work on its own. The writer still needs
@@ -193,6 +224,7 @@ pub(super) fn move_target(
         next.phase = old.phase;
         next.paused_at = old.paused_at;
         next.reason = old.reason;
+        next.next_fire_mono = old.next_fire_mono;
         next.detail = old.detail.clone();
     }
     old.finish("ai-transferred");
@@ -209,7 +241,7 @@ pub(super) fn move_target(
         Some("ai-transferred"),
         None,
     );
-    out.persist.push(rule.clone());
+    out.persist_rule(rule);
     let selected = matches!(rule.spec.target, AutomationTarget::Sessions { .. });
     rt.targets
         .retain(|t| &t.session_id != dest && (!selected || &t.session_id != source));

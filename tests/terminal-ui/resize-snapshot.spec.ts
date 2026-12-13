@@ -11,7 +11,7 @@ for (const gpu of [false, true]) {
       document.body.innerHTML = '<div id="host" style="width:800px;height:500px"></div>';
       const registry = new TerminalRegistry({
         createTerminal: setup.createDefaultTerminalFactory({ platform: "darwin" }),
-        createRenderer: gpu ? setup.createWebglRenderer : undefined,
+        createRenderer: gpu ? await setup.loadWebglRenderer() : undefined,
       });
       const entry = registry.acquire("snapshot");
       const term = entry.terminal;

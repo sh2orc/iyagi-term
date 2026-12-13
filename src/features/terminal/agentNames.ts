@@ -8,10 +8,11 @@ import type { AgentStatus } from "../../generated/AgentStatus";
 import { resumeCommand, sessionDisplayLabel } from "../agentSessions/types";
 import { t } from "../../i18n";
 import { agentModelLabel, isAgentModelProvisional } from "./agentModel";
+import type { McodeStatus } from "./mcodeStatus";
 
-const KNOWN_AGENTS = new Set(["claude", "codex", "opencode", "kimi"]);
+const KNOWN_AGENTS = new Set(["claude", "codex", "opencode", "kimi", "mcode"]);
 
-/** 서명 테이블이 아는 에이전트 id인가(claude/codex/opencode). */
+/** 서명 테이블이 아는 에이전트 id인가(claude/codex/opencode/kimi/mcode). */
 export function isKnownAgent(id: string): boolean {
   return KNOWN_AGENTS.has(id);
 }
@@ -52,6 +53,53 @@ export function agentTitleLabel(
   return [agentDisplayName(status.agent, status.model, status.provider), agentModelLabel(status)]
     .filter((part): part is string => Boolean(part))
     .join(" · ");
+}
+
+/**
+ * pane의 제목에 덧붙이는 에이전트 표시 — "MiniMax Code · M4 · max".
+ *
+ * 데몬이 알려 준 모델·effort가 정본이다. mcode처럼 데몬이 모델을 모르는
+ * 에이전트는 화면 상태줄에서 읽은 값(PaneMeta.mcodeStatus)으로 대신한다.
+ * 아무 근거도 없으면 null — 추측해서 붙이지 않는다.
+ */
+export function paneAgentLabel(
+  pane: {
+    agent?: Pick<AgentStatus, "agent" | "model" | "effort" | "provider"> | null;
+    mcodeStatus?: McodeStatus | null;
+  },
+): string | null {
+  const agent = pane.agent ?? null;
+  const status = pane.mcodeStatus ?? null;
+  if (agent && agent.agent !== "mcode") return agentTitleLabel(agent);
+  // 상태줄에 모델도 effort도 없으면(`✦ no model`) 붙일 근거가 없다 — 추측하지 않는다.
+  if (!agent && !status?.model && !status?.effort) return null;
+  return agentTitleLabel({
+    agent: agent?.agent ?? "mcode",
+    // mcode는 화면에 보이는 값이 정본이다 — 데몬이 아는 값보다 먼저 쓴다.
+    model: status?.model ?? agent?.model ?? null,
+    effort: status?.effort ?? agent?.effort ?? null,
+    provider: agent?.provider ?? null,
+  });
+}
+
+/**
+ * pane·탭 제목 뒤에 덧붙이는 상태줄 기반 표시 — 상태줄에서 읽은 mcode만.
+ * 다른 에이전트는 헤더 배지(AgentBadge)가 이미 이름·모델·effort를 보여 준다.
+ */
+export function paneStatusLabel(
+  pane: {
+    agent?: Pick<AgentStatus, "agent" | "model" | "effort" | "provider"> | null;
+    mcodeStatus?: McodeStatus | null;
+  },
+): string | null {
+  const agent = pane.agent ?? null;
+  // 다른 에이전트가 감지된 pane은 그 에이전트의 배지가 정본이다.
+  if (agent && agent.agent !== "mcode") return null;
+  const status = pane.mcodeStatus;
+  // 화면 상태줄에 값이 없을 때(좁은 pane이라 상태줄이 minimal로 줄었을 때)는 데몬이
+  // mcode 자신의 기록에서 읽은 모델·effort로 대신한다 — 추측이 아니라 mcode가 남긴 값이다.
+  if (!status?.model && !status?.effort && !agent?.model && !agent?.effort) return null;
+  return paneAgentLabel(pane);
 }
 
 /**

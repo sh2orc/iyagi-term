@@ -14,7 +14,7 @@ import type { Platform } from "./shortcuts";
 export const MAX_TITLE_LEN = 200;
 const MAX_CWD_LEN = 4096;
 // 데몬의 launch 검증은 Unicode 제어 문자(C0·DEL·C1)가 든 cwd를 거절한다.
-const CWD_CONTROLS = /[\u0000-\u001f\u007f-\u009f]/;
+const CWD_CONTROLS = /\p{Cc}/u;
 
 /**
  * 셸이 보고한 cwd를 "다음 pane의 시작 cwd"로 써도 되는 형태로 다듬는다.
@@ -37,7 +37,7 @@ export function acceptReportedCwd(cwd: string, platform: Platform): string | nul
  * 뒤집어(`\u202Egnp.exe` → "exe.png"로 보임) 다른 이름처럼 꾸미지 못하게 뗀다.
  * RTL 글자 자체와 방향 표시(LRM·RLM)는 순서를 뒤집지 못하므로 그대로 둔다.
  */
-const TITLE_CONTROLS = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
+const TITLE_CONTROLS = /[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu;
 
 export function sanitizeOscTitle(raw: string): string | null {
   const title = raw.replace(TITLE_CONTROLS, "").trim();
@@ -61,7 +61,7 @@ export function persistedTitle<T extends string | null | undefined>(title: T): T
 }
 
 /** 제목 맨 앞의 상태 글리프 — ASCII가 아닌 기호(글자·숫자·표시·공백·문장부호가 아닌 것). */
-const LEADING_GLYPH = /^[^\p{L}\p{N}\p{M}\p{Z}\p{P}\u0000-\u007f]+/u;
+const LEADING_GLYPH = /^[^\p{L}\p{N}\p{M}\p{Z}\p{P}\p{ASCII}]+/u;
 
 /**
  * 맨 앞 상태 글리프를 뗀 제목 — 스피너의 모든 프레임이 여기서 같은 값이 된다. 글리프가 바뀌는

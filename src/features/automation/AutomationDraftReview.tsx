@@ -1,4 +1,6 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { confirmationKeys } from "../../app/dialogFocus";
+import { useCompositionKeys } from "../../app/useCompositionKeys";
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
@@ -7,15 +9,21 @@ import { sha256Hex } from "../daemon/sha256";
 import { DraftRiskDialog, draftRisks, type DraftConfirmation } from "./DraftRiskDialog";
 import { sessionOutputRevision } from "../terminal/activity";
 import type { TerminalRegistry } from "../terminal/registry";
+import { createVisibleTicker } from "../visibleTicker";
 import type { AutomationPageClient } from "./AutomationPage";
+import { auditText } from "./auditMask";
 import { useAutomationStore } from "./automationStore";
-import { containDraftTab, useDraftFocusRecovery } from "./draftReviewFocus";
+import { useDraftFocusRecovery } from "./draftReviewFocus";
 import "./automationDraftReview.css";
+
+const subscribeSecond = createVisibleTicker(1_000);
 
 const labels = {
   ko: {
     title: "초안 검토", line: "검토를 열 때 터미널에 보인 줄", empty: "빈 줄", unavailable: "이 창에서 터미널 줄을 읽을 수 없습니다.",
     original: "AI 원본", edit: "적용할 내용", changed: "원본에서 수정됨", restore: "원본으로 되돌리기",
+    help: "초안 검토 도움말",
+    helpText: "Tab으로 버튼을 이동하고 ?로 도움말을 여닫습니다. 편집 칸에서는 ?가 그대로 입력됩니다. 수정 전후를 비교하고 필요하면 원본으로 되돌리세요. 적용해도 Enter는 보내지 않습니다. Esc는 도움말을 먼저 닫고, 다시 누르면 편집을 취소합니다.",
     hint: "현재 커서에 한 줄만 넣습니다. Enter는 보내지 않으며 자동 입력은 계속 꺼져 있습니다.",
     invalid: "제어 문자와 줄바꿈 없이 한 줄로 입력하세요 (최대 4,096바이트).",
     stale: "터미널이나 초안이 바뀌어 적용할 수 없습니다. 터미널을 확인하세요.",
@@ -37,6 +45,8 @@ const labels = {
   en: {
     title: "Review draft", line: "Terminal line when review opened", empty: "Empty line", unavailable: "Terminal line unavailable in this window.",
     original: "AI original", edit: "Text to insert", changed: "Edited", restore: "Restore original",
+    help: "Draft review help",
+    helpText: "Use Tab to move between controls and ? to toggle help. In the editor, ? types a question mark. Compare your edits and restore the original if needed. Inserting text does not send Enter. Press Esc to close help, then Esc again to cancel edits.",
     hint: "Insert one line at the cursor without sending Enter. Automatic input stays off.",
     invalid: "Use a single line without control characters (up to 4,096 bytes).",
     stale: "The terminal or draft changed. Check the terminal before continuing.",
@@ -70,15 +80,16 @@ export function reviewedDraftStatus(code: string | null | undefined, language: k
 export function captureDraft(rule: AutomationRuleSnapshot | undefined, sessionId: string, registry?: TerminalRegistry) {
   const target = rule?.targets.find(t => t.session_id === sessionId);
   if (!rule?.rule_revision || rule.status !== "paused" || target?.reason_code !== "cli-draft"
-    || !target.draft_id || !target.draft_preview) return null;
+    || !target.draft_id || !target.draft_preview || auditText(target.draft_preview) === "[redacted]") return null;
   // xterm exposes the rendered row, not the shell's private line editor. Never read another host.
   const pane = Object.values(useWorkbenchStore.getState().panes).find(p =>
     p.sessionId === sessionId && p.phase === "live" && normalizeHostId(p.hostId) === "local");
   const buffer = pane && registry?.get(pane.viewId)?.terminal.buffer?.active;
   const row = buffer?.getLine(buffer.baseY + buffer.cursorY) as { translateToString?(trim: boolean): string } | undefined;
+  const line = row?.translateToString?.(true);
   return {
     rule_id: rule.rule_id, session_id: sessionId, expected_rule_revision: rule.rule_revision, draft_id: target.draft_id,
-    original: target.draft_preview, line: row?.translateToString?.(true), output: sessionOutputRevision(sessionId),
+    original: target.draft_preview, line: line && auditText(line), output: sessionOutputRevision(sessionId),
   };
 }
 
@@ -97,9 +108,16 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
   label: string;
   onClose: () => void;
 }) {
-  const copy = labels[useI18n().language];
+  const { t, language } = useI18n();
+  const copy = labels[language];
   const dialog = useRef<HTMLDialogElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
+  const compositionKeys = useCompositionKeys();
+  const status = useRef<HTMLParagraphElement>(null);
+  const applyButton = useRef<HTMLButtonElement>(null);
+  const helpButton = useRef<HTMLButtonElement>(null);
+  const [helpOrigin, setHelpOrigin] = useState<HTMLElement | null>(null);
+  const restoreAfterCancel = useRef(false);
   const locked = useRef(false);
   const checking = useRef(false);
   const title = useId();
@@ -110,32 +128,63 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
   const rule = rules.find(r => r.rule_id === rule_id);
   const target = rule?.targets.find(t => t.session_id === session_id);
   const current = client && rule?.status === "paused" && rule.rule_revision === expected_rule_revision
-    && target?.draft_id === draft_id && target.reason_code === "cli-draft";
+    && target?.draft_id === draft_id && target.draft_preview === draft.original && target.reason_code === "cli-draft";
+  const output = useSyncExternalStore(subscribeSecond, () => sessionOutputRevision(session_id));
   // Only a receipt for our exact edit can resolve a lost reply. Another tab
   // may have applied different text using the same one-shot draft ID.
   const editKey = () => sha256Hex(new TextEncoder().encode("apply_draft\0" + draft_id + "\0" + text));
   const recovered = outcome === "retry" && rule?.rule_revision === expected_rule_revision
     && target?.reason_code === "ai-draft-applied"
     && target.applied_draft_key === editKey();
-  const stale = !current || target?.draft_stale || sessionOutputRevision(session_id) !== draft.output || outcome === "stale" || outcome === "refused";
+  const stale = !current || target?.draft_stale || output !== draft.output || outcome === "stale" || outcome === "refused";
   const result = recovered ? "applied" : outcome === "retry" && stale ? "uncertain" : outcome;
-  const valid = validLine(text);
+  const sensitive = text === "[redacted]";
+  const valid = !sensitive && validLine(text);
+  const fieldError = valid ? null : sensitive ? t("automation.fields.sensitive") : copy.invalid;
+  const notice = result ? copy[result] : stale ? copy.stale : valid ? copy.hint : null;
+  const showDiff = valid && text !== draft.original;
   const settled = result === "recorded" || result === "applied" || result === "discarded" || result === "requested";
   const busy = result === "busy" || result === "checking";
   const unconfirmed = result === "uncertain" || result === "checking" || result === "unknown" || result === "retry";
   const canRetry = result === "retry" && !stale && valid;
   const canRenew = stale && current && !busy && !settled && !unconfirmed;
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = dialog.current!;
+    const opener = document.activeElement;
     element.showModal();
     editor.current?.focus();
-    return () => element.close();
+    return () => {
+      element.close();
+      if (opener instanceof HTMLElement && opener.isConnected && !opener.matches(":disabled") &&
+          !opener.closest('[hidden], [inert], [aria-hidden="true"]') &&
+          (document.activeElement === document.body || element.contains(document.activeElement))) {
+        opener.focus({ preventScroll: true });
+      }
+    };
   }, []);
-  useEffect(() => {
-    if (result) dialog.current?.focus();
+  useLayoutEffect(() => {
+    if (result) status.current?.focus();
   }, [result]);
+  useLayoutEffect(() => {
+    // WebKit에서 마우스로 연 확인창은 닫아도 호출 단추로 초점을 돌려주지 않을 수 있다.
+    if (confirmation || !restoreAfterCancel.current) return;
+    restoreAfterCancel.current = false;
+    const button = applyButton.current;
+    (button && !button.disabled ? button : status.current)?.focus();
+  }, [confirmation]);
+  useDraftFocusRecovery(dialog, !!stale && !busy && !settled, !!current);
+  useLayoutEffect(() => {
+    if (helpOrigin) helpButton.current?.focus();
+  }, [helpOrigin]);
 
-  useDraftFocusRecovery(dialog, result === null && !!stale, !!current);
+  function toggleHelp(from: HTMLElement) {
+    if (!helpOrigin) {
+      setHelpOrigin(from);
+      return;
+    }
+    setHelpOrigin(null);
+    (helpOrigin.isConnected && !helpOrigin.matches(":disabled") ? helpOrigin : editor.current)?.focus();
+  }
 
   function close() {
     dialog.current?.close();
@@ -168,6 +217,7 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
 
   async function resolve(action: "apply_draft" | "discard_draft" | "regenerate", confirmed?: string) {
     if (locked.current || !current || !client || (action === "regenerate" && !stale)) return;
+    setHelpOrigin(null);
     const apply = action === "apply_draft";
     if (apply && (stale || !valid || sessionOutputRevision(session_id) !== draft.output)) {
       setResult("stale");
@@ -206,41 +256,82 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
     }
   }
 
+  const keys = confirmationKeys(() => {
+    if (busy || confirmation) return;
+    if (helpOrigin) toggleHelp(helpOrigin);
+    else close();
+  });
   return (<>
-    <dialog aria-modal="true" onKeyDownCapture={containDraftTab}
-      ref={dialog} className="automation-draft-review" aria-labelledby={title}
-      onKeyDown={e => e.stopPropagation()} onCancel={e => { e.preventDefault(); if (!busy) close(); }}>
+    <dialog {...compositionKeys} {...keys}
+      onKeyDown={event => {
+        keys.onKeyDown?.(event);
+        if (event.key !== "?" || event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey ||
+            event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || busy || settled || unconfirmed || confirmation ||
+            event.target === editor.current) return;
+        event.preventDefault();
+        toggleHelp(event.target as HTMLElement);
+      }}
+      ref={dialog} className="automation-draft-review" aria-labelledby={title} aria-describedby={title + "-status"}>
       <h2 id={title}>{copy.title} · {label}</h2>
       {!settled && <>
-        <div>{copy.line}</div>
-        <pre>{draft.line === undefined ? copy.unavailable : draft.line || copy.empty}</pre>
-        <div>{copy.original}</div>
-        <pre>{draft.original}</pre>
-        <label>{copy.edit}
-          <textarea readOnly={unconfirmed} ref={editor} rows={3} value={text} disabled={busy} spellCheck={false}
-            aria-invalid={!valid} aria-describedby={title + "-status"} onChange={e => setText(e.target.value)} />
+        <div id={title + "-line"}>{copy.line}</div>
+        <pre role="group" aria-labelledby={title + "-line"}>{draft.line === undefined ? copy.unavailable : draft.line || copy.empty}</pre>
+        <div id={title + "-original"}>{showDiff ? t("automation.fields.diff") : copy.original}</div>
+        <pre id={title + "-comparison"} role="group" aria-labelledby={title + "-original"}>{showDiff ? <>
+          {t("automation.fields.before")} <del>{draft.original}</del>{"\n"}
+          <span id={title + "-after"}>{t("automation.fields.after")} <ins>{text}</ins></span>
+        </> : draft.original}</pre>
+        <label htmlFor={title + "-edit"}>{copy.edit}
+          <textarea readOnly={unconfirmed} id={title + "-edit"} ref={editor} rows={3} value={sensitive ? "" : text} disabled={busy}
+            spellCheck={false} autoComplete="off" aria-invalid={!valid} aria-describedby={title + "-status"}
+            aria-details={title + "-comparison"}
+            aria-errormessage={fieldError ? title + "-error" : undefined}
+            onKeyDown={event => {
+              // WebKit에서는 End가 입력 커서 대신 문서를 움직일 수 있다.
+              if (event.key !== "End" || event.defaultPrevented || event.shiftKey || event.ctrlKey ||
+                  event.metaKey || event.altKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              const field = event.currentTarget;
+              if (field.value.includes("\n")) return;
+              event.preventDefault();
+              field.setSelectionRange(field.value.length, field.value.length);
+            }}
+            onChange={e => setText(auditText(e.target.value))} />
         </label>
         {!unconfirmed && text !== draft.original && <div>{copy.changed} <button type="button" disabled={busy}
+          aria-controls={title + "-edit"} aria-details={title + "-comparison"}
           onClick={() => { setText(draft.original); editor.current?.focus(); }}>{copy.restore}</button></div>}
       </>}
-      <p id={title + "-status"} role="status" aria-live="polite">{result ? copy[result] : stale ? copy.stale : !valid ? copy.invalid : copy.hint}</p>
+      <p ref={status} tabIndex={busy ? 0 : -1} id={title + "-status"} role="status" aria-live="polite" aria-atomic="true">
+        {notice}
+        {!settled && fieldError && <>{notice && " "}<span id={title + "-error"}>{fieldError}</span></>}
+      </p>
       {canRenew && <p id={title + "-renew"}>{copy.renewHint}</p>}
+      {helpOrigin && <p role="note" id={title + "-help"} aria-label={copy.help}>{copy.helpText}</p>}
       <footer>
-        <button type="button" disabled={busy} onClick={close}>{settled || unconfirmed ? copy.close : copy.back}</button>
+        <button type="button" disabled={busy} aria-keyshortcuts={helpOrigin || busy ? undefined : "Escape"}
+          onClick={close}>{settled || unconfirmed ? copy.close : copy.back}</button>
         {result === "uncertain" && <button type="button" disabled={!client}
           aria-describedby={title + "-status"} onClick={() => void checkReceipt()}>{copy.check}</button>}
-        {canRetry && <button type="button" aria-describedby={title + "-status"}
+        {canRetry && <button ref={applyButton} type="button" aria-describedby={showDiff ? `${title}-status ${title}-after` : title + "-status"}
           onClick={() => void resolve("apply_draft")}>{copy.retryApply}</button>}
         {!settled && !unconfirmed && <>
+          <button type="button" ref={helpButton} disabled={busy} aria-label={copy.help} title={copy.help}
+            aria-keyshortcuts={helpOrigin ? "? Escape" : "?"} aria-expanded={!!helpOrigin}
+            aria-controls={helpOrigin ? title + "-help" : undefined} aria-describedby={helpOrigin ? title + "-help" : undefined}
+            onClick={event => toggleHelp(event.currentTarget)}>?</button>
           {canRenew && <button type="button" aria-describedby={title + "-renew"}
             onClick={() => void resolve("regenerate")}>{copy.renew}</button>}
           <button type="button" disabled={!current || busy} onClick={() => void resolve("discard_draft")}>{copy.discard}</button>
-          <button type="button" className="primary" disabled={stale || !valid || busy} onClick={() => void resolve("apply_draft")}>{copy.apply}</button>
+          <button ref={applyButton} type="button" className="primary" aria-describedby={showDiff ? `${title}-status ${title}-after` : title + "-status"}
+            disabled={stale || !valid || busy} onClick={() => void resolve("apply_draft")}>{copy.apply}</button>
         </>}
       </footer>
     </dialog>
     {confirmation && <DraftRiskDialog label={label} confirmation={confirmation}
-      onCancel={() => setConfirmation(null)}
+      onCancel={() => {
+        restoreAfterCancel.current = true;
+        setConfirmation(null);
+      }}
       onConfirm={() => {
         setConfirmation(null);
         void resolve("apply_draft", confirmation.text);

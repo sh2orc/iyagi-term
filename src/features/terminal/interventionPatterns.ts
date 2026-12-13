@@ -67,7 +67,7 @@ export class PatternCooldown {
 
   /** 세션 종료 등의 정리. */
   clear(sessionId: string): void {
-    for (const key of [...this.lastSeen.keys()]) {
+    for (const key of this.lastSeen.keys()) {
       if (key.startsWith(`${sessionId}:`)) this.lastSeen.delete(key);
     }
   }

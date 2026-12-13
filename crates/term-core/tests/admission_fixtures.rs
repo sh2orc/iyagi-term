@@ -116,3 +116,6 @@ fn all_admission_fixture_cases_match() {
         );
     }
 }
+
+#[path = "admission_fixtures/model_profiles.rs"]
+mod model_profiles;

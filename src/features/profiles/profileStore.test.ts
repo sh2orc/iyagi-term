@@ -60,10 +60,10 @@ beforeEach(() => {
 });
 
 describe("기본 시드 (04 §5 + 03 §8)", () => {
-  it("codex/claude/opencode/kimi 네 프로필, program은 감지 전까지 비어 있음", () => {
+  it("codex/claude/opencode/kimi/mcode 다섯 프로필, program은 감지 전까지 비어 있음", () => {
     const profiles = seedProfiles(uuid);
-    expect(profiles.map((p) => p.descriptor.kind)).toEqual(["codex", "claude", "opencode", "kimi"]);
-    expect(profiles.map((p) => p.label)).toEqual(["codex", "claude", "opencode", "kimi"]);
+    expect(profiles.map((p) => p.descriptor.kind)).toEqual(["codex", "claude", "opencode", "kimi", "mcode"]);
+    expect(profiles.map((p) => p.label)).toEqual(["codex", "claude", "opencode", "kimi", "mcode"]);
     for (const p of profiles) {
       expect(p.descriptor.program).toBe("");
       expect(p.descriptor.detected_version).toBeNull();
@@ -153,7 +153,7 @@ describe("localStorage 지속화 round-trip (iyagi.profiles.v1)", () => {
     expect(raw).toBeTruthy();
     const envelope = JSON.parse(raw as string) as { version: number; profiles: LaunchProfile[] };
     expect(envelope.version).toBe(PROFILES_EXPORT_VERSION);
-    expect(envelope.profiles).toHaveLength(5);
+    expect(envelope.profiles).toHaveLength(6);
 
     const b = createProfilesStore(() => storage, uuid);
     expect(b.getState().profiles.map((p) => p.label)).toContain("round-trip");
@@ -162,12 +162,12 @@ describe("localStorage 지속화 round-trip (iyagi.profiles.v1)", () => {
 
   it("storage가 없어도 동작하고 손상된 데이터는 시드로 되돌린다", () => {
     const noStorage = createProfilesStore(() => null, uuid);
-    expect(noStorage.getState().profiles).toHaveLength(4);
+    expect(noStorage.getState().profiles).toHaveLength(5);
 
     const broken = new MemoryStorage();
     broken.setItem(PROFILES_STORAGE_KEY, "{not json");
     const recovered = createProfilesStore(() => broken, uuid);
-    expect(recovered.getState().profiles).toHaveLength(4);
+    expect(recovered.getState().profiles).toHaveLength(5);
   });
 });
 
@@ -175,24 +175,25 @@ describe("새 기본 CLI 시드 마이그레이션 (iyagi.profiles.seeded.v1)", 
   /** 시드 기록 키가 생기기 전 스토어: codex/claude/opencode만 저장돼 있다. */
   function legacyStorage(extra: LaunchProfile[] = []): MemoryStorage {
     const storage = new MemoryStorage();
-    const legacy = seedProfiles(uuid).filter((p) => p.descriptor.kind !== "kimi");
+    const legacy = seedProfiles(uuid).filter((p) => p.descriptor.kind !== "kimi" && p.descriptor.kind !== "mcode");
     legacy[1] = { ...legacy[1], descriptor: { ...legacy[1].descriptor, program: "/opt/homebrew/bin/claude" } };
     storage.setItem(PROFILES_STORAGE_KEY, serializeProfiles([...legacy, ...extra]));
     return storage;
   }
 
-  it("옛 스토어에 kimi 기본 프로필을 끝에 한 번 붙이고 저장한다", () => {
+  it("옛 스토어에 kimi·mcode 기본 프로필을 끝에 한 번 붙이고 저장한다", () => {
     const storage = legacyStorage();
     const store = createProfilesStore(() => storage, uuid);
     const profiles = store.getState().profiles;
-    expect(profiles.map((p) => p.label)).toEqual(["codex", "claude", "opencode", "kimi"]);
+    expect(profiles.map((p) => p.label)).toEqual(["codex", "claude", "opencode", "kimi", "mcode"]);
     expect(profiles[3].descriptor).toMatchObject({ kind: "kimi", program: "" });
+    expect(profiles[4].descriptor).toMatchObject({ kind: "mcode", program: "" });
     // 기존 프로필(사용자가 고른 경로)은 그대로.
     expect(profiles[1].descriptor.program).toBe("/opt/homebrew/bin/claude");
 
     const saved = parseEnvelope(storage.getItem(PROFILES_STORAGE_KEY) as string).profiles;
-    expect(saved.map((p) => p.label)).toEqual(["codex", "claude", "opencode", "kimi"]);
-    expect(JSON.parse(storage.getItem(PROFILES_SEEDED_KEY) as string)).toEqual(["codex", "claude", "opencode", "kimi"]);
+    expect(saved.map((p) => p.label)).toEqual(["codex", "claude", "opencode", "kimi", "mcode"]);
+    expect(JSON.parse(storage.getItem(PROFILES_SEEDED_KEY) as string)).toEqual(["codex", "claude", "opencode", "kimi", "mcode"]);
   });
 
   it("사용자가 지운 kimi 프로필은 다음 실행에서 되살리지 않는다", () => {
@@ -202,7 +203,7 @@ describe("새 기본 CLI 시드 마이그레이션 (iyagi.profiles.seeded.v1)", 
     expect(first.getState().removeProfile(kimi.id)).toBe(true);
 
     const second = createProfilesStore(() => storage, uuid);
-    expect(second.getState().profiles.map((p) => p.label)).toEqual(["codex", "claude", "opencode"]);
+    expect(second.getState().profiles.map((p) => p.label)).toEqual(["codex", "claude", "opencode", "mcode"]);
   });
 
   it("새 설치에서 첫 변경 전에 지워도 되살리지 않는다", () => {
@@ -212,21 +213,21 @@ describe("새 기본 CLI 시드 마이그레이션 (iyagi.profiles.seeded.v1)", 
     first.getState().removeProfile(kimi.id);
 
     const second = createProfilesStore(() => storage, uuid);
-    expect(second.getState().profiles.map((p) => p.label)).toEqual(["codex", "claude", "opencode"]);
+    expect(second.getState().profiles.map((p) => p.label)).toEqual(["codex", "claude", "opencode", "mcode"]);
   });
 
-  it("같은 라벨의 사용자 프로필이 있으면 건드리지 않는다", () => {
-    const storage = legacyStorage([makeProfile("kimi")]);
+  it.each(["kimi", "mcode"] as const)("같은 라벨의 사용자 프로필(%s)이 있으면 건드리지 않는다", (kind) => {
+    const storage = legacyStorage([makeProfile(kind)]);
     const store = createProfilesStore(() => storage, uuid);
-    const kimiLabelled = store.getState().profiles.filter((p) => p.label === "kimi");
-    expect(kimiLabelled).toHaveLength(1);
-    expect(kimiLabelled[0].descriptor.kind).toBe("custom");
-    expect(JSON.parse(storage.getItem(PROFILES_SEEDED_KEY) as string)).toContain("kimi");
+    const labelled = store.getState().profiles.filter((p) => p.label === kind);
+    expect(labelled).toHaveLength(1);
+    expect(labelled[0].descriptor.kind).toBe("custom");
+    expect(JSON.parse(storage.getItem(PROFILES_SEEDED_KEY) as string)).toContain(kind);
   });
 
-  it("kimi 종류 프로필을 가져오기·복원에서 받아들인다", () => {
-    const [kimi] = seedProfiles(uuid).filter((p) => p.descriptor.kind === "kimi");
-    expect(normalizeProfileShape(kimi)?.descriptor.kind).toBe("kimi");
+  it.each(["kimi", "mcode"] as const)("%s 종류 프로필을 가져오기·복원에서 받아들인다", (kind) => {
+    const [profile] = seedProfiles(uuid).filter((p) => p.descriptor.kind === kind);
+    expect(normalizeProfileShape(profile)?.descriptor.kind).toBe(kind);
   });
 });
 
@@ -257,7 +258,7 @@ describe("JSON 내보내기/가져오기 (버전 필드 검증)", () => {
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toContain("version");
     // 기존 프로필은 유지된다(거부 시 교체 없음).
-    expect(store.getState().profiles).toHaveLength(4);
+    expect(store.getState().profiles).toHaveLength(5);
   });
 
   it("version 없음·잘못된 JSON·불완전한 프로필 형식 거부", () => {
@@ -353,16 +354,16 @@ describe("읽지 못하는 저장 항목 하나 (다른 버전이 쓴 CLI 종류
     const future = { ...makeProfile("future"), descriptor: { ...makeProfile("x").descriptor, kind: "future-cli" } };
     const text = JSON.stringify({ version: PROFILES_EXPORT_VERSION, profiles: [...seedProfiles(uuid), mine, future] });
     storage.setItem(PROFILES_STORAGE_KEY, text);
-    storage.setItem(PROFILES_SEEDED_KEY, JSON.stringify(["codex", "claude", "opencode", "kimi"]));
+    storage.setItem(PROFILES_SEEDED_KEY, JSON.stringify(["codex", "claude", "opencode", "kimi", "mcode"]));
 
     const store = createProfilesStore(() => storage, uuid);
-    expect(store.getState().profiles.map((p) => p.label)).toEqual(["codex", "claude", "opencode", "kimi", "mine"]);
+    expect(store.getState().profiles.map((p) => p.label)).toEqual(["codex", "claude", "opencode", "kimi", "mcode", "mine"]);
     // 바꾼 것이 없으면 저장본을 다시 쓰지 않는다 — 그 항목을 아는 버전으로 돌아가면 그대로 있다.
     expect(storage.getItem(PROFILES_STORAGE_KEY)).toBe(text);
     expect(store.getState().importJson(text).ok).toBe(false);
 
     // 하나도 읽지 못하면 예전처럼 기본 프로필.
     storage.setItem(PROFILES_STORAGE_KEY, JSON.stringify({ version: PROFILES_EXPORT_VERSION, profiles: [future] }));
-    expect(createProfilesStore(() => storage, uuid).getState().profiles).toHaveLength(4);
+    expect(createProfilesStore(() => storage, uuid).getState().profiles).toHaveLength(5);
   });
 });

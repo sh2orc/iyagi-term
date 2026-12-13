@@ -287,6 +287,7 @@ pub async fn serve_remote(state: Arc<DaemonState>) -> std::io::Result<()> {
                 if state.remote.listener_status() != status {
                     tracing::warn!(?status, "remote listener did not open; retrying");
                     state.remote.set_listener_status(status);
+                    state.notify_remote_changed();
                 }
                 tokio::select! {
                     changed = configs.changed() => {
@@ -304,6 +305,7 @@ pub async fn serve_remote(state: Arc<DaemonState>) -> std::io::Result<()> {
             continue;
         };
         tracing::info!(addr = %bound_addr, host_id = %state.remote.host_id(), "ipc listening (iroh quic)");
+        state.notify_remote_changed();
         loop {
             tokio::select! {
                 // Close devices' connections now, or they notice only at QUIC's
@@ -490,13 +492,16 @@ where
             .await;
             return;
         };
+        let now = crate::remote::wall_now_ms();
+        let pending = state.remote.pairing_expiry(now);
         match state.remote.pair_at(
             device_id,
             hello.pairing_code.as_deref().unwrap_or_default(),
             hello.device_name.as_deref().unwrap_or_default(),
-            crate::remote::wall_now_ms(),
+            now,
         ) {
             Ok(Some(result)) => {
+                state.notify_remote_changed();
                 let response =
                     RpcResponse::ok(request.id, serde_json::to_value(result).unwrap_or_default());
                 let _ = write_frame(
@@ -506,6 +511,9 @@ where
                 .await;
             }
             Ok(None) => {
+                if pending.is_some() && state.remote.pairing_expiry(now).is_none() {
+                    state.notify_remote_changed();
+                }
                 state.remote.record_auth_failure(device_id, Instant::now());
                 let err = RpcResponse::err(
                     request.id,

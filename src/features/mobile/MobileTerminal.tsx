@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { RpcClientError, type DaemonClient } from "../daemon/client";
 import { hostErrorText, isConnectionErrorText } from "../hosts/hostErrors";
@@ -13,6 +13,11 @@ import { draftStorageMessage, useDraftStore } from "../summary/draftStore";
 import { scopedSessionKey } from "../bridge/hostKeys";
 import { refreshSummary, summaryFor, summarySendGuard, useSummaryStore } from "../summary/summaryStore";
 import { submitReviewedDraft } from "../summary/draftSubmission";
+import { CommandEditor, CommandLibrary, safeCommand, type LibraryView } from "../../app/CommandLibrary";
+import { confirmationKeys, dismissConfirmation } from "../../app/dialogFocus";
+import { useCompositionKeys } from "../../app/useCompositionKeys";
+import { currentPlatform, mapShortcut } from "../terminal/shortcuts";
+import { usePreferences } from "../../store/preferences";
 import "./mobile.css";
 
 /** Same as the desktop's transport check. */
@@ -60,6 +65,18 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
   const currentOwner = useRef<string | null | undefined>(writer ? viewId : undefined);
   const hostRef = useRef<HTMLDivElement>(null);
   const canWrite = ownerViewId === viewId && !readOnly;
+  const id = useId();
+  const library = useRef<HTMLDialogElement>(null);
+  const libraryOpener = useRef<HTMLElement | null>(null);
+  const compositionKeys = useCompositionKeys();
+  const [libraryView, navigate] = useState<LibraryView>();
+  useLayoutEffect(() => {
+    const dialog = library.current;
+    if (libraryView && dialog && !dialog.open) {
+      dialog.showModal();
+      dialog.querySelector<HTMLInputElement>(".palette-input")?.focus();
+    }
+  }, [libraryView]);
   const canUseAuxiliaryKeys = canWrite && phase !== "exited";
 
   useEffect(() => {
@@ -318,11 +335,45 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
     setAlt(false);
   };
 
+  const librarySession = canWrite && !offline && phase === "live" ? sessionId : undefined;
+  const libraryProps = libraryView && { client, session: librarySession, target: safeCommand(hostName + " · " + title),
+    view: libraryView, navigate, libraryOnly: true };
+  const openLibrary = (opener: HTMLElement) => {
+    libraryOpener.current = opener;
+    navigate({ scope: "templates" });
+  };
+  const closeLibrary = () => {
+    dismissConfirmation(library.current, libraryOpener.current);
+    libraryOpener.current = null;
+    navigate(undefined);
+  };
+  const staleDraft = summary && origin && draft &&
+    (summary.stale || summary.source_seq !== origin.sourceSeq || summary.updated_at_ms !== origin.updatedAtMs);
+  const draftDescription = [error && id + "-error", staleDraft && id + "-stale", draft && id + "-storage"]
+    .filter(Boolean).join(" ") || undefined;
   return (
-    <section className="mobile-terminal" aria-label={`${hostName}: ${title}`}>
+    <section className="mobile-terminal" aria-label={`${hostName}: ${title}`} onKeyDownCapture={e => {
+      if (mapShortcut(e, { platform: currentPlatform(), hasSelection: false,
+        modalOpen: !!libraryView, imeComposing: e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229,
+        overrides: usePreferences.getState().shortcutOverrides }) === "palette") {
+        e.preventDefault();
+        e.stopPropagation();
+        openLibrary(e.target as HTMLElement);
+      }
+    }}>
+      {libraryProps && <dialog ref={library} id={id + "-library"} className="modal mobile-library" data-kind="palette"
+        {...compositionKeys} {...confirmationKeys(closeLibrary)}
+        aria-label={t("palette.aria")} onClose={() => navigate(undefined)} onTouchStart={e => e.stopPropagation()}>
+        <button type="button" aria-keyshortcuts="Escape" onClick={closeLibrary}>{t("mobile.back")}</button>
+        {libraryProps.view.edit ? <CommandEditor key={librarySession} {...libraryProps} /> :
+          <CommandLibrary key={libraryProps.view.scope} {...libraryProps} />}
+      </dialog>}
       <header className="mobile-terminal-header">
         <button type="button" aria-label={t("mobile.back")} onClick={onClose}>‹</button>
         <div><strong>{title}</strong><small>{hostName} · {panePhaseText(offline && phase !== "exited" ? "detached" : phase === "replay" ? "replaying" : phase)}</small></div>
+        <button type="button" aria-label={t("palette.aria")} aria-haspopup="dialog" aria-expanded={!!libraryView}
+          aria-controls={libraryView ? id + "-library" : undefined} title={t("palette.aria")}
+          onClick={e => openLibrary(e.currentTarget)}>&gt;_</button>
         <button type="button" onClick={() => setInputMode((value) => !value)}>{inputMode ? t("mobile.directInput") : t("mobile.inputMode")}</button>
       </header>
       {offline && phase !== "exited" ? (
@@ -335,7 +386,7 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
           <button type="button" onClick={() => void takeControl()}>{t("hosts.takeControl")}</button>
         </div>
       ) : null}
-      {error ? <p className="mobile-error" role="alert">{error}</p> : null}
+      {error ? <p id={id + "-error"} className="mobile-error" role="alert">{error}</p> : null}
       <div className="mobile-terminal-view" ref={hostRef} onClick={() => {
         if (!inputMode) registry.get(viewId)?.terminal.focus?.();
       }} />
@@ -381,11 +432,11 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
             }
           })();
         }}>
-          {summary && origin && draft && (summary.stale || summary.source_seq !== origin.sourceSeq || summary.updated_at_ms !== origin.updatedAtMs)
-            ? <span role="status">{t("summary.stale")}</span> : null}
-          {draft ? <small role="status">{t(draftStorageMessage({ storage: draftStorage, lost: draftLost }))}</small> : null}
+          {staleDraft ? <span id={id + "-stale"} role="status">{t("summary.stale")}</span> : null}
+          {draft ? <small id={id + "-storage"} role="status">{t(draftStorageMessage({ storage: draftStorage, lost: draftLost }))}</small> : null}
+          <label className="palette-query-label" htmlFor={id + "-input"}>{t("mobile.inputLabel")}</label>
           <textarea
-            aria-label={t("mobile.inputLabel")}
+            id={id + "-input"} aria-describedby={draftDescription}
             value={draft}
             onChange={(event) => useDraftStore.getState().set(hostId, sessionId, event.target.value)}
             rows={2}
@@ -393,7 +444,8 @@ export function MobileTerminal({ client, hostId = "local", hostName, title, sess
             disabled={!canWrite || draftStorage === "loading"}
             autoFocus
           />
-          <button type="submit" className="primary" disabled={submitting || !canWrite || phase === "exited" || draftStorage === "loading"}>{t("mobile.send")}</button>
+          <button type="submit" className="primary" aria-describedby={draftDescription}
+            disabled={submitting || !canWrite || phase === "exited" || draftStorage === "loading"}>{t("mobile.send")}</button>
         </form>
       ) : null}
     </section>

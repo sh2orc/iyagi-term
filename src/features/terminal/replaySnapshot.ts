@@ -10,6 +10,8 @@
  * 다뤄 전체 재생으로 물러난다. 세션 id로만 찾으며 출력 원문 외의 비밀은 넣지 않는다.
  */
 
+import { auditText, metadataText } from "../../store/metadata";
+import type { McodeStatus } from "./mcodeStatus";
 import { parseSequence, sequenceValue, type SequenceValue } from "./sequence";
 
 export interface ReplaySnapshot {
@@ -25,6 +27,11 @@ export interface ReplaySnapshot {
   clearMark: SequenceValue;
   /** OSC 0/2 제목 — 직렬화 결과에는 제목 시퀀스가 없어 따로 둔다. */
   terminalTitle: string | null;
+  /**
+   * 화면 상태줄에서 읽은 mcode 모델·effort — 스냅샷 뒤에 다시 그릴 프레임이
+   * 없으면 이것이 마지막으로 본 값이다.
+   */
+  mcodeStatus: McodeStatus | null;
   /** CLI가 기록을 지우고 동기 출력으로 다시 그리는가(zoomPreview 판단). */
   historyRebuilder: boolean;
   savedAt: number;
@@ -51,6 +58,32 @@ function positiveInt(value: unknown, max: number): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= max;
 }
 
+// A partial redaction would change cursor positions and invalidate delta
+// replay. Discard the entire optional cache entry instead. Check across ANSI
+// styling boundaries and keep regex work bounded on very long lines.
+function cacheable(data: string) {
+  // eslint-disable-next-line no-control-regex -- Strip terminal SGR sequences from replay text.
+  const plain = data.replace(/\x1b\[[0-9;:?]*[a-zA-Z]/g, "");
+  for (let at = 0; at < plain.length; at += 8192) {
+    if (auditText(plain.slice(at, at + 8448)) === "[redacted]") return false;
+  }
+  return true;
+}
+
+/** 스냅샷에 실린 mcode 상태줄 값 — 모양이 어긋나면 없음으로 되살린다(캐시). */
+function decodeMcodeStatus(raw: unknown): McodeStatus | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const part = (value: unknown): string | null => {
+    if (typeof value !== "string" || value.length === 0 || value.length > 64) return null;
+    const text = metadataText(value);
+    return text === "[redacted]" ? null : text;
+  };
+  const model = part(r.model);
+  const effort = part(r.effort);
+  return model === null && effort === null ? null : { model, effort };
+}
+
 /** 저장된 값을 믿지 않고 필요한 필드만 검사해 되살린다. */
 export function decodeReplaySnapshot(raw: unknown, sessionId: string): ReplaySnapshot | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -60,7 +93,7 @@ export function decodeReplaySnapshot(raw: unknown, sessionId: string): ReplaySna
   if (seq === null || seq === 0n || !positiveInt(r.cols, MAX_GRID) || !positiveInt(r.rows, MAX_GRID)) {
     return null;
   }
-  if (typeof r.data !== "string" || r.data.length > REPLAY_SNAPSHOT_MAX_CHARS) return null;
+  if (typeof r.data !== "string" || r.data.length > REPLAY_SNAPSHOT_MAX_CHARS || !cacheable(r.data)) return null;
   if (r.terminalTitle !== null && typeof r.terminalTitle !== "string") return null;
   return {
     sessionId,
@@ -69,7 +102,8 @@ export function decodeReplaySnapshot(raw: unknown, sessionId: string): ReplaySna
     rows: r.rows,
     data: r.data,
     clearMark: sequenceValue(parseSequence(r.clearMark) ?? 0n),
-    terminalTitle: r.terminalTitle,
+    terminalTitle: r.terminalTitle && metadataText(r.terminalTitle),
+    mcodeStatus: decodeMcodeStatus(r.mcodeStatus),
     historyRebuilder: r.historyRebuilder === true,
     savedAt: typeof r.savedAt === "number" && Number.isFinite(r.savedAt) ? r.savedAt : 0,
   };
@@ -144,11 +178,12 @@ export function createIndexedDbSnapshotStore(factory: IDBFactory = indexedDB): R
   return {
     load: (sessionId) => withTimeout(load(sessionId), LOAD_TIMEOUT_MS, null),
     save: async (snapshot) => {
-      if (snapshot.data.length > REPLAY_SNAPSHOT_MAX_CHARS) return;
+      const checked = decodeReplaySnapshot(snapshot, snapshot.sessionId);
       try {
         const db = await open();
         const tx = db.transaction(TABLE, "readwrite");
-        tx.objectStore(TABLE).put({ ...snapshot }, snapshot.sessionId);
+        if (checked) tx.objectStore(TABLE).put(checked, snapshot.sessionId);
+        else tx.objectStore(TABLE).delete(snapshot.sessionId);
         await transactionDone(tx);
       } catch {
         // 캐시 저장 실패는 다음 시작의 전체 재생으로 충분하다.
@@ -192,13 +227,15 @@ export function createMemorySnapshotStore(): ReplaySnapshotStore & { readonly en
     entries,
     load: async (sessionId) => decodeReplaySnapshot(entries.get(sessionId) ?? null, sessionId),
     save: async (snapshot) => {
-      if (snapshot.data.length <= REPLAY_SNAPSHOT_MAX_CHARS) entries.set(snapshot.sessionId, { ...snapshot });
+      const checked = decodeReplaySnapshot(snapshot, snapshot.sessionId);
+      if (checked) entries.set(snapshot.sessionId, checked);
+      else entries.delete(snapshot.sessionId);
     },
     delete: async (sessionId) => {
       entries.delete(sessionId);
     },
     retain: async (sessionIds) => {
-      for (const key of [...entries.keys()]) if (!sessionIds.has(key)) entries.delete(key);
+      for (const key of entries.keys()) if (!sessionIds.has(key)) entries.delete(key);
     },
   };
 }

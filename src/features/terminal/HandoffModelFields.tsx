@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { CLI_MODEL_DEFAULT, HANDOFF_PROVIDERS, MINIMAX_MAIN_MODELS, usePreferences, validHandoffModel, ZAI_MAIN_MODELS, type HandoffModel, type HandoffProvider } from "../../store/preferences";
 import type { DetectedRuntime } from "../../generated/DetectedRuntime";
@@ -39,6 +39,12 @@ export function HandoffModelFields({ provider, value, onChange, disabled }: {
   disabled?: boolean;
 }): JSX.Element {
   const { t } = useI18n();
+  const id = useId();
+  const modelError = !validHandoffModel(provider, { model: value.model, effort: "" });
+  const effortError = !validHandoffModel(provider, { model: "", effort: value.effort });
+  const validation = (invalid: boolean) => invalid ? {
+    "aria-invalid": true, "aria-describedby": id + "-error", "aria-errormessage": id + "-error",
+  } : {};
   const fixed = FIXED_MODELS[provider];
   const [kimiModels, setKimiModels] = useState<string[]>([]);
   const [runtime, setRuntime] = useState<DetectedRuntime | undefined>();
@@ -89,30 +95,36 @@ export function HandoffModelFields({ provider, value, onChange, disabled }: {
   };
   return <fieldset className="handoff-model-fields" disabled={disabled}>
     <legend>{routeNames[provider]}</legend>
-    <label>{t("handoff.model")}
-      <select ref={modelSelect} value={typedModel ? TYPED : value.model} onChange={event => pick("model", event.target.value)}>
+    <label htmlFor={id + "-model"}>{t("handoff.model")}
+      <select id={id + "-model"} ref={modelSelect} value={typedModel ? TYPED : value.model}
+        aria-controls={typedModel ? id + "-model-text" : undefined} onChange={event => pick("model", event.target.value)}>
         <option value="">{t("handoff.cliDefault")}</option>
         {models.map(model => <option key={model} value={model}>{compactModelLabel(model)}</option>)}
         <option value={TYPED}>{t("handoff.typed")}</option>
       </select>
     </label>
-    {typedModel && <input aria-label={t("handoff.model")} value={value.model} maxLength={128} placeholder={t("handoff.cliDefault")}
-      onChange={event => onChange({ model: event.target.value, effort: "" })} />}
-    <label>{t("handoff.effort")}
-      <select value={typedEffort ? TYPED : value.effort} onChange={event => pick("effort", event.target.value)}>
+    {typedModel && <label htmlFor={id + "-model-text"}>{t("handoff.model")} · {t("handoff.typed")}
+      <input id={id + "-model-text"} {...validation(modelError)} value={value.model} maxLength={128} placeholder={t("handoff.cliDefault")}
+        onChange={event => onChange({ model: event.target.value, effort: "" })} />
+    </label>}
+    <label htmlFor={id + "-effort"}>{t("handoff.effort")}
+      <select id={id + "-effort"} value={typedEffort ? TYPED : value.effort}
+        aria-controls={typedEffort ? id + "-effort-text" : undefined} onChange={event => pick("effort", event.target.value)}>
         <option value="">{t("handoff.cliDefault")}</option>
         {effortChoices.map(effort => <option key={effort} value={effort}>{effort}</option>)}
         <option value={TYPED}>{t("handoff.typed")}</option>
       </select>
     </label>
-    {typedEffort && <input aria-label={t("handoff.effort")} value={value.effort} maxLength={32} placeholder={t("handoff.cliDefault")}
-      onChange={event => onChange({ ...value, effort: event.target.value })} />}
+    {typedEffort && <label htmlFor={id + "-effort-text"}>{t("handoff.effort")} · {t("handoff.typed")}
+      <input id={id + "-effort-text"} {...validation(effortError)} value={value.effort} maxLength={32} placeholder={t("handoff.cliDefault")}
+        onChange={event => onChange({ ...value, effort: event.target.value })} />
+    </label>}
     {status === "loading" && <span role="status">{t("handoff.catalogLoading")}</span>}
     {status === "failed" && <>
       <span role="status">{t("handoff.catalogFailed")}</span>
       <button ref={retryButton} type="button" onClick={() => { refocus.current = true; setRetry(n => n + 1); }}>{t("handoff.catalog")}</button>
     </>}
-    {!validHandoffModel(provider, value) && <span role="alert">{t("handoff.invalidModel")}</span>}
+    {(modelError || effortError) && <span id={id + "-error"} role="alert">{t("handoff.invalidModel")}</span>}
   </fieldset>;
 }
 

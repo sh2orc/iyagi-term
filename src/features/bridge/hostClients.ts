@@ -157,6 +157,8 @@ export class HostClientManager {
   }
 
   async refresh(): Promise<void> {
+    // The browser preview keeps its host list in memory, without Tauri IPC.
+    if (import.meta.env.DEV && !isTauri() && this.ipc === tauriIpcAdapter) return;
     const revision = this.revision;
     const request = ++this.refreshRequest;
     const hosts = await this.ipc.invoke<HostDescriptor[]>("hosts_list");

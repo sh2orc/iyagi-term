@@ -183,6 +183,42 @@ describe("RealDaemonClient lifecycle", () => {
     },
   );
 
+  it("preserves audit versions and never replays a confirmed clear on a retryable error", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    const client = new RealDaemonClient(ipc);
+    try {
+      ipc.handle("bridge_rpc", async () => ({ rules: [], history: [], history_revision: "rev", history_total: 125 }));
+      expect(await client.automationList()).toMatchObject({ history_revision: "rev", history_total: 125 });
+      const query = { search: "build", before: "older", status: "failed", oldest_first: true };
+      await client.automationHistoryQuery(query);
+      const clear = { action: "clear", days: null, revision: "rev", confirm: true };
+      ipc.handle("bridge_rpc", async () => { throw { code: "BUSY", message: "retry", retryable: true }; });
+      await expect(client.automationHistoryManage(clear)).rejects.toBeInstanceOf(RpcClientError);
+      expect(ipc.bridgeRpcArgs()).toMatchObject([
+        { method: "automation.list" },
+        { method: "automation.history_query", params: query },
+        { method: "automation.history_manage", params: clear },
+      ]);
+    } finally { client.dispose(); }
+  });
+
+  it("reads automation history through a read-only cursor without sending review credentials", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    const page = { history: [], pending_save: false };
+    ipc.handle("bridge_rpc", async () => page);
+    const client = new RealDaemonClient(ipc);
+    try {
+      await expect(client.automationHistoryPage()).resolves.toEqual(page);
+      await client.automationHistoryPage("older");
+      expect(ipc.bridgeRpcArgs()).toMatchObject([
+        { method: "automation.history", params: {} },
+        { method: "automation.history", params: { before: "older" } },
+      ]);
+    } finally { client.dispose(); }
+  });
+
   it("sends journal disk requirements through the versioned resources RPC without fallback", async () => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);
@@ -1169,11 +1205,53 @@ describe("RealDaemonClient schedule mutations", () => {
   });
 });
 
+it("reads a ranked page using its history revision and sends feedback only on rejection", async () => {
+  const ipc = new FakeIpc();
+  stubLifecycle(ipc);
+  ipc.handle("bridge_rpc", async () => ({ rows: [], total: 0, revision: "v1" }));
+  const client = new RealDaemonClient(ipc);
+  await client.automationQuality(20, "v1");
+  const decision = { rule_id: "r", session_id: "s", action: "reject", review_id: "single", feedback: "unsafe" } as const;
+  await client.automationUpdate(decision);
+  expect(ipc.bridgeRpcArgs()).toMatchObject([
+    { method: "automation.quality", params: { offset: 20, revision: "v1" } },
+    { method: "automation.update", params: decision },
+  ]);
+});
+
 describe.each(["DAEMON_UNAVAILABLE", "BUSY"])("RealDaemonClient automation mutations on %s", (code) => {
   const spec: AutomationSpec = {
     name: "continue", target: { kind: "all" }, trigger: { kind: "agent_done" },
     text: "continue", submit: true, pause_on_user_input: true,
   };
+  it.each(["approve", "reject", "regenerate", "retry_target"] as const)("%s never replays a decision after a lost reply", async action => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => {
+      throw { code, message: "reply lost", retryable: true };
+    });
+    const params = { action, rule_id: "r", session_id: "s", ...(action === "retry_target" ? {} : { review_id: "proposal" }) };
+    await expect(new RealDaemonClient(ipc).automationUpdate(params)).rejects.toMatchObject({ code });
+    expect(ipc.bridgeRpcArgs().map(call => call.params)).toEqual([params]);
+  });
+
+  it.each(["create", "edit"] as const)("protected %s never falls back to an unprotected method", async action => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => {
+      throw { code, message: "unknown method", retryable: true };
+    });
+    const client = new RealDaemonClient(ipc);
+    const protectedSpec = { ...spec, protected: true };
+    const request = action === "create"
+      ? client.automationCreate({ spec: protectedSpec })
+      : client.automationUpdate({ rule_id: "r", spec: protectedSpec });
+    await expect(request).rejects.toMatchObject({ code });
+    expect(ipc.bridgeRpcArgs().map(call => call.method)).toEqual([
+      action === "create" ? "automation.create_protected" : "automation.update_protected",
+    ]);
+  });
+
   it.each(["create", "edit", "resume", "fire_now", "apply_draft"] as const)("%s is sent once when its reply is lost", async (action) => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);
@@ -1597,4 +1675,98 @@ describe("RealDaemonClient summary RPCs", () => {
       client.dispose();
     }
   });
+});
+
+it("reads automation health and diagnostics without any terminal or AI inputs", async () => {
+  const ipc = new FakeIpc();
+  stubLifecycle(ipc);
+  ipc.handle("bridge_rpc", async () => ({ ready: false, condition: "audit_blocked" }));
+  const client = new RealDaemonClient(ipc);
+  await expect(client.automationHealth()).resolves.toMatchObject({ ready: false });
+  await client.automationDiagnostics();
+  expect(ipc.bridgeRpcArgs()).toMatchObject([
+    { method: "automation.health", params: {} },
+    { method: "automation.diagnostics", params: {} },
+  ]);
+});
+
+it.each(["save", "validate", "compare", "approve", "publish", "rollback", "discard", "canary", "stop", "promote", "revert"] as const)(
+  "never replays a version %s operation after losing its reply", async action => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    ipc.handle("bridge_rpc", async () => { throw { code: "BUSY", message: "lost", retryable: true }; });
+    const request = { action, revision: "expected", rule_id: "id" };
+    await expect(new RealDaemonClient(ipc).automationVersions(request)).rejects.toMatchObject({ code: "BUSY" });
+    expect(ipc.bridgeRpcArgs()).toMatchObject([{ method: "automation.versions", params: request }]);
+  },
+);
+
+it.each(["apply", "undo"] as const)("does not replay field %s when the RPC reply is lost", async action => {
+  const ipc = new FakeIpc();
+  stubLifecycle(ipc);
+  const client = new RealDaemonClient(ipc);
+  try {
+    ipc.handle("bridge_rpc", async () => { throw { code: "BUSY", message: "lost", retryable: true }; });
+    const request = { action, review_id: "one", session_id: "sid", rule_id: "rule", choices: [], submit: false };
+    await expect(client.automationFields(request)).rejects.toMatchObject({ code: "BUSY" });
+    expect(ipc.bridgeRpcArgs()).toMatchObject([{ method: "automation.fields", params: request }]);
+  } finally {
+    client.dispose();
+  }
+});
+
+it.each(["pause", "resume"] as const)("does not replay global %s when the provider RPC reply is lost", async action => {
+  const ipc = new FakeIpc();
+  stubLifecycle(ipc);
+  const client = new RealDaemonClient(ipc);
+  try {
+    ipc.handle("bridge_rpc", async () => { throw { code: "BUSY", message: "lost", retryable: true }; });
+    const request = { action, revision: 4 };
+    await expect(client.automationProviders(request)).rejects.toMatchObject({ code: "BUSY" });
+    expect(ipc.bridgeRpcArgs()).toMatchObject([{ method: "automation.providers", params: request }]);
+  } finally {
+    client.dispose();
+  }
+});
+
+it("does not replay a project write after a lost reply", async () => {
+  const ipc = new FakeIpc();
+  stubLifecycle(ipc);
+  const client = new RealDaemonClient(ipc);
+  try {
+    ipc.handle("bridge_rpc", async () => { throw { code: "BUSY", message: "lost", retryable: true }; });
+    const params = { action: "write" as const, id: "default", revision: "v1", name: "Work", upload: "once", offset: 0, data_b64: "e30=", complete: true };
+    await expect(client.terminalProject(params)).rejects.toMatchObject({ code: "BUSY" });
+    expect(ipc.bridgeRpcArgs()).toMatchObject([{ method: "terminal.project", params }]);
+  } finally {
+    client.dispose();
+  }
+});
+
+it("does not replay a palette execution after a lost reply", async () => {
+  const ipc = new FakeIpc();
+  stubLifecycle(ipc);
+  const client = new RealDaemonClient(ipc);
+  try {
+    ipc.handle("bridge_rpc", async () => { throw { code: "BUSY", message: "lost", retryable: true }; });
+    const params = { action: "execute" as const, ticket: "once", session_id: "sid", risk_confirmed: false };
+    await expect(client.terminalPalette(params)).rejects.toMatchObject({ code: "BUSY" });
+    expect(ipc.bridgeRpcArgs()).toMatchObject([{ method: "terminal.palette", params }]);
+  } finally {
+    client.dispose();
+  }
+});
+
+it.each(["approve", "cancel"] as const)("does not replay context %s after a lost response", async action => {
+  const ipc = new FakeIpc();
+  stubLifecycle(ipc);
+  const client = new RealDaemonClient(ipc);
+  try {
+    ipc.handle("bridge_rpc", async () => { throw { code: "BUSY", message: "lost", retryable: true }; });
+    const request = { action, ticket: "one" };
+    await expect(client.automationContext(request)).rejects.toMatchObject({ code: "BUSY" });
+    expect(ipc.bridgeRpcArgs()).toMatchObject([{ method: "automation.context", params: request }]);
+  } finally {
+    client.dispose();
+  }
 });

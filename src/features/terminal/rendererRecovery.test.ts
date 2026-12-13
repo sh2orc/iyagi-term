@@ -9,7 +9,7 @@ function fakeDocument(state: "visible" | "hidden" = "visible") {
     removeEventListener: (_type: "visibilitychange", listener: () => void) => void listeners.delete(listener),
     set(next: "visible" | "hidden") {
       this.visibilityState = next;
-      for (const listener of [...listeners]) listener();
+      for (const listener of Array.from(listeners)) listener();
     },
     get listenerCount() {
       return listeners.size;

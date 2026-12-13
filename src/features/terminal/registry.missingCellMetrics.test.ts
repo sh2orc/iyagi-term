@@ -31,14 +31,14 @@ it("refits after cell metrics become available following the first mount", () =>
   try {
     entry.mount(parent);
     expect(onFit).not.toHaveBeenCalled();
-    for (const listener of [...listeners]) listener();
+    for (const listener of Array.from(listeners)) listener();
     expect(frames).toHaveLength(0);
     terminal._core = { _renderService: { dimensions: { css: { cell: { width: 10, height: 15 } } } } };
-    for (const listener of [...listeners]) listener();
+    for (const listener of Array.from(listeners)) listener();
     expect(onFit).not.toHaveBeenCalled();
     for (const frame of frames.splice(0)) frame();
     expect(onFit).toHaveBeenCalledWith(expect.objectContaining({ cols: 100, rows: 40 }));
-    for (const listener of [...listeners]) listener();
+    for (const listener of Array.from(listeners)) listener();
     expect(frames).toHaveLength(0);
   } finally {
     registry.disposeAll();

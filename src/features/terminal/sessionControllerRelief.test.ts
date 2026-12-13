@@ -133,7 +133,7 @@ function harness(options: {
   return {
     controller,
     emit: (event) => {
-      for (const listener of [...listeners]) listener(event);
+      for (const listener of Array.from(listeners)) listener(event);
     },
     reliefCalls,
     policyCalls,

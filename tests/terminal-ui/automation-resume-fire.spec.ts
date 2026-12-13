@@ -87,3 +87,63 @@ test("전송 접수 후 조회가 끊겨도 다시 보내지 않고 새로고침
   await expect(row.locator("code").first()).toHaveText("작업 결과를 검토해 주세요");
   expect(actions).toEqual(["fire_now"]);
 });
+
+
+test("영수증 없는 접수 응답도 새로고침 뒤 미해결 상태를 복원하고 결과 확인 전에는 재전송하지 않는다", async ({ page }) => {
+  const rule: AutomationRule = {
+    rule_id: "missing-receipt", status: "active", created_at_ms: 1, updated_at_ms: 1, rule_revision: "rev-1",
+    spec: {
+      name: "검토", target: { kind: "all" }, trigger: { kind: "idle", quiet_ms: 300_000 },
+      text: "", writer: { goal: "검토" }, protected: true, submit: true, pause_on_user_input: true,
+    },
+    targets: [{ session_id: "terminal", phase: "watching", fires: 0 }],
+  };
+  const snapshot: AutomationListResult = { rules: [rule], history: [] };
+  const calls: string[] = [];
+  await page.exposeFunction("readMissingReceipt", () => snapshot);
+  await page.exposeFunction("recordMissingReceipt", (requestId: string) => {
+    calls.push(requestId);
+    return rule;
+  });
+  await page.addInitScript(() => {
+    const bridge = window as unknown as {
+      readMissingReceipt(): Promise<AutomationListResult>;
+      recordMissingReceipt(requestId: string): Promise<AutomationRule>;
+    };
+    let harness: { client: MockDaemonClient };
+    Object.defineProperty(window, "__mockDaemon", {
+      configurable: true,
+      get: () => harness,
+      set(value) {
+        harness = value;
+        harness.client.automationList = () => bridge.readMissingReceipt();
+        harness.client.automationUpdate = params => params.action === "fire_now"
+          ? bridge.recordMissingReceipt(params.request_id!)
+          : Promise.reject(new Error("unexpected automation action"));
+      },
+    });
+  });
+  await prepare(page);
+  const open = page.locator(".automation-button");
+  const send = page.locator(".automation-rule").getByRole("button", { name: /^지금 작성/ });
+  await open.click();
+  await send.press("Enter");
+  await expect(page.locator(".automation-recovery")).toContainText("중복 실행될 수 있습니다");
+  await expect(send).toBeDisabled();
+  expect(calls).toHaveLength(1);
+  expect(await page.evaluate(() => localStorage.getItem("iyagi.automation.unconfirmed.missing-receipt"))).toBe(calls[0]);
+
+  await page.reload();
+  await open.click();
+  await expect(page.locator(".automation-recovery")).toContainText("중복 실행될 수 있습니다");
+  await expect(send).toBeDisabled();
+  Object.assign(rule.targets[0], {
+    fires: 1, manual_fire: { request_id: calls[0], status: "completed", target_count: 1 },
+  });
+  await page.getByRole("button", { name: "확인 방법 보기" }).click();
+  await page.getByRole("button", { name: "전송 없이 상태 확인" }).click();
+  await expect(page.locator(".automation-rule")).toContainText("이전 요청 처리가 완료됐습니다");
+  await page.getByRole("button", { name: "안내 닫기" }).click();
+  await expect(send).toBeEnabled();
+  expect(calls).toHaveLength(1);
+});

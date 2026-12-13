@@ -13,8 +13,155 @@ use clap::{Parser, Subcommand};
 /// and exits, so the daemon library never links it.
 mod claude_exec;
 
+fn hash32(s: &str) -> Result<[u8; 32], &'static str> {
+    if s.len() != 64 || !s.is_ascii() {
+        return Err("expected a 64-character hex digest");
+    }
+    let mut v = [0; 32];
+    for (i, b) in v.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| "invalid hex digest")?;
+    }
+    Ok(v)
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Collect and co-sign one complete window from the daemon journal.
+    CaptureCollect {
+        #[arg(long)]
+        spec: std::path::PathBuf,
+        #[arg(long)]
+        signing_key: std::path::PathBuf,
+        #[arg(long)]
+        source_key: std::path::PathBuf,
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
+    /// Replay local aggregate traffic metrics without contacting upstream services.
+    CanaryReplay {
+        #[arg(long)]
+        input: std::path::PathBuf,
+    },
+    /// Reconstruct a missing witness from two peers at an independently pinned checkpoint.
+    CaptureRecover {
+        #[arg(long)]
+        witnesses: std::path::PathBuf,
+        #[arg(long)]
+        witness_seed: std::path::PathBuf,
+        #[arg(long, value_enum)]
+        source: iyagi_termd_lib::CaptureSource,
+        #[arg(long,value_parser=hash32)]
+        expected: [u8; 32],
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
+    /// Cross-check signed heads and sign the observed quorum.
+    CaptureMonitor {
+        #[arg(long)]
+        witnesses: std::path::PathBuf,
+        #[arg(long)]
+        witness_seed: std::path::PathBuf,
+        #[arg(long, value_enum)]
+        source: iyagi_termd_lib::CaptureSource,
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
+    /// Sign a feed watermark independently of the TLS prover.
+    CapturePublish {
+        #[arg(long)]
+        input: std::path::PathBuf,
+        #[arg(long)]
+        feed_seed: std::path::PathBuf,
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
+    /// Prover-side JSON handler for one bounded stdin challenge.
+    CaptureProve {
+        #[arg(long)]
+        state: std::path::PathBuf,
+        #[arg(long)]
+        prover_seed: std::path::PathBuf,
+    },
+    /// Write an anonymous offline capture to a new file. Declare the source explicitly.
+    CaptureExport {
+        #[arg(long, value_enum)]
+        source: iyagi_termd_lib::CaptureSource,
+        /// Export one mission instead of the HTTP journal.
+        #[arg(long,value_parser=term_contracts::mission::types::Id::parse)]
+        mission: Option<term_contracts::mission::types::Id>,
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
+    /// Sign an anonymous HTTP capture and sampling manifest with a dedicated Ed25519 seed.
+    CaptureSign {
+        #[arg(long)]
+        input: std::path::PathBuf,
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        #[arg(long)]
+        signing_key: std::path::PathBuf,
+        /// Attest the original local journal with an independent source seed.
+        #[arg(long)]
+        source_key: Option<std::path::PathBuf>,
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
+    /// Certify a v2 collector registry with an offline authority seed.
+    CaptureCertify {
+        #[arg(long)]
+        input: std::path::PathBuf,
+        #[arg(long)]
+        authority_seed: std::path::PathBuf,
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
+    /// Append one externally authorized registry checkpoint on a witness host.
+    CaptureWitness {
+        #[arg(long)]
+        ledger: std::path::PathBuf,
+        #[arg(long)]
+        keyring: std::path::PathBuf,
+        #[arg(long)]
+        authority_key: std::path::PathBuf,
+        #[arg(long)]
+        witness_seed: std::path::PathBuf,
+        /// Previous checkpoint in hex. Use 64 zeros only at genesis.
+        #[arg(long,value_parser=hash32)]
+        previous: [u8; 32],
+        /// SHA-256 of an issuer or journal source public key.
+        #[arg(long,value_parser=hash32)]
+        revoke: Vec<[u8; 32]>,
+    },
+    /// Verify reference and holdout samples against a pinned key registry or legacy public key.
+    CaptureValidate {
+        #[arg(long)]
+        reference: std::path::PathBuf,
+        #[arg(long)]
+        holdout: std::path::PathBuf,
+        #[arg(long, visible_alias = "keyring")]
+        public_key: std::path::PathBuf,
+        #[arg(long)]
+        authority_key: Option<std::path::PathBuf>,
+        #[arg(long, requires = "authority_key")]
+        witnesses: Option<std::path::PathBuf>,
+        #[arg(long, requires = "witnesses", conflicts_with = "freshness_input")]
+        freshness_output: Option<std::path::PathBuf>,
+        #[arg(long, requires = "witnesses")]
+        freshness_input: Option<std::path::PathBuf>,
+        #[arg(long, requires = "witnesses")]
+        batches: Option<std::path::PathBuf>,
+    },
+    /// Validate and import a capture for read-only replay. No daemon or network required.
+    CaptureReplay {
+        #[arg(long)]
+        input: std::path::PathBuf,
+        #[arg(long,default_value_t=32*1024*1024)]
+        memory_bytes: u64,
+        #[arg(long, default_value_t = 2)]
+        cpu_slots: u32,
+        #[arg(long, default_value_t = 2)]
+        concurrency: usize,
+    },
     /// Read one inclusive range (up to 128 records) of retained terminal output.
     HandoffHistory {
         #[arg(long)]
@@ -87,6 +234,16 @@ enum RemoteCommand {
     Pair {
         #[arg(long)]
         name: Option<String>,
+        /// Display a scannable QR in this terminal instead of JSON.
+        #[arg(long, conflicts_with = "invite")]
+        qr: bool,
+        /// Print only the single-line invitation.
+        #[arg(long)]
+        invite: bool,
+    },
+    /// Cancel the invitation identified by the expiry shown in remote status.
+    Cancel {
+        expires_at_ms: u64,
     },
     Devices,
     Revoke {
@@ -127,6 +284,8 @@ fn cli_version() -> &'static str {
 fn run_remote(data_dir: &std::path::Path, command: RemoteCommand) -> i32 {
     use term_contracts::rpc::methods;
 
+    let qr = matches!(&command, RemoteCommand::Pair { qr: true, .. });
+    let invite = matches!(&command, RemoteCommand::Pair { invite: true, .. });
     let (method, params) = match command {
         RemoteCommand::Enable { listen } => (
             methods::REMOTE_ENABLE,
@@ -136,10 +295,14 @@ fn run_remote(data_dir: &std::path::Path, command: RemoteCommand) -> i32 {
         ),
         RemoteCommand::Disable => (methods::REMOTE_DISABLE, serde_json::json!({})),
         RemoteCommand::Status => (methods::REMOTE_STATUS, serde_json::json!({})),
-        RemoteCommand::Pair { name } => (
+        RemoteCommand::Pair { name, .. } => (
             methods::REMOTE_PAIR_BEGIN,
             name.map(|name| serde_json::json!({ "device_name": name }))
                 .unwrap_or_else(|| serde_json::json!({})),
+        ),
+        RemoteCommand::Cancel { expires_at_ms } => (
+            methods::REMOTE_PAIR_CANCEL,
+            serde_json::json!({ "expires_at_ms": expires_at_ms }),
         ),
         RemoteCommand::Devices => (methods::REMOTE_DEVICES, serde_json::json!({})),
         RemoteCommand::Revoke { id } => (
@@ -157,6 +320,28 @@ fn run_remote(data_dir: &std::path::Path, command: RemoteCommand) -> i32 {
                 .get("result")
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
+            if qr || invite {
+                let Some(text) = result["invite"].as_str() else {
+                    eprintln!("Update iyagi-termd to issue invitations.");
+                    return 1;
+                };
+                if qr {
+                    use qrcode::render::unicode::Dense1x2;
+                    let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else {
+                        eprintln!("Could not render invitation QR.");
+                        return 1;
+                    };
+                    let image = code.render::<Dense1x2>().build();
+                    // Explicit black on white, independent of the terminal theme.
+                    for line in image.lines() {
+                        println!("\x1b[30;107m{line}\x1b[0m");
+                    }
+                    println!("{} · {} · 5 min", result["listen"], result["host_id"]);
+                } else {
+                    println!("{text}");
+                }
+                return 0;
+            }
             match serde_json::to_string_pretty(&result) {
                 Ok(text) => {
                     println!("{text}");
@@ -381,6 +566,287 @@ fn main() {
 
     if let Some(command) = cli.command {
         let code = match command {
+            Command::CaptureCollect {
+                spec,
+                signing_key,
+                source_key,
+                output,
+            } => {
+                match iyagi_termd_lib::collect_capture(
+                    &data_dir,
+                    &spec,
+                    &signing_key,
+                    &source_key,
+                    &output,
+                ) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("capture collection failed ({e})");
+                        1
+                    }
+                }
+            }
+            Command::CanaryReplay { input } => {
+                use std::io::Write;
+                match iyagi_termd_lib::replay_canaries(&input)
+                    .and_then(|b| std::io::stdout().lock().write_all(&b))
+                {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("canary replay failed ({e})");
+                        1
+                    }
+                }
+            }
+            Command::CaptureRecover {
+                witnesses,
+                witness_seed,
+                source,
+                expected,
+                output,
+            } => {
+                match iyagi_termd_lib::recover_witness(
+                    &data_dir,
+                    &witnesses,
+                    &witness_seed,
+                    source,
+                    expected,
+                    &output,
+                ) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("witness recovery failed ({e})");
+                        1
+                    }
+                }
+            }
+            Command::CaptureMonitor {
+                witnesses,
+                witness_seed,
+                source,
+                output,
+            } => {
+                match iyagi_termd_lib::monitor_witnesses(
+                    &data_dir,
+                    &witnesses,
+                    &witness_seed,
+                    source,
+                    &output,
+                ) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("witness monitoring failed ({e})");
+                        1
+                    }
+                }
+            }
+            Command::CapturePublish {
+                input,
+                feed_seed,
+                output,
+            } => match iyagi_termd_lib::publish_revocations(&input, &feed_seed, &output) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("capture publication failed ({e})");
+                    1
+                }
+            },
+            Command::CaptureProve { state, prover_seed } => {
+                use std::io::{Read, Write};
+                let mut input = Vec::new();
+                let result = std::io::stdin()
+                    .lock()
+                    .take(8193)
+                    .read_to_end(&mut input)
+                    .and_then(|_| iyagi_termd_lib::prove_freshness(&state, &prover_seed, &input))
+                    .and_then(|body| std::io::stdout().lock().write_all(&body));
+                match result {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("freshness proof failed ({e})");
+                        1
+                    }
+                }
+            }
+            Command::CaptureExport {
+                source,
+                output,
+                mission,
+            } => {
+                let result = if let Some(id) = mission {
+                    iyagi_termd_lib::export_mission_capture(
+                        &data_dir.join("data/iyagi.db"),
+                        &id,
+                        &output,
+                        source,
+                    )
+                } else {
+                    iyagi_termd_lib::export_capture(&data_dir, &output, source)
+                };
+                match result {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("capture export failed ({e})");
+                        1
+                    }
+                }
+            }
+            Command::CaptureWitness {
+                ledger,
+                keyring,
+                authority_key,
+                witness_seed,
+                previous,
+                revoke,
+            } => {
+                match iyagi_termd_lib::witness_registry(
+                    &ledger,
+                    &keyring,
+                    &authority_key,
+                    &witness_seed,
+                    previous,
+                    revoke,
+                ) {
+                    Ok(head) => {
+                        for b in head {
+                            print!("{b:02x}");
+                        }
+                        println!();
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("witness append failed ({e})");
+                        1
+                    }
+                }
+            }
+            Command::CaptureCertify {
+                input,
+                authority_seed,
+                output,
+            } => match iyagi_termd_lib::certify_registry(&input, &authority_seed, &output) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("capture registry certification failed ({e})");
+                    1
+                }
+            },
+            Command::CaptureSign {
+                input,
+                manifest,
+                signing_key,
+                source_key,
+                output,
+            } => match iyagi_termd_lib::sign_from_journal(
+                &input,
+                &manifest,
+                &signing_key,
+                &output,
+                source_key.as_deref().map(|k| (data_dir.as_path(), k)),
+            ) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("capture signing failed ({e})");
+                    1
+                }
+            },
+            Command::CaptureValidate {
+                reference,
+                holdout,
+                public_key,
+                authority_key,
+                witnesses,
+                batches,
+                freshness_input,
+                freshness_output,
+            } => {
+                let result = match (authority_key, witnesses) {
+                    (Some(key), Some(pins)) => (|| {
+                        let mut extra: Vec<iyagi_termd_lib::BatchPair> = Vec::new();
+                        if let Some(path) = batches {
+                            use std::io::Read;
+                            let mut bytes = Vec::new();
+                            std::fs::File::open(&path)?
+                                .take(65537)
+                                .read_to_end(&mut bytes)?;
+                            if bytes.len() > 65536 {
+                                return Err(std::io::Error::other("oversized batch list"));
+                            }
+                            extra = serde_json::from_slice(&bytes)?;
+                            let parent = path.parent().unwrap_or(std::path::Path::new("."));
+                            for pair in &mut extra {
+                                pair.reference = parent.join(&pair.reference);
+                                pair.holdout = parent.join(&pair.holdout);
+                            }
+                        }
+                        iyagi_termd_lib::validate_batches(
+                            &reference,
+                            &holdout,
+                            &public_key,
+                            &key,
+                            &data_dir,
+                            &pins,
+                            &extra,
+                        )
+                    })(),
+                    (Some(key), None) => iyagi_termd_lib::validate_pinned_study(
+                        &reference,
+                        &holdout,
+                        &public_key,
+                        &key,
+                        &data_dir,
+                    ),
+                    (None, _) => iyagi_termd_lib::validate_study(&reference, &holdout, &public_key),
+                };
+                match result.and_then(|r| {
+                    if let Some(input) = freshness_input {
+                        return serde_json::to_writer(
+                            std::io::stdout().lock(),
+                            &r.replay_freshness(&input)?,
+                        )
+                        .map_err(std::io::Error::other);
+                    }
+                    if let Some(output) = freshness_output {
+                        return serde_json::to_writer(
+                            std::io::stdout().lock(),
+                            &r.record_freshness(&output)?,
+                        )
+                        .map_err(std::io::Error::other);
+                    }
+                    serde_json::to_writer(std::io::stdout().lock(), &r)
+                        .map_err(std::io::Error::other)
+                }) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("capture study validation failed ({e})");
+                        1
+                    }
+                }
+            }
+            Command::CaptureReplay {
+                input,
+                memory_bytes,
+                cpu_slots,
+                concurrency,
+            } => {
+                let budget = term_core::AdmissionRequest {
+                    reservation_bytes: memory_bytes,
+                    cpu_slots,
+                };
+                let result = iyagi_termd_lib::import_capture(&input)
+                    .and_then(|capture| capture.replay(budget, concurrency))
+                    .and_then(|report| {
+                        serde_json::to_writer(std::io::stdout().lock(), &report)
+                            .map_err(std::io::Error::other)
+                    });
+                match result {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("capture import or replay failed ({e})");
+                        1
+                    }
+                }
+            }
             Command::HandoffHistory {
                 session,
                 from,
@@ -480,6 +946,9 @@ mod tests {
                 "127.0.0.1:47391",
             ],
             vec!["iyagi-termd", "remote", "pair", "--name", "phone"],
+            vec!["iyagi-termd", "remote", "pair", "--qr"],
+            vec!["iyagi-termd", "remote", "pair", "--invite"],
+            vec!["iyagi-termd", "remote", "cancel", "1800000000000"],
             vec!["iyagi-termd", "remote", "revoke", "endpoint-id"],
         ] {
             Cli::try_parse_from(args).expect("remote command parses");

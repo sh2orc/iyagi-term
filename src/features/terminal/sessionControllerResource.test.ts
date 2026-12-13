@@ -202,7 +202,7 @@ function harness(options: HarnessOptions = {}) {
     registry,
     calls,
     emit: (event: DaemonEvent) => {
-      for (const listener of [...listeners]) listener(event);
+      for (const listener of Array.from(listeners)) listener(event);
     },
   };
 }

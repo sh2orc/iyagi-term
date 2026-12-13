@@ -1,6 +1,7 @@
 /** Team navigation and a single, full-size execution workspace. */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { cyclePanelTab, modalControls } from "../../app/dialogFocus";
 import { useShallow } from "zustand/react/shallow";
 import type { Decision } from "../../generated/Decision";
 import type { Mission } from "../../generated/Mission";
@@ -696,6 +697,27 @@ function MissionHeader(props: {
     menuRef.current?.querySelector<HTMLElement>(`[data-testid='${opener}']`)?.focus();
   };
 
+  const closeEditor = () => {
+    setLimitsOpen(false);
+    setTeamOpen(false);
+    menuRef.current?.querySelector<HTMLElement>(".mission-control-button")?.focus();
+  };
+
+  const panelKeys = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    if (event.key === "Tab") return cyclePanelTab(event);
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.currentTarget.getAttribute("role") === "dialog") closeEditor();
+    else dismissConfirm(confirm === "archive" ? "mission-archive" : confirm === "delete-draft" ? "mission-draft-delete" : "mission-control");
+  };
+
+  // 메뉴 항목을 교체할 때 한 번만 진입한다. 수정 중 다시 그려져도 초점을 유지한다.
+  const enterLimits = useCallback((panel: HTMLDivElement | null) => {
+    if (panel) (modalControls(panel)[0] ?? panel).focus();
+  }, []);
+
   const retryLast = () => {
     const action = lastAction.current;
     if (action === null) return;
@@ -793,6 +815,7 @@ function MissionHeader(props: {
                 role="menuitem"
                 onClick={() => {
                   setMenuOpen(false);
+                  setTeamOpen(false);
                   setLimitsOpen(true);
                 }}
                 data-testid="mission-limits"
@@ -806,6 +829,7 @@ function MissionHeader(props: {
                 role="menuitem"
                 onClick={() => {
                   setMenuOpen(false);
+                  setLimitsOpen(false);
                   setTeamOpen(true);
                 }}
                 data-testid="mission-team"
@@ -817,9 +841,10 @@ function MissionHeader(props: {
         ) : null}
         {confirm === "cancel" ? (
           // 보관·초안 삭제 확인창처럼 제목을 이름으로 — 없으면 낭독기가 이름 없는 "경고 대화상자"만 읽었다.
-          <div className="mission-inline-confirm" role="alertdialog" aria-labelledby={`cancel-title-${mission.id}`} data-testid="mission-cancel-confirm">
+          <div className="mission-inline-confirm" role="alertdialog" aria-labelledby={`cancel-title-${mission.id}`}
+            aria-describedby={`cancel-body-${mission.id}`} onKeyDown={panelKeys} data-testid="mission-cancel-confirm">
             <h4 id={`cancel-title-${mission.id}`}>{t("missions.control.cancelTitle")}</h4>
-            <p>{t("missions.control.cancelBody", { runs: liveRuns })}</p>
+            <p id={`cancel-body-${mission.id}`}>{t("missions.control.cancelBody", { runs: liveRuns })}</p>
             <button type="button" className="danger" disabled={blocked} onClick={() => void control("cancel")} data-testid="mission-cancel-ok">
               {t("missions.common.ok")}
             </button>
@@ -830,9 +855,10 @@ function MissionHeader(props: {
           </div>
         ) : null}
         {confirm === "archive" ? (
-          <div className="mission-inline-confirm" role="alertdialog" aria-labelledby={`archive-title-${mission.id}`} data-testid="mission-archive-confirm">
+          <div className="mission-inline-confirm" role="alertdialog" aria-labelledby={`archive-title-${mission.id}`}
+            aria-describedby={`archive-body-${mission.id}`} onKeyDown={panelKeys} data-testid="mission-archive-confirm">
             <h4 id={`archive-title-${mission.id}`}>{t("missions.control.archiveTitle")}</h4>
-            <p>{t("missions.control.archiveBody")}</p>
+            <p id={`archive-body-${mission.id}`}>{t("missions.control.archiveBody")}</p>
             <button type="button" className="primary" disabled={blocked} onClick={() => void control("archive")} data-testid="mission-archive-ok">
               {t("missions.control.archive")}
             </button>
@@ -847,11 +873,10 @@ function MissionHeader(props: {
             role="dialog"
             aria-label={t("missions.control.limitsTitle")}
             data-testid="mission-limits-editor"
-            onKeyDown={(event) => {
-              if (event.key === "Escape") setLimitsOpen(false);
-            }}
+            ref={enterLimits} tabIndex={-1}
+            onKeyDown={panelKeys}
           >
-            <PolicyLimitsEditor mission={mission} onClose={() => setLimitsOpen(false)} />
+            <PolicyLimitsEditor mission={mission} onClose={closeEditor} />
           </div>
         ) : null}
         {teamOpen ? (
@@ -860,11 +885,9 @@ function MissionHeader(props: {
             role="dialog"
             aria-label={t("missions.team.title")}
             data-testid="mission-team-popover"
-            onKeyDown={(event) => {
-              if (event.key === "Escape") setTeamOpen(false);
-            }}
+            onKeyDown={panelKeys}
           >
-            <MissionTeamEditor mission={mission} onClose={() => setTeamOpen(false)} />
+            <MissionTeamEditor mission={mission} onClose={closeEditor} />
           </div>
         ) : null}
         {draft ? (
@@ -892,9 +915,10 @@ function MissionHeader(props: {
           </>
         ) : null}
         {confirm === "delete-draft" ? (
-          <div className="mission-inline-confirm" role="alertdialog" aria-labelledby={`draft-delete-title-${mission.id}`} data-testid="mission-draft-delete-confirm">
+          <div className="mission-inline-confirm" role="alertdialog" aria-labelledby={`draft-delete-title-${mission.id}`}
+            aria-describedby={`draft-delete-body-${mission.id}`} onKeyDown={panelKeys} data-testid="mission-draft-delete-confirm">
             <h4 id={`draft-delete-title-${mission.id}`}>{t("missions.draft.deleteTitle")}</h4>
-            <p>{t("missions.draft.deleteBody")}</p>
+            <p id={`draft-delete-body-${mission.id}`}>{t("missions.draft.deleteBody")}</p>
             <button type="button" className="danger" disabled={blocked} onClick={() => void deleteDraft()} data-testid="mission-draft-delete-ok">
               {t("missions.draft.delete")}
             </button>

@@ -100,7 +100,7 @@ it("조작하지 않은 토스트는 8초 뒤 닫히고 되돌리기 실패 안�
 it("되돌리기가 실패하면 되돌리기 단추로 초점을 돌려준다 — 되돌리는 동안 비활성이 되며 브라우저가 초점을 빼, Enter로 다시 할 수 없었다", async () => {
   const client = installMockClient();
   seedStore({ missions: [fakeMission({ id: "archived", state: "cancelled" })] });
-  let fail = (_: Error) => {};
+  let fail!: (value: Error) => void;
   vi.spyOn(client, "missionControl").mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
   try {
     const { toast, undo } = showToast();

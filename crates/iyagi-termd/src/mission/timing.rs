@@ -363,9 +363,11 @@ impl MissionService {
                         next_clock.runs.remove(&run.id);
                     }
                     let new_start = run_active(run)
-                        && old_runs
-                            .get(&run.id)
-                            .is_none_or(|old| old.started_at.is_none());
+                        && old_runs.get(&run.id).is_none_or(|old| {
+                            old.started_at.is_none()
+                                || (old.state == RunState::AwaitingInput
+                                    && old.fencing_token == run.fencing_token)
+                        });
                     if new_start {
                         next_clock.runs.entry(run.id.clone()).or_insert_with(|| {
                             (

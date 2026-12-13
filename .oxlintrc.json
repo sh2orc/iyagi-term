@@ -1,0 +1,3 @@
+{
+  "ignorePatterns": ["src/vendor/xterm-addon-webgl/addon-webgl.js"]
+}

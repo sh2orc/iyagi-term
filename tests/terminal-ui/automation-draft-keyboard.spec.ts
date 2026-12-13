@@ -112,6 +112,16 @@ test("초점이 있는 적용 버튼이 비활성화되면 편집 내용과 키�
   await expect(dialog.getByRole("button", { name: "초안 버리기" })).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(editor).toBeFocused();
+  await editor.fill("first\nsecond");
+  await expect(editor).toHaveAccessibleDescription(/바뀌어 적용할 수 없습니다.*한 줄/);
+  await editor.fill("token=hidden-example");
+  await expect(editor).toHaveValue("");
+  await expect(editor).toHaveAccessibleDescription(/바뀌어 적용할 수 없습니다.*민감한 값/);
+  await expect(dialog).not.toContainText("hidden-example");
+  await editor.fill("fixed");
+  await expect(editor).not.toHaveAttribute("aria-errormessage");
+  await expect(editor).toHaveAccessibleDescription(/바뀌어 적용할 수 없습니다/);
+  await expect(apply).toBeDisabled();
   await page.keyboard.press("Escape");
   await expect(review).toBeFocused();
   expect(await probe.evaluate(p => p.calls)).toEqual([]);

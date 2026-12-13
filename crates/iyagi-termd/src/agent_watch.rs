@@ -1,11 +1,11 @@
 //! AI 코딩 에이전트 감시(자동 감지 베이스): 셸 세션의 PTY 루트(셸)에서
-//! 프로세스 트리를 주기적으로 관찰해 claude/codex/opencode/kimi 실행을 알아낸다.
+//! 프로세스 트리를 주기적으로 관찰해 claude/codex/opencode/kimi/mcode 실행을 알아낸다.
 //!
 //! 감지는 출력 스캐닝이 아니라 프로세스 관찰로 한다 — 테마·버전·언어와
 //! 무관하게 동작한다. 결과는 `WorkloadSummary.agent`에 실려 기존
 //! `workload.changed` 이벤트 흐름을 그대로 탄다(별도 이벤트·RPC 없음).
-//! 관리(managed) 실행은 트리 감시가 필요 없다 — 런치 시점에 명령 서명만
-//! 매칭해 찍는다([`stamp_command_agent`]).
+//! 관리 실행은 런치 시점에 명령 서명을 찍는다([`stamp_command_agent`]).
+//! Kimi와 mcode의 빠른 시작은 이후 해당 프로세스에서 대화 ID도 확인한다.
 //!
 //! 감지된 프로세스마다 에이전트 **자체 세션 id**도 알아내
 //! ([`crate::agent_session`]) `AgentStatus.session_*`에 싣고
@@ -32,10 +32,8 @@ use crate::state::DaemonState;
 /// 비용도 무시할 만하다.
 const TICK: Duration = Duration::from_secs(1);
 
-/// Codex 세션 재확인 간격(틱). Claude는 600바이트 레지스트리 한 번 읽기라
-/// 매 틱 다시 읽어 이름·상태를 살아 있게 유지하지만, Codex는 fd 테이블
-/// 열거라 값이 비싸고 한 번 잡으면 잘 바뀌지 않는다.
-const CODEX_RERESOLVE_EVERY: u32 = 3;
+/// fd·잠금 디렉터리를 매 틱 다시 훑지 않도록 세션을 확인한 뒤에는 간격을 둔다.
+const RERESOLVE_EVERY: u32 = 3;
 
 /// 세션을 연속으로 이만큼 다시 알아내지 못하면 알던 값을 버린다. 레지스트리
 /// 파일이 지워졌는데도(대화 종료) 예전 id를 계속 싣고 저장하면 목록에 유령
@@ -77,6 +75,14 @@ const SIGNATURES: &[AgentSignature] = &[
         binaries: &["kimi", "kimi-code"],
         path_markers: &["@moonshot-ai/kimi-code", "/kimi-cli/"],
     },
+    // MiniMax Code. 실행되면 프로세스 제목을 "minimax-code"로 바꿔 argv[0]만 남긴다
+    // (exe는 node). 제목을 바꾸기 전과 npm 전역 설치본은 cli.js 경로로 잡는다. 같은
+    // 패키지의 mcode-tools는 AI CLI가 아니므로 잡지 않는다.
+    AgentSignature {
+        id: "mcode",
+        binaries: &["mcode", "minimax-code"],
+        path_markers: &["@minimax-ai/code/cli.js"],
+    },
 ];
 
 /// 경로의 마지막 요소. `/`와 `\` 둘 다 구분자로 본다(Windows 경로가 그대로
@@ -107,15 +113,19 @@ pub(crate) fn names_binary(path: &str, binary: &str) -> bool {
     name == binary || (exe && name.eq_ignore_ascii_case(binary))
 }
 
+pub(crate) fn binary_agent(path: &str) -> Option<&'static str> {
+    SIGNATURES
+        .iter()
+        .find(|sig| sig.binaries.iter().any(|b| names_binary(path, b)))
+        .map(|sig| sig.id)
+}
+
 /// Prefer the executable, then its package entry point. A handoff prompt
 /// can quote paths belonging to any of the other agents.
 fn process_agent(process: &ProcessBrief) -> Option<&'static str> {
     for path in process.exe.as_ref().into_iter().chain(process.cmd.first()) {
-        if let Some(sig) = SIGNATURES
-            .iter()
-            .find(|sig| sig.binaries.iter().any(|b| names_binary(path, b)))
-        {
-            return Some(sig.id);
+        if let Some(agent) = binary_agent(path) {
+            return Some(agent);
         }
     }
     for arg in process
@@ -157,7 +167,7 @@ pub fn detect_agent_in_command(program: &str, argv: &[String]) -> Option<&'stati
 }
 
 /// 실행 인수에 **선지정된** 에이전트 세션 id(`claude --resume <id>`,
-/// `claude --session-id <id>`, `codex resume <id>`, `opencode --session <id>`). 판정은 계약의
+/// `claude --session-id <id>`, `codex resume <id>`, OpenCode·Kimi·mcode의 `--session <id>`). 판정은 계약의
 /// [`valid_session_id`] 하나만 쓴다 — 그 규칙이 첫 글자를 영숫자로 못 박고
 /// 있으므로 값이 아니라 다음 플래그인 경우(예: `codex resume --last`)도
 /// 여기서 함께 걸린다.
@@ -174,10 +184,10 @@ pub fn session_id_from_argv(agent: &str, argv: &[String]) -> Option<String> {
     let takes_value = |flag: &str| -> bool {
         match flag {
             "--session-id" => agent == "claude" || agent == "codex",
-            "--session" => matches!(agent, "opencode" | "kimi"),
+            "--session" => matches!(agent, "opencode" | "kimi" | "mcode"),
             "-s" => agent == "opencode",
             "-S" => agent == "kimi",
-            "--resume" | "-r" => agent == "claude",
+            "--resume" | "-r" => matches!(agent, "claude" | "kimi"),
             "resume" => agent == "codex",
             _ => false,
         }
@@ -259,7 +269,8 @@ pub fn stamp_command_agent(
                 agent_session_id: session_id,
                 cwd,
                 title: None,
-                program: Some(program.to_string()),
+                // node/python 단독 실행은 CLI를 열지 못한다. 재개 시 설치 경로를 다시 찾는다.
+                program: (binary_agent(program) == Some(agent)).then(|| program.to_string()),
                 source: AgentSessionSource::Launch,
             },
         );
@@ -310,6 +321,38 @@ struct Watched {
     model: crate::model_watch::ModelWatch,
 }
 
+impl Watched {
+    fn update_session(&mut self, resolved: Option<Resolved>, brief: &ProcessBrief) {
+        if let Some(resolved) = resolved {
+            self.resolved = Some(resolved);
+            self.resolve_failures = 0;
+            self.live_status = None;
+        } else {
+            if note_resolve_failure(&mut self.resolve_failures) {
+                self.resolved = None;
+            }
+            // 저장된 대화가 없어도 Claude는 현재 상태를 알린다.
+            self.live_status = agent_session::live_status(&self.agent, self.pid, brief);
+        }
+    }
+
+    /// 잠금에는 Kimi hook의 작업 상태가 없다. 다른 ID의 잠금을 이번에
+    /// 직접 확인한 경우에만 기존 hook 정보를 대체한다.
+    fn session_for_badge(&self, previous: Option<&AgentStatus>, due: bool) -> Option<&Resolved> {
+        let resolved = self.resolved.as_ref()?;
+        let Some(hook) = previous.filter(|p| {
+            self.agent == "kimi"
+                && p.agent == self.agent
+                && p.pid == self.pid
+                && p.session_source == Some(AgentSessionSource::Hook)
+        }) else {
+            return Some(resolved);
+        };
+        let changed = hook.session_id.as_ref() != Some(&resolved.session_id);
+        (changed && due && self.resolve_failures == 0).then_some(resolved)
+    }
+}
+
 /// 출처가 **프로세스 관찰**인가(registry/lock_file). 관찰 값은 재확인이
 /// 연속 실패하면 버려야 하고, hook/launch 값은 관찰이 비어 있어도 유지해야
 /// 한다 — 관찰은 hook이 본 세션을 볼 수 없다.
@@ -341,7 +384,7 @@ fn should_reresolve(agent: &str, resolved: bool, ticks: u32) -> bool {
     match agent {
         // 레지스트리 한 번 읽기 — 이름·상태를 살아 있게 유지한다.
         "claude" => true,
-        _ => ticks.is_multiple_of(CODEX_RERESOLVE_EVERY),
+        _ => ticks.is_multiple_of(RERESOLVE_EVERY),
     }
 }
 
@@ -379,23 +422,41 @@ fn tick(
     watched: &mut HashMap<WorkloadId, Watched>,
     heavy: &mut HashMap<WorkloadId, crate::heavy_task::HeavyWatch>,
 ) {
-    // 감시 대상: RUNNING 셸 워크로드 + PTY 루트(셸) pid.
-    let watchers: Vec<(WorkloadId, u32)> = {
+    let mut shells = Vec::new();
+    let mut managed = Vec::new();
+    {
         let registry = state.workloads.lock().unwrap_or_else(|p| p.into_inner());
-        registry
-            .values()
-            .filter_map(|entry| {
-                let guard = entry.lock().unwrap_or_else(|p| p.into_inner());
-                if guard.mode == LaunchMode::Shell && guard.state == WorkloadState::Running {
-                    Some((guard.workload_id.clone(), guard.shell_pid?))
-                } else {
-                    None
+        for entry in registry.values() {
+            let guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.state != WorkloadState::Running {
+                continue;
+            }
+            if guard.mode == LaunchMode::Shell {
+                if let Some(pid) = guard.shell_pid {
+                    shells.push((guard.workload_id.clone(), pid));
                 }
-            })
-            .collect()
-    };
-    // 감시 집합에서 빠진 워크로드(종료·셸 아님)는 세션을 한 번 닫고 잊는다.
-    let live: HashSet<&WorkloadId> = watchers.iter().map(|(id, _)| id).collect();
+            } else if let Some(agent) = &guard.agent {
+                // 관리 실행은 명령 서명과 실제 목표 pid가 이미 확정된 경우만.
+                // 하위 도구가 띄운 다른 CLI에 세션을 귀속하지 않는다.
+                if !guard.root_exited
+                    && agent.pid != 0
+                    && matches!(agent.agent.as_str(), "kimi" | "mcode")
+                {
+                    managed.push((
+                        guard.workload_id.clone(),
+                        agent.pid,
+                        Some(agent.agent.clone()),
+                    ));
+                }
+            }
+        }
+    }
+    // 감시 집합에서 빠진 워크로드는 세션을 한 번 닫고 잊는다.
+    let live: HashSet<&WorkloadId> = shells
+        .iter()
+        .map(|(id, _)| id)
+        .chain(managed.iter().map(|(id, _, _)| id))
+        .collect();
     let gone: Vec<WorkloadId> = watched
         .keys()
         .filter(|id| !live.contains(id))
@@ -408,13 +469,17 @@ fn tick(
             end_workload_sessions(state, &workload_id);
         }
     }
-    if watchers.is_empty() {
+    if shells.is_empty() && managed.is_empty() {
         return;
     }
 
-    let roots: Vec<u32> = watchers.iter().map(|(_, pid)| *pid).collect();
+    let roots: Vec<u32> = shells
+        .iter()
+        .map(|(_, pid)| *pid)
+        .chain(managed.iter().map(|(_, pid, _)| *pid))
+        .collect();
     let trees: HashMap<u32, Vec<ProcessBrief>> = scan_process_trees(&roots);
-    crate::heavy_task::observe(state, &watchers, &trees, heavy);
+    crate::heavy_task::observe(state, &shells, &trees, heavy);
     let now = state.now_ms();
 
     // Codex `/model`은 세션 기록보다 먼저 전역 config.toml에 저장된다 — 바뀌었으면
@@ -433,11 +498,16 @@ fn tick(
         }
     }
 
-    for (workload_id, root) in watchers {
+    let watchers = shells
+        .into_iter()
+        .map(|(id, root)| (id, root, None))
+        .chain(managed);
+    for (workload_id, root, known_agent) in watchers {
         let tree = trees.get(&root);
-        let detected = tree
-            .and_then(|tree| detect_agent_in_tree(tree))
-            .map(|(agent, pid): (&str, u32)| (agent.to_string(), pid));
+        let detected = known_agent.map(|agent| (agent, root)).or_else(|| {
+            tree.and_then(|tree| detect_agent_in_tree(tree))
+                .map(|(agent, pid)| (agent.to_string(), pid))
+        });
 
         let Some((agent, pid)) = detected else {
             // 에이전트가 사라졌다: 배지를 내리고 세션을 닫는다.
@@ -480,36 +550,29 @@ fn tick(
             continue;
         };
 
-        let brief = tree.and_then(|tree| tree.iter().find(|p| p.pid == pid));
-        if let Some(brief) = brief {
-            if should_reresolve(&agent, watch.resolved.is_some(), watch.ticks) {
-                match agent_session::resolve(&agent, pid, brief) {
-                    Some(resolved) => {
-                        watch.resolved = Some(resolved);
-                        watch.resolve_failures = 0;
-                        watch.live_status = None;
-                    }
-                    // 연속 실패가 쌓이면 알던 세션을 버린다 — 대화가 끝났는데도
-                    // (레지스트리 파일이 사라졌는데도) 예전 id를 계속 브로드캐스트
-                    // ·저장하면 목록에 유령 대화가 `active`로 남는다. 상태는 따로
-                    // 읽는다: 저장된 대화가 아직 없어도 에이전트는 지금 상태를 알린다.
-                    None => {
-                        if note_resolve_failure(&mut watch.resolve_failures) {
-                            watch.resolved = None;
-                        }
-                        watch.live_status = agent_session::live_status(&agent, pid, brief);
-                    }
-                }
-            }
+        let Some(brief) = tree.and_then(|tree| tree.iter().find(|p| p.pid == pid)) else {
+            continue;
+        };
+        let due = should_reresolve(&agent, watch.resolved.is_some(), watch.ticks);
+        if agent != "mcode" && due {
+            watch.update_session(agent_session::resolve(&agent, pid, brief), brief);
         }
         watch.ticks = watch.ticks.wrapping_add(1);
         crate::model_watch::refresh(
             &model_context,
             &agent,
-            brief,
+            Some(brief),
             watch.resolved.as_ref(),
             &mut watch.model,
         );
+        if agent == "mcode" {
+            let session = watch.model.mcode_session();
+            let prior = watch.resolved.as_ref().map(|r| &r.session_id);
+            if due || session.map(|s| &s.session_id) != prior {
+                let resolved = session.and_then(|s| agent_session::resolve_mcode(s, pid));
+                watch.update_session(resolved, brief);
+            }
+        }
 
         let Some(entry) = state.workload_entry(&workload_id) else {
             continue;
@@ -531,7 +594,7 @@ fn tick(
                 model_source: None,
                 usage_limits: None,
             };
-            match &watch.resolved {
+            match watch.session_for_badge(previous, due) {
                 Some(resolved) => {
                     status.session_id = Some(resolved.session_id.clone());
                     status.session_name = resolved.name.clone();
@@ -631,32 +694,28 @@ fn tick(
             continue;
         };
         let key = (agent.clone(), session_id.clone());
-        let resolved = watched.get(&workload_id).and_then(|w| w.resolved.clone());
-        let title = resolved.as_ref().and_then(|r| r.title.clone());
-        let (persisted, persisted_title) = watched
-            .get(&workload_id)
-            .map(|w| (w.persisted.clone(), w.persisted_title.clone()))
-            .unwrap_or_default();
+        let resolved = watch.resolved.as_ref().filter(|r| r.session_id == session_id);
+        let title = resolved.and_then(|r| r.title.as_deref());
         if !needs_persist(
-            persisted.as_ref(),
-            persisted_title.as_deref(),
+            watch.persisted.as_ref(),
+            watch.persisted_title.as_deref(),
             &key,
-            title.as_deref(),
+            title,
         ) {
             continue;
         }
         // 다른 세션으로 바뀐 경우만 이전 기록을 닫는다(제목 갱신은 같은 기록이다).
-        if let Some((prev_agent, prev_session)) = persisted.filter(|p| *p != key) {
+        if let Some((prev_agent, prev_session)) = watch.persisted.as_ref().filter(|p| **p != key) {
             if let Err(error) = state.storage.end_agent_session(
                 &workload_id,
-                &prev_agent,
-                &prev_session,
+                prev_agent,
+                prev_session,
                 END_REPLACED,
             ) {
                 tracing::warn!(workload = %workload_id, %error, "agent session end failed");
             }
         }
-        let program = brief.and_then(|brief| agent_session::observed_program(brief, &agent));
+        let program = agent_session::observed_program(brief, &agent);
         let ok = persist_upsert(
             state,
             AgentSessionUpsert {
@@ -664,17 +723,15 @@ fn tick(
                 pty_session_id: Some(pty_session_id),
                 agent: agent.clone(),
                 agent_session_id: session_id.clone(),
-                cwd: resolved.as_ref().and_then(|r| r.cwd.clone()).unwrap_or(cwd),
-                title: title.clone(),
+                cwd: resolved.and_then(|r| r.cwd.clone()).unwrap_or(cwd),
+                title: title.map(str::to_string),
                 program,
                 source: source.unwrap_or(AgentSessionSource::Registry),
             },
         );
         if ok {
-            if let Some(watch) = watched.get_mut(&workload_id) {
-                watch.persisted = Some(key);
-                watch.persisted_title = title;
-            }
+            watch.persisted = Some(key);
+            watch.persisted_title = title.map(str::to_string);
         }
     }
 }
@@ -734,6 +791,29 @@ mod tests {
         // 다른 세션이면 제목과 상관없이 저장한다.
         let other = ("codex".to_string(), "thread-2".to_string());
         assert!(needs_persist(Some(&key), Some("t"), &other, Some("t")));
+    }
+
+    #[test]
+    fn kimi_and_mcode_identify_explicit_resume_arguments_only() {
+        for (agent, id) in [("kimi", "session_first"), ("mcode", "mvs_first")] {
+            assert_eq!(
+                session_id_from_argv(agent, &argv(&["--session", id])).as_deref(),
+                Some(id)
+            );
+            assert_eq!(
+                session_id_from_argv(agent, &argv(&[&format!("--session={id}")])).as_deref(),
+                Some(id)
+            );
+            assert_eq!(session_id_from_argv(agent, &argv(&["--continue"])), None);
+            assert_eq!(session_id_from_argv(agent, &argv(&["--session"])), None);
+            assert_eq!(session_id_from_argv(agent, &argv(&["--session", "-x"])), None);
+            assert_eq!(session_id_from_argv(agent, &argv(&["--", "--session", id])), None);
+        }
+        for flag in ["-S", "--resume", "-r"] {
+            let args = argv(&[flag, "session_kimi"]);
+            assert_eq!(session_id_from_argv("kimi", &args).as_deref(), Some("session_kimi"));
+            assert_eq!(session_id_from_argv("mcode", &args), None);
+        }
     }
 
     #[test]
@@ -831,6 +911,46 @@ mod tests {
             ],
         );
         assert_eq!(detect_agent_in_tree(&[windows_style]), Some(("codex", 2)));
+    }
+
+    #[test]
+    fn mcode_is_detected_by_process_title_and_entry_point() {
+        // 실행된 mcode는 프로세스 제목을 "minimax-code"로 바꿔 argv[0]만 남긴다(exe는 node).
+        let tree = vec![
+            brief(1, 0, Some("/bin/zsh"), &["-zsh"]),
+            brief(2, 1, Some("/Users/x/.nvm/bin/node"), &["minimax-code", ""]),
+        ];
+        assert_eq!(detect_agent_in_tree(&tree), Some(("mcode", 2)));
+
+        // 제목을 바꾸기 전(시작 직후)에는 cli.js 경로로 잡는다.
+        let tree = vec![brief(
+            2,
+            1,
+            Some("/usr/local/bin/node"),
+            &[
+                "node",
+                "/Users/x/.minimax-code/releases/0.8.8/lib/node_modules/@minimax-ai/code/cli.js",
+            ],
+        )];
+        assert_eq!(detect_agent_in_tree(&tree), Some(("mcode", 2)));
+
+        // 관리 실행은 실행 파일 이름으로.
+        assert_eq!(
+            detect_agent_in_command("/Users/x/.minimax-code/bin/mcode", &[]),
+            Some("mcode")
+        );
+
+        // 같은 패키지의 mcode-tools는 AI CLI가 아니다.
+        let tools = brief(
+            3,
+            1,
+            Some("/usr/local/bin/node"),
+            &[
+                "node",
+                "/usr/local/lib/node_modules/@minimax-ai/code/mcode-tools.js",
+            ],
+        );
+        assert_eq!(detect_agent_in_tree(&[tools]), None);
     }
 
     #[test]

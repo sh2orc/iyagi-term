@@ -105,6 +105,8 @@ const SNAPSHOT_MAX_ATTEMPTS = 3;
 let syncClient: MissionSyncClient | null = null;
 /** 연결마다 세대가 다르다 — 같은 client로 다시 연결해도 이전 응답은 적용하지 않는다. */
 let syncGeneration = 0;
+/** 개발 화면에서 데이터를 초기화해도 현재 연결의 변경 알림은 계속 받는다. */
+let snapshotReset = 0;
 /** mission별 진행 중 sync — 중복 호출은 같은 약속으로 합친다. */
 const inFlight = new Map<string, { generation: number; task: Promise<void> }>();
 /** 연결 해제로 중단된 조회는 다음 연결에서 다시 읽는다. */
@@ -161,7 +163,8 @@ export const useMissionStore = create<MissionStoreState>((set, get) => ({
     const running = inFlight.get(missionId);
     if (running?.generation === generation) return running.task;
     const client = syncClient;
-    const current = () => syncGeneration === generation && syncClient === client;
+    const resetAtStart = snapshotReset;
+    const current = () => syncGeneration === generation && syncClient === client && snapshotReset === resetAtStart;
     const hintAtStart = get().sync[missionId]?.hintSeq ?? null;
     const task = (async (): Promise<void> => {
       if (!client) {
@@ -596,7 +599,7 @@ export async function openFirstMissionTab(): Promise<void> {
 
 /** 시험 전용: 상태와 진행 중 sync를 초기 상태로 되돌린다. */
 export function resetMissionStoreForTests(): void {
-  syncGeneration += 1;
+  snapshotReset += 1;
   inFlight.clear();
   retryOnConnect.clear();
   summaryInFlight = null;

@@ -87,7 +87,20 @@ it("키보드로 열면 단추에 초점이 머물고, 안의 단추를 두고 E
   act(() => button().focus());
   act(() => button().click());
   expect(document.activeElement).toBe(button());
-  act(() => refreshButton()!.focus());
+  const panel = host!.querySelector(".subscription-popover")!;
+  expect(button().getAttribute("aria-controls")).toBe(panel.id);
+  expect(document.getElementById(panel.getAttribute("aria-labelledby")!)?.textContent).toBeTruthy();
+  const tab = (shiftKey: boolean) => act(() => {
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true, cancelable: true }));
+  });
+  tab(false);
+  expect(document.activeElement).toBe(refreshButton());
+  tab(false);
+  expect(document.activeElement).toBe(button());
+  tab(true);
+  expect(document.activeElement).toBe(refreshButton());
+  act(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true })); });
+  expect(popoverOpen()).toBe(true);
   escape();
   expect(popoverOpen()).toBe(false);
   expect(document.activeElement).toBe(button());

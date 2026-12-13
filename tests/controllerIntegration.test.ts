@@ -11,6 +11,7 @@ import { MockDaemonClient } from "../src/features/daemon/mockClient";
 import { TerminalRegistry, type FitAddonLike, type RegistryDom, type TerminalLike } from "../src/features/terminal/registry";
 import { encodeWorkspace, decodeWorkspace } from "../src/store/workspaceStorage";
 import { SessionController, groupOrphansByCwd } from "../src/features/terminal/sessionController";
+import { inputIssueOf, setInputIssue } from "../src/features/terminal/inputHealth";
 import { leafCount } from "../src/features/terminal/splitTree";
 import { useWorkbenchStore, type WorkbenchState } from "../src/store/workbenchStore";
 import { usePreferences } from "../src/store/preferences";
@@ -1020,6 +1021,39 @@ describe("broadcast input (동기 입력)", () => {
     expect(useWorkbenchStore.getState().broadcastInput).toBe(false);
     controller.stop();
     mock.dispose();
+  });
+
+  it("drops the pending Enter after an uncertain write and clears the warning only on delivery to that pane", async () => {
+    const { mock, controller, origin, sibling, terminalOf } = await twoLivePanes();
+    const session = origin.sessionId!;
+    const input = vi.spyOn(mock, "sessionInput").mockRejectedValueOnce({
+      code: "INPUT_OUTCOME_UNKNOWN", message: "write outcome unknown",
+    });
+    const type = (text: string) => terminalOf(origin.viewId).dataCb?.(text);
+    try {
+      type("first");
+      type("\r");
+      await vi.advanceTimersByTimeAsync(20);
+      expect(inputsFor(input, session)).toEqual(["first"]);
+      expect(inputIssueOf(session)).toBe("unknown");
+      expect(useWorkbenchStore.getState().toast).toBe(t("terminal.input.unknown", { title: origin.title }));
+
+      terminalOf(sibling.viewId).dataCb?.("other");
+      await vi.advanceTimersByTimeAsync(20);
+      expect(inputIssueOf(session)).toBe("unknown");
+      input.mockResolvedValueOnce({ input_id: "queued", queued: true, accepted_bytes: 1 });
+      type("q");
+      await vi.advanceTimersByTimeAsync(20);
+      expect(inputIssueOf(session)).toBe("unknown");
+      type("next");
+      await vi.advanceTimersByTimeAsync(20);
+      expect(inputsFor(input, session)).toEqual(["first", "q", "next"]);
+      expect(inputIssueOf(session)).toBeNull();
+    } finally {
+      setInputIssue(session, null);
+      controller.stop();
+      mock.dispose();
+    }
   });
 
   it("keeps input in the origin pane while broadcast is off", async () => {

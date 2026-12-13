@@ -15,6 +15,7 @@ fn rule(created_at_ms: u64, status: AutomationStatus) -> AutomationRule {
         rule_id: AutomationId::generate(),
         spec: AutomationSpec {
             name: "keep going".into(),
+            priority: None,
             target: AutomationTarget::Sessions {
                 session_ids: vec![SessionId::generate()],
             },
@@ -28,6 +29,7 @@ fn rule(created_at_ms: u64, status: AutomationStatus) -> AutomationRule {
             max_fires: Some(20),
             stall_limit: Some(3),
             end_at_ms: Some(1_900_000_000_000),
+            protected: Some(true),
             pause_on_user_input: true,
             resume_after_input_ms: None,
         },
@@ -37,6 +39,90 @@ fn rule(created_at_ms: u64, status: AutomationStatus) -> AutomationRule {
         ended_reason: None,
         targets: Vec::new(),
     }
+}
+
+#[test]
+fn recovery_commits_with_audit_and_never_reopens_a_claimed_delivery() {
+    use term_contracts::automation::{AutomationChangedPayload, AutomationRecovery};
+    use term_contracts::ids::RequestId;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("automation.db3");
+    let storage = open(&path).unwrap();
+    let epoch = storage.begin_automation_epoch().unwrap();
+    let rule = rule(10, AutomationStatus::Active);
+    let id = rule.rule_id.clone();
+    storage.insert_automation_rule(rule).unwrap();
+    let key = RequestId::generate();
+    let event =
+        |proposal: &RequestId, change: &str, reason: Option<&str>| -> AutomationChangedPayload {
+            serde_json::from_value(serde_json::json!({
+                "rule_id": id, "change": change, "reason_code": reason, "at_ms": 1,
+                "text": "never copy this body", "audit": {
+                    "proposal_id": proposal, "submit": true, "trigger": "manual"
+                }
+            }))
+            .unwrap()
+        };
+    let approval = event(&key, "updated", Some("approved"));
+    storage
+        .append_automation_history(vec![event(&key, "paused", Some("ai-approval"))], 1)
+        .unwrap();
+    assert_eq!(
+        storage.recovered_approvals().unwrap()[&id],
+        AutomationRecovery::Expired
+    );
+    let db = common::raw_conn(&path);
+    db.execute_batch(
+        "CREATE TRIGGER abort_approval BEFORE INSERT ON automation_history
+        BEGIN SELECT RAISE(ABORT, 'audit offline'); END;",
+    )
+    .unwrap();
+    assert!(storage
+        .append_automation_history(vec![approval.clone()], 1)
+        .is_err());
+    assert_eq!(
+        storage.recovered_approvals().unwrap()[&id],
+        AutomationRecovery::Expired
+    );
+    db.execute_batch("DROP TRIGGER abort_approval").unwrap();
+    storage
+        .append_automation_history(vec![approval.clone()], 1)
+        .unwrap();
+    assert!(storage.claim_automation_fire(&key, &id).unwrap());
+    assert!(storage.claim_automation_delivery(&key, &id).unwrap());
+    drop(storage);
+    let restored = open(&path).unwrap();
+    assert!(restored.begin_automation_epoch().unwrap() > epoch);
+    assert!(!restored.claim_automation_delivery(&key, &id).unwrap());
+    assert_eq!(
+        restored.recovered_approvals().unwrap()[&id],
+        AutomationRecovery::Unconfirmed
+    );
+    restored
+        .append_automation_history(vec![event(&key, "fired", None), approval], 1)
+        .unwrap();
+    restored.manage_automation_history(None, 0, true).unwrap();
+    assert_eq!(
+        restored.recovered_approvals().unwrap()[&id],
+        AutomationRecovery::Submitted
+    );
+    let next = RequestId::generate();
+    restored
+        .append_automation_history(
+            vec![
+                event(&next, "updated", Some("rejected")),
+                event(&key, "fired", None),
+            ],
+            1,
+        )
+        .unwrap();
+    assert_eq!(
+        restored.recovered_approvals().unwrap()[&id],
+        AutomationRecovery::Rejected
+    );
+    restored.delete_automation_rule(&id).unwrap();
+    assert!(restored.recovered_approvals().unwrap().is_empty());
 }
 
 #[test]
@@ -115,6 +201,7 @@ fn update_overwrites_and_delete_reports_presence() {
     // AI가 쓰는 규칙도 그 목표째 돌아온다.
     r.spec.text = String::new();
     r.spec.writer = Some(AutomationWriter {
+        policy: None,
         goal: "CSV 가져오기를 끝까지 만든다".into(),
         continuous: Some(true),
     });

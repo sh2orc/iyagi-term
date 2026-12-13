@@ -46,6 +46,19 @@ test("phone: an open terminal rejoins its host by itself and accepts input again
   await expect.poll(() => page.evaluate(() => window.__mockHosts!.input("host-a"))).toBe("echo back\r");
 });
 
+test("phone: terminal controls expose at least 44px touch targets", async ({ page }) => {
+  await openPhoneTerminal(page);
+  const controls = page.locator(".mobile-terminal-header button, .mobile-aux button, .mobile-input button");
+  const count = await controls.count();
+  expect(count).toBeGreaterThan(10);
+  for (let index = 0; index < count; index++) {
+    const control = controls.nth(index);
+    const bounds = await control.boundingBox();
+    expect(bounds?.width, await control.textContent()).toBeGreaterThanOrEqual(44);
+    expect(bounds?.height, await control.textContent()).toBeGreaterThanOrEqual(44);
+  }
+});
+
 test("phone: the terminal fits the screen after a rotation", async ({ page }) => {
   await openPhoneTerminal(page);
   await expectTerminalFits(page);

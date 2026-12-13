@@ -5,10 +5,6 @@
 
 import { expect, test } from "@playwright/test";
 import { prepare, seedAndOpen } from "./helpers";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
-const SHOT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "__screenshots__");
 
 async function assertNoHorizontalOverflow(page: import("@playwright/test").Page): Promise<void> {
   const overflow = await page.evaluate(() => {
@@ -29,7 +25,7 @@ test("U13: 1440px wide 레이아웃 — 실행 본문과 팀이 나란히 있다
   await expect(page.getByTestId("team-list")).toBeVisible();
   await expect(page.getByTestId("team-list")).toBeVisible();
   await assertNoHorizontalOverflow(page);
-  await page.screenshot({ path: path.join(SHOT_DIR, "mission-1440.png"), fullPage: false });
+  await page.screenshot({ path: test.info().outputPath("mission-1440.png"), fullPage: false });
 });
 
 test("U13: 1024px 중간 폭 — 목록 + 실행 본문", async ({ page }) => {
@@ -44,7 +40,7 @@ test("U13: 1024px 중간 폭 — 목록 + 실행 본문", async ({ page }) => {
   await expect(page.getByTestId("side-sheet")).toHaveCount(0);
   await expect(page.getByTestId("run-detail")).toHaveCount(1);
   await assertNoHorizontalOverflow(page);
-  await page.screenshot({ path: path.join(SHOT_DIR, "mission-1024.png"), fullPage: false });
+  await page.screenshot({ path: test.info().outputPath("mission-1024.png"), fullPage: false });
 });
 
 test("U13: 700px 좁은 폭 — 한 영역만 표시 + 탐색", async ({ page }) => {
@@ -63,7 +59,7 @@ test("U13: 700px 좁은 폭 — 한 영역만 표시 + 탐색", async ({ page })
   await expect(page.getByTestId("team-list")).toBeVisible();
   await expect(page.getByTestId("lead-composer")).toHaveCount(0);
   await assertNoHorizontalOverflow(page);
-  await page.screenshot({ path: path.join(SHOT_DIR, "mission-700.png"), fullPage: false });
+  await page.screenshot({ path: test.info().outputPath("mission-700.png"), fullPage: false });
 });
 
 test("U13: 200% zoom — 가로 넘침/겹침 없음", async ({ page }) => {
@@ -81,5 +77,5 @@ test("U13: 200% zoom — 가로 넘침/겹침 없음", async ({ page }) => {
   await page.getByTestId("toggle-detail").click();
   await expect(page.getByTestId("team-row").first()).toBeVisible();
   await assertNoHorizontalOverflow(page);
-  await page.screenshot({ path: path.join(SHOT_DIR, "mission-1440-zoom200.png"), fullPage: false });
+  await page.screenshot({ path: test.info().outputPath("mission-1440-zoom200.png"), fullPage: false });
 });

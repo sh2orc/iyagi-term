@@ -1,0 +1,30 @@
+/* ---- 단축키 안내표 --------------------------------------------------- */
+
+.shortcut-table { border-collapse: collapse; width: 100%; max-width: 560px; }
+.shortcut-table th, .shortcut-table td { text-align: left; padding: 9px 4px; border-bottom: 1px solid var(--border); }
+.shortcut-table thead th { color: var(--fg-muted); font-size: 12px; }
+.shortcut-table tbody th { font-weight: 400; }
+.shortcut-table kbd {
+  display: inline-block;
+  margin-right: 4px;
+  padding: 2px 7px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.modal[data-kind="shortcut-help"] {
+  box-sizing: border-box;
+  width: min(94vw, 590px);
+  min-width: 0;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  overflow-wrap: anywhere;
+}
+.shortcut-help-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.shortcut-help-header h2 { margin: 0; font-size: 1.15em; }
+.shortcut-help-list { overflow: auto; min-height: 0; }
+.modal[data-kind="shortcut-help"] :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

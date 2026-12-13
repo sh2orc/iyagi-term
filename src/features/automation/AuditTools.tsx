@@ -1,0 +1,133 @@
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { confirmationKeys, dismissConfirmation, showConfirmation } from "../../app/dialogFocus";
+import type { AutomationHistoryQuery } from "../../generated/AutomationHistoryQuery";
+import type { AutomationHistorySlice } from "../../generated/AutomationHistorySlice";
+import { useI18n } from "../../i18n";
+import type { AutomationPageClient } from "./AutomationPage";
+import { useAutomationStore } from "./automationStore";
+import { collectAudit, serializeAudit } from "./auditPages";
+
+type Confirmation = { action: "clear" | "retention"; revision: string; total: number; days: number | null };
+export function AuditTools({ client, filter, page, reload }: {
+  client: AutomationPageClient;
+  filter: Partial<AutomationHistoryQuery>;
+  page?: AutomationHistorySlice;
+  reload: () => void;
+}) {
+  const { t } = useI18n();
+  const id = useId();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const opener = useRef<HTMLButtonElement | null>(null);
+  const status = useRef<HTMLSpanElement>(null);
+  const [confirmation, setConfirmation] = useState<Confirmation>();
+  const [days, setDays] = useState(page?.retention_days ?? 0);
+  const [message, setMessage] = useState("");
+  const [problem, setProblem] = useState(false);
+  const [busy, setBusy] = useState<"export" | "manage">();
+  const active = useRef<AbortController>();
+  const saving = useRef(false);
+  const stored = page?.retention_days;
+  useEffect(() => { if (stored != null) setDays(stored); }, [stored]);
+  useEffect(() => () => active.current?.abort(), []);
+  useLayoutEffect(() => {
+    if (confirmation && dialog.current && !dialog.current.open) showConfirmation(dialog.current);
+    if (busy === "manage") status.current?.focus();
+  }, [confirmation, busy]);
+  const blocked = !page || page.pending_save || !!busy;
+  function ask(action: Confirmation["action"], trigger: HTMLButtonElement) {
+    if (!page || blocked) return;
+    opener.current = trigger;
+    setConfirmation({ action, total: page.total, revision: page.revision, days: action === "clear" ? null : days });
+  }
+  // A queued native close event can arrive after a subsequent dialog opens.
+  function dismiss() {
+    dismissConfirmation(dialog.current, saving.current ? null : opener.current);
+    opener.current = null;
+    setConfirmation(undefined);
+  }
+  async function manage() {
+    if (!confirmation || !client.automationHistoryManage || saving.current) return;
+    saving.current = true;
+    dismiss();
+    setBusy("manage");
+    setProblem(false);
+    setMessage(t("automation.history.saving"));
+    try {
+      const { revision, action, days } = confirmation;
+      const n = await client.automationHistoryManage({ revision, action, days, confirm: true });
+      setMessage(t(action === "clear" ? "automation.history.cleared" : "automation.history.saved", { n }));
+    } catch {
+      setProblem(true);
+      setMessage(t("automation.history.manageError"));
+    } finally {
+      if (dialog.current) {
+        reload();
+        await useAutomationStore.getState().refresh(client);
+      }
+      saving.current = false;
+      setBusy(undefined);
+    }
+  }
+  async function download(format: "csv" | "json") {
+    if (!page || blocked || active.current) return;
+    const controller = new AbortController();
+    active.current = controller;
+    setBusy("export");
+    setProblem(false);
+    setMessage(t("automation.history.exporting"));
+    try {
+      const entries = await collectAudit(client, filter, page.revision, controller.signal);
+      if (entries.length !== page.matched) throw new Error("History changed");
+      const content = serializeAudit(entries, format);
+      const blob = new Blob([content], { type: format === "csv" ? "text/csv;charset=utf-8" : "application/json" });
+      const url = URL.createObjectURL(blob);
+      try {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "iyagi-history-" + new Date().toISOString().replace(/[:.]/g, "-") + "." + format;
+        a.click();
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+      }
+      setMessage(t("automation.history.exported", { n: entries.length }));
+    } catch {
+      setProblem(!controller.signal.aborted);
+      setMessage(t(controller.signal.aborted ? "automation.history.exportCancelled" : "automation.history.exportError"));
+    } finally {
+      active.current = undefined;
+      setBusy(undefined);
+    }
+  }
+  const period = (n: number) => n ? t("automation.history.days", { n }) : t("automation.history.unlimited");
+  return (
+    <div className="automation-audit-tools">
+      <div role="group" aria-label={t("automation.history.export")} aria-describedby={id + "-privacy"}>
+        <span>{t("automation.history.export")}</span>
+        {(["csv", "json"] as const).map(format => (
+          <button key={format} type="button" disabled={blocked || !page?.matched} onClick={() => void download(format)}>
+            {t("automation.history.download", { format: format.toUpperCase() })}
+          </button>
+        ))}
+        {busy === "export" && <button type="button" onClick={() => active.current?.abort()}>{t("automation.history.cancel")}</button>}
+      </div>
+      <small id={id + "-privacy"}>{t("automation.history.privacy")}</small>
+      <div role="group" aria-label={t("automation.history.manage")}>
+        <label htmlFor={id}>{t("automation.history.period")}</label>
+        <select id={id} value={days} disabled={blocked} onChange={e => setDays(Number(e.target.value))}>
+          {[...new Set([0, 1, 7, 30, 90, 365, days])].map(value => <option key={value} value={value}>{period(value)}</option>)}
+        </select>
+        <button type="button" aria-haspopup="dialog" disabled={blocked || stored === days} onClick={e => ask("retention", e.currentTarget)}>{t("automation.history.apply")}</button>
+        <button type="button" aria-haspopup="dialog" disabled={blocked || !page?.total} onClick={e => ask("clear", e.currentTarget)}>{t("automation.history.clear")}</button>
+      </div>
+      <span ref={status} tabIndex={-1} role={problem ? "alert" : "status"}>{message}</span>
+      <dialog ref={dialog} aria-labelledby={id + "-title"} aria-describedby={id + "-warning"} {...confirmationKeys(dismiss)}>
+        <h3 id={id + "-title"}>{t(confirmation?.action === "clear" ? "automation.history.clear" : "automation.history.apply")}</h3>
+        <p id={id + "-warning"}>{confirmation?.action === "clear"
+          ? t("automation.history.clearWarning", { n: confirmation.total })
+          : t("automation.history.periodWarning", { period: period(confirmation?.days ?? 0) })}</p>
+        <button type="button" aria-keyshortcuts="Escape" onClick={dismiss}>{t("automation.history.cancel")}</button>
+        <button type="button" aria-describedby={id + "-warning"} onClick={() => void manage()}>{t(confirmation?.action === "clear" ? "automation.history.confirmClear" : "automation.history.confirmApply")}</button>
+      </dialog>
+    </div>
+  );
+}

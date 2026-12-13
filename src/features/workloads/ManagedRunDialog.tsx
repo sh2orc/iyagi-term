@@ -345,7 +345,7 @@ export function ManagedRunDialog(props: ManagedRunDialogProps): JSX.Element {
         void submit();
       }}
     >
-      <h2>{t("managed.title")}</h2>
+      <h2 id="managed-run-title">{t("managed.title")}</h2>
 
       {hosts ? <label>{t("managed.host")}<HostSelect manager={hosts} value={targetHost} disabled={launching || acceptedHostChanged} ariaLabel={t("managed.host")} onChange={(hostId) => {
         requestGeneration.current += 1;

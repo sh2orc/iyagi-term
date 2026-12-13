@@ -46,6 +46,9 @@ enum Mode {
         /// Unix: read key by key without terminal echo first, like an AI CLI.
         #[arg(long)]
         raw: bool,
+        /// Emit a readiness marker after configuring the terminal.
+        #[arg(long)]
+        ready: bool,
     },
     /// Run `command` in this terminal and wait for it, then `echo` — the shell
     /// an AI CLI leaves behind when it exits.
@@ -159,7 +162,7 @@ fn main() {
             Ok(()) => 0,
             Err(_) => 1,
         },
-        Mode::Echo { raw } => modes::echo(raw),
+        Mode::Echo { raw, ready } => modes::echo(raw, ready),
         Mode::Then { command } => modes::then(&command),
         Mode::PastePrompt { poll_ms } => modes::paste_prompt(poll_ms),
         Mode::Flood {

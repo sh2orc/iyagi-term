@@ -25,11 +25,15 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
   const [selectedTabId, setSelectedTabId] = useState(() => rows.find((row) => !row.disabled)?.tabId);
   const selectedIndex = rows.findIndex((row) => row.tabId === selectedTabId && !row.disabled);
   const listRef = useRef<HTMLUListElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const keyboardSelection = useRef(true);
 
-  // 목록 자체가 초점을 갖는다(팔레트는 입력이 그 역할) — ↑/↓·Enter·Escape가
-  // 모두 이 컨테이너에서 처리된다.
-  useEffect(() => listRef.current?.focus(), []);
+  // 마지막 대상이 사라져 목록이 제거돼도 초점을 모달 안에 유지한다.
+  const empty = rows.length === 0;
+  useEffect(() => {
+    if (empty) cancelRef.current?.focus();
+    else if (document.activeElement !== cancelRef.current) listRef.current?.focus();
+  }, [empty]);
   useEffect(() => {
     // Focus stays on the listbox, so the browser won't reveal its active option.
     if (keyboardSelection.current && selectedIndex >= 0) {
@@ -51,23 +55,20 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
   };
 
   return (
-    <div
-      className="move-target-dialog"
-      onKeyDown={(event) => {
-        if (event.key === "Escape") closeModal();
-      }}
-    >
-      <h2>{t(modal.kind === "move-pane" ? "moveTarget.paneTitle" : "moveTarget.tabTitle")}</h2>
-      {rows.length === 0 ? <p className="muted">{t("moveTarget.empty")}</p> : null}
-      {rows.length > 0 ? (
+    <div className="move-target-dialog">
+      <h2 id="move-target-title">{t(modal.kind === "move-pane" ? "moveTarget.paneTitle" : "moveTarget.tabTitle")}</h2>
+      <p className="muted" id="move-target-hint">{t(empty ? "moveTarget.empty" : "moveTarget.hint")}</p>
+      {!empty ? (
         <ul
           ref={listRef}
           className="palette-list move-target-list"
           role="listbox"
           aria-label={t("moveTarget.aria")}
+          aria-describedby="move-target-hint"
           tabIndex={0}
           aria-activedescendant={selectedIndex >= 0 ? `move-target-option-${selectedIndex}` : undefined}
           onKeyDown={(event) => {
+            if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
             if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
               event.preventDefault();
               const next = event.key === "Home" ? rows.find((row) => !row.disabled)
@@ -80,7 +81,7 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
               }
             } else if (event.key === "Enter") {
               event.preventDefault();
-              pick(selectedIndex);
+              if (!event.repeat) pick(selectedIndex);
             }
           }}
         >
@@ -118,7 +119,8 @@ export function MoveTargetDialog({ modal }: { modal: MoveTargetModal }): JSX.Ele
         </ul>
       ) : null}
       <div className="modal-actions">
-        <button type="button" autoFocus={rows.length === 0} onClick={closeModal}>
+        <button type="button" ref={cancelRef} aria-keyshortcuts="Escape"
+          aria-describedby={empty ? "move-target-hint" : undefined} onClick={closeModal}>
           {t("moveTarget.cancel")}
         </button>
       </div>

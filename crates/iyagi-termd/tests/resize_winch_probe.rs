@@ -269,10 +269,12 @@ fn probe_vim_tui() {
         eprintln!("vim 없음 — 건너뜀");
         return;
     }
-    std::fs::write("/tmp/iyagi-winch-probe.txt", "winch probe\n").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("iyagi-winch-probe.txt");
+    std::fs::write(&file, "winch probe\n").unwrap();
     probe_with_boot_input(
         "/usr/bin/vim",
-        &["-u", "NONE", "-i", "NONE", "/tmp/iyagi-winch-probe.txt"],
+        &["-u", "NONE", "-i", "NONE", file.to_str().unwrap()],
         "vim (TUI)",
         Some("\r"),
     );

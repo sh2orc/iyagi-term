@@ -47,8 +47,20 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (10, SCHEMA_0010),
     (11, SCHEMA_0011),
     (
+        12,
+        include_str!("../migrations/0012_automation_history_policy.sql"),
+    ),
+    (
+        13,
+        include_str!("../migrations/0013_automation_versions.sql"),
+    ),
+    (
         14,
         include_str!("../migrations/0014_automation_fire_requests.sql"),
+    ),
+    (
+        15,
+        include_str!("../migrations/0015_automation_recovery.sql"),
     ),
 ];
 
@@ -283,10 +295,15 @@ mod tests {
             "scheduled_commands",
             "automation_rules",
             "automation_fire_requests",
+            "automation_epoch",
+            "automation_recovery",
         ] {
             assert!(object_exists(&conn, table), "table {table} missing");
         }
-        assert_eq!(versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14]);
+        assert_eq!(
+            versions(&conn),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
     }
 
     #[test]
@@ -294,7 +311,10 @@ mod tests {
         let mut conn = memory();
         migrate(&mut conn).unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14]);
+        assert_eq!(
+            versions(&conn),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
     }
 
     #[test]
@@ -304,7 +324,10 @@ mod tests {
         let sql = "CREATE INDEX fixture_rate_index ON orch_runs(state); INSERT INTO missing_table VALUES (1);";
         assert!(apply(&mut conn, 6, sql).is_err());
         assert!(!object_exists(&conn, "fixture_rate_index"));
-        assert_eq!(versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14]);
+        assert_eq!(
+            versions(&conn),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
         assert!(object_exists(&conn, "orch_run_rate_limit_reset"));
         assert!(object_exists(&conn, "orch_execs_pending"));
     }
@@ -350,7 +373,10 @@ mod tests {
             "table created before the fault must roll back"
         );
         // The connection stays usable and previously applied versions survive.
-        assert_eq!(versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14]);
+        assert_eq!(
+            versions(&conn),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
     }
 
     #[test]

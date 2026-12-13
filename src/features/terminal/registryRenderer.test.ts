@@ -66,6 +66,64 @@ function trackingRenderers() {
   return { factory, disposedIds, createdCount: () => created };
 }
 
+describe("TerminalRegistry WebGL 지연 로드", () => {
+  it("여러 pane이 한 번만 요청하고 완료 시점에 보이는 터미널에만 붙인다", async () => {
+    let finish!: (factory: RendererFactory) => void;
+    const loadRenderer = vi.fn(() => new Promise<RendererFactory>(resolve => { finish = resolve; }));
+    const create = vi.fn<RendererFactory>(() => ({ dispose: vi.fn() }));
+    const registry = new TerminalRegistry({
+      createTerminal: fakeTerminal, createDom: makeDom, loadRenderer, rendererEnabled: false,
+    });
+    const hidden = registry.acquire("hidden");
+    hidden.mount(makeParent());
+    expect(loadRenderer).not.toHaveBeenCalled();
+    registry.setRendererEnabled(true);
+    const closed = registry.acquire("closed");
+    closed.mount(makeParent());
+    const visible = registry.acquire("visible");
+    visible.mount(makeParent());
+    hidden.unmount();
+    closed.dispose();
+    expect(loadRenderer).toHaveBeenCalledTimes(1);
+    finish(create);
+    await Promise.resolve();
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0][0]).toBe(visible.terminal);
+    hidden.mount(makeParent());
+    expect(create.mock.calls[1][0]).toBe(hidden.terminal);
+    expect(loadRenderer).toHaveBeenCalledTimes(1);
+    registry.disposeAll();
+  });
+
+  it("로딩 중 GPU를 끄면 다시 켤 때까지 DOM을 유지한다", async () => {
+    const renderers = trackingRenderers();
+    const loadRenderer = vi.fn(async () => renderers.factory);
+    const registry = new TerminalRegistry({ createTerminal: fakeTerminal, createDom: makeDom, loadRenderer });
+    registry.acquire("v1").mount(makeParent());
+    registry.setRendererEnabled(false);
+    await Promise.resolve();
+    expect(renderers.createdCount()).toBe(0);
+    registry.setRendererEnabled(true);
+    expect(renderers.createdCount()).toBe(1);
+    expect(loadRenderer).toHaveBeenCalledTimes(1);
+    registry.disposeAll();
+  });
+
+  it("로드 실패 시 다음 표시에서 재시도하되 GPU 미지원이면 더 요청하지 않는다", async () => {
+    const loadRenderer = vi.fn(async () => null).mockRejectedValueOnce(new Error("offline"));
+    const registry = new TerminalRegistry({ createTerminal: fakeTerminal, createDom: makeDom, loadRenderer });
+    const pane = registry.acquire("v1");
+    for (const requests of [1, 2, 2]) {
+      pane.mount(makeParent());
+      await Promise.resolve();
+      expect(loadRenderer).toHaveBeenCalledTimes(requests);
+      expect(registry.liveRendererCount).toBe(0);
+      pane.unmount();
+    }
+    registry.disposeAll();
+  });
+});
+
 describe("TerminalRegistry 렌더러 유지(LRU)", () => {
   it("같은 크기로 복귀하거나 부모가 바뀌어도 유지한 GPU 캐시와 전체 화면을 갱신한다", () => {
     const terminal = { ...fakeTerminal(), rows: 24, refresh: vi.fn() };

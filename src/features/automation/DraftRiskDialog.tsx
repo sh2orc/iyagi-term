@@ -1,4 +1,5 @@
 import { useId, useLayoutEffect, useRef } from "react";
+import { confirmationKeys, showConfirmation } from "../../app/dialogFocus";
 import { useI18n } from "../../i18n";
 import patterns from "../../../crates/iyagi-termd/src/automation/draft-risk.json";
 
@@ -50,38 +51,26 @@ export function DraftRiskDialog({ label, confirmation, onCancel, onConfirm }: {
 }) {
   const copy = labels[useI18n().language];
   const ref = useRef<HTMLDialogElement>(null);
-  const command = useRef<HTMLPreElement>(null);
-  const cancel = useRef<HTMLButtonElement>(null);
-  const confirm = useRef<HTMLButtonElement>(null);
   const id = useId();
+  const description = id + "-risks " + id + "-command";
   useLayoutEffect(() => {
     const dialog = ref.current!;
-    dialog.showModal();
-    cancel.current?.focus();
+    showConfirmation(dialog);
     return () => dialog.close();
   }, []);
 
   return (
-    <dialog ref={ref} role="alertdialog" aria-modal="true" className="automation-draft-review"
-      aria-labelledby={id} aria-describedby={id + "-risks " + id + "-command"}
-      onCancel={e => { e.preventDefault(); onCancel(); }}
-      onKeyDown={e => {
-        e.stopPropagation();
-        if (e.key !== "Tab" || e.altKey || e.ctrlKey || e.metaKey) return;
-        if (e.target === (e.shiftKey ? command.current : confirm.current)) {
-          e.preventDefault();
-          (e.shiftKey ? confirm : command).current?.focus();
-        }
-      }}>
+    <dialog ref={ref} role="alertdialog" className="automation-draft-review"
+      aria-labelledby={id} aria-describedby={description} {...confirmationKeys(onCancel)}>
       <h2 id={id}>{copy.title} · {label}</h2>
-      <pre ref={command} tabIndex={0} id={id + "-command"}>{confirmation.text}</pre>
+      <pre tabIndex={0} id={id + "-command"}>{confirmation.text}</pre>
       <div id={id + "-risks"}>
         <ul>{confirmation.risks.map(key => <li key={key}>{copy[key]}</li>)}</ul>
         <p>{copy.note}</p>
       </div>
       <footer>
-        <button ref={cancel} type="button" aria-keyshortcuts="Escape" onClick={onCancel}>{copy.cancel}</button>
-        <button ref={confirm} type="button" onClick={onConfirm}>{copy.confirm}</button>
+        <button type="button" aria-keyshortcuts="Escape" onClick={onCancel}>{copy.cancel}</button>
+        <button type="button" aria-describedby={description} onClick={onConfirm}>{copy.confirm}</button>
       </footer>
     </dialog>
   );

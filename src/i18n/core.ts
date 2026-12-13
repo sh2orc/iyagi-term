@@ -2,7 +2,7 @@
  * 경량 i18n 코어 — 외부 의존성 없는 자체 사전.
  *
  * - 사전은 섹션 파일(sections/*.ts)의 ko/en 평면 키→문자열 레코드를
- *   index.ts가 registerMessages()로 병합한다. 키는 "area.name" 점 표기.
+ *   catalog.ts·automationCatalog.ts가 병합한다. 키는 "area.name" 점 표기.
  * - 문자열 파라미터는 "{name}" 치환: t("app.tabTitle", { index: 2 }).
  *   "{label}을(를)"처럼 자리표시자 바로 뒤의 괄호 조사는 채운 값의 받침에 맞춰 하나로 고른다.
  * - 언어 선택: 저장된 값(setLanguage) > 시스템 선호 순서에서 처음 지원하는 언어 > en.
@@ -15,6 +15,8 @@
  */
 
 import { useMemo } from "react";
+import { catalog } from "./catalog";
+import { automationCatalog } from "./automationCatalog";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
@@ -95,23 +97,25 @@ export function formatMessage(template: string, params?: MessageParams): string 
   });
 }
 
-const bundles: Record<Language, Messages> = { ko: {}, en: {} };
-
-/** 섹션 사전 병합(index.ts에서만 호출). */
-export function registerMessages(section: SectionMessages): void {
-  for (const lang of LANGUAGES) {
-    Object.assign(bundles[lang], section[lang] ?? {});
-  }
-}
+// 키 색인으로 두 언어의 값을 찾는다. 언어 전환과 네이티브 메뉴 번역은 동기적으로 유지한다.
+const catalogs = [catalog, automationCatalog];
+const messageIndexes = catalogs.map(messages =>
+  new Map(messages.keys.map((key, index) => [key, index] as const)));
 
 /** @internal 테스트/감사용 — 등록된 키의 언어별 사본. */
 export function messagesSnapshot(lang: Language): Messages {
-  return { ...bundles[lang] };
+  return Object.assign({}, ...catalogs.map(messages =>
+    Object.fromEntries(messages.keys.map((key, index) => [key, messages[lang][index]]))));
 }
 
 export function translate(lang: Language, key: string, params?: MessageParams): string {
-  const raw = bundles[lang][key] ?? bundles[DEFAULT_LANGUAGE][key] ?? key;
-  return formatMessage(raw, params);
+  for (const [index, messageIndex] of messageIndexes.entries()) {
+    const at = messageIndex.get(key);
+    if (at === undefined) continue;
+    const messages = catalogs[index];
+    return formatMessage(messages[lang][at] ?? messages[DEFAULT_LANGUAGE][at] ?? key, params);
+  }
+  return formatMessage(key, params);
 }
 
 // ------------------------------------------------------------------ store

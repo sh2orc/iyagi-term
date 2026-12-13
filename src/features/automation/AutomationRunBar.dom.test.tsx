@@ -42,9 +42,17 @@ it("선택한 규칙을 목록 순서와 무관하게 유지하고 표시된 버
   const b = rule("second");
   render([a, b]);
   const select = host.querySelector("select")!;
+  const label = host.querySelector("label")!;
+  expect(label.htmlFor).toBe(select.id);
+  expect(label.textContent).toBe("작성 중인 규칙");
+  const status = host.querySelector('[role="status"]')!;
+  for (const control of host.querySelectorAll("select, button")) {
+    expect(document.getElementById(control.getAttribute("aria-describedby")!)).toBe(status);
+  }
   render([b, a]);
   expect(select.value).toBe(a.rule_id);
   act(() => { select.value = b.rule_id; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(status.textContent).toContain("second");
   render([b, a], b.rule_id);
   expect(select.value).toBe(b.rule_id);
   expect([...host.querySelectorAll("button")].every(button => button.disabled)).toBe(true);
@@ -58,6 +66,34 @@ it("선택한 규칙을 목록 순서와 무관하게 유지하고 표시된 버
   render([a]);
   expect(host.querySelector("select")).toBeNull();
   expect(host.querySelector('[role="status"]')?.textContent).toContain("first");
+});
+
+it.each(["select", ".automation-run-stop", ".automation-run-actions button:first-child"])(
+  "다른 곳에서 작성이 완료되어 %s가 사라지면 제목으로 복귀하고 다음 규칙은 실행하지 않는다", selector => {
+    const { host, render, heading, onStop, onReview } = mount();
+    const a = rule("first");
+    const b = rule("second");
+    render([a, b]);
+    const control = host.querySelector<HTMLElement>(selector)!;
+    control.focus();
+    expect(document.activeElement).toBe(control);
+    render([b]);
+    expect(control.isConnected).toBe(false);
+    expect(document.activeElement).toBe(heading);
+    expect(onStop).not.toHaveBeenCalled();
+    expect(onReview).not.toHaveBeenCalled();
+  },
+);
+
+it("작성이 끝나도 사용자가 이동한 입력 칸의 초점을 빼앗지 않는다", () => {
+  const { host, render } = mount();
+  const outside = document.body.appendChild(document.createElement("input"));
+  onTestFinished(() => outside.remove());
+  render([rule("first")]);
+  host.querySelector<HTMLButtonElement>(".automation-run-stop")!.focus();
+  outside.focus();
+  render([]);
+  expect(document.activeElement).toBe(outside);
 });
 
 it("보호된 작성·버전 없는 규칙·검토 중에는 중단만 가능하고 종료·완료 후에는 제어를 없앤다", () => {

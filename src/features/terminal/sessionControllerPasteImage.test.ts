@@ -25,6 +25,13 @@ interface Harness {
 }
 
 function setup(options: { platform?: Platform; save?: PasteImagePort["save"] } = {}): Harness {
+  useWorkbenchStore.setState({
+    focusedLeafId: options.save ? "leaf-1" : null,
+    panes: { "leaf-1": {
+      leafId: "leaf-1", viewId: "view-1", sessionId: "session-1", workloadId: "workload-1",
+      title: "zsh", cwd: null, phase: "live", error: null, usage: null, flowBlocked: false,
+    } },
+  });
   const saved: Harness["saved"] = [];
   const port: PasteImagePort | undefined = options.save
     ? {
@@ -55,6 +62,7 @@ function setup(options: { platform?: Platform; save?: PasteImagePort["save"] } =
 }
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   useWorkbenchStore.setState({ panes: {}, focusedLeafId: null, toast: null });
 });
 
@@ -71,6 +79,39 @@ describe("SessionController.pasteImage", () => {
     expect(harness.pasted).toEqual([
       { text: "/tmp/iyagi/paste/iyagi-paste-1-ab.png", leafId: "leaf-1" },
     ]);
+  });
+
+  it("does not save a clipboard image to a newly focused terminal", async () => {
+    const h = setup({ save: async () => "/tmp/image.png" });
+    useWorkbenchStore.setState({ focusedLeafId: "leaf-1" });
+    vi.stubGlobal("navigator", { clipboard: { read: async () => [{
+      types: ["image/png"],
+      getType: async () => {
+        useWorkbenchStore.setState({ focusedLeafId: "leaf-2" });
+        return image(Uint8Array.of(1));
+      },
+    }] } });
+    await h.controller.pasteFromClipboard();
+    expect(h.saved).toEqual([]);
+    expect(h.pasted).toEqual([]);
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.clipboard.targetChanged"));
+  });
+
+  it.each(["read", "save"])("cancels if the host changes during image %s", async step => {
+    const switchHost = () => useWorkbenchStore.setState(s => ({
+      panes: { "leaf-1": { ...s.panes["leaf-1"], hostId: "remote" } },
+    }));
+    const h = setup({ save: async () => {
+      if (step === "save") switchHost();
+      return "/tmp/image.png";
+    } });
+    await h.controller.pasteImage({ type: "image/png", arrayBuffer: async () => {
+      if (step === "read") switchHost();
+      return Uint8Array.of(1).buffer;
+    } }, "leaf-1");
+    expect(h.saved).toHaveLength(step === "read" ? 0 : 1);
+    expect(h.pasted).toEqual([]);
+    expect(useWorkbenchStore.getState().toast).toBe(t("terminal.clipboard.targetChanged"));
   });
 
   it("quotes a saved path the shell would otherwise split", async () => {

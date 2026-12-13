@@ -68,7 +68,9 @@ test("after a click on a non-control part of a dialog, Tab enters at the first c
   for (const key of ["Tab", "Shift+Tab"]) {
     await store(page, `s.closeModal()`);
     await store(page, DIALOGS[0].open);
-    const modal = page.locator(".modal");
+    // The lazy-loading status shares the modal frame but has no controls.
+    const modal = page.getByRole("dialog");
+    await expect(modal.locator(".close-panes-dialog")).toBeVisible();
     await expect(modal).toBeVisible();
     // The dialog's own padding, above its title.
     await modal.click({ position: { x: 6, y: 4 } });
@@ -92,6 +94,7 @@ test("after a click on a checkbox or the dialog itself, Escape closes the dialog
     await store(page, `s.closeModal()`);
     await expect(page.locator(".modal")).toHaveCount(0);
     await store(page, item.open);
+    await expect(page.getByRole("dialog")).toBeVisible();
     const target = page.locator(item.click).first();
     await expect(target).toBeVisible();
     await (item.click === ".modal" ? target.click({ position: { x: 6, y: 4 } }) : target.click());

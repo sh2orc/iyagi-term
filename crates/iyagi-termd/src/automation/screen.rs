@@ -44,7 +44,7 @@ pub(crate) const STATUS_GAP_MS: u64 = 3_000;
 pub(crate) const APPROVAL_STALE_MS: u64 = 5_000;
 
 /// Kimi can report a hard limit only in its TUI when its hooks are absent.
-/// Keep the error across footer redraws, until the user submits or cancels.
+/// Keep the error across footer redraws until a manual or scheduled retry.
 #[derive(Debug, Clone, Default)]
 struct KimiQuota {
     tail: String,
@@ -327,6 +327,11 @@ pub(crate) struct SessionWatch {
     fresh: String,
     /// 최근에 보인 글자(AI가 다음 지시를 쓸 때의 문맥 — 입력해도 비우지 않는다).
     context: String,
+    /// Only the masked, condensed manual preview for this exact visible output.
+    pub(super) preview: Option<Arc<super::context::OutputCache>>,
+    /// Absolute byte position in the visible stream, independent of ring trimming.
+    pub(super) context_end: u64,
+    evidence: Arc<AtomicU64>,
     /// 다음 글자 앞에 붙일 공백·줄바꿈. 커서 이동만으로 AI 문맥을 밀어내지 않는다.
     pending_layout: String,
     /// 지난 훑기의 끝부분.
@@ -351,6 +356,7 @@ pub(crate) struct SessionWatch {
     pub last_user_cancel_ms: Option<u64>,
     // 감시 잠금을 잡지 않는 쓰기 스레드도 같은 취소 경계를 본다.
     input_cancel: Arc<AtomicU64>,
+    focus_left: Arc<AtomicU64>,
     user_input: Arc<AtomicU64>,
     /// 에이전트가 스스로 알린 활동 상태(Claude 레지스트리 `status`) — 엔진 틱이 채운다.
     pub agent_status: Option<String>,
@@ -410,6 +416,37 @@ impl UserInputEpoch {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct OutputEpoch {
+    current: Arc<AtomicU64>,
+    observed: u64,
+}
+
+impl OutputEpoch {
+    pub(super) fn changed(&self) -> bool {
+        self.current.load(Ordering::Acquire) != self.observed
+    }
+}
+
+// Only ignore recognizable UI refreshes. Digits in errors, paths and
+// answers are significant. Keep the real output clock for PTY guards.
+pub(super) fn status_line(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty()
+        || line.chars().all(|c| {
+            c.is_whitespace() || matches!(c, '\u{2800}'..='\u{28ff}' | '◐' | '◓' | '◑' | '◒' | '…')
+        })
+    {
+        return true;
+    }
+    let body = line.trim_start_matches(|c: char| !c.is_alphanumeric());
+    (body.starts_with("Thinking") || body.starts_with("Working") || body.starts_with("Generating"))
+        && (body.ends_with("esc to interrupt)")
+            || body.ends_with("esc to interrupt")
+            || body.ends_with('…') && !body.contains(' '))
+        || matches!(line, "? for shortcuts" | "esc to interrupt")
+}
+
 /// 엔진이 한 틱에 읽어 가는 세션 사실.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WatchFacts {
@@ -420,7 +457,9 @@ pub(crate) struct WatchFacts {
     pub last_delivered_ms: Option<u64>,
     pub last_user_cancel_ms: Option<u64>,
     pub input_cancel: Option<Arc<AtomicU64>>,
+    pub(super) focus_left: Option<UserInputEpoch>,
     pub(super) user_input: Option<UserInputEpoch>,
+    pub(super) output: Option<OutputEpoch>,
     pub turn_started_ms: Option<u64>,
     pub turn_ended_ms: Option<u64>,
     pub turn_signal_seen: bool,
@@ -447,6 +486,9 @@ impl SessionWatch {
             screen: String::new(),
             fresh: String::new(),
             context: String::new(),
+            preview: None,
+            context_end: 0,
+            evidence: Arc::new(AtomicU64::new(0)),
             pending_layout: String::new(),
             carry: String::new(),
             last_output_ms: None,
@@ -458,6 +500,7 @@ impl SessionWatch {
             last_delivered_ms: None,
             last_user_cancel_ms: None,
             input_cancel: Arc::default(),
+            focus_left: Arc::default(),
             user_input: Arc::default(),
             agent_status: None,
             turn_started_ms: None,
@@ -481,6 +524,11 @@ impl SessionWatch {
             status_gap_since: None,
             block_cache: None,
         }
+    }
+
+    pub(super) fn on_focus_left(&self) {
+        self.focus_left
+            .store(super::next_generation(), Ordering::Release);
     }
 
     /// 살아 있는 출력 청크.
@@ -527,6 +575,13 @@ impl SessionWatch {
             trim_front(&mut self.fresh, FRESH_MAX);
             if feed.visible {
                 self.last_output_ms = Some(now_ms);
+                if text.lines().any(|line| !status_line(line)) {
+                    self.evidence.fetch_add(1, Ordering::Release);
+                }
+                self.context_end = self
+                    .context_end
+                    .saturating_add((self.pending_layout.len() + text.len()) as u64);
+                self.preview = None;
                 self.context.push_str(&self.pending_layout);
                 self.pending_layout.clear();
                 self.context.push_str(text);
@@ -582,11 +637,13 @@ impl SessionWatch {
             self.last_user_submit_ms = Some(now_ms);
         }
         if scan.cancel {
-            self.input_cancel.store(super::next_generation(), Ordering::Release);
+            self.input_cancel
+                .store(super::next_generation(), Ordering::Release);
             self.last_user_cancel_ms = Some(now_ms);
         } else {
             // 예약과 같은 번호 체계로 기록한다. Enter로 줄이 비어도 앞선 예약은 무효다.
-            self.user_input.store(super::next_generation(), Ordering::Release);
+            self.user_input
+                .store(super::next_generation(), Ordering::Release);
         }
         if scan.submitted || scan.cancel {
             if let Some(quota) = &mut self.kimi_quota {
@@ -654,6 +711,12 @@ impl SessionWatch {
     pub(crate) fn on_left_unsent(&mut self) {
         self.line_dirty = true;
         self.typed_unsent = true;
+    }
+
+    pub(crate) fn on_unsent_undone(&mut self, now_ms: u64) {
+        self.line_dirty = false;
+        self.typed_unsent = false;
+        self.last_injected_ms = Some(now_ms);
     }
 
     pub(crate) fn on_approval_request(&mut self, now_ms: u64) {
@@ -805,6 +868,13 @@ impl SessionWatch {
         self.kimi_quota.as_ref().is_some_and(|quota| quota.blocked)
     }
 
+    /// 복구 확인 차례에는 지난 오류를 지우고, 그 뒤의 새 출력으로 한도를 다시 판정한다.
+    pub(super) fn retry_kimi_quota(&mut self) {
+        if self.kimi_quota.is_some() {
+            self.kimi_quota = Some(KimiQuota::default());
+        }
+    }
+
     /// 엔진 틱: 사실을 읽고 새 글자를 넘긴다(넘긴 글자는 다시 주지 않는다).
     /// 화면 끝 판정은 규칙이 있을 때만 한다(`with_screen`).
     pub(crate) fn take_facts(&mut self, with_screen: bool) -> WatchFacts {
@@ -826,6 +896,10 @@ impl SessionWatch {
 
     fn facts(&mut self, with_screen: bool, scan_text: String, carry_len: usize) -> WatchFacts {
         WatchFacts {
+            output: Some(OutputEpoch {
+                current: Arc::clone(&self.evidence),
+                observed: self.evidence.load(Ordering::Acquire),
+            }),
             last_output_ms: self.last_output_ms,
             last_user_input_ms: self.last_user_input_ms,
             last_user_submit_ms: self.last_user_submit_ms,
@@ -833,6 +907,10 @@ impl SessionWatch {
             last_delivered_ms: self.last_delivered_ms,
             last_user_cancel_ms: self.last_user_cancel_ms,
             input_cancel: Some(Arc::clone(&self.input_cancel)),
+            focus_left: Some(UserInputEpoch {
+                current: Arc::clone(&self.focus_left),
+                observed: self.focus_left.load(Ordering::Acquire),
+            }),
             user_input: Some(UserInputEpoch {
                 current: Arc::clone(&self.user_input),
                 observed: self.user_input.load(Ordering::Acquire),
@@ -896,6 +974,18 @@ mod tests {
 
     fn watch() -> SessionWatch {
         SessionWatch::new(WorkloadId::generate())
+    }
+
+    #[test]
+    fn output_epoch_ignores_spinners_but_sees_same_millisecond_errors() {
+        let mut w = watch();
+        w.on_output(1_000, b"ready\n");
+        let epoch = w.take_facts(false).output.unwrap();
+        w.on_output(1_000, "⠙ Working… (2s · esc to interrupt)\n".as_bytes());
+        assert!(!epoch.changed());
+        w.on_output(1_000, b"error: parser failed\n");
+        assert!(epoch.changed());
+        assert!(!w.take_facts(false).output.unwrap().changed());
     }
 
     #[test]
@@ -990,6 +1080,18 @@ mod tests {
         seen.on_agent_status(3_000, Some("busy"));
         seen.on_agent_status(9_000, Some("idle"));
         assert!(!seen.line_dirty);
+    }
+
+    #[test]
+    fn a_successful_partial_undo_releases_only_the_completed_input_line() {
+        let mut w = watch();
+        w.on_left_unsent();
+        assert_eq!(w.claim_delegated(2_000, true), Err("unsent-input"));
+        w.on_unsent_undone(3_000);
+        assert!(!w.line_dirty);
+        assert!(!w.typed_unsent);
+        assert_eq!(w.last_injected_ms, Some(3_000));
+        assert_eq!(w.claim_delegated(4_000, true), Ok(()));
     }
 
     #[test]
@@ -1380,6 +1482,22 @@ mod tests {
     }
 
     #[test]
+    fn a_scheduled_kimi_quota_retry_ignores_the_old_error_but_watches_new_output() {
+        let mut w = SessionWatch::new(WorkloadId::generate());
+        w.on_agent(100, Some((7, "kimi")), None);
+        let error = b"Error:\r\n[provider.api_error] You've reached your monthly usage limit.\r\n";
+        w.on_output(110, error);
+        assert!(w.kimi_quota_blocked());
+        w.retry_kimi_quota();
+        assert!(!w.kimi_quota_blocked());
+        w.on_agent(120, Some((7, "kimi")), None);
+        w.on_output(130, b"footer redraw\r\n");
+        assert!(!w.kimi_quota_blocked());
+        w.on_output(140, error);
+        assert!(w.kimi_quota_blocked());
+    }
+
+    #[test]
     fn leaving_the_waiting_state_closes_the_question_on_screen() {
         let mut w = SessionWatch::new(WorkloadId::generate());
         w.on_agent_status(1_000, Some("busy"));
@@ -1441,6 +1559,7 @@ mod tests {
         w.on_output(12, b"\n");
         w.on_output(13, b"retry scheduled");
         assert_eq!(w.context(), "tests failed\nretry scheduled");
+        assert_eq!(w.context_end, w.context().len() as u64);
         assert!(!fresh_hit(&w.take_facts(true), "failedretry"));
     }
 
@@ -1453,6 +1572,7 @@ mod tests {
             w.on_output(2, &padding);
         }
         assert_eq!(w.context(), "build failed");
+        assert_eq!(w.context_end, "build failed".len() as u64);
         assert_eq!(w.last_output_ms, Some(1));
         w.on_output(3, b"retry scheduled");
         assert_eq!(

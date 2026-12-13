@@ -166,6 +166,7 @@ struct RemoteInner {
     config: RemoteConfig,
     devices: Vec<RemoteDevice>,
     pairing: Option<PairingCode>,
+    next_pairing_ms: u64,
 }
 
 pub struct RemoteService {
@@ -191,6 +192,7 @@ impl RemoteService {
                 config,
                 devices,
                 pairing: None,
+                next_pairing_ms: 0,
             }),
             listener_status: Mutex::new(ListenerStatusState {
                 status: RemoteListenerStatus::Disabled,
@@ -229,6 +231,9 @@ impl RemoteService {
             config.listen = listen;
         }
         self.store.save_config(&config)?;
+        // A code must never survive disabling or rebinding the listener.
+        inner.pairing = None;
+        self.set_listener_status(RemoteListenerStatus::Disabled);
         inner.config = config.clone();
         drop(inner);
         self.config_watch.send_replace(config.clone());
@@ -302,12 +307,41 @@ impl RemoteService {
         })
     }
 
-    pub fn begin_pairing(&self, now_ms: u64) -> (String, u64) {
+    pub fn begin_pairing(&self, now_ms: u64) -> Option<(String, u64, SocketAddr)> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let RemoteListenerStatus::Open(address) = self.listener_status() else {
+            return None;
+        };
+        if !inner.config.enabled {
+            return None;
+        }
         let code = generate_pairing_code();
-        let pairing = PairingCode::new(code.clone(), now_ms);
+        // Expiry also identifies a cancellation. Concurrent local callers can
+        // issue replacements during the same millisecond, even after a cancel.
+        let issued_ms = now_ms.max(inner.next_pairing_ms);
+        inner.next_pairing_ms = issued_ms.saturating_add(1);
+        let pairing = PairingCode::new(code.clone(), issued_ms);
         let expires_at_ms = pairing.expires_at_ms();
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).pairing = Some(pairing);
-        (code, expires_at_ms)
+        inner.pairing = Some(pairing);
+        Some((code, expires_at_ms, address))
+    }
+
+    pub fn pairing_expiry(&self, now_ms: u64) -> Option<u64> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .pairing
+            .as_ref()
+            .map(PairingCode::expires_at_ms)
+            .filter(|&end| end > now_ms)
+    }
+
+    pub fn cancel_pairing(&self, expires_at_ms: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.pairing.as_ref().map(PairingCode::expires_at_ms) != Some(expires_at_ms) {
+            return false;
+        }
+        inner.pairing = None;
+        true
     }
 
     pub fn pair_at(
@@ -330,7 +364,10 @@ impl RemoteService {
         let Some(pairing) = inner.pairing.as_mut() else {
             return Ok(None);
         };
-        if pairing.redeem(pairing_code, now_ms).is_err() {
+        if let Err(error) = pairing.redeem(pairing_code, now_ms) {
+            if error != crate::auth::PairingCodeError::Invalid {
+                inner.pairing = None;
+            }
             return Ok(None);
         }
         inner.pairing = None;
@@ -504,7 +541,24 @@ pub fn tailscale_interface_addresses() -> io::Result<Vec<InterfaceAddress>> {
     Ok(addresses)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn tailscale_interface_addresses() -> io::Result<Vec<InterfaceAddress>> {
+    let networks = sysinfo::Networks::new_with_refreshed_list();
+    let mut addresses = Vec::new();
+    for (name, network) in &networks {
+        for subnet in network.ip_networks() {
+            if is_tailscale_ip(subnet.addr) {
+                addresses.push(InterfaceAddress {
+                    name: name.clone(),
+                    ip: subnet.addr,
+                });
+            }
+        }
+    }
+    Ok(addresses)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn tailscale_interface_addresses() -> io::Result<Vec<InterfaceAddress>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -732,7 +786,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn system_interface_scan_returns_only_tailscale_addresses() {
         let addresses = tailscale_interface_addresses().expect("scan system interfaces");
@@ -792,12 +846,49 @@ mod tests {
         drop(guard);
     }
 
+    fn begin_test_pairing(service: &RemoteService) -> (String, u64) {
+        let addr = "127.0.0.1:47391";
+        service.set_enabled(true, Some(addr.into())).unwrap();
+        service.set_listener_status(RemoteListenerStatus::Open(addr.parse().unwrap()));
+        let (code, end, _) = service.begin_pairing(1_000).unwrap();
+        (code, end)
+    }
+
+    #[test]
+    fn invitations_require_an_open_listener_and_end_on_disable() {
+        let (_temp, service) = remote_service();
+        assert!(service.begin_pairing(1_000).is_none());
+        let (code, end) = begin_test_pairing(&service);
+        assert_eq!(service.pairing_expiry(1_001), Some(end));
+        service.set_enabled(false, None).unwrap();
+        assert_eq!(service.pairing_expiry(1_002), None);
+        assert!(service
+            .pair_at(&SecretKey::generate().public(), &code, "phone", 1_003)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn stale_cancel_does_not_clear_a_replacement_invitation() {
+        let (_temp, service) = remote_service();
+        let (_, first) = begin_test_pairing(&service);
+        let (code, second, _) = service.begin_pairing(1_000).unwrap();
+        assert_ne!(first, second);
+        assert!(!service.cancel_pairing(first));
+        assert_eq!(service.pairing_expiry(1_002), Some(second));
+        assert!(service.cancel_pairing(second));
+        assert!(service
+            .pair_at(&SecretKey::generate().public(), &code, "phone", 1_003)
+            .unwrap()
+            .is_none());
+    }
+
     #[test]
     fn pairing_is_single_use_and_registers_the_transport_endpoint_id() {
         let (temp, service) = remote_service();
         let device_id = SecretKey::generate().public();
         let other_device = SecretKey::generate().public();
-        let (code, expires_at_ms) = service.begin_pairing(1_000);
+        let (code, expires_at_ms) = begin_test_pairing(&service);
         assert_eq!(code.len(), 8);
         assert!(code
             .bytes()
@@ -834,7 +925,7 @@ mod tests {
     fn a_paired_device_connects_when_its_last_seen_time_cannot_be_saved() {
         let (temp, service) = remote_service();
         let device_id = SecretKey::generate().public();
-        let (code, _) = service.begin_pairing(1_000);
+        let (code, _) = begin_test_pairing(&service);
         service
             .pair_at(&device_id, &code, "phone", 1_001)
             .expect("pairing write")
@@ -854,7 +945,7 @@ mod tests {
     fn pairing_service_enforces_expiry_and_five_failure_discard() {
         let (_temp, expired) = remote_service();
         let expired_device = SecretKey::generate().public();
-        let (code, expires_at_ms) = expired.begin_pairing(1_000);
+        let (code, expires_at_ms) = begin_test_pairing(&expired);
         assert!(expired
             .pair_at(&expired_device, &code, "phone", expires_at_ms)
             .expect("write")
@@ -862,7 +953,7 @@ mod tests {
 
         let (_temp, discarded) = remote_service();
         let discarded_device = SecretKey::generate().public();
-        let (code, _) = discarded.begin_pairing(1_000);
+        let (code, _) = begin_test_pairing(&discarded);
         for offset in 0..5 {
             assert!(discarded
                 .pair_at(&discarded_device, "BADBADBA", "phone", 1_001 + offset)
@@ -899,7 +990,7 @@ mod tests {
     fn revoke_removes_the_endpoint_and_blocks_future_auth() {
         let (_temp, service) = remote_service();
         let device_id = SecretKey::generate().public();
-        let (code, _) = service.begin_pairing(1_000);
+        let (code, _) = begin_test_pairing(&service);
         service
             .pair_at(&device_id, &code, "phone", 1_001)
             .expect("pairing write")

@@ -31,11 +31,11 @@ export interface ProfileEnvelope {
   profiles: LaunchProfile[];
 }
 
-const CLI_KINDS = ["codex", "claude", "opencode", "kimi", "custom"] as const;
+const CLI_KINDS = ["codex", "claude", "opencode", "kimi", "mcode", "custom"] as const;
 
 type SeedKind = Exclude<CliKind, "custom">;
 /** 기본 시드 순서. 새 CLI는 끝에 붙인다. */
-export const SEED_KINDS: readonly SeedKind[] = ["codex", "claude", "opencode", "kimi"];
+export const SEED_KINDS: readonly SeedKind[] = ["codex", "claude", "opencode", "kimi", "mcode"];
 /** 시드 기록 키가 생기기 전(0.1.8 이하) 스토어가 받은 시드. */
 const LEGACY_SEEDED_KINDS: readonly SeedKind[] = ["codex", "claude", "opencode"];
 

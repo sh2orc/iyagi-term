@@ -201,6 +201,17 @@ pub struct AdmissionRequest {
     pub cpu_slots: u32,
 }
 
+/// Use the same resource projection for queueing, dispatch previews and
+/// final reservations. Enforcement limits are not admission estimates.
+impl From<&term_contracts::launch::LaunchPolicy> for AdmissionRequest {
+    fn from(policy: &term_contracts::launch::LaunchPolicy) -> Self {
+        Self {
+            reservation_bytes: policy.reservation_bytes.get(),
+            cpu_slots: policy.cpu_slots,
+        }
+    }
+}
+
 /// Everything one `decide()` call needs: host facts + active set + request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionInput {
@@ -249,6 +260,29 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// Fixture base host: 16 GiB total, 10 GiB available, 8 logical CPUs.
     const T: u64 = 16 * GIB;
+
+    #[test]
+    fn launch_limits_are_distinct_from_reservation_demand() {
+        use term_contracts::{
+            ids::U64String,
+            launch::{Enforcement, LaunchPolicy},
+        };
+        let policy = LaunchPolicy {
+            reservation_bytes: U64String::new(GIB).unwrap(),
+            cpu_slots: 2,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: Some(U64String::new(3 * GIB).unwrap()),
+            cpu_max_cores: None,
+            pids_max: None,
+        };
+        assert_eq!(
+            AdmissionRequest::from(&policy),
+            AdmissionRequest {
+                reservation_bytes: GIB,
+                cpu_slots: 2,
+            }
+        );
+    }
 
     fn config() -> AdmissionConfig {
         AdmissionConfig {

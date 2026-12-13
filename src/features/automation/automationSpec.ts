@@ -40,10 +40,13 @@ export const AUTOMATION_LIMITS = {
 } as const;
 
 /** 서명 테이블(iyagi-termd agent_watch)이 아는 AI CLI — 필터 선택지. */
-export const AUTOMATION_AGENTS = ["claude", "codex", "opencode", "kimi"] as const;
+export const AUTOMATION_AGENTS = ["claude", "codex", "opencode", "kimi", "mcode"] as const;
+
+/** 한도 전환(handoff) 목표가 될 수 있는 CLI — `HandoffTarget`과 같은 집합. */
+export const HANDOFF_TARGET_AGENTS = ["claude", "codex", "opencode", "kimi"] as const;
 
 /** Rust `char::is_control`(Cc: U+0000–U+001F, U+007F–U+009F). */
-const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+const CONTROL = /\p{Cc}/u;
 
 /** ASCII만 소문자로 접는다 — 데몬의 `eq_ignore_ascii_case`와 같은 규칙(한글은 그대로). */
 function foldAscii(text: string): string {
@@ -55,7 +58,7 @@ export function containsIgnoreAsciiCase(haystack: string, needle: string): boole
   return needle !== "" && foldAscii(haystack).includes(foldAscii(needle));
 }
 
-/** 복사 전에 사람이 전체 내용을 검토할 파괴적 행동의 신호다. 셸 실행 차단 장치는 아니다. */
+/** 승인·복사 전에 사람이 전체 내용을 검토할 파괴적 행동의 신호다. 셸 실행 차단 장치는 아니다. */
 export function automationDraftNeedsReview(text: string | null | undefined): boolean {
   if (!text) return false;
   return [
@@ -114,6 +117,7 @@ export function automationSpecError(spec: AutomationSpec): string | null {
     if (total > AUTOMATION_LIMITS.STEPS_TOTAL_MAX_BYTES) return "automation.error.stepsTotal";
   }
   const writer = spec.writer ?? null;
+  if (spec.trigger.kind === "manual_context" && (!writer || !spec.protected)) return "automation.error.writerMixed";
   if (writer !== null) {
     if (spec.text !== "" || steps !== null) return "automation.error.writerMixed";
     if (writer.goal.trim() === "") return "automation.error.goal";
@@ -234,6 +238,8 @@ export function triggerSummary(trigger: AutomationTrigger, t: TFunc): string {
       return t("automation.trigger.idle", { time: formatDuration(trigger.quiet_ms, t, "milliseconds") });
     case "output":
       return t("automation.trigger.output", { phrase: trigger.phrase });
+    case "manual_context":
+      return t("automation.form.trigger.manual_context");
     case "agent_done":
       return t("automation.trigger.agent_done");
   }
@@ -298,6 +304,18 @@ export function canFireTargetNow(target: AutomationTargetState): boolean {
   return target.phase !== "done" && target.phase !== "paused" && !inFlight;
 }
 
+/** A manual context grant is single-use. Never promise an automatic retry or echo provider text. */
+export function contextFailureText(reason: string | null | undefined, t: TFunc): string | null {
+  switch (reason) {
+    case "ai-rate-limited": return t("context.rateLimited");
+    case "ai-auth": return t("context.authFailed");
+    case "ai-quota": return t("context.quotaExhausted");
+    case "ai-rejected": return t("context.rejected");
+    case "ai-error": return t("context.failed");
+    default: return null;
+  }
+}
+
 /** 이유 문구. 모르는 코드는 원문 그대로(데몬이 새 코드를 보내도 거짓말하지 않는다). */
 export function automationReasonText(reason: string | null | undefined, t: TFunc): string | null {
   if (reason == null || reason === "") return null;
@@ -327,6 +345,8 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "ai-shell-changed":
     case "ai-input-cancelled":
     case "ai-input-changed":
+    case "ai-focus-changed":
+    case "ai-turn-cancelled":
     case "ai-session-ended":
     case "session-exited":
     case "session-gone":
@@ -352,6 +372,27 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "ai-auth":
     case "ai-rejected":
     case "ai-reconnected":
+    case "ai-approval":
+    case "rollout-started":
+    case "rollout-stopped":
+    case "rollout-promoted":
+    case "rollout-reverted":
+    case "version-published":
+    case "ai-sensitive":
+    case "ai-policy-blocked":
+    case "auto-authorized":
+    case "ai-duplicate":
+    case "ai-no-step":
+    case "audit-unavailable":
+    case "approval-interrupted":
+    case "multiline-unprotected":
+    case "submit-timeout":
+    case "fields-applied":
+    case "fields-undone":
+    case "approved":
+    case "rejected":
+    case "undone":
+    case "released":
     case "initializing":
       return t(`automation.reason.${reason}`);
     default:
@@ -381,11 +422,20 @@ export function aiConnectionPauseReason(target: AutomationTargetState): "ai-auth
   return target.phase === "paused" && (reason === "ai-auth" || reason === "ai-rejected" || reason === "ai-quota") ? reason : null;
 }
 
+/** 데몬이 예약한 한도 복구 시각. 다른 멈춤·보류의 시각은 재연결 약속이 아니다. */
+export function scheduledQuotaRetryAt(target: AutomationTargetState): number | null {
+  const waiting = target.review_status !== "pending" && target.review_status !== "partial"
+    && ((target.phase === "paused" && target.reason_code === "ai-quota")
+      || (target.phase === "held" && target.reason_code === "cli-quota"));
+  return waiting ? target.next_fire_at_ms ?? null : null;
+}
+
 /** 사용자가 직접 확인해야 하는 대상인지(일시적인 자동 대기는 제외). */
 export function targetNeedsAttention(target: AutomationTargetState): boolean {
   return aiConnectionPauseReason(target) !== null
     || (target.phase === "held" && holdNeedsAttention(target.reason_code))
-    || (target.phase === "paused" && target.reason_code === "cli-draft");
+    || (target.phase === "paused" && (target.reason_code === "cli-draft" || target.reason_code === "ai-approval"
+      || target.review_status === "partial"));
 }
 
 /**
@@ -450,6 +500,33 @@ export function isLiveRule(rule: AutomationRule): boolean {
   return rule.status !== "ended";
 }
 
+/** 데몬이 생략한 기본값과 대상·필터의 순서가 달라도 같은 규칙으로 본다.
+ * pause_on_user_input과 resume_after_input_ms는 실행에 쓰이지 않는 구버전 필드다. */
+export function ruleCreationKey(spec: AutomationSpec): string {
+  const trigger = spec.trigger;
+  return JSON.stringify([
+    spec.name,
+    spec.priority ?? 0,
+    spec.target.kind === "all" ? "all" : [...spec.target.session_ids].sort(),
+    spec.agents == null ? null : [...spec.agents].sort(),
+    trigger.kind,
+    trigger.kind === "every" ? trigger.interval_ms : trigger.kind === "idle" ? trigger.quiet_ms
+      : trigger.kind === "output" ? trigger.phrase : null,
+    spec.text, spec.steps,
+    spec.writer?.goal ?? null, spec.writer?.continuous ?? false, spec.protected ?? false, spec.submit,
+    spec.stop_phrase, spec.max_fires, spec.stall_limit, spec.end_at_ms,
+  ]);
+}
+
+export function matchingRule(rules: readonly AutomationRule[], spec: AutomationSpec): AutomationRule | undefined {
+  const key = ruleCreationKey(spec);
+  return rules.find(rule => isLiveRule(rule) && ruleCreationKey(rule.spec) === key);
+}
+
+export function matchingAiRule(rules: readonly AutomationRule[], spec: AutomationSpec): AutomationRule | undefined {
+  return spec.writer ? matchingRule(rules, spec) : undefined;
+}
+
 /** 한 터미널에 대한 규칙들의 요약 — pane 헤더 배지가 쓴다. */
 export interface PaneAutomationSummary {
   /** 이 터미널을 겨누는 실행 중인 규칙 수(끝난 대상 제외). */
@@ -478,6 +555,51 @@ export function paneAutomationSummary(
     }
   }
   return summary;
+}
+
+export type GlobalAutomationKind = "none" | "running" | "paused" | "review" | "held" | "unconfirmed";
+
+export interface GlobalAutomationSummary {
+  kind: GlobalAutomationKind;
+  n: number;
+  running: number;
+  paused: number;
+  review: number;
+  attention: number;
+  unconfirmed: number;
+}
+
+export function globalAutomationSummary(
+  rules: readonly AutomationRule[],
+  unconfirmed = 0,
+): GlobalAutomationSummary {
+  let running = 0;
+  let paused = 0;
+  let review = 0;
+  let attention = 0;
+  for (const rule of rules) {
+    if (rule.status === "ended") continue;
+    if (rule.status === "active" && (rule.targets.length === 0 || rule.targets.some(target => target.phase !== "done"))) {
+      running += 1;
+    }
+    if (rule.status === "paused") paused += 1;
+    for (const target of rule.targets) {
+      if (target.phase === "done") continue;
+      if (target.review_status === "pending" || target.reason_code === "ai-approval") review += 1;
+      if (targetNeedsAttention(target)) attention += 1;
+    }
+  }
+  const kind: GlobalAutomationKind = unconfirmed > 0 ? "unconfirmed"
+    : running === 0 && paused > 0 ? "paused"
+      : review > 0 ? "review"
+        : attention > 0 ? "held"
+          : running > 0 ? "running"
+            : paused > 0 ? "paused" : "none";
+  const n = kind === "running" ? running
+    : kind === "paused" ? paused
+      : kind === "review" ? review
+        : kind === "held" || kind === "unconfirmed" ? (kind === "held" ? attention : unconfirmed) : 0;
+  return { kind, n, running, paused, review, attention, unconfirmed };
 }
 
 /** 간격 입력(값 + 단위)을 ms로. */

@@ -1,5 +1,9 @@
 //! Restore resource reservations; this never adopts a process or sends a signal.
-use super::{persistence::same_launch, ExecLedger, ExecSupervisor, ReservedExec};
+use super::{
+    persistence::{same_launch, RecoveryClock},
+    ExecLedger, ExecSupervisor,
+};
+use std::time::Duration;
 use std::{collections::HashMap, io};
 use term_contracts::mission::types::{ExecRecord, ExecState};
 
@@ -37,11 +41,22 @@ fn compatible(previous: &ExecRecord, current: &ExecRecord) -> bool {
 impl ExecLedger {
     pub(super) fn require_recovery(&self) {
         self.lock().recovery_ready = false;
+        self.resources.set_recovering(true);
     }
 
+    #[cfg(test)]
     fn apply_recovery(&self, records: Vec<ExecRecord>) -> io::Result<usize> {
+        self.restore_records(records, &HashMap::new())
+    }
+
+    fn restore_records(
+        &self,
+        records: Vec<ExecRecord>,
+        clocks: &HashMap<term_contracts::mission::types::Id, RecoveryClock>,
+    ) -> io::Result<usize> {
         let mut state = self.lock();
         state.recovery_ready = false;
+        self.resources.set_recovering(true);
         let mut next = HashMap::new();
         for record in records {
             if record.state == ExecState::Exited && record.ended_at.is_none() {
@@ -73,18 +88,25 @@ impl ExecLedger {
             if record.state == ExecState::Exited {
                 state.reservations.remove(&record.id);
             } else {
-                state.reservations.insert(
-                    record.id.clone(),
-                    ReservedExec {
-                        reservation_bytes: record.resource_policy.reservation_bytes.get(),
-                        cpu_slots: record.resource_policy.cpu_slots,
-                    },
-                );
+                state
+                    .reservations
+                    .entry(record.id.clone())
+                    .or_insert_with(|| {
+                        let lease = self
+                            .resources
+                            .restore_lease((&record.resource_policy).into());
+                        if let Some(clock) = clocks.get(&record.id) {
+                            lease.begin_execution(Some(Duration::from_millis(clock.limit_ms)));
+                            lease.restore_elapsed(Duration::from_millis(clock.spent_ms));
+                        }
+                        lease
+                    });
             }
         }
         next.retain(|_, record| record.state != ExecState::Exited);
         state.recovered = next;
         state.recovery_ready = true;
+        self.resources.set_recovering(false);
         Ok(state.recovered.len())
     }
 
@@ -115,7 +137,24 @@ impl ExecSupervisor {
                 return Err(error);
             }
         };
-        self.inner.ledger.apply_recovery(records)
+        // Do storage reads before taking either ledger lock. A failed
+        // snapshot leaves all previous owners intact and closes admission.
+        let mut clocks = HashMap::new();
+        for record in &records {
+            if record.state != ExecState::Exited && !previous.contains(&record.id) {
+                match self.inner.persistence.recovery_clock(record) {
+                    Ok(Some(clock)) => {
+                        clocks.insert(record.id.clone(), clock);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.inner.ledger.require_recovery();
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        self.inner.ledger.restore_records(records, &clocks)
     }
 }
 
@@ -223,6 +262,29 @@ mod tests {
             );
             denied(admit(&ledger, &host), reason);
         }
+    }
+
+    #[test]
+    fn exhausted_recovery_keeps_its_clock_and_slot_until_exit_proof() {
+        let ledger = ExecLedger::new(config());
+        let mut old = record();
+        old.state = ExecState::Spawned;
+        let clocks = HashMap::from([(
+            old.id.clone(),
+            RecoveryClock {
+                limit_ms: 500,
+                spent_ms: 501,
+            },
+        )]);
+        ledger.restore_records(vec![old.clone()], &clocks).unwrap();
+        ledger.apply_recovery(vec![old.clone()]).unwrap();
+        let usage = ledger.usage(&old.id).unwrap();
+        assert!(usage.expired && usage.wall_time >= Duration::from_millis(501));
+        assert!(!ledger.release(&old.id));
+        old.state = ExecState::Exited;
+        old.ended_at = Some("2026-09-16T00:00:00Z".into());
+        ledger.apply_recovery(vec![old]).unwrap();
+        assert_eq!(ledger.active_count(), 0);
     }
 
     #[test]

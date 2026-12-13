@@ -23,7 +23,7 @@ export const HOST_WAIT_POLL_MS = 5_000;
 const DISK_WAIT = "WAIT_DISK_HEADROOM";
 
 export interface HostWait {
-  reason: QueueReason | typeof DISK_WAIT;
+  reason: QueueReason | typeof DISK_WAIT | "WAIT_SLO_COST" | "WAIT_SLO_THROUGHPUT" | "WAIT_SLO_MEMORY" | "WAIT_SLO_QUALITY";
   /** 판정이 센 실행 수. */
   runningManaged: number | null;
   /** 붙잡힌 실행의 예약 크기. 디스크 대기에서는 바닥. */
@@ -49,6 +49,10 @@ export function hostWaitOf(info: unknown): HostWait | null {
 /** 대기 사유 문구 — `host`는 그 사유를 알린 호스트의 표본(안전 여유 계산용). */
 export function hostWaitText(wait: HostWait | null, host: HostSample | null): string | null {
   if (!wait) return null;
+  if (wait.reason === "WAIT_SLO_COST") return t("monitor.queue.sloCost");
+  if (wait.reason === "WAIT_SLO_THROUGHPUT") return t("monitor.queue.sloThroughput");
+  if (wait.reason === "WAIT_SLO_MEMORY") return t("monitor.queue.sloMemory");
+  if (wait.reason === "WAIT_SLO_QUALITY") return t("monitor.queue.sloQuality");
   if (wait.reason === DISK_WAIT) {
     return t("monitor.queue.diskHeadroom", { floor: formatGiB(wait.needBytes), free: formatGiB(wait.freeBytes) });
   }

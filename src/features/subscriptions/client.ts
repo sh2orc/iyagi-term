@@ -9,7 +9,13 @@ export const SUBSCRIPTION_REFRESH_EVENT = "iyagi-subscription-refresh";
  * 자동 주기 갱신은 캐시를 그대로 쓴다.
  */
 export async function refreshSubscriptionUsage(options: { force?: boolean } = {}): Promise<ProviderUsage[]> {
-  if (!isTauri()) return [];
+  if (!isTauri()) {
+    if (!import.meta.env.DEV) return [];
+    const preview = window as unknown as {
+      __mockSubscriptionUsage?: () => ProviderUsage[] | Promise<ProviderUsage[]>;
+    };
+    return preview.__mockSubscriptionUsage?.() ?? [];
+  }
   return options.force
     ? tauriIpcAdapter.invoke<ProviderUsage[]>("subscription_usage_refresh", { force: true })
     : tauriIpcAdapter.invoke<ProviderUsage[]>("subscription_usage_refresh");

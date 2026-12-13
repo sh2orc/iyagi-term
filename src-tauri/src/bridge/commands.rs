@@ -65,6 +65,20 @@ pub fn is_allowed_method(method: &str) -> bool {
             | methods::SCHEDULE_LIST
             | methods::SCHEDULE_CANCEL
             | methods::AUTOMATION_CREATE
+            | methods::AUTOMATION_CREATE_PROTECTED
+            | methods::AUTOMATION_UPDATE_PROTECTED
+            | methods::AUTOMATION_HISTORY
+            | methods::AUTOMATION_VERSIONS
+            | methods::AUTOMATION_HEALTH
+            | methods::TERMINAL_PROJECT
+            | methods::TERMINAL_PALETTE
+            | methods::AUTOMATION_FIELDS
+            | methods::AUTOMATION_CONTEXT
+            | methods::AUTOMATION_PROVIDERS
+            | methods::AUTOMATION_DIAGNOSTICS
+            | methods::AUTOMATION_QUALITY
+            | methods::AUTOMATION_HISTORY_QUERY
+            | methods::AUTOMATION_HISTORY_MANAGE
             | methods::AUTOMATION_LIST
             | methods::AUTOMATION_UPDATE
             | methods::AUTOMATION_DELETE
@@ -85,6 +99,7 @@ pub fn is_allowed_method(method: &str) -> bool {
             | methods::REMOTE_ENABLE
             | methods::REMOTE_DISABLE
             | methods::REMOTE_PAIR_BEGIN
+            | methods::REMOTE_PAIR_CANCEL
             | methods::REMOTE_DEVICES
             | methods::REMOTE_REVOKE
             | methods::HOST_INFO
@@ -812,6 +827,20 @@ mod tests {
         assert!(is_allowed_method("schedule.cancel"));
         // Automation rules: the page creates, lists, edits, and deletes them.
         assert!(is_allowed_method("automation.create"));
+        assert!(is_allowed_method("automation.create_protected"));
+        assert!(is_allowed_method("automation.update_protected"));
+        assert!(is_allowed_method("automation.history"));
+        assert!(is_allowed_method("automation.quality"));
+        assert!(is_allowed_method("automation.versions"));
+        assert!(is_allowed_method("automation.health"));
+        assert!(is_allowed_method("terminal.project"));
+        assert!(is_allowed_method("terminal.palette"));
+        assert!(is_allowed_method("automation.fields"));
+        assert!(is_allowed_method("automation.context"));
+        assert!(is_allowed_method("automation.providers"));
+        assert!(is_allowed_method("automation.diagnostics"));
+        assert!(is_allowed_method("automation.history_query"));
+        assert!(is_allowed_method("automation.history_manage"));
         assert!(is_allowed_method("automation.list"));
         assert!(is_allowed_method("automation.update"));
         assert!(is_allowed_method("automation.delete"));

@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 import { MobileTerminal } from "./MobileTerminal";
 import { TerminalRegistry, type TerminalLike } from "../terminal/registry";
+import { currentPlatform } from "../terminal/shortcuts";
 import { RpcClientError, type DaemonClient, type DaemonEvent } from "../daemon/client";
 import type { InputParams } from "../../generated/InputParams";
 import type { AttachParams } from "../../generated/AttachParams";
@@ -21,6 +22,67 @@ function terminalLike(): TerminalLike {
 }
 
 describe("MobileTerminal draft", () => {
+  it("명령 모달에서 Tab을 순환하고 Esc나 뒤로 가기로 닫으면 실제 호출 위치로 돌아간다", async () => {
+    const client = {
+      events: { subscribe: () => ({ dispose: () => undefined }) },
+      sessionAttach: async () => ({ epoch: "epoch", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 }),
+      sessionAck: vi.fn(), sessionUnsubscribe: vi.fn(), sessionDetach: vi.fn(async () => ({ detached: true })),
+      sessionInput: vi.fn(),
+    } as unknown as DaemonClient;
+    const registry = new TerminalRegistry({ createTerminal: terminalLike, createDom: () => document.createElement("div") });
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    const onClose = vi.fn();
+    const key = (key: string, init: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
+      act(() => { document.activeElement!.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    const previous = useDraftStore.getState().storage;
+    useDraftStore.setState({ storage: "ready" });
+    try {
+      await act(async () => root.render(<MobileTerminal client={client} hostName="host" title="sh"
+        sessionId="session" writer registry={registry} onClose={onClose} />));
+      const editor = host.querySelector<HTMLTextAreaElement>(".mobile-input textarea")!;
+      const opener = host.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]')!;
+      editor.focus();
+      act(() => { opener.click(); });
+      const dialog = host.querySelector<HTMLDialogElement>("dialog[open]")!;
+      expect(opener.getAttribute("aria-controls")).toBe(dialog.id);
+      expect(opener.getAttribute("aria-expanded")).toBe("true");
+      expect(dialog.getAttribute("aria-modal")).toBe("true");
+      expect(dialog.getAttribute("aria-label")).toBe(t("palette.aria"));
+      const search = dialog.querySelector<HTMLInputElement>('[role="combobox"]')!;
+      expect(document.activeElement).toBe(search);
+      expect(dialog.querySelector("label")?.htmlFor).toBe(search.id);
+      expect(key("Escape", { isComposing: true })).toBe(false);
+      expect(dialog.open).toBe(true);
+      const back = dialog.querySelector<HTMLButtonElement>('[aria-keyshortcuts="Escape"]')!;
+      const last = Array.from(dialog.querySelectorAll("button")).at(-1)!;
+      back.focus();
+      expect(key("Tab", { shiftKey: true })).toBe(true);
+      expect(document.activeElement).toBe(last);
+      expect(key("Tab")).toBe(true);
+      expect(document.activeElement).toBe(back);
+      expect(key("Escape")).toBe(true);
+      expect(host.querySelector("dialog")).toBeNull();
+      expect(document.activeElement).toBe(opener);
+      expect(opener.getAttribute("aria-expanded")).toBe("false");
+      expect(opener.hasAttribute("aria-controls")).toBe(false);
+      editor.focus();
+      const mac = currentPlatform() === "darwin";
+      expect(key("k", { code: "KeyK", ctrlKey: !mac, metaKey: mac })).toBe(true);
+      act(() => { host.querySelector<HTMLButtonElement>("dialog > button")!.click(); });
+      expect(document.activeElement).toBe(editor);
+      expect(onClose).not.toHaveBeenCalled();
+      expect(client.sessionInput).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+      useDraftStore.setState({ storage: previous });
+      host.remove();
+    }
+  });
+
   it("ignores replay requests for the previous epoch after reconnecting", async () => {
     let emit: ((event: DaemonEvent) => void) | undefined;
     let count = 0;
@@ -122,7 +184,11 @@ describe("MobileTerminal draft", () => {
       expect(new TextDecoder().decode(base64ToBytes(guarded.mock.calls[0][0].data_b64))).toBe("do something\r");
       expect(input).not.toHaveBeenCalled();
       if (message) {
-        expect(host.querySelector('[role="alert"]')?.textContent).toBe(t(message));
+        const alert = host.querySelector('[role="alert"]')!;
+        expect(alert.textContent).toBe(t(message));
+        for (const control of host.querySelectorAll('.mobile-input textarea, .mobile-input button[type="submit"]')) {
+          expect(control.getAttribute("aria-describedby")!.split(" ")).toContain(alert.id);
+        }
         expect(host.querySelector("textarea")?.value).toBe("do something");
       } else {
         expect(host.querySelector('[role="alert"]')).toBeNull();
@@ -161,6 +227,13 @@ describe("MobileTerminal draft", () => {
     });
     const textarea = host.querySelector("textarea")!;
     expect(textarea.value).toBe("echo 한글");
+    const label = host.querySelector<HTMLLabelElement>(".mobile-input label")!;
+    expect(label.htmlFor).toBe(textarea.id);
+    expect(label.textContent).toBe(t("mobile.inputLabel"));
+    const storage = host.querySelector('.mobile-input small[role="status"]')!;
+    const send = host.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(textarea.getAttribute("aria-describedby")).toBe(storage.id);
+    expect(send.getAttribute("aria-describedby")).toBe(storage.id);
     expect(inputs).toHaveLength(0);
 
     await act(async () => {
@@ -169,6 +242,8 @@ describe("MobileTerminal draft", () => {
     });
     expect(inputs).toHaveLength(1);
     expect(new TextDecoder().decode(base64ToBytes(inputs[0].data_b64))).toBe("echo 한글\r");
+    expect(textarea.hasAttribute("aria-describedby")).toBe(false);
+    expect(send.hasAttribute("aria-describedby")).toBe(false);
     await act(async () => root.unmount());
     host.remove();
   });

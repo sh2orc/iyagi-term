@@ -17,7 +17,7 @@ for (const gpu of [false, true]) {
       const registry = new TerminalRegistry({
         createTerminal: setup.createDefaultTerminalFactory({ platform: "darwin" }),
         createFitAddon: setup.createDefaultFitAddon,
-        createRenderer: gpu ? setup.createWebglRenderer : undefined,
+        createRenderer: gpu ? await setup.loadWebglRenderer() : undefined,
         createResizeObserver: setup.browserResizeObserverFactory,
       });
       const panes = await Promise.all(["left", "right"].map(async (id) => {

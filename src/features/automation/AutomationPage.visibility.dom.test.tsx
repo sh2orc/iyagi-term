@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { act } from "react";
+import { act, Profiler } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import type { AutomationRule } from "../../generated/AutomationRule";
+import * as i18n from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { useScheduleStore } from "../schedule/scheduleStore";
 import { useAutomationStore } from "./automationStore";
@@ -17,6 +18,7 @@ afterEach(() => {
   container = null;
   useAutomationStore.setState({ rules: [], history: [], loaded: false, unsupported: false, error: null, draft: null });
   useScheduleStore.setState({ items: [], loaded: false, loadError: false });
+  Reflect.deleteProperty(document, "hidden");
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -25,8 +27,11 @@ afterEach(() => {
 it("창이 숨겨지면 목록 조회와 카운트다운을 멈추고 다시 보일 때 즉시 갱신한다", async () => {
   vi.useFakeTimers();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  // 폼과 규칙 카드의 번역 횟수로 카운트다운 밖의 렌더링을 감지한다.
+  const translate = vi.fn(i18n.t);
+  vi.spyOn(i18n, "useI18n").mockReturnValue({ language: "ko", t: translate });
   let hidden = false;
-  vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
   const rule: AutomationRule = {
     rule_id: "r-1", status: "active", created_at_ms: 1, updated_at_ms: 1, ended_reason: null,
     spec: { name: "nudge", target: { kind: "all" }, agents: [], trigger: { kind: "idle", quiet_ms: 300_000 },
@@ -35,7 +40,7 @@ it("창이 숨겨지면 목록 조회와 카운트다운을 멈추고 다시 보
   };
   const automationList = vi.fn(async () => ({ rules: [rule], history: [] }));
   const scheduleList = vi.fn(async () => []);
-  const client = { automationList, scheduleList } as unknown as AutomationPageClient;
+  const client = { automationList, scheduleList, automationAiGet: async () => ({ config: null }) } as unknown as AutomationPageClient;
   useWorkbenchStore.setState({ tabs: [], panes: {}, page: "automation", automationLeafId: null, modal: null });
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -50,6 +55,9 @@ it("창이 숨겨지면 목록 조회와 카운트다운을 멈추고 다시 보
   expect(initialRuleCalls).toBe(1);
   expect(initialScheduleCalls).toBe(1);
 
+  expect(translate).toHaveBeenCalledWith("automation.form.target");
+  expect(translate).toHaveBeenCalledWith("automation.protection.off");
+  translate.mockClear();
   hidden = true;
   await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
   await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
@@ -70,8 +78,42 @@ it("창이 숨겨지면 목록 조회와 카운트다운을 멈추고 다시 보
   expect(scheduleList).toHaveBeenCalledTimes(initialScheduleCalls + 2);
   expect(countdown()).not.toBe(resumed);
 
+  expect(translate).not.toHaveBeenCalledWith("automation.form.target");
+  expect(translate).not.toHaveBeenCalledWith("automation.protection.off");
+
+  // AI 목표를 입력하는 동안에도 기존 규칙 카드는 유지한다.
+  await act(async () => { container!.querySelector<HTMLButtonElement>(".automation-ai-intro button")!.click(); });
+  const goal = container.querySelector<HTMLTextAreaElement>("#automation-goal")!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(goal, "검토");
+    goal.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(useAutomationStore.getState().draft?.goal).toBe("검토");
+  expect(translate).not.toHaveBeenCalledWith("automation.protection.off");
+
   act(() => root?.unmount());
   root = null;
   await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
   expect(automationList).toHaveBeenCalledTimes(initialRuleCalls + 2);
+});
+
+it("화면에 카운트다운이 없고 응답이 같으면 10초 동안 폼을 다시 그리지 않는다", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const automationList = vi.fn(async () => ({ rules: [], history: [] }));
+  const scheduleList = vi.fn(async () => []);
+  const client = { automationList, scheduleList } as unknown as AutomationPageClient;
+  useWorkbenchStore.setState({ tabs: [], panes: {}, page: "automation", automationLeafId: null, modal: null });
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  const render = vi.fn();
+  await act(async () => {
+    root!.render(<Profiler id="automation" onRender={render}><AutomationPage client={client} /></Profiler>);
+  });
+  render.mockClear();
+  await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+  expect(automationList).toHaveBeenCalledTimes(6);
+  expect(scheduleList).toHaveBeenCalledTimes(6);
+  expect(render).not.toHaveBeenCalled();
 });

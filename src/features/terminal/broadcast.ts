@@ -22,6 +22,7 @@ const REPORT_FINALS = new Set(["R", "c", "n", "t"]);
 
 /** xterm의 ANSI/DEC 모드 질의 응답(DECRPM). onData 배분에서만 사용한다. */
 export function isTerminalModeReport(data: string): boolean {
+  // eslint-disable-next-line no-control-regex -- Recognize the terminal escape sequence for a mode report.
   return /^\x1b\[\??\d+;[0-4]\$y$/.test(data);
 }
 

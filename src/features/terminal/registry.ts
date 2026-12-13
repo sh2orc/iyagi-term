@@ -70,6 +70,7 @@ export interface TerminalLike extends ViewportTerminal {
   dispose(): void;
   /** Clear parser/screen state before a full journal replay. */
   reset?(): void;
+  onScroll?(callback: () => void): { dispose(): void };
   onData(callback: (data: string) => void): { dispose(): void };
   hasSelection(): boolean;
   getSelection(): string;
@@ -193,6 +194,8 @@ export interface RegistryDeps {
   createDom?: DomFactory;
   /** 보이는 pane에 붙일 렌더러(WebGL). 없으면 DOM 렌더러. */
   createRenderer?: RendererFactory;
+  /** 첫 표시 때 비동기로 읽는다. 이미 createRenderer가 있으면 호출하지 않는다. */
+  loadRenderer?: () => Promise<RendererFactory | null>;
   /** 렌더러 사용 여부의 초기값(설정 `gpuRenderer`; 기본 켬). */
   rendererEnabled?: boolean;
   /**
@@ -370,14 +373,15 @@ class RegistryEntryImpl implements RegistryEntry {
    * 물러난다 — WebGL이 없다고 터미널이 멈추면 안 된다(04-ui §4).
    */
   syncRenderer(): void {
-    const wanted = this.mounted && this.registry.rendererEnabled && !!this.deps.createRenderer;
-    if (!wanted) {
+    if (!this.mounted || !this.registry.rendererEnabled) {
       this.dropRenderer();
       return;
     }
     if (this.renderer) return;
+    const create = this.registry.rendererForMount();
+    if (!create) return;
     try {
-      this.renderer = this.deps.createRenderer?.(this.terminal, {
+      this.renderer = create(this.terminal, {
         onDead: () => {
           // 컨텍스트를 잃어 내부에서 폐기됐다 — 래퍼를 비워 다음 mount/syncRenderer가
           // WebGL을 다시 만들 수 있게 한다. 즉시 재생성하지 않고(실패 루프 방지)
@@ -779,8 +783,37 @@ export class TerminalRegistry {
   /** 위 타이머가 겨눈 만료 시각(Date.now 기준). 같은 시각이면 다시 걸지 않는다. */
   private hiddenSweepAt: number | null = null;
 
+  private rendererFactory: RendererFactory | null | undefined;
+  private loadingRenderer = false;
+
   constructor(private readonly deps: RegistryDeps) {
     this.rendererEnabled = deps.rendererEnabled ?? true;
+    this.rendererFactory = deps.createRenderer;
+  }
+
+  /** 여러 pane의 최초 요청을 합친다. null은 GPU 미지원, undefined는 아직 읽지 않은 상태다. */
+  rendererForMount(): RendererFactory | null | undefined {
+    if (this.rendererFactory === undefined && !this.loadingRenderer && this.deps.loadRenderer) {
+      void this.prepareRenderer(this.deps.loadRenderer);
+    }
+    return this.rendererFactory;
+  }
+
+  private async prepareRenderer(load: NonNullable<RegistryDeps["loadRenderer"]>): Promise<void> {
+    this.loadingRenderer = true;
+    try {
+      this.rendererFactory = await load();
+    } catch {
+      // 로드 실패 시 DOM을 유지하고 다음 탭 표시나 GPU 재활성화 때만 다시 시도한다.
+      return;
+    } finally {
+      this.loadingRenderer = false;
+    }
+    if (!this.rendererFactory || !this.rendererEnabled) return;
+    // 요청 시점의 pane은 이미 닫히거나 숨겨졌을 수 있다. 현재 보이는 pane만 교체한다.
+    for (const entry of this.entries.values()) {
+      if (entry.mounted) entry.syncRenderer();
+    }
   }
 
   /** 설정 토글: 보이는 pane 전부에 즉시 반영한다(켜면 생성, 끄면 해제). */
@@ -960,7 +993,7 @@ export class TerminalRegistry {
   }
 
   disposeAll(): void {
-    for (const entry of [...this.entries.values()]) entry.dispose();
+    for (const entry of Array.from(this.entries.values())) entry.dispose();
     this.clearHiddenSweep();
   }
 

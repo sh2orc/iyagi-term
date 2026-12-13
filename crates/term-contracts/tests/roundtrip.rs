@@ -102,6 +102,7 @@ fn sample_launch() -> LaunchRequest {
             cpu_max_cores: Some(2.0),
             pids_max: Some(128),
         },
+        max_duration_ms: None,
         claude_provider: None,
     }
 }

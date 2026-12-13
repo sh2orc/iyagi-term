@@ -5,7 +5,7 @@ import { TerminalRegistry, type TerminalLike } from "./registry";
 import { makeLeaf } from "./splitTree";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
 
-/** 화면 지우기 단축키(Cmd+K / Ctrl+Shift+K): 메뉴의 "화면 지우기"와 같은 조건으로 초점 창만 지운다. */
+/** 화면 지우기 단축키(Cmd+Shift+K / Ctrl+Shift+K): 메뉴의 "화면 지우기"와 같은 조건으로 초점 창만 지운다. */
 describe("SessionController — clear-terminal 단축키", () => {
   const clear = vi.fn();
   let controller: SessionController;

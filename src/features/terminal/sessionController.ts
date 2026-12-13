@@ -6,6 +6,9 @@
  */
 
 import { usePreferences } from "../../store/preferences";
+import type { TerminalProjects } from "../../store/terminalProjects";
+import { safeEnvironment } from "../../store/metadata";
+import { scrollToAnchor } from "./viewport";
 import { getWorkspaceSaveIssue, retryWorkspaceSave } from "../../store/workspaceStorage";
 import { JOURNAL_DISK_FLOOR_BYTES, SHELL_CPU_SLOTS, SHELL_RESERVATION_BYTES, validPlacementCpuSlots, validPlacementMemoryBytes, type PlacementArchitecture } from "./hostPlacement";
 import { RESERVED_LAUNCH_UNCERTAIN_MESSAGE, ReservedLaunchUncertainError } from "./reservedLaunchSafety";
@@ -55,6 +58,7 @@ import {
   INTERVENTION_CONTEXT_LENGTH,
   PatternCooldown,
 } from "./interventionPatterns";
+import { MCODE_STATUS_TAIL, parseMcodeStatusLine, reportsMcodeStatusProtocol, type McodeStatus } from "./mcodeStatus";
 import type { SessionSearchResult } from "../../generated/SessionSearchResult";
 import {
   MAX_PANES_PER_TAB,
@@ -95,7 +99,7 @@ import {
 import { workloadStateText } from "../monitor/statusStrings";
 import { workloadListTitle } from "../workloads/workloadTitle";
 import { paneAutomationSummary } from "../automation/automationSpec";
-import { useAutomationStore } from "../automation/automationStore";
+import { pauseAllActiveRules, useAutomationStore } from "../automation/automationStore";
 import { resourceHistory } from "../monitor/graphRing";
 import { clampFontSize, zoomFontSize, type ZoomStep } from "./zoom";
 import {
@@ -182,6 +186,7 @@ interface PaneLaunchOptions {
 }
 
 export interface ControllerDeps {
+  projects?: TerminalProjects;
   client: DaemonClient;
   hosts?: HostClientManager;
   registry: TerminalRegistry;
@@ -626,6 +631,8 @@ export class SessionController {
   /** 앱 시작 때 활성 탭 재생이 끝나기를 기다리며 미룬 pane 연결(leaf id별). */
   private readonly deferredAttaches = new Map<string, { leafId: string; sessionId: string; workloadId: string }>();
   /** 아직 재생이 끝나지 않은 활성 탭 pane(leaf id). 비면 미룬 연결을 시작한다. */
+  private readonly scrollListeners = new Map<string, { dispose(): void }>();
+  get projects() { return this.deps.projects; }
   private readonly foregroundReplays = new Set<string>();
   private deferredAttachTimer: ReturnType<typeof setTimeout> | null = null;
   private deferredAttachRun: Promise<void> | null = null;
@@ -636,6 +643,16 @@ export class SessionController {
   private readonly patternCooldown = new PatternCooldown();
   /** 세션별 출력 꼬리(청크 경계를 가로지르는 문구 매칭용). */
   private readonly patternTails = new Map<string, string>();
+  /** 세션별 mcode 상태줄 꼬리(청크 경계로 잘린 세그먼트를 이어 붙이는 용). */
+  private readonly mcodeTails = new Map<string, string>();
+  /** mcode가 상태 보고(OSC 7501)로 확인된 세션 — 세그먼트가 없는 상태줄도 읽는다. */
+  private readonly mcodeSessions = new Set<string>();
+  /**
+   * 스냅샷에서 되살린 mcode 값(세션별) — mcode가 확인될 때까지 보여 주지 않고
+   * 대기한다. 스냅샷이 뜬 뒤 mcode가 제목 비움 없이 강제 종료됐으면 그 값은
+   * 이미 지난 것이기 때문이다.
+   */
+  private readonly mcodeRestored = new Map<string, McodeStatus>();
   /**
    * 아직 store에 넣지 않은 동적 제목(leafId → 마지막 제목). 에이전트는 작업 중 스피너
    * 프레임마다 제목을 바꾸고(초당 약 10번), 저널 재생은 그 수천 프레임을 한 번에
@@ -684,6 +701,10 @@ export class SessionController {
     if (normalized === "local") return this.deps.client;
     if (!this.deps.hosts) throw new Error(`Remote host unavailable: ${normalized}`);
     return this.deps.hosts.get(normalized);
+  }
+
+  paletteClient(hostId?: string | null): DaemonClient | undefined {
+    try { return this.clientForHost(hostId); } catch { return undefined; }
   }
 
   private clientForPane(leafId: string): DaemonClient {
@@ -1021,7 +1042,9 @@ export class SessionController {
   /** Startup must await discovery before deciding to create a new shell. */
   restoreWorkspace(): Promise<void> {
     if (!this.restorePromise) {
-      this.restorePromise = this.restoreExistingSessions();
+      this.restorePromise = this.restoreExistingSessions().then(() => {
+        if (!this.disposed) this.projects?.watch(useWorkbenchStore.getState());
+      });
       // 실패한 promise를 cache에 두면 이후 호출이 영원히 같은 실패만 돌려준다 —
       // 실패를 알리고 cache를 비운다(붙지 못한 pane은 실패 오버레이로).
       this.restorePromise.catch((error) => {
@@ -1037,12 +1060,18 @@ export class SessionController {
   }
 
   private async restoreExistingSessions(): Promise<void> {
+    if (this.projects) {
+      const initial = useWorkbenchStore.getState();
+      const recovered = await this.projects.prepare(initial);
+      if (this.disposed) return;
+      if (recovered && initial.tabs === useWorkbenchStore.getState().tabs) useWorkbenchStore.setState(recovered);
+    }
     const savedPanes = Object.values(useWorkbenchStore.getState().panes);
     if (this.deps.hosts) await this.deps.hosts.ready;
     const hostIds = this.deps.hosts?.hostIds() ?? ["local"];
     const snapshots: Array<{ hostId: string; snapshot: Snapshot; queueVersion: number; client: DaemonClient }> = [];
     let firstError: unknown = null;
-    const results: Array<{ snapshot: Snapshot; client: DaemonClient; queueVersion: number } | { error: unknown }> = new Array(hostIds.length);
+    const results: Array<{ snapshot: Snapshot; client: DaemonClient; queueVersion: number } | { error: unknown }> = [];
     let nextHost = 0;
     const readHost = async () => {
       while (nextHost < hostIds.length) {
@@ -1238,6 +1267,7 @@ export class SessionController {
     const byWorkload = new Map(active.map(w => [JSON.stringify([workloadHostId(w), w.workload_id]), w]));
     const attach: Array<{ leafId: string; sessionId: string; workloadId: string }> = [];
     const autoResume: RestoredResume[] = [];
+    const priority = savedPanes.length > 32 ? this.activeTabLeafIds() : null;
     for (const pane of savedPanes) {
       if (this.disposed) return;
       if (this.pipelines.has(pane.viewId)) continue;
@@ -1252,6 +1282,12 @@ export class SessionController {
       if ((!pane.sessionId || !pane.workloadId) && !pane.resume) continue;
       const workload = pane.workloadId ? byWorkload.get(JSON.stringify([normalizeHostId(pane.hostId), pane.workloadId])) : null;
       if (!workload || (workload.session_id && workload.session_id !== pane.sessionId)) {
+        // A hidden ordinary journal can discover its resume record on exit
+        // after lazy attach. Do not issue one blocking lookup per historical tab.
+        if (priority && !priority.has(pane.leafId) && !pane.resume && pane.sessionId && pane.workloadId) {
+          attach.push({ leafId: pane.leafId, sessionId: pane.sessionId, workloadId: pane.workloadId });
+          continue;
+        }
         const resume = await this.findResumableSession(pane.workloadId, pane.sessionId, pane.resume, pane.hostId);
         if (this.disposed) return;
         if (useWorkbenchStore.getState().panes[pane.leafId]?.viewId !== pane.viewId) continue;
@@ -1294,7 +1330,8 @@ export class SessionController {
     // 않는다 — 나머지 복원(고아 탭·출력 재생)이 이 실행들 뒤에 줄 서지 않는다.
     if (autoResume.length > 0) this.resumeRestoredAgents(autoResume, true);
     const state = useWorkbenchStore.getState();
-    const known = new Set(Object.values(state.panes).map(p => p.sessionId));
+    const known = new Set(Object.values(state.panes).map(p => JSON.stringify([normalizeHostId(p.hostId), p.sessionId])));
+    const sessionKey = (w: WorkloadSummary) => JSON.stringify([workloadHostId(w), w.session_id]);
     const activeTabId = state.activeTabId, focusedLeafId = state.focusedLeafId;
     // 저장된 배치에 없는 살아 있는 세션(04-ui §4): 세션마다 탭 하나가 아니라
     // 작업 cwd별로 한 탭에 모은다(04-ui §2-5). 복원 시점에는 git 최상위를
@@ -1304,8 +1341,11 @@ export class SessionController {
     // whose pane may not know its session yet) arrived as an event: not adopted.
     const preexisting = new Set(snapshots.flatMap(({ hostId, snapshot }) =>
       snapshot.workloads.map((w) => JSON.stringify([hostId, w.workload_id]))));
-    const orphans = active.filter((w) => w.session_id && !known.has(w.session_id) &&
+    const candidates = active.filter((w) => w.session_id && !known.has(sessionKey(w)) &&
       preexisting.has(JSON.stringify([workloadHostId(w), w.workload_id])));
+    const available = this.projects && candidates.length ? await this.projects.unclaimed(candidates.map(sessionKey)) : null;
+    if (this.disposed) return;
+    const orphans = available ? candidates.filter(w => available.has(sessionKey(w))) : candidates;
     for (const group of groupOrphansByCwd(orphans)) {
       if (this.disposed) return;
       const leaves: SplitNode[] = [];
@@ -1313,10 +1353,10 @@ export class SessionController {
       for (const workload of group.workloads) {
         const sessionId = workload.session_id!;
         const leafId = this.uuid(), viewId = this.uuid();
-        const hostId = this.sessionHosts.get(sessionId) ?? "local";
+        const hostId = workloadHostId(workload);
         leaves.push(makeLeaf(leafId, viewId, sessionId, hostId));
         panes[leafId] = this.makePaneMeta(leafId, viewId, sessionId, workload.workload_id, workload.title, workload.cwd, hostId);
-        known.add(sessionId);
+        known.add(sessionKey(workload));
         attach.push({ leafId, sessionId, workloadId: workload.workload_id });
       }
       const tabId = this.uuid();
@@ -1330,7 +1370,7 @@ export class SessionController {
     }
     // Old daemons omit session IDs. Cached references still work, but absence
     // of IDs is not evidence that there are no existing sessions.
-    if (active.length > 0 && Object.keys(useWorkbenchStore.getState().panes).length === 0) {
+    if ((active.some(w => !w.session_id) || orphans.length > 0 || (available && this.projects?.failed())) && Object.keys(useWorkbenchStore.getState().panes).length === 0) {
       throw new Error(t("terminal.session.restoreUnavailable"));
     }
     for (const pane of attach) {
@@ -1344,13 +1384,16 @@ export class SessionController {
     // 그 pane이 보이게 될 때 붙인다.
     const visible = this.activeTabLeafIds();
     const foreground = attach.filter(pane => visible.has(pane.leafId));
-    const background = foreground.length > 0 ? attach.filter(pane => !visible.has(pane.leafId)) : [];
+    // Large projects keep hidden PTYs in the daemon. Visibility starts their
+    // replay on demand, without allocating hundreds of xterm instances.
+    const lazy = attach.length > 32;
+    const background = foreground.length > 0 || lazy ? attach.filter(pane => !visible.has(pane.leafId)) : [];
     for (const pane of background) this.deferredAttaches.set(pane.leafId, pane);
-    for (const pane of foreground) this.foregroundReplays.add(pane.leafId);
+    if (!lazy) for (const pane of foreground) this.foregroundReplays.add(pane.leafId);
     // 복원 중 새로 만든 pane(고아 탭)도 이 시점엔 존재한다 — 배경 tint를
     // 계산해 둔다(뷰는 attach 때 생기고 registry가 저장된 값을 적용한다).
     this.applyAllPaneBackgrounds();
-    for (const pane of foreground.length > 0 ? foreground : attach) {
+    for (const pane of foreground.length > 0 || lazy ? foreground : attach) {
       if (this.disposed) return;
       if (!useWorkbenchStore.getState().panes[pane.leafId]) {
         this.foregroundReplayDone(pane.leafId);
@@ -1361,7 +1404,7 @@ export class SessionController {
     }
     if (this.disposed) return;
     this.pruneReplaySnapshots();
-    if (this.deferredAttaches.size === 0) return;
+    if (lazy || this.deferredAttaches.size === 0) return;
     if (this.foregroundReplays.size === 0) {
       void this.flushDeferredAttaches();
     } else {
@@ -1602,6 +1645,7 @@ export class SessionController {
       this.clearAttachRetry(leafId);
       this.patternCooldown.clear(sessionId);
       this.patternTails.delete(sessionId);
+      this.dropMcodeTrust(sessionId);
       useWorkbenchStore.getState().paneInterventionBadge(leafId, false);
       useWorkbenchStore.getState().paneAgent(leafId, null);
       void this.updateExitedPaneResume(leafId);
@@ -1660,8 +1704,8 @@ export class SessionController {
     this.visibilitySub = null;
     this.resourcePrefsSub?.();
     this.resourcePrefsSub = null;
-    for (const leafId of [...this.healthyTimers.keys()]) this.cancelHealthyTimer(leafId);
-    for (const leafId of [...this.reattachBackoff.keys()]) this.clearReattachBackoff(leafId);
+    for (const leafId of Array.from(this.healthyTimers.keys())) this.cancelHealthyTimer(leafId);
+    for (const leafId of Array.from(this.reattachBackoff.keys())) this.clearReattachBackoff(leafId);
   }
 
   /**
@@ -1751,6 +1795,9 @@ export class SessionController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.projects?.dispose();
+    for (const listener of this.scrollListeners.values()) listener.dispose();
+    this.scrollListeners.clear();
     this.startupWorkloadChanges.clear();
     this.startupWorkloadClients.clear();
     this.startupUsageSamples.clear();
@@ -1794,6 +1841,9 @@ export class SessionController {
     this.pendingShellRecoveries.clear();
     this.recoveryOrigins.clear();
     this.patternTails.clear();
+    this.mcodeTails.clear();
+    this.mcodeSessions.clear();
+    this.mcodeRestored.clear();
     this.deps.registry.disposeAll();
   }
 
@@ -2158,6 +2208,17 @@ export class SessionController {
   private recoverFromInputFailure(viewId: string, sessionId: string, error: Error): void {
     if (this.disposed) return;
     const rejection = classifyInputRejection(error);
+    if (rejection === "unknown") {
+      const route = this.sessionIndex.get(sessionId);
+      if (route?.viewId !== viewId) return;
+      const pane = useWorkbenchStore.getState().panes[route.leafId];
+      if (pane?.sessionId !== sessionId || pane.viewId !== viewId) return;
+      if (inputIssueOf(sessionId) !== "unknown") {
+        setInputIssue(sessionId, "unknown");
+        this.toast(t("terminal.input.unknown", { title: pane.title }));
+      }
+      return;
+    }
     if (rejection !== "detached") {
       // 다시 붙어도 낫지 않는 거절: 버려진 입력의 원인을 pane에 보이고(멈춘
       // 프로그램·가드 일시정지) 로그에 남긴다 — 예전에는 흔적 없이 사라졌다.
@@ -2261,7 +2322,7 @@ export class SessionController {
       // 시작 복원이 실패했던 창이면 여기서 정지 알림의 기준을 잡는다.
       if (!this.guardBaselineSet) this.rememberGuardStates(snapshot.workloads);
       this.afterWorkloadsChanged(snapshot.workloads);
-      for (const [sessionId, ref] of [...this.sessionIndex]) {
+      for (const [sessionId, ref] of Array.from(this.sessionIndex)) {
         if (this.disposed) return;
         const pane = useWorkbenchStore.getState().panes[ref.leafId];
         if (!pane || normalizeHostId(pane.hostId) !== "local") continue;
@@ -2272,6 +2333,7 @@ export class SessionController {
         if (workload?.last_error_code === "DAEMON_RESTART") {
           this.liveSessions.delete(sessionId);
           this.daemonRestartedSessions.add(sessionId);
+          this.dropMcodeTrust(sessionId);
           useWorkbenchStore.getState().paneAgent(ref.leafId, null);
           useWorkbenchStore.getState().panePhase(ref.leafId, "exited", t("terminal.session.daemonRestarted"));
           await this.updateExitedPaneResume(ref.leafId);
@@ -2437,6 +2499,7 @@ export class SessionController {
           this.pipelines.get(ref.viewId)?.handleExit(event.payload);
           this.patternCooldown.clear(event.payload.session_id);
           this.patternTails.delete(event.payload.session_id);
+          this.dropMcodeTrust(event.payload.session_id);
           // 에이전트 마킹은 종료 처리로 지우기 전에 읽는다 — 이어서 열 대화가
           // 있을 수 있는 창인지 가르는 근거다(자동 닫기 판단).
           const before = useWorkbenchStore.getState().panes[ref.leafId];
@@ -2877,6 +2940,7 @@ export class SessionController {
    * 제외), 쿨다운으로 재발화를 막는다. 데스크톱 알림과 결합하지 않는다.
    */
   private handleOutputText(leafId: string, sessionId: string, text: string): void {
+    this.trackMcodeStatus(leafId, sessionId, text);
     if (!usePreferences.getState().interventionTextBadge) return;
     // 문구가 출력 청크 경계를 가로지를 수 있어 직전 꼬리와 이어서 본다.
     const tail = this.patternTails.get(sessionId) ?? "";
@@ -2889,6 +2953,80 @@ export class SessionController {
     if (!pattern) return;
     if (!this.patternCooldown.shouldReport(sessionId, pattern, Date.now())) return;
     useWorkbenchStore.getState().paneInterventionBadge(leafId, true);
+  }
+
+  /**
+   * mcode 상태줄에서 모델·effort를 읽어 pane에 싣는다(타이틀 표시용).
+   *
+   * 데몬이 mcode의 모델을 알려 주지 않으므로 화면에 그려진 값을 쓴다 —
+   * 개입 배지와 달리 설정과 무관하게 항상 본다. TUI가 프레임마다 다시
+   * 그리는 값이라 store는 값이 같으면 구독자를 깨우지 않는다.
+   */
+  private trackMcodeStatus(leafId: string, sessionId: string, text: string): void {
+    const tail = this.mcodeTails.get(sessionId) ?? "";
+    const combined = tail + text;
+    this.mcodeTails.set(
+      sessionId,
+      combined.length > MCODE_STATUS_TAIL ? combined.slice(-MCODE_STATUS_TAIL) : combined,
+    );
+    // mcode는 상태가 바뀔 때마다 상태 보고(OSC 7501)를 보내고 시작 직후에도
+    // 한 번 온다 — 이 세션이 mcode라는 확인 신호로 쓴다(화면을 떠날 때까지 유지).
+    if (!this.mcodeSessions.has(sessionId) && reportsMcodeStatusProtocol(combined)) {
+      this.mcodeSessions.add(sessionId);
+    }
+    const store = useWorkbenchStore.getState();
+    const pane = store.panes[leafId];
+    // 끝난 pane에는 싣지 않는다 — 재생이 끝난 세션의 마지막 프레임이 값을 되살리지 않게.
+    if (!pane || pane.phase === "exited") return;
+    // 다른 에이전트가 감지된 pane은 그 에이전트의 기록이 정본이다.
+    if (pane.agent && pane.agent.agent !== "mcode") return;
+    const trusted = this.mcodeSessions.has(sessionId) || pane.agent?.agent === "mcode";
+    // 확인 신호가 있으면 대기 중인 스냅샷 값을 싣는다(화면에서 읽은 값이 있으면 그게 이긴다).
+    if (trusted) this.applyRestoredMcodeStatus(leafId, sessionId);
+    const status = parseMcodeStatusLine(combined, { trusted });
+    if (!status) return;
+    store.paneMcodeStatus(leafId, status);
+  }
+
+  /**
+   * 동적 제목이 비워졌다 — mcode가 화면을 떠났다(종료·일시 중단). 상태줄에서
+   * 읽은 값과 mcode 확인을 내린다: 그 뒤에 다른 프로그램이 그린 `✦`를 mcode
+   * 것으로 읽지 않게.
+   */
+  private clearMcodeStatus(leafId: string, sessionId: string | null): void {
+    // 꼬리에 남은 이전 상태 보고(OSC 7501)가 신뢰를 되살리지 않게 같이 버린다.
+    this.dropMcodeTrust(sessionId);
+    useWorkbenchStore.getState().paneMcodeStatus(leafId, null);
+  }
+
+  /** mcode 확인(상태 보고·에이전트 감지)·꼬리·대기 값을 버린다. pane의 값은 건드리지 않는다. */
+  private dropMcodeTrust(sessionId: string | null): void {
+    if (!sessionId) return;
+    this.mcodeSessions.delete(sessionId);
+    this.mcodeTails.delete(sessionId);
+    this.mcodeRestored.delete(sessionId);
+  }
+
+  /**
+   * 대기 중인 스냅샷 값을 pane에 싣는다 — 이 세션이 mcode로 확인된 경우에만.
+   * 확인 전이면 그대로 두고, 다른 에이전트가 잡혔거나 끝난 세션이면 버린다.
+   */
+  private applyRestoredMcodeStatus(leafId: string, sessionId: string | null): void {
+    if (!sessionId) return;
+    const restored = this.mcodeRestored.get(sessionId);
+    if (!restored) return;
+    const pane = useWorkbenchStore.getState().panes[leafId];
+    const gone = !pane
+      || pane.sessionId !== sessionId
+      || pane.phase === "exited"
+      || (pane.agent != null && pane.agent.agent !== "mcode");
+    if (gone) {
+      this.mcodeRestored.delete(sessionId);
+      return;
+    }
+    if (!this.mcodeSessions.has(sessionId) && pane.agent?.agent !== "mcode") return;
+    this.mcodeRestored.delete(sessionId);
+    useWorkbenchStore.getState().paneMcodeStatus(leafId, restored);
   }
 
   /** 사용자가 pane을 보면 배지를 끈다(조용한 신호의 확인 동작). */
@@ -2925,6 +3063,15 @@ export class SessionController {
         }
         store.paneAgent(pane.leafId, next);
         if (next) rememberClaudeProvider(next);
+        // mcode가 확인되면 대기 중인 스냅샷 값을 싣고, 감지에서 사라졌으면(제목 비움 없는
+        // 강제 종료 포함) 값·신뢰·꼬리를 함께 내린다. 다른 에이전트가 잡히면 mcode 확인만 버린다.
+        if (next?.agent === "mcode") {
+          this.applyRestoredMcodeStatus(pane.leafId, pane.sessionId);
+        } else if (pane.agent?.agent === "mcode") {
+          this.clearMcodeStatus(pane.leafId, pane.sessionId);
+        } else if (next) {
+          this.dropMcodeTrust(pane.sessionId);
+        }
       }
       // 배경 tint는 변화 여부와 무관하게 항상 최신으로 맞춘다 — 뷰가 이후에
       // 만들어지는 경우(앱 복원·미뤄진 attach) registry가 저장된 값을 적용한다.
@@ -3661,7 +3808,7 @@ export class SessionController {
       profile_id: "shell",
       cwd,
       ...cleanShellCommand(platform, shell),
-      env_overrides: {},
+      env_overrides: shell?.agent ? {} : safeEnvironment(pane.environment),
       mode: "shell",
       executor: { kind: "local" },
       cols: grid?.cols ?? 80,
@@ -3773,10 +3920,17 @@ export class SessionController {
         return;
       }
       useWorkbenchStore.getState().paneSessionAssigned(leafId, outcome.session_id, outcome.workload_id);
-      if (reserved) useWorkbenchStore.setState((state) => {
+      // Record the renderer defaults set by term-pty plus explicit, safe
+      // overrides. Never inspect the daemon process environment or shell output.
+      if (reserved || this.projects) useWorkbenchStore.setState((state) => {
         const current = state.panes[leafId];
         return current?.viewId === pane.viewId
-          ? { panes: { ...state.panes, [leafId]: { ...current, reservedLaunchUncertain: false } } }
+          ? { panes: { ...state.panes, [leafId]: { ...current,
+            ...(reserved ? { reservedLaunchUncertain: false } : {}),
+            ...(this.projects && !resuming ? { environment: {
+              TERM: "xterm-256color", COLORTERM: "truecolor", ...safeEnvironment(request.env_overrides),
+            } } : {}),
+          } } }
           : state;
       });
       // 끝난 작업을 되살리는 실행이면 이 새 작업이 그 작업을 이어받는다(최근 종료에서 빠진다).
@@ -4452,9 +4606,24 @@ export class SessionController {
       useWorkbenchStore.getState().paneSessionAssigned(leafId, sessionId, workloadId);
     }
     const entry = this.deps.registry.acquire(pane.viewId);
+    const terminal = entry.terminal;
+    this.scrollListeners.get(pane.viewId)?.dispose();
+    let restoring = true;
+    const listener = terminal.onScroll?.(() => {
+      const buffer = terminal.buffer?.active;
+      if (restoring || buffer?.type !== "normal") return;
+      const offset = Math.max(0, buffer.baseY - buffer.viewportY);
+      const current = useWorkbenchStore.getState().panes[leafId];
+      if (current?.viewId !== pane.viewId || current.sessionId !== sessionId ||
+          (current.phase !== "live" && current.phase !== "exited") || (current.scrollOffset ?? 0) === offset) return;
+      useWorkbenchStore.setState(s => ({ panes: { ...s.panes, [leafId]: { ...current, scrollOffset: offset } } }));
+    });
+    if (listener) this.scrollListeners.set(pane.viewId, listener);
     useWorkbenchStore.getState().paneReplayTrimmed(leafId, null);
     // 앞선 pipeline이 모아 두다 버린 입력의 표시는 새 pipeline에 물려주지 않는다.
     useWorkbenchStore.getState().paneHeldInput(leafId, false);
+    // 이미 끝난 세션은 재생으로 화면만 되살린다 — 살아 있지 않으므로 상태줄 값은 싣지 않는다.
+    const finished = this.sessionKnownFinished(sessionId, workloadId ?? pane.workloadId);
     const pipeline = new SessionPipeline(
       {
         client: this.clientForPane(leafId),
@@ -4496,7 +4665,16 @@ export class SessionController {
         onReplayTrimmed: (droppedBytes) => useWorkbenchStore.getState().paneReplayTrimmed(leafId, droppedBytes),
         onModeChange: (mode, previous) => {
           if (this.disposed) return;
+          if (mode === "live" || mode === "exited") {
+            const buffer = terminal.buffer?.active;
+            const current = useWorkbenchStore.getState().panes[leafId];
+            if (restoring && current?.viewId === pane.viewId && current.scrollOffset && buffer?.type === "normal") {
+              scrollToAnchor(terminal, Math.max(0, buffer.baseY - current.scrollOffset));
+            }
+            restoring = false;
+          }
           if (mode === "replay") {
+            restoring = true;
             useWorkbenchStore.getState().panePhase(leafId, "replaying");
             // 다시 재생으로 들어갔다 — live로 버틴 시간 재기를 접는다.
             this.cancelHealthyTimer(leafId);
@@ -4545,6 +4723,9 @@ export class SessionController {
         },
         captureLocalInput: (data) => this.captureBroadcastToSiblings(leafId, data),
         onOutputText: (text) => this.handleOutputText(leafId, sessionId, text),
+        // 재생에서도 상태줄은 읽는다 — 앱을 다시 켠 뒤 idle인 mcode pane의 타이틀이
+        // 다음 프레임까지 비어 있지 않게(스냅샷에 실린 값은 그 뒤 레코드가 갱신한다).
+        onReplayText: finished ? undefined : (text) => this.trackMcodeStatus(leafId, sessionId, text),
       },
     );
     this.pipelines.set(pane.viewId, pipeline);
@@ -4555,12 +4736,13 @@ export class SessionController {
     // 작업이 이미 끝난 세션은 재생 뒤 live가 아니라 exited로 끝낸다. attach 응답에
     // `exited`가 없는 데몬(그 필드 이전 빌드)에서도 끝난 PTY가 입력을 받는 살아 있는
     // 창처럼 남지 않고, 이 재생을 기다리는 복구(새 셸로 잇기)도 이어진다.
-    if (this.sessionKnownFinished(sessionId, workloadId ?? pane.workloadId)) pipeline.markExited();
+    if (finished) pipeline.markExited();
     // OSC 0/2(동적 제목)·OSC 7(cwd) 보고(W1-3/4). 재생 중에 같은
     // 시퀀스가 다시 와도 값 설정이라 멱등이다 — 재접속 후 제목·cwd가
     // 저널 그대로 복원된다.
     registerTerminalReporting(entry.terminal, {
       onTitle: (title) => this.queueTerminalTitle(leafId, title),
+      onTitleCleared: () => this.clearMcodeStatus(leafId, sessionId),
       onCwd: (cwd) => {
         // OSC 7은 셸이 주는 대로 믿지 않는다 — 이 플랫폼의 절대 경로만
         // 다음 pane의 시작 cwd 후보로 기록한다(WSL의 /home/u는 버림).
@@ -4582,7 +4764,7 @@ export class SessionController {
       // 붙기 전에 한 번 재 둔다: 최신 fit이 attach 응답과 함께 곧바로 데몬에
       // 가도록(크기 기록이 저널 꼬리에 실려 재생이 끝나는 자리에서 바로 펴진다).
       entry.refit();
-      const snapshot = await this.loadReplaySnapshot(leafId, sessionId, entry.terminal);
+      const snapshot = await this.loadReplaySnapshot(leafId, sessionId, entry.terminal, finished);
       // 같은 PTY의 이전 view가 writer 자리를 반환한 뒤 새 view를 붙인다.
       const detach = this.pendingViewDetaches.get(sessionId);
       if (detach) await detach;
@@ -4618,11 +4800,17 @@ export class SessionController {
   // ------------------------------------------------------- replay snapshots
 
   /**
-   * 이 세션의 저장된 화면 스냅샷. 찾으면 직렬화에 담기지 않는 상태(OSC 제목, CLI의
-   * 다시 그리기 방식)를 먼저 되살린다 — 스냅샷이 쓰이지 않고 전체 재생으로 가더라도
-   * 같은 세션이 보고했던 값이다.
+   * 이 세션의 저장된 화면 스냅샷. 찾으면 직렬화에 담기지 않는 상태(OSC 제목, mcode
+   * 상태줄 값, CLI의 다시 그리기 방식)를 먼저 되살린다 — 스냅샷이 쓰이지 않고 전체
+   * 재생으로 가더라도 같은 세션이 보고했던 값이다. 이미 끝난 세션은 살아 있지 않으므로
+   * 상태줄 값은 되살리지 않는다.
    */
-  private async loadReplaySnapshot(leafId: string, sessionId: string, terminal: unknown): Promise<ReplaySnapshot | null> {
+  private async loadReplaySnapshot(
+    leafId: string,
+    sessionId: string,
+    terminal: unknown,
+    finished = false,
+  ): Promise<ReplaySnapshot | null> {
     const store = this.deps.replaySnapshots;
     if (!store || !this.deps.serializeTerminal) return null;
     let snapshot: ReplaySnapshot | null;
@@ -4634,6 +4822,13 @@ export class SessionController {
     if (!snapshot || this.disposed) return null;
     if (snapshot.terminalTitle && useWorkbenchStore.getState().panes[leafId]?.sessionId === sessionId) {
       useWorkbenchStore.getState().paneTerminalTitle(leafId, snapshot.terminalTitle);
+    }
+    // 스냅샷에 실린 mcode 상태줄 값 — 바로 보여 주지 않고, 이 세션에서 mcode가 확인될
+    // 때(에이전트 감지·상태 보고)까지 대기한다. 스냅샷이 뜬 뒤 mcode가 제목 비움 없이
+    // 강제 종료됐다면 그 값은 이미 지난 것이기 때문이다. 그 뒤 레코드는 재생 추적이 갱신한다.
+    if (!finished && snapshot.mcodeStatus && useWorkbenchStore.getState().panes[leafId]?.sessionId === sessionId) {
+      this.mcodeRestored.set(sessionId, snapshot.mcodeStatus);
+      this.applyRestoredMcodeStatus(leafId, sessionId);
     }
     if (snapshot.historyRebuilder && terminal && typeof terminal === "object") markHistoryRebuilder(terminal);
     return snapshot;
@@ -4715,6 +4910,7 @@ export class SessionController {
       data: snapshot.data,
       clearMark: snapshot.clearMark ?? 0,
       terminalTitle: pane?.terminalTitle ?? null,
+      mcodeStatus: pane?.mcodeStatus ?? null,
       historyRebuilder: snapshot.historyRebuilder,
       savedAt: now,
     }).catch(() => undefined);
@@ -4753,7 +4949,7 @@ export class SessionController {
   private captureHiddenWindowSnapshots(): Promise<void> {
     if (this.hiddenSnapshotRun) return this.hiddenSnapshotRun;
     this.hiddenSnapshotRun = (async () => {
-      for (const viewId of [...this.pipelines.keys()]) {
+      for (const viewId of Array.from(this.pipelines.keys())) {
         await yieldToEventLoop();
         if (this.disposed) return;
         void this.captureReplaySnapshot(viewId);
@@ -4770,7 +4966,7 @@ export class SessionController {
    */
   private async flushReplaySnapshots(timeoutMs = SNAPSHOT_QUIT_FLUSH_MS): Promise<void> {
     if (!this.deps.replaySnapshots || !this.deps.serializeTerminal) return;
-    for (const viewId of [...this.pipelines.keys()]) void this.captureReplaySnapshot(viewId, { ignoreInterval: true });
+    for (const viewId of Array.from(this.pipelines.keys())) void this.captureReplaySnapshot(viewId, { ignoreInterval: true });
     const pending = [...this.snapshotSaves];
     if (pending.length === 0) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -5029,6 +5225,7 @@ export class SessionController {
         [leafId]: {
           ...pane,
           viewId: newViewId,
+          scrollOffset: 0,
           sessionId: null,
           workloadId: null,
           phase: "starting",
@@ -5302,7 +5499,7 @@ export class SessionController {
     );
     if (leafIds.length === 0) {
       // 종료 확인이 필요한 일반 terminal이 없다: mission 숨김만 남는다 → 바로 실행.
-      for (const tab of [...useWorkbenchStore.getState().tabs]) {
+      for (const tab of Array.from(useWorkbenchStore.getState().tabs)) {
         useWorkbenchStore.getState().closeTab(tab.id);
       }
       return;
@@ -5389,6 +5586,7 @@ export class SessionController {
       if (current?.viewId !== pane.viewId || current.sessionId !== pane.sessionId || current.workloadId !== pane.workloadId) return;
       reservedCancelled = true;
     }
+    this.deferredAttaches.delete(leafId);
     this.pendingShellRecoveries.delete(leafId);
     this.recoveryOrigins.delete(leafId);
     // 닫는 자리에서 차례를 기다리던 이어서 열기는 띄우지 않는다.
@@ -5458,6 +5656,7 @@ export class SessionController {
     this.clearUnobservedActivity(sessionId, hostId);
     this.patternCooldown.clear(sessionId);
     this.patternTails.delete(sessionId);
+    this.dropMcodeTrust(sessionId);
     this.daemonRestartedSessions.delete(sessionId);
   }
 
@@ -5673,6 +5872,9 @@ export class SessionController {
     this.workloadSession.clear();
     this.liveSessions.clear();
     this.patternTails.clear();
+    this.mcodeTails.clear();
+    this.mcodeSessions.clear();
+    this.mcodeRestored.clear();
     useWorkbenchStore.setState({ tabs: [], panes: {}, activeTabId: null, focusedLeafId: null, modal: null });
   }
 
@@ -5693,6 +5895,8 @@ export class SessionController {
   }
 
   private disposeView(viewId: string): void {
+    this.scrollListeners.get(viewId)?.dispose();
+    this.scrollListeners.delete(viewId);
     this.deps.registry.setFitHandler(viewId, null);
     this.deps.registry.get(viewId)?.dispose();
     this.paneSizes.delete(viewId);
@@ -6085,10 +6289,10 @@ export class SessionController {
     const leafId = initial.focusedLeafId;
     const pane = leafId ? initial.panes[leafId] : undefined;
     if (!leafId || !pane) return;
-    const { viewId, sessionId } = pane;
-    const { activeTabId, page } = initial;
+    const stillTarget = this.capturePasteTarget(leafId);
+    if (!stillTarget()) return;
     // 그림만 든 클립보드는 임시 파일 경로로 바꿔 넣는다(pasteImage).
-    if (await this.pasteClipboardImage()) return;
+    if (await this.pasteClipboardImage(leafId, stillTarget)) return;
     let text: string;
     try {
       text = await navigator.clipboard.readText();
@@ -6097,14 +6301,43 @@ export class SessionController {
       return;
     }
     if (!text) return;
-    const current = useWorkbenchStore.getState();
-    const target = current.panes[leafId];
-    if (current.focusedLeafId !== leafId || current.activeTabId !== activeTabId || current.page !== page ||
-        !target || target.viewId !== viewId || target.sessionId !== sessionId) {
-      this.toast(t("terminal.clipboard.targetChanged"));
-      return;
-    }
-    this.pasteText(text, leafId);
+    if (stillTarget()) this.pasteText(text, leafId);
+  }
+
+  /** 클립보드 읽기·그림 저장을 기다리는 중 수신자가 바뀌면 새 터미널에 넘기지 않는다. */
+  private capturePasteTarget(leafId: string): () => boolean {
+    const { activeTabId, focusedLeafId, page, broadcastInput } = useWorkbenchStore.getState();
+    const generation = this.broadcastGeneration;
+    const recipientIds = () => broadcastInput
+      ? [leafId, ...this.siblingViews(leafId).map(view => view.leafId)]
+      : [leafId];
+    const { panes } = useWorkbenchStore.getState();
+    const original = new Map(recipientIds().map(id => {
+      const pane = panes[id];
+      const pipeline = pane && this.pipelines.get(pane.viewId);
+      return [id, (next: PaneMeta | undefined) => !!pane && !!next &&
+        next.viewId === pane.viewId && next.sessionId === pane.sessionId &&
+        next.workloadId === pane.workloadId && next.hostId === pane.hostId &&
+        !!next.readOnly === !!pane.readOnly && this.pipelines.get(next.viewId) === pipeline] as const;
+    }));
+    return () => {
+      if (this.disposed) return false;
+      const current = useWorkbenchStore.getState();
+      const pane = current.panes[leafId];
+      const ids = recipientIds();
+      if (!pane || current.modal || current.activeTabId !== activeTabId || current.page !== page ||
+          current.focusedLeafId !== focusedLeafId || current.broadcastInput !== broadcastInput ||
+          this.broadcastGeneration !== generation || ids.length !== original.size ||
+          ids.some(id => !original.get(id)?.(current.panes[id]))) {
+        this.toast(t("terminal.clipboard.targetChanged"));
+        return false;
+      }
+      if (pane.readOnly) {
+        this.toast(t("terminal.paste.readOnly"));
+        return false;
+      }
+      return true;
+    };
   }
 
   /**
@@ -6168,9 +6401,12 @@ export class SessionController {
    * 경로로 되돌아간다.
    */
   async pasteImage(image: PasteImageSource, leafId?: string): Promise<boolean> {
-    const target = leafId ?? useWorkbenchStore.getState().focusedLeafId ?? undefined;
-    const pane = target ? useWorkbenchStore.getState().panes[target] : undefined;
-    const port = pane && normalizeHostId(pane.hostId) !== "local"
+    const target = leafId ?? useWorkbenchStore.getState().focusedLeafId;
+    if (!target) return false;
+    const stillTarget = this.capturePasteTarget(target);
+    if (!stillTarget()) return true;
+    const pane = useWorkbenchStore.getState().panes[target];
+    const port = normalizeHostId(pane.hostId) !== "local"
       ? remotePasteImagePort(this.clientForPane(pane.leafId))
       : this.deps.savePasteImage;
     if (!port) return false;
@@ -6188,8 +6424,9 @@ export class SessionController {
     if (bytes.byteLength === 0) return false;
     if (bytes.byteLength > PASTE_IMAGE_MAX_BYTES) return reportTooLarge();
     try {
+      if (!stillTarget()) return true;
       const path = await port.save(bytes, image.type);
-      this.pasteText(quoteDropPath(path, this.deps.platform), target);
+      if (stillTarget()) this.pasteText(quoteDropPath(path, this.deps.platform), target);
       return true;
     } catch {
       this.toast(t("terminal.paste.imageFailed"));
@@ -6205,16 +6442,19 @@ export class SessionController {
    * `navigator.clipboard.read`는 엔진·권한에 따라 없거나 거절될 수 있다.
    * 그때는 false로 돌아가 기존 `readText` 경로를 그대로 탄다.
    */
-  private async pasteClipboardImage(): Promise<boolean> {
+  private async pasteClipboardImage(leafId: string, stillTarget: () => boolean): Promise<boolean> {
     const canRead =
       typeof navigator !== "undefined" && typeof navigator.clipboard?.read === "function";
     if (!this.deps.savePasteImage || !canRead) return false;
     try {
-      for (const item of await navigator.clipboard.read()) {
-        if (item.types.includes("text/plain")) return false;
+      const items = await navigator.clipboard.read();
+      if (items.some(item => item.types.includes("text/plain"))) return false;
+      for (const item of items) {
         const type = pickImageType(item.types);
         if (type === null) continue;
-        return await this.pasteImage(await item.getType(type));
+        const image = await item.getType(type);
+        if (!stillTarget()) return true;
+        return await this.pasteImage(image, leafId);
       }
     } catch {
       return false;
@@ -6226,6 +6466,10 @@ export class SessionController {
     const pane = leafId ? useWorkbenchStore.getState().panes[leafId] : undefined;
     const pipeline = pane ? this.pipelines.get(pane.viewId) : undefined;
     if (!leafId || !pipeline) return;
+    if (pane?.readOnly) {
+      this.toast(t("terminal.paste.readOnly"));
+      return;
+    }
     // xterm의 paste()와 같은 규칙: 개행은 CR로, 괄호는 이 pane의 셸이 DECSET 2004를
     // 켰을 때만(cmd·PowerShell 5는 마커를 문자 그대로 받는다).
     const body = preparePaste(text, false);
@@ -6531,6 +6775,22 @@ export class SessionController {
 
   clearSearchHighlights(): void {
     this.deps.clearSearchHighlights?.();
+  }
+
+  async pauseAllAutomation(): Promise<void> {
+    const client = this.deps.client;
+    const { ids, failed } = await pauseAllActiveRules(client);
+    if (failed.length > 0) {
+      const reason = failed[0].reason instanceof Error ? failed[0].reason.message : String(failed[0].reason);
+      this.toast(t("automation.list.pauseAllFailed", {
+        n: failed.length,
+        reason: t("automation.error.request", { message: reason }),
+      }));
+    } else {
+      this.toast(t("automation.list.pausedAll", { n: ids.length }));
+    }
+    await useAutomationStore.getState().refresh(client);
+    refocusActiveTerminal(this);
   }
 
   async regenerateAutomationDraft(ruleId: string, sessionId: string): Promise<void> {

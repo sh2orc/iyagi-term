@@ -196,6 +196,7 @@ describe("SessionController transport recovery", () => {
       },
       sessionResize: async () => ({ cols: 80, rows: 24 }),
       sessionAck: () => undefined,
+      sessionFocus: async () => ({ focused_session_ids: [] }),
       transportStatus: async () => ({ controlAlive: healthy, dataAlive: healthy, generation }),
       reconnectTransport,
     } as unknown as DaemonClient;
@@ -371,6 +372,7 @@ describe("SessionController transport recovery", () => {
       },
       sessionResize: async () => ({ cols: 80, rows: 24 }),
       sessionAck: () => undefined,
+      sessionFocus: async () => ({ focused_session_ids: [] }),
       transportStatus: async () => ({ controlAlive: healthy, dataAlive: healthy, generation }),
       reconnectTransport,
     } as unknown as DaemonClient;

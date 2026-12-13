@@ -1,3 +1,4 @@
+import { beginComposition } from "../compose";
 import { expect, test } from "@playwright/test";
 import { prepare } from "./helpers";
 
@@ -66,16 +67,14 @@ test("완료 조건 입력 중 조합 취소와 키 반복은 초안을 보존�
 });
 
 test("브라우저의 한글 조합 중에도 목표를 계속 작성할 수 있다", async ({ page, browserName }) => {
-  test.skip(browserName !== "chromium", "브라우저 입력기의 조합 상태 설정에 Chromium CDP를 사용한다.");
   const panel = page.getByTestId("mission-create-sidebar");
   const goal = panel.getByTestId("create-goal");
   await goal.fill("기존 목표 ");
   await goal.press("End");
-  const cdp = await page.context().newCDPSession(page);
-  await cdp.send("Input.imeSetComposition", { text: "추가", selectionStart: 2, selectionEnd: 2 });
+  const commit = await beginComposition(page, browserName, "추가");
   await page.keyboard.press("Escape");
   await expect(goal).toBeFocused();
-  await cdp.send("Input.insertText", { text: "추가" });
+  await commit();
   await expect(goal).toHaveValue("기존 목표 추가");
   await goal.press("Escape");
   await expect(panel).toBeHidden();

@@ -1,50 +1,210 @@
 import { expect, test, type PlaywrightTestArgs } from "@playwright/test";
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
-import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
 import type { AutomationRuleUpdate, DaemonClient, RpcClientError } from "../../src/features/daemon/client";
 import { prepare } from "../mission-ui/helpers";
 
-// Run with IYAGI_TEST_DAEMON and IYAGI_FIXTURE pointing at the two debug binaries.
-// Only Node sees the isolated daemon's credentials. Each request gets a control connection.
-async function rpc(dir: string, method: string, params: unknown) {
-  const runtime = (name: string) => readFile(join(dir, "runtime", name), "utf8").then(s => s.trim());
-  const token = await runtime("token");
-  const socket = createConnection(await runtime("endpoint"));
-  socket.setTimeout(5000, () => socket.destroy(new Error("daemon timeout")));
-  const send = (id: string, method: string, params: unknown) => {
-    const body = Buffer.from(JSON.stringify({ v: 1, id, method, params }));
-    const header = Buffer.alloc(4);
-    header.writeUInt32LE(body.length);
-    socket.write(Buffer.concat([header, body]));
+import { rpc, startTestDaemon } from "./daemonRpc";
+
+// 브라우저 셸의 표시용 pane을 공유 데몬에서 실제로 띄운 PTY에 대응시킨다.
+async function bindFocused(tab: PlaywrightTestArgs["page"], id: string) {
+  await expect(tab.locator('.pane-body[data-phase="live"]').last()).toBeVisible();
+  await tab.evaluate(async sessionId => {
+    const { useWorkbenchStore } = await import("/src/store/workbenchStore.ts");
+    const { panes, focusedLeafId } = useWorkbenchStore.getState();
+    const live = focusedLeafId === null ? undefined : panes[focusedLeafId];
+    if (live?.phase !== "live" || live.leafId !== focusedLeafId) {
+      throw new Error("Expected a focused live terminal before binding the PTY");
+    }
+    useWorkbenchStore.setState({ panes: { ...panes, [live.leafId]: { ...live, sessionId } } });
+  }, id);
+}
+
+async function isolateDisplayShell(tab: PlaywrightTestArgs["page"]) {
+  // 각 탭의 표시용 셸은 서로 다른 mock에 있다. 첫 탭의 PTY ID로 복원하지 않고
+  // 새 표시용 셸에 같은 실제 PTY를 연결한다. 다른 탭의 저장 내용은 지우지 않는다.
+  await tab.addInitScript(() => {
+    const get = Storage.prototype.getItem;
+    Storage.prototype.getItem = function (key: string) {
+      if (key.startsWith("iyagi.workspace.") || key === "iyagi.project.active" ||
+          key === "iyagi.mock.terminal.projects") return null;
+      return get.call(this, key);
+    };
+  });
+}
+
+// 주기 조회만으로 통과하지 않도록 상대 탭에서 실제 신호와 데몬 스냅샷을 모두 확인한다.
+async function openControlTab(tab: PlaywrightTestArgs["page"], dir: string, id: string, port: number,
+  beforeUpdate?: (params: AutomationRuleUpdate) => Promise<void>) {
+  await isolateDisplayShell(tab);
+  await prepare(tab);
+  await bindFocused(tab, id);
+  const signals: unknown[] = [];
+  const replies: Array<{ action: AutomationRuleUpdate["action"]; error?: string }> = [];
+  await tab.exposeFunction("recordSignal", (data: unknown) => { signals.push(data); });
+  await tab.exposeFunction("readSharedRules", async () => (await rpc(dir, "automation.list", {})).result);
+  await tab.exposeFunction("updateSharedRule", async (params: AutomationRuleUpdate) => {
+    await beforeUpdate?.(params);
+    const { result, error } = await rpc(dir, "automation.update", params);
+    replies.push({ action: params.action, error: error?.details?.reason_code });
+    return { result, error };
+  });
+  await tab.evaluate(async port => {
+    const { RpcClientError } = await import("/src/features/daemon/client.ts");
+    const bridge = window as unknown as {
+      recordSignal(data: unknown): void;
+      readSharedRules: DaemonClient["automationList"];
+      updateSharedRule(params: AutomationRuleUpdate): Promise<{
+        result: { rule: Awaited<ReturnType<DaemonClient["automationUpdate"]>> }; error?: RpcClientError;
+      }>;
+    };
+    const monitor = new BroadcastChannel("iyagi:automation:stopped");
+    monitor.onmessage = event => bridge.recordSignal(event.data);
+    window.addEventListener("pagehide", () => monitor.close(), { once: true });
+    const client = window.__mockDaemon!.client;
+    await client.automationAiSet({ base_url: "http://127.0.0.1:" + port + "/v1", model: "local" });
+    client.automationList = bridge.readSharedRules;
+    client.automationUpdate = async params => {
+      const { result, error } = await bridge.updateSharedRule(params);
+      if (error) throw new RpcClientError(error.code, error.message, error.retryable, error.details);
+      return result.rule;
+    };
+  }, port);
+  await tab.locator(".automation-button").click();
+  const card = tab.locator(".automation-rule");
+  await expect(card).toBeVisible();
+  return { card, signals, replies };
+}
+
+test("좁은 화면에서 승인 알림이 되돌리기를 가리지 않고 재적용한 명령만 실제 PTY에서 한 번 실행한다", async ({ page, context }) => {
+  test.skip(!process.env.IYAGI_TEST_DAEMON, "requires the real daemon");
+  const dir = await mkdtemp(join(tmpdir(), "iyagi-pty-review-"));
+  const daemon = startTestDaemon(dir);
+  const exited = once(daemon, "exit");
+  const original = "printf 'SKIP_%s\\n' ONE\nprintf 'CHECK_%s\\n' SECOND";
+  const edited = "printf 'REAL_%s\\n' PTY";
+  const ai = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain the local request */ }
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: original } }] }));
+  });
+  const call = async (method: string, params: unknown = {}) => {
+    const { result, error } = await rpc(dir, method, params);
+    if (error) throw new Error(method + " " + error.code);
+    return result;
   };
   try {
-    send("hello", "hello", { client_id: randomUUID(), token, role: "control" });
-    let pending = Buffer.alloc(0);
-    for await (const chunk of socket) {
-      pending = Buffer.concat([pending, chunk]);
-      while (pending.length >= 4 && pending.length >= 4 + pending.readUInt32LE()) {
-        const end = 4 + pending.readUInt32LE();
-        const frame = JSON.parse(pending.subarray(4, end).toString());
-        pending = pending.subarray(end);
-        if (frame.id === "request") return frame;
-        if (frame.id === "hello") {
-          if (frame.error) throw new Error("daemon hello failed");
-          send("request", method, params);
-        }
+    ai.listen(0, "127.0.0.1");
+    await once(ai, "listening");
+    const address = ai.address();
+    if (!address || typeof address === "string") throw new Error("missing test endpoint");
+    // A freshly built daemon can take longer to launch than a UI assertion.
+    // Never swallow an RPC error or a daemon exit as an empty workspace.
+    await expect.poll(async () => {
+      if (daemon.exitCode !== null || daemon.signalCode !== null) {
+        throw new Error(`daemon exited before startup: ${daemon.exitCode ?? daemon.signalCode}`);
       }
-    }
-    throw new Error("daemon closed the connection");
+      try {
+        return (await call("automation.list")).rules;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ECONNREFUSED") return code;
+        throw error;
+      }
+    }, { timeout: 15_000 }).toEqual([]);
+    const { session_id, state } = await call("workload.launch", {
+      request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: "/bin/sh", argv: ["-i"],
+      env_overrides: { ENV: "/dev/null", HISTFILE: "/dev/null", PS1: "LOCAL> " },
+      mode: "shell", cols: 80, rows: 24, priority: 1,
+      policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
+    });
+    expect(state).toBe("RUNNING");
+    const matches = async (query: string) => (await call("session.search", { session_id, query })).matches.length;
+    await call("automation.ai.set", { base_url: "http://127.0.0.1:" + address.port + "/v1", model: "local" });
+    const { rule } = await call("automation.create_protected", { spec: {
+      name: "local-check", target: { kind: "sessions", session_ids: [session_id] },
+      trigger: { kind: "every", interval_ms: 3600000 }, text: "", writer: { goal: "check output" },
+      submit: true, protected: true, pause_on_user_input: true,
+    } });
+    await page.setViewportSize({ width: 680, height: 540 });
+    await prepare(page);
+    await bindFocused(page, session_id);
+    // Keep the control token in Node. All review decisions go to the isolated daemon.
+    await page.exposeFunction("readPtyRules", () => call("automation.list"));
+    await page.exposeFunction("reviewPtyFields", params => call("automation.fields", params));
+    await page.exposeFunction("approvePtyReview", async (params: AutomationRuleUpdate) => {
+      if (params.action !== "approve" || params.rule_id !== rule.rule_id || params.session_id !== session_id) {
+        throw new Error("unexpected approval");
+      }
+      return (await call("automation.update", params)).rule;
+    });
+    await page.evaluate(() => {
+      const bridge = window as unknown as {
+        readPtyRules: DaemonClient["automationList"];
+        reviewPtyFields: NonNullable<DaemonClient["automationFields"]>;
+        approvePtyReview: DaemonClient["automationUpdate"];
+      };
+      const client = window.__mockDaemon!.client;
+      client.automationList = bridge.readPtyRules;
+      client.automationFields = bridge.reviewPtyFields;
+      client.automationUpdate = bridge.approvePtyReview;
+    });
+    await call("automation.update", { rule_id: rule.rule_id, action: "fire_now" });
+    const current = async () => (await call("automation.list")).rules[0].targets[0];
+    await expect.poll(async () => (await current())?.pending_text).toBe(original);
+    await page.locator(".automation-button").click();
+    const fields = page.locator(".automation-fields");
+    const draft = page.locator(".automation-review-text");
+    const apply = async () => {
+      await fields.getByRole("button", { name: "줄별 검토 및 수정" }).press("Enter");
+      await fields.getByLabel("1번 입력 처리").selectOption("reject");
+      await fields.getByLabel("2번 입력 처리").selectOption("edit");
+      await fields.getByLabel("2번 입력 수정").fill(edited);
+      await fields.getByRole("button", { name: "선택 검증" }).press("Enter");
+      await expect(fields.locator("pre")).toHaveText(edited);
+      await fields.getByRole("button", { name: "선택 적용", exact: true }).press("Enter");
+      await expect(draft).toHaveText(edited);
+    };
+    await apply();
+    const undo = fields.getByRole("button", { name: "선택 적용 되돌리기" });
+    await expect(undo).toBeInViewport({ ratio: 1 });
+    await expect(page.locator(".toast")).toBeVisible();
+    // Check hit testing before Playwright can wait for the covering toast to expire.
+    expect(await undo.evaluate(button => {
+      const rect = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    })).toBe(true);
+    await undo.click();
+    await expect(draft).toHaveText(original);
+    expect(await current()).toMatchObject({ pending_text: original, fires: 0 });
+    expect(await matches("REAL_PTY")).toBe(0);
+    await apply();
+    const peer = await openControlTab(await context.newPage(), dir, session_id, address.port);
+    const otherApprove = peer.card.getByRole("button", { name: /^승인하고 전송/ });
+    await expect(otherApprove).toBeEnabled();
+    await page.bringToFront();
+    await page.getByRole("button", { name: /^승인하고 전송/ }).press("Enter");
+    await expect.poll(() => peer.signals).toContainEqual([rule.rule_id]);
+    await expect(otherApprove).toHaveCount(0);
+    expect(peer.replies).toEqual([]);
+    // Only printf output contains the assembled marker, never the line echoed by the PTY.
+    await expect.poll(() => matches("REAL_PTY")).toBe(1);
+    await expect(page.locator(".automation-delivery")).toContainText("Enter 전송됨");
+    expect(await current()).toMatchObject({ fires: 1, last_pty_submitted: true });
+    expect(await matches("SKIP_ONE")).toBe(0);
+    expect(await matches("CHECK_SECOND")).toBe(0);
   } finally {
-    socket.destroy();
+    daemon.kill();
+    await exited;
+    ai.close();
+    await rm(dir, { recursive: true, force: true });
   }
-}
+});
 
 test("Rust 데몬은 다른 탭의 저장보다 늦게 도착한 이전 버전의 지금 보내기를 거부한다", ({ page, context }) =>
   crossSave({ page, context }, "visible"));
@@ -238,7 +398,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
-  const start = () => spawn(IYAGI_TEST_DAEMON!, ["--data-dir", dir], { stdio: "ignore" });
+  const start = () => startTestDaemon(dir);
   let daemon = start();
   let exit = once(daemon, "exit");
   let calls = 0;
@@ -305,7 +465,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     await once(ai, "listening");
     const address = ai.address();
     if (!address || typeof address === "string") throw new Error("missing test endpoint");
-    await expect.poll(async () => (await rpc(dir, "automation.list", {}).catch(() => null))?.result?.rules).toEqual([]);
+    await expect.poll(async () => (await rpc(dir, "automation.list", {}).catch(() => null))?.result?.rules,
+      { timeout: 15_000 }).toEqual([]);
     // 실제 PTY에서 글자 입력과 Enter로 확정된 줄을 분리해 관찰한다.
     const terminal = `
       process.stdin.setRawMode(true);
@@ -411,9 +572,11 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const requests: AutomationRuleUpdate[] = [];
     const duplicates: string[] = [];
     let peerResult: string | undefined;
+    let pauseResult: string | undefined;
     const prior = overlap ? (await rpc(dir, "automation.list", {})).result : null;
     const outcomes: string[] = [];
     for (const tab of [page, runner]) {
+      if (switching || delivery) await isolateDisplayShell(tab);
       await prepare(tab);
       if (switching || delivery) await bindFocused(tab, original);
       // 잠금 공유가 안 되고 두 번째 탭의 상태 조회도 늦는 동안 서버가 최종 판정한다.
@@ -474,6 +637,9 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           }
         }
         const response = await rpc(dir, "automation.update", params);
+        if (params.action === "pause" && tab === page) {
+          pauseResult = response.error?.details?.reason_code ?? response.error?.code ?? "accepted";
+        }
         if ((recovery === "late" || recovery === "lostCancel") && params.action === "pause" && !response.error) answer();
         // 데몬은 접수했지만, 실행한 탭은 중단이 끝날 때까지 그 응답을 받지 못한다.
         if (recovery === "unanswered" && requests.length === 1) await acknowledged;
@@ -488,17 +654,6 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         }
         return response;
       });
-    }
-    // 브라우저 셸의 표시용 pane을 공유 데몬에서 실제로 띄운 PTY에 대응시킨다.
-    async function bindFocused(tab: PlaywrightTestArgs["page"], id: string) {
-      await expect(tab.locator('.pane-body[data-phase="live"]').last()).toBeVisible();
-      await tab.evaluate(async sessionId => {
-        const { useWorkbenchStore } = await import("/src/store/workbenchStore.ts");
-        const { panes, focusedLeafId } = useWorkbenchStore.getState();
-        const live = Object.values(panes).find(pane => pane.leafId === focusedLeafId && pane.phase === "live");
-        if (!live) throw new Error("Expected a live terminal before binding the PTY");
-        useWorkbenchStore.setState({ panes: { ...panes, [live.leafId]: { ...live, sessionId } } });
-      }, id);
     }
     async function connect(tab: PlaywrightTestArgs["page"]) {
       await tab.evaluate(async config => {
@@ -575,6 +730,9 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           socket.onerror = () => reject(new Error("WebSocket replay failed"));
           socket.onclose = () => {
             publishTransportStatus({ connected: false, generation: null });
+            // The close invalidates in-flight reads. The backing daemon RPC
+            // is still available, so model its reconnect before checking state.
+            publishTransportStatus({ connected: true, generation: null });
             resolve(ended);
           };
         });
@@ -837,7 +995,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           await page.evaluate(params => window.__mockDaemon!.client.automationUpdate(params), {
             rule_id: created.result.rule.rule_id, expected_rule_revision: created.result.rule.rule_revision,
             action: "pause_for_review",
-          });
+          } satisfies AutomationRuleUpdate);
         }
         await page.exposeFunction("endWorkload", async (params: Parameters<DaemonClient["workloadCancel"]>[0]) => {
           const reply = await rpc(dir, "workload.cancel", params);
@@ -1212,7 +1370,19 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         for (const view of [peer, card]) await expect(view).toContainText("자동 입력 꺼짐 · 검토용 초안 작성 중");
         answer();
       } else {
-        await peer.getByRole("button", { name: /^멈춤/ }).press("Enter");
+        const pause = peer.getByRole("button", { name: /^멈춤/ });
+        await pause.press("Enter");
+        if (recovery === "submitted") {
+          // The completed send can advance execution_revision before the
+          // first pause reaches the daemon. A stale pause requires a new click.
+          await expect.poll(() => pauseResult).toBeDefined();
+          if (pauseResult === "automation_execution_changed") {
+            await expect(peer.getByRole("alert")).toContainText("실행 상태가 바뀌어");
+            expect((await current()).rules[0].status).toBe("active");
+            await expect(pause).toBeEnabled();
+            await pause.press("Enter");
+          }
+        }
       }
       await expect.poll(async () => (await current()).rules[0].status).toBe("paused");
       await expect.poll(async () => (await current()).rules[0].targets[0].in_flight).toBeFalsy();
@@ -1422,6 +1592,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           return;
         }
         if (draftAction === "discard") {
+          await editor.press("Shift+Tab");
+          await expect(insert).toBeFocused();
           await page.getByRole("button", { name: "초안 검토로" }).press("Enter");
           const other = page.getByRole("dialog", { name: /초안 검토/ });
           await other.getByRole("button", { name: "초안 버리기" }).press("Enter");
@@ -1429,6 +1601,9 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           await expect(insert).toBeDisabled();
           await expect(editor).toHaveValue("edited-draft");
           await expect(dialog.getByRole("status")).toContainText("바뀌어");
+          await expect(dialog.getByRole("status")).toBeFocused();
+          await runner.keyboard.press("Tab");
+          await expect(editor).toBeFocused();
           expect((await current()).rules[0].targets[0].reason_code).toBe("ai-draft-discarded");
           expect(await matches("LINE[")).toBe(0);
           expect(await matches("SENT[")).toBe(0);
@@ -1687,6 +1862,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     await page.getByRole("button", { name: "편집 · 검토" }).click();
     const goal = page.locator("#automation-goal");
     await goal.fill("새 목표");
+    await expect(goal).toHaveValue("새 목표");
     await send.press("Enter");
     await expect.poll(() => requests.length).toBe(1);
     await page.locator('.automation-form button[type="submit"]').click();
@@ -1798,4 +1974,695 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     ai.close();
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+for (const decision of ["resume", "cancel", "remote-resume"] as const) {
+  test(`터미널 포커스 전환 시 늦은 응답을 폐기하고 수동 입력줄을 보존한다 (${decision})`, async ({ page, context }) => {
+    test.skip(!process.env.IYAGI_TEST_DAEMON, "requires the real daemon");
+    const dir = await mkdtemp(join(tmpdir(), "iyagi-focus-"));
+    const daemon = startTestDaemon(dir);
+    const exited = once(daemon, "exit");
+    let answer!: () => void;
+    const gate = new Promise<void>(resolve => { answer = resolve; });
+    let calls = 0;
+    let replied = false;
+    const ai = createServer(async (req, res) => {
+      for await (const _chunk of req) { /* drain */ }
+      calls++;
+      await gate;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "printf 'FOCUS_%s\\n' LATE" } }] }));
+      replied = true;
+    });
+    const call = async (method: string, params: unknown = {}) => {
+      const { result, error } = await rpc(dir, method, params);
+      if (error) throw new Error(method + " " + error.code);
+      return result;
+    };
+    let connection: Awaited<ReturnType<typeof sessionControl>> | undefined;
+    try {
+      ai.listen(0, "127.0.0.1");
+      await once(ai, "listening");
+      const address = ai.address();
+      if (!address || typeof address === "string") throw new Error("missing local endpoint");
+      await expect.poll(async () => (await call("automation.list").catch(() => null))?.rules).toEqual([]);
+      const launch = () => call("workload.launch", {
+        request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: "/bin/sh", argv: ["-i"],
+        env_overrides: { ENV: "/dev/null", HISTFILE: "/dev/null", PS1: "LOCAL> " },
+        mode: "shell", cols: 80, rows: 24, priority: 1,
+        policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
+      });
+      const { session_id } = await launch();
+      const other = await launch();
+      const config = { base_url: "http://127.0.0.1:" + address.port + "/v1", model: "local" };
+      await call("automation.ai.set", config);
+      const matches = async (query: string) => (await call("session.search", { session_id, query })).matches.length;
+      await expect.poll(() => matches("LOCAL>")).toBeGreaterThan(0);
+      await prepare(page);
+      await bindFocused(page, session_id);
+      connection = await sessionControl(dir);
+      const { request } = connection;
+      const { epoch } = await request("session.attach", { session_id, view_id: randomUUID(), access: "writer" });
+      const input = (data: string) => request("session.input", {
+        session_id, epoch, input_id: randomUUID(), data_b64: Buffer.from(data).toString("base64"),
+      });
+      await request("session.focus", { session_id });
+      // 전환 과정에서 일시적으로 포커스가 비어도 보고 순서와 writer 연결은 유지한다.
+      let reports = Promise.resolve();
+      let switched = false;
+      await page.exposeFunction("reportPtyFocus", (id: string | null) => {
+        reports = reports.then(async () => {
+          const next = id && id !== session_id ? other.session_id : id;
+          await request("session.focus", { session_id: next });
+          if (next === other.session_id) switched = true;
+        });
+        return reports;
+      });
+      await page.exposeFunction("readFocusedRules", () => call("automation.list"));
+      await page.exposeFunction("decideFocus", async (params: AutomationRuleUpdate) =>
+        (await call("automation.update", params)).rule);
+      await page.evaluate(async config => {
+        const client = window.__mockDaemon!.client;
+        const bridge = window as unknown as {
+          reportPtyFocus(id: string | null): Promise<void>;
+          readFocusedRules: DaemonClient["automationList"];
+          decideFocus: DaemonClient["automationUpdate"];
+        };
+        await client.automationAiSet(config);
+        client.automationList = bridge.readFocusedRules;
+        client.automationUpdate = bridge.decideFocus;
+        const focus = client.sessionFocus.bind(client);
+        client.sessionFocus = async params => {
+          await bridge.reportPtyFocus(params.session_id ?? null);
+          return focus(params);
+        };
+      }, config);
+      const { rule } = await call("automation.create", { spec: {
+        name: "Focus", target: { kind: "sessions", session_ids: [session_id] },
+        trigger: { kind: "idle", quiet_ms: 300000 }, text: "", writer: { goal: "review" },
+        submit: true, pause_on_user_input: true,
+      } });
+      const current = async () => (await call("automation.list")).rules[0].targets[0];
+      await call("automation.update", {
+        rule_id: rule.rule_id, action: "fire_now", request_id: randomUUID(),
+        expected_rule_revision: rule.rule_revision, expected_session_ids: [session_id],
+        expected_fire_generation: rule.fire_generation ?? "0",
+      });
+      await expect.poll(() => calls, { timeout: 10000 }).toBe(1);
+      await request("session.focus", { session_id });
+      expect((await current()).reason_code).toBe("ai-writing");
+      const darwin = await page.evaluate(async () =>
+        (await import("/src/features/terminal/shortcuts.ts")).currentPlatform() === "darwin");
+      await page.locator(".terminal-view").first().click();
+      await page.keyboard.press(darwin ? "Meta+d" : "Control+Shift+d");
+      await expect(page.locator('.pane-body[data-phase="live"]')).toHaveCount(2);
+      await expect.poll(() => switched).toBe(true);
+      await expect.poll(async () => (await current()).reason_code).toBe("ai-focus-changed");
+      await reports;
+      await input("printf 'MANUAL_%s\\n' KEPT");
+      answer();
+      await expect.poll(() => replied).toBe(true);
+      await page.locator(".automation-button").click();
+      const card = page.locator(".automation-rule");
+      await expect(card.getByRole("alert").filter({ hasText: "다른 터미널" })).toBeVisible();
+      const phase = card.locator(".automation-target .automation-phase");
+      const resume = card.getByRole("button", { name: /^재개 · 다음 조건부터/ });
+      const cancel = card.getByRole("button", { name: /^이번 실행 취소/ });
+      for (const button of [resume, cancel]) {
+        await expect(button).toHaveAccessibleDescription(/다른 터미널.*입력줄/);
+      }
+      const action = decision === "resume" ? resume : cancel;
+      const peer = decision === "remote-resume" ? null
+        : await openControlTab(await context.newPage(), dir, session_id, address.port);
+      if (peer) await expect(peer.card.getByRole("button", { name: /^이번 실행 취소/ })).toBeEnabled();
+      if (peer) await page.bringToFront();
+      await action.focus();
+      await expect(action).toBeFocused();
+      if (decision === "remote-resume") {
+        // 취소 버튼에 초점이 있는 동안 다른 제어 연결에서 먼저 재개한다.
+        await call("automation.update", {
+          rule_id: rule.rule_id, session_id, expected_rule_revision: rule.rule_revision,
+          review_id: (await current()).review_id, action: "resume_interrupted",
+        });
+        await page.evaluate(async () => {
+          const { useAutomationStore } = await import("/src/features/automation/automationStore.ts");
+          await useAutomationStore.getState().refresh(window.__mockDaemon!.client);
+        });
+      } else {
+        await page.keyboard.press(decision === "resume" ? "Enter" : "Space");
+      }
+      await expect.poll(current).toMatchObject(decision === "cancel"
+        ? { phase: "paused", reason_code: "ai-turn-cancelled", fires: 0 } : { phase: "watching", fires: 0 });
+      await expect(action).toHaveCount(0);
+      await expect(phase).toBeFocused();
+      await expect(phase).toHaveAttribute("aria-live", "polite");
+      await expect(phase).toHaveAttribute("aria-atomic", "true");
+      await expect(phase).toHaveAccessibleName(decision === "cancel" ? /이번 실행을 취소했습니다/ : /감시 중/);
+      await expect(phase).toHaveAccessibleDescription("");
+      if (peer) {
+        await expect.poll(() => peer.signals).toContainEqual([rule.rule_id]);
+        await expect(peer.card.getByRole("button", { name: /^이번 실행 취소/ })).toHaveCount(0);
+        await expect(peer.card.locator(".automation-target .automation-phase"))
+          .toHaveAccessibleName(decision === "cancel" ? /이번 실행을 취소했습니다/ : /감시 중/);
+        expect(peer.replies).toEqual([]);
+      }
+      await reports;
+      expect(await matches("MANUAL_KEPT")).toBe(0);
+      expect(await matches("FOCUS_")).toBe(0);
+      await input("\r");
+      await expect.poll(() => matches("MANUAL_KEPT")).toBe(1);
+      expect(await matches("FOCUS_")).toBe(0);
+      expect(calls).toBe(1);
+    } finally {
+      answer();
+      connection?.socket.destroy();
+      daemon.kill();
+      await exited;
+      ai.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("두 탭의 재개가 교차하면 뒤늦은 요청을 거부하고 새 중단과 폼 입력을 보존한다", async ({ page, context }) => {
+  test.skip(!process.env.IYAGI_TEST_DAEMON, "requires the real daemon");
+  const dir = await mkdtemp(join(tmpdir(), "iyagi-tabs-"));
+  const daemon = startTestDaemon(dir);
+  const exited = once(daemon, "exit");
+  let deliver!: () => void;
+  const gate = new Promise<void>(resolve => { deliver = resolve; });
+  try {
+    await expect.poll(async () => (await rpc(dir, "automation.list", {}).catch(() => null))?.result.rules).toEqual([]);
+    const { session_id } = (await rpc(dir, "workload.launch", {
+      request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: "/bin/sh", argv: ["-i"],
+      env_overrides: { ENV: "/dev/null", HISTFILE: "/dev/null" },
+      mode: "shell", cols: 80, rows: 24, priority: 1,
+      policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
+    })).result;
+    await rpc(dir, "automation.ai.set", { base_url: "http://127.0.0.1:11434/v1", model: "local" });
+    const { rule } = (await rpc(dir, "automation.create", { spec: {
+      name: "Sync", target: { kind: "sessions", session_ids: [session_id] },
+      trigger: { kind: "idle", quiet_ms: 300000 }, text: "", writer: { goal: "review" },
+      submit: true, pause_on_user_input: true,
+    } })).result;
+    const current = async () => (await rpc(dir, "automation.list", {})).result.rules[0];
+    const first = (await rpc(dir, "automation.update", { rule_id: rule.rule_id, action: "pause" })).result.rule;
+    expect(first.execution_revision).toBeTruthy();
+    const a = await openControlTab(page, dir, session_id, 11434);
+    const other = await context.newPage();
+    let queued: AutomationRuleUpdate | undefined;
+    const b = await openControlTab(other, dir, session_id, 11434, async params => {
+      queued = params;
+      await gate;
+    });
+    const resume = (tab: typeof a) => tab.card.locator(".automation-rule-actions").getByText("재개", { exact: true });
+    const pause = (tab: typeof a) => tab.card.locator(".automation-rule-actions").getByText("멈춤", { exact: true });
+    await resume(b).press("Enter");
+    await expect.poll(() => queued?.expected_execution_revision).toBe(first.execution_revision);
+    const draft = other.locator("#automation-text, #automation-goal").first();
+    await draft.fill("private unsaved input");
+    await resume(a).press("Enter");
+    await expect.poll(() => b.signals).toContainEqual([rule.rule_id]);
+    await expect(pause(b)).toBeVisible();
+    await expect(resume(b)).toHaveCount(0);
+    await expect(draft).toHaveValue("private unsaved input");
+    await pause(a).press("Enter");
+    await expect(resume(b)).toBeVisible();
+    const second = await current();
+    expect(second.status).toBe("paused");
+    expect(second.execution_revision).not.toBe(first.execution_revision);
+    expect(second.rule_revision).toBe(first.rule_revision);
+    deliver();
+    await expect.poll(() => b.replies).toEqual([{ action: "resume", error: "automation_execution_changed" }]);
+    await expect(resume(b)).toBeEnabled();
+    await expect(b.card.getByRole("alert").filter({ hasText: "실행 상태가 바뀌어" })).toBeVisible();
+    await expect(draft).toHaveValue("private unsaved input");
+    expect(await current()).toMatchObject({ status: "paused", execution_revision: second.execution_revision });
+    expect(a.replies.map(reply => reply.action)).toEqual(["resume", "pause"]);
+    expect(b.signals.every(data => JSON.stringify(data) === JSON.stringify([rule.rule_id]))).toBe(true);
+  } finally {
+    deliver();
+    daemon.kill();
+    await exited;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 이전 연결의 목록과 승인 응답을 모두 붙잡는다. 데몬과 PTY는 계속 실행한다.
+async function disconnectDuringRead(page: PlaywrightTestArgs["page"]) {
+  return page.evaluateHandle(async () => {
+    const { useAutomationStore, pollAutomation } = await import("/src/features/automation/automationStore.ts");
+    const { publishTransportStatus } = await import("/src/features/daemon/transportFeed.ts");
+    const client = window.__mockDaemon!.client;
+    const list = client.automationList.bind(client);
+    const update = client.automationUpdate.bind(client);
+    let release!: () => void, captured!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const snapshot = new Promise<void>(resolve => { captured = resolve; });
+    client.automationList = async () => {
+      client.automationList = list;
+      const result = await list();
+      captured();
+      await gate;
+      return result;
+    };
+    let decision: AutomationRuleUpdate | undefined;
+    client.automationUpdate = async params => {
+      decision = params;
+      const response = update(params);
+      publishTransportStatus({ connected: false, generation: 2 });
+      const result = await response;
+      await gate;
+      return result;
+    };
+    pollAutomation(client);
+    await snapshot;
+    publishTransportStatus({ connected: false, generation: 1 });
+    return {
+      reconnect(generation: number) {
+        return new Promise(resolve => {
+          const unsubscribe = useAutomationStore.subscribe((state, previous) => {
+            if (!previous.reviewSyncRequired || state.reviewSyncRequired) return;
+            unsubscribe();
+            resolve(state.rules[0]);
+          });
+          publishTransportStatus({ connected: true, generation });
+        });
+      },
+      finish() {
+        release();
+        return decision;
+      },
+      current: () => useAutomationStore.getState().rules[0],
+    };
+  });
+}
+
+// 응답을 풀기 전에는 승인도 폼 복원도 불가능하다. 선택적으로 승인 직전의 실제 목록을 먼저 전달한다.
+async function reloadPendingReview(page: PlaywrightTestArgs["page"], id: string, port: number,
+  stale?: Awaited<ReturnType<DaemonClient["automationList"]>>) {
+  await page.addInitScript(({ port, stale }) => {
+    const bridge = window as unknown as {
+      readSharedRules: DaemonClient["automationList"];
+      updateSharedRule(params: AutomationRuleUpdate): Promise<{
+        result: { rule: Awaited<ReturnType<DaemonClient["automationUpdate"]>> }; error?: RpcClientError;
+      }>;
+    };
+    const gate = new Promise<void>(resolve => window.addEventListener("release-review", () => resolve(), { once: true }));
+    let harness: { client: DaemonClient };
+    Object.defineProperty(window, "__mockDaemon", {
+      configurable: true,
+      get: () => harness,
+      set(value) {
+        harness = value;
+        const { client } = harness;
+        const ready = client.automationAiSet({ base_url: "http://127.0.0.1:" + port + "/v1", model: "local" });
+        client.automationList = async () => {
+          await ready;
+          await gate;
+          if (stale) {
+            const first = stale;
+            stale = undefined;
+            return first;
+          }
+          return bridge.readSharedRules();
+        };
+        client.automationUpdate = async params => {
+          const { result, error } = await bridge.updateSharedRule(params);
+          if (error) throw new Error(error.code);
+          return result.rule;
+        };
+      },
+    });
+  }, { port, stale });
+  await page.reload();
+  await bindFocused(page, id);
+  await page.locator(".automation-button").click();
+  await expect(page.locator(".automation-rule")).toHaveCount(0);
+  return page.evaluate(async () => {
+    const { useAutomationStore } = await import("/src/features/automation/automationStore.ts");
+    const before = useAutomationStore.getState();
+    const restored = new Promise(resolve => {
+      const unsubscribe = useAutomationStore.subscribe(state => {
+        if (!state.loaded || state.reviewSyncRequired) return;
+        unsubscribe();
+        resolve({ rule: state.rules[0], text: state.draft?.text || state.draft?.goal,
+          delivered: state.history.find(event => event.change === "fired")?.audit?.proposal_id });
+      });
+    });
+    window.dispatchEvent(new Event("release-review"));
+    return { locked: before.reviewSyncRequired, empty: before.draft === null, restored: await restored };
+  });
+}
+
+for (const outcome of ["submitted", "expired", "reconnected", "reload", "stale-first", "completion-first", "sending", "edited"] as const) {
+  const approvalReload = outcome === "stale-first" || outcome === "completion-first" || outcome === "sending";
+  const title = outcome === "edited"
+    ? "입력 수정 뒤 늦은 승인은 이전 목록에서도 잠기고 새로 승인한 입력만 실행된다"
+    : outcome === "sending"
+    ? "승인 응답 후 전송 확인 중 새로고침은 재승인 없이 최신 작성 입력을 복원한다"
+    : approvalReload
+    ? `승인 처리 후 응답 전 새로고침은 재승인 없이 전송 결과와 작성 입력을 복원한다 (${outcome})`
+    : outcome === "reload"
+    ? "승인 대기 중 탭 새로고침은 최신 작성 입력을 복원하고 한 번만 전송한다"
+    : outcome === "reconnected"
+    ? "브라우저 재연결은 미응답 조회를 건너뛰고 승인 대기와 전송 단계를 중복 없이 복원한다"
+    : `데몬 강제 재시작 후 이전 승인 상태와 작성 중인 폼을 보존하고 재전송하지 않는다 (${outcome})`;
+  test(title, async ({ page, context }) => {
+    test.skip(!process.env.IYAGI_TEST_DAEMON, "requires the real daemon");
+    const { readFile, writeFile } = await import("node:fs/promises");
+    const dir = await mkdtemp(join(tmpdir(), "iyagi-reconnect-"));
+    const start = () => startTestDaemon(dir);
+    let daemon = start();
+    let exited = once(daemon, "exit");
+    let calls = 0;
+    const ai = createServer(async (req, res) => {
+      for await (const _chunk of req) { /* drain */ }
+      calls++;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "sh record.sh" } }] }));
+    });
+    const call = async (method: string, params: unknown = {}) => {
+      const { result, error } = await rpc(dir, method, params);
+      if (error) throw new Error(method + " " + error.code);
+      return result;
+    };
+    const read = async () => (await call("automation.list")).rules[0];
+    const output = () => readFile(join(dir, "steps"), "utf8");
+    let listener: Awaited<ReturnType<typeof controlStream>> | undefined;
+    try {
+      await writeFile(join(dir, "record.sh"), "printf 'ONCE\\n' >> steps\n");
+      if (outcome === "edited") await writeFile(join(dir, "edited.sh"), "printf 'EDITED\\n' >> steps\n");
+      await writeFile(join(dir, "steps"), "");
+      ai.listen(0, "127.0.0.1");
+      await once(ai, "listening");
+      const address = ai.address();
+      if (!address || typeof address === "string") throw new Error("missing local endpoint");
+      await expect.poll(async () => {
+        if (daemon.exitCode !== null || daemon.signalCode !== null) {
+          throw Error(`daemon exited during startup: ${daemon.exitCode ?? daemon.signalCode}`);
+        }
+        try {
+          return (await call("automation.list")).rules;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === "ENOENT" || code === "ECONNREFUSED") return code;
+          throw error;
+        }
+      }, { timeout: 15_000 }).toEqual([]);
+      const { session_id } = await call("workload.launch", {
+        request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: "/bin/sh", argv: ["-i"],
+        env_overrides: { ENV: "/dev/null", HISTFILE: "/dev/null", PS1: "LOCAL> " },
+        mode: "shell", cols: 80, rows: 24, priority: 1,
+        policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
+      });
+      await call("automation.ai.set", { base_url: "http://127.0.0.1:" + address.port + "/v1", model: "local" });
+      const { rule } = await call("automation.create_protected", { spec: {
+        name: "Recovery", target: { kind: "sessions", session_ids: [session_id] },
+        trigger: { kind: "every", interval_ms: 3600000 }, text: "", writer: { goal: "check" },
+        submit: true, protected: true, pause_on_user_input: true,
+      } });
+      const fire = { rule_id: rule.rule_id, action: "fire_now", request_id: randomUUID(),
+        expected_rule_revision: rule.rule_revision, expected_session_ids: [session_id] };
+      listener = await controlStream(dir);
+      // The daemon broadcasts only after the audit transaction has completed.
+      const committed = async (change: string) => {
+        for (;;) {
+          const frame = (await listener!.stream.next()).value;
+          if (frame.event === "automation.changed" && frame.payload.rule_id === rule.rule_id &&
+              frame.payload.change === change && frame.payload.audit) return frame.payload;
+        }
+      };
+      await call("automation.update", fire);
+      const proposed = await committed("paused");
+      const pending = await read();
+      const review_id = pending.targets[0].review_id;
+      expect(review_id).toBeTruthy();
+      const updates: AutomationRuleUpdate[] = [];
+      const tab = await openControlTab(page, dir, session_id, address.port,
+        outcome === "reload" || approvalReload || outcome === "edited" ? async params => { updates.push(params); } : undefined);
+      const approve = tab.card.getByRole("button", { name: /^승인하고 전송/ });
+      const draft = page.locator("#automation-text, #automation-goal").first();
+      await draft.fill("unsaved local changes");
+      await expect(approve).toBeEnabled();
+      if (outcome === "edited") {
+        // 첫 탭에서 승인 클릭 후 RPC 전달을 보류하고, 충돌 직후의 조회에는 편집 전 목록만 돌려준다.
+        const delayed = await page.evaluateHandle(async () => {
+          const client = window.__mockDaemon!.client;
+          const list = client.automationList;
+          const update = client.automationUpdate.bind(client);
+          const snapshot = await list();
+          let release!: () => void, entered!: () => void;
+          const gate = new Promise<void>(resolve => { release = resolve; });
+          const queued = new Promise<void>(resolve => { entered = resolve; });
+          client.automationList = async () => snapshot;
+          client.automationUpdate = async params => {
+            entered();
+            await gate;
+            return update(params);
+          };
+          return { queued, release, refresh: async () => {
+            const { useAutomationStore } = await import("/src/features/automation/automationStore.ts");
+            client.automationList = list;
+            await useAutomationStore.getState().refresh(client);
+          } };
+        });
+        await approve.press("Enter");
+        await delayed.evaluate(c => c.queued);
+        const other = await context.newPage();
+        const peer = await openControlTab(other, dir, session_id, address.port);
+        await other.exposeFunction("editPendingFields", params => call("automation.fields", params));
+        await other.evaluate(() => {
+          window.__mockDaemon!.client.automationFields = (window as unknown as {
+            editPendingFields: NonNullable<DaemonClient["automationFields"]>;
+          }).editPendingFields;
+        });
+        const fields = peer.card.locator(".automation-fields");
+        const edited = "sh edited.sh";
+        await fields.getByRole("button", { name: "줄별 검토 및 수정" }).press("Enter");
+        await fields.getByLabel("1번 입력 처리").selectOption("edit");
+        await fields.getByLabel("1번 입력 수정").fill(edited);
+        await fields.getByRole("button", { name: "선택 검증" }).press("Enter");
+        await expect(fields.locator("pre")).toHaveText(edited);
+        await fields.getByRole("button", { name: "선택 적용", exact: true }).press("Enter");
+        await expect(peer.card.locator(".automation-review-text")).toHaveText(edited);
+        const latest = await read();
+        const input = latest.targets[0];
+        expect(input.review_id).not.toBe(review_id);
+        expect(BigInt(latest.execution_revision)).toBeGreaterThan(BigInt(pending.execution_revision));
+        await page.bringToFront();
+        await delayed.evaluate(c => c.release());
+        await expect(tab.card.locator(".automation-review-warning[role=alert]")).toContainText("이전 승인을 무효화");
+        await expect(approve).toBeDisabled();
+        expect(tab.replies).toEqual([{ action: "approve", error: "automation_execution_changed" }]);
+        expect(updates).toMatchObject([{ review_id, request_id: fire.request_id, expected_execution_revision: pending.execution_revision }]);
+        const current = { ...updates[0], expected_execution_revision: latest.execution_revision, review_id: input.review_id };
+        const wrongInput = await rpc(dir, "automation.update", { ...current, review_id });
+        expect(wrongInput.error?.details?.reason_code).toBe("automation_review_changed");
+        const wrongKey = await rpc(dir, "automation.update", { ...current, request_id: randomUUID() });
+        expect(wrongKey.error?.details?.reason_code).toBe("automation_execution_changed");
+        expect(await read()).toMatchObject({ execution_revision: latest.execution_revision, targets: [{
+          review_id: input.review_id, review_status: "pending", pending_text: edited, fires: 0,
+        }] });
+        expect(await output()).toBe("");
+        await delayed.evaluate(c => c.refresh());
+        await expect(tab.card.locator(".automation-review-text")).toHaveText(edited);
+        await expect(approve).toBeEnabled();
+        await approve.press("Enter");
+        const fired = await committed("fired");
+        expect(fired.audit.proposal_id).toBe(proposed.audit.proposal_id);
+        await expect.poll(output).toBe("EDITED\n");
+        await expect(approve).toHaveCount(0);
+        expect(updates[1]).toMatchObject({ review_id: input.review_id, request_id: fire.request_id,
+          expected_execution_revision: latest.execution_revision });
+        expect((await rpc(dir, "automation.update", updates[1])).error?.code).toBe("REVISION_CONFLICT");
+        expect((await read()).targets[0].fires).toBe(1);
+        await expect(draft).toHaveValue("unsaved local changes");
+        expect(calls).toBe(1);
+        return;
+      }
+      if (approvalReload) {
+        const before = await call("automation.list");
+        // 전송 확인 중에는 실제 승인 응답을 전달하고 이후의 목록 조회만 끊는다.
+        // 나머지 두 경우는 승인 응답 자체를 이전 문서에서 보류한다.
+        const connection = await page.evaluateHandle(acknowledge => {
+          const client = window.__mockDaemon!.client;
+          const update = client.automationUpdate.bind(client);
+          const list = client.automationList;
+          let received!: () => void;
+          const done = new Promise<void>(resolve => { received = resolve; });
+          client.automationUpdate = async params => {
+            const result = await update(params);
+            received();
+            if (acknowledge) {
+              client.automationList = async () => { throw Error("delivery status unavailable"); };
+              return result;
+            }
+            return new Promise<never>(() => {});
+          };
+          client.automationList = () => new Promise<never>(() => {});
+          return { done, observe: async () => {
+            const { useAutomationStore } = await import("/src/features/automation/automationStore.ts");
+            client.automationList = list;
+            await useAutomationStore.getState().refresh(client);
+          } };
+        }, outcome === "sending");
+        await approve.press("Enter");
+        await connection.evaluate(c => c.done);
+        if (outcome === "sending") {
+          await expect(tab.card.locator(".automation-review-status")).toHaveText("승인됨 · 전송 확인 중");
+          await expect.poll(() => page.evaluate(async () => {
+            const { useAutomationStore } = await import("/src/features/automation/automationStore.ts");
+            const state = useAutomationStore.getState();
+            return [state.reviewRequests.length, state.error, state.rules[0]?.targets[0].in_flight];
+          })).toEqual([0, "delivery status unavailable", true]);
+        }
+        const fired = await committed("fired");
+        expect(fired.audit.proposal_id).toBe(proposed.audit.proposal_id);
+        await expect.poll(output).toBe("ONCE\n");
+        const done = await read();
+        expect(BigInt(done.execution_revision)).toBeGreaterThan(BigInt(pending.execution_revision));
+        if (outcome === "completion-first" || outcome === "sending") {
+          if (outcome === "completion-first") await connection.evaluate(c => c.observe());
+          await expect(approve).toHaveCount(0);
+        } else {
+          await expect(approve).toBeDisabled();
+        }
+        const latest = outcome === "sending" ? "전송 확인 중 작성한 다음 입력" : "승인 응답 대기 중 작성한 다음 입력";
+        await draft.fill(latest);
+        const snapshot = await reloadPendingReview(page, session_id, address.port,
+          outcome === "completion-first" ? undefined : before);
+        const delivered = { execution_revision: done.execution_revision, targets: [{
+          session_id, fires: 1, last_pty_submitted: true, manual_fire: { request_id: fire.request_id },
+        }] };
+        expect(snapshot).toMatchObject({ locked: true, empty: true, restored: {
+          rule: delivered, text: latest, delivered: proposed.audit.proposal_id,
+        } });
+        await expect(approve).toHaveCount(0);
+        await expect(tab.card.locator(".automation-delivery-last")).toContainText("Enter 전송됨");
+        await expect(draft).toHaveValue(latest);
+        expect(updates).toMatchObject([{ action: "approve", review_id, expected_execution_revision: pending.execution_revision }]);
+        expect((await rpc(dir, "automation.update", updates[0])).error?.code).toBe("REVISION_CONFLICT");
+        expect((await call("automation.update", fire)).rule).toMatchObject(delivered);
+        expect(await output()).toBe("ONCE\n");
+        expect(calls).toBe(1);
+        return;
+      }
+      if (outcome === "reload") {
+        const latest = "새로고침 직전 마지막 수정";
+        await draft.fill(latest);
+        const snapshot = await reloadPendingReview(page, session_id, address.port);
+        expect(snapshot).toMatchObject({ locked: true, empty: true, restored: {
+          text: latest, rule: { execution_revision: pending.execution_revision, targets: [{
+            session_id, review_status: "pending", review_id, phase: "paused", fires: 0,
+            manual_fire: { request_id: fire.request_id },
+          }] },
+        } });
+        await expect(draft).toHaveValue(latest);
+        await expect(approve).toBeEnabled();
+        expect(updates).toEqual([]);
+        expect(await output()).toBe("");
+        expect(await page.evaluate(() => sessionStorage.getItem("iyagi.automation.review-reload.v1"))).toBeNull();
+        await approve.press("Enter");
+        const fired = await committed("fired");
+        expect(fired.audit.proposal_id).toBe(proposed.audit.proposal_id);
+        await expect.poll(output).toBe("ONCE\n");
+        await expect(approve).toHaveCount(0);
+        expect(updates).toMatchObject([{ action: "approve", review_id,
+          expected_execution_revision: pending.execution_revision }]);
+        const done = await read();
+        expect(BigInt(done.execution_revision)).toBeGreaterThan(BigInt(pending.execution_revision));
+        expect((await rpc(dir, "automation.update", updates[0])).error?.code).toBe("REVISION_CONFLICT");
+        expect((await call("automation.update", fire)).rule).toMatchObject({
+          execution_revision: done.execution_revision, targets: [{ fires: 1, last_pty_submitted: true }],
+        });
+        await expect(draft).toHaveValue(latest);
+        expect(calls).toBe(1);
+        expect(await output()).toBe("ONCE\n");
+        return;
+      }
+      if (outcome === "reconnected") {
+        const connection = await disconnectDuringRead(page);
+        await expect(approve).toBeDisabled();
+        await draft.fill("edited while disconnected");
+        const restored = await connection.evaluate(c => c.reconnect(2));
+        expect(restored).toMatchObject({ execution_revision: pending.execution_revision, targets: [{
+          session_id, review_id, phase: "paused", review_status: "pending", fires: 0,
+          manual_fire: { request_id: fire.request_id },
+        }] });
+        await expect(approve).toBeEnabled();
+        await expect(draft).toHaveValue("edited while disconnected");
+        await approve.press("Enter");
+        const fired = await committed("fired");
+        expect(fired.audit.proposal_id).toBe(proposed.audit.proposal_id);
+        await expect.poll(output).toBe("ONCE\n");
+        await draft.fill("latest edit after approval");
+        const done = await read();
+        expect(BigInt(done.execution_revision)).toBeGreaterThan(BigInt(pending.execution_revision));
+        const delivered = { execution_revision: done.execution_revision, targets: [{
+          session_id, phase: done.targets[0].phase, fires: 1, last_pty_submitted: true,
+        }] };
+        expect(await connection.evaluate(c => c.reconnect(3))).toMatchObject(delivered);
+        const decision = await connection.evaluate(c => c.finish());
+        expect(decision).toMatchObject({ action: "approve", review_id, expected_execution_revision: pending.execution_revision });
+        expect((await rpc(dir, "automation.update", decision)).error?.code).toBe("REVISION_CONFLICT");
+        expect((await call("automation.update", fire)).rule).toMatchObject(delivered);
+        expect(await connection.evaluate(c => c.current())).toMatchObject(delivered);
+        await expect(approve).toHaveCount(0);
+        await expect(draft).toHaveValue("latest edit after approval");
+        expect(tab.replies.map(item => item.action)).toEqual(["approve"]);
+        expect(await output()).toBe("ONCE\n");
+        expect(calls).toBe(1);
+        return;
+      }
+      const expected = outcome === "submitted" ? "ONCE\n" : "";
+      if (outcome === "submitted") {
+        await approve.press("Enter");
+        const fired = await committed("fired");
+        expect(fired.audit.proposal_id).toBe(proposed.audit.proposal_id);
+        await expect.poll(output).toBe(expected);
+        await expect(approve).toHaveCount(0);
+      }
+      const before = await read();
+      expect(before.targets[0].fires).toBe(outcome === "submitted" ? 1 : 0);
+      listener.socket.destroy();
+      await page.evaluate(async () => {
+        const { publishTransportStatus } = await import("/src/features/daemon/transportFeed.ts");
+        publishTransportStatus({ connected: false, generation: 1 });
+      });
+      daemon.kill("SIGKILL");
+      await exited;
+      daemon = start();
+      exited = once(daemon, "exit");
+      await expect.poll(async () => (await read().catch(() => null))?.rule_id).toBe(rule.rule_id);
+      const restored = await read();
+      expect(restored).toMatchObject({ status: "ended", ended_reason: "daemon-restart",
+        recovered_approval: outcome, targets: [] });
+      expect(BigInt(restored.execution_revision)).toBeGreaterThan(BigInt(before.execution_revision));
+      expect(JSON.stringify(restored)).not.toContain(review_id);
+      expect(JSON.stringify(restored)).not.toContain("sh record.sh");
+      await page.evaluate(async () => {
+        const { publishTransportStatus } = await import("/src/features/daemon/transportFeed.ts");
+        publishTransportStatus({ connected: true, generation: 2 });
+      });
+      const message = outcome === "submitted" ? "Enter가 전송됐습니다" : "승인되지 않아 만료";
+      await expect(tab.card.getByRole("status").filter({ hasText: message })).toBeVisible();
+      await expect(approve).toHaveCount(0);
+      await expect(draft).toHaveValue("unsaved local changes");
+      const replay = await rpc(dir, "automation.update", { ...fire, expected_rule_revision: restored.rule_revision });
+      expect(replay.error?.code).toBe("REQUEST_CONFLICT");
+      const stale = await rpc(dir, "automation.update", { rule_id: rule.rule_id, session_id, review_id,
+        action: "approve", expected_rule_revision: pending.rule_revision });
+      expect(stale.error?.code).toBe("REVISION_CONFLICT");
+      expect((await read()).execution_revision).toBe(restored.execution_revision);
+      expect(await output()).toBe(expected);
+      expect(calls).toBe(1);
+    } finally {
+      listener?.socket.destroy();
+      daemon.kill();
+      await exited;
+      ai.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 }

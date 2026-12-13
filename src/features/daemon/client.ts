@@ -34,6 +34,25 @@ import type { AutomationChangedPayload } from "../../generated/AutomationChanged
 import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
 import type { AutomationDeleteParams } from "../../generated/AutomationDeleteParams";
 import type { AutomationDeleteResult } from "../../generated/AutomationDeleteResult";
+import type { AutomationHistoryQuery } from "../../generated/AutomationHistoryQuery";
+import type { AutomationHistorySlice } from "../../generated/AutomationHistorySlice";
+import type { AutomationContextRequest } from "../../generated/AutomationContextRequest";
+import type { AutomationContextResult } from "../../generated/AutomationContextResult";
+import type { AutomationProviderReport } from "../../generated/AutomationProviderReport";
+import type { TerminalProjectRequest } from "../../generated/TerminalProjectRequest";
+import type { TerminalProjectResult } from "../../generated/TerminalProjectResult";
+import type { PaletteRequest } from "../../generated/PaletteRequest";
+import type { PaletteResult } from "../../generated/PaletteResult";
+import type { AutomationFieldRequest } from "../../generated/AutomationFieldRequest";
+import type { AutomationFieldReport } from "../../generated/AutomationFieldReport";
+import type { AutomationProviderRequest } from "../../generated/AutomationProviderRequest";
+import type { AutomationDiagnostics } from "../../generated/AutomationDiagnostics";
+import type { AutomationHealth } from "../../generated/AutomationHealth";
+import type { AutomationVersions } from "../../generated/AutomationVersions";
+import type { AutomationVersionRequest } from "../../generated/AutomationVersionRequest";
+import type { AutomationQualityPage } from "../../generated/AutomationQualityPage";
+import type { AutomationHistoryManage } from "../../generated/AutomationHistoryManage";
+import type { AutomationHistoryPage } from "../../generated/AutomationHistoryPage";
 import type { AutomationListResult } from "../../generated/AutomationListResult";
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
 import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
@@ -426,6 +445,10 @@ export interface RemoteAccessStatus {
   host_id: string;
   host_name: string;
   listener: { state: string; address?: string; reason?: string };
+  listen_candidates?: string[];
+  interface_scan_ok?: boolean;
+  daemon_build?: string;
+  pairing_expires_at_ms?: number | null;
   connected_devices: string[];
 }
 
@@ -437,6 +460,7 @@ export interface RemoteDevice {
 }
 
 export interface PairingOffer {
+  invite?: string;
   code: string;
   expires_at_ms: number;
   listen: string;
@@ -486,6 +510,7 @@ export interface DaemonClient {
   remoteEnable?(listen?: string): Promise<RemoteAccessStatus>;
   remoteDisable?(): Promise<RemoteAccessStatus>;
   remotePairBegin?(deviceName?: string): Promise<PairingOffer>;
+  remotePairCancel?(expiresAtMs: number): Promise<void>;
   remoteDevices?(): Promise<RemoteDevice[]>;
   remoteRevoke?(deviceId: string): Promise<boolean>;
   hostInfo?(): Promise<HostInfo>;
@@ -593,8 +618,24 @@ export interface DaemonClient {
   automationCreate(params: AutomationCreateParams): Promise<AutomationRuleSnapshot>;
   /** 규칙 전부(대상별 진행 상황 포함) + 최근 변화(`automation.list`). */
   automationList(): Promise<AutomationListResult>;
+  /** 이전 기록은 마지막 event_id 앞부터 조회한다. */
+  automationHealth?(): Promise<AutomationHealth>;
+  terminalProject?(request: TerminalProjectRequest): Promise<TerminalProjectResult>;
+  terminalPalette?(request: PaletteRequest): Promise<PaletteResult>;
+  automationFields?(request: AutomationFieldRequest): Promise<AutomationFieldReport>;
+  automationContext?(request: AutomationContextRequest): Promise<AutomationContextResult>;
+  automationProviders?(request: AutomationProviderRequest): Promise<AutomationProviderReport>;
+  automationDiagnostics?(): Promise<AutomationDiagnostics>;
+  automationVersions?(request: AutomationVersionRequest): Promise<AutomationVersions>;
+  automationQuality?(offset?: number, revision?: string): Promise<AutomationQualityPage>;
+  automationHistoryQuery?(query: Partial<AutomationHistoryQuery>): Promise<AutomationHistorySlice>;
+  automationHistoryManage?(params: AutomationHistoryManage): Promise<number>;
+  automationHistoryPage?(before?: string): Promise<AutomationHistoryPage>;
   /** 멈춤·재개 또는 정의 교체(`automation.update`). */
   automationUpdate(params: AutomationUpdateParams): Promise<AutomationRuleSnapshot>;
+  /** Only an in-process executor can prove that a rejected call never reached dispatch.
+   * A missing receipt over RPC is always inconclusive. */
+  automationFireAccepted?(ruleId: string, requestId: string): boolean | undefined;
   /** 규칙 삭제(`automation.delete`). 없던 규칙이면 deleted: false. */
   automationDelete(params: AutomationDeleteParams): Promise<AutomationDeleteResult>;
   /**

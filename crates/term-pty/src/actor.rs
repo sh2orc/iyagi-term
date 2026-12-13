@@ -785,7 +785,14 @@ impl SessionActorHandle {
         let (input_revision, output_seq) = expected;
         let window = Duration::from_millis(750);
         let guard = ChunkGuard::new(output_seq, allowed, Instant::now() + window);
-        self.enqueue_checked(input_id, data, guard, Some(input_revision), window, ownership)
+        self.enqueue_checked(
+            input_id,
+            data,
+            guard,
+            Some(input_revision),
+            window,
+            ownership,
+        )
     }
 
     /// Review-gated input (`summary.draft_send`). `data` (≤ 4 KiB) is written

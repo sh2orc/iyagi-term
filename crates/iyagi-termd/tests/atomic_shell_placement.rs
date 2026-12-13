@@ -2515,3 +2515,40 @@ fn the_apps_reserved_launch_requests_hold_exactly_the_requested_resources() {
     );
     wait_idle(&mut client, "over capacity");
 }
+
+#[test]
+fn terminal_rpc_deadline_cancels_reserved_and_ordinary_shells_without_renewal() {
+    let daemon = DaemonProc::spawn_placement_fixture(
+        "shell-deadline",
+        Some(common::relaxed_admission(
+            json!({"limits":{"managed_concurrency":1}}),
+        )),
+    );
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    common::wait_for_cpu_headroom(&mut client, Duration::from_secs(15));
+    for method in [
+        "workload.launch_reserved_shell",
+        "workload.launch_reserved_shell",
+        "workload.launch",
+    ] {
+        let mut request = launch_request("shell", &["echo"], "1048576");
+        request["max_duration_ms"] = json!(0);
+        assert_eq!(
+            client.request(method, request.clone()).unwrap_err()["code"],
+            "INVALID_ARGUMENT"
+        );
+        request["max_duration_ms"] = json!(600);
+        let first = client.request(method, request.clone()).unwrap();
+        let id = &first["workload_id"];
+        assert_eq!(
+            client.request(method, request.clone()).unwrap()["workload_id"],
+            *id
+        );
+        request["max_duration_ms"] = json!(60_000);
+        assert_eq!(
+            client.request(method, request).unwrap_err()["code"],
+            "REQUEST_CONFLICT"
+        );
+        common::wait_workload_state(&mut client, id, &["CANCELLED"], Duration::from_secs(10));
+    }
+}

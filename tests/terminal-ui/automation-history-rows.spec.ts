@@ -2,7 +2,8 @@ import { expect, test } from "@playwright/test";
 import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import { prepare } from "../mission-ui/helpers";
 
-test("기록 펼침을 구분하고 Enter와 Space로 초점이 있는 행만 열고 닫는다", async ({ page }) => {
+test("기록 펼침을 구분하고 Enter와 Space로 초점이 있는 행만 열고 닫는다", async ({ page, browserName }) => {
+  const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
   await prepare(page);
   await page.setViewportSize({ width: 640, height: 480 });
   const writes = await page.evaluateHandle(() => {
@@ -36,13 +37,13 @@ test("기록 펼침을 구분하고 Enter와 Space로 초점이 있는 행만 �
   await expect(copy).toBeVisible();
   await expect(first).toBeFocused();
   await expect(first).not.toHaveAccessibleName(/first-input/);
-  await page.keyboard.press("Tab");
+  await page.keyboard.press(tab);
   await expect(copy).toBeFocused();
-  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press(`Shift+${tab}`);
   await expect(first).toBeFocused();
   await page.keyboard.press("Space");
   await expect(rows.first().locator(".automation-history-copy")).toHaveCount(0);
-  await page.keyboard.press("Tab");
+  await page.keyboard.press(tab);
   await expect(second).toBeFocused();
   await page.keyboard.press("Space");
   await expect(rows.nth(1).locator(".automation-history-copy-detail")).toHaveText("error-only");

@@ -15,8 +15,6 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { useI18n } from "../../i18n";
 import {
   OVERRIDABLE_ACTIONS,
-  bindingLabel,
-  effectiveBinding,
   isReservedForTerminal,
   validateShortcutOverrides,
   type KeyBinding,
@@ -25,6 +23,7 @@ import {
   type ShortcutOverrides,
 } from "../terminal/shortcuts";
 import { usePreferences } from "../../store/preferences";
+import { ShortcutTable, shortcutBindingLabel } from "./ShortcutTable";
 import { shortcutHints } from "./shortcutHints";
 
 export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
@@ -87,37 +86,10 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
   const labelFor = (action: ShortcutAction): string =>
     t(hints.find((hint) => hint.action === action)?.labelKey ?? "settings.shortcuts.default");
   const errorText = (error: OverrideError): string => t(error.key, { action: error.clash ? labelFor(error.clash) : "" });
-  const currentBindingLabel = (action: ShortcutAction): string => {
-    const binding = effectiveBinding(action, props.platform, overrides);
-    return binding ? bindingLabel(binding, props.platform) : t("settings.shortcuts.passedThrough");
-  };
-
   return (
     <>
       <p className="muted">{t("settings.shortcuts.note")}</p>
-      <table className="shortcut-table">
-        <thead>
-          <tr>
-            <th scope="col">{t("settings.shortcuts.action")}</th>
-            <th scope="col">{t("settings.shortcuts.keys")}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {hints.map((hint) => (
-            <tr key={hint.action}>
-              <th scope="row">
-                {t(hint.labelKey)}
-                {hint.requiresSelection ? (
-                  <small className="muted"> {t("settings.shortcuts.needsSelection")}</small>
-                ) : null}
-              </th>
-              <td>
-                {overrides[hint.action] ? currentBindingLabel(hint.action) : hint.keys.map((key) => <kbd key={key}>{key}</kbd>)}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <ShortcutTable platform={props.platform} />
 
       <details className="shortcut-advanced">
         <summary>{t("settings.shortcuts.advanced")}</summary>
@@ -139,7 +111,7 @@ export function ShortcutsPanel(props: { platform: Platform }): JSX.Element {
               <li key={action}>
                 <span className="shortcut-override-action" id={rowId}>{labelFor(action)}</span>
                 <span className="shortcut-override-binding" id={bindingId}>
-                  {overrides[action] === undefined ? `${t("settings.shortcuts.default")} · ` : ""}{currentBindingLabel(action)}
+                  {overrides[action] === undefined ? `${t("settings.shortcuts.default")} · ` : ""}{shortcutBindingLabel(action, props.platform, overrides, t("settings.shortcuts.passedThrough"))}
                 </span>
                 <button
                   id={changeId}

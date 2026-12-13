@@ -450,6 +450,7 @@ mod tests {
                 cpu_max_cores: None,
                 pids_max: None,
             },
+            max_duration_ms: None,
             claude_provider: provider,
         }
     }

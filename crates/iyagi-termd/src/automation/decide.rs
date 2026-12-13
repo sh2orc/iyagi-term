@@ -25,6 +25,8 @@ pub(crate) struct TargetClock {
     pub last_fired: Option<u64>,
     /// `every`의 다음 차례.
     pub next_every_at: u64,
+    /// 사람이 AI 입력을 거절해 마무리한 차례의 시각.
+    pub reviewed_at: Option<u64>,
     /// `output` 문구를 마지막으로 본 시각.
     pub phrase_hit_at: Option<u64>,
     /// 터미널에 쓰지 못한 보냄이 이어진 수(닿으면 0으로)와 그 마지막 시도.
@@ -32,6 +34,8 @@ pub(crate) struct TargetClock {
     pub last_failed: Option<u64>,
     /// 마지막 실패에 상대가 알린, 그 전에는 다시 하지 않을 시각(AI API의 Retry-After).
     pub retry_not_before: Option<u64>,
+    /// Output invalidated an in-flight request. This is independent of failure backoff.
+    pub settle_until: Option<u64>,
 }
 
 /// 세션의 시계.
@@ -63,6 +67,7 @@ pub(crate) enum Due {
 /// 조건이 찼는가.
 pub(crate) fn due(trigger: &AutomationTrigger, t: &TargetClock, s: &SessionClock, now: u64) -> Due {
     match trigger {
+        AutomationTrigger::ManualContext => Due::NotYet(None),
         AutomationTrigger::Every { .. } => {
             if now >= t.next_every_at {
                 Due::Now
@@ -76,6 +81,7 @@ pub(crate) fn due(trigger: &AutomationTrigger, t: &TargetClock, s: &SessionClock
                 s.last_output,
                 s.last_user_input,
                 t.last_fired,
+                t.reviewed_at,
             ]
             .into_iter()
             .flatten()
@@ -89,7 +95,11 @@ pub(crate) fn due(trigger: &AutomationTrigger, t: &TargetClock, s: &SessionClock
             }
         }
         AutomationTrigger::Output { .. } => {
-            let since = t.last_fired.unwrap_or(0).max(t.attached_at);
+            let since = t
+                .last_fired
+                .max(t.reviewed_at)
+                .unwrap_or(0)
+                .max(t.attached_at);
             let Some(hit) = t.phrase_hit_at.filter(|&hit| hit >= since) else {
                 return Due::NotYet(None);
             };
@@ -104,10 +114,15 @@ pub(crate) fn due(trigger: &AutomationTrigger, t: &TargetClock, s: &SessionClock
             // 끝난 차례는 그 뒤에 터미널에 닿은 자동 입력(어느 규칙·예약이든)·사람이
             // 제출한 것·새로 시작한 차례가 없을 때만 아직 답하지 않은 차례다. 쓰지 못한
             // 시도는 답이 아니다 — 다시 보낸다.
-            let answered = [s.last_delivered, s.last_user_submit, s.turn_started]
-                .into_iter()
-                .flatten()
-                .max();
+            let answered = [
+                s.last_delivered,
+                s.last_user_submit,
+                s.turn_started,
+                t.reviewed_at,
+            ]
+            .into_iter()
+            .flatten()
+            .max();
             // Esc·Ctrl-C는 응답이 끝난 뒤에 눌러도 그 차례의 후속 입력을 취소한다.
             // 밀리초가 같으면 순서를 알 수 없으므로 취소를 우선한다.
             let interrupted = s
@@ -155,10 +170,13 @@ pub(crate) fn backoff_ms(streak: u32) -> u64 {
 /// 다시 한다(막힌 터미널을 두드리지 않게). 상대가 더 오래 기다리라고 했으면(AI API의
 /// Retry-After) 그때까지.
 pub(crate) fn throttle(t: &TargetClock, now: u64) -> Option<(u64, &'static str)> {
-    let failed = t.last_failed.filter(|_| t.fail_streak > 0)?;
-    let until = failed
-        .saturating_add(backoff_ms(t.fail_streak.saturating_add(1)))
-        .max(t.retry_not_before.unwrap_or(0));
+    // A stale draft also has a short quiet period, without counting a failure.
+    let until = t
+        .last_failed
+        .filter(|_| t.fail_streak > 0)
+        .map(|failed| failed.saturating_add(backoff_ms(t.fail_streak.saturating_add(1))))
+        .map(|until| until.max(t.retry_not_before.unwrap_or(0)))
+        .max(t.settle_until)?;
     (now < until).then_some((until, "retry-wait"))
 }
 
@@ -426,6 +444,14 @@ mod tests {
     }
 
     #[test]
+    fn invalidated_output_has_a_short_quiet_period_without_a_send_failure() {
+        let mut t = clock(0);
+        t.settle_until = Some(2_000);
+        assert_eq!(throttle(&t, 1_000), Some((2_000, "retry-wait")));
+        assert_eq!(throttle(&t, 2_000), None);
+    }
+
+    #[test]
     fn a_failed_send_waits_longer_each_time_before_retrying() {
         let mut t = clock(0);
         // 쓰지 못한 시도에서 센다(조건은 닿은 보냄만 쓴다 — 처음이면 그런 보냄이 없다).
@@ -525,6 +551,22 @@ mod tests {
         assert_eq!(guard(&g, now), Some("agent-missing"));
         g.guard_suspended = true;
         assert_eq!(guard(&g, now), Some("guard-suspended"));
+    }
+
+    #[test]
+    fn rejected_ai_input_consumes_its_turn_without_counting_as_a_send() {
+        let trigger = AutomationTrigger::AgentDone;
+        let mut target = clock(1_000);
+        let session = SessionClock {
+            turn_started: Some(2_000),
+            turn_ended: Some(10_000),
+            agent_idle: true,
+            ..SessionClock::default()
+        };
+        assert_eq!(due(&trigger, &target, &session, 11_500), Due::Now);
+        target.reviewed_at = Some(10_000);
+        assert_eq!(due(&trigger, &target, &session, 11_500), Due::NotYet(None));
+        assert_eq!(target.last_fired, None);
     }
 
     #[test]

@@ -12,7 +12,7 @@
 import type { IpcAdapter } from "./ipc";
 import type { DetectedShell } from "../terminal/shellProfiles";
 
-export type CliCandidateKind = "codex" | "claude" | "opencode" | "kimi" | "custom";
+export type CliCandidateKind = "codex" | "claude" | "opencode" | "kimi" | "mcode" | "custom";
 
 export interface CliCandidate {
   /** Discovered executable/shim path, as-is. */
@@ -45,6 +45,7 @@ const VERSION_ARGS: Readonly<Record<Exclude<CliCandidateKind, "custom">, string>
   claude: "--version",
   opencode: "--version",
   kimi: "--version",
+  mcode: "--version",
 };
 
 function kindForProgram(program: string): CliCandidateKind {
@@ -53,6 +54,7 @@ function kindForProgram(program: string): CliCandidateKind {
   if (base.startsWith("claude")) return "claude";
   if (base.startsWith("opencode")) return "opencode";
   if (base.startsWith("kimi")) return "kimi";
+  if (base.startsWith("mcode")) return "mcode";
   return "custom";
 }
 

@@ -9,4 +9,4 @@ export type AutomationListResult = { rules: Array<AutomationRuleSnapshot>,
 /**
  * 최근 변화(최신 먼저, 상한 [`limits::HISTORY_RETAINED`]). 로컬 저장소에 보관한다.
  */
-history: Array<AutomationChangedPayload>, };
+history: Array<AutomationChangedPayload>, history_revision?: string | null, history_total?: number | null, };

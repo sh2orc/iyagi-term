@@ -72,6 +72,44 @@ function result(line: string): SessionSearchResult {
 }
 
 describe("터미널 기록 검색", () => {
+  it("기록 검색 중 단추에 초점을 유지하고 실패 안내를 입력칸과 재시도 단추에 연결한다", async () => {
+    const request = pendingSearch();
+    edit("build");
+    const run = host.querySelector<HTMLButtonElement>(".modal-actions button")!;
+    run.focus();
+    act(() => { run.click(); });
+    expect(run.disabled).toBe(false);
+    expect(run.getAttribute("aria-disabled")).toBe("true");
+    expect(run.getAttribute("aria-busy")).toBe("true");
+    act(() => { run.click(); });
+    expect(searchJournals).toHaveBeenCalledTimes(1);
+    await act(async () => request.reject(new Error("offline")));
+    expect(document.activeElement).toBe(run);
+    expect(run.getAttribute("aria-disabled")).toBe("false");
+    expect(run.getAttribute("aria-busy")).toBe("false");
+    const status = host.querySelector('[role="status"]')!;
+    expect(status.textContent).toBe(t("search.journal.failed"));
+    for (const control of [input, run]) {
+      expect(control.getAttribute("aria-describedby")!.split(" ")).toContain(status.id);
+    }
+    edit("other");
+    expect(input.getAttribute("aria-describedby")).toBe("terminal-search-hint");
+    expect(run.hasAttribute("aria-describedby")).toBe(false);
+  });
+
+  it("검색어의 라벨과 범위 안내를 연결하고 입력기 조합 중 Enter는 검색하지 않는다", () => {
+    expect(host.querySelector<HTMLLabelElement>("#search-title label")?.htmlFor).toBe(input.id);
+    const hint = () => document.getElementById(input.getAttribute("aria-describedby")!)?.textContent;
+    expect(hint()).toBe(t("search.journal.hint"));
+    edit("검색");
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, isComposing: true }));
+    });
+    expect(searchJournals).not.toHaveBeenCalled();
+    scope("scrollback");
+    expect(hint()).toBe(t("search.hint"));
+  });
+
   it.each(["success", "failure"])("늦게 끝난 이전 검색(%s)이 최신 검색 결과를 덮지 않는다", async (outcome) => {
     const old = pendingSearch();
     const latest = pendingSearch();
@@ -228,8 +266,14 @@ describe("찾기 옵션(대소문자 구분·정규식)", () => {
     expect(searchFocused).toHaveBeenLastCalledWith("fail(", "next", { caseSensitive: false, regex: true });
     expect(host.querySelector('[role="status"]')?.textContent).toBe(t("search.invalidRegex"));
     expect(input.getAttribute("aria-invalid")).toBe("true");
+    const descriptions = () => input.getAttribute("aria-describedby")!.split(" ")
+      .map(id => document.getElementById(id)?.textContent);
+    expect(descriptions()).toEqual([t("search.hint"), t("search.invalidRegex")]);
+    expect(document.getElementById(input.getAttribute("aria-errormessage")!)?.textContent).toBe(t("search.invalidRegex"));
     edit("fail(ed)?");
     expect(input.hasAttribute("aria-invalid")).toBe(false);
+    expect(input.hasAttribute("aria-errormessage")).toBe(false);
+    expect(descriptions()).toEqual([t("search.hint")]);
     act(() => option(1).click());
   });
 });

@@ -16,7 +16,9 @@ use term_core::mission::reducer::{
     apply_control, apply_run_terminal, stopping_confirmed, ControlError, MissionAction,
     MissionRules,
 };
-use term_core::mission::scheduler::{select_dispatches, CapLimits, MissionSlice, SkipReason};
+use term_core::mission::scheduler::{
+    select_dispatches, try_dispatch_with, CapLimits, DispatchOutcome, MissionSlice, SkipReason,
+};
 
 fn artifact() -> ArtifactRef {
     ArtifactRef {
@@ -571,12 +573,8 @@ fn e07_round_robin_prevents_one_mission_from_starving_another() {
     );
 }
 
-#[test]
-fn e08_binding_cap_gives_queue_reasons_and_others_proceed() {
-    let binding = Id::generate();
-    let other = Id::generate();
-    let policy = policy(&binding);
-    let mk = |name: &str, bind: Id| Task {
+fn ready_task(name: &str, bind: Id) -> Task {
+    Task {
         id: Id::generate(),
         mission_id: Id::generate(),
         title: name.into(),
@@ -608,11 +606,145 @@ fn e08_binding_cap_gives_queue_reasons_and_others_proceed() {
         workspace_id: None,
         created_at: String::new(),
         updated_at: String::new(),
+    }
+}
+
+fn ready_slice<'a>(policy: &'a Policy, ready_tasks: Vec<&'a Task>) -> MissionSlice<'a> {
+    MissionSlice {
+        mission_id: Id::generate(),
+        state: MissionState::Running,
+        policy,
+        ready_tasks,
+        live_runs: vec![],
+        open_blocking_decisions: vec![],
+        fairness_cursor: 0,
+        runs: &[],
+    }
+}
+
+#[test]
+fn only_committed_work_counts_towards_all_three_caps() {
+    let binding = Id::generate();
+    let policy = policy(&binding);
+    let first = ready_task("cost blocked", binding.clone());
+    let second = ready_task("fits", binding.clone());
+    let third = ready_task("later", binding.clone());
+    let mut slices = [ready_slice(&policy, vec![&first, &second, &third])];
+    let caps = CapLimits {
+        global_runs: 1,
+        per_mission_runs: 1,
+        per_binding_runs: 1,
     };
-    let t1 = mk("t1", binding.clone());
-    let t2 = mk("t2", binding.clone());
-    let t3 = mk("t3", binding.clone());
-    let t_other = mk("other", other);
+    let mut visits = vec![];
+    let started = try_dispatch_with(&mut slices, caps, |choice, skip| {
+        assert_eq!(skip, None);
+        visits.push(choice.task_id.clone());
+        Ok::<_, ()>(if choice.task_id == first.id {
+            DispatchOutcome::Deferred
+        } else {
+            DispatchOutcome::Committed
+        })
+    })
+    .unwrap();
+    assert_eq!(started, 1);
+    assert_eq!(visits, [first.id.clone(), second.id.clone()]);
+    assert_eq!(slices[0].ready_tasks, [&first, &third]);
+    assert_eq!(slices[0].live_runs, [(second.id.clone(), Some(binding))]);
+}
+
+#[test]
+fn verification_can_use_the_last_global_slot_when_a_model_waits() {
+    let binding = Id::generate();
+    let policy = policy(&binding);
+    let model = ready_task("model", binding.clone());
+    let mut verify = ready_task("verify", binding);
+    verify.kind = TaskKind::Verify;
+    verify.role = None;
+    verify.binding_id = None;
+    let mut slices = [
+        ready_slice(&policy, vec![&model]),
+        ready_slice(&policy, vec![&verify]),
+    ];
+    let caps = CapLimits {
+        global_runs: 1,
+        ..CapLimits::default()
+    };
+    let started = try_dispatch_with(&mut slices, caps, |choice, skip| {
+        assert!(skip.is_none());
+        Ok::<_, ()>(if choice.binding_id.is_some() {
+            DispatchOutcome::ResourceWait
+        } else {
+            DispatchOutcome::Committed
+        })
+    })
+    .unwrap();
+    assert_eq!(started, 1);
+    assert_eq!(slices[0].ready_tasks, [&model]);
+    assert_eq!(slices[1].live_runs, [(verify.id.clone(), None)]);
+}
+
+#[test]
+fn a_failed_start_transaction_cannot_claim_a_slot() {
+    let binding = Id::generate();
+    let policy = policy(&binding);
+    let task = ready_task("provider", binding);
+    let mut slices = [ready_slice(&policy, vec![&task])];
+    let failed = try_dispatch_with(&mut slices, CapLimits::default(), |_, _| {
+        Err("outbox insert failed")
+    });
+    assert_eq!(failed, Err("outbox insert failed"));
+    assert_eq!(slices[0].ready_tasks, [&task]);
+    assert!(slices[0].live_runs.is_empty());
+    assert_eq!(
+        select_dispatches(&mut slices, CapLimits::default()).len(),
+        1
+    );
+}
+
+#[test]
+fn duplicate_waits_are_coalesced_and_stale_missions_yield_to_fresh_work() {
+    let binding = Id::generate();
+    let policy = policy(&binding);
+    let large = ready_task("large", binding.clone());
+    let same = ready_task("same resource", binding.clone());
+    let other = ready_task("other binding", Id::generate());
+    let stale = ready_task("stale", Id::generate());
+    let peer = ready_task("peer", binding);
+    let mut slices = [
+        ready_slice(&policy, vec![&large, &same, &other, &stale]),
+        ready_slice(&policy, vec![&peer]),
+    ];
+    let mut visits = vec![];
+    let started = try_dispatch_with(&mut slices, CapLimits::default(), |choice, skip| {
+        assert_eq!(skip, None);
+        visits.push(choice.task_id.clone());
+        Ok::<_, ()>(if choice.task_id == large.id {
+            DispatchOutcome::ResourceWait
+        } else if choice.task_id == other.id {
+            DispatchOutcome::RefreshMission
+        } else {
+            DispatchOutcome::Committed
+        })
+    })
+    .unwrap();
+    assert_eq!(started, 1);
+    assert_eq!(
+        visits,
+        [large.id.clone(), other.id.clone(), peer.id.clone()]
+    );
+    assert!(slices[0].live_runs.is_empty());
+    assert_eq!(slices[0].ready_tasks.len(), 4);
+}
+
+#[test]
+fn e08_binding_cap_gives_queue_reasons_and_others_proceed() {
+    let binding = Id::generate();
+    let other = Id::generate();
+    let policy = policy(&binding);
+    let t1 = ready_task("t1", binding.clone());
+    let t2 = ready_task("t2", binding.clone());
+    let t3 = ready_task("t3", binding.clone());
+    let t_other = ready_task("other", other);
     let refs: Vec<&Task> = vec![&t1, &t2, &t3, &t_other];
     let slice = MissionSlice {
         mission_id: Id::generate(),

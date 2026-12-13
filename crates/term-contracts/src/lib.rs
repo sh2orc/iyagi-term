@@ -19,6 +19,7 @@
 pub mod agent_session;
 pub mod auto_continue;
 pub mod automation;
+pub mod automation_context;
 pub mod defaults;
 pub mod error;
 pub mod gate;
@@ -28,6 +29,7 @@ pub mod intervention;
 pub mod launch;
 pub mod metrics;
 pub mod mission;
+pub mod palette;
 pub mod remote;
 pub mod rpc;
 pub mod schedule;
@@ -35,6 +37,7 @@ pub mod session;
 pub mod snapshot;
 pub mod state;
 pub mod summary;
+pub mod terminal_project;
 pub mod workload;
 
 pub use agent_session::{
@@ -48,7 +51,8 @@ pub use automation::{
     AutomationChangedPayload, AutomationCreateParams, AutomationDeleteParams,
     AutomationDeleteResult, AutomationListResult, AutomationRule, AutomationRuleResult,
     AutomationSpec, AutomationStatus, AutomationTarget, AutomationTargetPhase,
-    AutomationTargetState, AutomationTrigger, AutomationUpdateParams, AutomationWriter,
+    AutomationTargetState, AutomationTrigger, AutomationUpdateParams, AutomationWorkOutcome,
+    AutomationWorkProgress, AutomationWorkStep, AutomationWriter,
 };
 pub use error::{ErrorCode, RpcError};
 pub use ids::{

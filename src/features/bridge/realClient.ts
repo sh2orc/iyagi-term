@@ -51,6 +51,25 @@ import type { AutomationAiModelsResult } from "../../generated/AutomationAiModel
 import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
 import type { AutomationDeleteParams } from "../../generated/AutomationDeleteParams";
 import type { AutomationDeleteResult } from "../../generated/AutomationDeleteResult";
+import type { AutomationHistoryQuery } from "../../generated/AutomationHistoryQuery";
+import type { AutomationHistorySlice } from "../../generated/AutomationHistorySlice";
+import type { AutomationContextRequest } from "../../generated/AutomationContextRequest";
+import type { AutomationContextResult } from "../../generated/AutomationContextResult";
+import type { AutomationProviderReport } from "../../generated/AutomationProviderReport";
+import type { TerminalProjectRequest } from "../../generated/TerminalProjectRequest";
+import type { TerminalProjectResult } from "../../generated/TerminalProjectResult";
+import type { PaletteRequest } from "../../generated/PaletteRequest";
+import type { PaletteResult } from "../../generated/PaletteResult";
+import type { AutomationFieldRequest } from "../../generated/AutomationFieldRequest";
+import type { AutomationFieldReport } from "../../generated/AutomationFieldReport";
+import type { AutomationProviderRequest } from "../../generated/AutomationProviderRequest";
+import type { AutomationDiagnostics } from "../../generated/AutomationDiagnostics";
+import type { AutomationHealth } from "../../generated/AutomationHealth";
+import type { AutomationVersions } from "../../generated/AutomationVersions";
+import type { AutomationVersionRequest } from "../../generated/AutomationVersionRequest";
+import type { AutomationQualityPage } from "../../generated/AutomationQualityPage";
+import type { AutomationHistoryManage } from "../../generated/AutomationHistoryManage";
+import type { AutomationHistoryPage } from "../../generated/AutomationHistoryPage";
 import type { AutomationListResult } from "../../generated/AutomationListResult";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationRuleResult } from "../../generated/AutomationRuleResult";
@@ -312,7 +331,7 @@ export class RealDaemonClient implements DaemonClient {
   }
 
   remoteEnable(listen?: string): Promise<RemoteAccessStatus> {
-    return this.rpc("remote.enable", listen ? { listen } : {});
+    return this.rpc("remote.enable", listen === undefined ? {} : { listen });
   }
 
   remoteDisable(): Promise<RemoteAccessStatus> {
@@ -321,6 +340,10 @@ export class RealDaemonClient implements DaemonClient {
 
   remotePairBegin(deviceName?: string): Promise<PairingOffer> {
     return this.rpc("remote.pair_begin", deviceName ? { device_name: deviceName } : {});
+  }
+
+  async remotePairCancel(expiresAtMs: number): Promise<void> {
+    await this.rpc("remote.pair_cancel", { expires_at_ms: expiresAtMs });
   }
 
   async remoteDevices(): Promise<RemoteDevice[]> {
@@ -725,22 +748,71 @@ export class RealDaemonClient implements DaemonClient {
   }
 
   async automationCreate(params: AutomationCreateParams): Promise<AutomationRule> {
-    const result = await this.rpc<AutomationRuleResult>("automation.create", params, {}, false);
+    // 구 데몬이 protected 필드를 무시하고 바로 입력하지 못하게 한다. 구 메서드로 재시도하지 않는다.
+    const method = params.spec.protected ? "automation.create_protected" : "automation.create";
+    const result = await this.rpc<AutomationRuleResult>(method, params, {}, false);
     return result.rule;
   }
 
   async automationList(): Promise<AutomationListResult> {
     const result = await this.rpc<AutomationListResult>("automation.list", {});
-    return { rules: result.rules ?? [], history: result.history ?? [] };
+    return { ...result, rules: result.rules ?? [], history: result.history ?? [] };
+  }
+
+  async automationHealth(): Promise<AutomationHealth> {
+    return this.rpc("automation.health", {});
+  }
+
+  async terminalProject(request: TerminalProjectRequest): Promise<TerminalProjectResult> {
+    return this.rpc("terminal.project", request, {}, ["list", "read", "claimed"].includes(request.action));
+  }
+
+  async terminalPalette(request: PaletteRequest): Promise<PaletteResult> {
+    return this.rpc("terminal.palette", request, {}, request.action === "search");
+  }
+
+  async automationFields(request: AutomationFieldRequest): Promise<AutomationFieldReport> {
+    return this.rpc("automation.fields", request, {}, request.action === "preview");
+  }
+
+  async automationContext(request: AutomationContextRequest): Promise<AutomationContextResult> {
+    return this.rpc("automation.context", request, {}, request.action === "status");
+  }
+
+  async automationProviders(request: AutomationProviderRequest): Promise<AutomationProviderReport> {
+    return this.rpc("automation.providers", request, {}, request.action === "read");
+  }
+
+  async automationDiagnostics(): Promise<AutomationDiagnostics> {
+    return this.rpc("automation.diagnostics", {});
+  }
+
+  async automationVersions(request: AutomationVersionRequest): Promise<AutomationVersions> {
+    return this.rpc("automation.versions", request, {}, request.action === "read");
+  }
+
+  async automationQuality(offset = 0, revision?: string): Promise<AutomationQualityPage> {
+    return this.rpc("automation.quality", { offset, revision });
+  }
+
+  async automationHistoryQuery(query: Partial<AutomationHistoryQuery>): Promise<AutomationHistorySlice> {
+    return this.rpc("automation.history_query", query);
+  }
+
+  async automationHistoryManage(params: AutomationHistoryManage): Promise<number> {
+    // Do not replay destructive actions after a lost reply.
+    return this.rpc("automation.history_manage", params, {}, false);
+  }
+
+  async automationHistoryPage(before?: string): Promise<AutomationHistoryPage> {
+    return this.rpc<AutomationHistoryPage>("automation.history", before ? { before } : {});
   }
 
   async automationUpdate(params: AutomationUpdateParams): Promise<AutomationRule> {
-    // Editing or resuming an ended rule restarts it. A replay can also fire a
-    // second time if the first send finished before the connection recovered.
-    // An unconfirmed PTY insert is retried explicitly from the same review.
-    const canStartWork = params.spec != null || params.action === "resume"
-      || params.action === "fire_now" || params.action === "apply_draft";
-    const result = await this.rpc<AutomationRuleResult>("automation.update", params, {}, !canStartWork);
+    // 승인·거절·재작성은 응답을 잃어도 같은 결정을 다시 보내지 않는다.
+    const method = params.spec?.protected ? "automation.update_protected" : "automation.update";
+    const retryAllowed = params.spec == null && params.action === "pause";
+    const result = await this.rpc<AutomationRuleResult>(method, params, {}, retryAllowed);
     return result.rule;
   }
 

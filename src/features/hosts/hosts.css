@@ -1,15 +1,61 @@
-.hosts-panel { display: grid; gap: 16px; }
-.hosts-card { display: grid; gap: 10px; padding: 16px; border: 1px solid var(--border); border-radius: 10px; }
-.hosts-card h3, .hosts-card h4 { margin: 0; }
-.hosts-card label { display: grid; gap: 5px; font-size: 12px; }
-.hosts-card input { min-width: 0; }
-.host-row, .device-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); }
-.host-row-main { display: grid; flex: 1; min-width: 0; gap: 4px; }
+.hosts-panel { display: grid; gap: 16px; min-width: 0; overflow-wrap: anywhere; }
+.hosts-panel :is(h2, h3, h4, p) { margin: 0; }
+.hosts-panel :is(p, small) { line-height: 1.55; }
+.hosts-panel [role="alert"], .hosts-panel .host-warning { color: var(--warn); }
+.hosts-panel .host-notice { color: var(--ok); }
+.hosts-setup { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); align-items: start; gap: 14px; min-width: 0; }
+.hosts-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  min-width: 0;
+  padding: 20px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.hosts-card h3, .hosts-card button { display: flex; align-items: center; gap: 8px; }
+.hosts-card h3 { font-size: 15px; }
+.hosts-card svg[aria-hidden] { width: 18px; height: 18px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linejoin: round; stroke-linecap: round; }
+.hosts-card h3 svg { color: var(--accent); width: 22px; height: 22px; }
+.hosts-card button { justify-content: center; min-height: 36px; padding: 7px 12px; border-radius: 7px; }
+.hosts-card button:disabled { cursor: default; opacity: .6; }
+.hosts-card .danger { color: var(--danger); }
+.hosts-card label { display: grid; gap: 6px; font-size: 12px; }
+.hosts-card input { width: 100%; min-width: 0; border: 1px solid var(--border); border-radius: 6px; color: var(--fg); background: var(--bg); font: inherit; padding: 8px; }
+.hosts-card summary { cursor: pointer; color: var(--fg-muted); font-size: 12px; line-height: 1.65; }
+.hosts-card summary:hover { color: var(--accent); }
+.hosts-card details { border-top: 1px solid var(--border); padding-top: 10px; }
+.hosts-card code { user-select: text; font-variant-ligatures: none; }
+.host-manual, .host-preview, .pairing-offer { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.host-manual { padding-top: 10px; }
+.host-local, .host-actions, .host-invite-field { display: flex; align-items: center; gap: 8px; }
+.host-local, .host-actions { flex-wrap: wrap; }
+.host-local { justify-content: space-between; }
+.host-local strong { min-width: 0; }
+.host-invite-field { padding: 4px; border: 1px solid var(--border); border-radius: 9px; background: var(--bg); }
+.host-invite-field:focus-within { border-color: var(--accent); }
+.hosts-card .host-invite-field input[type="password"]:not([type="radio"]):not([type="checkbox"]) { flex: 1; background: transparent; border: none; }
+.host-invite-field button { color: var(--accent); }
+.host-preview, .pairing-offer { padding: 14px; border-radius: 9px; background: color-mix(in srgb, var(--accent) 7%, var(--bg)); }
+.host-preview { gap: 4px; }
+.host-preview small, .host-row-main small, .device-row code { color: var(--fg-muted); }
+.pairing-offer canvas { justify-self: center; width: 220px !important; height: auto !important; max-width: 100%; border-radius: 8px; }
+.pairing-offer time { color: var(--accent); font-size: 16px; font-weight: bold; font-variant-numeric: tabular-nums; }
+.pairing-offer p { font-size: 12px; text-align: center; }
+.host-row, .device-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding-top: 12px; border-top: 1px solid var(--border); }
+.device-row { margin-top: 10px; }
+.host-row-main { display: grid; flex: 1 1 135px; min-width: 0; gap: 4px; }
 .host-row-main small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hosts-card .host-row-main input:not([type="radio"]):not([type="checkbox"]):not(:focus):not(:hover) { background: transparent; border-color: transparent; }
+.hosts-card .host-row-main input:not([type="radio"]):not([type="checkbox"]) { padding: 4px; margin-left: -5px; font-weight: 600; }
 .host-color { width: 10px; height: 10px; flex: none; border-radius: 50%; }
-.device-row span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
-.pairing-offer { display: grid; gap: 6px; overflow-wrap: anywhere; padding: 12px; border-radius: 8px; background: var(--surface-muted, rgba(128,128,128,.1)); }
-.pairing-offer strong { font: 700 24px/1.2 var(--mono); letter-spacing: .12em; }
+.device-row span { flex: 1; }
+.host-state, .host-count { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 99px; background: var(--bg-elevated); color: var(--fg-muted); font-size: 12px; }
+.host-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.host-state[data-active="true"] { background: color-mix(in srgb, var(--ok) 10%, transparent); color: var(--ok); }
+.mobile-home .hosts-card button { min-height: 44px; }
+.mobile-home .hosts-card summary { padding: 6px 0; }
 .hosts-status { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 2px 12px; color: var(--muted); font-size: 10px; }
 .hosts-status > span { min-width: 0; overflow-wrap: anywhere; }
 .host-connected { color: var(--success, #3aa981); }
@@ -43,3 +89,12 @@
   .host-row { align-items: flex-start; flex-wrap: wrap; }
   .host-select { max-width: 108px; }
 }
+
+.hosts-card .host-cli { border: 0; padding: 0; }
+.hosts-card .host-cli code { padding: 5px 8px; background: var(--bg); border-radius: 5px; }
+.hosts-card button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.host-probe { order: 1; flex: 1 0 100%; min-width: 0; display: grid; gap: 8px; padding: 12px; border-radius: 8px; background: var(--bg); }
+.host-probe textarea { max-width: 100%; }
+.device-row { flex-wrap: wrap; }
+.host-network .host-manual { gap: 8px; }
+.host-invite .host-actions button { flex: 1 0 auto; }

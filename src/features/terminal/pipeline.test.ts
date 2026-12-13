@@ -856,7 +856,7 @@ describe("SessionPipeline 겹쳐진 resize 기록 접기(창 끌기)", () => {
 });
 
 
-describe("SessionPipeline 재생 중 typeahead", () => {
+describe("SessionPipeline 키보드 입력과 재생 중 typeahead", () => {
   /** onData·onUserInput을 손으로 쏘는 xterm 흉내 — 사람 입력은 onUserInput이 먼저 온다. */
   function typingTerminal() {
     let data: ((text: string) => void) | null = null;
@@ -902,6 +902,120 @@ describe("SessionPipeline 재생 중 typeahead", () => {
   async function flush(): Promise<void> {
     for (let i = 0; i < 10; i += 1) await Promise.resolve();
   }
+
+  describe("직접 친 한 글자의 에코", () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    async function setup(outputCoalesceMs = 16) {
+      const typing = typingTerminal();
+      const { client, sent } = recordingClient("e1", 0);
+      const pipeline = new SessionPipeline({
+        client, sessionId: "s1", viewId: "v1", terminal: typing.terminal, uuid: () => "u", outputCoalesceMs,
+      });
+      await pipeline.attach();
+      const output = (seq: number, text: string) => pipeline.handleOutput(outputEvent("e1", seq, text));
+      return { ...typing, output, sent, pipeline };
+    }
+
+    it.each(["j", "한", "🌱"])("%s 에코는 뒤따른 출력과 한 번에 쓰고 다음 묶음은 정상 대기한다", async key => {
+      const { type, output, pipeline, terminal, sent } = await setup();
+      type(key);
+      expect(sent).toEqual([key]);
+      output(1, key);
+      vi.advanceTimersByTime(3);
+      output(2, "log");
+      expect(terminal.writes).toHaveLength(0);
+      expect(pipeline.ackedThrough).toBe(0);
+      vi.advanceTimersByTime(1);
+      expect(terminal.calls).toEqual([`write:${key}log`]);
+      expect(pipeline.ackedThrough).toBe(2);
+      output(3, key);
+      vi.advanceTimersByTime(15);
+      expect(terminal.writes).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+      expect(pipeline.ackedThrough).toBe(3);
+      pipeline.dispose();
+    });
+
+    it.each(["다른 출력", "자동 응답", "여러 글자", "제어 문자", "에코 없음", "순서 뒤바뀜"])(
+      "%s일 때는 기존 묶음 창과 순서를 지킨다", async kind => {
+        const { type, reply, output, terminal, pipeline } = await setup();
+        const text = kind === "제어 문자" ? "\r" : kind === "여러 글자" ? "hello" : "a";
+        if (kind === "자동 응답") reply(text);
+        else type(text);
+        if (kind === "에코 없음") vi.advanceTimersByTime(100);
+        if (kind === "순서 뒤바뀜") output(2, "b");
+        const first = kind === "다른 출력" ? "x" : text;
+        output(1, first);
+        vi.advanceTimersByTime(15);
+        expect(terminal.writes).toHaveLength(0);
+        vi.advanceTimersByTime(1);
+        expect(terminal.calls).toEqual(["write:" + first + (kind === "순서 뒤바뀜" ? "b" : "")]);
+        pipeline.dispose();
+      },
+    );
+
+    it("커서가 숨겨진 채 끝난 프레임은 에코가 먼저 와도 기다린다", async () => {
+      const { type, output, terminal, pipeline } = await setup();
+      type("a");
+      output(1, "a");
+      output(2, "\x1b[?25l");
+      vi.advanceTimersByTime(16);
+      expect(terminal.writes).toHaveLength(0);
+      output(3, "\x1b[?25h");
+      vi.advanceTimersByTime(16);
+      expect(terminal.calls).toEqual(["write:a\x1b[?25l\x1b[?25h"]);
+      pipeline.dispose();
+    });
+
+    it("64 KiB 이상 쌓인 출력이 여러 쓰기로 나뉘어도 잦아든 뒤에만 짧게 묶는다", async () => {
+      const { type, output, terminal, pipeline } = await setup();
+      output(1, "x".repeat(49152));
+      output(2, "x".repeat(24576));
+      vi.advanceTimersByTime(16);
+      type("a");
+      output(3, "a");
+      vi.advanceTimersByTime(15);
+      expect(terminal.writes).toHaveLength(2);
+      vi.advanceTimersByTime(1);
+      expect(pipeline.ackedThrough).toBe(3);
+      vi.advanceTimersByTime(34);
+      type("b");
+      output(4, "b");
+      vi.advanceTimersByTime(4);
+      expect(pipeline.ackedThrough).toBe(4);
+      pipeline.dispose();
+    });
+
+    it("resize 직후 다시 그리기를 기다리는 동안 에코가 와도 묶음 창을 줄이지 않는다", async () => {
+      const { type, output, terminal, pipeline } = await setup();
+      pipeline.handleOutput({ ...outputEvent("e1", 1, ""), kind: "resize", cols: 90, rows: 30 });
+      type("a");
+      output(2, "a");
+      vi.advanceTimersByTime(15);
+      expect(terminal.calls).toEqual(["resize:90x30"]);
+      vi.advanceTimersByTime(1);
+      expect(terminal.calls).toEqual(["resize:90x30", "write:a"]);
+      pipeline.dispose();
+    });
+
+    it.each([
+      ["ConPTY", 32, 32],
+      ["숨은 탭", 16, 300],
+      ["사용자 설정", 8, 8],
+    ] as const)("%s의 대기 시간을 줄이지 않는다", async (kind, configured, wait) => {
+      const { type, output, terminal, pipeline } = await setup(configured);
+      type("a");
+      if (kind === "숨은 탭") pipeline.setHidden(true);
+      output(1, "a");
+      vi.advanceTimersByTime(wait - 1);
+      expect(terminal.writes).toHaveLength(0);
+      vi.advanceTimersByTime(1);
+      expect(terminal.calls).toEqual(["write:a"]);
+      pipeline.dispose();
+    });
+  });
 
   it("재생 중 친 키는 live가 되면 순서대로 보내고, 재생에 대한 자동 응답은 버린다", async () => {
     const t = typingTerminal();

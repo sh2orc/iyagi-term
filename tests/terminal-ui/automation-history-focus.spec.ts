@@ -4,7 +4,8 @@ import { prepare } from "../mission-ui/helpers";
 
 test.use({ hasTouch: true });
 
-test("페이지를 오간 뒤 초기화하면 첫 페이지의 검색 칸부터 키보드 탐색을 이어간다", async ({ page }) => {
+test("페이지를 오간 뒤 초기화하면 첫 페이지의 검색 칸부터 키보드 탐색을 이어간다", async ({ page, browserName }) => {
+  const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
   await prepare(page);
   await page.setViewportSize({ width: 640, height: 480 });
   test.skip(await page.evaluate(() => !("automationHistoryQuery" in window.__mockDaemon!.client)),
@@ -34,7 +35,7 @@ test("페이지를 오간 뒤 초기화하면 첫 페이지의 검색 칸부터 
   await expect(first).toHaveText("build 100");
   await expect(next).toBeDisabled();
   await expect(next).toBeFocused();
-  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press(`Shift+${tab}`);
   await expect(prev).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(first).toHaveText("build 50");
@@ -46,9 +47,9 @@ test("페이지를 오간 뒤 초기화하면 첫 페이지의 검색 칸부터 
   await expect(prev).toBeDisabled();
   await expect(search).toBeFocused();
   await expect(search).toBeInViewport({ ratio: 1 });
-  await page.keyboard.press("Tab");
+  await page.keyboard.press(tab);
   await expect(panel.getByRole("combobox", { name: "상태", exact: true })).toBeFocused();
-  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press(`Shift+${tab}`);
   await page.keyboard.type("missing");
   await expect(panel.locator(".automation-empty")).toBeVisible();
   await reset.press("Space");

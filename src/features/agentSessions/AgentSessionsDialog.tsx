@@ -6,12 +6,13 @@
  * "이어서 열기"를 눌렀을 때만 기록된 cwd에서 새 실행을 만든다.
  */
 
-import { useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState } from "react";
 import type { AgentSessionRecord } from "../../generated/AgentSessionRecord";
 import type { DaemonClient } from "../daemon/client";
 import { getManagedRunDeps } from "../workloads/managedRunDeps";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { useController } from "../../app/controllerContext";
+import { cyclePanelTab } from "../../app/dialogFocus";
 import { agentDisplayName } from "../terminal/agentNames";
 import { abbreviateHome } from "../terminal/displayPath";
 import { findLeaf } from "../terminal/splitTree";
@@ -42,7 +43,12 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
   const { t } = useI18n();
   const controller = useController();
   const closeModal = useWorkbenchStore((s) => s.closeModal);
-  const close = props.onClose ?? closeModal;
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const id = useId();
+  const close = useCallback(() => {
+    // 이미 닫은 창의 재개 요청이 뒤늦게 끝나도 새 창의 초점을 빼앗지 않는다.
+    if (dialogRef.current?.isConnected) (props.onClose ?? closeModal)();
+  }, [props.onClose, closeModal]);
   const client = props.client !== undefined ? props.client : (getManagedRunDeps()?.client ?? null);
   // 목록을 연 터미널의 경로를 기준으로 삼아 조회 중 백그라운드의 cd에 흔들리지 않게 한다.
   const [folder] = useState(() => {
@@ -114,7 +120,6 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
 
   // 제거한 행의 단추가 사라지면 초점이 body로 빠져 Esc가 대화상자에 닿지 않고 Tab은 뒤의 탭 막대로 샜다 —
   // 다시 읽은 목록에서 같은 자리의 행(마지막이었으면 그 위, 다 지웠으면 닫기)으로 돌려놓는다.
-  const dialogRef = useRef<HTMLDivElement>(null);
   const forgottenAt = useRef<number | null>(null);
   useEffect(() => {
     const at = forgottenAt.current;
@@ -133,24 +138,32 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
       ref={dialogRef}
       className="agent-sessions-dialog"
       onKeyDown={(e) => {
-        if (e.key === "Escape") close();
+        if (e.defaultPrevented || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) close();
+        } else if (e.key === "Tab" && !e.ctrlKey && !e.metaKey) {
+          cyclePanelTab(e);
+        }
       }}
     >
-      <h2>{t("agentSessions.title")}</h2>
-      <p className="muted">{t("agentSessions.hint")}</p>
+      <h2 id="agent-sessions-title">{t("agentSessions.title")}</h2>
+      <p className="muted" id="agent-sessions-hint">{t("agentSessions.hint")}</p>
       {folder ? (
-        <label title={folder} style={{ overflowWrap: "anywhere" }}>
-          <input type="checkbox" checked={folderOnly} onChange={(event) => setFolderOnly(event.currentTarget.checked)} />{" "}
+        <label htmlFor={id + "-folder"} title={folder} style={{ overflowWrap: "anywhere" }}>
+          <input id={id + "-folder"} type="checkbox" checked={folderOnly} aria-controls={records.length ? id + "-list" : undefined}
+            aria-describedby="agent-sessions-hint" onChange={(event) => setFolderOnly(event.currentTarget.checked)} />{" "}
           {t("agentSessions.onlyFolder", { path: abbreviateHome(folder, homeDir) })}
         </label>
       ) : null}
       {state.status === "loading" ? <p className="muted" role="status">{t("agentSessions.loading")}</p> : null}
-      {state.status === "error" ? <p className="muted" role="alert">{t("agentSessions.error")}</p> : null}
+      {state.status === "error" ? <p id={id + "-error"} className="muted" role="alert">{t("agentSessions.error")}</p> : null}
       {state.status === "ready" && records.length === 0 ? (
         <p className="muted" role="status">{t(cwd ? "agentSessions.emptyFolder" : "agentSessions.empty")}</p>
       ) : null}
       {records.length > 0 ? (
-        <ul className="agent-session-list">
+        <ul className="agent-session-list" id={id + "-list"} aria-labelledby="agent-sessions-title">
           {records.map((record, index) => (
             <AgentSessionRow
               key={record.id}
@@ -192,6 +205,7 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
           <button
             type="button"
             aria-disabled={state.status === "loading" || undefined}
+            aria-describedby={state.status === "error" ? id + "-error" : undefined}
             onClick={() => {
               if (state.status === "loading") return;
               setActionError(null);
@@ -203,7 +217,7 @@ export function AgentSessionsDialog(props: AgentSessionsDialogProps): JSX.Elemen
         )}
         {/* 다른 대화상자(Modals.tsx)와 같은 초점 규칙: 닫기 버튼이 초점을
             받아 Escape가 바로 이 컨테이너의 핸들러까지 올라온다. */}
-        <button type="button" className="agent-session-close" autoFocus onClick={close}>
+        <button type="button" className="agent-session-close" aria-keyshortcuts="Escape" autoFocus onClick={close}>
           {t("agentSessions.close")}
         </button>
       </div>

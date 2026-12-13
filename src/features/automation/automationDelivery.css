@@ -55,3 +55,13 @@
   display: block;
   color: var(--accent);
 }
+
+/* 목록 필터나 결과 배너가 바뀌어도 같은 알림 영역을 유지한다. */
+.automation-target-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

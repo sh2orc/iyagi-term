@@ -51,7 +51,7 @@ export function AutomationRunBar({ rules, draftsOnly, disabled, onReview, onStop
 
   return (
     <section className="automation-run-bar" aria-label={copy.select}>
-      <span className="automation-run-status" role="status" aria-atomic="true">
+      <span className="automation-run-status" role="status" aria-atomic="true" aria-live="off">
         <strong>{status}</strong>
         <span title={title}>{title}</span>
       </span>

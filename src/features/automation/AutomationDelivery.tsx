@@ -23,6 +23,22 @@ export function deliveryLabel(target: AutomationTargetState, language: keyof typ
   return target.last_pty_submitted ? labels[language].submitted : labels[language].typed;
 }
 
+// 진행과 취소 요청은 최종 미전송 확인과 다르다. 본문·오류 상세는 읽지 않는다.
+function progress(rule: AutomationRuleSnapshot, target: AutomationTargetState) {
+  if (target.phase === "done" || rule.status === "ended") return null;
+  if (target.in_flight) {
+    if (target.reason_code === "ai-review-writing") return "automation.target.reviewWriting";
+    if (target.reason_code === "ai-writing") {
+      return rule.status === "paused" ? "automation.target.cancelling" : "automation.reason.ai-writing";
+    }
+  } else if (target.reason_code === "ai-cancelled" && rule.status === "paused") {
+    return "automation.target.cancelled";
+  } else if (target.reason_code === "cli-draft" && target.phase === "paused") {
+    return target.draft_stale ? "automation.target.promptChanged" : "automation.target.draftReady";
+  }
+  return null;
+}
+
 interface Props {
   rules: readonly AutomationRuleSnapshot[];
   labelFor: (sessionId: string) => string;
@@ -33,28 +49,44 @@ interface Props {
 
 // 첫 조회와 닫은 결과는 다시 알리지 않는다. 검색·정렬과 무관하게 대상별 새 쓰기만 알린다.
 export const AutomationDelivery = memo(function AutomationDelivery({ rules, labelFor, live, onOpen, headingRef }: Props) {
-  const { language } = useI18n();
+  const { language, t } = useI18n();
   const copy = labels[language];
-  const previous = useRef(rules);
+  const previous = useRef<readonly AutomationRuleSnapshot[]>([]);
+  const [notice, setNotice] = useState("");
   const [visible, setVisible] = useState<Set<string>>(() => new Set());
   useEffect(() => {
     if (previous.current === rules) return;
     const prior = new Map(previous.current.map(rule => [rule.rule_id, rule]));
     previous.current = rules;
     const next = new Set<string>();
+    const messages: string[] = [];
+    let changed = prior.size !== rules.length;
     for (const rule of rules) {
+      if (!rule.spec.writer) continue;
       const old = prior.get(rule.rule_id);
-      if (!rule.spec.writer || !old || old.rule_revision !== rule.rule_revision) continue;
-      const counts = new Map(old.targets.map(target => [target.session_id, target.fires]));
+      const sameRevision = old && old.rule_revision === rule.rule_revision;
+      const targets = new Map(old?.targets.map(target => [target.session_id, target]));
+      if (!sameRevision || targets.size !== rule.targets.length) changed = true;
       for (const target of rule.targets) {
-        const count = counts.get(target.session_id);
-        if (count === undefined || !deliveryLabel(target, language)) continue;
+        const before = targets.get(target.session_id);
+        const phase = progress(rule, target);
+        const previousPhase = before && old ? progress(old, before) : null;
+        if (phase !== previousPhase) {
+          changed = true;
+          // 첫 조회에서는 현재 진행 중인 작업만 읽는다. 이전 취소·초안은 새 결과가 아니다.
+          if (phase && (target.in_flight || (sameRevision && before))) {
+            messages.push([rule.spec.name.trim(), labelFor(target.session_id), t(phase)].filter(Boolean).join(" · "));
+          }
+        }
+        // PTY 도착은 아래 결과 행에서만 알린다.
+        if (!sameRevision || !before || !deliveryLabel(target, language)) continue;
         const key = receiptKey(rule, target);
-        if (target.fires > count || visible.has(key)) next.add(key);
+        if (target.fires > before.fires || visible.has(key)) next.add(key);
       }
     }
+    if (changed) setNotice(messages.join(". "));
     if (next.size !== visible.size || [...next].some(key => !visible.has(key))) setVisible(next);
-  }, [rules, visible, language]);
+  }, [rules, visible, language, labelFor, t]);
 
   const rows = [];
   for (const rule of rules) {
@@ -68,7 +100,7 @@ export const AutomationDelivery = memo(function AutomationDelivery({ rules, labe
       const name = [rule.spec.name.trim(), labelFor(id)].filter(Boolean).join(" · ");
       rows.push(
         <div key={key} className="automation-delivery-row">
-          <div>
+          <div aria-atomic="true">
             <span title={name}>{name}</span>
             <strong>{status}</strong>
             {target.last_pty_submitted ? copy.checkResult : copy.checkLine}
@@ -87,6 +119,7 @@ export const AutomationDelivery = memo(function AutomationDelivery({ rules, labe
         headingRef.current?.focus({ preventScroll: true });
         setVisible(new Set());
       }}>×</button>}
+      <span className="automation-target-live" role="status" aria-live="polite" aria-atomic="true">{notice}</span>
     </div>
   );
 });

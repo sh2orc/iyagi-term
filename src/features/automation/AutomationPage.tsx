@@ -3586,13 +3586,14 @@ const TargetRow = memo(function TargetRow(props: {
           {t("automation.target.unsentLine", { target: props.label })}
         </span>
       )}
+      {/* 자동 안내는 검색과 무관한 AutomationDelivery에서 대상 이름과 함께 한 번만 읽는다. */}
       {cancellation && (
-        <span className="automation-target-detail" role="status" aria-atomic="true">
+        <span className="automation-target-detail" role="status" aria-atomic="true" aria-live="off">
           {props.label} · {cancellation}
         </span>
       )}
       {aiDraftReady ? (
-        <span className="automation-target-detail" role="status" aria-atomic="true">
+        <span className="automation-target-detail" role="status" aria-atomic="true" aria-live="off">
           {state.draft_stale ? t("automation.target.promptChanged") : t("automation.target.draftReady")}
         </span>
       ) : null}

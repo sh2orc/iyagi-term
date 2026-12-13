@@ -781,6 +781,15 @@ impl SessionWatch {
         let mut carry = scan_text.clone();
         trim_front(&mut carry, CARRY_MAX);
         self.carry = carry;
+        self.facts(with_screen, scan_text, carry_len)
+    }
+
+    // A one-off review must not consume fresh output intended for the next engine tick.
+    pub(super) fn review_facts(&mut self) -> WatchFacts {
+        self.facts(true, String::new(), 0)
+    }
+
+    fn facts(&mut self, with_screen: bool, scan_text: String, carry_len: usize) -> WatchFacts {
         WatchFacts {
             last_output_ms: self.last_output_ms,
             last_user_input_ms: self.last_user_input_ms,

@@ -16,7 +16,11 @@ const labels = {
     original: "AI 원본", edit: "적용할 내용", changed: "원본에서 수정됨", restore: "원본으로 되돌리기",
     hint: "현재 커서에 한 줄만 넣습니다. Enter는 보내지 않으며 자동 입력은 계속 꺼져 있습니다.",
     invalid: "제어 문자와 줄바꿈 없이 한 줄로 입력하세요 (최대 4,096바이트).",
-    stale: "입력줄이나 초안이 바뀌어 적용할 수 없습니다. 터미널을 확인하세요.",
+    stale: "터미널이나 초안이 바뀌어 적용할 수 없습니다. 터미널을 확인하세요.",
+    renew: "새 초안 요청",
+    renewHint: "같은 터미널의 현재 상태로 다시 작성합니다. 기존 초안과 편집 내용은 대체되며 자동 입력은 꺼져 있습니다.",
+    refused: "새 초안을 요청할 수 없습니다. 터미널 연결과 규칙 상태를 확인하세요. 편집 내용은 이 창에 남아 있습니다.",
+    requested: "새 초안을 요청했습니다. 이 창을 닫고 새 초안이 준비되면 다시 검토하세요. 자동 입력은 꺼져 있습니다.",
     unknown: "처리 결과를 확인하지 못했습니다. 다시 입력하기 전에 터미널을 확인하세요.",
     apply: "입력줄에 적용", discard: "초안 버리기", close: "닫기", back: "편집 취소", busy: "처리 중…",
     applied: "입력줄에 적용했습니다. Enter를 보내지 않았습니다. 터미널에서 확인하세요.",
@@ -27,7 +31,11 @@ const labels = {
     original: "AI original", edit: "Text to insert", changed: "Edited", restore: "Restore original",
     hint: "Insert one line at the cursor without sending Enter. Automatic input stays off.",
     invalid: "Use a single line without control characters (up to 4,096 bytes).",
-    stale: "The draft or input line changed. Check the terminal before continuing.",
+    stale: "The terminal or draft changed. Check the terminal before continuing.",
+    renew: "Request new draft",
+    renewHint: "Use the current state of this terminal. This replaces the draft and edits. Automatic input stays off.",
+    refused: "Could not request a new draft. Check the terminal connection and rule. Your edits remain in this dialog.",
+    requested: "New draft requested. Close this dialog and review the new draft when ready. Automatic input stays off.",
     unknown: "Result unconfirmed. Check the terminal before typing again.",
     apply: "Insert into input line", discard: "Discard draft", close: "Close", back: "Cancel edits", busy: "Working…",
     applied: "Inserted without sending Enter. Check the terminal.", discarded: "Draft discarded. Nothing was inserted.",
@@ -81,16 +89,17 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
   const locked = useRef(false);
   const title = useId();
   const [text, setText] = useState(draft.original);
-  const [result, setResult] = useState<"busy" | "unknown" | "applied" | "discarded" | "stale" | null>(null);
+  const [result, setResult] = useState<"busy" | "unknown" | "applied" | "discarded" | "requested" | "refused" | "stale" | null>(null);
   const { rule_id, session_id, expected_rule_revision, draft_id } = draft;
   const rule = rules.find(r => r.rule_id === rule_id);
   const target = rule?.targets.find(t => t.session_id === session_id);
   const current = client && rule?.status === "paused" && rule.rule_revision === expected_rule_revision
     && target?.draft_id === draft_id && target.reason_code === "cli-draft";
-  const stale = !current || target?.draft_stale || sessionOutputRevision(session_id) !== draft.output || result === "stale";
+  const stale = !current || target?.draft_stale || sessionOutputRevision(session_id) !== draft.output || result === "stale" || result === "refused";
   const valid = validLine(text);
-  const settled = result === "applied" || result === "discarded";
+  const settled = result === "applied" || result === "discarded" || result === "requested";
   const busy = result === "busy";
+  const canRenew = stale && current && !busy && !settled && result !== "unknown";
   useEffect(() => {
     const element = dialog.current!;
     element.showModal();
@@ -108,8 +117,9 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
     onClose();
   }
 
-  async function resolve(apply: boolean) {
-    if (locked.current || !current || !client) return;
+  async function resolve(action: "apply_draft" | "discard_draft" | "regenerate") {
+    if (locked.current || !current || !client || (action === "regenerate" && !stale)) return;
+    const apply = action === "apply_draft";
     if (apply && (stale || !valid || sessionOutputRevision(session_id) !== draft.output)) {
       setResult("stale");
       return;
@@ -119,13 +129,13 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
     try {
       await client.automationUpdate({
         rule_id, session_id, expected_rule_revision, draft_id,
-        ...(apply ? { action: "apply_draft", draft_text: text } : { action: "discard_draft" }),
+        action, ...(apply ? { draft_text: text } : {}),
       });
-      setResult(apply ? "applied" : "discarded");
+      setResult(action === "regenerate" ? "requested" : apply ? "applied" : "discarded");
     } catch (error) {
       const refused = (error as { code?: string } | null)?.code === "REVISION_CONFLICT";
       locked.current = !refused;
-      setResult(refused ? "stale" : "unknown");
+      setResult(!refused ? "unknown" : action === "regenerate" ? "refused" : "stale");
     } finally {
       void useAutomationStore.getState().refresh(client);
     }
@@ -149,11 +159,14 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
           onClick={() => { setText(draft.original); editor.current?.focus(); }}>{copy.restore}</button></div>}
       </>}
       <p id={title + "-status"} role="status" aria-live="polite">{result ? copy[result] : stale ? copy.stale : !valid ? copy.invalid : copy.hint}</p>
+      {canRenew && <p id={title + "-renew"}>{copy.renewHint}</p>}
       <footer>
         <button type="button" disabled={busy} onClick={close}>{settled ? copy.close : copy.back}</button>
         {!settled && result !== "unknown" && <>
-          <button type="button" disabled={!current || busy} onClick={() => void resolve(false)}>{copy.discard}</button>
-          <button type="button" className="primary" disabled={stale || !valid || busy} onClick={() => void resolve(true)}>{copy.apply}</button>
+          {canRenew && <button type="button" aria-describedby={title + "-renew"}
+            onClick={() => void resolve("regenerate")}>{copy.renew}</button>}
+          <button type="button" disabled={!current || busy} onClick={() => void resolve("discard_draft")}>{copy.discard}</button>
+          <button type="button" className="primary" disabled={stale || !valid || busy} onClick={() => void resolve("apply_draft")}>{copy.apply}</button>
         </>}
       </footer>
     </dialog>

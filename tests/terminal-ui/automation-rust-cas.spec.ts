@@ -65,7 +65,10 @@ for (const mode of ["insertOnly", "sendEnter"] as const) {
 test("다른 탭에서 자동 입력을 끄면 작성 중이던 답은 검토용 초안으로만 남는다", ({ page, context }) =>
   crossSave({ page, context }, "manualOnly"));
 test("다른 탭에서 자동 입력을 끄면 검토 중인 초안을 버려도 PTY에 쓰지 않는다", ({ page, context }) =>
-  crossSave({ page, context }, "manualOnly", true));
+  crossSave({ page, context }, "manualOnly", "discard"));
+
+test("초안 생성 뒤 다른 탭으로 입력 권한을 옮기면 새 초안 요청과 재검토 전까지 PTY 입력을 막는다", ({ page, context }) =>
+  crossSave({ page, context }, "manualOnly", "renew"));
 
 test("접수 응답 유실 후 다른 탭에서 취소하면 늦은 AI 답을 두 PTY에 보내지 않고 취소를 확인한다", ({ page, context }) =>
   crossSave({ page, context }, "lostCancel"));
@@ -216,7 +219,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError", discardDraft = false) {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError", draftAction: "apply" | "discard" | "renew" = "apply") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -1189,7 +1192,64 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         await expect(dialog.getByText("review-ok-1", { exact: true })).toBeVisible();
         expect(await matches("LINE[edited-draft]")).toBe(0);
         await expect(insert).toBeInViewport({ ratio: 1 });
-        if (discardDraft) {
+        if (draftAction === "renew") {
+          const ctl = await sessionControl(dir);
+          connections.push(ctl);
+          await page.exposeFunction("controlSession", ctl.request);
+          await controlInTab(page, "session.attach", { session_id: original, view_id: randomUUID(), access: "writer" });
+          await expect(insert).toBeDisabled();
+          await expect(editor).toHaveValue("edited-draft");
+          await expect(dialog.getByRole("status")).toContainText("바뀌어");
+          const previous = {
+            rule_id: rule.rule_id, expected_rule_revision: rule.rule_revision,
+            draft_id: target.draft_id, session_id: original,
+          };
+          const rejected = await rpc(dir, "automation.update", {
+            ...previous, action: "apply_draft", draft_text: "edited-draft",
+          });
+          expect(rejected.error?.code).toBe("REVISION_CONFLICT");
+          expect(calls).toBe(1);
+          const renew = dialog.getByRole("button", { name: "새 초안 요청" });
+          await expect(renew).toHaveAccessibleDescription(/자동 입력은 꺼져/);
+          await renew.press("Enter");
+          await expect(dialog.getByRole("status")).toContainText("새 초안을 요청했습니다");
+          await dialog.getByRole("button", { name: "닫기" }).press("Enter");
+          await expect.poll(async () => (await current()).rules[0].targets[0].draft_preview).toBe("review-ok-2");
+          const fresh = (await current()).rules[0];
+          expect(fresh.status).toBe("paused");
+          expect(fresh.targets[0].draft_id).not.toBe(target.draft_id);
+          expect(fresh.targets[0].fires).toBe(0);
+          const repeat = await rpc(dir, "automation.update", { ...previous, action: "regenerate" });
+          expect(repeat.error?.code).toBe("REVISION_CONFLICT");
+          expect(await matches("LINE[")).toBe(0);
+          expect(await matches("SENT[")).toBe(0);
+          await review.press("Enter");
+          await expect(editor).toHaveValue("review-ok-2");
+          // Even a live second PTY covered by the same all-sessions rule cannot use this token.
+          await launch();
+          expect(session_id).not.toBe(original);
+          const wrongTarget = {
+            ...previous, draft_id: fresh.targets[0].draft_id, session_id,
+          };
+          for (const change of [{ action: "regenerate" }, { action: "apply_draft", draft_text: "review-ok-2" }]) {
+            const denied = await rpc(dir, "automation.update", { ...wrongTarget, ...change });
+            expect(denied.error?.code).toBe("REVISION_CONFLICT");
+          }
+          const otherSession = session_id;
+          session_id = original;
+          await insert.press("Enter");
+          await expect(dialog.getByRole("status")).toContainText("Enter를 보내지 않았습니다");
+          await expect.poll(() => matches("LINE[review-ok-2]")).toBe(1);
+          expect(await matches("LINE[edited-draft]")).toBe(0);
+          expect(await matches("SENT[")).toBe(0);
+          for (const query of ["LINE[", "SENT["]) {
+            const other = await rpc(dir, "session.search", { session_id: otherSession, query });
+            expect(other.result.matches).toHaveLength(0);
+          }
+          expect(calls).toBe(2);
+          return;
+        }
+        if (draftAction === "discard") {
           await page.getByRole("button", { name: "초안 검토로" }).press("Enter");
           const other = page.getByRole("dialog", { name: /초안 검토/ });
           await other.getByRole("button", { name: "초안 버리기" }).press("Enter");

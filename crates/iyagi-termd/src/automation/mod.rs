@@ -916,6 +916,7 @@ impl TargetRt {
                 .map(|draft| draft.id.clone()),
             draft_stale: (self.reason == Some(CLI_DRAFT)
                 && (self.prompt_changed
+                    || self.review_draft.as_ref().is_some_and(draft::Draft::is_stale)
                     || context
                         .get(&self.session_id)
                         .is_some_and(|&changed_at| changed_at > self.paused_at)))
@@ -3294,7 +3295,9 @@ pub fn update(
     params: AutomationUpdateParams,
 ) -> Result<AutomationRuleSnapshot, RpcError> {
     ensure_loaded(state)?;
-    if matches!(params.action, Some(AutomationAction::ApplyDraft | AutomationAction::DiscardDraft)) {
+    if matches!(params.action, Some(AutomationAction::ApplyDraft | AutomationAction::DiscardDraft))
+        || (params.action == Some(AutomationAction::Regenerate) && params.draft_id.is_some())
+    {
         return draft::resolve(state, params);
     }
     if params.draft_id.is_some() || params.draft_text.is_some() {

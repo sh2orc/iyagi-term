@@ -9,15 +9,20 @@ use std::time::Duration;
 
 #[test]
 fn pane_review_preserves_the_draft_and_never_types_it() {
-    exercise_writer(false);
+    exercise_writer(false, false);
 }
 
 #[test]
 fn pane_review_rate_limit_reports_failed_attempt_and_waits_without_typing() {
-    exercise_writer(true);
+    exercise_writer(true, false);
 }
 
-fn exercise_writer(rate_limited: bool) {
+#[test]
+fn writer_transfer_invalidates_a_silent_draft_and_allows_one_review_only_request() {
+    exercise_writer(false, true);
+}
+
+fn exercise_writer(rate_limited: bool, transfer: bool) {
     let ai = TcpListener::bind("127.0.0.1:0").unwrap();
     let daemon = DaemonProc::spawn("pane-review", Some(common::relaxed_admission(json!({}))));
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
@@ -164,6 +169,35 @@ fn exercise_writer(rate_limited: bool) {
         let mut invalid = action.clone();
         invalid[key] = json!(value);
         assert!(control.request("automation.update", invalid).is_err());
+    }
+    if transfer {
+        assert_ne!(target["draft_stale"], true);
+        pane.request(
+            "session.attach",
+            json!({"session_id":session, "view_id":uuid_v4(), "access":"writer"}),
+        )
+        .unwrap();
+        let stale = control.request("automation.list", json!({})).unwrap();
+        assert_eq!(stale["rules"][0]["targets"][0]["draft_stale"], true);
+        let error = control.request("automation.update", action).unwrap_err();
+        assert_eq!(error["code"], "REVISION_CONFLICT");
+        let renew = json!({
+            "action":"regenerate", "session_id":session, "rule_id":rule["rule_id"],
+            "expected_rule_revision":list["rules"][0]["rule_revision"], "draft_id":target["draft_id"]
+        });
+        for key in ["session_id", "draft_id", "expected_rule_revision"] {
+            let mut wrong = renew.clone();
+            wrong[key] = json!(uuid_v4());
+            assert!(control.request("automation.update", wrong).is_err());
+        }
+        let next = pane.request("automation.update", renew.clone()).unwrap();
+        let pending = &next["rule"]["targets"][0];
+        assert_eq!(next["rule"]["status"], "paused");
+        assert_eq!(pending["reason_code"], "ai-review-writing");
+        assert_eq!(pending["fires"], 0);
+        assert!(pending["draft_id"].is_null());
+        assert!(control.request("automation.update", renew).is_err());
+        return;
     }
     pane.request("automation.update", action.clone()).unwrap();
     assert!(control.request("automation.update", action).is_err());

@@ -15,6 +15,20 @@ pub(super) struct Draft {
 }
 
 impl Draft {
+    // Snapshot hint only. The actual insert still checks ownership under both locks
+    // and validates the PTY sequence and process again at the actor.
+    pub(super) fn is_stale(&self) -> bool {
+        let Some(session) = self.session.upgrade() else {
+            return true;
+        };
+        let owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
+        self.owner != *owner
+            || self.epoch != session.current_epoch()
+            || self.output != session.last_seq.load(Ordering::Acquire)
+            || self.request.cancelled()
+            || self.request.input_changed()
+    }
+
     pub(super) fn capture(turn: &AiTurn) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -89,13 +103,27 @@ pub(super) fn resolve(
     {
         return Err(changed());
     }
+    let refresh = if params.action == Some(AutomationAction::Regenerate) {
+        let mut live = live_terminals(state);
+        mark_suspended(state, &mut live);
+        let facts = watches()
+            .as_mut()
+            .and_then(|map| map.get_mut(id))
+            .ok_or_else(changed)?
+            .review_facts();
+        Some((live, facts))
+    } else {
+        None
+    };
     let mut lock = engine();
     let e = lock.as_mut().ok_or_else(changed)?;
     check_fire_revision(
         e.rule_revisions.get(&params.rule_id).map(String::as_str),
         params.expected_rule_revision.as_deref(),
     )?;
-    if apply && (e.other_writers(&params.rule_id).contains(id) || e.unsent_lines.contains_key(id)) {
+    if (apply || refresh.is_some())
+        && (e.other_writers(&params.rule_id).contains(id) || e.unsent_lines.contains_key(id))
+    {
         return Err(changed());
     }
     let rt = e
@@ -118,6 +146,42 @@ pub(super) fn resolve(
         .as_ref()
         .filter(|d| &d.id == token)
         .ok_or_else(changed)?;
+    if let Some((live, facts)) = refresh {
+        let session = session.as_ref().ok_or_else(changed)?;
+        if !d.session.ptr_eq(&Arc::downgrade(session))
+            || actor.as_ref().is_none_or(|a| a.session_id() != *id)
+            || rt.rule.spec.writer.is_none()
+            || end_time_reached(&rt.rule.spec, wall_now_ms())
+        {
+            return Err(changed());
+        }
+        // Plan against the new writer lease without consuming the old draft on a
+        // guard refusal. Never resume the rule or arm any other target.
+        let mut candidate = TargetRt::attached(id.clone(), now, &rt.rule.spec.trigger);
+        candidate.fires = t.fires;
+        candidate.ai_sent.clone_from(&t.ai_sent);
+        candidate.handoff_agent.clone_from(&t.handoff_agent);
+        candidate.arm_now();
+        candidate.armed_owner = Some(WriterLease::capture(session));
+        let mut out = Outbox::default();
+        step_target(&rt.rule, &mut candidate, &live, &facts, now, &mut out);
+        let [job] = out.fires.as_mut_slice() else {
+            return Err(changed());
+        };
+        job.submit = false;
+        t.generation = candidate.generation;
+        t.fire_state = FireState::ReviewOnly;
+        t.phase = AutomationTargetPhase::Watching;
+        t.reason = Some(AI_WRITING);
+        t.review_draft = None;
+        t.prompt_changed = false;
+        let rule = snapshot_with_context(rt, now, wall_now_ms(), &context);
+        e.commit(&mut out);
+        let snapshot = e.versioned(rule);
+        drop(lock);
+        out.flush(state);
+        return Ok(snapshot);
+    }
     let Some(text) = params.draft_text else {
         t.review_draft = None;
         t.reason = Some("ai-draft-discarded");

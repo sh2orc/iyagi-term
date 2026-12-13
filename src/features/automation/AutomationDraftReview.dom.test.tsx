@@ -149,3 +149,47 @@ it("처리 중에는 Tab으로 벗어나지 않고 완료 후에는 닫기 한 �
   expect(document.activeElement).toBe(close);
   expect(update).toHaveBeenCalledTimes(1);
 });
+
+it("같은 터미널의 낡은 초안만 명시적으로 다시 요청하고 편집값이나 Enter를 보내지 않는다", async () => {
+  const { host, button, update, render, rule, target } = setup();
+  expect(button("새 초안 요청")).toBeUndefined();
+  render({ ...rule, targets: [{ ...target, draft_stale: true }] });
+  expect(button("입력줄에 적용").disabled).toBe(true);
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("바뀌어");
+  const renew = button("새 초안 요청");
+  expect(document.getElementById(renew.getAttribute("aria-describedby")!)?.textContent).toContain("자동 입력은 꺼져");
+  expect(update).not.toHaveBeenCalled();
+  await act(async () => { renew.click(); renew.click(); });
+  expect(update).toHaveBeenCalledTimes(1);
+  expect(update).toHaveBeenCalledWith({
+    action: "regenerate", rule_id: "r", session_id: "s", draft_id: "one", expected_rule_revision: "v",
+  });
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("새 초안을 요청했습니다");
+  expect(button("입력줄에 적용")).toBeUndefined();
+});
+
+it("재요청이 거부되면 기존 편집값을 보존하고 적용을 계속 막는다", async () => {
+  const { host, button, update, render, rule, target } = setup();
+  const editor = host.querySelector("textarea")!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(editor, "edited");
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  render({ ...rule, targets: [{ ...target, draft_stale: true }] });
+  update.mockRejectedValueOnce({ code: "REVISION_CONFLICT" });
+  await act(async () => { button("새 초안 요청").click(); });
+  expect(editor.value).toBe("edited");
+  expect(button("입력줄에 적용").disabled).toBe(true);
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("새 초안을 요청할 수 없습니다");
+  expect(update).toHaveBeenCalledTimes(1);
+});
+
+it("다른 세션이나 교체된 초안으로는 재요청을 넘기지 않는다", () => {
+  const { button, update, render, rule, target } = setup();
+  for (const replacement of [{ session_id: "other" }, { draft_id: "new" }]) {
+    render({ ...rule, targets: [{ ...target, ...replacement, draft_stale: true }] });
+    expect(button("새 초안 요청")).toBeUndefined();
+    expect(button("입력줄에 적용").disabled).toBe(true);
+  }
+  expect(update).not.toHaveBeenCalled();
+});

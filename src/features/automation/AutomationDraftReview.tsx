@@ -3,6 +3,8 @@ import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnaps
 import { useI18n } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { normalizeHostId } from "../bridge/hostKeys";
+import { sha256Hex } from "../daemon/sha256";
+import { DraftRiskDialog, draftRisks, type DraftConfirmation } from "./DraftRiskDialog";
 import { sessionOutputRevision } from "../terminal/activity";
 import type { TerminalRegistry } from "../terminal/registry";
 import type { AutomationPageClient } from "./AutomationPage";
@@ -89,6 +91,7 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
   const locked = useRef(false);
   const title = useId();
   const [text, setText] = useState(draft.original);
+  const [confirmation, setConfirmation] = useState<DraftConfirmation | null>(null);
   const [result, setResult] = useState<"busy" | "unknown" | "applied" | "discarded" | "requested" | "refused" | "stale" | null>(null);
   const { rule_id, session_id, expected_rule_revision, draft_id } = draft;
   const rule = rules.find(r => r.rule_id === rule_id);
@@ -117,12 +120,22 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
     onClose();
   }
 
-  async function resolve(action: "apply_draft" | "discard_draft" | "regenerate") {
+  // A confirmation belongs only to the exact review that opened it.
+  if (confirmation && (stale || confirmation.text !== text)) setConfirmation(null);
+
+  async function resolve(action: "apply_draft" | "discard_draft" | "regenerate", confirmed?: string) {
     if (locked.current || !current || !client || (action === "regenerate" && !stale)) return;
     const apply = action === "apply_draft";
     if (apply && (stale || !valid || sessionOutputRevision(session_id) !== draft.output)) {
       setResult("stale");
       return;
+    }
+    if (apply && confirmed !== text) {
+      const risks = draftRisks(text);
+      if (risks.length) {
+        setConfirmation({ text, risks });
+        return;
+      }
     }
     locked.current = true;
     setResult("busy");
@@ -130,6 +143,9 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
       await client.automationUpdate({
         rule_id, session_id, expected_rule_revision, draft_id,
         action, ...(apply ? { draft_text: text } : {}),
+        ...(apply && confirmed === text ? {
+          draft_confirmation_sha256: sha256Hex(new TextEncoder().encode(draft_id + "\0" + text)),
+        } : {}),
       });
       setResult(action === "regenerate" ? "requested" : apply ? "applied" : "discarded");
     } catch (error) {
@@ -141,7 +157,7 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
     }
   }
 
-  return (
+  return (<>
     <dialog aria-modal="true" onKeyDownCapture={containDraftTab}
       ref={dialog} className="automation-draft-review" aria-labelledby={title}
       onKeyDown={e => e.stopPropagation()} onCancel={e => { e.preventDefault(); if (!busy) close(); }}>
@@ -170,5 +186,11 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
         </>}
       </footer>
     </dialog>
-  );
+    {confirmation && <DraftRiskDialog label={label} confirmation={confirmation}
+      onCancel={() => setConfirmation(null)}
+      onConfirm={() => {
+        setConfirmation(null);
+        void resolve("apply_draft", confirmation.text);
+      }} />}
+  </>);
 }

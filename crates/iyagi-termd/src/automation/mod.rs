@@ -3300,7 +3300,7 @@ pub fn update(
     {
         return draft::resolve(state, params);
     }
-    if params.draft_id.is_some() || params.draft_text.is_some() {
+    if params.draft_id.is_some() || params.draft_text.is_some() || params.draft_confirmation_sha256.is_some() {
         return Err(invalid("draft fields require a draft action"));
     }
     let Some(id) = params.request_id.clone() else {

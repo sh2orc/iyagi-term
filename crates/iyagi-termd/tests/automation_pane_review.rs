@@ -199,6 +199,22 @@ fn exercise_writer(rate_limited: bool, transfer: bool) {
         assert!(control.request("automation.update", renew).is_err());
         return;
     }
+    // Bypass the UI. Neither an omitted acknowledgement nor one for a
+    // different command may consume the token or reach the PTY.
+    let mut risky = action.clone();
+    risky["draft_text"] = json!("git status && rm -rf ./fixture-sample");
+    for _ in 0..2 {
+        let refused = control.request("automation.update", risky.clone()).unwrap_err();
+        assert_eq!(refused["details"]["reason_code"], "draft_confirmation_required");
+        risky["draft_confirmation_sha256"] = json!("0".repeat(64));
+    }
+    let unchanged = control.request("automation.list", json!({})).unwrap();
+    assert_eq!(unchanged["rules"][0]["targets"][0]["draft_id"], target["draft_id"]);
+    let found = control
+        .request("session.search", json!({"session_id": session, "query": "fixture-sample"}))
+        .unwrap();
+    assert_eq!(found["matches"], json!([]));
+
     pane.request("automation.update", action.clone()).unwrap();
     assert!(control.request("automation.update", action).is_err());
     let after = control.request("automation.list", json!({})).unwrap();

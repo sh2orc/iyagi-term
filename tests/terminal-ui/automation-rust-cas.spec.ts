@@ -70,6 +70,11 @@ test("다른 탭에서 자동 입력을 끄면 검토 중인 초안을 버려도
 test("초안 생성 뒤 다른 탭으로 입력 권한을 옮기면 새 초안 요청과 재검토 전까지 PTY 입력을 막는다", ({ page, context }) =>
   crossSave({ page, context }, "manualOnly", "renew"));
 
+// The raw Node PTY below only records bytes. Never execute these fixture strings in a shell.
+const riskyLine = "mkfs.ext4 fixture-sample";
+test("위험한 AI 초안은 확인 전 PTY에 쓰지 않고 취소·재편집 뒤 확인한 줄만 삽입한다", ({ page, context }) =>
+  crossSave({ page, context }, "manualOnly", "risk"));
+
 test("접수 응답 유실 후 다른 탭에서 취소하면 늦은 AI 답을 두 PTY에 보내지 않고 취소를 확인한다", ({ page, context }) =>
   crossSave({ page, context }, "lostCancel"));
 
@@ -219,7 +224,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError", draftAction: "apply" | "discard" | "renew" = "apply") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError", draftAction: "apply" | "discard" | "renew" | "risk" = "apply") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -277,7 +282,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     }
     if (escape || endingSession || recovery === "lostCancel") replyAttempted = true;
     res.setHeader("Content-Type", "application/json");
-    const content = sequence === 1 && recovery === "userDone" ? "DONE: previous turn" : `review-ok-${sequence}`;
+    const content = draftAction === "risk" ? riskyLine
+      : sequence === 1 && recovery === "userDone" ? "DONE: previous turn" : `review-ok-${sequence}`;
     res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content } }] }));
   });
   let release!: () => void;
@@ -1165,7 +1171,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         expect(target.last_pty_submitted).toBeUndefined();
         for (const tab of [runner, page]) await expect(tab.locator(".automation-delivery")).toHaveCount(0);
         expect(snapshot.history.filter((e: { reason_code: string }) => e.reason_code === "cli-draft")).toMatchObject([
-          { session_id: original, text: "review-ok-1" },
+          { session_id: original, text: draftAction === "risk" ? riskyLine : "review-ok-1" },
         ]);
         for (const view of [peer, card]) {
           await expect(view.getByRole("status").filter({ hasText: "초안 준비됨" })).toBeVisible();
@@ -1178,6 +1184,50 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         const dialog = runner.getByRole("dialog", { name: /초안 검토/ });
         const editor = dialog.getByRole("textbox", { name: "적용할 내용" });
         await expect(editor).toBeFocused();
+        if (draftAction === "risk") {
+          const apply = dialog.getByRole("button", { name: "입력줄에 적용" });
+          const warning = runner.getByRole("alertdialog", { name: /위험한 명령 확인/ });
+          const cancel = warning.getByRole("button", { name: "취소하고 편집" });
+          const confirm = warning.getByRole("button", { name: "위험을 확인하고 입력" });
+          await expect(editor).toHaveValue(riskyLine);
+          await apply.press("Enter");
+          await expect(warning).toHaveAccessibleDescription(/디스크.*mkfs/);
+          await expect(cancel).toBeFocused();
+          await runner.keyboard.press("Escape");
+          await expect(warning).toHaveCount(0);
+          await expect(apply).toBeFocused();
+          const edited = "git reset --hard HEAD && rm -rf ./fixture-sample";
+          await editor.fill(edited);
+          await apply.press("Enter");
+          await expect(cancel).toBeFocused();
+          await runner.keyboard.press("Enter");
+          await expect(warning).toHaveCount(0);
+          await expect(editor).toHaveValue(edited);
+          await expect(apply).toBeFocused();
+          const denied = await rpc(dir, "automation.update", {
+            rule_id: rule.rule_id, expected_rule_revision: rule.rule_revision, action: "apply_draft",
+            draft_id: target.draft_id, session_id: original, draft_text: edited,
+          });
+          expect(denied.error?.details?.reason_code).toBe("draft_confirmation_required");
+          expect(await matches("LINE[")).toBe(0);
+          expect(await matches("SENT[")).toBe(0);
+          await runner.keyboard.press("Enter");
+          await expect(warning).toHaveAccessibleDescription(/삭제.*커밋하지 않은.*git reset --hard.*rm -rf/);
+          await expect(warning.locator("pre")).toHaveText(edited);
+          await runner.keyboard.press("Tab");
+          await expect(confirm).toBeFocused();
+          await runner.keyboard.press("Tab");
+          await expect(warning.locator("pre")).toBeFocused();
+          await runner.keyboard.press("Shift+Tab");
+          await expect(confirm).toBeFocused();
+          await runner.keyboard.press("Enter");
+          await expect(dialog.getByRole("status")).toContainText("Enter를 보내지 않았습니다");
+          await expect.poll(() => matches("LINE[" + edited + "]")).toBe(1);
+          expect(await matches("LINE[")).toBe(1);
+          expect(await matches("SENT[")).toBe(0);
+          expect((await current()).rules[0].status).toBe("paused");
+          return;
+        }
         await expect(editor).toHaveValue("review-ok-1");
         await editor.fill("abandoned");
         await editor.press("Escape");

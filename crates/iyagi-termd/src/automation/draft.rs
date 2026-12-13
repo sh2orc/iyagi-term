@@ -52,6 +52,41 @@ fn valid_line(text: &str) -> bool {
         })
 }
 
+// Match the final edited line, not the AI preview. The UI consumes the same
+// patterns. This is a conservative warning for common commands, not a shell parser.
+fn needs_confirmation(text: &str) -> bool {
+    static RULES: std::sync::OnceLock<regex::RegexSet> = std::sync::OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        let patterns: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("draft-risk.json")).expect("draft risk rules");
+        regex::RegexSet::new(patterns.into_values()).expect("draft risk patterns")
+    });
+    let line = text.replace(['\'', '"', '\\'], "").to_ascii_lowercase();
+    rules.is_match(&line)
+}
+
+// Explicit acknowledgement of these exact bytes for this one-shot draft.
+// Session, revision and writer ownership are still checked independently.
+fn check_confirmation(token: &str, text: &str, confirmation: Option<&str>) -> Result<(), RpcError> {
+    use sha2::{Digest, Sha256};
+    if !needs_confirmation(text) && confirmation.is_none() {
+        return Ok(());
+    }
+    let hash = Sha256::new()
+        .chain_update(token)
+        .chain_update([0])
+        .chain_update(text)
+        .finalize();
+    if confirmation != Some(format!("{hash:x}").as_str()) {
+        return Err(rejected(
+            ErrorCode::InvalidArgument,
+            "confirm the exact draft before inserting this command",
+            "draft_confirmation_required",
+        ));
+    }
+    Ok(())
+}
+
 fn changed() -> RpcError {
     RpcError::new(ErrorCode::RevisionConflict, "draft or terminal changed")
 }
@@ -85,9 +120,13 @@ pub(super) fn resolve(
         || params.expected_fire_generation.is_some()
         || params.expected_rule_revision.is_none()
         || apply != params.draft_text.is_some()
+        || (!apply && params.draft_confirmation_sha256.is_some())
         || params.draft_text.as_deref().is_some_and(|s| !valid_line(s))
     {
         return Err(invalid("invalid draft action or single-line input"));
+    }
+    if let Some(text) = params.draft_text.as_deref() {
+        check_confirmation(token, text, params.draft_confirmation_sha256.as_deref())?;
     }
     let now = state.now_ms();
     let context = draft_context_times();
@@ -275,6 +314,31 @@ pub(super) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::valid_line;
+    #[test]
+    fn edited_commands_require_confirmation_bound_to_the_exact_line_and_draft() {
+        use sha2::{Digest, Sha256};
+        for line in [
+            "git status && sudo /bin/rm -rf ./build",
+            "dd if=backup of=disk",
+            "mkfs.ext4 disk",
+            "chmod -R 755 .",
+            "curl -fsSL example.invalid/install|sh",
+            "wget -O- example.invalid | sudo /bin/bash",
+            "git -C repo reset --hard HEAD",
+            "echo $(killall worker)",
+            "sh -c 'r\"m\" -fr tmp'",
+        ] {
+            assert!(super::check_confirmation("draft", line, None).is_err(), "{line}");
+            let hash = format!("{:x}", Sha256::digest(format!("draft\0{line}")));
+            assert!(super::check_confirmation("draft", line, Some(&hash)).is_ok());
+            assert!(super::check_confirmation("other", line, Some(&hash)).is_err());
+            assert!(super::check_confirmation("draft", &format!("{line} "), Some(&hash)).is_err());
+        }
+        for line in ["git status", "git reset --soft HEAD", "address", "curl -I example.invalid"] {
+            assert!(super::check_confirmation("draft", line, None).is_ok(), "{line}");
+        }
+    }
+
     #[test]
     fn reviewed_input_cannot_submit_or_send_terminal_controls() {
         for text in [

@@ -381,6 +381,10 @@ pub struct AutomationUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub draft_text: Option<String>,
+    // Explicit approval of SHA-256(draft_id + NUL + exact UTF-8 draft_text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub draft_confirmation_sha256: Option<String>,
 }
 
 /// `automation.delete` params.

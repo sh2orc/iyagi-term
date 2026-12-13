@@ -167,6 +167,7 @@ pub struct AutomationFireReceipt {
 #[serde(rename_all = "snake_case")]
 pub enum AutomationFireStatus {
     Pending,
+    Cancelled,
     Completed,
     Failed,
     Unconfirmed,

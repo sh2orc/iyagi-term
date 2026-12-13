@@ -52,6 +52,9 @@ test("Rust 데몬은 다른 탭의 저장보다 늦게 도착한 이전 버전�
 test("Rust 데몬 재시작 후 새 터미널에 완료된 요청 ID를 재전달해도 다시 보내지 않는다", ({ page, context }) =>
   crossSave({ page, context }, "restart"));
 
+test("접수 응답 유실 후 다른 탭에서 취소하면 늦은 AI 답을 두 PTY에 보내지 않고 취소를 확인한다", ({ page, context }) =>
+  crossSave({ page, context }, "lostCancel"));
+
 for (const outcome of ["lost", "failed"] as const) {
   test(`Rust 데몬 응답 유실 뒤 두 탭과 새로고침에서 전송 없이 실행 상태를 확인한다 (${outcome})`, ({ page, context }) =>
     crossSave({ page, context }, outcome));
@@ -137,7 +140,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "late" | "typed" | "submitted" | "switch" | "retarget" | "join" | "owner" | "ownerPause" | "broadcast" | "expired") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "late" | "typed" | "submitted" | "switch" | "retarget" | "join" | "owner" | "ownerPause" | "broadcast" | "expired") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -154,7 +157,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   let replyAttempted = false;
   const prompts: string[] = [];
   const edit = recovery === "rename" || recovery === "cancelPending" || recovery === "goal";
-  const loseReply = recovery === "lost" || recovery === "failed";
+  const loseReply = recovery === "lostCancel" || recovery === "lost" || recovery === "failed";
   let answer!: () => void;
   const blocked = new Promise<void>(resolve => { answer = resolve; });
   const ai = createServer(async (req, res) => {
@@ -179,7 +182,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       res.destroy();
       return;
     }
-    if (recovery === "expired") replyAttempted = true;
+    if (recovery === "expired" || recovery === "lostCancel") replyAttempted = true;
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: `review-ok-${sequence}` } }] }));
   });
@@ -212,8 +215,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       (await rpc(dir, "session.search", { session_id, query })).result.matches.length;
     const launch = async () => {
       const launched = await rpc(dir, "workload.launch", {
-        request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: switching || race || overlap || broadcast ? process.execPath : IYAGI_FIXTURE,
-        argv: switching || race || overlap || broadcast ? ["-e", terminal] : ["echo"], env_overrides: {}, mode: "shell", cols: 80, rows: 24, priority: 1,
+        request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: switching || race || overlap || broadcast || recovery === "lostCancel" ? process.execPath : IYAGI_FIXTURE,
+        argv: switching || race || overlap || broadcast || recovery === "lostCancel" ? ["-e", terminal] : ["echo"], env_overrides: {}, mode: "shell", cols: 80, rows: 24, priority: 1,
         policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
       });
       expect(launched.result?.state, JSON.stringify(launched.error)).toBe("RUNNING");
@@ -262,7 +265,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           await expect.poll(() => matches(marker), { intervals: [5, 10, 10] }).toBeGreaterThan(0);
         }
         const response = await rpc(dir, "automation.update", params);
-        if (recovery === "late" && params.action === "pause") answer();
+        if ((recovery === "late" || recovery === "lostCancel") && params.action === "pause" && !response.error) answer();
         if (tab === runner) outcomes.push(response.error?.code ?? "accepted");
         if (overlap && tab === page) {
           peerResult = response.error?.details?.reason_code ?? "accepted";
@@ -769,6 +772,40 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         await connect(runner);
         await expect(card).toContainText("기존 목표");
       };
+      if (recovery === "lostCancel") {
+        // 접수 응답을 잃은 뒤 다른 탭에서 중단한다. 새로 열린 PTY도 이전 요청의 대상이 아니다.
+        await launch();
+        expect(session_id).not.toBe(original);
+        await peer.getByRole("button", { name: /^멈춤/ }).press("Enter");
+        await expect.poll(() => replyAttempted).toBe(true);
+        await expect.poll(async () => (await target()).in_flight).toBeFalsy();
+        await replay();
+        await reopen();
+        await expect.poll(async () => (await rpc(dir, "automation.list", {})).result.rules[0].targets.length).toBe(2);
+        const { rules, history } = (await rpc(dir, "automation.list", {})).result;
+        expect(rules[0].status).toBe("paused");
+        expect(rules[0].targets).toMatchObject([
+          { session_id: original, fires: 0, reason_code: "ai-cancelled" },
+          { session_id, fires: 0 },
+        ]);
+        expect(rules[0].targets[1].manual_fire).toBeUndefined();
+        for (const id of [original, session_id]) {
+          for (const query of ["LINE[review-ok-", "SENT["]) {
+            expect((await rpc(dir, "session.search", { session_id: id, query })).result.matches).toHaveLength(0);
+          }
+        }
+        expect(history.some((e: { change: string }) => e.change === "fired")).toBe(false);
+        expect(JSON.stringify(history)).not.toContain("review-ok-1");
+        expect(calls).toBe(1);
+        for (const view of [peer, card]) {
+          await view.getByRole("button", { name: "전송 없이 상태 확인" }).press("Enter");
+          await expect(view.getByRole("status").filter({ hasText: "이전 요청이 취소되어 입력하지 않았습니다" })).toBeVisible();
+          await expect(view).not.toContainText("중복 실행될 수 있습니다");
+        }
+        expect(rules[0].targets[0].manual_fire).toMatchObject({ request_id: requests[0].request_id, status: "cancelled" });
+        expect(calls).toBe(1);
+        return;
+      }
       await reopen();
       await expect(card).toContainText("이전 요청을 처리 중입니다");
       await expect(send).toBeDisabled();

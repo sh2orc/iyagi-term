@@ -1510,7 +1510,7 @@ describe("AutomationPage", () => {
     ]]);
   });
 
-  it("응답 유실 시 같은 요청의 모든 대상이 확인되기 전에는 완료나 새 실행으로 넘어가지 않는다", async () => {
+  it.each(["completed", "cancelled"] as const)("응답 유실 시 같은 요청의 모든 대상이 확인된 뒤에만 %s 상태를 알린다", async status => {
     const target = { session_id: "sess-a", phase: "watching" as const, fires: 3 };
     const ai = {
       ...rule({ targets: [target] }),
@@ -1525,7 +1525,7 @@ describe("AutomationPage", () => {
     const request = client.automationUpdate.mock.calls[0][0].request_id!;
     expect(send().disabled).toBe(true);
     const check = async (id: string, count: number) => {
-      const manual_fire = { request_id: id, status: "completed" as const, target_count: count };
+      const manual_fire = { request_id: id, status, target_count: count };
       client.automationList.mockResolvedValue({ rules: [{ ...ai, targets: [{ ...target, manual_fire }] }], history: [] });
       await click(buttonByText(el, t("automation.recovery.check")));
     };
@@ -1534,7 +1534,8 @@ describe("AutomationPage", () => {
     await check(request, 2);
     expect(el.textContent).toContain(t("automation.recovery.unconfirmed"));
     await check(request, 1);
-    expect(el.textContent).toContain(t("automation.recovery.completed"));
+    expect(el.textContent).toContain(t(`automation.recovery.${status}`));
+    expect(el.textContent).not.toContain(t("automation.recovery.unconfirmed"));
     await click(send());
     await click(buttonByText(el, t("automation.recovery.dismiss")));
     expect(send().disabled).toBe(false);

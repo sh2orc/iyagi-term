@@ -1376,7 +1376,16 @@ fn pause_then_resume_discards_a_pending_ai_instruction_before_sending_again() {
             json!({ "rule_id": rule["rule_id"], "action": name }),
         )
     };
-    action(&mut control, "fire_now").unwrap();
+    let request_id = uuid_v4();
+    control
+        .request(
+            "automation.update",
+            json!({
+                "rule_id": rule["rule_id"], "action": "fire_now",
+                "expected_rule_revision": rule["rule_revision"], "request_id": request_id
+            }),
+        )
+        .unwrap();
     request
         .recv_timeout(SETTLE)
         .expect("first AI call in progress");
@@ -1389,6 +1398,8 @@ fn pause_then_resume_discards_a_pending_ai_instruction_before_sending_again() {
         let target = &list["rules"][0]["targets"][0];
         if target["in_flight"] != true {
             assert_eq!(target["fires"], 0, "the cancelled instruction was sent");
+            assert_eq!(target["manual_fire"]["request_id"], request_id);
+            assert_eq!(target["manual_fire"]["status"], "cancelled");
             break;
         }
         assert!(Instant::now() < deadline, "cancelled call never drained");

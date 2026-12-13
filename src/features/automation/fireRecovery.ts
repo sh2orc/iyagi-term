@@ -89,6 +89,8 @@ export function fireOutcome(targets: readonly AutomationTargetState[], requestId
   const receipts = targets.flatMap(t => t.manual_fire?.request_id === requestId ? [t.manual_fire] : []);
   if (receipts.some(r => r.status === "pending")) return "pending";
   if (!receipts.length || receipts.some(r => r.target_count !== receipts.length)) return "unconfirmed";
+  // 일부만 취소됐거나 다른 요청의 대상이면 미입력을 단정하지 않는다.
+  if (receipts.every(r => r.status === "cancelled")) return "cancelled";
   if (receipts.every(r => r.status === "completed")) return "completed";
   if (receipts.every(r => r.status === "failed")) return "failed";
   return "unconfirmed";

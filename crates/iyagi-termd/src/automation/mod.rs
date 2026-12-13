@@ -508,6 +508,11 @@ impl RuleRt {
         }
         self.rule.status = AutomationStatus::Paused;
         for target in self.targets.iter_mut().chain(&mut self.parked) {
+            // 입력 직전까지 검사하는 실행 권한을 여기서 회수한다. 쓰기 결과가
+            // 돌아오기 전에는 이미 입력됐는지 알 수 없어 영수증을 확정하지 않는다.
+            if target.fire_state == FireState::Running && target.reason == Some(AI_WRITING) {
+                target.fire_state = FireState::Stopping;
+            }
             target.settle_manual_fire(AutomationFireStatus::Unconfirmed);
             target.fire_now = false;
             if target.fire_state == FireState::Running {
@@ -552,6 +557,8 @@ enum FireState {
     Cancelled,
     /// 작성 중 원래 세션이 사라졌다. 같은 세대의 쓰기 결과만 정리할 수 있다.
     SessionEnded,
+    /// 사용자가 작성을 중단했다. 결과 정리 전에는 재개해도 이 요청을 다시 허용하지 않는다.
+    Stopping,
 }
 
 struct TargetRt {
@@ -609,6 +616,11 @@ const PARK_TTL_MS: u64 = 30_000;
 impl TargetRt {
     // 한 번 확정한 수동 실행을 다음 자동 실행이나 재시도로 덮어쓰지 않는다.
     fn settle_manual_fire(&mut self, status: AutomationFireStatus) {
+        // 반복 중단·재개는 진행 중인 요청의 영수증을 덮지 않는다. apply_outcome이
+        // 같은 세션·세대의 작업을 Idle로 돌리면서 최종 결과를 함께 확정한다.
+        if self.fire_state == FireState::Stopping {
+            return;
+        }
         if let Some(receipt) = &mut self.manual_fire {
             if receipt.status == AutomationFireStatus::Pending {
                 receipt.status = status;
@@ -2336,8 +2348,27 @@ fn apply_outcome(
         );
         return;
     }
-    let cancelled = matches!(state, FireState::Cancelled | FireState::SessionEnded);
+    let cancelled = matches!(
+        state,
+        FireState::Cancelled | FireState::SessionEnded | FireState::Stopping
+    );
+    // PTY에 입력하지 않은 경우만 취소로 확정한다. 이미 보냈거나 일부 입력된
+    // 결과와 제출 여부가 불명확한 결과에는 취소 안내를 붙이지 않는다.
+    let stopped = state == FireState::Stopping
+        && matches!(
+            result,
+            Err(DEFERRED
+                | AI_DONE
+                | CLI_DRAFT
+                | AI_ERROR
+                | AI_RATE_LIMITED
+                | AI_NOT_CONFIGURED
+                | AI_AUTH
+                | AI_REJECTED
+                | AI_QUOTA)
+        );
     t.settle_manual_fire(match result {
+        _ if stopped => AutomationFireStatus::Cancelled,
         Ok(()) | Err(CLI_DRAFT | AI_DONE) => AutomationFireStatus::Completed,
         Err(DEFERRED | "left-unsent" | "submit-timeout") => AutomationFireStatus::Unconfirmed,
         Err(_) if cancelled => AutomationFireStatus::Unconfirmed,
@@ -2363,9 +2394,9 @@ fn apply_outcome(
     if t.reason == Some(AI_WRITING) {
         // 멈춘 뒤 쓰지 않고 돌아온 요청만 취소로 표시한다. 이미 보낸 입력이나
         // Enter 전 남은 글, 재개한 규칙의 새 상태를 취소로 바꾸지 않는다.
-        t.reason =
-            (cancelled && rule.status == AutomationStatus::Paused && result == Err(DEFERRED))
-                .then_some("ai-cancelled");
+        t.reason = (rule.status == AutomationStatus::Paused
+            && (stopped || (cancelled && result == Err(DEFERRED))))
+        .then_some("ai-cancelled");
     }
     // 이미 전송한 입력과 Enter 없이 줄에 남은 글자는 기록한다.
     // 그 밖의 늦은 결과로 재개한 규칙을 끝내거나 다시 멈추지 않는다.
@@ -6222,6 +6253,47 @@ mod tests {
             assert_eq!(engine.unsent_lines.contains_key(&id), blocked);
         }
         assert!(ai_step(&mut other, &live, 130_000).is_some());
+    }
+
+    #[test]
+    fn paused_ai_receipt_waits_for_the_owning_write_even_after_resume() {
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, None)];
+        for (result, expected) in [
+            (Err(DEFERRED), AutomationFireStatus::Cancelled),
+            (Err(AI_DONE), AutomationFireStatus::Cancelled),
+            (Err(CLI_DRAFT), AutomationFireStatus::Cancelled),
+            (Ok(()), AutomationFireStatus::Completed),
+            (Err("left-unsent"), AutomationFireStatus::Unconfirmed),
+            (Err("submit-timeout"), AutomationFireStatus::Unconfirmed),
+        ] {
+            let mut rt = ai_rule(&id);
+            let mut out = Outbox::default();
+            let request = RequestId::generate();
+            fire_now_targets(&mut rt, &live, 1_000, &mut out, Some(&request), None).unwrap();
+            let job = ai_step(&mut rt, &live, 5_000).unwrap();
+            rt.pause().unwrap();
+            rt.pause().unwrap();
+            resume(&mut rt, 5_001);
+            assert_eq!(
+                rt.targets[0].manual_fire.as_ref().unwrap().status,
+                AutomationFireStatus::Pending
+            );
+            let mut engine = Engine {
+                rules: vec![rt],
+                ..Engine::default()
+            };
+            assert!(!engine.wants_fire(&job, 5_002, 0));
+            let rt = &mut engine.rules[0];
+            let events = complete(rt, &job, result).events;
+            let receipt = rt.targets[0].manual_fire.as_ref().unwrap();
+            assert_eq!(receipt.request_id, request);
+            assert_eq!(receipt.status, expected);
+            if expected == AutomationFireStatus::Cancelled {
+                assert_eq!(rt.targets[0].fires, 0);
+                assert!(events.is_empty());
+            }
+        }
     }
 
     #[test]

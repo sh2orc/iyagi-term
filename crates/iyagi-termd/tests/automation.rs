@@ -918,12 +918,25 @@ fn overlapping_turn_rules_wait_for_the_pending_writer_on_its_terminal() {
 
 #[test]
 fn ending_a_session_while_ai_is_replying_discards_the_pending_draft() {
+    check_session_close(false);
+}
+
+#[test]
+fn ending_a_session_rejects_done_as_soon_as_cancel_returns() {
+    check_session_close(true);
+}
+
+fn check_session_close(reply_during_stop: bool) {
     let (started, request) = std::sync::mpsc::channel();
     let (release, response) = std::sync::mpsc::channel();
     let ai = fake_ai_with(move || {
         started.send(()).unwrap();
         response.recv_timeout(SETTLE).unwrap();
-        "obsolete-session-instruction".into()
+        if reply_during_stop {
+            "DONE: obsolete-session-instruction".into()
+        } else {
+            "obsolete-session-instruction".into()
+        }
     });
     let daemon = spawn("automation-ai-session-ended");
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
@@ -966,6 +979,17 @@ fn ending_a_session_while_ai_is_replying_discards_the_pending_draft() {
             }),
         )
         .expect("cancel the target workload");
+    if reply_during_stop {
+        // CANCELLED나 HTTP 연결 해제를 기다리면 종료 요청 직후의 경쟁을 놓친다.
+        release.send(()).unwrap();
+        let stopped = wait_change(&mut control, "target_done", &["paused", "failed", "fired"]);
+        assert_eq!(stopped["session_id"], session);
+        assert_eq!(stopped["reason_code"], "ai-session-ended");
+        assert!(stopped["text"].is_null() && stopped["detail"].is_null());
+        let list = control.request("automation.list", json!({})).unwrap();
+        assert!(!list.to_string().contains("obsolete-session-instruction"));
+        return;
+    }
     common::wait_workload_state(&mut control, &launch["workload_id"], &["CANCELLED"], SETTLE);
     assert!(
         ai.requests.lock().unwrap().is_empty(),

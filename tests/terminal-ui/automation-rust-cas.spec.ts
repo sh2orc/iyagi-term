@@ -100,6 +100,9 @@ for (const timing of ["late", "typed", "submitted"] as const) {
 test("AI 작성 중 다른 탭이 터미널을 삭제하면 새 터미널로 보내지 않고 두 탭에 중단을 알린다", ({ page, context }) =>
   crossSave({ page, context }, "expired"));
 
+test("터미널을 닫자마자 새 PTY를 열어도 종료 중 돌아온 AI 초안을 두 탭에 노출하지 않는다", ({ page, context }) =>
+  crossSave({ page, context }, "closing"));
+
 for (const mode of ["repl", "rawMode", "keyboardRepl", "modeBeforeEnter"] as const) {
   test(`AI 응답 전에 전경 프로그램이나 입력 모드가 바뀌면 이전 입력을 제출하지 않는다 (${mode})`, ({ page, context }) =>
     crossSave({ page, context }, mode));
@@ -200,7 +203,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "newShell" | "execShell" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -213,7 +216,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   const broadcast = recovery === "broadcast";
   const overlap = recovery === "lateRequest" || recovery === "owner" || recovery === "ownerPause";
   const takeover = recovery === "takeover" || recovery === "takeoverEnter" || recovery === "reattach";
-  const switching = takeover || recovery === "switch" || recovery === "retarget" || recovery === "join" || recovery === "expired";
+  const endingSession = recovery === "expired" || recovery === "closing";
+  const switching = takeover || recovery === "switch" || recovery === "retarget" || recovery === "join" || endingSession;
   const escape = recovery === "escape" || recovery === "escapeOutput";
   const manualCommand = recovery === "userInstruction" || recovery === "userDone" || recovery === "userError";
   const promptChange = manualCommand || recovery === "keyboardRepl" || escape || recovery === "prompt" || recovery === "beforeEnter";
@@ -241,7 +245,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       res.end(JSON.stringify({ choices: [{ message: { content: "cancelled-first" } }] }));
       return;
     }
-    if ((recovery === "cancelPending" || recovery === "expired") && calls === 1) {
+    if ((recovery === "cancelPending" || endingSession) && calls === 1) {
       res.on("close", () => { disconnected = !res.writableEnded; });
     }
     if (switching || ((foreground || restartShell || loseReply || edit || race || overlap || broadcast) && calls === 1)) await blocked;
@@ -254,7 +258,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       res.destroy();
       return;
     }
-    if (escape || recovery === "expired" || recovery === "lostCancel") replyAttempted = true;
+    if (escape || endingSession || recovery === "lostCancel") replyAttempted = true;
     res.setHeader("Content-Type", "application/json");
     const content = sequence === 1 && recovery === "userDone" ? "DONE: previous turn" : `review-ok-${sequence}`;
     res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content } }] }));
@@ -715,8 +719,14 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       const moving = takeover ? runner : page;
       await moving.bringToFront();
       await (takeover ? card : peer).locator(".automation-target-name").click();
-      if (recovery === "expired") {
-        // 다른 탭이 작성 대상 PTY를 종료한다. AI 응답은 새 PTY가 뜰 때까지 보류한다.
+      if (endingSession) {
+        if (recovery === "closing") {
+          // 검토용 초안도 닫은 세션의 응답이면 알림에서 다시 보낼 수 없어야 한다.
+          await page.evaluate(params => window.__mockDaemon!.client.automationUpdate(params), {
+            rule_id: created.result.rule.rule_id, expected_rule_revision: created.result.rule.rule_revision,
+            action: "pause_for_review",
+          });
+        }
         await page.exposeFunction("endWorkload", async (params: Parameters<DaemonClient["workloadCancel"]>[0]) => {
           const reply = await rpc(dir, "workload.cancel", params);
           if (reply.error) throw new Error(reply.error.message);
@@ -727,10 +737,14 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           client.workloadCancel = (window as unknown as { endWorkload: DaemonClient["workloadCancel"] }).endWorkload;
           return client.workloadCancel(params);
         }, { workload_id: workloadId, request_id: randomUUID(), force: true });
-        await expect.poll(async () => (await current()).rules[0].targets).toEqual([]);
-        await expect.poll(() => disconnected).toBe(true);
+        if (recovery === "expired") {
+          await expect.poll(async () => (await current()).rules[0].targets).toEqual([]);
+          await expect.poll(() => disconnected).toBe(true);
+        }
       }
       await launch();
+      // STOPPING 중 응답도 확인하도록 종료 훅이나 HTTP 연결 해제를 기다리지 않는다.
+      if (recovery === "closing") answer();
       expect(session_id).not.toBe(original);
       await moving.getByTestId("new-tab-button").click();
       await expect(moving.getByRole("tab").nth(1)).toHaveAttribute("aria-selected", "true");
@@ -767,10 +781,10 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         await expect(card.locator(".automation-target")).toHaveCount(2);
         await expect(send).toBeEnabled();
       }
-      answer();
+      if (recovery !== "closing") answer();
       await expect.poll(async () => (await current()).rules[0].targets.every((t: { in_flight?: boolean }) => !t.in_flight)).toBe(true);
       // 대상이 교체되면 이전 세션은 목록에서 빠진다. 지연 응답 뒤 다음 엔진 틱까지 관찰한다.
-      if (recovery === "retarget" || recovery === "expired") await runner.waitForTimeout(1000);
+      if (recovery === "retarget" || endingSession) await runner.waitForTimeout(1000);
       const snapshot = await current();
       const events = snapshot.history.filter((e: { change: string }) => e.change === "fired");
       expect(await matches("LINE[review-ok-")).toBe(0);
@@ -808,7 +822,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         expect((await rpc(dir, "session.search", { session_id: original, query: "review-ok-" })).result.matches).toHaveLength(0);
       }
       expect(calls).toBe(joinedBeforeAccept ? 0 : 1);
-      if (recovery === "expired") {
+      if (endingSession) {
         expect(replyAttempted).toBe(true);
         expect(requests).toHaveLength(1);
         expect(snapshot.rules[0].targets).toMatchObject([{ session_id, fires: 0 }]);
@@ -843,6 +857,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
             return useNotificationStore.getState().items.filter(item => item.kind === "automation");
           });
           expect(notices).toMatchObject([{ sessionId: null, automationRuleId: created.result.rule.rule_id }]);
+          expect(notices[0].draftText).toBeUndefined();
         }
       }
       if (joinedBeforeAccept) {

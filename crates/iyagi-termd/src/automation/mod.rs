@@ -295,12 +295,19 @@ fn note_delivered(attempt_ms: u64, session_id: &SessionId, submitted: bool, type
     }
 }
 
-/// 세션 종료 훅: 관찰 상태를 걷는다. 규칙 쪽은 다음 틱이 정리한다.
-pub fn forget_session(session_id: &SessionId) {
-    // 결과 적용과 같은 엔진 잠금 안에서 취소한다. 쓰기 스레드가 이미 초안을
-    // 만들었더라도 종료된 세션의 응답을 늦게 알리지 않게 한다.
+/// 종료 요청을 수락할 때 PTY 쓰기와 결과 적용이 확인하는 세션별 세대를 회수한다.
+/// 프로세스가 아직 살아 있을 수 있으므로 입력줄 보호와 관찰 상태는 종료 훅에서 걷는다.
+pub(crate) fn stop_session_writes(session_id: &SessionId) {
     if let Some(engine) = engine().as_mut() {
         engine.cancel_session(session_id);
+    }
+}
+
+/// 자연 종료와 강제 종료 모두 여기서 정리한다.
+pub fn forget_session(session_id: &SessionId) {
+    if let Some(engine) = engine().as_mut() {
+        engine.cancel_session(session_id);
+        engine.unsent_lines.remove(session_id);
     }
     watches()
         .get_or_insert_with(HashMap::new)
@@ -374,7 +381,6 @@ impl Engine {
 
     fn cancel_session(&mut self, session_id: &SessionId) {
         self.latest_ai.remove(session_id);
-        self.unsent_lines.remove(session_id);
         for target in self
             .rules
             .iter_mut()
@@ -4049,17 +4055,27 @@ mod tests {
             target_count: 1,
             status: AutomationFireStatus::Pending,
         });
+        let mut pending = Outbox {
+            fires: vec![job, other_job],
+            ..Outbox::default()
+        };
+        engine.commit(&mut pending);
+        let job = &pending.fires[0];
+        let other_job = &pending.fires[1];
+        assert!(engine.wants_fire(job, 60_001, 0));
         engine.cancel_session(&id);
         engine.cancel_session(&id);
-        assert!(!engine.wants_fire(&job, 60_001, 0));
-        assert!(engine.wants_fire(&other_job, 60_001, 0));
+        assert!(!engine.latest_ai.contains_key(&id));
+        assert!(engine.latest_ai.contains_key(&other));
+        assert!(!engine.wants_fire(job, 60_001, 0));
+        assert!(engine.wants_fire(other_job, 60_001, 0));
 
         let RuleRt { rule, targets, .. } = &mut engine.rules[0];
         let mut out = Outbox::default();
         apply_outcome(
             rule,
             &mut targets[0],
-            &job,
+            job,
             FireOutcome {
                 written: Some("obsolete instruction".into()),
                 ..FireOutcome::of(Err(CLI_DRAFT))

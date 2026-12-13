@@ -3528,10 +3528,13 @@ pub fn cancel_workload_with_force(
 
     // Active (STARTING/RUNNING/STOPPING/DRAINING).
     let _ = state.storage.set_cancel_requested(workload_id, true);
-    {
+    let session_id = {
         let mut guard = entry_arc.lock().unwrap_or_else(|p| p.into_inner());
         guard.cancel_requested = true;
-    }
+        guard.session_id.clone()
+    };
+    // STOPPING을 알리기 전에 실행 권한을 거둔다. 엔진 잠금과 워크로드 잠금은 겹치지 않는다.
+    crate::automation::stop_session_writes(&session_id);
     if matches!(state_now, WorkloadState::Starting | WorkloadState::Running) {
         let _ = state
             .storage

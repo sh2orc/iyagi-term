@@ -1,0 +1,231 @@
+//! One-shot, explicit insertion of a paused AI draft. No paste wrappers or Enter.
+use super::*;
+use term_pty::actor::{ActorError, InputReply};
+
+pub(super) struct Draft {
+    pub(super) id: String,
+    pub(super) preview: Option<String>,
+    session: std::sync::Weak<SessionEntry>,
+    owner: Option<ViewId>,
+    epoch: String,
+    request: AiRequest,
+    shell: Arc<shell::Incarnation>,
+    revision: u64,
+    output: u64,
+}
+
+impl Draft {
+    pub(super) fn capture(turn: &AiTurn) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            preview: None,
+            session: Arc::downgrade(&turn.session),
+            owner: turn.owner.clone(),
+            epoch: turn.epoch.clone(),
+            request: turn.request.clone(),
+            shell: turn.shell.clone(),
+            revision: turn.revision,
+            output: turn.session.last_seq.load(Ordering::Acquire),
+        }
+    }
+}
+
+fn valid_line(text: &str) -> bool {
+    text.len() <= 4096
+        && !text.trim().is_empty()
+        && !text.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
+fn changed() -> RpcError {
+    RpcError::new(ErrorCode::RevisionConflict, "draft or terminal changed")
+}
+
+fn ready(id: &SessionId, now: u64) -> bool {
+    let mut lock = watches();
+    let Some(watch) = lock.as_mut().and_then(|map| map.get_mut(id)) else {
+        return false;
+    };
+    decide::guard(
+        &GuardFacts {
+            line_dirty: watch.line_dirty,
+            last_fired: watch.last_injected_ms,
+            ..prompt_guards(watch)
+        },
+        now,
+    )
+    .is_none()
+}
+
+pub(super) fn resolve(
+    state: &Arc<DaemonState>,
+    params: AutomationUpdateParams,
+) -> Result<AutomationRuleSnapshot, RpcError> {
+    let apply = params.action == Some(AutomationAction::ApplyDraft);
+    let id = params.session_id.as_ref().ok_or_else(changed)?;
+    let token = params.draft_id.as_ref().ok_or_else(changed)?;
+    if params.spec.is_some()
+        || params.request_id.is_some()
+        || params.expected_session_ids.is_some()
+        || params.expected_fire_generation.is_some()
+        || params.expected_rule_revision.is_none()
+        || apply != params.draft_text.is_some()
+        || params.draft_text.as_deref().is_some_and(|s| !valid_line(s))
+    {
+        return Err(invalid("invalid draft action or single-line input"));
+    }
+    let now = state.now_ms();
+    let context = draft_context_times();
+    let session = state.session(id);
+    let actor = session
+        .as_ref()
+        .and_then(|s| actor_for(state, &s.workload_id));
+    if apply
+        && (!ready(id, now)
+            || session
+                .as_ref()
+                .is_none_or(|s| state.guard_view(&s.workload_id).0.is_suspended()))
+    {
+        return Err(changed());
+    }
+    let mut lock = engine();
+    let e = lock.as_mut().ok_or_else(changed)?;
+    check_fire_revision(
+        e.rule_revisions.get(&params.rule_id).map(String::as_str),
+        params.expected_rule_revision.as_deref(),
+    )?;
+    if apply && (e.other_writers(&params.rule_id).contains(id) || e.unsent_lines.contains_key(id)) {
+        return Err(changed());
+    }
+    let rt = e
+        .rules
+        .iter_mut()
+        .find(|r| r.rule.rule_id == params.rule_id && r.rule.status == AutomationStatus::Paused)
+        .ok_or_else(changed)?;
+    let t = rt
+        .targets
+        .iter_mut()
+        .find(|t| {
+            t.session_id == *id
+                && t.phase == AutomationTargetPhase::Paused
+                && t.reason == Some(CLI_DRAFT)
+                && !t.in_flight()
+        })
+        .ok_or_else(changed)?;
+    let d = t
+        .review_draft
+        .as_ref()
+        .filter(|d| &d.id == token)
+        .ok_or_else(changed)?;
+    let Some(text) = params.draft_text else {
+        t.review_draft = None;
+        t.reason = Some("ai-draft-discarded");
+        let rule = snapshot_with_context(rt, now, wall_now_ms(), &context);
+        return Ok(e.versioned(rule));
+    };
+    let session = session.ok_or_else(changed)?;
+    let actor = actor
+        .filter(|a| a.session_id() == *id)
+        .ok_or_else(changed)?;
+    let owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
+    if d.preview.is_none()
+        || t.prompt_changed
+        || context.get(id).is_some_and(|at| *at > t.paused_at)
+        || e.latest_ai.get(id) != Some(&d.request.generation)
+        || d.request.cancelled()
+        || d.request.input_changed()
+        || !d.session.ptr_eq(&Arc::downgrade(&session))
+        || d.owner != *owner
+        || d.epoch != session.current_epoch()
+    {
+        return Err(changed());
+    }
+    // Claim under ENGINE. The actor releases both locks after enqueue, before waiting for IO.
+    let generation = t.generation;
+    let expected = (d.revision, d.output);
+    let shell = d.shell.clone();
+    let request = d.request.clone();
+    let weak = Arc::downgrade(&actor);
+    t.reason = Some("ai-draft-applying");
+    let reply = actor.write_reviewed_input_await(
+        &format!("draft-{token}"),
+        text.as_bytes(),
+        expected,
+        (owner, lock),
+        move || {
+            !request.cancelled()
+                && !request.input_changed()
+                && weak
+                    .upgrade()
+                    .and_then(|a| a.input_process())
+                    .is_some_and(|pid| shell.owns(pid))
+        },
+    );
+    let written = matches!(reply, Ok(InputReply::Written {bytes}) if bytes as usize == text.len());
+    let uncertain = !written && matches!(reply, Ok(_) | Err(ActorError::InputOutcomeUnknown));
+    if written {
+        note_client_input(state, &session, text.as_bytes());
+    }
+    let mut lock = engine();
+    let e = lock.as_mut().ok_or_else(changed)?;
+    if written || uncertain {
+        e.unsent_lines.insert(id.clone(), state.now_ms());
+    }
+    let rt = e
+        .rules
+        .iter_mut()
+        .find(|r| r.rule.rule_id == params.rule_id)
+        .ok_or_else(changed)?;
+    if let Some(t) = rt
+        .targets
+        .iter_mut()
+        .find(|t| t.generation == generation && t.reason == Some("ai-draft-applying"))
+    {
+        if written || uncertain {
+            t.review_draft = None;
+            t.last_pty_submitted = written.then_some(false);
+            t.reason = Some(if written {
+                "ai-draft-applied"
+            } else {
+                "ai-draft-unknown"
+            });
+        } else {
+            t.reason = Some(CLI_DRAFT);
+            t.prompt_changed = true;
+        }
+    }
+    if uncertain {
+        return Err(RpcError::new(
+            ErrorCode::InputOutcomeUnknown,
+            "check terminal before typing",
+        ));
+    }
+    if !written {
+        return Err(changed());
+    }
+    let rule = snapshot_with_context(rt, state.now_ms(), wall_now_ms(), &context);
+    Ok(e.versioned(rule))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_line;
+    #[test]
+    fn reviewed_input_cannot_submit_or_send_terminal_controls() {
+        for text in [
+            "",
+            " ",
+            "a\rb",
+            "a\nb",
+            "\t",
+            "x\x1b[A",
+            "x\x7f",
+            "x\u{202e}",
+            &"가".repeat(1366),
+        ] {
+            assert!(!valid_line(text));
+        }
+        assert!(valid_line("  빌드 확인  "));
+    }
+}

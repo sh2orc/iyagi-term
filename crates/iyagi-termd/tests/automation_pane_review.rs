@@ -148,4 +148,30 @@ fn exercise_writer(rate_limited: bool) {
         )
         .unwrap();
     assert_eq!(found["matches"], json!([]));
+
+    assert_eq!(target["draft_preview"], draft);
+    assert!(target["draft_id"].is_string());
+    let action = json!({
+        "action":"apply_draft", "session_id":session, "rule_id":rule["rule_id"],
+        "expected_rule_revision":list["rules"][0]["rule_revision"],
+        "draft_id":target["draft_id"], "draft_text":"edited line"
+    });
+    for (key, value) in [
+        ("draft_id", "wrong"),
+        ("expected_rule_revision", "old"),
+        ("draft_text", "edited\rline"),
+    ] {
+        let mut invalid = action.clone();
+        invalid[key] = json!(value);
+        assert!(control.request("automation.update", invalid).is_err());
+    }
+    pane.request("automation.update", action.clone()).unwrap();
+    assert!(control.request("automation.update", action).is_err());
+    let after = control.request("automation.list", json!({})).unwrap();
+    let resolved = &after["rules"][0]["targets"][0];
+    assert_eq!(resolved["reason_code"], "ai-draft-applied");
+    assert_eq!(resolved["last_pty_submitted"], false);
+    assert!(resolved.get("draft_id").is_none());
+    assert!(resolved.get("draft_preview").is_none());
+    assert_eq!(after["rules"][0]["status"], "paused");
 }

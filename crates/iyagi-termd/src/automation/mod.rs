@@ -21,6 +21,7 @@
 //! 저장·방송·스레드 생성은 잠금 밖에서 한다(`Outbox`).
 
 mod decide;
+mod draft;
 mod guard;
 pub(crate) mod handoff;
 mod inject;
@@ -676,6 +677,7 @@ struct TargetRt {
     paused_at: u64,
     // 답이 오기 전에 입력줄이 바뀐 초안은 이후 출력이 없어도 검토가 필요하다.
     prompt_changed: bool,
+    review_draft: Option<draft::Draft>,
     /// 이 터미널에 AI가 써 보낸 최근 지시(다음 부름에 준다 — 오래된 것이 앞).
     ai_sent: Vec<String>,
     /// 마지막 보냄이 실패한 이유(성공하면 지운다) — 쉬는 동안 실패를 그대로 보인다.
@@ -753,6 +755,7 @@ impl TargetRt {
             parked_at: 0,
             paused_at: 0,
             prompt_changed: false,
+            review_draft: None,
             ai_sent: Vec::new(),
             last_failure: None,
             detail: None,
@@ -792,6 +795,7 @@ impl TargetRt {
             parked_at: 0,
             paused_at: 0,
             prompt_changed: false,
+            review_draft: None,
             ai_sent: Vec::new(),
             last_failure: None,
             detail: None,
@@ -819,6 +823,7 @@ impl TargetRt {
     /// 재개: 멈춤·보류를 풀고 시계를 지금부터 다시 센다.
     fn rearm(&mut self, now: u64, trigger: &AutomationTrigger) {
         self.prompt_changed = false;
+        self.review_draft = None;
         if self.fire_state == FireState::ReviewOnly {
             self.fire_state = FireState::Stopping;
         }
@@ -903,6 +908,12 @@ impl TargetRt {
                 .and(self.detail.clone()),
             in_flight: self.in_flight().then_some(true),
             manual_fire: self.manual_fire.clone(),
+            draft_preview: self.review_draft.as_ref()
+                .filter(|_| self.reason == Some(CLI_DRAFT))
+                .and_then(|draft| draft.preview.clone()),
+            draft_id: self.review_draft.as_ref()
+                .filter(|_| self.reason == Some(CLI_DRAFT))
+                .map(|draft| draft.id.clone()),
             draft_stale: (self.reason == Some(CLI_DRAFT)
                 && (self.prompt_changed
                     || context
@@ -1192,6 +1203,7 @@ struct WriterJob {
 
 /// 쓰기 스레드가 돌려주는 것.
 struct FireOutcome {
+    review_draft: Option<draft::Draft>,
     result: Result<(), &'static str>,
     /// 진행 없음 검사 결과.
     checked: Option<progress::Checked>,
@@ -1209,6 +1221,7 @@ impl FireOutcome {
             result,
             checked: None,
             written: None,
+            review_draft: None,
             detail: None,
             retry_at: None,
         }
@@ -2144,6 +2157,7 @@ fn run_job_with(
     } else {
         None
     };
+    let review_draft = turn.as_ref().map(draft::Draft::capture);
     drop(actor);
     // 진행 없음: 보내기 직전의 작업 트리를 지난번과 견준다.
     let checked = job.probe.map(progress::Probe::check);
@@ -2168,6 +2182,7 @@ fn run_job_with(
         result: write_job(state, job, text, turn),
         checked,
         written,
+        review_draft,
         ..FireOutcome::of(Ok(()))
     }
 }
@@ -2639,6 +2654,7 @@ fn apply_outcome(
         written,
         detail,
         retry_at,
+        review_draft,
     } = outcome;
     let state = std::mem::replace(&mut t.fire_state, FireState::Idle);
     // 새 소유자에게 이전 응답을 노출하거나 다음 틱에 자동 재시도하지 않는다.
@@ -2706,6 +2722,7 @@ fn apply_outcome(
         t.phase = AutomationTargetPhase::Paused;
         t.reason = Some(CLI_DRAFT);
         t.prompt_changed = prompt_changed;
+        t.review_draft = review_draft.filter(|_| state == FireState::ReviewOnly);
         t.paused_at = completed_at;
         t.next_fire_mono = None;
         out.event(
@@ -2715,6 +2732,11 @@ fn apply_outcome(
             Some(CLI_DRAFT),
             written.as_deref(),
         );
+        // Use the exact published text, including event redaction. Never apply a clipped preview.
+        if let Some(draft) = &mut t.review_draft {
+            draft.preview = out.events.last().and_then(|event| event.text.clone())
+                .filter(|text| Some(text) == written.as_ref() && text != "[redacted]");
+        }
         return;
     }
     // 검토 소유권까지 사라진 응답은 본문 없이 기존 취소 경로에서 정리한다.
@@ -3272,6 +3294,12 @@ pub fn update(
     params: AutomationUpdateParams,
 ) -> Result<AutomationRuleSnapshot, RpcError> {
     ensure_loaded(state)?;
+    if matches!(params.action, Some(AutomationAction::ApplyDraft | AutomationAction::DiscardDraft)) {
+        return draft::resolve(state, params);
+    }
+    if params.draft_id.is_some() || params.draft_text.is_some() {
+        return Err(invalid("draft fields require a draft action"));
+    }
     let Some(id) = params.request_id.clone() else {
         return update_rule(state, params, false);
     };
@@ -3434,6 +3462,7 @@ fn update_rule(
             edit_with_fence(rt, spec, &live, now, &mut out);
         }
         match params.action {
+            Some(AutomationAction::ApplyDraft | AutomationAction::DiscardDraft) => unreachable!(),
             Some(AutomationAction::Pause) => rt.pause()?,
             Some(AutomationAction::PauseForReview) => rt.pause_writes(true)?,
             Some(AutomationAction::Resume) => resume(rt, now),
@@ -3521,6 +3550,9 @@ fn edit_with_fence(
     now: u64,
     out: &mut Outbox,
 ) {
+    for target in rt.targets.iter_mut().chain(&mut rt.parked) {
+        target.review_draft = None;
+    }
     let mut interrupted = HashSet::new();
     if rt.rule.spec.writer.is_some() && spec.writer.is_some() {
         for t in rt.targets.iter().chain(&rt.parked) {

@@ -92,6 +92,8 @@ import { copyText } from "../missions/ResultImport";
 import { isAutomationDraftStale } from "./draftFreshness";
 import { sessionOutputRevision } from "../terminal/activity";
 import { AutomationRecovery } from "./AutomationRecovery";
+import { AutomationDraftReview, captureDraft, reviewedDraftStatus } from "./AutomationDraftReview";
+import type { TerminalRegistry } from "../terminal/registry";
 import { AutomationRunBar } from "./AutomationRunBar";
 import { AutomationDelivery, deliveryLabel } from "./AutomationDelivery";
 import "./automation.css";
@@ -532,7 +534,7 @@ function useRuleForm() {
 
 export function AutomationPage({ client, handoffController }: {
   client: AutomationPageClient | null;
-  handoffController?: HandoffController;
+  handoffController?: HandoffController & { registry?: TerminalRegistry };
 }): JSX.Element {
   const { t } = useI18n();
   const tabs = useWorkbenchStore((s) => s.tabs);
@@ -644,6 +646,7 @@ export function AutomationPage({ client, handoffController }: {
     ? rules.filter(rule => ruleErrorKey(rule.rule_id) === actionError.key && !visibleRules.includes(rule))
     : [];
   const [recoveryTarget, setRecoveryTarget] = useState<string | null>(null);
+  const [review, setReview] = useState<ReturnType<typeof captureDraft>>(null);
   useLayoutEffect(() => {
     if (!recoveryTarget) return;
     const row = document.getElementById(recoveryTarget);
@@ -1519,8 +1522,20 @@ export function AutomationPage({ client, handoffController }: {
             setConfirmDelete(null);
             setRuleQuery("");
           }
+          const draft = sessionId && captureDraft(rules.find(rule => rule.rule_id === ruleId), sessionId, handoffController?.registry);
+          if (draft) {
+            setReview(draft);
+            return;
+          }
           setRecoveryTarget(sessionId ? `automation-target-${ruleId}-${sessionId}` : `automation-rule-${ruleId}`);
         }} />
+      {review && <AutomationDraftReview draft={review} client={client} rules={loadError === null ? rules : []}
+        label={labelFor(review.session_id)} onClose={() => {
+          setReview(null);
+          if (!rules.some(r => r.targets.some(t => t.draft_id === review.draft_id))) {
+            setRecoveryTarget(`automation-target-${review.rule_id}-${review.session_id}`);
+          }
+        }} />}
       <AutomationDelivery rules={rules} labelFor={labelFor} live={liveSessionIds}
         onOpen={revealSession} headingRef={headingRef} />
       {unsupported || daemonOutdated ? (
@@ -3516,7 +3531,7 @@ const TargetRow = memo(function TargetRow(props: {
       : state.reason_code === "ai-writing" && state.in_flight ? t("automation.target.cancelling") : null
     : null;
   const targetReason = !peer || peer.rule_id === props.ruleId
-    ? automationReasonText(state.reason_code, t)
+    ? reviewedDraftStatus(state.reason_code, language) ?? automationReasonText(state.reason_code, t)
     : peer.spec.name.trim()
       ? t("automation.reason.otherRuleProcessing", { name: peer.spec.name.trim() })
       : t("automation.reason.unnamedRuleProcessing");

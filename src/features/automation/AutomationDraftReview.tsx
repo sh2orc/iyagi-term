@@ -1,0 +1,157 @@
+import { useEffect, useId, useRef, useState } from "react";
+import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
+import { useI18n } from "../../i18n";
+import { useWorkbenchStore } from "../../store/workbenchStore";
+import { normalizeHostId } from "../bridge/hostKeys";
+import { sessionOutputRevision } from "../terminal/activity";
+import type { TerminalRegistry } from "../terminal/registry";
+import type { AutomationPageClient } from "./AutomationPage";
+import { useAutomationStore } from "./automationStore";
+import "./automationDraftReview.css";
+
+const labels = {
+  ko: {
+    title: "초안 검토", line: "검토를 열 때 터미널에 보인 줄", empty: "빈 줄", unavailable: "이 창에서 터미널 줄을 읽을 수 없습니다.",
+    original: "AI 원본", edit: "적용할 내용", changed: "원본에서 수정됨", restore: "원본으로 되돌리기",
+    hint: "현재 커서에 한 줄만 넣습니다. Enter는 보내지 않으며 자동 입력은 계속 꺼져 있습니다.",
+    invalid: "제어 문자와 줄바꿈 없이 한 줄로 입력하세요 (최대 4,096바이트).",
+    stale: "입력줄이나 초안이 바뀌어 적용할 수 없습니다. 터미널을 확인하세요.",
+    unknown: "처리 결과를 확인하지 못했습니다. 다시 입력하기 전에 터미널을 확인하세요.",
+    apply: "입력줄에 적용", discard: "초안 버리기", close: "닫기", back: "편집 취소", busy: "처리 중…",
+    applied: "입력줄에 적용했습니다. Enter를 보내지 않았습니다. 터미널에서 확인하세요.",
+    discarded: "초안을 버렸습니다. 터미널에 입력하지 않았습니다.",
+  },
+  en: {
+    title: "Review draft", line: "Terminal line when review opened", empty: "Empty line", unavailable: "Terminal line unavailable in this window.",
+    original: "AI original", edit: "Text to insert", changed: "Edited", restore: "Restore original",
+    hint: "Insert one line at the cursor without sending Enter. Automatic input stays off.",
+    invalid: "Use a single line without control characters (up to 4,096 bytes).",
+    stale: "The draft or input line changed. Check the terminal before continuing.",
+    unknown: "Result unconfirmed. Check the terminal before typing again.",
+    apply: "Insert into input line", discard: "Discard draft", close: "Close", back: "Cancel edits", busy: "Working…",
+    applied: "Inserted without sending Enter. Check the terminal.", discarded: "Draft discarded. Nothing was inserted.",
+  },
+};
+
+export function reviewedDraftStatus(code: string | null | undefined, language: keyof typeof labels) {
+  const copy = labels[language];
+  switch (code) {
+    case "ai-draft-applying": return copy.busy;
+    case "ai-draft-applied": return copy.applied;
+    case "ai-draft-discarded": return copy.discarded;
+    case "ai-draft-unknown": return copy.unknown;
+    default: return null;
+  }
+}
+
+export function captureDraft(rule: AutomationRuleSnapshot | undefined, sessionId: string, registry?: TerminalRegistry) {
+  const target = rule?.targets.find(t => t.session_id === sessionId);
+  if (!rule?.rule_revision || rule.status !== "paused" || target?.reason_code !== "cli-draft"
+    || !target.draft_id || !target.draft_preview) return null;
+  // xterm exposes the rendered row, not the shell's private line editor. Never read another host.
+  const pane = Object.values(useWorkbenchStore.getState().panes).find(p =>
+    p.sessionId === sessionId && p.phase === "live" && normalizeHostId(p.hostId) === "local");
+  const buffer = pane && registry?.get(pane.viewId)?.terminal.buffer?.active;
+  const row = buffer?.getLine(buffer.baseY + buffer.cursorY) as { translateToString?(trim: boolean): string } | undefined;
+  return {
+    rule_id: rule.rule_id, session_id: sessionId, expected_rule_revision: rule.rule_revision, draft_id: target.draft_id,
+    original: target.draft_preview, line: row?.translateToString?.(true), output: sessionOutputRevision(sessionId),
+  };
+}
+
+type Review = NonNullable<ReturnType<typeof captureDraft>>;
+
+function validLine(text: string) {
+  return text.trim() !== "" && new TextEncoder().encode(text).length <= 4096
+    && !Array.from(text).some(c => c < " " || (c >= "\x7f" && c <= "\x9f")
+      || (c >= "\u2028" && c <= "\u202e") || (c >= "\u2066" && c <= "\u2069"));
+}
+
+export function AutomationDraftReview({ draft, rules, client, label, onClose }: {
+  draft: Review;
+  rules: readonly AutomationRuleSnapshot[];
+  client: AutomationPageClient | null;
+  label: string;
+  onClose: () => void;
+}) {
+  const copy = labels[useI18n().language];
+  const dialog = useRef<HTMLDialogElement>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const locked = useRef(false);
+  const title = useId();
+  const [text, setText] = useState(draft.original);
+  const [result, setResult] = useState<"busy" | "unknown" | "applied" | "discarded" | "stale" | null>(null);
+  const { rule_id, session_id, expected_rule_revision, draft_id } = draft;
+  const rule = rules.find(r => r.rule_id === rule_id);
+  const target = rule?.targets.find(t => t.session_id === session_id);
+  const current = client && rule?.status === "paused" && rule.rule_revision === expected_rule_revision
+    && target?.draft_id === draft_id && target.reason_code === "cli-draft";
+  const stale = !current || target?.draft_stale || sessionOutputRevision(session_id) !== draft.output || result === "stale";
+  const valid = validLine(text);
+  const settled = result === "applied" || result === "discarded";
+  const busy = result === "busy";
+  useEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    editor.current?.focus();
+    return () => element.close();
+  }, []);
+  useEffect(() => {
+    if (result) dialog.current?.focus();
+  }, [result]);
+
+  function close() {
+    dialog.current?.close();
+    onClose();
+  }
+
+  async function resolve(apply: boolean) {
+    if (locked.current || !current || !client) return;
+    if (apply && (stale || !valid || sessionOutputRevision(session_id) !== draft.output)) {
+      setResult("stale");
+      return;
+    }
+    locked.current = true;
+    setResult("busy");
+    try {
+      await client.automationUpdate({
+        rule_id, session_id, expected_rule_revision, draft_id,
+        ...(apply ? { action: "apply_draft", draft_text: text } : { action: "discard_draft" }),
+      });
+      setResult(apply ? "applied" : "discarded");
+    } catch (error) {
+      const refused = (error as { code?: string } | null)?.code === "REVISION_CONFLICT";
+      locked.current = !refused;
+      setResult(refused ? "stale" : "unknown");
+    } finally {
+      void useAutomationStore.getState().refresh(client);
+    }
+  }
+
+  return (
+    <dialog ref={dialog} className="automation-draft-review" aria-labelledby={title}
+      onKeyDown={e => e.stopPropagation()} onCancel={e => { e.preventDefault(); if (!busy) close(); }}>
+      <h2 id={title}>{copy.title} · {label}</h2>
+      {!settled && <>
+        <div>{copy.line}</div>
+        <pre>{draft.line === undefined ? copy.unavailable : draft.line || copy.empty}</pre>
+        <div>{copy.original}</div>
+        <pre>{draft.original}</pre>
+        <label>{copy.edit}
+          <textarea ref={editor} rows={3} value={text} disabled={busy} spellCheck={false}
+            aria-invalid={!valid} aria-describedby={title + "-status"} onChange={e => setText(e.target.value)} />
+        </label>
+        {text !== draft.original && <div>{copy.changed} <button type="button" disabled={busy}
+          onClick={() => { setText(draft.original); editor.current?.focus(); }}>{copy.restore}</button></div>}
+      </>}
+      <p id={title + "-status"} role="status">{result ? copy[result] : stale ? copy.stale : !valid ? copy.invalid : copy.hint}</p>
+      <footer>
+        <button type="button" disabled={busy} onClick={close}>{settled ? copy.close : copy.back}</button>
+        {!settled && result !== "unknown" && <>
+          <button type="button" disabled={!current || busy} onClick={() => void resolve(false)}>{copy.discard}</button>
+          <button type="button" className="primary" disabled={stale || !valid || busy} onClick={() => void resolve(true)}>{copy.apply}</button>
+        </>}
+      </footer>
+    </dialog>
+  );
+}

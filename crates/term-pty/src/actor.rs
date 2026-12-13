@@ -772,6 +772,22 @@ impl SessionActorHandle {
         self.enqueue_checked(input_id, data, guard, Some(expected), window, ownership)
     }
 
+    /// A reviewed insertion must match both the displayed output and the input
+    /// queue (including keys that the terminal never echoed).
+    pub fn write_reviewed_input_await<G>(
+        &self,
+        input_id: &str,
+        data: &[u8],
+        expected: (u64, u64),
+        ownership: G,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<InputReply, ActorError> {
+        let (input_revision, output_seq) = expected;
+        let window = Duration::from_millis(750);
+        let guard = ChunkGuard::new(output_seq, allowed, Instant::now() + window);
+        self.enqueue_checked(input_id, data, guard, Some(input_revision), window, ownership)
+    }
+
     /// Review-gated input (`summary.draft_send`). `data` (≤ 4 KiB) is written
     /// only if, at the write itself, no output newer than
     /// `expected_output_seq` exists — journaled, read but not yet journaled,

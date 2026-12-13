@@ -208,6 +208,12 @@ pub struct AutomationTargetState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub last_pty_submitted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub draft_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub draft_id: Option<String>,
 }
 
 /// 규칙 한 건(정의 + 상태 + 대상별 진행 상황).
@@ -334,6 +340,10 @@ pub enum AutomationAction {
     RecomposeEdited,
     /// 같은 버전의 검토를 취소하고 해당 터미널은 멈춰 둔다.
     CancelEdited,
+    /// 멈춘 규칙의 검토용 초안을 한 줄만 입력한다. Enter는 보내지 않는다.
+    ApplyDraft,
+    /// 해당 초안만 버린다. 규칙은 계속 멈춰 둔다.
+    DiscardDraft,
 }
 
 /// `automation.update` params: 상태 동작 또는 정의 교체(둘 다 주면 정의를
@@ -365,6 +375,12 @@ pub struct AutomationUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub expected_fire_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub draft_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub draft_text: Option<String>,
 }
 
 /// `automation.delete` params.

@@ -29,4 +29,4 @@ detail?: string | null, in_flight?: boolean | null,
 /**
  * 초안을 만든 뒤 같은 터미널에 새 출력이나 대화 변화가 있었다. 이전 데몬·초안이 아닌 대상은 생략한다.
  */
-draft_stale?: boolean | null, manual_fire?: AutomationFireReceipt, last_pty_submitted?: boolean, };
+draft_stale?: boolean | null, manual_fire?: AutomationFireReceipt, last_pty_submitted?: boolean, draft_preview?: string, draft_id?: string, };

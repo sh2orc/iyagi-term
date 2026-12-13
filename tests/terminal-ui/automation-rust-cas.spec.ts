@@ -64,6 +64,8 @@ for (const mode of ["insertOnly", "sendEnter"] as const) {
 
 test("다른 탭에서 자동 입력을 끄면 작성 중이던 답은 검토용 초안으로만 남는다", ({ page, context }) =>
   crossSave({ page, context }, "manualOnly"));
+test("다른 탭에서 자동 입력을 끄면 검토 중인 초안을 버려도 PTY에 쓰지 않는다", ({ page, context }) =>
+  crossSave({ page, context }, "manualOnly", true));
 
 test("접수 응답 유실 후 다른 탭에서 취소하면 늦은 AI 답을 두 PTY에 보내지 않고 취소를 확인한다", ({ page, context }) =>
   crossSave({ page, context }, "lostCancel"));
@@ -214,7 +216,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "insertOnly" | "sendEnter" | "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError", discardDraft = false) {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -1167,6 +1169,50 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           await expect(view).not.toContainText("AI 입력 완료");
           await expect(view.getByRole("button", { name: /초안 복사/ })).toBeVisible();
         }
+        await runner.setViewportSize({ width: 390, height: 844 });
+        const review = runner.getByRole("button", { name: "초안 검토로" });
+        await review.press("Enter");
+        const dialog = runner.getByRole("dialog", { name: /초안 검토/ });
+        const editor = dialog.getByRole("textbox", { name: "적용할 내용" });
+        await expect(editor).toBeFocused();
+        await expect(editor).toHaveValue("review-ok-1");
+        await editor.fill("abandoned");
+        await editor.press("Escape");
+        await expect(dialog).toHaveCount(0);
+        await expect(review).toBeFocused();
+        await review.press("Enter");
+        await expect(editor).toHaveValue("review-ok-1");
+        await editor.fill("line1\nline2");
+        const insert = dialog.getByRole("button", { name: "입력줄에 적용" });
+        await expect(insert).toBeDisabled();
+        await editor.fill("edited-draft");
+        await expect(dialog.getByText("review-ok-1", { exact: true })).toBeVisible();
+        expect(await matches("LINE[edited-draft]")).toBe(0);
+        await expect(insert).toBeInViewport({ ratio: 1 });
+        if (discardDraft) {
+          await page.getByRole("button", { name: "초안 검토로" }).press("Enter");
+          const other = page.getByRole("dialog", { name: /초안 검토/ });
+          await other.getByRole("button", { name: "초안 버리기" }).press("Enter");
+          await expect(other.getByRole("status")).toContainText("버렸습니다");
+          await expect(insert).toBeDisabled();
+          await expect(editor).toHaveValue("edited-draft");
+          await expect(dialog.getByRole("status")).toContainText("바뀌어");
+          expect((await current()).rules[0].targets[0].reason_code).toBe("ai-draft-discarded");
+          expect(await matches("LINE[")).toBe(0);
+          expect(await matches("SENT[")).toBe(0);
+          return;
+        }
+        await insert.press("Enter");
+        await expect(dialog.getByRole("status")).toContainText("Enter를 보내지 않았습니다");
+        await expect.poll(() => matches("LINE[edited-draft]")).toBeGreaterThan(0);
+        const replay = await rpc(dir, "automation.update", {
+          rule_id: rule.rule_id, expected_rule_revision: rule.rule_revision, action: "apply_draft",
+          draft_id: target.draft_id, session_id: original, draft_text: "edited-draft",
+        });
+        expect(replay.error?.code).toBe("REVISION_CONFLICT");
+        expect(await matches("SENT[edited-draft]")).toBe(0);
+        expect(await matches("LINE[abandoned]")).toBe(0);
+        expect((await current()).rules[0].status).toBe("paused");
       } else if (recovery === "typed") {
         expect(target).toMatchObject({ phase: "paused", reason_code: "left-unsent" });
         for (const view of [peer, card]) {

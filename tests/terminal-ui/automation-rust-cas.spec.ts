@@ -90,7 +90,7 @@ for (const timing of ["late", "typed", "submitted"] as const) {
 test("AI 작성 중 다른 탭이 터미널을 삭제하면 새 터미널로 보내지 않고 두 탭에 중단을 알린다", ({ page, context }) =>
   crossSave({ page, context }, "expired"));
 
-for (const timing of ["switch", "retarget", "join"] as const) {
+for (const timing of ["switch", "retarget", "join", "takeover", "takeoverEnter", "reattach"] as const) {
   test(`터미널 전환 중 지연된 AI 요청은 처음 확인한 세션 밖으로 보내지 않는다 (${timing})`, ({ page, context }) =>
     crossSave({ page, context }, timing));
 }
@@ -136,6 +136,30 @@ async function controlStream(dir: string) {
   return { stream, socket };
 }
 
+function controlInTab(tab: PlaywrightTestArgs["page"], method: string, params: unknown) {
+  return tab.evaluate(({ method, params }) => (window as unknown as {
+    controlSession(method: string, params: unknown): Promise<unknown>;
+  }).controlSession(method, params), { method, params });
+}
+
+async function sessionControl(dir: string) {
+  const { stream, socket } = await controlStream(dir);
+  const request = async (method: string, params: unknown) => {
+    const id = randomUUID();
+    const body = Buffer.from(JSON.stringify({ v: 1, id, method, params }));
+    const header = Buffer.alloc(4);
+    header.writeUInt32LE(body.length);
+    socket.write(Buffer.concat([header, body]));
+    for (;;) {
+      const frame = (await stream.next()).value;
+      if (frame.id !== id) continue;
+      expect(frame.error).toBeUndefined();
+      return frame.result;
+    }
+  };
+  return { socket, request };
+}
+
 async function completionStream(dir: string) {
   const { stream, socket } = await controlStream(dir);
   return async () => {
@@ -153,7 +177,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "switch" | "retarget" | "join" | "owner" | "ownerPause" | "broadcast" | "expired") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "switch" | "retarget" | "join" | "owner" | "ownerPause" | "broadcast" | "expired") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -163,12 +187,14 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   let calls = 0;
   const broadcast = recovery === "broadcast";
   const overlap = recovery === "owner" || recovery === "ownerPause";
-  const switching = recovery === "switch" || recovery === "retarget" || recovery === "join" || recovery === "expired";
+  const takeover = recovery === "takeover" || recovery === "takeoverEnter" || recovery === "reattach";
+  const switching = takeover || recovery === "switch" || recovery === "retarget" || recovery === "join" || recovery === "expired";
   const promptChange = recovery === "prompt" || recovery === "beforeEnter";
   const race = promptChange || recovery === "manualOnly" || recovery === "late" || recovery === "typed" || recovery === "submitted";
   const stop = recovery === "headers" || recovery === "body";
   let disconnected = false;
   let replyAttempted = false;
+  const connections: Awaited<ReturnType<typeof sessionControl>>[] = [];
   const prompts: string[] = [];
   const edit = recovery === "rename" || recovery === "cancelPending" || recovery === "goal";
   const loseReply = recovery === "lostCancel" || recovery === "lost" || recovery === "failed";
@@ -492,6 +518,17 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       const current = async () => (await rpc(dir, "automation.list", {})).result;
       const peer = page.locator(".automation-rule");
       const joinedBeforeAccept = recovery === "join";
+      const writer = randomUUID();
+      const reader = randomUUID();
+      if (takeover) {
+        // 실행 탭이 쓰던 A 세션을 다른 탭은 아직 읽기만 한다.
+        for (const [tab, view_id, access] of [[runner, writer, "writer"], [page, reader, "reader"]] as const) {
+          const control = await sessionControl(dir);
+          connections.push(control);
+          await tab.exposeFunction("controlSession", control.request);
+          await controlInTab(tab, "session.attach", { session_id: original, view_id, access });
+        }
+      }
       if (!joinedBeforeAccept) release();
       await send.press("Enter");
       await expect.poll(() => requests.length).toBe(1);
@@ -499,8 +536,9 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         await expect.poll(() => calls).toBe(1);
         await expect(peer).toContainText("AI가 다음 지시를 쓰는 중");
       }
-      await page.bringToFront();
-      await peer.locator(".automation-target-name").click();
+      const moving = takeover ? runner : page;
+      await moving.bringToFront();
+      await (takeover ? card : peer).locator(".automation-target-name").click();
       if (recovery === "expired") {
         // 다른 탭이 작성 대상 PTY를 종료한다. AI 응답은 새 PTY가 뜰 때까지 보류한다.
         await page.exposeFunction("endWorkload", async (params: Parameters<DaemonClient["workloadCancel"]>[0]) => {
@@ -518,10 +556,26 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       }
       await launch();
       expect(session_id).not.toBe(original);
-      await page.getByTestId("new-tab-button").click();
-      await expect(page.getByRole("tab").nth(1)).toHaveAttribute("aria-selected", "true");
-      await page.getByRole("button", { name: "새 터미널", exact: true }).click();
-      await bindFocused(page, session_id);
+      await moving.getByTestId("new-tab-button").click();
+      await expect(moving.getByRole("tab").nth(1)).toHaveAttribute("aria-selected", "true");
+      await moving.getByRole("button", { name: "새 터미널", exact: true }).click();
+      await bindFocused(moving, session_id);
+      if (takeover) {
+        await page.bringToFront();
+        if (recovery === "takeoverEnter") {
+          answer();
+          await expect.poll(async () => (await rpc(dir, "session.search", {
+            session_id: original, query: "LINE[review-ok-1]",
+          })).result.matches.length, { intervals: [5, 10] }).toBeGreaterThan(0);
+        }
+        await controlInTab(page, "session.take_control", {
+          session_id: original, view_id: reader, expected_owner: writer,
+        });
+        if (recovery === "reattach") {
+          // 같은 view_id로 돌아와도 이전 writer의 권한은 부활하지 않는다.
+          await controlInTab(runner, "session.attach", { session_id: original, view_id: writer, access: "writer" });
+        }
+      }
       if (recovery === "retarget") {
         const rule = (await current()).rules[0];
         await page.evaluate(params => window.__mockDaemon!.client.automationUpdate(params), {
@@ -548,6 +602,28 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       expect(JSON.stringify(snapshot.rules[0].spec)).not.toContain("review-ok-");
       expect(snapshot.history.some((e: { session_id?: string; text?: string }) =>
         e.session_id === session_id && e.text?.includes("review-ok-"))).toBe(false);
+      if (takeover) {
+        const target = snapshot.rules[0].targets.find((t: { session_id: string }) => t.session_id === original);
+        const sent = (await rpc(dir, "session.search", { session_id: original, query: "SENT[" })).result.matches.length;
+        const typed = (await rpc(dir, "session.search", { session_id: original, query: "LINE[review-ok-" })).result.matches.length;
+        const partial = recovery === "takeoverEnter";
+        expect(await matches("LINE[")).toBe(0);
+        expect(await matches("SENT[")).toBe(0);
+        expect({ typed, sent, calls }).toEqual({ typed: partial ? 1 : 0, sent: 0, calls: 1 });
+        expect(target).toMatchObject({ phase: "paused", fires: 0,
+          reason_code: partial ? "left-unsent" : "ai-owner-changed" });
+        expect(events).toHaveLength(0);
+        if (!partial) {
+          expect(target.manual_fire).toMatchObject({ request_id: requests[0].request_id, status: "cancelled" });
+          expect(JSON.stringify(snapshot)).not.toContain("review-ok-1");
+        }
+        await runner.locator(".automation-button").click();
+        for (const view of [card, peer]) {
+          await expect(view.getByRole("alert")).toContainText(partial ? "터미널에서 입력 줄을 확인" : "입력 권한이 바뀌어");
+          await expect(view).not.toContainText("AI가 다음 지시를 쓰는 중");
+        }
+        return;
+      }
       if (recovery === "switch") {
         expect(events).toMatchObject([{ session_id: original, text: "review-ok-1" }]);
         expect((await rpc(dir, "session.search", { session_id: original, query: "SENT[review-ok-1]" })).result.matches).toHaveLength(1);
@@ -608,20 +684,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     if (promptChange) {
       release();
       // 실제 Chromium 입력 파이프라인의 바이트를 같은 writer 연결로 전달한다.
-      const { stream, socket } = await controlStream(dir);
-      const request = async (method: string, params: unknown) => {
-        const id = randomUUID();
-        const body = Buffer.from(JSON.stringify({ v: 1, id, method, params }));
-        const header = Buffer.alloc(4);
-        header.writeUInt32LE(body.length);
-        socket.write(Buffer.concat([header, body]));
-        for (;;) {
-          const frame = (await stream.next()).value;
-          if (frame.id !== id) continue;
-          expect(frame.error).toBeUndefined();
-          return frame.result;
-        }
-      };
+      const { socket, request } = await sessionControl(dir);
       try {
         const { epoch } = await request("session.attach", { session_id, view_id: randomUUID(), access: "writer" });
         await page.exposeFunction("writeTerminal", (data_b64: string) =>
@@ -1059,6 +1122,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   } finally {
     answer();
     release();
+    for (const connection of connections) connection.socket.destroy();
     daemon.kill();
     await exit;
     ai.close();

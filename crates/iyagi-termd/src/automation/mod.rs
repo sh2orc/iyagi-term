@@ -45,7 +45,7 @@ use term_contracts::automation::{
 };
 use term_contracts::automation::{AutomationFireReceipt, AutomationFireStatus};
 use term_contracts::error::{ErrorCode, RpcError};
-use term_contracts::ids::{AutomationId, ProcessIdentity, RequestId, SessionId, WorkloadId};
+use term_contracts::ids::{AutomationId, ProcessIdentity, RequestId, SessionId, ViewId, WorkloadId};
 use term_contracts::launch::LaunchMode;
 use term_contracts::rpc::RpcEventKind;
 use term_contracts::snapshot::AgentUsageLimits;
@@ -1139,6 +1139,7 @@ const AI_RECONNECTED: &str = "ai-reconnected";
 const AI_NOT_CONFIGURED: &str = "ai-not-configured";
 /// AI가 다음 지시를 쓰는 중(쓰기 스레드가 도는 동안).
 const AI_WRITING: &str = "ai-writing";
+const AI_OWNER_CHANGED: &str = "ai-owner-changed";
 const PROMPT_CHANGED: &str = "prompt-changed";
 const AI_SESSION_ENDED: &str = "ai-session-ended";
 const EDIT_REVIEW: &str = "edit-review";
@@ -1841,13 +1842,43 @@ fn hold_target(rule: &AutomationRule, t: &mut TargetRt, reason: &'static str, ou
     }
 }
 
+/// 포커스와 무관하게 AI 요청을 시작한 세션과 입력 권한을 고정한다.
+/// writer가 없는 백그라운드 세션도 중간에 권한이 넘어갔다 돌아오면 epoch가 다르다.
+struct AiTurn {
+    session: Arc<SessionEntry>,
+    owner: Option<ViewId>,
+    epoch: String,
+    revision: u64,
+}
+
+impl AiTurn {
+    fn capture(session: &Arc<SessionEntry>, revision: impl FnOnce() -> u64) -> Self {
+        let owner = session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
+        Self {
+            session: Arc::clone(session),
+            owner: owner.clone(),
+            epoch: session.current_epoch(),
+            revision: revision(),
+        }
+    }
+
+    // attach와 take_control도 owner_view를 잡은 채 epoch를 갱신한다.
+    fn lock_owner(&self) -> Result<MutexGuard<'_, Option<ViewId>>, &'static str> {
+        let owner = self.session.owner_view.lock().unwrap_or_else(|p| p.into_inner());
+        if *owner != self.owner || self.session.current_epoch() != self.epoch {
+            return Err(AI_OWNER_CHANGED);
+        }
+        Ok(owner)
+    }
+}
+
 /// 위임 규칙의 텍스트를 대상 PTY에 쓰고 `submit`이면 Enter를 전송한다.
 /// 규칙 상태와 대상 CLI는 각 쓰기 전에 다시 확인한다.
 fn write_job(
     state: &Arc<DaemonState>,
     job: &FireJob,
     text: &str,
-    revision: Option<u64>,
+    turn: Option<AiTurn>,
 ) -> Result<(), &'static str> {
     if !still_writable(job, state.now_ms()) || !agent_still_running(state, job) {
         return Err(DEFERRED);
@@ -1856,11 +1887,15 @@ fn write_job(
     if actor.session_id() != job.session_id {
         return Err(DEFERRED);
     }
-    if let Some(expected) = revision {
+    if let Some(expected) = &turn {
+        if !state.session(&job.session_id).is_some_and(|s| Arc::ptr_eq(&s, &expected.session)) {
+            return Err(DEFERRED);
+        }
+        drop(expected.lock_owner()?);
         if composition_invalidated(&job.session_id, job.decided_at) {
             return Err(DEFERRED);
         }
-        if actor.input_revision() != expected
+        if actor.input_revision() != expected.revision
             || session_moved_since(&job.session_id, job.decided_at)
         {
             return Err(PROMPT_CHANGED);
@@ -1884,7 +1919,7 @@ fn write_job(
         attempt,
         text,
         job.submit,
-        revision,
+        turn,
         || {
             if !still_writable(job, state.now_ms())
                 || !agent_still_running(state, job)
@@ -1927,8 +1962,17 @@ fn run_job_with(
     if !cli_reads_input(&actor, job.agent_pid) {
         return FireOutcome::of(Err(CLI_NOT_READING));
     }
-    // 같은 PTY의 요청 직전 순서를 고정한다. 본문과 Enter는 이 버전으로만 큐에 넣는다.
-    let revision = job.writer.as_ref().map(|_| actor.input_revision());
+    let turn = if job.writer.is_some() {
+        let Some(session) = state.session(&job.session_id) else {
+            return FireOutcome::of(Err("session-gone"));
+        };
+        if session.workload_id != job.workload_id || actor.session_id() != job.session_id {
+            return FireOutcome::of(Err(DEFERRED));
+        }
+        Some(AiTurn::capture(&session, || actor.input_revision()))
+    } else {
+        None
+    };
     drop(actor);
     // 진행 없음: 보내기 직전의 작업 트리를 지난번과 견준다.
     let checked = job.probe.map(progress::Probe::check);
@@ -1950,7 +1994,7 @@ fn run_job_with(
     };
     let text = written.as_deref().unwrap_or(&job.text);
     FireOutcome {
-        result: write_job(state, job, text, revision),
+        result: write_job(state, job, text, turn),
         checked,
         written,
         ..FireOutcome::of(Ok(()))
@@ -2330,7 +2374,7 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, outcome: FireOutcome) 
                         // 대상이 바뀐 뒤 돌아온 AI 요청의 실패는 현재 규칙의 오류가 아니다.
                         // 실제로 닿은 입력이나 전송되지 않은 잔여 글은 아래에서 계속 기록한다.
                         Err(
-                            DEFERRED | PROMPT_CHANGED | NO_PROGRESS | AI_DONE | CLI_DRAFT
+                            DEFERRED | PROMPT_CHANGED | AI_OWNER_CHANGED | NO_PROGRESS | AI_DONE | CLI_DRAFT
                             | AI_ERROR | AI_RATE_LIMITED | AI_NOT_CONFIGURED | AI_AUTH
                             | AI_REJECTED | AI_QUOTA,
                         ) => {}
@@ -2413,6 +2457,26 @@ fn apply_outcome(
         retry_at,
     } = outcome;
     let state = std::mem::replace(&mut t.fire_state, FireState::Idle);
+    // 새 소유자에게 이전 응답을 노출하거나 다음 틱에 자동 재시도하지 않는다.
+    if result == Err(AI_OWNER_CHANGED)
+        && state == FireState::Running
+        && rule.status == AutomationStatus::Active
+        && t.reason == Some(AI_WRITING)
+    {
+        t.settle_manual_fire(AutomationFireStatus::Cancelled);
+        t.phase = AutomationTargetPhase::Paused;
+        t.reason = Some(AI_OWNER_CHANGED);
+        t.next_fire_mono = None;
+        t.detail = None;
+        out.event(
+            rule,
+            AutomationChange::Paused,
+            Some(&t.session_id),
+            Some(AI_OWNER_CHANGED),
+            None,
+        );
+        return;
+    }
     // 작성에 성공했지만 쓰기 전에 권한을 거둔 경우만 초안으로 남긴다.
     // 부분 입력이나 이미 제출한 결과를 초안으로 바꾸면 다시 보낼 위험이 있다.
     let prompt_changed = result == Err(PROMPT_CHANGED);
@@ -2445,7 +2509,7 @@ fn apply_outcome(
         return;
     }
     // 검토 소유권까지 사라진 응답은 본문 없이 기존 취소 경로에서 정리한다.
-    let result = if prompt_changed {
+    let result = if prompt_changed || result == Err(AI_OWNER_CHANGED) {
         Err(DEFERRED)
     } else {
         result
@@ -6385,6 +6449,60 @@ mod tests {
             assert_eq!(engine.unsent_lines.contains_key(&id), blocked);
         }
         assert!(ai_step(&mut other, &live, 130_000).is_some());
+    }
+
+    #[test]
+    fn ai_turn_requires_the_original_writer_even_after_reattach() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _journal, _) = crate::sessions::journal_release_tests::session_entry(
+            dir.path(),
+            &SessionId::generate(),
+        );
+        let writer = ViewId::generate();
+        let background = AiTurn::capture(&session, || 0);
+        *session.owner_view.lock().unwrap() = Some(writer.clone());
+        assert_eq!(background.lock_owner().unwrap_err(), AI_OWNER_CHANGED);
+        let turn = AiTurn::capture(&session, || 1);
+        let guard = turn.lock_owner().unwrap();
+        assert!(session.owner_view.try_lock().is_err());
+        drop(guard);
+        *session.owner_view.lock().unwrap() = None;
+        assert_eq!(turn.lock_owner().unwrap_err(), AI_OWNER_CHANGED);
+        *session.epoch.lock().unwrap() = "new lease".into();
+        assert_eq!(background.lock_owner().unwrap_err(), AI_OWNER_CHANGED);
+        *session.owner_view.lock().unwrap() = Some(writer);
+        assert_eq!(turn.lock_owner().unwrap_err(), AI_OWNER_CHANGED);
+    }
+
+    #[test]
+    fn writer_transfer_pauses_only_the_pending_ai_send_without_leaking_text() {
+        let id = SessionId::generate();
+        let live = [terminal(&id, None)];
+        let mut rt = ai_rule(&id);
+        let mut out = Outbox::default();
+        let request = RequestId::generate();
+        fire_now_targets(&mut rt, &live, 1_000, &mut out, Some(&request), None).unwrap();
+        let job = ai_step(&mut rt, &live, 5_000).unwrap();
+        let t = &mut rt.targets[0];
+        apply_outcome(
+            &rt.rule,
+            t,
+            &job,
+            FireOutcome {
+                written: Some("private".into()),
+                ..FireOutcome::of(Err(AI_OWNER_CHANGED))
+            },
+            6_000,
+            &mut out,
+        );
+        assert!(!t.in_flight());
+        assert_eq!(t.fires, 0);
+        assert_eq!(t.manual_fire.as_ref().unwrap().status, AutomationFireStatus::Cancelled);
+        assert_eq!(t.phase, AutomationTargetPhase::Paused);
+        assert_eq!(out.events.len(), 1);
+        assert_eq!(out.events[0].reason_code.as_deref(), Some(AI_OWNER_CHANGED));
+        assert!(out.events[0].text.is_none());
+        assert!(ai_step(&mut rt, &live, 180_000).is_none());
     }
 
     #[test]

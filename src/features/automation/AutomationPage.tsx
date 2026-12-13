@@ -3524,6 +3524,7 @@ const TargetRow = memo(function TargetRow(props: {
   const attention = (state.phase === "held" && holdNeedsAttention(state.reason_code))
     || RETRY_FAILURE_REASONS.has(state.reason_code ?? "");
   const aiFailure = props.aiWriter && AI_FAILURE_REASONS.has(state.reason_code ?? "") && !state.in_flight;
+  const ownerChanged = state.phase === "paused" && state.reason_code === "ai-owner-changed";
   const aiDraftReady = props.aiWriter && state.phase === "paused" && state.reason_code === "cli-draft";
   const canRetryAi = !!props.onRetryAiTarget && canRetryAiTarget(state);
   // 규칙을 멈춰 두면 대상 단계는 그대로지만 보내지 않는다 — 다음 차례를 보이지 않는다.
@@ -3553,8 +3554,13 @@ const TargetRow = memo(function TargetRow(props: {
       ) : <span className="automation-target-name">{props.label}</span>}
       <span className={`automation-phase phase-${state.phase}${attention ? " attention" : ""}`}>
         {cancellation ? t("automation.status.paused") : t(`automation.phase.${state.phase}`)}
-        {!cancellation && reason ? ` · ${reason}` : ""}
+        {!cancellation && !ownerChanged && reason ? ` · ${reason}` : ""}
       </span>
+      {ownerChanged && (
+        <span className="automation-target-detail" role="alert">
+          {props.label} · {targetReason}
+        </span>
+      )}
       {state.phase === "paused" && state.reason_code === "left-unsent" && (
         <span className="automation-target-detail" role="alert">
           {t("automation.target.unsentLine", { target: props.label })}

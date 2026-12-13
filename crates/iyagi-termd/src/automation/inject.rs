@@ -95,11 +95,11 @@ pub(super) fn type_delegated(
     attempt_ms: u64,
     text: &str,
     submit: bool,
-    revision: Option<u64>,
+    turn: Option<super::AiTurn>,
     block: impl Fn() -> Option<&'static str>,
 ) -> Result<(), TypeError> {
     type_text_inner(
-        state, actor, session_id, attempt_ms, text, submit, true, revision, block,
+        state, actor, session_id, attempt_ms, text, submit, true, turn, block,
     )
 }
 
@@ -112,7 +112,7 @@ fn type_text_inner(
     text: &str,
     submit: bool,
     delegated: bool,
-    mut revision: Option<u64>,
+    mut turn: Option<super::AiTurn>,
     block: impl Fn() -> Option<&'static str>,
 ) -> Result<(), TypeError> {
     let agent = pane_agent(state, session_id);
@@ -125,10 +125,12 @@ fn type_text_inner(
         if let Some(reason) = block() {
             return Err(TypeError::Guarded(reason));
         }
-        write(actor, bytes, revision)?;
+        write(actor, bytes, turn.as_ref())?;
         // 방금 넣은 본문 한 건만 건너뛴다. 현재 값을 다시 읽으면 그새
         // 사용자가 바꾼 줄을 우리 줄로 잘못 인정하게 된다.
-        revision = revision.map(|value| value.wrapping_add(1));
+        if let Some(turn) = &mut turn {
+            turn.revision = turn.revision.wrapping_add(1);
+        }
         Ok(())
     };
     let typed = !text.is_empty();
@@ -218,7 +220,11 @@ fn pane_agent(state: &DaemonState, session_id: &SessionId) -> Option<String> {
     })
 }
 
-fn write(actor: &SessionActorHandle, data: &[u8], revision: Option<u64>) -> Result<(), TypeError> {
+fn write(
+    actor: &SessionActorHandle,
+    data: &[u8],
+    turn: Option<&super::AiTurn>,
+) -> Result<(), TypeError> {
     let input_id = format!(
         "inject-{}-{}",
         std::process::id(),
@@ -226,9 +232,10 @@ fn write(actor: &SessionActorHandle, data: &[u8], revision: Option<u64>) -> Resu
     );
     // Written·Queued·Replayed 모두 "입력이 받아들여졌다"다. Queued는 상한 안에 쓰기가
     // 끝나지 않은 것(나중에 완료됨)이지 실패가 아니다(`session.input`와 같은 계약).
-    match revision {
-        Some(expected) => {
-            actor.write_input_at_revision_await(&input_id, data, expected, WRITE_TIMEOUT)
+    match turn {
+        Some(turn) => {
+            let owner = turn.lock_owner().map_err(TypeError::Guarded)?;
+            actor.write_owned_input_await(&input_id, data, turn.revision, WRITE_TIMEOUT, owner)
         }
         None => actor.write_input_await(&input_id, data, WRITE_TIMEOUT),
     }

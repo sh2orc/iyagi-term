@@ -2107,6 +2107,8 @@ fn session_attach(
             },
         );
         if params.access == AttachAccess::Writer {
+            // 같은 뷰가 다시 붙어도 이전 작성 권한은 이어받지 않는다.
+            *session.epoch.lock().unwrap_or_else(|p| p.into_inner()) = epoch.clone();
             *owner = Some(params.view_id.clone());
         } else if owner.as_ref() == Some(&params.view_id) {
             *owner = None;
@@ -3479,6 +3481,7 @@ fn session_take_control(
             view.access = AttachAccess::Writer;
             view.epoch = new_epoch.clone();
         }
+        *session.epoch.lock().unwrap_or_else(|p| p.into_inner()) = new_epoch.clone();
         *owner = Some(view_id.clone());
         flow.attach_view(view_id.clone(), new_epoch.clone());
         (old_owner, label)

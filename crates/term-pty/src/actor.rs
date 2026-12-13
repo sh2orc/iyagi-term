@@ -677,7 +677,7 @@ impl SessionActorHandle {
         data: &[u8],
         timeout: std::time::Duration,
     ) -> Result<InputReply, ActorError> {
-        self.write_input_await_inner(input_id, data, None, None, timeout)
+        self.write_input_await_inner(input_id, data, None, None, timeout, ())
     }
 
     /// Snapshot this session's input order before composing an AI response.
@@ -693,7 +693,20 @@ impl SessionActorHandle {
         expected: u64,
         timeout: Duration,
     ) -> Result<InputReply, ActorError> {
-        self.write_input_await_inner(input_id, data, None, Some(expected), timeout)
+        self.write_owned_input_await(input_id, data, expected, timeout, ())
+    }
+
+    /// Keep the caller's ownership lock through the revision check and enqueue,
+    /// never through the potentially blocking wait for PTY completion.
+    pub fn write_owned_input_await<G>(
+        &self,
+        input_id: &str,
+        data: &[u8],
+        expected: u64,
+        timeout: Duration,
+        ownership: G,
+    ) -> Result<InputReply, ActorError> {
+        self.write_input_await_inner(input_id, data, None, Some(expected), timeout, ownership)
     }
 
     /// Queue the text and a separate Enter as one indivisible input operation.
@@ -715,7 +728,7 @@ impl SessionActorHandle {
         let mut data = Vec::with_capacity(len);
         data.extend_from_slice(text);
         data.push(b'\r');
-        self.write_input_await_inner(input_id, &data, Some(delay), None, timeout)
+        self.write_input_await_inner(input_id, &data, Some(delay), None, timeout, ())
     }
 
     /// Review-gated input (`summary.draft_send`). `data` (≤ 4 KiB) is written
@@ -783,13 +796,14 @@ impl SessionActorHandle {
         }
     }
 
-    fn write_input_await_inner(
+    fn write_input_await_inner<G>(
         &self,
         input_id: &str,
         data: &[u8],
         submit_delay: Option<Duration>,
         expected_revision: Option<u64>,
         timeout: Duration,
+        ownership: G,
     ) -> Result<InputReply, ActorError> {
         let mut dedup = self.shared.dedup.lock().unwrap_or_else(|p| p.into_inner());
         // 재생이 막힘 거절보다 먼저다(`write_input`과 같은 이유). 거절로 끝나면
@@ -818,6 +832,7 @@ impl SessionActorHandle {
             }
         }
         drop(dedup);
+        drop(ownership);
         match rx.recv_timeout(timeout) {
             Ok(InputOutcome::Accepted(n)) => Ok(InputReply::Written { bytes: n }),
             Ok(InputOutcome::Unknown) => Err(ActorError::InputOutcomeUnknown),

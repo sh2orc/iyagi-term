@@ -1125,9 +1125,16 @@ static AI_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(0);
 struct AiRequest {
     generation: u64,
     input_cancel: Option<Arc<AtomicU64>>,
+    user_input: Option<screen::UserInputEpoch>,
 }
 
 impl AiRequest {
+    fn input_changed(&self) -> bool {
+        self.user_input
+            .as_ref()
+            .is_some_and(screen::UserInputEpoch::changed)
+    }
+
     fn cancelled(&self) -> bool {
         self.input_cancel
             .as_ref()
@@ -1201,6 +1208,7 @@ const AI_WRITING: &str = "ai-writing";
 const AI_OWNER_CHANGED: &str = "ai-owner-changed";
 const AI_SHELL_CHANGED: &str = "ai-shell-changed";
 const AI_INPUT_CANCELLED: &str = "ai-input-cancelled";
+const AI_INPUT_CHANGED: &str = "ai-input-changed";
 const PROMPT_CHANGED: &str = "prompt-changed";
 const AI_SESSION_ENDED: &str = "ai-session-ended";
 const EDIT_REVIEW: &str = "edit-review";
@@ -1763,6 +1771,7 @@ fn step_target(
                         request: AiRequest {
                             generation: 0, // 실행 확정 시 엔진 잠금 안에서 발급한다.
                             input_cancel: f.input_cancel.clone(),
+                            user_input: f.user_input.clone(),
                         },
                         config_generation: AI_CONFIG_GENERATION.load(Ordering::Relaxed),
                         goal: writer.goal.clone(),
@@ -1984,7 +1993,8 @@ fn write_job(
         if composition_invalidated(&job.session_id, job.decided_at) {
             return Err(DEFERRED);
         }
-        if actor.input_revision() != expected.revision
+        if expected.request.input_changed()
+            || actor.input_revision() != expected.revision
             || session_moved_since(&job.session_id, job.decided_at)
         {
             return Err(PROMPT_CHANGED);
@@ -2105,7 +2115,10 @@ fn compose_for(
         ..FireOutcome::of(Err(reason))
     };
     // 시작 전 이미 바뀐 입력줄의 문맥으로는 요청하지 않는다.
-    if !still_wanted(job, state.now_ms()) || session_moved_since(&job.session_id, job.decided_at) {
+    if ai.request.input_changed()
+        || !still_wanted(job, state.now_ms())
+        || session_moved_since(&job.session_id, job.decided_at)
+    {
         return Err(unwritten(DEFERRED, None));
     }
     let endpoint = match writer::endpoint(state) {
@@ -2566,13 +2579,25 @@ fn apply_outcome(
         result,
         Err(DEFERRED | PROMPT_CHANGED | AI_SHELL_CHANGED | AI_DONE | CLI_DRAFT
             | AI_ERROR | AI_RATE_LIMITED | AI_NOT_CONFIGURED | AI_AUTH | AI_REJECTED | AI_QUOTA)
-    ) && job.writer.as_ref().is_some_and(|ai| ai.request.cancelled())
-    {
-        Err(AI_INPUT_CANCELLED)
+    ) {
+        match &job.writer {
+            Some(ai) if ai.request.cancelled() => Err(AI_INPUT_CANCELLED),
+            // 직접 입력 뒤의 완료·오류를 단순 보류로 두면 같은 출력 문구가 다시
+            // 발동해 다음 입력줄에 겹친다. 검토 가능한 지시는 기존 초안으로 남긴다.
+            Some(ai) if ai.request.input_changed()
+                && !matches!(result, Err(PROMPT_CHANGED | AI_SHELL_CHANGED | CLI_DRAFT)) =>
+            {
+                Err(AI_INPUT_CHANGED)
+            }
+            _ => result,
+        }
     } else {
         result
     };
-    let lost_owner = matches!(result, Err(AI_OWNER_CHANGED | AI_SHELL_CHANGED | AI_INPUT_CANCELLED));
+    let lost_owner = matches!(
+        result,
+        Err(AI_OWNER_CHANGED | AI_SHELL_CHANGED | AI_INPUT_CANCELLED | AI_INPUT_CHANGED)
+    );
     if lost_owner
         && state == FireState::Running
         && rule.status == AutomationStatus::Active
@@ -6658,6 +6683,61 @@ mod tests {
     #[test]
     fn writer_transfer_pauses_only_the_pending_ai_send_without_leaking_text() {
         assert_ownership_loss(AI_OWNER_CHANGED);
+    }
+
+    #[test]
+    fn manual_input_epoch_prevents_replaying_an_old_output_after_done_or_error() {
+        for reason in [DEFERRED, AI_DONE, AI_ERROR] {
+            let id = SessionId::generate();
+            let live = [terminal(&id, None)];
+            let mut rt = ai_rule(&id);
+            rt.rule.spec.trigger = AutomationTrigger::Output { phrase: "ready".into() };
+            let mut watch = SessionWatch::new(WorkloadId::generate());
+            let mut out = Outbox::default();
+            let step = |rt: &mut RuleRt, watch: &mut SessionWatch, now, out: &mut Outbox| {
+                let facts = HashMap::from([(id.clone(), watch.take_facts(true))]);
+                step_rule(rt, &live, &facts, now, out);
+            };
+            step(&mut rt, &mut watch, 0, &mut out);
+            watch.on_output(1_000, b"ready");
+            step(&mut rt, &mut watch, 1_000, &mut out);
+            step(&mut rt, &mut watch, 5_000, &mut out);
+            let job = out.fires.pop().unwrap();
+            let request = &job.writer.as_ref().unwrap().request;
+            watch.on_client_input(5_000, b"\x1b[I");
+            assert!(!request.input_changed(), "focus report");
+            watch.on_client_input(5_000, b"pwd");
+            assert!(request.input_changed());
+            watch.on_client_input(5_000, b"\r");
+            assert!(request.input_changed(), "submitting does not restore ownership");
+            assert!(!request.cancelled());
+            apply_outcome(
+                &rt.rule,
+                &mut rt.targets[0],
+                &job,
+                FireOutcome {
+                    detail: Some("old result".into()),
+                    ..FireOutcome::of(Err(reason))
+                },
+                5_000,
+                &mut out,
+            );
+            step(&mut rt, &mut watch, 30_000, &mut out);
+            assert!(out.fires.is_empty());
+            assert_eq!(rt.targets[0].reason, Some(AI_INPUT_CHANGED));
+            assert_eq!(rt.targets[0].fires, 0);
+            assert_eq!(out.events.len(), 1);
+            assert!(out.events[0].text.is_none() && out.events[0].detail.is_none());
+            resume(&mut rt, 31_000);
+            step(&mut rt, &mut watch, 32_000, &mut out);
+            assert!(out.fires.is_empty());
+            watch.on_output(33_000, b"ready");
+            step(&mut rt, &mut watch, 33_000, &mut out);
+            step(&mut rt, &mut watch, 36_000, &mut out);
+            let fresh = out.fires.pop().unwrap();
+            assert!(!fresh.writer.unwrap().request.input_changed());
+            assert!(request.input_changed());
+        }
     }
 
     #[test]

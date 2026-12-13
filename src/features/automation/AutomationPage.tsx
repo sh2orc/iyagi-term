@@ -3529,7 +3529,7 @@ const TargetRow = memo(function TargetRow(props: {
   const aiFailure = props.aiWriter && AI_FAILURE_REASONS.has(state.reason_code ?? "") && !state.in_flight;
   const ownerChanged = state.phase === "paused"
     && (state.reason_code === "ai-owner-changed" || state.reason_code === "ai-shell-changed"
-      || state.reason_code === "ai-input-cancelled");
+      || state.reason_code === "ai-input-cancelled" || state.reason_code === "ai-input-changed");
   const aiDraftReady = props.aiWriter && state.phase === "paused" && state.reason_code === "cli-draft";
   const canRetryAi = !!props.onRetryAiTarget && canRetryAiTarget(state);
   // 규칙을 멈춰 두면 대상 단계는 그대로지만 보내지 않는다 — 다음 차례를 보이지 않는다.

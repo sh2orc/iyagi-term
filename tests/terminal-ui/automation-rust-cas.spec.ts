@@ -82,6 +82,11 @@ for (const stage of ["headers", "body"] as const) {
     crossSave({ page, context }, stage));
 }
 
+for (const mode of ["userInstruction", "userDone", "userError"] as const) {
+  test(`같은 셸에서 직접 명령을 제출한 뒤 이전 출력 조건으로 다시 입력하지 않는다 (${mode})`, ({ page, context }) =>
+    crossSave({ page, context }, mode));
+}
+
 for (const mode of ["escape", "escapeOutput"] as const) {
   test(`터미널 Esc로 취소한 AI 요청은 늦게 완료돼도 같은 조건으로 재전송하지 않는다 (${mode})`, ({ page, context }) =>
     crossSave({ page, context }, mode));
@@ -195,7 +200,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "newShell" | "execShell" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "newShell" | "execShell" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -210,7 +215,8 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   const takeover = recovery === "takeover" || recovery === "takeoverEnter" || recovery === "reattach";
   const switching = takeover || recovery === "switch" || recovery === "retarget" || recovery === "join" || recovery === "expired";
   const escape = recovery === "escape" || recovery === "escapeOutput";
-  const promptChange = recovery === "keyboardRepl" || escape || recovery === "prompt" || recovery === "beforeEnter";
+  const manualCommand = recovery === "userInstruction" || recovery === "userDone" || recovery === "userError";
+  const promptChange = manualCommand || recovery === "keyboardRepl" || escape || recovery === "prompt" || recovery === "beforeEnter";
   const race = promptChange || recovery === "manualOnly" || recovery === "late" || recovery === "typed" || recovery === "submitted";
   const stop = recovery === "headers" || recovery === "body";
   let disconnected = false;
@@ -239,13 +245,19 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       res.on("close", () => { disconnected = !res.writableEnded; });
     }
     if (switching || ((foreground || restartShell || loseReply || edit || race || overlap || broadcast) && calls === 1)) await blocked;
+    if (sequence === 1 && recovery === "userError") {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "previous turn" } }));
+      return;
+    }
     if (recovery === "failed") {
       res.destroy();
       return;
     }
     if (escape || recovery === "expired" || recovery === "lostCancel") replyAttempted = true;
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: `review-ok-${sequence}` } }] }));
+    const content = sequence === 1 && recovery === "userDone" ? "DONE: previous turn" : `review-ok-${sequence}`;
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content } }] }));
   });
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -328,7 +340,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         ...(recovery === "repl" ? { program: "/bin/sh",
           argv: ["-c", 'echo WAITING; while [ ! -f start ]; do sleep 0.05 </dev/null; done; "$1" repl.cjs; :', "sh", process.execPath] }
           : foreground ? { program: process.execPath, argv: ["repl.cjs"] } : {}),
-        ...(recovery === "prompt" || recovery === "keyboardRepl" ? { program: "/bin/sh", argv: ["-i"] } : {}),
+        ...(manualCommand || recovery === "prompt" || recovery === "keyboardRepl" ? { program: "/bin/sh", argv: ["-i"] } : {}),
         policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
       });
       expect(launched.result?.state, JSON.stringify(launched.error)).toBe("RUNNING");
@@ -342,7 +354,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const created = await rpc(dir, "automation.create", { spec: {
       name: "검토",
       ...(broadcast ? { target: { kind: "sessions", session_ids: [session_id] }, max_fires: 1 } : { target: { kind: "all" } }),
-      trigger: recovery === "escapeOutput"
+      trigger: manualCommand || recovery === "escapeOutput"
         ? { kind: "output", phrase: "TRIGGER_AI" } : { kind: "idle", quiet_ms: 300_000 },
       text: "", writer: { goal: "기존 목표" }, submit: true, pause_on_user_input: true,
     } });
@@ -851,13 +863,59 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
       const { socket, request } = await sessionControl(dir);
       try {
         const { epoch } = await request("session.attach", { session_id, view_id: randomUUID(), access: "writer" });
-        await page.exposeFunction("writeTerminal", (data_b64: string) =>
-          request("session.input", { session_id, epoch, input_id: randomUUID(), data_b64 }));
+        let accepted = "";
+        await page.exposeFunction("writeTerminal", async (data_b64: string) => {
+          const result = await request("session.input", { session_id, epoch, input_id: randomUUID(), data_b64 });
+          if (manualCommand) accepted += Buffer.from(data_b64, "base64").toString();
+          return result;
+        });
         await page.evaluate(() => {
           const bridge = window as unknown as { writeTerminal: (data: string) => ReturnType<DaemonClient["sessionInput"]> };
           window.__mockDaemon!.client.sessionInput = params => bridge.writeTerminal(params.data_b64);
         });
         await page.locator(".terminal-view").first().click();
+        if (manualCommand) {
+          // 셸 내장 명령만 쓴다. 프롬프트와 전경 프로세스는 그대로다.
+          await page.keyboard.insertText("printf 'TRIGGER_%s\\n' AI");
+          await page.keyboard.press("Enter");
+          await expect.poll(() => calls, { timeout: 10_000 }).toBe(1);
+          await page.keyboard.insertText("printf 'manual-%s\\n' submitted");
+          await page.keyboard.press("Enter");
+          await expect.poll(() => matches("manual-submitted")).toBe(1);
+          await page.keyboard.insertText("printf 'next-%s\\n' untouched");
+          await expect.poll(() => accepted).toContain("untouched");
+          answer();
+          const current = async () => (await rpc(dir, "automation.list", {})).result;
+          await expect.poll(async () => (await current()).rules[0].targets[0].in_flight).toBeFalsy();
+          // 출력 안정화와 다음 판정을 모두 지난 뒤 재호출과 실제 PTY 실행을 확인한다.
+          await runner.waitForTimeout(3200);
+          const snapshot = await current();
+          const target = snapshot.rules[0].targets[0];
+          const typed = await matches("review-ok-");
+          const executed = await matches("next-untouched");
+          expect({ calls, typed, executed }).toEqual({ calls: 1, typed: 0, executed: 0 });
+          expect(target).toMatchObject({ session_id, phase: "paused", fires: 0 });
+          if (recovery !== "userInstruction") {
+            expect(target.reason_code).toBe("ai-input-changed");
+            expect(JSON.stringify(snapshot)).not.toContain("previous turn");
+            // 사용자가 직접 Enter를 누를 때만 원래 입력한 줄이 실행된다.
+            await page.keyboard.press("Enter");
+            await expect.poll(() => matches("next-untouched")).toBe(1);
+            expect(await matches("review-ok-")).toBe(0);
+          }
+          await connect(page);
+          for (const view of [page.locator(".automation-rule"), card]) {
+            if (recovery === "userInstruction") {
+              await expect(view.getByRole("status").filter({ hasText: "입력줄이 바뀌어" })).toBeVisible();
+              await view.getByRole("button", { name: /오래된 초안 검토/ }).press("Enter");
+              await expect(view.getByRole("note")).toContainText("review-ok-1");
+            } else {
+              await expect(view.getByRole("alert")).toContainText("직접 입력");
+              await expect(view.getByRole("button", { name: /^재개/ })).toBeEnabled();
+            }
+          }
+          return;
+        }
         if (escape) {
           if (recovery === "escapeOutput") await page.keyboard.press("a");
           else await send.press("Enter");

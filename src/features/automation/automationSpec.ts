@@ -326,6 +326,7 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "ai-owner-changed":
     case "ai-shell-changed":
     case "ai-input-cancelled":
+    case "ai-input-changed":
     case "ai-session-ended":
     case "session-exited":
     case "session-gone":

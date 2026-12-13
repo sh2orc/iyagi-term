@@ -351,6 +351,7 @@ pub(crate) struct SessionWatch {
     pub last_user_cancel_ms: Option<u64>,
     // 감시 잠금을 잡지 않는 쓰기 스레드도 같은 취소 경계를 본다.
     input_cancel: Arc<AtomicU64>,
+    user_input: Arc<AtomicU64>,
     /// 에이전트가 스스로 알린 활동 상태(Claude 레지스트리 `status`) — 엔진 틱이 채운다.
     pub agent_status: Option<String>,
     /// 에이전트 차례가 시작된 마지막 시각(작업 중으로 바뀜·`UserPromptSubmit` hook).
@@ -391,6 +392,20 @@ pub(crate) struct SessionWatch {
     block_cache: Option<Option<&'static str>>,
 }
 
+/// 조건을 읽은 시점의 입력 세대. 같은 밀리초의 입력과 제출도 구별하고
+/// 화면이 다시 같은 프롬프트로 돌아와도 이전 세대는 유효해지지 않는다.
+#[derive(Debug, Clone)]
+pub(super) struct UserInputEpoch {
+    current: Arc<AtomicU64>,
+    observed: u64,
+}
+
+impl UserInputEpoch {
+    pub(super) fn changed(&self) -> bool {
+        self.current.load(Ordering::Acquire) != self.observed
+    }
+}
+
 /// 엔진이 한 틱에 읽어 가는 세션 사실.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WatchFacts {
@@ -401,6 +416,7 @@ pub(crate) struct WatchFacts {
     pub last_delivered_ms: Option<u64>,
     pub last_user_cancel_ms: Option<u64>,
     pub input_cancel: Option<Arc<AtomicU64>>,
+    pub(super) user_input: Option<UserInputEpoch>,
     pub turn_started_ms: Option<u64>,
     pub turn_ended_ms: Option<u64>,
     pub turn_signal_seen: bool,
@@ -436,6 +452,7 @@ impl SessionWatch {
             last_delivered_ms: None,
             last_user_cancel_ms: None,
             input_cancel: Arc::default(),
+            user_input: Arc::default(),
             agent_status: None,
             turn_started_ms: None,
             turn_ended_ms: None,
@@ -555,6 +572,8 @@ impl SessionWatch {
         if scan.cancel {
             self.input_cancel.store(super::next_generation(), Ordering::Release);
             self.last_user_cancel_ms = Some(now_ms);
+        } else {
+            self.user_input.fetch_add(1, Ordering::Release);
         }
         if scan.submitted || scan.cancel {
             if let Some(quota) = &mut self.kimi_quota {
@@ -768,6 +787,10 @@ impl SessionWatch {
             last_delivered_ms: self.last_delivered_ms,
             last_user_cancel_ms: self.last_user_cancel_ms,
             input_cancel: Some(Arc::clone(&self.input_cancel)),
+            user_input: Some(UserInputEpoch {
+                current: Arc::clone(&self.user_input),
+                observed: self.user_input.load(Ordering::Acquire),
+            }),
             turn_started_ms: self.turn_started_ms,
             turn_ended_ms: self.turn_ended_ms,
             turn_signal_seen: self.turn_signal_seen,

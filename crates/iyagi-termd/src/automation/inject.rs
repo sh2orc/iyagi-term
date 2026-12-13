@@ -240,13 +240,20 @@ fn write(
             let pending = turn.request.clone();
             actor.write_process_input_await(
                 &input_id, data, turn.revision, WRITE_TIMEOUT, (owner, request),
-                move |pid| shell.owns(pid) && !pending.cancelled(),
+                move |pid| shell.owns(pid) && !pending.cancelled() && !pending.input_changed(),
             )
         }
         None => actor.write_input_await(&input_id, data, WRITE_TIMEOUT),
     }
     .map(|_| ())
-    .map_err(|error| classify(&error))
+    .map_err(|error| match error {
+        ActorError::Refused(term_pty::input::GuardRefusal::NotAllowed)
+            if turn.is_some_and(|turn| turn.request.input_changed()) =>
+        {
+            TypeError::Guarded(super::DEFERRED)
+        }
+        _ => classify(&error),
+    })
 }
 
 /// 쓰기 오류의 갈래. 다시 해 볼 수 있는 것은 "아무것도 writer에 닿지 않은" 실패뿐이다 —

@@ -1155,7 +1155,7 @@ impl AiRequest {
     fn input_changed(&self) -> bool {
         self.user_input
             .as_ref()
-            .is_some_and(screen::UserInputEpoch::changed)
+            .is_some_and(|input| input.changed_since(self.armed_generation))
     }
 
     fn cancelled(&self) -> bool {
@@ -6851,6 +6851,44 @@ mod tests {
             assert!(!fresh.writer.unwrap().request.input_changed());
             assert!(request.input_changed());
         }
+    }
+
+    #[test]
+    fn manual_submit_between_ai_reservation_and_tick_invalidates_only_the_old_request() {
+        let id = SessionId::generate();
+        let live = [terminal(&id, None)];
+        let mut rt = ai_rule(&id);
+        let mut watch = SessionWatch::new(WorkloadId::generate());
+        let mut out = Outbox::default();
+        let now = 5_000;
+        let request = RequestId::generate();
+        fire_now_targets(&mut rt, &live, now, &mut out, Some(&request), None).unwrap();
+        watch.on_client_input(now, b"pwd");
+        watch.on_client_input(now, b"\r");
+        // 같은 예약에 합쳐진 재전달은 사용자의 Enter 뒤로 기준을 옮기지 않는다.
+        fire_now_targets(&mut rt, &live, now, &mut out, None, None).unwrap();
+        let facts = HashMap::from([(id.clone(), watch.take_facts(true))]);
+        assert!(!facts[&id].line_dirty);
+        step_rule(&mut rt, &live, &facts, now, &mut out);
+        let job = out.fires.pop().unwrap();
+        let old = &job.writer.as_ref().unwrap().request;
+        assert!(old.input_changed());
+        assert!(!old.cancelled());
+        let t = &mut rt.targets[0];
+        apply_outcome(&rt.rule, t, &job, FireOutcome::of(Err(DEFERRED)), now, &mut out);
+        assert_eq!(t.phase, AutomationTargetPhase::Paused);
+        assert_eq!(t.reason, Some(AI_INPUT_CHANGED));
+        assert_eq!(t.manual_fire.as_ref().unwrap().status, AutomationFireStatus::Cancelled);
+        assert_eq!(t.fires, 0);
+
+        resume(&mut rt, now);
+        let mut out = Outbox::default();
+        let fresh = RequestId::generate();
+        fire_now_targets(&mut rt, &live, now, &mut out, Some(&fresh), None).unwrap();
+        watch.on_client_input(now, b"\x1b[I");
+        step_rule(&mut rt, &live, &facts, now, &mut out);
+        assert!(!out.fires[0].writer.as_ref().unwrap().request.input_changed());
+        assert!(old.input_changed());
     }
 
     #[test]

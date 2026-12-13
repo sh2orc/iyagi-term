@@ -82,6 +82,9 @@ for (const stage of ["headers", "body"] as const) {
     crossSave({ page, context }, stage));
 }
 
+test("AI 실행 접수 직후 다른 탭에서 직접 Enter를 누르면 이전 예약을 제출하지 않는다", ({ page, context }) =>
+  crossSave({ page, context }, "queuedSubmit"));
+
 for (const mode of ["userInstruction", "userDone", "userError"] as const) {
   test(`같은 셸에서 직접 명령을 제출한 뒤 이전 출력 조건으로 다시 입력하지 않는다 (${mode})`, ({ page, context }) =>
     crossSave({ page, context }, mode));
@@ -206,7 +209,7 @@ async function completionStream(dir: string) {
   };
 }
 
-async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError") {
+async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "context">, recovery: "visible" | "review" | "cancel" | "restart" | "lost" | "lostCancel" | "failed" | "rename" | "cancelPending" | "goal" | "headers" | "body" | "prompt" | "beforeEnter" | "manualOnly" | "late" | "typed" | "submitted" | "takeover" | "takeoverEnter" | "reattach" | "reconnect" | "switch" | "retarget" | "join" | "lateRequest" | "owner" | "ownerPause" | "broadcast" | "expired" | "closing" | "newShell" | "execShell" | "queuedSubmit" | "queuedEscape" | "escape" | "escapeOutput" | "repl" | "rawMode" | "keyboardRepl" | "modeBeforeEnter" | "userInstruction" | "userDone" | "userError") {
   const { IYAGI_TEST_DAEMON, IYAGI_FIXTURE } = process.env;
   test.skip(!IYAGI_TEST_DAEMON || !IYAGI_FIXTURE, "requires the real daemon and echo fixture");
   const dir = await mkdtemp(join(tmpdir(), "iyagi-cas-"));
@@ -223,7 +226,7 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
   const switching = recovery === "reconnect" || takeover || recovery === "switch" || recovery === "retarget" || recovery === "join" || endingSession;
   const escape = recovery === "queuedEscape" || recovery === "escape" || recovery === "escapeOutput";
   const manualCommand = recovery === "userInstruction" || recovery === "userDone" || recovery === "userError";
-  const promptChange = manualCommand || recovery === "keyboardRepl" || escape || recovery === "prompt" || recovery === "beforeEnter";
+  const promptChange = recovery === "queuedSubmit" || manualCommand || recovery === "keyboardRepl" || escape || recovery === "prompt" || recovery === "beforeEnter";
   const race = promptChange || recovery === "manualOnly" || recovery === "late" || recovery === "typed" || recovery === "submitted";
   const stop = recovery === "headers" || recovery === "body";
   let disconnected = false;
@@ -922,6 +925,33 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
           window.__mockDaemon!.client.sessionInput = params => bridge.writeTerminal(params.data_b64);
         });
         await page.locator(".terminal-view").first().click();
+        if (recovery === "queuedSubmit") {
+          await send.press("Enter");
+          await expect.poll(() => outcomes[0], { intervals: [5, 10] }).toBe("accepted");
+          await page.keyboard.insertText("manual");
+          await page.keyboard.press("Enter");
+          await expect.poll(() => matches("SENT[manual]")).toBe(1);
+          answer();
+          const current = async () => (await rpc(dir, "automation.list", {})).result.rules[0].targets[0];
+          await expect.poll(async () => (await current()).phase).toBe("paused");
+          const target = await current();
+          expect(target).toMatchObject({ session_id, fires: 0, manual_fire: { request_id: requests[0].request_id } });
+          expect(await matches("review-ok-")).toBe(0);
+          expect(await matches("SENT[")).toBe(1);
+          await connect(page);
+          // 틱이 먼저 실행됐으면 이미 요청한 답만 검토용으로 남는다.
+          for (const view of [page.locator(".automation-rule"), card]) {
+            if (calls === 0) {
+              expect(target.reason_code).toBe("ai-input-changed");
+              expect(target.manual_fire.status).toBe("cancelled");
+              await expect(view.getByRole("alert")).toContainText("직접 입력");
+            } else {
+              expect(calls).toBe(1);
+              await expect(view.getByRole("button", { name: /오래된 초안 검토/ })).toBeVisible();
+            }
+          }
+          return;
+        }
         if (manualCommand) {
           // 셸 내장 명령만 쓴다. 프롬프트와 전경 프로세스는 그대로다.
           await page.keyboard.insertText("printf 'TRIGGER_%s\\n' AI");

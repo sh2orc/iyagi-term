@@ -401,8 +401,9 @@ pub(super) struct UserInputEpoch {
 }
 
 impl UserInputEpoch {
-    pub(super) fn changed(&self) -> bool {
-        self.current.load(Ordering::Acquire) != self.observed
+    pub(super) fn changed_since(&self, armed_generation: Option<u64>) -> bool {
+        // 수동 실행은 예약부터, 자동 실행은 조건을 읽은 시점부터 입력을 보호한다.
+        self.current.load(Ordering::Acquire) > armed_generation.unwrap_or(self.observed)
     }
 }
 
@@ -573,7 +574,8 @@ impl SessionWatch {
             self.input_cancel.store(super::next_generation(), Ordering::Release);
             self.last_user_cancel_ms = Some(now_ms);
         } else {
-            self.user_input.fetch_add(1, Ordering::Release);
+            // 예약과 같은 번호 체계로 기록한다. Enter로 줄이 비어도 앞선 예약은 무효다.
+            self.user_input.store(super::next_generation(), Ordering::Release);
         }
         if scan.submitted || scan.cancel {
             if let Some(quota) = &mut self.kimi_quota {

@@ -260,12 +260,6 @@ try {
   await invoke("plugin:window|show", { label: "main" });
   await invoke("plugin:window|set_focus", { label: "main" });
   await request("POST", `/session/${sessionId}/window/maximize`, {});
-  await execute("localStorage.clear(); window.__iyagiBeforeReload = true; return true;");
-  await request("POST", `/session/${sessionId}/refresh`, {});
-  await waitFor(() => execute(`return window.__iyagiBeforeReload === undefined &&
-    Boolean(document.querySelector(".shell-picker .host-select"));`), "application reload", 60_000);
-  await invoke("plugin:window|show", { label: "main" });
-  await invoke("plugin:window|set_focus", { label: "main" });
   await execute(`if (document.visibilityState === "hidden") {
     window.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 16);
   }

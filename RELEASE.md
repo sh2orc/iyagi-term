@@ -5,6 +5,46 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.35 — 2026-12-14
+
+Auto input can suggest a Git commit when a piece of work is finished. You review the changes and
+approve a local commit in the app, and nothing is ever pushed.
+
+### Commit suggestions
+
+- **Suggest Git commits after completed milestones** is on for new rules whose text is written by AI.
+  Rules you already have stay as they are; turn it on by editing them. The rule keeps running while a
+  suggestion waits.
+- **You choose and approve.** **Review changes** in the terminal's results shows the diff. Pick up to
+  24 files at a time, edit the message and approve. Files that were already changed or staged when the
+  rule prepared its first instruction are left out.
+- **A preview is valid for two minutes** and must be reviewed again if the branch or the selected
+  changes move on.
+- **Let AI approve local commits,** off by default and only with **FULL ACCESS**. The AI then picks the
+  files and the message and commits without asking. A commit made this way is marked **AI approved**.
+- **Whole files are committed,** so edits made to the same file by another terminal or person can end up
+  in the commit. Separate Git worktrees avoid this.
+- The diff is not sent to the AI. Files that look sensitive, links, binary files and large files are
+  left out. In a repository with Git hooks or commit signing, commit with your Git client instead.
+- The automatic tests cover this; it has not been tried with a real model.
+
+### Also changed
+
+- When the same terminal is open in several views, its output is prepared once instead of once for each
+  view.
+
+### Upgrading
+
+- **Restart the daemon after updating:** Settings › General offers it while the older one runs. Commit
+  suggestions need the new daemon. Restarting ends open terminals; agent conversations can be resumed
+  from each pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- There are no Windows installers for 0.1.35; Windows stays on 0.1.29.
+
+| Platform | File | Size | SHA-256 |
+|---|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.35_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.35/IYAGI.Term_0.1.35_aarch64.dmg) | 30 MB (31,277,441 bytes) | `a5941ebe1de5488676697c5d1ff1995d5fa3580c03af00ad695cfbe6af256974` |
+
 ## 0.1.34 — 2026-12-14
 
 Switching a terminal to another AI can now hand over a short summary of the work, auto input rules

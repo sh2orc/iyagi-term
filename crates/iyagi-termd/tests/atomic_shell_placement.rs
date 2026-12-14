@@ -35,7 +35,7 @@ fn wait_journal_available(client: &mut Client, expected: u64) {
 }
 
 /// Runs only as a child of `spawn_placement_fixture`; production binaries never
-/// accept or read this fixture. Real CPU/memory telemetry is retained.
+/// accept or read this fixture. Tests may pin CPU and memory telemetry.
 #[test]
 #[ignore]
 fn placement_fixture_daemon() {
@@ -48,6 +48,7 @@ fn placement_fixture_daemon() {
         inner: SysinfoSource,
         mount: String,
         memory: Option<MemoryReading>,
+        cpu: Option<CpuReading>,
     }
     impl PlatformSource for FixtureSource {
         fn refresh_host(&mut self) {
@@ -66,7 +67,7 @@ fn placement_fixture_daemon() {
             self.memory.unwrap_or_else(|| self.inner.read_memory())
         }
         fn read_cpu(&self) -> CpuReading {
-            self.inner.read_cpu()
+            self.cpu.clone().unwrap_or_else(|| self.inner.read_cpu())
         }
         fn read_disks(&self) -> Vec<DiskReading> {
             vec![DiskReading {
@@ -97,6 +98,16 @@ fn placement_fixture_daemon() {
                 available_bytes: bytes[1],
                 used_bytes: bytes[0] - bytes[1],
                 swap_used_bytes: 0,
+            }
+        });
+    // Likewise "<logical> <used>" pins host CPU telemetry for bridge tests.
+    let cpu = std::fs::read_to_string(std::path::Path::new(&dir).join("fixed-cpu"))
+        .ok()
+        .map(|text| {
+            let values: Vec<&str> = text.split_whitespace().collect();
+            CpuReading {
+                logical_count: values[0].parse().expect("fixed logical CPU count"),
+                cores_used: Some(values[1].parse().expect("fixed used CPU cores")),
             }
         });
     // Or a mock GPU, like IYAGI_FIXTURE_GPU, for a test that also pins memory.
@@ -130,6 +141,7 @@ fn placement_fixture_daemon() {
         inner: SysinfoSource::new(),
         mount: state.paths.journals_dir().to_string_lossy().into_owned(),
         memory,
+        cpu,
     };
     let mut sampler = TelemetrySampler::with_source(Arc::new(SystemClock::new()), Box::new(source));
     let now = state.now_ms();

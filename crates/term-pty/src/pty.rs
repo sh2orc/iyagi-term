@@ -95,6 +95,36 @@ fn spawn_error(error: anyhow::Error) -> PtyError {
     }
 }
 
+/// `openpty` attempts before its failure is reported, and the wait after the
+/// first one (doubled each time: 10, 20, 40, 80 ms). macOS fails a rare call
+/// with errno -6 when ptys are opened concurrently; the next call works. A host
+/// that is really out of ptys only answers 150 ms later. portable-pty returns
+/// the errno as text, so every failure is retried.
+const OPEN_ATTEMPTS: u32 = 5;
+const OPEN_RETRY_MIN: std::time::Duration = std::time::Duration::from_millis(10);
+
+fn open_with_retry<T>(
+    mut open: impl FnMut() -> anyhow::Result<T>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<T, PtyError> {
+    let mut wait = OPEN_RETRY_MIN;
+    let mut attempt = 1;
+    loop {
+        match open() {
+            Ok(pty) => return Ok(pty),
+            Err(error) if attempt < OPEN_ATTEMPTS => {
+                tracing::warn!(%error, attempt, "pty open failed; retrying");
+                sleep(wait);
+                wait *= 2;
+                attempt += 1;
+            }
+            Err(error) => {
+                return Err(PtyError::Open(format!("{error} ({attempt} attempts)")));
+            }
+        }
+    }
+}
+
 /// Locale variables that decide the child's charset, in POSIX precedence
 /// order (LC_ALL > LC_CTYPE > LANG).
 const LOCALE_VARS: [&str; 3] = ["LC_ALL", "LC_CTYPE", "LANG"];
@@ -532,14 +562,13 @@ impl PtyHandle {
         cwd: Option<&str>,
     ) -> Result<Self, PtyError> {
         validate_size(cols, rows)?;
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| PtyError::Open(e.to_string()))?;
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let pair = open_with_retry(|| native_pty_system().openpty(size), std::thread::sleep)?;
         let mut cmd = CommandBuilder::new(program);
         for arg in argv.iter().skip(1) {
             cmd.arg(arg);
@@ -1285,6 +1314,41 @@ mod tests {
             assert!(!error.is_host_exhausted(), "{error}");
         }
         assert!(PtyError::Open("out of ptys".into()).is_host_exhausted());
+    }
+
+    /// Opens after `failures` failed calls; returns the result and the waits.
+    fn open_after(failures: usize) -> (Result<usize, PtyError>, Vec<u128>) {
+        let (mut calls, mut waits) = (0, Vec::new());
+        let result = open_with_retry(
+            || {
+                calls += 1;
+                anyhow::ensure!(calls > failures, "errno -6 in call {calls}");
+                Ok(calls)
+            },
+            |wait| waits.push(wait.as_millis()),
+        );
+        (result, waits)
+    }
+
+    #[test]
+    fn a_passing_open_failure_is_retried_with_growing_waits() {
+        for (failures, expected) in [(0, vec![]), (1, vec![10]), (4, vec![10, 20, 40, 80])] {
+            let (result, waits) = open_after(failures);
+            assert_eq!(result.unwrap(), failures + 1);
+            assert_eq!(waits, expected);
+        }
+    }
+
+    #[test]
+    fn a_lasting_open_failure_is_reported_after_the_last_attempt() {
+        let (result, waits) = open_after(usize::MAX);
+        let error = result.unwrap_err();
+        assert!(error.is_host_exhausted());
+        assert_eq!(
+            error.to_string(),
+            "pty open failed: errno -6 in call 5 (5 attempts)"
+        );
+        assert_eq!(waits, [10, 20, 40, 80]);
     }
 
     const DEFAULT: Option<&str> = Some("ko_KR.UTF-8");

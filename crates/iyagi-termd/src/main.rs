@@ -461,7 +461,7 @@ fn init_logging(
     use tracing_subscriber::prelude::*;
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "iyagi_termd_lib=info,iyagi_termd=info".into());
+        .unwrap_or_else(|_| "iyagi_termd_lib=info,iyagi_termd=info,term_pty=warn".into());
     let stderr_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
 
     let mut file_dir_error: Option<(std::path::PathBuf, String)> = None;

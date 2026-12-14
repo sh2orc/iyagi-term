@@ -1517,6 +1517,9 @@ pub fn start(
                                 }
                             }
                             Err(e) => {
+                                // Not saved: back to the front, for the next retry.
+                                journal_stash_bytes += stash_item_len(&item);
+                                journal_stash.push_front(item);
                                 if journal_error_is_fatal(&e) {
                                     journal_fatal = true;
                                 }

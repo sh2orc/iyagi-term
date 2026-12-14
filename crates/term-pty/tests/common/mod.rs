@@ -12,10 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Locate the term-fixture binary. `cargo test -p term-pty` does not build
-/// sibling binaries, so we probe the usual target layouts; tests SKIP with
-/// a clear message when it is absent (build it with
-/// `cargo build -p term-fixture`).
-pub fn locate_fixture() -> Option<PathBuf> {
+/// sibling binaries, so we probe the usual target layouts. A missing fixture
+/// fails the test: a skip would be counted as a pass.
+pub fn locate_fixture() -> PathBuf {
     let name = if cfg!(windows) {
         "term-fixture.exe"
     } else {
@@ -31,7 +30,10 @@ pub fn locate_fixture() -> Option<PathBuf> {
     candidates.push(manifest.join("../../../target/debug").join(name));
     candidates.push(manifest.join("../target/debug").join(name));
     candidates.push(manifest.join("../../target/release").join(name));
-    candidates.into_iter().find(|p| p.is_file())
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .expect("term-fixture binary missing; run cargo build -p term-fixture first")
 }
 
 // ---------------------------------------------------------------------------

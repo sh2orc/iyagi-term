@@ -1,7 +1,7 @@
 //! Real-PTY integration tests (Windows ConPTY on this host; the same tests
 //! exercise Unix ptys on CI). The term-fixture binary is located from the
 //! workspace target dir — build it first with `cargo build -p term-fixture`
-//! (tests skip with a clear message when it is missing).
+//! (tests fail with that message when it is missing).
 
 mod common;
 
@@ -155,10 +155,7 @@ fn collect_output(events: &[ActorEvent]) -> Vec<u8> {
 
 #[test]
 fn actor_delivers_fragmented_output_without_losing_records_between_idle_rounds() {
-    let Some(fixture) = common::locate_fixture() else {
-        eprintln!("SKIP: term-fixture binary not found (cargo build -p term-fixture)");
-        return;
-    };
+    let fixture = common::locate_fixture();
     struct ChannelSink(std::sync::mpsc::Sender<ActorEvent>);
     impl OutputSink for ChannelSink {
         fn can_send(&self) -> bool {
@@ -211,10 +208,7 @@ fn actor_delivers_fragmented_output_without_losing_records_between_idle_rounds()
 
 #[test]
 fn pty_echo_round_trip_resize_and_exit_polling() {
-    let Some(fixture) = common::locate_fixture() else {
-        eprintln!("SKIP: term-fixture binary not found (cargo build -p term-fixture)");
-        return;
-    };
+    let fixture = common::locate_fixture();
     let pty = spawn_fixture(&fixture, &["echo"]);
 
     // Still running before we do anything.
@@ -260,10 +254,7 @@ fn pty_echo_round_trip_resize_and_exit_polling() {
 
 #[test]
 fn actor_echo_session_outputs_in_order_and_resizes() {
-    let Some(fixture) = common::locate_fixture() else {
-        eprintln!("SKIP: term-fixture binary not found (cargo build -p term-fixture)");
-        return;
-    };
+    let fixture = common::locate_fixture();
     let pty = Arc::new(spawn_fixture(&fixture, &["echo"]));
     let events = Arc::new(Mutex::new(Vec::new()));
     let blocked = Arc::new(AtomicBool::new(false));
@@ -395,10 +386,7 @@ fn actor_echo_session_outputs_in_order_and_resizes() {
 
 #[test]
 fn actor_root_exit_drains_and_finalizes_with_code_zero() {
-    let Some(fixture) = common::locate_fixture() else {
-        eprintln!("SKIP: term-fixture binary not found (cargo build -p term-fixture)");
-        return;
-    };
+    let fixture = common::locate_fixture();
     let pty = Arc::new(spawn_fixture(
         &fixture,
         &["exit", "--code", "0", "--delay-ms", "100"],
@@ -430,10 +418,7 @@ fn actor_root_exit_drains_and_finalizes_with_code_zero() {
 
 #[test]
 fn actor_drain_timeout_forces_finalize_with_descendants_remaining() {
-    let Some(fixture) = common::locate_fixture() else {
-        eprintln!("SKIP: term-fixture binary not found (cargo build -p term-fixture)");
-        return;
-    };
+    let fixture = common::locate_fixture();
     let pty = Arc::new(spawn_fixture(
         &fixture,
         &["exit", "--code", "0", "--delay-ms", "100"],
@@ -492,10 +477,7 @@ fn actor_cancel_works_even_with_full_control_mailbox() {
             self.journal.append_resize(cols, rows)
         }
     }
-    let Some(fixture) = common::locate_fixture() else {
-        eprintln!("SKIP: term-fixture binary not found (cargo build -p term-fixture)");
-        return;
-    };
+    let fixture = common::locate_fixture();
     // Long-running child so nothing finalizes on its own.
     let pty = Arc::new(spawn_fixture(
         &fixture,
@@ -547,10 +529,7 @@ fn actor_cancel_works_even_with_full_control_mailbox() {
 
 #[test]
 fn actor_cancel_during_starting_runs_cleanup_hook() {
-    let Some(fixture) = common::locate_fixture() else {
-        eprintln!("SKIP: term-fixture binary not found (cargo build -p term-fixture)");
-        return;
-    };
+    let fixture = common::locate_fixture();
     let pty = Arc::new(spawn_fixture(
         &fixture,
         &["exit", "--code", "0", "--delay-ms", "60000"],
@@ -574,10 +553,7 @@ fn actor_cancel_during_starting_runs_cleanup_hook() {
 
 #[test]
 fn actor_blocked_sink_lags_cursor_but_journal_keeps_moving() {
-    let Some(fixture) = common::locate_fixture() else {
-        eprintln!("SKIP: term-fixture binary not found (cargo build -p term-fixture)");
-        return;
-    };
+    let fixture = common::locate_fixture();
     let pty = Arc::new(spawn_fixture(&fixture, &["echo"]));
     let events = Arc::new(Mutex::new(Vec::new()));
     let blocked = Arc::new(AtomicBool::new(true)); // sink starts blocked
@@ -656,10 +632,7 @@ impl DescendantWatch for UnknownWatch {
 /// the session.
 #[test]
 fn actor_unknown_descendant_count_keeps_draining_until_cancel() {
-    let Some(fixture) = common::locate_fixture() else {
-        eprintln!("SKIP: term-fixture binary not found (cargo build -p term-fixture)");
-        return;
-    };
+    let fixture = common::locate_fixture();
     let pty = Arc::new(spawn_fixture(
         &fixture,
         &["exit", "--code", "0", "--delay-ms", "100"],
@@ -969,10 +942,7 @@ impl JournalSink for FlakyJournal {
 
 #[test]
 fn actor_transient_journal_failure_degrades_then_recovers_in_order() {
-    let Some(fixture) = common::locate_fixture() else {
-        eprintln!("SKIP: term-fixture binary not found (cargo build -p term-fixture)");
-        return;
-    };
+    let fixture = common::locate_fixture();
     let pty = Arc::new(spawn_fixture(&fixture, &["echo"]));
     let events = Arc::new(Mutex::new(Vec::new()));
     let journal = Arc::new(Mutex::new(FlakyJournal {
@@ -1083,10 +1053,7 @@ impl JournalSink for BudgetRefusingJournal {
 /// budget frees, and later output keeps flowing.
 #[test]
 fn actor_global_budget_refusal_is_transient_and_intake_resumes() {
-    let Some(fixture) = common::locate_fixture() else {
-        eprintln!("SKIP: term-fixture binary not found (cargo build -p term-fixture)");
-        return;
-    };
+    let fixture = common::locate_fixture();
     let pty = Arc::new(spawn_fixture(&fixture, &["echo"]));
     let events = Arc::new(Mutex::new(Vec::new()));
     let journal = Arc::new(Mutex::new(BudgetRefusingJournal {
@@ -1122,11 +1089,11 @@ fn actor_global_budget_refusal_is_transient_and_intake_resumes() {
     assert!(refused.is_some(), "the refusal surfaces as journal_error");
     let recovered = handle.wait_status(Duration::from_secs(10), |s| s.journal_error.is_none());
     assert!(recovered.is_some(), "the retry clears the degradation");
-    let wait_for = |needle: &[u8]| {
+    let wait_for = |needle: &[u8], times: usize| {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let seen = collect_output(&events.lock().expect("sink lock"));
-            if seen.windows(needle.len()).any(|w| w == needle) {
+            if seen.windows(needle.len()).filter(|w| *w == needle).count() >= times {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -1135,13 +1102,19 @@ fn actor_global_budget_refusal_is_transient_and_intake_resumes() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
+    // The terminal's echo AND the program's copy: the first retry is refused
+    // too, and must not lose the output it could not save.
+    let copies = if cfg!(unix) { 2 } else { 1 };
     assert!(
-        wait_for(b"budget-one"),
+        wait_for(b"budget-one", copies),
         "stashed output lands after the retry"
     );
     // Intake never stopped: later output is journaled and delivered.
     handle.write_input("b2", b"budget-two\n").expect("write");
-    assert!(wait_for(b"budget-two"), "the session keeps reading its PTY");
+    assert!(
+        wait_for(b"budget-two", 1),
+        "the session keeps reading its PTY"
+    );
     assert_eq!(handle.status().journal_error, None);
     let records = journal.lock().expect("journal lock").inner.records.clone();
     let mut last = 0;
@@ -1212,10 +1185,7 @@ impl JournalSink for SharedCadence {
 /// until the tick's due time instead of relying on a flusher thread.
 #[test]
 fn actor_flushes_a_buffered_tail_at_the_tick_deadline() {
-    let Some(fixture) = common::locate_fixture() else {
-        eprintln!("SKIP: term-fixture binary not found (cargo build -p term-fixture)");
-        return;
-    };
+    let fixture = common::locate_fixture();
     let pty = Arc::new(spawn_fixture(&fixture, &["echo"]));
     let journal = SharedCadence::default();
     let mut config = SessionActorConfig::new(SessionId::generate(), 80, 24, pty);
@@ -1274,10 +1244,7 @@ fn actor_flushes_a_buffered_tail_at_the_tick_deadline() {
 /// reader chunk unparks the actor.
 #[test]
 fn actor_idle_session_parks_and_still_echoes_promptly() {
-    let Some(fixture) = common::locate_fixture() else {
-        eprintln!("SKIP: term-fixture binary not found (cargo build -p term-fixture)");
-        return;
-    };
+    let fixture = common::locate_fixture();
     let pty = Arc::new(spawn_fixture(&fixture, &["echo"]));
     let journal = SharedCadence::default();
     let (tx, rx) = std::sync::mpsc::channel();

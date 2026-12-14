@@ -24,6 +24,12 @@
 - [ ] **R5 초안의 안전한 전송 계약을 완성한다.** 이 작업 전에는 `summary.draft_send`가 항상 거부됐다. 오래된 초안 확인과 PTY 쓰기 사이의 경쟁을 서버에서 안전하게 해결할 수 있는지 설계하고, 해결되기 전에는 차단과 우회 금지를 유지한다. LLM이 PTY에 직접 입력하는 경로는 만들지 않는다.
   - 완료 기준: 사람의 명시적 전송 이전에는 PTY에 입력이 없고, 출력 변화·권한 변경·연결 단절·모호한 응답에서도 오래된 초안이나 중복 입력이 실행되지 않는다. 사람의 전송과 실기기 동작을 별도로 검증한다.
   - 2026-12-11 현황: PTY 쓰기 직전에 출력 순번과 입력 권한을 확인하는 보호된 쓰기로 구현했다(설계 §8, §13 기록). 실제 PTY·데몬 통합 시험과 브라우저(목업 데몬) 시험으로 전송 전 무입력, 출력 변화·권한 변경 거절, 같은 요청의 재기록 없음, 자동 재시도와 일반 입력 우회 없음을 확인했다. 실기기에서의 사람 전송은 확인하지 못해 완료로 표시하지 않는다.
+  - 2026-12-14 보완(서버 계약의 빈틈): 모호한 응답 뒤 같은 `input_id`로 다시 보내도 절대 두 번 쓰이지 않아야 한다. 그런데 멱등 기록이 최근 256개 `input_id`짜리 링 하나를 일반 입력과 초안 전송이 같이 쓰고 있었다(`input.rs`). 사람이 256번 타이핑하면 초안 `input_id`가 축출되어, 응답을 못 받은 재요청이 "처음 보는 요청"이 되어 초안이 다시 쓰였다.
+    - 고친 것: `InputDedup`을 일반 입력용 링과 검토된 쓰기용 링으로 나눴다(`begin_guarded`·`complete_guarded`·`unknown_guarded`·`refused_guarded`·`abort_guarded`). 중복 id는 어느 경로로 다시 와도 재생한다. `actor.rs`의 `enqueue_checked`와 writer가 검토된 청크를 검토 링에 기록한다.
+    - 시험: `input.rs` 단위 3개(일반 입력이 초안을 축출하지 않음, 경로가 달라도 같은 id는 재생, 검토 링은 검토 id만 축출), `term-pty` 통합 `a_retried_draft_replays_after_ordinary_typing`, 실제 데몬·PTY 통합 `a_retried_draft_is_never_written_twice_after_ordinary_typing`(초안을 보낸 뒤 `session.input`을 512번 보내고 같은 `input_id`를 다시 보낸다).
+    - 결과: `cargo test -p term-pty` 전체와 데몬 `summary_draft_guard`·`idempotency`·`input_ordering`이 통과했다. 고친 네 파일의 `rustfmt --edition 2021 --check`와 `git diff --check`가 통과했다.
+    - 변이: `begin_guarded`가 일반 링만 쓰게 되돌리면 새 단위 시험 3개, PTY 통합 시험, 데몬 통합 시험이 모두 실패했다. 복원 뒤 sha256으로 원본과 같음을 확인했다. 이 변이는 기록 쪽을 그대로 둔 절반 변이라 기존 시험 4개(PTY 3, 데몬 1)도 함께 실패했다.
+    - 남은 것: 검토 링도 256칸이라 초안 256개가 지나면 가장 오래된 초안 id는 축출된다(일반 입력으로는 밀리지 않는다). 실기기에서의 사람 전송은 여전히 확인하지 못했으므로 완료로 표시하지 않는다.
 - [x] **미전송 초안 보존의 남은 한계를 줄인다.** 비동기 저장 완료 전 종료와 같은 저장소를 쓰는 여러 창의 동시 편집을 조사한다. 웹뷰 저장소 삭제나 기기 분실 시 보장할 수 없는 범위는 사용자에게 정확히 표시한다.
   - 완료 기준: 종료·저장 실패·동시 편집을 재현하는 시험과 복구 동작 또는 명확한 손실 안내가 있다.
   - 2026-12-11 완료: 터미널별 기록과 최신 편집 우선, 저장 실패 시 재시도, 종료 전 최대 1초 저장 대기와 화면이 숨겨질 때 재시도, 읽기 실패 시 그 실행의 저장 중단, 손상 기록 폐기와 안내, 이전 형식 이전을 구현하고 단위 시험과 Chrome·WebKit의 실제 IndexedDB 시험으로 재현했다(설계 §8, §13 기록). 강제 종료나 1초 안에 끝나지 않은 저장, 웹뷰 데이터 삭제, 기기 분실은 보장하지 않으며 화면에 표시한다.
@@ -1858,6 +1864,29 @@
     - 통합 시험은 세 사유만 만든다. `cooldown`·`other-writer`·`guard-suspended`·`session-gone`·`initializing`은 실제 데몬에서 만들지 않았고, `blocked_reason` 단위 시험으로만 확인했다.
     - 화면 문구가 없는 사유 코드가 새로 생기면 예전처럼 "낡은 초안"으로 표시된다. 서버가 새 사유를 낼 때마다 `AutomationDraftReview.tsx`의 `guard` 표를 함께 고쳐야 한다.
     - 실행 중인 데몬과 설치된 앱은 이 변경 전 빌드다(재시작하지 않았다).
+
+- [x] **AI가 `max_tokens`를 받지 않아 요청을 거절해도 다시 보내지 않고 멈추고, 화면이 원인과 해결 방법을 알린다. 규칙의 AI 호출 예산은 직접 재개할 때만 갱신된다는 것도 함께 알린다.** 2026-12-14, 앱 단위 시험(Vitest 6개 파일)과 타입 검사. 실제 AI API·실제 데몬·실제 앱(Tauri)에서는 보지 않았다.
+  - 문제: `automation.reason.ai-rejected`와 `context.rejected`는 "AI API가 요청을 받지 않습니다", "AI 제공자가 요청을 거부했습니다"라고만 알렸다. `max_tokens`(출력 길이 상한)를 받지 않는 모델·주소로 자동 입력을 돌리면 4xx 거절이 나는데, 화면에서 원인과 해결 방법을 알 수 없었다. 예산 문구(`automation.budget.hint`, `automation.reason.ai-budget`)에도 예산이 시간 경과나 데몬 재시작으로 갱신되지 않는다는 말이 없었다.
+  - 먼저 확인한 것(코드 읽기): 자동 재전송은 이미 없다. `writer.rs:2422-2446`의 `status_failure`는 4xx를 `FailureKind::Rejected`로 가르고, 이 실패는 `retry: false`이며 대체 모델로 넘어가지 않는다(`may_fallback`). `mod.rs:4383-4401`은 대상을 `ai-rejected`로 멈추고 다음 실행 시각은 `ai-quota`에만 준다. 다시 시작하려면 AI 연결을 바꾸거나(`reconnect_ai`, `mod.rs:1156-1164`) 직접 재개해야 한다. 예산은 `AutomationAction::Resume`일 때만 잠금을 잡아(`mod.rs:5166-5167`) `renew`한다(`mod.rs:5486-5493`, `providers.rs:156-164`). 그래서 이번에 고친 것은 안내 문구뿐이고 데몬·계약·화면 컴포넌트는 바꾸지 않았다.
+  - 고친 것(`src/i18n/sections/automation.ts`, 4개 키 × 한국어·영어):
+    - `automation.reason.ai-rejected`(ko 729, en 1956): 원인에 주소·모델·크레딧·`max_tokens`를 함께 적고, "`max_tokens`(출력 길이 상한)를 받지 않는 모델·주소라면 그 값을 받는 모델로 바꾸세요"를 덧붙였다.
+    - `context.rejected`(ko 273, en 1502): 미리보기 승인 화면용. 같은 안내에 "바꾼 뒤 다시 미리보고 승인하세요"를 덧붙였다.
+    - `automation.budget.hint`(ko 611, en 1838): "예산은 시간이 지나도 데몬을 다시 시작해도 갱신되지 않고, 직접 재개할 때만 {limit}회로 다시 시작합니다."
+    - `automation.reason.ai-budget`(ko 727, en 1954): "자동으로 갱신되지 않습니다 — 직접 재개할 때만 새 예산으로 이어갑니다."
+  - 시도했다가 되돌린 것: 대상·기록의 `detail`로 `max_tokens` 거절을 판별해 전용 문구(`automation.reason.ai-max-tokens`, `context.maxTokens`)를 보이게 하는 방법을 먼저 구현했다(호출부 4곳과 시험 4개 포함). 그러나 현 데몬은 거절 원인을 싣지 않는다. `writer.rs:950-960`의 `Trace::chat`이 오류 시 `failure.message`를 "provider rejected the request"로 바꾸고, `api_error`(`writer.rs:2601-2619`)는 본문에서 `/error/message`·`/error`·`/message`·`/detail`만 뽑아 `param` 이름이 빠진다. 미리보기 승인 경로는 `mod.rs:3763-3770`이 `detail`을 비우고, 상태 응답(`context.rs:72-100`)에도 `detail`이 없다. 판별이 걸리지 않으므로 코드와 i18n 키를 모두 되돌렸다. 이 canned 문구는 커밋 `87ddf32`(v0.1.35에 포함)에서 들어왔으므로 0.1.34 이하 데몬에서만 원문이 실린다.
+  - 시험:
+    - `automationSpec.test.ts:336`: 한국어·영어 `automation.reason.ai-rejected`·`context.rejected`가 `max_tokens`를 포함하고, 한국어는 "다시 보내지", 영어는 "resending"/"resend"를 포함하며, 두 언어가 서로 다른지 본다. 예산 문구는 한국어 "재개", 영어 "Resume"를 포함하는지 본다.
+    - `AutomationPage.dom.test.tsx:6743`: `detail: "provider rejected the request"`인 `ai-rejected` 멈춘 대상의 `.automation-phase`가 `t("automation.reason.ai-rejected")`와 `max_tokens`를 포함하는지 본다.
+    - 기존 "한도 복구 시각" 시험의 null 목록에 `{ phase: "paused", reason_code: "ai-budget", next_fire_at_ms: 1234 }`를 추가했다(예산 소진에는 복구 시각이 없다).
+  - 결과: 관련 6개 파일 621개 통과(`automationSpec` 52, `automationStore` 59, `AutomationRecovery` 1, `ContextReview` 18, `i18n` 32, `AutomationPage` 459). `npx tsc --noEmit` 오류 0, 고친 세 소스 파일과 이 문서의 `git diff --check` 종료 코드 0. 전체 Vitest는 재현 가능한 캐시(`target/debug/incremental` 13G와 vite/vitest 캐시)만 정리한 뒤 501개 파일 5,340개가 모두 통과했다(실패 0, 74.27초, 종료 코드 0). 공유 작업 트리에서 돌렸으므로 다른 세션의 미커밋 변경(`AutomationPage.tsx`·`VirtualizedRuleList.tsx`, 17:22~17:23)과 함께 실행된 결과다.
+  - 변이 2종(백업 → 변이 → 시험 → `cp -p` 복원 → `cmp` → 백업 삭제): i18n의 `max_tokens` 6곳을 `maxTokens`로 바꾸면 새 시험 2개만 실패하고 506개가 통과했다. 예산 문구에서 "직접 재개할 때만"과 "only Resume continues"를 바꾸면 `automationSpec`의 새 시험 1개만 실패하고 51개가 통과했다. 복원 뒤 sha256이 변이 전과 같음을 확인했다.
+  - 남은 위험:
+    - 원인을 판별하지 않으므로 주소·모델·크레딧 등 다른 거절에도 같은 `max_tokens` 안내가 보인다.
+    - 원인을 구분하려면 데몬이 거절 원문(최소한 `param` 이름)을 `detail`에 실어야 한다. 이는 서버·계약 변경이라 이번 범위에서 하지 않았다.
+    - 원문은 "연결 확인" 화면에서 볼 수 있다. `probe`(`writer.rs:721-747`)도 `max_tokens`가 든 요청을 보내고 실패 시 `failure.message`를 그대로 돌려주며, 화면은 `automation.ai.test.failed`에 그 문구를 그대로 넣는다(`AutomationPage.tsx:296-299`, `3304-3309`). 그 화면에는 판별 안내를 넣지 않았다.
+    - 멈춘 `ai-rejected` 대상에는 수동 "다시 시도" 단추가 남는다(`canRetryAiTarget`, `AutomationPage.tsx:164-171`). 자동 재전송은 없지만 사람이 누르면 같은 거절이 다시 난다.
+    - 예산이 데몬 재시작 뒤에도 남는다는 것은 코드 읽기로만 확인했다.
+    - 설치된 앱은 다시 빌드해야 들어간다. 데몬은 바꾸지 않았으므로 다시 시작하지 않아도 된다.
 
 ## 확인된 기존 로컬 근거
 

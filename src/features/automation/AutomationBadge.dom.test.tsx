@@ -98,6 +98,9 @@ it("AI 작성·검토·초안 상태를 현재 터미널에만 알리고 전환 
   show({ ...rule, spec: protectedSpec });
   expect(status()).toBe("build · 초안 작성 중");
   expect(review()).toBeNull();
+  show({ ...rule, spec: { ...protectedSpec, full_access: true, submit: false } });
+  expect(status()).toContain("build · AI 작성 중 · 입력 후 Enter");
+  expect(review()).toBeNull();
   show({ ...rule, status: "paused", targets: [{ ...rule.targets[0], reason_code: "ai-review-writing" }] });
   expect(status()).toBe("build · 초안 작성 중");
   expect(review()).toBeNull();

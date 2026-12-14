@@ -2,12 +2,13 @@ import { act } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { MessageComposer } from "./MessageComposer";
 import { MessageRecovery } from "./MessageRecovery";
+import { PendingMessages } from "./PendingMessages";
 import { getMessageJournal, messageScope, setMessageJournalForTests } from "./messageJournal";
 import { resetMessageDraftsForTests } from "./messageSubmission";
 import { uploadTextArtifact } from "./artifactUpload";
 import { t, useI18nStore } from "../../i18n";
 import { RpcClientError } from "../daemon/client";
-import { click, fakeMessage, fakeMission, flushAsync, installMockClient, memoryMessageJournalForTests, renderUi, resetAllMissionState, seedStore, setValue } from "./testSupport";
+import { click, fakeMessage, fakeMission, fakeTask, flushAsync, installMockClient, memoryMessageJournalForTests, renderUi, resetAllMissionState, seedStore, setValue } from "./testSupport";
 
 beforeEach(resetAllMissionState);
 
@@ -148,6 +149,94 @@ it("다른 창의 미확인 요청을 덮어쓰지 않고 복원하며 이 창�
   click(s.button(ui)); await flushAsync(12);
   expect(send).toHaveBeenCalledTimes(1); expect(send).toHaveBeenCalledWith(other);
   expect(s.input(ui).value).toBe("이 창의 새 초안"); expect(s.input(ui).disabled).toBe(false); ui.unmount();
+});
+
+it("현재 미션의 수신자만 모으고, 다른 창의 요청 확인 뒤 이 창의 초안과 나머지 항목을 유지한다", async () => {
+  const s = await setup(), journal = getMessageJournal();
+  const task = fakeTask(s.mission.id, "running");
+  seedStore({ missions: [s.mission], tasks: [task], messages: [s.source] });
+  const onOpen = vi.fn(), list = vi.spyOn(journal, "list");
+  const ui = renderUi(<><PendingMessages missionId={s.mission.id} onOpen={onOpen} />{s.render()}</>);
+  try {
+    await flushAsync();
+    expect(ui.container.querySelector("details")).toBeNull();
+    setValue(s.input(ui), "이 창의 미전송 초안");
+    expect(list).toHaveBeenCalledTimes(1);
+    const ref = await uploadTextArtifact(s.client, "다른 창의 요청", { missionId: s.mission.id });
+    const request = { request_id: crypto.randomUUID(), mission_id: s.mission.id, expected_revision: s.mission.revision,
+      target_task_id: null, body_ref: ref };
+    await journal.save(request);
+    await journal.save({ ...request, request_id: crypto.randomUUID(), target_task_id: task.id });
+    await journal.save({ ...request, request_id: crypto.randomUUID(), supersedes_message_id: s.source.id });
+    await journal.save({ ...request, request_id: crypto.randomUUID(), mission_id: s.mission.id + "-other" });
+    const read = vi.spyOn(s.client, "artifactRead"), send = vi.spyOn(s.client, "missionMessage");
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    await flushAsync();
+    const summary = () => ui.container.querySelector("summary")!;
+    expect(summary().textContent).toBe(t("missions.pending.count", { count: 3 }));
+    click(summary());
+    const rows = () => [...ui.container.querySelectorAll("li button")].map(b => b.textContent);
+    expect(rows()).toContain(task.title);
+    expect(read).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    click([...ui.container.querySelectorAll("li button")].find(b => b.textContent === t("missions.workspace.lead"))!);
+    await flushAsync();
+    expect(onOpen).toHaveBeenCalledWith({ taskId: null, sourceId: null });
+    expect(s.input(ui).value).toBe("다른 창의 요청");
+    expect(s.input(ui).disabled).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+    click(s.button(ui)); await flushAsync(10);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(request);
+    expect(summary().textContent).toBe(t("missions.pending.count", { count: 2 }));
+    expect(rows()).not.toContain(t("missions.workspace.lead"));
+    expect(rows()).toContain(task.title);
+    expect(s.input(ui).value).toBe("이 창의 미전송 초안");
+  } finally { ui.unmount(); }
+});
+
+it("목록을 연 뒤 다른 창에서 확인된 항목을 선택하면 초안을 유지하고 목록에서 제거한다", async () => {
+  const s = await setup(), journal = getMessageJournal();
+  const ui = renderUi(<><PendingMessages missionId={s.mission.id} onOpen={vi.fn()} />{s.render()}</>);
+  try {
+    await flushAsync();
+    setValue(s.input(ui), "아직 전송하지 않은 내용");
+    const request = { request_id: crypto.randomUUID(), mission_id: s.mission.id, expected_revision: s.mission.revision,
+      target_task_id: null, body_ref: s.source.body_ref };
+    await journal.save(request);
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    await flushAsync();
+    click(ui.container.querySelector("summary")!);
+    await journal.forget(request);
+    const send = vi.spyOn(s.client, "missionMessage");
+    click(ui.container.querySelector("li button")!);
+    await flushAsync();
+    expect(ui.container.querySelector("details")).toBeNull();
+    expect(s.input(ui).value).toBe("아직 전송하지 않은 내용");
+    expect(s.input(ui).disabled).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+  } finally { ui.unmount(); }
+});
+
+it("복구 목록 재조회가 끝난 뒤 늦게 온 이전 결과를 무시하고, 읽기 실패는 다시 시도할 수 있다", async () => {
+  const s = await setup(), journal = getMessageJournal();
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  vi.spyOn(journal, "list").mockImplementationOnce(async () => {
+    await gate;
+    return { recipients: [{ taskId: null, sourceId: null }], invalid: 0 };
+  }).mockRejectedValueOnce(new Error("storage unavailable"));
+  const ui = renderUi(<PendingMessages missionId={s.mission.id} onOpen={vi.fn()} />);
+  try {
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    await flushAsync();
+    expect(ui.container.querySelector("summary")?.textContent).toBe(t("missions.pending.failed"));
+    await act(async () => { finish(); });
+    expect(ui.container.querySelector("summary")?.textContent).toBe(t("missions.pending.failed"));
+    click(ui.container.querySelector("button")!);
+    await flushAsync();
+    expect(ui.container.querySelector("details")).toBeNull();
+  } finally { ui.unmount(); }
 });
 
 it("본문 해시가 달라지면 내용을 표시하지 않고 원래 요청 참조로 응답만 확인한다", async () => {

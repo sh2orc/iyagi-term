@@ -15,7 +15,7 @@ import { createStore, useStore, type StoreApi } from "zustand";
 import { shallow } from "zustand/shallow";
 import { useI18n } from "../../i18n";
 import { useCompositionKeys } from "../../app/useCompositionKeys";
-import { confirmationKeys, dismissConfirmation, showConfirmation } from "../../app/dialogFocus";
+import { confirmationKeys, dismissConfirmation, modalControls, showConfirmation } from "../../app/dialogFocus";
 import { FieldReview } from "./FieldReview";
 import { ContextReview } from "./ContextReview";
 import { CommitReview } from "./CommitReview";
@@ -386,6 +386,18 @@ function focusInAutomation(field: HTMLElement | null | undefined) {
   if (!field) return;
   field.focus({ preventScroll: true });
   scrollInAutomation(field);
+}
+
+// WebKit은 일반 Tab으로 단추를 건너뛸 수 있다. 초점이 실제로 이동할 때만
+// 기본 동작을 막아 목록 양 끝에서는 브라우저가 다음 영역으로 나가게 한다.
+function stepTab(event: ReactKeyboardEvent<HTMLElement>, stops: HTMLElement[], start?: HTMLElement | null) {
+  const target = event.target as HTMLElement;
+  const index = stops.indexOf(target);
+  if (index < 0 && target !== start) return;
+  const next = stops[index + (event.shiftKey ? -1 : 1)];
+  if (!next) return;
+  next.focus();
+  if (document.activeElement === next) event.preventDefault();
 }
 
 /**
@@ -769,7 +781,6 @@ export function AutomationPage({ client, handoffController }: {
   const ruleSort = useAutomationStore(s => s.ruleSort);
   const ruleSearchRef = useRef<HTMLInputElement>(null);
   const sideRef = useRef<HTMLElement>(null);
-  const lastReview = useRef<HTMLElement | null>(null);
   const [savedRule, setSavedRule] = useState<string | null>(null);
   const [createdSchedule, setCreatedSchedule] = useState<string | null>(null);
   const focusSaved = useRef(false);
@@ -798,54 +809,60 @@ export function AutomationPage({ client, handoffController }: {
     setCreatedSchedule(null);
     focusInAutomation(status);
   }, [busy, createdSchedule, scheduleItems]);
-  const { reviewCount, hasPartial, draftCount } = useMemo(() => {
-    let pending = 0;
-    let partial = 0;
-    let drafts = 0;
-    for (const rule of rules) {
+  const orderedRules = useMemo(() => {
+    if (ruleSort === "priority") return rules;
+    return [...rules].sort((a, b) => ruleSort === "name"
+      ? ruleTitle(a.spec, t).localeCompare(ruleTitle(b.spec, t), language)
+      : b.created_at_ms === a.created_at_ms ? 0 : b.created_at_ms < a.created_at_ms ? -1 : 1);
+  }, [rules, ruleSort, t, language]);
+
+  // 머리글의 개수와 이동 순서는 같은 목록을 쓴다. 검색에 가려졌거나 아직
+  // 가상 목록에 그리지 않은 대상도 포함하고, 한 행에서는 본문 다음에 커밋이 온다.
+  const { reviews, drafts, hasPartial } = useMemo(() => {
+    const reviews: RuleJump[] = [];
+    const drafts: RuleJump[] = [];
+    let hasPartial = false;
+    for (const rule of orderedRules) {
       for (const target of rule.targets) {
-        if (target.progress?.commit) pending++;
-      }
-      if (rule.status === "ended") continue;
-      for (const target of rule.targets) {
-        if (isPartialRecovery(target)) partial++;
-        else if (rule.status === "active" && isPendingReview(target)) pending++;
-        // 데몬이 쓴 초안은 승인 대기 수에 들지 않아, 초안이 준비됐는데 머리글은 0건으로 나왔다.
-        else if (isDraftReady(rule, target)) drafts++;
+        const ruleId = rule.rule_id;
+        const sessionId = target.session_id;
+        if (rule.status !== "ended" && isPartialRecovery(target)) {
+          hasPartial = true;
+          reviews.push({ ruleId, sessionId, kind: "partial-recovery" });
+        } else if (rule.status === "active" && isPendingReview(target)) {
+          reviews.push({ ruleId, sessionId, kind: "pending-review" });
+        } else if (isDraftReady(rule, target)) {
+          drafts.push({ ruleId, sessionId, kind: "draft-ready" });
+        }
+        if (target.progress?.commit && client?.automationCommit) {
+          reviews.push({ ruleId, sessionId, kind: "commit-review" });
+        }
       }
     }
-    return { reviewCount: pending + partial, hasPartial: partial > 0, draftCount: drafts };
-  }, [rules]);
-  const lastDraft = useRef<HTMLElement | null>(null);
-  const jumpToDraft = () => {
-    // 검색에 가려진 초안도 찾아간다. 초점은 대상 행에 두어 Enter가 곧바로 복사로 이어지지 않게 한다.
+    return { reviews, drafts, hasPartial };
+  }, [orderedRules, client?.automationCommit]);
+  const reviewCount = reviews.length;
+  const draftCount = drafts.length;
+  const lastJump = useRef<Partial<Record<"review" | "draft", RuleJump>>>({});
+  const [jump, setJump] = useState<RuleJumpRequest | null>(null);
+  const jumpFocus = useRef<{ trigger: HTMLButtonElement; body: HTMLElement; scope: HTMLElement } | null>(null);
+  const finishJump = useCallback((trigger: HTMLButtonElement, body?: HTMLElement | null) => {
+    const scope = body?.closest<HTMLElement>(".automation-commit, .automation-target");
+    jumpFocus.current = body && scope && document.activeElement === body ? { trigger, body, scope } : null;
+    setJump(null);
+  }, []);
+  const jumpTo = (group: "review" | "draft", trigger: HTMLButtonElement) => {
+    const items = group === "review" ? reviews : drafts;
+    const last = lastJump.current[group];
+    const previous = last ? items.findIndex(item => item.ruleId === last.ruleId
+      && item.sessionId === last.sessionId && item.kind === last.kind) : -1;
+    const next = items[previous + 1] ?? items[0];
+    if (!next) return;
+    lastJump.current[group] = next;
     setRuleQuery("");
     setRuleStatusFilter("all");
     setConfirmDelete(null);
-    requestAnimationFrame(() => {
-      const rows = Array.from(sideRef.current?.querySelectorAll<HTMLElement>("[data-draft-ready]") ?? []);
-      const previous = rows.findIndex(node => node === lastDraft.current);
-      const next = rows[previous + 1] ?? rows[0];
-      if (!next) return;
-      lastDraft.current = next;
-      focusInAutomation(next);
-    });
-  };
-  const jumpToReview = () => {
-    // 검색에 가려진 제안도 찾아간다. 초점은 지시문에 두어 Enter가 승인으로 이어지지 않게 한다.
-    setRuleQuery("");
-    setRuleStatusFilter("all");
-    setConfirmDelete(null);
-    requestAnimationFrame(() => {
-      const texts = Array.from(sideRef.current?.querySelectorAll<HTMLElement>(
-        "[data-pending-review], [data-partial-recovery], [data-commit-review]",
-      ) ?? []);
-      const previous = texts.findIndex(node => node === lastReview.current);
-      const next = texts[previous + 1] ?? texts[0];
-      if (!next) return;
-      lastReview.current = next;
-      focusInAutomation(next);
-    });
+    setJump({ ...next, trigger });
   };
   // 터미널 이름표는 목록 검색(대상 터미널 이름으로 찾기)에서도 쓰므로 필터보다 먼저 만든다.
   const labels = useMemo(() => terminalLabels(live), [live]);
@@ -857,20 +874,19 @@ export function AutomationPage({ client, handoffController }: {
   );
   const ruleSearch = ruleQuery.trim().toLowerCase();
   const visibleRules = useMemo(() => {
-    const filtered = ruleStatusFilter === "all" ? rules : rules.filter(rule => ruleFilterStatus(rule) === ruleStatusFilter);
+    const filtered = ruleStatusFilter === "all" ? orderedRules : orderedRules.filter(rule => ruleFilterStatus(rule) === ruleStatusFilter);
     const terms = ruleSearch.split(/\s+/).filter(Boolean);
-    const matching = terms.length === 0 ? filtered : filtered.filter((rule) => {
+    return terms.length === 0 ? filtered : filtered.filter((rule) => {
       const { spec } = rule;
       // 대상 터미널 이름으로도 찾는다 — 화면에서 본 터미널로 규칙을 찾는 일이 더 잦다.
       const text = [ruleTitle(spec, t), spec.text, spec.writer?.goal, ...(spec.steps ?? []),
         ...rule.targets.map(target => labelFor(target.session_id))].join(" ").toLowerCase();
       return terms.every(term => text.includes(term));
     });
-    if (ruleSort === "priority") return matching;
-    return [...matching].sort((a, b) => ruleSort === "name"
-      ? ruleTitle(a.spec, t).localeCompare(ruleTitle(b.spec, t), language)
-      : b.created_at_ms === a.created_at_ms ? 0 : b.created_at_ms < a.created_at_ms ? -1 : 1);
-  }, [rules, ruleStatusFilter, ruleSort, ruleSearch, t, language, labelFor]);
+  }, [orderedRules, ruleStatusFilter, ruleSearch, t, labelFor]);
+  useLayoutEffect(() => {
+    if (jump && !visibleRules.some(rule => rule.rule_id === jump.ruleId)) finishJump(jump.trigger);
+  }, [jump, visibleRules, finishJump]);
   // 쓰다 만 폼으로 돌아오면 고치던 규칙은 세부 설정부터 펼쳐 둔다.
   const [advancedOpen, setAdvancedOpen] = useState(() => useAutomationStore.getState().draft?.editingRuleId != null);
   const [error, setError] = useState<string | null>(null);
@@ -1590,7 +1606,8 @@ export function AutomationPage({ client, handoffController }: {
           }
           if (requestId) acknowledgeFire(ruleId, requestId);
           if (action === "fire_now" && !fireAbort(fires.getState(), key)?.signal.aborted) {
-            flashToast(t(updated.spec.writer?.policy ? "automation.safe.request" : updated.spec.protected && updated.spec.writer ? "automation.toast.composeNow" : "automation.toast.fireNow"));
+            flashToast(t(specFullAccess(updated.spec) ? "automation.toast.fireNow" : updated.spec.writer?.policy
+              ? "automation.safe.request" : updated.spec.protected && updated.spec.writer ? "automation.toast.composeNow" : "automation.toast.fireNow"));
           }
         } catch (err) {
           // 응답 유실은 거절이 아니다. run의 읽기 전용 목록 갱신에서 같은 ID를 확인한다.
@@ -1961,32 +1978,42 @@ export function AutomationPage({ client, handoffController }: {
   );
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    const target = event.target as HTMLElement;
+    const entry = jumpFocus.current;
+    const inJump = entry && entry.body.isConnected && entry.trigger.isConnected && entry.scope.contains(target);
     if (event.key === "Tab" && !event.defaultPrevented && !isImeKey(event) &&
         !event.altKey && !event.ctrlKey && !event.metaKey) {
-      // WebKit은 Tab으로 버튼을 건너뛸 수 있다. 복귀 단추와 실행 줄 사이에서만
-      // DOM 순서대로 이동하고 양 끝에서는 브라우저가 다음 영역으로 나가게 한다.
-      const from = event.target as HTMLElement;
-      if (!from.closest(".automation-return, .automation-run-bar")) return;
+      if (useWorkbenchStore.getState().modal !== null) return;
+      if (inJump) {
+        const following = modalControls(entry.scope).filter(control =>
+          (entry.body.compareDocumentPosition(control) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+        stepTab(event, [entry.body, ...following]);
+        return;
+      }
+      const header = target.closest<HTMLElement>(".automation-header");
+      if (header && (reviewCount || draftCount)) {
+        stepTab(event, modalControls(header), headingRef.current);
+        if (event.defaultPrevented) return;
+      }
+      if (!target.closest(".automation-return, .automation-run-bar")) return;
       const bar = event.currentTarget.querySelector<HTMLElement>(".automation-run-bar");
       const back = event.currentTarget.querySelector<HTMLElement>(".automation-return");
       if (!bar || !back || getComputedStyle(bar).display === "none") return;
-      const stops = [back, ...bar.querySelectorAll<HTMLElement>("select:not(:disabled), button:not(:disabled)")];
-      const index = stops.indexOf(from);
-      const next = index < 0 ? undefined : stops[index + (event.shiftKey ? -1 : 1)];
-      if (next) {
-        next.focus();
-        if (document.activeElement === next) event.preventDefault();
-      }
+      stepTab(event, [back, ...bar.querySelectorAll<HTMLElement>("select:not(:disabled), button:not(:disabled)")]);
       return;
     }
     if (event.key !== "Escape" || isImeKey(event) || event.defaultPrevented || event.repeat) return;
     if (useWorkbenchStore.getState().modal !== null) return;
-    const target = event.target as HTMLElement;
     event.preventDefault();
     // 입력 칸의 Esc는 칸에서 빠져나오기만 한다 — 고치던 폼을 한 번에 잃지 않게. 한 번 더 누르면 나간다.
-    if (target.matches("input, textarea, select")) {
+    if (target.matches("input, textarea, select") && !(inJump && target.matches('input[type="checkbox"]'))) {
       target.blur();
       headingRef.current?.focus();
+      return;
+    }
+    if (inJump) {
+      jumpFocus.current = null;
+      entry.trigger.focus();
       return;
     }
     // 열린 기록 안에서 누른 Esc는 해당 행만 닫는다. 이미 보이는 제목은 움직이지 않는다.
@@ -2084,14 +2111,15 @@ export function AutomationPage({ client, handoffController }: {
   const isOnce = form.trigger === "once";
   // 고급 설정이 접혀 있어도 언제 초안을 알리는지 보이게 한다("한 번"은 이 설정을 쓰지 않는다).
   // FULL ACCESS 규칙은 승인 대기를 만들지 않는다 — 초안 검토 안내도 띄우지 않는다.
-  const needsApproval = wantsAi && form.protected && !form.fullAccess;
+  const fullAccessActive = form.fullAccess && form.trigger !== "manual_context" && !isOnce;
+  const needsApproval = wantsAi && form.protected && !fullAccessActive;
   const agentSummary = isOnce ? null
     : form.agentMode === "anyAi" ? (needsApproval ? "automation.review.waits" : "automation.form.agentsSummary.waits")
       : form.agentMode === "any" && (form.targetKind === "all"
         || live.some((terminal) => terminal.agent !== null && form.sessionIds.includes(terminal.sessionId)))
         ? (needsApproval ? "automation.review.any" : "automation.form.agentsSummary.any") : null;
   const inputMode = needsApproval ? "automation.ai.approvalMode"
-    : form.submit ? "automation.ai.directMode" : "automation.ai.insertMode";
+    : fullAccessActive || form.submit ? "automation.ai.directMode" : "automation.ai.insertMode";
   const staleEdit = useMemo(() => editedRule && form.editBase && (form.editBase.writer || editedRule.spec.writer)
     && editChanged(form.editBase, editedRule.spec), [editedRule, form.editBase]);
   const submitNotice = saving ? "automation.form.saving"
@@ -2146,7 +2174,7 @@ export function AutomationPage({ client, handoffController }: {
           <div className="automation-presets">
             <button type="button" onClick={() => {
               setFullAccessConfirm(false);
-              update({ fullAccess: true });
+              update({ fullAccess: true, submit: true });
             }}>
               {t("automation.form.fullAccess.enable")}
             </button>
@@ -2165,7 +2193,7 @@ export function AutomationPage({ client, handoffController }: {
   );
   const safetyToggles = (
     <>
-      {protection}
+      {!fullAccessActive && protection}
       {fullAccess}
     </>
   );
@@ -2175,7 +2203,10 @@ export function AutomationPage({ client, handoffController }: {
     ? creationFailure : null;
 
   return (
-    <main className="automation-page" aria-labelledby="automation-title" {...compositionKeys} onKeyDown={onKeyDown}>
+    <main className="automation-page" aria-labelledby="automation-title" {...compositionKeys} onKeyDown={onKeyDown}
+      onFocusCapture={event => {
+        if (jumpFocus.current && !jumpFocus.current.scope.contains(event.target)) jumpFocus.current = null;
+      }}>
       <header className="automation-header">
         <div>
           <h1 id="automation-title" ref={headingRef} tabIndex={-1}>
@@ -2192,13 +2223,13 @@ export function AutomationPage({ client, handoffController }: {
             {t("automation.list.title")}
           </button>
           {reviewCount > 0 && (
-            <button type="button" className="automation-review-jump" onClick={jumpToReview}
+            <button type="button" className="automation-review-jump" onClick={event => jumpTo("review", event.currentTarget)}
               title={t(hasPartial ? "automation.review.checkInputHint" : "automation.review.jumpHint")}>
               {t(hasPartial ? "automation.review.checkInput" : "automation.review.jump", { n: reviewCount })}
             </button>
           )}
           {draftCount > 0 && (
-            <button type="button" className="automation-review-jump" onClick={jumpToDraft}
+            <button type="button" className="automation-review-jump" onClick={event => jumpTo("draft", event.currentTarget)}
               title={t("automation.review.draftJumpHint")}>
               {t("automation.review.draftJump", { n: draftCount })}
             </button>
@@ -2614,7 +2645,8 @@ export function AutomationPage({ client, handoffController }: {
               <label className="automation-check">
                 <input
                   type="checkbox"
-                  checked={form.submit}
+                  checked={fullAccessActive || form.submit}
+                  disabled={fullAccessActive}
                   onChange={(event) => update({ submit: event.target.checked })}
                 />
                 {t("automation.form.submit")}
@@ -2774,7 +2806,7 @@ export function AutomationPage({ client, handoffController }: {
               <small className="automation-hint">{t("automation.form.endAt.hint")}</small>
             </fieldset>
             <p className="automation-always-on">
-              {t(form.protected ? "automation.form.protected.hint" : "automation.form.alwaysOn")}
+              {t(!fullAccessActive && form.protected ? "automation.form.protected.hint" : "automation.form.alwaysOn")}
             </p>
             <div className="automation-field">
               <label className="automation-label" htmlFor="automation-name">
@@ -3001,11 +3033,13 @@ export function AutomationPage({ client, handoffController }: {
           ) : visibleRules.length === 0 ? (
             <p className="automation-empty">{t(ruleStatusFilter !== "all" ? "automation.list.noFilterMatches" : "automation.list.noMatches")}</p>
           ) : (
-            <VirtualizedRuleList rules={visibleRules} focusRule={focusRuleStatus}
+            <VirtualizedRuleList rules={visibleRules} focusRule={focusRuleStatus} revealRuleId={jump?.ruleId}
               label={t("automation.list.title")} hint={t("automation.list.keyboardHint")}
               hintId="automation-rules-keyboard-hint"
               renderRule={(rule, index) => (
                 <RuleCard
+                  jump={jump?.ruleId === rule.rule_id ? jump : null}
+                  onJumpDone={finishJump}
                   virtualPosition={index + 1}
                   virtualSetSize={visibleRules.length}
                   recoveryId={pendingKeys.has(ruleErrorKey(rule.rule_id)) ? undefined : recoveries.get(rule.rule_id)}
@@ -4034,11 +4068,37 @@ function isDraftReady(rule: AutomationRule, target: AutomationTargetState): bool
 type ReviewInput = (ruleId: string, sessionId: string, reviewId: string, action: "approve" | "reject",
   submit: boolean, feedback?: AutomationFeedback, riskConfirmed?: boolean) => Promise<void>;
 
+function RuleCallBudget({ remaining, limit }: NonNullable<AutomationRuleSnapshot["call_budget"]>) {
+  const { t } = useI18n();
+  const label = t("automation.budget.remaining", { remaining, limit });
+  return (
+    <details className="automation-call-budget" data-low={remaining * 10 <= limit || undefined}>
+      <summary>
+        <span role="meter" aria-label={t("automation.budget.label")} aria-valuetext={label}
+          aria-valuemin={0} aria-valuemax={limit} aria-valuenow={remaining}
+          style={{ backgroundSize: `${remaining / limit * 100}% 100%` }}>
+          {label}
+        </span>
+      </summary>
+      <p>{t("automation.budget.hint", { limit })}</p>
+    </details>
+  );
+}
+
+type RuleJump = {
+  ruleId: string;
+  sessionId: string;
+  kind: "pending-review" | "partial-recovery" | "commit-review" | "draft-ready";
+};
+type RuleJumpRequest = RuleJump & { trigger: HTMLButtonElement };
+
 const RuleCard = memo(function RuleCard(props: {
+  jump: RuleJumpRequest | null;
+  onJumpDone: (trigger: HTMLButtonElement, body?: HTMLElement | null) => void;
   client: AutomationPageClient | null;
   searchRef: RefObject<HTMLInputElement>;
   leafBySession: ReadonlyMap<string, string>;
-  rule: AutomationRule;
+  rule: AutomationRuleSnapshot;
   processing?: ReadonlyMap<string, AutomationRule | null>;
   editing: boolean;
   /** 화면을 연 터미널을 보는 규칙 — 표시하고 처음 한 번 보이는 곳으로 스크롤한다. */
@@ -4075,7 +4135,15 @@ const RuleCard = memo(function RuleCard(props: {
   onDelete: (rule: AutomationRule) => void;
 }): JSX.Element {
   const { t, language } = useI18n();
-  const { rule, searchRef, current } = props;
+  const { rule, searchRef, current, jump, onJumpDone } = props;
+  const budget = rule.spec.writer && rule.status !== "ended" ? rule.call_budget : undefined;
+  // Approval and recovery targets retain their own reasons. Only older snapshots
+  // need a history lookup, since that event can be cleared or fall off the page.
+  const legacyBudgetPause = useAutomationStore(s => !budget && rule.status === "paused" && !!rule.spec.writer
+    && s.history.some(event => event.rule_id === rule.rule_id && event.session_id == null
+      && event.change === "paused" && event.reason_code === "ai-budget" && event.at_ms >= rule.updated_at_ms));
+  const showBudgetPause = rule.status === "paused" && (budget?.remaining === 0 || legacyBudgetPause)
+    && !rule.targets.some(target => target.reason_code === "ai-budget");
   const cardRef = useRef<HTMLLIElement | null>(null);
   const statusRef = useRef<HTMLOutputElement>(null);
   const statusId = useId();
@@ -4108,9 +4176,9 @@ const RuleCard = memo(function RuleCard(props: {
     () => end == null ? null : new Date().toDateString() + (Date.now() >= end), () => null);
   const now = Date.now();
   const canResume = props.canResume && (end == null || end > now);
-  const compose = spec.protected && spec.writer;
+  const compose = !specFullAccess(spec) && spec.protected && spec.writer;
   const manual = spec.trigger.kind === "manual_context";
-  const mayAuto = !manual && (spec.writer?.policy?.safety?.low === "auto" ||
+  const mayAuto = !manual && !specFullAccess(spec) && (spec.writer?.policy?.safety?.low === "auto" ||
     (!!spec.writer?.policy && new Set(rule.targets.map(row => row.config_version)).size > 1));
   const firstDraft = !manual && !mayAuto && props.justCreated && !!compose && rule.status === "active" && props.canFireNow
     && rule.targets.every(target => !target.review_status && target.fires === 0 && target.phase === "watching");
@@ -4132,13 +4200,12 @@ const RuleCard = memo(function RuleCard(props: {
     }
     if (draft || props.error || rule.status !== "active") followDraft.current = false;
   }, [rule, props.busy, props.error]);
-  const fireLabel = t(spec.writer?.policy?.safety?.low === "auto" ? "automation.safe.run" : compose ? "automation.list.composeNow" : "automation.list.fireNow");
+  const fireLabel = t(!specFullAccess(spec) && spec.writer?.policy?.safety?.low === "auto" ? "automation.safe.run" : compose ? "automation.list.composeNow" : "automation.list.fireNow");
   const title = ruleTitle(spec, t);
   const actionLabel = (action: string) => `${action} · ${title}`;
   const recoveryHintId = useId();
   const [checkingFire, setCheckingFire] = useState(false);
-  const snapshot: AutomationRuleSnapshot = rule;
-  const revision = snapshot.rule_revision;
+  const revision = rule.rule_revision;
   const recoveryId = props.recoveryId;
   const outcome = recoveryId ? fireOutcome(rule.targets, recoveryId) : null;
   const scopeHintId = useId();
@@ -4153,6 +4220,21 @@ const RuleCard = memo(function RuleCard(props: {
     : mayAuto && rule.status === "active" ? t("automation.safe.runHint") : null;
   const hasCommit = rule.targets.some(target => target.progress?.commit);
   const [resultsOpen, setResultsOpen] = useState(hasCommit);
+  useLayoutEffect(() => {
+    if (!jump) return;
+    if (jump.kind === "commit-review" && rule.status === "ended" && hasCommit && !resultsOpen) {
+      setResultsOpen(true);
+      return;
+    }
+    // Enter가 승인·전송·복사로 이어지지 않도록 요청한 행의 본문에만 초점을 둔다.
+    const row = document.getElementById(`automation-target-${jump.ruleId}-${jump.sessionId}`);
+    const marker = `[data-${jump.kind}]`;
+    const body = row && cardRef.current?.contains(row)
+      ? row.matches(marker) ? row : row.querySelector<HTMLElement>(marker)
+      : null;
+    focusInAutomation(body);
+    onJumpDone(jump.trigger, body);
+  }, [jump, onJumpDone, rule.status, hasCommit, resultsOpen]);
   const target =
     spec.target.kind === "all"
       ? t("automation.list.targetsAll")
@@ -4166,7 +4248,7 @@ const RuleCard = memo(function RuleCard(props: {
         ? t("automation.list.agentsAnyAi")
         : t("automation.list.agentsOnly", { names: spec.agents.map((agent) => agentDisplayName(agent)).join(", ") });
   const fullText = outgoingFullText(spec);
-  const submitMark = spec.submit && (spec.text !== "" || spec.steps != null || spec.writer != null) ? " ⏎" : null;
+  const submitMark = (spec.submit || specFullAccess(spec)) && (spec.text !== "" || spec.steps != null || spec.writer != null) ? " ⏎" : null;
   const trigger = triggerSummary(spec.trigger, t);
   // 이름이 없어도 복구 위치를 읽을 때 작성 목표나 보낼 문장을 반복하지 않는다.
   const ruleLabel = spec.name.trim() || trigger;
@@ -4175,8 +4257,8 @@ const RuleCard = memo(function RuleCard(props: {
     spec.priority != null && spec.priority !== 0 ? t("automation.list.priority", { value: spec.priority }) : null,
     target,
     agents,
-    t(spec.protected === true ? "automation.protection.on" : "automation.protection.off"),
-    specFullAccess(spec) ? t("automation.protection.fullAccess") : null,
+    t(specFullAccess(spec) ? "automation.protection.fullAccess"
+      : spec.protected === true ? "automation.protection.on" : "automation.protection.off"),
     spec.writer?.policy ? [t("automation.ver.title"), auditText(spec.writer.policy.model),
       t(`automation.ver.value.${spec.writer.policy.threshold}`)].join(" · ") : null,
     spec.writer?.policy?.safety ? policySummary(spec.writer.policy.safety, t) : null,
@@ -4229,6 +4311,13 @@ const RuleCard = memo(function RuleCard(props: {
       ))}
     </ul>
   ) : null;
+  // 기본은 한 줄 요약이다 — 대상 줄·안내·동작은 눌러서 본다. 삭제 확인 중에는 접지 않는다.
+  const [expanded, setExpanded] = useState(false);
+  // 머리글의 바로가기가 가리키는 동안은 접지 않는다 — 접힌 요소는 초점을 받을 수 없다.
+  const open = expanded || props.confirmingDelete || !!jump;
+  const attentionCount = rule.targets.filter(target =>
+    (target.phase === "held" && holdNeedsAttention(target.reason_code))
+    || RETRY_FAILURE_REASONS.has(target.reason_code ?? "")).length + (recoveryId ? 1 : 0);
   return (
     <li
       ref={attachCard}
@@ -4236,7 +4325,7 @@ const RuleCard = memo(function RuleCard(props: {
       tabIndex={props.error || recoveryId || rule.targets.some(t => t.reason_code === "edit-review") ? -1 : undefined}
       aria-label={recoveryId ? ruleLabel : undefined}
       aria-describedby={[props.error && statusId, recoveryId && outcome && recoveryHintId].filter(Boolean).join(" ") || undefined}
-      className={`automation-rule status-${rule.status}${props.editing ? " editing" : ""}${props.current ? " current" : ""}`}
+      className={`automation-rule status-${rule.status}${props.editing ? " editing" : ""}${props.current ? " current" : ""}${open ? "" : " collapsed"}`}
       aria-current={props.current || undefined}
       aria-posinset={props.virtualPosition}
       aria-setsize={props.virtualSetSize}
@@ -4251,6 +4340,15 @@ const RuleCard = memo(function RuleCard(props: {
         <strong className="automation-rule-title" title={title}>
           {title}
         </strong>
+        {!open && (
+          <span className="automation-rule-summary">
+            {rule.targets.length > 0
+              ? t("automation.list.targetsCount", { n: rule.targets.length })
+              : t("automation.list.noTargets")}
+            {attentionCount > 0 ? ` · ${t("automation.list.needsAttention", { n: attentionCount })}` : ""}
+            {props.error ? ` · ${t("automation.list.hasError")}` : ""}
+          </span>
+        )}
         <div className="automation-rule-actions">
           {aiConnectionBlocked && props.onOpenForm ? (
             <button type="button" title={t("automation.list.fixConnectionHint")} onClick={e => props.onOpenForm?.(rule, "edit", e.currentTarget, true)} aria-label={actionLabel(t("automation.list.fixConnection"))}>
@@ -4278,7 +4376,7 @@ const RuleCard = memo(function RuleCard(props: {
               {t("automation.list.resume")}
             </button>
           ) : null}
-          {revision && rule.status === "active" && spec.writer && !draftsOnly(rule)
+          {revision && rule.status === "active" && spec.writer && !specFullAccess(spec) && !draftsOnly(rule)
             && rule.targets.some(target => target.in_flight && target.reason_code === "ai-writing") ? (
             <button type="button" disabled={props.busy || props.verifying} aria-label={actionLabel(t("automation.list.pauseForReview"))}
               onClick={() => props.onPauseForReview(rule.rule_id, revision)}>
@@ -4310,6 +4408,11 @@ const RuleCard = memo(function RuleCard(props: {
             {props.confirmingDelete ? t("automation.list.deleteConfirm") : t("automation.list.delete")}
           </button>
         </div>
+        <button type="button" className="automation-collapse-toggle" aria-expanded={open}
+          aria-label={`${t(open ? "automation.list.collapse" : "automation.list.expand")} · ${title}`}
+          onClick={() => setExpanded(!open)}>
+          {t(open ? "automation.list.collapse" : "automation.list.expand")}
+        </button>
       </div>
       {props.error ? (
         <p className="automation-error" role="alert" aria-label={title}>
@@ -4317,9 +4420,12 @@ const RuleCard = memo(function RuleCard(props: {
         </p>
       ) : null}
       {!props.error && firstDraft && <p id={statusId} className="automation-safety-summary">{t("automation.review.first")}</p>}
-      {snapshot.recovered_approval && (
+      {showBudgetPause && (
+        <p className="automation-safety-summary" role="status">{t("automation.reason.ai-budget")}</p>
+      )}
+      {rule.recovered_approval && (
         <p className="automation-safety-summary" role="status" aria-atomic="true">
-          {t(`automation.recovered.${snapshot.recovered_approval}`)}
+          {t(`automation.recovered.${rule.recovered_approval}`)}
         </p>
       )}
       {spec.writer && <AiCompletion targets={rule.targets} name={spec.name} labelFor={props.labelFor} />}
@@ -4370,6 +4476,7 @@ const RuleCard = memo(function RuleCard(props: {
       )}
       {scopeHint && <p id={scopeHintId} className="automation-safety-summary" role="status">{scopeHint}</p>}
       <div className="automation-rule-meta">
+        {budget && <RuleCallBudget {...budget} />}
         {meta.join(" · ")}
         {/* 가려진 내용이 있으면 펼쳐 전체를 본다(마우스를 올려도 된다). summary는 키보드·터치·
             보조 기술이 연다 — 편집을 열지 않으니 폼에 있는 초안은 그대로다. */}
@@ -4753,7 +4860,7 @@ const TargetRow = memo(function TargetRow(props: {
       || state.reason_code === "ai-input-cancelled" || state.reason_code === "ai-input-changed"
       || state.reason_code === "ai-focus-changed");
   const interrupted = props.ruleStatus === "active" && interruptionToken(state);
-  const reason = suspended && state.reason_code !== "left-unsent"
+  const reason = suspended && state.reason_code !== "left-unsent" && state.reason_code !== "ai-budget"
     ? t(state.review_status === "pending" ? "automation.target.reviewPaused" : "automation.target.rulePaused")
     : targetReason;
   const phaseText = !suspended && state.retryQueued
@@ -4951,13 +5058,25 @@ const TargetRow = memo(function TargetRow(props: {
       ? reviewed ? "notifications.action.copyReviewedDraft" : "notifications.action.reviewDraft"
       : "notifications.action.copyDraft";
   const actionLabel = (action: string) => t("automation.draft.actionFor", { action, target: props.label });
+  // 기본은 한 줄(터미널·단계·횟수)이다 — 초안·검토·근거는 눌러서 본다.
+  // 검토·복구·커밋·초안이 있는 행은 접지 않는다: 바로가기와 승인 단추가 가려지면 안 된다.
+  const needsAction = reviewPending || partialRecovery || !!state.progress?.commit || aiDraftReady || attention;
+  const [expanded, setExpanded] = useState(false);
+  const open = needsAction || expanded;
   return (
     <li data-cooldown={isCoolingDown(state) || undefined}
       data-draft-ready={(aiDraftReady && props.ruleStatus !== "ended") || undefined}
       id={`automation-target-${props.ruleId}-${state.session_id}`} tabIndex={-1}
       aria-labelledby={phaseId}
       aria-describedby={aiDraftReady ? `${phaseId}-draft` : undefined}
-      className={`automation-target phase-${phase}${attention ? " attention" : ""}${state.reason_code === "ai-duplicate" || state.reason_code === "ai-no-step" ? " repeat-held" : ""}`}>
+      className={`automation-target phase-${phase}${attention ? " attention" : ""}${state.reason_code === "ai-duplicate" || state.reason_code === "ai-no-step" ? " repeat-held" : ""}${open ? "" : " collapsed"}`}>
+      {!needsAction && (
+        <button type="button" className="automation-collapse-toggle" aria-expanded={open}
+          aria-label={actionLabel(t(open ? "automation.list.collapse" : "automation.list.expand"))}
+          onClick={() => setExpanded(!open)}>
+          {t(open ? "automation.list.collapse" : "automation.list.expand")}
+        </button>
+      )}
       {props.leafId ? (
         <button type="button" className="automation-target-name" onClick={() => revealSession(state.session_id)}>
           {props.label}
@@ -5203,7 +5322,7 @@ const TargetRow = memo(function TargetRow(props: {
         {t("automation.commit.index")}
       </span>}
       {state.progress?.commit && props.client?.automationCommit && (
-        <CommitReview key={state.progress.commit.id} client={props.client}
+        <CommitReview key={state.progress.commit.id} client={props.client} context={context}
           delegated={props.delegateCommits}
           proposal={state.progress.commit} ruleId={props.ruleId} sessionId={state.session_id}
           disabled={props.busy || !!state.in_flight || props.executionBlocked || !!props.scopeHintId} />
@@ -5319,8 +5438,10 @@ function OnceRow(props: {
   const { t, language } = useI18n();
   const { item } = props;
   const pending = item.status === "pending" || item.status === "firing";
+  // 기본은 한 줄 요약이다 — 긴 명령은 눌러서 전체를 본다.
+  const [expanded, setExpanded] = useState(false);
   return (
-    <li className={`automation-once-row status-${item.status}`}>
+    <li className={`automation-once-row status-${item.status}${expanded ? " expanded" : ""}`}>
       <span className="automation-once-status" tabIndex={-1} data-schedule-status={item.schedule_id}>
         {t(scheduleStatusKey(item.status, item.reason_code))}
       </span>
@@ -5340,6 +5461,12 @@ function OnceRow(props: {
           {t("schedule.list.cancel")}
         </button>
       ) : null}
+      <button type="button" className="automation-collapse-toggle" aria-expanded={expanded}
+        aria-label={`${t(expanded ? "automation.list.collapse" : "automation.list.expand")} · ${props.label}`}
+        onClick={() => setExpanded(!expanded)}>
+        {t(expanded ? "automation.list.collapse" : "automation.list.expand")}
+      </button>
+      {expanded ? <code className="automation-once-full">{item.command}</code> : null}
     </li>
   );
 }
@@ -5529,7 +5656,8 @@ function HistoryRetry({ entry, label, live, onRetry }: {
           <h3 id={id}>{t("automation.history.retryTitle", { target: label })}</h3>
           <p id={id + "-mode"}>
             {t("automation.history.retryHint", { rule: auditText(ruleTitle(review.spec, t)) })}{" "}
-            {t(review.spec.writer?.policy?.safety?.low === "auto" ? "automation.safe.runHint" : review.spec.protected ? "automation.ai.approvalMode"
+            {t(specFullAccess(review.spec) ? "automation.ai.directMode"
+              : review.spec.writer?.policy?.safety?.low === "auto" ? "automation.safe.runHint" : review.spec.protected ? "automation.ai.approvalMode"
               : review.spec.submit ? "automation.ai.directMode" : "automation.ai.insertMode")}
           </p>
           <button type="button" aria-keyshortcuts="Escape" onClick={cancel}>{t("automation.history.cancel")}</button>
@@ -5578,8 +5706,10 @@ const HistoryRow = memo(function HistoryRow(props: {
   const text = entry.text != null && entry.text !== "" ? entry.text : null;
   const useDetail = expanded && !!entry.detail?.trim() && (entry.change === "failed" || !text?.trim());
   const result = useDetail ? entry.detail : text;
+  // 기본은 한 줄(시각·변경·규칙·대상·사유)이다 — 입력 내용과 근거는 눌러서 본다.
+  const [open, setOpen] = useState(false);
   return (
-    <li className={`automation-history-row change-${entry.change}`}>
+    <li className={`automation-history-row change-${entry.change}${open ? "" : " collapsed"}`}>
       <span id={rowId + "-time"} className="automation-history-time">{time}</span>
       <span id={rowId + "-change"} className="automation-history-change">{t(decision ? `automation.review.${decision}` : historyStatus(entry) === "pending" ? "automation.history.state.pending" : changeKey(entry.change))}</span>
       {props.ruleName !== undefined ? (
@@ -5675,6 +5805,11 @@ const HistoryRow = memo(function HistoryRow(props: {
           {entry.detail}
         </span>
       ) : null}
+      <button type="button" className="automation-collapse-toggle" aria-expanded={open}
+        aria-label={`${t(open ? "automation.list.collapse" : "automation.list.expand")} · ${name} · ${time}`}
+        onClick={() => setOpen(!open)}>
+        {t(open ? "automation.list.collapse" : "automation.list.expand")}
+      </button>
     </li>
   );
 }, (prev, next) =>

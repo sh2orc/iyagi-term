@@ -605,6 +605,13 @@ pub enum AutomationRecovery {
     Inserted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationCallBudget {
+    pub remaining: u32,
+    pub limit: u32,
+}
+
 /// 규칙과 같은 잠금에서 읽은 버전. execution_revision은 재시작 후에도 증가하는 십진 문자열이다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -629,6 +636,10 @@ pub struct AutomationRuleSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub applied_draft_key: Option<String>,
+    // Rule-wide reservations, including in-flight attempts. Never infer from PTY deliveries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub call_budget: Option<AutomationCallBudget>,
 }
 
 /// `automation.create`·`automation.update` result.

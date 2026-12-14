@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useReducer, useState } from "react";
 import { create } from "zustand";
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 import type { Mission } from "../../generated/Mission";
@@ -11,7 +11,7 @@ import { MISSION_TEXT_MAX_BYTES, uploadTextArtifact } from "./artifactUpload";
 import { getMissionClient } from "./clientAccess";
 import { useMissionStore } from "./store";
 import { errorText, newRequestId, isDeterministicIntegration } from "./viewUtils";
-import { getMessageJournal, messageScope, PendingMessageConflict, readPendingMessageBody } from "./messageJournal";
+import { getMessageJournal, messageScope, PendingMessageConflict, readPendingMessageBody, type PendingRecipients } from "./messageJournal";
 import { missionError } from "./errors";
 
 // 데몬 오류는 다른 작업 화면처럼 사람 문장으로 — 원문 "REVISION_CONFLICT: expected revision…"이 한국어 화면에도 그대로 보였다.
@@ -27,7 +27,41 @@ const EMPTY: Draft = { text: "", busy: false, ready: false, error: null };
 const UNUSED: Draft = { ...EMPTY, ready: true };
 
 // Draft text stays in memory. Only a frozen request's metadata is journaled.
-const useDraftStore = create<{ entries: Record<string, Draft> }>(() => ({ entries: {} }));
+const useDraftStore = create<{ entries: Record<string, Draft>; receiptRevision: number }>(() => ({ entries: {}, receiptRevision: 0 }));
+
+/** Read the index on entry, after a send settles, or when returning from another window.
+ * A keystroke must never enumerate the journal or load an artifact. */
+export function usePendingRecipients(missionId: string) {
+  const revision = useDraftStore(s => s.receiptRevision);
+  const [retry, reload] = useReducer((n: number) => n + 1, 0);
+  const [result, setResult] = useState<(PendingRecipients & { failed: boolean })>();
+  useEffect(() => {
+    window.addEventListener("focus", reload);
+    return () => window.removeEventListener("focus", reload);
+  }, []);
+  useEffect(() => {
+    let current = true;
+    async function read() {
+      let stored: PendingRecipients = { recipients: [], invalid: 0 };
+      let failed = false;
+      try { stored = await getMessageJournal().list(missionId); }
+      catch { failed = true; }
+      if (!current) return;
+      const recipients = new Map(stored.recipients.map(r => [messageScope(missionId, r.taskId, r.sourceId), r]));
+      // A failed persistent write still leaves a locked attempt in this window.
+      for (const [scope, draft] of Object.entries(useDraftStore.getState().entries)) {
+        const p = draft.attempt?.params;
+        if (p?.mission_id === missionId && !draft.busy) {
+          recipients.set(scope, { taskId: p.target_task_id, sourceId: p.supersedes_message_id ?? null });
+        }
+      }
+      setResult({ recipients: [...recipients.values()], invalid: stored.invalid, failed });
+    }
+    void read();
+    return () => { current = false; };
+  }, [missionId, revision, retry]);
+  return { result, reload };
+}
 
 export function useMessageDraft(missionId: string, taskId: string | null, sourceId: string | null = null, enabled = true): Draft {
   const key = messageScope(missionId, taskId, sourceId);
@@ -50,17 +84,22 @@ async function adoptPending(key: string, params: MissionMessageParams, deferredT
     [key]: { ...s.entries[key], text, attempt: { ...attempt, text }, busy: false, operation: undefined, error } } } : s);
 }
 
-export async function restoreMessageDraft(missionId: string, taskId: string | null, sourceId: string | null = null): Promise<void> {
+export async function restoreMessageDraft(missionId: string, taskId: string | null, sourceId: string | null = null, recheck = false): Promise<void> {
   const key = messageScope(missionId, taskId, sourceId);
   const draft = useDraftStore.getState().entries[key] ?? EMPTY;
-  if (draft.ready || draft.operation) return;
+  // Another window may have reserved this slot since the composer was opened.
+  if (draft.operation || (draft.ready && (!recheck || draft.attempt?.params))) return;
   const operation = newRequestId();
-  useDraftStore.setState(s => ({ entries: { ...s.entries, [key]: { ...draft, operation, error: null } } }));
+  useDraftStore.setState(s => ({ entries: { ...s.entries, [key]: { ...draft, ready: false, operation, error: null } } }));
   try {
     const pending = await getMessageJournal().load(key);
     if (useDraftStore.getState().entries[key]?.operation !== operation) return;
     if (pending) await adoptPending(key, pending, draft.text);
-    else useDraftStore.setState(s => ({ entries: { ...s.entries, [key]: { ...draft, ready: true, operation: undefined, error: null } } }));
+    else useDraftStore.setState(s => ({
+      entries: { ...s.entries, [key]: { ...draft, ready: true, operation: undefined, error: null } },
+      // A different window may have resolved the selected receipt since the index was read.
+      receiptRevision: recheck ? s.receiptRevision + 1 : s.receiptRevision,
+    }));
   } catch (cause) {
     useDraftStore.setState(s => s.entries[key]?.operation === operation ? { entries: { ...s.entries,
       [key]: { ...s.entries[key], operation: undefined, error: messageErrorText(cause) } } } : s);
@@ -176,6 +215,7 @@ export async function submitMessage(mission: Mission, task: Task | null, source?
     } else update({ attempt, error: messageErrorText(cause) });
   } finally {
     update({ busy: false, operation: undefined });
+    useDraftStore.setState(s => ({ receiptRevision: s.receiptRevision + 1 }));
   }
 }
 

@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use term_contracts::ids::SessionId;
+use term_contracts::session::limits::INPUT_DEDUP_ENTRIES;
 use term_pty::actor::{
     start, ActorError, InputReply, JournalSink, MemJournal, MemRecordKind, SessionActorConfig,
     SessionActorHandle,
@@ -373,4 +374,48 @@ fn guarded_write_sees_output_still_waiting_in_the_kernel() {
         GuardedAttempt::Refused(GuardRefusal::NotAllowed)
     );
     pty.close();
+}
+
+/// A retried reviewed send must replay even after the person kept typing:
+/// ordinary input rotates in its own ring and cannot evict the draft's id, so
+/// an ambiguous answer (connection drop, `INPUT_OUTCOME_UNKNOWN`) can never
+/// turn a retry into a second write (R5).
+#[test]
+fn a_retried_draft_replays_after_ordinary_typing() {
+    let (handle, journal, join) =
+        shell("stty -echo; echo READY; while read line; do echo \"GOT:$line\"; done");
+    journal.wait_for("READY");
+    let reviewed = journal.settle(Duration::from_millis(200));
+
+    let reply = handle
+        .write_input_guarded_await("draft-1", b"hello\r", reviewed, || true, WINDOW)
+        .expect("quiet terminal accepts the reviewed draft");
+    assert_eq!(reply, InputReply::Written { bytes: 6 });
+    journal.wait_for("GOT:hello");
+
+    // The person keeps typing: twice the ids the ring remembers.
+    for i in 0..(INPUT_DEDUP_ENTRIES * 2) {
+        handle
+            .write_input_await(&format!("key-{i}"), b"x", WINDOW)
+            .expect("ordinary input");
+    }
+
+    // The answer never arrived and the client sends the same id again.
+    let replay = handle
+        .write_input_guarded_await("draft-1", b"hello\r", u64::MAX, || true, WINDOW)
+        .expect("duplicate id replays");
+    assert_eq!(
+        replay,
+        InputReply::Replayed {
+            outcome: InputOutcome::Accepted(6)
+        }
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        journal.text().matches("GOT:hello").count(),
+        1,
+        "a retried draft is never written twice: {:?}",
+        journal.text()
+    );
+    finish(handle, &journal, join);
 }

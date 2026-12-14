@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { confirmationKeys } from "../../app/dialogFocus";
 import { useCompositionKeys } from "../../app/useCompositionKeys";
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
@@ -112,20 +112,28 @@ export function reviewedDraftStatus(code: string | null | undefined, language: k
   }
 }
 
+// The recovery shortcut can also lead to an inline row. Only advertise a
+// dialog for a reviewable draft, without reading the terminal during render.
+export function draftReviewSource(rule: AutomationRuleSnapshot, target: AutomationRuleSnapshot["targets"][number]) {
+  if (!rule.rule_revision || rule.status !== "paused" || target.reason_code !== "cli-draft"
+    || !target.draft_id || !target.draft_preview || auditText(target.draft_preview) === "[redacted]") return null;
+  return {
+    rule_id: rule.rule_id, session_id: target.session_id, expected_rule_revision: rule.rule_revision,
+    draft_id: target.draft_id, original: target.draft_preview,
+  };
+}
+
 export function captureDraft(rule: AutomationRuleSnapshot | undefined, sessionId: string, registry?: TerminalRegistry): AutomationReviewDraft | null {
   const target = rule?.targets.find(t => t.session_id === sessionId);
-  if (!rule?.rule_revision || rule.status !== "paused" || target?.reason_code !== "cli-draft"
-    || !target.draft_id || !target.draft_preview || auditText(target.draft_preview) === "[redacted]") return null;
+  const source = rule && target && draftReviewSource(rule, target);
+  if (!source) return null;
   // xterm exposes the rendered row, not the shell's private line editor. Never read another host.
   const pane = Object.values(useWorkbenchStore.getState().panes).find(p =>
     p.sessionId === sessionId && p.phase === "live" && normalizeHostId(p.hostId) === "local");
   const buffer = pane && registry?.get(pane.viewId)?.terminal.buffer?.active;
   const row = buffer?.getLine(buffer.baseY + buffer.cursorY) as { translateToString?(trim: boolean): string } | undefined;
   const line = row?.translateToString?.(true);
-  return {
-    rule_id: rule.rule_id, session_id: sessionId, expected_rule_revision: rule.rule_revision, draft_id: target.draft_id,
-    original: target.draft_preview, line: line && auditText(line), output: sessionOutputRevision(sessionId),
-  };
+  return { ...source, line: line && auditText(line), output: sessionOutputRevision(sessionId) };
 }
 
 type Review = NonNullable<ReturnType<typeof captureDraft>>;
@@ -179,6 +187,8 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose, on
   const result = recovered ? "applied" : outcome === "retry" && stale ? "uncertain" : outcome;
   const sensitive = text === "[redacted]";
   const valid = !sensitive && validLine(text);
+  const risks = useMemo(() => valid ? draftRisks(text) : [], [text, valid]);
+  const popup = !stale && risks.length ? "dialog" : undefined;
   const fieldError = valid ? null : sensitive ? t("automation.fields.sensitive") : copy.invalid;
   // 초안이 더 이상 데몬의 현재 초안이 아니면(다른 창의 적용·버리기, 규칙 변경) 새 초안 요청도 버리기도 할 수 없다.
   // "터미널을 확인하세요"만으로는 무엇을 해야 할지 알 수 없으므로 원인과 다음 행동을 따로 알린다.
@@ -266,12 +276,9 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose, on
       setResult("stale");
       return;
     }
-    if (apply && confirmed !== text) {
-      const risks = draftRisks(text);
-      if (risks.length) {
-        setConfirmation({ text, risks });
-        return;
-      }
+    if (apply && confirmed !== text && risks.length) {
+      setConfirmation({ text, risks });
+      return;
     }
     locked.current = true;
     setResult("busy");
@@ -368,7 +375,7 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose, on
           onClick={close}>{settled || unconfirmed || !current ? copy.close : copy.back}</button>
         {result === "uncertain" && <button type="button" disabled={!client}
           aria-describedby={title + "-status"} onClick={() => void checkReceipt()}>{copy.check}</button>}
-        {canRetry && <button ref={applyButton} type="button" aria-describedby={showDiff ? `${title}-status ${title}-after` : title + "-status"}
+        {canRetry && <button ref={applyButton} type="button" aria-haspopup={popup} aria-describedby={showDiff ? `${title}-status ${title}-after` : title + "-status"}
           onClick={() => void resolve("apply_draft")}>{copy.retryApply}</button>}
         {!settled && !unconfirmed && <>
           <button type="button" ref={helpButton} disabled={busy} aria-label={copy.help} title={copy.help}
@@ -378,7 +385,7 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose, on
           {canRenew && <button type="button" aria-describedby={title + "-renew"}
             onClick={() => void resolve("regenerate")}>{copy.renew}</button>}
           <button type="button" disabled={!current || busy} onClick={() => void resolve("discard_draft")}>{copy.discard}</button>
-          <button ref={applyButton} type="button" className="primary" aria-describedby={showDiff ? `${title}-status ${title}-after` : title + "-status"}
+          <button ref={applyButton} type="button" className="primary" aria-haspopup={popup} aria-describedby={showDiff ? `${title}-status ${title}-after` : title + "-status"}
             disabled={stale || !valid || busy} onClick={() => void resolve("apply_draft")}>{copy.apply}</button>
         </>}
       </footer>

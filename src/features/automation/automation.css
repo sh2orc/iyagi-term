@@ -955,6 +955,42 @@
   font-size: 12px;
 }
 
+.automation-call-budget {
+  --meter-color: var(--accent);
+  max-width: 100%;
+}
+
+.automation-call-budget[data-low] {
+  --meter-color: var(--warn);
+  color: var(--warn);
+}
+
+.automation-call-budget > summary {
+  cursor: pointer;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.automation-call-budget [role="meter"] {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-variant-numeric: tabular-nums;
+  background: linear-gradient(transparent calc(100% - 2px), var(--meter-color) 0) left bottom no-repeat;
+  background-image: linear-gradient(color-mix(in srgb, var(--meter-color) 15%, transparent) calc(100% - 2px), var(--meter-color) 0);
+}
+
+.automation-call-budget > p {
+  margin: 4px 0 0;
+  line-height: 1.5;
+  color: var(--fg-muted);
+}
+
+@media (any-pointer: coarse) {
+  .automation-call-budget > summary { padding-block: 12px; }
+}
+
 .automation-rule-text code {
   padding: 0 4px;
   border-radius: 3px;
@@ -1642,7 +1678,8 @@
   user-select: text;
 }
 
-.automation-review-text:focus {
+.automation-review-text:focus,
+.automation-commit:focus {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -2167,3 +2204,93 @@
 }
 .context-review :is(h4, p, ul) { margin-block: 5px; }
 .context-review :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 한 줄 요약 + 눌러 펼침 — 규칙 카드·대상 줄·예약·기록 행은 접힌 채 한 줄만 보인다.
+   요소는 그대로 두고 display만 바꾼다: 펼치면 기존 배치·순서(order)를 그대로 쓴다.
+   이 블록은 파일 끝에 둔다 — 같은 명시도의 기존 :has()·상태 규칙보다 나중이어야 이긴다. */
+.automation-collapse-toggle {
+  flex: none;
+  padding: 2px 8px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.automation-rule.collapsed > :not(.automation-rule-head),
+.automation-rule.collapsed .automation-rule-actions {
+  display: none;
+}
+
+.automation-rule:not(.collapsed) .automation-rule-summary {
+  display: none;
+}
+
+.automation-rule-summary {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.automation-rule.collapsed .automation-rule-title {
+  flex: 1 1 8em;
+}
+
+/* 대상 줄: 이름·단계·검토 배지·횟수만 남긴다. */
+.automation-target.collapsed,
+.automation-target.collapsed.attention {
+  flex-wrap: nowrap;
+}
+
+.automation-target.collapsed > :not(.automation-target-name):not(.automation-phase):not(.automation-review-status):not(.automation-target-fires):not(.automation-collapse-toggle) {
+  display: none;
+}
+
+.automation-target.collapsed :is(.automation-target-name, .automation-phase, .automation-review-status) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
+}
+
+/* 예약(한 번): 펼치면 명령 전체를 아래 줄에 보인다. */
+.automation-once-row.expanded {
+  flex-wrap: wrap;
+}
+
+.automation-once-full {
+  flex: 1 0 100%;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* 기록 행: 한 줄로 줄이고 입력 내용·근거는 접는다. */
+.automation-history-row.collapsed {
+  flex-wrap: nowrap;
+}
+
+.automation-history-row.collapsed > :not(.automation-history-time):not(.automation-history-change):not(.automation-history-rule):not(.automation-history-target):not(.automation-history-reason):not(.automation-collapse-toggle) {
+  display: none;
+}
+
+.automation-history-row.collapsed :is(.automation-history-rule, .automation-history-target, .automation-history-reason) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.automation-history-row.collapsed .automation-history-target {
+  flex: 0 1 auto;
+}
+
+@media (any-pointer: coarse) {
+  .automation-collapse-toggle {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}

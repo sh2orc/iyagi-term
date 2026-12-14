@@ -517,6 +517,8 @@ describe("보호 모드", () => {
     expect(form.fullAccess).toBe(false);
     expect(specFullAccess(specFromForm(form))).toBe(false);
     expect(specFullAccess(specFromForm({ ...form, fullAccess: true }))).toBe(true);
+    expect(specFromForm({ ...form, fullAccess: true, submit: false }).submit).toBe(true);
+    expect(specFromForm({ ...form, fullAccess: false, submit: false }).submit).toBe(false);
 
     // "전송 전 검토"(manual context)는 사람이 지시를 넣는 규칙 — 데몬이 조합을 거절하므로 보내지 않는다.
     const manual = specFromForm({ ...form, fullAccess: true, trigger: "manual_context", textMode: "ai", goal: "Check" });
@@ -534,6 +536,7 @@ describe("보호 모드", () => {
     } as AutomationRule;
     const back = formFromRule(stored, live, NOW);
     expect(back.fullAccess).toBe(true);
+    expect(formFromRule({ ...stored, spec: { ...stored.spec, submit: false } }, live, NOW).submit).toBe(true);
     expect(specFullAccess(specFromForm(back))).toBe(true);
   });
 });

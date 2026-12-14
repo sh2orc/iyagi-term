@@ -4,29 +4,68 @@ use super::{
     engine, ensure_loaded, history, rejected, unavailable, wall_now_ms, writer, DaemonState,
     ErrorCode, FireState, RpcError,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Instant,
 };
 use term_contracts::automation::{
+    AutomationCallBudget,
     AutomationProviderEvent as Event, AutomationProviderMetrics as Metrics,
     AutomationProviderOutcome as Outcome, AutomationProviderReport as Report,
     AutomationProviderRequest as Request,
 };
+use term_contracts::ids::AutomationId;
 use uuid::Uuid;
 
 const MAX_PROVIDERS: usize = 64;
 const MAX_EVENTS: usize = 100;
 const OPEN_MS: u64 = 60_000;
 const THRESHOLD: u32 = 3;
+/// 규칙 하나에 짧은 작업 32단계와 단계마다 한 번 더 물을 여유를 준다.
+/// 재시도·대체 공급자·여러 터미널을 합쳐 64회, 출력은 최대 64 × 4,096토큰이다.
+const RULE_CALL_LIMIT: u32 = 64;
+
+// Keep the wire report unchanged. Persist counts alongside Started, independently
+// of the bounded event history, so a restart cannot replenish a rule.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Stored {
+    #[serde(flatten)]
+    report: Report,
+    #[serde(default)]
+    rule_calls: HashMap<AutomationId, u32>,
+}
+
+impl Stored {
+    pub(super) fn budget(&self, id: &AutomationId) -> AutomationCallBudget {
+        AutomationCallBudget {
+            remaining: RULE_CALL_LIMIT.saturating_sub(self.rule_calls.get(id).copied().unwrap_or(0)),
+            limit: RULE_CALL_LIMIT,
+        }
+    }
+
+    pub(super) fn exhausted(&self, id: &AutomationId) -> bool {
+        self.budget(id).remaining == 0
+    }
+
+    // Bound the map even when rules are repeatedly deleted or aged out.
+    // Keep ended rules that can still be resumed. The next save persists the cleanup.
+    pub(super) fn prune(&mut self, rules: &[super::RuleRt]) {
+        if self.rule_calls.len() > rules.len() {
+            self.rule_calls
+                .retain(|id, _| rules.iter().any(|rt| &rt.rule.rule_id == id));
+        }
+    }
+}
 
 pub(crate) struct Store {
     pub(crate) daemon: std::sync::OnceLock<std::sync::Weak<DaemonState>>,
     path: PathBuf,
     // None means the state could not be restored. Never reset a pause on a read error.
-    report: Mutex<Option<Report>>,
+    stored: Mutex<Option<Stored>>,
 }
 
 fn record(report: &mut Report, event: Event) {
@@ -62,12 +101,12 @@ fn provider(endpoint: &writer::Endpoint) -> Metrics {
 impl Store {
     pub(crate) fn open(root: &Path) -> Self {
         let path = root.join("automation-providers.json");
-        let mut report = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<Report>(&bytes).ok(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Report::default()),
+        let mut stored = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<Stored>(&bytes).ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Stored::default()),
             _ => None,
         };
-        if let Some(r) = &mut report {
+        if let Some(Stored { report: r, .. }) = &mut stored {
             // A request without a durable completion is never replayed on restart.
             for event in &mut r.recent {
                 if event.outcome == Outcome::Started {
@@ -81,32 +120,54 @@ impl Store {
         Self {
             daemon: Default::default(),
             path,
-            report: Mutex::new(report),
+            stored: Mutex::new(stored),
         }
     }
 
-    fn save(&self, report: &Report) -> Result<(), RpcError> {
+    fn save(&self, stored: &Stored) -> Result<(), RpcError> {
         writer::write_private(
             &self.path,
-            &serde_json::to_vec(report).map_err(unavailable)?,
+            &serde_json::to_vec(stored).map_err(unavailable)?,
         )
         .map_err(unavailable)
     }
 
+    // As in request(), always take this lock before ENGINE, never inside it.
+    pub(super) fn lock(&self) -> MutexGuard<'_, Option<Stored>> {
+        self.stored.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_remaining(&self, id: &AutomationId, remaining: u32) {
+        self.lock()
+            .as_mut()
+            .unwrap()
+            .rule_calls
+            .insert(id.clone(), RULE_CALL_LIMIT - remaining);
+    }
+
     pub(super) fn paused(&self) -> Result<bool, RpcError> {
-        self.report
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        self.lock()
             .as_ref()
-            .map(|r| r.paused)
+            .map(|s| s.report.paused)
             .ok_or_else(|| unavailable("restore"))
+    }
+
+    pub(super) fn renew(&self, stored: &mut Stored, id: &AutomationId) -> Result<(), RpcError> {
+        if stored.exhausted(id) {
+            let mut next = stored.clone();
+            next.rule_calls.remove(id);
+            self.save(&next)?;
+            *stored = next;
+        }
+        Ok(())
     }
 
     /// Read-only routing hint. begin() still owns the durable breaker probe.
     pub(crate) fn available(&self, endpoint: &writer::Endpoint) -> bool {
         let id = provider(endpoint).provider_id;
-        let guard = self.report.lock().unwrap_or_else(|p| p.into_inner());
-        guard.as_ref().is_some_and(|report| {
+        let guard = self.lock();
+        guard.as_ref().is_some_and(|Stored { report, .. }| {
             !report.paused
                 && report
                     .providers
@@ -121,16 +182,24 @@ impl Store {
 
     pub(super) fn begin(
         &self,
+        rule_id: &AutomationId,
         endpoint: &writer::Endpoint,
         correlation_id: Uuid,
         fallback: bool,
         attempt: u8,
     ) -> Result<Attempt, writer::Failure> {
-        let mut guard = self.report.lock().unwrap_or_else(|p| p.into_inner());
-        let report = guard
+        let mut guard = self.lock();
+        let stored = guard
             .as_mut()
-            .filter(|r| !r.paused)
+            .filter(|s| !s.report.paused)
             .ok_or_else(writer::Failure::interrupted)?;
+        if stored.exhausted(rule_id) {
+            return Err(writer::Failure::new(
+                writer::FailureKind::BudgetExhausted,
+                "automation rule AI call budget exhausted",
+            ));
+        }
+        let report = &mut stored.report;
         let provider = provider(endpoint);
         let now = wall_now_ms();
         let mut event = Event {
@@ -170,7 +239,7 @@ impl Store {
                 .saturating_sub(now)
                 .max(1000);
             record(report, event);
-            self.save(report)
+            self.save(stored)
                 .map_err(|_| writer::Failure::interrupted())?;
             return Err(writer::Failure::circuit(wait));
         }
@@ -179,9 +248,13 @@ impl Store {
         // Persist the trace before any network disclosure. A storage failure
         // prevents both the request and any fallback for this attempt.
         record(report, event.clone());
-        if self.save(report).is_err() {
-            report.providers[0].in_flight -= 1;
-            report.recent[0].outcome = Outcome::Cancelled;
+        // Reserve under the same lock as admission. An open circuit costs
+        // nothing. Once admitted, even a cancelled or timed-out call counts.
+        *stored.rule_calls.entry(rule_id.clone()).or_default() += 1;
+        if self.save(stored).is_err() {
+            *stored.rule_calls.get_mut(rule_id).expect("reserved call") -= 1;
+            stored.report.providers[0].in_flight -= 1;
+            stored.report.recent[0].outcome = Outcome::Cancelled;
             return Err(writer::Failure::interrupted());
         }
         Ok(Attempt {
@@ -200,8 +273,9 @@ impl Store {
     ) -> Result<(), writer::Failure> {
         call.event.elapsed_ms = call.started.elapsed().as_millis() as u64;
         call.event.outcome = outcome;
-        let mut guard = self.report.lock().unwrap_or_else(|p| p.into_inner());
-        let report = guard.as_mut().ok_or_else(writer::Failure::interrupted)?;
+        let mut guard = self.lock();
+        let stored = guard.as_mut().ok_or_else(writer::Failure::interrupted)?;
+        let report = &mut stored.report;
         let row = report
             .providers
             .iter_mut()
@@ -220,7 +294,7 @@ impl Store {
         } else {
             record(report, call.event);
         }
-        self.save(report)
+        self.save(stored)
             .map_err(|_| writer::Failure::interrupted())
     }
 }
@@ -295,8 +369,9 @@ fn complete(
 pub(crate) fn request(state: &Arc<DaemonState>, request: Request) -> Result<Report, RpcError> {
     ensure_loaded(state)?;
     let store = &state.providers;
-    let mut guard = store.report.lock().unwrap_or_else(|p| p.into_inner());
-    let report = guard.as_mut().ok_or_else(|| unavailable("restore"))?;
+    let mut guard = store.lock();
+    let stored = guard.as_mut().ok_or_else(|| unavailable("restore"))?;
+    let report = &stored.report;
     let (paused, revision) = match request {
         Request::Read {} => return Ok(report.clone()),
         Request::Pause { revision } => (true, revision),
@@ -312,14 +387,14 @@ pub(crate) fn request(state: &Arc<DaemonState>, request: Request) -> Result<Repo
             "provider_conflict",
         ));
     }
-    let mut next = report.clone();
-    next.paused = paused;
-    next.revision = revision
+    let mut next = stored.clone();
+    next.report.paused = paused;
+    next.report.revision = revision
         .checked_add(1)
         .ok_or_else(|| unavailable("revision"))?;
     let id = Uuid::new_v4().to_string();
     record(
-        &mut next,
+        &mut next.report,
         Event {
             at_ms: wall_now_ms(),
             correlation_id: id.clone(),
@@ -353,8 +428,8 @@ pub(crate) fn request(state: &Arc<DaemonState>, request: Request) -> Result<Repo
             target.fire_now = false;
         }
     }
-    *report = next;
-    Ok(report.clone())
+    *stored = next;
+    Ok(stored.report.clone())
 }
 
 #[cfg(test)]
@@ -369,20 +444,54 @@ mod tests {
     }
 
     #[test]
+    fn the_last_budget_slot_cannot_be_shared_or_replenished_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        let rule = AutomationId::generate();
+        let full = AutomationCallBudget { remaining: RULE_CALL_LIMIT, limit: RULE_CALL_LIMIT };
+        assert_eq!(store.lock().as_ref().unwrap().budget(&rule), full);
+        store.set_remaining(&rule, 1);
+        store.renew(store.lock().as_mut().unwrap(), &rule).unwrap();
+        assert_eq!(store.lock().as_ref().unwrap().budget(&rule).remaining, 1);
+        let first = store
+            .begin(&rule, &endpoint(), Uuid::new_v4(), false, 1)
+            .unwrap();
+        // Reservation counts before delivery, and remains scoped to this rule.
+        assert_eq!(store.lock().as_ref().unwrap().budget(&rule).remaining, 0);
+        assert_eq!(store.lock().as_ref().unwrap().budget(&AutomationId::generate()), full);
+        let mut backup = endpoint();
+        backup.model = "backup".into();
+        let blocked = store
+            .begin(&rule, &backup, Uuid::new_v4(), true, 1)
+            .err()
+            .expect("the first target already reserved the last call");
+        assert_eq!(blocked.kind, writer::FailureKind::BudgetExhausted);
+        store.finish(first, Outcome::Cancelled, None, 0).unwrap();
+        assert!(store.lock().as_ref().unwrap().exhausted(&rule));
+        let reopened = Store::open(dir.path());
+        assert_eq!(reopened.lock().as_ref().unwrap().budget(&rule).remaining, 0);
+        store.renew(store.lock().as_mut().unwrap(), &rule).unwrap();
+        let restored = Store::open(dir.path());
+        assert_eq!(restored.lock().as_ref().unwrap().budget(&rule), full);
+    }
+
+    #[test]
     fn circuit_survives_restart_allows_one_probe_and_recovers() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path());
         let id = Uuid::new_v4();
+        let rule = AutomationId::generate();
         for i in 1..=3 {
-            let call = store.begin(&endpoint(), id, false, i).unwrap();
+            let call = store.begin(&rule, &endpoint(), id, false, i).unwrap();
             store.finish(call, Outcome::Unavailable, None, 0).unwrap();
         }
         let store = Store::open(root.path());
-        assert!(store.begin(&endpoint(), id, false, 1).is_err());
-        store.report.lock().unwrap().as_mut().unwrap().providers[0].open_until_ms = Some(1);
-        let call = store.begin(&endpoint(), id, false, 1).unwrap();
+        assert!(store.begin(&rule, &endpoint(), id, false, 1).is_err());
+        store.lock().as_mut().unwrap().report.providers[0].open_until_ms = Some(1);
+        let call = store.begin(&rule, &endpoint(), id, false, 1).unwrap();
         assert!(call.probe);
-        assert!(store.begin(&endpoint(), id, false, 1).is_err());
+        assert!(store.begin(&rule, &endpoint(), id, false, 1).is_err());
+        assert_eq!(store.lock().as_ref().unwrap().rule_calls[&rule], 4);
         let answer = serde_json::json!({"usage":{"prompt_tokens":45,"completion_tokens":6,"cost":0.000123},"message":"secret-response"});
         store
             .finish(call, Outcome::Success, Some(&answer), 0)
@@ -403,10 +512,13 @@ mod tests {
     fn abandoned_request_is_audited_without_replay_or_a_stuck_probe() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path());
-        let call = store.begin(&endpoint(), Uuid::new_v4(), true, 1).unwrap();
+        let rule = AutomationId::generate();
+        let call = store
+            .begin(&rule, &endpoint(), Uuid::new_v4(), true, 1)
+            .unwrap();
         let restored = Store::open(root.path());
-        let status = restored.report.lock().unwrap();
-        let report = status.as_ref().unwrap();
+        let status = restored.lock();
+        let report = &status.as_ref().unwrap().report;
         assert_eq!(report.recent[0].request_id, call.event.request_id);
         assert_eq!(report.recent[0].outcome, Outcome::Cancelled);
         assert_eq!(report.providers[0].in_flight, 0);
@@ -418,6 +530,9 @@ mod tests {
         std::fs::write(root.path().join("automation-providers.json"), b"{").unwrap();
         let store = Store::open(root.path());
         assert!(store.paused().is_err());
-        assert!(store.begin(&endpoint(), Uuid::new_v4(), false, 1).is_err());
+        let rule = AutomationId::generate();
+        assert!(store
+            .begin(&rule, &endpoint(), Uuid::new_v4(), false, 1)
+            .is_err());
     }
 }

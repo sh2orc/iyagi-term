@@ -328,6 +328,74 @@
   color: var(--fg);
   box-shadow: inset 0 -2px var(--accent);
 }
+.mission-instructions {
+  box-sizing: border-box;
+  width: min(660px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  overflow: auto;
+  padding: 0 16px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--fg);
+  background: var(--bg-panel);
+  line-height: 1.5;
+  user-select: text;
+}
+.mission-instructions::backdrop { background: rgb(0 0 0 / 45%); }
+.mission-instructions header, .mission-instructions label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.mission-instructions header {
+  position: sticky;
+  top: 0;
+  padding-block: 12px;
+  background: var(--bg-panel);
+}
+.mission-instructions h3, .mission-instructions dd { margin: 0; }
+.mission-instructions select { flex: 1; min-width: 0; }
+.mission-instructions dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 12px;
+  overflow-wrap: anywhere;
+}
+.mission-instructions pre {
+  max-height: 45vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+  padding: 12px;
+  background: var(--bg);
+  border-radius: 6px;
+}
+.mission-pending-messages {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mission-pending-messages summary {
+  cursor: pointer;
+  padding: 4px;
+  color: var(--warn);
+}
+.mission-pending-messages[open] { flex: 1 0 100%; }
+.mission-pending-messages p { margin: 4px; }
+.mission-pending-messages ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+  padding: 4px;
+  margin: 0;
+  max-height: 22vh;
+  overflow-y: auto;
+}
+.mission-pending-messages li { min-width: 0; }
+.mission-pending-messages button { white-space: normal; overflow-wrap: anywhere; }
+.mission-composer:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .mission-workspace-team {
   display: flex;
   flex-direction: column;

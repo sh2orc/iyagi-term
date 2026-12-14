@@ -248,6 +248,19 @@ level, where the work actually runs:
   separates output since the last input from older observations. Three consecutive instances
   of the same failure prompt a change of approach. New results during drafting invalidate the draft.
 
+  **FULL ACCESS** types and presses Enter without review, even for rules saved as insert-only.
+  Switching tabs leaves the original terminal as the destination. A change in input ownership
+  stops delivery.
+  If the input line changes before typing starts, the writer drops the old response and uses
+  fresh context once input settles. Each new call counts toward the AI budget. Explicit stops
+  and uncertain writes never trigger an automatic replay.
+
+  The **AI calls left** meter on each rule expands to explain the count. All terminals in one
+  rule share 64 calls. Each request counts when it starts, so retries and fallback calls can
+  raise usage above the number of terminal inputs. After the last call, the rule pauses when
+  outstanding requests finish. Select **Resume** to start with 64 calls again. Clearing history
+  or restarting the daemon preserves the remaining count.
+
   Expand **AI work progress** to see the goal, completed work, remaining requirements, blockers,
   the reason for the selected step and the last five inputs. Only inputs submitted with Enter
   receive an estimated result on the next request. You can still edit or discard typed-only input.

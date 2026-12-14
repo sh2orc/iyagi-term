@@ -5,7 +5,7 @@ import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnaps
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import { normalizeHostId } from "../bridge/hostKeys";
-import { automationReasonText, paneAutomationSummary } from "./automationSpec";
+import { automationReasonText, paneAutomationSummary, specFullAccess } from "./automationSpec";
 import { useAutomationStore } from "./automationStore";
 import { watchFireReceipts } from "./fireRecovery";
 import "./automation.css";
@@ -27,13 +27,14 @@ function paneWriter(rules: readonly AutomationRuleSnapshot[], sessionId: string)
     if (!target || target.phase === "done") continue;
     const name = spec.name;
     if (target.in_flight && target.reason_code === "ai-writing" && rule.status === "active") {
-      const protectedDraft = "protected" in spec && spec.protected === true
+      const fullAccess = specFullAccess(spec);
+      const protectedDraft = !fullAccess && "protected" in spec && spec.protected === true
         && !("policy" in spec.writer && spec.writer.policy != null);
       // pause_for_review pauses the entire rule. Never change other panes from this shortcut.
       const single = spec.target.kind === "sessions" && spec.target.session_ids.length === 1
         && spec.target.session_ids[0] === sessionId;
-      return { name, phase: protectedDraft ? "draft" : "writing", enter: !protectedDraft && spec.submit,
-        id: rule.rule_id, revision: single && !protectedDraft ? rule.rule_revision : undefined } as const;
+      return { name, phase: protectedDraft ? "draft" : "writing", enter: fullAccess || (!protectedDraft && spec.submit),
+        id: rule.rule_id, revision: single && !protectedDraft && !fullAccess ? rule.rule_revision : undefined } as const;
     }
     if (target.in_flight && target.reason_code === "ai-review-writing") {
       draft = { name, phase: "draft" } as const;

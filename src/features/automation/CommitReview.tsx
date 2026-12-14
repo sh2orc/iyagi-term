@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useId, useRef, useState } from "react";
 import type { AutomationCommitAction } from "../../generated/AutomationCommitAction";
 import type { AutomationCommitProposal } from "../../generated/AutomationCommitProposal";
 import type { AutomationCommitResult } from "../../generated/AutomationCommitResult";
@@ -51,8 +51,9 @@ function errorKey(error: unknown, approving: boolean) {
 
 // Keep the patch in this view only. Never retain it in the automation store,
 // client history, notifications or model requests.
-export function CommitReview({ client, ruleId, sessionId, proposal, disabled, delegated }: {
+export function CommitReview({ client, context, ruleId, sessionId, proposal, disabled, delegated }: {
   client: AutomationPageClient;
+  context: string;
   ruleId: string;
   sessionId: string;
   proposal: AutomationCommitProposal;
@@ -60,6 +61,7 @@ export function CommitReview({ client, ruleId, sessionId, proposal, disabled, de
   delegated: boolean;
 }) {
   const { t } = useI18n();
+  const id = useId();
   const [message, setMessage] = useState(proposal.message);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [page, setPage] = useState<Page | null>(null);
@@ -154,13 +156,14 @@ export function CommitReview({ client, ruleId, sessionId, proposal, disabled, de
   const subject = message.trim();
   const scope = preview ?? page;
   const picking = page && !preview;
+  const description = [id, !preview && message && id + "-message", scope && id + "-repo"].filter(Boolean).join(" ");
   return (
     <section className="automation-commit" tabIndex={-1} data-commit-review=""
-      aria-label={t("automation.commit.pending")} aria-busy={busy}>
-      <strong>{t(proposal.message ? "automation.commit.title" : "automation.commit.remaining", { n: proposal.count })}</strong>
+      aria-label={`${t("automation.commit.pending")} · ${context}`} aria-describedby={description} aria-busy={busy}>
+      <strong id={id}>{t(proposal.message ? "automation.commit.title" : "automation.commit.remaining", { n: proposal.count })}</strong>
       {delegated && !preview && <small>{t("automation.commit.manualReview")}</small>}
-      {!preview && message && <span>{message}</span>}
-      {scope && <div><bdi>{scope.repo}</bdi> · <bdi>{scope.branch}</bdi> · <code>{scope.head.slice(0, 10)}</code></div>}
+      {!preview && message && <span id={id + "-message"}>{message}</span>}
+      {scope && <div id={id + "-repo"}><bdi>{scope.repo}</bdi> · <bdi>{scope.branch}</bdi> · <code>{scope.head.slice(0, 10)}</code></div>}
       {picking && page && <>
         <small>{t("automation.commit.pickHint", { n: chosen.length, max: page.max_files })}</small>
         <div className="automation-commit-files" key={page.offset}>

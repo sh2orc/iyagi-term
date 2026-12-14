@@ -68,12 +68,26 @@ for (const layout of ["700", "zoom200"] as const) {
         const sourceId = recipient === "replacement" ? await harnessAddMessage(page, missionId, { role: "user", delivery: "unknown", text: "元の指示: 외부 요청 기록 확인" }) : null;
         const selectComposer = async (fresh: boolean) => {
           if (layout === "zoom200") await page.evaluate(() => { document.body.style.zoom = "2"; });
-          if (recipient === "task") {
+          if (!fresh) {
+            const pending = page.getByTestId("pending-messages");
+            const summary = pending.locator("summary");
+            await expect(summary).toHaveText("저장 확인 필요 1건");
+            await summary.press("Enter");
+            const row = pending.getByRole("button");
+            await expect(row).toBeVisible();
+            if (recipient === "replacement") await expect(row).toContainText("대체 메시지");
+            await row.press("Escape");
+            await expect(summary).toBeFocused();
+            await summary.press("Enter");
+            await row.press("Enter");
+            await expect(row).toBeHidden();
+            await expect(recipient === "replacement" ? page.locator(`[id="mission-message-${sourceId}"]`)
+              : page.locator(".mission-workspace-content .mission-composer")).toBeFocused();
+          } else if (recipient === "task") {
             await page.getByTestId("toggle-detail").click();
             await page.getByTestId("team-row").first().click();
             await page.getByTestId("instruct-toggle").click();
-          }
-          if (recipient !== "task") await page.getByTestId("toggle-lead").click();
+          } else await page.getByTestId("toggle-lead").click();
           if (recipient === "replacement") {
             const source = page.locator(`[id="mission-message-${sourceId}"]`);
             if (fresh) await source.getByTestId("message-replace-open").click();
@@ -88,6 +102,7 @@ for (const layout of ["700", "zoom200"] as const) {
         await composer.input.fill(text); await composer.send.click();
         await expect(composer.send).toHaveText("전송 결과 다시 확인");
         await expect(composer.send).toBeEnabled();
+        await expect(page.getByTestId("pending-messages").locator("summary")).toHaveText("저장 확인 필요 1건");
         const first = await page.evaluate(() => (window as ProbeWindow).__requestProbe!());
         expect(first.calls).toHaveLength(1);
         const request = first.calls[0];
@@ -126,6 +141,7 @@ for (const layout of ["700", "zoom200"] as const) {
         await page.screenshot({ path: testInfo.outputPath(`restored-${recipient}-${layout}.png`) });
         await composer.send.click();
         await expect.poll(async () => storedRequest(page, request)).toBeNull();
+        await expect(page.getByTestId("pending-messages")).toHaveCount(0);
         const probe = await page.evaluate(() => (window as ProbeWindow).__requestProbe!());
         expect(probe.calls).toEqual([request]); expect(probe.uploads).toBe(0);
         const after = await captureFixture(page);
@@ -139,6 +155,46 @@ for (const layout of ["700", "zoom200"] as const) {
     });
   }
 }
+
+test("손상된 IndexedDB 기록은 그대로 두고 현재 미션의 정상 수신자만 표시한다", async ({ baseURL }) => {
+  const process = await browser.launch({ headless: true });
+  try {
+    const page = await process.newPage({ baseURL });
+    await prepare(page);
+    const missionId = await seedAndOpen(page, { agents: 2 });
+    await instrument(page, false);
+    const params: MissionMessageParams = { request_id: crypto.randomUUID(), mission_id: missionId, expected_revision: "3",
+      target_task_id: null, body_ref: { id: crypto.randomUUID(), sha256: "0".repeat(64), bytes: "10", media_type: "text/plain" } };
+    const bad = { ...params, target_task_id: "broken" };
+    await page.evaluate(async ({ params, bad }) => {
+      const path = "/src/features/missions/messageJournal.ts";
+      const api = await import(/* @vite-ignore */ path) as typeof import("../../src/features/missions/messageJournal");
+      const journal = api.getMessageJournal();
+      await journal.save(params);
+      await journal.save({ ...params, mission_id: params.mission_id + "-other" });
+      await new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open(api.MESSAGE_JOURNAL_DB);
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction("pending", "readwrite");
+          tx.oncomplete = () => { db.close(); resolve(); };
+          tx.onabort = () => { db.close(); reject(tx.error); };
+          tx.objectStore("pending").put({ version: -1, params: bad }, api.messageScope(bad.mission_id, bad.target_task_id));
+        };
+      });
+      window.dispatchEvent(new Event("focus"));
+    }, { params, bad });
+    const list = page.getByTestId("pending-messages");
+    await expect(list.locator("summary")).toHaveText("저장 확인 필요 1건");
+    await list.locator("summary").click();
+    await expect(list.getByRole("alert")).toContainText("복구 기록 1건");
+    await expect(list.getByRole("listitem")).toHaveText(["Lead 대화"]);
+    await expect(storedRequest(page, bad)).rejects.toThrow(/Invalid message recovery record/);
+    expect(await storedRequest(page, params)).toEqual(params);
+    expect(await page.evaluate(() => (window as ProbeWindow).__requestProbe!())).toEqual({ calls: [], uploads: 0 });
+  } finally { await process.close(); }
+});
 
 test("서로 다른 창의 IndexedDB transaction은 같은 수신자의 요청 하나만 저장한다", async ({ baseURL }) => {
   const browserProcess = await browser.launch({ headless: true });

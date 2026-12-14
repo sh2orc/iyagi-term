@@ -53,6 +53,7 @@ pub mod model_watch;
 mod opencode_integration;
 pub mod orchestrator;
 pub mod paths;
+mod probe_child;
 pub mod relief;
 pub mod remote;
 #[cfg(unix)]
@@ -397,6 +398,8 @@ impl Daemon {
         // wait below hanging: a zombie holding the singleton lock with no
         // endpoint. `wait_for` also checks the current value first.
         let mut shutdown_rx = state.shutdown.subscribe();
+        #[cfg(unix)]
+        spawn_signal_handlers(Arc::clone(&state));
         if state.missions.is_some() {
             state.ledger.set_recovering(true);
         }
@@ -439,8 +442,6 @@ impl Daemon {
                 tracing::warn!(error = %error, "remote ipc listener did not open");
             }
         });
-        #[cfg(unix)]
-        spawn_signal_handlers(Arc::clone(&state));
 
         // Ready line for operators/tests tailing stderr.
         eprintln!(
@@ -452,6 +453,16 @@ impl Daemon {
         let _ = shutdown_rx.wait_for(|stop| *stop).await;
         tracing::info!("shutdown requested");
         ipc_task.abort();
+        // Blocking host.info/admission calls can outlive their IPC tasks.
+        // Drain their probes before shutdown_background and process::exit.
+        let inventory = state
+            .gpu_inventory
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(inventory) = inventory {
+            inventory.shutdown();
+        }
         // An open remote listener closes devices' connections on shutdown
         // (`ipc::serve_remote`): give it a moment. Otherwise stop it now.
         let mut remote_task = remote_task;

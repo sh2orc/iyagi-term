@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useState, type RefObject } from "react";
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
 import { useI18n } from "../../i18n";
-import { ruleTitle } from "./automationSpec";
+import { ruleTitle, specFullAccess } from "./automationSpec";
 import { useAutomationFocusRecovery } from "./useAutomationFocusRecovery";
 import "./automationRunBar.css";
 
@@ -71,7 +71,7 @@ export function AutomationRunBar({ rules, draftsOnly, disabled, stopDisabled, on
       </div>}
       {!stopping && (
         <div className="automation-run-actions" key={id}>
-          {!draft && revision && (
+          {!draft && !specFullAccess(rule.spec) && revision && (
             <button type="button" disabled={busy} title={t("automation.list.pauseForReview")} aria-describedby={statusId}
               aria-label={`${copy.review} · ${title}`} onClick={() => act(() => onReview(id, revision))}>
               {copy.review}

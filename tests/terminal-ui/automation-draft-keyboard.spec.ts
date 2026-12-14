@@ -43,6 +43,83 @@ async function openReview(page: Page) {
   return { probe, review, dialog, editor };
 }
 
+test("초안 검토와 위험 확인 모달은 각각 초점을 순환하고 취소 시 호출 단추로 돌아간다", async ({ page }) => {
+  const { probe, dialog, editor, review } = await openReview(page);
+  const press = (key: string) => page.keyboard.press(key);
+  await expect(dialog).toHaveAttribute("aria-modal", "true");
+  await expect(dialog).toHaveAccessibleDescription(/Enter는 보내지 않으며/);
+  const apply = dialog.getByRole("button", { name: "입력줄에 적용" });
+  await expect(apply).not.toHaveAttribute("aria-haspopup", "dialog");
+  const line = "git push --dry-run origin example";
+  await editor.fill(line);
+  await press("Shift+Tab");
+  await expect(apply).toBeFocused();
+  await expect(apply).toHaveAccessibleDescription(/Enter는 보내지 않으며.*git push --dry-run/);
+  await expect(apply).toHaveAttribute("aria-haspopup", "dialog");
+  await press("Enter");
+
+  const warning = page.getByRole("alertdialog", { name: /위험한 명령 확인/ });
+  const cancel = warning.getByRole("button", { name: "취소하고 편집" });
+  const confirm = warning.getByRole("button", { name: "위험을 확인하고 입력" });
+  const command = warning.locator("pre");
+  await expect(warning).toHaveAttribute("aria-modal", "true");
+  await expect(warning).toHaveAccessibleDescription(/원격 저장소.*Enter는 보내지 않지만.*git push --dry-run/);
+  await expect(confirm).toHaveAccessibleDescription(/원격 저장소.*git push --dry-run/);
+  await expect(cancel).toHaveAttribute("aria-keyshortcuts", "Escape");
+  await expect(cancel).toBeFocused();
+  for (const [key, target] of [
+    ["Tab", confirm], ["Tab", command], ["Tab", cancel],
+    ["Shift+Tab", command], ["Shift+Tab", confirm], ["Shift+Tab", cancel],
+  ] as const) {
+    await press(key);
+    await expect(target).toBeFocused();
+  }
+  await press("Enter");
+  await expect(warning).toHaveCount(0);
+  await expect(apply).toBeFocused();
+  await expect(editor).toHaveValue(line);
+  await press("Enter");
+  await expect(cancel).toBeFocused();
+  await press("Tab");
+  await expect(confirm).toBeFocused();
+  await press("Escape");
+  await expect(warning).toHaveCount(0);
+  await expect(apply).toBeFocused();
+  await press("Tab");
+  await expect(editor).toBeFocused();
+  await expect(editor).toHaveValue(line);
+  await press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(review).toBeFocused();
+  await expect(review).toHaveAttribute("aria-haspopup", "dialog");
+  expect(await probe.evaluate(p => p.calls)).toEqual([]);
+});
+
+test("위험 확인에서 명시적으로 선택한 Enter만 모의 초안 적용을 한 번 요청한다", async ({ page }) => {
+  const { probe, dialog, editor } = await openReview(page);
+  await editor.fill("git push --dry-run origin example");
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Enter");
+  const warning = page.getByRole("alertdialog");
+  await expect(warning.getByRole("button", { name: "취소하고 편집" })).toBeFocused();
+  expect(await probe.evaluate(p => p.calls)).toEqual([]);
+  await page.keyboard.press("Tab");
+  await expect(warning.getByRole("button", { name: "위험을 확인하고 입력" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(warning).toHaveCount(0);
+  const status = dialog.getByRole("status");
+  await expect(status).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Escape");
+  await expect(status).toBeFocused();
+  await probe.evaluate(p => p.finish());
+  await expect(status).toContainText("Enter를 보내지 않았습니다");
+  expect(await probe.evaluate(p => p.calls)).toEqual(["apply_draft"]);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator(".automation-target")).toBeFocused();
+});
+
 for (const action of ["apply_draft", "discard_draft"] as const) {
   test(`초안 편집부터 ${action} 결과 닫기까지 키보드 초점을 유지한다`, async ({ page }) => {
     const { probe, review, dialog, editor } = await openReview(page);

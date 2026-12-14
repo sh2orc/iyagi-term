@@ -310,6 +310,7 @@ export function contextFailureText(reason: string | null | undefined, t: TFunc):
     case "ai-rate-limited": return t("context.rateLimited");
     case "ai-auth": return t("context.authFailed");
     case "ai-quota": return t("context.quotaExhausted");
+    case "ai-budget": return t("automation.reason.ai-budget");
     case "ai-rejected": return t("context.rejected");
     case "ai-error": return t("context.failed");
     default: return null;
@@ -368,6 +369,7 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "ai-not-configured":
     case "ai-rate-limited":
     case "ai-quota":
+    case "ai-budget":
     case "ai-transferred":
     case "ai-auth":
     case "ai-rejected":
@@ -435,7 +437,7 @@ export function targetNeedsAttention(target: AutomationTargetState): boolean {
   return aiConnectionPauseReason(target) !== null
     || (target.phase === "held" && holdNeedsAttention(target.reason_code))
     || (target.phase === "paused" && (target.reason_code === "cli-draft" || target.reason_code === "ai-approval"
-      || target.review_status === "partial"));
+      || target.reason_code === "ai-budget" || target.review_status === "partial"));
 }
 
 /**

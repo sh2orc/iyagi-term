@@ -27,6 +27,8 @@ wire 타입 `RoleInstruction { role, source_path, blob_oid, artifact }`와 `Miss
 
 고정 후에는 바꾸지 않는다. 재개, daemon 재시작, 재계획, 재시도, 모델 변경에서도 다시 읽지 않는다. writer 작업이 `.iyagi/roles/`를 수정해도 현재 미션의 지시문은 그대로이며 인수·commit 이후 새 미션부터 적용된다. 이 기능 이전에 시작했거나 아직 draft인 미션의 값은 빈 배열이다. 같은 요청 ID의 재생은 최초 응답을 반환하며 파일을 다시 읽지 않는다. commit 실패로 참조되지 않은 artifact는 기존 엔진 artifact와 같은 보존 정책을 따른다.
 
+미션 상세의 **역할 지시문**에서 고정한 경로, 기준 커밋, Git blob ID와 본문을 확인할 수 있다. 선택한 역할의 본문은 저장된 artifact에서 읽고 길이와 SHA-256을 검증한 뒤 일반 텍스트로 표시한다.
+
 ## 4. 실행 문맥 전달
 
 Run 문맥 JSON의 `role_instructions`에는 해당 task의 role에 고정된 항목 하나만 `{role, source_path, blob_oid, text}`로 넣는다. role이 없는 Verify와 지시문이 없는 역할은 `null`이다. 다른 역할의 지시문은 넣지 않는다.
@@ -49,7 +51,7 @@ Run 문맥 JSON의 `role_instructions`에는 해당 task의 role에 고정된 �
 
 ## 6. 남은 범위와 출시 전 증거
 
-1. UI: 새 AI 작업 대화상자에서 시작 전 미리보기(repository.inspect 확장), 미션 상세에서 고정된 경로·blob·본문 표시, 인수 화면에서 `.iyagi/roles/` 변경이 다음 미션부터 적용된다는 안내.
+1. 새 AI 작업 대화상자에서 시작 전 미리보기(repository.inspect 확장), 인수 화면에서 `.iyagi/roles/` 변경이 다음 미션부터 적용된다는 안내.
 2. Codex 구독 경로의 `instructionSources` 중 작업 공간 밖 항목과 `skills/list` 결과를 Run 증거로 저장하고 표시.
 3. OpenCode 작업 공간 안 외부 skill 디렉터리 탐색을 실제 서버로 확인하고, 탐색되면 끄는 설정 또는 거절 조건을 추가.
 4. CLI별 system/developer 채널 전환. Claude는 `--safe-mode`에서 `--append-system-prompt-file`이 적용되는지, Codex는 `developerInstructions`, OpenCode는 메시지 `system`이 추가인지 대체인지 실제 실행으로 확인한 뒤 capability 증거와 함께 전환한다.

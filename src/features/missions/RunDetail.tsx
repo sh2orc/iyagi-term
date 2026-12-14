@@ -67,6 +67,7 @@ const TERMINAL_TASK_STATES = new Set(["succeeded", "failed", "cancelled", "super
 export interface RunDetailProps {
   mission: Mission;
   task: Task;
+  revealComposer?: boolean;
   detailTab: DetailTab;
   onDetailTabChange: (tab: DetailTab) => void;
   /** 비활성 사유의 "Lead 대화에서 대체 계획 요청" 링크 대상(없으면 링크 없이 문구만). */
@@ -92,7 +93,11 @@ export function RunDetail(props: RunDetailProps): JSX.Element {
   const model = primaryRun?.observed_model ?? primaryRun?.requested_model ?? primaryRun?.binding_snapshot?.model_id ?? null;
   const titleRef = useRef<HTMLHeadingElement>(null);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const [instructOpen, setInstructOpen] = useState(false);
+  const [instructExpanded, setInstructOpen] = useState(false);
+  const instructOpen = instructExpanded || !!props.revealComposer;
+  useEffect(() => {
+    if (props.revealComposer) setInstructOpen(true);
+  }, [props.revealComposer]);
   const [pickerOpen, setPickerOpen] = useState(false);
   const controls = useTaskControls(mission, task, primaryRun);
   const candidateId = mission.candidate_id;

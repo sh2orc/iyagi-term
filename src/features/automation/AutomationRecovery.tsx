@@ -3,6 +3,7 @@ import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
 import { useI18n } from "../../i18n";
 import { fireOutcome } from "./fireRecovery";
+import { draftReviewSource } from "./AutomationDraftReview";
 import { contextFailureText, scheduledQuotaRetryAt } from "./automationSpec";
 import { useAutomationFocusRecovery } from "./useAutomationFocusRecovery";
 import "./automationRecovery.css";
@@ -116,6 +117,7 @@ export function AutomationRecovery({ headingRef, rules, visibleRules, requests, 
             {" "}{reason} {next && <span className="automation-recovery-next">{next}</span>}
           </div>
           {option && <button type="button" aria-describedby={description}
+            aria-haspopup={kind === "draft" && draftReviewSource(rule, target) ? "dialog" : undefined}
             onClick={event => {
               // WebKit에서 포인터로 열어도 네이티브 대화상자가 호출 단추로 복귀할 수 있게 한다.
               if (kind === "draft") event.currentTarget.focus({ preventScroll: true });

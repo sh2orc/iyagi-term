@@ -827,11 +827,11 @@ impl SessionActorHandle {
         ownership: G,
     ) -> Result<InputReply, ActorError> {
         let mut dedup = self.shared.dedup.lock().unwrap_or_else(|p| p.into_inner());
-        if let DedupBegin::Replay(outcome) = dedup.begin(input_id) {
+        if let DedupBegin::Replay(outcome) = dedup.begin_guarded(input_id) {
             return Ok(InputReply::Replayed { outcome });
         }
         if let Err(e) = self.refuse_if_stalled() {
-            dedup.abort(input_id);
+            dedup.abort_guarded(input_id);
             return Err(e);
         }
         let rx = self.shared.completions.register(input_id);
@@ -840,7 +840,7 @@ impl SessionActorHandle {
                 .try_enqueue_chunk(input_id, data, None, Some(guard.clone()), revision)
         {
             self.shared.completions.unregister(input_id);
-            dedup.abort(input_id);
+            dedup.abort_guarded(input_id);
             return Err(ActorError::Input(e));
         }
         drop(dedup);
@@ -860,7 +860,7 @@ impl SessionActorHandle {
                 .dedup
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .refused(input_id, GuardRefusal::Expired);
+                .refused_guarded(input_id, GuardRefusal::Expired);
             return Err(ActorError::Refused(GuardRefusal::Expired));
         }
         // Claimed: the first attempt ends by the deadline, so only the tail of
@@ -1247,11 +1247,24 @@ pub fn start(
                     },
                 };
                 let mut dedup = writer_dedup.lock().unwrap_or_else(|p| p.into_inner());
-                match outcome {
-                    InputOutcome::Accepted(n) => dedup.complete(&chunk.input_id, n),
-                    InputOutcome::Unknown => dedup.unknown(&chunk.input_id),
-                    InputOutcome::Refused(refusal) => dedup.refused(&chunk.input_id, refusal),
-                    InputOutcome::InFlight => unreachable!("writer maps to final outcomes"),
+                // Review-gated chunks live in the guarded ring, ordinary
+                // keystrokes in the ordinary one (see `InputDedup`).
+                match (&chunk.guard, outcome) {
+                    (Some(_), InputOutcome::Accepted(n)) => {
+                        dedup.complete_guarded(&chunk.input_id, n)
+                    }
+                    (Some(_), InputOutcome::Unknown) => dedup.unknown_guarded(&chunk.input_id),
+                    (Some(_), InputOutcome::Refused(refusal)) => {
+                        dedup.refused_guarded(&chunk.input_id, refusal)
+                    }
+                    (None, InputOutcome::Accepted(n)) => dedup.complete(&chunk.input_id, n),
+                    (None, InputOutcome::Unknown) => dedup.unknown(&chunk.input_id),
+                    (None, InputOutcome::Refused(refusal)) => {
+                        dedup.refused(&chunk.input_id, refusal)
+                    }
+                    (_, InputOutcome::InFlight) => {
+                        unreachable!("writer maps to final outcomes")
+                    }
                 }
                 // 쓰기 완료 대기자에게 fan-out(W2: write_input_await).
                 writer_completions.complete(&chunk.input_id, outcome);

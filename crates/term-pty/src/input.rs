@@ -9,9 +9,11 @@
 //!   splitting is allowed on the terminal stream, but callers must encode a
 //!   whole string to UTF-8 first and hand the bytes here — encoding is
 //!   therefore applied consistently to the whole string.
-//! * `InputDedup` remembers the last 256 `input_id -> outcome` entries; a
-//!   duplicate id replays the remembered outcome instead of writing twice.
-//!   A write that errors mid-way is recorded as `Unknown`.
+//! * `InputDedup` remembers the last 256 `input_id -> outcome` entries per
+//!   ring — ordinary keystrokes and review-gated writes rotate separately, so
+//!   typing can never evict a person's reviewed send. A duplicate id replays
+//!   the remembered outcome instead of writing twice. A write that errors
+//!   mid-way is recorded as `Unknown`.
 //! * `ResizeCoalescer` applies the first resize immediately, then merges
 //!   requests until the next 16 ms boundary, last one
 //!   wins; identical dimensions are skipped.
@@ -536,26 +538,24 @@ pub enum DedupBegin {
     Replay(InputOutcome),
 }
 
-/// Ring of the last [`INPUT_DEDUP_ENTRIES`] `input_id -> outcome` pairs.
+/// One ring of the last [`INPUT_DEDUP_ENTRIES`] `input_id -> outcome` pairs.
 /// Entries still `InFlight` when the ring wraps are evicted like any other
 /// (their completion is then dropped — acceptable, the ring is a bounded
 /// replay cache, not a durability log).
 #[derive(Debug, Default)]
-pub struct InputDedup {
+struct DedupRing {
     map: HashMap<String, InputOutcome>,
     order: VecDeque<String>,
 }
 
-impl InputDedup {
-    pub fn new() -> Self {
-        Self::default()
+impl DedupRing {
+    fn get(&self, input_id: &str) -> Option<InputOutcome> {
+        self.map.get(input_id).copied()
     }
 
-    /// Register a write attempt. Duplicate ids return the remembered outcome.
-    pub fn begin(&mut self, input_id: &str) -> DedupBegin {
-        if let Some(outcome) = self.map.get(input_id) {
-            return DedupBegin::Replay(*outcome);
-        }
+    /// Remember a first-seen id as `InFlight`, evicting the oldest entry
+    /// once the ring is full.
+    fn insert_new(&mut self, input_id: &str) {
         self.map
             .insert(input_id.to_string(), InputOutcome::InFlight);
         self.order.push_back(input_id.to_string());
@@ -564,6 +564,82 @@ impl InputDedup {
                 self.map.remove(&evicted);
             }
         }
+    }
+
+    fn complete(&mut self, input_id: &str, accepted_bytes: u32) {
+        if let Some(outcome) = self.map.get_mut(input_id) {
+            *outcome = InputOutcome::Accepted(accepted_bytes);
+        }
+    }
+
+    fn unknown(&mut self, input_id: &str) {
+        if let Some(outcome) = self.map.get_mut(input_id) {
+            *outcome = InputOutcome::Unknown;
+        }
+    }
+
+    fn refused(&mut self, input_id: &str, refusal: GuardRefusal) {
+        if let Some(outcome) = self.map.get_mut(input_id) {
+            *outcome = InputOutcome::Refused(refusal);
+        }
+    }
+
+    fn abort(&mut self, input_id: &str) {
+        self.map.remove(input_id);
+        self.order.retain(|id| id != input_id);
+    }
+
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+}
+
+/// Idempotency records for one session. Ordinary keystrokes and review-gated
+/// writes (`summary.draft_send`, reviewed/process input) rotate in separate
+/// rings: a person's reviewed send must still replay its first outcome after
+/// 256 ordinary ids went through, otherwise a retried send after an ambiguous
+/// answer (connection drop, `INPUT_OUTCOME_UNKNOWN`) becomes a second write.
+/// Both rings are bounded by [`INPUT_DEDUP_ENTRIES`]; a duplicate id replays
+/// from whichever ring remembers it.
+#[derive(Debug, Default)]
+pub struct InputDedup {
+    ordinary: DedupRing,
+    guarded: DedupRing,
+}
+
+impl InputDedup {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register an ordinary write attempt. Duplicate ids return the
+    /// remembered outcome.
+    pub fn begin(&mut self, input_id: &str) -> DedupBegin {
+        if let Some(outcome) = self.guarded.get(input_id) {
+            return DedupBegin::Replay(outcome);
+        }
+        if let Some(outcome) = self.ordinary.get(input_id) {
+            return DedupBegin::Replay(outcome);
+        }
+        self.ordinary.insert_new(input_id);
+        DedupBegin::New
+    }
+
+    /// Register a review-gated write attempt. Ordinary input never evicts
+    /// these ids, so a retried reviewed send replays instead of writing
+    /// twice.
+    pub fn begin_guarded(&mut self, input_id: &str) -> DedupBegin {
+        if let Some(outcome) = self.guarded.get(input_id) {
+            return DedupBegin::Replay(outcome);
+        }
+        if let Some(outcome) = self.ordinary.get(input_id) {
+            return DedupBegin::Replay(outcome);
+        }
+        self.guarded.insert_new(input_id);
         DedupBegin::New
     }
 
@@ -575,44 +651,65 @@ impl InputDedup {
     /// never be evicted again — a slow leak of one map entry per write on a
     /// busy session.
     pub fn complete(&mut self, input_id: &str, accepted_bytes: u32) {
-        if let Some(outcome) = self.map.get_mut(input_id) {
-            *outcome = InputOutcome::Accepted(accepted_bytes);
-        }
+        self.ordinary.complete(input_id, accepted_bytes);
+    }
+
+    /// [`InputDedup::complete`] for a review-gated id.
+    pub fn complete_guarded(&mut self, input_id: &str, accepted_bytes: u32) {
+        self.guarded.complete(input_id, accepted_bytes);
     }
 
     /// Record `INPUT_OUTCOME_UNKNOWN` (write error mid-way). Update-only for
     /// the same reason as [`InputDedup::complete`].
     pub fn unknown(&mut self, input_id: &str) {
-        if let Some(outcome) = self.map.get_mut(input_id) {
-            *outcome = InputOutcome::Unknown;
-        }
+        self.ordinary.unknown(input_id);
+    }
+
+    /// [`InputDedup::unknown`] for a review-gated id.
+    pub fn unknown_guarded(&mut self, input_id: &str) {
+        self.guarded.unknown(input_id);
     }
 
     /// Record a refused review-gated write (nothing written), so a duplicate
     /// id replays the refusal instead of writing. Update-only.
     pub fn refused(&mut self, input_id: &str, refusal: GuardRefusal) {
-        if let Some(outcome) = self.map.get_mut(input_id) {
-            *outcome = InputOutcome::Refused(refusal);
-        }
+        self.ordinary.refused(input_id, refusal);
+    }
+
+    /// [`InputDedup::refused`] for a review-gated id.
+    pub fn refused_guarded(&mut self, input_id: &str, refusal: GuardRefusal) {
+        self.guarded.refused(input_id, refusal);
     }
 
     /// Forget an id (used when enqueue failed and the write never reached
     /// the writer: a retry should be treated as fresh).
     pub fn abort(&mut self, input_id: &str) {
-        self.map.remove(input_id);
-        self.order.retain(|id| id != input_id);
+        self.ordinary.abort(input_id);
+    }
+
+    /// [`InputDedup::abort`] for a review-gated id.
+    pub fn abort_guarded(&mut self, input_id: &str) {
+        self.guarded.abort(input_id);
     }
 
     pub fn get(&self, input_id: &str) -> Option<InputOutcome> {
-        self.map.get(input_id).copied()
+        self.ordinary
+            .get(input_id)
+            .or_else(|| self.guarded.get(input_id))
     }
 
+    /// Ordinary ids remembered; the review-gated ring is counted by
+    /// [`InputDedup::len_guarded`].
     pub fn len(&self) -> usize {
-        self.order.len()
+        self.ordinary.len()
+    }
+
+    pub fn len_guarded(&self) -> usize {
+        self.guarded.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.ordinary.is_empty() && self.guarded.is_empty()
     }
 }
 
@@ -961,7 +1058,11 @@ mod tests {
         d.complete("first", 42);
         assert_eq!(d.get("first"), None, "되살아나지 않는다");
         assert_eq!(d.len(), INPUT_DEDUP_ENTRIES, "링 상한을 넘지 않는다");
-        assert_eq!(d.map.len(), INPUT_DEDUP_ENTRIES, "맵도 링과 같은 크기다");
+        assert_eq!(
+            d.ordinary.map.len(),
+            INPUT_DEDUP_ENTRIES,
+            "맵도 링과 같은 크기다"
+        );
     }
 
     #[test]
@@ -971,6 +1072,74 @@ mod tests {
         d.abort("x");
         assert_eq!(d.len(), 0);
         assert_eq!(d.begin("x"), DedupBegin::New);
+    }
+
+    /// R5: 타이핑이 초안 `input_id`를 축출하면, 응답을 못 받은 재요청이
+    /// "처음 보는 요청"이 되어 초안이 두 번 쓰인다. 검토된 쓰기는 자기 링을
+    /// 쓰므로 일반 입력으로는 밀려나지 않는다.
+    #[test]
+    fn ordinary_input_never_evicts_a_reviewed_send() {
+        let mut d = InputDedup::new();
+        assert_eq!(d.begin_guarded("draft"), DedupBegin::New);
+        d.complete_guarded("draft", 6);
+        for i in 0..(INPUT_DEDUP_ENTRIES * 2) {
+            d.begin(&format!("key-{i}"));
+        }
+        assert_eq!(
+            d.begin_guarded("draft"),
+            DedupBegin::Replay(InputOutcome::Accepted(6)),
+            "일반 입력이 링을 두 번 돌려도 초안은 재생된다"
+        );
+    }
+
+    /// 같은 id는 어느 경로로 다시 와도 쓰지 않는다(멱등은 경로와 무관하다).
+    #[test]
+    fn a_duplicate_id_replays_from_either_ring() {
+        let mut d = InputDedup::new();
+        assert_eq!(d.begin_guarded("draft"), DedupBegin::New);
+        d.refused_guarded("draft", GuardRefusal::OutputChanged);
+        assert_eq!(
+            d.begin("draft"),
+            DedupBegin::Replay(InputOutcome::Refused(GuardRefusal::OutputChanged)),
+            "일반 입력 경로로 와도 거절을 재생한다"
+        );
+        assert_eq!(
+            d.begin_guarded("draft"),
+            DedupBegin::Replay(InputOutcome::Refused(GuardRefusal::OutputChanged))
+        );
+
+        let mut d = InputDedup::new();
+        assert_eq!(d.begin("key"), DedupBegin::New);
+        d.complete("key", 1);
+        assert_eq!(
+            d.begin_guarded("key"),
+            DedupBegin::Replay(InputOutcome::Accepted(1)),
+            "검토된 경로로 와도 완료된 쓰기를 재생한다"
+        );
+    }
+
+    #[test]
+    fn the_reviewed_ring_evicts_only_reviewed_ids() {
+        let mut d = InputDedup::new();
+        assert_eq!(d.begin("key"), DedupBegin::New);
+        for i in 0..(INPUT_DEDUP_ENTRIES + 1) {
+            d.begin_guarded(&format!("draft-{i}"));
+        }
+        assert_eq!(
+            d.len_guarded(),
+            INPUT_DEDUP_ENTRIES,
+            "검토 링도 상한이 있다"
+        );
+        assert_eq!(
+            d.begin_guarded("draft-0"),
+            DedupBegin::New,
+            "가장 오래된 초안은 축출된다"
+        );
+        assert_eq!(
+            d.begin("key"),
+            DedupBegin::Replay(InputOutcome::InFlight),
+            "일반 입력은 초문 그대로 남는다"
+        );
     }
 
     #[test]

@@ -84,7 +84,8 @@ export function MessageComposer(props: Props): JSX.Element {
     </div>;
   }
 
-  return <div className={`mission-composer${task ? " mission-task-composer" : ""}`} data-testid={task ? "task-composer" : undefined}>
+  return <div className={`mission-composer${task ? " mission-task-composer" : ""}`} data-testid={task ? "task-composer" : undefined}
+    role="group" aria-label={props.recipient} tabIndex={-1}>
     <div className="mission-composer-recipient" data-testid={task ? "task-recipient" : "lead-recipient"}>{props.recipient}</div>
     <div className="mission-composer-row">
       <textarea className="mission-composer-input" value={draft.text} placeholder={props.placeholder}

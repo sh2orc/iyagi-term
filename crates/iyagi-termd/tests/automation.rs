@@ -1,8 +1,7 @@
 //! `automation` — 자동 입력 규칙(automation/mod.rs).
 //!
 //! 계약:
-//! * 규칙은 터미널에 치지 않는다: 보낼 때가 되면 보낼 글을 알리고(`paused`/`cli-draft`, 보낸 것으로
-//!   센다) 그 터미널에서 멈춘다. 사람이 거기서 보내면 다음 차례를 기다린다.
+//! * 위임한 입력은 대상 PTY로 직접 보낸다. 보호 모드의 AI 입력은 승인 절차를 거친다.
 //! * 출력 문구 조건: 문구가 새로 나타나면 사람이 친 뒤의 유예(5 s)가 지나고
 //!   출력이 가라앉은 뒤 보낼 글을 알린다. 최대 횟수에 닿으면
 //!   그 터미널은 끝나고, 고른 터미널이 모두 끝나면 규칙도 끝난다(`completed`).
@@ -45,6 +44,17 @@ fn live_echo_shell(control: &mut Client) -> String {
     launch["session_id"]
         .as_str()
         .expect("session id")
+        .to_string()
+}
+
+#[cfg(unix)]
+fn live_line_shell(control: &mut Client) -> String {
+    let mut launch = common::launch_request("shell", &[], "1048576");
+    launch["program"] = json!("/bin/sh");
+    launch["argv"] = json!(["-c", LINE_SHELL]);
+    control.request("workload.launch", launch).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
         .to_string()
 }
 
@@ -117,7 +127,7 @@ fn wait_journal(control: &mut Client, session: &str, needle: &str) {
     }
 }
 
-/// 규칙이 치지 않고 알린 초안(`paused`/`cli-draft`)을 기다린다 — 손으로 멈춘 `paused`는 건너뛴다.
+/// 대상 터미널에 실제로 전송한 이벤트를 기다린다.
 fn wait_fired(control: &mut Client, forbid: &[&str]) -> Value {
     wait_change(control, "fired", forbid)
 }
@@ -1610,6 +1620,102 @@ fn fire_now_rejects_pre_edit_tokens_even_after_returning_to_the_same_goal() {
     assert_eq!(ai.requests.lock().unwrap().len(), 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn full_access_recomposes_after_input_and_submits_exactly_one_fresh_line() {
+    let (started, writing) = std::sync::mpsc::channel();
+    let (release, response) = std::sync::mpsc::channel();
+    let mut first = true;
+    let ai = fake_ai_with(move || {
+        if std::mem::take(&mut first) {
+            started.send(()).unwrap();
+            response.recv_timeout(SETTLE).unwrap();
+            "obsolete-instruction".into()
+        } else {
+            "fresh-instruction".into()
+        }
+    });
+    let daemon = spawn("automation-full-access");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let session = live_line_shell(&mut control);
+    let (view, epoch) = attach_writer(&mut control, &session);
+    control.request("automation.ai.set", json!({ "base_url": ai.base_url, "model": "fake" })).unwrap();
+    let rule = create(&mut control, json!({
+        "target": { "kind": "sessions", "session_ids": [session] },
+        "trigger": { "kind": "every", "interval_ms": 3_600_000 },
+        "text": "", "writer": { "goal": "Continue" },
+        "full_access": true, "protected": true, "submit": false
+    })).unwrap();
+    let request = uuid_v4();
+    control.request("automation.update", json!({
+        "action": "fire_now", "rule_id": rule["rule_id"], "request_id": request,
+        "expected_rule_revision": rule["rule_revision"], "expected_session_ids": [session]
+    })).unwrap();
+    writing.recv_timeout(SETTLE).unwrap();
+    send_input(&mut control, &session, &epoch, &view, "my-edits\r");
+    wait_journal(&mut control, &session, "LINE[my-edits]");
+    release.send(()).unwrap();
+    let fired = wait_fired(&mut control, &["paused", "failed"]);
+    assert_eq!(fired["text"], "fresh-instruction", "{fired}");
+    // Only a real Enter reaches read(1). A PTY echo alone cannot satisfy this check.
+    wait_journal(&mut control, &session, "LINE[fresh-instruction]");
+    assert_eq!(records(&mut control, &session, "LINE[fresh-instruction]"), 1);
+    assert_eq!(records(&mut control, &session, "obsolete-instruction"), 0);
+    let list = control.request("automation.list", json!({})).unwrap();
+    let target = &list["rules"][0]["targets"][0];
+    assert_eq!(target["fires"], 1);
+    assert_eq!(target["manual_fire"]["request_id"], request);
+    assert_eq!(target["manual_fire"]["status"], "completed");
+    assert_eq!(ai.requests.lock().unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn full_access_submits_once_to_the_original_terminal_after_switching_tabs() {
+    let (started, writing) = std::sync::mpsc::channel();
+    let (release, response) = std::sync::mpsc::channel();
+    let ai = fake_ai_with(move || {
+        started.send(()).unwrap();
+        response.recv_timeout(SETTLE).unwrap();
+        "original-target-only".into()
+    });
+    let daemon = spawn("automation-full-access-focus");
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let original = live_line_shell(&mut control);
+    let other = live_line_shell(&mut control);
+    attach_writer(&mut control, &original);
+    attach_writer(&mut control, &other);
+    control
+        .request("session.focus", json!({ "session_id": original }))
+        .unwrap();
+    control
+        .request("automation.ai.set", json!({ "base_url": ai.base_url, "model": "fake" }))
+        .unwrap();
+    create(
+        &mut control,
+        json!({
+            "target": { "kind": "sessions", "session_ids": [original] },
+            "trigger": { "kind": "every", "interval_ms": 10_000 },
+            "text": "", "writer": { "goal": "Continue" },
+            "full_access": true, "submit": true, "max_fires": 1
+        }),
+    )
+    .unwrap();
+
+    // 실제 주기 실행의 응답이 오기 전에 같은 창에서 다른 터미널로 이동한다.
+    writing.recv_timeout(SETTLE).unwrap();
+    control
+        .request("session.focus", json!({ "session_id": other }))
+        .unwrap();
+    release.send(()).unwrap();
+    let fired = wait_fired(&mut control, &["paused", "failed"]);
+    assert_eq!(fired["session_id"], original);
+    wait_journal(&mut control, &original, "LINE[original-target-only]");
+    assert_eq!(records(&mut control, &original, "LINE[original-target-only]"), 1);
+    assert_eq!(records(&mut control, &other, "original-target-only"), 0);
+    assert_eq!(ai.requests.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn overlapping_ai_request_never_submits_the_users_unfinished_line() {
     let (started, writing) = std::sync::mpsc::channel();
@@ -2546,8 +2652,7 @@ fn partial_ai_input_can_be_undone_once_and_then_resumed() {
     );
 }
 
-/// "AI CLI가 돌 때만" 규칙은 읽는 CLI(키 단위 모드에서 읽은 바이트를 되비춘다)에도 치지 않는다 — 보낼 글을
-/// 초안으로 알리고(`paused`·`cli-draft`) 그 터미널에서 멈춘다. 사람이 거기서 보내면 다시 돈다.
+/// "AI CLI가 돌 때만" 규칙은 입력을 읽는 CLI에 직접 쓴다.
 #[cfg(unix)]
 #[test]
 fn an_ai_cli_rule_types_and_submits_directly() {
@@ -4312,7 +4417,7 @@ fn reviewed_context_sends_only_the_exact_masked_preview_and_requires_pty_approva
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0].1,
-        json!({"model":preview["model"],"messages":[{"role":"system","content":preview["system"]},{"role":"user","content":preview["user"]}]})
+        json!({"model":preview["model"],"max_tokens":4096,"messages":[{"role":"system","content":preview["system"]},{"role":"user","content":preview["user"]}]})
     );
 }
 

@@ -3,7 +3,7 @@
  * 검증 표는 term-contracts `AutomationSpec::validate`의 시험과 같은 경계를 고정한다.
  */
 import { describe, expect, it } from "vitest";
-import { t } from "../../i18n";
+import { t, translate } from "../../i18n";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationSpec } from "../../generated/AutomationSpec";
 import { RpcClientError } from "../daemon/client";
@@ -333,6 +333,34 @@ describe("표시 문구", () => {
     expect(automationReasonText(null, t)).toBeNull();
   });
 
+  it("요청 거절 문구는 max_tokens 원인과 해결 방법을, 예산 소진 문구는 직접 재개만 한국어·영어로 알린다", () => {
+    const ko = {
+      rejected: translate("ko", "automation.reason.ai-rejected"),
+      context: translate("ko", "context.rejected"),
+      budget: translate("ko", "automation.reason.ai-budget"),
+    };
+    const en = {
+      rejected: translate("en", "automation.reason.ai-rejected"),
+      context: translate("en", "context.rejected"),
+      budget: translate("en", "automation.reason.ai-budget"),
+    };
+    // 데몬은 거절 원인을 따로 싣지 않는다(원문이 "provider rejected the request"로 바뀐다). 그래서 원인과
+    // 해결 방법을 일반 거절 문구 자체에 둔다 — 다른 원인의 거절에도 같은 문구가 보인다.
+    for (const text of [ko.rejected, ko.context, en.rejected, en.context]) {
+      expect(text).toContain("max_tokens");
+    }
+    expect(ko.rejected).toMatch(/다시 보내지/);
+    expect(ko.context).toMatch(/다시 보내지/);
+    expect(en.rejected).toMatch(/resending/);
+    expect(en.context).toMatch(/resend/);
+    expect(ko.rejected).not.toBe(en.rejected);
+    expect(ko.context).not.toBe(en.context);
+    // 예산은 직접 재개할 때만 갱신된다.
+    expect(ko.budget).toContain("재개");
+    expect(en.budget).toContain("Resume");
+    expect(ko.budget).not.toBe(en.budget);
+  });
+
   it("ASCII만 접어 비교한다", () => {
     expect(containsIgnoreAsciiCase("Run CONTINUE now", "continue")).toBe(true);
     expect(containsIgnoreAsciiCase("anything", "")).toBe(false);
@@ -524,6 +552,8 @@ describe("한도 복구 시각", () => {
     })).toBe(5678);
     for (const target of [
       { phase: "paused", reason_code: "ai-quota" },
+      // 예산 소진은 자동 재연결 약속이 아니다 — 직접 재개할 때만 새 예산으로 이어간다.
+      { phase: "paused", reason_code: "ai-budget", next_fire_at_ms: 1234 },
       { phase: "paused", reason_code: "ai-approval", next_fire_at_ms: 1234 },
       { phase: "paused", reason_code: "ai-quota", next_fire_at_ms: 1234, review_status: "pending" },
       { phase: "watching", reason_code: "ai-error", next_fire_at_ms: 1234 },

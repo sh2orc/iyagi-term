@@ -458,7 +458,7 @@
 - OpenCode: `OPENCODE_DISABLE_CLAUDE_CODE`와 `OPENCODE_DISABLE_EXTERNAL_SKILLS`를 추가했다. 설치 버전 1.18.30 번들에서 두 설정 이름과, 기존 `OPENCODE_DISABLE_PROJECT_CONFIG`가 프로젝트 지시 파일·설정 탐색을 끄는 조건을 확인했다.
 - 연결 보류: 같은 시각 다른 작업이 Mission 계약·service·execution·Git helper를 변경 중이어서 `RoleInstruction` wire 타입, `Mission.role_instructions`, start 고정, Run 문맥 전달, TS 생성 타입은 넣지 않았다. 따라서 현재 제품에서 역할 지시문은 아직 적용되지 않는다.
 - 검증: 사용자 요청에 따라 cargo 빌드·시험과 명세 검사 스크립트를 실행하지 않았다. 추가한 단위 시험(role_files 7개, Codex instructionSources 1개)과 parity 시험은 미실행이다.
-- Mission 연결(2026-12-11): `RoleInstruction` wire 타입과 `Mission.role_instructions`(비어 있으면 생략, TS optional)를 추가했다. `mission.control(start)`가 binding 검사 뒤 `policy.allowed_roles ∪ role_bindings[].role`의 파일을 base commit에서 읽어 `text/markdown` 미션 artifact로 저장하고 첫 Lead task와 같은 트랜잭션에 기록한다. 잘못된 항목은 `INVALID_ARGUMENT`+`role_instruction_invalid`로 거절하며 미션·작업을 바꾸지 않는다. Run 문맥 JSON의 `role_instructions`에는 그 task 역할의 항목 하나만 artifact 검사 경로로 읽어 넣고, 고정 prompt에 우선순위 문장을 추가했다. 검증: role_files 단위 7개, 실제 actor로 고정·자기 역할만 전달·시작 후 checkout 변경 무시와 symlink 거절을 확인하는 시험 2개, ts-rs 재생성 결과와 `src/generated` 일치. UI 표시·시작 전 미리보기(10 §6.1)는 남아 있다.
+- Mission 연결(2026-12-11): `RoleInstruction` wire 타입과 `Mission.role_instructions`(비어 있으면 생략, TS optional)를 추가했다. `mission.control(start)`가 binding 검사 뒤 `policy.allowed_roles ∪ role_bindings[].role`의 파일을 base commit에서 읽어 `text/markdown` 미션 artifact로 저장하고 첫 Lead task와 같은 트랜잭션에 기록한다. 잘못된 항목은 `INVALID_ARGUMENT`+`role_instruction_invalid`로 거절하며 미션·작업을 바꾸지 않는다. Run 문맥 JSON의 `role_instructions`에는 그 task 역할의 항목 하나만 artifact 검사 경로로 읽어 넣고, 고정 prompt에 우선순위 문장을 추가했다. 검증: role_files 단위 7개, 실제 actor로 고정·자기 역할만 전달·시작 후 checkout 변경 무시와 symlink 거절을 확인하는 시험 2개, ts-rs 재생성 결과와 `src/generated` 일치. 고정된 역할 지시문 확인 화면은 53절에 기록했다. 시작 전 미리보기는 남아 있다.
 
 ### 50. 오케스트레이터 검토 수정(2026-12-11)
 
@@ -520,16 +520,28 @@
   - `dropping_adapter_stops_its_owned_running_child`(오늘 들어온 비차단 Drop 시험)는 전체 lib 실행 7번 중 2번 4초 마감을 넘겼다. 단독 3회는 0.02초에 통과했다. 원인은 확인하지 못했다.
   - mission_e2e: 부하 평균 12에서 23개 모두 통과(22초). 25 전후에서는 5~8개가 마감을 넘겼다. 이때 검증 exec는 0.9~1.9초로 끝났고, 지연은 구현 exec 종료 뒤 후보 기록까지의 데몬 후처리였다(중간값 9~10초, 최대 18~22초). 12-11에 기록한 부하 민감성과 같은 양상이다.
 
+### 52. AI 작업별 메시지 저장 확인 목록 (2026-12-14)
+
+- AI 작업 화면의 **저장 확인 필요**에서 Lead, 개별 할 일, 대체 메시지의 미확인 요청을 함께 볼 수 있다. 항목을 선택하면 원래 입력창이나 원본 메시지로 이동한다. 전송 결과는 사용자가 직접 같은 요청으로 확인한다.
+- 목록은 해당 미션의 IndexedDB 기록과 이 창에 남은 요청을 수신자와 대체 원본별로 합친다. 목록 조회 중에는 본문을 내려받거나 전송하지 않는다. 읽을 수 없는 기록은 보존하고 개수를 표시한다.
+- Vitest 12개 파일에서 200건이 통과했다. 다른 창에서 확인을 마친 경우와 뒤늦은 목록 응답도 포함한다. Chromium과 WebKit에서는 모의 데몬과 실제 IndexedDB를 사용해 재시작 복원, 키보드 이동, 동일 요청 확인, 손상 기록 분리와 창 간 경합을 검증했다.
+
+### 53. AI 작업 시작 시 고정된 역할 지시문 확인 (2026-12-14)
+
+- 고정된 지시문이 있는 AI 작업에서 **역할 지시문**을 열면 역할별 원본 경로, 기준 커밋, 전체 Git blob ID와 본문을 볼 수 있다. 할 일 상세에서는 해당 역할을 먼저 선택한다. 초안과 고정 기록이 없는 작업에서는 단추를 표시하지 않는다.
+- 선택한 역할의 저장된 본문만 최대 32 KiB까지 읽는다. 페이지 순서, 길이, SHA-256과 UTF-8 검증을 마친 뒤 일반 텍스트로 표시한다. 역할을 바꾸거나 창을 닫으면 이전 응답을 무시하고 추가 페이지 요청을 멈춘다.
+- Vitest 5개 파일 109건이 통과했다. 역할 전환 중 늦은 응답, 손상된 본문의 재조회, 크기 제한, 키보드 취소와 초점 복귀, 읽기 코드를 공유하는 메시지 복구가 포함된다. 실제 CLI 실행과 설치된 앱 화면은 확인하지 않았다.
+
 ## 아직 완료되지 않은 경로
 
 1. 세 CLI의 저장된 인증과 Codex/Claude 관리 구독 로그인 확인을 연결했다. Claude의 실제 구독 로그인·유료 추론 및 각 CLI/OS/인증 조합의 호환성 검증은 남아 있다. 임의 endpoint·로컬 모델·다른 OAuth 연결, 인증 등록 중 충돌/중단 복구와 연결 관리 UI도 필요하다. probe의 provider/auth별 증거 구분·정확한 버전 조회와 실패/대상 변경 시 관측 무효화는 위 39절에서 연결했다. 신규·미조회·레거시 binding과 준비된 Run의 서버 소유 증거 처리는 위 40절에서 연결했다. 역할별 필수 기능과 실행 직전 버전 재확인은 위 41절에서 연결했다. entrypoint의 내용 지문·관측 revision과 시작 준비 대조는 45절에서 연결했다. interpreter/launcher child 및 admission/gate→OS exec의 파일 고정·원자적 교체 방지는 더 보강해야 한다. macOS aarch64의 Codex 0.154.0/openai/구독/gpt-5.6-luna는 아래 42절에서 실제 모델 일치·읽기·쓰기 범위·승인·취소를 확인해 네 역할 배정을 허용했다. 이 조합의 실제 모델 전체 미션은 44절에서 확인했다. 다른 조합의 scoped_write와 실제 모델의 장애·복구 경로는 별도 미검증이다. 해석기가 없는 참조를 무시한 채 실행하지 않는다.
 2. Unknown/Interrupted의 영속 Exec 종료 증거 검증·새 시도 결정과 재시작 시 provider Exec 예약 재구성을 연결했다. 식별자가 저장된 Linux cgroup의 상태 조회·재소유·취소·종료 저장까지 연결했다. macOS의 새 실행은 독립 관찰자를 통해 재연결·취소·종료 기록 저장을 지원한다. Windows, 독립 관찰자 없는 legacy 트리와 식별자 없는 과거 기록, 이미 사라진 native 그룹/관찰자의 추가 증명, provider 재연결·결과 재조회는 남아 있다. 영속 저장이 장기간 실패하면 Exec worker/예약을 유지하며 재시도한다. 이 상태의 복구와 고정적인 저장 계약 오류의 별도 분류가 필요하다.
-3. 일반 메시지의 active steer outbox·응답 확인·다음 실행 문맥·새 Lead 계획 생성과 실패한 Lead의 명시적 복구 대기는 연결했다. 전달 불명/거절 사용자 지시의 명시적 대체 메시지 API·UI를 연결했다. 일반 입력창의 저장 응답 불명은 같은 요청으로 확인하며 화면 이동에도 유지한다. UI 앱 재시작 뒤 확인 중인 일반/대체 요청을 같은 입력창에서 복원한다. provider 상태 재조회, 큰 문맥의 정리, 미확인 전송의 통합 목록·손상 기록 관리와 다른 수신자로 옮겨야 하는 복구 동선은 남아 있다. 메시지 본문만으로 기존 계약을 확대하거나 불명 요청을 자동 재전송하지 않는다.
+3. 일반 메시지의 active steer outbox·응답 확인·다음 실행 문맥·새 Lead 계획 생성과 실패한 Lead의 명시적 복구 대기는 연결했다. 전달 불명/거절 사용자 지시의 명시적 대체 메시지 API·UI를 연결했다. 일반 입력창의 저장 응답 불명은 같은 요청으로 확인하며 화면 이동에도 유지한다. UI 앱 재시작 뒤 확인 중인 일반/대체 요청을 같은 입력창에서 복원한다. 미션별 미확인 전송 목록은 52절에서 연결했다. provider 상태 재조회, 큰 문맥의 정리, 손상 기록 관리와 다른 수신자로 옮겨야 하는 복구 동선은 남아 있다. 메시지 본문만으로 기존 계약을 확대하거나 불명 요청을 자동 재전송하지 않는다.
 4. 실제 active_time 계정, 시간 예산 차단, 실행별 비용 예약, 미확인 비용 정책과 알려진 provider reset의 연결별 예약 대기를 연결했다. 계정 변경 후 제한 재조회·여러 binding의 계정 quota 매핑·해제 시각 미확인 제한의 복구와 provider/검증 timeout 단계의 일관된 영속 기록은 남아 있다. 예상 비용 검사는 이미 실행 중인 제공자의 실제 청구 상한을 강제하지 않는다.
 5. 확인된 작업/계획/인증 실패의 사용자 재시도·실패 종료 결정, 의존 작업 차단, 작업 요청 미전송이 증명된 transient failure의 지연 재시도와 잘못된 계획의 제한된 형식 수리, 필수 작업 실패의 Lead 대체 계획과 복구 소진 후 종료 확인을 연결했다. 충돌 후보 제외와 필수 대체 계획은 위 37절에서 연결했다. 그 밖의 이미 접수된 실행의 외부 영향 평가를 통한 자동 재시도, 임의 통합 입력 변경과 나머지 phase 전이의 완결성은 남아 있다. 선택 작업 대기/취소와 필수 취소의 명시적 재시도·대체 계획은 위 36절에서 연결했다. 통합의 불명 workspace는 명세에 따라 재사용하지 않으며 위 35절의 새 workspace 재구성과 명시적 영향 확인을 연결했다. 여러 필수 리뷰의 완료를 기다리는 조건과 기존 검증/리뷰의 수정 사이클은 유지한다.
 6. 검증 명령과 통합 subprocess는 영속 Exec에 연결했다. macOS verifier의 환경·네트워크·입력 쓰기 차단은 47절에서 연결했다. 신규 저장소 identity 중복 등록은 48절에서 막았다. 모호한 legacy ID의 명시적 병합, LFS/특수 파일 지원, 대용량 출력/patch의 전체 자원 상한, 다른 OS의 격리 실행기와 검증 준비 Git·출력 디스크의 전체 강제 한도는 남아 있다. 통합 helper의 결과 byte 제한은 Git patch와 manifest 생성 중 전체 메모리 상한을 보장하지 않는다.
 7. 설정 편집/오류 복구의 나머지 UX, 활동 로그의 장기 artifact 보존 비용, OS·CLI·인증 조합별 실제 호환성과 릴리스 검증.
-8. 역할 지시문(49절, 10 명세): Mission 연결은 2026-12-11에 완료했다. UI 표시·시작 전 미리보기, Codex 구독 경로의 사용자 지시·skill 관측 기록, OpenCode 작업 공간 skill 탐색 확인, 세 runtime의 실제 격리 증거가 남아 있다.
+8. 역할 지시문의 Mission 연결은 2026-12-11에 완료했고 고정된 지시문 확인 화면은 53절에서 연결했다. 시작 전 미리보기, 인수 화면에서 역할 파일 변경 안내, Codex 구독 경로의 사용자 지시·skill 관측 기록, OpenCode 작업 공간 skill 탐색 확인, 세 runtime의 실제 격리 증거가 남아 있다.
 
 위 항목이 남아 있으므로 전체 기능을 완료 또는 production-ready로 판정하지 않는다. 자동 시험 통과와 실제 provider 호환성 검증은 별도 증거다.
 

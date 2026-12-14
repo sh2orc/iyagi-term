@@ -8,10 +8,12 @@ const OVERSCAN = 360;
 
 type Range = { start: number; end: number };
 
-export function VirtualizedRuleList({ rules, renderRule, focusRule, label, hint, hintId }: {
+export function VirtualizedRuleList({ rules, renderRule, focusRule, revealRuleId, label, hint, hintId }: {
   rules: readonly AutomationRule[];
   renderRule: (rule: AutomationRule, index: number) => ReactNode;
   focusRule: (ruleId: string) => void;
+  /** Mount a card for a jump whose focus is handled by the card itself. */
+  revealRuleId?: string;
   label: string;
   hint: string;
   hintId: string;
@@ -124,9 +126,7 @@ export function VirtualizedRuleList({ rules, renderRule, focusRule, label, hint,
     }
   }, [pendingFocus, rules, start, end, focusRule]);
 
-  const navigate = (index: number) => {
-    const bounded = Math.max(0, Math.min(rules.length - 1, index));
-    setPendingFocus(bounded);
+  const reveal = useCallback((bounded: number) => {
     if (bounded >= start && bounded < end) return;
     setRange({ start: Math.max(0, bounded - 2), end: Math.min(rules.length, bounded + 3) });
     const list = listRef.current;
@@ -135,7 +135,13 @@ export function VirtualizedRuleList({ rules, renderRule, focusRule, label, hint,
       const listTop = list.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop;
       viewport.scrollTop = listTop + Math.max(0, offsets[bounded] - (viewport.clientHeight || 800) / 2);
     }
-  };
+  }, [start, end, rules.length, offsets]);
+
+  useLayoutEffect(() => {
+    if (!revealRuleId) return;
+    const index = rules.findIndex(rule => rule.rule_id === revealRuleId);
+    if (index >= 0) reveal(index);
+  }, [revealRuleId, rules, reveal]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLUListElement>) => {
     if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key) || event.ctrlKey || event.metaKey || event.altKey) return;
@@ -148,7 +154,8 @@ export function VirtualizedRuleList({ rules, renderRule, focusRule, label, hint,
           : current < 0 ? rules.length - 1 : Math.max(0, current - 1);
     event.preventDefault();
     event.stopPropagation();
-    navigate(next);
+    setPendingFocus(next);
+    reveal(next);
   };
 
   const topHeight = start > 0 ? Math.max(0, offsets[start] - GAP) : 0;

@@ -385,6 +385,11 @@ export function memoryMessageJournalForTests(): MessageJournal {
     if (old && JSON.stringify(copy(old)) !== JSON.stringify(copy(p))) throw new PendingMessageConflict(copy(old));
   };
   return {
+    list: async missionId => ({
+      recipients: [...rows.values()].filter(p => p.mission_id === missionId)
+        .map(p => ({ taskId: p.target_task_id, sourceId: p.supersedes_message_id ?? null })),
+      invalid: 0,
+    }),
     load: async scope => rows.has(scope) ? copy(rows.get(scope)!) : null,
     save: async p => { check(p); rows.set(key(p), copy(p)); },
     forget: async p => { check(p); rows.delete(key(p)); },

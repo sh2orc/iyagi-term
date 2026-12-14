@@ -21,6 +21,7 @@ const RATE_LIMITED: u8 = 7;
 const AUTH_FAILED: u8 = 8;
 const QUOTA_EXHAUSTED: u8 = 9;
 const REQUEST_REJECTED: u8 = 10;
+const BUDGET_EXHAUSTED: u8 = 11;
 const TTL: u64 = 120_000;
 const FILE_LIMIT: usize = 8192;
 const TOTAL: usize = 16384;
@@ -91,6 +92,7 @@ impl Ticket {
                 RATE_LIMITED => Some(AI_RATE_LIMITED.into()),
                 AUTH_FAILED => Some(AI_AUTH.into()),
                 QUOTA_EXHAUSTED => Some(AI_QUOTA.into()),
+                BUDGET_EXHAUSTED => Some(AI_BUDGET.into()),
                 REQUEST_REJECTED => Some(AI_REJECTED.into()),
                 _ => None,
             },
@@ -103,6 +105,7 @@ impl Ticket {
             Some(AI_RATE_LIMITED) => RATE_LIMITED,
             Some(AI_AUTH) => AUTH_FAILED,
             Some(AI_QUOTA) => QUOTA_EXHAUSTED,
+            Some(AI_BUDGET) => BUDGET_EXHAUSTED,
             Some(AI_REJECTED) => REQUEST_REJECTED,
             _ => FAILED,
         };
@@ -144,7 +147,7 @@ impl Ticket {
         }
         let text = writer::reviewed_chat(
             &state.providers,
-            job.correlation_id,
+            (&job.rule_id, job.correlation_id),
             endpoint,
             &built.system,
             &built.user,

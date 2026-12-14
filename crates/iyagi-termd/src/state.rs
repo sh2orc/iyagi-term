@@ -596,6 +596,9 @@ pub struct DaemonState {
 pub trait GpuInventory: Send + Sync {
     fn devices(&self) -> Option<Vec<String>>;
 
+    /// Stop accepting queries and reap any owned probes before daemon exit.
+    fn shutdown(&self) {}
+
     /// CUDA-visible device identifier for an admitted device.
     fn cuda_visible_device(&self, _device_id: &str) -> Option<String> {
         None

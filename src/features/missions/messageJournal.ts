@@ -2,6 +2,7 @@ import type { MissionMessageParams } from "../../generated/MissionMessageParams"
 import type { ArtifactRef } from "../../generated/ArtifactRef";
 import type { DaemonClient } from "../daemon/client";
 import { MISSION_TEXT_MAX_BYTES } from "./artifactUpload";
+import { readVerifiedText } from "./verifiedArtifact";
 
 export const MESSAGE_JOURNAL_DB = "iyagi.mission-message-recovery.v1";
 const TABLE = "pending";
@@ -12,7 +13,11 @@ export class PendingMessageConflict extends Error {
   constructor(readonly pending: MissionMessageParams) { super("Another send still requires confirmation"); }
 }
 
+export type PendingRecipient = { taskId: string | null; sourceId: string | null };
+export type PendingRecipients = { recipients: PendingRecipient[]; invalid: number };
+
 export interface MessageJournal {
+  list(missionId: string): Promise<PendingRecipients>;
   load(scope: string): Promise<MissionMessageParams | null>;
   save(params: MissionMessageParams): Promise<void>;
   forget(params: MissionMessageParams): Promise<void>;
@@ -99,7 +104,33 @@ export function createMessageJournal(factory: IDBFactory = indexedDB): MessageJo
       };
     });
   }
+  async function list(missionId: string): Promise<PendingRecipients> {
+    const db = await open();
+    // messageScope stores a JSON tuple. Match the complete first field, including the comma.
+    const prefix = "[" + JSON.stringify(missionId) + ",";
+    const range = IDBKeyRange.bound(prefix, prefix + "\uffff");
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(TABLE, "readonly");
+      const result: PendingRecipients = { recipients: [], invalid: 0 };
+      tx.oncomplete = () => resolve(result);
+      tx.onabort = () => reject(tx.error ?? new Error("Message recovery index unavailable"));
+      const request = tx.objectStore(TABLE).openCursor(range);
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        try {
+          const params = decodePendingMessage(cursor.value, String(cursor.key));
+          result.recipients.push({ taskId: params.target_task_id, sourceId: params.supersedes_message_id ?? null });
+        } catch {
+          // Keep damaged records untouched without hiding valid recipients.
+          result.invalid++;
+        }
+        cursor.continue();
+      };
+    });
+  }
   return {
+    list,
     load: scope => transact(scope, "load"),
     save: async params => { await transact(scopeOf(params), "save", params); },
     forget: async params => { await transact(scopeOf(params), "forget", params); },
@@ -114,22 +145,5 @@ export function getMessageJournal(): MessageJournal {
 export function setMessageJournalForTests(value: MessageJournal): void { journal = value; }
 
 export async function readPendingMessageBody(client: Pick<DaemonClient, "artifactRead">, ref: ArtifactRef): Promise<string> {
-  const length = Number(ref.bytes);
-  if (!Number.isSafeInteger(length) || length < 0 || length > MISSION_TEXT_MAX_BYTES) throw new Error("Invalid recovery body length");
-  const bytes = new Uint8Array(length);
-  let offset = 0;
-  for (;;) {
-    const page = await client.artifactRead({ artifact_id: ref.id, offset: String(offset), max_bytes: Math.min(4096, Math.max(1, length - offset)) });
-    if (page.data_b64.length > 5464 || !integer(page.next_offset, BigInt(length))) throw new Error("Invalid recovery body page");
-    const chunk = Uint8Array.from(atob(page.data_b64), c => c.charCodeAt(0));
-    const next = Number(page.next_offset);
-    if (next !== offset + chunk.length || next > length || (next === offset && !page.complete)) throw new Error("Invalid recovery body cursor");
-    bytes.set(chunk, offset); offset = next;
-    if (page.complete) { if (offset !== length) throw new Error("Incomplete recovery body"); break; }
-    if (offset === length) throw new Error("Recovery body exceeds its recorded length");
-  }
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  const hash = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
-  if (hash !== ref.sha256) throw new Error("Recovery body hash does not match");
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  return readVerifiedText(client, ref, MISSION_TEXT_MAX_BYTES);
 }

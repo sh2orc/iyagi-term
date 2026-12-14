@@ -34,6 +34,7 @@ use term_contracts::automation::{
     AutomationProviderOutcome as Outcome,
 };
 use term_contracts::error::{ErrorCode, RpcError};
+use term_contracts::ids::AutomationId;
 
 use crate::connections::{
     credential_failure, CredentialFailure, CredentialStore, OsCredentialStore,
@@ -50,6 +51,11 @@ const KEY_ACCOUNT: &str = "automation-ai";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 다음 지시를 기다리는 상한 — 생각하는 모델은 오래 걸린다.
 const COMPOSE_TIMEOUT: Duration = Duration::from_secs(120);
+/// 짧은 지시와 진행 요약, 추론에 여유를 주되 무인 실행 한 번의 생성을 4,096토큰으로 제한한다.
+/// 생각하는 모델은 생각도 출력으로 센다: 실제 사용(MiniMax-M3)의 평균이 약 1,650토큰이라 2,048에서는
+/// 많은 답이 잘린다. 4,096을 넘는 값은 거절하는 모델이 있다.
+/// max_tokens를 거절하는 400·422는 Rejected로 멈춘다. 상한을 빼고 다시 보내지 않는다.
+const MAX_OUTPUT_TOKENS: u32 = 4_096;
 /// 연결 확인을 기다리는 상한.
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// 모델 목록을 기다리는 상한.
@@ -720,8 +726,15 @@ fn probe(
     timeout: Duration,
     lease: Option<&crate::state::ModelLease>,
 ) -> Result<String, String> {
-    let answer =
-        post_chat(endpoint, messages, timeout, lease).map_err(|failure| failure.message)?;
+    let answer = send_chat(
+        endpoint,
+        automation_payload(endpoint, messages),
+        timeout,
+        None,
+        None,
+        lease,
+    )
+    .map_err(|failure| failure.message)?;
     let reply = reply_content(&answer).ok_or_else(|| {
         if let Some(lease) = lease {
             lease.outcome(CallOutcome::Invalid);
@@ -803,6 +816,7 @@ pub(crate) struct ComposeInput<'a> {
 /// 모델이 사람을 기다리자고(`HOLD`) 답하면 그러지 말라고 한 번 더 묻는다. 그래도
 /// 그러면 잠깐의 실패로 센다 — 규칙은 멈추지 않고 쉬었다 다시 묻는다.
 struct Trace<'a> {
+    rule_id: &'a AutomationId,
     session: Option<[u8; 16]>,
     store: &'a super::providers::Store,
     correlation: uuid::Uuid,
@@ -872,14 +886,18 @@ impl Trace<'_> {
             lease.backup(self.fallback);
             lease.bind_proposal(&self.correlation.to_string(), self.session);
         }
-        let call = self
-            .store
-            .begin(endpoint, self.correlation, self.fallback, attempt)?;
+        let call = self.store.begin(
+            self.rule_id,
+            endpoint,
+            self.correlation,
+            self.fallback,
+            attempt,
+        )?;
         let sent = (self.keep_going)() && (self.can_send)();
         let result = if sent {
             send_chat(
                 endpoint,
-                messages,
+                automation_payload(endpoint, messages),
                 _lease
                     .as_ref()
                     .and_then(|lease| lease.remaining())
@@ -955,7 +973,7 @@ pub(super) fn reviewed_system() -> String {
 // follow-up messages or alternate providers without a new preview.
 pub(super) fn reviewed_chat(
     store: &super::providers::Store,
-    correlation: uuid::Uuid,
+    (rule_id, correlation): (&AutomationId, uuid::Uuid),
     endpoint: &Endpoint,
     system: &str,
     user: &str,
@@ -963,6 +981,7 @@ pub(super) fn reviewed_chat(
     keep_going: &dyn Fn() -> bool,
 ) -> Result<String, Failure> {
     let trace = Trace {
+        rule_id,
         session: None,
         store,
         correlation,
@@ -988,7 +1007,7 @@ pub(super) fn reviewed_chat(
 
 pub(super) fn tracked_compose(
     store: &super::providers::Store,
-    (correlation, session): (uuid::Uuid, Option<[u8; 16]>),
+    (rule_id, correlation, session): (&AutomationId, uuid::Uuid, Option<[u8; 16]>),
     policy: Option<&term_contracts::automation::AutomationPolicy>,
     endpoint: &Endpoint,
     input: &ComposeInput<'_>,
@@ -996,6 +1015,7 @@ pub(super) fn tracked_compose(
     keep_going: &dyn Fn() -> bool,
 ) -> Result<Decision, Failure> {
     let mut trace = Trace {
+        rule_id,
         session,
         store,
         correlation,
@@ -2026,6 +2046,8 @@ pub(crate) enum FailureKind {
     RateLimited(Option<Duration>),
     /// The provider explicitly reported an exhausted quota. A linked CLI can take over.
     QuotaExhausted,
+    /// 규칙 자체의 예산 소진. 공급자 교체나 자동 재시도로 풀지 않는다.
+    BudgetExhausted,
     /// 키를 받지 않는다(401·403) — 사람이 연결을 고쳐야 한다.
     Auth,
     /// 요청을 받지 않는다(주소·모델·결제 문제 — 400·402·404·422 …)
@@ -2034,7 +2056,7 @@ pub(crate) enum FailureKind {
 }
 
 impl Failure {
-    fn new(kind: FailureKind, message: impl Into<String>) -> Self {
+    pub(super) fn new(kind: FailureKind, message: impl Into<String>) -> Self {
         Failure {
             kind,
             message: message.into(),
@@ -2072,7 +2094,9 @@ impl Failure {
     fn outcome(&self) -> Outcome {
         match self.kind {
             FailureKind::Auth => Outcome::Authentication,
-            FailureKind::Rejected | FailureKind::QuotaExhausted => Outcome::Rejected,
+            FailureKind::Rejected | FailureKind::QuotaExhausted | FailureKind::BudgetExhausted => {
+                Outcome::Rejected
+            }
             FailureKind::RateLimited(_) => Outcome::RateLimit,
             FailureKind::Transient if self.circuit => Outcome::CircuitOpen,
             FailureKind::Transient if self.timeout => Outcome::Timeout,
@@ -2123,12 +2147,22 @@ pub(crate) fn post_chat(
     timeout: Duration,
     lease: Option<&crate::state::ModelLease>,
 ) -> Result<Value, Failure> {
-    send_chat(endpoint, messages, timeout, None, None, lease)
+    // 별도 정책을 쓰는 세션 요약·인계 요청에는 자동 입력용 상한을 적용하지 않는다.
+    let body = json!({ "model": endpoint.model, "messages": messages });
+    send_chat(endpoint, body, timeout, None, None, lease)
+}
+
+fn automation_payload(endpoint: &Endpoint, messages: &Value) -> Value {
+    json!({
+        "model": endpoint.model,
+        "messages": messages,
+        "max_tokens": MAX_OUTPUT_TOKENS,
+    })
 }
 
 fn send_chat(
     endpoint: &Endpoint,
-    messages: &Value,
+    body: Value,
     timeout: Duration,
     event: Option<&term_contracts::automation::AutomationProviderEvent>,
     keep_going: Option<&dyn Fn() -> bool>,
@@ -2141,8 +2175,9 @@ fn send_chat(
         let http = http_client()?;
         let client = &http.client;
         let url = format!("{}/chat/completions", endpoint.base_url);
-        let payload = serde_json::to_vec(&json!({ "model": endpoint.model, "messages": messages }))
+        let payload = serde_json::to_vec(&body)
             .map_err(|_| Failure::transient("cannot serialize model request"))?;
+        drop(body);
         if let Some(call) = lease {
             call.buffers(payload.capacity());
         }
@@ -2235,7 +2270,14 @@ fn chat_with_retries(
     keep_going: &dyn Fn() -> bool,
 ) -> Result<Value, Failure> {
     retry(keep_going, |_| {
-        send_chat(endpoint, messages, timeout, None, Some(keep_going), None)
+        send_chat(
+            endpoint,
+            automation_payload(endpoint, messages),
+            timeout,
+            None,
+            Some(keep_going),
+            None,
+        )
     })
 }
 
@@ -3126,6 +3168,83 @@ Tests:  12 passed
 
     const INSTRUCTION_ANSWER: &str = r#"{"choices":[{"message":{"content":"Run the CSV importer tests."},"finish_reason":"stop"}]}"#;
 
+    #[test]
+    fn writer_caps_output_and_never_retries_without_the_cap() {
+        let messages = json!([{"role":"user","content":"Next step?"}]);
+        let body = automation_payload(&endpoint_at("https://example.test", None), &messages);
+        assert_eq!(body["max_tokens"], MAX_OUTPUT_TOKENS);
+        assert_eq!(body["model"], "gpt-test");
+        assert_eq!(body["messages"], messages);
+
+        for code in [400, 422] {
+            let mut requests = 0;
+            let failure = retry(&|| true, |_| {
+                requests += 1;
+                Err::<(), _>(status_failure(
+                    reqwest::StatusCode::from_u16(code).unwrap(),
+                    br#"{"error":{"param":"max_tokens","message":"unsupported parameter"}}"#,
+                    None,
+                    "unsupported parameter: max_tokens".into(),
+                ))
+            })
+            .unwrap_err();
+            assert_eq!(failure.kind, FailureKind::Rejected);
+            assert!(!failure.may_fallback());
+            assert_eq!(requests, 1);
+        }
+    }
+
+    #[test]
+    fn rule_budget_counts_retries_and_blocks_composition_and_review_after_restart() {
+        use super::super::providers::Store;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        let rule = AutomationId::generate();
+        let endpoint = endpoint_at("https://example.test", None);
+        let correlation = uuid::Uuid::new_v4();
+        store.set_remaining(&rule, 2);
+        let mut calls = 0;
+        let failure = retry(&|| true, |attempt| {
+            let call = store.begin(&rule, &endpoint, correlation, false, attempt)?;
+            calls += 1;
+            store.finish(call, Outcome::Unavailable, None, 0)?;
+            Err::<(), _>(Failure::transient("temporary failure").retryable())
+        })
+        .unwrap_err();
+        assert_eq!(failure.kind, FailureKind::BudgetExhausted);
+        assert!(!failure.retry && !failure.may_fallback());
+        assert_eq!(calls, 2);
+
+        let store = Store::open(dir.path());
+        let failure = tracked_compose(
+            &store,
+            (&rule, uuid::Uuid::new_v4(), Some([1; 16])),
+            None,
+            &endpoint,
+            &input("Importer written.", &[]),
+            &|| true,
+            &|| true,
+        )
+        .err()
+        .expect("no further composition");
+        assert_eq!(failure.kind, FailureKind::BudgetExhausted);
+        let failure = reviewed_chat(
+            &store,
+            (&rule, uuid::Uuid::new_v4()),
+            &endpoint,
+            "system",
+            "request",
+            None,
+            &|| true,
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, FailureKind::BudgetExhausted);
+        let other = AutomationId::generate();
+        assert!(store
+            .begin(&other, &endpoint, correlation, false, 1)
+            .is_ok());
+    }
+
     /// 키(401·403)와 요청(그 밖의 4xx·크레딧이 다 떨어진 429)은 사람이 고칠 일로, 429는
     /// 알린 기다릴 시간과 함께, 5xx는 잠깐의 문제로 가른다. 오래 기다리라는 429와 사람이
     /// 고칠 실패는 한 부름 안에서 다시 하지 않는다(요청 하나만 받는 서버로 확인한다).
@@ -3197,10 +3316,11 @@ Tests:  12 passed
             "base_url":primary,"model":"gpt-test","threshold":"always","fallback":{"base_url":backup,"model":"other"}
         })).unwrap();
         let endpoint = endpoint_at(&primary, Some("primary-only-credential"));
+        let rule = AutomationId::generate();
         for _ in 0..2 {
             let answer = tracked_compose(
                 &store,
-                (uuid::Uuid::new_v4(), None),
+                (&rule, uuid::Uuid::new_v4(), None),
                 Some(&policy),
                 &endpoint,
                 &input("primary-only-credential", &[]),
@@ -3216,12 +3336,18 @@ Tests:  12 passed
         let calls = first.join().unwrap();
         assert_eq!(calls.len(), 3);
         assert!(calls[0].contains("primary-only-credential"));
+        for request in &calls {
+            assert!(request.contains(r#""max_tokens":4096"#));
+        }
         for request in second.join().unwrap() {
+            assert!(request.contains(r#""max_tokens":4096"#));
             assert!(!request.to_lowercase().contains("authorization:"));
             assert!(!request.contains("primary-only-credential"));
             assert!(!request.contains("private-error"));
         }
         let raw = std::fs::read_to_string(dir.path().join("automation-providers.json")).unwrap();
+        let persisted: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(persisted["rule_calls"][rule.as_str()], 5);
         for value in [
             "private-error",
             "primary-only-credential",
@@ -3287,7 +3413,7 @@ Tests:  12 passed
         let compose = || {
             tracked_compose(
                 &state.providers,
-                (uuid::Uuid::new_v4(), None),
+                (&AutomationId::generate(), uuid::Uuid::new_v4(), None),
                 Some(&policy),
                 &endpoint,
                 &input("private-primary-token", &[]),
@@ -3427,7 +3553,7 @@ Tests:  12 passed
         let endpoint = endpoint_at(&primary, Some("private-primary-token"));
         tracked_compose(
             &state.providers,
-            (uuid::Uuid::new_v4(), None),
+            (&AutomationId::generate(), uuid::Uuid::new_v4(), None),
             Some(&policy),
             &endpoint,
             &input("private-primary-token", &[]),
@@ -4362,6 +4488,7 @@ Tests:  12 passed
             .contains("authorization: bearer sk-test-key"));
         let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body["model"], "gpt-test");
+        assert_eq!(body["max_tokens"], MAX_OUTPUT_TOKENS);
         assert_eq!(body["messages"][0]["role"], "system");
         let user = body["messages"][1]["content"].as_str().unwrap();
         assert!(user.contains("Finish the importer"));

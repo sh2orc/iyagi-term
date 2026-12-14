@@ -368,7 +368,7 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
           </label>
           <SafetyFields policy={policy.safety} cap={spec.writer?.continuous ? null : spec.max_fires}
             change={safety => patchPolicy({ safety })} />
-          <label><input type="checkbox" checked={spec.submit} onChange={e => edit({ ...spec, submit: e.target.checked })} />
+          <label><input type="checkbox" checked={!!spec.full_access || spec.submit} disabled={!!spec.full_access} onChange={e => edit({ ...spec, submit: e.target.checked })} />
             {t("automation.ver.field.submit")}</label>
           {spec.submit && spec.trigger.kind !== "manual_context" && <label>
             <input type="checkbox" checked={!!spec.writer?.suggest_commits}

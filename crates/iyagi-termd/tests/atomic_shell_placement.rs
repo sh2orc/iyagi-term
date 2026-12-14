@@ -1115,6 +1115,111 @@ fn fake_nvidia_smi(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
+fn assert_gpu_probe_reaped(pid: libc::pid_t) {
+    assert!(pid > 1);
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "probe {pid} still exists");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn output_limit_reaps_a_live_gpu_probe_and_allows_the_next_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let executable = fake_nvidia_smi(
+        dir.path(),
+        r#"if [ -f "$0.pid" ]; then
+    echo 'GPU-8932f937-d72c-4106-c12f-20bd9faed9f6, Disabled'
+    exit 0
+fi
+trap '' TERM
+echo $$ > "$0.pid"
+printf '%65537s' ''
+exec /bin/sleep 20"#,
+    );
+    let daemon = DaemonProc::spawn_placement_nvidia_fixture(
+        "nvidia-output-limit",
+        Some(common::relaxed_admission(json!({}))),
+        &executable,
+    );
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    // Exceed 64 KiB by one byte and keep stdout open. The probe must be
+    // reaped before the normal two-second query timeout can mask a leak.
+    let info = client
+        .request_timeout("host.info", json!({}), Duration::from_millis(1500))
+        .expect("output overflow waited for the query timeout")
+        .expect("host.info failed");
+    assert!(info.get("gpu_placement_v1").is_none());
+    let pid = std::fs::read_to_string(executable.with_extension("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_gpu_probe_reaped(pid);
+    let recovered = client.request("host.info", json!({})).unwrap();
+    assert_eq!(recovered["gpu_placement_v1"]["available"], 1);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn sigterm_reaps_an_in_flight_gpu_probe_before_daemon_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let executable = fake_nvidia_smi(
+        dir.path(),
+        r#"trap '' TERM
+/bin/sleep 20 &
+echo $! > "$0.child"
+echo $$ > "$0.pid"
+wait"#,
+    );
+    let mut daemon = DaemonProc::spawn_placement_nvidia_fixture(
+        "nvidia-sigterm",
+        Some(common::relaxed_admission(json!({}))),
+        &executable,
+    );
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    client.fire("host.info", json!({}));
+
+    let marker = executable.with_extension("pid");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&marker)
+            .ok()
+            .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
+        {
+            break pid;
+        }
+        assert!(std::time::Instant::now() < deadline, "probe never started");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(pid > 1);
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+    let child_pid = std::fs::read_to_string(executable.with_extension("child"))
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    let descendant = term_platform::process_identity(child_pid).expect("probe child not running");
+    let daemon_pid = daemon.child.id() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(daemon_pid, libc::SIGTERM) }, 0);
+    let status = common::wait_exit(&mut daemon.child, Duration::from_secs(10))
+        .expect("daemon ignored SIGTERM");
+    assert!(status.success(), "daemon exited with {status}");
+    assert_gpu_probe_reaped(pid);
+    // The daemon reaps the wrapper. The OS reaps the wrapper's own child.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while term_platform::process_identity(child_pid).is_some_and(|p| p.same_process(&descendant)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "probe descendant {child_pid} still running"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn fake_nvidia_smi_device_is_passed_to_the_actual_shell() {
     let dir = tempfile::tempdir().unwrap();

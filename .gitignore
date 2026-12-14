@@ -3,6 +3,10 @@
 **/*.rs.bk
 Cargo.lock.bak
 
+# Python
+__pycache__/
+*.pyc
+
 # Node
 node_modules/
 dist/

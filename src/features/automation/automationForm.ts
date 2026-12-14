@@ -221,7 +221,7 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
       && spec.writer.suggest_commits === true && spec.submit && spec.trigger.kind !== "manual_context",
     protected: spec.protected === true,
     fullAccess: specFullAccess(spec),
-    submit: spec.submit,
+    submit: spec.submit || specFullAccess(spec),
     stopPhrase: spec.stop_phrase ?? "",
     maxFires: spec.max_fires != null ? String(spec.max_fires) : "",
     stallLimit: spec.stall_limit != null ? String(spec.stall_limit) : "",
@@ -304,7 +304,7 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
     writer,
     protected: form.trigger === "manual_context" || form.protected,
     // manual context는 사람이 지시를 넣는 방식이라 데몬이 FULL ACCESS와의 조합을 거절한다 — 보내지 않는다.
-    submit: form.submit,
+    submit: form.submit || (form.fullAccess && form.trigger !== "manual_context"),
     stop_phrase: stopPhrase === "" ? null : stopPhrase,
     max_fires: continuous || maxFires === "" ? null : Number(maxFires),
     stall_limit: stallLimit === "" ? null : Number(stallLimit),

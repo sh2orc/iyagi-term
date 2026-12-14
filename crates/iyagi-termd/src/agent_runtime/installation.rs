@@ -1,7 +1,8 @@
 //! Bounded, local CLI version lookup. No task, credentials, or model request.
 use super::installation_identity::ExecutableIdentity;
+use crate::probe_child::ProbeChild;
 use std::io;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 use term_contracts::mission::rpc::InstallationStatus;
 use term_contracts::mission::types::RuntimeKind;
@@ -207,151 +208,31 @@ async fn read_limited(
     String::from_utf8(bytes).map_err(|_| ProbeFailure::UnrecognizedVersion)
 }
 
-struct OwnedChild {
-    child: Child,
-    reaped: bool,
-    #[cfg(windows)]
-    job: windows::Win32::Foundation::HANDLE,
-}
-
-impl OwnedChild {
-    fn spawn(
-        program: &str,
-        args: &[&str],
-        cwd: Option<&std::path::Path>,
-        capture_output: bool,
-    ) -> io::Result<Self> {
-        let mut command = Command::new(program);
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
-        }
-        let path = term_integrations::system::path_env_for(std::path::Path::new(program));
-        command
-            .args(args)
-            .envs(path.map(|path| ("PATH", path)))
-            .stdin(Stdio::null());
-        if capture_output {
-            command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        } else {
-            command.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let child = command.spawn()?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            use windows::Win32::{
-                Foundation::{CloseHandle, HANDLE},
-                System::JobObjects::*,
-            };
-            let mut child = child;
-            let job = match unsafe { CreateJobObjectW(None, None) } {
-                Ok(job) => job,
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(io::Error::other(error));
-                }
-            };
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let attached = unsafe {
-                SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    &limits as *const _ as *const _,
-                    std::mem::size_of_val(&limits) as u32,
-                )
-                .and_then(|_| AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())))
-            };
-            if let Err(error) = attached {
-                let _ = child.kill();
-                let _ = child.wait();
-                unsafe {
-                    let _ = CloseHandle(job);
-                }
-                return Err(io::Error::other(error));
-            }
-            Ok(Self {
-                child,
-                reaped: false,
-                job,
-            })
-        }
-        #[cfg(not(windows))]
-        Ok(Self {
-            child,
-            reaped: false,
-        })
+fn spawn_probe(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&std::path::Path>,
+    capture_output: bool,
+) -> io::Result<ProbeChild> {
+    let mut command = Command::new(program);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
     }
-
-    fn exited(&mut self) -> io::Result<bool> {
-        #[cfg(unix)]
-        {
-            // WNOWAIT keeps the root waitable: its PID/group cannot be reused
-            // before cleanup, even when descendants still own the output pipes.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.child.id(),
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(unsafe { info.si_pid() } != 0)
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(self.child.try_wait()?.is_some())
-        }
+    let path = term_integrations::system::path_env_for(std::path::Path::new(program));
+    command
+        .args(args)
+        .envs(path.map(|path| ("PATH", path)))
+        .stdin(Stdio::null());
+    if capture_output {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    } else {
+        command.stdout(Stdio::null()).stderr(Stdio::null());
     }
-
-    fn finish(&mut self) -> io::Result<ExitStatus> {
-        #[cfg(unix)]
-        {
-            let pid = i32::try_from(self.child.id()).map_err(io::Error::other)?;
-            if pid > 1 && !self.reaped {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
-        }
-        #[cfg(windows)]
-        unsafe {
-            let _ = windows::Win32::System::JobObjects::TerminateJobObject(self.job, 1);
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = self.child.kill();
-        }
-        let status = self.child.wait()?;
-        self.reaped = true;
-        Ok(status)
-    }
-}
-
-impl Drop for OwnedChild {
-    fn drop(&mut self) {
-        if !self.reaped {
-            let _ = self.finish();
-        }
-        #[cfg(windows)]
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.job);
-        }
-    }
+    ProbeChild::spawn(&mut command)
 }
 
 async fn succeed(program: &str, args: &[&str], timeout: Duration) -> Result<(), ProbeFailure> {
-    let mut owned = OwnedChild::spawn(program, args, None, false).map_err(|e| {
+    let mut owned = spawn_probe(program, args, None, false).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             ProbeFailure::NotFound
         } else {
@@ -383,21 +264,19 @@ async fn capture(
     timeout: Duration,
     cwd: Option<&std::path::Path>,
 ) -> Result<(String, String), ProbeFailure> {
-    let mut owned = OwnedChild::spawn(program, args, cwd, true).map_err(|e| {
+    let mut owned = spawn_probe(program, args, cwd, true).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             ProbeFailure::NotFound
         } else {
             ProbeFailure::Failed
         }
     })?;
-    let stdout = tokio::process::ChildStdout::from_std(
-        owned.child.stdout.take().ok_or(ProbeFailure::Failed)?,
-    )
-    .map_err(|_| ProbeFailure::Failed)?;
-    let stderr = tokio::process::ChildStderr::from_std(
-        owned.child.stderr.take().ok_or(ProbeFailure::Failed)?,
-    )
-    .map_err(|_| ProbeFailure::Failed)?;
+    let stdout =
+        tokio::process::ChildStdout::from_std(owned.take_stdout().ok_or(ProbeFailure::Failed)?)
+            .map_err(|_| ProbeFailure::Failed)?;
+    let stderr =
+        tokio::process::ChildStderr::from_std(owned.take_stderr().ok_or(ProbeFailure::Failed)?)
+            .map_err(|_| ProbeFailure::Failed)?;
     let outcome = tokio::time::timeout(timeout, async {
         tokio::try_join!(
             read_limited(stdout, limit),

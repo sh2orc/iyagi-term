@@ -23,6 +23,8 @@ import {
   type RightPane,
 } from "./uiStore";
 import { LeadConversation } from "./LeadConversation";
+import { PendingMessages } from "./PendingMessages";
+import { RoleInstructions } from "./RoleInstructions";
 import { TeamList } from "./TeamList";
 import { RunDetail } from "./RunDetail";
 import {
@@ -216,6 +218,16 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
     }
   }, [mode, effectiveUi.sheetOpen, selectedTaskId]);
 
+  const [composerJump, setComposerJump] = useState<{ taskId: string | null } | null>(null);
+  useEffect(() => {
+    if (!composerJump) return;
+    // The input is locked while the receipt is pending. Focus the group so
+    // navigating here cannot also activate the check button with Enter.
+    const group = containerRef.current?.querySelector<HTMLElement>(".mission-workspace-content .mission-composer");
+    group?.scrollIntoView?.({ block: "nearest" });
+    group?.focus({ preventScroll: true });
+    setComposerJump(null);
+  }, [composerJump]);
 
   // 결정 배너/패널(05 §8): 배너는 현재 질문을 이 페이지 안에서 연다.
   const openDecisions = useMissionStore(useShallow((s) => selectOpenDecisions(s, missionId)));
@@ -345,6 +357,7 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
       <RunDetail
         mission={mission}
         task={task}
+        revealComposer={composerJump?.taskId === task.id}
         detailTab={effectiveUi.detailTab}
         onDetailTabChange={(tab) => patchUi(missionId, { detailTab: tab })}
         onOpenLead={() => {
@@ -426,6 +439,16 @@ function MissionPageView(props: { missionId: string }): JSX.Element {
           onClick={() => chooseRightPane(missionId, "result")}>
           {t("missions.result.title")}{pendingDot}
         </button>
+        <RoleInstructions key={"instructions-" + missionId} mission={mission}
+          currentRole={rightPane === "detail" && showContent ? selectedTaskLive?.role : "lead"} />
+        <PendingMessages key={missionId} missionId={missionId} onOpen={({ taskId, sourceId }) => {
+          if (sourceId || !taskId) {
+            patchUi(missionId, { rightPane: "lead", narrowView: "lead", focusMessageId: sourceId });
+          } else {
+            openTaskDetail(missionId, taskId);
+          }
+          if (!sourceId) setComposerJump({ taskId });
+        }} />
       </nav>
       <div className="mission-body mission-workspace-body">
         {showNavigation ? (

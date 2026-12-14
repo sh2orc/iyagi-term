@@ -484,6 +484,59 @@ describe("AutomationPage", () => {
     );
   });
 
+  it("AI 호출 잔량은 여러 터미널의 전송 횟수와 별개로 규칙당 한 번만 표시한다", async () => {
+    const ai = rule({
+      spec: { ...rule().spec, text: "", writer: { goal: "CSV 정리" } },
+      targets: [
+        { session_id: "sess-a", phase: "watching", fires: 2 },
+        { session_id: "sess-b", phase: "watching", fires: 3 },
+      ],
+    });
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    const meter = () => el.querySelector('.automation-call-budget [role="meter"]');
+    expect(meter()).toBeNull(); // A legacy daemon has no usage information.
+    const refresh = async (remaining: number) => {
+      client.automationList.mockResolvedValue({
+        rules: [{ ...ai, call_budget: { remaining, limit: 20 } }], history: [],
+      });
+      await act(async () => useAutomationStore.getState().refresh(client));
+    };
+    await refresh(8);
+    expect(el.querySelectorAll(".automation-call-budget")).toHaveLength(1);
+    expect(meter()?.textContent).toBe(t("automation.budget.remaining", { remaining: 8, limit: 20 }));
+    expect(meter()?.getAttribute("aria-valuemax")).toBe("20");
+    await click(el.querySelector(".automation-call-budget summary"));
+    expect(el.querySelector(".automation-call-budget p")?.textContent)
+      .toBe(t("automation.budget.hint", { limit: 20 }));
+    await refresh(1);
+    expect(meter()?.getAttribute("aria-valuenow")).toBe("1");
+    expect(el.querySelector(".automation-call-budget")?.hasAttribute("data-low")).toBe(true);
+    await refresh(0);
+    expect(meter()?.getAttribute("aria-valuenow")).toBe("0");
+    expect(el.textContent).not.toContain(t("automation.reason.ai-budget"));
+  });
+
+  it("기록이 비어도 예산 소진과 초안 대기를 함께 보이고 재개 후 이전 경고를 지운다", async () => {
+    const ai = rule({
+      status: "paused",
+      spec: { ...rule().spec, text: "", protected: true, writer: { goal: "CSV 정리" } },
+      targets: [{ session_id: "sess-a", phase: "paused", reason_code: "ai-approval",
+        review_status: "pending", pending_text: "다음 단계", fires: 0 }],
+    });
+    const client = fakeClient({ rules: [{ ...ai, call_budget: { remaining: 0, limit: 64 } }], history: [] });
+    const el = await render(client);
+    expect(el.querySelector(".automation-phase")?.textContent).toContain(t("automation.target.reviewPaused"));
+    expect(el.textContent).toContain(t("automation.reason.ai-budget"));
+    expect(buttonByText(el, t("automation.list.resume"))).toBeTruthy();
+    client.automationList.mockResolvedValue({
+      rules: [{ ...ai, status: "active", call_budget: { remaining: 64, limit: 64 } }], history: [],
+    });
+    await act(async () => useAutomationStore.getState().refresh(client));
+    expect(el.textContent).not.toContain(t("automation.reason.ai-budget"));
+    expect(el.querySelector(".automation-call-budget [role=meter]")?.getAttribute("aria-valuenow")).toBe("64");
+  });
+
   it("예약된 한도 재연결은 멈춘 대상에도 카운트다운을 보이고 승인 대기에는 보이지 않는다", async () => {
     vi.spyOn(Date, "now").mockReturnValue(1_000_000);
     const retryAt = 1_005_000;
@@ -593,6 +646,24 @@ describe("AutomationPage", () => {
     expect(client.automationCreate).toHaveBeenCalledTimes(1);
     const created = client.automationCreate.mock.calls[0][0].spec as { full_access?: boolean | null };
     expect(created.full_access).toBe(true);
+  });
+
+  it("FULL ACCESS를 켜면 입력만 하던 규칙도 Enter까지 전송하며 보호 모드 안내가 사라진다", async () => {
+    const client = fakeClient();
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.form.preset.continue")));
+    const enter = () => [...el.querySelectorAll("label")].find(label =>
+      label.textContent?.trim() === t("automation.form.submit"))!.querySelector("input")!;
+    await click(enter());
+    expect(enter().checked).toBe(false);
+    await click(el.querySelector("#automation-protected"));
+    await click(el.querySelector("#automation-full-access"));
+    await click(buttonByText(el, t("automation.form.fullAccess.enable")));
+    expect(enter().checked).toBe(true);
+    expect(enter().disabled).toBe(true);
+    expect(el.querySelector("#automation-protected")).toBeNull();
+    await click(el.querySelector('button[type="submit"]'));
+    expect(client.automationCreate).toHaveBeenCalledWith({ spec: expect.objectContaining({ full_access: true, submit: true }) });
   });
 
   it("FULL ACCESS에서 커밋 위임은 별도로 켜고, 권한을 끄면 선택도 초기화한다", async () => {
@@ -819,6 +890,80 @@ describe("AutomationPage", () => {
     act(() => action.focus());
     press("ArrowDown");
     expect(document.activeElement).toBe(action);
+  });
+
+  it("가상 목록 검토 바로가기는 검색 밖의 승인·부분 입력·커밋을 순서대로 찾아가며 실행하지 않는다", async () => {
+    const rules = Array.from({ length: 40 }, (_, index) => rule({ rule_id: `bulk-${index}` }));
+    rules[18].targets = [
+      { session_id: "sess-a", phase: "paused", fires: 1, reason_code: "ai-approval",
+        review_id: "proposal", review_status: "pending", pending_text: "review this" },
+      { session_id: "sess-b", phase: "paused", fires: 1, reason_code: "left-unsent",
+        review_id: "partial", review_status: "partial", pending_text: "check this" },
+    ];
+    rules[39] = rule({ rule_id: "ended", status: "ended", targets: [{
+      session_id: "sess-a", phase: "done", fires: 2, progress: {
+        completed: "done", remaining: "", blocker: "", basis: "", strategy_change: false, steps: [],
+        commit: { id: "commit", message: "checkpoint", count: 1 },
+      },
+    }] });
+    const client = { ...fakeClient({ rules, history: [] }), automationCommit: vi.fn() };
+    const el = await render(client);
+    const jump = buttonByText(el, t("automation.review.checkInput", { n: 3 }));
+    expect(el.querySelector("[data-pending-review], [data-commit-review]")).toBeNull();
+    const search = el.querySelector<HTMLInputElement>('.automation-side input[type="search"]')!;
+    setValue(search, "no such rule");
+    await click(buttonByText(el, t("automation.list.filter.running")));
+    for (const marker of ["data-pending-review", "data-partial-recovery", "data-commit-review", "data-pending-review"]) {
+      await click(jump);
+      expect(search.value).toBe("");
+      expect(document.activeElement?.hasAttribute(marker), marker).toBe(true);
+      expect(document.activeElement?.matches("button, input, summary")).toBe(false);
+      expect(el.querySelectorAll(".automation-rule").length).toBeLessThanOrEqual(12);
+    }
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(client.automationCommit).not.toHaveBeenCalled();
+  });
+
+  it("검토 바로가기는 접힌 종료 결과를 열어 각 터미널의 커밋 제안 본문을 찾는다", async () => {
+    const ended = rule({ status: "ended", targets: ["sess-a", "sess-b"].map(session_id => ({
+      session_id, phase: "done", fires: 1, progress: {
+        completed: "done", remaining: "", blocker: "", basis: "", strategy_change: false, steps: [],
+        commit: { id: session_id, message: "checkpoint", count: 1 },
+      },
+    })) });
+    const client = { ...fakeClient({ rules: [ended], history: [] }), automationCommit: vi.fn() };
+    const el = await render(client);
+    const jump = buttonByText(el, t("automation.review.jump", { n: 2 }));
+    for (const sessionId of ["sess-a", "sess-b"]) {
+      await click(el.querySelector(".automation-target-results > summary"));
+      expect(el.querySelector(".automation-commit")).toBeNull();
+      await click(jump);
+      expect(document.activeElement?.matches("section[data-commit-review]")).toBe(true);
+      expect(document.activeElement?.closest(".automation-target")?.id).toBe(`automation-target-r-1-${sessionId}`);
+    }
+    expect(client.automationCommit).not.toHaveBeenCalled();
+  });
+
+  it("가상 목록 초안 바로가기는 화면 밖 규칙을 정렬 순서대로 순환하고 사라진 초안은 건너뛴다", async () => {
+    const rules = Array.from({ length: 40 }, (_, index) => rule({ rule_id: `bulk-${index}`, created_at_ms: index }));
+    for (const index of [1, 20]) {
+      rules[index].spec = { ...rule().spec, writer: { goal: "draft" }, text: "" };
+      rules[index].status = "paused";
+      rules[index].targets = [{ session_id: "sess-a", phase: "paused", fires: 0, reason_code: "cli-draft" }];
+    }
+    const client = fakeClient({ rules, history: [] });
+    const el = await render(client);
+    act(() => useAutomationStore.setState({ ruleSort: "created" }));
+    const jump = buttonByText(el, t("automation.review.draftJump", { n: 2 }));
+    for (const index of [20, 1, 20]) {
+      await click(jump);
+      expect(document.activeElement?.id).toBe(`automation-target-bulk-${index}-sess-a`);
+      expect(el.querySelectorAll(".automation-rule").length).toBeLessThanOrEqual(12);
+    }
+    act(() => useAutomationStore.setState({ rules: rules.filter(item => item !== rules[20]) }));
+    await click(buttonByText(el, t("automation.review.draftJump", { n: 1 })));
+    expect(document.activeElement?.id).toBe("automation-target-bulk-1-sess-a");
+    expect(client.automationUpdate).not.toHaveBeenCalled();
   });
 
   it("대량 규칙은 렌더 DOM을 제한하고 화면 밖 처음·마지막 규칙도 키보드로 찾는다", async () => {
@@ -3904,7 +4049,7 @@ describe("AutomationPage", () => {
     expect(row.querySelector(".automation-once-status")?.textContent).toBe(t("schedule.status.unconfirmed"));
     expect(row.textContent).toContain(t("schedule.reason.delivery-unconfirmed"));
     expect(row.textContent).not.toContain(t("schedule.status.failed"));
-    expect(row.querySelector("button")).toBeNull();
+    expect(row.querySelector("button:not(.automation-collapse-toggle)")).toBeNull();
   });
 
   it("한 번(시각) 취소도 요청이 진행 중인 동안 다시 눌리지 않고, 실패하면 그 목록 안에 남는다", async () => {
@@ -4474,7 +4619,7 @@ describe("AutomationPage", () => {
     expect(rows[0].textContent).toContain(t("automation.list.fires", { n: 3 }));
     expect(rows[1].textContent).toContain(t("automation.reason.session-exited"));
     expect(rows[1].textContent).toContain(t("automation.list.closedPane"));
-    expect(rows[1].querySelector("button")).toBeNull();
+    expect(rows[1].querySelector("button:not(.automation-collapse-toggle)")).toBeNull();
     expect(client.automationUpdate).not.toHaveBeenCalled();
   });
 
@@ -6687,6 +6832,24 @@ describe("AutomationPage", () => {
     expect(buttonByText(plain, t("automation.list.fixConnection"))).toBeUndefined();
   });
 
+  it("max_tokens를 거절한 AI 규칙도 멈춘 이유와 해결 안내를 대상 행에 보인다", async () => {
+    // 데몬은 거절 원문을 "provider rejected the request"로 바꿔 싣는다 — 원인이 없어도 안내가 보여야 한다.
+    const client = fakeClient({
+      rules: [
+        rule({
+          spec: { ...rule().spec, text: "", writer: { goal: "Ship the importer" } },
+          targets: [{ session_id: "sess-a", phase: "paused", fires: 3, reason_code: "ai-rejected",
+            detail: "provider rejected the request" }],
+        }),
+      ],
+      history: [],
+    });
+    const el = await render(client);
+    const phase = el.querySelector(".automation-phase")?.textContent ?? "";
+    expect(phase).toContain(t("automation.reason.ai-rejected"));
+    expect(phase).toContain("max_tokens");
+  });
+
   it("AI 연결 조회 실패 후 목표를 보존하고, 재조회가 성공해야 규칙을 만들 수 있다", async () => {
     const client = fakeClient();
     let finish!: (result: AutomationAiConfigResult) => void;
@@ -6841,6 +7004,176 @@ describe("보호 모드 검토", () => {
       review_id: "proposal-1",
       review_status: "pending",
     }],
+  });
+
+  // happy-dom은 키보드의 기본 버튼 활성화를 합성하지 않는다.
+  async function enterOnFocus() {
+    const focused = document.activeElement;
+    if (!confirmationKey("Enter") && focused instanceof HTMLButtonElement) await click(focused);
+  }
+
+  it("승인 바로가기에서 Enter는 본문에 머물고 Tab으로 동작을 선택한 뒤 Escape로 돌아간다", async () => {
+    const rules = Array.from({ length: 20 }, (_, index) => rule({ rule_id: `plain-${index}` }));
+    const client = fakeClient({ rules: [...rules, pendingRule()], history: [] });
+    const el = await render(client);
+    const jump = buttonByText(el, t("automation.review.jump", { n: 1 }))!;
+    // 넓은 창에서는 모바일용 폼·목록 바로가기가 숨겨진다.
+    for (const button of el.querySelectorAll<HTMLElement>(".automation-jump")) button.hidden = true;
+    expect(document.activeElement?.id).toBe("automation-title");
+    expect(confirmationKey("Tab")).toBe(true);
+    expect(document.activeElement).toBe(jump);
+    expect(confirmationKey("Tab", { shiftKey: true })).toBe(false);
+    await enterOnFocus();
+    const text = el.querySelector<HTMLElement>("[data-pending-review]")!;
+    expect(document.activeElement).toBe(text);
+    await enterOnFocus();
+    expect(document.activeElement).toBe(text);
+    expect(confirmationKey("Escape", { isComposing: true })).toBe(false);
+    expect(confirmationKey("Escape", { repeat: true })).toBe(false);
+    expect(confirmationKey("Tab", { ctrlKey: true })).toBe(false);
+    expect(confirmationKey("Tab", { shiftKey: true })).toBe(false);
+    expect(confirmationKey("Tab")).toBe(true);
+    const approve = text.closest(".automation-target")!.querySelector("button.primary");
+    expect(document.activeElement).toBe(approve);
+    expect(confirmationKey("Tab", { shiftKey: true })).toBe(true);
+    expect(document.activeElement).toBe(text);
+    expect(confirmationKey("Tab")).toBe(true);
+    expect(confirmationKey("Escape")).toBe(true);
+    expect(document.activeElement).toBe(jump);
+    expect(useWorkbenchStore.getState().page).toBe("automation");
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(confirmationKey("Escape")).toBe(true);
+    expect(useWorkbenchStore.getState().page).toBe("terminal");
+  });
+
+  it("승인 탐색은 잠긴 동작을 건너뛰고 끝에서 Tab을 놓으며 행을 떠나면 복귀 대상을 잊는다", async () => {
+    const client = fakeClient({ rules: [pendingRule()], history: [] });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.review.jump", { n: 1 })));
+    const row = el.querySelector<HTMLElement>(".automation-target")!;
+    const approve = row.querySelector<HTMLButtonElement>("button.primary")!;
+    const reject = row.querySelector<HTMLButtonElement>("button.danger")!;
+    approve.disabled = true;
+    expect(confirmationKey("Tab")).toBe(true);
+    expect(document.activeElement).toBe(reject);
+    const feedback = row.querySelector("select");
+    if (feedback) {
+      expect(confirmationKey("Tab")).toBe(true);
+      expect(document.activeElement).toBe(feedback);
+    }
+    expect(confirmationKey("Tab")).toBe(false);
+    act(() => el.querySelector<HTMLElement>("#automation-title")!.focus());
+    act(() => reject.focus());
+    expect(confirmationKey("Escape")).toBe(true);
+    expect(useWorkbenchStore.getState().page).toBe("terminal");
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
+
+  it("커밋 제안은 Escape로 원래 단추에 돌아가고 Tab으로 선택한 미리보기만 Enter로 연다", async () => {
+    const proposal = rule({ status: "ended", targets: [{
+      session_id: "sess-a", phase: "done", fires: 1, progress: {
+        completed: "done", remaining: "", blocker: "", basis: "", strategy_change: false, steps: [],
+        commit: { id: "commit", message: "checkpoint", count: 1 },
+      },
+    }] });
+    const automationCommit = vi.fn(async (_params: AutomationCommitRequest): Promise<AutomationCommitResult> => ({
+      kind: "preview", ticket: "preview", repo: "/work", branch: "main", head: "abc", excluded: 0, files: [],
+    }));
+    const client = { ...fakeClient({ rules: [pendingRule(), { ...proposal, rule_id: "other" }], history: [] }), automationCommit };
+    const el = await render(client);
+    const jump = buttonByText(el, t("automation.review.jump", { n: 2 }))!;
+    act(() => jump.focus());
+    await enterOnFocus();
+    expect(document.activeElement?.hasAttribute("data-pending-review")).toBe(true);
+    expect(confirmationKey("Escape")).toBe(true);
+    expect(document.activeElement).toBe(jump);
+    await enterOnFocus();
+    expect(document.activeElement?.matches("section[data-commit-review]")).toBe(true);
+    await enterOnFocus();
+    expect(automationCommit).not.toHaveBeenCalled();
+    expect(confirmationKey("Tab")).toBe(true);
+    expect(document.activeElement).toBe(buttonByText(el, t("automation.commit.show")));
+    await enterOnFocus();
+    expect(automationCommit).toHaveBeenCalledTimes(1);
+    expect(automationCommit.mock.calls[0][0].action).toEqual({ kind: "preview" });
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+    expect(confirmationKey("Escape")).toBe(true);
+    expect(document.activeElement).toBe(jump);
+    expect(useWorkbenchStore.getState().page).toBe("automation");
+  });
+
+  function aiProposal(id: string, stale = false) {
+    const proposal = pendingRule();
+    Object.assign(proposal.targets[0], { review_id: id, pending_text: `proposal ${id}`, draft_stale: stale });
+    return proposal;
+  }
+
+  it.each(["성공", "실패"])("AI 제안 재생성 A의 늦은 %s 뒤에도 B만 표시하고 승인한다", async outcome => {
+    const list = { rules: [aiProposal("source-A", true)], history: [] };
+    const client = fakeClient(list);
+    let finishA!: () => void;
+    const gate = new Promise<void>(resolve => { finishA = resolve; });
+    client.automationUpdate.mockImplementationOnce(async () => {
+      await gate;
+      if (outcome === "실패") throw new Error("late A");
+      return aiProposal("A");
+    }).mockImplementationOnce(async () => {
+      list.rules = [aiProposal("B")];
+      return list.rules[0];
+    });
+    const el = await render(client);
+    const regenerate = () => buttonByText(el, t("automation.draft.regenerate"))!;
+    const text = () => el.querySelector("[data-pending-review]")?.textContent;
+    await click(regenerate());
+    expect(regenerate().disabled).toBe(true);
+    // A의 RPC가 돌아오기 전에 같은 터미널에서 다른 검토본이 먼저 관측된다.
+    // 같은 검토본에 대한 중복 요청 잠금을 우회하지 않고 B를 요청한다.
+    list.rules = [aiProposal("source-B", true)];
+    await act(async () => { await useAutomationStore.getState().refresh(client); });
+    await click(regenerate());
+    expect(client.automationUpdate.mock.calls.map(([p]) => [p.action, p.review_id])).toEqual([
+      ["regenerate", "source-A"], ["regenerate", "source-B"],
+    ]);
+    expect(text()).toBe("proposal B");
+    const reads = client.automationList.mock.calls.length;
+    const approve = buttonByText(el, t("automation.review.approve"))!;
+    act(() => approve.focus());
+    await act(async () => { finishA(); });
+    expect(client.automationList).toHaveBeenCalledTimes(reads);
+    expect(text()).toBe("proposal B");
+    expect(document.activeElement).toBe(approve);
+    expect(linkedDescriptions(approve)).toContain("proposal B");
+    expect(el.textContent).not.toContain(t("automation.review.regenerationFailed"));
+    expect(useAutomationStore.getState().regenerations).toHaveLength(0);
+    await click(approve);
+    expect(client.automationUpdate).toHaveBeenCalledTimes(3);
+    expect(client.automationUpdate).toHaveBeenLastCalledWith(expect.objectContaining({
+      action: "approve", rule_id: "r-1", session_id: "sess-a", review_id: "B",
+    }));
+  });
+
+  it.each(["성공", "실패"])("AI 제안 목록 조회 B 이후에 끝난 A의 %s가 검토 본문과 승인 상태를 바꾸지 않는다", async outcome => {
+    const client = fakeClient({ rules: [pendingRule()], history: [] });
+    const el = await render(client);
+    let finishA!: () => void;
+    const gate = new Promise<void>(resolve => { finishA = resolve; });
+    client.automationList.mockImplementationOnce(async () => {
+      await gate;
+      if (outcome === "실패") throw new Error("late A");
+      return { rules: [aiProposal("A")], history: [] };
+    }).mockResolvedValueOnce({ rules: [aiProposal("B")], history: [] });
+    const refresh = () => useAutomationStore.getState().refresh(client);
+    const a = refresh();
+    await act(async () => { await refresh(); });
+    const text = () => el.querySelector("[data-pending-review]")?.textContent;
+    expect(text()).toBe("proposal B");
+    await act(async () => { finishA(); await a; });
+    const snapshot = useAutomationStore.getState();
+    expect(snapshot.error).toBeNull();
+    expect(snapshot.rules[0].targets[0].review_id).toBe("B");
+    expect(text()).toBe("proposal B");
+    expect(buttonByText(el, t("automation.review.approve"))?.disabled).toBe(false);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
   });
 
   it("재생성 중 화면을 다시 열어도 중복 요청을 막고 최신 실패만 안내한 뒤 재시도한다", async () => {

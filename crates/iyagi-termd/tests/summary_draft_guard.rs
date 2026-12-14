@@ -8,6 +8,7 @@ mod common;
 use common::{b64, unb64, Client, DaemonProc};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
+use term_contracts::session::limits::INPUT_DEDUP_ENTRIES;
 
 /// Follows `session.output` on the data connection like a client screen.
 struct Screen {
@@ -184,4 +185,78 @@ fn reviewed_draft_is_sent_only_while_the_screen_is_unchanged() {
             screen.text
         );
     }
+}
+
+/// The same draft id must never write twice, even after the person typed more
+/// input ids than the idempotency ring remembers: ordinary input rotates in
+/// its own ring and cannot evict a reviewed send (R5, 설계 §8).
+#[test]
+fn a_retried_draft_is_never_written_twice_after_ordinary_typing() {
+    let daemon = DaemonProc::spawn("summary-draft-typing", None);
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let dir = tempfile::tempdir().unwrap();
+    let script = "stty -echo; echo READY; while read line; do echo \"GOT:$line\"; done";
+    let launched = client
+        .request(
+            "workload.launch",
+            json!({
+                "request_id": common::uuid_v4(), "profile_id": common::uuid_v4(),
+                "cwd": dir.path(), "program": "/bin/sh", "argv": ["-c", script], "env_overrides": {},
+                "mode": "shell", "cols": 80, "rows": 24, "priority": 1,
+                "policy": {"reservation_bytes": "2147483648", "cpu_slots": 1,
+                    "enforcement": "observe", "memory_max_bytes": null, "cpu_max_cores": null, "pids_max": null}
+            }),
+        )
+        .unwrap();
+    let session = launched["session_id"].as_str().unwrap().to_string();
+    let attached = client
+        .request(
+            "session.attach",
+            json!({
+                "session_id": session, "view_id": common::uuid_v4(), "access": "writer"
+            }),
+        )
+        .unwrap();
+    let epoch = attached["epoch"].as_str().unwrap().to_string();
+    let data = Client::data(&daemon.endpoint, client.data_token.as_deref().unwrap());
+    let mut screen = Screen {
+        data,
+        session: session.clone(),
+        text: String::new(),
+        last_output_seq: 0,
+    };
+    screen.wait_for("READY");
+    let seen = screen.settle();
+
+    let sent =
+        draft(&mut client, &session, &epoch, "draft-keep", "keep\r", seen).expect("draft sent");
+    assert_eq!(sent["accepted_bytes"], 5);
+    screen.wait_for("GOT:keep");
+
+    // The person keeps typing: twice the ids the ring remembers.
+    for i in 0..(INPUT_DEDUP_ENTRIES * 2) {
+        client
+            .request(
+                "session.input",
+                json!({
+                    "session_id": session, "epoch": epoch, "input_id": format!("key-{i}"),
+                    "data_b64": b64(b"x"),
+                }),
+            )
+            .expect("ordinary input still works");
+    }
+    screen.settle();
+
+    // The answer was lost (connection drop, ambiguous outcome): the same id
+    // again replays and never writes.
+    let replay =
+        draft(&mut client, &session, &epoch, "draft-keep", "keep\r", seen).expect("replayed");
+    assert_eq!(replay["accepted_bytes"], 5);
+    screen.settle();
+    assert_eq!(
+        screen.text.matches("GOT:keep").count(),
+        1,
+        "a retried draft never writes twice: {:?}",
+        screen.text
+    );
 }

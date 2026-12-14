@@ -159,7 +159,13 @@ A run that has no termination evidence and still holds an execution slot shows a
 
 The daemon did not observe the exit. The run is labeled **Cleared by your confirmation · external effects unverified**; the provider outcome and external effects stay unverified, and the result screen still asks you to confirm this run's external effects before acceptance. If the daemon decides the run is not eligible, it rejects with `attestation_not_applicable`; refresh to see the current state. While a mission is stopping, **Open the first run** in the mission controls jumps to a run awaiting exit confirmation.
 
+### Checking role instructions
+
+Open **Role instructions** and choose a role to see the text saved at mission start, its source path, base commit, and Git blob ID. Task details preselect the task’s role when available. The button appears only for missions with saved instructions. Committed changes to `.iyagi/roles/` apply to future missions.
+
 ### Sending and resending messages
+
+If **Unconfirmed saves** appears at the top of a mission, expand it and choose a recipient. Lead and task entries open their composers. Replacement entries take you to the original message. Review the text and choose **Check send result again** to check whether it was saved. Opening the list or selecting a recipient never sends a message.
 
 **Message the whole mission** goes to the Lead; **Send more instructions to this task** in task details goes to that task. Runs with steering support receive instructions during execution. Codex requires an acknowledgement for the exact turn before showing **Delivered**; this does not prove the instruction was carried out. Unsupported runs and paused missions keep instructions **Queued** for the next run or resume. If no active Lead or pending plan exists, the daemon creates a planning task. Resolve any blocking question, approval, or budget decision first. The automatic integration step has no instruction composer; send change requests to the Lead.
 

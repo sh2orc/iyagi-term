@@ -23,6 +23,132 @@ async function prepareReviews(page: Page) {
   });
 }
 
+test("AI 제안 재생성 B가 먼저 끝나면 A 응답 뒤에도 B만 승인한다", async ({ page }) => {
+  await prepareReviews(page);
+  const probe = await page.evaluateHandle(async () => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const { rules } = await client.automationList();
+    const proposal = (id: string, stale = false) => {
+      const rule = structuredClone(rules[1]);
+      Object.assign(rule.targets[0], { review_id: id, pending_text: "proposal " + id, draft_stale: stale });
+      return rule;
+    };
+    client.seedAutomationRules([proposal("source-A", true)]);
+    const calls: string[] = [];
+    const update = client.automationUpdate.bind(client);
+    let releaseA!: () => void;
+    const gate = new Promise<void>(resolve => { releaseA = resolve; });
+    client.automationUpdate = async params => {
+      calls.push(params.action + ":" + params.review_id);
+      if (params.action !== "regenerate") return update(params);
+      if (params.review_id === "source-A") {
+        await gate;
+        return proposal("A");
+      }
+      const fresh = proposal("B");
+      client.seedAutomationRules([fresh]);
+      return fresh;
+    };
+    return {
+      calls,
+      async replaceReview() {
+        client.seedAutomationRules([proposal("source-B", true)]);
+        const path = "/src/features/automation/automationStore.ts";
+        await (await import(path)).useAutomationStore.getState().refresh(client);
+      },
+      async finishA() {
+        releaseA();
+        await new Promise(requestAnimationFrame);
+      },
+    };
+  });
+  await page.locator(".automation-button").press("Enter");
+  const regenerate = page.getByRole("button", { name: /^최신 초안으로 재생성/ });
+  const draft = page.locator("[data-pending-review]");
+  await regenerate.press("Enter");
+  await expect(regenerate).toBeDisabled();
+  await probe.evaluate(p => p.replaceReview());
+  await expect(draft).toHaveText("proposal source-B");
+  await regenerate.press("Enter");
+  await expect(draft).toHaveText("proposal B");
+  const approve = page.getByRole("button", { name: /^승인하고 전송/ });
+  await approve.focus();
+  await probe.evaluate(p => p.finishA());
+  await expect(draft).toHaveText("proposal B");
+  await expect(approve).toBeFocused();
+  await expect(approve).toHaveAccessibleDescription(/^proposal B/);
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".automation-target-fires")).toHaveText(/^1회/);
+  expect(await probe.evaluate(p => p.calls)).toEqual(["regenerate:source-A", "regenerate:source-B", "approve:B"]);
+});
+
+test("승인과 커밋 제안을 Tab과 Enter로 탐색하고 Escape로 바로가기에 복귀한다", async ({ page }) => {
+  await prepareReviews(page);
+  const calls = await page.evaluateHandle(async () => {
+    const client = window.__mockDaemon!.client as MockDaemonClient;
+    const { rules } = await client.automationList();
+    const [pending, ended] = rules;
+    ended.status = "ended";
+    ended.targets = [{
+      session_id: pending.targets[0].session_id, phase: "done", fires: 1, progress: {
+        completed: "done", remaining: "", blocker: "", basis: "", strategy_change: false, steps: [],
+        commit: { id: "change", message: "fix: handle empty lines", count: 1 },
+      },
+    }];
+    client.seedAutomationRules([pending, ended]);
+    const actions: string[] = [];
+    Object.assign(client, {
+      automationUpdate: async ({ action }: { action: string }) => { actions.push(action); },
+      automationCommit: async ({ action }: { action: { kind: string } }) => {
+        actions.push(action.kind);
+        return { kind: "preview", ticket: "preview", repo: "/sample", branch: "main", head: "abc",
+          excluded: 0, files: [["parser.ts", "@@ -1 +1 @@\n-old\n+new\n"]] };
+      },
+    });
+    return actions;
+  });
+  const press = (key: string) => page.keyboard.press(key);
+  await page.locator(".automation-button").press("Enter");
+  const jump = page.getByRole("button", { name: "승인 대기 2건" });
+  await expect(jump).toHaveAccessibleDescription(/Tab.*Esc/);
+  await expect(page.locator("#automation-title")).toBeFocused();
+  await press("Tab");
+  await expect(jump).toBeFocused();
+  await press("Enter");
+  const pending = page.locator("[data-pending-review]");
+  await expect(pending).toBeFocused();
+  await expect(pending).toHaveAccessibleName(/변경 검토.*Enter 없이 입력/);
+  await expect(pending).toHaveAccessibleDescription(/첫 줄.*마지막 줄/);
+  await press("Enter");
+  await press("Tab");
+  await expect(page.getByRole("button", { name: /^입력만 승인/ })).toBeFocused();
+  await press("Shift+Tab");
+  await expect(pending).toBeFocused();
+  await press("Escape");
+  await expect(jump).toBeFocused();
+  await press("Enter");
+  const proposal = page.locator("section[data-commit-review]");
+  await expect(proposal).toBeFocused();
+  await expect(proposal).toBeInViewport();
+  const terminal = await page.locator(".automation-target-name").last().innerText();
+  await expect(proposal).toHaveAccessibleName(`커밋 제안 있음 · 테스트 실행 · ${terminal}`);
+  await expect(proposal).toHaveAccessibleDescription(/후보 파일 1개.*fix: handle empty lines/);
+  await press("Enter");
+  expect(await calls.jsonValue()).toEqual([]);
+  await press("Tab");
+  const preview = proposal.getByRole("button", { name: "변경 보기" });
+  await expect(preview).toBeFocused();
+  await press("Enter");
+  await expect(proposal).toHaveAccessibleDescription(/후보 파일 1개.*\/sample.*main.*abc/);
+  await expect(proposal.getByRole("checkbox", { name: "parser.ts" })).not.toBeChecked();
+  await expect(proposal.getByRole("button", { name: /로컬 커밋/ })).toBeDisabled();
+  await press("Escape");
+  await expect(jump).toBeFocused();
+  await press("Enter");
+  await expect(pending).toBeFocused();
+  expect(await calls.jsonValue()).toEqual(["preview"]);
+});
+
 test("같은 터미널의 AI 지시를 키보드로 구별하고 Enter 전송 여부를 확인한다", async ({ page, browserName }) => {
   await page.setViewportSize({ width: 640, height: 400 });
   await prepareReviews(page);

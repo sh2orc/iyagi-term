@@ -353,7 +353,9 @@ try {
   const result = {
     ok: true,
     choice: combinedChoice,
+    platform: process.platform,
     workloadId: workload.workload_id,
+    cancelledState: cancelledWorkload.state,
     childCudaVisibleDevices: "mock-gpu-0",
     before: placementSummary(before),
     running: placementSummary(running),

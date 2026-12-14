@@ -37,7 +37,7 @@ jobs:
         run: |
           test -f artifacts/result.json
           test -f artifacts/webview-resource-e2e.png
-          python3 -c 'import json; r=json.load(open("artifacts/result.json")); assert r["ok"] is True; assert r["running"]["reservation"]["cpu_slots"] == 2; assert r["running"]["reservation"]["reservation_bytes"] == "4294967296"; assert r["released"]["reservation"]["active"] == 0; assert r["released"]["reservation"]["reservation_bytes"] == "0"; assert r["released"]["disk"]["available_bytes"] == "8589934592"; assert r["released"]["gpu"]["available"] == 1'
+          python3 -c 'import json; r=json.load(open("artifacts/result.json")); assert r["ok"] is True; assert r["platform"] == "linux"; assert r["cancelledState"] == "CANCELLED"; assert r["running"]["reservation"]["cpu_slots"] == 2; assert r["running"]["reservation"]["reservation_bytes"] == "4294967296"; assert r["released"]["reservation"]["active"] == 0; assert r["released"]["reservation"]["reservation_bytes"] == "0"; assert r["released"]["disk"]["available_bytes"] == "8589934592"; assert r["released"]["gpu"]["available"] == 1'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

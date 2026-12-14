@@ -26,9 +26,9 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.36](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.36)** (2026-12-14) —
-FULL ACCESS 규칙이 언제나 스스로 입력하고, AI가 쓰는 규칙은 AI를 64번 부르면 멈추며, 디스크가 가득 찼을 때
-저장을 재시도하다 출력이 사라지던 문제를 고쳤습니다. macOS 전용이며 Windows는 [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)에 머뭅니다.
+**최신: [0.1.37](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.37)** (2026-12-15) —
+Mac이 바쁠 때 자동 입력이 멈추던 문제를 고쳤고, AI 초안을 해당 터미널에서 바로 검토하며, FULL ACCESS 규칙의
+승인 없는 AI 커밋이 이제 기본으로 켜집니다. macOS 전용이며 Windows는 [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)에 머뭅니다.
 버전별 변경 내용: [RELEASE_KR.md](RELEASE_KR.md) (영문 전체 노트: [RELEASE.md](RELEASE.md)).
 
 <p align="center">
@@ -42,17 +42,17 @@ FULL ACCESS 규칙이 언제나 스스로 입력하고, AI가 쓰는 규칙은 A
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.36_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.36/IYAGI.Term_0.1.36_aarch64.dmg) | 30 MB | `d2a30709954228ce29308c1aab5138ae3cdde76b28673e26cc268892433db0df` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.37_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.37/IYAGI.Term_0.1.37_aarch64.dmg) | 30 MB | `ef7a4a62cfa0e6cd9c30f306d6e01531fce40650675bca33070d65ab7f5cfc6e` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | 12 MB | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | 17 MB | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
 
-Windows 설치 파일은 아직 0.1.29이며 0.1.28까지의 변경을 담고 있습니다. 0.1.29부터 0.1.36까지의 앱 변경은 Windows가 따라잡을 때까지 macOS 전용입니다.
+Windows 설치 파일은 아직 0.1.29이며 0.1.28까지의 변경을 담고 있습니다. 0.1.29부터 0.1.37까지의 앱 변경은 Windows가 따라잡을 때까지 macOS 전용입니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.36_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.37_aarch64.dmg
 ```
 
 ```powershell
@@ -663,7 +663,7 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.36**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.37**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 

@@ -5,6 +5,64 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.37 — 2026-12-15
+
+Auto input keeps going when this Mac is busy, and you can review an AI draft right in its terminal. The
+default for AI commits also changes, so read the next line if you use **FULL ACCESS**.
+
+**Changed default: AI commits without asking.** In a **FULL ACCESS** rule with commit suggestions on, the
+option that lets AI commit locally without your approval is now on by default. It is on in new rules, and
+it turns on when you edit and save a rule made in 0.1.36 or earlier, even one where you had left it off.
+Rules you do not edit stay as they are. To keep approving commits yourself, turn the option off in the rule
+before saving; from this version on that choice is remembered. Nothing is ever pushed.
+
+### Auto input
+
+- **No more stops on "local resources busy".** When several terminals are ready at once, they take turns
+  for AI drafting, the longest wait first. Waiting for local capacity no longer counts as an AI failure.
+- **FULL ACCESS continues without new output.** With continuous work on, it asks the AI again 60 seconds
+  after the AI found no next step; before, it waited for new terminal output. These calls count toward
+  the rule's 64 AI calls.
+- **FULL ACCESS answers more approvals.** When the AI tool reports an approval request but its menu is not
+  recognized on screen, the rule presses Enter, which accepts whatever is selected.
+- **Mixed changes are not committed.** If a file also holds changes from another terminal, commit or
+  session that the rule can detect, the AI commit is blocked and the rule says why. Edits it cannot tell
+  apart can still be included.
+- **Review in the terminal.** A draft waiting for approval shows in its pane. Open it there to read it, edit
+  it line by line, approve or reject it, with the keyboard too.
+- The top-bar button shows AI failures, the time of the next retry and how few AI calls are left.
+- If a reviewed draft was blocked before anything was typed, approving it again now sends it. Before, it
+  stayed blocked.
+- **Kimi:** text and Enter sent together no longer stay unsent in its input box.
+- A rejected `max_tokens` is named as the cause; other rejections no longer suggest changing the model.
+- The rule form has a summary with shortcuts to each setting, the list has a **Needs attention** filter, and
+  a goal that was saved only as `[redacted]` is pointed out.
+
+### Terminals and app
+
+- **MiniMax Code (mcode)** reports when it works or waits for a permission, an answer or a sign-in. The tab
+  marker shows it and you get a notification.
+- A history replay that does not finish within 2 minutes ends with a **retry** choice instead of staying on
+  "replaying".
+- A command palette button is in the top bar, and the palette finds Korean folder names created by macOS.
+- Links inside Markdown emphasis such as `**https://…**` open without the trailing marks.
+- Changed shortcuts are written the same way everywhere, and several screen-reader and keyboard-focus gaps
+  are closed.
+
+The automatic tests cover these changes; auto input has not been tried with a real model in this build.
+
+### Upgrading
+
+- **Restart the daemon after updating:** Settings › General offers it while the older one runs. The auto
+  input changes need the new daemon. Restarting ends open terminals; agent conversations can be resumed
+  from each pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- There are no Windows installers for 0.1.37; Windows stays on 0.1.29.
+
+| Platform | File | Size | SHA-256 |
+|---|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.37_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.37/IYAGI.Term_0.1.37_aarch64.dmg) | 30 MB (31,304,267 bytes) | `ef7a4a62cfa0e6cd9c30f306d6e01531fce40650675bca33070d65ab7f5cfc6e` |
+
 ## 0.1.36 — 2026-12-14
 
 **FULL ACCESS** rules now always type and press Enter by themselves, every AI-written rule gets a limit

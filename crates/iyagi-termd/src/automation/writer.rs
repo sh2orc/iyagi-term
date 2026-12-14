@@ -55,6 +55,7 @@ const COMPOSE_TIMEOUT: Duration = Duration::from_secs(120);
 /// 생각하는 모델은 생각도 출력으로 센다: 실제 사용(MiniMax-M3)의 평균이 약 1,650토큰이라 2,048에서는
 /// 많은 답이 잘린다. 4,096을 넘는 값은 거절하는 모델이 있다.
 /// max_tokens를 거절하는 400·422는 Rejected로 멈춘다. 상한을 빼고 다시 보내지 않는다.
+/// GPT-5 이후와 o계열 모델에는 max_completion_tokens를 쓴다.
 const MAX_OUTPUT_TOKENS: u32 = 4_096;
 /// 연결 확인을 기다리는 상한.
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2170,10 +2171,43 @@ pub(crate) fn post_chat(
 }
 
 fn automation_payload(endpoint: &Endpoint, messages: &Value) -> Value {
-    json!({
+    let mut body = json!({
         "model": endpoint.model,
         "messages": messages,
-        "max_tokens": MAX_OUTPUT_TOKENS,
+    });
+    let parameter = if uses_max_completion_tokens(&endpoint.model) {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    body.as_object_mut()
+        .expect("automation payload is an object")
+        .insert(parameter.into(), MAX_OUTPUT_TOKENS.into());
+    body
+}
+
+fn uses_max_completion_tokens(model: &str) -> bool {
+    let model = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if let Some(version) = model.strip_prefix("gpt-") {
+        let digits = version
+            .find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(version.len());
+        let (major, suffix) = version.split_at(digits);
+        if (suffix.is_empty() || suffix.starts_with('-') || suffix.starts_with('.'))
+            && major.parse::<u32>().is_ok_and(|major| major >= 5)
+        {
+            return true;
+        }
+    }
+    ["o1", "o3", "o4"].iter().any(|family| {
+        model.strip_prefix(family).is_some_and(|suffix| {
+            suffix.is_empty() || suffix.starts_with('-') || suffix.starts_with('.')
+        })
     })
 }
 
@@ -3221,6 +3255,46 @@ Tests:  12 passed
             assert!(!failure.may_fallback());
             assert_eq!(requests, 1);
         }
+    }
+
+    #[test]
+    fn writer_uses_the_output_cap_parameter_supported_by_the_model() {
+        let messages = json!([{"role":"user","content":"Next step?"}]);
+        for (model, parameter) in [
+            ("gpt-4o", "max_tokens"),
+            ("local", "max_tokens"),
+            ("gpt-5.6-luna", "max_completion_tokens"),
+            ("openai/gpt-6-astra", "max_completion_tokens"),
+            ("GPT-6", "max_completion_tokens"),
+            ("gpt-7", "max_completion_tokens"),
+            ("o3-mini", "max_completion_tokens"),
+        ] {
+            let mut endpoint = endpoint_at("https://example.test", None);
+            endpoint.model = model.into();
+            let body = automation_payload(&endpoint, &messages);
+            let other = if parameter == "max_tokens" {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            assert_eq!(body[parameter], MAX_OUTPUT_TOKENS, "{model}: {body}");
+            assert!(body.get(other).is_none(), "{model}: {body}");
+        }
+    }
+
+    #[test]
+    fn probe_uses_max_completion_tokens_for_new_openai_models() {
+        let (base, server) = serve_once("200 OK", r#"{"choices":[{"message":{"content":"OK"}}]}"#);
+        let mut endpoint = endpoint_at(&base, None);
+        endpoint.model = "gpt-6-astra".into();
+        assert_eq!(
+            probe(&endpoint, &probe_messages(), TEST_TIMEOUT, None).as_deref(),
+            Ok("OK")
+        );
+        let request = server.join().unwrap();
+        let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["max_completion_tokens"], MAX_OUTPUT_TOKENS);
+        assert!(body.get("max_tokens").is_none());
     }
 
     #[test]

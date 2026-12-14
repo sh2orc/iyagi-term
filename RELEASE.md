@@ -5,6 +5,68 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.34 — 2026-12-14
+
+Switching a terminal to another AI can now hand over a short summary of the work, auto input rules
+get a run order and an optional **FULL ACCESS** mode, and a round of security and reliability fixes
+went into the daemon.
+
+### Switching to another AI
+
+- **Work summary.** If an AI connection is saved in Auto input, that model reads the recent output and
+  writes **completed work** and **next steps** for the next agent, along with the log itself. The
+  recent output goes to the service you connected, with detected secrets masked. Without a connection,
+  or if no summary arrives within 12 seconds, only the log is handed over, as before.
+- **Continue with another AI** is in the right-click menu of every AI terminal, not only after a usage
+  limit. When a limit is reported, it moves near the top.
+- Not yet tried with a real model.
+
+### Auto input
+
+- **FULL ACCESS, off by default.** A rule with it on does not wait for anyone: it sends AI-written
+  text without approval, answers approval menus of the AI CLI by itself, and skips the password-prompt
+  and sensitive-input checks. **Secrets can be typed into the terminal, and the CLI can run whatever it
+  asked to run.** Turn it on per rule; a setting makes it the default for new rules only.
+- **Run priority.** When several rules match the same terminal, lower numbers run first.
+- **Sort and filter rules** by order, name, creation time or status, and move through the list with the
+  arrow keys. Long lists stay fast.
+- **A refused draft says why,** for example an approval menu is open or the line has unsent text,
+  instead of always saying that the terminal changed.
+- **Send now** retries once with the latest rule after a conflict, and waits while another rule is
+  writing. If creating a rule fails, IYAGI checks whether it was saved before you retry.
+
+### App
+
+- The command palette shows the shortcut of each command, including ones you changed.
+- Tabs can be moved through with the arrow keys, `Home` and `End`.
+- Scrolling no longer redraws the whole pane header on every step.
+
+### Security and reliability
+
+- **The app no longer starts a daemon found in the current folder.** Starting IYAGI inside an untrusted
+  checkout could run the `target/debug/iyagi-termd` it contained.
+- **File-change approvals are tied to what was shown.** If Codex changes the request before you answer,
+  **Allow** is sent as a refusal.
+- **Runs that finish immediately are recorded correctly.** They could stay "running" in the history for
+  good. Entries that are already wrong are not repaired.
+- **New terminals open when the saved-output limit is full** of active or pinned output. They keep a
+  shorter history until there is room.
+- A connection whose other side stops reading for 120 seconds is closed, display copies of AI work are
+  deleted after a day, and a process that reuses an old process ID is no longer taken for your shell.
+- The app framework moved from Tauri 2.11 to 2.12.
+
+### Upgrading
+
+- **Restart the daemon after updating:** Settings › General offers it while the older one runs. Most
+  changes above need the new daemon. Restarting ends open terminals; agent conversations can be
+  resumed from each pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- There are no Windows installers for 0.1.34; Windows stays on 0.1.29.
+
+| Platform | File | Size | SHA-256 |
+|---|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.34_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.34/IYAGI.Term_0.1.34_aarch64.dmg) | 30 MB (31,190,358 bytes) | `0aad338107fe5941c1d0c6fa273b4a83261c6730e500d5439d61a9fb5d41d6f8` |
+
 ## 0.1.33 — 2026-12-14
 
 Auto input can ask before it types: a rule can now wait for your approval of the exact text. The

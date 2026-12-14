@@ -53,9 +53,12 @@ test("터미널 출력 중 AI 규칙을 저장해도 변경 없는 감시 행은
   });
   await page.locator(".automation-button").click();
   const cards = page.locator(".automation-rule");
-  await expect(cards).toHaveCount(24);
+  await expect(cards.first()).toBeVisible();
+  expect(await cards.count()).toBeLessThan(24);
+  expect(await page.locator(".automation-virtual-spacer").count()).toBeGreaterThan(0);
   const retry = cards.first().getByRole("button", { name: /^이 터미널만 다시 시도/ });
   await expect(retry).toBeEnabled();
+  await cards.nth(1).locator(".automation-rule-toggle").click();
   await cards.nth(1).getByRole("button", { name: /^편집/ }).click();
   await page.locator("#automation-goal").fill("수정한 목표");
   await probe.evaluate(p => p.start());

@@ -35,6 +35,7 @@ test("긴 기록을 읽으며 AI 목표를 입력해도 관련 제안의 전송 
   await page.locator(".automation-history-more").click();
   const rows = page.locator(".automation-history-row");
   await expect(rows).toHaveCount(200);
+  await rows.first().locator(".automation-collapse-toggle").click();
   await rows.first().locator("summary").click();
   const expanded = rows.filter({ has: page.locator("details[open]") });
   await expect(expanded).toContainText("전송 결과가 확인되지 않았습니다");

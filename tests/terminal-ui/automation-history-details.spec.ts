@@ -36,6 +36,7 @@ test("오래된순에서도 상세 조회 대기·실패·복구 중 승인 이�
   await panel.getByRole("combobox", { name: "시간순" }).selectOption("asc");
   await expect(rows.first()).toContainText("승인 요청");
   const summary = approval.locator("summary");
+  await approval.locator(".automation-collapse-toggle").click();
   await summary.press("Enter");
   const steps = approval.getByRole("list", { name: "제안별 처리 이력" }).locator("li");
   const status = approval.locator(".automation-history-text > [role=status]");

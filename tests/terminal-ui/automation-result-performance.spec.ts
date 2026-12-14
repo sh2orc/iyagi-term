@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { prepare } from "../mission-ui/helpers";
 
-test("최대 규모의 실행 결과에서 한 대상이 바뀌면 나머지 2,047개 행은 다시 그리지 않는다", async ({ page }) => {
+test("최대 규모의 가상화된 실행 결과에서 한 대상이 바뀌면 나머지 보이는 행은 다시 그리지 않는다", async ({ page }) => {
   test.setTimeout(120_000);
   await prepare(page);
   await page.evaluate(() => import("/src/features/automation/AutomationPage.tsx"));
@@ -43,7 +43,12 @@ test("최대 규모의 실행 결과에서 한 대상이 바뀌면 나머지 2,0
     await useAutomationStore.getState().refresh(window.__mockDaemon!.client);
   });
   const rows = page.locator(".automation-target");
-  await expect(rows).toHaveCount(2048, { timeout: 30_000 });
+  await expect(rows).not.toHaveCount(0, { timeout: 30_000 });
+  expect(await rows.count()).toBeLessThan(2048);
+  expect(await page.locator(".automation-virtual-spacer").count()).toBeGreaterThan(0);
+  await page.locator(".automation-rule-toggle").first().click();
+  await expect(rows.first()).toBeVisible();
+  await rows.first().locator(".automation-collapse-toggle").click();
   const progress = rows.first().locator(".automation-work-progress");
   await expect(page.locator(".automation-work-progress li")).toHaveCount(0);
   await progress.locator("summary").click();

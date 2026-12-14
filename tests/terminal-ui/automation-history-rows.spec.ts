@@ -24,6 +24,9 @@ test("기록 펼침을 구분하고 Enter와 Space로 초점이 있는 행만 �
   await panel.locator(":scope > summary").press("Enter");
   const rows = panel.locator(".automation-history-row");
   await expect(rows).toHaveCount(3);
+  for (const row of [rows.first(), rows.nth(1), rows.last()]) {
+    await row.locator(".automation-collapse-toggle").click();
+  }
   const first = rows.first().locator("summary");
   const second = rows.nth(1).locator("summary");
   for (const row of [rows.first(), rows.nth(1)]) {
@@ -43,6 +46,8 @@ test("기록 펼침을 구분하고 Enter와 Space로 초점이 있는 행만 �
   await expect(first).toBeFocused();
   await page.keyboard.press("Space");
   await expect(rows.first().locator(".automation-history-copy")).toHaveCount(0);
+  await page.keyboard.press(tab);
+  await expect(rows.first().locator(".automation-collapse-toggle")).toBeFocused();
   await page.keyboard.press(tab);
   await expect(second).toBeFocused();
   await page.keyboard.press("Space");

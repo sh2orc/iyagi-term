@@ -317,7 +317,10 @@ describe("formFromRule", () => {
       goal: "Ship the importer\nwith tests",
     };
     const spec = specFromForm(form);
-    expect(spec.writer).toEqual({ goal: "Ship the importer\nwith tests" });
+    expect(spec.writer).toEqual({ goal: "Ship the importer\nwith tests", suggest_commits: true });
+    expect(specFromForm({ ...form, submit: false }).writer?.suggest_commits).toBeUndefined();
+    expect(specFromForm({ ...form, trigger: "manual_context" }).writer?.suggest_commits).toBeUndefined();
+    expect(specFromForm({ ...form, suggestCommits: false }).writer?.suggest_commits).toBeUndefined();
     expect(spec.text).toBe("");
     expect(spec.steps).toBeNull();
     expect(ruleFormError(form, NOW)).toBeNull();
@@ -336,11 +339,24 @@ describe("formFromRule", () => {
     };
     const reopened = formFromRule(rule, live, NOW);
     expect(reopened.textMode).toBe("ai");
+    expect(reopened.delegateCommits).toBe(false);
+    const delegated = { ...reopened, fullAccess: true, delegateCommits: true };
+    const delegatedSpec = specFromForm(delegated);
+    expect(delegatedSpec.writer?.delegate_commits).toBe(true);
+    expect(formFromRule({ ...rule, spec: delegatedSpec }, live, NOW).delegateCommits).toBe(true);
+    expect(specFromForm({ ...reopened, fullAccess: true }).writer?.delegate_commits).toBeUndefined();
+    expect(specFromForm({ ...delegated, fullAccess: false }).writer?.delegate_commits).toBeUndefined();
+    expect(specFromForm({ ...delegated, submit: false }).writer?.delegate_commits).toBeUndefined();
+    expect(specFromForm({ ...delegated, suggestCommits: false }).writer?.delegate_commits).toBeUndefined();
+    expect(specFromForm({ ...delegated, trigger: "manual_context" }).writer?.delegate_commits).toBeUndefined();
+    const legacy = formFromRule({ ...rule, spec: { ...spec, writer: { goal: form.goal } } }, live, NOW);
+    expect(legacy.suggestCommits).toBe(false);
+    expect(specFromForm(legacy).writer).toEqual({ goal: form.goal });
     expect(reopened.goal).toBe("Ship the importer\nwith tests");
     expect(specFromForm(reopened)).toEqual(spec);
     const continuous = specFromForm({ ...reopened, continuous: true, maxFires: "20" });
     expect(continuous.max_fires).toBeNull();
-    expect(continuous.writer).toEqual({ goal: form.goal, continuous: true });
+    expect(continuous.writer).toEqual({ goal: form.goal, continuous: true, suggest_commits: true });
     expect(specFromForm(formFromRule({ ...rule, spec: continuous }, live, NOW))).toEqual(continuous);
     // 다른 방식으로 바꾸면 목표는 싣지 않는다.
     expect(specFromForm({ ...reopened, textMode: "same", text: "continue" }).writer).toBeNull();

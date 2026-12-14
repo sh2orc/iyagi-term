@@ -74,6 +74,7 @@ pub fn is_allowed_method(method: &str) -> bool {
             | methods::TERMINAL_PALETTE
             | methods::AUTOMATION_FIELDS
             | methods::AUTOMATION_CONTEXT
+            | methods::AUTOMATION_COMMIT
             | methods::AUTOMATION_PROVIDERS
             | methods::AUTOMATION_DIAGNOSTICS
             | methods::AUTOMATION_QUALITY
@@ -1089,6 +1090,7 @@ mod tests {
         assert!(is_allowed_method("terminal.palette"));
         assert!(is_allowed_method("automation.fields"));
         assert!(is_allowed_method("automation.context"));
+        assert!(is_allowed_method("automation.commit"));
         assert!(is_allowed_method("automation.providers"));
         assert!(is_allowed_method("automation.diagnostics"));
         assert!(is_allowed_method("automation.history_query"));

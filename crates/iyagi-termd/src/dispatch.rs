@@ -515,6 +515,20 @@ pub async fn route(
             ))
             .await
         }
+        methods::AUTOMATION_COMMIT => {
+            let params = request.params.clone();
+            run_blocking(observed(
+                Arc::clone(&state),
+                &request.method,
+                move |state| {
+                    let input = serde_json::from_value(params).map_err(|_| {
+                        RpcError::new(ErrorCode::InvalidArgument, "invalid commit review request")
+                    })?;
+                    encode(&crate::automation::commit::request(state, input)?).map(Some)
+                },
+            ))
+            .await
+        }
         methods::AUTOMATION_CONTEXT => {
             let params = request.params.clone();
             run_blocking(observed(
@@ -4624,6 +4638,7 @@ mod tests {
             methods::TERMINAL_PROJECT,
             methods::AUTOMATION_FIELDS,
             methods::AUTOMATION_CONTEXT,
+            methods::AUTOMATION_COMMIT,
             methods::AUTOMATION_PROVIDERS,
             methods::AUTOMATION_DIAGNOSTICS,
             methods::AUTOMATION_QUALITY,
@@ -4639,7 +4654,7 @@ mod tests {
             methods::AUTOMATION_AI_MODELS,
             methods::DAEMON_SHUTDOWN,
         ];
-        assert_eq!(all.len(), 47, "every spec method is routed");
+        assert_eq!(all.len(), 48, "every spec method is routed");
     }
 }
 

@@ -202,6 +202,8 @@ fn update_overwrites_and_delete_reports_presence() {
     // AI가 쓰는 규칙도 그 목표째 돌아온다.
     r.spec.text = String::new();
     r.spec.writer = Some(AutomationWriter {
+        suggest_commits: None,
+        delegate_commits: None,
         policy: None,
         goal: "CSV 가져오기를 끝까지 만든다".into(),
         continuous: Some(true),

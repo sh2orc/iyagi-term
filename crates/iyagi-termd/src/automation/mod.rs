@@ -20,6 +20,7 @@
 //! 잠금 순서: `ENGINE` → (놓고) → `WATCHES`. 두 잠금을 겹쳐 쥐지 않는다.
 //! 저장·방송·스레드 생성은 잠금 밖에서 한다(`Outbox`).
 
+pub(crate) mod commit;
 pub(crate) mod context;
 mod decide;
 pub(crate) mod diagnostics;
@@ -747,6 +748,8 @@ fn target_settings(spec: &AutomationSpec) -> AutomationSpec {
     }
     if let Some(writer) = &mut settings.writer {
         writer.continuous.get_or_insert(false);
+        writer.suggest_commits.get_or_insert(false);
+        writer.delegate_commits.get_or_insert(false);
     }
     settings.max_fires = spec.effective_max_fires();
     // 저장된 기존 규칙의 필드 생략과 화면이 본다는 false를 같은 직접 전송으로 비교한다.
@@ -1709,6 +1712,8 @@ struct WriterJob {
     config_generation: u64,
     goal: String,
     continuous: bool,
+    suggest_commits: bool,
+    delegate_commits: bool,
     forced: bool,
     agent: Option<String>,
     /// 요청할 때 관찰한 CLI. 필터가 없어도 응답 중 바뀌면 지난 문맥의 답이다.
@@ -2264,6 +2269,9 @@ fn step_target(
     if stop_phrase_hit(rule, t, f, out) {
         return;
     }
+    if t.report.as_ref().is_some_and(|r| r.commits.busy()) {
+        return;
+    }
     let spec = &rule.spec;
     if let AutomationTrigger::Output { phrase } = &spec.trigger {
         if screen::fresh_hit(f, phrase) {
@@ -2636,6 +2644,14 @@ fn step_target(
                         config_generation: AI_CONFIG_GENERATION.load(Ordering::Relaxed),
                         goal: writer.goal.clone(),
                         continuous: writer.continuous.unwrap_or(false),
+                        suggest_commits: writer.suggest_commits == Some(true)
+                            && spec.submit
+                            && !matches!(spec.trigger, AutomationTrigger::ManualContext),
+                        delegate_commits: writer.delegate_commits == Some(true)
+                            && spec.full_access == Some(true)
+                            && writer.suggest_commits == Some(true)
+                            && spec.submit
+                            && !matches!(spec.trigger, AutomationTrigger::ManualContext),
                         forced,
                         agent: terminal.agent.clone(),
                         agent_pid: terminal.agent_pid,
@@ -3203,6 +3219,25 @@ fn compose_for(
     if !keep_going() {
         return Err(unwritten(DEFERRED, None));
     }
+    // Bind AI approval to the exact changes present *before* inference. Keep
+    // the snapshot on the owner thread, never on a detached HTTP worker.
+    let snapshot = if ai.delegate_commits && job.full_access && job.submit
+        && ai.context.is_none()
+        && ai.sent.last().is_some_and(|last| {
+            last.submitted && last.cursor.is_some_and(|cursor| screen_end > cursor)
+        })
+        && ai.previous.as_ref().and_then(|previous| previous.wait_cursor)
+            .is_none_or(|cursor| screen_end > cursor)
+        && still_writable(job, state.now_ms()) && agent_still_running(state, job)
+    {
+        ai.previous.as_ref().zip(ai.agent_pid)
+            .and_then(|(previous, pid)| previous.commits.snapshot(pid, &screen))
+    } else {
+        None
+    };
+    if !keep_going() {
+        return Err(unwritten(DEFERRED, None));
+    }
     // Retiring the receiver also retires all retries, even if the same target
     // has already moved on to another job by the time a late HTTP call returns.
     let receiver = Arc::new(());
@@ -3237,6 +3272,8 @@ fn compose_for(
             let input = writer::ComposeInput {
                 goal: &request_ai.goal,
                 continuous: request_ai.continuous,
+                suggest_commits: request_ai.suggest_commits,
+                delegate_commits: request_ai.delegate_commits,
                 agent: request_ai.agent.as_deref(),
                 screen: &screen,
                 screen_end,
@@ -3253,7 +3290,7 @@ fn compose_for(
                 max_fires: request_ai.max_fires,
                 avoid: &request_ai.avoid,
             };
-            let reply = writer::tracked_compose(
+            let mut reply = writer::tracked_compose(
                 &request_state.providers,
                 (
                     request_job.correlation_id,
@@ -3267,6 +3304,15 @@ fn compose_for(
                 &|| !request_ai.request.input_changed() && !request_ai.request.output_changed(),
                 &request_keep_going,
             );
+            // Outside the engine lock, before the first instruction can reach the CLI.
+            if let (true, Ok(decision)) = (input.suggest_commits, &mut reply) {
+                if let Some(report) = &mut decision.report {
+                    let subject = report.commit_message.take();
+                    if let Some(pid) = request_ai.agent_pid.filter(|_| request_keep_going()) {
+                        report.commits.observe(pid, subject);
+                    }
+                }
+            }
             let _ = reply_tx.send(reply);
         })
     {
@@ -3277,7 +3323,7 @@ fn compose_for(
     }
     // blocking reqwest 호출 자체는 중간에 깨울 수 없으므로 결과 대기만 분리한다. 멈추면
     // 현재 작업은 바로 끝내 재개를 막지 않고, 남은 HTTP 작업의 답은 채널이 닫혀 버려진다.
-    let reply = loop {
+    let mut reply = loop {
         if !keep_going() {
             return Err(unwritten(DEFERRED, None));
         }
@@ -3308,22 +3354,24 @@ fn compose_for(
     {
         return Err(unwritten(DEFERRED, None));
     }
+    if let Ok(decision) = &mut reply {
+        // Reject a self-triggering instruction before considering any Git write.
+        if let writer::Next::Instruction(text) = &decision.next {
+            if let Some(phrase) = ai.avoid.iter().find(|p| contains_ignore_ascii_case(text, p)) {
+                return Err(unwritten(
+                    AI_ERROR,
+                    Some(format!(
+                        "the AI's instruction contains \"{phrase}\", which would trigger this rule itself — not sent"
+                    )),
+                ));
+            }
+        }
+        if let Some(report) = &mut decision.report {
+            commit::apply_delegation(state, job, ai, snapshot, report);
+        }
+    }
     match reply {
-        // 터미널은 친 글을 되돌려 보인다 — 그 안의 멈춤·조건 문구가 규칙을 스스로 끝내거나
-        // 다시 부르지 않게 보내지 않는다(실패로 세고 쉬었다 다시 묻는다).
-        Ok(writer::Decision { next: writer::Next::Instruction(text), report }) => match ai
-            .avoid
-            .iter()
-            .find(|phrase| contains_ignore_ascii_case(&text, phrase))
-        {
-            Some(phrase) => Err(unwritten(
-                AI_ERROR,
-                Some(format!(
-                    "the AI's instruction contains \"{phrase}\", which would trigger this rule itself — not sent"
-                )),
-            )),
-            None => Ok((text, report)),
-        },
+        Ok(writer::Decision { next: writer::Next::Instruction(text), report }) => Ok((text, report)),
         Ok(writer::Decision { next: writer::Next::NoStep, report }) => Err(Unwritten {
             report: report.map(Box::new),
             ..unwritten(AI_NO_STEP, None)
@@ -4764,7 +4812,34 @@ fn fit_progress<'a>(
     targets: impl Iterator<Item = &'a mut AutomationTargetState>,
     mut size: usize,
 ) -> usize {
+    let mut reviews = Vec::new();
     for target in targets {
+        if size <= LIST_FRAME_BUDGET {
+            break;
+        }
+        if target.progress.as_ref().is_some_and(|p| p.commit.is_some() || p.commit_index_warning == Some(true)) {
+            reviews.push(target);
+            continue;
+        }
+        if let Some(progress) = target.progress.take() {
+            size = size.saturating_sub(json_len(&progress).saturating_add(",\"progress\":".len()));
+        }
+    }
+    for target in &mut reviews {
+        if size <= LIST_FRAME_BUDGET {
+            return size;
+        }
+        if let Some(progress) = &mut target.progress {
+            let original = json_len(progress);
+            progress.steps.clear();
+            progress.basis.clear();
+            progress.remaining.clear();
+            progress.completed.clear();
+            progress.blocker.clear();
+            size = size.saturating_sub(original.saturating_sub(json_len(progress)));
+        }
+    }
+    for target in reviews {
         if size <= LIST_FRAME_BUDGET {
             break;
         }
@@ -6716,6 +6791,8 @@ mod tests {
             session_ids: vec![stale.clone(), current.clone()],
         });
         rt.rule.spec.writer = Some(term_contracts::automation::AutomationWriter {
+            suggest_commits: None,
+            delegate_commits: None,
             policy: None,
             goal: "finish safely".into(),
             continuous: None,
@@ -6763,6 +6840,8 @@ mod tests {
             session_ids: vec![ready.clone(), failed.clone()],
         });
         rt.rule.spec.writer = Some(term_contracts::automation::AutomationWriter {
+            suggest_commits: None,
+            delegate_commits: None,
             policy: None,
             goal: "finish safely".into(),
             continuous: None,
@@ -6806,6 +6885,8 @@ mod tests {
             session_ids: vec![failed.clone()],
         });
         rt.rule.spec.writer = Some(term_contracts::automation::AutomationWriter {
+            suggest_commits: None,
+            delegate_commits: None,
             policy: None,
             goal: "finish safely".into(),
             continuous: None,
@@ -6891,6 +6972,8 @@ mod tests {
                 session_ids: vec![id.clone()],
             });
             rt.rule.spec.writer = Some(term_contracts::automation::AutomationWriter {
+                suggest_commits: None,
+                delegate_commits: None,
                 policy: None,
                 goal: "review".into(),
                 continuous: None,
@@ -6911,6 +6994,8 @@ mod tests {
             session_ids: vec![id.clone()],
         });
         rt.rule.spec.writer = Some(term_contracts::automation::AutomationWriter {
+            suggest_commits: None,
+            delegate_commits: None,
             policy: None,
             goal: "review".into(),
             continuous: None,
@@ -8811,6 +8896,8 @@ mod tests {
         };
         rt.rule.spec.text = String::new();
         rt.rule.spec.writer = Some(AutomationWriter {
+            suggest_commits: None,
+            delegate_commits: None,
             policy: None,
             goal: "Ship the importer".into(),
             continuous: None,
@@ -9117,6 +9204,8 @@ mod tests {
         };
         rt.rule.spec.text = String::new();
         rt.rule.spec.writer = Some(AutomationWriter {
+            suggest_commits: None,
+            delegate_commits: None,
             policy: None,
             goal: "Ship the importer".into(),
             continuous: None,
@@ -10686,6 +10775,8 @@ mod tests {
         };
         rt.rule.spec.text = String::new();
         rt.rule.spec.writer = Some(AutomationWriter {
+            suggest_commits: None,
+            delegate_commits: None,
             policy: None,
             goal: "keep the build green".into(),
             continuous: None,
@@ -10945,6 +11036,8 @@ mod tests {
         };
         rt.rule.spec.text = String::new();
         rt.rule.spec.writer = Some(AutomationWriter {
+            suggest_commits: None,
+            delegate_commits: None,
             policy: None,
             goal: "ship safely".into(),
             continuous: None,

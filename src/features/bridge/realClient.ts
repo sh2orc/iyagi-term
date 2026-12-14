@@ -54,6 +54,8 @@ import type { AutomationDeleteResult } from "../../generated/AutomationDeleteRes
 import type { AutomationHistoryQuery } from "../../generated/AutomationHistoryQuery";
 import type { AutomationHistorySlice } from "../../generated/AutomationHistorySlice";
 import type { AutomationContextRequest } from "../../generated/AutomationContextRequest";
+import type { AutomationCommitRequest } from "../../generated/AutomationCommitRequest";
+import type { AutomationCommitResult } from "../../generated/AutomationCommitResult";
 import type { AutomationContextResult } from "../../generated/AutomationContextResult";
 import type { AutomationProviderReport } from "../../generated/AutomationProviderReport";
 import type { TerminalProjectRequest } from "../../generated/TerminalProjectRequest";
@@ -786,6 +788,10 @@ export class RealDaemonClient implements DaemonClient {
 
   async automationContext(request: AutomationContextRequest): Promise<AutomationContextResult> {
     return this.rpc("automation.context", request, {}, request.action === "status");
+  }
+
+  async automationCommit(request: AutomationCommitRequest): Promise<AutomationCommitResult> {
+    return this.rpc("automation.commit", request, {}, false);
   }
 
   async automationProviders(request: AutomationProviderRequest): Promise<AutomationProviderReport> {

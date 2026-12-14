@@ -44,6 +44,8 @@ function fields(spec: AutomationSpec | null) {
     safety: policy?.safety ? JSON.stringify(policy.safety) : null,
     model: policy?.model, threshold: policy?.threshold, submit: spec.submit, protected: !!spec.protected,
     continuous: !!spec.writer?.continuous, max: spec.max_fires, stop: spec.stop_phrase,
+    suggestCommits: !!spec.writer?.suggest_commits,
+    fullAccess: !!spec.full_access, delegateCommits: !!spec.writer?.delegate_commits,
     stall: spec.stall_limit, end: spec.end_at_ms ? new Date(spec.end_at_ms).toISOString() : null,
   };
 }
@@ -201,6 +203,10 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
 
   const edit = (value: AutomationSpec) => {
     setStaged(false);
+    if (value.writer?.delegate_commits && (!value.full_access || !value.submit
+        || !value.writer.suggest_commits || value.trigger.kind === "manual_context")) {
+      value = { ...value, writer: { ...value.writer, delegate_commits: undefined } };
+    }
     setSpec(value);
     setDirty(true);
     setError("");
@@ -364,6 +370,18 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
             change={safety => patchPolicy({ safety })} />
           <label><input type="checkbox" checked={spec.submit} onChange={e => edit({ ...spec, submit: e.target.checked })} />
             {t("automation.ver.field.submit")}</label>
+          {spec.submit && spec.trigger.kind !== "manual_context" && <label>
+            <input type="checkbox" checked={!!spec.writer?.suggest_commits}
+              onChange={e => edit({ ...spec, writer: { ...spec.writer!, suggest_commits: e.target.checked || undefined } })} />
+            {t("automation.commit.enable")}
+          </label>}
+          {spec.full_access && spec.submit && spec.writer?.suggest_commits && spec.trigger.kind !== "manual_context" && <>
+            <label><input type="checkbox" checked={!!spec.writer.delegate_commits}
+              aria-describedby="automation-version-delegate-hint"
+              onChange={e => edit({ ...spec, writer: { ...spec.writer!, delegate_commits: e.target.checked || undefined } })} />
+              {t("automation.commit.delegate")}</label>
+            <p id="automation-version-delegate-hint">{t("automation.commit.delegateHint")}</p>
+          </>}
           <p>{t("automation.ver.guard")}</p>
           <button type="button" disabled={(!dirty && !!stage && !book.stale) || (!!policy.safety && !validSafety(policy.safety))}
             onClick={() => void run("save")}>{t(book.draft ? "automation.ver.replace" : "automation.ver.save")}</button>

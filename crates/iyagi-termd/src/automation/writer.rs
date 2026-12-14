@@ -780,6 +780,8 @@ moving. Decide for them where needed and reply according to the configured compl
 pub(crate) struct ComposeInput<'a> {
     pub goal: &'a str,
     pub continuous: bool,
+    pub suggest_commits: bool,
+    pub delegate_commits: bool,
     /// 그 터미널에서 도는 AI CLI(`claude`·`codex` …).
     pub agent: Option<&'a str>,
     /// 최근에 보인 글자(제어 시퀀스를 걷어 낸 근사).
@@ -1149,20 +1151,35 @@ fn compose_using(
         "Set next to DONE only if fresh evidence confirms the entire goal is met. \
          Leave remaining and blocker empty in that case."
     };
+    let commits = if input.suggest_commits {
+        supervisor::COMMIT_GUIDANCE
+    } else {
+        ""
+    };
+    let delegation = if input.suggest_commits && input.delegate_commits {
+        supervisor::DELEGATED_COMMIT_GUIDANCE
+    } else {
+        ""
+    };
     let mut messages = vec![
-        json!({ "role": "system", "content": format!("{SYSTEM_PROMPT}\n\n{} {completion} {NO_STEP}", supervisor::FORMAT) }),
+        json!({ "role": "system", "content": format!("{SYSTEM_PROMPT}\n\n{} {completion} {NO_STEP}{commits}{delegation}", supervisor::FORMAT) }),
         json!({ "role": "user", "content": prompt }),
     ];
     let mut held = None;
+    let mut milestone = None;
     for attempt in 0..2 {
         let reply = chat(&Value::Array(messages.clone()))?;
         let mut report = observation.report(input);
+        let structured = matches!(&reply, Reply::Plan(_));
         let reply = match reply {
             Reply::Plan(plan) => plan
                 .decode(key, &observation, &mut report, input)
                 .map_err(Failure::transient)?,
             other => other,
         };
+        if let Some(first) = milestone.take() {
+            report.retain_milestone(first, structured);
+        }
         let finish = |next, mut report: Report| {
             if next == Next::NoStep {
                 report.wait_cursor = Some(input.screen_end);
@@ -1193,23 +1210,33 @@ fn compose_using(
             Reply::Instruction(text) => {
                 // A deliberate manual safety-policy check can re-observe the same
                 // low-risk command. Scheduled writes always pass the repeat guard.
-                if input.manual_check
+                let git_write = input.suggest_commits && super::commit::git_write(&text);
+                if !git_write && input.manual_check
                     && super::safety::risk(&text)
                         == term_contracts::automation::AutomationFieldRisk::Low
                 {
                     return finish(Next::Instruction(text), report);
                 }
-                let Some(feedback) = continuation::correction(&text, input.sent, &report) else {
+                // Reuse the one revision budget. A Git write is never sent to
+                // the PTY and need not stall unrelated remaining work.
+                let correction = if git_write {
+                    Some("Iyagi handles Git separately. Give the next coding step without staging, committing or pushing. Use DONE or NO_STEP if appropriate.")
+                } else {
+                    continuation::correction(&text, input.sent, &report)
+                };
+                let Some(feedback) = correction else {
                     return finish(Next::Instruction(text), report);
                 };
                 if attempt != 0 {
                     report.discard_proposal();
+                    report.approved_paths.clear();
                     return finish(Next::NoStep, report);
                 }
                 if !keep_going() {
                     return Err(Failure::interrupted());
                 }
                 // Don't replay an untrusted rejected answer or any credentials it contained.
+                milestone = report.commit_message.is_some().then_some(report);
                 messages[1]["content"] = json!(format!("{prompt}\n\nRevision request: {feedback}"));
             }
             Reply::Done(_) if input.continuous => {
@@ -1219,6 +1246,7 @@ fn compose_using(
                 if attempt != 0 {
                     return finish(Next::NoStep, report);
                 }
+                milestone = report.commit_message.is_some().then_some(report);
                 messages.push(json!({ "role": "assistant", "content": "DONE" }));
                 messages.push(json!({ "role": "user", "content": KEEP_WORKING }));
             }
@@ -1794,7 +1822,7 @@ pub(crate) fn parse_reply(raw: &str) -> Result<Reply, String> {
     // Never let a partial plan or a provider's explanatory wrapper reach the PTY.
     if text.starts_with('{')
         || text.starts_with("[{")
-        || ["\"outcome\"", "\"next\"", "\"evidence\"", "\"remaining\""]
+        || ["\"outcome\"", "\"next\"", "\"evidence\"", "\"remaining\"", "\"commit_message\"", "\"approve_commit_paths\""]
             .iter()
             .any(|field| {
                 text.split(*field)
@@ -3015,6 +3043,8 @@ Tests:  12 passed
         let input = ComposeInput {
             goal: "Ship the CSV importer",
             continuous: false,
+            suggest_commits: false,
+            delegate_commits: false,
             agent: Some("claude"),
             screen: "⏺ Parser done. Next?",
             sent: &sent,
@@ -3746,6 +3776,97 @@ Tests:  12 passed
     }
 
     #[test]
+    fn only_a_fresh_success_after_a_submitted_input_can_suggest_a_commit() {
+        let endpoint = endpoint_at("http://localhost/v1", None);
+        let mut sent = Vec::new();
+        remember_sent(&mut sent, "Fix quoted CSV", Some(0), true);
+        let mut plan = json!({
+            "outcome": "success", "evidence": "CSV quoting fixed", "completed": "Fixed quoting",
+            "remaining": "", "blocker": "", "basis": "", "task": "", "next": "DONE",
+            "commit_message": "fix: handle quoted CSV fields"
+        });
+        let decide = |plan: &Value, on, sent: &[Sent]| {
+            let request = ComposeInput {
+                suggest_commits: on,
+                ..input("CSV quoting fixed\n", sent)
+            };
+            compose_using(&endpoint, &request, &|| true, |_| {
+                parse_reply(&plan.to_string()).map_err(Failure::transient)
+            }).unwrap()
+        };
+        assert!(decide(&plan, false, &sent).report.unwrap().commit_message.is_none());
+        assert!(decide(&plan, true, &[]).report.unwrap().commit_message.is_none());
+        let choice = decide(&plan, true, &sent);
+        assert!(matches!(choice.next, Next::Done(_)));
+        assert_eq!(choice.report.unwrap().commit_message.as_deref(), Some("fix: handle quoted CSV fields"));
+        plan["next"] = json!("git add . && git commit -m done");
+        assert_eq!(decide(&plan, true, &sent).next, Next::NoStep);
+        let request = ComposeInput {
+            suggest_commits: true,
+            ..input("CSV quoting fixed\n", &sent)
+        };
+        let mut calls = 0;
+        let revised = compose_using(&endpoint, &request, &|| true, |messages| {
+            calls += 1;
+            if calls == 1 {
+                return parse_reply(&plan.to_string()).map_err(Failure::transient);
+            }
+            let prompt = messages[1]["content"].as_str().unwrap();
+            assert!(prompt.contains("Revision request"));
+            assert!(!prompt.contains("git add ."));
+            Ok(Reply::Instruction("Skip empty CSV rows".into()))
+        }).unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(revised.next, Next::Instruction("Skip empty CSV rows".into()));
+        let report = revised.report.unwrap();
+        assert_eq!(report.progress(&sent).completed, "Fixed quoting");
+        assert_eq!(report.commit_message.as_deref(), Some("fix: handle quoted CSV fields"));
+        plan["evidence"] = json!("no such output");
+        assert!(decide(&plan, true, &sent).report.unwrap().commit_message.is_none());
+        plan["evidence"] = json!("CSV quoting fixed");
+        plan["outcome"] = json!("failed");
+        assert!(decide(&plan, true, &sent).report.unwrap().commit_message.is_none());
+    }
+
+    #[test]
+    fn delegated_commits_need_a_new_grounded_subject_and_explicit_paths() {
+        let endpoint = endpoint_at("http://localhost/v1", None);
+        let mut sent = Vec::new();
+        remember_sent(&mut sent, "Fix quoted CSV", Some(0), true);
+        let decide = |plan: &Value, delegate| {
+            let request = ComposeInput {
+                suggest_commits: true,
+                delegate_commits: delegate,
+                ..input("CSV quoting fixed in src/parser.rs\n", &sent)
+            };
+            compose_using(&endpoint, &request, &|| true, |messages| {
+                let system = messages[0]["content"].as_str().unwrap();
+                assert_eq!(system.contains("approve_commit_paths"), delegate);
+                parse_reply(&plan.to_string()).map_err(Failure::transient)
+            }).unwrap().report.unwrap()
+        };
+        let mut plan = json!({
+            "outcome": "success", "evidence": "CSV quoting fixed", "completed": "Fixed quoting",
+            "remaining": "", "blocker": "", "basis": "", "task": "", "next": "DONE",
+            "commit_message": "fix: quoted CSV", "approve_commit_paths": ["src/parser.rs"]
+        });
+        assert!(decide(&plan, false).approved_paths.is_empty());
+        assert_eq!(decide(&plan, true).approved_paths, ["src/parser.rs"]);
+        for (field, bad) in [
+            ("approve_commit_paths", json!(true)),
+            ("approve_commit_paths", json!(["src/other.rs"])),
+            ("commit_message", json!("")),
+            ("evidence", json!("Not in the log")),
+            ("outcome", json!("failed")),
+        ] {
+            let previous = plan[field].take();
+            plan[field] = bad;
+            assert!(decide(&plan, true).approved_paths.is_empty());
+            plan[field] = previous;
+        }
+    }
+
+    #[test]
     fn plan_keeps_working_memory_out_of_the_instruction_and_checks_completion() {
         use term_contracts::automation::AutomationWorkOutcome;
         let endpoint = endpoint_at("http://localhost/v1", Some("private-value"));
@@ -4204,6 +4325,8 @@ Tests:  12 passed
         ComposeInput {
             goal: "Finish the importer",
             continuous: false,
+            suggest_commits: false,
+            delegate_commits: false,
             agent: Some("codex"),
             screen,
             screen_end: screen.len() as u64,

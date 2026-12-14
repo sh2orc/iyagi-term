@@ -75,7 +75,20 @@ pub type GitResult<T> = Result<T, GitError>;
 /// `hooks_path_config` names a path that cannot contain hooks, so every hook
 /// lookup finds nothing. Callers must not pass their own `core.hooksPath`:
 /// a later `-c` overrides this one.
-fn git_command() -> Command {
+pub(crate) fn git_command() -> Command {
+    let mut command = git_base_command();
+    command
+        .arg("-c")
+        .arg(hooks_path_config())
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("submodule.recurse=false");
+    command
+}
+
+/// For reading the *original* hooks/signing policy via git config only.
+pub(crate) fn git_base_command() -> Command {
     let mut command = Command::new("git");
     for name in [
         "GIT_DIR",
@@ -93,13 +106,6 @@ fn git_command() -> Command {
     // Read-only commands (`status`) on the user's checkout must not refresh
     // and lock the user's index (04 §1); required locks are unaffected.
     command.env("GIT_OPTIONAL_LOCKS", "0");
-    command
-        .arg("-c")
-        .arg(hooks_path_config())
-        .arg("-c")
-        .arg("core.fsmonitor=false")
-        .arg("-c")
-        .arg("submodule.recurse=false");
     // The daemon runs detached from any console: without CREATE_NO_WINDOW every
     // git child pops (flashes) a console window of its own.
     #[cfg(windows)]
@@ -208,6 +214,8 @@ fn run_git_bytes_within(
     // Same repository view as `run_git_bytes` (e.g. `status_entries`).
     let mut child = match git_command()
         .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-c")
         .arg("core.autocrlf=false")
         .current_dir(cwd)
@@ -416,8 +424,17 @@ pub fn progress_status_within(top: &Path, timeout: Duration) -> Option<GitResult
     run_git_bytes_within(top, &args, remaining)
 }
 
+pub(crate) fn is_ancestor_within(root: &Path, base: &str, tip: &str, timeout: Duration) -> bool {
+    validate_oid(base).is_ok()
+        && validate_oid(tip).is_ok()
+        && matches!(
+            run_git_bytes_within(root, &["merge-base", "--is-ancestor", base, tip], timeout),
+            Some(Ok(_))
+        )
+}
+
 /// 설정(시스템·전역·저장소)에 정의된 필터 드라이버 이름. 설정을 읽기만 한다.
-fn filter_drivers_within(top: &Path, timeout: Duration) -> Option<Vec<String>> {
+pub(crate) fn filter_drivers_within(top: &Path, timeout: Duration) -> Option<Vec<String>> {
     let out = match run_git_bytes_within(
         top,
         &["config", "-z", "--name-only", "--get-regexp", r"^filter\."],

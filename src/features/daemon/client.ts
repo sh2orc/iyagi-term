@@ -37,6 +37,8 @@ import type { AutomationDeleteResult } from "../../generated/AutomationDeleteRes
 import type { AutomationHistoryQuery } from "../../generated/AutomationHistoryQuery";
 import type { AutomationHistorySlice } from "../../generated/AutomationHistorySlice";
 import type { AutomationContextRequest } from "../../generated/AutomationContextRequest";
+import type { AutomationCommitRequest } from "../../generated/AutomationCommitRequest";
+import type { AutomationCommitResult } from "../../generated/AutomationCommitResult";
 import type { AutomationContextResult } from "../../generated/AutomationContextResult";
 import type { AutomationProviderReport } from "../../generated/AutomationProviderReport";
 import type { TerminalProjectRequest } from "../../generated/TerminalProjectRequest";
@@ -631,6 +633,7 @@ export interface DaemonClient {
   terminalPalette?(request: PaletteRequest): Promise<PaletteResult>;
   automationFields?(request: AutomationFieldRequest): Promise<AutomationFieldReport>;
   automationContext?(request: AutomationContextRequest): Promise<AutomationContextResult>;
+  automationCommit?(request: AutomationCommitRequest): Promise<AutomationCommitResult>;
   automationProviders?(request: AutomationProviderRequest): Promise<AutomationProviderReport>;
   automationDiagnostics?(): Promise<AutomationDiagnostics>;
   automationVersions?(request: AutomationVersionRequest): Promise<AutomationVersions>;

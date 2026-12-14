@@ -20,6 +20,8 @@ import type { AutomationAiModelsResult } from "../../generated/AutomationAiModel
 import type { AutomationListResult } from "../../generated/AutomationListResult";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationCreateParams } from "../../generated/AutomationCreateParams";
+import type { AutomationCommitRequest } from "../../generated/AutomationCommitRequest";
+import type { AutomationCommitResult } from "../../generated/AutomationCommitResult";
 import type { AutomationDeleteParams } from "../../generated/AutomationDeleteParams";
 import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
 import type { AutomationFieldRequest } from "../../generated/AutomationFieldRequest";
@@ -349,6 +351,95 @@ describe("터미널 자동 입력 배지", () => {
 });
 
 describe("AutomationPage", () => {
+  it("큰 커밋은 페이지를 넘겨도 검토 대상을 유지하고 새 diff를 확인한 파일만 승인한다", async () => {
+    const ai = rule({
+      spec: { ...rule().spec, writer: { goal: "파서 복구", suggest_commits: true }, text: "" },
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 2, progress: {
+        completed: "빈 줄 처리", remaining: "", blocker: "", basis: "", strategy_change: false,
+        steps: [], commit: { id: "pick", message: "", count: 25 }, last_commit: "abcdef12345678",
+      } }],
+    });
+    const repo = { repo: "/work", branch: "main", head: "abc" };
+    const automationCommit = vi.fn(async ({ action }: AutomationCommitRequest): Promise<AutomationCommitResult> => {
+      if (action.kind === "files") return {
+        ...repo, kind: "files", offset: action.offset, total: 25, max_files: 24,
+        paths: action.offset === 0 ? Array.from({ length: 24 }, (_, i) => `src/${i}.ts`) : ["new.ts"],
+      };
+      if (action.kind === "preview") {
+        if (!action.paths) throw new RpcClientError("INVALID_STATE", "limit", false, { reason_code: "commit_limit" });
+        return {
+          ...repo, kind: "preview", ticket: "subset", excluded: 0,
+          files: action.paths.map<[string, string]>(path => [path, "--- old\n+++ new\n@@ -1 +1 @@\n-old\n+new\n"]),
+        };
+      }
+      return { kind: "committed", oid: "abc123456789" };
+    });
+    const el = await render({ ...fakeClient({ rules: [ai], history: [] }), automationCommit });
+    await click(buttonByText(el, t("automation.commit.show")));
+    expect(el.textContent).toContain(t("automation.commit.limit"));
+    await click(el.querySelector('.automation-commit input[type="checkbox"]'));
+    await click(buttonByText(el, t("automation.commit.next")));
+    await click(el.querySelector('.automation-commit input[type="checkbox"]'));
+    await click(buttonByText(el, t("automation.commit.reviewChosen")));
+    expect(automationCommit.mock.calls.at(-1)?.[0].action).toEqual({
+      kind: "preview", paths: ["src/0.ts", "new.ts"],
+    });
+    expect(el.querySelectorAll(".automation-commit pre")).toHaveLength(2);
+    expect(el.querySelector(".automation-commit-stat")?.textContent).toBe("+1 −1");
+    expect(el.querySelector(".automation-commit input:checked")).toBeNull();
+    await click(el.querySelector('.automation-commit input[type="checkbox"]'));
+    expect(buttonByText(el, t("automation.commit.approve", { n: 1 }))!.disabled).toBe(true);
+    setValue(el.querySelector('.automation-commit input[type="text"]'), "fix: 빈 줄");
+    await click(buttonByText(el, t("automation.commit.approve", { n: 1 })));
+    expect(automationCommit.mock.calls.at(-1)?.[0].action).toEqual({
+      kind: "approve", ticket: "subset", paths: ["src/0.ts"], message: "fix: 빈 줄",
+    });
+  });
+
+  it("커밋 제안은 미리보기에서 직접 선택한 변경과 수정한 메시지만 승인한다", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    const ai = rule({
+      spec: { ...rule().spec, writer: { goal: "파서 복구", suggest_commits: true }, text: "" },
+      targets: [{ session_id: "sess-a", phase: "watching", fires: 2, progress: {
+        completed: "빈 줄 처리", remaining: "", blocker: "", basis: "", strategy_change: false, steps: [],
+        commit: { id: "p1", message: "fix: 빈 줄 처리", count: 2 },
+      } }],
+    });
+    const automationCommit = vi.fn(async ({ action }: AutomationCommitRequest): Promise<AutomationCommitResult> => {
+      if (action.kind === "preview") return {
+        kind: "preview", ticket: "t1", repo: "/work", branch: "topic", head: "abc", excluded: 0,
+        files: [["parser.ts", "+skip()"], ["unrelated.ts", "+other()"]],
+      };
+      if (action.kind === "approve") throw new RpcClientError("INVALID_STATE", "stale", false, { reason_code: "commit_stale" });
+      return { kind: "dismissed" };
+    });
+    const el = await render({ ...fakeClient({ rules: [ai], history: [] }), automationCommit });
+    expect(automationCommit).not.toHaveBeenCalled();
+    await click(buttonByText(el, t("automation.commit.show")));
+    expect(el.textContent).toContain("+skip()");
+    expect(buttonByText(el, t("automation.commit.approve", { n: 0 }))!.disabled).toBe(true);
+    await click(el.querySelector('.automation-commit input[type="checkbox"]'));
+    setValue(el.querySelector('.automation-commit input[type="text"]'), "fix: CSV 빈 줄 처리");
+    // 절전 해제 직후 만료 타이머가 아직 실행되지 않아도 이전 승인은 보낼 수 없다.
+    now.mockReturnValue(1_120_000);
+    await click(buttonByText(el, t("automation.commit.approve", { n: 1 })));
+    expect(automationCommit).toHaveBeenCalledTimes(1);
+    expect(el.textContent).toContain(t("automation.commit.expired"));
+    await click(buttonByText(el, t("automation.commit.show")));
+    expect(el.querySelector(".automation-commit input:checked")).toBeNull();
+    expect(el.querySelector<HTMLInputElement>('.automation-commit input[type="text"]')?.value)
+      .toBe("fix: CSV 빈 줄 처리");
+    await click(el.querySelector('.automation-commit input[type="checkbox"]'));
+    await click(buttonByText(el, t("automation.commit.approve", { n: 1 })));
+    expect(automationCommit).toHaveBeenLastCalledWith({
+      rule_id: "r-1", session_id: "sess-a", proposal_id: "p1",
+      action: { kind: "approve", ticket: "t1", paths: ["parser.ts"], message: "fix: CSV 빈 줄 처리" },
+    });
+    expect(el.textContent).toContain(t("automation.commit.stale"));
+    expect(el.querySelector(".automation-commit pre")).toBeNull();
+    expect(automationCommit).toHaveBeenCalledTimes(3);
+  });
+
   it("대상별 작업 요약과 최근 지시의 추정 결과를 펼쳐 본다", async () => {
     const ai = rule({
       spec: { ...rule().spec, writer: { goal: "파서 복구" }, text: "" },
@@ -502,6 +593,26 @@ describe("AutomationPage", () => {
     expect(client.automationCreate).toHaveBeenCalledTimes(1);
     const created = client.automationCreate.mock.calls[0][0].spec as { full_access?: boolean | null };
     expect(created.full_access).toBe(true);
+  });
+
+  it("FULL ACCESS에서 커밋 위임은 별도로 켜고, 권한을 끄면 선택도 초기화한다", async () => {
+    const el = await render(fakeClient());
+    await click(buttonByText(el, t("automation.form.aiIntro.action")));
+    const delegate = () => el.querySelector<HTMLInputElement>("#automation-delegate-commits");
+    const enable = async () => {
+      await click(el.querySelector("#automation-full-access"));
+      await click(buttonByText(el, t("automation.form.fullAccess.enable")));
+    };
+    expect(delegate()).toBeNull();
+    await enable();
+    expect(delegate()?.checked).toBe(false);
+    expect(linkedDescriptions(delegate()!)).toContain(t("automation.commit.delegateHint"));
+    await click(delegate());
+    expect(useAutomationStore.getState().draft?.delegateCommits).toBe(true);
+    await click(el.querySelector("#automation-full-access"));
+    expect(delegate()).toBeNull();
+    await enable();
+    expect(delegate()?.checked).toBe(false);
   });
 
   it("'응답이 끝나면' 규칙은 값 없는 조건으로 만든다", async () => {
@@ -893,7 +1004,7 @@ describe("AutomationPage", () => {
     setValue(el.querySelector("#automation-goal"), "변경 사항 검토");
     await click(el.querySelector('button[type="submit"]'));
     expect(client.automationCreate).toHaveBeenCalledWith({ spec: expect.objectContaining({
-      target: { kind: "sessions", session_ids: ["sess-b"] }, trigger, agents: [], writer: { goal: "변경 사항 검토" },
+      target: { kind: "sessions", session_ids: ["sess-b"] }, trigger, agents: [], writer: { goal: "변경 사항 검토", suggest_commits: true },
     }) });
     expect(client.scheduleCreate).not.toHaveBeenCalled();
   });
@@ -5390,7 +5501,7 @@ describe("AutomationPage", () => {
     await click(el.querySelector('button[type="submit"]'));
     expect(client.automationCreate).toHaveBeenCalledTimes(1);
     const spec = client.automationCreate.mock.calls[0][0].spec;
-    expect(spec.writer).toEqual({ goal: "Finish the CSV importer" });
+    expect(spec.writer).toEqual({ goal: "Finish the CSV importer", suggest_commits: true });
     expect(spec.text).toBe("");
     expect(spec.steps).toBeNull();
     expect(spec.max_fires).toBe(20);

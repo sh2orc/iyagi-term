@@ -1036,6 +1036,57 @@
 .automation-work-progress ol { padding-inline-start: 1.75em; }
 .automation-work-progress li + li { margin-top: 3px; }
 
+.automation-commit-last,
+.automation-commit {
+  order: 3;
+  flex: 1 1 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.automation-commit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  padding: 10px;
+  margin-block: 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-panel);
+}
+.automation-commit small, .automation-commit-last:not(.automation-error) { color: var(--fg-muted); }
+.automation-commit input[type="text"] {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 4px;
+  padding: 6px;
+}
+.automation-commit-files { max-height: min(44vh, 360px); overflow: auto; }
+.automation-commit-files .automation-check { min-width: 0; padding-block: 4px; }
+.automation-commit-diff {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  column-gap: 8px;
+}
+.automation-commit-stat { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.automation-commit-diff .added { color: var(--ok); }
+.automation-commit-diff .removed { color: var(--danger); }
+.automation-commit-files pre {
+  grid-column: 1 / -1;
+  margin: 4px 0 10px;
+  padding: 8px;
+  overflow: auto;
+  background: var(--bg);
+  white-space: pre;
+  font-size: 12px;
+  line-height: 1.45;
+  user-select: text;
+}
+.automation-commit-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+
 .automation-target[data-cooldown] :is(.automation-target-name, .automation-phase) {
   white-space: normal;
   overflow-wrap: anywhere;

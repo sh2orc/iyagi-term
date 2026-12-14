@@ -6167,4 +6167,82 @@ mod running_commit_order_tests {
             "no session may be registered for a workload that never ran"
         );
     }
+
+    /// 커밋은 액터가 뜬 뒤에도 실패할 수 있다. 그때는 런치를 되돌려야 한다:
+    /// 액터를 내리고, 셸을 죽여 reap하고, 워크로드를 FAILED로 남긴다.
+    /// RUNNING으로 남기면 안 된다.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_commit_failure_after_the_actor_starts_undoes_the_launch() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().canonicalize().expect("canonical data dir");
+        let daemon =
+            Daemon::start(data_dir.clone(), runtime.handle().clone()).expect("daemon start");
+        let state = &daemon.state;
+
+        // RUNNING 쓰기만 막는다 — 액터는 뜨고 커밋만 실패하는 상황.
+        let db = rusqlite::Connection::open(state.paths.db()).expect("open db");
+        db.busy_timeout(Duration::from_secs(10)).expect("busy timeout");
+        db.execute_batch(
+            "CREATE TRIGGER reject_running_commit BEFORE UPDATE OF state ON workloads
+             WHEN NEW.state = 'RUNNING'
+             BEGIN SELECT RAISE(ABORT, 'injected running commit failure'); END;",
+        )
+        .expect("trigger");
+
+        let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+            "request_id": RequestId::generate(), "profile_id": "iyagi-running-commit-failure",
+            "program": "/bin/sh", "argv": ["-c", "read line"], "cwd": data_dir,
+            "mode": "shell", "env_overrides": {},
+            "cols": 80, "rows": 24, "priority": 1,
+            "policy": {"reservation_bytes": "1048576", "cpu_slots": 1, "enforcement": "observe"}
+        }))
+        .expect("launch request");
+
+        let error = launch(Arc::clone(state), request).expect_err("the running commit fails");
+        assert_eq!(error.code, ErrorCode::DaemonUnavailable, "{error:?}");
+
+        let workloads: Vec<(WorkloadId, WorkloadState)> = state
+            .workloads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(id, entry)| {
+                (
+                    id.clone(),
+                    entry.lock().unwrap_or_else(|p| p.into_inner()).state,
+                )
+            })
+            .collect();
+        assert_eq!(workloads.len(), 1, "exactly one workload was registered");
+        let (workload_id, in_memory) = workloads.into_iter().next().expect("workload");
+        assert_eq!(in_memory, WorkloadState::Failed, "in-memory entry");
+        let stored = state
+            .storage
+            .workload_record(&workload_id)
+            .expect("record")
+            .expect("row");
+        assert_eq!(stored.state, WorkloadState::Failed, "durable row");
+
+        // 액터는 내려져 있어야 한다 — 커밋이 실패한 런치가 세션을 계속 살릴 수 없다.
+        let entry = state.workload_entry(&workload_id).expect("entry");
+        assert!(
+            entry.lock().unwrap_or_else(|p| p.into_inner()).actor.is_none(),
+            "the session actor must be retired"
+        );
+
+        // 셸이 남아 있지 않아야 한다.
+        if let Some(identity) = state.shell_identity(&workload_id) {
+            assert!(
+                term_platform::identity::process_identity(identity.pid)
+                    .is_none_or(|live| !live.same_process(&identity)),
+                "the spawned shell must not survive a failed running commit"
+            );
+        }
+    }
 }

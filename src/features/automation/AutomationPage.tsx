@@ -18,6 +18,7 @@ import { useCompositionKeys } from "../../app/useCompositionKeys";
 import { confirmationKeys, dismissConfirmation, showConfirmation } from "../../app/dialogFocus";
 import { FieldReview } from "./FieldReview";
 import { ContextReview } from "./ContextReview";
+import { CommitReview } from "./CommitReview";
 import { ProviderPanel } from "./ProviderPanel";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { VersionPanel, type VersionImport } from "./VersionPanel";
@@ -209,6 +210,7 @@ export type AutomationPageClient = Pick<
   | "automationHistoryManage"
   | "automationFields"
   | "automationContext"
+  | "automationCommit"
   | "automationProviders"
   | "automationDiagnostics"
   | "automationVersions"
@@ -801,6 +803,9 @@ export function AutomationPage({ client, handoffController }: {
     let partial = 0;
     let drafts = 0;
     for (const rule of rules) {
+      for (const target of rule.targets) {
+        if (target.progress?.commit) pending++;
+      }
       if (rule.status === "ended") continue;
       for (const target of rule.targets) {
         if (isPartialRecovery(target)) partial++;
@@ -832,7 +837,9 @@ export function AutomationPage({ client, handoffController }: {
     setRuleStatusFilter("all");
     setConfirmDelete(null);
     requestAnimationFrame(() => {
-      const texts = Array.from(sideRef.current?.querySelectorAll<HTMLElement>("[data-pending-review], [data-partial-recovery]") ?? []);
+      const texts = Array.from(sideRef.current?.querySelectorAll<HTMLElement>(
+        "[data-pending-review], [data-partial-recovery], [data-commit-review]",
+      ) ?? []);
       const previous = texts.findIndex(node => node === lastReview.current);
       const next = texts[previous + 1] ?? texts[0];
       if (!next) return;
@@ -1033,7 +1040,12 @@ export function AutomationPage({ client, handoffController }: {
   const [discardedDraft, setDiscardedDraft] = useState<AutomationFormState | null>(null);
   const update = useCallback((patch: Partial<AutomationFormState> | ((form: AutomationFormState) => Partial<AutomationFormState>)) => {
     setDiscardedDraft(null);
-    setForm((current) => ({ ...current, ...(typeof patch === "function" ? patch(current) : patch) }));
+    setForm((current) => {
+      const next = { ...current, ...(typeof patch === "function" ? patch(current) : patch) };
+      if (!next.fullAccess || !next.suggestCommits || !next.submit || next.textMode !== "ai"
+          || next.trigger === "manual_context" || next.trigger === "once") next.delegateCommits = false;
+      return next;
+    });
     setError(null);
     setOnceOutcomes(null);
   }, [setForm]);
@@ -1861,7 +1873,9 @@ export function AutomationPage({ client, handoffController }: {
       if (mode === "copy" || currentForm().editingRuleId !== rule.rule_id) {
         const draft = formFromRule(rule, live, Date.now());
         focusLoadedForm.current = !fixConnection;
-        setForm(mode === "copy" ? { ...draft, editingRuleId: null, copiedFromRuleId: rule.rule_id } : draft);
+        setForm(mode === "copy" ? {
+          ...draft, editingRuleId: null, copiedFromRuleId: rule.rule_id, delegateCommits: false,
+        } : draft);
         setTerminalQuery("");
         setOnceOutcomes(null);
         setAdvancedOpen(true);
@@ -2522,6 +2536,29 @@ export function AutomationPage({ client, handoffController }: {
                   {t(ai.status === "ready" && !ai.supportsContinuous
                     ? "automation.form.continuous.unsupported" : "automation.form.continuous.hint")}
                 </small>
+                {form.trigger !== "manual_context" && form.submit && (
+                  <>
+                    <label className="automation-check">
+                      <input type="checkbox" checked={form.suggestCommits} aria-describedby="automation-commit-hint"
+                        onChange={event => update({ suggestCommits: event.target.checked })} />
+                      {t("automation.commit.enable")}
+                    </label>
+                    <small id="automation-commit-hint" className="automation-hint">
+                      {t(form.delegateCommits ? "automation.commit.delegated" : "automation.commit.hint")}
+                    </small>
+                    {form.suggestCommits && form.fullAccess && <>
+                      <label className="automation-check">
+                        <input id="automation-delegate-commits" type="checkbox" checked={form.delegateCommits}
+                          aria-describedby="automation-delegate-commits-hint"
+                          onChange={event => update({ delegateCommits: event.target.checked })} />
+                        {t("automation.commit.delegate")}
+                      </label>
+                      <small id="automation-delegate-commits-hint" className="automation-hint">
+                        {t("automation.commit.delegateHint")}
+                      </small>
+                    </>}
+                  </>
+                )}
               </>
             ) : !isOnce && form.textMode === "steps" ? (
               <>
@@ -4114,7 +4151,8 @@ const RuleCard = memo(function RuleCard(props: {
     : risk === "processing" ? t("automation.list.waitForTargets")
     : props.scopeChanged && rule.status === "active" ? t("automation.list.unsavedScope")
     : mayAuto && rule.status === "active" ? t("automation.safe.runHint") : null;
-  const [resultsOpen, setResultsOpen] = useState(false);
+  const hasCommit = rule.targets.some(target => target.progress?.commit);
+  const [resultsOpen, setResultsOpen] = useState(hasCommit);
   const target =
     spec.target.kind === "all"
       ? t("automation.list.targetsAll")
@@ -4144,6 +4182,8 @@ const RuleCard = memo(function RuleCard(props: {
     spec.writer?.policy?.safety ? policySummary(spec.writer.policy.safety, t) : null,
     spec.stop_phrase ? t("automation.list.stopPhrase", { phrase: spec.stop_phrase }) : null,
     spec.writer?.continuous ? t("automation.form.continuous") : null,
+    spec.writer?.delegate_commits ? t("automation.ver.field.delegateCommits")
+      : spec.writer?.suggest_commits ? t("automation.ver.field.suggestCommits") : null,
     !spec.writer?.continuous && spec.max_fires != null ? t("automation.list.maxFires", { n: spec.max_fires }) : null,
     spec.stall_limit != null ? t("automation.list.stallLimit", { n: spec.stall_limit }) : null,
     spec.end_at_ms != null ? t("automation.list.endAt", { time: endTimeText(spec.end_at_ms, now, language) }) : null,
@@ -4179,6 +4219,7 @@ const RuleCard = memo(function RuleCard(props: {
           executionBlocked={props.executionBlocked}
           onRegenerate={!manual && spec.writer && rule.status === "active" ? props.onRegenerate : undefined}
           aiWriter={!!spec.writer}
+          delegateCommits={!!spec.writer?.delegate_commits}
           manualContext={manual}
           onRetryAiTarget={!manual && spec.writer && rule.status === "active" ? props.onRetryAiTarget : undefined}
           onReview={props.onReview}
@@ -4356,7 +4397,10 @@ const RuleCard = memo(function RuleCard(props: {
               open={resultsOpen}
               onToggle={(event) => setResultsOpen(event.currentTarget.open)}
             >
-              <summary>{t("automation.list.targetResults", { n: rule.targets.length })}</summary>
+              <summary data-commit-review={hasCommit && !resultsOpen ? "" : undefined}>
+                {t("automation.list.targetResults", { n: rule.targets.length })}
+                {hasCommit && ` · ${t("automation.commit.pending")}`}
+              </summary>
               {targetList}
             </details>
           )}
@@ -4643,6 +4687,7 @@ const TargetRow = memo(function TargetRow(props: {
   executionBlocked: boolean;
   onRegenerate?: (ruleId: string, sessionId: string, reviewId?: string) => void;
   aiWriter: boolean;
+  delegateCommits: boolean;
   manualContext: boolean;
   onRetryAiTarget?: (ruleId: string, sessionId: string) => void;
   onInterruption: InterruptionDecision;
@@ -5150,6 +5195,19 @@ const TargetRow = memo(function TargetRow(props: {
       {last ? <span className="automation-target-when">{last}</span> : null}
       {delivery && <span className="automation-delivery-last">{delivery}</span>}
       {state.progress && props.aiWriter && <WorkProgress progress={state.progress} goal={props.goal} />}
+      {state.progress?.last_commit && <span className="automation-commit-last" role="status">
+        {t(state.progress.last_commit_by_ai ? "automation.commit.lastAi" : "automation.commit.last",
+          { oid: state.progress.last_commit.slice(0, 10) })}
+      </span>}
+      {state.progress?.commit_index_warning && <span className="automation-commit-last automation-error" role="alert">
+        {t("automation.commit.index")}
+      </span>}
+      {state.progress?.commit && props.client?.automationCommit && (
+        <CommitReview key={state.progress.commit.id} client={props.client}
+          delegated={props.delegateCommits}
+          proposal={state.progress.commit} ruleId={props.ruleId} sessionId={state.session_id}
+          disabled={props.busy || !!state.in_flight || props.executionBlocked || !!props.scopeHintId} />
+      )}
       {canRetryAi ? (
         <button type="button" disabled={props.busy}
           aria-label={`${t("automation.target.retry")} · ${context}`}

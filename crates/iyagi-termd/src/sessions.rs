@@ -1250,6 +1250,151 @@ pub fn shed_views_of_control(state: &Arc<DaemonState>, control: &ConnectionId) {
     }
 }
 
+/// 흐름 원장에 기록하는 원시 바이트 수(크기 변경 레코드는 0).
+fn record_raw_len(record: &term_pty::journal::JournalRecord) -> u32 {
+    match record.kind {
+        term_pty::journal::JournalRecordKind::Output => record.payload.len() as u32,
+        term_pty::journal::JournalRecordKind::Resize => 0,
+    }
+}
+
+/// 레코드 하나를 한 뷰에 보낼 `session.output` 프레임으로 만든다. 만들 수 없으면
+/// `None` — 그 레코드는 보내지 않는다(전송을 멈추는 쪽이 `null`을 보내는 쪽보다 낫다).
+fn encode_output_frame(
+    session_id: &SessionId,
+    record: &term_pty::journal::JournalRecord,
+    epoch: &str,
+) -> Option<Vec<u8>> {
+    let (kind, data_b64, cols, rows) = match record.kind {
+        term_pty::journal::JournalRecordKind::Output => (
+            TerminalFrameKind::Output,
+            base64::engine::general_purpose::STANDARD.encode(&record.payload),
+            None,
+            None,
+        ),
+        term_pty::journal::JournalRecordKind::Resize => {
+            let (cols, rows) = decode_resize(&record.payload);
+            (
+                TerminalFrameKind::Resize,
+                String::new(),
+                Some(cols),
+                Some(rows),
+            )
+        }
+    };
+    let output = SessionOutput {
+        session_id: session_id.clone(),
+        epoch: epoch.to_owned(),
+        seq: U64String::new(record.seq).expect("seq fits i64"),
+        kind,
+        data_b64,
+        raw_len: record_raw_len(record),
+        cols,
+        rows,
+    };
+    crate::state::encode_event(
+        term_contracts::rpc::RpcEventKind::SessionOutput,
+        serde_json::to_value(&output).ok()?,
+    )
+    .ok()
+}
+
+/// 프레임 안에서 `"epoch":"<epoch>"` 값이 시작되는 자리. 없으면 `None` —
+/// 공유하지 않고 뷰마다 다시 인코딩한다.
+///
+/// 뒤에서부터 찾는다: epoch는 정렬된 키 순서에서 base64 본문 바로 뒤에 있어,
+/// 앞에서 찾으면 최대 22 KiB를 훑지만 뒤에서 찾으면 끝에서 수백 바이트만 본다
+/// (측정: 16 KiB 레코드에서 27.8µs → 0.16µs).
+///
+/// 이 열쇠는 이스케이프되지 않은 따옴표를 담고 있어 JSON 구조 자리에서만 맞는다 —
+/// 문자열 값 안에 같은 글자가 있어도 `"epoch":"…"`로 이스케이프되어 맞지 않는다.
+/// 그래도 값 자리가 아니면(앞뒤가 `,`·`{`·`}`가 아니면) 공유하지 않는다.
+fn locate_epoch(frame: &[u8], epoch: &str) -> Option<usize> {
+    const KEY: &[u8] = b"\"epoch\":\"";
+    let mut needle = Vec::with_capacity(KEY.len() + epoch.len() + 1);
+    needle.extend_from_slice(KEY);
+    needle.extend_from_slice(epoch.as_bytes());
+    needle.push(b'"');
+    let key_at = frame.windows(needle.len()).rposition(|w| w == needle)?;
+    let before = frame[..key_at].last().copied();
+    let after = frame.get(key_at + needle.len()).copied();
+    if !matches!(before, Some(b',') | Some(b'{')) || !matches!(after, Some(b',') | Some(b'}')) {
+        return None;
+    }
+    Some(key_at + KEY.len())
+}
+
+/// 한 배달 패스에서 여러 뷰가 나눠 쓰는 레코드 프레임.
+///
+/// 같은 레코드를 받는 뷰들의 프레임은 `epoch`만 다르다(attach마다 새 UUID를
+/// 받는다). 그래서 레코드마다 프레임을 한 번만 만들고, 다른 뷰에는 epoch 자리만
+/// 바꿔 넣은 사본을 보낸다 — base64 인코딩과 JSON 직렬화를 뷰마다 다시 하지 않는다.
+struct SharedFrames {
+    frames: Vec<Option<SharedFrame>>,
+    /// 이 패스에서 실제로 프레임을 만든 횟수(뷰 수보다 작아야 나눠 쓰고 있는 것이다).
+    encoded: usize,
+}
+
+struct SharedFrame {
+    /// 길이 접두어를 포함한 프레임 바이트.
+    frame: Vec<u8>,
+    /// 프레임 안에서 epoch 값이 시작되는 자리.
+    epoch_at: usize,
+    /// 그 epoch의 바이트 길이.
+    epoch_len: usize,
+}
+
+impl SharedFrames {
+    fn new(records: usize) -> Self {
+        Self {
+            frames: (0..records).map(|_| None).collect(),
+            encoded: 0,
+        }
+    }
+
+    /// `index`번째 레코드를 `epoch` 뷰에 보낼 프레임. 이미 만든 것이 있으면 epoch만
+    /// 바꿔 넣은 사본을 돌려준다.
+    fn frame(
+        &mut self,
+        index: usize,
+        session_id: &SessionId,
+        record: &term_pty::journal::JournalRecord,
+        epoch: &str,
+    ) -> Option<Vec<u8>> {
+        if let Some(shared) = self.frames.get(index).and_then(Option::as_ref) {
+            if let Some(frame) = shared.for_epoch(epoch) {
+                return Some(frame);
+            }
+        }
+        let frame = encode_output_frame(session_id, record, epoch)?;
+        self.encoded += 1;
+        // epoch 자리를 찾았을 때만 나눠 쓴다. 못 찾으면(프레임 형식이 달라졌으면)
+        // 공유하지 않는다 — 틀린 epoch을 보내는 것보다 다시 만드는 것이 낫다.
+        if let (Some(epoch_at), Some(slot)) =
+            (locate_epoch(&frame, epoch), self.frames.get_mut(index))
+        {
+            *slot = Some(SharedFrame {
+                frame: frame.clone(),
+                epoch_at,
+                epoch_len: epoch.len(),
+            });
+        }
+        Some(frame)
+    }
+}
+
+impl SharedFrame {
+    /// epoch만 바꿔 넣은 사본. 길이가 다르면 `None`(다시 만든다).
+    fn for_epoch(&self, epoch: &str) -> Option<Vec<u8>> {
+        if epoch.len() != self.epoch_len {
+            return None;
+        }
+        let mut frame = self.frame.clone();
+        frame[self.epoch_at..self.epoch_at + self.epoch_len].copy_from_slice(epoch.as_bytes());
+        Some(frame)
+    }
+}
+
 /// Deliver one batch of journal records to every pending view (reserve a
 /// data-queue slot, account the credit, then send through the reservation;
 /// a full queue or exhausted global budget backs off without advancing the
@@ -1278,6 +1423,8 @@ fn deliver_records(
     if pending_views.is_empty() {
         return false;
     }
+    // 뷰가 둘 이상일 때만 프레임을 나눠 쓴다. 하나면 캐시가 메모리만 차지한다.
+    let mut shared = (pending_views.len() > 1).then(|| SharedFrames::new(records.len()));
     let mut sent_any = false;
     for (view_id, mut view, data_conn) in pending_views {
         let mut flow = session.flow.lock().unwrap_or_else(|p| p.into_inner());
@@ -1324,7 +1471,7 @@ fn deliver_records(
         // 원장이 어긋나 버린 뷰: 데이터 연결은 살아 있어 전송 복구가 다시 붙이지
         // 않으므로 UI에 그 pane만 다시 붙으라고 알린다.
         let mut resync = false;
-        for record in records {
+        for (index, record) in records.iter().enumerate() {
             if record.seq < view.next_seq || record.seq > target {
                 continue;
             }
@@ -1342,45 +1489,13 @@ fn deliver_records(
             if !data_queue_has_room(&data_conn) {
                 break;
             }
-            let (kind, data_b64, raw_len, cols, rows) = match record.kind {
-                term_pty::journal::JournalRecordKind::Output => {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&record.payload);
-                    (
-                        TerminalFrameKind::Output,
-                        b64,
-                        record.payload.len() as u32,
-                        None,
-                        None,
-                    )
-                }
-                term_pty::journal::JournalRecordKind::Resize => {
-                    let (cols, rows) = decode_resize(&record.payload);
-                    (
-                        TerminalFrameKind::Resize,
-                        String::new(),
-                        0,
-                        Some(cols),
-                        Some(rows),
-                    )
-                }
+            // 프레임은 뷰마다 epoch만 다르다 — 레코드마다 한 번만 만들고 나눠 쓴다.
+            let frame = match shared.as_mut() {
+                Some(cache) => cache.frame(index, &session.session_id, record, &view.epoch),
+                None => encode_output_frame(&session.session_id, record, &view.epoch),
             };
-            let output = SessionOutput {
-                session_id: session.session_id.clone(),
-                epoch: view.epoch.clone(),
-                seq: U64String::new(record.seq).expect("seq fits i64"),
-                kind,
-                data_b64,
-                raw_len,
-                cols,
-                rows,
-            };
-            let frame = match crate::state::encode_event(
-                term_contracts::rpc::RpcEventKind::SessionOutput,
-                serde_json::to_value(&output).unwrap_or(serde_json::Value::Null),
-            ) {
-                Ok(f) => f,
-                Err(_) => break,
-            };
+            let Some(frame) = frame else { break };
+            let raw_len = record_raw_len(record);
             // Reserve capacity before accounting, then commit through the
             // permit. A full queue changes neither the ledger nor the cursor;
             // a rejected ledger entry drops the permit without sending bytes.
@@ -2216,6 +2331,204 @@ mod data_queue_tests {
         assert!(deliver_records(&state, &session, &records, 4));
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 4);
         assert_eq!(session.views.lock().unwrap()[&view_id].next_seq, 5);
+    }
+
+    /// 뷰 둘이 같은 레코드를 받아도 각자 epoch로 받는다 — 프레임은 한 번만 만든다.
+    #[test]
+    fn two_views_receive_one_record_with_their_own_epoch() {
+        use super::*;
+        use term_pty::journal::JournalRecord;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (daemon_dir, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = crate::Daemon::start(daemon_dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let (session, _journal, _) =
+            journal_release_tests::session_entry(dir.path(), &SessionId::generate());
+        let control = ConnectionId::generate();
+        let (mut conn, mut rx) = handle(16);
+        conn.linked_control = Some(control.clone());
+        state.register_connection(Arc::new(conn));
+        let epochs = [
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        ];
+        let mut view_ids = Vec::new();
+        for epoch in &epochs {
+            let view_id = ViewId::generate();
+            session.views.lock().unwrap().insert(
+                view_id.clone(),
+                ViewEntry {
+                    view_id: view_id.clone(),
+                    access: AttachAccess::Reader,
+                    client_label: None,
+                    conn: control.clone(),
+                    epoch: epoch.clone(),
+                    next_seq: 1,
+                    input_in_flight: false,
+                },
+            );
+            session
+                .flow
+                .lock()
+                .unwrap()
+                .attach_view(view_id.clone(), epoch);
+            view_ids.push(view_id);
+        }
+        let records = vec![JournalRecord::output(1, b"hello")];
+
+        assert!(deliver_records(&state, &session, &records, 1));
+        let frames: Vec<Vec<u8>> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(frames.len(), 2, "뷰마다 한 프레임");
+        let mut seen: Vec<String> = frames
+            .iter()
+            .map(|frame| {
+                let len = u32::from_le_bytes(frame[..4].try_into().expect("prefix")) as usize;
+                assert_eq!(len + 4, frame.len(), "길이 접두어가 본문 길이와 맞는다");
+                let event: serde_json::Value =
+                    serde_json::from_slice(&frame[4..]).expect("frame json");
+                assert_eq!(event["event"], "session.output");
+                assert_eq!(event["payload"]["data_b64"], "aGVsbG8=");
+                assert_eq!(event["payload"]["seq"], "1");
+                event["payload"]["epoch"]
+                    .as_str()
+                    .expect("epoch")
+                    .to_owned()
+            })
+            .collect();
+        seen.sort();
+        let mut want = epochs.to_vec();
+        want.sort();
+        assert_eq!(seen, want, "각 뷰가 자기 epoch로 받는다");
+        for view_id in view_ids {
+            assert_eq!(session.views.lock().unwrap()[&view_id].next_seq, 2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_frame_tests {
+    use super::*;
+    use term_pty::journal::{JournalRecord, JournalRecordKind};
+
+    /// 길이 접두어를 풀어 프레임 JSON을 돌려준다.
+    fn decode(frame: &[u8]) -> serde_json::Value {
+        let len = u32::from_le_bytes(frame[..4].try_into().expect("prefix")) as usize;
+        assert_eq!(len + 4, frame.len(), "길이 접두어가 본문 길이와 맞는다");
+        serde_json::from_slice(&frame[4..]).expect("frame json")
+    }
+
+    /// 같은 레코드를 받는 뷰들은 epoch만 다른 프레임을 받는다.
+    #[test]
+    fn one_record_is_encoded_once_and_each_view_gets_its_own_epoch() {
+        let record = JournalRecord::output(7, &vec![b'x'; MAX_OUTPUT_PAYLOAD]);
+        let session_id = SessionId::generate();
+        let mut shared = SharedFrames::new(1);
+        let epochs = [
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        ];
+        let frames: Vec<Vec<u8>> = epochs
+            .iter()
+            .map(|epoch| shared.frame(0, &session_id, &record, epoch).expect("frame"))
+            .collect();
+        let stored = shared.frames[0]
+            .as_ref()
+            .expect("한 번 인코딩해 두고 나눠 쓴다");
+        assert_eq!(
+            shared.encoded, 1,
+            "뷰 셋이어도 레코드 하나는 한 번만 만든다"
+        );
+        for (frame, epoch) in frames.iter().zip(&epochs) {
+            let event = decode(frame);
+            assert_eq!(event["event"], "session.output");
+            let payload = &event["payload"];
+            assert_eq!(payload["epoch"], epoch.as_str());
+            assert_eq!(payload["session_id"], session_id.as_str());
+            assert_eq!(payload["seq"], "7");
+            assert_eq!(payload["kind"], "output");
+            assert_eq!(payload["raw_len"], MAX_OUTPUT_PAYLOAD as u64);
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(payload["data_b64"].as_str().expect("b64"))
+                .expect("decode");
+            assert_eq!(data, record.payload);
+        }
+        // 다시 직렬화하지 않았다는 증거: 프레임은 epoch 자리만 다르다.
+        for frame in &frames[1..] {
+            assert_eq!(frame.len(), frames[0].len());
+            let differing: Vec<usize> = (0..frame.len())
+                .filter(|i| frame[*i] != frames[0][*i])
+                .collect();
+            assert!(!differing.is_empty(), "epoch은 달라야 한다");
+            assert!(
+                differing
+                    .iter()
+                    .all(|i| *i >= stored.epoch_at && *i < stored.epoch_at + stored.epoch_len),
+                "epoch 자리 밖은 같다: {differing:?}"
+            );
+        }
+    }
+
+    /// epoch 길이가 다르면 덮어쓰지 않고 다시 만든다 — 틀린 프레임을 보내지 않는다.
+    #[test]
+    fn a_longer_epoch_is_reencoded_instead_of_patched() {
+        let record = JournalRecord::output(1, b"hello");
+        let session_id = SessionId::generate();
+        let mut shared = SharedFrames::new(1);
+        let short = shared
+            .frame(0, &session_id, &record, "epoch")
+            .expect("frame");
+        let long = uuid::Uuid::new_v4().to_string();
+        let wide = shared.frame(0, &session_id, &record, &long).expect("frame");
+        assert_ne!(short.len(), wide.len(), "길이가 다르면 다시 만든다");
+        assert_eq!(shared.encoded, 2, "길이가 다른 epoch는 다시 만든다");
+        assert_eq!(decode(&short)["payload"]["epoch"], "epoch");
+        assert_eq!(decode(&wide)["payload"]["epoch"], long.as_str());
+
+        // 이제 긴 epoch가 저장된다 — 같은 길이의 다른 뷰는 사본을 받는다.
+        let again = uuid::Uuid::new_v4().to_string();
+        let copy = shared
+            .frame(0, &session_id, &record, &again)
+            .expect("frame");
+        assert_eq!(copy.len(), wide.len());
+        assert_eq!(decode(&copy)["payload"]["epoch"], again.as_str());
+        assert_eq!(shared.encoded, 2, "같은 길이면 다시 만들지 않는다");
+    }
+
+    /// 크기 변경 레코드는 data_b64 없이 cols·rows만 싣는다.
+    #[test]
+    fn a_resize_record_is_shared_without_payload() {
+        let record = JournalRecord {
+            seq: 3,
+            kind: JournalRecordKind::Resize,
+            payload: vec![80, 0, 24, 0],
+        };
+        let session_id = SessionId::generate();
+        let mut shared = SharedFrames::new(1);
+        let first_epoch = uuid::Uuid::new_v4().to_string();
+        let second_epoch = uuid::Uuid::new_v4().to_string();
+        let first = shared
+            .frame(0, &session_id, &record, &first_epoch)
+            .expect("frame");
+        let second = shared
+            .frame(0, &session_id, &record, &second_epoch)
+            .expect("frame");
+        for (frame, epoch) in [(&first, &first_epoch), (&second, &second_epoch)] {
+            let event = decode(frame);
+            let payload = &event["payload"];
+            assert_eq!(payload["epoch"], epoch.as_str());
+            assert_eq!(payload["kind"], "resize");
+            assert_eq!(payload["cols"], 80);
+            assert_eq!(payload["rows"], 24);
+            assert_eq!(payload["raw_len"], 0);
+            assert_eq!(payload["data_b64"], "");
+        }
     }
 }
 

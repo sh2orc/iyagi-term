@@ -532,7 +532,9 @@ export function ruleCreationKey(spec: AutomationSpec): string {
     trigger.kind === "every" ? trigger.interval_ms : trigger.kind === "idle" ? trigger.quiet_ms
       : trigger.kind === "output" ? trigger.phrase : null,
     spec.text, spec.steps,
-    spec.writer?.goal ?? null, spec.writer?.continuous ?? false, spec.protected ?? false, specFullAccess(spec), spec.submit,
+    spec.writer?.goal ?? null, spec.writer?.continuous ?? false, spec.writer?.suggest_commits ?? false,
+    spec.writer?.delegate_commits ?? false,
+    spec.protected ?? false, specFullAccess(spec), spec.submit,
     spec.stop_phrase, spec.max_fires, spec.stall_limit, spec.end_at_ms,
   ]);
 }
@@ -597,6 +599,9 @@ export function globalAutomationSummary(
   let review = 0;
   let attention = 0;
   for (const rule of rules) {
+    for (const target of rule.targets) {
+      if (target.progress?.commit) review++;
+    }
     if (rule.status === "ended") continue;
     if (rule.status === "active" && (rule.targets.length === 0 || rule.targets.some(target => target.phase !== "done"))) {
       running += 1;

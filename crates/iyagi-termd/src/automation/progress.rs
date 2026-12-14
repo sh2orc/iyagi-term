@@ -86,7 +86,7 @@ pub(crate) fn worktree_fingerprint(cwd: &Path) -> Option<u64> {
 
 /// 홈 디렉터리나 루트를 통째로 담은 저장소(dotfiles)는 훑지 않는다 — 수많은
 /// 파일을 매번 보게 된다.
-fn too_broad(top: &Path) -> bool {
+pub(super) fn too_broad(top: &Path) -> bool {
     if top.parent().is_none() {
         return true;
     }

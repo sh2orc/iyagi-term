@@ -256,7 +256,38 @@ level, where the work actually runs:
   The working summary and comparison history stay in daemon memory until you clear all recent
   history or restart the daemon.
 
+  **Suggest Git commits after completed milestones** is on for new AI writer rules. Edit existing
+  rules to opt in. The writer looks for fresh evidence on the next turn after submitting an input
+  with Enter to a detected AI CLI. This requires structured model output and a Git checkout on a
+  branch. Manual context and typed-only rules are excluded. Auto Input continues and keeps the latest
+  proposal per terminal. Open **Review changes** in the terminal results, even after a rule ends.
+
+  Paths already dirty when the first instruction was prepared and currently staged files are excluded.
+  Other terminals may have edited files since then. Use **Choose files** to pick up to 24 paths
+  across pages for inspection. In the preview, check the files to commit and edit the subject before
+  approving a **local commit**. You can review the remaining candidates with a new subject or dismiss
+  the suggestion.
+
+  Under **FULL ACCESS**, turn on **Let AI approve local commits** to let this rule's AI writer
+  select files and a subject. This is off by default, including for copied rules. Existing rules
+  keep their settings. Recent terminal output must show completion and repository-relative paths.
+  Iyagi records the changes locally before calling the model and commits only explicitly selected
+  files whose contents still match. Remaining suggestions stay available for manual review.
+  **AI approved** appears next to the resulting commit ID.
+
+  Approval uses the existing terminal log without sending an additional diff. Whole-file commits
+  can include other edits to the same file. Separate Git worktrees help isolate concurrent tasks.
+  The commit feature runs no verification commands and never pushes.
+
+  The two-minute preview is bound to the branch, HEAD and selected changes. If the branch moves
+  forward, request a new preview for paths whose base content is unchanged. The diff stays out of
+  model requests. Sensitive patterns, links, binary files, filtered files and large files are excluded.
+  Use your Git client if a single file exceeds the preview limit or hooks or signing are required.
+  A quota handoff bound to the rule carries the latest approved commit ID and pending review status.
+  Switching providers does not create a commit.
+
   The writer requests one revision for repeated or vague instructions such as “keep going”.
+  When commit suggestions are enabled, detected Git writes share that one revision attempt.
   If there is still no concrete step, or continuous mode gets two completion replies, it waits
   without counting a send. Echoes and recognized status updates alone skip the next API call.
   After a wait, earlier logs remain available as background and only fresh output counts as

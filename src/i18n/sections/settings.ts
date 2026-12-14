@@ -161,7 +161,7 @@ export const ko = {
   "settings.item.codexFullAutonomy.label": "Codex 완전 자율 권한",
   "settings.item.codexFullAutonomy.description": "다음 실행부터 승인·샌드박스 제한 없이 작업합니다. 체크를 끄면 실행 인자에서 자율 권한 옵션을 제거하고 CLI 자체 설정을 따릅니다.",
   "settings.item.automationFullAccess.label": "자동 입력 FULL ACCESS",
-  "settings.item.automationFullAccess.description": "새로 만드는 규칙이 승인 대기 없이 끝까지 자동 진행하도록 시작합니다. 화면의 CLI 승인 메뉴와 암호 입력 가드에도 자동으로 응답합니다. 규칙마다 따로 바꿀 수 있고, 이미 저장된 규칙은 바뀌지 않습니다.",
+  "settings.item.automationFullAccess.description": "새 규칙은 입력 승인 대기 없이 진행하고 CLI 승인 메뉴와 암호 입력 가드에 자동 응답합니다. Git 커밋 승인 위임은 규칙마다 따로 켭니다. 이미 저장된 규칙은 바뀌지 않습니다.",
 
   "settings.title": "설정",
   "settings.description": "언어와 화면, 터미널 기본값, 실행 프로필과 자원 정책을 한곳에서 관리합니다.",
@@ -740,7 +740,7 @@ export const en: Record<keyof typeof ko, string> = {
   "settings.item.codexFullAutonomy.label": "Codex full autonomy",
   "settings.item.codexFullAutonomy.description": "Run without approval prompts or sandbox restrictions on the next launch. Uncheck to remove autonomy options from launch arguments and use the CLI's own settings.",
   "settings.item.automationFullAccess.label": "Automation FULL ACCESS",
-  "settings.item.automationFullAccess.description": "Start new automation rules running to completion without approval. It answers the CLI approval menu and password guards automatically. Each rule can override this, and saved rules stay as they are.",
+  "settings.item.automationFullAccess.description": "New rules skip input approvals and answer CLI approval menus and password guards automatically. Delegate Git commit approval separately per rule. Saved rules stay as they are.",
 
   "settings.title": "Settings",
   "settings.description": "Language and appearance, terminal defaults, launch profiles and resource policies — all in one place.",

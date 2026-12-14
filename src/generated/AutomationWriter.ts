@@ -10,4 +10,4 @@ export type AutomationWriter = {
 /**
  * AI에게 맡기는 목표·지침(사용자가 쓴 글).
  */
-goal: string, continuous?: boolean | null, policy?: AutomationPolicy | null, };
+goal: string, continuous?: boolean | null, suggest_commits?: boolean | null, delegate_commits?: boolean | null, policy?: AutomationPolicy | null, };

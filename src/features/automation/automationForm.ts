@@ -79,6 +79,8 @@ export interface AutomationFormState {
   /** AI가 작성할 때 맡기는 목표·지침. */
   goal: string;
   continuous: boolean;
+  suggestCommits: boolean;
+  delegateCommits: boolean;
   protected: boolean;
   /**
    * FULL ACCESS — 사람의 승인 대기 없이 끝까지 진행한다(데몬이 승인 대기를 만들지 않고,
@@ -161,6 +163,8 @@ export function defaultForm(preselect: LiveTerminal | null, nowMs: number): Auto
     steps: ["", ""],
     goal: "",
     continuous: false,
+    suggestCommits: true,
+    delegateCommits: false,
     protected: false,
     fullAccess: false,
     handoffChoice: "",
@@ -212,6 +216,9 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
     steps: spec.steps != null && spec.steps.length > 0 ? [...spec.steps] : base.steps,
     goal: spec.writer?.goal ?? "",
     continuous: spec.writer?.continuous === true,
+    suggestCommits: spec.writer?.suggest_commits === true,
+    delegateCommits: spec.writer?.delegate_commits === true && specFullAccess(spec)
+      && spec.writer.suggest_commits === true && spec.submit && spec.trigger.kind !== "manual_context",
     protected: spec.protected === true,
     fullAccess: specFullAccess(spec),
     submit: spec.submit,
@@ -278,7 +285,13 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
   const stopPhrase = form.stopPhrase.trim();
   const steps = form.textMode === "steps" ? form.steps.filter((step) => step.trim() !== "") : null;
   const continuous = form.textMode === "ai" && form.continuous;
-  const writer = form.textMode === "ai" ? { goal: form.goal, ...(continuous ? { continuous: true } : {}) } : null;
+  const suggest = form.suggestCommits && form.submit && trigger.kind !== "manual_context";
+  const writer = form.textMode === "ai" ? {
+    goal: form.goal,
+    ...(continuous ? { continuous: true } : {}),
+    ...(suggest ? { suggest_commits: true } : {}),
+    ...(suggest && form.fullAccess && form.delegateCommits ? { delegate_commits: true } : {}),
+  } : null;
   const priority = Number(form.priority.trim());
   const spec: AutomationSpec = {
     name: form.name.trim(),

@@ -74,6 +74,12 @@ pub struct AutomationWriter {
     // true면 완료 판단 뒤에도 목표 범위에서 다음 지시를 보낸다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuous: Option<bool>,
+    // Approval is separate from PTY delivery, even with FULL ACCESS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggest_commits: Option<bool>,
+    // Explicit per-rule consent for the writer to approve local commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_commits: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<AutomationPolicy>,
 }
@@ -236,6 +242,83 @@ pub struct AutomationWorkProgress {
     pub basis: String,
     pub strategy_change: bool,
     pub steps: Vec<AutomationWorkStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub commit: Option<AutomationCommitProposal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_commit_by_ai: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub commit_index_warning: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AutomationCommitProposal {
+    pub id: String,
+    pub message: String,
+    pub count: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationCommitRequest {
+    pub rule_id: AutomationId,
+    pub session_id: SessionId,
+    pub proposal_id: String,
+    pub action: AutomationCommitAction,
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AutomationCommitAction {
+    Files {
+        offset: u32,
+    },
+    Preview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        paths: Option<Vec<String>>,
+    },
+    Dismiss,
+    Approve {
+        ticket: String,
+        paths: Vec<String>,
+        message: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AutomationCommitResult {
+    Files {
+        repo: String,
+        branch: String,
+        head: String,
+        offset: u32,
+        total: u32,
+        max_files: u32,
+        paths: Vec<String>,
+    },
+    Preview {
+        ticket: String,
+        repo: String,
+        branch: String,
+        head: String,
+        files: Vec<(String, String)>,
+        excluded: u32,
+    },
+    Dismissed,
+    Committed {
+        oid: String,
+    },
 }
 
 /// 대상 터미널 하나의 진행 상황.
@@ -942,6 +1025,14 @@ impl AutomationSpec {
             }
         }
         if let Some(writer) = &self.writer {
+            if writer.delegate_commits == Some(true)
+                && (self.full_access != Some(true)
+                    || writer.suggest_commits != Some(true)
+                    || !self.submit
+                    || matches!(self.trigger, AutomationTrigger::ManualContext))
+            {
+                return Err("AI commit approval requires full access, commit suggestions and submission");
+            }
             if !self.text.is_empty() || self.steps.is_some() {
                 return Err("use either a text, steps or an AI writer");
             }
@@ -1254,9 +1345,30 @@ mod tests {
     }
 
     #[test]
+    fn commit_delegation_is_separate_from_full_access() {
+        let mut rule = spec(AutomationTrigger::AgentDone, "");
+        rule.writer = Some(serde_json::from_str(r#"{"goal":"parser","suggest_commits":true}"#).unwrap());
+        rule.full_access = Some(true);
+        assert!(rule.validate().is_ok());
+        assert_eq!(rule.writer.as_ref().unwrap().delegate_commits, None);
+        rule.writer.as_mut().unwrap().delegate_commits = Some(true);
+        assert!(rule.validate().is_ok());
+        rule.full_access = None;
+        assert!(rule.validate().is_err());
+        rule.full_access = Some(true);
+        rule.submit = false;
+        assert!(rule.validate().is_err());
+        rule.submit = true;
+        rule.writer.as_mut().unwrap().suggest_commits = None;
+        assert!(rule.validate().is_err());
+    }
+
+    #[test]
     fn an_ai_writer_replaces_the_text_and_needs_a_goal() {
         let mut s = spec(AutomationTrigger::AgentDone, "");
         s.writer = Some(AutomationWriter {
+            suggest_commits: None,
+            delegate_commits: None,
             policy: None,
             goal: "Finish the parser and make the tests pass".into(),
             continuous: None,
@@ -1275,6 +1387,8 @@ mod tests {
         let invalid = |edit: &dyn Fn(&mut AutomationSpec)| {
             let mut s = spec(AutomationTrigger::AgentDone, "");
             s.writer = Some(AutomationWriter {
+                suggest_commits: None,
+                delegate_commits: None,
                 policy: None,
                 goal: "Keep going".into(),
                 continuous: None,

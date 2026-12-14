@@ -1119,6 +1119,10 @@ fn tick(
             "User goal (AI auto-input rule):\n{}\n\n{}",
             intent.goal, prompt
         );
+        if let Some(note) = &intent.commit_note {
+            prompt.push_str("\n\n");
+            prompt.push_str(note);
+        }
     }
     request.argv.push(prompt);
     let claimed = Status::Launching {
@@ -1138,7 +1142,10 @@ fn tick(
         if !automation_handoff::input_clear(state, &r.source_id)
             || !binding
                 .intent(state, &r.source_id, true)?
-                .is_some_and(|i| !writer_exhausted || i.writer_exhausted)
+                .is_some_and(|i| {
+                    (!writer_exhausted || i.writer_exhausted)
+                        && intent.as_ref().is_some_and(|old| old.commit_note == i.commit_note)
+                })
         {
             binding.release(state, &r.source_id);
             transition(state, rule, Status::Armed)?;

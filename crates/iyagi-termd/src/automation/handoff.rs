@@ -15,6 +15,7 @@ const QUOTA_HOLD_MS: u64 = 10_000;
 pub(crate) struct Intent {
     pub goal: String,
     pub writer_exhausted: bool,
+    pub commit_note: Option<String>,
 }
 
 impl Binding {
@@ -96,6 +97,7 @@ impl Binding {
             t.phase == AutomationTargetPhase::Paused && t.reason == Some(AI_QUOTA);
         if rule.status == AutomationStatus::Paused
             || t.in_flight()
+            || t.report.as_ref().is_some_and(|r| r.commits.busy())
             || t.handoff_claimed
             || (t.phase == AutomationTargetPhase::Paused && !writer_exhausted)
         {
@@ -110,6 +112,31 @@ impl Binding {
         Ok(Some(Intent {
             goal: writer.goal.clone(),
             writer_exhausted,
+            commit_note: (writer.suggest_commits == Some(true) && rule.spec.submit
+                && !matches!(rule.spec.trigger, AutomationTrigger::ManualContext)).then(|| {
+                let delegated = writer.delegate_commits == Some(true) && rule.spec.full_access == Some(true);
+                let mut note = String::from(if delegated {
+                    "Iyagi's AI writer handles local commit approval. Report changed repository-relative paths at completion. Do not stage, commit or push."
+                } else {
+                    "The user reviews local commits in Iyagi. Leave staging, commits and pushes to them."
+                });
+                if let Some(report) = &t.report {
+                    if let Some(oid) = &report.commits.last_commit {
+                        let by = if report.commits.last_by_ai { "AI" } else { "user" };
+                        note.push_str(&format!(" Latest local commit ({by} approved): {oid}."));
+                    }
+                    if report.commits.index_warning {
+                        note.push_str(" The Git index update failed. Leave recovery to the user.");
+                    }
+                    if let Some(p) = report.commits.proposal() {
+                        note.push_str(&format!(
+                            " A proposal for {} candidate files still awaits review. It is not a commit.",
+                            p.count
+                        ));
+                    }
+                }
+                note
+            }),
         }))
     }
 
@@ -210,6 +237,7 @@ pub(super) fn move_target(
     next.report = old.report.take();
     if let Some(report) = &mut next.report {
         report.wait_cursor = None;
+        report.commits.invalidate_preview();
     }
     next.ai_sent = std::mem::take(&mut old.ai_sent);
     // The destination has its own output stream.

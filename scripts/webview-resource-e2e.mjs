@@ -329,10 +329,15 @@ try {
   const screenshotPath = join(artifactDir ?? work, "webview-resource-e2e.png");
   await writeFile(screenshotPath, Buffer.from(screenshot, "base64"));
 
+  await execute(`window.__iyagiTerminatePreference = null;
+    import("/src/store/preferences.ts").then(({ usePreferences }) => {
+      usePreferences.getState().setTerminateOnClose(true);
+      window.__iyagiTerminatePreference = true;
+    }, error => { window.__iyagiTerminatePreference = String(error); });
+    return true;`);
+  await waitFor(() => execute("return window.__iyagiTerminatePreference === true;"),
+    "terminate-on-close preference");
   await click(".tab.active .tab-close");
-  await waitFor(() => execute("return Boolean(document.querySelector('.close-panes-dialog .danger'));"),
-    "termination confirmation");
-  await execute("document.querySelector('.close-panes-dialog .danger').click(); return true;");
 
   const released = await waitFor(async () => {
     const info = await hostInfo();

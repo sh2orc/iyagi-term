@@ -39,6 +39,8 @@ test("실패와 종료 상태, 도구 배지의 명암비를 두 테마에서 �
   await setup(page);
   await page.getByRole("button", { name: "멈춤 · 배포", exact: true }).press("Enter");
   await expect(page.getByRole("button", { name: "멈춤 확인 · 배포" })).toBeVisible();
+  await page.locator(".automation-rule").nth(2).locator(".automation-rule-toggle").press("Enter");
+  await page.locator(".automation-status").nth(1).focus();
   for (const theme of ["light", "dark"]) {
     await page.evaluate(theme => document.documentElement.dataset.theme = theme, theme);
     const measure = (selectors: string[]) => page.evaluate(selectors => {
@@ -66,8 +68,8 @@ test("실패와 종료 상태, 도구 배지의 명암비를 두 테마에서 �
         return (Math.max(a,b)+0.05)/(Math.min(a,b)+0.05);
       };
       return selectors.map(selector => {
-        const el = document.querySelector(selector)!;
-        if (!el.getClientRects().length) throw new Error("Not visible: " + selector);
+        const el = [...document.querySelectorAll(selector)].find(candidate => candidate.getClientRects().length > 0);
+        if (!el) throw new Error("Not visible: " + selector);
         return { selector, text: contrast(el), focus: contrast(el, "outlineColor"), outline: getComputedStyle(el).outlineStyle };
       });
     }, selectors);
@@ -78,13 +80,14 @@ test("실패와 종료 상태, 도구 배지의 명암비를 두 테마에서 �
     expect(status.outline).not.toBe("none");
     expect(status.focus).toBeGreaterThanOrEqual(3);
     await page.locator(".automation-return").press("Enter");
-    await expect(page.locator(".automation-button.attention")).toHaveAccessibleDescription("규칙 2개 실행 중 · 멈춤 미확인 1개");
-    await expect(page.locator(".automation-global-badge.state-unconfirmed")).toHaveText("미확인 1");
+    await expect(page.locator(".automation-button.attention")).toHaveAccessibleDescription("규칙 2개 실행 중 · 멈춤 미확인 1개 · AI 오류 2건");
+    await expect(page.locator(".automation-global-badge.state-unconfirmed")).toHaveText("미확인 1 · 오류 2");
     const badge = await measure([".automation-global-badge.state-unconfirmed"]);
     for (const { selector, text } of [...labels, ...badge]) {
       expect(text, theme + " " + selector).toBeGreaterThanOrEqual(4.5);
     }
     await page.locator(".automation-button").press("Enter");
+    await page.locator(".automation-rule").nth(2).locator(".automation-rule-toggle").press("Enter");
     await page.getByRole("button", { name: "멈춤 확인 · 배포" }).press("Enter");
     await expect(page.locator(".automation-status").nth(1)).toBeFocused();
   }
@@ -101,7 +104,7 @@ test("멈춤 미확인 규칙을 검색 밖에서도 찾아 상태를 확인한 
   await expect(search).toBeFocused();
   await page.locator(".automation-return").press("Enter");
   const open = page.locator(".automation-button");
-  await expect(open).toHaveAccessibleDescription("규칙 1개 실행 중 · 규칙 1개 멈춤 · 멈춤 미확인 1개");
+  await expect(open).toHaveAccessibleDescription("규칙 1개 실행 중 · 규칙 1개 멈춤 · 멈춤 미확인 1개 · AI 오류 2건");
   await open.press("Enter");
   await search.fill("검토");
   await jump.press("Enter");
@@ -131,6 +134,7 @@ test("같은 터미널의 실패 원인을 키보드로 펼쳐 보고 규칙별�
   await setup(page);
   const card = page.locator(".automation-rule").nth(1);
   const disclosure = card.locator(".automation-failure-detail");
+  await card.locator(".automation-rule-toggle").press("Enter");
   await disclosure.locator("summary").press("Enter");
   await expect(disclosure.locator("p")).toHaveText(detail);
   await expect(disclosure.locator("p")).toBeVisible();

@@ -186,6 +186,63 @@ describe("useAutomationStore.refresh", () => {
     expect(useAutomationStore.getState().rules[0].targets[0].pending_text).toBe("latest");
   });
 
+  it("취소한 검토본의 늦은 재생성은 승인 대기를 되살리지 않는다", async () => {
+    const draft = (id: string, status: "pending" | "rejected" = "pending"): AutomationRule => ({
+      rule_id: "r", status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+        text: "", writer: { goal: "review" }, protected: true, submit: false, pause_on_user_input: true },
+      targets: [{ session_id: "s", phase: "paused", fires: 0, reason_code: "ai-approval",
+        review_status: status, review_id: id, pending_text: id, draft_stale: true }],
+    });
+    let current = draft("first");
+    const { client } = harness(async () => ({ rules: [current], history: [] }));
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+    client.automationUpdate = vi.fn()
+      .mockImplementationOnce(async () => { await oldGate; return draft("obsolete"); });
+    const { refresh } = useAutomationStore.getState();
+    await refresh(client);
+    const first = regenerateReview(client, "r", "s", "first");
+    current = draft("first", "rejected" as const);
+    await refresh(client);
+    releaseOld();
+    await first;
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(useAutomationStore.getState().regenerations).toHaveLength(0);
+    expect(useAutomationStore.getState().reviewRequests).toHaveLength(0);
+    expect(useAutomationStore.getState().rules[0].targets[0].review_status).toBe("rejected");
+  });
+
+  it("새 메시지를 승인·전송한 뒤 늦은 재생성은 승인 대기를 되살리지 않는다", async () => {
+    const draft = (id: string, status: "pending" | "approved" = "pending", stale = status === "pending"): AutomationRule => ({
+      rule_id: "r", status: "active", created_at_ms: 1, updated_at_ms: 1,
+      spec: { name: "review", trigger: { kind: "every", interval_ms: 60000 }, target: { kind: "all" },
+        text: "", writer: { goal: "review" }, protected: true, submit: true, pause_on_user_input: true },
+      targets: [{ session_id: "s", phase: "paused", fires: 0, reason_code: status === "approved" ? "approved" : "ai-approval",
+        review_status: status, review_id: id, pending_text: id, draft_stale: stale }],
+    });
+    let current = draft("A");
+    const { client } = harness(async () => ({ rules: [current], history: [] }));
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+    client.automationUpdate = vi.fn()
+      .mockImplementationOnce(async () => { await oldGate; return draft("obsolete"); })
+      .mockImplementationOnce(async () => draft("B", "approved"));
+    const { refresh } = useAutomationStore.getState();
+    await refresh(client);
+    const first = regenerateReview(client, "r", "s", "A");
+    current = draft("B", "pending", false);
+    await refresh(client);
+    current = draft("B", "approved");
+    expect(await submitReview(client, { rule_id: "r", session_id: "s", review_id: "B", action: "approve" })).toBe("confirmed");
+    releaseOld();
+    await first;
+    expect(client.automationUpdate).toHaveBeenCalledTimes(2);
+    expect(useAutomationStore.getState().regenerations).toHaveLength(0);
+    expect(useAutomationStore.getState().reviewRequests).toHaveLength(0);
+    expect(useAutomationStore.getState().rules[0].targets[0].review_status).toBe("approved");
+  });
+
   it("같은 검토본의 동시 적용과 결정을 막고 이전 요청 완료가 다른 연결의 잠금을 풀지 않는다", async () => {
     const rule: AutomationRule = {
       rule_id: "r", status: "active", created_at_ms: 1, updated_at_ms: 1,

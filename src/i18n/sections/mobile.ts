@@ -34,6 +34,7 @@ export const mobileSection: SectionMessages = {
     "mobile.automation.resume": "자동 입력 모두 재개",
     "mobile.automation.changing": "변경 중…",
     "mobile.automation.failed": "자동 입력 상태를 바꾸지 못했습니다: {reason}",
+    "mobile.automation.conflict": "다른 기기에서 자동 입력 상태가 바뀌어 이 요청이 적용되지 않았습니다. 다시 눌러 시도하세요.",
   },
   en: {
     "mobile.homeHint": "Terminals on remote hosts",
@@ -68,5 +69,6 @@ export const mobileSection: SectionMessages = {
     "mobile.automation.resume": "Resume all auto input",
     "mobile.automation.changing": "Changing…",
     "mobile.automation.failed": "Could not change auto input: {reason}",
+    "mobile.automation.conflict": "Auto input changed on another device, so this request was not applied. Tap again to retry.",
   },
 };

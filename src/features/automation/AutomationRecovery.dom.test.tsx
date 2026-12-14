@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
-import { useI18nStore } from "../../i18n";
+import { t, useI18nStore } from "../../i18n";
 import { AutomationRecovery } from "./AutomationRecovery";
 
 it("실패·자동 대기와 취소·초안을 구별하고 현재 대상의 복구 위치만 연다", () => {
@@ -85,4 +85,43 @@ it("실패·자동 대기와 취소·초안을 구별하고 현재 대상의 복
   expect(host.textContent).toContain("자동 입력 API 할당량이 소진되었습니다");
   expect(host.textContent).toContain("Kimi 사용량 한도입니다");
   expect(host.textContent).not.toContain("AI 작성 실패");
+});
+
+it.each(["ko", "en"] as const)("터미널 입력 실패를 대상별로 표시하고 복구 위치를 연다 (%s)", language => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const previousLanguage = useI18nStore.getState().language;
+  useI18nStore.setState({ language });
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  onTestFinished(() => {
+    act(() => root.unmount());
+    host.remove();
+    useI18nStore.setState({ language: previousLanguage });
+    vi.unstubAllGlobals();
+  });
+  const locate = vi.fn();
+  const reasons = ["input-blocked", "write-failed", "cli-not-reading"] as const;
+  const rule: AutomationRule = {
+    rule_id: "build", status: "active", created_at_ms: 1, updated_at_ms: 1,
+    targets: reasons.map((reason_code, index) => ({ session_id: `s${index}`, phase: "watching", fires: 0, reason_code })),
+    spec: { name: "build", target: { kind: "all" }, writer: { goal: "private" },
+      trigger: { kind: "idle", quiet_ms: 300_000 }, text: "", submit: true, pause_on_user_input: true },
+  };
+  const render = (current: AutomationRule) => act(() => root.render(<AutomationRecovery rules={[current]} visibleRules={[]}
+    requests={new Map()} pending={new Set()} labelFor={id => id} live={new Set()}
+    onOpen={vi.fn()} onLocate={locate} headingRef={{ current: null }} />));
+  render(rule);
+  const rows = host.querySelectorAll<HTMLElement>(".automation-recovery-row");
+  expect(rows).toHaveLength(3);
+  rows.forEach((row, index) => {
+    expect(row.textContent).toContain(language === "ko" ? "터미널 입력 실패" : "Terminal input failed");
+    expect(row.textContent).toContain(t(`automation.reason.${reasons[index]}`));
+    expect(row.textContent).toContain(`build · s${index}`);
+    act(() => row.querySelector("button")!.click());
+    expect(locate).toHaveBeenLastCalledWith("build", `s${index}`, true);
+  });
+  render({ ...rule, targets: rule.targets.map(target => ({ ...target, in_flight: true })) });
+  expect(host.querySelectorAll(".automation-recovery-row")).toHaveLength(0);
+  render({ ...rule, status: "paused" });
+  expect(host.querySelectorAll(".automation-recovery-row")).toHaveLength(0);
 });

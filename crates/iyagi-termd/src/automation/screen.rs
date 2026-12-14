@@ -995,7 +995,10 @@ impl SessionWatch {
                 None
             },
             approval_answer: if with_screen {
-                guard::approval_answer(&self.screen)
+                guard::approval_answer(&self.screen).or_else(|| {
+                    (self.approval_requested_ms.is_some() && self.screen_block().is_none())
+                        .then_some("")
+                })
             } else {
                 None
             },
@@ -1438,6 +1441,18 @@ mod tests {
         shell.on_client_input(1_000, b"ls\n");
         assert!(!shell.line_dirty);
         assert_eq!(shell.last_user_submit_ms, Some(1_000));
+    }
+
+    #[test]
+    fn a_hooked_approval_has_a_full_access_answer_when_screen_parsing_misses_it() {
+        let mut w = watch();
+        w.on_output(1_000, b"A provider-specific approval dialog");
+        w.on_approval_request(2_000);
+        let facts = w.take_facts(true);
+        assert!(facts.approval_requested);
+        assert_eq!(facts.screen_block, None);
+        assert_eq!(facts.approval_answer, Some(""));
+        assert_eq!(w.take_facts(false).approval_answer, None);
     }
 
     #[test]

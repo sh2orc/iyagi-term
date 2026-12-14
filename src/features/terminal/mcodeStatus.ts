@@ -70,6 +70,20 @@ const SGR = /^(?:\u001b\[|\u009b)[0-?]*[ -/]*m$/;
 /** mcode의 상태 보고(OSC 7501): `state=working:app=mcode` — 모델·effort는 실리지 않는다. */
 const STATUS_PROTOCOL = /\u001b\]7501;[^\u0007\u001b]*app=mcode/;
 
+/** mcode가 상태 보고로 알린 상태. blocked는 사람의 답을 기다리는 것이다. */
+export type McodeProgramState = "idle" | "working" | "blocked" | "done" | "error";
+/** blocked일 때 무엇을 기다리는지. */
+export type McodeBlockedKind = "permission" | "question" | "auth";
+
+export interface McodeProgramStatus {
+  state: McodeProgramState;
+  /** blocked의 종류. blocked가 아니거나 모르는 값이면 null. */
+  kind: McodeBlockedKind | null;
+}
+
+const PROGRAM_STATES: readonly string[] = ["idle", "working", "blocked", "done", "error"];
+const BLOCKED_KINDS: readonly string[] = ["permission", "question", "auth"];
+
 /** 모델 이름으로 인정할 수 없는 글자: 제어 문자와 이스케이프 잔여물. */
 const MODEL_REJECT = /[\u0000-\u001f\u007f-\u009f[\];]/;
 /* eslint-enable no-control-regex */
@@ -92,6 +106,36 @@ export function sameMcodeStatus(
  */
 export function reportsMcodeStatusProtocol(raw: string): boolean {
   return raw.includes("\u001b]7501;") && STATUS_PROTOCOL.test(raw);
+}
+
+/**
+ * live 출력 원문에서 mcode의 마지막 상태 보고를 읽는다(OSC 7501,
+ * `state=blocked:kind=permission:app=mcode`). mcode 0.8.8 번들에서 확인한 값은
+ * idle·working·blocked(kind=permission|question|auth)·done·error이고, 상태가
+ * 바뀔 때만 오므로 마지막 보고가 현재 상태다. 끝 표시(BEL·ST)가 아직 안 온
+ * 잘린 보고는 읽지 않는다 — 다음 청크에서 꼬리와 이어져 읽힌다.
+ */
+export function parseMcodeProgramStatus(raw: string): McodeProgramStatus | null {
+  /* eslint-disable no-control-regex -- Terminal protocol parsing requires literal control byte ranges. */
+  const reports = raw.matchAll(/\u001b\]7501;([^\u0007\u001b]*)(?:\u0007|\u001b\\)/g);
+  /* eslint-enable no-control-regex */
+  let latest: McodeProgramStatus | null = null;
+  for (const [, payload] of reports) {
+    const fields = new Map<string, string>();
+    for (const part of payload.split(":")) {
+      const eq = part.indexOf("=");
+      if (eq > 0) fields.set(part.slice(0, eq), part.slice(eq + 1));
+    }
+    const state = fields.get("state") ?? "";
+    // 다른 프로그램의 보고(app=mcode가 아닌 것)는 mcode의 상태가 아니다.
+    if (fields.get("app") !== "mcode" || !PROGRAM_STATES.includes(state)) continue;
+    const kind = fields.get("kind") ?? "";
+    latest = {
+      state: state as McodeProgramState,
+      kind: state === "blocked" && BLOCKED_KINDS.includes(kind) ? kind as McodeBlockedKind : null,
+    };
+  }
+  return latest;
 }
 
 /**

@@ -2,7 +2,8 @@ import { Fragment, useCallback, useLayoutEffect, useMemo, useRef, useState, type
 import type { AutomationRule } from "../../generated/AutomationRule";
 
 const GAP = 6;
-const ESTIMATED_HEIGHT = 220;
+// 접힌 카드가 기준이다. 펼친 높이는 각 규칙을 실제로 측정해 덮어쓴다.
+const ESTIMATED_HEIGHT = 56;
 const INITIAL_COUNT = 12;
 const OVERSCAN = 360;
 
@@ -38,14 +39,9 @@ export function VirtualizedRuleList({ rules, renderRule, focusRule, revealRuleId
   const updateRange = useCallback(() => {
     const list = listRef.current;
     const viewport = viewportRef.current;
-    if (!list || !viewport || rules.length === 0) return;
-    if (!virtualize) {
-      setRange({ start: 0, end: rules.length });
-      return;
-    }
-    const viewportHeight = viewport.clientHeight || 800;
-    const listTop = list.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop;
-    const visibleTop = viewport.scrollTop - listTop;
+    if (!list || !viewport || !virtualize || !viewport.clientHeight) return;
+    const viewportHeight = viewport.clientHeight;
+    const visibleTop = viewport.getBoundingClientRect().top - list.getBoundingClientRect().top;
     let start = 0;
     while (start < rules.length - 1 && offsets[start + 1] < visibleTop - OVERSCAN) start += 1;
     let end = start + 1;
@@ -58,21 +54,26 @@ export function VirtualizedRuleList({ rules, renderRule, focusRule, revealRuleId
     const list = listRef.current;
     if (!list) return;
     const column = list.closest<HTMLElement>(".automation-side");
-    const viewport = column && getComputedStyle(column).overflowY !== "visible"
-      ? column : list.closest<HTMLElement>(".automation-body") ?? column;
-    if (!viewport) return;
-    viewportRef.current = viewport;
-    const onScroll = () => updateRange();
-    viewport.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("resize", onScroll);
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(onScroll);
-    observer?.observe(viewport);
-    updateRange();
+    const body = list.closest<HTMLElement>(".automation-body");
+    if (!column) return;
+    // 한 열로 바뀌면 스크롤을 받는 요소도 열에서 본문으로 바뀐다.
+    const onResize = () => {
+      viewportRef.current = body && getComputedStyle(column).overflowY === "visible" ? body : column;
+      updateRange();
+    };
+    column.addEventListener("scroll", updateRange, { passive: true });
+    body?.addEventListener("scroll", updateRange, { passive: true });
+    window.addEventListener("resize", onResize);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(onResize);
+    observer?.observe(column);
+    if (body) observer?.observe(body);
+    onResize();
     return () => {
-      viewport.removeEventListener("scroll", onScroll);
-      window.removeEventListener("resize", onScroll);
+      column.removeEventListener("scroll", updateRange);
+      body?.removeEventListener("scroll", updateRange);
+      window.removeEventListener("resize", onResize);
       observer?.disconnect();
-      if (viewportRef.current === viewport) viewportRef.current = null;
+      viewportRef.current = null;
     };
   }, [updateRange]);
 
@@ -96,15 +97,17 @@ export function VirtualizedRuleList({ rules, renderRule, focusRule, revealRuleId
       }
       if (changed) setMeasureVersion(value => value + 1);
     });
+    let measured = false;
     for (const node of nodes) {
       const id = node.id.slice("automation-rule-".length);
       const height = node.getBoundingClientRect().height;
       if (height > 0 && heights.current.get(id) !== height) {
         heights.current.set(id, height);
-        setMeasureVersion(value => value + 1);
+        measured = true;
       }
       observer?.observe(node);
     }
+    if (measured) setMeasureVersion(value => value + 1);
     return () => observer?.disconnect();
   }, [rules, start, end]);
 

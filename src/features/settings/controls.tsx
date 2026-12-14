@@ -27,6 +27,13 @@ export function SettingRow(props: SettingRowProps): JSX.Element {
   const generated = useId();
   const controlId = props.controlId ?? generated;
   const label = t(props.item.labelKey);
+  const control = useRef<HTMLDivElement>(null);
+  // "기본값으로"를 누르면 단추가 사라진다(changed가 false가 된다). 포커스가 body로 떨어져
+  // 키보드 사용자가 처음부터 다시 탭하지 않도록, 되돌린 값을 바로 고칠 수 있는 컨트롤로 옮긴다.
+  const reset = () => {
+    props.onReset?.();
+    control.current?.querySelector<HTMLElement>("input, select, textarea, button")?.focus();
+  };
   return (
     <div
       className={`setting-row setting-row-${props.layout ?? "inline"}`}
@@ -38,14 +45,14 @@ export function SettingRow(props: SettingRowProps): JSX.Element {
         </label>
         <p className="setting-description">{t(props.item.descriptionKey)}</p>
       </div>
-      <div className="setting-control">
+      <div className="setting-control" ref={control}>
         {props.children(controlId)}
         {props.changed && props.onReset ? (
           <button
             type="button"
             className="setting-reset"
             aria-label={t("settings.resetItemAria").replace("{label}", label)}
-            onClick={props.onReset}
+            onClick={reset}
           >
             {t("settings.resetItem")}
           </button>

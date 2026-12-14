@@ -102,4 +102,12 @@ describe("command palette — AI 작업 명령과 검색어", () => {
     expect(paletteCommandMatches(settings, "mission quick")).toBe(true);
     expect(paletteCommandMatches(settings, "mission zoom")).toBe(false);
   });
+
+  it("macOS의 NFD 한글 탭 제목도 입력기 검색어(NFC)로 찾는다", () => {
+    const tab = { label: "프로젝트".normalize("NFD") };
+    expect(tab.label).not.toBe("프로젝트");
+    expect(paletteCommandMatches(tab, "프로젝트")).toBe(true);
+    expect(paletteCommandMatches(tab, "프로젝트".normalize("NFD"))).toBe(true);
+    expect(paletteCommandMatches(tab, "보고서")).toBe(false);
+  });
 });

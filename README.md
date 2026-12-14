@@ -301,7 +301,9 @@ level, where the work actually runs:
   The writer requests one revision for repeated or vague instructions such as “keep going”.
   When commit suggestions are enabled, detected Git writes share that one revision attempt.
   If there is still no concrete step, or continuous mode gets two completion replies, it waits
-  without counting a send. Echoes and recognized status updates alone skip the next API call.
+  without counting a send. FULL ACCESS continuous work retries NO_STEP every 60 seconds even without
+  new output. A hook-reported approval falls back to Enter when its menu is not recognized on screen.
+  Echoes and recognized status updates alone skip the next API call.
   After a wait, earlier logs remain available as background and only fresh output counts as
   new evidence. Fresh output and a matching trigger allow another attempt. **Draft now** requests one manually.
 

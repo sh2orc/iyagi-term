@@ -26,6 +26,9 @@ pub(crate) struct Progress {
     pub(crate) last_commit: Option<String>,
     pub(crate) last_by_ai: bool,
     pub(crate) index_warning: bool,
+    // The last delegated attempt was refused because a path mixes in changes
+    // from outside this milestone.
+    pub(crate) mixed_blocked: bool,
 }
 
 struct Candidate {
@@ -188,13 +191,15 @@ impl Progress {
         }
     }
 
-    pub(super) fn snapshot(&self, pid: u32, screen: &str) -> Option<Snapshot> {
+    // Err: this milestone cannot be bound to an approval at all, because an
+    // overlapping commit or a moved state already changed what it would commit.
+    pub(super) fn snapshot(&self, pid: u32, screen: &str) -> Result<Snapshot, RpcError> {
         if self.index_warning || self.base.is_none() {
-            return None;
+            return Err(stale());
         }
-        let cwd = term_platform::proc_scan::process_cwd(pid)?;
-        let current = Baseline::capture(std::path::Path::new(&cwd))?;
-        self.snapshot_at(&current, screen).ok()
+        let cwd = term_platform::proc_scan::process_cwd(pid).ok_or_else(stale)?;
+        let current = Baseline::capture(std::path::Path::new(&cwd)).ok_or_else(stale)?;
+        self.snapshot_at(&current, screen)
     }
 
     fn snapshot_at(&self, current: &Baseline, screen: &str) -> Result<Snapshot, RpcError> {
@@ -237,19 +242,30 @@ impl Progress {
         if !Arc::ptr_eq(&candidate.base, &snapshot.base)
             || self.index_warning
             || !valid_message(&candidate.proposal.message)
-            || candidate.scope(Some(paths)).is_err()
-            || !ticket.accepts(&ticket.id, paths)
-            || !authorized()
         {
             return false;
         }
-        let Ok(result) = candidate.base.commit(paths, &ticket, &candidate.proposal.message, || {
-            authorized().then_some(()).ok_or_else(stale)
-        }) else {
-            return false;
+        // A path outside this milestone's candidates or its bound snapshot was
+        // never this rule's own work to commit.
+        let foreign = candidate.scope(Some(paths)).is_err()
+            || paths.iter().any(|p| !ticket.hashes.contains_key(p));
+        let result = if foreign || !ticket.accepts(&ticket.id, paths) || !authorized() {
+            Err(stale())
+        } else {
+            candidate.base.commit(paths, &ticket, &candidate.proposal.message, || {
+                authorized().then_some(()).ok_or_else(stale)
+            })
         };
-        *self = Self::published(candidate, &result, paths, &ticket);
-        true
+        match result {
+            Ok(result) => {
+                *self = Self::published(candidate, &result, paths, &ticket);
+                true
+            }
+            Err(error) => {
+                self.mixed_blocked = foreign || is_mixed(&error);
+                false
+            }
+        }
     }
 
     // Run on the writer worker only at baseline and at evidenced milestones.
@@ -269,6 +285,7 @@ impl Progress {
             self.last_commit = None;
             self.last_by_ai = false;
             self.index_warning = false;
+            self.mixed_blocked = false;
             return;
         };
         let Some(message) = message else { return };
@@ -279,6 +296,7 @@ impl Progress {
             return;
         }
         self.pending = Candidate::new(Arc::clone(base), paths, message);
+        self.mixed_blocked = false;
     }
 
     fn published(candidate: &Candidate, result: &repository::Published, selected: &[String], reviewed: &Ticket) -> Self {
@@ -290,6 +308,7 @@ impl Progress {
             last_commit: Some(result.oid.clone()),
             last_by_ai: reviewed.by_ai,
             index_warning: result.index_error.is_some(),
+            mixed_blocked: false,
             pending: None,
         };
         if progress.index_warning {
@@ -321,6 +340,14 @@ fn stale() -> RpcError {
     issue("commit_stale")
 }
 
+// A path holds changes from another terminal, commit or session.
+pub(super) fn is_mixed(error: &RpcError) -> bool {
+    let reason = error.details.as_ref()
+        .and_then(|d| d.get("reason_code"))
+        .and_then(serde_json::Value::as_str);
+    matches!(reason, Some("commit_overlap" | "commit_mixed"))
+}
+
 fn active_target<'a>(e: &'a mut Engine, job: &super::FireJob) -> Option<&'a mut super::TargetRt> {
     e.rules.iter_mut().find(|r| r.rule.rule_id == job.rule_id)?
         .targets.iter_mut().find(|t| t.session_id == job.session_id && t.generation == job.generation)
@@ -332,15 +359,22 @@ pub(super) fn apply_delegation(
     job: &super::FireJob,
     ai: &super::WriterJob,
     snapshot: Option<Snapshot>,
+    mixed: bool,
     report: &mut super::writer::Report,
 ) {
     let paths = std::mem::take(&mut report.approved_paths);
-    let Some(snapshot) = snapshot else { return };
     if !job.full_access || !job.submit || !ai.delegate_commits || !ai.suggest_commits
         || ai.context.is_some() || paths.is_empty()
     {
         return;
     }
+    let Some(snapshot) = snapshot else {
+        // The approval was never bound: an overlapping commit already changed a path.
+        if mixed {
+            report.commits.mixed_blocked = true;
+        }
+        return;
+    };
     let authorized = || {
         if ai.request.input_changed() || ai.request.output_changed()
             || super::session_moved_since(&job.session_id, job.decided_at)
@@ -400,6 +434,7 @@ pub(crate) fn request(state: &Arc<DaemonState>, req: Request) -> Result<Response
         let guard = Busy(candidate);
         if matches!(req.action, Action::Dismiss) {
             progress.pending = None;
+            progress.mixed_blocked = false;
             return Ok(Response::Dismissed);
         }
         if matches!(req.action, Action::Preview { .. }) {

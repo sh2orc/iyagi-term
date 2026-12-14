@@ -5,6 +5,7 @@ import { usePreferences } from "../../store/preferences";
 import { t } from "../../i18n";
 import { OVERRIDABLE_ACTIONS } from "../terminal/shortcuts";
 import { ShortcutsPanel } from "./ShortcutsPanel";
+import { shortcutBindingLabel } from "./ShortcutTable";
 import { shortcutHints } from "./shortcutHints";
 
 let host: HTMLDivElement;
@@ -34,6 +35,14 @@ function press(target: Element, key: string, code: string, modifiers: KeyboardEv
   act(() => { target.dispatchEvent(event); });
   return event;
 }
+
+it("재정의한 조합도 기본 조합과 같은 표기로 보인다", () => {
+  // 예전에는 재정의한 행만 "Cmd+Shift+Y"처럼 낱말로 적혀, 같은 표 안에서 기본 행(⇧ ⌘ Y)과 모양이 달랐다.
+  const combo = { code: "KeyY", ctrl: false, meta: true, shift: true };
+  expect(shortcutBindingLabel("split-row", "darwin", { "split-row": combo }, "passed")).toBe("⇧⌘Y");
+  expect(shortcutBindingLabel("split-row", "windows", { "split-row": combo }, "passed")).toBe("Win+Shift+Y");
+  expect(shortcutBindingLabel("split-row", "darwin", { "split-row": "pass" }, "passed")).toBe("passed");
+});
 
 it("설정 검색으로 초점을 옮기면 검색 입력과 단축키를 가로채지 않는다", () => {
   const search = host.querySelector("input")!;

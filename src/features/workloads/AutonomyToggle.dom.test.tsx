@@ -27,11 +27,11 @@ function render(description: boolean) {
   return { input, note, label: host.querySelector("label")! };
 }
 
-it("빠른 시작과 전체 설정에서 자율 권한 설명을 항상 표시하고 연결한다", () => {
+it("빠른 시작의 짧은 경고와 전체 설정의 자세한 설명을 항상 표시하고 연결한다", () => {
   const text = t("settings.item.claudeFullAutonomy.description");
 
   const compact = render(false);
-  expect(compact.note?.textContent).toBe(text);
+  expect(compact.note?.textContent).toBe(t("settings.item.claudeFullAutonomy.compact"));
   expect(compact.note?.hidden).toBe(false);
   expect(compact.label.hasAttribute("title")).toBe(false);
 

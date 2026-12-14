@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonClient, DaemonEvent, DaemonEventListener } from "../daemon/client";
 import { MockDaemonClient } from "../daemon/mockClient";
 import { useWorkbenchStore } from "../../store/workbenchStore";
+import { t } from "../../i18n";
 import { SessionController } from "./sessionController";
 import { TerminalRegistry, type RegistryDom, type TerminalLike } from "./registry";
 
@@ -43,6 +44,7 @@ function internals(controller: SessionController): {
   deferredAttaches: Map<string, { leafId: string; sessionId: string; workloadId: string }>;
   attachDeferred: (item: { leafId: string; sessionId: string; workloadId: string }) => Promise<void>;
   flushDeferredAttaches: () => Promise<void>;
+  failReplayDeadline: (viewId: string, leafId: string, sessionId: string) => void;
 } {
   return controller as unknown as ReturnType<typeof internals>;
 }
@@ -245,6 +247,40 @@ describe("SessionController replay stall recovery", () => {
       expect(pane.phase).toBe("replaying");
       expect(pane.viewId).not.toBe("view-1");
       expect(h.attachCount()).toBe(2); // 같은 pipeline이 아니라 새 view로 붙는다
+    } finally {
+      h.controller.dispose();
+    }
+  });
+});
+
+describe("SessionController 재생 기한 초과", () => {
+  it("기한을 넘긴 재생은 재접속 없이 실패 오버레이로 끝나고, 수동 재시도로 다시 붙는다", async () => {
+    const h = await stalledHarness();
+    try {
+      const state = internals(h.controller);
+      expect(h.attachCount()).toBe(1);
+      expect(state.pipelines.has("view-1")).toBe(true);
+
+      // 파이프라인의 기한 알림이 부르는 경로 그대로 — 실패로 전환한다.
+      state.failReplayDeadline("view-1", "leaf-1", "session-1");
+      const pane = useWorkbenchStore.getState().panes["leaf-1"];
+      expect(pane.phase).toBe("failed");
+      expect(pane.error).toBe(t("terminal.session.replayDeadline"));
+      expect(state.pipelines.has("view-1")).toBe(false);
+      expect(state.sessionIndex.has("session-1")).toBe(false);
+      expect(h.sessionUnsubscribe).toHaveBeenCalledWith({ session_id: "session-1", view_id: "view-1" });
+
+      // 자동 재접속을 예약하지 않는다 — 실패 오버레이가 조용히 되살아나지 않게.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.attachCount()).toBe(1);
+      expect(useWorkbenchStore.getState().panes["leaf-1"].phase).toBe("failed");
+
+      // 수동 재시도는 새 view로 다시 붙는다 — 실패 오버레이가 막다른 길이 아니다.
+      h.controller.retryPane("leaf-1");
+      await flush();
+      await vi.advanceTimersByTimeAsync(100);
+      await flush();
+      expect(h.attachCount()).toBe(2);
     } finally {
       h.controller.dispose();
     }

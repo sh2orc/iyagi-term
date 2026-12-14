@@ -38,6 +38,7 @@ function errorKey(error: unknown, approving: boolean) {
   switch (error instanceof RpcClientError ? error.details?.reason_code : undefined) {
     case "commit_stale": return "automation.commit.stale";
     case "commit_overlap": return "automation.commit.overlap";
+    case "commit_mixed": return "automation.commit.mixed";
     case "commit_empty": return "automation.commit.empty";
     case "commit_limit": return "automation.commit.limit";
     case "commit_busy": return "automation.commit.busy";

@@ -162,6 +162,64 @@ it("승인보다 취소가 늦으면 데몬이 확인한 완료 상태를 유지
   expect(daemon.automationContext).toHaveBeenCalledTimes(3);
 });
 
+it.each([
+  [{ kind: "status", status: "completed" } as const, "context.completed"],
+  [{ kind: "status", status: "failed", reason_code: "ai-rate-limited" } as const, "context.rateLimited"],
+] as const)("진행과 최종 결과를 같은 실시간 상태 영역에서 안내한다 (%s)", async (result, messageKey) => {
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  const daemon = client(), previewRequest = pending(), approval = pending();
+  daemon.automationContext.mockReturnValueOnce(previewRequest.promise)
+    .mockReturnValueOnce(approval.promise).mockResolvedValueOnce(result);
+  const { panel, start, click, status } = mount(daemon);
+  expect(status.getAttribute("aria-live")).toBe("polite");
+  expect(status.getAttribute("aria-atomic")).toBe("true");
+  expect(status.textContent).toBe("");
+  await start();
+  expect(status.textContent).toBe(t("context.loading"));
+  await act(async () => previewRequest.resolve(preview("ticket")));
+  await click("section input");
+  await click("section button");
+  expect(status.textContent).toBe(t("context.approving"));
+  await act(async () => approval.resolve({ kind: "status", status: "sending" }));
+  expect(status.textContent).toBe(t("context.sending"));
+  const outside = document.body.appendChild(document.createElement("button"));
+  onTestFinished(() => outside.remove());
+  outside.focus();
+  await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+  expect(panel.querySelector('[role="status"]')).toBe(status);
+  expect(status.textContent).toBe(t(messageKey));
+  expect(document.activeElement).toBe(outside);
+});
+
+it("취소와 결과 조회 중 비활성화되는 버튼에서 상태 안내로 초점을 옮긴다", async () => {
+  const daemon = client(), cancel = pending(), check = pending();
+  daemon.automationContext.mockResolvedValueOnce(preview("ticket"))
+    .mockResolvedValueOnce({ kind: "status", status: "sending" })
+    .mockReturnValueOnce(cancel.promise).mockReturnValueOnce(check.promise);
+  const { panel, start, click, status } = mount(daemon);
+  await start();
+  await click("section input");
+  await click("section button");
+  const cancelButton = panel.querySelector<HTMLButtonElement>('[role="status"] + button')!;
+  cancelButton.focus();
+  act(() => cancelButton.click());
+  expect(document.activeElement).toBe(status);
+  expect(status.textContent).toBe(t("context.cancelling"));
+  await act(async () => cancel.reject(Error("lost reply")));
+  const checkButton = panel.querySelector<HTMLButtonElement>('[role="status"] + button')!;
+  checkButton.focus();
+  act(() => checkButton.click());
+  expect(document.activeElement).toBe(status);
+  expect(status.textContent).toBe(t("context.checking"));
+  const outside = document.body.appendChild(document.createElement("button"));
+  onTestFinished(() => outside.remove());
+  outside.focus();
+  await act(async () => check.resolve({ kind: "status", status: "cancelled" }));
+  expect(status.textContent).toBe(t("context.cancelled"));
+  expect(document.activeElement).toBe(outside);
+});
+
 it("연결 변경 뒤 도착한 티켓은 원래 데몬에서만 취소하고 새 동의와 포커스를 유지한다", async () => {
   const old = client(), current = client(), first = pending();
   old.automationContext.mockReturnValueOnce(first.promise);
@@ -212,13 +270,14 @@ it("화면 이탈 후 늦게 완료된 승인 응답으로 목록을 갱신하�
   expect(daemon.automationList).not.toHaveBeenCalled();
 });
 
-it("닫기 전에 시작한 상태 조회가 새 미리보기를 완료 처리하지 않는다", async () => {
+it("진행 중 패널을 접어도 요청을 유지하고 다시 열면 상태 조회를 이어간다", async () => {
   vi.useFakeTimers();
   onTestFinished(() => { vi.useRealTimers(); });
   const daemon = client(), poll = pending();
   daemon.automationContext.mockResolvedValueOnce(preview("sent"))
     .mockResolvedValueOnce({ kind: "status", status: "sending" })
-    .mockReturnValueOnce(poll.promise);
+    .mockReturnValueOnce(poll.promise)
+    .mockResolvedValueOnce({ kind: "status", status: "completed" });
   const { panel, toggle, start, click, status } = mount(daemon);
   await start();
   await click("section input");
@@ -226,13 +285,56 @@ it("닫기 전에 시작한 상태 조회가 새 미리보기를 완료 처리�
   await act(async () => { await vi.advanceTimersByTimeAsync(450); });
   expect(daemon.automationContext).toHaveBeenLastCalledWith({ action: "status", ticket: "sent" });
   toggle(false);
-  expect(daemon.automationContext).toHaveBeenLastCalledWith({ action: "cancel", ticket: "sent" });
+  expect(daemon.automationContext).toHaveBeenCalledTimes(3);
+  await act(async () => poll.resolve({ kind: "status", status: "cancelled" }));
   toggle(true);
-  daemon.automationContext.mockResolvedValueOnce(preview("fresh"));
+  expect(status.textContent).toBe(t("context.sending"));
+  expect(panel.querySelector("fieldset")!.disabled).toBe(true);
+  await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+  expect(daemon.automationContext).toHaveBeenLastCalledWith({ action: "status", ticket: "sent" });
+  expect(status.textContent).toBe(t("context.completed"));
+  expect(panel.querySelector("fieldset")!.disabled).toBe(false);
+});
+
+it("취소 응답이 유실된 채 접었다 열어도 같은 요청의 결과를 확인한다", async () => {
+  const daemon = client(), cancel = pending();
+  daemon.automationContext.mockResolvedValueOnce(preview("ticket"))
+    .mockResolvedValueOnce({ kind: "status", status: "queued" })
+    .mockReturnValueOnce(cancel.promise)
+    .mockResolvedValueOnce({ kind: "status", status: "cancelled" });
+  const { panel, toggle, start, click, status } = mount(daemon);
   await start();
-  await act(async () => poll.resolve({ kind: "status", status: "completed" }));
-  expect(status.textContent).toBe(t("context.ready"));
-  expect(panel.querySelector("pre")?.textContent).toContain("fresh");
+  await click("section input");
+  await click("section button");
+  await click('[role="status"] + button');
+  toggle(false);
+  await act(async () => cancel.reject(Error("reply lost")));
+  toggle(true);
+  expect(status.textContent).toBe(t("context.unknown"));
+  expect(panel.querySelector("fieldset")!.disabled).toBe(true);
+  await click('[role="status"] + button');
+  expect(daemon.automationContext).toHaveBeenLastCalledWith({ action: "status", ticket: "ticket" });
+  expect(status.textContent).toBe(t("context.cancelled"));
+  expect(panel.querySelector("fieldset")!.disabled).toBe(false);
+});
+
+it("승인 응답을 기다리며 접어도 완료 결과를 보존하고 숨긴 패널로 초점을 옮기지 않는다", async () => {
+  const daemon = client(), approval = pending();
+  daemon.automationContext.mockResolvedValueOnce(preview("ticket")).mockReturnValueOnce(approval.promise);
+  const { panel, toggle, start, click, status } = mount(daemon);
+  await start();
+  await click("section input");
+  await click("section button");
+  toggle(false);
+  const outside = document.body.appendChild(document.createElement("button"));
+  onTestFinished(() => outside.remove());
+  outside.focus();
+  await act(async () => approval.resolve({ kind: "status", status: "completed" }));
+  expect(document.activeElement).toBe(outside);
+  expect(daemon.automationContext).toHaveBeenCalledTimes(2);
+  toggle(true);
+  expect(status.textContent).toBe(t("context.completed"));
+  expect(panel.querySelector("fieldset")!.disabled).toBe(false);
 });
 
 it.each(["cancel", "summary", "outside"] as const)(
@@ -312,6 +414,7 @@ it("생성 실패 원인은 같은 티켓에서만 읽고 재시도에는 새 �
 it.each([
   ["ai-auth", "context.authFailed"],
   ["ai-rejected", "context.rejected"],
+  ["ai-max-tokens", "context.maxTokens"],
   ["ai-quota", "context.quotaExhausted"],
   [undefined, "context.failed"],
 ] as const)("생성 실패 응답 유실 후 상태 조회로 확인한 원인만 표시한다 (%s)", async (reason, key) => {
@@ -352,6 +455,26 @@ it("미리보기 실패는 오류 상태로 초점을 복구하고 화면 밖으
   expect(status.textContent).toBe(t("context.failed"));
   expect(document.activeElement).toBe(outside);
 });
+
+it.each(["status", "summary", "outside"] as const)(
+  "미리보기가 늦게 완료되면 사용자가 이동한 초점을 존중한다 (%s)", async destination => {
+    const daemon = client(), request = pending();
+    daemon.automationContext.mockReturnValueOnce(request.promise);
+    const { panel, start, status } = mount(daemon);
+    const outside = document.body.appendChild(document.createElement("input"));
+    onTestFinished(() => outside.remove());
+    panel.querySelector<HTMLButtonElement>("fieldset button")!.focus();
+    await start();
+    expect(document.activeElement).toBe(status);
+    const summary = panel.querySelector("summary")!;
+    if (destination === "summary") summary.focus();
+    if (destination === "outside") outside.focus();
+    await act(async () => request.resolve(preview("ready")));
+    expect(panel.querySelector("pre")?.textContent).toContain("ready");
+    expect(document.activeElement).toBe(destination === "status" ? panel.querySelector("h4")
+      : destination === "summary" ? summary : outside);
+  },
+);
 
 it("호환되지 않는 컨텍스트 프로토콜은 업데이트를 안내하고 반복 요청을 막는다", async () => {
   const daemon = client();

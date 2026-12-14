@@ -38,7 +38,8 @@ test("phone: pauses and resumes all auto input once without duplicate taps", asy
     await expect(card.locator(".mobile-automation")).toHaveAttribute("aria-busy", "true");
     await expect.poll(() => page.evaluate(() =>
       typeof (window as unknown as { __releaseAutomation?: () => void }).__releaseAutomation)).toBe("function");
-    await pause.evaluate(button => { button.click(); button.click(); });
+    await card.getByRole("button", { name: "변경 중… · 이 컴퓨터" })
+      .evaluate(button => { button.click(); button.click(); });
     await page.evaluate(() => (window as unknown as { __releaseAutomation: () => void }).__releaseAutomation());
     await expect(card.getByRole("status")).toContainText("모든 자동 전송 일시정지됨");
     const resume = card.getByRole("button", { name: "자동 입력 모두 재개 · 이 컴퓨터" });

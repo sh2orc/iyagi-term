@@ -1473,6 +1473,19 @@ impl DaemonState {
         model: Option<term_core::reservation::ModelKey>,
         max_duration: Option<std::time::Duration>,
     ) -> Result<ModelLease, String> {
+        self.try_acquire_call(waiter, class, model, max_duration)
+            .map_err(|reason| format!("model call deferred ({reason:?})"))
+    }
+
+    /// Same admission with the scheduler's own reason, for callers that must tell a
+    /// temporary wait from a request that can never be scheduled.
+    pub(crate) fn try_acquire_call(
+        &self,
+        waiter: &mut ResourceWaiter,
+        class: ResourceClass,
+        model: Option<term_core::reservation::ModelKey>,
+        max_duration: Option<std::time::Duration>,
+    ) -> Result<ModelLease, term_contracts::snapshot::QueueReason> {
         let priority = match class {
             ResourceClass::Summary => Priority(2),
             ResourceClass::Gateway => Priority(0),
@@ -1484,7 +1497,7 @@ impl DaemonState {
             class,
         });
         let rss = crate::heap_accounting::rss();
-        let lease = if let Some(key) = model {
+        let admission = if let Some(key) = model {
             waiter.acquire_model(key, rss.is_some(), || self.admission_host())
         } else {
             // Gateway model selection happens after reading the body.
@@ -1501,8 +1514,8 @@ impl DaemonState {
                 request
             };
             waiter.acquire(request, || self.admission_host())
-        }
-        .map_err(|reason| format!("model call deferred ({reason:?})"))?;
+        };
+        let lease = admission?;
         if model.is_some() {
             lease.call_outcome(CallOutcome::NotSent);
         }

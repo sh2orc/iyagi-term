@@ -23,6 +23,35 @@ async function prepareReviews(page: Page) {
   });
 }
 
+test("접힌 규칙에서 멈춤은 보이고 승인 바로가기는 검색을 풀고 본문을 계속 보여 준다", async ({ page }) => {
+  await prepareReviews(page);
+  await page.locator(".automation-button").click();
+  const card = page.locator(".automation-rule").first();
+  const toggle = card.locator(".automation-rule-toggle");
+  const body = card.locator("[data-pending-review]");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await toggle.click();
+  await expect(body).toBeHidden();
+  await expect(card.locator(".automation-rule-run")).toBeVisible();
+  const search = page.locator('.automation-side input[type="search"]').first();
+  await search.fill("no matching rule");
+  await page.locator(".automation-review-jump").first().press("Enter");
+  await expect(search).toHaveValue("");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(body).toBeVisible();
+  await expect(body).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".automation-review-jump").first()).toBeFocused();
+  for (const width of [390, 960, 1440]) {
+    await page.setViewportSize({ width, height: 760 });
+    for (const selector of [".automation-body", ".automation-plan", ".automation-status-filters", ".automation-rule-head"]) {
+      const area = page.locator(selector).first();
+      expect(await area.evaluate(el => el.scrollWidth <= el.clientWidth + 1), selector).toBe(true);
+    }
+  }
+  await expect(page.locator("[data-pending-review]")).toHaveCount(2);
+});
+
 test("AI 제안 재생성 B가 먼저 끝나면 A 응답 뒤에도 B만 승인한다", async ({ page }) => {
   await prepareReviews(page);
   const probe = await page.evaluateHandle(async () => {

@@ -43,6 +43,7 @@ for (const change of ["inFlight", "closed"] as const) {
     await page.locator(".automation-button").press("Enter");
     const panel = page.locator(".automation-history-disclosure");
     await panel.locator(":scope > summary").press("Enter");
+    await panel.locator(".automation-history-row .automation-collapse-toggle").click();
     const summary = panel.locator(".automation-history-row summary");
     await summary.press("Enter");
     const retry = panel.getByRole("button", { name: /^이 터미널에서 재실행/ });

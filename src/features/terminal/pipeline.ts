@@ -69,6 +69,16 @@ const REPLAY_STALL_MS = 15000;
 /** 재생 막힘 점검 간격. */
 const REPLAY_STALL_CHECK_MS = 5000;
 /**
+ * 재생 기한 — 진전이 있어도 이만큼을 넘기면 재생이 끝나지 않은 것으로 본다.
+ * 막힘 판정(REPLAY_STALL_MS)은 "한 칸도 못 나아감"만 보므로, 레코드가 계속
+ * 소비되는데 throughSeq가 목표에 닿지 않는 경우(중간 seq 하나가 영영 오지
+ * 않는 등)는 걸리지 않는다. 그 상태로 남으면 pane이 "기록 재생 중…"에 영영
+ * 있고 친 입력도 계속 보관된다. 재생은 예산(살아 있는 세션 8 MiB) 안에서
+ * 보통 수 초면 끝나므로 2분은 정상 재생이 넘기 어려운 상한이다. 기한은 벽시계가
+ * 아니라 점검 틱으로 잰 시간이다 — 앱이 잠든 시간은 세지 않는다.
+ */
+const REPLAY_DEADLINE_MS = 120000;
+/**
  * attach RPC의 클라이언트 쪽 상한. 데몬 RPC 상한(5s)보다 길게 잡는다 — 정상
  * 응답은 언제나 상한 안에 도착해 이기고, 응답을 잃은 attach만 이 상한에
  * 걸려 재시도/실패 경로로 빠져나가게. 없으면 `attaching`이 영원히 풀리지
@@ -192,6 +202,13 @@ export interface PipelineCallbacks {
    * 이 알림을 받아 이 pane을 다시 attach한다(스냅샷 없이 전체 재생).
    */
   onReplayStalled?(): void;
+  /**
+   * 재생이 기한(REPLAY_DEADLINE_MS)을 넘겼다 — 레코드는 계속 소비되는데
+   * throughSeq가 목표에 닿지 않아 live로 넘어가지 못한다. 다시 붙어도 같은
+   * 재생이 되풀이될 수 있으므로 controller는 재접속을 돌리지 않고 실패
+   * 오버레이(재시도 있음)로 끝낸다.
+   */
+  onReplayDeadlineExceeded?(): void;
   onInputBlocked?(): void;
   /**
    * 재생·attach 중에 모아 둘 상한(TYPEAHEAD_MAX_CHARS)이 가득 차 사람의 입력을
@@ -370,6 +387,10 @@ export class SessionPipeline {
   private stallTimer: unknown = null;
   /** 재생이 마지막으로 앞으로 나아간 시각(레코드 소비·스냅샷 조각 완료). */
   private lastProgressAt = 0;
+  /** 이번 epoch에서 재생을 지켜본 누적 시간 — 진행과 무관한 기한의 기준. */
+  private replayWatchedMs = 0;
+  /** 직전 점검 틱의 시각 — 틱 사이의 간격만 기한에 더한다. */
+  private replayTickAt = 0;
   /**
    * 재생·attach 중에 사람이 친 입력 — live가 되면 순서대로 보낸다(typeahead).
    * `broadcast`는 보낼 때 형제 pane에 배분할 입력(키보드·IME)인가: 붙여넣기는
@@ -805,6 +826,10 @@ export class SessionPipeline {
     // 다시 붙어 재생이 이어지는 경우 setMode가 같은 모드라 일찍 돌아오므로
     // 여기서 진행 시각을 갱신해 막힘 판정의 기준을 새 epoch으로 맞춘다.
     this.lastProgressAt = Date.now();
+    // 기한도 새 epoch에서 다시 잰다 — 재접속으로 다시 붙은 재생이 앞 epoch의
+    // 기한을 물려받아 곧바로 끝나지 않게.
+    this.replayWatchedMs = 0;
+    this.replayTickAt = Date.now();
     // 막힘 점검도 새 epoch에서 다시 돈다 — 재생 중 재접속(막힘 회복 포함)은
     // 모드가 그대로 "replay"라 setMode의 시작 지점을 지나치지 않는다.
     this.startStallWatch();
@@ -844,10 +869,27 @@ export class SessionPipeline {
   /** 재생 막힘 점검을 시작한다(이미 돌고 있으면 다시 스케줄하지 않는다). */
   private startStallWatch(): void {
     if (this.stallTimer !== null) return;
+    // 새로 시작하는 점검의 기준 시각 — 멈췄다가 다시 도는 사이의 시간은 기한에 넣지 않는다.
+    this.replayTickAt = Date.now();
     const tick = (): void => {
       this.stallTimer = null;
       if (this.disposed || this.mode !== "replay") return;
-      if (Date.now() - this.lastProgressAt >= REPLAY_STALL_MS) {
+      const now = Date.now();
+      // 관측한 틱 간격만 기한에 더한다(한 틱에 최대 두 번분) — 앱이 잠들어 있던
+      // 시간은 기한에 넣지 않는다. 깨어난 직후 첫 틱이 정상 재생 중인 pane을
+      // 실패로 끝내지 않게(그 경우는 아래 막힘 판정이 재접속으로 되살린다).
+      this.replayWatchedMs += Math.min(Math.max(now - this.replayTickAt, 0), REPLAY_STALL_CHECK_MS * 2);
+      this.replayTickAt = now;
+      // 기한은 진행과 무관한 상한이라 막힘 판정보다 먼저 본다. 둘 다 걸린 틱에
+      // 두 알림이 나가면 실패로 끝낸 pane을 재접속 경로가 되살릴 수 있으므로
+      // 기한이 이기면 막힘 알림은 내지 않는다.
+      if (this.replayWatchedMs >= REPLAY_DEADLINE_MS) {
+        this.callbacks.onReplayDeadlineExceeded?.();
+        // 콜백이 pipeline을 치웠으면(실패 오버레이로 끝냄) 더 돌지 않는다. 그대로
+        // 남았으면(콜백이 pane을 못 찾은 경우) 다음 틱에 다시 알린다 — 조용히
+        // "기록 재생 중…"에 남지 않게.
+        if (this.disposed || this.stallTimer !== null) return;
+      } else if (Date.now() - this.lastProgressAt >= REPLAY_STALL_MS) {
         // 알린 뒤에도 점검을 잇는다 — controller가 재시도 횟수(strikes)를 세어
         // 실패 오버레이로 끝내므로, 회복이 조용히 실패해도(재시도가 이미 걸린
         // attach에 묶여 아무 일도 하지 않으면) 와치독이 계속 알린다.

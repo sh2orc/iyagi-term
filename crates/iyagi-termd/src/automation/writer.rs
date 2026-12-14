@@ -784,7 +784,7 @@ by a colon and a one-line summary.";
 const KEEP_WORKING: &str = "The user selected continuous work. Choose a concrete remaining \
 step within the goal. Never expand the scope.";
 const NO_STEP: &str = "When neither completion nor a new action is supported and no focused \
-observation remains to request, set next to NO_STEP to await new terminal output.";
+observation remains to request, set next to NO_STEP. FULL ACCESS continuous work retries it every minute.";
 /// 모델이 `HOLD`로 답했을 때 다시 묻는 말.
 const NO_HOLD: &str = "Do not wait for the user: they are away and want the work to keep \
 moving. Decide for them where needed and reply according to the configured completion policy.";
@@ -864,18 +864,22 @@ impl Trace<'_> {
                 if !(self.keep_going)() || !(self.can_send)() {
                     return Err(Failure::interrupted());
                 }
-                match state.acquire_call(
+                match state.try_acquire_call(
                     &mut waiter,
                     term_core::reservation::ResourceClass::Writer,
                     Some(profile),
                     Some(self.timeout),
                 ) {
                     Ok(lease) => break Some(lease),
+                    // 영원히 예약될 수 없는 요청은 기다려도 소용없다 — 오류로 알린다.
+                    Err(term_contracts::snapshot::QueueReason::ResourceUnschedulable) => {
+                        return Err(Failure::transient(UNSCHEDULABLE))
+                    }
                     Err(_) if started.elapsed() < Duration::from_secs(2) => {
                         std::thread::sleep(Duration::from_millis(50));
                     }
-                    Err(_) if slo.configured() => return Err(Failure::admission()),
-                    Err(_) => return Err(Failure::transient("local resources busy")),
+                    // 기다려도 풀리지 않은 로컬 자원 한도는 공급자 오류가 아니다.
+                    Err(_) => return Err(Failure::admission()),
                 }
             }
         } else {
@@ -951,13 +955,16 @@ impl Trace<'_> {
         }
         if let Err(failure) = &mut reply {
             // Never put an upstream body, credentials or a redirect location in rule history.
-            failure.message = match outcome {
-                Outcome::Timeout => "AI request timed out",
-                Outcome::Authentication => "check the provider credentials",
-                Outcome::RateLimit => "provider rate limit reached",
-                Outcome::Unavailable => "provider temporarily unavailable",
-                Outcome::Rejected => "provider rejected the request",
-                _ => "no usable provider response",
+            failure.message = match failure.kind {
+                FailureKind::RejectedMaxTokens => "provider rejected max_tokens",
+                _ => match outcome {
+                    Outcome::Timeout => "AI request timed out",
+                    Outcome::Authentication => "check the provider credentials",
+                    Outcome::RateLimit => "provider rate limit reached",
+                    Outcome::Unavailable => "provider temporarily unavailable",
+                    Outcome::Rejected => "provider rejected the request",
+                    _ => "no usable provider response",
+                },
             }
             .into();
         }
@@ -1112,7 +1119,7 @@ impl Trace<'_> {
                     return Ok(Some((crate::state::ModelLease::new(lease, rss), index)));
                 }
                 Err(term_contracts::snapshot::QueueReason::ResourceUnschedulable) => {
-                    return Err(Failure::admission())
+                    return Err(Failure::transient(UNSCHEDULABLE))
                 }
                 Err(_) if started.elapsed() < Duration::from_secs(2) => {
                     std::thread::sleep(Duration::from_millis(50))
@@ -2053,6 +2060,8 @@ pub(crate) enum FailureKind {
     /// 요청을 받지 않는다(주소·모델·결제 문제 — 400·402·404·422 …)
     /// — 사람이 연결을 고쳐야 한다.
     Rejected,
+    /// 제공자가 구조화된 응답에서 `max_tokens` 파라미터를 명시적으로 거절했다.
+    RejectedMaxTokens,
 }
 
 impl Failure {
@@ -2094,9 +2103,10 @@ impl Failure {
     fn outcome(&self) -> Outcome {
         match self.kind {
             FailureKind::Auth => Outcome::Authentication,
-            FailureKind::Rejected | FailureKind::QuotaExhausted | FailureKind::BudgetExhausted => {
-                Outcome::Rejected
-            }
+            FailureKind::Rejected
+            | FailureKind::RejectedMaxTokens
+            | FailureKind::QuotaExhausted
+            | FailureKind::BudgetExhausted => Outcome::Rejected,
             FailureKind::RateLimited(_) => Outcome::RateLimit,
             FailureKind::Transient if self.circuit => Outcome::CircuitOpen,
             FailureKind::Transient if self.timeout => Outcome::Timeout,
@@ -2104,10 +2114,15 @@ impl Failure {
             _ => Outcome::InvalidResponse,
         }
     }
-    fn admission() -> Self {
+    pub(super) fn admission() -> Self {
         let mut failure = Self::transient("local dispatch limits deferred this provider");
         failure.admission = true;
         failure
+    }
+
+    /// 로컬 자원 한도가 이 호출을 미뤘다 — 공급자 오류가 아니다.
+    pub(super) fn is_admission(&self) -> bool {
+        self.admission
     }
 
     fn may_fallback(&self) -> bool {
@@ -2138,6 +2153,8 @@ const RETRY_AFTER_MAX: Duration = Duration::from_secs(60 * 60);
 const POOL_IDLE: Duration = Duration::from_secs(60);
 /// 답에 내용이 없을 때.
 const NO_CONTENT: &str = "the API answer has no choices[0].message.content";
+/// 로컬 스케줄러가 이 모델 호출을 영영 받을 수 없다(예산 초과·시간 제한 0).
+const UNSCHEDULABLE: &str = "local scheduler cannot admit this model call";
 
 /// chat completions를 한 번 부르고 답 JSON을 돌려준다. 오류 문구는 사람이 읽는 한 줄이다
 /// (키는 가린다).
@@ -2442,9 +2459,21 @@ fn status_failure(
         }
         408 | 409 | 425 => Failure::transient(message).retryable(),
         _ if status.is_server_error() => Failure::transient(message).retryable(),
+        _ if status.is_client_error() && rejects_max_tokens(body) => {
+            Failure::new(FailureKind::RejectedMaxTokens, message)
+        }
         _ if status.is_client_error() => Failure::new(FailureKind::Rejected, message),
         _ => Failure::transient(message),
     }
+}
+
+fn rejects_max_tokens(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).is_ok_and(|value| {
+        ["/error/param", "/param"]
+            .iter()
+            .filter_map(|pointer| value.pointer(pointer).and_then(Value::as_str))
+            .any(|param| param == "max_tokens")
+    })
 }
 
 /// 429가 잦은 요청이 아니라 크레딧·한도가 다 떨어졌다는 뜻인가(OpenAI `insufficient_quota`).
@@ -3188,9 +3217,45 @@ Tests:  12 passed
                 ))
             })
             .unwrap_err();
-            assert_eq!(failure.kind, FailureKind::Rejected);
+            assert_eq!(failure.kind, FailureKind::RejectedMaxTokens);
             assert!(!failure.may_fallback());
             assert_eq!(requests, 1);
+        }
+    }
+
+    #[test]
+    fn max_tokens_rejection_keeps_only_its_safe_structured_cause() {
+        for (body, kind, message) in [
+            (
+                r#"{"error":{"param":"max_tokens","message":"unsupported parameter: private-detail"}}"#,
+                FailureKind::RejectedMaxTokens,
+                "provider rejected max_tokens",
+            ),
+            (
+                r#"{"error":{"param":"model","message":"max_tokens is private-detail"}}"#,
+                FailureKind::Rejected,
+                "provider rejected the request",
+            ),
+        ] {
+            let (base, server) = serve_seq(&[("400 Bad Request", body)]);
+            let dir = tempfile::tempdir().unwrap();
+            let store = super::super::providers::Store::open(dir.path());
+            let rule = AutomationId::generate();
+            let failure = tracked_compose(
+                &store,
+                (&rule, uuid::Uuid::new_v4(), None),
+                None,
+                &endpoint_at(&base, None),
+                &input("", &[]),
+                &|| true,
+                &|| true,
+            )
+            .err()
+            .expect("rejected request");
+            assert_eq!(server.join().unwrap().len(), 1);
+            assert_eq!(failure.kind, kind);
+            assert_eq!(failure.message, message);
+            assert!(!failure.message.contains("private-detail"));
         }
     }
 
@@ -3592,6 +3657,14 @@ Tests:  12 passed
         assert!(Failure::transient("timeout").timed_out().may_fallback());
         assert!(Failure::circuit(1000).may_fallback());
         assert!(normalize_base_url("https://user:pass@host/v1").is_err());
+    }
+
+    #[test]
+    fn a_local_refusal_is_not_a_provider_failure() {
+        assert!(Failure::admission().is_admission());
+        assert!(!Failure::transient("provider unavailable").is_admission());
+        assert!(!Failure::circuit(1_000).is_admission());
+        assert!(!Failure::interrupted().is_admission());
     }
 
     #[test]

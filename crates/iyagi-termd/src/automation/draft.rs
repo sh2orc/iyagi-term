@@ -157,7 +157,11 @@ impl Applying {
             .unwrap_or_else(|p| p.into_inner())
             .insert(token.to_owned())
         {
-            return Err(RpcError::new(ErrorCode::Busy, "draft insert pending"));
+            return Err(rejected(
+                ErrorCode::Busy,
+                "draft insert pending",
+                "automation_draft_pending",
+            ));
         }
         Ok(Self(token.to_owned()))
     }
@@ -500,7 +504,11 @@ fn resolve_live(
         ));
     }
     if retryable {
-        return Err(RpcError::new(ErrorCode::Busy, "draft insert not queued"));
+        return Err(rejected(
+            ErrorCode::Busy,
+            "draft insert not queued",
+            "automation_draft_not_queued",
+        ));
     }
     if !written {
         return Err(changed());

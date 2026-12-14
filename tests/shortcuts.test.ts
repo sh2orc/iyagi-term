@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  bindingLabel,
   keyEvent,
   mapShortcut,
+  shortcutHint,
   validateShortcutOverrides,
   type ShortcutContext,
 } from "../src/features/terminal/shortcuts";
@@ -200,11 +200,12 @@ describe("Windows의 meta(Win 키) — W3 #9", () => {
     expect(validateShortcutOverrides({ copy: binding("KeyX", { ctrl: true, shift: true }) }, "linux")).toEqual([]);
   });
 
-  it("bindingLabel은 meta를 플랫폼 이름으로 부른다", () => {
-    const b = binding("KeyX", { meta: true, shift: true });
-    expect(bindingLabel(b, "darwin")).toBe("Cmd+Shift+X");
-    expect(bindingLabel(b, "windows")).toBe("Win+Shift+X");
-    expect(bindingLabel(b, "linux")).toBe("Super+Shift+X");
-    expect(bindingLabel(binding("Digit0", { ctrl: true }), "windows")).toBe("Ctrl+0");
+  it("재정의한 조합의 라벨도 meta를 플랫폼 이름으로 부른다", () => {
+    const override = { copy: binding("KeyX", { meta: true, shift: true }) };
+    expect(shortcutHint("copy", "darwin", override)).toBe("⇧⌘X");
+    expect(shortcutHint("copy", "windows", override)).toBe("Win+Shift+X");
+    expect(shortcutHint("copy", "linux", override)).toBe("Super+Shift+X");
+    expect(shortcutHint("copy", "windows", { copy: binding("Digit0", { ctrl: true }) })).toBe("Ctrl+0");
+    expect(shortcutHint("copy", "darwin", { copy: "pass" })).toBeNull();
   });
 });

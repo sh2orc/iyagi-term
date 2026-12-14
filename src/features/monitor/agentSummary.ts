@@ -26,7 +26,7 @@ export interface AgentSummary {
 }
 
 export function summarizeAgents(
-  panes: Iterable<Pick<PaneMeta, "phase" | "agent" | "sessionId">>,
+  panes: Iterable<Pick<PaneMeta, "phase" | "agent" | "sessionId" | "mcodeActivity">>,
   activeSessions: ReadonlySet<string>,
 ): AgentSummary {
   const kinds = new Map<string, AgentKindCount>();
@@ -44,6 +44,7 @@ export function summarizeAgents(
     const activity = resolveAgentActivity(
       pane.agent,
       typeof pane.sessionId === "string" && activeSessions.has(pane.sessionId),
+      pane.mcodeActivity ?? null,
     );
     if (activity === "working") working += 1;
     else if (activity === "waiting") waiting += 1;

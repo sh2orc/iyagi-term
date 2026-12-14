@@ -107,6 +107,17 @@ describe("탭 막대 tablist", () => {
     expect(useWorkbenchStore.getState().activeTabId).toBe(activeId);
   });
 
+  it("활성 탭과 콘텐츠 패널을 양방향으로 연결하고 전환 뒤에도 유지한다", async () => {
+    const tabs = await mountTabs(2);
+    const panel = () => host.querySelector<HTMLElement>('[role="tabpanel"]');
+    expect(tabs[0].getAttribute("aria-controls")).toBe(panel()?.id);
+    expect(panel()?.getAttribute("aria-labelledby")).toBe(tabs[0].id);
+
+    act(() => tabs[1].click());
+    expect(tabs[1].getAttribute("aria-controls")).toBe(panel()?.id);
+    expect(panel()?.getAttribute("aria-labelledby")).toBe(tabs[1].id);
+  });
+
   it("조합 키(⌘·Ctrl·Shift·Alt)가 붙은 화살표는 탭 이동이 아니다 — 앱 단축키 몫으로 남긴다", async () => {
     const tabs = await mountTabs(2);
     tabs[0].focus();

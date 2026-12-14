@@ -14,7 +14,7 @@ export function AutonomyToggle({ kind, description = false, disabled = false }: 
   const setAutonomy = usePreferences((s) => s.setCliAutonomy);
   if (!supportsAutonomy(kind)) return null;
   const setting = `${kind}FullAutonomy`;
-  const note = t(`settings.item.${setting}.description`);
+  const note = t(`settings.item.${setting}.${description ? "description" : "compact"}`);
   return (
     <div className="cli-autonomy" data-setting-id={setting}>
       <label className="cli-autonomy-label" htmlFor={id}>

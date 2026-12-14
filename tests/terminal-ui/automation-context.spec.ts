@@ -130,6 +130,10 @@ test("승인 대기 중 키보드로 취소하고 응답 유실 뒤 상태를 �
     const send = client.automationContext!.bind(client);
     let release!: () => void;
     const hold = new Promise<void>(resolve => { release = resolve; });
+    let releaseCancel!: () => void;
+    const holdCancel = new Promise<void>(resolve => { releaseCancel = resolve; });
+    let releaseStatus!: () => void;
+    const holdStatus = new Promise<void>(resolve => { releaseStatus = resolve; });
     const tickets: string[] = [];
     const actions: string[] = [];
     const outcomes: string[] = [];
@@ -143,11 +147,13 @@ test("승인 대기 중 키보드로 취소하고 응답 유실 뒤 상태를 �
       actions.push(request.action + "-" + index);
       if (request.action === "approve" && index === 0) await hold;
       const result = await send(request);
+      if (request.action === "cancel") await holdCancel;
+      if (request.action === "status") await holdStatus;
       if (request.action === "cancel") throw Error("lost cancellation response");
       if (request.action === "approve" && result.kind === "status") outcomes.push(result.status);
       return result;
     };
-    return { release, actions, outcomes };
+    return { release, releaseCancel, releaseStatus, actions, outcomes };
   });
   await page.locator(".automation-button").press("Enter");
   const panel = page.locator(".context-review");
@@ -164,9 +170,15 @@ test("승인 대기 중 키보드로 취소하고 응답 유실 뒤 상태를 �
   await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
   await expect(panel.getByRole("button", { name: "요청 취소" })).toBeFocused();
   await page.keyboard.press("Enter");
+  await expect(status).toContainText("취소 결과를 확인하고 있습니다");
+  await expect(status).toBeFocused();
+  await gate.evaluate(g => g.releaseCancel());
   await expect(status).toContainText("응답이 끊겼습니다");
   await expect(preview).toBeDisabled();
   await panel.getByRole("button", { name: "전송 상태 확인" }).press("Enter");
+  await expect(status).toContainText("요청 상태를 확인하고 있습니다");
+  await expect(status).toBeFocused();
+  await gate.evaluate(g => g.releaseStatus());
   await expect(status).toContainText("취소했습니다");
   await preview.press("Enter");
   await expect(confirm).not.toBeChecked();
@@ -335,6 +347,89 @@ async function openRealContext(page: Page, dir: string, config: { base_url: stri
   await panel.locator("summary").first().press("Enter");
   return panel;
 }
+
+test("실제 데몬 요청은 패널을 접고 승인한 뒤 실행 중 취소 응답이 유실되어도 다시 열어 확인한다", async ({ page }) => {
+  test.skip(!process.env.IYAGI_TEST_DAEMON, "requires the real daemon");
+  test.setTimeout(45_000);
+  const dir = await mkdtemp(join(tmpdir(), "iyagi-context-cancel-"));
+  const daemon = startTestDaemon(dir);
+  const exit = once(daemon, "exit");
+  let calls = 0;
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const ai = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain */ }
+    calls++;
+    await hold;
+    if (!res.destroyed) res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "late reply" } }] }));
+  });
+  try {
+    ai.listen(0, "127.0.0.1");
+    await once(ai, "listening");
+    const address = ai.address();
+    if (!address || typeof address === "string") throw Error("missing local endpoint");
+    await expect.poll(async () => (await rpc(dir, "automation.list", {}).catch(() => null))?.result?.rules,
+      { timeout: 15_000 }).toEqual([]);
+    const launch = await rpc(dir, "workload.launch", {
+      request_id: randomUUID(), profile_id: randomUUID(), cwd: dir, program: "/bin/sh", argv: ["-i"],
+      env_overrides: { ENV: "/dev/null", HISTFILE: "/dev/null", PS1: "LOCAL> " },
+      mode: "shell", cols: 80, rows: 24, priority: 1,
+      policy: { reservation_bytes: "1048576", cpu_slots: 1, enforcement: "observe" },
+    });
+    expect(launch.result?.state).toBe("RUNNING");
+    const panel = await openRealContext(page, dir, { base_url: `http://127.0.0.1:${address.port}/v1`, model: "local-review" });
+    await page.evaluate(() => {
+      const client = window.__mockDaemon!.client;
+      const send = client.automationContext!.bind(client);
+      const trace: { action: string; ticket: string; status: string }[] = [];
+      (window as unknown as { contextTrace: typeof trace }).contextTrace = trace;
+      client.automationContext = async request => {
+        const result = await send(request);
+        if (request.action !== "preview" && result.kind === "status") {
+          trace.push({ action: request.action, ticket: request.ticket, status: result.status });
+        }
+        if (request.action === "cancel" && result.kind === "status" && result.status === "cancelled") {
+          throw Error("simulated lost cancel reply");
+        }
+        return result;
+      };
+    });
+    const summary = panel.locator("summary").first();
+    const preview = panel.getByRole("button", { name: "전송 내용 미리보기" });
+    await preview.click();
+    await expect(panel.locator("pre")).toBeVisible();
+    await summary.click();
+    await summary.click();
+    await expect(panel.locator("pre")).toHaveCount(0);
+    await preview.click();
+    await panel.getByLabel("제공자와 전송 내용을 확인했습니다").check();
+    await panel.getByRole("button", { name: "승인하고 AI에 한 번 전송" }).click();
+    await expect(panel.getByRole("status")).toContainText("AI 응답 대기 중", { timeout: 10_000 });
+    await expect.poll(() => calls).toBe(1);
+    await panel.getByRole("button", { name: "요청 취소" }).click();
+    await expect(panel.getByRole("status")).toContainText("응답이 끊겼습니다");
+    await summary.click();
+    await summary.click();
+    await expect(panel.getByRole("status")).toContainText("응답이 끊겼습니다");
+    await panel.getByRole("button", { name: "전송 상태 확인" }).click();
+    await expect(panel.getByRole("status")).toContainText("요청을 취소했습니다");
+    const trace = await page.evaluate(() => (window as unknown as {
+      contextTrace: { action: string; ticket: string; status: string }[];
+    }).contextTrace);
+    const cancel = trace.filter(entry => entry.action === "cancel").at(-1);
+    expect(cancel).toMatchObject({ status: "cancelled" });
+    expect(trace.at(-1)).toEqual({ action: "status", ticket: cancel!.ticket, status: "cancelled" });
+    release();
+    await expect(page.locator(".automation-review-text")).toHaveCount(0);
+    expect(calls).toBe(1);
+  } finally {
+    release();
+    daemon.kill();
+    await exit;
+    ai.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("실제 데몬에서 AI 생성 실패 429를 안내하고 새 미리보기 승인 후에만 다시 요청한다", async ({ page, browserName }) => {
   test.skip(!process.env.IYAGI_TEST_DAEMON, "requires the real daemon");

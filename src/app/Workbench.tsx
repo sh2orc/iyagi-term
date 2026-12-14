@@ -403,6 +403,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
           ? resolveAgentActivity(
               pane.agent,
               typeof pane.sessionId === "string" && useTerminalActivity.getState().sessions.has(activitySessionKey(pane.hostId, pane.sessionId)),
+              pane.mcodeActivity ?? null,
             )
           : null;
       const prefix = activity === "working" ? "● " : activity === "waiting" ? "◌ " : "";
@@ -821,6 +822,7 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
           </nav>
           <div className="top-actions">
             <NotificationBell />
+            <CommandPaletteButton platform={platform} />
             <BroadcastToggle />
             <LayoutEditorButton platform={platform} />
             <AutomationButton />
@@ -843,7 +845,13 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
         {props.hosts ? <HostStatusBar manager={props.hosts} /> : null}
         <div className="workbench-main">
           {missionCreate ? <Suspense fallback={loading}><MissionCreateSidebar /></Suspense> : null}
-          <div className="split-scroll" ref={splitScrollRef}>
+          <div
+            className="split-scroll"
+            ref={splitScrollRef}
+            role={activeTab ? "tabpanel" : undefined}
+            id={activeTab ? `tabpanel-${activeTab.id}` : undefined}
+            aria-labelledby={activeTab ? `tab-${activeTab.id}` : undefined}
+          >
             <Suspense fallback={loading}>
               {activeTab?.kind === "terminal" && activeTab.root ? (
                 <SplitContainer tabId={activeTab.id} />
@@ -1004,7 +1012,6 @@ function EmptyProject(): JSX.Element {
           {t("app.empty.managedRun")}
         </button>
       </div>
-      <EmptyMissionCard />
       <div className="empty-quickstart">
         <h3>{t("app.empty.cliSection")}</h3>
         <p className="muted">{t("app.empty.cliHint")}</p>
@@ -1043,6 +1050,7 @@ function EmptyProject(): JSX.Element {
           </div>
         )}
       </div>
+      <EmptyMissionCard />
     </div>
   );
 }
@@ -1144,6 +1152,29 @@ function EmptyMissionCard(): JSX.Element | null {
         </button>
       </div>
     </section>
+  );
+}
+
+function CommandPaletteButton({ platform }: { platform: Platform }): JSX.Element {
+  const { t } = useI18n();
+  const overrides = usePreferences((s) => s.shortcutOverrides);
+  const label = t("palette.aria");
+  const hint = shortcutHint("palette", platform, overrides);
+  return (
+    <button
+      type="button"
+      className="command-palette-button icon-button"
+      aria-label={label}
+      aria-haspopup="dialog"
+      title={hint ? `${label} (${hint})` : label}
+      data-testid="command-palette-button"
+      onClick={() => useWorkbenchStore.getState().openModal({ kind: "palette" })}
+      onMouseDown={(event) => event.preventDefault()}
+    >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z" />
+      </svg>
+    </button>
   );
 }
 

@@ -45,12 +45,16 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
   const [failureCode, setFailureCode] = useState<string>();
   const [confirmed, setConfirmed] = useState(false);
   const [active, setActive] = useState<Review["active"]>();
+  const [open, setOpen] = useState(false);
   const busy = active !== undefined;
   const panel = useRef<HTMLDetailsElement>(null);
   const review = useRef<Review>({});
   const title = useRef<HTMLHeadingElement>(null);
   const status = useRef<HTMLParagraphElement>(null);
+  const previewButton = useRef<HTMLButtonElement>(null);
+  const focusPreview = useRef(false);
   const cancelButton = useRef<HTMLButtonElement>(null);
+  const statusButton = useRef<HTMLButtonElement>(null);
   const restoreStatus = useRef(false);
   const target = rule.targets.find(x => x.session_id === session);
   const pending = phase === "queued" || phase === "sending";
@@ -67,6 +71,7 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
   }, [client]);
 
   function clearReview(next: Phase = "idle") {
+    focusPreview.current = false;
     setActive(undefined);
     setFailureCode(undefined);
     setPreview(undefined);
@@ -83,15 +88,20 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
   }, [retire, rule.rule_id, rule.rule_revision, target?.session_id]);
 
   useLayoutEffect(() => {
-    if (phase === "ready" && panel.current?.open) title.current?.focus();
+    if (phase !== "ready") return;
+    if (focusPreview.current && panel.current?.open && document.activeElement === status.current) {
+      title.current?.focus();
+    }
+    focusPreview.current = false;
   }, [preview, phase]);
 
   useLayoutEffect(() => {
+    if (!panel.current?.open) return;
     if (active !== "approve" && (busy || !restoreStatus.current)) return;
     restoreStatus.current = false;
     const focused = document.activeElement;
     if (focused === document.body || panel.current?.contains(focused)) status.current?.focus();
-  }, [active, busy, phase]);
+  }, [active, busy, phase, open]);
 
   const applyStatus = useCallback((result: Extract<AutomationContextResult, { kind: "status" }>) => {
     const { status } = result;
@@ -107,7 +117,7 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
 
   // Polling only reads status. A late poll cannot replace a cancellation.
   useEffect(() => {
-    if (!preview || !pending || !client?.automationContext || busy) return;
+    if (!open || !preview || !pending || !client?.automationContext || busy) return;
     const owner = review.current;
     let retired = false;
     const current = () => !retired && owner === review.current && !owner.active && panel.current?.open;
@@ -124,7 +134,7 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
     };
     timer = setTimeout(poll, 450);
     return () => { retired = true; clearTimeout(timer); };
-  }, [preview, pending, client, busy, applyStatus]);
+  }, [open, preview, pending, client, busy, applyStatus]);
   useEffect(() => {
     if (!preview || phase !== "ready") return;
     const owner = review.current;
@@ -147,9 +157,16 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
     if (action === "preview") {
       if (disabled || frozen) return;
       reset();
+      focusPreview.current = document.activeElement === previewButton.current;
+      if (focusPreview.current) status.current?.focus({ preventScroll: true });
     }
     const owner = review.current;
-    const current = () => owner === review.current && panel.current?.open;
+    const current = () => owner === review.current;
+    // 곧 비활성화될 버튼에서 상태 안내로 옮겨 키보드 위치를 유지한다.
+    if ((action === "cancel" && document.activeElement === cancelButton.current)
+      || (action === "status" && document.activeElement === statusButton.current)) {
+      status.current?.focus({ preventScroll: true });
+    }
     owner.active = action;
     setActive(action);
     setConfirmed(false);
@@ -174,6 +191,7 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
       } else throw Error();
     } catch (error) {
       if (!current()) return;
+      if (action === "preview") focusPreview.current = false;
       restoreStatus.current = true;
       const code = error instanceof RpcClientError && error.details?.reason_code;
       setPhase(code === "context_incompatible" ? "unsupported"
@@ -188,7 +206,11 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
     }
   }
   return <details className="context-review" ref={panel} onToggle={event => {
-    if (event.target === event.currentTarget && !event.currentTarget.open) reset();
+    if (event.target !== event.currentTarget) return;
+    const isOpen = event.currentTarget.open;
+    setOpen(isOpen);
+    if (!isOpen && !pending && phase !== "unknown" && !canInterrupt(review.current.active)
+      && review.current.active !== "cancel") reset();
   }}>
     <summary>{t("context.open")}</summary>
     <p>{t("context.hint")} {t("context.dismiss")}</p>
@@ -224,7 +246,7 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
             onChange={e => setRates(rates.map((s, j) => i === j ? e.target.value : s))} />
         </label>)}
       </details>
-      <button type="button" disabled={disabled || phase === "unsupported"} aria-describedby={retry ? id + "-status" : undefined}
+      <button ref={previewButton} type="button" disabled={disabled || phase === "unsupported"} aria-describedby={retry ? id + "-status" : undefined}
         onClick={() => void run("preview")}>
         {t(retry ? "context.retry" : "context.preview")}
       </button>
@@ -244,8 +266,9 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
         {t("context.approve")}
       </button>
     </section>}
-    <p id={id + "-status"} tabIndex={-1} role="status" aria-atomic="true" ref={status}>
+    <p id={id + "-status"} tabIndex={-1} role="status" aria-live="polite" aria-atomic="true" ref={status}>
       {active === "approve" ? t("context.approving") : active === "cancel" ? t("context.cancelling")
+        : active === "status" ? t("context.checking")
         : phase === "failed" ? contextFailureText(failureCode, t) ?? t("context.failed")
         : phase !== "idle" && t("context." + phase)}
     </p>
@@ -254,7 +277,7 @@ export function ContextReview({ client, rule, labelFor, blocked }: {
       clearReview("cancelled");
       status.current?.focus();
     }}>{t("context.cancel")}</button>}
-    {phase === "unknown" && <button type="button" disabled={busy} onClick={() => void run("status")}>{t("context.status")}</button>}
+    {phase === "unknown" && <button ref={statusButton} type="button" disabled={busy} onClick={() => void run("status")}>{t("context.status")}</button>}
     {preview && (phase === "ready" || frozen) && <button ref={cancelButton} type="button"
       disabled={busy && !canInterrupt(active)} onClick={() => void run("cancel")}>
       {t("context.cancel")}

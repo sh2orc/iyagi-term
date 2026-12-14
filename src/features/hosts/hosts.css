@@ -56,13 +56,13 @@
 .host-state[data-active="true"] { background: color-mix(in srgb, var(--ok) 10%, transparent); color: var(--ok); }
 .mobile-home .hosts-card button { min-height: 44px; }
 .mobile-home .hosts-card summary { padding: 6px 0; }
-.hosts-status { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 2px 12px; color: var(--muted); font-size: 10px; }
+.hosts-status { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 2px 12px; color: var(--fg-muted); font-size: 10px; }
 .hosts-status > span { min-width: 0; overflow-wrap: anywhere; }
 .host-connected { color: var(--success, #3aa981); }
 .host-disconnected { color: var(--warning, #d98e32); }
 .host-select { max-width: 132px; min-height: 30px; margin-right: 6px; }
 .host-select-control { display: inline-flex; flex-direction: column; align-items: flex-start; min-width: 0; max-width: min(100%, 22rem); }
-.host-select-detail { max-width: 100%; overflow-wrap: anywhere; color: var(--muted); font-size: 11px; line-height: 1.35; }
+.host-select-detail { max-width: 100%; overflow-wrap: anywhere; color: var(--fg-muted); font-size: 11px; line-height: 1.35; }
 /* 상단 줄(높이 40px)에는 길이가 변하는 글을 두지 않는다 — 탭 막대가 0px까지 눌리고 단추가 창 밖으로 나갔다.
    고른 원격 호스트의 설명은 선택 칸 아래에 띄워 그 칸을 쓰는 동안(초점·마우스)만 보이고, 자동 배치 결과는
    화면에 토스트로 알리므로 낭독용으로만 남긴다. */
@@ -74,8 +74,8 @@
    기본값(이 컴퓨터)은 아이콘만 남기고, 다른 값은 어디에 열리는지 알아야 하므로 이름을 남긴다. */
 .host-select-icon { display: none; }
 @media (max-width: 780px) {
-  .top-bar .top-actions { gap: 4px; }
-  .top-actions .host-select { max-width: 96px; margin-right: 2px; }
+  .top-bar .top-actions { gap: 2px; }
+  .top-actions .host-select { max-width: 92px; margin-right: 2px; }
   .top-actions .is-local .host-select { flex: 1 0 26px; width: 28px; min-height: 0; padding: 0; appearance: none; border: 1px solid var(--border); border-radius: 4px; }
   .top-actions .is-local .host-select:hover { border-color: var(--accent); }
   .top-actions .is-local .host-select-icon { position: absolute; top: 1px; left: 1px; display: block; width: 26px; height: calc(100% - 2px); padding: 4px 5px; border-radius: 3px; background: var(--bg-elevated); pointer-events: none; }

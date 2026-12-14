@@ -8,6 +8,7 @@ import type { DaemonClient } from "../daemon/client";
 import type { AgentStatus } from "../../generated/AgentStatus";
 import { usePreferences } from "../../store/preferences";
 import { useWorkbenchStore, type PaneMeta } from "../../store/workbenchStore";
+import { useNotificationStore } from "../notifications/notificationStore";
 import { SessionController, type ControllerDeps } from "./sessionController";
 import type { TerminalRegistry } from "./registry";
 
@@ -77,6 +78,7 @@ function setup(deps: Partial<ControllerDeps> = {}) {
   useWorkbenchStore.setState({ panes: { a: pane("a"), b: pane("b") } });
   return controller as unknown as {
     handleOutputText(leafId: string, sessionId: string, text: string): void;
+    trackMcodeStatus(leafId: string, sessionId: string, text: string, live?: boolean): void;
     clearMcodeStatus(leafId: string, sessionId: string | null): void;
     refreshPaneAgents(): void;
     loadReplaySnapshot(leafId: string, sessionId: string, terminal: unknown, finished?: boolean): Promise<unknown>;
@@ -88,6 +90,7 @@ function setup(deps: Partial<ControllerDeps> = {}) {
 
 afterEach(() => {
   useWorkbenchStore.setState({ panes: {} });
+  useNotificationStore.setState({ items: [] });
 });
 
 describe("SessionController mcode 상태줄 추적", () => {
@@ -252,5 +255,55 @@ describe("SessionController mcode 상태줄 추적", () => {
     // 확인이 내려간 뒤에는 세그먼트 없는 상태줄을 다시 읽지 않는다.
     controller.handleOutputText("a", "session-a", aloneStatusLine("M4", "max"));
     expect(useWorkbenchStore.getState().panes.a.mcodeStatus).toBeNull();
+  });
+});
+
+describe("SessionController mcode 상태 보고(OSC 7501)", () => {
+  const ESC = String.fromCharCode(0x1b);
+  const programStatus = (payload: string): string => `${ESC}]7501;${payload}${ESC}${String.fromCharCode(0x5c)}`;
+  const items = () => useNotificationStore.getState().items;
+
+  it("blocked가 되면 마커가 확인 대기가 되고 알림센터에 종류와 함께 오른다", () => {
+    const controller = setup();
+    controller.handleOutputText("a", "session-a", programStatus("state=blocked:kind=permission:app=mcode"));
+    expect(useWorkbenchStore.getState().panes.a.mcodeActivity).toBe("waiting");
+    expect(items()).toHaveLength(1);
+    expect(items()[0]).toMatchObject({
+      kind: "intervention", interventionKind: "permission", sessionId: "session-a",
+      awaitingVisit: true, awaitingAnswer: true,
+    });
+  });
+
+  it("답을 받아 working이 되면 마커가 작업 중으로 바뀌고 대기 알림이 내려간다", () => {
+    const controller = setup();
+    controller.handleOutputText("a", "session-a", programStatus("state=blocked:kind=question:app=mcode"));
+    controller.handleOutputText("a", "session-a", programStatus("state=working:app=mcode"));
+    expect(useWorkbenchStore.getState().panes.a.mcodeActivity).toBe("working");
+    expect(items()[0]).toMatchObject({ interventionKind: "question", awaitingVisit: false, awaitingAnswer: false });
+  });
+
+  it("재생에서는 마커만 맞추고 알림을 쌓지 않는다", () => {
+    const controller = setup();
+    controller.trackMcodeStatus("a", "session-a", programStatus("state=blocked:kind=auth:app=mcode"), false);
+    expect(useWorkbenchStore.getState().panes.a.mcodeActivity).toBe("waiting");
+    expect(items()).toHaveLength(0);
+  });
+
+  it("다른 에이전트가 감지된 pane은 상태 보고를 따르지 않는다", () => {
+    const controller = setup();
+    useWorkbenchStore.getState().paneAgent("b", agentStatus("codex"));
+    controller.handleOutputText("b", "session-b", programStatus("state=blocked:kind=permission:app=mcode"));
+    expect(useWorkbenchStore.getState().panes.b.mcodeActivity).toBeNull();
+    expect(items()).toHaveLength(0);
+  });
+
+  it("감지가 한 틱 비어도 확인 대기가 사라지지 않고, 제목이 비워지면 내린다", () => {
+    const controller = setup();
+    controller.handleOutputText("a", "session-a", programStatus("state=blocked:kind=permission:app=mcode"));
+    useWorkbenchStore.getState().paneAgent("a", agentStatus("mcode"));
+    useWorkbenchStore.getState().paneAgent("a", null);
+    expect(useWorkbenchStore.getState().panes.a.mcodeActivity).toBe("waiting");
+    controller.clearMcodeStatus("a", "session-a");
+    expect(useWorkbenchStore.getState().panes.a.mcodeActivity).toBeNull();
   });
 });

@@ -59,7 +59,7 @@ import {
   INTERVENTION_CONTEXT_LENGTH,
   PatternCooldown,
 } from "./interventionPatterns";
-import { MCODE_STATUS_TAIL, parseMcodeStatusLine, reportsMcodeStatusProtocol, type McodeStatus } from "./mcodeStatus";
+import { MCODE_STATUS_TAIL, parseMcodeProgramStatus, parseMcodeStatusLine, reportsMcodeStatusProtocol, type McodeProgramStatus, type McodeStatus } from "./mcodeStatus";
 import type { SessionSearchResult } from "../../generated/SessionSearchResult";
 import {
   MAX_PANES_PER_TAB,
@@ -656,6 +656,8 @@ export class SessionController {
    * 이미 지난 것이기 때문이다.
    */
   private readonly mcodeRestored = new Map<string, McodeStatus>();
+  /** 세션별 mcode의 마지막 상태 보고(OSC 7501) — 상태가 바뀔 때만 오므로 대기 알림의 전후를 가른다. */
+  private readonly mcodePrograms = new Map<string, McodeProgramStatus>();
   /**
    * 아직 store에 넣지 않은 동적 제목(leafId → 마지막 제목). 에이전트는 작업 중 스피너
    * 프레임마다 제목을 바꾸고(초당 약 10번), 저널 재생은 그 수천 프레임을 한 번에
@@ -1530,6 +1532,41 @@ export class SessionController {
         this.foregroundReplayDone(leafId);
       }
     }
+  }
+
+  /**
+   * 재생 기한 초과를 실패 오버레이(재시도 있음)로 끝낸다. recoverStalledReplay의
+   * 포기 경로와 같은 정리(붙어 있는 pipeline·세션 색인·출력 채널)를 하되 자동
+   * 재접속은 예약하지 않는다 — 다시 붙어도 같은 재생이 되풀이되면 사람이 직접
+   * 고르는 편이 낫다. 예약된 재접속·막힘 상태도 거둬 뒤늦은 재접속이 실패
+   * 오버레이를 덮지 않게 한다.
+   */
+  private failReplayDeadline(viewId: string, leafId: string, sessionId: string): void {
+    if (this.disposed) return;
+    const pane = useWorkbenchStore.getState().panes[leafId];
+    // 스토어에서 사라졌거나 이미 끝난 pane은 건드리지 않는다 — 수동 재시도가 붙인
+    // 새 view를 옛 pipeline의 기한 알림이 실패로 덮지 않게.
+    if (!pane || pane.viewId !== viewId) return;
+    if (pane.phase !== "replaying" && pane.phase !== "starting") return;
+    const pipeline = this.pipelines.get(viewId);
+    if (pipeline) {
+      pipeline.dispose();
+      if (this.pipelines.get(viewId) === pipeline) this.pipelines.delete(viewId);
+    }
+    const ref = this.sessionIndex.get(sessionId);
+    if (ref && ref.viewId === viewId && this.sessionIndex.get(sessionId) === ref) {
+      this.sessionIndex.delete(sessionId);
+    }
+    this.releaseSessionRoute(sessionId, viewId);
+    // 데몬 쪽 view도 뗀다 — 이 pane은 자동 재접속 없이 실패로 남으므로, 떼지
+    // 않으면 수동 재시도 전까지 세션의 view 상한(2)을 하나 먹은 채 남는다.
+    void this.detachView(sessionId, viewId);
+    this.clearAttachRetry(leafId);
+    this.replayStallStrikes.delete(leafId);
+    this.clearReattachBackoff(leafId);
+    this.cancelHealthyTimer(leafId);
+    useWorkbenchStore.getState().panePhase(leafId, "failed", t("terminal.session.replayDeadline"));
+    this.foregroundReplayDone(leafId);
   }
 
   /** 복구는 최근 목록이나 cwd가 아니라 저장된 실행의 식별자로 조회한다. */
@@ -2797,8 +2834,9 @@ export class SessionController {
    * 탭에 "확인 필요" 배지를 띄운다 — 창이 숨어 있으면 데스크톱 알림도. Claude는 IYAGI 터미널에서 벨도 알림
    * 시퀀스도 보내지 않아(2.1.346에서 확인), 훅을 등록하지 않으면 다른 탭의 질문을 알릴 길이 없었다. 자동 입력이
    * 겨누는 터미널도 알린다 — "응답이 끝나면" 규칙은 응답 도중의 질문을 보류로 알리지 않는다.
+   * mcode는 상태 보고(OSC 7501)로 무엇을 기다리는지(승인·질문·인증)까지 알리므로 그 종류를 싣는다.
    */
-  private noticeAgentWaiting(pane: PaneMeta, agent: AgentStatus): void {
+  private noticeAgentWaiting(pane: PaneMeta, agent: Pick<AgentStatus, "agent" | "model" | "provider">, kind: "permission" | "question" | "auth" = "question"): void {
     const sessionId = pane.sessionId;
     if (!sessionId || this.lookingAt(pane.leafId)) return;
     const notifications = useNotificationStore.getState();
@@ -2808,7 +2846,7 @@ export class SessionController {
     const added = notifications.push({
       id: `waiting:${sessionId}:${Date.now()}:${(responseNoticeSeq += 1)}`,
       kind: "intervention",
-      interventionKind: "question",
+      interventionKind: kind,
       title,
       detail: null,
       at: new Date().toISOString(),
@@ -2817,7 +2855,7 @@ export class SessionController {
       awaitingVisit: true,
       awaitingAnswer: true,
     });
-    if (added) maybeDesktopNotify(t("notifications.kind.question"), title);
+    if (added) maybeDesktopNotify(t(interventionKindKey(kind)), title);
   }
 
   /** 지금 보고 있는 pane인가 — 창이 앞에 있고, 터미널 화면의 활성 탭이며, 최대화한 다른 pane에 가려지지 않았다. */
@@ -2968,7 +3006,7 @@ export class SessionController {
    * 개입 배지와 달리 설정과 무관하게 항상 본다. TUI가 프레임마다 다시
    * 그리는 값이라 store는 값이 같으면 구독자를 깨우지 않는다.
    */
-  private trackMcodeStatus(leafId: string, sessionId: string, text: string): void {
+  private trackMcodeStatus(leafId: string, sessionId: string, text: string, live = true): void {
     const tail = this.mcodeTails.get(sessionId) ?? "";
     const combined = tail + text;
     this.mcodeTails.set(
@@ -2989,9 +3027,34 @@ export class SessionController {
     const trusted = this.mcodeSessions.has(sessionId) || pane.agent?.agent === "mcode";
     // 확인 신호가 있으면 대기 중인 스냅샷 값을 싣는다(화면에서 읽은 값이 있으면 그게 이긴다).
     if (trusted) this.applyRestoredMcodeStatus(leafId, sessionId);
+    const report = parseMcodeProgramStatus(combined);
+    if (report) this.applyMcodeProgramStatus(pane, report, live);
     const status = parseMcodeStatusLine(combined, { trusted });
     if (!status) return;
     store.paneMcodeStatus(leafId, status);
+  }
+
+  /**
+   * mcode의 상태 보고(OSC 7501)를 마커와 대기 알림에 싣는다. 데몬이 mcode의 상태를
+   * 모르기 때문에(레지스트리에 session_status가 없다) 이 자체 보고가 유일한 신호다.
+   * 재생(live=false)에서는 마커만 맞춘다 — 지난 기록을 재생할 때마다 알림이 쌓이지 않게.
+   */
+  private applyMcodeProgramStatus(pane: PaneMeta, report: McodeProgramStatus, live: boolean): void {
+    const sessionId = pane.sessionId;
+    if (!sessionId) return;
+    const previous = this.mcodePrograms.get(sessionId);
+    if (previous?.state === report.state && previous.kind === report.kind) return;
+    this.mcodePrograms.set(sessionId, report);
+    useWorkbenchStore.getState().paneMcodeActivity(
+      pane.leafId,
+      report.state === "blocked" ? "waiting" : report.state === "working" ? "working" : "idle",
+    );
+    if (!live) return;
+    if (report.state === "blocked") {
+      if (previous?.state !== "blocked") this.noticeAgentWaiting(pane, pane.agent ?? { agent: "mcode" }, report.kind ?? "question");
+    } else if (previous?.state === "blocked") {
+      useNotificationStore.getState().answered(sessionId);
+    }
   }
 
   /**
@@ -3003,6 +3066,7 @@ export class SessionController {
     // 꼬리에 남은 이전 상태 보고(OSC 7501)가 신뢰를 되살리지 않게 같이 버린다.
     this.dropMcodeTrust(sessionId);
     useWorkbenchStore.getState().paneMcodeStatus(leafId, null);
+    useWorkbenchStore.getState().paneMcodeActivity(leafId, null);
   }
 
   /** mcode 확인(상태 보고·에이전트 감지)·꼬리·대기 값을 버린다. pane의 값은 건드리지 않는다. */
@@ -3011,6 +3075,7 @@ export class SessionController {
     this.mcodeSessions.delete(sessionId);
     this.mcodeTails.delete(sessionId);
     this.mcodeRestored.delete(sessionId);
+    this.mcodePrograms.delete(sessionId);
   }
 
   /**
@@ -4741,6 +4806,12 @@ export class SessionController {
           // pipeline을 살리지 못하므로 여기서 다시 붙는다.
           void this.recoverStalledReplay(pane.viewId, leafId, sessionId);
         },
+        onReplayDeadlineExceeded: () => {
+          // 진전이 있어도 기한 안에 재생이 끝나지 않았다 — 다시 붙어도 같은
+          // 재생이 되풀이될 수 있으므로 재접속을 돌리지 않고 실패 오버레이
+          // (재시도 있음)로 끝낸다.
+          this.failReplayDeadline(pane.viewId, leafId, sessionId);
+        },
         onInputError: (error) => this.recoverFromInputFailure(pane.viewId, sessionId, error),
         onInputDelivered: () => setInputIssue(sessionId, null),
         // 재생 중 모아 둘 입력이 꽉 차 버린 키·붙여넣기 — 조용히 사라지지 않게 알린다.
@@ -4757,7 +4828,7 @@ export class SessionController {
         onOutputText: (text) => this.handleOutputText(leafId, sessionId, text),
         // 재생에서도 상태줄은 읽는다 — 앱을 다시 켠 뒤 idle인 mcode pane의 타이틀이
         // 다음 프레임까지 비어 있지 않게(스냅샷에 실린 값은 그 뒤 레코드가 갱신한다).
-        onReplayText: finished ? undefined : (text) => this.trackMcodeStatus(leafId, sessionId, text),
+        onReplayText: finished ? undefined : (text) => this.trackMcodeStatus(leafId, sessionId, text, false),
       },
     );
     this.pipelines.set(pane.viewId, pipeline);

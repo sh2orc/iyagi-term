@@ -218,7 +218,9 @@ fn record(m: &mut Metrics, event: &AutomationChangedPayload) -> bool {
     match (event.change, event.reason_code.as_deref()) {
         (AutomationChange::Fired, _) => m.executed += 1,
         (AutomationChange::Failed, _)
-        | (AutomationChange::Paused, Some(AI_AUTH | AI_REJECTED | AI_QUOTA)) => m.errors += 1,
+        | (AutomationChange::Paused, Some(AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA)) => {
+            m.errors += 1
+        }
         (AutomationChange::Updated, Some("approved")) => m.approved += 1,
         (AutomationChange::Updated, Some("rejected")) => m.rejected += 1,
         _ => return false,

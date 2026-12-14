@@ -358,8 +358,9 @@ export interface LayoutRosterViewProps {
 export function LayoutRosterView({ roster, onHighlight, onPlacedPointerDown, onUnplacedPointerDown, onOpenUnplaced, onOpenPlaced }: LayoutRosterViewProps): JSX.Element {
   const { t } = useI18n();
   const [filter, setFilter] = useState("");
-  const query = filter.trim().toLowerCase();
-  const matches = (text: string | null) => text?.toLowerCase().includes(query);
+  // macOS가 만든 한글 폴더 이름(cwd·제목)은 자모가 풀린 NFD로 온다 — 입력기 검색어(NFC)와 같은 글자인데 못 찾았다.
+  const query = filter.trim().normalize("NFC").toLowerCase();
+  const matches = (text: string | null) => text?.normalize("NFC").toLowerCase().includes(query);
   const placed = query
     ? roster.placed.filter((item) =>
       matches(item.title) || matches(item.cwd) || matches(item.tabTitle) || matches(panePhaseText(item.phase)))

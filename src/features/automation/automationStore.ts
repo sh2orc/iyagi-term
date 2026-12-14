@@ -357,7 +357,7 @@ interface AutomationState {
    */
   ruleQuery: string;
   /** 규칙 상태 필터(검색어와 함께 적용하고 화면 복귀 후에도 유지). */
-  ruleStatusFilter: "all" | "waiting" | "running" | "success" | "failure";
+  ruleStatusFilter: "all" | "attention" | "waiting" | "running" | "success" | "failure";
   /** 규칙 정렬: 데몬 실행 순서·이름·최근 생성. */
   ruleSort: "priority" | "name" | "created";
   /** 새 규칙 폼의 터미널 검색어(같은 이유로 유지). */

@@ -2,7 +2,10 @@
    pane 헤더 배지(.pane-automation)와 상단 바 버튼(.automation-button)도 여기서 그린다. */
 
 .automation-page {
+  --automation-gutter: clamp(14px, 1.55vw, 24px);
+  --automation-tint: color-mix(in srgb, var(--accent) 10%, var(--bg-panel));
   height: 100%;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   background: var(--bg);
@@ -16,8 +19,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 24px;
-  padding: 20px 28px;
+  gap: 12px;
+  padding: 13px var(--automation-gutter);
   border-bottom: 1px solid var(--border);
   background: var(--bg-panel);
   flex: 0 0 auto;
@@ -31,12 +34,15 @@
 
 .automation-header p {
   max-width: 820px;
-  margin: 8px 0 0;
+  margin: 4px 0 0;
+  font-size: 12px;
   color: var(--fg-muted);
 }
 
 .automation-header-actions {
   display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   flex: 0 0 auto;
   gap: 8px;
 }
@@ -44,6 +50,24 @@
 .automation-header-actions button {
   padding: 8px 12px;
   white-space: nowrap;
+}
+
+.automation-page :is(button, summary, [data-rule-status], h2):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 복구·전송 알림이 동시에 많아져도 본문에 쓸 공간을 남긴다. */
+.automation-notices {
+  flex: none;
+  max-height: 25vh;
+  overflow: auto;
+}
+
+.automation-notices .automation-recovery,
+.automation-notices .automation-delivery > div {
+  max-height: none;
+  overflow: visible;
 }
 
 .automation-return kbd {
@@ -73,9 +97,11 @@
 
 .automation-form,
 .automation-side {
+  min-width: 0;
   min-height: 0;
   overflow: auto;
-  padding: 20px 26px 28px;
+  padding: 16px var(--automation-gutter) 22px;
+  scrollbar-gutter: stable;
 }
 
 /* 아래 여백은 붙어 있는 만들기 줄(.automation-form-actions)이 맡는다. */
@@ -83,17 +109,26 @@
   container: automation-form / inline-size;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
   padding-bottom: 0;
   border-right: 1px solid var(--border);
   background: var(--bg-panel);
+}
+
+.automation-form > * {
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.automation-side {
+  container: automation-side / inline-size;
 }
 
 /* 대상·언제: 폼이 넓으면 나란히(높이를 맞춘 카드 둘), 좁으면 위아래로. */
 .automation-form-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 18px;
+  gap: 12px;
 }
 
 @container automation-form (min-width: 640px) {
@@ -103,7 +138,7 @@
 }
 
 .automation-form-heading p {
-  margin: 6px 0 0;
+  margin: 3px 0 0;
   color: var(--fg-muted);
   font-size: 12px;
   line-height: 1.5;
@@ -112,12 +147,39 @@
 /* 두 클래스로 묶는다: 아래 .automation-field(padding:0·border:none)가 같은 명시도로
    나중에 와서, 한 클래스만 쓰면 카드의 여백·테두리가 지워지고 배경만 남는다. */
 .automation-field.automation-basic-field {
-  padding: 14px;
+  padding: 12px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--bg);
-  gap: 10px;
+  gap: 8px;
 }
+
+.automation-field.automation-basic-field:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 64%, var(--border));
+}
+
+.automation-content-head,
+.automation-selection {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.automation-content-bytes,
+.automation-selection > span {
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.automation-content-bytes { margin-inline-start: auto; }
+.automation-content-bytes[data-over] { color: var(--danger); }
+.automation-selection > span { margin-inline-end: auto; }
+.automation-selection button { padding: 4px 7px; }
+.automation-selection button[aria-disabled="true"] { cursor: default; color: var(--fg-muted); }
+.automation-selection button[aria-pressed="true"] { color: var(--accent); border-color: currentColor; }
 
 .automation-field.automation-basic-field legend {
   padding: 0 5px;
@@ -141,6 +203,25 @@
   font-size: 12px;
   line-height: 1.5;
 }
+
+.automation-goal-warning {
+  margin: 0;
+  padding-inline-start: 8px;
+  border-inline-start: 3px solid var(--warn);
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.automation-rule > .automation-goal-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.automation-goal-warning > span { flex: 1 1 240px; }
 
 .automation-advanced,
 .automation-history-disclosure {
@@ -185,9 +266,15 @@
 
 .automation-side-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.automation-history-link {
+  font-size: 12px;
+  padding: 5px 8px;
 }
 
 .automation-rule-sort {
@@ -225,20 +312,22 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px 16px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg);
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  border-radius: 8px;
+  background: var(--automation-tint);
+  font-size: 13px;
 }
 
 .automation-ai-intro > div {
-  flex: 1 1 260px;
+  flex: 1 1 210px;
   min-width: 0;
 }
 
 .automation-ai-intro p {
-  margin: 6px 0 0;
+  margin: 3px 0 0;
+  font-size: 12px;
   color: var(--fg-muted);
   line-height: 1.5;
 }
@@ -246,6 +335,10 @@
 .automation-ai-intro button {
   flex: none;
   padding: 7px 10px;
+  color: var(--accent);
+  border-color: currentColor;
+  background: var(--bg-panel);
+  font-weight: 600;
 }
 
 @media (max-width: 900px) {
@@ -260,12 +353,17 @@
   .automation-side {
     min-height: auto;
     overflow: visible;
+    scrollbar-gutter: auto;
   }
 
   .automation-form {
     border-right: none;
     border-bottom: 1px solid var(--border);
   }
+
+  /* 쌓이면 폼이 먼저 와서 제공자 상태(전체 자동 실행 재개)가 폼 아래로 내려간다 —
+     스크롤하지 않고 닿도록 목록 기둥을 먼저 둔다. */
+  .automation-side { order: -1; }
 }
 
 .automation-form h2,
@@ -437,6 +535,7 @@
 .automation-field textarea {
   resize: vertical;
   min-height: 56px;
+  line-height: 1.55;
   font-family: "Nanum Gothic Coding", "Segoe UI", monospace;
 }
 
@@ -481,6 +580,10 @@
   border-color: var(--accent-strong);
   background: var(--accent-strong);
   color: #fff;
+}
+
+.automation-segmented label:not([aria-disabled="true"]):not(.selected):hover {
+  border-color: var(--accent);
 }
 
 .automation-segmented label[aria-disabled="true"] {
@@ -661,9 +764,9 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 12px;
-  margin: auto -26px 0;
-  padding: 12px 26px 14px;
+  gap: 6px 10px;
+  margin: auto calc(-1 * var(--automation-gutter)) 0;
+  padding: 9px var(--automation-gutter);
   border-top: 1px solid var(--border);
   background: var(--bg-panel);
   box-shadow: 0 -8px 12px -12px rgba(0, 0, 0, 0.35);
@@ -678,12 +781,53 @@
 
 .automation-form-buttons {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 8px;
   margin-left: auto;
 }
 
 .automation-form-actions button {
   padding: 6px 14px;
+}
+
+.automation-form-buttons .primary {
+  font-weight: 600;
+  min-height: 32px;
+}
+
+.automation-plan {
+  flex: 1 1 330px;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.automation-plan button {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 5px;
+  border-color: transparent;
+  color: var(--fg);
+  background: var(--bg);
+  font-size: 12px;
+}
+
+.automation-plan button:hover:not(:disabled) { border-color: var(--accent); }
+.automation-plan button[data-missing],
+.automation-plan button[data-full] { color: var(--warn); }
+.automation-plan span { font-size: 10px; color: var(--fg-muted); }
+.automation-plan b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+.automation-plan button[data-full] b { font-weight: 700; }
+
+@container automation-form (max-width: 425px) {
+  .automation-plan { flex-basis: 100%; }
+  .automation-plan span { display: none; }
+  .automation-plan button { justify-content: center; font-size: 11px; }
+  .automation-form-buttons button { padding-inline: 9px; }
 }
 
 .automation-page button:disabled {
@@ -707,23 +851,46 @@
 .automation-status-filters {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px;
   margin: 10px 0 8px;
 }
 
 .automation-status-filters button {
-  padding: 4px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 8px;
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: 6px;
   background: var(--bg);
   color: var(--fg-muted);
   font-size: 12px;
 }
 
 .automation-status-filters button.selected {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--bg);
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+  color: white;
+}
+
+.automation-status-filters [data-count]::after {
+  content: attr(data-count);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.automation-status-filters [data-rule-filter="attention"]:not(.selected):has([data-count]:not([data-count="0"])) {
+  color: var(--warn);
+  border-color: currentColor;
+}
+
+.automation-filter-empty {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 16px;
+  font-size: 12px;
 }
 
 .automation-search {
@@ -742,6 +909,7 @@
 }
 
 .automation-picker {
+  container: automation-picker / inline-size;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -753,13 +921,18 @@
   background: var(--bg);
 }
 
+/* 터미널은 폭에 따라 2~3열로 놓는다 — 한 줄씩 쌓이면 목록이 폼을 밀어 내린다.
+   열 최소 폭은 폼이 넓어 '대상' 칸이 절반으로 줄어든 가장 좁은 경우(내용 267px)에도
+   두 열이 나오도록 잡았다. 260px 미만(창이 아주 좁을 때)에는 한 열로 돌아간다.
+   탭 머리글은 열 전체를 쓴다. */
 .automation-picker-group {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(125px, 1fr));
+  gap: 2px 10px;
 }
 
 .automation-picker-head {
+  grid-column: 1 / -1;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -794,6 +967,11 @@
   background: var(--bg-elevated);
 }
 
+.automation-picker-item:has(:checked) {
+  background: var(--automation-tint);
+  color: var(--accent);
+}
+
 .automation-picker-title {
   flex: 0 1 auto;
   min-width: 0;
@@ -820,6 +998,18 @@
   color: var(--fg-muted);
   font-size: 11px;
   text-align: right;
+}
+
+/* 두 열 이상이면 칸이 좁다 — 경로는 자리만 차지하므로 숨기고 이름이 칸을 채운다.
+   경로는 줄의 title에 남는다. */
+@container automation-picker (min-width: 260px) {
+  .automation-picker-cwd {
+    display: none;
+  }
+
+  .automation-picker-title {
+    flex: 1 1 auto;
+  }
 }
 
 /* 규칙 목록. */
@@ -854,7 +1044,8 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 12px;
+  min-width: 0;
+  padding: 9px 11px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--bg-panel);
@@ -896,6 +1087,14 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+
+.automation-rule[data-attention] {
+  border-inline-start: 3px solid var(--warn);
+}
+
+.automation-rule:focus-within {
+  border-color: var(--accent);
 }
 
 .automation-rule-title {
@@ -1714,9 +1913,12 @@
 @media (max-width: 900px) {
   .automation-header {
     flex-wrap: wrap;
-    gap: 10px;
-    padding: 12px 20px;
+    gap: 6px 12px;
+    padding: 9px var(--automation-gutter);
   }
+
+  .automation-header p { display: none; }
+  .automation-header h1 { font-size: 17px; }
 
   .automation-header-actions {
     flex-wrap: wrap;
@@ -1762,7 +1964,56 @@
 
 .automation-protection {
   display: grid;
+  align-content: start;
+  min-width: 0;
   gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  border-radius: 7px;
+}
+
+.automation-modes {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+}
+
+.automation-protection .automation-check { font-weight: 600; }
+.automation-protection p { margin: 0; font-size: 12px; }
+.automation-protection[data-enabled] { border-color: var(--accent); background: var(--automation-tint); }
+.automation-full:is([data-enabled], [data-confirm]) {
+  border-color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 7%, var(--bg-panel));
+}
+.automation-full:is([data-enabled], [data-confirm]) label { color: var(--warn); }
+.automation-full .automation-presets { margin-top: 8px; }
+
+@media (max-width: 500px) {
+  .automation-page { --automation-gutter: 10px; }
+  .automation-form, .automation-side { padding-top: 12px; }
+  .automation-form, .automation-form-row { gap: 11px; }
+  .automation-field.automation-basic-field { padding: 10px; }
+  .automation-header-actions button { font-size: 12px; }
+  .automation-ai-intro button { width: 100%; }
+  .automation-header-actions { gap: 4px; }
+  .automation-header-actions button { padding-inline: 6px; }
+}
+
+@media (max-height: 510px) {
+  .automation-header p { display: none; }
+  .automation-header { padding-block: 6px; }
+  .automation-notices { max-height: 18vh; }
+  .automation-form-actions { padding-block: 6px; }
+}
+
+@media (any-pointer: coarse) {
+  .automation-page :is(.automation-selection, .automation-status-filters, .automation-form-actions) button,
+  .automation-history-link, .automation-picker-item, .automation-segmented label, .automation-ai-intro button {
+    box-sizing: border-box;
+    min-height: 44px;
+  }
+  .automation-segmented label { display: flex; align-items: center; }
 }
 
 /* 두 열에서는 승인 알림을 왼쪽 폼의 만들기 줄 위에 둔다. 오른쪽의 다음 검토 단추가
@@ -2215,27 +2466,85 @@
   white-space: nowrap;
 }
 
-.automation-rule.collapsed > :not(.automation-rule-head),
-.automation-rule.collapsed .automation-rule-actions {
+.automation-rule.collapsed > :not(.automation-rule-head, .automation-error, .automation-completion, .automation-goal-warning),
+.automation-rule.collapsed .automation-rule-actions > :not(.automation-rule-run, .automation-rule-fire, .automation-rule-retry) {
   display: none;
 }
 
-.automation-rule:not(.collapsed) .automation-rule-summary {
-  display: none;
+.automation-rule.collapsed { padding-block: 6px; }
+.automation-rule.collapsed .automation-rule-head { flex-wrap: nowrap; }
+.automation-rule:not(.collapsed) .automation-rule-actions { flex-basis: 100%; }
+.automation-rule-run { font-weight: 600; }
+.automation-rule.status-paused .automation-rule-run:not(:disabled) { color: var(--accent); }
+
+.automation-rule-head .automation-rule-toggle {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr);
+  align-items: center;
+  gap: 3px 7px;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 40px;
+  padding: 3px 4px;
+  text-align: start;
+  background: transparent;
+  border-color: transparent;
+  font-size: 13px;
 }
+
+.automation-rule-toggle::before {
+  content: "";
+  grid-row: 1 / 3;
+  width: 6px;
+  height: 6px;
+  transform: rotate(-45deg);
+  border-inline-end: 1.5px solid var(--fg-muted);
+  border-bottom: 1.5px solid var(--fg-muted);
+}
+
+.automation-rule-toggle[aria-expanded="true"]::before { transform: rotate(45deg); }
+.automation-rule-toggle:hover { background: var(--bg-elevated); }
+.automation-rule-toggle:hover .automation-rule-title { color: var(--accent); }
+.automation-rule-toggle[aria-disabled="true"] { cursor: default; }
 
 .automation-rule-summary {
-  flex: 0 1 auto;
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+
+.automation-rule-summary > span {
   min-width: 0;
   overflow: hidden;
-  color: var(--fg-muted);
-  font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.automation-rule.collapsed .automation-rule-title {
-  flex: 1 1 8em;
+.automation-rule-summary > span + span { font-variant-numeric: tabular-nums; }
+.automation-rule-summary > b { font-size: 10px; }
+.automation-rule-summary > b,
+.automation-rule[data-attention] .automation-rule-summary { color: var(--warn); }
+
+@container automation-side (min-width: 570px) {
+  .automation-rule.collapsed .automation-rule-toggle {
+    grid-template-columns: 10px minmax(110px, 1fr) minmax(0, auto);
+    min-height: 32px;
+  }
+  .automation-rule.collapsed .automation-rule-toggle::before { grid-row: 1; }
+}
+
+@container automation-side (max-width: 370px) {
+  .automation-rule { padding-inline: 7px; }
+  .automation-rule-head { gap: 5px; }
+  .automation-rule-run { padding-inline: 6px; }
+  .automation-rule-summary { flex-wrap: wrap; gap: 2px 5px; }
+  .automation-rule-summary > span + span { display: none; }
+  .automation-status-filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .automation-status-filters button { padding-inline: 3px; }
+  .automation-rule-sort { max-width: 110px; }
 }
 
 /* 대상 줄: 이름·단계·검토 배지·횟수만 남긴다. */
@@ -2289,7 +2598,8 @@
 }
 
 @media (any-pointer: coarse) {
-  .automation-collapse-toggle {
+  .automation-collapse-toggle,
+  .automation-rule .automation-rule-head .automation-rule-toggle {
     min-height: 44px;
     min-width: 44px;
   }

@@ -1964,7 +1964,7 @@ export class MockDaemonClient implements DaemonClient {
     if (rule.status !== "active" || !rule.spec.writer) throw new RpcClientError("INVALID_STATE", "only a running AI rule can retry");
     rule.targets = this.automationTargets(rule);
     const target = rule.targets.find((candidate) => candidate.session_id === params.session_id);
-    const connectionFailure = target?.phase === "paused" && ["ai-auth", "ai-rejected", "ai-quota"].includes(target.reason_code ?? "");
+    const connectionFailure = target?.phase === "paused" && ["ai-auth", "ai-rejected", "ai-max-tokens", "ai-quota"].includes(target.reason_code ?? "");
     const transientFailure = target && target.phase !== "paused" && target.phase !== "done" &&
       ["ai-error", "ai-rate-limited", "ai-not-configured", "cli-not-reading", "input-blocked", "write-failed"]
         .includes(target.reason_code ?? "");

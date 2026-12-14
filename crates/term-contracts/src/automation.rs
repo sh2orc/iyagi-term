@@ -254,6 +254,10 @@ pub struct AutomationWorkProgress {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub commit_index_warning: Option<bool>,
+    // ts-rs 12 puts whitespace before a field doc, so the meaning lives in the UI string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub commit_mixed_blocked: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -54,6 +54,18 @@ describe("배치 편집 터미널 목록 검색", () => {
     expect(dragPlaced).toHaveBeenCalledWith("p1", expect.anything());
   });
 
+  it("macOS의 NFD 한글 경로·제목도 입력기 검색어(NFC)로 찾는다", () => {
+    const korean: LayoutRoster = {
+      unplaced: [{ sessionId: "s2", workloadId: "w2", title: "빌드".normalize("NFD"), cwd: "/work/프로젝트".normalize("NFD"), state: "RUNNING", agent: null }],
+      placed: [],
+    };
+    act(() => root.render(<LayoutRosterView roster={korean} />));
+    filter("프로젝트");
+    expect(host.querySelectorAll("li")).toHaveLength(1);
+    filter("빌드");
+    expect(host.querySelectorAll("li")).toHaveLength(1);
+  });
+
   it("상태를 라벨로 보여 주고 같은 상태 라벨로 찾는다", () => {
     const states: LayoutRoster = {
       unplaced: [{ sessionId: "s1", workloadId: "w1", title: "Build", cwd: "/work/build", state: "STARTING", agent: null }],

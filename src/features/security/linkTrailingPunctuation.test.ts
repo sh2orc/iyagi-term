@@ -35,6 +35,22 @@ it("URL 안의 짝이 맞는 괄호는 보존하고 바깥 닫는 괄호는 제�
   expect(matches[0].url).toBe("https://example.com/a_(b(c))");
 });
 
+it("마크다운 강조의 끝 기호는 주소와 클릭 범위에서 제외한다", () => {
+  for (const [text, url] of [
+    ["**https://example.com/docs**", "https://example.com/docs"],
+    ["__https://example.com/docs__", "https://example.com/docs"],
+    ["*https://example.com/docs*", "https://example.com/docs"],
+    ["**https://example.com/docs**에서 확인", "https://example.com/docs"],
+    ["**https://example.com/docs**.", "https://example.com/docs"],
+  ]) {
+    const [found] = findUrls(text);
+    expect(found.url).toBe(new URL(url).toString());
+    expect(text.slice(found.start, found.end)).toBe(url);
+  }
+  // 강조 표시가 아닌 주소 끝의 같은 글자는 보존한다.
+  expect(findUrls("https://example.com/a*")[0].url).toBe("https://example.com/a*");
+});
+
 it("마크다운 링크와 주소 뒤 구두점은 주소에서 제외한다", () => {
   const text = "[설명](https://example.com/wiki/Foo_(bar)), (https://example.com/next).";
   expect(findUrls(text).map(({ start, end }) => text.slice(start, end))).toEqual([

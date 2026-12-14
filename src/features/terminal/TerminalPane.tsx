@@ -30,6 +30,7 @@ import {
   agentSessionBadgeLabel,
   paneStatusLabel,
   resolveAgentActivity,
+  type AgentActivity,
 } from "./agentNames";
 import { activitySessionKey, useTerminalActivity, sessionLastOutputAt } from "./activity";
 import { useInputHealth } from "./inputHealth";
@@ -111,6 +112,8 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
   // PaneTitleText가 혼자 다시 그린다. 프레임당 몇 ms가 머리글에 들지 않게 한다.
   const pane = useWorkbenchStore(useShallow((s) => withoutScrollOffset(withoutStatusGlyph(s.panes[leafId]))));
   const focused = useWorkbenchStore((s) => s.focusedLeafId === leafId);
+  // mcode가 상태 보고로 알린 활동 — 데몬이 모르는 mcode의 작업 중·확인 대기를 마커에 싣는다.
+  const mcodeActivity = useWorkbenchStore((s) => s.panes[leafId]?.mcodeActivity ?? null);
   // 동기 입력은 렌더링 중인 pane(= 활성 탭) 전부에 적용된다.
   const broadcasting = useWorkbenchStore((s) => s.broadcastInput);
   const openModal = useWorkbenchStore((s) => s.openModal);
@@ -243,7 +246,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
           // 자리를 고정한다: 마커가 나타났다 사라질 때(작업 중 ↔ idle, 몇 초마다)
           // 제목과 배지가 좌우로 밀리며 헤더가 떨리지 않게.
           <span className="pane-marker-slot">
-            <AgentActivityMarker agent={pane.agent} outputActive={outputActive} />
+            <AgentActivityMarker agent={pane.agent} outputActive={outputActive} reported={mcodeActivity} />
           </span>
         ) : null}
         <span className="pane-title" title={pane.cwd ?? undefined}>
@@ -615,8 +618,8 @@ export function agentMissionMenuItems(
  * 작업 중이면 숨 쉬듯 밝아졌다 흐려지는 초록 점, 확인 대기면 노란 점(정지),
  * idle이면 아무것도 없다.
  */
-function AgentActivityMarker({ agent, outputActive }: { agent: AgentStatus; outputActive: boolean }): JSX.Element | null {
-  const activity = resolveAgentActivity(agent, outputActive);
+function AgentActivityMarker({ agent, outputActive, reported }: { agent: AgentStatus; outputActive: boolean; reported: AgentActivity | null }): JSX.Element | null {
+  const activity = resolveAgentActivity(agent, outputActive, reported);
   const label = agentActivityLabel(activity, agent.agent);
   if (!label) return null;
   return <span className={`pane-agent-marker ${activity}`} role="img" aria-label={label} title={label} />;

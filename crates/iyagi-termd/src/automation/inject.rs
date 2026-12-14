@@ -10,8 +10,8 @@
 //! 사람이 검토한 AI 입력은 상한까지 화면 반응을 확인하지 못해도 Enter를 보내지 않는다.
 //!
 //! 그래도 앱이 그리지 않고 멈춰 있으면(상한이 지나 Enter를 쳤거나, 쓴 뒤의 출력이
-//! 이 글자와 무관했으면) 두 쓰기가 함께 읽힐 수 있다. Codex는 그러면 Enter를 줄바꿈으로
-//! 넣으므로 Codex에는 글자를 늘 괄호 붙여넣기로 감싸 끝을 분명히 한다
+//! 이 글자와 무관했으면) 두 쓰기가 함께 읽힐 수 있다. Codex·Kimi는 그러면 Enter를
+//! 줄바꿈으로 넣으므로 둘에는 글자를 늘 괄호 붙여넣기로 감싸 끝을 분명히 한다
 //! ([`pastes_every_text`]).
 //!
 //! 입력 줄을 지우는 키(Ctrl-U 등)는 치지 않는다. 치다 만 글(사람의 초안, Enter가 먹히지
@@ -222,11 +222,14 @@ fn has_line_break(text: &str) -> bool {
 /// 뒤의 Enter가 제출이다(한 번에 써도, 앱을 멈춘 채 둘 다 써도 제출된다). Codex는 긴
 /// 붙여넣기도 그대로 모델에 넘긴다.
 ///
+/// Kimi Code(2.10.0에서 확인)도 같은 문제가 있다: 한 줄과 Enter를 한 번에 쓰면 글이
+/// 입력 칸에 남고, 괄호 붙여넣기로 감싸면 Enter가 제출한다.
+///
 /// Claude Code(2.1.337에서 확인)는 감싸지 않는다: 한 번에 읽어도 제출하고, 800자쯤·
 /// 5줄쯤을 넘는 붙여넣기는 `<pasted_content>`로 감싸 모델에 넘긴다 — 사람이 쓴
 /// 지시가 아니라 붙여넣은 자료로 읽힌다. 다른 앱은 확인하지 않았으므로 그대로 둔다.
 fn pastes_every_text(agent: Option<&str>) -> bool {
-    agent == Some("codex")
+    matches!(agent, Some("codex" | "kimi"))
 }
 
 /// 이 터미널에서 지금 보이는 AI CLI(에이전트 감시가 채운다).
@@ -528,8 +531,14 @@ mod tests {
     }
 
     #[test]
-    fn only_codex_gets_every_text_as_a_paste() {
-        assert!(pastes_every_text(Some("codex")));
+    fn codex_and_kimi_get_every_text_as_a_paste() {
+        for agent in ["codex", "kimi"] {
+            assert!(pastes_every_text(Some(agent)));
+            assert_eq!(
+                text_bytes("continue", pastes_every_text(Some(agent))),
+                b"\x1b[200~continue\x1b[201~".to_vec()
+            );
+        }
         // Claude Code는 긴 붙여넣기를 `<pasted_content>`로 넘긴다 — 한 줄 글은 그대로 친다.
         assert!(!pastes_every_text(Some("claude")));
         assert!(!pastes_every_text(None));

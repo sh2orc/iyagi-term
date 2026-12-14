@@ -377,6 +377,8 @@ struct Engine {
     routes: HashMap<AutomationId, versions::rollout::Route>,
     loaded: bool,
     rules: Vec<RuleRt>,
+    // 실행할 글이나 권한은 저장하지 않는다. 다음 틱에 조건을 다시 만족하는 터미널의 순서만 남긴다.
+    waiting_writers: Vec<SessionId>,
     // 저장 시각은 상태 갱신에도 바뀐다. 설정 변경만 별도 버전으로 구분한다.
     rule_revisions: HashMap<AutomationId, String>,
     // 상위 64비트는 SQLite에서 시작마다 예약한다. 하위 64비트는 엔진 잠금 안에서만 증가한다.
@@ -1157,7 +1159,10 @@ impl TargetRt {
     /// 중이면 쉬는 시간을 접어 곧 다시 부른다. 바뀐 것이 있으면 true.
     fn reconnect_ai(&mut self, now: u64, trigger: &AutomationTrigger) -> bool {
         if self.phase == AutomationTargetPhase::Paused
-            && matches!(self.reason, Some(AI_AUTH | AI_REJECTED | AI_QUOTA))
+            && matches!(
+                self.reason,
+                Some(AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA)
+            )
         {
             self.rearm(now, trigger);
             return true;
@@ -1468,9 +1473,50 @@ fn save_rule(state: &DaemonState, rule: AutomationRule) -> Saved {
     Saved::Failed
 }
 
+/// 같은 틱에 여러 터미널이 준비돼도 빈 자리만큼만 작성 스레드를 띄운다.
+/// 같은 터미널의 규칙은 기존 우선순위로 판정하고, 먼저 기다린 터미널부터 기회를 준다.
+struct WriterTurns {
+    free: usize,
+    order: Vec<SessionId>,
+    waiting: HashSet<SessionId>,
+}
+
+impl WriterTurns {
+    fn new(order: Vec<SessionId>, free: usize) -> Self {
+        Self {
+            free,
+            order,
+            waiting: HashSet::new(),
+        }
+    }
+
+    fn take(&mut self, session: &SessionId) -> bool {
+        let position = self.order.iter().position(|id| id == session);
+        if position.unwrap_or(self.order.len()) < self.free {
+            if let Some(index) = position {
+                self.order.remove(index);
+            }
+            self.free -= 1;
+            return true;
+        }
+        if position.is_none() {
+            self.order.push(session.clone());
+        }
+        self.waiting.insert(session.clone());
+        false
+    }
+
+    fn finish(mut self) -> Vec<SessionId> {
+        // 멈춤·종료·새 입력 등으로 이번에 대상에서 빠진 터미널은 자리를 잡아 두지 않는다.
+        self.order.retain(|id| self.waiting.contains(id));
+        self.order
+    }
+}
+
 /// 잠금 밖에서 할 일: 저장·방송·쓰기 스레드.
 #[derive(Default)]
 struct Outbox {
+    writer_turns: Option<WriterTurns>,
     unsent_lines: HashSet<SessionId>,
     checkpoints: HashSet<AutomationId>,
     persist: Vec<PendingRule>,
@@ -1592,7 +1638,7 @@ impl Outbox {
             if job.approved {
                 // 승인 결과와 별도로 PTY 전달권을 한 번만 소비한다. 응답 유실이나
                 // 불확실한 쓰기 뒤에도 키를 돌려주지 않는다.
-                let key = RequestId::parse(&job.correlation_id.to_string()).expect("v4 proposal");
+                let key = job.delivery_key();
                 let reason = match state.storage.claim_automation_delivery(&key, &job.rule_id) {
                     Ok(true) => None,
                     Ok(false) => Some("approval-interrupted"),
@@ -1658,6 +1704,17 @@ struct FireJob {
     approve_only: bool,
 }
 
+impl FireJob {
+    fn delivery_key(&self) -> RequestId {
+        self.writer
+            .as_ref()
+            .and_then(|ai| ai.retry_delivery.clone())
+            .unwrap_or_else(|| {
+                RequestId::parse(&self.correlation_id.to_string()).expect("v4 proposal")
+            })
+    }
+}
+
 static AI_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 // 취소와 실행에 같은 단조 증가 번호를 쓴다. 같은 밀리초에 재개해도
@@ -1706,6 +1763,8 @@ impl AiRequest {
 #[derive(Clone)]
 struct WriterJob {
     armed_owner: Option<WriterLease>,
+    /// 쓰기 전 차단된 제안의 재승인에만 쓰는 전달 키. 감사 기록의 제안 ID는 유지한다.
+    retry_delivery: Option<RequestId>,
     request: AiRequest,
     context: Option<Arc<context::Ticket>>,
     policy: Option<term_contracts::automation::AutomationPolicy>,
@@ -1768,6 +1827,8 @@ impl FireOutcome {
 /// AI가 목표를 이뤘다고 답했다(대상의 끝난 이유).
 const AI_DONE: &str = "ai-done";
 const AI_NO_STEP: &str = "ai-no-step";
+/// FULL ACCESS 연속 실행이 새 출력 없는 NO_STEP 뒤 다시 시도하는 간격.
+const CONTINUOUS_NO_STEP_RETRY_MS: u64 = 60_000;
 /// AI를 부르지 못했다(쉬는 시간 뒤 다시 한다).
 const AI_ERROR: &str = "ai-error";
 /// AI API가 요청이 너무 잦다고 했다(알려 준 시각, 모르면 쉬는 시간 뒤 다시 한다).
@@ -1783,12 +1844,15 @@ const AI_BUDGET: &str = "ai-budget";
 /// AI API가 요청을 받지 않는다 — 주소·모델·크레딧(대상이 멈춘 이유 — 연결을 고치거나
 /// 재개하면 풀린다).
 const AI_REJECTED: &str = "ai-rejected";
+/// AI API가 구조화된 응답에서 `max_tokens` 파라미터를 명시적으로 거절했다.
+const AI_MAX_TOKENS: &str = "ai-max-tokens";
 /// AI 연결을 바꿔 연결 문제로 멈췄거나 쉬던 터미널을 다시 돌린다(기록의 이유).
 const AI_RECONNECTED: &str = "ai-reconnected";
 /// AI 연결이 없다(쉬는 시간 뒤 다시 본다).
 const AI_NOT_CONFIGURED: &str = "ai-not-configured";
 /// AI가 다음 지시를 쓰는 중(쓰기 스레드가 도는 동안).
 const AI_WRITING: &str = "ai-writing";
+const WRITER_QUEUED: &str = "writer-queued";
 const AI_OWNER_CHANGED: &str = "ai-owner-changed";
 const AI_SHELL_CHANGED: &str = "ai-shell-changed";
 const AI_INPUT_CANCELLED: &str = "ai-input-cancelled";
@@ -1807,6 +1871,8 @@ const FULL_ACCESS_APPROVE: &str = "full-access-approve";
 const NO_PROGRESS: &str = "no-progress";
 /// 쓰기 직전에 다시 보니 막혀 있어 이번에는 쓰지 않았다(실패 아님).
 const DEFERRED: &str = "deferred";
+/// 로컬 자원 한도로 미룬 AI 호출을 다시 시도하기까지 쉬는 시간.
+const ADMISSION_RETRY_MS: u64 = 5_000;
 /// AI CLI가 입력을 받지 않는다(끝나는 중·멈춤·뒤로 보냄) — 아무것도 치지 않았다.
 const CLI_NOT_READING: &str = "cli-not-reading";
 /// 보낼 글은 치지 않고 알렸다(초안, 모든 규칙) — 사람이 그 터미널에서 보내면 다음 차례를 기다린다.
@@ -1954,6 +2020,9 @@ fn tick(state: &Arc<DaemonState>) {
         return;
     };
     mark_suspended(state, &mut live);
+    // 스레드를 만들기 전의 추정치다. 실제 예약과 메모리·CPU 검사는 호출 직전에 다시 한다.
+    let free = (state.ledger.config().managed_concurrency as usize)
+        .saturating_sub(state.ledger.active_count());
     let mut out = Outbox {
         writing_sessions,
         ..Outbox::default()
@@ -1973,6 +2042,10 @@ fn tick(state: &Arc<DaemonState>) {
         });
         out.drafted = engine.drafted.clone();
         engine.check_unsent_lines(&facts, &mut out);
+        out.writer_turns = Some(WriterTurns::new(
+            std::mem::take(&mut engine.waiting_writers),
+            free,
+        ));
         let paused = engine.paused;
         for rt in &mut engine.rules {
             if engine.publishing.as_ref() == Some(&rt.rule.rule_id)
@@ -1986,6 +2059,9 @@ fn tick(state: &Arc<DaemonState>) {
             }
             let route = engine.routes.get(&rt.rule.rule_id);
             step_routed(rt, &live, &facts, now, &mut out, route, budgets.as_ref());
+        }
+        if let Some(turns) = out.writer_turns.take() {
+            engine.waiting_writers = turns.finish();
         }
         engine.commit(&mut out);
     }
@@ -2458,7 +2534,12 @@ fn step_target(
     }
     // Don't spend another request on the same observations. A manual fire,
     // a resumed rule or new visible output can supply a fresh opportunity.
+    let repeat_no_step = spec.full_access == Some(true)
+        && spec.writer.as_ref().is_some_and(|writer| writer.continuous == Some(true))
+        && t.reason == Some(AI_NO_STEP)
+        && t.next_fire_mono.is_some_and(|at| now >= at);
     if !forced
+        && !repeat_no_step
         && t.reason == Some(AI_NO_STEP)
         && t.waiting_output
             .as_ref()
@@ -2545,7 +2626,7 @@ fn step_target(
             }
         }
     }
-    let due = if forced {
+    let due = if forced || repeat_no_step {
         Due::Now
     } else {
         decide::due(&spec.trigger, &t.clock, &s, now)
@@ -2607,6 +2688,7 @@ fn step_target(
                 // 쓰지 못한 보냄을 다시 하기까지 쉰다(사람이 할 일은 없다). 재시도 대기에도
                 // 마지막 실패의 실제 이유를 보인다.
                 let reason = match t.last_failure {
+                    _ if t.reason == Some(WRITER_QUEUED) => WRITER_QUEUED,
                     Some(failure) if reason == "retry-wait" => failure,
                     _ => reason,
                 };
@@ -2671,6 +2753,20 @@ fn step_target(
                             preview(&rule.spec, t.fires),
                         );
                     }
+                    // 수동 요청은 한 번만 처리한다. 자동 작성은 조건과 횟수를 소비하지 않고
+                    // 자리가 나면 그때의 화면과 입력 권한을 다시 확인한다.
+                    if automatic_writer
+                        && out
+                            .writer_turns
+                            .as_mut()
+                            .is_some_and(|turns| !turns.take(&t.session_id))
+                    {
+                        t.phase = AutomationTargetPhase::Watching;
+                        t.reason = Some(WRITER_QUEUED);
+                        t.held_notified = None;
+                        t.next_fire_mono = None;
+                        return;
+                    }
                     t.fire_now = false;
                     let text = if spec.writer.is_some() {
                         // AI가 쓴다 — 쓰기 스레드가 받아 온다.
@@ -2692,6 +2788,7 @@ fn step_target(
                     };
                     let writer = spec.writer.as_ref().map(|writer| WriterJob {
                         armed_owner: t.armed_owner.take(),
+                        retry_delivery: None,
                         request: AiRequest {
                             generation: 0, // 실행 확정 시 엔진 잠금 안에서 발급한다.
                             armed_generation: if forced {
@@ -2862,7 +2959,7 @@ fn hold_target(rule: &AutomationRule, t: &mut TargetRt, reason: &'static str, ou
         .fire_now
         .then_some(t.last_failure)
         .flatten()
-        .filter(|failure| matches!(*failure, AI_AUTH | AI_REJECTED | AI_QUOTA));
+        .filter(|failure| matches!(*failure, AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA));
     t.phase = AutomationTargetPhase::Held;
     t.reason = Some(reason);
     t.next_fire_mono = None;
@@ -3293,7 +3390,7 @@ fn compose_for(
     }
     // Bind AI approval to the exact changes present *before* inference. Keep
     // the snapshot on the owner thread, never on a detached HTTP worker.
-    let snapshot = if ai.delegate_commits && job.full_access && job.submit
+    let (snapshot, mixed) = if ai.delegate_commits && job.full_access && job.submit
         && ai.context.is_none()
         && ai.sent.last().is_some_and(|last| {
             last.submitted && last.cursor.is_some_and(|cursor| screen_end > cursor)
@@ -3302,10 +3399,15 @@ fn compose_for(
             .is_none_or(|cursor| screen_end > cursor)
         && still_writable(job, state.now_ms()) && agent_still_running(state, job)
     {
-        ai.previous.as_ref().zip(ai.agent_pid)
-            .and_then(|(previous, pid)| previous.commits.snapshot(pid, &screen))
+        match ai.previous.as_ref().zip(ai.agent_pid) {
+            Some((previous, pid)) => match previous.commits.snapshot(pid, &screen) {
+                Ok(snapshot) => (Some(snapshot), false),
+                Err(error) => (None, commit::is_mixed(&error)),
+            },
+            None => (None, false),
+        }
     } else {
-        None
+        (None, false)
     };
     if !keep_going() {
         return Err(unwritten(DEFERRED, None));
@@ -3440,7 +3542,7 @@ fn compose_for(
             }
         }
         if let Some(report) = &mut decision.report {
-            commit::apply_delegation(state, job, ai, snapshot, report);
+            commit::apply_delegation(state, job, ai, snapshot, mixed, report);
         }
     }
     match reply {
@@ -3453,32 +3555,50 @@ fn compose_for(
             report: report.map(Box::new),
             ..unwritten(AI_DONE, summary)
         }),
-        Err(failure) => Err(match failure.kind {
-            writer::FailureKind::Transient => Unwritten {
-                retry_at: failure.retry_after.map(|wait| {
-                    let wait = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
-                    state.now_ms().saturating_add(wait)
-                }),
-                ..unwritten(AI_ERROR, Some(failure.message))
-            },
-            writer::FailureKind::RateLimited(wait) => Unwritten {
-                retry_at: wait.map(|wait| {
-                    let wait = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
-                    state.now_ms().saturating_add(wait)
-                }),
-                ..unwritten(AI_RATE_LIMITED, Some(failure.message))
-            },
-            writer::FailureKind::Auth => unwritten(AI_AUTH, Some(failure.message)),
-            writer::FailureKind::BudgetExhausted => unwritten(AI_BUDGET, None),
-            writer::FailureKind::QuotaExhausted => Unwritten {
-                retry_at: failure.retry_after.map(|wait| {
-                    let wait = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
-                    state.now_ms().saturating_add(wait)
-                }),
-                ..unwritten(AI_QUOTA, Some(failure.message))
-            },
-            writer::FailureKind::Rejected => unwritten(AI_REJECTED, Some(failure.message)),
-        }),
+        Err(failure) => Err(unwritten_from(failure, state.now_ms())),
+    }
+}
+
+/// AI 호출이 실패한 까닭을 엔진이 아는 결과로 바꾼다.
+fn unwritten_from(failure: writer::Failure, now: u64) -> Unwritten {
+    let unwritten = |reason: &'static str, detail: Option<String>| Unwritten {
+        report: None,
+        reason,
+        detail,
+        retry_at: None,
+    };
+    match failure.kind {
+        // 로컬 자원 한도로 아직 못 부르는 것은 AI 오류가 아니다 — 실패로 세지 않고
+        // 잠깐 쉬었다 다음 틱에 다시 한다.
+        writer::FailureKind::Transient if failure.is_admission() => Unwritten {
+            retry_at: Some(now.saturating_add(ADMISSION_RETRY_MS)),
+            ..unwritten(DEFERRED, None)
+        },
+        writer::FailureKind::Transient => Unwritten {
+            retry_at: failure.retry_after.map(|wait| {
+                let wait = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+                now.saturating_add(wait)
+            }),
+            ..unwritten(AI_ERROR, Some(failure.message))
+        },
+        writer::FailureKind::RateLimited(wait) => Unwritten {
+            retry_at: wait.map(|wait| {
+                let wait = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+                now.saturating_add(wait)
+            }),
+            ..unwritten(AI_RATE_LIMITED, Some(failure.message))
+        },
+        writer::FailureKind::Auth => unwritten(AI_AUTH, Some(failure.message)),
+        writer::FailureKind::BudgetExhausted => unwritten(AI_BUDGET, None),
+        writer::FailureKind::QuotaExhausted => Unwritten {
+            retry_at: failure.retry_after.map(|wait| {
+                let wait = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+                now.saturating_add(wait)
+            }),
+            ..unwritten(AI_QUOTA, Some(failure.message))
+        },
+        writer::FailureKind::Rejected => unwritten(AI_REJECTED, Some(failure.message)),
+        writer::FailureKind::RejectedMaxTokens => unwritten(AI_MAX_TOKENS, Some(failure.message)),
     }
 }
 
@@ -3784,7 +3904,7 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, mut outcome: FireOutco
             // category in the target snapshot and history for reviewed requests.
             if matches!(
                 outcome.result,
-                Err(AI_ERROR | AI_AUTH | AI_RATE_LIMITED | AI_REJECTED | AI_QUOTA)
+                Err(AI_ERROR | AI_AUTH | AI_RATE_LIMITED | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA)
             ) {
                 outcome.detail = None;
             }
@@ -3850,7 +3970,7 @@ fn complete_fire(state: &Arc<DaemonState>, job: &FireJob, mut outcome: FireOutco
                             DEFERRED | PROMPT_CHANGED | AI_OWNER_CHANGED | AI_SHELL_CHANGED
                             | NO_PROGRESS | AI_DONE | AI_NO_STEP | CLI_DRAFT | AI_APPROVAL
                             | AI_ERROR | AI_RATE_LIMITED | AI_NOT_CONFIGURED | AI_AUTH
-                            | AI_REJECTED | AI_QUOTA | AI_BUDGET,
+                            | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA | AI_BUDGET,
                         ) => {}
                         Err(reason) => out.event_with_detail(
                             rule,
@@ -3992,6 +4112,7 @@ fn apply_outcome(
             | AI_NOT_CONFIGURED
             | AI_AUTH
             | AI_REJECTED
+            | AI_MAX_TOKENS
             | AI_QUOTA
             | AI_BUDGET)
     ) {
@@ -4158,6 +4279,7 @@ fn apply_outcome(
                 | AI_NOT_CONFIGURED
                 | AI_AUTH
                 | AI_REJECTED
+                | AI_MAX_TOKENS
                 | AI_QUOTA
                 | AI_BUDGET)
         );
@@ -4199,10 +4321,24 @@ fn apply_outcome(
             if !matches!(reason, "left-unsent" | "submit-timeout" | NO_PROGRESS) {
                 // 쓰기 전 차단·취소는 새 검토로 돌아간다. 원래 paused_at을 유지해야
                 // 승인 중 바뀐 터미널을 새 제안으로 오인하지 않는다.
+                let mut retry = safety::interrupted(job);
+                // 취소 등으로 변환하기 전의 결과가 미입력을 보장할 때만 새 전달권을 준다.
+                // 쓰기 결과가 불명확하거나 이미 소비된 키가 거절되면 같은 키로 중복을 막는다.
+                if let Err(
+                    DEFERRED | PROMPT_CHANGED | CLI_NOT_READING | "input-blocked"
+                    | "multiline-unprotected" | "invalid-control-character" | "initializing"
+                    | "guard-suspended" | "user-typing" | "unsent-input" | "approval-pending"
+                    | "agent-waiting" | "secret-prompt" | "cooldown",
+                ) = outcome.result
+                {
+                    if let Some(ai) = &mut retry.writer {
+                        ai.retry_delivery = Some(RequestId::generate());
+                    }
+                }
                 t.pending = Some(PendingReview {
                     original: None,
                     id: uuid::Uuid::new_v4().to_string(),
-                    job: safety::interrupted(job),
+                    job: retry,
                 });
                 t.phase = AutomationTargetPhase::Paused;
                 t.reason = Some(AI_APPROVAL);
@@ -4387,6 +4523,13 @@ fn apply_outcome(
                     .is_some_and(|ai| !ai.forced && ai.request.output_changed())
             {
                 t.clock.settle_until = Some(completed_at.saturating_add(decide::OUTPUT_SETTLE_MS));
+            } else if current && !already_done && retry_at.is_some() {
+                // 로컬 자원 한도로 미룬 호출은 실패가 아니라 짧은 대기다.
+                t.clock.settle_until = retry_at;
+                if job.writer.as_ref().is_some_and(|ai| !ai.forced) {
+                    t.reason = Some(WRITER_QUEUED);
+                    t.next_fire_mono = retry_at;
+                }
             }
         }
         Err(AI_NO_STEP) => {
@@ -4402,7 +4545,9 @@ fn apply_outcome(
                 t.phase = AutomationTargetPhase::Watching;
                 t.reason = Some(AI_NO_STEP);
                 t.waiting_output = job.writer.as_ref().and_then(|ai| ai.request.output.clone());
-                t.next_fire_mono = None;
+                t.next_fire_mono = (rule.spec.full_access == Some(true)
+                    && rule.spec.writer.as_ref().is_some_and(|writer| writer.continuous == Some(true)))
+                    .then(|| completed_at.saturating_add(CONTINUOUS_NO_STEP_RETRY_MS));
                 t.last_failure = None;
                 t.detail = None;
                 out.event(
@@ -4431,7 +4576,10 @@ fn apply_outcome(
         }
         // 키·요청 거절은 연결을 고치거나 재개하면 풀린다. 할당량 소진은 예약한 AI 전환을
         // 우선하고, 전환이 없으면 서버가 알린 시각 또는 5분 뒤에 연결을 다시 확인한다.
-        Err(reason @ (AI_AUTH | AI_REJECTED | AI_QUOTA | AI_BUDGET | "ai-sensitive")) => {
+        Err(
+            reason
+            @ (AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA | AI_BUDGET | "ai-sensitive"),
+        ) => {
             if !already_done && t.phase != AutomationTargetPhase::Paused {
                 t.phase = AutomationTargetPhase::Paused;
                 t.reason = Some(reason);
@@ -5561,9 +5709,10 @@ fn update_rule(
             Some(Saved::Rule) => {}
             Some(Saved::PauseOnly) if pause_only => {}
             _ => {
-                return Err(RpcError::new(
+                return Err(rejected(
                     ErrorCode::Busy,
                     "automation change applied in memory but not fully persisted",
+                    "automation_applied_not_persisted",
                 ))
             }
         }
@@ -6015,7 +6164,10 @@ fn retry_ai_target(
         ));
     };
     let connection_failure = target.phase == AutomationTargetPhase::Paused
-        && matches!(target.reason, Some(AI_AUTH | AI_REJECTED | AI_QUOTA));
+        && matches!(
+            target.reason,
+            Some(AI_AUTH | AI_REJECTED | AI_MAX_TOKENS | AI_QUOTA)
+        );
     let transient_failure = !matches!(
         target.phase,
         AutomationTargetPhase::Paused | AutomationTargetPhase::Done
@@ -7089,7 +7241,7 @@ mod tests {
 
     #[test]
     fn blocked_connection_retry_preserves_failure_and_other_terminal_draft() {
-        for reason in [AI_AUTH, AI_REJECTED, AI_QUOTA] {
+        for reason in [AI_AUTH, AI_REJECTED, AI_MAX_TOKENS, AI_QUOTA] {
             let ready = SessionId::generate();
             let failed = SessionId::generate();
             let live = vec![
@@ -10697,6 +10849,21 @@ mod tests {
     }
 
     #[test]
+    fn full_access_continuous_repeats_a_no_step_answer_without_new_output() {
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, Some("codex"))];
+        let mut rt = ai_rule(&id);
+        rt.rule.spec.trigger = AutomationTrigger::Idle { quiet_ms: 60_000 };
+        rt.rule.spec.full_access = Some(true);
+        rt.rule.spec.writer.as_mut().unwrap().continuous = Some(true);
+        assert!(ai_step(&mut rt, &live, 0).is_none());
+        let job = ai_step(&mut rt, &live, 60_000).unwrap();
+        ai_finish(&mut rt, &job, FireOutcome::of(Err(AI_NO_STEP)), 60_100);
+        assert!(ai_step(&mut rt, &live, 120_099).is_none());
+        assert!(ai_step(&mut rt, &live, 120_100).is_some());
+    }
+
+    #[test]
     fn a_duplicate_waits_for_a_change_in_output_or_the_review_deadline() {
         let id = SessionId::generate();
         let live = [terminal(&id, Some("codex"))];
@@ -11193,7 +11360,12 @@ mod tests {
         resume(&mut rt, 60_003);
         assert!(approve(&mut rt, &old, &mut out).is_err());
 
-        for (reason, cancel) in [("input-blocked", false), (DEFERRED, true)] {
+        for (reason, cancel, fresh_key) in [
+            ("input-blocked", false, true),
+            (DEFERRED, true, true),
+            ("write-failed", false, false),
+            ("approval-interrupted", false, false),
+        ] {
             let token = rt.targets[0].state(60_004, 0).review_id.unwrap();
             approve(&mut rt, &token, &mut out).unwrap();
             let approved = out.fires.pop().unwrap();
@@ -11226,6 +11398,10 @@ mod tests {
             assert_eq!(again.review_status, Some(AutomationReviewStatus::Pending));
             assert_eq!(again.pending_text.as_deref(), Some("review this"));
             assert_ne!(again.review_id.as_deref(), Some(token.as_str()));
+            let pending = &rt.targets[0].pending.as_ref().unwrap().job;
+            assert_eq!(pending.delivery_key() != approved.delivery_key(), fresh_key);
+            assert_eq!(pending.correlation_id, approved.correlation_id);
+            assert_eq!(pending.submit, approved.submit);
             assert_eq!(again.fires, 0);
             assert_eq!(
                 result.events.last().unwrap().reason_code.as_deref(),
@@ -11635,5 +11811,24 @@ mod tests {
         reversed.sort_by(|a, b| rule_priority(&a.rule).cmp(&rule_priority(&b.rule)));
         assert_eq!(reversed[0].rule.spec.priority, Some(-1));
         assert_eq!(reversed[0].rule.created_at_ms, 200);
+    }
+
+    #[test]
+    fn a_local_refusal_is_deferred_instead_of_counted_as_an_ai_error() {
+        let deferred = unwritten_from(writer::Failure::admission(), 10_000);
+        assert_eq!(
+            (deferred.reason, deferred.retry_at),
+            (DEFERRED, Some(10_000 + ADMISSION_RETRY_MS))
+        );
+        let failed = unwritten_from(writer::Failure::transient("provider unavailable"), 10_000);
+        assert_eq!((failed.reason, failed.retry_at), (AI_ERROR, None));
+        let rejected = unwritten_from(
+            writer::Failure::new(
+                writer::FailureKind::RejectedMaxTokens,
+                "provider rejected max_tokens",
+            ),
+            10_000,
+        );
+        assert_eq!((rejected.reason, rejected.retry_at), (AI_MAX_TOKENS, None));
     }
 }

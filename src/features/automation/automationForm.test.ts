@@ -339,16 +339,19 @@ describe("formFromRule", () => {
     };
     const reopened = formFromRule(rule, live, NOW);
     expect(reopened.textMode).toBe("ai");
-    expect(reopened.delegateCommits).toBe(false);
-    const delegated = { ...reopened, fullAccess: true, delegateCommits: true };
+    expect(reopened.delegateCommits).toBe(true);
+    const delegated = { ...reopened, fullAccess: true };
     const delegatedSpec = specFromForm(delegated);
     expect(delegatedSpec.writer?.delegate_commits).toBe(true);
     expect(formFromRule({ ...rule, spec: delegatedSpec }, live, NOW).delegateCommits).toBe(true);
-    expect(specFromForm({ ...reopened, fullAccess: true }).writer?.delegate_commits).toBeUndefined();
     expect(specFromForm({ ...delegated, fullAccess: false }).writer?.delegate_commits).toBeUndefined();
     expect(specFromForm({ ...delegated, submit: false }).writer?.delegate_commits).toBeUndefined();
     expect(specFromForm({ ...delegated, suggestCommits: false }).writer?.delegate_commits).toBeUndefined();
     expect(specFromForm({ ...delegated, trigger: "manual_context" }).writer?.delegate_commits).toBeUndefined();
+    // 직접 끈 값은 저장되고, 다시 열어도 유지된다.
+    const manual = { ...delegated, delegateCommits: false };
+    expect(specFromForm(manual).writer?.delegate_commits).toBe(false);
+    expect(formFromRule({ ...rule, spec: specFromForm(manual) }, live, NOW).delegateCommits).toBe(false);
     const legacy = formFromRule({ ...rule, spec: { ...spec, writer: { goal: form.goal } } }, live, NOW);
     expect(legacy.suggestCommits).toBe(false);
     expect(specFromForm(legacy).writer).toEqual({ goal: form.goal });

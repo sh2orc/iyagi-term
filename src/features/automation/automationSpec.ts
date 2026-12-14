@@ -312,6 +312,7 @@ export function contextFailureText(reason: string | null | undefined, t: TFunc):
     case "ai-quota": return t("context.quotaExhausted");
     case "ai-budget": return t("automation.reason.ai-budget");
     case "ai-rejected": return t("context.rejected");
+    case "ai-max-tokens": return t("context.maxTokens");
     case "ai-error": return t("context.failed");
     default: return null;
   }
@@ -362,6 +363,7 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "draft-pending":
     case "edit-review":
     case "edit-cancelled":
+    case "writer-queued":
     case "ai-writing":
     case "ai-error":
     case "ai-hold":
@@ -373,6 +375,7 @@ export function automationReasonText(reason: string | null | undefined, t: TFunc
     case "ai-transferred":
     case "ai-auth":
     case "ai-rejected":
+    case "ai-max-tokens":
     case "ai-reconnected":
     case "ai-approval":
     case "rollout-started":
@@ -419,9 +422,9 @@ export function changeKey(change: AutomationChange): string {
 }
 
 /** 연결을 고쳐야 다시 실행되는 대상. 자동 재시도 대기와 직접 입력에 따른 멈춤은 제외한다. */
-export function aiConnectionPauseReason(target: AutomationTargetState): "ai-auth" | "ai-rejected" | "ai-quota" | null {
+export function aiConnectionPauseReason(target: AutomationTargetState): "ai-auth" | "ai-rejected" | "ai-max-tokens" | "ai-quota" | null {
   const reason = target.reason_code;
-  return target.phase === "paused" && (reason === "ai-auth" || reason === "ai-rejected" || reason === "ai-quota") ? reason : null;
+  return target.phase === "paused" && (reason === "ai-auth" || reason === "ai-rejected" || reason === "ai-max-tokens" || reason === "ai-quota") ? reason : null;
 }
 
 /** 데몬이 예약한 한도 복구 시각. 다른 멈춤·보류의 시각은 재연결 약속이 아니다. */
@@ -550,6 +553,28 @@ export function matchingAiRule(rules: readonly AutomationRule[], spec: Automatio
   return spec.writer ? matchingRule(rules, spec) : undefined;
 }
 
+/**
+ * 이 대상이 지금 사람의 검토를 기다리는가 — 자동 입력 화면의 검토·복구 조건과 같은 정의다.
+ * `pending`은 아직 터미널에 쓰이지 않은 AI 입력, `partial`은 일부만 입력된 입력이다.
+ * 화면을 열지 않고도 터미널에서 먼저 알게 하려고 따로 둔다.
+ */
+export function targetAwaitsReview(target: AutomationTargetState): "pending" | "partial" | null {
+  if (target.phase !== "paused" || target.in_flight || target.pending_text == null) return null;
+  if (target.reason_code === "ai-approval" && target.review_status === "pending") return "pending";
+  if (target.reason_code === "left-unsent" && target.review_status === "partial") return "partial";
+  return null;
+}
+
+/**
+ * 데몬이 한 줄 설명을 남긴 AI 실패인가. `detail`은 데몬이 AI 이유에만 싣는다 — 끝난 대상의
+ * 완료 요약(`ai-done`)은 실패가 아니고, 새 AI 요청이 도는 동안의 이전 실패는 지금의 상태가 아니다.
+ */
+export function targetFailure(target: AutomationTargetState): { reason: string | null; detail: string } | null {
+  const detail = target.detail;
+  if (target.phase === "done" || target.in_flight || detail == null || detail === "") return null;
+  return { reason: target.reason_code ?? null, detail };
+}
+
 /** 한 터미널에 대한 규칙들의 요약 — pane 헤더 배지가 쓴다. */
 export interface PaneAutomationSummary {
   /** 이 터미널을 겨누는 실행 중인 규칙 수(끝난 대상 제외). */
@@ -557,20 +582,52 @@ export interface PaneAutomationSummary {
   /** 사람이 봐야 하는 보류·초안 이유(있으면 첫 번째). */
   heldReason: string | null;
   connectionReason: ReturnType<typeof aiConnectionPauseReason>;
+  /** 승인을 기다리는 AI 입력(아직 터미널에 쓰이지 않았다). 없으면 null. */
+  reviewText: string | null;
+  /** 그 입력을 만든 뒤 터미널이 바뀌어 그대로 적용할 수 없는가. */
+  reviewStale: boolean;
+  /** 일부만 입력돼 복구를 기다리는가(승인 대기보다 먼저 보인다). */
+  reviewPartial: boolean;
+  /** 검토 대기 중인 입력을 쓴 규칙 이름(빈 이름이면 null). */
+  reviewRule: string | null;
+  /** 데몬이 설명을 남긴 AI 실패의 이유 코드(없으면 null). */
+  failureReason: string | null;
+  /** 그 실패를 풀어 쓴 한 줄(없으면 null). */
+  failureDetail: string | null;
 }
 
 export function paneAutomationSummary(
   rules: readonly AutomationRule[],
   sessionId: string | null,
 ): PaneAutomationSummary {
-  const summary: PaneAutomationSummary = { count: 0, heldReason: null, connectionReason: null };
+  const summary: PaneAutomationSummary = {
+    count: 0, heldReason: null, connectionReason: null,
+    reviewText: null, reviewStale: false, reviewPartial: false, reviewRule: null,
+    failureReason: null, failureDetail: null,
+  };
   if (sessionId == null) return summary;
   for (const rule of rules) {
-    if (rule.status !== "active") continue;
+    if (rule.status === "ended") continue;
     const target: AutomationTargetState | undefined = rule.targets.find(
       (candidate) => candidate.session_id === sessionId,
     );
     if (!target || target.phase === "done") continue;
+    // 검토와 오류는 멈춘 규칙에서도 봐야 한다 — 사람에게 남은 일은 규칙 상태와 무관하다.
+    // (실행 수·보류·연결 분류는 아래에서처럼 실행 중인 규칙만 센다 — 화면 밖에서 쓰는 값이다.)
+    const awaiting = targetAwaitsReview(target);
+    if (awaiting !== null && summary.reviewText === null) {
+      summary.reviewText = target.pending_text ?? null;
+      summary.reviewStale = target.draft_stale === true;
+      summary.reviewPartial = awaiting === "partial";
+      const name = rule.spec.name.trim();
+      summary.reviewRule = name === "" ? null : name;
+    }
+    const failure = targetFailure(target);
+    if (failure !== null && summary.failureDetail === null) {
+      summary.failureReason = failure.reason;
+      summary.failureDetail = failure.detail;
+    }
+    if (rule.status !== "active") continue;
     summary.count += 1;
     summary.connectionReason ??= aiConnectionPauseReason(target);
     if (summary.heldReason === null && targetNeedsAttention(target) && aiConnectionPauseReason(target) === null) {
@@ -578,6 +635,22 @@ export function paneAutomationSummary(
     }
   }
   return summary;
+}
+
+/**
+ * 이 터미널에서 승인을 기다리는 AI 입력(검토본) — pane 검토 창이 쓴다. 없으면 null.
+ * 일부만 입력된 복구 대상은 승인 대상이 아니므로 열지 않는다(자동 입력 화면에서 되돌린다).
+ */
+export function paneReviewTarget(
+  rules: readonly AutomationRule[],
+  sessionId: string,
+): { rule: AutomationRule; target: AutomationTargetState } | null {
+  for (const rule of rules) {
+    if (rule.status === "ended") continue;
+    const target = rule.targets.find((candidate) => candidate.session_id === sessionId);
+    if (target && targetAwaitsReview(target) === "pending") return { rule, target };
+  }
+  return null;
 }
 
 export type GlobalAutomationKind = "none" | "running" | "paused" | "review" | "held" | "unconfirmed";

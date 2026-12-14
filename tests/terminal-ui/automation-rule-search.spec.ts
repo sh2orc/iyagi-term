@@ -67,6 +67,7 @@ test("갱신으로 검색 결과가 사라지면 그 카드에 있던 초점만 
     await client.automationUpdate({ rule_id: id, spec: { ...rule.spec, name } });
   }, { id, name });
   await search.fill("Release");
+  await page.locator(".automation-rule-toggle").click();
   const edit = page.locator(".automation-rule").getByRole("button", { name: /^편집(?: ·|$)/ });
   await edit.focus();
   await rename("Docs");

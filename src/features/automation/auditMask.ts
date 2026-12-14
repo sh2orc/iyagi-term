@@ -10,6 +10,11 @@ export const feedbackOptions = ["wrong_context", "already_done", "duplicate", "u
 import { auditText } from "../../store/metadata";
 export { auditText };
 
+// 목표 전체가 가림 표시로 대체된 경우만 구분한다. 본문에서 표시를 언급한 경우는 제외한다.
+export function isRedactedGoal(goal?: string): boolean {
+  return goal?.trim() === "[redacted]";
+}
+
 export function maskEntry(entry: Entry): Entry {
   if (entry.audit && ((entry.audit.feedback != null && !feedbackOptions.some(reason => reason === entry.audit?.feedback))
     || (entry.audit.duplicate != null && typeof entry.audit.duplicate !== "boolean"))) {

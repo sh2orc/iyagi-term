@@ -74,7 +74,7 @@ async function adoptPending(key: string, params: MissionMessageParams, deferredT
   const operation = newRequestId();
   const attempt: Attempt = { text: "", uploadId: params.request_id, reference: params.body_ref, params };
   useDraftStore.setState(s => ({ entries: { ...s.entries, [key]: { ...EMPTY, ready: true, busy: true, attempt, operation, deferredText } } }));
-  let text = "", error: string | null = null;
+  let text = deferredText, error: string | null = null;
   try {
     const client = getMissionClient();
     if (!client) throw new Error(t("missions.sync.noClient"));
@@ -94,9 +94,9 @@ export async function restoreMessageDraft(missionId: string, taskId: string | nu
   try {
     const pending = await getMessageJournal().load(key);
     if (useDraftStore.getState().entries[key]?.operation !== operation) return;
-    if (pending) await adoptPending(key, pending, draft.text);
+    if (pending) await adoptPending(key, pending, useDraftStore.getState().entries[key]?.text ?? draft.text);
     else useDraftStore.setState(s => ({
-      entries: { ...s.entries, [key]: { ...draft, ready: true, operation: undefined, error: null } },
+      entries: { ...s.entries, [key]: { ...s.entries[key], ready: true, operation: undefined, error: null } },
       // A different window may have resolved the selected receipt since the index was read.
       receiptRevision: recheck ? s.receiptRevision + 1 : s.receiptRevision,
     }));
@@ -110,7 +110,7 @@ export function setMessageDraft(missionId: string, taskId: string | null, text: 
   const key = messageScope(missionId, taskId, sourceId);
   useDraftStore.setState(s => {
     const draft = s.entries[key] ?? EMPTY;
-    if (!draft.ready || draft.busy || draft.attempt?.params) return s;
+    if (draft.busy || draft.attempt?.params) return s;
     return { entries: { ...s.entries, [key]: { ...draft, text, error: null, saved: false,
       attempt: draft.attempt?.text === text.trim() ? draft.attempt : undefined } } };
   });

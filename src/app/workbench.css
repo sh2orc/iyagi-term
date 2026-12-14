@@ -98,6 +98,17 @@ button.primary {
   color: #fff;
 }
 
+.tab-close,
+.tab-add,
+.pane-close,
+.pane-menu,
+.strip-subscription-button,
+.strip-managed,
+.shell-picker-setdefault {
+  min-width: 24px;
+  min-height: 24px;
+}
+
 /* 체크박스 키보드 초점: 브라우저 기본 링은 상자에 붙어(Chromium 1px, WebKit 간격 0) 체크된 상자의 테두리와
    섞이고, WebKit에서는 배경과의 대비가 2:1 남짓이었다 — 강조색 2px를 상자에서 띄워 그린다. 마우스로 누를 때는
    :focus-visible이 아니어서 그대로다. 대화상자마다 따로 정한 모양(.quit-dialog 등)이 뒤에서 이긴다. */
@@ -549,7 +560,8 @@ input[type="checkbox"]:focus-visible {
 }
 
 /* 상단 바 아이콘 버튼: 텍스트 라벨 대신 16px 라인 아이콘(Modals.tsx 종료
-   대화 아이콘과 같은 규격). 이름은 각 버튼의 aria-label/title이 유지한다. */
+   대화 아이콘과 같은 규격). 이름은 각 버튼의 aria-label/title이 유지한다.
+   좁은 창에서는 24px 최소 조작 영역까지 줄여 고정폭 버튼이 탭 영역을 밀어내지 않게 한다. */
 .icon-button {
   display: inline-flex;
   align-items: center;
@@ -558,6 +570,21 @@ input[type="checkbox"]:focus-visible {
   height: 26px;
   padding: 0;
   flex: 0 0 auto;
+}
+
+@media (max-width: 780px) {
+  .top-actions .icon-button {
+    width: 24px;
+  }
+
+  .top-actions .mission-list-button,
+  .top-actions .shell-picker-toggle {
+    width: 24px;
+    min-width: 24px;
+    margin-left: 0;
+    padding: 0;
+    flex: 0 0 24px;
+  }
 }
 
 .icon-button svg {
@@ -731,8 +758,8 @@ input[type="checkbox"]:focus-visible {
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
   font-size: 12px;
-  flex: 0 0 24px;
-  min-height: 24px;
+  flex: 0 0 26px;
+  min-height: 26px;
   overflow: hidden;
   white-space: nowrap;
 }
@@ -1086,7 +1113,7 @@ input[type="checkbox"]:focus-visible {
   align-items: center;
   gap: 4px;
   width: 100%;
-  min-height: 20px;
+  min-height: 24px;
   border: 0;
   background: transparent;
   color: var(--fg);

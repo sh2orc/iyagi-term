@@ -58,11 +58,14 @@ export interface PaletteCommand {
 /** AI 작업 명령의 검색어 — "미션"·"agent"·"팀"으로 찾아도 나온다. */
 export const MISSION_PALETTE_KEYWORDS: readonly string[] = ["mission", "미션", "agent", "에이전트", "team", "팀", "AI", "AI 작업"];
 
+// macOS가 만든 한글 폴더 이름(탭 제목)은 자모가 풀린 NFD로 온다 — 입력기 검색어(NFC)와 같은 글자인데 못 찾았다.
+const fold = (text: string): string => text.normalize("NFC").toLowerCase();
+
 /** 팔레트 검색: 라벨 또는 검색어에 질의가 들어 있으면(대소문자 무시·앞뒤 공백 무시). */
 export function paletteCommandMatches(command: Pick<PaletteCommand, "label" | "keywords">, query: string): boolean {
   // 낱말마다 따로 찾는다 — 통째로 찾으면 "탭 이동"이 조사·어순 때문에 "탭을 왼쪽으로 이동"을 못 찾았다.
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const texts = [command.label, ...(command.keywords ?? [])].map((text) => text.toLowerCase());
+  const words = fold(query).split(/\s+/).filter(Boolean);
+  const texts = [command.label, ...(command.keywords ?? [])].map(fold);
   return words.every((word) => texts.some((text) => text.includes(word)));
 }
 

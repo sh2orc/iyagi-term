@@ -14,6 +14,7 @@ import {
   automationReasonText,
   automationSpecError,
   containsIgnoreAsciiCase,
+  contextFailureText,
   credentialFailureText,
   credentialStoreFailureOf,
   credentialStoreFailureInMessage,
@@ -24,6 +25,7 @@ import {
   outgoingFullText,
   outgoingPreview,
   paneAutomationSummary,
+  paneReviewTarget,
   ruleTitle,
   scheduledQuotaRetryAt,
   splitDuration,
@@ -312,6 +314,7 @@ describe("표시 문구", () => {
       "no-progress",
       "end-time",
       "cli-not-reading",
+      "writer-queued",
       "ai-writing",
       "ai-error",
       "ai-hold",
@@ -321,6 +324,7 @@ describe("표시 문구", () => {
       "ai-rate-limited",
       "ai-auth",
       "ai-rejected",
+      "ai-max-tokens",
       "ai-reconnected",
     ]) {
       expect(automationReasonText(code, t)).toBe(t(`automation.reason.${code}`));
@@ -333,28 +337,36 @@ describe("표시 문구", () => {
     expect(automationReasonText(null, t)).toBeNull();
   });
 
-  it("요청 거절 문구는 max_tokens 원인과 해결 방법을, 예산 소진 문구는 직접 재개만 한국어·영어로 알린다", () => {
+  it("일반 요청 거절과 max_tokens 거절을 구분하고, 예산 소진은 직접 재개만 한국어·영어로 알린다", () => {
     const ko = {
       rejected: translate("ko", "automation.reason.ai-rejected"),
+      maxTokens: translate("ko", "automation.reason.ai-max-tokens"),
       context: translate("ko", "context.rejected"),
+      contextMaxTokens: translate("ko", "context.maxTokens"),
       budget: translate("ko", "automation.reason.ai-budget"),
     };
     const en = {
       rejected: translate("en", "automation.reason.ai-rejected"),
+      maxTokens: translate("en", "automation.reason.ai-max-tokens"),
       context: translate("en", "context.rejected"),
+      contextMaxTokens: translate("en", "context.maxTokens"),
       budget: translate("en", "automation.reason.ai-budget"),
     };
-    // 데몬은 거절 원인을 따로 싣지 않는다(원문이 "provider rejected the request"로 바뀐다). 그래서 원인과
-    // 해결 방법을 일반 거절 문구 자체에 둔다 — 다른 원인의 거절에도 같은 문구가 보인다.
     for (const text of [ko.rejected, ko.context, en.rejected, en.context]) {
+      expect(text).not.toContain("max_tokens");
+    }
+    for (const text of [ko.maxTokens, ko.contextMaxTokens, en.maxTokens, en.contextMaxTokens]) {
       expect(text).toContain("max_tokens");
     }
     expect(ko.rejected).toMatch(/다시 보내지/);
     expect(ko.context).toMatch(/다시 보내지/);
     expect(en.rejected).toMatch(/resending/);
     expect(en.context).toMatch(/resend/);
+    expect(contextFailureText("ai-max-tokens", t)).toBe(t("context.maxTokens"));
     expect(ko.rejected).not.toBe(en.rejected);
     expect(ko.context).not.toBe(en.context);
+    expect(ko.maxTokens).not.toBe(en.maxTokens);
+    expect(ko.contextMaxTokens).not.toBe(en.contextMaxTokens);
     // 예산은 직접 재개할 때만 갱신된다.
     expect(ko.budget).toContain("재개");
     expect(en.budget).toContain("Resume");
@@ -374,6 +386,13 @@ describe("표시 문구", () => {
 });
 
 describe("paneAutomationSummary", () => {
+  // 검토·오류는 배지가 자동 입력 화면을 열지 않고 보여 주는 값이다 — 아무 것도 없을 때의 기본값.
+  const idle = {
+    count: 0, heldReason: null, connectionReason: null,
+    reviewText: null, reviewStale: false, reviewPartial: false, reviewRule: null,
+    failureReason: null, failureDetail: null,
+  };
+
   it("실행 중인 규칙 가운데 끝나지 않은 대상만 센다", () => {
     const rules = [
       rule(),
@@ -381,8 +400,8 @@ describe("paneAutomationSummary", () => {
       rule({ rule_id: "r-3", targets: [{ session_id: "s-1", phase: "done", fires: 3, reason_code: "max-fires" }] }),
       rule({ rule_id: "r-4", targets: [{ session_id: "s-2", phase: "watching", fires: 0 }] }),
     ];
-    expect(paneAutomationSummary(rules, "s-1")).toEqual({ count: 1, heldReason: null, connectionReason: null });
-    expect(paneAutomationSummary(rules, null)).toEqual({ count: 0, heldReason: null, connectionReason: null });
+    expect(paneAutomationSummary(rules, "s-1")).toEqual({ ...idle, count: 1 });
+    expect(paneAutomationSummary(rules, null)).toEqual(idle);
   });
 
   it("사람이 봐야 하는 보류만 경고로 올린다", () => {
@@ -393,8 +412,8 @@ describe("paneAutomationSummary", () => {
       rule_id: "r-2",
       targets: [{ session_id: "s-1", phase: "held", fires: 1, reason_code: "user-typing" }],
     });
-    expect(paneAutomationSummary([typing], "s-1")).toEqual({ count: 1, heldReason: null, connectionReason: null });
-    expect(paneAutomationSummary([typing, held], "s-1")).toEqual({ count: 2, heldReason: "approval-pending", connectionReason: null });
+    expect(paneAutomationSummary([typing], "s-1")).toEqual({ ...idle, count: 1 });
+    expect(paneAutomationSummary([typing, held], "s-1")).toEqual({ ...idle, count: 2, heldReason: "approval-pending" });
     // AI CLI가 확인을 기다리면 사람이 봐야 하고, 작업 중이면 기다리면 된다.
     const waiting = rule({
       rule_id: "r-3",
@@ -414,9 +433,83 @@ describe("paneAutomationSummary", () => {
 
   it("직접 보내기를 기다리는 대상만 초안 경고로 표시한다", () => {
     const draft = rule({ targets: [{ session_id: "s-1", phase: "paused", fires: 1, reason_code: "cli-draft" }] });
-    expect(paneAutomationSummary([draft], "s-1")).toEqual({ count: 1, heldReason: "cli-draft", connectionReason: null });
+    expect(paneAutomationSummary([draft], "s-1")).toEqual({ ...idle, count: 1, heldReason: "cli-draft" });
     expect(paneAutomationSummary([{ ...draft, status: "paused" }], "s-1").count).toBe(0);
     expect(paneAutomationSummary([{ ...draft, targets: [{ session_id: "s-1", phase: "watching", fires: 1 }] }], "s-1").heldReason).toBeNull();
+  });
+
+  it("승인 대기 중인 AI 입력은 규칙이 멈춰 있어도 올린다", () => {
+    const waiting = rule({
+      spec: spec({ name: "build", text: "", writer: { goal: "verify" } }),
+      targets: [{ session_id: "s-1", phase: "paused", fires: 0, reason_code: "ai-approval",
+        review_status: "pending", pending_text: "rm -rf build\nmake", draft_stale: true }],
+    });
+    expect(paneAutomationSummary([waiting], "s-1")).toEqual({
+      ...idle, count: 1, heldReason: "ai-approval",
+      reviewText: "rm -rf build\nmake", reviewStale: true, reviewPartial: false, reviewRule: "build",
+    });
+    // 멈춘 규칙은 실행 수에 넣지 않지만, 사람에게 남은 검토는 사라지지 않는다.
+    expect(paneAutomationSummary([{ ...waiting, status: "paused" }], "s-1")).toEqual({
+      ...idle,
+      reviewText: "rm -rf build\nmake", reviewStale: true, reviewPartial: false, reviewRule: "build",
+    });
+    // 이름이 없는 규칙은 규칙 이름 없이 올린다.
+    const unnamed = { ...waiting, spec: spec({ text: "", writer: { goal: "verify" } }) };
+    expect(paneAutomationSummary([unnamed], "s-1").reviewRule).toBeNull();
+  });
+
+  it("일부만 입력된 입력은 복구 대상으로 올리고, 작성 중인 요청은 검토로 보지 않는다", () => {
+    const partial = rule({
+      targets: [{ session_id: "s-1", phase: "paused", fires: 1, reason_code: "left-unsent",
+        review_status: "partial", pending_text: "make test" }],
+    });
+    expect(paneAutomationSummary([partial], "s-1")).toMatchObject({
+      heldReason: "left-unsent", reviewText: "make test", reviewPartial: true, reviewStale: false,
+    });
+    // 새 AI 요청이 도는 동안의 이전 제안은 지금 검토할 것이 아니다.
+    const writing = rule({
+      targets: [{ session_id: "s-1", phase: "paused", fires: 0, in_flight: true, reason_code: "ai-approval",
+        review_status: "pending", pending_text: "make" }],
+    });
+    expect(paneAutomationSummary([writing], "s-1").reviewText).toBeNull();
+  });
+
+  it("데몬이 설명을 남긴 AI 실패만 오류로 올린다", () => {
+    const failed = rule({
+      targets: [{ session_id: "s-1", phase: "paused", fires: 0, reason_code: "ai-policy-blocked", detail: "policy refused" }],
+    });
+    expect(paneAutomationSummary([failed], "s-1")).toMatchObject({
+      failureReason: "ai-policy-blocked", failureDetail: "policy refused",
+    });
+    // 연결을 고쳐야 하는 실패는 기존 분류를 유지한 채 설명만 더한다.
+    const auth = rule({
+      targets: [{ session_id: "s-1", phase: "paused", fires: 0, reason_code: "ai-auth", detail: "HTTP 401" }],
+    });
+    expect(paneAutomationSummary([auth], "s-1")).toMatchObject({
+      connectionReason: "ai-auth", failureReason: "ai-auth", failureDetail: "HTTP 401",
+    });
+    // 끝난 대상의 완료 요약과 설명 없는 상태는 오류가 아니다.
+    const done = rule({
+      targets: [{ session_id: "s-1", phase: "done", fires: 3, reason_code: "ai-done", detail: "all tests pass" }],
+    });
+    expect(paneAutomationSummary([done], "s-1")).toEqual(idle);
+    expect(paneAutomationSummary([rule()], "s-1")).toEqual({ ...idle, count: 1 });
+  });
+
+  it("pane 검토 창은 승인을 기다리는 검토본만 연다", () => {
+    const waiting = rule({
+      targets: [{ session_id: "s-1", phase: "paused", fires: 0, reason_code: "ai-approval",
+        review_status: "pending", review_id: "review-1", pending_text: "make" }],
+    });
+    expect(paneReviewTarget([waiting], "s-1")).toEqual({ rule: waiting, target: waiting.targets[0] });
+    expect(paneReviewTarget([waiting], "s-2")).toBeNull();
+    expect(paneReviewTarget([{ ...waiting, status: "ended" }], "s-1")).toBeNull();
+    // 일부만 입력된 복구 대상은 승인 대상이 아니다 — 자동 입력 화면에서 되돌린다.
+    const partial = rule({
+      targets: [{ session_id: "s-1", phase: "paused", fires: 1, reason_code: "left-unsent",
+        review_status: "partial", pending_text: "make" }],
+    });
+    expect(paneReviewTarget([partial], "s-1")).toBeNull();
   });
 });
 

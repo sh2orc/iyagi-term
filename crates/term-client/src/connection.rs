@@ -582,10 +582,12 @@ impl Connection {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(id);
-                Err(BridgeError::Rpc(RpcError::new(
-                    ErrorCode::Busy,
-                    "rpc timed out",
-                )))
+                // The caller never saw a reply, so the daemon may already have run the
+                // request. `reason_code` is what tells a reader that apart from a daemon
+                // BUSY rejection, which carries the same code and `retryable`.
+                let deadline = RpcError::new(ErrorCode::Busy, "rpc timed out")
+                    .with_details(serde_json::json!({ "reason_code": "rpc_deadline" }));
+                Err(BridgeError::Rpc(deadline))
             }
         }
     }

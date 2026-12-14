@@ -22,6 +22,7 @@ import {
 import { t } from "../i18n";
 import type { AgentStatus } from "../generated/AgentStatus";
 import { sameMcodeStatus, type McodeStatus } from "../features/terminal/mcodeStatus";
+import type { AgentActivity } from "../features/terminal/agentNames";
 import type { GuardPolicy } from "../generated/GuardPolicy";
 import type { HostSample } from "../generated/HostSample";
 import type { Metric } from "../generated/Metric";
@@ -126,6 +127,12 @@ export interface PaneMeta {
    * mcode가 아닌 에이전트가 감지되면 지운다.
    */
   mcodeStatus?: McodeStatus | null;
+  /**
+   * mcode가 상태 보고(OSC 7501)로 알린 활동(working/waiting/idle). 데몬이 mcode의
+   * 상태를 알려 주지 않으므로 live·재생 출력에서만 채운다. 저장하지 않는다 — 새
+   * 세션이 배정되거나 다른 에이전트가 감지되면 지운다.
+   */
+  mcodeActivity?: AgentActivity | null;
   /**
    * 이 pane에 사용자가 직접 고른 배경색("#rrggbb"). null이면 테마/에이전트
    * tint를 따른다(paneBackground.ts). leafId 단위로 작업 공간 저장소에
@@ -429,6 +436,8 @@ export interface WorkbenchState {
   paneAgent(leafId: string, agent: AgentStatus | null): void;
   /** 화면 상태줄에서 읽은 mcode 모델·effort(타이틀 표시용). 같은 값이면 상태를 바꾸지 않는다. */
   paneMcodeStatus(leafId: string, status: McodeStatus | null): void;
+  /** mcode가 상태 보고로 알린 활동. 같은 값이면 상태를 바꾸지 않는다. */
+  paneMcodeActivity(leafId: string, activity: AgentActivity | null): void;
   /** pane 전용 배경색 지정/해제(null이면 테마·에이전트 tint). */
   paneBackgroundColor(leafId: string, color: string | null): void;
   paneFlowBlocked(leafId: string, blocked: boolean): void;
@@ -1062,6 +1071,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             terminalTitle: pane.sessionId === sessionId ? pane.terminalTitle : null,
             // 상태줄에서 읽은 모델·effort도 이전 세션의 값이다.
             mcodeStatus: pane.sessionId === sessionId ? pane.mcodeStatus ?? null : null,
+            mcodeActivity: pane.sessionId === sessionId ? pane.mcodeActivity ?? null : null,
             // An exit reason belongs to the old session, not its replacement.
             exit: pane.sessionId === sessionId ? pane.exit : null,
             ownerViewId: pane.sessionId === sessionId ? pane.ownerViewId : null,
@@ -1101,7 +1111,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       // 상태줄에서 읽은 mcode 값은 mcode가 감지된 동안만 정본이다 — 감지가
       // 사라지거나 다른 에이전트가 잡히면 지운다(끝난 mcode의 값이 남지 않게).
       const mcodeStatus = agent?.agent === "mcode" ? pane.mcodeStatus ?? null : null;
-      if (pane.agent === agent && (pane.mcodeStatus ?? null) === mcodeStatus) return s;
+      // 상태 보고는 상태가 바뀔 때만 다시 오므로, 감지가 한 틱 빈 것(null)에는
+      // 지우지 않는다 — 기다리던 mcode의 "확인 대기"가 다음 보고까지 사라지지 않게.
+      const mcodeActivity = !agent || agent.agent === "mcode" ? pane.mcodeActivity ?? null : null;
+      if (pane.agent === agent && (pane.mcodeStatus ?? null) === mcodeStatus && (pane.mcodeActivity ?? null) === mcodeActivity) return s;
       const sameSession = agent?.agent === pane.resume?.agent && agent?.session_id === pane.resume?.agentSessionId;
       const resume = sameSession ? pane.resume : decodeResumeInfo({
         agent: agent?.agent,
@@ -1109,7 +1122,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         cwd: pane.cwd,
         title: agent?.session_name,
       }) ?? pane.resume;
-      return { panes: { ...s.panes, [leafId]: { ...pane, agent, resume, mcodeStatus } } };
+      return { panes: { ...s.panes, [leafId]: { ...pane, agent, resume, mcodeStatus, mcodeActivity } } };
     }),
 
   paneMcodeStatus: (leafId, status) =>
@@ -1118,6 +1131,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       // TUI는 프레임마다 상태줄을 다시 그리므로, 값이 같으면 구독자를 깨우지 않는다.
       if (!pane || sameMcodeStatus(pane.mcodeStatus, status)) return s;
       return { panes: { ...s.panes, [leafId]: { ...pane, mcodeStatus: status } } };
+    }),
+
+  paneMcodeActivity: (leafId, activity) =>
+    set((s) => {
+      const pane = s.panes[leafId];
+      if (!pane || (pane.mcodeActivity ?? null) === activity) return s;
+      return { panes: { ...s.panes, [leafId]: { ...pane, mcodeActivity: activity } } };
     }),
 
   paneBackgroundColor: (leafId, color) =>

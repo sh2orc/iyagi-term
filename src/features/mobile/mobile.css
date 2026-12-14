@@ -1,19 +1,24 @@
 .mobile-app { width: 100%; height: var(--visible-height, 100dvh); overflow: hidden; background: var(--bg); color: var(--fg); }
 .mobile-home-header { display: flex; align-items: baseline; gap: 12px; padding: max(14px, env(safe-area-inset-top)) 16px 10px; }
 .mobile-home-header h1 { margin: 0; font-size: 22px; }
-.mobile-home-header span { color: var(--muted); font-size: 12px; }
+.mobile-home-header span { color: var(--fg-muted); font-size: 12px; }
 .mobile-home { height: calc(var(--visible-height, 100dvh) - 64px); overflow-y: auto; display: grid; align-content: start; gap: 14px; padding: 0 12px max(18px, env(safe-area-inset-bottom)); }
 .mobile-host-card { display: grid; gap: 12px; padding: 14px; border: 1px solid; border-radius: 12px; background: var(--surface); }
 .mobile-host-card header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .mobile-host-card h2 { margin: 0; font-size: 17px; }
-.mobile-host-card small { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.mobile-host-card small { color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; }
 .mobile-automation { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
 .mobile-automation > div { display: grid; gap: 3px; }
-.mobile-automation small { color: var(--muted); }
+.mobile-automation small { color: var(--fg-muted); }
 .mobile-automation > p { flex: 1 0 100%; margin: 0; color: var(--danger); font-size: 12px; }
+/* 기다리는 동안의 재개·일시정지 단추(MobileApp.tsx가 네이티브 disabled 대신 aria-disabled로만 막는다): 초점 링은
+   그대로 그려지므로 눌러도 아무 일도 없다는 것만 보여 주면 된다. 전역 button:hover의 강조 테두리를 막고 흐린
+   글자·기본 커서로 둔다 — opacity로 흐리게 하면 초점 링까지 같이 흐려진다. */
+.mobile-automation button[aria-disabled="true"] { color: var(--fg-muted); border-color: var(--border); cursor: default; }
+.mobile-automation button[aria-disabled="true"]:hover { border-color: var(--border); }
 .mobile-session-list { display: grid; gap: 6px; }
 .mobile-session-list > button { display: grid; gap: 4px; padding: 10px; text-align: left; border: 1px solid var(--border); border-radius: 8px; }
-.mobile-session-list small { color: var(--muted); }
+.mobile-session-list small { color: var(--fg-muted); }
 .mobile-open-tabs { display: flex; gap: 8px; overflow-x: auto; padding: 10px 12px; }
 .mobile-home button, .mobile-open-tabs button { min-height: 44px; }
 .mobile-open-tabs button { flex: none; min-width: 44px; }
@@ -23,7 +28,7 @@
 .mobile-terminal-header button { min-width: 44px; min-height: 44px; }
 .mobile-terminal-header > div { display: grid; flex: 1; min-width: 0; }
 .mobile-terminal-header strong, .mobile-terminal-header small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mobile-terminal-header small { color: var(--muted); font-size: 10px; }
+.mobile-terminal-header small { color: var(--fg-muted); font-size: 10px; }
 .mobile-terminal-view { flex: 1; min-height: 0; overflow: hidden; padding: 4px; }
 .mobile-terminal-view .xterm { height: 100%; }
 .mobile-owner { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--border); font-size: 12px; }

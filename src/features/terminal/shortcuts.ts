@@ -364,16 +364,6 @@ function defaultBindingFor(
   }
 }
 
-/** 바인딩 표시 라벨(설정표·토스트용). meta 키 이름은 플랫폼을 따른다. */
-export function bindingLabel(binding: KeyBinding, platform: Platform = currentPlatform()): string {
-  const parts: string[] = [];
-  if (binding.ctrl) parts.push("Ctrl");
-  if (binding.meta) parts.push(platform === "darwin" ? "Cmd" : platform === "windows" ? "Win" : "Super");
-  if (binding.shift) parts.push("Shift");
-  parts.push(binding.code.replace(/^Key/, "").replace(/^Digit/, ""));
-  return parts.join("+");
-}
-
 /**
  * 메뉴·툴팁이 보이는 그 액션의 조합: 사용자 재정의가 있으면 그것, 없으면 기본표의 첫 조합.
  * "pass"(터미널로 돌려보냄)면 null — 앱이 그 조합을 갖지 않는다.

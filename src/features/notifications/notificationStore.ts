@@ -159,6 +159,8 @@ export function interventionKindKey(kind: string): string {
       return "notifications.kind.permission";
     case "question":
       return "notifications.kind.question";
+    case "auth":
+      return "notifications.kind.auth";
     case "stop":
       return "notifications.kind.stop";
     default:

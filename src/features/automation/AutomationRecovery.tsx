@@ -14,14 +14,14 @@ const labels = {
     check: "확인 방법 보기", unnamed: "이름 없는 규칙",
     choose: "직접 입력할 터미널 선택", list: "터미널 목록",
     clear: "검색 해제 후 ", waiting: "자동 재시도 대기", failed: "AI 작성 실패", queued: "재시도 접수 · 처리 확인 중",
-    limit: "AI 요청이 너무 잦습니다.", error: "AI 요청을 처리하지 못했습니다.", next: "다음 시도 예상", trigger: "다음 실행 조건을 기다립니다.",
+    deliveryFailed: "터미널 입력 실패", limit: "AI 요청이 너무 잦습니다.", error: "AI 요청을 처리하지 못했습니다.", next: "다음 시도 예상", trigger: "다음 실행 조건을 기다립니다.",
   },
   en: {
     retry: "Retry options", review: "Go to draft", manual: "Type in terminal", view: "View terminal",
     check: "Show status options", unnamed: "Unnamed rule",
     choose: "Choose terminal to type in", list: "Terminal list",
     clear: "Clear search · ", waiting: "Waiting for automatic retry", failed: "AI writing failed", queued: "Retry accepted · Checking progress",
-    limit: "AI rate limit reached.", error: "AI request failed.", next: "Estimated retry", trigger: "Waiting for the next trigger.",
+    deliveryFailed: "Terminal input failed", limit: "AI rate limit reached.", error: "AI request failed.", next: "Estimated retry", trigger: "Waiting for the next trigger.",
   },
 };
 
@@ -33,6 +33,10 @@ function recovery(rule: AutomationRule, target: AutomationTargetState & { retryQ
   if (target.retryQueued) return "queued";
   if (scheduledQuotaRetryAt(target) !== null) return "waiting";
   switch (target.reason_code) {
+    case "cli-not-reading":
+    case "input-blocked":
+    case "write-failed":
+      return "deliveryFailed";
     case "ai-rate-limited":
     case "ai-error":
       return target.phase === "watching" ? "waiting" : null;
@@ -40,6 +44,7 @@ function recovery(rule: AutomationRule, target: AutomationTargetState & { retryQ
     case "ai-auth":
     case "ai-quota":
     case "ai-rejected":
+    case "ai-max-tokens":
       return "failed";
     default:
       return null;
@@ -103,11 +108,11 @@ export function AutomationRecovery({ headingRef, rules, visibleRules, requests, 
       const reason = kind === "waiting"
         ? target.reason_code === "ai-rate-limited" ? copy.limit
           : target.reason_code === "ai-error" ? copy.error : t(`automation.reason.${target.reason_code}`)
-        : kind === "failed" ? contextFailure ?? t(`automation.reason.${target.reason_code}`) : "";
+        : kind === "failed" || kind === "deliveryFailed" ? contextFailure ?? t(`automation.reason.${target.reason_code}`) : "";
       const next = kind === "waiting" && (target.next_fire_at_ms == null
         ? copy.trigger : `${copy.next} ${new Date(target.next_fire_at_ms).toLocaleTimeString(language)}`);
       const option = kind === "draft" ? copy.review : kind === "cancelled" || kind === "queued" ? null
-        : contextFailure ? copy.check : copy.retry;
+        : contextFailure || kind === "deliveryFailed" ? copy.check : copy.retry;
       const rows = manual ? paused : failures;
       rows.push(
         <div className="automation-recovery-row" key={description}>

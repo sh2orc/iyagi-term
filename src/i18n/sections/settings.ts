@@ -158,8 +158,10 @@ export const ko = {
 
   "settings.item.claudeFullAutonomy.label": "Claude 완전 자율 권한",
   "settings.item.claudeFullAutonomy.description": "다음 실행부터 승인 없이 작업합니다. 체크를 끄면 실행 인자에서 자율 권한 옵션을 제거하고 CLI 자체 설정을 따릅니다.",
+  "settings.item.claudeFullAutonomy.compact": "승인 없이 실행됩니다.",
   "settings.item.codexFullAutonomy.label": "Codex 완전 자율 권한",
   "settings.item.codexFullAutonomy.description": "다음 실행부터 승인·샌드박스 제한 없이 작업합니다. 체크를 끄면 실행 인자에서 자율 권한 옵션을 제거하고 CLI 자체 설정을 따릅니다.",
+  "settings.item.codexFullAutonomy.compact": "승인·샌드박스 없이 실행됩니다.",
   "settings.item.automationFullAccess.label": "자동 입력 FULL ACCESS",
   "settings.item.automationFullAccess.description": "새 규칙은 입력 승인 대기 없이 진행하고 CLI 승인 메뉴와 암호 입력 가드에 자동 응답합니다. Git 커밋 승인 위임은 규칙마다 따로 켭니다. 이미 저장된 규칙은 바뀌지 않습니다.",
 
@@ -737,8 +739,10 @@ export const en: Record<keyof typeof ko, string> = {
 
   "settings.item.claudeFullAutonomy.label": "Claude full autonomy",
   "settings.item.claudeFullAutonomy.description": "Run without approval prompts on the next launch. Uncheck to remove autonomy options from launch arguments and use the CLI's own settings.",
+  "settings.item.claudeFullAutonomy.compact": "Runs without approval prompts.",
   "settings.item.codexFullAutonomy.label": "Codex full autonomy",
   "settings.item.codexFullAutonomy.description": "Run without approval prompts or sandbox restrictions on the next launch. Uncheck to remove autonomy options from launch arguments and use the CLI's own settings.",
+  "settings.item.codexFullAutonomy.compact": "Runs without approvals or sandbox limits.",
   "settings.item.automationFullAccess.label": "Automation FULL ACCESS",
   "settings.item.automationFullAccess.description": "New rules skip input approvals and answer CLI approval menus and password guards automatically. Delegate Git commit approval separately per rule. Saved rules stay as they are.",
 

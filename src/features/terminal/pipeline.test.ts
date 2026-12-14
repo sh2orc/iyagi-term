@@ -20,6 +20,7 @@ import { bytesToBase64 } from "../daemon/base64";
 const ATTACH_TIMEOUT_MS = 15000;
 const REPLAY_STALL_MS = 15000;
 const REPLAY_STALL_CHECK_MS = 5000;
+const REPLAY_DEADLINE_MS = 120000;
 
 interface RecordingTerminal extends PipelineTerminal {
   writes: Uint8Array[];
@@ -327,6 +328,132 @@ describe("SessionPipeline 재생 막힘 와치독", () => {
     expect(pipeline.currentMode).toBe("live");
     vi.advanceTimersByTime(3 * REPLAY_STALL_MS);
     expect(stalls).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("SessionPipeline 재생 기한", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("진행이 있어도 기한을 넘기면 기한 콜백이 발동하고, 실패로 치운 뒤에는 더 알리지 않는다", async () => {
+    const epoch = "e1";
+    const stalls = vi.fn();
+    let pipeline!: SessionPipeline;
+    // 실패 전환(컨트롤러의 failReplayDeadline)이 하는 일 — 붙어 있던 pipeline을 치운다.
+    const deadlines = vi.fn(() => pipeline.dispose());
+    // 끝이 먼 저널 — 기록이 계속 consum되어도 기한 안에 끝나지 않는다.
+    pipeline = new SessionPipeline(
+      {
+        client: fakeClient(epoch, 1, 1_000_000),
+        sessionId: "s1",
+        viewId: "v1",
+        terminal: fakeTerminal(),
+        uuid: () => "u",
+      },
+      { onReplayStalled: stalls, onReplayDeadlineExceeded: deadlines },
+    );
+    await pipeline.attach();
+    expect(pipeline.currentMode).toBe("replay");
+
+    // 점검 간격(5s)마다 기록 하나 — 진행은 이어지므로 막힘 판정(15s 무진행)에 걸리지 않는다.
+    const untilDeadline = REPLAY_DEADLINE_MS / REPLAY_STALL_CHECK_MS - 1;
+    for (let seq = 1; seq <= untilDeadline; seq += 1) {
+      pipeline.handleOutput(outputEvent(epoch, seq, `r${seq}`));
+      vi.advanceTimersByTime(REPLAY_STALL_CHECK_MS);
+    }
+    expect(pipeline.currentMode).toBe("replay");
+    expect(deadlines).not.toHaveBeenCalled();
+    expect(stalls).not.toHaveBeenCalled();
+
+    // 기한(120s)을 넘긴다 — 진행이 있었어도 재생이 끝나지 않았으면 실패로 전환한다.
+    pipeline.handleOutput(outputEvent(epoch, untilDeadline + 1, "last"));
+    vi.advanceTimersByTime(REPLAY_STALL_CHECK_MS);
+    expect(deadlines).toHaveBeenCalledTimes(1);
+    expect(stalls).not.toHaveBeenCalled();
+
+    // 실패로 치운 뒤에는 더 알리지 않는다 — 실패 오버레이가 조용히 되살아나지 않게.
+    vi.advanceTimersByTime(3 * REPLAY_DEADLINE_MS);
+    expect(deadlines).toHaveBeenCalledTimes(1);
+    expect(stalls).not.toHaveBeenCalled();
+  });
+
+  it("기한과 막힘이 같은 틱에 걸리면 기한만 알린다 — 실패로 끝낸 pane을 재접속 경로가 되살리지 않는다", async () => {
+    const epoch = "e1";
+    const stalls = vi.fn();
+    const deadlines = vi.fn();
+    // 레코드 1..3을 줘야 하는 저널인데 아무것도 주지 않는다 — 진행이 없다.
+    const pipeline = new SessionPipeline(
+      {
+        client: fakeClient(epoch, 1, 3),
+        sessionId: "s1",
+        viewId: "v1",
+        terminal: fakeTerminal(),
+        uuid: () => "u",
+      },
+      { onReplayStalled: stalls, onReplayDeadlineExceeded: deadlines },
+    );
+    await pipeline.attach();
+    expect(pipeline.currentMode).toBe("replay");
+
+    // 기한 직전까지는 막힘 알림만 반복된다(진행이 없으므로 15초부터).
+    vi.advanceTimersByTime(REPLAY_DEADLINE_MS - REPLAY_STALL_CHECK_MS);
+    expect(deadlines).not.toHaveBeenCalled();
+    const stallsBefore = stalls.mock.calls.length;
+    expect(stallsBefore).toBeGreaterThan(0);
+
+    // 기한을 넘긴 틱에는 기한만 알린다.
+    vi.advanceTimersByTime(REPLAY_STALL_CHECK_MS);
+    expect(deadlines).toHaveBeenCalledTimes(1);
+    expect(stalls.mock.calls.length).toBe(stallsBefore);
+    pipeline.dispose();
+  });
+
+  it("기한 전에 재생이 끝나면 기한 콜백 없이 live로 넘어간다", async () => {
+    const epoch = "e1";
+    const stalls = vi.fn();
+    const deadlines = vi.fn();
+    const pipeline = new SessionPipeline(
+      {
+        client: fakeClient(epoch, 1, 3),
+        sessionId: "s1",
+        viewId: "v1",
+        terminal: fakeTerminal(),
+        uuid: () => "u",
+      },
+      { onReplayStalled: stalls, onReplayDeadlineExceeded: deadlines },
+    );
+    await pipeline.attach();
+    for (let seq = 1; seq <= 3; seq += 1) pipeline.handleOutput(outputEvent(epoch, seq, `r${seq}`));
+    expect(pipeline.currentMode).toBe("live");
+    vi.advanceTimersByTime(3 * REPLAY_DEADLINE_MS);
+    expect(deadlines).not.toHaveBeenCalled();
+    expect(stalls).not.toHaveBeenCalled();
+    pipeline.dispose();
+  });
+
+  it("앱이 잠든 시간은 기한에 넣지 않는다 — 깨어난 직후 첫 틱이 정상 재생을 실패로 끝내지 않는다", async () => {
+    const epoch = "e1";
+    const stalls = vi.fn();
+    const deadlines = vi.fn();
+    const pipeline = new SessionPipeline(
+      {
+        client: fakeClient(epoch, 1, 1_000_000),
+        sessionId: "s1",
+        viewId: "v1",
+        terminal: fakeTerminal(),
+        uuid: () => "u",
+      },
+      { onReplayStalled: stalls, onReplayDeadlineExceeded: deadlines },
+    );
+    await pipeline.attach();
+    // 시계만 10분 뒤로 — 타이머는 돌지 않는다(앱이 잠든 상태).
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    // 깨어나자마자 재생이 이어진다.
+    pipeline.handleOutput(outputEvent(epoch, 1, "r1"));
+    vi.advanceTimersByTime(REPLAY_STALL_CHECK_MS);
+    expect(deadlines).not.toHaveBeenCalled();
+    expect(stalls).not.toHaveBeenCalled();
+    pipeline.dispose();
   });
 });
 

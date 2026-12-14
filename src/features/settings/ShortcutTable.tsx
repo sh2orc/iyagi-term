@@ -1,12 +1,12 @@
 import { useI18n } from "../../i18n";
 import { usePreferences } from "../../store/preferences";
-import { bindingLabel, effectiveBinding, type Platform, type ShortcutAction, type ShortcutOverrides } from "../terminal/shortcuts";
+import { shortcutHint, type Platform, type ShortcutAction, type ShortcutOverrides } from "../terminal/shortcuts";
 import { shortcutHints } from "./shortcutHints";
 import "./shortcutTable.css";
 
+// 재정의한 행도 기본 행·메뉴·툴팁과 같은 표기로 보인다(macOS는 ⇧⌘ 기호, 그 외는 Ctrl+Shift+…).
 export function shortcutBindingLabel(action: ShortcutAction, platform: Platform, overrides: ShortcutOverrides, fallback: string) {
-  const binding = effectiveBinding(action, platform, overrides);
-  return binding ? bindingLabel(binding, platform) : fallback;
+  return shortcutHint(action, platform, overrides) ?? fallback;
 }
 
 export function ShortcutTable({ platform }: { platform: Platform }) {

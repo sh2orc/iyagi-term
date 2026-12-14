@@ -543,6 +543,7 @@ export function DecisionPanel(props: DecisionPanelProps): JSX.Element {
             onChange={(event) => setText(event.target.value)}
             onCompositionStart={() => { composingRef.current = true; }}
             onCompositionEnd={() => { composingRef.current = false; }}
+            onBlur={() => { composingRef.current = false; }}
             onKeyDown={(event) => {
               // 조합 중 Enter는 IME 확정이다 — 전송하지 않는다. 일반 Enter는 줄바꿈.
               if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey)) return;

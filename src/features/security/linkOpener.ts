@@ -63,6 +63,8 @@ const PARTICLE =
 const AFTER_HOST = /^(https?:\/\/[^/?#]*[a-z0-9\]])[가-힣]+$/i;
 /** 경로에는 한글이 올 수 있어(…/wiki/서울, …/2024년) 영문·숫자·닫는 괄호나 맨 앞 `/` 뒤에 붙은 조사만 뺀다. */
 const AFTER_PATH = new RegExp(`^(https?://[^/?#]*(?:/|[/?#].*[a-z0-9)\\]]))(?:${PARTICLE})$`, "i");
+/** 여는 마크다운이 바로 앞에 있을 때의 닫는 기호(조사는 뒤에 올 수 있다). */
+const MARKDOWN_END = new RegExp(`(?:\\*\\*|__|[*_])(?=(?:${PARTICLE})?$)`);
 
 /** https/http URL 후보 추출(링크 provider용). */
 export function findUrls(text: string): Array<{ start: number; end: number; url: string }> {
@@ -96,7 +98,10 @@ export function findUrls(text: string): Array<{ start: number; end: number; url:
       }
     }
     // 문장 끝 구두점("…/repo." "…/a,")과 이어 쓴 조사("…/repo를")는 주소가 아니다 — 밑줄 범위(end)도 같이 줄인다.
-    const raw = match[0].slice(0, end).replace(/[.,;:!?]+$/, "").replace(AFTER_HOST, "$1").replace(AFTER_PATH, "$1");
+    const candidate = match[0].slice(0, end).replace(/[.,;:!?]+$/, "");
+    const wrapped = /(?:\*\*|__|[*_])$/.test(text.slice(0, match.index));
+    const unwrapped = wrapped ? candidate.replace(MARKDOWN_END, "") : candidate;
+    const raw = unwrapped.replace(AFTER_HOST, "$1").replace(AFTER_PATH, "$1");
     const url = sanitizeUrl(raw);
     if (url) results.push({ start: match.index, end: match.index + raw.length, url });
   }

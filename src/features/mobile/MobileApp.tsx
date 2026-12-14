@@ -6,7 +6,7 @@ import type { LaunchRequest } from "../../generated/LaunchRequest";
 import type { HostSample } from "../../generated/HostSample";
 import type { WorkloadSummary } from "../../generated/WorkloadSummary";
 import type { AutomationProviderReport } from "../../generated/AutomationProviderReport";
-import type { DaemonClient } from "../daemon/client";
+import { RpcClientError, type DaemonClient } from "../daemon/client";
 import { HostsPanel } from "../hosts/HostsPanel";
 import { loadHostSummaries, refreshSummary, startSummarySync, summaryErrorText, useSummaryStore } from "../summary/summaryStore";
 import { MobileTerminal } from "./MobileTerminal";
@@ -155,6 +155,9 @@ function MobileAutomationControl({ client, hostName, foregroundRevision }: {
   const { t } = useI18n();
   const [report, setReport] = useState<AutomationProviderReport | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // 데몬이 reason_code로 알린 거절 — 다른 기기가 먼저 상태를 바꿔 이 요청이 적용되지 않은 경우다.
+  // 일반 실패 문구에 영어 원문("refresh provider status")이 섞이지 않게 따로 둔다.
+  const [conflict, setConflict] = useState(false);
   const [pending, setPending] = useState(false);
   const [retry, setRetry] = useState(0);
   const generation = useRef(0);
@@ -168,6 +171,7 @@ function MobileAutomationControl({ client, hostName, foregroundRevision }: {
     setReport(null);
     setPending(false);
     setError(null);
+    setConflict(false);
     void api.call(client, { action: "read" }).then(next => {
       if (generation.current === id) setReport(next);
     }).catch(cause => {
@@ -182,6 +186,8 @@ function MobileAutomationControl({ client, hostName, foregroundRevision }: {
   if (!client.automationProviders) return null;
   const action = !report && error ? t("terminal.overlay.retry")
     : report?.paused ? t("mobile.automation.resume") : t("mobile.automation.pause");
+  // 가시 텍스트와 접근 가능한 이름을 같은 글자로 둔다 — pending 중에는 둘 다 "변경 중…"이다.
+  const label = pending ? t("mobile.automation.changing") : action;
   const change = async () => {
     const api = client.automationProviders;
     if (!api || pendingRef.current) return;
@@ -194,11 +200,16 @@ function MobileAutomationControl({ client, hostName, foregroundRevision }: {
         const latest = await api.call(client, { action: "read" });
         if (generation.current !== id) return;
         const next = await api.call(client, {
-          action: latest.paused ? "resume" : "pause", revision: latest.revision,
+          // 누른 단추의 의도(보이는 상태)를 그대로 보낸다 — 다른 기기가 먼저 바꿔 놓았어도 "일시정지"는 일시정지다.
+          // revision만 최신 값을 써서 다른 기기의 변경과 어긋나지 않게 한다.
+          action: report.paused ? "resume" : "pause", revision: latest.revision,
         });
         if (generation.current === id) setReport(next);
       } catch (cause) {
-        if (generation.current === id) setError(hostErrorText(cause));
+        if (generation.current === id) {
+          setError(hostErrorText(cause));
+          setConflict(cause instanceof RpcClientError && cause.details?.reason_code === "provider_conflict");
+        }
       } finally {
         if (generation.current === id) {
           pendingRef.current = false;
@@ -219,11 +230,15 @@ function MobileAutomationControl({ client, hostName, foregroundRevision }: {
             : error ? t("mobile.automation.unknown") : t("automation.ops.loading")}
         </small>
       </div>
-      <button type="button" disabled={pending || (!report && !error)} aria-label={`${action} · ${hostName}`}
+      {/* 기다리는 동안에도 초점을 잃지 않게 네이티브 disabled 대신 aria-disabled만 쓴다 — 단추가 초점 순서에서
+          빠지면 키보드 초점 링(src/app/focusRing.css)이 사라지고, 누르던 자리도 잃는다. change()는 pending이거나
+          아직 상태를 모르는 동안에는 아무것도 하지 않으므로 눌러도 요청이 나가지 않는다. */}
+      <button type="button" aria-disabled={pending || (!report && !error)} aria-busy={pending}
+        aria-label={`${label} · ${hostName}`}
         title={t("automation.provider.hint")} onClick={() => void change()}>
-        {pending ? t("mobile.automation.changing") : action}
+        {label}
       </button>
-      {error ? <p role="alert">{t("mobile.automation.failed", { reason: error })}</p> : null}
+      {error ? <p role="alert">{conflict ? t("mobile.automation.conflict") : t("mobile.automation.failed", { reason: error })}</p> : null}
     </div>
   );
 }

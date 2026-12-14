@@ -151,6 +151,24 @@ it("다른 창의 미확인 요청을 덮어쓰지 않고 복원하며 이 창�
   expect(s.input(ui).value).toBe("이 창의 새 초안"); expect(s.input(ui).disabled).toBe(false); ui.unmount();
 });
 
+it("다른 창의 본문을 읽지 못해도 이 창의 초안을 보이고 요청 확인 뒤 복원한다", async () => {
+  const s = await setup(), journal = getMessageJournal();
+  const ui = await s.mount();
+  const ref = await uploadTextArtifact(s.client, "다른 창의 지시", { missionId: s.mission.id });
+  const other = { request_id: crypto.randomUUID(), mission_id: s.mission.id, expected_revision: s.mission.revision,
+    target_task_id: null, body_ref: ref };
+  await journal.save(other);
+  vi.spyOn(s.client, "artifactRead").mockRejectedValueOnce(new Error("connection lost"));
+  const send = vi.spyOn(s.client, "missionMessage");
+  setValue(s.input(ui), "이 창의 새 초안"); click(s.button(ui)); await flushAsync(12);
+  expect(send).not.toHaveBeenCalled();
+  expect(s.input(ui).value).toBe("이 창의 새 초안");
+  click(s.button(ui)); await flushAsync(12);
+  expect(send).toHaveBeenCalledTimes(1); expect(send).toHaveBeenCalledWith(other);
+  expect(s.input(ui).value).toBe("이 창의 새 초안"); expect(s.input(ui).disabled).toBe(false);
+  ui.unmount();
+});
+
 it("현재 미션의 수신자만 모으고, 다른 창의 요청 확인 뒤 이 창의 초안과 나머지 항목을 유지한다", async () => {
   const s = await setup(), journal = getMessageJournal();
   const task = fakeTask(s.mission.id, "running");
@@ -279,7 +297,7 @@ it("이전 복구 읽기가 늦게 끝나도 새 화면 상태를 덮어쓰지 �
   let release!: (value: null) => void;
   vi.spyOn(journal, "load").mockImplementationOnce(() => new Promise(r => { release = r; }));
   const first = renderUi(s.render());
-  expect(s.input(first).disabled).toBe(true);
+  expect(s.input(first).disabled).toBe(false);
   first.unmount(); act(() => resetMessageDraftsForTests());
   const next = await s.mount(); setValue(s.input(next), "새 화면의 초안");
   release(null); await flushAsync(5);

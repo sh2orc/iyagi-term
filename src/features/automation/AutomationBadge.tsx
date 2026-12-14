@@ -1,22 +1,136 @@
-import { useContext, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { ControllerContext } from "../../app/controllerContext";
+import { cyclePanelTab } from "../../app/dialogFocus";
+import { useCompositionKeys } from "../../app/useCompositionKeys";
+import type { AutomationFieldChoice } from "../../generated/AutomationFieldChoice";
+import type { AutomationFieldIssue } from "../../generated/AutomationFieldIssue";
+import type { AutomationFieldReport } from "../../generated/AutomationFieldReport";
 import type { AutomationRuleSnapshot } from "../../generated/AutomationRuleSnapshot";
+import type { AutomationTargetState } from "../../generated/AutomationTargetState";
 import { useI18n } from "../../i18n";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import { normalizeHostId } from "../bridge/hostKeys";
-import { automationReasonText, paneAutomationSummary, specFullAccess } from "./automationSpec";
-import { useAutomationStore } from "./automationStore";
+import type { DaemonClient } from "../daemon/client";
+import { auditText } from "./auditMask";
+import {
+  automationDraftNeedsReview, automationReasonText, paneAutomationSummary, paneReviewTarget, specFullAccess, textPreview,
+} from "./automationSpec";
+import {
+  beginFieldMutation, fieldMutationFor, refreshReviewIfCurrent, reviewRequestFor, submitReview, useAutomationStore,
+} from "./automationStore";
 import { watchFireReceipts } from "./fireRecovery";
 import "./automation.css";
 import "./automationBadge.css";
 
 const labels = {
-  ko: { writing: "AI 작성 중", draft: "초안 작성 중", ready: "초안 준비됨", review: "초안만 받기",
-    pending: "전환 중", check: "초안 전환을 확인하지 못했습니다. 자동 입력 규칙과 터미널 입력줄을 확인하세요." },
-  en: { writing: "AI writing", draft: "Drafting", ready: "Draft ready", review: "Draft only",
-    pending: "Switching", check: "Could not confirm the switch to draft only. Check the rule and terminal input." },
+  ko: {
+    writing: "AI 작성 중", draft: "초안 작성 중", ready: "초안 준비됨", review: "초안만 받기",
+    pending: "전환 중", check: "초안 전환을 확인하지 못했습니다. 자동 입력 규칙과 터미널 입력줄을 확인하세요.",
+    awaiting: "검토 대기", partial: "일부만 입력됨", failed: "자동 입력 오류",
+    // "초안만 받기" 요청이 거절된 것인지, 결과를 확인하지 못한 것인지 나눈다.
+    switchRuleChanged: "규칙이 그 사이 바뀌어 초안 전환 요청이 거절됐습니다. 자동 입력 화면에서 규칙을 확인한 뒤 다시 시도하세요.",
+    switchBusy: "다른 요청이 처리 중이라 초안 전환 요청이 거절됐습니다. 잠시 뒤 다시 시도하세요.",
+    switchRefused: (why: string) => `초안 전환 요청이 거절됐습니다. 규칙과 터미널 입력줄을 확인하세요. (사유: ${why})`,
+    switchUnreachable: "초안 전환 요청이 실행 관리자에 닿았는지 확인하지 못했습니다. 규칙 상태와 터미널 입력줄을 확인하세요.",
+    // pane 검토 창
+    open: "검토", dialog: "AI 입력 검토", original: "AI 원문", line: (n: number) => `${n}번째 줄`,
+    close: "닫기", preview: "검증", apply: "수정 적용", undo: "수정 적용 되돌리기", approve: "승인", insert: "승인(입력만)", reject: "거절",
+    hint: (enter: boolean) => enter ? "승인하면 입력하고 Enter까지 보냅니다." : "승인하면 입력만 하고 Enter는 보내지 않습니다.",
+    dirty: "수정 내용이 아직 적용되지 않았습니다. 검증한 뒤 적용하세요.",
+    applied: "수정이 적용된 원문입니다. 승인하면 이 내용으로 전송합니다. 다시 고치려면 적용을 되돌리세요.",
+    validated: (bytes: number, limit: number) => `검증을 통과했습니다 (${bytes}/${limit}바이트). 적용할 수 있습니다.`,
+    confirmRisk: "위험한 명령일 수 있음을 확인했습니다",
+    confirmHint: "위험 확인 칸을 체크해야 승인할 수 있습니다.",
+    inactive: "규칙이 멈춰 있어 결정할 수 없습니다. 자동 입력 화면에서 재개하세요.",
+    previewOnly: "이 제안은 미리보기만 허용됩니다. 승인할 수 없습니다.",
+    tooManyLines: "줄이 너무 많아 이 창에서는 고칠 수 없습니다. 자동 입력 화면에서 줄별로 검토하세요.",
+    noFields: "이 실행 관리자는 줄별 수정을 지원하지 않습니다. 원문 확인과 승인·거절만 할 수 있습니다.",
+    validating: "수정 내용을 검증하는 중입니다.",
+    applying: "수정 적용 결과를 확인하는 중입니다.", undoing: "수정 적용을 되돌리는 중입니다.",
+    approving: "승인 요청을 처리하는 중입니다.", rejecting: "거절 요청을 처리하는 중입니다.",
+    stale: "검토본이 바뀌었거나 이미 처리 중입니다. 목록을 다시 확인하세요.",
+    mismatch: "응답을 이해하지 못해 적용하지 않았습니다. 목록을 다시 확인하세요.",
+    changed: "검토본이 바뀌었거나 규칙이 멈춰 있어 처리하지 않았습니다. 목록을 다시 확인하세요.",
+    conflict: "실행 충돌로 처리하지 않았습니다. 자동 입력 화면에서 다시 확인하세요.",
+    unconfirmed: "처리 결과를 확인하지 못했습니다. 터미널을 확인한 뒤 다시 시도하세요.",
+    requestBusy: "같은 검토본을 이미 처리하고 있습니다.",
+    ruleChanged: "규칙이 그 사이 바뀌어 처리하지 않았습니다. 목록을 다시 확인하세요.",
+    refused: (why: string) => `요청이 거절됐습니다. 목록을 다시 확인하세요. (사유: ${why})`,
+    approved: "AI 입력을 승인했습니다.", rejected: "AI 입력을 거절했습니다.",
+  },
+  en: {
+    writing: "AI writing", draft: "Drafting", ready: "Draft ready", review: "Draft only",
+    pending: "Switching", check: "Could not confirm the switch to draft only. Check the rule and terminal input.",
+    awaiting: "Review waiting", partial: "Partly typed", failed: "Auto input error",
+    switchRuleChanged: "The rule changed, so the switch to draft only was refused. Check the rule in the auto input screen and try again.",
+    switchBusy: "Another request is in progress, so the switch to draft only was refused. Try again in a moment.",
+    switchRefused: (why: string) => `The switch to draft only was refused. Check the rule and the terminal input line. (Reason: ${why})`,
+    switchUnreachable: "Could not tell whether the switch to draft only reached the daemon. Check the rule state and the terminal input line.",
+    open: "Review", dialog: "AI input review", original: "AI original", line: (n: number) => `Line ${n}`,
+    close: "Close", preview: "Validate", apply: "Apply edits", undo: "Undo applied edits", approve: "Approve", insert: "Approve (type only)", reject: "Reject",
+    hint: (enter: boolean) => enter ? "Approving types the input and sends Enter." : "Approving types the input without sending Enter.",
+    dirty: "Your edits are not applied yet. Validate, then apply.",
+    applied: "This is the edited text. Approving sends exactly this. Undo the applied edits before editing again.",
+    validated: (bytes: number, limit: number) => `Validation passed (${bytes}/${limit} bytes). You can apply the edits.`,
+    confirmRisk: "I understand this may be a destructive command",
+    confirmHint: "Tick the risk confirmation to approve.",
+    inactive: "The rule is paused, so no decision can be made here. Resume it in the auto input screen.",
+    previewOnly: "This proposal only allows a preview. It cannot be approved.",
+    tooManyLines: "Too many lines to edit here. Review line by line in the auto input screen.",
+    noFields: "This daemon does not support line edits. You can only read the original and approve or reject.",
+    validating: "Validating the edits.",
+    applying: "Checking the result of the applied edits.", undoing: "Undoing applied edits.",
+    approving: "Approving the request.", rejecting: "Rejecting the request.",
+    stale: "The review changed or is already being processed. Check the list again.",
+    mismatch: "The reply could not be understood, so nothing was applied. Check the list again.",
+    changed: "The review changed or the rule is paused, so nothing was done. Check the list again.",
+    conflict: "An execution conflict stopped this. Check again in the auto input screen.",
+    unconfirmed: "The result could not be confirmed. Check the terminal before trying again.",
+    requestBusy: "This review is already being processed.",
+    ruleChanged: "The rule changed, so nothing was done. Check the list again.",
+    refused: (why: string) => `The request was refused. Check the list again. (Reason: ${why})`,
+    approved: "AI input approved.", rejected: "AI input rejected.",
+  },
 };
+
+type Copy = (typeof labels)[keyof typeof labels];
+
+/**
+ * 요청 실패를 나눈다: 데몬이 코드로 거절한 것(규칙 변경·처리 중·그 밖), 그리고 답을 받지 못해
+ * 결과를 확인하지 못한 것. 답을 받지 못한 것은 적용됐을 수도 있어 "거절"로 말하면 거짓말이 된다.
+ */
+function failureKind(error: unknown): { kind: "unconfirmed" | "ruleChanged" | "busy" | "refused"; why: string } {
+  const failure = error as { code?: string; details?: { reason_code?: string } } | null;
+  const code = failure?.code;
+  const why = failure?.details?.reason_code ?? code ?? "";
+  if (!code || code === "DAEMON_UNAVAILABLE" || code === "TIMEOUT") return { kind: "unconfirmed", why };
+  if (code === "REVISION_CONFLICT" || why === "automation_rule_changed") return { kind: "ruleChanged", why };
+  if (code === "BUSY") return { kind: "busy", why };
+  return { kind: "refused", why };
+}
+
+/** 검토 창의 요청 실패 문구. */
+function requestProblem(error: unknown, copy: Copy): string {
+  const { kind, why } = failureKind(error);
+  return kind === "unconfirmed" ? copy.unconfirmed
+    : kind === "ruleChanged" ? copy.ruleChanged
+    : kind === "busy" ? copy.requestBusy
+    : copy.refused(why);
+}
+
+const FIELD_ISSUES: ReadonlySet<AutomationFieldIssue | null> = new Set<AutomationFieldIssue | null>(
+  [null, "empty", "format", "length", "sensitive", "trigger", "submit", "policy"],
+);
+
+/** 지금 보낸 줄 그대로를 데몬이 검증한 응답인가 — 화면에 없는 내용을 적용하지 않으려고 확인한다. */
+function usableReport(result: AutomationFieldReport | undefined, text: string, submit: boolean): result is AutomationFieldReport {
+  return !!result && Array.isArray(result.rows) && FIELD_ISSUES.has(result.issue) && result.submit === submit
+    && typeof result.confirmation === "boolean" && Number.isSafeInteger(result.bytes) && result.bytes >= 0
+    && Number.isSafeInteger(result.limit) && result.limit > 0
+    && (result.text === null || typeof result.text === "string")
+    && (result.issue !== null || result.text === text);
+}
 
 function paneWriter(rules: readonly AutomationRuleSnapshot[], sessionId: string) {
   let draft;
@@ -45,13 +159,314 @@ function paneWriter(rules: readonly AutomationRuleSnapshot[], sessionId: string)
   return draft;
 }
 
+/**
+ * pane에서 여는 검토 창 — 대기 원문을 보고, 줄을 고쳐 적용하고, 승인·거절한다.
+ * 검토본이 바뀌면(적용·새 제안) 편집을 새로 시작하고, 사라지면(승인·거절·교체) 닫힌다.
+ */
+function PaneReviewDialog({ sessionId, client, opener, fallback, onClose, announce, isCurrent }: {
+  sessionId: string;
+  client: DaemonClient;
+  opener: RefObject<HTMLButtonElement | null>;
+  fallback: RefObject<HTMLButtonElement | null>;
+  onClose: (reason?: "empty") => void;
+  announce: (kind: "approved" | "rejected", text: string) => void;
+  isCurrent: () => boolean;
+}) {
+  const review = useAutomationStore(s => paneReviewTarget(s.rules, sessionId));
+  const pending = review !== null;
+  useEffect(() => { if (!pending) onClose("empty"); }, [pending, onClose]);
+  if (!review) return null;
+  const { rule, target } = review;
+  const identity = JSON.stringify([rule.rule_id, target.session_id, target.review_id]);
+  return <PaneReviewState key={identity} rule={rule} target={target} client={client}
+    opener={opener} fallback={fallback} onClose={onClose} announce={announce} isCurrent={isCurrent} />;
+}
+
+function PaneReviewState({ rule, target, client, opener, fallback, onClose, announce, isCurrent }: {
+  rule: AutomationRuleSnapshot;
+  target: AutomationTargetState;
+  client: DaemonClient;
+  opener: RefObject<HTMLButtonElement | null>;
+  fallback: RefObject<HTMLButtonElement | null>;
+  onClose: () => void;
+  announce: (kind: "approved" | "rejected", text: string) => void;
+  isCurrent: () => boolean;
+}) {
+  // 같은 검토본의 폼이 교체되어도 진행 중인 요청의 결과를 새 폼에서 알린다.
+  const [problem, setProblem] = useState("");
+  const [outcome, setOutcome] = useState<"" | "refused" | "unconfirmed">("");
+  const key = JSON.stringify([rule.rule_id, target.review_id, target.pending_text, target.pending_submit,
+    !!target.fields_applied, !!target.draft_stale, target.config_version, !!target.risk_confirmation_required, target.safety]);
+  return <PaneReviewForm key={key} rule={rule} target={target} client={client} opener={opener} fallback={fallback}
+    onClose={onClose} announce={announce} isCurrent={isCurrent} problem={problem} setProblem={setProblem} outcome={outcome} setOutcome={setOutcome} />;
+}
+
+function PaneReviewForm({ rule, target, client, opener, fallback, onClose, announce, isCurrent, problem, setProblem, outcome, setOutcome }: {
+  rule: AutomationRuleSnapshot;
+  target: AutomationTargetState;
+  client: DaemonClient;
+  opener: RefObject<HTMLButtonElement | null>;
+  fallback: RefObject<HTMLButtonElement | null>;
+  onClose: () => void;
+  announce: (kind: "approved" | "rejected", text: string) => void;
+  isCurrent: () => boolean;
+  problem: string;
+  setProblem: (value: string) => void;
+  outcome: "" | "refused" | "unconfirmed";
+  setOutcome: (value: "" | "refused" | "unconfirmed") => void;
+}) {
+  const { language, t } = useI18n();
+  const copy = labels[language];
+  const id = useId();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const compositionKeys = useCompositionKeys();
+  // 처리 중 재진입은 렌더 상태만으로 막지 않는다 — 같은 틱에 들어온 두 번째 호출이 finally에서 상태를 되돌릴 수 있다.
+  const deciding = useRef(false);
+  const reviewId = target.review_id;
+  const original = target.pending_text ?? "";
+  const parts = original.split("\n");
+  // 데몬은 줄마다 한 행으로 본다(32줄을 넘으면 원문 전체가 한 행). 그 모델 그대로 요청한다.
+  const originalLines = parts.length > 32 ? [original] : parts;
+  const submit = target.pending_submit === true;
+  const editable = parts.length <= 32 && reviewId != null && !!client.automationFields;
+  const [lines, setLines] = useState(originalLines);
+  const [report, setReport] = useState<AutomationFieldReport>();
+  const [phase, setPhase] = useState<"idle" | "preview" | "apply" | "undo" | "approve" | "reject">("idle");
+  const [confirmed, setConfirmed] = useState(false);
+  const mutation = useAutomationStore(s => reviewId != null ? fieldMutationFor(s, rule.rule_id, target.session_id, reviewId) : undefined);
+  // 처리 중 여부는 폼이 아니라 스토어에서 읽는다 — 요청이 끝나기 전에 검토본이 바뀌어 폼이 교체되면 새 폼은 그 요청을 모른다.
+  // 모른 채로 두면 "처리 중"인데도 다시 보낼 수 있고, 보낸 요청은 "이미 처리 중"을 거절로 잘못 알린다.
+  const request = useAutomationStore(s => reviewId != null ? reviewRequestFor(s, rule.rule_id, target.session_id, reviewId) : undefined);
+  const decidingNow = request?.phase === "pending";
+  const busy = phase !== "idle" || mutation !== undefined || decidingNow;
+  // 요청이 끝나기 전에는 닫지 않는다 — 교체된 폼에서도 같은 기준으로 막는다.
+  const closable = phase === "idle" && !decidingNow && !mutation;
+  const dirty = lines.some((line, i) => line !== originalLines[i]);
+  const masked = lines.some(line => line === "[redacted]") || originalLines.some(line => line === "[redacted]");
+  const choices: AutomationFieldChoice[] = lines.map((line, i) => line === originalLines[i] ? { kind: "accept" } : { kind: "edit", text: line });
+  const stale = target.draft_stale === true;
+  const previewOnly = target.safety?.action === "preview";
+  const inactive = rule.status !== "active";
+  const needsConfirm = target.risk_confirmation_required === true || automationDraftNeedsReview(original);
+  // 적용하지 않은 수정이 있는 동안에는 승인할 수 없다 — 화면에 없는 원문이 전송되면 안 된다.
+  const canDecide = !busy && !inactive && !stale && !previewOnly && !dirty && (!needsConfirm || confirmed);
+  // 처리 중 안내가 가장 먼저다 — 다른 화면이 보낸 요청이 끝나기 전에는 지난 오류 문구가 그 상태를 가리지 않는다.
+  const message = decidingNow
+    ? (request?.action === "approve" ? copy.approving : request?.action === "reject" ? copy.rejecting : copy.requestBusy)
+    : problem !== "" ? problem
+    : phase === "preview" ? copy.validating
+    : phase === "undo" ? copy.undoing
+    : mutation ? copy.applying
+    : phase === "approve" ? copy.approving
+    : phase === "reject" ? copy.rejecting
+    : reviewId == null ? t("automation.review.unavailable")
+    : stale ? t("automation.review.stale")
+    : previewOnly ? copy.previewOnly
+    : inactive ? copy.inactive
+    : !editable ? (client.automationFields ? copy.tooManyLines : copy.noFields)
+    : masked ? t("automation.fields.sensitive")
+    : report ? (report.issue ? t(`automation.fields.${report.issue}`) : copy.validated(report.bytes, report.limit))
+    : dirty ? copy.dirty
+    : target.fields_applied ? copy.applied
+    : needsConfirm && !confirmed ? copy.confirmHint
+    : copy.hint(submit);
+
+  useLayoutEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    // 진입 포커스는 창 자신에 둔다 — showModal 기본값은 첫 편집칸에 커서를 두어, 첫 Enter가 줄바꿈이 되고 첫 키가 초안을 고친다.
+    element.focus({ preventScroll: true });
+    return () => {
+      // 사용자가 이미 다른 곳으로 이동했다면 늦은 상태 변경으로 초점을 빼앗지 않는다.
+      const active = document.activeElement;
+      const shouldRestore = active === document.body || element.contains(active);
+      element.close();
+      if (shouldRestore) {
+        const button = [opener.current, fallback.current].find(item => item?.isConnected &&
+          !item.matches(":disabled") && !item.closest('[hidden], [inert], [aria-hidden="true"]'));
+        button?.focus({ preventScroll: true });
+      } else if (active instanceof HTMLElement && active.isConnected && document.activeElement !== active) {
+        // 브라우저가 dialog.close()에서 호출 위치를 복원했더라도 이미 옮긴 초점은 유지한다.
+        active.focus({ preventScroll: true });
+      }
+    };
+  }, [opener, fallback]);
+
+  /** 요청 실패를 문구와 종류로 함께 남긴다 — 종류는 낭독 영역(data-outcome)에 그대로 노출된다. */
+  function reportFailure(error: unknown) {
+    setOutcome(failureKind(error).kind === "unconfirmed" ? "unconfirmed" : "refused");
+    setProblem(requestProblem(error, copy));
+  }
+
+  function edit(index: number, value: string) {
+    const next = auditText(value);
+    setLines(current => current.map((line, i) => i === index ? next : line));
+    setReport(undefined);
+    setProblem("");
+    setOutcome("");
+  }
+
+  async function preview() {
+    if (!client.automationFields || reviewId == null || busy || target.fields_applied) return;
+    setPhase("preview");
+    setProblem("");
+    setOutcome("");
+    try {
+      const result = await client.automationFields({
+        rule_id: rule.rule_id, session_id: target.session_id, review_id: reviewId, action: "preview", choices, submit,
+      });
+      if (!usableReport(result, lines.join("\n"), submit)) {
+        setReport(undefined);
+        setProblem(copy.mismatch);
+      } else if (result.issue === "sensitive" || (result.text !== null && auditText(result.text) === "[redacted]")) {
+        setReport({ ...result, text: null, issue: "sensitive" });
+      } else {
+        setReport(result);
+      }
+    } catch (error) {
+      setReport(undefined);
+      reportFailure(error);
+    } finally {
+      setPhase("idle");
+    }
+  }
+
+  async function mutate(action: "apply" | "undo") {
+    if (!client.automationFields || reviewId == null || busy || inactive) return;
+    if (action === "undo" ? !target.fields_applied
+      : target.fields_applied || !report || report.issue !== null || report.text === null) return;
+    const finish = beginFieldMutation(client, rule.rule_id, target.session_id, reviewId);
+    if (!finish) {
+      setProblem(copy.stale);
+      return;
+    }
+    setPhase(action);
+    setProblem("");
+    setOutcome("");
+    let committed = false;
+    try {
+      const result = await client.automationFields({
+        rule_id: rule.rule_id, session_id: target.session_id, review_id: reviewId, action,
+        choices: action === "undo" ? [] : choices, submit: action === "undo" ? false : submit,
+      });
+      if (result && FIELD_ISSUES.has(result.issue)) committed = result.issue === null;
+      if (!committed) {
+        setReport(undefined);
+        setProblem(result && FIELD_ISSUES.has(result.issue) && result.issue !== null
+          ? t(`automation.fields.${result.issue}`) : copy.mismatch);
+      }
+    } catch (error) {
+      setReport(undefined);
+      reportFailure(error);
+    } finally {
+      // 응답이 유실돼도 데몬은 반영했을 수 있다. 다시 보내지 않고 목록으로 맞춘다.
+      await refreshReviewIfCurrent(client).catch(() => { setOutcome("unconfirmed"); setProblem(copy.unconfirmed); });
+      finish(committed);
+      setPhase("idle");
+    }
+  }
+
+  async function decide(action: "approve" | "reject") {
+    if (reviewId == null || busy || deciding.current) return;
+    deciding.current = true;
+    setPhase(action);
+    setProblem("");
+    setOutcome("");
+    try {
+      const result = await submitReview(client, {
+        rule_id: rule.rule_id, action, session_id: target.session_id, review_id: reviewId,
+        ...(action === "approve" && target.risk_confirmation_required === true && confirmed ? { risk_confirmed: true } : {}),
+      }, rule);
+      if (result === "confirmed") {
+        if (!isCurrent()) return;
+        flashToast(action === "approve" ? copy.approved : copy.rejected);
+        // 창이 닫히면 안쪽 낭독 영역도 사라진다 — 결과는 pane 낭독 영역에 남긴다.
+        announce(action === "approve" ? "approved" : "rejected", action === "approve" ? copy.approved : copy.rejected);
+        onClose();
+        return;
+      }
+      if (result === "changed") { setOutcome("refused"); setProblem(copy.changed); }
+      else if (result === "conflict") { setOutcome("refused"); setProblem(copy.conflict); }
+      else if (result === "unconfirmed") { setOutcome("unconfirmed"); setProblem(copy.unconfirmed); }
+      // busy: 같은 검토본의 요청이 이미 처리 중이다 — 거절이 아니라 스토어에서 읽은 처리 중 문구가 그대로 맡는다.
+      // superseded: 검토본이 교체됐다 — 화면이 새 상태를 보여 준다.
+    } catch (error) {
+      reportFailure(error);
+    } finally {
+      deciding.current = false;
+      setPhase("idle");
+    }
+  }
+
+  return (
+    <dialog ref={dialog} className="pane-review-dialog" tabIndex={-1} aria-busy={busy} aria-modal="true"
+      aria-labelledby={id + "-title"} aria-describedby={id + "-status"}
+      {...compositionKeys}
+      onCancel={event => { event.preventDefault(); if (closable) onClose(); }}
+      onKeyDown={event => {
+        if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+        if (event.key === "Tab") {
+          if (!event.ctrlKey && !event.metaKey && !event.altKey) cyclePanelTab(event);
+          return;
+        }
+        // Esc는 편집칸·버튼 안에서도 닫기 요청이다. 요청을 처리하는 동안에는 닫지 않는다.
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (closable && !event.repeat) onClose();
+          return;
+        }
+        if (event.key !== "Enter" || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        // 편집칸의 줄바꿈과 버튼 실행은 그대로 둔다 — 승인은 그 밖에서 누른 Enter만 받는다.
+        const target = event.target instanceof Element ? event.target : null;
+        if (target?.closest("textarea, input, select, button, a[href], [contenteditable]")) return;
+        event.preventDefault();
+        if (canDecide) void decide("approve");
+      }}>
+      <h2 id={id + "-title"}>{copy.dialog} · {rule.spec.name.trim() || rule.rule_id}</h2>
+      <div id={id + "-original"}>{copy.original}</div>
+      <pre id={id + "-original-text"} aria-labelledby={id + "-original"}>{original}</pre>
+      {editable && lines.map((line, i) => (
+        <label key={i} htmlFor={`${id}-line-${i + 1}`}>
+          {copy.line(i + 1)}
+          <textarea id={`${id}-line-${i + 1}`} value={line} rows={2} spellCheck={false} autoComplete="off"
+            disabled={busy} readOnly={!!target.fields_applied} aria-describedby={id + "-status"} onChange={event => edit(i, event.target.value)} />
+        </label>
+      ))}
+      {needsConfirm && (
+        <label className="pane-review-risk" htmlFor={id + "-risk"}>
+          <input id={id + "-risk"} type="checkbox" checked={confirmed} disabled={busy}
+            onChange={event => setConfirmed(event.target.checked)} />
+          {copy.confirmRisk}
+        </label>
+      )}
+      <p id={id + "-status"} role="status" aria-live="polite" aria-atomic="true" data-outcome={decidingNow ? "" : outcome}>{message}</p>
+      <footer>
+        <button type="button" aria-keyshortcuts={closable ? "Escape" : undefined} onClick={onClose} disabled={!closable}>{copy.close}</button>
+        {editable && !target.fields_applied && <button type="button" onClick={() => void preview()} disabled={busy || masked}>{copy.preview}</button>}
+        {editable && !target.fields_applied && <button type="button" onClick={() => void mutate("apply")}
+          disabled={busy || masked || !report || report.issue !== null || report.text === null}>{copy.apply}</button>}
+        {target.fields_applied && client.automationFields && reviewId != null &&
+          <button type="button" onClick={() => void mutate("undo")} disabled={busy || inactive}>{copy.undo}</button>}
+        <button type="button" className="danger" onClick={() => void decide("reject")}
+          disabled={busy || inactive || reviewId == null}>{copy.reject}</button>
+        <button type="button" className="primary" onClick={() => void decide("approve")}
+          disabled={!canDecide}>{submit ? copy.approve : copy.insert}</button>
+      </footer>
+    </dialog>
+  );
+}
+
 export function AutomationBadge({ leafId, sessionId }: { leafId: string; sessionId: string }): JSX.Element | null {
   const { language, t } = useI18n();
   const copy = labels[language];
   const client = useContext(ControllerContext)?.hostManager?.local;
   const hostId = useWorkbenchStore((s) => s.panes[leafId]?.hostId);
   const local = normalizeHostId(hostId) === "local";
-  const { count, heldReason, connectionReason } = useAutomationStore(
+  const {
+    count, heldReason, connectionReason,
+    reviewText, reviewStale, reviewPartial, reviewRule, failureReason, failureDetail,
+  } = useAutomationStore(
     useShallow(s => paneAutomationSummary(s.rules, local ? sessionId : null)),
   );
   const writer = useAutomationStore(useShallow(s => local && !s.error ? paneWriter(s.rules, sessionId) : undefined));
@@ -69,19 +484,54 @@ export function AutomationBadge({ leafId, sessionId }: { leafId: string; session
   }, [client, focused]);
 
   const manage = useRef<HTMLButtonElement>(null);
+  const reviewButton = useRef<HTMLButtonElement>(null);
   const request = useRef(false);
   const [pending, setPending] = useState(false);
-  if (!writer && count === 0) return null;
+  const activeWindow = useRef<{ sessionId: string; client: DaemonClient } | null>(null);
+  const currentConnection = useRef({ sessionId, client });
+  currentConnection.current = { sessionId, client };
+  const [reviewWindow, setReviewWindow] = useState<{ sessionId: string; client: DaemonClient } | null>(null);
+  const closeReview = useCallback((reason?: "empty") => {
+    // 승인·거절이 먼저 반영돼 검토본이 사라져도 후속 조회가 끝나면 결과를 알린다.
+    if (reason !== "empty") activeWindow.current = null;
+    setReviewWindow(null);
+  }, []);
+  const reviewOpen = reviewWindow !== null && reviewWindow.sessionId === sessionId && reviewWindow.client === client;
+  useLayoutEffect(() => {
+    const active = activeWindow.current;
+    if (active && (active.sessionId !== sessionId || active.client !== client)) closeReview();
+  }, [sessionId, client, closeReview]);
+  useLayoutEffect(() => () => { activeWindow.current = null; }, []);
+  // 검토 창이 닫힌 뒤에도 pane에 남기는 결과 안내(승인·거절) — 창 안쪽 낭독 영역과 중복하지 않는다.
+  const [decision, setDecision] = useState<{ kind: "approved" | "rejected"; text: string } | null>(null);
+  const announce = useCallback((kind: "approved" | "rejected", text: string) => setDecision({ kind, text }), []);
+  // 실행 전에 사람이 봐야 할 것은 규칙이 멈춰 있어도 사라지지 않는다 — 화면을 열지 않고 여기서 먼저 본다.
+  if (!writer && count === 0 && reviewText === null && failureDetail === null) return null;
 
+  const reviewPreview = reviewText === null ? null : textPreview(reviewText, t);
+  const reviewReason = reviewPartial ? "left-unsent" : "ai-approval";
   const label = writer ? copy[writer.phase]
-    : t(connectionReason ? "automation.badge.aiConnection" : "automation.badge");
-  const hint = connectionReason ? t(`automation.reason.${connectionReason}`)
-    : heldReason ? t("automation.badge.held", { reason: automationReasonText(heldReason, t) ?? heldReason })
-    : !writer ? t("automation.badge.title", { n: count }) : "";
+    : reviewPreview !== null ? (reviewPartial ? copy.partial : copy.awaiting)
+    : connectionReason ? t("automation.badge.aiConnection")
+    : failureDetail !== null ? copy.failed
+    : t("automation.badge");
+  // 무엇이 실행을 기다리는지(첫 줄)와 데몬이 남긴 실패 설명을 함께 보여 준다. 전문·줄별 편집은 검토 창에 있다.
+  const reviewHint = reviewPreview === null ? ""
+    : [reviewRule, t("automation.badge.held", { reason: automationReasonText(reviewReason, t) ?? reviewReason }),
+      reviewPreview, reviewStale ? t("automation.review.stale") : ""].filter(Boolean).join(" · ");
+  const failureHint = failureDetail === null ? ""
+    : [connectionReason ? t(`automation.reason.${connectionReason}`) : automationReasonText(failureReason, t) ?? failureReason,
+      failureDetail].filter(Boolean).join(" · ");
+  const hint = [reviewHint, failureHint].filter(Boolean).join(" · ")
+    || (connectionReason ? t(`automation.reason.${connectionReason}`)
+      : heldReason ? t("automation.badge.held", { reason: automationReasonText(heldReason, t) ?? heldReason })
+      : !writer ? t("automation.badge.title", { n: count }) : "");
   const status = writer ? [writer.name, label, writer.phase === "writing" && writer.enter ? t("automation.form.submit") : ""]
-    .filter(Boolean).join(" · ") : "";
+      .filter(Boolean).join(" · ")
+    : reviewPreview !== null || failureDetail !== null ? label : "";
   const title = [status, hint].filter(Boolean).join(" · ");
   const action = writer?.phase === "writing" && writer.revision ? writer : null;
+  const awaiting = reviewText !== null && !reviewPartial;
 
   async function review() {
     if (!client || !action || request.current) return;
@@ -96,8 +546,13 @@ export function AutomationBadge({ leafId, sessionId }: { leafId: string; session
         && (target.reason_code === "ai-review-writing" || target.reason_code === "cli-draft"))) {
         flashToast(copy.check);
       }
-    } catch {
-      flashToast(copy.check);
+    } catch (error) {
+      // 데몬이 거절한 것과(코드 있음) 답을 받지 못해 전환을 확인하지 못한 것을 나눠 알린다.
+      const { kind, why } = failureKind(error);
+      flashToast(kind === "unconfirmed" ? copy.switchUnreachable
+        : kind === "ruleChanged" ? copy.switchRuleChanged
+        : kind === "busy" ? copy.switchBusy
+        : copy.switchRefused(why));
     } finally {
       if (manage.current) await useAutomationStore.getState().refresh(client);
       request.current = false;
@@ -107,11 +562,14 @@ export function AutomationBadge({ leafId, sessionId }: { leafId: string; session
 
   return (
     <>
-      <span className="pane-detached-announcement" role="status" aria-atomic="true">{status}</span>
+      <span className="pane-detached-announcement" role="status" aria-live="polite" aria-atomic="true">{status}</span>
+      <span className="pane-detached-announcement pane-review-outcome" role="status" aria-live="polite" aria-atomic="true"
+        data-outcome={decision?.kind ?? ""}>{decision?.text ?? ""}</span>
       <button
         ref={manage}
         type="button"
-        className={`pane-automation${heldReason || connectionReason || writer?.phase === "ready" ? " held" : ""}`}
+        className={`pane-automation${heldReason || connectionReason || writer?.phase === "ready"
+          || reviewPreview !== null || failureDetail !== null ? " held" : ""}`}
         title={title}
         aria-label={writer ? title : `${label} · ${hint}`}
         onMouseDown={event => event.preventDefault()}
@@ -122,6 +580,27 @@ export function AutomationBadge({ leafId, sessionId }: { leafId: string; session
       >
         <span aria-hidden="true">⟳</span> {label}{writer?.phase === "writing" && writer.enter ? " ↵" : ""}
       </button>
+      {client && awaiting && (
+        <button
+          ref={reviewButton}
+          type="button"
+          className="pane-review-open"
+          aria-haspopup="dialog"
+          aria-expanded={reviewOpen}
+          aria-label={[copy.open, reviewRule, reviewPreview].filter(Boolean).join(" · ")}
+          onMouseDown={event => event.preventDefault()}
+          onClick={event => {
+            event.stopPropagation();
+            // 지난 결과 안내는 새 검토를 열 때 지운다 — 낭독 영역에 낡은 말이 남지 않게.
+            setDecision(null);
+            const next = { sessionId, client };
+            activeWindow.current = next;
+            setReviewWindow(next);
+          }}
+        >
+          {copy.open}
+        </button>
+      )}
       {client && action && (
         <button
           type="button"
@@ -138,6 +617,11 @@ export function AutomationBadge({ leafId, sessionId }: { leafId: string; session
         >
           {pending ? copy.pending : copy.review}
         </button>
+      )}
+      {reviewOpen && reviewWindow && client && (
+        <PaneReviewDialog sessionId={sessionId} client={client} opener={reviewButton} fallback={manage}
+          onClose={closeReview} announce={announce} isCurrent={() => activeWindow.current === reviewWindow &&
+            currentConnection.current.sessionId === reviewWindow.sessionId && currentConnection.current.client === reviewWindow.client} />
       )}
     </>
   );

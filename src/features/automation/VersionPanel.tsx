@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { SafetyFields } from "./SafetyFields";
 import { policySummary, validSafety } from "./executionSafety";
 import type { AutomationSafetyPolicy } from "../../generated/AutomationSafetyPolicy";
@@ -14,7 +14,7 @@ import type { AutomationVersions as Book } from "../../generated/AutomationVersi
 import { useI18n } from "../../i18n";
 import { RpcClientError } from "../daemon/client";
 import { triggerSummary } from "./automationSpec";
-import { auditText } from "./auditMask";
+import { auditText, isRedactedGoal } from "./auditMask";
 import type { AutomationPageClient } from "./AutomationPage";
 import { useAutomationStore } from "./automationStore";
 
@@ -214,6 +214,8 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
     setConfirmed(false);
   };
   const policy = spec?.writer?.policy;
+  const goalWarningId = useId();
+  const redactedGoal = isRedactedGoal(spec?.writer?.goal);
   const patchPolicy = (patch: Partial<AutomationPolicy>) => {
     if (spec && policy) edit({ ...spec, writer: { ...spec.writer!, policy: { ...policy, ...patch } } });
   };
@@ -334,8 +336,12 @@ export function VersionPanel({ client, rules, incoming, labelFor }: {
               edit({ ...spec, max_fires: e.target.value ? Number(e.target.value) : null })} />
           </label>}
           <label>{t("automation.ver.field.goal")}
-            <textarea rows={3} value={spec.writer!.goal} onChange={e => edit({ ...spec, writer: { ...spec.writer!, goal: e.target.value } })} />
+            <textarea rows={3} value={spec.writer!.goal} aria-describedby={redactedGoal ? goalWarningId : undefined}
+              onChange={e => edit({ ...spec, writer: { ...spec.writer!, goal: e.target.value } })} />
           </label>
+          {redactedGoal && <p id={goalWarningId} className="automation-goal-warning" role="status">
+            {t("automation.form.goal.redacted")}
+          </p>}
           <label>{t("automation.ver.field.provider")}
             <input autoComplete="off" value={policy.base_url} onChange={e => patchPolicy({ base_url: e.target.value })} />
           </label>

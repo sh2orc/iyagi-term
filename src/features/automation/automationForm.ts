@@ -80,6 +80,7 @@ export interface AutomationFormState {
   goal: string;
   continuous: boolean;
   suggestCommits: boolean;
+  /** AI가 직접 로컬 커밋할지(기본 켜짐, 끄면 사람이 승인). FULL ACCESS·커밋 제안·전송이 켜진 규칙에만 적용된다. */
   delegateCommits: boolean;
   protected: boolean;
   /**
@@ -164,7 +165,7 @@ export function defaultForm(preselect: LiveTerminal | null, nowMs: number): Auto
     goal: "",
     continuous: false,
     suggestCommits: true,
-    delegateCommits: false,
+    delegateCommits: true,
     protected: false,
     fullAccess: false,
     handoffChoice: "",
@@ -217,8 +218,8 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
     goal: spec.writer?.goal ?? "",
     continuous: spec.writer?.continuous === true,
     suggestCommits: spec.writer?.suggest_commits === true,
-    delegateCommits: spec.writer?.delegate_commits === true && specFullAccess(spec)
-      && spec.writer.suggest_commits === true && spec.submit && spec.trigger.kind !== "manual_context",
+    // 저장된 `false`(직접 끔)만 유지하고, 한 번도 고르지 않은 규칙은 기본값(켜짐)으로 연다.
+    delegateCommits: spec.writer?.delegate_commits !== false,
     protected: spec.protected === true,
     fullAccess: specFullAccess(spec),
     submit: spec.submit || specFullAccess(spec),
@@ -290,7 +291,8 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
     goal: form.goal,
     ...(continuous ? { continuous: true } : {}),
     ...(suggest ? { suggest_commits: true } : {}),
-    ...(suggest && form.fullAccess && form.delegateCommits ? { delegate_commits: true } : {}),
+    // FULL ACCESS일 때만 실린다. 직접 끈 값(false)도 저장해야 다시 열었을 때 유지된다.
+    ...(suggest && form.fullAccess ? { delegate_commits: form.delegateCommits } : {}),
   } : null;
   const priority = Number(form.priority.trim());
   const spec: AutomationSpec = {

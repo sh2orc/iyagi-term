@@ -45,6 +45,7 @@ it("창이 숨겨지면 목록 조회와 카운트다운을 멈추고 다시 보
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
+  const stringify = vi.spyOn(JSON, "stringify");
   await act(async () => { root!.render(<AutomationPage client={client} />); });
 
   const countdown = () => container?.querySelector(".automation-target-when")?.textContent;
@@ -83,6 +84,8 @@ it("창이 숨겨지면 목록 조회와 카운트다운을 멈추고 다시 보
 
   // AI 목표를 입력하는 동안에도 기존 규칙 카드는 유지한다.
   await act(async () => { container!.querySelector<HTMLButtonElement>(".automation-ai-intro button")!.click(); });
+  translate.mockClear();
+  stringify.mockClear();
   const goal = container.querySelector<HTMLTextAreaElement>("#automation-goal")!;
   act(() => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(goal, "검토");
@@ -90,6 +93,8 @@ it("창이 숨겨지면 목록 조회와 카운트다운을 멈추고 다시 보
   });
   expect(useAutomationStore.getState().draft?.goal).toBe("검토");
   expect(translate).not.toHaveBeenCalledWith("automation.protection.off");
+  expect(translate).not.toHaveBeenCalledWith("automation.ai.privacy");
+  expect(stringify.mock.calls.some(([value]) => Array.isArray(value) && value[0] === "nudge")).toBe(false);
 
   act(() => root?.unmount());
   root = null;

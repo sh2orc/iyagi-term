@@ -2,4 +2,4 @@
 import type { AutomationCommitProposal } from "./AutomationCommitProposal";
 import type { AutomationWorkStep } from "./AutomationWorkStep";
 
-export type AutomationWorkProgress = { completed: string, remaining: string, blocker: string, basis: string, strategy_change: boolean, steps: Array<AutomationWorkStep>, commit?: AutomationCommitProposal, last_commit?: string, last_commit_by_ai?: boolean, commit_index_warning?: boolean, };
+export type AutomationWorkProgress = { completed: string, remaining: string, blocker: string, basis: string, strategy_change: boolean, steps: Array<AutomationWorkStep>, commit?: AutomationCommitProposal, last_commit?: string, last_commit_by_ai?: boolean, commit_index_warning?: boolean, commit_mixed_blocked?: boolean, };

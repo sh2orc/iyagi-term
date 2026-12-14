@@ -160,7 +160,7 @@ impl Baseline {
         let index = repo.dir.join("index");
         let mut lock = IndexLock::acquire(&index)?;
         let head = ticket.head.as_str();
-        self.check(head, paths)?;
+        self.check(head, paths).map_err(|_| mixed())?;
         let tmp = tempfile::tempdir().map_err(|_| failed())?;
         let scratch = repo.scratch(tmp.path())?;
         let files = scratch.stage(head, paths)?;
@@ -168,7 +168,7 @@ impl Baseline {
             let hash: [u8; 32] = Sha256::digest(diff.as_bytes()).into();
             ticket.hashes.get(path) != Some(&hash)
         }) {
-            return Err(stale());
+            return Err(mixed());
         }
         let tree = scratch.oid(&["write-tree"])?;
         // Only import the approved patch. Never reread working files to
@@ -188,10 +188,10 @@ impl Baseline {
         let staged = repo.staged(head)?;
         prepared.run(&["read-tree", "-i", "-m", head, &tree])?;
         if staged != prepared.staged(&tree)? {
-            return Err(stale());
+            return Err(mixed());
         }
         let oid = isolated.oid(&["commit-tree", &tree, "-p", head, "-m", message])?;
-        self.check(head, paths)?;
+        self.check(head, paths).map_err(|_| mixed())?;
         repo.check_policy()?;
         still_current()?;
         if ticket.created.elapsed() >= TTL {
@@ -215,6 +215,12 @@ impl Baseline {
 
 fn failed() -> RpcError {
     issue("commit_git")
+}
+
+// The file moved on from the state an approval was bound to, so it now also
+// carries work from another terminal, commit or session.
+fn mixed() -> RpcError {
+    issue("commit_mixed")
 }
 
 struct Repo<'a> {
@@ -573,18 +579,22 @@ mod tests {
         progress.pending = Candidate::new(Arc::clone(&base), base.candidates(&current), "fix: source".into());
         let paths = ["source.txt".into()];
         assert!(!progress.delegate(foreign, &["other.txt".into()], || true));
+        assert!(progress.mixed_blocked);
         let calls = std::cell::Cell::new(0);
         assert!(!progress.delegate(cancelled, &paths, || {
             calls.set(calls.get() + 1);
             calls.get() == 1
         }));
         assert_eq!(calls.get(), 2);
+        assert!(!progress.mixed_blocked);
         fs::write(root.join("source.txt"), "concurrent edit\n").unwrap();
         assert!(!progress.delegate(changed, &paths, || true));
+        assert!(progress.mixed_blocked);
         assert!(progress.pending.is_some());
         assert_eq!(git(root, &["rev-parse", "HEAD"]), base.head);
         fs::write(root.join("source.txt"), "reviewed\n").unwrap();
         assert!(progress.delegate(approved, &paths, || true));
+        assert!(!progress.mixed_blocked);
         assert!(progress.last_by_ai);
         assert_eq!(progress.last_commit.as_ref().unwrap(), &git(root, &["rev-parse", "HEAD"]));
         assert_eq!(git(root, &["diff", "--name-only", "HEAD^", "HEAD"]), "source.txt");
@@ -643,5 +653,33 @@ mod tests {
         assert!(attempt().is_err());
         assert!(!root.join(".git/index.lock").exists());
         assert_eq!(git(root, &["rev-parse", "HEAD"]), base.head);
+    }
+
+    #[test]
+    fn preexisting_and_overlapping_changes_block_delegation_with_a_reason() {
+        let dir = repo();
+        let root = dir.path();
+        fs::write(root.join("dirty.txt"), "user edits\n").unwrap();
+        let base = Arc::new(Baseline::capture(root).unwrap());
+        let mut progress = Progress { base: Some(Arc::clone(&base)), ..Progress::default() };
+        fs::write(root.join("source.txt"), "agent\n").unwrap();
+        let current = Baseline::capture(root).unwrap();
+        let screen = "Updated source.txt and dirty.txt";
+        let snapshot = progress.snapshot_at(&current, screen).unwrap();
+        progress.pending = Candidate::new(Arc::clone(&base), base.candidates(&current), "fix: source".into());
+        // Already dirty before the rule's first input: someone else's work.
+        assert!(!progress.delegate(snapshot, &["dirty.txt".into()], || true));
+        assert!(progress.mixed_blocked);
+        assert_eq!(git(root, &["rev-parse", "HEAD"]), base.head);
+
+        // Another commit touched a new path the terminal reports as changed.
+        fs::write(root.join("staged.txt"), "other session\n").unwrap();
+        git(root, &["commit", "-q", "-m", "other", "--", "staged.txt"]);
+        fs::write(root.join("staged.txt"), "agent\n").unwrap();
+        let now = Baseline::capture(root).unwrap();
+        let Err(error) = progress.snapshot_at(&now, "Updated staged.txt") else {
+            panic!("an overlapping commit must refuse the snapshot");
+        };
+        assert!(crate::automation::commit::is_mixed(&error));
     }
 }

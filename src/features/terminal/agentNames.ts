@@ -165,12 +165,15 @@ export function agentActivityFromStatus(status: string | null | undefined): Agen
  * pane의 에이전트 활동 상태. 자체 보고가 있으면 그것을 믿고, 없으면
  * (Codex·opencode는 밖으로 상태를 알리지 않는다) 최근 출력 활동으로
  * 대신한다 — TUI 스피너가 도는 동안은 출력이 흐르고, 입력 대기 중엔 멎는다.
+ * `reported`는 mcode가 상태 보고(OSC 7501)로 알린 값 — 데몬이 상태를 모르는
+ * mcode의 자체 보고이므로 출력 추론보다 앞선다.
  */
 export function resolveAgentActivity(
   status: Pick<AgentStatus, "session_status">,
   outputActive: boolean,
+  reported?: AgentActivity | null,
 ): AgentActivity {
-  return agentActivityFromStatus(status.session_status) ?? (outputActive ? "working" : "idle");
+  return agentActivityFromStatus(status.session_status) ?? reported ?? (outputActive ? "working" : "idle");
 }
 
 /** 마커 툴팁·aria 문구. idle은 마커가 없으므로 null. 탭과 pane 헤더가 같이 쓴다. */

@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { parseMcodeStatusLine, reportsMcodeStatusProtocol, sameMcodeStatus } from "./mcodeStatus";
+import { parseMcodeProgramStatus, parseMcodeStatusLine, reportsMcodeStatusProtocol, sameMcodeStatus } from "./mcodeStatus";
 
 const ACCENT = "\x1b[38;2;137;180;250m";
 const MUTED = "\x1b[38;2;108;112;134m";
@@ -196,6 +196,42 @@ describe("reportsMcodeStatusProtocol", () => {
     expect(reportsMcodeStatusProtocol("\x1b]7501;state=working:app=other\x1b\\")).toBe(false);
     expect(reportsMcodeStatusProtocol("7501;state=working:app=mcode")).toBe(false);
     expect(reportsMcodeStatusProtocol("main Auto Context 60% left")).toBe(false);
+  });
+});
+
+describe("parseMcodeProgramStatus — 상태 보고", () => {
+  const ESC = String.fromCharCode(0x1b);
+  const BEL = String.fromCharCode(0x07);
+  const ST = ESC + String.fromCharCode(0x5c);
+  const report = (payload: string, end: string = ST): string => `${ESC}]7501;${payload}${end}`;
+
+  it("mcode가 알린 상태와 blocked의 종류를 읽는다", () => {
+    expect(parseMcodeProgramStatus(report("state=working:app=mcode"))).toEqual({ state: "working", kind: null });
+    expect(parseMcodeProgramStatus(report("state=idle:app=mcode"))).toEqual({ state: "idle", kind: null });
+    expect(parseMcodeProgramStatus(report("state=done:app=mcode"))).toEqual({ state: "done", kind: null });
+    expect(parseMcodeProgramStatus(report("state=error:app=mcode"))).toEqual({ state: "error", kind: null });
+    expect(parseMcodeProgramStatus(report("state=blocked:kind=permission:app=mcode"))).toEqual({ state: "blocked", kind: "permission" });
+    expect(parseMcodeProgramStatus(report("state=blocked:kind=question:app=mcode"))).toEqual({ state: "blocked", kind: "question" });
+    expect(parseMcodeProgramStatus(report("state=blocked:kind=auth:app=mcode"))).toEqual({ state: "blocked", kind: "auth" });
+  });
+
+  it("BEL로 끝난 보고도 읽고, 여러 개면 마지막 것이 현재 상태다", () => {
+    expect(parseMcodeProgramStatus(report("state=blocked:kind=question:app=mcode", BEL))).toEqual({ state: "blocked", kind: "question" });
+    expect(parseMcodeProgramStatus(report("state=working:app=mcode") + "출력" + report("state=blocked:kind=permission:app=mcode")))
+      .toEqual({ state: "blocked", kind: "permission" });
+  });
+
+  it("blocked가 아니면 종류를 싣지 않고, 모르는 종류는 null이다", () => {
+    expect(parseMcodeProgramStatus(report("state=working:kind=permission:app=mcode"))).toEqual({ state: "working", kind: null });
+    expect(parseMcodeProgramStatus(report("state=blocked:app=mcode"))).toEqual({ state: "blocked", kind: null });
+    expect(parseMcodeProgramStatus(report("state=blocked:kind=weird:app=mcode"))).toEqual({ state: "blocked", kind: null });
+  });
+
+  it("다른 프로그램의 보고·모르는 상태·끝 표시가 없는 잘린 보고는 읽지 않는다", () => {
+    expect(parseMcodeProgramStatus(report("state=blocked:kind=permission:app=other"))).toBeNull();
+    expect(parseMcodeProgramStatus(report("state=weird:app=mcode"))).toBeNull();
+    expect(parseMcodeProgramStatus("plain output ✦ M4")).toBeNull();
+    expect(parseMcodeProgramStatus(`${ESC}]7501;state=blocked:kind=permission:app=mcode`)).toBeNull();
   });
 });
 

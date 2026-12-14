@@ -2497,10 +2497,33 @@ fn protected_ai_blocks_raw_newlines_and_consumes_each_review_id_once() {
     let target = &list["rules"][0]["targets"][0];
     assert_ne!(target["review_id"], approve["review_id"]);
     assert_eq!(target["review_status"], "pending");
+    assert_eq!(target["pending_text"], "first-line\nsecond-line");
+    assert_eq!(target["pending_submit"], true);
     assert_eq!(target["fires"], 0);
     assert_eq!(records(&mut cli.control, &cli.session, "first-line"), 0);
     assert_eq!(list["history"][0]["reason_code"], "multiline-unprotected");
     assert_eq!(list["history"][1]["reason_code"], "approved");
+
+    // 한 바이트도 쓰지 못한 제안을 한 줄로 고치고 새로 승인하면 한 번만 전송한다.
+    cli.control
+        .request(
+            "automation.fields",
+            json!({"rule_id":rule["rule_id"], "session_id":cli.session, "review_id":target["review_id"],
+                "action":"apply", "choices":[{"kind":"accept"},{"kind":"reject"}], "submit":true}),
+        )
+        .unwrap();
+    let edited = cli.control.request("automation.list", json!({})).unwrap();
+    let next = &edited["rules"][0]["targets"][0];
+    assert_eq!(next["pending_text"], "first-line");
+    let mut retry = approve;
+    retry["review_id"] = next["review_id"].clone();
+    cli.control.request("automation.update", retry.clone()).unwrap();
+    let fired = wait_fired(&mut cli.control, &["failed"]);
+    assert_eq!(fired["audit"]["proposal_id"], pending["audit"]["proposal_id"]);
+    assert!(cli.control.request("automation.update", retry).is_err());
+    assert_eq!(fires(&mut cli.control), 1);
+    assert_eq!(records(&mut cli.control, &cli.session, "first-line"), 1);
+    assert_eq!(records(&mut cli.control, &cli.session, "second-line"), 0);
 }
 
 #[cfg(unix)]

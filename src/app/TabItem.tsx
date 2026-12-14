@@ -185,6 +185,7 @@ function tabAgentActivity(
     const activity = resolveAgentActivity(
       agent,
       typeof pane.sessionId === "string" && activeSessions.has(activitySessionKey(pane.hostId, pane.sessionId)),
+      pane.mcodeActivity ?? null,
     );
     const candidate = { activity, agent: agent.agent };
     if (activity === "waiting") return candidate;
@@ -439,7 +440,9 @@ export function TabItem({
       <div
         className={`tab${active ? " active" : ""}${running ? " running" : ""}${renaming ? " renaming" : ""}`}
         role="tab"
+        id={`tab-${tab.id}`}
         data-tab-id={tab.id}
+        aria-controls={`tabpanel-${tab.id}`}
         aria-selected={active}
         title={tabTooltip}
         // 로빙 tabIndex: 탭 막대의 Tab 정지점은 활성 탭 하나다(좌우 화살표·Home/End는 Workbench의 tablist가 옮긴다).

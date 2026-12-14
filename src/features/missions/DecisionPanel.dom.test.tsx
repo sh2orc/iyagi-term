@@ -423,6 +423,31 @@ describe("DecisionPanel 자유 입력", () => {
     }
   });
 
+  it("IME 조합이 blur로 끝나도 다시 포커스한 뒤 Ctrl+Enter로 답변을 보낸다", async () => {
+    const client = installMockClient();
+    const question = await uploadMockText(client, "배포 대상 환경 이름을 알려 주세요.");
+    const mission = fakeMission();
+    const decision = fakeDecision(mission.id, { kind: "product", question_ref: question, options: [] });
+    seedStore({ missions: [mission], decisions: [decision] });
+    stubUpload(client);
+    const answer = vi.spyOn(client, "missionDecisionAnswer").mockResolvedValue(mutationResult(mission));
+    const handle = renderUi(<DecisionPanel mission={mission} decision={decision} currentDecisionId={null} onJumpToCurrent={() => undefined} />);
+    try {
+      await flushAsync();
+      const textarea = handle.container.querySelector<HTMLTextAreaElement>("[data-testid=decision-text]")!;
+      setValue(textarea, "staging");
+      textarea.focus();
+      dispatch(textarea, new CompositionEvent("compositionstart", { bubbles: true }));
+      textarea.blur();
+      textarea.focus();
+      pressKey(textarea, "Enter", { ctrlKey: true, isComposing: false, keyCode: 13 });
+      await flushAsync();
+      expect(answer).toHaveBeenCalledTimes(1);
+    } finally {
+      handle.unmount();
+    }
+  });
+
   it("에이전트 막힘 결정은 보고 본문을 보여 주고 지시를 붙여 다시 시도한다(원문 JSON 노출 없음)", async () => {
     const client = installMockClient();
     const report = await uploadMockText(client, "배포 키가 없어 진행할 수 없습니다.\n설정에서 키를 등록해 주세요.");

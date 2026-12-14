@@ -32,7 +32,7 @@ it("submits a quick start once while pending and allows another launch after fai
     const entry = codex.closest(".empty-cli-entry")!;
     const autonomy = entry.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     const note = document.getElementById(autonomy.getAttribute("aria-describedby") ?? "");
-    expect(note?.textContent).toBe(t("settings.item.codexFullAutonomy.description"));
+    expect(note?.textContent).toBe(t("settings.item.codexFullAutonomy.compact"));
     expect(note?.hidden).toBe(false);
     act(() => { codex.click(); codex.click(); });
     expect(launch.mock.calls.map(([request]) => request.program)).toEqual(["/tools/codex"]);

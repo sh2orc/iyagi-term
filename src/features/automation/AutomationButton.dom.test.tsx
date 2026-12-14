@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ControllerContext } from "../../app/controllerContext";
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationProviderRequest } from "../../generated/AutomationProviderRequest";
-import type { DaemonClient } from "../daemon/client";
+import { RpcClientError, type DaemonClient } from "../daemon/client";
 import type { SessionController } from "../terminal/sessionController";
 import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
@@ -174,4 +174,26 @@ it("데몬에 저장된 전체 일시정지를 초기 표시에 반영하고 첫
   });
   expect(automationProviders.mock.calls.map(([request]) => request.action)).toEqual(["read", "read", "resume"]);
   expect(useAutomationStore.getState().providerPaused).toBe(false);
+});
+
+it("provider_conflict 거절이면 충돌 문구만 토스트로 알리고 일반 실패 문구는 띄우지 않는다", async () => {
+  const report = { revision: 1, paused: false, providers: [], recent: [] };
+  const automationProviders = vi.fn(async (request: AutomationProviderRequest) => {
+    if (request.action === "read") return structuredClone(report);
+    throw new RpcClientError("REQUEST_CONFLICT", "refresh provider status", false, { reason_code: "provider_conflict" });
+  });
+  render([rule()], { automationProviders });
+  await act(async () => { for (let i = 0; i < 6; i += 1) await Promise.resolve(); });
+  const toggle = host!.querySelector<HTMLButtonElement>(".automation-global-toggle")!;
+
+  await act(async () => {
+    toggle.click();
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  });
+
+  expect(automationProviders.mock.calls.map(([request]) => request.action)).toEqual(["read", "read", "pause"]);
+  const toast = useWorkbenchStore.getState().toast;
+  expect(toast).toBe(t("automation.provider.conflict"));
+  expect(toast).not.toContain(t("automation.provider.error"));
+  useWorkbenchStore.setState({ toast: null });
 });

@@ -4,7 +4,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act } from "react";
+import { act, Profiler } from "react";
 import { LeadConversation, parseDecisionAnswer } from "./LeadConversation";
 import { RunDetail } from "./RunDetail";
 import {
@@ -27,6 +27,7 @@ import {
 import { MissionMessageParams } from "../../generated/MissionMessageParams";
 import { t } from "../../i18n";
 import { missionError } from "./errors";
+import { getMessageJournal } from "./messageJournal";
 import { decisionOptionLabel } from "./labels";
 import { useMissionStore } from "./store";
 import { useMissionUiStore } from "./uiStore";
@@ -91,6 +92,19 @@ describe("LeadConversation IME 가드(05 §4)", () => {
     });
     // 성공 후 draft가 비워진다.
     expect(composer.value).toBe("");
+    handle.unmount();
+  });
+
+  it("blur로 조합이 끝나면 다시 포커스한 뒤 Enter로 전송한다", async () => {
+    const { handle, composer, sendSpy } = await setup();
+    setValue(composer, "안녕하세요");
+    composer.focus();
+    dispatch(composer, new CompositionEvent("compositionstart", { bubbles: true }));
+    composer.blur();
+    composer.focus();
+    pressKey(composer, "Enter", { isComposing: false, keyCode: 13 });
+    await flushAsync(10);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
     handle.unmount();
   });
 
@@ -602,3 +616,47 @@ describe("LeadConversation 계획 카드와 빈 상태", () => {
   });
 });
 
+describe("긴 대화 첫 입력 성능", () => {
+  it("복구가 늦어도 세션 전환 후 첫 입력을 바로 반영한다", async () => {
+    const client = installMockClient();
+    const template = fakeMission();
+    await client.missionCreate({ request_id: crypto.randomUUID(), title: template.title, repository_path: template.repository_path,
+      expected_base_oid: template.base_oid, goal_ref: template.goal_ref, requirements: template.requirements,
+      policy: template.policy, role_bindings: template.role_bindings });
+    const mission = client.missions[0];
+    const messages = Array.from({ length: 256 }, () => fakeMessage(mission.id, "user", { delivery: "unknown", body_ref: mission.goal_ref }));
+    client.seedMissionEntities(mission.id, messages.map(value => ({ kind: "message" as const, value })));
+    const current = client.missions[0];
+    seedStore({ missions: [current], messages });
+    const pending: Array<() => void> = [];
+    vi.spyOn(getMessageJournal(), "load").mockImplementation(() => new Promise(resolve => {
+      pending.push(() => resolve(null));
+    }));
+    let mountMs = 0;
+    let inputMs = 0;
+    let measuring = false;
+    const handle = renderUi(
+      <Profiler id="long-conversation" onRender={(_id, _phase, actualDuration) => {
+        if (measuring) inputMs += actualDuration;
+        else mountMs += actualDuration;
+      }}>
+        <LeadConversation mission={current} onOpenRun={() => undefined} onStartFollowUp={() => undefined} />
+      </Profiler>,
+    );
+    try {
+      await flushAsync();
+      const input = handle.container.querySelector<HTMLTextAreaElement>("[data-testid=lead-composer]")!;
+      measuring = true;
+      setValue(input, "첫 입력");
+      measuring = false;
+      console.info(`[long-conversation] mount=${mountMs.toFixed(2)}ms first-input=${inputMs.toFixed(2)}ms`);
+      expect(input.value).toBe("첫 입력");
+      pending.splice(0).forEach(resolve => resolve());
+      await flushAsync(6);
+      expect(input.value).toBe("첫 입력");
+    } finally {
+      pending.splice(0).forEach(resolve => resolve());
+      handle.unmount();
+    }
+  });
+});

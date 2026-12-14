@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 import { MockDaemonClient } from "../daemon/mockClient";
+import { RpcClientError } from "../daemon/client";
 import type { HostClientManager, HostDescriptor } from "../bridge/hostClients";
 import type { AutomationProviderRequest } from "../../generated/AutomationProviderRequest";
 import { currentPlatform } from "../terminal/shortcuts";
@@ -132,7 +133,7 @@ describe("mobile host list", () => {
     }
   });
 
-  it("uses the daemon's latest global automation state when the visible state is stale", async () => {
+  it("keeps the person's intent and uses the daemon's latest revision when the visible state is stale", async () => {
     vi.mocked(currentPlatform).mockReturnValue("android");
     const local = new MockDaemonClient({ resourceIntervalMs: 0 });
     let report = { revision: 1, paused: false, providers: [], recent: [] };
@@ -157,8 +158,38 @@ describe("mobile host list", () => {
       await act(async () => { root.render(<MobileApp manager={manager} />); });
       report = { ...report, revision: 2, paused: true };
       await act(async () => { container.querySelector<HTMLButtonElement>(".mobile-automation button")!.click(); });
-      expect(automationProviders.mock.calls.map(([request]) => request.action)).toEqual(["read", "read", "resume"]);
-      expect(report.paused).toBe(false);
+      expect(automationProviders.mock.calls.map(([request]) => request.action)).toEqual(["read", "read", "pause"]);
+      expect(report.paused).toBe(true);
+    } finally {
+      await act(async () => root.unmount());
+      local.dispose();
+      container.remove();
+    }
+  });
+
+  it("shows the conflict message and no generic failure when the daemon rejects with provider_conflict", async () => {
+    vi.mocked(currentPlatform).mockReturnValue("android");
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    const report = { revision: 1, paused: false, providers: [], recent: [] };
+    const automationProviders = vi.fn(async (request: AutomationProviderRequest) => {
+      if (request.action === "read") return structuredClone(report);
+      throw new RpcClientError("REQUEST_CONFLICT", "refresh provider status", false, { reason_code: "provider_conflict" });
+    });
+    const remote = { systemSnapshot: async () => ({ workloads: [] }), automationProviders };
+    const hosts: HostDescriptor[] = [{ host_id: "remote", name: "EC2", direct_addr: "100.64.0.1:47391", color: "#5b8def", control_alive: true, data_alive: true }];
+    const manager = {
+      local, ready: Promise.resolve(), hosts: () => hosts, hostIds: () => ["local", "remote"],
+      get: (id: string) => id === "remote" ? remote : local,
+      subscribe: () => () => undefined, subscribeEvents: () => () => undefined,
+    } as unknown as HostClientManager;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<MobileApp manager={manager} />); });
+      await act(async () => { container.querySelector<HTMLButtonElement>(".mobile-automation button")!.click(); });
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe(t("mobile.automation.conflict"));
+      expect(container.textContent).not.toContain(t("mobile.automation.failed", { reason: "refresh provider status" }));
     } finally {
       await act(async () => root.unmount());
       local.dispose();

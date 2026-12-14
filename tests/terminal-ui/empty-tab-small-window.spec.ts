@@ -66,6 +66,38 @@ test("가장 작은 창(640×400)에서도 빈 탭의 제목부터 끝까지 스
   }
 });
 
+test("640×400 초기 화면에서 AI CLI 카드가 스크롤 없이 보이고 바로 실행된다", async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 400 });
+  await openEmptyTab(page);
+  const scroller = page.locator(".split-scroll");
+  await expect(scroller).toHaveJSProperty("scrollTop", 0);
+
+  for (const language of ["ko", "en"] as const) {
+    await page.evaluate((value) => import("/src/i18n/index.ts").then((m) => m.useI18nStore.getState().setLanguage(value)), language);
+    const clipped = await page.locator(".empty-cli-card").evaluateAll((cards) => {
+      const view = document.querySelector(".split-scroll")!.getBoundingClientRect();
+      return cards.map((card) => {
+        const rect = card.getBoundingClientRect();
+        return Math.max(view.top - rect.top, rect.bottom - view.bottom);
+      });
+    });
+    expect(clipped.length, language).toBeGreaterThan(0);
+    for (const cut of clipped) expect(cut, `${language}: 카드가 초기 화면에 다 보인다`).toBeLessThanOrEqual(0);
+    const note = page.locator(".empty-cli-entry").first().locator(".cli-autonomy-compact-note");
+    await expect(note).toHaveText(language === "ko" ? "승인·샌드박스 없이 실행됩니다." : "Runs without approvals or sandbox limits.");
+    const noteCut = await note.evaluate((element) => {
+      const view = document.querySelector(".split-scroll")!.getBoundingClientRect();
+      return element.getBoundingClientRect().bottom - view.bottom;
+    });
+    expect(noteCut, `${language}: 실행 전 권한 경고가 다 보인다`).toBeLessThanOrEqual(0);
+  }
+
+  await page.locator(".empty-cli-card").first().click();
+  await expect(page.locator(".queue-drawer")).toBeVisible();
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("iyagi.quickstart.v1"))).toBe("C:/Users/dev/.local/bin/codex.exe");
+  await expect(scroller).toHaveJSProperty("scrollTop", 0);
+});
+
 test("내용이 창보다 짧으면 빈 탭은 전처럼 세로 가운데에 놓인다", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await openEmptyTab(page);

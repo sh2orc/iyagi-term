@@ -34,6 +34,8 @@ const labels = {
     requested: "새 초안을 요청했습니다. 이 창을 닫고 새 초안이 준비되면 다시 검토하세요. 자동 입력은 꺼져 있습니다.",
     retry: "처리 결과를 확인하지 못했습니다. 터미널을 확인한 뒤 같은 내용으로 다시 시도할 수 있습니다.",
     retryApply: "같은 초안 적용 재시도",
+    busyPending: "같은 초안을 다른 요청이 이미 적용하고 있었습니다. 이 요청은 터미널에 아무것도 입력하지 않았습니다. 잠시 뒤 결과를 다시 확인하세요.",
+    busyUnqueued: "터미널이 입력을 받아들이지 않아 적용하지 않았습니다. 터미널에는 아무것도 입력되지 않았습니다. 잠시 뒤 같은 초안으로 다시 시도하세요.",
     uncertain: "처리 결과를 확인하지 못했습니다. 일부만 입력됐을 수 있어 재전송하지 않습니다. 원래 터미널을 확인하세요.",
     check: "적용 기록만 확인",
     checking: "적용 기록을 확인하는 중…",
@@ -72,6 +74,8 @@ const labels = {
     requested: "New draft requested. Close this dialog and review the new draft when ready. Automatic input stays off.",
     retry: "Insert unconfirmed. Check the terminal before retrying the exact same draft.",
     retryApply: "Retry the same draft",
+    busyPending: "Another request was already applying this draft. This request inserted nothing. Check the result again in a moment.",
+    busyUnqueued: "Not inserted: the terminal is not accepting input right now. Nothing reached the terminal. Try the same draft again in a moment.",
     uncertain: "Insert unconfirmed. Some text may have reached the original terminal. Check it before typing. Resending is blocked.",
     check: "Check insert receipt only",
     checking: "Checking insert receipt…",
@@ -99,6 +103,24 @@ const labels = {
 /// 가드가 보낸 사유를 사람 문장으로 풀어 쓴 것(없는 사유면 `null` — 원문 코드를 그대로 보인다).
 function guardReason(reason: string, copy: (typeof labels)[keyof typeof labels]) {
   return Object.prototype.hasOwnProperty.call(copy.guard, reason) ? copy.guard[reason] : null;
+}
+
+/**
+ * `draft.rs`의 두 BUSY는 `details.reason_code`로 먼저 가린다. 코드가 있으면 코드만 믿고,
+ * 코드가 아예 없는 구 데몬만 `message`로 내려간다. 알 수 없는 코드·문구는 `null` —
+ * 지금의 보수적인 "확인하지 못했습니다" 문구로 떨어진다.
+ */
+function draftBusyKind(code: string | undefined, message: unknown, reason: string): "pending" | "unqueued" | null {
+  if (code !== "BUSY") return null;
+  if (reason) {
+    if (reason === "automation_draft_pending") return "pending";
+    if (reason === "automation_draft_not_queued") return "unqueued";
+    return null;
+  }
+  if (typeof message !== "string") return null;
+  if (message === "draft insert pending") return "pending";
+  if (message === "draft insert not queued") return "unqueued";
+  return null;
 }
 
 export function reviewedDraftStatus(code: string | null | undefined, language: keyof typeof labels) {
@@ -171,6 +193,7 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose, on
   const [confirmation, setConfirmation] = useState<DraftConfirmation | null>(null);
   const [outcome, setResult] = useState<"busy" | "checking" | "recorded" | "uncertain" | "retry" | "unknown" | "applied" | "discarded" | "requested" | "refused" | "rejected" | "stale" | null>(null);
   const [rejection, setRejection] = useState("");
+  const [busyKind, setBusyKind] = useState<"pending" | "unqueued" | null>(null);
   const { rule_id, session_id, expected_rule_revision, draft_id } = draft;
   const rule = rules.find(r => r.rule_id === rule_id);
   const target = rule?.targets.find(t => t.session_id === session_id);
@@ -194,6 +217,7 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose, on
   // "터미널을 확인하세요"만으로는 무엇을 해야 할지 알 수 없으므로 원인과 다음 행동을 따로 알린다.
   const guardNotice = result === "rejected" ? guardReason(rejection, copy) : null;
   const notice = result === "rejected" ? (guardNotice ? `${guardNotice} ${copy.guardTail}` : copy.rejected(rejection))
+    : result === "retry" && busyKind ? copy[busyKind === "pending" ? "busyPending" : "busyUnqueued"]
     : result ? copy[result] : !current ? copy.gone : stale ? copy.stale : valid ? copy.hint : null;
   const showDiff = valid && text !== draft.original;
   const settled = result === "recorded" || result === "applied" || result === "discarded" || result === "requested";
@@ -292,9 +316,11 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose, on
       });
       setResult(action === "regenerate" ? "requested" : apply ? "applied" : "discarded");
     } catch (error) {
-      const failure = error as { code?: string; details?: { reason_code?: string } } | null;
+      const failure = error as { code?: string; message?: string; details?: { reason_code?: string } } | null;
       const code = failure?.code;
       const reason = failure?.details?.reason_code ?? "";
+      // BUSY는 `reason_code`로 먼저 가린다 — 아는 코드일 때만 정확한 안내로 바꾼다.
+      const busyCase = draftBusyKind(code, failure?.message, reason);
       // A guard refusal is not a stale draft: nothing reached the terminal and the
       // person can resolve it, so name what to handle first instead of "stale".
       const guarded = apply && code === "REVISION_CONFLICT" && guardReason(reason, copy) !== null;
@@ -308,6 +334,7 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose, on
       const retry = apply && !uncertain && (!code || code === "BUSY" || code === "DAEMON_UNAVAILABLE" || code === "TIMEOUT");
       const rejected = apply && !uncertain && !retry && !refused;
       locked.current = apply ? uncertain : !refused;
+      setBusyKind(busyCase);
       if (retry) setResult("retry");
       else if (uncertain) setResult("uncertain");
       else if (rejected) {

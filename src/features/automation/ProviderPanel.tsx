@@ -4,7 +4,7 @@ import type { AutomationProviderOutcome as Outcome } from "../../generated/Autom
 import type { AutomationProviderReport as Report } from "../../generated/AutomationProviderReport";
 import type { AutomationProviderRequest as Request } from "../../generated/AutomationProviderRequest";
 import { useI18n } from "../../i18n";
-import type { DaemonClient } from "../daemon/client";
+import { RpcClientError, type DaemonClient } from "../daemon/client";
 import { auditText } from "./auditMask";
 
 const outcomes: Outcome[] = ["started", "success", "timeout", "unavailable", "rate_limit", "authentication",
@@ -46,7 +46,7 @@ function Provider({ row }: { row: Metrics }) {
 
 export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string) => void; client: Pick<DaemonClient, "automationProviders">; onPause: (paused: boolean, revision: number) => void }) {
   const { t, language } = useI18n();
-  const [view, setView] = useState<{ client: typeof client; report?: Report; error?: boolean }>();
+  const [view, setView] = useState<{ client: typeof client; report?: Report; error?: boolean; conflict?: boolean }>();
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(false);
   const sequence = useRef(0);
@@ -62,8 +62,9 @@ export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string)
         setView({ client, report });
         onPause(report.paused, report.revision);
       }
-    } catch {
-      if (sequence.current === id) setView({ client, error: true });
+    } catch (cause) {
+      const conflict = cause instanceof RpcClientError && cause.details?.reason_code === "provider_conflict";
+      if (sequence.current === id) setView({ client, error: true, conflict });
     } finally {
       if (sequence.current === id) {
         pending.current = false;
@@ -97,7 +98,7 @@ export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string)
       </button>
     </div>
     <p id="provider-control-hint">{t("automation.provider.hint")}</p>
-    {current?.error && <p role="alert">{t("automation.provider.error")}</p>}
+    {current?.error && <p role="alert">{t(current?.conflict ? "automation.provider.conflict" : "automation.provider.error")}</p>}
     <details open={open} onToggle={e => setOpen(e.currentTarget.open)}>
       <summary>{t("automation.provider.title")}</summary>
       {open && <button type="button" aria-disabled={busy} onClick={() => void load({ action: "read" })}>

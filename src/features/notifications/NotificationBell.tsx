@@ -142,7 +142,8 @@ export function NotificationBell(): JSX.Element | null {
 }
 
 /** 데몬이 `reason_code`로 알린 재생성 거절 — 자동 입력 화면(ruleRequestErrorText)처럼 영어 원문 대신 풀어 쓴다. */
-const REGENERATE_REJECTIONS = new Set(["automation_draft_changed", "automation_rule_missing", "automation_rule_not_running"]);
+const REGENERATE_REJECTIONS = new Set(["automation_draft_changed", "automation_rule_missing", "automation_rule_not_running",
+  "automation_paused", "automation_not_ai_writer"]);
 
 function regenerateErrorText(error: unknown, t: ReturnType<typeof useI18n>["t"]): string {
   const reason = error instanceof RpcClientError ? error.details?.reason_code : undefined;

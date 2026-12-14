@@ -130,6 +130,7 @@ impl Report {
             last_commit: self.commits.last_commit.clone(),
             last_commit_by_ai: self.commits.last_by_ai.then_some(true),
             commit_index_warning: self.commits.index_warning.then_some(true),
+            commit_mixed_blocked: self.commits.mixed_blocked.then_some(true),
             completed: self.completed.clone(),
             remaining: self.remaining.clone(),
             blocker: self.blocker.clone(),

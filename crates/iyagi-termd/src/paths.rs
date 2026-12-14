@@ -51,6 +51,12 @@ pub struct Paths {
     /// gates). Normally `runtime/`; a private hashed dir when `runtime/`
     /// cannot fit `sun_path` (see [`resolve_socket_dir`]). Windows: unused.
     sock_dir: PathBuf,
+    /// Windows main pipe name, drawn once per `Paths` (i.e. per daemon
+    /// start). Only the `#[cfg(windows)]` branch of [`Paths::main_endpoint`]
+    /// reads it; it is kept on every platform so the draw itself is compiled
+    /// and tested everywhere.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    main_pipe: String,
 }
 
 /// `sun_path` capacity including the NUL: 108 on Linux, 104 on macOS/BSD.
@@ -193,6 +199,16 @@ fn root_hash(root: &Path) -> String {
     hex_prefix(&hasher.finalize(), 16)
 }
 
+/// Windows main pipe name: the data-dir hash plus a per-start random
+/// suffix. A name derived from the data dir alone is deterministic, so any
+/// other local user who can guess the data dir can create the pipe first —
+/// the daemon then refuses to serve while `runtime/endpoint` keeps pointing
+/// at the squatter's pipe (2026-09-17 audit, 1차 #3). The suffix is drawn
+/// fresh for every `Paths`, i.e. every daemon start.
+fn randomized_pipe_name(hash: &str) -> String {
+    format!(r"\\.\pipe\iyagi-{hash}-{:016x}", rand::random::<u64>())
+}
+
 impl Paths {
     /// Create the directory tree (idempotent) and tighten permissions where
     /// the platform supports it (Unix: 0700 runtime, remote, uploads, data/config).
@@ -223,14 +239,20 @@ impl Paths {
             }
         }
         let runtime_dir = root.join("runtime");
+        let hash = root_hash(&root);
         #[cfg(unix)]
         let sock_dir = {
             let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-            resolve_socket_dir(&runtime_dir, &root_hash(&root), xdg.as_deref())?
+            resolve_socket_dir(&runtime_dir, &hash, xdg.as_deref())?
         };
         #[cfg(not(unix))]
         let sock_dir = runtime_dir;
-        Ok(Paths { root, sock_dir })
+        let main_pipe = randomized_pipe_name(&hash);
+        Ok(Paths {
+            root,
+            sock_dir,
+            main_pipe,
+        })
     }
 
     /// Directory holding the Unix sockets (see [`resolve_socket_dir`]).
@@ -297,8 +319,10 @@ impl Paths {
 
     /// Main IPC endpoint for this data dir. Unix: UDS in runtime/ (dir is
     /// 0700, satisfying the user-private ACL). Windows: a named pipe whose
-    /// name embeds a hash of the data dir so each daemon instance (and each
-    /// hermetic test data dir) owns a unique pipe.
+    /// name embeds a hash of the data dir plus a per-start random suffix, so
+    /// another local user cannot pre-create the pipe this daemon is about to
+    /// claim (2026-09-17 audit, 1차 #3). A client in *another* process must
+    /// read [`Paths::published_endpoint`] instead of recomputing a name.
     pub fn main_endpoint(&self) -> String {
         #[cfg(unix)]
         {
@@ -309,12 +333,24 @@ impl Paths {
         }
         #[cfg(windows)]
         {
-            format!(r"\\.\pipe\iyagi-{}", root_hash(&self.root))
+            self.main_pipe.clone()
         }
     }
 
     pub fn write_endpoint(&self, endpoint: &str) -> std::io::Result<()> {
         atomic_write(&self.endpoint_file(), endpoint.as_bytes())
+    }
+
+    /// The endpoint the running daemon published in `runtime/endpoint`, if
+    /// it is there and non-empty. Clients in other processes must read this
+    /// rather than recompute [`Paths::main_endpoint`]: the Windows pipe name
+    /// carries a per-start random suffix, so a recomputed name would point at
+    /// a pipe nobody serves.
+    pub fn published_endpoint(&self) -> Option<String> {
+        fs::read_to_string(self.endpoint_file())
+            .ok()
+            .map(|raw| raw.trim().to_string())
+            .filter(|endpoint| !endpoint.is_empty())
     }
 
     /// (Re)generate the per-start control token: 32 random bytes, base64.
@@ -608,6 +644,51 @@ mod tests {
         assert_ne!(a, b);
         let main = paths.main_endpoint();
         assert!(!main.is_empty());
+    }
+
+    /// The Windows pipe name must not be derivable from the data dir alone:
+    /// any other local user who can guess the data dir could otherwise create
+    /// the pipe first, and the daemon would refuse to serve while
+    /// `runtime/endpoint` kept pointing at the squatter's pipe.
+    #[test]
+    fn main_pipe_name_is_drawn_per_paths_and_not_from_the_data_dir_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = Paths::init(dir.path()).expect("init");
+        let b = Paths::init(dir.path()).expect("init");
+        assert_ne!(a.main_pipe, b.main_pipe);
+
+        let hash = root_hash(dir.path());
+        let prefix = format!(r"\\.\pipe\iyagi-{hash}-");
+        for name in [&a.main_pipe, &b.main_pipe] {
+            let suffix = name
+                .strip_prefix(&prefix)
+                .unwrap_or_else(|| panic!("unexpected pipe name {name}"));
+            assert_eq!(suffix.len(), 16, "unexpected suffix in {name}");
+            assert!(
+                suffix.chars().all(|c| c.is_ascii_hexdigit()),
+                "unexpected suffix in {name}"
+            );
+            // Windows caps a pipe name at 256 characters.
+            assert!(name.len() < 256, "{name}");
+        }
+        assert_ne!(a.main_pipe, format!(r"\\.\pipe\iyagi-{hash}"));
+    }
+
+    /// Cross-process clients read what the daemon published; a recomputed
+    /// name is wrong once the Windows pipe name carries a random suffix.
+    #[test]
+    fn published_endpoint_returns_the_published_value_not_a_recomputed_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::init(dir.path()).expect("init");
+        assert_eq!(paths.published_endpoint(), None);
+
+        paths.write_endpoint("sentinel-endpoint").expect("write");
+        let published = paths.published_endpoint().expect("published");
+        assert_eq!(published, "sentinel-endpoint");
+        assert_ne!(published, paths.main_endpoint());
+
+        paths.write_endpoint("  \n").expect("write");
+        assert_eq!(paths.published_endpoint(), None);
     }
 
     #[cfg(unix)]

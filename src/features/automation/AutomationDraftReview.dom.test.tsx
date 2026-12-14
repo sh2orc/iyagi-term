@@ -228,7 +228,8 @@ it.each(["입력줄에 적용", "초안 버리기"])("%s에 초점이 있을 때
   render({ ...rule, targets: [{ ...target, ...changed }] });
   expect(control.disabled).toBe(true);
   const status = host.querySelector('[role="status"]')!;
-  expect(status.textContent).toContain("바뀌어");
+  // 초안 자체가 교체된 경우("초안 버리기" 쪽)는 "터미널을 확인하세요"가 아니라 더 이상 현재 초안이 아님을 알린다.
+  expect(status.textContent).toContain(action === "입력줄에 적용" ? "바뀌어" : "더 이상");
   expect(document.activeElement).toBe(status);
   pressTab();
   expect(document.activeElement).toBe(editor);
@@ -450,6 +451,20 @@ it("재요청이 거부되면 기존 편집값을 보존하고 적용을 계속 
   expect(update).toHaveBeenCalledTimes(1);
 });
 
+it("교체된 초안은 적용·버리기·새 초안 요청 없이 닫기만 남기고 그 이유를 알린다", () => {
+  const { host, button, update, render, rule, target } = setup();
+  render({ ...rule, targets: [{ ...target, draft_id: "replacement" }] });
+  const status = host.querySelector('[role="status"]')!;
+  expect(status.textContent).toContain("더 이상 이 규칙의 현재 초안이 아닙니다");
+  expect(status.textContent).not.toContain("터미널을 확인하세요");
+  expect(button("입력줄에 적용").disabled).toBe(true);
+  expect(button("초안 버리기").disabled).toBe(true);
+  expect(button("새 초안 요청")).toBeUndefined();
+  expect(button("편집 취소")).toBeUndefined();
+  expect(button("닫기")).toBeTruthy();
+  expect(update).not.toHaveBeenCalled();
+});
+
 it("다른 세션이나 교체된 초안으로는 재요청을 넘기지 않는다", () => {
   const { button, update, render, rule, target } = setup();
   for (const replacement of [{ session_id: "other" }, { draft_id: "new" }]) {
@@ -605,6 +620,34 @@ it("부분 입력 가능성이 있거나 대상이 바뀌면 적용을 재시도
   expect(update).toHaveBeenCalledTimes(1);
 });
 
+it.each(["INVALID_ARGUMENT", "INVALID_STATE", "STALE_EPOCH", "NOT_INPUT_OWNER", "REQUEST_CONFLICT", "CAPABILITY_UNAVAILABLE", "PROTOCOL_MISMATCH"])(
+  "확정 거절(%s)은 아무것도 입력되지 않았다고 알리고 같은 초안을 다시 적용할 수 있다", async (code) => {
+    const { host, button, update } = setup();
+    const editor = setDraft(host, "edited command");
+    update.mockRejectedValueOnce({ code, details: { reason_code: "draft_confirmation_required" } });
+    await act(async () => { button("입력줄에 적용").click(); });
+    const status = host.querySelector('[role="status"]')!.textContent!;
+    expect(status).toContain("입력되지 않았습니다");
+    expect(status).not.toContain("재전송하지 않습니다");
+    expect(status).toContain("draft_confirmation_required");
+    expect(button("같은 초안 적용 재시도")).toBeUndefined();
+    expect(button("적용 기록만 확인")).toBeUndefined();
+    expect(editor.readOnly).toBe(false);
+    expect(editor.value).toBe("edited command");
+    await act(async () => { button("입력줄에 적용").click(); });
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update.mock.calls[1]).toEqual(update.mock.calls[0]);
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("입력줄에 적용했습니다");
+  });
+
+it("확정 거절에 사유 코드가 없으면 오류 코드를 보여 준다", async () => {
+  const { host, button, update } = setup();
+  update.mockRejectedValueOnce({ code: "INVALID_STATE" });
+  await act(async () => { button("입력줄에 적용").click(); });
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("INVALID_STATE");
+  expect(update).toHaveBeenCalledTimes(1);
+});
+
 it("위험한 편집값은 재시도할 때도 다시 확인한다", async () => {
   const { host, button, update } = setup();
   setDraft(host, "rm -rf ./fixture-sample");
@@ -659,4 +702,61 @@ it("불확정 기록과 다른 편집의 영수증은 성공으로 표시하거�
     expect(button("같은 초안 적용 재시도")).toBeUndefined();
   }
   expect(update.mock.calls.map(([params]) => params.action)).toEqual(["apply_draft", "draft_status", "draft_status"]);
+});
+
+it.each([
+  ["approval-pending", "승인·선택 메뉴"],
+  ["secret-prompt", "비밀번호"],
+  ["agent-waiting", "확인을 기다려"],
+  ["unsent-input", "보내지 않은 글"],
+  ["user-typing", "방금 입력한 키"],
+  ["cooldown", "방금 보낸 것"],
+  ["other-writer", "다른 규칙"],
+  ["guard-suspended", "일시 정지"],
+  ["initializing", "아직 읽지 못해"],
+  ["session-gone", "터미널이 없어"],
+])("가드가 %s로 막으면 적용하지 않고 무엇을 먼저 처리할지 알리며 같은 초안을 다시 적용할 수 있다", async (reason, phrase) => {
+  const { host, button, update } = setup();
+  const editor = setDraft(host, "edited command");
+  update.mockRejectedValueOnce({ code: "REVISION_CONFLICT", details: { reason_code: reason } });
+  await act(async () => { button("입력줄에 적용").click(); });
+  const status = host.querySelector('[role="status"]')!.textContent!;
+  expect(status).toContain(phrase);
+  expect(status).toContain("터미널에는 아무것도 입력되지 않았습니다");
+  expect(status).not.toContain("터미널이나 초안이 바뀌어");
+  expect(status).not.toContain(reason);
+  expect(button("새 초안 요청")).toBeUndefined();
+  expect(button("같은 초안 적용 재시도")).toBeUndefined();
+  expect(editor.readOnly).toBe(false);
+  expect(editor.value).toBe("edited command");
+  await act(async () => { button("입력줄에 적용").click(); });
+  expect(update).toHaveBeenCalledTimes(2);
+  expect(update.mock.calls[1]).toEqual(update.mock.calls[0]);
+});
+
+it("가드 사유가 없는 REVISION_CONFLICT는 낡은 초안으로 알리고 새 초안 요청을 허용한다", async () => {
+  const { host, button, update } = setup();
+  update.mockRejectedValueOnce({ code: "REVISION_CONFLICT" });
+  await act(async () => { button("입력줄에 적용").click(); });
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("터미널이나 초안이 바뀌어");
+  expect(button("새 초안 요청")).toBeTruthy();
+});
+
+it("가드가 아닌 사유(규칙 변경)는 낡은 초안으로 알린다", async () => {
+  const { host, button, update } = setup();
+  update.mockRejectedValueOnce({ code: "REVISION_CONFLICT", details: { reason_code: "automation_rule_changed" } });
+  await act(async () => { button("입력줄에 적용").click(); });
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("터미널이나 초안이 바뀌어");
+  expect(button("새 초안 요청")).toBeTruthy();
+});
+
+it("가드 거절은 영어 화면에서도 무엇을 먼저 처리할지 알린다", async () => {
+  const { host, button, update } = setup();
+  act(() => { useI18nStore.setState({ language: "en" }); });
+  update.mockRejectedValueOnce({ code: "REVISION_CONFLICT", details: { reason_code: "approval-pending" } });
+  await act(async () => { button("Insert into input line").click(); });
+  const status = host.querySelector('[role="status"]')!.textContent!;
+  expect(status).toContain("an approval or choice menu is open");
+  expect(status).toContain("Nothing reached the terminal");
+  expect(status).not.toContain("approval-pending");
 });

@@ -1,7 +1,11 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
+import { ControllerContext } from "../../app/controllerContext";
 import type { AutomationRule } from "../../generated/AutomationRule";
+import type { AutomationProviderRequest } from "../../generated/AutomationProviderRequest";
+import type { DaemonClient } from "../daemon/client";
+import type { SessionController } from "../terminal/sessionController";
 import { t, useI18nStore } from "../../i18n";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { AutomationButton } from "./AutomationButton";
@@ -32,14 +36,17 @@ function rule(ruleId = "r-1", status: AutomationRule["status"] = "active"): Auto
   };
 }
 
-function render(rules: AutomationRule[]) {
+function render(rules: AutomationRule[], client?: Pick<DaemonClient, "automationProviders">) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   useI18nStore.setState({ language: "ko" });
   useAutomationStore.setState({ rules });
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
-  act(() => root!.render(<AutomationButton />));
+  const content = <AutomationButton />;
+  act(() => root!.render(client
+    ? <ControllerContext.Provider value={{ hostManager: { local: client } } as unknown as SessionController}>{content}</ControllerContext.Provider>
+    : content));
   return host.querySelector<HTMLButtonElement>(".automation-button")!;
 }
 
@@ -48,34 +55,54 @@ afterEach(() => {
   root = null;
   host?.remove();
   host = null;
-  useAutomationStore.setState({ rules: [], pauseFailures: new Map(), history: [], loaded: false, unsupported: false, error: null });
+  useAutomationStore.setState({ rules: [], pauseFailures: new Map(), history: [], loaded: false, unsupported: false, error: null, providerPaused: false, providerRevision: null });
   useWorkbenchStore.setState({ page: "terminal" });
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
-it("실행과 멈춤은 아이콘 하나에 설명으로만 표시하고 클릭하면 관리 화면을 연다", () => {
+it("실행과 멈춤은 상단 배지로 보여 주고 클릭하면 관리 화면을 연다", () => {
   const open = render([rule()]);
   const description = () => document.getElementById(open.getAttribute("aria-describedby")!);
+  const badge = () => host!.querySelector(".automation-global-badge");
   expect(host!.querySelectorAll("button")).toHaveLength(1);
-  expect(host!.querySelector(".automation-global-badge")).toBeNull();
+  expect(badge()?.textContent).toBe(t("automation.global.running", { n: 1 }));
+  expect(badge()?.getAttribute("role")).toBeNull();
   expect(description()?.hidden).toBe(true);
   expect(description()?.textContent).toBe(t("automation.runningCount", { n: 1 }));
   expect(open.title).toContain(description()!.textContent);
   act(() => useAutomationStore.setState({ rules: [rule("r-1", "paused")] }));
   expect(host!.querySelectorAll("button")).toHaveLength(1);
-  expect(host!.querySelector(".automation-global-badge")).toBeNull();
+  expect(badge()?.textContent).toBe(t("automation.global.paused", { n: 1 }));
   expect(description()?.textContent).toBe(t("automation.pausedCount", { n: 1 }));
   act(() => open.click());
   expect(useWorkbenchStore.getState().page).toBe("automation");
 });
 
-it("실행·멈춤이 섞여 있어도 상단에 숫자를 붙이지 않는다", () => {
+it("실행·멈춤이 섞이면 실행 수를 보이고 전체 요약은 설명에 유지한다", () => {
   const open = render([rule(), rule("r-2", "paused")]);
-  expect(host!.querySelector(".automation-global-badge")).toBeNull();
+  expect(host!.querySelector(".automation-global-badge")?.textContent)
+    .toBe(t("automation.global.running", { n: 1 }));
   expect(open.title).toContain(t("automation.runningCount", { n: 1 }));
   expect(open.title).toContain(t("automation.pausedCount", { n: 1 }));
   act(() => useAutomationStore.setState({ rules: [] }));
+  expect(open.hasAttribute("aria-describedby")).toBe(false);
+  expect(host!.querySelector(".automation-global-badge")).toBeNull();
+});
+
+it("전체 자동 실행 일시정지는 개별 규칙 실행 수보다 우선해 보인다", () => {
+  const open = render([rule()]);
+  act(() => useAutomationStore.setState({ providerPaused: true }));
+  const badge = () => host!.querySelector(".automation-global-badge");
+  expect(badge()?.textContent).toBe(t("automation.provider.paused"));
+  expect(open.title).toContain(t("automation.provider.paused"));
+  expect(open.title).toContain(t("automation.runningCount", { n: 1 }));
+
+  act(() => useAutomationStore.setState({ rules: [] }));
+  expect(badge()?.textContent).toBe(t("automation.provider.paused"));
+  expect(open.getAttribute("aria-describedby")).toBeTruthy();
+  act(() => useAutomationStore.setState({ providerPaused: false, providerRevision: null }));
+  expect(badge()).toBeNull();
   expect(open.hasAttribute("aria-describedby")).toBe(false);
 });
 
@@ -89,4 +116,62 @@ it("멈춤을 확인할 수 없을 때는 화면과 읽기 도구에 알린다",
   expect(open.getAttribute("aria-label")).toBe(t("automation.openAttention"));
   act(() => useAutomationStore.setState({ pauseFailures: new Map() }));
   expect(host!.querySelector('[role="status"]')).toBeNull();
+});
+
+
+it("상단에서 전체 실행을 한 번만 정지·재개하고 데몬이 확인한 상태를 배지에 반영한다", async () => {
+  let report = { revision: 1, paused: false, providers: [], recent: [] };
+  const automationProviders = vi.fn(async (request: AutomationProviderRequest) => {
+    if (request.action !== "read") {
+      expect(request.revision).toBe(report.revision);
+      report = { ...report, revision: report.revision + 1, paused: request.action === "pause" };
+    }
+    return structuredClone(report);
+  });
+  render([rule()], { automationProviders });
+  automationProviders.mockClear();
+  const toggle = host!.querySelector<HTMLButtonElement>(".automation-global-toggle")!;
+  expect(toggle.getAttribute("aria-label")).toBe(t("automation.provider.pause"));
+
+  await act(async () => {
+    toggle.click();
+    toggle.click();
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  });
+  expect(automationProviders.mock.calls.map(([request]) => request.action)).toEqual(["read", "pause"]);
+  expect(useAutomationStore.getState().providerPaused).toBe(true);
+  expect(toggle.getAttribute("aria-label")).toBe(t("automation.provider.resume"));
+  expect(host!.querySelector(".automation-global-badge")?.textContent).toBe(t("automation.provider.paused"));
+
+  await act(async () => {
+    toggle.click();
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  });
+  expect(automationProviders.mock.calls.map(([request]) => request.action)).toEqual(["read", "pause", "read", "resume"]);
+  expect(useAutomationStore.getState().providerPaused).toBe(false);
+  expect(toggle.getAttribute("aria-label")).toBe(t("automation.provider.pause"));
+  expect(host!.querySelector(".automation-global-badge")?.textContent).toBe(t("automation.global.running", { n: 1 }));
+});
+
+it("데몬에 저장된 전체 일시정지를 초기 표시에 반영하고 첫 클릭에서 재개한다", async () => {
+  let report = { revision: 4, paused: true, providers: [], recent: [] };
+  const automationProviders = vi.fn(async (request: AutomationProviderRequest) => {
+    if (request.action !== "read") {
+      expect(request.revision).toBe(report.revision);
+      report = { ...report, revision: report.revision + 1, paused: request.action === "pause" };
+    }
+    return structuredClone(report);
+  });
+  render([rule()], { automationProviders });
+  await act(async () => { for (let i = 0; i < 6; i += 1) await Promise.resolve(); });
+  const toggle = host!.querySelector<HTMLButtonElement>(".automation-global-toggle")!;
+  expect(toggle.getAttribute("aria-label")).toBe(t("automation.provider.resume"));
+  expect(host!.querySelector(".automation-global-badge")?.textContent).toBe(t("automation.provider.paused"));
+
+  await act(async () => {
+    toggle.click();
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  });
+  expect(automationProviders.mock.calls.map(([request]) => request.action)).toEqual(["read", "read", "resume"]);
+  expect(useAutomationStore.getState().providerPaused).toBe(false);
 });

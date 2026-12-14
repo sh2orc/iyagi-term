@@ -75,9 +75,14 @@ fn first_executable(candidates: impl IntoIterator<Item = PathBuf>) -> Option<Pat
 }
 
 /// `PATH`에서 실행 파일을 찾는다(std는 경로 탐색을 제공하지 않는다).
+/// 빈 항목·`.` 같은 상대 항목은 건너뛴다 — 작업 폴더의 파일을 데몬으로 띄우지 않는다.
 fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    find_in(&std::env::var_os("PATH")?, name)
+}
+
+fn find_in(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file() && is_executable(candidate))
 }
@@ -269,6 +274,26 @@ mod tests {
             Some(usable)
         );
         assert_eq!(first_executable([stale]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_path_entries_never_supply_the_daemon() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A directory below the test's cwd, so a relative entry can reach it.
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let file = dir.path().join("iyagi-termd");
+        std::fs::write(&file, "x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let relative = Path::new(".").join(dir.path().file_name().unwrap());
+        assert!(relative.join("iyagi-termd").is_file());
+        assert_eq!(find_in(relative.as_os_str(), "iyagi-termd"), None);
+        let absolute = dir.path().canonicalize().unwrap();
+        assert_eq!(
+            find_in(absolute.as_os_str(), "iyagi-termd"),
+            Some(absolute.join("iyagi-termd"))
+        );
     }
 
     #[test]

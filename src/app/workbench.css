@@ -147,6 +147,15 @@ input[type="checkbox"]:focus-visible {
   overflow-x: auto;
 }
 
+/* 탭 목록은 막대 안에서 탭만 감싼다(role="tablist") — 새 탭 단추·복원 안내는 탭이 아니라 막대의 자식이다.
+   폭은 내용대로 두고 넘칠 때는 막대가 스크롤한다(예전 탭 배치와 같은 자리). */
+.tab-list {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
 .tab {
   display: inline-flex;
   align-items: center;
@@ -1056,7 +1065,7 @@ input[type="checkbox"]:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   padding: 0 10px;
   background: var(--bg-panel);
   border-top: 1px solid var(--border);
@@ -1067,6 +1076,7 @@ input[type="checkbox"]:focus-visible {
 
 .strip-subscriptions {
   flex: 0 0 auto;
+  max-width: 60%;
   /* space-between에서 가운데 떠 있던 사용량 묶음을 오른쪽(관리 버튼 옆)으로 민다. */
   margin-left: auto;
 }
@@ -1074,39 +1084,61 @@ input[type="checkbox"]:focus-visible {
 .strip-subscription-button {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 4px;
+  width: 100%;
+  min-height: 20px;
   border: 0;
   background: transparent;
   color: var(--fg);
   font: inherit;
-  padding: 2px 6px;
+  padding: 0 2px;
   white-space: nowrap;
 }
 
-/* 공급자별 게이지: 라벨 · 막대 · 퍼센트. 퍼센트는 오른쪽 정렬 고정폭 칸이라
-   "5%"와 "100%"에서 막대 위치가 흔들리지 않는다. */
+/* 이름과 고정폭 수치가 막대 폭을 결정한다. */
 .strip-quota {
+  position: relative;
+  isolation: isolate;
   display: inline-flex;
+  min-width: 0;
   align-items: center;
-  gap: 5px;
-}
-
-/* 폭은 flex-basis가 아니라 width로 준다 — WebKit(Tauri macOS)은 flex
-   컨테이너의 내용 폭을 잴 때 flex-basis를 무시해 빈 막대를 0px로 계산하고,
-   그만큼 퍼센트가 다음 공급자 라벨 위로 밀려 겹쳤다. */
-.strip-quota-bar {
-  flex: none;
-  width: 44px;
-  height: 6px;
+  gap: 3px;
+  height: 20px;
+  padding: 0 4px 2px;
   overflow: hidden;
   border-radius: 3px;
+}
+
+.strip-quota .strip-label {
+  font-family: var(--font-ui, system-ui, sans-serif);
+  color: inherit;
+  /* 폭이 모자라면 이름만 줄이고 각 잔여율은 끝까지 보인다. */
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.strip-quota-bar {
+  position: absolute;
+  inset: auto 0 0;
+  z-index: -1;
+  height: 3px;
   background: var(--border);
 }
 
 .strip-quota-fill {
+  position: relative;
   display: block;
   height: 100%;
   background: var(--accent);
+}
+
+/* 글자 뒤는 옅게 채우고, 아래쪽 3px는 원색으로 남겨 잔여량 경계를 선명하게 한다. */
+.strip-quota-fill::before {
+  content: "";
+  position: absolute;
+  inset: -2em 0 100%;
+  background: inherit;
+  opacity: 0.16;
 }
 
 .strip-quota-value {
@@ -1219,12 +1251,25 @@ input[type="checkbox"]:focus-visible {
 
 .strip-managed {
   flex: 0 0 auto;
+  max-width: 32%;
   font: inherit;
-  padding: 2px 8px;
+  padding: 2px 5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .strip-agents-none {
   color: var(--fg-muted);
+}
+
+.strip-agents-working,
+.strip-agents-waiting {
+  margin-left: 6px;
+}
+
+.strip-agents-working {
+  color: var(--ok);
 }
 
 /* 확인을 기다리는 에이전트 — 사용자의 손이 필요한 신호라 경고색. */
@@ -1489,6 +1534,23 @@ input[type="checkbox"]:focus-visible {
 .palette-list .palette-selected {
   background: var(--bg-elevated);
   box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* 앱 단축키가 있는 팔레트 행: 라벨은 왼쪽, 조합은 오른쪽 끝. 조합이 없는 행은 예전 그대로
+   한 줄(block)이다 — 이 클래스는 힌트가 있을 때만 붙는다. */
+.palette-list button.palette-with-shortcut {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.palette-shortcut {
+  flex: none;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: 11px;
+  letter-spacing: 0.02em;
 }
 
 /* ---- 대상 탭 고르기(MoveTargetDialog, 04-ui §2-5) --------------------- */
@@ -2024,6 +2086,18 @@ input[type="checkbox"]:focus-visible {
   color: var(--fg-muted, #9aa0aa);
   cursor: pointer;
 }
+/* 실행 중 프로세스를 끝내는 선택(종료)은 안전한 선택(취소·분리)과 다른 모양이어야 한다 — 앱의 다른
+   위험 항목(.quit-choice-danger·.context-menu-item.danger)과 같은 --danger 색으로 구분한다. */
+.close-panes-dialog .overlay-actions .danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
+}
+
+.close-panes-dialog .overlay-actions .danger:not(:disabled):hover {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
 .close-panes-dialog .overlay-actions {
   margin-top: 20px;
   display: flex;

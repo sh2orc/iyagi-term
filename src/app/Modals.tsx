@@ -31,7 +31,7 @@ import { RegroupDialog } from "./RegroupDialog";
 import { useShellProfileStore } from "../stores/shellProfileStore";
 import { profileDisplayLabel } from "../features/terminal/shellProfiles";
 import { useI18n } from "../i18n";
-import type { Platform } from "../features/terminal/shortcuts";
+import { effectiveBinding, shortcutHint, type KeyBinding, type Platform, type ShortcutAction, type ShortcutOverrides } from "../features/terminal/shortcuts";
 import { PLAIN_SEARCH, type SearchFlags } from "../features/terminal/terminalSearch";
 import { focusedRepositoryHint, openMissionCreate } from "../features/missions/entry";
 import { missionEntryState } from "../features/missions/capability";
@@ -51,6 +51,8 @@ export interface PaletteCommand {
   disabledReason?: string | undefined;
   /** 라벨에 없지만 찾을 법한 낱말(한/영). */
   keywords?: readonly string[];
+  /** 이 명령과 같은 앱 단축키 — 있으면 행에 조합을 함께 보여 준다. */
+  shortcut?: ShortcutAction;
 }
 
 /** AI 작업 명령의 검색어 — "미션"·"agent"·"팀"으로 찾아도 나온다. */
@@ -62,6 +64,38 @@ export function paletteCommandMatches(command: Pick<PaletteCommand, "label" | "k
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const texts = [command.label, ...(command.keywords ?? [])].map((text) => text.toLowerCase());
   return words.every((word) => texts.some((text) => text.includes(word)));
+}
+
+/**
+ * 팔레트 행에 붙일 단축키 표시. 표시용 조합(⌃⇧⌘F)과 보조기술용 aria-keyshortcuts
+ * ("Meta+Shift+F")를 함께 만든다 — kbd가 aria-hidden이라 조합이 접근 이름에 끼지 않는다.
+ * 재정의로 조합을 뺀("pass") 명령은 단축키가 없는 명령과 똑같이 보인다.
+ */
+function paletteShortcut(
+  command: Pick<PaletteCommand, "shortcut">,
+  platform: Platform,
+  overrides?: ShortcutOverrides,
+): { hint: string; aria: string } | null {
+  if (!command.shortcut) return null;
+  const binding = effectiveBinding(command.shortcut, platform, overrides);
+  const hint = shortcutHint(command.shortcut, platform, overrides);
+  return binding && hint ? { hint, aria: ariaKeyshortcuts(binding) } : null;
+}
+
+/** ARIA 규격의 키 이름 — 표시용 힌트의 기호(⌘·⇧)와 달리 낭독기가 읽는 형식이다. */
+function ariaShortcutKey(code: string): string {
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  return code.replace(/^Numpad/, "");
+}
+
+function ariaKeyshortcuts(binding: KeyBinding): string {
+  const parts: string[] = [];
+  if (binding.ctrl) parts.push("Control");
+  if (binding.meta) parts.push("Meta");
+  if (binding.shift) parts.push("Shift");
+  parts.push(ariaShortcutKey(binding.code));
+  return parts.join("+");
 }
 
 const modalTitles: Partial<Record<ModalState["kind"], string>> = {
@@ -185,7 +219,7 @@ export function ModalHost(props: { platform: Platform }): JSX.Element | null {
         {modal.kind === "memory-diagnostics" ? <MemoryDiagnosticsDialog report={modal.report} onClose={closeModal} /> : null}
         {modal.kind === "quit" ? <QuitDialog sessions={modal.sessions} /> : null}
         {modal.kind === "projects" ? <ProjectDialog /> : null}
-        {modal.kind === "palette" ? <Palette /> : null}
+        {modal.kind === "palette" ? <Palette platform={props.platform} /> : null}
         {modal.kind === "shortcut-help" && <>
           <header className="shortcut-help-header">
             <h2 id="shortcut-help-title">{t("menu.native.shortcuts")}</h2>
@@ -236,9 +270,11 @@ function ShellSelectModal(props: { platform: Platform }): JSX.Element {
   );
 }
 
-function Palette(): JSX.Element {
+function Palette({ platform }: { platform: Platform }): JSX.Element {
   const { t } = useI18n();
   const controller = useController();
+  // 사용자가 바꾼 단축키를 반영한다 — 팔레트가 옛 조합을 보여 주면 재정의가 아니다.
+  const overrides = usePreferences((s) => s.shortcutOverrides);
   const closeModal = useWorkbenchStore((s) => s.closeModal);
   const toggleQueueDrawer = useWorkbenchStore((s) => s.toggleQueueDrawer);
   const setGraphDrawer = useWorkbenchStore((s) => s.setGraphDrawer);
@@ -261,13 +297,13 @@ function Palette(): JSX.Element {
 
   const commands = useMemo<PaletteCommand[]>(
     () => [
-      { label: t("palette.splitRow"), run: () => controller.dispatchShortcut("split-row"),
+      { label: t("palette.splitRow"), run: () => controller.dispatchShortcut("split-row"), shortcut: "split-row",
         keywords: ["split", "pane", "terminal", "분할", "터미널", "좌우", "side", "left", "right", "vertical"] },
-      { label: t("palette.splitColumn"), run: () => controller.dispatchShortcut("split-column"),
+      { label: t("palette.splitColumn"), run: () => controller.dispatchShortcut("split-column"), shortcut: "split-column",
         keywords: ["split", "pane", "terminal", "분할", "터미널", "상하", "stacked", "top", "bottom", "horizontal"] },
-      { label: t("palette.closePane"), run: () => controller.dispatchShortcut("close-pane") },
-      { label: t("palette.paste"), run: runOnTerminalPage(() => controller.dispatchShortcut("paste")) },
-      { label: t("palette.search"), run: runOnTerminalPage(() => openModal({ kind: "search" })) },
+      { label: t("palette.closePane"), run: () => controller.dispatchShortcut("close-pane"), shortcut: "close-pane" },
+      { label: t("palette.paste"), run: runOnTerminalPage(() => controller.dispatchShortcut("paste")), shortcut: "paste" },
+      { label: t("palette.search"), run: runOnTerminalPage(() => openModal({ kind: "search" })), shortcut: "search" },
       { label: t("project.title"), keywords: ["workspace", "project", "restore", "작업 공간", "복원", "워크스페이스"], run: () => openModal({ kind: "projects" }) },
       { label: t("menu.native.shortcuts"), keywords: ["?", "help", "도움말"], run: () => openModal({ kind: "shortcut-help" }) },
       { label: t("palette.managedRun"), run: () => openModal({ kind: "managed-run" }) },
@@ -286,13 +322,16 @@ function Palette(): JSX.Element {
         run: () => { void controller.pauseAllAutomation(); },
         keywords: ["automation", "auto", "자동", "입력", "pause", "stop", "멈춤", "정지", "중단"],
       }] : []),
-      { label: t("palette.nextAwaiting"), run: () => controller.dispatchShortcut("next-awaiting") },
-      { label: t("palette.resumeAll"), run: () => controller.dispatchShortcut("resume-all") },
+      { label: t("palette.nextAwaiting"), run: () => controller.dispatchShortcut("next-awaiting"), shortcut: "next-awaiting" },
+      { label: t("palette.resumeAll"), run: () => controller.dispatchShortcut("resume-all"), shortcut: "resume-all" },
       ...(missionEntry.hidden
         ? []
         : [
             {
               label: t("palette.missionNew"),
+              // Cmd+Shift+M(new-mission)과 같은 대화상자를 연다 — 조합을 숨기면 팔레트에서만 길을 잃는다.
+              // as const: 조건부 배열 안에서는 리터럴이 string으로 넓어져 PaletteCommand에 맞지 않는다.
+              shortcut: "new-mission" as const,
               // 팔레트를 연 자리(보고 있는 터미널)의 저장소를 채워 연다.
               run: () => openMissionCreate(focusedRepositoryHint(useWorkbenchStore.getState())),
               disabled: !missionEntry.enabled,
@@ -317,9 +356,9 @@ function Palette(): JSX.Element {
               keywords: [...MISSION_PALETTE_KEYWORDS, "guide", "help", "사용법", "도움말"],
             },
           ]),
-      { label: t("palette.openQueue"), run: runOnTerminalPage(() => toggleQueueDrawer(true)) },
+      { label: t("palette.openQueue"), run: runOnTerminalPage(() => toggleQueueDrawer(true)), shortcut: "queue-toggle" },
       { label: t("palette.openGraph"), run: runOnTerminalPage(() => setGraphDrawer(true)) },
-      { label: t("palette.newTab"), run: () => controller.newTab() },
+      { label: t("palette.newTab"), run: () => controller.newTab(), shortcut: "new-tab" },
       {
         label: t("palette.renameTab"),
         // 붙여넣기·찾기·탭 이름·패널은 터미널 화면의 일이다 — 배치 편집에서 고르면 먼저 돌아간다.
@@ -359,8 +398,8 @@ function Palette(): JSX.Element {
         },
       },
       { label: t("palette.regroup"), run: () => controller.regroupByProject() },
-      { label: t("palette.layoutEditor"), run: () => useWorkbenchStore.getState().setPage("layout") },
-      { label: t("palette.broadcast"), run: () => controller.toggleBroadcast() },
+      { label: t("palette.layoutEditor"), run: () => useWorkbenchStore.getState().setPage("layout"), shortcut: "layout-editor" },
+      { label: t("palette.broadcast"), run: () => controller.toggleBroadcast(), shortcut: "broadcast-toggle" },
       { label: t("palette.memoryDiagnostics"), run: () => controller.copyMemoryDiagnostics() },
       { label: t("palette.quit"), run: () => controller.requestQuit() },
     ],
@@ -474,26 +513,33 @@ function Palette(): JSX.Element {
         search.failed && client ? <p role="alert">{t("library.error")} <button type="button" onClick={search.reload}>{t("library.retry")}</button></p>
           : !filtered.length && <p role="status">{t(client && !search.page ? "library.loading" : "library.none")}</p>}
       <ul ref={listRef} className="palette-list" id="palette-listbox" role="listbox" aria-label={t("palette.aria")}>
-        {filtered.map((cmd, index) => (
-          <li
-            key={index + "-" + cmd.label}
-            role="option"
-            aria-selected={index === activeIndex}
-            aria-disabled={cmd.disabled || undefined}
-            id={`palette-option-${index}`}
-          >
-            <button
-              type="button"
-              className={index === activeIndex ? "palette-selected" : undefined}
-              disabled={cmd.disabled}
-              title={cmd.disabledReason}
-              onMouseMove={() => { if (!cmd.disabled) setSelected(index); }}
-              onClick={() => runCommand(index)}
+        {filtered.map((cmd, index) => {
+          const shortcut = paletteShortcut(cmd, platform, overrides);
+          return (
+            <li
+              key={index + "-" + cmd.label}
+              role="option"
+              aria-selected={index === activeIndex}
+              aria-disabled={cmd.disabled || undefined}
+              id={`palette-option-${index}`}
             >
-              {cmd.label}
-            </button>
-          </li>
-        ))}
+              <button
+                type="button"
+                className={[index === activeIndex ? "palette-selected" : "", shortcut ? "palette-with-shortcut" : ""]
+                  .filter(Boolean).join(" ") || undefined}
+                disabled={cmd.disabled}
+                title={cmd.disabledReason}
+                // 조합은 kbd에만 보이고, 보조기술에는 이 속성으로 알린다 — 접근 이름이 두 번 읽히지 않게.
+                aria-keyshortcuts={shortcut?.aria}
+                onMouseMove={() => { if (!cmd.disabled) setSelected(index); }}
+                onClick={() => runCommand(index)}
+              >
+                {cmd.label}
+                {shortcut ? <kbd className="palette-shortcut" aria-hidden="true">{shortcut.hint}</kbd> : null}
+              </button>
+            </li>
+          );
+        })}
       </ul>
     </div>
   );
@@ -879,7 +925,8 @@ function ClosePanesDialog({
     <div className="overlay-actions">
       <button type="button" aria-keyshortcuts="Escape" autoFocus onClick={() => useWorkbenchStore.getState().closeModal()}>{t("terminal.close.cancel")}</button>
       <button type="button" disabled={!closeAllTabs && remember} onClick={() => close(false)}>{t(closeAllTabs ? "terminal.closeAll.detach" : "terminal.close.detach")}</button>
-      <button type="button" onClick={() => close(true)}>{t(closeAllTabs ? "terminal.closeAll.terminate" : "terminal.close.terminate")}</button>
+      {/* 실행 중 프로세스를 끝내는 쪽은 안전한 선택과 다른 모양이어야 한다 — 앱의 다른 위험 항목과 같은 .danger 규칙. */}
+      <button type="button" className="danger" onClick={() => close(true)}>{t(closeAllTabs ? "terminal.closeAll.terminate" : "terminal.close.terminate")}</button>
     </div>
   </div>;
 }

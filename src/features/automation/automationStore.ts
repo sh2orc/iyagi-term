@@ -15,6 +15,7 @@ import type { AutomationChangedPayload } from "../../generated/AutomationChanged
 import type { AutomationRule } from "../../generated/AutomationRule";
 import type { AutomationTargetState } from "../../generated/AutomationTargetState";
 import type { AutomationUpdateParams } from "../../generated/AutomationUpdateParams";
+import type { AutomationProviderReport } from "../../generated/AutomationProviderReport";
 import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import { isAwaitingAnswer, maybeDesktopNotify, useNotificationStore, type NotificationItem } from "../notifications/notificationStore";
 import { t } from "../../i18n";
@@ -27,6 +28,14 @@ export type AutomationPauseClient = Pick<DaemonClient, "automationUpdate">;
 
 /** 다음 목록 응답까지 표시할 접수 상태. 데몬이 실제 작성을 시작했는지는 in_flight로 구분한다. */
 export type CachedTarget = AutomationTargetState & { retryQueued?: true };
+
+/** 같은 데몬의 최신 전체 실행 제어 응답만 반영한다. */
+export function confirmProviderPause(report: Pick<AutomationProviderReport, "paused" | "revision">): void {
+  const state = useAutomationStore.getState();
+  if (state.providerRevision !== null && report.revision < state.providerRevision) return;
+  if (state.providerPaused === report.paused && state.providerRevision === report.revision) return;
+  useAutomationStore.setState({ providerPaused: report.paused, providerRevision: report.revision });
+}
 
 /** 목록 조회가 끊겨도 데몬이 확인한 멈춤·재개와 대상 상태를 바로 보여 준다. */
 export async function changeRuleStatus(client: AutomationPauseClient, ruleId: string, action: "pause" | "resume") {
@@ -301,6 +310,21 @@ type Regeneration = {
   phase: "requesting" | "accepted" | "failed";
 };
 
+/**
+ * 열려 있던 초안 검토(AutomationDraftReview의 `draft`와 같은 모양) — 화면을 떠나도 여기 두었다가
+ * 돌아오면 같은 초안을 다시 연다. `text`는 사용자가 고친 내용이다(없으면 원본 그대로).
+ */
+export interface AutomationReviewDraft {
+  rule_id: string;
+  session_id: string;
+  expected_rule_revision: string;
+  draft_id: string;
+  original: string;
+  line: string | undefined;
+  output: number;
+  text?: string;
+}
+
 interface AutomationState {
   rules: AutomationRule[];
   reviewSyncRequired: boolean;
@@ -308,6 +332,10 @@ interface AutomationState {
   fieldMutations: readonly FieldMutation[];
   regenerations: readonly Regeneration[];
   pauseFailures: ReadonlyMap<string, unknown>;
+  /** 데몬의 전체 자동 실행 일시정지 — 개별 규칙의 status와는 별개다. */
+  providerPaused: boolean;
+  /** 마지막으로 확인한 전체 실행 제어 revision. 낮은 늦은 응답은 버린다. */
+  providerRevision: number | null;
   /** 최근 변화(최신 먼저, 데몬 메모리). */
   history: AutomationChangedPayload[];
   historyRevision?: string;
@@ -323,6 +351,21 @@ interface AutomationState {
    * 돌아오면 그대로 이어 쓴다.
    */
   draft: AutomationFormState | null;
+  /**
+   * 규칙 목록 검색어. "터미널을 확인하세요"를 따라 화면을 떠나면 화면이 unmount되어 사라지므로
+   * 폼 초안처럼 스토어에 둔다 — 돌아왔을 때 같은 목록에서 이어서 찾는다.
+   */
+  ruleQuery: string;
+  /** 규칙 상태 필터(검색어와 함께 적용하고 화면 복귀 후에도 유지). */
+  ruleStatusFilter: "all" | "waiting" | "running" | "success" | "failure";
+  /** 규칙 정렬: 데몬 실행 순서·이름·최근 생성. */
+  ruleSort: "priority" | "name" | "created";
+  /** 새 규칙 폼의 터미널 검색어(같은 이유로 유지). */
+  terminalQuery: string;
+  /** 열려 있던 초안 검토와 그 편집 내용(닫으면 null). */
+  openDraft: AutomationReviewDraft | null;
+  /** 규칙 목록(.automation-side)의 스크롤 위치. */
+  listScrollTop: number;
   refresh(client: AutomationListClient): Promise<void>;
   refreshAfterDelete(client: AutomationListClient, confirmedId?: string): Promise<boolean>;
 }
@@ -413,11 +456,19 @@ export const useAutomationStore = create<AutomationState>((set, get) => ({
   fieldMutations: [],
   regenerations: [],
   pauseFailures: new Map(),
+  providerPaused: false,
+  providerRevision: null,
   history: [],
   loaded: false,
   unsupported: false,
   error: null,
   draft: null,
+  ruleQuery: "",
+  ruleStatusFilter: "all",
+  ruleSort: "priority",
+  terminalQuery: "",
+  openDraft: null,
+  listScrollTop: 0,
   refreshAfterDelete: async (client, confirmedId) => {
     // 이전 연결의 삭제 응답으로 새 데몬의 같은 ID를 지우거나 조회 연결을 되돌리지 않는다.
     if (client !== refreshClient) return false;
@@ -449,7 +500,7 @@ export const useAutomationStore = create<AutomationState>((set, get) => ({
       // 이전 데몬의 대상과 재시도 상태를 새 데몬에 대한 결과처럼 표시하지 않는다.
       // 사용자가 작성 중인 폼 초안은 연결 전환과 별개로 보존한다.
       set({ rules: [], reviewSyncRequired: !!reload || lastTransportStatus()?.connected === false,
-        reviewRequests: [], fieldMutations: [], regenerations: [], pauseFailures: new Map(), history: [], historyRevision: undefined, historyTotal: undefined, loaded: false, unsupported: false, error: null });
+        reviewRequests: [], fieldMutations: [], regenerations: [], pauseFailures: new Map(), providerPaused: false, providerRevision: null, history: [], historyRevision: undefined, historyTotal: undefined, loaded: false, unsupported: false, error: null });
     }
     if (lastTransportStatus()?.connected === false) return;
     let update: Partial<AutomationState>;
@@ -828,10 +879,15 @@ export function startAutomationSync(client: DaemonClient): () => void {
     }
     const read = Symbol();
     inFlight = read;
-    void useAutomationStore
-      .getState()
-      .refresh(client)
-      .then(() => {
+    const providerRead = client.automationProviders && useWorkbenchStore.getState().page !== "automation"
+      ? client.automationProviders({ action: "read" })
+        .then(report => { if (client === refreshClient) confirmProviderPause(report); })
+        .catch(() => undefined)
+      : Promise.resolve();
+    void Promise.all([
+      useAutomationStore.getState().refresh(client),
+      providerRead,
+    ]).then(() => {
         if (stopped || inFlight !== read) return;
         const { history, error, unsupported } = useAutomationStore.getState();
         if (error !== null || unsupported) return;
@@ -868,7 +924,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
     inFlight = undefined;
     stale = false;
     appliedRefreshSeq = refreshSeq;
-    useAutomationStore.setState({ reviewSyncRequired: true, reviewRequests: [] });
+    useAutomationStore.setState({ reviewSyncRequired: true, reviewRequests: [], providerPaused: false, providerRevision: null });
   };
   const hide = () => {
     if (client !== refreshClient || suspended) return;
@@ -973,7 +1029,7 @@ export function startAutomationSync(client: DaemonClient): () => void {
   const hidden = () => typeof document !== "undefined" && document.hidden;
   const refreshLive = (): void => {
     const state = useAutomationStore.getState();
-    if (useWorkbenchStore.getState().page === "automation" || state.unsupported || (!reload && !state.rules.some(isLiveRule))) return;
+    if (useWorkbenchStore.getState().page === "automation" || state.unsupported || (!reload && !state.providerPaused && !state.rules.some(isLiveRule))) return;
     poll();
   };
   const timer = setInterval(() => {

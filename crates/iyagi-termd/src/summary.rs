@@ -383,7 +383,6 @@ impl SummaryService {
         if terminal.trim().is_empty() {
             return Ok(previous);
         }
-        let now = wall_now_ms();
         let endpoint = match writer::endpoint(state) {
             Ok(Some(endpoint)) => endpoint,
             Ok(None) => {
@@ -400,52 +399,7 @@ impl SummaryService {
             {"role": "system", "content": SUMMARY_PROMPT},
             {"role": "user", "content": serde_json::to_string_pretty(&user_content).unwrap_or_default()}
         ]);
-        let lease = match state.acquire_call(
-            &mut state.ledger.waiter(),
-            term_core::reservation::ResourceClass::Summary,
-            Some(endpoint.profile(&messages)),
-            Some(CALL_TIMEOUT),
-        ) {
-            Ok(lease) => lease,
-            Err(reason) => return self.commit_error(state, session_id, reason),
-        };
-        let reserved = match self.reserve_call(now, self.config().max_calls_per_hour) {
-            Ok(reserved) => reserved,
-            // Shown on the record too: a scheduled round has no caller to report to.
-            Err(error) => return self.commit_error(state, session_id, error.message),
-        };
-        if !reserved {
-            return self.commit_error(
-                state,
-                session_id,
-                "hourly summary call limit reached".into(),
-            );
-        }
-        let response = writer::post_chat(
-            &endpoint,
-            &messages,
-            lease.remaining().unwrap_or(CALL_TIMEOUT),
-            Some(&lease),
-        )
-        .map_err(|error| error.message);
-        let received = response.is_ok();
-        let result = response
-            .and_then(|answer| {
-                answer_content(&answer)
-                    .ok_or_else(|| "summary response has no message content".to_owned())
-            })
-            .and_then(|content| parse_answer(&content));
-        if received {
-            lease.outcome(if result.is_ok() {
-                term_core::reservation::CallOutcome::Valid
-            } else {
-                term_core::reservation::CallOutcome::Invalid
-            });
-        }
-        if result.is_err() {
-            lease.discard_sample();
-        }
-        drop(lease);
+        let result = self.request(state, &endpoint, &messages, CALL_TIMEOUT, parse_answer);
         let mut record = match result {
             Ok(record) => record,
             Err(error) => return self.commit_error(state, session_id, mask_secrets(&error)),
@@ -474,6 +428,55 @@ impl SummaryService {
         save_json(&self.record_path(&session_id), &stored)?;
         state.broadcast_control(RpcEventKind::SummaryUpdated, json!({"record": record}));
         Ok(record)
+    }
+
+    /// One-shot handoffs share the model admission and hourly call budget, but never
+    /// enable periodic summaries, write a summary record or advance its journal cursor.
+    pub(crate) fn request<T>(
+        &self,
+        state: &DaemonState,
+        endpoint: &writer::Endpoint,
+        messages: &Value,
+        timeout: Duration,
+        parse: impl FnOnce(&str) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let lease = state.acquire_call(
+            &mut state.ledger.waiter(),
+            term_core::reservation::ResourceClass::Summary,
+            Some(endpoint.profile(messages)),
+            Some(timeout),
+        )?;
+        if !self
+            .reserve_call(wall_now_ms(), self.config().max_calls_per_hour)
+            .map_err(|error| error.message)?
+        {
+            return Err("hourly summary call limit reached".into());
+        }
+        let response = writer::post_chat(
+            endpoint,
+            messages,
+            lease.remaining().unwrap_or(timeout),
+            Some(&lease),
+        )
+        .map_err(|error| error.message);
+        let received = response.is_ok();
+        let result = response
+            .and_then(|answer| {
+                answer_content(&answer)
+                    .ok_or_else(|| "summary response has no message content".to_owned())
+            })
+            .and_then(|content| parse(&content));
+        if received {
+            lease.outcome(if result.is_ok() {
+                term_core::reservation::CallOutcome::Valid
+            } else {
+                term_core::reservation::CallOutcome::Invalid
+            });
+        }
+        if result.is_err() {
+            lease.discard_sample();
+        }
+        result
     }
 
     fn commit_error(
@@ -538,7 +541,7 @@ pub fn run(state: Arc<DaemonState>) {
     }
 }
 
-fn parse_answer(content: &str) -> Result<SummaryRecord, String> {
+pub(crate) fn parse_json_answer(content: &str) -> Result<Value, String> {
     let trimmed = content.trim();
     let without_fence = trimmed
         .strip_prefix("```json")
@@ -547,8 +550,12 @@ fn parse_answer(content: &str) -> Result<SummaryRecord, String> {
         .and_then(|value| value.strip_suffix("```"))
         .unwrap_or(trimmed)
         .trim();
-    let value: Value = serde_json::from_str(without_fence)
-        .map_err(|_| "summary response is not valid JSON".to_owned())?;
+    serde_json::from_str(without_fence)
+        .map_err(|_| "summary response is not valid JSON".to_owned())
+}
+
+fn parse_answer(content: &str) -> Result<SummaryRecord, String> {
+    let value = parse_json_answer(content)?;
     let object = value
         .as_object()
         .ok_or_else(|| "summary response must be an object".to_owned())?;

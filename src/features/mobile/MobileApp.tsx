@@ -194,7 +194,7 @@ function MobileAutomationControl({ client, hostName, foregroundRevision }: {
         const latest = await api.call(client, { action: "read" });
         if (generation.current !== id) return;
         const next = await api.call(client, {
-          action: report.paused ? "resume" : "pause", revision: latest.revision,
+          action: latest.paused ? "resume" : "pause", revision: latest.revision,
         });
         if (generation.current === id) setReport(next);
       } catch (cause) {

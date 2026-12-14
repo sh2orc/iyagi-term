@@ -500,6 +500,25 @@ export function isLiveRule(rule: AutomationRule): boolean {
   return rule.status !== "ended";
 }
 
+/**
+ * 계약의 `AutomationSpec.full_access`를 안전하게 읽고 쓰는 좁은 확장. 생성 타입이 아직 이 필드를
+ * 모르는 동안에도 같은 코드가 컴파일되게 하고, 재생성 뒤에도 그대로 쓴다.
+ */
+export type SpecWithFullAccess = AutomationSpec & { full_access?: boolean | null };
+
+/**
+ * 사람의 승인 없이 끝까지 진행하는 규칙인가(FULL ACCESS). 없으면 false다 —
+ * 이 기능이 없던 데몬이 저장한 규칙은 보호 모드 쪽으로 남는다.
+ */
+export function specFullAccess(spec: AutomationSpec): boolean {
+  return (spec as SpecWithFullAccess).full_access === true;
+}
+
+/** `full_access`를 실은 정의. */
+export function withFullAccess(spec: AutomationSpec, fullAccess: boolean): AutomationSpec {
+  return { ...spec, full_access: fullAccess } as SpecWithFullAccess;
+}
+
 /** 데몬이 생략한 기본값과 대상·필터의 순서가 달라도 같은 규칙으로 본다.
  * pause_on_user_input과 resume_after_input_ms는 실행에 쓰이지 않는 구버전 필드다. */
 export function ruleCreationKey(spec: AutomationSpec): string {
@@ -513,7 +532,7 @@ export function ruleCreationKey(spec: AutomationSpec): string {
     trigger.kind === "every" ? trigger.interval_ms : trigger.kind === "idle" ? trigger.quiet_ms
       : trigger.kind === "output" ? trigger.phrase : null,
     spec.text, spec.steps,
-    spec.writer?.goal ?? null, spec.writer?.continuous ?? false, spec.protected ?? false, spec.submit,
+    spec.writer?.goal ?? null, spec.writer?.continuous ?? false, spec.protected ?? false, specFullAccess(spec), spec.submit,
     spec.stop_phrase, spec.max_fires, spec.stall_limit, spec.end_at_ms,
   ]);
 }

@@ -103,7 +103,7 @@ impl Store {
     }
 
     /// Read-only routing hint. begin() still owns the durable breaker probe.
-    pub(super) fn available(&self, endpoint: &writer::Endpoint) -> bool {
+    pub(crate) fn available(&self, endpoint: &writer::Endpoint) -> bool {
         let id = provider(endpoint).provider_id;
         let guard = self.report.lock().unwrap_or_else(|p| p.into_inner());
         guard.as_ref().is_some_and(|report| {

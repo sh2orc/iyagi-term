@@ -24,8 +24,9 @@ What changed in each version is in [RELEASE.md](../RELEASE.md). Asset naming:
 5. **Publish** the GitHub Release from that commit, attaching the DMG under its dotted name:
 
    ```sh
-   cp "target/release/bundle/dmg/IYAGI Term_<v>_aarch64.dmg" /tmp/IYAGI.Term_<v>_aarch64.dmg
-   gh release create v<v> /tmp/IYAGI.Term_<v>_aarch64.dmg \
+   out=$(mktemp -d)   # private folder: /tmp itself is shared with other users
+   cp "target/release/bundle/dmg/IYAGI Term_<v>_aarch64.dmg" "$out/IYAGI.Term_<v>_aarch64.dmg"
+   gh release create v<v> "$out/IYAGI.Term_<v>_aarch64.dmg" \
      --target main --title "IYAGI Terminal <v>" --notes-file <notes.md> --latest
    ```
 
@@ -77,8 +78,10 @@ detect transport corruption, not a compromise of that account.
       instead of committed files.
 - [ ] **CI-built releases on protected refs** — build and publish every installer from a
       protected tag in CI (`.github/workflows/ci.yml`), never from a developer machine, so a
-      shipped artifact always corresponds to reviewed code. Needs a self-hosted macOS runner
-      with the signing identity.
+      shipped artifact always corresponds to reviewed code. The workflow is written
+      (`.github/workflows/release.yml`) but has never run: it needs a green `ci` run and the
+      owner's setup in [ci-release-controls.md](../docs/security/ci-release-controls.md).
 - [ ] **Independent hash/signature channel** — publish build provenance or signatures that
       do not depend on the same account (for example artifact attestations from CI), so the
-      hash and the artifact cannot be swapped together.
+      hash and the artifact cannot be swapped together. `release.yml` attests the DMG in the
+      public Sigstore log; open until its first run.

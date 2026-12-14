@@ -249,7 +249,9 @@ afterEach(() => {
   root = null;
   container?.remove();
   container = null;
-  useAutomationStore.setState({ rules: [], reviewRequests: [], history: [], loaded: false, unsupported: false, error: null, draft: null });
+  // 화면 상태(검색어·열린 초안·스크롤)도 초기화한다 — 화면을 떠나도 유지되는 값이라 시험 사이에 새면 안 된다.
+  useAutomationStore.setState({ rules: [], reviewRequests: [], history: [], loaded: false, unsupported: false, error: null, draft: null,
+    providerPaused: false, providerRevision: null, ruleQuery: "", ruleStatusFilter: "all", ruleSort: "priority", terminalQuery: "", openDraft: null, listScrollTop: 0 });
   useScheduleStore.setState({ items: [], loaded: false, loadError: false });
   useHandoffRules.setState({ rules: {} });
   vi.restoreAllMocks();
@@ -456,6 +458,7 @@ describe("AutomationPage", () => {
         steps: null,
         writer: null,
         protected: false,
+        full_access: false,
         submit: true,
         stop_phrase: "ALL DONE",
         max_fires: null,
@@ -466,6 +469,39 @@ describe("AutomationPage", () => {
       },
     });
     expect(useWorkbenchStore.getState().toast).toBe(t("automation.form.created"));
+  });
+
+  it("FULL ACCESS는 체크만으로는 켜지지 않고, 확인 줄의 [켜기]를 눌러야 규칙에 실린다", async () => {
+    const client = fakeClient();
+    const el = await render(client);
+    const box = () => el.querySelector<HTMLInputElement>("#automation-full-access");
+    expect(box()).not.toBeNull();
+    expect(box()?.checked).toBe(false);
+    expect(linkedDescriptions(box()!)).toContain(t("automation.form.fullAccess.hint"));
+
+    // 체크만 하면 켜지지 않고, 같은 자리에 확인 줄이 열린다.
+    await click(box());
+    expect(el.querySelector("#automation-full-access-note")?.textContent).toBe(t("automation.form.fullAccess.confirm"));
+    expect(box()?.checked).toBe(false);
+    expect(useAutomationStore.getState().draft?.fullAccess ?? false).toBe(false);
+
+    const [, cancel] = [...el.querySelector("#automation-full-access-note")!.parentElement!.querySelectorAll("button")];
+    await click(cancel);
+    expect(box()?.checked).toBe(false);
+    expect(el.textContent).not.toContain(t("automation.form.fullAccess.confirm"));
+
+    // [켜기]를 눌러야 폼 값이 바뀌고, 저장된 규칙에 full_access가 실린다.
+    await click(box());
+    const [enable] = [...el.querySelector("#automation-full-access-note")!.parentElement!.querySelectorAll("button")];
+    await click(enable);
+    expect(box()?.checked).toBe(true);
+    expect(linkedDescriptions(box()!)).toContain(t("automation.form.fullAccess.on"));
+
+    await click(buttonByText(el, t("automation.form.preset.continue")));
+    await click(el.querySelector('button[type="submit"]'));
+    expect(client.automationCreate).toHaveBeenCalledTimes(1);
+    const created = client.automationCreate.mock.calls[0][0].spec as { full_access?: boolean | null };
+    expect(created.full_access).toBe(true);
   });
 
   it("'응답이 끝나면' 규칙은 값 없는 조건으로 만든다", async () => {
@@ -575,6 +611,138 @@ describe("AutomationPage", () => {
     expect(search.value).toBe("");
   });
 
+  it("규칙 상태 필터를 전환하고 검색과 함께 결과 없음을 보여 준다", async () => {
+    const named = (id: string, name: string, status: AutomationRule["status"], targets: AutomationRule["targets"], endedReason: string | null = null) =>
+      rule({ rule_id: id, status, targets, ended_reason: endedReason, spec: { ...rule().spec, name } });
+    const client = fakeClient({ rules: [
+      named("waiting", "대기 규칙", "active", [{ session_id: "sess-a", phase: "watching", fires: 0 }]),
+      named("running", "작성 규칙", "active", [{ session_id: "sess-a", phase: "watching", fires: 0, in_flight: true, reason_code: "ai-writing" }]),
+      named("success", "완료 규칙", "ended", [{ session_id: "sess-a", phase: "done", fires: 1 }], "completed"),
+      named("failed", "종료 실패", "ended", [{ session_id: "sess-a", phase: "done", fires: 0 }], "sessions-exited"),
+      named("active-failure", "전송 실패", "active", [{ session_id: "sess-a", phase: "watching", fires: 0, reason_code: "ai-error" }]),
+      named("paused", "일시 정지", "paused", [{ session_id: "sess-a", phase: "watching", fires: 0 }]),
+    ], history: [] });
+    const el = await render(client);
+    const titles = () => [...el.querySelectorAll(".automation-rule-title")].map(node => node.textContent);
+    const filter = (name: string) => buttonByText(el, t(`automation.list.filter.${name}`))!;
+    expect(titles()).toEqual(["대기 규칙", "작성 규칙", "완료 규칙", "종료 실패", "전송 실패", "일시 정지"]);
+    expect(filter("all").getAttribute("aria-pressed")).toBe("true");
+
+    await click(filter("waiting"));
+    expect(titles()).toEqual(["대기 규칙", "일시 정지"]);
+    expect(filter("all").getAttribute("aria-pressed")).toBe("false");
+    expect(filter("waiting").getAttribute("aria-pressed")).toBe("true");
+    await click(filter("running"));
+    expect(titles()).toEqual(["작성 규칙"]);
+    await click(filter("success"));
+    expect(titles()).toEqual(["완료 규칙"]);
+    await click(filter("failure"));
+    expect(titles()).toEqual(["종료 실패", "전송 실패"]);
+
+    setValue(el.querySelector('.automation-side input[type="search"]'), "없는 규칙");
+    expect(el.querySelector(".automation-rule-title")).toBeNull();
+    expect(el.querySelector(".automation-empty")?.textContent).toBe(t("automation.list.noFilterMatches"));
+    await click(filter("all"));
+    expect(el.querySelector(".automation-empty")?.textContent).toBe(t("automation.list.noMatches"));
+  });
+
+  it("규칙을 실행 순서·이름순·최근 생성순으로 바꿔도 검색과 필터를 유지한다", async () => {
+    const client = fakeClient({ rules: [
+      rule({ rule_id: "charlie", created_at_ms: 3000, spec: { ...rule().spec, name: "Charlie" } }),
+      rule({ rule_id: "alpha", created_at_ms: 1000, spec: { ...rule().spec, name: "Alpha" } }),
+      rule({ rule_id: "beta", created_at_ms: 2000, spec: { ...rule().spec, name: "Beta" } }),
+    ], history: [] });
+    const el = await render(client);
+    const titles = () => [...el.querySelectorAll(".automation-rule-title")].map(node => node.textContent);
+    const select = el.querySelector<HTMLSelectElement>(".automation-rule-sort")!;
+    const sort = (value: string) => act(() => {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(titles()).toEqual(["Charlie", "Alpha", "Beta"]);
+    expect(select.getAttribute("aria-label")).toBe(t("automation.list.sortLabel"));
+
+    sort("name");
+    expect(titles()).toEqual(["Alpha", "Beta", "Charlie"]);
+    sort("created");
+    expect(titles()).toEqual(["Charlie", "Beta", "Alpha"]);
+    setValue(el.querySelector('.automation-side input[type="search"]'), "Beta");
+    expect(titles()).toEqual(["Beta"]);
+    await click(buttonByText(el, t("automation.list.filter.running")));
+    expect(el.querySelector(".automation-empty")?.textContent).toBe(t("automation.list.noFilterMatches"));
+    sort("priority");
+    setValue(el.querySelector('.automation-side input[type="search"]'), "");
+    await click(buttonByText(el, t("automation.list.filter.all")));
+    expect(titles()).toEqual(["Charlie", "Alpha", "Beta"]);
+  });
+
+  it("규칙 목록에서 방향키와 Home·End로 상태를 탐색하고 버튼의 키는 가로채지 않는다", async () => {
+    const client = fakeClient({ rules: ["첫 규칙", "둘째 규칙", "셋째 규칙"].map((name, index) =>
+      rule({ rule_id: `r-${index}`, spec: { ...rule().spec, name } })), history: [] });
+    const el = await render(client);
+    const list = el.querySelector<HTMLElement>(".automation-rules:not(.automation-creation-failures)")!;
+    const statuses = () => [...el.querySelectorAll<HTMLElement>("[data-rule-status]")];
+    const press = (key: string) => act(() => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    });
+    expect(list.tabIndex).toBe(0);
+    expect(list.getAttribute("aria-keyshortcuts")).toBe("ArrowUp ArrowDown Home End");
+    expect(document.getElementById(list.getAttribute("aria-describedby")!)?.textContent)
+      .toBe(t("automation.list.keyboardHint"));
+
+    act(() => list.focus());
+    press("ArrowDown");
+    expect(document.activeElement).toBe(statuses()[0]);
+    press("ArrowDown");
+    expect(document.activeElement).toBe(statuses()[1]);
+    press("End");
+    expect(document.activeElement).toBe(statuses()[2]);
+    press("ArrowDown");
+    expect(document.activeElement).toBe(statuses()[2]);
+    press("Home");
+    expect(document.activeElement).toBe(statuses()[0]);
+    press("ArrowUp");
+    expect(document.activeElement).toBe(statuses()[0]);
+
+    const action = statuses()[1].closest(".automation-rule")!.querySelector<HTMLButtonElement>("button")!;
+    act(() => action.focus());
+    press("ArrowDown");
+    expect(document.activeElement).toBe(action);
+  });
+
+  it("대량 규칙은 렌더 DOM을 제한하고 화면 밖 처음·마지막 규칙도 키보드로 찾는다", async () => {
+    const client = fakeClient({ rules: Array.from({ length: 40 }, (_, index) => rule({
+      rule_id: `bulk-${index}`, created_at_ms: index + 1,
+      spec: { ...rule().spec, name: `Rule ${String(index).padStart(2, "0")}` },
+    })), history: [] });
+    const el = await render(client);
+    const cards = () => el.querySelectorAll(".automation-rule");
+    const list = el.querySelector<HTMLElement>(".automation-rules:not(.automation-creation-failures)")!;
+    const press = (key: string) => act(() => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    });
+    expect(cards().length).toBeLessThanOrEqual(12);
+    expect(cards().length).toBeLessThan(40);
+    expect(el.querySelector(".automation-virtual-spacer")).not.toBeNull();
+
+    act(() => list.focus());
+    press("End");
+    expect((document.activeElement as HTMLElement).dataset.ruleStatus).toBe("bulk-39");
+    expect(cards().length).toBeLessThanOrEqual(12);
+    const last = document.activeElement!.closest(".automation-rule")!;
+    expect(last.getAttribute("aria-posinset")).toBe("40");
+    expect(last.getAttribute("aria-setsize")).toBe("40");
+    press("Home");
+    expect((document.activeElement as HTMLElement).dataset.ruleStatus).toBe("bulk-0");
+    expect(cards().length).toBeLessThanOrEqual(12);
+
+    setValue(el.querySelector('.automation-side input[type="search"]'), "Rule 39");
+    expect(cards()).toHaveLength(1);
+    setValue(el.querySelector('.automation-side input[type="search"]'), "");
+    await click(buttonByText(el, t("automation.list.filter.running")));
+    expect(el.querySelector(".automation-empty")?.textContent).toBe(t("automation.list.noFilterMatches"));
+  });
+
   it("반복 규칙을 연속 제출하면 한 번만 요청하고, 명시적으로 거절된 뒤에는 다시 제출할 수 있다", async () => {
     const client = fakeClient();
     client.automationCreate.mockRejectedValueOnce(new RpcClientError("BUSY", "try later"));
@@ -591,6 +759,44 @@ describe("AutomationPage", () => {
     await click(el.querySelector('button[type="submit"]'));
     expect(client.automationCreate).toHaveBeenCalledTimes(2);
     expect(client.automationCreate.mock.calls[1]).toEqual(client.automationCreate.mock.calls[0]);
+  });
+
+  it("생성 실패 카드에 원인을 보이고 재시도하면 같은 요청으로 한 번만 만든다", async () => {
+    const client = fakeClient();
+    client.automationCreate.mockRejectedValueOnce(new RpcClientError("BUSY", "try later"));
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.form.preset.continue")));
+    await click(el.querySelector('button[type="submit"]'));
+    const failed = el.querySelector<HTMLElement>(".automation-creation-failure")!;
+    expect(failed.textContent).toContain(t("automation.form.createFailed"));
+    expect(failed.textContent).toContain("try later");
+    const saved = rule({ spec: client.automationCreate.mock.calls[0][0].spec });
+    client.automationList.mockImplementation(async () => client.automationCreate.mock.calls.length > 1
+      ? { rules: [saved], history: [] } : { rules: [], history: [] });
+
+    await click(buttonByText(failed, t("automation.target.retry")));
+    expect(client.automationCreate).toHaveBeenCalledTimes(2);
+    expect(client.automationCreate.mock.calls[1]).toEqual(client.automationCreate.mock.calls[0]);
+    expect(el.querySelector(".automation-creation-failure")).toBeNull();
+    expect(el.querySelectorAll(".automation-rule:not(.automation-creation-failure)")).toHaveLength(1);
+  });
+
+  it("생성 재시도 전에 이미 저장된 같은 규칙을 찾으면 다시 만들지 않고 그 카드로 간다", async () => {
+    const client = fakeClient();
+    client.automationCreate.mockRejectedValueOnce(new RpcClientError("DAEMON_UNAVAILABLE", "reply lost", true));
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.form.preset.continue")));
+    await click(el.querySelector('button[type="submit"]'));
+    const failed = el.querySelector<HTMLElement>(".automation-creation-failure")!;
+    const requested = client.automationCreate.mock.calls[0][0].spec;
+    const saved = rule({ spec: requested });
+    client.automationList.mockResolvedValue({ rules: [saved], history: [] });
+
+    await click(buttonByText(failed, t("automation.target.retry")));
+    expect(client.automationCreate).toHaveBeenCalledTimes(1);
+    expect(el.querySelector(".automation-creation-failure")).toBeNull();
+    expect(el.querySelectorAll(".automation-rule:not(.automation-creation-failure)")).toHaveLength(1);
+    expect(document.activeElement).toBe(el.querySelector(`[data-rule-status="${saved.rule_id}"]`));
   });
 
   it("구 데몬이 보호 규칙 저장을 거절하면 직접 전송으로 재시도하지 않고 초안을 남긴다", async () => {
@@ -620,7 +826,7 @@ describe("AutomationPage", () => {
     const alert = el.querySelector(".automation-form-actions [role=alert]");
     expect(alert?.textContent).toContain("최근 기록");
     expect(alert?.textContent).toContain("reply lost");
-    expect(el.querySelector(".automation-rule")?.textContent).toContain(saved.spec.name);
+    expect(el.querySelector(".automation-rule:not(.automation-creation-failure)")?.textContent).toContain(saved.spec.name);
     expect(useAutomationStore.getState().draft?.text).toBeTruthy();
     expect(client.automationCreate).toHaveBeenCalledTimes(1);
   });
@@ -1979,13 +2185,13 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["automation_targets_changed", "automation_session_busy", "automation_request_superseded"] as const)("지금 보내기는 확인한 세션만 지정하고 충돌 시 자동 재시도하지 않는다 (%s)", async reason => {
+  it.each(["automation_targets_changed", "automation_session_busy", "automation_request_superseded"] as const)("지금 보내기는 보호 모드에서는 충돌 시 자동 재시도하지 않는다 (%s)", async reason => {
     const active = {
       ...rule({ targets: [
         { session_id: "sess-a", phase: "watching", fires: 0 },
         { session_id: "sess-b", phase: "paused", fires: 0 },
       ] }),
-      spec: { ...rule().spec, writer: { goal: "검토" }, text: "" },
+      spec: { ...rule().spec, writer: { goal: "검토" }, text: "", protected: true },
       rule_revision: "same", fire_generation: "9007199254740993",
     };
     const client = fakeClient({ rules: [active], history: [] });
@@ -1993,7 +2199,7 @@ describe("AutomationPage", () => {
       reason === "automation_session_busy" ? "INVALID_STATE" : "REVISION_CONFLICT", "conflict", false, { reason_code: reason },
     ));
     const el = await render(client);
-    await click(buttonByText(el, t("automation.list.fireNow")));
+    await click(buttonByText(el, t("automation.list.composeNow")));
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
     expect(client.automationUpdate.mock.calls[0][0]).toMatchObject({
       action: "fire_now", expected_rule_revision: "same", expected_session_ids: ["sess-a"],
@@ -2003,11 +2209,35 @@ describe("AutomationPage", () => {
       .toContain(t(`automation.error.rejected.${reason}`));
   });
 
+  it.each(["automation_rule_changed", "automation_targets_changed", "automation_session_busy", "automation_request_superseded"] as const)(
+    "비보호 모드는 충돌 뒤 최신 활성 규칙으로 한 번 재시도한다 (%s)", async reason => {
+      const active = {
+        ...rule({ targets: [{ session_id: "sess-a", phase: "watching", fires: 0 }] }),
+        spec: { ...rule().spec, writer: { goal: "최신 목표" }, text: "", protected: false },
+        rule_revision: "latest", fire_generation: "9007199254740993",
+      };
+      const client = fakeClient({ rules: [active], history: [] });
+      client.automationUpdate.mockRejectedValueOnce(new RpcClientError(
+        reason === "automation_session_busy" ? "INVALID_STATE" : "REVISION_CONFLICT", "conflict", false, { reason_code: reason },
+      ));
+      const el = await render(client);
+      await click(buttonByText(el, t("automation.list.fireNow")));
+
+      expect(client.automationUpdate).toHaveBeenCalledTimes(2);
+      expect(client.automationUpdate.mock.calls[1][0]).toMatchObject({
+        rule_id: active.rule_id, action: "fire_now", expected_rule_revision: "latest",
+        expected_session_ids: ["sess-a"], expected_fire_generation: active.fire_generation,
+      });
+      const ids = client.automationUpdate.mock.calls.map(([request]) => request.request_id);
+      expect(ids[1]).not.toBe(ids[0]);
+      expect(el.querySelector(".automation-rule [role=alert]")).toBeNull();
+    });
+
   it.each(["ko", "en"] as const)("목표 변경으로 검색에서 빠진 충돌은 명시적으로 확인한 뒤에만 최신 버전으로 보낸다 (%s)", async language => {
     useI18nStore.setState({ language });
     const ai = {
       ...rule({ targets: [{ session_id: "sess-a", phase: "watching", fires: 0 }] }),
-      spec: { ...rule().spec, writer: { goal: "기존 목표" }, text: "" },
+      spec: { ...rule().spec, writer: { goal: "기존 목표" }, text: "", protected: true },
       rule_revision: "old",
     };
     const saved = { ...ai, spec: { ...ai.spec, writer: { goal: "새 목표" } }, rule_revision: "new" };
@@ -2021,7 +2251,7 @@ describe("AutomationPage", () => {
     const side = el.querySelector<HTMLElement>(".automation-side")!;
     const search = side.querySelector<HTMLInputElement>('input[type="search"]')!;
     setValue(search, "기존 목표");
-    await click(buttonByText(side, t("automation.list.fireNow")));
+    await click(buttonByText(side, t("automation.list.composeNow")));
     expect(side.querySelector(".automation-rule")).toBeNull();
     expect(side.querySelector('[role="alert"]')?.textContent).toContain(t("automation.list.hiddenConflict", { name: ai.spec.name }));
     expect(search.value).toBe("기존 목표");
@@ -2029,7 +2259,7 @@ describe("AutomationPage", () => {
     const card = document.activeElement?.closest<HTMLElement>(".automation-rule");
     expect(card?.textContent).toContain("새 목표");
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
-    await click(buttonByText(card!, t("automation.list.fireNow")));
+    await click(buttonByText(card!, t("automation.list.composeNow")));
     expect(client.automationUpdate.mock.calls).toEqual(["old", "new"].map(expected_rule_revision => [
       { rule_id: ai.rule_id, action: "fire_now", expected_rule_revision, request_id: expect.any(String), expected_session_ids: ["sess-a"] },
     ]));
@@ -2050,12 +2280,12 @@ describe("AutomationPage", () => {
       },
     } });
     const ai = rule({
-      spec: { ...rule().spec, writer: { goal: "기존 목표" }, text: "" },
+      spec: { ...rule().spec, writer: { goal: "기존 목표" }, text: "", protected: true },
       targets: [{ session_id: "sess-a", phase: "watching", reason_code: "ai-error", fires: 0 }],
     });
     const client = fakeClient({ rules: [ai], history: [] });
     const el = await render(client);
-    const send = () => buttonByText(el, t(action === "fire_now" ? "automation.list.fireNow" : "automation.target.retry"));
+    const send = () => buttonByText(el, t(action === "fire_now" ? "automation.list.composeNow" : "automation.target.retry"));
     const saved = { ...ai, spec: { ...ai.spec, writer: { goal: "새 목표" } } };
     const editLock = `iyagi:automation-edit:${ai.rule_id}`;
     const checks: boolean[] = [];
@@ -2088,7 +2318,7 @@ describe("AutomationPage", () => {
         callback({ name, mode: "exclusive" }),
     } });
     const ai = rule({
-      spec: { ...rule().spec, target: { kind: "all" }, writer: { goal: "검토" }, text: "" },
+      spec: { ...rule().spec, target: { kind: "all" }, writer: { goal: "검토" }, text: "", protected: true },
       targets: [{ session_id: "sess-a", phase: "watching", fires: 0 }],
     });
     const client = fakeClient({ rules: [ai], history: [] });
@@ -2097,10 +2327,63 @@ describe("AutomationPage", () => {
     else client.automationList.mockResolvedValueOnce({
       rules: [{ ...ai, targets: [{ ...ai.targets[0], session_id: "sess-b" }] }], history: [],
     });
-    await click(buttonByText(el, t("automation.list.fireNow")));
+    await click(buttonByText(el, t("automation.list.composeNow")));
     expect(client.automationUpdate).not.toHaveBeenCalled();
     expect(useWorkbenchStore.getState().toast).toBe(t("automation.toast.checkRule"));
     expect(useAutomationStore.getState().error).toBe(change === "offline" ? "offline" : null);
+  });
+
+  it("충돌 후 최신 규칙이 보호 모드로 바뀌면 자동 재시도하지 않는다", async () => {
+    const ai = {
+      ...rule({
+        spec: { ...rule().spec, writer: { goal: "기존 목표" }, text: "", protected: false },
+        targets: [{ session_id: "sess-a", phase: "watching", fires: 0 }],
+      }),
+      rule_revision: "old",
+    };
+    const protectedRule = { ...ai, spec: { ...ai.spec, protected: true }, rule_revision: "new" };
+    const client = fakeClient({ rules: [ai], history: [] });
+    client.automationUpdate.mockRejectedValueOnce(new RpcClientError(
+      "REVISION_CONFLICT", "changed", false, { reason_code: "automation_rule_changed" },
+    ));
+    const el = await render(client);
+    client.automationList.mockResolvedValue({ rules: [protectedRule], history: [] });
+    await click(buttonByText(el, t("automation.list.fireNow")));
+
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(el.querySelector(".automation-rule [role=alert]")?.textContent)
+      .toContain(t("automation.error.rejected.automation_rule_changed"));
+  });
+
+  it("비보호 모드는 제출 전 조회에서 바뀐 최신 목표·대상·세대로 진행한다", async () => {
+    vi.stubGlobal("navigator", { locks: {
+      request: (name: string, _options: LockOptions, callback: LockGrantedCallback<Promise<void>>) =>
+        callback({ name, mode: "exclusive" }),
+    } });
+    const ai = {
+      ...rule({
+        spec: { ...rule().spec, target: { kind: "all" }, writer: { goal: "기존 목표" }, text: "" },
+        targets: [{ session_id: "sess-a", phase: "watching", fires: 0 }],
+      }),
+      rule_revision: "old", fire_generation: "1",
+    };
+    const saved = {
+      ...ai,
+      spec: { ...ai.spec, writer: { goal: "새 목표" } },
+      targets: [{ session_id: "sess-b", phase: "watching" as const, fires: 0 }],
+      rule_revision: "new", fire_generation: "2",
+    };
+    const client = fakeClient({ rules: [ai], history: [] });
+    const el = await render(client);
+    client.automationList.mockResolvedValue({ rules: [saved], history: [] });
+    await click(buttonByText(el, t("automation.list.fireNow")));
+
+    expect(client.automationUpdate).toHaveBeenCalledTimes(1);
+    expect(client.automationUpdate.mock.calls[0][0]).toMatchObject({
+      action: "fire_now", expected_rule_revision: "new", expected_session_ids: ["sess-b"], expected_fire_generation: "2",
+    });
+    expect(el.querySelector(".automation-rule")?.textContent).toContain("새 목표");
+    expect(useWorkbenchStore.getState().toast).not.toBe(t("automation.toast.checkRule"));
   });
 
   it("탭 간 잠금을 얻기 전에 규칙이 멈추면 이전 요청을 실행하지 않는다", async () => {
@@ -4134,6 +4417,36 @@ describe("AutomationPage", () => {
     expect(scroll).not.toHaveBeenCalled();
   });
 
+  it("우선순위를 만들기에 반영하고 잘못된 숫자는 해당 칸에서 거절한다", async () => {
+    const client = fakeClient();
+    const el = await render(client);
+    await click(el.querySelector(".automation-advanced summary"));
+    await click(buttonByText(el, t("automation.form.preset.continue")));
+    const priority = el.querySelector<HTMLInputElement>("#automation-priority")!;
+    setValue(priority, "1.5");
+    await click(el.querySelector('button[type="submit"]'));
+    expect(client.automationCreate).not.toHaveBeenCalled();
+    expect(priority.getAttribute("aria-invalid")).toBe("true");
+    expect(document.activeElement).toBe(priority);
+
+    setValue(priority, "-2");
+    await click(el.querySelector('button[type="submit"]'));
+    expect(client.automationCreate).toHaveBeenCalledTimes(1);
+    expect(client.automationCreate.mock.calls[0][0].spec.priority).toBe(-2);
+  });
+
+  it("편집에서 저장된 우선순위를 읽고 바꾼 값을 저장한다", async () => {
+    const saved = rule({ spec: { ...rule().spec, priority: -2 } });
+    const client = fakeClient({ rules: [saved], history: [] });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.list.edit")));
+    const priority = el.querySelector<HTMLInputElement>("#automation-priority")!;
+    expect(priority.value).toBe("-2");
+    setValue(priority, "3");
+    await click(el.querySelector('button[type="submit"]'));
+    expect(client.automationUpdate.mock.calls[0][0]).toMatchObject({ rule_id: saved.rule_id, spec: { priority: 3 } });
+  });
+
   it("편집은 폼을 그 규칙으로 채우고 저장은 automation.update로 간다", async () => {
     const client = fakeClient({ rules: [rule()], history: [] });
     const el = await render(client);
@@ -4147,6 +4460,21 @@ describe("AutomationPage", () => {
     expect(client.automationUpdate).toHaveBeenCalledTimes(1);
     expect(client.automationUpdate.mock.calls[0][0]).toMatchObject({ rule_id: "r-1", spec: { name: "nudge 2" } });
     expect(client.automationCreate).not.toHaveBeenCalled();
+    expect(useWorkbenchStore.getState().toast).toBe(t("automation.form.saved"));
+  });
+
+  it("규칙 편집을 저장하면 저장한 규칙의 상태로 초점을 옮긴다", async () => {
+    const client = fakeClient({ rules: [rule()], history: [] });
+    const el = await render(client);
+    await click(buttonByText(el, t("automation.list.edit")));
+    setValue(el.querySelector("#automation-name"), "nudge 2");
+    const submit = el.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    submit.focus();
+    await click(submit);
+
+    const status = el.querySelector('[data-rule-status="r-1"]');
+    expect(document.activeElement).toBe(status);
+    expect(el.querySelector<HTMLInputElement>("#automation-name")?.value).toBe("");
     expect(useWorkbenchStore.getState().toast).toBe(t("automation.form.saved"));
   });
 
@@ -4449,6 +4777,26 @@ describe("AutomationPage", () => {
     expect(useWorkbenchStore.getState().toast).toBe(t("automation.form.scheduled", { n: 2 }));
   });
 
+  it("한 번 예약을 저장하면 새 예약의 상태로 초점을 옮긴다", async () => {
+    const client = fakeClient();
+    client.scheduleList.mockResolvedValue([{
+      schedule_id: "sch-1", session_id: "sess-a", command: "cargo test",
+      fire_at_ms: Date.now() + 30 * 60_000, status: "pending", attempts: 0, created_at_ms: Date.now(),
+    }]);
+    const el = await render(client);
+    await click(el.querySelector('input[name="automation-trigger"][value="once"]'));
+    setValue(el.querySelector("#automation-text"), "cargo test");
+    await click(buttonByText(el, t("schedule.quick.30m")));
+    const submit = el.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    submit.focus();
+    await click(submit);
+
+    const status = el.querySelector(".automation-once-status");
+    expect(status?.getAttribute("data-schedule-status")).toBe("sch-1");
+    expect(document.activeElement).toBe(status);
+    expect(el.querySelector<HTMLTextAreaElement>("#automation-text")?.value).toBe("");
+  });
+
   it.each(["all", "sessions"])("부분 실패 뒤 재시도는 실패한 터미널에만 같은 예약을 보낸다 (%s)", async (target) => {
     const client = fakeClient();
     const rejected = new RpcClientError("BUSY", "try later");
@@ -4624,6 +4972,29 @@ describe("AutomationPage", () => {
       heading.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
     expect(useWorkbenchStore.getState().page).toBe("terminal");
+  });
+
+  it("취소한 초안은 복원할 수 있고 새 입력을 시작하면 삭제본을 폐기한다", async () => {
+    const client = fakeClient();
+    const el = await render(client);
+    await click(el.querySelector(".automation-advanced summary"));
+    setValue(el.querySelector("#automation-priority"), "-2");
+    setValue(el.querySelector("#automation-text"), "긴 작업 초안");
+    await click(buttonByText(el, t("automation.form.cancel")));
+    expect(el.querySelector<HTMLTextAreaElement>("#automation-text")?.value).toBe("");
+    const restore = () => buttonByText(el, t("automation.form.restoreDraft"));
+    expect(restore()).toBeTruthy();
+
+    await click(restore());
+    expect(el.querySelector<HTMLTextAreaElement>("#automation-text")?.value).toBe("긴 작업 초안");
+    expect(el.querySelector<HTMLInputElement>("#automation-priority")?.value).toBe("-2");
+    expect(useAutomationStore.getState().draft).toMatchObject({ text: "긴 작업 초안", priority: "-2" });
+    expect(restore()).toBeUndefined();
+
+    await click(buttonByText(el, t("automation.form.cancel")));
+    setValue(el.querySelector("#automation-text"), "새 초안");
+    expect(restore()).toBeUndefined();
+    expect(el.querySelector<HTMLTextAreaElement>("#automation-text")?.value).toBe("새 초안");
   });
 
   it("쓰다 만 규칙은 화면을 떠나도 남고, 돌아오면 이어 쓴다 — 취소로 지운다", async () => {
@@ -6303,7 +6674,7 @@ describe("AI CLI가 끝난 뒤 맨 셸에 보내지 않기", () => {
     const el = await render(client);
     const [claudeBox] = [...el.querySelectorAll<HTMLInputElement>(".automation-picker-item input")];
     expect(agentMode(el)).toBe("any");
-    expect(summaries(el)).toEqual([t("automation.form.safetySummary")]);
+    expect(summaries(el)).toContain(t("automation.form.safetySummary"));
 
     await click(claudeBox);
     expect(agentMode(el)).toBe("anyAi");
@@ -7160,6 +7531,28 @@ describe("보호 모드 검토", () => {
     expect(client.automationFields).toHaveBeenCalledTimes(1);
   });
 
+  it("조회 연결이 바뀌어 적용을 시작할 수 없으면 새로 고침 안내를 띄우고 초점을 적용 단추로 되돌린다", async () => {
+    const client = fieldClient();
+    const el = await render(client);
+    const fields = () => el.querySelector<HTMLElement>(".automation-fields")!;
+    await click(buttonByText(el, t("automation.fields.open")));
+    expect(client.automationFields).toHaveBeenCalledTimes(1);
+
+    // 목록 조회가 다른 연결로 바뀌면 이 검토본으로는 적용을 시작할 수 없다.
+    await act(async () => { await useAutomationStore.getState().refresh(fieldClient()); });
+    const reopen = buttonByText(el, t("automation.fields.open"));
+    if (reopen) await click(reopen);
+    else await click(buttonByText(fields(), t("automation.fields.preview")));
+    const apply = buttonByText(fields(), t("automation.fields.apply"))!;
+    expect(apply.disabled).toBe(false);
+
+    apply.focus();
+    await click(apply);
+    expect(client.automationFields.mock.calls.map(([request]) => request.action)).not.toContain("apply");
+    expect(fields().querySelector("p[role=alert]")?.textContent).toBe(t("automation.fields.stale"));
+    expect(document.activeElement).toBe(apply);
+    expect(client.automationUpdate).not.toHaveBeenCalled();
+  });
   it("한글과 줄 구분자를 포함해 UTF-8 바이트 수가 맞는 검토본만 적용할 수 있다", async () => {
     const client = fieldClient();
     const el = await render(client);
@@ -8355,5 +8748,123 @@ describe("보호 모드 검토", () => {
     expect(buttonByText(el, t("automation.review.approve"))).toBeUndefined();
     await openHistory(el);
     expect(el.textContent).toContain(t("automation.reason.released"));
+  });
+});
+
+describe("자동 입력 화면은 터미널을 확인하러 떠나도 이어서 일한다", () => {
+  const draftRule = () => ({
+    ...rule({ status: "paused", targets: [
+      { session_id: "sess-a", phase: "paused", fires: 0, reason_code: "cli-draft", draft_id: "draft-1", draft_preview: "run the tests" },
+    ] }),
+    spec: { ...rule().spec, text: "", writer: { goal: "테스트 실행" } },
+    rule_revision: "7",
+  });
+  const handoff = {
+    registry: { get: () => ({ terminal: { buffer: { active: {
+      baseY: 2, cursorY: 1, getLine: () => ({ translateToString: () => "line" }),
+    } } } }) },
+  } as unknown as HandoffController;
+  const sideSearch = (el: HTMLElement) =>
+    el.querySelector<HTMLElement>(".automation-side")!.querySelector<HTMLInputElement>('input[type="search"]')!;
+  const titles = (el: HTMLElement) => Array.from(el.querySelectorAll(".automation-rule-title"), node => node.textContent);
+
+  it("규칙 검색어는 화면을 떠나도 유지된다", async () => {
+    const first = rule();
+    const second = rule({ rule_id: "r-2", spec: { ...first.spec, name: "Watch", text: "build" } });
+    const client = fakeClient({ rules: [first, second], history: [] });
+    const el = await render(client);
+    setValue(sideSearch(el), "build");
+    expect(titles(el)).toEqual(["Watch"]);
+    leave();
+    const back = await render(client);
+    expect(sideSearch(back).value).toBe("build");
+    expect(titles(back)).toEqual(["Watch"]);
+  });
+
+  it("규칙 목록 검색은 대상 터미널 이름으로도 찾는다", async () => {
+    const first = rule();
+    const second = rule({ rule_id: "r-2", spec: { ...first.spec, name: "Watch" }, targets: [
+      { session_id: "sess-b", phase: "held", fires: 0, reason_code: "approval-pending" },
+    ] });
+    const client = fakeClient({ rules: [first, second], history: [] });
+    const el = await render(client);
+    const names = Array.from(el.querySelectorAll(".automation-target-name"), node => node.textContent!.trim());
+    expect(names).toEqual(["claude", "zsh-b"]);
+    setValue(sideSearch(el), names[0]);
+    expect(titles(el)).toEqual(["nudge"]);
+    setValue(sideSearch(el), names[1]);
+    expect(titles(el)).toEqual(["Watch"]);
+  });
+
+  it("초안이 준비되면 승인 대기가 없어도 초안 수를 보여 주고 누르면 그 터미널로 간다", async () => {
+    const client = fakeClient({ rules: [draftRule()], history: [] });
+    const el = await render(client);
+    expect(buttonByText(el, t("automation.review.jump", { n: 0 }))).toBeUndefined();
+    const jump = buttonByText(el, t("automation.review.draftJump", { n: 1 }));
+    expect(jump, "초안 준비됨 점프 단추").toBeTruthy();
+    const search = sideSearch(el);
+    setValue(search, "없는 규칙");
+    expect(el.querySelector("[data-draft-ready]")).toBeNull();
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+    await click(jump);
+    act(() => frames.splice(0).forEach((callback) => callback(16)));
+    expect(search.value).toBe("");
+    const row = el.querySelector("[data-draft-ready]");
+    expect(row, "초안이 준비된 대상 행").not.toBeNull();
+    expect(document.activeElement).toBe(row);
+  });
+
+  it("열려 있던 초안 검토는 편집 내용까지 유지한 채 돌아오면 다시 열린다", async () => {
+    const client = fakeClient({ rules: [draftRule()], history: [] });
+    const el = await render(client, handoff);
+    await click(buttonByText(el, "초안 검토로"));
+    const dialog = el.querySelector("dialog.automation-draft-review");
+    expect(dialog, "초안 검토 대화상자").not.toBeNull();
+    setValue(dialog!.querySelector("textarea"), "run the linter");
+    leave();
+    const back = await render(client, handoff);
+    const reopened = back.querySelector("dialog.automation-draft-review");
+    expect(reopened, "돌아오면 다시 열린 초안 검토").not.toBeNull();
+    expect(reopened!.querySelector("textarea")!.value).toBe("run the linter");
+  });
+
+  it("새 규칙 폼의 터미널 검색어도 화면을 떠나도 유지된다", async () => {
+    const client = fakeClient({ rules: [rule()], history: [] });
+    const el = await render(client);
+    const search = el.querySelector<HTMLInputElement>('.automation-form input[type="search"]')!;
+    expect(search, "터미널 검색 입력").toBeTruthy();
+    setValue(search, "claude");
+    expect(useAutomationStore.getState().terminalQuery).toBe("claude");
+    leave();
+    const back = await render(client);
+    expect(back.querySelector<HTMLInputElement>('.automation-form input[type="search"]')!.value).toBe("claude");
+  });
+
+  it("목록 스크롤 위치는 화면을 떠나도 유지된다", async () => {
+    // happy-dom은 레이아웃을 계산하지 않아 .automation-side가 스크롤되지 않는다 — 실제 화면처럼 높이를 준다.
+    const saved = [Element.prototype, HTMLElement.prototype].map(proto => ({
+      proto,
+      height: Object.getOwnPropertyDescriptor(proto, "scrollHeight"),
+      viewport: Object.getOwnPropertyDescriptor(proto, "clientHeight"),
+    }));
+    for (const { proto } of saved) {
+      Object.defineProperty(proto, "scrollHeight", { configurable: true, get: () => 2000 });
+      Object.defineProperty(proto, "clientHeight", { configurable: true, get: () => 400 });
+    }
+    try {
+      const client = fakeClient({ rules: [rule(), rule({ rule_id: "r-2", spec: { ...rule().spec, name: "Watch" } })], history: [] });
+      const el = await render(client);
+      el.querySelector<HTMLElement>(".automation-side")!.scrollTop = 320;
+      leave();
+      expect(useAutomationStore.getState().listScrollTop).toBe(320);
+      const back = await render(client);
+      expect(back.querySelector<HTMLElement>(".automation-side")!.scrollTop).toBe(320);
+    } finally {
+      for (const { proto, height, viewport } of saved) {
+        if (height) Object.defineProperty(proto, "scrollHeight", height); else Reflect.deleteProperty(proto, "scrollHeight");
+        if (viewport) Object.defineProperty(proto, "clientHeight", viewport); else Reflect.deleteProperty(proto, "clientHeight");
+      }
+    }
   });
 });

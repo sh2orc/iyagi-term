@@ -212,6 +212,29 @@ describe("automatic shell placement", () => {
     expect(selectHostForShell([busy], 10_500)).toBe("busy");
   });
 
+  it("uses explicit reservation ownership to avoid charging ordinary shells", () => {
+    const ordinary = candidate("ordinary", 12, 1);
+    ordinary.snapshot.workloads = [{
+      workload_id: "shell", mode: "shell", state: "RUNNING",
+      reservation_bytes: String(7 * GiB), cpu_slots: 4, reserved: false,
+    } as never];
+    expect(selectHostForShell([ordinary], 10_500)).toBe("ordinary");
+
+    const reserved = candidate("reserved", 12, 1);
+    reserved.snapshot.workloads = [{
+      workload_id: "reserved", mode: "shell", state: "RUNNING",
+      reservation_bytes: String(7 * GiB), cpu_slots: 4, reserved: true,
+    } as never];
+    expect(selectHostForShell([reserved], 10_500)).toBeNull();
+
+    const legacy = candidate("legacy", 12, 1);
+    legacy.snapshot.workloads = [{
+      workload_id: "legacy", mode: "shell", state: "RUNNING",
+      reservation_bytes: String(7 * GiB), cpu_slots: 4,
+    } as never];
+    expect(selectHostForShell([legacy], 10_500)).toBeNull();
+  });
+
   it("checks the journal volume rather than a different, roomier disk", () => {
     const low = candidate("low", 12, 1);
     low.journalMount = "/data";
@@ -336,6 +359,38 @@ describe("automatic shell placement", () => {
     expect(selectHostForShell([small], 10_500, { memoryBytes: 4 * GiB })).toBeNull();
     for (const memoryBytes of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, null, "4"]) {
       expect(selectHostForShell([large], 10_500, { memoryBytes } as never)).toBeNull();
+    }
+  });
+
+  it("uses the daemon-reported host reserve and managed budget instead of local defaults", () => {
+    const customReserve = candidate("reserve", 4, 1);
+    customReserve.reservationPlacement = {
+      reservation_bytes: "0", cpu_slots: 0,
+      host_reserve_bytes: String(GiB), managed_budget_bytes: String(8 * GiB),
+    };
+    expect(selectHostForShell([customReserve], 10_500, { memoryBytes: 2 * GiB })).toBe("reserve");
+    expect(selectHostForShell([{ ...customReserve, reservationPlacement: { reservation_bytes: "0", cpu_slots: 0 } }], 10_500, { memoryBytes: 2 * GiB })).toBeNull();
+
+    const customBudget = candidate("budget", 12, 1);
+    customBudget.reservationPlacement = {
+      reservation_bytes: "0", cpu_slots: 0,
+      host_reserve_bytes: String(GiB), managed_budget_bytes: String(4 * GiB),
+    };
+    expect(selectHostForShell([customBudget], 10_500, { memoryBytes: 4 * GiB })).toBe("budget");
+    expect(assessHostsForShell([customBudget], 10_500, { memoryBytes: 5 * GiB })).toEqual({ hostId: null, reasons: ["memoryFull"] });
+    expect(selectHostForShell([{ ...customBudget, reservationPlacement: { reservation_bytes: "0", cpu_slots: 0 } }], 10_500, { memoryBytes: 5 * GiB })).toBe("budget");
+  });
+
+  it("rejects malformed daemon-reported admission limits", () => {
+    for (const [field, values] of [
+      ["host_reserve_bytes", ["-1", "1.5", "unknown", String(Number.MAX_SAFE_INTEGER + 1)]],
+      ["managed_budget_bytes", ["0", "-1", "1.5", "unknown", String(Number.MAX_SAFE_INTEGER + 1)]],
+    ] as const) {
+      for (const value of values) {
+        const host = candidate("invalid", 12, 1);
+        host.reservationPlacement = { reservation_bytes: "0", cpu_slots: 0, [field]: value };
+        expect(assessHostsForShell([host], 10_500)).toEqual({ hostId: null, reasons: ["unavailable"] });
+      }
     }
   });
 

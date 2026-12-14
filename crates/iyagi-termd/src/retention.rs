@@ -140,6 +140,14 @@ fn sweep(state: &Arc<DaemonState>) {
         Err(error) => tracing::warn!(%error, "agent_sessions prune failed"),
     }
     prune_orchestration(state);
+    // 미션 진행 화면이 남긴 표시용 사본(`mission.activity` 창)도 지운다.
+    if let Some(missions) = &state.missions {
+        match missions.sweep_display_bodies() {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "mission display bodies removed"),
+            Err(error) => tracing::warn!(%error, "mission display body sweep failed"),
+        }
+    }
 }
 
 fn sweep_journals(state: &DaemonState) {

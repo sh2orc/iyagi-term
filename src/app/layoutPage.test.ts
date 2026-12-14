@@ -19,6 +19,13 @@ describe("layout editor page rules", () => {
     expect(leavesLayoutPage({ key: "Enter", isComposing: false }, { page: "layout", modalOpen: false })).toBe(false);
   });
 
+it("설정·자동 입력 화면의 Esc는 이 헬퍼의 몫이 아니다 — 페이지가 자기 입력 칸을 먼저 뺀다", () => {
+    // SettingsPage는 입력 칸의 Esc에서 초점만 빼내야 해서(고치던 값을 잃지 않게) 같은 규칙을 직접 구현한다.
+    expect(leavesLayoutPage({ key: "Escape", isComposing: false }, { page: "settings", modalOpen: false })).toBe(false);
+    expect(leavesLayoutPage({ key: "Escape", isComposing: false }, { page: "automation", modalOpen: false })).toBe(false);
+    expect(leavesLayoutPage({ key: "Escape", isComposing: false }, { page: "layout", modalOpen: false })).toBe(true);
+  });
+
   it("only the page toggle and the palette pass through while terminals are hidden", () => {
     expect(layoutPageAllowsAction("layout-editor")).toBe(true);
     expect(layoutPageAllowsAction("palette")).toBe(true);

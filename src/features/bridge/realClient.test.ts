@@ -1632,6 +1632,28 @@ describe("RealDaemonClient remote host routing", () => {
 
 
 describe("RealDaemonClient summary RPCs", () => {
+  it("falls back to the journal without repeating a handoff model call after a lost reply", async () => {
+    const ipc = new FakeIpc();
+    stubLifecycle(ipc);
+    const preview = { first_seq: "4", last_seq: "7", source_pid: 42, cwd: "/work", language: "ko" } as const;
+    ipc.handle("bridge_rpc", async (args) => {
+      if ((args.params as { summary_for?: unknown }).summary_for) {
+        throw { code: "DAEMON_UNAVAILABLE", message: "reply lost", retryable: true };
+      }
+      return { recent: "original log" };
+    });
+    const client = new RealDaemonClient(ipc);
+    try {
+      expect((await client.sessionHandoff("s", "3", preview)).recent).toBe("original log");
+      expect(ipc.bridgeRpcArgs().map(call => call.params)).toEqual([
+        { session_id: "s", after_seq: "3", summary_for: preview },
+        { session_id: "s", after_seq: "3" },
+      ]);
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("maps summary methods and summary.updated events", async () => {
     const ipc = new FakeIpc();
     stubLifecycle(ipc);

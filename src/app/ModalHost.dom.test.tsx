@@ -376,6 +376,31 @@ describe("ModalHost", () => {
 });
 
 
+describe("닫기 확인창의 파괴적 선택 표시", () => {
+  it.each<[string, ModalState]>([
+    ["pane 닫기", { kind: "close-panes", leafIds: ["a"] }],
+    ["모든 탭 닫기", { kind: "close-panes", leafIds: ["a"], closeAllTabs: true }],
+  ])("%s: 종료만 위험 표시를 갖고 취소·분리는 그대로다", (_name, modal) => {
+    render();
+    act(() => useWorkbenchStore.getState().openModal(modal));
+    const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
+    const [cancel, detach, terminate] = [...dialog.querySelectorAll<HTMLButtonElement>(".overlay-actions button")];
+    // 초점은 여전히 취소에 있다 — 위험한 선택으로 초점이 먼저 가지 않는다.
+    expect(document.activeElement).toBe(cancel);
+    expect(cancel.getAttribute("aria-keyshortcuts")).toBe("Escape");
+    expect(cancel.classList.contains("danger")).toBe(false);
+    expect(detach.classList.contains("danger")).toBe(false);
+    expect(terminate.classList.contains("danger")).toBe(true);
+    // 기존 계약은 그대로: 단일 pane에서 "기억"을 켜면 분리가 꺼진다(모든 탭 닫기에는 확인란이 없다).
+    if (modal.kind === "close-panes" && !modal.closeAllTabs) {
+      expect(detach.disabled).toBe(false);
+      act(() => { dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click(); });
+      expect(detach.disabled).toBe(true);
+      expect(terminate.disabled).toBe(false);
+    }
+  });
+});
+
 it.each([{ name: "Tab", shiftKey: false }, { name: "Shift+Tab", shiftKey: true }])("모달의 끝에서 $name도 뒤의 터미널로 빠지지 않고 안에서 순환한다", ({ shiftKey }) => {
   const terminal = document.createElement("textarea");
   document.body.appendChild(terminal);

@@ -25,7 +25,7 @@ for (const [label,width,zoom] of [["700",700,1],["zoom200",1440,2]] as const) {
     const overflow=await settings.evaluate(node=>node.scrollWidth-node.clientWidth);
     expect(overflow).toBeLessThanOrEqual(1);
     await settings.getByRole("button",{name:"모델 저장",exact:true}).scrollIntoViewIfNeeded();
-    await page.screenshot({path:`/tmp/iyagi-${runtime}-connection-${label}.png`});
+    await page.screenshot({path:test.info().outputPath(`${runtime}-connection-${label}.png`)});
     await settings.getByRole("button",{name:"모델 저장",exact:true}).click();
     await expect(settings.getByTestId("mission-settings-notice")).toContainText("저장했습니다");
   });

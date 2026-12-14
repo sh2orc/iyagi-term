@@ -118,6 +118,9 @@ impl DaemonConfig {
                 match serde_json::from_str::<OverrideFile>(&text) {
                     Ok(over) => {
                         over.apply_to(&mut config);
+                        // Release builds honor this too (benchmarks, Windows
+                        // CI), so a daemon under test limits must say so.
+                        tracing::warn!(?path, "IYAGI_TEST_CONFIG overrides are active");
                         config.override_source = Some(path);
                     }
                     Err(e) => {

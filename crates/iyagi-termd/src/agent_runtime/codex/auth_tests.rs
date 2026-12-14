@@ -443,9 +443,12 @@ fn prepared_argv_isolates_the_run_from_the_shared_daemon() {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let dir = tempfile::tempdir().unwrap();
-    // Answers the capability probe; anything else is irrelevant here.
+    // A descendant inheriting the answer stream must not hide a successful probe.
     let supported = dir.path().join("codex");
-    script(&supported, "printf 'codex-cli 0.159.0\\n'");
+    script(
+        &supported,
+        "sleep 30 & printf 'codex-cli 0.159.0\\n'",
+    );
     let mut start = run(AuthRoute::Subscription);
     start.binding.program = supported.to_string_lossy().into();
     let launch = AuthLaunch::prepare(&start, None, dir.path()).unwrap();

@@ -1,9 +1,10 @@
 /**
- * Host placement keeps its own copy of the daemon's admission rules: the host
- * reserve, the managed budget and the CPU slot count. Replaying the daemon's
- * normative admission fixtures (term-core's admission_fixtures.rs holds the
- * daemon to them) keeps that copy from drifting: changing defaults.json or the
- * formula changes the fixtures, and this test fails until the app follows.
+ * Host placement falls back to its own copy of the daemon's admission rules
+ * when host.info omits the reported host reserve and managed budget. Replaying
+ * the daemon's normative admission fixtures (term-core's admission_fixtures.rs
+ * holds the daemon to them) keeps that fallback from drifting: changing
+ * defaults.json or the formula changes the fixtures, and this test fails until
+ * the app follows. hostPlacement.test.ts covers reported limits directly.
  */
 import { describe, expect, it } from "vitest";
 import admission from "../../../docs/implementation/admission-cases.json";

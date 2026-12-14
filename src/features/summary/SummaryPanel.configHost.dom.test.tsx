@@ -29,7 +29,8 @@ async function setup(getA: () => Promise<SummaryConfig>, getB: () => Promise<Sum
   }));
   const manager = { get: (id: string) => id === "a" ? clientA : clientB,
     hosts: () => hosts, has: () => true, subscribe: () => () => undefined } as unknown as HostClientManager;
-  useSummaryStore.setState({ records: {}, observedOutput: {}, openHostId: "a" });
+  useSummaryStore.getState().reset();
+  useSummaryStore.setState({ openHostId: "a" });
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
   await act(async () => root.render(<ControllerContext.Provider value={{} as SessionController}>
@@ -47,7 +48,7 @@ async function setup(getA: () => Promise<SummaryConfig>, getB: () => Promise<Sum
     interval() { return container.querySelector<HTMLInputElement>('.summary-config input[type="number"]'); },
     async close() {
       await act(async () => root.unmount());
-      useSummaryStore.setState({ records: {}, observedOutput: {}, openHostId: null });
+      useSummaryStore.getState().reset();
       container.remove();
       vi.unstubAllGlobals();
     },

@@ -3,7 +3,7 @@ import type { MockDaemonClient } from "../../src/features/daemon/mockClient";
 import type { AutomationRuleUpdate, RpcClientError } from "../../src/features/daemon/client";
 import { prepare } from "../mission-ui/helpers";
 
-test("전송 중 편집이 먼저 반영되면 공유 데몬이 이전 버전의 요청을 거절한다", async ({ page, context }) => {
+test("비보호 규칙은 전송 중 편집 충돌을 확인하고 최신 버전으로 한 번 재시도한다", async ({ page, context }) => {
   // 잠금을 공유하지 않는 편집 클라이언트도 같은 데몬에 연결할 수 있다.
   await page.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
   await prepare(page);
@@ -82,16 +82,13 @@ test("전송 중 편집이 먼저 반영되면 공유 데몬이 이전 버전의
   expect(saved.rules[0].spec.writer?.goal).toBe("새 목표");
   expect(saved.rules[0].targets[0].fires).toBe(0);
   release();
-  await expect.poll(() => outcomes.length).toBe(1);
-  expect(await read()).toEqual(saved);
-  expect(outcomes).toEqual(["REVISION_CONFLICT"]);
+  await expect.poll(() => outcomes.length).toBe(2);
+  expect(outcomes).toEqual(["REVISION_CONFLICT", "accepted"]);
   await expect(card).toContainText("새 목표");
-  await expect(runner.locator(".toast")).toContainText("실행하지 않았습니다");
   await expect(send).toBeEnabled();
-  await send.press("Enter");
-  await expect.poll(() => outcomes).toEqual(["REVISION_CONFLICT", "accepted"]);
   expect((await read()).rules[0].targets[0].fires).toBe(1);
   expect(before.rules[0].rule_revision).not.toBe(saved.rules[0].rule_revision);
   expect(requests.map(request => request.expected_rule_revision))
     .toEqual([before.rules[0].rule_revision, saved.rules[0].rule_revision]);
+  expect(requests[0].request_id).not.toBe(requests[1].request_id);
 });

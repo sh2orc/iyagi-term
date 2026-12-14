@@ -865,6 +865,8 @@ test("검증 중 Esc로 편집을 취소하면 늦은 응답이 다시 연 검�
   expect(await requests.evaluate(r => r.actions)).toEqual([]);
   await preview.press("Enter");
   await expect(form.getByText("검토본 확인 중…")).toBeVisible();
+  // 요청 중에는 네이티브 disabled로 실제로 막힌다(초점은 Esc 처리 컨테이너가 받는다).
+  await expect(preview).toBeDisabled();
   await preview.press("Enter");
   expect(await requests.evaluate(r => r.actions)).toEqual(["preview"]);
   await preview.press("Escape");

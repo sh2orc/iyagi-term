@@ -24,7 +24,7 @@ export interface PlacementCandidate {
   architecture: string | null;
   gpuPlacement?: { total: number; available: number } | null;
   journalDiskPlacement?: { mount: string; available_bytes: string } | null;
-  reservationPlacement?: { reservation_bytes: string; cpu_slots: number; active?: number; concurrency?: number; cpu_slot_capacity?: number } | null;
+  reservationPlacement?: { reservation_bytes: string; cpu_slots: number; active?: number; concurrency?: number; cpu_slot_capacity?: number; host_reserve_bytes?: string; managed_budget_bytes?: string } | null;
 }
 
 export interface PlacementRequirements {
@@ -109,7 +109,9 @@ export function assessHostsForShell(candidates: readonly PlacementCandidate[], n
     const ledger = candidate.reservationPlacement;
     if (!ledger || typeof ledger.reservation_bytes !== "string" || !/^\d+$/.test(ledger.reservation_bytes) ||
         !Number.isSafeInteger(Number(ledger.reservation_bytes)) || !Number.isSafeInteger(ledger.cpu_slots) || ledger.cpu_slots < 0 ||
-        (ledger.cpu_slot_capacity !== undefined && (!Number.isSafeInteger(ledger.cpu_slot_capacity) || ledger.cpu_slot_capacity < 1))) return reject("unavailable");
+        (ledger.cpu_slot_capacity !== undefined && (!Number.isSafeInteger(ledger.cpu_slot_capacity) || ledger.cpu_slot_capacity < 1)) ||
+        (ledger.host_reserve_bytes !== undefined && (!/^\d+$/.test(ledger.host_reserve_bytes) || !Number.isSafeInteger(Number(ledger.host_reserve_bytes)))) ||
+        (ledger.managed_budget_bytes !== undefined && (!/^\d+$/.test(ledger.managed_budget_bytes) || !Number.isSafeInteger(Number(ledger.managed_budget_bytes)) || Number(ledger.managed_budget_bytes) < 1))) return reject("unavailable");
     if (sample.pressure !== "NORMAL") return reject(sample.pressure === "WARNING" || sample.pressure === "CRITICAL" ? "memoryFull" : "memoryUnknown");
     if (sample.cpu_pressure !== "NORMAL") return reject(sample.cpu_pressure === "WARNING" || sample.cpu_pressure === "CRITICAL" ? "cpuFull" : "cpuUnknown");
     // The daemon's managed_concurrency counts its ledger only (reserved shells
@@ -160,12 +162,14 @@ export function assessHostsForShell(candidates: readonly PlacementCandidate[], n
     let reservedSlots = 0;
     for (const workload of candidate.snapshot.workloads) {
       if (!workload || typeof workload !== "object") return reject("unavailable");
-      // Snapshots do not distinguish reserved and ordinary shells. Counting
-      // every active shell avoids overlooking reservations, at the cost of
-      // possibly excluding an otherwise eligible host.
+      // Unknown reservation ownership stays conservative for compatibility
+      // with daemons that predate WorkloadSummary.reserved.
       if (workload.mode !== "managed" && workload.mode !== "shell") return reject("unavailable");
       if (workload.state === "QUEUED") return reject("busy");
       if (["SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"].includes(workload.state)) continue;
+      // Explicit ordinary shells do not own cooperative reservations. An older
+      // daemon omits this flag, so unknown workloads stay conservative.
+      if (workload.reserved === false) continue;
       if (!["STARTING", "RUNNING", "STOPPING", "DRAINING"].includes(workload.state) ||
           typeof workload.reservation_bytes !== "string" || !/^\d+$/.test(workload.reservation_bytes) || !Number.isSafeInteger(workload.cpu_slots) || workload.cpu_slots < 1) return reject("unavailable");
       const bytes = Number(workload.reservation_bytes);
@@ -180,10 +184,14 @@ export function assessHostsForShell(candidates: readonly PlacementCandidate[], n
     reservedSlots = Math.max(reservedSlots, ledger.cpu_slots);
     // Count each whole commitment even if partly resident: this can reject a
     // viable host, but stale per-process usage cannot overstate free memory.
-    const safe = safeAvailableBytes(sample);
-    const free = safe === null ? null : Math.max(0, Math.min(safe, available - Math.max(2 * 1024 ** 3, Math.ceil(total * 0.15))) - reserved);
+    const hostReserve = ledger.host_reserve_bytes === undefined
+      ? Math.max(2 * 1024 ** 3, Math.ceil(total * 0.15))
+      : Number(ledger.host_reserve_bytes);
+    const managedBudget = ledger.managed_budget_bytes === undefined ? Math.floor(total / 2) : Number(ledger.managed_budget_bytes);
+    const safe = ledger.host_reserve_bytes === undefined ? safeAvailableBytes(sample) : Math.max(0, available - hostReserve);
+    const free = safe === null ? null : Math.max(0, Math.min(safe, available - hostReserve) - reserved);
     if (free === null) return reject("memoryUnknown");
-    if (free < requestedMemory || reserved > Math.floor(total / 2) - requestedMemory) return reject("memoryFull");
+    if (free < requestedMemory || reserved > managedBudget - requestedMemory) return reject("memoryFull");
     // The daemon counts only the CPUs it may use (affinity, cgroup quota),
     // which can be fewer than the sample's; older daemons omit the value.
     if (reservedSlots + requestedSlots > (ledger.cpu_slot_capacity ?? Math.max(1, Math.floor(cores / 2)))) return reject("cpuFull");

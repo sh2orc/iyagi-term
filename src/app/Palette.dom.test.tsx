@@ -35,6 +35,8 @@ afterEach(() => {
   dispatchShortcut.mockClear();
   pauseAllAutomation.mockClear();
   useAutomationStore.setState({ rules: [] });
+  // 다음 시험은 데몬이 프로토콜을 선언하지 않은 기본 상태에서 시작한다.
+  useWorkbenchStore.setState({ missionProtocol: null });
   vi.unstubAllGlobals();
 });
 
@@ -199,13 +201,15 @@ describe("명령 팔레트 키보드", () => {
   it("비활성 명령을 건너뛰고 검색 결과의 첫 실행 가능한 항목을 선택한다", () => {
     const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
     const selected = () => document.getElementById(input.getAttribute("aria-activedescendant") ?? "")?.textContent;
-    const before = Array.from(host.querySelectorAll("button")).find(button => button.textContent === t("palette.resumeAll"))!;
+    // 단축키가 있는 명령은 라벨 뒤에 조합(kbd)이 붙는다 — 라벨로 찾는다.
+    const before = Array.from(host.querySelectorAll("button"))
+      .find(button => button.textContent?.startsWith(t("palette.resumeAll")))!;
     act(() => { before.dispatchEvent(new MouseEvent("mousemove", { bubbles: true })); });
-    expect(selected()).toBe(t("palette.resumeAll"));
+    expect(selected()?.startsWith(t("palette.resumeAll"))).toBe(true);
     press(input, "ArrowDown");
     expect(selected()).toBe(t("palette.missionSettings"));
     press(input, "ArrowUp");
-    expect(selected()).toBe(t("palette.resumeAll"));
+    expect(selected()?.startsWith(t("palette.resumeAll"))).toBe(true);
 
     edit(input, "team");
     expect(host.querySelectorAll('[role="option"][aria-disabled="true"]')).toHaveLength(2);
@@ -236,7 +240,8 @@ describe("명령 팔레트 키보드", () => {
     const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
     const query = t("palette.paste");
     edit(input, query);
-    expect(host.querySelector('[aria-selected="true"]')?.textContent).toBe(query);
+    // 선택된 행의 라벨 — 조합(kbd)은 접근 이름에 들어가지 않으므로 라벨로 확인한다.
+    expect(host.querySelector('[aria-selected="true"]')?.textContent?.startsWith(query)).toBe(true);
     expect(press(input, "Enter", ime).defaultPrevented).toBe(false);
     expect(dispatchShortcut).not.toHaveBeenCalled();
     expect(useWorkbenchStore.getState().modal?.kind).toBe("palette");
@@ -270,6 +275,53 @@ describe("명령 팔레트 키보드", () => {
   });
 });
 
+
+describe("명령 팔레트 단축키 표시", () => {
+  it("단축키가 있는 명령은 행에 조합을 보여 주고 보조기술에는 aria-keyshortcuts로만 알린다", () => {
+    const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    edit(input, t("palette.splitRow"));
+    const row = [...host.querySelectorAll<HTMLElement>('[role="option"]')]
+      .find(option => option.textContent?.includes(t("palette.splitRow")))!;
+    expect(row).toBeDefined();
+    const button = row.querySelector("button")!;
+    const hint = button.querySelector("kbd")!;
+    // macOS 표기(⇧⌘D가 아니라 ⌘D — 좌우 분할은 Cmd+D).
+    expect(hint.textContent).toBe("⌘D");
+    // 화면에만 보이는 글자다 — 접근 이름에 섞이면 라벨과 조합이 두 번 읽힌다.
+    expect(hint.getAttribute("aria-hidden")).toBe("true");
+    expect(button.getAttribute("aria-keyshortcuts")).toBe("Meta+D");
+    expect(button.textContent).toBe(t("palette.splitRow") + "⌘D");
+    // 행 높이를 위해 감싼 요소가 아니라 라벨 옆에 그대로 붙는다.
+    expect(row.querySelectorAll("kbd")).toHaveLength(1);
+  });
+
+  it("단축키가 없는 명령은 예전 그대로다 — 조합도 aria-keyshortcuts도 없다", () => {
+    const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    edit(input, t("palette.renameTab"));
+    const row = [...host.querySelectorAll<HTMLElement>('[role="option"]')]
+      .find(option => option.textContent === t("palette.renameTab"))!;
+    expect(row).toBeDefined();
+    const button = row.querySelector("button")!;
+    expect(button.querySelector("kbd")).toBeNull();
+    expect(button.hasAttribute("aria-keyshortcuts")).toBe(false);
+    expect(button.textContent).toBe(t("palette.renameTab"));
+    expect(button.classList.contains("palette-with-shortcut")).toBe(false);
+  });
+
+  it("단축키와 같은 동작을 하는 새 AI 작업 명령도 조합을 보여 준다", () => {
+    // 데몬이 프로토콜을 선언한 상태(쓸 수 있음)에서 본다.
+    act(() => useWorkbenchStore.setState({ missionProtocol: 1 }));
+    const input = host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    edit(input, t("palette.missionNew"));
+    const row = [...host.querySelectorAll<HTMLElement>('[role="option"]')]
+      .find(option => option.textContent?.includes(t("palette.missionNew")))!;
+    expect(row).toBeDefined();
+    const button = row.querySelector("button")!;
+    expect(button.disabled).toBe(false);
+    expect(button.querySelector("kbd")?.textContent).toBe("⇧⌘M");
+    expect(button.getAttribute("aria-keyshortcuts")).toBe("Meta+Shift+M");
+  });
+});
 
 describe("자동 입력 전체 정지", () => {
   it("활성 규칙이 있을 때만 명령을 보여주고 Enter로 실행한다", () => {

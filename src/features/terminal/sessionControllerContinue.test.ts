@@ -315,7 +315,7 @@ describe("handoff to a different coding CLI", () => {
     seed(meta);
     const controller = controllerFor(client);
     try {
-      const context = { source_pid: 42, children: [], cwd: LAST_CWD, first_seq: "6", last_seq: "8",
+      const context = { source_pid: 42, children: [], cwd: LAST_CWD, first_seq: "6", last_seq: "8", summary_available: true,
         recent: "private journal excerpt", reader_argv: ["/bin/iyagi-termd", "handoff-history"] };
       const source = handoffSource(meta)!;
       client.sessionHandoff = vi.fn().mockResolvedValue(context);
@@ -334,6 +334,8 @@ describe("handoff to a different coding CLI", () => {
         request: { request_id: "automation-id" },
       });
       expect(action.after_seq).toBe("5");
+      expect(action.summary_language).toMatch(/^(ko|en)$/);
+      expect(vi.mocked(client.sessionHandoff).mock.calls.every(args => args[2] === undefined)).toBe(true);
       expect(action.resume_on_exit).toBe(kind === "kimi");
       expect(action.prompt_header).toContain("{last_seq}");
       expect(action.prompt_header).toContain("{reader_argv}");
@@ -383,18 +385,26 @@ describe("handoff to a different coding CLI", () => {
     seed(meta);
     const controller = controllerFor(client);
     try {
-      const context = { source_pid: 42, children: [], cwd: LAST_CWD, first_seq: "1", last_seq: "8",
+      const context = { source_pid: 42, children: [], cwd: LAST_CWD, first_seq: "1", last_seq: "8", summary_available: true,
         recent: "work in progress: finish README.md", reader_argv: ["/bin/iyagi-termd", "handoff-history"] };
       const source = handoffSource(meta)!;
       client.sessionHandoff = vi.fn().mockResolvedValue(context);
       const target = { kind: "codex", program: "/tools/codex", interpreter: null, provider: "codex", quota: "available",
         selection: { model: "example", effort: "high" } } as const;
       expect(await controller.readHandoff(source)).toEqual(context);
-      await controller.launchHandoff(source, target, context, "handoff-id");
+      expect(vi.mocked(client.sessionHandoff).mock.calls[0][2]).toBeUndefined();
+      const brief = "Completed work\nUpdated the CLI\n\nNext steps\nFinish README.md";
+      vi.mocked(client.sessionHandoff).mockResolvedValueOnce({ ...context, brief });
+      const confirmed = await controller.readHandoff(source, context);
+      expect(vi.mocked(client.sessionHandoff).mock.calls[1][2]).toEqual({
+        first_seq: "1", last_seq: "8", source_pid: 42, cwd: LAST_CWD, language: expect.stringMatching(/^(ko|en)$/),
+      });
+      await controller.launchHandoff(source, target, confirmed, "handoff-id");
       expect(launches).toHaveLength(1);
       expect(launches[0]).toMatchObject({ program: target.program, cwd: LAST_CWD, profile_id: "iyagi-handoff-codex" });
       expect(launches[0].argv).toEqual(expect.arrayContaining(["--model", "example", 'model_reasoning_effort="high"']));
       expect(launches[0].argv.at(-1)).toContain(context.recent);
+      expect(launches[0].argv.at(-1)).toContain(brief);
       expect(useWorkbenchStore.getState().tabs).toHaveLength(2);
       expect(pane().sessionId).toBe(source.sessionId);
       seed({ ...meta, agent: { ...meta.agent!, session_status: "busy" } });

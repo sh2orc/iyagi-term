@@ -536,6 +536,17 @@ async fn approval_uses_the_exact_provider_request_id_exactly_once() {
 /// not a claim of another captured provider run.
 #[tokio::test]
 async fn file_change_approval_with_a_multi_kilobyte_diff_surfaces_as_a_decision() {
+    file_change_approval(false).await;
+}
+
+/// The patch changes while its question waits: the user's "accept" was for
+/// other content, so the provider gets a decline.
+#[tokio::test]
+async fn file_change_approval_does_not_cover_changes_made_after_the_question() {
+    file_change_approval(true).await;
+}
+
+async fn file_change_approval(changed_while_waiting: bool) {
     use codex::TranscriptLine;
     let diff: String = (0..400)
         .map(|i| format!("+    let generated_line_{i} = {i};\n"))
@@ -574,6 +585,24 @@ async fn file_change_approval_with_a_multi_kilobyte_diff_surfaces_as_a_decision(
         })
         .expect("recorded approval request");
     lines[at] = TranscriptLine::S { msg: request };
+    if changed_while_waiting {
+        let update = serde_json::json!({
+            "method": "item/fileChange/patchUpdated",
+            "params": {
+                "threadId": TID,
+                "turnId": UID,
+                "itemId": "item-patch-1",
+                "changes": [{"path": "src/login.rs", "kind": {"type": "update"}, "diff": "+other"}]
+            }
+        });
+        // The activity line after it tells the test the update was read.
+        let seen = serde_json::json!({
+            "method": "item/completed",
+            "params": {"threadId": TID, "turnId": UID, "item": {"id": "seen", "type": "update-seen"}}
+        });
+        lines.insert(at + 1, TranscriptLine::S { msg: seen });
+        lines.insert(at + 1, TranscriptLine::S { msg: update });
+    }
     lines.insert(at, TranscriptLine::S { msg: started });
     let peer = RecordedPeer::new(lines);
     let selected = Arc::clone(&peer);
@@ -603,6 +632,15 @@ async fn file_change_approval_with_a_multi_kilobyte_diff_surfaces_as_a_decision(
     // Nothing was auto-rejected back to the provider.
     let sent = peer.sent_messages();
     assert!(sent.iter().all(|m| m.get("error").is_none()));
+    if changed_while_waiting {
+        loop {
+            match next_event(&mut stream).await {
+                AdapterEvent::Activity { chunk, .. } if chunk.contains("update-seen") => break,
+                AdapterEvent::Activity { .. } => continue,
+                other => panic!("expected the update marker, got {other:?}"),
+            }
+        }
+    }
     assert_eq!(
         adapter.answer(&run_id, "41", "accept"),
         DeliveryReceipt::Delivered {
@@ -614,7 +652,12 @@ async fn file_change_approval_with_a_multi_kilobyte_diff_surfaces_as_a_decision(
         .into_iter()
         .find(|m| m.get("id").and_then(|v| v.as_u64()) == Some(41))
         .expect("approval response sent");
-    assert_eq!(answered["result"]["decision"], "accept");
+    let decision = if changed_while_waiting {
+        "decline"
+    } else {
+        "accept"
+    };
+    assert_eq!(answered["result"]["decision"], decision);
     loop {
         match next_event(&mut stream).await {
             AdapterEvent::Activity { .. } | AdapterEvent::Usage { .. } => continue,

@@ -27,7 +27,7 @@ pub mod retry;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -351,6 +351,8 @@ pub struct EventStream {
     rx: mpsc::UnboundedReceiver<AdapterEvent>,
     gate: Arc<FencingGate>,
     terminal_runs: std::sync::Mutex<HashSet<Id>>,
+    /// Bytes the publisher queued and this stream has not received yet.
+    queued: Option<Arc<AtomicUsize>>,
 }
 
 impl EventStream {
@@ -359,6 +361,20 @@ impl EventStream {
             rx,
             gate,
             terminal_runs: std::sync::Mutex::new(HashSet::new()),
+            queued: None,
+        }
+    }
+
+    /// Report received bytes back to the publisher, which stops queueing
+    /// display output while this stream is too far behind.
+    pub(crate) fn metered(mut self, queued: Arc<AtomicUsize>) -> Self {
+        self.queued = Some(queued);
+        self
+    }
+
+    fn note_received(&self, event: &AdapterEvent) {
+        if let Some(queued) = &self.queued {
+            queued.fetch_sub(codex::queued_bytes(event), Ordering::AcqRel);
         }
     }
 
@@ -370,6 +386,7 @@ impl EventStream {
     pub async fn next(&mut self) -> Option<AdapterEvent> {
         loop {
             let event = self.rx.recv().await?;
+            self.note_received(&event);
             if self.applicable(&event) {
                 if event.is_terminal() {
                     self.terminal_runs
@@ -394,6 +411,7 @@ impl EventStream {
     pub fn try_next(&mut self) -> Option<AdapterEvent> {
         loop {
             let event = self.rx.try_recv().ok()?;
+            self.note_received(&event);
             if self.applicable(&event) {
                 if event.is_terminal() {
                     self.terminal_runs

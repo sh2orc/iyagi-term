@@ -23,7 +23,7 @@ use term_contracts::mission::rpc::{
 };
 use term_contracts::mission::types::{ArtifactRef, Id, Timestamp};
 use term_contracts::mission::validation::{validate_sha256, MissionLimits};
-use term_storage::mission::artifacts::{ArtifactRow, UploadRow};
+use term_storage::mission::artifacts::{ArtifactRow, UploadRow, DISPLAY_CLIENT};
 use term_storage::mission::types::MissionStoreError;
 use term_storage::Storage;
 
@@ -34,6 +34,11 @@ const MAX_ARTIFACT_BYTES: i64 = 64 * 1024 * 1024;
 /// viewers replay recent windows; a full map resets wholesale, and a miss
 /// only costs one fresh window publish.
 const ACTIVITY_WINDOW_CACHE_ENTRIES: usize = 1024;
+
+/// How long a display body stays on disk. A viewer reads it right after the
+/// poll that named it, and any later poll publishes the window again from the
+/// run's durable tail.
+const DISPLAY_BODY_MAX_AGE_DAYS: u32 = 1;
 
 pub struct ArtifactStore {
     storage: Arc<Storage>,
@@ -477,7 +482,7 @@ impl ArtifactStore {
         let row = UploadRow {
             id: upload_id.clone(),
             // Engine-owned write: the synthetic label only names the upload row.
-            client_id: "daemon.display".into(),
+            client_id: DISPLAY_CLIENT.into(),
             mission_id: Some(mission_id.clone()),
             expected_bytes: body.len() as i64,
             next_offset: body.len() as i64,
@@ -529,6 +534,36 @@ impl ArtifactStore {
         }
         windows.insert(key, reference.clone());
         Ok(reference)
+    }
+
+    /// Delete display bodies older than [`DISPLAY_BODY_MAX_AGE_DAYS`]: every
+    /// new window of a watched run leaves one behind. Returns how many went.
+    /// The reuse map is dropped each pass, so a reference handed out is never
+    /// close to its expiry. A failed delete stays listed for the next pass.
+    pub(crate) fn sweep_display_bodies(&self) -> Result<usize, MissionStoreError> {
+        self.activity_windows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        let cutoff = term_storage::time::iso8601_days_ago(DISPLAY_BODY_MAX_AGE_DAYS);
+        let mut removed = 0;
+        for (upload, relative) in self.storage.mission_stale_display_bodies(&cutoff)? {
+            let path = self.root.join(&relative);
+            if !path.starts_with(self.artifacts_root()) {
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(%error, "display body delete failed");
+                    continue;
+                }
+            }
+            self.storage.mission_display_expire(upload)?;
+            removed += 1;
+        }
+        Ok(removed)
     }
 
     /// read: caller-scope check happens in the engine layer; here we serve

@@ -162,11 +162,14 @@ pub fn run() {
     // hooks) point at — heals a moved/renamed checkout just by launching the
     // app, and is a no-op when nothing changed (stamp check).
     bridge::daemon_manager::refresh_stable_daemon_copy();
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_shell::init())
         .manage(bridge::state::BridgeState::new())
-        .manage(quit::QuitState::default())
+        .manage(quit::QuitState::default());
+    #[cfg(feature = "webdriver-e2e")]
+    let builder = builder.plugin(tauri_plugin_webdriver::init());
+    builder
         .invoke_handler(tauri::generate_handler![
             #[cfg(target_os = "macos")]
             bridge::login_agent::macos_login_agent,

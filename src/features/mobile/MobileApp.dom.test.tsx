@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 import { MockDaemonClient } from "../daemon/mockClient";
 import type { HostClientManager, HostDescriptor } from "../bridge/hostClients";
+import type { AutomationProviderRequest } from "../../generated/AutomationProviderRequest";
 import { currentPlatform } from "../terminal/shortcuts";
 import { MobileApp } from "./MobileApp";
 import { useSummaryStore } from "../summary/summaryStore";
@@ -124,6 +125,40 @@ describe("mobile host list", () => {
       await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
       expect(remoteReconnect).toHaveBeenCalledTimes(1);
       expect(localReconnect).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+      local.dispose();
+      container.remove();
+    }
+  });
+
+  it("uses the daemon's latest global automation state when the visible state is stale", async () => {
+    vi.mocked(currentPlatform).mockReturnValue("android");
+    const local = new MockDaemonClient({ resourceIntervalMs: 0 });
+    let report = { revision: 1, paused: false, providers: [], recent: [] };
+    const automationProviders = vi.fn(async (request: AutomationProviderRequest) => {
+      if (request.action !== "read") {
+        expect(request.revision).toBe(report.revision);
+        report = { ...report, revision: report.revision + 1, paused: request.action === "pause" };
+      }
+      return structuredClone(report);
+    });
+    const remote = { systemSnapshot: async () => ({ workloads: [] }), automationProviders };
+    const hosts: HostDescriptor[] = [{ host_id: "remote", name: "EC2", direct_addr: "100.64.0.1:47391", color: "#5b8def", control_alive: true, data_alive: true }];
+    const manager = {
+      local, ready: Promise.resolve(), hosts: () => hosts, hostIds: () => ["local", "remote"],
+      get: (id: string) => id === "remote" ? remote : local,
+      subscribe: () => () => undefined, subscribeEvents: () => () => undefined,
+    } as unknown as HostClientManager;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<MobileApp manager={manager} />); });
+      report = { ...report, revision: 2, paused: true };
+      await act(async () => { container.querySelector<HTMLButtonElement>(".mobile-automation button")!.click(); });
+      expect(automationProviders.mock.calls.map(([request]) => request.action)).toEqual(["read", "read", "resume"]);
+      expect(report.paused).toBe(false);
     } finally {
       await act(async () => root.unmount());
       local.dispose();

@@ -144,6 +144,13 @@ pub struct MissionService {
 }
 
 impl MissionService {
+    /// Retention hook: see [`ArtifactStore::sweep_display_bodies`].
+    pub fn sweep_display_bodies(
+        &self,
+    ) -> Result<usize, term_storage::mission::types::MissionStoreError> {
+        self.artifacts.sweep_display_bodies()
+    }
+
     pub fn new(storage: Arc<Storage>, artifacts: ArtifactStore) -> Self {
         MissionService {
             installation_probe: Box::new(crate::agent_runtime::installation::observe_expected),

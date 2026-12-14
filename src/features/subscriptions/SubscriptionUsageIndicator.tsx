@@ -15,7 +15,7 @@ import { autoRefreshAllowed, SUBSCRIPTION_MIN_GAP_MS, SUBSCRIPTION_POLL_MS } fro
 /** 남은 비율이 이 값 이하이면 게이지를 빨갛게 — 상태 바 CPU/RAM/Disk의 80% 사용 기준과 같은 선. */
 const LOW_REMAINING_PERCENT = 20;
 
-/** 상태 바 표시: 공급자마다 라벨 · 막대 · 오른쪽 정렬 퍼센트. */
+/** 공급자 이름과 잔여율을 한 막대 위에 겹쳐 표시한다. */
 export function QuotaGauges({ gauges }: { gauges: QuotaGauge[] }): JSX.Element {
   return (
     <>
@@ -142,6 +142,7 @@ export function SubscriptionUsageIndicator(): JSX.Element {
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
         aria-label={summary || undefined}
+        title={summary || undefined}
         onClick={() => setOpen((value) => !value)}
         // 마우스로 눌러도 초점을 가져가지 않는다(표시줄의 다른 단추·벨과 같은 규칙).
         onMouseDown={(event) => event.preventDefault()}
@@ -151,9 +152,9 @@ export function SubscriptionUsageIndicator(): JSX.Element {
             <QuotaGauges gauges={gauges} />
             {unavailable.map((provider) => (
               <span key={provider.provider} className="strip-quota strip-quota-unavailable"
-                title={reasonText(provider.reasonCode ?? "no_data", t)}>
+                title={`${provider.displayName} · ${unavailableLabel(provider)}\n${reasonText(provider.reasonCode ?? "no_data", t)}`}>
                 <span className="strip-label">{provider.displayName}</span>
-                <span>{unavailableLabel(provider)}</span>
+                <span>{provider.status === "error" ? "!" : "—"}</span>
               </span>
             ))}
           </>

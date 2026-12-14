@@ -32,7 +32,8 @@ it.each([
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
     const buttons = [...host.querySelectorAll<HTMLButtonElement>(".palette-list button")];
-    expect(buttons.map((button) => button.textContent)).toEqual([t(label)]);
+    // 라벨만 본다 — 단축키가 있는 행은 라벨 뒤에 조합(kbd)이 붙고, 그 조합은 접근 이름에 들어가지 않는다.
+    expect(buttons.map((button) => button.textContent?.startsWith(t(label)))).toEqual([true]);
     act(() => buttons[0].click());
     expect(dispatchShortcut).toHaveBeenCalledTimes(1);
     expect(dispatchShortcut).toHaveBeenCalledWith(shortcut);

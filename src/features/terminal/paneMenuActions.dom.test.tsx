@@ -8,20 +8,19 @@ import type { AgentStatus } from "../../generated/AgentStatus";
 import { usePreferences } from "../../store/preferences";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { paneBackgroundColor } from "./paneBackground";
-import { runPaneMenuAction, type PaneMenuController } from "./paneMenuActions";
+import { EMPTY_PANE_MENU_VALUES, runPaneMenuAction, type PaneMenuController } from "./paneMenuActions";
 import { LIGHT_THEME } from "./terminalPalette";
 
 const controller = {
   setPaneBackgroundColor: vi.fn(),
   focusPaneTerminal: vi.fn(),
 } as unknown as PaneMenuController;
-const values = { link: null, cwd: null, repository: null, resumeCommand: null };
 let previousWorkbench: Pick<ReturnType<typeof useWorkbenchStore.getState>, "panes" | "focusedLeafId" | "page" | "modal">;
 let previousPreferences: Pick<ReturnType<typeof usePreferences.getState>, "theme" | "agentBackgrounds">;
 
 function pickerStart(backgroundColor: string | null, agent: AgentStatus | null = null): string {
   useWorkbenchStore.setState({ panes: { "leaf-1": { leafId: "leaf-1", agent } as never } });
-  runPaneMenuAction(controller, "leaf-1", "bg-color", { ...values, backgroundColor });
+  runPaneMenuAction(controller, "leaf-1", "bg-color", { ...EMPTY_PANE_MENU_VALUES, backgroundColor });
   return document.querySelector<HTMLInputElement>('input[type="color"]')!.value;
 }
 

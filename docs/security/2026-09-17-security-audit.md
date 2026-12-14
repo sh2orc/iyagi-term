@@ -99,21 +99,56 @@
 
 ## 남은 과제
 
+2026-12-14에 1~12번을 현재 코드와 대조하고, 남아 있던 부분을 구현했다(항목별 "2026-12-14" 참고).
+시험은 로컬 macOS의 픽스처·목업 provider 기준이다. 실제 Codex가 승인 대기 중에 변경 내용을 바꾸는 상황과 Windows 실행은 확인하지 않았다.
+
+| 항목 | 상태 | 남은 것 |
+|---|---|---|
+| 1, 4~9 | 구현됨 | 1번의 64 KiB 초과 diff, 9번의 에이전트 배지 pid |
+| 2 | 절차·점검 스크립트 작성됨, **서버에는 미적용** | 소유자가 룰셋과 `release` 환경을 만든다 |
+| 3 | 서명·공증과 webgl 비교는 됨. CI 릴리스는 **작성만 됨** | 첫 실행. 그 전에 `main`의 CI가 성공해야 한다 |
+| 10 | 구현됨 | Windows 실행 확인 |
+| 11 | 해결 | 없음 |
+| 12 | 검토 완료, 찾은 문제 수정됨 | 아래 "그대로 둔 것" |
+
 1. **승인과 내용의 바인딩**(1차 #8): 수락 UI에 파일별 실제 diff를 보여 주고, 승인 시점 diff와 캡처 시점 blob을 대조해야 한다. UX 설계 결정이 필요하다.
+   - 2026-12-14: 파일별 diff 표시는 이미 있었다(`FileChangeApproval.tsx`). 승인 질문이 보여 준 변경을 항목별로 기억해, 답하기 전에 내용이 바뀌면 "허용"을 거절로 보낸다. 적용이 끝난 항목의 변경이 보여 준 것과 다르면 작업 기록과 데몬 로그에 남긴다(`codex/approvals.rs`). 캡처 시점 blob과는 대조하지 않는다. 작업 공간 안에서는 승인 없이도 같은 파일을 더 고칠 수 있어서, 다르다고 잘못이 아니다. 최종 내용은 결과 검토와 인수에서 본다. diff가 64 KiB를 넘어 보여 주지 못한 질문은 대조할 수 없다.
 2. **GitLab 서버 설정 적용**(운영 작업): 위 필수 설정 1~4. 적용 전까지 CI 셸 러너 위험은 해소되지 않는다.
+   - 2026-12-14: 저장소가 GitHub로 옮겨져 GitHub 설정으로 바꿔 적었다([절차](ci-release-controls.md)). `scripts/repo-guard.mjs settings`가 읽기 전용으로 점검한다. 셀프호스티드 러너 0개, 워크플로 토큰 읽기 전용, 워크플로 파일 점검은 통과했다. **`main`과 `v*` 태그 보호, `release` 환경은 없어서 실패한다.** 룰셋 파일(`.github/rulesets/`)은 준비했고 적용은 소유자가 한다.
 3. **릴리스 무결성 인프라**: Developer ID와 공증, 보호 ref 빌드, 독립 채널 해시, webgl 애드온 재빌드 diff 잡.
+   - 2026-12-14: Developer ID·공증(0.1.0부터)과 webgl 재빌드 비교(`ci.yml`의 `frontend` 잡)는 이미 있었다. 보호 태그 빌드와 출처 증명은 `release.yml`로 작성했다([절차](ci-release-controls.md)). **GitHub에서 한 번도 실행하지 않았다.** 서명 스크립트는 임시 서명으로만 돌려 봤고, 실제 인증서·공증 경로와 만들어진 DMG의 마운트는 확인하지 않았다. 최근 `main` CI가 실패 상태라 릴리스 점검(`repo-guard.mjs release`)은 의도대로 거절한다.
 4. 데이터 연결에 슬로우 리더 판정이 없다. 제어 연결은 살아 있는데 데이터 피어가 읽지 않으면, 제어가 끊기거나 소켓 오류가 날 때까지 데이터 연결이 남는다(메모리는 bounded).
+   - 2026-12-14 해결: 피어가 120초 동안 한 바이트도 받지 않으면 그 연결을 닫는다(`ipc.rs` `PEER_STALL`). 느리더라도 계속 읽는 피어는 끊지 않는다.
 5. 어댑터 이벤트 메모리는 초당 바이트 입장 제한만 있고, 대기 바이트의 절대 상한은 없다(`agent_runtime/mod.rs`의 EventStream 공유 카운터 필요). run마다 20 Hz flusher 스레드가 하나씩 뜬다. 액터는 `live.starting` 동안 이벤트를 비우지 않는다.
+   - 2026-12-14 해결: 구독자가 아직 읽지 않은 양이 4 MiB를 넘으면 표시용 글자를 더 보내지 않는다(`FANOUT_QUEUED_BYTES`). 밀린 글자는 유실 표시로 바뀌고, 승인·결과 같은 이벤트는 그대로 간다. 시작 중에도 이 상한이 지켜진다. flusher 스레드는 그대로다.
 6. 표시용 아티팩트에 durable GC가 없다(term-storage API 필요). 같은 창의 재발행은 dedup된다.
+   - 2026-12-14 해결: 정기 정리가 하루 지난 표시용 사본의 파일을 지우고 행은 `expired`로 남긴다(`sweep_display_bodies`). 미션 증거 아티팩트는 건드리지 않는다. 같은 화면을 다시 보면 원본 기록에서 새로 만든다.
 7. `session.search`가 세션마다 저널 디렉터리를 read_dir한다(한 번 나열로 묶고 대상 세션 수 상한 필요).
+   - 2026-12-14 해결: 검색마다 디렉터리를 한 번만 열거한다(`segments::list_runs`). 대상 수는 파일마다 더하는 고정 비용(4 KiB)과 전체 예산(32 MiB)이 이미 묶고 있다.
 8. 고정·활성 저널만으로 90%를 넘으면 새 저널을 열 수 없다. 실행 실패 대신 저하(replay 저널 없이 시작 등) 방안 검토.
+   - 2026-12-14 해결: 비울 것이 없으면 세션마다 최대 1 MiB까지 예산을 넘겨 기록한다(`OVERDRAFT_BYTES`). 그것도 다 쓰면 자기 기록의 오래된 부분을 버리며 계속한다. 터미널은 열리고 멈추지 않지만, 그동안 되돌려 볼 수 있는 기록은 짧다.
 9. `workload.processes`, 훅 귀속, `agent_watch`가 여전히 bare PID로 셸·에이전트를 매칭한다(OS 동작은 없음).
+   - 2026-12-14 해결: 셸 pid는 셋 다 스폰 시점 신원과 대조한다. 에이전트 배지의 pid는 시작 토큰이 없어 여전히 pid만 본다(감시가 2초마다 내린다).
 10. 스케줄러 `.expect` 스레드 생성 실패(이견 건), Windows 파이프 이름 난수화, `mark_running`을 액터 기동 뒤로 옮기는 순서 조정, 관리 경로 헬퍼 reap 일관화.
+   - 2026-12-14 확인: 스레드 생성 실패는 이미 대기열로 되돌린다(`restore_after_spawn_failure`).
+   - 2026-12-14 구현: Windows 파이프 이름에 기동마다 64비트 난수를 붙이고, 다른 프로세스는 `runtime/endpoint`에 적힌 이름을 읽는다(`paths.rs`, `hook.rs`). 셸도 세션 액터가 뜬 뒤에만 RUNNING으로 기록한다(`commit_running`). 관리 실행의 실패 경로는 모두 `kill_and_reap_child`로 헬퍼를 끝내며, 종료가 빠져 있던 "gate target send failed" 경로에도 넣었다.
+   - 근거: `main_pipe_name_is_drawn_per_paths_and_not_from_the_data_dir_alone`, `send_rpc_dials_the_published_endpoint_not_a_recomputed_name`, `a_launch_whose_session_actor_never_starts_never_reaches_running` 통과. 헬퍼 reap에는 이 변경만 잡아내는 시험이 없다. 변경을 되돌려도 pty의 종료 코드가 보통 헬퍼를 거두기 때문에 시험이 통과했고, 그래서 그 시험은 넣지 않았다.
 11. 사소: `StopStranded.force_errors`는 플랫폼 백엔드가 전달 실패를 로그만 남겨 0일 수 있음(문서 보정 필요). `dispatch.rs`의 executor 거절이 ordered validate보다 먼저 실행됨.
+   - 2026-12-14 해결: `StopStranded`와 `terminate_owned` 문서에 오류 0건이 모든 신호의 전달을 뜻하지 않는다고 적었다. executor 거절은 요청 검증 뒤, 중복 조회와 기록 전으로 옮겼다(`orchestrator.rs` `launch_inner`). 근거: `a_remote_executor_is_refused_in_order_and_leaves_no_record` 통과.
 12. 3차 감사 후보(2차 크리틱): Tauri 셸의 데몬 바이너리 해석·실행 체인, 릴리스 데몬의 테스트 탈출구, gate_listener 헬퍼 프로토콜, Z.ai 자격증명 저장·아웃바운드 흐름, 워크스페이스 내 바이너리·공유 /tmp 하네스.
+   - 2026-12-14 검토하고 고친 것("되돌림 확인"은 수정을 빼면 시험이 실패하는 것까지 봤다는 뜻이다):
+     - **Z.ai 게이트웨이 경로 탈출**: URL 파서가 `\`를 `/`로 읽어, 세션 토큰을 가진 프로세스가 실제 키가 실린 요청을 정해진 기본 경로 밖으로 보낼 수 있었다. 경로에 `\`가 있으면 거절한다(`gateway.rs`, `dot_segment_paths_are_refused`, 되돌림 확인).
+     - **데몬 바이너리 해석**: 앱이 현재 폴더 기준 `target/debug/iyagi-termd`를, 클라이언트가 PATH의 상대 경로를 후보로 봤다. 둘 다 뺐다(`daemon_candidates_never_depend_on_the_working_directory`, `relative_path_entries_never_supply_the_daemon`. 뒤의 것만 되돌림 확인).
+     - **게이트 헬퍼 프로토콜**: 읽지 않는 피어가 대상 명세 쓰기를 무한정 막을 수 있었다. 쓰기에도 시한을 걸었다(`a_peer_that_never_reads_cannot_block_the_target_write`, 되돌림 확인). Windows 게이트 파이프는 원격 클라이언트를 거절한다(실행 확인 안 함).
+     - **공유 /tmp**: 미션 UI 시험의 고정 `/tmp` 스크린샷과 릴리스 절차의 고정 `/tmp` DMG 복사를 전용 폴더로 바꿨다. 저장소에 커밋된 실행 파일은 없다.
+     - **테스트 탈출구**: `IYAGI_TEST_CONFIG`가 적용되면 데몬 로그에 경고를 남긴다.
+   - 그대로 둔 것: `IYAGI_TEST_CONFIG`와 `IYAGI_TERMD_PATH`는 릴리스 빌드에서도 동작한다(Windows CI·벤치마크·개발 실행이 쓴다). 같은 사용자의 환경 변수는 신뢰 경계가 아니다. Z.ai 키는 암호문 옆에 복호화 키가 있어 다른 사용자와 파일 하나만의 유출만 막는다. Windows 게이트 파이프는 기본 ACL이라 다른 로컬 사용자가 먼저 읽기로 열면 그 실행이 실패할 수 있다(내용은 새지 않는다).
 
 ## 검증 상태와 병행 작업
 
-- 사용자 규칙(`no-auto-verification`)에 따라 **cargo build/test/clippy/fmt, tsc, npm test를 한 번도 실행하지 않았다.** 컴파일 가능성과 CI 게이트는 독립 리뷰 에이전트가 코드를 읽어 확인했을 뿐이다. 병합 전에 최소한 다음을 실행해야 한다: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `npm run typecheck`, `npm run test:unit`, 그리고 macOS·Windows·cgroup 플랫폼 테스트.
+- 2026-09 감사 당시에는 사용자 규칙(`no-auto-verification`)에 따라 빌드와 시험을 실행하지 않았다. 아래는 2026-12-14에 로컬 macOS(Rust 1.92)에서 실행한 결과다.
+  - 1, 4~9번 구현 시점(14:16 소스): `cargo test --workspace` 2,965개 통과·실패 0·무시 26, clippy `-D warnings` 통과. 프런트엔드 시험 5,309개 통과(13:30 소스).
+  - 2, 3, 10~12번 구현 뒤: 각 항목에 적은 시험과 `launch_resilience` 전체, `tests/repoGuard.test.ts` 5개, `tsc --noEmit`이 통과했다. 전체 시험은 (14:56 소스) 2,974개 통과, 3개 실패, 26개 무시다. 실패한 것은 `gpu_inventory`의 가짜 `nvidia-smi` 시험 2개(2초 시한 초과)와 `native_proc::tests::live_snapshot_and_usage_read_this_process`다. 같은 시험 파일을 단독으로 실행하면 각각 3번, 5번 모두 통과해 부하 때문으로 보이지만, 원인을 확정하지는 않았다. `term-pty`의 `gate_tests`는 12개 중 2개의 결과가 찍히지 않은 채 정상 종료로 끝나 위 통과 수에 빠져 있다. 원인은 시험에 있다: Unix의 `run_target`은 `exec`로 자기 프로세스를 바꾸는데, 이 두 시험은 같은 프로세스의 스레드에서 부른다. `term-fixture`가 빌드돼 있으면 시험 프로세스가 픽스처로 바뀌어 끝나고(60회 모두 재현), 없으면 건너뛴 채 통과로 표시된다. 제품의 헬퍼는 별도 프로세스라 해당하지 않는다. 시험은 고치지 않았다. 그 뒤 더한 `config.rs`의 경고 로그 한 줄은 이 시험에 들어 있지 않고, clippy는 이 소스로 다시 실행하지 않았다. 0.1.34 릴리스 판(위 `config.rs` 포함, `gpu_inventory.rs`는 기존 구현)으로는 데몬 lib 1,015개와 `term-platform` lib 102개가 모두 통과했고, workspace clippy는 로컬 Rust 1.92에서 경고 0이었다.
+  - 확인하지 않은 것: Windows·Linux 실행과 clippy, 바꾼 미션 UI 시험의 실행, GitHub에서의 `release.yml` 실행.
 - 작업 중 같은 작업 트리에서 다른 Claude 세션들(Z.ai 라우팅, 미션 UX 등)이 `state.rs`, `sessions.rs`, `orchestrator.rs`, `lib.rs`, `codex/mod.rs`, term-contracts 등을 동시에 편집했다. 수정 에이전트는 부분 치환만 사용했고, 편집 범위는 세션 간 메시지로 조율했다. 병합 전 diff 검토 때 두 작업이 섞여 있음을 감안해야 한다.
 - 규모: 감사 85기, 수정·리뷰 36기, 통합 검증 7기, 3차 20기. 약 150기, 1,000만 토큰 이상.

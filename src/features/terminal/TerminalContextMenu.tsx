@@ -17,16 +17,18 @@ import { useWorkbenchStore } from "../../store/workbenchStore";
 import { paneResumeCommand } from "../agentSessions/types";
 import { missionEntryState } from "../missions/capability";
 import { paneRepositoryHint } from "../missions/entry";
+import type { HandoffSource } from "./handoff";
 import { buildPaneMenu, isPaneMenuAction } from "./paneContextMenu";
 import { runPaneMenuAction } from "./paneMenuActions";
 import { currentPlatform } from "./shortcuts";
 import { canAddPane, findLeaf, leafCount } from "./splitTree";
 
-/** 메뉴를 연 자리(viewport 좌표)와 그때 마우스 아래에 있던 링크. */
+/** 메뉴를 연 자리(viewport 좌표)와 그때 가리킨 링크·AI 대화. */
 export interface PaneMenuAnchor {
   x: number;
   y: number;
   link: string | null;
+  handoff: { source: HandoffSource; atLimit: boolean } | null;
 }
 
 export function TerminalContextMenu(props: {
@@ -64,6 +66,7 @@ export function TerminalContextMenu(props: {
     cwd: pane.cwd,
     repository: paneRepositoryHint(pane),
     resumeCommand: paneResumeCommand(pane),
+    handoffSource: anchor.handoff?.source ?? null,
     backgroundColor: pane.backgroundColor ?? null,
   };
   const missionEntry = missionEntryState(missionProtocol);
@@ -85,6 +88,7 @@ export function TerminalContextMenu(props: {
     fontSize: controller.paneFontSize(leafId),
     baseFontSize,
     resumeCommand: values.resumeCommand,
+    handoff: anchor.handoff,
     backgroundColor: values.backgroundColor,
   });
 

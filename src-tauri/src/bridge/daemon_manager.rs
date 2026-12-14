@@ -49,8 +49,8 @@ pub fn daemon_binary_name() -> &'static str {
 }
 
 /// Candidate order: `IYAGI_TERMD_PATH` env → adjacent to the app exe →
-/// `../target/debug` next to the exe → `target/debug` under the cwd
-/// (dev fallback while the app exe still lives in the workspace target dir).
+/// `../target/debug` next to the exe. Never a path relative to the cwd: an
+/// app started inside an untrusted checkout must not run the daemon it ships.
 pub fn daemon_binary_candidates() -> Vec<PathBuf> {
     let name = daemon_binary_name();
     let mut candidates = Vec::new();
@@ -65,7 +65,6 @@ pub fn daemon_binary_candidates() -> Vec<PathBuf> {
             candidates.push(dir.join("..").join("target").join("debug").join(name));
         }
     }
-    candidates.push(Path::new("target").join("debug").join(name));
     candidates
 }
 
@@ -531,6 +530,18 @@ mod tests {
             windows_detached_flags() | CREATE_BREAKAWAY_FROM_JOB_FLAG,
             0x0100_0208
         );
+    }
+
+    #[test]
+    fn daemon_candidates_never_depend_on_the_working_directory() {
+        let from_env = std::env::var_os("IYAGI_TERMD_PATH").map(PathBuf::from);
+        for candidate in daemon_binary_candidates() {
+            assert!(
+                candidate.is_absolute() || Some(&candidate) == from_env.as_ref(),
+                "{}",
+                candidate.display()
+            );
+        }
     }
 
     #[test]

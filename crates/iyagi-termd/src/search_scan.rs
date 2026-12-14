@@ -30,6 +30,25 @@ pub struct ScanOutcome {
 /// 저널 하나(세그먼트 런 전체)를 순차 스캔해 일치(seq, 발췌 줄)를 모은다.
 /// 바이트 예산으로 유계다. 파라미터의 query는 이미 검증·트림된 값이어야 한다.
 pub fn scan_journal(path: &Path, params: &SessionSearchParams, needle: &str) -> ScanOutcome {
+    // 목록을 못 읽으면 예전처럼 빈 결과다.
+    match term_pty::segments::list_closed_segments(path) {
+        Ok(closed) => scan_run(path, &closed, params, needle),
+        Err(_) => ScanOutcome {
+            matches: Vec::new(),
+            truncated: false,
+            scanned_bytes: 0,
+        },
+    }
+}
+
+/// [`scan_journal`]과 같되 닫힌 세그먼트 목록을 호출자가 준다. 여러 세션을
+/// 훑는 검색이 디렉터리를 세션마다 열거하지 않고 한 번만 열거하게 한다.
+pub(crate) fn scan_run(
+    path: &Path,
+    closed: &[(u64, std::path::PathBuf)],
+    params: &SessionSearchParams,
+    needle: &str,
+) -> ScanOutcome {
     let mut outcome = ScanOutcome {
         matches: Vec::new(),
         truncated: false,
@@ -45,9 +64,6 @@ pub fn scan_journal(path: &Path, params: &SessionSearchParams, needle: &str) -> 
     // 완전 검증하는데, 그 패스는 아래 바이트 예산에 잡히지 않는 비용이라
     // 예산이 무의미해졌다. 대신 세그먼트마다 핸들 하나로 머리부터 읽으며
     // 레코드 단위로 CRC를 검증하고, 읽기 자체를 남은 예산에서 자른다.
-    let Ok(closed) = term_pty::segments::list_closed_segments(path) else {
-        return outcome;
-    };
     if scan_file(path, params, needle, &mut outcome) {
         for (_, segment) in closed.iter().rev() {
             if !scan_file(segment, params, needle, &mut outcome) {

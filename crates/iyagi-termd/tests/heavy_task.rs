@@ -42,9 +42,34 @@ fn wait_heavy(
 }
 
 #[test]
+#[ignore]
+fn placement_fixture_daemon() {
+    common::run_placement_fixture_daemon();
+}
+
+#[test]
 fn a_working_build_is_reported_and_left_alone_while_an_idle_one_is_not() {
-    let daemon = DaemonProc::spawn("heavy-task", None);
+    let data_dir = tempfile::tempdir().expect("heavy task data dir").keep();
+    std::fs::write(data_dir.join("fixed-cpu"), "8 0\n").expect("normal host CPU");
+    std::fs::write(data_dir.join("fixed-memory"), "17179869184 8589934592\n")
+        .expect("normal host memory");
+    let daemon = DaemonProc::spawn_placement_fixture_on(
+        data_dir,
+        "heavy-task",
+        Some(common::relaxed_admission(
+            json!({"relief": {"auto_yield": true}}),
+        )),
+    );
+    if std::env::var_os("IYAGI_TEST_DEBUG").is_some() {
+        eprintln!("heavy-task daemon dir: {:?}", daemon.data_dir);
+    }
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    common::wait_for_cpu_headroom(&mut control, Duration::from_secs(10));
+    let initial = control
+        .request("system.snapshot", json!({}))
+        .expect("initial host");
+    assert_eq!(initial["host"]["cpu_pressure"], "NORMAL");
+    assert_eq!(initial["host"]["cpu_cores_used"]["value"], 0.0);
     let cargo = daemon.data_dir.join("cargo");
     std::fs::copy(common::fixture_bin(), &cargo).expect("copy fixture as cargo");
     let cargo = cargo.display();

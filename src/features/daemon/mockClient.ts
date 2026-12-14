@@ -329,6 +329,7 @@ interface MockWorkload {
   state: WorkloadState;
   queueReason: QueueReason | null;
   cancelRequested: boolean;
+  reserved: boolean;
   rootExited: boolean;
   exitCode: number | null;
   lastErrorCode: string | null;
@@ -534,6 +535,7 @@ export class MockDaemonClient implements DaemonClient {
       state: request.mode === "managed" ? "QUEUED" : "RUNNING",
       queueReason: request.mode === "managed" ? "WAIT_TELEMETRY" : null,
       cancelRequested: false,
+      reserved: false,
       rootExited: false,
       exitCode: null,
       lastErrorCode: null,
@@ -3430,6 +3432,7 @@ export class MockDaemonClient implements DaemonClient {
       reservation_bytes: w.request.policy.reservation_bytes,
       cpu_slots: w.request.policy.cpu_slots,
       enforcement: w.request.policy.enforcement,
+      reserved: w.reserved,
       root_exited: w.rootExited,
       cancel_requested: w.cancelRequested,
       exit_code: w.exitCode,

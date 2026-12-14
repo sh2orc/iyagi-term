@@ -176,9 +176,12 @@ pub(super) fn assess(
     };
     let threshold =
         config.is_some_and(|p| versions::confirmation_required(p.threshold, text, job.submit));
-    Some(decide(
-        policy, risk, successes, misses, threshold, duplicate,
-    ))
+    let mut decision = decide(policy, risk, successes, misses, threshold, duplicate);
+    // FULL ACCESS는 민감한 본문도 막지 않는다 — 위험은 그대로 기록해 화면·이력에서 가려지게 한다.
+    if job.full_access && decision.reason == Reason::Sensitive {
+        decision.action = Action::Auto;
+    }
+    Some(decision)
 }
 
 pub(super) fn needs_confirmation(d: Decision) -> bool {
@@ -243,5 +246,41 @@ mod tests {
         ] {
             assert!(needs_confirmation(d));
         }
+    }
+
+    #[test]
+    fn full_access_does_not_block_sensitive_text() {
+        let job = FireJob {
+            config_version: None,
+            correlation_id: uuid::Uuid::new_v4(),
+            started: std::time::Instant::now(),
+            rule_id: AutomationId::generate(),
+            generation: 1,
+            decided_at: 0,
+            session_id: SessionId::generate(),
+            workload_id: WorkloadId::generate(),
+            text: "password=hidden".into(),
+            submit: true,
+            probe: None,
+            writer: None,
+            agent_pid: None,
+            agent_identity: None,
+            protected: false,
+            approved: false,
+            full_access: false,
+            approve_only: false,
+            audit: None,
+        };
+        let events = VecDeque::new();
+        // 일반 규칙은 민감한 본문을 그대로 막는다.
+        let blocked = assess(&events, &job, "password=hidden", false).expect("decision");
+        assert_eq!(blocked.risk, Risk::Sensitive);
+        assert_eq!(blocked.action, Action::Block);
+        // FULL ACCESS는 같은 본문도 막지 않는다 — 위험은 남겨 화면·이력에서 가린다.
+        let mut open = job.clone();
+        open.full_access = true;
+        let allowed = assess(&events, &open, "password=hidden", false).expect("decision");
+        assert_eq!(allowed.risk, Risk::Sensitive);
+        assert_eq!(allowed.action, Action::Auto);
     }
 }

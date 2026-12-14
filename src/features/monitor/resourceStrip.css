@@ -23,3 +23,11 @@
     display: none;
   }
 }
+
+@media (max-width: 900px) {
+  .resource-strip .strip-quota {
+    gap: 2px;
+    padding-inline: 2px;
+    font-size: 11px;
+  }
+}

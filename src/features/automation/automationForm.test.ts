@@ -21,6 +21,7 @@ import {
   type AutomationFormState,
   type LiveTerminal,
 } from "./automationForm";
+import { specFullAccess, withFullAccess } from "./automationSpec";
 
 const NOW = 1_800_000_000_000;
 
@@ -133,9 +134,20 @@ describe("specFromForm", () => {
     ...patch,
   });
 
-  it("다른 설정을 편집할 때 저장된 우선순위를 유지한다", () => {
+  it("우선순위는 작은 정수가 먼저이고 기본 0은 생략하며 편집·초안에 반영한다", () => {
     expect(specFromForm(base({})).priority).toBeUndefined();
-    expect(specFromForm(base({ editBase: { ...specFromForm(base({})), priority: -2 } })).priority).toBe(-2);
+    expect(specFromForm(base({ priority: "0" })).priority).toBeUndefined();
+    expect(specFromForm(base({ priority: " -2 " })).priority).toBe(-2);
+    expect(ruleFormError(base({ priority: "1.5" }))).toBe("automation.error.priority");
+    expect(ruleFormError(base({ priority: "not-a-number" }))).toBe("automation.error.priority");
+    expect(formHasDraft(base({ priority: "-1" }))).toBe(true);
+
+    const saved = base({ priority: "-2" });
+    const spec = specFromForm(saved);
+    const source: AutomationRule = {
+      rule_id: "priority", spec, status: "active", created_at_ms: 1, updated_at_ms: 1, targets: [],
+    };
+    expect(formFromRule(source, liveTerminals(tabs, panes), NOW).priority).toBe("-2");
   });
 
   it("값·단위를 ms로, 문구·이름의 앞뒤 공백을 걷어 계약 모양으로 바꾼다", () => {
@@ -151,6 +163,7 @@ describe("specFromForm", () => {
       steps: null,
       writer: null,
       protected: false,
+      full_access: false,
       submit: true,
       stop_phrase: "ALL DONE",
       max_fires: 20,
@@ -288,6 +301,7 @@ describe("formFromRule", () => {
       stall_limit: null,
       end_at_ms: null,
       protected: false,
+      full_access: false,
       target: { kind: "sessions", session_ids: ["sess-a"] },
     });
   });
@@ -479,6 +493,32 @@ describe("보호 모드", () => {
     expect(formFromRule(stored, liveTerminals(tabs, panes), NOW).protected).toBe(false);
     const legacy = { ...stored, spec: { ...spec, protected: undefined } };
     expect(formFromRule(legacy, liveTerminals(tabs, panes), NOW).protected).toBe(false);
+  });
+
+  it("FULL ACCESS는 새 규칙에서 꺼져 있고, '전송 전 검토'와는 함께 보내지 않는다", () => {
+    const live = liveTerminals(tabs, panes);
+    const form = defaultForm(live[0], NOW);
+    expect(form.fullAccess).toBe(false);
+    expect(specFullAccess(specFromForm(form))).toBe(false);
+    expect(specFullAccess(specFromForm({ ...form, fullAccess: true }))).toBe(true);
+
+    // "전송 전 검토"(manual context)는 사람이 지시를 넣는 규칙 — 데몬이 조합을 거절하므로 보내지 않는다.
+    const manual = specFromForm({ ...form, fullAccess: true, trigger: "manual_context", textMode: "ai", goal: "Check" });
+    expect("full_access" in manual).toBe(false);
+
+    // 저장된 규칙의 full_access가 폼과 다시 만든 정의를 정한다(왕복).
+    const stored = {
+      rule_id: "full-access-rule",
+      spec: withFullAccess(specFromForm({ ...form, fullAccess: true }), true),
+      status: "active",
+      created_at_ms: 0,
+      updated_at_ms: 0,
+      ended_reason: null,
+      targets: [],
+    } as AutomationRule;
+    const back = formFromRule(stored, live, NOW);
+    expect(back.fullAccess).toBe(true);
+    expect(specFullAccess(specFromForm(back))).toBe(true);
   });
 });
 

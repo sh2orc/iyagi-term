@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use term_contracts::agent_session::{valid_session_id, AgentSessionSource};
-use term_contracts::ids::WorkloadId;
+use term_contracts::ids::{ProcessIdentity, WorkloadId};
 use term_contracts::launch::LaunchMode;
 use term_contracts::snapshot::AgentStatus;
 use term_contracts::state::WorkloadState;
@@ -417,12 +417,51 @@ fn agent_status_eq(a: &AgentStatus, b: &AgentStatus) -> bool {
         && a.usage_limits == b.usage_limits
 }
 
+/// 이 셸 루트를 관측해도 되는가. 루트가 아직 나가지 않았고, 스폰 시점 신원이
+/// 기록되어 있고, 지금 그 pid에 있는 프로세스가 그 신원과 같은 프로세스일 때만
+/// 관측한다. 죽음·재사용·조회 불가는 모두 관측 불가다(01 §1: `None`은 "일치"가
+/// 아니라 "검증 불가"다).
+fn shell_root_observable(
+    root_exited: bool,
+    shell_pid: Option<u32>,
+    recorded: Option<&ProcessIdentity>,
+    live: Option<&ProcessIdentity>,
+) -> Option<u32> {
+    if root_exited {
+        return None;
+    }
+    let pid = shell_pid?;
+    let recorded = recorded?;
+    (recorded.pid == pid && live.is_some_and(|live| recorded.same_process(live))).then_some(pid)
+}
+
+/// 셸 후보를 관측 가능한 루트와 관측 불가한 워크로드로 가른다. 신원 조회는
+/// 호출자가 준 함수로 한다 — 운영은 데몬 상태와 플랫폼을 쓰고, 시험은 재사용을
+/// 모의한다.
+fn observable_shell_roots(
+    candidates: Vec<(WorkloadId, Option<u32>, bool)>,
+    recorded: impl Fn(&WorkloadId) -> Option<ProcessIdentity>,
+    live: impl Fn(u32) -> Option<ProcessIdentity>,
+) -> (Vec<(WorkloadId, u32)>, Vec<WorkloadId>) {
+    let mut observed = Vec::new();
+    let mut unobservable = Vec::new();
+    for (workload_id, shell_pid, root_exited) in candidates {
+        let anchor = recorded(&workload_id);
+        let now = shell_pid.and_then(&live);
+        match shell_root_observable(root_exited, shell_pid, anchor.as_ref(), now.as_ref()) {
+            Some(pid) => observed.push((workload_id, pid)),
+            None => unobservable.push(workload_id),
+        }
+    }
+    (observed, unobservable)
+}
+
 fn tick(
     state: &Arc<DaemonState>,
     watched: &mut HashMap<WorkloadId, Watched>,
     heavy: &mut HashMap<WorkloadId, crate::heavy_task::HeavyWatch>,
 ) {
-    let mut shells = Vec::new();
+    let mut shell_candidates = Vec::new();
     let mut managed = Vec::new();
     {
         let registry = state.workloads.lock().unwrap_or_else(|p| p.into_inner());
@@ -432,9 +471,11 @@ fn tick(
                 continue;
             }
             if guard.mode == LaunchMode::Shell {
-                if let Some(pid) = guard.shell_pid {
-                    shells.push((guard.workload_id.clone(), pid));
-                }
+                shell_candidates.push((
+                    guard.workload_id.clone(),
+                    guard.shell_pid,
+                    guard.root_exited,
+                ));
             } else if let Some(agent) = &guard.agent {
                 // 관리 실행은 명령 서명과 실제 목표 pid가 이미 확정된 경우만.
                 // 하위 도구가 띄운 다른 CLI에 세션을 귀속하지 않는다.
@@ -450,6 +491,19 @@ fn tick(
                 }
             }
         }
+    }
+    // F1: 셸 루트는 스폰 시점 신원으로 재검증한다 — 맨 pid만으로 훑으면 재사용된
+    // pid의 무고한 트리에 에이전트·무거운 작업이 귀속된다(01 §1). 검증은 락을
+    // 놓은 뒤에 한다 — 플랫폼 호출을 락 안에서 하지 않는다.
+    let (shells, unobservable) = observable_shell_roots(
+        shell_candidates,
+        |workload_id| state.shell_identity(workload_id),
+        term_platform::identity::process_identity,
+    );
+    // 루트가 나갔거나 재사용된 셸의 배지는 더 이상 이 셸의 것이 아니다 — 예전에는
+    // 죽은 루트를 빈 트리로 보고 내렸던 것과 같은 결과다.
+    for workload_id in &unobservable {
+        clear_agent_status(state, workload_id);
     }
     // 감시 집합에서 빠진 워크로드는 세션을 한 번 닫고 잊는다.
     let live: HashSet<&WorkloadId> = shells
@@ -1195,5 +1249,134 @@ mod tests {
         // exe를 못 얻어도 argv[0]의 `.exe` 이름으로 잡는다.
         let tree = vec![brief(3, 1, None, &["codex.exe", "resume"])];
         assert_eq!(detect_agent_in_tree(&tree), Some(("codex", 3)));
+    }
+
+    fn identity(pid: u32, start_token: &str, boot_id: &str) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            start_token: start_token.to_string(),
+            boot_id: boot_id.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_reused_shell_root_pid_is_not_observed() {
+        let recorded = identity(4242, "1000", "boot-a");
+        // 같은 pid, 다른 시작 토큰 — 루트가 나가고 pid가 재사용된 상황.
+        let reused = identity(4242, "2000", "boot-a");
+        assert_eq!(
+            shell_root_observable(false, Some(4242), Some(&recorded), Some(&reused)),
+            None
+        );
+        // 재부팅 뒤에는 boot id가 달라진다.
+        let rebooted = identity(4242, "1000", "boot-b");
+        assert_eq!(
+            shell_root_observable(false, Some(4242), Some(&recorded), Some(&rebooted)),
+            None
+        );
+        // 같은 프로세스면 관측한다.
+        assert_eq!(
+            shell_root_observable(false, Some(4242), Some(&recorded), Some(&recorded)),
+            Some(4242)
+        );
+    }
+
+    #[test]
+    fn a_shell_root_that_cannot_be_verified_is_not_observed() {
+        let recorded = identity(7, "1", "boot");
+        // 루트가 이미 나간 셸 — 자손이 남아 있어도 그 pid는 더 이상 이 셸의 것이 아니다.
+        assert_eq!(
+            shell_root_observable(true, Some(7), Some(&recorded), Some(&recorded)),
+            None
+        );
+        // 기록된 신원이 없다 — 관측·완화의 닻이 없는 셸이다.
+        assert_eq!(
+            shell_root_observable(false, Some(7), None, Some(&recorded)),
+            None
+        );
+        // 프로세스가 없거나 조회할 수 없다(None은 "일치"가 아니라 "검증 불가").
+        assert_eq!(
+            shell_root_observable(false, Some(7), Some(&recorded), None),
+            None
+        );
+        // 셸 pid가 아직 없다.
+        assert_eq!(
+            shell_root_observable(false, None, Some(&recorded), Some(&recorded)),
+            None
+        );
+        // 기록된 신원과 다른 pid를 보고 있다.
+        assert_eq!(
+            shell_root_observable(false, Some(8), Some(&recorded), Some(&recorded)),
+            None
+        );
+    }
+
+    #[test]
+    fn observable_shell_roots_keeps_only_verified_roots() {
+        let ours = WorkloadId::generate();
+        let reused = WorkloadId::generate();
+        let exited = WorkloadId::generate();
+        let unanchored = WorkloadId::generate();
+        let (observed, unobservable) = observable_shell_roots(
+            vec![
+                (ours.clone(), Some(11), false),
+                (reused.clone(), Some(12), false),
+                (exited.clone(), Some(13), true),
+                (unanchored.clone(), Some(14), false),
+            ],
+            |id| {
+                if *id == ours {
+                    Some(identity(11, "11", "boot"))
+                } else if *id == reused {
+                    Some(identity(12, "12", "boot"))
+                } else if *id == exited {
+                    Some(identity(13, "13", "boot"))
+                } else {
+                    None
+                }
+            },
+            |pid| match pid {
+                11 => Some(identity(11, "11", "boot")),
+                // pid 12에는 이제 다른 프로세스가 있다(재사용).
+                12 => Some(identity(12, "99", "boot")),
+                13 => Some(identity(13, "13", "boot")),
+                _ => None,
+            },
+        );
+        assert_eq!(observed, vec![(ours, 11)]);
+        assert_eq!(unobservable, vec![reused, exited, unanchored]);
+    }
+
+    #[test]
+    fn a_live_process_with_a_foreign_start_token_is_not_ours() {
+        // 실제 신원 읽기로 확인한다: 살아 있는 자식의 pid에 다른 시작 토큰을
+        // 기록해 두면(재사용 모의) 관측하지 않는다.
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .spawn()
+                .expect("spawn ping")
+        } else {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn sleep")
+        };
+        let pid = child.id();
+        let live = term_platform::identity::process_identity(pid).expect("child identity");
+        assert_eq!(
+            shell_root_observable(false, Some(pid), Some(&live), Some(&live)),
+            Some(pid)
+        );
+        let foreign = ProcessIdentity {
+            start_token: format!("{}-other", live.start_token),
+            ..live.clone()
+        };
+        assert_eq!(
+            shell_root_observable(false, Some(pid), Some(&foreign), Some(&live)),
+            None
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

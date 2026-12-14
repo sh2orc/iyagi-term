@@ -245,6 +245,9 @@ pub trait ResourcePlatform: Send + Sync {
     /// re-verifies via [`ResourcePlatform::member_identities`] per 02-runner
     /// §7; backends additionally never signal outside group membership.
     /// `Grace` on Windows R1 is a documented no-op (02-runner §7).
+    /// `Ok` means the request was issued, not that every member received it:
+    /// some backends only log a failed delivery to one member. Confirm the
+    /// stop with [`ResourcePlatform::is_empty`].
     fn terminate_owned(&self, group: &GroupHandle, phase: StopPhase) -> io::Result<()>;
 
     /// True when the group has no live members (job `ActiveProcesses == 0` /

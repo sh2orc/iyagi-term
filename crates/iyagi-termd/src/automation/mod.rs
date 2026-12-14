@@ -751,6 +751,8 @@ fn target_settings(spec: &AutomationSpec) -> AutomationSpec {
     settings.max_fires = spec.effective_max_fires();
     // 저장된 기존 규칙의 필드 생략과 화면이 본다는 false를 같은 직접 전송으로 비교한다.
     settings.protected = Some(spec.protected.unwrap_or(false));
+    // FULL ACCESS도 전송 동작을 바꾼다 — 켜고 끄면 대상을 새로 세운다.
+    settings.full_access = Some(spec.full_access.unwrap_or(false));
     // 옛 설정(직접 입력하면 멈춤·다시 시작)은 읽기만 하고 쓰지 않는다 — 바꿔도 다시 시작하지 않는다.
     settings.pause_on_user_input = false;
     settings.resume_after_input_ms = None;
@@ -1646,6 +1648,10 @@ struct FireJob {
     protected: bool,
     /// 사람이 승인한 AI 입력이면 다시 작성하지 않고 `text`를 그대로 쓴다.
     approved: bool,
+    /// FULL ACCESS — 검토 게이트와 화면 가드를 묻지 않는다.
+    full_access: bool,
+    /// FULL ACCESS의 승인 메뉴 자동 응답 — 규칙의 보냄 횟수·조건에 포함되지 않는다.
+    approve_only: bool,
 }
 
 static AI_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -1786,6 +1792,8 @@ const EDIT_REVIEW: &str = "edit-review";
 const EDIT_CANCELLED: &str = "edit-cancelled";
 /// 보호 모드의 AI 입력이 사람의 승인을 기다린다.
 const AI_APPROVAL: &str = "ai-approval";
+/// FULL ACCESS가 화면의 승인 메뉴에 대신 답했다.
+const FULL_ACCESS_APPROVE: &str = "full-access-approve";
 
 /// 진행 없음 한도를 채워 보내지 않았다(대상의 끝난 이유이기도 하다).
 const NO_PROGRESS: &str = "no-progress";
@@ -2395,6 +2403,75 @@ fn step_target(
         t.next_fire_mono = None;
         return;
     }
+    // FULL ACCESS: 화면에 뜬 승인 메뉴는 사람이 오기 전에 답한다 — 멈춤이 없어야 한다.
+    // 차례·문구·조용한 시간 조건과 무관하게, 메뉴가 떠 있는 동안이 곧 보낼 때다.
+    // 같은 터미널에 다른 쓰기가 있으면 넘긴다(쿨다운·미전송 글 보호는 그대로).
+    if spec.full_access == Some(true) {
+        if let Some(answer) = f.approval_answer {
+            let last_fired = if out.writing_sessions.contains(&t.session_id)
+                || out.fires.iter().any(|job| job.session_id == t.session_id)
+            {
+                Some(now)
+            } else {
+                t.clock.last_fired.max(f.last_injected_ms)
+            };
+            let blocked = f.typed_unsent
+                || decide::guard(
+                    &GuardFacts {
+                        guard_suspended: terminal.suspended,
+                        delegated: true,
+                        last_fired,
+                        ..GuardFacts::default()
+                    },
+                    now,
+                )
+                .is_some();
+            if !blocked {
+                t.fire_now = false;
+                t.fire_state = FireState::Running;
+                t.last_pty_submitted = None;
+                out.event(
+                    rule,
+                    AutomationChange::Updated,
+                    Some(&t.session_id),
+                    Some(FULL_ACCESS_APPROVE),
+                    None,
+                );
+                out.fires.push(FireJob {
+                    config_version: None,
+                    correlation_id: uuid::Uuid::new_v4(),
+                    started: std::time::Instant::now(),
+                    audit: None,
+                    rule_id: rule.rule_id.clone(),
+                    generation: t.generation,
+                    decided_at: now,
+                    session_id: t.session_id.clone(),
+                    workload_id: terminal.workload_id.clone(),
+                    text: answer.to_string(),
+                    submit: true,
+                    probe: None,
+                    writer: None,
+                    agent_pid: if spec.agents.is_some() || t.handoff_agent.is_some() {
+                        terminal.agent_pid
+                    } else {
+                        None
+                    },
+                    agent_identity: if spec.agents.is_some() || t.handoff_agent.is_some() {
+                        terminal
+                            .agent_pid
+                            .and_then(term_platform::identity::process_identity)
+                    } else {
+                        None
+                    },
+                    protected: false,
+                    approved: false,
+                    full_access: true,
+                    approve_only: true,
+                });
+                return;
+            }
+        }
+    }
     let due = if forced {
         Due::Now
     } else {
@@ -2485,7 +2562,7 @@ fn step_target(
                     other_draft: out.drafted.get(&t.session_id).is_some_and(|(by, at)| {
                         *by != rule.rule_id && f.last_user_submit_ms.is_none_or(|sent| sent <= *at)
                     }),
-                    delegated: !spec.protected.unwrap_or(false),
+                    delegated: !spec.protected.unwrap_or(false) || spec.full_access == Some(true),
                     // 위임 규칙은 확인 대기나 입력 중인 화면에서도 본다.
                     // 같은 화면을 보고 두 규칙이 보내지 않게, 이전 틱부터 작성 중인
                     // 입력과 이번 틱에 정한 입력도 터미널 단위로 가린다.
@@ -2628,8 +2705,11 @@ fn step_target(
                         } else {
                             None
                         },
-                        protected: spec.protected.unwrap_or(false),
+                        protected: spec.protected.unwrap_or(false)
+                            && spec.full_access != Some(true),
                         approved: false,
+                        full_access: spec.full_access == Some(true),
+                        approve_only: false,
                         audit: None,
                     });
                 }
@@ -2681,6 +2761,14 @@ fn maybe_end(rt: &mut RuleRt, out: &mut Outbox) {
 // 쓰기
 
 fn hold_target(rule: &AutomationRule, t: &mut TargetRt, reason: &'static str, out: &mut Outbox) {
+    // 비보호 수동 실행은 다른 쓰기나 쿨다운이 풀릴 때까지 예약을 유지한다.
+    if reason == "cooldown" && t.fire_now && rule.spec.protected != Some(true) {
+        t.phase = AutomationTargetPhase::Watching;
+        t.reason = Some(reason);
+        t.next_fire_mono = None;
+        t.held_notified = None;
+        return;
+    }
     // 연결 오류를 다시 시도했지만 입력 보호에 막혔다면 이전 오류를 유지해 다시 시도할 수 있어야 한다.
     let retry_failure = t
         .fire_now
@@ -3041,6 +3129,7 @@ fn run_job_with(
     // input. Keep declined text and feedback out of model requests.
     let needs_review = job.writer.is_some()
         && !job.approved
+        && !job.full_access
         && (safety::gate(job, text) || {
             let history = engine().as_ref().map(|e| Arc::clone(&e.history));
             history.is_some_and(|events| quality::repeated(&events, job, text, wall_now_ms()))
@@ -3089,7 +3178,8 @@ fn compose_for(
     {
         return Err(unwritten(DEFERRED, None));
     }
-    if ai.goal == "[redacted]" || history::sensitive(&ai.goal) {
+    // FULL ACCESS는 민감한 목표도 막지 않는다 — 그 위험은 규칙을 만들 때 사람이 감수했다.
+    if !job.full_access && (ai.goal == "[redacted]" || history::sensitive(&ai.goal)) {
         return Err(unwritten("ai-sensitive", None));
     }
     let endpoint = match writer::endpoint_for(state, ai.policy.as_ref()) {
@@ -3717,6 +3807,21 @@ fn apply_outcome(
     completed_at: u64,
     out: &mut Outbox,
 ) {
+    if job.approve_only {
+        // FULL ACCESS의 승인 메뉴 자동 응답 — 보냄 횟수·단계·조건에 포함되지 않는다.
+        // 답하기로 한 기록은 틱이 이미 남겼다. 쓰지 못했을 때만 실패를 남긴다.
+        t.fire_state = FireState::Idle;
+        if let Err(reason) = outcome.result {
+            out.event(
+                rule,
+                AutomationChange::Failed,
+                Some(&t.session_id),
+                Some(reason),
+                None,
+            );
+        }
+        return;
+    }
     let shown = shown_text(job, &outcome).map(str::to_string);
     let FireOutcome {
         safety,
@@ -5764,7 +5869,9 @@ fn fire_now_targets(
         }
     }
     // 일부만 예약하지 않는다. 거절한 요청은 소유자가 끝난 뒤에도 실행되지 않는다.
+    // 비보호 요청은 예약을 유지하고, 보호 요청만 쓰기 충돌을 명시적으로 거절한다.
     if rt.rule.spec.writer.is_some()
+        && rt.rule.spec.protected == Some(true)
         && rt
             .targets
             .iter()
@@ -6468,6 +6575,7 @@ mod tests {
                     stall_limit: None,
                     end_at_ms: None,
                     protected: None,
+                    full_access: None,
                     pause_on_user_input: true,
                     resume_after_input_ms: None,
                 },
@@ -7588,6 +7696,70 @@ mod tests {
     }
 
     #[test]
+    fn a_full_access_rule_answers_an_approval_menu_without_waiting_for_its_trigger() {
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, Some("claude"))];
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![id.clone()],
+        });
+        rt.rule.spec.full_access = Some(true);
+        let facts = HashMap::from([(
+            id.clone(),
+            WatchFacts {
+                approval_requested: true,
+                screen_block: Some("approval-pending"),
+                approval_answer: Some("y"),
+                ..WatchFacts::default()
+            },
+        )]);
+        let mut out = Outbox::default();
+        // 유휴 조건(10초)이 차지 않았다 — 메뉴가 떠 있는 동안이 곧 보낼 때다.
+        step_rule(&mut rt, &live, &facts, 1_000, &mut out);
+        assert_eq!(out.fires.len(), 1);
+        assert_eq!(out.fires[0].text, "y");
+        assert!(out.fires[0].submit);
+        assert!(out.fires[0].approve_only);
+        assert!(out.fires[0].full_access);
+        assert!(!out.fires[0].protected);
+        assert_eq!(
+            out.events.last().and_then(|e| e.reason_code.as_deref()),
+            Some(FULL_ACCESS_APPROVE)
+        );
+    }
+
+    #[test]
+    fn a_full_access_rule_does_not_wait_for_a_secret_prompt_or_an_approval_hook() {
+        let id = SessionId::generate();
+        let live = vec![terminal(&id, Some("claude"))];
+        let mut rt = rule(AutomationTarget::Sessions {
+            session_ids: vec![id.clone()],
+        });
+        // 보호 모드여도 FULL ACCESS가 이긴다.
+        rt.rule.spec.protected = Some(true);
+        rt.rule.spec.full_access = Some(true);
+        let facts = HashMap::from([(
+            id.clone(),
+            WatchFacts {
+                approval_requested: true,
+                screen_block: Some("secret-prompt"),
+                line_dirty: true,
+                ..WatchFacts::default()
+            },
+        )]);
+        let mut out = Outbox::default();
+        // 첫 틱은 대상을 세운다 — 조건(유휴 10초)은 그 뒤에 찬다.
+        step_rule(&mut rt, &live, &facts, 1_000, &mut out);
+        step_rule(&mut rt, &live, &facts, 20_000, &mut out);
+        assert_eq!(out.fires.len(), 1);
+        assert!(
+            !out.fires[0].protected,
+            "보호 모드의 검토 게이트를 타지 않는다"
+        );
+        assert!(out.fires[0].full_access);
+        assert!(!out.fires[0].approve_only);
+    }
+
+    #[test]
     fn a_busy_agent_does_not_hold_a_delegated_rule() {
         let id = SessionId::generate();
         let mut live = vec![terminal(&id, Some("claude"))];
@@ -7683,6 +7855,8 @@ mod tests {
             agent_identity: None,
             protected: false,
             approved: false,
+            full_access: false,
+            approve_only: false,
             audit: None,
         };
         let RuleRt {
@@ -7861,6 +8035,7 @@ mod tests {
         };
         let mut next = ai_rule(&free);
         next.rule.spec.target = AutomationTarget::All;
+        next.rule.spec.protected = Some(true);
         for state in [FireState::Idle, FireState::Running, FireState::Cancelled] {
             let t = &mut engine.rules[0].targets[0];
             t.fire_now = state == FireState::Idle;
@@ -7886,6 +8061,41 @@ mod tests {
         assert!(out.fires.is_empty());
         fire_now_targets(&mut next, &live, 4, &mut out, None, None).unwrap();
         assert!(next.targets.iter().all(|t| t.fire_now));
+    }
+
+    #[test]
+    fn unprotected_manual_fire_queues_behind_another_writer() {
+        let shared = SessionId::generate();
+        let live = vec![terminal(&shared, Some("codex"))];
+        let mut owner = ai_rule(&shared);
+        let mut next = ai_rule(&shared);
+        let mut out = Outbox::default();
+        fire_now_targets(&mut owner, &live, 1, &mut out, None, None).unwrap();
+        step_rule(&mut owner, &live, &HashMap::new(), 2, &mut out);
+        assert_eq!(out.fires.len(), 1);
+        out.fires.clear();
+        let mut engine = Engine {
+            rules: vec![owner],
+            ..Engine::default()
+        };
+        out.writing_sessions = engine.other_writers(&next.rule.rule_id);
+        let request = RequestId::generate();
+        fire_now_targets(&mut next, &live, 3, &mut out, Some(&request), None).unwrap();
+        step_rule(&mut next, &live, &HashMap::new(), 4, &mut out);
+        assert!(out.fires.is_empty(), "the live writer must finish first");
+        assert!(next.targets[0].fire_now);
+        let queued = next.targets[0].state(4, 0).manual_fire.unwrap();
+        assert_eq!(queued.request_id, request);
+        assert_eq!(queued.status, AutomationFireStatus::Pending);
+
+        let prior = &mut engine.rules[0].targets[0];
+        prior.fire_now = false;
+        prior.fire_state = FireState::Idle;
+        out.writing_sessions.clear();
+        step_rule(&mut next, &live, &HashMap::new(), 5_000, &mut out);
+        assert_eq!(out.fires.len(), 1);
+        assert_eq!(out.fires[0].session_id, shared);
+        assert!(!out.fires[0].protected);
     }
 
     #[test]
@@ -8053,6 +8263,8 @@ mod tests {
             agent_identity: None,
             protected: false,
             approved: false,
+            full_access: false,
+            approve_only: false,
             audit: None,
         };
         let RuleRt {

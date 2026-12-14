@@ -39,6 +39,8 @@ struct Reservation {
     model: String,
     request: LaunchRequest,
     prompt_header: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary_language: Option<crate::handoff::brief::Language>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -1078,6 +1080,16 @@ fn tick(
     if !target_available(r) {
         return Err(invalid("target subscription unavailable"));
     }
+    // Use the firing-time snapshot, including a recovered checkpoint. Never ask
+    // an exhausted writer to summarize its own handoff. Recheck readiness below.
+    let recent = context["recent"].as_str().unwrap();
+    let brief = r
+        .summary_language
+        .filter(|_| !writer_exhausted)
+        .and_then(|lang| {
+            let goal = intent.as_ref().map(|i| i.goal.as_str());
+            crate::handoff::brief::generate(state, lang, recent, goal)
+        });
     if recovering {
         if recovery_context(state, rule)?.is_none() {
             return Ok(());
@@ -1097,7 +1109,11 @@ fn tick(
             "{reader_argv}",
             &crate::handoff::reader_argv(state, &r.source_id)?.to_string(),
         )
-        + context["recent"].as_str().unwrap();
+        + recent;
+    if let Some(brief) = brief {
+        prompt.push_str("\n\n");
+        prompt.push_str(&brief);
+    }
     if let Some(intent) = &intent {
         prompt = format!(
             "User goal (AI auto-input rule):\n{}\n\n{}",

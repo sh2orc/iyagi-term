@@ -29,6 +29,7 @@ import {
   splitDuration,
   textPreview,
   triggerSummary,
+  type SpecWithFullAccess,
 } from "./automationSpec";
 
 function spec(overrides: Partial<AutomationSpec> = {}): AutomationSpec {
@@ -78,10 +79,10 @@ describe("복구한 AI 규칙과 생성 요청 비교", () => {
   it("끝난 규칙과 일반 문구는 건너뛰고 대상·조건·보호·목표가 다르면 새 규칙으로 본다", () => {
     expect(matchingAiRule([rule({ status: "ended", spec: ai })], ai)).toBeUndefined();
     expect(matchingAiRule([rule()], spec())).toBeUndefined();
-    const changes: Partial<AutomationSpec>[] = [
+    const changes: Partial<SpecWithFullAccess>[] = [
       { target: { kind: "all" } }, { target: { kind: "sessions", session_ids: ["b"] } },
       { agents: null }, { agents: [] }, { trigger: { kind: "every", interval_ms: 300_000 } },
-      { name: "별도" }, { protected: true }, { submit: false }, { writer: { goal: "다른 목표" } },
+      { name: "별도" }, { protected: true }, { full_access: true }, { submit: false }, { writer: { goal: "다른 목표" } },
       { writer: { goal: "검토", continuous: true } }, { max_fires: 1 }, { stop_phrase: "STOP" },
       { stall_limit: 2 }, { end_at_ms: 1_900_000_000_000 },
     ];

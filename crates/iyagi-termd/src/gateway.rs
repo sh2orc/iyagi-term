@@ -1352,6 +1352,8 @@ fn retry_after_ms(response: &reqwest::Response) -> Option<u64> {
 fn upstream_path_is_safe(target: &str) -> bool {
     let path = target.split('?').next().unwrap_or_default();
     path.starts_with('/')
+        // URL 파서는 `\`도 `/`로 읽는다 — `/v1\..\..`가 한 세그먼트로 통과하면 안 된다.
+        && !path.contains('\\')
         && path.split('/').all(|segment| {
             let decoded = segment.to_ascii_lowercase().replace("%2e", ".");
             decoded != "." && decoded != ".."
@@ -2359,6 +2361,24 @@ mod tests {
         assert!(!upstream_path_is_safe("/v1/../../paas/v4"));
         assert!(!upstream_path_is_safe("/v1/%2E%2e/x"));
         assert!(!upstream_path_is_safe("v1/messages"));
+        // 통과한 경로는 실제 URL 파서를 거쳐도 base 경로 안에 남아야 한다.
+        for target in [
+            r"/v1\..\..\paas/v4",
+            r"/v1\%2e%2E\..\x",
+            r"\v1/messages",
+            "/v1/.%2e/..",
+            "/v1/messages",
+            "//other.example/v1",
+        ] {
+            let url = format!("{CLAUDE_ZAI_BASE_URL}{target}");
+            let stays = reqwest::Url::parse(&url).is_ok_and(|parsed| {
+                parsed
+                    .as_str()
+                    .starts_with(&format!("{CLAUDE_ZAI_BASE_URL}/"))
+            });
+            assert!(!upstream_path_is_safe(target) || stays, "{target}");
+        }
+        assert!(!upstream_path_is_safe(r"/v1\..\..\paas/v4"));
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

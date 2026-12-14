@@ -93,3 +93,18 @@ test("완전히 같은 텍스트 규칙은 다시 만들지 않고 기존 규칙
     (await window.__mockDaemon!.client.automationList()).rules.length,
   )).toBe(1);
 });
+
+test("좁은 화면에서 텍스트 규칙을 만들면 새 규칙의 실행 상태를 바로 보여 준다", async ({ page }) => {
+  await prepare(page);
+  await page.locator(".automation-button").click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator("#automation-text").fill("테스트를 실행하고 실패 원인을 고쳐 주세요");
+  await page.locator('.automation-form button[type="submit"]').press("Enter");
+
+  const card = page.locator(".automation-rule");
+  await expect(card).toHaveCount(1);
+  await expect(card).toContainText("테스트를 실행하고 실패 원인을 고쳐 주세요");
+  await expect(card.locator("[data-rule-status]")).toBeFocused();
+  await expect(card.locator("[data-rule-status]")).toBeInViewport({ ratio: 1 });
+  await expect(page.locator("#automation-text")).toHaveValue("");
+});

@@ -202,6 +202,13 @@ level, where the work actually runs:
   history and terminal output may retain inputs. Check the terminal before repeating an uncertain
   delivery. The `terminal.palette` RPC issues a 90-second session-bound ticket on `preview`.
   `execute` consumes it once. Unused tickets expire on daemon restart.
+- Right-click an AI terminal and choose **Continue with another AI** to preview recent output and
+  select a service. When the terminal reports a quota limit, this option moves near the top of the menu.
+- With an AI connection saved in **Auto Input**, the model receives recent output at switch time
+  and summarizes **completed work** and **next steps**. Manual switches use the previewed excerpt.
+  New reservations use the log at launch and include the rule goal when linked to Auto Input.
+  Handoffs share the hourly summary budget. If the budget runs out or summarization fails,
+  the next agent still receives the log.
 - Right-click menu for links, clipboard, find, font size, split, broadcast, moving panes,
   copying the path or the agent resume command, restart and close. It also opens over TUIs that
   capture the mouse; `Shift`+right-click sends the click to the app instead
@@ -214,7 +221,7 @@ level, where the work actually runs:
   (or all of them) and presses Enter when `submit` is enabled. **Protected mode is opt-in** in the
   rule editor: password prompts and unsent input hold the rule, and AI-written text waits for
   approval. You can approve the exact text, reject that turn, see when a hold clears, or turn
-  protection off again. Legacy delegated rules send directly except for high-risk and sensitive inputs. “When a response finishes” uses Claude Code session state, Codex session
+  protection off again. Legacy delegated rules send directly except for high-risk and sensitive inputs. With protection off, **Send now** reconciles a conflict with the latest active rule and targets, then retries once; if another rule is writing, the request stays queued until the terminal is free. “When a response finishes” uses Claude Code session state, Codex session
   records, or the OpenCode plugin signal. With “Only while an AI CLI runs”, it also checks that the
   selected CLI still takes input; an exiting, suspended, or background CLI is not sent text. One-off
   scheduled shell commands still run only when the shell alone takes input.
@@ -581,11 +588,16 @@ x86_64, Linux x86_64. Lockfiles are committed; CI uses `npm ci` and `cargo --loc
 npm ci
 npm run tauri dev                            # stage a debug daemon, start Vite and the app
 
+npx playwright install chromium webkit       # once per machine, for the browser UI tests
 npm run typecheck && npm run test:unit       # TS + vitest unit tests
 npm run test:mission-ui                      # Playwright mission UI tests against a mock daemon
+npm run test:terminal-ui                     # Terminal UI in Chromium and WebKit against a mock daemon
+IYAGI_TEST_DAEMON=1 IYAGI_FIXTURE="$PWD/target/debug/term-fixture" \
+  npm run test:terminal-ui                 # Optional: real daemon and PTY fixture
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo build -p iyagi-termd -p term-fixture --locked
 python3 scripts/smoke_e2e.py                 # E2E smoke against the real daemon binary
 python3 docs/orchestration/verify_spec.py    # mission spec asset/link checks
 npm run tauri build                          # bundle the app

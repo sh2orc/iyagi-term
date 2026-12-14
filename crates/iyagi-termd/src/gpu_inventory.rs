@@ -233,6 +233,36 @@ mod tests {
     }
 
     #[test]
+    fn real_nvidia_smi_inventory_is_used_when_driver_and_gpu_are_available() {
+        let skip = |reason: &str| {
+            assert!(
+                std::env::var_os("IYAGI_REQUIRE_GPU").is_none(),
+                "{reason}; IYAGI_REQUIRE_GPU=1"
+            );
+            eprintln!("SKIP real NVIDIA inventory: {reason}");
+        };
+        let Some(inventory) = system_inventory() else {
+            skip("no nvidia-smi executable in the standard Linux locations");
+            return;
+        };
+        let Some(devices) = inventory.devices() else {
+            skip("nvidia-smi did not return a usable inventory");
+            return;
+        };
+        if devices.is_empty() {
+            skip("the NVIDIA driver reports no GPUs");
+            return;
+        }
+        for device in devices {
+            assert!(valid_gpu_uuid(&device), "invalid driver UUID: {device}");
+            assert_eq!(
+                inventory.cuda_visible_device(&device).as_deref(),
+                Some(device.as_str())
+            );
+        }
+    }
+
+    #[test]
     fn fake_smi_empty_failure_and_invalid_output_are_distinct() {
         let (_dir, empty) = fake_smi("exit 0");
         assert_eq!(empty.devices(), Some(vec![]));

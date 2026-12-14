@@ -13,7 +13,7 @@ import { makeLeaf } from "../terminal/splitTree";
 import { t } from "../../i18n";
 import { publishTransportStatus, resetTransportFeedForTests } from "../daemon/transportFeed";
 import { defaultForm } from "./automationForm";
-import { BACKGROUND_REFRESH_MS, beginFieldMutation, changeRuleStatus, forgetFailureNotices, pauseAllActiveRules, pollAutomation, regenerateReview, resumeAllPausedRules, startAutomationSync, submitReview, useAutomationStore } from "./automationStore";
+import { BACKGROUND_REFRESH_MS, beginFieldMutation, changeRuleStatus, confirmProviderPause, forgetFailureNotices, pauseAllActiveRules, pollAutomation, regenerateReview, resumeAllPausedRules, startAutomationSync, submitReview, useAutomationStore } from "./automationStore";
 
 const EMPTY: AutomationListResult = { rules: [], history: [] };
 
@@ -51,7 +51,7 @@ async function settle(): Promise<void> {
 const initialTabs = useWorkbenchStore.getState().tabs;
 
 afterEach(() => {
-  useAutomationStore.setState({ rules: [], reviewSyncRequired: false, reviewRequests: [], fieldMutations: [], regenerations: [], pauseFailures: new Map(), history: [], loaded: false, unsupported: false, error: null });
+  useAutomationStore.setState({ rules: [], reviewSyncRequired: false, reviewRequests: [], fieldMutations: [], regenerations: [], pauseFailures: new Map(), providerPaused: false, providerRevision: null, ruleStatusFilter: "all", ruleSort: "priority", history: [], loaded: false, unsupported: false, error: null });
   useNotificationStore.setState({ items: [], panelOpen: false });
   useWorkbenchStore.setState({ toast: null, panes: {}, tabs: initialTabs });
   vi.useRealTimers();
@@ -388,6 +388,25 @@ describe("useAutomationStore.refresh", () => {
 });
 
 describe("startAutomationSync", () => {
+  it("백그라운드에서 전체 일시정지를 읽고 낮은 revision의 늦은 응답은 버린다", async () => {
+    useWorkbenchStore.setState({ page: "terminal" });
+    const h = harness();
+    let report = { revision: 4, paused: true, providers: [], recent: [] };
+    h.client.automationProviders = vi.fn(async () => structuredClone(report));
+    const stop = startAutomationSync(h.client);
+    try {
+      await settle();
+      expect(useAutomationStore.getState()).toMatchObject({ providerPaused: true, providerRevision: 4 });
+      report = { revision: 5, paused: false, providers: [], recent: [] };
+      h.emit({ change: "updated" });
+      await settle();
+      expect(useAutomationStore.getState()).toMatchObject({ providerPaused: false, providerRevision: 5 });
+      confirmProviderPause({ revision: 4, paused: true });
+      expect(useAutomationStore.getState()).toMatchObject({ providerPaused: false, providerRevision: 5 });
+    } finally {
+      stop();
+    }
+  });
   it.each(["draft", "sensitive"] as const)(
     "승인 응답 후 전송 확인 중 새로고침은 과거 승인을 차단하고 안전한 입력만 복구한다 (%s)", async scenario => {
       const tab = new EventTarget();

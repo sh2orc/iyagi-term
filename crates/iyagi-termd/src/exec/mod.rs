@@ -88,6 +88,10 @@ pub enum ExecError {
     /// not committed until termination is confirmed: by the group watcher's
     /// finalize, or for a failed launch by native recovery itself
     /// (02-engine.md: no lease release before the confirmed exit).
+    ///
+    /// `force_errors` counts Force calls that returned an error. Zero does
+    /// not prove that every signal arrived: a backend may only log a failed
+    /// delivery to one member (see `ResourcePlatform::terminate_owned`).
     #[error(
         "exec {exec_id} stopped with stranded group members (is_empty errors: {empty_errors}, force errors: {force_errors}); the reservation is retained until their exit is confirmed"
     )]

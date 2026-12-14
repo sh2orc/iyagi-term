@@ -94,6 +94,64 @@ pub(crate) fn screen_block(screen: &str) -> Option<&'static str> {
     None
 }
 
+/// FULL ACCESS가 승인 메뉴에 보낼 답. 빈 문자열이면 Enter만 친다(커서가 이미 "예"를
+/// 가리키는 메뉴). 화면이 승인 메뉴가 아니면 `None`.
+pub(crate) fn approval_answer(screen: &str) -> Option<&'static str> {
+    if screen_block(screen) != Some("approval-pending") {
+        return None;
+    }
+    let lower = normalize(screen);
+    // 전통적인 y/n 물음 — 기본값(대문자)과 무관하게 "y"로 답한다.
+    if [
+        "(y/n",
+        "[y/n",
+        "(yes/no",
+        "[yes/no",
+        "(y or n)",
+        "[y or n]",
+        "(yes or no)",
+        "[yes or no]",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return Some("y");
+    }
+    // 선택지에 단축키가 적혀 있다(Codex의 "Yes, proceed (y)").
+    if lower
+        .lines()
+        .any(|line| line.contains("yes") && line.contains("(y)"))
+    {
+        return Some("y");
+    }
+    // 커서 표식 뒤에는 번호가 붙을 수 있다("❯ 1. Yes").
+    let cursor_on = |word: &str| {
+        ["❯ ", "› ", "▸ "].iter().any(|cursor| {
+            lower.match_indices(cursor).any(|(start, _)| {
+                let rest = lower[start + cursor.len()..]
+                    .trim_start()
+                    .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')')
+                    .trim_start();
+                rest.starts_with(word)
+            })
+        })
+    };
+    // 커서가 이미 "예"를 가리킨다 — Enter만으로 충분하다.
+    if cursor_on("yes") {
+        return Some("");
+    }
+    // 번호가 붙은 "1. Yes" — 첫 선택지(예)를 고른다.
+    if lower.contains("1. yes") {
+        return Some("1");
+    }
+    // 커서가 "아니오"를 가리킨다 — Enter는 거절이므로 y를 친다.
+    if cursor_on("no") {
+        return Some("y");
+    }
+    // 허용/거부·승인/거절이 함께 보이는 메뉴 — 기본 선택을 Enter로 받아들인다.
+    Some("")
+}
+
 /// 소문자(ASCII) + 둥근 따옴표를 곧은 따옴표로.
 fn normalize(screen: &str) -> String {
     screen
@@ -241,6 +299,41 @@ mod tests {
             screen_block("Overwrite?\n  Yes\n› No"),
             Some("approval-pending")
         );
+    }
+
+    #[test]
+    fn full_access_answers_the_menu_shape_it_sees() {
+        // 커서가 "예"를 가리키면 Enter만.
+        assert_eq!(
+            approval_answer("Do you want to proceed?\n❯ 1. Yes\n  2. No"),
+            Some("")
+        );
+        // 선택지에 단축키가 적혀 있으면 그 키.
+        assert_eq!(
+            approval_answer("Would you like to run the following command?\n$ cargo publish\n› 1. Yes, proceed (y)\n2. No, and tell Codex what to do differently (esc)"),
+            Some("y")
+        );
+        // 전통적인 y/n 물음은 기본값과 무관하게 y.
+        assert_eq!(approval_answer("Delete 3 files? (y/N)"), Some("y"));
+        assert_eq!(approval_answer("Overwrite config? [Y/n]"), Some("y"));
+        // 번호가 붙은 메뉴는 1.
+        assert_eq!(
+            approval_answer("Apply the migration?\n  1. Yes\n❯ 2. No"),
+            Some("1")
+        );
+        // 커서가 "아니오"만 가리키면 Enter(거절) 대신 y.
+        assert_eq!(approval_answer("Overwrite?\n  Yes\n› No"), Some("y"));
+        // 허용/거부 메뉴는 기본 선택을 Enter로.
+        assert_eq!(
+            approval_answer("△ Permission required\nAllow once  Allow always  Reject"),
+            Some("")
+        );
+        // 승인 메뉴가 아니면 답하지 않는다 — 암호 입력 칸도 아니다.
+        assert_eq!(
+            approval_answer("● I finished phase 1. Shall I continue with phase 2?"),
+            None
+        );
+        assert_eq!(approval_answer("Password:"), None);
     }
 
     #[test]

@@ -12,7 +12,7 @@ import type { TerminalRegistry } from "../terminal/registry";
 import { createVisibleTicker } from "../visibleTicker";
 import type { AutomationPageClient } from "./AutomationPage";
 import { auditText } from "./auditMask";
-import { useAutomationStore } from "./automationStore";
+import { useAutomationStore, type AutomationReviewDraft } from "./automationStore";
 import { useDraftFocusRecovery } from "./draftReviewFocus";
 import "./automationDraftReview.css";
 
@@ -27,6 +27,7 @@ const labels = {
     hint: "현재 커서에 한 줄만 넣습니다. Enter는 보내지 않으며 자동 입력은 계속 꺼져 있습니다.",
     invalid: "제어 문자와 줄바꿈 없이 한 줄로 입력하세요 (최대 4,096바이트).",
     stale: "터미널이나 초안이 바뀌어 적용할 수 없습니다. 터미널을 확인하세요.",
+    gone: "이 초안은 더 이상 이 규칙의 현재 초안이 아닙니다. 다른 창에서 적용·버렸거나 규칙이 바뀌었습니다. 이 창을 닫고 목록에서 최신 상태를 확인하세요.",
     renew: "새 초안 요청",
     renewHint: "같은 터미널의 현재 상태로 다시 작성합니다. 기존 초안과 편집 내용은 대체되며 자동 입력은 꺼져 있습니다.",
     refused: "새 초안을 요청할 수 없습니다. 터미널 연결과 규칙 상태를 확인하세요. 편집 내용은 이 창에 남아 있습니다.",
@@ -38,6 +39,20 @@ const labels = {
     checking: "적용 기록을 확인하는 중…",
     recorded: "원래 터미널에 적용한 기록이 있습니다. Enter를 보내지 않았습니다. 다시 입력하지 않았습니다.",
     unknown: "처리 결과를 확인하지 못했습니다. 다시 입력하기 전에 터미널을 확인하세요.",
+    rejected: (detail: string) => `적용하지 않았습니다. 터미널에는 아무것도 입력되지 않았습니다. 같은 초안으로 다시 시도할 수 있습니다. (사유: ${detail})`,
+    guardTail: "터미널에는 아무것도 입력되지 않았습니다. 같은 초안으로 다시 시도할 수 있습니다.",
+    guard: {
+      "approval-pending": "터미널에 승인·선택 메뉴가 떠 있어 적용하지 않았습니다. 먼저 그 메뉴에 답하세요.",
+      "secret-prompt": "터미널이 비밀번호·암호 입력을 기다려 적용하지 않았습니다. 먼저 입력하세요.",
+      "agent-waiting": "에이전트가 확인을 기다려 적용하지 않았습니다. 먼저 답하세요.",
+      "unsent-input": "입력 줄에 아직 보내지 않은 글이 있어 적용하지 않았습니다. 그 줄을 보내거나 지운 뒤 다시 시도하세요.",
+      "user-typing": "방금 입력한 키가 있어 적용하지 않았습니다. 잠시 뒤 다시 시도하세요.",
+      "cooldown": "같은 터미널에 방금 보낸 것이 있어 적용하지 않았습니다. 잠시 뒤 다시 시도하세요.",
+      "other-writer": "같은 터미널을 다른 규칙이 쓰는 중이라 적용하지 않았습니다. 잠시 뒤 다시 시도하세요.",
+      "guard-suspended": "이 터미널은 자동 입력이 일시 정지되어 적용하지 않았습니다.",
+      "initializing": "터미널 상태를 아직 읽지 못해 적용하지 않았습니다. 잠시 뒤 다시 시도하세요.",
+      "session-gone": "터미널이 없어 적용하지 않았습니다.",
+    } as Record<string, string>,
     apply: "입력줄에 적용", discard: "초안 버리기", close: "닫기", back: "편집 취소", busy: "처리 중…",
     applied: "입력줄에 적용했습니다. Enter를 보내지 않았습니다. 터미널에서 확인하세요.",
     discarded: "초안을 버렸습니다. 터미널에 입력하지 않았습니다.",
@@ -50,6 +65,7 @@ const labels = {
     hint: "Insert one line at the cursor without sending Enter. Automatic input stays off.",
     invalid: "Use a single line without control characters (up to 4,096 bytes).",
     stale: "The terminal or draft changed. Check the terminal before continuing.",
+    gone: "This draft is no longer the current draft for this rule. Another window applied or discarded it, or the rule changed. Close this dialog and check the list.",
     renew: "Request new draft",
     renewHint: "Use the current state of this terminal. This replaces the draft and edits. Automatic input stays off.",
     refused: "Could not request a new draft. Check the terminal connection and rule. Your edits remain in this dialog.",
@@ -61,10 +77,29 @@ const labels = {
     checking: "Checking insert receipt…",
     recorded: "Inserted into the original terminal without Enter. Nothing was sent again.",
     unknown: "Result unconfirmed. Check the terminal before typing again.",
+    rejected: (detail: string) => `Not inserted. Nothing reached the terminal. You can try the same draft again. (Reason: ${detail})`,
+    guardTail: "Nothing reached the terminal. You can try the same draft again.",
+    guard: {
+      "approval-pending": "Not inserted: an approval or choice menu is open in the terminal. Answer it first.",
+      "secret-prompt": "Not inserted: the terminal is waiting for a password or passphrase. Enter it first.",
+      "agent-waiting": "Not inserted: the agent is waiting for your confirmation. Answer it first.",
+      "unsent-input": "Not inserted: the input line still has unsent text. Send or clear that line, then try again.",
+      "user-typing": "Not inserted: you just typed into this terminal. Try again in a moment.",
+      "cooldown": "Not inserted: something was just sent to this terminal. Try again in a moment.",
+      "other-writer": "Not inserted: another rule is writing to this terminal. Try again in a moment.",
+      "guard-suspended": "Not inserted: automatic input is suspended for this terminal.",
+      "initializing": "Not inserted: the terminal state has not been read yet. Try again in a moment.",
+      "session-gone": "Not inserted: this terminal no longer exists.",
+    } as Record<string, string>,
     apply: "Insert into input line", discard: "Discard draft", close: "Close", back: "Cancel edits", busy: "Working…",
     applied: "Inserted without sending Enter. Check the terminal.", discarded: "Draft discarded. Nothing was inserted.",
   },
 };
+
+/// 가드가 보낸 사유를 사람 문장으로 풀어 쓴 것(없는 사유면 `null` — 원문 코드를 그대로 보인다).
+function guardReason(reason: string, copy: (typeof labels)[keyof typeof labels]) {
+  return Object.prototype.hasOwnProperty.call(copy.guard, reason) ? copy.guard[reason] : null;
+}
 
 export function reviewedDraftStatus(code: string | null | undefined, language: keyof typeof labels) {
   const copy = labels[language];
@@ -77,7 +112,7 @@ export function reviewedDraftStatus(code: string | null | undefined, language: k
   }
 }
 
-export function captureDraft(rule: AutomationRuleSnapshot | undefined, sessionId: string, registry?: TerminalRegistry) {
+export function captureDraft(rule: AutomationRuleSnapshot | undefined, sessionId: string, registry?: TerminalRegistry): AutomationReviewDraft | null {
   const target = rule?.targets.find(t => t.session_id === sessionId);
   if (!rule?.rule_revision || rule.status !== "paused" || target?.reason_code !== "cli-draft"
     || !target.draft_id || !target.draft_preview || auditText(target.draft_preview) === "[redacted]") return null;
@@ -101,12 +136,14 @@ function validLine(text: string) {
       || (c >= "\u2028" && c <= "\u202e") || (c >= "\u2066" && c <= "\u2069"));
 }
 
-export function AutomationDraftReview({ draft, rules, client, label, onClose }: {
+export function AutomationDraftReview({ draft, rules, client, label, onClose, onEdit }: {
   draft: Review;
   rules: readonly AutomationRuleSnapshot[];
   client: AutomationPageClient | null;
   label: string;
   onClose: () => void;
+  /** 편집 내용이 바뀔 때마다 알린다 — 화면을 떠났다가 돌아와도 고친 내용을 그대로 다시 연다. */
+  onEdit?: (text: string) => void;
 }) {
   const { t, language } = useI18n();
   const copy = labels[language];
@@ -121,9 +158,11 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
   const locked = useRef(false);
   const checking = useRef(false);
   const title = useId();
-  const [text, setText] = useState(draft.original);
+  // 화면을 떠났다가 돌아온 경우 고쳐 둔 내용을 이어 받는다(없으면 원본).
+  const [text, setText] = useState(draft.text ?? draft.original);
   const [confirmation, setConfirmation] = useState<DraftConfirmation | null>(null);
-  const [outcome, setResult] = useState<"busy" | "checking" | "recorded" | "uncertain" | "retry" | "unknown" | "applied" | "discarded" | "requested" | "refused" | "stale" | null>(null);
+  const [outcome, setResult] = useState<"busy" | "checking" | "recorded" | "uncertain" | "retry" | "unknown" | "applied" | "discarded" | "requested" | "refused" | "rejected" | "stale" | null>(null);
+  const [rejection, setRejection] = useState("");
   const { rule_id, session_id, expected_rule_revision, draft_id } = draft;
   const rule = rules.find(r => r.rule_id === rule_id);
   const target = rule?.targets.find(t => t.session_id === session_id);
@@ -141,7 +180,11 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
   const sensitive = text === "[redacted]";
   const valid = !sensitive && validLine(text);
   const fieldError = valid ? null : sensitive ? t("automation.fields.sensitive") : copy.invalid;
-  const notice = result ? copy[result] : stale ? copy.stale : valid ? copy.hint : null;
+  // 초안이 더 이상 데몬의 현재 초안이 아니면(다른 창의 적용·버리기, 규칙 변경) 새 초안 요청도 버리기도 할 수 없다.
+  // "터미널을 확인하세요"만으로는 무엇을 해야 할지 알 수 없으므로 원인과 다음 행동을 따로 알린다.
+  const guardNotice = result === "rejected" ? guardReason(rejection, copy) : null;
+  const notice = result === "rejected" ? (guardNotice ? `${guardNotice} ${copy.guardTail}` : copy.rejected(rejection))
+    : result ? copy[result] : !current ? copy.gone : stale ? copy.stale : valid ? copy.hint : null;
   const showDiff = valid && text !== draft.original;
   const settled = result === "recorded" || result === "applied" || result === "discarded" || result === "requested";
   const busy = result === "busy" || result === "checking";
@@ -242,15 +285,28 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
       });
       setResult(action === "regenerate" ? "requested" : apply ? "applied" : "discarded");
     } catch (error) {
-      const code = (error as { code?: string } | null)?.code;
-      const refused = code === "REVISION_CONFLICT";
-      // Missing RPC reply is recoverable with the same draft. A possibly
+      const failure = error as { code?: string; details?: { reason_code?: string } } | null;
+      const code = failure?.code;
+      const reason = failure?.details?.reason_code ?? "";
+      // A guard refusal is not a stale draft: nothing reached the terminal and the
+      // person can resolve it, so name what to handle first instead of "stale".
+      const guarded = apply && code === "REVISION_CONFLICT" && guardReason(reason, copy) !== null;
+      const refused = code === "REVISION_CONFLICT" && !guarded;
+      // Every coded reply except INPUT_OUTCOME_UNKNOWN is a refusal before the
+      // PTY write (draft.rs; docs 10 §8), so nothing reached the terminal and
+      // the same draft can be sent again. A missing RPC reply and transport
+      // codes stay unconfirmed but idempotent on the server. A possibly
       // partial PTY write (INPUT_OUTCOME_UNKNOWN) must never be replayed.
-      const retry = apply && (!code || code === "BUSY" || code === "DAEMON_UNAVAILABLE" || code === "TIMEOUT");
-      locked.current = !refused && !retry;
+      const uncertain = apply && code === "INPUT_OUTCOME_UNKNOWN";
+      const retry = apply && !uncertain && (!code || code === "BUSY" || code === "DAEMON_UNAVAILABLE" || code === "TIMEOUT");
+      const rejected = apply && !uncertain && !retry && !refused;
+      locked.current = apply ? uncertain : !refused;
       if (retry) setResult("retry");
-      else if (apply && !refused) setResult("uncertain");
-      else setResult(!refused ? "unknown" : action === "regenerate" ? "refused" : "stale");
+      else if (uncertain) setResult("uncertain");
+      else if (rejected) {
+        setRejection(reason || code || "");
+        setResult("rejected");
+      } else setResult(!refused ? "unknown" : action === "regenerate" ? "refused" : "stale");
     } finally {
       void useAutomationStore.getState().refresh(client);
     }
@@ -295,11 +351,11 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
               event.preventDefault();
               field.setSelectionRange(field.value.length, field.value.length);
             }}
-            onChange={e => setText(auditText(e.target.value))} />
+            onChange={e => { const next = auditText(e.target.value); setText(next); onEdit?.(next); }} />
         </label>
         {!unconfirmed && text !== draft.original && <div>{copy.changed} <button type="button" disabled={busy}
           aria-controls={title + "-edit"} aria-details={title + "-comparison"}
-          onClick={() => { setText(draft.original); editor.current?.focus(); }}>{copy.restore}</button></div>}
+          onClick={() => { setText(draft.original); onEdit?.(draft.original); editor.current?.focus(); }}>{copy.restore}</button></div>}
       </>}
       <p ref={status} tabIndex={busy ? 0 : -1} id={title + "-status"} role="status" aria-live="polite" aria-atomic="true">
         {notice}
@@ -309,7 +365,7 @@ export function AutomationDraftReview({ draft, rules, client, label, onClose }: 
       {helpOrigin && <p role="note" id={title + "-help"} aria-label={copy.help}>{copy.helpText}</p>}
       <footer>
         <button type="button" disabled={busy} aria-keyshortcuts={helpOrigin || busy ? undefined : "Escape"}
-          onClick={close}>{settled || unconfirmed ? copy.close : copy.back}</button>
+          onClick={close}>{settled || unconfirmed || !current ? copy.close : copy.back}</button>
         {result === "uncertain" && <button type="button" disabled={!client}
           aria-describedby={title + "-status"} onClick={() => void checkReceipt()}>{copy.check}</button>}
         {canRetry && <button ref={applyButton} type="button" aria-describedby={showDiff ? `${title}-status ${title}-after` : title + "-status"}

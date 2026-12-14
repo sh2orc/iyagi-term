@@ -63,6 +63,7 @@ export function IntegrationPanel(): JSX.Element {
     <>
       <AutonomyToggle kind="claude" description />
       <AutonomyToggle kind="codex" description />
+      <AutomationFullAccessToggle />
       <section className="integration-block" data-setting-id="codexUsage">
         <h2>{t("settings.item.codexUsage.label")}</h2>
         <p>{t("settings.item.codexUsage.description")}</p>
@@ -100,6 +101,29 @@ export function IntegrationPanel(): JSX.Element {
         fallbackCommand="iyagi-termd hook --agent codex"
       />
     </>
+  );
+}
+
+/**
+ * 새 자동 입력 규칙의 FULL ACCESS 기본값. 규칙 하나를 고치는 자리가 아니라 "앞으로 만들 규칙이
+ * 어디서 시작하는지"만 정한다 — 저장된 규칙의 `spec.full_access`는 언제나 그 규칙이 이긴다.
+ */
+function AutomationFullAccessToggle(): JSX.Element {
+  const { t } = useI18n();
+  const id = useId();
+  const checked = usePreferences((s) => s.automationFullAccess);
+  const setValue = usePreferences((s) => s.setAutomationFullAccess);
+  const setting = "automationFullAccess";
+  return (
+    <div className="cli-autonomy" data-setting-id={setting}>
+      <label className="cli-autonomy-label" htmlFor={id}>
+        <input id={id} type="checkbox" checked={checked}
+          aria-describedby={`${id}-description`}
+          onChange={(e) => setValue(e.target.checked)} />
+        <span>{t(`settings.item.${setting}.label`)}</span>
+      </label>
+      <p id={`${id}-description`} className="muted">{t(`settings.item.${setting}.description`)}</p>
+    </div>
   );
 }
 

@@ -442,7 +442,8 @@ export function TabItem({
         data-tab-id={tab.id}
         aria-selected={active}
         title={tabTooltip}
-        tabIndex={renaming ? -1 : 0}
+        // 로빙 tabIndex: 탭 막대의 Tab 정지점은 활성 탭 하나다(좌우 화살표·Home/End는 Workbench의 tablist가 옮긴다).
+        tabIndex={renaming || !active ? -1 : 0}
         onClick={renaming ? undefined : onSelect}
         // 누른 채 움직이면 끌기(순서 바꾸기·합치기) — 임계값 전에 떼면 위의 클릭 그대로다.
         onPointerDown={renaming ? undefined : onLayoutDragStart}

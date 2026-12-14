@@ -1,0 +1,140 @@
+# Builds a macOS release from a protected tag. Procedure, required settings and how to
+# verify the result: docs/security/ci-release-controls.md.
+#
+# Started by hand on the tag (`gh workflow run release.yml --ref v1.2.3`) and it stops at a
+# DRAFT release: publishing stays a person's decision. The jobs are split so that no job has
+# both untrusted build code and something worth stealing:
+#   build  runs npm/cargo code   no secrets, read-only token, no cache
+#   sign   has the Apple secrets runs only scripts/sign-notarize-macos.sh, after approval
+#   draft  may write releases    runs no repository code
+# Actions are pinned to commits: a moved tag must not reach the signing job.
+name: release
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  preflight:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Tag, versions, main ancestry, green CI, and a protected `release` environment.
+      - run: node scripts/repo-guard.mjs release
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  build:
+    needs: preflight
+    runs-on: macos-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.98.0 --profile minimal --no-self-update && rustup default 1.98.0
+      - run: npm ci
+      # A separate target directory: with the daemon already in target/release, tauri-build
+      # cannot replace it on the hosted macOS image ("Operation not permitted").
+      - name: Build and stage the daemon
+        run: CARGO_TARGET_DIR="$PWD/target/daemon" npm run build:stage-daemon
+      - run: >
+          npm run tauri -- build --bundles app
+          --config '{"build":{"beforeBuildCommand":"npm run build:frontend"}}'
+      # tar keeps the executable bits; the artifact zip does not.
+      - run: tar -C target/release/bundle/macos -cf app.tar "IYAGI Term.app"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-app
+          path: app.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-app
+      - run: tar -xf app.tar
+      - name: Sign, notarize and staple
+        env:
+          P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          trap 'security delete-keychain "$keychain" || true; rm -f "$RUNNER_TEMP"/cert.p12 "$RUNNER_TEMP"/api.p8' EXIT
+          password=$(openssl rand -hex 24)
+          printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          printf '%s' "$API_KEY_P8" > "$RUNNER_TEMP/api.p8"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -t 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain"
+          SIGN_IDENTITY=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p')
+          export SIGN_IDENTITY
+          export NOTARY_ARGS="--key $RUNNER_TEMP/api.p8 --key-id $API_KEY_ID --issuer $API_ISSUER_ID"
+          unset P12_BASE64 P12_PASSWORD API_KEY_P8
+          scripts/sign-notarize-macos.sh "IYAGI Term.app" "IYAGI.Term_${GITHUB_REF_NAME#v}_aarch64.dmg"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-dmg
+          path: IYAGI.Term_*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    needs: sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-dmg
+      # Signed provenance in the public Sigstore log: the hash no longer lives only
+      # next to the installer it describes.
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: IYAGI.Term_*.dmg
+      - run: |
+          set -euo pipefail
+          sha256sum IYAGI.Term_*.dmg | tee SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" IYAGI.Term_*.dmg SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --title "IYAGI Terminal ${GITHUB_REF_NAME#v}" \
+            --notes "Draft. Verify the attestation and add the notes from RELEASE.md before publishing."
+        env:
+          GH_TOKEN: ${{ github.token }}

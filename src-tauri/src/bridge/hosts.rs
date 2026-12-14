@@ -410,13 +410,8 @@ mod tests {
         let path = dir.path().join("hosts.json");
         let original = entry();
         write_entries(&path, std::slice::from_ref(&original)).unwrap();
-        let (next, others, keep_name) = prepare_entry(
-            &path,
-            original.host_id,
-            "100.64.1.2:47391".into(),
-            None,
-        )
-        .unwrap();
+        let (next, others, keep_name) =
+            prepare_entry(&path, original.host_id, "100.64.1.2:47391".into(), None).unwrap();
         assert!(keep_name && others.is_empty());
         assert_eq!(next.name, original.name);
         assert_eq!(next.color, original.color);

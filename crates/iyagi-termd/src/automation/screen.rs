@@ -126,7 +126,30 @@ impl Stripper {
     /// `bytes`를 해석해 보이는 글자를 `out`에 덧붙인다.
     pub(crate) fn feed(&mut self, bytes: &[u8], out: &mut String) -> Feed {
         let mut feed = Feed::default();
-        for &b in bytes {
+        let mut at = 0;
+        while at < bytes.len() {
+            if self.state == State::Ground && self.utf8.is_empty() {
+                // 평범한 ASCII 글자(공백 포함) 구간은 한 번에 붙인다 — 글자마다 상태를
+                // 따지고 한 글자씩 넣던 비용이 사라진다. 결과는 글자마다 넣을 때와 같다
+                // (공백은 화면을 바꾼 것이 아니다).
+                let start = at;
+                while at < bytes.len() && (0x20..=0x7e).contains(&bytes[at]) {
+                    at += 1;
+                }
+                if at > start {
+                    let run = &bytes[start..at];
+                    // ASCII만 있으므로 항상 유효한 UTF-8이다.
+                    if let Ok(text) = std::str::from_utf8(run) {
+                        out.push_str(text);
+                    }
+                    if run.iter().any(|&b| b != b' ') {
+                        feed.visible = true;
+                    }
+                    continue;
+                }
+            }
+            let b = bytes[at];
+            at += 1;
             match self.state {
                 State::Ground => self.ground(b, out, &mut feed),
                 State::Escape => self.escape(b, out),
@@ -293,6 +316,47 @@ pub(crate) fn trim_front(text: &mut String, max: usize) {
     text.drain(..cut);
 }
 
+/// 뒤에서 `max` 바이트만 남기는 문자열. 앞에서 잘라 내는 대신 시작 위치만 옮기고,
+/// 버린 앞부분이 남은 부분만큼 쌓였을 때만 실제로 당긴다 — 출력 청크마다 `max`
+/// 바이트를 옮기던 비용이 사라진다. 남은 글자와 길이는 `trim_front`와 같다.
+#[derive(Debug, Clone, Default)]
+struct Tail {
+    buf: String,
+    head: usize,
+}
+
+impl Tail {
+    /// 남은 글자.
+    fn as_str(&self) -> &str {
+        &self.buf[self.head..]
+    }
+
+    fn push_str(&mut self, text: &str) {
+        self.buf.push_str(text);
+    }
+
+    fn trim_front(&mut self, max: usize) {
+        if self.buf.len() - self.head <= max {
+            return;
+        }
+        let mut cut = self.buf.len() - max;
+        while !self.buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        self.head = cut;
+        // 당김은 버린 앞부분이 남은 부분만큼 쌓였을 때만 — 글자당 한 번 옮긴다.
+        if self.head >= self.buf.len() - self.head {
+            self.buf.drain(..self.head);
+            self.head = 0;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.head = 0;
+    }
+}
+
 /// 대신 입력해 터미널에 닿은 것(`SessionWatch::on_delivered`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Typed {
@@ -324,9 +388,9 @@ pub(crate) struct SessionWatch {
     /// 마지막 사용자 입력·자동 입력 뒤에 보인 글자(화면 끝 근사).
     screen: String,
     /// 엔진이 아직 훑지 않은 새 글자.
-    fresh: String,
+    fresh: Tail,
     /// 최근에 보인 글자(AI가 다음 지시를 쓸 때의 문맥 — 입력해도 비우지 않는다).
-    context: String,
+    context: Tail,
     /// Only the masked, condensed manual preview for this exact visible output.
     pub(super) preview: Option<Arc<super::context::OutputCache>>,
     /// Absolute byte position in the visible stream, independent of ring trimming.
@@ -468,6 +532,8 @@ pub(crate) struct WatchFacts {
     pub agent_status: Option<String>,
     /// 화면 끝이 승인 메뉴·비밀 입력처럼 보이면 그 이유.
     pub screen_block: Option<&'static str>,
+    /// FULL ACCESS가 지금 화면의 승인 메뉴에 보낼 답(빈 문자열이면 Enter만).
+    pub approval_answer: Option<&'static str>,
     pub kimi_quota_blocked: bool,
     /// 입력 줄에 치다 만 글이 남아 있다(사람의 초안·Enter가 먹히지 않은 지난 보냄).
     pub line_dirty: bool,
@@ -484,8 +550,8 @@ impl SessionWatch {
             workload_id,
             stripper: Stripper::default(),
             screen: String::new(),
-            fresh: String::new(),
-            context: String::new(),
+            fresh: Tail::default(),
+            context: Tail::default(),
             preview: None,
             context_end: 0,
             evidence: Arc::new(AtomicU64::new(0)),
@@ -572,7 +638,7 @@ impl SessionWatch {
             .is_some_and(|at| now_ms.saturating_sub(at) < RESIZE_SETTLE.as_millis() as u64);
         if !settling {
             self.fresh.push_str(text);
-            trim_front(&mut self.fresh, FRESH_MAX);
+            self.fresh.trim_front(FRESH_MAX);
             if feed.visible {
                 self.last_output_ms = Some(now_ms);
                 if text.lines().any(|line| !status_line(line)) {
@@ -585,7 +651,7 @@ impl SessionWatch {
                 self.context.push_str(&self.pending_layout);
                 self.pending_layout.clear();
                 self.context.push_str(text);
-                trim_front(&mut self.context, CONTEXT_MAX);
+                self.context.trim_front(CONTEXT_MAX);
             } else {
                 self.pending_layout.push_str(text);
                 trim_front(&mut self.pending_layout, CARRY_MAX);
@@ -596,7 +662,7 @@ impl SessionWatch {
 
     /// 최근에 보인 글자(제어 시퀀스를 걷어 낸 근사 — 오래된 것이 앞).
     pub(crate) fn context(&self) -> &str {
-        &self.context
+        self.context.as_str()
     }
 
     /// 크기 기록. 세션의 첫 기록(처음 크기)과 같은 크기로의 기록은 앱의
@@ -880,7 +946,7 @@ impl SessionWatch {
     pub(crate) fn take_facts(&mut self, with_screen: bool) -> WatchFacts {
         let mut scan_text = std::mem::take(&mut self.carry);
         let carry_len = scan_text.len();
-        scan_text.push_str(&self.fresh);
+        scan_text.push_str(self.fresh.as_str());
         self.fresh.clear();
         // 다음 틱을 위한 끝부분.
         let mut carry = scan_text.clone();
@@ -925,6 +991,11 @@ impl SessionWatch {
             agent_status: self.agent_status.clone(),
             screen_block: if with_screen {
                 self.screen_block()
+            } else {
+                None
+            },
+            approval_answer: if with_screen {
+                guard::approval_answer(&self.screen)
             } else {
                 None
             },
@@ -1659,5 +1730,118 @@ mod tests {
         assert!(w.typed_unsent && w.line_dirty);
         w.on_client_input(3_000, b"\x15");
         assert!(!w.typed_unsent && !w.line_dirty);
+    }
+
+    /// 글자마다 상태를 따지는 기준 구현 — 평문 구간을 한 번에 붙이는 `Stripper::feed`가
+    /// 이것과 같은 글자·같은 `Feed`·같은 다음 상태를 남겨야 한다.
+    fn feed_per_byte(stripper: &mut Stripper, bytes: &[u8], out: &mut String) -> Feed {
+        let mut feed = Feed::default();
+        for &b in bytes {
+            match stripper.state {
+                State::Ground => stripper.ground(b, out, &mut feed),
+                State::Escape => stripper.escape(b, out),
+                State::EscapeIntermediate => {
+                    if !(0x20..=0x2f).contains(&b) {
+                        stripper.state = State::Ground;
+                    }
+                }
+                State::Csi => stripper.csi(b, out, &mut feed),
+                State::Str => match b {
+                    0x07 => stripper.state = State::Ground,
+                    0x1b => stripper.state = State::StrEscape,
+                    _ => {}
+                },
+                State::StrEscape => {
+                    stripper.state = if b == b'\\' {
+                        State::Ground
+                    } else {
+                        State::Str
+                    };
+                }
+            }
+        }
+        feed
+    }
+
+    /// xorshift64 — 시험용 결정적 난수.
+    fn rng(seed: u64) -> impl FnMut() -> u64 {
+        let mut state = seed;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        }
+    }
+
+    /// 평문 구간 일괄 처리가 글자마다 처리하던 때와 같은 결과를 내는지 — 보이는 글자,
+    /// `Feed`, 그리고 청크 경계를 넘어 이어지는 해석 상태까지.
+    #[test]
+    fn bulk_plain_runs_match_the_per_byte_parser() {
+        const ALPHABET: &[u8] =
+            b"abcXYZ019 \n\r\t\x1b[];?hlGCH\x07\x7f\x00\x80\xc3\xa9\xe2\x9d\xaf\xf0\x9f\x98\x80";
+        let mut next = rng(0x2545_f491_4f6c_dd1d);
+        let mut bulk = Stripper::default();
+        let mut per_byte = Stripper::default();
+        let mut bulk_out = String::new();
+        let mut per_byte_out = String::new();
+        for round in 0..500 {
+            let len = (next() % 96 + 1) as usize;
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| ALPHABET[(next() % ALPHABET.len() as u64) as usize])
+                .collect();
+            let mut at = 0;
+            while at < bytes.len() {
+                let end = (at + (next() % 8 + 1) as usize).min(bytes.len());
+                let chunk = &bytes[at..end];
+                let bulk_feed = bulk.feed(chunk, &mut bulk_out);
+                let per_byte_feed = feed_per_byte(&mut per_byte, chunk, &mut per_byte_out);
+                assert_eq!(bulk_feed, per_byte_feed, "round {round} {at}..{end}");
+                assert_eq!(bulk_out, per_byte_out, "round {round} {at}..{end}");
+                assert_eq!(bulk.state, per_byte.state, "round {round} {at}..{end}");
+                assert_eq!(bulk.params, per_byte.params, "round {round} {at}..{end}");
+                assert_eq!(bulk.utf8, per_byte.utf8, "round {round} {at}..{end}");
+                at = end;
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_run_counts_as_visible_only_with_a_non_space() {
+        let (out, feed) = strip(b"   ");
+        assert_eq!(out, "   ");
+        assert!(!feed.visible, "공백만으로는 화면이 바뀌지 않는다");
+        let (out, feed) = strip(b"  x  ");
+        assert_eq!(out, "  x  ");
+        assert!(feed.visible);
+    }
+
+    /// `Tail`은 매번 `trim_front`를 하는 문자열과 같은 글자를 남기되, 버퍼는 상한의 두 배를
+    /// 넘지 않는다(버린 앞부분이 남은 글자만큼 쌓였을 때만 당기므로).
+    #[test]
+    fn tail_keeps_the_same_text_as_trim_front() {
+        const PIECES: [&str; 6] = ["가", "a", " ", "나", "b", "다"];
+        let mut next = rng(0x9e37_79b9_7f4a_7c15);
+        let mut tail = Tail::default();
+        let mut plain = String::new();
+        let mut widest = 0;
+        for _ in 0..3_000 {
+            let len = (next() % 40 + 1) as usize;
+            let text: String = (0..len)
+                .map(|_| PIECES[(next() % PIECES.len() as u64) as usize])
+                .collect();
+            tail.push_str(&text);
+            plain.push_str(&text);
+            tail.trim_front(64);
+            trim_front(&mut plain, 64);
+            assert_eq!(tail.as_str(), plain);
+            assert!(
+                tail.buf.len() <= 2 * 64,
+                "버퍼가 상한의 두 배를 넘었다: {}",
+                tail.buf.len()
+            );
+            widest = widest.max(tail.buf.len());
+        }
+        assert!(widest > 64, "지연 절단이 실제로 버퍼를 상한 위로 늘린다");
     }
 }

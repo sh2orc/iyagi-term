@@ -162,7 +162,8 @@ describe("MobileTerminal draft", () => {
     });
     const record = { session_id: "session", enabled: true, status: "working" as const, summary: "review", needs_attention: false, suggested_input: "do something", source_seq: "2", updated_at_ms: 3, stale: false };
     useDraftStore.setState({ drafts: { session: "do something" }, origins: { session: { sourceSeq: "2", updatedAtMs: 3 } }, storage: "ready" });
-    useSummaryStore.setState({ records: { session: record }, observedOutput: {} });
+    useSummaryStore.getState().reset();
+    useSummaryStore.setState({ records: { session: record } });
     const client = {
       events: { subscribe: () => ({ dispose: () => undefined }) },
       sessionAttach: async () => ({ epoch: "epoch", replay_from_seq: "1", last_seq: "0", cols: 80, rows: 24 }),
@@ -199,7 +200,7 @@ describe("MobileTerminal draft", () => {
     } finally {
       await act(async () => root.unmount());
       useDraftStore.setState({ drafts: {}, origins: {} });
-      useSummaryStore.setState({ records: {}, observedOutput: {} });
+      useSummaryStore.getState().reset();
       host.remove();
     }
   });

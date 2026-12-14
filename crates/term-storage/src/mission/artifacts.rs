@@ -269,6 +269,55 @@ pub fn expired_uploads(conn: &Connection, now_iso: &str) -> MissionStoreResult<V
     Ok(rows)
 }
 
+/// Upload label of daemon-generated display bodies (`mission.activity`
+/// windows): copies of the run's durable tail, never mission evidence.
+pub const DISPLAY_CLIENT: &str = "daemon.display";
+
+/// Display bodies created before `cutoff_iso`, as `(upload, relative path)`.
+pub fn stale_display_bodies(
+    conn: &Connection,
+    cutoff_iso: &str,
+) -> MissionStoreResult<Vec<(Id, String)>> {
+    let mut statement = conn.prepare(
+        "SELECT u.id, a.relative_path FROM orch_uploads AS u
+         JOIN orch_artifacts AS a ON a.id = u.committed_artifact_id
+         WHERE u.client_id = ?1 AND a.pinned = 0 AND a.created_at < ?2",
+    )?;
+    let rows = statement
+        .query_map(params![DISPLAY_CLIENT, cutoff_iso], |row| {
+            Ok((
+                Id::parse(&row.get::<_, String>(0)?).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?,
+                row.get::<_, String>(1)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Close a display body whose file was removed: the artifact row stays as
+/// `expired` (metadata and hash remain readable), its upload row goes.
+pub fn expire_display_body(conn: &mut Connection, upload_id: &Id) -> MissionStoreResult<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE orch_artifacts SET content_state = 'expired'
+         WHERE id = (SELECT committed_artifact_id FROM orch_uploads
+                     WHERE id = ?1 AND client_id = ?2)",
+        params![upload_id.as_str(), DISPLAY_CLIENT],
+    )?;
+    tx.execute(
+        "DELETE FROM orch_uploads WHERE id = ?1 AND client_id = ?2",
+        params![upload_id.as_str(), DISPLAY_CLIENT],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Drop an upload row after its temp file was removed.
 pub fn drop_upload(conn: &mut Connection, id: &Id) -> MissionStoreResult<()> {
     conn.execute(
@@ -287,6 +336,8 @@ pub enum UploadOp {
         to_offset: i64,
     },
     Drop(Id),
+    /// [`expire_display_body`].
+    ExpireDisplay(Id),
 }
 
 pub fn apply_upload_op(conn: &mut Connection, op: &UploadOp) -> MissionStoreResult<()> {
@@ -298,5 +349,6 @@ pub fn apply_upload_op(conn: &mut Connection, op: &UploadOp) -> MissionStoreResu
             to_offset,
         } => advance_upload(conn, id, *from_offset, *to_offset),
         UploadOp::Drop(id) => drop_upload(conn, id),
+        UploadOp::ExpireDisplay(id) => expire_display_body(conn, id),
     }
 }

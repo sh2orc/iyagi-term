@@ -266,6 +266,17 @@ jobs:
       - run: npm run test:unit
       - run: npm run build:frontend
 
+  browser-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container: node:22
+    steps:
+      - uses: actions/checkout@v5
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium webkit
+      - run: npm run test:mission-ui
+      - run: npm run test:terminal-ui
+
   # ---------- Bundles ----------
   bundle-linux:
     runs-on: ubuntu-latest

@@ -12,7 +12,7 @@ function record(sessionId = "session"): SummaryRecord {
 }
 
 describe("summary store", () => {
-  beforeEach(() => useSummaryStore.setState({ records: {}, observedOutput: {}, openHostId: null }));
+  beforeEach(() => useSummaryStore.getState().reset());
   afterEach(() => vi.useRealTimers());
 
   it("keeps identical session ids separate by host and loads typed RPC results", async () => {
@@ -96,5 +96,86 @@ describe("summary store", () => {
     expect(guard()).toBe(true);
     useSummaryStore.getState().observeOutput("host-a", "session", "6");
     expect(guard()).toBe(false);
+  });
+
+  it("keeps subscribers quiet for output of a session without a summary", () => {
+    const state = useSummaryStore.getState();
+    const listener = vi.fn();
+    const unsubscribe = useSummaryStore.subscribe(listener);
+    try {
+      for (const seq of ["1", "2", "3"]) state.observeOutput("local", "session", seq);
+      expect(listener).not.toHaveBeenCalled();
+      expect(useSummaryStore.getState()).toBe(state);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("notifies only when observed output makes a live summary stale", () => {
+    useSummaryStore.getState().upsert("local", record());
+    const listener = vi.fn();
+    const unsubscribe = useSummaryStore.subscribe(listener);
+    try {
+      useSummaryStore.getState().observeOutput("local", "session", "3");
+      expect(listener).not.toHaveBeenCalled();
+      useSummaryStore.getState().observeOutput("local", "session", "5");
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(summaryFor("local", "session")?.stale).toBe(true);
+      useSummaryStore.getState().observeOutput("local", "session", "6");
+      expect(listener).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("marks a late summary stale when output observed before it arrived is newer", () => {
+    useSummaryStore.getState().observeOutput("local", "session", "9");
+    useSummaryStore.getState().upsert("local", record());
+    expect(summaryFor("local", "session")?.stale).toBe(true);
+  });
+
+  it("keeps subscribers quiet while an unsummarized session streams output events", () => {
+    let listener: DaemonEventListener | undefined;
+    const client = {
+      events: { subscribe: (next: DaemonEventListener) => { listener = next; return { dispose: () => { listener = undefined; } }; } },
+    } as unknown as DaemonClient;
+    const notified = vi.fn();
+    const unsubscribe = useSummaryStore.subscribe(notified);
+    const stop = startSummarySync(client);
+    try {
+      for (const seq of ["1", "2", "3"]) listener?.({ kind: "session.output", payload: { session_id: "session", seq, kind: "output" } as never });
+      expect(notified).not.toHaveBeenCalled();
+      expect(summaryFor("local", "session")).toBeNull();
+    } finally {
+      stop();
+      unsubscribe();
+    }
+  });
+
+  it("drops the summary and the observed output of a session that ended", () => {
+    const store = useSummaryStore.getState();
+    store.upsert("host-a", record());
+    store.upsert("host-b", record());
+    store.observeOutput("host-a", "session", "5");
+    store.observeOutput("host-b", "session", "5");
+    const guard = summarySendGuard("host-a", "session");
+    store.forget("host-a", "session");
+    expect(summaryFor("host-a", "session")).toBeNull();
+    expect(summaryFor("host-b", "session")?.source_seq).toBe("4");
+    expect(guard()).toBe(false);
+    // 관찰 기록도 함께 사라진다 — 같은 요약이 다시 도착해도 그전 출력으로 낡게 되지 않는다.
+    useSummaryStore.getState().upsert("host-a", record());
+    expect(summaryFor("host-a", "session")?.stale).toBe(false);
+    // 요약이 없던 세션을 잊는 것은 스토어를 건드리지 않는다.
+    const state = useSummaryStore.getState();
+    const notified = vi.fn();
+    const unsubscribe = useSummaryStore.subscribe(notified);
+    try {
+      state.forget("host-a", "other");
+      expect(notified).not.toHaveBeenCalled();
+      expect(useSummaryStore.getState()).toBe(state);
+    } finally {
+      unsubscribe();
+    }
   });
 });

@@ -206,7 +206,7 @@ test("좁은 화면에서 승인 알림이 되돌리기를 가리지 않고 재�
   }
 });
 
-test("Rust 데몬은 다른 탭의 저장보다 늦게 도착한 이전 버전의 지금 보내기를 거부한다", ({ page, context }) =>
+test("비보호 규칙은 다른 탭의 저장 충돌 뒤 최신 버전으로 진행한다", ({ page, context }) =>
   crossSave({ page, context }, "visible"));
 
 test("Rust 데몬 재시작 후 새 터미널에 완료된 요청 ID를 재전달해도 다시 보내지 않는다", ({ page, context }) =>
@@ -309,11 +309,11 @@ for (const timing of ["switch", "retarget", "join", "takeover", "takeoverEnter",
     crossSave({ page, context }, timing));
 }
 
-test("같은 터미널에 먼저 누른 요청이 최신 AI 제출 뒤 도착해도 이전 지시를 제출하지 않는다", ({ page, context }) =>
+test("비보호 규칙은 늦은 충돌을 최신 세대로 재시도해 순서대로 진행한다", ({ page, context }) =>
   crossSave({ page, context }, "lateRequest"));
 
 for (const scenario of ["owner", "ownerPause"] as const) {
-  test(`같은 세션의 AI 작성 중 다른 탭의 늦은 요청을 예약하지 않는다 (${scenario})`, ({ page, context }) =>
+  test(`비보호 규칙은 같은 세션의 후속 요청을 예약해 순서대로 실행한다 (${scenario})`, ({ page, context }) =>
     crossSave({ page, context }, scenario));
 }
 
@@ -811,24 +811,24 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         await expect.poll(() => matches("SENT[review-ok-1]")).toBe(1);
         await runner.waitForTimeout(3200);
         release();
-        await expect.poll(() => outcomes.length).toBe(1);
-        await runner.waitForTimeout(1100);
+        await expect.poll(() => outcomes.length, { timeout: 15_000 }).toBe(2);
+        await expect.poll(() => matches("SENT[review-ok-2]"), { timeout: 15_000 }).toBe(1);
         const snapshot = (await rpc(dir, "automation.list", {})).result;
         const sent = await matches("SENT[");
-        const stale = await matches("review-ok-2");
         expect(requests[0].expected_fire_generation).toBe("0");
-        expect({ outcomes, calls, sent, stale }).toEqual({ outcomes: ["REVISION_CONFLICT"], calls: 1, sent: 1, stale: 0 });
+        expect(requests[1].request_id).not.toBe(requests[0].request_id);
+        expect(prompts[1]).toContain("기존 목표");
+        expect({ outcomes, calls, sent }).toEqual({ outcomes: ["REVISION_CONFLICT", "accepted"], calls: 2, sent: 2 });
         expect(snapshot.history.filter((event: { change: string }) => event.change === "fired"))
-          .toMatchObject([{ session_id, text: "review-ok-1" }]);
-        await expect(first.getByRole("alert")).toContainText("더 최근 요청");
+          .toMatchObject([{ session_id, text: "review-ok-2" }, { session_id, text: "review-ok-1" }]);
+        await expect(first.getByRole("alert")).toHaveCount(0);
         await expect(draft).toHaveValue("보존할 사용자 편집");
         return;
       }
       await expect.poll(() => calls).toBe(1);
       await fire(second).press("Enter");
-      await expect.poll(() => peerResult).toBe("automation_session_busy");
-      const alert = second.getByRole("alert");
-      await expect(alert).toContainText("이번 요청은 예약되지 않았습니다");
+      await expect.poll(() => peerResult).toBe("accepted");
+      await expect(second.getByRole("alert")).toHaveCount(0);
       if (recovery === "ownerPause") {
         await first.getByRole("button", { name: /^멈춤/ }).press("Enter");
         await expect(first.getByRole("button", { name: /^재개/ })).toBeVisible();
@@ -836,37 +836,30 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
         answer();
       }
       const read = async () => (await rpc(dir, "automation.list", {})).result;
+      await expect.poll(() => matches("SENT[review-ok-2]"), { timeout: 15_000 }).toBe(1);
       await expect.poll(async () => (await read()).rules.every((r: { targets: { in_flight?: boolean }[] }) =>
         !r.targets[0].in_flight)).toBe(true);
-      // 소유자가 끝나도 충돌한 요청은 다음 실행 틱에 되살아나지 않는다.
-      await runner.waitForTimeout(1100);
       const { rules, history } = await read();
-      const refused = rules.find((r: { spec: { name: string } }) => r.spec.name === "후속");
-      expect(refused.targets[0].manual_fire).toBeUndefined();
-      expect(refused.targets[0].fires).toBe(0);
+      const queued = rules.find((r: { spec: { name: string } }) => r.spec.name === "후속");
+      expect(queued.targets[0].manual_fire).toMatchObject({ status: "completed" });
+      expect(queued.targets[0].fires).toBe(1);
       expect(history.filter((e: { change: string }) => e.change === "fired"))
-        .toHaveLength(recovery === "owner" ? 1 : 0);
+        .toHaveLength(recovery === "owner" ? 2 : 1);
       expect(await matches("SENT[review-ok-1]")).toBe(recovery === "owner" ? 1 : 0);
-      expect(await matches("review-ok-2")).toBe(0);
-      expect(calls).toBe(1);
+      expect(calls).toBe(2);
       if (recovery === "ownerPause") {
-        // 명시적으로 새 요청을 완료한 뒤 첫 응답이 돌아와도 최신 기록만 남는다.
-        await expect(fire(second)).toBeEnabled();
-        await fire(second).press("Enter");
-        await expect.poll(() => matches("SENT[review-ok-2]")).toBe(1);
+        // 멈춘 첫 요청의 늦은 응답은 예약된 후속 입력을 다시 쓰거나 늘리지 않는다.
         answer();
         await runner.waitForTimeout(1100);
         expect(calls).toBe(2);
         expect(await matches("SENT[")).toBe(1);
-        const completed = (await read()).history.filter((e: { change: string }) => e.change === "fired");
-        expect(completed).toMatchObject([{ session_id, text: "review-ok-2" }]);
       }
       await expect(draft).toHaveValue("보존할 사용자 편집");
       return;
     }
     const card = runner.locator(".automation-rule");
     const send = card.getByRole("button", { name: /^지금 보내기/ });
-    await expect(card).toContainText("기존 목표");
+    await expect(card).toContainText("기존 목표", { timeout: 15_000 });
     const checkForeground = async () => {
       const current = async () => (await rpc(dir, "automation.list", {})).result;
       await expect.poll(async () => (await current()).rules[0].targets[0].in_flight).toBeFalsy();
@@ -1870,46 +1863,21 @@ async function crossSave({ page, context }: Pick<PlaywrightTestArgs, "page" | "c
     const saved = (await rpc(dir, "automation.list", {})).result.rules[0];
     expect(saved.spec.writer.goal).toBe("새 목표");
     release();
-    await expect.poll(() => outcomes.length).toBe(1);
-    expect(outcomes).toEqual(["REVISION_CONFLICT"]);
-    expect(calls).toBe(0);
-    await expect(runner.locator(".toast")).toContainText("실행하지 않았습니다");
+    await expect.poll(() => outcomes.length).toBe(2);
+    expect(outcomes).toEqual(["REVISION_CONFLICT", "accepted"]);
+    await expect.poll(() => calls, { timeout: 15_000 }).toBe(1);
+    expect(saved.rule_revision).not.toBe(created.result.rule.rule_revision);
+    expect(requests.map(r => r.expected_rule_revision)).toEqual([created.result.rule.rule_revision, saved.rule_revision]);
+    expect(requests[0].request_id).not.toBe(requests[1].request_id);
     if (recovery === "review" || recovery === "cancel") {
       await expect(card).toHaveCount(0);
       await expect(draft).toHaveValue("아직 저장하지 않은 초안");
       await expect(search).toHaveValue("기존 목표");
-      const conflict = runner.locator(".automation-side [role=alert]").filter({ hasText: "실행하지 않았습니다" });
-      if (recovery === "review") await expect(runner.locator(".toast")).toBeHidden({ timeout: 12_000 });
-      await expect(conflict).toBeVisible();
-      if (recovery === "cancel") {
-        await runner.getByRole("button", { name: "재시도 취소" }).press("Enter");
-        await expect(search).toBeFocused();
-        await expect(search).toHaveValue("기존 목표");
-        await search.fill("");
-        await expect(send).toBeEnabled();
-        await expect(conflict).toHaveCount(0);
-        await expect(draft).toHaveValue("아직 저장하지 않은 초안");
-        expect(requests).toHaveLength(1);
-        expect(calls).toBe(0);
-        return;
-      }
-      await runner.getByRole("button", { name: "검색을 지우고 최신 규칙 보기" }).press("Enter");
-      await expect(search).toHaveValue("");
-      await expect(card).toBeFocused();
-      await expect(card).toHaveAccessibleDescription(/실행하지 않았습니다/);
-      await expect(draft).toHaveValue("아직 저장하지 않은 초안");
-      expect(requests).toHaveLength(1);
-      expect(calls).toBe(0);
+      await expect(runner.locator(".automation-side [role=alert]")).toHaveCount(0);
+      return;
     }
     await expect(card).toContainText("새 목표");
-    await expect(send).toBeEnabled();
-    await send.press("Enter");
-    await expect.poll(() => calls).toBe(1);
     await expect(card.getByRole("alert")).toHaveCount(0);
-    if (recovery === "review") await expect(draft).toHaveValue("아직 저장하지 않은 초안");
-    expect(outcomes).toEqual(["REVISION_CONFLICT", "accepted"]);
-    expect(saved.rule_revision).not.toBe(created.result.rule.rule_revision);
-    expect(requests.map(r => r.expected_rule_revision)).toEqual([created.result.rule.rule_revision, saved.rule_revision]);
 
     if (recovery === "restart") {
       const sent = requests[1];

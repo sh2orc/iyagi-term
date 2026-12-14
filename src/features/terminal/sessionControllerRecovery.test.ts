@@ -618,6 +618,8 @@ it("대량 탭은 활성 뷰만 붙이고 표시된 뷰에서 재생이 끝난 �
     expect(restore).toHaveBeenCalledWith(65);
     buffer.viewportY = 30;
     scroll();
+    // 스크롤 위치는 한 동작(휠·드래그)에 한 번만 쓰도록 200 ms 묶는다 — 마지막 위치는 그 뒤에 들어간다.
+    await vi.advanceTimersByTimeAsync(200);
     expect(useWorkbenchStore.getState().panes.l159.scrollOffset).toBe(70);
     const view = registry.acquire("v10");
     view.mount({ appendChild: vi.fn() });

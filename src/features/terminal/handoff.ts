@@ -156,5 +156,6 @@ export function handoffPrompt(context: HandoffContext, readerArgv = JSON.stringi
     parts.push(t("handoff.reader", { argv: readerArgv, first: context.first_seq, last: context.last_seq }));
   }
   parts.push(t("handoff.excerpt"), context.recent);
+  if (context.brief) parts.push(context.brief);
   return parts.join("\n\n");
 }

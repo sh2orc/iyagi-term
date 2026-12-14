@@ -825,20 +825,6 @@ pub(crate) fn scan_shell_tree_verified(
     }
 }
 
-/// 맨 루트 pid로 트리를 훑는 표시 전용 열거.
-///
-/// F1 경고: 닻 신원 검증이 없다 — 재사용된 루트 pid를 물 수 있으므로 소유권
-/// 판정·스케줄링·계량에 쓰지 않는다(그 경로는 [`scan_shell_tree_verified`]).
-/// 남은 호출자는 dispatch의 `workload.processes` 나열뿐이다.
-pub(crate) fn scan_shell_tree(root_pid: u32) -> Vec<ProcessIdentity> {
-    term_platform::proc_scan::scan_tree_identities(
-        &[root_pid],
-        term_platform::proc_scan::SHARED_SCAN_MAX_AGE,
-    )
-    .remove(&root_pid)
-    .unwrap_or_default()
-}
-
 /// Actor's mid-flight root-exit signal (None ⇒ actor already finalized).
 fn actor_root_exited(actor: &term_pty::actor::SessionActorHandle) -> bool {
     actor.status().root_exited

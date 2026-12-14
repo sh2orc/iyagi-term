@@ -10,17 +10,27 @@ import { t } from "../../i18n";
 
 interface SummaryState {
   records: Record<string, SummaryRecord>;
-  observedOutput: Record<string, string>;
   openHostId: string | null;
   upsert(hostId: string, record: SummaryRecord): void;
   observeOutput(hostId: string, sessionId: string, seq: string): void;
+  /** 끝난 세션의 요약과 관찰한 출력 순번을 함께 버린다. */
+  forget(hostId: string | null | undefined, sessionId: string): void;
+  /** 요약·관찰 기록·열린 호스트를 모두 비운다. */
+  reset(): void;
   open(hostId: string): void;
   close(): void;
 }
 
-export const useSummaryStore = create<SummaryState>((set) => ({
+/**
+ * 세션별로 관찰한 최신 출력 순번. 스토어 밖에 둔다 — 출력 레코드마다 스토어를
+ * 갱신하면 요약이 없는 세션의 출력까지 모든 구독자를 깨우고, 끝난 세션의 기록이
+ * 앱 수명 동안 남는다. 여기에는 항상 최신값만 적고, 살아 있는 요약이 그 출력으로
+ * 낡는 순간에만 스토어를 갱신한다. 낡음 판정(`upsert`)과 전송 가드도 이 값을 읽는다.
+ */
+const observed = new Map<string, string>();
+
+export const useSummaryStore = create<SummaryState>((set, get) => ({
   records: {},
-  observedOutput: {},
   openHostId: null,
   upsert: (hostId, record) => set((state) => {
     const key = scopedSessionKey(hostId, record.session_id);
@@ -28,22 +38,39 @@ export const useSummaryStore = create<SummaryState>((set) => ({
     if (previous && (previous.updated_at_ms > record.updated_at_ms ||
       (previous.updated_at_ms === record.updated_at_ms && isAfter(previous.source_seq, record.source_seq)))) return state;
     const stale = record.stale || (previous?.stale === true && previous.source_seq === record.source_seq && previous.updated_at_ms === record.updated_at_ms)
-      || isAfter(state.observedOutput[key], record.source_seq);
+      || isAfter(observed.get(key), record.source_seq);
     const next = { ...record, stale };
     if (previous && Object.keys(next).length === Object.keys(previous).length &&
       (Object.keys(next) as Array<keyof SummaryRecord>).every((field) => next[field] === previous[field])) return state;
     return { records: { ...state.records, [key]: next } };
   }),
-  observeOutput: (hostId, sessionId, seq) => set((state) => {
+  observeOutput: (hostId, sessionId, seq) => {
     const key = scopedSessionKey(hostId, sessionId);
-    if (!isAfter(seq, state.observedOutput[key])) return state;
-    const record = state.records[key];
-    return {
-      observedOutput: { ...state.observedOutput, [key]: seq },
-      records: record && record.updated_at_ms > 0 && !record.stale && isAfter(seq, record.source_seq)
-        ? { ...state.records, [key]: { ...record, stale: true } } : state.records,
-    };
-  }),
+    if (!isAfter(seq, observed.get(key))) return;
+    observed.set(key, seq);
+    // 살아 있는 요약이 이 출력으로 낡을 때만 구독자에게 알린다.
+    const record = get().records[key];
+    if (!record || record.updated_at_ms <= 0 || record.stale || !isAfter(seq, record.source_seq)) return;
+    set((state) => {
+      const current = state.records[key];
+      if (!current || current.stale) return state;
+      return { records: { ...state.records, [key]: { ...current, stale: true } } };
+    });
+  },
+  forget: (hostId, sessionId) => {
+    const key = scopedSessionKey(hostId, sessionId);
+    observed.delete(key);
+    set((state) => {
+      if (!(key in state.records)) return state;
+      const records = { ...state.records };
+      delete records[key];
+      return { records };
+    });
+  },
+  reset: () => {
+    observed.clear();
+    set({ records: {}, openHostId: null });
+  },
   open: (hostId) => set({ openHostId: normalizeHostId(hostId) }),
   close: () => set({ openHostId: null }),
 }));
@@ -61,15 +88,13 @@ export function summaryFor(hostId: string | undefined, sessionId: string | null)
 /** Capture both the displayed summary and every locally observed output sequence. */
 export function summarySendGuard(hostId: string | undefined, sessionId: string): () => boolean {
   const key = scopedSessionKey(hostId, sessionId);
-  const state = useSummaryStore.getState();
-  const record = state.records[key];
-  const observed = state.observedOutput[key];
+  const record = useSummaryStore.getState().records[key];
+  const seen = observed.get(key);
   return () => {
-    const current = useSummaryStore.getState();
-    const latest = current.records[key];
+    const latest = useSummaryStore.getState().records[key];
     return !!record && !!latest && latest.source_seq === record.source_seq &&
       latest.updated_at_ms === record.updated_at_ms && latest.stale === record.stale &&
-      current.observedOutput[key] === observed;
+      observed.get(key) === seen;
   };
 }
 

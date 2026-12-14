@@ -12,6 +12,7 @@ import { usePreferences } from "../../store/preferences";
 import { useWorkbenchStore } from "../../store/workbenchStore";
 import { openMissionCreate } from "../missions/entry";
 import { openExternal } from "../security/linkOpener";
+import type { HandoffSource } from "./handoff";
 import type { PaneMenuAction } from "./paneContextMenu";
 import { paneBackgroundColor } from "./paneBackground";
 import { terminalTheme } from "./terminalPalette";
@@ -55,6 +56,7 @@ export const EMPTY_PANE_MENU_VALUES: PaneMenuValues = {
   cwd: null,
   repository: null,
   resumeCommand: null,
+  handoffSource: null,
   backgroundColor: null,
 };
 
@@ -65,6 +67,7 @@ export interface PaneMenuValues {
   /** 새 AI 작업에 채울 저장소 경로(git 최상위 → cwd). */
   repository: string | null;
   resumeCommand: string | null;
+  handoffSource: HandoffSource | null;
   /** 이 pane에 사용자가 지정한 배경색(색 고르기의 초기값). */
   backgroundColor: string | null;
 }
@@ -178,6 +181,10 @@ export function runPaneMenuAction(
     case "copy-resume":
       if (values.resumeCommand) void controller.copyText(values.resumeCommand);
       break;
+    case "handoff":
+      if (!values.handoffSource) break;
+      useWorkbenchStore.getState().openModal({ kind: "handoff", source: values.handoffSource });
+      return;
     case "automation":
       // 자동 입력 화면이 열린다(새 규칙의 대상으로 이 pane을 미리 고른다).
       useWorkbenchStore.getState().openAutomation(leafId);

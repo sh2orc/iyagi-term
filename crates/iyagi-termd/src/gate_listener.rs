@@ -29,6 +29,9 @@ pub const GATE_READ_STEP: Duration = Duration::from_millis(50);
 impl GateIo {
     fn from_unix(stream: std::os::unix::net::UnixStream) -> std::io::Result<Self> {
         stream.set_read_timeout(Some(GATE_READ_STEP))?;
+        // A stopped helper that never reads must not park the launch thread
+        // once the target spec (argv + env) outgrows the socket buffer.
+        stream.set_write_timeout(Some(term_pty::gate::default_timeout()))?;
         let writer = stream.try_clone()?;
         Ok(GateIo {
             reader: Box::new(stream),
@@ -203,7 +206,8 @@ impl GateListener {
             FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
         };
         use windows::Win32::System::Pipes::{
-            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+            PIPE_WAIT,
         };
         use windows::Win32::System::IO::CancelIoEx;
 
@@ -214,7 +218,9 @@ impl GateListener {
             CreateNamedPipeW(
                 PCWSTR(wide.as_ptr()),
                 FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0 | FILE_FLAG_FIRST_PIPE_INSTANCE.0),
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                // The helper is always local; tokio's main pipe refuses
+                // remote clients by default, this hand-made one has to ask.
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 PIPE_BUFFER,
                 PIPE_BUFFER,
@@ -383,6 +389,26 @@ mod probe_tests {
             .expect("join");
         });
         client.join().expect("client thread");
+    }
+
+    /// A connected helper that never reads must fail the write at the gate
+    /// timeout instead of blocking the launch thread forever.
+    #[cfg(unix)]
+    #[test]
+    fn a_peer_that_never_reads_cannot_block_the_target_write() {
+        let (ours, _peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mut io = GateIo::from_unix(ours).expect("gate io");
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Larger than any default socket buffer.
+            let _ = done.send(io.write_all(&vec![0u8; 8 * 1024 * 1024]).is_err());
+        });
+        assert!(
+            finished
+                .recv_timeout(term_pty::gate::default_timeout() * 4)
+                .expect("the write must give up"),
+            "an unread 8 MiB write cannot succeed"
+        );
     }
 
     #[cfg(unix)]

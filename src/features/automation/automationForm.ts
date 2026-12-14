@@ -14,7 +14,15 @@ import { listLeaves } from "../terminal/splitTree";
 import { terminalDisplayTitle } from "../terminal/shellEnvironment";
 import { layoutTabName } from "../terminal/layoutDrag";
 import { COMMAND_MAX_BYTES, MAX_HORIZON_MS, fromLocalInputValue, toLocalInputValue, utf8ByteLength } from "../schedule/scheduleText";
-import { AUTOMATION_LIMITS, automationSpecError, splitDuration, UNIT_MS, type DurationUnit } from "./automationSpec";
+import {
+  AUTOMATION_LIMITS,
+  automationSpecError,
+  splitDuration,
+  specFullAccess,
+  withFullAccess,
+  UNIT_MS,
+  type DurationUnit,
+} from "./automationSpec";
 
 /** 처음 열 때 "한 번(시각)"의 기본값: 5분 뒤. */
 export const DEFAULT_ONCE_LEAD_MS = 5 * 60 * 1_000;
@@ -50,6 +58,8 @@ export interface AutomationFormState {
   /** "복사해서 만들기"의 원래 규칙 — 끝난 터미널 안내가 초안과 함께 남는다(화면을 닫았다 열어도). */
   copiedFromRuleId?: string;
   name: string;
+  /** 같은 터미널에서 동시에 맞는 규칙의 실행 순서(작은 값이 먼저). */
+  priority: string;
   targetKind: "sessions" | "all";
   sessionIds: string[];
   agentMode: AgentMode;
@@ -70,6 +80,11 @@ export interface AutomationFormState {
   goal: string;
   continuous: boolean;
   protected: boolean;
+  /**
+   * FULL ACCESS — 사람의 승인 대기 없이 끝까지 진행한다(데몬이 승인 대기를 만들지 않고,
+   * 화면의 CLI 승인 메뉴·암호 입력 가드에 자동 응답한다). `manual_context`와는 함께 쓸 수 없다.
+   */
+  fullAccess: boolean;
   handoffChoice: "" | "auto" | HandoffTarget;
   submit: boolean;
   stopPhrase: string;
@@ -129,6 +144,7 @@ export function defaultForm(preselect: LiveTerminal | null, nowMs: number): Auto
   return {
     editingRuleId: null,
     name: "",
+    priority: "0",
     targetKind: "sessions",
     sessionIds: preselect ? [preselect.sessionId] : [],
     agentMode: preselect?.agent ? "anyAi" : "any",
@@ -146,6 +162,7 @@ export function defaultForm(preselect: LiveTerminal | null, nowMs: number): Auto
     goal: "",
     continuous: false,
     protected: false,
+    fullAccess: false,
     handoffChoice: "",
     submit: true,
     stopPhrase: "",
@@ -184,6 +201,7 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
     editingRuleId: rule.rule_id,
     editBase: structuredClone(spec),
     name: spec.name,
+    priority: String(spec.priority ?? 0),
     targetKind: spec.target.kind,
     sessionIds: spec.target.kind === "sessions" ? spec.target.session_ids.filter((id) => liveIds.has(id)) : [],
     agentMode: spec.agents == null ? "any" : spec.agents.length === 0 ? "anyAi" : "only",
@@ -195,6 +213,7 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
     goal: spec.writer?.goal ?? "",
     continuous: spec.writer?.continuous === true,
     protected: spec.protected === true,
+    fullAccess: specFullAccess(spec),
     submit: spec.submit,
     stopPhrase: spec.stop_phrase ?? "",
     maxFires: spec.max_fires != null ? String(spec.max_fires) : "",
@@ -224,6 +243,7 @@ export function formFromRule(rule: AutomationRule, live: readonly LiveTerminal[]
 export function formHasDraft(form: AutomationFormState): boolean {
   return (
     form.editingRuleId !== null
+    || form.priority !== "0"
     || (form.textMode === "ai" && Boolean(form.handoffChoice))
     || [form.text, form.goal, form.name, form.phrase, form.stopPhrase, ...form.steps]
       .some((value) => value.trim() !== "")
@@ -259,9 +279,10 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
   const steps = form.textMode === "steps" ? form.steps.filter((step) => step.trim() !== "") : null;
   const continuous = form.textMode === "ai" && form.continuous;
   const writer = form.textMode === "ai" ? { goal: form.goal, ...(continuous ? { continuous: true } : {}) } : null;
-  return {
+  const priority = Number(form.priority.trim());
+  const spec: AutomationSpec = {
     name: form.name.trim(),
-    ...(form.editBase?.priority != null ? { priority: form.editBase.priority } : {}),
+    ...(form.priority.trim() !== "" && priority !== 0 ? { priority } : {}),
     target: form.targetKind === "all" ? { kind: "all" } : { kind: "sessions", session_ids: [...form.sessionIds] },
     agents: form.agentMode === "any" ? null : form.agentMode === "anyAi" ? [] : [...form.agents],
     trigger,
@@ -269,6 +290,7 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
     steps,
     writer,
     protected: form.trigger === "manual_context" || form.protected,
+    // manual context는 사람이 지시를 넣는 방식이라 데몬이 FULL ACCESS와의 조합을 거절한다 — 보내지 않는다.
     submit: form.submit,
     stop_phrase: stopPhrase === "" ? null : stopPhrase,
     max_fires: continuous || maxFires === "" ? null : Number(maxFires),
@@ -277,10 +299,14 @@ export function specFromForm(form: AutomationFormState): AutomationSpec {
     pause_on_user_input: form.pauseOnUserInput,
     resume_after_input_ms: Number(form.resumeAfterInput),
   };
+  // "전송 전 검토"(manual context)는 사람이 지시를 넣는 규칙이라 데몬이 FULL ACCESS와의 조합을 거절한다.
+  return form.trigger === "manual_context" ? spec : withFullAccess(spec, form.fullAccess);
 }
 
 /** 규칙 폼의 첫 문제(i18n 키). */
 export function ruleFormError(form: AutomationFormState, nowMs: number = Date.now()): string | null {
+  const priority = form.priority.trim();
+  if (priority !== "" && !Number.isSafeInteger(Number(priority))) return "automation.error.priority";
   if (form.agentMode === "only" && form.agents.length === 0) return "automation.error.agents";
   const spec = specFromForm(form);
   const error = automationSpecError(spec);

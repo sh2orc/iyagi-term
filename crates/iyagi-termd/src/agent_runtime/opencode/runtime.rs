@@ -40,8 +40,11 @@ impl Bus {
     fn emit(&self, event: AdapterEvent) {
         self.inner.publish(event);
     }
-    fn add_subscriber(&self, tx: mpsc::UnboundedSender<AdapterEvent>) {
-        self.inner.add_subscriber(tx);
+    fn add_subscriber(
+        &self,
+        tx: mpsc::UnboundedSender<AdapterEvent>,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        self.inner.add_subscriber(tx)
     }
     /// See [`crate::agent_runtime::codex::BoundedFanout::start_flusher`].
     fn start_flusher(bus: &Arc<Self>) {
@@ -294,8 +297,8 @@ impl AgentAdapter for OpenCodeRuntimeAdapter {
     }
     fn subscribe(&self) -> EventStream {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.bus.add_subscriber(tx);
-        EventStream::new(rx, self.gate.clone())
+        let queued = self.bus.add_subscriber(tx);
+        EventStream::new(rx, self.gate.clone()).metered(queued)
     }
 }
 

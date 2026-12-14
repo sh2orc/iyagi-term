@@ -85,6 +85,28 @@ pub fn capture_stdout(
     capture_stdout_at(program, args, limit, timeout, None)
 }
 
+/// Check a CLI capability by exit status without creating inherited output pipes.
+pub fn command_succeeds(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(), ProbeFailure> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("cli-capability-probe".into())
+            .spawn_scoped(scope, || {
+                let runtime_io = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| ProbeFailure::Failed)?;
+                runtime_io.block_on(succeed(program, args, timeout))
+            })
+            .map_err(|_| ProbeFailure::Failed)?
+            .join()
+            .unwrap_or(Err(ProbeFailure::Failed))
+    })
+}
+
 pub(crate) fn capture_stdout_at(
     program: &str,
     args: &[&str],
@@ -193,7 +215,12 @@ struct OwnedChild {
 }
 
 impl OwnedChild {
-    fn spawn(program: &str, args: &[&str], cwd: Option<&std::path::Path>) -> io::Result<Self> {
+    fn spawn(
+        program: &str,
+        args: &[&str],
+        cwd: Option<&std::path::Path>,
+        capture_output: bool,
+    ) -> io::Result<Self> {
         let mut command = Command::new(program);
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
@@ -202,9 +229,12 @@ impl OwnedChild {
         command
             .args(args)
             .envs(path.map(|path| ("PATH", path)))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdin(Stdio::null());
+        if capture_output {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        } else {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -320,6 +350,32 @@ impl Drop for OwnedChild {
     }
 }
 
+async fn succeed(program: &str, args: &[&str], timeout: Duration) -> Result<(), ProbeFailure> {
+    let mut owned = OwnedChild::spawn(program, args, None, false).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            ProbeFailure::NotFound
+        } else {
+            ProbeFailure::Failed
+        }
+    })?;
+    let outcome = tokio::time::timeout(timeout, async {
+        loop {
+            if owned.exited().map_err(|_| ProbeFailure::Failed)? {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let status = owned.finish().map_err(|_| ProbeFailure::Failed)?;
+    outcome.map_err(|_| ProbeFailure::TimedOut)??;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(ProbeFailure::Failed)
+    }
+}
+
 async fn capture(
     program: &str,
     args: &[&str],
@@ -327,7 +383,7 @@ async fn capture(
     timeout: Duration,
     cwd: Option<&std::path::Path>,
 ) -> Result<(String, String), ProbeFailure> {
-    let mut owned = OwnedChild::spawn(program, args, cwd).map_err(|e| {
+    let mut owned = OwnedChild::spawn(program, args, cwd, true).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             ProbeFailure::NotFound
         } else {

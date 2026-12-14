@@ -39,7 +39,7 @@ pub use self::supervised::SupervisedPeer;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -207,6 +207,11 @@ struct PendingApproval {
     /// Bytes of the question re-emitted for this entry; counted against
     /// the pending-set byte cap while the approval stays open.
     question_bytes: usize,
+    /// The file-change item this approval is about.
+    item: Option<approvals::Key>,
+    /// That item changed after its question was shown: the user is looking
+    /// at content that would not be what gets written.
+    superseded: bool,
 }
 
 /// State shared between the engine thread and the trait surface.
@@ -294,6 +299,11 @@ const FANOUT_WINDOW_BYTES: usize = 256 * 1024;
 /// shed with a marker for each affected run once it is exhausted.
 const FANOUT_STAGED_BYTES: usize = 256 * 1024;
 const FANOUT_STAGED_ENTRIES: usize = 256;
+/// Absolute bound on what one subscriber may leave unread. The window above
+/// only caps the growth RATE, and the mission actor drains nothing while a
+/// start is in flight. Past this bound display text stays staged (and sheds
+/// there); only order-critical events still go out.
+const FANOUT_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 /// Quiet-period flush cadence for staged events when no publish arrives.
 const FANOUT_FLUSH_TICK: Duration = Duration::from_millis(50);
 
@@ -311,7 +321,7 @@ const FANOUT_FLUSH_TICK: Duration = Duration::from_millis(50);
 /// outcome: terminal results and errors ride order-critical kinds, and the
 /// consumer resolves Usage/RateLimited/ModelObserved with max/latest-wins.
 pub(crate) struct BoundedFanout {
-    subscribers: Mutex<Vec<mpsc::UnboundedSender<AdapterEvent>>>,
+    subscribers: Mutex<Vec<Subscriber>>,
     staging: Mutex<StagedEvents>,
 }
 
@@ -319,6 +329,12 @@ impl Default for BoundedFanout {
     fn default() -> Self {
         Self::new()
     }
+}
+
+struct Subscriber {
+    tx: mpsc::UnboundedSender<AdapterEvent>,
+    /// Bytes sent and not yet received ([`queued_bytes`]).
+    queued: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -382,11 +398,20 @@ impl BoundedFanout {
         }
     }
 
-    pub(crate) fn add_subscriber(&self, tx: mpsc::UnboundedSender<AdapterEvent>) {
+    /// Returns the unread-byte counter for [`EventStream::metered`].
+    pub(crate) fn add_subscriber(
+        &self,
+        tx: mpsc::UnboundedSender<AdapterEvent>,
+    ) -> Arc<AtomicUsize> {
+        let queued = Arc::new(AtomicUsize::new(0));
         self.subscribers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .push(tx);
+            .push(Subscriber {
+                tx,
+                queued: Arc::clone(&queued),
+            });
+        queued
     }
 
     pub(crate) fn publish(&self, event: AdapterEvent) {
@@ -398,7 +423,7 @@ impl BoundedFanout {
         let coalescable =
             matches!(event, AdapterEvent::Activity { .. }) || latest_slot(&event).is_some();
         if coalescable {
-            if staging.is_empty() && staging.has_quota() {
+            if staging.is_empty() && staging.has_quota() && has_room(&subscribers) {
                 send_all(&mut subscribers, &event);
                 staging.count_send(&event);
             } else {
@@ -414,7 +439,11 @@ impl BoundedFanout {
             // then deliver immediately. Bypassing the quota is safe here:
             // these kinds are structurally bounded per run (handshake
             // events, the capped approval set, one terminal event), never
-            // a firehose.
+            // a firehose. Past the queue bound the staged text becomes loss
+            // markers first, so these events cannot carry it through.
+            if !has_room(&subscribers) {
+                while staging.shed_oldest() {}
+            }
             staging.flush(&mut subscribers, true);
             send_all(&mut subscribers, &event);
             staging.saturate_window();
@@ -527,32 +556,39 @@ impl StagedEvents {
             || self.activity.len() > FANOUT_STAGED_ENTRIES)
             && self.activity.len() > 1
         {
-            match self.activity.pop_front() {
-                Some(AdapterEvent::Activity {
-                    run_id,
-                    fencing_token,
-                    chunk,
-                }) => {
-                    self.activity_bytes = self.activity_bytes.saturating_sub(chunk.len());
-                    self.dropped_chunks = self.dropped_chunks.saturating_add(1);
-                    if let Some(marker) = self.drop_markers.iter_mut().find(|marker| {
-                        marker.run_id == run_id && marker.fencing_token == fencing_token
-                    }) {
-                        marker.chunks = marker.chunks.saturating_add(1);
-                        marker.bytes = marker.bytes.saturating_add(chunk.len());
-                    } else {
-                        self.drop_markers.push_back(DropMarker {
-                            run_id,
-                            fencing_token,
-                            chunks: 1,
-                            bytes: chunk.len(),
-                        });
-                    }
-                }
-                Some(_) => {}
-                None => break,
-            }
+            self.shed_oldest();
         }
+    }
+
+    /// Replace the oldest staged chunk with its run's loss marker. False
+    /// when nothing is staged.
+    fn shed_oldest(&mut self) -> bool {
+        let Some(AdapterEvent::Activity {
+            run_id,
+            fencing_token,
+            chunk,
+        }) = self.activity.pop_front()
+        else {
+            return false; // only Activity is ever staged here
+        };
+        self.activity_bytes = self.activity_bytes.saturating_sub(chunk.len());
+        self.dropped_chunks = self.dropped_chunks.saturating_add(1);
+        if let Some(marker) = self
+            .drop_markers
+            .iter_mut()
+            .find(|marker| marker.run_id == run_id && marker.fencing_token == fencing_token)
+        {
+            marker.chunks = marker.chunks.saturating_add(1);
+            marker.bytes = marker.bytes.saturating_add(chunk.len());
+        } else {
+            self.drop_markers.push_back(DropMarker {
+                run_id,
+                fencing_token,
+                chunks: 1,
+                bytes: chunk.len(),
+            });
+        }
+        true
     }
 
     /// Deliver each run's own drop marker before the surviving chunks.
@@ -587,10 +623,11 @@ impl StagedEvents {
     /// Send staged events, oldest first. `force` (ahead of an
     /// order-critical event) ignores the quota for this one flush and then
     /// saturates the window.
-    fn flush(&mut self, subscribers: &mut Vec<mpsc::UnboundedSender<AdapterEvent>>, force: bool) {
+    fn flush(&mut self, subscribers: &mut Vec<Subscriber>, force: bool) {
         self.roll_window();
         loop {
-            if !force && !self.within_quota() {
+            let may_send = force || (self.within_quota() && has_room(subscribers));
+            if !may_send {
                 break;
             }
             let Some(event) = self.take_marker().or_else(|| self.take_next()) else {
@@ -679,9 +716,28 @@ fn event_bytes(event: &AdapterEvent) -> usize {
     }
 }
 
+/// What one event costs against [`FANOUT_QUEUED_BYTES`]: its payload plus a
+/// flat share for the entry itself, so tiny events are bounded too.
+pub(super) fn queued_bytes(event: &AdapterEvent) -> usize {
+    event_bytes(event) + 256
+}
+
+/// Every live subscriber is under its unread bound.
+fn has_room(subscribers: &[Subscriber]) -> bool {
+    subscribers
+        .iter()
+        .all(|s| s.tx.is_closed() || s.queued.load(Ordering::Acquire) < FANOUT_QUEUED_BYTES)
+}
+
 /// Fan one event out to live subscribers, pruning closed channels.
-fn send_all(subscribers: &mut Vec<mpsc::UnboundedSender<AdapterEvent>>, event: &AdapterEvent) {
-    subscribers.retain(|tx| tx.send(event.clone()).is_ok());
+fn send_all(subscribers: &mut Vec<Subscriber>, event: &AdapterEvent) {
+    subscribers.retain(|subscriber| {
+        // Counted before the send: the receiver subtracts on its own thread.
+        subscriber
+            .queued
+            .fetch_add(queued_bytes(event), Ordering::AcqRel);
+        subscriber.tx.send(event.clone()).is_ok()
+    });
 }
 
 // ---- adapter ----------------------------------------------------------------
@@ -1029,6 +1085,20 @@ impl AgentAdapter for CodexAdapter {
                 reason: "unrecognized approval answer",
             };
         };
+        // An approval covers the changes it showed. Once they changed, "yes"
+        // is sent as "no"; the agent can ask again with the new content.
+        let decision = if pending.superseded && decision == "accept" {
+            self.bus.publish(AdapterEvent::Activity {
+                run_id: run_id.clone(),
+                fencing_token: self.gate.current(run_id).unwrap_or_default(),
+                chunk: "\n[iyagi: approval not applied; the file changes were \
+                        different by the time it was answered]\n"
+                    .into(),
+            });
+            json!("decline")
+        } else {
+            decision
+        };
         let response = json!({ "id": pending.wire_id, "result": { "decision": decision } });
         match slot.peer.send(&response) {
             Ok(()) => DeliveryReceipt::Delivered {
@@ -1113,8 +1183,8 @@ impl AgentAdapter for CodexAdapter {
 
     fn subscribe(&self) -> EventStream {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.bus.add_subscriber(tx);
-        EventStream::new(rx, Arc::clone(&self.gate))
+        let queued = self.bus.add_subscriber(tx);
+        EventStream::new(rx, Arc::clone(&self.gate)).metered(queued)
     }
 }
 
@@ -1759,6 +1829,19 @@ impl Engine {
         self.handle_notification(method, params)
     }
 
+    fn mark_superseded_approvals(&self) {
+        let mut pending = self
+            .shared
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for approval in pending.values_mut() {
+            if let Some(item) = &approval.item {
+                approval.superseded = self.file_changes.superseded(item);
+            }
+        }
+    }
+
     /// Server→client request: approvals surface as Decision material with
     /// the EXACT provider request id; anything else is declined with a
     /// `-32601` response so the server never blocks on us.
@@ -1775,10 +1858,13 @@ impl Engine {
             // app-server output: bound each entry before it is stored or
             // re-emitted (03 §2 caps).
             let wire_id_bytes = wire_id.to_string().len();
-            let question = if method == "item/fileChange/requestApproval" {
-                self.file_changes.question(&params)
+            let (question, item) = if method == "item/fileChange/requestApproval" {
+                (
+                    self.file_changes.question(&params),
+                    approvals::key(&params, None),
+                )
             } else {
-                approval_question(&method, &params)
+                (approval_question(&method, &params), None)
             };
             if let Some(message) = approval_entry_rejection(wire_id_bytes, question.len()) {
                 // Answering keeps a legitimate server from waiting on a
@@ -1820,6 +1906,8 @@ impl Engine {
                     wire_id,
                     method,
                     question_bytes: question.len(),
+                    item,
+                    superseded: false,
                 },
             );
             drop(pending);
@@ -1903,15 +1991,22 @@ impl Engine {
             "item/started" => {
                 if params["item"]["type"] == "fileChange" {
                     self.file_changes.observe(&params, Some(&params["item"]));
+                    self.mark_superseded_approvals();
                 }
                 true
             }
             "item/fileChange/patchUpdated" => {
                 self.file_changes.observe(&params, None);
+                self.mark_superseded_approvals();
                 true
             }
             "item/completed" => {
-                self.file_changes.completed(&params);
+                if self.file_changes.completed(&params) {
+                    tracing::warn!(run = %self.run_id, "codex applied file changes other than the approved ones");
+                    self.emit_activity_line(
+                        "[iyagi: the applied file changes differ from the ones shown for approval]",
+                    );
+                }
                 let item = params.get("item").cloned().unwrap_or(Value::Null);
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or("?");
                 let item_id = item.get("id").and_then(Value::as_str).unwrap_or("?");
@@ -2564,6 +2659,8 @@ mod tests {
                     wire_id: json!(i),
                     method: "execCommandApproval".into(),
                     question_bytes: "exec approval: ls".len(),
+                    item: None,
+                    superseded: false,
                 },
             );
         }
@@ -2586,6 +2683,8 @@ mod tests {
                     wire_id: json!(key),
                     method: method.into(),
                     question_bytes: MAX_APPROVAL_QUESTION_BYTES,
+                    item: None,
+                    superseded: false,
                 },
             );
             assert!(fat.len() < MAX_PENDING_APPROVALS, "byte cap must trip");
@@ -2648,6 +2747,57 @@ mod tests {
             &events[3],
             AdapterEvent::Disconnected { run_id, .. } if run_id == &last
         ));
+    }
+
+    /// A subscriber that never drains (the actor during a start) holds a
+    /// bounded queue; draining it resumes delivery, with the loss marked.
+    #[test]
+    fn fanout_stops_queueing_display_text_for_a_stalled_subscriber() {
+        let fanout = BoundedFanout::new();
+        let gate = FencingGate::new();
+        let run = Id::generate();
+        gate.register(&run, 1);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queued = fanout.add_subscriber(tx);
+        let mut stream = EventStream::new(rx, gate).metered(Arc::clone(&queued));
+        let publish = |bytes: usize| {
+            // A fresh window each time: only the absolute bound can refuse.
+            fanout.staging.lock().unwrap().window_start = None;
+            fanout.publish(AdapterEvent::Activity {
+                run_id: run.clone(),
+                fencing_token: 1,
+                chunk: "x".repeat(bytes),
+            });
+        };
+        for _ in 0..200 {
+            publish(128 * 1024); // 25 MiB in total
+        }
+        let held = queued.load(Ordering::Acquire);
+        assert!(held >= FANOUT_QUEUED_BYTES, "{held}");
+        assert!(held < FANOUT_QUEUED_BYTES + 512 * 1024, "{held}");
+
+        // An order-critical event still goes out, without the staged text.
+        fanout.publish(AdapterEvent::Disconnected {
+            run_id: run.clone(),
+            fencing_token: 1,
+        });
+        assert!(queued.load(Ordering::Acquire) < held + 4 * 1024);
+
+        let mut events = Vec::new();
+        while let Some(event) = stream.try_next() {
+            events.push(event);
+        }
+        assert!(matches!(
+            events.last(),
+            Some(AdapterEvent::Disconnected { .. })
+        ));
+        assert!(matches!(
+            &events[events.len() - 2],
+            AdapterEvent::Activity { chunk, .. } if chunk.contains("[iyagi: shed")
+        ));
+        assert_eq!(queued.load(Ordering::Acquire), 0, "every byte accounted");
+        publish(1024);
+        assert!(queued.load(Ordering::Acquire) > 0, "delivery resumes");
     }
 
     #[test]

@@ -31,6 +31,7 @@ function ctx(overrides: Partial<PaneMenuContext> = {}): PaneMenuContext {
     fontSize: 13,
     baseFontSize: 13,
     resumeCommand: null,
+    handoff: null,
     backgroundColor: null,
     ...overrides,
   };
@@ -92,6 +93,22 @@ describe("buildPaneMenu — 구획과 순서", () => {
     expect(item(entries, "open-link")?.detail).toBe(url);
     expect(item(entries, "copy-link")?.detail).toBe(url);
     expect(item(buildPaneMenu(ctx()), "open-link")).toBeUndefined();
+  });
+
+  it("한도에 걸리면 다른 AI로 이어서를 위에 두고 링크 메뉴는 우선한다", () => {
+    const handoff = { atLimit: true };
+    const entries = buildPaneMenu(ctx({ handoff }));
+    expect(shape(entries).slice(0, 3)).toEqual(["handoff", "|", "copy"]);
+    expect(item(entries, "handoff")?.label).toBe(t("handoff.title"));
+    expect(shape(entries).filter(id => id === "handoff")).toHaveLength(1);
+    const link = buildPaneMenu(ctx({ handoff, link: "https://example.com" }));
+    expect(shape(link).slice(0, 4)).toEqual(["open-link", "copy-link", "|", "handoff"]);
+  });
+
+  it("한도가 감지되지 않아도 넘길 수 있는 대화라면 재개 명령 옆에 둔다", () => {
+    const entries = buildPaneMenu(ctx({ handoff: { atLimit: false }, resumeCommand: "claude --resume abc" }));
+    expect(shape(entries).slice(-5)).toEqual(["copy-resume", "handoff", "automation", "|", "close"]);
+    expect(item(buildPaneMenu(ctx({ cwd: "/work" })), "handoff")).toBeUndefined();
   });
 
   it("경로·재개 명령은 값이 있을 때만, 전체 값을 detail로", () => {
@@ -268,7 +285,7 @@ describe("buildPaneMenu — 구분선 규칙", () => {
 describe("isPaneMenuAction", () => {
   it("모든 항목 id는 pane 동작이고, 구분선·줄 id는 아니다", () => {
     const everything = buildPaneMenu(
-      ctx({ phase: "exited", link: "https://example.com", cwd: "/w", resumeCommand: "claude --resume x" }),
+      ctx({ phase: "exited", link: "https://example.com", cwd: "/w", resumeCommand: "claude --resume x", handoff: { atLimit: false } }),
     );
     const ids = allItems(everything).map((entry) => entry.id);
     expect(new Set(ids)).toEqual(new Set(PANE_MENU_ACTIONS));

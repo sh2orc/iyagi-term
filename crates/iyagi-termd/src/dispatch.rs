@@ -13,7 +13,6 @@ use serde_json::json;
 use term_contracts::error::ErrorCode;
 use term_contracts::ids::{ConnectionId, RequestId, SessionId, ViewId, WorkloadId};
 use term_contracts::launch::{Enforcement, LaunchPolicy, LaunchRequest, Priority};
-use term_contracts::remote::ExecutorChoice;
 use term_contracts::rpc::{methods, RpcRequest, RpcResponse};
 use term_contracts::session::{
     AttachAccess, AttachParams, AttachResult, GuardPolicyParams, InputParams, InputResult,
@@ -261,17 +260,6 @@ pub async fn route(
                 }
                 let req: LaunchRequest = serde_json::from_value(params)
                     .map_err(|e| RpcError::new(ErrorCode::InvalidArgument, e.to_string()))?;
-                // R2 remote execution is not implemented. Running a remote
-                // request here would execute on the local host while the RPC
-                // reports success (fail-open placement) — reject before the
-                // orchestrator records or spawns anything. Clients that omit
-                // `executor` deserialize to the Local default and pass.
-                if req.executor != ExecutorChoice::Local {
-                    return Err(RpcError::new(
-                        ErrorCode::InvalidArgument,
-                        "remote executor is not supported; executor must be local",
-                    ));
-                }
                 let outcome = if let Some(bytes) = disk_bytes {
                     orchestrator::launch_reserved_shell_resources(
                         Arc::clone(&state),
@@ -423,7 +411,9 @@ pub async fn route(
         methods::SESSION_HANDOFF => {
             let state = Arc::clone(&state);
             let params = request.params.clone();
-            run_blocking(move || crate::handoff::prepare(&state, params).map(Some)).await
+            return defer_blocking(&request.id, move || {
+                crate::handoff::prepare(&state, params).map(Some)
+            });
         }
         methods::SESSION_TAKE_CONTROL => {
             session_take_control(&state, conn, &request.params).map(Some)
@@ -933,6 +923,8 @@ fn session_search(
             }
         }
     }
+    // 디렉터리는 검색마다 한 번만 열거한다(세션마다 열거하면 O(세션 × 파일)).
+    let runs = term_pty::segments::list_runs(&state.paths.journals_dir()).unwrap_or_default();
     if let Ok(records) = state.storage.sessions() {
         for record in records.into_iter().rev() {
             if record.replay_status == "deleted" || live_ids.contains(record.id.as_str()) {
@@ -946,7 +938,7 @@ fn session_search(
                 continue;
             }
             let path = state.paths.journal(record.id.as_str());
-            if path.is_file() {
+            if runs.contains_key(&path) {
                 targets.push((record.id, path));
             }
         }
@@ -962,7 +954,9 @@ fn session_search(
             break;
         }
         scanned += 1;
-        let outcome = crate::search_scan::scan_journal(&path, &params, &needle);
+        // 열거 뒤에 생긴 활성 저널은 목록에 없다 — 닫힌 세그먼트 없이 본다.
+        let closed = runs.get(&path).map_or(&[][..], Vec::as_slice);
+        let outcome = crate::search_scan::scan_run(&path, closed, &params, &needle);
         total_scanned += outcome.scanned_bytes;
         if outcome.truncated {
             truncated = true;
@@ -1305,12 +1299,25 @@ fn match_hook_workload(
                 continue;
             }
             let agent_pid = guard.agent.as_ref().map(|a| a.pid);
-            if agent_pid == Some(*pid) || guard.shell_pid == Some(*pid) {
+            if agent_pid == Some(*pid)
+                || (guard.shell_pid == Some(*pid)
+                    && shell_pid_is_current(state.shell_identity(&guard.workload_id), *pid))
+            {
                 return Some((guard.workload_id.clone(), *pid));
             }
         }
     }
     None
+}
+
+/// 이 셸 pid가 아직 스폰 때의 그 프로세스인가. 셸이 나간 뒤 pid가 재사용되면
+/// 남의 프로세스에서 온 보고가 이 워크로드에 붙는다. 신원을 기록하지 못한
+/// 셸은 견줄 것이 없어 예전처럼 pid만 본다.
+fn shell_pid_is_current(recorded: Option<term_contracts::ids::ProcessIdentity>, pid: u32) -> bool {
+    recorded.is_none_or(|recorded| {
+        term_platform::identity::process_identity(pid)
+            .is_some_and(|live| recorded.same_process(&live))
+    })
 }
 
 /// 이 hook 보고가 그 pane의 AI CLI(`badge`: 감지된 이름·루트 pid)가 아닌 다른 프로세스에서
@@ -1373,7 +1380,10 @@ fn match_origin_workload(
             if guard.state != WorkloadState::Running {
                 continue;
             }
-            if guard.agent.as_ref().map(|a| a.pid) == Some(*pid) || guard.shell_pid == Some(*pid) {
+            if guard.agent.as_ref().map(|a| a.pid) == Some(*pid)
+                || (guard.shell_pid == Some(*pid)
+                    && shell_pid_is_current(state.shell_identity(&guard.workload_id), *pid))
+            {
                 return Some(guard.workload_id.clone());
             }
         }
@@ -2099,9 +2109,9 @@ fn workload_processes(
     let entry = state
         .workload_entry(&workload_id)
         .ok_or_else(|| RpcError::new(ErrorCode::InvalidArgument, "workload not found"))?;
-    let (group, shell_pid) = {
+    let group = {
         let guard = entry.lock().unwrap_or_else(|p| p.into_inner());
-        (guard.group.clone(), guard.shell_pid)
+        guard.group.clone()
     };
     let members = match group {
         Some(group) => state
@@ -2112,8 +2122,11 @@ fn workload_processes(
         // pid의 프로세스 트리이며(08 §1.2, 04-ui의 "direct shell workload는
         // session 단위 자원 관측"), `usage`가 이미 그 트리를 쓴다. 여기서만
         // 빈 목록을 돌려주면 셸 pane의 프로세스 표가 영영 비어 있게 된다.
-        None => match shell_pid {
-            Some(root) => crate::telemetry_loop::scan_shell_tree(root),
+        // 루트는 스폰 시점 신원으로 검증한다 — 맨 pid는 재사용되면 남의 트리다.
+        None => match state.shell_identity(&workload_id) {
+            Some(root) => {
+                crate::telemetry_loop::scan_shell_tree_verified(state, &workload_id, &root)
+            }
             // 대기 중이거나 이미 끝난 워크로드: 볼 프로세스가 없다.
             None => Vec::new(),
         },
@@ -3284,6 +3297,20 @@ fn host_info(state: &Arc<DaemonState>) -> serde_json::Value {
             // quota), which the sample's `logical_cpu_count` does not see.
             "cpu_slot_capacity": state.ledger.config().cpu_slot_capacity(),
         });
+        let total_bytes = state
+            .host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .0
+            .as_ref()
+            .and_then(|sample| sample.total_bytes());
+        if let Some(total_bytes) = total_bytes {
+            let admission = state.ledger.config();
+            info["reservation_placement_v1"]["host_reserve_bytes"] =
+                json!(admission.host_reserve_bytes(total_bytes).to_string());
+            info["reservation_placement_v1"]["managed_budget_bytes"] =
+                json!(admission.managed_budget_bytes(total_bytes).to_string());
+        }
     }
     // Mission dispatch holding ready work off the host is no mission event (02 §3).
     if let Some(wait) = state
@@ -3854,6 +3881,19 @@ fn daemon_shutdown(
 mod tests {
     use super::*;
 
+    /// 셸 pid가 재사용되면(같은 pid, 다른 시작 토큰) 그 프로세스의 hook 보고를
+    /// 이 셸의 것으로 보지 않는다. 신원이 없는 셸은 pid만 본다.
+    #[test]
+    fn a_recycled_shell_pid_does_not_claim_a_hook_report() {
+        let pid = std::process::id();
+        let live = term_platform::identity::process_identity(pid).expect("own identity");
+        let mut recycled = live.clone();
+        recycled.start_token.push('0');
+        assert!(shell_pid_is_current(Some(live), pid));
+        assert!(!shell_pid_is_current(Some(recycled), pid));
+        assert!(shell_pid_is_current(None, pid));
+    }
+
     #[test]
     fn host_gpu_capacity_and_reservation_require_valid_unique_bindings() {
         use term_contracts::metrics::PressureLevel;
@@ -4002,12 +4042,24 @@ mod tests {
         state.ledger.reserve(id.clone(), 7 << 30, 3).unwrap();
         // Half of the daemon's own CPU count, as admission enforces it.
         let capacity = (state.logical_cpus / 2).max(1);
+        let total_bytes = state
+            .host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .0
+            .as_ref()
+            .and_then(|sample| sample.total_bytes())
+            .unwrap();
+        let host_reserve = state.ledger.config().host_reserve_bytes(total_bytes);
+        let managed_budget = state.ledger.config().managed_budget_bytes(total_bytes);
         assert_eq!(
             host_info(&state)["reservation_placement_v1"],
             json!({
                 "reservation_bytes": (7u64 << 30).to_string(), "cpu_slots": 3,
                 "active": 1, "concurrency": state.config.managed_concurrency(),
                 "cpu_slot_capacity": capacity,
+                "host_reserve_bytes": host_reserve.to_string(),
+                "managed_budget_bytes": managed_budget.to_string(),
             })
         );
         assert!(state.ledger.release(&id));
@@ -4017,6 +4069,8 @@ mod tests {
                 "reservation_bytes": "0", "cpu_slots": 0,
                 "active": 0, "concurrency": state.config.managed_concurrency(),
                 "cpu_slot_capacity": capacity,
+                "host_reserve_bytes": host_reserve.to_string(),
+                "managed_budget_bytes": managed_budget.to_string(),
             })
         );
     }

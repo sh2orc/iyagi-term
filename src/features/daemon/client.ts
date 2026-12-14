@@ -392,10 +392,13 @@ export type HandoffRuleAction =
   | (({ action: "arm" } | { action: "arm_automation"; rule_id: string }) & {
       source_id: string; pid: number; agent: string; conversation: string | null; after_seq: string;
       resume_on_exit?: boolean; switch_at_percent?: number; provider: string; model: string; request: LaunchRequest; prompt_header: string;
+      summary_language?: "ko" | "en";
     });
 
 export interface HandoffContext {
   recent: string;
+  summary_available?: boolean;
+  brief?: string | null;
   first_seq: string;
   last_seq: string;
   reader_argv: string[];
@@ -403,6 +406,10 @@ export interface HandoffContext {
   cwd: string | null;
   children: string[] | null;
 }
+
+export type HandoffPreview = Pick<HandoffContext, "first_seq" | "last_seq" | "source_pid" | "cwd"> & {
+  language: "ko" | "en";
+};
 
 export interface DetachParams {
   session_id: SessionId;
@@ -657,7 +664,7 @@ export interface DaemonClient {
   /** 저널 전체 substring 검색(W2 — 스크롤백 밖 과거 출력). */
   handoffRoutes(): Promise<HandoffRoutes>;
   handoffRules(action: HandoffRuleAction): Promise<HandoffRule[]>;
-  sessionHandoff(sessionId: string, afterSeq: string): Promise<HandoffContext>;
+  sessionHandoff(sessionId: string, afterSeq: string, summaryFor?: HandoffPreview): Promise<HandoffContext>;
   sessionSearch(params: SessionSearchParams): Promise<SessionSearchResult>;
   /**
    * 관측 게이트웨이 상태(정책·수신 포트·토큰 장부). Z.ai 라우팅 Claude pane의

@@ -1339,6 +1339,7 @@ impl DaemonState {
             reservation_bytes: entry.policy.reservation_bytes.clone(),
             cpu_slots: entry.policy.cpu_slots,
             enforcement: entry.policy.enforcement,
+            reserved: Some(entry.reserved),
             root_exited: entry.root_exited,
             cancel_requested: entry.cancel_requested,
             exit_code: entry.exit_code,

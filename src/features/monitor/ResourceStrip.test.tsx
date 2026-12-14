@@ -367,9 +367,8 @@ describe("ResourceStrip 빌드·시험", () => {
     const shell = { workload_id: "w1", mode: "shell", state: "RUNNING" };
     const html = render([{ ...shell, heavy_task: "cargo" }, { ...shell, workload_id: "w2", heavy_task: "vitest" }]);
     const text = t("monitor.strip.heavy", { tasks: "cargo, vitest" });
-    // 보이는 글자와 스크린리더용 요약에 한 번씩.
-    expect(html.split(text)).toHaveLength(3);
-    expect(html).toContain(t("monitor.strip.heavyTitle"));
+    expect(html).toContain(`title="${t("monitor.strip.heavyTitle")}"> · ${text}</span>`);
+    expect(html).toContain(`hidden="">${t("monitor.strip.noAgents")} · ${text}</span>`);
     for (const workloads of [[shell], [{ ...shell, heavy_task: "cargo", hostId: "build-box" }]]) {
       expect(render(workloads)).not.toContain(t("monitor.strip.heavyTitle"));
     }
@@ -387,7 +386,7 @@ describe("ResourceStrip 에이전트 요약", () => {
     };
   }
 
-  it("터미널에서 감지한 에이전트를 종류별로 세고, 관리 실행이 없으면 그 수는 적지 않는다", () => {
+  it("감지한 에이전트 합계와 활동 수만 표시하고 종류별 수는 툴팁에 둔다", () => {
     useWorkbenchStore.setState({
       host: sample(10),
       panes: {
@@ -402,7 +401,8 @@ describe("ResourceStrip 에이전트 요약", () => {
       queue: [],
     });
     const html = renderToStaticMarkup(<ResourceStrip />);
-    expect(html).toContain("Claude Code 1 · Z.ai 1 · Codex 1 · Kimi Code 2");
+    expect(html).toContain('<span>AI 5</span><span class="strip-agents-working">▶1</span><span class="strip-agents-waiting">!1</span></button>');
+    expect(html).toContain('title="AI 5 (Claude Code 1 · Z.ai 1 · Codex 1 · Kimi Code 2)');
     expect(html).toContain(t("monitor.strip.agentsWorking", { n: 1 }));
     expect(html).toContain(t("monitor.strip.agentsWaiting", { n: 1 }));
     expect(html).not.toContain(t("monitor.strip.managed", { running: 0, queued: 0 }));

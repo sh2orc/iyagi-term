@@ -21,6 +21,7 @@
 //! [`SegmentTracker`] is the writer's live head/tail summary shared with the
 //! daemon (attach start seq, dropped bytes) without locking the writer.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -153,6 +154,46 @@ pub fn list_closed_segments(base: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     }
     found.sort_by_key(|(index, _)| *index);
     Ok(found)
+}
+
+/// Every journal run in `dir` from a single listing: active path → closed
+/// segments (ascending). A run whose active file is missing is left out, as
+/// a caller checking `base.is_file()` would.
+pub fn list_runs(dir: &Path) -> io::Result<HashMap<PathBuf, Vec<(u64, PathBuf)>>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error),
+    };
+    let mut runs = HashMap::new();
+    let mut closed = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        match path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .filter(|ext| ext.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|ext| ext.parse::<u64>().ok())
+        {
+            Some(index) => closed.push((path.with_extension(""), index, path)),
+            None => {
+                runs.insert(path, Vec::new());
+            }
+        }
+    }
+    for (base, index, path) in closed {
+        if let Some(segments) = runs.get_mut(&base) {
+            segments.push((index, path));
+        }
+    }
+    for segments in runs.values_mut() {
+        segments.sort_by_key(|(index, _)| *index);
+    }
+    Ok(runs)
 }
 
 /// Every file of the journal run (closed segments ascending, then the
@@ -465,6 +506,26 @@ impl JournalSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The single listing agrees with the per-run one for every run, and a
+    /// run without its active file is left out.
+    #[test]
+    fn one_listing_matches_the_per_run_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "a.mtj", "a.mtj.10", "a.mtj.9", "b.mtj", "c.mtj.1", "ab.mtj", "ab.mtj.2",
+        ] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("b.mtj.4")).unwrap();
+        let runs = list_runs(dir.path()).unwrap();
+        assert_eq!(runs.len(), 3);
+        for name in ["a.mtj", "b.mtj", "ab.mtj"] {
+            let base = dir.path().join(name);
+            assert_eq!(runs[&base], list_closed_segments(&base).unwrap(), "{name}");
+        }
+        assert!(list_runs(&dir.path().join("none")).unwrap().is_empty());
+    }
 
     #[test]
     fn segment_paths_and_listing() {

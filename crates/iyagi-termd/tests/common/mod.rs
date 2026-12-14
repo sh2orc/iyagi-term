@@ -475,6 +475,126 @@ impl Drop for DaemonProc {
     }
 }
 
+/// Runs only as a child of `spawn_placement_fixture`; production binaries never
+/// accept or read this fixture. Tests may pin CPU and memory telemetry.
+pub fn run_placement_fixture_daemon() {
+    use term_platform::telemetry::{
+        CpuReading, DiskReading, InterfaceReading, MemoryReading, PlatformSource, ProcessReading,
+        SysinfoSource, SystemClock, TelemetrySampler,
+    };
+
+    struct FixtureSource {
+        inner: SysinfoSource,
+        mount: String,
+        memory: Option<MemoryReading>,
+        cpu: Option<CpuReading>,
+    }
+    impl PlatformSource for FixtureSource {
+        fn refresh_host(&mut self) {
+            self.inner.refresh_host();
+        }
+        fn refresh_disks(&mut self) -> bool {
+            true
+        }
+        fn refresh_networks(&mut self) {
+            self.inner.refresh_networks();
+        }
+        fn refresh_processes(&mut self, pids: &[u32]) {
+            self.inner.refresh_processes(pids);
+        }
+        fn read_memory(&self) -> MemoryReading {
+            self.memory.unwrap_or_else(|| self.inner.read_memory())
+        }
+        fn read_cpu(&self) -> CpuReading {
+            self.cpu.clone().unwrap_or_else(|| self.inner.read_cpu())
+        }
+        fn read_disks(&self) -> Vec<DiskReading> {
+            vec![DiskReading {
+                mount: self.mount.clone(),
+                capacity_bytes: 20 << 30,
+                free_bytes: 10 << 30,
+            }]
+        }
+        fn read_interfaces(&self) -> Vec<InterfaceReading> {
+            self.inner.read_interfaces()
+        }
+        fn read_process(&self, pid: u32) -> Option<ProcessReading> {
+            self.inner.read_process(pid)
+        }
+    }
+
+    let dir = std::env::var_os("IYAGI_PLACEMENT_FIXTURE_DIR").expect("fixture data directory");
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+    // A test can pin host memory ("<total> <available>") for exact admission math.
+    let memory = std::fs::read_to_string(std::path::Path::new(&dir).join("fixed-memory"))
+        .ok()
+        .map(|text| {
+            let bytes: Vec<u64> = text
+                .split_whitespace()
+                .map(|value| value.parse().expect("fixed memory bytes"))
+                .collect();
+            MemoryReading {
+                total_bytes: bytes[0],
+                available_bytes: bytes[1],
+                used_bytes: bytes[0] - bytes[1],
+                swap_used_bytes: 0,
+            }
+        });
+    // Likewise "<logical> <used>" pins host CPU telemetry for placement tests.
+    let cpu = std::fs::read_to_string(std::path::Path::new(&dir).join("fixed-cpu"))
+        .ok()
+        .map(|text| {
+            let values: Vec<&str> = text.split_whitespace().collect();
+            CpuReading {
+                logical_count: values[0].parse().expect("fixed logical CPU count"),
+                cores_used: Some(values[1].parse().expect("fixed used CPU cores")),
+            }
+        });
+    // Or a mock GPU, like IYAGI_FIXTURE_GPU, for a test that also pins memory.
+    let mock_gpu = std::path::Path::new(&dir).join("mock-gpu").exists();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let daemon = iyagi_termd_lib::Daemon::start(dir.into(), runtime.handle().clone()).unwrap();
+    let state = &daemon.state;
+    // Tests never probe a real host GPU, even on a Linux machine with NVIDIA.
+    *state.gpu_inventory.lock().unwrap() = None;
+    if let Some(path) = std::env::var_os("IYAGI_FIXTURE_NVIDIA_SMI") {
+        *state.gpu_inventory.lock().unwrap() = Some(Arc::new(
+            iyagi_termd_lib::gpu_inventory::NvidiaSmiInventory::new(path.into()),
+        ));
+    }
+    if std::env::var_os("IYAGI_FIXTURE_GPU").is_some() || mock_gpu {
+        struct MockGpu;
+        impl iyagi_termd_lib::state::GpuInventory for MockGpu {
+            fn devices(&self) -> Option<Vec<String>> {
+                Some(vec!["mock-gpu-0".into()])
+            }
+            fn cuda_visible_device(&self, id: &str) -> Option<String> {
+                Some(id.to_string())
+            }
+        }
+        *state.gpu_inventory.lock().unwrap() = Some(Arc::new(MockGpu));
+    }
+    let source = FixtureSource {
+        inner: SysinfoSource::new(),
+        mount: state.paths.journals_dir().to_string_lossy().into_owned(),
+        memory,
+        cpu,
+    };
+    let mut sampler = TelemetrySampler::with_source(Arc::new(SystemClock::new()), Box::new(source));
+    let now = state.now_ms();
+    let sample = sampler.poll_host(now);
+    *state.host.lock().unwrap() = (Some(sample), now);
+    *state.telemetry.lock().unwrap() = sampler;
+    let code = runtime.block_on(daemon.run());
+    runtime.shutdown_background();
+    std::process::exit(code);
+}
+
 /// Data dirs to remove when the test process exits. Not earlier: a test may
 /// restart its daemon on the same dir. A failing test keeps its dir, whose
 /// `daemon-stderr.log` and `data/` explain the failure.

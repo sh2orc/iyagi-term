@@ -224,6 +224,8 @@ fn rpc_timeout(method: &str) -> Duration {
         // `runtime.detect`: version probes, a 2 s self-check, then model
         // listings (Codex up to 8 s), one stage after another.
         mission_methods::BINDING_PROBE | mission_methods::RUNTIME_DETECT => Duration::from_secs(30),
+        // A confirmed handoff can wait for credentials and a bounded model call.
+        methods::SESSION_HANDOFF => Duration::from_secs(30),
         methods::SUMMARY_RUN_NOW => Duration::from_secs(55),
         _ => RPC_TIMEOUT,
     }
@@ -769,6 +771,256 @@ mod tests {
         assert!(rpc_timeout(mission_methods::RUNTIME_DETECT) >= Duration::from_secs(2 + 2 + 8));
     }
 
+    /// Build the atomic_shell_placement test and set IYAGI_PLACEMENT_TEST_BINARY to it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires the daemon placement fixture and native PTY support"]
+    async fn native_multi_resource_launch_passes_through_bridge_commands() {
+        use std::process::{Child, Command, Stdio};
+        use tauri::Manager as _;
+
+        const MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+        const DISK_BYTES: u64 = 16 * 1024 * 1024;
+
+        struct DaemonProcess(Child);
+        impl Drop for DaemonProcess {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let binary = std::env::var_os("IYAGI_PLACEMENT_TEST_BINARY")
+            .expect("set IYAGI_PLACEMENT_TEST_BINARY to the atomic_shell_placement test binary");
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::write(
+            dir.path().join("fixed-memory"),
+            format!(
+                "{} {}",
+                64u64 * 1024 * 1024 * 1024,
+                48u64 * 1024 * 1024 * 1024
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("fixed-cpu"), "8 1").unwrap();
+        std::fs::write(dir.path().join("mock-gpu"), "").unwrap();
+        let config_path = dir.path().join("test-config.json");
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                "admission": {
+                    "host_reserve_min_bytes": 1,
+                    "host_reserve_percent": 0,
+                    "managed_budget_percent": 100,
+                    "critical_available_percent": 0,
+                    "critical_available_bytes": 0,
+                    "warning_available_percent": 0,
+                    "recovery_available_percent": 0,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stderr = std::fs::File::create(dir.path().join("daemon-stderr.log")).unwrap();
+        let _daemon = DaemonProcess(
+            Command::new(binary)
+                .args([
+                    "--exact",
+                    "placement_fixture_daemon",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("IYAGI_PLACEMENT_FIXTURE_DIR", dir.path())
+                .env("IYAGI_TEST_CONFIG", &config_path)
+                .env("HISTFILE", "/dev/null")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(stderr))
+                .spawn()
+                .unwrap(),
+        );
+        assert!(
+            super::super::daemon_manager::wait_ready(
+                dir.path(),
+                std::time::Instant::now() + super::super::daemon_manager::READY_TIMEOUT,
+            )
+            .await
+        );
+
+        let app = tauri::test::mock_app();
+        app.manage(BridgeState::new());
+        let hello = bridge_connect(
+            app.state::<BridgeState>(),
+            Some(dir.path().to_string_lossy().into_owned()),
+            None,
+        )
+        .await
+        .unwrap();
+        let rpc = |id: &str, method: &str, params: Value| {
+            bridge_rpc(
+                app.state::<BridgeState>(),
+                id.to_owned(),
+                method.to_owned(),
+                params,
+                None,
+            )
+        };
+        let disk_before = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let info = rpc("host-before", methods::HOST_INFO, serde_json::json!({}))
+                    .await
+                    .unwrap();
+                if let Some(bytes) = info["journal_disk_placement_v1"]["available_bytes"].as_str() {
+                    return bytes.parse::<u64>().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("journal disk telemetry did not become ready");
+        assert_eq!(disk_before, 8 * 1024 * 1024 * 1024);
+        let marker = dir.path().join("native-resources-ok");
+        let request_id = Uuid::new_v4().to_string();
+        let launch = serde_json::json!({
+            "request_id": request_id,
+            "profile_id": "shell",
+            "cwd": dir.path(),
+            "program": "/bin/sh",
+            "argv": [
+                "-c",
+                "printf '%s' \"$CUDA_VISIBLE_DEVICES\" > \"$1\"; exec sleep 60",
+                "sh",
+                marker,
+            ],
+            "env_overrides": {},
+            "mode": "shell",
+            "executor": {"kind": "local"},
+            "cols": 80,
+            "rows": 24,
+            "priority": 1,
+            "policy": {
+                "reservation_bytes": MEMORY_BYTES.to_string(),
+                "cpu_slots": 1,
+                "enforcement": "observe",
+                "memory_max_bytes": null,
+                "cpu_max_cores": null,
+                "pids_max": null,
+            },
+            "required_disk_bytes": DISK_BYTES.to_string(),
+            "require_gpu": true,
+            "expected_connection_id": hello.connection_id,
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let launched = loop {
+            match rpc(
+                &Uuid::new_v4().to_string(),
+                methods::WORKLOAD_LAUNCH_RESERVED_SHELL_RESOURCES,
+                launch.clone(),
+            )
+            .await
+            {
+                Ok(value) => break value,
+                Err(error)
+                    if matches!(
+                        error["details"]["reason_code"].as_str(),
+                        Some("WAIT_TELEMETRY" | "PLACEMENT_CPU_HEADROOM")
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => panic!("native resource launch failed: {error}"),
+            }
+        };
+        assert_eq!(launched["state"], "RUNNING");
+        assert_eq!(
+            launched["effective_policy"]["reservation_bytes"],
+            MEMORY_BYTES.to_string()
+        );
+        assert_eq!(launched["effective_policy"]["cpu_slots"], 1);
+        assert_eq!(launched["gpu_device_id"], "mock-gpu-0");
+        assert_eq!(
+            launched["disk_reservation"]["bytes"],
+            DISK_BYTES.to_string()
+        );
+        assert!(launched["disk_reservation"]["mount"].is_string());
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the reserved shell did not execute");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "mock-gpu-0");
+
+        let running = rpc("host-running", methods::HOST_INFO, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            running["reservation_placement_v1"]["reservation_bytes"],
+            MEMORY_BYTES.to_string()
+        );
+        assert_eq!(running["reservation_placement_v1"]["cpu_slots"], 1);
+        assert_eq!(running["reservation_placement_v1"]["active"], 1);
+        assert_eq!(running["gpu_placement_v1"]["available"], 0);
+        assert_eq!(
+            running["journal_disk_placement_v1"]["available_bytes"],
+            (disk_before - DISK_BYTES).to_string()
+        );
+
+        rpc(
+            "cancel-resources",
+            methods::WORKLOAD_CANCEL,
+            serde_json::json!({
+                "request_id": Uuid::new_v4().to_string(),
+                "workload_id": launched["workload_id"],
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let info = rpc("host-released", methods::HOST_INFO, serde_json::json!({}))
+                    .await
+                    .unwrap();
+                let disk = info["journal_disk_placement_v1"]["available_bytes"]
+                    .as_str()
+                    .and_then(|bytes| bytes.parse::<u64>().ok());
+                if info["reservation_placement_v1"]["reservation_bytes"] == "0"
+                    && info["reservation_placement_v1"]["cpu_slots"] == 0
+                    && info["reservation_placement_v1"]["active"] == 0
+                    && info["gpu_placement_v1"]["available"] == 1
+                    && disk == Some(disk_before)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("CPU, memory, journal disk, and GPU reservations were not released");
+        let snapshot = rpc(
+            "released-snapshot",
+            methods::SYSTEM_SNAPSHOT,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        let workload = snapshot["workloads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|workload| workload["workload_id"] == launched["workload_id"])
+            .unwrap();
+        assert!(matches!(
+            workload["state"].as_str(),
+            Some("CANCELLED" | "STOPPING")
+        ));
+        bridge_disconnect(app.state::<BridgeState>(), None)
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn method_allowlist_excludes_hello_and_session_ack() {
         assert!(!is_allowed_method("hello"));
@@ -1053,8 +1305,7 @@ fn hook_command_from(binary: &str, agent: Option<&str>) -> String {
 /// Claude/Codex는 hook `command`를 **셸을 거쳐** 실행한다. 설치본 경로에는
 /// 공백이 있으므로(`/Applications/IYAGI.app/Contents/MacOS/iyagi-termd`)
 /// 반드시 인용해야 한다 — 인용이 없으면 설치 빌드에서 훅이 아예 실행되지
-/// 않았다. 또 `daemon_manager`의 후보에는 상대경로(`target/debug/iyagi-termd`)
-/// 가 있는데, hook은 CLI의 작업 디렉터리에서 돌기 때문에 상대경로는 의미가
+/// 않았다. 또 `IYAGI_TERMD_PATH`는 상대경로일 수 있는데, hook은 CLI의 작업 디렉터리에서 돌기 때문에 상대경로는 의미가
 /// 없다 — `canonicalize`로 절대화하고, 그마저 실패하면 PATH에 의존하는
 /// 맨몸 `iyagi-termd`로 폴백한다.
 fn hook_binary_token(located: Option<std::path::PathBuf>) -> String {

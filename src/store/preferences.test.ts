@@ -69,6 +69,7 @@ describe("sanitizePreferences", () => {
       theme: "light",
       claudeFullAutonomy: false,
       codexFullAutonomy: true,
+      automationFullAccess: false,
       claudeProvider: "zai-coding-plan",
       zaiMainModel: "glm-5.3-flash[1m]",
       minimaxMainModel: "MiniMax-M3.1-Flash",
@@ -204,7 +205,7 @@ describe("preferences store", () => {
     const all = Object.keys(DEFAULT_PREFERENCES).sort();
     expect([...SETTINGS_RESET_KEYS, ...SETTINGS_KEPT_KEYS].sort()).toEqual(all);
     // 꺼 둔 자율 권한·켜 둔 킬 스위치가 "기본값으로 되돌리기" 한 번에 풀리면 안 된다.
-    for (const key of ["claudeFullAutonomy", "codexFullAutonomy", "gatewayBlocked", "gatewayObservability", "claudeProvider", "shortcutOverrides"]) {
+    for (const key of ["claudeFullAutonomy", "codexFullAutonomy", "automationFullAccess", "gatewayBlocked", "gatewayObservability", "claudeProvider", "shortcutOverrides"]) {
       expect(SETTINGS_RESET_KEYS).not.toContain(key);
       expect(SETTINGS_KEPT_KEYS).toContain(key);
     }
@@ -247,6 +248,7 @@ describe("preferences store", () => {
     expect(JSON.parse([...values.values()][0]).state).toEqual({
       claudeFullAutonomy: false,
       codexFullAutonomy: false,
+      automationFullAccess: false,
       claudeProvider: "zai-coding-plan",
       zaiMainModel: "glm-5.3-flash[1m]",
       minimaxMainModel: "MiniMax-M3.1-Flash",
@@ -379,6 +381,10 @@ describe("자원 정책 사용자 변경분(resourceGuardOverrides · reliefAuto
 describe("autonomy preference defaults", () => {
   it("defaults existing installations to on while retaining explicit unchecked values", () => {
     expect(sanitizePreferences({}).claudeFullAutonomy).toBe(true);
+    // 새 자동 입력 규칙의 FULL ACCESS 기본값은 꺼짐 — 켜 둔 사람만 새 규칙이 그렇게 시작한다.
+    expect(sanitizePreferences({}).automationFullAccess).toBe(false);
+    expect(sanitizePreferences({ automationFullAccess: true }).automationFullAccess).toBe(true);
+    expect(sanitizePreferences({ automationFullAccess: "true" }).automationFullAccess).toBe(false);
     expect(sanitizePreferences({}).codexFullAutonomy).toBe(true);
     expect(sanitizePreferences({ claudeFullAutonomy: false, codexFullAutonomy: true })).toMatchObject({ claudeFullAutonomy: false, codexFullAutonomy: true });
     expect(sanitizePreferences({ claudeFullAutonomy: "false", codexFullAutonomy: 0 })).toMatchObject({ claudeFullAutonomy: true, codexFullAutonomy: true });

@@ -113,10 +113,19 @@ fn changed() -> RpcError {
     RpcError::new(ErrorCode::RevisionConflict, "draft or terminal changed")
 }
 
-fn ready(id: &SessionId, now: u64) -> bool {
+/// 지금 초안을 넣을 수 없는 이유(없으면 보낸다). 가드가 본 사유를 그대로 돌려준다 —
+/// 화면이 "무엇을 먼저 처리해야 하는지"를 알 수 있어야 한다. `session`은 세션이 있으면
+/// 가드 정지 여부, 없으면 `None`(터미널이 사라졌다).
+fn blocked_reason(id: &SessionId, now: u64, session: Option<bool>) -> Option<&'static str> {
+    let Some(suspended) = session else {
+        return Some("session-gone");
+    };
+    if suspended {
+        return Some("guard-suspended");
+    }
     let mut lock = watches();
     let Some(watch) = lock.as_mut().and_then(|map| map.get_mut(id)) else {
-        return false;
+        return Some("initializing");
     };
     decide::guard(
         &GuardFacts {
@@ -126,7 +135,6 @@ fn ready(id: &SessionId, now: u64) -> bool {
         },
         now,
     )
-    .is_none()
 }
 
 fn unknown() -> RpcError {
@@ -288,11 +296,12 @@ fn resolve_live(
     let actor = session
         .as_ref()
         .and_then(|s| actor_for(state, &s.workload_id));
+    let session_state = session
+        .as_ref()
+        .map(|s| state.guard_view(&s.workload_id).0.is_suspended());
     let blocked = apply
-        && (!ready(id, now)
-            || session
-                .as_ref()
-                .is_none_or(|s| state.guard_view(&s.workload_id).0.is_suspended()));
+        .then(|| blocked_reason(id, now, session_state))
+        .flatten();
     let refresh = if params.action == Some(AutomationAction::Regenerate) {
         let mut live = live_terminals(state);
         mark_suspended(state, &mut live);
@@ -311,13 +320,27 @@ fn resolve_live(
         e.rule_revisions.get(&params.rule_id).map(String::as_str),
         params.expected_rule_revision.as_deref(),
     )?;
-    if blocked {
-        return Err(changed());
+    if let Some(reason) = blocked {
+        return Err(rejected(
+            ErrorCode::RevisionConflict,
+            "the terminal is not ready for this draft",
+            reason,
+        ));
     }
     if (apply || refresh.is_some())
         && (e.other_writers(&params.rule_id).contains(id) || e.unsent_lines.contains_key(id))
     {
-        return Err(changed());
+        // 같은 터미널을 다른 규칙이 쓰는 중이거나, 대신 입력한 글자가 줄에 남아 있다.
+        let reason = if e.unsent_lines.contains_key(id) {
+            "unsent-input"
+        } else {
+            "other-writer"
+        };
+        return Err(rejected(
+            ErrorCode::RevisionConflict,
+            "the terminal is not ready for this draft",
+            reason,
+        ));
     }
     let rt = e
         .rules
@@ -490,7 +513,56 @@ fn resolve_live(
 
 #[cfg(test)]
 mod tests {
-    use super::valid_line;
+    use super::*;
+    use term_contracts::ids::WorkloadId;
+
+    /// 가드 거절은 무엇을 먼저 처리해야 하는지 그 사유를 그대로 알린다.
+    #[test]
+    fn a_blocked_draft_names_the_guard_reason() {
+        const NOW: u64 = 100_000;
+        let id = SessionId::generate();
+        // 터미널이 없거나 가드가 정지돼 있으면 감시 기록을 보기 전에 알린다.
+        assert_eq!(blocked_reason(&id, NOW, None), Some("session-gone"));
+        assert_eq!(
+            blocked_reason(&id, NOW, Some(true)),
+            Some("guard-suspended")
+        );
+        assert_eq!(
+            blocked_reason(&id, NOW, Some(false)),
+            Some("initializing"),
+            "감시 기록이 아직 없으면 보낼 수 없다"
+        );
+
+        type Case = (fn(&mut SessionWatch), Option<&'static str>);
+        let cases: [Case; 8] = [
+            (|_| {}, None),
+            (
+                |w| w.on_client_input(NOW - 10_000, b"draft"),
+                Some("unsent-input"),
+            ),
+            (|w| w.on_client_input(NOW, b"x"), Some("user-typing")),
+            (|w| w.on_approval_request(NOW), Some("approval-pending")),
+            (
+                |w| w.on_agent_status(NOW, Some("waiting")),
+                Some("agent-waiting"),
+            ),
+            (|w| w.on_output(NOW, b"Password:"), Some("secret-prompt")),
+            (
+                |w| w.on_output(NOW, b"Do you want to proceed?"),
+                Some("approval-pending"),
+            ),
+            (|w| w.on_injected(NOW - 1_000, false), Some("cooldown")),
+        ];
+        for (setup, expected) in cases {
+            let mut watch = SessionWatch::new(WorkloadId::generate());
+            setup(&mut watch);
+            watches()
+                .get_or_insert_with(HashMap::new)
+                .insert(id.clone(), watch);
+            assert_eq!(blocked_reason(&id, NOW, Some(false)), expected);
+        }
+    }
+
     #[test]
     fn edited_commands_require_confirmation_bound_to_the_exact_line_and_draft() {
         use sha2::{Digest, Sha256};

@@ -9,7 +9,7 @@ import { useWorkbenchStore } from "../../store/workbenchStore";
 import type { ReliefAction } from "../../generated/ReliefAction";
 import type { ShortcutAction } from "./shortcuts";
 import type { PaneMenuAction } from "./paneContextMenu";
-import { runPaneMenuAction, type PaneReliefMenuAction } from "./paneMenuActions";
+import { EMPTY_PANE_MENU_VALUES, runPaneMenuAction, type PaneReliefMenuAction } from "./paneMenuActions";
 
 function fakeController() {
   return {
@@ -30,11 +30,11 @@ function fakeController() {
 }
 
 const values = {
+  ...EMPTY_PANE_MENU_VALUES,
   link: "https://example.com/a",
   cwd: "/work/app/src",
   repository: "/work/app",
   resumeCommand: "claude --resume abc",
-  backgroundColor: null,
 };
 
 afterEach(() => useWorkbenchStore.setState({ focusedLeafId: null, modal: null }));
@@ -62,13 +62,14 @@ describe("runPaneMenuAction", () => {
   it("skips copy and open actions whose value is missing", () => {
     const controller = fakeController();
     const open = vi.fn(async (_url: string) => true);
-    const empty = { link: null, cwd: null, repository: null, resumeCommand: null, backgroundColor: null };
+    const empty = EMPTY_PANE_MENU_VALUES;
     for (const action of ["open-link", "copy-link", "copy-cwd", "copy-resume"] as PaneMenuAction[]) {
       runPaneMenuAction(controller, "leaf-1", action, empty, open);
     }
     expect(open).not.toHaveBeenCalled();
     expect(controller.copyText).not.toHaveBeenCalled();
     runPaneMenuAction(controller, "leaf-1", "new-mission-here", empty, open);
+    runPaneMenuAction(controller, "leaf-1", "handoff", empty, open);
     expect(useWorkbenchStore.getState().modal).toBeNull();
   });
 

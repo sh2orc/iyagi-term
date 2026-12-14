@@ -67,7 +67,7 @@ afterEach(() => {
   root = null;
   host?.remove();
   host = null;
-  useWorkbenchStore.setState({ panes: {}, tabs: [], focusedLeafId: null, workloadMemory: {} });
+  useWorkbenchStore.setState({ panes: {}, tabs: [], focusedLeafId: null, workloadMemory: {}, modal: null });
   vi.unstubAllGlobals();
 });
 
@@ -99,6 +99,33 @@ it("여러 창의 닫기 버튼이 각 제목을 현재 언어로 알리고 제�
   } finally {
     act(() => { useI18nStore.setState({ language: previousLanguage }); });
   }
+});
+
+it("한도에 걸린 터미널을 우클릭하면 당시의 대화를 대상으로 AI 전환 창을 연다", () => {
+  const controller = {
+    paneMouseTrackingActive: () => true, paneHoveredLink: () => null, clearInterventionBadge: vi.fn(),
+    paneHasSelection: () => false, paneFontSize: () => 13, focusPaneTerminal: vi.fn(),
+  } as unknown as SessionController;
+  const agent = {
+    agent: "claude", pid: 7, detected_at_ms: 1, session_id: "original",
+    usage_limits: { observed_at_unix_ms: Date.now(), five_hour: { used_percent: 100 } },
+  };
+  act(() => {
+    useWorkbenchStore.getState().paneAgent("a", agent);
+    root!.render(<ControllerContext.Provider value={controller}><TerminalPane leafId="a" /></ControllerContext.Provider>);
+  });
+  act(() => {
+    host!.querySelector(".terminal-pane")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, button: 2 }));
+  });
+  const first = document.querySelector<HTMLButtonElement>(".context-menu-item")!;
+  expect(first.dataset.id).toBe("handoff");
+  expect(useWorkbenchStore.getState().modal).toBeNull();
+  act(() => { useWorkbenchStore.getState().paneAgent("a", { ...agent, session_id: "another" }); });
+  act(() => first.click());
+  expect(useWorkbenchStore.getState().modal).toMatchObject({
+    kind: "handoff", source: { leafId: "a", sessionId: "sess-a", conversation: "original", cwd: "/work" },
+  });
+  expect(controller.focusPaneTerminal).not.toHaveBeenCalled();
 });
 
 it("스피너 프레임만 바뀌면 제목 글자만 바뀌고 머리글은 다시 그리지 않는다 — 반원·목록에 없는 글리프 모두", () => {

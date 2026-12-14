@@ -29,7 +29,8 @@ it.each(["success", "failure"] as const)("does not show another host's terminals
     get: (id: string) => id === "a" ? clientA : clientB,
     hosts: () => hosts, has: () => true, subscribe: () => () => undefined,
   } as unknown as HostClientManager;
-  useSummaryStore.setState({ records: {}, observedOutput: {}, openHostId: "a" });
+  useSummaryStore.getState().reset();
+  useSummaryStore.setState({ openHostId: "a" });
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
   try {
@@ -59,7 +60,7 @@ it.each(["success", "failure"] as const)("does not show another host's terminals
     }
   } finally {
     await act(async () => root.unmount());
-    useSummaryStore.setState({ records: {}, observedOutput: {}, openHostId: null });
+    useSummaryStore.getState().reset();
     container.remove();
     vi.unstubAllGlobals();
   }

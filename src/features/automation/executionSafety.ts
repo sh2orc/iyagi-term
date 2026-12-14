@@ -26,7 +26,10 @@ export function policySummary(policy: Policy, t: TFunc) {
 
 export function safetyExplanation(d: Decision, t: TFunc) {
   if (!validDecision(d)) return t("automation.ver.version_safety");
-  if (d.risk === "sensitive") return t("automation.reason.ai-sensitive");
+  // FULL ACCESS로 보낸 민감 입력은 차단이 아니다 — 같은 문구를 쓰면 이력이 틀리게 보인다.
+  if (d.risk === "sensitive") {
+    return d.action === "auto" ? t("automation.reason.ai-sensitive.sent") : t("automation.reason.ai-sensitive");
+  }
   return [t(`automation.safe.${d.risk}`), t(`automation.safe.${d.action}`),
     t("automation.safe.score", { actual: d.confidence, limit: d.min_confidence, count: d.successes }),
     t(`automation.safe.reason.${d.reason}`)].join(" · ");

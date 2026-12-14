@@ -1020,6 +1020,20 @@ impl Storage {
             .map_err(|_| MissionStoreError::WriterClosed)?
     }
 
+    /// Mark a display body expired after its file was removed.
+    pub fn mission_display_expire(&self, id: MissionId) -> MissionStoreResult<()> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.commands
+            .send(WriterCommand::MissionArtifactUpload {
+                op: crate::mission::artifacts::UploadOp::ExpireDisplay(id),
+                reply: reply_tx,
+            })
+            .map_err(|_| MissionStoreError::WriterClosed)?;
+        reply_rx
+            .recv()
+            .map_err(|_| MissionStoreError::WriterClosed)?
+    }
+
     /// Upload row lookup.
     pub fn mission_upload(
         &self,
@@ -1042,6 +1056,14 @@ impl Storage {
         now_iso: &str,
     ) -> MissionStoreResult<Vec<(MissionId, String)>> {
         self.read_mission(|conn| crate::mission::artifacts::expired_uploads(conn, now_iso))
+    }
+
+    /// Display bodies created before `cutoff_iso` (sweep input).
+    pub fn mission_stale_display_bodies(
+        &self,
+        cutoff_iso: &str,
+    ) -> MissionStoreResult<Vec<(MissionId, String)>> {
+        self.read_mission(|conn| crate::mission::artifacts::stale_display_bodies(conn, cutoff_iso))
     }
 
     /// Non-terminal outbox rows (recovery scan).

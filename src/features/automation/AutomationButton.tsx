@@ -1,29 +1,70 @@
-/** 평소에는 아이콘 하나만 두고, 검토·보류·미확인 상태만 눈에 띄게 알린다. */
-import { useId } from "react";
+/** 실행·멈춤 수는 상시 보이고, 검토·보류·미확인 상태는 읽기 도구에도 알린다. */
+import { useContext, useEffect, useId, useRef, useState } from "react";
+import { ControllerContext } from "../../app/controllerContext";
 import { useI18n } from "../../i18n";
-import { useWorkbenchStore } from "../../store/workbenchStore";
+import { flashToast, useWorkbenchStore } from "../../store/workbenchStore";
 import { globalAutomationSummary } from "./automationSpec";
-import { useAutomationStore } from "./automationStore";
+import { useAutomationStore, confirmProviderPause } from "./automationStore";
 import "./automation.css";
 
 export function AutomationButton(): JSX.Element {
   const { t } = useI18n();
   const countId = useId();
+  const client = useContext(ControllerContext)?.hostManager?.local;
+  const latestClient = useRef(client);
+  latestClient.current = client;
+  const providerRequest = useRef(false);
+  const providerGeneration = useRef(0);
+  const [providerBusy, setProviderBusy] = useState(false);
+  useEffect(() => {
+    const api = client?.automationProviders;
+    if (!api) return;
+    const generation = ++providerGeneration.current;
+    void api.call(client, { action: "read" }).then(report => {
+      if (providerGeneration.current === generation && latestClient.current === client) {
+        useAutomationStore.setState({ providerPaused: report.paused });
+      }
+    }).catch(() => {});
+    return () => { providerGeneration.current += 1; };
+  }, [client]);
   const summary = useAutomationStore(s => globalAutomationSummary(s.rules, s.pauseFailures.size));
   const running = summary.running;
+  const providerPaused = useAutomationStore(s => s.providerPaused);
   const attention = summary.kind === "review" || summary.kind === "held" || summary.kind === "unconfirmed";
+  const hasStatus = providerPaused || summary.kind !== "none";
+  const badgeKind = providerPaused && !attention ? "paused" : summary.kind;
   const description = [
+    providerPaused ? t("automation.provider.paused") : null,
     running > 0 ? t("automation.runningCount", { n: running }) : null,
     summary.paused > 0 ? t("automation.pausedCount", { n: summary.paused }) : null,
     summary.attention > 0 ? t("automation.attentionCount", { n: summary.attention }) : null,
     summary.unconfirmed > 0 ? t("automation.list.pauseUnconfirmed", { n: summary.unconfirmed }) : null,
   ].filter(Boolean).join(" · ");
+  const toggleProviders = async () => {
+    if (!client?.automationProviders || providerRequest.current) return;
+    const providers = client.automationProviders.bind(client);
+    providerRequest.current = true;
+    providerGeneration.current += 1;
+    setProviderBusy(true);
+    try {
+      const current = await providers({ action: "read" });
+      if (latestClient.current !== client) return;
+      confirmProviderPause(current);
+      const updated = await providers({ action: current.paused ? "resume" : "pause", revision: current.revision });
+      if (latestClient.current === client) confirmProviderPause(updated);
+    } catch {
+      if (latestClient.current === client) flashToast(t("automation.provider.error"));
+    } finally {
+      providerRequest.current = false;
+      setProviderBusy(false);
+    }
+  };
 
   return (
     <div className="automation-controls">
       <button
         type="button"
-        aria-describedby={summary.kind !== "none" ? countId : undefined}
+        aria-describedby={hasStatus ? countId : undefined}
         className={`automation-button icon-button${attention ? " attention" : ""}`}
         aria-label={t(attention ? "automation.openAttention" : "automation.open")}
         title={[t(attention ? "automation.openAttention" : "automation.openHint"), description].filter(Boolean).join("\n")}
@@ -36,16 +77,28 @@ export function AutomationButton(): JSX.Element {
           <path d="M21 13v2a4 4 0 0 1-4 4H3" />
         </svg>
       </button>
-      {summary.kind !== "none" ? <span id={countId} hidden>{description}</span> : null}
-      {attention ? (
+      {client?.automationProviders && (
+        <button type="button" className="automation-global-toggle icon-button"
+          aria-label={t(providerPaused ? "automation.provider.resume" : "automation.provider.pause")}
+          title={`${t(providerPaused ? "automation.provider.resume" : "automation.provider.pause")}\n${t("automation.provider.hint")}`}
+          aria-busy={providerBusy} disabled={providerBusy} onClick={() => void toggleProviders()}>
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            {providerPaused
+              ? <path d="M8 5v14l11-7z" />
+              : <><path d="M6 5h4v14H6z" /><path d="M14 5h4v14h-4z" /></>}
+          </svg>
+        </button>
+      )}
+      {hasStatus ? <span id={countId} hidden>{description}</span> : null}
+      {hasStatus ? (
         <span
-          className={`automation-global-badge state-${summary.kind}`}
-          role="status"
-          aria-live="polite"
-          aria-atomic="true"
+          className={`automation-global-badge state-${badgeKind}`}
+          role={attention ? "status" : undefined}
+          aria-live={attention ? "polite" : undefined}
+          aria-atomic={attention ? "true" : undefined}
           title={description}
         >
-          {t(`automation.global.${summary.kind}`, { n: summary.n })}
+          {providerPaused && !attention ? t("automation.provider.paused") : t(`automation.global.${summary.kind}`, { n: summary.n })}
         </span>
       ) : null}
     </div>

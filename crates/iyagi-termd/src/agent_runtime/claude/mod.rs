@@ -373,8 +373,11 @@ impl FanOut {
         self.inner.publish(event);
     }
 
-    pub(crate) fn add_subscriber(&self, tx: mpsc::UnboundedSender<AdapterEvent>) {
-        self.inner.add_subscriber(tx);
+    pub(crate) fn add_subscriber(
+        &self,
+        tx: mpsc::UnboundedSender<AdapterEvent>,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        self.inner.add_subscriber(tx)
     }
 
     /// See [`super::codex::BoundedFanout::start_flusher`].
@@ -1583,8 +1586,8 @@ impl AgentAdapter for ClaudePrintAdapter {
 
     fn subscribe(&self) -> EventStream {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.inner.bus.add_subscriber(tx);
-        EventStream::new(rx, Arc::clone(&self.inner.gate))
+        let queued = self.inner.bus.add_subscriber(tx);
+        EventStream::new(rx, Arc::clone(&self.inner.gate)).metered(queued)
     }
 }
 

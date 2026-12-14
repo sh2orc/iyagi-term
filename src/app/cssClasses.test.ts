@@ -76,16 +76,15 @@ describe("dynamic class ↔ CSS parity", () => {
     }
   });
 
-  it("구독 사용량 게이지(QuotaGauges)는 막대로 그려지고 상태 바 오른쪽에 정렬된다", () => {
+  it("잔여량 막대는 별도 폭을 차지하지 않고 공급자 이름과 수치 뒤에 깔린다", () => {
     for (const cls of ["strip-quota {", "strip-quota-bar {", "strip-quota-fill {", "strip-quota-value {", "strip-quota-low .strip-quota-fill {"]) {
       expect(css.includes(`.${cls}`), `${cls} rule missing from workbench.css`).toBe(true);
     }
     expect(css).toMatch(/\.strip-subscriptions\s*\{[^}]*margin-left: auto;/);
     expect(css).toMatch(/\.strip-quota-value\s*\{[^}]*text-align: right;/);
-    // WebKit은 내용 폭 계산에서 flex-basis를 무시한다 — 막대 폭이 width가 아니면
-    // 퍼센트가 다음 라벨과 겹친다(2026-09-11 WKWebView 실증).
-    expect(css).toMatch(/\.strip-quota-bar\s*\{[^}]*width: 44px;/);
-    expect(css).not.toMatch(/\.strip-quota-bar\s*\{[^}]*flex: 0 0 44px/);
+    expect(css).toMatch(/\.strip-quota\s*\{[^}]*position: relative;/);
+    expect(css).toMatch(/\.strip-quota-bar\s*\{[^}]*position: absolute;[^}]*inset: auto 0 0;/);
+    expect(css).toMatch(/\.strip-quota-value\s*\{[^}]*min-width: 4ch;/);
   });
 
   it("에이전트 세션 배지·재개 오버레이·목록 클래스가 정의되어 있다(04-ui §5)", () => {
@@ -102,6 +101,19 @@ describe("dynamic class ↔ CSS parity", () => {
     // busy 점은 배지에서 물러났다 — 활동은 타이틀 앞 마커(pane-agent-marker)로만
     // 알린다. 배지에 상태 수식 클래스가 다시 붙지 않는지도 지킨다.
     expect(css).not.toMatch(/\.pane-agent-badge\.agent-busy/);
+  });
+});
+
+describe("닫기 확인창의 파괴적 선택", () => {
+  it("종료(실행 중 프로세스를 끝냄)는 앱의 위험 색으로 취소·분리와 구분된다", () => {
+    const rule = /\.close-panes-dialog\s+\.overlay-actions\s+\.danger\s*\{([^}]*)\}/.exec(css);
+    expect(rule).not.toBeNull();
+    expect(rule![1]).toMatch(/color:\s*var\(--danger\);/);
+    expect(rule![1]).toMatch(/border-color:[^;]*var\(--danger\)/);
+    // hover에서도 위험 색이 유지되고, 바탕이 옅게 붙는다(다른 위험 항목과 같은 결).
+    expect(css).toMatch(
+      /\.close-panes-dialog\s+\.overlay-actions\s+\.danger:not\(:disabled\):hover\s*\{[^}]*border-color:\s*var\(--danger\);/,
+    );
   });
 });
 

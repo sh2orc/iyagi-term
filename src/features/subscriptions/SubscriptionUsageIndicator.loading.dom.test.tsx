@@ -56,6 +56,22 @@ async function mount(): Promise<HTMLButtonElement> {
 
 const refreshButton = (): HTMLButtonElement => host.querySelector<HTMLButtonElement>(".subscription-popover button")!;
 
+it("잔여량이 없는 공급자는 짧은 기호로 표시하고 툴팁과 접근성 이름에 상태를 남긴다", async () => {
+  const trigger = await mount();
+  const empty = { plan: null, detail: null, observedAt: null, windows: [] };
+  await act(async () => finish[0]([
+    { ...empty, provider: "zai", displayName: "Z.ai", status: "notConfigured", reasonCode: "not_configured" },
+    { ...empty, provider: "codex", displayName: "Codex", status: "error", reasonCode: "timeout" },
+  ]));
+  const [setup, failed] = trigger.querySelectorAll<HTMLElement>(".strip-quota-unavailable");
+  expect(setup.textContent).toBe("Z.ai—");
+  expect(failed.textContent).toBe("Codex!");
+  expect(setup.title).toContain(t("monitor.quota.reason.not_configured"));
+  expect(failed.title).toContain(t("monitor.quota.reason.timeout"));
+  expect(trigger.title).toBe(`Z.ai ${t("monitor.quota.needsSetup")} · Codex ${t("monitor.quota.queryFailed")}`);
+  expect(trigger.getAttribute("aria-label")).toBe(trigger.title);
+});
+
 it("첫 갱신 중에 마우스로 열어도 초점이 터미널에 남지 않고 새로고침 단추로 간다", async () => {
   const trigger = await mount();
   expect(refreshSubscriptionUsage).toHaveBeenCalledTimes(1);

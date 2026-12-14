@@ -25,7 +25,7 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
   client.dispose();
-  useWorkbenchStore.setState({ settingsGroup: initialGroup });
+  useWorkbenchStore.setState({ settingsGroup: initialGroup, page: "terminal", modal: null });
   usePreferences.getState().resetAll();
   vi.unstubAllGlobals();
 });
@@ -52,7 +52,7 @@ async function searchSettings(query: string) {
   return input;
 }
 
-function press(input: HTMLInputElement, key: string, init: KeyboardEventInit = {}) {
+function press(input: HTMLElement, key: string, init: KeyboardEventInit = {}) {
   const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
   act(() => { input.dispatchEvent(event); });
   return event.defaultPrevented;
@@ -195,6 +195,40 @@ it("'기본값으로 되돌리기'는 문구가 약속한 값만 되돌리고 �
   expect(after.shortcutOverrides["close-pane"]).toEqual({ code: "KeyW", ctrl: false, meta: true, shift: true });
   expect(after.tabSwipe.enabled).toBe(false);
   usePreferences.getState().resetAll();
+});
+
+it("Esc는 입력 칸에서 초점만 빼고(검색어 유지) 페이지 다른 곳에서는 터미널로 돌아간다", async () => {
+  await mount("general");
+  act(() => useWorkbenchStore.setState({ page: "settings" }));
+  const input = await searchSettings("font");
+  expect(press(input, "Escape")).toBe(true);
+  // 고치던 검색어를 한 번의 Esc로 잃지 않는다 — 초점만 제목으로 나온다.
+  expect(useWorkbenchStore.getState().page).toBe("settings");
+  expect(input.value).toBe("font");
+  const heading = container.querySelector<HTMLElement>("#settings-title")!;
+  expect(document.activeElement).toBe(heading);
+
+  // 조합 중·누른 채 반복·이미 처리된 Esc는 아무것도 하지 않는다(다른 화면의 Esc 규칙과 같다).
+  expect(press(heading, "Escape", { isComposing: true })).toBe(false);
+  expect(press(heading, "Escape", { keyCode: 229 })).toBe(false);
+  expect(press(heading, "Escape", { repeat: true })).toBe(false);
+  const handled = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  act(() => { handled.preventDefault(); heading.dispatchEvent(handled); });
+  expect(useWorkbenchStore.getState().page).toBe("settings");
+
+  // 페이지의 다른 곳에서 누른 Esc는 터미널로 돌아간다.
+  expect(press(heading, "Escape")).toBe(true);
+  expect(useWorkbenchStore.getState().page).toBe("terminal");
+});
+
+it("대화상자가 떠 있는 동안의 Esc는 설정 페이지를 닫지 않는다 — 그 Esc는 대화상자 몫이다", async () => {
+  await mount("general");
+  act(() => useWorkbenchStore.setState({ page: "settings" }));
+  act(() => useWorkbenchStore.getState().openModal({ kind: "notice", message: "too large" }));
+  const heading = container.querySelector<HTMLElement>("#settings-title")!;
+  expect(press(heading, "Escape")).toBe(false);
+  expect(useWorkbenchStore.getState().page).toBe("settings");
+  expect(useWorkbenchStore.getState().modal?.kind).toBe("notice");
 });
 
 it("Option을 Meta로 쓰는 설정은 macOS에서만 검색된다 — 다른 OS의 Alt는 원래 Meta다", async () => {

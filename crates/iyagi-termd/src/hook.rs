@@ -271,7 +271,12 @@ pub fn send_rpc(
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let paths = Paths::init(data_dir).map_err(|e| format!("data dir: {e}"))?;
-    let endpoint = paths.main_endpoint();
+    // Dial what the daemon published in `runtime/endpoint`. Recomputing the
+    // name here would name a pipe nobody serves once the Windows pipe name
+    // carries a per-start random suffix (2026-09-17 audit, 1차 #3).
+    let endpoint = paths.published_endpoint().ok_or_else(|| {
+        "daemon endpoint file missing — 데몬이 실행 중인지 확인하세요".to_string()
+    })?;
     let token = paths.read_token();
     let mut stream = SyncStream::connect(&endpoint)
         .map_err(|e| format!("daemon connect ({endpoint}): {e} — 데몬이 실행 중인지 확인하세요"))?;
@@ -958,6 +963,45 @@ mod tests {
         assert_eq!(RPC_READ_TIMEOUT, Duration::from_secs(3));
         assert!(RPC_DEADLINE >= RPC_READ_TIMEOUT);
         assert!(RPC_DEADLINE <= Duration::from_secs(10));
+    }
+
+    /// `send_rpc` must dial the endpoint the daemon published, not a name it
+    /// recomputes from the data dir: the Windows pipe name carries a per-start
+    /// random suffix, so a recomputed name names a pipe nobody serves
+    /// (2026-09-17 audit, 1차 #3). The sentinel socket stands in for that — it
+    /// is deliberately not `Paths::main_endpoint()`.
+    #[cfg(unix)]
+    #[test]
+    fn send_rpc_dials_the_published_endpoint_not_a_recomputed_name() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::init(dir.path()).expect("init");
+        let sentinel = dir.path().join("sentinel.sock");
+        let sentinel = sentinel.to_string_lossy().into_owned();
+        assert_ne!(sentinel, paths.main_endpoint());
+        paths.write_endpoint(&sentinel).expect("write endpoint");
+
+        let listener = UnixListener::bind(&sentinel).expect("bind sentinel");
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            // Answer each frame with a reply carrying that frame's id, which
+            // is what `read_reply` waits for.
+            for _ in 0..2 {
+                let frame = rpc::decode_frame(&mut stream).expect("decode");
+                let id = frame.get("id").and_then(|v| v.as_str()).expect("id");
+                let reply =
+                    serde_json::json!({ "v": rpc::PROTOCOL_VERSION, "id": id, "ok": true });
+                let bytes = rpc::encode_frame(&reply).expect("encode");
+                stream.write_all(&bytes).expect("write");
+                stream.flush().expect("flush");
+            }
+        });
+
+        let reply = send_rpc(dir.path(), "test.method", serde_json::json!({}))
+            .expect("send_rpc reaches the published endpoint");
+        assert_eq!(reply.get("ok").and_then(|v| v.as_bool()), Some(true));
+        served.join().expect("server thread");
     }
 
     #[test]

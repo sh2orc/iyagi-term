@@ -27,7 +27,8 @@ it("keeps the editable suggestion when the guarded send is refused", async () =>
   });
   const sendDraft = vi.fn(async () => { throw new Error(t("summary.safeSendUnavailable")); });
   const controller = { insertDraft, sendDraft } as unknown as SessionController;
-  useSummaryStore.setState({ records: {}, observedOutput: {}, openHostId: "local" });
+  useSummaryStore.getState().reset();
+  useSummaryStore.setState({ openHostId: "local" });
   useDraftStore.setState({ drafts: {} });
   useWorkbenchStore.setState({ panes: { leaf: { leafId: "leaf", viewId: "view", sessionId: "session", workloadId: "work", title: "shell", cwd: null, phase: "live", error: null, usage: null, flowBlocked: false } } });
   const container = document.createElement("div");
@@ -50,7 +51,7 @@ it("keeps the editable suggestion when the guarded send is refused", async () =>
     expect(sendDraft).toHaveBeenCalledWith("leaf", "echo safe", expect.any(Function), "1");
   } finally {
     await act(async () => root.unmount());
-    useSummaryStore.setState({ records: {}, observedOutput: {}, openHostId: null });
+    useSummaryStore.getState().reset();
     useDraftStore.setState({ drafts: {}, origins: {} });
     useWorkbenchStore.setState({ panes: {} });
     container.remove();

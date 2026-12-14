@@ -18,7 +18,7 @@ pub fn now_iso8601() -> String {
 
 /// `days`일 전의 벽시계 시각. 보존 정리의 하한 비교에 쓴다 — 열이 고정폭
 /// ISO-8601이라 문자열 `<` 비교가 곧 시간 비교다.
-pub(crate) fn iso8601_days_ago(days: u32) -> String {
+pub fn iso8601_days_ago(days: u32) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();

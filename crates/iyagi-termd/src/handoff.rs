@@ -1,6 +1,8 @@
 //! Read an explicit snapshot of one terminal. Only the small initial excerpt
 //! crosses IPC. The receiving CLI can read older ranges directly from the
 //! retained journal without creating another plaintext archive.
+pub(crate) mod brief;
+
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
@@ -80,6 +82,23 @@ pub fn read_page(path: &Path, from: u64, through: u64) -> Result<String, RpcErro
 struct Params {
     session_id: SessionId,
     after_seq: U64String,
+    summary_for: Option<Preview>,
+}
+
+/// The second read must never send output that arrived after the user previewed the log.
+#[derive(Deserialize)]
+struct Preview {
+    first_seq: U64String,
+    last_seq: U64String,
+    source_pid: Option<u32>,
+    cwd: Option<String>,
+    language: brief::Language,
+}
+
+impl Preview {
+    fn retained(&self, first: u64, through: u64) -> bool {
+        self.first_seq.get() == first && (first..=through).contains(&self.last_seq.get())
+    }
 }
 
 pub(crate) fn reader_argv(state: &DaemonState, id: &SessionId) -> Result<Value, RpcError> {
@@ -113,6 +132,8 @@ pub(crate) fn prepare(state: &DaemonState, params: Value) -> Result<Value, RpcEr
     if first > through {
         return Err(unavailable());
     }
+    let preview = params.summary_for.filter(|p| p.retained(first, through));
+    let through = preview.as_ref().map_or(through, |p| p.last_seq.get());
     let from = first.max(through.saturating_sub(PAGE_RECORDS - 1));
     // The delivery pump already indexes the live journal. Read its bounded
     // windows from the nearest checkpoint, including across segment rotation.
@@ -143,17 +164,33 @@ pub(crate) fn prepare(state: &DaemonState, params: Value) -> Result<Value, RpcEr
     while !page.is_char_boundary(tail) {
         tail += 1;
     }
-    let pid = if session.actor_finalized.load(Ordering::Acquire) {
-        None
-    } else {
-        state
-            .workload_entry(&session.workload_id)
-            .and_then(|entry| entry.lock().ok()?.agent.as_ref().map(|agent| agent.pid))
+    let source = || {
+        let pid = if session.actor_finalized.load(Ordering::Acquire) {
+            None
+        } else {
+            state
+                .workload_entry(&session.workload_id)
+                .and_then(|entry| entry.lock().ok()?.agent.as_ref().map(|agent| agent.pid))
+        };
+        (pid, pid.and_then(term_platform::proc_scan::process_cwd))
     };
-    let cwd = pid.and_then(term_platform::proc_scan::process_cwd);
+    let (pid, cwd) = source();
+    let recent = screen_digest(&page[tail..], 3500);
+    let brief = if let Some(p) = preview.filter(|p| p.source_pid == pid && p.cwd == cwd) {
+        let note = brief::generate(state, p.language, &recent, None);
+        // The source may have exited, moved or lost its retained range during the call.
+        if source() != (pid, p.cwd) || session.journal_segments.snapshot().first_seq > first {
+            return Err(unavailable());
+        }
+        note
+    } else {
+        None
+    };
     let children = pid.and_then(process_children);
     Ok(json!({
-        "recent": screen_digest(&page[tail..], 3500),
+        "recent": recent,
+        "brief": brief,
+        "summary_available": crate::automation::writer::configured(state),
         "first_seq": first.to_string(),
         "last_seq": through.to_string(),
         "source_pid": pid,
@@ -240,6 +277,23 @@ pub(crate) fn check_claude_login(
 mod tests {
     use super::*;
     use term_pty::journal::JournalWriter;
+
+    #[test]
+    fn summary_stays_within_the_preview_even_if_new_output_arrives() {
+        let preview: Preview = serde_json::from_value(json!({
+            "first_seq": "7", "last_seq": "28", "source_pid": 42,
+            "cwd": "/work", "language": "ko"
+        }))
+        .unwrap();
+        assert!(preview.retained(7, 35));
+        assert!(!preview.retained(8, 35));
+        assert!(!preview.retained(7, 27));
+        let plain: Params = serde_json::from_value(json!({
+            "session_id": SessionId::generate(), "after_seq": "0"
+        }))
+        .unwrap();
+        assert!(plain.summary_for.is_none());
+    }
 
     #[test]
     fn reads_only_the_requested_records_and_decodes_split_utf8_and_escapes() {

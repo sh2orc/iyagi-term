@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import type { AutomationRule } from "../../generated/AutomationRule";
-import { defaultSafety, validSafety, validDecision } from "./executionSafety";
+import { defaultSafety, validSafety, validDecision, safetyExplanation } from "./executionSafety";
+import type { TFunc } from "../schedule/scheduleText";
 import { maskReview, maskEntry } from "./auditMask";
 import { mockSafety } from "../daemon/mockSafety";
 
@@ -21,6 +22,14 @@ it("hides legacy sensitive reviews, including the credential, and blocked audit 
   const masked = maskEntry({ rule_id: "a", change: "paused", at_ms: 1, text: "private", detail: "private",
     audit: { submit: false, trigger: "manual", proposal_id: "a", safety } });
   expect(JSON.stringify(masked)).not.toContain("private");
+});
+
+it("tells a sensitive input that FULL ACCESS delivered apart from one it blocked", () => {
+  const t: TFunc = key => key;
+  const blocked = mockSafety("password=value", undefined, false, [], false)!;
+  expect(blocked.action).toBe("block");
+  expect(safetyExplanation(blocked, t)).toBe("automation.reason.ai-sensitive");
+  expect(safetyExplanation({ ...blocked, action: "auto" }, t)).toBe("automation.reason.ai-sensitive.sent");
 });
 
 it("keeps credential-free authentication guidance while hiding any appended value", () => {

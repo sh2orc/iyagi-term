@@ -24,6 +24,7 @@ import { agentActivityFromStatus } from "./agentNames";
 import { screenSignature } from "./screenOutput";
 import { defaultShellArgv, hostPlatform } from "./shellProfiles";
 import { useDraftStore } from "../summary/draftStore";
+import { useSummaryStore } from "../summary/summaryStore";
 import type { LaunchRequest } from "../../generated/LaunchRequest";
 import type { GatewayPolicy } from "../../generated/GatewayPolicy";
 import type { GatewayPolicyParams } from "../../generated/GatewayPolicyParams";
@@ -39,7 +40,7 @@ import type { DaemonClient, DaemonEvent } from "../daemon/client";
 import { placementSnapshot, placementTransportStatus, type HostClientManager } from "../bridge/hostClients";
 import { normalizeHostId, scopedSessionKey } from "../bridge/hostKeys";
 import { RpcClientError } from "../daemon/client";
-import { t } from "../../i18n";
+import { resolveLanguage, t, useI18nStore } from "../../i18n";
 import type { ShortcutAction, Platform } from "./shortcuts";
 import { neighborPane, treePaneBoxes, type FocusDirection, type PaneBox } from "./paneFocus";
 import { SessionPipeline, type PipelineSnapshot } from "./pipeline";
@@ -294,6 +295,8 @@ const QUIT_CANCEL_TIMEOUT_MS = 10000;
 const LAUNCH_MEASURE_FRAMES = 3;
 /** live 출력 묶음 창(ms): 한 TUI 프레임의 조각들을 한 번의 write로 모은다(pipeline.ts). */
 const LIVE_OUTPUT_COALESCE_MS = 16;
+/** 스크롤 위치를 store에 쓰기까지 모으는 시간 — 한 동작(휠·드래그)에 한 번만 쓴다. */
+const SCROLL_WRITE_DEBOUNCE_MS = 200;
 /**
  * 재생 바이트 예산(AttachParams.max_replay_bytes). 살아 있는 세션은 뒤쪽 몇 MiB면
  * 충분하다 — 재생이 끝나면 크기를 흔들어 TUI가 화면을 다시 그린다. 끝난 세션은
@@ -1641,6 +1644,7 @@ export class SessionController {
       if (this.disposed || !pane || pane.viewId !== viewId || pane.sessionId !== sessionId ||
         pane.phase !== "exited" || pane.exit) return;
       clearTerminalActivity(activitySessionKey(pane.hostId, sessionId));
+      useSummaryStore.getState().forget(pane.hostId, sessionId);
       setInputIssue(sessionId, null);
       this.clearAttachRetry(leafId);
       this.patternCooldown.clear(sessionId);
@@ -2355,6 +2359,7 @@ export class SessionController {
           this.sessionIndex.delete(sessionId);
           this.releaseSessionRoute(sessionId, ref.viewId);
           clearTerminalActivity(activitySessionKey("local", sessionId));
+          useSummaryStore.getState().forget("local", sessionId);
           setInputIssue(sessionId, null);
           continue;
         }
@@ -2491,6 +2496,7 @@ export class SessionController {
       }
       case "session.exited": {
         clearTerminalActivity(activitySessionKey(hostId, event.payload.session_id));
+        useSummaryStore.getState().forget(hostId, event.payload.session_id);
         setInputIssue(event.payload.session_id, null);
         this.liveSessions.delete(event.payload.session_id);
         const ref = this.sessionIndex.get(event.payload.session_id);
@@ -4609,16 +4615,42 @@ export class SessionController {
     const terminal = entry.terminal;
     this.scrollListeners.get(pane.viewId)?.dispose();
     let restoring = true;
+    // xterm은 휠 한 번에도 scroll을 수십 번 보낸다. 이벤트마다 store를 쓰면 pane
+    // 구독자(머리글·메뉴)가 그만큼 다시 그려지는데, 값은 결국 마지막 위치만 남는다 —
+    // 한 동작이 끝난 뒤(마지막 이벤트 200 ms) 한 번만 쓴다.
+    let pendingScroll: number | null = null;
+    let scrollTimer: ReturnType<typeof setTimeout> | null = null;
+    const flushScroll = () => {
+      if (scrollTimer !== null) { clearTimeout(scrollTimer); scrollTimer = null; }
+      const offset = pendingScroll;
+      pendingScroll = null;
+      if (offset === null) return;
+      // 미뤄 둔 사이 pane이 닫히거나 세션이 바뀌었을 수 있다 — 쓰기 직전 상태로 다시 본다.
+      const current = useWorkbenchStore.getState().panes[leafId];
+      if (current?.viewId !== pane.viewId || current.sessionId !== sessionId ||
+          (current.phase !== "live" && current.phase !== "exited") || (current.scrollOffset ?? 0) === offset) return;
+      useWorkbenchStore.setState(s => ({ panes: { ...s.panes, [leafId]: { ...current, scrollOffset: offset } } }));
+    };
     const listener = terminal.onScroll?.(() => {
       const buffer = terminal.buffer?.active;
       if (restoring || buffer?.type !== "normal") return;
       const offset = Math.max(0, buffer.baseY - buffer.viewportY);
       const current = useWorkbenchStore.getState().panes[leafId];
       if (current?.viewId !== pane.viewId || current.sessionId !== sessionId ||
-          (current.phase !== "live" && current.phase !== "exited") || (current.scrollOffset ?? 0) === offset) return;
-      useWorkbenchStore.setState(s => ({ panes: { ...s.panes, [leafId]: { ...current, scrollOffset: offset } } }));
+          (current.phase !== "live" && current.phase !== "exited")) return;
+      if ((current.scrollOffset ?? 0) === offset) {
+        pendingScroll = null;
+        if (scrollTimer !== null) { clearTimeout(scrollTimer); scrollTimer = null; }
+        return;
+      }
+      if (pendingScroll === offset) return;
+      pendingScroll = offset;
+      if (scrollTimer !== null) clearTimeout(scrollTimer);
+      scrollTimer = setTimeout(flushScroll, SCROLL_WRITE_DEBOUNCE_MS);
     });
-    if (listener) this.scrollListeners.set(pane.viewId, listener);
+    // 구독을 놓을 때(재연결·창 닫기·controller dispose) 남은 위치를 흘려보낸다 —
+    // 마지막 스크롤 위치가 저장·복원에 남아야 한다.
+    if (listener) this.scrollListeners.set(pane.viewId, { dispose: () => { flushScroll(); listener.dispose(); } });
     useWorkbenchStore.getState().paneReplayTrimmed(leafId, null);
     // 앞선 pipeline이 모아 두다 버린 입력의 표시는 새 pipeline에 물려주지 않는다.
     useWorkbenchStore.getState().paneHeldInput(leafId, false);
@@ -5667,6 +5699,7 @@ export class SessionController {
       if (pipeline.sessionId === sessionId && normalizeHostId(pane?.hostId) === normalizeHostId(hostId)) return;
     }
     clearTerminalActivity(activitySessionKey(hostId, sessionId));
+    useSummaryStore.getState().forget(hostId, sessionId);
   }
 
   /** 재시도 대기 중이라 pipeline이 없는 pane도 컨트롤러와 함께 정리한다. */
@@ -6809,11 +6842,15 @@ export class SessionController {
     }
   }
 
-  async readHandoff(source: HandoffSource): Promise<HandoffContext> {
+  async readHandoff(source: HandoffSource, preview?: HandoffContext): Promise<HandoffContext> {
     const pane = useWorkbenchStore.getState().panes[source.leafId];
     if (!sourceStillOpen(source)) throw new Error(t("handoff.changed"));
     const after = maxSequence(this.pipelines.get(pane.viewId)?.clearMark ?? 0, loadClearMark(this.paneCacheKey(source.leafId, source.sessionId)) ?? 0);
-    const context = await this.clientForPane(source.leafId).sessionHandoff(source.sessionId, String(after));
+    const summaryFor = preview?.summary_available && preview.recent.trim() ? {
+      first_seq: preview.first_seq, last_seq: preview.last_seq, source_pid: preview.source_pid, cwd: preview.cwd,
+      language: resolveLanguage(useI18nStore.getState().language),
+    } : undefined;
+    const context = await this.clientForPane(source.leafId).sessionHandoff(source.sessionId, String(after), summaryFor);
     if (context.source_pid !== source.pid || !sourceStillOpen(source)) throw new Error(t("handoff.changed"));
     const clear = maxSequence(this.pipelines.get(pane.viewId)?.clearMark ?? 0, loadClearMark(this.paneCacheKey(source.leafId, source.sessionId)) ?? 0);
     if (BigInt(clear) >= BigInt(context.first_seq)) throw new RpcClientError("INVALID_STATE", t("handoff.previewChanged"));
@@ -6831,11 +6868,12 @@ export class SessionController {
     const context = await this.readHandoff(source);
     if (!source.pid || source.agent === target.kind) throw new Error(t("handoff.changed"));
     const request = this.handoffRequest(target, context.cwd ?? source.cwd, requestId);
-    const prompt_header = handoffPrompt({ ...context, children: [], recent: "", first_seq: "{first_seq}", last_seq: "{last_seq}" }, "{reader_argv}");
+    const prompt_header = handoffPrompt({ ...context, children: [], recent: "", brief: null, first_seq: "{first_seq}", last_seq: "{last_seq}" }, "{reader_argv}");
     const action = automationRuleId ? { action: "arm_automation", rule_id: automationRuleId } as const : { action: "arm" } as const;
     return this.handoffRules({ ...action, source_id: source.sessionId, agent: source.agent, pid: source.pid,
       conversation: source.conversation, resume_on_exit: resumeOnExit, switch_at_percent: usePreferences.getState().handoffSwitchPercent,
       after_seq: String(BigInt(context.first_seq) - 1n), provider: target.provider,
+      summary_language: context.summary_available ? resolveLanguage(useI18nStore.getState().language) : undefined,
       model: target.selection.model, request, prompt_header });
   }
 

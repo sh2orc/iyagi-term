@@ -17,6 +17,7 @@ use term_contracts::launch::{
     LaunchValidation,
 };
 use term_contracts::metrics::{Metric, MetricQuality, PressureLevel, UsageCoverage};
+use term_contracts::remote::ExecutorChoice;
 use term_contracts::session::{ExitReason, SessionExit};
 use term_contracts::snapshot::QueueReason;
 use term_contracts::state::{TerminalConnection, WorkloadState};
@@ -168,6 +169,16 @@ fn launch_inner(
     // (1) Protocol/length/shape validation (pure).
     if let LaunchValidation::Invalid(reason) = request.validate() {
         return Err(RpcError::new(ErrorCode::InvalidArgument, reason));
+    }
+    // R2 remote execution is not implemented. Running a remote request here
+    // would execute on the local host while the RPC reports success
+    // (fail-open placement) — reject before anything is recorded or spawned.
+    // Clients that omit `executor` deserialize to the Local default and pass.
+    if request.executor != ExecutorChoice::Local {
+        return Err(RpcError::new(
+            ErrorCode::InvalidArgument,
+            "remote executor is not supported; executor must be local",
+        ));
     }
     let fingerprint =
         launch_request_fingerprint(&request, reserved_shell, guarded_arch, gpu, disk_bytes);
@@ -538,7 +549,7 @@ fn launch_shell(
         .and_then(term_platform::identity::process_identity);
     if reserved_shell {
         let Some(identity) = root_identity.as_ref() else {
-            kill_and_reap_shell(state, &workload_id, &pty);
+            kill_and_reap_child(state, &workload_id, &pty);
             fail_workload(
                 state,
                 &workload_id,
@@ -554,7 +565,7 @@ fn launch_shell(
         if !term_platform::native_proc::supported()
             || !crate::reserved_session::is_session_leader(identity)
         {
-            kill_and_reap_shell(state, &workload_id, &pty);
+            kill_and_reap_child(state, &workload_id, &pty);
             fail_workload(
                 state,
                 &workload_id,
@@ -574,7 +585,7 @@ fn launch_shell(
             coverage: UsageCoverage::Partial,
         };
         if let Err(error) = state.storage.save_group_identity(ownership) {
-            kill_and_reap_shell(state, &workload_id, &pty);
+            kill_and_reap_child(state, &workload_id, &pty);
             fail_workload(
                 state,
                 &workload_id,
@@ -590,21 +601,6 @@ fn launch_shell(
         tracing::debug!(workload = %workload_id, "shell root identity unavailable; shell observation stays off");
     }
 
-    if let Err(e) = state.storage.mark_running(&workload_id) {
-        // Stop the unsupervised child before failing the workload, which
-        // releases any admission slot and forgets the recorded identity.
-        kill_and_reap_shell(state, &workload_id, &pty);
-        fail_workload(
-            state,
-            &workload_id,
-            ErrorCode::DaemonUnavailable,
-            "running commit failed",
-        );
-        return Err(storage_error(e));
-    }
-    set_entry_state(state, &workload_id, WorkloadState::Running);
-    state.workload_state_changed(&workload_id);
-
     // The failed journal path kills the shell before releasing its slot.
     start_session_actor(
         state,
@@ -618,6 +614,46 @@ fn launch_shell(
             .as_ref()
             .map(|routed| Arc::clone(&routed.redactor)),
     )?;
+
+    // STARTING -> RUNNING only once the session actor is up. RUNNING ->
+    // FAILED is not a legal transition, so committing RUNNING first left a
+    // launch that never got an actor stuck in RUNNING: its own failure path
+    // could not record FAILED at all (2026-09-17 audit, 남은 과제 #10).
+    // `commit_running` keeps the exit path's race safe — a shell that
+    // finished while the actor was starting already moved the row on, and
+    // whoever comes second finds it done.
+    match commit_running(state, &workload_id) {
+        Ok(true) => state.workload_state_changed(&workload_id),
+        // The exit path already committed and is finalizing this workload.
+        Ok(false) => {}
+        Err(e) => {
+            // The actor is already up. Retire it before failing the workload
+            // so its finalizer cannot commit RUNNING behind us: `commit_running`
+            // only acts on a STARTING entry, so the in-memory state goes
+            // terminal first. The entry lock is dropped before `cancel()` —
+            // the finalizer takes the same lock.
+            let actor = state.workload_entry(&workload_id).and_then(|entry| {
+                let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+                guard.state = WorkloadState::Failed;
+                guard.last_error_code = Some(code_as_str(ErrorCode::DaemonUnavailable));
+                guard.actor.take()
+            });
+            if let Some(actor) = actor {
+                actor.cancel();
+            }
+            // Stop the child before failing the workload, which releases any
+            // admission slot and forgets the recorded identity.
+            kill_and_reap_child(state, &workload_id, &pty);
+            fail_workload(
+                state,
+                &workload_id,
+                ErrorCode::DaemonUnavailable,
+                "running commit failed",
+            );
+            return Err(storage_error(e));
+        }
+    }
+
     rollback.workload_id = None;
     state.touch_activity();
 
@@ -671,6 +707,22 @@ fn reserve_gpu_shell_placement(
     })
 }
 
+fn reject_unschedulable_placement(
+    state: &DaemonState,
+    host: term_core::AdmissionHost,
+    request: AdmissionRequest,
+) -> Result<(), RpcError> {
+    let input = host.into_input(state.ledger.active_workloads(), request);
+    let reason = state.ledger.config().decide(&input);
+    if reason == QueueReason::ResourceUnschedulable {
+        Err(placement_admission_error(CoreError::AdmissionDenied {
+            reason,
+        }))
+    } else {
+        Ok(())
+    }
+}
+
 fn reserve_resources_shell_placement(
     state: &DaemonState,
     policy: &LaunchPolicy,
@@ -704,6 +756,8 @@ fn reserve_resources_shell_placement(
                     "WAIT_TELEMETRY",
                 ));
             }
+            let admission = AdmissionRequest::from(policy);
+            reject_unschedulable_placement(state, host, admission)?;
             if !placement_cpu_ready(state, policy.cpu_slots) {
                 return Err(placement_error(
                     ErrorCode::Busy,
@@ -733,7 +787,6 @@ fn reserve_resources_shell_placement(
             let gpu_inventory = provider
                 .as_ref()
                 .map(|provider| || bound_gpu_inventory(provider.as_ref(), &mut bindings));
-            let admission = AdmissionRequest::from(policy);
             let result = reserve_combined_from_snapshot(
                 state,
                 &host,
@@ -920,6 +973,8 @@ fn reserve_shell_placement_inner(
                     "WAIT_TELEMETRY",
                 ));
             }
+            let admission = AdmissionRequest::from(policy);
+            reject_unschedulable_placement(state, host, admission)?;
             if !placement_cpu_ready(state, policy.cpu_slots) {
                 return Err(placement_error(
                     ErrorCode::Busy,
@@ -934,7 +989,6 @@ fn reserve_shell_placement_inner(
                     "PLACEMENT_DISK_HEADROOM",
                 ));
             }
-            let admission = AdmissionRequest::from(policy);
             if gpu {
                 use term_core::reservation::GpuReservationError;
                 let provider = state
@@ -1210,11 +1264,15 @@ impl Drop for ShellReservationRollback<'_> {
     }
 }
 
-/// Kill a spawned shell whose launch failed after `PtyHandle::spawn`, then
-/// reap it. The group step of `cleanup_pty`
-/// is a no-op for shells. The reap is bounded: a stuck child must not block
-/// the launch reply, but an unreaped one lingers as a zombie.
-fn kill_and_reap_shell(
+/// Kill a spawned shell or launch helper whose launch failed after
+/// `PtyHandle::spawn`, then reap it. The group step of `cleanup_pty`
+/// is a no-op for shells. The pty kill reaps a child that dies on SIGHUP;
+/// the bounded wait here covers one that needed SIGKILL, without letting a
+/// stuck child block the launch reply.
+///
+/// Once a session actor runs, record the failure *before* calling this: the
+/// actor finalizes a dead child by itself and would store its own outcome.
+fn kill_and_reap_child(
     state: &Arc<DaemonState>,
     workload_id: &WorkloadId,
     pty: &Arc<term_pty::pty::PtyHandle>,
@@ -1672,13 +1730,13 @@ fn start_managed_admitted_with_hooks(
         })?,
     );
     let Some(child_pid) = pty.pid().filter(|p| *p > 0) else {
-        cleanup_pty(state, workload_id, &pty);
         fail_workload(
             state,
             workload_id,
             ErrorCode::SpawnFailed,
             "helper pid unavailable",
         );
+        kill_and_reap_child(state, workload_id, &pty);
         return Err(RpcError::new(
             ErrorCode::SpawnFailed,
             "helper pid unavailable",
@@ -1691,7 +1749,7 @@ fn start_managed_admitted_with_hooks(
             ErrorCode::SpawnFailed,
             "helper identity unavailable",
         );
-        cleanup_pty(state, workload_id, &pty);
+        kill_and_reap_child(state, workload_id, &pty);
         return Err(RpcError::new(
             ErrorCode::SpawnFailed,
             "helper identity unavailable",
@@ -1717,7 +1775,7 @@ fn start_managed_admitted_with_hooks(
         // reservation release) inside `start_session_actor`; kill the helper
         // PTY and surface the real error instead of waiting out the gate
         // deadline for a handshake that can no longer happen.
-        cleanup_pty(state, workload_id, &pty);
+        kill_and_reap_child(state, workload_id, &pty);
         return Err(e);
     }
 
@@ -1731,7 +1789,7 @@ fn start_managed_admitted_with_hooks(
                 ErrorCode::SpawnFailed,
                 &format!("gate accept: {e}"),
             );
-            cleanup_pty(state, workload_id, &pty);
+            kill_and_reap_child(state, workload_id, &pty);
             return Err(RpcError::new(
                 ErrorCode::SpawnFailed,
                 "helper did not connect to the gate",
@@ -1750,7 +1808,7 @@ fn start_managed_admitted_with_hooks(
                 ErrorCode::SpawnFailed,
                 &format!("gate hello: {e}"),
             );
-            cleanup_pty(state, workload_id, &pty);
+            kill_and_reap_child(state, workload_id, &pty);
             return Err(RpcError::new(
                 ErrorCode::SpawnFailed,
                 "helper gate handshake failed",
@@ -1807,10 +1865,11 @@ fn start_managed_admitted_with_hooks(
             ErrorCode::SpawnFailed,
             &format!("gate target: {e}"),
         );
+        kill_and_reap_child(state, workload_id, &pty);
         RpcError::new(ErrorCode::SpawnFailed, "gate target send failed")
     })?;
     if workload_is_terminal(state, workload_id) {
-        cleanup_pty(state, workload_id, &pty);
+        kill_and_reap_child(state, workload_id, &pty);
         return Err(RpcError::new(
             ErrorCode::SpawnFailed,
             "gate target send failed",
@@ -1829,7 +1888,7 @@ fn start_managed_admitted_with_hooks(
             ErrorCode::GroupAttachFailed,
             &e.to_string(),
         );
-        cleanup_pty(state, workload_id, &pty);
+        kill_and_reap_child(state, workload_id, &pty);
         return Err(RpcError::new(
             ErrorCode::GroupAttachFailed,
             "helper group attach failed",
@@ -1852,13 +1911,13 @@ fn start_managed_admitted_with_hooks(
         // The helper has not been released yet. Do not start a target whose
         // ownership cannot be recovered after a daemon restart.
         let _ = gate.abort();
-        cleanup_pty(state, workload_id, &pty);
         fail_workload(
             state,
             workload_id,
             ErrorCode::DaemonUnavailable,
             "saving ownership row failed",
         );
+        kill_and_reap_child(state, workload_id, &pty);
         return Err(storage_error(e));
     }
 
@@ -1870,7 +1929,7 @@ fn start_managed_admitted_with_hooks(
             ErrorCode::SpawnFailed,
             &format!("gate release: {e}"),
         );
-        cleanup_pty(state, workload_id, &pty);
+        kill_and_reap_child(state, workload_id, &pty);
         RpcError::new(ErrorCode::SpawnFailed, "gate release failed")
     })?;
 
@@ -1885,7 +1944,7 @@ fn start_managed_admitted_with_hooks(
                 ErrorCode::SpawnFailed,
                 &format!("target failed to start (code {code})"),
             );
-            cleanup_pty(state, workload_id, &pty);
+            kill_and_reap_child(state, workload_id, &pty);
             return Err(RpcError::new(
                 ErrorCode::SpawnFailed,
                 "target failed to start",
@@ -1899,7 +1958,7 @@ fn start_managed_admitted_with_hooks(
                 ErrorCode::SpawnFailed,
                 &format!("start report: {e}"),
             );
-            cleanup_pty(state, workload_id, &pty);
+            kill_and_reap_child(state, workload_id, &pty);
             return Err(RpcError::new(
                 ErrorCode::SpawnFailed,
                 "no start report from helper",
@@ -1920,7 +1979,9 @@ fn start_managed_admitted_with_hooks(
     #[cfg(debug_assertions)]
     cancel_after_check_for_test(state, workload_id);
     if !cancelled_during_start {
-        if let Err(e) = state.storage.mark_running(workload_id) {
+        let committed = commit_running(state, workload_id);
+        let by_us = matches!(committed, Ok(true));
+        if let Err(e) = committed {
             let cancel_raced = state.workload_entry(workload_id).is_some_and(|entry| {
                 entry
                     .lock()
@@ -1934,12 +1995,10 @@ fn start_managed_admitted_with_hooks(
                     ErrorCode::DaemonUnavailable,
                     "running commit failed",
                 );
-                cleanup_pty(state, workload_id, &pty);
-                release_reservation(state, workload_id);
+                kill_and_reap_child(state, workload_id, &pty);
                 return Err(storage_error(e));
             }
-        } else {
-            set_entry_state(state, workload_id, WorkloadState::Running);
+        } else if by_us {
             // 관리 실행은 트리 감시 대상이 아니므로 명령 서명으로 에이전트를
             // 미리 찍는다(Running 브로드캐스트에 함께 실린다).
             #[cfg(unix)]
@@ -2349,6 +2408,45 @@ pub fn missing_capabilities(state: &Arc<DaemonState>, request: &LaunchRequest) -
     missing
 }
 
+/// STARTING -> RUNNING, stored and then published as one step under the entry
+/// lock. Both the launch pipeline and the exit path call it, because a managed
+/// process can finish before the pipeline gets here; whoever comes second
+/// finds it done. `Ok(false)` means the workload had already left STARTING.
+fn commit_running(
+    state: &Arc<DaemonState>,
+    workload_id: &WorkloadId,
+) -> Result<bool, term_storage::StorageError> {
+    let Some(entry) = state.workload_entry(workload_id) else {
+        return Ok(false);
+    };
+    let guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.state != WorkloadState::Starting {
+        return Ok(false);
+    }
+    state.storage.mark_running(workload_id)?;
+    publish_running(state, workload_id, guard);
+    Ok(true)
+}
+
+/// Enter RUNNING in memory and start the clocks that count from it.
+fn publish_running(
+    state: &Arc<DaemonState>,
+    workload_id: &WorkloadId,
+    mut guard: std::sync::MutexGuard<'_, WorkloadEntry>,
+) {
+    let max_duration = guard.max_duration;
+    let priority = guard.priority;
+    guard.state = WorkloadState::Running;
+    // Ordinary shells deliberately have no admission slot.
+    if guard.mode == LaunchMode::Shell && !guard.reserved {
+        guard.shell_deadline = max_duration.map(|d| std::time::Instant::now() + d);
+    }
+    drop(guard);
+    state
+        .ledger
+        .start_terminal(workload_id, priority, max_duration);
+}
+
 fn set_entry_state(state: &Arc<DaemonState>, workload_id: &WorkloadId, to: WorkloadState) {
     if let Some(entry) = state.workload_entry(workload_id) {
         let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2357,17 +2455,7 @@ fn set_entry_state(state: &Arc<DaemonState>, workload_id: &WorkloadId, to: Workl
             return;
         }
         if to == WorkloadState::Running && guard.state != to {
-            let max_duration = guard.max_duration;
-            let priority = guard.priority;
-            guard.state = to;
-            // Ordinary shells deliberately have no admission slot.
-            if guard.mode == LaunchMode::Shell && !guard.reserved {
-                guard.shell_deadline = max_duration.map(|d| std::time::Instant::now() + d);
-            }
-            drop(guard);
-            state
-                .ledger
-                .start_terminal(workload_id, priority, max_duration);
+            publish_running(state, workload_id, guard);
             return;
         }
         guard.state = to;
@@ -2651,7 +2739,7 @@ fn start_session_actor(
         Err(e) => {
             tracing::error!(session = %session_id, error = %e, "journal open failed; session cannot start");
             if group.is_none() {
-                kill_and_reap_shell(state, workload_id, &pty);
+                kill_and_reap_child(state, workload_id, &pty);
             }
             fail_workload(
                 state,
@@ -3327,6 +3415,10 @@ fn finish_workload(
     );
     let storage_reason = storage_reason_code(exit_reason, journal_stop_code.as_deref());
 
+    // A short process can exit before the launch pipeline stored RUNNING, and
+    // the store refuses STARTING -> terminal. An error here is a racing
+    // cancel, which stored STOPPING; that drains below.
+    let _ = commit_running(state, workload_id);
     // DRAINING first (legal from RUNNING/STOPPING); tolerate states that
     // cannot drain (e.g. a FAILED during STARTING).
     let current = state
@@ -3334,7 +3426,7 @@ fn finish_workload(
         .map(|e| e.lock().unwrap_or_else(|p| p.into_inner()).state);
     if matches!(
         current,
-        Some(WorkloadState::Running | WorkloadState::Stopping)
+        Some(WorkloadState::Starting | WorkloadState::Running | WorkloadState::Stopping)
     ) {
         let _ = state
             .storage
@@ -4848,6 +4940,88 @@ mod placement_cpu_tests {
         assert!(!state.ledger.is_active(&id));
     }
 
+    /// A managed process can exit before the launch pipeline records RUNNING.
+    /// The exit must still be stored; it used to be refused as STARTING ->
+    /// SUCCEEDED and the late RUNNING then stayed in the history for good.
+    #[test]
+    fn an_exit_that_beats_the_running_commit_is_still_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = crate::Daemon::start(dir.path().into(), runtime.handle().clone())
+            .unwrap()
+            .state;
+        let policy = LaunchPolicy {
+            reservation_bytes: term_contracts::ids::U64String::new(1 << 20).unwrap(),
+            cpu_slots: 1,
+            enforcement: Enforcement::Observe,
+            memory_max_bytes: None,
+            cpu_max_cores: None,
+            pids_max: None,
+        };
+        for cancelled in [false, true] {
+            let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+                "request_id": RequestId::generate(), "profile_id": "test", "cwd": "/tmp", "program": "/bin/sh",
+                "argv": [], "env_overrides": {}, "mode": "managed", "executor": {"kind":"local"},
+                "cols": 80, "rows": 24, "priority": 1, "policy": policy,
+            })).unwrap();
+            let id = WorkloadId::generate();
+            let session = SessionId::generate();
+            record_intent(
+                &state, &request, &policy, &id, &session, false, false, false, None,
+            )
+            .unwrap();
+            let entry = register_workload(
+                &state,
+                &request,
+                policy.clone(),
+                id.clone(),
+                session.clone(),
+                None,
+                None,
+            );
+            state.ledger.reserve(id.clone(), 1024, 1).unwrap();
+            state.storage.mark_starting(&id).unwrap();
+            entry.lock().unwrap().state = WorkloadState::Starting;
+            if cancelled {
+                // A cancel stored STOPPING but has not published it yet.
+                entry.lock().unwrap().cancel_requested = true;
+                state
+                    .storage
+                    .transition_to(&id, WorkloadState::Stopping)
+                    .unwrap();
+            }
+
+            finish_workload(
+                &state,
+                &id,
+                &session,
+                cancelled,
+                Some(0),
+                false,
+                true,
+                None,
+                None,
+            );
+            let expected = if cancelled {
+                WorkloadState::Cancelled
+            } else {
+                WorkloadState::Succeeded
+            };
+            let stored = || state.storage.workload_record(&id).unwrap().unwrap();
+            assert_eq!(stored().state, expected);
+            assert_eq!(stored().exit_code, Some(0));
+
+            // The pipeline arrives second: no error, nothing overwritten.
+            assert!(!commit_running(&state, &id).unwrap());
+            assert_eq!(stored().state, expected);
+            assert_eq!(entry.lock().unwrap().state, expected);
+            assert!(!state.ledger.is_active(&id));
+        }
+    }
+
     #[test]
     fn queued_cancel_is_atomic_against_start_and_preserves_reservations_on_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -5912,6 +6086,85 @@ mod stop_policy_tests {
         assert!(
             worst_case <= 60,
             "force-stop retries must not hold the stop thread longer than a minute"
+        );
+    }
+}
+
+/// The RUNNING commit must come after the session actor starts. RUNNING ->
+/// FAILED is not a legal transition (`WorkloadState::can_transition`), so a
+/// launch that committed RUNNING first could never be recorded as failed when
+/// the actor never started: the row and the broadcast stayed RUNNING for a
+/// workload with no session (2026-09-17 audit, 남은 과제 #10).
+#[cfg(test)]
+mod running_commit_order_tests {
+    use super::*;
+    use crate::Daemon;
+    use term_contracts::launch::LaunchRequest;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_whose_session_actor_never_starts_never_reaches_running() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().canonicalize().expect("canonical data dir");
+        let daemon =
+            Daemon::start(data_dir.clone(), runtime.handle().clone()).expect("daemon start");
+        let state = &daemon.state;
+
+        // 세션 액터가 뜨지 못하는 상황: 저널을 열 수 없게 한다.
+        let journals = state.paths.journals_dir();
+        std::fs::set_permissions(&journals, std::fs::Permissions::from_mode(0o500))
+            .expect("make the journals dir unwritable");
+
+        let request: LaunchRequest = serde_json::from_value(serde_json::json!({
+            "request_id": RequestId::generate(), "profile_id": "iyagi-running-commit-order",
+            "program": "/bin/sh", "argv": ["-c", "read line"], "cwd": data_dir,
+            "mode": "shell", "env_overrides": {},
+            "cols": 80, "rows": 24, "priority": 1,
+            "policy": {"reservation_bytes": "1048576", "cpu_slots": 1, "enforcement": "observe"}
+        }))
+        .expect("launch request");
+
+        let error = launch(Arc::clone(state), request).expect_err("the actor cannot start");
+        // 임시 디렉터리 정리가 막히지 않게 권한을 되돌린다.
+        std::fs::set_permissions(&journals, std::fs::Permissions::from_mode(0o700))
+            .expect("restore the journals dir");
+        assert_eq!(error.code, ErrorCode::JournalLimit, "{error:?}");
+
+        let workloads: Vec<(WorkloadId, WorkloadState)> = state
+            .workloads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(id, entry)| {
+                (
+                    id.clone(),
+                    entry.lock().unwrap_or_else(|p| p.into_inner()).state,
+                )
+            })
+            .collect();
+        assert_eq!(workloads.len(), 1, "exactly one workload was registered");
+        let (workload_id, in_memory) = workloads.into_iter().next().expect("workload");
+        assert_eq!(in_memory, WorkloadState::Failed, "in-memory entry");
+        let stored = state
+            .storage
+            .workload_record(&workload_id)
+            .expect("record")
+            .expect("row");
+        assert_eq!(stored.state, WorkloadState::Failed, "durable row");
+        assert!(
+            state
+                .sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty(),
+            "no session may be registered for a workload that never ran"
         );
     }
 }

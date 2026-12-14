@@ -74,6 +74,17 @@ function withoutStatusGlyph(pane: PaneMeta | undefined): PaneMeta | undefined {
   return reported === null ? { ...pane, title } : { ...pane, title, terminalTitle: reported };
 }
 
+/**
+ * 스크롤 위치를 뗀 pane — 스크롤은 저장·복원에만 쓰이고 머리글과는 무관하다.
+ * 구독에서 빼 두지 않으면 휠 한 번에 창 전체(머리글·메뉴 항목)가 다시 그려진다.
+ */
+function withoutScrollOffset(pane: PaneMeta | undefined): PaneMeta | undefined {
+  if (!pane || pane.scrollOffset === undefined) return pane;
+  const next = { ...pane };
+  delete next.scrollOffset;
+  return next;
+}
+
 /** 흐름 제어 배지가 켜지거나 꺼지기까지 그 상태가 이어져야 하는 시간. */
 const FLOW_BADGE_SETTLE_MS = 400;
 
@@ -98,7 +109,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
   // 에이전트가 작업 중이면 제목 맨 앞 스피너가 초당 ~1회 바뀐다. 그때마다 머리글 전체를 다시
   // 그리지 않는다 — 여기서는 글리프를 뗀 제목으로 구독하고(값이 같으면 같은 객체), 도는 글리프는
   // PaneTitleText가 혼자 다시 그린다. 프레임당 몇 ms가 머리글에 들지 않게 한다.
-  const pane = useWorkbenchStore(useShallow((s) => withoutStatusGlyph(s.panes[leafId])));
+  const pane = useWorkbenchStore(useShallow((s) => withoutScrollOffset(withoutStatusGlyph(s.panes[leafId]))));
   const focused = useWorkbenchStore((s) => s.focusedLeafId === leafId);
   // 동기 입력은 렌더링 중인 pane(= 활성 탭) 전부에 적용된다.
   const broadcasting = useWorkbenchStore((s) => s.broadcastInput);
@@ -147,7 +158,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
    * 남긴다(혼자 있는 창은 이미 탭 하나를 쓰고 있고, 탭이 하나뿐이면 옮길
    * 곳이 없다).
    */
-  const showLimit = pane.phase === "live" && paneUsageLimitResetsAt(pane.agent) !== undefined;
+  const hasUsageLimit = () => pane.phase === "live" && paneUsageLimitResetsAt(pane.agent) !== undefined;
   const source = handoffSource(pane);
   const openHandoff = () => { if (source) openModal({ kind: "handoff", source }); };
   const menuItems: ActionMenuItem[] = [
@@ -200,7 +211,11 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
     event.preventDefault();
     if (rightClickGoesToApp(event.shiftKey)) return;
     onFocus();
-    setMenuAnchor({ x: event.clientX, y: event.clientY, link: controller.paneHoveredLink(leafId) });
+    setMenuAnchor({
+      x: event.clientX, y: event.clientY, link: controller.paneHoveredLink(leafId),
+      // 메뉴가 열린 사이 같은 pane에서 새 대화가 시작되어도 우클릭한 대화만 넘긴다.
+      handoff: source ? { source, atLimit: hasUsageLimit() } : null,
+    });
   };
 
   return (
@@ -245,7 +260,7 @@ export const TerminalPane = memo(function TerminalPane({ leafId, maximizedOf }: 
         {pane.agent ? <AgentBadge agent={pane.agent} /> : null}
         {/* 사용량 한도 카운트다운(statusLine 관찰값 — 세션별). live에서만:
             끝난 세션의 한도는 더 의미가 없다. */}
-        {showLimit ? (
+        {hasUsageLimit() ? (
           <UsageLimitBadge resetsAtMs={now => paneUsageLimitResetsAt(pane.agent, now)} variant="pane" onHandoff={source ? openHandoff : undefined} />
         ) : null}
         {pane.agent && pane.phase === "live" && typeof pane.sessionId === "string" ? (

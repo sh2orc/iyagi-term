@@ -10,7 +10,7 @@
  * 관리 실행 폼에 입력한 값이 유지된다(04 §1).
  */
 
-import { useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { Capabilities } from "../generated/Capabilities";
 import type { DaemonClient } from "../features/daemon/client";
 import type { Platform } from "../features/terminal/shortcuts";
@@ -77,6 +77,25 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
   const contentRef = useRef<HTMLDivElement>(null);
   const probe = getManagedRunDeps()?.probe ?? null;
   const returnToTerminal = () => useWorkbenchStore.getState().setPage("terminal");
+  /**
+   * Esc는 터미널로 돌아가기 — 배치 편집 화면과 같은 규칙이다. 대화상자를 닫는 Esc(모달이 떠 있다)·
+   * 조합 중인 Esc·누른 채 반복되는 Esc는 화면을 닫지 않는다(대화상자가 자기 몫으로 먼저 닫는다).
+   * 입력 칸의 Esc는 칸에서 빠져나와 제목으로 초점만 옮긴다 — 고치던 값을 한 번에 잃지 않게.
+   */
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.repeat) return;
+    // 한글 후보 창의 Esc는 입력기의 것이다. WebKit은 조합 확정 때 keyCode 229만 보내기도 한다.
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    if (useWorkbenchStore.getState().modal !== null) return;
+    event.preventDefault();
+    const target = event.target;
+    if (target instanceof HTMLElement && target.matches("input, textarea, select")) {
+      target.blur();
+      headingRef.current?.focus();
+      return;
+    }
+    returnToTerminal();
+  };
 
   const hasLoginAgent = platform === "darwin" && !!client.loginAgent;
   const hasDaemonRestart = !!client.restartDaemon;
@@ -149,7 +168,7 @@ export function SettingsPage({ client, platform, hosts }: { client: DaemonClient
   );
 
   return (
-    <main className="settings-page" aria-labelledby="settings-title">
+    <main className="settings-page" aria-labelledby="settings-title" onKeyDown={onKeyDown}>
       <header className="settings-header">
         <div>
           <h1 id="settings-title" ref={headingRef} tabIndex={-1}>{t("settings.title")}</h1>

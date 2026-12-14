@@ -29,7 +29,8 @@ it.each(["insert", "send"] as const)("does not %s an AI suggestion after its hos
   const insertDraft = vi.fn(async () => true);
   const sendDraft = vi.fn(async () => true);
   const controller = { insertDraft, sendDraft } as unknown as SessionController;
-  useSummaryStore.setState({ records: {}, observedOutput: {}, openHostId: "a" });
+  useSummaryStore.getState().reset();
+  useSummaryStore.setState({ openHostId: "a" });
   useDraftStore.setState({ drafts: { "a:session": "draft text" }, origins: {}, storage: "ready" });
   useWorkbenchStore.setState({ panes: {
     a: { leafId: "a", viewId: "va", hostId: "a", sessionId: "session" } as never,

@@ -5,7 +5,7 @@
  * 키보드 조작은 app/ContextMenu, 실행은 pane 쪽 glue가 맡는다. 항목 id는
  * PaneMenuAction 그대로다.
  *
- * 구획: 링크(링크 위에서만) · 클립보드 · 보기(찾기·지우기·글꼴 크기) ·
+ * 구획: 링크(링크 위에서만) · AI 전환(한도 도달 시) · 클립보드 · 보기(찾기·지우기·글꼴 크기) ·
  * 배치(분할·동시 입력) · 탭 재배치(분리·이동, 헤더 ⋯ 메뉴와 같은 항목) ·
  * 정보 복사(경로·재개 명령, 이 폴더에서 AI 작업) · 세션(다시 시작·닫기).
  * 빈 구획은 빼고 구획 사이에만 구분선을 넣는다.
@@ -21,6 +21,7 @@ import { MAX_FONT_SIZE, MIN_FONT_SIZE } from "./zoom";
 export type PaneMenuAction =
   | "open-link"
   | "copy-link"
+  | "handoff"
   | "copy"
   | "paste"
   | "select-all"
@@ -46,6 +47,7 @@ export type PaneMenuAction =
 export const PANE_MENU_ACTIONS: readonly PaneMenuAction[] = [
   "open-link",
   "copy-link",
+  "handoff",
   "copy",
   "paste",
   "select-all",
@@ -118,6 +120,8 @@ export interface PaneMenuContext {
   backgroundColor: string | null;
   /** 에이전트 재개 명령(예: `claude --resume <id>`) — 없으면 null. */
   resumeCommand: string | null;
+  /** 넘길 수 있는 대화가 없으면 null. 한도 배지가 떴으면 메뉴 위쪽에 둔다. */
+  handoff: { atLimit: boolean } | null;
 }
 
 type Section = Array<ContextMenuItem | ContextMenuRow>;
@@ -141,6 +145,9 @@ export function buildPaneMenu(ctx: PaneMenuContext): ContextMenuEntry[] {
       item("copy-link", "copyLink", { detail: ctx.link }),
     ]);
   }
+
+  const handoff: ContextMenuItem = { kind: "item", id: "handoff", label: t("handoff.title") };
+  if (ctx.handoff?.atLimit) sections.push([handoff]);
 
   sections.push([
     item("copy", "copy", { shortcut: hint("copy"), disabled: !ctx.hasSelection }),
@@ -208,6 +215,8 @@ export function buildPaneMenu(ctx: PaneMenuContext): ContextMenuEntry[] {
   const info: Section = [];
   if (ctx.cwd) info.push(item("copy-cwd", "copyCwd", { detail: ctx.cwd }));
   if (ctx.resumeCommand) info.push(item("copy-resume", "copyResume", { detail: ctx.resumeCommand }));
+  // 한도를 보고하지 않는 CLI에서도 최근 기록을 직접 넘길 수 있다.
+  if (ctx.handoff && !ctx.handoff.atLimit) info.push(handoff);
   // 이 터미널 자동 입력(반복·무출력·출력 문구·예약) — 끝난 pane에는 세션이 없으므로 흐리게
   // 둔다(메뉴 모양은 상황에 따라 바뀌지 않는다). 화면에서 대상을 다시 고를 수 있다.
   info.push(

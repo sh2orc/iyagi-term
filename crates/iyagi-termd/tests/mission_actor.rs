@@ -1590,6 +1590,52 @@ fn durable_activity_is_bounded_paginated_and_fenced_without_per_delta_revisions(
     );
     assert_eq!(final_page["complete"], true);
     assert!(final_page["body_ref"].is_null());
+
+    // Retention: a fresh window stays; a day-old one loses its file, keeps its
+    // metadata, and the same poll publishes it again from the durable tail.
+    let poll = json!({"mission_id":rig.id,"run_id":id,"after_offset":"300000","max_bytes":4096});
+    let page = rpc(&reopened, &rig.conn, "mission.activity", poll.clone());
+    let stale = page["body_ref"]["id"].as_str().unwrap().to_string();
+    let file = |id: &str| {
+        let root = rig.dir.path().join("missions/artifacts");
+        root.join(&id[..2]).join(id)
+    };
+    assert_eq!(reopened.sweep_display_bodies().unwrap(), 0);
+    assert!(file(&stale).is_file());
+    let db = rusqlite::Connection::open(rig.dir.path().join("state.db")).unwrap();
+    db.execute(
+        "UPDATE orch_artifacts SET created_at = '2020-01-01T00:00:00.000Z'",
+        [],
+    )
+    .unwrap();
+    let evidence = || -> i64 {
+        db.query_row(
+            "SELECT COUNT(*) FROM orch_artifacts AS a WHERE content_state = 'available'
+             AND NOT EXISTS (SELECT 1 FROM orch_uploads AS u
+                             WHERE u.committed_artifact_id = a.id AND u.client_id = 'daemon.display')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let kept = evidence();
+    assert!(kept > 0, "the mission holds evidence artifacts too");
+    assert!(reopened.sweep_display_bodies().unwrap() > 1);
+    assert!(!file(&stale).exists());
+    assert_eq!(evidence(), kept, "mission evidence never expires here");
+    let read = json!({"artifact_id":stale,"offset":"0","max_bytes":4096});
+    let error = reopened
+        .handle(&rig.conn, "artifact.read", &read)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.code,
+        term_contracts::mission::MissionErrorCode::ContentExpired
+    );
+    assert_eq!(reopened.sweep_display_bodies().unwrap(), 0);
+    let again = rpc(&reopened, &rig.conn, "mission.activity", poll);
+    assert_eq!(again["body_ref"]["sha256"], page["body_ref"]["sha256"]);
+    assert!(file(again["body_ref"]["id"].as_str().unwrap()).is_file());
 }
 
 #[test]

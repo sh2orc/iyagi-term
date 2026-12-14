@@ -17,6 +17,20 @@ fn slot_capacity() -> u64 {
     (std::thread::available_parallelism().map_or(1, |n| n.get()) as u64 / 2).max(1)
 }
 
+fn assert_relaxed_placement(info: &Value, host: &Value, bytes: u64, slots: u64, active: u64) {
+    let budget = host["physical_total_bytes"]["value"]
+        .as_str()
+        .expect("host physical memory");
+    assert_eq!(
+        info["reservation_placement_v1"],
+        json!({
+            "reservation_bytes": bytes.to_string(), "cpu_slots": slots, "active": active,
+            "concurrency": DEFAULT_CONCURRENCY, "cpu_slot_capacity": slot_capacity(),
+            "host_reserve_bytes": "1", "managed_budget_bytes": budget,
+        })
+    );
+}
+
 fn wait_journal_available(client: &mut Client, expected: u64) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -35,110 +49,11 @@ fn wait_journal_available(client: &mut Client, expected: u64) {
 }
 
 /// Runs only as a child of `spawn_placement_fixture`; production binaries never
-/// accept or read this fixture. Real CPU/memory telemetry is retained.
+/// accept or read this fixture. Tests may pin CPU and memory telemetry.
 #[test]
 #[ignore]
 fn placement_fixture_daemon() {
-    use term_platform::telemetry::{
-        CpuReading, DiskReading, InterfaceReading, MemoryReading, PlatformSource, ProcessReading,
-        SysinfoSource, SystemClock, TelemetrySampler,
-    };
-
-    struct FixtureSource {
-        inner: SysinfoSource,
-        mount: String,
-        memory: Option<MemoryReading>,
-    }
-    impl PlatformSource for FixtureSource {
-        fn refresh_host(&mut self) {
-            self.inner.refresh_host();
-        }
-        fn refresh_disks(&mut self) -> bool {
-            true
-        }
-        fn refresh_networks(&mut self) {
-            self.inner.refresh_networks();
-        }
-        fn refresh_processes(&mut self, pids: &[u32]) {
-            self.inner.refresh_processes(pids);
-        }
-        fn read_memory(&self) -> MemoryReading {
-            self.memory.unwrap_or_else(|| self.inner.read_memory())
-        }
-        fn read_cpu(&self) -> CpuReading {
-            self.inner.read_cpu()
-        }
-        fn read_disks(&self) -> Vec<DiskReading> {
-            vec![DiskReading {
-                mount: self.mount.clone(),
-                capacity_bytes: 20 << 30,
-                free_bytes: 10 << 30,
-            }]
-        }
-        fn read_interfaces(&self) -> Vec<InterfaceReading> {
-            self.inner.read_interfaces()
-        }
-        fn read_process(&self, pid: u32) -> Option<ProcessReading> {
-            self.inner.read_process(pid)
-        }
-    }
-
-    let dir = std::env::var_os("IYAGI_PLACEMENT_FIXTURE_DIR").expect("fixture data directory");
-    // A test can pin host memory ("<total> <available>") for exact admission math.
-    let memory = std::fs::read_to_string(std::path::Path::new(&dir).join("fixed-memory"))
-        .ok()
-        .map(|text| {
-            let bytes: Vec<u64> = text
-                .split_whitespace()
-                .map(|value| value.parse().expect("fixed memory bytes"))
-                .collect();
-            MemoryReading {
-                total_bytes: bytes[0],
-                available_bytes: bytes[1],
-                used_bytes: bytes[0] - bytes[1],
-                swap_used_bytes: 0,
-            }
-        });
-    // Or a mock GPU, like IYAGI_FIXTURE_GPU, for a test that also pins memory.
-    let mock_gpu = std::path::Path::new(&dir).join("mock-gpu").exists();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let daemon = iyagi_termd_lib::Daemon::start(dir.into(), runtime.handle().clone()).unwrap();
-    let state = &daemon.state;
-    // Tests never probe a real host GPU, even on a Linux machine with NVIDIA.
-    *state.gpu_inventory.lock().unwrap() = None;
-    if let Some(path) = std::env::var_os("IYAGI_FIXTURE_NVIDIA_SMI") {
-        *state.gpu_inventory.lock().unwrap() = Some(Arc::new(
-            iyagi_termd_lib::gpu_inventory::NvidiaSmiInventory::new(path.into()),
-        ));
-    }
-    if std::env::var_os("IYAGI_FIXTURE_GPU").is_some() || mock_gpu {
-        struct MockGpu;
-        impl iyagi_termd_lib::state::GpuInventory for MockGpu {
-            fn devices(&self) -> Option<Vec<String>> {
-                Some(vec!["mock-gpu-0".into()])
-            }
-            fn cuda_visible_device(&self, id: &str) -> Option<String> {
-                Some(id.to_string())
-            }
-        }
-        *state.gpu_inventory.lock().unwrap() = Some(Arc::new(MockGpu));
-    }
-    let source = FixtureSource {
-        inner: SysinfoSource::new(),
-        mount: state.paths.journals_dir().to_string_lossy().into_owned(),
-        memory,
-    };
-    let mut sampler = TelemetrySampler::with_source(Arc::new(SystemClock::new()), Box::new(source));
-    let now = state.now_ms();
-    let sample = sampler.poll_host(now);
-    *state.host.lock().unwrap() = (Some(sample), now);
-    *state.telemetry.lock().unwrap() = sampler;
-    let code = runtime.block_on(daemon.run());
-    runtime.shutdown_background();
-    std::process::exit(code);
+    common::run_placement_fixture_daemon();
 }
 
 #[test]
@@ -262,10 +177,8 @@ fn reserved_shell_starting_write_failure_releases_resources_and_interrupts_inten
         .unwrap();
     assert_eq!(stored, "INTERRUPTED");
     let info = client.request("host.info", json!({})).unwrap();
-    assert_eq!(
-        info["reservation_placement_v1"],
-        json!({"reservation_bytes": "0", "cpu_slots": 0, "active": 0, "concurrency": DEFAULT_CONCURRENCY, "cpu_slot_capacity": slot_capacity()})
-    );
+    let snapshot = client.request("system.snapshot", json!({})).unwrap();
+    assert_relaxed_placement(&info, &snapshot["host"], 0, 0, 0);
     assert_eq!(
         info["journal_disk_placement_v1"]["available_bytes"],
         (8u64 << 30).to_string()
@@ -328,10 +241,8 @@ fn reserved_shell_starting_and_terminal_write_failures_release_resources() {
         .unwrap();
     assert_eq!(stored, "QUEUED");
     let info = client.request("host.info", json!({})).unwrap();
-    assert_eq!(
-        info["reservation_placement_v1"],
-        json!({"reservation_bytes": "0", "cpu_slots": 0, "active": 0, "concurrency": DEFAULT_CONCURRENCY, "cpu_slot_capacity": slot_capacity()})
-    );
+    let snapshot = client.request("system.snapshot", json!({})).unwrap();
+    assert_relaxed_placement(&info, &snapshot["host"], 0, 0, 0);
     assert_eq!(
         info["journal_disk_placement_v1"]["available_bytes"],
         (8u64 << 30).to_string()
@@ -820,12 +731,9 @@ fn observed_detached_child_releases_reservation_when_it_exits() {
         OwnedChild(term_platform::identity::process_identity(child_pid).expect("child identity"));
     std::thread::sleep(Duration::from_secs(4));
     wait_journal_available(&mut client, 2u64 << 30);
-    assert_eq!(
-        client.request("host.info", json!({})).unwrap()["reservation_placement_v1"],
-        json!({
-            "reservation_bytes": "1048576", "cpu_slots": 1, "active": 1, "concurrency": DEFAULT_CONCURRENCY, "cpu_slot_capacity": slot_capacity(),
-        })
-    );
+    let info = client.request("host.info", json!({})).unwrap();
+    let snapshot = client.request("system.snapshot", json!({})).unwrap();
+    assert_relaxed_placement(&info, &snapshot["host"], 1_048_576, 1, 1);
     client.request("workload.cancel", json!({"request_id": common::uuid_v4(), "workload_id": running["workload_id"], "force": true})).unwrap();
     std::thread::sleep(Duration::from_secs(1));
     wait_journal_available(&mut client, 2u64 << 30);
@@ -837,12 +745,9 @@ fn observed_detached_child_releases_reservation_when_it_exits() {
         Duration::from_secs(10),
     );
     wait_journal_available(&mut client, 8u64 << 30);
-    assert_eq!(
-        client.request("host.info", json!({})).unwrap()["reservation_placement_v1"],
-        json!({
-            "reservation_bytes": "0", "cpu_slots": 0, "active": 0, "concurrency": DEFAULT_CONCURRENCY, "cpu_slot_capacity": slot_capacity(),
-        })
-    );
+    let info = client.request("host.info", json!({})).unwrap();
+    let snapshot = client.request("system.snapshot", json!({})).unwrap();
+    assert_relaxed_placement(&info, &snapshot["host"], 0, 0, 0);
 }
 
 #[cfg(unix)]
@@ -2289,12 +2194,9 @@ fn a_reserved_shell_waits_for_a_fresh_sample_without_reserving_anything() {
         0,
         "a stale placement must not create a workload"
     );
-    assert_eq!(
-        client.request("host.info", json!({})).unwrap()["reservation_placement_v1"],
-        json!({
-            "reservation_bytes": "0", "cpu_slots": 0, "active": 0, "concurrency": DEFAULT_CONCURRENCY, "cpu_slot_capacity": slot_capacity(),
-        })
-    );
+    let info = client.request("host.info", json!({})).unwrap();
+    let snapshot = client.request("system.snapshot", json!({})).unwrap();
+    assert_relaxed_placement(&info, &snapshot["host"], 0, 0, 0);
 
     // The refusal recorded nothing: the same request runs after a fresh sample.
     let (method, request) = &routes[0];
@@ -2392,18 +2294,16 @@ fn the_apps_reserved_launch_requests_hold_exactly_the_requested_resources() {
         params["expected_connection_id"] = json!(connection);
         params
     };
-    // The CPU headroom gate runs before admission, so a busy or small host
-    // can answer a request over its slot capacity with BUSY first.
     let over_capacity = |error: &Value, what: &str| {
-        assert!(
-            error["code"] == "RESOURCE_UNSCHEDULABLE"
-                || error["details"]["reason_code"] == "PLACEMENT_CPU_HEADROOM",
+        assert_eq!(error["code"], "RESOURCE_UNSCHEDULABLE", "{what}: {error}");
+        assert_eq!(
+            error["details"]["reason_code"], "RESOURCE_UNSCHEDULABLE",
             "{what}: {error}"
-        )
+        );
     };
     let idle = |info: &Value| {
         info["reservation_placement_v1"]
-            == json!({"reservation_bytes": "0", "cpu_slots": 0, "active": 0, "concurrency": DEFAULT_CONCURRENCY, "cpu_slot_capacity": slot_capacity()})
+            == json!({"reservation_bytes": "0", "cpu_slots": 0, "active": 0, "concurrency": DEFAULT_CONCURRENCY, "cpu_slot_capacity": slot_capacity(), "host_reserve_bytes": "1", "managed_budget_bytes": (64 * GIB).to_string()})
             && info["gpu_placement_v1"]["available"] == 1
             && info["journal_disk_placement_v1"]["available_bytes"].as_str()
                 == Some((8 * GIB).to_string().as_str())
@@ -2471,6 +2371,7 @@ fn the_apps_reserved_launch_requests_hold_exactly_the_requested_resources() {
             json!({
                 "reservation_bytes": params["policy"]["reservation_bytes"], "cpu_slots": params["policy"]["cpu_slots"],
                 "active": 1, "concurrency": DEFAULT_CONCURRENCY, "cpu_slot_capacity": slot_capacity(),
+                "host_reserve_bytes": "1", "managed_budget_bytes": (64 * GIB).to_string(),
             }),
             "{choice}"
         );
@@ -2514,6 +2415,176 @@ fn the_apps_reserved_launch_requests_hold_exactly_the_requested_resources() {
         "over capacity",
     );
     wait_idle(&mut client, "over capacity");
+}
+
+#[test]
+fn over_capacity_requests_are_unschedulable_before_cpu_headroom() {
+    const GIB: u64 = 1 << 30;
+    let data_dir = tempfile::tempdir().expect("temp data dir").keep();
+    std::fs::write(
+        data_dir.join("fixed-memory"),
+        format!("{} {}", 64 * GIB, 48 * GIB),
+    )
+    .unwrap();
+    std::fs::write(data_dir.join("fixed-cpu"), "8 8").unwrap();
+    let daemon = DaemonProc::spawn_placement_fixture_on(
+        data_dir,
+        "over-capacity-busy-cpu",
+        Some(common::relaxed_admission(json!({}))),
+    );
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let info = client.request("host.info", json!({})).unwrap();
+    let capacity = info["reservation_placement_v1"]["cpu_slot_capacity"]
+        .as_u64()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = client.request("system.snapshot", json!({})).unwrap();
+        if snapshot["host"]["logical_cpu_count"] == 8
+            && snapshot["host"]["cpu_cores_used"]["value"].as_f64() == Some(8.0)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fixed CPU telemetry did not become available: {}",
+            snapshot["host"]
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut over_capacity = launch_request("shell", &["echo"], "1048576");
+    over_capacity["policy"]["cpu_slots"] = json!(capacity + 1);
+    let mut resources = over_capacity.clone();
+    resources["required_disk_bytes"] = json!("1048576");
+    for (method, request) in [
+        ("workload.launch_reserved_shell", over_capacity),
+        ("workload.launch_reserved_shell_resources_v1", resources),
+    ] {
+        let error = client.request(method, request).expect_err(method);
+        assert_eq!(error["code"], "RESOURCE_UNSCHEDULABLE", "{method}: {error}");
+        assert_eq!(
+            error["details"]["reason_code"], "RESOURCE_UNSCHEDULABLE",
+            "{method}: {error}"
+        );
+    }
+
+    let mut normal = launch_request("shell", &["echo"], "1048576");
+    normal["policy"]["cpu_slots"] = json!(capacity);
+    let mut resources = normal.clone();
+    resources["required_disk_bytes"] = json!("1048576");
+    for (method, request) in [
+        ("workload.launch_reserved_shell", normal),
+        ("workload.launch_reserved_shell_resources_v1", resources),
+    ] {
+        let error = client.request(method, request).expect_err(method);
+        assert_eq!(error["code"], "BUSY", "{method}: {error}");
+        assert_eq!(
+            error["details"]["reason_code"], "PLACEMENT_CPU_HEADROOM",
+            "{method}: {error}"
+        );
+    }
+    let info = client.request("host.info", json!({})).unwrap();
+    assert_eq!(info["reservation_placement_v1"]["reservation_bytes"], "0");
+    assert_eq!(info["reservation_placement_v1"]["cpu_slots"], 0);
+    assert_eq!(info["reservation_placement_v1"]["active"], 0);
+    assert_eq!(
+        info["journal_disk_placement_v1"]["available_bytes"],
+        (8 * GIB).to_string()
+    );
+    assert!(
+        client.request("system.snapshot", json!({})).unwrap()["workloads"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn host_info_reports_the_admission_limits_used_by_app_placement() {
+    const GIB: u64 = 1 << 30;
+    let data_dir = tempfile::tempdir().expect("temp data dir").keep();
+    std::fs::write(
+        data_dir.join("fixed-memory"),
+        format!("{} {}", 64 * GIB, 48 * GIB),
+    )
+    .unwrap();
+    let daemon = DaemonProc::spawn_placement_fixture_on(
+        data_dir,
+        "admission-limits",
+        Some(json!({
+            "admission": {
+                "host_reserve_min_bytes": 1073741824u64,
+                "host_reserve_percent": 0,
+                "managed_budget_percent": 25,
+                "critical_available_percent": 0,
+                "critical_available_bytes": 0,
+                "warning_available_percent": 0,
+                "recovery_available_percent": 0,
+            }
+        })),
+    );
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let info = client.request("host.info", json!({})).unwrap();
+    assert_eq!(
+        info["reservation_placement_v1"]["host_reserve_bytes"],
+        (1u64 << 30).to_string()
+    );
+    assert_eq!(
+        info["reservation_placement_v1"]["managed_budget_bytes"],
+        (16u64 << 30).to_string()
+    );
+}
+
+#[test]
+fn snapshot_distinguishes_reserved_and_ordinary_shells() {
+    const GIB: u64 = 1 << 30;
+    let data_dir = tempfile::tempdir().expect("temp data dir").keep();
+    std::fs::write(
+        data_dir.join("fixed-memory"),
+        format!("{} {}", 64 * GIB, 48 * GIB),
+    )
+    .unwrap();
+    let daemon = DaemonProc::spawn_placement_fixture_on(
+        data_dir,
+        "snapshot-reserved-flag",
+        Some(common::relaxed_admission(json!({}))),
+    );
+    let (mut client, _) = Client::control(&daemon.endpoint, &daemon.token);
+    common::wait_for_cpu_headroom(&mut client, Duration::from_secs(15));
+    let ordinary = client
+        .request(
+            "workload.launch",
+            launch_request("shell", &["/bin/sh"], "1048576"),
+        )
+        .unwrap();
+    let reserved = client
+        .request(
+            "workload.launch_reserved_shell",
+            launch_request("shell", &["/bin/sh"], "1048576"),
+        )
+        .unwrap();
+    let snapshot = client.request("system.snapshot", json!({})).unwrap();
+    let reserved_flag = |workload_id: &str| {
+        snapshot["workloads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|workload| workload["workload_id"] == workload_id)
+            .unwrap()["reserved"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!reserved_flag(ordinary["workload_id"].as_str().unwrap()));
+    assert!(reserved_flag(reserved["workload_id"].as_str().unwrap()));
+    for outcome in [ordinary, reserved] {
+        client
+            .request(
+                "workload.cancel",
+                json!({"request_id": common::uuid_v4(), "workload_id": outcome["workload_id"]}),
+            )
+            .unwrap();
+    }
 }
 
 #[test]

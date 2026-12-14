@@ -2,7 +2,7 @@
   "name": "iyagi",
   "private": true,
   "license": "Apache-2.0",
-  "version": "0.1.33",
+  "version": "0.1.34",
   "type": "module",
   "description": "iyagi — terminal platform managing resources of existing AI coding CLIs",
   "scripts": {
@@ -14,6 +14,7 @@
     "test:unit": "vitest run",
     "test:ui": "vitest run --config vitest.config.ts",
     "test:mission-ui": "playwright test",
+    "test:terminal-ui": "playwright test --config playwright.terminal.config.ts",
     "tauri": "node scripts/tauri.mjs",
     "dev:stage-daemon": "cargo build -p iyagi-termd && node scripts/prepare-bundle.mjs --profile debug",
     "build:stage-daemon": "cargo build -p iyagi-termd --release && node scripts/prepare-bundle.mjs",
@@ -21,7 +22,7 @@
     "verify:contracts": "cargo test -p term-contracts && git diff --exit-code -- src/generated || (echo 'src/generated is stale: regenerate and commit' && exit 1)"
   },
   "dependencies": {
-    "@tauri-apps/api": "2.11.0",
+    "@tauri-apps/api": "2.12.5",
     "@tauri-apps/plugin-notification": "^2.4.0",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/addon-search": "0.16.0",
@@ -37,7 +38,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0",
-    "@tauri-apps/cli": "2.11.2",
+    "@tauri-apps/cli": "2.12.6",
     "@types/node": "22.20.1",
     "@types/react": "18.3.12",
     "@types/react-dom": "18.3.1",

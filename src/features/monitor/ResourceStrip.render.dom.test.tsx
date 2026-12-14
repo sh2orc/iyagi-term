@@ -48,6 +48,8 @@ beforeEach(() => {
     modal: null,
     queueDrawerOpen: false,
     graphDrawerOpen: false,
+    workloads: [],
+    queue: [],
     host: null,
   });
   host = document.createElement("div");
@@ -74,7 +76,8 @@ const managed = (): HTMLElement => host!.querySelector<HTMLElement>(".strip-mana
 it("스피너 프레임만 바뀌면(panes 객체는 바뀌어도) 에이전트 감지가 같아 다시 그리지 않는다", () => {
   const renders = probe.renders;
   const text = managed().textContent;
-  expect(text).toContain("Claude Code 1");
+  expect(text).toBe("AI 1");
+  expect(managed().title).toContain("Claude Code 1");
   for (const frame of [FRAME_B, FRAME_A, FRAME_B]) {
     act(() => { useWorkbenchStore.getState().paneTerminalTitle("a", `${frame} Build the importer`); });
     expect(probe.renders, JSON.stringify(frame)).toBe(renders);
@@ -86,7 +89,8 @@ it("에이전트 감지가 바뀌면 다시 그린다", () => {
   const renders = probe.renders;
   act(() => { useWorkbenchStore.getState().paneAgent("a", null); });
   expect(probe.renders).toBe(renders + 1);
-  expect(managed().textContent).toContain(t("monitor.strip.noAgents"));
+  expect(managed().textContent).toBe("AI 0");
+  expect(managed().title).toContain(t("monitor.strip.noAgents"));
 });
 
 // 활동은 다른 스토어(useTerminalActivity)에서 온다 — 요약을 panes 하나의 구독 안에서 계하게
@@ -94,18 +98,19 @@ it("에이전트 감지가 바뀌면 다시 그린다", () => {
 it("자체 상태를 알리지 않는 에이전트(Codex)는 출력 활동으로 '작업 중'을 따라간다", () => {
   const codex = { agent: "codex", pid: 8, detected_at_ms: 1 } as AgentStatus;
   act(() => { useWorkbenchStore.getState().paneAgent("a", codex); });
-  const working = t("monitor.strip.agentsWorking", { n: 1 });
-  expect(managed().textContent).not.toContain(working);
+  expect(managed().querySelector(".strip-agents-working")).toBeNull();
   act(() => { markTerminalActivity("sess-a"); });
-  expect(managed().textContent).toContain(working);
+  expect(managed().querySelector(".strip-agents-working")?.textContent).toBe("▶1");
+  expect(managed().title).toContain(t("monitor.strip.agentsWorking", { n: 1 }));
   act(() => { clearTerminalActivity("sess-a"); });
-  expect(managed().textContent).not.toContain(working);
+  expect(managed().querySelector(".strip-agents-working")).toBeNull();
 });
 
 it("에이전트가 사라졌다가 돌아오면 표시도 따라 돌아온다", () => {
   act(() => { useWorkbenchStore.getState().paneAgent("a", null); });
   act(() => { useWorkbenchStore.getState().paneAgent("a", claude); });
-  expect(managed().textContent).toContain("Claude Code 1");
+  expect(managed().textContent).toBe("AI 1");
+  expect(managed().title).toContain("Claude Code 1");
 });
 
 it("작업 대기열 단추에서 에이전트·대기·일시정지 상태와 패널 열림을 읽을 수 있다", () => {
@@ -123,7 +128,9 @@ it("작업 대기열 단추에서 에이전트·대기·일시정지 상태와 �
     });
   });
   expect(managed().getAttribute("aria-label")).toBe(t("monitor.strip.openQueue"));
+  expect(managed().querySelector(".strip-agents-waiting")?.textContent).toBe("!1");
   const description = document.getElementById(managed().getAttribute("aria-describedby") ?? "")?.textContent ?? "";
+  expect(managed().title).toContain(description);
   expect(description).toContain("Claude Code 1");
   expect(description).toContain(t("monitor.strip.agentsWaiting", { n: 1 }));
   expect(description).toContain(t("monitor.strip.managed", { running: 1, queued: 1 }));

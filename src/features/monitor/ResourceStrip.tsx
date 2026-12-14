@@ -90,14 +90,14 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
 
   const segments = host ? buildSegments(host, t, yielded) : emptySegments(t);
   // 고정 aria-label이 버튼 안의 상태를 가리므로 같은 요약을 접근성 설명으로 연결한다.
-  const agentLabel = agents.total === 0 ? t("monitor.strip.noAgents") : agents.label;
+  const agentCount = `AI ${agents.total}`;
   const queueSummary = [
-    agentLabel,
+    agents.total === 0 ? t("monitor.strip.noAgents") : `${agentCount} (${agents.label})`,
     agents.working > 0 ? t("monitor.strip.agentsWorking", { n: agents.working }) : null,
     agents.waiting > 0 ? t("monitor.strip.agentsWaiting", { n: agents.waiting }) : null,
+    suspended > 0 ? t("monitor.strip.suspended", { n: suspended }) : null,
     heavy ? t("monitor.strip.heavy", { tasks: heavy }) : null,
     running + queued > 0 ? t("monitor.strip.managed", { running, queued }) : null,
-    suspended > 0 ? t("monitor.strip.suspended", { n: suspended }) : null,
     waitReason,
   ].filter((part): part is string => Boolean(part)).join(" · ");
 
@@ -131,22 +131,22 @@ export const ResourceStrip = memo(function ResourceStrip(): JSX.Element {
         aria-label={t("monitor.strip.openQueue")}
         aria-describedby={queueDescriptionId}
         aria-expanded={queueDrawerOpen}
-        title={t("monitor.strip.agentsTitle")}
+        title={`${queueSummary}\n${t("monitor.strip.agentsTitle")}`}
         onClick={() => toggleQueueDrawer()}
         onMouseDown={(event) => event.preventDefault()}
       >
-        {agents.total === 0 ? <span className="strip-agents-none">{agentLabel}</span> : agentLabel}
-        {agents.working > 0 ? <span className="strip-agents-working"> · {t("monitor.strip.agentsWorking", { n: agents.working })}</span> : null}
-        {agents.waiting > 0 ? <span className="strip-agents-waiting"> · {t("monitor.strip.agentsWaiting", { n: agents.waiting })}</span> : null}
-        {heavy ? <span title={t("monitor.strip.heavyTitle")}> · {t("monitor.strip.heavy", { tasks: heavy })}</span> : null}
-        {/* 관리 실행은 쓸 때만 보인다 — 늘 "0 실행 · 0 대기"면 읽을 것이 없다. */}
-        {running + queued > 0 ? <span> · {t("monitor.strip.managed", { running, queued })}</span> : null}
+        <span className={agents.total === 0 ? "strip-agents-none" : undefined}>{agentCount}</span>
+        {agents.working > 0 ? <span className="strip-agents-working">▶{agents.working}</span> : null}
+        {agents.waiting > 0 ? <span className="strip-agents-waiting">!{agents.waiting}</span> : null}
         {suspended > 0 ? (
           <span className="strip-suspended" title={t("monitor.strip.suspendedTitle", { n: suspended })}>
             {" · "}
             {t("monitor.strip.suspended", { n: suspended })}
           </span>
         ) : null}
+        {heavy ? <span title={t("monitor.strip.heavyTitle")}> · {t("monitor.strip.heavy", { tasks: heavy })}</span> : null}
+        {/* 관리 실행은 쓸 때만 보인다 — 늘 "0 실행 · 0 대기"면 읽을 것이 없다. */}
+        {running + queued > 0 ? <span> · {t("monitor.strip.managed", { running, queued })}</span> : null}
         {waitReason ? <span className="strip-wait-reason"> · {waitReason}</span> : null}
       </button>
       <span id={queueDescriptionId} hidden>{queueSummary}</span>

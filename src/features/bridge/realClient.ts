@@ -42,7 +42,7 @@ import type { ScheduleCreateResult } from "../../generated/ScheduleCreateResult"
 import type { ScheduleListParams } from "../../generated/ScheduleListParams";
 import type { ScheduleListResult } from "../../generated/ScheduleListResult";
 import type { ScheduledCommand } from "../../generated/ScheduledCommand";
-import type { HandoffContext, HandoffRule, HandoffRuleAction, HandoffRoutes, LoginAgentStatus, ScheduleListPage, RemoteAccessStatus, RemoteDevice, PairingOffer, HostInfo } from "../daemon/client";
+import type { HandoffContext, HandoffPreview, HandoffRule, HandoffRuleAction, HandoffRoutes, LoginAgentStatus, ScheduleListPage, RemoteAccessStatus, RemoteDevice, PairingOffer, HostInfo } from "../daemon/client";
 import type { AutomationAiConfigResult } from "../../generated/AutomationAiConfigResult";
 import type { AutomationAiSetParams } from "../../generated/AutomationAiSetParams";
 import type { AutomationAiTestResult } from "../../generated/AutomationAiTestResult";
@@ -700,8 +700,17 @@ export class RealDaemonClient implements DaemonClient {
   handoffRules(action: HandoffRuleAction): Promise<HandoffRule[]> {
     return this.rpc("session.handoff_rules", action);
   }
-  async sessionHandoff(sessionId: string, afterSeq: string): Promise<HandoffContext> {
-    return this.rpc<HandoffContext>("session.handoff", { session_id: sessionId, after_seq: afterSeq });
+  async sessionHandoff(sessionId: string, afterSeq: string, summaryFor?: HandoffPreview): Promise<HandoffContext> {
+    const params = { session_id: sessionId, after_seq: afterSeq };
+    if (summaryFor) {
+      try {
+        return await this.rpc<HandoffContext>("session.handoff", { ...params, summary_for: summaryFor }, {}, false);
+      } catch (error) {
+        // A lost response may have consumed a model call. Retry only the journal read.
+        if (!(error instanceof RpcClientError && error.retryable)) throw error;
+      }
+    }
+    return this.rpc<HandoffContext>("session.handoff", params);
   }
 
   async sessionSearch(params: SessionSearchParams): Promise<SessionSearchResult> {

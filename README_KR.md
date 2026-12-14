@@ -186,6 +186,11 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
   있으므로 비밀번호나 키는 입력하지 마세요. 결과가 불확실하면 재실행 전에 터미널을 확인하세요.
   `terminal.palette` RPC의 `preview`는 세션에 묶인 90초짜리 일회용 승인을 준비합니다.
   `execute`는 그 ID만 사용하며 데몬 재시작 시 사용 전 승인은 만료됩니다.
+- AI 터미널을 우클릭하고 **다른 AI로 이어서**를 선택하면 전송할 최근 기록을 미리 보고 다음 서비스를 고를 수 있습니다.
+  구독 한도가 감지되면 이 항목이 메뉴 위쪽에 나타납니다.
+- **자동 입력**에 AI 연결을 저장했다면 전환 시 해당 모델이 최근 터미널 기록을 읽고 **완료한 작업**과 **다음 할 일**을 정리합니다.
+  수동 전환은 미리 본 기록을, 새로 예약한 전환은 실행 시점의 기록을 사용합니다. 자동 입력 규칙에 연결된 예약은 규칙 목표도 함께 보냅니다.
+  요약은 정기 요약과 시간당 호출 한도를 공유합니다. 한도가 찼거나 요약에 실패하면 기존 기록으로 이어갑니다.
 - 우클릭 메뉴: 링크, 클립보드, 찾기, 글꼴 크기, 분할, 동시 입력, pane 이동, 경로·에이전트 재개
   명령 복사, 다시 시작, 닫기. 마우스를 잡는 TUI 위에서도 열리고, `Shift`+우클릭은 클릭을 앱으로
   보냅니다
@@ -196,7 +201,7 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 - **자동 입력.** AI CLI가 응답을 마치면, 정한 간격마다, 출력이 일정 시간 멈추면, 또는 어떤
   문구가 출력되면 고른 터미널(또는 모든 터미널)에 텍스트를 직접 입력하고 `submit`이 켜져 있으면
   Enter까지 전송합니다. 규칙 편집에서 사용자가 **보호 모드**를 직접 켤 수 있습니다. 비밀번호 입력 칸이나
-  입력 중인 줄이 있으면 보류하고, AI가 작성한 지시는 기본적으로 승인을 기다립니다. 보호 설정이 없는 기존 위임 규칙은 고위험·민감 입력을 제외하고 직접 전송합니다. ‘응답이 끝나면’은 Claude Code의
+  입력 중인 줄이 있으면 보류하고, AI가 작성한 지시는 기본적으로 승인을 기다립니다. 보호 설정이 없는 기존 위임 규칙은 고위험·민감 입력을 제외하고 직접 전송합니다. 보호 모드를 끈 **수동 실행**은 충돌이 나면 최신 활성 규칙과 대상을 확인해 한 번 재시도하고, 다른 규칙이 쓰는 중이면 터미널이 비는 동안 예약을 유지합니다. ‘응답이 끝나면’은 Claude Code의
   세션 상태, Codex의 세션 기록, OpenCode 플러그인의 신호를 사용합니다. ‘AI CLI가 돌 때만’을 선택하면
   해당 CLI가 입력을 받는지 확인하고, 종료 중·정지·백그라운드 CLI에는 전송하지 않습니다.
   한 번 예약한 셸 명령은 셸만 입력을 받을 때 전송하고 다른 프로그램이 앞에 있으면 건드리지 않습니다.
@@ -538,11 +543,16 @@ Linux x86_64. lockfile을 커밋하며 CI는 `npm ci`와 `cargo --locked`를 씁
 npm ci
 npm run tauri dev                            # 디버그 데몬 스테이징 후 Vite와 앱 실행
 
+npx playwright install chromium webkit       # 머신당 한 번: 브라우저 UI 시험용 설치
 npm run typecheck && npm run test:unit       # TS + vitest 단위 시험
 npm run test:mission-ui                      # Playwright AI 작업 UI 시험 (mock 데몬)
+npm run test:terminal-ui                     # Chromium·WebKit 터미널 UI 시험 (mock 데몬)
+IYAGI_TEST_DAEMON=1 IYAGI_FIXTURE="$PWD/target/debug/term-fixture" \
+  npm run test:terminal-ui                 # 선택: 실제 데몬과 PTY fixture 시험
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo build -p iyagi-termd -p term-fixture --locked
 python3 scripts/smoke_e2e.py                 # 실제 데몬 바이너리 E2E 스모크
 python3 docs/orchestration/verify_spec.py    # AI 작업 명세 자산·링크 검사
 npm run tauri build                          # 번들

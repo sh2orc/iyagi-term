@@ -1649,10 +1649,13 @@ fn overlapping_ai_request_never_submits_the_users_unfinished_line() {
     let second = rule(&mut peer, "Second");
     control.request("automation.update", first.clone()).unwrap();
     writing.recv_timeout(SETTLE).unwrap();
-    // 같은 요청의 재전달은 조회만 한다. 다른 요청은 소유자가 끝나도 대기열에 남지 않는다.
+    // 같은 요청의 재전달은 조회만 한다.
     peer.request("automation.update", first).unwrap();
-    let err = peer.request("automation.update", second).unwrap_err();
-    assert_eq!(err["details"]["reason_code"], "automation_session_busy");
+    // 비보호 요청은 거절하지 않고 예약을 남긴다 — 소유자가 끝나면 그때 보낸다.
+    let queued = peer.request("automation.update", second).unwrap();
+    let armed = &queued["rule"]["targets"][0];
+    assert_eq!(armed["manual_fire"]["status"], "pending");
+    assert_eq!(armed["phase"], "watching");
     send_input(&mut control, &session, &epoch, &view, "my-edits");
     release.send(()).unwrap();
     wait_journal(&mut control, &session, "my-edits");

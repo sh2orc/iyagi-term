@@ -78,10 +78,39 @@ pub async fn write_frame<S: AsyncWrite + Unpin>(
         .map_err(|e| FrameError::Io(e.to_string()))
 }
 
-/// Write already-encoded bytes and flush.
-async fn write_bytes<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> std::io::Result<()> {
-    stream.write_all(bytes).await?;
-    stream.flush().await
+/// How long a peer may accept no byte at all before its connection closes.
+/// The data link needs this: its queue backs off instead of overflowing, so
+/// a peer that stopped reading while its control link stayed alive kept the
+/// link (and its views, frozen) forever. Generous on purpose — flow control
+/// already pauses a merely slow view long before the socket fills.
+const PEER_STALL: Duration = Duration::from_secs(120);
+
+/// Write already-encoded bytes and flush. Fails with `TimedOut` once the
+/// peer takes nothing for [`PEER_STALL`]; a slow peer that keeps taking
+/// bytes is never cut off.
+async fn write_bytes<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    mut bytes: &[u8],
+) -> std::io::Result<()> {
+    let stalled = |_| {
+        tracing::warn!(
+            stall_s = PEER_STALL.as_secs(),
+            "peer stopped reading; closing its connection"
+        );
+        std::io::Error::from(std::io::ErrorKind::TimedOut)
+    };
+    while !bytes.is_empty() {
+        let written = tokio::time::timeout(PEER_STALL, stream.write(bytes))
+            .await
+            .map_err(stalled)??;
+        if written == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[written..];
+    }
+    tokio::time::timeout(PEER_STALL, stream.flush())
+        .await
+        .map_err(stalled)?
 }
 
 /// Write one encoded frame, raced against the connection's close wake.
@@ -1015,6 +1044,33 @@ mod tests {
             .await
             .expect("the close wake must end a blocked write");
         assert!(!written);
+    }
+
+    /// A peer that reads nothing is dropped after [`PEER_STALL`]; one that
+    /// keeps reading, however slowly, is not.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_stops_reading_is_dropped_but_a_slow_one_is_not() {
+        let wake = tokio::sync::Notify::new();
+        let frame = vec![7u8; 64];
+
+        let (mut ours, _peer) = tokio::io::duplex(8);
+        let closed = wake.notified();
+        tokio::pin!(closed);
+        let began = tokio::time::Instant::now();
+        assert!(!write_raced(&mut ours, &frame, closed.as_mut()).await);
+        assert_eq!(began.elapsed().as_secs(), PEER_STALL.as_secs());
+
+        let (mut ours, mut peer) = tokio::io::duplex(8);
+        let reader = tokio::spawn(async move {
+            let mut got = vec![0u8; 64];
+            for chunk in got.chunks_mut(8) {
+                tokio::time::sleep(PEER_STALL / 2).await;
+                peer.read_exact(chunk).await.expect("slow read");
+            }
+            got
+        });
+        assert!(write_raced(&mut ours, &frame, closed.as_mut()).await);
+        assert_eq!(reader.await.expect("reader"), frame);
     }
 
     /// With a reading peer and no close, the raced write completes.

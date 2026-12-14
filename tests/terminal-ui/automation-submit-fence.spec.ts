@@ -4,7 +4,9 @@ import type { AutomationUpdateParams } from "../../src/generated/AutomationUpdat
 import { prepare } from "../mission-ui/helpers";
 
 for (const delay of ["저장 응답", "탭 알림"]) {
-  test(`AI 규칙 저장 직후 ${delay} 전에 누른 전송은 새 목표에 적용되지 않는다`, async ({ page, context }) => {
+  test(delay === "탭 알림"
+    ? "비보호 AI 규칙은 저장 직후 탭 알림 전에 눌러도 저장된 최신 목표로 한 번 전송한다"
+    : "AI 규칙 저장 응답 전에 누른 전송은 새 목표에 적용되지 않는다", async ({ page, context }) => {
     await page.clock.install();
     await prepare(page);
     await expect(page.locator('.pane-body[data-phase="live"]')).toHaveCount(1);
@@ -74,6 +76,14 @@ for (const delay of ["저장 응답", "탭 알림"]) {
     await expect(card).toContainText("기존 목표");
     await send.press("Enter");
     await expect(runner.locator(".toast")).toBeVisible();
+    if (delay === "탭 알림") {
+      await expect.poll(read).toEqual({ calls: ["edit", "fire_now"], goal: "새 목표", fires: 1 });
+      await expect(runner.locator(".toast")).toContainText("지금 전송합니다");
+      await expect(goal).toHaveCount(0);
+      await expect(card).toContainText("새 목표");
+      await expect(send).toBeEnabled();
+      return;
+    }
     expect(await read()).toEqual(saved);
     await expect(runner.locator(".toast")).toContainText("요청을 보내지 않았습니다");
     await daemon.evaluate(d => d.release());

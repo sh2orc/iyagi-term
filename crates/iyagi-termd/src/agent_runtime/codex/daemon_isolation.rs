@@ -21,9 +21,6 @@ use std::time::Duration;
 
 use super::super::installation;
 
-/// `--no-daemon --version` answers with one short line; the cap only guards a
-/// misbehaving CLI.
-const PROBE_LIMIT: usize = 4096;
 /// The probe sits inside caller budgets (e.g. `runtime.detect`'s 2 s row
 /// budget), so it stays tight — but a busy machine can push a healthy
 /// `--version` past one second, and a timed-out probe is simply retried on
@@ -76,20 +73,21 @@ fn probe(program: &Path) -> ProbeVerdict {
     let Some(program) = program.to_str() else {
         return ProbeVerdict::Unsupported;
     };
-    match installation::capture_stdout(
-        program,
-        &["--no-daemon", "--version"],
-        PROBE_LIMIT,
-        PROBE_TIMEOUT,
-    ) {
+    match installation::command_succeeds(program, &["--no-daemon", "--version"], PROBE_TIMEOUT) {
         Ok(_) => ProbeVerdict::Supported,
-        // NotFound/Failed: the build answered definitively (or does not
-        // exist to answer at all).
-        Err(installation::ProbeFailure::NotFound) | Err(installation::ProbeFailure::Failed) => {
-            ProbeVerdict::Unsupported
+        Err(error) => {
+            #[cfg(test)]
+            eprintln!("codex no-daemon probe {program:?}: {error:?}");
+            match error {
+                // NotFound/Failed: the build answered definitively (or does not
+                // exist to answer at all).
+                installation::ProbeFailure::NotFound | installation::ProbeFailure::Failed => {
+                    ProbeVerdict::Unsupported
+                }
+                // TimedOut/OutputLimit: this machine could not hear the answer.
+                _ => ProbeVerdict::Inconclusive,
+            }
         }
-        // TimedOut/OutputLimit: this machine could not hear the answer.
-        Err(_) => ProbeVerdict::Inconclusive,
     }
 }
 

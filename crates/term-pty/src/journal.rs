@@ -76,6 +76,12 @@ pub const DEFAULT_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 /// the budget, each keeps at least this much history. A budget smaller
 /// than eight floors scales both down to an eighth of its limit.
 pub const FAIR_SHARE_FLOOR: u64 = DEFAULT_SEGMENT_BYTES;
+/// What one rolling writer may take past a full global budget. Pinned and
+/// finished journals can hold the whole budget with nothing left to delete;
+/// a new session then records into this allowance (and recycles its own
+/// segment once it is spent) instead of failing to start. The overshoot is
+/// at most this much per live writer, scaled down for small budgets.
+pub const OVERDRAFT_BYTES: u64 = 1024 * 1024;
 /// Smallest segment target. A record is at most 16 KiB + framing, so a
 /// segment always holds at least one record whatever the target.
 pub const MIN_SEGMENT_BYTES: u64 = 4 * 1024;
@@ -310,6 +316,11 @@ impl GlobalJournalBudget {
         FAIR_SHARE_FLOOR.min(self.limit / 8)
     }
 
+    /// [`OVERDRAFT_BYTES`], scaled down for budgets under 1 GiB.
+    fn overdraft(&self) -> u64 {
+        OVERDRAFT_BYTES.min(self.limit / 1024)
+    }
+
     /// One live rolling writer's fair share: the limit split evenly across
     /// the live rolling writers, never below the floor. A writer further
     /// caps it at its own session limit.
@@ -415,6 +426,8 @@ pub struct JournalWriter {
     last_flush_ms: Option<u64>,
     /// Rolling state; `None` = legacy single-file cap.
     rolling: Option<Rolling>,
+    /// Bytes taken past a full global budget since it last had room.
+    overdrawn: u64,
     /// Last size record written — the leading record of every new segment.
     last_size: Option<(u16, u16)>,
 }
@@ -495,6 +508,7 @@ impl JournalWriter {
             dirty: false,
             last_flush_ms: None,
             rolling,
+            overdrawn: 0,
             last_size: None,
         };
         writer.make_room(HEADER_LEN as u64)?;
@@ -755,7 +769,40 @@ impl JournalWriter {
                 limit: self.session_limit,
             });
         }
+        // The global budget is full, the overdraft is spent and nothing
+        // closed is left: the active segment pays, so the session goes on
+        // with a short history instead of stalling its terminal.
+        if self
+            .rolling
+            .as_ref()
+            .is_some_and(|r| r.closed.is_empty() && r.active_records > 1)
+            && !self.global_accepts(need)
+        {
+            self.rotate()?;
+        }
         Ok(())
+    }
+
+    fn global_accepts(&self, need: u64) -> bool {
+        let budget = lock_budget(&self.global);
+        budget.used.saturating_add(need) <= budget.limit
+            || self.overdrawn.saturating_add(need) <= budget.overdraft()
+    }
+
+    /// Take `need` bytes past the full global budget, within this writer's
+    /// [`OVERDRAFT_BYTES`]. Only once it has no closed segment to give up.
+    fn overdraw(&mut self, need: u64) -> bool {
+        if self.rolling.as_ref().is_none_or(|r| !r.closed.is_empty()) {
+            return false;
+        }
+        let mut budget = lock_budget(&self.global);
+        if self.overdrawn.saturating_add(need) > budget.overdraft() {
+            return false;
+        }
+        budget.seed_used(need);
+        drop(budget);
+        self.overdrawn += need;
+        true
     }
 
     /// Reserve the global budget *before* writing, then `write_all` the
@@ -815,17 +862,24 @@ impl JournalWriter {
         before.saturating_sub(self.journal_bytes)
     }
 
-    /// Global reservation. A rolling writer gives up its own oldest history
-    /// before failing with [`JournalFlowError::GlobalCap`].
+    /// Global reservation. A rolling writer gives up its own oldest history,
+    /// then its overdraft, before failing with [`JournalFlowError::GlobalCap`].
     fn reserve_global(&mut self, need: u64) -> Result<(), JournalFlowError> {
         loop {
             let outcome = lock_budget(&self.global).try_reserve(need);
             match outcome {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.overdrawn = 0;
+                    return Ok(());
+                }
                 Err(error) => {
-                    if !self.trim_oldest_closed() {
-                        return Err(error);
+                    if self.trim_oldest_closed() {
+                        continue;
                     }
+                    if self.overdraw(need) {
+                        return Ok(());
+                    }
+                    return Err(error);
                 }
             }
         }
@@ -1002,7 +1056,9 @@ impl JournalWriter {
         if unlink_if_present(&segment.path) {
             // Unlink confirmed (or the file was already gone): only now may
             // the global budget give the bytes back.
-            lock_budget(&self.global).release(segment.bytes.saturating_sub(keep));
+            let released = segment.bytes.saturating_sub(keep);
+            lock_budget(&self.global).release(released);
+            self.overdrawn = self.overdrawn.saturating_sub(released);
             return true;
         }
         // The unlink failed (e.g. Windows refuses DeleteFile while another
@@ -1998,22 +2054,53 @@ mod tests {
         assert!(writer.journal_bytes() <= 20 * 1024);
         assert!(writer.first_seq() > 1);
 
-        // A lone active segment has nothing to sacrifice: that corner keeps
-        // the legacy stop.
+        // A lone active segment pays for itself: the session keeps a short
+        // history instead of stopping.
         let lone = dir.path().join("lone.mtj");
         let mut lone_writer = rolling(&lone, 64 * 1024, GlobalJournalBudget::shared(2 * 1024));
         lone_writer.append_resize(80, 24).unwrap();
-        let mut failed = None;
         for _ in 0..10 {
-            if let Err(error) = lone_writer.append_output(&payload) {
-                failed = Some(error);
-                break;
-            }
+            lone_writer.append_output(&payload).unwrap();
         }
-        assert!(
-            matches!(failed, Some(JournalFlowError::GlobalCap { .. })),
-            "{failed:?}"
-        );
+        assert!(lone_writer.journal_bytes() <= 2 * 1024);
+        lone_writer.flush_now().unwrap();
+        let reader = JournalReader::open(&lone).unwrap();
+        assert_eq!(reader.status(), ScanStatus::Ok);
+        assert_eq!(reader.last_seq(), lone_writer.last_seq());
+    }
+
+    /// Other journals hold the whole budget: a new session still opens and
+    /// records, past the cap by no more than its overdraft, and records
+    /// normally again once the budget has room.
+    #[test]
+    fn a_full_budget_still_lets_a_new_session_record_a_short_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = GlobalJournalBudget::shared(1 << 30);
+        let limit = fill_budget(&global);
+        let path = dir.path().join("late.mtj");
+        let mut writer = rolling(&path, DEFAULT_SESSION_LIMIT, global.clone());
+        writer.append_resize(80, 24).unwrap();
+        let payload = vec![b'l'; MAX_OUTPUT_PAYLOAD];
+        for _ in 0..300 {
+            writer.append_output(&payload).unwrap(); // 4.7 MiB in total
+            let used = global.lock().unwrap().used();
+            assert!(used <= limit + OVERDRAFT_BYTES, "{}", used - limit);
+            assert_eq!(used, limit + writer.journal_bytes(), "exact accounting");
+        }
+        assert!(writer.dropped_bytes() > 0);
+        writer.finalize().unwrap();
+        assert_eq!(journal_files_bytes(&path), writer.journal_bytes());
+        let reader = JournalReader::open(&path).unwrap();
+        assert_eq!(reader.status(), ScanStatus::Ok);
+        assert_eq!(reader.last_seq(), writer.last_seq());
+
+        global.lock().unwrap().release(64 * 1024 * 1024);
+        let dropped = writer.dropped_bytes();
+        for _ in 0..300 {
+            writer.append_output(&payload).unwrap();
+        }
+        assert_eq!(writer.dropped_bytes(), dropped, "nothing more is lost");
+        assert_eq!(writer.overdrawn, 0);
     }
 
     /// A failed segment delete must not release bytes from the global

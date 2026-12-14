@@ -44,7 +44,7 @@ function Provider({ row }: { row: Metrics }) {
   </article>;
 }
 
-export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string) => void; client: Pick<DaemonClient, "automationProviders">; onPause: (paused: boolean) => void }) {
+export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string) => void; client: Pick<DaemonClient, "automationProviders">; onPause: (paused: boolean, revision: number) => void }) {
   const { t, language } = useI18n();
   const [view, setView] = useState<{ client: typeof client; report?: Report; error?: boolean }>();
   const [busy, setBusy] = useState(false);
@@ -60,7 +60,7 @@ export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string)
       const report = await client.automationProviders(request);
       if (sequence.current === id) {
         setView({ client, report });
-        onPause(report.paused);
+        onPause(report.paused, report.revision);
       }
     } catch {
       if (sequence.current === id) setView({ client, error: true });
@@ -72,7 +72,6 @@ export function ProviderPanel({ client, onPause, trace }: { trace?: (id: string)
     }
   }, [client, onPause]);
   useEffect(() => {
-    onPause(false);
     void load({ action: "read" });
     const timer = window.setInterval(() => {
       if (!document.hidden) void load({ action: "read" });

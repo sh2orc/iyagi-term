@@ -30,6 +30,7 @@ fn rule(created_at_ms: u64, status: AutomationStatus) -> AutomationRule {
             stall_limit: Some(3),
             end_at_ms: Some(1_900_000_000_000),
             protected: Some(true),
+            full_access: None,
             pause_on_user_input: true,
             resume_after_input_ms: None,
         },

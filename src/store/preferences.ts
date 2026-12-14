@@ -150,6 +150,12 @@ export interface PreferenceValues {
   claudeFullAutonomy: boolean;
   codexFullAutonomy: boolean;
   /**
+   * 새로 만드는 AI 자동 입력 규칙의 FULL ACCESS 기본값 — 켜면 승인 대기·화면 승인 메뉴·암호
+   * 입력 가드를 건너뛰고 끝까지 진행한다. 규칙마다 저장된 `spec.full_access`가 언제나
+   * 우선하며, 이 값은 새 규칙 폼의 시작값일 뿐이다.
+   */
+  automationFullAccess: boolean;
+  /**
    * Claude Code 터미널(빠른 실행·관리 실행·재개)을 어느 제공자로 열지.
    * 일반 셸에는 적용되지 않는다. 기본은 Claude Code 자체 인증.
    */
@@ -246,6 +252,7 @@ export const DEFAULT_PREFERENCES: PreferenceValues = {
   theme: "system",
   claudeFullAutonomy: true,
   codexFullAutonomy: true,
+  automationFullAccess: false,
   claudeProvider: "anthropic",
   zaiMainModel: ZAI_MAIN_MODELS[0],
   minimaxMainModel: MINIMAX_MAIN_MODELS[0],
@@ -307,6 +314,7 @@ export const SETTINGS_RESET_KEYS = [
 export const SETTINGS_KEPT_KEYS = [
   "claudeFullAutonomy",
   "codexFullAutonomy",
+  "automationFullAccess",
   "claudeProvider",
   "zaiMainModel",
   "minimaxMainModel",
@@ -373,6 +381,9 @@ export function sanitizePreferences(raw: unknown): PreferenceValues {
       : DEFAULT_PREFERENCES.quitBehavior,
     claudeFullAutonomy: typeof value.claudeFullAutonomy === "boolean" ? value.claudeFullAutonomy : DEFAULT_PREFERENCES.claudeFullAutonomy,
     codexFullAutonomy: typeof value.codexFullAutonomy === "boolean" ? value.codexFullAutonomy : DEFAULT_PREFERENCES.codexFullAutonomy,
+    automationFullAccess: typeof value.automationFullAccess === "boolean"
+      ? value.automationFullAccess
+      : DEFAULT_PREFERENCES.automationFullAccess,
     claudeProvider: CLAUDE_PROVIDER_PREFERENCES.includes(value.claudeProvider as ClaudeProviderPreference)
       ? (value.claudeProvider as ClaudeProviderPreference)
       : DEFAULT_PREFERENCES.claudeProvider,
@@ -515,6 +526,8 @@ function sanitizeAgentBackgroundColors(raw: unknown): Record<AgentTintKey, strin
 export interface PreferencesState extends PreferenceValues {
   setTheme(theme: ThemePreference): void;
   setCliAutonomy(kind: "claude" | "codex", enabled: boolean): void;
+  /** 새 자동 입력 규칙의 FULL ACCESS 기본값. 저장된 규칙의 `spec.full_access`는 건드리지 않는다. */
+  setAutomationFullAccess(enabled: boolean): void;
   /** Claude Code 제공자 — 모르는 값은 Claude Code 자체 인증으로 되돌린다. */
   setClaudeProvider(provider: ClaudeProviderPreference): void;
   /** Z.ai 라우팅 주 모델 — 목록 밖 값은 기본 모델로 되돌린다. */
@@ -595,6 +608,7 @@ export const usePreferences = create<PreferencesState>()(
       ...DEFAULT_PREFERENCES,
       setTheme: (theme) => set({ theme }),
       setCliAutonomy: (kind, enabled) => set(kind === "claude" ? { claudeFullAutonomy: enabled } : { codexFullAutonomy: enabled }),
+      setAutomationFullAccess: (enabled) => set({ automationFullAccess: enabled }),
       setClaudeProvider: (provider) =>
         set({
           claudeProvider: CLAUDE_PROVIDER_PREFERENCES.includes(provider)
@@ -667,6 +681,7 @@ export const usePreferences = create<PreferencesState>()(
         theme: state.theme,
         claudeFullAutonomy: state.claudeFullAutonomy,
         codexFullAutonomy: state.codexFullAutonomy,
+        automationFullAccess: state.automationFullAccess,
         claudeProvider: state.claudeProvider,
         gatewayObservability: state.gatewayObservability,
         gatewayBlocked: state.gatewayBlocked,

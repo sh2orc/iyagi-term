@@ -29,6 +29,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
   const [reload, setReload] = useState(0);
   const [resumeOnExit, setResumeOnExit] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [summarizing, setSummarizing] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const lock = useRef(false);
   const attempts = useRef(new Map<string, { id: string; context: HandoffContext; target: HandoffCandidate }>());
@@ -120,18 +121,21 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
       if (!attempt) {
         const choices = await handoffCandidates(source);
         if (!mounted.current) return;
-        const latest = await controller.readHandoff(source);
-        if (!mounted.current) return;
         const current = choices.find(c => c.program === choice.program && c.provider === choice.provider);
         if (!current) throw new Error(t("handoff.changed"));
         const target = withHandoffModel(current, choice.selection);
+        if (target.quota === "login" || target.quota === "blocked") throw new Error(t("handoff.unavailable"));
+        const preview = data.context;
+        setSummarizing(Boolean(preview.summary_available && preview.recent.trim() && !preview.brief));
+        const latest = await controller.readHandoff(source, preview.brief ? undefined : preview);
+        if (!mounted.current) return;
+        setSummarizing(false);
         if (latest.cwd !== data.context.cwd || BigInt(latest.first_seq) > BigInt(data.context.first_seq)) {
           setData({ context: latest, choices });
           throw new Error(t("handoff.previewChanged"));
         }
-        const context = { ...data.context, children: latest.children };
+        const context = { ...preview, children: latest.children, brief: preview.brief ?? latest.brief };
         setData({ context, choices });
-        if (target.quota === "login" || target.quota === "blocked") throw new Error(t("handoff.unavailable"));
         attempt = { id: crypto.randomUUID(), context, target };
         attempts.current.set(key, attempt);
       }
@@ -151,7 +155,10 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
       else controller.toast(formatLaunchError(err));
     } finally {
       lock.current = false;
-      if (mounted.current) setSubmitting(false);
+      if (mounted.current) {
+        setSummarizing(false);
+        setSubmitting(false);
+      }
     }
   };
   const reader = data?.context.reader_argv ?? [];
@@ -172,6 +179,7 @@ export function HandoffDialog({ source, automationRuleId }: { source: HandoffSou
           <summary>{t("handoff.excerpt")}</summary>
           <pre>{data.context.recent || t("handoff.emptyExcerpt")}</pre>
         </details>
+        {data.context.summary_available && <p role="status">{t(summarizing ? "handoff.summarizing" : "handoff.summaryHint")}</p>}
         {data.context.children?.length ? <p>{t("handoff.processes", { list: data.context.children.join(", ") })}</p> : null}
         {data.context.children === null && <p>{t("handoff.processUnknown")}</p>}
         {working && !automationRuleId && <p role="status">{t("handoff.busy")}</p>}

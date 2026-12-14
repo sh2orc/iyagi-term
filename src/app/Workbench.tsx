@@ -6,7 +6,7 @@
  * IME composition 상태를 중앙 key handler에 전달한다(04 §3).
  */
 
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { DaemonClient } from "../features/daemon/client";
 import type { HostClientManager } from "../features/bridge/hostClients";
 import { SessionController } from "../features/terminal/sessionController";
@@ -744,41 +744,78 @@ export function Workbench(props: WorkbenchProps): JSX.Element {
   // 탭 × · 탭 메뉴 · 메뉴 막대가 같은 닫기 규칙을 쓴다(mission 계열 탭은 로컬 숨김 — 05 §8).
   const closeTab = (tabId: string) => requestCloseTab(controller, tabId);
 
+  /** 초점이 옮겨 간 탭을 막대 안으로 최소한만 민다 — 활성 탭을 보이게 할 때(tabReveal)와 같은 계산. */
+  const revealFocusedTab = (tab: HTMLElement) => {
+    const bar = tabBarRef.current;
+    // happy-dom처럼 scrollTo가 없는 환경에서는 초점만 옮긴다.
+    if (!bar || typeof bar.scrollTo !== "function") return;
+    const tabRect = tab.getBoundingClientRect();
+    const offsetLeft = tabRect.left - bar.getBoundingClientRect().left + bar.scrollLeft;
+    // 막대 오른쪽에 붙은 +(sticky)가 가리는 폭은 보이는 자리에서 뺀다(활성 탭 공개와 같은 기준).
+    const clientWidth = bar.clientWidth - (bar.querySelector(".tab-add")?.getBoundingClientRect().width ?? 0);
+    const left = revealTabScroll({ scrollLeft: bar.scrollLeft, clientWidth }, { offsetLeft, offsetWidth: tabRect.width });
+    if (left !== null) bar.scrollTo({ left, behavior: "smooth" });
+  };
+
+  /**
+   * 탭 막대는 tablist 하나에 초점 정지점도 하나다(로빙 tabIndex — 활성 탭만 0). 좌우 화살표·Home/End는
+   * 초점만 옮기고 활성 탭은 바꾸지 않는다(수동 활성화 — Enter/Space가 TabItem에서 고른다). 지나가는
+   * 탭마다 터미널을 다시 붙이지 않게. 이름 편집 중에는 화살표가 입력 칸의 커서 이동이다.
+   */
+  const onTabListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
+    if (renamingTabId !== null) return;
+    const from = event.target instanceof HTMLElement ? event.target.closest<HTMLElement>("[data-tab-id]") : null;
+    const list = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("[data-tab-id]"));
+    const index = from ? list.indexOf(from) : -1;
+    if (index < 0 || list.length === 0) return;
+    const next = event.key === "Home" ? list[0]
+      : event.key === "End" ? list[list.length - 1]
+        : list[(index + (event.key === "ArrowRight" ? 1 : -1) + list.length) % list.length];
+    event.preventDefault();
+    next.focus({ preventScroll: true });
+    revealFocusedTab(next);
+  };
+
   return (
     <ControllerContext.Provider value={controller}>
       <div className="workbench" ref={workbenchRef} style={{ display: pageOpen ? "none" : undefined }}>
         <header className="top-bar">
           <nav className="tab-bar" aria-busy={restoring} ref={tabBarRef} aria-label={i18n.t("app.aria.tabs")}>
-            {tabs.map((tab, index) => (
-              <LiveTabItem
-                key={tab.id}
-                tab={tab}
-                index={index}
-                tabCount={tabs.length}
-                terminalTabCount={terminalTabCount}
-                active={tab.id === activeTabId}
-                renaming={tab.id === renamingTabId}
-                onSelect={() => {
-                  setActiveTab(tab.id);
-                  // 누른 탭에 초점이 남으면(tabIndex=0) 치는 글이 아무 터미널에도 닿지 않는다.
-                  // 우클릭 메뉴·이름 편집이 그 사이에 열리면 그쪽이 가진 초점을 그대로 둔다.
-                  refocusActiveTerminal(controller);
-                }}
-                onClose={() => closeTab(tab.id)}
-                onCloseAll={() => controller.requestCloseAllTabs()}
-                onMoveLeft={() => controller.moveTab(tab.id, -1)}
-                onMoveRight={() => controller.moveTab(tab.id, 1)}
-                onMergeInto={() => openModal({ kind: "merge-tab", tabId: tab.id })}
-                onRegroup={() => controller.regroupByProject()}
-                onLayoutDragStart={(event) => startLayoutDrag(event, { kind: "tab", tabId: tab.id }, controller)}
-                onRenameStart={() => startTabRename(tab.id)}
-                onRenameCommit={(title) => {
-                  renameTab(tab.id, title);
-                  startTabRename(null);
-                }}
-                onRenameCancel={() => startTabRename(null)}
-              />
-            ))}
+            {/* 탭만 tablist에 담는다 — 새 탭 단추(+)와 복원 안내(role="status")는 탭이 아니라 막대의 자식이다. */}
+            <div className="tab-list" role="tablist" aria-label={i18n.t("app.aria.tabs")} onKeyDown={onTabListKeyDown}>
+              {tabs.map((tab, index) => (
+                <LiveTabItem
+                  key={tab.id}
+                  tab={tab}
+                  index={index}
+                  tabCount={tabs.length}
+                  terminalTabCount={terminalTabCount}
+                  active={tab.id === activeTabId}
+                  renaming={tab.id === renamingTabId}
+                  onSelect={() => {
+                    setActiveTab(tab.id);
+                    // 누른 탭에 초점이 남으면(tabIndex=0) 치는 글이 아무 터미널에도 닿지 않는다.
+                    // 우클릭 메뉴·이름 편집이 그 사이에 열리면 그쪽이 가진 초점을 그대로 둔다.
+                    refocusActiveTerminal(controller);
+                  }}
+                  onClose={() => closeTab(tab.id)}
+                  onCloseAll={() => controller.requestCloseAllTabs()}
+                  onMoveLeft={() => controller.moveTab(tab.id, -1)}
+                  onMoveRight={() => controller.moveTab(tab.id, 1)}
+                  onMergeInto={() => openModal({ kind: "merge-tab", tabId: tab.id })}
+                  onRegroup={() => controller.regroupByProject()}
+                  onLayoutDragStart={(event) => startLayoutDrag(event, { kind: "tab", tabId: tab.id }, controller)}
+                  onRenameStart={() => startTabRename(tab.id)}
+                  onRenameCommit={(title) => {
+                    renameTab(tab.id, title);
+                    startTabRename(null);
+                  }}
+                  onRenameCancel={() => startTabRename(null)}
+                />
+              ))}
+            </div>
             {restoring && !tabs.length ? <span role="status" className="project-loading">{i18n.t("project.loading")}</span> : null}
             <NewTabButton onNewTerminal={() => controller.newTab()} />
           </nav>

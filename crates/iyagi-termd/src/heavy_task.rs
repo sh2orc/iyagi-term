@@ -148,6 +148,7 @@ pub(crate) fn observe(
             .entry(workload_id.clone())
             .or_default()
             .observe_cpu(found, cores);
+        tracing::debug!(%workload_id, found, cores, active = task.is_some(), "heavy task observation");
         let Some(entry) = state.workload_entry(workload_id) else {
             continue;
         };

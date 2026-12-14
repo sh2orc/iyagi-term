@@ -7,6 +7,7 @@
 //!   싣고, 그 상위 경로로는 열린다.
 //! - `env`로 감싼 셸이 지워졌으면 127로 끝나는 PTY 대신 PROGRAM_NOT_FOUND.
 //! - 전역 저널 예산이 찼으면 새 셸을 열기 전에 끝난 세션의 저널부터 비운다.
+//! - 비울 저널이 없어도(고정된 저널이 예산을 다 쥐어도) 짧은 기록으로 연다.
 //! - 호스트가 받을 수 없는 관리 실행 예약은 거절 대신 받을 수 있는 최대로 줄인다.
 
 mod common;
@@ -222,6 +223,62 @@ fn a_full_journal_budget_is_relieved_before_a_new_shell_opens() {
 }
 
 #[test]
+fn a_journal_budget_held_by_pinned_sessions_still_opens_a_shell() {
+    const BUDGET: u64 = 32 * 1024 * 1024; // 초과 허용분은 32 KiB
+    let daemon = DaemonProc::spawn(
+        "launch-journal-pinned",
+        Some(json!({"limits": {
+            "journal_global_bytes": BUDGET,
+            "journal_session_bytes": BUDGET,
+            "journal_segment_bytes": 1024 * 1024,
+        }})),
+    );
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let journals = daemon.data_dir.join("data/journals");
+    let mut flood = |bytes: &str, seed: &str| {
+        let argv = [
+            "flood", "--bytes", bytes, "--chunk", "16384", "--seed", seed,
+        ];
+        let launched = control
+            .request("workload.launch", launch_request("shell", &argv, "1048576"))
+            .expect("launch");
+        wait_workload_state(
+            &mut control,
+            &launched["workload_id"],
+            &["SUCCEEDED", "FAILED"],
+            Duration::from_secs(60),
+        );
+        let summary = common::snapshot_workload(&mut control, &launched["workload_id"]).unwrap();
+        (
+            launched["session_id"].as_str().unwrap().to_string(),
+            summary,
+        )
+    };
+
+    let (first, _) = flood("40000000", "3");
+    let db = rusqlite::Connection::open(daemon.data_dir.join("data/iyagi.db")).unwrap();
+    db.execute("UPDATE sessions SET pinned = 1 WHERE id = ?1", [&first])
+        .unwrap();
+    // 남은 틈(< 한 세그먼트)도 다른 고정 저널의 몫으로 채운다.
+    let (second, _) = flood("2000000", "4");
+    db.execute("UPDATE sessions SET pinned = 1 WHERE id = ?1", [&second])
+        .unwrap();
+    let held = journal_run_bytes(&journals, &first) + journal_run_bytes(&journals, &second);
+    assert!(held + 64 * 1024 > BUDGET, "the pinned runs hold {held}");
+
+    // 예전에는 헤더부터 거절되거나 첫 출력에서 터미널이 멈췄다.
+    let (third, summary) = flood("2000000", "5");
+    assert_eq!(summary["state"], "SUCCEEDED", "{summary}");
+    assert_ne!(summary["last_error_code"], "JOURNAL_LIMIT", "{summary}");
+    assert!(journal_run_bytes(&journals, &third) > 0);
+    let total: u64 = [&first, &second, &third]
+        .iter()
+        .map(|id| journal_run_bytes(&journals, id))
+        .sum();
+    assert!(total <= BUDGET + 2 * 32 * 1024, "{total}");
+}
+
+#[test]
 fn oversized_managed_request_is_fitted_to_the_host_not_refused() {
     let daemon = DaemonProc::spawn("launch-managed-fit", None);
     let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
@@ -328,4 +385,46 @@ fn managed_launch_right_after_startup_waits_for_telemetry_instead_of_refusing() 
         )
         .expect("early managed launch is accepted");
     common::ensure_running(&mut control, &outcome, Duration::from_secs(15));
+}
+
+/// 순서 검증(01 §2): 모양 검사 → 실행 위치 → 중복 → 파일 시스템. 원격 실행은
+/// 아무것도 기록하지 않고 거절한다.
+#[test]
+fn a_remote_executor_is_refused_in_order_and_leaves_no_record() {
+    let daemon = DaemonProc::spawn("launch-remote-executor", None);
+    let (mut control, _) = Client::control(&daemon.endpoint, &daemon.token);
+    let mut request = launch_request("shell", &["--hold-ms", "500"], "1048576");
+    request["executor"] = json!({"kind": "remote", "host_id": "gpu-host"});
+
+    // 모양이 틀렸으면 그 이유가 먼저다.
+    let mut misshapen = request.clone();
+    misshapen["cols"] = json!(0);
+    let shape = control
+        .request("workload.launch", misshapen)
+        .expect_err("cols 0");
+    assert!(
+        !shape["message"]
+            .as_str()
+            .unwrap()
+            .contains("remote executor"),
+        "{shape}"
+    );
+
+    // 프로그램이 없어도 실행 위치 거절이 먼저다.
+    request["program"] = json!("/definitely/not/here");
+    let refused = control
+        .request("workload.launch", request.clone())
+        .expect_err("remote executor");
+    assert_eq!(refused["code"], "INVALID_ARGUMENT", "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("remote executor"),
+        "{refused}"
+    );
+    let snapshot = control
+        .request("system.snapshot", json!({}))
+        .expect("snapshot");
+    assert_eq!(snapshot["workloads"], json!([]), "{snapshot}");
 }

@@ -190,6 +190,12 @@
   gap: 8px;
 }
 
+.automation-rule-sort {
+  max-width: 140px;
+  min-width: 0;
+  font-size: 12px;
+}
+
 .automation-side-heading span,
 .automation-history-disclosure > summary span {
   color: var(--fg-muted);
@@ -698,6 +704,28 @@
   margin-top: 8px;
 }
 
+.automation-status-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0 8px;
+}
+
+.automation-status-filters button {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.automation-status-filters button.selected {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--bg);
+}
+
 .automation-search {
   display: flex;
   align-items: center;
@@ -807,6 +835,21 @@
   gap: 6px;
 }
 
+.automation-rules[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: 6px;
+}
+
+.automation-virtual-spacer {
+  flex: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  pointer-events: none;
+  visibility: hidden;
+}
+
 .automation-rule {
   display: flex;
   flex-direction: column;
@@ -819,6 +862,23 @@
 
 .automation-rule.editing {
   border-color: var(--accent-strong);
+}
+
+.automation-creation-failure {
+  border-color: var(--danger);
+}
+
+.automation-creation-failure .automation-status {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.automation-creation-failure > .automation-hint {
+  margin: 0;
+}
+
+.automation-creation-failures {
+  margin-bottom: 14px;
 }
 
 /* 화면을 연 터미널을 보는 규칙(편집 중 테두리와 겹쳐도 구분되게 왼쪽 띠로). */
@@ -1279,6 +1339,7 @@
 .automation-target:focus,
 .automation-target-detail[role="note"]:focus,
 .automation-status:focus,
+.automation-once-status:focus,
 .automation-page summary:focus-visible,
 .automation-phase:focus-visible,
 .automation-controls button:focus-visible,
@@ -1306,7 +1367,7 @@
   font-weight: 600;
 }
 
-/* 상단 바에는 확인이 필요한 상태만 표시한다. */
+/* 상단 바에는 실행·멈춤 수와 확인이 필요한 상태를 표시한다. */
 .automation-controls {
   display: flex;
   align-items: center;

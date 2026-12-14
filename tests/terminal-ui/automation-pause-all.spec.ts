@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { prepare } from "../mission-ui/helpers";
 
-test("터미널 상단에는 자동 입력 아이콘만 표시하고 관리 화면에서 멈춘다", async ({ page }) => {
+test("터미널 상단에 실행 상태와 전체 제어를 표시하고 관리 화면에서도 멈춘다", async ({ page }) => {
   await prepare(page);
   const open = page.locator(".automation-button");
   await open.click();
@@ -11,8 +11,8 @@ test("터미널 상단에는 자동 입력 아이콘만 표시하고 관리 화�
   await page.locator(".automation-return").click();
 
   await expect(open).toHaveAccessibleDescription("규칙 1개 실행 중");
-  await expect(page.locator(".top-actions .automation-controls button")).toHaveCount(1);
-  await expect(page.locator(".automation-global-badge")).toHaveCount(0);
+  await expect(page.locator(".top-actions .automation-controls button")).toHaveCount(2);
+  await expect(page.locator(".automation-global-badge")).toHaveText("실행 1");
   await expect(page.getByTestId("pause-all-automation")).toHaveCount(0);
 
   await open.click();
@@ -22,7 +22,7 @@ test("터미널 상단에는 자동 입력 아이콘만 표시하고 관리 화�
   await expect(page.locator('.automation-side input[type="search"]')).toBeFocused();
   await page.locator(".automation-return").click();
   await expect(open).toHaveAccessibleDescription("규칙 1개 멈춤");
-  await expect(page.locator(".automation-global-badge")).toHaveCount(0);
+  await expect(page.locator(".automation-global-badge")).toHaveText("멈춤 1");
   await expect(page.getByTestId("resume-all-automation")).toHaveCount(0);
 });
 
@@ -43,7 +43,7 @@ test("관리 화면에서 키보드 Enter로 모든 자동 입력을 멈췄다�
   await expect(page.locator('.automation-side input[type="search"]')).toBeFocused();
   await page.locator(".automation-return").click();
   await expect(page.locator(".automation-button")).toHaveAccessibleDescription("규칙 1개 실행 중");
-  await expect(page.locator(".automation-global-badge")).toHaveCount(0);
+  await expect(page.locator(".automation-global-badge")).toHaveText("실행 1");
 });
 
 test("최소 창 폭에서도 자동 입력 아이콘과 기존 도구가 화면 안에 남는다", async ({ page }) => {
@@ -56,8 +56,8 @@ test("최소 창 폭에서도 자동 입력 아이콘과 기존 도구가 화면
   await page.locator(".automation-return").click();
 
   await expect(page.locator(".automation-button")).toBeInViewport();
-  await expect(page.locator(".automation-controls button")).toHaveCount(1);
-  await expect(page.locator(".automation-global-badge")).toHaveCount(0);
+  await expect(page.locator(".automation-controls button")).toHaveCount(2);
+  await expect(page.locator(".automation-global-badge")).toHaveText("실행 1");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(640);
   expect(await page.locator(".top-actions").evaluate((el) => {
     const top = el.closest(".top-bar")!.getBoundingClientRect();

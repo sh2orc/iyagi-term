@@ -68,7 +68,7 @@ const reportIssues = new Set<Report["issue"]>([
 ]);
 
 type ReviewError =
-  | { kind: "failure" | "policyChanged" | "mismatch"; row?: number }
+  | { kind: "failure" | "policyChanged" | "mismatch" | "stale"; row?: number }
   | { kind: "editConflict"; rows: number[]; submit: boolean; duringPreview: boolean };
 
 // 오류 응답도 편집값을 바꾸거나 화면에 표시하기 전에 검사한다. 복원 원본은 데몬에만 있다.
@@ -170,6 +170,9 @@ export function FieldReview(props: Props) {
     props.scrollControl(close, "if-needed");
   }, [helpOpen, props.scrollControl]);
   const running = useRef<{ action: AutomationFieldAction } | null>(null);
+  // 요청 중에는 검토 칸이 실제로 비활성화된다. 초점이 빠져나가면 Esc가 이 섹션에 닿지 않으므로
+  // 시작 전에 섹션으로 옮겨 두고, 응답 뒤 사용자가 옮기지 않았다면 되돌린다.
+  const parked = useRef<{ section: HTMLElement; target: HTMLElement } | null>(null);
   const accepted = choices.filter(c => c.kind === "accept").length;
   const edited = choices.filter(c => c.kind === "edit").length;
   const rejected = choices.length - accepted - edited;
@@ -307,6 +310,11 @@ export function FieldReview(props: Props) {
     }
   }, [props.validationKey, props.open, id, pending, report, sensitive]);
 
+  // 요청이 끝나면 비활성화로 옮겨 둔 초점을 원래 위치로 되돌린다. 스크롤 효과보다 먼저 돈다.
+  useLayoutEffect(() => {
+    if (!pending) resumeFocus();
+  }, [pending]);
+
   // 변경 목록이 버튼 위에 펼쳐져도 키보드 초점이 보이게 한다. 응답 전에 다른 곳으로
   // 이동했다면 현재 위치를 유지하고, 다음 동작인 적용으로 초점을 옮기지 않는다.
   useLayoutEffect(() => {
@@ -381,14 +389,40 @@ export function FieldReview(props: Props) {
     return true;
   }
 
+  // 요청이 시작되면 검토 칸 전체가 실제로 비활성화된다. 초점이 빠져나가면 Esc가 이 섹션에
+  // 닿지 않아 편집 취소로 갈 수 없으므로, 시작 전에 초점을 섹션으로 옮겨 둔다.
+  function parkFocus() {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement)) return;
+    const section = active.closest<HTMLElement>("section.automation-fields");
+    if (!section || active === section || active === toggle.current) return;
+    parked.current = { section, target: active };
+    section.focus({ preventScroll: true });
+  }
+
+  // 응답 뒤 다시 켜질 때, 사용자가 다른 곳으로 옮기지 않았다면 원래 위치로 되돌린다.
+  function resumeFocus() {
+    const focus = parked.current;
+    parked.current = null;
+    if (!focus || document.activeElement !== focus.section) return;
+    if (focus.target.isConnected && !focus.target.matches(":disabled")) focus.target.focus({ preventScroll: true });
+  }
+
   async function run(action: AutomationFieldAction) {
     const { client } = props;
     if (!client.automationFields || locked || running.current || sensitive) return;
     const mutation = action !== "preview";
     if (action === "apply" && (!report?.text || report.issue || !props.open)) return;
     if (action !== "undo" && props.open && recoverChangedFields()) return;
+    parkFocus();
     const finish = mutation ? beginFieldMutation(client, props.rule, props.session, props.review) : undefined;
-    if (mutation && !finish) return;
+    if (mutation && !finish) {
+      // 목록에 이 검토본이 없거나 이미 처리 중이면 요청을 보내지 않는다. 아무 일도 일어나지
+      // 않으면 왜 멈췄는지 알 수 없으므로 다시 시도할 방법을 알려 준다.
+      setError({ kind: "stale" });
+      resumeFocus();
+      return;
+    }
     typing.current = null;
     const request = { action };
     running.current = request;
@@ -442,7 +476,8 @@ export function FieldReview(props: Props) {
     }
   }
 
-  return <section ref={props.sectionRef} className="automation-fields" aria-label={t("automation.fields.open") + " · " + currentContext}
+  // Esc 처리 컨테이너. 요청 중 초점을 받아 두므로 초점 가능하게 한다(탭 순서에는 들지 않는다).
+  return <section ref={props.sectionRef} tabIndex={-1} className="automation-fields" aria-label={t("automation.fields.open") + " · " + currentContext}
     onKeyDown={event => {
       if (props.awaitingReview || event.defaultPrevented || event.repeat ||
         event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
@@ -491,11 +526,14 @@ export function FieldReview(props: Props) {
       aria-describedby={props.open ? contextId + " " + id + "-hint" : contextId}
       hidden={props.awaitingReview}
       aria-keyshortcuts={props.open && !helpOpen && !props.awaitingReview ? "Escape" : undefined}
-      disabled={!props.open && props.disabled}
+      disabled={props.open ? pending === "apply" : props.disabled}
       aria-disabled={props.open ? pending === "apply" : props.disabled}
       onClick={() => {
-        if (props.open) cancelEditing();
-        else if (!running.current && !props.disabled) {
+        // 적용·되돌리기는 끝까지 확인해야 한다. 화면에 그리기 전의 요청까지 실제로 막는다.
+        if (props.open) {
+          if (pending === "apply" || running.current?.action === "apply") return;
+          cancelEditing();
+        } else if (!running.current && !props.disabled) {
           props.onOpen(true);
           void run("preview");
         }
@@ -559,8 +597,11 @@ export function FieldReview(props: Props) {
           </>}
         </div>
         <button type="button" ref={previewButton} aria-describedby={[!modeChanged && contextId, id + "-summary", problemId].filter(Boolean).join(" ")}
-          disabled={props.disabled || sensitive} aria-disabled={locked || sensitive}
-          onClick={() => void run("preview")}>{t("automation.fields.preview")}</button>
+          disabled={locked || sensitive} aria-disabled={locked || sensitive}
+          onClick={() => {
+            if (locked || sensitive) return;
+            void run("preview");
+          }}>{t("automation.fields.preview")}</button>
         <button type="button" ref={applyButton} className="primary" aria-busy={pending === "apply"} disabled={locked || !report?.text || !!report.issue || sensitive}
           aria-details={hasDiff ? id + "-changes" : undefined}
           aria-describedby={[!modeChanged && contextId, id + "-summary", hasDiff && id + "-diff", report?.text && id + "-result", report?.text && id + "-text",

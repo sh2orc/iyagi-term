@@ -3298,6 +3298,24 @@ Tests:  12 passed
     }
 
     #[test]
+    fn compose_posts_max_completion_tokens_without_max_tokens_for_gpt6() {
+        let (base, server) = serve_once("200 OK", INSTRUCTION_ANSWER);
+        let mut endpoint = endpoint_at(&base, None);
+        endpoint.model = "gpt-6-astra".into();
+        let reply = ask(&endpoint, &input("Importer written.", &[])).unwrap();
+        assert_eq!(
+            reply,
+            Next::Instruction("Run the CSV importer tests.".into())
+        );
+
+        let request = server.join().unwrap();
+        let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["model"], "gpt-6-astra");
+        assert_eq!(body["max_completion_tokens"], MAX_OUTPUT_TOKENS);
+        assert!(body.get("max_tokens").is_none(), "{body}");
+    }
+
+    #[test]
     fn max_tokens_rejection_keeps_only_its_safe_structured_cause() {
         for (body, kind, message) in [
             (

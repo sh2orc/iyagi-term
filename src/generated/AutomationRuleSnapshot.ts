@@ -8,11 +8,11 @@ import type { AutomationTargetState } from "./AutomationTargetState";
 /**
  * 규칙과 같은 잠금에서 읽은 버전. execution_revision은 재시작 후에도 증가하는 십진 문자열이다.
  */
-export type AutomationRuleSnapshot = { rule_revision?: string, execution_revision?: string, recovered_approval?: AutomationRecovery, fire_generation?: string, applied_draft_key?: string, rule_id: AutomationId, spec: AutomationSpec, status: AutomationStatus, created_at_ms: number, updated_at_ms: number,
+export type AutomationRuleSnapshot = { rule_revision?: string, execution_revision?: string, recovered_approval?: AutomationRecovery, fire_generation?: string, applied_draft_key?: string, rule_id: AutomationId, spec: AutomationSpec, status: AutomationStatus, created_at_ms: number, updated_at_ms: number, 
 /**
  * ended의 이유(`completed`·`sessions-exited`·`daemon-restart`).
  */
-ended_reason?: string | null,
+ended_reason?: string | null, 
 /**
  * 대상별 진행 상황. 저장하지 않는다(데몬 메모리).
  */

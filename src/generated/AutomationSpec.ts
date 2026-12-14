@@ -28,8 +28,11 @@ import type { AutomationWriter } from "./AutomationWriter";
  *   고칠 때 이미 지난 시각이면 거절한다.
  * - `protected` — 보호 모드: 화면·입력 보호를 적용하고, AI가 쓴 입력은 사람이 승인하기 전까지 본다.
  *   없으면 기존 규칙의 직접 전송 동작을 유지한다.
+ * - `full_access` — FULL ACCESS: 승인 대기 없이 끝까지 자동 진행한다. AI가 쓴 글은 검토 없이
+ *   바로 전송하고, 화면에 뜬 승인 메뉴는 자동으로 답하며, 화면 가드(승인 대기·암호 입력·확인
+ *   대기·초안)를 묻지 않는다. 끄면 기존 동작 그대로다. `manual_context`와는 함께 쓸 수 없다.
  * - `pause_on_user_input` — 옛 설정 "직접 입력하면 멈춤". 저장된 규칙을 그대로 읽고 돌려주려고 받아 두기만 한다 — 규칙은
  *   현재 위임 전송과 무관한 저장 호환 필드라 아무 효과가 없다.
  * - `resume_after_input_ms` — 옛 설정 "다시 시작까지"(ms). 위와 같다 — 어떤 값이든 받고 쓰지 않는다.
  */
-export type AutomationSpec = { name: string, priority?: number | null, target: AutomationTarget, agents?: Array<string> | null, trigger: AutomationTrigger, text: string, steps?: Array<string> | null, writer?: AutomationWriter | null, submit: boolean, stop_phrase?: string | null, max_fires?: number | null, stall_limit?: number | null, end_at_ms?: number | null, protected?: boolean | null, pause_on_user_input: boolean, resume_after_input_ms?: number | null, };
+export type AutomationSpec = { name: string, priority?: number | null, target: AutomationTarget, agents?: Array<string> | null, trigger: AutomationTrigger, text: string, steps?: Array<string> | null, writer?: AutomationWriter | null, submit: boolean, stop_phrase?: string | null, max_fires?: number | null, stall_limit?: number | null, end_at_ms?: number | null, protected?: boolean | null, full_access?: boolean | null, pause_on_user_input: boolean, resume_after_input_ms?: number | null, };

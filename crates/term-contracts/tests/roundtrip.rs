@@ -209,6 +209,7 @@ fn snapshot_round_trips() {
             reservation_bytes: U64String::new(2_147_483_648).unwrap(),
             cpu_slots: 1,
             enforcement: Enforcement::Observe,
+            reserved: Some(true),
             root_exited: false,
             cancel_requested: false,
             exit_code: None,

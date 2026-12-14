@@ -18,7 +18,11 @@ export type WorkloadSummary = { workload_id: WorkloadId,
 /**
  * Existing PTY to reattach after the UI restarts; never relaunch it.
  */
-session_id?: SessionId | null, mode: LaunchMode, state: WorkloadState, priority: Priority, title: string, cwd: string, program: string, reservation_bytes: U64String, cpu_slots: number, enforcement: Enforcement, root_exited: boolean, cancel_requested: boolean, exit_code?: number | null, last_error_code?: string | null, queue_reason?: QueueReason | null, connection: TerminalConnection, usage?: WorkloadUsage | null, 
+session_id?: SessionId | null, mode: LaunchMode, state: WorkloadState, priority: Priority, title: string, cwd: string, program: string, reservation_bytes: U64String, cpu_slots: number, enforcement: Enforcement, 
+/**
+ * Cooperative admission reservation owner. Older daemons omit this field.
+ */
+reserved?: boolean, root_exited: boolean, cancel_requested: boolean, exit_code?: number | null, last_error_code?: string | null, queue_reason?: QueueReason | null, connection: TerminalConnection, usage?: WorkloadUsage | null, 
 /**
  * 셸 세션에서 관찰 중인 AI 코딩 에이전트(없으면 미실행).
  */

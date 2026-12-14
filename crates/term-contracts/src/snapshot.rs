@@ -427,6 +427,10 @@ pub struct WorkloadSummary {
     pub reservation_bytes: U64String,
     pub cpu_slots: u32,
     pub enforcement: Enforcement,
+    /// Cooperative admission reservation owner. Older daemons omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reserved: Option<bool>,
     pub root_exited: bool,
     pub cancel_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -102,6 +102,9 @@ pub struct AutomationWriter {
 ///   고칠 때 이미 지난 시각이면 거절한다.
 /// - `protected` — 보호 모드: 화면·입력 보호를 적용하고, AI가 쓴 입력은 사람이 승인하기 전까지 본다.
 ///   없으면 기존 규칙의 직접 전송 동작을 유지한다.
+/// - `full_access` — FULL ACCESS: 승인 대기 없이 끝까지 자동 진행한다. AI가 쓴 글은 검토 없이
+///   바로 전송하고, 화면에 뜬 승인 메뉴는 자동으로 답하며, 화면 가드(승인 대기·암호 입력·확인
+///   대기·초안)를 묻지 않는다. 끄면 기존 동작 그대로다. `manual_context`와는 함께 쓸 수 없다.
 /// - `pause_on_user_input` — 옛 설정 "직접 입력하면 멈춤". 저장된 규칙을 그대로 읽고 돌려주려고 받아 두기만 한다 — 규칙은
 ///   현재 위임 전송과 무관한 저장 호환 필드라 아무 효과가 없다.
 /// - `resume_after_input_ms` — 옛 설정 "다시 시작까지"(ms). 위와 같다 — 어떤 값이든 받고 쓰지 않는다.
@@ -132,6 +135,10 @@ pub struct AutomationSpec {
     pub end_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected: Option<bool>,
+    // FULL ACCESS — 사람의 승인을 기다리지 않고 끝까지 자동 진행한다. 설명은 구조체
+    // 문서 주석에 있다(필드 문서 주석은 생성 TS에 줄 끝 공백을 남긴다).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_access: Option<bool>,
     #[serde(default)]
     pub pause_on_user_input: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -974,6 +981,11 @@ impl AutomationSpec {
                 if self.writer.is_none() || self.protected != Some(true) {
                     return Err("manual context requires a protected AI writer");
                 }
+                // 수동 컨텍스트는 사람이 티켓을 고르고 armed하는 흐름이다 — 거기에는
+                // "승인 없음"이 들어갈 자리가 없다.
+                if self.full_access == Some(true) {
+                    return Err("full access cannot be combined with manual context");
+                }
             }
             AutomationTrigger::AgentDone => {}
         }
@@ -1159,6 +1171,7 @@ mod tests {
             stall_limit: None,
             end_at_ms: None,
             protected: None,
+            full_access: None,
             pause_on_user_input: true,
             resume_after_input_ms: None,
         }

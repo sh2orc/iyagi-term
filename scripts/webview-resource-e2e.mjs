@@ -336,8 +336,9 @@ try {
   await writeFile(screenshotPath, Buffer.from(screenshot, "base64"));
 
   await click(".tab.active .tab-close");
-  await waitFor(() => find(".close-panes-dialog .overlay-actions .danger"), "termination confirmation");
-  await click(".close-panes-dialog .overlay-actions .danger");
+  await waitFor(() => execute("return Boolean(document.querySelector('.close-panes-dialog .danger'));"),
+    "termination confirmation");
+  await execute("document.querySelector('.close-panes-dialog .danger').click(); return true;");
 
   const released = await waitFor(async () => {
     const info = await hostInfo();

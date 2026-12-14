@@ -5,6 +5,55 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.36 — 2026-12-14
+
+**FULL ACCESS** rules now always type and press Enter by themselves, every AI-written rule gets a limit
+of 64 AI calls until you resume it, and a fix keeps more terminal output when the disk is full.
+
+### Auto input
+
+- **FULL ACCESS never stops for a draft.** It types and presses Enter without review, including in rules
+  saved as insert-only, and keeps working in the chosen terminal while you look at another tab. If you
+  change the input line while the AI is writing, it drops that answer and writes a new one once your
+  input settles. Esc, Ctrl+C and a change of input ownership still stop it.
+- **64 AI calls per rule, also for rules you already have.** All terminals of a rule share them, and
+  retries and fallback models count. When they run out the rule pauses; **Resume** starts again with 64.
+  Each rule shows **AI calls left**. Until now a rule could call the AI without a limit.
+- **AI answers are limited to 4,096 tokens** (`max_tokens`). A model or service that does not accept
+  `max_tokens` stops the rule, and the screen says why; choose a model that accepts it. Some newer
+  OpenAI models are known to refuse it.
+- Jumping to the next item that needs approval, review or recovery works with the keyboard and finds
+  rules further down a long list.
+
+### AI missions
+
+- **Role instructions** shows the text each role was given when the mission started, with its file, base
+  commit and blob ID.
+- **Unconfirmed saves** lists the messages whose save was never confirmed and takes you to each one.
+
+### Fixes
+
+- **Output lost when saving failed.** While the disk was full, or the space for session records was used
+  up, each failed retry dropped a piece of terminal output. It is now kept for the next retry, up to a
+  limit; beyond that the oldest output still goes first. The fault had been there since 0.1.0.
+- Opening a terminal could fail at random when several opened at once; it is now tried again.
+- A reviewed draft sent again after a lost answer is never typed twice, however much was typed since.
+- GPU checks no longer leave processes behind when they hang or when the daemon stops.
+
+The automatic tests cover these changes; auto input has not been tried with a real model.
+
+### Upgrading
+
+- **Restart the daemon after updating:** Settings › General offers it while the older one runs. The auto
+  input changes and the fixes need the new daemon. Restarting ends open terminals; agent conversations
+  can be resumed from each pane.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- There are no Windows installers for 0.1.36; Windows stays on 0.1.29.
+
+| Platform | File | Size | SHA-256 |
+|---|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.36_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.36/IYAGI.Term_0.1.36_aarch64.dmg) | 30 MB (31,279,435 bytes) | `d2a30709954228ce29308c1aab5138ae3cdde76b28673e26cc268892433db0df` |
+
 ## 0.1.35 — 2026-12-14
 
 Auto input can suggest a Git commit when a piece of work is finished. You review the changes and

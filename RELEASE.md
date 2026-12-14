@@ -5,6 +5,33 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.38 — 2026-12-15
+
+A small fix on top of [0.1.37](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.37): auto input works
+with newer OpenAI models again. If you skipped 0.1.37, read its notes too, because it changes the default
+for AI commits in **FULL ACCESS** rules.
+
+- **GPT-5 and later, and the o-series (o1, o3, o4).** Since 0.1.36 auto input limits the length of each AI
+  answer with `max_tokens`. OpenAI's newer models refuse that setting, so the connection check failed and
+  rules using them stopped. Auto input now sends `max_completion_tokens` to these models, with the same
+  limit of 4,096. Every other model still gets `max_tokens`.
+- The choice follows the model name, with or without a prefix such as `openai/`. A model under a custom name
+  (a deployment alias, for example) still gets `max_tokens`.
+
+The automatic tests check the request that is sent; it has not been tried with a real OpenAI model.
+
+### Upgrading
+
+- **Restart the daemon after updating:** Settings › General offers it while the older one runs. This fix
+  needs the new daemon. Restarting ends open terminals; agent conversations can be resumed from each pane.
+- If a rule had stopped because of this, press **Resume** on it after the restart.
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- There are no Windows installers for 0.1.38; Windows stays on 0.1.29.
+
+| Platform | File | Size | SHA-256 |
+|---|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.38_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.38/IYAGI.Term_0.1.38_aarch64.dmg) | 30 MB (31,307,702 bytes) | `2102f29ad90b8aa8669a25cf310b552fba63d3d921c0c5bff2e53a60b485355a` |
+
 ## 0.1.37 — 2026-12-15
 
 Auto input keeps going when this Mac is busy, and you can review an AI draft right in its terminal. The

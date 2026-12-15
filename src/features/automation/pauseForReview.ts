@@ -35,7 +35,9 @@ export function retryPauseForReviewOnce(client: Pick<DaemonClient, "automationUp
   const send = client.automationUpdate.bind(client);
   client.automationUpdate = async (params) => {
     if (params.action !== "pause_for_review" || params.expected_execution_revision == null) return send(params);
-    const viewed = useAutomationStore.getState().rules.find(rule => rule.rule_id === params.rule_id);
+    // 화면보다 먼저 갱신된 규칙은 사용자가 본 시점의 변경 여부를 판정할 기준이 될 수 없다.
+    const viewed = useAutomationStore.getState().rules.find(rule =>
+      rule.rule_id === params.rule_id && rule.execution_revision === params.expected_execution_revision);
     try {
       return await send(params);
     } catch (error) {

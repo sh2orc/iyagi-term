@@ -70,6 +70,17 @@ describe("retryPauseForReviewOnce", () => {
     expect(update.mock.calls).toEqual([[request]]);
   });
 
+  it("화면의 요청보다 먼저 다른 창의 재개가 저장소에 반영되면 새 실행을 멈추지 않는다", async () => {
+    const resumed = rule({ execution_revision: "3", updated_at_ms: 9 });
+    useAutomationStore.setState({ rules: [resumed] });
+    const error = refused();
+    const { client, update } = harness(async () => ({ rules: [resumed], history: [] }));
+    update.mockRejectedValueOnce(error).mockResolvedValueOnce(rule({ status: "paused" }));
+
+    await expect(client.automationUpdate(request)).rejects.toBe(error);
+    expect(update.mock.calls).toEqual([[request]]);
+  });
+
   it("한 번만 다시 보낸다 — 다시 거절되면 그 거절을 돌려준다", async () => {
     useAutomationStore.setState({ rules: [rule()] });
     const first = refused();

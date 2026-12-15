@@ -17,12 +17,15 @@ A layout fix for split terminals on top of 0.1.40.
   needs, the split area scrolls instead of squeezing panes.
 - The daemon's code did not change, so restarting it is optional. Settings › General may still mark it as
   outdated because the version number changed; a restart ends the open terminals.
-- The macOS DMG is signed with Developer ID, notarized and stapled. There are no Windows installers
-  for 0.1.41; Windows stays on 0.1.29.
+- The macOS DMG is signed with Developer ID, notarized and stapled. The Windows x64 installers are
+  built from the unmodified `v0.1.41` tag, are not code-signed, and have not been tested; Windows
+  moves from 0.1.29 to 0.1.41, so it also gets everything in 0.1.30–0.1.40.
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
 | macOS · Apple Silicon | [`IYAGI.Term_0.1.41_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_aarch64.dmg) | 30 MB (31,369,367 bytes) | `108f39f0c88047231e35b807c7447871234cbb7553e0dd6e2ce57be342115e99` |
+| Windows · x64 (setup) | [`IYAGI.Term_0.1.41_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64-setup.exe) | 19 MB (19,694,329 bytes) | `b82ada18d781a81505b3635ecef6e9e5ad9362a14779e7d0fb5aef87cde4ea96` |
+| Windows · x64 (MSI) | [`IYAGI.Term_0.1.41_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.41/IYAGI.Term_0.1.41_x64_en-US.msi) | 27 MB (27,963,392 bytes) | `e0b7451bc259817df036a52df1e55c16807308d28568726718a89204127f9954` |
 
 ## 0.1.40 — 2026-12-15
 

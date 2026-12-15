@@ -26,9 +26,9 @@ admission 제어, CPU·메모리 압력, 세션 자체 — 를 창보다 오래 
 
 설치 파일은 **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**로 배포합니다.
 
-**최신: [0.1.39](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.39)** (2026-12-15) —
-FULL ACCESS 규칙의 AI 호출 횟수 제한이 없어졌고(비용에 유의), 자동 입력에 AI 연결을 여러 개 저장하며, 텍스트 규칙을
-아직 받지 않은 터미널에만 보낼 수 있습니다. macOS 전용이며 Windows는 [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)에 머뭅니다.
+**최신: [0.1.40](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.40)** (2026-12-15) —
+Kimi로 이어서 열면 대화형 Kimi 탭이 열리고, 자동 입력은 일부만 쓰인 입력을 다시 보내지 않으며, AI 작업을 릴리스
+앱에서도 미리보기로 쓸 수 있습니다. macOS 전용이며 Windows는 [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29)에 머뭅니다.
 버전별 변경 내용: [RELEASE_KR.md](RELEASE_KR.md) (영문 전체 노트: [RELEASE.md](RELEASE.md)).
 
 <p align="center">
@@ -42,17 +42,17 @@ FULL ACCESS 규칙의 AI 호출 횟수 제한이 없어졌고(비용에 유의),
 
 | 플랫폼 | 파일 | 크기 | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.39_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.39/IYAGI.Term_0.1.39_aarch64.dmg) | 30 MB | `a4e53c31d01dd892ab581238d7c9f67f1be674192f79c099252e09703352b2b3` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.40_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.40/IYAGI.Term_0.1.40_aarch64.dmg) | 30 MB | `317b9598bf7eb5903ec78ad6e0e91459507f26d054bf487a04dd7a3145ec1875` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | 12 MB | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | 17 MB | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
 
-Windows 설치 파일은 아직 0.1.29이며 0.1.28까지의 변경을 담고 있습니다. 0.1.29부터 0.1.39까지의 앱 변경은 Windows가 따라잡을 때까지 macOS 전용입니다.
+Windows 설치 파일은 아직 0.1.29이며 0.1.28까지의 변경을 담고 있습니다. 0.1.29부터 0.1.40까지의 앱 변경은 Windows가 따라잡을 때까지 macOS 전용입니다.
 
 열기 전에 받은 파일을 확인하세요.
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.39_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.40_aarch64.dmg
 ```
 
 ```powershell
@@ -541,7 +541,7 @@ Linux `.deb`와 Windows/macOS 릴리스 바이너리(설치 파일 없음)를 �
 - 흐름 제어가 있는 출력(느린 뷰는 자기만 막힘)과 순환하는 세션 저널(세션당 128 MiB, 전체 2 GiB,
   7일 보존)
 
-**AI 작업(미리보기, 개발 빌드 전용)**
+**AI 작업(미리보기)**
 
 - 목표를 AI 팀에 맡깁니다: Lead 대화, 할 일 목록, 실행 상세, 하나로 모인 결정 패널, 결과 확정.
   그 아래에는 계획 검증, DAG 스케줄링, 격리된 Git worktree, 예산 게이트와 복구를 갖춘 데몬 엔진과
@@ -673,13 +673,13 @@ Silicon용이며 x86_64 호스트에서는 생략합니다. 이미지는 워크�
 
 ## 상태 및 로드맵
 
-현재 릴리스는 **0.1.39**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
+현재 릴리스는 **0.1.40**입니다. **R1 — 로컬 터미널 + 관리 실행**은 0.1.0에서 출시했고, 이후
 릴리스마다 자원 거버넌스·에이전트 인식·입력을 다듬어 왔습니다. 이력은 [RELEASE.md](RELEASE.md)를
 참고하세요.
 
-- **O1 — AI 작업: 개발 빌드 전용 게이트 뒤에 구현 완료.** 데몬 엔진, 저장소, RPC, 어댑터와 AI 작업
+- **O1 — AI 작업: 0.1.40부터 릴리스 빌드에서 미리보기로 제공.** 데몬 엔진, 저장소, RPC, 어댑터와 AI 작업
   UI 전부가 자리 잡았고, 실제 모델 전체 미션(계획 → Builder 두 개 → 통합 → 샌드박스 검증 → 독립
-  리뷰 → 인수)이 macOS에서 통과했습니다. 남은 일: 릴리스 빌드에서 켜기, 다른 CLI/OS/인증 조합의
+  리뷰 → 인수)이 macOS에서 통과했습니다. 남은 일: 다른 CLI/OS/인증 조합의
   호환성 증거, Windows 네이티브 복구, 그 외
   [구현 상태](docs/orchestration/IMPLEMENTATION_STATUS.md)가 추적하는 항목들
 - **원격 호스트: 0.1.30에 포함, 실제 컴퓨터 사이에서는 아직 시험하지 않음.** 짝짓기, 여러 호스트의 터미널,

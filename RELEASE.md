@@ -5,6 +5,70 @@ one per version (tag `v<version>`), and the latest is linked from the [README](R
 with its SHA-256. How releases are built, signed, notarized and published:
 [releases/README.md](releases/README.md). Korean summaries: [RELEASE_KR.md](RELEASE_KR.md).
 
+## 0.1.40 — 2026-12-15
+
+Switching a terminal to **Kimi** now opens an interactive Kimi tab, auto input no longer types twice when a
+write only partly reached the terminal, and **AI missions** are available as a preview in release builds.
+
+### Handoff
+
+- **Kimi opens interactively.** *Continue with another AI* → Kimi opens Kimi beside the current terminal, closes
+  the original pane and sends the previous task once Kimi's chat input is ready. If IYAGI cannot confirm that the task arrived, it
+  does not send it again; **Send previous task** and **Discard** let you finish by hand. Scheduled switches
+  still run the task once with `--prompt`.
+- When an Auto Input rule drives the terminal, the handoff dialog says that the rule stays on the old terminal
+  and offers **Schedule the rule's quota switch**, which carries the rule over to the new AI.
+- A switch that needs a login says so and offers to check the quota again.
+
+### Auto input
+
+- A write that may have partly reached the terminal is no longer resent, and no Enter is added to it, so a
+  slow or blocked terminal does not get the same input twice.
+- An empty AI reply types nothing and says why, instead of sending an empty line.
+- Line review: when a new proposal arrives while you are editing, your edits stay visible next to it and you
+  choose **Apply new proposal** or keep them for copying. A request whose goal changed while it was being
+  submitted is not sent.
+- Commit suggestions can show a new AI message to apply, the model list can be refreshed (the previous list
+  stays selectable when a refresh returns nothing), and rule history shows the run priority.
+
+### Missions
+
+- **AI missions in release builds.** Settings › AI work no longer reports *unsupported* in the installed app;
+  missions are served as a preview. `IYAGI_MISSION_PROTOCOL=0` turns them off.
+- A verification command that the repository cannot run is marked and can be cleared before starting.
+- Finding evidence and dismissal reasons can be reloaded, unarchiving confirms its result, the task list
+  offers *Clear search and filters*, and the mission list can be used from the keyboard alone.
+
+### Terminals and app
+
+- Terminal search finds words that the shell wrote in several pieces on one line, including after line-editor
+  backspaces. Journal search says when it hit its limit.
+- The exit reason shows when output recording stopped because the disk was full or the journal reached its
+  limit.
+- Closing a terminal keeps the pane open when the close cannot be confirmed. Broadcast input does not send file
+  paths to panes on another host, and the mobile view refuses pasted hidden control characters.
+- Settings: a failed save offers **Retry save**, restarting the daemon tells you how many terminals it ends,
+  and API keys shorter than 8 characters are refused.
+- Agent sessions can be filtered, the move-to-tab list jumps by first letter (Korean initial consonants too),
+  layout groups can be reordered from the keyboard, repeated toasts show a count, profiles can be restored to
+  the defaults, and the host diagnostic report can be copied.
+- Clearer messages for a slow home-folder check at startup, a page that failed to load, the project limit, and
+  saving a layout while a terminal is still starting.
+
+### Upgrading
+
+- **Restart the daemon after updating:** Settings › General offers it while the older one runs. The changes
+  above, AI missions included, need the new daemon; until then Settings › AI work still reports
+  *unsupported*. Restarting ends open terminals; agent conversations can be resumed from each pane.
+- AI missions are a preview: compatibility with other CLI, OS and sign-in combinations and Windows native
+  recovery are still open ([implementation status](docs/orchestration/IMPLEMENTATION_STATUS.md)).
+- The macOS DMG is signed with Developer ID and notarized; the ticket is stapled to the DMG.
+- There are no Windows installers for 0.1.40; Windows stays on 0.1.29.
+
+| Platform | File | Size | SHA-256 |
+|---|---|---|---|
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.40_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.40/IYAGI.Term_0.1.40_aarch64.dmg) | 30 MB (31,378,290 bytes) | `317b9598bf7eb5903ec78ad6e0e91459507f26d054bf487a04dd7a3145ec1875` |
+
 ## 0.1.39 — 2026-12-15
 
 **FULL ACCESS** rules no longer have an AI call limit, auto input can keep several AI connections, and a

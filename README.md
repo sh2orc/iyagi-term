@@ -27,9 +27,9 @@ Tauri 2 + React + xterm.js.
 
 Installers are published as **[GitHub Releases](https://github.com/sh2orc/iyagi-term/releases)**.
 
-**Latest: [0.1.39](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.39)** (2026-12-15) —
-FULL ACCESS rules no longer have an AI call limit (mind the cost), auto input keeps several AI connections,
-and a text rule can send only to the terminals that have not received it. macOS only; Windows stays on [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29).
+**Latest: [0.1.40](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.40)** (2026-12-15) —
+switching to Kimi opens an interactive Kimi tab, auto input no longer types twice after a partial write,
+and AI missions are available as a preview in release builds. macOS only; Windows stays on [v0.1.29](https://github.com/sh2orc/iyagi-term/releases/tag/v0.1.29).
 What changed in every version: [RELEASE.md](RELEASE.md).
 
 <p align="center">
@@ -43,18 +43,18 @@ What changed in every version: [RELEASE.md](RELEASE.md).
 
 | Platform | File | Size | SHA-256 |
 |---|---|---|---|
-| macOS · Apple Silicon | [`IYAGI.Term_0.1.39_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.39/IYAGI.Term_0.1.39_aarch64.dmg) | 30 MB | `a4e53c31d01dd892ab581238d7c9f67f1be674192f79c099252e09703352b2b3` |
+| macOS · Apple Silicon | [`IYAGI.Term_0.1.40_aarch64.dmg`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.40/IYAGI.Term_0.1.40_aarch64.dmg) | 30 MB | `317b9598bf7eb5903ec78ad6e0e91459507f26d054bf487a04dd7a3145ec1875` |
 | Windows · x64 (setup) | [`IYAGI.Term_0.1.29_x64-setup.exe`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64-setup.exe) | 12 MB | `fafc8e0c2c2fc396d9a79dc3c11f0c5bd4b7b5a6b55ad5abe260fb6c0c12b692` |
 | Windows · x64 (MSI) | [`IYAGI.Term_0.1.29_x64_en-US.msi`](https://github.com/sh2orc/iyagi-term/releases/download/v0.1.29/IYAGI.Term_0.1.29_x64_en-US.msi) | 17 MB | `a7d0d72614ac8dff1f1b494ca6defd9d0c8a0c47ea8b22ee4eec21ce9541a52a` |
 
 The Windows installers are still 0.1.29 and carry the changes through 0.1.28; the app changes of
-0.1.29 through 0.1.39 are macOS-only until Windows catches up.
+0.1.29 through 0.1.40 are macOS-only until Windows catches up.
 
 Check the download before opening it:
 
 ```sh
 # macOS
-shasum -a 256 ~/Downloads/IYAGI.Term_0.1.39_aarch64.dmg
+shasum -a 256 ~/Downloads/IYAGI.Term_0.1.40_aarch64.dmg
 ```
 
 ```powershell
@@ -582,7 +582,7 @@ level, where the work actually runs:
 - Flow-controlled output (a slow view blocks only itself) and rolling session journals
   (128 MiB per session, 2 GiB in total, 7-day retention)
 
-**AI missions (preview, development builds only)**
+**AI missions (preview)**
 
 - Hand a goal to an AI team: a Lead conversation, task list, run details, a single decisions
   panel and result acceptance. Underneath is a daemon engine with plan validation, DAG
@@ -719,14 +719,14 @@ bump, build, notarization, `gh release create` — is in [releases/README.md](re
 
 ## Status & Roadmap
 
-**0.1.39** is the current release. **R1 — local terminal + managed execution** has shipped since
+**0.1.40** is the current release. **R1 — local terminal + managed execution** has shipped since
 0.1.0, and each release since has refined resource governance, agent awareness and input; see
 [RELEASE.md](RELEASE.md) for the history.
 
-- **O1 — AI missions: implemented behind a development-build gate.** The daemon engine,
+- **O1 — AI missions: a preview in release builds since 0.1.40.** The daemon engine,
   storage, RPC, adapters and the full mission UI are in place, and a complete real-model mission
   (plan → two builders → integration → sandboxed verification → independent review →
-  acceptance) has passed on macOS. Still open: enabling it in release builds, compatibility
+  acceptance) has passed on macOS. Still open: compatibility
   evidence for other CLI/OS/authentication combinations, Windows native recovery and the items
   in [implementation status](docs/orchestration/IMPLEMENTATION_STATUS.md)
 - **Remote hosts: shipped in 0.1.30, not yet tried between real computers.** Pairing, terminals on
